@@ -124,10 +124,7 @@ The dry check uses a temporary home, a free loopback port, and a fake sign-in an
 It tests a stream, a JSON reply, a stream cancel, and a tool round trip for each selected model.
 It skips the prompt and cooldown. It makes no provider calls.
 
-The current Gemini route does not send a fixed cap for thinking tokens. The live check stops before generation with `thinking_cap_unavailable`.
-Do not use this check as live evidence until the route has a verified cap.
-
-For a qualified route, stop `subswitch serve` first. Run this command in your terminal:
+Stop `subswitch serve` first. Run this command in your terminal:
 
 ```sh
 npm run probe:gemini -- --live --evidence-root /absolute/private/folder
@@ -140,9 +137,13 @@ Use `--models <id,id,...>` in either mode to select one to nine distinct IDs fro
 
 The probe layer uses the first model. It permits one bootstrap and at most three generate requests with 64 output tokens in total.
 It permits no tools. It has a 30 s and 1 MiB cap. After a 75 s pause, run the printed `live:` command in a second terminal.
-The check waits up to 15 min. It permits at most three generate requests, 2048 output tokens, and 1024 thinking tokens per model.
+The check waits up to 15 min. It permits at most three generate requests and 2048 output tokens per model.
 It caps Google requests at 40, Claude requests at 32, loopback calls at 128, and each request at 60 s. It permits one cancel probe.
 It stops on quota or unusable sign-in and does not renew the sign-in.
+
+Thinking tokens count as output. Before each send, the check caps `maxOutputTokens` at the remaining budget.
+The check adds the reported candidate and thinking tokens after each reply. One reply can exceed the budget.
+At or above the cap, the check refuses the next send for that model or probe layer.
 
 A model passes only if the proxy sees a dispatch, a tool result, and no error replies for that model.
 The check does not use the parent Claude reply as evidence. It removes the action control file and client folder.
