@@ -346,7 +346,7 @@ The manager has two deadlines: the renewal (`RENEWAL_DEADLINE_MS`, under the loc
 - The request keeps the client fields except `metadata`, replaces `model` with the canonical id, and sets `stream: true`. Both client modes use the upstream stream; the runner folds it with `aggregateFrames(frames, "kimi")` for a JSON reply. A JSON reply to a stream request is a fixed 502.
 - A client assistant turn that holds only thinking is dropped. The cached Kimi thinking comes first in the content of its tool turn, found by the first `tool_use` id of that turn. The cache entry must pass `isKimiThinkingBlock`, or nothing is replayed.
 - The translator accepts only `ping`, `message_start`, the block events, `message_delta`, `message_stop` and `error`; an unknown event is a warning and is dropped. A second `message_start`, a bad block index, an unsupported block or delta, an event over `maxSseEventBytes`, an open block at the end, or a stream that ends early gives one fixed `api_error` frame. The model name in `message_start` is the canonical id.
-- Kimi models are listed in `src/kimi-models.ts` from the public Kimi Code documentation; they are not live-verified on this route. A model with fixed thinking has an empty `reasoningEfforts` list.
+- Kimi models are listed in `src/kimi-models.ts` from the public Kimi Code documentation. Only `kimi-for-coding` had a live check on this route (2026-11-29). In that check the Kimi subagent gave the expected value, but the parent Claude model added words around it. No other Kimi model had a live check. A model with fixed thinking has an empty `reasoningEfforts` list.
 
 ### Config and startup (`src/config.ts`, `src/server.ts`)
 
