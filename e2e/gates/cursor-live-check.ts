@@ -406,12 +406,12 @@ function controlClient(folder: string, pkg: string) {
 /** The dry check can supply a fixture or make the same fixture used by the tests. */
 async function dryFixture(scratch: string, folder: string, pkg: string): Promise<string> {
   const { writeFakeCursorAgent } = await import("../../test/helpers/cursor-fake-agent.js");
-  const { assistant, init, mcp, result, tool } = await import("../../test/fixtures/cursor-events.js");
+  const { assistant, init, liveTool, mcp, result } = await import("../../test/fixtures/cursor-events.js");
   const sessionId = "00000000-0000-4000-8000-000000000002";
   return writeFakeCursorAgent(scratch, { runs: {
     [PLAIN_ASK]: { events: [init, assistant("ready"), result] },
     // The fake agent picks a run by the last 128 characters of its prompt.
-    [TOOL_ASK.slice(-128)]: { sessionId, events: [init, tool("mcpToolCall", "fixture-read", mcp("Read", { file_path: join(folder, "package.json") }))], hold: true },
+    [TOOL_ASK.slice(-128)]: { sessionId, events: [init, liveTool("mcpToolCall", "fixture-read", mcp("Read", { file_path: join(folder, "package.json") }))], hold: true },
     [JSON.stringify({ content: pkg }).slice(-128)]: { sessionId, events: [init, assistant("subswitch"), result] },
   } });
 }

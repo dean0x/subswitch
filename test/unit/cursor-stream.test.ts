@@ -4,7 +4,7 @@ import { finished, pipeline } from "node:stream/promises";
 import { test } from "node:test";
 import { aggregateFrames } from "../../src/codex-response.js";
 import { createCursorStream, type CursorStreamStop, type CursorToolRefusal } from "../../src/cursor-stream.js";
-import { assistant, builtins, CHAT_ID, init, mcp, result, thinking, tool } from "../fixtures/cursor-events.js";
+import { assistant, builtins, CHAT_ID, init, liveTool, mcp, result, thinking, tool } from "../fixtures/cursor-events.js";
 
 const wire = (...events: unknown[]): Buffer => Buffer.from(events.map((event) => JSON.stringify(event)).join("\n") + "\n");
 
@@ -404,7 +404,9 @@ test("names the refusing path and closed schema facts when a tool event is not a
   const read = tool("mcpToolCall", "fixture-call", mcp("Read", { file_path: "/fixture/package.json" }));
   const cases: readonly (readonly [string, unknown, ReturnType<typeof fact>])[] = [
     ["a built-in tool in probe mode", tool("readToolCall", "fixture-call"), fact("builtin", ["readToolCall"])],
-    ["an extra event key", { ...read, call_id: "x" }, fact("event_shape", ["call_id"], "unrecognized_keys")],
+    ["an extra event key", { ...read, call_id: "x", trace_id: "x" }, fact("event_shape", ["trace_id"], "unrecognized_keys")],
+    ["an empty call ID", { ...read, call_id: "" }, fact("event_shape", [], "too_small", ["call_id"])],
+    ["a non-string model call ID", { ...read, model_call_id: 1 }, fact("event_shape", [], "invalid_type", ["model_call_id"])],
     ["an extra tool_call key", { ...read, tool_call: { ...read.tool_call, modelCallId: "x" } },
       fact("kind_count", ["mcpToolCall", "modelCallId"])],
     ["another MCP server", tool("mcpToolCall", "fixture-call", mcp("Read", {}, "other_server")),
@@ -420,4 +422,16 @@ test("names the refusing path and closed schema facts when a tool event is not a
 test("keeps only name-like values in a tool refusal", async () => {
   const facts = await refusalOf(tool("mcpToolCall", "fixture-call", mcp("secret text with spaces", {})));
   assert.deepEqual(facts, [fact("mcp_tool_name")]);
+});
+
+test("accepts the live tool event form with call IDs as one bridge tool call", async () => {
+  const stream = setup();
+  const frames = connect(stream);
+  feed(stream, init, liveTool("mcpToolCall", "fixture-call", mcp("alpha", { key: "value" })));
+  stream.advance(150);
+  await finish(stream);
+  assert.deepEqual(stream.stops, [{ type: "tool_use" }]);
+  const message = messageOf(frames);
+  assert.equal(message.stop_reason, "tool_use");
+  assert.match(JSON.stringify(message.content), /"name":"alpha"/);
 });

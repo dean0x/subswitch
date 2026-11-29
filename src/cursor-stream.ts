@@ -70,8 +70,10 @@ const refusalFact = (site: CursorToolRefusalSite, keys: readonly unknown[] = [],
 };
 const isBuiltin = (kind: string): kind is Builtin => Object.hasOwn(denials, kind);
 
+const callId = z.string().min(1).max(256).optional();
+/** The live CLI (2026-11-29) adds `call_id` and `model_call_id`; every other unknown key still fails. */
 const toolEvent = z.strictObject({ type: z.literal("tool_call"), subtype: z.enum(["started", "completed"]),
-  session_id: session, timestamp_ms: timestamp, tool_call: jsonObject });
+  session_id: session, timestamp_ms: timestamp, call_id: callId, model_call_id: callId, tool_call: jsonObject });
 const toolMetadata = z.strictObject({ toolCallId: z.string().min(1).max(256), startedAtMs: timestamp,
   completedAtMs: timestamp, hookAdditionalContexts: z.array(z.unknown()).optional() });
 const started = z.strictObject({ args: jsonObject });

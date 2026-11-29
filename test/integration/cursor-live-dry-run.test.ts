@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
 import { main, runCheck } from "../../e2e/gates/cursor-live-check.js";
-import { assistant, init, mcp, result, tool } from "../fixtures/cursor-events.js";
+import { assistant, init, liveTool, mcp, result, tool } from "../fixtures/cursor-events.js";
 import { writeFakeCursorAgent } from "../helpers/cursor-fake-agent.js";
 
 const clean = { auth: 0, relay: 0, first: null, shape: null };
@@ -27,9 +27,9 @@ const fixture = async (t: TestContext, variant?: "builtin" | "extra-read" | "rea
       tool("readToolCall", "fixture-read", {}, { error: { errorMessage: "Permission denied" } }), assistant("ready"), result]
       : [init, assistant("ready"), result] },
     [ask.slice(-128)]: { sessionId, events: [init,
-      tool("mcpToolCall", "fixture-request", mcp("Read", variant === "read-input" ? { file_path: "./package.json", limit: 5 } :
+      liveTool("mcpToolCall", "fixture-request", mcp("Read", variant === "read-input" ? { file_path: "./package.json", limit: 5 } :
         { file_path: variant === "read-path" ? "/etc/hosts" : "./package.json" })),
-      ...(variant === "extra-read" ? [tool("mcpToolCall", "fixture-extra", mcp("Read", { file_path: "./package.json" }))] : [])], hold: true },
+      ...(variant === "extra-read" ? [liveTool("mcpToolCall", "fixture-extra", mcp("Read", { file_path: "./package.json" }))] : [])], hold: true },
     [JSON.stringify({ content: await readFile(packageFile, "utf8") }).slice(-128)]: {
       sessionId, events: [init, assistant("subswitch"), result] },
   } });

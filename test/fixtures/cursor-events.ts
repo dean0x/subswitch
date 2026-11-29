@@ -20,6 +20,10 @@ export const tool = (kind: string, id: string, args: unknown = {}, reply?: unkno
     startedAtMs: 10, hookAdditionalContexts: [], ...(reply === undefined ? {} : { completedAtMs: 11 }) },
 });
 
+/** The live CLI form (run 5, 2026-11-29): the event also carries `call_id` and `model_call_id`. */
+export const liveTool = (kind: string, id: string, args: unknown = {}, reply?: unknown) =>
+  ({ ...tool(kind, id, args, reply), call_id: `${id}-call`, model_call_id: "fixture-model-call" });
+
 export const mcp = (name: string, args: unknown, providerIdentifier = "subswitch_cursor_bridge") => ({
   providerIdentifier, toolName: name, name: `${providerIdentifier}-${name}`, args,
   toolCallId: "fixture-inner-call", argumentsRepaired: false, skipApproval: true,
