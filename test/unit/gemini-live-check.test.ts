@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { IncomingMessage, Server, ServerResponse } from "node:http";
+import { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { it } from "node:test";
 import * as check from "../../e2e/gates/gemini-live-check.js";
@@ -46,8 +48,9 @@ it("uses the product models in order and refuses incorrect model lists before th
   assert.deepEqual(models, GEMINI_MODELS.filter((id) => id.startsWith("gemini-4-hydrogen-")));
   assert.equal(await main([...base, "--models", `${second},${first}`], io), 0);
   assert.deepEqual(models, [second, first]);
-  assert.equal(await main([...base, "--models", GEMINI_MODELS.join(",")], io), 0);
-  assert.deepEqual(models, GEMINI_MODELS);
+  const four = GEMINI_MODELS.slice(0, 4);
+  assert.equal(await main([...base, "--models", four.join(",")], io), 0);
+  assert.deepEqual(models, four);
   for (const flags of [["--models"], ["--models", ""], ["--models", "unknown"], ["--models", `${first},${first}`],
     ["--models", `${first},`], ["--models", `${first}, ${second}`], ["--models", [...GEMINI_MODELS, first].join(",")],
     ["--models", `${first}`, "--models", `${second}`]]) {
@@ -124,9 +127,11 @@ const usageFrame = (candidatesTokenCount: number, thoughtsTokenCount: number): s
 const usageReply = (candidates: number, thoughts: number): Response => new Response(usageFrame(candidates, thoughts),
   { headers: { "content-type": "text/event-stream" } });
 
-it("names the combined cap in the live phrase", () => {
-  assert.match(LIVE_PHRASE, /2048 output tokens with thinking per model/);
-  assert.doesNotMatch(LIVE_PHRASE, /1024 thinking tokens/);
+it("states the exact caps in the live phrase", () => {
+  assert.equal(LIVE_PHRASE, "start the Gemini live check: 1 loadCodeAssist, 0 onboardUser, " +
+    "1 stream probe, 64 probe output tokens, no probe tools, 30 s, 1 MiB; " +
+    "2 calls, 2048 output tokens with thinking per model; " +
+    "10 Google requests, 32 Claude requests, 128 loopback calls, 60 s per request, 15 min session, 0 cancel runs, 0 agy runs");
 });
 
 it("caps the Google body at the remaining output budget and never raises a lower cap", async () => {
@@ -139,8 +144,8 @@ it("caps the Google body at the remaining output budget and never raises a lower
       limits.push(JSON.parse(String(init?.body)).request.generationConfig.maxOutputTokens);
       return limits.length === 1 ? usageReply(limit - 10, 7) : usageReply(1, 0);
     });
-    for (const cap of [5000, 2048, 1]) await (await send(GENERATE_URL, generateInit(model, cap))).text();
-    assert.deepEqual(limits, [limit, 3, 1]);
+    for (const cap of phase === "probe" ? [5000] : [5000, 1]) await (await send(GENERATE_URL, generateInit(model, cap))).text();
+    assert.deepEqual(limits, phase === "probe" ? [limit] : [limit, 1]);
   }
 });
 
@@ -178,14 +183,30 @@ it("stops another probe if its response already used all 64 output tokens", asyn
   assert.equal(sent, 1);
 });
 
-it("stops before the next Google send when the total cap is full", async () => {
-  const ledger = createLedger({ ...emptyCounts(), total: 40 });
-  const send = cappedFetch(ledger, () => ({ phase: "probe", tools: false,
-    deadline: performance.now() + 5000 }), async () => assert.fail("Do not send"));
-  await assert.rejects(send(BOOTSTRAP_URL, { method: "POST", body: "{}" }), { message: "cost_cap" });
+it("sends ten Google requests and refuses the eleventh even for a fresh model", async () => {
+  const ledger = createLedger();
+  let sent = 0;
+  const transport: typeof fetch = async (input) => {
+    sent++;
+    return input === BOOTSTRAP_URL ? new Response(null) : usageReply(1, 0);
+  };
+  const [first, second, third, fourth, fifth] = GEMINI_MODELS;
+  assert.ok(first && second && third && fourth && fifth);
+  const send = (phase: "probe" | "session", model: string) => cappedFetch(ledger, () => ({ phase, model, tools: false,
+    deadline: performance.now() + 5000 }), transport);
+  const probe = send("probe", first);
+  await probe(BOOTSTRAP_URL, { method: "POST", body: "{}" });
+  await (await probe(GENERATE_URL, generateInit(first, 64))).text();
+  for (const model of [first, second, third, fourth]) {
+    for (let i = 0; i < 2; i++) await (await send("session", model)(GENERATE_URL, generateInit(model, 2048))).text();
+  }
+  assert.equal(sent, 10);
+  await assert.rejects(send("session", fifth)(GENERATE_URL, generateInit(fifth, 2048)), { message: "cost_cap" });
+  assert.equal(sent, 10);
+  assert.equal(ledger.used.total, 10);
 });
 
-it("TP-45: reserves bootstrap, generation and cancel before the send boundary", async () => {
+it("TP-45: reserves each dispatch and refuses the third send for a model", async () => {
   const ledger = createLedger();
   let sent = 0;
   const transport: typeof fetch = async (url) => {
@@ -196,18 +217,17 @@ it("TP-45: reserves bootstrap, generation and cancel before the send boundary", 
   const [first = "", second = ""] = GEMINI_MODELS;
   const probe = cappedFetch(ledger, () => ({ phase: "probe", model: first, tools: false, deadline: performance.now() + 5000 }), transport);
   await probe(BOOTSTRAP_URL, { method: "POST", body: "{}" });
-  for (let i = 0; i < 3; i += 1) await (await probe(GENERATE_URL, generateInit(first, 64))).text();
-  assert.equal(ledger.used.probe.generate, 3);
-  assert.equal(sent, 4);
+  await (await probe(GENERATE_URL, generateInit(first, 64))).text();
+  assert.equal(ledger.used.probe.generate, 1);
+  assert.equal(sent, 2);
   const session = (model: string) => cappedFetch(ledger, () => ({ phase: "session", model, tools: true,
     deadline: performance.now() + 5000 }), transport);
   for (const model of [first, second]) {
-    for (let i = 0; i < 3; i += 1) await (await session(model)(GENERATE_URL, generateInit(model, 2048))).text();
+    for (let i = 0; i < 2; i += 1) await (await session(model)(GENERATE_URL, generateInit(model, 2048))).text();
   }
-  assert.equal(sent, 10);
-  assert.deepEqual(ledger.reserveCancel(), { ok: true, value: undefined });
+  assert.equal(sent, 6);
   await assert.rejects(session(first)(GENERATE_URL, generateInit(first, 2048)), { message: "cost_cap" });
-  assert.deepEqual(ledger.reserveCancel(), { ok: false, error: "cost_cap" });
+  assert.equal(sent, 6);
 });
 
 it("stops active and later calls after the first refused operation", async () => {
@@ -230,14 +250,16 @@ it("stops active and later calls after the first refused operation", async () =>
 it("refuses extra operations independently of the other caps", async () => {
   const model = GEMINI_MODELS[0] ?? "";
   const budget = { phase: "probe", model, tools: false, deadline: performance.now() + 5000 } as const;
-  for (const [url, init, limit] of [[BOOTSTRAP_URL, { method: "POST", body: "{}" }, 1], [GENERATE_URL, generateInit(model, 1), 3]] as const) {
-    const send = cappedFetch(createLedger(), () => budget, async (input) => input === BOOTSTRAP_URL ? new Response(null) : usageReply(1, 0));
-    for (let i = 0; i < limit; i++) await (await send(url, init)).text();
+  for (const [url, init] of [[BOOTSTRAP_URL, { method: "POST", body: "{}" }], [GENERATE_URL, generateInit(model, 1)]] as const) {
+    let sent = 0;
+    const send = cappedFetch(createLedger(), () => budget, async (input) => {
+      sent++;
+      return input === BOOTSTRAP_URL ? new Response(null) : usageReply(1, 0);
+    });
+    await (await send(url, init)).text();
     await assert.rejects(send(url, init), { message: "cost_cap" });
+    assert.equal(sent, 1);
   }
-  const ledger = createLedger();
-  assert.ok(ledger.reserveCancel().ok);
-  assert.deepEqual(ledger.reserveCancel(), { ok: false, error: "cost_cap" });
 });
 
 it("TP-45: refuses a bad counter, deadline, probe with tools or invalid wire cap", async () => {
@@ -274,19 +296,116 @@ it("rejects a redirected reply before the byte counter can hide its origin", asy
 });
 
 it("TP-45: bounds the total probe reply bytes at 1 MiB", async () => {
-  const ledger = createLedger();
   const model = GEMINI_MODELS[0] ?? "";
   const half = 512 * 1024;
   const frame = usageFrame(1, 0);
-  const send = cappedFetch(ledger, () => ({ phase: "probe", model, tools: false, deadline: performance.now() + 5000 }),
-    async (url) => url === BOOTSTRAP_URL ? new Response(new Uint8Array(half)) : new Response(frame + " ".repeat(half - frame.length)));
-  const init = generateInit(model, 64);
-  assert.equal((await (await send(BOOTSTRAP_URL, { method: "POST", body: "{}" })).arrayBuffer()).byteLength, half);
-  assert.equal((await (await send(GENERATE_URL, init)).arrayBuffer()).byteLength, half);
-  const response = await send(GENERATE_URL, init);
-  await assert.rejects(response.arrayBuffer(), { message: "cost_cap" });
+  for (const excess of [0, 1]) {
+    const ledger = createLedger();
+    const send = cappedFetch(ledger, () => ({ phase: "probe", model, tools: false, deadline: performance.now() + 5000 }),
+      async (url) => url === BOOTSTRAP_URL ? new Response(new Uint8Array(half)) : new Response(frame + " ".repeat(half - frame.length + excess)));
+    assert.equal((await (await send(BOOTSTRAP_URL, { method: "POST", body: "{}" })).arrayBuffer()).byteLength, half);
+    const response = await send(GENERATE_URL, generateInit(model, 64));
+    if (excess === 0) assert.equal((await response.arrayBuffer()).byteLength, half);
+    else {
+      await assert.rejects(response.arrayBuffer(), { message: "cost_cap" });
+      assert.equal(ledger.failure, "cost_cap");
+    }
+  }
+});
+
+function requestHandler(handle: (req: IncomingMessage, res: ServerResponse, maxTokens?: number) => void) {
+  return (path: string, method = "POST", maxTokens?: number) => {
+    const socket = new Socket();
+    const req = new IncomingMessage(socket);
+    req.url = path;
+    req.method = method;
+    req.push(null);
+    const res = new ServerResponse(req);
+    handle(req, res, maxTokens);
+    assert.ok(res.writableEnded);
+    res.emit("close");
+    socket.destroy();
+    return res.statusCode;
+  };
+}
+
+function fakeClaude(mode: "dry-run" | "live", session: boolean) {
+  const ledger = createLedger();
+  const calls: string[] = [];
+  const forward = check.cappedClaude((req, res) => {
+    calls.push(req.url ?? "");
+    res.writeHead(200).end();
+  }, mode, ledger, () => session);
+  const send = requestHandler((req, res, maxTokens) => forward(req, res, {
+    kind: "complete", bytes: Buffer.from(JSON.stringify({ max_tokens: maxTokens })),
+  }));
+  return { send, calls, ledger };
+}
+
+it("allows Claude output limits 1 and 2048 and refuses request 33", () => {
+  const { send, calls, ledger } = fakeClaude("live", true);
+  assert.equal(send("/v1/messages/count_tokens"), 200);
+  for (let call = 2; call <= 32; call++) {
+    assert.equal(send("/v1/messages", "POST", call === 32 ? 2048 : 1), 200, `request ${call}`);
+  }
+  assert.equal(calls.length, 32);
+  assert.equal(send("/v1/messages/count_tokens"), 400);
+  assert.equal(calls.length, 32);
   assert.equal(ledger.failure, "cost_cap");
 });
+
+for (const [name, mode, session, path, method, tokens] of [
+  ["zero tokens", "live", true, "/v1/messages", "POST", 0],
+  ["2049 tokens", "live", true, "/v1/messages", "POST", 2049],
+  ["a wrong path", "live", true, "/v1/complete", "POST", 1],
+  ["a wrong method", "live", true, "/v1/messages/count_tokens", "GET", undefined],
+  ["dry mode", "dry-run", true, "/v1/messages", "POST", 1],
+  ["probe phase", "live", false, "/v1/messages", "POST", 1],
+] as const) {
+  it(`refuses a Claude send with ${name}`, () => {
+    const { send, calls, ledger } = fakeClaude(mode, session);
+    assert.equal(send(path, method, tokens), 400);
+    assert.deepEqual(calls, []);
+    assert.equal(ledger.failure, "cost_cap");
+  });
+}
+
+it("allows the 128th loopback call and refuses the 129th", (t) => {
+  const ledger = createLedger();
+  let calls = 0;
+  const server = new Server((_req, res) => { calls++; res.writeHead(200).end(); });
+  const inbound = check.watchInbound(server, ledger);
+  assert.ok(inbound);
+  const send = requestHandler((req, res) => { server.emit("request", req, res); });
+  assert.equal(send("/v1/models"), 400);
+  assert.equal(send("/v1/messages", "GET"), 400);
+  assert.equal(calls, 0);
+  assert.equal(send("/v1/messages"), 200);
+  const stop = new AbortController();
+  t.after(() => stop.abort());
+  void inbound.wait(stop.signal);
+  assert.equal(send("/v1/messages"), 400);
+  const path = "/__subswitch/action/10000000-1000-1000-1000-100000000000/ingress/v1/messages";
+  for (let call = 2; call <= 128; call++) assert.equal(send(path), 200, `request ${call}`);
+  assert.equal(calls, 128);
+  assert.equal(send(path), 400);
+  assert.equal(calls, 128);
+  assert.equal(ledger.failure, "cost_cap");
+});
+
+const [wireModel = "", otherWireModel = ""] = GEMINI_MODELS;
+for (const [name, model, tools, error] of [
+  ["a model mismatch", otherWireModel, undefined, "broken_cap"], ["probe tools", wireModel, [], "cost_cap"],
+] as const) {
+  it(`refuses ${name} in the wire body before transport`, async () => {
+    let calls = 0;
+    const send = cappedFetch(createLedger(), () => ({ phase: "probe", model: wireModel, tools: false, deadline: performance.now() + 5000 }),
+      async () => { calls++; return usageReply(1, 0); });
+    await assert.rejects(send(GENERATE_URL, { method: "POST", body: JSON.stringify({ model,
+      request: { tools, generationConfig: { maxOutputTokens: 1 } } }) }), { message: error });
+    assert.equal(calls, 0);
+  });
+}
 
 it("TP-46: accepts fixed evidence only", async () => {
   const row = { model: GEMINI_MODELS[0], dispatches: 0, outputTokens: 0, toolRoundTrip: false, errorReplies: 0, statusClasses: [], pass: false };

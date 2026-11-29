@@ -12,12 +12,11 @@ export const PROBE_MS = 30_000;
 export const PROBE_BYTES = 1024 * 1024;
 export const REQUEST_MS = 60_000;
 export const SESSION_MS = 15 * 60_000;
-export const MAX_MODELS = 9;
+export const MAX_MODELS = 4;
 export const CAPS = Object.freeze({
-  probe: Object.freeze({ load: 1, generate: 3, output: 64 }),
-  session: Object.freeze({ generate: 3, output: 2048 }),
-  total: 40,
-  cancel: 1,
+  probe: Object.freeze({ load: 1, generate: 1, output: 64 }),
+  session: Object.freeze({ generate: 2, output: 2048 }),
+  total: 10,
 });
 
 const count = (limit: number) => z.number().int().min(0).max(limit);
@@ -27,11 +26,11 @@ const generationCounts = (limit: number) => ({ generate: count(limit), output: O
 const SessionCounts = z.strictObject(generationCounts(CAPS.session.generate));
 export const CountsSchema = z.strictObject({
   probe: z.strictObject({ load: count(CAPS.probe.load), ...generationCounts(CAPS.probe.generate) }),
-  session: z.partialRecord(ModelSchema, SessionCounts), total: count(CAPS.total), cancel: count(CAPS.cancel),
+  session: z.partialRecord(ModelSchema, SessionCounts), total: count(CAPS.total),
 });
 type Counts = z.infer<typeof CountsSchema>;
 const emptyGeneration = () => ({ generate: 0, output: 0 });
-export const emptyCounts = (): Counts => ({ probe: { load: 0, ...emptyGeneration() }, session: {}, total: 0, cancel: 0 });
+export const emptyCounts = (): Counts => ({ probe: { load: 0, ...emptyGeneration() }, session: {}, total: 0 });
 
 export interface RequestBudget {
   readonly phase: "probe" | "session";
@@ -121,14 +120,6 @@ export const createLedger = (initial: Counts = emptyCounts()) => {
         setCounts({ generate, output });
         if (!complete) incomplete.add(key);
       } });
-    },
-    reserveCancel(): Result<void, StopCode> {
-      const stopped = terminal();
-      if (stopped !== undefined) return stopped;
-      if (!CountsSchema.safeParse(used).success) return refuse("broken_cap");
-      if (used.cancel >= CAPS.cancel) return refuse("cost_cap");
-      used = { ...used, cancel: used.cancel + 1 };
-      return ok(undefined);
     },
     reserveBytes(size: number): Result<void, StopCode> {
       const stopped = terminal();

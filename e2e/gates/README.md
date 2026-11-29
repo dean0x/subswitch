@@ -100,7 +100,8 @@ sign-in variables.
    tool call, a tool result, `count_tokens` and a cancelled stream.
 2. The live check waits 75 s. Then it publishes the action control file and prints the
    `subswitch run-action` command for Claude Code. Run it in a second Terminal. The command
-   starts Claude Code in a new folder that contains only a copy of `package.json`.
+   starts Claude Code in a new folder that contains only a small `package.json` with a new name for each run.
+   The check accepts only the exact Read result from that file during the session.
    The check fails if no Claude Code request goes through the action ingress.
    On exit, the check removes the control file and the client folder.
 3. The check writes `report.json` in a new dated folder under the evidence root. The
@@ -121,7 +122,7 @@ npm run probe:gemini -- --dry-run --evidence-root /absolute/private/folder
 ```
 
 The dry check uses a temporary home, a free loopback port, and a fake sign-in and upstream.
-It tests a stream, a JSON reply, a stream cancel, and a tool round trip for each selected model.
+It tests one stream probe and a tool round trip for each selected model.
 It skips the prompt and cooldown. It makes no provider calls.
 
 Stop `subswitch serve` first. Run this command in your terminal:
@@ -133,12 +134,14 @@ npm run probe:gemini -- --live --evidence-root /absolute/private/folder
 The check refuses under CI and requires a terminal on stdin and stdout. Type the cap phrase when the check asks for it.
 The check uses the port from `SUBSWITCH_CONFIG` if set. It refuses a `providers.gemini` block in the default user config.
 It does not change that config. By default it selects the four Hydrogen IDs.
-Use `--models <id,id,...>` in either mode to select one to nine distinct IDs from the Gemini model list.
+Use `--models <id,id,...>` in either mode to select one to four distinct IDs from the Gemini model list.
 
-The probe layer uses the first model. It permits one bootstrap and at most three generate requests with 64 output tokens in total.
+The probe layer uses the first model. It permits one bootstrap and one stream probe with at most 64 output tokens.
 It permits no tools. It has a 30 s and 1 MiB cap. After a 75 s pause, run the printed `live:` command in a second terminal.
-The check waits up to 15 min. It permits at most three generate requests and 2048 output tokens per model.
-It caps Google requests at 40, Claude requests at 32, loopback calls at 128, and each request at 60 s. It permits one cancel probe.
+The check waits up to 15 min. It permits two generate requests per model, one for the Read call and one for its result.
+It permits at most 2048 output tokens per model and no retries. It accepts only the exact Read result from the run's small `package.json`.
+It caps Google requests at 10: one bootstrap, one stream probe, and eight session requests for the four models.
+It caps Claude requests at 32, loopback calls at 128, and each request at 60 s.
 It stops on quota or unusable sign-in and does not renew the sign-in.
 
 Thinking tokens count as output. Before each send, the check caps `maxOutputTokens` at the remaining budget.

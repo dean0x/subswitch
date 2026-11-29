@@ -88,12 +88,11 @@ it("runs the dry check with only loopback traffic and writes evidence of Kimi us
   assert.equal(report["cooldownMs"], 0);
 });
 
-it("starts the fake client with only a copy of package.json and removes its folder", async (t) => {
+it("starts the fake client with only the probe package file and removes its folder", async (t) => {
   const root = await evidenceRoot(t);
   const { code, clientFolder, lines } = await runDry(t, root, (folder) => {
     assert.deepEqual(readdirSync(folder), ["package.json"]);
-    assert.equal(readFileSync(join(folder, "package.json"), "utf8"),
-      readFileSync(new URL("../../package.json", import.meta.url), "utf8"));
+    assert.match(readFileSync(join(folder, "package.json"), "utf8"), /^\{"name":"probe-[a-f0-9-]{36}"\}$/);
   });
   assert.equal(code, 0, lines.find((line) => line.startsWith("The dry-run command failed")) ?? lines.at(-1));
   assert.ok(clientFolder, "The check must create a temporary client folder.");

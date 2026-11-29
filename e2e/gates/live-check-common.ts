@@ -1,7 +1,10 @@
-import { copyFile, lstat, mkdtemp, realpath, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { lstat, mkdtemp, realpath, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { isAbsolute, join, normalize } from "node:path";
 import { createInterface } from "node:readline";
+import { z } from "zod";
+import { isPlainObject } from "../../src/plain-object.js";
 import { err, ok, type Result } from "../../src/result.js";
 
 export type Mode = "dry-run" | "live";
@@ -56,15 +59,50 @@ export const privateFolder = async (path: string): Promise<boolean> => {
   }
 };
 
-export const prepareClientFolder = async (scratch: string, repoRoot: string): Promise<Result<string, "client_folder_failed">> => {
+interface ClientFolder { readonly path: string; readonly readOutput: string }
+
+export const prepareClientFolder = async (scratch: string): Promise<Result<ClientFolder, "client_folder_failed">> => {
   try {
-    const folder = await mkdtemp(join(scratch, "client-"));
-    await copyFile(join(repoRoot, "package.json"), join(folder, "package.json"));
-    return ok(folder);
+    const path = await mkdtemp(join(scratch, "client-"));
+    const file = JSON.stringify({ name: `probe-${randomUUID()}` });
+    await writeFile(join(path, "package.json"), file, { mode: 0o600, flag: "wx" });
+    // Claude Code Read prefixes the single line with its cat -n line number.
+    return ok({ path, readOutput: `     1\t${file}` });
   } catch {
     return err("client_folder_failed");
   }
 };
+
+const MAX_TOOL_RESULT_BYTES = 4 * 1024;
+const CacheControl = z.strictObject({ type: z.literal("ephemeral"), ttl: z.enum(["5m", "1h"]).optional(),
+  scope: z.enum(["global", "organization"]).optional() });
+const TextResult = z.strictObject({ type: z.literal("text"), text: z.string(), cache_control: CacheControl.optional() });
+const ToolResult = z.strictObject({ type: z.literal("tool_result"), tool_use_id: z.string().regex(/^[\w-]+$/),
+  content: z.union([z.string(), z.tuple([TextResult])]), is_error: z.literal(false).optional(), cache_control: CacheControl.optional() });
+
+/** Check all tool results, not just the first result or the most recent turn. */
+export function checkToolResults(body: Record<string, unknown>, expected: string | undefined): Result<boolean, "broken_cap"> {
+  const messages = body["messages"];
+  if (!Array.isArray(messages)) return err("broken_cap");
+  let found = false;
+  for (const message of messages) {
+    if (!isPlainObject(message)) return err("broken_cap");
+    const content = message["content"];
+    if (typeof content === "string") continue;
+    if (!Array.isArray(content)) return err("broken_cap");
+    for (const block of content) {
+      if (!isPlainObject(block)) return err("broken_cap");
+      if (block["type"] !== "tool_result") continue;
+      if (expected === undefined || Buffer.byteLength(JSON.stringify(block)) > MAX_TOOL_RESULT_BYTES) return err("broken_cap");
+      const parsed = ToolResult.safeParse(block);
+      if (!parsed.success) return err("broken_cap");
+      const value = parsed.data.content;
+      if ((typeof value === "string" ? value : value[0].text) !== expected) return err("broken_cap");
+      found = true;
+    }
+  }
+  return ok(found);
+}
 
 export const freePort = (): Promise<number> => new Promise((resolve, reject) => {
   const probe = createServer();

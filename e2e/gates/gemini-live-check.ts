@@ -22,7 +22,7 @@ import { actionControlPath, publishActionControl } from "../../src/routing/actio
 import { buildDeps, createProxyServer, listenServer, liveGeminiDeps, type ProviderDepsById } from "../../src/server.js";
 import { BOOTSTRAP_URL, CAPS, CountsSchema, GENERATE_URL, MAX_MODELS, ModelSchema, PROBE_BYTES, PROBE_MS, REQUEST_MS, SESSION_MS,
   OUTPUT_CODES, OutputCount, STOP_CODES, cappedFetch, createLedger, type Ledger, type RequestBudget } from "./gemini-live-caps.js";
-import { actionsDirectory, askLine, confirmLive, dryConfigEnv, freePort, parseArguments, prepareClientFolder,
+import { actionsDirectory, askLine, checkToolResults, confirmLive, dryConfigEnv, freePort, parseArguments, prepareClientFolder,
   privateFolder, type GateIO, type LiveArguments } from "./live-check-common.js";
 import { closeWithCompletion, nativeProcess } from "./native-process.js";
 
@@ -32,10 +32,10 @@ const MAX_CLAUDE_CALLS = 32;
 const MAX_LOOPBACK_CALLS = 128;
 const DEFAULT_MODELS = GEMINI_MODELS.filter((id) => id.startsWith("gemini-4-hydrogen-"));
 export const LIVE_PHRASE = `start the Gemini live check: ${CAPS.probe.load} loadCodeAssist, 0 onboardUser, ` +
-  `${CAPS.probe.generate} probe calls, ${CAPS.probe.output} probe output tokens, no probe tools, 30 s, 1 MiB; ` +
+  `${CAPS.probe.generate} stream probe, ${CAPS.probe.output} probe output tokens, no probe tools, 30 s, 1 MiB; ` +
   `${CAPS.session.generate} calls, ${CAPS.session.output} output tokens with thinking per model; ` +
   `${CAPS.total} Google requests, ${MAX_CLAUDE_CALLS} Claude requests, ${MAX_LOOPBACK_CALLS} loopback calls, ` +
-  `60 s per request, 15 min session, ${CAPS.cancel} cancel run, 0 agy runs`;
+  `60 s per request, 15 min session, 0 cancel runs, 0 agy runs`;
 export const liveGate = (io: GateIO) => confirmLive(LIVE_PHRASE, io);
 
 interface GeminiArguments extends LiveArguments { readonly models: readonly string[] }
@@ -90,15 +90,14 @@ type FailureCode = z.infer<typeof FailureSchema>;
 const StatusSchema = z.enum(["2xx", "3xx", "4xx", "5xx", "none"]);
 type StatusClass = z.infer<typeof StatusSchema>;
 const statusClass = (status: number): StatusClass => StatusSchema.safeParse(`${Math.floor(status / 100)}xx`).data ?? "none";
-const ProbeName = z.enum(["stream", "json", "cancel"]);
-const ProbeSchema = z.strictObject({ name: ProbeName, status: z.enum([...StatusSchema.options, "not_supported"]), ok: z.boolean() });
+const ProbeSchema = z.strictObject({ name: z.literal("stream"), status: StatusSchema, ok: z.boolean() });
 type Probe = z.infer<typeof ProbeSchema>;
 const ModelSchemaRow = z.strictObject({ model: ModelSchema, dispatches: z.number().int().min(0).max(CAPS.session.generate),
   outputTokens: OutputCount, toolRoundTrip: z.boolean(), errorReplies: z.number().int().min(0).max(MAX_LOOPBACK_CALLS),
   statusClasses: z.array(StatusSchema).max(StatusSchema.options.length), pass: z.boolean() });
 type ModelRow = z.infer<typeof ModelSchemaRow>;
 const EvidenceSchema = z.strictObject({
-  success: z.boolean(), failure: FailureSchema.nullable(), caps: CountsSchema, probes: z.array(ProbeSchema).max(ProbeName.options.length),
+  success: z.boolean(), failure: FailureSchema.nullable(), caps: CountsSchema, probes: z.array(ProbeSchema).max(1),
   models: z.array(ModelSchemaRow).min(1).max(MAX_MODELS), cleanupOk: z.boolean(),
 });
 type Evidence = z.infer<typeof EvidenceSchema>;
@@ -118,49 +117,35 @@ const refuseReply = (res: Parameters<ProviderHandler["handleMessages"]>[1]): voi
   respondJson(res, 400, toAnthropicErrorBody("invalid_request_error", "The live check refused this request."));
 
 const TEST_REPLY = "test-data-reply";
-const CANCEL_PROMPT = "Count from 1 to 200, one number on each line.";
 const ASK = "Reply with the single word ready.";
 
 /** Test data only. No live provider or Keychain I/O. */
-const fakeGeminiDeps = (): ProviderDepsById["gemini"] => {
+type WrapDryFetch = (fallback: typeof fetch) => typeof fetch;
+
+const fakeGeminiDeps = (wrap?: WrapDryFetch): ProviderDepsById["gemini"] => {
   const access = `test-data-access-${randomUUID()}`;
   const project = "test-data-project";
   const record = { token: { access_token: access, refresh_token: `test-data-refresh-${randomUUID()}`, expiry: "2099-01-01T00:00:00Z" } };
+  const fakeFetch: typeof fetch = async (input, init) => {
+    if (new Headers(init?.headers).get("authorization") !== `Bearer ${access}`) return new Response(null, { status: 401 });
+    if (input === BOOTSTRAP_URL) return Response.json({ cloudaicompanionProject: project });
+    if (input !== GENERATE_URL || typeof init?.body !== "string") return new Response(null, { status: 404 });
+    const raw = init.body;
+    const body = parseObject(raw);
+    if (body?.["project"] !== project) return new Response(null, { status: 400 });
+    const part = raw.includes('"tools":') && !raw.includes('"functionResponse":')
+      ? { functionCall: { id: "test-data-call", name: "Read", args: { file_path: "package.json" } }, thoughtSignature: "test-data-signature" }
+      : { text: TEST_REPLY };
+    const frame = `data: ${JSON.stringify({ response: { candidates: [{ content: { parts: [part] }, finishReason: "STOP" }],
+      usageMetadata: { promptTokenCount: 2, candidatesTokenCount: 1, thoughtsTokenCount: 1, totalTokenCount: 4 } } })}\n\n`;
+    return new Response(frame, { headers: { "content-type": "text/event-stream" } });
+  };
   return {
     reader: {
       probe: async () => ok({ modifiedAtMs: 0 }),
       readSecret: async () => ok(`go-keyring-base64:${Buffer.from(JSON.stringify(record)).toString("base64")}`),
     },
-    fetch: async (input, init) => {
-      if (new Headers(init?.headers).get("authorization") !== `Bearer ${access}`) return new Response(null, { status: 401 });
-      if (input === BOOTSTRAP_URL) return Response.json({ cloudaicompanionProject: project });
-      if (input !== GENERATE_URL || typeof init?.body !== "string") return new Response(null, { status: 404 });
-      const raw = init.body;
-      const body: unknown = JSON.parse(raw);
-      if (!isPlainObject(body) || body["project"] !== project) return new Response(null, { status: 400 });
-      const part = raw.includes('"tools":') && !raw.includes('"functionResponse":')
-        ? { functionCall: { id: "test-data-call", name: "Read", args: { file_path: "package.json" } }, thoughtSignature: "test-data-signature" }
-        : { text: TEST_REPLY };
-      const frame = (finish: boolean) => `data: ${JSON.stringify({ response: { candidates: [{
-        content: { parts: [part] }, ...(finish ? { finishReason: "STOP" } : {}),
-      }], usageMetadata: { promptTokenCount: 2, candidatesTokenCount: 1, thoughtsTokenCount: 1, totalTokenCount: 4 } } })}\n\n`;
-      const headers = { "content-type": "text/event-stream" };
-      if (!raw.includes(CANCEL_PROMPT)) return new Response(frame(true), { headers });
-      const signal = init.signal;
-      let clean = () => {};
-      const stream = new ReadableStream<Uint8Array>({
-        start(controller) {
-          controller.enqueue(new TextEncoder().encode(frame(false)));
-          const timer = setTimeout(() => { clean(); controller.close(); }, 10_000);
-          const abort = () => { clean(); controller.close(); };
-          clean = () => { clearTimeout(timer); signal?.removeEventListener("abort", abort); };
-          if (signal?.aborted) abort();
-          else signal?.addEventListener("abort", abort, { once: true });
-        },
-        cancel() { clean(); },
-      });
-      return new Response(stream, { headers });
-    },
+    fetch: wrap?.(fakeFetch) ?? fakeFetch,
   };
 };
 
@@ -173,7 +158,7 @@ interface Site {
   readonly gemini: ProviderDepsById["gemini"];
 }
 
-async function openSite(mode: Site["mode"], scratch: string): Promise<Result<Site, FailureCode>> {
+async function openSite(mode: Site["mode"], scratch: string, wrapDryFetch?: WrapDryFetch): Promise<Result<Site, FailureCode>> {
   const home = mode === "live" ? homedir() : join(scratch, "home");
   if (mode === "live") {
     const config = checkUserConfig(process.env, home);
@@ -192,7 +177,7 @@ async function openSite(mode: Site["mode"], scratch: string): Promise<Result<Sit
   const env = await dryConfigEnv(scratch, home, temp, port);
   const configPath = env["SUBSWITCH_CONFIG"];
   if (configPath === undefined) return err("setup_failed");
-  return ok({ home, port, configPath, mode, env, gemini: fakeGeminiDeps() });
+  return ok({ home, port, configPath, mode, env, gemini: fakeGeminiDeps(wrapDryFetch) });
 }
 
 const refusalHandler: ProviderHandler = {
@@ -201,11 +186,11 @@ const refusalHandler: ProviderHandler = {
 };
 const CLAUDE_PATHS = new Set(["/v1/messages", "/v1/messages/count_tokens"]);
 
-function cappedClaude(inner: AnthropicForwarder, site: Site, ledger: Ledger, session: () => boolean): AnthropicForwarder {
+export function cappedClaude(inner: AnthropicForwarder, mode: Site["mode"], ledger: Ledger, session: () => boolean): AnthropicForwarder {
   let calls = 0;
   const forward: AnthropicForwarder = (req, res, body) => {
     const path = (req.url ?? "").split("?")[0] ?? "";
-    if (site.mode !== "live" || !session() || req.method !== "POST" || !CLAUDE_PATHS.has(path) ||
+    if (mode !== "live" || !session() || req.method !== "POST" || !CLAUDE_PATHS.has(path) ||
       body?.kind !== "complete" || body.bytes.length > PROBE_BYTES || ledger.failure !== undefined || calls >= MAX_CLAUDE_CALLS) {
       ledger.refuse("cost_cap");
       refuseReply(res);
@@ -235,11 +220,8 @@ const parseObject = (text: string): Record<string, unknown> | undefined => {
   try { const value: unknown = JSON.parse(text); return isPlainObject(value) ? value : undefined; }
   catch { return undefined; }
 };
-const holdsToolResult = (body: Record<string, unknown>): boolean => Array.isArray(body["messages"]) && body["messages"].some((message) =>
-  isPlainObject(message) && Array.isArray(message["content"]) && message["content"].some((part) => isPlainObject(part) && part["type"] === "tool_result"));
-
 type Scope = RequestBudget & { geminiError: boolean; unauthorized: boolean };
-function openProxy(site: Site, ledger: Ledger, rows: ModelRow[], onProbeCancel: () => void) {
+function openProxy(site: Site, ledger: Ledger, rows: ModelRow[], readOutput: string) {
   const config = loadConfig({ configPath: site.configPath, env: {}, readFile: () => JSON.stringify({
     port: site.port,
     providers: { gemini: { requestTimeoutMs: REQUEST_MS, streamIdleTimeoutMs: REQUEST_MS } },
@@ -282,14 +264,18 @@ function openProxy(site: Site, ledger: Ledger, rows: ModelRow[], onProbeCancel: 
         return;
       }
       const inSession = phase === "session";
+      const results = checkToolResults(body, inSession ? readOutput : undefined);
+      if (!results.ok) {
+        ledger.refuse(results.error);
+        refuseReply(res);
+        return;
+      }
       const scope: Scope = { phase, model, tools: body["tools"] !== undefined || body["tool_choice"] !== undefined,
         deadline: Math.min(end, performance.now() + REQUEST_MS), geminiError: false, unauthorized: false,
-        onGenerate(signal) {
+        onGenerate() {
           if (inSession) {
             row.dispatches++;
-            row.toolRoundTrip ||= holdsToolResult(body);
-          } else if (raw.includes(CANCEL_PROMPT)) {
-            signal?.addEventListener("abort", onProbeCancel, { once: true });
+            row.toolRoundTrip ||= results.value;
           }
         },
         onUnauthorized() { scope.unauthorized = true; },
@@ -307,7 +293,7 @@ function openProxy(site: Site, ledger: Ledger, rows: ModelRow[], onProbeCancel: 
   };
   const proxy = createProxyServer({ ...deps.value, providers: {
     codex: refusalHandler, together: refusalHandler, kimi: refusalHandler, gemini,
-  }, forwardAnthropic: cappedClaude(deps.value.forwardAnthropic, site, ledger, () => phase === "session") });
+  }, forwardAnthropic: cappedClaude(deps.value.forwardAnthropic, site.mode, ledger, () => phase === "session") });
   return { proxy, capability: routing.actions.capability,
     startSession() { phase = "session"; end = performance.now() + SESSION_MS; } };
 }
@@ -317,7 +303,7 @@ const ACTION_END = /^\/__subswitch\/actions\/[a-f0-9-]{36}\/(complete|cancel)$/;
 const ACTION_INGRESS = /^\/__subswitch\/action\/[a-f0-9-]{36}\/ingress\/v1\/messages(?:\/count_tokens)?$/;
 type ActionEnd = "complete" | "cancel";
 
-function watchInbound(server: Server, ledger: Ledger) {
+export function watchInbound(server: Server, ledger: Ledger) {
   let phase: RequestBudget["phase"] = "probe";
   let calls = 0;
   let creating = false;
@@ -359,42 +345,24 @@ function watchInbound(server: Server, ledger: Ledger) {
   };
 }
 
-const PROBE_OUTPUT = Math.floor(CAPS.probe.output / CAPS.probe.generate);
-async function runProbes(port: number, model: string, ledger: Ledger, signal: AbortSignal, cancelled: () => boolean): Promise<Probe[]> {
-  const results: Probe[] = [];
-  for (const name of ProbeName.options) {
-    if (ledger.failure !== undefined) break;
-    const client = new AbortController();
-    let status: StatusClass = "none";
-    let passed = false;
-    try {
-      if (name === "cancel" && !ledger.reserveCancel().ok) break;
-      const response = await fetch(`http://127.0.0.1:${port}/v1/messages`, {
-        method: "POST", redirect: "error", signal: AbortSignal.any([signal, client.signal]),
-        headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" },
-        body: JSON.stringify({ model, max_tokens: name === "cancel" ? CAPS.probe.output : PROBE_OUTPUT, stream: name !== "json",
-          messages: [{ role: "user", content: name === "cancel" ? CANCEL_PROMPT : ASK }] }),
-      });
-      status = statusClass(response.status);
-      if (!response.ok) void response.body?.cancel().catch(() => undefined);
-      else if (name === "cancel") {
-        const first = await response.body?.getReader().read();
-        client.abort();
-        for (let attempt = 0; attempt < 100 && !cancelled() && !signal.aborted; attempt++) await sleep(50);
-        passed = first?.done === false && cancelled();
-      } else {
-        const reply = await readBoundedBody(response.body, PROBE_BYTES, signal);
-        const json = name === "json" ? parseObject(reply.text) : undefined;
-        passed = reply.complete && (name === "json"
-          ? json?.["model"] === model && json["type"] === "message"
-          : reply.text.includes("event: message_stop\n") && !reply.text.includes("event: error\n"));
-      }
-    } catch { /* The fixed status and verdict are the only evidence. */ }
-    finally { if (name === "cancel") client.abort(); }
-    results.push({ name, status, ok: passed });
-    if (!passed) break;
-  }
-  return results;
+async function runProbe(port: number, model: string, signal: AbortSignal): Promise<Probe> {
+  let status: StatusClass = "none";
+  let passed = false;
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/v1/messages`, {
+      method: "POST", redirect: "error", signal,
+      headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" },
+      body: JSON.stringify({ model, max_tokens: CAPS.probe.output, stream: true,
+        messages: [{ role: "user", content: ASK }] }),
+    });
+    status = statusClass(response.status);
+    if (!response.ok) void response.body?.cancel().catch(() => undefined);
+    else {
+      const reply = await readBoundedBody(response.body, PROBE_BYTES, signal);
+      passed = reply.complete && reply.text.includes("event: message_stop\n") && !reply.text.includes("event: error\n");
+    }
+  } catch { /* The fixed status and verdict are the only evidence. */ }
+  return { name: "stream", status, ok: passed };
 }
 
 const RUN_ACTION = [process.execPath, "--import", import.meta.resolve("tsx"), join(REPO_ROOT, "src/cli.ts"),
@@ -424,9 +392,9 @@ async function attachDry(site: Site, folder: string, models: readonly string[], 
 }
 
 async function exercise(site: Site, scratch: string, out: Out, report: Evidence, ledger: Ledger): Promise<FailureCode | null> {
-  // Detect cancellation on the product's signal, not on the caller's fetch alone.
-  let cancelled = false;
-  const setup = openProxy(site, ledger, report.models, () => { cancelled = true; });
+  const folder = await prepareClientFolder(scratch);
+  if (!folder.ok) return folder.error;
+  const setup = openProxy(site, ledger, report.models, folder.value.readOutput);
   if (setup === undefined) return "setup_failed";
   const { proxy } = setup;
   const directory = actionsDirectory(site.home);
@@ -438,24 +406,22 @@ async function exercise(site: Site, scratch: string, out: Out, report: Evidence,
     if (inbound === undefined || first === undefined) return "setup_failed";
     if (!(await listenServer(proxy, site.port, "127.0.0.1")).ok) return "listen_failed";
     const probeSignal = AbortSignal.any([ledger.signal, AbortSignal.timeout(PROBE_MS)]);
-    report.probes = await runProbes(site.port, first, ledger, probeSignal, () => cancelled);
-    if (report.probes.length !== ProbeName.options.length || report.probes.some((probe) => !probe.ok) || ledger.used.probe.load !== 1)
-      return "probe_failed";
+    const probe = await runProbe(site.port, first, probeSignal);
+    report.probes = [probe];
+    if (!probe.ok || ledger.used.probe.load !== 1) return "probe_failed";
     if (site.mode === "live") await sleep(COOLDOWN_MS, undefined, { signal: ledger.signal });
     if (ledger.signal.aborted) return "interrupted";
-    const folder = await prepareClientFolder(scratch, REPO_ROOT);
-    if (!folder.ok) return folder.error;
     unpublish = await publishActionControl(site.port, setup.capability, directory).catch(() => undefined);
     if (unpublish === undefined) return "control_failed";
     setup.startSession();
     const session = AbortSignal.any([ledger.signal, finish.signal, AbortSignal.timeout(SESSION_MS)]);
     const end = inbound.wait(session);
-    out(`Client folder: ${folder.value}`);
+    out(`Client folder: ${folder.value.path}`);
     const models = report.models.map((row) => row.model);
     if (site.mode === "live") {
-      out(`  live:    ${liveCommand(folder.value, site.configPath, models)}`);
+      out(`  live:    ${liveCommand(folder.value.path, site.configPath, models)}`);
       out(`Run the live command in a second Terminal now. The check waits up to ${SESSION_MS / 60_000} min.`);
-    } else if (!await attachDry(site, folder.value, models, session)) return "attach_failed";
+    } else if (!await attachDry(site, folder.value.path, models, session)) return "attach_failed";
     const outcome = await end;
     if (outcome === undefined) return "session_timeout";
     if (outcome !== "complete") return "action_not_completed";
@@ -474,7 +440,7 @@ async function exercise(site: Site, scratch: string, out: Out, report: Evidence,
 }
 
 const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
-export async function runCheck(args: GeminiArguments, out: Out): Promise<boolean> {
+export async function runCheck(args: GeminiArguments, out: Out, wrapDryFetch?: WrapDryFetch): Promise<boolean> {
   const report: Evidence = { success: false, failure: null, caps: createLedger().used, probes: [], models: makeRows(args.models), cleanupOk: true };
   let evidence: string | undefined;
   let scratch: string | undefined;
@@ -488,7 +454,7 @@ export async function runCheck(args: GeminiArguments, out: Out): Promise<boolean
       evidence = join(args.evidenceRoot, `gemini-${args.mode}-${new Date().toISOString().replaceAll(/[:.]/g, "-")}`);
       await mkdir(evidence, { mode: 0o700 }).catch((error: unknown) => { evidence = undefined; throw error; });
       scratch = await mkdtemp(join(await realpath(tmpdir()), `subswitch-gemini-${args.mode}-`));
-      const site = await openSite(args.mode, scratch);
+      const site = await openSite(args.mode, scratch, wrapDryFetch);
       report.failure = site.ok ? await exercise(site.value, scratch, out, report, ledger) : site.error;
     }
   } catch { report.failure ??= "setup_failed"; }
