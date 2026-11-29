@@ -4,7 +4,7 @@ import { finished, pipeline } from "node:stream/promises";
 import { test } from "node:test";
 import { aggregateFrames } from "../../src/codex-response.js";
 import { createCursorStream, type CursorStreamStop, type CursorToolRefusal } from "../../src/cursor-stream.js";
-import { assistant, builtins, CHAT_ID, init, liveTool, mcp, result, thinking, tool } from "../fixtures/cursor-events.js";
+import { assistant, builtins, CHAT_ID, init, LIVE_MCP_FIELDS, liveTool, mcp, result, thinking, tool } from "../fixtures/cursor-events.js";
 
 const wire = (...events: unknown[]): Buffer => Buffer.from(events.map((event) => JSON.stringify(event)).join("\n") + "\n");
 
@@ -436,9 +436,10 @@ test("records the type of each tool event field and every failed check, with no 
       model_call_id: "string", tool_call: "object", trace_id: "string" },
     toolCall: { toolCallId: "string", startedAtMs: "null", completedAtMs: "digits", hookAdditionalContexts: "array",
       mcpToolCall: "object" },
-    kind: { args: "object" },
+    kind: { args: "object", description: "string" },
     args: { providerIdentifier: "string", toolName: "string", args: "object", name: "string", toolCallId: "string",
-      argumentsRepaired: "boolean", skipApproval: "boolean" },
+      serverIdentifier: "string", smartModeApprovalOnly: "boolean", skipApproval: "boolean", argumentsRepaired: "boolean",
+      refuseSavedSecrets: "boolean", symbolicPathArguments: "array" },
     issues: [
       { schema: "event", code: "invalid_type", path: ["timestamp_ms"], keys: [] },
       { schema: "event", code: "unrecognized_keys", path: [], keys: ["trace_id"] },
@@ -458,6 +459,35 @@ test("records a missing metadata field as absent and keeps a bounded field list"
   assert.equal(Object.keys(refusal?.shape.event ?? {}).length, 16);
   assert.ok((refusal?.shape.issues.length ?? 0) <= 16);
 });
+
+test("names every mistyped MCP call field of one tool event in one refusal", async () => {
+  const read = liveTool("mcpToolCall", "fixture-call", mcp("Read", {}));
+  const call = { description: "Fixture call description.", args: { ...mcp("Read", {}), ...LIVE_MCP_FIELDS } };
+  const args = { ...call.args, name: "n".repeat(257), toolCallId: 1, serverIdentifier: 1, smartModeApprovalOnly: "no",
+    skipApproval: null, argumentsRepaired: 0, refuseSavedSecrets: "yes", symbolicPathArguments: {} };
+  const [refusal] = await refusalOf({ ...read, tool_call: { ...read.tool_call, mcpToolCall: { ...call, args } } });
+  assert.equal(refusal?.site, "mcp_args");
+  assert.deepEqual(refusal?.shape.issues.map(({ schema, path }) => [schema, ...path]), [
+    ["mcp_args", "name"], ["mcp_args", "toolCallId"], ["mcp_args", "serverIdentifier"], ["mcp_args", "smartModeApprovalOnly"],
+    ["mcp_args", "skipApproval"], ["mcp_args", "argumentsRepaired"], ["mcp_args", "refuseSavedSecrets"],
+    ["mcp_args", "symbolicPathArguments"],
+  ]);
+});
+
+for (const [name, change, site] of [
+  ["a description over 262144 characters", { description: "d".repeat(262_145) }, "payload"],
+  ["a non-string description", { description: 1 }, "payload"],
+  ["more than 64 symbolic path arguments", { args: { symbolicPathArguments: Array.from({ length: 65 }, () => "p") } }, "mcp_args"],
+  ["a server identifier over 256 characters", { args: { serverIdentifier: "s".repeat(257) } }, "mcp_args"],
+] as const) {
+  test(`refuses a live tool event with ${name}`, async () => {
+    const read = liveTool("mcpToolCall", "fixture-call", mcp("Read", {}));
+    const call = { description: "Fixture call description.", args: { ...mcp("Read", {}), ...LIVE_MCP_FIELDS } };
+    const payload = "args" in change ? { ...call, args: { ...call.args, ...change.args } } : { ...call, ...change };
+    const facts = await refusalOf({ ...read, tool_call: { ...read.tool_call, mcpToolCall: payload } });
+    assert.deepEqual(facts.map(({ site }) => site), [site]);
+  });
+}
 
 for (const [name, startedAtMs, completedAtMs] of [
   ["millisecond counts", 10, 11], ["fractions", 10.25, 11.5], ["int64 strings", "1764432000000", "1764432000001"],
@@ -486,10 +516,11 @@ for (const [name, startedAtMs, code] of [["null", null, "invalid_union"], ["a ne
   });
 }
 
-test("accepts the live tool event form with call IDs as one bridge tool call", async () => {
+test("accepts the full live tool event form as one bridge tool call", async () => {
   const stream = setup();
   const frames = connect(stream);
-  feed(stream, init, liveTool("mcpToolCall", "fixture-call", mcp("alpha", { key: "value" })));
+  feed(stream, init, liveTool("mcpToolCall", "fixture-call", mcp("alpha", { key: "value" })),
+    liveTool("mcpToolCall", "fixture-call", mcp("alpha", { key: "value" }), { success: {} }));
   stream.advance(150);
   await finish(stream);
   assert.deepEqual(stream.stops, [{ type: "tool_use" }]);

@@ -20,9 +20,21 @@ export const tool = (kind: string, id: string, args: unknown = {}, reply?: unkno
     startedAtMs: 10, hookAdditionalContexts: [], ...(reply === undefined ? {} : { completedAtMs: 11 }) },
 });
 
-/** The live CLI form (run 5, 2026-11-29): the event also carries `call_id` and `model_call_id`. */
-export const liveTool = (kind: string, id: string, args: unknown = {}, reply?: unknown) =>
-  ({ ...tool(kind, id, args, reply), call_id: `${id}-call`, model_call_id: "fixture-model-call" });
+/** The extra MCP call fields of the live CLI (run 7, 2026-11-30). */
+export const LIVE_MCP_FIELDS = { smartModeApprovalOnly: false, serverIdentifier: "fixture-server", symbolicPathArguments: [],
+  refuseSavedSecrets: true } as const;
+
+/**
+ * The live CLI form (runs 5 to 7): the event carries `call_id` and `model_call_id`, the kind payload a `description`,
+ * an MCP call the LIVE_MCP_FIELDS, and the metadata timestamps int64 strings.
+ */
+export const liveTool = (kind: string, id: string, args: unknown = {}, reply?: unknown) => ({
+  type: "tool_call", subtype: reply === undefined ? "started" : "completed", session_id: CHAT_ID,
+  call_id: `${id}-call`, model_call_id: "fixture-model-call",
+  tool_call: { [kind]: { args: kind === "mcpToolCall" && typeof args === "object" && args !== null ? { ...args, ...LIVE_MCP_FIELDS } : args,
+    description: "Fixture call description.", ...(reply === undefined ? {} : { result: reply }) }, toolCallId: id,
+  startedAtMs: "1764432000000", hookAdditionalContexts: [], ...(reply === undefined ? {} : { completedAtMs: "1764432000001" }) },
+});
 
 export const mcp = (name: string, args: unknown, providerIdentifier = "subswitch_cursor_bridge") => ({
   providerIdentifier, toolName: name, name: `${providerIdentifier}-${name}`, args,

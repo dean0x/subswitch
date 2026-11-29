@@ -77,7 +77,7 @@ export interface CursorToolRefusal extends RefusalPath { readonly shape: CursorT
 const NAME_LIKE = /^[A-Za-z0-9_.:-]{1,64}$/;
 const MAX_FACT_NAMES = 8;
 const MAX_SHAPE_FIELDS = 16;
-const MAX_CHECK_ISSUES = 4;
+const MAX_CHECK_ISSUES = 12;
 const nameLike = (values: readonly unknown[]): string[] => values.map(String).filter((value) => NAME_LIKE.test(value))
   .slice(0, MAX_FACT_NAMES);
 const issueFact = (issue: z.core.$ZodIssue | undefined, keys: readonly unknown[] = []): SchemaFact => ({
@@ -115,10 +115,22 @@ const toolEvent = z.strictObject({ type: z.literal("tool_call"), subtype: z.enum
   session_id: session, timestamp_ms: timestamp, call_id: callId, model_call_id: callId, tool_call: jsonObject });
 const toolMetadata = z.strictObject({ toolCallId: z.string().min(1).max(256), startedAtMs: metadataTime,
   completedAtMs: metadataTime, hookAdditionalContexts: z.array(z.unknown()).optional() });
-const started = z.strictObject({ args: jsonObject });
-const completed = z.strictObject({ args: jsonObject, result: z.unknown() });
+/**
+ * Run 7 (2026-11-30) showed the live kind payload `description` and the MCP call fields below. The relay reads only
+ * `providerIdentifier`, `toolName` and `args`; it checks the type and a bound of the others. A tool description that the
+ * relay passes to the CLI can be long, so the description bound is 256 Ki characters.
+ */
+const MAX_DESCRIPTION_CHARS = 262_144;
+const description = z.string().max(MAX_DESCRIPTION_CHARS).optional();
+const started = z.strictObject({ args: jsonObject, description });
+const completed = z.strictObject({ args: jsonObject, description, result: z.unknown() });
+const cliName = z.string().max(256).optional();
+const flag = z.boolean().optional();
+/** Loose: an MCP call field that the CLI adds later does not stop a run. The relay never reads one. */
 const mcpArgs = z.looseObject({ providerIdentifier: z.literal(CURSOR_MCP_SERVER_NAME),
-  toolName: z.string().min(1).max(128), args: jsonObject });
+  toolName: z.string().min(1).max(128), args: jsonObject, name: cliName, toolCallId: cliName, serverIdentifier: cliName,
+  smartModeApprovalOnly: flag, skipApproval: flag, argumentsRepaired: flag, refuseSavedSecrets: flag,
+  symbolicPathArguments: z.array(z.unknown()).max(64).optional() });
 const lookupArgs = z.looseObject({ providerIdentifier: z.literal(CURSOR_MCP_SERVER_NAME).optional() });
 const METADATA_NAMES = Object.keys(toolMetadata.shape);
 

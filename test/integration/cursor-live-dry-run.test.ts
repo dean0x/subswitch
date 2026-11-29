@@ -102,7 +102,7 @@ it("stops the check on a non-bridge tool event and does not retry", async (t) =>
             model_call_id: "absent", tool_call: "object" },
           toolCall: { toolCallId: "string", startedAtMs: "integer", completedAtMs: "absent", hookAdditionalContexts: "array",
             readToolCall: "object" },
-          kind: { args: "object" }, args: {}, issues: [] } } } },
+          kind: { args: "object", description: "absent" }, args: {}, issues: [] } } } },
   ]);
   assert.equal((await site.trace()).filter(({ kind }) => kind === "-p").length, 1);
 });
