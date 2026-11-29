@@ -92,7 +92,8 @@ for (const [name, response] of [["byte cap", `Logged in\n${"x".repeat(257 * 1024
     const { cursorRunner, signals } = fixture({ ...replies, status: response });
     const { code, report } = await examine(cursorRunner);
     assert.match(report, /cursor sign-in: +WARN .*unknown/);
-    assert.deepEqual(signals, [[12345, "SIGTERM"]]);
+    // Version and models probe on normal close. Only status receives SIGTERM.
+    assert.deepEqual(signals, [[12345, 0], [12345, "SIGTERM"], [12345, 0]]);
     assert.equal(code, 0);
   });
 }
