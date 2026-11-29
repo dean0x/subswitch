@@ -1,6 +1,8 @@
 // Model registry and resolver for subswitch.
 import { isTogetherModelId, TOGETHER_MODELS } from "./together-models.js";
 import { KIMI_MODELS } from "./kimi-models.js";
+import { CURSOR_MODEL_QUALIFIER, isCursorModelId } from "./cursor-models.js";
+import { CURSOR_ERRORS } from "./cursor-errors.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -124,7 +126,7 @@ export interface RoutingTableBuild {
  * - resolved: name mapped to a concrete destination.
  * - ambiguous: family name claimed by multiple providers; caller should error with provider list.
  * - unresolved: name not found.
- * - invalid_qualified: a Together-qualified name with a malformed id.
+ * - invalid_qualified: a Cursor- or Together-qualified name with a malformed id.
  * - unknown_qualifier: name looks like provider:id but the prefix is not in PROVIDER_IDS.
  *   Distinguishable from unresolved so Phase D can emit "unknown provider 'X'" vs "unknown model".
  */
@@ -688,6 +690,20 @@ export const buildRoutingTable = (
 // Request-time resolver (Phase B)
 // ---------------------------------------------------------------------------
 
+const INVALID_QUALIFIED_MODEL_ERRORS = {
+  cursor: CURSOR_ERRORS.bad_id,
+  together: {
+    status: 400, type: "invalid_request_error", headers: {},
+    text: "Invalid model id after the together: qualifier.",
+  },
+} as const;
+
+/** Return a fixed reply for an invalid_qualified resolution without using the id. */
+export const invalidQualifiedModelError = (name: string | undefined) =>
+  name?.startsWith(CURSOR_MODEL_QUALIFIER)
+    ? INVALID_QUALIFIED_MODEL_ERRORS.cursor
+    : INVALID_QUALIFIED_MODEL_ERRORS.together;
+
 /**
  * Resolve a model name to a concrete destination using a pre-built routing table.
  *
@@ -709,8 +725,10 @@ export const buildRoutingTable = (
  * contains a colon (e.g. "llama3:8b") wins without ever reaching rule 3.
  */
 export const resolveModel = (table: RoutingTable, name: string): ModelResolution => {
-  if (name.startsWith("cursor:")) {
-    return { kind: "resolved", target: { id: name.slice("cursor:".length), provider: "cursor" } };
+  if (name.startsWith(CURSOR_MODEL_QUALIFIER)) {
+    const id = name.slice(CURSOR_MODEL_QUALIFIER.length);
+    if (!isCursorModelId(id)) return { kind: "invalid_qualified" };
+    return { kind: "resolved", target: { id, provider: "cursor" } };
   }
 
   // Rule 1: exact id — ALWAYS wins (ADR-005)

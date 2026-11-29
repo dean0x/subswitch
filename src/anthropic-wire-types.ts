@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { CURSOR_MODEL_QUALIFIER } from "./cursor-models.js";
 
 // ---------------------------------------------------------------------------
 // Anthropic Messages API (inbound). Tolerant: passthrough everywhere so fields
@@ -39,8 +40,8 @@ export type AnthropicRequest = z.infer<typeof AnthropicRequestSchema>;
 export type AnthropicMessage = z.infer<typeof AnthropicMessageSchema>;
 export type AnthropicTool = z.infer<typeof AnthropicToolSchema>;
 
-// Pass Together-qualified names to the resolver, even if the id exceeds its limit.
-// The resolver must distinguish a malformed Together name from a missing model.
+// Pass Cursor- and Together-qualified names to the resolver even if the ID is too long.
+// The resolver must distinguish a malformed qualified name from a missing model.
 export const ModelPeekSchema = z.object({
-  model: z.string().max(200).or(z.string().startsWith("together:")),
+  model: z.string().max(200).or(z.string().startsWith("together:")).or(z.string().startsWith(CURSOR_MODEL_QUALIFIER)),
 });

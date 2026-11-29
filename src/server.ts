@@ -31,6 +31,7 @@ import { ModelPeekSchema } from "./anthropic-wire-types.js";
 import { drainRejectedUpload, respondJson } from "./provider-transport.js";
 import {
   buildRoutingTable,
+  invalidQualifiedModelError,
   resolveModel as resolveModelFromTable,
   MODEL_REGISTRY,
   routableModelCount,
@@ -756,9 +757,9 @@ export const createProxyServer = (deps: ServerDeps): Server => {
 
         case "invalid_qualified": {
           route = "invalid_qualified";
+          const { status, type, text, headers } = invalidQualifiedModelError(model);
           model = undefined;
-          res.writeHead(400, synthesizedHeaders());
-          res.end(toAnthropicErrorBody("invalid_request_error", "Invalid model id after the together: qualifier."));
+          respondJson(res, status, toAnthropicErrorBody(type, text), headers);
           if (ingest.value.kind === "over_window") drainRejectedUpload(req);
           return;
         }
