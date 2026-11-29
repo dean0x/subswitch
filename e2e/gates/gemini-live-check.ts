@@ -69,7 +69,7 @@ const PROJECT = "test-data-project";
 const TEST_REPLY = "test-data-reply";
 const CANCEL_TEXT = "test-data-cancel";
 
-/** Test data only. No verified Google wire fields or Keychain I/O. */
+/** Test data only. No live provider or Keychain I/O. */
 const fakeUpstream = () => {
   const access = `test-data-access-${randomUUID()}`;
   const record = { token: { access_token: access, refresh_token: `test-data-refresh-${randomUUID()}`, expiry: "2099-01-01T00:00:00Z" } };
@@ -80,13 +80,13 @@ const fakeUpstream = () => {
   let cancelled = false;
   const transport: typeof fetch = async (input, init) => {
     if (new Headers(init?.headers).get("authorization") !== `Bearer ${access}`) return new Response(null, { status: 401 });
-    if (input === BOOTSTRAP_URL) return Response.json({ fixtureProject: PROJECT });
+    if (input === BOOTSTRAP_URL) return Response.json({ cloudaicompanionProject: PROJECT });
     if (input !== GENERATE_URL || typeof init?.body !== "string") return new Response(null, { status: 404 });
     const body: unknown = JSON.parse(init.body);
     if (!isPlainObject(body) || body["project"] !== PROJECT) return new Response(null, { status: 400 });
     const frame = (finish: boolean) => `data: ${JSON.stringify({ response: { candidates: [{
       content: { parts: [{ text: TEST_REPLY }] }, ...(finish ? { finishReason: "STOP" } : {}),
-    }] } })}\n\n`;
+    }], usageMetadata: { promptTokenCount: 2, candidatesTokenCount: 1, thoughtsTokenCount: 0, totalTokenCount: 3 } } })}\n\n`;
     const headers = { "content-type": "text/event-stream" };
     if (!init.body.includes(CANCEL_TEXT)) return new Response(frame(true), { headers });
     let clean = () => {};
@@ -104,9 +104,7 @@ const fakeUpstream = () => {
     });
     return new Response(stream, { headers });
   };
-  const extractProjectId = (value: unknown): string | undefined =>
-    isPlainObject(value) && value["fixtureProject"] === PROJECT ? PROJECT : undefined;
-  return { reader, transport, extractProjectId, get cancelled() { return cancelled; } };
+  return { reader, transport, get cancelled() { return cancelled; } };
 };
 
 async function openDrySite(scratch: string) {
@@ -135,11 +133,11 @@ function openProxy(site: DrySite, ledger: ReturnType<typeof createLedger>) {
   if (!config.ok || !config.value.config.providers.gemini.optedIn) return undefined;
   const budget = new AsyncLocalStorage<RequestBudget>();
   const refuseNetwork: typeof fetch = async () => { ledger.refuse("broken_cap"); throw new Error("broken_cap"); };
-  const { reader, extractProjectId, transport } = site.fake;
+  const { reader, transport } = site.fake;
   const deps = buildDeps(config.value.config, noopLogger, {
     fetchImpl: refuseNetwork,
     providerDeps: {
-      gemini: { reader, extractProjectId, fetch: cappedFetch(ledger, () => budget.getStore(), transport) },
+      gemini: { reader, fetch: cappedFetch(ledger, () => budget.getStore(), transport) },
       together: { env: {}, platform: "linux", exec: async () => { throw new Error("unexpected_reader"); }, setTimer: () => () => {} },
     },
   });

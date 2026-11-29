@@ -1,8 +1,9 @@
 import { isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
+import { z } from "zod";
 import { abortable } from "./abortable.js";
 import { decodeBody } from "./content-encoding.js";
-import { GEMINI_BOOTSTRAP_PATH, GEMINI_DEFAULT_HOST } from "./gemini-constants.js";
+import { GEMINI_BOOTSTRAP_PATH, GEMINI_DEFAULT_HOST, GEMINI_USER_AGENT } from "./gemini-constants.js";
 import type { GeminiAccountBlockLatch, GeminiPrepareCode } from "./gemini-errors.js";
 import type { ProviderCredential } from "./provider-auth.js";
 import { err, ok, type Result } from "./result.js";
@@ -15,16 +16,15 @@ const MAX_DECODED_BYTES = 256 * 1024;
 const MAX_LINEAGES = 16;
 const DEADLINE = Symbol("Gemini bootstrap deadline");
 
-// Synthetic request body for tests that inject a project extractor.
-const FIXTURE_BOOTSTRAP_BODY = "{}";
+const BOOTSTRAP_BODY = '{"metadata":{"ideType":"ANTIGRAVITY"}}';
+// VERIFIED-LIVE field name. The character set and limits are REPORTED.
+const ProjectSchema = z.object({ cloudaicompanionProject: z.string().regex(/^[a-z][a-z0-9-]{5,62}$/) });
 
 export interface GeminiBootstrapDeps {
   readonly accountBlock: GeminiAccountBlockLatch;
   /** The transport must expose raw body bytes. Standard fetch can decode them before the cap. */
   readonly fetchRaw: typeof fetch;
   readonly clock: { readonly schedule: (onDeadline: () => void, delayMs: number) => () => void };
-  /** The codec returns a validated project ID. Offline tests can supply a synthetic codec. */
-  readonly extractProjectId?: (body: unknown) => string | undefined;
 }
 
 type Credential = ProviderCredential<"gemini">;
@@ -71,15 +71,14 @@ const readWire = async (response: Response, signal: AbortSignal): Promise<Buffer
   }
 };
 
-export const createGeminiBootstrap = ({ accountBlock, fetchRaw, clock, extractProjectId }: GeminiBootstrapDeps) => {
+export const createGeminiBootstrap = ({ accountBlock, fetchRaw, clock }: GeminiBootstrapDeps) => {
   const entries = new Map<string, Entry>();
 
   const exchange = async (access: string, signal: AbortSignal): Promise<ProjectResult> => {
-    // [D4] Keep live bootstrap off until the request body and project field are qualified.
-    if (extractProjectId === undefined) return failed("bootstrap_project");
     const response = await fetchRaw(LOAD_CODE_ASSIST_URL, {
-      method: "POST", redirect: "error", signal, body: FIXTURE_BOOTSTRAP_BODY,
-      headers: { authorization: `Bearer ${access}`, "content-type": "application/json", "accept-encoding": "identity" },
+      method: "POST", redirect: "error", signal, body: BOOTSTRAP_BODY,
+      headers: { authorization: `Bearer ${access}`, "user-agent": GEMINI_USER_AGENT,
+        "content-type": "application/json", "accept-encoding": "identity" },
     });
     // A refusal applies to the account even if the last waiter has left.
     if (response.status === 403) {
@@ -106,8 +105,8 @@ export const createGeminiBootstrap = ({ accountBlock, fetchRaw, clock, extractPr
       const decoded = await decodeBody(raw, response.headers.get("content-encoding") ?? undefined, MAX_DECODED_BYTES);
       if (signal.aborted || !isUtf8(decoded)) return failed("bootstrap_response");
       const body: unknown = JSON.parse(decoded.toString("utf8"));
-      const project = extractProjectId(body);
-      return project === undefined ? failed("bootstrap_project") : ok(project);
+      const project = ProjectSchema.safeParse(body);
+      return project.success ? ok(project.data.cloudaicompanionProject) : failed("bootstrap_project");
     } catch {
       return failed("bootstrap_response");
     }

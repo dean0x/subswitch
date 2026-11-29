@@ -5,7 +5,7 @@ import { PassThrough } from "node:stream";
 import { it } from "node:test";
 import { gzipSync } from "node:zlib";
 import { createGeminiAuth } from "../../src/gemini-auth.js";
-import { createGeminiBootstrap, type GeminiBootstrapDeps } from "../../src/gemini-bootstrap.js";
+import { createGeminiBootstrap } from "../../src/gemini-bootstrap.js";
 import { createGeminiAccountBlockLatch, geminiPrepareErrorCodes } from "../../src/gemini-errors.js";
 import type { ProviderCredential } from "../../src/provider-auth.js";
 import { err, ok } from "../../src/result.js";
@@ -19,20 +19,20 @@ const credential = (access: string): ProviderCredential<"gemini"> => ({
 const first = credential("fixture-first");
 const second = credential("fixture-second");
 const failed = (errorCode: string) => err({ kind: "failed", errorCode });
-const validProject = (body: unknown) => body === project ? project : undefined;
 const activeSignal = () => new AbortController().signal;
-const projectResponse = () => Response.json(project);
+const projectBody = (id = project) => ({ cloudaicompanionProject: id });
+const projectResponse = () => Response.json(projectBody());
 const deferred = <T>() => {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((done) => { resolve = done; });
   return { promise, resolve };
 };
 
-const rig = (fetchRaw: typeof fetch, extractProjectId?: GeminiBootstrapDeps["extractProjectId"]) => {
+const rig = (fetchRaw: typeof fetch) => {
   const accountBlock = createGeminiAccountBlockLatch();
   const deadlines = new Map<() => void, number>();
   const bootstrap = createGeminiBootstrap({
-    accountBlock, fetchRaw, ...(extractProjectId === undefined ? {} : { extractProjectId }),
+    accountBlock, fetchRaw,
     clock: { schedule: (fn, ms) => { deadlines.set(fn, ms); return () => { deadlines.delete(fn); }; } },
   });
   return { ...bootstrap, accountBlock, deadlines };
@@ -48,8 +48,8 @@ it("shares one bootstrap per token and reuses each project for the same token", 
     assert.equal(headers.has("x-fixture-client-session"), false);
     const bearer = headers.get("authorization");
     calls.push(String(bearer));
-    return Response.json(bearer === "Bearer fixture-first" ? "first-project" : "second-project");
-  }, (body) => typeof body === "string" ? body : undefined);
+    return Response.json(projectBody(bearer === "Bearer fixture-first" ? "first-project" : "second-project"));
+  });
 
   const sameToken = { ...first, authHeaders: { ...first.authHeaders, "x-fixture-client-session": "local-session" } };
   const results = await Promise.all([sameToken, first, second, second].map((c) => loadProject(c, activeSignal())));
@@ -61,7 +61,7 @@ it("shares one bootstrap per token and reuses each project for the same token", 
 it("refuses a new lineage at the flight limit but accepts it after a flight ends", async (t) => {
   const { promise, resolve } = deferred<void>();
   const fetchRaw = t.mock.fn(async () => { await promise; return projectResponse(); });
-  const { loadProject } = rig(fetchRaw, validProject);
+  const { loadProject } = rig(fetchRaw);
   const pending = Array.from({ length: 16 }, (_, i) => loadProject(credential(`fixture-${i}`), activeSignal()));
   const extra = loadProject(first, activeSignal());
   await Promise.resolve();
@@ -74,46 +74,59 @@ it("refuses a new lineage at the flight limit but accepts it after a flight ends
   assert.equal(fetchRaw.mock.callCount(), 17);
 });
 
-it("does not send a bootstrap request without a project extractor", async (t) => {
-  const fetchRaw = t.mock.fn(async () => projectResponse());
-  assert.deepEqual(await rig(fetchRaw).loadProject(first, activeSignal()), failed("bootstrap_project"));
-  assert.equal(fetchRaw.mock.callCount(), 0);
-
-  assert.deepEqual(await rig(fetchRaw, validProject).loadProject(first, activeSignal()), ok(project));
+it("sends the exact loadCodeAssist body and reads the top-level project", async (t) => {
+  const fetchRaw = t.mock.fn<typeof fetch>(async () => Response.json({ cloudaicompanionProject: project }));
+  assert.deepEqual(await rig(fetchRaw).loadProject(first, activeSignal()), ok(project));
   assert.equal(fetchRaw.mock.callCount(), 1);
+  const [url, init] = fetchRaw.mock.calls[0]?.arguments ?? [];
+  assert.equal(url, endpoint);
+  assert.equal(init?.body, '{"metadata":{"ideType":"ANTIGRAVITY"}}');
+  assert.equal(new Headers(init?.headers).get("user-agent"),
+    "antigravity/cli/1.5.20 (aidev_client; os_type=darwin; arch=arm64; cl=1031873201; auth_method=consumer)");
+});
+
+it("accepts the project length boundaries and refuses malformed IDs with a fixed code", async () => {
+  for (const id of ["a-1234", `a${"0".repeat(62)}`]) {
+    const { loadProject } = rig(async () => Response.json({ cloudaicompanionProject: id }));
+    assert.deepEqual(await loadProject(first, activeSignal()), ok(id));
+  }
+  for (const id of [undefined, 123456, "a1234", `a${"0".repeat(63)}`, "1project", "Aproject", "a_project", "project\n"]) {
+    const { loadProject } = rig(async () => Response.json({ cloudaicompanionProject: id, project }));
+    assert.deepEqual(await loadProject(first, activeSignal()), failed("bootstrap_project"));
+  }
 });
 
 it("refuses an oversized compressed body without a content length", async () => {
   // Gzip headers can carry a large comment even when the decoded body is small.
-  const gzip = gzipSync(JSON.stringify(project));
+  const gzip = gzipSync(JSON.stringify(projectBody()));
   gzip[3] = 0x10;
   const raw = Buffer.concat([gzip.subarray(0, 10), Buffer.alloc(64 * 1024, 0x61), Buffer.from([0]), gzip.subarray(10)]);
   const { loadProject } = rig(async () => new Response(new Uint8Array(raw), {
     headers: { "content-encoding": "gzip" },
-  }), validProject);
+  }));
   assert.deepEqual(await loadProject(first, activeSignal()), failed("bootstrap_response"));
 });
 
 it("refuses an oversized decoded body", async () => {
-  const raw = gzipSync(JSON.stringify(project) + " ".repeat(256 * 1024));
+  const raw = gzipSync(JSON.stringify(projectBody()) + " ".repeat(256 * 1024));
   const { loadProject } = rig(async () => new Response(new Uint8Array(raw), {
     headers: { "content-encoding": "gzip" },
-  }), validProject);
+  }));
   assert.deepEqual(await loadProject(first, activeSignal()), failed("bootstrap_response"));
 });
 
 it("decodes a small raw gzip reply within the two bounds", async () => {
-  const raw = gzipSync(JSON.stringify(project));
+  const raw = gzipSync(JSON.stringify(projectBody()));
   const { loadProject } = rig(async () => new Response(new Uint8Array(raw), {
     headers: { "content-encoding": "gzip" },
-  }), validProject);
+  }));
   assert.deepEqual(await loadProject(first, activeSignal()), ok(project));
 });
 
 it("refuses a redirect reply without a second call", async (t) => {
   const fetchRaw = t.mock.fn(async (_url: unknown, _init?: RequestInit) =>
     Response.redirect(`https://foreign.invalid/${project}`, 307));
-  const { loadProject } = rig(fetchRaw, validProject);
+  const { loadProject } = rig(fetchRaw);
   assert.deepEqual(await loadProject(first, activeSignal()), failed("bootstrap_transport"));
   assert.equal(fetchRaw.mock.calls[0]?.arguments[1]?.redirect, "error");
   assert.equal(fetchRaw.mock.callCount(), 1);
@@ -127,7 +140,7 @@ it("ends a hung fetch at 10 seconds and drops its flight", async (t) => {
     if (++calls === 1) return new Promise(() => {});
     return projectResponse();
   });
-  const { loadProject, deadlines } = rig(fetchRaw, validProject);
+  const { loadProject, deadlines } = rig(fetchRaw);
   const pending = loadProject(first, activeSignal());
   await Promise.resolve();
   assert.deepEqual([...deadlines.values()], [10_000]);
@@ -144,7 +157,7 @@ it("cancels a body that does not finish by the deadline", async () => {
   const { loadProject, deadlines } = rig(async () => new Response(new ReadableStream<Uint8Array>({
     pull() { onRead(); return new Promise(() => {}); },
     cancel() { cancelled = true; },
-  }, { highWaterMark: 0 })), validProject);
+  }, { highWaterMark: 0 })));
   const pending = loadProject(first, activeSignal());
   await started;
   for (const fire of deadlines.keys()) fire();
@@ -158,7 +171,7 @@ it("cancels a lone request and does not use the transport for pre-aborted reques
     sentSignal = init?.signal;
     return new Promise(() => {});
   });
-  const { loadProject, deadlines } = rig(fetchRaw, validProject);
+  const { loadProject, deadlines } = rig(fetchRaw);
   const request = new AbortController();
   const pending = loadProject(first, request.signal);
   await Promise.resolve();
@@ -173,7 +186,7 @@ it("cancels a lone request and does not use the transport for pre-aborted reques
 it("does not cancel a flight while another request waits for it", async (t) => {
   const { promise, resolve } = deferred<Response>();
   const fetchRaw = t.mock.fn<typeof fetch>(async () => promise);
-  const { loadProject } = rig(fetchRaw, validProject);
+  const { loadProject } = rig(fetchRaw);
   const request = new AbortController();
   const cancelled = loadProject(first, request.signal);
   const waiting = loadProject(first, activeSignal());
@@ -186,7 +199,7 @@ it("does not cancel a flight while another request waits for it", async (t) => {
 
 it("keeps a bootstrap account refusal even after the caller leaves", async () => {
   const { promise, resolve } = deferred<Response>();
-  const { loadProject, accountBlock } = rig(async () => promise, validProject);
+  const { loadProject, accountBlock } = rig(async () => promise);
   const client = new AbortController();
   const waiting = loadProject(first, client.signal);
   await Promise.resolve();
@@ -200,14 +213,14 @@ it("keeps a bootstrap account refusal even after the caller leaves", async () =>
 
 it("does not cache a 401 from loadCodeAssist", async () => {
   let calls = 0;
-  const { loadProject } = rig(async () => ++calls === 1 ? new Response(null, { status: 401 }) : projectResponse(), validProject);
+  const { loadProject } = rig(async () => ++calls === 1 ? new Response(null, { status: 401 }) : projectResponse());
   assert.deepEqual(await loadProject(first, activeSignal()), err({ kind: "unauthorized" }));
   assert.deepEqual(await loadProject(first, activeSignal()), ok(project));
 });
 
 it("drops only the rejected lineage when the generate path invalidates a project", async (t) => {
   const fetchRaw = t.mock.fn(async () => projectResponse());
-  const { loadProject, invalidate } = rig(fetchRaw, validProject);
+  const { loadProject, invalidate } = rig(fetchRaw);
   assert.deepEqual(await loadProject(first, activeSignal()), ok(project));
   assert.deepEqual(await loadProject(second, activeSignal()), ok(project));
   invalidate(first);
@@ -220,11 +233,11 @@ it("does not put a project from an invalidated flight back in the cache", async 
   const { promise, resolve } = deferred<Response>();
   let calls = 0;
   const fetchRaw = t.mock.fn<typeof fetch>(async () => ++calls === 1 ? promise : projectResponse());
-  const { loadProject, invalidate } = rig(fetchRaw, validProject);
+  const { loadProject, invalidate } = rig(fetchRaw);
   const old = loadProject(first, activeSignal());
   await Promise.resolve();
   invalidate(first);
-  resolve(Response.json("stale-project"));
+  resolve(Response.json(projectBody("stale-project")));
   assert.deepEqual(await old, failed("bootstrap_cancelled"));
   assert.deepEqual(await loadProject(first, activeSignal()), ok(project));
   assert.equal(fetchRaw.mock.callCount(), 2);
@@ -234,7 +247,7 @@ for (const body of ['{"fixture":"TOS_VIOLATION"}', "not JSON"]) {
   it(`blocks later Google calls and credential reads after a 403 with ${body}`, async (t) => {
     let calls = 0;
     const fetchRaw = t.mock.fn(async () => ++calls === 1 ? projectResponse() : new Response(body, { status: 403 }));
-    const { accountBlock, loadProject } = rig(fetchRaw, validProject);
+    const { accountBlock, loadProject } = rig(fetchRaw);
     const probe = t.mock.fn(async () => err("missing" as const));
     const readSecret = t.mock.fn(async () => err("missing" as const));
     const auth = createGeminiAuth({
@@ -254,7 +267,7 @@ for (const body of ['{"fixture":"TOS_VIOLATION"}', "not JSON"]) {
 }
 
 const translatedResponse = async (fetchRaw: typeof fetch, upstream: typeof fetch) => {
-  const { loadProject } = rig(fetchRaw, validProject);
+  const { loadProject } = rig(fetchRaw);
   const res = new ServerResponse(new IncomingMessage(new Socket()));
   const fields: unknown[] = [];
   let reply: unknown;

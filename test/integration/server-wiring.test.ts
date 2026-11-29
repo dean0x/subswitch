@@ -45,7 +45,7 @@ const geminiReader = (calls: string[]) => {
   });
 };
 
-it("starts Gemini without I/O and sends nothing without a project extractor", async (t) => {
+it("starts Gemini without I/O and stops after a bootstrap reply with no project field", async (t) => {
   const calls: string[] = [];
   const codes: string[] = [];
   const proxy = await startSubswitch(geminiConfig, {
@@ -65,7 +65,7 @@ it("starts Gemini without I/O and sends nothing without a project extractor", as
   assert.equal(reply.status, 500);
   assert.deepEqual(await reply.json(), { type: "error", error: { type: "api_error", message: "Gemini could not prepare the request. Check for a Subswitch update." } });
   assert.deepEqual(codes, ["bootstrap_project"]);
-  assert.deepEqual(calls, ["probe", "readSecret"]);
+  assert.deepEqual(calls, ["probe", "readSecret", `${geminiOrigin}/v1internal:loadCodeAssist`]);
 });
 
 it("keeps Gemini bootstrap response bytes raw and does not follow a redirect", async (t) => {
@@ -118,7 +118,7 @@ it("refuses Gemini reader and fetch calls unless the test injects them", async (
 it("maps only the vetted Gemini origin to the fake upstream through the injected fetch", async (t) => {
   const project = "fixture-project";
   const upstream = await startFakeUpstream((_req, res) => {
-    res.end(JSON.stringify({ project }));
+    res.end(JSON.stringify({ cloudaicompanionProject: project }));
   });
   t.after(upstream.close);
   const urls: string[] = [];
@@ -131,8 +131,6 @@ it("maps only the vetted Gemini origin to the fake upstream through the injected
       urls.push(url.pathname + url.search);
       return fetch(upstream.url + url.pathname + url.search, init);
     },
-    extractProjectId: (value) => typeof value === "object" && value !== null && "project" in value && value.project === project
-      ? project : undefined,
   } } });
   t.after(proxy.close);
   const response = await sendGemini(proxy.url);

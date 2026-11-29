@@ -42,7 +42,7 @@ class ClientResponse extends EventEmitter {
   end(chunk = "") { this.write(chunk); this.writableFinished = true; }
 }
 
-const rig = (generate: typeof fetch, overrides: Partial<GeminiHandlerDeps> = {}, qualify = true) => {
+const rig = (generate: typeof fetch, overrides: Partial<GeminiHandlerDeps> = {}, projectId = project) => {
   const accountBlock = createGeminiAccountBlockLatch();
   const logs: unknown[] = [];
   const calls: { url: string; init: RequestInit | undefined }[] = [];
@@ -59,10 +59,12 @@ const rig = (generate: typeof fetch, overrides: Partial<GeminiHandlerDeps> = {},
     },
   });
   const handler = createGeminiHandler({ provider, auth, accountBlock, logger, signatures: new ReasoningCache(8, 4096, true),
-    fetchRaw: async (url, init) => { calls.push({ url: String(url), init }); return Response.json(project); },
+    fetchRaw: async (url, init) => {
+      calls.push({ url: String(url), init });
+      return Response.json({ cloudaicompanionProject: projectId });
+    },
     fetchImpl: async (url, init) => { calls.push({ url: String(url), init }); return generate(url, init); },
-    clock: { schedule: () => () => undefined },
-    ...(qualify ? { extractProjectId: (value: unknown) => value === project ? project : undefined } : {}), ...overrides,
+    clock: { schedule: () => () => undefined }, ...overrides,
   });
   const send = async (body: Record<string, unknown> = request) => {
     const res = new ClientResponse();
@@ -102,12 +104,13 @@ it("rejects an image or a missing signature before any Keychain read or HTTP cal
   assert.deepEqual(calls, []);
 });
 
-it("sends neither bootstrap nor generate without a project extractor", async () => {
-  const { send, calls, logs } = rig(async () => reply(), {}, false);
+it("does not send generate or expose the project if bootstrap returns an invalid ID", async () => {
+  const { send, calls, logs } = rig(async () => reply(), {}, "PRIVATE-INVALID-PROJECT");
   const res = await send();
   assert.equal(res.status, 500);
-  assert.deepEqual(calls, []);
+  assert.deepEqual(calls.map(call => call.url), [bootstrapUrl]);
   assert.deepEqual(logs, [{ event: "gemini_credential_load_failed", fields: { errorCode: "bootstrap_project" } }]);
+  assert.doesNotMatch(res.body, /PRIVATE-INVALID-PROJECT/);
 });
 
 it("TP-18: forbids redirects and returns a fixed reply without a redirect header", async () => {

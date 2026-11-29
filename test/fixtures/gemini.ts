@@ -12,16 +12,16 @@ export const GENERATE = "/v1internal:streamGenerateContent?alt=sse";
 const origin = `https://${GEMINI_DEFAULT_HOST}`;
 const project = "fixture-project";
 
-// These are synthetic wire fields for the offline codec, not verified Google fields.
 export const geminiData = (frame: unknown): string => `data: ${JSON.stringify(frame)}\n\n`;
+export const geminiUsage = { promptTokenCount: 21, candidatesTokenCount: 1, thoughtsTokenCount: 2, totalTokenCount: 24 };
 export const geminiCandidate = (parts: readonly unknown[], finishReason?: "STOP"): string =>
-  geminiData({ response: { candidates: [{ content: { parts }, finishReason }] } });
+  geminiData({ response: { candidates: [{ content: { parts }, finishReason }], usageMetadata: geminiUsage } });
 
 export const startGeminiFake = async (t: TestContext, handle: UpstreamHandler, bootstrap?: UpstreamHandler) => {
   const upstream = await startFakeUpstream((req, res, body, index) => {
     if (req.url !== BOOTSTRAP) return handle(req, res, body, index);
     if (bootstrap !== undefined) return bootstrap(req, res, body, index);
-    res.end(JSON.stringify({ fixtureProject: project }));
+    res.end(JSON.stringify({ cloudaicompanionProject: project }));
   });
   t.after(upstream.close);
   const access = `fixture-access-${randomUUID()}`;
@@ -44,8 +44,5 @@ export const startGeminiFake = async (t: TestContext, handle: UpstreamHandler, b
     assert.equal(url.origin, origin);
     return fetch(upstream.url + url.pathname + url.search, init);
   };
-  const extractProjectId = (value: unknown): string | undefined =>
-    typeof value === "object" && value !== null && "fixtureProject" in value && value.fixtureProject === project
-      ? project : undefined;
-  return { upstream, execs, fetches, access, refresh, deps: { reader, fetch: mapFetch, extractProjectId } };
+  return { upstream, execs, fetches, access, refresh, deps: { reader, fetch: mapFetch } };
 };

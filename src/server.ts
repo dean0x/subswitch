@@ -10,7 +10,7 @@ import { createKimiNativeStore } from "./kimi-native-store.js";
 import { createKimiHandler } from "./kimi-handler.js";
 import { createGeminiAuth, type GeminiAuthDeps } from "./gemini-auth.js";
 import { createGeminiAccountBlockLatch } from "./gemini-errors.js";
-import { createGeminiHandler, type GeminiHandlerDeps } from "./gemini-handler.js";
+import { createGeminiHandler } from "./gemini-handler.js";
 import { GEMINI_BOOTSTRAP_PATH, GEMINI_DEFAULT_HOST } from "./gemini-constants.js";
 import { createKeychainReader } from "./keychain-read.js";
 import http from "node:http";
@@ -120,8 +120,6 @@ const createCodexProvider = (config: Config, logger: Logger, auth: ProviderAuth<
 interface GeminiProviderDeps {
   readonly reader: GeminiAuthDeps["reader"];
   readonly fetch: typeof fetch;
-  /** Only offline tests supply a synthetic extractor. */
-  readonly extractProjectId?: GeminiHandlerDeps["extractProjectId"];
 }
 
 export interface ProviderDepsById {
@@ -212,7 +210,6 @@ const createGeminiProvider = (config: Config, logger: Logger, deps: GeminiProvid
     auth: createGeminiAuth({ reader: deps.reader, now: Date.now, register: registerExactCredential, accountBlock, logger }),
     signatures: new ReasoningCache(maxEntries, maxBytes, "entry"),
     fetchRaw: deps.fetch, fetchImpl: deps.fetch, clock: { schedule: scheduleTimer },
-    ...(deps.extractProjectId === undefined ? {} : { extractProjectId: deps.extractProjectId }),
   });
 };
 
