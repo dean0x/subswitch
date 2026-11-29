@@ -89,8 +89,8 @@ Run `subswitch doctor` again before you restart the relay. Then start a new Clau
   Kimi needs a `providers.kimi` block. The relay refuses an invalid active rule at startup.
 - The health reply includes `modelRedirects` only if the relay has rules.
   This list includes disabled rules. With no rules, the health reply remains compatible with the 0.9.1 CLI.
-- **Together costs money.** Together accepts a valid `together:<model-id>` without a registry entry.
-  Set `"metered": true` in the rule. Each redirected turn can spend your Together balance.
+- **Paid use requires opt-in.** Name `together:<model-id>` in a request to authorize paid use, even if the model is not in the registry.
+  If a rule to a paid target has `"metered": true`, requests for the rule's Claude source model can incur charges.
   See [Together spend](#together-spend).
 - A match uses the target provider, not Anthropic. There is no fallback.
   `POST /v1/messages` uses the target model. `POST /v1/messages/count_tokens` gives a local estimate.
