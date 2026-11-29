@@ -6,13 +6,16 @@ interface FakeRun {
   readonly onTerm?: readonly unknown[];
   readonly stdout?: string;
   readonly stderr?: string;
+  readonly termStdout?: string;
   readonly exit?: number;
   readonly hold?: boolean;
+  readonly orphanPort?: number;
   readonly workspaceSession?: boolean;
 }
 
 export interface FakeCursorScenario {
   readonly list?: FakeRun;
+  readonly enable?: FakeRun;
   readonly runs?: Readonly<Record<string, FakeRun>>;
 }
 
@@ -26,13 +29,18 @@ const { appendFileSync, existsSync, readFileSync } = require('node:fs');
 const { basename, join } = require('node:path');
 const args = process.argv.slice(2);
 const scenarioPath = join(__dirname, 'scenario.json');
-if (existsSync(scenarioPath)) {
+if (args[0] === 'fixture-orphan') {
+  const { createConnection } = require('node:net');
+  process.on('SIGTERM', () => {});
+  const socket = createConnection(Number(args[1]), '127.0.0.1');
+  socket.on('error', () => socket.destroy());
+  socket.setTimeout(12000, () => socket.destroy());
+} else if (existsSync(scenarioPath)) {
   const scenario = JSON.parse(readFileSync(scenarioPath, 'utf8'));
   const stdin = readFileSync(0, 'utf8');
   const kind = args[0] === 'mcp' ? args[1] : args[0];
   const trace = (record) => appendFileSync(join(__dirname, 'trace.jsonl'), JSON.stringify(record) + '\\n');
-  trace({ kind, argv: args, cwd: process.cwd(), configDir: process.env.CURSOR_CONFIG_DIR, stdin });
-  const run = kind === '-p' ? scenario.runs?.[stdin.slice(-128).split('\\n').at(-1)] : kind === 'list' ? scenario.list : undefined;
+  const run = kind === '-p' ? scenario.runs?.[stdin.slice(-128).split('\\n').at(-1)] : scenario[kind];
   const send = (events) => { for (const event of events ?? []) {
     const value = run?.workspaceSession && event.type === 'system' ? { ...event, session_id: basename(process.cwd()) } : event;
     console.log(JSON.stringify(value));
@@ -43,8 +51,14 @@ if (existsSync(scenarioPath)) {
       clearTimeout(timer);
       trace({ kind: 'term', cwd: process.cwd() });
       send(run.onTerm);
+      if (run.termStdout) process.stdout.write(run.termStdout);
     });
   }
+  if (run?.orphanPort !== undefined) {
+    const { spawn } = require('node:child_process');
+    spawn(process.execPath, [__filename, 'fixture-orphan', String(run.orphanPort)], { stdio: 'ignore' }).unref();
+  }
+  trace({ kind, pid: process.pid, argv: args, cwd: process.cwd(), configDir: process.env.CURSOR_CONFIG_DIR, stdin });
   send(run?.events);
   if (run?.stdout) process.stdout.write(run.stdout);
   if (run?.stderr) process.stderr.write(run.stderr);

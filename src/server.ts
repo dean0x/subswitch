@@ -214,11 +214,14 @@ interface CursorStartup {
   readonly entryPath?: string;
 }
 
+const PROVIDER_SHUTDOWN_MS = 3000;
+
 const createCursorProvider = (config: Config, logger: Logger, deps?: ProviderDepsById["cursor"]) => {
   const provider = config.providers.cursor;
-  type Ready = Result<{ readonly leg: ProviderHandler; readonly registry: CursorRegistry }, CursorErrorCode>;
+  type Ready = Result<ProviderHandler, CursorErrorCode>;
   let startup: Promise<Ready> | undefined;
   let closing: Promise<void> | undefined;
+  let registry: CursorRegistry | undefined;
   const prepare = async (port: number): Promise<Ready> => {
     const inputs = await (deps?.prepare(port) ?? resolveLiveCursor(provider.binaryPath, process.env, homedir()));
     if (!inputs.ok) return inputs;
@@ -234,24 +237,23 @@ const createCursorProvider = (config: Config, logger: Logger, deps?: ProviderDep
     const now = (): number => performance.now();
     const conversations = new CursorConversations({ maxConversations: provider.maxConversations,
       conversationIdleMs: provider.conversationIdleMs, now, onEvict: workspaces.value.remove });
-    const registry = new CursorRegistry({ maxConcurrentRuns: provider.maxConcurrentRuns,
+    registry = new CursorRegistry({ maxConcurrentRuns: provider.maxConcurrentRuns,
       removeWorkspace: workspaces.value.remove, conversations, usage });
     const runner = registeredRunner(runnerFor(workspaces.value.folders), registry);
-    const leg = createCursorLeg({ provider, runner, registry, workspaces: workspaces.value, conversations,
-      preflight: createCursorMcpPreflight(runner, now), usage, logger });
-    return ok({ leg, registry });
+    return ok(createCursorLeg({ provider, runner, registry, workspaces: workspaces.value, conversations,
+      preflight: createCursorMcpPreflight(runner, now), usage, logger }));
   };
   const dispatch = async (res: ServerResponse, run: (leg: ProviderHandler) => void | Promise<void>): Promise<void> => {
     if (res.destroyed || res.writableEnded) return;
     const ready = await startup;
     if (closing !== undefined) replyCursorFailure(res, logger, CURSOR_ERRORS.relay_shutting_down);
     else if (!ready?.ok) replyCursorFailure(res, logger, CURSOR_ERRORS[ready?.error ?? "state_folder"]);
-    else await run(ready.value.leg);
+    else await run(ready.value);
   };
   const handler: ProviderHandler = {
     handleMessages: (req, res, raw, parsed, model) => dispatch(res, (leg) => leg.handleMessages(req, res, raw, parsed, model)),
     handleCountTokens: (req, res, raw) => dispatch(res, (leg) => leg.handleCountTokens(req, res, raw)),
-    close: () => (closing ??= Promise.resolve(startup).then((ready) => ready?.ok ? ready.value.registry.closeAll(3000) : undefined)),
+    close: () => (closing ??= registry?.closeAll(PROVIDER_SHUTDOWN_MS) ?? Promise.resolve()),
   };
   return { handler, start: (port: number) => {
     if (closing === undefined) startup ??= prepare(port).catch(() => err("state_folder"));
@@ -430,6 +432,15 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     togetherEnv: keyReaderDeps.env,
     resolve: (name) => resolveModelFromTable(table, name),
   });
+};
+
+/** Start every provider close before the HTTP listener drains. */
+export const closeProviders = async (providers: ServerDeps["providers"]): Promise<void> => {
+  const closes = Promise.allSettled(Object.values(providers).map(async (provider) => provider.close?.()));
+  let timer: NodeJS.Timeout | undefined;
+  const bound = new Promise<void>((resolve) => { timer = setTimeout(resolve, PROVIDER_SHUTDOWN_MS); });
+  try { await Promise.race([closes, bound]); }
+  finally { clearTimeout(timer); }
 };
 
 /**

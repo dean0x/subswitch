@@ -8,7 +8,7 @@ import { parseArgs } from "node:util";
 import { createColors } from "picocolors";
 import { type Config, type LoadConfigResult, aliasesByProvider, enumerateDestinations, loadConfig, providerConfigFor, DEFAULT_PORT } from "./config.js";
 import { formatProviderBanner, modelProviderRows } from "./cli-report.js";
-import { liveKimiStoreDeps, liveTogetherKeyReaderDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
+import { liveKimiStoreDeps, liveTogetherKeyReaderDeps, buildDeps, closeProviders, createProxyServer, listenServer, vetConfig } from "./server.js";
 import { noopLogger } from "./logger.js";
 import { runDoctor, makeLiveHttpGet, makeLiveTlsConnect, makeLiveListAgentFiles, makeLiveReadTextFile } from "./doctor.js";
 import {
@@ -438,6 +438,7 @@ const serve = async (
     const request = readStopRequest(effectivePort, home, pid, nonce);
     if (stop !== undefined) return;
     stop = { signal };
+    const providersClosed = closeProviders(deps.providers);
     if (signal === "SIGTERM" && request.ok && request.value !== undefined) {
       const { requestedAt, requesterPid, requesterPpid } = request.value;
       const age = signalAt - Date.parse(requestedAt);
@@ -447,8 +448,13 @@ const serve = async (
       settleNativeRefreshes(NATIVE_REFRESH_SHUTDOWN_MS).then(() => process.exit(code));
     deps.logger.log("info", "shutting_down");
     removeRelayRecordOnce();
-    server.close(() => { void Promise.all([removeActionControl?.(), recorder?.flush(), relayLog.flush()]).finally(() => exitAfterRenewals(0)); });
-    server.closeIdleConnections();
+    void providersClosed.then(() => {
+      server.close(() => {
+        void Promise.all([providersClosed, removeActionControl?.(), recorder?.flush(), relayLog.flush()])
+          .finally(() => exitAfterRenewals(0));
+      });
+      server.closeIdleConnections();
+    });
     setTimeout(() => { void exitAfterRenewals(1); }, SHUTDOWN_GRACE_MS).unref();
   };
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {

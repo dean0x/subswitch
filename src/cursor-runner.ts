@@ -224,11 +224,16 @@ export const createCursorRunner = (binary: string, folders: CursorFolders, io: {
       let closed = false;
       let stopping = false;
       let escalation: ReturnType<typeof setTimeout> | undefined;
+      let finishClose: (() => void) | undefined;
       const killGroup = (): void => {
         if (closed || stopping || pid === undefined || pid <= 0) return;
         stopping = true;
         if (io.signalGroup(pid, "SIGTERM")) {
-          escalation = setTimeout(() => io.signalGroup(pid, "SIGKILL"), CURSOR_KILL_GRACE_MS);
+          escalation = setTimeout(() => {
+            escalation = undefined;
+            io.signalGroup(pid, "SIGKILL");
+            finishClose?.();
+          }, CURSOR_KILL_GRACE_MS);
         }
       };
       const stderr = readCapped(child.stderr, CURSOR_MAX_STDERR_BYTES, killGroup);
@@ -238,8 +243,14 @@ export const createCursorRunner = (binary: string, folders: CursorFolders, io: {
         child.once("error", (cause) => resolve(err(spawnError(cause))));
         child.once("close", (code, signal) => {
           closed = true;
-          if (escalation !== undefined && pid !== undefined && !io.signalGroup(pid, 0)) clearTimeout(escalation);
-          void stderr.then((output) => resolve(output.ok ? ok({ code, signal }) : output));
+          const finish = (): void => { void stderr.then((output) => resolve(output.ok ? ok({ code, signal }) : output)); };
+          // The leader can close its pipes before a descendant leaves the group.
+          if (escalation !== undefined && pid !== undefined && io.signalGroup(pid, 0)) {
+            finishClose = finish;
+          } else {
+            clearTimeout(escalation);
+            finish();
+          }
         });
       });
       return ok({ stdin: child.stdin, stdout: child.stdout, stderr, exited, killGroup });
