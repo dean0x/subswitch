@@ -203,7 +203,11 @@ export const createCursorRunner = (binary: string, folders: CursorFolders, io: {
   readonly spawn: CursorSpawn;
   readonly signalGroup: (pid: number, signal: NodeJS.Signals | 0) => boolean;
 }): CursorRunner => {
-  const env = Object.fromEntries(Object.entries(io.env).filter(([name]) => ENV_NAME.test(name)));
+  // Copy, then drop each name outside the allow list (same form as childEnvWithoutTogetherKey).
+  const env: NodeJS.ProcessEnv = { ...io.env };
+  for (const name of Object.keys(env)) {
+    if (!ENV_NAME.test(name)) Reflect.deleteProperty(env, name);
+  }
   return {
     start: (form) => {
       const args = commandArgs(form);

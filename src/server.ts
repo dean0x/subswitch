@@ -181,7 +181,7 @@ const resolveLiveCursor = async (
     env,
     // Node copies the parent's coverage setting unless the child env owns the key.
     spawn: (path, args, { cwd, env: childEnv }) => spawn(path, args, {
-      cwd, env: { ...childEnv, NODE_V8_COVERAGE: undefined }, shell: false, detached: true, stdio: "pipe",
+      cwd, env: { ...childEnv, NODE_V8_COVERAGE: undefined }, detached: true, stdio: "pipe",
     }),
     signalGroup: (pid, signal) => {
       try {
