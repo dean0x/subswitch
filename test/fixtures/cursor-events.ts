@@ -32,11 +32,17 @@ const grepContent = { matches: [], totalLines: 0, totalMatchedLines: 0,
 const grep = { pattern: "fixture", path: "/fixture/workspace", outputMode: "content",
   workspaceResults: { fixture: { content: grepContent } } };
 
+const shellDenial = { command: "fixture command", workingDirectory: "/fixture/workspace",
+  error: "Command blocked by permissions configuration", isReadonly: false };
+
 export const builtins = [
   { kind: "readToolCall", denial: { error: { errorMessage: "Permission denied" } },
     other: { error: { errorMessage: "Permission denied", text: "extra field" } } },
-  { kind: "shellToolCall", denial: { permissionDenied: {} }, other: { permissionDenied: { output: "fixture" } } },
-  { kind: "editToolCall", denial: { readPermissionDenied: {} }, other: { readPermissionDenied: null } },
+  // The shell and edit denials hold the fields of the real CLI sample (spike, CLI 2026.11.22).
+  { kind: "shellToolCall", denial: { permissionDenied: shellDenial },
+    other: { permissionDenied: { ...shellDenial, output: "fixture" } } },
+  { kind: "editToolCall", denial: { readPermissionDenied: { path: "/fixture/workspace/fixture.txt" } },
+    other: { readPermissionDenied: { path: "/fixture/workspace/fixture.txt", content: "fixture" } } },
   { kind: "webFetchToolCall", denial: { rejected: { reason: "User Rejected" } },
     other: { rejected: { reason: "fixture reason" } } },
   { kind: "grepToolCall", denial: { success: grep }, other: { success: { ...grep,

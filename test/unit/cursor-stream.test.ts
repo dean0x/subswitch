@@ -173,7 +173,8 @@ test("continues after seven exact denials and stops on the eighth", async () => 
 
 test("does not accept an extra __proto__ key in a denial", async () => {
   const stream = setup();
-  const denial: unknown = JSON.parse('{"permissionDenied":{"__proto__":{"extra":true}}}');
+  const denial: unknown = JSON.parse('{"permissionDenied":{"command":"fixture command","workingDirectory":"/fixture/workspace",' +
+    '"error":"Command blocked by permissions configuration","isReadonly":false,"__proto__":{"extra":true}}}');
   await run(stream, wire(init, tool("shellToolCall", "fixture-call"), tool("shellToolCall", "fixture-call", {}, denial), result));
   expectStop(stream, "builtin_result_not_denied", "cursor_builtin_result_not_denied");
 });

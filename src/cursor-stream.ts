@@ -38,8 +38,9 @@ const workspaceResults = jsonObject.refine((object) => {
 });
 const denials = {
   readToolCall: z.strictObject({ error: z.strictObject({ errorMessage: z.literal("Permission denied") }) }),
-  shellToolCall: z.strictObject({ permissionDenied: z.strictObject({}) }),
-  editToolCall: z.strictObject({ readPermissionDenied: z.strictObject({}) }),
+  shellToolCall: z.strictObject({ permissionDenied: z.strictObject({ command: z.string(), workingDirectory: z.string(),
+    error: z.literal("Command blocked by permissions configuration"), isReadonly: z.boolean() }) }),
+  editToolCall: z.strictObject({ readPermissionDenied: z.strictObject({ path: z.string() }) }),
   webFetchToolCall: z.strictObject({ rejected: z.strictObject({ reason: z.literal("User Rejected") }) }),
   globToolCall: z.strictObject({ success: z.strictObject({ pattern: z.string(), path: z.string(),
     files: z.tuple([]), totalFiles: z.literal(0), clientTruncated: z.literal(false), ripgrepTruncated: z.literal(false) }) }),
