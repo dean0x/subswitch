@@ -506,6 +506,7 @@ const doctor = async (result: LoadConfigResult, client: Client): Promise<void> =
       listAgentFiles: makeLiveListAgentFiles(),
       readTextFile: makeLiveReadTextFile(),
     },
+    // A provider with a block or an active redirect target can cause a nonzero exit code.
     result.configuredProviders,
   );
   if (client === "codex" || (client === "all" && result.config.codexIngress.claude.enabled)) {

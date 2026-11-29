@@ -601,7 +601,7 @@ row shows the Kimi host.
   `providers.kimi.authFile` to the sign-in file in that folder.
 - The Kimi token goes only to the Kimi hosts of the region. Client headers and client
   credentials never go to Kimi. Kimi gets the name and version of SubSwitch and a random
-  device id that is new for each process. Redirects from Kimi are refused. The token is
+  device id that is new for each process. The relay refuses HTTP redirects from Kimi. The token is
   not in logs, error bodies, `doctor` output, `models --json` or the health endpoint.
 - `subswitch doctor` reads the file with the same checks and shows the expiry and whether a
   renewal is due. It never renews and takes no lock.
@@ -998,7 +998,7 @@ All keys and their defaults:
 | `providers.kimi.streamIdleTimeoutMs` | `300000` (5 min) | Kimi stream idle timeout — resets on each SSE chunk |
 | `providers.kimi.maxSseEventBytes` | `4194304` (4 MiB) | Maximum bytes per individual SSE event from Kimi |
 | `providers.kimi.maxAggregateBytes` | `67108864` (64 MiB) | Maximum total accumulated frame bytes for non-streaming response aggregation; exceeding this returns 502 |
-| `limits.maxBufferedBodyBytes` | `33554432` (32 MiB) | Maximum request body bytes the relay buffers. A larger body is streamed to Anthropic unmodified; on a translated (Codex, Together or Kimi) route it is answered `413 request_too_large`. |
+| `limits.maxBufferedBodyBytes` | `33554432` (32 MiB) | Maximum request body bytes the relay buffers. If the relay detects an active redirect source in the buffered prefix, a larger body gets `413 request_too_large`. A larger body on a translated route also gets a 413. Otherwise, the relay streams the larger body to Anthropic without changes. |
 | `limits.pingIntervalMs` | `15000` (15 s) | Interval between SSE ping frames sent to clients during long Codex streams |
 | `codexIngress.enabled` | `false` | Enable the reserved native Codex ingress endpoints. |
 | `codexIngress.subscriptionBaseUrl` | `"https://chatgpt.com/backend-api/codex"` | Native Codex subscription upstream. |
