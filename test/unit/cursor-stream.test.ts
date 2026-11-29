@@ -1,0 +1,268 @@
+import assert from "node:assert/strict";
+import { Readable } from "node:stream";
+import { finished, pipeline } from "node:stream/promises";
+import { test } from "node:test";
+import { aggregateFrames } from "../../src/codex-response.js";
+import { createCursorStream, type CursorStreamStop } from "../../src/cursor-stream.js";
+import { assistant, builtins, CHAT_ID, init, mcp, result, thinking, tool } from "../fixtures/cursor-events.js";
+
+const wire = (...events: unknown[]): Buffer => Buffer.from(events.map((event) => JSON.stringify(event)).join("\n") + "\n");
+
+const setup = (maxOutputTokens = 20_000) => {
+  const stops: CursorStreamStop[] = [];
+  let time = 0;
+  let alarm: { readonly due: number; readonly fire: () => void } | undefined;
+  const stream = createCursorStream({ model: "cursor:fixture-model", maxOutputTokens,
+    toolCallWindowMs: 150, toolNames: new Set(["alpha", "beta"]), stop: (stop) => { stops.push(stop); },
+    clock: { now: () => time, after: (ms, fire) => { alarm = { due: time + ms, fire }; return () => { alarm = undefined; }; } } });
+  const advance = (ms: number, fire = true): void => {
+    time += ms;
+    if (fire && alarm !== undefined && time >= alarm.due) alarm.fire();
+  };
+  return { ...stream, stops, advance, hasAlarm: () => alarm !== undefined };
+};
+
+type Harness = ReturnType<typeof setup>;
+const feed = (stream: Harness, ...events: unknown[]): void => { stream.parser.write(wire(...events)); };
+const connect = (stream: Harness): string[] => {
+  const frames: string[] = [];
+  stream.parser.pipe(stream.translator).on("data", (frame: string) => frames.push(frame));
+  return frames;
+};
+const run = async (stream: Harness, ...chunks: Buffer[]): Promise<string[]> => {
+  const frames: string[] = [];
+  await pipeline(Readable.from(chunks), stream.parser, stream.translator, async (source) => {
+    for await (const frame of source) frames.push(String(frame));
+  });
+  return frames;
+};
+const finish = (stream: Harness): Promise<void> => {
+  if (stream.parser.readableFlowing === null) stream.parser.pipe(stream.translator);
+  stream.translator.resume();
+  const done = finished(stream.translator);
+  stream.parser.end();
+  return done;
+};
+const messageOf = (frames: string[]) => {
+  const aggregate = aggregateFrames(frames, "cursor");
+  assert.ok(aggregate.ok && aggregate.value.kind === "message");
+  return aggregate.value.message;
+};
+const expectStop = (stream: Harness, code: string, event: string): void => {
+  assert.deepEqual(stream.stops, [{ type: "error", code, event }]);
+  assert.deepEqual(stream.outcome(), { ok: false, error: code });
+};
+const mcpStart = (name: string, args: unknown = {}, id = "fixture-call") => tool("mcpToolCall", id, mcp(name, args));
+
+test("reassembles split UTF-8 assistant deltas in one block and drops the full message", async () => {
+  const stream = setup();
+  const split = wire(init, assistant("A😀"), assistant("B"), assistant("A😀B-DUPLICATE", false), result);
+  const point = split.indexOf(Buffer.from("😀")) + 2;
+  const frames = await run(stream, split.subarray(0, point), split.subarray(point, -1));
+  assert.deepEqual(messageOf(frames).content, [{ type: "text", text: "A😀B" }]);
+  assert.equal(messageOf(frames).stop_reason, "end_turn");
+  assert.equal(stream.stats().chatId, CHAT_ID);
+  assert.doesNotMatch(frames.join(""), /00000000-|fixture\/workspace|unused full text|DUPLICATE/);
+});
+
+test("drops an opaque full assistant message without timestamp_ms", async () => {
+  const stream = setup();
+  const frames = await run(stream, wire(init, assistant("delta"), { type: "assistant", message: { opaque: "fixture-full" } }, result));
+  assert.deepEqual(messageOf(frames).content, [{ type: "text", text: "delta" }]);
+});
+
+test("hides thinking, counts only deltas in the estimate, and maps all four usage counts", async () => {
+  const stream = setup();
+  const frames = await run(stream, wire(init, assistant("abcd"), thinking("HIDE"),
+    { type: "thinking", subtype: "completed", text: "HIDE HIDE" }, result));
+  assert.doesNotMatch(frames.join(""), /HIDE|thinking/);
+  assert.equal(stream.stats().outputChars, 8);
+  assert.deepEqual(messageOf(frames).usage,
+    { input_tokens: 17, output_tokens: 11, cache_read_input_tokens: 23, cache_creation_input_tokens: 7 });
+});
+
+test("counts interaction queries as known and counts unknown types separately", async () => {
+  const stream = setup();
+  const frames = await run(stream, wire(init, { type: "interaction_query", subtype: "request", query_type: "webFetchRequestQuery" },
+    { type: "interaction_query", subtype: "response", query_type: "webFetchRequestQuery" }, { type: "future_event" }, result));
+  assert.equal(messageOf(frames).stop_reason, "end_turn");
+  assert.equal(stream.stats().interactionQueries, 2);
+  assert.equal(stream.stats().unknownEvents, 1);
+});
+
+test("accepts a line at 4 MiB and refuses one extra byte on a later chunk", async () => {
+  const line = Buffer.from(JSON.stringify({ type: "future", payload: "x" }));
+  const exact = Buffer.concat([line.subarray(0, -2), Buffer.alloc(4 * 1024 * 1024 - line.length, "x"), line.subarray(-2)]);
+  const accepted = setup(), refused = setup();
+  await run(accepted, wire(init), exact, Buffer.from("\n"), wire(result));
+  await run(refused, wire(init), exact, Buffer.from(" \n"), wire(result));
+  assert.equal(accepted.stats().unknownEvents, 1);
+  expectStop(refused, "run_failed", "cursor_run_failed");
+});
+
+for (const [label, event, code] of [
+  ["non-UUID chat ID", { ...init, session_id: "fixture-old-id" }, "run_failed"],
+  ["non-login sign-in source", { ...init, apiKeySource: "fixture-key-source" }, "sign_in_source"],
+  ["unknown init field", { ...init, other: "fixture-field" }, "run_failed"],
+  ["output before init", assistant("fixture-text"), "run_failed"],
+] as const) {
+  test(`refuses a ${label} before it releases any content or chat ID`, async () => {
+    const stream = setup();
+    const frames = await run(stream, wire(event, result));
+    expectStop(stream, code, code === "sign_in_source" ? "cursor_sign_in_source" : "cursor_run_failed");
+    assert.equal(stream.stats().chatId, undefined);
+    assert.doesNotMatch(frames.join(""), /fixture-(?:text|key-source|old-id)|message_start/);
+  });
+}
+
+for (const [label, tail] of [
+  ["missing result", Buffer.alloc(0)], ["malformed JSON", Buffer.from('{"fixture"')],
+  ["failed result", wire({ ...result, is_error: true })],
+  ["invalid usage", wire({ ...result, usage: { ...result.usage, outputTokens: -1 } })],
+] as const) {
+  test(`reports a fixed failure for ${label}`, async () => {
+    const stream = setup();
+    const frames = await run(stream, wire(init), tail);
+    expectStop(stream, "run_failed", "cursor_run_failed");
+    assert.match(frames.join(""), /Cursor CLI run failed/);
+    assert.doesNotMatch(frames.join(""), /message_stop|unused full text|fixture/);
+  });
+}
+
+for (const { kind, denial, other } of builtins) {
+  test(`${kind} continues on only the exact denial after its start`, async () => {
+    const stream = setup();
+    const frames = connect(stream);
+    feed(stream, init, tool(kind, "fixture-call"));
+    assert.deepEqual(stream.stops, []);
+    feed(stream, tool(kind, "fixture-call", {}, denial), assistant("continues"), result);
+    await finish(stream);
+    assert.deepEqual(messageOf(frames).content, [{ type: "text", text: "continues" }]);
+    assert.deepEqual(stream.stops, []);
+  });
+  test(`${kind} stops on a result outside the exact denial`, async () => {
+    const stream = setup();
+    const frames = await run(stream, wire(init, tool(kind, "fixture-call"), tool(kind, "fixture-call", {}, other), result));
+    expectStop(stream, "builtin_result_not_denied", "cursor_builtin_result_not_denied");
+    assert.match(frames.join(""), /Cursor CLI returned an unexpected built-in tool result\./);
+    assert.doesNotMatch(frames.join(""), /fixture|message_stop/);
+  });
+}
+
+test("continues after eight exact denials and stops on the ninth", async () => {
+  const { kind, denial } = builtins[0];
+  const attempts = Array.from({ length: 9 }, (_, index) => [tool(kind, `fixture-${index}`), tool(kind, `fixture-${index}`, {}, denial)]);
+  const atLimit = setup(), overLimit = setup();
+  const frames = await run(atLimit, wire(init, ...attempts.slice(0, 8).flat(), result));
+  assert.equal(messageOf(frames).stop_reason, "end_turn");
+  connect(overLimit);
+  feed(overLimit, init, ...attempts.slice(0, 8).flat(), tool(kind, "fixture-8"));
+  assert.deepEqual(overLimit.stops, []);
+  feed(overLimit, attempts[8]?.[1]);
+  expectStop(overLimit, "denied_builtin_limit", "cursor_denied_builtin_limit");
+  await finish(overLimit);
+});
+
+test("does not accept an extra __proto__ key in a denial", async () => {
+  const stream = setup();
+  const denial: unknown = JSON.parse('{"permissionDenied":{"__proto__":{"extra":true}}}');
+  await run(stream, wire(init, tool("shellToolCall", "fixture-call"), tool("shellToolCall", "fixture-call", {}, denial), result));
+  expectStop(stream, "builtin_result_not_denied", "cursor_builtin_result_not_denied");
+});
+
+test("refuses a completed run with a built-in start but no denial", async () => {
+  const stream = setup();
+  await run(stream, wire(init, tool("readToolCall", "fixture-call"), result));
+  expectStop(stream, "builtin_result_not_denied", "cursor_builtin_result_not_denied");
+});
+
+for (const [label, event] of [
+  ["an unknown tool kind", tool("otherToolCall", "fixture-call")],
+  ["a foreign provider", tool("mcpToolCall", "fixture-call", mcp("alpha", {}, "fixture-server"))],
+  ["an unoffered MCP name", mcpStart("other")],
+  ["non-object MCP arguments", mcpStart("alpha", ["fixture"])],
+  ["an unknown tool subtype", { ...mcpStart("alpha"), subtype: "fixture" }],
+  ["more than one tool kind", { ...tool("readToolCall", "fixture-call"),
+    tool_call: { ...tool("readToolCall", "fixture-call").tool_call, mcpToolCall: { args: mcp("alpha", {}) } } }],
+] as const) {
+  test(`stops at once for ${label}`, async () => {
+    const stream = setup();
+    const frames = connect(stream);
+    feed(stream, init, event);
+    expectStop(stream, "tool_not_allowed", "cursor_tool_not_allowed");
+    assert.ok(!stream.hasAlarm());
+    assert.match(frames.join(""), /Cursor CLI tried to use a tool outside the allowed set\./);
+    await finish(stream);
+  });
+}
+
+test("does not open a tool window for an MCP schema lookup", async () => {
+  const stream = setup();
+  const frames = await run(stream, wire(init, tool("getMcpToolsToolCall", "fixture-lookup", { providerIdentifier: "subswitch_cursor_bridge" }), result));
+  assert.equal(messageOf(frames).stop_reason, "end_turn");
+  assert.deepEqual(stream.stops, []);
+  assert.ok(!stream.hasAlarm());
+});
+
+test("emits ordered calls with random IDs and leaves a late sibling out of the reply", async () => {
+  const stream = setup();
+  const frames = connect(stream);
+  feed(stream, init, assistant("text"), mcpStart("alpha", { answer: [42] }, "original-id"));
+  stream.advance(125);
+  feed(stream, mcpStart("beta", { ok: true }, "second-id"));
+  assert.deepEqual(stream.stops, []);
+  stream.advance(25, false);
+  feed(stream, assistant("LATE-TEXT"), mcpStart("alpha", { late: true }, "third-id"));
+  assert.deepEqual(stream.stops, [{ type: "tool_use" }]);
+  await finish(stream);
+  const message = messageOf(frames);
+  assert.equal(message.stop_reason, "tool_use");
+  assert.doesNotMatch(frames.join(""), /original-id|second-id|third-id|"late"|LATE-TEXT/);
+  const outcome = stream.outcome();
+  assert.ok(outcome?.ok);
+  const [first, second] = outcome.value.tools;
+  assert.match(first?.id ?? "", /^toolu_[0-9a-f]{32}$/);
+  assert.match(second?.id ?? "", /^toolu_[0-9a-f]{32}$/);
+  assert.notEqual(first?.id, second?.id);
+  assert.deepEqual(message.content, [{ type: "text", text: "text" },
+    { type: "tool_use", id: first?.id, name: "alpha", input: { answer: [42] } },
+    { type: "tool_use", id: second?.id, name: "beta", input: { ok: true } }]);
+  assert.equal(outcome.value.lateToolCalls, 1);
+});
+
+test("asks the owner to stop at the deadline even if no more lines arrive", async () => {
+  const stream = setup();
+  connect(stream);
+  feed(stream, init, mcpStart("alpha"));
+  stream.advance(150);
+  assert.deepEqual(stream.stops, [{ type: "tool_use" }]);
+  await finish(stream);
+});
+
+test("clears its tool alarm when the pipeline is destroyed", async () => {
+  const stream = setup();
+  connect(stream);
+  feed(stream, init, mcpStart("alpha"));
+  assert.ok(stream.hasAlarm());
+  const done = finished(stream.translator);
+  stream.translator.destroy();
+  stream.parser.destroy();
+  await assert.rejects(done, { code: "ERR_STREAM_PREMATURE_CLOSE" });
+  stream.advance(150);
+  assert.deepEqual(stream.stops, []);
+  assert.ok(!stream.hasAlarm());
+});
+
+for (const [label, event] of [["hidden thinking", thinking("abcd")], ["MCP arguments", mcpStart("alpha", { value: true })]] as const) {
+  test(`counts ${label} toward a max_tokens stop and marks the run partial`, async () => {
+    const stream = setup(2);
+    const frames = await run(stream, wire(init, assistant("abcd"), event, result));
+    assert.deepEqual(stream.stops, [{ type: "max_tokens" }]);
+    const message = messageOf(frames);
+    assert.deepEqual(message.content, [{ type: "text", text: "abcd" }]);
+    assert.equal(message.stop_reason, "max_tokens");
+    assert.equal(message.usage && Reflect.get(Object(message.usage), "output_tokens"), Math.ceil(stream.stats().outputChars / 4));
+    const outcome = stream.outcome();
+    assert.ok(outcome?.ok && !outcome.value.full);
+  });
+}

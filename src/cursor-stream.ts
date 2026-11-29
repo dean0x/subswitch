@@ -1,0 +1,382 @@
+import { randomBytes, randomUUID } from "node:crypto";
+import { Transform } from "node:stream";
+import { TextDecoder } from "node:util";
+import { z } from "zod";
+import { MAX_CONTENT_BLOCKS } from "./codex-response.js";
+import { CURSOR_MAX_DENIED_BUILTIN_ATTEMPTS, CURSOR_MAX_STDOUT_LINE_BYTES, CURSOR_MCP_SERVER_NAME } from "./cursor-contract.js";
+import { CURSOR_ERRORS, type CursorErrorCode } from "./cursor-errors.js";
+import { toAnthropicErrorSse } from "./errors.js";
+import { isPlainObject } from "./plain-object.js";
+import { err, ok, type Result } from "./result.js";
+
+const LINE_CAP = CURSOR_MAX_STDOUT_LINE_BYTES;
+const MAX_LINES = 100_000;
+const CHARS_PER_TOKEN = 4;
+const count = z.number().int().nonnegative();
+const timestamp = count.optional();
+const session = z.guid().optional();
+const jsonObject = z.custom<Record<string, unknown>>(isPlainObject);
+const envelope = z.looseObject({ type: z.string() });
+const init = z.strictObject({ type: z.literal("system"), subtype: z.literal("init"), session_id: z.guid(),
+  apiKeySource: z.string().optional(), cwd: z.string().optional(), model: z.string().optional(), permissionMode: z.string().optional() });
+const assistant = z.strictObject({ type: z.literal("assistant"), session_id: session, timestamp_ms: count,
+  model_call_id: z.string().optional(), message: z.strictObject({ role: z.literal("assistant"),
+    content: z.array(z.strictObject({ type: z.literal("text"), text: z.string() })).max(MAX_CONTENT_BLOCKS) }) });
+const thinking = z.strictObject({ type: z.literal("thinking"), subtype: z.enum(["delta", "completed"]),
+  text: z.string().optional(), session_id: session, timestamp_ms: timestamp, model_call_id: z.string().optional() });
+const result = z.strictObject({ type: z.literal("result"), subtype: z.literal("success"), is_error: z.literal(false),
+  session_id: session, request_id: z.string().optional(), duration_ms: timestamp, duration_api_ms: timestamp,
+  result: z.string().optional(), usage: z.strictObject({ inputTokens: count, outputTokens: count,
+    cacheReadTokens: count, cacheWriteTokens: count }) });
+
+const emptyMatches = z.strictObject({ matches: z.tuple([]), totalLines: z.literal(0), totalMatchedLines: z.literal(0),
+  clientTruncated: z.literal(false), ripgrepTruncated: z.literal(false) });
+const workspaceResult = z.strictObject({ content: emptyMatches });
+const workspaceResults = jsonObject.refine((object) => {
+  const values = Object.values(object);
+  return values.length > 0 && values.every((value) => workspaceResult.safeParse(value).success);
+});
+const denials = {
+  readToolCall: z.strictObject({ error: z.strictObject({ errorMessage: z.literal("Permission denied") }) }),
+  shellToolCall: z.strictObject({ permissionDenied: z.strictObject({}) }),
+  editToolCall: z.strictObject({ readPermissionDenied: z.strictObject({}) }),
+  webFetchToolCall: z.strictObject({ rejected: z.strictObject({ reason: z.literal("User Rejected") }) }),
+  globToolCall: z.strictObject({ success: z.strictObject({ pattern: z.string(), path: z.string(),
+    files: z.tuple([]), totalFiles: z.literal(0), clientTruncated: z.literal(false), ripgrepTruncated: z.literal(false) }) }),
+  grepToolCall: z.strictObject({ success: z.strictObject({ pattern: z.string(), path: z.string(), outputMode: z.string(),
+    workspaceResults }) }),
+} as const;
+type Builtin = keyof typeof denials;
+const isBuiltin = (kind: string): kind is Builtin => Object.hasOwn(denials, kind);
+
+const toolEvent = z.strictObject({ type: z.literal("tool_call"), subtype: z.enum(["started", "completed"]),
+  session_id: session, timestamp_ms: timestamp, tool_call: jsonObject });
+const toolMetadata = z.strictObject({ toolCallId: z.string().min(1).max(256), startedAtMs: timestamp,
+  completedAtMs: timestamp, hookAdditionalContexts: z.array(z.unknown()).optional() });
+const started = z.strictObject({ args: jsonObject });
+const completed = z.strictObject({ args: jsonObject, result: z.unknown() });
+const mcpArgs = z.looseObject({ providerIdentifier: z.literal(CURSOR_MCP_SERVER_NAME),
+  toolName: z.string().min(1).max(128), args: jsonObject });
+const lookupArgs = z.looseObject({ providerIdentifier: z.literal(CURSOR_MCP_SERVER_NAME).optional() });
+
+interface Usage {
+  readonly input_tokens?: number;
+  readonly output_tokens: number;
+  readonly cache_read_input_tokens?: number;
+  readonly cache_creation_input_tokens?: number;
+}
+const usageOf = ({ inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens }: z.infer<typeof result>["usage"]): Usage =>
+  ({ input_tokens: inputTokens, output_tokens: outputTokens, cache_read_input_tokens: cacheReadTokens,
+    cache_creation_input_tokens: cacheWriteTokens });
+
+type StreamError = Extract<CursorErrorCode, "run_failed" | "sign_in_source" | "tool_not_allowed" |
+  "builtin_result_not_denied" | "denied_builtin_limit">;
+export type CursorStreamStop = { readonly type: "tool_use" | "max_tokens" } |
+  { readonly type: "error"; readonly code: StreamError; readonly event: (typeof CURSOR_ERRORS)[StreamError]["event"] };
+
+interface Clock {
+  readonly now: () => number;
+  readonly after: (ms: number, fire: () => void) => () => void;
+}
+const clock: Clock = {
+  now: () => performance.now(),
+  after: (ms, fire) => { const timer = setTimeout(fire, ms); return () => clearTimeout(timer); },
+};
+
+interface CursorStreamOptions {
+  readonly model: string;
+  readonly maxOutputTokens: number;
+  readonly toolCallWindowMs: number;
+  readonly toolNames: ReadonlySet<string>;
+  /** Ask the process owner to stop the group. The owner logs only the fixed error event. */
+  readonly stop: (stop: CursorStreamStop) => void;
+  readonly clock?: Clock;
+}
+
+type StopReason = "end_turn" | "tool_use" | "max_tokens";
+interface ToolUse { readonly id: string; readonly name: string }
+interface ToolDraft extends ToolUse { readonly inputJson: string }
+interface CursorTurn {
+  readonly full: boolean;
+  readonly stopReason: StopReason;
+  readonly usage: Usage;
+  readonly tools: readonly ToolUse[];
+  readonly lateToolCalls: number;
+}
+
+type Line = Result<unknown, "run_failed">;
+const badLine = err("run_failed" as const);
+const decode = (bytes: Buffer, decoder: TextDecoder): Line | undefined => {
+  try {
+    const text = decoder.decode(bytes);
+    if (text.trim() === "") return;
+    return ok(JSON.parse(text) as unknown);
+  } catch {
+    return badLine;
+  }
+};
+
+/** Check bytes before each copy. Keep only a fragment of the current line between writes. */
+const createLineParser = (): Transform => {
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let fragment = Buffer.alloc(0);
+  let size = 0;
+  let lines = 0;
+  let failed = false;
+  const fail = (stream: Transform): void => {
+    failed = true;
+    fragment = Buffer.alloc(0);
+    stream.push(badLine);
+  };
+  const emit = (stream: Transform, bytes: Buffer): void => {
+    if (++lines > MAX_LINES) { fail(stream); return; }
+    const line = decode(bytes, decoder);
+    if (line === undefined) return;
+    if (line.ok) stream.push(line);
+    else fail(stream);
+  };
+  return new Transform({
+    readableObjectMode: true,
+    transform(chunk: Buffer, _encoding, done) {
+      for (let from = 0; !failed && from < chunk.length;) {
+        const newline = chunk.indexOf(0x0a, from);
+        const end = newline < 0 ? chunk.length : newline;
+        const length = end - from;
+        if (size + length > LINE_CAP) { fail(this); break; }
+        if (size === 0 && newline >= 0) {
+          emit(this, chunk.subarray(from, end));
+        } else {
+          if (fragment.length < size + length) {
+            const next = Buffer.allocUnsafe(Math.min(LINE_CAP, Math.max(4096, fragment.length * 2, size + length)));
+            fragment.copy(next, 0, 0, size);
+            fragment = next;
+          }
+          chunk.copy(fragment, size, from, end);
+          size += length;
+          if (newline >= 0) {
+            emit(this, fragment.subarray(0, size));
+            size = 0;
+          }
+        }
+        from = end + 1;
+      }
+      done();
+    },
+    flush(done) {
+      if (!failed && size > 0) emit(this, fragment.subarray(0, size));
+      fragment = Buffer.alloc(0);
+      done();
+    },
+  });
+};
+
+/** JSON.parse can produce non-finite numbers and objects too deep to serialize. Do not alter the input. */
+const serializeInput = (input: Record<string, unknown>): Result<string, "tool_not_allowed"> => {
+  let finite = true;
+  try {
+    const json = JSON.stringify(input, (_key, value: unknown) => {
+      if (typeof value === "number" && !Number.isFinite(value)) finite = false;
+      return value;
+    });
+    return finite ? ok(json) : err("tool_not_allowed");
+  } catch {
+    return err("tool_not_allowed");
+  }
+};
+
+/** Compose [stdout, parser, translator]. Frames use object mode to keep each SSE frame intact. */
+export const createCursorStream = (options: CursorStreamOptions) => {
+  const { now, after } = options.clock ?? clock;
+  const pendingBuiltins = new Map<string, Builtin>();
+  const tools: ToolDraft[] = [];
+  const toolIds = new Set<string>();
+  let chatId: string | undefined;
+  let usage: Usage | undefined;
+  let outcome: Result<CursorTurn, StreamError> | undefined;
+  let outputChars = 0;
+  let unknownEvents = 0;
+  let interactionQueries = 0;
+  let denied = 0;
+  let lateToolCalls = 0;
+  let toolInputBytes = 0;
+  let messageStarted = false;
+  let textOpen = false;
+  let deadline: number | undefined;
+  let deadlineReached = false;
+  let cancelAlarm: (() => void) | undefined;
+  let doneAtDeadline: (() => void) | undefined;
+
+  const emit = (frame: { readonly type: string } & Readonly<Record<string, unknown>>): void => {
+    translator.push(`event: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`);
+  };
+  const startMessage = (): void => {
+    if (messageStarted) return;
+    messageStarted = true;
+    emit({ type: "message_start", message: { id: `msg_${randomUUID()}`, type: "message", role: "assistant",
+      model: options.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } } });
+  };
+  const complete = (reason: StopReason, finalUsage: Usage): void => {
+    startMessage();
+    if (textOpen) emit({ type: "content_block_stop", index: 0 });
+    const calls = reason === "tool_use" ? tools : [];
+    const indexOffset = textOpen ? 1 : 0;
+    for (const [order, { id, name, inputJson }] of calls.entries()) {
+      const index = indexOffset + order;
+      emit({ type: "content_block_start", index, content_block: { type: "tool_use", id, name, input: {} } });
+      emit({ type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: inputJson } });
+      emit({ type: "content_block_stop", index });
+    }
+    emit({ type: "message_delta", delta: { stop_reason: reason, stop_sequence: null }, usage: finalUsage });
+    emit({ type: "message_stop" });
+    outcome = ok({ full: reason !== "max_tokens", stopReason: reason, usage: finalUsage,
+      tools: calls.map(({ id, name }) => ({ id, name })), lateToolCalls });
+  };
+  const clearAlarm = (): void => { cancelAlarm?.(); cancelAlarm = undefined; };
+  const fail = (code: StreamError): void => {
+    clearAlarm();
+    outcome = err(code);
+    const { type, text, event } = CURSOR_ERRORS[code];
+    options.stop({ type: "error", code, event });
+    translator.push(toAnthropicErrorSse(type, text));
+  };
+  const estimate = (): Usage => ({ output_tokens: Math.ceil(outputChars / CHARS_PER_TOKEN) });
+  const account = (chars: number): boolean => {
+    outputChars += chars;
+    if (outputChars < options.maxOutputTokens * CHARS_PER_TOKEN) return true;
+    clearAlarm();
+    options.stop({ type: "max_tokens" });
+    complete("max_tokens", estimate());
+    return false;
+  };
+  const endWindow = (): void => {
+    if (deadlineReached) return;
+    deadlineReached = true;
+    clearAlarm();
+    options.stop({ type: "tool_use" });
+    doneAtDeadline?.();
+    doneAtDeadline = undefined;
+  };
+
+  const watchBuiltin = (kind: Builtin, id: string, subtype: "started" | "completed", payload: unknown): void => {
+    if (subtype === "started") {
+      if (!started.safeParse(payload).success || pendingBuiltins.has(id) || pendingBuiltins.size >= MAX_CONTENT_BLOCKS) {
+        fail("tool_not_allowed");
+      } else pendingBuiltins.set(id, kind);
+      return;
+    }
+    const reply = completed.safeParse(payload);
+    if (pendingBuiltins.get(id) !== kind || !reply.success || !denials[kind].safeParse(reply.data.result).success) {
+      fail("builtin_result_not_denied");
+      return;
+    }
+    pendingBuiltins.delete(id);
+    if (++denied > CURSOR_MAX_DENIED_BUILTIN_ATTEMPTS) fail("denied_builtin_limit");
+  };
+  const watchTool = (event: unknown): void => {
+    const parsed = toolEvent.safeParse(event);
+    if (!parsed.success) { fail("tool_not_allowed"); return; }
+    const { subtype, tool_call: { toolCallId, startedAtMs, completedAtMs, hookAdditionalContexts, ...kinds } } = parsed.data;
+    const metadata = toolMetadata.safeParse({ toolCallId, startedAtMs, completedAtMs, hookAdditionalContexts });
+    const [kind, extra] = Object.keys(kinds);
+    if (!metadata.success || kind === undefined || extra !== undefined) { fail("tool_not_allowed"); return; }
+    const id = metadata.data.toolCallId;
+    if (isBuiltin(kind)) { watchBuiltin(kind, id, subtype, kinds[kind]); return; }
+    const payload = (subtype === "started" ? started : completed).safeParse(kinds[kind]);
+    if (!payload.success) { fail("tool_not_allowed"); return; }
+    if (kind === "getMcpToolsToolCall") {
+      if (!lookupArgs.safeParse(payload.data.args).success) fail("tool_not_allowed");
+      return;
+    }
+    const args = mcpArgs.safeParse(payload.data.args);
+    if (kind !== "mcpToolCall" || !args.success || !options.toolNames.has(args.data.toolName)) { fail("tool_not_allowed"); return; }
+    if (subtype === "completed") return;
+    if (deadlineReached) { lateToolCalls++; return; }
+    const input = serializeInput(args.data.args);
+    if (!input.ok || toolIds.has(id) || tools.length >= MAX_CONTENT_BLOCKS - 1) { fail("tool_not_allowed"); return; }
+    if (!account(input.value.length)) return;
+    toolInputBytes += Buffer.byteLength(input.value);
+    if (toolInputBytes > LINE_CAP) { fail("run_failed"); return; }
+    toolIds.add(id);
+    tools.push({ id: `toolu_${randomBytes(16).toString("hex")}`, name: args.data.toolName, inputJson: input.value });
+    if (deadline === undefined) {
+      deadline = now() + options.toolCallWindowMs;
+      cancelAlarm = after(options.toolCallWindowMs, endWindow);
+    }
+  };
+
+  const accept = (line: Line): void => {
+    if (outcome !== undefined) return;
+    if (!line.ok) { fail(line.error); return; }
+    if (!deadlineReached && deadline !== undefined && now() >= deadline) endWindow();
+    const event = envelope.safeParse(line.value);
+    if (!event.success) { fail("run_failed"); return; }
+    const { type } = event.data;
+    if (type === "user") return;
+    if (type === "interaction_query") { interactionQueries++; return; }
+    if (type === "system") {
+      const parsed = init.safeParse(line.value);
+      if (!parsed.success || chatId !== undefined) { fail("run_failed"); return; }
+      if (parsed.data.apiKeySource !== "login") { fail("sign_in_source"); return; }
+      chatId = parsed.data.session_id;
+      return;
+    }
+    if (type !== "tool_call" && type !== "assistant" && type !== "thinking" && type !== "result") {
+      unknownEvents++;
+      return;
+    }
+    if (chatId === undefined) { fail("run_failed"); return; }
+    if (type === "tool_call") { watchTool(line.value); return; }
+    if (deadlineReached) return;
+    if (usage !== undefined) { fail("run_failed"); return; }
+    if (type === "result") {
+      if (pendingBuiltins.size !== 0) { fail("builtin_result_not_denied"); return; }
+      const parsed = result.safeParse(line.value);
+      if (!parsed.success) { fail("run_failed"); return; }
+      usage = usageOf(parsed.data.usage);
+      return;
+    }
+    if (type === "thinking") {
+      const parsed = thinking.safeParse(line.value);
+      if (!parsed.success || (parsed.data.subtype === "delta" && parsed.data.text === undefined)) { fail("run_failed"); return; }
+      if (parsed.data.subtype === "delta") account(parsed.data.text?.length ?? 0);
+      return;
+    }
+    // The CLI emits an opaque full message after the deltas. Only deltas enter the content path.
+    if (!Object.hasOwn(event.data, "timestamp_ms")) return;
+    const parsed = assistant.safeParse(line.value);
+    if (!parsed.success) { fail("run_failed"); return; }
+    const text = parsed.data.message.content.map((part) => part.text).join("");
+    if (text === "") return;
+    startMessage();
+    if (!textOpen) {
+      textOpen = true;
+      emit({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
+    }
+    emit({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } });
+    account(text.length);
+  };
+
+  const translator = new Transform({
+    objectMode: true,
+    transform(line: Line, _encoding, done) { accept(line); done(); },
+    flush(done) {
+      if (outcome !== undefined) { done(); return; }
+      if (pendingBuiltins.size !== 0) fail("builtin_result_not_denied");
+      else if (deadline !== undefined) {
+        const finish = (): void => { complete("tool_use", usage ?? estimate()); done(); };
+        if (!deadlineReached && now() >= deadline) endWindow();
+        if (!deadlineReached) { doneAtDeadline = finish; return; }
+        finish();
+        return;
+      } else if (usage === undefined) fail("run_failed");
+      else complete("end_turn", usage);
+      done();
+    },
+    destroy(cause, done) { clearAlarm(); doneAtDeadline = undefined; done(cause); },
+  });
+  return {
+    parser: createLineParser(), translator,
+    outcome: () => outcome,
+    stats: () => ({ chatId, outputChars, unknownEvents, interactionQueries }),
+  };
+};
