@@ -34,6 +34,24 @@ it("removes both kinds of inbound thinking without changing the input", () => {
   assert.deepEqual(input, original);
 });
 
+it("puts the Claude Code subagent system message in the Gemini system instruction", () => {
+  const { build } = rig();
+  const input = {
+    ...request([
+      { role: "user", content: "fixture user" },
+      { role: "system", content: [{ ...text("fixture agent"), cache_control: { type: "ephemeral" } }] },
+    ]),
+    system: [text("fixture base")],
+  };
+  const built = build(input);
+  assert.ok(built.ok);
+  assert.deepEqual(built.value.request, {
+    contents: [{ role: "user", parts: [{ text: "fixture user" }] }],
+    systemInstruction: { role: "user", parts: [{ text: "fixture base\n\nfixture agent" }] },
+    generationConfig: { thinkingConfig: { includeThoughts: true } },
+  });
+});
+
 it("pairs parallel results by ID with model role and retains the user's text", () => {
   const { build } = rig();
   const first = geminiClientToolId("call-A", false);
@@ -160,7 +178,9 @@ it("bounds request nesting before the codec or conversation key uses it", () => 
 it("refuses unsupported system content instead of dropping an instruction", () => {
   const { build } = rig();
   for (const block of [{ type: "document" }, { type: "text", text: 1 }]) {
-    assert.deepEqual(build({ ...request([]), system: [text("retain this"), block] }), { ok: false, error: "invalid_request" });
+    const content = [text("retain this"), block];
+    assert.deepEqual(build({ ...request([]), system: content }), { ok: false, error: "invalid_request" });
+    assert.deepEqual(build(request([{ role: "system", content }])), { ok: false, error: "invalid_request" });
   }
 });
 

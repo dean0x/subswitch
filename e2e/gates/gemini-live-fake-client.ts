@@ -27,8 +27,9 @@ async function run(): Promise<number> {
     const response = await fetch(new URL(`${base.pathname}/v1/messages`, base), {
       method: "POST", redirect: "error", signal,
       headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" },
-      body: JSON.stringify({ model, max_tokens: 32, stream: false, messages,
-        tools: [{ name: "Read", input_schema: { type: "object", properties: { file_path: { type: "string" } } } }] }),
+      body: JSON.stringify({ model, max_tokens: 32, stream: false, messages: [...messages, {
+        role: "system", content: [{ type: "text", text: "Test agent instructions.", cache_control: { type: "ephemeral" } }],
+      }], tools: [{ name: "Read", input_schema: { type: "object", properties: { file_path: { type: "string" } } } }] }),
     });
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined);

@@ -147,11 +147,28 @@ const mapResult = (block: Block, call: Call | undefined): RequestResult<Part> =>
   return ok({ functionResponse: { id: call.id, name: call.name, response: { output: output.value } } });
 };
 
-const mapMessages = (messages: readonly AnthropicMessage[], options: GeminiRequestOptions): RequestResult<Content[]> => {
+const mapInstructions = (content: AnthropicRequest["system"]): RequestResult<string | undefined> => {
+  if (Array.isArray(content) && content.some(block => block["type"] !== "thinking" && block["type"] !== "redacted_thinking" &&
+    (block["type"] !== "text" || typeof block["text"] !== "string"))) return invalid;
+  return ok(buildInstructions(content));
+};
+
+const mapMessages = (input: AnthropicRequest, options: GeminiRequestOptions): RequestResult<{
+  contents: Content[]; instructions: string[];
+}> => {
   const contents: Content[] = [];
+  const system = mapInstructions(input.system);
+  if (!system.ok) return system;
+  const instructions = system.value === undefined ? [] : [system.value];
   const calls = new Map<string, Call>();
   const wireIds = new Set<string>();
-  for (const { role, content } of messages) {
+  for (const { role, content } of input.messages) {
+    if (role === "system") {
+      const instruction = mapInstructions(content);
+      if (!instruction.ok) return instruction;
+      if (instruction.value) instructions.push(instruction.value);
+      continue;
+    }
     if (role !== "assistant" && role !== "user") return invalid;
     const defaultRole = role === "assistant" ? "model" : "user";
     if (typeof content === "string") {
@@ -199,7 +216,7 @@ const mapMessages = (messages: readonly AnthropicMessage[], options: GeminiReque
       }
     }
   }
-  return ok(contents);
+  return ok({ contents, instructions });
 };
 
 const ToolKeywords = z.object({
@@ -250,19 +267,17 @@ export const buildGeminiRequest = (input: AnthropicRequest, options: GeminiReque
   if ((Array.isArray(input.system) && input.system.some(isImage)) || input.messages.some(({ content }) => hasImage(content))) {
     return imageUnsupported;
   }
-  if (Array.isArray(input.system) && input.system.some(block => block["type"] !== "thinking" && block["type"] !== "redacted_thinking" &&
-    (block["type"] !== "text" || typeof block["text"] !== "string"))) return invalid;
-  const contents = mapMessages(input.messages, options);
-  if (!contents.ok) return contents;
+  const messages = mapMessages(input, options);
+  if (!messages.ok) return messages;
   const tools = mapTools(input.tools ?? []);
   if (!tools.ok) return tools;
-  const instructions = buildInstructions(input.system);
+  const { contents, instructions } = messages.value;
   return ok({
     model: input.model,
     requestType: "agent",
     request: {
-      contents: contents.value,
-      ...(instructions === undefined ? {} : { systemInstruction: { role: "user", parts: [{ text: instructions }] } }),
+      contents,
+      ...(instructions.length === 0 ? {} : { systemInstruction: { role: "user", parts: [{ text: instructions.join("\n\n") }] } }),
       ...(tools.value.length === 0 ? {} : { tools: [{ functionDeclarations: tools.value }] }),
       generationConfig: {
         ...(input.max_tokens === undefined ? {} : { maxOutputTokens: input.max_tokens }),
