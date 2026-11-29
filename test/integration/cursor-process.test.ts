@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readdir, realpath, rm, lstat, symlink } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, readFile, realpath, rm, lstat, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { text } from "node:stream/consumers";
 import { createInterface } from "node:readline";
 import { it, type TestContext } from "node:test";
-import type { CursorArgv, WorkspaceDir } from "../../src/cursor-runner.js";
+import { setTimeout as delay } from "node:timers/promises";
+import { CursorRegistry, registeredRunner } from "../../src/cursor-registry.js";
+import type { CursorArgv, CursorProcess, WorkspaceDir } from "../../src/cursor-runner.js";
 import { liveCursorDeps } from "../../src/server.js";
 import { ok } from "../../src/result.js";
 import { writeFakeCursorAgent } from "../helpers/cursor-fake-agent.js";
@@ -28,7 +30,7 @@ const runFixture = async (t: TestContext) => {
     SUBSWITCH_CONFIG: "/ignored", TEST_TOKEN: "fixture", TEST_KEY: "fixture", LCALL: "ignored" };
   const ready = await liveCursorDeps({ binaryPath: configured, port: PORT }, env, home);
   assert.ok(ready.ok);
-  return { ...ready.value, binary, configured, env };
+  return { ...ready.value, binary, configured, env, home };
 };
 
 const workspace = async (stateDir: string): Promise<WorkspaceDir> => {
@@ -111,4 +113,74 @@ it("sends TERM to the group then KILL to a parent that does not stop", { timeout
   child.killGroup();
   assert.equal((await lines.next()).value, '{"code":0,"signal":null}');
   assert.deepEqual(await child.exited, ok({ code: null, signal: "SIGKILL" }));
+});
+
+const readSurvivorPid = async (child: CursorProcess, prompt: string): Promise<number> => {
+  const lines = createInterface({ input: child.stdout });
+  try {
+    const first = lines[Symbol.asyncIterator]().next();
+    child.stdin.end(prompt);
+    const pid = Number((await first).value);
+    assert.ok(Number.isSafeInteger(pid) && pid > 1, "The fixture must report the ready descendant PID");
+    return pid;
+  } finally {
+    lines.close();
+  }
+};
+
+const killSurvivor = (pid: number | undefined): void => {
+  if (pid === undefined) return;
+  try { process.kill(pid, "SIGKILL"); }
+  catch (error) { assert.equal((error as NodeJS.ErrnoException).code, "ESRCH"); }
+};
+
+it("frees a registry slot after KILL when a detached descendant holds stderr", { timeout: 8000 }, async (t) => {
+  const { runner, stateDir } = await runFixture(t);
+  const registry = new CursorRegistry({ maxConcurrentRuns: 1, removeWorkspace: () => {},
+    conversations: { closeAll: () => {} }, usage: { flush: () => {} } });
+  const registered = registeredRunner(runner, registry);
+  const run = registered.start({ kind: "run", model: "composer-2.5", workspace: await workspace(stateDir) });
+  assert.ok(run.ok);
+  let pid: number | undefined;
+  try {
+    pid = await readSurvivorPid(run.value, "fixture-held-pipe");
+    assert.ok(registered.start({ kind: "status" }).ok);
+    assert.deepEqual(registered.start({ kind: "version" }), { ok: false, error: "concurrent_runs_exceeded" });
+    run.value.killGroup();
+    const exit = await Promise.race([run.value.exited, delay(4000, "still active", { ref: false })]);
+    assert.deepEqual(exit, { ok: false, error: "run_failed" });
+    assert.deepEqual(await run.value.stderr, { ok: false, error: "run_failed" });
+    const next = registered.start({ kind: "version" });
+    assert.ok(next.ok);
+    next.value.stdin.end();
+    assert.deepEqual(await next.value.exited, ok({ code: 0, signal: null }));
+    assert.equal(process.kill(pid, 0), true);
+  } finally {
+    killSurvivor(pid);
+    await registry.closeAll(3000);
+  }
+});
+
+it("stops a surviving group member after the leader closes normally", { timeout: 8000 }, async (t) => {
+  const { runner, home, stateDir } = await runFixture(t);
+  const run = runner.start({ kind: "run", model: "composer-2.5", workspace: await workspace(stateDir) });
+  assert.ok(run.ok);
+  let pid: number | undefined;
+  try {
+    pid = await readSurvivorPid(run.value, "fixture-normal-close");
+    assert.deepEqual(await run.value.exited, ok({ code: 0, signal: null }));
+    const marker = join(home, "survivor-term");
+    let actual = "";
+    for (let i = 0; i < 25 && actual === ""; i++) {
+      actual = await readFile(marker, "utf8").catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return "";
+        throw error;
+      });
+      if (actual === "") await delay(20);
+    }
+    assert.equal(actual, "stopped", "The surviving group member must stop on TERM");
+  } finally {
+    run.value.killGroup();
+    killSurvivor(pid);
+  }
 });

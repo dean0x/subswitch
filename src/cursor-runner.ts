@@ -1,6 +1,6 @@
 import type { Stats } from "node:fs";
 import { lstat, mkdir } from "node:fs/promises";
-import { delimiter, dirname, isAbsolute, join } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import {
   CURSOR_FOLDERS, CURSOR_KILL_GRACE_MS, CURSOR_MAX_STDERR_BYTES, CURSOR_MCP_SERVER_NAME,
@@ -11,6 +11,8 @@ import { err, ok, type Result } from "./result.js";
 import { isPrivateFolder } from "./routing/state-dir.js";
 
 const MAX_PATH_ENTRIES = 1024;
+const MAX_BINARY_PARENT_DEPTH = 1024;
+const CLOSE_AFTER_KILL_MS = 500;
 const MODELS_TIMEOUT_MS = 10_000;
 const MAX_MODELS_BYTES = 256 * 1024;
 const MAX_MODEL_IDS = 2000;
@@ -18,23 +20,56 @@ const SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin";
 const UUID = /^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i;
 const ENV_NAME = /^(?:HOME|USER|LOGNAME|LANG|LC_[A-Za-z0-9_]*|TMPDIR)$/;
 
+type BinaryStat = Pick<Stats, "isFile" | "isDirectory" | "uid" | "mode">;
+
 export interface CursorBinaryFs {
   readonly realpath: (path: string) => string;
-  readonly lstat: (path: string) => { isFile(): boolean; readonly uid: number; readonly mode: number };
+  readonly lstat: (path: string) => BinaryStat;
   readonly checkExecutable: (path: string) => void;
   readonly uid: number | undefined;
 }
+
+const ownedByUserOrRoot = (stat: BinaryStat, uid: number): boolean => stat.uid === uid || stat.uid === 0;
+const sharedWrite = (stat: BinaryStat): boolean => (stat.mode & 0o022) !== 0;
+const isTrustedBinaryFile = (stat: BinaryStat, uid: number): boolean =>
+  stat.isFile() && ownedByUserOrRoot(stat, uid) && !sharedWrite(stat);
+
+const checkBinaryParents = (directory: string, fs: CursorBinaryFs, uid: number): boolean => {
+  let parent = directory;
+  for (let depth = 0; depth < MAX_BINARY_PARENT_DEPTH; depth++) {
+    const stat = fs.lstat(parent);
+    if (!stat.isDirectory() || (sharedWrite(stat) && !ownedByUserOrRoot(stat, uid))) return false;
+    const next = dirname(parent);
+    if (next === parent) return true;
+    parent = next;
+  }
+  return false;
+};
+
+const checkLauncherFiles = (launcher: string, directory: string, fs: CursorBinaryFs, uid: number): boolean => {
+  const versions = dirname(directory);
+  // The standard versioned Cursor launcher uses its bundled Node and JS entry point.
+  if (basename(launcher) !== "cursor-agent" || basename(versions) !== "versions"
+    || basename(dirname(versions)) !== "cursor-agent") return true;
+  const node = join(directory, "node");
+  if (!isTrustedBinaryFile(fs.lstat(node), uid) || !isTrustedBinaryFile(fs.lstat(join(directory, "index.js")), uid)) {
+    return false;
+  }
+  fs.checkExecutable(node);
+  return true;
+};
 
 export const resolveCursorBinary = (
   binaryPath: string | undefined, path: string | undefined, fs: CursorBinaryFs,
 ): Result<string, "binary_missing"> => {
   const check = (candidate: string): string | undefined => {
-    if (!isAbsolute(candidate) || fs.uid === undefined) return;
+    const uid = fs.uid;
+    if (!isAbsolute(candidate) || uid === undefined) return;
     try {
       const real = fs.realpath(candidate);
-      if (!isAbsolute(real) || dirname(real).includes(delimiter)) return;
-      const stat = fs.lstat(real);
-      if (!stat.isFile() || (stat.uid !== fs.uid && stat.uid !== 0) || (stat.mode & 0o022) !== 0) return;
+      const directory = dirname(real);
+      if (!isAbsolute(real) || directory.includes(delimiter) || !isTrustedBinaryFile(fs.lstat(real), uid)) return;
+      if (!checkBinaryParents(directory, fs, uid) || !checkLauncherFiles(real, directory, fs, uid)) return;
       fs.checkExecutable(real);
       return real;
     } catch {
@@ -198,10 +233,74 @@ const readCapped = (stream: Readable, cap: number, stop: () => void): Promise<Re
     });
   });
 
+type SignalGroup = (pid: number, signal: NodeJS.Signals | 0) => boolean;
+
+const trackCursorProcess = (child: CursorChild, signalGroup: SignalGroup): CursorProcess => {
+  const pid = child.pid;
+  const hasGroup = pid !== undefined && pid > 0;
+  let closed = false;
+  let stopping = false;
+  let escalation: ReturnType<typeof setTimeout> | undefined;
+  let closeDeadline: ReturnType<typeof setTimeout> | undefined;
+  let finishClose: (() => void) | undefined;
+  let settle = (_result: Result<CursorExit, CursorErrorCode>): void => {};
+  const exited = new Promise<Result<CursorExit, CursorErrorCode>>((resolve) => { settle = resolve; });
+  const boundPipeClose = (): void => {
+    closeDeadline = setTimeout(() => {
+      closed = true;
+      child.stdout.destroy();
+      child.stderr.destroy();
+      settle(err("run_failed"));
+    }, CLOSE_AFTER_KILL_MS);
+  };
+  const stop = (): void => {
+    if (stopping) return;
+    stopping = true;
+    if (hasGroup && signalGroup(pid, "SIGTERM")) {
+      escalation = setTimeout(() => {
+        escalation = undefined;
+        signalGroup(pid, "SIGKILL");
+        if (closed) finishClose?.();
+        else boundPipeClose();
+      }, CURSOR_KILL_GRACE_MS);
+    } else if (!closed) {
+      boundPipeClose();
+    }
+  };
+  const killGroup = (): void => { if (!closed) stop(); };
+  const stderr = readCapped(child.stderr, CURSOR_MAX_STDERR_BYTES, killGroup);
+  // The child can close stdin before the caller writes. Use its fixed exit result, not EPIPE.
+  child.stdin.on("error", () => {});
+  child.once("error", (cause) => {
+    if (closed) return;
+    closed = true;
+    clearTimeout(escalation);
+    clearTimeout(closeDeadline);
+    settle(err(spawnError(cause)));
+  });
+  child.once("close", (code, signal) => {
+    if (closed) return;
+    closed = true;
+    clearTimeout(closeDeadline);
+    const finish = (): void => { void stderr.then((output) => settle(output.ok ? ok({ code, signal }) : output)); };
+    // The leader can close its pipes before a descendant leaves the group.
+    if (hasGroup && (!stopping || escalation !== undefined) && signalGroup(pid, 0)) {
+      stop();
+      if (escalation !== undefined) {
+        finishClose = finish;
+        return;
+      }
+    }
+    clearTimeout(escalation);
+    finish();
+  });
+  return { stdin: child.stdin, stdout: child.stdout, stderr, exited, killGroup };
+};
+
 export const createCursorRunner = (binary: string, folders: CursorFolders, io: {
   readonly env: Readonly<NodeJS.ProcessEnv>;
   readonly spawn: CursorSpawn;
-  readonly signalGroup: (pid: number, signal: NodeJS.Signals | 0) => boolean;
+  readonly signalGroup: SignalGroup;
 }): CursorRunner => {
   // Copy, then drop each name outside the allow list (same form as childEnvWithoutTogetherKey).
   const env: NodeJS.ProcessEnv = { ...io.env };
@@ -224,40 +323,7 @@ export const createCursorRunner = (binary: string, folders: CursorFolders, io: {
       } catch (cause) {
         return err(spawnError(cause));
       }
-      const pid = child.pid;
-      let closed = false;
-      let stopping = false;
-      let escalation: ReturnType<typeof setTimeout> | undefined;
-      let finishClose: (() => void) | undefined;
-      const killGroup = (): void => {
-        if (closed || stopping || pid === undefined || pid <= 0) return;
-        stopping = true;
-        if (io.signalGroup(pid, "SIGTERM")) {
-          escalation = setTimeout(() => {
-            escalation = undefined;
-            io.signalGroup(pid, "SIGKILL");
-            finishClose?.();
-          }, CURSOR_KILL_GRACE_MS);
-        }
-      };
-      const stderr = readCapped(child.stderr, CURSOR_MAX_STDERR_BYTES, killGroup);
-      // The child can close stdin before the caller writes. Use its fixed exit result, not EPIPE.
-      child.stdin.on("error", () => {});
-      const exited = new Promise<Result<CursorExit, CursorErrorCode>>((resolve) => {
-        child.once("error", (cause) => resolve(err(spawnError(cause))));
-        child.once("close", (code, signal) => {
-          closed = true;
-          const finish = (): void => { void stderr.then((output) => resolve(output.ok ? ok({ code, signal }) : output)); };
-          // The leader can close its pipes before a descendant leaves the group.
-          if (escalation !== undefined && pid !== undefined && io.signalGroup(pid, 0)) {
-            finishClose = finish;
-          } else {
-            clearTimeout(escalation);
-            finish();
-          }
-        });
-      });
-      return ok({ stdin: child.stdin, stdout: child.stdout, stderr, exited, killGroup });
+      return ok(trackCursorProcess(child, io.signalGroup));
     },
   };
 };

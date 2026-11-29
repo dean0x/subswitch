@@ -17,12 +17,14 @@ const folders = { neutralCwd: "/state/cursor-cwd", cliConfigDir: "/state/cursor-
 const newRun = ["-p", "--output-format", "stream-json", "--stream-partial-output", "--model", "composer-2.5",
   "--trust", "--sandbox", "enabled"];
 
-const binaryFs = (paths: Record<string, { real: string; mode?: number; uid?: number; file?: boolean }>) => ({
+type BinaryStat = { mode?: number; uid?: number; file?: boolean };
+const binaryFs = (paths: Record<string, BinaryStat & { real: string }>, stats: Record<string, BinaryStat> = {}) => ({
   realpath: (path: string) => paths[path]?.real ?? "",
   lstat: (real: string) => {
-    const entry = Object.values(paths).find((item) => item.real === real);
-    assert.ok(entry);
-    return { isFile: () => entry.file ?? true, uid: entry.uid ?? 100, mode: entry.mode ?? 0o755 };
+    const binary = Object.values(paths).find((item) => item.real === real);
+    const entry = binary ?? stats[real] ?? {};
+    const file = entry.file ?? (binary !== undefined);
+    return { isFile: () => file, isDirectory: () => !file, uid: entry.uid ?? 100, mode: entry.mode ?? 0o755 };
   },
   checkExecutable: () => {},
   uid: 100,
@@ -55,6 +57,36 @@ it("refuses a real path whose parent would add another PATH entry", () => {
 it("accepts a root-owned explicit binary at its absolute real path", () => {
   const fs = binaryFs({ "/explicit": { real: "/trusted/agent", uid: 0 }, "/first/agent": { real: "/other" } });
   assert.deepEqual(resolveCursorBinary("/explicit", "/first", fs), ok("/trusted/agent"));
+});
+
+it("refuses foreign writable ancestors of the resolved binary", () => {
+  const paths = { "/explicit": { real: "/foreign/private/agent" } };
+  for (const mode of [0o775, 0o757]) {
+    const fs = binaryFs(paths, { "/foreign": { uid: 101, mode } });
+    assert.deepEqual(resolveCursorBinary("/explicit", undefined, fs), { ok: false, error: "binary_missing" });
+  }
+});
+
+const install = "/home/me/.local/share/cursor-agent/versions/test-version";
+const launcher = { "/explicit": { real: `${install}/cursor-agent` } };
+const bundledNode = `${install}/node`;
+const bundledIndex = `${install}/index.js`;
+const companions = {
+  [bundledNode]: { file: true, mode: 0o700 }, [bundledIndex]: { file: true, mode: 0o600 },
+};
+it("accepts a private versioned launcher and its private companion files", () => {
+  const fs = binaryFs(launcher, { ...companions, [install]: { mode: 0o700 } });
+  assert.deepEqual(resolveCursorBinary("/explicit", undefined, fs), ok(`${install}/cursor-agent`));
+});
+
+it("refuses a versioned launcher with a writable bundled Node binary", () => {
+  const fs = binaryFs(launcher, { ...companions, [bundledNode]: { file: true, mode: 0o770 } });
+  assert.deepEqual(resolveCursorBinary("/explicit", undefined, fs), { ok: false, error: "binary_missing" });
+});
+
+it("refuses a versioned launcher with a foreign-owned index file", () => {
+  const fs = binaryFs(launcher, { ...companions, [bundledIndex]: { file: true, mode: 0o600, uid: 101 } });
+  assert.deepEqual(resolveCursorBinary("/explicit", undefined, fs), { ok: false, error: "binary_missing" });
 });
 
 class Child extends EventEmitter {
@@ -157,6 +189,40 @@ for (const [name, text] of [
     child.stderr.end();
     child.emit("close", 0, null);
     assert.deepEqual(await result, { ok: false, error: "run_failed" });
+  });
+}
+
+it("bounds the pipe wait when the original process group has already gone", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { runner, child } = fixture();
+  const started = runner.start({ kind: "status" });
+  assert.ok(started.ok);
+  started.value.killGroup();
+  t.mock.timers.tick(499);
+  assert.equal(child.stderr.destroyed, false);
+  t.mock.timers.tick(1);
+  assert.equal(child.stdout.destroyed, true);
+  assert.equal(child.stderr.destroyed, true);
+  assert.deepEqual(await started.value.exited, { ok: false, error: "run_failed" });
+});
+
+for (const event of ["close", "error"] as const) {
+  it(`cancels the pipe deadline on child ${event}`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { runner, child } = fixture();
+    const started = runner.start({ kind: "status" });
+    assert.ok(started.ok);
+    started.value.killGroup();
+    if (event === "close") {
+      child.stderr.end();
+      child.emit("close", 0, null);
+      assert.deepEqual(await started.value.exited, ok({ code: 0, signal: null }));
+    } else {
+      child.emit("error", Object.assign(new Error("fixture"), { code: "ENOENT" }));
+      assert.deepEqual(await started.value.exited, { ok: false, error: "binary_missing" });
+    }
+    t.mock.timers.tick(500);
+    assert.equal(child.stdout.destroyed, false);
   });
 }
 

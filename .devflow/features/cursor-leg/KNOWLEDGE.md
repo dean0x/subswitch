@@ -90,9 +90,9 @@ Wiring is in `src/server.ts`: `resolveLiveCursor`, `liveCursorDeps`, `liveCursor
 
 ### Binary and env
 
-`resolveCursorBinary` takes `providers.cursor.binaryPath`, or it searches `agent` and then `cursor-agent` in the absolute entries of `PATH`. A candidate must resolve by `realpath` to a regular file, owned by the user or root, not group or world writable, and executable. A failure gives `binary_missing`. Server code calls it only after the opt-in gate.
+`resolveCursorBinary` takes `providers.cursor.binaryPath`, or it searches `agent` and then `cursor-agent` in the absolute entries of `PATH`. The resolved file must be a regular, executable file that the user or root owns. Its mode must permit only the owner to write. The resolver checks the parent chain and the bundled `node` and `index.js` for the standard versioned launcher. A failure gives `binary_missing`. Server code calls it only after the opt-in gate.
 
-The runner sets `PATH` to the binary folder plus the system path. The server spawn wrapper adds `detached: true` (so `process.kill(-pid)` reaches the group) and clears `NODE_V8_COVERAGE`. The group handle (`killGroup`) sends SIGTERM, then SIGKILL after `CURSOR_KILL_GRACE_MS`. If the leader exits but the group is still alive, `exited` waits for the SIGKILL step so the relay cannot exit before the group is gone.
+The runner sets `PATH` to the binary folder plus the system path. The server spawn wrapper adds `detached: true` so `process.kill(-pid)` reaches the group. It clears `NODE_V8_COVERAGE`. The runner sends SIGTERM on a stop request or when group members remain after the leader closes. If the group has not stopped, the runner sends SIGKILL after `CURSOR_KILL_GRACE_MS`. The runner waits at most 500 ms for pipe closure after SIGKILL, or after a stop request if the group is already gone. At that limit, the runner closes both output streams and settles `exited` with `run_failed`.
 
 ### The stream and the tool watch
 
@@ -264,7 +264,7 @@ If two relays use one port by mistake, the second one must not sweep the first o
 
 ### KB-INV-11: shutdown order
 
-The registry removes unadopted workspaces and closes the chat map after the groups end. Removal of a folder under a live CLI child would break its run. The `exited` promise of a group waits for the SIGKILL step if the group is still alive after the leader exits (test: `test/integration/cursor-shutdown.test.ts`, with a descendant that ignores SIGTERM).
+The registry waits for group cleanup before it removes unadopted workspaces and closes the chat map. One deadline limits all shutdown steps. If group members remain when the leader closes, `exited` waits for the SIGKILL step. The relay can signal only members of the original process group.
 
 ### KB-INV-12: usage writer
 

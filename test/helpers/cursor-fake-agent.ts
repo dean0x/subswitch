@@ -72,6 +72,13 @@ if (args[0] === 'fixture-orphan') {
   process.on('SIGTERM', () => process.exit(0));
   console.log('descendant ready');
   process.stdin.resume();
+} else if (args[0] === 'fixture-survivor') {
+  process.on('SIGTERM', () => {
+    appendFileSync(join(__dirname, 'survivor-term'), 'stopped');
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(2), 10000);
+  process.send('ready');
 } else {
   const stdin = readFileSync(0, 'utf8');
   if (stdin === 'fixture-group') {
@@ -80,6 +87,21 @@ if (args[0] === 'fixture-orphan') {
     const { spawn } = require('node:child_process');
     const child = spawn(process.execPath, [__filename, 'fixture-descendant'], { stdio: ['pipe', 'inherit', 'ignore'] });
     child.on('exit', (code, signal) => console.log(JSON.stringify({ code, signal })));
+  } else if (stdin === 'fixture-held-pipe' || stdin === 'fixture-normal-close') {
+    const detached = stdin === 'fixture-held-pipe';
+    const { spawn } = require('node:child_process');
+    const child = spawn(process.execPath, [__filename, 'fixture-survivor'], {
+      detached, stdio: ['ignore', 'ignore', detached ? 'inherit' : 'ignore', 'ipc'],
+    });
+    if (detached) {
+      process.on('SIGTERM', () => {});
+      setTimeout(() => process.exit(2), 9000);
+    }
+    child.once('message', () => {
+      console.log(child.pid);
+      child.disconnect();
+      child.unref();
+    });
   } else {
     const env = { ...process.env };
     // Node on macOS adds this value after exec, even when spawn passes an empty env.
