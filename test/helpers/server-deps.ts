@@ -35,8 +35,17 @@ export const refusingProviderDeps = (refused: string[]) => ({
     },
   },
   kimi: refusingKimiDeps(refused),
-  cursor: { prepare: async (_port: number) => err("binary_missing" as const) },
+  cursor: {
+    prepare: async (_port: number) => {
+      refused.push("cursor.prepare");
+      throw new Error("Unexpected Cursor start: inject the Cursor deps");
+    },
+  },
 } satisfies ProviderDepsById);
+
+export const missingCursorBinaryDeps = {
+  prepare: async () => err("binary_missing"),
+} satisfies ProviderDepsById["cursor"];
 
 type TestOptions = NonNullable<Parameters<typeof buildDeps>[2]> & { readonly refusedStoreCalls?: string[] };
 

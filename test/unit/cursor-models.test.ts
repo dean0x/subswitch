@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { CURSOR_POOL_MODEL_IDS } from "../../src/cursor-models.js";
+import { missingCursorBinaryDeps } from "../helpers/server-deps.js";
 import { startFakeUpstream, startSubswitch } from "../integration/fake-upstreams.js";
 
 const BASE_POOL_IDS = ["composer-2.5", "cursor-grok-4.5-high", "cursor-grok-4.6-high"] as const;
@@ -41,7 +42,7 @@ for (const { label, model, path, windowBytes, text, retry } of [
     t.after(() => upstream.close());
     const relay = await startSubswitch({
       anthropic: { baseUrl: upstream.url }, providers: { cursor: {} }, limits: { maxBufferedBodyBytes: windowBytes },
-    });
+    }, { providerDeps: { cursor: missingCursorBinaryDeps } });
     t.after(() => relay.close());
 
     const response = await fetch(`${relay.url}${path}`, {

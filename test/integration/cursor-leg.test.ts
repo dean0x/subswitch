@@ -136,6 +136,17 @@ test("relays only text deltas, keeps the same content in both reply forms, and e
   assert.deepEqual(relay.forms.map(({ kind }) => kind), ["mcp-list", "mcp-enable", "run", "mcp-enable", "run"]);
 });
 
+test("starts one Cursor run for a paid model after explicit opt-in (TP-15)", async (t) => {
+  const paidModel = "cursor-grok-4.7-high";
+  const relay = await fixture(t, { runs: { paid: success("paid reply") } }, { allowPaidModels: true });
+
+  const response = await relay.post({ ...request("paid"), model: `cursor:${paidModel}` });
+
+  assert.equal(response.status, 200);
+  assert.deepEqual((await messageOf(response)).content, [textBlock("paid reply")]);
+  assert.deepEqual(relay.forms.flatMap((form) => form.kind === "run" ? [form.model] : []), [paidModel]);
+});
+
 test("refuses an unknown model exit without sending stderr or falling back", async (t) => {
   const relay = await fixture(t, { runs: { unknown: { exit: 1, stderr: "Cannot use this model: composer-2.5. Available models: FAKE-CURSOR-STDERR" } } });
   await issue(await relay.post(request("unknown")), 400, "invalid_request_error", "Cursor CLI does not know this model.");
