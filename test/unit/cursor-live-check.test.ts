@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { COOLDOWN_MS, LIVE_PHRASE, RUN_TIMEOUT_MS, bodyShape, cappedStarts, claudeReady, clientFacts, exercise, isOpening,
-  continuationCheck, continuationFact, isReadContinuation, main, preflight, probeConfig, promptAllowed, readInputCheck, readSchemaOf, type MainIO, type StartCounts,
+  continuationCheck, continuationFact, isReadContinuation, resultTextFact, main, preflight, probeConfig, promptAllowed, readInputCheck, readSchemaOf, type MainIO, type StartCounts,
   type Step } from "../../e2e/gates/cursor-live-check.js";
 import type { NativeProcessResult } from "../../e2e/gates/native-process.js";
 import { loadConfig } from "../../src/config.js";
@@ -284,6 +284,33 @@ it("accepts the numbered Read result with one trailing reminder block, and names
   for (const [name, messages, expected] of cases) assert.equal(check(messages), expected, name);
 });
 
+/** Claude Code's Read form: each line of text.split("\n") numbered, so the last newline shows an empty line 4. */
+const CLAUDE_READ = `${NUMBERED}     4\u2192`;
+
+it("accepts Claude Code's Read form with one empty last numbered line, and only that extra line", () => {
+  const check = (text: string) => continuationCheck(continuation(text) as Parameters<typeof continuationCheck>[0], "/fixture", PKG);
+  assert.equal(check(CLAUDE_READ), null);
+  assert.equal(check(`${CLAUDE_READ}\n`), null);
+  assert.equal(check(`${CLAUDE_READ}\n\n${MALWARE_NOTE}`), null);
+  assert.equal(check('1\t{\n2\t  "name": "subswitch"\n3\t}\n4\t'), null);
+  for (const text of [`${CLAUDE_READ}\n     5\u2192`, `${NUMBERED}     5\u2192`, `     0\u2192\n${CLAUDE_READ}`,
+    `${NUMBERED}     4\u2192x`, NUMBERED.replace("1\u2192", "2\u2192")]) assert.equal(check(text), "result_text", JSON.stringify(text));
+});
+
+it("records the line counts, number form, extra lines and reminder of a Read result, never a value", () => {
+  const fact = (fields: Record<string, unknown>) => ({ resultLines: 4, fileLines: 3, numbered: true, numberFormat: "arrow", padded: true,
+    leadingExtra: 0, trailingExtra: 1, reminder: false, fileInText: true, ...fields });
+  assert.deepEqual(resultTextFact(CLAUDE_READ, PKG), fact({}));
+  assert.deepEqual(resultTextFact('1\t{\n2\t  "name": "subswitch"\n3\t}', PKG),
+    fact({ resultLines: 3, numberFormat: "tab", padded: false, trailingExtra: 0 }));
+  assert.deepEqual(resultTextFact(`${MALWARE_NOTE}${CLAUDE_READ}`, PKG),
+    fact({ resultLines: 7, numbered: false, leadingExtra: 3, reminder: true }));
+  assert.deepEqual(resultTextFact(PKG, PKG), fact({ resultLines: 3, numbered: false, numberFormat: "none", padded: false, trailingExtra: 0 }));
+  assert.deepEqual(resultTextFact("1: {\n2: secret", PKG), fact({ resultLines: 2, numberFormat: "other", padded: false,
+    leadingExtra: null, trailingExtra: null, fileInText: false }));
+  assert.doesNotMatch(JSON.stringify(resultTextFact(`${CLAUDE_READ}\nsecret`, PKG)), /secret|subswitch|name/);
+});
+
 it("records the block kinds of each continuation message with no values", () => {
   const messages = continuation(`${NUMBERED}\n${MALWARE_NOTE}`, [{ type: "text", text: "<system-reminder>secret note</system-reminder>" }]);
   const fact = continuationFact({ stream: true, messages }, "/fixture", PKG, {});
@@ -292,12 +319,16 @@ it("records the block kinds of each continuation message with no values", () => 
     { role: "system", blocks: [{ kind: "text", reminder: false, result: null }] },
     { role: "assistant", blocks: [{ kind: "text", reminder: false, result: null }, { kind: "tool_use", reminder: null, result: null }] },
     { role: "user", blocks: [{ kind: "tool_result", reminder: null, result: { form: "string", blocks: 0, size: "under_1k",
-      isError: "absent", text: "file_reminder" } }, { kind: "text", reminder: true, result: null }] },
+      isError: "absent", text: "file_reminder", detail: { resultLines: 7, fileLines: 3, numbered: false, numberFormat: "arrow",
+        padded: true, leadingExtra: 0, trailingExtra: 4, reminder: true, fileInText: true } } },
+      { kind: "text", reminder: true, result: null }] },
   ] });
   assert.doesNotMatch(JSON.stringify(fact), /secret|subswitch|malicious|fixture/);
   const refused = continuationFact({ stream: true, messages: continuation([{ type: "text", text: "x".repeat(70_000) }]) }, "/fixture", PKG, {});
   assert.equal(refused.check, "result_text");
-  assert.deepEqual(refused.messages[3]?.blocks[0]?.result, { form: "blocks", blocks: 1, size: "larger", isError: "absent", text: "other" });
+  assert.deepEqual(refused.messages[3]?.blocks[0]?.result, { form: "blocks", blocks: 1, size: "larger", isError: "absent", text: "other",
+    detail: { resultLines: 1, fileLines: 3, numbered: false, numberFormat: "none", padded: false, leadingExtra: null, trailingExtra: null,
+      reminder: false, fileInText: false } });
   assert.equal(continuationFact({ messages: "x" }, "/fixture", PKG, {}).check, "roles");
 });
 

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
 import { main, runCheck } from "../../e2e/gates/cursor-live-check.js";
-import { assistant, init, liveTool, mcp, result, tool } from "../fixtures/cursor-events.js";
+import { assistant, claudeReadText, init, liveTool, mcp, result, tool } from "../fixtures/cursor-events.js";
 import { writeFakeCursorAgent } from "../helpers/cursor-fake-agent.js";
 
 const clean = { auth: 0, relay: 0, first: null, shape: null };
@@ -26,6 +26,7 @@ const READ_INPUTS: Readonly<Partial<Record<Variant, Record<string, unknown>>>> =
 const plain = "Reply with the single word ready.";
 const ask = "Call the Read tool of the subswitch_cursor_bridge MCP server once. Set its file_path argument to the absolute path of package.json in Claude Code's working directory. Use no other argument. Use no built-in tool. Return only the name field.";
 const packageFile = new URL("../../package.json", import.meta.url);
+const fileLines = (await readFile(packageFile, "utf8")).replace(/\n$/, "").split("\n").length;
 const fixture = async (t: TestContext, variant?: Variant) => {
   const root = await mkdtemp(join(await realpath(tmpdir()), "cursor-live-dry-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -40,7 +41,7 @@ const fixture = async (t: TestContext, variant?: Variant) => {
       liveTool("mcpToolCall", "fixture-request", mcp("Read", (variant === undefined ? undefined : READ_INPUTS[variant]) ??
         { file_path: "./package.json" })),
       ...(variant === "extra-read" ? [liveTool("mcpToolCall", "fixture-extra", mcp("Read", { file_path: "./package.json" }))] : [])], hold: true },
-    [JSON.stringify({ content: await readFile(packageFile, "utf8") }).slice(-128)]: {
+    [JSON.stringify({ content: claudeReadText(await readFile(packageFile, "utf8")) }).slice(-128)]: {
       sessionId, events: [init, assistant("subswitch"), result] },
   } });
   const lines: string[] = [];
@@ -94,7 +95,8 @@ it("uses only the fake CLI, verifies a tool resume, and writes only fixed report
         { role: "user", blocks: [{ kind: "text", reminder: false, result: null }] },
         { role: "assistant", blocks: [{ kind: "tool_use", reminder: null, result: null }] },
         { role: "user", blocks: [{ kind: "tool_result", reminder: null, result: { form: "string", blocks: 0, size: "under_64k",
-          isError: "absent", text: "file" } }] },
+          isError: "absent", text: "file", detail: { resultLines: fileLines + 1, fileLines, numbered: true, numberFormat: "arrow",
+            padded: true, leadingExtra: 0, trailingExtra: 1, reminder: false, fileInText: true } } }] },
       ] } } },
     { step: "paid_refusal", outcome: "passed", cliStarts: { run: 3, "mcp-list": list, "mcp-enable": 2 },
       claudeRequests: { messages: 0, countTokens: 0 }, usageSource: "none", client: errorExit, refusals: clean,

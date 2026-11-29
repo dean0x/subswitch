@@ -156,8 +156,11 @@ input field, the extra keys that Claude Code's Read tool defines with their decl
 and `exactPath`. An extra Read key passes only if that tool defines it with a matching type
 and the path is exact. `continuation` gives the first continuation request: the failed check
 and, per message, the block kinds in order, the reminder text blocks, and for the tool result
-its content form, size class, `is_error` form and text class. The Read result can end with
-one reminder block, as Claude Code adds it. Only name-like values (letters, digits,
+its content form, size class, `is_error` form and text class, and `detail`: line counts, the
+number format, the extra lines before and after the file, a reminder tag, and whether the
+file text is in the result after the numbers are stripped. The Read result is the whole
+file, raw or numbered as Claude Code numbers it, with at most one empty last numbered line,
+and can end with one reminder block. Only name-like values (letters, digits,
 `_ . : -`, at most 64 characters) and closed classes enter these facts.
 `claudeRequests` counts only the requests for Claude models, which never go upstream.
 

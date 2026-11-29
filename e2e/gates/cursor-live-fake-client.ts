@@ -5,6 +5,7 @@ import { z } from "zod";
 import { aggregateFrames } from "../../src/codex-response.js";
 import { CURSOR_ERRORS } from "../../src/cursor-errors.js";
 import { toAnthropicErrorBody } from "../../src/errors.js";
+import { claudeReadText } from "../../test/fixtures/cursor-events.js";
 import { readCapped } from "./live-check-shared.js";
 
 // FAKE-CURSOR: Stand in for the native process, not the relay or the Read tool result.
@@ -85,7 +86,7 @@ async function run(): Promise<void> {
   assert.equal(initial["stop_reason"], "tool_use");
   const [call] = z.tuple([use]).parse(initial["content"]);
   assert.ok(call.input.file_path === "./package.json" || call.input.file_path === resolve("package.json"));
-  const result = await readFile("./package.json", "utf8");
+  const result = claudeReadText(await readFile("./package.json", "utf8"));
   const resumed = await post("/v1/messages", { ...body, messages: [...messages, { role: "assistant", content: [call] },
     { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: result }] }] });
   const final = await decode(resumed);

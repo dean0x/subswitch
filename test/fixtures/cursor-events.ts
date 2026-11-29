@@ -36,6 +36,10 @@ export const liveTool = (kind: string, id: string, args: unknown = {}, reply?: u
   startedAtMs: "1764432000000", hookAdditionalContexts: [], ...(reply === undefined ? {} : { completedAtMs: "1764432000001" }) },
 });
 
+/** Claude Code's Read result form: each line of `text.split("\n")` numbered from 1, padded to 6, with an arrow. */
+export const claudeReadText = (text: string): string =>
+  text.split("\n").map((line, index) => `${String(index + 1).padStart(6)}\u2192${line}`).join("\n");
+
 export const mcp = (name: string, args: unknown, providerIdentifier = "subswitch_cursor_bridge") => ({
   providerIdentifier, toolName: name, name: `${providerIdentifier}-${name}`, args,
   toolCallId: "fixture-inner-call", argumentsRepaired: false, skipApproval: true,

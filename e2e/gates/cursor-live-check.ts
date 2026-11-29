@@ -261,15 +261,59 @@ const parse = (text: string): unknown => {
 const blocksOf = (message: z.infer<typeof AnthropicMessageSchema> | undefined): readonly Record<string, unknown>[] =>
   Array.isArray(message?.content) ? message.content : [];
 
+const REMINDER_OPEN = "<system-reminder>";
+/**
+ * The raw file, or every file line numbered from 1 as `N<tab>` or `N→` with optional padding. Claude Code numbers each
+ * line of `text.split("\n")`, so a file that ends with a newline can also show one last numbered line with no text.
+ */
 const readMatches = (text: string, pkg: string): boolean => {
   if (text === pkg) return true;
-  const lines = pkg.trimEnd().split("\n");
+  const lines = pkg.split("\n");
+  const forms = pkg.endsWith("\n") ? [lines, lines.slice(0, -1)] : [lines];
   const actual = text.replace(/\n$/, "").split("\n");
-  return actual.length === lines.length && lines.every((line, i) => {
+  return forms.some((expected) => actual.length === expected.length && expected.every((line, i) => {
     const numbered = actual[i]?.trimStart();
     return numbered === `${i + 1}\t${line}` || numbered === `${i + 1}→${line}`;
-  });
+  }));
 };
+
+const MAX_RESULT_LINES = 100_000;
+const NUMBER_PREFIX = /^(\s*)(\d{1,9})(\t|→)?/;
+/** The closed facts of a Read result text. Counts and classes only, never a value. */
+export interface ResultTextFact {
+  readonly resultLines: number;
+  readonly fileLines: number;
+  readonly numbered: boolean;
+  readonly numberFormat: "tab" | "arrow" | "other" | "none";
+  readonly padded: boolean;
+  readonly leadingExtra: number | null;
+  readonly trailingExtra: number | null;
+  readonly reminder: boolean;
+  readonly fileInText: boolean;
+}
+
+export function resultTextFact(text: string, pkg: string): ResultTextFact {
+  const lines = text.replace(/\n$/, "").split("\n", MAX_RESULT_LINES);
+  const file = pkg.replace(/\n$/, "").split("\n", MAX_RESULT_LINES);
+  const first = lines.find((line) => NUMBER_PREFIX.test(line)) ?? "";
+  const prefix = NUMBER_PREFIX.exec(first);
+  const separator = prefix?.[3];
+  const numberFormat = prefix === null ? "none" : separator === "\t" ? "tab" : separator === "→" ? "arrow" : "other";
+  const strip = (line: string): string => numberFormat === "tab" || numberFormat === "arrow" ?
+    line.replace(/^\s*\d{1,9}(?:\t|→)/, "") : line;
+  const stripped = lines.map(strip);
+  const start = stripped.indexOf(file[0] ?? "");
+  let matched = 0;
+  while (start >= 0 && matched < file.length && stripped[start + matched] === file[matched]) matched++;
+  const fileInText = start >= 0 && matched === file.length;
+  return {
+    resultLines: lines.length, fileLines: file.length,
+    numbered: prefix !== null && lines.every((line) => line.trim() === "" || NUMBER_PREFIX.test(line)),
+    numberFormat, padded: (prefix?.[1] ?? "").length > 0,
+    leadingExtra: fileInText ? start : null, trailingExtra: fileInText ? lines.length - start - file.length : null,
+    reminder: text.includes(REMINDER_OPEN), fileInText,
+  };
+}
 
 const isTextOnly = (message: Messages[number]): boolean =>
   typeof message.content === "string" || message.content.every((block) => block["type"] === "text");
@@ -284,7 +328,6 @@ const isTextTurn = (message: Messages[number]): boolean =>
 export const isOpening = (messages: Messages): boolean =>
   messages.some(({ role }) => role === "user") && messages.every(isTextTurn);
 
-const REMINDER_OPEN = "<system-reminder>";
 const REMINDER_CLOSE = "</system-reminder>";
 const MAX_REMINDER_CHARS = 8192;
 const isReminder = (text: string): boolean => text.trimStart().startsWith(REMINDER_OPEN);
@@ -354,6 +397,8 @@ export interface ResultFact {
   readonly size: SizeClass;
   readonly isError: "absent" | "false" | "true" | "other";
   readonly text: ResultText;
+  /** Set when the result has exactly one text. */
+  readonly detail: ResultTextFact | null;
 }
 export interface BlockFact {
   readonly kind: BlockKind;
@@ -382,6 +427,7 @@ const resultFact = (block: Readonly<Record<string, unknown>>, pkg: string): Resu
     blocks: parts.length, size: sizeClass(Buffer.byteLength(text)),
     isError: error === undefined ? "absent" : error === false ? "false" : error === true ? "true" : "other",
     text: texts.length === 1 ? resultText(text, pkg) : "other",
+    detail: texts.length === 1 ? resultTextFact(text, pkg) : null,
   };
 };
 
@@ -573,13 +619,13 @@ function controlClient(folder: string, pkg: string) {
 /** The dry check can supply a fixture or make the same fixture used by the tests. */
 async function dryFixture(scratch: string, folder: string, pkg: string): Promise<string> {
   const { writeFakeCursorAgent } = await import("../../test/helpers/cursor-fake-agent.js");
-  const { assistant, init, liveTool, mcp, result } = await import("../../test/fixtures/cursor-events.js");
+  const { assistant, claudeReadText, init, liveTool, mcp, result } = await import("../../test/fixtures/cursor-events.js");
   const sessionId = "00000000-0000-4000-8000-000000000002";
   return writeFakeCursorAgent(scratch, { runs: {
     [PLAIN_ASK]: { events: [init, assistant("ready"), result] },
     // The fake agent picks a run by the last 128 characters of its prompt.
     [TOOL_ASK.slice(-128)]: { sessionId, events: [init, liveTool("mcpToolCall", "fixture-read", mcp("Read", { file_path: join(folder, "package.json") }))], hold: true },
-    [JSON.stringify({ content: pkg }).slice(-128)]: { sessionId, events: [init, assistant("subswitch"), result] },
+    [JSON.stringify({ content: claudeReadText(pkg) }).slice(-128)]: { sessionId, events: [init, assistant("subswitch"), result] },
   } });
 }
 
