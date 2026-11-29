@@ -131,8 +131,8 @@ Install Claude Code before the live check. The check starts `claude --print` onc
 step and sends its requests to the loopback relay. The client uses a temporary home and
 Claude config folder. It loads no hooks or MCP servers. Its work folder contains only a
 copy of `package.json`. Only step 2 enables `Read`, with the `Read(./package.json)` allow
-rule. The fixed prompt asks Claude Code to use `Read` once and return only the `name`
-field value. The relay checks the tool call and the exact file result before resumption.
+rule. The fixed prompt asks for one call of the `Read` tool of the
+`subswitch_cursor_bridge` MCP server, no built-in tool, and only the `name` field value. The relay checks the tool call and the exact file result before resumption.
 
 1. Stream one plain turn on `cursor:composer-2.5`.
 2. Use the same model for one tool round trip. Stop the first run for the tool call.
@@ -145,6 +145,10 @@ exit facts of `claude`: the failure kind, the exit code, the signal, and the ans
 (`none`, `result` or `error_result`). It never holds client text. `refusals` counts the
 loopback requests that the relay refused in the step. It names the first refusal reason and,
 for a refused body, its closed shape: stream class, message count, roles and block counts.
+`diagnosis` counts the admitted Cursor requests. It names the fixed event of the first leg
+failure, the probe reply check that refused (`reply_shape`, `extra_tool`, `plain_stop`,
+`tool_stop`, `read_input` or `read_path`), and the CLI built-in kind that stopped a run.
+`claudeRequests` counts only the requests for Claude models, which never go upstream.
 
 The check permits at most three inference runs, three `mcp list` starts, and two
 `mcp enable` starts. It checks the cap for each form before each start. Each run has a

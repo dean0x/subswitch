@@ -48,6 +48,7 @@ const denials = {
     workspaceResults }) }),
 } as const;
 type Builtin = keyof typeof denials;
+export type CursorBuiltinKind = Builtin;
 const isBuiltin = (kind: string): kind is Builtin => Object.hasOwn(denials, kind);
 
 const toolEvent = z.strictObject({ type: z.literal("tool_call"), subtype: z.enum(["started", "completed"]),
@@ -90,6 +91,8 @@ interface CursorStreamOptions {
   readonly toolCallWindowMs: number;
   readonly toolNames: ReadonlySet<string>;
   readonly stopOnBuiltinTool?: boolean;
+  /** Probe mode only: the built-in kind that stopped the run. */
+  readonly onBuiltinStop?: (kind: CursorBuiltinKind) => void;
   readonly expectedChatId?: string;
   /** Ask the process owner to stop the group. The owner logs only the fixed error event. */
   readonly stop: (stop: CursorStreamStop) => void;
@@ -293,8 +296,10 @@ export const createCursorStream = (options: CursorStreamOptions) => {
     if (!metadata.success || kind === undefined || extra !== undefined) { fail("tool_not_allowed"); return; }
     const id = metadata.data.toolCallId;
     if (isBuiltin(kind)) {
-      if (options.stopOnBuiltinTool) fail("tool_not_allowed");
-      else watchBuiltin(kind, id, subtype, kinds[kind]);
+      if (options.stopOnBuiltinTool) {
+        options.onBuiltinStop?.(kind);
+        fail("tool_not_allowed");
+      } else watchBuiltin(kind, id, subtype, kinds[kind]);
       return;
     }
     const payload = (subtype === "started" ? started : completed).safeParse(kinds[kind]);

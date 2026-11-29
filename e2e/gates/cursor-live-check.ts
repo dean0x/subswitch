@@ -9,6 +9,8 @@ import { z } from "zod";
 import { AnthropicMessageSchema } from "../../src/anthropic-wire-types.js";
 import { loadConfig, type Config, type LoadConfigResult } from "../../src/config.js";
 import { CURSOR_ERRORS } from "../../src/cursor-errors.js";
+import type { CursorBuiltinKind } from "../../src/cursor-stream.js";
+import { CURSOR_EVENTS } from "../../src/provider-events.js";
 import type { CursorRunner } from "../../src/cursor-runner.js";
 import { isReservedAnthropicName } from "../../src/models.js";
 import { toAnthropicErrorBody, type ProxyError } from "../../src/errors.js";
@@ -52,6 +54,19 @@ export interface Refusals {
   readonly first: RefusalReason | null;
   readonly shape: BodyShape | null;
 }
+type ReplyCheck = "reply_shape" | "extra_tool" | "plain_stop" | "tool_stop" | "read_input" | "read_path";
+/**
+ * Closed facts of the Cursor route in one step. `legEvent` is the fixed event of the first leg failure,
+ * `replyCheck` the probe reply check that refused, and `builtin` the CLI built-in kind that stopped a run.
+ */
+export interface Diagnosis {
+  readonly cursorRequests: number;
+  readonly legEvent: string | null;
+  readonly replyCheck: ReplyCheck | null;
+  readonly builtin: CursorBuiltinKind | null;
+}
+const LEG_EVENTS: ReadonlySet<string> = new Set(Object.values(CURSOR_EVENTS));
+const noDiagnosis = (): Diagnosis => ({ cursorRequests: 0, legEvent: null, replyCheck: null, builtin: null });
 interface StepReport {
   readonly step: Step;
   readonly outcome: StepOutcome;
@@ -60,6 +75,7 @@ interface StepReport {
   readonly usageSource: UsageSource;
   readonly client: ClientFacts | null;
   readonly refusals: Refusals;
+  readonly diagnosis: Diagnosis;
 }
 export type MainIO = GateMainIO & {
   readonly wait: (ms: number) => Promise<boolean>;
@@ -73,7 +89,7 @@ const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 const POOL_MODEL = "cursor:composer-2.5";
 const PAID_MODEL = "cursor:grok-4.7-high";
 const PLAIN_ASK = "Reply with the single word ready.";
-const TOOL_ASK = "Use Read once on package.json in Claude Code's working directory. Use its absolute path. Return only the name field.";
+const TOOL_ASK = "Call the Read tool of the subswitch_cursor_bridge MCP server once on package.json in Claude Code's working directory. Use its absolute path. Use no built-in tool. Return only the name field.";
 const MAX_OUTPUT_TOKENS = 256;
 const MAX_CLAUDE_REQUESTS = 8;
 const MAX_LOOPBACK_REQUESTS = 24;
@@ -150,13 +166,14 @@ interface StepResult {
   readonly claudeRequests: ClaudeRequests;
   readonly client: ClientFacts | null;
   readonly refusals: Refusals;
+  readonly diagnosis: Diagnosis;
 }
 export async function exercise(start: (step: Step) => Promise<StepResult>, ledger: Pick<ReturnType<typeof cappedStarts>, "counts" | "capped">):
   Promise<readonly StepReport[]> {
   const report: StepReport[] = [];
   for (const step of STEPS) {
     const before = ledger.counts();
-    const { passed, claudeRequests, client, refusals } = await start(step);
+    const { passed, claudeRequests, client, refusals, diagnosis } = await start(step);
     const after = ledger.counts();
     let outcome: StepOutcome = "passed";
     if (step === "paid_refusal" && (before.run !== after.run || before["mcp-list"] !== after["mcp-list"] ||
@@ -164,7 +181,7 @@ export async function exercise(start: (step: Step) => Promise<StepResult>, ledge
     else if (ledger.capped()) outcome = "start_cap";
     else if (!passed || after.run !== expectedRuns[step]) outcome = "check_failed";
     report.push({ step, outcome, cliStarts: after, claudeRequests, usageSource: outcome === "passed" ? usage[step] : "none",
-      client, refusals });
+      client, refusals, diagnosis });
     if (outcome !== "passed") break;
   }
   return report;
@@ -239,6 +256,9 @@ interface Session {
   capped: boolean;
   claudeRequests: ClaudeRequests;
   refusals: Refusals;
+  legEvent: string | null;
+  replyCheck: ReplyCheck | null;
+  builtin: CursorBuiltinKind | null;
 }
 
 const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
@@ -287,7 +307,7 @@ function controlClient(folder: string, pkg: string) {
   return {
     open(step: Step): Session {
       current = { step, key: randomUUID(), claimed: 0, replies: 0, failed: false, capped: false,
-        claudeRequests: noClaudeRequests(), refusals: noRefusals() };
+        claudeRequests: noClaudeRequests(), refusals: noRefusals(), legEvent: null, replyCheck: null, builtin: null };
       return current;
     },
     close() { current = undefined; },
@@ -295,21 +315,33 @@ function controlClient(folder: string, pkg: string) {
     resolveModel(model: string): boolean {
       return current !== undefined && model === modelFor(current.step);
     },
+    observe(level: string, event: string): void {
+      if (current !== undefined && current.legEvent === null && level === "warn" && LEG_EVENTS.has(event)) current.legEvent = event;
+    },
+    builtinStop(kind: CursorBuiltinKind): void {
+      if (current !== undefined) current.builtin ??= kind;
+    },
     checkReply(message: Readonly<Record<string, unknown>>, lateTools: number): Result<void, "tool_not_allowed" | "run_failed"> {
       const session = current;
+      if (session === undefined) return err("run_failed");
+      const refuseReply = <E extends "tool_not_allowed" | "run_failed">(check: ReplyCheck, code: E): Result<void, E> => {
+        session.replyCheck ??= check;
+        return err(code);
+      };
       const reply = cursorReply.safeParse(message);
-      if (session === undefined || !reply.success) return err("run_failed");
+      if (!reply.success) return refuseReply("reply_shape", "run_failed");
       const calls = reply.data.content.filter((block) => block["type"] === "tool_use");
       const needsRead = session.step === "tool_round_trip" && session.claimed === 1;
       if (calls.length + lateTools > Number(needsRead)) {
         session.capped = true;
-        return err("tool_not_allowed");
+        return refuseReply("extra_tool", "tool_not_allowed");
       }
-      if (!needsRead) return reply.data.stop_reason === "end_turn" ? ok(undefined) : err("run_failed");
+      if (!needsRead) return reply.data.stop_reason === "end_turn" ? ok(undefined) : refuseReply("plain_stop", "run_failed");
+      if (reply.data.stop_reason !== "tool_use") return refuseReply("tool_stop", "tool_not_allowed");
       const call = readUse.safeParse(calls[0]);
-      const path = call.success ? call.data.input.file_path : undefined;
-      return reply.data.stop_reason === "tool_use" && (path === "./package.json" || path === join(folder, "package.json"))
-        ? ok(undefined) : err("tool_not_allowed");
+      if (!call.success) return refuseReply("read_input", "tool_not_allowed");
+      const path = call.data.input.file_path;
+      return path === "./package.json" || path === join(folder, "package.json") ? ok(undefined) : refuseReply("read_path", "tool_not_allowed");
     },
     // The shared HTTP listener still applies its inbound socket policy.
     attach(server: Server): void {
@@ -378,7 +410,8 @@ async function dryFixture(scratch: string, folder: string, pkg: string): Promise
   const sessionId = "00000000-0000-4000-8000-000000000002";
   return writeFakeCursorAgent(scratch, { runs: {
     [PLAIN_ASK]: { events: [init, assistant("ready"), result] },
-    [TOOL_ASK]: { sessionId, events: [init, tool("mcpToolCall", "fixture-read", mcp("Read", { file_path: join(folder, "package.json") }))], hold: true },
+    // The fake agent picks a run by the last 128 characters of its prompt.
+    [TOOL_ASK.slice(-128)]: { sessionId, events: [init, tool("mcpToolCall", "fixture-read", mcp("Read", { file_path: join(folder, "package.json") }))], hold: true },
     [JSON.stringify({ content: pkg }).slice(-128)]: { sessionId, events: [init, assistant("subswitch"), result] },
   } });
 }
@@ -409,13 +442,14 @@ async function runRelay(scratch: string, folder: string, args: LiveArguments, si
   const client = controlClient(folder, pkg);
   let active: Session | undefined;
   let caps = cappedStarts({ start: () => err("run_failed") });
-  const deps = buildDeps(probeConfig(isolated.value.config), { log: () => {} }, {
+  // Keep only the fixed event name of a leg failure; drop all other log fields.
+  const deps = buildDeps(probeConfig(isolated.value.config), { log: (level, event) => client.observe(level, event) }, {
     providerDeps: { cursor: { prepare: async (port) => {
       const ready = await liveCursorDeps({ binaryPath, port }, env, home);
       if (!ready.ok) return ready;
       caps = cappedStarts(ready.value.runner, () => !signal.aborted && client.canStart());
       return ok({ stateDir: ready.value.stateDir, entryPath: MCP_ENTRY, runnerFor: () => caps.runner,
-        probe: { checkPrompt: promptAllowed, stopOnBuiltinTool: true, checkReply: client.checkReply } });
+        probe: { checkPrompt: promptAllowed, stopOnBuiltinTool: true, onBuiltinStop: client.builtinStop, checkReply: client.checkReply } });
     } } },
   });
   if (!deps.ok) return err("config_failed");
@@ -433,7 +467,9 @@ async function runRelay(scratch: string, folder: string, args: LiveArguments, si
     const address = relay.address();
     if (!listening.ok || address === null || typeof address === "string") return err("listen_failed");
     return ok(await exercise(async (step) => {
-      if (signal.aborted) return { passed: false, claudeRequests: noClaudeRequests(), client: null, refusals: noRefusals() };
+      if (signal.aborted) {
+        return { passed: false, claudeRequests: noClaudeRequests(), client: null, refusals: noRefusals(), diagnosis: noDiagnosis() };
+      }
       const session = client.open(step);
       active = session;
       const read = step === "tool_round_trip";
@@ -448,7 +484,8 @@ async function runRelay(scratch: string, folder: string, args: LiveArguments, si
             ANTHROPIC_AUTH_TOKEN: session.key },
         });
         return { passed: passedClient(child, session, read ? name.data.name : "ready"), claudeRequests: session.claudeRequests,
-          client: clientFacts(child), refusals: session.refusals };
+          client: clientFacts(child), refusals: session.refusals, diagnosis: { cursorRequests: session.claimed,
+            legEvent: session.legEvent, replyCheck: session.replyCheck, builtin: session.builtin } };
       } finally {
         client.close();
       }

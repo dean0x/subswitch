@@ -386,3 +386,15 @@ for (const [label, event] of [["hidden thinking", thinking("abcd")], ["MCP argum
     assert.ok(outcome?.ok && !outcome.value.full);
   });
 }
+
+test("names the built-in kind when the probe mode stops a run on a built-in tool", async () => {
+  const stops: CursorStreamStop[] = [];
+  const kinds: string[] = [];
+  const stream = createCursorStream({ model: "cursor:fixture-model", maxOutputTokens: 20_000, toolCallWindowMs: 150,
+    toolNames: new Set(["alpha"]), stopOnBuiltinTool: true, onBuiltinStop: (kind) => { kinds.push(kind); },
+    stop: (stop) => { stops.push(stop); } });
+  await pipeline(Readable.from([wire(init, tool("readToolCall", "fixture-call"))]), stream.parser, stream.translator,
+    async (source) => { for await (const _ of source) { /* Drain only. */ } });
+  assert.deepEqual(kinds, ["readToolCall"]);
+  assert.deepEqual(stops, [{ type: "error", code: "tool_not_allowed", event: "cursor_tool_not_allowed" }]);
+});

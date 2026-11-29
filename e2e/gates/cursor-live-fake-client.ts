@@ -38,7 +38,7 @@ async function run(): Promise<void> {
   assert.deepEqual(args, ["--print", "--setting-sources", "", "--settings", '{"disableAllHooks":true}', "--disable-slash-commands",
     "--strict-mcp-config", "--no-session-persistence", "--tools", read ? "Read" : "", "--allowedTools", read ? "Read(./package.json)" : "",
     "--permission-mode", "dontAsk", "--model", model, "--effort", "low", "--output-format", "json", "--max-turns", read ? "2" : "1",
-    read ? "Use Read once on package.json in Claude Code's working directory. Use its absolute path. Return only the name field." :
+    read ? "Call the Read tool of the subswitch_cursor_bridge MCP server once on package.json in Claude Code's working directory. Use its absolute path. Use no built-in tool. Return only the name field." :
       "Reply with the single word ready."]);
   const post = (path: "/v1/messages" | "/v1/messages/count_tokens", body: object) => fetch(`${base}${path}?beta=true`, {
     method: "POST", redirect: "error", signal: AbortSignal.timeout(95_000),

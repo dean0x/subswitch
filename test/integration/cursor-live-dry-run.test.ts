@@ -12,10 +12,11 @@ const clean = { auth: 0, relay: 0, first: null, shape: null };
 const answered = { failure: null, code: 0, signal: null, answer: "result" };
 const errorExit = { failure: null, code: 1, signal: null, answer: "error_result" };
 const stopped = { auth: 0, relay: 1, first: "status", shape: null };
+const quiet = (cursorRequests: number) => ({ cursorRequests, legEvent: null, replyCheck: null, builtin: null });
 const plain = "Reply with the single word ready.";
-const ask = "Use Read once on package.json in Claude Code's working directory. Use its absolute path. Return only the name field.";
+const ask = "Call the Read tool of the subswitch_cursor_bridge MCP server once on package.json in Claude Code's working directory. Use its absolute path. Use no built-in tool. Return only the name field.";
 const packageFile = new URL("../../package.json", import.meta.url);
-const fixture = async (t: TestContext, variant?: "builtin" | "extra-read") => {
+const fixture = async (t: TestContext, variant?: "builtin" | "extra-read" | "read-input" | "read-path") => {
   const root = await mkdtemp(join(await realpath(tmpdir()), "cursor-live-dry-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const evidence = join(root, "evidence");
@@ -25,8 +26,9 @@ const fixture = async (t: TestContext, variant?: "builtin" | "extra-read") => {
     [plain]: { events: variant === "builtin" ? [init, tool("readToolCall", "fixture-read"),
       tool("readToolCall", "fixture-read", {}, { error: { errorMessage: "Permission denied" } }), assistant("ready"), result]
       : [init, assistant("ready"), result] },
-    [ask]: { sessionId, events: [init,
-      tool("mcpToolCall", "fixture-request", mcp("Read", { file_path: "./package.json" })),
+    [ask.slice(-128)]: { sessionId, events: [init,
+      tool("mcpToolCall", "fixture-request", mcp("Read", variant === "read-input" ? { file_path: "./package.json", limit: 5 } :
+        { file_path: variant === "read-path" ? "/etc/hosts" : "./package.json" })),
       ...(variant === "extra-read" ? [tool("mcpToolCall", "fixture-extra", mcp("Read", { file_path: "./package.json" }))] : [])], hold: true },
     [JSON.stringify({ content: await readFile(packageFile, "utf8") }).slice(-128)]: {
       sessionId, events: [init, assistant("subswitch"), result] },
@@ -75,11 +77,13 @@ it("uses only the fake CLI, verifies a tool resume, and writes only fixed report
   assert.ok(list > 0 && list <= 3);
   assert.deepEqual(await site.report(), [
     { step: "plain_stream", outcome: "passed", cliStarts: { run: 1, "mcp-list": 1, "mcp-enable": 1 },
-      claudeRequests: { messages: 1, countTokens: 1 }, usageSource: "result", client: answered, refusals: clean },
+      claudeRequests: { messages: 1, countTokens: 1 }, usageSource: "result", client: answered, refusals: clean, diagnosis: quiet(1) },
     { step: "tool_round_trip", outcome: "passed", cliStarts: { run: 3, "mcp-list": list, "mcp-enable": 2 },
-      claudeRequests: { messages: 0, countTokens: 0 }, usageSource: "estimate_then_result", client: answered, refusals: clean },
+      claudeRequests: { messages: 0, countTokens: 0 }, usageSource: "estimate_then_result", client: answered, refusals: clean,
+      diagnosis: quiet(2) },
     { step: "paid_refusal", outcome: "passed", cliStarts: { run: 3, "mcp-list": list, "mcp-enable": 2 },
-      claudeRequests: { messages: 0, countTokens: 0 }, usageSource: "none", client: errorExit, refusals: clean },
+      claudeRequests: { messages: 0, countTokens: 0 }, usageSource: "none", client: errorExit, refusals: clean,
+      diagnosis: { ...quiet(1), legEvent: "cursor_model_not_in_pool" } },
   ]);
   const scratch = site.lines.find((line) => line.startsWith("Client folder: "))?.slice("Client folder: ".length);
   assert.ok(scratch);
@@ -91,7 +95,8 @@ it("stops the check on a non-bridge tool event and does not retry", async (t) =>
   assert.equal(await site.run(), 1);
   assert.deepEqual(await site.report(), [
     { step: "plain_stream", outcome: "check_failed", cliStarts: { run: 1, "mcp-list": 1, "mcp-enable": 1 },
-      claudeRequests: { messages: 1, countTokens: 1 }, usageSource: "none", client: errorExit, refusals: stopped },
+      claudeRequests: { messages: 1, countTokens: 1 }, usageSource: "none", client: errorExit, refusals: stopped,
+      diagnosis: { ...quiet(1), legEvent: "cursor_tool_not_allowed", builtin: "readToolCall" } },
   ]);
   assert.equal((await site.trace()).filter(({ kind }) => kind === "-p").length, 1);
 });
@@ -101,9 +106,23 @@ it("stops at the cap if Cursor asks for a second Read in the same turn", async (
   assert.equal(await site.run(), 1);
   assert.deepEqual(await site.report(), [
     { step: "plain_stream", outcome: "passed", cliStarts: { run: 1, "mcp-list": 1, "mcp-enable": 1 },
-      claudeRequests: { messages: 1, countTokens: 1 }, usageSource: "result", client: answered, refusals: clean },
+      claudeRequests: { messages: 1, countTokens: 1 }, usageSource: "result", client: answered, refusals: clean, diagnosis: quiet(1) },
     { step: "tool_round_trip", outcome: "start_cap", cliStarts: { run: 2, "mcp-list": 1, "mcp-enable": 2 },
-      claudeRequests: { messages: 0, countTokens: 0 }, usageSource: "none", client: errorExit, refusals: stopped },
+      claudeRequests: { messages: 0, countTokens: 0 }, usageSource: "none", client: errorExit, refusals: stopped,
+      diagnosis: { ...quiet(1), legEvent: "cursor_tool_not_allowed", replyCheck: "extra_tool" } },
   ]);
   assert.equal((await site.trace()).filter(({ kind }) => kind === "-p").length, 2);
 });
+
+for (const [variant, replyCheck] of [["read-input", "read_input"], ["read-path", "read_path"]] as const) {
+  it(`stops the tool step with the ${replyCheck} reply check and does not retry`, async (t) => {
+    const site = await fixture(t, variant);
+    assert.equal(await site.run(), 1);
+    const report = await site.report();
+    assert.ok(Array.isArray(report));
+    assert.equal(report.length, 2);
+    assert.deepEqual(report[1].diagnosis, { cursorRequests: 1, legEvent: "cursor_tool_not_allowed", replyCheck, builtin: null });
+    assert.equal(report[1].outcome, "check_failed");
+    assert.equal((await site.trace()).filter(({ kind }) => kind === "-p").length, 2);
+  });
+}
