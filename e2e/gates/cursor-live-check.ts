@@ -77,9 +77,10 @@ export interface Diagnosis {
   readonly replyCheck: ReplyCheck | null;
   readonly toolRefusal: CursorToolRefusal | null;
   readonly readInput: ReadInputFact | null;
+  readonly continuation: ContinuationFact | null;
 }
 const LEG_EVENTS: ReadonlySet<string> = new Set(Object.values(CURSOR_EVENTS));
-const noDiagnosis = (): Diagnosis => ({ cursorRequests: 0, legEvent: null, replyCheck: null, toolRefusal: null, readInput: null });
+const noDiagnosis = (): Diagnosis => ({ cursorRequests: 0, legEvent: null, replyCheck: null, toolRefusal: null, readInput: null, continuation: null });
 interface StepReport {
   readonly step: Step;
   readonly outcome: StepOutcome;
@@ -283,26 +284,127 @@ const isTextTurn = (message: Messages[number]): boolean =>
 export const isOpening = (messages: Messages): boolean =>
   messages.some(({ role }) => role === "user") && messages.every(isTextTurn);
 
+const REMINDER_OPEN = "<system-reminder>";
+const REMINDER_CLOSE = "</system-reminder>";
+const MAX_REMINDER_CHARS = 8192;
+const isReminder = (text: string): boolean => text.trimStart().startsWith(REMINDER_OPEN);
+
+/** The text before one trailing reminder block of at most 8 KiB, or undefined when the text does not end with one. */
+const beforeReminder = (text: string): string | undefined => {
+  const end = text.trimEnd();
+  const at = end.lastIndexOf(REMINDER_OPEN);
+  const block = end.slice(at);
+  if (at < 0 || block.length > MAX_REMINDER_CHARS || block.indexOf(REMINDER_CLOSE) !== block.length - REMINDER_CLOSE.length) return undefined;
+  return end.slice(0, at).replace(/\n+$/, "");
+};
+
+type ResultText = "file" | "file_reminder" | "other";
+/** Claude Code's Read result is the numbered file; it can end with one reminder block. */
+const resultText = (text: string, pkg: string): ResultText => {
+  if (readMatches(text, pkg)) return "file";
+  const body = beforeReminder(text);
+  return body !== undefined && readMatches(body, pkg) ? "file_reminder" : "other";
+};
+const resultTextOf = (content: z.infer<typeof readResult>["content"]): string => typeof content === "string" ? content : content[0].text;
+
+export type ContinuationCheck = "roles" | "opening" | "later_turn" | "tool_count" | "assistant_blocks" | "read_call" |
+  "result_shape" | "result_order" | "read_input" | "result_id" | "result_text";
+
 /**
- * The first turn, one assistant Read call, then a user message with its one result first and only text after it.
- * The Read call passes readInputCheck with the Read schema of the first request; the result is the whole file.
+ * The first turn, one assistant Read call with only text or thinking blocks beside it, then a user message with its
+ * one result first and only text after it, then optional user or system text messages. The Read call passes
+ * readInputCheck with the Read schema of the first request; the result is the whole file, with or without one
+ * trailing reminder block. Return the first check that fails, or null.
  */
-export function isReadContinuation(messages: Messages, folder: string, pkg: string, schema: ReadSchema = {}): boolean {
+export function continuationCheck(messages: Messages, folder: string, pkg: string, schema: ReadSchema = {}): ContinuationCheck | null {
   const at = messages.findLastIndex(({ role }) => role === "assistant");
   const assistant = messages[at];
   const [user, ...later] = messages.slice(at + 1);
-  if (at < 1 || assistant === undefined || !isOpening(messages.slice(0, at)) || user?.role !== "user" ||
-      !later.every(isTextTurn)) return false;
+  if (at < 1 || assistant === undefined || user?.role !== "user") return "roles";
+  if (!isOpening(messages.slice(0, at))) return "opening";
+  if (!later.every(isTextTurn)) return "later_turn";
   const calls = blocksOf(assistant).filter((block) => block["type"] === "tool_use");
   const others = blocksOf(assistant).filter((block) => block["type"] !== "tool_use");
-  const [first, ...rest] = blocksOf(user);
+  if (calls.length !== 1) return "tool_count";
+  if (!others.every((block) => block["type"] === "text" || block["type"] === "thinking" || block["type"] === "redacted_thinking")) {
+    return "assistant_blocks";
+  }
   const call = readUse.safeParse(calls[0]);
+  if (!call.success) return "read_call";
+  const [first, ...rest] = blocksOf(user);
   const result = readResult.safeParse(first);
-  if (calls.length !== 1 || !call.success || !result.success || !rest.every((block) => block["type"] === "text") ||
-      !others.every((block) => block["type"] === "text" || block["type"] === "thinking" || block["type"] === "redacted_thinking")) return false;
-  const { content, tool_use_id: id } = result.data;
-  return readInputCheck(call.data.input, schema, folder).check === null && id === call.data.id &&
-    readMatches(typeof content === "string" ? content : content[0].text, pkg);
+  if (!result.success) return "result_shape";
+  if (!rest.every((block) => block["type"] === "text")) return "result_order";
+  if (readInputCheck(call.data.input, schema, folder).check !== null) return "read_input";
+  if (result.data.tool_use_id !== call.data.id) return "result_id";
+  return resultText(resultTextOf(result.data.content), pkg) === "other" ? "result_text" : null;
+}
+
+export const isReadContinuation = (messages: Messages, folder: string, pkg: string, schema: ReadSchema = {}): boolean =>
+  continuationCheck(messages, folder, pkg, schema) === null;
+
+type SizeClass = "empty" | "under_1k" | "under_64k" | "larger";
+const sizeClass = (bytes: number): SizeClass => bytes === 0 ? "empty" : bytes < 1024 ? "under_1k" : bytes < 65_536 ? "under_64k" : "larger";
+type BlockKind = "text" | "tool_use" | "tool_result" | "thinking" | "redacted_thinking" | "other";
+const BLOCK_KINDS: ReadonlySet<string> = new Set<BlockKind>(["text", "tool_use", "tool_result", "thinking", "redacted_thinking"]);
+/** A tool result: its content form, its block count, the size class of its text, its is_error form and its text class. */
+export interface ResultFact {
+  readonly form: "string" | "blocks" | "absent" | "other";
+  readonly blocks: number;
+  readonly size: SizeClass;
+  readonly isError: "absent" | "false" | "true" | "other";
+  readonly text: ResultText;
+}
+export interface BlockFact {
+  readonly kind: BlockKind;
+  readonly reminder: boolean | null;
+  readonly result: ResultFact | null;
+}
+export interface MessageFact {
+  readonly role: BodyShape["roles"][number];
+  readonly blocks: readonly BlockFact[];
+}
+/** The first continuation request: the failed check and, per message, its block kinds in order. It never holds a value. */
+export interface ContinuationFact {
+  readonly check: ContinuationCheck | null;
+  readonly messages: readonly MessageFact[];
+}
+
+const resultFact = (block: Readonly<Record<string, unknown>>, pkg: string): ResultFact => {
+  const content = block["content"];
+  const parts = Array.isArray(content) ? content : [];
+  const texts = typeof content === "string" ? [content] :
+    parts.flatMap((part) => isRecord(part) && typeof part["text"] === "string" ? [part["text"]] : []);
+  const text = texts.join("");
+  const error = block["is_error"];
+  return {
+    form: typeof content === "string" ? "string" : Array.isArray(content) ? "blocks" : content === undefined ? "absent" : "other",
+    blocks: parts.length, size: sizeClass(Buffer.byteLength(text)),
+    isError: error === undefined ? "absent" : error === false ? "false" : error === true ? "true" : "other",
+    text: texts.length === 1 ? resultText(text, pkg) : "other",
+  };
+};
+
+const blockFact = (block: unknown, pkg: string): BlockFact => {
+  const record = isRecord(block) ? block : {};
+  const type = record["type"];
+  const kind: BlockKind = typeof type === "string" && BLOCK_KINDS.has(type) ? type as BlockKind : "other";
+  const text = record["text"];
+  return { kind, reminder: kind === "text" && typeof text === "string" ? isReminder(text) : null,
+    result: kind === "tool_result" ? resultFact(record, pkg) : null };
+};
+
+export function continuationFact(body: unknown, folder: string, pkg: string, schema: ReadSchema): ContinuationFact {
+  const record = isRecord(body) ? body : {};
+  const list = Array.isArray(record["messages"]) ? record["messages"] : [];
+  const messages = list.slice(0, MAX_SHAPE_ITEMS).map((message): MessageFact => {
+    const entry = isRecord(message) ? message : {};
+    const content = entry["content"];
+    const blocks: readonly unknown[] = typeof content === "string" ? [{ type: "text", text: content }] : Array.isArray(content) ? content : [];
+    return { role: roleClass(entry["role"]), blocks: blocks.slice(0, MAX_SHAPE_ITEMS).map((block) => blockFact(block, pkg)) };
+  });
+  const parsed = streamRequest.safeParse(body);
+  return { check: parsed.success ? continuationCheck(parsed.data.messages, folder, pkg, schema) : "roles", messages };
 }
 
 interface Session {
@@ -319,6 +421,7 @@ interface Session {
   toolRefusal: CursorToolRefusal | null;
   readSchema: ReadSchema;
   readInput: ReadInputFact | null;
+  continuation: ContinuationFact | null;
 }
 
 const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
@@ -368,7 +471,7 @@ function controlClient(folder: string, pkg: string) {
     open(step: Step): Session {
       current = { step, key: randomUUID(), claimed: 0, replies: 0, failed: false, capped: false,
         claudeRequests: noClaudeRequests(), refusals: noRefusals(), legEvent: null, replyCheck: null, toolRefusal: null,
-        readSchema: {}, readInput: null };
+        readSchema: {}, readInput: null, continuation: null };
       return current;
     },
     close() { current = undefined; },
@@ -450,6 +553,7 @@ function controlClient(folder: string, pkg: string) {
         if (session.step !== "paid_refusal") {
           const reply = streamRequest.safeParse(parsed);
           if (session.claimed === 0) session.readSchema = readSchemaOf(parsed);
+          else session.continuation ??= continuationFact(parsed, folder, pkg, session.readSchema);
           const valid = reply.success && (session.claimed === 0 ? isOpening(reply.data.messages) :
             isReadContinuation(reply.data.messages, folder, pkg, session.readSchema));
           if (!valid) { refused(session, "body", parsed); session.failed = true; refuse(res); return; }
@@ -549,7 +653,7 @@ async function runRelay(scratch: string, folder: string, args: LiveArguments, si
         return { passed: passedClient(child, session, read ? name.data.name : "ready"), claudeRequests: session.claudeRequests,
           client: clientFacts(child), refusals: session.refusals, diagnosis: { cursorRequests: session.claimed,
             legEvent: session.legEvent, replyCheck: session.replyCheck, toolRefusal: session.toolRefusal,
-            readInput: session.readInput } };
+            readInput: session.readInput, continuation: session.continuation } };
       } finally {
         client.close();
       }

@@ -154,8 +154,11 @@ class of each field (`absent`, `null`, `boolean`, `integer`, `fraction`, `digits
 refused field. `readInput` gives the Read call that the relay built: the type class of each
 input field, the extra keys that Claude Code's Read tool defines with their declared types,
 and `exactPath`. An extra Read key passes only if that tool defines it with a matching type
-and the path is exact. Only name-like values (letters, digits, `_ . : -`, at most 64
-characters) enter these facts.
+and the path is exact. `continuation` gives the first continuation request: the failed check
+and, per message, the block kinds in order, the reminder text blocks, and for the tool result
+its content form, size class, `is_error` form and text class. The Read result can end with
+one reminder block, as Claude Code adds it. Only name-like values (letters, digits,
+`_ . : -`, at most 64 characters) and closed classes enter these facts.
 `claudeRequests` counts only the requests for Claude models, which never go upstream.
 
 The check permits at most three inference runs, three `mcp list` starts, and two

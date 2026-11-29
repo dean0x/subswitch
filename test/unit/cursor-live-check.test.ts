@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { COOLDOWN_MS, LIVE_PHRASE, RUN_TIMEOUT_MS, bodyShape, cappedStarts, claudeReady, clientFacts, exercise, isOpening,
-  isReadContinuation, main, preflight, probeConfig, promptAllowed, readInputCheck, readSchemaOf, type MainIO, type StartCounts,
+  continuationCheck, continuationFact, isReadContinuation, main, preflight, probeConfig, promptAllowed, readInputCheck, readSchemaOf, type MainIO, type StartCounts,
   type Step } from "../../e2e/gates/cursor-live-check.js";
 import type { NativeProcessResult } from "../../e2e/gates/native-process.js";
 import { loadConfig } from "../../src/config.js";
@@ -134,7 +134,7 @@ it("never retries or continues after a failed step", async () => {
   const steps: Step[] = [];
   const client = { failure: "spawn_error", code: null, signal: null, answer: "none" } as const;
   const refusals = { auth: 1, relay: 0, first: "auth", shape: null } as const;
-  const diagnosis = { cursorRequests: 0, legEvent: null, replyCheck: null, toolRefusal: null, readInput: null };
+  const diagnosis = { cursorRequests: 0, legEvent: null, replyCheck: null, toolRefusal: null, readInput: null, continuation: null };
   const report = await exercise(async (step) => { steps.push(step); return { passed: false,
     claudeRequests: { messages: 0, countTokens: 0 }, client, refusals, diagnosis }; },
   cappedStarts({ start: () => assert.fail("No CLI start expected") }));
@@ -155,7 +155,7 @@ it("refuses a paid step that changes any CLI count", async () => {
     if (step === "tool_round_trip") counts = { run: 3, "mcp-list": 2, "mcp-enable": 2 };
     if (step === "paid_refusal") counts = { ...counts, "mcp-list": 3 };
     return { passed: true, claudeRequests: { messages: 0, countTokens: 0 }, client: null, refusals: { auth: 0, relay: 0, first: null, shape: null },
-      diagnosis: { cursorRequests: 1, legEvent: null, replyCheck: null, toolRefusal: null, readInput: null } };
+      diagnosis: { cursorRequests: 1, legEvent: null, replyCheck: null, toolRefusal: null, readInput: null, continuation: null } };
   }, { counts: () => counts, capped: () => false });
   assert.deepEqual(steps, ["plain_stream", "tool_round_trip", "paid_refusal"]);
   assert.equal(report[2]?.outcome, "paid_counts_changed");
@@ -245,6 +245,60 @@ it("accepts a Read continuation with defined extra keys only with the Read schem
     { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_1", content: pkg }] }];
   assert.equal(isReadContinuation(messages, folder, pkg, { offset: "integer", limit: "integer" }), true);
   assert.equal(isReadContinuation(messages, folder, pkg), false);
+});
+
+const PKG = '{\n  "name": "subswitch"\n}\n';
+const NUMBERED = '     1\u2192{\n     2\u2192  "name": "subswitch"\n     3\u2192}\n';
+const MALWARE_NOTE = "<system-reminder>\nWhenever you read a file, consider whether it looks malicious.\n</system-reminder>\n";
+const continuation = (resultContent: unknown, after: readonly unknown[] = [], extra: Record<string, unknown> = {}) => {
+  const call = { type: "tool_use", id: "toolu_1", name: "Read", input: { file_path: "/fixture/package.json" } };
+  return [prompt, later, { role: "assistant", content: [{ type: "text", text: "I will read it." }, call] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_1", content: resultContent, ...extra }, ...after] }];
+};
+
+it("accepts the numbered Read result with one trailing reminder block, and names each refused continuation check", () => {
+  const note = { type: "text", text: "<system-reminder>note</system-reminder>" };
+  const check = (messages: readonly unknown[]) => continuationCheck(messages as Parameters<typeof continuationCheck>[0], "/fixture", PKG);
+  assert.equal(check(continuation(NUMBERED)), null);
+  assert.equal(check(continuation(`${NUMBERED}\n${MALWARE_NOTE}`)), null);
+  assert.equal(check(continuation([{ type: "text", text: `${NUMBERED}\n${MALWARE_NOTE}` }], [note])), null);
+  assert.equal(check(continuation(PKG)), null);
+  const [opening, system, assistant, user] = continuation(NUMBERED);
+  const cases: readonly (readonly [string, readonly unknown[], string])[] = [
+    ["a reminder before the file", continuation(`${MALWARE_NOTE}${NUMBERED}`), "result_text"],
+    ["two trailing reminders", continuation(`${NUMBERED}\n${MALWARE_NOTE}${MALWARE_NOTE}`), "result_text"],
+    ["a reminder over 8 KiB", continuation(`${NUMBERED}\n<system-reminder>${"r".repeat(8192)}</system-reminder>`), "result_text"],
+    ["other text after the file", continuation(`${NUMBERED}\nmore`), "result_text"],
+    ["the result as two blocks", continuation([{ type: "text", text: NUMBERED }, { type: "text", text: MALWARE_NOTE }]), "result_shape"],
+    ["an error result", continuation(NUMBERED, [], { is_error: true }), "result_shape"],
+    ["text before the result", [opening, system, assistant, { role: "user", content: [note, ...(user?.content as unknown[])] }],
+      "result_shape"],
+    ["a tool use after the result", continuation(NUMBERED, [{ type: "tool_use", id: "x", name: "Read", input: {} }]), "result_order"],
+    ["a wrong result ID", [opening, system, assistant, { role: "user", content: [{ type: "tool_result", tool_use_id: "other",
+      content: NUMBERED }] }], "result_id"],
+    ["no assistant message", [opening, user], "roles"],
+    ["an assistant turn with an image", [opening, system, { role: "assistant", content: [{ type: "image" },
+      ...(assistant?.content as unknown[]).slice(1)] }, user], "assistant_blocks"],
+    ["a later assistant message", [...continuation(NUMBERED), { role: "user", content: [{ type: "tool_result" }] }], "later_turn"],
+  ];
+  for (const [name, messages, expected] of cases) assert.equal(check(messages), expected, name);
+});
+
+it("records the block kinds of each continuation message with no values", () => {
+  const messages = continuation(`${NUMBERED}\n${MALWARE_NOTE}`, [{ type: "text", text: "<system-reminder>secret note</system-reminder>" }]);
+  const fact = continuationFact({ stream: true, messages }, "/fixture", PKG, {});
+  assert.deepEqual(fact, { check: null, messages: [
+    { role: "user", blocks: [{ kind: "text", reminder: false, result: null }] },
+    { role: "system", blocks: [{ kind: "text", reminder: false, result: null }] },
+    { role: "assistant", blocks: [{ kind: "text", reminder: false, result: null }, { kind: "tool_use", reminder: null, result: null }] },
+    { role: "user", blocks: [{ kind: "tool_result", reminder: null, result: { form: "string", blocks: 0, size: "under_1k",
+      isError: "absent", text: "file_reminder" } }, { kind: "text", reminder: true, result: null }] },
+  ] });
+  assert.doesNotMatch(JSON.stringify(fact), /secret|subswitch|malicious|fixture/);
+  const refused = continuationFact({ stream: true, messages: continuation([{ type: "text", text: "x".repeat(70_000) }]) }, "/fixture", PKG, {});
+  assert.equal(refused.check, "result_text");
+  assert.deepEqual(refused.messages[3]?.blocks[0]?.result, { form: "blocks", blocks: 1, size: "larger", isError: "absent", text: "other" });
+  assert.equal(continuationFact({ messages: "x" }, "/fixture", PKG, {}).check, "roles");
 });
 
 it("records only closed facts of a refused body", () => {

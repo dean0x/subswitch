@@ -12,7 +12,8 @@ const clean = { auth: 0, relay: 0, first: null, shape: null };
 const answered = { failure: null, code: 0, signal: null, answer: "result" };
 const errorExit = { failure: null, code: 1, signal: null, answer: "error_result" };
 const stopped = { auth: 0, relay: 1, first: "status", shape: null };
-const quiet = (cursorRequests: number) => ({ cursorRequests, legEvent: null, replyCheck: null, toolRefusal: null, readInput: null });
+const quiet = (cursorRequests: number) => ({ cursorRequests, legEvent: null, replyCheck: null, toolRefusal: null, readInput: null,
+  continuation: null });
 const READ_SCHEMA = { offset: "integer", limit: "integer", pages: "string" };
 const readFact = (fields: Record<string, string>, exactPath: boolean) => ({ fields, schema: READ_SCHEMA, exactPath });
 type Variant = "builtin" | "extra-read" | "read-input" | "read-type" | "read-path" | "read-extra";
@@ -89,7 +90,12 @@ it("uses only the fake CLI, verifies a tool resume, and writes only fixed report
       claudeRequests: { messages: 1, countTokens: 1 }, usageSource: "result", client: answered, refusals: clean, diagnosis: quiet(1) },
     { step: "tool_round_trip", outcome: "passed", cliStarts: { run: 3, "mcp-list": list, "mcp-enable": 2 },
       claudeRequests: { messages: 0, countTokens: 0 }, usageSource: "estimate_then_result", client: answered, refusals: clean,
-      diagnosis: { ...quiet(2), readInput: readFact({ file_path: "string" }, true) } },
+      diagnosis: { ...quiet(2), readInput: readFact({ file_path: "string" }, true), continuation: { check: null, messages: [
+        { role: "user", blocks: [{ kind: "text", reminder: false, result: null }] },
+        { role: "assistant", blocks: [{ kind: "tool_use", reminder: null, result: null }] },
+        { role: "user", blocks: [{ kind: "tool_result", reminder: null, result: { form: "string", blocks: 0, size: "under_64k",
+          isError: "absent", text: "file" } }] },
+      ] } } },
     { step: "paid_refusal", outcome: "passed", cliStarts: { run: 3, "mcp-list": list, "mcp-enable": 2 },
       claudeRequests: { messages: 0, countTokens: 0 }, usageSource: "none", client: errorExit, refusals: clean,
       diagnosis: { ...quiet(1), legEvent: "cursor_model_not_in_pool" } },
@@ -141,7 +147,7 @@ for (const [variant, replyCheck, readInput] of [
     assert.ok(Array.isArray(report));
     assert.equal(report.length, 2);
     assert.deepEqual(report[1].diagnosis, { cursorRequests: 1, legEvent: "cursor_tool_not_allowed", replyCheck, toolRefusal: null,
-      readInput });
+      readInput, continuation: null });
     assert.doesNotMatch(JSON.stringify(report), /etc\/hosts|utf8|package\.json/);
     assert.equal(report[1].outcome, "check_failed");
     assert.equal((await site.trace()).filter(({ kind }) => kind === "-p").length, 2);
