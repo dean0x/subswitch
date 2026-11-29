@@ -86,12 +86,13 @@ export interface ServerDeps {
  * only allocated when a Codex provider is actually wired — not unconditionally
  * for every process. (applies ADR-002)
  */
-const createCodexAuth = (config: Config, logger: Logger): ProviderAuth<"codex"> => new CodexAuthManager({
+const createCodexAuth = (config: Config, logger: Logger, fetchImpl?: typeof fetch): ProviderAuth<"codex"> => new CodexAuthManager({
   store: createFsAuthFileStore(config.providers.codex.authFile),
   oauthTokenUrl: config.providers.codex.oauthTokenUrl, logger, events: providerEvents("codex"),
+  ...(fetchImpl === undefined ? {} : { fetchImpl }),
 });
 
-const createCodexProvider = (config: Config, logger: Logger, auth: ProviderAuth<"codex">): ProviderHandler => {
+const createCodexProvider = (config: Config, logger: Logger, auth: ProviderAuth<"codex">, fetchImpl?: typeof fetch): ProviderHandler => {
   const provider = config.providers.codex;
   return createCodexHandler({
     providerId: "codex",
@@ -100,6 +101,7 @@ const createCodexProvider = (config: Config, logger: Logger, auth: ProviderAuth<
     loginCommand: codexCredentialFor(provider).loginCommand,
     logger,
     auth,
+    ...(fetchImpl === undefined ? {} : { fetchImpl }),
     cache: new ReasoningCache(provider.reasoningCache.maxEntries, provider.reasoningCache.maxBytes),
   });
 };
@@ -111,7 +113,7 @@ const createCodexProvider = (config: Config, logger: Logger, auth: ProviderAuth<
  * The default test fakes refuse Together and Kimi store calls.
  */
 export interface ProviderDepsById {
-  readonly codex: undefined;
+  readonly codex: { readonly fetch: typeof fetch } | undefined;
   readonly together: TogetherKeyReaderDeps;
   readonly kimi: KimiStoreDeps;
 }
@@ -295,7 +297,8 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
   }
   for (const model of redirects.value.uncatalogued) logger.log("warn", "model_redirect_source_not_catalog", { model });
   const keyReaderDeps = routingOptions.providerDeps?.together ?? liveTogetherKeyReaderDeps();
-  const codexAuth = createCodexAuth(config, logger);
+  const codexFetch = routingOptions.providerDeps?.codex?.fetch;
+  const codexAuth = createCodexAuth(config, logger, codexFetch);
   const sharedRouting = new SharedRouting(config, logger, undefined, routingOptions.fetchImpl);
 
   return ok({
@@ -314,7 +317,7 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
       logger,
     }),
     providers: {
-      codex: createCodexProvider(config, logger, codexAuth),
+      codex: createCodexProvider(config, logger, codexAuth, codexFetch),
       together: createTogetherProvider(config, logger, keyReaderDeps, routingOptions.fetchImpl),
       // Without the block, the fixed local error makes no store and reads no credential, file or network.
       kimi: config.providers.kimi.optedIn ? createKimiProvider(config, logger, kimiDeps ?? liveKimiStoreDeps())
