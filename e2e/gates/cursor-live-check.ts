@@ -1,38 +1,61 @@
 import { randomUUID } from "node:crypto";
-import { lstat, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { z } from "zod";
+import { AnthropicMessageSchema } from "../../src/anthropic-wire-types.js";
 import { loadConfig, type Config, type LoadConfigResult } from "../../src/config.js";
 import { CURSOR_ERRORS } from "../../src/cursor-errors.js";
 import type { CursorRunner } from "../../src/cursor-runner.js";
-import type { ProxyError } from "../../src/errors.js";
+import { isReservedAnthropicName } from "../../src/models.js";
+import { toAnthropicErrorBody, type ProxyError } from "../../src/errors.js";
+import type { ProviderHandler } from "../../src/provider-handler.js";
+import { respondJson } from "../../src/provider-transport.js";
 import { err, ok, type Result } from "../../src/result.js";
 import { buildDeps, closeProviders, createProxyServer, listenServer, liveCursorDeps } from "../../src/server.js";
-import { PLAIN_ASK, RESUME_ASK, RUN_TIMEOUT_MS, STEPS, TOOL_ASK, type Step } from "./cursor-live-client.js";
-import { askLine, gatedMain, prepareClientFolder, privateFolder, type LiveArguments, type MainIO as GateMainIO } from "./live-gate.js";
-import { closeWithCompletion, nativeProcess } from "./native-process.js";
+import { askLine, claudeClientEnv, claudePrintArgs, gatedMain, prepareClientFolder, privateFolder,
+  type LiveArguments, type MainIO as GateMainIO } from "./live-gate.js";
+import { closeWithCompletion, nativeProcess, type NativeProcessResult } from "./native-process.js";
 
-export { RUN_TIMEOUT_MS, type Step } from "./cursor-live-client.js";
 export const LIVE_PHRASE = "start the Cursor live check: 3 runs, 3 mcp lists, 2 mcp enables, no paid models";
 export const COOLDOWN_MS = 75_000;
+export const RUN_TIMEOUT_MS = 90_000;
 export const START_CAPS = { run: 3, "mcp-list": 3, "mcp-enable": 2 } as const;
 export type StartCounts = { readonly [K in keyof typeof START_CAPS]: number };
 export type StepOutcome = "passed" | "check_failed" | "start_cap" | "paid_counts_changed";
 type UsageSource = "none" | "result" | "estimate_then_result";
-interface StepReport { readonly step: Step; readonly outcome: StepOutcome; readonly cliStarts: StartCounts; readonly usageSource: UsageSource }
+const STEPS = ["plain_stream", "tool_round_trip", "paid_refusal"] as const;
+export type Step = (typeof STEPS)[number];
+interface ClaudeRequests { readonly messages: number; readonly countTokens: number }
+interface StepReport {
+  readonly step: Step;
+  readonly outcome: StepOutcome;
+  readonly cliStarts: StartCounts;
+  readonly claudeRequests: ClaudeRequests;
+  readonly usageSource: UsageSource;
+}
 export type MainIO = GateMainIO & { readonly wait: (ms: number) => Promise<boolean> };
 
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const MCP_ENTRY = join(ROOT, "dist/cursor-mcp.js");
-const CLIENT = fileURLToPath(new URL("./cursor-live-client.ts", import.meta.url));
+const FAKE_CLIENT = fileURLToPath(new URL("./cursor-live-fake-client.ts", import.meta.url));
 const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+const POOL_MODEL = "cursor:composer-2.5";
+const PAID_MODEL = "cursor:grok-4.7-high";
+const PLAIN_ASK = "Reply with the single word ready.";
+const TOOL_ASK = "Use Read once on package.json in Claude Code's working directory. Use its absolute path. Return only the name field.";
+const MAX_OUTPUT_TOKENS = 256;
+const MAX_CLAUDE_REQUESTS = 8;
+const MAX_LOOPBACK_REQUESTS = 24;
 const noStarts = (): StartCounts => ({ run: 0, "mcp-list": 0, "mcp-enable": 0 });
+const noClaudeRequests = (): ClaudeRequests => ({ messages: 0, countTokens: 0 });
 const usage = { plain_stream: "result", tool_round_trip: "estimate_then_result", paid_refusal: "none" } as const;
 const expectedRuns = { plain_stream: 1, tool_round_trip: 3, paid_refusal: 3 } as const;
 const admittedRequests = { plain_stream: 1, tool_round_trip: 2, paid_refusal: 1 } as const;
+const modelFor = (step: Step): string => step === "paid_refusal" ? PAID_MODEL : POOL_MODEL;
 
 export const main = (args: readonly string[], io: MainIO): Promise<number> =>
   gatedMain(args, io, LIVE_PHRASE, async () => (await io.wait(COOLDOWN_MS)) ? ok(undefined) : err("cooldown_interrupted"));
@@ -45,14 +68,13 @@ export function preflight(userConfig: Result<LoadConfigResult, ProxyError>, mcpE
 }
 
 export function probeConfig(config: Config): Config {
-  return { ...config, providers: { ...config.providers,
-    cursor: { ...config.providers.cursor, allowPaidModels: false, requestTimeoutMs: RUN_TIMEOUT_MS } } };
+  return { ...config, providers: { ...config.providers, cursor: { ...config.providers.cursor,
+    allowPaidModels: false, requestTimeoutMs: RUN_TIMEOUT_MS, maxRunOutputTokens: MAX_OUTPUT_TOKENS } } };
 }
 
 export const promptAllowed = (bytes: number): Result<void, "input_over_cap"> =>
   bytes <= 64 * 1024 ? ok(undefined) : err("input_over_cap");
 
-const CHECK_POLICY = { checkPrompt: promptAllowed, stopOnBuiltinTool: true } as const;
 const isCounted = (kind: string): kind is keyof StartCounts => Object.hasOwn(START_CAPS, kind);
 
 /** The Cursor registry calls this wrapper after its own admission checks and before spawn. */
@@ -73,61 +95,186 @@ export function cappedStarts(inner: CursorRunner, canStart: () => boolean = () =
   return { runner, counts: () => counts, capped: () => capped };
 }
 
-export async function exercise(start: (step: Step) => Promise<boolean>, ledger: Pick<ReturnType<typeof cappedStarts>, "counts" | "capped">):
+interface StepResult { readonly passed: boolean; readonly claudeRequests: ClaudeRequests }
+export async function exercise(start: (step: Step) => Promise<StepResult>, ledger: Pick<ReturnType<typeof cappedStarts>, "counts" | "capped">):
   Promise<readonly StepReport[]> {
   const report: StepReport[] = [];
   for (const step of STEPS) {
     const before = ledger.counts();
-    const passed = await start(step);
+    const { passed, claudeRequests } = await start(step);
     const after = ledger.counts();
     let outcome: StepOutcome = "passed";
     if (step === "paid_refusal" && (before.run !== after.run || before["mcp-list"] !== after["mcp-list"] ||
         before["mcp-enable"] !== after["mcp-enable"])) outcome = "paid_counts_changed";
     else if (ledger.capped()) outcome = "start_cap";
     else if (!passed || after.run !== expectedRuns[step]) outcome = "check_failed";
-    report.push({ step, outcome, cliStarts: after, usageSource: outcome === "passed" ? usage[step] : "none" });
+    report.push({ step, outcome, cliStarts: after, claudeRequests, usageSource: outcome === "passed" ? usage[step] : "none" });
     if (outcome !== "passed") break;
   }
   return report;
 }
 
-/** Admit only this client and a fixed number of sequential requests for its current step. */
-function controlIngress(server: Server) {
-  const [dispatch] = server.listeners("request");
-  let slot: { readonly key: string; left: number; busy: boolean } | undefined;
-  server.removeAllListeners("request");
-  server.on("request", (req: IncomingMessage, res: ServerResponse) => {
-    const current = slot;
-    if (dispatch === undefined || current === undefined || current.busy || current.left === 0 ||
-        req.method !== "POST" || req.url !== "/v1/messages" || req.headers["x-subswitch-probe"] !== current.key) {
-      res.writeHead(403, { connection: "close" }).end();
-      return;
-    }
-    current.left -= 1;
-    current.busy = true;
-    res.once("finish", () => { current.busy = false; });
-    dispatch.call(server, req, res);
+const streamRequest = z.object({ stream: z.literal(true), messages: z.array(AnthropicMessageSchema) });
+const readUse = z.object({ type: z.literal("tool_use"), name: z.literal("Read"), id: z.string(),
+  input: z.strictObject({ file_path: z.string() }) });
+const textBlock = z.object({ type: z.literal("text"), text: z.string() });
+const readResult = z.object({ type: z.literal("tool_result"), tool_use_id: z.string(), is_error: z.literal(false).optional(),
+  content: z.union([z.string(), z.tuple([textBlock])]) });
+const nativeAnswer = z.object({ is_error: z.boolean(), result: z.string() });
+const cursorReply = z.object({ stop_reason: z.enum(["end_turn", "tool_use", "max_tokens"]),
+  content: z.array(z.record(z.string(), z.unknown())) });
+const parse = (text: string): unknown => {
+  try { return JSON.parse(text); } catch { return undefined; }
+};
+
+const blocksOf = (message: z.infer<typeof AnthropicMessageSchema> | undefined): readonly Record<string, unknown>[] =>
+  Array.isArray(message?.content) ? message.content : [];
+
+const readMatches = (text: string, pkg: string): boolean => {
+  if (text === pkg) return true;
+  const lines = pkg.trimEnd().split("\n");
+  const actual = text.replace(/\n$/, "").split("\n");
+  return actual.length === lines.length && lines.every((line, i) => {
+    const numbered = actual[i]?.trimStart();
+    return numbered === `${i + 1}\t${line}` || numbered === `${i + 1}→${line}`;
   });
+};
+
+function isReadContinuation(messages: z.infer<typeof streamRequest>["messages"], folder: string, pkg: string): boolean {
+  const assistant = messages[1];
+  const user = messages[2];
+  if (messages.length !== 3 || assistant?.role !== "assistant" || user?.role !== "user") return false;
+  const calls = blocksOf(assistant).filter((block) => block["type"] === "tool_use");
+  const results = blocksOf(user);
+  const call = readUse.safeParse(calls[0]);
+  const result = readResult.safeParse(results[0]);
+  if (calls.length !== 1 || results.length !== 1 || !call.success || !result.success) return false;
+  const { file_path: path } = call.data.input;
+  const { content, tool_use_id: id } = result.data;
+  return (path === "./package.json" || path === join(folder, "package.json")) && id === call.data.id &&
+    readMatches(typeof content === "string" ? content : content[0].text, pkg);
+}
+
+interface Session {
+  readonly step: Step;
+  readonly key: string;
+  claimed: number;
+  replies: number;
+  failed: boolean;
+  capped: boolean;
+  claudeRequests: ClaudeRequests;
+}
+
+const paidError = CURSOR_ERRORS.not_in_pool;
+const refuse = (res: ServerResponse): void => respondJson(res, 400,
+  toAnthropicErrorBody("invalid_request_error", "The live check refused this request."), { "x-should-retry": "false" });
+const endpoint = (req: IncomingMessage): string | undefined => req.url?.split("?", 1)[0];
+
+/** Check the native client's sequence on the relay side. Never forward a side request upstream. */
+function controlClient(folder: string, pkg: string) {
+  let current: Session | undefined;
+  let loopback = 0;
+  let claude = 0;
   return {
-    open: (step: Step) => {
-      const key = randomUUID();
-      slot = { key, left: admittedRequests[step], busy: false };
-      return key;
+    open(step: Step): Session {
+      current = { step, key: randomUUID(), claimed: 0, replies: 0, failed: false, capped: false, claudeRequests: noClaudeRequests() };
+      return current;
     },
-    close: () => { slot = undefined; },
+    close() { current = undefined; },
+    canStart: () => current !== undefined && !current.failed && !current.capped && current.step !== "paid_refusal",
+    resolveModel(model: string): boolean {
+      return current !== undefined && model === modelFor(current.step);
+    },
+    checkReply(message: Readonly<Record<string, unknown>>, lateTools: number): Result<void, "tool_not_allowed" | "run_failed"> {
+      const session = current;
+      const reply = cursorReply.safeParse(message);
+      if (session === undefined || !reply.success) return err("run_failed");
+      const calls = reply.data.content.filter((block) => block["type"] === "tool_use");
+      const needsRead = session.step === "tool_round_trip" && session.claimed === 1;
+      if (calls.length + lateTools > Number(needsRead)) {
+        session.capped = true;
+        return err("tool_not_allowed");
+      }
+      if (!needsRead) return reply.data.stop_reason === "end_turn" ? ok(undefined) : err("run_failed");
+      const call = readUse.safeParse(calls[0]);
+      const path = call.success ? call.data.input.file_path : undefined;
+      return reply.data.stop_reason === "tool_use" && (path === "./package.json" || path === join(folder, "package.json"))
+        ? ok(undefined) : err("tool_not_allowed");
+    },
+    // The shared HTTP listener still applies its inbound socket policy.
+    attach(server: Server): void {
+      const [dispatch] = server.listeners("request");
+      if (dispatch === undefined) return;
+      server.removeListener("request", dispatch as (req: IncomingMessage, res: ServerResponse) => void);
+      server.prependListener("request", (req, res) => {
+        if (current === undefined || req.headers.authorization !== `Bearer ${current.key}`) {
+          res.writeHead(403, { connection: "close", "x-should-retry": "false" }).end();
+          return;
+        }
+        const path = endpoint(req);
+        if (++loopback > MAX_LOOPBACK_REQUESTS || current.failed || current.capped || req.method !== "POST" ||
+            (path !== "/v1/messages" && path !== "/v1/messages/count_tokens")) {
+          current.failed = true;
+          refuse(res);
+          return;
+        }
+        dispatch.call(server, req, res);
+      });
+    },
+    claudeSide(req: IncomingMessage, res: ServerResponse): void {
+      if (current === undefined) { refuse(res); return; }
+      const count = endpoint(req) === "/v1/messages/count_tokens";
+      const kind = count ? "countTokens" : "messages";
+      if (++claude > MAX_CLAUDE_REQUESTS) { current.failed = true; refuse(res); return; }
+      current.claudeRequests = { ...current.claudeRequests, [kind]: current.claudeRequests[kind] + 1 };
+      if (count) respondJson(res, 200, '{"input_tokens":1}');
+      else refuse(res);
+    },
+    cursor(inner: ProviderHandler): ProviderHandler {
+      return { ...inner, async handleMessages(req, res, raw, parsed, model) {
+        const session = current;
+        if (session === undefined) { refuse(res); return; }
+        if (session.claimed >= admittedRequests[session.step]) { session.capped = true; refuse(res); return; }
+        if (session.failed || session.capped || session.claimed !== session.replies) {
+          session.failed = true; refuse(res); return;
+        }
+        if (session.step !== "paid_refusal") {
+          const reply = streamRequest.safeParse(parsed);
+          const valid = reply.success && (session.claimed === 0 ?
+            reply.data.messages.length === 1 && reply.data.messages[0]?.role === "user" :
+            isReadContinuation(reply.data.messages, folder, pkg));
+          if (!valid) { session.failed = true; refuse(res); return; }
+        }
+        session.claimed++;
+        res.once("finish", () => {
+          const valid = res.statusCode === (session.step === "paid_refusal" ? paidError.status : 200);
+          if (valid) session.replies++;
+          else session.failed = true;
+        });
+        await inner.handleMessages(req, res, raw, parsed, model);
+      } };
+    },
   };
 }
 
 /** The dry check can supply a fixture or make the same fixture used by the tests. */
-async function dryFixture(scratch: string): Promise<string> {
+async function dryFixture(scratch: string, folder: string, pkg: string): Promise<string> {
   const { writeFakeCursorAgent } = await import("../../test/helpers/cursor-fake-agent.js");
   const { assistant, init, mcp, result, tool } = await import("../../test/fixtures/cursor-events.js");
   const next = { ...init, session_id: "00000000-0000-4000-8000-000000000002" };
   return writeFakeCursorAgent(scratch, { runs: {
     [PLAIN_ASK]: { events: [init, assistant("ready"), result] },
-    [TOOL_ASK]: { events: [next, tool("mcpToolCall", "fixture-read", mcp("Read", { path: "./package.json" }))], hold: true },
-    [RESUME_ASK]: { events: [next, assistant("subswitch"), result] },
+    [TOOL_ASK]: { events: [next, tool("mcpToolCall", "fixture-read", mcp("Read", { file_path: join(folder, "package.json") }))], hold: true },
+    [JSON.stringify({ content: pkg }).slice(-128)]: { events: [next, assistant("subswitch"), result] },
   } });
+}
+
+function passedClient(child: NativeProcessResult, session: Session, expected: string): boolean {
+  if (child.failure !== undefined || session.failed || session.capped || session.replies !== admittedRequests[session.step]) return false;
+  const reply = nativeAnswer.safeParse(parse(child.stdout));
+  if (!reply.success) return false;
+  return session.step === "paid_refusal" ? child.code === 1 && reply.data.is_error && reply.data.result.includes(paidError.text) :
+    child.code === 0 && !reply.data.is_error && reply.data.result.trim() === expected;
 }
 
 async function runRelay(scratch: string, folder: string, args: LiveArguments, signal: AbortSignal,
@@ -135,48 +282,62 @@ async function runRelay(scratch: string, folder: string, args: LiveArguments, si
   const dry = args.mode === "dry-run";
   const home = dry ? scratch : homedir();
   const env = { ...(dry ? {} : process.env), HOME: home, XDG_CACHE_HOME: join(scratch, "cache") };
-  const binaryPath = dry ? fixture ?? await dryFixture(scratch) : undefined;
+  const pkg = await readFile(join(folder, "package.json"), "utf8");
+  const name = z.object({ name: z.string().min(1) }).safeParse(parse(pkg));
+  if (!name.success || !promptAllowed(Buffer.byteLength(pkg)).ok) return err("client_folder_failed");
+  const clientHome = await mkdtemp(join(scratch, "home-"));
+  const clientConfig = join(scratch, "claude-config");
+  await mkdir(clientConfig, { mode: 0o700 });
+  const binaryPath = dry ? fixture ?? await dryFixture(scratch, folder, pkg) : undefined;
   const isolated = loadConfig({ configPath: join(scratch, "probe.json"), globalConfigPath: false, env: {},
     readFile: () => JSON.stringify({ providers: { cursor: {}, codex: { authFile: join(scratch, "absent.json") } } }) });
   if (!isolated.ok) return err("config_failed");
-  let active: Step | undefined;
+  const client = controlClient(folder, pkg);
+  let active: Session | undefined;
   let caps = cappedStarts({ start: () => err("run_failed") });
   const deps = buildDeps(probeConfig(isolated.value.config), { log: () => {} }, {
     providerDeps: { cursor: { prepare: async (port) => {
       const ready = await liveCursorDeps({ binaryPath, port }, env, home);
       if (!ready.ok) return ready;
-      caps = cappedStarts(ready.value.runner, () => !signal.aborted && (active === "plain_stream" || active === "tool_round_trip"));
-      return ok({ stateDir: ready.value.stateDir, entryPath: MCP_ENTRY, probe: CHECK_POLICY, runnerFor: () => caps.runner });
+      caps = cappedStarts(ready.value.runner, () => !signal.aborted && client.canStart());
+      return ok({ stateDir: ready.value.stateDir, entryPath: MCP_ENTRY, runnerFor: () => caps.runner,
+        probe: { checkPrompt: promptAllowed, stopOnBuiltinTool: true, checkReply: client.checkReply } });
     } } },
   });
   if (!deps.ok) return err("config_failed");
-  // This check never dispatches to Claude or any other upstream route.
   deps.value.forwardAnthropic.close?.();
-  const relay = createProxyServer({ ...deps.value, forwardAnthropic: (_req, res) => { res.writeHead(403).end(); }, resolve: (model) => {
-    const decision = deps.value.resolve(model);
-    return decision.kind === "resolved" && decision.target.provider === "cursor" ? decision : { kind: "invalid_qualified" };
-  } });
-  const ingress = controlIngress(relay);
+  const relay = createProxyServer({ ...deps.value, forwardAnthropic: client.claudeSide,
+    providers: { ...deps.value.providers, cursor: client.cursor(deps.value.providers.cursor) },
+    resolve: (model) => {
+      if (client.resolveModel(model)) return deps.value.resolve(model);
+      return { kind: isReservedAnthropicName(model) ? "unresolved" : "invalid_qualified" };
+    } });
+  client.attach(relay);
   try {
     if (signal.aborted) return err("interrupted");
     const listening = await listenServer(relay, 0, "127.0.0.1");
     const address = relay.address();
     if (!listening.ok || address === null || typeof address === "string") return err("listen_failed");
     return ok(await exercise(async (step) => {
-      if (signal.aborted) return false;
-      const key = ingress.open(step);
-      active = step;
+      if (signal.aborted) return { passed: false, claudeRequests: noClaudeRequests() };
+      const session = client.open(step);
+      active = session;
+      const read = step === "tool_round_trip";
+      const argv = claudePrintArgs({ model: modelFor(step), tools: read ? "Read" : "", allowedTools: read ? "Read(./package.json)" : "" });
+      argv.push("--max-turns", read ? "2" : "1", read ? TOOL_ASK : PLAIN_ASK);
       try {
-        const child = await nativeProcess(process.execPath, ["--import", import.meta.resolve("tsx"), CLIENT, String(address.port), step], {
-          cwd: folder, env: { SUBSWITCH_PROBE_ADMISSION: key }, signal, maxBytes: 4096,
-          timeoutMs: (RUN_TIMEOUT_MS + 5_000) * admittedRequests[step] + 1_000,
+        const child = await nativeProcess(dry ? process.execPath : "claude", dry ?
+          ["--import", import.meta.resolve("tsx"), FAKE_CLIENT, ...argv] : argv, {
+          cwd: folder, signal, maxBytes: 32 * 1024, timeoutMs: (RUN_TIMEOUT_MS + 5_000) * admittedRequests[step] + 1_000,
+          env: { PATH: process.env["PATH"], HOME: clientHome, CLAUDE_CONFIG_DIR: clientConfig,
+            ...claudeClientEnv(MAX_OUTPUT_TOKENS), ANTHROPIC_BASE_URL: `http://127.0.0.1:${address.port}`,
+            ANTHROPIC_AUTH_TOKEN: session.key },
         });
-        return child.code === 0 && child.failure === undefined;
+        return { passed: passedClient(child, session, read ? name.data.name : "ready"), claudeRequests: session.claudeRequests };
       } finally {
-        active = undefined;
-        ingress.close();
+        client.close();
       }
-    }, { counts: () => caps.counts(), capped: () => caps.capped() }));
+    }, { counts: () => caps.counts(), capped: () => caps.capped() || active?.capped === true }));
   } finally {
     await closeProviders(deps.value.providers);
     await closeWithCompletion((done) => { relay.close(done); relay.closeAllConnections(); }, "node_server");

@@ -1,0 +1,94 @@
+import { readFile, readdir } from "node:fs/promises";
+import { resolve } from "node:path";
+import assert from "node:assert/strict";
+import { z } from "zod";
+import { aggregateFrames } from "../../src/codex-response.js";
+import { CURSOR_ERRORS } from "../../src/cursor-errors.js";
+import { toAnthropicErrorBody } from "../../src/errors.js";
+import { readCapped } from "./live-gate.js";
+
+// FAKE-CURSOR: Stand in for the native process, not the relay or the Read tool result.
+const base = process.env["ANTHROPIC_BASE_URL"];
+const admission = process.env["ANTHROPIC_AUTH_TOKEN"];
+const home = process.env["HOME"];
+const config = process.env["CLAUDE_CONFIG_DIR"];
+const args = process.argv.slice(2);
+const model = args[args.indexOf("--model") + 1];
+const read = args[args.indexOf("--tools") + 1] === "Read";
+const paid = model === "cursor:grok-4.7-high";
+const prompt = args.at(-1);
+const MAX_REPLY = 256 * 1024;
+const reply = (text: string, failed = false): void => {
+  process.stdout.write(JSON.stringify({ result: text, is_error: failed }));
+  process.exitCode = failed ? 1 : 0;
+};
+const use = z.object({ type: z.literal("tool_use"), name: z.literal("Read"), id: z.string(), input: z.object({ file_path: z.string() }) });
+const text = z.object({ type: z.literal("text"), text: z.string() });
+
+async function run(): Promise<void> {
+  assert.ok(base !== undefined && /^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(base));
+  assert.ok(admission !== undefined && /^[a-f0-9-]{36}$/.test(admission));
+  assert.ok(home && config && home !== config && home !== process.cwd() && config !== process.cwd());
+  assert.deepEqual(await readdir(home), []);
+  assert.deepEqual(await readdir(config), []);
+  assert.deepEqual(await readdir(process.cwd()), ["package.json"]);
+  assert.equal(process.env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1");
+  assert.equal(process.env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "256");
+  assert.ok(paid || model === "cursor:composer-2.5");
+  assert.deepEqual(args, ["--print", "--setting-sources", "", "--settings", '{"disableAllHooks":true}', "--disable-slash-commands",
+    "--strict-mcp-config", "--no-session-persistence", "--tools", read ? "Read" : "", "--allowedTools", read ? "Read(./package.json)" : "",
+    "--permission-mode", "dontAsk", "--model", model, "--effort", "low", "--output-format", "json", "--max-turns", read ? "2" : "1",
+    read ? "Use Read once on package.json in Claude Code's working directory. Use its absolute path. Return only the name field." :
+      "Reply with the single word ready."]);
+  const post = (path: "/v1/messages" | "/v1/messages/count_tokens", body: object) => fetch(`${base}${path}?beta=true`, {
+    method: "POST", redirect: "error", signal: AbortSignal.timeout(95_000),
+    headers: { "content-type": "application/json", authorization: `Bearer ${admission}` }, body: JSON.stringify(body),
+  });
+  const sideModel = "claude-haiku-5-5";
+  const messages = [{ role: "user", content: prompt }];
+  if (!paid && !read) {
+    const count = await post("/v1/messages/count_tokens", { model: sideModel, messages });
+    assert.equal(count.status, 200);
+    await readCapped(count, MAX_REPLY);
+    const side = await post("/v1/messages", { model: sideModel, messages, max_tokens: 256 });
+    assert.equal(side.status, 400);
+    await readCapped(side, MAX_REPLY);
+  }
+  const body = { model, messages, max_tokens: 256, stream: true, ...(read ? { tools: [{ name: "Read", description: "Read one file.",
+    input_schema: { type: "object", properties: { file_path: { type: "string" } }, required: ["file_path"] } }] } : {}) };
+  const first = await post("/v1/messages", body);
+  if (paid) {
+    const failure = CURSOR_ERRORS.not_in_pool;
+    assert.equal(first.status, failure.status);
+    assert.equal(first.headers.get("x-should-retry"), "false");
+    assert.equal(await readCapped(first, MAX_REPLY), toAnthropicErrorBody(failure.type, failure.text));
+    reply(failure.text, true);
+    return;
+  }
+  const decode = async (response: Response) => {
+    assert.ok(response.ok && response.headers.get("content-type")?.startsWith("text/event-stream"));
+    const stream = await readCapped(response, MAX_REPLY);
+    assert.ok(stream.includes("event: message_stop\n"));
+    const folded = aggregateFrames(stream.split("\n\n"), "cursor");
+    assert.ok(folded.ok && folded.value.kind === "message");
+    assert.match(String(folded.value.message["id"]), /^msg_cursor_[a-f0-9]{32}$/);
+    return folded.value.message;
+  };
+  const initial = await decode(first);
+  if (!read) {
+    assert.equal(initial["stop_reason"], "end_turn");
+    reply(z.tuple([text]).parse(initial["content"])[0].text);
+    return;
+  }
+  assert.equal(initial["stop_reason"], "tool_use");
+  const [call] = z.tuple([use]).parse(initial["content"]);
+  assert.ok(call.input.file_path === "./package.json" || call.input.file_path === resolve("package.json"));
+  const result = await readFile("./package.json", "utf8");
+  const resumed = await post("/v1/messages", { ...body, messages: [...messages, { role: "assistant", content: [call] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: result }] }] });
+  const final = await decode(resumed);
+  assert.equal(final["stop_reason"], "end_turn");
+  reply(z.tuple([text]).parse(final["content"])[0].text);
+}
+
+try { await run(); } catch { reply("The fake client did not complete the step.", true); }

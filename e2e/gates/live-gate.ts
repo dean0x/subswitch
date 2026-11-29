@@ -72,6 +72,18 @@ export const prepareClientFolder = async (scratch: string, repoRoot: string): Pr
   }
 };
 
+/** Native Claude Code controls shared by the live checks. */
+export const claudeClientEnv = (maxOutputTokens: number): Readonly<Record<string, string>> => ({
+  CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(maxOutputTokens), CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+});
+
+export const claudePrintArgs = (options: { readonly tools: string; readonly allowedTools: string;
+  readonly model: string }): string[] => [
+  "--print", "--setting-sources", "", "--settings", '{"disableAllHooks":true}', "--disable-slash-commands",
+  "--strict-mcp-config", "--no-session-persistence", "--tools", options.tools, "--allowedTools", options.allowedTools,
+  "--permission-mode", "dontAsk", "--model", options.model, "--effort", "low", "--output-format", "json",
+];
+
 /** A real folder of this user that only this user can write. */
 export const privateFolder = async (path: string): Promise<boolean> => {
   try {

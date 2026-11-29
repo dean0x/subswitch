@@ -44,6 +44,7 @@ interface Options {
   readonly probe?: {
     readonly checkPrompt: (bytes: number) => Result<void, CursorErrorCode>;
     readonly stopOnBuiltinTool: true;
+    readonly checkReply?: (message: Readonly<Record<string, unknown>>, lateTools: number) => Result<void, CursorErrorCode>;
   } | undefined;
 }
 
@@ -255,6 +256,8 @@ const runTurn = async (options: Options, request: PreparedRequest, io: RunIo): P
       sample = { ...sample, ...reported, source: reported === undefined ? "estimate" : "result", outcome: reply.stopReason };
       const folded = aggregateFrames(run.value.frames, "cursor");
       if (!folded.ok || folded.value.kind !== "message") return fail("run_failed");
+      const checked = options.probe?.checkReply?.(folded.value.message, reply.lateSiblingNames.length);
+      if (checked?.ok === false) return fail(checked.error);
       if (signal.aborted || unavailable(io.res)) return fail("timeout");
       if (reply.full) {
         const assistant = AnthropicMessageSchema.safeParse(folded.value.message);

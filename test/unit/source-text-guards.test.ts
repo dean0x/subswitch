@@ -499,7 +499,7 @@ it("uses execFile with no shell for the Together Keychain read", () => {
   }
 });
 
-// G5: the live checks do not set the client base URL or sign-in variables.
+// G5: only the Cursor native child receives the loopback URL and in-memory admission value.
 const REPO_DIR = join(SRC_DIR, "..");
 const LIVE_CHECKS = ["e2e/gates/kimi-live-check.ts", "e2e/gates/cursor-live-check.ts", "e2e/gates/live-gate.ts"];
 const LIVE_CHECK_FILES = ["e2e/gates/kimi-live-*", "e2e/gates/cursor-live-*", "e2e/gates/live-gate.ts"];
@@ -522,13 +522,17 @@ it("the package smoke script isolates both serve calls and checks normal exit", 
 });
 
 describe("source-text guards: live checks", () => {
-  it("G5: the live checks name no Claude Code override variable, and no live check file sets one", () => {
+  it("G5: only the Cursor native child gets a loopback URL and its admission value", () => {
+    const cursor = "e2e/gates/cursor-live-check.ts";
     const files = globSync(LIVE_CHECK_FILES, { cwd: REPO_DIR });
-    for (const file of [...LIVE_CHECKS, "e2e/gates/kimi-live-fake-client.mjs", "e2e/gates/cursor-live-client.ts"]) {
+    for (const file of [...LIVE_CHECKS, "e2e/gates/kimi-live-fake-client.mjs", "e2e/gates/cursor-live-fake-client.ts"]) {
       assert.ok(files.includes(file), `The search must find ${file}`);
     }
-    assert.deepEqual(LIVE_CHECKS.filter((file) => liveCheckHasOverride(readRepo(file))), []);
-    assert.deepEqual(files.filter((file) => CLIENT_VARIABLE_SET.test(readRepo(file))), []);
+    const childEnv = /env: \{ PATH: process\.env\["PATH"\], HOME: clientHome, CLAUDE_CONFIG_DIR: clientConfig,\s+\.\.\.claudeClientEnv\(MAX_OUTPUT_TOKENS\), ANTHROPIC_BASE_URL: `http:\/\/127\.0\.0\.1:\$\{address\.port\}`,\s+ANTHROPIC_AUTH_TOKEN: session\.key \}/;
+    assert.match(readRepo(cursor), childEnv);
+    const checked = (file: string): string => file === cursor ? readRepo(file).replace(childEnv, "") : readRepo(file);
+    assert.deepEqual(LIVE_CHECKS.filter((file) => liveCheckHasOverride(checked(file))), []);
+    assert.deepEqual(files.filter((file) => CLIENT_VARIABLE_SET.test(checked(file))), []);
   });
 
   it("G5 positive control: the pattern finds each way to set a variable, and not a read", () => {

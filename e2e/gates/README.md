@@ -126,9 +126,12 @@ requires a terminal on stdin and stdout, and requires the exact phrase it prints
 waits 75 s. It refuses a `providers.cursor` user config block and forces `allowPaidModels`
 off in the check's own relay.
 
-The check uses a fixed Claude Messages client on loopback. It does not start Claude Code
-or verify native Claude Code behavior. The client uses a private folder with only a copy
-of `package.json`. Its only tool is `Read` of `./package.json`, and it returns only `name`.
+Install Claude Code before the live check. The check starts `claude --print` once per
+step and sends its requests to the loopback relay. The client uses a temporary home and
+Claude config folder. It loads no hooks or MCP servers. Its work folder contains only a
+copy of `package.json`. Only step 2 enables `Read`, with the `Read(./package.json)` allow
+rule. The fixed prompt asks Claude Code to use `Read` once and return only the `name`
+field value. The relay checks the tool call and the exact file result before resumption.
 
 1. Stream one plain turn on `cursor:composer-2.5`.
 2. Use the same model for one tool round trip. Stop the first run for the tool call.
@@ -141,10 +144,14 @@ The check permits at most three inference runs, three `mcp list` starts, and two
 64 KiB prompt cap and a 90 s request limit. A built-in tool event stops the check.
 The check stops at the first failed step and does not retry.
 
+Claude model side requests do not start Cursor or reach Anthropic. The relay returns a
+local token count or refuses a Messages request. The check permits at most eight Claude
+side requests in total and at most 24 admitted loopback requests.
+
 The check writes `report.json` in a new folder under the evidence root. Each row holds
-only the step, outcome, CLI start counts, and usage source label. The check removes its
-scratch folder. `--dry-run` skips consent and cooldown, uses a fake CLI, and does not
-contact Cursor. It does not establish live behavior.
+only the step, outcome, CLI start counts, Claude side request counts, and usage source
+label. The check removes its scratch folder. `--dry-run` skips consent and cooldown.
+It uses a fake Claude Code client and a fake Cursor CLI. It does not establish live behavior.
 
 ## Direct backend checks
 

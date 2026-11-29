@@ -96,10 +96,11 @@ it("charges no CLI starts when the paid step tries to start a command", () => {
 
 it("never retries or continues after a failed step", async () => {
   const steps: Step[] = [];
-  const report = await exercise(async (step) => { steps.push(step); return false; },
+  const report = await exercise(async (step) => { steps.push(step); return { passed: false, claudeRequests: { messages: 0, countTokens: 0 } }; },
     cappedStarts({ start: () => assert.fail("No CLI start expected") }));
   assert.deepEqual(steps, ["plain_stream"]);
   assert.equal(report[0]?.outcome, "check_failed");
+  assert.deepEqual(report[0]?.claudeRequests, { messages: 0, countTokens: 0 });
 });
 
 it("refuses a paid step that changes any CLI count", async () => {
@@ -110,7 +111,7 @@ it("refuses a paid step that changes any CLI count", async () => {
     if (step === "plain_stream") counts = { run: 1, "mcp-list": 1, "mcp-enable": 1 };
     if (step === "tool_round_trip") counts = { run: 3, "mcp-list": 2, "mcp-enable": 2 };
     if (step === "paid_refusal") counts = { ...counts, "mcp-list": 3 };
-    return true;
+    return { passed: true, claudeRequests: { messages: 0, countTokens: 0 } };
   }, { counts: () => counts, capped: () => false });
   assert.deepEqual(steps, ["plain_stream", "tool_round_trip", "paid_refusal"]);
   assert.equal(report[2]?.outcome, "paid_counts_changed");
