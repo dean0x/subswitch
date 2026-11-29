@@ -502,8 +502,8 @@ no usable key is found.
 
 Claude Code is the only supported client for this route. The Codex client integration
 does not route to Kimi. The Kimi route works on macOS and Linux. This section describes
-the configured behavior. The tests use simulated Kimi servers only; a live check against
-Kimi is not done yet.
+the configured behavior. The tests use simulated Kimi servers. One capped live check
+against Kimi ran on 2026-11-29. "Known limits" gives its result.
 
 1. Sign in with `kimi login` in your own Terminal. For the mainland China region, use
    `kimi login --region mainland-cn`. SubSwitch supports the files of Kimi CLI versions
@@ -1319,9 +1319,13 @@ End-to-end verification against the real CLI and real upstreams:
 - The wire recorder is HTTP-only. It inspects explicit SSE responses and successful
   streamed `POST .../responses` requests whose upstream omits `Content-Type`; other
   missing-header responses remain transparent pass-through.
-- The Kimi route is not live-verified. The tests use simulated Kimi servers. A live
-  renewal of the Kimi sign-in is also not verified: under the caps of the live check, the
-  sign-in may not be due, so that result can stay unknown.
+- The Kimi route has one capped live check (2026-11-29, model `kimi-for-coding`). The 6
+  direct probes passed: stream, JSON, tool call, tool result, token count and cancel. One
+  renewal of the Kimi sign-in returned a success status. In the Claude Code run, a Claude
+  Code subagent on Kimi did one tool call and its result with no error reply. The final
+  answer text of that run did not match the expected value. The cause is not known.
+  Claude Code also printed an `unrecognized_model` notice for `kimi-for-coding`. The
+  other Kimi models are not live-verified. The other tests use simulated Kimi servers.
 - SubSwitch supports the sign-in files of Kimi CLI versions 0.38.0 to 2.7.2. It refuses
   other file layouts.
 - One SubSwitch process supports one Kimi account. The error-text scrub keeps only the

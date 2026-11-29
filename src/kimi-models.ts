@@ -6,7 +6,8 @@ export interface KimiModel {
 }
 
 // Source: https://www.kimi.com/code/docs/en/kimi-code/models.html (checked 2026-10-28).
-// The docs list these models for Kimi Code. They are not live-verified on this route.
+// The docs list these models for Kimi Code. Only kimi-for-coding had a live check on this
+// route (2026-11-29). The other models are not live-verified.
 const ADJUSTABLE_EFFORTS = ["low", "high", "max"] as const;
 
 export const KIMI_MODELS: readonly KimiModel[] = [
