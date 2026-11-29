@@ -1,9 +1,10 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { aliasesByProvider, loadConfig, providerConfigFor, type Config } from "../../src/config.js";
+import { aliasesByProvider, loadConfig, providerConfigFor, type Config, type ProviderRuntimeConfig } from "../../src/config.js";
 import { buildRedirectTable, redirectSummary, RedirectSummarySchema, redirectVerdict } from "../../src/model-redirect.js";
 import { buildRoutingTable, MODEL_REGISTRY, resolveModel, type ModelEntry } from "../../src/models.js";
 import { decideRoute } from "../../src/router.js";
+import { TOGETHER_API_KEY_ENV, TOGETHER_KEYCHAIN_SERVICE } from "../../src/together-auth.js";
 
 const source = "claude-opus-5-5";
 const load = (modelRedirects: unknown, extra: Readonly<Record<string, unknown>> = {}) =>
@@ -192,6 +193,22 @@ describe("buildRedirectTable", () => {
       kind: "on", source, provider: "together", id: "org/model:tag", metered: true,
       marker: "claude-opus-5-5->together:org/model:tag",
     });
+  });
+
+  it("requires metered opt-in for a Codex profile with an API key", () => {
+    const profile: ProviderRuntimeConfig = {
+      displayName: "Codex", active: true, kind: "api-key", baseUrl: "https://codex.invalid",
+      defaultHost: "codex.invalid", allowInsecureBaseUrl: false,
+      envName: TOGETHER_API_KEY_ENV, keychainService: TOGETHER_KEYCHAIN_SERVICE,
+    };
+    const buildFor = (metered?: true) => buildRedirectTable(
+      parsedConfig(load({ [source]: { target: "codex:sol", metered } })),
+      id => { assert.equal(id, "codex"); return profile; },
+    );
+    assert.deepEqual(buildFor(), { ok: false, error: [`modelRedirects.${source}: target requires metered:true`] });
+    const allowed = buildFor(true);
+    assert.ok(allowed.ok);
+    assert.equal(allowed.value.match(source)?.metered, true);
   });
 
   it("accepts metered:true for an unmetered target without marking it as metered", () => {
