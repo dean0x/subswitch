@@ -90,12 +90,6 @@ export class RoutingError extends Error {
     super(code);
   }
 }
-/** Local Messages instruction placement refusal; the caller owns any reconstruction. */
-export class MidConversationSystemError extends RoutingError {
-  constructor() {
-    super("unsupported_mid_conversation_system", 400);
-  }
-}
 export const allowanceScope = (profile: Pick<AllowanceScope, "provider" | "product" | "account">): AllowanceScope => ({
   provider: profile.provider,
   product: profile.product,

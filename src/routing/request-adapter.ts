@@ -14,7 +14,6 @@ import {
   type PortableTranscript,
 } from "./portable-history.js";
 import {
-  MidConversationSystemError,
   RoutingError,
   type AccessProfile,
   type Item,
@@ -105,7 +104,7 @@ export function adaptRequest(request: RequestAdaptation): {
   // portability is disabled pending exact provider evidence.
   if (switched && (transcript.hasOpaqueReasoning || transcript.hasThinking))
     throw new RoutingError("continuity_unavailable", 409);
-  // Validate original opaque history before offering caller-owned instruction reconstruction.
+  // Check thinking and continuity before system instruction placement.
   if (protocol === "messages" && ingress === "messages")
     body = normalizeMessagesInstructions(body);
   if (
@@ -198,7 +197,7 @@ export function adaptRequest(request: RequestAdaptation): {
   return { outbound, reverse };
 }
 
-/** Claude's native child harness uses leading system-role messages. Messages APIs use `system`. */
+/** Move leading system entries to `system`. Keep later entries in place unchanged. The target decides whether to accept them. */
 function normalizeMessagesInstructions(body: Item): Item {
   const messages = body["messages"] as Item[];
   const system: Item[] =
@@ -210,12 +209,10 @@ function normalizeMessagesInstructions(body: Item): Item {
   const history: Item[] = [];
   let hasSystemMessages = false;
   for (const message of messages) {
-    if (message["role"] !== "system") {
+    if (message["role"] !== "system" || history.length) {
       history.push(message);
       continue;
     }
-    // Later instruction changes cannot be reordered into the initial preamble.
-    if (history.length) throw new MidConversationSystemError();
     hasSystemMessages = true;
     system.push(
       ...(typeof message["content"] === "string"
