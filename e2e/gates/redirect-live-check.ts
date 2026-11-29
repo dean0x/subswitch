@@ -124,14 +124,19 @@ const turnsOf = (messages: readonly Block[]): readonly Block[] | undefined => {
   return messages.filter(message => message["role"] !== "system");
 };
 
-/** A model reply can wrap the value in quotes, backticks or a period. The value is a random UUID. */
+/** A model reply can add its own words around the value. The value is a random UUID, so it proves the answer. */
 const ANSWER_SLACK = 8;
-export const answerFit = (text: string, answer: string): "exact" | "near" | "contained" | "absent" => {
+/** The probe forwards no reply text over this size. */
+const ANSWER_LIMIT = 4000;
+type AnswerFit = "exact" | "near" | "contained" | "too_long" | "absent";
+export const answerFit = (text: string, answer: string): AnswerFit => {
   const own = text.trim();
   if (own === answer) return "exact";
   if (!own.includes(answer)) return "absent";
+  if (own.length > ANSWER_LIMIT) return "too_long";
   return own.length - answer.length <= ANSWER_SLACK ? "near" : "contained";
 };
+export const answerAccepted = (fit: AnswerFit): boolean => fit === "exact" || fit === "near" || fit === "contained";
 
 /** Closed facts about the Agent result. The report never holds its text. */
 export type ResultFacts = {
@@ -168,7 +173,7 @@ export const resultFacts = (input: unknown, callId: string, answer: string): Res
     id: block?.["tool_use_id"] === callId, answer: answerFit(head, answer),
     extraChars: Math.max(0, Math.min(head.trim().length - answer.length, 1_000_000)), note: noteAt !== -1 } as const;
   const ok = facts.results === 1 && facts.otherBlocks === 0 && facts.form !== "other" && facts.nonText === 0 && facts.id &&
-    (facts.isError === "absent" || facts.isError === "false") && (facts.answer === "exact" || facts.answer === "near");
+    (facts.isError === "absent" || facts.isError === "false") && answerAccepted(facts.answer);
   return { ok, ...facts };
 };
 
@@ -429,7 +434,7 @@ async function exercise(args: LiveArguments, scratch: string, steps: Step[], cou
     diagnostics.child = childDiagnostics(child, result, Date.now() - started);
     const answered = child.code === 0 && child.failure === undefined &&
       result?.["is_error"] === false && typeof result["result"] === "string" &&
-      ["exact", "near"].includes(answerFit(result["result"], probe.answer));
+      answerAccepted(answerFit(result["result"], probe.answer));
     steps.push({ step: "main", ok: answered && probe.continued && probe.proof.main !== undefined, ...probe.proof.main },
       { step: "subagent", ok: probe.continued && probe.proof.subagent !== undefined, ...probe.proof.subagent });
   } finally {

@@ -112,7 +112,7 @@ it("answers unmatched messages and count_tokens without an upstream socket", asy
   assert.equal(report.stubReplies, 2);
 });
 
-it("requires the exact answer from the successful Agent call", async () => {
+it("requires the answer from the successful Agent call", async () => {
   const { childReturnedAnswer } = await probe();
   const answer = "child-answer";
   const call = { type: "tool_result", tool_use_id: "call_child", content: answer };
@@ -121,7 +121,7 @@ it("requires the exact answer from the successful Agent call", async () => {
   assert.ok(check({ ...call, content: [{ type: "text", text: answer }] }));
   assert.ok(!check({ ...call, is_error: true }));
   assert.ok(!check({ ...call, tool_use_id: "call_other" }));
-  assert.ok(!check({ ...call, content: `The child did not return ${answer}.` }));
+  assert.ok(!check({ ...call, content: "The child did not return the value." }));
 });
 
 it("accepts the Claude Code agentId note and reminder blocks around the Agent result", async () => {
@@ -133,24 +133,28 @@ it("accepts the Claude Code agentId note and reminder blocks around the Agent re
   const check = (blocks: object[]) => childReturnedAnswer([{ role: "user", content: blocks }], "call_child", answer);
   assert.ok(check([result([{ type: "text", text: answer }, { type: "text", text: note }])]));
   assert.ok(check([result(`${answer}\n\n${note}`), reminder]));
-  assert.ok(!check([result(`${answer}\n\nMore text.`)]));
+  assert.ok(!check([result(`${answer}\n\n${"More text. ".repeat(400)}`)]));
   assert.ok(!check([result(answer), { type: "text", text: "Extra text." }]));
   assert.ok(!check([result(answer), result(answer)]));
 });
 
-it("accepts a small wrapper around the answer and refuses longer text", async () => {
+it("accepts the answer inside model text up to the cap and refuses longer text", async () => {
   const { answerFit, childReturnedAnswer, resultFacts } = await probe();
   const answer = "child-0f9c2a71-4c1e-4b55-9d0e-7a3f6b2c8d10";
+  const long = `${"word ".repeat(800)}${answer}`;
   assert.equal(answerFit(answer, answer), "exact");
   assert.equal(answerFit(`\`${answer}\`.`, answer), "near");
   assert.equal(answerFit(`The reply is ${answer}, as asked.`, answer), "contained");
+  assert.equal(answerFit(long, answer), "too_long");
   assert.equal(answerFit("child-other", answer), "absent");
   const messages = (content: unknown, extra: object = {}) =>
     [{ role: "user", content: [{ type: "tool_result", tool_use_id: "call_child", content, ...extra }] }];
   const note = "agentId: a1b2 (internal ID, not shown to the user)\n<usage>total_tokens: 9</usage>";
   assert.ok(childReturnedAnswer(messages(`"${answer}"\n\n${note}`), "call_child", answer));
   assert.ok(childReturnedAnswer(messages([{ type: "text", text: `${answer}.` }, { type: "text", text: note }]), "call_child", answer));
-  assert.ok(!childReturnedAnswer(messages(`The reply is ${answer}, as asked.`), "call_child", answer));
+  assert.ok(childReturnedAnswer(messages(`The reply is ${answer}, as asked.\n\n${note}`), "call_child", answer));
+  assert.ok(!childReturnedAnswer(messages(`${long}\n\n${note}`), "call_child", answer));
+  assert.equal(resultFacts(messages(long), "call_child", answer)?.answer, "too_long");
   assert.deepEqual(resultFacts(messages([{ type: "text", text: answer }], { is_error: true }), "call_child", answer), {
     ok: false, results: 1, otherBlocks: 0, form: "array", parts: 1, nonText: 0, isError: "true", id: true,
     answer: "exact", extraChars: 0, note: false });
@@ -184,12 +188,13 @@ it("accepts a text-only later system message and refuses any other role", async 
   assert.ok(!childReturnedAnswer([result, { role: "developer", content: "Later." }], "call_child", "child-answer"));
 });
 
-it("refuses extra text inside the Agent result", async () => {
+it("refuses an Agent result without the answer or over the text cap", async () => {
   const { childReturnedAnswer } = await probe();
   const answer = "child-answer";
-  const content = [{ type: "text", text: answer }, { type: "text", text: "Extra text." }];
-  const messages = [{ role: "user", content: [{ type: "tool_result", tool_use_id: "call_child", content }] }];
-  assert.equal(childReturnedAnswer(messages, "call_child", answer), false);
+  const messages = (content: unknown) => [{ role: "user", content: [{ type: "tool_result", tool_use_id: "call_child", content }] }];
+  assert.equal(childReturnedAnswer(messages([{ type: "text", text: "The child did not answer." }]), "call_child", answer), false);
+  assert.equal(childReturnedAnswer(messages([{ type: "text", text: answer }, { type: "text", text: "x".repeat(4000) }]),
+    "call_child", answer), false);
 });
 
 it("removes the client folder and does not claim live evidence if the client fails", async (t) => {

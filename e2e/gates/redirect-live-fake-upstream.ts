@@ -23,8 +23,8 @@ export const fakeCodex = (fixture: Fixture): typeof fetch => async (_url, init) 
     Array.isArray(item["content"]) && item["content"].some(part => isPlainObject(part) &&
       part["type"] === "input_text" && typeof part["text"] === "string" && part["text"].includes(text)));
   if (hasText("user", fixture.childPrompt) && body["instructions"] === "Dry subagent system message.") {
-    // A real model can wrap the value. The probe accepts a small wrapper.
-    return reply(fixture.target, { text: `\`${fixture.answer}\`` });
+    // A real model can add its own words around the value. The probe accepts them up to a fixed cap.
+    return reply(fixture.target, { text: `Here is the value: \`${fixture.answer}\`. ${"I used no tools. ".repeat(25)}` });
   }
   if (!hasText("user", fixture.mainPrompt) || body["instructions"] !== "Dry main system prompt." ||
     !Array.isArray(body["tools"]) || !body["tools"].some(tool => isPlainObject(tool) && tool["name"] === "Agent")) {
