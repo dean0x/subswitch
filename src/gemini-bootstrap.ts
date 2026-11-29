@@ -28,14 +28,18 @@ export interface GeminiBootstrapDeps {
 }
 
 type Credential = ProviderCredential<"gemini">;
-type ProjectResult = Result<string, PrepareBodyError>;
+type ProjectResult = Result<GeminiProject, PrepareBodyError>;
+export interface GeminiProject {
+  readonly kind: "project";
+  readonly id: string;
+}
 interface Flight {
   readonly kind: "flight";
   readonly controller: AbortController;
   readonly result: Promise<ProjectResult>;
   waiters: number;
 }
-type Entry = Flight | { readonly kind: "project"; readonly id: string };
+type Entry = Flight | GeminiProject;
 
 const failed = (errorCode: GeminiPrepareCode) => err({ kind: "failed" as const, errorCode });
 
@@ -106,7 +110,7 @@ export const createGeminiBootstrap = ({ accountBlock, fetchRaw, clock }: GeminiB
       if (signal.aborted || !isUtf8(decoded)) return failed("bootstrap_response");
       const body: unknown = JSON.parse(decoded.toString("utf8"));
       const project = ProjectSchema.safeParse(body);
-      return project.success ? ok(project.data.cloudaicompanionProject) : failed("bootstrap_project");
+      return project.success ? ok({ kind: "project", id: project.data.cloudaicompanionProject }) : failed("bootstrap_project");
     } catch {
       return failed("bootstrap_response");
     }
@@ -129,11 +133,6 @@ export const createGeminiBootstrap = ({ accountBlock, fetchRaw, clock }: GeminiB
     }
   };
 
-  const remove = (digest: string, entry: Entry): void => {
-    entries.delete(digest);
-    if (entry.kind === "flight") entry.controller.abort();
-  };
-
   const makeRoom = (): boolean => {
     if (entries.size < MAX_LINEAGES) return true;
     for (const [digest, entry] of entries) {
@@ -149,7 +148,7 @@ export const createGeminiBootstrap = ({ accountBlock, fetchRaw, clock }: GeminiB
     const controller = new AbortController();
     const result = Promise.resolve().then(() => run(access, controller)).then((loaded) => {
       if (entries.get(digest) === flight) {
-        if (loaded.ok) entries.set(digest, { kind: "project", id: loaded.value });
+        if (loaded.ok) entries.set(digest, loaded.value);
         else entries.delete(digest);
       }
       return loaded;
@@ -166,7 +165,7 @@ export const createGeminiBootstrap = ({ accountBlock, fetchRaw, clock }: GeminiB
     if (access === undefined) return failed("bootstrap_credential");
     const digest = fingerprint(access);
     const cached = entries.get(digest);
-    if (cached?.kind === "project") return ok(cached.id);
+    if (cached?.kind === "project") return ok(cached);
     if (cached === undefined && !makeRoom()) return failed("bootstrap_busy");
     const flight = cached ?? start(digest, access);
     flight.waiters++;
@@ -177,17 +176,19 @@ export const createGeminiBootstrap = ({ accountBlock, fetchRaw, clock }: GeminiB
       return failed("bootstrap_cancelled");
     } finally {
       flight.waiters--;
-      if (flight.waiters === 0 && entries.get(digest) === flight) remove(digest, flight);
+      if (flight.waiters === 0 && entries.get(digest) === flight) {
+        entries.delete(digest);
+        flight.controller.abort();
+      }
     }
   };
 
-  // The generate path calls this for a 401, 403 or project 4xx for this credential.
-  const invalidate = (credential: Credential): void => {
+  const invalidate = (credential: Credential, project: GeminiProject): void => {
     const access = accessToken(credential);
     if (access === undefined) return;
     const digest = fingerprint(access);
-    const entry = entries.get(digest);
-    if (entry !== undefined) remove(digest, entry);
+    // A later bootstrap can return the same ID. Compare the entry, not the ID.
+    if (entries.get(digest) === project) entries.delete(digest);
   };
 
   return { loadProject, invalidate };

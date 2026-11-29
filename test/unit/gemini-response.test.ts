@@ -123,6 +123,65 @@ it("does not commit signatures from a truncated or refused finish", async () => 
   }
 });
 
+it("accepts 1024 blocks and refuses another tool or text block", async () => {
+  const parts = Array.from({ length: 1024 }, (_, index) => ({ functionCall: call(String(index)) }));
+  const text = { text: "extra" };
+  for (const blocks of [parts, [...parts.slice(1), text], [...parts, { functionCall: call("extra") }], [...parts, text]]) {
+    const { wire, failures } = await translate([sse(candidate(blocks, "STOP"))], { maxEventBytes: 256 * 1024 });
+    assert.equal(wire.match(/event: content_block_start\n/g)?.length, 1024);
+    if (blocks.length === 1024) {
+      assert.deepEqual(failures, []);
+      assert.match(wire, /event: message_stop/);
+    } else {
+      assert.deepEqual(failures, [["upstream_error", undefined]]);
+      assert.doesNotMatch(wire, /event: message_stop/);
+    }
+  }
+});
+
+it("accepts 65536 events and refuses the next event", async () => {
+  const empty = sse(candidate([]));
+  const events = Array.from({ length: 65_535 }, () => empty);
+  const atLimit = await translate([...events, sse(stop)]);
+  assert.deepEqual(atLimit.failures, []);
+  assert.match(atLimit.wire, /event: message_stop/);
+  const aboveLimit = await translate([...events, empty, sse(stop)]);
+  assert.deepEqual(aboveLimit.failures, [["upstream_error", undefined]]);
+  assert.doesNotMatch(aboveLimit.wire, /event: message_stop/);
+});
+
+it("accepts pending signatures at the byte limit and discards them one byte above it", async () => {
+  const signature = "é".repeat(256);
+  const ids = ["a", "b"];
+  const keys = ids.map(id => JSON.stringify(["conversation", id]));
+  const maxEventBytes = keys.reduce((bytes, key) => bytes + Buffer.byteLength(JSON.stringify([key, [signature]])), 0);
+  const signed = (id: string, suffix = "") => sse(candidate([{ functionCall: call(id), thoughtSignature: signature + suffix }]));
+  const first = signed("a");
+  const atLimit = await translate([first, signed("b"), sse(stop)], { maxEventBytes });
+  assert.deepEqual(atLimit.failures, []);
+  assert.match(atLimit.wire, /event: message_stop/);
+  assert.equal(atLimit.signatures.size, 2);
+  for (const key of keys) assert.deepEqual(atLimit.signatures.get(key), [signature]);
+
+  const aboveLimit = await translate([first, signed("b", "!"), sse(stop)], { maxEventBytes });
+  assert.deepEqual(aboveLimit.failures, [["upstream_error", undefined]]);
+  assert.doesNotMatch(aboveLimit.wire, /event: message_stop/);
+  assert.equal(aboveLimit.signatures.size, 0);
+});
+
+const signedPart = { functionCall: call("a"), thoughtSignature: "PRIVATE-TOOL-SIGNATURE" };
+for (const [reason, frames] of [
+  ["a duplicate call ID", [candidate([signedPart]), candidate([{ functionCall: call("a") }], "STOP")]],
+  ["a candidate after STOP", [candidate([signedPart], "STOP"), candidate([{ text: "late" }])]],
+] as const) {
+  it(`refuses ${reason} without a clean stop or a signature commit`, async () => {
+    const { failures, wire, signatures } = await translate(frames.map(sse));
+    assert.deepEqual(failures, [["upstream_error", undefined]]);
+    assert.doesNotMatch(wire, /event: message_stop/);
+    assert.equal(signatures.size, 0);
+  });
+}
+
 it("refuses malformed arguments instead of returning an empty tool input", async () => {
   const { wire, failures } = await translate([sse(candidate([
     { functionCall: { ...call("a"), args: "PRIVATE-BROKEN-ARGS" } },

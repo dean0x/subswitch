@@ -241,6 +241,42 @@ it("probes and re-reads once after a 401, refuses the same token, and accepts a 
   assert.deepEqual(await auth.forceRefresh(undefined, failed), signInAgain);
 });
 
+it("queues the forced probe and read behind a held ordinary read", async () => {
+  const { auth, state, ops } = harness();
+  const began = deferred();
+  const release = deferred();
+  const next = `FAKE-GEMINI-ACCESS-THREE-${randomUUID()}`;
+  state.secret = record({ access_token: rotated });
+  state.wait = release.promise;
+  state.onRead = began.resolve;
+  const ordinary = auth.getCredentials();
+  await began.promise;
+  state.onProbe = () => { state.secret = record({ access_token: next }); };
+  const forced = auth.forceRefresh(undefined, failed);
+  await new Promise<void>(done => setImmediate(done));
+  const beforeRelease = ops();
+  release.resolve();
+  assert.deepEqual(await Promise.all([ordinary, forced]), [credential(rotated), credential(next)]);
+  assert.deepEqual(beforeRelease, ["probe", "read"]);
+  assert.deepEqual(ops(), ["probe", "read", "probe", "read"]);
+});
+
+it("drops only the oldest refused bearer when the seventeenth arrives", async () => {
+  const { auth, state } = harness("darwin", () => true);
+  const bearers = Array.from({ length: 17 }, () => `FAKE-GEMINI-ACCESS-${randomUUID()}`);
+  const use = (token: string) => { state.secret = record({ access_token: token, expiry: "2031-01-02T00:00:00Z" }); };
+  for (const token of bearers) {
+    use(token);
+    assert.deepEqual(await auth.forceRefresh(undefined, { provider: "gemini", authHeaders: { authorization: `Bearer ${token}` } }), signInAgain);
+  }
+  for (const [index, token] of bearers.entries()) {
+    use(token);
+    state.now += 60_000;
+    state.modified = `2031010100${String(index + 1).padStart(2, "0")}00Z`;
+    assert.deepEqual(await auth.getCredentials(), index === 0 ? credential(token) : signInAgain, `refusal at index ${index}`);
+  }
+});
+
 it("uses the same account block in the error mapper and auth, even if auth has a cached token", async () => {
   const { auth, latch, ops, state } = harness();
   assert.deepEqual(await auth.getCredentials(), credential());

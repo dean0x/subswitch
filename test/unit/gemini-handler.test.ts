@@ -29,6 +29,11 @@ const sse = (...frames: readonly object[]) => new Response(frames.map(frame => `
 const candidate = (parts: readonly object[]) => ({ response: { candidates: [{ content: { parts }, finishReason: "STOP" }],
   usageMetadata: { promptTokenCount: 21, candidatesTokenCount: 1, thoughtsTokenCount: 2, totalTokenCount: 24 } } });
 const reply = () => sse(candidate([{ text: "hello" }]));
+const deferred = <T>() => {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+};
 
 class ClientResponse extends EventEmitter {
   status = 0;
@@ -48,13 +53,14 @@ const rig = (generate: typeof fetch, overrides: Partial<GeminiHandlerDeps> = {},
   const logs: unknown[] = [];
   const calls: { url: string; init: RequestInit | undefined }[] = [];
   const reads: string[] = [];
+  const signIn = { access };
   const logger: GeminiHandlerDeps["logger"] = { log: (_level, event, fields) => logs.push({ event, fields }) };
   const auth = createGeminiAuth({ now: () => Date.parse("2026-01-01"), accountBlock, logger, register: () => true,
     reader: {
       probe: async () => { reads.push("probe"); return ok({ modifiedAtMs: 1 }); },
       readSecret: async () => {
         reads.push("read");
-        const record = { token: { access_token: access, refresh_token: refresh, expiry: "2027-01-01T00:00:00Z" } };
+        const record = { token: { access_token: signIn.access, refresh_token: refresh, expiry: "2027-01-01T00:00:00Z" } };
         return ok(`go-keyring-base64:${Buffer.from(JSON.stringify(record)).toString("base64")}`);
       },
     },
@@ -72,7 +78,7 @@ const rig = (generate: typeof fetch, overrides: Partial<GeminiHandlerDeps> = {},
     await handler.handleMessages(client, res as unknown as ServerResponse, Buffer.from(JSON.stringify(body)), body, request.model);
     return res;
   };
-  return { handler, send, calls, reads, accountBlock, logs };
+  return { handler, send, calls, reads, accountBlock, logs, signIn };
 };
 
 it("posts the prepared frame with only the Gemini headers and aggregates the reply", async () => {
@@ -185,12 +191,129 @@ it("replays a signed tool call for the same conversation without another bootstr
   ]);
 });
 
-it("clears the project after a generate 4xx and checks the project again on the next request", async () => {
+it("reuses the project after a generate 400", async () => {
   let attempts = 0;
   const { send, calls } = rig(async () => ++attempts === 1 ? new Response(null, { status: 400 }) : reply());
   assert.equal((await send()).status, 502);
   assert.equal((await send()).status, 200);
+  assert.deepEqual(calls.map(call => call.url), [bootstrapUrl, generateUrl, generateUrl]);
+});
+
+it("shares one bootstrap across overlapping rate limits and the next request", async () => {
+  const bothGenerating = deferred<void>();
+  const release = deferred<void>();
+  let attempts = 0;
+  const { send, calls } = rig(async () => {
+    const attempt = ++attempts;
+    if (attempt > 2) return reply();
+    if (attempt === 2) bothGenerating.resolve();
+    await release.promise;
+    return new Response(null, { status: 429 });
+  });
+  const first = send();
+  const second = send();
+  await bothGenerating.promise;
+  release.resolve();
+  assert.deepEqual((await Promise.all([first, second])).map(res => res.status), [429, 429]);
+  assert.equal((await send()).status, 200);
+  assert.deepEqual(calls.map(call => call.url), [bootstrapUrl, generateUrl, generateUrl, generateUrl]);
+});
+
+for (const { lateStatus, duringBootstrap } of [
+  { lateStatus: 429, duringBootstrap: true },
+  { lateStatus: 404, duringBootstrap: true },
+  { lateStatus: 404, duringBootstrap: false },
+]) {
+  it(`keeps the replacement ${duringBootstrap ? "flight" : "project"} after a late ${lateStatus}`, async () => {
+    const oldGenerating = deferred<void>();
+    const lateReply = deferred<Response>();
+    const replacementStarted = deferred<void>();
+    const replacementReply = deferred<Response>();
+    const projectResponse = () => Response.json({ cloudaicompanionProject: project });
+    let bootstraps = 0;
+    let attempts = 0;
+    const { send } = rig(async () => {
+      const attempt = ++attempts;
+      if (attempt === 1) { oldGenerating.resolve(); return lateReply.promise; }
+      if (attempt === 2) return new Response(null, { status: 404 });
+      return reply();
+    }, { fetchRaw: async () => {
+      if (++bootstraps !== 2) return projectResponse();
+      replacementStarted.resolve();
+      return replacementReply.promise;
+    } });
+
+    const oldRequest = send();
+    await oldGenerating.promise;
+    assert.equal((await send()).status, 502);
+    const replacement = send();
+    await replacementStarted.promise;
+    if (!duringBootstrap) {
+      replacementReply.resolve(projectResponse());
+      await replacement;
+    }
+    lateReply.resolve(new Response(null, { status: lateStatus }));
+    assert.equal((await oldRequest).status, lateStatus === 429 ? 429 : 502);
+    if (duringBootstrap) replacementReply.resolve(projectResponse());
+    assert.equal((await replacement).status, 200);
+    assert.equal((await send()).status, 200);
+    assert.equal(bootstraps, 2);
+  });
+}
+
+it("does not resend generate after a 401 if the reread has the same bearer", async () => {
+  const { send, calls, reads, logs } = rig(async () => new Response(null, { status: 401 }));
+  const res = await send();
+  assert.equal(res.status, 401);
+  assert.match(res.body, /The Gemini sign-in is not usable/);
+  assert.deepEqual(reads, ["probe", "read", "probe", "read"]);
+  assert.deepEqual(calls.map(call => call.url), [bootstrapUrl, generateUrl]);
+  assert.deepEqual(logs[0], { event: "gemini_upstream_401_refreshing", fields: { errorCode: "sign_in_again" } });
+});
+
+it("prepares and retries once with the rotated bearer after a generate 401", async () => {
+  const rotated = `fixture-${randomUUID()}`;
+  let attempts = 0;
+  const { send, calls, reads, signIn } = rig(async () => {
+    if (++attempts !== 1) return reply();
+    signIn.access = rotated;
+    return new Response(null, { status: 401 });
+  });
+  assert.equal((await send()).status, 200);
+  assert.deepEqual(reads, ["probe", "read", "probe", "read"]);
+  assert.deepEqual(calls.map(({ url, init }) => [url, new Headers(init?.headers).get("authorization")]), [
+    [bootstrapUrl, `Bearer ${access}`], [generateUrl, `Bearer ${access}`],
+    [bootstrapUrl, `Bearer ${rotated}`], [generateUrl, `Bearer ${rotated}`],
+  ]);
+  assert.equal(JSON.parse(String(calls[3]?.init?.body)).project, project);
+});
+
+it("clears the project used by a generate 401 even if the next request has the same bearer", async () => {
+  const getCredentials = async () => ok({ provider: "gemini" as const, authHeaders: { authorization: `Bearer ${access}` } });
+  let attempts = 0;
+  const { send, calls } = rig(async () => ++attempts === 1 ? new Response(null, { status: 401 }) : reply(), {
+    auth: { refreshable: false, getCredentials, forceRefresh: getCredentials },
+  });
+  assert.equal((await send()).status, 401);
+  assert.equal((await send()).status, 200);
   assert.deepEqual(calls.map(call => call.url), [bootstrapUrl, generateUrl, bootstrapUrl, generateUrl]);
+});
+
+it("does not send generate if the account blocks after prepare", async () => {
+  const getCredentials = async () => ok({ provider: "gemini" as const, authHeaders: {
+    get authorization() {
+      // The runner builds headers after prepare completes.
+      if (calls.some(call => call.url === bootstrapUrl)) accountBlock.block();
+      return `Bearer ${access}`;
+    },
+  } });
+  const { send, calls, accountBlock } = rig(async () => reply(), {
+    auth: { refreshable: false, getCredentials, forceRefresh: getCredentials },
+  });
+  const res = await send();
+  assert.equal(res.status, 403);
+  assert.match(res.body, /Gemini account access is blocked/);
+  assert.deepEqual(calls.map(call => call.url), [bootstrapUrl]);
 });
 
 it("keeps a rejected credential load at 500 without its cause text", async () => {

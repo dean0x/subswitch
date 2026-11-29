@@ -3,7 +3,7 @@ import { estimateTokens } from "./codex-request.js";
 import { aggregateFrames } from "./codex-response.js";
 import type { GeminiProviderConfig } from "./config.js";
 import { deriveConversationKey } from "./conversation-key.js";
-import { createGeminiBootstrap, type GeminiBootstrapDeps } from "./gemini-bootstrap.js";
+import { createGeminiBootstrap, type GeminiBootstrapDeps, type GeminiProject } from "./gemini-bootstrap.js";
 import { GEMINI_USER_AGENT } from "./gemini-constants.js";
 import { GEMINI_ERRORS, geminiPrepareErrorCodes, readGeminiHttpReason, renderGeminiRunnerError, renderGeminiUpstreamError, toGeminiProxyError, type GeminiErrorCode } from "./gemini-errors.js";
 import { buildGeminiRequest, parseGeminiInput } from "./gemini-request.js";
@@ -87,11 +87,12 @@ export const createGeminiHandler = (deps: GeminiHandlerDeps): ProviderHandler =>
       if (accountBlock.isBlocked()) { refuse("account_blocked"); return; }
 
       const messageSeed = randomUUID();
-      let attemptCredential: Credential | undefined;
+      let attempt: { readonly credential: Credential; readonly project: GeminiProject } | undefined;
       let streamError: GeminiErrorCode | undefined;
       const observeStatus = (status: number): void => {
-        // The capture has no project-specific error. Clear this lineage on any 4xx.
-        if (status >= 400 && status < 500 && attemptCredential !== undefined) bootstrap.invalidate(attemptCredential);
+        if ((status === 401 || status === 403 || status === 404) && attempt !== undefined) {
+          bootstrap.invalidate(attempt.credential, attempt.project);
+        }
         if (status === 403) accountBlock.block();
       };
 
@@ -104,8 +105,8 @@ export const createGeminiHandler = (deps: GeminiHandlerDeps): ProviderHandler =>
         async prepareBody(credential, signal) {
           const project = await bootstrap.loadProject(credential, signal);
           if (!project.ok) return project;
-          attemptCredential = credential;
-          return ok({ project: project.value, ...translated.value });
+          attempt = { credential, project: project.value };
+          return ok({ project: project.value.id, ...translated.value });
         },
         async fetchImpl(input, init) {
           // Another request can block this account after bootstrap and before generate.
