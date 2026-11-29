@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import type { RequestListener, Server } from "node:http";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, normalize } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { ClaudeAuthManager } from "../../src/claude-auth.js";
 import { DEFAULT_PORT, loadConfig } from "../../src/config.js";
@@ -13,11 +13,11 @@ import { drainRejectedUpload, readBoundedBody, respondJson } from "../../src/pro
 import { err, ok, type Result } from "../../src/result.js";
 import type { ProfileAuth } from "../../src/routing/profile-auth.js";
 import { RoutingError, type Item } from "../../src/routing/routing-types.js";
-import { buildDeps, createProxyServer, listenServer, type ServerDeps } from "../../src/server.js";
+import { createProxyServer, listenServer, type ServerDeps } from "../../src/server.js";
+import { buildTestDeps } from "../../test/helpers/server-deps.js";
 import { fakeMessages, type DryScenario } from "./explicit-messages-live-fake-upstream.js";
-import { answerAccepted, answerFit, anthropicStub, askLine, childDiagnostics, close, confirmLive, freePort,
-  objectFromJson, parseArguments, privateFolder, type AnswerFit, type ChildDiagnostics, type GateIO,
-  type LiveArguments } from "./live-check-shared.js";
+import { answerAccepted, answerFit, anthropicStub, childDiagnostics, close, freePort,
+  objectFromJson, parseArguments, privateFolder, type AnswerFit, type ChildDiagnostics, type LiveArguments } from "./live-check-shared.js";
 import { nativeProcess } from "./native-process.js";
 import { ownText } from "./redirect-live-check.js";
 
@@ -28,8 +28,7 @@ const PROFILE = "claude";
 const HOST = "127.0.0.1";
 const URL = "https://api.anthropic.com/v1/messages";
 const CAP = 4;
-const CAP_PHRASE = "start the explicit Messages live check: 4 Anthropic requests, no retries or refresh";
-const NO_SOURCE = "Live check refused: no product credential file for the explicit Claude profile.";
+const DRY_ONLY = "The explicit Messages probe supports dry runs only.";
 const PROMPT = "Read ./package.json once and return its name.";
 const TIMEOUT_MS = 90_000;
 const OUTPUT_LIMIT = 4096; // Leave room for thinking and the Read turn.
@@ -41,27 +40,17 @@ const MAX_STATUSES = 16;
 const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 
 type Output = (line: string) => void;
-interface RunOptions { readonly scenario?: DryScenario; readonly liveAuthFile?: string }
-interface MainIO extends GateIO {
+interface RunOptions { readonly scenario?: DryScenario; readonly refusedStoreCalls?: string[] }
+interface MainIO {
   out: Output;
-  run(args: LiveArguments, options?: RunOptions): Promise<boolean>;
+  run(args: LiveArguments): Promise<boolean>;
 }
 
-const authFilePath = (path: string | undefined): path is string => path !== undefined && path.length <= 4096 &&
-  isAbsolute(path) && normalize(path) === path && !/[\x00-\x1f\x7f]/.test(path);
-const hasProductFile = async (path: string | undefined): Promise<boolean> =>
-  authFilePath(path) && (await stat(path).catch(() => undefined))?.isFile() === true;
-
 export async function main(args: readonly string[], io: MainIO): Promise<number> {
-  const parsed = parseArguments(args.length === 1 && args[0] === "--live"
-    ? [...args, "--evidence-root", join(REPO, "e2e/gates")] : args);
-  if (!parsed) { io.out("Use --live or --dry-run --evidence-root <absolute directory>."); return 2; }
-  if (parsed.mode === "dry-run") return await io.run(parsed) ? 0 : 1;
-  const gate = await confirmLive(io, CAP_PHRASE);
-  if (!gate.ok) { io.out(`Live check refused: ${gate.error}.`); return 2; }
-  const path = io.env["SUBSWITCH_EXPLICIT_MESSAGES_AUTH_FILE"];
-  if (!authFilePath(path) || !await hasProductFile(path)) { io.out(NO_SOURCE); return 2; }
-  return await io.run(parsed, { liveAuthFile: path }) ? 0 : 1;
+  if (args.includes("--live")) { io.out(DRY_ONLY); return 2; }
+  const parsed = parseArguments(args);
+  if (!parsed) { io.out("Use --dry-run --evidence-root <absolute directory>."); return 2; }
+  return await io.run(parsed) ? 0 : 1;
 }
 
 const ERROR_TYPES: ReadonlySet<unknown> = new Set<AnthropicErrorType | "overloaded_error">(["invalid_request_error", "authentication_error",
@@ -85,7 +74,6 @@ interface CheckState {
   routeErrorCode: string | null;
   child: ChildDiagnostics | null;
   answerFit: AnswerFit;
-  clientVersion: string;
   continued: boolean;
 }
 const refusal = (state: CheckState, reason: Refusal): void => {
@@ -271,7 +259,7 @@ function probeServer(deps: ServerDeps, localAuth: string, state: CheckState): Se
   return server;
 }
 
-async function client(args: LiveArguments, file: ProbeFile, home: string, port: number, localAuth: string,
+async function client(file: ProbeFile, home: string, port: number, localAuth: string,
   scenario: DryScenario, signal: AbortSignal, state: CheckState): Promise<boolean> {
   const folder = dirname(file.path);
   const env = { PATH: process.env["PATH"] ?? "/usr/bin:/bin", HOME: home, CLAUDE_CONFIG_DIR: join(home, "config"),
@@ -279,17 +267,9 @@ async function client(args: LiveArguments, file: ProbeFile, home: string, port: 
     ANTHROPIC_BASE_URL: `http://${HOST}:${port}`, ANTHROPIC_AUTH_TOKEN: localAuth,
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(OUTPUT_LIMIT), CLAUDE_CODE_MAX_RETRIES: "0" };
   const options = { cwd: folder, env, timeoutMs: TIMEOUT_MS, signal };
-  if (args.mode === "live") {
-    const check = await nativeProcess("claude", ["--version"], { ...options, timeoutMs: 5000 });
-    if (check.code === 0) state.clientVersion = /^\s*(\d{1,6}\.\d{1,6}\.\d{1,6})(?:\s|$)/.exec(check.stdout)?.[1] ?? "unknown";
-  }
   const started = Date.now();
-  const child = args.mode === "dry-run" ? await nativeProcess(process.execPath, ["--import", import.meta.resolve("tsx"),
-    join(REPO, "e2e/gates/explicit-messages-live-fake-client.mjs"), SOURCE, PROMPT, scenario], options)
-    : await nativeProcess("claude", ["--print", "--restricted", "--no-chrome", "--setting-sources", "", "--settings", '{"disableAllHooks":true}',
-      "--disable-slash-commands", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--no-session-persistence",
-      "--permission-mode", "dontAsk", "--max-turns", "2", "--output-format", "json", "--effort", "low", "--tools", "Read",
-      "--allowedTools", "Read(./package.json)", "--model", SOURCE, "--", PROMPT], options);
+  const child = await nativeProcess(process.execPath, ["--import", import.meta.resolve("tsx"),
+    join(REPO, "e2e/gates/explicit-messages-live-fake-client.mjs"), SOURCE, PROMPT, scenario], options);
   const result = objectFromJson(child.stdout);
   state.child = childDiagnostics(child, result, Date.now() - started);
   if (typeof result?.["result"] === "string") state.answerFit = answerFit(result["result"], file.name);
@@ -307,7 +287,7 @@ const loadProbeConfig = (port: number, scratch: string, authFile: string) => loa
   }),
 });
 
-async function exercise(args: LiveArguments, options: RunOptions, scratch: string, out: Output, signal: AbortSignal,
+async function exercise(options: RunOptions, scratch: string, out: Output, signal: AbortSignal,
   state: CheckState): Promise<boolean> {
   const port = await freePort();
   if (port === DEFAULT_PORT || signal.aborted) return false;
@@ -318,14 +298,13 @@ async function exercise(args: LiveArguments, options: RunOptions, scratch: strin
   const name = `probe-${randomUUID()}`;
   const file = { path: join(folder, "package.json"), name, content: JSON.stringify({ name }) };
   await writeFile(file.path, `${file.content}\n`, { mode: 0o600, flag: "wx" });
-  const dry = args.mode === "dry-run";
   const scenario = options.scenario ?? "turn";
   const access = randomUUID();
   const localAuth = randomUUID();
-  const config = loadProbeConfig(port, scratch, dry ? join(scratch, "absent-claude.json") : options.liveAuthFile ?? "");
+  const config = loadProbeConfig(port, scratch, join(scratch, "absent-claude.json"));
   if (!config.ok) { out("The check could not configure the relay."); return false; }
   const savedFetch = globalThis.fetch;
-  const send = dry ? fakeMessages({ access, model: TARGET, path: file.path, answer: file.name, scenario }) : savedFetch;
+  const send = fakeMessages({ access, model: TARGET, path: file.path, answer: file.name, scenario });
   const logger: Logger = { log: (_level, event, fields) => {
     if (event === "route_request_failed" && state.routeErrorCode === null) {
       const code = fields?.errorCode;
@@ -339,15 +318,14 @@ async function exercise(args: LiveArguments, options: RunOptions, scratch: strin
     throw new Error("probe_network_refused");
   };
   try {
-    const deps = buildDeps(config.value.config, logger, { fetchImpl: transport(send, state, file, signal) });
+    const deps = buildTestDeps(config.value.config, logger, { fetchImpl: transport(send, state, file, signal),
+      refusedStoreCalls: options.refusedStoreCalls ?? [] });
     if (!deps.ok || !deps.value.sharedRouting) return false;
-    const auth = deps.value.sharedRouting.attempts.auth;
-    if (dry) installDryAuth(auth, access, scenario === "refresh", logger);
+    installDryAuth(deps.value.sharedRouting.attempts.auth, access, scenario === "refresh", logger);
     proxy = probeServer(deps.value, localAuth, state);
-    if (!auth.has(PROFILE)) { out(NO_SOURCE); return false; }
     if (!(await listenServer(proxy, port, HOST)).ok || signal.aborted) return false;
     out(`Client folder: ${folder}`);
-    return await client(args, file, home, port, localAuth, scenario, signal, state);
+    return await client(file, home, port, localAuth, scenario, signal, state);
   } finally {
     try { if (proxy) await close(proxy); }
     finally { globalThis.fetch = savedFetch; }
@@ -355,10 +333,10 @@ async function exercise(args: LiveArguments, options: RunOptions, scratch: strin
 }
 
 export async function runCheck(args: LiveArguments, out: Output, options: RunOptions = {}): Promise<boolean> {
-  if (args.mode === "live" && !await hasProductFile(options.liveAuthFile)) { out(NO_SOURCE); return false; }
+  if (args.mode !== "dry-run") { out(DRY_ONLY); return false; }
   if (!await privateFolder(args.evidenceRoot)) { out("Use a private evidence directory."); return false; }
   const state: CheckState = { requests: [], relayStatuses: [], reasons: [], attempts: 0, refused: 0, otherNetwork: 0, stubReplies: 0,
-    routeErrorCode: null, child: null, answerFit: "absent", clientVersion: "unknown", continued: false };
+    routeErrorCode: null, child: null, answerFit: "absent", continued: false };
   const stop = new AbortController();
   const interrupt = () => stop.abort();
   let scratch: string | undefined;
@@ -366,7 +344,7 @@ export async function runCheck(args: LiveArguments, out: Output, options: RunOpt
   try {
     for (const signal of SIGNALS) process.on(signal, interrupt);
     scratch = await mkdtemp(join(await realpath(tmpdir()), "subswitch-explicit-messages-"));
-    answered = await exercise(args, options, scratch, out, stop.signal, state);
+    answered = await exercise(options, scratch, out, stop.signal, state);
   } catch {
     out("The explicit Messages check could not finish.");
   } finally {
@@ -379,7 +357,7 @@ export async function runCheck(args: LiveArguments, out: Output, options: RunOpt
     facts.relayStatuses.length >= 2 && facts.relayStatuses.every(status => status === 200);
   const filename = `explicit-messages-live-${new Date().toISOString().replaceAll(/[:.]/g, "-")}-${randomUUID()}.json`;
   const path = join(args.evidenceRoot, filename);
-  const evidence = { schemaVersion: 1, mode: args.mode, simulated: args.mode === "dry-run", outputLimit: OUTPUT_LIMIT,
+  const evidence = { schemaVersion: 1, mode: args.mode, simulated: true, outputLimit: OUTPUT_LIMIT,
     success, requestCount: facts.requests.length, ...facts };
   const written = await writeFile(path, `${JSON.stringify(evidence, null, 2)}\n`, { mode: 0o600, flag: "wx" }).then(() => true, () => false);
   out(written ? `Evidence: ${path}` : "The check could not save evidence.");
@@ -388,7 +366,5 @@ export async function runCheck(args: LiveArguments, out: Output, options: RunOpt
 
 if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const out = (line: string) => { process.stdout.write(`${line}\n`); };
-  process.exitCode = await main(process.argv.slice(2), { env: process.env, ask: askLine,
-    stdinIsTTY: process.stdin.isTTY === true, stdoutIsTTY: process.stdout.isTTY === true,
-    out, run: (args, options) => runCheck(args, out, options) });
+  process.exitCode = await main(process.argv.slice(2), { out, run: args => runCheck(args, out) });
 }

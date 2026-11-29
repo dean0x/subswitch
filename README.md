@@ -787,6 +787,7 @@ For Claude Code ingress on an explicit Messages route, SubSwitch appends each le
 system entry to the top-level `system` field. A leading entry comes before the first
 user or assistant message. A later `role: "system"` entry keeps its position, role and
 content in `messages[]`. This form is not live-verified.
+The explicit Messages probe supports only [simulated dry runs](e2e/README.md).
 
 A custom endpoint can ignore the entry without an error. If it returns 400
 `invalid_request_error`, SubSwitch returns 400 `invalid_request_error` with
