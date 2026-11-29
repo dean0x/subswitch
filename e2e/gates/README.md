@@ -112,6 +112,43 @@ temporary home, a free port, a fabricated Kimi sign-in, and fake Kimi and Claude
 `run-action` starts a fake client in the same type of client folder. The dry run makes no
 request off the loopback host.
 
+## Gemini live check
+
+Run the dry check from the repository root. Use an existing private folder with an absolute path.
+
+```sh
+npm run probe:gemini -- --dry-run --evidence-root /absolute/private/folder
+```
+
+The dry check uses a temporary home, a free loopback port, and a fake sign-in and upstream.
+It tests a stream, a JSON reply, a stream cancel, and a tool round trip for each selected model.
+It skips the prompt and cooldown. It makes no provider calls.
+
+The current Gemini route does not send a fixed cap for thinking tokens. The live check stops before generation with `thinking_cap_unavailable`.
+Do not use this check as live evidence until the route has a verified cap.
+
+For a qualified route, stop `subswitch serve` first. Run this command in your terminal:
+
+```sh
+npm run probe:gemini -- --live --evidence-root /absolute/private/folder
+```
+
+The check refuses under CI and requires a terminal on stdin and stdout. Type the cap phrase when the check asks for it.
+The check uses the port from `SUBSWITCH_CONFIG` if set. It refuses a `providers.gemini` block in the default user config.
+It does not change that config. By default it selects the four Hydrogen IDs.
+Use `--models <id,id,...>` in either mode to select one to nine distinct IDs from the Gemini model list.
+
+The probe layer uses the first model. It permits one bootstrap and at most three generate requests with 64 output tokens in total.
+It permits no tools. It has a 30 s and 1 MiB cap. After a 75 s pause, run the printed `live:` command in a second terminal.
+The check waits up to 15 min. It permits at most three generate requests, 2048 output tokens, and 1024 thinking tokens per model.
+It caps Google requests at 40, Claude requests at 32, loopback calls at 128, and each request at 60 s. It permits one cancel probe.
+It stops on quota or unusable sign-in and does not renew the sign-in.
+
+A model passes only if the proxy sees a dispatch, a tool result, and no error replies for that model.
+The check does not use the parent Claude reply as evidence. It removes the action control file and client folder.
+It writes `report.json` in the evidence folder. The report has only model IDs, fixed codes, status classes, counts, and booleans.
+The last line gives the result and evidence folder. Exit 0 means pass, 1 means fail, and 2 means the gate refused the run.
+
 ## Direct backend checks
 
 ```sh

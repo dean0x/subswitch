@@ -606,6 +606,7 @@ that `SUBSWITCH_CONFIG` names. A project `subswitch.config.json` that sets
 The opt-in Gemini route is for Claude Code on macOS only. It does not work with the Codex client.
 The agy 1.5.20 capture showed the bootstrap request, the project field, the User-Agent, and the generate request and stream fields.
 The capture showed live generation in agy for `gemini-4-hydrogen-high` only. No live test has verified generation through Subswitch.
+See the [Gemini check guide](e2e/gates/README.md#gemini-live-check) for the dry run and the current live limit.
 The codec refuses images, unsupported system content and tool results marked as errors.
 
 The [Antigravity models docs](https://antigravity.google/docs/models/) list model access by plan.
