@@ -101,12 +101,16 @@ const objectFromJson = (value: unknown): Record<string, unknown> | undefined => 
 };
 
 type Block = Record<string, unknown>;
-const REMINDER = /<system-reminder>[\s\S]*?<\/system-reminder>/g;
+const REMINDER_OPEN = "<system-reminder>";
+const REMINDER_CLOSE = "</system-reminder>";
 const AGENT_NOTE = /^agentId: /m;
 const ASSISTANT_BLOCKS: ReadonlySet<unknown> = new Set(["text", "thinking", "redacted_thinking", "tool_use"]);
+/** The probe forwards no request text over these sizes. */
+const USER_TEXT_LIMIT = 64 * 1024;
+const SYSTEM_TEXT_LIMIT = 32 * 1024;
+const RESULT_TEXT_LIMIT = 4000;
+const SUBTYPES: ReadonlySet<unknown> = new Set(["success", "error_max_turns", "error_during_execution"]);
 
-/** Claude Code adds its own reminder blocks to user turns. Only the text outside them comes from the probe. */
-const ownText = (text: string): string => text.replace(REMINDER, "").trim();
 const blocksOf = (content: unknown): readonly Block[] | undefined => {
   if (typeof content === "string") return [{ type: "text", text: content }];
   return Array.isArray(content) && content.every(isPlainObject) ? content : undefined;
@@ -114,38 +118,80 @@ const blocksOf = (content: unknown): readonly Block[] | undefined => {
 const textOf = (block: Block): string | undefined =>
   block["type"] === "text" && typeof block["text"] === "string" ? block["text"] : undefined;
 
-/** Claude Code can add its own later instructions as text-only system messages. They are not probe turns. */
+/**
+ * Claude Code adds its own reminder blocks to user turns. Only the text outside them comes from the probe.
+ * One linear pass. An open tag with no close tag makes the text unknown.
+ */
+export const ownText = (text: string): string | undefined => {
+  let own = "";
+  let at = 0;
+  // Each pass moves `at` past one close tag, so the text length bounds the passes.
+  for (let pass = 0; pass <= text.length; pass += 1) {
+    const open = text.indexOf(REMINDER_OPEN, at);
+    if (open === -1) return (own + text.slice(at)).trim();
+    const close = text.indexOf(REMINDER_CLOSE, open + REMINDER_OPEN.length);
+    if (close === -1) return undefined;
+    own += text.slice(at, open);
+    at = close + REMINDER_CLOSE.length;
+  }
+  return undefined;
+};
+
+/** The size of all user text in a request: text blocks and the text of tool results. */
+const userTextSize = (messages: readonly Block[]): number => {
+  let size = 0;
+  for (const message of messages) {
+    if (message["role"] !== "user") continue;
+    for (const block of blocksOf(message["content"]) ?? []) {
+      size += textOf(block)?.length ?? 0;
+      if (block["type"] === "tool_result") {
+        for (const part of blocksOf(block["content"]) ?? []) size += textOf(part)?.length ?? 0;
+      }
+    }
+  }
+  return size;
+};
+
+/** Claude Code adds one text-only system message after the prompt. It is not a probe turn. */
 const turnsOf = (messages: readonly Block[]): readonly Block[] | undefined => {
-  const systemText = (message: Block): boolean => message["role"] === "system" &&
-    blocksOf(message["content"])?.every(block => textOf(block) !== undefined) === true;
-  if (messages.some(message => message["role"] !== "user" && message["role"] !== "assistant" && !systemText(message))) {
+  if (messages.some(message => message["role"] !== "user" && message["role"] !== "assistant" && message["role"] !== "system")) {
     return undefined;
+  }
+  const systems = messages.flatMap((message, index) => message["role"] === "system" ? [index] : []);
+  if (systems.length > 1) return undefined;
+  const [at] = systems;
+  if (at !== undefined) {
+    const firstUser = messages.findIndex(message => message["role"] === "user");
+    const texts = blocksOf(messages[at]?.["content"])?.map(textOf);
+    const size = texts?.reduce((total, text) => total + (text?.length ?? 0), 0) ?? 0;
+    if (firstUser === -1 || at < firstUser || texts === undefined || texts.some(text => text === undefined) ||
+      size > SYSTEM_TEXT_LIMIT) return undefined;
   }
   return messages.filter(message => message["role"] !== "system");
 };
 
-/** A model reply can add its own words around the value. The value is a random UUID, so it proves the answer. */
-const ANSWER_SLACK = 8;
-/** The probe forwards no reply text over this size. */
-const ANSWER_LIMIT = 4000;
-type AnswerFit = "exact" | "near" | "contained" | "too_long" | "absent";
+/**
+ * A model reply can add its own words around the value. The value is random,
+ * so text that holds it shows that the reply carries the value.
+ */
+type AnswerFit = "exact" | "contained" | "too_long" | "absent";
 export const answerFit = (text: string, answer: string): AnswerFit => {
   const own = text.trim();
+  if (own.length > RESULT_TEXT_LIMIT) return "too_long";
   if (own === answer) return "exact";
-  if (!own.includes(answer)) return "absent";
-  if (own.length > ANSWER_LIMIT) return "too_long";
-  return own.length - answer.length <= ANSWER_SLACK ? "near" : "contained";
+  return own.includes(answer) ? "contained" : "absent";
 };
-export const answerAccepted = (fit: AnswerFit): boolean => fit === "exact" || fit === "near" || fit === "contained";
+export const answerAccepted = (fit: AnswerFit): boolean => fit === "exact" || fit === "contained";
 
-/** Closed facts about the Agent result. The report never holds its text. */
+/** Closed facts about a refused Agent result. The report never holds its text. */
 export type ResultFacts = {
-  readonly ok: boolean; readonly results: number; readonly otherBlocks: number; readonly form: "string" | "array" | "other";
+  readonly results: number; readonly otherBlocks: number; readonly form: "string" | "array" | "other";
   readonly parts: number; readonly nonText: number; readonly isError: "absent" | "false" | "true" | "other"; readonly id: boolean;
-  readonly answer: ReturnType<typeof answerFit>; readonly extraChars: number; readonly note: boolean;
+  readonly answer: AnswerFit; readonly chars: number; readonly note: boolean;
 };
 
-export const resultFacts = (input: unknown, callId: string, answer: string): ResultFacts | null => {
+export const checkResult = (input: unknown, callId: string, answer: string):
+  { readonly ok: boolean; readonly facts: ResultFacts } | null => {
   const messages = Array.isArray(input) && input.every(isPlainObject) ? turnsOf(input) : undefined;
   if (messages === undefined) return null;
   let start = 0;
@@ -160,9 +206,11 @@ export const resultFacts = (input: unknown, callId: string, answer: string): Res
   const otherBlocks = blocks.filter(other => other !== block && !reminderOnly(other)).length;
   const content = block?.["content"];
   const parts = blocksOf(content) ?? [];
-  const texts = parts.map(textOf).filter(text => text !== undefined).map(ownText).filter(text => text !== "");
+  // The result text is not stripped. Its whole size, the agentId note included, counts toward the limit.
+  const texts = parts.map(textOf).filter(text => text !== undefined);
+  const chars = texts.reduce((total, text) => total + text.length, 0);
   // Claude Code adds its agentId note after the answer, in the same block or in a new block.
-  const joined = texts.join("\n");
+  const joined = texts.map(text => text.trim()).filter(text => text !== "").join("\n");
   const noteAt = joined.search(AGENT_NOTE);
   const head = noteAt === -1 ? joined : joined.slice(0, noteAt);
   const isError = block?.["is_error"];
@@ -170,15 +218,12 @@ export const resultFacts = (input: unknown, callId: string, answer: string): Res
     form: typeof content === "string" ? "string" : Array.isArray(content) ? "array" : "other",
     parts: parts.length, nonText: parts.filter(part => textOf(part) === undefined).length,
     isError: isError === undefined ? "absent" : isError === false ? "false" : isError === true ? "true" : "other",
-    id: block?.["tool_use_id"] === callId, answer: answerFit(head, answer),
-    extraChars: Math.max(0, Math.min(head.trim().length - answer.length, 1_000_000)), note: noteAt !== -1 } as const;
+    id: block?.["tool_use_id"] === callId, answer: chars > RESULT_TEXT_LIMIT ? "too_long" : answerFit(head, answer),
+    chars: Math.min(chars, 1_000_000), note: noteAt !== -1 } as const;
   const ok = facts.results === 1 && facts.otherBlocks === 0 && facts.form !== "other" && facts.nonText === 0 && facts.id &&
     (facts.isError === "absent" || facts.isError === "false") && answerAccepted(facts.answer);
-  return { ok, ...facts };
+  return { ok, facts };
 };
-
-export const childReturnedAnswer = (input: unknown, callId: string, answer: string): boolean =>
-  resultFacts(input, callId, answer)?.ok === true;
 
 export const shapeFacts = (parsed: unknown, prompts: readonly string[]): ShapeFacts | null => {
   if (!isPlainObject(parsed) || !Array.isArray(parsed["messages"])) return null;
@@ -191,9 +236,9 @@ export const shapeFacts = (parsed: unknown, prompts: readonly string[]): ShapeFa
       const text = textOf(block);
       if (text !== undefined) {
         facts.text += 1;
-        if (text.includes("<system-reminder>")) facts.reminder += 1;
+        if (text.includes(REMINDER_OPEN)) facts.reminder += 1;
         const own = ownText(text);
-        if (prompts.includes(own)) facts.prompt += 1;
+        if (own !== undefined && prompts.includes(own)) facts.prompt += 1;
         else if (own !== "") facts.otherText += 1;
       } else if (block["type"] === "tool_use") facts.toolUse += 1;
       else if (block["type"] === "tool_result") facts.toolResult += 1;
@@ -203,7 +248,11 @@ export const shapeFacts = (parsed: unknown, prompts: readonly string[]): ShapeFa
   return facts;
 };
 
-class Probe {
+export const emptyRelay = (): RelayDiagnostics => ({ messages: 0, countTokens: 0, other: 0,
+  refused: { auth: 0, model: 0, shape: 0, provider: 0 }, statuses: [],
+  shape: { body: 0, user_text: 0, prompt: 0, order: 0, agent_call: 0, agent_result: 0 }, firstShape: null, firstResult: null });
+
+export class Probe {
   readonly answer = `child-${randomUUID()}`;
   readonly childPrompt = `Reply with only ${this.answer}. Use no tools.`;
   readonly mainPrompt = `Call the Agent tool once with subagent_type redirect_probe and this exact prompt: ${JSON.stringify(this.childPrompt)}. ` +
@@ -255,7 +304,9 @@ class Probe {
     if (blocks.some(entry => entry === undefined)) return "user_text";
     const texts = blocks.flatMap(entry => entry ?? []).map(textOf);
     if (texts.some(text => text === undefined)) return "user_text";
-    const own = texts.map(text => ownText(text ?? "")).filter(text => text !== "");
+    const stripped = texts.map(text => ownText(text ?? ""));
+    if (stripped.some(text => text === undefined)) return "user_text";
+    const own = stripped.filter(text => text !== "");
     if (own.length !== 1) return "prompt";
     return own[0] === this.mainPrompt ? "main" : own[0] === this.childPrompt ? "child" : "prompt";
   }
@@ -268,6 +319,7 @@ class Probe {
       !parsed["messages"].every(isPlainObject)) return refuse("body");
     const messages = turnsOf(parsed["messages"]);
     if (messages === undefined) return refuse("body");
+    if (userTextSize(messages) > USER_TEXT_LIMIT) return refuse("user_text");
     const split = messages.findIndex(message => message["role"] === "assistant");
     const prompt = this.promptOf(split === -1 ? messages : messages.slice(0, split));
     if (split === -1) {
@@ -285,9 +337,9 @@ class Probe {
     if (content === undefined || content.some(block => !ASSISTANT_BLOCKS.has(block["type"])) || tools.length !== 1 ||
       agent === undefined || agent["name"] !== "Agent" || typeof agent["id"] !== "string" || !isPlainObject(agent["input"]) ||
       agent["input"]["subagent_type"] !== "redirect_probe" || agent["input"]["prompt"] !== this.childPrompt) return refuse("agent_call");
-    const facts = resultFacts(messages, agent["id"], this.answer);
-    if (facts?.ok === true) return admit("continuation");
-    this.relay.firstResult ??= facts;
+    const result = checkResult(messages, agent["id"], this.answer);
+    if (result?.ok === true) return admit("continuation");
+    this.relay.firstResult ??= result?.facts ?? null;
     return refuse("agent_result");
   }
 
@@ -395,7 +447,7 @@ const childDiagnostics = (child: NativeProcessResult, result: Record<string, unk
   return { exit: child.code, signal: child.signal, failure: child.failure ?? null, seconds: Math.round(elapsedMs / 1000),
     stderr: classifyText(child.stderr),
     result: result?.["is_error"] === true && typeof text === "string" ? classifyText(text) : "none",
-    subtype: typeof subtype === "string" && /^(?:success|error_[a-z_]{1,40})$/.test(subtype) ? subtype : null };
+    subtype: typeof subtype === "string" && SUBTYPES.has(subtype) ? subtype : subtype === undefined ? null : "other" };
 };
 
 async function exercise(args: LiveArguments, scratch: string, steps: Step[], counts: Counts, diagnostics: Diagnostics,
@@ -454,10 +506,7 @@ async function exercise(args: LiveArguments, scratch: string, steps: Step[], cou
 export async function runCheck(args: LiveArguments, out: Output, dryScenario?: DryScenario): Promise<boolean> {
   const steps: Step[] = [];
   const counts: Counts = { codexRequests: 0, codexAttempts: 0, stubReplies: 0 };
-  const diagnostics: Diagnostics = { child: null, relay: { messages: 0, countTokens: 0, other: 0,
-    refused: { auth: 0, model: 0, shape: 0, provider: 0 }, statuses: [],
-    shape: { body: 0, user_text: 0, prompt: 0, order: 0, agent_call: 0, agent_result: 0 }, firstShape: null,
-    firstResult: null } };
+  const diagnostics: Diagnostics = { child: null, relay: emptyRelay() };
   const stop = new AbortController();
   const interrupt = () => stop.abort();
   let scratch: string | undefined;

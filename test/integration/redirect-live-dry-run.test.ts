@@ -16,6 +16,10 @@ const probe = async () => {
   assert.ok(existsSync(entry), "The redirect gate must provide a dry run.");
   return import("../../e2e/gates/redirect-live-check.js");
 };
+const answerCheck = async () => {
+  const { checkResult } = await probe();
+  return (messages: unknown, callId: string, answer: string) => checkResult(messages, callId, answer)?.ok === true;
+};
 
 const runDry = async (t: TestContext, scenario?: "missing_file" | DryScenario) => {
   const { main, runCheck } = await probe();
@@ -89,14 +93,19 @@ it("refuses the seventh Codex request before it reaches the upstream", async (t)
   assert.equal(report.steps[0]?.ok, true, "The fake client must receive the fixed local error.");
 });
 
-for (const [scenario, priorRequests] of [
-  ["extra-main-message", 0], ["extra-continuation-message", 2], ["extra-result", 2], ["extra-text", 2],
+for (const [scenario, priorRequests, refusal] of [
+  ["extra-main-message", 0, "prompt"], ["extra-continuation-message", 2, "prompt"], ["extra-result", 2, "agent_result"],
+  ["extra-text", 2, "agent_result"],
 ] as const) {
   it(`refuses ${scenario} before a Codex request`, async (t) => {
     const { code, report } = await runDry(t, scenario);
-    assert.ok(typeof report === "object" && report !== null && "codexAttempts" in report && "codexRequests" in report);
+    assert.ok(typeof report === "object" && report !== null && "codexAttempts" in report && "codexRequests" in report &&
+      "diagnostics" in report && typeof report.diagnostics === "object" && report.diagnostics !== null &&
+      "relay" in report.diagnostics && typeof report.diagnostics.relay === "object" && report.diagnostics.relay !== null &&
+      "shape" in report.diagnostics.relay);
     assert.equal(report.codexAttempts, priorRequests);
     assert.equal(report.codexRequests, priorRequests);
+    assert.deepEqual(report.diagnostics.relay.shape, { ...noShape, [refusal]: 1 });
     assert.equal(code, 1);
   });
 }
@@ -113,7 +122,7 @@ it("answers unmatched messages and count_tokens without an upstream socket", asy
 });
 
 it("requires the answer from the successful Agent call", async () => {
-  const { childReturnedAnswer } = await probe();
+  const childReturnedAnswer = await answerCheck();
   const answer = "child-answer";
   const call = { type: "tool_result", tool_use_id: "call_child", content: answer };
   const check = (block: object) => childReturnedAnswer([{ role: "user", content: [block] }], "call_child", answer);
@@ -125,7 +134,7 @@ it("requires the answer from the successful Agent call", async () => {
 });
 
 it("accepts the Claude Code agentId note and reminder blocks around the Agent result", async () => {
-  const { childReturnedAnswer } = await probe();
+  const childReturnedAnswer = await answerCheck();
   const answer = "child-answer";
   const note = "agentId: a1b2 (internal ID, not shown to the user)";
   const reminder = { type: "text", text: "<system-reminder>\nA reminder.\n</system-reminder>" };
@@ -139,11 +148,12 @@ it("accepts the Claude Code agentId note and reminder blocks around the Agent re
 });
 
 it("accepts the answer inside model text up to the cap and refuses longer text", async () => {
-  const { answerFit, childReturnedAnswer, resultFacts } = await probe();
+  const { answerFit, checkResult } = await probe();
+  const childReturnedAnswer = await answerCheck();
   const answer = "child-0f9c2a71-4c1e-4b55-9d0e-7a3f6b2c8d10";
   const long = `${"word ".repeat(800)}${answer}`;
   assert.equal(answerFit(answer, answer), "exact");
-  assert.equal(answerFit(`\`${answer}\`.`, answer), "near");
+  assert.equal(answerFit(`\`${answer}\`.`, answer), "contained");
   assert.equal(answerFit(`The reply is ${answer}, as asked.`, answer), "contained");
   assert.equal(answerFit(long, answer), "too_long");
   assert.equal(answerFit("child-other", answer), "absent");
@@ -154,13 +164,60 @@ it("accepts the answer inside model text up to the cap and refuses longer text",
   assert.ok(childReturnedAnswer(messages([{ type: "text", text: `${answer}.` }, { type: "text", text: note }]), "call_child", answer));
   assert.ok(childReturnedAnswer(messages(`The reply is ${answer}, as asked.\n\n${note}`), "call_child", answer));
   assert.ok(!childReturnedAnswer(messages(`${long}\n\n${note}`), "call_child", answer));
-  assert.equal(resultFacts(messages(long), "call_child", answer)?.answer, "too_long");
-  assert.deepEqual(resultFacts(messages([{ type: "text", text: answer }], { is_error: true }), "call_child", answer), {
-    ok: false, results: 1, otherBlocks: 0, form: "array", parts: 1, nonText: 0, isError: "true", id: true,
-    answer: "exact", extraChars: 0, note: false });
-  assert.deepEqual(resultFacts(messages([{ type: "image" }, { type: "text", text: `${answer}\n${note}` }]), "call_child", answer), {
-    ok: false, results: 1, otherBlocks: 0, form: "array", parts: 2, nonText: 1, isError: "absent", id: true,
-    answer: "exact", extraChars: 0, note: true });
+  assert.equal(checkResult(messages(long), "call_child", answer)?.facts?.answer, "too_long");
+  assert.deepEqual(checkResult(messages([{ type: "text", text: answer }], { is_error: true }), "call_child", answer), { ok: false,
+    facts: { results: 1, otherBlocks: 0, form: "array", parts: 1, nonText: 0, isError: "true", id: true,
+      answer: "exact", chars: answer.length, note: false } });
+  assert.deepEqual(checkResult(messages([{ type: "image" }, { type: "text", text: `${answer}\n${note}` }]), "call_child", answer), {
+    ok: false, facts: { results: 1, otherBlocks: 0, form: "array", parts: 2, nonText: 1, isError: "absent", id: true,
+      answer: "exact", chars: answer.length + 1 + note.length, note: true } });
+  // The whole result counts toward the cap: the agentId note, and reminder text inside the result.
+  assert.ok(!childReturnedAnswer(messages(`${answer}\n${note}\n${"x".repeat(5000)}`), "call_child", answer));
+  assert.ok(!childReturnedAnswer(messages(`<system-reminder>${"x".repeat(5000)}</system-reminder>${answer}`), "call_child", answer));
+});
+
+it("keeps the admission rules for turn order, the Agent call and user text", async () => {
+  const { Probe, emptyRelay, ownText } = await probe();
+  const probeNew = () => new Probe({ codexRequests: 0, codexAttempts: 0, stubReplies: 0 }, new AbortController().signal, emptyRelay());
+  const res = { once: () => undefined } as unknown as Parameters<InstanceType<typeof Probe>["observe"]>[0];
+  const user = (content: unknown) => ({ role: "user", content });
+  const body = (messages: unknown[]) => ({ model: "claude-opus-5-5", messages });
+  const reason = (p: InstanceType<typeof Probe>, messages: unknown[]) => {
+    const verdict = p.identify(body(messages));
+    return verdict.ok ? verdict.turn : verdict.reason;
+  };
+  const p = probeNew();
+  const main = user(p.mainPrompt);
+  const later = { role: "system", content: "Later." };
+  const call = { type: "tool_use", id: "call_child", name: "Agent", input: { subagent_type: "redirect_probe", prompt: p.childPrompt } };
+  const continuation = (assistant: unknown[], result: unknown = p.answer) =>
+    [main, later, { role: "assistant", content: assistant }, user([{ type: "tool_result", tool_use_id: "call_child", content: result }])];
+  // Order: a child turn or a continuation before its turn, and a second main turn.
+  assert.equal(reason(p, [user(p.childPrompt)]), "order");
+  assert.equal(reason(p, continuation([call])), "order");
+  assert.equal(reason(p, [main, later]), "main");
+  p.observe(res, "main");
+  assert.equal(reason(p, [main]), "order");
+  assert.equal(reason(p, [user(p.childPrompt)]), "subagent");
+  p.observe(res, "subagent");
+  assert.equal(reason(p, continuation([call])), "continuation");
+  // The Agent call: two tool calls, an unknown block type, or another prompt.
+  assert.equal(reason(p, continuation([call, { ...call, id: "call_other" }])), "agent_call");
+  assert.equal(reason(p, continuation([call, { type: "server_tool_use" }])), "agent_call");
+  assert.equal(reason(p, continuation([{ ...call, input: { ...call.input, prompt: "Read package.json." } }])), "agent_call");
+  // User text: a non-text block, an open reminder with no end, and text over the size limit.
+  assert.equal(reason(probeNew(), [user([{ type: "image" }, { type: "text", text: p.mainPrompt }])]), "user_text");
+  assert.equal(reason(probeNew(), [user(`<system-reminder>open ${p.mainPrompt}`)]), "user_text");
+  assert.equal(reason(probeNew(), [user([{ type: "text", text: `<system-reminder>${"x".repeat(70_000)}</system-reminder>` },
+    { type: "text", text: p.mainPrompt }])]), "user_text");
+  // System messages: only one, only after the first user turn, and only text.
+  assert.equal(reason(probeNew(), [later, main]), "body");
+  assert.equal(reason(probeNew(), [main, later, later]), "body");
+  assert.equal(reason(probeNew(), [main, { role: "system", content: "x".repeat(40_000) }]), "body");
+  // The reminder pass is linear: many open tags with no end finish at once.
+  const start = performance.now();
+  assert.equal(ownText("<system-reminder>".repeat(60_000)), undefined);
+  assert.ok(performance.now() - start < 1000);
 });
 
 it("records the reason and the counts of a refused body, not its text", async (t) => {
@@ -181,7 +238,7 @@ it("accepts a text-only later system message and refuses any other role", async 
   assert.deepEqual(report.diagnostics, { child: child(1), relay: { ...relay(2, 1, [200, 400]),
     refused: { auth: 0, model: 0, shape: 1, provider: 0 }, shape: { ...noShape, body: 1 },
     firstShape: { messages: 2, roles: "ux", text: 3, prompt: 1, reminder: 1, otherText: 1, toolUse: 0, toolResult: 0, otherBlocks: 0 } } });
-  const { childReturnedAnswer } = await probe();
+  const childReturnedAnswer = await answerCheck();
   const result = { role: "user", content: [{ type: "tool_result", tool_use_id: "call_child", content: "child-answer" }] };
   assert.ok(childReturnedAnswer([result, { role: "system", content: "Later." }], "call_child", "child-answer"));
   assert.ok(!childReturnedAnswer([result, { role: "system", content: [{ type: "image" }] }], "call_child", "child-answer"));
@@ -189,7 +246,7 @@ it("accepts a text-only later system message and refuses any other role", async 
 });
 
 it("refuses an Agent result without the answer or over the text cap", async () => {
-  const { childReturnedAnswer } = await probe();
+  const childReturnedAnswer = await answerCheck();
   const answer = "child-answer";
   const messages = (content: unknown) => [{ role: "user", content: [{ type: "tool_result", tool_use_id: "call_child", content }] }];
   assert.equal(childReturnedAnswer(messages([{ type: "text", text: "The child did not answer." }]), "call_child", answer), false);

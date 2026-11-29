@@ -400,9 +400,10 @@ The probe also checks that an invalid rule blocks relay startup, names the rule,
 
 Before a request goes to Codex, the probe checks its shape.
 The user text must be the probe prompt only. Claude Code `<system-reminder>` blocks are not counted.
-A later `system` message with text only is allowed. The probe refuses all other message roles.
-The Agent result must hold the subagent answer, a random value. Model text around it is allowed up to 4,000 characters.
-Only the Claude Code `agentId:` note can follow it. The final reply uses the same answer rule.
+All user text in one request, reminders included, has a limit of 64 KiB.
+One `system` message with text only is allowed after the prompt, up to 32 KiB. The probe refuses all other message roles.
+The Agent result must hold the subagent answer, a random value. The Claude Code `agentId:` note can follow it.
+The whole result text, the note included, has a limit of 4,000 characters. The final reply uses the same answer rule.
 
 The report is `redirect-live-<date>.json`. Live mode uses `e2e/gates/` by default.
 It records step results, Codex sends and attempts, local stub replies, the `model` and `redirect` log fields, and the invalid rule name.
