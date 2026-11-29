@@ -14,9 +14,10 @@ import type { IncomingMessage, Server } from "node:http";
 import { toAnthropicErrorBody, SYNTHESIZED_HEADER, SYNTHESIZED_MARKER } from "./errors.js";
 import { applyInboundPolicy, hostGateVerdict, SERVER_TUNING } from "./inbound-policy.js";
 import { type Result, ok, err } from "./result.js";
+import { buildRedirectTable, redirectSummary, redirectVerdict, type RedirectTable } from "./model-redirect.js";
 import {
-  aliasesByProvider, enumerateDestinations, withCredential, codexCredentialFor, isLoopbackHost,
-  type Config, type CredentialKindTable, type providerConfigFor, type RoutingDestination,
+  aliasesByProvider, enumerateDestinations, withCredential, codexCredentialFor, isLoopbackHost, providerConfigFor,
+  type Config, type CredentialKindTable, type RoutingDestination,
 } from "./config.js";
 import { createConsoleLogger, type Logger } from "./logger.js";
 import { CLAUDE_EVENTS, OPENAI_EVENTS, ANTHROPIC_EVENTS, providerEvents } from "./provider-events.js";
@@ -75,6 +76,7 @@ export interface ServerDeps {
    * and closes `resolveModelFromTable` over the result.
    */
   readonly resolve: (name: string) => ModelResolution;
+  readonly modelRedirects: RedirectTable;
 }
 
 /**
@@ -261,6 +263,8 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
   const {
     table, rejectedAliases, danglingAliases, ambiguousFamilies, reservedNameEntries, unknownReasoningEfforts,
   } = buildRoutingTable(MODEL_REGISTRY, aliasesByProvider(config));
+  const redirects = buildRedirectTable(config, id => (routingOptions.providerConfigFor ?? providerConfigFor)(config, id));
+  if (!redirects.ok) return err(`Invalid modelRedirects: ${redirects.error.join(", ")}`);
 
   // buildRoutingTable is total and reports problems as data rather than throwing —
   // which only helps if someone reads them. Silence here would mean an alias the user
@@ -286,6 +290,10 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
 
   const resolveClaude = claudeResolver(config.codexIngress.claude.aliases);
   if (resolveClaude.rejectedAliases.length) return err(`Invalid Claude aliases: ${resolveClaude.rejectedAliases.join(", ")}`);
+  for (const rule of redirects.value.rules) {
+    if (rule.kind === "on" && rule.metered) logger.log("warn", "model_redirect_metered", { model: rule.marker });
+  }
+  for (const model of redirects.value.uncatalogued) logger.log("warn", "model_redirect_source_not_catalog", { model });
   const keyReaderDeps = routingOptions.providerDeps?.together ?? liveTogetherKeyReaderDeps();
   const codexAuth = createCodexAuth(config, logger);
   const sharedRouting = new SharedRouting(config, logger, undefined, routingOptions.fetchImpl);
@@ -314,6 +322,7 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     },
     togetherEnv: keyReaderDeps.env,
     resolve: (name) => resolveModelFromTable(table, name),
+    modelRedirects: redirects.value,
   });
 };
 
@@ -352,11 +361,13 @@ export const listenServer = (
  */
 const buildHealthBody = (
   config: Config, destinations: readonly RoutingDestination[], env: Readonly<NodeJS.ProcessEnv>, identity: ServerDeps["identity"],
+  modelRedirects: RedirectTable,
 ): string =>
   JSON.stringify({
     name: SUBSWITCH_NAME,
     version: SUBSWITCH_VERSION,
     codexIngress: codexIngressHealth(config),
+    modelRedirects: redirectSummary(modelRedirects),
     providers: destinations.map((d) => {
       if (d.routing === "passthrough") {
         // Anthropic is always reachable — no auth file, no model list. (applies ADR-002)
@@ -524,6 +535,7 @@ export const createProxyServer = (deps: ServerDeps): Server => {
     const ingress = codexIngressRoute(path);
     const logPath = pathname.startsWith("/__subswitch/actions") ? "/__subswitch/actions" : ingress.kind === "other" ? pathname : "/codex";
     let model: string | undefined;
+    let redirect: string | undefined;
     let route = "anthropic";
     let bodyMode: "buffered" | "streamed" | undefined;
 
@@ -537,6 +549,7 @@ export const createProxyServer = (deps: ServerDeps): Server => {
           path: logPath,
           route,
           ...(model !== undefined ? { model } : {}),
+          ...(redirect !== undefined ? { redirect } : {}),
           latencyMs: Date.now() - startedAt,
         });
         return;
@@ -545,6 +558,7 @@ export const createProxyServer = (deps: ServerDeps): Server => {
         path: logPath,
         route,
         ...(model !== undefined ? { model } : {}),
+        ...(redirect !== undefined ? { redirect } : {}),
         ...(bodyMode !== undefined ? { bodyMode } : {}),
         status: res.statusCode,
         latencyMs: Date.now() - startedAt,
@@ -608,7 +622,7 @@ export const createProxyServer = (deps: ServerDeps): Server => {
         if (req.method === "GET" && pathname === "/__subswitch/health") {
           if (deps.healthReady?.() === false) { res.destroy(); return; }
           res.writeHead(200, synthesizedHeaders());
-          res.end(buildHealthBody(config, deps.destinations, deps.togetherEnv ?? {}, deps.identity));
+          res.end(buildHealthBody(config, deps.destinations, deps.togetherEnv ?? {}, deps.identity, deps.modelRedirects));
           return;
         }
         res.writeHead(404, synthesizedHeaders());
@@ -674,9 +688,14 @@ export const createProxyServer = (deps: ServerDeps): Server => {
         bodyMode = "streamed";
       }
 
-      // Resolve the model name once before routing (ADR-005: resolution strictly before dispatch).
+      // A matched request uses the target resolved at startup. It skips explicit routes and aliases.
+      const rule = model === undefined ? undefined : deps.modelRedirects.match(model);
+      redirect = rule?.marker;
+      if (ingest.value.kind === "over_window" && model === undefined && deps.modelRedirects.rules.some(entry => entry.kind === "on")) {
+        logger.log("warn", "model_redirect_unsniffed", { path: logPath });
+      }
       const routedBody = routingObject(parsedBody);
-      const explicit = model && deps.sharedRouting?.match({ model }, "claude-code");
+      const explicit = rule === undefined && model && deps.sharedRouting?.match({ model }, "claude-code");
       if (explicit && deps.sharedRouting) {
         route = `explicit:${explicit}`;
         if (ingest.value.kind === "over_window") {
@@ -687,9 +706,16 @@ export const createProxyServer = (deps: ServerDeps): Server => {
         }
         if (pathname === "/v1/messages" && routedBody) { await deps.sharedRouting.http(req, res, routedBody, "claude-code", explicit); return; }
       }
-      // deps.resolve was built once at startup by buildDeps — structural guarantee.
-      const resolution = model !== undefined ? deps.resolve(model) : { kind: "unresolved" as const };
+      let resolution: ModelResolution = { kind: "unresolved" };
+      if (rule !== undefined) resolution = { kind: "resolved", target: { provider: rule.provider, id: rule.id } };
+      else if (model !== undefined) resolution = deps.resolve(model);
       const decision = decideRoute(req.method ?? "POST", path, resolution);
+      if (redirectVerdict(rule, decision) === "refuse") {
+        route = "redirect_refused";
+        respondJson(res, 400, toAnthropicErrorBody("invalid_request_error", "Model redirect is not available for this request."));
+        if (ingest.value.kind === "over_window") drainRejectedUpload(req);
+        return;
+      }
 
       switch (decision.kind) {
         case "anthropic": {

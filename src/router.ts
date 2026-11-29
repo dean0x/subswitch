@@ -17,8 +17,8 @@ export type Route =
  * Taking a `ModelResolution` rather than a model name is what enforces ADR-005:
  * there is no string here to match against, so name matching cannot creep back in.
  * Note this is an argument-shape guarantee, not a provenance one — `ModelResolution`
- * is an ordinary union, so callers must still resolve via `resolveModel` (server.ts
- * closes over the table built once at startup).
+ * is an ordinary union. The server uses either the target from the redirect table
+ * built at startup or the result of `resolveModel`.
  */
 export const decideRoute = (
   method: string,

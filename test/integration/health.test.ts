@@ -106,6 +106,42 @@ it("does not expose the relay identity to an origin outside loopback", async (t)
   assert.doesNotMatch(await response.text(), /"(?:pid|nonce)":/);
 });
 
+it("lists the resolved and disabled redirect rules without credential state", async (t) => {
+  const proxy = await startSubswitch({ modelRedirects: {
+    "claude-opus-5-5": { target: "codex:sol" },
+    "claude-haiku-5-5": { target: "together:fixture/redirect", metered: true },
+    "claude-sonnet-5-5": { target: "retired:model", enabled: false },
+  } });
+  t.after(proxy.close);
+  const response = await fetch(`${proxy.url}/__subswitch/health`);
+  assert.equal(response.status, 200);
+  const body = await response.json() as { modelRedirects: unknown };
+  assert.deepEqual(body.modelRedirects, [
+    { kind: "on", source: "claude-opus-5-5", provider: "codex", id: "gpt-6.2-sol", metered: false },
+    { kind: "on", source: "claude-haiku-5-5", provider: "together", id: "fixture/redirect", metered: true },
+    { kind: "off", source: "claude-sonnet-5-5", target: "retired:model" },
+  ]);
+  assert.deepEqual(proxy.refusedStoreCalls, []);
+});
+
+it("keeps the health body below 8 KiB at the redirect caps", async (t) => {
+  const modelRedirects = Object.fromEntries(Array.from({ length: 16 }, (_, index) => {
+    const source = `claude-${String(index).padStart(2, "0")}-${"x".repeat(118)}`;
+    const target = `together:${"x".repeat(191)}`;
+    return [source, { target, metered: true }];
+  }));
+  const proxy = await startSubswitch({ modelRedirects });
+  t.after(proxy.close);
+  const response = await fetch(`${proxy.url}/__subswitch/health`);
+  assert.equal(response.status, 200);
+  const text = await response.text();
+  const body = JSON.parse(text) as { modelRedirects: unknown };
+  assert.deepEqual(body.modelRedirects, Object.keys(modelRedirects).map(source => ({
+    kind: "on", source, provider: "together", id: "x".repeat(191), metered: true,
+  })));
+  assert.ok(Buffer.byteLength(text) < 8192);
+});
+
 describe("__subswitch health namespace", () => {
   it("GET /__subswitch/health returns 200 with name+version and does NOT forward to Anthropic", async () => {
     const anthropic = await startFakeUpstream((_req, res) => {
@@ -126,7 +162,8 @@ describe("__subswitch health namespace", () => {
       "1",
       "health 200 is relay-synthesized and must carry x-subswitch-synthesized: 1",
     );
-    const body = (await response.json()) as { name: string; version: string };
+    const body = (await response.json()) as { name: string; version: string; modelRedirects: unknown };
+    assert.deepEqual(body.modelRedirects, []);
     assert.equal(body.name, "subswitch");
     assert.equal(typeof body.version, "string");
     assert.ok(body.version.length > 0);
