@@ -16,6 +16,9 @@ interface FakeRun {
 export interface FakeCursorScenario {
   readonly list?: FakeRun;
   readonly enable?: FakeRun;
+  readonly "--version"?: FakeRun;
+  readonly status?: FakeRun;
+  readonly models?: FakeRun;
   readonly runs?: Readonly<Record<string, FakeRun>>;
 }
 

@@ -1,0 +1,118 @@
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
+import { it } from "node:test";
+import { loadConfig } from "../../src/config.js";
+import { createCursorRunner, type CursorSpawn } from "../../src/cursor-runner.js";
+import { runDoctor, type DoctorIO } from "../../src/doctor.js";
+import { err, ok } from "../../src/result.js";
+
+const binaryPath = "/fixture/canonical/fake-cursor-agent";
+const neutralCwd = "/fixture/state/cursor-cwd";
+const cliConfigDir = "/fixture/state/cursor-config/3000/cli";
+const catalog = "Available models\n\ncomposer-2.5 - ​Fixture label\ncursor-grok-4.7-high - Fixture label\n\nTip: fixture tip\n";
+const replies = { "--version": "2026.11.9-build Fixture account\n", status: "Logged in\n", models: catalog };
+
+type Replies = Readonly<Record<string, string | null>>;
+const fixture = (output: Replies = replies) => {
+  const calls: Parameters<CursorSpawn>[] = [];
+  const signals: Array<readonly [number, NodeJS.Signals | 0]> = [];
+  const runner = createCursorRunner(binaryPath, { neutralCwd, cliConfigDir }, {
+    env: { HOME: "/fixture/home", LC_ALL: "C", CURSOR_CONFIG_DIR: "/fixture/ignored", UNSHARED: "fixture" },
+    spawn: (...args) => {
+      calls.push(args);
+      const child = Object.assign(new EventEmitter(), {
+        pid: 12345, stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+      });
+      child.stdin.once("finish", () => {
+        const text = output[args[1][0] ?? ""];
+        if (text === null) return;
+        child.stdout.end(text ?? "");
+        child.stderr.end("Fixture stderr");
+        child.emit("close", 0, null);
+      });
+      return child;
+    },
+    signalGroup: (pid, signal) => { signals.push([pid, signal]); return false; },
+  });
+  return { calls, signals, cursorRunner: ok({ binaryPath, runner }) };
+};
+
+const examine = async (cursorRunner: NonNullable<DoctorIO["cursorRunner"]>, allowPaidModels = false, pins: readonly string[] = []) => {
+  const loaded = loadConfig({ configPath: "fixture.json", globalConfigPath: false, env: {}, homeDir: "/fixture/home",
+    readFile: () => JSON.stringify({ providers: { cursor: { allowPaidModels } } }) });
+  assert.ok(loaded.ok);
+  const lines: string[] = [];
+  const hosts: string[] = [];
+  const files = new Map(pins.map((model, i) => [`agent-${i}.md`, `---\nmodel: ${model}\n---\n`]));
+  const code = await runDoctor(loaded.value.config, "fixture.json", true, {
+    write: (line) => lines.push(line),
+    readAuthFile: async () => { throw Object.assign(new Error("fixture"), { code: "ENOENT" }); },
+    httpGet: async () => ({ ok: true, status: 200, body: '{"name":"subswitch","version":"0.0.0"}' }),
+    tlsConnect: async (host) => { hosts.push(host); return { kind: "reachable" }; },
+    color: false, listAgentFiles: async () => [...files.keys()], readTextFile: async (path) => files.get(path) ?? "",
+    cursorRunner,
+  }, loaded.value.configuredProviders);
+  return { code, report: lines.filter((line) => !line.startsWith("  codex.authFile:")).join("\n"), hosts };
+};
+
+it("shows only checked Cursor values and uses the neutral runner forms", async () => {
+  const { calls, cursorRunner } = fixture();
+  const { code, report, hosts } = await examine(cursorRunner);
+  assert.equal(code, 0);
+  assert.match(report, /cursor\.binary: +"?\/fixture\/canonical\/fake-cursor-agent"?/);
+  assert.match(report, /cursor version: +2026\.11\.9\n/);
+  assert.match(report, /cursor sign-in: +signed in\n/);
+  assert.match(report, /cursor paid models: +disabled .*1 base pool available.*providers\.cursor\.allowPaidModels/);
+  assert.doesNotMatch(report, /Fixture|cursor TLS:|cursor\.baseUrl:/);
+  assert.deepEqual(hosts, ["api.anthropic.com", "chatgpt.com", "api.together.ai"]);
+  const env = { HOME: "/fixture/home", LC_ALL: "C", PATH: "/fixture/canonical:/usr/bin:/bin:/usr/sbin:/sbin",
+    CURSOR_CONFIG_DIR: cliConfigDir };
+  assert.deepEqual(calls, ["--version", "status", "models"].map((arg) => [binaryPath, [arg], { cwd: neutralCwd, env }]));
+});
+
+it("fails a known signed-out status", async () => {
+  const { cursorRunner } = fixture({ ...replies, status: "Not logged in\n" });
+  const { code, report } = await examine(cursorRunner);
+  assert.match(report, /cursor sign-in: +FAIL .*signed out/);
+  assert.equal(code, 1);
+});
+
+it("warns for unparsed status and discards account text and invalid version text", async () => {
+  const { cursorRunner } = fixture({ ...replies, status: "Logged in as Fixture account\n", "--version": "Fixture build 2026.11.9\n" });
+  const { code, report } = await examine(cursorRunner);
+  assert.match(report, /cursor sign-in: +WARN .*unknown/);
+  assert.match(report, /cursor version: +unknown\n/);
+  assert.doesNotMatch(report, /Fixture account|Fixture build/);
+  assert.equal(code, 0);
+});
+
+for (const [name, response] of [["byte cap", `Logged in\n${"x".repeat(257 * 1024)}`], ["timeout", null]] as const) {
+  it(`stops a status command at the ${name} and warns`, { timeout: 9000 }, async () => {
+    const { cursorRunner, signals } = fixture({ ...replies, status: response });
+    const { code, report } = await examine(cursorRunner);
+    assert.match(report, /cursor sign-in: +WARN .*unknown/);
+    assert.deepEqual(signals, [[12345, "SIGTERM"]]);
+    assert.equal(code, 0);
+  });
+}
+
+for (const [fault, text] of [["binary_missing", /providers\.cursor\.binaryPath/],
+  ["state_folder", /Subswitch could not use a private Cursor state folder\./]] as const) {
+  it(`fails doctor with fixed text for ${fault}`, async () => {
+    const { code, report } = await examine(err(fault));
+    assert.match(report, /cursor\.binary: +FAIL/);
+    assert.match(report, text);
+    assert.doesNotMatch(report, /cursor (version|sign-in|paid models):/);
+    assert.equal(code, 1);
+  });
+}
+
+it("warns about a paid pin but not the three exact base pool pins", async () => {
+  const { cursorRunner } = fixture();
+  const { code, report } = await examine(cursorRunner, true, ["cursor:cursor-grok-4.7-high", "cursor:composer-2.5",
+    "cursor:cursor-grok-4.5-high", "cursor:cursor-grok-4.6-high"]);
+  assert.match(report, /agent model: +WARN .*cursor:cursor-grok-4\.7-high.*paid/);
+  assert.doesNotMatch(report, /agent-[123]\.md/);
+  assert.equal(code, 0);
+});

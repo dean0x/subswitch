@@ -180,7 +180,7 @@ it("reports Cursor as not turned on without an auth file, binary, URL or TLS row
   assert.doesNotMatch(lines.join("\n"), /cursor(?:\.authFile|\.binary|\.baseUrl| TLS):/);
 });
 
-it("shows the configured Cursor binary without a TLS probe or sign-in claim", async () => {
+it("fails an opted-in Cursor check without a prepared runner and does not probe a host", async () => {
   const lines: string[] = [];
   const loaded = loadConfig({ env: {}, configPath: "inline-test.json",
     readFile: () => '{"providers":{"cursor":{"binaryPath":"/fixture/bin/agent"}}}' });
@@ -191,9 +191,9 @@ it("shows the configured Cursor binary without a TLS probe or sign-in claim", as
     ...allPassIO(lines), tlsConnect: async (host) => { hosts.push(host); return { kind: "reachable" }; },
   }, configuredProviders);
 
-  assert.equal(exit, 0);
-  assert.match(lines.join("\n"), /cursor\.binary:\s+\/fixture\/bin\/agent/);
-  assert.match(lines.join("\n"), /cursor auth:\s+not checked/);
+  assert.equal(exit, 1);
+  assert.match(lines.join("\n"), /cursor\.binary:\s+FAIL .*providers\.cursor\.binaryPath/);
+  assert.doesNotMatch(lines.join("\n"), /cursor sign-in:/);
   assert.doesNotMatch(lines.join("\n"), /cursor(?:\.authFile|\.baseUrl| TLS):/);
   assert.deepEqual(hosts.sort(), ["api.anthropic.com", "api.together.ai", "chatgpt.com"]);
 });

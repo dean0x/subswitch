@@ -163,13 +163,14 @@ const createKimiProvider = (config: Config, logger: Logger, deps: KimiStoreDeps)
 
 export interface LiveCursorDeps extends CursorFolders {
   readonly stateDir: string;
+  readonly binaryPath: string;
   readonly runner: CursorRunner;
 }
 
 /** Call only after the opt-in check. Resolve the executable once before any start. */
 const resolveLiveCursor = async (
   binaryPath: string | undefined, env: Readonly<NodeJS.ProcessEnv>, home: string,
-): Promise<Result<CursorStartup, "binary_missing" | "state_folder">> => {
+): Promise<Result<CursorStartup & { readonly binaryPath: string }, "binary_missing" | "state_folder">> => {
   const binary = resolveCursorBinary(binaryPath, env["PATH"], {
     realpath: realpathSync.native, lstat: lstatSync,
     checkExecutable: (path) => accessSync(path, constants.X_OK), uid: process.getuid?.(),
@@ -177,7 +178,7 @@ const resolveLiveCursor = async (
   if (!binary.ok) return binary;
   const stateDir = await subswitchStateDir(env, home);
   if (!stateDir.ok) return err("state_folder");
-  return ok({ stateDir: stateDir.value, runnerFor: (folders) => createCursorRunner(binary.value, folders, {
+  return ok({ stateDir: stateDir.value, binaryPath: binary.value, runnerFor: (folders) => createCursorRunner(binary.value, folders, {
     env,
     // Node copies the parent's coverage setting unless the child env owns the key.
     spawn: (path, args, { cwd, env: childEnv }) => spawn(path, args, {
@@ -200,10 +201,19 @@ export const liveCursorDeps = async (
 ): Promise<Result<LiveCursorDeps, "binary_missing" | "state_folder">> => {
   const resolved = await resolveLiveCursor(binaryPath, env, home);
   if (!resolved.ok) return resolved;
-  const { stateDir, runnerFor } = resolved.value;
+  const { stateDir, binaryPath: resolvedPath, runnerFor } = resolved.value;
   const folders = await prepareCursorFolders(stateDir, port);
   if (!folders.ok) return folders;
-  return ok({ stateDir, ...folders.value, runner: runnerFor(folders.value) });
+  return ok({ stateDir, binaryPath: resolvedPath, ...folders.value, runner: runnerFor(folders.value) });
+};
+
+/** The standalone commands own no conversations, workspaces or usage records. */
+export const liveCursorCommandDeps = async (options: Parameters<typeof liveCursorDeps>[0]) => {
+  const ready = await liveCursorDeps(options);
+  if (!ready.ok) return ready;
+  const registry = new CursorRegistry({ maxConcurrentRuns: 1, removeWorkspace: () => {},
+    conversations: { closeAll: () => {} }, usage: { flush: () => {} } });
+  return ok({ binaryPath: ready.value.binaryPath, runner: registeredRunner(ready.value.runner, registry) });
 };
 
 const cursorNotOptedInHandler = notOptedInHandler("Cursor", "cursor");
