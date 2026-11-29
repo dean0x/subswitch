@@ -41,6 +41,10 @@ interface Options {
   readonly preflight: ReturnType<typeof createCursorMcpPreflight>;
   readonly usage: Pick<CursorUsageRecorder, "record">;
   readonly logger: Pick<Logger, "log">;
+  readonly probe?: {
+    readonly checkPrompt: (bytes: number) => Result<void, CursorErrorCode>;
+    readonly stopOnBuiltinTool: true;
+  } | undefined;
 }
 
 const unavailable = (res: ServerResponse): boolean => res.destroyed || res.writableEnded;
@@ -197,6 +201,8 @@ const runTurn = async (options: Options, request: PreparedRequest, io: RunIo): P
     const prompt = renderCursorPrompt(late.length === 0 ? turn.value : { ...turn.value,
       trailingText: [`Cursor sibling tools ${JSON.stringify(late)} did not run.`, ...turn.value.trailingText] });
     if (!prompt.ok) return prompt;
+    const probe = options.probe?.checkPrompt(prompt.value.byteLength);
+    if (probe?.ok === false) return fail(probe.error);
 
     if (signal.aborted) return fail("timeout");
     const preflight = await options.preflight.check(signal);
@@ -233,6 +239,7 @@ const runTurn = async (options: Options, request: PreparedRequest, io: RunIo): P
     const frames: string[] = [], finalFrames: string[] = [];
     const stream = createCursorStream({ model: request.model, maxOutputTokens: request.maxOutputTokens,
       toolCallWindowMs: provider.toolCallWindowMs, toolNames: new Set(tools.map(({ name }) => name)),
+      stopOnBuiltinTool: options.probe?.stopOnBuiltinTool ?? false,
       ...(lease === undefined ? {} : { expectedChatId: lease.entry.chatId }),
       stop: () => child.killGroup(), holdFinalFrame: (frame) => finalFrames.push(frame) });
     let sample: CursorUsageSample = { ...estimate, model: request.model, source: "estimate", outcome: "error" };

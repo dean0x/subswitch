@@ -1,0 +1,241 @@
+import { randomUUID } from "node:crypto";
+import { lstat, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import type { IncomingMessage, Server, ServerResponse } from "node:http";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { loadConfig, type Config, type LoadConfigResult } from "../../src/config.js";
+import { CURSOR_ERRORS } from "../../src/cursor-errors.js";
+import type { CursorRunner } from "../../src/cursor-runner.js";
+import type { ProxyError } from "../../src/errors.js";
+import { err, ok, type Result } from "../../src/result.js";
+import { buildDeps, closeProviders, createProxyServer, listenServer, liveCursorDeps } from "../../src/server.js";
+import { PLAIN_ASK, RESUME_ASK, RUN_TIMEOUT_MS, STEPS, TOOL_ASK, type Step } from "./cursor-live-client.js";
+import { askLine, gatedMain, prepareClientFolder, privateFolder, type LiveArguments, type MainIO as GateMainIO } from "./live-gate.js";
+import { closeWithCompletion, nativeProcess } from "./native-process.js";
+
+export { RUN_TIMEOUT_MS, type Step } from "./cursor-live-client.js";
+export const LIVE_PHRASE = "start the Cursor live check: 3 runs, 3 mcp lists, 2 mcp enables, no paid models";
+export const COOLDOWN_MS = 75_000;
+export const START_CAPS = { run: 3, "mcp-list": 3, "mcp-enable": 2 } as const;
+export type StartCounts = { readonly [K in keyof typeof START_CAPS]: number };
+export type StepOutcome = "passed" | "check_failed" | "start_cap" | "paid_counts_changed";
+type UsageSource = "none" | "result" | "estimate_then_result";
+interface StepReport { readonly step: Step; readonly outcome: StepOutcome; readonly cliStarts: StartCounts; readonly usageSource: UsageSource }
+export type MainIO = GateMainIO & { readonly wait: (ms: number) => Promise<boolean> };
+
+const ROOT = fileURLToPath(new URL("../../", import.meta.url));
+const MCP_ENTRY = join(ROOT, "dist/cursor-mcp.js");
+const CLIENT = fileURLToPath(new URL("./cursor-live-client.ts", import.meta.url));
+const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+const noStarts = (): StartCounts => ({ run: 0, "mcp-list": 0, "mcp-enable": 0 });
+const usage = { plain_stream: "result", tool_round_trip: "estimate_then_result", paid_refusal: "none" } as const;
+const expectedRuns = { plain_stream: 1, tool_round_trip: 3, paid_refusal: 3 } as const;
+const admittedRequests = { plain_stream: 1, tool_round_trip: 2, paid_refusal: 1 } as const;
+
+export const main = (args: readonly string[], io: MainIO): Promise<number> =>
+  gatedMain(args, io, LIVE_PHRASE, async () => (await io.wait(COOLDOWN_MS)) ? ok(undefined) : err("cooldown_interrupted"));
+
+export function preflight(userConfig: Result<LoadConfigResult, ProxyError>, mcpEntry: boolean):
+  Result<void, "user_config_invalid" | "user_config_has_cursor_block" | "mcp_entry_missing"> {
+  if (!userConfig.ok) return err("user_config_invalid");
+  if (userConfig.value.configuredProviders.has("cursor")) return err("user_config_has_cursor_block");
+  return mcpEntry ? ok(undefined) : err("mcp_entry_missing");
+}
+
+export function probeConfig(config: Config): Config {
+  return { ...config, providers: { ...config.providers,
+    cursor: { ...config.providers.cursor, allowPaidModels: false, requestTimeoutMs: RUN_TIMEOUT_MS } } };
+}
+
+export const promptAllowed = (bytes: number): Result<void, "input_over_cap"> =>
+  bytes <= 64 * 1024 ? ok(undefined) : err("input_over_cap");
+
+const CHECK_POLICY = { checkPrompt: promptAllowed, stopOnBuiltinTool: true } as const;
+const isCounted = (kind: string): kind is keyof StartCounts => Object.hasOwn(START_CAPS, kind);
+
+/** The Cursor registry calls this wrapper after its own admission checks and before spawn. */
+export function cappedStarts(inner: CursorRunner, canStart: () => boolean = () => true) {
+  let counts = noStarts();
+  let capped = false;
+  const runner: CursorRunner = {
+    start: (form) => {
+      const { kind } = form;
+      if (capped || !canStart() || !isCounted(kind) || counts[kind] >= START_CAPS[kind]) {
+        capped = true;
+        return err("run_failed");
+      }
+      counts = { ...counts, [kind]: counts[kind] + 1 };
+      return inner.start(form);
+    },
+  };
+  return { runner, counts: () => counts, capped: () => capped };
+}
+
+export async function exercise(start: (step: Step) => Promise<boolean>, ledger: Pick<ReturnType<typeof cappedStarts>, "counts" | "capped">):
+  Promise<readonly StepReport[]> {
+  const report: StepReport[] = [];
+  for (const step of STEPS) {
+    const before = ledger.counts();
+    const passed = await start(step);
+    const after = ledger.counts();
+    let outcome: StepOutcome = "passed";
+    if (step === "paid_refusal" && (before.run !== after.run || before["mcp-list"] !== after["mcp-list"] ||
+        before["mcp-enable"] !== after["mcp-enable"])) outcome = "paid_counts_changed";
+    else if (ledger.capped()) outcome = "start_cap";
+    else if (!passed || after.run !== expectedRuns[step]) outcome = "check_failed";
+    report.push({ step, outcome, cliStarts: after, usageSource: outcome === "passed" ? usage[step] : "none" });
+    if (outcome !== "passed") break;
+  }
+  return report;
+}
+
+/** Admit only this client and a fixed number of sequential requests for its current step. */
+function controlIngress(server: Server) {
+  const [dispatch] = server.listeners("request");
+  let slot: { readonly key: string; left: number; busy: boolean } | undefined;
+  server.removeAllListeners("request");
+  server.on("request", (req: IncomingMessage, res: ServerResponse) => {
+    const current = slot;
+    if (dispatch === undefined || current === undefined || current.busy || current.left === 0 ||
+        req.method !== "POST" || req.url !== "/v1/messages" || req.headers["x-subswitch-probe"] !== current.key) {
+      res.writeHead(403, { connection: "close" }).end();
+      return;
+    }
+    current.left -= 1;
+    current.busy = true;
+    res.once("finish", () => { current.busy = false; });
+    dispatch.call(server, req, res);
+  });
+  return {
+    open: (step: Step) => {
+      const key = randomUUID();
+      slot = { key, left: admittedRequests[step], busy: false };
+      return key;
+    },
+    close: () => { slot = undefined; },
+  };
+}
+
+/** The dry check can supply a fixture or make the same fixture used by the tests. */
+async function dryFixture(scratch: string): Promise<string> {
+  const { writeFakeCursorAgent } = await import("../../test/helpers/cursor-fake-agent.js");
+  const { assistant, init, mcp, result, tool } = await import("../../test/fixtures/cursor-events.js");
+  const next = { ...init, session_id: "00000000-0000-4000-8000-000000000002" };
+  return writeFakeCursorAgent(scratch, { runs: {
+    [PLAIN_ASK]: { events: [init, assistant("ready"), result] },
+    [TOOL_ASK]: { events: [next, tool("mcpToolCall", "fixture-read", mcp("Read", { path: "./package.json" }))], hold: true },
+    [RESUME_ASK]: { events: [next, assistant("subswitch"), result] },
+  } });
+}
+
+async function runRelay(scratch: string, folder: string, args: LiveArguments, signal: AbortSignal,
+  fixture?: string): Promise<Result<readonly StepReport[], string>> {
+  const dry = args.mode === "dry-run";
+  const home = dry ? scratch : homedir();
+  const env = { ...(dry ? {} : process.env), HOME: home, XDG_CACHE_HOME: join(scratch, "cache") };
+  const binaryPath = dry ? fixture ?? await dryFixture(scratch) : undefined;
+  const isolated = loadConfig({ configPath: join(scratch, "probe.json"), globalConfigPath: false, env: {},
+    readFile: () => JSON.stringify({ providers: { cursor: {}, codex: { authFile: join(scratch, "absent.json") } } }) });
+  if (!isolated.ok) return err("config_failed");
+  let active: Step | undefined;
+  let caps = cappedStarts({ start: () => err("run_failed") });
+  const deps = buildDeps(probeConfig(isolated.value.config), { log: () => {} }, {
+    providerDeps: { cursor: { prepare: async (port) => {
+      const ready = await liveCursorDeps({ binaryPath, port }, env, home);
+      if (!ready.ok) return ready;
+      caps = cappedStarts(ready.value.runner, () => !signal.aborted && (active === "plain_stream" || active === "tool_round_trip"));
+      return ok({ stateDir: ready.value.stateDir, entryPath: MCP_ENTRY, probe: CHECK_POLICY, runnerFor: () => caps.runner });
+    } } },
+  });
+  if (!deps.ok) return err("config_failed");
+  // This check never dispatches to Claude or any other upstream route.
+  deps.value.forwardAnthropic.close?.();
+  const relay = createProxyServer({ ...deps.value, forwardAnthropic: (_req, res) => { res.writeHead(403).end(); }, resolve: (model) => {
+    const decision = deps.value.resolve(model);
+    return decision.kind === "resolved" && decision.target.provider === "cursor" ? decision : { kind: "invalid_qualified" };
+  } });
+  const ingress = controlIngress(relay);
+  try {
+    if (signal.aborted) return err("interrupted");
+    const listening = await listenServer(relay, 0, "127.0.0.1");
+    const address = relay.address();
+    if (!listening.ok || address === null || typeof address === "string") return err("listen_failed");
+    return ok(await exercise(async (step) => {
+      if (signal.aborted) return false;
+      const key = ingress.open(step);
+      active = step;
+      try {
+        const child = await nativeProcess(process.execPath, ["--import", import.meta.resolve("tsx"), CLIENT, String(address.port), step], {
+          cwd: folder, env: { SUBSWITCH_PROBE_ADMISSION: key }, signal, maxBytes: 4096,
+          timeoutMs: (RUN_TIMEOUT_MS + 5_000) * admittedRequests[step] + 1_000,
+        });
+        return child.code === 0 && child.failure === undefined;
+      } finally {
+        active = undefined;
+        ingress.close();
+      }
+    }, { counts: () => caps.counts(), capped: () => caps.capped() }));
+  } finally {
+    await closeProviders(deps.value.providers);
+    await closeWithCompletion((done) => { relay.close(done); relay.closeAllConnections(); }, "node_server");
+  }
+}
+
+export async function runCheck(args: LiveArguments, out: (line: string) => void, dryBinary?: string,
+  signal: AbortSignal = AbortSignal.timeout(6 * 60_000)): Promise<boolean> {
+  const fail = (code: string): false => { out(JSON.stringify({ success: false, code })); return false; };
+  if (!await privateFolder(args.evidenceRoot)) return fail("evidence_root_invalid");
+  const user = args.mode === "live" ? loadConfig({ cwd: ROOT, allowProjectPort: false }) :
+    loadConfig({ globalConfigPath: false, env: {}, configPath: "probe.json", readFile: () => "{}" });
+  const entry = await lstat(MCP_ENTRY).then((stat) => stat.isFile(), () => false);
+  const ready = preflight(user, entry);
+  if (!ready.ok) {
+    if (ready.error === "mcp_entry_missing") out(CURSOR_ERRORS.mcp_entry_missing.text);
+    return fail(ready.error);
+  }
+  let scratch: string | undefined;
+  let removed = true;
+  let report: Result<readonly StepReport[], string>;
+  try {
+    scratch = await mkdtemp(join(await realpath(tmpdir()), "subswitch-cursor-check-"));
+    const client = await prepareClientFolder(scratch, ROOT);
+    if (!client.ok) return fail(client.error);
+    out(`Client folder: ${client.value}`);
+    report = await runRelay(scratch, client.value, args, signal, dryBinary);
+  } catch {
+    return fail("check_failed");
+  } finally {
+    if (scratch !== undefined) removed = await rm(scratch, { recursive: true, force: true }).then(() => true, () => false);
+  }
+  if (!report.ok) return fail(report.error);
+  try {
+    const evidence = await mkdtemp(join(args.evidenceRoot, "cursor-check-"));
+    await writeFile(join(evidence, "report.json"), `${JSON.stringify(report.value, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+    out(`Report: ${evidence}/report.json`);
+  } catch {
+    return fail("report_failed");
+  }
+  if (!removed) return fail("cleanup_failed");
+  return report.value.length === STEPS.length && report.value.every(({ outcome }) => outcome === "passed");
+}
+
+if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const cancel = new AbortController();
+  const stop = () => cancel.abort();
+  const out = (line: string) => process.stdout.write(`${line}\n`);
+  for (const name of SIGNALS) process.on(name, stop);
+  try {
+    process.exitCode = await main(process.argv.slice(2), {
+      env: process.env, stdinIsTTY: process.stdin.isTTY === true, stdoutIsTTY: process.stdout.isTTY === true, ask: askLine, out,
+      wait: async (ms) => {
+        out(`Cooldown: ${ms / 1000} s.`);
+        return delay(ms, undefined, { signal: cancel.signal }).then(() => true, () => false);
+      },
+      run: (args) => runCheck(args, out, undefined, AbortSignal.any([cancel.signal, AbortSignal.timeout(6 * 60_000)])),
+    });
+  } finally {
+    for (const name of SIGNALS) process.off(name, stop);
+  }
+}

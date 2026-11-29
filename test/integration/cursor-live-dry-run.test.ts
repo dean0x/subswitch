@@ -1,0 +1,83 @@
+import assert from "node:assert/strict";
+import { readFileSync, readdirSync } from "node:fs";
+import { mkdtemp, mkdir, readFile, readdir, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { it, type TestContext } from "node:test";
+import { main, runCheck } from "../../e2e/gates/cursor-live-check.js";
+import { assistant, init, mcp, result, tool } from "../fixtures/cursor-events.js";
+import { writeFakeCursorAgent } from "../helpers/cursor-fake-agent.js";
+
+const plain = "Reply with the single word ready.";
+const ask = "Call Read with path ./package.json. Then reply with the exact tool result.";
+const resume = "Reply with the exact tool result and nothing else.";
+const fixture = async (t: TestContext, foreign = false) => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), "cursor-live-dry-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const evidence = join(root, "evidence");
+  await mkdir(evidence, { mode: 0o700 });
+  const binary = await writeFakeCursorAgent(root, { runs: {
+    [plain]: { events: foreign ? [init, tool("readToolCall", "fixture-read"),
+      tool("readToolCall", "fixture-read", {}, { error: { errorMessage: "Permission denied" } }), assistant("ready"), result]
+      : [init, assistant("ready"), result] },
+    [ask]: { events: [{ ...init, session_id: "00000000-0000-4000-8000-000000000002" },
+      tool("mcpToolCall", "fixture-request", mcp("Read", { path: "./package.json" }))], hold: true },
+    [resume]: { events: [{ ...init, session_id: "00000000-0000-4000-8000-000000000002" }, assistant("subswitch"), result] },
+  } });
+  const lines: string[] = [];
+  const out = (line: string) => {
+    lines.push(line);
+    if (!line.startsWith("Client folder: ")) return;
+    const client = line.slice("Client folder: ".length);
+    assert.deepEqual(readdirSync(client), ["package.json"]);
+    assert.equal(readFileSync(join(client, "package.json"), "utf8"), readFileSync(new URL("../../package.json", import.meta.url), "utf8"));
+  };
+  const run = () => main(["--dry-run", "--evidence-root", evidence], {
+    env: { CI: "true" }, stdinIsTTY: false, stdoutIsTTY: false,
+    ask: async () => assert.fail("The dry run must not ask for the live phrase."),
+    wait: async () => assert.fail("The dry run must not wait for the live cooldown."),
+    out, run: (args) => runCheck(args, out, binary),
+  });
+  const report = async (): Promise<unknown> => {
+    const folders = await readdir(evidence);
+    assert.equal(folders.length, 1);
+    const folder = folders[0];
+    assert.ok(folder);
+    return JSON.parse(await readFile(join(evidence, folder, "report.json"), "utf8"));
+  };
+  const trace = async () => (await readFile(join(root, "trace.jsonl"), "utf8")).trim().split("\n")
+    .map((line): { kind: string; cwd: string; stdin?: string; argv?: string[] } => JSON.parse(line));
+  return { run, report, trace, lines };
+};
+
+it("uses only the fake CLI, verifies a tool resume, and writes only fixed report fields", async (t) => {
+  const site = await fixture(t);
+  assert.equal(await site.run(), 0, site.lines.at(-1));
+  const trace = await site.trace();
+  const runs = trace.filter(({ kind }) => kind === "-p");
+  assert.equal(runs.length, 3);
+  assert.equal(trace.filter(({ kind }) => kind === "enable").length, 2);
+  assert.ok(trace.some(({ kind, cwd }) => kind === "term" && cwd === runs[1]?.cwd));
+  assert.equal(runs[2]?.cwd, runs[1]?.cwd);
+  assert.ok(runs[2]?.argv?.includes("--resume"));
+  assert.match(runs[2]?.stdin ?? "", /subswitch/);
+  const list = trace.filter(({ kind }) => kind === "list").length;
+  assert.ok(list > 0 && list <= 3);
+  assert.deepEqual(await site.report(), [
+    { step: "plain_stream", outcome: "passed", cliStarts: { run: 1, "mcp-list": 1, "mcp-enable": 1 }, usageSource: "result" },
+    { step: "tool_round_trip", outcome: "passed", cliStarts: { run: 3, "mcp-list": list, "mcp-enable": 2 }, usageSource: "estimate_then_result" },
+    { step: "paid_refusal", outcome: "passed", cliStarts: { run: 3, "mcp-list": list, "mcp-enable": 2 }, usageSource: "none" },
+  ]);
+  const scratch = site.lines.find((line) => line.startsWith("Client folder: "))?.slice("Client folder: ".length);
+  assert.ok(scratch);
+  await assert.rejects(readdir(join(scratch, "..")), { code: "ENOENT" });
+});
+
+it("stops the check on a non-bridge tool event and does not retry", async (t) => {
+  const site = await fixture(t, true);
+  assert.equal(await site.run(), 1);
+  assert.deepEqual(await site.report(), [
+    { step: "plain_stream", outcome: "check_failed", cliStarts: { run: 1, "mcp-list": 1, "mcp-enable": 1 }, usageSource: "none" },
+  ]);
+  assert.equal((await site.trace()).filter(({ kind }) => kind === "-p").length, 1);
+});

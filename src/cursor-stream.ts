@@ -88,6 +88,7 @@ interface CursorStreamOptions {
   readonly maxOutputTokens: number;
   readonly toolCallWindowMs: number;
   readonly toolNames: ReadonlySet<string>;
+  readonly stopOnBuiltinTool?: boolean;
   readonly expectedChatId?: string;
   /** Ask the process owner to stop the group. The owner logs only the fixed error event. */
   readonly stop: (stop: CursorStreamStop) => void;
@@ -285,7 +286,11 @@ export const createCursorStream = (options: CursorStreamOptions) => {
     const [kind, extra] = Object.keys(kinds);
     if (!metadata.success || kind === undefined || extra !== undefined) { fail("tool_not_allowed"); return; }
     const id = metadata.data.toolCallId;
-    if (isBuiltin(kind)) { watchBuiltin(kind, id, subtype, kinds[kind]); return; }
+    if (isBuiltin(kind)) {
+      if (options.stopOnBuiltinTool) fail("tool_not_allowed");
+      else watchBuiltin(kind, id, subtype, kinds[kind]);
+      return;
+    }
     const payload = (subtype === "started" ? started : completed).safeParse(kinds[kind]);
     if (!payload.success) { fail("tool_not_allowed"); return; }
     if (kind === "getMcpToolsToolCall") {

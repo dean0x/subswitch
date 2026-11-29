@@ -1,0 +1,117 @@
+import assert from "node:assert/strict";
+import { it } from "node:test";
+import { COOLDOWN_MS, LIVE_PHRASE, RUN_TIMEOUT_MS, cappedStarts, exercise, main, preflight, probeConfig, promptAllowed,
+  type MainIO, type StartCounts, type Step } from "../../e2e/gates/cursor-live-check.js";
+import { loadConfig } from "../../src/config.js";
+import type { CursorArgv, WorkspaceDir } from "../../src/cursor-runner.js";
+import { err } from "../../src/result.js";
+
+const live = ["--live", "--evidence-root", "/private-evidence"];
+const gates = async (overrides: Partial<MainIO>) => {
+  const seen: (string | number)[] = [];
+  const code = await main(live, {
+    env: {}, stdinIsTTY: true, stdoutIsTTY: true,
+    ask: async () => { seen.push("ask"); return LIVE_PHRASE; },
+    wait: async (ms) => { seen.push(ms); return true; },
+    out: (line) => { seen.push(line); },
+    run: async () => { seen.push("ran"); return true; }, ...overrides,
+  });
+  return { code, seen };
+};
+
+for (const [name, input] of [["CI", { env: { CI: "" } }], ["GITHUB_ACTIONS", { env: { GITHUB_ACTIONS: "true" } }],
+  ["stdin", { stdinIsTTY: false }], ["stdout", { stdoutIsTTY: false }]] as const) {
+  it(`refuses live without permission from ${name} before it asks`, async () => {
+    const { code, seen } = await gates(input);
+    assert.equal(code, 2);
+    assert.equal(seen.length, 1);
+    assert.match(String(seen[0]), /"code":"(?:ci|no_tty)"/);
+  });
+}
+
+it("refuses the wrong phrase before the cooldown or any work", async () => {
+  const { code, seen } = await gates({ ask: async () => "start" });
+  assert.equal(code, 2);
+  assert.deepEqual(seen, ['{"success":false,"code":"phrase_mismatch"}']);
+});
+
+it("does not start if the cooldown is interrupted", async () => {
+  const { code, seen } = await gates({ wait: async (ms) => { assert.equal(ms, 75_000); return false; } });
+  assert.equal(code, 2);
+  assert.deepEqual(seen, ["ask", '{"success":false,"code":"cooldown_interrupted"}']);
+});
+
+it("starts only after the phrase and the full cooldown", async () => {
+  const { code, seen } = await gates({});
+  assert.equal(code, 0);
+  assert.deepEqual(seen, ["ask", COOLDOWN_MS, "ran"]);
+});
+
+const load = (cursor?: object) => loadConfig({ configPath: "gate-test.json", globalConfigPath: false, env: {},
+  readFile: () => JSON.stringify(cursor === undefined ? {} : { providers: { cursor } }) });
+
+it("refuses the user Cursor block even if paid models are off", () => {
+  assert.deepEqual(preflight(load({ allowPaidModels: false }), true), { ok: false, error: "user_config_has_cursor_block" });
+});
+
+it("refuses a missing built MCP entry with a fixed code", () => {
+  assert.deepEqual(preflight(load(), false), { ok: false, error: "mcp_entry_missing" });
+});
+
+it("forces paid models off and bounds each request in the isolated config", () => {
+  const loaded = load({ allowPaidModels: true });
+  assert.ok(loaded.ok);
+  const config = probeConfig(loaded.value.config);
+  assert.equal(config.providers.cursor.allowPaidModels, false);
+  assert.equal(config.providers.cursor.requestTimeoutMs, RUN_TIMEOUT_MS);
+  assert.equal(loaded.value.config.providers.cursor.allowPaidModels, true);
+});
+
+it("refuses actual rendered prompt bytes only above 64 KiB", () => {
+  assert.deepEqual(promptAllowed(65_536), { ok: true, value: undefined });
+  assert.deepEqual(promptAllowed(65_537), { ok: false, error: "input_over_cap" });
+});
+
+const workspace = { cwd: "/fixture", configDir: "/fixture" } as WorkspaceDir;
+const forms: readonly (readonly [CursorArgv, number])[] = [
+  [{ kind: "run", workspace, model: "composer-2.5" }, 3], [{ kind: "mcp-list" }, 3], [{ kind: "mcp-enable", workspace }, 2],
+];
+for (const [form, limit] of forms) {
+  it(`rejects ${form.kind} start ${limit + 1} before it reaches the runner`, () => {
+    const starts: string[] = [];
+    const ledger = cappedStarts({ start: ({ kind }) => { starts.push(kind); return err("run_failed"); } });
+    for (let i = 0; i < limit; i++) assert.deepEqual(ledger.runner.start(form), err("run_failed"));
+    assert.deepEqual(ledger.runner.start(form), err("run_failed"));
+    assert.deepEqual(starts, Array.from({ length: limit }, () => form.kind));
+    assert.equal(ledger.capped(), true);
+  });
+}
+
+it("charges no CLI starts when the paid step tries to start a command", () => {
+  const ledger = cappedStarts({ start: () => assert.fail("A paid step must not reach the runner") }, () => false);
+  assert.deepEqual(ledger.runner.start({ kind: "mcp-list" }), err("run_failed"));
+  assert.deepEqual(ledger.counts(), { run: 0, "mcp-list": 0, "mcp-enable": 0 });
+  assert.equal(ledger.capped(), true);
+});
+
+it("never retries or continues after a failed step", async () => {
+  const steps: Step[] = [];
+  const report = await exercise(async (step) => { steps.push(step); return false; },
+    cappedStarts({ start: () => assert.fail("No CLI start expected") }));
+  assert.deepEqual(steps, ["plain_stream"]);
+  assert.equal(report[0]?.outcome, "check_failed");
+});
+
+it("refuses a paid step that changes any CLI count", async () => {
+  const steps: Step[] = [];
+  let counts: StartCounts = { run: 0, "mcp-list": 0, "mcp-enable": 0 };
+  const report = await exercise(async (step) => {
+    steps.push(step);
+    if (step === "plain_stream") counts = { run: 1, "mcp-list": 1, "mcp-enable": 1 };
+    if (step === "tool_round_trip") counts = { run: 3, "mcp-list": 2, "mcp-enable": 2 };
+    if (step === "paid_refusal") counts = { ...counts, "mcp-list": 3 };
+    return true;
+  }, { counts: () => counts, capped: () => false });
+  assert.deepEqual(steps, ["plain_stream", "tool_round_trip", "paid_refusal"]);
+  assert.equal(report[2]?.outcome, "paid_counts_changed");
+});

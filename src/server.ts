@@ -222,6 +222,7 @@ interface CursorStartup {
   readonly stateDir: string;
   readonly runnerFor: (folders: CursorFolders) => CursorRunner;
   readonly entryPath?: string;
+  readonly probe?: Parameters<typeof createCursorLeg>[0]["probe"];
 }
 
 const PROVIDER_SHUTDOWN_MS = 3000;
@@ -236,7 +237,7 @@ const createCursorProvider = (config: Config, logger: Logger, deps?: ProviderDep
     const inputs = await (deps?.prepare(port) ?? resolveLiveCursor(provider.binaryPath, process.env, homedir()));
     if (!inputs.ok) return inputs;
     if (closing !== undefined) return err("relay_shutting_down");
-    const { stateDir, runnerFor, entryPath } = inputs.value;
+    const { stateDir, runnerFor, entryPath, probe } = inputs.value;
     const workspaces = await prepareCursorWorkspaces(stateDir, port, {
       ...(entryPath === undefined ? {} : { entryPath }),
       onCleanupFault: () => logger.log("warn", CURSOR_ERRORS.state_folder.event),
@@ -251,7 +252,7 @@ const createCursorProvider = (config: Config, logger: Logger, deps?: ProviderDep
       removeWorkspace: workspaces.value.remove, conversations, usage });
     const runner = registeredRunner(runnerFor(workspaces.value.folders), registry);
     return ok(createCursorLeg({ provider, runner, registry, workspaces: workspaces.value, conversations,
-      preflight: createCursorMcpPreflight(runner, now), usage, logger }));
+      preflight: createCursorMcpPreflight(runner, now), usage, logger, probe }));
   };
   const dispatch = async (res: ServerResponse, run: (leg: ProviderHandler) => void | Promise<void>): Promise<void> => {
     if (res.destroyed || res.writableEnded) return;
