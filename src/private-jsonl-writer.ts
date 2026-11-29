@@ -17,8 +17,8 @@ export class PrivateJsonlWriter {
   private warned = false;
 
   constructor(private readonly options: PrivateJsonlWriterOptions, private readonly logger: Pick<Logger, "log">) {
-    const { directory, stem, maxBytes, fileCount } = options;
-    this.target = { directory, stem, extension: "jsonl", maxBytes, fileCount };
+    const { directory, stem, maxBytes, fileCount, privateRoot } = options;
+    this.target = { directory, stem, extension: "jsonl", maxBytes, fileCount, privateRoot };
   }
 
   record(value: object): void {

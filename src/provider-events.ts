@@ -46,6 +46,8 @@ export interface ProviderEvents<P extends ProviderId | "claude" | "openai" | "an
   readonly sseEventIgnored: `${P}_sse_event_ignored`;
   /** Cached input-token count from the upstream's terminal usage report. */
   readonly cacheTokens: `${P}_cache_tokens`;
+  readonly usageRecordingDropped: `${P}_usage_recording_dropped`;
+  readonly usageRecordingUnavailable: `${P}_usage_recording_unavailable`;
   /** Truncated conversation-key prefix, for verifying session stability. */
   readonly sessionKey: `${P}_session_key`;
   /** The configured base URL points at a host other than this provider's default. */
@@ -133,6 +135,8 @@ const scopedEvents = <P extends ProviderId | "claude" | "openai" | "anthropic">(
   sseUnparseableData: `${providerId}_sse_unparseable_data`,
   sseEventIgnored: `${providerId}_sse_event_ignored`,
   cacheTokens: `${providerId}_cache_tokens`,
+  usageRecordingDropped: `${providerId}_usage_recording_dropped`,
+  usageRecordingUnavailable: `${providerId}_usage_recording_unavailable`,
   sessionKey: `${providerId}_session_key`,
   baseUrlOverrideDetected: `${providerId}_base_url_override_detected`,
   insecureBaseUrlScheme: `${providerId}_insecure_base_url_scheme`,
