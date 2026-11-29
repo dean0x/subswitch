@@ -242,6 +242,13 @@ test("returns one tool call in a window, stops the group, and records estimated 
     [{ source: "estimate", outcome: "tool_use", inputTokens: 8000 + Math.ceil(bytes / 4) }]);
 });
 
+test("rejects a tool run that exits before the relay stops it", async (t) => {
+  const relay = await fixture(t, { runs: { early: { events: [init, mcpStart("alpha")], exit: 1 } } }, { toolCallWindowMs: 2000 });
+  await runFailed(await relay.post(request("early")));
+  assert.deepEqual(await relay.workspaces(), []);
+  assert.deepEqual((await relay.usage()).map(({ outcome, source }) => [outcome, source]), [["error", "estimate"]]);
+});
+
 test("resumes ordered tool results and reports late sibling names as not run", async (t) => {
   const relay = await fixture(t, { runs: {
     pair: { events: [init, mcpStart("alpha"), mcpStart("beta")], hold: true, onTerm: [mcpStart("late")] },
@@ -460,7 +467,7 @@ test("counts write cache and not read cache in the conversation budget", async (
 
 test("records and charges the stdin size of a near-1 MiB tool result in a stopped resume", async (t) => {
   const relay = await fixture(t, { runs: {
-    call: { events: [init, mcpStart("alpha")] }, large: { events: [init, mcpStart("beta")] },
+    call: { events: [init, mcpStart("alpha")], hold: true }, large: { events: [init, mcpStart("beta")], hold: true },
   } }, { maxConversationTokens: 10_000 });
   const first = request("call");
   const initial = await relay.post(first);

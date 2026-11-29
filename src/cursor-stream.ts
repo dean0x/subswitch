@@ -208,7 +208,6 @@ export const createCursorStream = (options: CursorStreamOptions) => {
   let deadline: number | undefined;
   let deadlineReached = false;
   let cancelAlarm: (() => void) | undefined;
-  let doneAtDeadline: (() => void) | undefined;
 
   const emit = (frame: { readonly type: string } & Readonly<Record<string, unknown>>, final = false): void => {
     const wire = `event: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`;
@@ -267,8 +266,6 @@ export const createCursorStream = (options: CursorStreamOptions) => {
       clearAlarm();
       options.stop({ type: "tool_use" });
     }
-    doneAtDeadline?.();
-    doneAtDeadline = undefined;
   };
 
   const watchBuiltin = (kind: Builtin, id: string, subtype: "started" | "completed", payload: unknown): void => {
@@ -390,20 +387,13 @@ export const createCursorStream = (options: CursorStreamOptions) => {
     transform(line: Line, _encoding, done) { accept(line); done(); },
     flush(done) {
       if (outcome !== undefined || !requireBuiltinDenials()) { done(); return; }
-      if (deadline !== undefined) {
-        const finish = (): void => {
-          if (outcome === undefined) complete("tool_use", usage ?? estimate());
-          done();
-        };
-        if (!deadlineReached && now() >= deadline) endWindow();
-        if (!deadlineReached) { doneAtDeadline = finish; return; }
-        finish();
-        return;
-      } else if (usage === undefined) fail("run_failed");
+      // Return held calls only when the relay requested the stop before stdout closed.
+      if (deadlineReached) complete("tool_use", usage ?? estimate());
+      else if (deadline !== undefined || usage === undefined) fail("run_failed");
       else complete("end_turn", usage);
       done();
     },
-    destroy(cause, done) { clearAlarm(); doneAtDeadline = undefined; done(cause); },
+    destroy(cause, done) { clearAlarm(); done(cause); },
   });
   return {
     parser: createLineParser(), translator,
