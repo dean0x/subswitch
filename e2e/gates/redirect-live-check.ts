@@ -31,6 +31,7 @@ const HOST = "127.0.0.1";
 const LOCAL_ANTHROPIC = `http://${HOST}:1`;
 const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 type Turn = "main" | "subagent";
+export type DryScenario = "cap" | "extra-main-message" | "extra-continuation-message" | "extra-result" | "extra-text";
 type LogProof = { readonly model: typeof SOURCE; readonly redirect: typeof MARKER };
 type Step = ({ readonly step: Turn } & Partial<LogProof> | {
   readonly step: "invalid_rule"; readonly rule?: typeof RULE; readonly sends: number;
@@ -67,17 +68,17 @@ const objectFromJson = (value: unknown): Record<string, unknown> | undefined => 
 const textEquals = (content: unknown, text: string): boolean => content === text || (Array.isArray(content) &&
   content.some(block => isPlainObject(block) && block["type"] === "text" && block["text"] === text));
 
-/** The first text block holds the child reply. Later blocks can hold client usage data. */
 export const childReturnedAnswer = (messages: unknown, callId: string, answer: string): boolean => {
   const last: unknown = Array.isArray(messages) ? messages.at(-1) : undefined;
-  if (!isPlainObject(last) || last["role"] !== "user" || !Array.isArray(last["content"])) return false;
-  return last["content"].some((block: unknown) => {
-    if (!isPlainObject(block) || block["type"] !== "tool_result" || block["tool_use_id"] !== callId ||
-      (block["is_error"] !== undefined && block["is_error"] !== false)) return false;
-    const content = block["content"];
-    const first: unknown = Array.isArray(content) ? content[0] : undefined;
-    return content === answer || (isPlainObject(first) && first["type"] === "text" && first["text"] === answer);
-  });
+  if (!isPlainObject(last) || last["role"] !== "user" || !Array.isArray(last["content"]) || last["content"].length !== 1) return false;
+  const [block]: readonly unknown[] = last["content"];
+  if (!isPlainObject(block) || block["type"] !== "tool_result" || block["tool_use_id"] !== callId ||
+    (block["is_error"] !== undefined && block["is_error"] !== false)) return false;
+  const content = block["content"];
+  if (content === answer) return true;
+  if (!Array.isArray(content) || content.length !== 1) return false;
+  const [text]: readonly unknown[] = content;
+  return isPlainObject(text) && text["type"] === "text" && text["text"] === answer;
 };
 
 class Probe {
@@ -131,10 +132,10 @@ class Probe {
     if (!isPlainObject(first)) return undefined;
     if (textEquals(first["content"], this.childPrompt) && this.started.has("main") && !this.started.has("subagent")) return "subagent";
     if (!textEquals(first["content"], this.mainPrompt)) return undefined;
-    if (!this.started.has("main")) return "main";
-    const assistant: unknown = messages.at(-2);
-    if (!this.started.has("subagent") || !isPlainObject(assistant) || assistant["role"] !== "assistant" ||
-      !Array.isArray(assistant["content"])) return undefined;
+    if (!this.started.has("main")) return messages.length === 1 ? "main" : undefined;
+    if (!this.started.has("subagent") || messages.length !== 3 || first !== messages[0]) return undefined;
+    const assistant: unknown = messages[1];
+    if (!isPlainObject(assistant) || assistant["role"] !== "assistant" || !Array.isArray(assistant["content"])) return undefined;
     const tools = assistant["content"].filter(block => isPlainObject(block) && block["type"] === "tool_use");
     const [agent] = tools;
     if (tools.length === 1 && isPlainObject(agent) && agent["name"] === "Agent" && typeof agent["id"] === "string" &&
@@ -157,7 +158,7 @@ class Probe {
 }
 
 const launch = (probe: Probe, args: LiveArguments, folder: string, home: string, port: number, signal: AbortSignal,
-  dryScenario?: "cap") => {
+  dryScenario?: DryScenario) => {
   const env = { PATH: process.env["PATH"] ?? "/usr/bin:/bin", HOME: home, CLAUDE_CONFIG_DIR: join(home, "config"),
     XDG_CONFIG_HOME: join(home, "config"), XDG_CACHE_HOME: join(home, "cache"), TMPDIR: join(home, "tmp"),
     ANTHROPIC_BASE_URL: `http://${HOST}:${port}`, ANTHROPIC_AUTH_TOKEN: probe.localAuth,
@@ -228,7 +229,7 @@ function probeServer(deps: ServerDeps, probe: Probe, counts: Counts): Server {
 }
 
 async function exercise(args: LiveArguments, scratch: string, steps: Step[], counts: Counts, out: Output, signal: AbortSignal,
-  dryScenario?: "cap"): Promise<boolean> {
+  dryScenario?: DryScenario): Promise<boolean> {
   const port = await freePort();
   if (port === DEFAULT_PORT) return false;
   const home = join(scratch, "home");
@@ -277,7 +278,7 @@ async function exercise(args: LiveArguments, scratch: string, steps: Step[], cou
   return !probe.refused && steps.every(step => step.ok);
 }
 
-export async function runCheck(args: LiveArguments, out: Output, dryScenario?: "cap"): Promise<boolean> {
+export async function runCheck(args: LiveArguments, out: Output, dryScenario?: DryScenario): Promise<boolean> {
   const steps: Step[] = [];
   const counts: Counts = { codexRequests: 0, codexAttempts: 0, stubReplies: 0 };
   const stop = new AbortController();

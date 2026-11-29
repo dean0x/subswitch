@@ -6,6 +6,9 @@ import { Agent as HttpsAgent } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
+import type { LiveArguments } from "../../e2e/gates/live-check-shared.js";
+import type { DryScenario } from "../../e2e/gates/redirect-live-check.js";
 
 const entry = new URL("../../e2e/gates/redirect-live-check.ts", import.meta.url);
 const pkg = new URL("../../package.json", import.meta.url);
@@ -14,7 +17,7 @@ const probe = async () => {
   return import("../../e2e/gates/redirect-live-check.js");
 };
 
-const runDry = async (t: TestContext, scenario?: "missing_file" | "cap") => {
+const runDry = async (t: TestContext, scenario?: "missing_file" | DryScenario) => {
   const { main, runCheck } = await probe();
   const evidenceRoot = await mkdtemp(join(await realpath(tmpdir()), "redirect-evidence-"));
   t.after(() => rm(evidenceRoot, { recursive: true, force: true }));
@@ -34,7 +37,7 @@ const runDry = async (t: TestContext, scenario?: "missing_file" | "cap") => {
     env: { CI: "true" }, stdinIsTTY: false, stdoutIsTTY: false,
     ask: async () => assert.fail("The dry run must not ask for approval."),
     out,
-    run: (args) => runCheck(args, out, scenario === "cap" ? "cap" : undefined),
+    run: (args) => runCheck(args, out, scenario === "missing_file" ? undefined : scenario),
   });
   assert.equal(network.mock.callCount(), 0);
   for (const folder of folders) await assert.rejects(lstat(folder), { code: "ENOENT" });
@@ -72,6 +75,18 @@ it("refuses the seventh Codex request before it reaches the upstream", async (t)
   assert.equal(report.steps[0]?.ok, true, "The fake client must receive the fixed local error.");
 });
 
+for (const [scenario, priorRequests] of [
+  ["extra-main-message", 0], ["extra-continuation-message", 2], ["extra-result", 2], ["extra-text", 2],
+] as const) {
+  it(`refuses ${scenario} before a Codex request`, async (t) => {
+    const { code, report } = await runDry(t, scenario);
+    assert.ok(typeof report === "object" && report !== null && "codexAttempts" in report && "codexRequests" in report);
+    assert.equal(report.codexAttempts, priorRequests);
+    assert.equal(report.codexRequests, priorRequests);
+    assert.equal(code, 1);
+  });
+}
+
 it("answers unmatched messages and count_tokens without an upstream socket", async (t) => {
   const https = t.mock.method(HttpsAgent.prototype, "createConnection", () => assert.fail("No HTTPS sockets in the dry run."));
   const http = t.mock.method(HttpAgent.prototype, "createConnection", () => assert.fail("No HTTP sockets in the dry run."));
@@ -89,10 +104,18 @@ it("requires the exact answer from the successful Agent call", async () => {
   const call = { type: "tool_result", tool_use_id: "call_child", content: answer };
   const check = (block: object) => childReturnedAnswer([{ role: "user", content: [block] }], "call_child", answer);
   assert.ok(check(call));
-  assert.ok(check({ ...call, content: [{ type: "text", text: answer }, { type: "text", text: "usage" }] }));
+  assert.ok(check({ ...call, content: [{ type: "text", text: answer }] }));
   assert.ok(!check({ ...call, is_error: true }));
   assert.ok(!check({ ...call, tool_use_id: "call_other" }));
   assert.ok(!check({ ...call, content: `The child did not return ${answer}.` }));
+});
+
+it("refuses extra text inside the Agent result", async () => {
+  const { childReturnedAnswer } = await probe();
+  const answer = "child-answer";
+  const content = [{ type: "text", text: answer }, { type: "text", text: "Extra text." }];
+  const messages = [{ role: "user", content: [{ type: "tool_result", tool_use_id: "call_child", content }] }];
+  assert.equal(childReturnedAnswer(messages, "call_child", answer), false);
 });
 
 it("removes the client folder and does not claim live evidence if the client fails", async (t) => {
@@ -103,19 +126,32 @@ it("removes the client folder and does not claim live evidence if the client fai
   } });
 });
 
+const liveIO = {
+  env: {}, stdinIsTTY: true, stdoutIsTTY: true, out: () => undefined,
+  ask: async () => assert.fail("The input gate must refuse before it asks."),
+  run: async () => assert.fail("The input gate must refuse before it runs anything."),
+};
+
 it("refuses live input under CI, without both TTYs, and with the wrong phrase", async () => {
   const { main } = await probe();
   const args = ["--live", "--evidence-root", "/unused"];
-  const io = {
-    env: {}, stdinIsTTY: true, stdoutIsTTY: true, out: () => undefined,
-    ask: async () => assert.fail("The input gate must refuse before it asks."),
-    run: async () => assert.fail("The input gate must refuse before it runs anything."),
-  };
-  assert.equal(await main(args, { ...io, env: { CI: "" } }), 2);
-  assert.equal(await main(args, { ...io, stdinIsTTY: false }), 2);
-  assert.equal(await main(args, { ...io, stdoutIsTTY: false }), 2);
-  assert.equal(await main(args, { ...io, ask: async (prompt) => {
+  assert.equal(await main(args, { ...liveIO, env: { CI: "" } }), 2);
+  assert.equal(await main(args, { ...liveIO, stdinIsTTY: false }), 2);
+  assert.equal(await main(args, { ...liveIO, stdoutIsTTY: false }), 2);
+  assert.equal(await main(args, { ...liveIO, ask: async (prompt) => {
     assert.match(prompt, /start the redirect live check: 6 Codex requests, no retries or refresh/);
     return "wrong phrase";
   } }), 2);
+});
+
+it("accepts the live cap phrase and passes the default evidence root to the run stub", async () => {
+  const { main } = await probe();
+  const seen: LiveArguments[] = [];
+  const code = await main(["--live"], {
+    ...liveIO,
+    ask: async () => "start the redirect live check: 6 Codex requests, no retries or refresh",
+    run: async args => { seen.push(args); return true; },
+  });
+  assert.equal(code, 0);
+  assert.deepEqual(seen, [{ mode: "live", evidenceRoot: fileURLToPath(new URL("../../e2e/gates", import.meta.url)) }]);
 });

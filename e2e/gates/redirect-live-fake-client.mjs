@@ -34,15 +34,20 @@ try {
   if (count.status !== 200 || count.body?.input_tokens !== 1 || (await turn(auxBody))?.type !== "text") process.exit(1);
 
   const mainMessage = user([{ type: "text", text: mainPrompt }]);
-  const first = await turn({ ...mainBody, messages: [mainMessage] });
+  const extraMessage = user("Extra message.");
+  const mainMessages = scenario === "extra-main-message" ? [mainMessage, extraMessage] : [mainMessage];
+  const first = await turn({ ...mainBody, messages: mainMessages });
   if (first?.type !== "tool_use" || first.name !== "Agent" || first.input?.subagent_type !== "redirect_probe" ||
     first.input.prompt !== agentPrompt) process.exit(1);
   const child = await turn({ model, max_tokens: 256, messages: [
     { role: "system", content: "Dry subagent system message." }, user([{ type: "text", text: first.input.prompt }]),
   ] });
   if (child?.type !== "text") process.exit(1);
-  const continuation = { ...mainBody, messages: [mainMessage, { role: "assistant", content: [first] },
-    user([{ type: "tool_result", tool_use_id: first.id, content: [{ type: "text", text: child.text }] }])] };
+  const resultBlocks = [{ type: "tool_result", tool_use_id: first.id, content: [{ type: "text", text: child.text }] }];
+  if (scenario === "extra-result") resultBlocks.push({ type: "tool_result", tool_use_id: "call_extra", content: "Extra result." });
+  if (scenario === "extra-text") resultBlocks.push({ type: "text", text: "Extra text." });
+  const history = scenario === "extra-continuation-message" ? [mainMessage, extraMessage] : [mainMessage];
+  const continuation = { ...mainBody, messages: [...history, { role: "assistant", content: [first] }, user(resultBlocks)] };
   const final = await turn(continuation);
   if (final?.type !== "text") process.exit(1);
 
