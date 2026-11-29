@@ -36,6 +36,49 @@ const missingFile = (): never => {
   throw error;
 };
 
+describe("modelRedirects config sources", () => {
+  const projectDir = "/fixture/project";
+  const projectPath = `${projectDir}/subswitch.config.json`;
+  const userPath = "/fixture/home/.config/subswitch/config.json";
+  const selectedPath = "/fixture/selected/config.json";
+  const rule = { "claude-opus-5-5": { target: "codex:sol" } };
+  const loadFiles = (files: Readonly<Record<string, unknown>>, env: LoadConfigOptions["env"] = {}) =>
+    loadConfig({
+      env, cwd: projectDir, homeDir: "/fixture/home",
+      readFile: path => Object.hasOwn(files, path) ? JSON.stringify(files[path]) : missingFile(),
+    });
+
+  for (const [name, modelRedirects] of Object.entries({ rule, "empty object": {}, "empty array": [], null: null })) {
+    it(`refuses a project ${name} and names only modelRedirects`, () => {
+      const result = loadFiles({ [projectPath]: { modelRedirects } });
+      assert.ok(!result.ok && result.error.kind === "translate");
+      assert.match(result.error.message, /^modelRedirects not allowed in project configuration at /);
+      assert.doesNotMatch(result.error.message, /claude-opus-5-5|codex:sol/);
+    });
+  }
+
+  it("loads the same rule from the user and selected config files", () => {
+    const user = loadFiles({ [userPath]: { modelRedirects: rule } });
+    const selected = loadFiles({ [selectedPath]: { modelRedirects: rule } }, { SUBSWITCH_CONFIG: selectedPath });
+    assert.ok(user.ok && selected.ok);
+    const expected = { "claude-opus-5-5": { target: "codex:sol", enabled: true } };
+    assert.deepEqual(user.value.config.modelRedirects, expected);
+    assert.deepEqual(selected.value.config.modelRedirects, expected);
+  });
+
+  for (const [role, aliases] of Object.entries({
+    key: { "claude-opus-5-5": "gpt-6.2-sol" },
+    target: { fast: "claude-opus-5-5" },
+  })) {
+    it(`refuses a reserved Codex alias ${role} even with a redirect for that name`, () => {
+      const file = { modelRedirects: rule, providers: { codex: { aliases } } };
+      const result = loadFiles({ [userPath]: file });
+      assert.ok(!result.ok && result.error.kind === "translate");
+      assert.match(result.error.message, new RegExp(`providers\\.codex\\.aliases: alias ${role}s matching`));
+    });
+  }
+});
+
 describe("Together config sources", () => {
   for (const [label, together] of [
     ["TP-5 loopback host", { baseUrl: "http://127.0.0.1:4142/v1" }],
