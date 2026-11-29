@@ -10,7 +10,7 @@ import { createKimiNativeStore } from "./kimi-native-store.js";
 import { createKimiHandler } from "./kimi-handler.js";
 import http from "node:http";
 import { existsSync } from "node:fs";
-import type { IncomingMessage, Server } from "node:http";
+import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { toAnthropicErrorBody, SYNTHESIZED_HEADER, SYNTHESIZED_MARKER } from "./errors.js";
 import { applyInboundPolicy, hostGateVerdict, SERVER_TUNING } from "./inbound-policy.js";
 import { type Result, ok, err } from "./result.js";
@@ -106,12 +106,13 @@ const createCodexProvider = (config: Config, logger: Logger, auth: ProviderAuth<
  * The deps of each provider that read a credential store, run a program or read the
  * environment. Every provider id needs an entry, so a new provider must state its deps.
  * The integration test harness uses absent auth files for Codex and Claude by default.
- * The default test fakes refuse Together and Kimi store calls.
+ * The default test fakes refuse Together and Kimi store calls and Cursor starts.
  */
 export interface ProviderDepsById {
   readonly codex: undefined;
   readonly together: TogetherKeyReaderDeps;
   readonly kimi: KimiStoreDeps;
+  readonly cursor: { readonly start: () => never };
 }
 
 /** Injected provider deps, by provider id. buildDeps uses the live deps for a missing entry. */
@@ -145,6 +146,16 @@ const createKimiProvider = (config: Config, logger: Logger, deps: KimiStoreDeps)
       now: deps.now, logger }),
     cache: new ReasoningCache(maxEntries, maxBytes, true),
   });
+};
+
+const cursorNotOptedInHandler = notOptedInHandler("Cursor", "cursor");
+
+const replyCursorUnavailable = (res: ServerResponse): void =>
+  respondJson(res, 503, toAnthropicErrorBody("api_error", "Cursor is not available in this build."));
+
+const cursorUnavailableHandler: ProviderHandler = {
+  handleMessages: async (_req, res) => { replyCursorUnavailable(res); },
+  handleCountTokens: (_req, res) => { replyCursorUnavailable(res); },
 };
 
 /**
@@ -181,6 +192,7 @@ type CredentialUrl = Pick<Parameters<typeof vetCredentialUrl>[0],
 };
 
 const CREDENTIAL_URLS: CredentialKindTable<readonly CredentialUrl[]> = {
+  "cli-signin": () => [],
   "oauth-file": ({ baseUrl, defaultHost, oauthTokenUrl, defaultOauthHost, allowInsecureBaseUrl, hostOptIn, requireHttps }) => [
     { url: baseUrl, expectedHost: defaultHost, key: "baseUrl", allowOverride: allowInsecureBaseUrl, hostOptIn, refreshToken: false,
       requireHttps },
@@ -311,6 +323,7 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
       // Without the block, the fixed local error makes no store and reads no credential, file or network.
       kimi: config.providers.kimi.optedIn ? createKimiProvider(config, logger, kimiDeps ?? liveKimiStoreDeps())
         : notOptedInHandler("Kimi", "kimi"),
+      cursor: config.providers.cursor.optedIn ? cursorUnavailableHandler : cursorNotOptedInHandler,
     },
     togetherEnv: keyReaderDeps.env,
     resolve: (name) => resolveModelFromTable(table, name),
@@ -369,6 +382,7 @@ const buildHealthBody = (
         ...(d.active ? withCredential<{ configured: boolean; keySource?: "env" | null }>(credential, {
           "oauth-file": ({ authFile }) => ({ configured: existsSync(authFile) }),
           "native-keychain": () => ({ configured: true }),
+          "cli-signin": () => ({ configured: true }),
           "api-key": () => {
             const configured = envKeyPresent(env);
             return { configured, keySource: configured ? "env" : null };
@@ -713,6 +727,11 @@ export const createProxyServer = (deps: ServerDeps): Server => {
           // Fold canonical id into route log field: "codex:messages:gpt-5.6-sol"
           route = `${decision.provider}:${decision.endpoint}:${decision.model}`;
           if (ingest.value.kind === "over_window") {
+            if (decision.provider === "cursor" && !config.providers.cursor.optedIn) {
+              cursorNotOptedInHandler.reply(res);
+              drainRejectedUpload(req);
+              return;
+            }
             // The relay is the origin on the translated leg — it cannot translate a body
             // it cannot hold.  413 is authoritative here, not relay-invented (ADR-010):
             // the origin (subswitch) genuinely cannot process this request.

@@ -61,7 +61,7 @@ describe("Kimi registry entries", () => {
   };
 
   it("adds kimi after codex and together, so codex stays first", () => {
-    assert.deepEqual([...PROVIDER_IDS], ["codex", "together", "kimi"]);
+    assert.deepEqual(PROVIDER_IDS.slice(0, 3), ["codex", "together", "kimi"]);
   });
 
   it("routes each Kimi id to the Kimi leg by bare id and by the kimi: qualifier", () => {

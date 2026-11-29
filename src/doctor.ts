@@ -70,7 +70,8 @@ export type DoctorAuthInspection =
       readonly kind: "native-keychain";
       readonly loginCommand: string;
       readonly result: Result<{ readonly modifiedAtMs: number }, KeychainReadError | "probe_unavailable">;
-    };
+    }
+  | { readonly kind: "cli-signin" };
 
 /** The Codex summary as a neutral row. inspectAuthFile and AuthInspection stay Codex's own. */
 const codexAuthRow = (info: AuthInspection): DoctorAuthRow => ({
@@ -165,6 +166,7 @@ export const PROVIDER_AUTH_INSPECTORS: {
   codex: inspectCodexAuth,
   together: inspectTogetherKey,
   kimi: inspectKimiAuth,
+  cursor: async ({ optedIn }) => ({ kind: optedIn ? "cli-signin" : "not-opted-in" }),
 };
 
 // ---------------------------------------------------------------------------
@@ -392,7 +394,9 @@ export const runDoctor = async (
   io.write(row("logLevel:", config.logLevel));
   io.write(row("anthropic.baseUrl:", config.anthropic.baseUrl));
   for (const id of PROVIDER_IDS) {
-    io.write(row(`${id}.baseUrl:`, providerConfigFor(config, id).baseUrl));
+    const credential = providerConfigFor(config, id);
+    if (credential.kind !== "cli-signin") io.write(row(`${id}.baseUrl:`, credential.baseUrl));
+    else if (credential.active) io.write(row(`${id}.binary:`, credential.binaryPath ?? "(not set)"));
   }
 
   // Build the routing table once for display and agent-scan. The displayed alias table
@@ -510,6 +514,10 @@ export const runDoctor = async (
       case "oauth-file": return oauthFileCheck(id, inspection, optedIn);
       case "api-key": return apiKeyCheck(id, inspection, optedIn);
       case "native-keychain": return nativeKeychainCheck(id, inspection, optedIn);
+      case "cli-signin": return {
+        lines: [row(`${id} auth:`, pc.dim("not checked"))],
+        failed: false, credentialUsable: false,
+      };
     }
   };
 
@@ -520,11 +528,11 @@ export const runDoctor = async (
 
   // Resolve provider hosts up front so the probes can all be issued in parallel.
   // Only URL parsing is guarded here; a probe rejection must never be swallowed.
-  const providerHosts = runtimeProviders.map(({ id, credential: { baseUrl, active } }) => {
-    // A provider without its block gets no probe.
-    if (!active) return { id, host: "" };
+  const providerHosts = runtimeProviders.map(({ id, credential }) => {
+    // A provider without its block or a network host gets no probe.
+    if (!credential.active || credential.kind === "cli-signin") return { id, host: "" };
     try {
-      return { id, host: new URL(baseUrl).hostname };
+      return { id, host: new URL(credential.baseUrl).hostname };
     } catch {
       // Unreachable: z.url() validated the URL at config parse time.
       return { id, host: "" };
@@ -614,7 +622,7 @@ export const runDoctor = async (
 
   // A pin to a key or Keychain provider fails the check if its credential is absent.
   const pinNeedsKey: CredentialKindTable<boolean> = {
-    "oauth-file": () => false, "api-key": () => true, "native-keychain": () => true,
+    "oauth-file": () => false, "api-key": () => true, "native-keychain": () => true, "cli-signin": () => false,
   };
   const keyRequiredProviders = new Set(runtimeProviders.filter(({ credential }) => withCredential(credential, pinNeedsKey)).map(({ id }) => id));
   const agentFindings = checkAgentModels(fileTexts, table, providersWithCredentials, MODEL_REGISTRY, keyRequiredProviders);

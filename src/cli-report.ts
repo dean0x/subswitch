@@ -11,6 +11,7 @@ const BANNER_HOST: CredentialKindTable<string> = {
       return baseUrl;
     }
   },
+  "cli-signin": () => "Cursor CLI",
 };
 
 export const formatProviderBanner = (id: ProviderId, modelCount: number, credential: ProviderRuntimeConfig): string => {

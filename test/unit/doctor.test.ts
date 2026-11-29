@@ -171,6 +171,33 @@ const allPassIO = (lines: string[]) => ({
   readTextFile: async (): Promise<string> => "",
 });
 
+it("reports Cursor as not turned on without an auth file, binary, URL or TLS row", async () => {
+  const lines: string[] = [];
+  const exit = await runDoctor(defaultConfig(), "inline-test.json", true, allPassIO(lines));
+
+  assert.equal(exit, 0);
+  assert.match(lines.join("\n"), /cursor auth:\s+not turned on/);
+  assert.doesNotMatch(lines.join("\n"), /cursor(?:\.authFile|\.binary|\.baseUrl| TLS):/);
+});
+
+it("shows the configured Cursor binary without a TLS probe or sign-in claim", async () => {
+  const lines: string[] = [];
+  const loaded = loadConfig({ env: {}, configPath: "inline-test.json",
+    readFile: () => '{"providers":{"cursor":{"binaryPath":"/fixture/bin/agent"}}}' });
+  assert.ok(loaded.ok);
+  const { config, configuredProviders } = loaded.value;
+  const hosts: string[] = [];
+  const exit = await runDoctor(config, "inline-test.json", true, {
+    ...allPassIO(lines), tlsConnect: async (host) => { hosts.push(host); return { kind: "reachable" }; },
+  }, configuredProviders);
+
+  assert.equal(exit, 0);
+  assert.match(lines.join("\n"), /cursor\.binary:\s+\/fixture\/bin\/agent/);
+  assert.match(lines.join("\n"), /cursor auth:\s+not checked/);
+  assert.doesNotMatch(lines.join("\n"), /cursor(?:\.authFile|\.baseUrl| TLS):/);
+  assert.deepEqual(hosts.sort(), ["api.anthropic.com", "api.together.ai", "chatgpt.com"]);
+});
+
 const keychainDoctor = async (active: boolean, stdout: string | undefined, loginCommand: string = keychainCredential.loginCommand) => {
   const loaded = loadConfig({ configPath: "fixture", readFile: () => active ? '{"providers":{"codex":{}}}' : "{}", env: {} });
   assert.ok(loaded.ok);

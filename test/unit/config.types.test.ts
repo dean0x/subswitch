@@ -17,6 +17,7 @@ const credentialKindsRequireHandlers = (credential: Credential): string => {
   const existingKinds = {
     "oauth-file": (source: Extract<typeof credential, { kind: "oauth-file" }>) => source.authFile,
     "api-key": (source: Extract<typeof credential, { kind: "api-key" }>) => source.envName,
+    "cli-signin": (source: Extract<typeof credential, { kind: "cli-signin" }>) => source.loginCommand,
   };
   // @ts-expect-error a table without a native-keychain handler must not compile.
   const missingKind: CredentialKindTable<string> = existingKinds;
@@ -50,9 +51,11 @@ const codexSlice: CodexProviderConfig = {
   allowInsecureBaseUrl: false,
 };
 
-const providerConfigsIsTotalOverProviderId = (together: ProviderConfigs["together"], kimi: ProviderConfigs["kimi"]): void => {
+const providerConfigsIsTotalOverProviderId = (
+  together: ProviderConfigs["together"], kimi: ProviderConfigs["kimi"], cursor: ProviderConfigs["cursor"],
+): void => {
   // A record covering every ProviderId is the only accepted shape.
-  const complete: ProviderConfigs = { codex: codexSlice, together, kimi };
+  const complete: ProviderConfigs = { codex: codexSlice, together, kimi, cursor };
   void complete;
 
   // @ts-expect-error a ProviderId with no slice must not compile.

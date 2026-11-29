@@ -379,18 +379,27 @@ const KimiProviderSchema = z.strictObject({
   return resolved;
 });
 
-/**
- * Per-provider file schemas, keyed by ProviderId.
- *
- * `satisfies` against a mapped type over the closed union checks an object literal
- * in BOTH directions: a missing ProviderId key fails the constraint, and a key that
- * is not a ProviderId is an excess property. Adding a provider id without adding a
- * schema — or adding a schema under a misspelled id — is a compile error here.
- */
+const CursorProviderSchema = z.strictObject({
+  binaryPath: z.string().refine((path) => isAbsolute(path) && !path.includes("\0"), {
+    message: "use an absolute binary path without a null byte",
+  }).optional(),
+  allowPaidModels: z.boolean().default(false),
+  requestTimeoutMs: z.number().int().positive().max(2_147_483_647).default(600_000),
+  streamIdleTimeoutMs: z.number().int().positive().max(2_147_483_647).default(300_000),
+  maxRunOutputTokens: z.number().int().positive().default(32_000),
+  maxConversationTokens: z.number().int().positive().default(2_000_000),
+  toolCallWindowMs: z.number().int().positive().max(2_000).default(150),
+  maxConversations: z.number().int().positive().default(32),
+  conversationIdleMs: z.number().int().positive().max(2_147_483_647).default(14_400_000),
+  maxConcurrentRuns: z.number().int().positive().default(4),
+}).prefault({});
+
+/** Per-provider file schemas. The closed provider set requires one schema per id. */
 const PROVIDER_SCHEMAS = {
   codex: z.preprocess((raw) => injectKind(raw, "codex"), CodexProviderSchema).prefault({ kind: "codex" }),
   together: z.preprocess((raw) => injectKind(raw, "together"), TogetherProviderSchema).prefault({ kind: "together" }),
   kimi: z.preprocess((raw) => injectKind(raw, "kimi"), KimiProviderSchema).prefault({ kind: "kimi" }),
+  cursor: CursorProviderSchema,
 } satisfies { readonly [K in ProviderId]: z.ZodType };
 
 const ProvidersSchema = z.object(PROVIDER_SCHEMAS).prefault({});
@@ -535,6 +544,7 @@ interface ProviderConfigShape {
   readonly codex: CodexProviderConfig;
   readonly together: TogetherProviderConfig;
   readonly kimi: KimiProviderConfig;
+  readonly cursor: CursorProviderConfig;
 }
 
 export type TogetherProviderConfig = Readonly<Omit<z.infer<typeof TogetherProviderSchema>, "kind">>;
@@ -544,6 +554,10 @@ export type TogetherProviderConfig = Readonly<Omit<z.infer<typeof TogetherProvid
  * only when a `providers.kimi` block is in the user configuration or in SUBSWITCH_CONFIG.
  */
 export type KimiProviderConfig = Readonly<Omit<z.infer<typeof KimiProviderSchema>, "kind">> & {
+  readonly optedIn: boolean;
+};
+
+export type CursorProviderConfig = Readonly<z.infer<typeof CursorProviderSchema>> & {
   readonly optedIn: boolean;
 };
 
@@ -632,6 +646,11 @@ export type Credential =
       readonly keychainAccount: string;
       readonly loginCommand: string;
       readonly renewal: "none";
+    }
+  | {
+      readonly kind: "cli-signin";
+      readonly binaryPath?: string;
+      readonly loginCommand: string;
     };
 
 type CredentialKind = Credential["kind"];
@@ -645,6 +664,7 @@ export const withCredential = <R>(credential: Credential, table: CredentialKindT
     case "oauth-file": return table["oauth-file"](credential);
     case "api-key": return table["api-key"](credential);
     case "native-keychain": return table["native-keychain"](credential);
+    case "cli-signin": return table["cli-signin"](credential);
   }
 };
 
@@ -720,6 +740,13 @@ const PROVIDER_CONFIG_ACCESSORS: Readonly<Record<ProviderId, (config: Config) =>
     active: config.providers.kimi.optedIn,
     ...kimiCredentialFor(config.providers.kimi),
   }),
+  cursor: ({ providers: { cursor } }) => ({
+    displayName: "Cursor CLI",
+    active: cursor.optedIn,
+    kind: "cli-signin",
+    loginCommand: "agent login",
+    ...(cursor.binaryPath === undefined ? {} : { binaryPath: cursor.binaryPath }),
+  }),
 };
 
 /**
@@ -744,6 +771,7 @@ export const aliasesByProvider = (config: Config): AliasesByProvider => ({
   codex: config.providers.codex.aliases,
   together: config.providers.together.aliases,
   kimi: config.providers.kimi.aliases,
+  cursor: {},
 });
 
 // ---------------------------------------------------------------------------
@@ -974,6 +1002,7 @@ const PROVIDER_RESOLVERS: {
     reasoningCache: file.reasoningCache,
     optedIn,
   }),
+  cursor: (file, optedIn) => ({ ...file, optedIn }),
 };
 
 /**
@@ -1004,6 +1033,7 @@ export const resolveConfig = (file: FileConfig, configuredProviders: ReadonlySet
     codex: PROVIDER_RESOLVERS.codex(file.providers.codex, configuredProviders.has("codex")),
     together: PROVIDER_RESOLVERS.together(file.providers.together, configuredProviders.has("together")),
     kimi: PROVIDER_RESOLVERS.kimi(file.providers.kimi, configuredProviders.has("kimi")),
+    cursor: PROVIDER_RESOLVERS.cursor(file.providers.cursor, configuredProviders.has("cursor")),
   },
   limits: {
     maxBufferedBodyBytes: file.limits.maxBufferedBodyBytes,
@@ -1092,10 +1122,9 @@ const detectConfiguredProviders = (raw: unknown): ReadonlySet<ProviderId> => {
 
 /**
  * Dotted keys that a project `subswitch.config.json` can not set: explicit profiles
- * and routes, the whole Together block (it selects a paid key and its host), the whole
- * Kimi block (its presence turns on a sign-in route, and it selects the region, the
- * credential file and the hosts), every
- * sign-in address, every key that selects a credential file or folder, and every
+ * and routes, the Together block (it selects a paid key and its host), the Kimi and
+ * Cursor blocks (they turn on sign-in routes), every sign-in address, every key
+ * that selects a credential file or folder, and every
  * `allowInsecureBaseUrl` opt-in. Only the user configuration or a
  * file selected with SUBSWITCH_CONFIG sets them, so a file in the current folder can
  * not change where subswitch sends a sign-in or which credential it loads.
@@ -1109,6 +1138,7 @@ const PROJECT_REFUSED_KEYS: readonly string[] = [
   "routes",
   "providers.together",
   "providers.kimi",
+  "providers.cursor",
   "anthropic.baseUrl",
   "anthropic.allowInsecureBaseUrl",
   ...PROVIDER_IDS.flatMap(id => [
@@ -1135,7 +1165,7 @@ const PROJECT_REFUSED_KEYS: readonly string[] = [
  *   2. `SUBSWITCH_CONFIG` env var (tilde-expanded)
  *   3. implicit user config merged under `<cwd>/subswitch.config.json` (permitted project fields win)
  *
- * Profiles, routes, the Together and Kimi blocks, sign-in addresses, credential file and folder
+ * Profiles, routes, the Together, Kimi and Cursor blocks, sign-in addresses, credential file and folder
  * keys, and the `allowInsecureBaseUrl` opt-ins (PROJECT_REFUSED_KEYS) require a user
  * or explicit config. Project files that declare any of these keys fail before the
  * merge, even for empty values.

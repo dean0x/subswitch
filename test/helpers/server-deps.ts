@@ -22,7 +22,7 @@ const refusingKimiDeps = (refused: string[]): KimiStoreDeps => {
   return { openStore: () => store, fetch: async () => refuse("fetch"), now: () => refuse("now") };
 };
 
-/** The default test deps: each one records a store call in `refused` and throws. */
+/** The default test deps record each store call or Cursor start in `refused` and throw. */
 export const refusingProviderDeps = (refused: string[]): ProviderDepsById => ({
   codex: undefined,
   together: {
@@ -34,6 +34,12 @@ export const refusingProviderDeps = (refused: string[]): ProviderDepsById => ({
     },
   },
   kimi: refusingKimiDeps(refused),
+  cursor: {
+    start: () => {
+      refused.push("cursor.start");
+      throw new Error("Unexpected Cursor start: inject the Cursor deps");
+    },
+  },
 });
 
 type TestOptions = NonNullable<Parameters<typeof buildDeps>[2]> & { readonly refusedStoreCalls?: string[] };

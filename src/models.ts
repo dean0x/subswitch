@@ -7,7 +7,7 @@ import { KIMI_MODELS } from "./kimi-models.js";
 // ---------------------------------------------------------------------------
 
 /** Closed tuple of all supported provider identifiers. Codex stays first; a new id goes last. */
-export const PROVIDER_IDS = ["codex", "together", "kimi"] as const;
+export const PROVIDER_IDS = ["codex", "together", "kimi", "cursor"] as const;
 /**
  * Discriminator for provider-specific handler dispatch. A closed union ensures
  * `Record<ProviderId, ProviderHandler>` is a compile-time completeness proof
@@ -694,7 +694,8 @@ export const buildRoutingTable = (
  * This is the ONLY constructor of ModelResolution. Phase D's decideRoute calls this
  * and never does name-matching itself (ADR-005: resolution strictly before dispatch).
  *
- * Resolution order — exactly five rules, in this order:
+ * The Cursor qualifier owns its namespace. It does not use registry ids or aliases.
+ * For all other model names, resolution follows these rules:
  *
  * 1. Exact id in byId → resolved. Canonical ids ALWAYS win; no alias can hijack one.
  * 2. Configured alias or otherwise-unclaimed declared target → resolved (one hop).
@@ -708,6 +709,10 @@ export const buildRoutingTable = (
  * contains a colon (e.g. "llama3:8b") wins without ever reaching rule 3.
  */
 export const resolveModel = (table: RoutingTable, name: string): ModelResolution => {
+  if (name.startsWith("cursor:")) {
+    return { kind: "resolved", target: { id: name.slice("cursor:".length), provider: "cursor" } };
+  }
+
   // Rule 1: exact id — ALWAYS wins (ADR-005)
   const exactProvider = table.byId.get(name);
   if (exactProvider !== undefined) {
