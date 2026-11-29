@@ -219,6 +219,13 @@ for (const [label, list, timeout] of [
   });
 }
 
+test("refuses a new chat when MCP enable fails and removes its workspace", async (t) => {
+  const relay = await fixture(t, { enable: { exit: 1 }, runs: { enable: success("unexpected reply") } });
+  await issue(await relay.post(request("enable")), 503, "api_error", "Cursor CLI could not complete its MCP checks.");
+  assert.deepEqual(relay.forms.map(({ kind }) => kind), ["mcp-list", "mcp-enable"]);
+  assert.deepEqual(await relay.workspaces(), []);
+});
+
 test("stops the MCP list child at its own deadline", { timeout: 14_000 }, async (t) => {
   const relay = await fixture(t, { list: { hold: true } }, { requestTimeoutMs: 12_000 });
   const reply = await relay.post(request("list"), undefined, AbortSignal.timeout(13_000));
