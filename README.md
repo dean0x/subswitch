@@ -611,6 +611,8 @@ that `SUBSWITCH_CONFIG` names. A project `subswitch.config.json` that sets
 
 > **The Cursor route is off by default.** Without a `providers.cursor` block, a valid
 > `cursor:` name gets a local 400. SubSwitch does not start the CLI or fall back to Anthropic.
+> If a body exceeds `limits.maxBufferedBodyBytes` and `model` is not its first field,
+> SubSwitch streams the body to Anthropic unmodified.
 
 This route is for Claude Code, not the Codex client. Only macOS Cursor CLI sign-in has
 live evidence. See the [Cursor live check](e2e/gates/README.md#cursor-live-check)
@@ -1083,7 +1085,7 @@ All keys and their defaults:
 | `providers.cursor.maxConversations` | `32` | Maximum retained Cursor conversations per relay. |
 | `providers.cursor.conversationIdleMs` | `14400000` (4 h) | Idle age after which a Cursor conversation cannot resume. |
 | `providers.cursor.maxConcurrentRuns` | `4` | Maximum concurrent Cursor inference requests per relay. |
-| `limits.maxBufferedBodyBytes` | `33554432` (32 MiB) | Maximum request body bytes the relay buffers. A larger body streams to Anthropic unmodified. On an enabled translated route (Codex, Together, Kimi, or Cursor), it gets `413 request_too_large`. |
+| `limits.maxBufferedBodyBytes` | `33554432` (32 MiB) | Maximum request body bytes the relay buffers. For a larger body, the relay can identify the model only if `model` is the first field. If the relay cannot identify the model or the request routes to Anthropic, the body streams to Anthropic unmodified. If the request routes to an enabled translated provider (Codex, Together, Kimi, or Cursor), the relay returns `413 request_too_large`. |
 | `limits.pingIntervalMs` | `15000` (15 s) | Interval between SSE ping frames sent to clients during long Codex streams |
 | `codexIngress.enabled` | `false` | Enable the reserved native Codex ingress endpoints. |
 | `codexIngress.subscriptionBaseUrl` | `"https://chatgpt.com/backend-api/codex"` | Native Codex subscription upstream. |
