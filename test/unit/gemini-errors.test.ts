@@ -16,8 +16,7 @@ it("sets the account latch for a reported TOS violation and for an unparsed 403"
   }
 });
 
-it("maps reported reasons and other statuses to fixed replies without a block", () => {
-  const latch = createGeminiAccountBlockLatch();
+it("maps reported reasons to fixed replies and blocks on every 403", () => {
   for (const [status, reason, code, expectedStatus, message] of [
     [403, "UNSUPPORTED_CLIENT", "UNSUPPORTED_CLIENT", 403, "Gemini refused this client. Check for a Subswitch update."],
     [403, "VALIDATION_REQUIRED", "VALIDATION_REQUIRED", 403, "Gemini requires account validation. Open `agy` in your own Terminal."],
@@ -26,11 +25,12 @@ it("maps reported reasons and other statuses to fixed replies without a block", 
     [401, "FAKE-UPSTREAM-DETAIL", "sign_in_again", 401, "The Gemini sign-in is not usable. Sign in again with `agy` in your own Terminal."],
     [599, "FAKE-UPSTREAM-DETAIL", "upstream_error", 502, "Gemini did not complete the request. Retry later."],
   ] as const) {
+    const latch = createGeminiAccountBlockLatch();
     const reply = renderGeminiUpstreamError(status, reason, new Headers(), latch);
     assert.equal(reply.errorCode, code);
     assert.equal(reply.status, expectedStatus);
     assert.equal(reply.message, message);
-    assert.equal(latch.isBlocked(), false);
+    assert.equal(latch.isBlocked(), status === 403);
   }
 });
 
@@ -49,7 +49,7 @@ it("uses a closed table with fixed client and log mappings", () => {
   assert.deepEqual(Object.keys(GEMINI_ERRORS).sort(), [
     "RESOURCE_EXHAUSTED", "TOS_VIOLATION", "UNSUPPORTED_CLIENT", "VALIDATION_REQUIRED", "account_blocked",
     "bootstrap_blocked", "bootstrap_busy", "bootstrap_cancelled", "bootstrap_credential", "bootstrap_project", "bootstrap_response",
-    "bootstrap_timeout", "bootstrap_transport", "cancelled", "credential_failed", "denied", "exec_failed", "image_unsupported", "invalid_record", "invalid_request", "malformed",
+    "bootstrap_timeout", "bootstrap_transport", "cancelled", "credential_failed", "denied", "empty_stream", "exec_failed", "image_unsupported", "invalid_record", "invalid_request", "malformed",
     "missing", "output_too_large", "rate_limited", "request_timeout", "sign_in_again", "signature_missing", "timeout",
     "unsupported_platform", "upstream_error",
   ]);

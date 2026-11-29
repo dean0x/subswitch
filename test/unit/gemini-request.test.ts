@@ -27,7 +27,7 @@ it("removes both kinds of inbound thinking without changing the input", () => {
     { role: "assistant", content: [thinking, text("answer"), redacted] },
   ]);
   const original = structuredClone(input);
-  assert.deepEqual(build(input), { ok: true, value: { request: { contents: [
+  assert.deepEqual(build(input), { ok: true, value: { model: input.model, requestType: "agent", request: { generationConfig: { thinkingConfig: { includeThoughts: true } }, contents: [
     { role: "user", parts: [{ text: "prompt" }] },
     { role: "model", parts: [{ text: "answer" }] },
   ] } } });
@@ -42,7 +42,7 @@ it("pairs parallel results by ID with model role and retains the user's text", (
     { role: "assistant", content: [call(first, "lookup"), call(second, "search")] },
     { role: "user", content: [result(second, [text("B"), thinking, redacted]), result(first, "A"), text("next")] },
   ]);
-  assert.deepEqual(build(input), { ok: true, value: { request: { contents: [
+  assert.deepEqual(build(input), { ok: true, value: { model: input.model, requestType: "agent", request: { generationConfig: { thinkingConfig: { includeThoughts: true } }, contents: [
     { role: "model", parts: [
       { functionCall: { id: "call-A", name: "lookup", args: { query: "lookup" } } },
       { functionCall: { id: "call-B", name: "search", args: { query: "search" } } },
@@ -64,7 +64,7 @@ it("replays a cached signature only in the same call part, including on retry", 
   const input = request([{ role: "assistant", content: [
     text("wait"), call(signed), { ...call(unsigned), thoughtSignature: "client value", signature: "client value" },
   ] }]);
-  const expected = { ok: true, value: { request: { contents: [{ role: "model", parts: [
+  const expected = { ok: true, value: { model: input.model, requestType: "agent", request: { generationConfig: { thinkingConfig: { includeThoughts: true } }, contents: [{ role: "model", parts: [
     { text: "wait" },
     { functionCall: { id: "call-signed", name: "lookup", args: { query: "lookup" } },
       thoughtSignature: "fixture /+= signature" },
@@ -101,7 +101,7 @@ it("keeps foreign tool history without a signature lookup", () => {
     { role: "assistant", content: [thinking, call(id)] },
     { role: "user", content: [result(id)] },
   ]);
-  assert.deepEqual(build(input), { ok: true, value: { request: { contents: [
+  assert.deepEqual(build(input), { ok: true, value: { model: input.model, requestType: "agent", request: { generationConfig: { thinkingConfig: { includeThoughts: true } }, contents: [
     { role: "model", parts: [{ functionCall: { id, name: "lookup", args: { query: "lookup" } } }] },
     { role: "model", parts: [{ functionResponse: { id, name: "lookup", response: { output: "done" } } }] },
   ] } } });
@@ -164,17 +164,44 @@ it("refuses unsupported system content instead of dropping an instruction", () =
   }
 });
 
-it("sends only the verified request fields, not client metadata or deferred settings", () => {
+it("sends model, agent type and its own generation settings, not client metadata", () => {
   const { build } = rig();
   const input: AnthropicRequest = {
     ...request([{ role: "user", content: "prompt" }]), system: [text("rules"), thinking],
     max_tokens: 20, thinking: { budget_tokens: 10 }, tool_choice: { type: "any" },
-    tools: [{ name: "lookup", input_schema: { type: "object" } }],
-    model: "fixture-model", sessionId: "fixture-session", requestType: "fixture-type", userAgent: "fixture-agent",
-    generationConfig: {}, toolConfig: {}, metadata: { user_id: "fixture-account" },
+    requestId: "fixture-id", sessionId: "fixture-session", requestType: "fixture-type", userAgent: "fixture-agent",
+    labels: {}, generationConfig: { thinkingConfig: { thinkingLevel: "fixture-level" } }, toolConfig: {},
+    metadata: { user_id: "fixture-account" },
   };
-  assert.deepEqual(build(input), { ok: true, value: { request: {
+  assert.deepEqual(build(input), { ok: true, value: { model: "fixture-model", requestType: "agent", request: {
     contents: [{ role: "user", parts: [{ text: "prompt" }] }],
     systemInstruction: { role: "user", parts: [{ text: "rules" }] },
+    generationConfig: { maxOutputTokens: 20, thinkingConfig: { includeThoughts: true } },
   } } });
+});
+
+it("keeps only supported schema keywords at all depths and preserves property names", () => {
+  const { build } = rig();
+  const schema = { type: "object", $schema: "ignored", additionalProperties: false, required: ["format"], properties: {
+    format: { type: "array", minItems: 1, description: "options", items: { type: "object", properties: {
+      value: { type: "string", enum: ["first", "last"], default: "first", pattern: "ignored", $ref: "ignored" },
+    }, anyOf: [{ type: "number" }] } },
+  } };
+  const built = build({ ...request([]), tools: [{ name: "lookup", description: "Look up a value", input_schema: schema }] });
+  assert.ok(built.ok);
+  assert.deepEqual(built.value.request.tools, [{ functionDeclarations: [{
+    name: "lookup", description: "Look up a value", parameters: { type: "OBJECT", required: ["format"], properties: {
+      format: { type: "ARRAY", description: "options", items: { type: "OBJECT", properties: {
+        value: { type: "STRING", enum: ["first", "last"] },
+      } } },
+    } },
+  }] }]);
+});
+
+it("refuses a tool schema above the depth limit with a fixed error", () => {
+  const { build } = rig();
+  let schema: Record<string, unknown> = { type: "string" };
+  for (let i = 0; i < 128; i++) schema = { type: "array", items: schema };
+  assert.deepEqual(build({ ...request([]), tools: [{ name: "lookup", input_schema: schema }] }),
+    { ok: false, error: "invalid_request" });
 });

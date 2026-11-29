@@ -5,7 +5,7 @@ import type { GeminiProviderConfig } from "./config.js";
 import { deriveConversationKey } from "./conversation-key.js";
 import { createGeminiBootstrap, type GeminiBootstrapDeps } from "./gemini-bootstrap.js";
 import { GEMINI_USER_AGENT } from "./gemini-constants.js";
-import { GEMINI_ERRORS, geminiPrepareErrorCodes, renderGeminiRunnerError, renderGeminiUpstreamError, toGeminiProxyError, type GeminiErrorCode } from "./gemini-errors.js";
+import { GEMINI_ERRORS, geminiPrepareErrorCodes, readGeminiHttpReason, renderGeminiRunnerError, renderGeminiUpstreamError, toGeminiProxyError, type GeminiErrorCode } from "./gemini-errors.js";
 import { buildGeminiRequest, parseGeminiInput } from "./gemini-request.js";
 import { createGeminiSseTranslator } from "./gemini-response.js";
 import type { Logger } from "./logger.js";
@@ -65,9 +65,8 @@ export const createGeminiHandler = (deps: GeminiHandlerDeps): ProviderHandler =>
   const runnerLogger = fixedRunnerLogger(logger);
   const url = `${provider.baseUrl.replace(/\/+$/, "")}/v1internal:streamGenerateContent?alt=sse`;
 
-  const renderError = (status: number, headers: Headers) => {
-    // [D4] Qualify the reason field. Until then every 403 is unclassified and blocks the account.
-    const error = renderGeminiUpstreamError(status, undefined, headers, accountBlock);
+  const renderError = (status: number, detail: string, headers: Headers) => {
+    const error = renderGeminiUpstreamError(status, readGeminiHttpReason(status, detail), headers, accountBlock);
     logCode(logger, error.errorCode);
     return error;
   };
@@ -87,11 +86,11 @@ export const createGeminiHandler = (deps: GeminiHandlerDeps): ProviderHandler =>
       if (!translated.ok) { refuse(translated.error); return; }
       if (accountBlock.isBlocked()) { refuse("account_blocked"); return; }
 
-      const requestId = randomUUID();
+      const messageSeed = randomUUID();
       let attemptCredential: Credential | undefined;
       let streamError: GeminiErrorCode | undefined;
       const observeStatus = (status: number): void => {
-        // [D4] No qualified project-specific reason exists. Clear this lineage on any 4xx.
+        // The capture has no project-specific error. Clear this lineage on any 4xx.
         if (status >= 400 && status < 500 && attemptCredential !== undefined) bootstrap.invalidate(attemptCredential);
         if (status === 403) accountBlock.block();
       };
@@ -106,7 +105,7 @@ export const createGeminiHandler = (deps: GeminiHandlerDeps): ProviderHandler =>
           const project = await bootstrap.loadProject(credential, signal);
           if (!project.ok) return project;
           attemptCredential = credential;
-          return ok({ ...translated.value, project: project.value, requestId });
+          return ok({ project: project.value, ...translated.value });
         },
         async fetchImpl(input, init) {
           // Another request can block this account after bootstrap and before generate.
@@ -114,20 +113,23 @@ export const createGeminiHandler = (deps: GeminiHandlerDeps): ProviderHandler =>
           try {
             const response = await fetchImpl(input, init);
             observeStatus(response.status);
-            if (!response.redirected && response.ok && response.body !== null) return response;
-            // Do not read unqualified error bodies or relay redirect targets.
+            if (response.redirected || response.status < 400 && (!response.ok || response.body === null)) {
+              void response.body?.cancel().catch(() => undefined);
+              return new Response(null, { status: 502 });
+            }
+            // The runner reads a bounded error body for the REPORTED HTTP reason field.
+            if (response.ok || response.status === 403 || response.status === 429) return response;
             void response.body?.cancel().catch(() => undefined);
-            if (response.redirected || response.status < 400) return new Response(null, { status: 502 });
             return new Response(null, { status: response.status, headers: response.headers });
           } catch {
             return new Response(null, { status: 502 });
           }
         },
         buildHeaders: headersFor,
-        renderUpstreamError: (status, _detail, headers) => renderError(status, headers),
-        renderJsonResponse: () => renderError(502, new Headers()),
+        renderUpstreamError: renderError,
+        renderJsonResponse: () => renderError(502, "", new Headers()),
         createTranslator: () => createGeminiSseTranslator({
-          model, seed: requestId, maxEventBytes: MAX_EVENT_BYTES, conversationKey, signatures, accountBlock,
+          model, seed: messageSeed, maxEventBytes: MAX_EVENT_BYTES, conversationKey, signatures, accountBlock,
           onError: (code, status) => {
             if (status !== undefined) observeStatus(status);
             streamError = code;

@@ -26,7 +26,8 @@ const client = { headers: { authorization: clientBearer, cookie: "PRIVATE-CLIENT
 const sse = (...frames: readonly object[]) => new Response(frames.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join(""), {
   headers: { "content-type": "text/event-stream" },
 });
-const candidate = (parts: readonly object[]) => ({ response: { candidates: [{ content: { parts }, finishReason: "STOP" }] } });
+const candidate = (parts: readonly object[]) => ({ response: { candidates: [{ content: { parts }, finishReason: "STOP" }],
+  usageMetadata: { promptTokenCount: 21, candidatesTokenCount: 1, thoughtsTokenCount: 2, totalTokenCount: 24 } } });
 const reply = () => sse(candidate([{ text: "hello" }]));
 
 class ClientResponse extends EventEmitter {
@@ -87,9 +88,12 @@ it("posts the prepared frame with only the Gemini headers and aggregates the rep
   assert.equal(headers.get("authorization"), `Bearer ${access}`);
   assert.equal(headers.get("accept"), "text/event-stream");
   assert.equal(headers.get("content-type"), "application/json");
-  const { requestId, ...frame } = JSON.parse(String(init?.body));
-  assert.equal(typeof requestId, "string");
-  assert.deepEqual(frame, { project, request: { contents: [{ role: "user", parts: [{ text: "hello" }] }] } });
+  assert.equal(headers.get("user-agent"),
+    "antigravity/cli/1.5.20 (aidev_client; os_type=darwin; arch=arm64; cl=1031873201; auth_method=consumer)");
+  assert.deepEqual(JSON.parse(String(init?.body)), { project, model: request.model, requestType: "agent", request: {
+    contents: [{ role: "user", parts: [{ text: "hello" }] }],
+    generationConfig: { thinkingConfig: { includeThoughts: true } },
+  } });
 });
 
 it("rejects an image or a missing signature before any Keychain read or HTTP call", async () => {
@@ -125,13 +129,17 @@ it("TP-18: forbids redirects and returns a fixed reply without a redirect header
 
 it("TP-35: latches both a TOS 403 and an unknown 403 in HTTP or SSE", async () => {
   for (const mode of ["http", "stream"] as const) {
-    for (const reason of ["TOS_VIOLATION", "PRIVATE-UNKNOWN-403"]) {
-      const frame = { error: { code: 403, details: [{ reason }], message: "PRIVATE-ERROR-FIXTURE" } };
+    for (const reason of ["TOS_VIOLATION", "UNSUPPORTED_CLIENT", "PRIVATE-UNKNOWN-403", undefined]) {
+      const frame = { error: { code: 403, details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason }],
+        message: "PRIVATE-ERROR-FIXTURE" } };
       const { send, calls, reads, accountBlock, logs } = rig(async () => mode === "http"
-        ? new Response(reason === "TOS_VIOLATION" ? JSON.stringify(frame) : "PRIVATE-NON-JSON", { status: 403 })
+        ? new Response(reason === undefined ? "PRIVATE-NON-JSON" : JSON.stringify(frame), { status: 403 })
         : sse(frame));
       const res = await send({ ...request, stream: mode === "stream" });
-      assert.match(res.body, /Gemini account access is blocked/);
+      let expected = /Gemini account access is blocked/;
+      if (mode === "http" && reason === "TOS_VIOLATION") expected = /Gemini blocked access to the account/;
+      if (mode === "http" && reason === "UNSUPPORTED_CLIENT") expected = /Gemini refused this client/;
+      assert.match(res.body, expected);
       assert.equal(accountBlock.isBlocked(), true);
       assert.equal((await send()).status, 403);
       assert.deepEqual(calls.map(call => call.url), [bootstrapUrl, generateUrl]);

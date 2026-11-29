@@ -7,9 +7,10 @@ import { createGeminiAccountBlockLatch } from "../../src/gemini-errors.js";
 import { createGeminiSseTranslator, type GeminiResponseOptions } from "../../src/gemini-response.js";
 import { ReasoningCache } from "../../src/reasoning-cache.js";
 
-const candidate = (parts: readonly object[], finishReason?: string) => ({
+const usage = { promptTokenCount: 21, candidatesTokenCount: 1, thoughtsTokenCount: 2, totalTokenCount: 24 };
+const candidate = (parts: readonly object[], finishReason?: string, usageMetadata: object = usage) => ({
   response: { candidates: [{ content: { role: "model", parts }, finishReason }],
-    responseId: "PRIVATE-RESPONSE-ID", usageMetadata: { promptTokenCount: 21 } },
+    responseId: "PRIVATE-RESPONSE-ID", usageMetadata },
   traceId: "PRIVATE-TRACE-ID",
 });
 const stop = candidate([{ text: "" }], "STOP");
@@ -65,19 +66,53 @@ it("TP-26: maps a malformed error status to one fixed error and no DONE marker",
   assert.doesNotMatch(wire, /PRIVATE-|NaN|\[DONE\]|event: message_stop/);
 });
 
-it("closes text once at EOF and returns one complete Messages object with zero usage", async () => {
+it("closes text once after STOP and maps usage without a cache count", async () => {
   const data = sse(candidate([{ text: "hello" }])) + sse(candidate([{ text: " world" }], "STOP"));
   const { message, wire } = await translate([data.slice(0, 23), data.slice(23)]);
   assert.deepEqual(message, { ok: true, value: { kind: "message", message: {
     id: "msg_fixture", type: "message", role: "assistant", model: "gemini-fixture",
     content: [{ type: "text", text: "hello world" }], stop_reason: "end_turn", stop_sequence: null,
-    usage: { input_tokens: 0, output_tokens: 0 },
+    usage: { input_tokens: 21, cache_read_input_tokens: 0, output_tokens: 3 },
   } } });
   assert.equal(wire.match(/event: content_block_stop/g)?.length, 1);
   assert.doesNotMatch(wire, /\[DONE\]/);
 });
 
-it("does not commit signatures from a truncated or unqualified finish", async () => {
+it("uses the final usage snapshot and counts both candidate and thought tokens", async () => {
+  const { wire, message } = await translate([sse(candidate([{ text: "hello" }])), sse(candidate([{ text: "" }], "STOP", {
+    promptTokenCount: 24, cachedContentTokenCount: 6, candidatesTokenCount: 5, thoughtsTokenCount: 4, totalTokenCount: 33,
+  }))]);
+  assert.match(wire, /event: message_start\ndata: .*"input_tokens":21/);
+  assert.ok(message.ok && message.value.kind === "message");
+  assert.deepEqual(message.value.message.usage, { input_tokens: 18, cache_read_input_tokens: 6, output_tokens: 9 });
+});
+
+it("rejects invalid usage instead of reporting impossible token counts", async () => {
+  for (const invalid of [{ cachedContentTokenCount: 22 }, { candidatesTokenCount: -1 }, { thoughtsTokenCount: "2" },
+    { candidatesTokenCount: Number.MAX_SAFE_INTEGER }]) {
+    const { failures, wire } = await translate([sse(candidate([], "STOP", { ...usage, ...invalid }))]);
+    assert.deepEqual(failures, [["upstream_error", undefined]]);
+    assert.doesNotMatch(wire, /event: message_stop/);
+  }
+});
+
+it("maps MAX_TOKENS to max_tokens without a DONE marker", async () => {
+  const { message, wire } = await translate([sse(candidate([{ text: "partial" }], "MAX_TOKENS"))]);
+  assert.ok(message.ok && message.value.kind === "message");
+  assert.equal(message.value.message.stop_reason, "max_tokens");
+  assert.doesNotMatch(wire, /\[DONE\]/);
+});
+
+it("returns a fixed empty-stream code when no content part or finish reason arrives", async () => {
+  for (const input of [[], [sse(candidate([]))]]) {
+    const { failures, wire } = await translate(input);
+    assert.deepEqual(failures, [["empty_stream", undefined]]);
+    assert.match(wire, /Gemini returned an empty stream/);
+    assert.doesNotMatch(wire, /event: message_start|event: message_stop/);
+  }
+});
+
+it("does not commit signatures from a truncated or refused finish", async () => {
   for (const finishReason of [undefined, "UNQUALIFIED-FINISH"]) {
     const { signatures, failures, wire } = await translate([sse(candidate([
       { functionCall: call("a"), thoughtSignature: "PRIVATE-TOOL-SIGNATURE" },

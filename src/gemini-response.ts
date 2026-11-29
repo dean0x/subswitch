@@ -2,8 +2,8 @@ import { createHash } from "node:crypto";
 import { Transform } from "node:stream";
 import { z } from "zod";
 import { createSseParser, type SseEvent } from "./codex-response.js";
-import { toAnthropicErrorSse } from "./errors.js";
-import { renderGeminiUpstreamError, type GeminiAccountBlockLatch, type GeminiErrorCode } from "./gemini-errors.js";
+import { proxyErrorToAnthropic, toAnthropicErrorSse } from "./errors.js";
+import { renderGeminiUpstreamError, toGeminiProxyError, type GeminiAccountBlockLatch, type GeminiErrorCode } from "./gemini-errors.js";
 import { geminiClientToolId, geminiSignatureKey, type GeminiSignatureEntry } from "./gemini-request.js";
 import { isPlainObject } from "./plain-object.js";
 import type { ReasoningCache } from "./reasoning-cache.js";
@@ -12,8 +12,30 @@ import { err, ok, type Result } from "./result.js";
 const MAX_BLOCKS = 1024;
 const MAX_EVENTS = 65_536;
 const NO_HEADERS = new Headers();
-// [D4] Do not read unqualified usage fields.
-const USAGE = { input_tokens: 0, output_tokens: 0 } as const;
+type FinishDisposition = "stop" | "max_tokens" | "error";
+const FINISH: Readonly<Record<string, FinishDisposition>> = {
+  STOP: "stop", // VERIFIED-LIVE
+  MAX_TOKENS: "max_tokens", // REPORTED
+  SAFETY: "error", // REPORTED
+  RECITATION: "error", // REPORTED
+  MALFORMED_FUNCTION_CALL: "error", // REPORTED
+  OTHER: "error", // REPORTED
+};
+
+const TokenCount = z.number().int().nonnegative();
+const UsageSchema = z.object({
+  promptTokenCount: TokenCount,
+  candidatesTokenCount: TokenCount,
+  thoughtsTokenCount: TokenCount,
+  totalTokenCount: TokenCount,
+  cachedContentTokenCount: TokenCount.default(0), // LIVE-OLD
+}).refine(({ promptTokenCount, cachedContentTokenCount, candidatesTokenCount, thoughtsTokenCount }) =>
+  cachedContentTokenCount <= promptTokenCount && Number.isSafeInteger(candidatesTokenCount + thoughtsTokenCount),
+).transform(({ promptTokenCount, cachedContentTokenCount, candidatesTokenCount, thoughtsTokenCount }) => ({
+  input_tokens: promptTokenCount - cachedContentTokenCount,
+  cache_read_input_tokens: cachedContentTokenCount,
+  output_tokens: candidatesTokenCount + thoughtsTokenCount,
+}));
 
 const PartSchema = z.object({
   text: z.string().optional(),
@@ -30,15 +52,16 @@ const CandidateSchema = z.object({
   finishReason: z.string().optional(),
 });
 const FrameSchema = z.object({
-  response: z.object({ candidates: z.tuple([CandidateSchema]).rest(z.unknown()) }),
+  response: z.object({ candidates: z.tuple([CandidateSchema]).rest(z.unknown()), usageMetadata: UsageSchema }),
 });
-// [D4] Confirm the error envelope. Use only a numeric error code for the offline form.
-// In particular, do not infer a reason from an unqualified field or from free text.
+// REPORTED envelope. Read only the numeric code in SSE, not reason fields or text.
 const ErrorStatusSchema = z.object({ code: z.number().int().min(400).max(599) });
 
 type Candidate = z.infer<typeof CandidateSchema>;
 type Part = z.infer<typeof PartSchema>;
-type FrameResult = Result<Candidate, { readonly status?: number }>;
+type Usage = z.infer<typeof UsageSchema>;
+type StopReason = "end_turn" | "tool_use" | "max_tokens";
+type FrameResult = Result<{ readonly candidate: Candidate; readonly usage: Usage }, { readonly status?: number }>;
 
 const parseFrame = ({ event, data }: SseEvent): FrameResult => {
   let json: unknown;
@@ -53,7 +76,9 @@ const parseFrame = ({ event, data }: SseEvent): FrameResult => {
   }
   if (event === "error") return err({});
   const frame = FrameSchema.safeParse(json);
-  return frame.success ? ok(frame.data.response.candidates[0]) : err({});
+  if (!frame.success) return err({});
+  const { candidates, usageMetadata: usage } = frame.data.response;
+  return ok({ candidate: candidates[0], usage });
 };
 
 export interface GeminiResponseOptions {
@@ -76,7 +101,9 @@ export const createGeminiSseTranslator = (options: GeminiResponseOptions) => {
   let signatureBytes = 0;
   let events = 0;
   let started = false;
-  let stopped = false;
+  let sawPart = false;
+  let stopReason: StopReason | undefined;
+  let usage: Usage = { input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 0 };
   let failed = false;
   let nextIndex = 0;
   let textIndex: number | undefined;
@@ -86,7 +113,7 @@ export const createGeminiSseTranslator = (options: GeminiResponseOptions) => {
     started = true;
     emit("message_start", { message: {
       id: `msg_${seed}`, type: "message", role: "assistant", model, content: [],
-      stop_reason: null, stop_sequence: null, usage: USAGE,
+      stop_reason: null, stop_sequence: null, usage,
     } });
   };
   const closeText = (emit: Emit): void => {
@@ -141,21 +168,26 @@ export const createGeminiSseTranslator = (options: GeminiResponseOptions) => {
     if (part.thought || part.thoughtSignature !== undefined || part.text === "") return true;
     return part.text !== undefined && appendText(part.text, emit);
   };
-  const fail = (push: (frame: string) => void, status?: number): void => {
+  const fail = (push: (frame: string) => void, status?: number, fallback: "upstream_error" | "empty_stream" = "upstream_error"): void => {
     failed = true;
     pending.clear();
-    const error = renderGeminiUpstreamError(status ?? 502, undefined, NO_HEADERS, accountBlock);
-    onError(error.errorCode, status);
-    push(toAnthropicErrorSse(error.type, error.message));
+    const code = status === undefined ? fallback : renderGeminiUpstreamError(status, undefined, NO_HEADERS, accountBlock).errorCode;
+    const error = toGeminiProxyError(code);
+    onError(code, status);
+    push(toAnthropicErrorSse(proxyErrorToAnthropic(error).type, error.message));
   };
   const acceptCandidate = (candidate: Candidate, emit: Emit): boolean => {
-    // [D4] Add the finish table after qualification. Only the captured STOP ends a turn.
+    if (stopReason !== undefined) return false;
     const { content, finishReason } = candidate;
-    if (stopped || (finishReason !== undefined && finishReason !== "STOP")) return false;
-    if (content === undefined && finishReason !== "STOP") return false;
+    const finish = finishReason !== undefined && Object.hasOwn(FINISH, finishReason) ? FINISH[finishReason] : undefined;
+    if (finishReason !== undefined && (finish === undefined || finish === "error")) return false;
     // The parser's event byte cap bounds the part count and the JSON data per part.
-    if (content?.parts.every(part => appendPart(part, emit)) === false) return false;
-    stopped = finishReason === "STOP";
+    if (content !== undefined) {
+      sawPart ||= content.parts.length > 0;
+      if (!content.parts.every(part => appendPart(part, emit))) return false;
+    }
+    if (finish === "stop") stopReason = calls.size > 0 ? "tool_use" : "end_turn";
+    if (finish === "max_tokens") stopReason = "max_tokens";
     return true;
   };
 
@@ -171,21 +203,24 @@ export const createGeminiSseTranslator = (options: GeminiResponseOptions) => {
       const frame = parseFrame(event);
       const emit: Emit = (type, fields) => push(`event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`);
       if (!frame.ok) fail(push, frame.error.status);
-      else if (!acceptCandidate(frame.value, emit)) fail(push);
+      else {
+        usage = frame.value.usage;
+        if (!acceptCandidate(frame.value.candidate, emit)) fail(push);
+      }
       done();
     },
     flush(done) {
       if (!failed) {
         const push = (frame: string): void => { this.push(frame); };
-        if (!stopped) fail(push);
+        // REPORTED: a 200 response can end without a part or a finish reason.
+        if (stopReason === undefined) fail(push, undefined, sawPart ? "upstream_error" : "empty_stream");
         else {
           const emit: Emit = (type, fields) => push(`event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`);
           start(emit);
           closeText(emit);
           for (const [key, entry] of pending) signatures.put(key, entry);
           pending.clear();
-          emit("message_delta", { delta: { stop_reason: calls.size > 0 ? "tool_use" : "end_turn", stop_sequence: null },
-            usage: { output_tokens: USAGE.output_tokens } });
+          emit("message_delta", { delta: { stop_reason: stopReason, stop_sequence: null }, usage });
           emit("message_stop");
         }
       }

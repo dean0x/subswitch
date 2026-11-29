@@ -56,7 +56,7 @@ it("TP-28: maps Gemini text to Anthropic SSE and to one Messages reply", async (
     { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Hello, " } },
     { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Claude." } },
     { type: "content_block_stop", index: 0 },
-    { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 0 } },
+    { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { input_tokens: 21, cache_read_input_tokens: 0, output_tokens: 3 } },
     { type: "message_stop" },
   ]);
   assert.equal(isPlainObject(frames[0]) && frames[0]["type"], "message_start");
@@ -97,7 +97,7 @@ for (const source of ["generate", "stream", "bootstrap"] as const) {
       let now = Date.now();
       t.mock.method(Date, "now", () => now);
       // Only the synthetic numeric status is read inside SSE. The reason layout is not qualified.
-      const reason = bodyKind === "reported TOS_VIOLATION" ? { details: [{ reason: "TOS_VIOLATION" }] } : { details: "fixture-invalid" };
+      const reason = bodyKind === "reported TOS_VIOLATION" ? { details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "TOS_VIOLATION" }] } : { details: "fixture-invalid" };
       const frame = { error: { code: 403, ...reason } };
       const refuse: UpstreamHandler = (_req, res) => {
         res.writeHead(403);
@@ -108,16 +108,21 @@ for (const source of ["generate", "stream", "bootstrap"] as const) {
       const { send, codes } = await startRoute(t, fake);
 
       const first = await send({ stream: source === "stream" });
+      let code = "account_blocked";
       if (source === "stream") {
         assert.equal(first.status, 200);
         const frames = events(await first.text());
         assert.deepEqual(frames.at(-1), { type: "error", error: blocked });
       } else if (source === "bootstrap") {
+        code = "bootstrap_blocked";
         await assertError(first, 500, { type: "api_error", message: "Gemini could not prepare the request. Check your account, then restart Subswitch." });
+      } else if (bodyKind === "reported TOS_VIOLATION") {
+        code = "TOS_VIOLATION";
+        await assertError(first, 403, { ...blocked, message: "Gemini blocked access to the account. Check your account, then restart Subswitch." });
       } else {
         await assertError(first, 403, blocked);
       }
-      assert.deepEqual(codes, [source === "bootstrap" ? "bootstrap_blocked" : "account_blocked"]);
+      assert.deepEqual(codes, [code]);
       assert.deepEqual(fake.execs, ["probe", "readSecret"]);
       const paths = source === "bootstrap" ? [BOOTSTRAP] : [BOOTSTRAP, GENERATE];
       assert.deepEqual(fake.upstream.requests.map(({ url }) => url), paths);
@@ -200,11 +205,15 @@ it("maps a Gemini function call to tool_use and replays its cached signature wit
   assert.deepEqual(fake.upstream.requests.map(({ url }) => url), [BOOTSTRAP, GENERATE, GENERATE]);
   const continuation: unknown = JSON.parse(fake.upstream.requests[2]?.body.toString() ?? "null");
   assert.ok(isPlainObject(continuation));
-  assert.deepEqual(continuation["request"], { contents: [
-    { role: "user", parts: [{ text: "hello" }] },
-    { role: "model", parts: [{ functionCall, thoughtSignature }] },
-    { role: "model", parts: [{ functionResponse: { id: "fixture-call", name: "Read", response: { output: "fixture output" } } }] },
-  ] });
+  assert.deepEqual(continuation["request"], {
+    contents: [
+      { role: "user", parts: [{ text: "hello" }] },
+      { role: "model", parts: [{ functionCall, thoughtSignature }] },
+      { role: "model", parts: [{ functionResponse: { id: "fixture-call", name: "Read", response: { output: "fixture output" } } }] },
+    ],
+    generationConfig: { maxOutputTokens: 16, thinkingConfig: { includeThoughts: true } },
+    tools: [{ functionDeclarations: [{ name: "Read", parameters: { type: "OBJECT", properties: { path: { type: "STRING" } } } }] }],
+  });
 });
 
 const claudeProfile = {

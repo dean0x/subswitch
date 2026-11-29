@@ -1,26 +1,17 @@
+import { z } from "zod";
 import { buildInstructions } from "./anthropic-parse.js";
-import { AnthropicRequestSchema, type AnthropicMessage, type AnthropicRequest } from "./anthropic-wire-types.js";
+import { AnthropicRequestSchema, type AnthropicMessage, type AnthropicRequest, type AnthropicTool } from "./anthropic-wire-types.js";
 import type { GeminiErrorCode } from "./gemini-errors.js";
 import { isPlainObject } from "./plain-object.js";
 import type { ReasoningCache } from "./reasoning-cache.js";
 import { err, ok, type Result } from "./result.js";
 
-// [D4] Qualify the model field before use.
-const UNQUALIFIED_MODEL = {};
-// [D4] Qualify the generation settings before use.
-const UNQUALIFIED_GENERATION_CONFIG = {};
-// [D4] Qualify tool selection before use.
-const UNQUALIFIED_TOOL_CONFIG = {};
-// [D4] Qualify the session field before use.
-const UNQUALIFIED_SESSION_ID = {};
-// [D4] Qualify the request type before use.
-const UNQUALIFIED_REQUEST_TYPE = {};
-// [D4] Qualify the body user agent before use.
-const UNQUALIFIED_USER_AGENT = {};
-// [D4] Omit declarations until the tool schema keyword rule is known.
-const UNQUALIFIED_TOOL_DECLARATIONS = {};
-// [D4] Omit the budget until its mapping and location are known.
-const UNQUALIFIED_THINKING_BUDGET = {};
+// Body userAgent and thinkingConfig.thinkingLevel: the capture hides the values.
+// requestId and request.sessionId: the capture hides the formats.
+// request.labels: agy telemetry values are not available to this route.
+// toolConfig and thinkingConfig.thinkingBudget: absent in the capture.
+// Claude thinking.budget_tokens has no mapping; the model ID selects the level.
+const MAX_DEPTH = 128;
 
 const TOOL_ID_PREFIX = "toolu_subswitch_gemini_";
 
@@ -51,11 +42,32 @@ type Part = Text | CallPart
   | { readonly functionResponse: { readonly id: string; readonly name: string; readonly response: { readonly output: string } } };
 type Content = { readonly role: Role; readonly parts: readonly Part[] };
 
-/** Partial frame. A handler must not send it until the deferred fields qualify. */
+interface ToolSchema {
+  readonly type?: string;
+  readonly description?: string;
+  readonly required?: readonly string[];
+  readonly properties?: Readonly<Record<string, ToolSchema>>;
+  readonly items?: ToolSchema;
+  readonly enum?: readonly unknown[];
+}
+interface ToolDeclaration {
+  readonly name: string;
+  readonly description?: string;
+  readonly parameters?: ToolSchema;
+}
+
+/** The handler adds the project from bootstrap before it sends this frame. */
 export interface GeminiRequestFrame {
+  readonly model: string;
+  readonly requestType: "agent";
   readonly request: {
     readonly contents: readonly Content[];
     readonly systemInstruction?: { readonly role: "user"; readonly parts: readonly Text[] };
+    readonly tools?: readonly [{ readonly functionDeclarations: readonly ToolDeclaration[] }];
+    readonly generationConfig: {
+      readonly maxOutputTokens?: number;
+      readonly thinkingConfig: { readonly includeThoughts: true };
+    };
   };
 }
 
@@ -68,7 +80,7 @@ const withinDepth = (value: unknown, remaining: number): boolean => {
 };
 
 export const parseGeminiInput = (value: unknown): RequestResult<AnthropicRequest> => {
-  if (!withinDepth(value, 128)) return invalid;
+  if (!withinDepth(value, MAX_DEPTH)) return invalid;
   const parsed = AnthropicRequestSchema.safeParse(value);
   return parsed.success ? ok(parsed.data) : invalid;
 };
@@ -190,6 +202,49 @@ const mapMessages = (messages: readonly AnthropicMessage[], options: GeminiReque
   return ok(contents);
 };
 
+const ToolKeywords = z.object({
+  type: z.string().min(1).optional(),
+  description: z.string().optional(),
+  required: z.array(z.string()).optional(),
+  properties: z.custom(isPlainObject).optional(),
+  items: z.custom(isPlainObject).optional(),
+  enum: z.array(z.unknown()).optional(),
+});
+
+const mapToolSchema = (input: unknown, remaining: number): RequestResult<ToolSchema> => {
+  if (remaining === 0) return invalid;
+  const parsed = ToolKeywords.safeParse(input);
+  if (!parsed.success) return invalid;
+  const { type, description, required, properties, items, enum: choices } = parsed.data;
+  const mappedProperties: [string, ToolSchema][] = [];
+  for (const [name, property] of Object.entries(properties ?? {})) {
+    const mapped = mapToolSchema(property, remaining - 1);
+    if (!mapped.ok) return mapped;
+    mappedProperties.push([name, mapped.value]);
+  }
+  const mappedItems = items === undefined ? ok(undefined) : mapToolSchema(items, remaining - 1);
+  if (!mappedItems.ok) return mappedItems;
+  return ok({
+    ...(type === undefined ? {} : { type: type.toUpperCase() }),
+    ...(description === undefined ? {} : { description }),
+    ...(required === undefined ? {} : { required }),
+    ...(properties === undefined ? {} : { properties: Object.fromEntries(mappedProperties) }),
+    ...(mappedItems.value === undefined ? {} : { items: mappedItems.value }),
+    ...(choices === undefined ? {} : { enum: choices }),
+  });
+};
+
+const mapTools = (tools: readonly AnthropicTool[]): RequestResult<ToolDeclaration[]> => {
+  const declarations: ToolDeclaration[] = [];
+  for (const { name, description, input_schema } of tools) {
+    const parameters = input_schema === undefined ? ok(undefined) : mapToolSchema(input_schema, MAX_DEPTH);
+    if (!parameters.ok) return parameters;
+    declarations.push({ name, ...(description === undefined ? {} : { description }),
+      ...(parameters.value === undefined ? {} : { parameters: parameters.value }) });
+  }
+  return ok(declarations);
+};
+
 /** Input comes from the Anthropic parser under the buffered ingress byte cap. No I/O. */
 export const buildGeminiRequest = (input: AnthropicRequest, options: GeminiRequestOptions): RequestResult<GeminiRequestFrame> => {
   if ((Array.isArray(input.system) && input.system.some(isImage)) || input.messages.some(({ content }) => hasImage(content))) {
@@ -199,15 +254,20 @@ export const buildGeminiRequest = (input: AnthropicRequest, options: GeminiReque
     (block["type"] !== "text" || typeof block["text"] !== "string"))) return invalid;
   const contents = mapMessages(input.messages, options);
   if (!contents.ok) return contents;
+  const tools = mapTools(input.tools ?? []);
+  if (!tools.ok) return tools;
   const instructions = buildInstructions(input.system);
   return ok({
-    ...UNQUALIFIED_MODEL, ...UNQUALIFIED_GENERATION_CONFIG, ...UNQUALIFIED_TOOL_CONFIG,
-    ...UNQUALIFIED_SESSION_ID, ...UNQUALIFIED_REQUEST_TYPE, ...UNQUALIFIED_USER_AGENT,
-    ...UNQUALIFIED_THINKING_BUDGET,
+    model: input.model,
+    requestType: "agent",
     request: {
       contents: contents.value,
       ...(instructions === undefined ? {} : { systemInstruction: { role: "user", parts: [{ text: instructions }] } }),
-      ...UNQUALIFIED_TOOL_DECLARATIONS,
+      ...(tools.value.length === 0 ? {} : { tools: [{ functionDeclarations: tools.value }] }),
+      generationConfig: {
+        ...(input.max_tokens === undefined ? {} : { maxOutputTokens: input.max_tokens }),
+        thinkingConfig: { includeThoughts: true },
+      },
     },
   });
 };

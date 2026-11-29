@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { proxyErrorToAnthropic, type ProxyError } from "./errors.js";
 import { GEMINI_EVENTS } from "./provider-events.js";
 
@@ -91,7 +92,7 @@ export const GEMINI_ERRORS = {
     kind: "upstream", status: 409, event: GEMINI_EVENTS.translateWarning,
     text: "Gemini tool history needs a signature that Subswitch does not have.", hint: "Start a new conversation.",
   },
-  // REPORTED reason names. The wire field that carries the reason is not qualified.
+  // REPORTED HTTP error reasons. The capture did not include any error replies.
   TOS_VIOLATION: {
     kind: "upstream", status: 403, event: GEMINI_EVENTS.upstreamError,
     text: "Gemini blocked access to the account.", hint: RESTART,
@@ -111,6 +112,10 @@ export const GEMINI_ERRORS = {
   rate_limited: {
     kind: "upstream", status: 429, event: GEMINI_EVENTS.upstreamError,
     text: "Gemini limited the request rate.", hint: "Retry later.",
+  },
+  empty_stream: {
+    kind: "upstream", status: 502, event: GEMINI_EVENTS.upstreamError,
+    text: "Gemini returned an empty stream.", hint: RETRY,
   },
   upstream_error: {
     kind: "upstream", status: 502, event: GEMINI_EVENTS.upstreamError,
@@ -149,10 +154,29 @@ export const createGeminiAccountBlockLatch = (): GeminiAccountBlockLatch => {
   return { isBlocked: () => blocked, block: () => { blocked = true; } };
 };
 
+const HttpErrorSchema = z.object({ error: z.object({ code: z.number().int(), details: z.array(z.unknown()) }) });
+const ErrorInfoSchema = z.object({
+  "@type": z.literal("type.googleapis.com/google.rpc.ErrorInfo"),
+  reason: z.enum(["TOS_VIOLATION", "UNSUPPORTED_CLIENT", "VALIDATION_REQUIRED", "RESOURCE_EXHAUSTED"]),
+});
+
+/** REPORTED: The HTTP error reason is in ErrorInfo. The caller caps the body size. */
+export const readGeminiHttpReason = (status: number, detail: string) => {
+  if (status !== 403 && status !== 429) return undefined;
+  let json: unknown;
+  try { json = JSON.parse(detail); } catch { return undefined; }
+  const body = HttpErrorSchema.safeParse(json);
+  if (!body.success || body.data.error.code !== status) return undefined;
+  for (const entry of body.data.error.details) {
+    const info = ErrorInfoSchema.safeParse(entry);
+    if (info.success) return info.data.reason;
+  }
+  return undefined;
+};
+
 const upstreamCode = (status: number, reportedReason: unknown): GeminiErrorCode => {
-  if (reportedReason === "TOS_VIOLATION") return "TOS_VIOLATION";
   if (status === 403) {
-    if (reportedReason === "UNSUPPORTED_CLIENT" || reportedReason === "VALIDATION_REQUIRED") return reportedReason;
+    if (reportedReason === "TOS_VIOLATION" || reportedReason === "UNSUPPORTED_CLIENT" || reportedReason === "VALIDATION_REQUIRED") return reportedReason;
     return "account_blocked";
   }
   if (status === 401) return "sign_in_again";
@@ -167,7 +191,7 @@ export const renderGeminiUpstreamError = (
   status: number, reportedReason: unknown, headers: Headers, accountBlock: GeminiAccountBlockLatch,
 ) => {
   const errorCode = upstreamCode(status, reportedReason);
-  if (errorCode === "TOS_VIOLATION" || errorCode === "account_blocked") accountBlock.block();
+  if (status === 403) accountBlock.block();
   const error = toGeminiProxyError(errorCode);
   const retryAfter = headers.get("retry-after");
   return {
