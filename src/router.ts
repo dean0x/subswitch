@@ -9,16 +9,11 @@ export type Route =
   | { readonly kind: "unknown_provider"; readonly qualifier: string };
 
 /**
- * Pure routing decision. Accepts a pre-built ModelResolution — never a raw model name.
- * This function performs ZERO name matching. All matching is in resolveModel (ADR-005).
+ * Accepts a ModelResolution, not a raw model name. The caller resolves the name
+ * with the startup redirect table or resolveModel before this function runs.
  *
- * Non-POST requests and non-/v1/messages* paths always route to Anthropic.
- *
- * Taking a `ModelResolution` rather than a model name is what enforces ADR-005:
- * there is no string here to match against, so name matching cannot creep back in.
- * Note this is an argument-shape guarantee, not a provenance one — `ModelResolution`
- * is an ordinary union. The server uses either the target from the redirect table
- * built at startup or the result of `resolveModel`.
+ * Only POST /v1/messages and POST /v1/messages/count_tokens can select a provider.
+ * The server checks a redirect match before it uses the decision.
  */
 export const decideRoute = (
   method: string,
@@ -68,7 +63,7 @@ export const decideRoute = (
           endpoint: "count_tokens",
         };
       }
-      // Other /v1/messages/* sub-paths (future API surface) → Anthropic
+      // The server refuses a redirect match on other paths instead of using Anthropic.
       return { kind: "anthropic" };
     }
 

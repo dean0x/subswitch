@@ -409,14 +409,11 @@ type IngestError = { readonly kind: "client_disconnected"; readonly message: str
 /**
  * What readBodyForRouting hands back on success.
  *
- * "complete"   — the full body fits within the routing window; `body` is the
- *                complete bytes.  Exactly today's path: JSON.parse → peekModel →
- *                resolve → decideRoute → dispatch.
+ * "complete" — `body` holds the full request within the routing window.
  *
- * "over_window" — the body exceeded the window (or declared a Content-Length above
- *                 it); `prefix` holds the bytes that were read before the trip.
- *                 The rest is still on `req`.  The caller scans the prefix for the
- *                 model key and either streams to Anthropic or answers 413.
+ * "over_window" — The body or Content-Length exceeds the window.
+ * `prefix` holds the bytes read so far. The rest stays on `req`.
+ * The caller scans the prefix for the model name before it selects the route.
  *
  * Invariant: peak buffered bytes per request ≤ window + one socket read.
  */
@@ -637,9 +634,9 @@ export const createProxyServer = (deps: ServerDeps): Server => {
         return;
       }
 
-      // Only /v1/messages* bodies are read for routing — to peek the model field.
-      // Bodies that fit within the routing window are buffered and forwarded byte-for-byte.
-      // Over-window bodies are streamed: only a prefix is read, then req is piped.
+      // Inspect only POST /v1/messages* bodies to select a route.
+      // Read the full body within the buffer limit, or keep a prefix above that limit.
+      // Only the Anthropic route forwards those bytes as received.
       if (req.method !== "POST" || !pathname.startsWith("/v1/messages")) {
         deps.forwardAnthropic(req, res);
         return;

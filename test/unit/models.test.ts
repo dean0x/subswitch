@@ -185,7 +185,7 @@ describe("routableModelCount", () => {
 });
 
 // ---------------------------------------------------------------------------
-// isReservedAnthropicName — Claude Code model names the forward leg must never claim
+// isReservedAnthropicName — Claude Code names reserved in the default routing table.
 // ---------------------------------------------------------------------------
 
 describe("isReservedAnthropicName", () => {

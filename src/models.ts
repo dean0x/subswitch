@@ -317,7 +317,7 @@ export const reasoningEffortsForModel = (
 const ANTHROPIC_NAME_RE = /^(?:inherit|sonnet|opus|haiku|claude-)|^(?:fable|best)(?:$|\[)/i;
 
 /**
- * True when the bare name is reserved for the Anthropic leg.
+ * True when the default routing table reserves the bare name for Anthropic.
  *
  * The registry exposes reserved IDs and families only with a provider qualifier.
  * A model redirect rule in the user config can move the main session on purpose.
@@ -684,8 +684,8 @@ export const buildRoutingTable = (
 /**
  * Resolve a model name to a concrete destination using a pre-built routing table.
  *
- * This is the ONLY constructor of ModelResolution. Phase D's decideRoute calls this
- * and never does name-matching itself (ADR-005: resolution strictly before dispatch).
+ * The server uses this resolver when no model redirect matches.
+ * The router accepts the result and does not match model names.
  *
  * Resolution order — exactly five rules, in this order:
  *

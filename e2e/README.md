@@ -7,8 +7,9 @@ follow-ups outside the current parity implementation.
 
 The instructions below cover the existing Claude Code → OpenAI direction.
 
-Manual verification against the real Claude Code CLI and real upstreams.
-Run each step in order; every step depends on the previous one working.
+Steps 1 to 4 check the default routes against the real Claude Code CLI and upstreams.
+Turn off [model redirects](../README.md#model-redirect) before these steps.
+Run the steps in order.
 
 ## 1. Start the proxy
 
@@ -365,10 +366,41 @@ WebSocket, not HTTP POST).
 | 5 | `accept` header | `*/*` | `text/event-stream` | Update in `buildHeaders` |
 | 6 | `session_id` | body field (analytics only) | request header | Remove header; keep body only |
 
+## Model redirect probe
+
+Run `probe:redirect` from the repository root. It starts its own relay with a temporary config.
+It uses a separate loopback port and does not use port 4141.
+
+- **Dry run:** The probe uses a fake client, fake upstream replies and a test sign-in file.
+  It does not contact a live provider or ask for confirmation.
+  Set `evidence_dir` to the absolute path of an existing folder that only you can write to.
+  Use its real path, not a symbolic link.
+
+  ```sh
+  npm run probe:redirect -- --dry-run --evidence-root "$evidence_dir"
+  ```
+
+- **Live:** Install Claude Code and sign in with `codex login` before the check.
+  The probe refuses to run under CI or without a terminal on both stdin and stdout.
+  Type the cap phrase in the prompt to start the check.
+
+  ```sh
+  npm run probe:redirect -- --live
+  ```
+
+The probe checks one main turn and one subagent turn on `claude-opus-5-5` redirected to `codex:gpt-6.2-sol`.
+Live mode sends at most two Codex requests, with no retries or sign-in refresh.
+The parent Agent call and final parent reply use local responses.
+The probe also checks that an invalid rule blocks relay startup and that the error names the rule.
+
+The report is `redirect-live-<date>.json`. Live mode uses `e2e/gates/` by default.
+It records step results, request counts, the `model` and `redirect` log fields, and the invalid rule name.
+It does not save prompts or client output.
+
 ## Troubleshooting
 
 - `npm run doctor` — prints config plus codex auth state (mode, account
   suffix, token expiry). Never prints token material.
 - Codex requests failing 401 after a refresh → run `codex login`, then retry.
-- `claude-*` traffic must never appear with `route=codex:*` in the logs;
-  if it does, check the model registry (`subswitch models`) and your `providers.codex.aliases` config.
+- `claude-*` traffic does not use `route=codex:*` unless a model redirect is on for that name.
+  Check the `redirect` log field and the file and live rules in `subswitch doctor`.
