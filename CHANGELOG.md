@@ -14,6 +14,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   streamed and JSON replies and tool-result continuation. The Codex client does not
   use this route. See [Cursor (CLI)](README.md#cursor-cli) for setup and limits.
 
+## [0.9.1] - 2026-11-29
+
+### Fixed
+
+- On a Codex route for Claude Code, the usage now reports cached prompt tokens as
+  `cache_read_input_tokens`. `input_tokens` now excludes them. The sum of the two is
+  equal to the upstream input count. A usage with no cached tokens keeps its shape.
+
+### Changed
+
+- The release workflow publishes with npm trusted publishing. No npm token is used.
+- The Kimi docs state the result of the first capped live check (2026-11-29). Only
+  `kimi-for-coding` had a live check. The README Known limitations section gives the result.
+
 ## [0.9.0] - 2026-11-22
 
 ### Added
