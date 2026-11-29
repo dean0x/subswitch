@@ -1,15 +1,19 @@
 import { vetCredentialUrl } from "./upstream-policy.js";
 import { ClaudeAuthManager, createClaudeCredentialStore } from "./claude-auth.js";
 import { openaiErrorBody, registerExactCredential } from "./errors.js";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
+import { homedir } from "node:os";
+import { CURSOR_ERRORS } from "./cursor-errors.js";
+import { createCursorRunner, prepareCursorFolders, resolveCursorBinary, type CursorFolders, type CursorRunner } from "./cursor-runner.js";
+import { subswitchStateDir } from "./routing/state-dir.js";
 import { createTogetherAuth, createTogetherKeyReader, envKeyPresent, type TogetherKeyReaderDeps } from "./together-auth.js";
 import { createTogetherHandler } from "./together-handler.js";
 import { createKimiAuth, type KimiStoreDeps } from "./kimi-native-auth.js";
 import { createKimiNativeStore } from "./kimi-native-store.js";
 import { createKimiHandler } from "./kimi-handler.js";
 import http from "node:http";
-import { existsSync } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, realpathSync } from "node:fs";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { toAnthropicErrorBody, SYNTHESIZED_HEADER, SYNTHESIZED_MARKER } from "./errors.js";
 import { applyInboundPolicy, hostGateVerdict, SERVER_TUNING } from "./inbound-policy.js";
@@ -113,7 +117,7 @@ export interface ProviderDepsById {
   readonly codex: undefined;
   readonly together: TogetherKeyReaderDeps;
   readonly kimi: KimiStoreDeps;
-  readonly cursor: { readonly start: () => never };
+  readonly cursor: CursorRunner;
 }
 
 /** Injected provider deps, by provider id. buildDeps uses the live deps for a missing entry. */
@@ -149,14 +153,55 @@ const createKimiProvider = (config: Config, logger: Logger, deps: KimiStoreDeps)
   });
 };
 
+export interface LiveCursorDeps extends CursorFolders {
+  readonly stateDir: string;
+  readonly runner: CursorRunner;
+}
+
+/** Call only after the opt-in check. Resolve the executable once before any start. */
+export const liveCursorDeps = async (
+  { binaryPath, port }: { readonly binaryPath?: string | undefined; readonly port: number },
+  env: Readonly<NodeJS.ProcessEnv> = process.env, home: string = homedir(),
+): Promise<Result<LiveCursorDeps, "binary_missing" | "state_folder">> => {
+  const binary = resolveCursorBinary(binaryPath, env["PATH"], {
+    realpath: realpathSync.native, lstat: lstatSync,
+    checkExecutable: (path) => accessSync(path, constants.X_OK), uid: process.getuid?.(),
+  });
+  if (!binary.ok) return binary;
+  const stateDir = await subswitchStateDir(env, home);
+  if (!stateDir.ok) return err("state_folder");
+  const folders = await prepareCursorFolders(stateDir.value, port);
+  if (!folders.ok) return folders;
+  return ok({ stateDir: stateDir.value, ...folders.value, runner: createCursorRunner(binary.value, folders.value, {
+    env,
+    // Node copies the parent's coverage setting unless the child env owns the key.
+    spawn: (path, args, { cwd, env: childEnv }) => spawn(path, args, {
+      cwd, env: { ...childEnv, NODE_V8_COVERAGE: undefined }, shell: false, detached: true, stdio: "pipe",
+    }),
+    signalGroup: (pid, signal) => {
+      try {
+        return process.kill(-pid, signal);
+      } catch {
+        // A group can exit before a signal reaches it.
+        return false;
+      }
+    },
+  }) });
+};
+
 const cursorNotOptedInHandler = notOptedInHandler("Cursor", "cursor");
 
-const replyCursorUnavailable = (res: ServerResponse): void =>
-  respondJson(res, 503, toAnthropicErrorBody("api_error", "Cursor is not available in this build."));
-
-const cursorUnavailableHandler: ProviderHandler = {
-  handleMessages: async (_req, res) => { replyCursorUnavailable(res); },
-  handleCountTokens: (_req, res) => { replyCursorUnavailable(res); },
+const cursorUnavailableHandler = (ready?: ReturnType<typeof liveCursorDeps>): ProviderHandler => {
+  const reply = async (res: ServerResponse): Promise<void> => {
+    const startup = await ready;
+    if (startup?.ok === false) {
+      const fault = CURSOR_ERRORS[startup.error];
+      respondJson(res, fault.status, toAnthropicErrorBody(fault.type, fault.text), fault.headers);
+      return;
+    }
+    respondJson(res, 503, toAnthropicErrorBody("api_error", "Cursor is not available in this build."));
+  };
+  return { handleMessages: (_req, res) => reply(res), handleCountTokens: (_req, res) => reply(res) };
 };
 
 /**
@@ -324,7 +369,10 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
       // Without the block, the fixed local error makes no store and reads no credential, file or network.
       kimi: config.providers.kimi.optedIn ? createKimiProvider(config, logger, kimiDeps ?? liveKimiStoreDeps())
         : notOptedInHandler("Kimi", "kimi"),
-      cursor: config.providers.cursor.optedIn ? cursorUnavailableHandler : cursorNotOptedInHandler,
+      cursor: config.providers.cursor.optedIn
+        ? cursorUnavailableHandler(routingOptions.providerDeps?.cursor === undefined
+          ? liveCursorDeps({ ...config.providers.cursor, port: config.port }) : undefined)
+        : cursorNotOptedInHandler,
     },
     togetherEnv: keyReaderDeps.env,
     resolve: (name) => resolveModelFromTable(table, name),

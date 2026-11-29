@@ -1,0 +1,114 @@
+import assert from "node:assert/strict";
+import { mkdtemp, mkdir, readdir, realpath, rm, lstat, symlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, dirname } from "node:path";
+import { text } from "node:stream/consumers";
+import { createInterface } from "node:readline";
+import { it, type TestContext } from "node:test";
+import type { CursorArgv, WorkspaceDir } from "../../src/cursor-runner.js";
+import { liveCursorDeps } from "../../src/server.js";
+import { ok } from "../../src/result.js";
+import { writeFakeCursorAgent } from "../helpers/cursor-fake-agent.js";
+
+const PORT = 3123;
+const UUID = "12345678-1234-1234-1234-123456789abc";
+const setup = async (t: TestContext) => {
+  const home = await realpath(await mkdtemp(join(tmpdir(), "cursor-process-")));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const binary = await writeFakeCursorAgent(home);
+  const configured = join(home, "configured-binary");
+  await symlink(binary, configured);
+  return { home, binary, configured };
+};
+
+const runFixture = async (t: TestContext) => {
+  const { home, binary, configured } = await setup(t);
+  const env = { HOME: home, USER: "fixture", LOGNAME: "fixture", LANG: "C", LC_ALL: "C", TMPDIR: home,
+    PATH: "/ignored", CURSOR_CONFIG_DIR: "/ignored", CURSOR_API_KEY: "fixture", NODE_OPTIONS: "--invalid-fixture-option",
+    SUBSWITCH_CONFIG: "/ignored", TEST_TOKEN: "fixture", TEST_KEY: "fixture", LCALL: "ignored" };
+  const ready = await liveCursorDeps({ binaryPath: configured, port: PORT }, env, home);
+  assert.ok(ready.ok);
+  return { ...ready.value, binary, configured, env };
+};
+
+const workspace = async (stateDir: string): Promise<WorkspaceDir> => {
+  const cwd = join(stateDir, "cursor", String(PORT), UUID);
+  const configDir = join(stateDir, "cursor-config", String(PORT), UUID);
+  await mkdir(cwd, { recursive: true, mode: 0o700 });
+  await mkdir(configDir, { mode: 0o700 });
+  return { cwd, configDir } as WorkspaceDir;
+};
+
+it("uses the pinned binary, the cwd and config for each form, and only the allowed env", { timeout: 8000 }, async (t) => {
+  const { runner, stateDir, binary, configured, env } = await runFixture(t);
+  const oldCoverage = process.env["NODE_V8_COVERAGE"];
+  process.env["NODE_V8_COVERAGE"] = join(env.HOME, "fixture-coverage");
+  t.after(() => {
+    if (oldCoverage === undefined) delete process.env["NODE_V8_COVERAGE"];
+    else process.env["NODE_V8_COVERAGE"] = oldCoverage;
+  });
+  const configPort = join(stateDir, "cursor-config", String(PORT));
+  const neutralCwd = join(stateDir, "cursor-cwd");
+  const neutralConfig = join(configPort, "cli");
+  assert.deepEqual(await readdir(configPort), ["cli"]);
+  assert.deepEqual(await readdir(neutralCwd), []);
+  await rm(configured);
+  const work = await workspace(stateDir);
+  const prompt = "--force\n--approve-mcps $(not-a-command)\nFAKE-CURSOR";
+  const expectedEnv = { HOME: env.HOME, USER: "fixture", LOGNAME: "fixture", LANG: "C", LC_ALL: "C", TMPDIR: env.TMPDIR,
+    PATH: `${dirname(binary)}:/usr/bin:/bin:/usr/sbin:/sbin` };
+  const calls: readonly (readonly [CursorArgv, readonly string[], string, string, string])[] = [
+    [{ kind: "run", model: "composer-2.5", workspace: work },
+      ["-p", "--output-format", "stream-json", "--stream-partial-output", "--model", "composer-2.5", "--trust", "--sandbox", "enabled"],
+      work.cwd, work.configDir, prompt],
+    [{ kind: "mcp-enable", workspace: work }, ["mcp", "enable", "subswitch_cursor_bridge"], work.cwd, work.configDir, ""],
+    [{ kind: "models" }, ["models"], neutralCwd, neutralConfig, ""],
+    [{ kind: "mcp-list" }, ["mcp", "list"], neutralCwd, neutralConfig, ""],
+    [{ kind: "status" }, ["status"], neutralCwd, neutralConfig, ""],
+    [{ kind: "version" }, ["--version"], neutralCwd, neutralConfig, ""],
+  ];
+  for (const [form, argv, cwd, configDir, stdin] of calls) {
+    const started = runner.start(form);
+    assert.ok(started.ok);
+    const output = text(started.value.stdout);
+    started.value.stdin.end(stdin);
+    const record: unknown = JSON.parse(await output);
+    assert.deepEqual(await started.value.exited, ok({ code: 0, signal: null }));
+    assert.deepEqual(record, { argv, cwd, env: { ...expectedEnv, CURSOR_CONFIG_DIR: configDir }, stdin });
+    assert.equal((await lstat(cwd)).mode & 0o777, 0o700);
+    assert.equal((await lstat(configDir)).mode & 0o777, 0o700);
+  }
+  for (const path of [dirname(configPort), configPort]) assert.equal((await lstat(path)).mode & 0o777, 0o700);
+});
+
+it("reports a fixed missing-binary error if the resolved path disappears", { timeout: 5000 }, async (t) => {
+  const { runner, binary } = await runFixture(t);
+  await rm(binary);
+  const started = runner.start({ kind: "version" });
+  const exit = started.ok ? await started.value.exited : started;
+  assert.deepEqual(exit, { ok: false, error: "binary_missing" });
+});
+
+it("refuses live startup when a config folder is not private", async (t) => {
+  const { home, configured } = await setup(t);
+  const cache = join(home, "cache");
+  const stateDir = join(cache, "subswitch");
+  await mkdir(stateDir, { recursive: true, mode: 0o700 });
+  await symlink(home, join(stateDir, "cursor-config"));
+  assert.deepEqual(await liveCursorDeps({ binaryPath: configured, port: PORT }, { XDG_CACHE_HOME: cache }, home),
+    { ok: false, error: "state_folder" });
+});
+
+it("sends TERM to the group then KILL to a parent that does not stop", { timeout: 8000 }, async (t) => {
+  const { runner, stateDir } = await runFixture(t);
+  const started = runner.start({ kind: "run", model: "composer-2.5", workspace: await workspace(stateDir) });
+  assert.ok(started.ok);
+  const child = started.value;
+  t.after(() => child.killGroup());
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  child.stdin.end("fixture-group");
+  assert.equal((await lines.next()).value, "descendant ready");
+  child.killGroup();
+  assert.equal((await lines.next()).value, '{"code":0,"signal":null}');
+  assert.deepEqual(await child.exited, ok({ code: null, signal: "SIGKILL" }));
+});

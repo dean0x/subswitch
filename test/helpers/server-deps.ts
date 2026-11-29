@@ -23,7 +23,7 @@ const refusingKimiDeps = (refused: string[]): KimiStoreDeps => {
 };
 
 /** The default test deps record each store call or Cursor start in `refused` and throw. */
-export const refusingProviderDeps = (refused: string[]): ProviderDepsById => ({
+export const refusingProviderDeps = (refused: string[]) => ({
   codex: undefined,
   together: {
     // Select the store call on every test platform.
@@ -40,7 +40,7 @@ export const refusingProviderDeps = (refused: string[]): ProviderDepsById => ({
       throw new Error("Unexpected Cursor start: inject the Cursor deps");
     },
   },
-});
+} satisfies ProviderDepsById);
 
 type TestOptions = NonNullable<Parameters<typeof buildDeps>[2]> & { readonly refusedStoreCalls?: string[] };
 
