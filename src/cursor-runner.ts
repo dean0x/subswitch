@@ -67,6 +67,9 @@ interface CursorFolderFs {
 
 const folderFs: CursorFolderFs = { lstat, mkdir };
 
+export const isPrivateCursorFolder = (stat: Stats): boolean =>
+  isPrivateFolder(stat) && (stat.mode & 0o7777) === 0o700;
+
 export const prepareCursorFolders = async (
   stateDir: string, port: number, fs: CursorFolderFs = folderFs,
 ): Promise<Result<CursorFolders, "state_folder">> => {
@@ -83,8 +86,7 @@ export const prepareCursorFolders = async (
       } catch (cause) {
         if (errorCode(cause) !== "EEXIST") return err("state_folder");
       }
-      const stat = await fs.lstat(path);
-      if (!isPrivateFolder(stat) || (stat.mode & 0o7777) !== 0o700) return err("state_folder");
+      if (!isPrivateCursorFolder(await fs.lstat(path))) return err("state_folder");
     }
     return ok({ neutralCwd, cliConfigDir });
   } catch {
@@ -263,18 +265,25 @@ const parseModelIds = (output: Buffer): Result<readonly string[], CursorErrorCod
   return ok(ids);
 };
 
-/** One bounded, uncached call for doctor or the models command. Never call it on a request path. */
-export const readCursorModels = async (
-  runner: CursorRunner, signal?: AbortSignal,
-): Promise<Result<readonly string[], CursorErrorCode>> => {
-  if (signal?.aborted) return err("run_failed");
-  const started = runner.start({ kind: "models" });
+/** Collect a bounded reply from a CLI command that takes no input. */
+export const readCursorCommandOutput = async (
+  runner: CursorRunner, form: Exclude<CursorArgv, { kind: "run" }>,
+  { timeoutMs, maxBytes, signal }: {
+    readonly timeoutMs: number;
+    readonly maxBytes: number;
+    readonly signal?: AbortSignal | undefined;
+  },
+): Promise<Result<Buffer, CursorErrorCode>> => {
+  if (signal?.aborted || !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) {
+    return err("run_failed");
+  }
+  const started = runner.start(form);
   if (!started.ok) return started;
   const child = started.value;
   const control = new AbortController();
   const callerAbort = (): void => control.abort("run_failed");
   signal?.addEventListener("abort", callerAbort, { once: true });
-  const timer = setTimeout(() => control.abort("timeout"), MODELS_TIMEOUT_MS);
+  const timer = setTimeout(() => control.abort("timeout"), timeoutMs);
   try {
     const interrupted = new Promise<Result<never, CursorErrorCode>>((resolve) => {
       control.signal.addEventListener("abort", () => {
@@ -283,17 +292,26 @@ export const readCursorModels = async (
       }, { once: true });
     });
     if (signal?.aborted) callerAbort();
-    const output = readCapped(child.stdout, MAX_MODELS_BYTES, callerAbort);
+    const output = readCapped(child.stdout, maxBytes, callerAbort);
     child.stdin.end();
-    const completed = child.exited.then(async (exit) => {
+    const completed = child.exited.then((exit) => {
       if (!exit.ok) return exit;
-      if (exit.value.code !== 0) return err("run_failed" as const);
-      const bytes = await output;
-      return bytes.ok ? parseModelIds(bytes.value) : bytes;
+      if (exit.value.code !== 0 || exit.value.signal !== null) return err("run_failed" as const);
+      return output;
     });
     return await Promise.race([completed, interrupted]);
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener("abort", callerAbort);
   }
+};
+
+/** One bounded, uncached call for doctor or the models command. Never call it on a request path. */
+export const readCursorModels = async (
+  runner: CursorRunner, signal?: AbortSignal,
+): Promise<Result<readonly string[], CursorErrorCode>> => {
+  const output = await readCursorCommandOutput(runner, { kind: "models" }, {
+    maxBytes: MAX_MODELS_BYTES, timeoutMs: MODELS_TIMEOUT_MS, signal,
+  });
+  return output.ok ? parseModelIds(output.value) : output;
 };
