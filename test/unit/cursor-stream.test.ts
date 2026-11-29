@@ -11,15 +11,20 @@ const wire = (...events: unknown[]): Buffer => Buffer.from(events.map((event) =>
 const setup = (maxOutputTokens = 20_000) => {
   const stops: CursorStreamStop[] = [];
   let time = 0;
+  let alarmCount = 0;
   let alarm: { readonly due: number; readonly fire: () => void } | undefined;
   const stream = createCursorStream({ model: "cursor:fixture-model", maxOutputTokens,
     toolCallWindowMs: 150, toolNames: new Set(["alpha", "beta"]), stop: (stop) => { stops.push(stop); },
-    clock: { now: () => time, after: (ms, fire) => { alarm = { due: time + ms, fire }; return () => { alarm = undefined; }; } } });
+    clock: { now: () => time, after: (ms, fire) => {
+      alarmCount++;
+      alarm = { due: time + ms, fire };
+      return () => { alarm = undefined; };
+    } } });
   const advance = (ms: number, fire = true): void => {
     time += ms;
     if (fire && alarm !== undefined && time >= alarm.due) alarm.fire();
   };
-  return { ...stream, stops, advance, hasAlarm: () => alarm !== undefined };
+  return { ...stream, stops, advance, hasAlarm: () => alarm !== undefined, alarmCount: () => alarmCount };
 };
 
 type Harness = ReturnType<typeof setup>;
@@ -185,12 +190,16 @@ test("refuses a completed run with a built-in start but no denial", async () => 
   expectStop(stream, "builtin_result_not_denied", "cursor_builtin_result_not_denied");
 });
 
+const foreignLookup = { providerIdentifier: "fixture-server" };
 for (const [label, event] of [
   ["an unknown tool kind", tool("otherToolCall", "fixture-call")],
   ["a foreign provider", tool("mcpToolCall", "fixture-call", mcp("alpha", {}, "fixture-server"))],
+  ["a foreign schema lookup start", tool("getMcpToolsToolCall", "fixture-lookup", foreignLookup)],
+  ["a foreign schema lookup completion", tool("getMcpToolsToolCall", "fixture-lookup", foreignLookup, {})],
   ["an unoffered MCP name", mcpStart("other")],
   ["non-object MCP arguments", mcpStart("alpha", ["fixture"])],
   ["an unknown tool subtype", { ...mcpStart("alpha"), subtype: "fixture" }],
+  ["an unknown event with a tool payload", { ...mcpStart("alpha"), type: "future_event" }],
   ["more than one tool kind", { ...tool("readToolCall", "fixture-call"),
     tool_call: { ...tool("readToolCall", "fixture-call").tool_call, mcpToolCall: { args: mcp("alpha", {}) } } }],
 ] as const) {
@@ -199,9 +208,61 @@ for (const [label, event] of [
     const frames = connect(stream);
     feed(stream, init, event);
     expectStop(stream, "tool_not_allowed", "cursor_tool_not_allowed");
+    assert.equal(stream.alarmCount(), 0);
     assert.ok(!stream.hasAlarm());
     assert.match(frames.join(""), /Cursor CLI tried to use a tool outside the allowed set\./);
     await finish(stream);
+    assert.doesNotMatch(frames.join(""), /tool_use|message_stop/);
+  });
+}
+
+const notAllowed = ["tool_not_allowed", "cursor_tool_not_allowed"] as const;
+const notDenied = ["builtin_result_not_denied", "cursor_builtin_result_not_denied"] as const;
+const runFailed = ["run_failed", "cursor_run_failed"] as const;
+const read = builtins[0];
+const shell = builtins[1];
+const startRead = (stream: Harness): void => feed(stream, tool(read.kind, "fixture-read"));
+const largeMcp = (id: string) => mcpStart("alpha", { value: "é".repeat(1024 * 1024) }, id);
+type GuardCase = readonly [label: string, expected: readonly [string, string],
+  before: ((stream: Harness) => void) | undefined, trigger?: (stream: Harness) => void];
+
+for (const [label, [code, event], before, trigger] of [
+  ["a duplicate built-in start ID", notAllowed, startRead, startRead],
+  ["too many open built-in calls", notAllowed,
+    (stream) => feed(stream, ...Array.from({ length: 1024 }, (_, index) => tool(read.kind, `fixture-read-${index}`))),
+    startRead],
+  ["a completed built-in of a different kind", notDenied, startRead,
+    (stream) => feed(stream, tool(shell.kind, "fixture-read", {}, shell.denial))],
+  ["a completed built-in without a start", notDenied, undefined,
+    (stream) => feed(stream, tool(read.kind, "fixture-read", {}, read.denial))],
+  ["a repeated MCP call ID", notAllowed,
+    (stream) => feed(stream, mcpStart("alpha")), (stream) => feed(stream, mcpStart("beta"))],
+  ["too many MCP calls", notAllowed,
+    (stream) => feed(stream, ...Array.from({ length: 1023 }, (_, index) => mcpStart("alpha", {}, `fixture-mcp-${index}`))),
+    (stream) => feed(stream, mcpStart("alpha"))],
+  ["a non-finite MCP argument on the wire", notAllowed, undefined,
+    (stream) => { stream.parser.write(wire(mcpStart("alpha", { value: "fixture-number" }))
+      .toString().replace('"fixture-number"', "1e999")); }],
+  ["too many total MCP input bytes", runFailed,
+    (stream) => feed(stream, largeMcp("fixture-first")), (stream) => feed(stream, largeMcp("fixture-next"))],
+  ["a second system init", runFailed, undefined, (stream) => feed(stream, init)],
+  ["more than 100,000 stdout lines", runFailed,
+    (stream) => { stream.parser.write(Buffer.alloc(99_999, "\n")); }, (stream) => { stream.parser.write("\n"); }],
+  ["EOF with an open built-in and no result", notDenied, startRead],
+] satisfies readonly GuardCase[]) {
+  test(`refuses ${label} without a message stop`, async () => {
+    const stream = setup(2_000_000);
+    const frames = connect(stream);
+    feed(stream, init);
+    before?.(stream);
+    assert.deepEqual(stream.stops, []);
+    if (trigger !== undefined) {
+      trigger(stream);
+      expectStop(stream, code, event);
+    }
+    await finish(stream);
+    expectStop(stream, code, event);
+    assert.doesNotMatch(frames.join(""), /message_stop/);
   });
 }
 

@@ -345,6 +345,7 @@ export const createCursorStream = (options: CursorStreamOptions) => {
       return;
     }
     if (type !== "tool_call" && type !== "assistant" && type !== "thinking" && type !== "result") {
+      if (Object.hasOwn(event.data, "tool_call")) { fail("tool_not_allowed"); return; }
       unknownEvents++;
       return;
     }
