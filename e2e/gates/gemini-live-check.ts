@@ -21,7 +21,8 @@ import { err, ok, type Result } from "../../src/result.js";
 import { actionControlPath, publishActionControl } from "../../src/routing/action-control.js";
 import { buildDeps, createProxyServer, listenServer, liveGeminiDeps, type ProviderDepsById } from "../../src/server.js";
 import { BOOTSTRAP_URL, CAPS, CountsSchema, GENERATE_URL, MAX_MODELS, ModelSchema, PROBE_BYTES, PROBE_MS, REQUEST_MS, SESSION_MS,
-  OUTPUT_CODES, OutputCount, STOP_CODES, cappedFetch, createLedger, type Ledger, type RequestBudget } from "./gemini-live-caps.js";
+  OUTPUT_CODES, OutputCount, STOP_CODES, cappedFetch, createLedger, emptyCounts, sessionOnlyTotal, type Ledger,
+  type RequestBudget } from "./gemini-live-caps.js";
 import { actionsDirectory, askLine, checkToolResults, confirmLive, dryConfigEnv, freePort, parseArguments, prepareClientFolder,
   privateFolder, type GateIO, type LiveArguments } from "./live-check-common.js";
 import { closeWithCompletion, nativeProcess } from "./native-process.js";
@@ -31,23 +32,36 @@ const COOLDOWN_MS = 75_000;
 const MAX_CLAUDE_CALLS = 32;
 const MAX_LOOPBACK_CALLS = 128;
 const DEFAULT_MODELS = GEMINI_MODELS.filter((id) => id.startsWith("gemini-4-hydrogen-"));
-export const LIVE_PHRASE = `start the Gemini live check: ${CAPS.probe.load} loadCodeAssist, 0 onboardUser, ` +
-  `${CAPS.probe.generate} stream probe, ${CAPS.probe.output} probe output tokens, no probe tools, 30 s, 1 MiB; ` +
+const sessionCapsPhrase = (total: number): string =>
   `${CAPS.session.generate} calls, ${CAPS.session.output} output tokens with thinking per model; ` +
-  `${CAPS.total} Google requests, ${MAX_CLAUDE_CALLS} Claude requests, ${MAX_LOOPBACK_CALLS} loopback calls, ` +
-  `60 s per request, 15 min session, 0 cancel runs, 0 agy runs`;
-export const liveGate = (io: GateIO) => confirmLive(LIVE_PHRASE, io);
+  `${total} Google requests, ${MAX_CLAUDE_CALLS} Claude requests, ${MAX_LOOPBACK_CALLS} loopback calls, ` +
+  `${REQUEST_MS / 1000} s per request, ${SESSION_MS / 60_000} min session, 0 cancel runs, 0 agy runs`;
+export const LIVE_PHRASE = `start the Gemini live check: ${CAPS.load} loadCodeAssist, 0 onboardUser, ` +
+  `${CAPS.probe.generate} stream probe, ${CAPS.probe.output} probe output tokens, no probe tools, ${PROBE_MS / 1000} s, ${PROBE_BYTES / 1024 ** 2} MiB; ` +
+  sessionCapsPhrase(CAPS.total);
+const sessionOnlyPhrase = (modelCount: number): string =>
+  `start the Gemini live check: session only: ${CAPS.load} loadCodeAssist, 0 onboardUser, 0 probe calls; ` +
+  sessionCapsPhrase(sessionOnlyTotal(modelCount));
+export const liveGate = (io: GateIO, phrase = LIVE_PHRASE) => confirmLive(phrase, io);
 
-interface GeminiArguments extends LiveArguments { readonly models: readonly string[] }
+interface GeminiArguments extends LiveArguments {
+  readonly models: readonly string[];
+  readonly sessionOnly: boolean;
+}
 const ModelsSchema = z.array(ModelSchema).min(1).max(MAX_MODELS).refine((models) => new Set(models).size === models.length);
 
 function parseGeminiArguments(args: readonly string[]): Result<GeminiArguments, "invalid_input" | "invalid_models"> {
-  const index = args.indexOf("--models");
-  const list = index === -1 ? DEFAULT_MODELS : args[index + 1]?.split(",", MAX_MODELS + 1);
+  const sessionAt = args.indexOf("--session-only");
+  const sessionOnly = sessionAt !== -1;
+  if (sessionAt !== args.lastIndexOf("--session-only")) return err("invalid_input");
+  const rest = args.filter((_, at) => at !== sessionAt);
+  const index = rest.indexOf("--models");
+  const list = index === -1 ? DEFAULT_MODELS : rest[index + 1]?.split(",", MAX_MODELS + 1);
   const models = ModelsSchema.safeParse(list);
-  if (!models.success || (index !== -1 && index !== args.lastIndexOf("--models"))) return err("invalid_models");
-  const common = parseArguments(index === -1 ? args : args.filter((_, at) => at !== index && at !== index + 1));
-  return common === undefined ? err("invalid_input") : ok({ ...common, models: models.data });
+  if (!models.success || index !== rest.lastIndexOf("--models") || (sessionOnly && index === -1)) return err("invalid_models");
+  const common = parseArguments(index === -1 ? rest : rest.filter((_, at) => at !== index && at !== index + 1));
+  if (common === undefined || (sessionOnly && common.mode !== "live")) return err("invalid_input");
+  return ok({ ...common, models: models.data, sessionOnly });
 }
 
 interface MainIO extends GateIO {
@@ -61,7 +75,7 @@ export async function main(args: readonly string[], io: MainIO): Promise<number>
   const refuse = (code: string): number => { io.out(JSON.stringify({ success: false, code })); return 2; };
   if (!parsed.ok) return refuse(parsed.error);
   if (parsed.value.mode === "live") {
-    const gate = await liveGate(io);
+    const gate = await liveGate(io, parsed.value.sessionOnly ? sessionOnlyPhrase(parsed.value.models.length) : LIVE_PHRASE);
     if (!gate.ok) return refuse(gate.error);
   }
   return await io.run(parsed.value) ? 0 : 1;
@@ -405,11 +419,13 @@ async function exercise(site: Site, scratch: string, out: Out, report: Evidence,
     const first = report.models[0]?.model;
     if (inbound === undefined || first === undefined) return "setup_failed";
     if (!(await listenServer(proxy, site.port, "127.0.0.1")).ok) return "listen_failed";
-    const probeSignal = AbortSignal.any([ledger.signal, AbortSignal.timeout(PROBE_MS)]);
-    const probe = await runProbe(site.port, first, probeSignal);
-    report.probes = [probe];
-    if (!probe.ok || ledger.used.probe.load !== 1) return "probe_failed";
-    if (site.mode === "live") await sleep(COOLDOWN_MS, undefined, { signal: ledger.signal });
+    if (!ledger.sessionOnly) {
+      const probeSignal = AbortSignal.any([ledger.signal, AbortSignal.timeout(PROBE_MS)]);
+      const probe = await runProbe(site.port, first, probeSignal);
+      report.probes = [probe];
+      if (!probe.ok || ledger.used.probe.load !== CAPS.load) return "probe_failed";
+      if (site.mode === "live") await sleep(COOLDOWN_MS, undefined, { signal: ledger.signal });
+    }
     if (ledger.signal.aborted) return "interrupted";
     unpublish = await publishActionControl(site.port, setup.capability, directory).catch(() => undefined);
     if (unpublish === undefined) return "control_failed";
@@ -441,10 +457,10 @@ async function exercise(site: Site, scratch: string, out: Out, report: Evidence,
 
 const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 export async function runCheck(args: GeminiArguments, out: Out, wrapDryFetch?: WrapDryFetch): Promise<boolean> {
-  const report: Evidence = { success: false, failure: null, caps: createLedger().used, probes: [], models: makeRows(args.models), cleanupOk: true };
+  const ledger = createLedger(emptyCounts(), args.sessionOnly ? args.models.length : undefined);
+  const report: Evidence = { success: false, failure: null, caps: ledger.used, probes: [], models: makeRows(args.models), cleanupOk: true };
   let evidence: string | undefined;
   let scratch: string | undefined;
-  const ledger = createLedger();
   const interrupt = () => { ledger.refuse("interrupted"); };
   for (const signal of SIGNALS) process.on(signal, interrupt);
   try {

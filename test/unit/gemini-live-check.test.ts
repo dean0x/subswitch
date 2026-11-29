@@ -36,6 +36,30 @@ it("passes control to the check after the correct live phrase", async () => {
   assert.deepEqual(lines, []);
 });
 
+it("asks for the five-request session-only phrase for two models", async () => {
+  const phrase = "start the Gemini live check: session only: 1 loadCodeAssist, 0 onboardUser, 0 probe calls; " +
+    "2 calls, 2048 output tokens with thinking per model; " +
+    "5 Google requests, 32 Claude requests, 128 loopback calls, 60 s per request, 15 min session, 0 cancel runs, 0 agy runs";
+  const models = ["gemini-4-hydrogen-low", "gemini-4-hydrogen-xhigh"];
+  const code = await main(["--live", "--session-only", "--models", models.join(","), "--evidence-root", tmpdir()], {
+    env: {}, stdinIsTTY: true, stdoutIsTTY: true,
+    ask: async (prompt) => { assert.ok(prompt.includes(phrase)); return phrase; },
+    out: (line) => assert.fail(line),
+    run: async (args) => { assert.deepEqual(args, { mode: "live", sessionOnly: true, models, evidenceRoot: tmpdir() }); return true; },
+  });
+  assert.equal(code, 0);
+});
+
+it("refuses session-only mode without explicit models before the prompt", async () => {
+  const lines: string[] = [];
+  const code = await main(["--live", "--session-only", "--evidence-root", tmpdir()], {
+    env: {}, stdinIsTTY: true, stdoutIsTTY: true, ask: async () => assert.fail("Do not prompt"),
+    out: (line) => lines.push(line), run: async () => assert.fail("Do not run"),
+  });
+  assert.equal(code, 2);
+  assert.deepEqual(lines, ['{"success":false,"code":"invalid_models"}']);
+});
+
 it("uses the product models in order and refuses incorrect model lists before the prompt", async () => {
   const base = ["--live", "--evidence-root", tmpdir()];
   const [first, second] = GEMINI_MODELS;
@@ -204,6 +228,33 @@ it("sends ten Google requests and refuses the eleventh even for a fresh model", 
   await assert.rejects(send("session", fifth)(GENERATE_URL, generateInit(fifth, 2048)), { message: "cost_cap" });
   assert.equal(sent, 10);
   assert.equal(ledger.used.total, 10);
+});
+
+it("allows five Google requests and refuses the sixth in a two-model session", async () => {
+  const ledger = createLedger(emptyCounts(), 2);
+  const [first, second, extra] = GEMINI_MODELS;
+  assert.ok(first && second && extra);
+  let sent = 0;
+  const send = (model: string) => cappedFetch(ledger, () => ({ phase: "session", model, tools: true,
+    deadline: performance.now() + 5000 }), async (input) => {
+    sent++;
+    return input === BOOTSTRAP_URL ? new Response(null) : usageReply(1, 0);
+  });
+  await send(first)(BOOTSTRAP_URL, { method: "POST", body: "{}" });
+  for (const model of [first, second]) {
+    for (let i = 0; i < 2; i++) await (await send(model)(GENERATE_URL, generateInit(model, 2048))).text();
+  }
+  assert.equal(ledger.used.total, 5);
+  await assert.rejects(send(extra)(GENERATE_URL, generateInit(extra, 2048)), { message: "cost_cap" });
+  assert.equal(sent, 5);
+});
+
+it("refuses probe transport in session-only mode", async () => {
+  const ledger = createLedger(emptyCounts(), 2);
+  const send = cappedFetch(ledger, () => ({ phase: "probe", tools: false, deadline: performance.now() + 5000 }),
+    async () => assert.fail("Do not send a probe"));
+  await assert.rejects(send(BOOTSTRAP_URL, { method: "POST", body: "{}" }), { message: "cost_cap" });
+  assert.equal(ledger.used.total, 0);
 });
 
 it("TP-45: reserves each dispatch and refuses the third send for a model", async () => {

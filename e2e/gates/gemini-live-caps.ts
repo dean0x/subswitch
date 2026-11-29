@@ -14,10 +14,12 @@ export const REQUEST_MS = 60_000;
 export const SESSION_MS = 15 * 60_000;
 export const MAX_MODELS = 4;
 export const CAPS = Object.freeze({
-  probe: Object.freeze({ load: 1, generate: 1, output: 64 }),
+  load: 1,
+  probe: Object.freeze({ generate: 1, output: 64 }),
   session: Object.freeze({ generate: 2, output: 2048 }),
   total: 10,
 });
+export const sessionOnlyTotal = (modelCount: number): number => CAPS.load + CAPS.session.generate * modelCount;
 
 const count = (limit: number) => z.number().int().min(0).max(limit);
 export const OutputCount = z.number().int().nonnegative();
@@ -25,7 +27,8 @@ export const ModelSchema = z.enum(GEMINI_MODELS);
 const generationCounts = (limit: number) => ({ generate: count(limit), output: OutputCount });
 const SessionCounts = z.strictObject(generationCounts(CAPS.session.generate));
 export const CountsSchema = z.strictObject({
-  probe: z.strictObject({ load: count(CAPS.probe.load), ...generationCounts(CAPS.probe.generate) }),
+  probe: z.strictObject({ load: count(CAPS.load), ...generationCounts(CAPS.probe.generate) }),
+  sessionLoad: count(CAPS.load).optional(),
   session: z.partialRecord(ModelSchema, SessionCounts), total: count(CAPS.total),
 });
 type Counts = z.infer<typeof CountsSchema>;
@@ -52,7 +55,10 @@ interface Reservation {
   finish(usage: number, complete: boolean): void;
 }
 
-export const createLedger = (initial: Counts = emptyCounts()) => {
+export const createLedger = (initial: Counts = emptyCounts(), sessionOnlyModelCount?: number) => {
+  const sessionOnly = sessionOnlyModelCount !== undefined;
+  const totalCap = sessionOnly ? sessionOnlyTotal(sessionOnlyModelCount) : CAPS.total;
+  const validModelCount = !sessionOnly || count(MAX_MODELS).min(1).safeParse(sessionOnlyModelCount).success;
   let used = structuredClone(initial);
   let bytes = 0;
   let failure: StopCode | undefined;
@@ -76,12 +82,14 @@ export const createLedger = (initial: Counts = emptyCounts()) => {
   const preSend = (budget: RequestBudget): Result<void, StopCode> => {
     const stopped = terminal();
     if (stopped !== undefined) return stopped;
-    if (!CountsSchema.safeParse(used).success || !Number.isFinite(budget.deadline)) return refuse("broken_cap");
-    if (performance.now() >= budget.deadline || (budget.phase === "probe" && budget.tools) || used.total >= CAPS.total) return refuse("cost_cap");
+    if (!validModelCount || !CountsSchema.safeParse(used).success || !Number.isFinite(budget.deadline)) return refuse("broken_cap");
+    if (performance.now() >= budget.deadline || (budget.phase === "probe" && (sessionOnly || budget.tools)) ||
+      used.total >= totalCap) return refuse("cost_cap");
     return ok(undefined);
   };
 
   return {
+    sessionOnly,
     get used(): Counts { return structuredClone(used); },
     get failure(): StopCode | undefined { return failure; },
     get outputFailure(): OutputCode | undefined { return outputFailure; },
@@ -89,8 +97,9 @@ export const createLedger = (initial: Counts = emptyCounts()) => {
     reserveLoad(budget: RequestBudget): Result<void, StopCode> {
       const allowed = preSend(budget);
       if (!allowed.ok) return allowed;
-      if (used.probe.load >= CAPS.probe.load) return refuse(budget.unauthorized === true ? "sign_in_expired" : "cost_cap");
-      used = { ...used, total: used.total + 1, probe: { ...used.probe, load: used.probe.load + 1 } };
+      const load = used.probe.load + (used.sessionLoad ?? 0);
+      if (load >= CAPS.load) return refuse(budget.unauthorized === true ? "sign_in_expired" : "cost_cap");
+      used = { ...used, total: used.total + 1, ...(sessionOnly ? { sessionLoad: load + 1 } : { probe: { ...used.probe, load: load + 1 } }) };
       return ok(undefined);
     },
     reserveGenerate(budget: RequestBudget, model: string, requested: number): Result<Reservation, StopCode | OutputCode> {

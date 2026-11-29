@@ -15,6 +15,7 @@ interface DryRun {
   alterProbe?(body: string): string;
   dryFetch?(fallback: typeof fetch): typeof fetch;
   defaultModels?: boolean;
+  sessionOnly?: boolean;
 }
 
 async function runDry(t: TestContext, options: DryRun = {}) {
@@ -46,7 +47,7 @@ async function runDry(t: TestContext, options: DryRun = {}) {
   const code = await main(["--dry-run", "--evidence-root", root, ...selection], {
     env: { CI: "true" }, stdinIsTTY: false, stdoutIsTTY: false,
     ask: async () => assert.fail("The dry run must not prompt"), out,
-    run: (args) => runCheck(args, out, options.dryFetch),
+    run: (args) => runCheck(options.sessionOnly ? { ...args, sessionOnly: true } : args, out, options.dryFetch),
   });
   assert.equal(offLoopback, 0);
   const removedFolder = clientFolder;
@@ -83,6 +84,16 @@ it("TP-47/48: records one probe, four model round trips, and cleanup within ten 
     models: defaults.map((id) => ({ model: id, dispatches: 2, outputTokens: 4, toolRoundTrip: true, errorReplies: 0,
       statusClasses: ["2xx"], pass: true })),
     cleanupOk: true,
+  });
+});
+
+it("starts a two-model session without a probe and counts its bootstrap", async (t) => {
+  const { code, report } = await runDry(t, { sessionOnly: true, alterProbe: () => assert.fail("Do not send a probe") });
+  assert.equal(code, 0);
+  assert.deepEqual(report["probes"], []);
+  assert.deepEqual(report["caps"], {
+    probe: { load: 0, generate: 0, output: 0 }, sessionLoad: 1,
+    session: Object.fromEntries([model, other].map((id) => [id, { generate: 2, output: 4 }])), total: 5,
   });
 });
 

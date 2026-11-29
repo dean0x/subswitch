@@ -144,6 +144,10 @@ It caps Google requests at 10: one bootstrap, one stream probe, and eight sessio
 It caps Claude requests at 32, loopback calls at 128, and each request at 60 s.
 It stops on quota or unusable sign-in and does not renew the sign-in.
 
+For a live session without the probe or pause, add `--session-only` and supply `--models`.
+The check counts one bootstrap on the first session request and at most two generate requests per model.
+For two models, the typed cap phrase states a limit of five Google requests.
+
 Thinking tokens count as output. Before each send, the check caps `maxOutputTokens` at the remaining budget.
 The check adds the reported candidate and thinking tokens after each reply. One reply can exceed the budget.
 At or above the cap, the check refuses the next send for that model or probe layer.
