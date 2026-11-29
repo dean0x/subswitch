@@ -78,9 +78,12 @@ export interface Diagnosis {
   readonly toolRefusal: CursorToolRefusal | null;
   readonly readInput: ReadInputFact | null;
   readonly continuation: ContinuationFact | null;
+  /** The closed shape of each admitted paid-step request, in order. */
+  readonly paidRequests: readonly BodyShape[];
 }
 const LEG_EVENTS: ReadonlySet<string> = new Set(Object.values(CURSOR_EVENTS));
-const noDiagnosis = (): Diagnosis => ({ cursorRequests: 0, legEvent: null, replyCheck: null, toolRefusal: null, readInput: null, continuation: null });
+const noDiagnosis = (): Diagnosis => ({ cursorRequests: 0, legEvent: null, replyCheck: null, toolRefusal: null, readInput: null, continuation: null,
+  paidRequests: [] });
 interface StepReport {
   readonly step: Step;
   readonly outcome: StepOutcome;
@@ -114,7 +117,12 @@ const MAX_SHAPE_ITEMS = 64;
 const VERSION_TIMEOUT_MS = 10_000;
 const usage = { plain_stream: "result", tool_round_trip: "estimate_then_result", paid_refusal: "none" } as const;
 const expectedRuns = { plain_stream: 1, tool_round_trip: 3, paid_refusal: 3 } as const;
-const admittedRequests = { plain_stream: 1, tool_round_trip: 2, paid_refusal: 1 } as const;
+/**
+ * The Cursor requests each step admits. Claude Code retries a refused paid request even with `x-should-retry: false`
+ * (run 12, 2026-11-30: 3 requests), so the paid step admits the refusal and at most 3 retries. Each must get the
+ * same paid-model refusal and start no CLI.
+ */
+const admittedRequests = { plain_stream: 1, tool_round_trip: 2, paid_refusal: 4 } as const;
 const modelFor = (step: Step): string => step === "paid_refusal" ? PAID_MODEL : POOL_MODEL;
 
 export const main = (args: readonly string[], io: MainIO): Promise<number> =>
@@ -468,6 +476,7 @@ interface Session {
   readSchema: ReadSchema;
   readInput: ReadInputFact | null;
   continuation: ContinuationFact | null;
+  paidRequests: BodyShape[];
 }
 
 const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
@@ -517,7 +526,7 @@ function controlClient(folder: string, pkg: string) {
     open(step: Step): Session {
       current = { step, key: randomUUID(), claimed: 0, replies: 0, failed: false, capped: false,
         claudeRequests: noClaudeRequests(), refusals: noRefusals(), legEvent: null, replyCheck: null, toolRefusal: null,
-        readSchema: {}, readInput: null, continuation: null };
+        readSchema: {}, readInput: null, continuation: null, paidRequests: [] };
       return current;
     },
     close() { current = undefined; },
@@ -591,12 +600,13 @@ function controlClient(folder: string, pkg: string) {
         const session = current;
         if (session === undefined) { refuse(res); return; }
         if (session.claimed >= admittedRequests[session.step]) {
-          refused(session, "admission_cap"); session.capped = true; refuse(res); return;
+          refused(session, "admission_cap", parsed); session.capped = true; refuse(res); return;
         }
         if (session.failed || session.capped || session.claimed !== session.replies) {
-          refused(session, "after_stop"); session.failed = true; refuse(res); return;
+          refused(session, "after_stop", parsed); session.failed = true; refuse(res); return;
         }
-        if (session.step !== "paid_refusal") {
+        if (session.step === "paid_refusal") session.paidRequests.push(bodyShape(parsed));
+        else {
           const reply = streamRequest.safeParse(parsed);
           if (session.claimed === 0) session.readSchema = readSchemaOf(parsed);
           else session.continuation ??= continuationFact(parsed, folder, pkg, session.readSchema);
@@ -630,7 +640,9 @@ async function dryFixture(scratch: string, folder: string, pkg: string): Promise
 }
 
 function passedClient(child: NativeProcessResult, session: Session, expected: string): boolean {
-  if (child.failure !== undefined || session.failed || session.capped || session.replies !== admittedRequests[session.step]) return false;
+  const replied = session.step === "paid_refusal" ? session.claimed >= 1 && session.replies === session.claimed :
+    session.replies === admittedRequests[session.step];
+  if (child.failure !== undefined || session.failed || session.capped || !replied) return false;
   const reply = nativeAnswer.safeParse(parse(child.stdout));
   if (!reply.success) return false;
   return session.step === "paid_refusal" ? child.code === 1 && reply.data.is_error && reply.data.result.includes(paidError.text) :
@@ -699,7 +711,7 @@ async function runRelay(scratch: string, folder: string, args: LiveArguments, si
         return { passed: passedClient(child, session, read ? name.data.name : "ready"), claudeRequests: session.claudeRequests,
           client: clientFacts(child), refusals: session.refusals, diagnosis: { cursorRequests: session.claimed,
             legEvent: session.legEvent, replyCheck: session.replyCheck, toolRefusal: session.toolRefusal,
-            readInput: session.readInput, continuation: session.continuation } };
+            readInput: session.readInput, continuation: session.continuation, paidRequests: session.paidRequests } };
       } finally {
         client.close();
       }

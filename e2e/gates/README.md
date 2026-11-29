@@ -173,6 +173,12 @@ Claude model side requests do not start Cursor or reach Anthropic. The relay ret
 local token count or refuses a Messages request. The check permits at most eight Claude
 side requests in total and at most 24 admitted loopback requests.
 
+The plain step admits one Cursor request and the tool step two. Claude Code retries a refused
+paid request even with `x-should-retry: false`, so the paid step admits at most four. Each
+must get the paid-model refusal, and the CLI counts must not change. `diagnosis.paidRequests`
+gives the closed shape of each admitted paid request. A refused request also records its
+closed body shape.
+
 The check writes `report.json` in a new folder under the evidence root. Each row holds
 only the step, outcome, CLI start counts, Claude side request counts, and usage source
 label. The check removes its scratch folder. `--dry-run` skips consent and cooldown.

@@ -19,6 +19,7 @@ const read = args[args.indexOf("--tools") + 1] === "Read";
 const paid = model === "cursor:grok-4.7-high";
 const prompt = args.at(-1);
 const MAX_REPLY = 256 * 1024;
+const PAID_TRIES = 3;
 const reply = (text: string, failed = false): void => {
   process.stdout.write(JSON.stringify({ result: text, is_error: failed }));
   process.exitCode = failed ? 1 : 0;
@@ -61,10 +62,15 @@ async function run(): Promise<void> {
       pages: { type: "string" } }, required: ["file_path"] } }] } : {}) };
   const first = await post("/v1/messages", body);
   if (paid) {
+    // Claude Code retries the refused request (run 12 sent it 3 times). Each try gets the same refusal.
     const failure = CURSOR_ERRORS.not_in_pool;
-    assert.equal(first.status, failure.status);
-    assert.equal(first.headers.get("x-should-retry"), "false");
-    assert.equal(await readCapped(first, MAX_REPLY), toAnthropicErrorBody(failure.type, failure.text));
+    const refused = async (response: Response): Promise<void> => {
+      assert.equal(response.status, failure.status);
+      assert.equal(response.headers.get("x-should-retry"), "false");
+      assert.equal(await readCapped(response, MAX_REPLY), toAnthropicErrorBody(failure.type, failure.text));
+    };
+    await refused(first);
+    for (let retry = 1; retry < PAID_TRIES; retry++) await refused(await post("/v1/messages", body));
     reply(failure.text, true);
     return;
   }
