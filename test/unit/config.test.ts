@@ -372,7 +372,7 @@ describe("Gemini config block", () => {
         if (req.method === "GET") {
           assert.equal(res.statusCode, 200);
           const { providers } = JSON.parse(body) as { providers: { id: string; configured: boolean }[] };
-          assert.deepEqual(providers.find(({ id }) => id === "gemini"), { id: "gemini", configured: active, modelCount: 0 });
+          assert.deepEqual(providers.find(({ id }) => id === "gemini"), { id: "gemini", configured: active, modelCount: 9 });
         } else {
           assert.equal(res.statusCode, 400);
           assert.match(body, active ? /Invalid model id after the gemini: qualifier/ : /Gemini is not turned on/);
@@ -419,7 +419,7 @@ describe("Gemini config block", () => {
       }, configuredProviders);
       assert.match(lines.join("\n"), optedIn ? /gemini auth:\s+UNAVAILABLE \(missing .*agy/ : /gemini auth:\s+not configured/);
       assert.equal(lines.filter((line) => line.includes("Google's terms do not allow third-party tools")).length, optedIn ? 1 : 0);
-      assert.equal(lines.some((line) => /Gemini user agent:\s+subswitch-gemini-unqualified/.test(line)), optedIn);
+      assert.equal(lines.some((line) => /Gemini user agent:\s+antigravity\/cli\/1\.5\.20 \(aidev_client; os_type=darwin; arch=arm64; cl=1031873201; auth_method=consumer\)$/.test(line)), optedIn);
       assert.equal(hosts.includes("daily-cloudcode-pa.googleapis.com"), optedIn);
       assert.deepEqual(itemCalls, optedIn ? [["find-generic-password", "-s", "gemini", "-a", "antigravity", "/fixture/keychain"]] : []);
       // Only the Together doctor row uses a refusing fake in these cases.

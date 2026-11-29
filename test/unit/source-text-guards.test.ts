@@ -451,11 +451,9 @@ it("G7: Gemini source has no Keychain mutations, client secrets or refresh grant
   assert.doesNotMatch("refresh_token: z.string()", GEMINI_GRANT);
 });
 
-// The tag workflow runs these tests before it builds or publishes the package.
-it("requires a qualified Gemini user agent for a release tag", {
-  skip: !process.env["GITHUB_REF"]?.startsWith("refs/tags/v") && "not a release tag",
-}, () => {
-  assert.notEqual(GEMINI_USER_AGENT, "subswitch-gemini-unqualified", "Qualify the Gemini user agent before release");
+it("uses the User-Agent from the agy 1.5.20 capture", () => {
+  assert.equal(GEMINI_USER_AGENT,
+    "antigravity/cli/1.5.20 (aidev_client; os_type=darwin; arch=arm64; cl=1031873201; auth_method=consumer)");
 });
 
 it("TP-41: the Gemini terms sentence appears once in source and once in the README", () => {

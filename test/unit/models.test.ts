@@ -120,10 +120,17 @@ describe("Gemini registry", () => {
     assert.deepEqual(resolveModel(table, "gemini:fixture"), { kind: "invalid_qualified", provider: "gemini" });
   });
 
-  it("lists zero Gemini models and refuses an unlisted Gemini qualifier locally", () => {
+  it("lists and resolves only the nine allowed Gemini IDs", () => {
     const { table } = buildRoutingTable(MODEL_REGISTRY, emptyAliases());
-    assert.deepEqual(MODEL_REGISTRY.filter((entry) => entry.provider === "gemini"), []);
-    assert.deepEqual(resolveModel(table, "gemini:fixture-unlisted"), { kind: "invalid_qualified", provider: "gemini" });
+    const allowed = ["gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh",
+      "gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-4-carbon-low", "gemini-4-carbon-medium", "gemini-4-carbon-high"];
+    assert.deepEqual(MODEL_REGISTRY.filter(({ provider }) => provider === "gemini").map(({ id }) => id), allowed);
+    for (const id of allowed) {
+      assert.deepEqual(resolveModel(table, `gemini:${id}`), { kind: "resolved", target: { id, provider: "gemini" } });
+    }
+    for (const id of ["fixture-unlisted", "claude-sonnet-4-6", "gpt-oss-120b-medium", "gemini-4-neon-disabled", "gemini-4-hydrogen-tiered-high"]) {
+      assert.deepEqual(resolveModel(table, `gemini:${id}`), { kind: "invalid_qualified", provider: "gemini" });
+    }
   });
 });
 

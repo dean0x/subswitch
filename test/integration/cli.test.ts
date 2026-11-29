@@ -33,7 +33,7 @@ describe("CLI Gemini surfaces", () => {
       await relay.waitFor("to verify setup");
       const banner = relay.stderr;
       assert.match(banner, /subswitch ready/);
-      assert.match(banner, /gemini\s+0 models/);
+      assert.match(banner, /gemini\s+9 models/);
       assert.equal(banner.split(geminiTerms).length - 1, active ? 1 : 0);
       assert.deepEqual(await readExecLog(relay.folders), ["preload"], "serve must not start an exec before the request");
       const reply = await fetch(`http://127.0.0.1:${relay.port}/v1/messages`, {
@@ -46,18 +46,18 @@ describe("CLI Gemini surfaces", () => {
     });
   }
 
-  it("reports an empty Gemini model list in text and JSON", async (t) => {
+  it("reports the nine Gemini models in text and JSON", async (t) => {
     const folders = await cliChildFolders();
     t.after(() => rm(folders.home, { recursive: true, force: true }));
     await writeFile(folders.configFile, '{"providers":{"gemini":{}}}');
     const text = await runCliChild(folders, ["models"]);
     assert.equal(text.code, 0);
-    assert.match(text.stdout, /^\s+gemini\s+\(no models\)$/m);
+    assert.equal(text.stdout.split("\n").filter(line => /gemini-4-.*\s+gemini\s/.test(line)).length, 9);
     const json = await runCliChild(folders, ["models", "--json"]);
     assert.equal(json.code, 0);
     const rows: { providers: { id: string }[]; models: { provider: string }[] } = JSON.parse(json.stdout);
     assert.ok(rows.providers.some(({ id }) => id === "gemini"));
-    assert.deepEqual(rows.models.filter(({ provider }) => provider === "gemini"), []);
+    assert.equal(rows.models.filter(({ provider }) => provider === "gemini").length, 9);
     assert.ok(!text.stdout.includes(geminiTerms) && !json.stdout.includes(geminiTerms));
   });
 

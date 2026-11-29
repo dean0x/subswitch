@@ -59,7 +59,7 @@ it("starts Gemini without I/O and sends nothing without a project extractor", as
   assert.deepEqual(calls, []);
   const health = await fetch(`${proxy.url}/__subswitch/health`);
   const report = await health.json() as { providers: { id: string; configured: boolean }[] };
-  assert.deepEqual(report.providers.find(({ id }) => id === "gemini"), { id: "gemini", configured: true, modelCount: 0 });
+  assert.deepEqual(report.providers.find(({ id }) => id === "gemini"), { id: "gemini", configured: true, modelCount: 9 });
   assert.deepEqual(calls, []);
   const reply = await sendGemini(proxy.url);
   assert.equal(reply.status, 500);
