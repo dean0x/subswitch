@@ -21,7 +21,7 @@ import { err, ok, type Result } from "../../src/result.js";
 import { actionControlPath, publishActionControl } from "../../src/routing/action-control.js";
 import { buildDeps, createProxyServer, listenServer, liveGeminiDeps, type ProviderDepsById } from "../../src/server.js";
 import { BOOTSTRAP_URL, CAPS, CountsSchema, GENERATE_URL, MAX_MODELS, ModelSchema, PROBE_BYTES, PROBE_MS, REQUEST_MS, SESSION_MS,
-  STOP_CODES, cappedFetch, createLedger, type Ledger, type RequestBudget } from "./gemini-live-caps.js";
+  OUTPUT_CODES, OutputCount, STOP_CODES, cappedFetch, createLedger, type Ledger, type RequestBudget } from "./gemini-live-caps.js";
 import { actionsDirectory, askLine, confirmLive, dryConfigEnv, freePort, parseArguments, prepareClientFolder,
   privateFolder, type GateIO, type LiveArguments } from "./live-check-common.js";
 import { closeWithCompletion, nativeProcess } from "./native-process.js";
@@ -33,7 +33,7 @@ const MAX_LOOPBACK_CALLS = 128;
 const DEFAULT_MODELS = GEMINI_MODELS.filter((id) => id.startsWith("gemini-4-hydrogen-"));
 export const LIVE_PHRASE = `start the Gemini live check: ${CAPS.probe.load} loadCodeAssist, 0 onboardUser, ` +
   `${CAPS.probe.generate} probe calls, ${CAPS.probe.output} probe output tokens, no probe tools, 30 s, 1 MiB; ` +
-  `${CAPS.session.generate} calls, ${CAPS.session.output} output tokens and ${CAPS.session.thinking} thinking tokens per model; ` +
+  `${CAPS.session.generate} calls, ${CAPS.session.output} output tokens with thinking per model; ` +
   `${CAPS.total} Google requests, ${MAX_CLAUDE_CALLS} Claude requests, ${MAX_LOOPBACK_CALLS} loopback calls, ` +
   `60 s per request, 15 min session, ${CAPS.cancel} cancel run, 0 agy runs`;
 export const liveGate = (io: GateIO) => confirmLive(LIVE_PHRASE, io);
@@ -83,7 +83,7 @@ export function checkUserConfig(env: NodeJS.ProcessEnv, homeDir: string, load = 
   return active.ok ? ok({ port: active.value.config.port }) : err("user_config_invalid");
 }
 
-const FailureSchema = z.enum([...STOP_CODES, "repo_root_required", "evidence_root_invalid", "user_config_invalid",
+const FailureSchema = z.enum([...STOP_CODES, ...OUTPUT_CODES, "repo_root_required", "evidence_root_invalid", "user_config_invalid",
   "user_config_has_gemini_block", "setup_failed", "listen_failed", "probe_failed", "client_folder_failed", "control_failed",
   "attach_failed", "session_timeout", "action_not_completed", "model_failed", "cleanup_failed", "evidence_failed"]);
 type FailureCode = z.infer<typeof FailureSchema>;
@@ -94,7 +94,7 @@ const ProbeName = z.enum(["stream", "json", "cancel"]);
 const ProbeSchema = z.strictObject({ name: ProbeName, status: z.enum([...StatusSchema.options, "not_supported"]), ok: z.boolean() });
 type Probe = z.infer<typeof ProbeSchema>;
 const ModelSchemaRow = z.strictObject({ model: ModelSchema, dispatches: z.number().int().min(0).max(CAPS.session.generate),
-  toolRoundTrip: z.boolean(), errorReplies: z.number().int().min(0).max(MAX_LOOPBACK_CALLS),
+  outputTokens: OutputCount, toolRoundTrip: z.boolean(), errorReplies: z.number().int().min(0).max(MAX_LOOPBACK_CALLS),
   statusClasses: z.array(StatusSchema).max(StatusSchema.options.length), pass: z.boolean() });
 type ModelRow = z.infer<typeof ModelSchemaRow>;
 const EvidenceSchema = z.strictObject({
@@ -112,7 +112,7 @@ export function observeGeminiFailure(ledger: Ledger, status: number): void {
 }
 
 const makeRows = (models: readonly string[]): ModelRow[] => models.map((model) => ({
-  model, dispatches: 0, toolRoundTrip: false, errorReplies: 0, statusClasses: [], pass: false,
+  model, dispatches: 0, outputTokens: 0, toolRoundTrip: false, errorReplies: 0, statusClasses: [], pass: false,
 }));
 const refuseReply = (res: Parameters<ProviderHandler["handleMessages"]>[1]): void =>
   respondJson(res, 400, toAnthropicErrorBody("invalid_request_error", "The live check refused this request."));
@@ -143,7 +143,7 @@ const fakeGeminiDeps = (): ProviderDepsById["gemini"] => {
         : { text: TEST_REPLY };
       const frame = (finish: boolean) => `data: ${JSON.stringify({ response: { candidates: [{
         content: { parts: [part] }, ...(finish ? { finishReason: "STOP" } : {}),
-      }], usageMetadata: { promptTokenCount: 2, candidatesTokenCount: 1, thoughtsTokenCount: 0, totalTokenCount: 3 } } })}\n\n`;
+      }], usageMetadata: { promptTokenCount: 2, candidatesTokenCount: 1, thoughtsTokenCount: 1, totalTokenCount: 4 } } })}\n\n`;
       const headers = { "content-type": "text/event-stream" };
       if (!raw.includes(CANCEL_PROMPT)) return new Response(frame(true), { headers });
       const signal = init.signal;
@@ -260,8 +260,7 @@ function openProxy(site: Site, ledger: Ledger, rows: ModelRow[], onProbeCancel: 
   } }, {
     fetchImpl: refuseNetwork,
     providerDeps: {
-      gemini: { reader: site.gemini.reader, fetch: cappedFetch(ledger, () => budget.getStore(), site.gemini.fetch,
-        { verifyWireCaps: site.mode === "live" }) },
+      gemini: { reader: site.gemini.reader, fetch: cappedFetch(ledger, () => budget.getStore(), site.gemini.fetch) },
       together: { env: {}, platform: "linux", exec: async () => { throw new Error("unexpected_reader"); }, setTimer: () => () => {} },
     },
   });
@@ -275,18 +274,15 @@ function openProxy(site: Site, ledger: Ledger, rows: ModelRow[], onProbeCancel: 
     ...handler,
     async handleMessages(req, res, raw, parsed, model) {
       const body = isPlainObject(parsed) ? parsed : {};
-      const cap = validOutput.safeParse(body["max_tokens"]);
+      const requested = OutputCount.safeParse(body["max_tokens"]);
       const row = rows.find((item) => item.model === model);
-      if (!cap.success || row === undefined || (phase === "probe" && row !== rows[0])) {
+      if (!requested.success || requested.data === 0 || row === undefined || (phase === "probe" && row !== rows[0])) {
         ledger.refuse("broken_cap");
         refuseReply(res);
         return;
       }
       const inSession = phase === "session";
-      // Split the per-model allowance so two tool turns do not need the same tokens twice.
-      const output = inSession ? Math.min(cap.data, Math.floor(CAPS.session.output / CAPS.session.generate)) : cap.data;
-      const scope: Scope = { phase, model, output, tools: body["tools"] !== undefined || body["tool_choice"] !== undefined,
-        thinking: inSession ? Math.floor(CAPS.session.thinking / CAPS.session.generate) : 0,
+      const scope: Scope = { phase, model, tools: body["tools"] !== undefined || body["tool_choice"] !== undefined,
         deadline: Math.min(end, performance.now() + REQUEST_MS), geminiError: false, unauthorized: false,
         onGenerate(signal) {
           if (inSession) {
@@ -306,7 +302,7 @@ function openProxy(site: Site, ledger: Ledger, rows: ModelRow[], onProbeCancel: 
         if (!row.statusClasses.includes(status)) row.statusClasses.push(status);
         if (failed) row.errorReplies++;
       });
-      await budget.run(scope, () => handler.handleMessages(req, res, raw, { ...body, max_tokens: output }, model));
+      await budget.run(scope, () => handler.handleMessages(req, res, raw, parsed, model));
     },
   };
   const proxy = createProxyServer({ ...deps.value, providers: {
@@ -376,7 +372,7 @@ async function runProbes(port: number, model: string, ledger: Ledger, signal: Ab
       const response = await fetch(`http://127.0.0.1:${port}/v1/messages`, {
         method: "POST", redirect: "error", signal: AbortSignal.any([signal, client.signal]),
         headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" },
-        body: JSON.stringify({ model, max_tokens: PROBE_OUTPUT, stream: name !== "json",
+        body: JSON.stringify({ model, max_tokens: name === "cancel" ? CAPS.probe.output : PROBE_OUTPUT, stream: name !== "json",
           messages: [{ role: "user", content: name === "cancel" ? CANCEL_PROMPT : ASK }] }),
       });
       status = statusClass(response.status);
@@ -500,9 +496,12 @@ export async function runCheck(args: GeminiArguments, out: Out): Promise<boolean
     if (scratch !== undefined) await rm(scratch, { recursive: true, force: true }).catch(() => { report.cleanupOk = false; });
     for (const signal of SIGNALS) process.off(signal, interrupt);
   }
-  report.failure = ledger.failure ?? report.failure ?? (report.cleanupOk ? null : "cleanup_failed");
+  report.failure = ledger.failure ?? ledger.outputFailure ?? report.failure ?? (report.cleanupOk ? null : "cleanup_failed");
   report.caps = ledger.used;
-  for (const row of report.models) row.pass = modelPassed(row);
+  for (const row of report.models) {
+    row.outputTokens = report.caps.session[row.model]?.output ?? 0;
+    row.pass = modelPassed(row);
+  }
   report.success = report.failure === null;
   if (evidence !== undefined) {
     const written = checkEvidence(report) && await writeFile(join(evidence, "report.json"), `${JSON.stringify(report, null, 2)}\n`,

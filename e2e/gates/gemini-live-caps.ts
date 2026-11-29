@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { createSseParser, type SseEvent } from "../../src/codex-response.js";
 import { GEMINI_BOOTSTRAP_PATH, GEMINI_DEFAULT_HOST } from "../../src/gemini-constants.js";
 import { GEMINI_MODELS } from "../../src/gemini-models.js";
 import { readBoundedBody } from "../../src/provider-transport.js";
@@ -13,31 +14,28 @@ export const REQUEST_MS = 60_000;
 export const SESSION_MS = 15 * 60_000;
 export const MAX_MODELS = 9;
 export const CAPS = Object.freeze({
-  probe: Object.freeze({ load: 1, generate: 3, output: 64, thinking: 0 }),
-  session: Object.freeze({ generate: 3, output: 2048, thinking: 1024 }),
+  probe: Object.freeze({ load: 1, generate: 3, output: 64 }),
+  session: Object.freeze({ generate: 3, output: 2048 }),
   total: 40,
   cancel: 1,
 });
 
 const count = (limit: number) => z.number().int().min(0).max(limit);
+export const OutputCount = z.number().int().nonnegative();
 export const ModelSchema = z.enum(GEMINI_MODELS);
-const generationCounts = (limits: typeof CAPS.probe | typeof CAPS.session) => ({
-  generate: count(limits.generate), output: count(limits.output), thinking: count(limits.thinking),
-});
-const SessionCounts = z.strictObject(generationCounts(CAPS.session));
+const generationCounts = (limit: number) => ({ generate: count(limit), output: OutputCount });
+const SessionCounts = z.strictObject(generationCounts(CAPS.session.generate));
 export const CountsSchema = z.strictObject({
-  probe: z.strictObject({ load: count(CAPS.probe.load), ...generationCounts(CAPS.probe) }),
+  probe: z.strictObject({ load: count(CAPS.probe.load), ...generationCounts(CAPS.probe.generate) }),
   session: z.partialRecord(ModelSchema, SessionCounts), total: count(CAPS.total), cancel: count(CAPS.cancel),
 });
 type Counts = z.infer<typeof CountsSchema>;
-const emptyGeneration = () => ({ generate: 0, output: 0, thinking: 0 });
+const emptyGeneration = () => ({ generate: 0, output: 0 });
 export const emptyCounts = (): Counts => ({ probe: { load: 0, ...emptyGeneration() }, session: {}, total: 0, cancel: 0 });
 
 export interface RequestBudget {
   readonly phase: "probe" | "session";
   readonly model?: string;
-  readonly output: number;
-  readonly thinking: number;
   readonly tools: boolean;
   /** Deadline on the monotonic clock. */
   readonly deadline: number;
@@ -46,12 +44,20 @@ export interface RequestBudget {
   readonly onUnauthorized?: () => void;
 }
 
-export const STOP_CODES = ["broken_cap", "cost_cap", "thinking_cap_unavailable", "quota", "sign_in_expired", "interrupted"] as const;
+export const STOP_CODES = ["broken_cap", "cost_cap", "quota", "sign_in_expired", "interrupted"] as const;
+export const OUTPUT_CODES = ["output_cap", "usage_missing"] as const;
 type StopCode = typeof STOP_CODES[number];
+type OutputCode = typeof OUTPUT_CODES[number];
+interface Reservation {
+  readonly limit: number;
+  finish(usage: number, complete: boolean): void;
+}
+
 export const createLedger = (initial: Counts = emptyCounts()) => {
   let used = structuredClone(initial);
   let bytes = 0;
   let failure: StopCode | undefined;
+  let outputFailure: OutputCode | undefined;
   const stop = new AbortController();
   const refuse = (code: StopCode): Result<never, StopCode> => {
     if (failure === undefined) {
@@ -60,33 +66,61 @@ export const createLedger = (initial: Counts = emptyCounts()) => {
     }
     return err(failure);
   };
+  // Do not send a second request for a model until the first request has final usage.
+  const active = new Set<string>();
+  const incomplete = new Set<string>();
+  const refuseOutput = (code: OutputCode): Result<never, OutputCode> => {
+    outputFailure ??= code;
+    return err(code);
+  };
   const terminal = (): Result<never, StopCode> | undefined => failure === undefined ? undefined : err(failure);
+  const preSend = (budget: RequestBudget): Result<void, StopCode> => {
+    const stopped = terminal();
+    if (stopped !== undefined) return stopped;
+    if (!CountsSchema.safeParse(used).success || !Number.isFinite(budget.deadline)) return refuse("broken_cap");
+    if (performance.now() >= budget.deadline || (budget.phase === "probe" && budget.tools) || used.total >= CAPS.total) return refuse("cost_cap");
+    return ok(undefined);
+  };
 
   return {
     get used(): Counts { return structuredClone(used); },
     get failure(): StopCode | undefined { return failure; },
+    get outputFailure(): OutputCode | undefined { return outputFailure; },
     signal: stop.signal,
-    reserve(kind: "load" | "generate", budget: RequestBudget): Result<void, StopCode> {
-      const stopped = terminal();
-      if (stopped !== undefined) return stopped;
-      if (!CountsSchema.safeParse(used).success || !Number.isSafeInteger(budget.output) || budget.output < 1 ||
-        !Number.isSafeInteger(budget.thinking) || budget.thinking < 0 || !Number.isFinite(budget.deadline)) return refuse("broken_cap");
-      if (performance.now() >= budget.deadline || (budget.phase === "probe" && budget.tools) || used.total >= CAPS.total) return refuse("cost_cap");
-      const nextGeneration = (old: z.infer<typeof SessionCounts>) => ({
-        generate: old.generate + 1, output: old.output + budget.output, thinking: old.thinking + budget.thinking,
-      });
-      const next = { ...used, total: used.total + 1 };
-      if (kind === "load") {
-        next.probe = { ...used.probe, load: used.probe.load + 1 };
-      } else if (budget.phase === "probe") {
-        next.probe = { load: used.probe.load, ...nextGeneration(used.probe) };
-      } else {
-        if (budget.model === undefined || !ModelSchema.safeParse(budget.model).success) return refuse("broken_cap");
-        next.session = { ...used.session, [budget.model]: nextGeneration(used.session[budget.model] ?? emptyGeneration()) };
-      }
-      if (!CountsSchema.safeParse(next).success) return refuse("cost_cap");
-      used = next;
+    reserveLoad(budget: RequestBudget): Result<void, StopCode> {
+      const allowed = preSend(budget);
+      if (!allowed.ok) return allowed;
+      if (used.probe.load >= CAPS.probe.load) return refuse(budget.unauthorized === true ? "sign_in_expired" : "cost_cap");
+      used = { ...used, total: used.total + 1, probe: { ...used.probe, load: used.probe.load + 1 } };
       return ok(undefined);
+    },
+    reserveGenerate(budget: RequestBudget, model: string, requested: number): Result<Reservation, StopCode | OutputCode> {
+      const allowed = preSend(budget);
+      if (!allowed.ok) return allowed;
+      const probe = budget.phase === "probe";
+      const key = probe ? "probe" : model;
+      const old = probe ? used.probe : used.session[model] ?? emptyGeneration();
+      const caps = probe ? CAPS.probe : CAPS.session;
+      if (old.output >= caps.output) return refuseOutput("output_cap");
+      if (incomplete.has(key)) return refuseOutput("usage_missing");
+      if (old.generate >= caps.generate || active.has(key)) return refuse("cost_cap");
+      const setCounts = (next: z.infer<typeof SessionCounts>): void => {
+        used = probe ? { ...used, probe: { ...used.probe, ...next } } : { ...used, session: { ...used.session, [model]: next } };
+      };
+      active.add(key);
+      const generate = old.generate + 1;
+      used = { ...used, total: used.total + 1 };
+      setCounts({ generate, output: old.output });
+      let settled = false;
+      return ok({ limit: Math.min(requested, caps.output - old.output), finish(usage, complete) {
+        if (settled) return;
+        settled = true;
+        active.delete(key);
+        const output = old.output + usage;
+        if (!Number.isSafeInteger(output) || usage < 0) { refuse("broken_cap"); return; }
+        setCounts({ generate, output });
+        if (!complete) incomplete.add(key);
+      } });
     },
     reserveCancel(): Result<void, StopCode> {
       const stopped = terminal();
@@ -109,72 +143,139 @@ export const createLedger = (initial: Counts = emptyCounts()) => {
 };
 export type Ledger = ReturnType<typeof createLedger>;
 
-const WireCaps = z.object({ model: ModelSchema, request: z.object({ tools: z.unknown().optional(), generationConfig: z.object({
-  maxOutputTokens: z.number().int().positive(), thinkingConfig: z.object({ thinkingBudget: z.number().int().nonnegative().optional() }),
-}) }) });
-const QuotaEnvelope = z.object({ error: z.object({ status: z.literal("RESOURCE_EXHAUSTED").optional(),
-  details: z.array(z.unknown()).optional() }) });
+const WireBody = z.looseObject({ model: ModelSchema, request: z.looseObject({ tools: z.unknown().optional(),
+  generationConfig: z.looseObject({ maxOutputTokens: z.number().int().positive() }),
+}) });
+const UsageFrame = z.object({ response: z.object({ usageMetadata: z.object({ candidatesTokenCount: OutputCount, thoughtsTokenCount: OutputCount }) }) });
+const QuotaEnvelope = z.object({ error: z.object({ code: z.number().optional(), status: z.string().optional(), details: z.array(z.unknown()).optional() }) });
 const QuotaDetail = z.object({ "@type": z.literal("type.googleapis.com/google.rpc.ErrorInfo"), reason: z.literal("RESOURCE_EXHAUSTED") });
 const parseJson = (text: string): unknown => { try { return JSON.parse(text) as unknown; } catch { return undefined; } };
-const hasQuotaError = (text: string): boolean => {
-  const parsed = QuotaEnvelope.safeParse(parseJson(text));
-  return parsed.success && (parsed.data.error.status === "RESOURCE_EXHAUSTED" ||
-    parsed.data.error.details?.some((item) => QuotaDetail.safeParse(item).success) === true);
+const hasQuotaError = (value: unknown): boolean => {
+  const error = QuotaEnvelope.safeParse(value).data?.error;
+  return error !== undefined && (error.code === 429 || error.status === "RESOURCE_EXHAUSTED" ||
+    error.details?.some((item) => QuotaDetail.safeParse(item).success) === true);
 };
 
-/** The fetch adapter rejects a refused send because fetch callers expect a rejection. */
-export const cappedFetch = (ledger: Ledger, current: () => RequestBudget | undefined, transport: typeof fetch,
-  options: { readonly verifyWireCaps?: boolean } = {}): typeof fetch => async (input, init) => {
-  const refuse = (code: StopCode): never => { ledger.refuse(code); throw new Error(ledger.failure); };
-  if (ledger.failure !== undefined) return refuse(ledger.failure);
-  const budget = current();
-  if (budget === undefined) return refuse("broken_cap");
-  if ((input !== BOOTSTRAP_URL && input !== GENERATE_URL) || init?.method !== "POST" || typeof init.body !== "string" ||
-    Buffer.byteLength(init.body) > PROBE_BYTES) return refuse("cost_cap");
-  const generate = input === GENERATE_URL;
-  if (generate && options.verifyWireCaps === true) {
-    const wire = WireCaps.safeParse(parseJson(init.body));
-    if (!wire.success || wire.data.model !== budget.model || (budget.phase === "probe" && wire.data.request.tools !== undefined))
-      return refuse("broken_cap");
-    const config = wire.data.request.generationConfig;
-    const thinking = config.thinkingConfig.thinkingBudget;
-    // Do not infer a token limit from the model name or from Claude's request.
-    if (thinking === undefined) return refuse("thinking_cap_unavailable");
-    if (config.maxOutputTokens > budget.output || thinking > budget.thinking) return refuse("cost_cap");
-  }
-  const time = Math.min(budget.phase === "probe" ? PROBE_MS : REQUEST_MS, Math.ceil(budget.deadline - performance.now()));
-  if (time < 1 || init.signal?.aborted) return refuse("cost_cap");
-  if (!generate && budget.unauthorized === true && ledger.used.probe.load >= CAPS.probe.load) return refuse("sign_in_expired");
-  const reserved = ledger.reserve(generate ? "generate" : "load", budget);
-  if (!reserved.ok) throw new Error(reserved.error);
-  const signal = AbortSignal.any([AbortSignal.timeout(time), ledger.signal, ...(init.signal == null ? [] : [init.signal])]);
-  if (generate) budget.onGenerate?.(init.signal);
-  const response = await transport(input, { ...init, redirect: "error", signal });
-  if (response.redirected) {
-    void response.body?.cancel().catch(() => undefined);
-    return refuse("broken_cap");
-  }
-  if (response.status === 429) {
-    ledger.refuse("quota");
-    void response.body?.cancel().catch(() => undefined);
-    return new Response(null, { status: 429 });
-  }
-  if (response.status === 401) budget.onUnauthorized?.();
-  const readable = budget.phase !== "probe" ? response.body : response.body?.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
-    transform(chunk, controller) {
-      const size = ledger.reserveBytes(chunk.byteLength);
-      if (!size.ok) { controller.error(new Error(size.error)); return; }
-      controller.enqueue(chunk);
+/** Keep the maximum cumulative usage reported on this response. Forward the original bytes. */
+function meterReply(source: ReadableStream<Uint8Array>, reservation: Reservation, ledger: Ledger, signal: AbortSignal): ReadableStream<Uint8Array> {
+  const reader = source.getReader();
+  const parser = createSseParser(PROBE_BYTES);
+  let output: number | undefined;
+  let ended = false;
+  parser.on("error", () => { ledger.refuse("broken_cap"); });
+  parser.on("data", (event: SseEvent) => {
+    const value = parseJson(event.data);
+    if (hasQuotaError(value)) { ledger.refuse("quota"); return; }
+    const usage = UsageFrame.safeParse(value).data?.response.usageMetadata;
+    if (usage === undefined) return;
+    const next = usage.candidatesTokenCount + usage.thoughtsTokenCount;
+    if (!Number.isSafeInteger(next)) { ledger.refuse("broken_cap"); return; }
+    output = Math.max(output ?? 0, next);
+  });
+  const finish = (complete: boolean): void => {
+    if (ended) return;
+    ended = true;
+    signal.removeEventListener("abort", stop);
+    reservation.finish(output ?? 0, complete && output !== undefined);
+  };
+  const stop = (): void => {
+    finish(false);
+    parser.destroy();
+    void reader.cancel().catch(() => undefined);
+  };
+  if (signal.aborted) stop();
+  else signal.addEventListener("abort", stop, { once: true });
+  return new ReadableStream({
+    async pull(controller) {
+      try {
+        if (signal.aborted) { controller.error(new Error(ledger.failure ?? "interrupted")); return; }
+        const { done, value } = await reader.read();
+        if (signal.aborted) { controller.error(new Error(ledger.failure ?? "interrupted")); return; }
+        if (done) {
+          if (!ended) await new Promise<void>((resolve) => { parser.end(() => resolve()); });
+          finish(true);
+          controller.close();
+          return;
+        }
+        await new Promise<void>((resolve) => { parser.write(value, () => resolve()); });
+        if (signal.aborted) { controller.error(new Error(ledger.failure ?? "interrupted")); return; }
+        controller.enqueue(value);
+      } catch { stop(); controller.error(new Error("broken_cap")); }
     },
-  }), { signal });
-  if (readable == null) return response;
-  if (!response.ok && response.status !== 401) {
-    const detail = await readBoundedBody(readable, 64 * 1024, signal);
-    if (detail.complete && hasQuotaError(detail.text)) {
+    cancel: stop,
+  });
+}
+
+/** The fetch adapter rejects a refused send because fetch callers expect a rejection. */
+export const cappedFetch = (ledger: Ledger, current: () => RequestBudget | undefined, transport: typeof fetch): typeof fetch =>
+  async (input, init) => {
+    const refuse = (code: StopCode): never => { ledger.refuse(code); throw new Error(ledger.failure); };
+    if (ledger.failure !== undefined) return refuse(ledger.failure);
+    const budget = current();
+    if (budget === undefined) return refuse("broken_cap");
+    if ((input !== BOOTSTRAP_URL && input !== GENERATE_URL) || init?.method !== "POST" || typeof init.body !== "string" ||
+      Buffer.byteLength(init.body) > PROBE_BYTES) return refuse("cost_cap");
+    const time = Math.min(budget.phase === "probe" ? PROBE_MS : REQUEST_MS, Math.ceil(budget.deadline - performance.now()));
+    if (time < 1 || init.signal?.aborted) return refuse("cost_cap");
+    let body = init.body;
+    let headers = init.headers;
+    let reservation: Reservation | undefined;
+    if (input === GENERATE_URL) {
+      const wire = WireBody.safeParse(parseJson(body));
+      if (!wire.success || wire.data.model !== budget.model) return refuse("broken_cap");
+      const request = wire.data.request;
+      if (budget.phase === "probe" && request.tools !== undefined) return refuse("cost_cap");
+      const requested = request.generationConfig.maxOutputTokens;
+      const reserved = ledger.reserveGenerate(budget, wire.data.model, requested);
+      if (!reserved.ok) throw new Error(reserved.error);
+      reservation = reserved.value;
+      if (reservation.limit !== requested) {
+        body = JSON.stringify({ ...wire.data, request: { ...request, generationConfig: { ...request.generationConfig, maxOutputTokens: reservation.limit } } });
+        const adjusted = new Headers(headers);
+        adjusted.delete("content-length");
+        headers = adjusted;
+      }
+      budget.onGenerate?.(init.signal);
+    } else {
+      const reserved = ledger.reserveLoad(budget);
+      if (!reserved.ok) throw new Error(reserved.error);
+    }
+    const signal = AbortSignal.any([AbortSignal.timeout(time), ledger.signal, ...(init.signal == null ? [] : [init.signal])]);
+    let response: Response;
+    try { response = await transport(input, { ...init, body, ...(headers === undefined ? {} : { headers }), redirect: "error", signal }); }
+    catch (error) { reservation?.finish(0, false); throw error; }
+    if (response.redirected) {
+      reservation?.finish(0, false);
+      void response.body?.cancel().catch(() => undefined);
+      return refuse("broken_cap");
+    }
+    if (!response.ok) reservation?.finish(0, true);
+    if (response.status === 429) {
       ledger.refuse("quota");
+      void response.body?.cancel().catch(() => undefined);
       return new Response(null, { status: 429 });
     }
-    return new Response(detail.complete ? detail.text : null, { status: response.status, headers: response.headers });
-  }
-  return new Response(readable, { status: response.status, headers: response.headers });
-};
+    if (response.status === 401) budget.onUnauthorized?.();
+    if (response.body === null) {
+      if (response.ok) reservation?.finish(0, false);
+      return response;
+    }
+    let readable = response.body;
+    if (budget.phase === "probe") readable = readable.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        const size = ledger.reserveBytes(chunk.byteLength);
+        if (!size.ok) { controller.error(new Error(size.error)); return; }
+        controller.enqueue(chunk);
+      },
+    }), { signal });
+    if (!response.ok && response.status !== 401) {
+      const detail = await readBoundedBody(readable, 64 * 1024, signal);
+      if (detail.complete && hasQuotaError(parseJson(detail.text))) {
+        ledger.refuse("quota");
+        return new Response(null, { status: 429 });
+      }
+      return new Response(detail.complete ? detail.text : null, { status: response.status, headers: response.headers });
+    }
+    if (response.ok && reservation !== undefined) readable = meterReply(readable, reservation, ledger, signal);
+    return new Response(readable, { status: response.status, headers: response.headers });
+  };

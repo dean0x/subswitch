@@ -57,10 +57,11 @@ it("TP-47/48: attaches to the fake Gemini route and records its cancel and clean
   assert.deepEqual(JSON.parse(lines.at(-1) ?? "null"), { success: true, failure: null, evidence: folder });
   assert.deepEqual(report, {
     success: true, failure: null,
-    caps: { probe: { load: 1, generate: 3, output: 63, thinking: 0 },
-      session: Object.fromEntries([model, other].map((id) => [id, { generate: 2, output: 64, thinking: 682 }])), total: 8, cancel: 1 },
+    caps: { probe: { load: 1, generate: 3, output: 6 },
+      session: Object.fromEntries([model, other].map((id) => [id, { generate: 2, output: 4 }])), total: 8, cancel: 1 },
     probes: ["stream", "json", "cancel"].map((name) => ({ name, status: "2xx", ok: true })),
-    models: [model, other].map((id) => ({ model: id, dispatches: 2, toolRoundTrip: true, errorReplies: 0, statusClasses: ["2xx"], pass: true })),
+    models: [model, other].map((id) => ({ model: id, dispatches: 2, outputTokens: 4, toolRoundTrip: true, errorReplies: 0,
+      statusClasses: ["2xx"], pass: true })),
     cleanupOk: true,
   });
 });
