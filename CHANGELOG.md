@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Changed
+
+- The Gemini route for Claude Code on macOS lists nine Hydrogen, Neon, and Carbon IDs.
+  It uses the User-Agent, bootstrap fields, and generate fields from the agy 1.5.20 capture.
+  The capture showed generation in agy for `gemini-4-hydrogen-high` only, not through Subswitch.
+
 ## [0.9.0] - 2026-11-22
 
 ### Added

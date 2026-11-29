@@ -604,8 +604,21 @@ that `SUBSWITCH_CONFIG` names. A project `subswitch.config.json` that sets
 ## Gemini (agy sign-in)
 
 The opt-in Gemini route is for Claude Code on macOS only. It does not work with the Codex client.
-The route is not ready for live use. It still needs confirmed model IDs and request details.
+The agy 1.5.20 capture showed the bootstrap request, the project field, the User-Agent, and the generate request and stream fields.
+The capture showed live generation in agy for `gemini-4-hydrogen-high` only. No live test has verified generation through Subswitch.
 The codec refuses images, unsupported system content and tool results marked as errors.
+
+The [Antigravity models docs](https://antigravity.google/docs/models/) list model access by plan.
+Use the `gemini:` prefix to select one of these IDs explicitly.
+
+| Plan | Model IDs |
+| --- | --- |
+| Antigravity Free | `gemini-4-hydrogen-low`, `gemini-4-hydrogen-medium`, `gemini-4-hydrogen-high`, `gemini-4-hydrogen-xhigh` |
+| Paid Google AI plan | `gemini-4-neon-high`, `gemini-4-neon-xhigh`, `gemini-4-carbon-low`, `gemini-4-carbon-medium`, `gemini-4-carbon-high` |
+
+No live test has verified the Neon or Carbon IDs.
+
+The model ID selects the thought level. The route does not map the Claude token budget.
 
 Google's terms do not allow third-party tools such as Subswitch to use the Gemini subscription sign-in, and if you turn this route on, that choice is yours.
 
