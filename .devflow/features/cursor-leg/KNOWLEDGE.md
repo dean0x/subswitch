@@ -178,7 +178,7 @@ One stderr check exists: a run with no stdout, exit code 1 and stderr that start
 
 ### Request rules (`src/cursor-handler.ts`)
 
-Pool check first. Then: `stop_sequences` refused, `tool_choice` `tool` or `any` refused, `none` drops the tools, image and document blocks refused (also inside tool results). Sampling and thinking fields do not reach the CLI. `max_tokens` is capped by `maxRunOutputTokens`. Each tool result and the whole prompt have byte caps (`input_over_cap`). `count_tokens` is a local estimate and never starts the CLI.
+Pool check first. Then: `stop_sequences` refused, `tool_choice` `tool` or `any` refused, `none` drops the tools, image and document blocks refused (also inside tool results). Sampling and thinking fields do not reach the CLI. `max_tokens` is capped by `maxRunOutputTokens`. Each encoded tool result has a 1 MiB cap. The prompt JSON string plus a 1 KiB event allowance must fit the 4 MiB stdout line cap. If either limit fails, the route returns `input_over_cap` before any CLI start. `count_tokens` is a local estimate and never starts the CLI.
 
 ### Live check
 

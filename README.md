@@ -673,9 +673,11 @@ session. The other session then gets the resume refusal and must start again.
 
 SubSwitch refuses image and document blocks, `stop_sequences`, and `tool_choice` types
 `"tool"` and `"any"`. The `"none"` type removes the tool list. The route ignores
-`temperature`, `top_p`, `top_k`, `thinking`, and `output_config.effort`. The prompt can
-use at most 8 MiB and each encoded tool result at most 1 MiB. A failure does not route
-to another model or provider. A usage-limit failure has no verified live classification;
+`temperature`, `top_p`, `top_k`, `thinking`, and `output_config.effort`. Each encoded
+tool result can use at most 1 MiB. The CLI echoes the prompt as a JSON string.
+If that string plus a 1 KiB event allowance exceeds 4 MiB, SubSwitch refuses the request
+before the CLI starts. A failure does not route to another model or provider.
+A usage-limit failure has no verified live classification;
 the generic response is 502 (`Cursor CLI run failed`).
 
 ### Cursor usage and cost

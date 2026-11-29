@@ -142,15 +142,25 @@ describe("Cursor stdin and conversation bounds", () => {
     refused(renderCursorPrompt(turn), OVER_CAP);
   });
 
-  it("accepts an 8 MiB prompt at the byte cap (TP-61)", () => {
-    const text = "é".repeat(4 * MIB);
-    const prompt = accepted(renderText(text));
-    assert.equal(prompt.byteLength, 8 * MIB);
-    assert.equal(prompt.text, text);
+  it("refuses tool results that exceed the stdout line cap after the echo escape (TP-61)", () => {
+    const content = "\\".repeat(MIB / 4);
+    const results = Array.from({ length: 4 }, (_, index) => toolResult(content, `toolu_${index}`));
+    refused(renderCursorPrompt({ results, trailingText: [] }), OVER_CAP);
   });
 
-  it("refuses a prompt whose text separator takes it over 8 MiB (TP-61)", () => {
-    refused(renderText("é".repeat(4 * MIB), ""), OVER_CAP);
+  const echoBound = 4 * MIB - 1024;
+  // Leave four bytes for two JSON quotes and one escaped separator.
+  const boundaryText = () => "é".repeat((echoBound - 4) / 2);
+
+  it("accepts a prompt at the encoded echo bound (TP-61)", () => {
+    const text = boundaryText();
+    const prompt = accepted(renderText(text, ""));
+    assert.equal(prompt.text, `${text}\n`);
+    assert.equal(prompt.byteLength, echoBound - 3);
+  });
+
+  it("refuses a prompt one encoded byte over the echo bound (TP-61)", () => {
+    refused(renderText(boundaryText(), "x"), OVER_CAP);
   });
 
   it("adds input, output and cache write to the stored sum, but not cache read (TP-87)", () => {

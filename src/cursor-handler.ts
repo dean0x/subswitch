@@ -2,7 +2,7 @@ import { z } from "zod";
 import { AnthropicRequestSchema, type AnthropicRequest, type AnthropicTool } from "./anthropic-wire-types.js";
 import { estimateTokens } from "./codex-request.js";
 import type { CursorProviderConfig } from "./config.js";
-import { CURSOR_MAX_PROMPT_BYTES } from "./cursor-contract.js";
+import { CURSOR_MAX_PROMPT_ECHO_BYTES } from "./cursor-contract.js";
 import { CURSOR_ERRORS, type CursorErrorCode } from "./cursor-errors.js";
 import type { CursorResumeTurn } from "./cursor-history.js";
 import { CURSOR_POOL_MODEL_IDS } from "./cursor-models.js";
@@ -84,10 +84,10 @@ export const prepareCursorRequest = (
 export const renderCursorPrompt = (turn: CursorResumeTurn): Result<CursorPrompt, CursorReply> => {
   const parts: string[] = [];
   let byteLength = 0;
-  const append = (part: string, maxPartBytes: number): boolean => {
+  const append = (part: string, maxPartBytes?: number): boolean => {
     const partBytes = Buffer.byteLength(part);
     const total = byteLength + partBytes + (parts.length === 0 ? 0 : 1);
-    if (partBytes > maxPartBytes || total > CURSOR_MAX_PROMPT_BYTES) return false;
+    if (total > CURSOR_MAX_PROMPT_ECHO_BYTES || (maxPartBytes !== undefined && partBytes > maxPartBytes)) return false;
     parts.push(part);
     byteLength = total;
     return true;
@@ -96,9 +96,11 @@ export const renderCursorPrompt = (turn: CursorResumeTurn): Result<CursorPrompt,
     if (!append(JSON.stringify(result), MAX_TOOL_RESULT_BYTES)) return err(CURSOR_ERRORS.input_over_cap);
   }
   for (const text of turn.trailingText) {
-    if (!append(text, CURSOR_MAX_PROMPT_BYTES)) return err(CURSOR_ERRORS.input_over_cap);
+    if (!append(text)) return err(CURSOR_ERRORS.input_over_cap);
   }
-  return ok({ text: parts.join("\n"), byteLength });
+  const text = parts.join("\n");
+  if (Buffer.byteLength(JSON.stringify(text)) > CURSOR_MAX_PROMPT_ECHO_BYTES) return err(CURSOR_ERRORS.input_over_cap);
+  return ok({ text, byteLength });
 };
 
 export const checkCursorConversationBudget = (tokenSum: number, maxConversationTokens: number): Result<void, CursorReply> =>

@@ -12,6 +12,7 @@ export const CURSOR_FOLDERS = {
 export const CURSOR_MAX_STDOUT_LINE_BYTES = 4 * 1024 * 1024;
 export const CURSOR_MAX_STDERR_BYTES = 64 * 1024;
 export const CURSOR_MAX_TOOL_FILE_BYTES = 4 * 1024 * 1024;
-export const CURSOR_MAX_PROMPT_BYTES = 8 * 1024 * 1024;
+// Reserve 1 KiB for the CLI user event envelope around the prompt JSON string.
+export const CURSOR_MAX_PROMPT_ECHO_BYTES = CURSOR_MAX_STDOUT_LINE_BYTES - 1024;
 export const CURSOR_KILL_GRACE_MS = 2_000;
 export const CURSOR_MAX_DENIED_BUILTIN_ATTEMPTS = 8;

@@ -147,6 +147,15 @@ test("starts one Cursor run for a paid model after explicit opt-in (TP-15)", asy
   assert.deepEqual(relay.forms.flatMap((form) => form.kind === "run" ? [form.model] : []), [paidModel]);
 });
 
+test("refuses a prompt over the echo cap before any Cursor CLI start", async (t) => {
+  const relay = await fixture(t, { runs: {} });
+
+  const response = await relay.post(request('"'.repeat(2 * 1024 * 1024)));
+
+  await issue(response, 400, "invalid_request_error", "The request exceeds a Cursor input size limit.");
+  assert.deepEqual(relay.forms, []);
+});
+
 test("refuses an unknown model exit without sending stderr or falling back", async (t) => {
   const relay = await fixture(t, { runs: { unknown: { exit: 1, stderr: "Cannot use this model: composer-2.5. Available models: FAKE-CURSOR-STDERR" } } });
   await issue(await relay.post(request("unknown")), 400, "invalid_request_error", "Cursor CLI does not know this model.");
