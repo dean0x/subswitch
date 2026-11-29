@@ -38,8 +38,20 @@ export interface ClientFacts {
   readonly answer: "none" | "result" | "error_result";
 }
 type RefusalReason = "auth" | "endpoint" | "loopback_cap" | "claude_cap" | "admission_cap" | "after_stop" | "body" | "status";
-/** Loopback requests that the relay refused for this step. `first` names the first refusal. */
-export interface Refusals { readonly auth: number; readonly relay: number; readonly first: RefusalReason | null }
+/** Closed facts of a request body: no text, no IDs. */
+export interface BodyShape {
+  readonly stream: "true" | "false" | "absent" | "other";
+  readonly messages: number;
+  readonly roles: readonly ("user" | "assistant" | "other")[];
+  readonly blocks: { readonly text: number; readonly toolUse: number; readonly toolResult: number; readonly other: number };
+}
+/** Loopback requests that the relay refused for this step. `first` names the first refusal; `shape` is the first refused body. */
+export interface Refusals {
+  readonly auth: number;
+  readonly relay: number;
+  readonly first: RefusalReason | null;
+  readonly shape: BodyShape | null;
+}
 interface StepReport {
   readonly step: Step;
   readonly outcome: StepOutcome;
@@ -67,7 +79,8 @@ const MAX_CLAUDE_REQUESTS = 8;
 const MAX_LOOPBACK_REQUESTS = 24;
 const noStarts = (): StartCounts => ({ run: 0, "mcp-list": 0, "mcp-enable": 0 });
 const noClaudeRequests = (): ClaudeRequests => ({ messages: 0, countTokens: 0 });
-const noRefusals = (): Refusals => ({ auth: 0, relay: 0, first: null });
+const noRefusals = (): Refusals => ({ auth: 0, relay: 0, first: null, shape: null });
+const MAX_SHAPE_ITEMS = 64;
 const VERSION_TIMEOUT_MS = 10_000;
 const usage = { plain_stream: "result", tool_round_trip: "estimate_then_result", paid_refusal: "none" } as const;
 const expectedRuns = { plain_stream: 1, tool_round_trip: 3, paid_refusal: 3 } as const;
@@ -158,6 +171,7 @@ export async function exercise(start: (step: Step) => Promise<StepResult>, ledge
 }
 
 const streamRequest = z.object({ stream: z.literal(true), messages: z.array(AnthropicMessageSchema) });
+type Messages = z.infer<typeof streamRequest>["messages"];
 const readUse = z.object({ type: z.literal("tool_use"), name: z.literal("Read"), id: z.string(),
   input: z.strictObject({ file_path: z.string() }) });
 const textBlock = z.object({ type: z.literal("text"), text: z.string() });
@@ -183,15 +197,25 @@ const readMatches = (text: string, pkg: string): boolean => {
   });
 };
 
-function isReadContinuation(messages: z.infer<typeof streamRequest>["messages"], folder: string, pkg: string): boolean {
-  const assistant = messages[1];
-  const user = messages[2];
-  if (messages.length !== 3 || assistant?.role !== "assistant" || user?.role !== "user") return false;
+const isTextOnly = (message: Messages[number]): boolean =>
+  typeof message.content === "string" || message.content.every((block) => block["type"] === "text");
+
+/** A first turn holds only user text messages. Claude Code can send a reminder message before the prompt. */
+export const isOpening = (messages: Messages): boolean =>
+  messages.length > 0 && messages.every((message) => message.role === "user" && isTextOnly(message));
+
+/** User text messages, one assistant Read call, then its one result first and only text after it. */
+export function isReadContinuation(messages: Messages, folder: string, pkg: string): boolean {
+  const assistant = messages.at(-2);
+  const user = messages.at(-1);
+  if (messages.length < 3 || !isOpening(messages.slice(0, -2)) || assistant?.role !== "assistant" || user?.role !== "user") return false;
   const calls = blocksOf(assistant).filter((block) => block["type"] === "tool_use");
-  const results = blocksOf(user);
+  const others = blocksOf(assistant).filter((block) => block["type"] !== "tool_use");
+  const [first, ...rest] = blocksOf(user);
   const call = readUse.safeParse(calls[0]);
-  const result = readResult.safeParse(results[0]);
-  if (calls.length !== 1 || results.length !== 1 || !call.success || !result.success) return false;
+  const result = readResult.safeParse(first);
+  if (calls.length !== 1 || !call.success || !result.success || !rest.every((block) => block["type"] === "text") ||
+      !others.every((block) => block["type"] === "text" || block["type"] === "thinking" || block["type"] === "redacted_thinking")) return false;
   const { file_path: path } = call.data.input;
   const { content, tool_use_id: id } = result.data;
   return (path === "./package.json" || path === join(folder, "package.json")) && id === call.data.id &&
@@ -209,6 +233,33 @@ interface Session {
   refusals: Refusals;
 }
 
+const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+const roleClass = (role: unknown): BodyShape["roles"][number] => role === "user" || role === "assistant" ? role : "other";
+
+export function bodyShape(body: unknown): BodyShape {
+  const record = isRecord(body) ? body : {};
+  const value = record["stream"];
+  const stream = value === true ? "true" : value === false ? "false" : value === undefined ? "absent" : "other";
+  const messages = Array.isArray(record["messages"]) ? record["messages"] : [];
+  const blocks = { text: 0, toolUse: 0, toolResult: 0, other: 0 };
+  const roles: BodyShape["roles"][number][] = [];
+  for (const message of messages.slice(0, MAX_SHAPE_ITEMS)) {
+    const entry = isRecord(message) ? message : {};
+    roles.push(roleClass(entry["role"]));
+    const content = entry["content"];
+    const list: readonly unknown[] = typeof content === "string" ? [{ type: "text" }] : Array.isArray(content) ? content : [];
+    for (const block of list.slice(0, MAX_SHAPE_ITEMS)) {
+      const type = isRecord(block) ? block["type"] : undefined;
+      if (type === "text") blocks.text++;
+      else if (type === "tool_use") blocks.toolUse++;
+      else if (type === "tool_result") blocks.toolResult++;
+      else blocks.other++;
+    }
+  }
+  return { stream, messages: messages.length, roles, blocks };
+}
+
 const paidError = CURSOR_ERRORS.not_in_pool;
 const refuse = (res: ServerResponse): void => respondJson(res, 400,
   toAnthropicErrorBody("invalid_request_error", "The live check refused this request."), { "x-should-retry": "false" });
@@ -219,10 +270,10 @@ function controlClient(folder: string, pkg: string) {
   let current: Session | undefined;
   let loopback = 0;
   let claude = 0;
-  const refused = (session: Session, reason: RefusalReason): void => {
-    const { auth, relay, first } = session.refusals;
-    session.refusals = reason === "auth" ? { auth: auth + 1, relay, first: first ?? reason } :
-      { auth, relay: relay + 1, first: first ?? reason };
+  const refused = (session: Session, reason: RefusalReason, body?: unknown): void => {
+    const { auth, relay, first, shape } = session.refusals;
+    const next = { first: first ?? reason, shape: shape ?? (body === undefined ? null : bodyShape(body)) };
+    session.refusals = reason === "auth" ? { auth: auth + 1, relay, ...next } : { auth, relay: relay + 1, ...next };
   };
   return {
     open(step: Step): Session {
@@ -295,10 +346,9 @@ function controlClient(folder: string, pkg: string) {
         }
         if (session.step !== "paid_refusal") {
           const reply = streamRequest.safeParse(parsed);
-          const valid = reply.success && (session.claimed === 0 ?
-            reply.data.messages.length === 1 && reply.data.messages[0]?.role === "user" :
+          const valid = reply.success && (session.claimed === 0 ? isOpening(reply.data.messages) :
             isReadContinuation(reply.data.messages, folder, pkg));
-          if (!valid) { refused(session, "body"); session.failed = true; refuse(res); return; }
+          if (!valid) { refused(session, "body", parsed); session.failed = true; refuse(res); return; }
         }
         session.claimed++;
         res.once("finish", () => {

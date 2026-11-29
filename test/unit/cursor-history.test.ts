@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { AnthropicMessage } from "../../src/anthropic-wire-types.js";
 import { CURSOR_ERRORS } from "../../src/cursor-errors.js";
-import { hashCursorHistory, matchCursorToolResults, splitCursorResume } from "../../src/cursor-history.js";
+import { hashCursorHistory, matchCursorToolResults, newCursorChatTurn, splitCursorResume } from "../../src/cursor-history.js";
 
 const model = "cursor:fixture-model";
 const user = (content: AnthropicMessage["content"]): AnthropicMessage => ({ role: "user", content });
@@ -100,4 +100,12 @@ test("interleaved text and a result without a pending call cannot resume", () =>
   assert.deepEqual(matchCursorToolResults(user([text("next"), result("a")]), ["a"]),
     { ok: false, error: "tool_results_mismatch" });
   assert.deepEqual(matchCursorToolResults(user([result("a")]), []), { ok: false, error: "tool_results_mismatch" });
+});
+
+test("joins the blocks of user-only messages into one new-chat turn, in order", () => {
+  assert.deepEqual(newCursorChatTurn([user([text("reminder")]), user("prompt")]),
+    { role: "user", content: [text("reminder"), text("prompt")] });
+  assert.equal(newCursorChatTurn([]), undefined);
+  assert.equal(newCursorChatTurn([user("prompt"), assistant("answer"), user("next")]), undefined);
+  assert.equal(newCursorChatTurn([{ role: "system", content: "x" }]), undefined);
 });

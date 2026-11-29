@@ -9,7 +9,8 @@ import { CURSOR_KILL_GRACE_MS } from "./cursor-contract.js";
 import type { CursorConversations } from "./cursor-conversations.js";
 import { CURSOR_ERRORS, type CursorErrorCode } from "./cursor-errors.js";
 import { checkCursorConversationBudget, countCursorTokens, prepareCursorRequest, renderCursorPrompt } from "./cursor-handler.js";
-import { cursorSystemDigest, cursorToolDigest, hashCursorHistory, matchCursorToolResults, splitCursorResume } from "./cursor-history.js";
+import { cursorSystemDigest, cursorToolDigest, hashCursorHistory, matchCursorToolResults, newCursorChatTurn,
+  splitCursorResume } from "./cursor-history.js";
 import type { createCursorMcpPreflight } from "./cursor-mcp-list.js";
 import type { CursorRegistry } from "./cursor-registry.js";
 import type { CursorProcess, CursorRunner, WorkspaceDir } from "./cursor-runner.js";
@@ -184,10 +185,9 @@ const runTurn = async (options: Options, request: PreparedRequest, io: RunIo): P
   let fresh: WorkspaceDir | undefined;
   let queued: (() => void) | undefined;
   try {
-    // Lock a matching chat before preflight. A new chat must be one user turn.
-    const first = request.messages[0];
-    const newChat = request.messages.length === 1 && first?.role === "user";
-    if (!newChat) {
+    // Lock a matching chat before preflight. A new chat holds only user messages.
+    const opening = newCursorChatTurn(request.messages);
+    if (opening === undefined) {
       const history = splitCursorResume(request.model, request.messages);
       if (!history.ok) return fail(history.error);
       const acquired = conversations.acquire({ ...history.value, systemDigest, toolDigest: toolDigest.value });
@@ -196,7 +196,7 @@ const runTurn = async (options: Options, request: PreparedRequest, io: RunIo): P
       const budget = checkCursorConversationBudget(lease.entry.tokenSum, provider.maxConversationTokens);
       if (!budget.ok) return budget;
     }
-    const turn = lease === undefined ? matchCursorToolResults(first ?? { role: "user", content: "" }, []) : ok(lease.turn);
+    const turn = lease === undefined ? matchCursorToolResults(opening ?? { role: "user", content: "" }, []) : ok(lease.turn);
     if (!turn.ok) return fail(turn.error);
     const late = lease?.entry.lateSiblingNames ?? [];
     const prompt = renderCursorPrompt(late.length === 0 ? turn.value : { ...turn.value,

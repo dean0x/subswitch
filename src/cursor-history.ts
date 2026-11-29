@@ -95,6 +95,11 @@ export const cursorToolDigest = (tools: readonly AnthropicTool[]): Result<Cursor
   return digest === undefined ? err("input_over_cap") : ok(digest as CursorToolDigest);
 };
 
+/** A new chat holds only user messages, for example a reminder message before the prompt. Their blocks join in order. */
+export const newCursorChatTurn = (messages: readonly AnthropicMessage[]): AnthropicMessage | undefined =>
+  messages.length > 0 && messages.every(({ role }) => role === "user")
+    ? { role: "user", content: messages.flatMap(blocksOf) } : undefined;
+
 export interface CursorResumeHistory {
   readonly history: CursorHistoryHash;
   readonly turn: AnthropicMessage;

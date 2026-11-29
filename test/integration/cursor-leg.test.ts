@@ -305,6 +305,23 @@ test("resumes ordered tool results and reports late sibling names as not run", a
   assert.equal(relay.forms.filter(({ kind }) => kind === "mcp-enable").length, 1);
 });
 
+test("starts a new chat from several user messages and resumes it", async (t) => {
+  const reminder = "<system-reminder>context</system-reminder>";
+  const relay = await fixture(t, { runs: { open: success("answer"), next: success("again") } });
+  const first = { ...request("open"), messages: [user([textBlock(reminder)]), user("open")] };
+  const response = await relay.post(first);
+  assert.equal(response.status, 200);
+  const answer = { role: "assistant", content: (await messageOf(response)).content };
+  const resumed = await relay.post({ ...first, messages: [...first.messages, answer, user("next")] });
+  assert.equal(resumed.status, 200);
+  assert.deepEqual((await messageOf(resumed)).content, [textBlock("again")]);
+  const runs = (await relay.trace()).filter(({ kind }) => kind === "-p");
+  assert.deepEqual(runs.map(({ stdin }) => stdin.split("\n")), [[reminder, "open"], ["next"]]);
+  assert.equal(runs[0]?.cwd, runs[1]?.cwd);
+  const forms = relay.forms.filter((form) => form.kind === "run");
+  assert.ok(forms[1]?.kind === "run" && forms[1].resume === CHAT_ID);
+});
+
 test("rejects histories that do not match after an edit, rewind, or relay restart", async (t) => {
   const relay = await fixture(t, { runs: { first: success("answer") } });
   const first = request("first");
@@ -315,7 +332,6 @@ test("rejects histories that do not match after an edit, rewind, or relay restar
     "The conversation history does not match an active Cursor session. Start a new session, or use /compact.");
   const follow = (head: readonly unknown[]) => ({ ...first, messages: [...head, user("next")] });
   await historyError(await relay.post(follow([user("edited"), answer])));
-  await historyError(await relay.post(follow([user("earlier-user-turn")])));
   await relay.handler.close?.();
   const restarted = await fixture(t, {});
   await historyError(await restarted.post(follow([...first.messages, answer])));

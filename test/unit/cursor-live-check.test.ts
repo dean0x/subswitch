@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import { COOLDOWN_MS, LIVE_PHRASE, RUN_TIMEOUT_MS, cappedStarts, claudeReady, clientFacts, exercise, main, preflight, probeConfig,
-  promptAllowed, type MainIO, type StartCounts, type Step } from "../../e2e/gates/cursor-live-check.js";
+import { COOLDOWN_MS, LIVE_PHRASE, RUN_TIMEOUT_MS, bodyShape, cappedStarts, claudeReady, clientFacts, exercise, isOpening,
+  isReadContinuation, main, preflight, probeConfig, promptAllowed, type MainIO, type StartCounts, type Step } from "../../e2e/gates/cursor-live-check.js";
 import type { NativeProcessResult } from "../../e2e/gates/native-process.js";
 import { loadConfig } from "../../src/config.js";
 import type { CursorArgv, WorkspaceDir } from "../../src/cursor-runner.js";
@@ -132,7 +132,7 @@ it("charges no CLI starts when the paid step tries to start a command", () => {
 it("never retries or continues after a failed step", async () => {
   const steps: Step[] = [];
   const client = { failure: "spawn_error", code: null, signal: null, answer: "none" } as const;
-  const refusals = { auth: 1, relay: 0, first: "auth" } as const;
+  const refusals = { auth: 1, relay: 0, first: "auth", shape: null } as const;
   const report = await exercise(async (step) => { steps.push(step); return { passed: false,
     claudeRequests: { messages: 0, countTokens: 0 }, client, refusals }; },
   cappedStarts({ start: () => assert.fail("No CLI start expected") }));
@@ -151,8 +151,45 @@ it("refuses a paid step that changes any CLI count", async () => {
     if (step === "plain_stream") counts = { run: 1, "mcp-list": 1, "mcp-enable": 1 };
     if (step === "tool_round_trip") counts = { run: 3, "mcp-list": 2, "mcp-enable": 2 };
     if (step === "paid_refusal") counts = { ...counts, "mcp-list": 3 };
-    return { passed: true, claudeRequests: { messages: 0, countTokens: 0 }, client: null, refusals: { auth: 0, relay: 0, first: null } };
+    return { passed: true, claudeRequests: { messages: 0, countTokens: 0 }, client: null, refusals: { auth: 0, relay: 0, first: null, shape: null } };
   }, { counts: () => counts, capped: () => false });
   assert.deepEqual(steps, ["plain_stream", "tool_round_trip", "paid_refusal"]);
   assert.equal(report[2]?.outcome, "paid_counts_changed");
+});
+
+const reminder = { role: "user", content: [{ type: "text", text: "<system-reminder>context</system-reminder>" }] };
+const prompt = { role: "user", content: "Use Read once." };
+
+it("accepts a first turn of user text messages only", () => {
+  assert.equal(isOpening([prompt]), true);
+  assert.equal(isOpening([reminder, prompt]), true);
+  assert.equal(isOpening([]), false);
+  assert.equal(isOpening([prompt, { role: "assistant", content: "x" }, prompt]), false);
+  assert.equal(isOpening([{ role: "user", content: [{ type: "tool_result", tool_use_id: "a", content: "x" }] }]), false);
+});
+
+it("accepts a Read continuation after a reminder message and with reminder text after the result", () => {
+  const folder = "/fixture";
+  const pkg = '{"name":"subswitch"}\n';
+  const call = { type: "tool_use", id: "toolu_1", name: "Read", input: { file_path: "/fixture/package.json" } };
+  const result = { type: "tool_result", tool_use_id: "toolu_1", content: pkg };
+  const note = { type: "text", text: "<system-reminder>note</system-reminder>" };
+  const assistant = { role: "assistant", content: [{ type: "text", text: "I will read it." }, call] };
+  assert.equal(isReadContinuation([prompt, assistant, { role: "user", content: [result] }], folder, pkg), true);
+  assert.equal(isReadContinuation([reminder, prompt, assistant, { role: "user", content: [result, note] }], folder, pkg), true);
+  assert.equal(isReadContinuation([prompt, assistant, { role: "user", content: [note, result] }], folder, pkg), false);
+  assert.equal(isReadContinuation([prompt, assistant, { role: "user", content: [result, result] }], folder, pkg), false);
+  assert.equal(isReadContinuation([prompt, { role: "assistant", content: [call, call] }, { role: "user", content: [result] }],
+    folder, pkg), false);
+  assert.equal(isReadContinuation([prompt, assistant, { role: "user", content: [{ ...result, content: "other" }] }], folder, pkg), false);
+});
+
+it("records only closed facts of a refused body", () => {
+  assert.deepEqual(bodyShape({ stream: true, messages: [reminder, { role: "user", content: "secret text" },
+    { role: "system", content: [{ type: "image" }, { type: "tool_use" }, "x"] }] }), {
+    stream: "true", messages: 3, roles: ["user", "user", "other"], blocks: { text: 2, toolUse: 1, toolResult: 0, other: 2 } });
+  assert.deepEqual(bodyShape("not an object"), { stream: "absent", messages: 0, roles: [], blocks: { text: 0, toolUse: 0, toolResult: 0, other: 0 } });
+  assert.equal(bodyShape({ stream: "yes", messages: [] }).stream, "other");
+  assert.equal(bodyShape({ stream: false }).stream, "false");
+  assert.equal(bodyShape({ messages: Array.from({ length: 70 }, () => prompt) }).roles.length, 64);
 });

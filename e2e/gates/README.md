@@ -143,7 +143,8 @@ field value. The relay checks the tool call and the exact file result before res
 Each step in `report.json` also records `client` and `refusals`. `client` holds the closed
 exit facts of `claude`: the failure kind, the exit code, the signal, and the answer class
 (`none`, `result` or `error_result`). It never holds client text. `refusals` counts the
-loopback requests that the relay refused in the step. It names the first refusal reason.
+loopback requests that the relay refused in the step. It names the first refusal reason and,
+for a refused body, its closed shape: stream class, message count, roles and block counts.
 
 The check permits at most three inference runs, three `mcp list` starts, and two
 `mcp enable` starts. It checks the cap for each form before each start. Each run has a

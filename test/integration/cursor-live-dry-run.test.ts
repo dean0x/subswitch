@@ -8,10 +8,10 @@ import { main, runCheck } from "../../e2e/gates/cursor-live-check.js";
 import { assistant, init, mcp, result, tool } from "../fixtures/cursor-events.js";
 import { writeFakeCursorAgent } from "../helpers/cursor-fake-agent.js";
 
-const clean = { auth: 0, relay: 0, first: null };
+const clean = { auth: 0, relay: 0, first: null, shape: null };
 const answered = { failure: null, code: 0, signal: null, answer: "result" };
 const errorExit = { failure: null, code: 1, signal: null, answer: "error_result" };
-const stopped = { auth: 0, relay: 1, first: "status" };
+const stopped = { auth: 0, relay: 1, first: "status", shape: null };
 const plain = "Reply with the single word ready.";
 const ask = "Use Read once on package.json in Claude Code's working directory. Use its absolute path. Return only the name field.";
 const packageFile = new URL("../../package.json", import.meta.url);
