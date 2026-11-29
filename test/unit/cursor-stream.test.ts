@@ -399,6 +399,7 @@ const refusalOf = async (event: unknown, stopOnBuiltinTool = true) => {
   return facts;
 };
 const fact = (site: string, keys: string[] = [], code: string | null = null, path: string[] = []) => ({ site, code, path, keys });
+const pathOf = ({ site, code, path, keys }: CursorToolRefusal) => ({ site, code, path, keys });
 
 test("names the refusing path and closed schema facts when a tool event is not allowed", async () => {
   const read = tool("mcpToolCall", "fixture-call", mcp("Read", { file_path: "/fixture/package.json" }));
@@ -416,13 +417,74 @@ test("names the refusing path and closed schema facts when a tool event is not a
     ["an unknown tool kind", tool("todoToolCall", "fixture-call"), fact("unknown_kind", ["todoToolCall"])],
     ["an unknown event with a tool call", { type: "tool_use", session_id: CHAT_ID, tool_call: {} }, fact("unknown_event", ["tool_use"])],
   ];
-  for (const [name, event, expected] of cases) assert.deepEqual(await refusalOf(event), [expected], name);
+  for (const [name, event, expected] of cases) assert.deepEqual((await refusalOf(event)).map(pathOf), [expected], name);
 });
 
 test("keeps only name-like values in a tool refusal", async () => {
   const facts = await refusalOf(tool("mcpToolCall", "fixture-call", mcp("secret text with spaces", {})));
-  assert.deepEqual(facts, [fact("mcp_tool_name")]);
+  assert.deepEqual(facts.map(pathOf), [fact("mcp_tool_name")]);
 });
+
+test("records the type of each tool event field and every failed check, with no values", async () => {
+  const read = liveTool("mcpToolCall", "secret-call-id", mcp("Read", { file_path: "/secret/path" }));
+  const event = { ...read, timestamp_ms: 12.5, trace_id: "secret trace", "secret key with spaces": 1,
+    tool_call: { ...read.tool_call, startedAtMs: null, completedAtMs: "1764432000000" } };
+  const [refusal, extra] = await refusalOf(event);
+  assert.equal(extra, undefined);
+  assert.deepEqual(refusal?.shape, {
+    event: { type: "string", subtype: "string", session_id: "string", timestamp_ms: "fraction", call_id: "string",
+      model_call_id: "string", tool_call: "object", trace_id: "string" },
+    toolCall: { toolCallId: "string", startedAtMs: "null", completedAtMs: "digits", hookAdditionalContexts: "array",
+      mcpToolCall: "object" },
+    kind: { args: "object" },
+    args: { providerIdentifier: "string", toolName: "string", args: "object", name: "string", toolCallId: "string",
+      argumentsRepaired: "boolean", skipApproval: "boolean" },
+    issues: [
+      { schema: "event", code: "invalid_type", path: ["timestamp_ms"], keys: [] },
+      { schema: "event", code: "unrecognized_keys", path: [], keys: ["trace_id"] },
+      { schema: "metadata", code: "invalid_union", path: ["startedAtMs"], keys: [] },
+    ],
+  });
+  assert.doesNotMatch(JSON.stringify(refusal), /secret|1764432000000|12\.5/);
+});
+
+test("records a missing metadata field as absent and keeps a bounded field list", async () => {
+  const read = tool("mcpToolCall", "fixture-call", mcp("Read", {}));
+  const { toolCallId: _id, ...rest } = read.tool_call;
+  const many = Object.fromEntries(Array.from({ length: 40 }, (_, index) => [`field${index}`, index]));
+  const [refusal] = await refusalOf({ ...read, ...many, tool_call: rest });
+  assert.equal(refusal?.site, "event_shape");
+  assert.equal(refusal?.shape.toolCall["toolCallId"], "absent");
+  assert.equal(Object.keys(refusal?.shape.event ?? {}).length, 16);
+  assert.ok((refusal?.shape.issues.length ?? 0) <= 16);
+});
+
+for (const [name, startedAtMs, completedAtMs] of [
+  ["millisecond counts", 10, 11], ["fractions", 10.25, 11.5], ["int64 strings", "1764432000000", "1764432000001"],
+] as const) {
+  test(`accepts tool metadata timestamps as ${name}`, async () => {
+    const stream = setup();
+    const frames = connect(stream);
+    const started = liveTool("mcpToolCall", "fixture-call", mcp("alpha", { key: "value" }));
+    const done = liveTool("mcpToolCall", "fixture-call", mcp("alpha", { key: "value" }), { success: {} });
+    feed(stream, init, { ...started, tool_call: { ...started.tool_call, startedAtMs } },
+      { ...done, tool_call: { ...done.tool_call, startedAtMs, completedAtMs } });
+    stream.advance(150);
+    await finish(stream);
+    assert.deepEqual(stream.stops, [{ type: "tool_use" }]);
+    assert.match(JSON.stringify(messageOf(frames).content), /"name":"alpha"/);
+  });
+}
+
+for (const [name, startedAtMs, code] of [["null", null, "invalid_union"], ["a negative count", -1, "too_small"],
+  ["a leading zero", "0123", "invalid_format"], ["more than 16 digits", "12345678901234567", "invalid_format"],
+  ["a boolean", true, "invalid_union"]] as const) {
+  test(`refuses a tool metadata timestamp as ${name}`, async () => {
+    const read = tool("mcpToolCall", "fixture-call", mcp("Read", {}));
+    const facts = await refusalOf({ ...read, tool_call: { ...read.tool_call, startedAtMs } });
+    assert.deepEqual(facts.map(pathOf), [fact("metadata", [], code, ["startedAtMs"])]);
+  });
+}
 
 test("accepts the live tool event form with call IDs as one bridge tool call", async () => {
   const stream = setup();

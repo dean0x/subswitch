@@ -97,7 +97,12 @@ it("stops the check on a non-bridge tool event and does not retry", async (t) =>
     { step: "plain_stream", outcome: "check_failed", cliStarts: { run: 1, "mcp-list": 1, "mcp-enable": 1 },
       claudeRequests: { messages: 1, countTokens: 1 }, usageSource: "none", client: errorExit, refusals: stopped,
       diagnosis: { ...quiet(1), legEvent: "cursor_tool_not_allowed",
-        toolRefusal: { site: "builtin", code: null, path: [], keys: ["readToolCall"] } } },
+        toolRefusal: { site: "builtin", code: null, path: [], keys: ["readToolCall"], shape: {
+          event: { type: "string", subtype: "string", session_id: "string", timestamp_ms: "absent", call_id: "absent",
+            model_call_id: "absent", tool_call: "object" },
+          toolCall: { toolCallId: "string", startedAtMs: "integer", completedAtMs: "absent", hookAdditionalContexts: "array",
+            readToolCall: "object" },
+          kind: { args: "object" }, args: {}, issues: [] } } } },
   ]);
   assert.equal((await site.trace()).filter(({ kind }) => kind === "-p").length, 1);
 });

@@ -51,36 +51,94 @@ type Builtin = keyof typeof denials;
 
 export type CursorToolRefusalSite = "event_shape" | "metadata" | "kind_count" | "builtin" | "builtin_started" | "payload" |
   "lookup_server" | "unknown_kind" | "mcp_args" | "mcp_tool_name" | "late_cap" | "mcp_input" | "unknown_event";
-/** Probe mode only: the path that refused a tool event, with name-like schema facts. It never holds a value. */
-export interface CursorToolRefusal {
-  readonly site: CursorToolRefusalSite;
+interface SchemaFact {
   readonly code: string | null;
   readonly path: readonly string[];
   readonly keys: readonly string[];
 }
+interface RefusalPath extends SchemaFact { readonly site: CursorToolRefusalSite }
+/** The JSON type class of a field. `digits` is a string of decimal digits, `fraction` a number with a fraction. */
+export type CursorFieldType = "absent" | "null" | "boolean" | "integer" | "fraction" | "digits" | "string" | "array" | "object";
+type FieldTypes = Readonly<Record<string, CursorFieldType>>;
+export interface CursorSchemaIssue extends SchemaFact { readonly schema: "event" | "metadata" | "payload" | "mcp_args" }
+/**
+ * Each check runs on its own, so one refused event names every field that a check refuses. The field lists give the
+ * expected names (absent when missing) and then the other name-like keys, at most 16 for each level.
+ */
+export interface CursorToolShape {
+  readonly event: FieldTypes;
+  readonly toolCall: FieldTypes;
+  readonly kind: FieldTypes;
+  readonly args: FieldTypes;
+  readonly issues: readonly CursorSchemaIssue[];
+}
+/** Probe mode only: the path that refused a tool event, with name-like schema facts. It never holds a value. */
+export interface CursorToolRefusal extends RefusalPath { readonly shape: CursorToolShape }
 const NAME_LIKE = /^[A-Za-z0-9_.:-]{1,64}$/;
 const MAX_FACT_NAMES = 8;
+const MAX_SHAPE_FIELDS = 16;
+const MAX_CHECK_ISSUES = 4;
 const nameLike = (values: readonly unknown[]): string[] => values.map(String).filter((value) => NAME_LIKE.test(value))
   .slice(0, MAX_FACT_NAMES);
-const refusalFact = (site: CursorToolRefusalSite, keys: readonly unknown[] = [], error?: z.ZodError): CursorToolRefusal => {
-  const issue = error?.issues[0];
-  const code = issue === undefined ? null : nameLike([issue.code])[0] ?? null;
-  const issueKeys = issue?.code === "unrecognized_keys" ? issue.keys : [];
-  return { site, code, path: nameLike(issue?.path ?? []), keys: nameLike([...keys, ...issueKeys]) };
+const issueFact = (issue: z.core.$ZodIssue | undefined, keys: readonly unknown[] = []): SchemaFact => ({
+  code: issue === undefined ? null : nameLike([issue.code])[0] ?? null, path: nameLike(issue?.path ?? []),
+  keys: nameLike([...keys, ...(issue?.code === "unrecognized_keys" ? issue.keys : [])]),
+});
+const refusalFact = (site: CursorToolRefusalSite, keys: readonly unknown[] = [], error?: z.ZodError): RefusalPath =>
+  ({ site, ...issueFact(error?.issues[0], keys) });
+const DIGITS = /^\d{1,20}$/;
+const fieldType = (value: unknown): CursorFieldType => {
+  if (value === undefined) return "absent";
+  if (value === null) return "null";
+  if (typeof value === "boolean") return "boolean";
+  if (typeof value === "number") return Number.isInteger(value) ? "integer" : "fraction";
+  if (typeof value === "string") return DIGITS.test(value) ? "digits" : "string";
+  return Array.isArray(value) ? "array" : "object";
 };
+const fieldTypes = (value: unknown, expected: readonly string[]): FieldTypes => {
+  const object = isPlainObject(value) ? value : {};
+  const names = [...new Set([...expected, ...Object.keys(object)])].filter((name) => NAME_LIKE.test(name)).slice(0, MAX_SHAPE_FIELDS);
+  return Object.fromEntries(names.map((name) => [name, fieldType(Object.hasOwn(object, name) ? object[name] : undefined)]));
+};
+const issuesOf = (schema: CursorSchemaIssue["schema"], check: { readonly success: boolean; readonly error?: z.ZodError | undefined }):
+  CursorSchemaIssue[] => (check.error?.issues ?? []).slice(0, MAX_CHECK_ISSUES).map((issue) => ({ schema, ...issueFact(issue) }));
 const isBuiltin = (kind: string): kind is Builtin => Object.hasOwn(denials, kind);
 
 const callId = z.string().min(1).max(256).optional();
+/**
+ * Run 6 (2026-11-30) refused the live `startedAtMs` with `invalid_type`: not a non-negative integer, and not absent.
+ * The relay does not use these values. Accept a millisecond count with or without a fraction, or its int64 JSON string.
+ */
+const metadataTime = z.union([z.number().nonnegative(), z.string().regex(/^(?:0|[1-9]\d{0,15})$/)]).optional();
 /** The live CLI (2026-11-29) adds `call_id` and `model_call_id`; every other unknown key still fails. */
 const toolEvent = z.strictObject({ type: z.literal("tool_call"), subtype: z.enum(["started", "completed"]),
   session_id: session, timestamp_ms: timestamp, call_id: callId, model_call_id: callId, tool_call: jsonObject });
-const toolMetadata = z.strictObject({ toolCallId: z.string().min(1).max(256), startedAtMs: timestamp,
-  completedAtMs: timestamp, hookAdditionalContexts: z.array(z.unknown()).optional() });
+const toolMetadata = z.strictObject({ toolCallId: z.string().min(1).max(256), startedAtMs: metadataTime,
+  completedAtMs: metadataTime, hookAdditionalContexts: z.array(z.unknown()).optional() });
 const started = z.strictObject({ args: jsonObject });
 const completed = z.strictObject({ args: jsonObject, result: z.unknown() });
 const mcpArgs = z.looseObject({ providerIdentifier: z.literal(CURSOR_MCP_SERVER_NAME),
   toolName: z.string().min(1).max(128), args: jsonObject });
 const lookupArgs = z.looseObject({ providerIdentifier: z.literal(CURSOR_MCP_SERVER_NAME).optional() });
+const METADATA_NAMES = Object.keys(toolMetadata.shape);
+
+/** Probe mode only: the type class of each field of a refused event, and the issues of each check run on its own. */
+const toolShape = (event: unknown): CursorToolShape => {
+  const call = isPlainObject(event) && isPlainObject(event["tool_call"]) ? event["tool_call"] : {};
+  const metadata = Object.fromEntries(METADATA_NAMES.map((name) => [name, Object.hasOwn(call, name) ? call[name] : undefined]));
+  const kind = Object.keys(call).find((name) => !METADATA_NAMES.includes(name));
+  const payload = kind === undefined ? undefined : call[kind];
+  const reply = isPlainObject(event) && event["subtype"] === "completed" ? completed : started;
+  const args = isPlainObject(payload) ? payload["args"] : undefined;
+  const mcp = kind === "mcpToolCall";
+  return {
+    event: fieldTypes(event, Object.keys(toolEvent.shape)), toolCall: fieldTypes(call, METADATA_NAMES),
+    kind: fieldTypes(payload, Object.keys(reply.shape)), args: fieldTypes(args, mcp ? Object.keys(mcpArgs.shape) : []),
+    issues: [...issuesOf("event", toolEvent.safeParse(event)), ...issuesOf("metadata", toolMetadata.safeParse(metadata)),
+      ...(payload === undefined ? [] : issuesOf("payload", reply.safeParse(payload))),
+      ...(mcp && args !== undefined ? issuesOf("mcp_args", mcpArgs.safeParse(args)) : [])],
+  };
+};
 
 interface Usage {
   readonly input_tokens?: number;
@@ -293,14 +351,14 @@ export const createCursorStream = (options: CursorStreamOptions) => {
     }
   };
 
-  const refuseTool = (fact: CursorToolRefusal): void => {
-    options.onToolRefusal?.(fact);
+  const refuseTool = (fact: RefusalPath, event: unknown): void => {
+    if (options.onToolRefusal !== undefined) options.onToolRefusal({ ...fact, shape: toolShape(event) });
     fail("tool_not_allowed");
   };
-  const watchBuiltin = (kind: Builtin, id: string, subtype: "started" | "completed", payload: unknown): void => {
+  const watchBuiltin = (kind: Builtin, id: string, subtype: "started" | "completed", payload: unknown, event: unknown): void => {
     if (subtype === "started") {
       if (!started.safeParse(payload).success || pendingBuiltins.has(id) || pendingBuiltins.size >= MAX_CONTENT_BLOCKS) {
-        refuseTool(refusalFact("builtin_started", [kind]));
+        refuseTool(refusalFact("builtin_started", [kind]), event);
       } else pendingBuiltins.set(id, kind);
       return;
     }
@@ -314,37 +372,37 @@ export const createCursorStream = (options: CursorStreamOptions) => {
   };
   const watchTool = (event: unknown): void => {
     const parsed = toolEvent.safeParse(event);
-    if (!parsed.success) { refuseTool(refusalFact("event_shape", [], parsed.error)); return; }
+    if (!parsed.success) { refuseTool(refusalFact("event_shape", [], parsed.error), event); return; }
     const { subtype, tool_call: { toolCallId, startedAtMs, completedAtMs, hookAdditionalContexts, ...kinds } } = parsed.data;
     const metadata = toolMetadata.safeParse({ toolCallId, startedAtMs, completedAtMs, hookAdditionalContexts });
     const [kind, extra] = Object.keys(kinds);
-    if (!metadata.success) { refuseTool(refusalFact("metadata", [], metadata.error)); return; }
-    if (kind === undefined || extra !== undefined) { refuseTool(refusalFact("kind_count", Object.keys(kinds))); return; }
+    if (!metadata.success) { refuseTool(refusalFact("metadata", [], metadata.error), event); return; }
+    if (kind === undefined || extra !== undefined) { refuseTool(refusalFact("kind_count", Object.keys(kinds)), event); return; }
     const id = metadata.data.toolCallId;
     if (isBuiltin(kind)) {
-      if (options.stopOnBuiltinTool) refuseTool(refusalFact("builtin", [kind]));
-      else watchBuiltin(kind, id, subtype, kinds[kind]);
+      if (options.stopOnBuiltinTool) refuseTool(refusalFact("builtin", [kind]), event);
+      else watchBuiltin(kind, id, subtype, kinds[kind], event);
       return;
     }
     const payload = (subtype === "started" ? started : completed).safeParse(kinds[kind]);
-    if (!payload.success) { refuseTool(refusalFact("payload", [kind], payload.error)); return; }
+    if (!payload.success) { refuseTool(refusalFact("payload", [kind], payload.error), event); return; }
     if (kind === "getMcpToolsToolCall") {
       const lookup = lookupArgs.safeParse(payload.data.args);
-      if (!lookup.success) refuseTool(refusalFact("lookup_server", [], lookup.error));
+      if (!lookup.success) refuseTool(refusalFact("lookup_server", [], lookup.error), event);
       return;
     }
-    if (kind !== "mcpToolCall") { refuseTool(refusalFact("unknown_kind", [kind])); return; }
+    if (kind !== "mcpToolCall") { refuseTool(refusalFact("unknown_kind", [kind]), event); return; }
     const args = mcpArgs.safeParse(payload.data.args);
-    if (!args.success) { refuseTool(refusalFact("mcp_args", [], args.error)); return; }
-    if (!options.toolNames.has(args.data.toolName)) { refuseTool(refusalFact("mcp_tool_name", [args.data.toolName])); return; }
+    if (!args.success) { refuseTool(refusalFact("mcp_args", [], args.error), event); return; }
+    if (!options.toolNames.has(args.data.toolName)) { refuseTool(refusalFact("mcp_tool_name", [args.data.toolName]), event); return; }
     if (subtype === "completed") return;
     if (deadlineReached) {
-      if (lateSiblingNames.length >= MAX_CONTENT_BLOCKS) refuseTool(refusalFact("late_cap"));
+      if (lateSiblingNames.length >= MAX_CONTENT_BLOCKS) refuseTool(refusalFact("late_cap"), event);
       else lateSiblingNames.push(args.data.toolName);
       return;
     }
     const input = serializeInput(args.data.args);
-    if (!input.ok || toolIds.has(id) || tools.length >= MAX_CONTENT_BLOCKS - 1) { refuseTool(refusalFact("mcp_input")); return; }
+    if (!input.ok || toolIds.has(id) || tools.length >= MAX_CONTENT_BLOCKS - 1) { refuseTool(refusalFact("mcp_input"), event); return; }
     if (!account(input.value.length)) return;
     toolInputBytes += Buffer.byteLength(input.value);
     if (toolInputBytes > LINE_CAP) { fail("run_failed"); return; }
@@ -377,7 +435,7 @@ export const createCursorStream = (options: CursorStreamOptions) => {
       return;
     }
     if (type !== "tool_call" && type !== "assistant" && type !== "thinking" && type !== "result") {
-      if (Object.hasOwn(event.data, "tool_call")) { refuseTool(refusalFact("unknown_event", [type])); return; }
+      if (Object.hasOwn(event.data, "tool_call")) { refuseTool(refusalFact("unknown_event", [type]), line.value); return; }
       unknownEvents++;
       return;
     }
