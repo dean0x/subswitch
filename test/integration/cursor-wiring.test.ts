@@ -10,12 +10,12 @@ const post = (url: string, path: string, model: string) => fetch(`${url}${path}`
   signal: AbortSignal.timeout(5000),
 });
 
-it("records and refuses any start through the default Cursor test deps", () => {
+it("reports a missing binary from the default Cursor test deps", async () => {
   const refused: string[] = [];
   const { cursor } = refusingProviderDeps(refused);
 
-  assert.throws(() => cursor.start(), /Unexpected Cursor start/);
-  assert.deepEqual(refused, ["cursor.start"]);
+  assert.deepEqual(await cursor.prepare(3000), { ok: false, error: "binary_missing" });
+  assert.deepEqual(refused, []);
 });
 
 const notOptedIn = {
@@ -66,14 +66,14 @@ it("does not let an alias send a Cursor request to a different provider", async 
   assert.deepEqual(relay.refusedStoreCalls, []);
 });
 
-it("refuses an opted-in Cursor request until the process leg is available", async (t) => {
+it("refuses an opted-in Cursor request when the binary is absent", async (t) => {
   const relay = await startSubswitch({ providers: { cursor: {} } });
   t.after(() => relay.close());
 
   const response = await post(relay.url, "/v1/messages", "cursor:composer-2.5");
   assert.equal(response.status, 503);
   assert.deepEqual(await response.json(), {
-    type: "error", error: { type: "api_error", message: "Cursor is not available in this build." },
+    type: "error", error: { type: "api_error", message: "Subswitch could not find a usable Cursor CLI binary. Set providers.cursor.binaryPath to its absolute path." },
   });
   assert.deepEqual(relay.refusedStoreCalls, []);
 });

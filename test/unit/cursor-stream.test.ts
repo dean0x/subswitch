@@ -157,18 +157,18 @@ for (const { kind, denial, other } of builtins) {
   });
 }
 
-test("continues after eight exact denials and stops on the ninth", async () => {
+test("continues after seven exact denials and stops on the eighth", async () => {
   const { kind, denial } = builtins[0];
-  const attempts = Array.from({ length: 9 }, (_, index) => [tool(kind, `fixture-${index}`), tool(kind, `fixture-${index}`, {}, denial)]);
-  const atLimit = setup(), overLimit = setup();
-  const frames = await run(atLimit, wire(init, ...attempts.slice(0, 8).flat(), result));
+  const firstSeven = Array.from({ length: 7 }, (_, index) => [tool(kind, `fixture-${index}`), tool(kind, `fixture-${index}`, {}, denial)]).flat();
+  const belowLimit = setup(), atLimit = setup();
+  const frames = await run(belowLimit, wire(init, ...firstSeven, result));
   assert.equal(messageOf(frames).stop_reason, "end_turn");
-  connect(overLimit);
-  feed(overLimit, init, ...attempts.slice(0, 8).flat(), tool(kind, "fixture-8"));
-  assert.deepEqual(overLimit.stops, []);
-  feed(overLimit, attempts[8]?.[1]);
-  expectStop(overLimit, "denied_builtin_limit", "cursor_denied_builtin_limit");
-  await finish(overLimit);
+  connect(atLimit);
+  feed(atLimit, init, ...firstSeven, tool(kind, "eighth"));
+  assert.deepEqual(atLimit.stops, []);
+  feed(atLimit, tool(kind, "eighth", {}, denial));
+  expectStop(atLimit, "denied_builtin_limit", "cursor_denied_builtin_limit");
+  await finish(atLimit);
 });
 
 test("does not accept an extra __proto__ key in a denial", async () => {

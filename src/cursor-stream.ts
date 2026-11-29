@@ -88,8 +88,11 @@ interface CursorStreamOptions {
   readonly maxOutputTokens: number;
   readonly toolCallWindowMs: number;
   readonly toolNames: ReadonlySet<string>;
+  readonly expectedChatId?: string;
   /** Ask the process owner to stop the group. The owner logs only the fixed error event. */
   readonly stop: (stop: CursorStreamStop) => void;
+  /** Hold success frames until the process owner verifies the exit. */
+  readonly holdFinalFrame?: (frame: string) => void;
   readonly clock?: Clock;
 }
 
@@ -206,28 +209,30 @@ export const createCursorStream = (options: CursorStreamOptions) => {
   let cancelAlarm: (() => void) | undefined;
   let doneAtDeadline: (() => void) | undefined;
 
-  const emit = (frame: { readonly type: string } & Readonly<Record<string, unknown>>): void => {
-    translator.push(`event: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`);
+  const emit = (frame: { readonly type: string } & Readonly<Record<string, unknown>>, final = false): void => {
+    const wire = `event: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`;
+    if (final && options.holdFinalFrame !== undefined) options.holdFinalFrame(wire);
+    else translator.push(wire);
   };
-  const startMessage = (): void => {
+  const startMessage = (final = false): void => {
     if (messageStarted) return;
     messageStarted = true;
     emit({ type: "message_start", message: { id: `msg_cursor_${randomBytes(16).toString("hex")}`, type: "message", role: "assistant",
-      model: options.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } } });
+      model: options.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } } }, final);
   };
   const complete = (reason: StopReason, finalUsage: Usage): void => {
-    startMessage();
-    if (textOpen) emit({ type: "content_block_stop", index: 0 });
+    startMessage(true);
+    if (textOpen) emit({ type: "content_block_stop", index: 0 }, true);
     const calls = reason === "tool_use" ? tools : [];
     const indexOffset = textOpen ? 1 : 0;
     for (const [order, { id, name, inputJson }] of calls.entries()) {
       const index = indexOffset + order;
-      emit({ type: "content_block_start", index, content_block: { type: "tool_use", id, name, input: {} } });
-      emit({ type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: inputJson } });
-      emit({ type: "content_block_stop", index });
+      emit({ type: "content_block_start", index, content_block: { type: "tool_use", id, name, input: {} } }, true);
+      emit({ type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: inputJson } }, true);
+      emit({ type: "content_block_stop", index }, true);
     }
-    emit({ type: "message_delta", delta: { stop_reason: reason, stop_sequence: null }, usage: finalUsage });
-    emit({ type: "message_stop" });
+    emit({ type: "message_delta", delta: { stop_reason: reason, stop_sequence: null }, usage: finalUsage }, true);
+    emit({ type: "message_stop" }, true);
     outcome = ok({ full: reason !== "max_tokens", stopReason: reason, usage: finalUsage,
       tools: calls.map(({ id, name }) => ({ id, name })), lateSiblingNames: [...lateSiblingNames] });
   };
@@ -270,7 +275,7 @@ export const createCursorStream = (options: CursorStreamOptions) => {
       return;
     }
     pendingBuiltins.delete(id);
-    if (++denied > CURSOR_MAX_DENIED_BUILTIN_ATTEMPTS) fail("denied_builtin_limit");
+    if (++denied >= CURSOR_MAX_DENIED_BUILTIN_ATTEMPTS) fail("denied_builtin_limit");
   };
   const watchTool = (event: unknown): void => {
     const parsed = toolEvent.safeParse(event);
@@ -321,6 +326,7 @@ export const createCursorStream = (options: CursorStreamOptions) => {
       const parsed = init.safeParse(line.value);
       if (!parsed.success || chatId !== undefined) { fail("run_failed"); return; }
       if (parsed.data.apiKeySource !== "login") { fail("sign_in_source"); return; }
+      if (options.expectedChatId !== undefined && parsed.data.session_id !== options.expectedChatId) { fail("run_failed"); return; }
       chatId = parsed.data.session_id;
       return;
     }

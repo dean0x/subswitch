@@ -1,3 +1,4 @@
+import { err } from "../../src/result.js";
 import { buildDeps, type ProviderDepsById } from "../../src/server.js";
 import type { KimiStoreDeps } from "../../src/kimi-native-auth.js";
 import type { KimiNativeStore } from "../../src/kimi-native-store.js";
@@ -34,12 +35,7 @@ export const refusingProviderDeps = (refused: string[]) => ({
     },
   },
   kimi: refusingKimiDeps(refused),
-  cursor: {
-    start: () => {
-      refused.push("cursor.start");
-      throw new Error("Unexpected Cursor start: inject the Cursor deps");
-    },
-  },
+  cursor: { prepare: async (_port: number) => err("binary_missing" as const) },
 } satisfies ProviderDepsById);
 
 type TestOptions = NonNullable<Parameters<typeof buildDeps>[2]> & { readonly refusedStoreCalls?: string[] };

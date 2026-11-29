@@ -4,8 +4,14 @@ import { openaiErrorBody, registerExactCredential } from "./errors.js";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { homedir } from "node:os";
-import { CURSOR_ERRORS } from "./cursor-errors.js";
+import { CursorConversations } from "./cursor-conversations.js";
+import { CURSOR_ERRORS, type CursorErrorCode } from "./cursor-errors.js";
+import { createCursorLeg, replyCursorFailure } from "./cursor-leg.js";
+import { createCursorMcpPreflight } from "./cursor-mcp-list.js";
+import { CursorRegistry, registeredRunner } from "./cursor-registry.js";
 import { createCursorRunner, prepareCursorFolders, resolveCursorBinary, type CursorFolders, type CursorRunner } from "./cursor-runner.js";
+import { CursorUsageRecorder } from "./cursor-usage.js";
+import { prepareCursorWorkspaces } from "./cursor-workspace.js";
 import { subswitchStateDir } from "./routing/state-dir.js";
 import { createTogetherAuth, createTogetherKeyReader, envKeyPresent, type TogetherKeyReaderDeps } from "./together-auth.js";
 import { createTogetherHandler } from "./together-handler.js";
@@ -73,6 +79,8 @@ export interface ServerDeps {
    * `ProviderId` being a closed union is that the completeness check is structural.
    */
   readonly providers: Readonly<Record<ProviderId, ProviderHandler>>;
+  /** Start Cursor workspace recovery only after this server owns its TCP port. */
+  readonly startCursor?: (ownedPort: number) => void;
   /**
    * Model resolver built once at startup (applies ADR-005).
    * "Built once" is structural: the table is closed over in this closure and
@@ -117,7 +125,7 @@ export interface ProviderDepsById {
   readonly codex: undefined;
   readonly together: TogetherKeyReaderDeps;
   readonly kimi: KimiStoreDeps;
-  readonly cursor: CursorRunner;
+  readonly cursor: { readonly prepare: (port: number) => Promise<Result<CursorStartup, CursorErrorCode>> };
 }
 
 /** Injected provider deps, by provider id. buildDeps uses the live deps for a missing entry. */
@@ -159,10 +167,9 @@ export interface LiveCursorDeps extends CursorFolders {
 }
 
 /** Call only after the opt-in check. Resolve the executable once before any start. */
-export const liveCursorDeps = async (
-  { binaryPath, port }: { readonly binaryPath?: string | undefined; readonly port: number },
-  env: Readonly<NodeJS.ProcessEnv> = process.env, home: string = homedir(),
-): Promise<Result<LiveCursorDeps, "binary_missing" | "state_folder">> => {
+const resolveLiveCursor = async (
+  binaryPath: string | undefined, env: Readonly<NodeJS.ProcessEnv>, home: string,
+): Promise<Result<CursorStartup, "binary_missing" | "state_folder">> => {
   const binary = resolveCursorBinary(binaryPath, env["PATH"], {
     realpath: realpathSync.native, lstat: lstatSync,
     checkExecutable: (path) => accessSync(path, constants.X_OK), uid: process.getuid?.(),
@@ -170,9 +177,7 @@ export const liveCursorDeps = async (
   if (!binary.ok) return binary;
   const stateDir = await subswitchStateDir(env, home);
   if (!stateDir.ok) return err("state_folder");
-  const folders = await prepareCursorFolders(stateDir.value, port);
-  if (!folders.ok) return folders;
-  return ok({ stateDir: stateDir.value, ...folders.value, runner: createCursorRunner(binary.value, folders.value, {
+  return ok({ stateDir: stateDir.value, runnerFor: (folders) => createCursorRunner(binary.value, folders, {
     env,
     // Node copies the parent's coverage setting unless the child env owns the key.
     spawn: (path, args, { cwd, env: childEnv }) => spawn(path, args, {
@@ -189,19 +194,68 @@ export const liveCursorDeps = async (
   }) });
 };
 
+export const liveCursorDeps = async (
+  { binaryPath, port }: { readonly binaryPath?: string | undefined; readonly port: number },
+  env: Readonly<NodeJS.ProcessEnv> = process.env, home: string = homedir(),
+): Promise<Result<LiveCursorDeps, "binary_missing" | "state_folder">> => {
+  const resolved = await resolveLiveCursor(binaryPath, env, home);
+  if (!resolved.ok) return resolved;
+  const { stateDir, runnerFor } = resolved.value;
+  const folders = await prepareCursorFolders(stateDir, port);
+  if (!folders.ok) return folders;
+  return ok({ stateDir, ...folders.value, runner: runnerFor(folders.value) });
+};
+
 const cursorNotOptedInHandler = notOptedInHandler("Cursor", "cursor");
 
-const cursorUnavailableHandler = (ready?: ReturnType<typeof liveCursorDeps>): ProviderHandler => {
-  const reply = async (res: ServerResponse): Promise<void> => {
-    const startup = await ready;
-    if (startup?.ok === false) {
-      const fault = CURSOR_ERRORS[startup.error];
-      respondJson(res, fault.status, toAnthropicErrorBody(fault.type, fault.text), fault.headers);
-      return;
-    }
-    respondJson(res, 503, toAnthropicErrorBody("api_error", "Cursor is not available in this build."));
+interface CursorStartup {
+  readonly stateDir: string;
+  readonly runnerFor: (folders: CursorFolders) => CursorRunner;
+  readonly entryPath?: string;
+}
+
+const createCursorProvider = (config: Config, logger: Logger, deps?: ProviderDepsById["cursor"]) => {
+  const provider = config.providers.cursor;
+  type Ready = Result<{ readonly leg: ProviderHandler; readonly registry: CursorRegistry }, CursorErrorCode>;
+  let startup: Promise<Ready> | undefined;
+  let closing: Promise<void> | undefined;
+  const prepare = async (port: number): Promise<Ready> => {
+    const inputs = await (deps?.prepare(port) ?? resolveLiveCursor(provider.binaryPath, process.env, homedir()));
+    if (!inputs.ok) return inputs;
+    if (closing !== undefined) return err("relay_shutting_down");
+    const { stateDir, runnerFor, entryPath } = inputs.value;
+    const workspaces = await prepareCursorWorkspaces(stateDir, port, {
+      ...(entryPath === undefined ? {} : { entryPath }),
+      onCleanupFault: () => logger.log("warn", CURSOR_ERRORS.state_folder.event),
+    });
+    if (!workspaces.ok) return workspaces;
+    if (closing !== undefined) return err("relay_shutting_down");
+    const usage = new CursorUsageRecorder(stateDir, port, logger);
+    const now = (): number => performance.now();
+    const conversations = new CursorConversations({ maxConversations: provider.maxConversations,
+      conversationIdleMs: provider.conversationIdleMs, now, onEvict: workspaces.value.remove });
+    const registry = new CursorRegistry({ maxConcurrentRuns: provider.maxConcurrentRuns,
+      removeWorkspace: workspaces.value.remove, conversations, usage });
+    const runner = registeredRunner(runnerFor(workspaces.value.folders), registry);
+    const leg = createCursorLeg({ provider, runner, registry, workspaces: workspaces.value, conversations,
+      preflight: createCursorMcpPreflight(runner, now), usage, logger });
+    return ok({ leg, registry });
   };
-  return { handleMessages: (_req, res) => reply(res), handleCountTokens: (_req, res) => reply(res) };
+  const dispatch = async (res: ServerResponse, run: (leg: ProviderHandler) => void | Promise<void>): Promise<void> => {
+    if (res.destroyed || res.writableEnded) return;
+    const ready = await startup;
+    if (closing !== undefined) replyCursorFailure(res, logger, CURSOR_ERRORS.relay_shutting_down);
+    else if (!ready?.ok) replyCursorFailure(res, logger, CURSOR_ERRORS[ready?.error ?? "state_folder"]);
+    else await run(ready.value.leg);
+  };
+  const handler: ProviderHandler = {
+    handleMessages: (req, res, raw, parsed, model) => dispatch(res, (leg) => leg.handleMessages(req, res, raw, parsed, model)),
+    handleCountTokens: (req, res, raw) => dispatch(res, (leg) => leg.handleCountTokens(req, res, raw)),
+    close: () => (closing ??= Promise.resolve(startup).then((ready) => ready?.ok ? ready.value.registry.closeAll(3000) : undefined)),
+  };
+  return { handler, start: (port: number) => {
+    if (closing === undefined) startup ??= prepare(port).catch(() => err("state_folder"));
+  } };
 };
 
 /**
@@ -313,6 +367,7 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
   if (!vetted.ok) return vetted;
   const destinations = providerDestinations ?? enumerateDestinations(config);
   const kimiDeps = routingOptions.providerDeps?.kimi;
+  const cursor = config.providers.cursor.optedIn ? createCursorProvider(config, logger, routingOptions.providerDeps?.cursor) : undefined;
 
   // Build the routing table once. The resolver is a pure closure over this table;
   // "built once at startup" is a structural guarantee, not a comment. (applies ADR-005)
@@ -369,11 +424,9 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
       // Without the block, the fixed local error makes no store and reads no credential, file or network.
       kimi: config.providers.kimi.optedIn ? createKimiProvider(config, logger, kimiDeps ?? liveKimiStoreDeps())
         : notOptedInHandler("Kimi", "kimi"),
-      cursor: config.providers.cursor.optedIn
-        ? cursorUnavailableHandler(routingOptions.providerDeps?.cursor === undefined
-          ? liveCursorDeps({ ...config.providers.cursor, port: config.port }) : undefined)
-        : cursorNotOptedInHandler,
+      cursor: cursor?.handler ?? cursorNotOptedInHandler,
     },
+    ...(cursor === undefined ? {} : { startCursor: cursor.start }),
     togetherEnv: keyReaderDeps.env,
     resolve: (name) => resolveModelFromTable(table, name),
   });
@@ -876,6 +929,14 @@ export const createProxyServer = (deps: ServerDeps): Server => {
       drainRejectedUpload(req);
     });
   });
+
+  if (deps.startCursor !== undefined) {
+    const startCursor = deps.startCursor;
+    server.once("listening", () => {
+      const address = server.address();
+      if (address !== null && typeof address === "object") startCursor(address.port);
+    });
+  }
 
   // Inbound transport policy: the post-construction tuning knobs and the
   // clientError handler that owns the responses those knobs produce.  One call —

@@ -1,14 +1,55 @@
 import { chmod, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
+interface FakeRun {
+  readonly events?: readonly unknown[];
+  readonly onTerm?: readonly unknown[];
+  readonly stdout?: string;
+  readonly stderr?: string;
+  readonly exit?: number;
+  readonly hold?: boolean;
+  readonly workspaceSession?: boolean;
+}
+
+export interface FakeCursorScenario {
+  readonly list?: FakeRun;
+  readonly runs?: Readonly<Record<string, FakeRun>>;
+}
+
 /** A private executable fixture. Its only child is another copy of the fixture. */
-export const writeFakeCursorAgent = async (dir: string): Promise<string> => {
+export const writeFakeCursorAgent = async (dir: string, scenario?: FakeCursorScenario): Promise<string> => {
+  if (scenario !== undefined) await writeFile(join(dir, "scenario.json"), JSON.stringify(scenario), { flag: "wx", mode: 0o600 });
   const path = join(dir, "fake-cursor-agent");
   await writeFile(path, `#!${process.execPath}
 // FAKE-CURSOR
-const { readFileSync } = require('node:fs');
+const { appendFileSync, existsSync, readFileSync } = require('node:fs');
+const { basename, join } = require('node:path');
 const args = process.argv.slice(2);
-if (args[0] === 'fixture-descendant') {
+const scenarioPath = join(__dirname, 'scenario.json');
+if (existsSync(scenarioPath)) {
+  const scenario = JSON.parse(readFileSync(scenarioPath, 'utf8'));
+  const stdin = readFileSync(0, 'utf8');
+  const kind = args[0] === 'mcp' ? args[1] : args[0];
+  const trace = (record) => appendFileSync(join(__dirname, 'trace.jsonl'), JSON.stringify(record) + '\\n');
+  trace({ kind, argv: args, cwd: process.cwd(), configDir: process.env.CURSOR_CONFIG_DIR, stdin });
+  const run = kind === '-p' ? scenario.runs?.[stdin.slice(-128).split('\\n').at(-1)] : kind === 'list' ? scenario.list : undefined;
+  const send = (events) => { for (const event of events ?? []) {
+    const value = run?.workspaceSession && event.type === 'system' ? { ...event, session_id: basename(process.cwd()) } : event;
+    console.log(JSON.stringify(value));
+  } };
+  if (run?.hold) {
+    const timer = setTimeout(() => { process.exitCode = 2; }, kind === 'list' ? 12000 : 5000);
+    process.once('SIGTERM', () => {
+      clearTimeout(timer);
+      trace({ kind: 'term', cwd: process.cwd() });
+      send(run.onTerm);
+    });
+  }
+  send(run?.events);
+  if (run?.stdout) process.stdout.write(run.stdout);
+  if (run?.stderr) process.stderr.write(run.stderr);
+  process.exitCode = run?.exit ?? 0;
+} else if (args[0] === 'fixture-descendant') {
   process.on('SIGTERM', () => process.exit(0));
   console.log('descendant ready');
   process.stdin.resume();
