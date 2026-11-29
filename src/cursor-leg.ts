@@ -14,7 +14,7 @@ import { cursorSystemDigest, cursorToolDigest, hashCursorHistory, matchCursorToo
 import type { createCursorMcpPreflight } from "./cursor-mcp-list.js";
 import type { CursorRegistry } from "./cursor-registry.js";
 import type { CursorProcess, CursorRunner, WorkspaceDir } from "./cursor-runner.js";
-import { createCursorStream, type CursorBuiltinKind } from "./cursor-stream.js";
+import { createCursorStream, type CursorToolRefusal } from "./cursor-stream.js";
 import { estimateCursorUsage, sumCursorUsage, type CursorTokenCounts, type CursorUsageRecorder, type CursorUsageSample } from "./cursor-usage.js";
 import type { prepareCursorWorkspaces } from "./cursor-workspace.js";
 import { SYNTHESIZED_HEADER, SYNTHESIZED_MARKER, toAnthropicErrorBody, toAnthropicErrorSse } from "./errors.js";
@@ -45,7 +45,7 @@ interface Options {
   readonly probe?: {
     readonly checkPrompt: (bytes: number) => Result<void, CursorErrorCode>;
     readonly stopOnBuiltinTool: true;
-    readonly onBuiltinStop?: (kind: CursorBuiltinKind) => void;
+    readonly onToolRefusal?: (fact: CursorToolRefusal) => void;
     readonly checkReply?: (message: Readonly<Record<string, unknown>>, lateTools: number) => Result<void, CursorErrorCode>;
   } | undefined;
 }
@@ -242,7 +242,7 @@ const runTurn = async (options: Options, request: PreparedRequest, io: RunIo): P
     const stream = createCursorStream({ model: request.model, maxOutputTokens: request.maxOutputTokens,
       toolCallWindowMs: provider.toolCallWindowMs, toolNames: new Set(tools.map(({ name }) => name)),
       stopOnBuiltinTool: options.probe?.stopOnBuiltinTool ?? false,
-      ...(options.probe?.onBuiltinStop === undefined ? {} : { onBuiltinStop: options.probe.onBuiltinStop }),
+      ...(options.probe?.onToolRefusal === undefined ? {} : { onToolRefusal: options.probe.onToolRefusal }),
       ...(lease === undefined ? {} : { expectedChatId: lease.entry.chatId }),
       stop: () => child.killGroup(), holdFinalFrame: (frame) => finalFrames.push(frame) });
     let sample: CursorUsageSample = { ...estimate, model: request.model, source: "estimate", outcome: "error" };

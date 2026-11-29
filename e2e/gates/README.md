@@ -147,7 +147,9 @@ loopback requests that the relay refused in the step. It names the first refusal
 for a refused body, its closed shape: stream class, message count, roles and block counts.
 `diagnosis` counts the admitted Cursor requests. It names the fixed event of the first leg
 failure, the probe reply check that refused (`reply_shape`, `extra_tool`, `plain_stop`,
-`tool_stop`, `read_input` or `read_path`), and the CLI built-in kind that stopped a run.
+`tool_stop`, `read_input` or `read_path`), and `toolRefusal`: the stream path that refused a
+CLI tool event, with the schema issue code, path and key names. Only name-like values
+(letters, digits, `_ . : -`, at most 64 characters) enter it.
 `claudeRequests` counts only the requests for Claude models, which never go upstream.
 
 The check permits at most three inference runs, three `mcp list` starts, and two

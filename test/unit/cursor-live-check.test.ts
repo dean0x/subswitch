@@ -133,7 +133,7 @@ it("never retries or continues after a failed step", async () => {
   const steps: Step[] = [];
   const client = { failure: "spawn_error", code: null, signal: null, answer: "none" } as const;
   const refusals = { auth: 1, relay: 0, first: "auth", shape: null } as const;
-  const diagnosis = { cursorRequests: 0, legEvent: null, replyCheck: null, builtin: null };
+  const diagnosis = { cursorRequests: 0, legEvent: null, replyCheck: null, toolRefusal: null };
   const report = await exercise(async (step) => { steps.push(step); return { passed: false,
     claudeRequests: { messages: 0, countTokens: 0 }, client, refusals, diagnosis }; },
   cappedStarts({ start: () => assert.fail("No CLI start expected") }));
@@ -154,7 +154,7 @@ it("refuses a paid step that changes any CLI count", async () => {
     if (step === "tool_round_trip") counts = { run: 3, "mcp-list": 2, "mcp-enable": 2 };
     if (step === "paid_refusal") counts = { ...counts, "mcp-list": 3 };
     return { passed: true, claudeRequests: { messages: 0, countTokens: 0 }, client: null, refusals: { auth: 0, relay: 0, first: null, shape: null },
-      diagnosis: { cursorRequests: 1, legEvent: null, replyCheck: null, builtin: null } };
+      diagnosis: { cursorRequests: 1, legEvent: null, replyCheck: null, toolRefusal: null } };
   }, { counts: () => counts, capped: () => false });
   assert.deepEqual(steps, ["plain_stream", "tool_round_trip", "paid_refusal"]);
   assert.equal(report[2]?.outcome, "paid_counts_changed");

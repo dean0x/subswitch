@@ -48,7 +48,26 @@ const denials = {
     workspaceResults }) }),
 } as const;
 type Builtin = keyof typeof denials;
-export type CursorBuiltinKind = Builtin;
+
+export type CursorToolRefusalSite = "event_shape" | "metadata" | "kind_count" | "builtin" | "builtin_started" | "payload" |
+  "lookup_server" | "unknown_kind" | "mcp_args" | "mcp_tool_name" | "late_cap" | "mcp_input" | "unknown_event";
+/** Probe mode only: the path that refused a tool event, with name-like schema facts. It never holds a value. */
+export interface CursorToolRefusal {
+  readonly site: CursorToolRefusalSite;
+  readonly code: string | null;
+  readonly path: readonly string[];
+  readonly keys: readonly string[];
+}
+const NAME_LIKE = /^[A-Za-z0-9_.:-]{1,64}$/;
+const MAX_FACT_NAMES = 8;
+const nameLike = (values: readonly unknown[]): string[] => values.map(String).filter((value) => NAME_LIKE.test(value))
+  .slice(0, MAX_FACT_NAMES);
+const refusalFact = (site: CursorToolRefusalSite, keys: readonly unknown[] = [], error?: z.ZodError): CursorToolRefusal => {
+  const issue = error?.issues[0];
+  const code = issue === undefined ? null : nameLike([issue.code])[0] ?? null;
+  const issueKeys = issue?.code === "unrecognized_keys" ? issue.keys : [];
+  return { site, code, path: nameLike(issue?.path ?? []), keys: nameLike([...keys, ...issueKeys]) };
+};
 const isBuiltin = (kind: string): kind is Builtin => Object.hasOwn(denials, kind);
 
 const toolEvent = z.strictObject({ type: z.literal("tool_call"), subtype: z.enum(["started", "completed"]),
@@ -91,8 +110,8 @@ interface CursorStreamOptions {
   readonly toolCallWindowMs: number;
   readonly toolNames: ReadonlySet<string>;
   readonly stopOnBuiltinTool?: boolean;
-  /** Probe mode only: the built-in kind that stopped the run. */
-  readonly onBuiltinStop?: (kind: CursorBuiltinKind) => void;
+  /** Probe mode only: the path that refused a tool event. */
+  readonly onToolRefusal?: (fact: CursorToolRefusal) => void;
   readonly expectedChatId?: string;
   /** Ask the process owner to stop the group. The owner logs only the fixed error event. */
   readonly stop: (stop: CursorStreamStop) => void;
@@ -272,10 +291,14 @@ export const createCursorStream = (options: CursorStreamOptions) => {
     }
   };
 
+  const refuseTool = (fact: CursorToolRefusal): void => {
+    options.onToolRefusal?.(fact);
+    fail("tool_not_allowed");
+  };
   const watchBuiltin = (kind: Builtin, id: string, subtype: "started" | "completed", payload: unknown): void => {
     if (subtype === "started") {
       if (!started.safeParse(payload).success || pendingBuiltins.has(id) || pendingBuiltins.size >= MAX_CONTENT_BLOCKS) {
-        fail("tool_not_allowed");
+        refuseTool(refusalFact("builtin_started", [kind]));
       } else pendingBuiltins.set(id, kind);
       return;
     }
@@ -289,35 +312,37 @@ export const createCursorStream = (options: CursorStreamOptions) => {
   };
   const watchTool = (event: unknown): void => {
     const parsed = toolEvent.safeParse(event);
-    if (!parsed.success) { fail("tool_not_allowed"); return; }
+    if (!parsed.success) { refuseTool(refusalFact("event_shape", [], parsed.error)); return; }
     const { subtype, tool_call: { toolCallId, startedAtMs, completedAtMs, hookAdditionalContexts, ...kinds } } = parsed.data;
     const metadata = toolMetadata.safeParse({ toolCallId, startedAtMs, completedAtMs, hookAdditionalContexts });
     const [kind, extra] = Object.keys(kinds);
-    if (!metadata.success || kind === undefined || extra !== undefined) { fail("tool_not_allowed"); return; }
+    if (!metadata.success) { refuseTool(refusalFact("metadata", [], metadata.error)); return; }
+    if (kind === undefined || extra !== undefined) { refuseTool(refusalFact("kind_count", Object.keys(kinds))); return; }
     const id = metadata.data.toolCallId;
     if (isBuiltin(kind)) {
-      if (options.stopOnBuiltinTool) {
-        options.onBuiltinStop?.(kind);
-        fail("tool_not_allowed");
-      } else watchBuiltin(kind, id, subtype, kinds[kind]);
+      if (options.stopOnBuiltinTool) refuseTool(refusalFact("builtin", [kind]));
+      else watchBuiltin(kind, id, subtype, kinds[kind]);
       return;
     }
     const payload = (subtype === "started" ? started : completed).safeParse(kinds[kind]);
-    if (!payload.success) { fail("tool_not_allowed"); return; }
+    if (!payload.success) { refuseTool(refusalFact("payload", [kind], payload.error)); return; }
     if (kind === "getMcpToolsToolCall") {
-      if (!lookupArgs.safeParse(payload.data.args).success) fail("tool_not_allowed");
+      const lookup = lookupArgs.safeParse(payload.data.args);
+      if (!lookup.success) refuseTool(refusalFact("lookup_server", [], lookup.error));
       return;
     }
+    if (kind !== "mcpToolCall") { refuseTool(refusalFact("unknown_kind", [kind])); return; }
     const args = mcpArgs.safeParse(payload.data.args);
-    if (kind !== "mcpToolCall" || !args.success || !options.toolNames.has(args.data.toolName)) { fail("tool_not_allowed"); return; }
+    if (!args.success) { refuseTool(refusalFact("mcp_args", [], args.error)); return; }
+    if (!options.toolNames.has(args.data.toolName)) { refuseTool(refusalFact("mcp_tool_name", [args.data.toolName])); return; }
     if (subtype === "completed") return;
     if (deadlineReached) {
-      if (lateSiblingNames.length >= MAX_CONTENT_BLOCKS) fail("tool_not_allowed");
+      if (lateSiblingNames.length >= MAX_CONTENT_BLOCKS) refuseTool(refusalFact("late_cap"));
       else lateSiblingNames.push(args.data.toolName);
       return;
     }
     const input = serializeInput(args.data.args);
-    if (!input.ok || toolIds.has(id) || tools.length >= MAX_CONTENT_BLOCKS - 1) { fail("tool_not_allowed"); return; }
+    if (!input.ok || toolIds.has(id) || tools.length >= MAX_CONTENT_BLOCKS - 1) { refuseTool(refusalFact("mcp_input")); return; }
     if (!account(input.value.length)) return;
     toolInputBytes += Buffer.byteLength(input.value);
     if (toolInputBytes > LINE_CAP) { fail("run_failed"); return; }
@@ -350,7 +375,7 @@ export const createCursorStream = (options: CursorStreamOptions) => {
       return;
     }
     if (type !== "tool_call" && type !== "assistant" && type !== "thinking" && type !== "result") {
-      if (Object.hasOwn(event.data, "tool_call")) { fail("tool_not_allowed"); return; }
+      if (Object.hasOwn(event.data, "tool_call")) { refuseTool(refusalFact("unknown_event", [type])); return; }
       unknownEvents++;
       return;
     }

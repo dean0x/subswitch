@@ -12,7 +12,7 @@ const clean = { auth: 0, relay: 0, first: null, shape: null };
 const answered = { failure: null, code: 0, signal: null, answer: "result" };
 const errorExit = { failure: null, code: 1, signal: null, answer: "error_result" };
 const stopped = { auth: 0, relay: 1, first: "status", shape: null };
-const quiet = (cursorRequests: number) => ({ cursorRequests, legEvent: null, replyCheck: null, builtin: null });
+const quiet = (cursorRequests: number) => ({ cursorRequests, legEvent: null, replyCheck: null, toolRefusal: null });
 const plain = "Reply with the single word ready.";
 const ask = "Call the Read tool of the subswitch_cursor_bridge MCP server once on package.json in Claude Code's working directory. Use its absolute path. Use no built-in tool. Return only the name field.";
 const packageFile = new URL("../../package.json", import.meta.url);
@@ -96,7 +96,8 @@ it("stops the check on a non-bridge tool event and does not retry", async (t) =>
   assert.deepEqual(await site.report(), [
     { step: "plain_stream", outcome: "check_failed", cliStarts: { run: 1, "mcp-list": 1, "mcp-enable": 1 },
       claudeRequests: { messages: 1, countTokens: 1 }, usageSource: "none", client: errorExit, refusals: stopped,
-      diagnosis: { ...quiet(1), legEvent: "cursor_tool_not_allowed", builtin: "readToolCall" } },
+      diagnosis: { ...quiet(1), legEvent: "cursor_tool_not_allowed",
+        toolRefusal: { site: "builtin", code: null, path: [], keys: ["readToolCall"] } } },
   ]);
   assert.equal((await site.trace()).filter(({ kind }) => kind === "-p").length, 1);
 });
@@ -121,7 +122,7 @@ for (const [variant, replyCheck] of [["read-input", "read_input"], ["read-path",
     const report = await site.report();
     assert.ok(Array.isArray(report));
     assert.equal(report.length, 2);
-    assert.deepEqual(report[1].diagnosis, { cursorRequests: 1, legEvent: "cursor_tool_not_allowed", replyCheck, builtin: null });
+    assert.deepEqual(report[1].diagnosis, { cursorRequests: 1, legEvent: "cursor_tool_not_allowed", replyCheck, toolRefusal: null });
     assert.equal(report[1].outcome, "check_failed");
     assert.equal((await site.trace()).filter(({ kind }) => kind === "-p").length, 2);
   });

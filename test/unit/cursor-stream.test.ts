@@ -3,7 +3,7 @@ import { Readable } from "node:stream";
 import { finished, pipeline } from "node:stream/promises";
 import { test } from "node:test";
 import { aggregateFrames } from "../../src/codex-response.js";
-import { createCursorStream, type CursorStreamStop } from "../../src/cursor-stream.js";
+import { createCursorStream, type CursorStreamStop, type CursorToolRefusal } from "../../src/cursor-stream.js";
 import { assistant, builtins, CHAT_ID, init, mcp, result, thinking, tool } from "../fixtures/cursor-events.js";
 
 const wire = (...events: unknown[]): Buffer => Buffer.from(events.map((event) => JSON.stringify(event)).join("\n") + "\n");
@@ -387,14 +387,37 @@ for (const [label, event] of [["hidden thinking", thinking("abcd")], ["MCP argum
   });
 }
 
-test("names the built-in kind when the probe mode stops a run on a built-in tool", async () => {
+const refusalOf = async (event: unknown, stopOnBuiltinTool = true) => {
   const stops: CursorStreamStop[] = [];
-  const kinds: string[] = [];
+  const facts: CursorToolRefusal[] = [];
   const stream = createCursorStream({ model: "cursor:fixture-model", maxOutputTokens: 20_000, toolCallWindowMs: 150,
-    toolNames: new Set(["alpha"]), stopOnBuiltinTool: true, onBuiltinStop: (kind) => { kinds.push(kind); },
+    toolNames: new Set(["Read"]), stopOnBuiltinTool, onToolRefusal: (fact) => { facts.push(fact); },
     stop: (stop) => { stops.push(stop); } });
-  await pipeline(Readable.from([wire(init, tool("readToolCall", "fixture-call"))]), stream.parser, stream.translator,
+  await pipeline(Readable.from([wire(init, event)]), stream.parser, stream.translator,
     async (source) => { for await (const _ of source) { /* Drain only. */ } });
-  assert.deepEqual(kinds, ["readToolCall"]);
   assert.deepEqual(stops, [{ type: "error", code: "tool_not_allowed", event: "cursor_tool_not_allowed" }]);
+  return facts;
+};
+const fact = (site: string, keys: string[] = [], code: string | null = null, path: string[] = []) => ({ site, code, path, keys });
+
+test("names the refusing path and closed schema facts when a tool event is not allowed", async () => {
+  const read = tool("mcpToolCall", "fixture-call", mcp("Read", { file_path: "/fixture/package.json" }));
+  const cases: readonly (readonly [string, unknown, ReturnType<typeof fact>])[] = [
+    ["a built-in tool in probe mode", tool("readToolCall", "fixture-call"), fact("builtin", ["readToolCall"])],
+    ["an extra event key", { ...read, call_id: "x" }, fact("event_shape", ["call_id"], "unrecognized_keys")],
+    ["an extra tool_call key", { ...read, tool_call: { ...read.tool_call, modelCallId: "x" } },
+      fact("kind_count", ["mcpToolCall", "modelCallId"])],
+    ["another MCP server", tool("mcpToolCall", "fixture-call", mcp("Read", {}, "other_server")),
+      fact("mcp_args", [], "invalid_value", ["providerIdentifier"])],
+    ["an unknown tool name", tool("mcpToolCall", "fixture-call", mcp("subswitch_cursor_bridge-Read", {})),
+      fact("mcp_tool_name", ["subswitch_cursor_bridge-Read"])],
+    ["an unknown tool kind", tool("todoToolCall", "fixture-call"), fact("unknown_kind", ["todoToolCall"])],
+    ["an unknown event with a tool call", { type: "tool_use", session_id: CHAT_ID, tool_call: {} }, fact("unknown_event", ["tool_use"])],
+  ];
+  for (const [name, event, expected] of cases) assert.deepEqual(await refusalOf(event), [expected], name);
+});
+
+test("keeps only name-like values in a tool refusal", async () => {
+  const facts = await refusalOf(tool("mcpToolCall", "fixture-call", mcp("secret text with spaces", {})));
+  assert.deepEqual(facts, [fact("mcp_tool_name")]);
 });
