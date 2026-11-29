@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, readdirSync, renameSync } from "node:fs";
 import { lstat, mkdtemp, readFile, readdir, realpath, rm } from "node:fs/promises";
+import { Agent as HttpAgent } from "node:http";
+import { Agent as HttpsAgent } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
@@ -12,15 +14,13 @@ const probe = async () => {
   return import("../../e2e/gates/redirect-live-check.js");
 };
 
-const runDry = async (t: TestContext, breakClient = false) => {
+const runDry = async (t: TestContext, scenario?: "missing_file" | "cap") => {
   const { main, runCheck } = await probe();
   const evidenceRoot = await mkdtemp(join(await realpath(tmpdir()), "redirect-evidence-"));
   t.after(() => rm(evidenceRoot, { recursive: true, force: true }));
   const network = t.mock.method(globalThis, "fetch", async () => assert.fail("No external fetch in the dry run."));
   const folders: string[] = [];
-  const lines: string[] = [];
   const out = (line: string) => {
-    lines.push(line);
     const prefix = "Client folder: ";
     if (!line.startsWith(prefix)) return;
     const folder = line.slice(prefix.length);
@@ -28,16 +28,15 @@ const runDry = async (t: TestContext, breakClient = false) => {
     assert.deepEqual(readdirSync(folder), ["package.json"]);
     const copy = join(folder, "package.json");
     assert.equal(readFileSync(copy, "utf8"), readFileSync(pkg, "utf8"));
-    if (breakClient) renameSync(copy, join(folder, "renamed.json"));
+    if (scenario === "missing_file") renameSync(copy, join(folder, "renamed.json"));
   };
   const code = await main(["--dry-run", "--evidence-root", evidenceRoot], {
     env: { CI: "true" }, stdinIsTTY: false, stdoutIsTTY: false,
     ask: async () => assert.fail("The dry run must not ask for approval."),
     out,
-    run: (args) => runCheck(args, out),
+    run: (args) => runCheck(args, out, scenario === "cap" ? "cap" : undefined),
   });
   assert.equal(network.mock.callCount(), 0);
-  assert.equal(new Set(folders).size, breakClient ? 1 : 2, lines.join("\n"));
   for (const folder of folders) await assert.rejects(lstat(folder), { code: "ENOENT" });
   const files = await readdir(evidenceRoot);
   assert.equal(files.length, 1);
@@ -45,22 +44,43 @@ const runDry = async (t: TestContext, breakClient = false) => {
   assert.ok(file);
   assert.match(file, /^redirect-live-.*\.json$/);
   const report: unknown = JSON.parse(await readFile(join(evidenceRoot, file), "utf8"));
-  return { code, report };
+  return { code, report, clientFolders: folders.length };
 };
 
-it("runs the package probe with two simulated Codex turns and refuses the invalid rule", async (t) => {
+it("uses one client for the parent, Agent and parent continuation, then refuses the invalid rule", async (t) => {
   const manifest: unknown = JSON.parse(readFileSync(pkg, "utf8"));
   assert.ok(typeof manifest === "object" && manifest !== null && "scripts" in manifest);
   assert.deepEqual(Object.entries(manifest.scripts ?? {}).find(([key]) => key === "probe:redirect"),
     ["probe:redirect", "tsx e2e/gates/redirect-live-check.ts"]);
-  assert.deepEqual(await runDry(t), { code: 0, report: {
-    schemaVersion: 1, mode: "dry-run", success: true,
+  assert.deepEqual(await runDry(t), { code: 0, clientFolders: 1, report: {
+    schemaVersion: 2, mode: "dry-run", success: true, codexRequests: 3, codexAttempts: 3, stubReplies: 2,
     steps: [
-      { step: "main", ok: true, model: "claude-opus-5-5", redirect: "claude-opus-5-5->codex:gpt-6.2-sol", sends: 1 },
-      { step: "subagent", ok: true, model: "claude-opus-5-5", redirect: "claude-opus-5-5->codex:gpt-6.2-sol", sends: 1 },
+      { step: "main", ok: true, model: "claude-opus-5-5", redirect: "claude-opus-5-5->codex:gpt-6.2-sol" },
+      { step: "subagent", ok: true, model: "claude-opus-5-5", redirect: "claude-opus-5-5->codex:gpt-6.2-sol" },
       { step: "invalid_rule", ok: true, rule: "modelRedirects.claude-opus-5-5", sends: 0 },
     ],
   } });
+});
+
+it("refuses the seventh Codex request before it reaches the upstream", async (t) => {
+  const { code, report } = await runDry(t, "cap");
+  assert.equal(code, 1);
+  assert.ok(typeof report === "object" && report !== null && "codexAttempts" in report && "codexRequests" in report);
+  assert.equal(report.codexAttempts, 7);
+  assert.equal(report.codexRequests, 6);
+  assert.ok("steps" in report && Array.isArray(report.steps));
+  assert.equal(report.steps[0]?.ok, true, "The fake client must receive the fixed local error.");
+});
+
+it("answers unmatched messages and count_tokens without an upstream socket", async (t) => {
+  const https = t.mock.method(HttpsAgent.prototype, "createConnection", () => assert.fail("No HTTPS sockets in the dry run."));
+  const http = t.mock.method(HttpAgent.prototype, "createConnection", () => assert.fail("No HTTP sockets in the dry run."));
+  const { code, report } = await runDry(t);
+  assert.equal(https.mock.callCount(), 0);
+  assert.equal(http.mock.callCount(), 0);
+  assert.equal(code, 0);
+  assert.ok(typeof report === "object" && report !== null && "stubReplies" in report);
+  assert.equal(report.stubReplies, 2);
 });
 
 it("requires the exact answer from the successful Agent call", async () => {
@@ -76,8 +96,10 @@ it("requires the exact answer from the successful Agent call", async () => {
 });
 
 it("removes the client folder and does not claim live evidence if the client fails", async (t) => {
-  assert.deepEqual(await runDry(t, true), { code: 1, report: {
-    schemaVersion: 1, mode: "dry-run", success: false, steps: [{ step: "main", ok: false, sends: 0 }],
+  assert.deepEqual(await runDry(t, "missing_file"), { code: 1, clientFolders: 1, report: {
+    schemaVersion: 2, mode: "dry-run", success: false, codexRequests: 0, codexAttempts: 0, stubReplies: 0,
+    steps: [{ step: "main", ok: false }, { step: "subagent", ok: false },
+      { step: "invalid_rule", ok: true, rule: "modelRedirects.claude-opus-5-5", sends: 0 }],
   } });
 });
 
@@ -92,5 +114,8 @@ it("refuses live input under CI, without both TTYs, and with the wrong phrase", 
   assert.equal(await main(args, { ...io, env: { CI: "" } }), 2);
   assert.equal(await main(args, { ...io, stdinIsTTY: false }), 2);
   assert.equal(await main(args, { ...io, stdoutIsTTY: false }), 2);
-  assert.equal(await main(args, { ...io, ask: async () => "wrong phrase" }), 2);
+  assert.equal(await main(args, { ...io, ask: async (prompt) => {
+    assert.match(prompt, /start the redirect live check: 6 Codex requests, no retries or refresh/);
+    return "wrong phrase";
+  } }), 2);
 });

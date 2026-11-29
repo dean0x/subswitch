@@ -1,35 +1,58 @@
-// Follow the same relay path as Claude Code. The parent delegates once, then returns the child answer.
+// Exercise the relay with one client, a local title and count, and a full Agent exchange.
 import { readdir } from "node:fs/promises";
 import { readBoundedBody } from "../../src/provider-transport.ts";
 
-const [step, prompt] = process.argv.slice(2);
+const [mainPrompt, agentPrompt, scenario] = process.argv.slice(2);
 const base = process.env.ANTHROPIC_BASE_URL;
 const auth = process.env.ANTHROPIC_AUTH_TOKEN;
 const files = await readdir(".");
 if (!/^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(base ?? "") || !auth || files.length !== 1 || files[0] !== "package.json") process.exit(2);
 
-const turn = async messages => {
+const model = "claude-opus-5-5";
+const auxModel = "claude-haiku-4-5";
+const tools = [{ name: "Agent", description: "Start one subagent.", input_schema: { type: "object", properties: {
+  subagent_type: { type: "string" }, description: { type: "string" }, prompt: { type: "string" },
+} } }];
+const mainBody = { model, max_tokens: 256, system: [{ type: "text", text: "Dry main system prompt." }], tools };
+const user = content => ({ role: "user", content });
+
+const request = async (path, body) => {
   const signal = AbortSignal.timeout(5000);
-  const res = await fetch(`${base}/v1/messages`, {
-    method: "POST", signal, redirect: "error",
-    headers: { "content-type": "application/json", authorization: `Bearer ${auth}` },
-    body: JSON.stringify({ model: "claude-opus-5-5", max_tokens: 256, messages }),
-  });
-  const body = await readBoundedBody(res.body, 64 * 1024, signal);
-  return res.ok && body.complete && !body.truncated ? JSON.parse(body.text).content?.[0] : undefined;
+  const res = await fetch(`${base}${path}`, { method: "POST", signal, redirect: "error",
+    headers: { "content-type": "application/json", authorization: `Bearer ${auth}` }, body: JSON.stringify(body) });
+  const data = await readBoundedBody(res.body, 64 * 1024, signal);
+  return { status: res.status, body: data.complete && !data.truncated ? JSON.parse(data.text) : undefined };
+};
+const turn = async body => {
+  const result = await request("/v1/messages", body);
+  return result.status === 200 ? result.body?.content?.[0] : undefined;
 };
 
 try {
-  const messages = [{ role: "user", content: prompt }];
-  const first = await turn(messages);
-  let result = first;
-  if (step === "subagent") {
-    if (first?.type !== "tool_use" || first.name !== "Agent" || first.input?.subagent_type !== "redirect_probe") process.exit(1);
-    const child = await turn([{ role: "user", content: first.input.prompt }]);
-    if (child?.type !== "text") process.exit(1);
-    result = await turn([...messages, { role: "assistant", content: [first] },
-      { role: "user", content: [{ type: "tool_result", tool_use_id: first.id, content: child.text }] }]);
+  const auxBody = { model: auxModel, max_tokens: 8, messages: [user("Title")] };
+  const count = await request("/v1/messages/count_tokens", auxBody);
+  if (count.status !== 200 || count.body?.input_tokens !== 1 || (await turn(auxBody))?.type !== "text") process.exit(1);
+
+  const mainMessage = user([{ type: "text", text: mainPrompt }]);
+  const first = await turn({ ...mainBody, messages: [mainMessage] });
+  if (first?.type !== "tool_use" || first.name !== "Agent" || first.input?.subagent_type !== "redirect_probe" ||
+    first.input.prompt !== agentPrompt) process.exit(1);
+  const child = await turn({ model, max_tokens: 256, messages: [
+    { role: "system", content: "Dry subagent system message." }, user([{ type: "text", text: first.input.prompt }]),
+  ] });
+  if (child?.type !== "text") process.exit(1);
+  const continuation = { ...mainBody, messages: [mainMessage, { role: "assistant", content: [first] },
+    user([{ type: "tool_result", tool_use_id: first.id, content: [{ type: "text", text: child.text }] }])] };
+  const final = await turn(continuation);
+  if (final?.type !== "text") process.exit(1);
+
+  if (scenario === "cap") {
+    for (let n = 4; n <= 7; n += 1) {
+      const next = await request("/v1/messages", { ...continuation, max_tokens: n });
+      if (n < 7 && next.status !== 200) process.exit(1);
+      if (n === 7 && (next.status !== 429 ||
+        !next.body?.error?.message?.includes("The redirect probe reached its Codex request limit."))) process.exit(1);
+    }
   }
-  if (result?.type !== "text") process.exit(1);
-  process.stdout.write(JSON.stringify({ is_error: false, result: result.text }));
+  process.stdout.write(JSON.stringify({ is_error: false, result: final.text }));
 } catch { process.exitCode = 1; }

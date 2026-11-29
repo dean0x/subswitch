@@ -388,15 +388,19 @@ It uses a separate loopback port and does not use port 4141.
   npm run probe:redirect -- --live
   ```
 
-The probe checks one main turn and one subagent turn on `claude-opus-5-5` redirected to `codex:gpt-6.2-sol`.
-Live mode sends at most two Codex requests, with no retries or sign-in refresh.
-Codex receives only a fixed probe prompt, not the full client context or tool results.
-The parent Agent call and final parent reply use local responses.
-The probe also checks that an invalid rule blocks relay startup and that the error names the rule.
+The live mode starts one Claude Code process in a temporary folder with only a copy of `package.json`.
+The client has a temporary home and no Claude sign-in.
+The relay translates the real Claude Code request body for Codex. It does not replace the body with a fixed prompt.
+Codex receives the system prompt, tool definitions, probe prompt, subagent turn, and parent continuation with the Agent result.
+Both the main session and the subagent use `claude-opus-5-5`, which the relay redirects to `codex:gpt-6.2-sol`.
+
+Live mode sends at most six Codex requests, with no retries or sign-in refresh.
+The relay sends unmatched Anthropic requests to a local stub, not to the Anthropic API.
+The probe also checks that an invalid rule blocks relay startup, names the rule, and sends no upstream request.
 
 The report is `redirect-live-<date>.json`. Live mode uses `e2e/gates/` by default.
-It records step results, request counts, the `model` and `redirect` log fields, and the invalid rule name.
-It does not save prompts or client output.
+It records step results, Codex sends and attempts, local stub replies, the `model` and `redirect` log fields, and the invalid rule name.
+It does not save prompts, request bodies, or client output.
 
 ## Troubleshooting
 
