@@ -269,7 +269,7 @@ describe("Kimi leg: the block turns the route on", () => {
     assert.deepEqual(rig.refused, []);
   });
 
-  it("rejects a redirect to Kimi without the block before it opens the store", async (t) => {
+  it("rejects a redirect to Kimi when the provider block is absent", async (t) => {
     const authDir = await mkdtemp(join(tmpdir(), "subswitch-kimi-redirect-"));
     t.after(() => rm(authDir, { recursive: true, force: true }));
     const source = "claude-opus-5-5";
