@@ -7,6 +7,7 @@ import { it, type TestContext } from "node:test";
 import { loadConfig } from "../../src/config.js";
 import { createConsoleLogger, type Logger } from "../../src/logger.js";
 import { TOGETHER_API_KEY_ENV } from "../../src/together-auth.js";
+import { startRelayChild } from "../helpers/relay-child.js";
 import { buildTestDeps } from "../helpers/server-deps.js";
 import { textTurn } from "../fixtures/together/streams.js";
 import {
@@ -89,6 +90,22 @@ it("refuses to start with a named error for an invalid redirect rule", () => {
   const built = buildTestDeps(loaded.value.config);
   assert.equal(built.ok, false);
   assert.equal(built.error, `Invalid modelRedirects: modelRedirects.${SOURCE}: target does not resolve to a model`);
+});
+
+it("shows the redirect rule in the serve banner", async (t) => {
+  const relay = await startRelayChild({
+    config: {
+      anthropic: { baseUrl: "http://127.0.0.1:9" },
+      providers: { codex: { baseUrl: "http://127.0.0.1:9/backend-api/codex" } },
+      codexIngress: { enabled: false },
+      modelRedirects: redirects,
+    },
+    env: { NO_COLOR: "1", SUBSWITCH_LIMIT_RECORDING: "0" },
+  });
+  t.after(relay.cleanup);
+  await relay.waitFor("  run `subswitch doctor` to verify setup\n");
+  const rows = relay.stderr.split("\n").filter(row => row.startsWith("  redirect  "));
+  assert.deepEqual(rows, ["  redirect  claude-opus-5-5 → codex:gpt-6.2-sol"]);
 });
 
 it("logs one startup warning for each uncatalogued source", async (t) => {
