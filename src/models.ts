@@ -77,9 +77,9 @@ export type FamilyResolution =
 
 /** Immutable routing table built once at startup by buildRoutingTable. */
 export interface RoutingTable {
-  /** Exact-membership set (ADR-005). Maps canonical id → provider. */
+  /** Maps each unreserved canonical id to its provider. */
   readonly byId: ReadonlyMap<string, ProviderId>;
-  /** Per-family resolution (unique claimant or ambiguous). */
+  /** Resolution for each unreserved family (unique or ambiguous). */
   readonly byFamily: ReadonlyMap<string, FamilyResolution>;
   /** Qualified registry IDs, family defaults, configured aliases and declared targets. */
   readonly byQualified: ReadonlyMap<string, ResolvedModel>;
@@ -317,17 +317,13 @@ export const reasoningEffortsForModel = (
 const ANTHROPIC_NAME_RE = /^(?:inherit|sonnet|opus|haiku|claude-)|^(?:fable|best)(?:$|\[)/i;
 
 /**
- * True when `name` must never be resolvable in the routing table.
+ * True when the default routing table reserves the bare name for Anthropic.
  *
- * One-way exclusion: a name matching this regex is reserved for the Anthropic leg and
- * cannot appear as an alias key, alias target, or explicit model id in Codex config.
- * It is NOT a provider classifier — a model belonging to "sonnet" family could in theory
- * be hosted on any provider; this guard only says Claude Code's main thread must never
- * be misrouted to a non-Anthropic handler.
+ * The registry exposes reserved IDs and families only with a provider qualifier.
+ * A model redirect rule in the user config can move the main session on purpose.
  *
- * Single source of truth for two call sites that must never disagree:
- * - `config.ts` REJECTS such a name as a `codex.aliases` key or target.
- * - `agent-scan.ts` SKIPS such a name so doctor never flags a Claude subagent.
+ * `config.ts` refuses bare reserved names as alias keys or targets.
+ * `agent-scan.ts` skips these names so doctor does not flag Claude subagents.
  */
 export const isReservedAnthropicName = (name: string): boolean => ANTHROPIC_NAME_RE.test(name);
 
@@ -414,11 +410,9 @@ interface FamilySelection {
  * First-declared wins on an exact gen tie — the update guard is `> 0`, NEVER
  * `>= 0`, because `>= 0` silently makes the LAST-declared entry win.
  *
- * Returns the per-provider partition AND the collapsed per-family claim, built in
- * one pass so they cannot disagree. The router and the display layer read the same
- * two views of this one result; neither re-derives a family winner for itself.
- * A family claimed by two providers is reported as contested rather than silently
- * arbitrated — the router refuses to resolve it, so the display must not show it.
+ * The per-provider map includes reserved families for qualified lookup.
+ * The claims map omits reserved families. The router and display use it for bare names.
+ * A claim from two providers is contested. The router does not resolve it by bare name.
  */
 const selectFamilyWinners = (registry: readonly ModelEntry[]): FamilySelection => {
   const byProvider = new Map<ProviderId, Map<string, ModelEntry>>();
@@ -442,6 +436,7 @@ const selectFamilyWinners = (registry: readonly ModelEntry[]): FamilySelection =
   const claims = new Map<string, FamilyClaim>();
   for (const [provider, familyBest] of byProvider) {
     for (const [family, entry] of familyBest) {
+      if (isReservedAnthropicName(family)) continue;
       const existing = claims.get(family);
       if (existing === undefined) {
         claims.set(family, { kind: "unique", entry });
@@ -544,11 +539,8 @@ export const buildRoutingTable = (
   aliasesByProvider: AliasesByProvider,
 ): RoutingTableBuild => {
   // --- 1. Registry self-check ---
-  // Any entry whose id or family is a reserved Anthropic name is reported.
-  // The registry has never been validated against this — hypothetical Bedrock ids
-  // (e.g. "anthropic.claude-3-5-sonnet-*") would be literally Anthropic names.
-  // The same pass checks declared effort vocabularies: `reasoningEfforts` narrows
-  // DEFAULT_REASONING_EFFORTS, so a value outside it is unreachable by construction.
+  // Report reserved ids and families. Only qualified lookups expose those names.
+  // Also report efforts outside DEFAULT_REASONING_EFFORTS. A model can only narrow that set.
   const reservedNameEntries: string[] = [];
   const unknownReasoningEfforts: { readonly id: string; readonly efforts: readonly string[] }[] = [];
   for (const entry of registry) {
@@ -561,11 +553,12 @@ export const buildRoutingTable = (
     }
   }
 
-  // --- 2. byId: all registry entries (including retired and preview) ---
+  // --- 2. byId: unreserved registry ids (including retired and preview) ---
   // Retired entries stay in byId so a pin on a retired id keeps routing and gets the
   // upstream's own error naming the provider, rather than silently dropping through.
   const byId = new Map<string, ProviderId>();
   for (const entry of registry) {
+    if (isReservedAnthropicName(entry.id)) continue;
     if (!byId.has(entry.id)) {
       byId.set(entry.id, entry.provider);
     }
@@ -691,8 +684,8 @@ export const buildRoutingTable = (
 /**
  * Resolve a model name to a concrete destination using a pre-built routing table.
  *
- * This is the ONLY constructor of ModelResolution. Phase D's decideRoute calls this
- * and never does name-matching itself (ADR-005: resolution strictly before dispatch).
+ * The server uses this resolver when no model redirect matches.
+ * The router accepts the result and does not match model names.
  *
  * Resolution order — exactly five rules, in this order:
  *

@@ -288,14 +288,17 @@ it("classifies legacy, foreign, mismatched and verified health answers", async (
   const health = { name: "subswitch", version: "new", pid: PID, nonce: NONCE };
   for (const answer of [
     { ...health, nonce: OTHER_NONCE }, { ...health, pid: PID + 1 }, { ...health, name: "another" },
-    { ...health, nonce: undefined }, { ...health, extra: true },
+    { ...health, nonce: undefined }, { ...health, extra: true }, { ...health, modelRedirects: [{}] },
   ]) {
     body = answer;
     assert.deepEqual(await classifyRelay(port, deps), { kind: "unverified", reason: "identity_mismatch", record });
   }
-  body = health;
-  assert.deepEqual(await classifyRelay(port, deps), { kind: "verified", record, version: "new" });
-  assert.deepEqual(requests, Array.from({ length: 8 }, () => `GET ${PATH}`));
+  const rules = [{ kind: "on", source: "claude-opus-5-5", provider: "codex", id: "gpt-6.2-sol", metered: false }];
+  for (const answer of [health, { ...health, modelRedirects: [] }, { ...health, modelRedirects: rules }]) {
+    body = answer;
+    assert.deepEqual(await classifyRelay(port, deps), { kind: "verified", record, version: "new" });
+  }
+  assert.deepEqual(requests, Array.from({ length: 11 }, () => `GET ${PATH}`));
 });
 
 it("does not verify matching health from a listener when the record pid is dead", async (t) => {

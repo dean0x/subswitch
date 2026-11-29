@@ -15,6 +15,8 @@ export interface LogFields {
   readonly model?: string;
   readonly path?: string;
   readonly route?: string;
+  /** Fixed value from the built rule; never request content. */
+  readonly redirect?: string;
   readonly status?: number | null;
   readonly upstreamErrorType?: LoggedUpstreamErrorType;
   readonly latencyMs?: number;
@@ -63,6 +65,7 @@ export const FIELD_KEYS = [
   "model",
   "path",
   "route",
+  "redirect",
   "status",
   "upstreamErrorType",
   "latencyMs",

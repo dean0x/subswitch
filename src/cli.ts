@@ -7,7 +7,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { createColors } from "picocolors";
 import { type Config, type LoadConfigResult, aliasesByProvider, enumerateDestinations, loadConfig, providerConfigFor, DEFAULT_PORT } from "./config.js";
-import { formatProviderBanner, modelProviderRows } from "./cli-report.js";
+import { formatProviderBanner, formatRedirectBanner, modelProviderRows } from "./cli-report.js";
 import { liveKimiStoreDeps, liveTogetherKeyReaderDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
 import { noopLogger } from "./logger.js";
 import { runDoctor, makeLiveHttpGet, makeLiveTlsConnect, makeLiveListAgentFiles, makeLiveReadTextFile } from "./doctor.js";
@@ -463,12 +463,13 @@ const serve = async (
 
   deps.logger.log("info", "listening", { path: `http://127.0.0.1:${effectiveConfig.port}` });
 
-  // Human-readable ready banner — one line per provider (7d).
+  // Human-readable ready banner.
   errOut(`\nsubswitch ready — http://127.0.0.1:${effectiveConfig.port}`);
   for (const id of PROVIDER_IDS) {
     const modelCount = routableModelCount(MODEL_REGISTRY, id);
     errOut(formatProviderBanner(id, modelCount, providerConfigFor(effectiveConfig, id)));
   }
+  for (const entry of deps.modelRedirects.rules) errOut(formatRedirectBanner(entry));
   if (effectiveConfig.codexIngress.enabled) {
     errOut(effectiveConfig.codexIngress.claude.enabled ? "  codex ingress  OpenAI passthrough + Claude model routing (HTTP/WebSocket)" :
       "  codex ingress  native OpenAI passthrough (HTTP/WebSocket); Claude translation unavailable");
@@ -505,7 +506,7 @@ const doctor = async (result: LoadConfigResult, client: Client): Promise<void> =
       listAgentFiles: makeLiveListAgentFiles(),
       readTextFile: makeLiveReadTextFile(),
     },
-    // Only providers explicitly present in the loaded configuration sources can fail the exit code. (avoids PF-006)
+    // A provider with a block or an active redirect target can cause a nonzero exit code.
     result.configuredProviders,
   );
   if (client === "codex" || (client === "all" && result.config.codexIngress.claude.enabled)) {

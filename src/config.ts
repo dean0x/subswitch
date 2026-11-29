@@ -184,6 +184,31 @@ const AliasesSchema = z
   })
   .default({});
 
+export const MAX_MODEL_REDIRECTS = 16;
+export const ModelRedirectSourceSchema = z.string()
+  .regex(/^[a-z0-9][a-z0-9._[\]-]{0,127}$/)
+  .refine(isReservedAnthropicName);
+export const ModelRedirectTargetSchema = z.string().min(1).max(200).regex(/^[A-Za-z0-9][A-Za-z0-9._/:-]*$/);
+
+const ModelRedirectSchema = z.strictObject({
+  target: ModelRedirectTargetSchema,
+  enabled: z.boolean().default(true),
+  metered: z.literal(true).optional(),
+});
+
+export type ModelRedirectConfig = Readonly<z.infer<typeof ModelRedirectSchema>>;
+
+// Check raw keys before Zod parses the record and drops an own __proto__ key.
+const ModelRedirectsSchema = z.unknown().superRefine((raw, ctx) => {
+  if (!isPlainObject(raw)) return;
+  const keys = Object.keys(raw);
+  if (keys.length > MAX_MODEL_REDIRECTS) {
+    ctx.addIssue({ code: "custom", message: `at most ${MAX_MODEL_REDIRECTS} rules are allowed` });
+  } else if (keys.some(key => !ModelRedirectSourceSchema.safeParse(key).success)) {
+    ctx.addIssue({ code: "custom", message: "each source must be a lower-case reserved Claude name of at most 128 characters" });
+  }
+}).pipe(z.record(z.string(), ModelRedirectSchema)).default({});
+
 const CodexProviderSchema = z
   .strictObject({
     /**
@@ -464,6 +489,7 @@ const FileConfigSchema = z.strictObject({
   configVersion: z.literal(2).optional(),
   accessProfiles: AccessProfilesSchema,
   routes: RoutesSchema,
+  modelRedirects: ModelRedirectsSchema,
   port: z.number().int().min(1).max(65535).default(DEFAULT_PORT),
   logLevel: z.enum(["debug", "info", "warn", "error"]).default("info"),
   anthropic: AnthropicSchema,
@@ -488,6 +514,8 @@ const FileConfigSchema = z.strictObject({
   for (const name of Object.keys(file.routes)) {
     if (Object.hasOwn(file.providers.codex.aliases, name) || Object.hasOwn(file.codexIngress.claude.aliases, name))
       ctx.addIssue({ code: "custom", message: `${name}: conflicting legacy/explicit declaration; remove the legacy alias to migrate` });
+    if (Object.hasOwn(file.modelRedirects, name))
+      ctx.addIssue({ code: "custom", path: ["modelRedirects", name], message: "source is also a routes key" });
   }
   for (const message of validateExplicitConfig(file.accessProfiles, file.routes, isLoopbackHost))
     ctx.addIssue({ code: "custom", message });
@@ -565,6 +593,7 @@ export interface Config {
   readonly configVersion?: 2;
   readonly accessProfiles?: Readonly<Record<string, AccessProfile>>;
   readonly routes?: Readonly<Record<string, RoutePolicy>>;
+  readonly modelRedirects: Readonly<Record<string, ModelRedirectConfig>>;
   readonly port: number;
   readonly logLevel: LogLevel;
   readonly codexIngress: CodexIngressConfig;
@@ -991,6 +1020,7 @@ const PROVIDER_RESOLVERS: {
  */
 export const resolveConfig = (file: FileConfig, configuredProviders: ReadonlySet<ProviderId>): Config => ({
   ...(file.configVersion === 2 ? { configVersion: 2 as const, accessProfiles: file.accessProfiles, routes: file.routes } : {}),
+  modelRedirects: file.modelRedirects,
   port: file.port,
   logLevel: file.logLevel,
   codexIngress: file.codexIngress,
@@ -1092,13 +1122,13 @@ const detectConfiguredProviders = (raw: unknown): ReadonlySet<ProviderId> => {
 
 /**
  * Dotted keys that a project `subswitch.config.json` can not set: explicit profiles
- * and routes, the whole Together block (it selects a paid key and its host), the whole
+ * and routes, model redirects, the whole Together block (it selects a paid key and its host), the whole
  * Kimi block (its presence turns on a sign-in route, and it selects the region, the
  * credential file and the hosts), every
  * sign-in address, every key that selects a credential file or folder, and every
  * `allowInsecureBaseUrl` opt-in. Only the user configuration or a
  * file selected with SUBSWITCH_CONFIG sets them, so a file in the current folder can
- * not change where subswitch sends a sign-in or which credential it loads.
+ * not redirect Claude Code traffic, change where subswitch sends a sign-in, or select a credential.
  *
  * Matched with `hasOwnPath`, so an inherited key can not forge or hide a match.
  * Provider keys come from PROVIDER_IDS: a new provider with these key names is
@@ -1107,6 +1137,7 @@ const detectConfiguredProviders = (raw: unknown): ReadonlySet<ProviderId> => {
 const PROJECT_REFUSED_KEYS: readonly string[] = [
   "accessProfiles",
   "routes",
+  "modelRedirects",
   "providers.together",
   "providers.kimi",
   "anthropic.baseUrl",
@@ -1135,8 +1166,8 @@ const PROJECT_REFUSED_KEYS: readonly string[] = [
  *   2. `SUBSWITCH_CONFIG` env var (tilde-expanded)
  *   3. implicit user config merged under `<cwd>/subswitch.config.json` (permitted project fields win)
  *
- * Profiles, routes, the Together and Kimi blocks, sign-in addresses, credential file and folder
- * keys, and the `allowInsecureBaseUrl` opt-ins (PROJECT_REFUSED_KEYS) require a user
+ * Profiles, routes, model redirects, the Together and Kimi blocks, sign-in addresses, credential
+ * file and folder keys, and the `allowInsecureBaseUrl` opt-ins (PROJECT_REFUSED_KEYS) require a user
  * or explicit config. Project files that declare any of these keys fail before the
  * merge, even for empty values.
  * With allowProjectPort false, the project port does not participate in the merge.

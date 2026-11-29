@@ -61,7 +61,7 @@ describe("decideRoute — family alias (F2)", () => {
 });
 
 // ---------------------------------------------------------------------------
-// F8: Anthropic reserved words always reach Anthropic
+// F8: The default resolver leaves reserved Claude names on the Anthropic route.
 // ---------------------------------------------------------------------------
 
 describe("decideRoute — Anthropic reserved words (F8)", () => {

@@ -1,11 +1,11 @@
 ---
 feature: codex-leg
 name: Registry leg (Codex, Together and Kimi translated legs)
-description: "Use when changing the Codex, Together or Kimi leg, the shared runner, model resolution, the Kimi sign-in store or renewal, provider events or the Together key. Keywords: kimi, codex, together, runTranslatedLeg."
+description: "Use when changing the Codex, Together or Kimi leg, the shared runner, model resolution, model redirect, the Kimi sign-in store or renewal, provider events or the Together key. Keywords: kimi, codex, together, redirect."
 category: domain-knowledge
 directories: [src, test/integration, test/unit, test/helpers, e2e/gates]
 created: 2026-07-22
-updated: 2026-11-21
+updated: 2026-11-29
 ---
 
 # Codex Translation Leg (gpt-* → /responses)
@@ -39,6 +39,9 @@ updated: 2026-11-21
 - **KB-INV-23** The `serve` stop waits for open native renewals through write-back: `settleNativeRefreshes` (in `src/native-auth-coordination.ts`) resolves when no tracked renewal is open, or after `NATIVE_REFRESH_SHUTDOWN_MS` (in `src/cli.ts`, at least the full Kimi renewal deadline). With no open renewal it adds no delay. The first stop signal starts the stop; a later one does nothing.
 - **KB-AP-4** Do not write the Kimi CLI file without `lease.replace(expected, next)`: it writes only while the file text still equals `expected.raw`, keeps every key of the file, and never writes a record that the reader refuses. A blind write can undo a CLI rotation. After a rotation during the request, use the CLI record.
 - **KB-AP-5** Do not keep or log Kimi token text in the manager or in a log field. The manager holds only SHA-256 fingerprints of refused access tokens (bounded by `REFUSED_LIMIT`), and `registerExactCredential("kimi", token)` must hold each access token before a request; a token it cannot hold gives `invalid_record`.
+- **KB-INV-24** A redirect rule whose target is on an `api-key` provider (today `together:`) needs `metered: true` in the rule. Without it the rule fails the load-time check and `serve` does not start. This is the owner-approved second paid opt-in: a request that names the Claude source model can then spend the user's Together balance, and `serve` logs `model_redirect_metered` at start. Do not remove the flag check or default it.
+- **KB-INV-25** A redirected request keeps provider isolation. The client's auth and `anthropic-*` headers and every client `thinking` or `redacted_thinking` block stay out of the target request. Each leg test file keeps its `PROVIDER-ISOLATION` redirect test (guard `G10` in `test/unit/source-text-guards.test.ts` requires a test with that name in each leg file).
+- **KB-INV-26** For a redirected request the `model` log field is the name the client typed (the Claude source). The `redirect` log field is the fixed marker `source->provider:id`, built from the rule and never from request content. The `route` field carries the target canonical id.
 - The Rules list starts with this refresh. Older rules stay in `## Anti-Patterns` and `## Gotchas` below.
 
 ## Overview
@@ -149,6 +152,18 @@ Rationale: forwarding the count_tokens request to Anthropic would return a count
 The body is JSON-parsed **once** in `server.ts`. The parsed value (`parsedBody`) is passed to the provider handler so it never needs to call `JSON.parse` again (P4 contract).
 
 `route` log field format: `"provider:endpoint:model"` (e.g., `"codex:messages:gpt-5.6-sol"`). `model` in the log is always the as-requested name — a typo still logs `model=sool`.
+
+### Model redirect into a translated leg (src/model-redirect.ts, src/server.ts)
+
+A `modelRedirects` rule in the user config moves a Claude model name (for example the main session or a sub-agent) to a translated leg. The target is `codex:<model>`, `together:<model>` or `kimi:<model>`. The checks, the banner and doctor rows are in the cli-ux knowledge base.
+
+- **Resolution.** The startup table (`buildRedirectTable`) resolves the target once with a routing table that has no configured alias. It stores the canonical id. At request time `server.ts` looks up the exact request model name. A match replaces the resolution (`{ provider, id }`), so explicit routes and aliases do not run, and `decideRoute` then builds the usual `provider` route. Without a match, `resolveModel` runs as before.
+- **Same path as an alias.** The handler gets the target canonical id as its last argument, so the upstream body, the conversation key and `session_id` use the target model. The client's own body model (the Claude name) never goes upstream.
+- **Refusal.** `redirectVerdict` refuses a matched request when the route is not that provider's route. The reply is a local 400 `invalid_request_error` with the route `redirect_refused`. `count_tokens` on the source goes to the target leg's local estimate, with no upstream call.
+- **Metered target.** An `api-key` target (Together) needs `metered: true` (KB-INV-24). `oauth-file` targets (Codex, Kimi) are not metered. Doctor and the banner mark a metered rule `(metered)`.
+- **No client credentials.** The target request uses the target provider's own credential and fixed or allow-listed headers. Client auth headers and signed `thinking` blocks do not reach the target (KB-INV-25). The handler contract in `src/provider-handler.ts` states this, and `PROVIDER-ISOLATION Codex`, `PROVIDER-ISOLATION Together` and `PROVIDER-ISOLATION Kimi` redirect tests pin it. Without the isolation, a signed block from the Claude turn would reach a non-Claude backend.
+- **Log.** `request_complete` and `client_disconnected` carry `redirect=<marker>` only for a matched request (`LogFields.redirect` and `FIELD_KEYS` in `src/logger.ts`). An unredirected request has no `redirect` field. A request over the buffer window that names a matched source gets the usual local 413 on a translated leg. If the model key is beyond the sniff window, the relay logs `model_redirect_unsniffed` and fails open to Anthropic.
+- **Codex ingress.** The reverse leg (`codexIngress`) does not use the table. A redirect source keeps its bytes and logs unchanged there.
 
 ### Canonical threading through handleMessages (src/codex-handler.ts)
 
@@ -477,6 +492,7 @@ For a body hook failure result, declare each fixed code in `prepareErrorCodes`. 
 ## Key Files
 
 - `src/server.ts` — Wiring site for resolve→route→send; `liveKimiStoreDeps` and `createKimiProvider` (built only when the Kimi block is opted in); the startup refusal of a loopback Kimi URL; `buildDeps` calls `buildRoutingTable` once and logs its diagnostics (`alias_rejected`, `alias_dangling_target`, `ambiguous_family`, `registry_entry_uses_reserved_name`, `registry_entry_unknown_effort`); `deps.resolve` closure; `deps.providers[decision.provider].handleMessages` dispatch; ambiguous fail-open policy; `IngestError` (server-local, single variant `client_disconnected`, not `ProxyError`); `readBodyForRouting` + over-window routing (Anthropic→stream, Codex→413); `drainRejectedUpload` in `dispatch().catch` for paused-req safety; `applyInboundPolicy` (from `src/inbound-policy.ts`) owns `SERVER_TUNING` + `clientError` handler
+- `src/model-redirect.ts` — `buildRedirectTable` (startup rule check and canonical target), `redirectVerdict` (refuse a matched request that does not route to the rule's provider), `RedirectSummarySchema`; `server.ts` matches it before `resolveModel`
 - `src/models.ts` — Pure registry module (no repo imports); `MODEL_REGISTRY` (`gpt-6-astra` is the first entry with per-model `reasoningEfforts`), `PROVIDER_IDS`, `AliasesByProvider`, `DEFAULT_REASONING_EFFORTS`, `reasoningEffortsForModel`, `buildRoutingTable` (`unknownReasoningEfforts` diagnostic), `resolveModel`, `isReservedAnthropicName`, `routableModelCount`, `formatModelsReport`, `buildModelRows` (`ModelRow.reasoningEfforts`), `buildAliasRows`
 - `src/claude-models.ts` — Reverse-leg (Claude ingress) model registry; `buildOpenaiModelNamePredicate(registry)` derives `isOpenaiModelName` from `MODEL_REGISTRY` (mirror of PF-007 on the reverse leg — `astra` is now automatically reserved); `validClaudeAlias` (the only gate on `codexIngress.claude.aliases`); `claudeResolver`, `claudeModelRows`, `augmentCodexModels` (advertises each model's own `defaultEffort` as `default_reasoning_level`, levels low..max); `CLAUDE_MODELS` entries carry REQUIRED capability fields (`maxOutputTokens`, `thinkingAlwaysOn`, `forcedToolChoice`, `defaultEffort`); `claudeModel(id)` lookup; `isClaudeModelName` (the `claude-`/`claude:` namespace, case-insensitive) and `displayModelName` (bounded, charset-neutralized echo of a client-supplied name)
 - `src/router.ts` — Pure routing decision; accepts `ModelResolution` (not raw string); zero name matching; exhaustive switch; classification only — policy lives in server.ts

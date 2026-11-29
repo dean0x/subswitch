@@ -8,6 +8,7 @@ import { redactCredentials } from "./errors.js";
 import { z } from "zod";
 import { CodexIngressHealthSchema } from "./codex-health.js";
 import { CONTROL_CHARS } from "./logger.js";
+import { RedirectSummarySchema } from "./model-redirect.js";
 import { isPrivateFile } from "./private-file.js";
 import { err, ok, type Result } from "./result.js";
 import { isPrivateFolder } from "./routing/state-dir.js";
@@ -60,6 +61,7 @@ const HealthSchema = z.strictObject({
     keySource: z.literal("env").nullable().optional(),
   })).optional(),
   codexIngress: z.strictObject(CodexIngressHealthSchema.shape).optional(),
+  modelRedirects: RedirectSummarySchema.optional(),
 }).refine(({ pid, nonce }) => (pid === undefined) === (nonce === undefined));
 
 type RelayHealth = z.infer<typeof HealthSchema>;
