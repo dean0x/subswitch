@@ -115,14 +115,25 @@ request off the loopback host.
 
 ## Gemini live check
 
+On 2026-11-29, a live check through Subswitch verified the `loadCodeAssist` bootstrap and one streamed reply on `gemini-4-hydrogen-low`.
+Only a check with the real Claude Code client and a fake Google server verified a subagent turn with a `Read` tool round trip.
+A live subagent check stopped on the Google free-tier quota.
+
+The `gemini-4-hydrogen-medium`, `gemini-4-hydrogen-high`, and `gemini-4-hydrogen-xhigh` models use the same wire format as `gemini-4-hydrogen-low`.
+No live Subswitch check used those three models.
+No live Subswitch check used the Neon or Carbon models on paid plans.
+
+The code maps a Gemini quota reply with `RESOURCE_EXHAUSTED` from a generate request to HTTP 429 `rate_limit_error` for Claude Code.
+The fixed text is “Gemini has no quota for this request. Retry later.”
+
 Run the dry check from the repository root. Use an existing private folder with an absolute path.
 
 ```sh
 npm run probe:gemini -- --dry-run --evidence-root /absolute/private/folder
 ```
 
-The dry check uses a temporary home, a free loopback port, and a fake sign-in and upstream.
-It tests one stream probe and a tool round trip for each selected model.
+The dry check uses a temporary home, a free loopback port, a fake client, a fake sign-in, and fake upstreams.
+It tests one stream probe on the first model and a tool round trip for each selected model.
 It skips the prompt and cooldown. It makes no provider calls.
 
 Stop `subswitch serve` first. Run this command in your terminal:

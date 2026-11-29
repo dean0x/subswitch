@@ -6,18 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-### Changed
+### Added
 
-- The Gemini route for Claude Code on macOS lists nine Hydrogen, Neon, and Carbon IDs.
-  It uses the User-Agent, bootstrap fields, and generate fields from the agy 1.5.20 capture.
-  The capture showed generation in agy for `gemini-4-hydrogen-high` only, not through Subswitch.
+- **Opt-in Gemini route for Claude Code on macOS.** The route lists nine Hydrogen, Neon, and Carbon IDs.
+  It uses the User-Agent and request fields from the agy 1.5.20 capture.
+  On 2026-11-29, a live check through Subswitch verified the `loadCodeAssist` bootstrap and one streamed reply on `gemini-4-hydrogen-low`.
+  Only a check with the real Claude Code client and a fake Google server verified a subagent turn with a `Read` tool round trip.
+  A live subagent check stopped on the Google free-tier quota.
+
+  The `gemini-4-hydrogen-medium`, `gemini-4-hydrogen-high`, and `gemini-4-hydrogen-xhigh` models use the same wire format as `gemini-4-hydrogen-low`.
+  No live Subswitch check used those three models.
+  No live Subswitch check used the Neon or Carbon models on paid plans.
+
+  The code maps a Gemini quota reply with `RESOURCE_EXHAUSTED` from a generate request to HTTP 429 `rate_limit_error` for Claude Code.
+  The fixed text is “Gemini has no quota for this request. Retry later.”
 
 ## [0.9.0] - 2026-11-22
 
 ### Added
 
-- **Opt-in Gemini route for Claude Code on macOS.** The route works with a simulated upstream.
-  Live use still needs confirmed model IDs and request details.
 - `subswitch serve --detach` starts a relay in its own session on macOS and Linux.
   It prints an active relay's PID when the health response matches the record.
   If the macOS service plist exists, it waits for the service and does not start a child.

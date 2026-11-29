@@ -605,7 +605,14 @@ that `SUBSWITCH_CONFIG` names. A project `subswitch.config.json` that sets
 
 The opt-in Gemini route is for Claude Code on macOS only. It does not work with the Codex client.
 The agy 1.5.20 capture showed the bootstrap request, the project field, the User-Agent, and the generate request and stream fields.
-The capture showed live generation in agy for `gemini-4-hydrogen-high` only. No live test has verified generation through Subswitch.
+The capture showed live generation in agy only for `gemini-4-hydrogen-high`. It did not use Subswitch.
+
+On 2026-11-29, a live check through Subswitch verified the `loadCodeAssist` bootstrap and one streamed reply on `gemini-4-hydrogen-low`.
+Only a check with the real Claude Code client and a fake Google server verified a subagent turn with a `Read` tool round trip.
+A live subagent check stopped on the Google free-tier quota.
+The code maps a Gemini quota reply with `RESOURCE_EXHAUSTED` from a generate request to HTTP 429 `rate_limit_error` for Claude Code.
+The fixed text is “Gemini has no quota for this request. Retry later.”
+
 See the [Gemini check guide](e2e/gates/README.md#gemini-live-check) for the dry run and the capped live check.
 The codec refuses images, unsupported system content and tool results marked as errors.
 
@@ -617,7 +624,9 @@ Use the `gemini:` prefix to select one of these IDs explicitly.
 | Antigravity Free | `gemini-4-hydrogen-low`, `gemini-4-hydrogen-medium`, `gemini-4-hydrogen-high`, `gemini-4-hydrogen-xhigh` |
 | Paid Google AI plan | `gemini-4-neon-high`, `gemini-4-neon-xhigh`, `gemini-4-carbon-low`, `gemini-4-carbon-medium`, `gemini-4-carbon-high` |
 
-No live test has verified the Neon or Carbon IDs.
+The `gemini-4-hydrogen-medium`, `gemini-4-hydrogen-high`, and `gemini-4-hydrogen-xhigh` models use the same wire format as `gemini-4-hydrogen-low`.
+No live Subswitch check used those three models.
+No live Subswitch check used the Neon or Carbon models on paid plans.
 
 The model ID selects the thought level. The route does not map the Claude token budget.
 
