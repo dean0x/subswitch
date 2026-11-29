@@ -102,10 +102,27 @@ test("interleaved text and a result without a pending call cannot resume", () =>
   assert.deepEqual(matchCursorToolResults(user([result("a")]), []), { ok: false, error: "tool_results_mismatch" });
 });
 
-test("joins the blocks of user-only messages into one new-chat turn, in order", () => {
-  assert.deepEqual(newCursorChatTurn([user([text("reminder")]), user("prompt")]),
-    { role: "user", content: [text("reminder"), text("prompt")] });
+const system = (content: AnthropicMessage["content"]): AnthropicMessage => ({ role: "system", content });
+
+test("joins user and later system text messages into one new-chat turn, in order", () => {
+  assert.deepEqual(newCursorChatTurn([user([text("reminder")]), user("prompt"), system("later")]),
+    { role: "user", content: [text("reminder"), text("prompt"), text("later")] });
+  const single = user("prompt");
+  assert.equal(newCursorChatTurn([single]), single);
   assert.equal(newCursorChatTurn([]), undefined);
+  assert.equal(newCursorChatTurn([system("only")]), undefined);
+  assert.equal(newCursorChatTurn([user("prompt"), system([{ type: "image" }])]), undefined);
   assert.equal(newCursorChatTurn([user("prompt"), assistant("answer"), user("next")]), undefined);
-  assert.equal(newCursorChatTurn([{ role: "system", content: "x" }]), undefined);
+  assert.equal(newCursorChatTurn([{ role: "developer", content: "x" }, user("prompt")]), undefined);
+});
+
+test("resume splits after the last assistant turn and joins later system text", () => {
+  const history = [user("hi"), system("note"), assistant("reply")];
+  assert.ok(hashCursorHistory(model, history).ok);
+  assert.notDeepEqual(hash([user("hi"), user("note"), assistant("reply")]), hash(history));
+  assert.deepEqual(splitCursorResume(model, [...history, user([result("a")]), system("later")]),
+    { ok: true, value: { history: hash(history), turn: { role: "user", content: [result("a"), text("later")] } } });
+  assert.deepEqual(splitCursorResume(model, [...history, system("later")]), { ok: false, error: "history_mismatch" });
+  assert.deepEqual(splitCursorResume(model, [...history, user("next"), system([{ type: "image" }])]),
+    { ok: false, error: "history_mismatch" });
 });

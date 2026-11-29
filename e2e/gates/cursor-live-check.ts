@@ -42,7 +42,7 @@ type RefusalReason = "auth" | "endpoint" | "loopback_cap" | "claude_cap" | "admi
 export interface BodyShape {
   readonly stream: "true" | "false" | "absent" | "other";
   readonly messages: number;
-  readonly roles: readonly ("user" | "assistant" | "other")[];
+  readonly roles: readonly ("user" | "assistant" | "system" | "other")[];
   readonly blocks: { readonly text: number; readonly toolUse: number; readonly toolResult: number; readonly other: number };
 }
 /** Loopback requests that the relay refused for this step. `first` names the first refusal; `shape` is the first refused body. */
@@ -200,15 +200,23 @@ const readMatches = (text: string, pkg: string): boolean => {
 const isTextOnly = (message: Messages[number]): boolean =>
   typeof message.content === "string" || message.content.every((block) => block["type"] === "text");
 
-/** A first turn holds only user text messages. Claude Code can send a reminder message before the prompt. */
-export const isOpening = (messages: Messages): boolean =>
-  messages.length > 0 && messages.every((message) => message.role === "user" && isTextOnly(message));
+const isTextTurn = (message: Messages[number]): boolean =>
+  (message.role === "user" || message.role === "system") && isTextOnly(message);
 
-/** User text messages, one assistant Read call, then its one result first and only text after it. */
+/**
+ * A first turn holds user and system text messages, at least one user message. Claude Code can send a reminder
+ * message before the prompt and a system message after it.
+ */
+export const isOpening = (messages: Messages): boolean =>
+  messages.some(({ role }) => role === "user") && messages.every(isTextTurn);
+
+/** The first turn, one assistant Read call, then a user message with its one result first and only text after it. */
 export function isReadContinuation(messages: Messages, folder: string, pkg: string): boolean {
-  const assistant = messages.at(-2);
-  const user = messages.at(-1);
-  if (messages.length < 3 || !isOpening(messages.slice(0, -2)) || assistant?.role !== "assistant" || user?.role !== "user") return false;
+  const at = messages.findLastIndex(({ role }) => role === "assistant");
+  const assistant = messages[at];
+  const [user, ...later] = messages.slice(at + 1);
+  if (at < 1 || assistant === undefined || !isOpening(messages.slice(0, at)) || user?.role !== "user" ||
+      !later.every(isTextTurn)) return false;
   const calls = blocksOf(assistant).filter((block) => block["type"] === "tool_use");
   const others = blocksOf(assistant).filter((block) => block["type"] !== "tool_use");
   const [first, ...rest] = blocksOf(user);
@@ -235,7 +243,8 @@ interface Session {
 
 const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
-const roleClass = (role: unknown): BodyShape["roles"][number] => role === "user" || role === "assistant" ? role : "other";
+const roleClass = (role: unknown): BodyShape["roles"][number] =>
+  role === "user" || role === "assistant" || role === "system" ? role : "other";
 
 export function bodyShape(body: unknown): BodyShape {
   const record = isRecord(body) ? body : {};

@@ -160,10 +160,15 @@ it("refuses a paid step that changes any CLI count", async () => {
 const reminder = { role: "user", content: [{ type: "text", text: "<system-reminder>context</system-reminder>" }] };
 const prompt = { role: "user", content: "Use Read once." };
 
-it("accepts a first turn of user text messages only", () => {
+const later = { role: "system", content: [{ type: "text", text: "later" }] };
+
+it("accepts a first turn of user and later system text messages only", () => {
   assert.equal(isOpening([prompt]), true);
-  assert.equal(isOpening([reminder, prompt]), true);
+  assert.equal(isOpening([reminder, prompt, later]), true);
   assert.equal(isOpening([]), false);
+  assert.equal(isOpening([later]), false);
+  assert.equal(isOpening([prompt, { role: "developer", content: "x" }]), false);
+  assert.equal(isOpening([prompt, { role: "system", content: [{ type: "image" }] }]), false);
   assert.equal(isOpening([prompt, { role: "assistant", content: "x" }, prompt]), false);
   assert.equal(isOpening([{ role: "user", content: [{ type: "tool_result", tool_use_id: "a", content: "x" }] }]), false);
 });
@@ -177,6 +182,10 @@ it("accepts a Read continuation after a reminder message and with reminder text 
   const assistant = { role: "assistant", content: [{ type: "text", text: "I will read it." }, call] };
   assert.equal(isReadContinuation([prompt, assistant, { role: "user", content: [result] }], folder, pkg), true);
   assert.equal(isReadContinuation([reminder, prompt, assistant, { role: "user", content: [result, note] }], folder, pkg), true);
+  assert.equal(isReadContinuation([prompt, later, assistant, { role: "user", content: [result] }, later], folder, pkg), true);
+  assert.equal(isReadContinuation([prompt, assistant, later, { role: "user", content: [result] }], folder, pkg), false);
+  assert.equal(isReadContinuation([prompt, assistant, { role: "user", content: [result] }, { role: "assistant", content: "x" }],
+    folder, pkg), false);
   assert.equal(isReadContinuation([prompt, assistant, { role: "user", content: [note, result] }], folder, pkg), false);
   assert.equal(isReadContinuation([prompt, assistant, { role: "user", content: [result, result] }], folder, pkg), false);
   assert.equal(isReadContinuation([prompt, { role: "assistant", content: [call, call] }, { role: "user", content: [result] }],
@@ -186,8 +195,8 @@ it("accepts a Read continuation after a reminder message and with reminder text 
 
 it("records only closed facts of a refused body", () => {
   assert.deepEqual(bodyShape({ stream: true, messages: [reminder, { role: "user", content: "secret text" },
-    { role: "system", content: [{ type: "image" }, { type: "tool_use" }, "x"] }] }), {
-    stream: "true", messages: 3, roles: ["user", "user", "other"], blocks: { text: 2, toolUse: 1, toolResult: 0, other: 2 } });
+    { role: "system", content: [{ type: "image" }, { type: "tool_use" }, "x"] }, { role: "developer", content: [] }] }), {
+    stream: "true", messages: 4, roles: ["user", "user", "system", "other"], blocks: { text: 2, toolUse: 1, toolResult: 0, other: 2 } });
   assert.deepEqual(bodyShape("not an object"), { stream: "absent", messages: 0, roles: [], blocks: { text: 0, toolUse: 0, toolResult: 0, other: 0 } });
   assert.equal(bodyShape({ stream: "yes", messages: [] }).stream, "other");
   assert.equal(bodyShape({ stream: false }).stream, "false");

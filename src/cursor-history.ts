@@ -54,7 +54,7 @@ const blocksOf = (message: AnthropicMessage): readonly Record<string, unknown>[]
 export const hashCursorHistory = (model: string, messages: readonly AnthropicMessage[]): Result<CursorHistoryHash, "history_mismatch"> => {
   const normalized = [];
   for (const message of messages) {
-    if (message.role !== "user" && message.role !== "assistant") return err("history_mismatch");
+    if (message.role !== "user" && message.role !== "assistant" && message.role !== "system") return err("history_mismatch");
     const blocks = [];
     for (const block of blocksOf(message)) {
       const parsed = content.safeParse(block);
@@ -95,20 +95,34 @@ export const cursorToolDigest = (tools: readonly AnthropicTool[]): Result<Cursor
   return digest === undefined ? err("input_over_cap") : ok(digest as CursorToolDigest);
 };
 
-/** A new chat holds only user messages, for example a reminder message before the prompt. Their blocks join in order. */
-export const newCursorChatTurn = (messages: readonly AnthropicMessage[]): AnthropicMessage | undefined =>
-  messages.length > 0 && messages.every(({ role }) => role === "user")
-    ? { role: "user", content: messages.flatMap(blocksOf) } : undefined;
+const isTurnMessage = (message: AnthropicMessage): boolean => message.role === "user" ||
+  (message.role === "system" && blocksOf(message).every((block) => block["type"] === "text"));
+
+/**
+ * One turn: user messages and later system text messages, at least one user message. Claude Code can send a
+ * reminder message before the prompt and a system message after it. Their blocks join in order; the system
+ * text reaches the CLI as prompt text.
+ */
+const joinTurn = (messages: readonly AnthropicMessage[]): AnthropicMessage | undefined => {
+  if (!messages.some(({ role }) => role === "user") || !messages.every(isTurnMessage)) return undefined;
+  const [only] = messages;
+  return messages.length === 1 ? only : { role: "user", content: messages.flatMap(blocksOf) };
+};
+
+/** A new chat holds one turn and no assistant message. */
+export const newCursorChatTurn = (messages: readonly AnthropicMessage[]): AnthropicMessage | undefined => joinTurn(messages);
 
 export interface CursorResumeHistory {
   readonly history: CursorHistoryHash;
   readonly turn: AnthropicMessage;
 }
 
+/** The history ends at the last assistant message. The messages after it are the new turn. */
 export const splitCursorResume = (model: string, messages: readonly AnthropicMessage[]): Result<CursorResumeHistory, "history_mismatch"> => {
-  const turn = messages.at(-1);
-  if (messages.length < 2 || turn?.role !== "user") return err("history_mismatch");
-  const history = hashCursorHistory(model, messages.slice(0, -1));
+  const last = messages.findLastIndex(({ role }) => role === "assistant");
+  const turn = last < 0 ? undefined : joinTurn(messages.slice(last + 1));
+  if (turn === undefined) return err("history_mismatch");
+  const history = hashCursorHistory(model, messages.slice(0, last + 1));
   return history.ok ? ok({ history: history.value, turn }) : history;
 };
 

@@ -305,18 +305,19 @@ test("resumes ordered tool results and reports late sibling names as not run", a
   assert.equal(relay.forms.filter(({ kind }) => kind === "mcp-enable").length, 1);
 });
 
-test("starts a new chat from several user messages and resumes it", async (t) => {
+test("starts a new chat from user and later system messages and resumes it", async (t) => {
   const reminder = "<system-reminder>context</system-reminder>";
-  const relay = await fixture(t, { runs: { open: success("answer"), next: success("again") } });
-  const first = { ...request("open"), messages: [user([textBlock(reminder)]), user("open")] };
+  const system = (content: unknown) => ({ role: "system", content });
+  const relay = await fixture(t, { runs: { after: success("answer"), late: success("again") } });
+  const first = { ...request("open"), messages: [user([textBlock(reminder)]), user("open"), system("after")] };
   const response = await relay.post(first);
   assert.equal(response.status, 200);
   const answer = { role: "assistant", content: (await messageOf(response)).content };
-  const resumed = await relay.post({ ...first, messages: [...first.messages, answer, user("next")] });
+  const resumed = await relay.post({ ...first, messages: [...first.messages, answer, user("next"), system([textBlock("late")])] });
   assert.equal(resumed.status, 200);
   assert.deepEqual((await messageOf(resumed)).content, [textBlock("again")]);
   const runs = (await relay.trace()).filter(({ kind }) => kind === "-p");
-  assert.deepEqual(runs.map(({ stdin }) => stdin.split("\n")), [[reminder, "open"], ["next"]]);
+  assert.deepEqual(runs.map(({ stdin }) => stdin.split("\n")), [[reminder, "open", "after"], ["next", "late"]]);
   assert.equal(runs[0]?.cwd, runs[1]?.cwd);
   const forms = relay.forms.filter((form) => form.kind === "run");
   assert.ok(forms[1]?.kind === "run" && forms[1].resume === CHAT_ID);

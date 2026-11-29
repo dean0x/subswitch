@@ -660,7 +660,9 @@ SubSwitch stops the first run after the tool call window. Claude Code executes t
 The next request resumes the chat with the results. Streamed and JSON reply IDs start
 with `msg_cursor_`.
 
-A new chat holds only user messages. Their text joins in order into one prompt. A resume must match the stored history, system
+A new chat holds user messages and later system text messages, with no assistant turn. A
+resume continues after the last assistant turn. The messages of a turn join in order into
+one prompt, so later system text reaches the Cursor CLI as prompt text. A resume must match the stored history, system
 text, tool list, and any pending tool calls. A restart, eviction, cancel, rewind,
 `max_tokens` stop, or `/model` switch ends the Cursor chat. If a session cannot resume,
 start a new session, or use `/compact`. SubSwitch does not replay the full conversation
