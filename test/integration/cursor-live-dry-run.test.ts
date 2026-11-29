@@ -16,15 +16,16 @@ const fixture = async (t: TestContext, variant?: "builtin" | "extra-read") => {
   t.after(() => rm(root, { recursive: true, force: true }));
   const evidence = join(root, "evidence");
   await mkdir(evidence, { mode: 0o700 });
+  const sessionId = "00000000-0000-4000-8000-000000000002";
   const binary = await writeFakeCursorAgent(root, { runs: {
     [plain]: { events: variant === "builtin" ? [init, tool("readToolCall", "fixture-read"),
       tool("readToolCall", "fixture-read", {}, { error: { errorMessage: "Permission denied" } }), assistant("ready"), result]
       : [init, assistant("ready"), result] },
-    [ask]: { events: [{ ...init, session_id: "00000000-0000-4000-8000-000000000002" },
+    [ask]: { sessionId, events: [init,
       tool("mcpToolCall", "fixture-request", mcp("Read", { file_path: "./package.json" })),
       ...(variant === "extra-read" ? [tool("mcpToolCall", "fixture-extra", mcp("Read", { file_path: "./package.json" }))] : [])], hold: true },
     [JSON.stringify({ content: await readFile(packageFile, "utf8") }).slice(-128)]: {
-      events: [{ ...init, session_id: "00000000-0000-4000-8000-000000000002" }, assistant("subswitch"), result] },
+      sessionId, events: [init, assistant("subswitch"), result] },
   } });
   const lines: string[] = [];
   const out = (line: string) => {

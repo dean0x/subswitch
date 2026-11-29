@@ -24,7 +24,7 @@ const user = (content: unknown) => ({ role: "user", content });
 const request = (prompt: string) => ({ model, max_tokens: 1024, system, tools, messages: [user(prompt)] });
 const textBlock = (text: string) => ({ type: "text", text });
 const mcpStart = (name: string) => tool("mcpToolCall", name, mcp(name, { name }));
-const success = (text: string, chatId = CHAT_ID) => ({ events: [{ ...init, session_id: chatId }, assistant(text), result] });
+const success = (text: string, sessionId = CHAT_ID) => ({ sessionId, events: [init, assistant(text), result] });
 const errorBody = (type: string, message: string) => ({ type: "error", error: { type, message } });
 const issue = async (response: Response, status: number, type: string, message: string) => {
   assert.equal(response.status, status);
@@ -115,7 +115,7 @@ const fixture = async (t: TestContext, scenario: FakeCursorScenario, overrides: 
 
 test("relays only text deltas, keeps the same content in both reply forms, and estimates counts locally", async (t) => {
   const events = [init, thinking("FAKE-CURSOR-HIDDEN"), assistant("delta"), assistant("duplicate", false), result];
-  const relay = await fixture(t, { runs: { stream: { events }, folded: { events: [{ ...init, session_id: "00000000-0000-4000-8000-000000000002" }, ...events.slice(1)] } } });
+  const relay = await fixture(t, { runs: { stream: { events }, folded: { events, sessionId: "00000000-0000-4000-8000-000000000002" } } });
   const count = await relay.post(request("count"), "/v1/messages/count_tokens");
   assert.equal(count.status, 200);
   assert.ok(z.object({ input_tokens: z.number().positive() }).safeParse(await count.json()).success);
@@ -309,7 +309,7 @@ test("keeps equal histories in different chats and refuses to resume either", as
 test("releases a busy chat's slot and bounds concurrent runs in distinct workspaces", async (t) => {
   const relay = await fixture(t, { runs: {
     first: success("first"), busy: { events: [init, assistant("busy-only")], hold: true },
-    other: { events: [{ ...init, session_id: "00000000-0000-4000-8000-000000000002" }, assistant("other-only")], hold: true },
+    other: { events: [init, assistant("other-only")], sessionId: "00000000-0000-4000-8000-000000000002", hold: true },
   } }, { maxConcurrentRuns: 2 });
   const first = request("first");
   const initial = await relay.post(first);

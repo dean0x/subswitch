@@ -11,6 +11,7 @@ interface FakeRun {
   readonly hold?: boolean;
   readonly orphanPort?: number;
   readonly workspaceSession?: boolean;
+  readonly sessionId?: string;
 }
 
 export interface FakeCursorScenario {
@@ -44,8 +45,9 @@ if (args[0] === 'fixture-orphan') {
   const kind = args[0] === 'mcp' ? args[1] : args[0];
   const trace = (record) => appendFileSync(join(__dirname, 'trace.jsonl'), JSON.stringify(record) + '\\n');
   const run = kind === '-p' ? scenario.runs?.[stdin.slice(-128).split('\\n').at(-1)] : scenario[kind];
+  const sessionId = run?.workspaceSession ? basename(process.cwd()) : run?.sessionId;
   const send = (events) => { for (const event of events ?? []) {
-    const value = run?.workspaceSession && event.type === 'system' ? { ...event, session_id: basename(process.cwd()) } : event;
+    const value = sessionId !== undefined && Object.hasOwn(event, 'session_id') ? { ...event, session_id: sessionId } : event;
     console.log(JSON.stringify(value));
   } };
   if (run?.hold) {

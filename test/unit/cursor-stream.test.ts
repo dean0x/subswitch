@@ -204,6 +204,29 @@ for (const [label, event] of [
   });
 }
 
+for (const event of [assistant("other chat"), mcpStart("alpha"), thinking("other chat"), result]) {
+  test(`refuses a ${event.type} event for a different chat`, async () => {
+    const stream = setup();
+    const frames = connect(stream);
+    feed(stream, init, { ...event, session_id: "00000000-0000-4000-8000-000000000002" });
+    if (event.type !== "result") feed(stream, result);
+    stream.advance(150);
+    await finish(stream);
+    expectStop(stream, "run_failed", "cursor_run_failed");
+    assert.doesNotMatch(frames.join(""), /other chat|tool_use|message_stop/);
+  });
+}
+
+test("rejects a tool call after the final result without releasing it to the client", async () => {
+  const stream = setup();
+  const frames = connect(stream);
+  feed(stream, init, result, mcpStart("alpha"));
+  stream.advance(150);
+  await finish(stream);
+  expectStop(stream, "run_failed", "cursor_run_failed");
+  assert.doesNotMatch(frames.join(""), /tool_use|message_stop/);
+});
+
 test("does not open a tool window for an MCP schema lookup", async () => {
   const stream = setup();
   const frames = await run(stream, wire(init, tool("getMcpToolsToolCall", "fixture-lookup", { providerIdentifier: "subswitch_cursor_bridge" }), result));

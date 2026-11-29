@@ -350,10 +350,13 @@ export const createCursorStream = (options: CursorStreamOptions) => {
       unknownEvents++;
       return;
     }
-    if (chatId === undefined) { fail("run_failed"); return; }
+    const eventChat = event.data["session_id"];
+    if (chatId === undefined || (eventChat !== undefined && eventChat !== chatId) || usage !== undefined) {
+      fail("run_failed");
+      return;
+    }
     if (type === "tool_call") { watchTool(line.value); return; }
     if (deadlineReached) return;
-    if (usage !== undefined) { fail("run_failed"); return; }
     if (type === "result") {
       if (!requireBuiltinDenials()) return;
       const parsed = result.safeParse(line.value);

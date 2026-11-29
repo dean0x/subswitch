@@ -261,11 +261,11 @@ function controlClient(folder: string, pkg: string) {
 async function dryFixture(scratch: string, folder: string, pkg: string): Promise<string> {
   const { writeFakeCursorAgent } = await import("../../test/helpers/cursor-fake-agent.js");
   const { assistant, init, mcp, result, tool } = await import("../../test/fixtures/cursor-events.js");
-  const next = { ...init, session_id: "00000000-0000-4000-8000-000000000002" };
+  const sessionId = "00000000-0000-4000-8000-000000000002";
   return writeFakeCursorAgent(scratch, { runs: {
     [PLAIN_ASK]: { events: [init, assistant("ready"), result] },
-    [TOOL_ASK]: { events: [next, tool("mcpToolCall", "fixture-read", mcp("Read", { file_path: join(folder, "package.json") }))], hold: true },
-    [JSON.stringify({ content: pkg }).slice(-128)]: { events: [next, assistant("subswitch"), result] },
+    [TOOL_ASK]: { sessionId, events: [init, tool("mcpToolCall", "fixture-read", mcp("Read", { file_path: join(folder, "package.json") }))], hold: true },
+    [JSON.stringify({ content: pkg }).slice(-128)]: { sessionId, events: [init, assistant("subswitch"), result] },
   } });
 }
 
