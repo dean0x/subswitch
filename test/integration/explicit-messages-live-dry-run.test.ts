@@ -6,7 +6,7 @@ import { Agent as HttpsAgent } from "node:https";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { it, type TestContext } from "node:test";
-import { main, runCheck } from "../../e2e/gates/explicit-messages-live-check.js";
+import { dryTransport, main, runCheck } from "../../e2e/gates/explicit-messages-live-check.js";
 import type { DryScenario } from "../../e2e/gates/explicit-messages-live-fake-upstream.js";
 import { createClaudeCredentialStore, type ClaudeStoreDeps } from "../../src/claude-auth.js";
 import { isPlainObject } from "../../src/plain-object.js";
@@ -76,6 +76,34 @@ const evidence = {
   routeErrorCode: "route_unknown", child: child("api_error"), answerFit: "absent",
 };
 
+it("sends only one request at a time to the expected fake destination", async (t) => {
+  const network = t.mock.method(globalThis, "fetch", async () => assert.fail("No external fetch."));
+  const state: Parameters<typeof dryTransport>[0] = { requests: [], reasons: [], attempts: 0, refused: 0, continued: false };
+  const file = { path: "/unused/package.json", name: "probe-file", content: '{"name":"probe-file"}' };
+  const token = "fabricated";
+  const stop = new AbortController();
+  const send = dryTransport(state, file, token, "turn", stop.signal);
+  const url = "https://api.anthropic.com/v1/messages";
+  const body = { model: "claude-sonnet-5-5", max_tokens: 4096, messages: [
+    { role: "user", content: "Read ./package.json once and return its name." }, { role: "system", content: "Later" },
+  ] };
+  const init = { method: "POST", redirect: "error", body: JSON.stringify(body), headers: {
+    authorization: `Bearer ${token}`, "anthropic-version": "2023-06-01",
+  } } as const;
+  const first = send(url, init);
+  assert.equal((await send(url, init)).status, 502);
+  assert.equal((await first).status, 200);
+  for (const [target, options] of [
+    [`${url}/other`, init], [url, { ...init, method: "GET" }], [url, { ...init, redirect: "follow" }],
+    [url, { ...init, body: JSON.stringify({ ...body, model: "other" }) }],
+  ] as const) assert.equal((await send(target, options)).status, 502);
+  stop.abort();
+  assert.equal((await send(url, init)).status, 502);
+  assert.deepEqual(state.reasons, ["in_flight", "destination", "destination", "destination", "model", "prior_failure"]);
+  assert.equal(state.requests.length, 1);
+  assert.equal(network.mock.callCount(), 0);
+});
+
 it("lists the simulated Messages probe in the npm scripts", async () => {
   const manifest: unknown = JSON.parse(await readFile(new URL("../../package.json", import.meta.url), "utf8"));
   assert.ok(isPlainObject(manifest) && isPlainObject(manifest["scripts"]));
@@ -116,6 +144,7 @@ it("refuses the fifth request before it reaches the upstream", async (t) => {
 for (const [scenario, reason, result] of [
   ["shape", "body", "api_error"], ["wrong-path", "read_path", "other"], ["wrong-value", "read_result", "other"],
   ["oversize-result", "read_result", "other"], ["extra-prompt-text", "prompt", "api_error"],
+  ["oversize-user", "user_text", "api_error"], ["oversize-system", "system_text", "api_error"], ["oversize-output", "body", "api_error"],
 ] as const) {
   it(`refuses ${scenario} before any upstream send`, async (t) => {
     assert.deepEqual(await runDry(t, scenario), { code: 1, report: { ...evidence,
@@ -124,18 +153,42 @@ for (const [scenario, reason, result] of [
   });
 }
 
-for (const gate of ["CI", "no stdin TTY", "no stdout TTY", "wrong phrase", "valid phrase"] as const) {
-  it(`refuses live mode before any work with ${gate}`, async (t) => {
-    const out = t.mock.fn<(line: string) => void>();
-    const run = t.mock.fn(async () => false);
-    const ask = t.mock.fn(async () => gate === "wrong phrase" ? "wrong phrase" :
-      "start the explicit Messages live check: 4 Anthropic requests, no retries or refresh");
-    const io = { env: gate === "CI" ? { CI: "" } : {}, stdinIsTTY: gate !== "no stdin TTY",
-      stdoutIsTTY: gate !== "no stdout TTY", run, ask, out };
+it("refuses a continuation without the later system entry", async (t) => {
+  assert.deepEqual(await runDry(t, "missing-later-system"), { code: 1, report: { ...evidence,
+    requestCount: 1, requests: [request("us")], relayStatuses: [200, 502], attempts: 2, reasons: ["order"], refused: 1,
+  } });
+});
 
-    assert.equal(await main(["--live"], io), 2);
-    assert.equal(run.mock.callCount(), 0);
-    assert.deepEqual(out.mock.calls.map(call => call.arguments), [["The explicit Messages probe supports dry runs only."]]);
-    assert.equal(ask.mock.callCount(), 0);
-  });
-}
+it("refuses a second attempt after the first upstream error", async (t) => {
+  assert.deepEqual(await runDry(t, "repeat-after-refusal"), { code: 1, report: { ...evidence,
+    requestCount: 1, requests: [request("us", 400, "invalid_request_error")], relayStatuses: [502, 502],
+    attempts: 2, reasons: ["prior_failure"], refused: 1,
+  } });
+});
+
+it("refuses a request without local relay auth before route dispatch", async (t) => {
+  assert.deepEqual(await runDry(t, "relay-auth"), { code: 1, report: { ...evidence,
+    relayStatuses: [403], attempts: 0, reasons: ["relay_auth"], refused: 1, routeErrorCode: null, child: child("auth"),
+  } });
+});
+
+it("admits only one dry run at a time and releases its guard on error", async (t) => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), "probe-guard-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const args = { mode: "dry-run", evidenceRoot: join(root, "missing") } as const;
+  const lines: string[] = [];
+  const run = () => runCheck(args, line => lines.push(line));
+  assert.deepEqual(await Promise.all([run(), run()]), [false, false]);
+  assert.equal(await run(), false);
+  assert.deepEqual(lines, ["The check already has an active run.", "Use a private evidence directory.", "Use a private evidence directory."]);
+});
+
+it("refuses every live flag with one fixed line before any work", async (t) => {
+  const run = t.mock.fn(async () => assert.fail("The command must not start the probe."));
+  for (const args of [["--live"], ["--live", "--evidence-root", "/unused"], ["--dry-run", "--live"]]) {
+    const lines: string[] = [];
+    assert.equal(await main(args, { run, out: line => lines.push(line) }), 2);
+    assert.deepEqual(lines, ["The explicit Messages probe supports dry runs only."]);
+  }
+  assert.equal(run.mock.callCount(), 0);
+});

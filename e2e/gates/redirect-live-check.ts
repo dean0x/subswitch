@@ -12,7 +12,7 @@ import type { ProviderHandler } from "../../src/provider-handler.js";
 import { respondJson } from "../../src/provider-transport.js";
 import { buildDeps, createProxyServer, listenServer, type ServerDeps } from "../../src/server.js";
 import { answerAccepted, answerFit, anthropicStub, askLine, childDiagnostics, close, confirmLive, freePort,
-  objectFromJson, parseArguments, prepareClientFolder, privateFolder, RESULT_TEXT_LIMIT, type AnswerFit, type ChildDiagnostics,
+  objectFromJson, ownText, parseArguments, prepareClientFolder, privateFolder, REMINDER_OPEN, RESULT_TEXT_LIMIT, type AnswerFit, type ChildDiagnostics,
   type GateIO, type LiveArguments } from "./live-check-shared.js";
 import { nativeProcess } from "./native-process.js";
 import { fakeCodex } from "./redirect-live-fake-upstream.js";
@@ -73,8 +73,6 @@ export async function main(args: readonly string[], io: MainIO): Promise<number>
 }
 
 type Block = Record<string, unknown>;
-const REMINDER_OPEN = "<system-reminder>";
-const REMINDER_CLOSE = "</system-reminder>";
 const AGENT_NOTE = /^agentId: /m;
 const ASSISTANT_BLOCKS: ReadonlySet<unknown> = new Set(["text", "thinking", "redacted_thinking", "tool_use"]);
 /** The probe forwards no request text over these sizes. */
@@ -87,25 +85,6 @@ const blocksOf = (content: unknown): readonly Block[] | undefined => {
 };
 const textOf = (block: Block): string | undefined =>
   block["type"] === "text" && typeof block["text"] === "string" ? block["text"] : undefined;
-
-/**
- * Claude Code adds its own reminder blocks to user turns. Only the text outside them comes from the probe.
- * One linear pass. An open tag with no close tag makes the text unknown.
- */
-export const ownText = (text: string): string | undefined => {
-  let own = "";
-  let at = 0;
-  // Each pass moves `at` past one close tag, so the text length bounds the passes.
-  for (let pass = 0; pass <= text.length; pass += 1) {
-    const open = text.indexOf(REMINDER_OPEN, at);
-    if (open === -1) return (own + text.slice(at)).trim();
-    const close = text.indexOf(REMINDER_CLOSE, open + REMINDER_OPEN.length);
-    if (close === -1) return undefined;
-    own += text.slice(at, open);
-    at = close + REMINDER_CLOSE.length;
-  }
-  return undefined;
-};
 
 /** The size of all user text in a request: text blocks and the text of tool results. */
 const userTextSize = (messages: readonly Block[]): number => {

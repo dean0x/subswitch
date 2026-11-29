@@ -17,9 +17,8 @@ import { createProxyServer, listenServer, type ServerDeps } from "../../src/serv
 import { buildTestDeps } from "../../test/helpers/server-deps.js";
 import { fakeMessages, type DryScenario } from "./explicit-messages-live-fake-upstream.js";
 import { answerAccepted, answerFit, anthropicStub, childDiagnostics, close, freePort,
-  objectFromJson, parseArguments, privateFolder, type AnswerFit, type ChildDiagnostics, type LiveArguments } from "./live-check-shared.js";
+  objectFromJson, ownText, parseArguments, privateFolder, type AnswerFit, type ChildDiagnostics, type LiveArguments } from "./live-check-shared.js";
 import { nativeProcess } from "./native-process.js";
-import { ownText } from "./redirect-live-check.js";
 
 const REPO = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 const SOURCE = "claude-opus-5-5";
@@ -61,7 +60,7 @@ const ROUTE_CODES: ReadonlySet<unknown> = new Set(["route_invalid_request", "rou
   "target_capability_unavailable", "unsupported_routed_content", "foreign_opaque_state", "request_cancelled", "request_timeout"]);
 const roleCode = (role: unknown): string => role === "user" ? "u" : role === "assistant" ? "a" : role === "system" ? "s" : "x";
 type Refusal = "destination" | "request_cap" | "prior_failure" | "in_flight" | "body" | "model" | "system_text" | "user_text" |
-  "prompt" | "read_path" | "read_result" | "relay_auth" | "other_network";
+  "prompt" | "read_path" | "read_result" | "order" | "relay_auth" | "other_network";
 interface Dispatch { readonly roles: string; readonly thinking: boolean; status: number | null; errorType: string | null }
 interface CheckState {
   readonly requests: Dispatch[];
@@ -76,7 +75,8 @@ interface CheckState {
   answerFit: AnswerFit;
   continued: boolean;
 }
-const refusal = (state: CheckState, reason: Refusal): void => {
+type TransportState = Pick<CheckState, "requests" | "reasons" | "attempts" | "refused" | "continued">;
+const refusal = (state: Pick<CheckState, "reasons" | "refused">, reason: Refusal): void => {
   state.refused += 1;
   if (state.reasons.length < MAX_STATUSES) state.reasons.push(reason);
 };
@@ -107,6 +107,14 @@ function checkBody(raw: unknown, file: ProbeFile): Result<{ roles: string; think
   const leading = textOnly(body["system"] ?? "");
   if (leading === undefined || Buffer.byteLength(leading) > SYSTEM_TEXT_LIMIT) return err("system_text");
 
+  const history = checkHistory(messages, file);
+  if (!history.ok) return history;
+  if (roles !== (history.value ? "usau" : "us")) return err("order");
+  const thinking = object(body["thinking"])?.["type"];
+  return ok({ roles, thinking: thinking === "enabled" || thinking === "adaptive", continued: history.value });
+}
+
+function checkHistory(messages: readonly Item[], file: ProbeFile): Result<boolean, Refusal> {
   const prompts: string[] = [];
   let call: string | undefined;
   let continued = false;
@@ -150,8 +158,7 @@ function checkBody(raw: unknown, file: ProbeFile): Result<{ roles: string; think
   if (userBytes > USER_TEXT_LIMIT) return err("user_text");
   if (prompts.length !== 1 || prompts[0] !== PROMPT) return err("prompt");
   if (call !== undefined && !continued) return err("read_result");
-  const thinking = object(body["thinking"])?.["type"];
-  return ok({ roles, thinking: thinking === "enabled" || thinking === "adaptive", continued });
+  return ok(continued);
 }
 
 // Accept the exact file, with or without the fixed line prefix of Read.
@@ -161,7 +168,8 @@ const isProbeResult = (text: string, file: ProbeFile): boolean => {
     line === `     1→${file.content}` || line === `1→${file.content}`;
 };
 
-function transport(send: typeof fetch, state: CheckState, file: ProbeFile, signal: AbortSignal): typeof fetch {
+export function dryTransport(state: TransportState, file: ProbeFile, access: string, scenario: DryScenario, signal: AbortSignal): typeof fetch {
+  const send = fakeMessages({ access, model: TARGET, path: file.path, answer: file.name, scenario });
   let stopped = false;
   let busy = false;
   return async (input, init) => {
@@ -200,13 +208,12 @@ function transport(send: typeof fetch, state: CheckState, file: ProbeFile, signa
   };
 }
 
-function installDryAuth(auth: ProfileAuth, access: string, expired: boolean, logger: Logger): void {
+function installDryAuth(auth: ProfileAuth, access: string, expired: boolean, logger: Logger, refuseNetwork: typeof fetch): void {
   const fabricated = JSON.stringify({ claudeAiOauth: { accessToken: access, refreshToken: randomUUID(),
     expiresAt: expired ? 0 : Date.now() + 3600_000 } });
   const manager = new ClaudeAuthManager({ store: { read: async () => fabricated,
     write: async () => { throw new Error("dry_store_write_refused"); } },
-  // Resolve fetch at call time, as the product ProfileAuth does.
-  fetchImpl: (input, init) => globalThis.fetch(input, init), oauthTokenUrl: "https://platform.claude.com/v1/oauth/token", logger });
+  fetchImpl: refuseNetwork, oauthTokenUrl: `http://${HOST}:1/oauth/token`, logger });
   const bearer = `Bearer ${access}`;
   const get: ProfileAuth["get"] = async (profile, signal, refresh) => {
     if (profile !== PROFILE) throw new RoutingError("unknown_profile");
@@ -262,27 +269,24 @@ function probeServer(deps: ServerDeps, localAuth: string, state: CheckState): Se
 async function client(file: ProbeFile, home: string, port: number, localAuth: string,
   scenario: DryScenario, signal: AbortSignal, state: CheckState): Promise<boolean> {
   const folder = dirname(file.path);
-  const env = { PATH: process.env["PATH"] ?? "/usr/bin:/bin", HOME: home, CLAUDE_CONFIG_DIR: join(home, "config"),
-    XDG_CONFIG_HOME: join(home, "config"), XDG_CACHE_HOME: join(home, "cache"), TMPDIR: join(home, "tmp"),
-    ANTHROPIC_BASE_URL: `http://${HOST}:${port}`, ANTHROPIC_AUTH_TOKEN: localAuth,
-    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(OUTPUT_LIMIT), CLAUDE_CODE_MAX_RETRIES: "0" };
+  const env = { HOME: home, TMPDIR: join(home, "tmp"), PROBE_RELAY_TOKEN: localAuth };
   const options = { cwd: folder, env, timeoutMs: TIMEOUT_MS, signal };
   const started = Date.now();
   const child = await nativeProcess(process.execPath, ["--import", import.meta.resolve("tsx"),
-    join(REPO, "e2e/gates/explicit-messages-live-fake-client.mjs"), SOURCE, PROMPT, scenario], options);
+    join(REPO, "e2e/gates/explicit-messages-live-fake-client.mjs"), SOURCE, PROMPT, scenario, String(port), String(OUTPUT_LIMIT)], options);
   const result = objectFromJson(child.stdout);
   state.child = childDiagnostics(child, result, Date.now() - started);
   if (typeof result?.["result"] === "string") state.answerFit = answerFit(result["result"], file.name);
   return child.code === 0 && child.failure === undefined && result?.["is_error"] === false && answerAccepted(state.answerFit);
 }
 
-const loadProbeConfig = (port: number, scratch: string, authFile: string) => loadConfig({
+const loadProbeConfig = (port: number, scratch: string) => loadConfig({
   env: {}, globalConfigPath: false, configPath: join(scratch, "relay.json"),
   readFile: () => JSON.stringify({ port, configVersion: 2, codexIngress: { enabled: false },
     anthropic: { baseUrl: `http://${HOST}:1` }, limits: { maxBufferedBodyBytes: MAX_BODY },
     providers: { codex: { authFile: join(scratch, "absent-codex.json") } },
     accessProfiles: { [PROFILE]: { provider: "claude", product: "claude-code", billing: "subscription", account: "probe",
-      credential: { kind: "native-oauth", authFile } } },
+      credential: { kind: "native-oauth", authFile: join(scratch, "absent-claude.json") } } },
     routes: { [SOURCE]: { clients: ["claude-code"], primary: { profile: PROFILE, model: TARGET, effort: "low" }, fallbacks: [] } },
   }),
 });
@@ -303,10 +307,8 @@ async function exercise(options: RunOptions, scratch: string, out: Output, signa
   await writeFile(file.path, `${file.content}\n`, { mode: 0o600, flag: "wx" });
   const access = randomUUID();
   const localAuth = randomUUID();
-  const config = loadProbeConfig(port, scratch, join(scratch, "absent-claude.json"));
+  const config = loadProbeConfig(port, scratch);
   if (!config.ok) { out("The check could not configure the relay."); return false; }
-  const savedFetch = globalThis.fetch;
-  const send = fakeMessages({ access, model: TARGET, path: file.path, answer: file.name, scenario });
   const logger: Logger = { log: (_level, event, fields) => {
     if (event === "route_request_failed" && state.routeErrorCode === null) {
       const code = fields?.errorCode;
@@ -314,16 +316,18 @@ async function exercise(options: RunOptions, scratch: string, out: Output, signa
     }
   } };
   let proxy: Server | undefined;
-  globalThis.fetch = async () => {
+  const savedFetch = globalThis.fetch;
+  const refuseNetwork: typeof fetch = async () => {
     state.otherNetwork += 1;
     refusal(state, "other_network");
     throw new Error("probe_network_refused");
   };
   try {
-    const deps = buildTestDeps(config.value.config, logger, { fetchImpl: transport(send, state, file, signal),
+    globalThis.fetch = refuseNetwork;
+    const deps = buildTestDeps(config.value.config, logger, { fetchImpl: dryTransport(state, file, access, scenario, signal),
       refusedStoreCalls: options.refusedStoreCalls ?? [] });
     if (!deps.ok || !deps.value.sharedRouting) return false;
-    installDryAuth(deps.value.sharedRouting.attempts.auth, access, scenario === "refresh", logger);
+    installDryAuth(deps.value.sharedRouting.attempts.auth, access, scenario === "refresh", logger, refuseNetwork);
     proxy = probeServer(deps.value, localAuth, state);
     if (!(await listenServer(proxy, port, HOST)).ok || signal.aborted) return false;
     out(`Client folder: ${folder}`);
@@ -334,9 +338,19 @@ async function exercise(options: RunOptions, scratch: string, out: Output, signa
   }
 }
 
+let active = false;
+
 export async function runCheck(args: LiveArguments, out: Output, options: RunOptions = {}): Promise<boolean> {
   if (args.mode !== "dry-run") { out(DRY_ONLY); return false; }
-  if (!await privateFolder(args.evidenceRoot)) { out("Use a private evidence directory."); return false; }
+  // Only one run can own the process fetch guard.
+  if (active) { out("The check already has an active run."); return false; }
+  active = true;
+  try { return await runDry(args.evidenceRoot, out, options); }
+  finally { active = false; }
+}
+
+async function runDry(evidenceRoot: string, out: Output, options: RunOptions): Promise<boolean> {
+  if (!await privateFolder(evidenceRoot)) { out("Use a private evidence directory."); return false; }
   const state: CheckState = { requests: [], relayStatuses: [], reasons: [], attempts: 0, refused: 0, otherNetwork: 0, stubReplies: 0,
     routeErrorCode: null, child: null, answerFit: "absent", continued: false };
   const stop = new AbortController();
@@ -358,8 +372,8 @@ export async function runCheck(args: LiveArguments, out: Output, options: RunOpt
     /u.*s/.test(facts.requests[0]?.roles ?? "") && facts.requests.every(request => request.status === 200) &&
     facts.relayStatuses.length >= 2 && facts.relayStatuses.every(status => status === 200);
   const filename = `explicit-messages-live-${new Date().toISOString().replaceAll(/[:.]/g, "-")}-${randomUUID()}.json`;
-  const path = join(args.evidenceRoot, filename);
-  const evidence = { schemaVersion: 1, mode: args.mode, simulated: true, outputLimit: OUTPUT_LIMIT,
+  const path = join(evidenceRoot, filename);
+  const evidence = { schemaVersion: 1, mode: "dry-run", simulated: true, outputLimit: OUTPUT_LIMIT,
     success, requestCount: facts.requests.length, ...facts };
   const written = await writeFile(path, `${JSON.stringify(evidence, null, 2)}\n`, { mode: 0o600, flag: "wx" }).then(() => true, () => false);
   out(written ? `Evidence: ${path}` : "The check could not save evidence.");

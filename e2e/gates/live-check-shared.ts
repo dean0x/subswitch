@@ -113,6 +113,24 @@ export const objectFromJson = (value: unknown, maxChars = 1024 * 1024): Record<s
   } catch { return undefined; }
 };
 
+export const REMINDER_OPEN = "<system-reminder>";
+const REMINDER_CLOSE = "</system-reminder>";
+
+/** Return only user text outside complete Claude Code reminder blocks. */
+export const ownText = (text: string): string | undefined => {
+  let own = "";
+  let at = 0;
+  for (let pass = 0; pass <= text.length; pass += 1) {
+    const open = text.indexOf(REMINDER_OPEN, at);
+    if (open === -1) return (own + text.slice(at)).trim();
+    const close = text.indexOf(REMINDER_CLOSE, open + REMINDER_OPEN.length);
+    if (close === -1) return undefined;
+    own += text.slice(at, open);
+    at = close + REMINDER_CLOSE.length;
+  }
+  return undefined;
+};
+
 export const RESULT_TEXT_LIMIT = 4000;
 /**
  * A model reply can add its own words around the value. The value is random,

@@ -13,7 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- Explicit Messages routes from Claude Code keep later system entries in place, with their role and content unchanged.
+- Explicit Messages routes from Claude Code keep later text-only system entries in place, with their role and content unchanged.
 
 ## [0.9.1] - 2026-11-29
 

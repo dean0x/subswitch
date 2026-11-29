@@ -785,8 +785,9 @@ fallback routes.
 
 For Claude Code ingress on an explicit Messages route, SubSwitch appends each leading
 system entry to the top-level `system` field. A leading entry comes before the first
-user or assistant message. A later `role: "system"` entry keeps its position, role and
-content in `messages[]`. This form is not live-verified.
+user or assistant message. A later text-only `role: "system"` entry keeps its position,
+role and content in `messages[]`. This form is not live-verified.
+SubSwitch refuses a system entry with a non-text block before it sends the request.
 The explicit Messages probe supports only [simulated dry runs](e2e/README.md#explicit-messages-route-probe).
 
 A custom endpoint can ignore the entry without an error. If it returns 400

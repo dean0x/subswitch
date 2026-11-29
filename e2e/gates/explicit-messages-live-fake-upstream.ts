@@ -2,7 +2,8 @@ import { isPlainObject } from "../../src/plain-object.js";
 import { objectFromJson } from "./live-check-shared.js";
 
 export type DryScenario = "turn" | "refusal" | "unauthorized" | "refresh" | "cap" | "shape" |
-  "wrong-path" | "wrong-value" | "oversize-result" | "extra-prompt-text";
+  "wrong-path" | "wrong-value" | "oversize-result" | "extra-prompt-text" | "missing-later-system" |
+  "oversize-user" | "oversize-system" | "oversize-output" | "relay-auth" | "repeat-after-refusal";
 
 interface FakeUpstream {
   readonly access: string;
@@ -18,8 +19,8 @@ export const fakeMessages = (fake: FakeUpstream): typeof fetch => async (_input,
   if (headers.get("authorization") !== `Bearer ${fake.access}` || headers.get("anthropic-version") !== "2023-06-01" ||
     body?.["model"] !== fake.model || !Array.isArray(body["messages"])) return new Response(null, { status: 500 });
 
-  if (fake.scenario === "refusal" || fake.scenario === "unauthorized") {
-    const refusal = fake.scenario === "refusal";
+  if (fake.scenario === "refusal" || fake.scenario === "repeat-after-refusal" || fake.scenario === "unauthorized") {
+    const refusal = fake.scenario !== "unauthorized";
     return Response.json({ type: "error", error: { type: refusal ? "invalid_request_error" : "authentication_error",
       message: "Fabricated upstream refusal." } }, { status: refusal ? 400 : 401 });
   }
