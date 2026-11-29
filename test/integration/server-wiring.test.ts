@@ -93,6 +93,43 @@ it("keeps Gemini bootstrap response bytes raw and does not follow a redirect", a
   assert.equal(network.mock.callCount(), 0);
 });
 
+it("refuses invalid Gemini fetch inputs before either transport", async (t) => {
+  const network = t.mock.method(globalThis, "fetch", async () => new Response(null));
+  const transport = t.mock.method(https, "request", () => { throw new Error("Unexpected raw request"); });
+  const { fetch: send } = liveGeminiDeps();
+  const path = "/v1internal:streamGenerateContent?alt=sse";
+  const url = `${geminiOrigin}${path}`;
+  const init = { method: "POST", body: "{}" };
+  for (const [label, input, options] of [
+    ["URL with a username", `https://fixture@${GEMINI_DEFAULT_HOST}${path}`, init],
+    ["URL with a password", `https://:fixture@${GEMINI_DEFAULT_HOST}${path}`, init],
+    ["non-string URL", new URL(url), init],
+    ["non-string body", url, { ...init, body: new URLSearchParams() }],
+    ["non-POST method", url, { ...init, method: "PUT" }],
+  ] as const) {
+    await t.test(label, async () => {
+      network.mock.resetCalls();
+      transport.mock.resetCalls();
+      assert.equal((await send(input, options)).status, 502);
+      assert.equal(network.mock.callCount(), 0);
+      assert.equal(transport.mock.callCount(), 0);
+    });
+  }
+});
+
+it("forces redirect error on the Gemini generate transport", async (t) => {
+  const network = t.mock.method(globalThis, "fetch", async (..._args: Parameters<typeof fetch>) => new Response(null));
+  const transport = t.mock.method(https, "request", () => { throw new Error("Unexpected raw request"); });
+  const { fetch: send } = liveGeminiDeps();
+  const url = `${geminiOrigin}/v1internal:streamGenerateContent?alt=sse`;
+  assert.equal((await send(url, { method: "POST", body: "{}", redirect: "follow" })).status, 200);
+  assert.equal(network.mock.callCount(), 1);
+  const [input, init] = network.mock.calls[0]?.arguments ?? [];
+  assert.equal(String(input), url);
+  assert.equal(init?.redirect, "error");
+  assert.equal(transport.mock.callCount(), 0);
+});
+
 it("refuses Gemini loopback at startup even with injected deps", async () => {
   await assert.rejects(startSubswitch({ providers: { gemini: { baseUrl: "https://127.0.0.1" } } }), {
     message: "buildDeps rejected config: providers.gemini.baseUrl must use the default host on port 443.",
