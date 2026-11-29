@@ -22,6 +22,7 @@ import { globSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join, dirname } from "node:path";
 import { homedir } from "node:os";
+import { PROVIDER_IDS } from "../../src/models.js";
 
 const SRC_DIR = join(dirname(fileURLToPath(import.meta.url)), "../../src");
 
@@ -381,6 +382,27 @@ describe("source-text guards: relay lifecycle", () => {
     assert.ok(files.includes("relay-detach.ts"));
     for (const file of files) {
       assert.doesNotMatch(readSrc(file), RELAY_DETACH_SIGNAL, `src/${file} must not send signals`);
+    }
+  });
+});
+
+describe("source-text guards: model redirects", () => {
+  it("G10: each provider leg declares a PROVIDER-ISOLATION test", () => {
+    for (const id of PROVIDER_IDS) {
+      const file = `integration/${id}-leg.test.ts`;
+      assert.match(readFileSync(join(TEST_DIR, file), "utf8"),
+        /^\s*(?:it|test)\(\s*["'`]PROVIDER-ISOLATION\b/m,
+        `test/${file} must declare a PROVIDER-ISOLATION test`);
+    }
+  });
+
+  it("G11: model-redirect.ts names no provider id literal", () => {
+    const source = readSrc("model-redirect.ts");
+    for (const id of PROVIDER_IDS) {
+      for (const quote of ['"', "'", "`"]) {
+        assert.ok(!source.includes(`${quote}${id}${quote}`) && !source.includes(`${quote}${id}:`),
+          `src/model-redirect.ts must not name ${id} as a literal`);
+      }
     }
   });
 });

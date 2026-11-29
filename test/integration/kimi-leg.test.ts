@@ -23,6 +23,7 @@ import { messageFrames, nativeEvents } from "../fixtures/native-messages.js";
 import { nativeCredential } from "../fixtures/native-profile.js";
 import { lateToolNames } from "../fixtures/together/streams.js";
 import { recordFsPaths } from "../helpers/fs-path-recorder.js";
+import { buildTestDeps, refusingProviderDeps } from "../helpers/server-deps.js";
 import {
   makeAccessToken, makeAuthFileContent, sseHandler, startFakeUpstream, startSubswitch, type FakeUpstream, type RecordedRequest,
   type UpstreamHandler,
@@ -154,6 +155,7 @@ interface Reply { readonly status: number; readonly headers: string; readonly te
 interface RigOptions {
   /** False: no providers.kimi block. */
   readonly block?: boolean;
+  readonly modelRedirects?: Readonly<Record<string, { target: string }>>;
   /** The Kimi Messages fake, or "closed" for a host that refuses the connection. */
   readonly kimi?: UpstreamHandler | "closed";
   readonly anthropic?: UpstreamHandler;
@@ -199,6 +201,7 @@ const startRig = async (t: TestContext, options: RigOptions = {}) => {
   const logs: string[] = [];
   const subswitch = await withHome(root, () => startSubswitch({
     anthropic: { baseUrl: anthropic.url },
+    modelRedirects: options.modelRedirects,
     providers: {
       codex: { baseUrl: codex.url, authFile: codexAuthFile },
       together: { baseUrl: `${together.url}/v1` },
@@ -266,6 +269,33 @@ describe("Kimi leg: the block turns the route on", () => {
     assert.deepEqual(rig.refused, []);
   });
 
+  it("rejects a redirect to Kimi without the block before it opens the store", async (t) => {
+    const authDir = await mkdtemp(join(tmpdir(), "subswitch-kimi-redirect-"));
+    t.after(() => rm(authDir, { recursive: true, force: true }));
+    const source = "claude-opus-5-5";
+    const loaded = loadConfig({
+      configPath: "fixture.json", globalConfigPath: false, env: {},
+      readFile: () => JSON.stringify({
+        modelRedirects: { [source]: { target: "kimi:k3" } },
+        providers: { codex: { authFile: join(authDir, "codex.json") } },
+        codexIngress: { claude: { authFile: join(authDir, "claude.json") } },
+      }),
+    });
+    assert.ok(loaded.ok);
+    const refusedStoreCalls: string[] = [];
+    const { kimi } = refusingProviderDeps(refusedStoreCalls);
+    const openStore = t.mock.fn(kimi.openStore);
+
+    const built = buildTestDeps(loaded.value.config, undefined, {
+      refusedStoreCalls, providerDeps: { kimi: { ...kimi, openStore } },
+    });
+
+    assert.equal(built.ok, false);
+    assert.equal(built.error, `Invalid modelRedirects: modelRedirects.${source}: target provider is inactive`);
+    assert.equal(openStore.mock.callCount(), 0);
+    assert.deepEqual(refusedStoreCalls, []);
+  });
+
   it("with the block, each Kimi name reaches Kimi and the leg reads the sign-in file (positive control)", async (t) => {
     const rig = await startRig(t);
     const seen: string[] = [];
@@ -283,6 +313,35 @@ describe("Kimi leg: the block turns the route on", () => {
 });
 
 describe("Kimi leg: credential leak rows", () => {
+  it("PROVIDER-ISOLATION Kimi: a redirect does not forward client thinking or headers", async (t) => {
+    const source = "claude-opus-5-5";
+    const rig = await startRig(t, { modelRedirects: { [source]: { target: "kimi:k3" } } });
+    const reply = await rig.post(chatRequest(source, [
+      ...HELLO,
+      { role: "assistant", content: [
+        { type: "thinking", thinking: "isolation-private-thought", signature: "isolation-private-signature" },
+        { type: "redacted_thinking", data: "isolation-private-redacted" },
+        { type: "text", text: "isolation-visible-answer" },
+      ] },
+      { role: "user", content: "Continue." },
+    ]), CLIENT_HEADERS);
+
+    assert.equal(reply.status, 200);
+    assert.deepEqual(counts([rig.kimi, rig.anthropic, rig.codex, rig.together]), [1, 0, 0, 0]);
+    const [call] = rig.kimi.requests;
+    assert.ok(call);
+    assert.equal(call.url, "/coding/v1/messages?beta=true");
+    assert.equal(call.headers.authorization, `Bearer ${ACCESS}`);
+    assert.equal(call.headers["x-api-key"], undefined);
+    assert.equal(call.headers["anthropic-beta"], undefined);
+    const wire = call.body.toString();
+    const parsed: unknown = JSON.parse(wire);
+    assert.ok(typeof parsed === "object" && parsed !== null && "model" in parsed);
+    assert.equal(parsed.model, "k3");
+    assert.match(wire, /isolation-visible-answer/);
+    assert.doesNotMatch(wire, /"(?:thinking|redacted_thinking)"|isolation-private-/);
+  });
+
   const leakRequest = chatRequest("k3", HELLO, { metadata: { user_id: CLIENT_ACCOUNT } });
   /** One Kimi request with every client sign-in value. The Kimi fake must have the Kimi bearer. */
   const kimiRequest = async (rig: Rig): Promise<RecordedRequest> => {
