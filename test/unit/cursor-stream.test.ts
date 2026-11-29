@@ -247,6 +247,20 @@ test("asks the owner to stop at the deadline even if no more lines arrive", asyn
   await finish(stream);
 });
 
+for (const trigger of ["timer", "next line"] as const) {
+  test(`refuses a pending built-in when the ${trigger} ends the MCP window`, async () => {
+    const stream = setup();
+    const frames = connect(stream);
+    const { kind, denial } = builtins[0];
+    feed(stream, init, mcpStart("alpha"), tool(kind, "fixture-builtin"));
+    stream.advance(150, trigger === "timer");
+    if (trigger === "next line") feed(stream, tool(kind, "fixture-builtin", {}, denial));
+    await finish(stream);
+    expectStop(stream, "builtin_result_not_denied", "cursor_builtin_result_not_denied");
+    assert.doesNotMatch(frames.join(""), /message_stop/);
+  });
+}
+
 test("clears its tool alarm when the pipeline is destroyed", async () => {
   const stream = setup();
   connect(stream);
@@ -259,6 +273,19 @@ test("clears its tool alarm when the pipeline is destroyed", async () => {
   stream.advance(150);
   assert.deepEqual(stream.stops, []);
   assert.ok(!stream.hasAlarm());
+});
+
+test("refuses a pending built-in when text deltas exceed the output bound", async () => {
+  const stream = setup(2);
+  const frames = await run(stream, wire(init, tool("readToolCall", "fixture-builtin"), assistant("abcd"), assistant("abcde")));
+  expectStop(stream, "builtin_result_not_denied", "cursor_builtin_result_not_denied");
+  assert.match(frames.join(""), /Cursor CLI returned an unexpected built-in tool result\./);
+  assert.doesNotMatch(frames.join(""), /max_tokens|message_stop/);
+});
+
+test("returns max_tokens when text deltas exceed the bound without a pending built-in", async () => {
+  const frames = await run(setup(2), wire(init, assistant("abcd"), assistant("abcde"), result));
+  assert.equal(messageOf(frames).stop_reason, "max_tokens");
 });
 
 for (const [label, event] of [["hidden thinking", thinking("abcd")], ["MCP arguments", mcpStart("alpha", { value: true })]] as const) {

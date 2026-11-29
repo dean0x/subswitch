@@ -245,10 +245,16 @@ export const createCursorStream = (options: CursorStreamOptions) => {
     options.stop({ type: "error", code, event });
     translator.push(toAnthropicErrorSse(type, text));
   };
+  const requireBuiltinDenials = (): boolean => {
+    if (pendingBuiltins.size === 0) return true;
+    fail("builtin_result_not_denied");
+    return false;
+  };
   const estimate = (): Usage => ({ output_tokens: Math.ceil(outputChars / CHARS_PER_TOKEN) });
   const account = (chars: number): boolean => {
     outputChars += chars;
     if (outputChars < options.maxOutputTokens * CHARS_PER_TOKEN) return true;
+    if (!requireBuiltinDenials()) return false;
     clearAlarm();
     options.stop({ type: "max_tokens" });
     complete("max_tokens", estimate());
@@ -257,8 +263,10 @@ export const createCursorStream = (options: CursorStreamOptions) => {
   const endWindow = (): void => {
     if (deadlineReached) return;
     deadlineReached = true;
-    clearAlarm();
-    options.stop({ type: "tool_use" });
+    if (requireBuiltinDenials()) {
+      clearAlarm();
+      options.stop({ type: "tool_use" });
+    }
     doneAtDeadline?.();
     doneAtDeadline = undefined;
   };
@@ -321,7 +329,10 @@ export const createCursorStream = (options: CursorStreamOptions) => {
   const accept = (line: Line): void => {
     if (outcome !== undefined) return;
     if (!line.ok) { fail(line.error); return; }
-    if (!deadlineReached && deadline !== undefined && now() >= deadline) endWindow();
+    if (!deadlineReached && deadline !== undefined && now() >= deadline) {
+      endWindow();
+      if (outcome !== undefined) return;
+    }
     const event = envelope.safeParse(line.value);
     if (!event.success) { fail("run_failed"); return; }
     const { type } = event.data;
@@ -344,7 +355,7 @@ export const createCursorStream = (options: CursorStreamOptions) => {
     if (deadlineReached) return;
     if (usage !== undefined) { fail("run_failed"); return; }
     if (type === "result") {
-      if (pendingBuiltins.size !== 0) { fail("builtin_result_not_denied"); return; }
+      if (!requireBuiltinDenials()) return;
       const parsed = result.safeParse(line.value);
       if (!parsed.success) { fail("run_failed"); return; }
       usage = usageOf(parsed.data.usage);
@@ -375,10 +386,12 @@ export const createCursorStream = (options: CursorStreamOptions) => {
     objectMode: true,
     transform(line: Line, _encoding, done) { accept(line); done(); },
     flush(done) {
-      if (outcome !== undefined) { done(); return; }
-      if (pendingBuiltins.size !== 0) fail("builtin_result_not_denied");
-      else if (deadline !== undefined) {
-        const finish = (): void => { complete("tool_use", usage ?? estimate()); done(); };
+      if (outcome !== undefined || !requireBuiltinDenials()) { done(); return; }
+      if (deadline !== undefined) {
+        const finish = (): void => {
+          if (outcome === undefined) complete("tool_use", usage ?? estimate());
+          done();
+        };
         if (!deadlineReached && now() >= deadline) endWindow();
         if (!deadlineReached) { doneAtDeadline = finish; return; }
         finish();
