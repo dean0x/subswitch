@@ -214,8 +214,8 @@ reasoning stays in bounded process memory and is never sent to the client.
 The Kimi route is off by default. SubSwitch reads no Kimi file and sends nothing to Kimi
 unless the user configuration has a `providers.kimi` block. Claude Code is the only
 supported client for this route. This section describes the configured behavior; the
-tests use simulated Kimi servers. One capped live check against Kimi ran on 2026-11-29;
-the README "Known limits" section gives its result.
+tests use simulated Kimi servers. One capped live check against Kimi ran on 2026-11-29.
+The README [Known limitations](README.md#known-limitations) section gives its result.
 
 **Sign-in file.** The user signs in with `kimi login` in their own Terminal. SubSwitch
 never runs the Kimi CLI and never starts a sign-in. It reads the Kimi CLI sign-in file of
