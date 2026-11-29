@@ -55,7 +55,7 @@ function fixture(t: TestContext) {
     monotonic: () => elapsed, sleep: async (ms) => { elapsed += ms; },
     errOut: (line) => errors.push(line), out: (line) => output.push(line),
     stop: t.mock.fn(async (port) => { assert.equal(port, PORT); events.push("stop"); return 0; }),
-    vet: t.mock.fn(() => { events.push("vet"); return ok(undefined); }),
+    vet: t.mock.fn<typeof server.vetConfig>((config, logger) => { events.push("vet"); return server.vetConfig(config, logger); }),
     probe: t.mock.fn(async (port) => { assert.equal(port, PORT); return loaded ? verified("launchd") : noListener; }),
     runner: async (path, args) => {
       const [op, , file] = args;
@@ -281,6 +281,18 @@ it("uses the pinned explicit config and refuses an Anthropic host before any wri
   assert.equal(existsSync(join(f.deps.home, "Library")), false);
   assert.equal(existsSync(f.folder), false);
   assert.deepEqual(f.calls, []);
+});
+
+it("keeps the current relay in place when a redirect target is invalid", async (t) => {
+  const f = fixture(t);
+  writeFileSync(f.configPath, JSON.stringify({ port: PORT, modelRedirects: {
+    "claude-opus-5-5": { target: "codex:unknown-model" },
+  } }));
+  assert.equal(await f.install({ probe: async () => verified("none") }), 1);
+  assert.match(f.errors.join("\n"), /Invalid modelRedirects: modelRedirects\.claude-opus-5-5:/);
+  assert.deepEqual(f.events, ["vet"]);
+  assert.deepEqual(f.calls, []);
+  assert.equal(existsSync(f.plist), false);
 });
 
 it("refuses relative and control paths, writable config, symlink parents and symlink plists", async (t) => {

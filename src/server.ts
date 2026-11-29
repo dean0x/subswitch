@@ -204,7 +204,8 @@ const CREDENTIAL_URLS: CredentialKindTable<readonly CredentialUrl[]> = {
 export const vetConfig = (config: Config, logger: Logger, options: {
   readonly providerDeps?: ProviderDeps;
   readonly providerDestinations?: ReturnType<typeof enumerateDestinations>;
-} = {}): Result<void, string> => {
+  readonly providerConfigFor?: typeof providerConfigFor;
+} = {}): Result<RedirectTable, string> => {
   if (config.codexIngress.enabled && config.codexIngress.claude.enabled && !hasNativeDecoders())
     return err("Codex → Claude routing requires native zstd support. Use Node 22.15 or newer; forward routing remains available.");
 
@@ -242,8 +243,11 @@ export const vetConfig = (config: Config, logger: Logger, options: {
     return err(`${path} points at a loopback address, which only test deps can serve. ` +
       `Remove the key to use the ${config.providers.kimi.region} region host.`);
   }
-  return vetCredentialUrl({ url: config.anthropic.baseUrl, path: "anthropic.baseUrl", expectedHost: "api.anthropic.com",
+  const anthropic = vetCredentialUrl({ url: config.anthropic.baseUrl, path: "anthropic.baseUrl", expectedHost: "api.anthropic.com",
     optInKey: "anthropic.allowInsecureBaseUrl", allowOverride: config.anthropic.allowInsecureBaseUrl, logger, events: ANTHROPIC_EVENTS });
+  if (!anthropic.ok) return anthropic;
+  const redirects = buildRedirectTable(config, id => (options.providerConfigFor ?? providerConfigFor)(config, id));
+  return redirects.ok ? redirects : err(`Invalid modelRedirects: ${redirects.error.join(", ")}`);
 };
 
 /** Vet config before the server wires its production dependencies. */
@@ -252,11 +256,11 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
 ): Result<ServerDeps, string> => {
   const providerDestinations = routingOptions.providerConfigFor === undefined ? undefined
     : enumerateDestinations(config, routingOptions.providerConfigFor);
-  const vetted = vetConfig(config, logger, {
-    ...(routingOptions.providerDeps === undefined ? {} : { providerDeps: routingOptions.providerDeps }),
+  const redirects = vetConfig(config, logger, {
+    ...routingOptions,
     ...(providerDestinations === undefined ? {} : { providerDestinations }),
   });
-  if (!vetted.ok) return vetted;
+  if (!redirects.ok) return redirects;
   const destinations = providerDestinations ?? enumerateDestinations(config);
   const kimiDeps = routingOptions.providerDeps?.kimi;
 
@@ -265,8 +269,6 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
   const {
     table, rejectedAliases, danglingAliases, ambiguousFamilies, reservedNameEntries, unknownReasoningEfforts,
   } = buildRoutingTable(MODEL_REGISTRY, aliasesByProvider(config));
-  const redirects = buildRedirectTable(config, id => (routingOptions.providerConfigFor ?? providerConfigFor)(config, id));
-  if (!redirects.ok) return err(`Invalid modelRedirects: ${redirects.error.join(", ")}`);
 
   // buildRoutingTable is total and reports problems as data rather than throwing —
   // which only helps if someone reads them. Silence here would mean an alias the user

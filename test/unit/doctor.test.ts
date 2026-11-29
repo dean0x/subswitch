@@ -4,9 +4,12 @@ import { join } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { mkdtemp, mkdir, writeFile, rm, realpath } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
+import { createServer } from "node:http";
+import { listenServer } from "../../src/server.js";
 import {
   probeSubswitch,
   probeTlsReachable,
+  makeLiveHttpGet,
   runDoctor,
   makeLiveListAgentFiles,
   PROVIDER_AUTH_INSPECTORS,
@@ -46,14 +49,27 @@ describe("probeSubswitch", () => {
     }
   });
 
-  it("parses the live redirect summary at the rule and identifier limits", async () => {
+  it("parses the live redirect summary at the rule and identifier limits on a browser-excluded port", async (t) => {
     const redirects = Array.from({ length: 16 }, (_, index) => ({
       kind: "on", source: `claude-${String(index).padStart(2, "0")}-${"x".repeat(118)}`,
       provider: "together", id: "x".repeat(191), metered: true,
     }));
-    const result = await probeSubswitch(9999, { httpGet: healthResponse(redirects) });
-    assert.equal(result.kind, "running");
-    assert.deepEqual(result.redirects, redirects);
+    let body = JSON.stringify({ name: "subswitch", version: "test", modelRedirects: redirects });
+    const server = createServer((_req, res) => res.end(body));
+    const probe = { httpGet: makeLiveHttpGet() };
+    for (const port of [10080, 6667, 6000]) {
+      const listening = await listenServer(server, port, "127.0.0.1");
+      if (!listening.ok && listening.error.code === "EADDRINUSE") continue;
+      assert.ok(listening.ok);
+      t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+      const result = await probeSubswitch(port, probe);
+      assert.equal(result.kind, "running");
+      assert.deepEqual(result.redirects, redirects);
+      body = body.padEnd(8193, " ");
+      assert.deepEqual(await probeSubswitch(port, probe), { kind: "not_subswitch" });
+      return;
+    }
+    assert.fail("No free test port");
   });
 
   it("discards an invalid redirect summary but still recognizes the live relay", async () => {
@@ -502,6 +518,14 @@ describe("runDoctor — model redirects", () => {
     assert.equal(openStore.mock.callCount(), 0);
     assert.deepEqual(storeCalls, []);
     assert.equal(tlsConnect.mock.calls.some(({ arguments: [host] }) => host.includes("kimi")), false);
+  });
+
+  it("requires the destination credential for an active redirect but not a disabled one", async () => {
+    for (const enabled of [false, true]) {
+      const { code, output } = await redirectDoctor({ [source]: { target: "together:fixture/model", metered: true, enabled } });
+      assert.equal(code, enabled ? 1 : 0);
+      assert.match(output, enabled ? /together auth:\s+UNAVAILABLE/ : /together auth:\s+unconfigured/);
+    }
   });
 
   it("shows metered file and live rules despite usable auth and warns without a failure when they differ", async () => {

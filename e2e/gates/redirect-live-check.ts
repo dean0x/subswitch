@@ -9,7 +9,7 @@ import type { Logger } from "../../src/logger.js";
 import { isPlainObject } from "../../src/plain-object.js";
 import type { ProviderHandler } from "../../src/provider-handler.js";
 import { respondJson } from "../../src/provider-transport.js";
-import { buildDeps, createProxyServer, listenServer } from "../../src/server.js";
+import { buildDeps, createProxyServer, listenServer, type ServerDeps } from "../../src/server.js";
 import { askLine, confirmLive, freePort, parseArguments, prepareClientFolder, privateFolder,
   type GateIO, type LiveArguments } from "./live-check-shared.js";
 import { closeWithCompletion, nativeProcess } from "./native-process.js";
@@ -59,12 +59,12 @@ const objectFromJson = (value: unknown): Record<string, unknown> | undefined => 
 };
 
 /** Local Responses frames for the fixed Agent call, its parent reply and the dry upstream. */
-const reply = (content: { readonly text: string } | { readonly agentPrompt: string }): Response => {
+const reply = (content: { readonly text: string } | { readonly agentPrompt: string; readonly callId: string }): Response => {
   const id = randomUUID();
   const frames: Record<string, unknown>[] = [{ type: "response.created", response: { id, model: TARGET } }];
   if ("agentPrompt" in content) {
     const args = JSON.stringify({ subagent_type: "redirect_probe", description: "Run redirect probe", prompt: content.agentPrompt });
-    const item = { type: "function_call", id, call_id: `call_${id}`, name: "Agent" };
+    const item = { type: "function_call", id, call_id: content.callId, name: "Agent" };
     frames.push(
       { type: "response.output_item.added", output_index: 0, item: { ...item, arguments: "" } },
       { type: "response.function_call_arguments.delta", item_id: id, output_index: 0, delta: args },
@@ -87,15 +87,26 @@ const userText = (item: unknown, text: string): boolean => isPlainObject(item) &
   Array.isArray(item["content"]) && item["content"].some((part: unknown) => isPlainObject(part) &&
     part["type"] === "input_text" && part["text"] === text);
 
-const childResult = (item: unknown, answer: string): boolean => isPlainObject(item) &&
-  item["type"] === "function_call_output" && typeof item["output"] === "string" && item["output"].includes(answer);
+/** The first text block holds the child reply. Later blocks can hold client usage data. */
+export const childReturnedAnswer = (messages: unknown, callId: string, answer: string): boolean => {
+  const last: unknown = Array.isArray(messages) ? messages.at(-1) : undefined;
+  if (!isPlainObject(last) || last["role"] !== "user" || !Array.isArray(last["content"])) return false;
+  return last["content"].some((block: unknown) => {
+    if (!isPlainObject(block) || block["type"] !== "tool_result" || block["tool_use_id"] !== callId ||
+      (block["is_error"] !== undefined && block["is_error"] !== false)) return false;
+    const content = block["content"];
+    const first: unknown = Array.isArray(content) ? content[0] : undefined;
+    return content === answer || (isPlainObject(first) && first["type"] === "text" && first["text"] === answer);
+  });
+};
 
 /** Only fixed prompts leave the relay. Do not send client context, tool definitions or tool results. */
 class Probe {
   readonly mainAnswer = `main-${randomUUID()}`;
   readonly childAnswer = `child-${randomUUID()}`;
   readonly mainPrompt = `Reply with only the text ${this.mainAnswer}.`;
-  readonly childPrompt = `Reply with only the text ${this.childAnswer}.`;
+  readonly agentCallId = `call_${randomUUID()}`;
+  readonly childPrompt = "Return the reply from the redirect probe.";
   get answer(): string { return this.step === "main" ? this.mainAnswer : this.childAnswer; }
   readonly parentPrompt = "Delegate once to redirect_probe and return its answer.";
   readonly localAuth = randomUUID();
@@ -125,13 +136,14 @@ class Probe {
     if (this.step === "subagent") {
       if (this.requests === 0 && input.some(item => userText(item, this.parentPrompt))) {
         this.requests += 1;
-        return reply({ agentPrompt: this.childPrompt });
+        return reply({ agentPrompt: this.childPrompt, callId: this.agentCallId });
       }
       if (this.requests === 1 && input.some(item => userText(item, this.childPrompt))) {
         this.requests += 1;
         return this.dispatch(init, `Reply with only the text ${this.answer}.`);
       }
-      if (this.requests === 2 && input.some(item => childResult(item, this.answer))) {
+      if (this.requests === 2 && input.some(item => isPlainObject(item) &&
+        item["type"] === "function_call_output" && item["call_id"] === this.agentCallId)) {
         this.requests += 1;
         return reply({ text: this.answer });
       }
@@ -209,6 +221,24 @@ const close = async (server: Server): Promise<void> => {
   await done;
 };
 
+function probeServer(deps: ServerDeps, probe: Probe): Server {
+  deps.forwardAnthropic.close?.();
+  const deny = (_req: IncomingMessage, res: ServerResponse): void => {
+    probe.refused = true;
+    respondJson(res, 400, '{"error":{"message":"The redirect probe refused the request."}}');
+  };
+  const blocked: ProviderHandler = { handleMessages: async (req, res) => deny(req, res), handleCountTokens: deny };
+  const codex = deps.providers.codex;
+  return createProxyServer({ ...deps, forwardAnthropic: deny, providers: {
+    codex: { ...codex, async handleMessages(req, res, raw, parsed, model) {
+      if (req.headers.authorization !== `Bearer ${probe.localAuth}` || model !== TARGET ||
+        !isPlainObject(parsed) || parsed["model"] !== SOURCE || (probe.step === "subagent" && probe.requests === 2 &&
+        !childReturnedAnswer(parsed["messages"], probe.agentCallId, probe.childAnswer))) return deny(req, res);
+      await codex.handleMessages(req, res, raw, parsed, model);
+    } }, together: blocked, kimi: blocked,
+  } });
+}
+
 async function exercise(args: LiveArguments, scratch: string, steps: Step[], out: Output, signal: AbortSignal): Promise<boolean> {
   const port = await freePort();
   if (port === DEFAULT_PORT) return false;
@@ -235,25 +265,7 @@ async function exercise(args: LiveArguments, scratch: string, steps: Step[], out
   const options = { providerDeps: { codex: { fetch: probe.transport } } };
   const deps = buildDeps(config.value.config, probe.logger, options);
   if (!deps.ok) return false;
-  deps.value.forwardAnthropic.close?.();
-  const deny = (_req: IncomingMessage, res: ServerResponse): void => {
-    probe.refused = true;
-    respondJson(res, 400, '{"error":{"message":"The redirect probe refused the request."}}');
-  };
-  const blocked: ProviderHandler = { handleMessages: async (req, res) => deny(req, res), handleCountTokens: deny };
-  const codex = deps.value.providers.codex;
-  const proxy = createProxyServer({ ...deps.value, forwardAnthropic: deny,
-    providers: { codex: {
-      ...codex,
-      handleMessages(req, res, raw, parsed, model) {
-        if (req.headers.authorization !== `Bearer ${probe.localAuth}` || model !== TARGET ||
-          !isPlainObject(parsed) || parsed["model"] !== SOURCE) {
-          return blocked.handleMessages(req, res, raw, parsed, model);
-        }
-        return codex.handleMessages(req, res, raw, parsed, model);
-      },
-    }, together: blocked, kimi: blocked },
-  });
+  const proxy = probeServer(deps.value, probe);
   if (!(await listenServer(proxy, port, "127.0.0.1")).ok) return false;
   try {
     for (const step of ["main", "subagent"] as const) {

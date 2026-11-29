@@ -63,6 +63,18 @@ it("runs the package probe with two simulated Codex turns and refuses the invali
   } });
 });
 
+it("requires the exact answer from the successful Agent call", async () => {
+  const { childReturnedAnswer } = await probe();
+  const answer = "child-answer";
+  const call = { type: "tool_result", tool_use_id: "call_child", content: answer };
+  const check = (block: object) => childReturnedAnswer([{ role: "user", content: [block] }], "call_child", answer);
+  assert.ok(check(call));
+  assert.ok(check({ ...call, content: [{ type: "text", text: answer }, { type: "text", text: "usage" }] }));
+  assert.ok(!check({ ...call, is_error: true }));
+  assert.ok(!check({ ...call, tool_use_id: "call_other" }));
+  assert.ok(!check({ ...call, content: `The child did not return ${answer}.` }));
+});
+
 it("removes the client folder and does not claim live evidence if the client fails", async (t) => {
   assert.deepEqual(await runDry(t, true), { code: 1, report: {
     schemaVersion: 1, mode: "dry-run", success: false, steps: [{ step: "main", ok: false, sends: 0 }],

@@ -14,6 +14,8 @@ import { createKeychainReader, type KeychainReaderDeps, type KeychainReadError }
 import { inspectAuthFile, type AuthInspection } from "./codex-auth.js";
 import { buildRedirectTable, redirectSummary, RedirectSummarySchema, type RedirectTable } from "./model-redirect.js";
 import { isPlainObject } from "./plain-object.js";
+import { readBoundedBody } from "./provider-transport.js";
+import { requestLoopbackHealth } from "./relay-record.js";
 import { MODEL_REGISTRY, buildRoutingTable, formatModelsReport, PROVIDER_IDS, type ProviderId } from "./models.js";
 import { err, ok, type Result } from "./result.js";
 import { createTogetherKeyReader, togetherKeyHintFor, type TogetherKeyReaderDeps } from "./together-auth.js";
@@ -247,55 +249,20 @@ export const probeTlsReachable = async (host: string, deps: ProbeTlsDeps): Promi
 // Production implementations (wired by cli.ts; not imported by tests)
 // ---------------------------------------------------------------------------
 
-const isConnectionRefused = (e: unknown): boolean => {
-  if (!(e instanceof Error)) return false;
-  if (e.message.includes("ECONNREFUSED")) return true;
-  const cause: unknown = (e as { cause?: unknown }).cause;
-  if (cause instanceof AggregateError) {
-    return cause.errors.some(
-      (ce: unknown) => ce instanceof Error && ce.message.includes("ECONNREFUSED"),
-    );
-  }
-  if (cause instanceof Error) return cause.message.includes("ECONNREFUSED");
-  return false;
-};
-
-// Maximum bytes read from the health-endpoint body — the response is small JSON;
-// cap prevents unbounded buffering if the port is occupied by a chatty service. [F49]
 const MAX_BODY_BYTES = 8 * 1024;
 
 export const makeLiveHttpGet = (): ProbeSubswitchDeps["httpGet"] => async (url) => {
+  const match = /^http:\/\/127\.0\.0\.1:(\d{1,5})\/__subswitch\/health$/.exec(url);
+  if (!match) return { ok: false, connectionRefused: false, message: "invalid relay health URL" };
   try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(3_000) });
-    let body = "";
-    const { body: stream } = res;
-    if (stream !== null) {
-      const reader = stream.getReader();
-      const chunks: Uint8Array[] = [];
-      let totalBytes = 0;
-      try {
-        while (totalBytes < MAX_BODY_BYTES) {
-          const { done, value } = await reader.read();
-          if (done || value === undefined) break;
-          chunks.push(value);
-          totalBytes += value.byteLength;
-        }
-      } finally {
-        reader.releaseLock();
-      }
-      body = new TextDecoder().decode(
-        chunks.reduce<Uint8Array>((acc, chunk) => {
-          const merged = new Uint8Array(acc.byteLength + chunk.byteLength);
-          merged.set(acc);
-          merged.set(chunk, acc.byteLength);
-          return merged;
-        }, new Uint8Array(0)),
-      );
-    }
-    return { ok: true, status: res.status, body };
+    const signal = AbortSignal.timeout(3_000);
+    const res = await requestLoopbackHealth(Number(match[1]), signal);
+    const body = await readBoundedBody(res.body, MAX_BODY_BYTES, signal);
+    if (!body.complete || body.truncated) return { ok: false, connectionRefused: false, message: "invalid relay health response" };
+    return { ok: true, status: res.status, body: body.text };
   } catch (e) {
-    if (isConnectionRefused(e)) return { ok: false, connectionRefused: true };
-    return { ok: false, connectionRefused: false, message: String(e) };
+    if (e instanceof Error && "code" in e && e.code === "ECONNREFUSED") return { ok: false, connectionRefused: true };
+    return { ok: false, connectionRefused: false, message: "relay health request failed" };
   }
 };
 
@@ -398,9 +365,8 @@ const redirectDoctorRows = (table: RedirectTable, live: SubswitchStatus): readon
  * Run all doctor checks and write output to io.write.
  * Returns 0 if all checks passed, 1 if any check failed. (applies PF-006)
  *
- * @param configuredProviderIds Providers the user explicitly opted into. Defaults to
- *   the empty set, i.e. treat every provider as unconfigured — the conservative choice,
- *   because a provider the user never asked for must never fail their exit code.
+ * @param configuredProviderIds Providers with a block in the loaded config.
+ *   An active redirect also requires a usable credential for its target.
  */
 export const runDoctor = async (
   config: Config,
@@ -455,11 +421,8 @@ export const runDoctor = async (
   // N-provider auth check.
   //
   // PF-006 severity rules:
-  //  - provider absent from the config file  → informational, never a failure. A
-  //    Codex-only user must not start failing the moment a second provider ships
-  //    in the registry.
-  //  - provider present in the config file but its credential is missing or broken
-  //    → failure. The user opted in, so a broken opt-in is a real problem.
+  // A missing credential fails the check if a provider block or an active redirect requires it.
+  // An unused provider does not fail the check.
   //
   // Each check RETURNS its output instead of writing it, so N concurrent checks
   // cannot interleave — rows are written afterwards in PROVIDER_IDS order.
@@ -537,7 +500,8 @@ export const runDoctor = async (
     const inspection = credential.kind === "native-keychain"
       ? await inspectNativeKeychain(credential, io.keychainReader)
       : await inspectProvider(id);
-    const optedIn = configuredProviderIds.has(id);
+    const optedIn = configuredProviderIds.has(id) || (redirects.ok &&
+      redirects.value.rules.some(rule => rule.kind === "on" && rule.provider === id));
     switch (inspection.kind) {
       case "not-opted-in": return {
         lines: [row(`${id} auth:`, pc.dim("not turned on") +

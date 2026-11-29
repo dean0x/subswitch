@@ -7,6 +7,8 @@ import childProcess, { execFile } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { startSubswitch, startFakeUpstream } from "./fake-upstreams.js";
 import { loadConfig } from "../../src/config.js";
+import { makeLiveHttpGet, probeSubswitch } from "../../src/doctor.js";
+import { classifyRelay } from "../../src/relay-record.js";
 import { createProxyServer, listenServer } from "../../src/server.js";
 import { buildTestDeps } from "../helpers/server-deps.js";
 import { keychainBackedCodex } from "../fixtures/native-keychain.js";
@@ -140,6 +142,11 @@ it("keeps the health body below 8 KiB at the redirect caps", async (t) => {
     kind: "on", source, provider: "together", id: "x".repeat(191), metered: true,
   })));
   assert.ok(Buffer.byteLength(text) < 8192);
+  const port = Number(new URL(proxy.url).port);
+  const doctor = await probeSubswitch(port, { httpGet: makeLiveHttpGet() });
+  assert.equal(doctor.kind, "running");
+  assert.deepEqual(doctor.redirects, body.modelRedirects);
+  assert.deepEqual(await classifyRelay(port, { home: authDir }), { kind: "legacy" });
 });
 
 describe("__subswitch health namespace", () => {

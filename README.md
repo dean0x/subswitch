@@ -69,7 +69,8 @@ A rule can affect both the main session and subagents. It does not affect the Co
    ```
 
 2. Run `subswitch doctor` **before you restart the relay**. Check the same config file that the relay uses.
-   Check the `redirect:` rows for the file rules. Fix any rule error before you restart.
+   Check the `redirect:` rows for the file rules. Each active target needs a usable credential.
+   Fix any rule or credential error before you restart.
    If `doctor` finds a relay with different rules, it shows `live redirect:` rows and a restart warning.
 3. For a foreground or detached relay, run `subswitch stop` on its port.
    Start it again with the same config and flags.
@@ -464,9 +465,9 @@ security add-generic-password -s "Subswitch Together API key" -a subswitch -w
   when it has fewer than 16 or more than 512 characters, or any whitespace, control or
   non-ASCII character. One trailing newline is removed.
 - `subswitch doctor` reads the key and shows only its source: `OK (env)` or
-  `OK (keychain)`. It fails when a `providers.together` block or a Together agent pin
-  exists and no usable key is found. `subswitch models` and the health endpoint never
-  read the Keychain.
+  `OK (keychain)`. A Together provider block, agent pin or active redirect requires a usable key.
+  If one of these needs the key and no key is usable, the check fails.
+  `subswitch models` and the health endpoint never read the Keychain.
 
 ### Together spend
 
@@ -552,7 +553,7 @@ no usable key is found.
 > **The Kimi route is off by default.** Add a `providers.kimi` block to your user config to enable it.
 > Select a Kimi model directly or with a [model redirect](#model-redirect).
 > Without the block, a direct Kimi request gets a local 400 (`Kimi is not turned on. ...`).
-> The relay refuses an active redirect to Kimi at startup.
+> Without the block, an active redirect to Kimi stops the relay at startup.
 
 Claude Code is the only supported client for this route. The Codex client integration
 does not route to Kimi. The Kimi route works on macOS and Linux. This section describes

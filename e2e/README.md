@@ -390,6 +390,7 @@ It uses a separate loopback port and does not use port 4141.
 
 The probe checks one main turn and one subagent turn on `claude-opus-5-5` redirected to `codex:gpt-6.2-sol`.
 Live mode sends at most two Codex requests, with no retries or sign-in refresh.
+Codex receives only a fixed probe prompt, not the full client context or tool results.
 The parent Agent call and final parent reply use local responses.
 The probe also checks that an invalid rule blocks relay startup and that the error names the rule.
 

@@ -506,7 +506,6 @@ const doctor = async (result: LoadConfigResult, client: Client): Promise<void> =
       listAgentFiles: makeLiveListAgentFiles(),
       readTextFile: makeLiveReadTextFile(),
     },
-    // Only providers explicitly present in the loaded configuration sources can fail the exit code. (avoids PF-006)
     result.configuredProviders,
   );
   if (client === "codex" || (client === "all" && result.config.codexIngress.claude.enabled)) {
