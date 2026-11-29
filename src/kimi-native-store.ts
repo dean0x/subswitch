@@ -92,8 +92,10 @@ export interface KimiLease {
   readonly replace: (expected: KimiSnapshot, next: KimiTokenRecord) => Promise<boolean>;
 }
 
-/** Test seams at two points of a renewal. Production code gives none. */
+/** Test seams for the CLI lock and renewal. Production code gives none. */
 export interface KimiStoreHooks {
+  /** Runs after the pause and before the second check of a stale lock. */
+  readonly beforeStaleLockRecheck?: () => Promise<void>;
   /** Runs after the pending marker is on disk. */
   readonly afterPendingPersist?: () => Promise<void>;
   /** Runs after the last check of the file text, before the last lock check and the rename. */
@@ -362,6 +364,7 @@ const runLease = async <T>(paths: StorePaths, signal: AbortSignal, operation: (l
     try {
       if (!sameNode(candidate, await held.stat())) return false;
       await delay(STALE_GRACE_MS, undefined, { signal });
+      if (hooks.beforeStaleLockRecheck !== undefined) await hooks.beforeStaleLockRecheck();
       await folderChain(paths.oauth, "shared-folder", signal);
       await unchanged(oauthChain, signal);
       await unchanged(credentialChain, signal);
