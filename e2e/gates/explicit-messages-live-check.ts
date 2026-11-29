@@ -296,9 +296,11 @@ async function exercise(options: RunOptions, scratch: string, out: Output, signa
   await mkdir(join(home, "tmp"), { recursive: true, mode: 0o700 });
   await mkdir(folder, { mode: 0o700 });
   const name = `probe-${randomUUID()}`;
-  const file = { path: join(folder, "package.json"), name, content: JSON.stringify({ name }) };
-  await writeFile(file.path, `${file.content}\n`, { mode: 0o600, flag: "wx" });
   const scenario = options.scenario ?? "turn";
+  // Use an exact file result to test the size limit on its own.
+  const content = JSON.stringify(scenario === "oversize-result" ? { name, padding: "x".repeat(2048) } : { name });
+  const file = { path: join(folder, "package.json"), name, content };
+  await writeFile(file.path, `${file.content}\n`, { mode: 0o600, flag: "wx" });
   const access = randomUUID();
   const localAuth = randomUUID();
   const config = loadProbeConfig(port, scratch, join(scratch, "absent-claude.json"));

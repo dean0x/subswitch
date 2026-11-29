@@ -48,10 +48,7 @@ try {
   } else if (scenario === "wrong-path" || scenario === "wrong-value" || scenario === "oversize-result") {
     const call = { type: "tool_use", id: "toolu_probe", name: "Read",
       input: { file_path: scenario === "wrong-path" ? `${filePath}.wrong` : filePath } };
-    const file = await read();
-    let value = file;
-    if (scenario === "oversize-result") value += "x".repeat(2048);
-    if (scenario === "wrong-value") value = "wrong value";
+    const value = scenario === "wrong-value" ? "wrong value" : await read();
     if ((await request(continuation(call, value))).status !== 502) process.exit(1);
     report(true, "Probe request refused.");
   } else {
