@@ -33,7 +33,6 @@ import { randomUUID } from "node:crypto";
 import type { Stats } from "node:fs";
 import { lstat, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
-import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -52,9 +51,9 @@ import { actionControlPath, publishActionControl } from "../../src/routing/actio
 import { buildDeps, createProxyServer, listenServer, liveKimiStoreDeps, type ServerDeps } from "../../src/server.js";
 import type { TogetherKeyReaderDeps } from "../../src/together-auth.js";
 import { closeWithCompletion, nativeProcess } from "./native-process.js";
-import { askLine, claudeClientEnv, claudePrintArgs, gatedMain, prepareClientFolder, privateFolder, readCapped, requireLiveConsent,
-  type GateCode, type GateIO, type LiveArguments, type MainIO, type Mode } from "./live-gate.js";
-export { parseArguments, type GateCode, type GateIO, type LiveArguments, type MainIO, type Mode } from "./live-gate.js";
+import { askLine, claudeClientEnv, claudePrintArgs, confirmLive, freePort, gatedMain, prepareClientFolder, privateFolder, readCapped,
+  type GateCode, type GateIO, type LiveArguments, type MainIO, type Mode } from "./live-check-shared.js";
+export { parseArguments, type GateCode, type GateIO, type LiveArguments, type MainIO, type Mode } from "./live-check-shared.js";
 
 // The owner-approved caps of one run.
 export const MAX_KIMI_ATTEMPTS = 18;
@@ -113,7 +112,7 @@ type Phase = "probe" | "session";
 // ---------------------------------------------------------------------------
 
 export function liveGate(io: GateIO): Promise<Result<void, GateCode>> {
-  return requireLiveConsent(io, LIVE_PHRASE);
+  return confirmLive(io, LIVE_PHRASE);
 }
 
 export function main(args: readonly string[], io: MainIO): Promise<number> {
@@ -473,15 +472,6 @@ const fakeClaudeForwarder: AnthropicForwarder = (_req, res) => respondJson(res, 
   id: "msg_dry_run", type: "message", role: "assistant", model: "dry-run-claude", content: [{ type: "text", text: "ready" }],
   stop_reason: "end_turn", stop_sequence: null, usage: { input_tokens: 9, output_tokens: 1 },
 }));
-
-const freePort = (): Promise<number> => new Promise((resolve, reject) => {
-  const probe = createServer();
-  probe.once("error", reject);
-  probe.listen(0, "127.0.0.1", () => {
-    const address = probe.address();
-    probe.close(() => (typeof address === "object" && address !== null ? resolve(address.port) : reject(new Error("no_port"))));
-  });
-});
 
 /** Run the dry-run command: `run-action` attaches to the check proxy and starts the fake client. */
 const runAttach = async (folder: string, env: Readonly<Record<string, string>>, signal: AbortSignal, out: (line: string) => void): Promise<boolean> => {

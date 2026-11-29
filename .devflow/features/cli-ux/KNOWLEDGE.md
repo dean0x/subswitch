@@ -1,11 +1,11 @@
 ---
 feature: cli-ux
 name: CLI / init command / terminal UX
-description: "Use when changing the CLI, init wizard, doctor, serve banner, Kimi doctor row, probe:kimi, config load, models table or terminal UX (TTY, colors, dry-run). Keywords: cli, doctor, banner, optedIn, config."
+description: "Use when changing the CLI, init wizard, doctor, serve banner, redirect rows, Kimi doctor row, probe:kimi, probe:redirect, config load, models table or terminal UX. Keywords: cli, doctor, banner, optedIn, redirect."
 category: architecture
-directories: [src/cli.ts, src/init.ts, src/doctor.ts, src/codex-doctor.ts, src/logger.ts, src/provider-events.ts, src/tty.ts, src/models.ts, src/agent-scan.ts, src/config.ts, src/server.ts, src/plain-object.ts, src/inbound-policy.ts, src/provider-transport.ts, e2e/gates/kimi-live-check.ts, test/helpers]
+directories: [src/cli.ts, src/init.ts, src/doctor.ts, src/codex-doctor.ts, src/logger.ts, src/provider-events.ts, src/tty.ts, src/models.ts, src/agent-scan.ts, src/config.ts, src/server.ts, src/plain-object.ts, src/inbound-policy.ts, src/provider-transport.ts, e2e/gates/kimi-live-check.ts, src/model-redirect.ts, src/cli-report.ts, e2e/gates/redirect-live-check.ts, e2e/gates/live-check-shared.ts, test/helpers]
 created: 2026-07-23
-updated: 2026-11-21
+updated: 2026-11-29
 ---
 
 # CLI / init command / terminal UX
@@ -20,6 +20,10 @@ updated: 2026-11-21
 - **KB-INV-7** The Kimi sign-in hint is `kimi login`. Only the `mainland-cn` region adds `--region mainland-cn`. `kimiCredentialFor` builds it, and Kimi has no host opt-in (`hostOptIn` false, https required).
 - **KB-INV-8** `npm run probe:kimi` has two modes. `--live` refuses under CI, without a TTY on stdin and stdout, and without the typed cap phrase. `--dry-run` skips that gate and the cooldown: it uses fake upstreams and a fabricated sign-in.
 - **KB-INV-9** The live check starts its client (Claude Code, or the fake client in the dry run) in a new temp folder that holds only a copy of `package.json`. The narrow allow rule (`Read(./package.json)`) stays as the second control. A `finally` path removes the folder with the scratch folder. The dry run uses the same path and runs in the suite in `test/integration/kimi-live-dry-run.test.ts`.
+- **KB-INV-10** The health key `modelRedirects` exists only when one or more rules exist (`buildHealthBody` in `src/server.ts` sends `undefined`, which JSON drops). A 0.9.1 strict health reader stays valid when no rules exist; `test/integration/health.test.ts` pins this. `RedirectSummarySchema` in `src/model-redirect.ts` is the one shape for health, `src/relay-record.ts` and doctor.
+- **KB-INV-11** `modelRedirects` comes only from the user config or a `SUBSWITCH_CONFIG` file. `PROJECT_REFUSED_KEYS` in `src/config.ts` refuses it in a project file. A rule that fails a load-time check makes `serve` refuse to start (`vetConfig`) and makes doctor fail, so no request ever meets a half-valid rule.
+- **KB-INV-12** An active redirect makes its target provider `optedIn` for doctor. A missing or broken credential for that target is a failure, not an informational row. A rule that does not resolve is a `redirect:` FAIL row.
+- **KB-INV-13** `npm run probe:redirect` keeps its bounds. `--live` refuses under CI, without a TTY on stdin and stdout, and without the typed cap phrase. The transport sends at most `CODEX_CAP` Codex requests, with no retry and no token refresh, and only after `Probe.identify` accepts the exact parent turn shape.
 - **KB-AP-1** Do not add a new check of "is the block there" next to `detectConfiguredProviders`, and do not read, stat or probe for a provider before you test `active`. A provider without its block must cause no file call under its home and no host probe.
 - **KB-AP-2** Do not write a "no file call" CLI test without a positive control. Use `recordFsUnder` in `test/helpers/cli-child.ts` and also run the same command with the block, so you see the recorder log the read.
 - The Rules list starts with this refresh. Older rules stay in `## Anti-Patterns` and `## Gotchas` below.
@@ -228,10 +232,12 @@ Pure planning layer (no side effects): `resolveInitDispatch`, `resolveOptionsFro
 
 **`PROVIDER_AUTH_INSPECTORS`** is an **exported** record keyed by `ProviderId`. A `ProviderId` without an entry is a `tsc` error. Each inspector takes its own provider's config slice (`config.providers[id]`) and the doctor io, does its own credential read, and returns a `DoctorAuthInspection`. `runDoctor` calls each inspector by id. An `oauth-file` inspection carries a neutral `DoctorAuthRow`: the `identity` lines, the `token expires:` line, then the `renewal` lines. The Codex adapter `codexAuthRow` in doctor.ts maps `AuthInspection` to this row, so the Codex text does not change.
 
-**N-provider auth check severity (PF-006 rules):**
-- Provider absent from config file → informational.
-- Provider present but credential missing/broken → failure.
+**N-provider auth check severity (non-zero exit rules):**
+- Provider absent from config file and no active redirect targets it → informational (`unconfigured`, or `not turned on` for Kimi).
+- Provider present, or the target of an active redirect rule, but credential missing/broken → failure (`UNAVAILABLE`). `optedIn` in `checkOneProvider` is true for a provider with a block and for an active redirect target.
 - Credential file exists but does not parse → failure regardless of opt-in.
+- `modelRedirects` fails a load-time check → failure (`redirect: FAIL (Invalid modelRedirects: …)`). A redirect to a provider that needs its block and has none (today Kimi) fails here, because that provider is inactive.
+- A live relay whose redirect rules differ from the file → warning rows only, no failure (see the model-redirect section).
 
 **Together (`api-key` kind).** Doctor reads the key once per run through the injected reader (env first, then the Keychain on macOS). It never prints the value.
 - Key found → `OK (env)` or `OK (keychain)`.
@@ -246,6 +252,36 @@ Pure planning layer (no side effects): `resolveInitDispatch`, `resolveOptionsFro
 - Fault split: `invalid_record`, `unsafe_path`, `layout_unsupported` and `platform_unsupported` are an invalid file. `credential_missing` is a missing file. Other codes are an unreadable file. All with a block are failures. The login hint comes from `kimiCredentialFor`.
 
 **Read-only Keychain (`native-keychain` kind).** No provider uses this kind yet. Doctor probes only attributes and reports the modification time. It makes no probe for an inactive provider. Health reports whether the provider is active, with no Keychain access.
+
+### src/model-redirect.ts — Model redirect table (serve banner, doctor, health, probe)
+
+**Config.** `modelRedirects` is a record keyed by source model name. A rule is `{ target, enabled?, metered? }` (strict object; `enabled` defaults to true; `metered` only as `true`). The source must be a lower-case reserved Claude name (`ModelRedirectSourceSchema`, built on `isReservedAnthropicName`), and the rule count is capped by `MAX_MODEL_REDIRECTS`. A source that is also a `routes` key is a config error. A project file can not set the key (see KB-INV-11).
+
+**Load-time checks.** `buildRedirectTable(config, providerConfig)` checks each enabled rule and collects every error as `modelRedirects.<source>: <reason>`. One error makes the result `Err`. A disabled rule skips the checks. Reasons:
+- The target is not `provider:model` with a known provider.
+- The target does not resolve to a model, or resolves to a different provider. The routing table for this check has no configured alias.
+- The target provider is inactive (not turned on).
+- The target credential kind is `api-key` (today Together) and the rule has no `metered: true`.
+`vetConfig` in `src/server.ts` runs this check last, so `serve` returns `Invalid modelRedirects: …` and does not start. Doctor runs the same function.
+
+**Serve banner.** `src/cli.ts` writes one `  redirect  <rule>` row per rule (active and off) after the provider rows and before the codex ingress row. `formatRedirectRule` in `src/cli-report.ts` builds the text for the banner and for doctor: `source → provider:id`, with ` (metered)` added for a metered target, or `source → target (off)`.
+
+**Doctor rows** (`redirectDoctorRows`, written only when the table is valid):
+- `redirect:` one row per rule.
+- `redirect info:` for a source that is not in the Claude catalog (also a `model_redirect_source_not_catalog` warning at serve start).
+- If the relay runs and its health rules differ from the file rules (compared sorted by source), `live redirect:` rows show the running rules (`not reported` if health has no key, `(no rules)` if it is empty), then `redirect warning:` with the restart hint (`restart the relay to apply the file rules`). These rows do not change the exit code.
+
+**Health.** `modelRedirects` carries `redirectSummary(table)`: for an active rule `kind`, `source`, `provider`, `id`, `metered`; for an off rule `kind`, `source`, `target`. It is absent when there are no rules (KB-INV-10). With one or more rules, the key is present. An older strict reader, such as the 0.9.1 CLI, does not accept that body.
+
+**Request path (for the log and the banner).** `server.ts` matches the exact request model name against the table. A match skips explicit routes and aliases, sets the `redirect` log field to the rule marker (`source->provider:id`), and routes to the rule's provider. `redirectVerdict` answers a 400 `invalid_request_error` with the route `redirect_refused` when the route is not that provider (for example a path that is not `/v1/messages`). An over-window body with no sniffed model and one or more active rules logs `model_redirect_unsniffed`. A metered rule logs `model_redirect_metered` at start. See the codex-leg knowledge base for the translated-leg side.
+
+**`npm run probe:redirect` (`e2e/gates/redirect-live-check.ts`).** It shares the gate helpers (`confirmLive`, `parseArguments`, `prepareClientFolder`, `freePort`, `privateFolder`) with `probe:kimi` in `e2e/gates/live-check-shared.ts`.
+- `--live`: refuses under `CI` or `GITHUB_ACTIONS`, without a TTY on stdin and stdout, and without the typed cap phrase (`CAP_PHRASE`). With no other flag, the evidence folder is `e2e/gates`.
+- `--dry-run --evidence-root <absolute private folder>`: no gate and no typed phrase. It uses a fake Codex fetch (`redirect-live-fake-upstream.ts`), a fake client (`redirect-live-fake-client.mjs`) and a fabricated sign-in file. The suite runs it in `test/integration/redirect-live-dry-run.test.ts`, including the extra-request scenarios.
+- The relay runs in the same process on a free port, never the default port. The Anthropic leg is a local stub. The Codex handler for the target refuses any request whose body is not an exact parent shape: the main turn has one message; the sub-agent turn carries the child prompt after the main turn; the continuation has three messages, one `Agent` tool call and a matching single `tool_result` (`childReturnedAnswer`). Any other body is refused before a Codex request exists.
+- The transport allows only a POST to the Codex `/responses` URL, with `redirect: "error"`. It counts requests and refuses above `CODEX_CAP`. A non-ok reply stops the run and hides a 401 from the refresh path, so no retry and no refresh occur.
+- A last step builds a config with a target that does not resolve and expects `buildDeps` to fail with the rule named and zero sends.
+- The evidence file `redirect-live-<time>.json` has the steps and the counts. A prompt or a `Read` allow rule does not bound what a paid sub-agent reads or sends; the temp client folder (KB-INV-9), the exact turn shapes and the request cap do.
 
 ### src/agent-scan.ts — Agent frontmatter scanner
 
@@ -399,6 +435,9 @@ To verify a relay, they also require a live record PID.
 - `src/errors.ts` — `ProxyError` (no `client_disconnected`); `AnthropicErrorType` (includes `not_found_error`; `overloaded_error` removed); `SYNTHESIZED_HEADER`/`SYNTHESIZED_MARKER` single chokepoint
 - `src/doctor.ts` — `runDoctor`; `PROVIDER_AUTH_INSPECTORS` (exported totality anchor); `inspectKimiAuth` (read-only Kimi row); `makeLiveListAgentFiles` (absolute-path resolution critical)
 - `e2e/gates/kimi-live-check.ts` — `npm run probe:kimi`: `--live` (CI, TTY and phrase gate) and `--dry-run` (fakes)
+- `src/model-redirect.ts` — `buildRedirectTable` (load-time checks), `redirectVerdict`, `RedirectSummarySchema` and `redirectSummary` (health, doctor and banner shape)
+- `src/cli-report.ts` — `formatProviderBanner`, `formatRedirectRule`, `formatRedirectBanner`
+- `e2e/gates/redirect-live-check.ts` — `npm run probe:redirect`: `--live` (CI, TTY and phrase gate) and `--dry-run` (fakes); exact parent turn shapes; `CODEX_CAP`; `e2e/gates/live-check-shared.ts` holds the helpers shared with `probe:kimi`
 - `test/helpers/cli-child.ts`, `test/helpers/fs-path-recorder.ts` — the one CLI child starter and its file-call recorder; `test/integration/kimi-cli.test.ts` and `test/unit/kimi-doctor.test.ts` pin the Kimi banner and doctor rows
 - `src/init.ts` — Pure planning + `InitFsDeps` / `InitPrompts` seams; wizard prompts only port + settings-target
 - `src/agent-scan.ts` — `parseFrontmatterModel`; `checkAgentModels`; `unknown_provider` severity `"info"` (ADR-010)

@@ -5,7 +5,7 @@ import { z } from "zod";
 import { aggregateFrames } from "../../src/codex-response.js";
 import { CURSOR_ERRORS } from "../../src/cursor-errors.js";
 import { toAnthropicErrorBody } from "../../src/errors.js";
-import { readCapped } from "./live-gate.js";
+import { readCapped } from "./live-check-shared.js";
 
 // FAKE-CURSOR: Stand in for the native process, not the relay or the Read tool result.
 const base = process.env["ANTHROPIC_BASE_URL"];

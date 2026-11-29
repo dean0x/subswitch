@@ -1,0 +1,287 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { aliasesByProvider, loadConfig, providerConfigFor, type Config, type ProviderRuntimeConfig } from "../../src/config.js";
+import { buildRedirectTable, redirectSummary, RedirectSummarySchema, redirectVerdict } from "../../src/model-redirect.js";
+import { buildRoutingTable, MODEL_REGISTRY, resolveModel, type ModelEntry } from "../../src/models.js";
+import { decideRoute } from "../../src/router.js";
+import { TOGETHER_API_KEY_ENV, TOGETHER_KEYCHAIN_SERVICE } from "../../src/together-auth.js";
+
+const source = "claude-opus-5-5";
+const load = (modelRedirects: unknown, extra: Readonly<Record<string, unknown>> = {}) =>
+  loadConfig({ configPath: "fixture.json", env: {}, readFile: () => JSON.stringify({ ...extra, modelRedirects }) });
+
+const assertInvalid = (modelRedirects: unknown, message: RegExp): void => {
+  const result = load(modelRedirects);
+  assert.ok(!result.ok && result.error.kind === "translate");
+  assert.match(result.error.message, message);
+};
+
+const explicitRoute = {
+  configVersion: 2,
+  accessProfiles: {
+    work: {
+      provider: "codex", product: "chatgpt-codex", billing: "subscription",
+      account: "work", credential: { kind: "native-oauth", authFile: "/fixture/auth.json" },
+    },
+  },
+  routes: {
+    [source]: { clients: ["claude-code"], primary: { profile: "work", model: "gpt-6.2-sol", effort: "low" } },
+  },
+};
+
+describe("modelRedirects config", () => {
+  it("keeps an explicit enabled flag and defaults an omitted flag to true", () => {
+    const result = load({
+      [source]: { target: "codex:sol" },
+      "claude-other": { target: "together:org/model", enabled: true, metered: true },
+      "claude-stale": { target: "retired:old-model", enabled: false },
+    });
+    assert.ok(result.ok);
+    assert.deepEqual(result.value.config.modelRedirects, {
+      [source]: { target: "codex:sol", enabled: true },
+      "claude-other": { target: "together:org/model", enabled: true, metered: true },
+      "claude-stale": { target: "retired:old-model", enabled: false },
+    });
+  });
+
+  it("defaults to an empty record", () => {
+    const result = load(undefined);
+    assert.ok(result.ok);
+    assert.deepEqual(result.value.config.modelRedirects, {});
+  });
+
+  for (const [name, rule, error] of [
+    ["unknown rule field", { target: "codex:sol", extra: true }, /modelRedirects\.claude-opus-5-5:.*Unrecognized key/],
+    ["false metered flag", { target: "together:org/model", metered: false }, /modelRedirects\.claude-opus-5-5\.metered:/],
+    ["target with a space", { target: "codex:sol test" }, /modelRedirects\.claude-opus-5-5\.target:/],
+    ["target with a line break", { target: "codex:sol\n" }, /modelRedirects\.claude-opus-5-5\.target:/],
+    ["overlong target", { target: `codex:${"x".repeat(195)}` }, /modelRedirects\.claude-opus-5-5\.target:.*200/],
+    ["overlong Together target", { target: `together:${"x".repeat(192)}` }, /modelRedirects\.claude-opus-5-5\.target:.*200/],
+  ] as const) {
+    it(`rejects a ${name}`, () => assertInvalid({ [source]: rule }, error));
+  }
+
+  for (const [name, key] of Object.entries({
+    "overlong source": `claude-${"x".repeat(122)}`,
+    "non-Claude source": "gpt-6.2-sol",
+    "source with upper-case letters": "claude-Opus-5-5",
+    "source with a line break": "claude-opus-5-5\n",
+    "source named __proto__": "__proto__",
+  })) {
+    it(`rejects a ${name}`, () => assertInvalid({ [key]: { target: "codex:sol" } }, /modelRedirects:.*source/));
+  }
+
+  it("rejects seventeen rules", () => {
+    const rules = Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`claude-test-${i}`, { target: "codex:sol" }]));
+    assertInvalid(rules, /modelRedirects:.*16/);
+  });
+
+  it("rejects a source that is also an explicit route key", () => {
+    assert.ok(load(undefined, explicitRoute).ok);
+    const result = load({ [source]: { target: "codex:sol" } }, explicitRoute);
+    assert.ok(!result.ok && result.error.kind === "translate");
+    assert.match(result.error.message, /modelRedirects\.claude-opus-5-5:.*routes/);
+  });
+});
+
+const parsedConfig = (result: ReturnType<typeof loadConfig>): Config => {
+  assert.ok(result.ok);
+  return result.value.config;
+};
+
+const build = (config: Config, registry?: readonly ModelEntry[]) =>
+  buildRedirectTable(config, id => providerConfigFor(config, id), registry);
+
+const tableFor = (modelRedirects: unknown) => {
+  const result = build(parsedConfig(load(modelRedirects)));
+  assert.ok(result.ok);
+  return result.value;
+};
+
+describe("buildRedirectTable", () => {
+  it("retains a disabled target without resolving it or reading provider config", () => {
+    const config = parsedConfig(load({ [source]: { target: "retired:old-model", enabled: false } }));
+    let providerReads = 0;
+    const result = buildRedirectTable(config, id => {
+      providerReads++;
+      return providerConfigFor(config, id);
+    });
+    assert.ok(result.ok);
+    assert.deepEqual(result.value.rules, [{ kind: "off", source, target: "retired:old-model" }]);
+    assert.equal(result.value.match(source), undefined);
+    assert.equal(providerReads, 0);
+  });
+
+  it("matches only exact sources and reports uncatalogued sources", () => {
+    const variant = `${source}[1m]`;
+    const table = tableFor({ [source]: { target: "codex:sol" } });
+    assert.equal(table.match(source)?.source, source);
+    assert.equal(table.match(`${source}-20261129`), undefined);
+    assert.equal(table.match(variant), undefined);
+    assert.deepEqual(table.uncatalogued, []);
+
+    const withVariant = tableFor({ [source]: { target: "codex:sol" }, [variant]: { target: "codex:astra" } });
+    assert.equal(withVariant.match(variant)?.id, "gpt-6.2-astra");
+    assert.deepEqual(withVariant.uncatalogued, [variant]);
+  });
+
+  it("ignores inherited rules", () => {
+    const config = parsedConfig(load({ [source]: { target: "codex:sol" } }));
+    const modelRedirects = Object.assign(
+      Object.create({ "claude-inherited": { target: "codex:astra", enabled: true } }) as Config["modelRedirects"],
+      config.modelRedirects,
+    );
+    const result = build({ ...config, modelRedirects });
+    assert.ok(result.ok);
+    assert.deepEqual(result.value.rules.map(rule => rule.source), [source]);
+    assert.equal(result.value.match("claude-inherited"), undefined);
+  });
+
+  for (const target of ["codex:gpt-6.2-sol", "codex:sol"]) {
+    it(`resolves ${target} to a canonical id and marker`, () => {
+      const table = tableFor({ [source]: { target } });
+      assert.deepEqual(table.match(source), {
+        kind: "on", source, provider: "codex", id: "gpt-6.2-sol", metered: false,
+        marker: "claude-opus-5-5->codex:gpt-6.2-sol",
+      });
+    });
+  }
+
+  for (const target of ["gpt-6.2-sol", source, "anthropic:claude-other", "cursor:model", "codex:no-such-model", "codex:", "together:/model"]) {
+    it(`refuses ${target} and names the rule without the target`, () => {
+      const name = "claude-test-redirect";
+      const result = build(parsedConfig(load({ [name]: { target } }, explicitRoute)));
+      assert.ok(!result.ok);
+      assert.equal(result.error.length, 1);
+      assert.ok(result.error[0]?.includes(name));
+      assert.ok(!result.error[0]?.includes(target));
+    });
+  }
+
+  it("refuses a Cursor target even when the Cursor provider is active", () => {
+    const config = parsedConfig(load({ [source]: { target: "cursor:composer-2.5" } }));
+    const result = buildRedirectTable(config, id => ({ ...providerConfigFor(config, id), active: true }));
+    assert.ok(!result.ok);
+    assert.match(result.error.join("\n"), /^modelRedirects\.claude-opus-5-5: target provider does not accept redirects$/);
+  });
+
+  it("refuses an inactive provider from the injected accessor", () => {
+    const config = parsedConfig(load({ [source]: { target: "codex:sol" } }));
+    const result = buildRedirectTable(config, id => ({ ...providerConfigFor(config, id), active: false }));
+    assert.ok(!result.ok);
+    assert.match(result.error.join("\n"), /^modelRedirects\.claude-opus-5-5:.*inactive/);
+  });
+
+  it("does not use project aliases to resolve redirect targets", () => {
+    const projectPath = "/fixture/project/subswitch.config.json";
+    const userPath = "/fixture/home/.config/subswitch/config.json";
+    const config = parsedConfig(loadConfig({
+      env: {}, cwd: "/fixture/project", globalConfigPath: userPath,
+      readFile: path => JSON.stringify(path === projectPath
+        ? { providers: { codex: { aliases: { sol: "gpt-6.1-sol" } } } }
+        : { modelRedirects: { [source]: { target: "codex:sol" } } }),
+    }));
+    const normal = buildRoutingTable(MODEL_REGISTRY, aliasesByProvider(config)).table;
+    assert.deepEqual(resolveModel(normal, "codex:sol"), {
+      kind: "resolved", target: { provider: "codex", id: "gpt-6.1-sol", family: "sol" },
+    });
+    const result = build(config);
+    assert.ok(result.ok);
+    assert.equal(result.value.match(source)?.id, "gpt-6.2-sol");
+  });
+
+  it("requires opt-in for a metered target and accepts an unlisted Together model id", () => {
+    const target = "together:org/model:tag";
+    const result = build(parsedConfig(load({ [source]: { target } })));
+    assert.ok(!result.ok);
+    assert.deepEqual(result.error, ["modelRedirects.claude-opus-5-5: target requires metered:true"]);
+    const table = tableFor({ [source]: { target, metered: true } });
+    assert.deepEqual(table.match(source), {
+      kind: "on", source, provider: "together", id: "org/model:tag", metered: true,
+      marker: "claude-opus-5-5->together:org/model:tag",
+    });
+  });
+
+  it("requires metered opt-in for a Codex profile with an API key", () => {
+    const profile: ProviderRuntimeConfig = {
+      displayName: "Codex", active: true, kind: "api-key", baseUrl: "https://codex.invalid",
+      defaultHost: "codex.invalid", allowInsecureBaseUrl: false,
+      envName: TOGETHER_API_KEY_ENV, keychainService: TOGETHER_KEYCHAIN_SERVICE,
+    };
+    const buildFor = (metered?: true) => buildRedirectTable(
+      parsedConfig(load({ [source]: { target: "codex:sol", metered } })),
+      id => { assert.equal(id, "codex"); return profile; },
+    );
+    assert.deepEqual(buildFor(), { ok: false, error: [`modelRedirects.${source}: target requires metered:true`] });
+    const allowed = buildFor(true);
+    assert.ok(allowed.ok);
+    assert.equal(allowed.value.match(source)?.metered, true);
+  });
+
+  it("accepts metered:true for an unmetered target without marking it as metered", () => {
+    const table = tableFor({ [source]: { target: "codex:sol", metered: true } });
+    assert.equal(table.match(source)?.metered, false);
+  });
+
+  for (const target of ["codex:claude-external", "codex:sonnet"]) {
+    it(`resolves the reserved registry name in ${target}`, () => {
+      const registry = [{ id: "claude-external", provider: "codex", family: "sonnet", gen: [1] }] as const;
+      const result = build(parsedConfig(load({ [source]: { target } })), registry);
+      assert.ok(result.ok);
+      const rule = result.value.match(source);
+      assert.equal(rule?.provider, "codex");
+      assert.equal(rule.id, "claude-external");
+    });
+  }
+
+  it("refuses a qualified name that resolves to a different provider", () => {
+    const registry = [{ id: "codex:shadow", provider: "together", gen: [] }] as const;
+    const result = build(parsedConfig(load({ [source]: { target: "codex:shadow", metered: true } })), registry);
+    assert.ok(!result.ok);
+    assert.match(result.error.join("\n"), /^modelRedirects\.claude-opus-5-5:.*different provider/);
+  });
+});
+
+describe("redirectVerdict", () => {
+  it("refuses a matched rule on a non-provider decision or a different provider", () => {
+    const match = tableFor({ [source]: { target: "codex:sol" } }).match(source);
+    assert.ok(match);
+    assert.equal(redirectVerdict(match, { kind: "anthropic" }), "refuse");
+    const wrongProvider = decideRoute("POST", "/v1/messages", {
+      kind: "resolved", target: { provider: "together", id: match.id },
+    });
+    assert.equal(redirectVerdict(match, wrongProvider), "refuse");
+  });
+
+  it("dispatches a same-provider decision and leaves an unmatched request alone", () => {
+    const match = tableFor({ [source]: { target: "codex:sol" } }).match(source);
+    assert.ok(match);
+    const decision = decideRoute("POST", "/v1/messages", { kind: "resolved", target: match });
+    assert.equal(redirectVerdict(match, decision), "dispatch");
+    assert.equal(redirectVerdict(undefined, { kind: "anthropic" }), "dispatch");
+  });
+});
+
+describe("redirectSummary", () => {
+  it("reports the canonical destination and metered status, or the saved off target", () => {
+    const table = tableFor({
+      [source]: { target: "together:org/model", metered: true },
+      "claude-other": { target: "retired:old-model", enabled: false },
+    });
+    const summary = redirectSummary(table);
+    assert.deepEqual(summary, [
+      { kind: "on", source, provider: "together", id: "org/model", metered: true },
+      { kind: "off", source: "claude-other", target: "retired:old-model" },
+    ]);
+    assert.deepEqual(RedirectSummarySchema.safeParse(summary), { success: true, data: summary });
+    assert.deepEqual(redirectSummary(tableFor(undefined)), []);
+  });
+
+  it("accepts the limit and rejects an overlong list or fields", () => {
+    const entry = { kind: "off", source: `claude-${"x".repeat(121)}`, target: `codex:${"x".repeat(194)}` };
+    assert.ok(RedirectSummarySchema.safeParse(Array(16).fill(entry)).success);
+    assert.ok(!RedirectSummarySchema.safeParse(Array(17).fill(entry)).success);
+    assert.ok(!RedirectSummarySchema.safeParse([{ ...entry, source: `${entry.source}x` }]).success);
+    assert.ok(!RedirectSummarySchema.safeParse([{ ...entry, target: `${entry.target}x` }]).success);
+  });
+});

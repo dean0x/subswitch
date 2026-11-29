@@ -1,4 +1,5 @@
 import { copyFile, lstat, mkdtemp, realpath } from "node:fs/promises";
+import { createServer } from "node:net";
 import { isAbsolute, join, normalize } from "node:path";
 import { createInterface } from "node:readline";
 import { err, ok, type Result } from "../../src/result.js";
@@ -6,7 +7,7 @@ import { err, ok, type Result } from "../../src/result.js";
 export type Mode = "dry-run" | "live";
 export interface LiveArguments { readonly mode: Mode; readonly evidenceRoot: string }
 
-const PRIVATE_SEGMENTS = new Set([".claude", ".codex", ".cursor", ".kimi-code", ".kimi", ".ssh", ".gnupg"]);
+const PRIVATE_SEGMENTS: ReadonlySet<string> = new Set([".claude", ".codex", ".cursor", ".kimi-code", ".kimi", ".ssh", ".gnupg"]);
 const plainAbsolute = (path: string): boolean => isAbsolute(path) && normalize(path) === path &&
   !/[\x00-\x1f\x7f]/.test(path) && !path.split("/").some((part) => PRIVATE_SEGMENTS.has(part));
 const MODE_FLAGS: ReadonlyMap<string, Mode> = new Map([["--dry-run", "dry-run"], ["--live", "live"]]);
@@ -14,9 +15,10 @@ const MODE_FLAGS: ReadonlyMap<string, Mode> = new Map([["--dry-run", "dry-run"],
 export function parseArguments(args: readonly string[]): LiveArguments | undefined {
   if (args.length !== 3) return undefined;
   const at = args.indexOf("--evidence-root");
-  const evidenceRoot = at < 0 ? undefined : args[at + 1];
-  const flags = args.filter((_, index) => index !== at && index !== at + 1);
-  const mode = flags.length === 1 ? MODE_FLAGS.get(flags[0] ?? "") : undefined;
+  if (at < 0) return undefined;
+  const evidenceRoot = args[at + 1];
+  const [flag] = args.filter((_, index) => index !== at && index !== at + 1);
+  const mode = flag === undefined ? undefined : MODE_FLAGS.get(flag);
   if (mode === undefined || evidenceRoot === undefined || !plainAbsolute(evidenceRoot)) return undefined;
   return { mode, evidenceRoot };
 }
@@ -29,7 +31,7 @@ export interface GateIO {
   ask(prompt: string): Promise<string | undefined>;
 }
 
-export async function requireLiveConsent(io: GateIO, phrase: string): Promise<Result<void, GateCode>> {
+export async function confirmLive(io: GateIO, phrase: string): Promise<Result<void, GateCode>> {
   if (["CI", "GITHUB_ACTIONS"].some((name) => name in io.env)) return err("ci");
   if (!io.stdinIsTTY || !io.stdoutIsTTY) return err("no_tty");
   const answer = await io.ask(`Type this line to start the live check with its caps:\n  ${phrase}\n> `);
@@ -47,7 +49,7 @@ export async function gatedMain(args: readonly string[], io: MainIO, phrase: str
   const parsed = parseArguments(args);
   if (parsed === undefined) return refuse("invalid_input");
   if (parsed.mode === "live") {
-    const gate = await requireLiveConsent(io, phrase);
+    const gate = await confirmLive(io, phrase);
     if (!gate.ok) return refuse(gate.error);
     const ready = await beforeLive?.();
     if (ready?.ok === false) return refuse(ready.error);
@@ -62,15 +64,24 @@ export const askLine = (prompt: string): Promise<string | undefined> => new Prom
   terminal.question(prompt, (answer) => { resolve(answer.slice(0, 512)); terminal.close(); });
 });
 
-export const prepareClientFolder = async (scratch: string, repoRoot: string): Promise<Result<string, "client_folder_failed">> => {
+export const prepareClientFolder = async (scratch: string, repo: string): Promise<Result<string, "client_folder_failed">> => {
   try {
     const folder = await mkdtemp(join(scratch, "client-"));
-    await copyFile(join(repoRoot, "package.json"), join(folder, "package.json"));
+    await copyFile(join(repo, "package.json"), join(folder, "package.json"));
     return ok(folder);
   } catch {
     return err("client_folder_failed");
   }
 };
+
+export const freePort = (): Promise<number> => new Promise((resolve, reject) => {
+  const probe = createServer();
+  probe.once("error", reject);
+  probe.listen(0, "127.0.0.1", () => {
+    const address = probe.address();
+    probe.close(() => (typeof address === "object" && address !== null ? resolve(address.port) : reject(new Error("no_port"))));
+  });
+});
 
 /** Native Claude Code controls shared by the live checks. */
 export const claudeClientEnv = (maxOutputTokens: number): Readonly<Record<string, string>> => ({
@@ -84,7 +95,7 @@ export const claudePrintArgs = (options: { readonly tools: string; readonly allo
   "--permission-mode", "dontAsk", "--model", options.model, "--effort", "low", "--output-format", "json",
 ];
 
-/** A real folder of this user that only this user can write. */
+/** Require a real folder that only its owner can write. */
 export const privateFolder = async (path: string): Promise<boolean> => {
   try {
     if (await realpath(path) !== path) return false;

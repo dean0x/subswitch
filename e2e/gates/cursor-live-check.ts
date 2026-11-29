@@ -19,7 +19,7 @@ import { respondJson } from "../../src/provider-transport.js";
 import { err, ok, type Result } from "../../src/result.js";
 import { buildDeps, closeProviders, createProxyServer, listenServer, liveCursorDeps } from "../../src/server.js";
 import { askLine, claudeClientEnv, claudePrintArgs, gatedMain, prepareClientFolder, privateFolder,
-  type LiveArguments, type MainIO as GateMainIO } from "./live-gate.js";
+  type LiveArguments, type MainIO as GateMainIO } from "./live-check-shared.js";
 import { closeWithCompletion, nativeProcess, type NativeProcessResult } from "./native-process.js";
 
 export const LIVE_PHRASE = "start the Cursor live check: 3 runs, 3 mcp lists, 2 mcp enables, no paid models";

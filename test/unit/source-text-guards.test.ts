@@ -22,6 +22,7 @@ import { globSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join, dirname } from "node:path";
 import { homedir } from "node:os";
+import { PROVIDER_IDS } from "../../src/models.js";
 
 const SRC_DIR = join(dirname(fileURLToPath(import.meta.url)), "../../src");
 
@@ -385,6 +386,27 @@ describe("source-text guards: relay lifecycle", () => {
   });
 });
 
+describe("source-text guards: model redirects", () => {
+  it("G10: each provider leg declares a PROVIDER-ISOLATION test", () => {
+    for (const id of PROVIDER_IDS) {
+      const file = `integration/${id}-leg.test.ts`;
+      assert.match(readFileSync(join(TEST_DIR, file), "utf8"),
+        /^\s*(?:it|test)\(\s*["'`]PROVIDER-ISOLATION\b/m,
+        `test/${file} must declare a PROVIDER-ISOLATION test`);
+    }
+  });
+
+  it("G11: model-redirect.ts names no provider id literal", () => {
+    const source = readSrc("model-redirect.ts");
+    for (const id of PROVIDER_IDS) {
+      for (const quote of ['"', "'", "`"]) {
+        assert.ok(!source.includes(`${quote}${id}${quote}`) && !source.includes(`${quote}${id}:`),
+          `src/model-redirect.ts must not name ${id} as a literal`);
+      }
+    }
+  });
+});
+
 describe("source-text guards: provider fixtures", () => {
   it("G4: only Kimi-named test files hold a marked Kimi fixture", () => {
     const files = globSync("**/*.{ts,mts,cts,js,mjs,cjs,json,sse}", { cwd: TEST_DIR });
@@ -501,8 +523,8 @@ it("uses execFile with no shell for the Together Keychain read", () => {
 
 // G5: only the Cursor native child receives the loopback URL and in-memory admission value.
 const REPO_DIR = join(SRC_DIR, "..");
-const LIVE_CHECKS = ["e2e/gates/kimi-live-check.ts", "e2e/gates/cursor-live-check.ts", "e2e/gates/live-gate.ts"];
-const LIVE_CHECK_FILES = ["e2e/gates/kimi-live-*", "e2e/gates/cursor-live-*", "e2e/gates/live-gate.ts"];
+const LIVE_CHECKS = ["e2e/gates/kimi-live-check.ts", "e2e/gates/cursor-live-check.ts", "e2e/gates/live-check-shared.ts"];
+const LIVE_CHECK_FILES = ["e2e/gates/kimi-live-*", "e2e/gates/cursor-live-*", "e2e/gates/live-check-shared.ts"];
 const CLIENT_VARIABLE = /\b(?:ANTHROPIC_BASE_URL|CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)\b/;
 /** An object key, a property or index assignment, or a shell prefix that sets one of these variables. */
 const CLIENT_VARIABLE_SET = /\b(?:ANTHROPIC_BASE_URL|CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)["'`]?\]?\s*(?::|=(?!=))/;

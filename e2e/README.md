@@ -7,8 +7,9 @@ follow-ups outside the current parity implementation.
 
 The instructions below cover the existing Claude Code → OpenAI direction.
 
-Manual verification against the real Claude Code CLI and real upstreams.
-Run each step in order; every step depends on the previous one working.
+Steps 1 to 4 check the default routes against the real Claude Code CLI and upstreams.
+Turn off [model redirects](../README.md#model-redirect) before these steps.
+Run the steps in order.
 
 ## 1. Start the proxy
 
@@ -365,10 +366,55 @@ WebSocket, not HTTP POST).
 | 5 | `accept` header | `*/*` | `text/event-stream` | Update in `buildHeaders` |
 | 6 | `session_id` | body field (analytics only) | request header | Remove header; keep body only |
 
+## Model redirect probe
+
+Run `probe:redirect` from the repository root. It starts its own relay with a temporary config.
+It uses a separate loopback port and does not use port 4141.
+
+- **Dry run:** The probe uses a fake client, fake upstream replies and a test sign-in file.
+  It does not contact a live provider or ask for confirmation.
+  Set `evidence_dir` to the absolute path of an existing folder that only you can write to.
+  Use its real path, not a symbolic link.
+
+  ```sh
+  npm run probe:redirect -- --dry-run --evidence-root "$evidence_dir"
+  ```
+
+- **Live:** Install Claude Code and sign in with `codex login` before the check.
+  The probe refuses to run under CI or without a terminal on both stdin and stdout.
+  Type the cap phrase in the prompt to start the check.
+
+  ```sh
+  npm run probe:redirect -- --live
+  ```
+
+The live mode starts one Claude Code process in a temporary folder with only a copy of `package.json`.
+The client has a temporary home and no Claude sign-in.
+The relay translates the real Claude Code request body for Codex. It does not replace the body with a fixed prompt.
+Codex receives the system prompt, tool definitions, probe prompt, subagent turn, and parent continuation with the Agent result.
+Both the main session and the subagent use `claude-opus-5-5`, which the relay redirects to `codex:gpt-6.2-sol`.
+
+Live mode sends at most six Codex requests, with no retries or sign-in refresh.
+The relay sends unmatched Anthropic requests to a local stub, not to the Anthropic API.
+The probe also checks that an invalid rule blocks relay startup, names the rule, and sends no upstream request.
+
+Before a request goes to Codex, the probe checks its shape.
+The user text must be the probe prompt only. Claude Code `<system-reminder>` blocks are not counted.
+All user text in one request, reminders included, has a limit of 64 KiB.
+One `system` message with text only is allowed after the prompt, up to 32 KiB. The probe refuses all other message roles.
+The Agent result must hold the subagent answer, a random value. The Claude Code `agentId:` note can follow it.
+The whole result text, the note included, has a limit of 4,000 characters. The final reply uses the same answer rule.
+
+The report is `redirect-live-<date>.json`. Live mode uses `e2e/gates/` by default.
+It records step results, Codex sends and attempts, local stub replies, the `model` and `redirect` log fields, and the invalid rule name.
+Its `diagnostics` block records the client exit code, a fixed class of the client error, and relay request counts.
+For a refused request, it records the refusal reason and block counts. For a refused Agent result, it records closed facts about its form.
+It does not save prompts, request bodies, or client output.
+
 ## Troubleshooting
 
 - `npm run doctor` — prints config plus codex auth state (mode, account
   suffix, token expiry). Never prints token material.
 - Codex requests failing 401 after a refresh → run `codex login`, then retry.
-- `claude-*` traffic must never appear with `route=codex:*` in the logs;
-  if it does, check the model registry (`subswitch models`) and your `providers.codex.aliases` config.
+- `claude-*` traffic does not use `route=codex:*` unless a model redirect is on for that name.
+  Check the `redirect` log field and the file and live rules in `subswitch doctor`.

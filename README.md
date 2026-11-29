@@ -13,10 +13,12 @@ permissions, and execution loop.
 
 ## Model-based routing
 
-- **Claude Code → Codex:** registered OpenAI models and aliases are translated to
-  Responses. Other traffic continues to Anthropic as a raw relay.
+- **Claude Code → Codex:** SubSwitch translates registered OpenAI models and aliases
+  to Responses.
+- **Claude Code → Anthropic:** By default, SubSwitch relays Claude requests unchanged.
+  A [model redirect](#model-redirect) can send them to a different provider.
 - **Claude Code → Together AI (paid, opt-in per model):** `together:<model-id>` names
-  are translated to Together Chat Completions and billed to your own Together API key.
+  go to Together Chat Completions. Together charges your balance for each request.
   Claude Code is the only supported client for this route; the Codex client integration
   does not route to Together. See [Together AI (paid API key)](#together-ai-paid-api-key).
 - **Claude Code → Kimi Code (opt-in):** with a `providers.kimi` block in your user
@@ -46,6 +48,63 @@ Claude Code ──► SubSwitch ──► OpenAI for selected OpenAI models
 Codex ───────► SubSwitch ──► Anthropic for selected Claude models
                          └─► OpenAI for other requests
 ```
+
+## Model redirect
+
+Use `modelRedirects` to send a Claude Code model name to a different provider.
+A rule can affect both the main session and subagents. It does not affect the Codex client.
+
+> **The Claude Code harness works best with Claude models.** The target can have a
+> smaller context window. The target does not receive Claude's signed `thinking`
+> and `redacted_thinking` blocks. Start a new Claude Code session after each rule change.
+
+### Turn a redirect on or off
+
+1. Add a rule to your [user config](#configuration) or to a file selected with `SUBSWITCH_CONFIG`.
+   A project config cannot set `modelRedirects`, even to an empty object.
+   This example sends requests for `claude-opus-5-5` to the Codex backend:
+
+   ```json
+   {
+     "modelRedirects": {
+       "claude-opus-5-5": { "target": "codex:gpt-6.2-sol" }
+     }
+   }
+   ```
+
+2. Run `subswitch doctor` **before you restart the relay**. Check the same config file that the relay uses.
+   Check the `redirect:` rows for the file rules. Each active target needs a usable credential.
+   Fix any rule or credential error before you restart.
+   If `doctor` finds a relay with different rules, it shows `live redirect:` rows and a restart warning.
+3. For a foreground or detached relay, run `subswitch stop` on its port.
+   Start it again with the same config and flags.
+   For the login service, use the [service restart command](#macos-login-service) instead.
+4. Start a new Claude Code session on the source model. The relay reads rules only at startup.
+
+To turn a rule off, remove it or set `"enabled": false` in its rule object.
+Run `subswitch doctor` again before you restart the relay. Then start a new Claude Code session.
+
+### Rule and request behavior
+
+- The source must be a lowercase Claude name. Use the exact name that Claude Code sends.
+  A rule for `opus` does not match `claude-opus-5-5`. A source cannot also be a `routes` key.
+- Use `provider:model` for the target. Use a registered ID or a built-in family such as `codex:sol`.
+  Redirects ignore config aliases. An explicit route name or another Claude model cannot be a target.
+  A `cursor:` model cannot be a target.
+  Kimi needs a `providers.kimi` block. The relay refuses an invalid active rule at startup.
+- The health reply includes `modelRedirects` only if the relay has rules.
+  This list includes disabled rules. With no rules, the health reply remains compatible with the 0.9.1 CLI.
+- **Paid use requires opt-in.** Name `together:<model-id>` in a request to authorize paid use, even if the model is not in the registry.
+  If a rule to a paid target has `"metered": true`, requests for the rule's Claude source model can incur charges.
+  See [Together spend](#together-spend).
+- A match uses the target provider, not Anthropic. There is no fallback.
+  `POST /v1/messages` uses the target model. `POST /v1/messages/count_tokens` gives a local estimate.
+  Other `/v1/messages` paths with a matched rule get a local 400.
+- The response `model` is the target ID, not the source name.
+  For Codex, the relay uses the model ID from the upstream reply if it is present.
+- For a body above `limits.maxBufferedBodyBytes`, a match on either supported path gives a local 413.
+  If the relay cannot read the model from the body prefix, it skips the rule and streams the body to Anthropic.
+  If any rule is on, the relay logs `model_redirect_unsniffed` for that request.
 
 ## Requirements
 
@@ -353,7 +412,8 @@ npm run doctor     # same as `subswitch doctor`
 ## Together AI (paid API key)
 
 > **This route costs money.** Together AI bills each request per token to your own
-> Together API key. SubSwitch uses that key only when a request names a `together:` model.
+> Together API key. It is the only paid API-key destination in SubSwitch. A `together:` request
+> or an active [model redirect](#model-redirect) to Together can use your balance.
 
 Claude Code is the only supported client for this route. The Codex client integration
 does not route to Together. This section describes the configured behavior; a live
@@ -368,9 +428,8 @@ model: together:<model-id>   # replace with a Together model ID available to you
 ---
 ```
 
-- Only `together:<model-id>` names route to Together in this version. SubSwitch registers
-  no Together model IDs, so a bare Together ID does not route to Together.
-  `subswitch models` shows the `together:<model-id>` pass-through line with the output cap.
+- To select Together directly, use `together:<model-id>`. A bare Together ID does not select it.
+  `subswitch models` shows the `together:<model-id>` entry and its output cap.
 - The ID must start with a letter or digit, use only letters, digits and `. _ / : -`, and
   have at most 200 characters. Any other name after `together:` gets a local 400
   (`Invalid model id after the together: qualifier.`). Nothing goes upstream.
@@ -415,9 +474,9 @@ security add-generic-password -s "Subswitch Together API key" -a subswitch -w
   when it has fewer than 16 or more than 512 characters, or any whitespace, control or
   non-ASCII character. One trailing newline is removed.
 - `subswitch doctor` reads the key and shows only its source: `OK (env)` or
-  `OK (keychain)`. It fails when a `providers.together` block or a Together agent pin
-  exists and no usable key is found. `subswitch models` and the health endpoint never
-  read the Keychain.
+  `OK (keychain)`. A Together provider block, agent pin or active redirect requires a usable key.
+  If one of these needs the key and no key is usable, the check fails.
+  `subswitch models` and the health endpoint never read the Keychain.
 
 ### Together spend
 
@@ -500,10 +559,10 @@ no usable key is found.
 
 ## Kimi Code (Kimi CLI sign-in)
 
-> **The Kimi route is off by default.** SubSwitch sends a request to Kimi only when your
-> user configuration has a `providers.kimi` block and the request names a Kimi model.
-> Without the block, a Kimi model name gets a local 400 (`Kimi is not turned on. ...`),
-> and SubSwitch reads no Kimi file and sends nothing.
+> **The Kimi route is off by default.** Add a `providers.kimi` block to your user config to enable it.
+> Select a Kimi model directly or with a [model redirect](#model-redirect).
+> Without the block, a direct Kimi request gets a local 400 (`Kimi is not turned on. ...`).
+> Without the block, an active redirect to Kimi stops the relay at startup.
 
 Claude Code is the only supported client for this route. The Codex client integration
 does not route to Kimi. The Kimi route works on macOS and Linux. This section describes
@@ -551,7 +610,7 @@ row shows the Kimi host.
   `providers.kimi.authFile` to the sign-in file in that folder.
 - The Kimi token goes only to the Kimi hosts of the region. Client headers and client
   credentials never go to Kimi. Kimi gets the name and version of SubSwitch and a random
-  device id that is new for each process. Redirects from Kimi are refused. The token is
+  device id that is new for each process. The relay refuses HTTP redirects from Kimi. The token is
   not in logs, error bodies, `doctor` output, `models --json` or the health endpoint.
 - `subswitch doctor` reads the file with the same checks and shows the expiry and whether a
   renewal is due. It never renews and takes no lock.
@@ -890,8 +949,7 @@ These two effort sets are not live-verified.
 
 Optional configuration goes in the user config or in a project `subswitch.config.json`
 (gitignored). See [`subswitch.config.example.json`](subswitch.config.example.json) for
-example settings and the [config reference](#config-reference) for defaults.
-Some keys in the example load only from the user config or an explicit file.
+examples and defaults. Some keys load only from the user config or an explicit file.
 Remove the `providers.cursor` block from the example if you want Cursor to stay off.
 
 The config file is located by the following precedence (highest wins):
@@ -905,7 +963,7 @@ An explicit `SUBSWITCH_CONFIG` file is authoritative and is not merged with the 
 Explicit config paths passed by callers of `loadConfig` also bypass the merge.
 `doctor` displays every loaded source, and errors identify source paths.
 
-`accessProfiles`, `routes`, and the whole `providers.together`, `providers.kimi`, and
+`accessProfiles`, `routes`, `modelRedirects`, and the whole `providers.together`, `providers.kimi`, and
 `providers.cursor` blocks load only from the user configuration or an explicit file.
 This rule includes each profile's `allowInsecureBaseUrl` value.
 A project file that declares any of these keys fails with an error, even for an empty value.
@@ -957,10 +1015,9 @@ The routable set is the **built-in model registry**:
 [Kimi models](#kimi-models). A Kimi model name routes to Kimi only with a `providers.kimi`
 block; without it, the name gets a local 400 and does not go to Anthropic. Routing follows
 the registry so a new model becomes available on upgrade with no config edit, and
-unconfigured names outside it pass through to Anthropic unless a provider reserves
-that qualifier. Cursor reserves `cursor:` and passes the ID to the CLI after its
-[model checks](#cursor-models). The registry itself is not
-configurable; to reach a Codex model before subswitch registers it, point a
+names outside it pass through to Anthropic unless another route, such as a model redirect, applies,
+or a provider reserves that qualifier. Cursor reserves `cursor:` and passes the ID to the CLI after its
+[model checks](#cursor-models). The registry itself is not configurable. To reach a Codex model before SubSwitch registers it, point a
 `providers.codex.aliases` entry at its id (`"sol-next": "gpt-future-sol"`, replacing
 the illustrative target with a real model ID available to your account). The alias
 routes to Codex, as do its declared full target ID and qualified spellings such as
@@ -1005,13 +1062,11 @@ Run `subswitch models --client all` to see both catalogs and effective aliases,
 or add `--json` for machine-readable output. Older registered IDs such as
 `gpt-6-sol` and `claude-sonnet-5` remain available explicitly.
 
-An exact model id always wins over an alias, so a `providers.codex.aliases` entry
-can never hijack a real model name. Neither side of an alias entry may be a
-Claude Code model name (`claude-*`, `sonnet`, `opus`, `haiku`, `fable`, `best`,
-`inherit`) — such a config is rejected at load, because either the key or the
-target would route your main agent's traffic to Codex. `fable` and `best` are
-reserved only as the exact word or with a `[...]` suffix, so a name like `bestie`
-stays available.
+If no [model redirect](#model-redirect) matches, an exact model ID takes precedence over an alias.
+A `providers.codex.aliases` entry cannot use a reserved Claude Code name as its key or target.
+Reserved names include `claude-*`, `sonnet`, `opus`, `haiku`, `fable`, `best` and `inherit`.
+`fable` and `best` are reserved as exact words or with a `[...]` suffix, so `bestie` stays available.
+Use `modelRedirects` to route a reserved Claude Code name to another provider.
 
 **Retired models.** A model that Codex is shutting down is marked retired in the
 registry. It still routes by its exact id, but it no longer wins a family alias,
@@ -1043,6 +1098,7 @@ All keys and their defaults:
 |-----|---------|-------------|
 | `port` | `4141` | Port the proxy listens on |
 | `logLevel` | `"info"` | Log verbosity: `debug`, `info`, `warn`, or `error` |
+| `modelRedirects` | `{}` | Up to 16 exact Claude Code source names. Each rule has a `target`, `enabled` (default `true`), and `metered: true` for Together. See [Model redirect](#model-redirect). |
 | `anthropic.baseUrl` | `"https://api.anthropic.com"` | Anthropic passthrough base URL |
 | `anthropic.connectTimeoutMs` | `10000` (10 s) | **Anthropic leg only** — DNS resolution and TCP connection establishment timeout (see note below) |
 | `anthropic.maxUpstreamSockets` | `256` | **Anthropic leg only** — max sockets in the keep-alive pool (see note below) |
@@ -1094,7 +1150,7 @@ All keys and their defaults:
 | `providers.cursor.maxConversations` | `32` | Maximum retained Cursor conversations per relay. |
 | `providers.cursor.conversationIdleMs` | `14400000` (4 h) | Idle age after which a Cursor conversation cannot resume. |
 | `providers.cursor.maxConcurrentRuns` | `4` | Maximum concurrent Cursor inference requests per relay. |
-| `limits.maxBufferedBodyBytes` | `33554432` (32 MiB) | Maximum request body bytes the relay buffers. For a larger body, the relay can identify the model only if `model` is the first field. If the relay cannot identify the model or the request routes to Anthropic, the body streams to Anthropic unmodified. If the request routes to an enabled translated provider (Codex, Together, Kimi, or Cursor), the relay returns `413 request_too_large`. |
+| `limits.maxBufferedBodyBytes` | `33554432` (32 MiB) | Maximum request body bytes the relay buffers. For a larger body, the relay can identify the model only if `model` is the first field. If the relay detects an active redirect source in the buffered prefix, a larger body gets `413 request_too_large`. If the request routes to an enabled translated provider (Codex, Together, Kimi, or Cursor), the relay also returns `413 request_too_large`. Otherwise, the relay streams the larger body to Anthropic without changes. |
 | `limits.pingIntervalMs` | `15000` (15 s) | Interval between SSE ping frames sent to clients during long Codex streams |
 | `codexIngress.enabled` | `false` | Enable the reserved native Codex ingress endpoints. |
 | `codexIngress.subscriptionBaseUrl` | `"https://chatgpt.com/backend-api/codex"` | Native Codex subscription upstream. |
@@ -1379,7 +1435,9 @@ how the request was dispatched. Valid values:
 
 | Value | When |
 |-------|------|
-| `anthropic` | Request forwarded to Anthropic verbatim (normal passthrough — unresolved or plain Anthropic model names) |
+| `anthropic` | Normal passthrough to Anthropic with no redirect match. |
+| `anthropic:streamed` | The body exceeds the buffer limit. The relay reads the model from the prefix and streams the body to Anthropic. |
+| `anthropic:streamed:unsniffed` | The body exceeds the buffer limit. The prefix does not identify a model, so the relay streams the body to Anthropic. |
 | `anthropic:ambiguous` | Fail-open forward: two providers claim the same family name; relay forwards to Anthropic and emits `ambiguous_model_name` warn |
 | `anthropic:fallback` | Fail-open forward: colon-qualified name whose prefix is not a registered provider; relay forwards to Anthropic and emits `unknown_provider_qualifier` warn |
 | `codex:{endpoint}:{model}` | Request routed to the Codex provider leg (e.g. `codex:messages:gpt-5.6-sol`, `codex:count_tokens:gpt-5.6-sol`) |
@@ -1387,6 +1445,7 @@ how the request was dispatched. Valid values:
 | `kimi:{endpoint}:{model}` | Request routed to the Kimi leg (e.g. `kimi:messages:kimi-for-coding`). Without a `providers.kimi` block, the relay returned a synthesized 400 and sent nothing upstream |
 | `cursor:{endpoint}:{model}` | Cursor route, for example `cursor:messages:composer-2.5` or `cursor:count_tokens:composer-2.5`. `{model}` is the ID without `cursor:`. Without a `providers.cursor` block, the relay returns a local 400. |
 | `invalid_qualified` | Malformed model ID after `together:` or `cursor:`. The relay returns a local 400 and sends nothing upstream. |
+| `redirect_refused` | A model redirect matches, but the request cannot use its target provider. The relay returns a local 400 and sends nothing upstream. |
 | `host_rejected` | Request refused by the loopback `Host`/`Origin` gate before routing; relay returned a synthesized 403 |
 | `codex_ingress:subscription:passthrough` | Subscription-mode Codex ingress; the gateway may translate a resolved Claude request. |
 | `codex_ingress:api:passthrough` | API-mode Codex ingress; the gateway may translate a resolved Claude request. |
@@ -1395,18 +1454,25 @@ how the request was dispatched. Valid values:
 
 The `anthropic:ambiguous` and `anthropic:fallback` values both carry the `anthropic` prefix so
 leg-level filtering (`route starts with anthropic`) continues to work. Codex ingress
-uses the separate `codex_ingress` prefix; its ingress route label is not a destination-provider label. The suffix makes
-fail-open forwards distinguishable from intended Anthropic routes in log queries and alerting.
+uses the separate `codex_ingress` prefix; its ingress route label is not a destination-provider label.
+When a redirect selects a provider, the relay uses that provider's usual `route` value.
+Check `redirect` to identify the match.
 
 ### Log events
 
 | Event | Level | Fields | Notes |
 |-------|-------|--------|-------|
-| `request_complete` | `info` | path, route, model, status, latencyMs | Emitted once per request that received a response. `model` is omitted when not present in the request body. |
-| `client_disconnected` | `info` | path, route, model, latencyMs | Emitted instead of `request_complete` when the client closed the connection before any response headers were sent (e.g. cancelled upload). No `status` field — `res.statusCode` would be Node's 200 initialiser, not a real status. |
+| `request_complete` | `info` | path, route, model, redirect, status, latencyMs | The relay logs this once per request that gets response headers. |
+| `client_disconnected` | `info` | path, route, model, redirect, latencyMs | The relay logs this instead of `request_complete` if the client disconnects before the relay sends response headers. It omits `status`. |
+| `model_redirect_metered` | `warn` | model | At startup, the relay logs one warning for each active metered rule. `model` has the form `source->provider:id`. |
+| `model_redirect_source_not_catalog` | `warn` | model | At startup, the relay logs each rule source that is not in the Claude catalog. |
+| `model_redirect_unsniffed` | `warn` | path | At least one rule is on, but the prefix of a body above the buffer limit does not identify a model. |
 | `ambiguous_model_name` | `warn` | model | Two providers claim the same family name. `model` carries the ambiguous name annotated with the provider list: `"name (p1, p2)"`. Request is forwarded to Anthropic (route `anthropic:ambiguous`). |
 | `unknown_provider_qualifier` | `warn` | model | Colon-qualified model name whose prefix is not a registered provider. `model` is the full as-requested name (e.g. `"kimee:k2"`). Request is forwarded to Anthropic (route `anthropic:fallback`). |
 | `host_rejected` | `warn` | path, errorCode, status | The [loopback `Host`/`Origin` gate](#loopback-hostorigin-gate) refused the request. `errorCode` is the reason (`missing_host`, `foreign_host`, `foreign_origin`) followed by the offending value, lower-cased, restricted to the authority charset and capped at 64 characters. The value appears here and nowhere else — it is never reflected into the response body. |
+
+For a redirect match, `model` is the source name and `redirect` is `source->provider:id`.
+If no rule matches, the relay omits `redirect`. If the relay has no model name, it omits `model`.
 
 ## `x-subswitch-synthesized`
 
@@ -1494,8 +1560,8 @@ End-to-end verification against the real CLI and real upstreams:
 - A Kimi home folder made under umask 002 is open to group writes, so SubSwitch refuses
   its sign-in file. Run `chmod g-w` on the folder, or use umask 022 before `kimi login`.
 - The Kimi device id is new for each SubSwitch process.
-- Kimi has no `accessProfiles` (configVersion 2) routes. Kimi models route only through
-  the model registry.
+- Kimi does not support `accessProfiles` (configVersion 2) routes.
+  Select a Kimi model directly or with a model redirect.
 - The Kimi route has no failover, also after the first turn of a conversation. A Kimi
   failure goes back to the client.
 - Kimi gets no `anthropic-beta` value. A value is added only after a live check shows that Kimi

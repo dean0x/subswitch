@@ -2,7 +2,9 @@ import tls from "node:tls";
 import { readdir, readFile as fsReadFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve as pathResolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { createColors } from "picocolors";
+import { formatRedirectRule } from "./cli-report.js";
 import {
   aliasesByProvider, codexCredentialFor, kimiCredentialFor, providerConfigFor, withCredential,
   type CodexProviderConfig, type Config, type CredentialKindTable, type CursorProviderConfig, type KimiProviderConfig, type ProviderConfigs,
@@ -10,7 +12,10 @@ import {
 } from "./config.js";
 import { createKeychainReader, type KeychainReaderDeps, type KeychainReadError } from "./keychain-read.js";
 import { inspectAuthFile, type AuthInspection } from "./codex-auth.js";
+import { buildRedirectTable, redirectSummary, RedirectSummarySchema, type RedirectTable } from "./model-redirect.js";
 import { isPlainObject } from "./plain-object.js";
+import { readBoundedBody } from "./provider-transport.js";
+import { requestLoopbackHealth } from "./relay-record.js";
 import { MODEL_REGISTRY, buildRoutingTable, formatModelsReport, PROVIDER_IDS, type ProviderId } from "./models.js";
 import { err, ok, type Result } from "./result.js";
 import { createTogetherKeyReader, togetherKeyHintFor, type TogetherKeyReaderDeps } from "./together-auth.js";
@@ -204,8 +209,10 @@ export const PROVIDER_AUTH_INSPECTORS: {
 // Discriminated-union result types
 // ---------------------------------------------------------------------------
 
+type RedirectSummary = ReturnType<typeof redirectSummary>;
+
 export type SubswitchStatus =
-  | { readonly kind: "running"; readonly name: string; readonly version: string }
+  | { readonly kind: "running"; readonly name: string; readonly version: string; readonly redirects?: RedirectSummary }
   | { readonly kind: "connection_refused" }
   | { readonly kind: "not_subswitch" };
 
@@ -252,7 +259,11 @@ export const probeSubswitch = async (port: number, deps: ProbeSubswitchDeps): Pr
   try {
     const parsed: unknown = JSON.parse(result.body);
     if (isPlainObject(parsed) && parsed["name"] === "subswitch" && typeof parsed["version"] === "string") {
-      return { kind: "running", name: parsed["name"] as string, version: parsed["version"] };
+      const redirects = RedirectSummarySchema.safeParse(parsed["modelRedirects"]);
+      return {
+        kind: "running", name: parsed["name"], version: parsed["version"],
+        ...(redirects.success ? { redirects: redirects.data } : {}),
+      };
     }
     return { kind: "not_subswitch" };
   } catch {
@@ -271,55 +282,20 @@ export const probeTlsReachable = async (host: string, deps: ProbeTlsDeps): Promi
 // Production implementations (wired by cli.ts; not imported by tests)
 // ---------------------------------------------------------------------------
 
-const isConnectionRefused = (e: unknown): boolean => {
-  if (!(e instanceof Error)) return false;
-  if (e.message.includes("ECONNREFUSED")) return true;
-  const cause: unknown = (e as { cause?: unknown }).cause;
-  if (cause instanceof AggregateError) {
-    return cause.errors.some(
-      (ce: unknown) => ce instanceof Error && ce.message.includes("ECONNREFUSED"),
-    );
-  }
-  if (cause instanceof Error) return cause.message.includes("ECONNREFUSED");
-  return false;
-};
-
-// Maximum bytes read from the health-endpoint body — the response is small JSON;
-// cap prevents unbounded buffering if the port is occupied by a chatty service. [F49]
 const MAX_BODY_BYTES = 8 * 1024;
 
 export const makeLiveHttpGet = (): ProbeSubswitchDeps["httpGet"] => async (url) => {
+  const match = /^http:\/\/127\.0\.0\.1:(\d{1,5})\/__subswitch\/health$/.exec(url);
+  if (!match) return { ok: false, connectionRefused: false, message: "invalid relay health URL" };
   try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(3_000) });
-    let body = "";
-    const { body: stream } = res;
-    if (stream !== null) {
-      const reader = stream.getReader();
-      const chunks: Uint8Array[] = [];
-      let totalBytes = 0;
-      try {
-        while (totalBytes < MAX_BODY_BYTES) {
-          const { done, value } = await reader.read();
-          if (done || value === undefined) break;
-          chunks.push(value);
-          totalBytes += value.byteLength;
-        }
-      } finally {
-        reader.releaseLock();
-      }
-      body = new TextDecoder().decode(
-        chunks.reduce<Uint8Array>((acc, chunk) => {
-          const merged = new Uint8Array(acc.byteLength + chunk.byteLength);
-          merged.set(acc);
-          merged.set(chunk, acc.byteLength);
-          return merged;
-        }, new Uint8Array(0)),
-      );
-    }
-    return { ok: true, status: res.status, body };
+    const signal = AbortSignal.timeout(3_000);
+    const res = await requestLoopbackHealth(Number(match[1]), signal);
+    const body = await readBoundedBody(res.body, MAX_BODY_BYTES, signal);
+    if (!body.complete || body.truncated) return { ok: false, connectionRefused: false, message: "invalid relay health response" };
+    return { ok: true, status: res.status, body: body.text };
   } catch (e) {
-    if (isConnectionRefused(e)) return { ok: false, connectionRefused: true };
-    return { ok: false, connectionRefused: false, message: String(e) };
+    if (e instanceof Error && "code" in e && e.code === "ECONNREFUSED") return { ok: false, connectionRefused: true };
+    return { ok: false, connectionRefused: false, message: "relay health request failed" };
   }
 };
 
@@ -399,13 +375,33 @@ const LABEL_WIDTH = 22;
 const row = (label: string, value: string): string => `  ${label}`.padEnd(LABEL_WIDTH) + value;
 export { row as doctorRow };
 
+const redirectDoctorRows = (table: RedirectTable, live: SubswitchStatus): readonly string[] => {
+  const file = redirectSummary(table);
+  const lines = file.map(entry => row("redirect:", formatRedirectRule(entry)));
+  for (const source of table.uncatalogued) {
+    lines.push(row("redirect info:", `${source} is not in the Claude catalog`));
+  }
+
+  if (live.kind !== "running") return lines;
+  const current = live.redirects ?? [];
+  const bySource = (a: RedirectSummary[number], b: RedirectSummary[number]): number => a.source.localeCompare(b.source);
+  if (isDeepStrictEqual(file.toSorted(bySource), current.toSorted(bySource))) return lines;
+
+  if (current.length === 0) {
+    lines.push(row("live redirect:", live.redirects === undefined ? "not reported" : "(no rules)"));
+  } else {
+    for (const entry of current) lines.push(row("live redirect:", formatRedirectRule(entry)));
+  }
+  lines.push(row("redirect warning:", "restart the relay to apply the file rules"));
+  return lines;
+};
+
 /**
  * Run all doctor checks and write output to io.write.
  * Returns 0 if all checks passed, 1 if any check failed. (applies PF-006)
  *
- * @param configuredProviderIds Providers the user explicitly opted into. Defaults to
- *   the empty set, i.e. treat every provider as unconfigured — the conservative choice,
- *   because a provider the user never asked for must never fail their exit code.
+ * @param configuredProviderIds Providers with a block in the loaded config.
+ *   An active redirect also requires a usable credential for its target.
  */
 export const runDoctor = async (
   config: Config,
@@ -431,6 +427,8 @@ export const runDoctor = async (
     if (credential.kind !== "cli-signin") io.write(row(`${id}.baseUrl:`, credential.baseUrl));
   }
 
+  const resolveProvider = io.providerConfigFor ?? providerConfigFor;
+
   // Build the routing table once for display and agent-scan. The displayed alias table
   // reads the same per-provider record, so the two cannot disagree about the input.
   const aliases = aliasesByProvider(config);
@@ -450,14 +448,17 @@ export const runDoctor = async (
     io.write(row("alias warning:", pc.yellow(`"${alias}" → "${target}" — target not in registry (explicit override; upstream support is not verified)`)));
   }
 
+  const redirects = buildRedirectTable(config, id => resolveProvider(config, id));
+  if (!redirects.ok) {
+    failures++;
+    io.write(row("redirect:", failStr(`FAIL (Invalid modelRedirects: ${redirects.error.join(", ")})`)));
+  }
+
   // N-provider auth check.
   //
   // PF-006 severity rules:
-  //  - provider absent from the config file  → informational, never a failure. A
-  //    Codex-only user must not start failing the moment a second provider ships
-  //    in the registry.
-  //  - provider present in the config file but its credential is missing or broken
-  //    → failure. The user opted in, so a broken opt-in is a real problem.
+  // A missing credential fails the check if a provider block or an active redirect requires it.
+  // An unused provider does not fail the check.
   //
   // Each check RETURNS its output instead of writing it, so N concurrent checks
   // cannot interleave — rows are written afterwards in PROVIDER_IDS order.
@@ -525,7 +526,6 @@ export const runDoctor = async (
     };
   };
 
-  const resolveProvider = io.providerConfigFor ?? providerConfigFor;
   const runtimeProviders = PROVIDER_IDS.map((id) => ({ id, credential: resolveProvider(config, id) }));
 
   // Dispatch by id: the generic key keeps each inspector paired with its own config slice.
@@ -536,7 +536,8 @@ export const runDoctor = async (
     const inspection = credential.kind === "native-keychain"
       ? await inspectNativeKeychain(credential, io.keychainReader)
       : await inspectProvider(id);
-    const optedIn = configuredProviderIds.has(id);
+    const optedIn = configuredProviderIds.has(id) || (redirects.ok &&
+      redirects.value.rules.some(rule => rule.kind === "on" && rule.provider === id));
     switch (inspection.kind) {
       case "not-opted-in": return {
         lines: [row(`${id} auth:`, pc.dim("not turned on") +
@@ -626,6 +627,10 @@ export const runDoctor = async (
       failures++;
       io.write(row("subswitch running:", failStr("UNKNOWN") + ` (something else is on port ${config.port})`));
       break;
+  }
+
+  if (redirects.ok) {
+    for (const line of redirectDoctorRows(redirects.value, subswitchStatus)) io.write(line);
   }
 
   // Write TLS results using a shared helper to eliminate duplication. [F28]

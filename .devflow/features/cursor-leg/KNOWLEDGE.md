@@ -3,7 +3,7 @@ feature: cursor-leg
 name: Cursor CLI leg
 description: "Use when changing the Cursor route: the signed-in Cursor CLI runner, stream tool watch, MCP bridge, chat map, workspaces, usage lines, shutdown, doctor row or live check. Keywords: cursor, agent, runner, mcp, chat."
 category: architecture
-directories: [src/cursor-, src/server.ts, src/cli.ts, src/doctor.ts, e2e/gates/cursor-live-check.ts, e2e/gates/live-gate.ts, test/helpers/cursor-fake-agent.ts, test/fixtures/cursor-events.ts]
+directories: [src/cursor-, src/server.ts, src/cli.ts, src/doctor.ts, e2e/gates/cursor-live-check.ts, e2e/gates/live-check-shared.ts, test/helpers/cursor-fake-agent.ts, test/fixtures/cursor-events.ts]
 created: 2026-11-29
 updated: 2026-11-29
 ---
@@ -182,7 +182,7 @@ Pool check first. Then: `stop_sequences` refused, `tool_choice` `tool` or `any` 
 
 ### Live check
 
-`npm run probe:cursor` (`e2e/gates/cursor-live-check.ts`, shared parts in `e2e/gates/live-gate.ts`) runs native Claude Code (`claudePrintArgs`) against a private loopback relay in three steps: `plain_stream`, `tool_round_trip` and `paid_refusal`. Rules:
+`npm run probe:cursor` (`e2e/gates/cursor-live-check.ts`, shared parts in `e2e/gates/live-check-shared.ts`) runs native Claude Code (`claudePrintArgs`) against a private loopback relay in three steps: `plain_stream`, `tool_round_trip` and `paid_refusal`. Rules:
 
 - Consent: `--live` needs a TTY, no CI, the typed `LIVE_PHRASE` and the full cooldown. `--dry-run` skips these and swaps in the fake agent and a fake client (`cursor-live-fake-client.ts`).
 - Preflight refuses a user config that holds a `cursor` block, and a missing built bridge entry.
@@ -302,7 +302,7 @@ The check runs real Claude Code, so a Claude version change can break step shape
 - `src/cursor-errors.ts`, `src/cursor-contract.ts`, `src/cursor-models.ts`, `src/cursor-handler.ts` - fixed replies, shared limits, model grammar and pool, request rules
 - `src/server.ts` - `resolveLiveCursor`, `liveCursorDeps`, `liveCursorCommandDeps`, `createCursorProvider`, `closeProviders`
 - `src/doctor.ts`, `src/cli.ts`, `src/agent-scan.ts` - doctor rows, models line, paid pin warning
-- `e2e/gates/cursor-live-check.ts`, `e2e/gates/cursor-live-fake-client.ts`, `e2e/gates/live-gate.ts` - live check and shared gate parts
+- `e2e/gates/cursor-live-check.ts`, `e2e/gates/cursor-live-fake-client.ts`, `e2e/gates/live-check-shared.ts` - live check and shared gate parts
 - `test/helpers/cursor-fake-agent.ts`, `test/fixtures/cursor-events.ts`, `test/helpers/server-deps.ts`, `test/helpers/deny-exec-file.ts` - fake CLI, synthetic records, refusing deps, exec preload
 - `test/unit/source-text-guards.test.ts` - env, runner, flag, import and live-check guards
 

@@ -305,6 +305,29 @@ test("resumes ordered tool results and reports late sibling names as not run", a
   assert.equal(relay.forms.filter(({ kind }) => kind === "mcp-enable").length, 1);
 });
 
+test("PROVIDER-ISOLATION Cursor: client thinking and headers do not reach the CLI", async (t) => {
+  const relay = await fixture(t, { runs: { open: success("answer"), next: success("again") } });
+  const headers = { "content-type": "application/json", authorization: "Bearer isolation-client-bearer",
+    "x-api-key": "isolation-client-key", "anthropic-beta": "isolation-client-beta" };
+  const send = (body: unknown) => fetch(`http://127.0.0.1:${relay.port}/v1/messages`,
+    { method: "POST", headers, body: JSON.stringify(body), signal: AbortSignal.timeout(7000) });
+  const first = request("open");
+  const response = await send(first);
+  assert.equal(response.status, 200);
+  const answer = { role: "assistant", content: [
+    { type: "thinking", thinking: "isolation-private-thought", signature: "isolation-private-signature" },
+    { type: "redacted_thinking", data: "isolation-private-redacted" },
+    ...(await messageOf(response)).content] };
+  const resumed = await send({ ...first, messages: [...first.messages, answer, user("next")] });
+  assert.equal(resumed.status, 200);
+  assert.deepEqual((await messageOf(resumed)).content, [textBlock("again")]);
+  assert.equal(relay.upstream.requests.length, 0);
+  const runs = (await relay.trace()).filter(({ kind }) => kind === "-p");
+  assert.equal(runs.length, 2);
+  const seen = JSON.stringify(await relay.trace()) + await readFile(join(runs[0]?.cwd ?? "", "AGENTS.md"), "utf8");
+  assert.doesNotMatch(seen, /isolation-(?:private|client)/);
+});
+
 test("starts a new chat from user and later system messages and resumes it", async (t) => {
   const reminder = "<system-reminder>context</system-reminder>";
   const system = (content: unknown) => ({ role: "system", content });
