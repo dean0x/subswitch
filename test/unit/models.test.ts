@@ -46,7 +46,24 @@ describe("Together registry guards", () => {
       { alias: "opus", target: vetted.id }, { alias: "fixture-pin", target: "claude-test" },
     ]);
     assert.deepEqual(resolveModel(build.table, "opus"), { kind: "unresolved" });
+    assert.deepEqual(resolveModel(build.table, "sonnet"), { kind: "unresolved" });
+    const expected = { kind: "resolved", target: { id: "fixture/reserved", provider: "together", family: "sonnet" } };
+    assert.deepEqual(resolveModel(build.table, "fixture/reserved"), expected);
+    assert.deepEqual(resolveModel(build.table, "together:fixture/reserved"), expected);
+    assert.deepEqual(resolveModel(build.table, "together:sonnet"), expected);
   });
+});
+
+it("requires a qualifier for a reserved id but not for its unreserved family", () => {
+  const { table } = buildRoutingTable([
+    { id: "claude-external", provider: "codex", family: "fixture-family", gen: [1] },
+  ], emptyAliases());
+
+  assert.deepEqual(resolveModel(table, "claude-external"), { kind: "unresolved" });
+  const expected = { kind: "resolved", target: { id: "claude-external", provider: "codex", family: "fixture-family" } };
+  assert.deepEqual(resolveModel(table, "codex:claude-external"), expected);
+  assert.deepEqual(resolveModel(table, "fixture-family"), expected);
+  assert.deepEqual(resolveModel(table, "codex:fixture-family"), expected);
 });
 
 describe("Kimi registry entries", () => {

@@ -36,6 +36,15 @@ const fieldKeysCoversAllLogFields = (): void => {
 };
 void fieldKeysCoversAllLogFields;
 
+const redirectFieldType = (): void => {
+  type RedirectField = Pick<LogFields, "redirect">;
+  type Expected = { readonly redirect?: string };
+  type Matches = [RedirectField, Expected] extends [Expected, RedirectField] ? true : false;
+  const matches: Matches = true;
+  void matches;
+};
+void redirectFieldType;
+
 const lifecycleFieldTypes = (): void => {
   type LifecycleFields = Pick<LogFields, "pid" | "signal" | "exitCode" | "version" | "requesterPid" | "requesterPpid">;
   type Expected = {
