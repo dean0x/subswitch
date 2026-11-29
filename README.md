@@ -23,6 +23,9 @@ permissions, and execution loop.
   configuration, Kimi model names go to the Kimi coding Messages API with the sign-in of
   your Kimi CLI. Claude Code is the only supported client for this route; the Codex
   client integration does not route to Kimi. See [Kimi Code](#kimi-code-kimi-cli-sign-in).
+- **Claude Code → Cursor CLI (opt-in):** `cursor:<model-id>` uses your Cursor CLI
+  sign-in when your user config has a `providers.cursor` block. Models outside the
+  base pool need a separate opt-in. See [Cursor (CLI)](#cursor-cli).
 - **Codex → Claude:** registered Claude models and aliases are translated to
   Messages. OpenAI models continue to OpenAI. Reverse-enabled sessions adapt the
   collaboration namespace so cross-provider task messages are readable.
@@ -37,6 +40,7 @@ settings and client binaries are not patched or downgraded.
 Claude Code ──► SubSwitch ──► OpenAI for selected OpenAI models
                          ├─► Together for together: models (your paid key)
                          ├─► Kimi for Kimi models (with the opt-in block)
+                         ├─► Cursor CLI for cursor: models (with the opt-in block)
                          └─► Anthropic for other requests
 
 Codex ───────► SubSwitch ──► Anthropic for selected Claude models
@@ -266,6 +270,8 @@ Node reads the certificate file at each service start.
 Run install again if those paths or the port change.
 To remove the extra certificate path, run install again with `NODE_EXTRA_CA_CERTS` unset.
 For Together requests, use the [Keychain item](#together-key), not `TOGETHER_API_KEY`.
+The service does not use your shell's `PATH`. For Cursor, set `providers.cursor.binaryPath`
+to the absolute path of the CLI if the service cannot find it.
 
 To restart the installed service, run:
 
@@ -347,8 +353,7 @@ npm run doctor     # same as `subswitch doctor`
 ## Together AI (paid API key)
 
 > **This route costs money.** Together AI bills each request per token to your own
-> Together API key. It is the only paid destination in SubSwitch. SubSwitch uses it only
-> when a request names a `together:` model; all other traffic stays on your subscriptions.
+> Together API key. SubSwitch uses that key only when a request names a `together:` model.
 
 Claude Code is the only supported client for this route. The Codex client integration
 does not route to Together. This section describes the configured behavior; a live
@@ -602,6 +607,126 @@ that `SUBSWITCH_CONFIG` names. A project `subswitch.config.json` that sets
   A loopback URL passes the config load but prevents relay startup.
 - The [config reference](#config-reference) lists every `providers.kimi` key.
 
+## Cursor (CLI)
+
+> **The Cursor route is off by default.** Without a `providers.cursor` block, a valid
+> `cursor:` name gets a local 400. SubSwitch does not start the CLI or fall back to Anthropic.
+
+This route is for Claude Code, not the Codex client. Only macOS Cursor CLI sign-in has
+live evidence. See the [Cursor live check](e2e/gates/README.md#cursor-live-check)
+for the scope of the check.
+
+1. Install Cursor CLI. Sign in from your terminal with `agent login`.
+2. Use the installed SubSwitch package. If you use a source checkout, build it first
+   with `npm run build`. The route needs `dist/cursor-mcp.js`.
+3. Add this block to your user config or the file that `SUBSWITCH_CONFIG` names.
+
+   ```json
+   { "providers": { "cursor": { "allowPaidModels": false } } }
+   ```
+
+4. Restart the relay. Run `subswitch doctor` to check the binary, version, sign-in,
+   and paid model status. An unknown sign-in status gives a warning.
+5. Set the model of a Claude Code subagent to `cursor:composer-2.5`. Keep the small,
+   fast model on Anthropic to avoid Cursor CLI start and new-chat costs for those requests.
+
+### Cursor models
+
+- Only `cursor:<model-id>` routes to Cursor. Use a CLI model ID after `cursor:`.
+  SubSwitch has no Cursor model registry or Cursor aliases. The CLI decides if a model is available.
+- The base pool contains exactly `composer-2.5`, `cursor-grok-4.5-high`, and
+  `cursor-grok-4.6-high`. The list is built in and can become out of date.
+- All other IDs need `providers.cursor.allowPaidModels: true` and can incur charges on your
+  Cursor account. This includes `auto`, all Grok 4.7 IDs, `-fast` variants, and other effort IDs.
+  Grok 4.7 has no base pool ID. Use an explicit model variant to select effort.
+- `subswitch models` shows a `cursor:<model-id>` line with the current policy and eligible
+  IDs from the CLI when available. The relay does not request the catalog for each turn.
+- Check agent pins in projects before you use them. If paid models are on, `subswitch doctor`
+  warns about Cursor pins outside the base pool.
+
+### Cursor requests and recovery
+
+| Request | Cursor CLI starts |
+| --- | --- |
+| New chat | One inference run and one `mcp enable`, plus at most one `mcp list` |
+| Resume, including a tool result | One inference run, plus at most one `mcp list` |
+| `count_tokens` | None. SubSwitch returns a local estimate. |
+| Paid model refusal on `messages` | None. SubSwitch returns a local 400. |
+
+A successful `mcp list` check is shared and stays valid for 30 s. For a tool round trip,
+SubSwitch stops the first run after the tool call window. Claude Code executes the tools.
+The next request resumes the chat with the results. Streamed and JSON reply IDs start
+with `msg_cursor_`.
+
+A new chat requires one user turn. A resume must match the stored history, system
+text, tool list, and any pending tool calls. A restart, eviction, cancel, rewind,
+`max_tokens` stop, or `/model` switch ends the Cursor chat. If a session cannot resume,
+start a new session, or use `/compact`. SubSwitch does not replay the full conversation
+into a new Cursor chat.
+
+SubSwitch refuses image and document blocks, `stop_sequences`, and `tool_choice` types
+`"tool"` and `"any"`. The `"none"` type removes the tool list. The route ignores
+`temperature`, `top_p`, `top_k`, `thinking`, and `output_config.effort`. The prompt can
+use at most 8 MiB and each encoded tool result at most 1 MiB. A failure does not route
+to another model or provider. A usage-limit failure has no verified live classification;
+the generic response is 502 (`Cursor CLI run failed`).
+
+### Cursor usage and cost
+
+The output bound uses the lower of `max_tokens` and `providers.cursor.maxRunOutputTokens`.
+The CLI has no hard per-request output cap. SubSwitch stops it at a local estimate that
+can pass the bound by one delta. Each CLI start took about 2 to 3 s in early checks.
+A new chat took about 6 to 9 s before the first token and used about 8,000 to 14,000
+harness tokens. The bounded live check does not measure first-token time.
+
+SubSwitch uses CLI usage when present. If a run stops without usage, SubSwitch estimates
+input from stdin bytes divided by four, rounded up. For a new chat it includes the bytes
+of the system text and tool file and adds 8,000 harness tokens. The actual harness cost can
+be about 6,000 tokens higher. The output estimate divides the characters of text, hidden
+thinking, and tool input by four and rounds up.
+
+On resume, the input estimate omits the history that the CLI sends again. The estimate
+is correct only if all that history counts as cache reads. A cache miss makes it too low.
+The conversation sum includes input, output, and cache writes, but not cache reads.
+If the sum exceeds `providers.cursor.maxConversationTokens`, SubSwitch refuses the next
+turn. This is not a hard spend cap. There is no daily or per-conversation run cap.
+
+Each recorded run adds a line to `<stateDir>/cursor-usage/<port>/cursor-usage.jsonl`.
+Each line has a `runId` UUID for readers to identify repeats. The `source` field is
+`result` or `estimate`. Rotation keeps eight files of up to 2 MiB each, or 16 MiB per
+port. Read the files before rotation removes them. A run can lose its record if it
+cannot put the record in the queue before the shutdown deadline.
+
+### Cursor data and local access
+
+The CLI sends your prompt, system text, tool definitions, and tool results to Cursor.
+Tool results can contain file contents. Cursor's terms and data policies apply.
+Any local process that can reach the relay can submit a Cursor request when the route is on.
+Such requests can use your base pool or incur charges if paid models are on.
+
+`<stateDir>` is `~/.cache/subswitch` by default, or `subswitch` under an absolute
+`XDG_CACHE_HOME`. SubSwitch uses the private `<stateDir>/cursor-cwd` folder for CLI
+commands that do not use a chat. Chat workspaces use `<stateDir>/cursor/<port>/<uuid>`.
+They hold the system text and tool definitions.
+
+The private `cursor-config` folder holds the CLI config. The inference run and
+`agent mcp enable` use `<stateDir>/cursor-config/<port>/<uuid>`, which SubSwitch
+removes with the workspace. The other forms (`mcp list`, `models`, `status`, and
+`--version`) use `<stateDir>/cursor-config/<port>/cli`. Startup removes old workspace
+and UUID config folders for its port, but keeps `cli`.
+
+### Cursor configuration
+
+The whole `providers.cursor` block loads only from the user config or from the file
+that `SUBSWITCH_CONFIG` names. A project file that sets the block fails at load.
+The [config reference](#config-reference) lists every key. Cursor does not use a
+`baseUrl` or `accessProfiles` route.
+
+SubSwitch resolves `agent`, then `cursor-agent`, on the relay's `PATH`, unless you set
+`providers.cursor.binaryPath`. Set that key to the absolute binary path if the macOS
+login service cannot find the CLI. The service does not use your shell's `PATH`.
+If a CLI update moves the binary, correct the path if necessary and restart the relay.
+
 ## Codex → Claude
 
 Sign in normally with both clients, then enable the reverse path:
@@ -754,8 +879,9 @@ These two effort sets are not live-verified.
 
 Optional configuration goes in the user config or in a project `subswitch.config.json`
 (gitignored). See [`subswitch.config.example.json`](subswitch.config.example.json) for
-every knob and its default. Some keys in the example load only from the user config or
-an explicit file. The list follows below.
+example settings and the [config reference](#config-reference) for defaults.
+Some keys in the example load only from the user config or an explicit file.
+Remove the `providers.cursor` block from the example if you want Cursor to stay off.
 
 The config file is located by the following precedence (highest wins):
 
@@ -768,8 +894,8 @@ An explicit `SUBSWITCH_CONFIG` file is authoritative and is not merged with the 
 Explicit config paths passed by callers of `loadConfig` also bypass the merge.
 `doctor` displays every loaded source, and errors identify source paths.
 
-`accessProfiles`, `routes`, and the whole `providers.together` and `providers.kimi` blocks
-load only from the user configuration or an explicit file.
+`accessProfiles`, `routes`, and the whole `providers.together`, `providers.kimi`, and
+`providers.cursor` blocks load only from the user configuration or an explicit file.
 This rule includes each profile's `allowInsecureBaseUrl` value.
 A project file that declares any of these keys fails with an error, even for an empty value.
 Move those keys to the user file, or select the file with `SUBSWITCH_CONFIG`.
@@ -820,7 +946,9 @@ The routable set is the **built-in model registry**:
 [Kimi models](#kimi-models). A Kimi model name routes to Kimi only with a `providers.kimi`
 block; without it, the name gets a local 400 and does not go to Anthropic. Routing follows
 the registry so a new model becomes available on upgrade with no config edit, and
-unconfigured names outside it pass through to Anthropic. The registry itself is not
+unconfigured names outside it pass through to Anthropic unless a provider reserves
+that qualifier. Cursor reserves `cursor:` and passes the ID to the CLI after its
+[model checks](#cursor-models). The registry itself is not
 configurable; to reach a Codex model before subswitch registers it, point a
 `providers.codex.aliases` entry at its id (`"sol-next": "gpt-future-sol"`, replacing
 the illustrative target with a real model ID available to your account). The alias
@@ -944,7 +1072,18 @@ All keys and their defaults:
 | `providers.kimi.streamIdleTimeoutMs` | `300000` (5 min) | Kimi stream idle timeout — resets on each SSE chunk |
 | `providers.kimi.maxSseEventBytes` | `4194304` (4 MiB) | Maximum bytes per individual SSE event from Kimi |
 | `providers.kimi.maxAggregateBytes` | `67108864` (64 MiB) | Maximum total accumulated frame bytes for non-streaming response aggregation; exceeding this returns 502 |
-| `limits.maxBufferedBodyBytes` | `33554432` (32 MiB) | Maximum request body bytes the relay buffers. A larger body is streamed to Anthropic unmodified; on a translated (Codex, Together or Kimi) route it is answered `413 request_too_large`. |
+| `providers.cursor` | not set | **Opt-in block.** User config or `SUBSWITCH_CONFIG` only. Without the block, valid `cursor:` names get a local 400. |
+| `providers.cursor.binaryPath` | not set | Absolute path to the Cursor CLI. If unset, look for `agent`, then `cursor-agent`, on `PATH`. |
+| `providers.cursor.allowPaidModels` | `false` | Permit models outside the Cursor base pool. |
+| `providers.cursor.requestTimeoutMs` | `600000` (10 min) | Wall-clock limit per Cursor Messages request. |
+| `providers.cursor.streamIdleTimeoutMs` | `300000` (5 min) | Idle limit for a Cursor run. |
+| `providers.cursor.maxRunOutputTokens` | `32000` | Maximum estimated output tokens per run. This is not a hard CLI cap. |
+| `providers.cursor.maxConversationTokens` | `2000000` | Refuse a resume if the conversation token sum exceeds this limit. |
+| `providers.cursor.toolCallWindowMs` | `150` | Time to collect related tool calls before the run stops. Maximum `2000` ms. |
+| `providers.cursor.maxConversations` | `32` | Maximum retained Cursor conversations per relay. |
+| `providers.cursor.conversationIdleMs` | `14400000` (4 h) | Idle age after which a Cursor conversation cannot resume. |
+| `providers.cursor.maxConcurrentRuns` | `4` | Maximum concurrent Cursor inference requests per relay. |
+| `limits.maxBufferedBodyBytes` | `33554432` (32 MiB) | Maximum request body bytes the relay buffers. A larger body streams to Anthropic unmodified. On an enabled translated route (Codex, Together, Kimi, or Cursor), it gets `413 request_too_large`. |
 | `limits.pingIntervalMs` | `15000` (15 s) | Interval between SSE ping frames sent to clients during long Codex streams |
 | `codexIngress.enabled` | `false` | Enable the reserved native Codex ingress endpoints. |
 | `codexIngress.subscriptionBaseUrl` | `"https://chatgpt.com/backend-api/codex"` | Native Codex subscription upstream. |
@@ -1014,7 +1153,7 @@ subswitch configures its inbound `http.Server` with the following fixed values:
 | `maxHeaderSize` | `65 536` bytes (64 KiB) | Anthropic's own limit; subswitch returns a `431 Request Header Fields Too Large` (Anthropic-shaped) when exceeded |
 
 When a client sends a body larger than `limits.maxBufferedBodyBytes` to a translated
-(Codex, Together or Kimi) route, subswitch returns 413 and then **drains the remaining upload bytes** before
+(Codex, Together, Kimi, or Cursor) route that is on, subswitch returns 413 and then **drains the remaining upload bytes** before
 closing the connection. This lets the client read the 413 response; without the drain, the
 TCP write-buffer fills and the client's `recv()` never sees the 413 body. For
 Anthropic-bound bodies above the window, subswitch streams the body verbatim and Anthropic
@@ -1055,7 +1194,8 @@ subswitch models --json | jq .models[].id
     { "id": "anthropic", "displayName": "Anthropic", "routing": "passthrough" },
     { "id": "codex", "displayName": "Codex", "routing": "registry" },
     { "id": "together", "displayName": "Together", "routing": "registry" },
-    { "id": "kimi", "displayName": "Kimi", "routing": "registry" }
+    { "id": "kimi", "displayName": "Kimi", "routing": "registry" },
+    { "id": "cursor", "displayName": "Cursor CLI", "routing": "registry" }
   ],
   "models": [
     {
@@ -1234,7 +1374,8 @@ how the request was dispatched. Valid values:
 | `codex:{endpoint}:{model}` | Request routed to the Codex provider leg (e.g. `codex:messages:gpt-5.6-sol`, `codex:count_tokens:gpt-5.6-sol`) |
 | `together:{endpoint}:{model}` | Request routed to the paid Together AI leg; `{model}` is the id after the `together:` prefix |
 | `kimi:{endpoint}:{model}` | Request routed to the Kimi leg (e.g. `kimi:messages:kimi-for-coding`). Without a `providers.kimi` block, the relay returned a synthesized 400 and sent nothing upstream |
-| `invalid_qualified` | Malformed model id after the `together:` prefix; relay returned a synthesized 400 and sent nothing upstream |
+| `cursor:{endpoint}:{model}` | Cursor route, for example `cursor:messages:composer-2.5` or `cursor:count_tokens:composer-2.5`. `{model}` is the ID without `cursor:`. Without a `providers.cursor` block, the relay returns a local 400. |
+| `invalid_qualified` | Malformed model ID after `together:` or `cursor:`. The relay returns a local 400 and sends nothing upstream. |
 | `host_rejected` | Request refused by the loopback `Host`/`Origin` gate before routing; relay returned a synthesized 403 |
 | `codex_ingress:subscription:passthrough` | Subscription-mode Codex ingress; the gateway may translate a resolved Claude request. |
 | `codex_ingress:api:passthrough` | API-mode Codex ingress; the gateway may translate a resolved Claude request. |
@@ -1279,6 +1420,8 @@ This header is present on:
   translates Together Chat Completions → Anthropic Messages.
 - **Kimi-leg responses**: the same rule applies to the Kimi leg, which rebuilds the
   Kimi Messages stream before it reaches the client.
+- **Cursor-leg responses**: SubSwitch converts Cursor CLI output to Messages replies.
+  The header is present on these replies and on local Cursor errors.
 - **Relay management endpoints**: `/__subswitch/health` (200 OK), and any
   unrecognized `/__subswitch/*` path (404 — fixed body, path not reflected).
 
@@ -1347,6 +1490,29 @@ End-to-end verification against the real CLI and real upstreams:
 - Kimi gets no `anthropic-beta` value. A value is added only after a live check shows that Kimi
   accepts that value.
 
+### Cursor limits
+
+- The owner live check covers only a plain stream, a tool round trip, and a paid model refusal.
+  It does not recheck the CLI's tool rules. Tests with a fake CLI cover parallel runs,
+  cancel, shutdown, and orphan cleanup, not which calls the real CLI denies.
+- For built-in `read`, `shell`, `edit`, `webFetch`, `grep`, and `glob` calls, SubSwitch
+  waits for the result. The run can continue only if the result exactly matches the
+  expected denial shape. For `grep` and `glob`, that shape is an empty result.
+  Any other built-in result stops the request: `Cursor CLI returned an unexpected built-in tool result.`
+- The eighth denied built-in call stops the run. An unknown tool kind or a call to
+  another MCP server stops the request as soon as the call starts. The respective log
+  events are `cursor_builtin_result_not_denied`, `cursor_denied_builtin_limit`, and
+  `cursor_tool_not_allowed` for the unexpected result, denial limit, and disallowed call.
+- The CLI uses your home folder. Your Cursor hooks, rules, parent `AGENTS.md` files,
+  and global MCP servers can still load. The CLI controls which local files it sends
+  to Cursor. SubSwitch cannot prevent the CLI from sending files that your account can read.
+- The CLI can keep chat data under its own home folder. SubSwitch does not remove that data.
+  `agent mcp enable` saves its approval under your home, outside the per-workspace config.
+  SubSwitch cannot remove that approval.
+- If the relay crashes, a CLI process can finish its current turn. The next startup
+  removes old workspaces for the same port. A chat that can no longer resume can retain
+  its workspace until eviction, idle cleanup, or shutdown.
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for prerequisites, quality gates, and
@@ -1361,8 +1527,9 @@ requests that spend the Together key; keep the Together balance small (see
 [Together local access](#together-local-access)). With a `providers.kimi` block,
 SubSwitch also reads and renews the sign-in file of your Kimi CLI (see
 [Kimi sign-in](#kimi-sign-in)), and any local process can send Kimi requests that use
-your Kimi plan. Report vulnerabilities privately — see [SECURITY.md](SECURITY.md). Do not
-open a public issue for security reports.
+your Kimi plan. The [Cursor data and local access](#cursor-data-and-local-access)
+section describes the same local access for the Cursor route. Report vulnerabilities
+privately. See [SECURITY.md](SECURITY.md). Do not open a public issue for security reports.
 
 ### Loopback `Host`/`Origin` gate
 

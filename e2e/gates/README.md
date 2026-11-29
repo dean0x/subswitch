@@ -112,6 +112,40 @@ temporary home, a free port, a fabricated Kimi sign-in, and fake Kimi and Claude
 `run-action` starts a fake client in the same type of client folder. The dry run makes no
 request off the loopback host.
 
+## Cursor live check
+
+```sh
+npm run probe:cursor -- --dry-run --evidence-root <absolute private folder>
+npm run probe:cursor -- --live --evidence-root <absolute private folder>
+```
+
+Run from a source checkout with its dependencies installed. The command builds the package
+first and requires `dist/cursor-mcp.js`. Use an existing private evidence folder that you own.
+Only the owner runs `--live`, with an active Cursor CLI sign-in. The live mode refuses CI,
+requires a terminal on stdin and stdout, and requires the exact phrase it prints. It then
+waits 75 s. It refuses a `providers.cursor` user config block and forces `allowPaidModels`
+off in the check's own relay.
+
+The check uses a fixed Claude Messages client on loopback. It does not start Claude Code
+or verify native Claude Code behavior. The client uses a private folder with only a copy
+of `package.json`. Its only tool is `Read` of `./package.json`, and it returns only `name`.
+
+1. Stream one plain turn on `cursor:composer-2.5`.
+2. Use the same model for one tool round trip. Stop the first run for the tool call.
+   Resume once with the tool result and check the final text.
+3. Request `cursor:grok-4.7-high` with paid models off. Require the fixed local 400 that
+   names `providers.cursor.allowPaidModels`. This step permits no CLI start or inference.
+
+The check permits at most three inference runs, three `mcp list` starts, and two
+`mcp enable` starts. It checks the cap for each form before each start. Each run has a
+64 KiB prompt cap and a 90 s request limit. A built-in tool event stops the check.
+The check stops at the first failed step and does not retry.
+
+The check writes `report.json` in a new folder under the evidence root. Each row holds
+only the step, outcome, CLI start counts, and usage source label. The check removes its
+scratch folder. `--dry-run` skips consent and cooldown, uses a fake CLI, and does not
+contact Cursor. It does not establish live behavior.
+
 ## Direct backend checks
 
 ```sh
