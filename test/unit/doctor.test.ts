@@ -84,6 +84,17 @@ describe("probeSubswitch", () => {
     assert.equal(result.kind, "connection_refused");
   });
 
+  it("reports a refused connection through the live HTTP probe", async () => {
+    const server = createServer();
+    assert.ok((await listenServer(server, 0, "127.0.0.1")).ok);
+    const address = server.address();
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    assert.ok(address && typeof address !== "string");
+
+    const result = await probeSubswitch(address.port, { httpGet: makeLiveHttpGet() });
+    assert.deepEqual(result, { kind: "connection_refused" });
+  });
+
   it("returns not_subswitch when a different service responds with a non-subswitch body", async () => {
     const httpGet = async (): Promise<HttpGetResult> => ({
       ok: true,
@@ -572,7 +583,7 @@ describe("runDoctor — model redirects", () => {
     assert.match(output, /restart the relay/);
   });
 
-  it("shows when the current relay has no rules but the file does", async () => {
+  it("shows an explicit empty live rule list as no rules", async () => {
     const { code, output } = await redirectDoctor(codexRule, []);
     assert.equal(code, 0);
     assert.match(output, /live redirect:\s+\(no rules\)/);

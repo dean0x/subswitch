@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import childProcess, { execFile } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
+import { z } from "zod";
 import { startSubswitch, startFakeUpstream } from "./fake-upstreams.js";
 import { loadConfig } from "../../src/config.js";
 import { makeLiveHttpGet, probeSubswitch } from "../../src/doctor.js";
@@ -75,6 +76,28 @@ for (const active of [true, false]) {
   });
 }
 
+// Pin the strict health shape from the 0.9.1 CLI.
+const Release091HealthSchema = z.strictObject({
+  name: z.literal("subswitch"),
+  version: z.string().max(64),
+  pid: z.int().min(2).optional(),
+  nonce: z.string().regex(/^[a-f0-9]{32}$/).optional(),
+  providers: z.array(z.strictObject({
+    id: z.string(), configured: z.boolean(), modelCount: z.int().nonnegative(),
+    keySource: z.literal("env").nullable().optional(),
+  })).optional(),
+  codexIngress: z.strictObject({
+    schemaVersion: z.literal(1),
+    enabled: z.boolean(),
+    mode: z.enum(["model-routing", "passthrough"]),
+    translationAvailable: z.boolean(),
+    credentials: z.literal("client"),
+    transports: z.array(z.enum(["http", "websocket"])),
+    subscriptionAuth: z.literal("native-store").optional(),
+    claudeModelCount: z.number().int().nonnegative().optional(),
+  }).optional(),
+}).refine(({ pid, nonce }) => (pid === undefined) === (nonce === undefined));
+
 const identity = { pid: process.pid, nonce: "ab".repeat(16) };
 
 async function healthUrl(t: TestContext, withIdentity: boolean): Promise<string> {
@@ -102,6 +125,16 @@ it("adds the relay pid and nonce without changing the other health bytes", async
   assert.equal(await identified.text(), `${body.slice(0, -1)},"pid":${identity.pid},"nonce":"${identity.nonce}"}`);
 });
 
+it("returns health that the 0.9.1 CLI accepts when no redirect rules exist", async (t) => {
+  const response = await fetch(await healthUrl(t, true));
+  assert.equal(response.status, 200);
+  const body: unknown = await response.json();
+  const parsed = Release091HealthSchema.safeParse(body);
+  assert.ok(parsed.success, parsed.error?.message);
+  assert.ok(body && typeof body === "object");
+  assert.equal(Object.hasOwn(body, "modelRedirects"), false);
+});
+
 it("does not expose the relay identity to an origin outside loopback", async (t) => {
   const response = await fetch(await healthUrl(t, true), { headers: { Origin: "http://outside.invalid" } });
   assert.equal(response.status, 403);
@@ -124,6 +157,20 @@ it("lists the resolved and disabled redirect rules without credential state", as
     { kind: "off", source: "claude-sonnet-5-5", target: "retired:model" },
   ]);
   assert.deepEqual(proxy.refusedStoreCalls, []);
+});
+
+it("reports redirect rules when all rules are off", async (t) => {
+  const proxy = await startSubswitch({ modelRedirects: {
+    "claude-opus-5-5": { target: "retired:model", enabled: false },
+  } });
+  t.after(proxy.close);
+  const response = await fetch(`${proxy.url}/__subswitch/health`);
+  assert.equal(response.status, 200);
+  const body: unknown = await response.json();
+  assert.ok(body && typeof body === "object" && "modelRedirects" in body);
+  assert.deepEqual(body.modelRedirects, [
+    { kind: "off", source: "claude-opus-5-5", target: "retired:model" },
+  ]);
 });
 
 it("keeps the health body below 8 KiB at the redirect caps", async (t) => {
@@ -169,11 +216,11 @@ describe("__subswitch health namespace", () => {
       "1",
       "health 200 is relay-synthesized and must carry x-subswitch-synthesized: 1",
     );
-    const body = (await response.json()) as { name: string; version: string; modelRedirects: unknown };
-    assert.deepEqual(body.modelRedirects, []);
+    const body: unknown = await response.json();
+    assert.ok(body && typeof body === "object" && "name" in body && "version" in body);
+    assert.equal(Object.hasOwn(body, "modelRedirects"), false);
     assert.equal(body.name, "subswitch");
-    assert.equal(typeof body.version, "string");
-    assert.ok(body.version.length > 0);
+    assert.ok(typeof body.version === "string" && body.version.length > 0);
     // Critical: the health endpoint must never be forwarded to Anthropic.
     assert.equal(anthropic.requests.length, 0, "health check must not forward to Anthropic upstream");
   });

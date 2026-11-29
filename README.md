@@ -87,6 +87,8 @@ Run `subswitch doctor` again before you restart the relay. Then start a new Clau
 - Use `provider:model` for the target. Use a registered ID or a built-in family such as `codex:sol`.
   Redirects ignore config aliases. An explicit route name or another Claude model cannot be a target.
   Kimi needs a `providers.kimi` block. The relay refuses an invalid active rule at startup.
+- The health reply includes `modelRedirects` only if the relay has rules.
+  This list includes disabled rules. With no rules, the health reply remains compatible with the 0.9.1 CLI.
 - **Together costs money.** Together accepts a valid `together:<model-id>` without a registry entry.
   Set `"metered": true` in the rule. Each redirected turn can spend your Together balance.
   See [Together spend](#together-spend).

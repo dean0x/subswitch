@@ -372,7 +372,7 @@ const buildHealthBody = (
     name: SUBSWITCH_NAME,
     version: SUBSWITCH_VERSION,
     codexIngress: codexIngressHealth(config),
-    modelRedirects: redirectSummary(modelRedirects),
+    modelRedirects: modelRedirects.rules.length > 0 ? redirectSummary(modelRedirects) : undefined,
     providers: destinations.map((d) => {
       if (d.routing === "passthrough") {
         // Anthropic is always reachable — no auth file, no model list. (applies ADR-002)
