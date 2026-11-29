@@ -9,7 +9,9 @@ it("TP-47/48: attaches to the fake Gemini route and records its cancel and clean
   const pkg: unknown = JSON.parse(await readFile(new URL("../../package.json", import.meta.url), "utf8"));
   assert.ok(pkg !== null && typeof pkg === "object" && "scripts" in pkg && pkg.scripts !== null && typeof pkg.scripts === "object");
   assert.ok("probe:gemini" in pkg.scripts, "The dry-run command must exist");
-  const { main, runDryCheck, checkEvidence } = await import("../../e2e/gates/gemini-live-check.js");
+  const { main, runCheck, checkEvidence } = await import("../../e2e/gates/gemini-live-check.js");
+  const { GEMINI_MODELS } = await import("../../src/gemini-models.js");
+  const [model, other] = GEMINI_MODELS;
   const root = await mkdtemp(join(await realpath(tmpdir()), "subswitch-gemini-evidence-"));
   t.after(() => rm(root, { recursive: true, force: true }));
 
@@ -38,10 +40,10 @@ it("TP-47/48: attaches to the fake Gemini route and records its cancel and clean
     mkdirSync(userConfigDir, { recursive: true, mode: 0o700 });
     writeFileSync(join(userConfigDir, "config.json"), "not JSON", { mode: 0o600, flag: "wx" });
   };
-  const code = await main(["--dry-run", "--evidence-root", root], {
+  const code = await main(["--dry-run", "--evidence-root", root, "--models", `${model},${other}`], {
     env: { CI: "true" }, stdinIsTTY: false, stdoutIsTTY: false,
     ask: async () => assert.fail("The dry run must not prompt"), out,
-    dryRun: (args) => runDryCheck(args, out),
+    run: (args) => runCheck(args, out),
   });
   assert.equal(code, 0, lines.at(-1));
   assert.equal(offLoopback, 0);
@@ -51,9 +53,14 @@ it("TP-47/48: attaches to the fake Gemini route and records its cancel and clean
   assert.equal(dirs.length, 1);
   const report: unknown = JSON.parse(await readFile(join(root, dirs[0] ?? "", "report.json"), "utf8"));
   assert.equal(checkEvidence(report), true);
+  const folder = join(root, dirs[0] ?? "");
+  assert.deepEqual(JSON.parse(lines.at(-1) ?? "null"), { success: true, failure: null, evidence: folder });
   assert.deepEqual(report, {
-    schemaVersion: 1, mode: "dry-run", success: true, code: null,
-    counts: { probe: { load: 1, generate: 2, output: 32, thinking: 0 }, session: { load: 0, generate: 2, output: 64, thinking: 0 }, cancel: 1 },
-    probeStatus: "2xx", actionRequests: 2, controlPublished: true, controlRemoved: true, cancelled: true,
+    success: true, failure: null,
+    caps: { probe: { load: 1, generate: 3, output: 63, thinking: 0 },
+      session: Object.fromEntries([model, other].map((id) => [id, { generate: 2, output: 64, thinking: 682 }])), total: 8, cancel: 1 },
+    probes: ["stream", "json", "cancel"].map((name) => ({ name, status: "2xx", ok: true })),
+    models: [model, other].map((id) => ({ model: id, dispatches: 2, toolRoundTrip: true, errorReplies: 0, statusClasses: ["2xx"], pass: true })),
+    cleanupOk: true,
   });
 });
