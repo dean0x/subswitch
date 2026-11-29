@@ -24,7 +24,7 @@ const READ_INPUTS: Readonly<Partial<Record<Variant, Record<string, unknown>>>> =
   "read-extra": { file_path: "./package.json", offset: 1, limit: 2000 },
 };
 const plain = "Reply with the single word ready.";
-const ask = "Call the Read tool of the subswitch_cursor_bridge MCP server once on package.json in Claude Code's working directory. Use its absolute path. Use no built-in tool. Return only the name field.";
+const ask = "Call the Read tool of the subswitch_cursor_bridge MCP server once. Set its file_path argument to the absolute path of package.json in Claude Code's working directory. Use no other argument. Use no built-in tool. Return only the name field.";
 const packageFile = new URL("../../package.json", import.meta.url);
 const fixture = async (t: TestContext, variant?: Variant) => {
   const root = await mkdtemp(join(await realpath(tmpdir()), "cursor-live-dry-"));

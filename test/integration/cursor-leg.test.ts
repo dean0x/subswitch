@@ -305,6 +305,30 @@ test("resumes ordered tool results and reports late sibling names as not run", a
   assert.equal(relay.forms.filter(({ kind }) => kind === "mcp-enable").length, 1);
 });
 
+test("passes a call that breaks the tool schema to the client unchanged and its error result back to the CLI", async (t) => {
+  const relay = await fixture(t, { runs: {
+    "bad-read": { events: [init, tool("mcpToolCall", "bad-read", mcp("Read", { path: "/fixture/package.json" }))], hold: true },
+    after: success("retried"),
+  } });
+  const read = { name: "Read", input_schema: { type: "object", properties: { file_path: { type: "string" } }, required: ["file_path"] } };
+  const first = { ...request("bad-read"), tools: [read] };
+  const response = await relay.post(first);
+  assert.equal(response.status, 200);
+  const message = await messageOf(response);
+  assert.equal(message.stop_reason, "tool_use");
+  assert.deepEqual(message.content.map(({ name, input }) => ({ name, input })), [{ name: "Read", input: { path: "/fixture/package.json" } }]);
+  const failure = { type: "tool_result", tool_use_id: message.content[0]?.id, is_error: true,
+    content: "<tool_use_error>InputValidationError: The required parameter `file_path` is missing</tool_use_error>" };
+  const resumed = await relay.post({ ...first, messages: [...first.messages,
+    { role: "assistant", content: message.content }, user([failure, textBlock("after")])] });
+  assert.equal(resumed.status, 200);
+  assert.deepEqual((await messageOf(resumed)).content, [textBlock("retried")]);
+  const runs = (await relay.trace()).filter(({ kind }) => kind === "-p");
+  assert.equal(runs.length, 2);
+  const [line] = runs[1]?.stdin.split("\n") ?? [];
+  assert.deepEqual(JSON.parse(line ?? ""), failure);
+});
+
 test("PROVIDER-ISOLATION Cursor: client thinking and headers do not reach the CLI", async (t) => {
   const relay = await fixture(t, { runs: { open: success("answer"), next: success("again") } });
   const headers = { "content-type": "application/json", authorization: "Bearer isolation-client-bearer",

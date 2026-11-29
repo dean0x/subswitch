@@ -250,7 +250,7 @@ Four exits exist: a `result` event, the max-token account, the end of the tool w
 
 ### KB-INV-7: `tools/call` has no answer
 
-The bridge returns nothing for `tools/call` and for any message without an `id`. This is on purpose. The CLI waits, the relay stops the group at the end of the window and returns the call to the client as a `tool_use` block. A bridge that answered would run the tool with an empty result inside the CLI.
+The bridge returns nothing for `tools/call` and for any message without an `id`. `tools/list` gives each tool's client `input_schema` unchanged as `inputSchema`, `required` included. The relay does not check a CLI tool call against that schema and does not rename keys: it passes the call to the client unchanged. Claude Code checks the input and sends an `is_error` tool result, and the resume prompt gives that result to the CLI model, so it can call again. A relay-side refusal could only end the turn, because the bridge never answers `tools/call`. This is on purpose. The CLI waits, the relay stops the group at the end of the window and returns the call to the client as a `tool_use` block. A bridge that answered would run the tool with an empty result inside the CLI.
 
 ### KB-INV-8: collisions and partial runs
 
