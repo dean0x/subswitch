@@ -190,7 +190,8 @@ Pool check first. Then: `stop_sequences` refused, `tool_choice` `tool` or `any` 
 - The relay side checks the client: a per-step bearer key, a loopback request cap, a Claude request cap, only POST to the two Messages paths. Claude side requests never go upstream: Messages are refused, `count_tokens` gets a fixed local answer.
 - The probe reply check (`checkReply`) allows one `Read` of `./package.json` or its absolute path and no other tool call or late sibling call. `stopOnBuiltinTool` makes any CLI built-in event stop the run.
 - The client starts in a new temp folder that holds only a copy of `package.json`. Its env has a fixed list; the guard `G5` pins the text of that one env literal, and no other live-check file may set the Anthropic client variables.
-- The report (`report.json`, private evidence folder) holds fixed fields only: step, outcome, start counts, request counts, usage source.
+- Before the cooldown, `claudeReady` starts `claude --version` with the PATH of the steps. A failed start stops the check with `claude_unavailable`.
+- The report (`report.json`, private evidence folder) holds fixed fields only: step, outcome, start counts, request counts, usage source, `client` (closed exit facts: failure kind, exit code, signal, answer class) and `refusals` (auth and relay refusal counts, first reason). No client text enters the report.
 
 ### Seed mode hook (for a later PR)
 

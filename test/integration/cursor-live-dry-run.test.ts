@@ -8,6 +8,10 @@ import { main, runCheck } from "../../e2e/gates/cursor-live-check.js";
 import { assistant, init, mcp, result, tool } from "../fixtures/cursor-events.js";
 import { writeFakeCursorAgent } from "../helpers/cursor-fake-agent.js";
 
+const clean = { auth: 0, relay: 0, first: null };
+const answered = { failure: null, code: 0, signal: null, answer: "result" };
+const errorExit = { failure: null, code: 1, signal: null, answer: "error_result" };
+const stopped = { auth: 0, relay: 1, first: "status" };
 const plain = "Reply with the single word ready.";
 const ask = "Use Read once on package.json in Claude Code's working directory. Use its absolute path. Return only the name field.";
 const packageFile = new URL("../../package.json", import.meta.url);
@@ -39,6 +43,7 @@ const fixture = async (t: TestContext, variant?: "builtin" | "extra-read") => {
     env: { CI: "true" }, stdinIsTTY: false, stdoutIsTTY: false,
     ask: async () => assert.fail("The dry run must not ask for the live phrase."),
     wait: async () => assert.fail("The dry run must not wait for the live cooldown."),
+    clientReady: async () => assert.fail("The dry run must not check the live client."),
     out, run: (args) => runCheck(args, out, binary),
   });
   const report = async (): Promise<unknown> => {
@@ -70,11 +75,11 @@ it("uses only the fake CLI, verifies a tool resume, and writes only fixed report
   assert.ok(list > 0 && list <= 3);
   assert.deepEqual(await site.report(), [
     { step: "plain_stream", outcome: "passed", cliStarts: { run: 1, "mcp-list": 1, "mcp-enable": 1 },
-      claudeRequests: { messages: 1, countTokens: 1 }, usageSource: "result" },
+      claudeRequests: { messages: 1, countTokens: 1 }, usageSource: "result", client: answered, refusals: clean },
     { step: "tool_round_trip", outcome: "passed", cliStarts: { run: 3, "mcp-list": list, "mcp-enable": 2 },
-      claudeRequests: { messages: 0, countTokens: 0 }, usageSource: "estimate_then_result" },
+      claudeRequests: { messages: 0, countTokens: 0 }, usageSource: "estimate_then_result", client: answered, refusals: clean },
     { step: "paid_refusal", outcome: "passed", cliStarts: { run: 3, "mcp-list": list, "mcp-enable": 2 },
-      claudeRequests: { messages: 0, countTokens: 0 }, usageSource: "none" },
+      claudeRequests: { messages: 0, countTokens: 0 }, usageSource: "none", client: errorExit, refusals: clean },
   ]);
   const scratch = site.lines.find((line) => line.startsWith("Client folder: "))?.slice("Client folder: ".length);
   assert.ok(scratch);
@@ -86,7 +91,7 @@ it("stops the check on a non-bridge tool event and does not retry", async (t) =>
   assert.equal(await site.run(), 1);
   assert.deepEqual(await site.report(), [
     { step: "plain_stream", outcome: "check_failed", cliStarts: { run: 1, "mcp-list": 1, "mcp-enable": 1 },
-      claudeRequests: { messages: 1, countTokens: 1 }, usageSource: "none" },
+      claudeRequests: { messages: 1, countTokens: 1 }, usageSource: "none", client: errorExit, refusals: stopped },
   ]);
   assert.equal((await site.trace()).filter(({ kind }) => kind === "-p").length, 1);
 });
@@ -96,9 +101,9 @@ it("stops at the cap if Cursor asks for a second Read in the same turn", async (
   assert.equal(await site.run(), 1);
   assert.deepEqual(await site.report(), [
     { step: "plain_stream", outcome: "passed", cliStarts: { run: 1, "mcp-list": 1, "mcp-enable": 1 },
-      claudeRequests: { messages: 1, countTokens: 1 }, usageSource: "result" },
+      claudeRequests: { messages: 1, countTokens: 1 }, usageSource: "result", client: answered, refusals: clean },
     { step: "tool_round_trip", outcome: "start_cap", cliStarts: { run: 2, "mcp-list": 1, "mcp-enable": 2 },
-      claudeRequests: { messages: 0, countTokens: 0 }, usageSource: "none" },
+      claudeRequests: { messages: 0, countTokens: 0 }, usageSource: "none", client: errorExit, refusals: stopped },
   ]);
   assert.equal((await site.trace()).filter(({ kind }) => kind === "-p").length, 2);
 });

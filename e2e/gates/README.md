@@ -123,7 +123,8 @@ Run from a source checkout with its dependencies installed. The command builds t
 first and requires `dist/cursor-mcp.js`. Use an existing private evidence folder that you own.
 Only the owner runs `--live`, with an active Cursor CLI sign-in. The live mode refuses CI,
 requires a terminal on stdin and stdout, and requires the exact phrase it prints. It then
-waits 75 s. It refuses a `providers.cursor` user config block and forces `allowPaidModels`
+starts `claude --version` with the same `PATH` as the steps. If that start fails, the check
+stops with `claude_unavailable` before the cooldown. It then waits 75 s. It refuses a `providers.cursor` user config block and forces `allowPaidModels`
 off in the check's own relay.
 
 Install Claude Code before the live check. The check starts `claude --print` once per
@@ -138,6 +139,11 @@ field value. The relay checks the tool call and the exact file result before res
    Resume once with the tool result and check the final text.
 3. Request `cursor:grok-4.7-high` with paid models off. Require the fixed local 400 that
    names `providers.cursor.allowPaidModels`. This step permits no CLI start or inference.
+
+Each step in `report.json` also records `client` and `refusals`. `client` holds the closed
+exit facts of `claude`: the failure kind, the exit code, the signal, and the answer class
+(`none`, `result` or `error_result`). It never holds client text. `refusals` counts the
+loopback requests that the relay refused in the step. It names the first refusal reason.
 
 The check permits at most three inference runs, three `mcp list` starts, and two
 `mcp enable` starts. It checks the cap for each form before each start. Each run has a

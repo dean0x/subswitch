@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import { COOLDOWN_MS, LIVE_PHRASE, RUN_TIMEOUT_MS, cappedStarts, exercise, main, preflight, probeConfig, promptAllowed,
-  type MainIO, type StartCounts, type Step } from "../../e2e/gates/cursor-live-check.js";
+import { COOLDOWN_MS, LIVE_PHRASE, RUN_TIMEOUT_MS, cappedStarts, claudeReady, clientFacts, exercise, main, preflight, probeConfig,
+  promptAllowed, type MainIO, type StartCounts, type Step } from "../../e2e/gates/cursor-live-check.js";
+import type { NativeProcessResult } from "../../e2e/gates/native-process.js";
 import { loadConfig } from "../../src/config.js";
 import type { CursorArgv, WorkspaceDir } from "../../src/cursor-runner.js";
 import { err } from "../../src/result.js";
@@ -12,6 +13,7 @@ const gates = async (overrides: Partial<MainIO>) => {
   const code = await main(live, {
     env: {}, stdinIsTTY: true, stdoutIsTTY: true,
     ask: async () => { seen.push("ask"); return LIVE_PHRASE; },
+    clientReady: async () => true,
     wait: async (ms) => { seen.push(ms); return true; },
     out: (line) => { seen.push(line); },
     run: async () => { seen.push("ran"); return true; }, ...overrides,
@@ -39,6 +41,39 @@ it("does not start if the cooldown is interrupted", async () => {
   const { code, seen } = await gates({ wait: async (ms) => { assert.equal(ms, 75_000); return false; } });
   assert.equal(code, 2);
   assert.deepEqual(seen, ["ask", '{"success":false,"code":"cooldown_interrupted"}']);
+});
+
+it("refuses before the cooldown if native Claude Code does not start", async () => {
+  const { code, seen } = await gates({ clientReady: async () => false });
+  assert.equal(code, 2);
+  assert.deepEqual(seen, ["ask", '{"success":false,"code":"claude_unavailable"}']);
+});
+
+const native = (over: Partial<NativeProcessResult>): NativeProcessResult =>
+  ({ code: 0, signal: null, stdout: "", stderr: "", ...over });
+
+it("accepts native Claude Code only when its version command exits 0", async () => {
+  const calls: string[][] = [];
+  const ready = await claudeReady(async (command, args, options) => {
+    calls.push([command, ...args, String(options.timeoutMs), Object.keys(options.env).join(",")]);
+    return native({ stdout: "2.1.0 (Claude Code)\n" });
+  });
+  assert.equal(ready, true);
+  assert.deepEqual(calls, [["claude", "--version", "10000", "PATH"]]);
+  assert.equal(await claudeReady(async () => native({ code: null, failure: "spawn_error" })), false);
+  assert.equal(await claudeReady(async () => native({ code: 1 })), false);
+  assert.equal(await claudeReady(async () => { throw new Error("spawn"); }), false);
+});
+
+it("keeps only closed client facts, never client text", () => {
+  assert.deepEqual(clientFacts(native({ code: null, failure: "spawn_error", stderr: "secret text" })),
+    { failure: "spawn_error", code: null, signal: null, answer: "none" });
+  assert.deepEqual(clientFacts(native({ code: 1, stdout: '{"is_error":true,"result":"secret text"}' })),
+    { failure: null, code: 1, signal: null, answer: "error_result" });
+  assert.deepEqual(clientFacts(native({ stdout: '{"is_error":false,"result":"ready"}' })),
+    { failure: null, code: 0, signal: null, answer: "result" });
+  assert.deepEqual(clientFacts(native({ code: null, signal: "SIGTERM", stdout: "not json" })),
+    { failure: null, code: null, signal: "SIGTERM", answer: "none" });
 });
 
 it("starts only after the phrase and the full cooldown", async () => {
@@ -96,11 +131,16 @@ it("charges no CLI starts when the paid step tries to start a command", () => {
 
 it("never retries or continues after a failed step", async () => {
   const steps: Step[] = [];
-  const report = await exercise(async (step) => { steps.push(step); return { passed: false, claudeRequests: { messages: 0, countTokens: 0 } }; },
-    cappedStarts({ start: () => assert.fail("No CLI start expected") }));
+  const client = { failure: "spawn_error", code: null, signal: null, answer: "none" } as const;
+  const refusals = { auth: 1, relay: 0, first: "auth" } as const;
+  const report = await exercise(async (step) => { steps.push(step); return { passed: false,
+    claudeRequests: { messages: 0, countTokens: 0 }, client, refusals }; },
+  cappedStarts({ start: () => assert.fail("No CLI start expected") }));
   assert.deepEqual(steps, ["plain_stream"]);
   assert.equal(report[0]?.outcome, "check_failed");
   assert.deepEqual(report[0]?.claudeRequests, { messages: 0, countTokens: 0 });
+  assert.deepEqual(report[0]?.client, client);
+  assert.deepEqual(report[0]?.refusals, refusals);
 });
 
 it("refuses a paid step that changes any CLI count", async () => {
@@ -111,7 +151,7 @@ it("refuses a paid step that changes any CLI count", async () => {
     if (step === "plain_stream") counts = { run: 1, "mcp-list": 1, "mcp-enable": 1 };
     if (step === "tool_round_trip") counts = { run: 3, "mcp-list": 2, "mcp-enable": 2 };
     if (step === "paid_refusal") counts = { ...counts, "mcp-list": 3 };
-    return { passed: true, claudeRequests: { messages: 0, countTokens: 0 } };
+    return { passed: true, claudeRequests: { messages: 0, countTokens: 0 }, client: null, refusals: { auth: 0, relay: 0, first: null } };
   }, { counts: () => counts, capped: () => false });
   assert.deepEqual(steps, ["plain_stream", "tool_round_trip", "paid_refusal"]);
   assert.equal(report[2]?.outcome, "paid_counts_changed");

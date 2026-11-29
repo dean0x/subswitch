@@ -30,14 +30,29 @@ type UsageSource = "none" | "result" | "estimate_then_result";
 const STEPS = ["plain_stream", "tool_round_trip", "paid_refusal"] as const;
 export type Step = (typeof STEPS)[number];
 interface ClaudeRequests { readonly messages: number; readonly countTokens: number }
+/** Closed facts of the native client exit. Client text never enters the report. */
+export interface ClientFacts {
+  readonly failure: NativeProcessResult["failure"] | null;
+  readonly code: number | null;
+  readonly signal: NodeJS.Signals | null;
+  readonly answer: "none" | "result" | "error_result";
+}
+type RefusalReason = "auth" | "endpoint" | "loopback_cap" | "claude_cap" | "admission_cap" | "after_stop" | "body" | "status";
+/** Loopback requests that the relay refused for this step. `first` names the first refusal. */
+export interface Refusals { readonly auth: number; readonly relay: number; readonly first: RefusalReason | null }
 interface StepReport {
   readonly step: Step;
   readonly outcome: StepOutcome;
   readonly cliStarts: StartCounts;
   readonly claudeRequests: ClaudeRequests;
   readonly usageSource: UsageSource;
+  readonly client: ClientFacts | null;
+  readonly refusals: Refusals;
 }
-export type MainIO = GateMainIO & { readonly wait: (ms: number) => Promise<boolean> };
+export type MainIO = GateMainIO & {
+  readonly wait: (ms: number) => Promise<boolean>;
+  readonly clientReady: () => Promise<boolean>;
+};
 
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const MCP_ENTRY = join(ROOT, "dist/cursor-mcp.js");
@@ -52,13 +67,35 @@ const MAX_CLAUDE_REQUESTS = 8;
 const MAX_LOOPBACK_REQUESTS = 24;
 const noStarts = (): StartCounts => ({ run: 0, "mcp-list": 0, "mcp-enable": 0 });
 const noClaudeRequests = (): ClaudeRequests => ({ messages: 0, countTokens: 0 });
+const noRefusals = (): Refusals => ({ auth: 0, relay: 0, first: null });
+const VERSION_TIMEOUT_MS = 10_000;
 const usage = { plain_stream: "result", tool_round_trip: "estimate_then_result", paid_refusal: "none" } as const;
 const expectedRuns = { plain_stream: 1, tool_round_trip: 3, paid_refusal: 3 } as const;
 const admittedRequests = { plain_stream: 1, tool_round_trip: 2, paid_refusal: 1 } as const;
 const modelFor = (step: Step): string => step === "paid_refusal" ? PAID_MODEL : POOL_MODEL;
 
 export const main = (args: readonly string[], io: MainIO): Promise<number> =>
-  gatedMain(args, io, LIVE_PHRASE, async () => (await io.wait(COOLDOWN_MS)) ? ok(undefined) : err("cooldown_interrupted"));
+  gatedMain(args, io, LIVE_PHRASE, async () => {
+    if (!await io.clientReady()) return err("claude_unavailable");
+    return (await io.wait(COOLDOWN_MS)) ? ok(undefined) : err("cooldown_interrupted");
+  });
+
+/** Start `claude --version` with the PATH of the live steps. It makes no model request. */
+export async function claudeReady(run: typeof nativeProcess = nativeProcess): Promise<boolean> {
+  try {
+    const version = await run("claude", ["--version"], { cwd: ROOT, env: { PATH: process.env["PATH"] },
+      timeoutMs: VERSION_TIMEOUT_MS, maxBytes: 4096 });
+    return version.failure === undefined && version.code === 0;
+  } catch {
+    return false;
+  }
+}
+
+export function clientFacts(child: NativeProcessResult): ClientFacts {
+  const reply = nativeAnswer.safeParse(parse(child.stdout));
+  const answer = !reply.success ? "none" : reply.data.is_error ? "error_result" : "result";
+  return { failure: child.failure ?? null, code: child.code, signal: child.signal, answer };
+}
 
 export function preflight(userConfig: Result<LoadConfigResult, ProxyError>, mcpEntry: boolean):
   Result<void, "user_config_invalid" | "user_config_has_cursor_block" | "mcp_entry_missing"> {
@@ -95,20 +132,26 @@ export function cappedStarts(inner: CursorRunner, canStart: () => boolean = () =
   return { runner, counts: () => counts, capped: () => capped };
 }
 
-interface StepResult { readonly passed: boolean; readonly claudeRequests: ClaudeRequests }
+interface StepResult {
+  readonly passed: boolean;
+  readonly claudeRequests: ClaudeRequests;
+  readonly client: ClientFacts | null;
+  readonly refusals: Refusals;
+}
 export async function exercise(start: (step: Step) => Promise<StepResult>, ledger: Pick<ReturnType<typeof cappedStarts>, "counts" | "capped">):
   Promise<readonly StepReport[]> {
   const report: StepReport[] = [];
   for (const step of STEPS) {
     const before = ledger.counts();
-    const { passed, claudeRequests } = await start(step);
+    const { passed, claudeRequests, client, refusals } = await start(step);
     const after = ledger.counts();
     let outcome: StepOutcome = "passed";
     if (step === "paid_refusal" && (before.run !== after.run || before["mcp-list"] !== after["mcp-list"] ||
         before["mcp-enable"] !== after["mcp-enable"])) outcome = "paid_counts_changed";
     else if (ledger.capped()) outcome = "start_cap";
     else if (!passed || after.run !== expectedRuns[step]) outcome = "check_failed";
-    report.push({ step, outcome, cliStarts: after, claudeRequests, usageSource: outcome === "passed" ? usage[step] : "none" });
+    report.push({ step, outcome, cliStarts: after, claudeRequests, usageSource: outcome === "passed" ? usage[step] : "none",
+      client, refusals });
     if (outcome !== "passed") break;
   }
   return report;
@@ -163,6 +206,7 @@ interface Session {
   failed: boolean;
   capped: boolean;
   claudeRequests: ClaudeRequests;
+  refusals: Refusals;
 }
 
 const paidError = CURSOR_ERRORS.not_in_pool;
@@ -175,9 +219,15 @@ function controlClient(folder: string, pkg: string) {
   let current: Session | undefined;
   let loopback = 0;
   let claude = 0;
+  const refused = (session: Session, reason: RefusalReason): void => {
+    const { auth, relay, first } = session.refusals;
+    session.refusals = reason === "auth" ? { auth: auth + 1, relay, first: first ?? reason } :
+      { auth, relay: relay + 1, first: first ?? reason };
+  };
   return {
     open(step: Step): Session {
-      current = { step, key: randomUUID(), claimed: 0, replies: 0, failed: false, capped: false, claudeRequests: noClaudeRequests() };
+      current = { step, key: randomUUID(), claimed: 0, replies: 0, failed: false, capped: false,
+        claudeRequests: noClaudeRequests(), refusals: noRefusals() };
       return current;
     },
     close() { current = undefined; },
@@ -208,12 +258,15 @@ function controlClient(folder: string, pkg: string) {
       server.removeListener("request", dispatch as (req: IncomingMessage, res: ServerResponse) => void);
       server.prependListener("request", (req, res) => {
         if (current === undefined || req.headers.authorization !== `Bearer ${current.key}`) {
+          if (current !== undefined) refused(current, "auth");
           res.writeHead(403, { connection: "close", "x-should-retry": "false" }).end();
           return;
         }
         const path = endpoint(req);
-        if (++loopback > MAX_LOOPBACK_REQUESTS || current.failed || current.capped || req.method !== "POST" ||
+        const overCap = ++loopback > MAX_LOOPBACK_REQUESTS;
+        if (overCap || current.failed || current.capped || req.method !== "POST" ||
             (path !== "/v1/messages" && path !== "/v1/messages/count_tokens")) {
+          refused(current, overCap ? "loopback_cap" : current.failed || current.capped ? "after_stop" : "endpoint");
           current.failed = true;
           refuse(res);
           return;
@@ -225,7 +278,7 @@ function controlClient(folder: string, pkg: string) {
       if (current === undefined) { refuse(res); return; }
       const count = endpoint(req) === "/v1/messages/count_tokens";
       const kind = count ? "countTokens" : "messages";
-      if (++claude > MAX_CLAUDE_REQUESTS) { current.failed = true; refuse(res); return; }
+      if (++claude > MAX_CLAUDE_REQUESTS) { refused(current, "claude_cap"); current.failed = true; refuse(res); return; }
       current.claudeRequests = { ...current.claudeRequests, [kind]: current.claudeRequests[kind] + 1 };
       if (count) respondJson(res, 200, '{"input_tokens":1}');
       else refuse(res);
@@ -234,22 +287,24 @@ function controlClient(folder: string, pkg: string) {
       return { ...inner, async handleMessages(req, res, raw, parsed, model) {
         const session = current;
         if (session === undefined) { refuse(res); return; }
-        if (session.claimed >= admittedRequests[session.step]) { session.capped = true; refuse(res); return; }
+        if (session.claimed >= admittedRequests[session.step]) {
+          refused(session, "admission_cap"); session.capped = true; refuse(res); return;
+        }
         if (session.failed || session.capped || session.claimed !== session.replies) {
-          session.failed = true; refuse(res); return;
+          refused(session, "after_stop"); session.failed = true; refuse(res); return;
         }
         if (session.step !== "paid_refusal") {
           const reply = streamRequest.safeParse(parsed);
           const valid = reply.success && (session.claimed === 0 ?
             reply.data.messages.length === 1 && reply.data.messages[0]?.role === "user" :
             isReadContinuation(reply.data.messages, folder, pkg));
-          if (!valid) { session.failed = true; refuse(res); return; }
+          if (!valid) { refused(session, "body"); session.failed = true; refuse(res); return; }
         }
         session.claimed++;
         res.once("finish", () => {
           const valid = res.statusCode === (session.step === "paid_refusal" ? paidError.status : 200);
           if (valid) session.replies++;
-          else session.failed = true;
+          else { refused(session, "status"); session.failed = true; }
         });
         await inner.handleMessages(req, res, raw, parsed, model);
       } };
@@ -319,7 +374,7 @@ async function runRelay(scratch: string, folder: string, args: LiveArguments, si
     const address = relay.address();
     if (!listening.ok || address === null || typeof address === "string") return err("listen_failed");
     return ok(await exercise(async (step) => {
-      if (signal.aborted) return { passed: false, claudeRequests: noClaudeRequests() };
+      if (signal.aborted) return { passed: false, claudeRequests: noClaudeRequests(), client: null, refusals: noRefusals() };
       const session = client.open(step);
       active = session;
       const read = step === "tool_round_trip";
@@ -333,7 +388,8 @@ async function runRelay(scratch: string, folder: string, args: LiveArguments, si
             ...claudeClientEnv(MAX_OUTPUT_TOKENS), ANTHROPIC_BASE_URL: `http://127.0.0.1:${address.port}`,
             ANTHROPIC_AUTH_TOKEN: session.key },
         });
-        return { passed: passedClient(child, session, read ? name.data.name : "ready"), claudeRequests: session.claudeRequests };
+        return { passed: passedClient(child, session, read ? name.data.name : "ready"), claudeRequests: session.claudeRequests,
+          client: clientFacts(child), refusals: session.refusals };
       } finally {
         client.close();
       }
@@ -390,6 +446,7 @@ if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.a
   try {
     process.exitCode = await main(process.argv.slice(2), {
       env: process.env, stdinIsTTY: process.stdin.isTTY === true, stdoutIsTTY: process.stdout.isTTY === true, ask: askLine, out,
+      clientReady: () => claudeReady(),
       wait: async (ms) => {
         out(`Cooldown: ${ms / 1000} s.`);
         return delay(ms, undefined, { signal: cancel.signal }).then(() => true, () => false);
