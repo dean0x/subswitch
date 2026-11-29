@@ -74,7 +74,13 @@ export interface TranslatedLegOptions<C> {
 }
 
 type ReplyError = (error: ProxyError) => void;
-type FramePipeline = readonly [Readable, Transform, Transform];
+export type FramePipeline = readonly [Readable, Transform, Transform];
+export type FrameSinkOptions = Pick<TranslatedLegOptions<unknown>, "name" | "logger" | "model" | "maxAggregateBytes"> & {
+  readonly events: Pick<TranslatedLegOptions<unknown>["events"], "streamInterrupted">;
+};
+type CollectFramesOptions = Pick<FrameSinkOptions, "name" | "maxAggregateBytes"> &
+  Pick<TranslatedLegOptions<unknown>, "aggregateFrames" | "abortOnResponseTimeout">;
+type LegTimeouts = Pick<TranslatedLegOptions<unknown>, "requestTimeoutMs" | "streamIdleTimeoutMs">;
 
 const timeoutError = (name: string): ProxyError => ({ kind: "timeout", message: `${name} request timed out` });
 
@@ -223,7 +229,7 @@ const relayUpstreamError = async <C>(res: ServerResponse, options: TranslatedLeg
   respondJson(res, error.status, toAnthropicErrorBody(error.type, error.message), error.headers);
 };
 
-const streamFrames = async <C>(res: ServerResponse, options: TranslatedLegOptions<C>, streams: FramePipeline,
+export const streamFrames = async (res: ServerResponse, options: Omit<FrameSinkOptions, "maxAggregateBytes">, streams: FramePipeline,
   signal: AbortSignal): Promise<void> => {
   res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache", [SYNTHESIZED_HEADER]: SYNTHESIZED_MARKER });
   res.socket?.setNoDelay(true);
@@ -243,7 +249,7 @@ const streamFrames = async <C>(res: ServerResponse, options: TranslatedLegOption
   }
 };
 
-const collectFrames = async <C>(res: ServerResponse, options: TranslatedLegOptions<C>, streams: FramePipeline,
+export const collectFrames = async (res: ServerResponse, options: CollectFramesOptions, streams: FramePipeline,
   signal: AbortSignal, replyError: ReplyError): Promise<void> => {
   const frames: string[] = [];
   let framesBytes = 0;
@@ -273,9 +279,9 @@ const collectFrames = async <C>(res: ServerResponse, options: TranslatedLegOptio
   }
 };
 
-/** Share the request abort signal with the credential source, fetch, and client stream. */
-export const runTranslatedLeg = async <C>(res: ServerResponse, options: TranslatedLegOptions<C>): Promise<void> => {
-  const replyError: ReplyError = (error) => respondProxyError(res, error, options.proxyErrorHeaders?.(error.kind));
+/** Share the request abort signal with the leg. Start the idle timer on the first reset. */
+export const withLegLifecycle = async <T>(res: ServerResponse, options: LegTimeouts,
+  body: (signal: AbortSignal, resetIdle: () => void) => Promise<T>): Promise<T> => {
   const controller = new AbortController();
   const onClientClose = (): void => {
     if (!res.writableFinished) controller.abort();
@@ -291,10 +297,21 @@ export const runTranslatedLeg = async <C>(res: ServerResponse, options: Translat
   };
 
   try {
-    const upstream = await requestUpstream(res, options, controller.signal, replyError);
+    return await body(controller.signal, resetIdle);
+  } finally {
+    clearTimeout(totalTimer);
+    if (idleTimer !== undefined) clearTimeout(idleTimer);
+    res.off("close", onClientClose);
+  }
+};
+
+export const runTranslatedLeg = async <C>(res: ServerResponse, options: TranslatedLegOptions<C>): Promise<void> => {
+  const replyError: ReplyError = (error) => respondProxyError(res, error, options.proxyErrorHeaders?.(error.kind));
+  await withLegLifecycle(res, options, async (signal, resetIdle) => {
+    const upstream = await requestUpstream(res, options, signal, replyError);
     if (upstream === undefined) return;
     if (!upstream.ok) {
-      await relayUpstreamError(res, options, upstream, controller.signal, replyError);
+      await relayUpstreamError(res, options, upstream, signal, replyError);
       return;
     }
     if (upstream.body === null) {
@@ -302,8 +319,8 @@ export const runTranslatedLeg = async <C>(res: ServerResponse, options: Translat
       return;
     }
     if (options.renderJsonResponse && upstream.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() === "application/json") {
-      const detail = await peekErrorBody(upstream, controller.signal);
-      if (controller.signal.aborted) {
+      const detail = await peekErrorBody(upstream, signal);
+      if (signal.aborted) {
         replyError(timeoutError(options.name));
         return;
       }
@@ -313,16 +330,12 @@ export const runTranslatedLeg = async <C>(res: ServerResponse, options: Translat
     }
     const { parser, translator } = options.createTranslator();
     const bodyStream = Readable.fromWeb(upstream.body as WebReadableStream<Uint8Array>,
-      options.abortOnResponseTimeout ? { signal: controller.signal } : undefined);
+      options.abortOnResponseTimeout ? { signal } : undefined);
     if (options.limitKey !== undefined) observeReadableSse(options.logger, options.limitKey, bodyStream, upstream.headers);
     bodyStream.on("data", resetIdle);
     resetIdle();
     const streams = [bodyStream, parser, translator] as const;
-    if (options.wantStream) await streamFrames(res, options, streams, controller.signal);
-    else await collectFrames(res, options, streams, controller.signal, replyError);
-  } finally {
-    clearTimeout(totalTimer);
-    if (idleTimer !== undefined) clearTimeout(idleTimer);
-    res.off("close", onClientClose);
-  }
+    if (options.wantStream) await streamFrames(res, options, streams, signal);
+    else await collectFrames(res, options, streams, signal, replyError);
+  });
 };
