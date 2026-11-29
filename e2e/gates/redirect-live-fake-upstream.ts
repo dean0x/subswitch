@@ -21,8 +21,8 @@ export const fakeCodex = (fixture: Fixture): typeof fetch => async (_url, init) 
   const input = body["input"].filter(isPlainObject);
   const hasText = (role: string, text: string): boolean => input.some(item => item["role"] === role &&
     Array.isArray(item["content"]) && item["content"].some(part => isPlainObject(part) &&
-      part["type"] === "input_text" && part["text"] === text));
-  if (hasText("user", fixture.childPrompt) && hasText("developer", "Dry subagent system message.")) {
+      part["type"] === "input_text" && typeof part["text"] === "string" && part["text"].includes(text)));
+  if (hasText("user", fixture.childPrompt) && body["instructions"] === "Dry subagent system message.") {
     return reply(fixture.target, { text: fixture.answer });
   }
   if (!hasText("user", fixture.mainPrompt) || body["instructions"] !== "Dry main system prompt." ||
@@ -31,7 +31,10 @@ export const fakeCodex = (fixture: Fixture): typeof fetch => async (_url, init) 
   }
   const result = input.find(item => item["type"] === "function_call_output");
   if (result === undefined) return reply(fixture.target, { agentPrompt: fixture.childPrompt });
-  return result["call_id"] === "call_dry_agent" && result["output"] === fixture.answer
+  const output = result["output"];
+  const answered = typeof output === "string" ? output.startsWith(fixture.answer) : Array.isArray(output) &&
+    isPlainObject(output[0]) && output[0]["text"] === fixture.answer;
+  return result["call_id"] === "call_dry_agent" && answered
     ? reply(fixture.target, { text: fixture.answer }) : new Response(null, { status: 400 });
 };
 

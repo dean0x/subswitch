@@ -57,8 +57,9 @@ const runDry = async (t: TestContext, scenario?: "missing_file" | DryScenario) =
   return { code, report, clientFolders: folders.length };
 };
 
+const noShape = { body: 0, user_text: 0, prompt: 0, order: 0, agent_call: 0, agent_result: 0 };
 const relay = (messages: number, countTokens: number, statuses: number[]) => ({ messages, countTokens, other: 0,
-  refused: { auth: 0, model: 0, shape: 0, provider: 0 }, statuses });
+  refused: { auth: 0, model: 0, shape: 0, provider: 0 }, statuses, shape: noShape, firstShape: null });
 const child = (exit: number, stderr = "none") => ({ exit, signal: null, failure: null, seconds: 0, stderr, result: "none",
   subtype: null });
 
@@ -121,6 +122,30 @@ it("requires the exact answer from the successful Agent call", async () => {
   assert.ok(!check({ ...call, is_error: true }));
   assert.ok(!check({ ...call, tool_use_id: "call_other" }));
   assert.ok(!check({ ...call, content: `The child did not return ${answer}.` }));
+});
+
+it("accepts the Claude Code agentId note and reminder blocks around the Agent result", async () => {
+  const { childReturnedAnswer } = await probe();
+  const answer = "child-answer";
+  const note = "agentId: a1b2 (internal ID, not shown to the user)";
+  const reminder = { type: "text", text: "<system-reminder>\nA reminder.\n</system-reminder>" };
+  const result = (content: unknown) => ({ type: "tool_result", tool_use_id: "call_child", content });
+  const check = (blocks: object[]) => childReturnedAnswer([{ role: "user", content: blocks }], "call_child", answer);
+  assert.ok(check([result([{ type: "text", text: answer }, { type: "text", text: note }])]));
+  assert.ok(check([result(`${answer}\n\n${note}`), reminder]));
+  assert.ok(!check([result(`${answer}\n\nMore text.`)]));
+  assert.ok(!check([result(answer), { type: "text", text: "Extra text." }]));
+  assert.ok(!check([result(answer), result(answer)]));
+});
+
+it("records the reason and the counts of a refused body, not its text", async (t) => {
+  const { code, report } = await runDry(t, "extra-main-message");
+  assert.equal(code, 1);
+  assert.ok(typeof report === "object" && report !== null && "diagnostics" in report);
+  assert.deepEqual(report.diagnostics, { child: child(1), relay: { ...relay(2, 1, [200, 400]),
+    refused: { auth: 0, model: 0, shape: 1, provider: 0 }, shape: { ...noShape, prompt: 1 },
+    firstShape: { messages: 2, roles: "uu", text: 3, prompt: 1, reminder: 1, otherText: 1, toolUse: 0, toolResult: 0, otherBlocks: 0 } } });
+  assert.doesNotMatch(JSON.stringify(report), /Extra message|Dry agent list|redirect_probe and this exact prompt/);
 });
 
 it("refuses extra text inside the Agent result", async () => {

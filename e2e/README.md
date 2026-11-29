@@ -398,8 +398,14 @@ Live mode sends at most six Codex requests, with no retries or sign-in refresh.
 The relay sends unmatched Anthropic requests to a local stub, not to the Anthropic API.
 The probe also checks that an invalid rule blocks relay startup, names the rule, and sends no upstream request.
 
+Before a request goes to Codex, the probe checks its shape.
+The user text must be the probe prompt only. Claude Code `<system-reminder>` blocks are not counted.
+The Agent result must start with the subagent answer. Only the Claude Code `agentId:` note can follow it.
+
 The report is `redirect-live-<date>.json`. Live mode uses `e2e/gates/` by default.
 It records step results, Codex sends and attempts, local stub replies, the `model` and `redirect` log fields, and the invalid rule name.
+Its `diagnostics` block records the client exit code, a fixed class of the client error, and relay request counts.
+For a refused request, it records the refusal reason and block counts.
 It does not save prompts, request bodies, or client output.
 
 ## Troubleshooting

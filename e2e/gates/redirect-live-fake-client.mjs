@@ -37,17 +37,19 @@ try {
   const count = await request("/v1/messages/count_tokens", auxBody);
   if (count.status !== 200 || count.body?.input_tokens !== 1 || (await turn(auxBody))?.type !== "text") process.exit(1);
 
-  const mainMessage = user([{ type: "text", text: mainPrompt }]);
+  // Claude Code adds its own reminder blocks to user turns, and an agentId note to the Agent result.
+  const reminder = text => `<system-reminder>\n${text}\n</system-reminder>`;
+  const mainMessage = user([{ type: "text", text: reminder("Dry agent list.") }, { type: "text", text: mainPrompt }]);
   const extraMessage = user("Extra message.");
   const mainMessages = scenario === "extra-main-message" ? [mainMessage, extraMessage] : [mainMessage];
   const first = await turn({ ...mainBody, messages: mainMessages });
   if (first?.type !== "tool_use" || first.name !== "Agent" || first.input?.subagent_type !== "redirect_probe" ||
     first.input.prompt !== agentPrompt) process.exit(1);
-  const child = await turn({ model, max_tokens: 256, messages: [
-    { role: "system", content: "Dry subagent system message." }, user([{ type: "text", text: first.input.prompt }]),
-  ] });
+  const child = await turn({ model, max_tokens: 256, system: [{ type: "text", text: "Dry subagent system message." }],
+    messages: [user(`${reminder("Dry context.")}\n\n${first.input.prompt}`)] });
   if (child?.type !== "text") process.exit(1);
-  const resultBlocks = [{ type: "tool_result", tool_use_id: first.id, content: [{ type: "text", text: child.text }] }];
+  const resultBlocks = [{ type: "tool_result", tool_use_id: first.id, content: [{ type: "text", text: child.text },
+    { type: "text", text: "agentId: a0dry (internal ID, not shown to the user)" }] }, { type: "text", text: reminder("Dry reminder.") }];
   if (scenario === "extra-result") resultBlocks.push({ type: "tool_result", tool_use_id: "call_extra", content: "Extra result." });
   if (scenario === "extra-text") resultBlocks.push({ type: "text", text: "Extra text." });
   const history = scenario === "extra-continuation-message" ? [mainMessage, extraMessage] : [mainMessage];

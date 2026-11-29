@@ -46,8 +46,15 @@ type ChildDiagnostics = {
   readonly exit: number | null; readonly signal: string | null; readonly failure: string | null; readonly seconds: number;
   readonly stderr: TextClass; readonly result: TextClass; readonly subtype: string | null;
 };
+type ShapeRefusal = "body" | "user_text" | "prompt" | "order" | "agent_call" | "agent_result";
+/** Counts of a refused body. The report never holds its text. */
+export type ShapeFacts = {
+  readonly messages: number; readonly roles: string; readonly text: number; readonly prompt: number; readonly reminder: number;
+  readonly otherText: number; readonly toolUse: number; readonly toolResult: number; readonly otherBlocks: number;
+};
 type RelayDiagnostics = {
   messages: number; countTokens: number; other: number; readonly refused: Record<Refusal, number>; readonly statuses: number[];
+  readonly shape: Record<ShapeRefusal, number>; firstShape: ShapeFacts | null;
 };
 type Diagnostics = { child: ChildDiagnostics | null; readonly relay: RelayDiagnostics };
 const MAX_STATUSES = 16;
@@ -93,20 +100,63 @@ const objectFromJson = (value: unknown): Record<string, unknown> | undefined => 
   } catch { return undefined; }
 };
 
-const textEquals = (content: unknown, text: string): boolean => content === text || (Array.isArray(content) &&
-  content.some(block => isPlainObject(block) && block["type"] === "text" && block["text"] === text));
+type Block = Record<string, unknown>;
+const REMINDER = /<system-reminder>[\s\S]*?<\/system-reminder>/g;
+const AGENT_NOTE = /^agentId: /;
+const ASSISTANT_BLOCKS: ReadonlySet<unknown> = new Set(["text", "thinking", "redacted_thinking", "tool_use"]);
+
+/** Claude Code adds its own reminder blocks to user turns. Only the text outside them comes from the probe. */
+const ownText = (text: string): string => text.replace(REMINDER, "").trim();
+const blocksOf = (content: unknown): readonly Block[] | undefined => {
+  if (typeof content === "string") return [{ type: "text", text: content }];
+  return Array.isArray(content) && content.every(isPlainObject) ? content : undefined;
+};
+const textOf = (block: Block): string | undefined =>
+  block["type"] === "text" && typeof block["text"] === "string" ? block["text"] : undefined;
 
 export const childReturnedAnswer = (messages: unknown, callId: string, answer: string): boolean => {
-  const last: unknown = Array.isArray(messages) ? messages.at(-1) : undefined;
-  if (!isPlainObject(last) || last["role"] !== "user" || !Array.isArray(last["content"]) || last["content"].length !== 1) return false;
-  const [block]: readonly unknown[] = last["content"];
-  if (!isPlainObject(block) || block["type"] !== "tool_result" || block["tool_use_id"] !== callId ||
-    (block["is_error"] !== undefined && block["is_error"] !== false)) return false;
-  const content = block["content"];
-  if (content === answer) return true;
-  if (!Array.isArray(content) || content.length !== 1) return false;
-  const [text]: readonly unknown[] = content;
-  return isPlainObject(text) && text["type"] === "text" && text["text"] === answer;
+  if (!Array.isArray(messages) || !messages.every(isPlainObject)) return false;
+  let start = 0;
+  messages.forEach((message, index) => { if (message["role"] === "assistant") start = index + 1; });
+  const tail = messages.slice(start).map(message => message["role"] === "user" ? blocksOf(message["content"]) : undefined);
+  if (tail.length === 0 || tail.some(blocks => blocks === undefined)) return false;
+  const blocks = tail.flatMap(entry => entry ?? []);
+  const results = blocks.filter(block => block["type"] === "tool_result");
+  const [block] = results;
+  // Next to the result, only reminder text is allowed.
+  const reminderOnly = (other: Block): boolean => { const text = textOf(other); return text !== undefined && ownText(text) === ""; };
+  if (results.length !== 1 || block === undefined || blocks.some(other => other !== block && !reminderOnly(other))) return false;
+  if (block["tool_use_id"] !== callId || (block["is_error"] !== undefined && block["is_error"] !== false)) return false;
+  const parts = blocksOf(block["content"]);
+  const texts = parts?.map(textOf);
+  if (texts === undefined || texts.some(text => text === undefined)) return false;
+  const [first, ...rest] = texts.map(text => ownText(text ?? "")).filter(text => text !== "");
+  // The answer comes first. Claude Code can add its agentId note after it, in the same block or in a new block.
+  const note = first === answer ? "" : first?.startsWith(`${answer}\n`) === true ? first.slice(answer.length).trim() : undefined;
+  return note !== undefined && [note, ...rest].every(text => text === "" || AGENT_NOTE.test(text));
+};
+
+export const shapeFacts = (parsed: unknown, prompts: readonly string[]): ShapeFacts | null => {
+  if (!isPlainObject(parsed) || !Array.isArray(parsed["messages"])) return null;
+  const facts = { messages: parsed["messages"].length, roles: "", text: 0, prompt: 0, reminder: 0, otherText: 0,
+    toolUse: 0, toolResult: 0, otherBlocks: 0 };
+  for (const message of parsed["messages"]) {
+    const role = isPlainObject(message) ? message["role"] : undefined;
+    if (facts.roles.length < 16) facts.roles += role === "user" ? "u" : role === "assistant" ? "a" : "x";
+    for (const block of (isPlainObject(message) ? blocksOf(message["content"]) : undefined) ?? []) {
+      const text = textOf(block);
+      if (text !== undefined) {
+        facts.text += 1;
+        if (text.includes("<system-reminder>")) facts.reminder += 1;
+        const own = ownText(text);
+        if (prompts.includes(own)) facts.prompt += 1;
+        else if (own !== "") facts.otherText += 1;
+      } else if (block["type"] === "tool_use") facts.toolUse += 1;
+      else if (block["type"] === "tool_result") facts.toolResult += 1;
+      else facts.otherBlocks += 1;
+    }
+  }
+  return facts;
 };
 
 class Probe {
@@ -155,23 +205,43 @@ class Probe {
       ? { model: fields.model, redirect: fields.redirect } : undefined;
   } };
 
-  identify(parsed: unknown): Turn | "continuation" | undefined {
-    if (!isPlainObject(parsed) || parsed["model"] !== SOURCE || !Array.isArray(parsed["messages"])) return undefined;
-    const messages = parsed["messages"];
-    const first = messages.find(message => isPlainObject(message) && message["role"] === "user");
-    if (!isPlainObject(first)) return undefined;
-    if (textEquals(first["content"], this.childPrompt) && this.started.has("main") && !this.started.has("subagent")) return "subagent";
-    if (!textEquals(first["content"], this.mainPrompt)) return undefined;
-    if (!this.started.has("main")) return messages.length === 1 ? "main" : undefined;
-    if (!this.started.has("subagent") || messages.length !== 3 || first !== messages[0]) return undefined;
-    const assistant: unknown = messages[1];
-    if (!isPlainObject(assistant) || assistant["role"] !== "assistant" || !Array.isArray(assistant["content"])) return undefined;
-    const tools = assistant["content"].filter(block => isPlainObject(block) && block["type"] === "tool_use");
+  /** The probe prompt of the user turns before the first assistant turn. */
+  private promptOf(head: readonly Block[]): "main" | "child" | ShapeRefusal {
+    const blocks = head.map(message => blocksOf(message["content"]));
+    if (blocks.some(entry => entry === undefined)) return "user_text";
+    const texts = blocks.flatMap(entry => entry ?? []).map(textOf);
+    if (texts.some(text => text === undefined)) return "user_text";
+    const own = texts.map(text => ownText(text ?? "")).filter(text => text !== "");
+    if (own.length !== 1) return "prompt";
+    return own[0] === this.mainPrompt ? "main" : own[0] === this.childPrompt ? "child" : "prompt";
+  }
+
+  identify(parsed: unknown): { readonly ok: true; readonly turn: Turn | "continuation" } |
+    { readonly ok: false; readonly reason: ShapeRefusal } {
+    const refuse = (reason: ShapeRefusal) => ({ ok: false, reason }) as const;
+    const admit = (turn: Turn | "continuation") => ({ ok: true, turn }) as const;
+    if (!isPlainObject(parsed) || parsed["model"] !== SOURCE || !Array.isArray(parsed["messages"]) ||
+      !parsed["messages"].every(isPlainObject)) return refuse("body");
+    const messages: readonly Block[] = parsed["messages"];
+    if (messages.some(message => message["role"] !== "user" && message["role"] !== "assistant")) return refuse("body");
+    const split = messages.findIndex(message => message["role"] === "assistant");
+    const prompt = this.promptOf(split === -1 ? messages : messages.slice(0, split));
+    if (split === -1) {
+      if (prompt === "child") return this.started.has("main") && !this.started.has("subagent") ? admit("subagent") : refuse("order");
+      if (prompt === "main") return this.started.has("main") ? refuse("order") : admit("main");
+      return refuse(prompt);
+    }
+    if (prompt !== "main") return refuse(prompt === "child" ? "order" : prompt);
+    const assistants = messages.filter(message => message["role"] === "assistant");
+    const [assistant] = assistants;
+    if (!this.started.has("subagent") || assistants.length !== 1 || assistant === undefined) return refuse("order");
+    const content = blocksOf(assistant["content"]);
+    const tools = content?.filter(block => block["type"] === "tool_use") ?? [];
     const [agent] = tools;
-    if (tools.length === 1 && isPlainObject(agent) && agent["name"] === "Agent" && typeof agent["id"] === "string" &&
-      isPlainObject(agent["input"]) && agent["input"]["subagent_type"] === "redirect_probe" &&
-      agent["input"]["prompt"] === this.childPrompt && childReturnedAnswer(messages, agent["id"], this.answer)) return "continuation";
-    return undefined;
+    if (content === undefined || content.some(block => !ASSISTANT_BLOCKS.has(block["type"])) || tools.length !== 1 ||
+      agent === undefined || agent["name"] !== "Agent" || typeof agent["id"] !== "string" || !isPlainObject(agent["input"]) ||
+      agent["input"]["subagent_type"] !== "redirect_probe" || agent["input"]["prompt"] !== this.childPrompt) return refuse("agent_call");
+    return childReturnedAnswer(messages, agent["id"], this.answer) ? admit("continuation") : refuse("agent_result");
   }
 
   observe(res: ServerResponse, turn: Turn | "continuation"): void {
@@ -249,14 +319,16 @@ function probeServer(deps: ServerDeps, probe: Probe, counts: Counts): Server {
   const codex = deps.providers.codex;
   const server = createProxyServer({ ...deps, forwardAnthropic: anthropicStub(counts), providers: {
     codex: { ...codex, async handleMessages(req, res, raw, parsed, model) {
-      const turn = probe.identify(parsed);
-      const refusal: Refusal | undefined = req.headers.authorization !== `Bearer ${probe.localAuth}` ? "auth"
-        : model !== TARGET ? "model" : turn === undefined ? "shape" : undefined;
-      if (refusal !== undefined || turn === undefined) {
-        deny(res, refusal ?? "shape");
+      if (req.headers.authorization !== `Bearer ${probe.localAuth}`) { deny(res, "auth"); return; }
+      if (model !== TARGET) { deny(res, "model"); return; }
+      const verdict = probe.identify(parsed);
+      if (!verdict.ok) {
+        probe.relay.shape[verdict.reason] += 1;
+        probe.relay.firstShape ??= shapeFacts(parsed, [probe.mainPrompt, probe.childPrompt]);
+        deny(res, "shape");
         return;
       }
-      probe.observe(res, turn);
+      probe.observe(res, verdict.turn);
       await codex.handleMessages(req, res, raw, parsed, model);
     } }, together: blocked, kimi: blocked,
   } });
@@ -335,7 +407,8 @@ export async function runCheck(args: LiveArguments, out: Output, dryScenario?: D
   const steps: Step[] = [];
   const counts: Counts = { codexRequests: 0, codexAttempts: 0, stubReplies: 0 };
   const diagnostics: Diagnostics = { child: null, relay: { messages: 0, countTokens: 0, other: 0,
-    refused: { auth: 0, model: 0, shape: 0, provider: 0 }, statuses: [] } };
+    refused: { auth: 0, model: 0, shape: 0, provider: 0 }, statuses: [],
+    shape: { body: 0, user_text: 0, prompt: 0, order: 0, agent_call: 0, agent_result: 0 }, firstShape: null } };
   const stop = new AbortController();
   const interrupt = () => stop.abort();
   let scratch: string | undefined;
