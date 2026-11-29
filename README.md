@@ -666,6 +666,11 @@ text, tool list, and any pending tool calls. A restart, eviction, cancel, rewind
 start a new session, or use `/compact`. SubSwitch does not replay the full conversation
 into a new Cursor chat.
 
+SubSwitch identifies a Cursor chat by this content only, not by a client session ID.
+Two sessions with the same model, history, system text, and tool list match the same
+stored chat. For example, a forked session can continue the Cursor chat of the other
+session. The other session then gets the resume refusal and must start again.
+
 SubSwitch refuses image and document blocks, `stop_sequences`, and `tool_choice` types
 `"tool"` and `"any"`. The `"none"` type removes the tool list. The route ignores
 `temperature`, `top_p`, `top_k`, `thinking`, and `output_config.effort`. The prompt can
