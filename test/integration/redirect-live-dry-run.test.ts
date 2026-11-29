@@ -47,8 +47,20 @@ const runDry = async (t: TestContext, scenario?: "missing_file" | DryScenario) =
   assert.ok(file);
   assert.match(file, /^redirect-live-.*\.json$/);
   const report: unknown = JSON.parse(await readFile(join(evidenceRoot, file), "utf8"));
+  // The run time varies. Check its type, then fix it for the exact report comparisons.
+  if (typeof report === "object" && report !== null && "diagnostics" in report && typeof report.diagnostics === "object" &&
+    report.diagnostics !== null && "child" in report.diagnostics && typeof report.diagnostics.child === "object" &&
+    report.diagnostics.child !== null && "seconds" in report.diagnostics.child) {
+    assert.ok(Number.isInteger(report.diagnostics.child.seconds) && Number(report.diagnostics.child.seconds) >= 0);
+    report.diagnostics.child.seconds = 0;
+  }
   return { code, report, clientFolders: folders.length };
 };
+
+const relay = (messages: number, countTokens: number, statuses: number[]) => ({ messages, countTokens, other: 0,
+  refused: { auth: 0, model: 0, shape: 0, provider: 0 }, statuses });
+const child = (exit: number, stderr = "none") => ({ exit, signal: null, failure: null, seconds: 0, stderr, result: "none",
+  subtype: null });
 
 it("uses one client for the parent, Agent and parent continuation, then refuses the invalid rule", async (t) => {
   const manifest: unknown = JSON.parse(readFileSync(pkg, "utf8"));
@@ -56,12 +68,13 @@ it("uses one client for the parent, Agent and parent continuation, then refuses 
   assert.deepEqual(Object.entries(manifest.scripts ?? {}).find(([key]) => key === "probe:redirect"),
     ["probe:redirect", "tsx e2e/gates/redirect-live-check.ts"]);
   assert.deepEqual(await runDry(t), { code: 0, clientFolders: 1, report: {
-    schemaVersion: 2, mode: "dry-run", success: true, codexRequests: 3, codexAttempts: 3, stubReplies: 2,
+    schemaVersion: 3, mode: "dry-run", success: true, codexRequests: 3, codexAttempts: 3, stubReplies: 2,
     steps: [
       { step: "main", ok: true, model: "claude-opus-5-5", redirect: "claude-opus-5-5->codex:gpt-6.2-sol" },
       { step: "subagent", ok: true, model: "claude-opus-5-5", redirect: "claude-opus-5-5->codex:gpt-6.2-sol" },
       { step: "invalid_rule", ok: true, rule: "modelRedirects.claude-opus-5-5", sends: 0 },
     ],
+    diagnostics: { child: child(0), relay: relay(4, 1, [200, 200, 200, 200]) },
   } });
 });
 
@@ -120,10 +133,29 @@ it("refuses extra text inside the Agent result", async () => {
 
 it("removes the client folder and does not claim live evidence if the client fails", async (t) => {
   assert.deepEqual(await runDry(t, "missing_file"), { code: 1, clientFolders: 1, report: {
-    schemaVersion: 2, mode: "dry-run", success: false, codexRequests: 0, codexAttempts: 0, stubReplies: 0,
+    schemaVersion: 3, mode: "dry-run", success: false, codexRequests: 0, codexAttempts: 0, stubReplies: 0,
     steps: [{ step: "main", ok: false }, { step: "subagent", ok: false },
       { step: "invalid_rule", ok: true, rule: "modelRedirects.claude-opus-5-5", sends: 0 }],
+    diagnostics: { child: child(2), relay: relay(0, 0, []) },
   } });
+});
+
+it("records a fixed class of the client error and no raw stderr", async (t) => {
+  const { code, report } = await runDry(t, "unknown-option");
+  assert.equal(code, 1);
+  assert.ok(typeof report === "object" && report !== null && "diagnostics" in report);
+  assert.deepEqual(report.diagnostics, { child: child(1, "unknown_option"), relay: relay(0, 0, []) });
+  assert.doesNotMatch(JSON.stringify(report), /max-turns/);
+});
+
+it("puts child output in a fixed class", async () => {
+  const { classifyText } = await probe();
+  assert.equal(classifyText(""), "none");
+  assert.equal(classifyText("error: unknown option '--max-turns'"), "unknown_option");
+  assert.equal(classifyText("Not logged in · Please run /login"), "auth");
+  assert.equal(classifyText("API Error: Connection error."), "connection");
+  assert.equal(classifyText("API Error: 400 bad request"), "api_error");
+  assert.equal(classifyText("Something else"), "other");
 });
 
 const liveIO = {

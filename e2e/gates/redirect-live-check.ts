@@ -13,7 +13,7 @@ import { respondJson } from "../../src/provider-transport.js";
 import { buildDeps, createProxyServer, listenServer, type ServerDeps } from "../../src/server.js";
 import { askLine, confirmLive, freePort, parseArguments, prepareClientFolder, privateFolder,
   type GateIO, type LiveArguments } from "./live-check-shared.js";
-import { closeWithCompletion, nativeProcess } from "./native-process.js";
+import { closeWithCompletion, nativeProcess, type NativeProcessResult } from "./native-process.js";
 import { fakeCodex } from "./redirect-live-fake-upstream.js";
 
 const REPO = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
@@ -31,13 +31,41 @@ const HOST = "127.0.0.1";
 const LOCAL_ANTHROPIC = `http://${HOST}:1`;
 const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 type Turn = "main" | "subagent";
-export type DryScenario = "cap" | "extra-main-message" | "extra-continuation-message" | "extra-result" | "extra-text";
+export type DryScenario = "cap" | "extra-main-message" | "extra-continuation-message" | "extra-result" | "extra-text" |
+  "unknown-option";
 type LogProof = { readonly model: typeof SOURCE; readonly redirect: typeof MARKER };
 type Step = ({ readonly step: Turn } & Partial<LogProof> | {
   readonly step: "invalid_rule"; readonly rule?: typeof RULE; readonly sends: number;
 }) & { readonly ok: boolean };
 type Counts = { codexRequests: number; codexAttempts: number; stubReplies: number };
 type Output = (line: string) => void;
+/** A fixed class of child output. The report never holds the raw text. */
+export type TextClass = "none" | "unknown_option" | "max_turns" | "auth" | "connection" | "model" | "api_error" | "other";
+type Refusal = "auth" | "model" | "shape" | "provider";
+type ChildDiagnostics = {
+  readonly exit: number | null; readonly signal: string | null; readonly failure: string | null; readonly seconds: number;
+  readonly stderr: TextClass; readonly result: TextClass; readonly subtype: string | null;
+};
+type RelayDiagnostics = {
+  messages: number; countTokens: number; other: number; readonly refused: Record<Refusal, number>; readonly statuses: number[];
+};
+type Diagnostics = { child: ChildDiagnostics | null; readonly relay: RelayDiagnostics };
+const MAX_STATUSES = 16;
+const CLASS_TEXT_LIMIT = 64 * 1024;
+const TEXT_CLASSES: readonly (readonly [TextClass, RegExp])[] = [
+  ["unknown_option", /unknown option|unknown argument|too many arguments|error: option/i],
+  ["max_turns", /max[-_ ]?turns/i],
+  ["auth", /not logged in|\/login|invalid api key|authenticat|unauthori[sz]ed|\b40[13]\b/i],
+  ["connection", /ECONNREFUSED|ECONNRESET|EPERM|ENOTFOUND|connection error|fetch failed|socket|network|timed? ?out/i],
+  ["model", /(?:invalid|unknown|unsupported|not available|not found)[^\n]{0,40}model|model[^\n]{0,40}(?:invalid|unknown|unsupported|not available|not found)/i],
+  ["api_error", /api error|\b[45]\d\d\b/i],
+];
+
+export const classifyText = (text: string): TextClass => {
+  const sample = text.slice(0, CLASS_TEXT_LIMIT);
+  if (sample.trim() === "") return "none";
+  return TEXT_CLASSES.find(([, pattern]) => pattern.test(sample))?.[0] ?? "other";
+};
 interface MainIO extends GateIO {
   out: Output;
   run(args: LiveArguments): Promise<boolean>;
@@ -93,7 +121,7 @@ class Probe {
   private readonly started = new Set<Turn>();
   private lastLog: LogProof | undefined;
 
-  constructor(private readonly counts: Counts, private readonly signal: AbortSignal) {}
+  constructor(private readonly counts: Counts, private readonly signal: AbortSignal, readonly relay: RelayDiagnostics) {}
 
   transport(send: typeof fetch): typeof fetch {
     return async (url, init) => {
@@ -120,6 +148,8 @@ class Probe {
   }
 
   readonly logger: Logger = { log: (_level, event, fields) => {
+    if (event === "request_complete" && fields?.path === "/v1/messages" && typeof fields.status === "number" &&
+      this.relay.statuses.length < MAX_STATUSES) this.relay.statuses.push(fields.status);
     this.lastLog = event === "request_complete" && fields?.path === "/v1/messages" && fields.status === 200 &&
       fields.model === SOURCE && fields.redirect === MARKER && fields.route === `codex:messages:${TARGET}`
       ? { model: fields.model, redirect: fields.redirect } : undefined;
@@ -209,27 +239,48 @@ const anthropicStub = (counts: Counts): ServerDeps["forwardAnthropic"] => (req, 
 
 function probeServer(deps: ServerDeps, probe: Probe, counts: Counts): Server {
   deps.forwardAnthropic.close?.();
-  const deny = (_req: IncomingMessage, res: ServerResponse): void => {
+  const deny = (res: ServerResponse, reason: Refusal): void => {
     probe.refused = true;
+    probe.relay.refused[reason] += 1;
     respondJson(res, 400, toAnthropicErrorBody("invalid_request_error", "The redirect probe refused the request."));
   };
-  const blocked: ProviderHandler = { handleMessages: async (req, res) => deny(req, res), handleCountTokens: deny };
+  const blocked: ProviderHandler = { handleMessages: async (_req, res) => deny(res, "provider"),
+    handleCountTokens: (_req, res) => deny(res, "provider") };
   const codex = deps.providers.codex;
-  return createProxyServer({ ...deps, forwardAnthropic: anthropicStub(counts), providers: {
+  const server = createProxyServer({ ...deps, forwardAnthropic: anthropicStub(counts), providers: {
     codex: { ...codex, async handleMessages(req, res, raw, parsed, model) {
       const turn = probe.identify(parsed);
-      if (req.headers.authorization !== `Bearer ${probe.localAuth}` || model !== TARGET || turn === undefined) {
-        deny(req, res);
+      const refusal: Refusal | undefined = req.headers.authorization !== `Bearer ${probe.localAuth}` ? "auth"
+        : model !== TARGET ? "model" : turn === undefined ? "shape" : undefined;
+      if (refusal !== undefined || turn === undefined) {
+        deny(res, refusal ?? "shape");
         return;
       }
       probe.observe(res, turn);
       await codex.handleMessages(req, res, raw, parsed, model);
     } }, together: blocked, kimi: blocked,
   } });
+  server.prependListener("request", (req: IncomingMessage) => {
+    const path = req.url?.split("?")[0];
+    if (path === "/v1/messages") probe.relay.messages += 1;
+    else if (path === "/v1/messages/count_tokens") probe.relay.countTokens += 1;
+    else probe.relay.other += 1;
+  });
+  return server;
 }
 
-async function exercise(args: LiveArguments, scratch: string, steps: Step[], counts: Counts, out: Output, signal: AbortSignal,
-  dryScenario?: DryScenario): Promise<boolean> {
+const childDiagnostics = (child: NativeProcessResult, result: Record<string, unknown> | undefined,
+  elapsedMs: number): ChildDiagnostics => {
+  const subtype = result?.["subtype"];
+  const text = result?.["result"];
+  return { exit: child.code, signal: child.signal, failure: child.failure ?? null, seconds: Math.round(elapsedMs / 1000),
+    stderr: classifyText(child.stderr),
+    result: result?.["is_error"] === true && typeof text === "string" ? classifyText(text) : "none",
+    subtype: typeof subtype === "string" && /^(?:success|error_[a-z_]{1,40})$/.test(subtype) ? subtype : null };
+};
+
+async function exercise(args: LiveArguments, scratch: string, steps: Step[], counts: Counts, diagnostics: Diagnostics,
+  out: Output, signal: AbortSignal, dryScenario?: DryScenario): Promise<boolean> {
   const port = await freePort();
   if (port === DEFAULT_PORT) return false;
   const home = join(scratch, "home");
@@ -244,7 +295,7 @@ async function exercise(args: LiveArguments, scratch: string, steps: Step[], cou
     out("The check needs a Codex CLI sign-in file.");
     return false;
   }
-  const probe = new Probe(counts, signal);
+  const probe = new Probe(counts, signal, diagnostics.relay);
   const options = { providerDeps: { codex: { fetch: probe.transport(args.mode === "live" ? fetch : fakeCodex({
     access, target: TARGET, mainPrompt: probe.mainPrompt, childPrompt: probe.childPrompt, answer: probe.answer,
   })) } } };
@@ -258,8 +309,10 @@ async function exercise(args: LiveArguments, scratch: string, steps: Step[], cou
     const folder = await prepareClientFolder(scratch, REPO);
     if (!folder.ok) return false;
     out(`Client folder: ${folder.value}`);
+    const started = Date.now();
     const child = await launch(probe, args, folder.value, home, port, signal, dryScenario);
     const result = objectFromJson(child.stdout);
+    diagnostics.child = childDiagnostics(child, result, Date.now() - started);
     const answered = child.code === 0 && child.failure === undefined &&
       result?.["is_error"] === false && result["result"] === probe.answer;
     steps.push({ step: "main", ok: answered && probe.continued && probe.proof.main !== undefined, ...probe.proof.main },
@@ -281,6 +334,8 @@ async function exercise(args: LiveArguments, scratch: string, steps: Step[], cou
 export async function runCheck(args: LiveArguments, out: Output, dryScenario?: DryScenario): Promise<boolean> {
   const steps: Step[] = [];
   const counts: Counts = { codexRequests: 0, codexAttempts: 0, stubReplies: 0 };
+  const diagnostics: Diagnostics = { child: null, relay: { messages: 0, countTokens: 0, other: 0,
+    refused: { auth: 0, model: 0, shape: 0, provider: 0 }, statuses: [] } };
   const stop = new AbortController();
   const interrupt = () => stop.abort();
   let scratch: string | undefined;
@@ -289,7 +344,7 @@ export async function runCheck(args: LiveArguments, out: Output, dryScenario?: D
     if (!await privateFolder(args.evidenceRoot)) { out("Use a private evidence directory."); return false; }
     for (const signal of SIGNALS) process.on(signal, interrupt);
     scratch = await mkdtemp(join(await realpath(tmpdir()), "subswitch-redirect-"));
-    success = await exercise(args, scratch, steps, counts, out, stop.signal, dryScenario);
+    success = await exercise(args, scratch, steps, counts, diagnostics, out, stop.signal, dryScenario);
   } catch {
     out("The redirect check could not finish.");
   } finally {
@@ -299,7 +354,7 @@ export async function runCheck(args: LiveArguments, out: Output, dryScenario?: D
   const date = new Date().toISOString().replaceAll(/[:.]/g, "-");
   const evidence = join(args.evidenceRoot, `redirect-live-${date}.json`);
   success &&= !stop.signal.aborted;
-  const written = await writeFile(evidence, `${JSON.stringify({ schemaVersion: 2, mode: args.mode, success, ...counts, steps }, null, 2)}\n`,
+  const written = await writeFile(evidence, `${JSON.stringify({ schemaVersion: 3, mode: args.mode, success, ...counts, steps, diagnostics }, null, 2)}\n`,
     { mode: 0o600, flag: "wx" }).then(() => true, () => false);
   out(written ? `Evidence: ${evidence}` : "The check could not save evidence.");
   return success && written;

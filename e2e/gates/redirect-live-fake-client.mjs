@@ -7,6 +7,10 @@ const base = process.env.ANTHROPIC_BASE_URL;
 const auth = process.env.ANTHROPIC_AUTH_TOKEN;
 const files = await readdir(".");
 if (!/^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(base ?? "") || !auth || files.length !== 1 || files[0] !== "package.json") process.exit(2);
+if (scenario === "unknown-option") {
+  process.stderr.write("error: unknown option '--max-turns'\n");
+  process.exit(1);
+}
 
 const model = "claude-opus-5-5";
 const auxModel = "claude-haiku-4-5";
