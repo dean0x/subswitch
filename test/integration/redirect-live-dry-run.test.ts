@@ -59,7 +59,7 @@ const runDry = async (t: TestContext, scenario?: "missing_file" | DryScenario) =
 
 const noShape = { body: 0, user_text: 0, prompt: 0, order: 0, agent_call: 0, agent_result: 0 };
 const relay = (messages: number, countTokens: number, statuses: number[]) => ({ messages, countTokens, other: 0,
-  refused: { auth: 0, model: 0, shape: 0, provider: 0 }, statuses, shape: noShape, firstShape: null });
+  refused: { auth: 0, model: 0, shape: 0, provider: 0 }, statuses, shape: noShape, firstShape: null, firstResult: null });
 const child = (exit: number, stderr = "none") => ({ exit, signal: null, failure: null, seconds: 0, stderr, result: "none",
   subtype: null });
 
@@ -136,6 +136,27 @@ it("accepts the Claude Code agentId note and reminder blocks around the Agent re
   assert.ok(!check([result(`${answer}\n\nMore text.`)]));
   assert.ok(!check([result(answer), { type: "text", text: "Extra text." }]));
   assert.ok(!check([result(answer), result(answer)]));
+});
+
+it("accepts a small wrapper around the answer and refuses longer text", async () => {
+  const { answerFit, childReturnedAnswer, resultFacts } = await probe();
+  const answer = "child-0f9c2a71-4c1e-4b55-9d0e-7a3f6b2c8d10";
+  assert.equal(answerFit(answer, answer), "exact");
+  assert.equal(answerFit(`\`${answer}\`.`, answer), "near");
+  assert.equal(answerFit(`The reply is ${answer}, as asked.`, answer), "contained");
+  assert.equal(answerFit("child-other", answer), "absent");
+  const messages = (content: unknown, extra: object = {}) =>
+    [{ role: "user", content: [{ type: "tool_result", tool_use_id: "call_child", content, ...extra }] }];
+  const note = "agentId: a1b2 (internal ID, not shown to the user)\n<usage>total_tokens: 9</usage>";
+  assert.ok(childReturnedAnswer(messages(`"${answer}"\n\n${note}`), "call_child", answer));
+  assert.ok(childReturnedAnswer(messages([{ type: "text", text: `${answer}.` }, { type: "text", text: note }]), "call_child", answer));
+  assert.ok(!childReturnedAnswer(messages(`The reply is ${answer}, as asked.`), "call_child", answer));
+  assert.deepEqual(resultFacts(messages([{ type: "text", text: answer }], { is_error: true }), "call_child", answer), {
+    ok: false, results: 1, otherBlocks: 0, form: "array", parts: 1, nonText: 0, isError: "true", id: true,
+    answer: "exact", extraChars: 0, note: false });
+  assert.deepEqual(resultFacts(messages([{ type: "image" }, { type: "text", text: `${answer}\n${note}` }]), "call_child", answer), {
+    ok: false, results: 1, otherBlocks: 0, form: "array", parts: 2, nonText: 1, isError: "absent", id: true,
+    answer: "exact", extraChars: 0, note: true });
 });
 
 it("records the reason and the counts of a refused body, not its text", async (t) => {

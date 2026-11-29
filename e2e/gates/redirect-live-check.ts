@@ -54,7 +54,7 @@ export type ShapeFacts = {
 };
 type RelayDiagnostics = {
   messages: number; countTokens: number; other: number; readonly refused: Record<Refusal, number>; readonly statuses: number[];
-  readonly shape: Record<ShapeRefusal, number>; firstShape: ShapeFacts | null;
+  readonly shape: Record<ShapeRefusal, number>; firstShape: ShapeFacts | null; firstResult: ResultFacts | null;
 };
 type Diagnostics = { child: ChildDiagnostics | null; readonly relay: RelayDiagnostics };
 const MAX_STATUSES = 16;
@@ -102,7 +102,7 @@ const objectFromJson = (value: unknown): Record<string, unknown> | undefined => 
 
 type Block = Record<string, unknown>;
 const REMINDER = /<system-reminder>[\s\S]*?<\/system-reminder>/g;
-const AGENT_NOTE = /^agentId: /;
+const AGENT_NOTE = /^agentId: /m;
 const ASSISTANT_BLOCKS: ReadonlySet<unknown> = new Set(["text", "thinking", "redacted_thinking", "tool_use"]);
 
 /** Claude Code adds its own reminder blocks to user turns. Only the text outside them comes from the probe. */
@@ -124,28 +124,56 @@ const turnsOf = (messages: readonly Block[]): readonly Block[] | undefined => {
   return messages.filter(message => message["role"] !== "system");
 };
 
-export const childReturnedAnswer = (input: unknown, callId: string, answer: string): boolean => {
+/** A model reply can wrap the value in quotes, backticks or a period. The value is a random UUID. */
+const ANSWER_SLACK = 8;
+export const answerFit = (text: string, answer: string): "exact" | "near" | "contained" | "absent" => {
+  const own = text.trim();
+  if (own === answer) return "exact";
+  if (!own.includes(answer)) return "absent";
+  return own.length - answer.length <= ANSWER_SLACK ? "near" : "contained";
+};
+
+/** Closed facts about the Agent result. The report never holds its text. */
+export type ResultFacts = {
+  readonly ok: boolean; readonly results: number; readonly otherBlocks: number; readonly form: "string" | "array" | "other";
+  readonly parts: number; readonly nonText: number; readonly isError: "absent" | "false" | "true" | "other"; readonly id: boolean;
+  readonly answer: ReturnType<typeof answerFit>; readonly extraChars: number; readonly note: boolean;
+};
+
+export const resultFacts = (input: unknown, callId: string, answer: string): ResultFacts | null => {
   const messages = Array.isArray(input) && input.every(isPlainObject) ? turnsOf(input) : undefined;
-  if (messages === undefined) return false;
+  if (messages === undefined) return null;
   let start = 0;
   messages.forEach((message, index) => { if (message["role"] === "assistant") start = index + 1; });
   const tail = messages.slice(start).map(message => message["role"] === "user" ? blocksOf(message["content"]) : undefined);
-  if (tail.length === 0 || tail.some(blocks => blocks === undefined)) return false;
+  if (tail.length === 0 || tail.some(blocks => blocks === undefined)) return null;
   const blocks = tail.flatMap(entry => entry ?? []);
   const results = blocks.filter(block => block["type"] === "tool_result");
   const [block] = results;
   // Next to the result, only reminder text is allowed.
   const reminderOnly = (other: Block): boolean => { const text = textOf(other); return text !== undefined && ownText(text) === ""; };
-  if (results.length !== 1 || block === undefined || blocks.some(other => other !== block && !reminderOnly(other))) return false;
-  if (block["tool_use_id"] !== callId || (block["is_error"] !== undefined && block["is_error"] !== false)) return false;
-  const parts = blocksOf(block["content"]);
-  const texts = parts?.map(textOf);
-  if (texts === undefined || texts.some(text => text === undefined)) return false;
-  const [first, ...rest] = texts.map(text => ownText(text ?? "")).filter(text => text !== "");
-  // The answer comes first. Claude Code can add its agentId note after it, in the same block or in a new block.
-  const note = first === answer ? "" : first?.startsWith(`${answer}\n`) === true ? first.slice(answer.length).trim() : undefined;
-  return note !== undefined && [note, ...rest].every(text => text === "" || AGENT_NOTE.test(text));
+  const otherBlocks = blocks.filter(other => other !== block && !reminderOnly(other)).length;
+  const content = block?.["content"];
+  const parts = blocksOf(content) ?? [];
+  const texts = parts.map(textOf).filter(text => text !== undefined).map(ownText).filter(text => text !== "");
+  // Claude Code adds its agentId note after the answer, in the same block or in a new block.
+  const joined = texts.join("\n");
+  const noteAt = joined.search(AGENT_NOTE);
+  const head = noteAt === -1 ? joined : joined.slice(0, noteAt);
+  const isError = block?.["is_error"];
+  const facts = { results: results.length, otherBlocks,
+    form: typeof content === "string" ? "string" : Array.isArray(content) ? "array" : "other",
+    parts: parts.length, nonText: parts.filter(part => textOf(part) === undefined).length,
+    isError: isError === undefined ? "absent" : isError === false ? "false" : isError === true ? "true" : "other",
+    id: block?.["tool_use_id"] === callId, answer: answerFit(head, answer),
+    extraChars: Math.max(0, Math.min(head.trim().length - answer.length, 1_000_000)), note: noteAt !== -1 } as const;
+  const ok = facts.results === 1 && facts.otherBlocks === 0 && facts.form !== "other" && facts.nonText === 0 && facts.id &&
+    (facts.isError === "absent" || facts.isError === "false") && (facts.answer === "exact" || facts.answer === "near");
+  return { ok, ...facts };
 };
+
+export const childReturnedAnswer = (input: unknown, callId: string, answer: string): boolean =>
+  resultFacts(input, callId, answer)?.ok === true;
 
 export const shapeFacts = (parsed: unknown, prompts: readonly string[]): ShapeFacts | null => {
   if (!isPlainObject(parsed) || !Array.isArray(parsed["messages"])) return null;
@@ -252,7 +280,10 @@ class Probe {
     if (content === undefined || content.some(block => !ASSISTANT_BLOCKS.has(block["type"])) || tools.length !== 1 ||
       agent === undefined || agent["name"] !== "Agent" || typeof agent["id"] !== "string" || !isPlainObject(agent["input"]) ||
       agent["input"]["subagent_type"] !== "redirect_probe" || agent["input"]["prompt"] !== this.childPrompt) return refuse("agent_call");
-    return childReturnedAnswer(messages, agent["id"], this.answer) ? admit("continuation") : refuse("agent_result");
+    const facts = resultFacts(messages, agent["id"], this.answer);
+    if (facts?.ok === true) return admit("continuation");
+    this.relay.firstResult ??= facts;
+    return refuse("agent_result");
   }
 
   observe(res: ServerResponse, turn: Turn | "continuation"): void {
@@ -397,7 +428,8 @@ async function exercise(args: LiveArguments, scratch: string, steps: Step[], cou
     const result = objectFromJson(child.stdout);
     diagnostics.child = childDiagnostics(child, result, Date.now() - started);
     const answered = child.code === 0 && child.failure === undefined &&
-      result?.["is_error"] === false && result["result"] === probe.answer;
+      result?.["is_error"] === false && typeof result["result"] === "string" &&
+      ["exact", "near"].includes(answerFit(result["result"], probe.answer));
     steps.push({ step: "main", ok: answered && probe.continued && probe.proof.main !== undefined, ...probe.proof.main },
       { step: "subagent", ok: probe.continued && probe.proof.subagent !== undefined, ...probe.proof.subagent });
   } finally {
@@ -419,7 +451,8 @@ export async function runCheck(args: LiveArguments, out: Output, dryScenario?: D
   const counts: Counts = { codexRequests: 0, codexAttempts: 0, stubReplies: 0 };
   const diagnostics: Diagnostics = { child: null, relay: { messages: 0, countTokens: 0, other: 0,
     refused: { auth: 0, model: 0, shape: 0, provider: 0 }, statuses: [],
-    shape: { body: 0, user_text: 0, prompt: 0, order: 0, agent_call: 0, agent_result: 0 }, firstShape: null } };
+    shape: { body: 0, user_text: 0, prompt: 0, order: 0, agent_call: 0, agent_result: 0 }, firstShape: null,
+    firstResult: null } };
   const stop = new AbortController();
   const interrupt = () => stop.abort();
   let scratch: string | undefined;

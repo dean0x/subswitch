@@ -23,7 +23,8 @@ export const fakeCodex = (fixture: Fixture): typeof fetch => async (_url, init) 
     Array.isArray(item["content"]) && item["content"].some(part => isPlainObject(part) &&
       part["type"] === "input_text" && typeof part["text"] === "string" && part["text"].includes(text)));
   if (hasText("user", fixture.childPrompt) && body["instructions"] === "Dry subagent system message.") {
-    return reply(fixture.target, { text: fixture.answer });
+    // A real model can wrap the value. The probe accepts a small wrapper.
+    return reply(fixture.target, { text: `\`${fixture.answer}\`` });
   }
   if (!hasText("user", fixture.mainPrompt) || body["instructions"] !== "Dry main system prompt." ||
     !Array.isArray(body["tools"]) || !body["tools"].some(tool => isPlainObject(tool) && tool["name"] === "Agent")) {
@@ -32,10 +33,10 @@ export const fakeCodex = (fixture: Fixture): typeof fetch => async (_url, init) 
   const result = input.find(item => item["type"] === "function_call_output");
   if (result === undefined) return reply(fixture.target, { agentPrompt: fixture.childPrompt });
   const output = result["output"];
-  const answered = typeof output === "string" ? output.startsWith(fixture.answer) : Array.isArray(output) &&
-    isPlainObject(output[0]) && output[0]["text"] === fixture.answer;
+  const answered = typeof output === "string" ? output.includes(fixture.answer) : Array.isArray(output) &&
+    isPlainObject(output[0]) && typeof output[0]["text"] === "string" && output[0]["text"].includes(fixture.answer);
   return result["call_id"] === "call_dry_agent" && answered
-    ? reply(fixture.target, { text: fixture.answer }) : new Response(null, { status: 400 });
+    ? reply(fixture.target, { text: `${fixture.answer}.` }) : new Response(null, { status: 400 });
 };
 
 const reply = (model: string, content: { readonly text: string } | { readonly agentPrompt: string }): Response => {
