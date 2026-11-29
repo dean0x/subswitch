@@ -9,7 +9,7 @@ import { z } from "zod";
 import { AnthropicMessageSchema } from "../../src/anthropic-wire-types.js";
 import { loadConfig, type Config, type LoadConfigResult } from "../../src/config.js";
 import { CURSOR_ERRORS } from "../../src/cursor-errors.js";
-import type { CursorToolRefusal } from "../../src/cursor-stream.js";
+import { cursorFieldTypes, type CursorFieldType, type CursorToolRefusal } from "../../src/cursor-stream.js";
 import { CURSOR_EVENTS } from "../../src/provider-events.js";
 import type { CursorRunner } from "../../src/cursor-runner.js";
 import { isReservedAnthropicName } from "../../src/models.js";
@@ -55,6 +55,18 @@ export interface Refusals {
   readonly shape: BodyShape | null;
 }
 type ReplyCheck = "reply_shape" | "extra_tool" | "plain_stop" | "tool_stop" | "read_input" | "read_path";
+type DeclaredType = "integer" | "number" | "string" | "boolean";
+/** The Read input keys that Claude Code's request defines besides `file_path`, with their declared JSON types. */
+type ReadSchema = Readonly<Record<string, DeclaredType>>;
+/**
+ * The Read call that the relay built from the CLI call: the type class of each input field, the extra keys that
+ * Claude Code's Read tool defines, and whether `file_path` is the exact package file. It never holds a value.
+ */
+export interface ReadInputFact {
+  readonly fields: Readonly<Record<string, CursorFieldType>>;
+  readonly schema: ReadSchema;
+  readonly exactPath: boolean;
+}
 /**
  * Closed facts of the Cursor route in one step. `legEvent` is the fixed event of the first leg failure,
  * `replyCheck` the probe reply check that refused, and `toolRefusal` the stream path that refused a CLI tool event.
@@ -64,9 +76,10 @@ export interface Diagnosis {
   readonly legEvent: string | null;
   readonly replyCheck: ReplyCheck | null;
   readonly toolRefusal: CursorToolRefusal | null;
+  readonly readInput: ReadInputFact | null;
 }
 const LEG_EVENTS: ReadonlySet<string> = new Set(Object.values(CURSOR_EVENTS));
-const noDiagnosis = (): Diagnosis => ({ cursorRequests: 0, legEvent: null, replyCheck: null, toolRefusal: null });
+const noDiagnosis = (): Diagnosis => ({ cursorRequests: 0, legEvent: null, replyCheck: null, toolRefusal: null, readInput: null });
 interface StepReport {
   readonly step: Step;
   readonly outcome: StepOutcome;
@@ -190,7 +203,50 @@ export async function exercise(start: (step: Step) => Promise<StepResult>, ledge
 const streamRequest = z.object({ stream: z.literal(true), messages: z.array(AnthropicMessageSchema) });
 type Messages = z.infer<typeof streamRequest>["messages"];
 const readUse = z.object({ type: z.literal("tool_use"), name: z.literal("Read"), id: z.string(),
-  input: z.strictObject({ file_path: z.string() }) });
+  input: z.record(z.string(), z.unknown()) });
+const MAX_READ_KEYS = 16;
+const NAME_LIKE = /^[A-Za-z0-9_.:-]{1,64}$/;
+const DECLARED: ReadonlySet<string> = new Set<DeclaredType>(["integer", "number", "string", "boolean"]);
+const readTool = z.object({ tools: z.array(z.unknown()).max(256) });
+const readSchemaTool = z.object({ name: z.literal("Read"), input_schema: z.object({ properties: z.record(z.string(), z.unknown()) }) });
+
+/** The extra Read keys and declared types from the request's Read tool. A key with another declared type is left out. */
+export function readSchemaOf(body: unknown): ReadSchema {
+  const tools = readTool.safeParse(body);
+  const read = (tools.success ? tools.data.tools : []).map((tool) => readSchemaTool.safeParse(tool)).find(({ success }) => success);
+  const properties = read?.data?.input_schema.properties ?? {};
+  const entries = Object.entries(properties).filter(([name]) => name !== "file_path" && NAME_LIKE.test(name)).slice(0, MAX_READ_KEYS)
+    .flatMap(([name, value]): [string, DeclaredType][] => {
+      const type = isRecord(value) ? value["type"] : undefined;
+      return typeof type === "string" && DECLARED.has(type) ? [[name, type as DeclaredType]] : [];
+    });
+  return Object.fromEntries(entries);
+}
+
+const declaredMatch = (type: DeclaredType, value: unknown): boolean => {
+  switch (type) {
+    case "integer": return Number.isSafeInteger(value);
+    case "number": return typeof value === "number" && Number.isFinite(value);
+    case "string": return typeof value === "string" && value.length <= 4096;
+    case "boolean": return typeof value === "boolean";
+    default: {
+      const exhaustive: never = type;
+      return exhaustive;
+    }
+  }
+};
+
+/** Accept extra Read keys only when the request's Read tool defines them with a matching type, and the path is exact. */
+export function readInputCheck(input: Readonly<Record<string, unknown>>, schema: ReadSchema, folder: string):
+  { readonly fact: ReadInputFact; readonly check: "read_input" | "read_path" | null } {
+  const path = input["file_path"];
+  const exactPath = path === "./package.json" || path === join(folder, "package.json");
+  const fact = { fields: cursorFieldTypes(input, ["file_path"]), schema, exactPath };
+  const extrasDefined = Object.entries(input).every(([name, value]) => name === "file_path" ||
+    (Object.hasOwn(schema, name) && declaredMatch(schema[name] as DeclaredType, value)));
+  const check = typeof path !== "string" || !extrasDefined ? "read_input" : exactPath ? null : "read_path";
+  return { fact, check };
+}
 const textBlock = z.object({ type: z.literal("text"), text: z.string() });
 const readResult = z.object({ type: z.literal("tool_result"), tool_use_id: z.string(), is_error: z.literal(false).optional(),
   content: z.union([z.string(), z.tuple([textBlock])]) });
@@ -227,8 +283,11 @@ const isTextTurn = (message: Messages[number]): boolean =>
 export const isOpening = (messages: Messages): boolean =>
   messages.some(({ role }) => role === "user") && messages.every(isTextTurn);
 
-/** The first turn, one assistant Read call, then a user message with its one result first and only text after it. */
-export function isReadContinuation(messages: Messages, folder: string, pkg: string): boolean {
+/**
+ * The first turn, one assistant Read call, then a user message with its one result first and only text after it.
+ * The Read call passes readInputCheck with the Read schema of the first request; the result is the whole file.
+ */
+export function isReadContinuation(messages: Messages, folder: string, pkg: string, schema: ReadSchema = {}): boolean {
   const at = messages.findLastIndex(({ role }) => role === "assistant");
   const assistant = messages[at];
   const [user, ...later] = messages.slice(at + 1);
@@ -241,9 +300,8 @@ export function isReadContinuation(messages: Messages, folder: string, pkg: stri
   const result = readResult.safeParse(first);
   if (calls.length !== 1 || !call.success || !result.success || !rest.every((block) => block["type"] === "text") ||
       !others.every((block) => block["type"] === "text" || block["type"] === "thinking" || block["type"] === "redacted_thinking")) return false;
-  const { file_path: path } = call.data.input;
   const { content, tool_use_id: id } = result.data;
-  return (path === "./package.json" || path === join(folder, "package.json")) && id === call.data.id &&
+  return readInputCheck(call.data.input, schema, folder).check === null && id === call.data.id &&
     readMatches(typeof content === "string" ? content : content[0].text, pkg);
 }
 
@@ -259,6 +317,8 @@ interface Session {
   legEvent: string | null;
   replyCheck: ReplyCheck | null;
   toolRefusal: CursorToolRefusal | null;
+  readSchema: ReadSchema;
+  readInput: ReadInputFact | null;
 }
 
 const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
@@ -307,7 +367,8 @@ function controlClient(folder: string, pkg: string) {
   return {
     open(step: Step): Session {
       current = { step, key: randomUUID(), claimed: 0, replies: 0, failed: false, capped: false,
-        claudeRequests: noClaudeRequests(), refusals: noRefusals(), legEvent: null, replyCheck: null, toolRefusal: null };
+        claudeRequests: noClaudeRequests(), refusals: noRefusals(), legEvent: null, replyCheck: null, toolRefusal: null,
+        readSchema: {}, readInput: null };
       return current;
     },
     close() { current = undefined; },
@@ -340,8 +401,9 @@ function controlClient(folder: string, pkg: string) {
       if (reply.data.stop_reason !== "tool_use") return refuseReply("tool_stop", "tool_not_allowed");
       const call = readUse.safeParse(calls[0]);
       if (!call.success) return refuseReply("read_input", "tool_not_allowed");
-      const path = call.data.input.file_path;
-      return path === "./package.json" || path === join(folder, "package.json") ? ok(undefined) : refuseReply("read_path", "tool_not_allowed");
+      const { fact, check } = readInputCheck(call.data.input, session.readSchema, folder);
+      session.readInput ??= fact;
+      return check === null ? ok(undefined) : refuseReply(check, "tool_not_allowed");
     },
     // The shared HTTP listener still applies its inbound socket policy.
     attach(server: Server): void {
@@ -387,8 +449,9 @@ function controlClient(folder: string, pkg: string) {
         }
         if (session.step !== "paid_refusal") {
           const reply = streamRequest.safeParse(parsed);
+          if (session.claimed === 0) session.readSchema = readSchemaOf(parsed);
           const valid = reply.success && (session.claimed === 0 ? isOpening(reply.data.messages) :
-            isReadContinuation(reply.data.messages, folder, pkg));
+            isReadContinuation(reply.data.messages, folder, pkg, session.readSchema));
           if (!valid) { refused(session, "body", parsed); session.failed = true; refuse(res); return; }
         }
         session.claimed++;
@@ -485,7 +548,8 @@ async function runRelay(scratch: string, folder: string, args: LiveArguments, si
         });
         return { passed: passedClient(child, session, read ? name.data.name : "ready"), claudeRequests: session.claudeRequests,
           client: clientFacts(child), refusals: session.refusals, diagnosis: { cursorRequests: session.claimed,
-            legEvent: session.legEvent, replyCheck: session.replyCheck, toolRefusal: session.toolRefusal } };
+            legEvent: session.legEvent, replyCheck: session.replyCheck, toolRefusal: session.toolRefusal,
+            readInput: session.readInput } };
       } finally {
         client.close();
       }

@@ -22,7 +22,8 @@ const reply = (text: string, failed = false): void => {
   process.stdout.write(JSON.stringify({ result: text, is_error: failed }));
   process.exitCode = failed ? 1 : 0;
 };
-const use = z.object({ type: z.literal("tool_use"), name: z.literal("Read"), id: z.string(), input: z.object({ file_path: z.string() }) });
+/** Claude Code sends the tool call back unchanged, so keep every input key. */
+const use = z.object({ type: z.literal("tool_use"), name: z.literal("Read"), id: z.string(), input: z.looseObject({ file_path: z.string() }) });
 const text = z.object({ type: z.literal("text"), text: z.string() });
 
 async function run(): Promise<void> {
@@ -55,7 +56,8 @@ async function run(): Promise<void> {
     await readCapped(side, MAX_REPLY);
   }
   const body = { model, messages, max_tokens: 256, stream: true, ...(read ? { tools: [{ name: "Read", description: "Read one file.",
-    input_schema: { type: "object", properties: { file_path: { type: "string" } }, required: ["file_path"] } }] } : {}) };
+    input_schema: { type: "object", properties: { file_path: { type: "string" }, offset: { type: "integer" }, limit: { type: "integer" },
+      pages: { type: "string" } }, required: ["file_path"] } }] } : {}) };
   const first = await post("/v1/messages", body);
   if (paid) {
     const failure = CURSOR_ERRORS.not_in_pool;

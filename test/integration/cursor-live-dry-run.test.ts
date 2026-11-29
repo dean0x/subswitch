@@ -12,11 +12,20 @@ const clean = { auth: 0, relay: 0, first: null, shape: null };
 const answered = { failure: null, code: 0, signal: null, answer: "result" };
 const errorExit = { failure: null, code: 1, signal: null, answer: "error_result" };
 const stopped = { auth: 0, relay: 1, first: "status", shape: null };
-const quiet = (cursorRequests: number) => ({ cursorRequests, legEvent: null, replyCheck: null, toolRefusal: null });
+const quiet = (cursorRequests: number) => ({ cursorRequests, legEvent: null, replyCheck: null, toolRefusal: null, readInput: null });
+const READ_SCHEMA = { offset: "integer", limit: "integer", pages: "string" };
+const readFact = (fields: Record<string, string>, exactPath: boolean) => ({ fields, schema: READ_SCHEMA, exactPath });
+type Variant = "builtin" | "extra-read" | "read-input" | "read-type" | "read-path" | "read-extra";
+const READ_INPUTS: Readonly<Partial<Record<Variant, Record<string, unknown>>>> = {
+  "read-input": { file_path: "./package.json", encoding: "utf8" },
+  "read-type": { file_path: "./package.json", limit: "5" },
+  "read-path": { file_path: "/etc/hosts" },
+  "read-extra": { file_path: "./package.json", offset: 1, limit: 2000 },
+};
 const plain = "Reply with the single word ready.";
 const ask = "Call the Read tool of the subswitch_cursor_bridge MCP server once on package.json in Claude Code's working directory. Use its absolute path. Use no built-in tool. Return only the name field.";
 const packageFile = new URL("../../package.json", import.meta.url);
-const fixture = async (t: TestContext, variant?: "builtin" | "extra-read" | "read-input" | "read-path") => {
+const fixture = async (t: TestContext, variant?: Variant) => {
   const root = await mkdtemp(join(await realpath(tmpdir()), "cursor-live-dry-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const evidence = join(root, "evidence");
@@ -27,8 +36,8 @@ const fixture = async (t: TestContext, variant?: "builtin" | "extra-read" | "rea
       tool("readToolCall", "fixture-read", {}, { error: { errorMessage: "Permission denied" } }), assistant("ready"), result]
       : [init, assistant("ready"), result] },
     [ask.slice(-128)]: { sessionId, events: [init,
-      liveTool("mcpToolCall", "fixture-request", mcp("Read", variant === "read-input" ? { file_path: "./package.json", limit: 5 } :
-        { file_path: variant === "read-path" ? "/etc/hosts" : "./package.json" })),
+      liveTool("mcpToolCall", "fixture-request", mcp("Read", (variant === undefined ? undefined : READ_INPUTS[variant]) ??
+        { file_path: "./package.json" })),
       ...(variant === "extra-read" ? [liveTool("mcpToolCall", "fixture-extra", mcp("Read", { file_path: "./package.json" }))] : [])], hold: true },
     [JSON.stringify({ content: await readFile(packageFile, "utf8") }).slice(-128)]: {
       sessionId, events: [init, assistant("subswitch"), result] },
@@ -80,7 +89,7 @@ it("uses only the fake CLI, verifies a tool resume, and writes only fixed report
       claudeRequests: { messages: 1, countTokens: 1 }, usageSource: "result", client: answered, refusals: clean, diagnosis: quiet(1) },
     { step: "tool_round_trip", outcome: "passed", cliStarts: { run: 3, "mcp-list": list, "mcp-enable": 2 },
       claudeRequests: { messages: 0, countTokens: 0 }, usageSource: "estimate_then_result", client: answered, refusals: clean,
-      diagnosis: quiet(2) },
+      diagnosis: { ...quiet(2), readInput: readFact({ file_path: "string" }, true) } },
     { step: "paid_refusal", outcome: "passed", cliStarts: { run: 3, "mcp-list": list, "mcp-enable": 2 },
       claudeRequests: { messages: 0, countTokens: 0 }, usageSource: "none", client: errorExit, refusals: clean,
       diagnosis: { ...quiet(1), legEvent: "cursor_model_not_in_pool" } },
@@ -120,15 +129,30 @@ it("stops at the cap if Cursor asks for a second Read in the same turn", async (
   assert.equal((await site.trace()).filter(({ kind }) => kind === "-p").length, 2);
 });
 
-for (const [variant, replyCheck] of [["read-input", "read_input"], ["read-path", "read_path"]] as const) {
-  it(`stops the tool step with the ${replyCheck} reply check and does not retry`, async (t) => {
+for (const [variant, replyCheck, readInput] of [
+  ["read-input", "read_input", readFact({ file_path: "string", encoding: "string" }, true)],
+  ["read-type", "read_input", readFact({ file_path: "string", limit: "digits" }, true)],
+  ["read-path", "read_path", readFact({ file_path: "string" }, false)],
+] as const) {
+  it(`stops the tool step with the ${replyCheck} reply check for ${variant} and does not retry`, async (t) => {
     const site = await fixture(t, variant);
     assert.equal(await site.run(), 1);
     const report = await site.report();
     assert.ok(Array.isArray(report));
     assert.equal(report.length, 2);
-    assert.deepEqual(report[1].diagnosis, { cursorRequests: 1, legEvent: "cursor_tool_not_allowed", replyCheck, toolRefusal: null });
+    assert.deepEqual(report[1].diagnosis, { cursorRequests: 1, legEvent: "cursor_tool_not_allowed", replyCheck, toolRefusal: null,
+      readInput });
+    assert.doesNotMatch(JSON.stringify(report), /etc\/hosts|utf8|package\.json/);
     assert.equal(report[1].outcome, "check_failed");
     assert.equal((await site.trace()).filter(({ kind }) => kind === "-p").length, 2);
   });
 }
+
+it("accepts a Read call with extra keys that Claude Code's Read tool defines, on the exact path", async (t) => {
+  const site = await fixture(t, "read-extra");
+  const code = await site.run();
+  const report = await site.report();
+  assert.equal(code, 0, JSON.stringify(report));
+  assert.ok(Array.isArray(report));
+  assert.deepEqual(report[1].diagnosis.readInput, readFact({ file_path: "string", offset: "integer", limit: "integer" }, true));
+});

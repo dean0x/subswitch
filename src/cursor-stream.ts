@@ -95,7 +95,8 @@ const fieldType = (value: unknown): CursorFieldType => {
   if (typeof value === "string") return DIGITS.test(value) ? "digits" : "string";
   return Array.isArray(value) ? "array" : "object";
 };
-const fieldTypes = (value: unknown, expected: readonly string[]): FieldTypes => {
+/** The type class of each name-like field: the expected names first, then the others, at most 16. It never holds a value. */
+export const cursorFieldTypes = (value: unknown, expected: readonly string[]): FieldTypes => {
   const object = isPlainObject(value) ? value : {};
   const names = [...new Set([...expected, ...Object.keys(object)])].filter((name) => NAME_LIKE.test(name)).slice(0, MAX_SHAPE_FIELDS);
   return Object.fromEntries(names.map((name) => [name, fieldType(Object.hasOwn(object, name) ? object[name] : undefined)]));
@@ -144,8 +145,8 @@ const toolShape = (event: unknown): CursorToolShape => {
   const args = isPlainObject(payload) ? payload["args"] : undefined;
   const mcp = kind === "mcpToolCall";
   return {
-    event: fieldTypes(event, Object.keys(toolEvent.shape)), toolCall: fieldTypes(call, METADATA_NAMES),
-    kind: fieldTypes(payload, Object.keys(reply.shape)), args: fieldTypes(args, mcp ? Object.keys(mcpArgs.shape) : []),
+    event: cursorFieldTypes(event, Object.keys(toolEvent.shape)), toolCall: cursorFieldTypes(call, METADATA_NAMES),
+    kind: cursorFieldTypes(payload, Object.keys(reply.shape)), args: cursorFieldTypes(args, mcp ? Object.keys(mcpArgs.shape) : []),
     issues: [...issuesOf("event", toolEvent.safeParse(event)), ...issuesOf("metadata", toolMetadata.safeParse(metadata)),
       ...(payload === undefined ? [] : issuesOf("payload", reply.safeParse(payload))),
       ...(mcp && args !== undefined ? issuesOf("mcp_args", mcpArgs.safeParse(args)) : [])],

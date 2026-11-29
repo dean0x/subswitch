@@ -151,7 +151,11 @@ failure, the probe reply check that refused (`reply_shape`, `extra_tool`, `plain
 CLI tool event, with the schema issue code, path and key names. Its `shape` gives the type
 class of each field (`absent`, `null`, `boolean`, `integer`, `fraction`, `digits`, `string`,
 `array` or `object`) and the issues of each schema check run on its own, so one run names every
-refused field. Only name-like values (letters, digits, `_ . : -`, at most 64 characters) enter it.
+refused field. `readInput` gives the Read call that the relay built: the type class of each
+input field, the extra keys that Claude Code's Read tool defines with their declared types,
+and `exactPath`. An extra Read key passes only if that tool defines it with a matching type
+and the path is exact. Only name-like values (letters, digits, `_ . : -`, at most 64
+characters) enter these facts.
 `claudeRequests` counts only the requests for Claude models, which never go upstream.
 
 The check permits at most three inference runs, three `mcp list` starts, and two

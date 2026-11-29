@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { COOLDOWN_MS, LIVE_PHRASE, RUN_TIMEOUT_MS, bodyShape, cappedStarts, claudeReady, clientFacts, exercise, isOpening,
-  isReadContinuation, main, preflight, probeConfig, promptAllowed, type MainIO, type StartCounts, type Step } from "../../e2e/gates/cursor-live-check.js";
+  isReadContinuation, main, preflight, probeConfig, promptAllowed, readInputCheck, readSchemaOf, type MainIO, type StartCounts,
+  type Step } from "../../e2e/gates/cursor-live-check.js";
 import type { NativeProcessResult } from "../../e2e/gates/native-process.js";
 import { loadConfig } from "../../src/config.js";
 import type { CursorArgv, WorkspaceDir } from "../../src/cursor-runner.js";
@@ -133,7 +134,7 @@ it("never retries or continues after a failed step", async () => {
   const steps: Step[] = [];
   const client = { failure: "spawn_error", code: null, signal: null, answer: "none" } as const;
   const refusals = { auth: 1, relay: 0, first: "auth", shape: null } as const;
-  const diagnosis = { cursorRequests: 0, legEvent: null, replyCheck: null, toolRefusal: null };
+  const diagnosis = { cursorRequests: 0, legEvent: null, replyCheck: null, toolRefusal: null, readInput: null };
   const report = await exercise(async (step) => { steps.push(step); return { passed: false,
     claudeRequests: { messages: 0, countTokens: 0 }, client, refusals, diagnosis }; },
   cappedStarts({ start: () => assert.fail("No CLI start expected") }));
@@ -154,7 +155,7 @@ it("refuses a paid step that changes any CLI count", async () => {
     if (step === "tool_round_trip") counts = { run: 3, "mcp-list": 2, "mcp-enable": 2 };
     if (step === "paid_refusal") counts = { ...counts, "mcp-list": 3 };
     return { passed: true, claudeRequests: { messages: 0, countTokens: 0 }, client: null, refusals: { auth: 0, relay: 0, first: null, shape: null },
-      diagnosis: { cursorRequests: 1, legEvent: null, replyCheck: null, toolRefusal: null } };
+      diagnosis: { cursorRequests: 1, legEvent: null, replyCheck: null, toolRefusal: null, readInput: null } };
   }, { counts: () => counts, capped: () => false });
   assert.deepEqual(steps, ["plain_stream", "tool_round_trip", "paid_refusal"]);
   assert.equal(report[2]?.outcome, "paid_counts_changed");
@@ -194,6 +195,56 @@ it("accepts a Read continuation after a reminder message and with reminder text 
   assert.equal(isReadContinuation([prompt, { role: "assistant", content: [call, call] }, { role: "user", content: [result] }],
     folder, pkg), false);
   assert.equal(isReadContinuation([prompt, assistant, { role: "user", content: [{ ...result, content: "other" }] }], folder, pkg), false);
+});
+
+const readTool = (properties: Record<string, unknown>) => ({ tools: [{ name: "Glob", input_schema: { properties: { pattern: {} } } },
+  { name: "Read", input_schema: { type: "object", properties } }] });
+
+it("takes the extra Read keys and their declared types from the request's Read tool only", () => {
+  assert.deepEqual(readSchemaOf(readTool({ file_path: { type: "string" }, offset: { type: "integer" }, limit: { type: "number" },
+    pages: { type: "string" }, flag: { type: "boolean" }, ranges: { type: "array" }, mode: {}, "bad key": { type: "string" } })),
+    { offset: "integer", limit: "number", pages: "string", flag: "boolean" });
+  assert.deepEqual(readSchemaOf({ tools: [{ name: "Glob", input_schema: { properties: { pattern: { type: "string" } } } }] }), {});
+  assert.deepEqual(readSchemaOf({ messages: [] }), {});
+  assert.deepEqual(readSchemaOf(null), {});
+});
+
+it("accepts extra Read keys only when Claude Code defines them with a matching type and the path is exact", () => {
+  const schema = { offset: "integer", limit: "integer", pages: "string" } as const;
+  const folder = "/fixture";
+  const exact = "/fixture/package.json";
+  const cases: readonly (readonly [Record<string, unknown>, string | null])[] = [
+    [{ file_path: exact }, null],
+    [{ file_path: "./package.json", offset: 1, limit: 2000 }, null],
+    [{ file_path: exact, pages: "1-2" }, null],
+    [{ file_path: exact, encoding: "utf8" }, "read_input"],
+    [{ file_path: exact, limit: "5" }, "read_input"],
+    [{ file_path: exact, offset: 1.5 }, "read_input"],
+    [{ file_path: exact, limit: null }, "read_input"],
+    [{ file_path: exact, pages: "p".repeat(4097) }, "read_input"],
+    [{ path: exact }, "read_input"],
+    [{ file_path: "/etc/hosts", offset: 1 }, "read_path"],
+    [{ file_path: "package.json" }, "read_path"],
+  ];
+  for (const [input, check] of cases) assert.equal(readInputCheck(input, schema, folder).check, check, JSON.stringify(input));
+  assert.equal(readInputCheck({ file_path: exact, limit: 5 }, {}, folder).check, "read_input");
+});
+
+it("records the Read input type classes and the exact path fact, never a value", () => {
+  const { fact } = readInputCheck({ file_path: "/secret/folder/file", limit: "77", "secret key": 1 }, { limit: "integer" }, "/fixture");
+  assert.deepEqual(fact, { fields: { file_path: "string", limit: "digits" }, schema: { limit: "integer" }, exactPath: false });
+  assert.deepEqual(readInputCheck({}, {}, "/fixture").fact.fields, { file_path: "absent" });
+  assert.doesNotMatch(JSON.stringify(fact), /secret|77/);
+});
+
+it("accepts a Read continuation with defined extra keys only with the Read schema", () => {
+  const folder = "/fixture";
+  const pkg = '{"name":"subswitch"}\n';
+  const call = { type: "tool_use", id: "toolu_1", name: "Read", input: { file_path: "/fixture/package.json", offset: 1, limit: 2000 } };
+  const messages = [prompt, { role: "assistant", content: [call] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_1", content: pkg }] }];
+  assert.equal(isReadContinuation(messages, folder, pkg, { offset: "integer", limit: "integer" }), true);
+  assert.equal(isReadContinuation(messages, folder, pkg), false);
 });
 
 it("records only closed facts of a refused body", () => {
