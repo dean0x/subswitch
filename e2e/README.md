@@ -400,6 +400,7 @@ The probe also checks that an invalid rule blocks relay startup, names the rule,
 
 Before a request goes to Codex, the probe checks its shape.
 The user text must be the probe prompt only. Claude Code `<system-reminder>` blocks are not counted.
+A later `system` message with text only is allowed. The probe refuses all other message roles.
 The Agent result must start with the subagent answer. Only the Claude Code `agentId:` note can follow it.
 
 The report is `redirect-live-<date>.json`. Live mode uses `e2e/gates/` by default.

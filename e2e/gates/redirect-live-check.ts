@@ -32,7 +32,7 @@ const LOCAL_ANTHROPIC = `http://${HOST}:1`;
 const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 type Turn = "main" | "subagent";
 export type DryScenario = "cap" | "extra-main-message" | "extra-continuation-message" | "extra-result" | "extra-text" |
-  "unknown-option";
+  "unknown-option" | "developer-role";
 type LogProof = { readonly model: typeof SOURCE; readonly redirect: typeof MARKER };
 type Step = ({ readonly step: Turn } & Partial<LogProof> | {
   readonly step: "invalid_rule"; readonly rule?: typeof RULE; readonly sends: number;
@@ -114,8 +114,19 @@ const blocksOf = (content: unknown): readonly Block[] | undefined => {
 const textOf = (block: Block): string | undefined =>
   block["type"] === "text" && typeof block["text"] === "string" ? block["text"] : undefined;
 
-export const childReturnedAnswer = (messages: unknown, callId: string, answer: string): boolean => {
-  if (!Array.isArray(messages) || !messages.every(isPlainObject)) return false;
+/** Claude Code can add its own later instructions as text-only system messages. They are not probe turns. */
+const turnsOf = (messages: readonly Block[]): readonly Block[] | undefined => {
+  const systemText = (message: Block): boolean => message["role"] === "system" &&
+    blocksOf(message["content"])?.every(block => textOf(block) !== undefined) === true;
+  if (messages.some(message => message["role"] !== "user" && message["role"] !== "assistant" && !systemText(message))) {
+    return undefined;
+  }
+  return messages.filter(message => message["role"] !== "system");
+};
+
+export const childReturnedAnswer = (input: unknown, callId: string, answer: string): boolean => {
+  const messages = Array.isArray(input) && input.every(isPlainObject) ? turnsOf(input) : undefined;
+  if (messages === undefined) return false;
   let start = 0;
   messages.forEach((message, index) => { if (message["role"] === "assistant") start = index + 1; });
   const tail = messages.slice(start).map(message => message["role"] === "user" ? blocksOf(message["content"]) : undefined);
@@ -142,7 +153,7 @@ export const shapeFacts = (parsed: unknown, prompts: readonly string[]): ShapeFa
     toolUse: 0, toolResult: 0, otherBlocks: 0 };
   for (const message of parsed["messages"]) {
     const role = isPlainObject(message) ? message["role"] : undefined;
-    if (facts.roles.length < 16) facts.roles += role === "user" ? "u" : role === "assistant" ? "a" : "x";
+    if (facts.roles.length < 16) facts.roles += role === "user" ? "u" : role === "assistant" ? "a" : role === "system" ? "s" : "x";
     for (const block of (isPlainObject(message) ? blocksOf(message["content"]) : undefined) ?? []) {
       const text = textOf(block);
       if (text !== undefined) {
@@ -222,8 +233,8 @@ class Probe {
     const admit = (turn: Turn | "continuation") => ({ ok: true, turn }) as const;
     if (!isPlainObject(parsed) || parsed["model"] !== SOURCE || !Array.isArray(parsed["messages"]) ||
       !parsed["messages"].every(isPlainObject)) return refuse("body");
-    const messages: readonly Block[] = parsed["messages"];
-    if (messages.some(message => message["role"] !== "user" && message["role"] !== "assistant")) return refuse("body");
+    const messages = turnsOf(parsed["messages"]);
+    if (messages === undefined) return refuse("body");
     const split = messages.findIndex(message => message["role"] === "assistant");
     const prompt = this.promptOf(split === -1 ? messages : messages.slice(0, split));
     if (split === -1) {

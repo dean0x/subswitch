@@ -41,7 +41,9 @@ try {
   const reminder = text => `<system-reminder>\n${text}\n</system-reminder>`;
   const mainMessage = user([{ type: "text", text: reminder("Dry agent list.") }, { type: "text", text: mainPrompt }]);
   const extraMessage = user("Extra message.");
-  const mainMessages = scenario === "extra-main-message" ? [mainMessage, extraMessage] : [mainMessage];
+  // Claude Code also sends a later system message after the prompt.
+  const later = { role: scenario === "developer-role" ? "developer" : "system", content: "Dry later instruction." };
+  const mainMessages = scenario === "extra-main-message" ? [mainMessage, extraMessage, later] : [mainMessage, later];
   const first = await turn({ ...mainBody, messages: mainMessages });
   if (first?.type !== "tool_use" || first.name !== "Agent" || first.input?.subagent_type !== "redirect_probe" ||
     first.input.prompt !== agentPrompt) process.exit(1);
@@ -52,7 +54,7 @@ try {
     { type: "text", text: "agentId: a0dry (internal ID, not shown to the user)" }] }, { type: "text", text: reminder("Dry reminder.") }];
   if (scenario === "extra-result") resultBlocks.push({ type: "tool_result", tool_use_id: "call_extra", content: "Extra result." });
   if (scenario === "extra-text") resultBlocks.push({ type: "text", text: "Extra text." });
-  const history = scenario === "extra-continuation-message" ? [mainMessage, extraMessage] : [mainMessage];
+  const history = scenario === "extra-continuation-message" ? [mainMessage, extraMessage, later] : [mainMessage, later];
   const continuation = { ...mainBody, messages: [...history, { role: "assistant", content: [first] }, user(resultBlocks)] };
   const final = await turn(continuation);
   if (final?.type !== "text") process.exit(1);

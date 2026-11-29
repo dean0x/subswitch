@@ -144,8 +144,23 @@ it("records the reason and the counts of a refused body, not its text", async (t
   assert.ok(typeof report === "object" && report !== null && "diagnostics" in report);
   assert.deepEqual(report.diagnostics, { child: child(1), relay: { ...relay(2, 1, [200, 400]),
     refused: { auth: 0, model: 0, shape: 1, provider: 0 }, shape: { ...noShape, prompt: 1 },
-    firstShape: { messages: 2, roles: "uu", text: 3, prompt: 1, reminder: 1, otherText: 1, toolUse: 0, toolResult: 0, otherBlocks: 0 } } });
-  assert.doesNotMatch(JSON.stringify(report), /Extra message|Dry agent list|redirect_probe and this exact prompt/);
+    firstShape: { messages: 3, roles: "uus", text: 4, prompt: 1, reminder: 1, otherText: 2, toolUse: 0, toolResult: 0, otherBlocks: 0 } } });
+  assert.doesNotMatch(JSON.stringify(report), /Extra message|Dry agent list|Dry later|redirect_probe and this exact prompt/);
+});
+
+it("accepts a text-only later system message and refuses any other role", async (t) => {
+  const { code, report } = await runDry(t, "developer-role");
+  assert.equal(code, 1);
+  assert.ok(typeof report === "object" && report !== null && "diagnostics" in report && "codexAttempts" in report);
+  assert.equal(report.codexAttempts, 0);
+  assert.deepEqual(report.diagnostics, { child: child(1), relay: { ...relay(2, 1, [200, 400]),
+    refused: { auth: 0, model: 0, shape: 1, provider: 0 }, shape: { ...noShape, body: 1 },
+    firstShape: { messages: 2, roles: "ux", text: 3, prompt: 1, reminder: 1, otherText: 1, toolUse: 0, toolResult: 0, otherBlocks: 0 } } });
+  const { childReturnedAnswer } = await probe();
+  const result = { role: "user", content: [{ type: "tool_result", tool_use_id: "call_child", content: "child-answer" }] };
+  assert.ok(childReturnedAnswer([result, { role: "system", content: "Later." }], "call_child", "child-answer"));
+  assert.ok(!childReturnedAnswer([result, { role: "system", content: [{ type: "image" }] }], "call_child", "child-answer"));
+  assert.ok(!childReturnedAnswer([result, { role: "developer", content: "Later." }], "call_child", "child-answer"));
 });
 
 it("refuses extra text inside the Agent result", async () => {
