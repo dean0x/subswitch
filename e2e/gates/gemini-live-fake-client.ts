@@ -45,7 +45,7 @@ async function run(): Promise<number> {
     if (!call.success) return 1;
     const next = await send(model, [ask, { role: "assistant", content: [call.data] },
       { role: "user", content: [{ type: "tool_result", tool_use_id: call.data.id,
-        content: [{ type: "text", text: `     1\t${contents}` }] }] }]);
+        content: [{ type: "text", text: `1\t${contents}` }] }] }]);
     // Let the action complete so the check can record a model error as a model error.
     if (next.kind === "error_reply") continue;
     const text = z.object({ type: z.literal("text"), text: z.literal(expected) }).safeParse(next.message?.content[0]);

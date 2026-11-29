@@ -15,13 +15,13 @@ it("writes one small package file with a different name for each run", async (t)
     assert.deepEqual(await readdir(client.value.path), ["package.json"]);
     const file = await readFile(join(client.value.path, "package.json"), "utf8");
     assert.match(file, /^\{"name":"probe-[a-f0-9-]{36}"\}$/);
-    assert.equal(client.value.readOutput, `     1\t${file}`);
+    assert.equal(client.value.readOutput, `1\t${file}`);
     values.push(file);
   }
   assert.notEqual(values[0], values[1]);
 });
 
-const expected = '     1\t{"name":"probe-this-run"}';
+const expected = '1\t{"name":"probe-this-run"}';
 const result = (content: unknown) => ({ type: "tool_result", tool_use_id: "toolu_fixture", content });
 const body = (...blocks: unknown[]) => ({ messages: [{ role: "user", content: blocks }] });
 

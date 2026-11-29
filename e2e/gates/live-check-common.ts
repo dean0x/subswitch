@@ -66,8 +66,8 @@ export const prepareClientFolder = async (scratch: string): Promise<Result<Clien
     const path = await mkdtemp(join(scratch, "client-"));
     const file = JSON.stringify({ name: `probe-${randomUUID()}` });
     await writeFile(join(path, "package.json"), file, { mode: 0o600, flag: "wx" });
-    // Claude Code Read prefixes the single line with its cat -n line number.
-    return ok({ path, readOutput: `     1\t${file}` });
+    // Claude Code 2.1.332 Read gives "1<TAB><line>" for a one-line file (observed in its own transcript).
+    return ok({ path, readOutput: `1\t${file}` });
   } catch {
     return err("client_folder_failed");
   }

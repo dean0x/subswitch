@@ -241,7 +241,7 @@ describe("Kimi live check: the capped Kimi fetch", () => {
     });
   }
 
-  const sessionRead = '     1\t{"name":"probe-this-run"}';
+  const sessionRead = '1\t{"name":"probe-this-run"}';
   for (const [phase, content] of [["probe", "blue"], ["session", sessionRead]] as const) {
     it(`forwards the exact ${phase} result and nothing from the other phase`, async () => {
       const ledger = new CapLedger();
