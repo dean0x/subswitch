@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { Transform } from "node:stream";
 import { TextDecoder } from "node:util";
 import { z } from "zod";
@@ -101,7 +101,7 @@ interface CursorTurn {
   readonly stopReason: StopReason;
   readonly usage: Usage;
   readonly tools: readonly ToolUse[];
-  readonly lateToolCalls: number;
+  readonly lateSiblingNames: readonly string[];
 }
 
 type Line = Result<unknown, "run_failed">;
@@ -197,7 +197,7 @@ export const createCursorStream = (options: CursorStreamOptions) => {
   let unknownEvents = 0;
   let interactionQueries = 0;
   let denied = 0;
-  let lateToolCalls = 0;
+  const lateSiblingNames: string[] = [];
   let toolInputBytes = 0;
   let messageStarted = false;
   let textOpen = false;
@@ -212,7 +212,7 @@ export const createCursorStream = (options: CursorStreamOptions) => {
   const startMessage = (): void => {
     if (messageStarted) return;
     messageStarted = true;
-    emit({ type: "message_start", message: { id: `msg_${randomUUID()}`, type: "message", role: "assistant",
+    emit({ type: "message_start", message: { id: `msg_cursor_${randomBytes(16).toString("hex")}`, type: "message", role: "assistant",
       model: options.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } } });
   };
   const complete = (reason: StopReason, finalUsage: Usage): void => {
@@ -229,7 +229,7 @@ export const createCursorStream = (options: CursorStreamOptions) => {
     emit({ type: "message_delta", delta: { stop_reason: reason, stop_sequence: null }, usage: finalUsage });
     emit({ type: "message_stop" });
     outcome = ok({ full: reason !== "max_tokens", stopReason: reason, usage: finalUsage,
-      tools: calls.map(({ id, name }) => ({ id, name })), lateToolCalls });
+      tools: calls.map(({ id, name }) => ({ id, name })), lateSiblingNames: [...lateSiblingNames] });
   };
   const clearAlarm = (): void => { cancelAlarm?.(); cancelAlarm = undefined; };
   const fail = (code: StreamError): void => {
@@ -290,7 +290,11 @@ export const createCursorStream = (options: CursorStreamOptions) => {
     const args = mcpArgs.safeParse(payload.data.args);
     if (kind !== "mcpToolCall" || !args.success || !options.toolNames.has(args.data.toolName)) { fail("tool_not_allowed"); return; }
     if (subtype === "completed") return;
-    if (deadlineReached) { lateToolCalls++; return; }
+    if (deadlineReached) {
+      if (lateSiblingNames.length >= MAX_CONTENT_BLOCKS) fail("tool_not_allowed");
+      else lateSiblingNames.push(args.data.toolName);
+      return;
+    }
     const input = serializeInput(args.data.args);
     if (!input.ok || toolIds.has(id) || tools.length >= MAX_CONTENT_BLOCKS - 1) { fail("tool_not_allowed"); return; }
     if (!account(input.value.length)) return;

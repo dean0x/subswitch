@@ -65,6 +65,14 @@ test("reassembles split UTF-8 assistant deltas in one block and drops the full m
   assert.doesNotMatch(frames.join(""), /00000000-|fixture\/workspace|unused full text|DUPLICATE/);
 });
 
+test("uses a random Cursor message ID in the start frame and folded message", async () => {
+  const first = await run(setup(), wire(init, result));
+  const second = await run(setup(), wire(init, result));
+  assert.match(first[0] ?? "", /"id":"msg_cursor_[0-9a-f]{32}"/);
+  assert.match(String(messageOf(first).id), /^msg_cursor_[0-9a-f]{32}$/);
+  assert.notEqual(messageOf(first).id, messageOf(second).id);
+});
+
 test("drops an opaque full assistant message without timestamp_ms", async () => {
   const stream = setup();
   const frames = await run(stream, wire(init, assistant("delta"), { type: "assistant", message: { opaque: "fixture-full" } }, result));
@@ -227,7 +235,7 @@ test("emits ordered calls with random IDs and leaves a late sibling out of the r
   assert.deepEqual(message.content, [{ type: "text", text: "text" },
     { type: "tool_use", id: first?.id, name: "alpha", input: { answer: [42] } },
     { type: "tool_use", id: second?.id, name: "beta", input: { ok: true } }]);
-  assert.equal(outcome.value.lateToolCalls, 1);
+  assert.deepEqual(outcome.value.lateSiblingNames, ["alpha"]);
 });
 
 test("asks the owner to stop at the deadline even if no more lines arrive", async () => {
