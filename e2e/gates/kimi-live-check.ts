@@ -31,12 +31,11 @@
  */
 import { randomUUID } from "node:crypto";
 import type { Stats } from "node:fs";
-import { copyFile, lstat, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
-import { dirname, isAbsolute, join, normalize } from "node:path";
-import { createInterface } from "node:readline";
+import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { AnthropicForwarder, ForwardedBody } from "../../src/anthropic-passthrough.js";
@@ -53,6 +52,9 @@ import { actionControlPath, publishActionControl } from "../../src/routing/actio
 import { buildDeps, createProxyServer, listenServer, liveKimiStoreDeps, type ServerDeps } from "../../src/server.js";
 import type { TogetherKeyReaderDeps } from "../../src/together-auth.js";
 import { closeWithCompletion, nativeProcess } from "./native-process.js";
+import { askLine, gatedMain, prepareClientFolder, privateFolder, readCapped, requireLiveConsent,
+  type GateCode, type GateIO, type LiveArguments, type MainIO, type Mode } from "./live-gate.js";
+export { parseArguments, type GateCode, type GateIO, type LiveArguments, type MainIO, type Mode } from "./live-gate.js";
 
 // The owner-approved caps of one run.
 export const MAX_KIMI_ATTEMPTS = 18;
@@ -80,11 +82,7 @@ const CANCEL_WAIT_MS = 5_000;
 const HELD_STREAM_MS = 10_000;
 const ATTACH_TIMEOUT_MS = 90_000;
 const LIVE_SESSION_MS = 15 * 60_000;
-const PHRASE_WAIT_MS = 120_000;
 const REPO_ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
-
-export type Mode = "dry-run" | "live";
-export interface LiveArguments { readonly mode: Mode; readonly evidenceRoot: string }
 
 const cooldownFor = (mode: Mode): number => mode === "live" ? COOLDOWN_MS : 0;
 
@@ -114,61 +112,12 @@ type Phase = "probe" | "session";
 // Arguments and the live gate
 // ---------------------------------------------------------------------------
 
-const PRIVATE_SEGMENTS: ReadonlySet<string> = new Set([".claude", ".codex", ".kimi-code", ".kimi", ".ssh", ".gnupg"]);
-const plainAbsolute = (path: string): boolean => isAbsolute(path) && normalize(path) === path &&
-  !/[\x00-\x1f\x7f]/.test(path) && !path.split("/").some((part) => PRIVATE_SEGMENTS.has(part));
-const MODE_FLAGS: ReadonlyMap<string, Mode> = new Map([["--dry-run", "dry-run"], ["--live", "live"]]);
-
-/** Exactly one mode flag and `--evidence-root <absolute folder>`. Nothing is read here. */
-export function parseArguments(args: readonly string[]): LiveArguments | undefined {
-  if (args.length !== 3) return undefined;
-  const at = args.indexOf("--evidence-root");
-  const evidenceRoot = at < 0 ? undefined : args[at + 1];
-  const flags = args.filter((_, index) => index !== at && index !== at + 1);
-  const mode = flags.length === 1 ? MODE_FLAGS.get(flags[0] ?? "") : undefined;
-  if (mode === undefined || evidenceRoot === undefined || evidenceRoot.startsWith("--") || !plainAbsolute(evidenceRoot)) return undefined;
-  return { mode, evidenceRoot };
+export function liveGate(io: GateIO): Promise<Result<void, GateCode>> {
+  return requireLiveConsent(io, LIVE_PHRASE);
 }
 
-export type GateCode = "ci" | "no_tty" | "phrase_mismatch";
-export interface GateIO {
-  readonly env: Readonly<Record<string, string | undefined>>;
-  readonly stdinIsTTY: boolean;
-  readonly stdoutIsTTY: boolean;
-  /** Show the prompt and return one typed line, or undefined when no line comes. */
-  ask(prompt: string): Promise<string | undefined>;
-}
-
-const CI_VARIABLES = ["CI", "GITHUB_ACTIONS"] as const;
-
-/** The live gate: no CI, a TTY on stdin and stdout, and the typed phrase that names the caps. */
-export async function liveGate(io: GateIO): Promise<Result<void, GateCode>> {
-  if (CI_VARIABLES.some((name) => name in io.env)) return err("ci");
-  if (!io.stdinIsTTY || !io.stdoutIsTTY) return err("no_tty");
-  const answer = await io.ask(`Type this line to start the live check with its caps:\n  ${LIVE_PHRASE}\n> `);
-  return answer?.trim() === LIVE_PHRASE ? ok(undefined) : err("phrase_mismatch");
-}
-
-export interface MainIO extends GateIO {
-  out(line: string): void;
-  run(args: LiveArguments): Promise<boolean>;
-}
-
-/** Exit 2 for refused input or a refused gate, 1 for a failed check, 0 for a passed check. */
-export async function main(args: readonly string[], io: MainIO): Promise<number> {
-  const parsed = parseArguments(args);
-  if (parsed === undefined) {
-    io.out(JSON.stringify({ success: false, code: "invalid_input" }));
-    return 2;
-  }
-  if (parsed.mode === "live") {
-    const gate = await liveGate(io);
-    if (!gate.ok) {
-      io.out(JSON.stringify({ success: false, code: gate.error }));
-      return 2;
-    }
-  }
-  return (await io.run(parsed)) ? 0 : 1;
+export function main(args: readonly string[], io: MainIO): Promise<number> {
+  return gatedMain(args, io, LIVE_PHRASE);
 }
 
 // ---------------------------------------------------------------------------
@@ -446,16 +395,6 @@ const shellWord = (word: string): string => /^[\w@%+=:,./-]+$/.test(word) ? word
 const renderCommand = (folder: string, argv: readonly string[]): string =>
   `(cd ${shellWord(folder)} && ${[...Object.entries(CLIENT_ENV).map(([name, value]) => `${name}=${value}`), ...argv.map(shellWord)].join(" ")})`;
 
-const prepareClientFolder = async (scratch: string): Promise<Result<string, FailureCode>> => {
-  try {
-    const folder = await mkdtemp(join(scratch, "client-"));
-    await copyFile(join(REPO_ROOT, "package.json"), join(folder, "package.json"));
-    return ok(folder);
-  } catch {
-    return err("client_folder_failed");
-  }
-};
-
 // ---------------------------------------------------------------------------
 // Sites: the live home, or a fabricated one with fake upstreams
 // ---------------------------------------------------------------------------
@@ -595,17 +534,6 @@ const sameRealPath = async (left: string, right: string): Promise<boolean> => {
   try { return await realpath(left) === await realpath(right); } catch { return false; }
 };
 
-/** A real folder of this user that only this user can write. */
-const privateFolder = async (path: string): Promise<boolean> => {
-  try {
-    if (await realpath(path) !== path) return false;
-    const stat = await lstat(path);
-    return stat.isDirectory() && (stat.mode & 0o022) === 0 && (typeof process.getuid !== "function" || stat.uid === process.getuid());
-  } catch {
-    return false;
-  }
-};
-
 async function preflight(args: LiveArguments, site: Site, startedAt: string): Promise<Result<Start, FailureCode>> {
   if (!await sameRealPath(process.cwd(), REPO_ROOT)) return err("repo_root_required");
   if (!await privateFolder(args.evidenceRoot)) return err("evidence_root_invalid");
@@ -634,21 +562,6 @@ const PROBE_TOOL = { name: "read_value", description: "Return the stored value f
 const ASK = { role: "user", content: "Reply with the single word ready." };
 const TOOL_ASK = { role: "user", content: "Call read_value with the key color, then report the value." };
 const CANCEL_ASK = { role: "user", content: "Count from 1 to 200, one number on each line." };
-
-const readCapped = async (response: Response, limit: number): Promise<string> => {
-  const reader = response.body?.getReader();
-  if (reader === undefined) return "";
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  for (let step = 0; step < 65_536 && size <= limit; step++) {
-    const { done, value } = await reader.read();
-    if (done) return Buffer.concat(chunks).toString("utf8");
-    size += value.byteLength;
-    chunks.push(value);
-  }
-  await reader.cancel();
-  return "";
-};
 
 const sseEvents = (text: string): Record<string, unknown>[] => text.split("\n")
   .filter((line) => line.startsWith("data: ")).flatMap((line): Record<string, unknown>[] => {
@@ -840,7 +753,7 @@ async function exercise(site: Site, start: Start, ledger: CapLedger, out: (line:
               .catch(() => { ledger.fail("control_failed"); return undefined; });
           }
           if (ledger.failure === undefined) {
-            const folder = await prepareClientFolder(site.scratch);
+            const folder = await prepareClientFolder(site.scratch, REPO_ROOT);
             if (!folder.ok) ledger.fail(folder.error);
             else if (ledger.failure === undefined) {
               out(`Client folder: ${folder.value}`);
@@ -1008,23 +921,6 @@ export async function runCheck(args: LiveArguments, out: (line: string) => void)
   out(JSON.stringify({ success: evidence.success && written, failure: evidence.failure, evidence: start.evidenceDir }));
   return evidence.success && written;
 }
-
-/** One line from the terminal, or undefined when none comes within the wait. */
-const askLine = (prompt: string): Promise<string | undefined> => new Promise((resolve) => {
-  const terminal = createInterface({ input: process.stdin, output: process.stdout, terminal: true });
-  let answered = false;
-  const timer = setTimeout(() => terminal.close(), PHRASE_WAIT_MS);
-  terminal.question(prompt, (answer) => {
-    answered = true;
-    clearTimeout(timer);
-    terminal.close();
-    resolve(answer.slice(0, 512));
-  });
-  terminal.once("close", () => {
-    clearTimeout(timer);
-    if (!answered) resolve(undefined);
-  });
-});
 
 if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
   process.exitCode = await main(process.argv.slice(2), {
