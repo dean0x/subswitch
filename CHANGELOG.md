@@ -11,6 +11,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Set `modelRedirects` in the user config to send an exact Claude Code model name to Codex, Kimi or Together.
   Run `subswitch doctor` before you restart the relay. Together rules require `metered: true`.
 
+### Fixed
+
+- Explicit Messages routes from Claude Code keep later system entries in place, with their role and content unchanged.
+
 ## [0.9.1] - 2026-11-29
 
 ### Fixed

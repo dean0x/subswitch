@@ -781,8 +781,16 @@ Other destinations get no ownership claim, so replay from another scope fails wi
 Claude subscription routes with custom endpoints retain exact same-scope continuation after a successful response.
 Cross-scope replay returns 409 without an upstream request.
 This does not restore translated continuation handles or import signed history into
-fallback routes. Later system-role messages remain a separate unsupported case on
-explicit Messages routes.
+fallback routes.
+
+For Claude Code ingress on an explicit Messages route, SubSwitch appends each leading
+system entry to the top-level `system` field. A leading entry comes before the first
+user or assistant message. A later `role: "system"` entry keeps its position, role and
+content in `messages[]`. This form is not live-verified.
+
+A custom endpoint can ignore the entry without an error. If it returns 400
+`invalid_request_error`, SubSwitch returns 400 `invalid_request_error` with
+`route_invalid_request` and does not try a fallback.
 
 The [2026-10-19 offline record](e2e/gates/native-thinking-continuity-offline-2026-10-19.json)
 describes source commit `a1e2471` only. Its hashes and results do not qualify the current
