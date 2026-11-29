@@ -30,6 +30,11 @@ const EXPECTED = {
   state_folder: [503, "api_error", "Subswitch could not use a private Cursor state folder.", "cursor_state_folder"],
   mcp_entry_missing: [503, "api_error", "The Cursor MCP entry is missing. Use a built Subswitch package.", "cursor_mcp_entry_missing"],
   input_over_cap: [400, "invalid_request_error", "The request exceeds a Cursor input size limit.", "cursor_input_over_cap"],
+  invalid_request: [400, "invalid_request_error", "The request is not a valid Cursor Messages request.", "cursor_invalid_request"],
+  forced_tool_choice: [400, "invalid_request_error", "Cursor does not support tool_choice tool or any.", "cursor_forced_tool_choice"],
+  stop_sequences_unsupported: [400, "invalid_request_error", "Cursor does not support stop_sequences.", "cursor_stop_sequences_unsupported"],
+  image_unsupported: [400, "invalid_request_error", "Cursor does not support image blocks.", "cursor_image_unsupported"],
+  document_unsupported: [400, "invalid_request_error", "Cursor does not support document blocks.", "cursor_document_unsupported"],
   relay_shutting_down: [503, "api_error", "The relay is shutting down.", "cursor_relay_shutting_down"],
 } as const satisfies Readonly<Record<CursorErrorCode, ErrorRow>>;
 

@@ -103,6 +103,26 @@ export const CURSOR_ERRORS = {
     status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.inputOverCap, headers: NO_RETRY,
     text: "The request exceeds a Cursor input size limit.",
   },
+  invalid_request: {
+    status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.invalidRequest, headers: NO_RETRY,
+    text: "The request is not a valid Cursor Messages request.",
+  },
+  forced_tool_choice: {
+    status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.forcedToolChoice, headers: NO_RETRY,
+    text: "Cursor does not support tool_choice tool or any.",
+  },
+  stop_sequences_unsupported: {
+    status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.stopSequencesUnsupported, headers: NO_RETRY,
+    text: "Cursor does not support stop_sequences.",
+  },
+  image_unsupported: {
+    status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.imageUnsupported, headers: NO_RETRY,
+    text: "Cursor does not support image blocks.",
+  },
+  document_unsupported: {
+    status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.documentUnsupported, headers: NO_RETRY,
+    text: "Cursor does not support document blocks.",
+  },
   relay_shutting_down: {
     status: 503, type: "api_error", event: CURSOR_EVENTS.relayShuttingDown, headers: NO_RETRY,
     text: "The relay is shutting down.",

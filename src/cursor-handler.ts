@@ -1,0 +1,107 @@
+import { z } from "zod";
+import { AnthropicRequestSchema, type AnthropicRequest, type AnthropicTool } from "./anthropic-wire-types.js";
+import { estimateTokens } from "./codex-request.js";
+import type { CursorProviderConfig } from "./config.js";
+import { CURSOR_MAX_PROMPT_BYTES } from "./cursor-contract.js";
+import { CURSOR_ERRORS, type CursorErrorCode } from "./cursor-errors.js";
+import type { CursorResumeTurn } from "./cursor-history.js";
+import { CURSOR_POOL_MODEL_IDS } from "./cursor-models.js";
+import { err, ok, type Result } from "./result.js";
+
+const MAX_TOOL_RESULT_BYTES = 1 * 1024 * 1024;
+
+// Project only fields used by Cursor. Sampling, thinking and effort do not reach the CLI.
+const cursorRequestSchema = AnthropicRequestSchema.pick({
+  model: true, messages: true, system: true, tools: true, stream: true,
+}).strip().extend({
+  max_tokens: z.int().positive(),
+  tool_choice: z.object({ type: z.enum(["tool", "any", "none", "auto"]) }).optional(),
+  stop_sequences: z.unknown().optional(),
+});
+
+type CursorReply = (typeof CURSOR_ERRORS)[CursorErrorCode];
+type RequestLimits = Pick<CursorProviderConfig, "allowPaidModels" | "maxRunOutputTokens">;
+
+interface PreparedCursorRequest {
+  readonly model: string;
+  readonly messages: readonly AnthropicRequest["messages"][number][];
+  readonly system: AnthropicRequest["system"];
+  readonly tools: readonly AnthropicTool[];
+  readonly wantStream: boolean;
+  readonly maxOutputTokens: number;
+}
+
+interface CursorPrompt {
+  readonly text: string;
+  readonly byteLength: number;
+}
+
+const mediaKind = (block: unknown): "image" | "document" | undefined => {
+  if (typeof block !== "object" || block === null || !("type" in block)) return undefined;
+  return block.type === "image" || block.type === "document" ? block.type : undefined;
+};
+
+const unsupportedMedia = (messages: PreparedCursorRequest["messages"]) => {
+  // The relay caps the buffered body before it passes parsed messages to this function.
+  for (const { role, content } of messages) {
+    if (typeof content === "string") continue;
+    for (const block of content) {
+      const media = role === "user" ? mediaKind(block) : undefined;
+      if (media !== undefined) return media;
+      if (block["type"] !== "tool_result" || !Array.isArray(block["content"])) continue;
+      for (const child of block["content"]) {
+        const nestedMedia = mediaKind(child);
+        if (nestedMedia !== undefined) return nestedMedia;
+      }
+    }
+  }
+  return undefined;
+};
+
+/** Pass the canonical CLI model ID from the router, without the qualifier. */
+export const prepareCursorRequest = (
+  parsedBody: unknown, canonicalModel: string, limits: RequestLimits,
+): Result<PreparedCursorRequest, CursorReply> => {
+  if (!limits.allowPaidModels && !CURSOR_POOL_MODEL_IDS.has(canonicalModel)) return err(CURSOR_ERRORS.not_in_pool);
+  const parsed = cursorRequestSchema.safeParse(parsedBody);
+  if (!parsed.success) return err(CURSOR_ERRORS.invalid_request);
+  const { data } = parsed;
+  if (data.stop_sequences !== undefined) return err(CURSOR_ERRORS.stop_sequences_unsupported);
+  const choice = data.tool_choice?.type;
+  if (choice === "tool" || choice === "any") return err(CURSOR_ERRORS.forced_tool_choice);
+  const media = unsupportedMedia(data.messages);
+  if (media === "image") return err(CURSOR_ERRORS.image_unsupported);
+  if (media === "document") return err(CURSOR_ERRORS.document_unsupported);
+
+  return ok({
+    model: canonicalModel, messages: data.messages, system: data.system,
+    tools: choice === "none" ? [] : (data.tools ?? []), wantStream: data.stream === true,
+    maxOutputTokens: Math.min(data.max_tokens, limits.maxRunOutputTokens),
+  });
+};
+
+/** Render a matched turn before any CLI call. Count the exact UTF-8 bytes sent to stdin. */
+export const renderCursorPrompt = (turn: CursorResumeTurn): Result<CursorPrompt, CursorReply> => {
+  const parts: string[] = [];
+  let byteLength = 0;
+  const append = (part: string, maxPartBytes: number): boolean => {
+    const partBytes = Buffer.byteLength(part);
+    const total = byteLength + partBytes + (parts.length === 0 ? 0 : 1);
+    if (partBytes > maxPartBytes || total > CURSOR_MAX_PROMPT_BYTES) return false;
+    parts.push(part);
+    byteLength = total;
+    return true;
+  };
+  for (const result of turn.results) {
+    if (!append(JSON.stringify(result), MAX_TOOL_RESULT_BYTES)) return err(CURSOR_ERRORS.input_over_cap);
+  }
+  for (const text of turn.trailingText) {
+    if (!append(text, CURSOR_MAX_PROMPT_BYTES)) return err(CURSOR_ERRORS.input_over_cap);
+  }
+  return ok({ text: parts.join("\n"), byteLength });
+};
+
+export const checkCursorConversationBudget = (tokenSum: number, maxConversationTokens: number): Result<void, CursorReply> =>
+  tokenSum > maxConversationTokens ? err(CURSOR_ERRORS.conversation_tokens_exceeded) : ok(undefined);
+
+export const countCursorTokens = (rawBody: Buffer): { readonly input_tokens: number } => ({ input_tokens: estimateTokens(rawBody) });

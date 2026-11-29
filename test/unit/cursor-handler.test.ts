@@ -1,0 +1,177 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { checkCursorConversationBudget, countCursorTokens, prepareCursorRequest, renderCursorPrompt } from "../../src/cursor-handler.js";
+import type { CursorResumeTurn } from "../../src/cursor-history.js";
+import { estimateCursorUsage, sumCursorUsage } from "../../src/cursor-usage.js";
+
+const BASE_MODEL = "composer-2.5";
+const LIMITS = { allowPaidModels: false, maxRunOutputTokens: 64 };
+const BODY = { model: `cursor:${BASE_MODEL}`, max_tokens: 16, messages: [{ role: "user", content: "Hello" }] };
+const TOOL = { name: "lookup", input_schema: { type: "object" } };
+const MIB = 1_048_576;
+
+const prepare = (fields: Record<string, unknown> = {}, model = BASE_MODEL, limits = LIMITS) =>
+  prepareCursorRequest({ ...BODY, ...fields }, model, limits);
+
+const accepted = <T>(result: { ok: true; value: T } | { ok: false; error: unknown }): T => {
+  assert.equal(result.ok, true);
+  return result.value;
+};
+
+const refused = (result: { ok: true } | { ok: false; error: { status: number; type: string; text: string; headers: object } }, text: string): void => {
+  assert.equal(result.ok, false);
+  assert.deepEqual(
+    { status: result.error.status, type: result.error.type, text: result.error.text, headers: result.error.headers },
+    { status: 400, type: "invalid_request_error", text, headers: { "x-should-retry": "false" } },
+  );
+};
+
+const toolResult = (content: string, tool_use_id = "toolu_one") => ({ type: "tool_result" as const, tool_use_id, content });
+const renderText = (...trailingText: string[]) => renderCursorPrompt({ results: [], trailingText });
+const sizedResult = (bytes: number): CursorResumeTurn => {
+  const emptyFrameBytes = Buffer.byteLength(JSON.stringify(toolResult("")));
+  return { results: [toolResult("x".repeat(bytes - emptyFrameBytes))], trailingText: [] };
+};
+const OVER_CAP = "The request exceeds a Cursor input size limit.";
+const OVER_BUDGET = "The Cursor session exceeds providers.cursor.maxConversationTokens. Start a new session, or use /compact.";
+
+describe("Cursor request rules", () => {
+  it("refuses paid and near-match IDs by default (TP-14)", () => {
+    for (const id of ["auto", "composer-2.5-fast", "cursor-grok-4.5-low", "cursor-grok-4.6-thinking", "cursor-grok-4.7-high", "another-model"]) {
+      refused(prepare({ model: `cursor:${id}` }, id),
+        "This model is not in the Cursor base pool. Set providers.cursor.allowPaidModels to true to use paid models.");
+    }
+  });
+
+  it("accepts each exact base pool ID without paid opt-in", () => {
+    for (const id of ["composer-2.5", "cursor-grok-4.5-high", "cursor-grok-4.6-high"]) {
+      assert.equal(accepted(prepare({ model: `cursor:${id}` }, id)).model, id);
+    }
+  });
+
+  it("prepares a paid model for the leg after explicit opt-in (TP-15)", () => {
+    assert.equal(accepted(prepare({ model: "cursor:cursor-grok-4.7-high" }, "cursor-grok-4.7-high",
+      { ...LIMITS, allowPaidModels: true })).model, "cursor-grok-4.7-high");
+  });
+
+  it("sets the output estimate bound to the smaller token limit (TP-86)", () => {
+    assert.equal(accepted(prepare()).maxOutputTokens, 16);
+    assert.equal(accepted(prepare({ max_tokens: 128 })).maxOutputTokens, 64);
+  });
+
+  it("refuses an absent or invalid max_tokens value", () => {
+    for (const max_tokens of [undefined, 0, -1, 1.5, "64"]) {
+      refused(prepare({ max_tokens }), "The request is not a valid Cursor Messages request.");
+    }
+  });
+
+  for (const type of ["tool", "any"]) {
+    it(`refuses tool_choice ${type} (TP-69)`, () => {
+      refused(prepare({ tools: [TOOL], tool_choice: { type, name: TOOL.name } }),
+        "Cursor does not support tool_choice tool or any.");
+    });
+  }
+
+  it("prepares no tools for tool_choice none (TP-69)", () => {
+    const tools = [TOOL];
+    assert.deepEqual(accepted(prepare({ tools, tool_choice: { type: "none" } })).tools, []);
+    assert.deepEqual(tools, [TOOL]);
+  });
+
+  it("keeps the supplied tools for tool_choice auto (TP-69)", () => {
+    assert.deepEqual(accepted(prepare({ tools: [TOOL], tool_choice: { type: "auto" } })).tools, [TOOL]);
+  });
+
+  it("refuses an unknown tool choice instead of enabling tools", () => {
+    refused(prepare({ tools: [TOOL], tool_choice: { type: "unknown" } }),
+      "The request is not a valid Cursor Messages request.");
+  });
+
+  it("refuses stop_sequences when the field is present (TP-70)", () => {
+    for (const stop_sequences of [["stop"], []]) {
+      refused(prepare({ stop_sequences }), "Cursor does not support stop_sequences.");
+    }
+  });
+
+  const ignored = {
+    temperature: 0.2, top_p: 0.7, top_k: 10, thinking: { type: "enabled", budget_tokens: 16 }, output_config: { effort: "high" },
+  };
+  for (const [field, value] of Object.entries(ignored)) {
+    it(`does not put ${field} in the prepared request (TP-70)`, () => {
+      assert.deepEqual(accepted(prepare({ [field]: value })), {
+        model: BASE_MODEL, messages: BODY.messages, system: undefined, tools: [], wantStream: false, maxOutputTokens: 16,
+      });
+    });
+  }
+
+  for (const type of ["image", "document"]) {
+    const block = { type, source: { type: "base64", data: "not echoed" } };
+    const text = `Cursor does not support ${type} blocks.`;
+
+    it(`refuses a user ${type} block in an earlier turn (TP-71)`, () => {
+      refused(prepare({ messages: [{ role: "user", content: [block] }, ...BODY.messages] }), text);
+    });
+
+    it(`refuses a ${type} block inside a tool result (TP-71)`, () => {
+      refused(prepare({ messages: [{ role: "user", content: [{ ...toolResult(""), content: [block] }] }] }), text);
+    });
+  }
+
+  it("keeps the stream choice and system text for the leg", () => {
+    const request = accepted(prepare({ stream: true, system: "Follow the task." }));
+    assert.equal(request.wantStream, true);
+    assert.equal(request.system, "Follow the task.");
+  });
+
+  it("returns a local raw-byte token estimate without a runner (TP-53)", () => {
+    assert.deepEqual(countCursorTokens(Buffer.from('{"text":"ééé"}')), { input_tokens: 5 });
+  });
+});
+
+describe("Cursor stdin and conversation bounds", () => {
+  it("puts each result in one JSON frame before trailing text", () => {
+    const result = toolResult("first\n\"line\"");
+    assert.deepEqual(accepted(renderCursorPrompt({ results: [result, toolResult("second", "toolu_two")], trailingText: ["Next"] })), {
+      text: '{"type":"tool_result","tool_use_id":"toolu_one","content":"first\\n\\\"line\\\""}\n' +
+        '{"type":"tool_result","tool_use_id":"toolu_two","content":"second"}\nNext', byteLength: 149,
+    });
+  });
+
+  it("refuses a result frame over 1 MiB, with its encoded bytes (TP-61)", () => {
+    const turn = { results: [toolResult("\n".repeat(MIB / 2))], trailingText: [] };
+    refused(renderCursorPrompt(turn), OVER_CAP);
+  });
+
+  it("accepts an 8 MiB prompt at the byte cap (TP-61)", () => {
+    const text = "é".repeat(4 * MIB);
+    const prompt = accepted(renderText(text));
+    assert.equal(prompt.byteLength, 8 * MIB);
+    assert.equal(prompt.text, text);
+  });
+
+  it("refuses a prompt whose text separator takes it over 8 MiB (TP-61)", () => {
+    refused(renderText("é".repeat(4 * MIB), ""), OVER_CAP);
+  });
+
+  it("adds input, output and cache write to the stored sum, but not cache read (TP-87)", () => {
+    const tokenSum = 999 + sumCursorUsage({ inputTokens: 10, outputTokens: 5, cacheWriteTokens: 3, cacheReadTokens: 9_000 });
+    assert.equal(tokenSum, 1_017);
+    assert.equal(checkCursorConversationBudget(tokenSum, 1_017).ok, true);
+    refused(checkCursorConversationBudget(tokenSum, 1_016), OVER_BUDGET);
+  });
+
+  it("counts a stopped run with an exact 1 MiB tool result frame (TP-88)", () => {
+    const { byteLength: promptBytes } = accepted(renderCursorPrompt(sizedResult(MIB)));
+    const counts = estimateCursorUsage({ promptBytes, outputTokens: 3 });
+    assert.equal(counts.inputTokens, 262_144);
+    const tokenSum = 1 + sumCursorUsage(counts);
+    refused(checkCursorConversationBudget(tokenSum, 262_147), OVER_BUDGET);
+  });
+
+  it("counts the system file, tool file and harness for a stopped new chat (TP-88)", () => {
+    const { byteLength: promptBytes } = accepted(renderText("abcdé"));
+    const counts = estimateCursorUsage({ promptBytes, outputTokens: 3, newChat: { agentsBytes: 8, toolFileBytes: 16 } });
+    assert.equal(counts.inputTokens, 8_008);
+    refused(checkCursorConversationBudget(sumCursorUsage(counts), 8_010), OVER_BUDGET);
+  });
+});

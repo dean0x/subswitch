@@ -202,5 +202,10 @@ export const CURSOR_EVENTS = {
   stateFolder: "cursor_state_folder",
   mcpEntryMissing: "cursor_mcp_entry_missing",
   inputOverCap: "cursor_input_over_cap",
+  invalidRequest: "cursor_invalid_request",
+  forcedToolChoice: "cursor_forced_tool_choice",
+  stopSequencesUnsupported: "cursor_stop_sequences_unsupported",
+  imageUnsupported: "cursor_image_unsupported",
+  documentUnsupported: "cursor_document_unsupported",
   relayShuttingDown: "cursor_relay_shutting_down",
 } as const satisfies Readonly<Record<string, `cursor_${string}`>>;
