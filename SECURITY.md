@@ -27,7 +27,7 @@ update to the newest commit before reporting.
 
 subswitch is a **loopback-only development proxy**. Its intended clients are the developer's own tools on the same machine.
 It connects Claude Code to `api.anthropic.com` and the Codex backend.
-It uses the paid Together AI API only for requests that name a `together:` model.
+It uses the paid Together AI API for direct `together:` requests and active redirects to Together.
 The Kimi coding API requires a `providers.kimi` block. All upstream connections use TLS.
 
 Defense-in-depth controls built into the proxy:
@@ -145,8 +145,9 @@ See [production acceptance](e2e/gates/production-parity.md).
 ## Together AI API key
 
 The Together AI route is the only paid destination. Together bills each request per
-token to the user's own API key. SubSwitch uses the key only for a Claude Code request
-that names a `together:<model-id>` model; no other route and no fallback uses it.
+token to the user's own API key. A `together:<model-id>` request can use the key.
+A [model redirect](README.md#model-redirect) to Together can also use it and requires `metered: true`.
+No other destination or fallback uses the key.
 Claude Code is the only supported client for this route. This section describes the
 configured behavior; a live check against the Together API is not done yet.
 
@@ -191,12 +192,11 @@ request and does not retry.
 - A missing or malformed key gives a local 401 with no upstream request and no
   fallback to Anthropic. A malformed `together:` model name gives a local 400.
 
-**Configuration trust.** The whole `providers.together` block loads only from the
-user configuration or an explicit `SUBSWITCH_CONFIG` file. A project
-`subswitch.config.json` that sets it, even to `{}` or `null`, fails at load, so a
-workspace file cannot redirect the key or change the output cap. A workspace file can
-name a `together:` model, for example in a project `.claude/agents/*.md` file or a
-project Claude Code settings file. When a key is available, those requests spend the
+**Configuration trust.** The `providers.together` block and `modelRedirects` load only
+from the user configuration or an explicit `SUBSWITCH_CONFIG` file.
+A project `subswitch.config.json` that sets either key fails at load, even with `{}` or `null`.
+A workspace file can name a `together:` model in a project `.claude/agents/*.md` file
+or a project Claude Code settings file. When a key is available, those requests spend the
 user's Together balance and send the conversation to Together. Check a cloned repository
 for such names. `subswitch doctor` lists a Together agent pin only when no usable key is
 found. The startup host check accepts `https://api.together.ai/v1` by default. With
@@ -214,7 +214,8 @@ reasoning stays in bounded process memory and is never sent to the client.
 The Kimi route is off by default. SubSwitch reads no Kimi file and sends nothing to Kimi
 unless the user configuration has a `providers.kimi` block. Claude Code is the only
 supported client for this route. This section describes the configured behavior; the
-tests use simulated Kimi servers, and a live check against Kimi is not done yet.
+tests use simulated Kimi servers. One capped live check against Kimi ran on 2026-11-29.
+The README [Known limitations](README.md#known-limitations) section gives its result.
 
 **Sign-in file.** The user signs in with `kimi login` in their own Terminal. SubSwitch
 never runs the Kimi CLI and never starts a sign-in. It reads the Kimi CLI sign-in file of

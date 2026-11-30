@@ -23,8 +23,8 @@ import { buildDeps, createProxyServer, listenServer, liveGeminiDeps, type Provid
 import { BOOTSTRAP_URL, CAPS, CountsSchema, GENERATE_URL, MAX_MODELS, ModelSchema, PROBE_BYTES, PROBE_MS, REQUEST_MS, SESSION_MS,
   OUTPUT_CODES, OutputCount, STOP_CODES, cappedFetch, createLedger, emptyCounts, sessionOnlyTotal, type Ledger,
   type RequestBudget } from "./gemini-live-caps.js";
-import { actionsDirectory, askLine, checkToolResults, confirmLive, dryConfigEnv, freePort, parseArguments, prepareClientFolder,
-  privateFolder, type GateIO, type LiveArguments } from "./live-check-common.js";
+import { actionsDirectory, askLine, checkToolResults, confirmLive, createReadFixture, dryConfigEnv, freePort, parseArguments,
+  prepareClientFolder, privateFolder, type GateIO, type LiveArguments } from "./live-check-shared.js";
 import { closeWithCompletion, nativeProcess } from "./native-process.js";
 
 const REPO_ROOT = fileURLToPath(new URL("../../", import.meta.url));
@@ -42,7 +42,7 @@ export const LIVE_PHRASE = `start the Gemini live check: ${CAPS.load} loadCodeAs
 const sessionOnlyPhrase = (modelCount: number): string =>
   `start the Gemini live check: session only: ${CAPS.load} loadCodeAssist, 0 onboardUser, 0 probe calls; ` +
   sessionCapsPhrase(sessionOnlyTotal(modelCount));
-export const liveGate = (io: GateIO, phrase = LIVE_PHRASE) => confirmLive(phrase, io);
+export const liveGate = (io: GateIO, phrase = LIVE_PHRASE) => confirmLive(io, phrase);
 
 interface GeminiArguments extends LiveArguments {
   readonly models: readonly string[];
@@ -406,9 +406,10 @@ async function attachDry(site: Site, folder: string, models: readonly string[], 
 }
 
 async function exercise(site: Site, scratch: string, out: Out, report: Evidence, ledger: Ledger): Promise<FailureCode | null> {
-  const folder = await prepareClientFolder(scratch);
+  const fixture = createReadFixture();
+  const folder = await prepareClientFolder(scratch, REPO_ROOT, fixture.packageJson);
   if (!folder.ok) return folder.error;
-  const setup = openProxy(site, ledger, report.models, folder.value.readOutput);
+  const setup = openProxy(site, ledger, report.models, fixture.readOutput);
   if (setup === undefined) return "setup_failed";
   const { proxy } = setup;
   const directory = actionsDirectory(site.home);
@@ -432,12 +433,12 @@ async function exercise(site: Site, scratch: string, out: Out, report: Evidence,
     setup.startSession();
     const session = AbortSignal.any([ledger.signal, finish.signal, AbortSignal.timeout(SESSION_MS)]);
     const end = inbound.wait(session);
-    out(`Client folder: ${folder.value.path}`);
+    out(`Client folder: ${folder.value}`);
     const models = report.models.map((row) => row.model);
     if (site.mode === "live") {
-      out(`  live:    ${liveCommand(folder.value.path, site.configPath, models)}`);
+      out(`  live:    ${liveCommand(folder.value, site.configPath, models)}`);
       out(`Run the live command in a second Terminal now. The check waits up to ${SESSION_MS / 60_000} min.`);
-    } else if (!await attachDry(site, folder.value.path, models, session)) return "attach_failed";
+    } else if (!await attachDry(site, folder.value, models, session)) return "attach_failed";
     const outcome = await end;
     if (outcome === undefined) return "session_timeout";
     if (outcome !== "complete") return "action_not_completed";

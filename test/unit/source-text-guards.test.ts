@@ -23,6 +23,7 @@ import { fileURLToPath } from "node:url";
 import { join, dirname } from "node:path";
 import { homedir } from "node:os";
 import { GEMINI_TERMS, GEMINI_USER_AGENT } from "../../src/gemini-constants.js";
+import { PROVIDER_IDS } from "../../src/models.js";
 
 const SRC_DIR = join(dirname(fileURLToPath(import.meta.url)), "../../src");
 
@@ -386,6 +387,27 @@ describe("source-text guards: relay lifecycle", () => {
   });
 });
 
+describe("source-text guards: model redirects", () => {
+  it("G10: each provider leg declares a PROVIDER-ISOLATION test", () => {
+    for (const id of PROVIDER_IDS) {
+      const file = `integration/${id}-leg.test.ts`;
+      assert.match(readFileSync(join(TEST_DIR, file), "utf8"),
+        /^\s*(?:it|test)\(\s*["'`]PROVIDER-ISOLATION\b/m,
+        `test/${file} must declare a PROVIDER-ISOLATION test`);
+    }
+  });
+
+  it("G11: model-redirect.ts names no provider id literal", () => {
+    const source = readSrc("model-redirect.ts");
+    for (const id of PROVIDER_IDS) {
+      for (const quote of ['"', "'", "`"]) {
+        assert.ok(!source.includes(`${quote}${id}${quote}`) && !source.includes(`${quote}${id}:`),
+          `src/model-redirect.ts must not name ${id} as a literal`);
+      }
+    }
+  });
+});
+
 describe("source-text guards: provider fixtures", () => {
   it("G4: only Kimi-named test files hold a marked Kimi fixture", () => {
     const files = globSync("**/*.{ts,mts,cts,js,mjs,cjs,json,sse}", { cwd: TEST_DIR });
@@ -500,7 +522,7 @@ describe("source-text guards: the provider live checks", () => {
       assert.ok(files.includes(check) && files.length > 1, "The search must find the live check and its fake client");
       assert.deepEqual(files.filter((file) => CLIENT_VARIABLE_SET.test(readRepo(file))), []);
     }
-    assert.doesNotMatch(readRepo("e2e/gates/live-check-common.ts"), CLIENT_VARIABLE);
+    assert.doesNotMatch(readRepo("e2e/gates/live-check-shared.ts"), CLIENT_VARIABLE);
   });
 
   it("G5 positive control: the pattern finds each way to set a variable, and not a read", () => {
@@ -525,7 +547,7 @@ describe("source-text guards: the provider live checks", () => {
 // G6: The docs, source and provider check files must not contain home paths,
 // workspace IDs or private plan paths. The guard also checks the local paths.
 const CLI_KNOWLEDGE = ".devflow/features/cli-ux/KNOWLEDGE.md";
-const PUBLIC_TEXT = ["*.md", "e2e/**/*.md", "src/**/*.{ts,mts,cts,js,mjs,cjs}", "e2e/gates/{kimi,gemini}-*", "e2e/gates/live-check-common.ts", CLI_KNOWLEDGE];
+const PUBLIC_TEXT = ["*.md", "e2e/**/*.md", "src/**/*.{ts,mts,cts,js,mjs,cjs}", "e2e/gates/{kimi,gemini}-*", "e2e/gates/live-check-shared.ts", CLI_KNOWLEDGE];
 const PRIVATE_SHAPES: readonly RegExp[] = [
   /\/(?:Users|home)\/[A-Za-z0-9._-]+/,
   /\b[A-Za-z]:\\{1,2}Users\\{1,2}[A-Za-z0-9._-]+/,
@@ -545,7 +567,7 @@ describe("source-text guards: public text", () => {
     for (const name of ["README.md", "SECURITY.md", "CHANGELOG.md", CLI_KNOWLEDGE,
       "src/cli.ts", "src/logger.ts", "src/server.ts", "src/relay-detach.ts", "src/relay-exec.ts", "src/relay-log.ts",
       "src/relay-record.ts", "src/relay-service.ts", "src/relay-stop.ts", "src/kimi-native-auth.ts", LIVE_CHECK,
-      "e2e/gates/gemini-live-check.ts", "e2e/gates/live-check-common.ts"]) {
+      "e2e/gates/gemini-live-check.ts", "e2e/gates/live-check-shared.ts"]) {
       assert.ok(files.includes(name), `The search must find ${name}`);
     }
     assert.deepEqual(files.filter((file) => privateText(readRepo(file))), [], "Remove the local text from these files");

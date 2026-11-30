@@ -38,7 +38,7 @@ export interface KimiHandlerDeps {
 const ANTHROPIC_VERSION = "2023-06-01";
 /**
  * The anthropic-beta values that Kimi gets. The list starts empty. A value joins it only
- * after a live check on Kimi. A client beta value never reaches Kimi.
+ * after a live check shows that Kimi accepts it. A client beta value never reaches Kimi.
  */
 const KIMI_ANTHROPIC_BETA: readonly string[] = [];
 const RETRY_AFTER = /^\d{1,6}$/;

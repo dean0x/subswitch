@@ -47,7 +47,11 @@ interface Rig {
 
 const setupRig = async (
   codexHandler: UpstreamHandler,
-  options: { authFileContent?: string; codexConfig?: Record<string, unknown> } = {},
+  options: {
+    authFileContent?: string;
+    codexConfig?: Record<string, unknown>;
+    modelRedirects?: Readonly<Record<string, { target: string }>>;
+  } = {},
 ): Promise<Rig> => {
   const codex = await startFakeUpstream(codexHandler);
   const anthropic = await startFakeUpstream((_req, res) => {
@@ -71,6 +75,7 @@ const setupRig = async (
 
   const subswitch = await startSubswitch({
     anthropic: { baseUrl: anthropic.url },
+    modelRedirects: options.modelRedirects,
     providers: { codex: { baseUrl: codex.url, oauthTokenUrl: `${oauth.url}/token`, authFile: authFilePath, ...options.codexConfig } },
   });
   cleanups.push(subswitch.close, codex.close, anthropic.close, oauth.close);
@@ -132,6 +137,48 @@ describe("codex leg", () => {
     assert.equal(sent["instructions"], "You are a helpful worker agent.");
     assert.equal(rig.anthropic.requests.length, 0);
     assert.equal(rig.oauth.requests.length, 0);
+  });
+
+  it("PROVIDER-ISOLATION Codex: a redirect does not forward client thinking or headers", async (t) => {
+    const source = "claude-opus-5-5";
+    const rig = await setupRig(sseHandler(loadSse("text-only.sse")), {
+      modelRedirects: { [source]: { target: "codex:sol" } },
+    });
+    const response = await fetch(`${rig.subswitch.url}/v1/messages?beta=true`, {
+      method: "POST", signal: t.signal,
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer fabricated-client-auth",
+        "x-api-key": "fabricated-client-key",
+        "anthropic-beta": "fabricated-client-beta",
+      },
+      body: JSON.stringify({ model: source, max_tokens: 64, stream: true, messages: [
+        { role: "user", content: "Hello." },
+        { role: "assistant", content: [
+          { type: "thinking", thinking: "isolation-private-thought", signature: "isolation-private-signature" },
+          { type: "redacted_thinking", data: "isolation-private-redacted" },
+          { type: "text", text: "isolation-visible-answer" },
+        ] },
+        { role: "user", content: "Continue." },
+      ] }),
+    });
+    await response.text();
+
+    assert.equal(response.status, 200);
+    assert.equal(rig.anthropic.requests.length, 0);
+    assert.equal(rig.codex.requests.length, 1);
+    const [call] = rig.codex.requests;
+    assert.ok(call);
+    assert.equal(call.url, "/responses");
+    assert.equal(call.headers.authorization, `Bearer ${makeAccessToken(FAR_FUTURE_MS)}`);
+    assert.equal(call.headers["x-api-key"], undefined);
+    assert.equal(call.headers["anthropic-beta"], undefined);
+    const wire = call.body.toString();
+    const parsed: unknown = JSON.parse(wire);
+    assert.ok(typeof parsed === "object" && parsed !== null && "model" in parsed);
+    assert.equal(parsed.model, "gpt-6.2-sol");
+    assert.match(wire, /isolation-visible-answer/);
+    assert.doesNotMatch(wire, /"(?:thinking|redacted_thinking)"|isolation-private-/);
   });
 
   it("forwards output_config.effort to the codex upstream as reasoning.effort", async () => {

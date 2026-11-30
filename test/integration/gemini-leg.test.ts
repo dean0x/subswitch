@@ -18,9 +18,9 @@ const textReply = sseHandler(geminiCandidate([{ text: "Hello, " }]) + geminiCand
 const blocked = { type: "permission_error", message: "Gemini account access is blocked. Check your account, then restart Subswitch." };
 const upstreamError = { type: "api_error", message: "Gemini did not complete the request. Retry later." };
 
-const post = (url: string, body: Record<string, unknown> = {}) => fetch(`${url}/v1/messages`, {
+const post = (url: string, body: Record<string, unknown> = {}, headers: Record<string, string> = {}) => fetch(`${url}/v1/messages`, {
   method: "POST",
-  headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" },
+  headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", ...headers },
   body: JSON.stringify({ model: GEMINI_TEST_MODEL, max_tokens: 16, stream: false, messages: [hello], ...body }),
   signal: AbortSignal.timeout(5_000),
 });
@@ -70,6 +70,50 @@ it("TP-28: maps Gemini text to Anthropic SSE and to one Messages reply", async (
   assert.equal(message["stop_reason"], "end_turn");
   assert.deepEqual(message["content"], [{ type: "text", text: "Hello, Claude." }]);
   assert.deepEqual(fake.upstream.requests.map(({ url }) => url), [BOOTSTRAP, GENERATE, GENERATE]);
+});
+
+it("PROVIDER-ISOLATION Gemini: a redirect keeps later instructions without forwarding client thinking or headers", async (t) => {
+  const source = "claude-opus-5-5";
+  const target = "gemini-4-hydrogen-low";
+  const fake = await startGeminiFake(t, textReply);
+  const proxy = await startSubswitch({ anthropic: { baseUrl: fake.upstream.url }, providers: { gemini: geminiTestProvider },
+    modelRedirects: { [source]: { target: `gemini:${target}` } },
+  }, { providerDeps: { gemini: fake.deps } });
+  t.after(proxy.close);
+
+  const reply = await post(proxy.url, { model: source, system: "Base instruction", messages: [hello,
+    { role: "assistant", content: [
+      { type: "thinking", thinking: "fixture-private-thought", signature: "fixture-private-signature" },
+      { type: "redacted_thinking", data: "fixture-private-redacted" },
+      { type: "text", text: "Visible answer" },
+    ] },
+    { role: "system", content: [{ type: "text", text: "Later instruction", cache_control: { type: "ephemeral" } }] },
+    { role: "user", content: "Continue." },
+  ] }, { authorization: "Bearer fixture-client-auth", "x-api-key": "fixture-client-key", "anthropic-beta": "fixture-client-beta" });
+
+  assert.equal(reply.status, 200);
+  await reply.text();
+  assert.deepEqual(fake.upstream.requests.map(({ url }) => url), [BOOTSTRAP, GENERATE]);
+  for (const call of fake.upstream.requests) {
+    assert.equal(call.headers.authorization, `Bearer ${fake.access}`);
+    assert.equal(call.headers["x-api-key"], undefined);
+    assert.equal(call.headers["anthropic-beta"], undefined);
+    assert.equal(call.headers["anthropic-version"], undefined);
+  }
+  const wire = fake.upstream.requests[1]?.body.toString() ?? "null";
+  assert.doesNotMatch(wire, /fixture-private-|fixture-client-/);
+  const frame: unknown = JSON.parse(wire);
+  assert.ok(isPlainObject(frame));
+  assert.equal(frame["model"], target);
+  assert.deepEqual(frame["request"], {
+    contents: [
+      { role: "user", parts: [{ text: "hello" }] },
+      { role: "model", parts: [{ text: "Visible answer" }] },
+      { role: "user", parts: [{ text: "Continue." }] },
+    ],
+    systemInstruction: { role: "user", parts: [{ text: "Base instruction\n\nLater instruction" }] },
+    generationConfig: { maxOutputTokens: 16, thinkingConfig: { includeThoughts: true } },
+  });
 });
 
 it("TP-29: refuses the same Gemini request before Keychain or Google unless the block exists", async (t) => {

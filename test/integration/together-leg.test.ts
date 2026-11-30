@@ -126,6 +126,39 @@ it("sends only the Together credential and fixed transport headers", async (t) =
   ]);
 });
 
+it("PROVIDER-ISOLATION Together: a metered redirect does not forward client thinking or headers", async (t) => {
+  const source = "claude-opus-5-5";
+  const { post, together, fallback } = await fixture(t, sseHandler(lateToolNames), KEY, {}, {
+    modelRedirects: { [source]: { target: `together:${MODEL}`, metered: true } },
+  });
+  const response = await post({ ...REQUEST, model: source, messages: [
+    ...REQUEST.messages,
+    { role: "assistant", content: [
+      { type: "thinking", thinking: "isolation-private-thought", signature: "isolation-private-signature" },
+      { type: "redacted_thinking", data: "isolation-private-redacted" },
+      { type: "text", text: "isolation-visible-answer" },
+    ] },
+    { role: "user", content: "Continue." },
+  ] });
+  await response.text();
+
+  assert.equal(response.status, 200);
+  assert.equal(fallback.requests.length, 0);
+  assert.equal(together.requests.length, 1);
+  const [call] = together.requests;
+  assert.ok(call);
+  assert.equal(call.url, "/v1/chat/completions");
+  assert.equal(call.headers.authorization, `Bearer ${KEY}`);
+  assert.equal(call.headers["x-api-key"], undefined);
+  assert.equal(call.headers["anthropic-beta"], undefined);
+  const wire = call.body.toString();
+  const parsed: unknown = JSON.parse(wire);
+  assert.ok(typeof parsed === "object" && parsed !== null && "model" in parsed);
+  assert.equal(parsed.model, MODEL);
+  assert.match(wire, /isolation-visible-answer/);
+  assert.doesNotMatch(wire, /"(?:thinking|redacted_thinking)"|isolation-private-/);
+});
+
 it("folds tool turns, reports usage, and uses unique message and tool IDs", async (t) => {
   const { post, logs } = await fixture(t, (_req, res, _body, index) =>
     sseHandler(index === 0 ? lateToolNames : repeatedToolIds)(_req, res, _body, index));

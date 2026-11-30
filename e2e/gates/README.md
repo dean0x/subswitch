@@ -113,6 +113,9 @@ temporary home, a free port, a fabricated Kimi sign-in, and fake Kimi and Claude
 `run-action` starts a fake client in the same type of client folder. The dry run makes no
 request off the loopback host.
 
+`live-check-shared.ts` has the shared live-check helpers. Kimi and Gemini use a new Read fixture for each run.
+The redirect check uses the same folder helper with a copy of the repository `package.json`.
+
 ## Gemini live check
 
 On 2026-11-29, a live check through Subswitch verified the `loadCodeAssist` bootstrap and one streamed reply on `gemini-4-hydrogen-low`.

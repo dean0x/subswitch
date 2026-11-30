@@ -51,10 +51,9 @@ import { actionControlPath, publishActionControl } from "../../src/routing/actio
 import { buildDeps, createProxyServer, listenServer, liveKimiStoreDeps, type ServerDeps } from "../../src/server.js";
 import type { TogetherKeyReaderDeps } from "../../src/together-auth.js";
 import { closeWithCompletion, nativeProcess } from "./native-process.js";
-import { actionsDirectory, askLine, checkToolResults, confirmLive, dryConfigEnv, freePort, parseArguments, prepareClientFolder, privateFolder,
-  type GateIO, type LiveArguments, type Mode } from "./live-check-common.js";
-
-export { parseArguments, type GateCode, type GateIO, type LiveArguments, type Mode } from "./live-check-common.js";
+import { actionsDirectory, askLine, checkToolResults, confirmLive, createReadFixture, dryConfigEnv, freePort, parseArguments,
+  prepareClientFolder, privateFolder, type GateCode, type GateIO, type LiveArguments, type Mode } from "./live-check-shared.js";
+export { parseArguments, type GateCode, type GateIO, type LiveArguments, type Mode } from "./live-check-shared.js";
 
 // The owner-approved caps of one run.
 export const MAX_KIMI_ATTEMPTS = 18;
@@ -112,7 +111,8 @@ type Phase = "probe" | "session";
 // Arguments and the live gate
 // ---------------------------------------------------------------------------
 
-export const liveGate = (io: GateIO) => confirmLive(LIVE_PHRASE, io);
+/** The live gate: no CI, a TTY on stdin and stdout, and the typed phrase that names the caps. */
+export const liveGate = (io: GateIO): Promise<Result<void, GateCode>> => confirmLive(io, LIVE_PHRASE);
 
 export interface MainIO extends GateIO {
   out(line: string): void;
@@ -737,7 +737,8 @@ async function exercise(site: Site, start: Start, ledger: CapLedger, out: (line:
   let probes: ProbeResult[] = [], proxy: Server | undefined, remove: (() => Promise<void>) | undefined, cleanupOk = true;
   const controlFile = actionControlPath(start.port, actionsDirectory(site.home));
   try {
-    const folder = await prepareClientFolder(site.scratch);
+    const fixture = createReadFixture();
+    const folder = await prepareClientFolder(site.scratch, REPO_ROOT, fixture.packageJson);
     const config = checkConfig(site, start.port);
     if (!folder.ok) {
       ledger.fail(folder.error);
@@ -746,7 +747,7 @@ async function exercise(site: Site, start: Start, ledger: CapLedger, out: (line:
     } else {
       const deps = buildDeps(config.value.config, checkLogger(ledger), { fetchImpl: async () => { ledger.refuse("unknown_destination"); throw notSent("unknown_destination"); },
         providerDeps: { kimi: { openStore: liveKimiStoreDeps().openStore,
-          fetch: cappedKimiFetch(ledger, site.kimiTransport, folder.value.readOutput), now: Date.now },
+          fetch: cappedKimiFetch(ledger, site.kimiTransport, fixture.readOutput), now: Date.now },
           together: REFUSING_TOGETHER } });
       const routing = deps.ok ? deps.value.sharedRouting : undefined;
       if (!deps.ok || routing === undefined) {
@@ -774,13 +775,13 @@ async function exercise(site: Site, start: Start, ledger: CapLedger, out: (line:
               .catch(() => { ledger.fail("control_failed"); return undefined; });
           }
           if (ledger.failure === undefined) {
-            out(`Client folder: ${folder.value.path}`);
-            out(`  dry run: ${renderCommand(folder.value.path, DRY_RUN_COMMAND)}`);
-            out(`  live:    ${renderCommand(folder.value.path, LIVE_COMMAND)}`);
+            out(`Client folder: ${folder.value}`);
+            out(`  dry run: ${renderCommand(folder.value, DRY_RUN_COMMAND)}`);
+            out(`  live:    ${renderCommand(folder.value, LIVE_COMMAND)}`);
             out(site.mode === "live" ? `Run the live command in a second Terminal now. The check waits up to ${LIVE_SESSION_MS / 60_000} min.`
               : "The dry run now runs the dry-run command itself.");
             const ended = waitForEnd(session, site.sessionTimeoutMs, ledger.stop.signal);
-            const attached = await site.attach(folder.value.path, ledger.stop.signal, out);
+            const attached = await site.attach(folder.value, ledger.stop.signal, out);
             if (!attached) ledger.fail("attach_failed");
             if (!await ended) ledger.fail(ledger.stop.signal.aborted ? "interrupted" : "session_timeout");
           }

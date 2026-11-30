@@ -2,6 +2,8 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 
 /**
  * Contract every provider handler must satisfy.
+ * Never forward client headers or client `thinking` or `redacted_thinking` blocks.
+ * Check this contract with a `PROVIDER-ISOLATION` test in each provider leg test file.
  *
  * `handleMessages` receives the already-JSON-parsed body (`parsed: unknown`) so each
  * provider can apply its own schema without paying for a second JSON.parse call.

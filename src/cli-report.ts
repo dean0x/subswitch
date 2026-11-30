@@ -1,4 +1,5 @@
 import { withCredential, type CredentialKindTable, type ProviderRuntimeConfig, type RoutingDestination } from "./config.js";
+import type { redirectSummary } from "./model-redirect.js";
 import type { ProviderId } from "./models.js";
 import { GEMINI_TERMS } from "./gemini-constants.js";
 
@@ -23,6 +24,15 @@ export const formatProviderBanner = (id: ProviderId, modelCount: number, credent
   const terms = id === "gemini" && credential.active ? `\n  ${GEMINI_TERMS}` : "";
   return `  ${id.padEnd(8)}  ${modelCount} model${modelCount === 1 ? "" : "s"}${suffix}${terms}`;
 };
+
+type RedirectEntry = ReturnType<typeof redirectSummary>[number];
+
+export const formatRedirectRule = (entry: RedirectEntry): string => {
+  if (entry.kind === "off") return `${entry.source} → ${entry.target} (off)`;
+  return `${entry.source} → ${entry.provider}:${entry.id}${entry.metered ? " (metered)" : ""}`;
+};
+
+export const formatRedirectBanner = (entry: RedirectEntry): string => `  redirect  ${formatRedirectRule(entry)}`;
 
 export const modelProviderRows = (destinations: readonly RoutingDestination[]) =>
   destinations.map(({ id, displayName, routing }) => ({ id, displayName, routing }));

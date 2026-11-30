@@ -9,7 +9,7 @@ import { GEMINI_MODELS } from "../../src/gemini-models.js";
 
 const { checkEvidence, liveGate, LIVE_PHRASE, main } = check;
 import { BOOTSTRAP_URL, cappedFetch, createLedger, emptyCounts, GENERATE_URL } from "../../e2e/gates/gemini-live-caps.js";
-import type { GateIO } from "../../e2e/gates/live-check-common.js";
+import type { GateIO } from "../../e2e/gates/live-check-shared.js";
 
 it("TP-44: refuses CI, either missing TTY, and the wrong cap phrase before the check", async () => {
   const terminal: GateIO = { env: {}, stdinIsTTY: true, stdoutIsTTY: true, ask: async () => "wrong" };

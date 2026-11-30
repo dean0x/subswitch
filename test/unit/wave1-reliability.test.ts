@@ -14,7 +14,6 @@ import { classifyFailure } from "../../src/routing/provider-failure.js";
 import { validatedProviderEvents } from "../../src/routing/provider-stream.js";
 import {
   allowanceScope,
-  MidConversationSystemError,
   type AccessProfile,
   type ClassifiedFailure,
 } from "../../src/routing/routing-types.js";
@@ -269,7 +268,7 @@ describe("routing reliability and isolation", () => {
     assert.equal(transcript.entries.length, 2);
   });
 
-  it("renders leading child instructions for Messages without mutating ingress history", () => {
+  it("hoists leading child instructions and keeps later child instructions in place", () => {
     const body = {
       system: [{ type: "text", text: "Initial instructions" }],
       messages: [
@@ -301,11 +300,12 @@ describe("routing reliability and isolation", () => {
     ]);
     assert.equal(body.system.length, 1);
     assert.equal(body.messages.length, 2);
-    assert.throws(
-      () => adapt({ ...body, messages: [...body.messages].reverse() }),
-      (error: unknown) =>
-        error instanceof MidConversationSystemError && error.status === 400,
-    );
+    const reversed = { ...body, messages: [...body.messages].reverse() };
+    const before = structuredClone(reversed);
+    const { outbound: later } = adapt(reversed);
+    assert.deepEqual(later["messages"], before.messages);
+    assert.deepEqual(later["system"], before.system);
+    assert.deepEqual(reversed, before);
   });
 
   it("bounds pending executable tool events before a missing provider terminal", async () => {

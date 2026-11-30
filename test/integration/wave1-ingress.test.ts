@@ -1,6 +1,6 @@
 import { nativeCredential } from "../fixtures/native-profile.js";
 /** SYNTHETIC production wiring gates. Every upstream response and credential is fabricated. */
-import { describe, it } from "node:test";
+import { describe, it, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { WebSocket } from "ws";
 import { loadConfig } from "../../src/config.js";
@@ -10,7 +10,9 @@ import {
 } from "../../src/server.js";
 import { buildTestDeps } from "../helpers/server-deps.js";
 import { SharedRouting } from "../../src/routing/shared-routing.js";
-import { noopLogger } from "../../src/logger.js";
+import { noopLogger, type Logger } from "../../src/logger.js";
+import type { LimitObservation } from "../../src/limit-observation.js";
+import { object } from "../../src/plain-object.js";
 import type { Item } from "../../src/routing/routing-types.js";
 
 async function collect(source: AsyncIterable<Item>) {
@@ -158,62 +160,156 @@ function messagesConfig() {
   const result = config();
   return { ...result, accessProfiles: Object.fromEntries(Object.entries(result.accessProfiles!).map(([id, profile]) => [id, {
     ...profile, provider: "claude" as const, product: "claude-code" as const,
-    credential: nativeCredential("claude", `capability-${id}`),
+    credential: nativeCredential("claude", `messages-${id}`),
   }])), routes: { work: { ...result.routes!.work!, primary: { profile: "code", model: "claude-sonnet-5", effort: "high" },
-    fallbacks: [{ profile: "api", model: "claude-sonnet-5", effort: "high" }] } } };
+    fallbacks: [{ profile: "api", model: "claude-opus-5", effort: "high" }] } } };
 }
-describe("Messages mid-conversation system capability refusal (synthetic)", () => {
-  it("rejects before dispatch with a fixed envelope and accepts caller-owned compatible history", async () => {
-    const calls: Item[] = [], logs: unknown[] = [];
-    const deps = buildTestDeps(messagesConfig(), { log: (_level, event, fields) => { logs.push({ event, fields }); } }, {
-      fetchImpl: async (_url, init) => {
-        calls.push(JSON.parse(String(init?.body)));
-        return sse(message());
-      },
+
+async function startMessagesIngress(t: TestContext, fetchImpl: typeof fetch, logger: Logger = noopLogger) {
+  const deps = buildTestDeps(messagesConfig(), logger, { fetchImpl });
+  assert.ok(deps.ok, deps.ok ? undefined : deps.error);
+  const server = createProxyServer(deps.value);
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  });
+  await listenServer(server, 0, "127.0.0.1");
+  const address = server.address();
+  const routing = deps.value.sharedRouting;
+  assert.ok(address && typeof address !== "string" && routing);
+  return (body: Item, caller = "unknown-client") => {
+    const action = routing.actions.create("claude-code", "messages-fixture");
+    return fetch(`http://127.0.0.1:${address.port}${action.ingressPrefix}/v1/messages`, {
+      method: "POST", headers: { "content-type": "application/json", "user-agent": caller },
+      body: JSON.stringify({ model: "work", stream: false, ...body }),
     });
-    if (!deps.ok) throw new Error(deps.error);
-    const server = createProxyServer(deps.value);
-    await listenServer(server, 0, "127.0.0.1");
-    const address = server.address();
-    assert.ok(address && typeof address !== "string");
-    const endpoint = () => {
-      const action = deps.value.sharedRouting!.actions.create("claude-code", "capability-fixture");
-      return `http://127.0.0.1:${address.port}${action.ingressPrefix}/v1/messages`;
-    };
-    const secret = "fabricated-caller-prose-and-tool-secret";
-    const tools = [{ name: "Read", description: secret, input_schema: { type: "object" } }];
-    try {
-      for (const stream of [false, true]) for (const caller of ["claude-cli/2.1.312", "unknown-client"]) {
-        const response = await fetch(endpoint(), {
-          method: "POST", headers: { "content-type": "application/json", "user-agent": caller },
-          body: JSON.stringify({ model: "work", stream, system: secret, tools,
-            messages: [{ role: "user", content: secret }, { role: "system", content: secret }] }),
-        });
-        assert.equal(response.status, 400);
-        assert.match(response.headers.get("content-type") ?? "", /application\/json/);
-        assert.deepEqual(await response.json(), {
-          type: "error", error: { type: "invalid_request_error", message: "capability_rejected: mid_conv_system" },
-        });
-        assert.equal(calls.length, 0, "neither primary nor fallback may receive the rejected body");
-      }
-      assert.doesNotMatch(JSON.stringify(logs), new RegExp(secret));
-      assert.ok(JSON.stringify(logs).includes("unsupported_mid_conversation_system"));
-      const compatible = { model: "work", stream: false, system: secret, tools,
-        messages: [{ role: "user", content: secret }] };
-      const response = await fetch(endpoint(), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(compatible) });
+  };
+}
+
+function outboundBody(init: RequestInit | undefined) {
+  assert.equal(typeof init?.body, "string");
+  const body = object(JSON.parse(String(init?.body)));
+  assert.ok(body);
+  return body;
+}
+
+describe("Later system entries on explicit Messages routes (synthetic)", () => {
+  const user = { role: "user", content: "Read once" };
+  const later = { role: "system", content: "Later instruction" };
+  const tool = { name: "Read", input_schema: { type: "object" } };
+  const read = { type: "tool_use", id: "read-1", name: "Read", input: {} };
+  const result = { type: "tool_result", tool_use_id: "read-1", content: "Result" };
+
+  it("sends the same Messages history once per request for both clients and response modes", async (t) => {
+    const calls: Item[] = [], logs: unknown[] = [];
+    const send = await startMessagesIngress(t, async (_url, init) => {
+      calls.push(outboundBody(init));
+      return sse(message());
+    }, { log: (_level, event, fields) => { logs.push({ event, fields }); } });
+    const marker = "fabricated-caller-prose-and-tool-secret";
+    const system = marker;
+    const tools = [{ ...tool, description: marker }];
+    const messages = [{ ...user, content: marker }, { ...later, content: marker }];
+    const leading = { role: "system", content: `${marker}-leading` };
+    for (const stream of [false, true]) for (const caller of ["claude-cli/2.1.332", "unknown-client"]) {
+      const before = calls.length;
+      const response = await send({ stream, system, tools, messages: [leading, ...messages] }, caller);
       assert.equal(response.status, 200);
-      await response.json();
-      assert.equal(calls.length, 1);
-      assert.equal(calls[0]!.system, compatible.system);
-      assert.deepEqual(calls[0]!.messages, compatible.messages);
-      assert.deepEqual(calls[0]!.tools, compatible.tools);
-    } finally {
-      server.closeAllConnections();
-      await new Promise<void>(resolve => server.close(() => resolve()));
+      if (stream) {
+        assert.match(response.headers.get("content-type") ?? "", /text\/event-stream/);
+        assert.match(await response.text(), /event: message_stop\n/);
+      } else {
+        assert.match(response.headers.get("content-type") ?? "", /application\/json/);
+        assert.deepEqual(object(await response.json())?.content, [{ type: "text", text: "ready" }]);
+      }
+      assert.equal(calls.length, before + 1);
+      assert.equal(calls[before]?.model, "claude-sonnet-5");
+      assert.deepEqual(calls[before]?.system, [
+        { type: "text", text: system },
+        { type: "text", text: leading.content },
+      ]);
+      assert.deepEqual(calls[before]?.messages, messages);
+      assert.deepEqual(calls[before]?.tools, tools);
     }
+    assert.ok(logs.length > 0);
+    assert.doesNotMatch(JSON.stringify(logs), new RegExp(marker));
   });
 
-  it("keeps mixed unowned thinking and later system history at409 without primary or fallback dispatch", async () => {
+  for (const [name, messages] of Object.entries({
+    tool_result: [user, { role: "assistant", content: [read] }, {
+      role: "system", content: [{ type: "text", text: later.content }, result],
+    }],
+    tool_use: [user, { role: "system", content: [read] }, { role: "user", content: [result] }],
+    thinking: [user, { role: "system", content: [{ type: "thinking", thinking: "fabricated", signature: "fabricated" }] }],
+    developer: [user, { role: "developer", content: later.content }],
+  })) {
+    it(`refuses ${name} in place of a text-only system entry before any upstream call`, async (t) => {
+      let calls = 0;
+      const send = await startMessagesIngress(t, async () => { calls++; return sse(message()); });
+      const response = await send({ messages, tools: [tool] });
+      assert.equal(response.status, 400);
+      assert.deepEqual(await response.json(), {
+        type: "error", error: { type: "api_error", message: "unsupported_routed_content" },
+      });
+      assert.equal(calls, 0);
+    });
+  }
+
+  it("returns a fixed 400 for a primary refusal with no fallback or upstream text", async (t) => {
+    const marker = "fabricated-upstream-refusal-secret";
+    const logs: unknown[] = [], limits: LimitObservation[] = [], models: unknown[] = [];
+    const send = await startMessagesIngress(t, async (_url, init) => {
+      models.push(outboundBody(init).model);
+      return Response.json({ error: { type: "invalid_request_error", message: marker } }, { status: 400 });
+    }, {
+      log: (_level, event, fields) => { logs.push({ event, fields }); },
+      recordLimit: observation => { limits.push(observation); },
+    });
+    const response = await send({ messages: [user, later] });
+    assert.equal(response.status, 400);
+    const text = await response.text();
+    assert.doesNotMatch(text, new RegExp(marker));
+    assert.deepEqual(JSON.parse(text), {
+      type: "error", error: { type: "invalid_request_error", message: "route_invalid_request" },
+    });
+    assert.deepEqual(models, ["claude-sonnet-5"]);
+    assert.doesNotMatch(JSON.stringify(logs), new RegExp(marker));
+    assert.deepEqual(limits.map(record => record.status), [400]);
+    assert.doesNotMatch(JSON.stringify(limits), new RegExp(marker));
+  });
+
+  it("keeps the later system entry on fallback after a primary 429", async (t) => {
+    const calls: Item[] = [];
+    const send = await startMessagesIngress(t, async (_url, init) => {
+      const body = outboundBody(init);
+      calls.push(body);
+      if (body.model === "claude-sonnet-5") {
+        return Response.json({ error: { type: "rate_limit_error" } }, { status: 429 });
+      }
+      return sse(message());
+    });
+    const messages = [user, later];
+    const response = await send({ messages });
+    assert.equal(response.status, 200);
+    await response.json();
+    assert.deepEqual(calls.map(call => call.model), ["claude-sonnet-5", "claude-opus-5"]);
+    assert.deepEqual(calls.map(call => call.messages), [messages, messages]);
+  });
+
+  it("keeps the order and result of a tool continuation with a later system entry", async (t) => {
+    const calls: Item[] = [];
+    const send = await startMessagesIngress(t, async (_url, init) => {
+      calls.push(outboundBody(init));
+      return sse(message());
+    });
+    const messages = [user, later, { role: "assistant", content: [read] }, { role: "user", content: [result] }];
+    const response = await send({ messages, tools: [tool] });
+    assert.equal(response.status, 200);
+    await response.json();
+    assert.deepEqual(calls.map(call => call.messages), [messages]);
+  });
+
+  it("keeps mixed unowned thinking and later system history at 409 without primary or fallback dispatch", async () => {
     let calls = 0;
     const deps = buildTestDeps(messagesConfig(), noopLogger, {
       fetchImpl: async () => { calls++; return sse(message()); },
@@ -248,32 +344,18 @@ describe("Messages mid-conversation system capability refusal (synthetic)", () =
     }
   });
 
-  it("does not turn provider400 wording into local capability negotiation", async () => {
+  it("provider text never negotiates a capability", async (t) => {
     let calls = 0;
-    const deps = buildTestDeps(messagesConfig(), noopLogger, {
-      fetchImpl: async () => {
-        calls++;
-        return new Response(JSON.stringify({ error: { type: "invalid_request_error", message: "capability_rejected: mid_conv_system" } }), { status: 400 });
-      },
+    const send = await startMessagesIngress(t, async () => {
+      calls++;
+      return Response.json({ error: {
+        type: "invalid_request_error", message: "capability_rejected: mid_conv_system",
+      } }, { status: 400 });
     });
-    if (!deps.ok) throw new Error(deps.error);
-    const server = createProxyServer(deps.value);
-    await listenServer(server, 0, "127.0.0.1");
-    const address = server.address();
-    assert.ok(address && typeof address !== "string");
-    try {
-      const action = deps.value.sharedRouting!.actions.create("claude-code", "provider-error-fixture");
-      const response = await fetch(`http://127.0.0.1:${address.port}${action.ingressPrefix}/v1/messages`, {
-        method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ model: "work", messages: [{ role: "user", content: "fabricated" }] }),
-      });
-      assert.equal(response.status, 400);
-      assert.doesNotMatch(await response.text(), /capability_rejected/);
-      assert.equal(calls, 1);
-    } finally {
-      server.closeAllConnections();
-      await new Promise<void>(resolve => server.close(() => resolve()));
-    }
+    const response = await send({ messages: [user, later] });
+    assert.equal(response.status, 400);
+    assert.doesNotMatch(await response.text(), /capability_rejected/);
+    assert.equal(calls, 1);
   });
 });
 describe("Wave 1 production ingress (synthetic)", () => {
