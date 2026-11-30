@@ -8,13 +8,13 @@ import { assistant, builtins, CHAT_ID, init, LIVE_MCP_FIELDS, liveTool, mcp, res
 
 const wire = (...events: unknown[]): Buffer => Buffer.from(events.map((event) => JSON.stringify(event)).join("\n") + "\n");
 
-const setup = (maxOutputTokens = 20_000) => {
+const setup = (maxOutputTokens = 20_000, options: Pick<Parameters<typeof createCursorStream>[0], "onToolRefusal" | "stopOnBuiltinTool"> = {}) => {
   const stops: CursorStreamStop[] = [];
   let time = 0;
   let alarmCount = 0;
   let alarm: { readonly due: number; readonly fire: () => void } | undefined;
   const stream = createCursorStream({ model: "cursor:fixture-model", maxOutputTokens,
-    toolCallWindowMs: 150, toolNames: new Set(["alpha", "beta"]), stop: (stop) => { stops.push(stop); },
+    toolCallWindowMs: 150, toolNames: new Set(["alpha", "beta"]), stop: (stop) => { stops.push(stop); }, ...options,
     clock: { now: () => time, after: (ms, fire) => {
       alarmCount++;
       alarm = { due: time + ms, fire };
@@ -420,6 +420,30 @@ test("names the refusing path and closed schema facts when a tool event is not a
   for (const [name, event, expected] of cases) assert.deepEqual((await refusalOf(event)).map(pathOf), [expected], name);
 });
 
+for (const [site, events, keys] of [
+  ["builtin_started", [tool("readToolCall", "duplicate"), tool("readToolCall", "duplicate")], ["readToolCall"]],
+  ["lookup_server", [tool("getMcpToolsToolCall", "fixture-lookup", { providerIdentifier: "other_server" })], []],
+  ["mcp_input", [mcpStart("alpha"), mcpStart("beta")], []],
+] as const) {
+  test(`reports ${site} for a refused tool event`, async () => {
+    const facts: CursorToolRefusal[] = [];
+    const stream = setup(20_000, { stopOnBuiltinTool: false, onToolRefusal: (item) => { facts.push(item); } });
+    await run(stream, wire(init, ...events));
+    assert.deepEqual(facts.map((item) => ({ site: item.site, keys: item.keys })), [{ site, keys }]);
+  });
+}
+
+test("reports late_cap for a late tool beyond the sibling cap", async () => {
+  const sites: string[] = [];
+  const stream = setup(20_000, { onToolRefusal: ({ site }) => { sites.push(site); } });
+  connect(stream);
+  feed(stream, init, mcpStart("alpha"));
+  stream.advance(150);
+  feed(stream, ...Array.from({ length: 1025 }, (_, index) => mcpStart("alpha", {}, `late-${index}`)));
+  await finish(stream);
+  assert.deepEqual(sites, ["late_cap"]);
+});
+
 test("keeps only name-like values in a tool refusal", async () => {
   const facts = await refusalOf(tool("mcpToolCall", "fixture-call", mcp("secret text with spaces", {})));
   assert.deepEqual(facts.map(pathOf), [fact("mcp_tool_name")]);
@@ -457,7 +481,8 @@ test("records a missing metadata field as absent and keeps a bounded field list"
   assert.equal(refusal?.site, "event_shape");
   assert.equal(refusal?.shape.toolCall["toolCallId"], "absent");
   assert.equal(Object.keys(refusal?.shape.event ?? {}).length, 16);
-  assert.ok((refusal?.shape.issues.length ?? 0) <= 16);
+  const unknown = refusal?.shape.issues.find(({ schema, code }) => schema === "event" && code === "unrecognized_keys");
+  assert.equal(unknown?.keys.length, 8);
 });
 
 test("names every mistyped MCP call field of one tool event in one refusal", async () => {
