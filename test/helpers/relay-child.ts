@@ -15,6 +15,7 @@ export interface RelayChildOptions {
   readonly extraImport?: string;
   /** A path below the test home, relative to that home or absolute. */
   readonly recordFsUnder?: string;
+  readonly offlineDarwin?: boolean;
   readonly detach?: boolean;
   /** Use the implicit user config and omit --port from the detach launcher. */
   readonly portFromConfig?: boolean;
@@ -151,6 +152,7 @@ export async function startRelayChild(options: RelayChildOptions = {}): Promise<
     const extraEnv = typeof options.env === "function" ? options.env(folders) : options.env;
     const childOptions = {
       env: portFromConfig ? { ...extraEnv, SUBSWITCH_CONFIG: "" } : extraEnv ?? {},
+      offlineDarwin: options.offlineDarwin === true,
       ...(options.recordFsUnder === undefined ? {} : { recordFsUnder: resolve(folders.home, options.recordFsUnder) }),
     };
     const command = cliChildCommand(folders, cliArgs, childOptions);

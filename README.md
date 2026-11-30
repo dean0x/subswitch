@@ -666,6 +666,49 @@ that `SUBSWITCH_CONFIG` names. A project `subswitch.config.json` that sets
   A loopback URL passes the config load but prevents relay startup.
 - The [config reference](#config-reference) lists every `providers.kimi` key.
 
+## Gemini (agy sign-in)
+
+The opt-in Gemini route is for Claude Code on macOS only. It does not work with the Codex client.
+The agy 1.5.20 capture showed the bootstrap request, the project field, the User-Agent, and the generate request and stream fields.
+The capture showed live generation in agy only for `gemini-4-hydrogen-high`. It did not use Subswitch.
+
+On 2026-11-29, a live check through Subswitch verified the `loadCodeAssist` bootstrap and one streamed reply on `gemini-4-hydrogen-low`.
+Only a check with the real Claude Code client and a fake Google server verified a subagent turn with a `Read` tool round trip.
+A live subagent check stopped on the Google free-tier quota.
+The code maps a Gemini quota reply with `RESOURCE_EXHAUSTED` from a generate request to HTTP 429 `rate_limit_error` for Claude Code.
+The fixed text is “Gemini has no quota for this request. Retry later.”
+
+See the [Gemini check guide](e2e/gates/README.md#gemini-live-check) for the dry run and the capped live check.
+The codec refuses images, unsupported system content and tool results marked as errors.
+
+The [Antigravity models docs](https://antigravity.google/docs/models/) list model access by plan.
+Use the `gemini:` prefix to select one of these IDs explicitly.
+
+| Plan | Model IDs |
+| --- | --- |
+| Antigravity Free | `gemini-4-hydrogen-low`, `gemini-4-hydrogen-medium`, `gemini-4-hydrogen-high`, `gemini-4-hydrogen-xhigh` |
+| Paid Google AI plan | `gemini-4-neon-high`, `gemini-4-neon-xhigh`, `gemini-4-carbon-low`, `gemini-4-carbon-medium`, `gemini-4-carbon-high` |
+
+The `gemini-4-hydrogen-medium`, `gemini-4-hydrogen-high`, and `gemini-4-hydrogen-xhigh` models use the same wire format as `gemini-4-hydrogen-low`.
+No live Subswitch check used those three models.
+No live Subswitch check used the Neon or Carbon models on paid plans.
+
+The model ID selects the thought level. The route does not map the Claude token budget.
+
+Google's terms do not allow third-party tools such as Subswitch to use the Gemini subscription sign-in, and if you turn this route on, that choice is yours.
+
+The `providers.gemini` block loads only from the user configuration or the file that `SUBSWITCH_CONFIG` names.
+Without the block, Subswitch does not read the Gemini Keychain item or send a Gemini request.
+
+Subswitch uses the macOS `security` command to read the `agy` sign-in from Keychain.
+Subswitch does not write to Keychain or run `agy`. It does not read a sign-in file.
+If the Keychain dialog names `security` for this read, choose **Allow**. A dialog may not appear.
+**Always Allow** gives the `security` command future access to the item without a prompt.
+Other programs that run `security` as your user can then also read the item.
+
+Run one `subswitch serve` process for many sessions. This lets the sessions share the sign-in reads.
+When the token expires, run agy once.
+
 ## Cursor (CLI)
 
 > **The Cursor route is off by default.** Without a `providers.cursor` block, a valid

@@ -241,6 +241,25 @@ describe("Kimi live check: the capped Kimi fetch", () => {
     });
   }
 
+  const sessionRead = '1\t{"name":"probe-this-run"}';
+  for (const [phase, content] of [["probe", "blue"], ["session", sessionRead]] as const) {
+    it(`forwards the exact ${phase} result and nothing from the other phase`, async () => {
+      const ledger = new CapLedger();
+      ledger.phase = phase;
+      const { calls, transport } = recorder();
+      const send = cappedKimiFetch(ledger, transport, sessionRead);
+      const result = (value: string) => body({ messages: [{ role: "user", content: [{
+        type: "tool_result", tool_use_id: "toolu_fixture", content: value,
+      }] }] });
+      assert.equal((await send(KIMI_MESSAGES_URL, post(result(content)))).status, 200);
+      assert.equal(ledger.dispatches[0]?.toolResult, true);
+      await assert.rejects(send(KIMI_MESSAGES_URL, post(result(phase === "probe" ? sessionRead : "blue"))),
+        { message: "broken_cap" });
+      assert.equal(calls.length, 1);
+      assert.deepEqual(ledger.refusals, ["broken_cap"]);
+    });
+  }
+
   it("admits one token request and refuses a second one", async () => {
     const ledger = new CapLedger();
     const { calls, transport } = recorder();

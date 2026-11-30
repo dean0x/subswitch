@@ -100,7 +100,8 @@ sign-in variables.
    tool call, a tool result, `count_tokens` and a cancelled stream.
 2. The live check waits 75 s. Then it publishes the action control file and prints the
    `subswitch run-action` command for Claude Code. Run it in a second Terminal. The command
-   starts Claude Code in a new folder that contains only a copy of `package.json`.
+   starts Claude Code in a new folder that contains only a small `package.json` with a new name for each run.
+   The check accepts only the exact Read result from that file during the session.
    The check fails if no Claude Code request goes through the action ingress.
    On exit, the check removes the control file and the client folder.
 3. The check writes `report.json` in a new dated folder under the evidence root. The
@@ -111,6 +112,64 @@ phrase that names the caps. `--dry-run` skips that gate and the 75 s cooldown. I
 temporary home, a free port, a fabricated Kimi sign-in, and fake Kimi and Claude servers.
 `run-action` starts a fake client in the same type of client folder. The dry run makes no
 request off the loopback host.
+
+`live-check-shared.ts` has the helpers that the Kimi, Gemini, Cursor and redirect live checks share. Kimi and Gemini use a new Read fixture for each run.
+The redirect check uses the same folder helper with a copy of the repository `package.json`.
+
+## Gemini live check
+
+On 2026-11-29, a live check through Subswitch verified the `loadCodeAssist` bootstrap and one streamed reply on `gemini-4-hydrogen-low`.
+Only a check with the real Claude Code client and a fake Google server verified a subagent turn with a `Read` tool round trip.
+A live subagent check stopped on the Google free-tier quota.
+
+The `gemini-4-hydrogen-medium`, `gemini-4-hydrogen-high`, and `gemini-4-hydrogen-xhigh` models use the same wire format as `gemini-4-hydrogen-low`.
+No live Subswitch check used those three models.
+No live Subswitch check used the Neon or Carbon models on paid plans.
+
+The code maps a Gemini quota reply with `RESOURCE_EXHAUSTED` from a generate request to HTTP 429 `rate_limit_error` for Claude Code.
+The fixed text is “Gemini has no quota for this request. Retry later.”
+
+Run the dry check from the repository root. Use an existing private folder with an absolute path.
+
+```sh
+npm run probe:gemini -- --dry-run --evidence-root /absolute/private/folder
+```
+
+The dry check uses a temporary home, a free loopback port, a fake client, a fake sign-in, and fake upstreams.
+It tests one stream probe on the first model and a tool round trip for each selected model.
+It skips the prompt and cooldown. It makes no provider calls.
+
+Stop `subswitch serve` first. Run this command in your terminal:
+
+```sh
+npm run probe:gemini -- --live --evidence-root /absolute/private/folder
+```
+
+The check refuses under CI and requires a terminal on stdin and stdout. Type the cap phrase when the check asks for it.
+The check uses the port from `SUBSWITCH_CONFIG` if set. It refuses a `providers.gemini` block in the default user config.
+It does not change that config. By default it selects the four Hydrogen IDs.
+Use `--models <id,id,...>` in either mode to select one to four distinct IDs from the Gemini model list.
+
+The probe layer uses the first model. It permits one bootstrap and one stream probe with at most 64 output tokens.
+It permits no tools. It has a 30 s and 1 MiB cap. After a 75 s pause, run the printed `live:` command in a second terminal.
+The check waits up to 15 min. It permits two generate requests per model, one for the Read call and one for its result.
+It permits at most 2048 output tokens per model and no retries. It accepts only the exact Read result from the run's small `package.json`.
+It caps Google requests at 10: one bootstrap, one stream probe, and eight session requests for the four models.
+It caps Claude requests at 32, loopback calls at 128, and each request at 60 s.
+It stops on quota or unusable sign-in and does not renew the sign-in.
+
+For a live session without the probe or pause, add `--session-only` and supply `--models`.
+The check counts one bootstrap on the first session request and at most two generate requests per model.
+For two models, the typed cap phrase states a limit of five Google requests.
+
+Thinking tokens count as output. Before each send, the check caps `maxOutputTokens` at the remaining budget.
+The check adds the reported candidate and thinking tokens after each reply. One reply can exceed the budget.
+At or above the cap, the check refuses the next send for that model or probe layer.
+
+A model passes only if the proxy sees a dispatch, a tool result, and no error replies for that model.
+The check does not use the parent Claude reply as evidence. It removes the action control file and client folder.
+It writes `report.json` in the evidence folder. The report has only model IDs, fixed codes, status classes, counts, and booleans.
+The last line gives the result and evidence folder. Exit 0 means pass, 1 means fail, and 2 means the gate refused the run.
 
 ## Cursor live check
 

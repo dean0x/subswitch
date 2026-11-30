@@ -8,6 +8,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Opt-in Gemini route for Claude Code on macOS.** The route lists nine Hydrogen, Neon, and Carbon IDs.
+  It uses the User-Agent and request fields from the agy 1.5.20 capture.
+  On 2026-11-29, a live check through Subswitch verified the `loadCodeAssist` bootstrap and one streamed reply on `gemini-4-hydrogen-low`.
+  Only a check with the real Claude Code client and a fake Google server verified a subagent turn with a `Read` tool round trip.
+  A live subagent check stopped on the Google free-tier quota.
+
+  The `gemini-4-hydrogen-medium`, `gemini-4-hydrogen-high`, and `gemini-4-hydrogen-xhigh` models use the same wire format as `gemini-4-hydrogen-low`.
+  No live Subswitch check used those three models.
+  No live Subswitch check used the Neon or Carbon models on paid plans.
+
+  The code maps a Gemini quota reply with `RESOURCE_EXHAUSTED` from a generate request to HTTP 429 `rate_limit_error` for Claude Code.
+  The fixed text is “Gemini has no quota for this request. Retry later.”
+
 - **Cursor CLI route for Claude Code (opt-in).** Set `providers.cursor` in your user
   config and use `cursor:<model-id>` with your Cursor CLI sign-in. Models outside
   the base pool need `providers.cursor.allowPaidModels: true`. The route supports

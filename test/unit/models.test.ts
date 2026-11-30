@@ -127,6 +127,30 @@ describe("Kimi registry entries", () => {
   });
 });
 
+describe("Gemini registry", () => {
+  it("adds gemini after codex, together and kimi", () => {
+    assert.deepEqual(PROVIDER_IDS.slice(0, 4), ["codex", "together", "kimi", "gemini"]);
+  });
+
+  it("does not let another provider claim a Gemini-qualified alias", () => {
+    const { table } = buildRoutingTable(MODEL_REGISTRY, { ...emptyAliases(), codex: { "gemini:fixture": "gpt-6.2-sol" } });
+    assert.deepEqual(resolveModel(table, "gemini:fixture"), { kind: "invalid_qualified", provider: "gemini" });
+  });
+
+  it("lists and resolves only the nine allowed Gemini IDs", () => {
+    const { table } = buildRoutingTable(MODEL_REGISTRY, emptyAliases());
+    const allowed = ["gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh",
+      "gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-4-carbon-low", "gemini-4-carbon-medium", "gemini-4-carbon-high"];
+    assert.deepEqual(MODEL_REGISTRY.filter(({ provider }) => provider === "gemini").map(({ id }) => id), allowed);
+    for (const id of allowed) {
+      assert.deepEqual(resolveModel(table, `gemini:${id}`), { kind: "resolved", target: { id, provider: "gemini" } });
+    }
+    for (const id of ["fixture-unlisted", "claude-sonnet-4-6", "gpt-oss-120b-medium", "gemini-4-neon-disabled", "gemini-4-hydrogen-tiered-high"]) {
+      assert.deepEqual(resolveModel(table, `gemini:${id}`), { kind: "invalid_qualified", provider: "gemini" });
+    }
+  });
+});
+
 // ---------------------------------------------------------------------------
 // routableModelCount — CPLX-02 / ARCH-10 / PERF-08
 // ---------------------------------------------------------------------------

@@ -3,13 +3,14 @@ import { isTogetherModelId, TOGETHER_MODELS } from "./together-models.js";
 import { KIMI_MODELS } from "./kimi-models.js";
 import { CURSOR_MODEL_QUALIFIER, isCursorModelId } from "./cursor-models.js";
 import { CURSOR_ERRORS } from "./cursor-errors.js";
+import { GEMINI_MODELS } from "./gemini-models.js";
 
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
 
 /** Closed tuple of all supported provider identifiers. Codex stays first; a new id goes last. */
-export const PROVIDER_IDS = ["codex", "together", "kimi", "cursor"] as const;
+export const PROVIDER_IDS = ["codex", "together", "kimi", "gemini", "cursor"] as const;
 /**
  * Discriminator for provider-specific handler dispatch. A closed union ensures
  * `Record<ProviderId, ProviderHandler>` is a compile-time completeness proof
@@ -126,7 +127,7 @@ export interface RoutingTableBuild {
  * - resolved: name mapped to a concrete destination.
  * - ambiguous: family name claimed by multiple providers; caller should error with provider list.
  * - unresolved: name not found.
- * - invalid_qualified: a Cursor- or Together-qualified name with a malformed id.
+ * - invalid_qualified: a malformed Together or Cursor id, or an unlisted Gemini-qualified name.
  * - unknown_qualifier: name looks like provider:id but the prefix is not in PROVIDER_IDS.
  *   Distinguishable from unresolved so Phase D can emit "unknown provider 'X'" vs "unknown model".
  */
@@ -134,7 +135,7 @@ export type ModelResolution =
   | { readonly kind: "resolved"; readonly target: ResolvedModel }
   | { readonly kind: "ambiguous"; readonly name: string; readonly providers: readonly ProviderId[] }
   | { readonly kind: "unresolved" }
-  | { readonly kind: "invalid_qualified" }
+  | { readonly kind: "invalid_qualified"; readonly provider?: "gemini" }
   | { readonly kind: "unknown_qualifier"; readonly qualifier: string };
 
 // ---------------------------------------------------------------------------
@@ -248,6 +249,7 @@ export const MODEL_REGISTRY: readonly ModelEntry[] = [
   ...KIMI_MODELS.map(({ id, reasoningEfforts }): ModelEntry => ({
     id, gen: [], provider: "kimi", reasoningEfforts,
   })),
+  ...GEMINI_MODELS.map((id): ModelEntry => ({ id, gen: [], provider: "gemini" })),
 ];
 
 // ---------------------------------------------------------------------------
@@ -689,13 +691,18 @@ const INVALID_QUALIFIED_MODEL_ERRORS = {
     status: 400, type: "invalid_request_error", headers: {},
     text: "Invalid model id after the together: qualifier.",
   },
+  gemini: {
+    status: 400, type: "invalid_request_error", headers: {},
+    text: "Invalid model id after the gemini: qualifier.",
+  },
 } as const;
 
 /** Return a fixed reply for an invalid_qualified resolution without using the id. */
-export const invalidQualifiedModelError = (name: string | undefined) =>
-  name?.startsWith(CURSOR_MODEL_QUALIFIER)
-    ? INVALID_QUALIFIED_MODEL_ERRORS.cursor
-    : INVALID_QUALIFIED_MODEL_ERRORS.together;
+export const invalidQualifiedModelError = (name: string | undefined) => {
+  if (name?.startsWith(CURSOR_MODEL_QUALIFIER)) return INVALID_QUALIFIED_MODEL_ERRORS.cursor;
+  if (name?.startsWith("gemini:")) return INVALID_QUALIFIED_MODEL_ERRORS.gemini;
+  return INVALID_QUALIFIED_MODEL_ERRORS.together;
+};
 
 /**
  * Resolve a model name to a concrete destination using a pre-built routing table.
@@ -733,6 +740,12 @@ export const resolveModel = (table: RoutingTable, name: string): ModelResolution
     const model: ResolvedModel =
       fullModel !== undefined ? fullModel : { id: name, provider: exactProvider };
     return { kind: "resolved", target: model };
+  }
+
+  // A Gemini qualifier can select only a Gemini target, even when a different provider declares the name as an alias.
+  if (name.startsWith("gemini:")) {
+    const target = table.byQualified.get(name);
+    return target?.provider === "gemini" ? { kind: "resolved", target } : { kind: "invalid_qualified", provider: "gemini" };
   }
 
   // Rule 2: alias (Map built with Object.hasOwn — prototype-pollution safe at build time)
