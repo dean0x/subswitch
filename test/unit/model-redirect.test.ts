@@ -1,10 +1,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { aliasesByProvider, loadConfig, providerConfigFor, type Config, type ProviderRuntimeConfig } from "../../src/config.js";
+import { aliasesByProvider, loadConfig, providerConfigFor, type Config, type CredentialKindTable, type ProviderRuntimeConfig } from "../../src/config.js";
 import { buildRedirectTable, fallbackVerdict, redirectSummary, RedirectSummarySchema, redirectVerdict, type RedirectTable } from "../../src/model-redirect.js";
 import { buildRoutingTable, MODEL_REGISTRY, resolveModel, type ModelEntry } from "../../src/models.js";
 import { decideRoute } from "../../src/router.js";
 import { TOGETHER_API_KEY_ENV, TOGETHER_KEYCHAIN_SERVICE } from "../../src/together-auth.js";
+import { keychainBackedCodex } from "../fixtures/native-keychain.js";
 
 const source = "claude-opus-5-5";
 const load = (modelRedirects: unknown, extra: Readonly<Record<string, unknown>> = {}) =>
@@ -289,10 +290,29 @@ describe("primary redirect rules", () => {
     });
   }
 
-  it("refuses Gemini and Cursor as fallback targets even when both providers are active", () => {
-    for (const target of ["gemini:gemini-4-hydrogen-low", "cursor:composer-2.5"]) {
-      const config = parsedConfig(load(ruleFor({ target }), { providers: { gemini: {}, cursor: {} } }));
-      assert.deepEqual(build(config), { ok: false, error: [`modelRedirects.${source}.fallbacks.0: target does not support fallback`] });
+  it("covers every kind in the fallback-capable credential-kind table and names each refusal", () => {
+    const cases: Record<keyof CredentialKindTable<boolean>, {
+      readonly capable: boolean;
+      readonly targets: readonly { readonly target: string; readonly runtime?: typeof providerConfigFor }[];
+    }> = {
+      "oauth-file": { capable: true, targets: [{ target: "codex:sol" }] },
+      "api-key": { capable: true, targets: [{ target: "together:org/model" }] },
+      "native-keychain": { capable: false, targets: [
+        { target: "codex:sol", runtime: keychainBackedCodex(true) }, { target: "gemini:gemini-4-hydrogen-low" },
+      ] },
+      "cli-signin": { capable: false, targets: [{ target: "cursor:composer-2.5" }] },
+    };
+    for (const [kind, { capable, targets }] of Object.entries(cases)) {
+      for (const { target, runtime = providerConfigFor } of targets) {
+        const config = parsedConfig(load(ruleFor({ target, metered: true }), { providers: { gemini: {}, cursor: {} } }));
+        const result = buildRedirectTable(config, id => {
+          const profile = runtime(config, id);
+          assert.equal(profile.kind, kind, target);
+          return profile;
+        });
+        if (capable) assert.ok(result.ok, target);
+        else assert.deepEqual(result, { ok: false, error: [`modelRedirects.${source}.fallbacks.0: target does not support fallback`] }, target);
+      }
     }
   });
 
