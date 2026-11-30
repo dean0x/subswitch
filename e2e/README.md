@@ -411,6 +411,26 @@ Its `diagnostics` block records the client exit code, a fixed class of the clien
 For a refused request, it records the refusal reason and block counts. For a refused Agent result, it records closed facts about its form.
 It does not save prompts, request bodies, or client output.
 
+## Explicit Messages route probe
+
+This probe supports simulated dry runs only. It uses a fake client and a fake upstream.
+For explicit Messages routes from Claude Code, SubSwitch moves leading system entries to the top-level `system` field.
+Later text-only system entries stay in place in `messages[]`. This form is not live-verified.
+A CI pass does not verify live behavior.
+
+Set `evidence_dir` to the absolute path of an existing folder that only you can write to.
+Use its real path, not a symbolic link. Run the command from the repository root.
+
+```sh
+npm run probe:explicit-messages -- --dry-run --evidence-root "$evidence_dir"
+```
+
+The probe starts a separate loopback relay. It does not use port 4141.
+It checks the role order on the first turn and on the continuation after a `Read` result.
+It sends at most four requests to the fake upstream. It stops after the first upstream error.
+One `explicit-messages-live-<date>-<id>.json` report records the simulated result, role orders, status codes and fixed refusal reasons.
+The report contains no prompt, system text, tool data or sign-in data.
+
 ## Troubleshooting
 
 - `npm run doctor` — prints config plus codex auth state (mode, account

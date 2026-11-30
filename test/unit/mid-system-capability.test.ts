@@ -10,8 +10,8 @@ import { decodePortableHistory } from "../../src/routing/portable-history.js";
 import { writeRoutingError, writeRoutedHttp } from "../../src/routing/http-ingress.js";
 import { systemClock } from "../../src/routing/clock.js";
 import {
-  MidConversationSystemError, RoutingError,
-  type AccessProfile, type Item, type WireProtocol,
+  RoutingError,
+  type AccessProfile, type Item,
 } from "../../src/routing/routing-types.js";
 
 const profile: AccessProfile = {
@@ -28,34 +28,88 @@ function adapt(body: Item, priorOwner?: string, stage = new ClaudeCache()) {
   }).outbound;
 }
 
-test("only actual later-system placement has the typed capability cause without editing the caller", () => {
+test("keeps a later system entry in place with or without a leading entry", () => {
   const body = {
     system: "Initial instruction",
     messages: [{ role: "user", content: "History" }, { role: "system", content: "Later instruction" }],
     tools: [{ name: "Read", input_schema: { type: "object" } }],
   };
   const before = structuredClone(body);
-  assert.throws(() => adapt(body), (error: unknown) =>
-    error instanceof MidConversationSystemError && error.status === 400 &&
-    error.code === "unsupported_mid_conversation_system");
+  const outbound = adapt(body);
+  assert.deepEqual(outbound.messages, before.messages);
+  assert.equal(outbound.system, before.system);
   assert.deepEqual(body, before);
   const transcript = decodePortableHistory(body, "messages");
   assert.deepEqual(transcript.entries.map(entry => entry.role), ["user", "system"]);
-  assert.equal(transcript.instructions, body.system);
+  assert.equal(transcript.instructions, before.system);
+
+  const withLeading = adapt({
+    ...body,
+    messages: [{ role: "system", content: "Leading instruction" }, ...body.messages],
+  });
+  assert.deepEqual(withLeading.messages, before.messages);
 });
 
-test("top-level and leading system instructions preserve order, tools and history", () => {
+test("appends only the leading system entry to the top-level system", () => {
   const body = {
     system: "Initial instruction", tools: [{ name: "Read", input_schema: { type: "object" } }],
-    messages: [{ role: "system", content: "Leading instruction" }, { role: "user", content: "History" }],
+    messages: [
+      { role: "system", content: "Leading instruction" },
+      { role: "user", content: "History" },
+      { role: "system", content: "Later instruction" },
+    ],
   };
-  const before = structuredClone(body), outbound = adapt(body);
-  assert.deepEqual(outbound.system, [{ type: "text", text: body.system }, { type: "text", text: "Leading instruction" }]);
-  assert.deepEqual(outbound.messages, [body.messages[1]]);
-  assert.deepEqual(outbound.tools, body.tools);
+  const before = structuredClone(body);
+  const outbound = adapt(body);
+  assert.deepEqual(outbound.system, [{ type: "text", text: before.system }, { type: "text", text: "Leading instruction" }]);
+  assert.deepEqual(outbound.messages, before.messages.slice(1));
+  assert.deepEqual(outbound.tools, before.tools);
   assert.deepEqual(body, before);
-  const compatible = { ...body, messages: [body.messages[1]] };
-  assert.deepEqual(adapt(compatible).messages, compatible.messages);
+});
+
+test("keeps the text blocks and cache_control of a later system entry", () => {
+  const body = { messages: [
+    { role: "user", content: "History" },
+    { role: "system", content: [{ type: "text", text: "Later instruction", cache_control: { type: "ephemeral" } }] },
+  ] };
+  const before = structuredClone(body);
+  assert.deepEqual(adapt(body).messages, before.messages);
+  assert.deepEqual(body, before);
+});
+
+test("keeps two later system entries on opposite sides of a tool exchange", () => {
+  const body = { messages: [
+    { role: "user", content: "Read once" },
+    { role: "system", content: "First instruction" },
+    { role: "assistant", content: [{ type: "tool_use", id: "read-1", name: "Read", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "read-1", content: "Result" }] },
+    { role: "system", content: "Second instruction" },
+  ] };
+  const before = structuredClone(body);
+  assert.deepEqual(adapt(body).messages, before.messages);
+  assert.deepEqual(body, before);
+});
+
+test("keeps an empty later system entry", () => {
+  const body = { messages: [
+    { role: "user", content: "History" },
+    { role: "system", content: "" },
+  ] };
+  const before = structuredClone(body);
+  assert.deepEqual(adapt(body).messages, before.messages);
+  assert.deepEqual(body, before);
+});
+
+test("keeps a later system entry between a tool call and its result", () => {
+  const body = { messages: [
+    { role: "user", content: "Read once" },
+    { role: "assistant", content: [{ type: "tool_use", id: "read-1", name: "Read", input: {} }] },
+    { role: "system", content: "Later instruction" },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "read-1", content: "Result" }] },
+  ] };
+  const before = structuredClone(body);
+  assert.deepEqual(adapt(body).messages, before.messages);
+  assert.deepEqual(body, before);
 });
 
 test("unowned thinking and generic incomplete tool continuity retain their original failures", () => {
@@ -64,8 +118,7 @@ test("unowned thinking and generic incomplete tool continuity retain their origi
     [{ messages: [{ role: "assistant", content: [{ type: "tool_use", id: "unanswered", name: "Read", input: {} }] }] }, "continuity_unavailable"],
   ];
   for (const [body, code] of cases) assert.throws(() => adapt(body), (error: unknown) =>
-    error instanceof RoutingError && !(error instanceof MidConversationSystemError) &&
-    error.code === code && error.status === 409);
+    error instanceof RoutingError && error.code === code && error.status === 409);
 });
 
 test("later system instructions cannot hide unowned or tampered thinking", () => {
@@ -83,14 +136,13 @@ test("later system instructions cannot hide unowned or tampered thinking", () =>
     ] };
     const before = structuredClone(body);
     assert.throws(() => adapt(body, undefined, stage), (error: unknown) =>
-      error instanceof RoutingError && !(error instanceof MidConversationSystemError) &&
-      error.code === "foreign_opaque_state" && error.status === 409);
+      error instanceof RoutingError && error.code === "foreign_opaque_state" && error.status === 409);
     assert.deepEqual(body, before);
     if (tampered) assert.deepEqual(stage.get("snapshot", "signature:owner:conversation:fabricated")?.input, [recorded]);
   }
 });
 
-test("recorded thinking owner switches retain continuity refusal even with a later system instruction", () => {
+test("refuses a change of owner for recorded thinking and keeps history for the same owner", () => {
   const block = { type: "thinking", thinking: "fabricated", signature: "fabricated" };
   const stage = new ClaudeCache();
   stage.put("snapshot", "signature:owner:conversation:fabricated", { request: {}, input: [block] });
@@ -101,19 +153,16 @@ test("recorded thinking owner switches retain continuity refusal even with a lat
     ] };
     const before = structuredClone(body);
     assert.throws(() => adapt(body, "other-owner", stage), (error: unknown) =>
-      error instanceof RoutingError && !(error instanceof MidConversationSystemError) &&
-      error.code === "continuity_unavailable" && error.status === 409);
+      error instanceof RoutingError && error.code === "continuity_unavailable" && error.status === 409);
     assert.deepEqual(body, before);
-    if (laterSystem) assert.throws(() => adapt(body, "owner", stage), (error: unknown) =>
-      error instanceof MidConversationSystemError && error.status === 400);
-    else assert.deepEqual(adapt(body, "owner", stage).messages, body.messages);
+    assert.deepEqual(adapt(body, "owner", stage).messages, before.messages);
     assert.deepEqual(body, before);
   }
 });
 
-async function serialized(error: unknown, protocol: WireProtocol, committed = false) {
+async function serialized(error: RoutingError, committed = false) {
   const server = createServer((req, res) => {
-    if (!committed) writeRoutingError(res, protocol, error, noopLogger, systemClock);
+    if (!committed) writeRoutingError(res, "messages", error, noopLogger, systemClock);
     else void writeRoutedHttp({
       context: () => undefined,
       async *events() { yield { type: "message_start", message: {} }; throw error; },
@@ -131,20 +180,17 @@ async function serialized(error: unknown, protocol: WireProtocol, committed = fa
   }
 }
 
-test("continuity, owner, credential and lookalike codes never acquire the capability token", async () => {
-  for (const code of ["continuity_unavailable", "foreign_opaque_state", "credential_owner_changed", "credential_binding_mismatch", "unsupported_mid_conversation_system"]) {
-    const response = await serialized(new RoutingError(code, 409), "messages");
+test("continuity, owner and credential errors return their local codes without a capability token", async () => {
+  for (const code of ["continuity_unavailable", "foreign_opaque_state", "credential_owner_changed", "credential_binding_mismatch"]) {
+    const response = await serialized(new RoutingError(code, 409));
     assert.equal(response.status, 409);
     assert.deepEqual(JSON.parse(response.text), { type: "error", error: { type: "api_error", message: code } });
   }
-  const codex = await serialized(new MidConversationSystemError(), "responses");
-  assert.equal(codex.status, 400);
-  assert.doesNotMatch(codex.text, /capability_rejected/);
 });
 
-test("a committed Messages stream retains ordinary failure rather than inviting capability replay", async () => {
-  const response = await serialized(new MidConversationSystemError(), "messages", true);
+test("a committed Messages stream ends with an ordinary continuity error event", async () => {
+  const response = await serialized(new RoutingError("continuity_unavailable", 409), true);
   assert.equal(response.status, 200);
-  assert.match(response.text, /"type":"api_error","message":"unsupported_mid_conversation_system"/);
+  assert.match(response.text, /event: error\ndata: {"type":"error","error":{"type":"api_error","message":"continuity_unavailable"}}\n\n$/);
   assert.doesNotMatch(response.text, /capability_rejected/);
 });

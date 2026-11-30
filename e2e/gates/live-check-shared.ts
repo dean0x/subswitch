@@ -1,3 +1,9 @@
+import type { Server } from "node:http";
+import { toAnthropicErrorBody } from "../../src/errors.js";
+import { isPlainObject } from "../../src/plain-object.js";
+import { respondJson } from "../../src/provider-transport.js";
+import type { ServerDeps } from "../../src/server.js";
+import { closeWithCompletion, type NativeProcessResult } from "./native-process.js";
 import { copyFile, lstat, mkdtemp, realpath } from "node:fs/promises";
 import { createServer } from "node:net";
 import { isAbsolute, join, normalize } from "node:path";
@@ -73,4 +79,99 @@ export const privateFolder = async (path: string): Promise<boolean> => {
   } catch {
     return false;
   }
+};
+
+/** A fixed class of child output. The report never holds the raw text. */
+export type TextClass = "none" | "unknown_option" | "max_turns" | "auth" | "connection" | "model" | "api_error" | "other";
+export type ChildDiagnostics = {
+  readonly exit: number | null; readonly signal: string | null; readonly failure: string | null; readonly seconds: number;
+  readonly stderr: TextClass; readonly result: TextClass; readonly subtype: string | null;
+};
+const SUBTYPES: ReadonlySet<unknown> = new Set(["success", "error_max_turns", "error_during_execution"]);
+
+const CLASS_TEXT_LIMIT = 64 * 1024;
+const TEXT_CLASSES: readonly (readonly [TextClass, RegExp])[] = [
+  ["unknown_option", /unknown option|unknown argument|too many arguments|error: option/i],
+  ["max_turns", /max[-_ ]?turns/i],
+  ["auth", /not logged in|\/login|invalid api key|authenticat|unauthori[sz]ed|\b40[13]\b/i],
+  ["connection", /ECONNREFUSED|ECONNRESET|EPERM|ENOTFOUND|connection error|fetch failed|socket|network|timed? ?out/i],
+  ["model", /(?:invalid|unknown|unsupported|not available|not found)[^\n]{0,40}model|model[^\n]{0,40}(?:invalid|unknown|unsupported|not available|not found)/i],
+  ["api_error", /api error|\b[45]\d\d\b/i],
+];
+
+export const classifyText = (text: string): TextClass => {
+  const sample = text.slice(0, CLASS_TEXT_LIMIT);
+  if (sample.trim() === "") return "none";
+  return TEXT_CLASSES.find(([, pattern]) => pattern.test(sample))?.[0] ?? "other";
+};
+
+export const objectFromJson = (value: unknown, maxChars = 1024 * 1024): Record<string, unknown> | undefined => {
+  if (typeof value !== "string" || value.length > maxChars) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return isPlainObject(parsed) ? parsed : undefined;
+  } catch { return undefined; }
+};
+
+export const REMINDER_OPEN = "<system-reminder>";
+const REMINDER_CLOSE = "</system-reminder>";
+
+/** Return only user text outside complete Claude Code reminder blocks. */
+export const ownText = (text: string): string | undefined => {
+  let own = "";
+  let at = 0;
+  for (let pass = 0; pass <= text.length; pass += 1) {
+    const open = text.indexOf(REMINDER_OPEN, at);
+    if (open === -1) return (own + text.slice(at)).trim();
+    const close = text.indexOf(REMINDER_CLOSE, open + REMINDER_OPEN.length);
+    if (close === -1) return undefined;
+    own += text.slice(at, open);
+    at = close + REMINDER_CLOSE.length;
+  }
+  return undefined;
+};
+
+export const RESULT_TEXT_LIMIT = 4000;
+/**
+ * A model reply can add its own words around the value. The value is random,
+ * so text that holds it shows that the reply carries the value.
+ */
+export type AnswerFit = "exact" | "contained" | "too_long" | "absent";
+export const answerFit = (text: string, answer: string): AnswerFit => {
+  const own = text.trim();
+  if (own.length > RESULT_TEXT_LIMIT) return "too_long";
+  if (own === answer) return "exact";
+  return own.includes(answer) ? "contained" : "absent";
+};
+export const answerAccepted = (fit: AnswerFit): boolean => fit === "exact" || fit === "contained";
+
+
+export const close = async (server: Server): Promise<void> => {
+  const done = closeWithCompletion(callback => server.close(callback), "node_server");
+  server.closeAllConnections();
+  await done;
+};
+
+export const anthropicStub = (onReply: () => void, text: string, missing: string): ServerDeps["forwardAnthropic"] => (req, res) => {
+  req.resume();
+  onReply();
+  const path = req.url?.split("?")[0];
+  if (path === "/v1/messages/count_tokens") { respondJson(res, 200, '{"input_tokens":1}'); return; }
+  if (path === "/v1/messages") {
+    respondJson(res, 200, JSON.stringify({ id: "msg_local_stub", type: "message", role: "assistant", model: "local-stub",
+      content: [{ type: "text", text }], stop_reason: "end_turn", stop_sequence: null,
+      usage: { input_tokens: 1, output_tokens: 1 } }));
+    return;
+  }
+  respondJson(res, 404, toAnthropicErrorBody("not_found_error", missing));
+};
+
+export const childDiagnostics = (child: NativeProcessResult, result: Record<string, unknown> | undefined,
+  elapsedMs: number): ChildDiagnostics => {
+  const subtype = result?.["subtype"];
+  const text = result?.["result"];
+  return { exit: child.code, signal: child.signal, failure: child.failure ?? null, seconds: Math.round(elapsedMs / 1000),
+    stderr: classifyText(child.stderr),
+    result: result?.["is_error"] === true && typeof text === "string" ? classifyText(text) : "none",
+    subtype: typeof subtype === "string" && SUBTYPES.has(subtype) ? subtype : subtype === undefined ? null : "other" };
 };
