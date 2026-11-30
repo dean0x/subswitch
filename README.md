@@ -1265,7 +1265,7 @@ All keys and their defaults:
 | `providers.cursor.maxConversations` | `32` | Maximum retained Cursor conversations per relay. |
 | `providers.cursor.conversationIdleMs` | `14400000` (4 h) | Idle age after which a Cursor conversation cannot resume. |
 | `providers.cursor.maxConcurrentRuns` | `4` | Maximum concurrent Cursor inference requests per relay. |
-| `limits.maxBufferedBodyBytes` | `33554432` (32 MiB) | Maximum request body bytes the relay buffers. For a larger body, the relay can identify the model only if `model` is the first field. If the relay detects an active redirect source in the buffered prefix, a larger body gets `413 request_too_large`. If the request routes to an enabled translated provider (Codex, Together, Kimi, or Cursor), the relay also returns `413 request_too_large`. Otherwise, the relay streams the larger body to Anthropic without changes. |
+| `limits.maxBufferedBodyBytes` | `33554432` (32 MiB) | Maximum request body bytes the relay buffers. For a larger body, the relay can identify the model only if `model` is the first field. On a supported path, a `target` match gets `413 request_too_large`. For a `primary` match, the relay streams the body to Anthropic. The relay also returns `413 request_too_large` for an enabled translated route (Codex, Together, Kimi, or Cursor). The relay streams other large Anthropic-bound bodies without changes. |
 | `limits.pingIntervalMs` | `15000` (15 s) | Interval between SSE ping frames sent to clients during long Codex streams |
 | `codexIngress.enabled` | `false` | Enable the reserved native Codex ingress endpoints. |
 | `codexIngress.subscriptionBaseUrl` | `"https://chatgpt.com/backend-api/codex"` | Native Codex subscription upstream. |
@@ -1560,7 +1560,7 @@ how the request was dispatched. Valid values:
 | `kimi:{endpoint}:{model}` | Request routed to the Kimi leg (e.g. `kimi:messages:kimi-for-coding`). Without a `providers.kimi` block, the relay returned a synthesized 400 and sent nothing upstream |
 | `cursor:{endpoint}:{model}` | Cursor route, for example `cursor:messages:composer-2.5` or `cursor:count_tokens:composer-2.5`. `{model}` is the ID without `cursor:`. Without a `providers.cursor` block, the relay returns a local 400. |
 | `invalid_qualified` | Malformed model ID after `together:` or `cursor:`. The relay returns a local 400 and sends nothing upstream. |
-| `redirect_refused` | A model redirect matches, but the request cannot use its target provider. The relay returns a local 400 and sends nothing upstream. |
+| `redirect_refused` | A `target` rule matches, but the request cannot use the target provider. The relay returns a local 400 and sends nothing upstream. |
 | `host_rejected` | Request refused by the loopback `Host`/`Origin` gate before routing; relay returned a synthesized 403 |
 | `codex_ingress:subscription:passthrough` | Subscription-mode Codex ingress; the gateway may translate a resolved Claude request. |
 | `codex_ingress:api:passthrough` | API-mode Codex ingress; the gateway may translate a resolved Claude request. |

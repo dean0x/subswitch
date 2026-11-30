@@ -157,6 +157,8 @@ for (const kind of ["redirect", "fallback hop"] as const) {
     assert.equal(call.headers.authorization, `Bearer ${KEY}`);
     assert.equal(call.headers["x-api-key"], undefined);
     assert.equal(call.headers["anthropic-beta"], undefined);
+    assert.equal(call.headers["user-agent"], "subswitch");
+    assert.equal(call.headers.session_id, undefined);
     const wire = call.body.toString();
     const parsed: unknown = JSON.parse(wire);
     assert.ok(typeof parsed === "object" && parsed !== null && "model" in parsed);
