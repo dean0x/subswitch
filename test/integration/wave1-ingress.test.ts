@@ -210,9 +210,10 @@ describe("Later system entries on explicit Messages routes (synthetic)", () => {
     const system = marker;
     const tools = [{ ...tool, description: marker }];
     const messages = [{ ...user, content: marker }, { ...later, content: marker }];
+    const leading = { role: "system", content: `${marker}-leading` };
     for (const stream of [false, true]) for (const caller of ["claude-cli/2.1.332", "unknown-client"]) {
       const before = calls.length;
-      const response = await send({ stream, system, tools, messages }, caller);
+      const response = await send({ stream, system, tools, messages: [leading, ...messages] }, caller);
       assert.equal(response.status, 200);
       if (stream) {
         assert.match(response.headers.get("content-type") ?? "", /text\/event-stream/);
@@ -223,7 +224,10 @@ describe("Later system entries on explicit Messages routes (synthetic)", () => {
       }
       assert.equal(calls.length, before + 1);
       assert.equal(calls[before]?.model, "claude-sonnet-5");
-      assert.equal(calls[before]?.system, system);
+      assert.deepEqual(calls[before]?.system, [
+        { type: "text", text: system },
+        { type: "text", text: leading.content },
+      ]);
       assert.deepEqual(calls[before]?.messages, messages);
       assert.deepEqual(calls[before]?.tools, tools);
     }

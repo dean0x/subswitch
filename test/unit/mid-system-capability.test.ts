@@ -28,7 +28,7 @@ function adapt(body: Item, priorOwner?: string, stage = new ClaudeCache()) {
   }).outbound;
 }
 
-test("keeps a later system entry in place and leaves the top-level system unchanged", () => {
+test("keeps a later system entry in place with or without a leading entry", () => {
   const body = {
     system: "Initial instruction",
     messages: [{ role: "user", content: "History" }, { role: "system", content: "Later instruction" }],
@@ -42,6 +42,12 @@ test("keeps a later system entry in place and leaves the top-level system unchan
   const transcript = decodePortableHistory(body, "messages");
   assert.deepEqual(transcript.entries.map(entry => entry.role), ["user", "system"]);
   assert.equal(transcript.instructions, before.system);
+
+  const withLeading = adapt({
+    ...body,
+    messages: [{ role: "system", content: "Leading instruction" }, ...body.messages],
+  });
+  assert.deepEqual(withLeading.messages, before.messages);
 });
 
 test("appends only the leading system entry to the top-level system", () => {
