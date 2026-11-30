@@ -1,5 +1,6 @@
 import { writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
+import { limitHeaders } from "../../src/limit-observation.js";
 import { readLimitObservations } from "../../src/limit-recorder.js";
 import { isPlainObject } from "../../src/plain-object.js";
 import { privateFolder } from "./live-check-shared.js";
@@ -12,8 +13,10 @@ export async function captureLimit(directory: string, output: string): Promise<"
       context?.provider === "claude" && context.product === "anthropic-unknown" && context.protocol === "messages");
     if (first === undefined) return "no_limit";
     if (!isPlainObject(first.headers)) return "failed";
-    const headers = Object.fromEntries(Object.entries(first.headers).filter(([name, value]) =>
-      /^anthropic-ratelimit-unified(?:-[a-z0-9]+)*$/.test(name) && typeof value === "string"));
+    // A record from disk must pass the same field and value checks as a new observation.
+    const unified = Object.fromEntries(Object.entries(first.headers).filter(([name, value]) =>
+      name.startsWith("anthropic-ratelimit-unified-") && typeof value === "string"));
+    const headers = limitHeaders(unified);
     await writeFile(output, `${JSON.stringify(headers, null, 2)}\n`, { mode: 0o600, flag: "wx" });
     return "written";
   } catch {

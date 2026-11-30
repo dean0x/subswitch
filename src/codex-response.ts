@@ -568,7 +568,7 @@ export const createAnthropicSseTranslator = (options: TranslatorOptions): Transf
           break;
         }
         default:
-          options.logger.log("debug", events.sseEventIgnored, { eventType: type });
+          options.logger.log("debug", events.sseEventIgnored, { eventType: options.replyMode === "fallback" ? "unknown" : type });
           break;
       }
       callback();

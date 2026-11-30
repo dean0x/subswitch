@@ -242,6 +242,51 @@ test("a normal success that closes after a parallel limit cannot end the cooldow
   assert.equal(f.quota.readiness(primaryScope), "exhausted");
 });
 
+test("a late primary success keeps the newer fallback pin after another conversation recovers", async () => {
+  const f = fixture();
+  const slow = await f.start();
+  await engage(f);
+  close(slow.res, 200);
+  f.advance(60_000);
+  const probe = await f.start("other conversation");
+  close(probe.res, 200);
+  await f.start("start", toolResult);
+  assert.equal(f.calls.at(-1), "first");
+  assert.deepEqual(f.warnings.map(line => line.fallbackReason), ["limit", "probe", "returned"]);
+});
+
+test("a late primary limit still serves its fallback but does not renew a recovered cooldown", async () => {
+  const f = fixture();
+  const late = await f.start();
+  await engage(f);
+  f.advance(60_000);
+  const recovered = await f.start("other conversation");
+  close(recovered.res, 200);
+  const takeover = late.head?.(trigger);
+  assert.ok(takeover);
+  await takeover({ replay: () => assert.fail("fallback available") });
+  assert.equal(f.calls.at(-1), "first");
+  assert.equal(f.quota.readiness(primaryScope), "available");
+  assert.deepEqual(f.warnings.map(line => line.fallbackReason), ["limit", "probe", "returned"]);
+});
+
+test("a late fallback limit does not extend the cooldown for its first peer reply", async () => {
+  const f = fixture();
+  f.quota.fail({ ...limit, scope: primaryScope, retryAt: 3_600_000 });
+  const pending: UpstreamFailureObserver[] = [];
+  f.setReply((_res, observe) => { assert.ok(observe); pending.push(observe); });
+  const firstRequest = await f.start();
+  const secondRequest = await f.start("other conversation");
+  assert.equal(pending.length, 2);
+  pending[0]?.(limit);
+  close(firstRequest.res, 429);
+  f.advance(60_000);
+  pending[1]?.(limit);
+  close(secondRequest.res, 429);
+  assert.equal(f.quota.readiness(firstScope), "eligible-for-retry");
+  assert.deepEqual(f.warnings.map(line => line.fallbackReason), ["fallback_limit"]);
+});
+
 test("a non-limit probe error restores cooldown, but a close without a head frees the probe", async () => {
   const f = fixture();
   await engage(f);

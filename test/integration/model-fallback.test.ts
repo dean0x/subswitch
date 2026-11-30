@@ -65,7 +65,7 @@ const fixture = async (t: TestContext, options: {
     limits: { maxBufferedBodyBytes: options.window },
   }, {
     logger: {
-      ...createConsoleLogger("info", line => { logs.push(line); options.onLog?.(line); }),
+      ...createConsoleLogger("debug", line => { logs.push(line); options.onLog?.(line); }),
       recordLimit: observation => limits.push(observation),
     },
     providerDeps: { together: {
@@ -113,6 +113,7 @@ for (const event of [
   it(`keeps a fallback stream on its leg and omits ${event.type} error text`, async (t) => {
     const rig = await fixture(t, { codexReply: sseHandler([
       'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_fixture","model":"upstream-model"}}\n\n',
+      'event: opaque-event-marker\ndata: {"type":"opaque-event-marker"}\n\n',
       `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`,
     ].join("")) });
     const body = JSON.stringify({ model: source, max_tokens: 64, messages: firstTurn, stream: true });
@@ -120,6 +121,8 @@ for (const event of [
     assert.equal(response.status, 200);
     assert.match(response.body.toString(), /event: message_start[\s\S]*event: error/);
     assert.doesNotMatch(response.body.toString(), /opaque-stream-marker/);
+    assert.ok(rig.logs.some(line => line.includes("event=codex_sse_event_ignored eventType=unknown")));
+    assert.doesNotMatch(rig.logs.join("\n"), /opaque-(?:stream|event)-marker/);
     assert.deepEqual([rig.anthropic.requests.length, rig.codexUpstream.requests.length, rig.togetherUpstream.requests.length], [1, 1, 0]);
   });
 }

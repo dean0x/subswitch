@@ -120,7 +120,8 @@ Use the same config and restart steps as for a `target` rule.
 }
 ```
 
-List one to three distinct `provider:model` entries in order. Use exact model IDs, not aliases or family names.
+List one to three distinct `provider:model` entries in order. Use exact model IDs or built-in families, not config aliases.
+The relay resolves each entry at startup. Two entries cannot resolve to the same target.
 Replace `ORG/MODEL` with the exact model ID from Together.
 For each paid entry, set its own `"metered": true`. Do not set `metered` on the rule.
 Kimi requires `providers.kimi`. The relay refuses Anthropic and Cursor as fallback targets.
@@ -129,10 +130,12 @@ Set `"enabled": false` on the rule to turn it off.
 **One trigger.** An Anthropic HTTP 429 must have a unified status header with the value `rejected`.
 The accepted headers are `anthropic-ratelimit-unified-status` and the `-5h-status`, `-7d-status`,
 `-7d-sonnet-status` and `-7d-opus-status` forms of that prefix.
+If the reply has more than one accepted status, all values must be `rejected`.
 This signature has no live confirmation yet. If it does not match, the relay does not start a fallback.
 A generic 429, overload, blocked model, transport error or error in a 200 stream does not start a fallback.
 A fallback also requires a complete `POST /v1/messages` body and must start before the reply reaches the client.
-Larger bodies, `count_tokens` and other `/v1/messages` paths go to Anthropic as usual.
+Larger request bodies, `count_tokens` and other `/v1/messages` paths go to Anthropic as usual.
+If a limit reply exceeds 64 KiB, the relay sends the original reply to the client.
 
 **Order and return.** A new conversation tries Anthropic first. On a limit, the relay tries the fallback list in order.
 It skips targets in cooldown, targets with a probe in progress, and targets that do not pass the dispatch checks.
@@ -1345,7 +1348,7 @@ how the request was dispatched. Valid values:
 
 | Value | When |
 |-------|------|
-| `anthropic` | Normal passthrough to Anthropic with no redirect match. |
+| `anthropic` | Normal passthrough to Anthropic. This includes requests that a `primary` rule sends to Anthropic. |
 | `anthropic:streamed` | The body exceeds the buffer limit. The relay reads the model from the prefix and streams the body to Anthropic. |
 | `anthropic:streamed:unsniffed` | The body exceeds the buffer limit. The prefix does not identify a model, so the relay streams the body to Anthropic. |
 | `anthropic:ambiguous` | Fail-open forward: two providers claim the same family name; relay forwards to Anthropic and emits `ambiguous_model_name` warn |

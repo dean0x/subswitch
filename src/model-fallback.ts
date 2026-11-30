@@ -60,7 +60,8 @@ export const createFallbackCoordinator = ({ quota, clock, logger, forwardAnthrop
       ...(cooldownUntil === undefined ? {} : { cooldownUntil: Math.trunc(cooldownUntil) }),
     });
   };
-  const watch = (res: ServerResponse, admission: Admission | undefined, onSuccess: (recovered: boolean) => void) => {
+  const isCurrent = (admission: Admission): boolean => quota.observationRevision(admission.scope) === admission.revision;
+  const watch = (res: ServerResponse, admission: Admission | undefined, onSuccess: (state: "served" | "recovered" | "stale") => void) => {
     let active = true;
     const end = (settle?: () => void): void => {
       if (!active) return;
@@ -80,9 +81,9 @@ export const createFallbackCoordinator = ({ quota, clock, logger, forwardAnthrop
           if (outcome === "fail") admission?.attempt.fail();
           if (outcome !== "succeed") return;
           // A late ordinary success must not undo a new limit from another request.
-          const current = admission !== undefined && quota.observationRevision(admission.scope) === admission.revision;
-          if (current) admission.attempt.succeed();
-          onSuccess(current && admission.attempt.probing);
+          if (admission !== undefined && !isCurrent(admission)) { onSuccess("stale"); return; }
+          admission?.attempt.succeed();
+          onSuccess(admission?.attempt.probing ? "recovered" : "served");
         });
       } catch {
         // Quota and log updates cannot replace a response that already closed.
@@ -158,7 +159,7 @@ export const createFallbackCoordinator = ({ quota, clock, logger, forwardAnthrop
         const observe: UpstreamFailureObserver = failure => {
           if (!watchLeg.active() || res.destroyed) return;
           try {
-            if (recordScopeLimit(quota, { ...failure, scope: admission.scope }, admission.attempt.reservation,
+            if (isCurrent(admission) && recordScopeLimit(quota, { ...failure, scope: admission.scope }, admission.attempt.reservation,
               clock.now() + MAX_FALLBACK_COOLDOWN_MS)) {
               warn(state, "fallback_limit", quota.cooldownUntil(admission.scope));
             }
@@ -202,21 +203,21 @@ export const createFallbackCoordinator = ({ quota, clock, logger, forwardAnthrop
       if (!canDispatch(res)) { selection?.admission?.attempt.finish(); return; }
 
       const admission = selection?.kind === "primary" ? selection.admission : undefined;
-      const watchLeg = watch(res, admission, recovered => {
-        if (!boundary) return;
+      const watchLeg = watch(res, admission, state => {
+        if (!boundary || state === "stale") return;
         const unpinned = key !== undefined && pins.delete(key);
-        if (recovered || unpinned) warn(primary, "returned");
+        if (state === "recovered" || unpinned) warn(primary, "returned");
       });
       const onLimitReply: NonNullable<AnthropicForwardHooks["onLimitReply"]> = ({ rawHeaders }) => {
         if (admission === undefined || !watchLeg.active() || !canDispatch(res)) return undefined;
         const now = clock.now();
         const failure = anthropicLimitFailure(rawHeaders, primaryScope, now);
         if (failure === undefined) return undefined;
-        const revision = quota.observationRevision(primaryScope);
-        watchLeg.end(() => admission.attempt.limit(failure, { maxRetryAt: now + MAX_FALLBACK_COOLDOWN_MS }));
-        if (quota.observationRevision(primaryScope) !== revision) {
-          warn(primary, "limit", quota.cooldownUntil(primaryScope));
-        }
+        watchLeg.end(() => {
+          if (!isCurrent(admission)) return;
+          admission.attempt.limit(failure, { maxRetryAt: now + MAX_FALLBACK_COOLDOWN_MS });
+          if (!isCurrent(admission)) warn(primary, "limit", quota.cooldownUntil(primaryScope));
+        });
         // Do not reserve a hop until the forwarder has the full origin reply.
         if (pickCandidate(hops, runnable) === undefined) return undefined;
         let used = false;

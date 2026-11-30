@@ -78,10 +78,11 @@ it("writes only unified headers from the first passthrough 429", async (t) => {
   await writeFile(join(dir, "events.1.jsonl"), [
     { ...record, context: { ...record.context, product: "claude-code" }, headers: { "anthropic-ratelimit-unified-status": "wrong-leg" } },
     { ...record, status: 529, headers: { "anthropic-ratelimit-unified-status": "wrong-status" } },
-    { ...record, headers: { ...first, "request-id": "test-id", "anthropic-ratelimit-unifiedish": "not-a-member" } },
+    { ...record, headers: { ...first, "request-id": "test-id", "anthropic-ratelimit-unifiedish": "not-a-member",
+      "anthropic-ratelimit-unified-user": "unexpected-field", "anthropic-ratelimit-unified-7d-status": "unexpected-value" } },
   ].map(row => JSON.stringify(row)).join("\n"), { mode: 0o600 });
   await writeFile(join(dir, "events.jsonl"), JSON.stringify({ ...record, headers: { "anthropic-ratelimit-unified-status": "later" } }), { mode: 0o600 });
   assert.equal(await captureLimit(dir, dest), "written");
-  assert.deepEqual(JSON.parse(await readFile(dest, "utf8")), first);
+  assert.deepEqual(JSON.parse(await readFile(dest, "utf8")), { ...first, "anthropic-ratelimit-unified-7d-status": "<redacted>" });
   assert.equal(await captureLimit(dir, dest), "failed");
 });
