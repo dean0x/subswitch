@@ -1,0 +1,272 @@
+import assert from "node:assert/strict";
+import { IncomingMessage, ServerResponse } from "node:http";
+import { Socket } from "node:net";
+import { test } from "node:test";
+import type { AnthropicForwardHooks } from "../../src/anthropic-passthrough.js";
+import type { LogFields } from "../../src/logger.js";
+import { createFallbackCoordinator, type FallbackReport } from "../../src/model-fallback.js";
+import type { PrimaryRedirect } from "../../src/model-redirect.js";
+import type { UpstreamFailureObserver } from "../../src/provider-handler.js";
+import { fallbackScope, passthroughScope } from "../../src/routing/quota-attempt.js";
+import { QuotaStore } from "../../src/routing/quota-store.js";
+import type { ClassifiedFailure } from "../../src/routing/routing-types.js";
+
+const first = { provider: "codex", id: "first", marker: "source->codex:first", metered: false } as const;
+const second = { provider: "kimi", id: "second", marker: "source->kimi:second", metered: false } as const;
+const rule: PrimaryRedirect = { kind: "primary", source: "source", marker: "source->anthropic", fallbacks: [first, second] };
+const primaryScope = passthroughScope(rule.source);
+const firstScope = fallbackScope(first.provider, first.id);
+const secondScope = fallbackScope(second.provider, second.id);
+const trigger = { status: 429, rawHeaders: ["anthropic-ratelimit-unified-status", "rejected"] } as const;
+const limit: ClassifiedFailure = {
+  kind: "quota", status: 429, evidence: "unknown", windows: [], bodyTruncated: false, responseCommitted: false,
+};
+
+const fixture = () => {
+  let now = 0;
+  const clock = { now: () => now, monotonic: () => now, random: () => 0.5 };
+  const quota = new QuotaStore(clock);
+  const warnings: LogFields[] = [];
+  const calls: string[] = [];
+  const unsigned = new Set<string>();
+  let reply = (res: ServerResponse, _observe?: UpstreamFailureObserver): void => close(res, 200);
+  const handleMessages = async (_req: IncomingMessage, res: ServerResponse, _body: Buffer, _parsed: unknown,
+    id: string, observe?: UpstreamFailureObserver): Promise<void> => {
+    calls.push(id);
+    reply(res, observe);
+  };
+  const heads = new WeakMap<ServerResponse, AnthropicForwardHooks>();
+  const coordinator = createFallbackCoordinator({ quota, clock, signedIn: provider => !unsigned.has(provider),
+    logger: { log: (level, event, fields) => { if (level === "warn" && event === "model_fallback" && fields) warnings.push(fields); } },
+    forwardAnthropic: (_req, res, _body, hooks) => { calls.push("primary"); if (hooks) heads.set(res, hooks); },
+    providers: { codex: { handleMessages }, kimi: { handleMessages }, together: { handleMessages } },
+  });
+  const start = async (text: unknown = "start", continuation?: unknown, url = "/v1/messages", body?: Buffer) => {
+    const req = new IncomingMessage(new Socket());
+    req.method = "POST";
+    req.url = url;
+    const res = new ServerResponse(req);
+    const reports: FallbackReport[] = [];
+    const messages = [{ role: "user", content: text }, ...(continuation === undefined ? [] : [{ role: "user", content: continuation }])];
+    const parsed = { model: rule.source, messages };
+    await coordinator.run(req, res, rule, body ?? Buffer.from(JSON.stringify(parsed)), parsed, state => reports.push(state));
+    return { res, reports, head: heads.get(res)?.onLimitReply };
+  };
+  return { quota, warnings, calls, unsigned, start, advance: (ms: number) => { now += ms; },
+    setReply: (handler: typeof reply) => { reply = handler; } };
+};
+
+const close = (res: ServerResponse, status?: number): void => {
+  if (status !== undefined) res.writeHead(status);
+  res.emit("close");
+};
+const toolResult = [{ type: "tool_result", tool_use_id: "call", content: "result" }];
+
+const engage = async (f: ReturnType<typeof fixture>) => {
+  const primary = await f.start();
+  const takeover = primary.head?.(trigger);
+  assert.ok(takeover);
+  await takeover({ replay: () => close(primary.res, 429) });
+  return primary;
+};
+
+test("a confirmed limit dispatches one fallback and leaves the primary in cooldown", async () => {
+  const f = fixture();
+  const firstTurn = await engage(f);
+  assert.deepEqual(firstTurn.reports.at(-1), {
+    route: "codex:messages:first", fallbackTo: "codex:first", redirect: first.marker, attemptOrder: 2,
+  });
+  assert.equal(f.quota.readiness(primaryScope), "exhausted");
+  await f.start("another conversation");
+  assert.deepEqual(f.calls, ["primary", "first", "first"]);
+  assert.deepEqual(f.warnings, [{
+    route: "anthropic", redirect: rule.marker, attemptOrder: 1, fallbackReason: "limit", cooldownUntil: 60_000,
+  }]);
+});
+
+test("parallel primary replies for one limit emit only one warning", async () => {
+  const f = fixture();
+  const firstReply = await f.start();
+  const secondReply = await f.start("another conversation");
+  assert.ok(firstReply.head?.(trigger));
+  assert.ok(secondReply.head?.(trigger));
+  close(firstReply.res, 429);
+  close(secondReply.res, 429);
+  assert.deepEqual(f.warnings.map(line => line.fallbackReason), ["limit"]);
+});
+
+test("a leg fault without a head frees its probe before the origin reply", async () => {
+  const f = fixture();
+  f.quota.fail({ ...limit, scope: firstScope });
+  f.advance(60_000);
+  f.setReply(() => { throw new Error("leg fault"); });
+  const { res, reports } = await engage(f);
+  assert.deepEqual(f.calls, ["primary", "first"]);
+  assert.equal(res.statusCode, 429);
+  assert.equal(reports.at(-1)?.route, "anthropic");
+  assert.equal(f.quota.readiness(firstScope), "eligible-for-retry");
+});
+
+test("a tool result keeps its pin while a boundary request can take the probe", async () => {
+  const f = fixture();
+  await engage(f);
+  f.advance(60_000);
+  await f.start("start", toolResult);
+  const probe = await f.start("start", "next");
+  await f.start("other");
+  assert.deepEqual(f.calls, ["primary", "first", "first", "primary", "first"]);
+  close(probe.res, 204);
+  await f.start("start", toolResult);
+  assert.equal(f.calls.at(-1), "primary");
+  assert.deepEqual(f.warnings.map(line => line.fallbackReason), ["limit", "probe", "returned"]);
+});
+
+test("a pinned tool result skips its fallback in cooldown and does not probe the primary", async () => {
+  const f = fixture();
+  await engage(f);
+  f.advance(60_000);
+  f.quota.fail({ ...limit, scope: firstScope });
+  await f.start("start", toolResult);
+  assert.equal(f.calls.at(-1), "second");
+  assert.equal(f.quota.readiness(primaryScope), "eligible-for-retry");
+});
+
+test("a failed direct fallback does not dispatch another leg", async () => {
+  const f = fixture();
+  f.unsigned.add(first.provider);
+  f.quota.fail({ ...limit, scope: primaryScope });
+  f.setReply(res => close(res, 403));
+  const { res } = await f.start();
+  assert.equal(res.statusCode, 403);
+  assert.deepEqual(f.calls, ["second"]);
+});
+
+test("a fallback limit cools down only its scope with a one-hour cap", async () => {
+  const f = fixture();
+  f.setReply((res, observe) => {
+    observe?.({ ...limit, retryAt: 86_400_000 });
+    close(res, 429);
+  });
+  const { res } = await engage(f);
+  assert.equal(res.statusCode, 429);
+  f.advance(3_599_999);
+  assert.equal(f.quota.readiness(firstScope), "exhausted");
+  assert.equal(f.quota.readiness(secondScope), "unknown");
+  f.advance(1);
+  assert.equal(f.quota.readiness(firstScope), "eligible-for-retry");
+  assert.deepEqual(f.warnings.map(line => line.fallbackReason), ["limit", "fallback_limit"]);
+});
+
+test("a non-trigger reply cannot open a translated leg", async () => {
+  const f = fixture();
+  const { head, res } = await f.start();
+  assert.ok(head);
+  assert.equal(head({ status: 429, rawHeaders: ["anthropic-ratelimit-unified-status", "allowed"] }), undefined);
+  close(res, 429);
+  assert.deepEqual(f.calls, ["primary"]);
+  assert.equal(f.quota.readiness(primaryScope), "unknown");
+});
+
+test("an out-of-scope path forwards without a hook even during cooldown", async () => {
+  const f = fixture();
+  f.quota.fail({ ...limit, scope: primaryScope });
+  const result = await f.start("start", undefined, "/v1/messages/count_tokens");
+  assert.equal(result.head, undefined);
+  assert.deepEqual(f.calls, ["primary"]);
+});
+
+test("a conversation key fault cannot start a fallback or stop the origin relay", async () => {
+  const f = fixture();
+  f.quota.fail({ ...limit, scope: primaryScope });
+  const message = `[{"type":"text","text":"x","nested":${"[".repeat(12_000)}0${"]".repeat(12_000)}}]`;
+  const parsed: unknown = JSON.parse(message);
+  const body = Buffer.from(`{"model":"source","messages":[{"role":"user","content":${message}}]}`);
+  const request = await f.start(parsed, undefined, "/v1/messages", body);
+  assert.equal(request.head, undefined);
+  assert.deepEqual(f.calls, ["primary"]);
+});
+
+test("all skipped entries during cooldown result in one hookless primary dispatch", async () => {
+  const f = fixture();
+  f.quota.fail({ ...limit, scope: primaryScope });
+  f.unsigned.add(first.provider);
+  f.unsigned.add(second.provider);
+  const request = await f.start();
+  assert.deepEqual(f.calls, ["primary"]);
+  assert.equal(request.head, undefined);
+});
+
+test("an unread trigger body never takes a fallback probe", async () => {
+  const f = fixture();
+  f.quota.fail({ ...limit, scope: firstScope });
+  f.advance(60_000);
+  const request = await f.start();
+  assert.ok(request.head?.(trigger));
+  assert.equal(f.quota.readiness(firstScope), "eligible-for-retry");
+  close(request.res, 429);
+  assert.deepEqual(f.calls, ["primary"]);
+});
+
+test("a client close before takeover prevents dispatch and leaves the fallback probe free", async () => {
+  const f = fixture();
+  f.quota.fail({ ...limit, scope: firstScope });
+  f.advance(60_000);
+  const request = await f.start();
+  const takeover = request.head?.(trigger);
+  assert.ok(takeover);
+  request.res.destroy();
+  close(request.res);
+  await takeover({ replay: () => assert.fail("closed client must not get a reply") });
+  assert.deepEqual(f.calls, ["primary"]);
+  assert.equal(f.quota.readiness(firstScope), "eligible-for-retry");
+});
+
+test("the origin reply wins if a fallback becomes unavailable during capture", async () => {
+  const f = fixture();
+  const request = await f.start();
+  const takeover = request.head?.(trigger);
+  assert.ok(takeover);
+  f.unsigned.add(first.provider);
+  f.unsigned.add(second.provider);
+  let replays = 0;
+  await takeover({ replay: () => { replays++; close(request.res, 429); } });
+  assert.equal(replays, 1);
+  assert.deepEqual(f.calls, ["primary"]);
+});
+
+test("a normal success that closes after a parallel limit cannot end the cooldown", async () => {
+  const f = fixture();
+  const slow = await f.start("slow");
+  await engage(f);
+  close(slow.res, 200);
+  assert.equal(f.quota.readiness(primaryScope), "exhausted");
+});
+
+test("a non-limit probe error restores cooldown, but a close without a head frees the probe", async () => {
+  const f = fixture();
+  await engage(f);
+  f.advance(60_000);
+  const aborted = await f.start("start", "continue");
+  assert.equal(f.quota.readiness(primaryScope), "probing");
+  close(aborted.res);
+  assert.equal(f.quota.readiness(primaryScope), "eligible-for-retry");
+  const failed = await f.start("start", "continue");
+  close(failed.res, 500);
+  assert.equal(f.quota.readiness(primaryScope), "exhausted");
+});
+
+test("a quota fault before fallback admission leaves the client on the origin reply", async () => {
+  const f = fixture();
+  const request = await f.start();
+  const takeover = request.head?.(trigger);
+  assert.ok(takeover);
+  const reserve = f.quota.reserve.bind(f.quota);
+  f.quota.reserve = (scope, reservation) => {
+    if (scope.product === "model-fallback") throw new Error("quota_store_full");
+    return reserve(scope, reservation);
+  };
+  await takeover({ replay: () => close(request.res, 429) });
+  assert.deepEqual(f.calls, ["primary"]);
+  assert.equal(request.res.statusCode, 429);
+  assert.equal(f.quota.readiness(firstScope), "unknown");
+});

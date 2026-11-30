@@ -205,6 +205,10 @@ export class QuotaStore {
     return "exhausted";
   }
 
+  cooldownUntil(scope: AllowanceScope): number | undefined {
+    return this.scopes.get(scopeKey(scope))?.nextRetry;
+  }
+
   ownsProbe(scope: AllowanceScope, reservation: symbol): boolean {
     return this.scopes.get(scopeKey(scope))?.probing === reservation;
   }
