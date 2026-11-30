@@ -119,7 +119,8 @@ async function run(): Promise<void> {
     return;
   }
   const decode = async (response: Response) => {
-    assert.ok(response.ok && response.headers.get("content-type")?.startsWith("text/event-stream"));
+    // Use a fixed message so Node does not read source text for this assertion.
+    assert.ok(response.ok && response.headers.get("content-type")?.startsWith("text/event-stream"), "Expected a successful event stream.");
     const stream = await readCapped(response, MAX_REPLY);
     assert.ok(stream.includes("event: message_stop\n"));
     const folded = aggregateFrames(stream.split("\n\n"), "cursor");
