@@ -479,7 +479,7 @@ describe("runDoctor — model redirects", () => {
   const liveCodexRule = { kind: "on", source, provider: "codex", id: "gpt-6.2-sol", metered: false };
 
   const redirectDoctor = async (
-    modelRedirects: Readonly<Record<string, { target: string; enabled?: boolean; metered?: true }>>,
+    modelRedirects: Readonly<Record<string, unknown>>,
     live?: unknown,
     overrides: Partial<DoctorIO> = {},
   ) => {
@@ -493,6 +493,53 @@ describe("runDoctor — model redirects", () => {
     }, configuredProviders);
     return { config, code, output: lines.join("\n") };
   };
+
+  const primaryRule = { [source]: { primary: "anthropic", fallbacks: [
+    { target: "codex:sol" }, { target: "together:fixture/fallback", metered: true },
+  ] } };
+
+  it("lists the file fallbacks in order but ignores live readiness for the restart hint", async () => {
+    const { code, output } = await redirectDoctor(primaryRule, [
+      { kind: "primary", source, enabled: true, fallbacks: 2, state: "probing" },
+    ], { togetherKeyReader: {
+      ...refusingProviderDeps([]).together, env: { [TOGETHER_API_KEY_ENV]: "fixture-only-key" }, platform: "linux",
+    } });
+    assert.equal(code, 0);
+    assert.match(output, /^  redirect:\s+claude-opus-5-5 → anthropic; fallbacks: codex:gpt-6\.2-sol, together:fixture\/fallback \(metered\)$/m);
+    assert.doesNotMatch(output, /restart the relay/);
+  });
+
+  it("gives a restart hint when the live fallback count differs", async () => {
+    const { output } = await redirectDoctor(primaryRule, [
+      { kind: "primary", source, enabled: true, fallbacks: 1, state: "ready" },
+    ]);
+    assert.match(output, /^  live redirect:\s+claude-opus-5-5 \(1 fallback\)$/m);
+    assert.match(output, /restart the relay/);
+  });
+
+  it("requires credentials for each active fallback but not for an off rule", async () => {
+    const enabled = await redirectDoctor(primaryRule);
+    assert.equal(enabled.code, 1);
+    assert.match(enabled.output, /together auth:\s+UNAVAILABLE/);
+    const off = await redirectDoctor({ [source]: { ...primaryRule[source], enabled: false } });
+    assert.equal(off.code, 0);
+    assert.match(off.output, /together auth:\s+unconfigured/);
+  });
+
+  it("reports an invalid fallback with the startup error and does not probe its inactive provider", async (t) => {
+    const tlsConnect = t.mock.fn(async (_host: string): Promise<TlsStatus> => ({ kind: "reachable" }));
+    const storeCalls: string[] = [];
+    const { code, output, config } = await redirectDoctor({ [source]: { primary: "anthropic", fallbacks: [
+      { target: "kimi:kimi-for-coding" },
+    ] } }, undefined, { tlsConnect, kimiStore: refusingProviderDeps(storeCalls).kimi });
+    const built = buildTestDeps(config, { log: () => {} });
+    assert.equal(built.ok, false);
+    assert.equal(code, 1);
+    assert.equal(output.match(/^  redirect:\s+FAIL \((.+)\)$/m)?.[1], built.error);
+    assert.match(built.error, /fallbacks\.0: target provider is inactive/);
+    assert.deepEqual(storeCalls, []);
+    assert.equal(tlsConnect.mock.calls.some(({ arguments: [host] }) => host.includes("kimi")), false);
+  });
 
   it("shows an off rule without requiring its target to resolve", async () => {
     const { code, output } = await redirectDoctor({ [source]: { target: "retired:model", enabled: false } });
