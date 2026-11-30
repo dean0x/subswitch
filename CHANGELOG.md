@@ -11,6 +11,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Add `primary` rules in `modelRedirects` to keep Anthropic as the first choice and list up to three fallback targets.
   Each paid fallback requires its own `metered: true`. The relay keeps the fallback for tool turns and checks recovery on a user text turn.
   Only a specific Anthropic 429 starts fallback. The limit signature has no live confirmation yet.
+  The relay returns the fallback error without another hop. A recognized Codex limit puts that fallback in cooldown.
+  The relay skips that target until the cooldown ends. Together and Kimi do not record limits for this rule.
+  An ordinary 403 or 500 can leave the same fallback eligible for the next request.
   The serve banner, doctor, health and logs show fallback details.
 
 ### Fixed

@@ -423,7 +423,7 @@ Set `evidence_dir` to the real, absolute path of a private directory that only y
   npm run probe:fallback -- --dry-run --evidence-root "$evidence_dir"
   ```
 
-- **Live check (TP-78):** Wait for the release owner's approval. Install Claude Code and sign in to Claude Code and Codex CLI.
+- **Live return check:** Wait for the release owner's approval. Install Claude Code and sign in to Claude Code and Codex CLI.
   Run the command in a terminal. Type the cap phrase at the prompt. The probe refuses to run in CI.
 
   ```sh
@@ -439,7 +439,7 @@ The probe uses the subscription credentials only at the upstream transports.
 The `fallback-<mode>-<id>.json` file contains only the route, attempt order, fallback target and status for each verified request.
 A dry pass does not confirm the live return or the limit signature.
 
-**Passive capture (TP-79):** In normal use, wait for a real Anthropic limit reply.
+**Passive limit capture:** In normal use, wait for a real Anthropic limit reply.
 Set `limit_dir` to the relay port's private limit directory. By default, use `~/.cache/subswitch/limits/<port>`.
 Use its real, absolute path. Run this command after the release owner's approval:
 
@@ -449,7 +449,7 @@ npm run probe:fallback -- --capture "$limit_dir" "$evidence_dir/fallback-limit.j
 
 The command makes no network request. It selects the first retained Anthropic passthrough 429.
 It saves only the `anthropic-ratelimit-unified*` header names and values. It does not save the body or overwrite a file.
-Do not use the synthetic reply from TP-78 to confirm the real limit signature.
+Do not use the synthetic reply from the live return check to confirm the real limit signature.
 
 ## Explicit Messages route probe
 

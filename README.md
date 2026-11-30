@@ -150,7 +150,9 @@ After a fallback succeeds, the next tool turn tries that target first.
 A new user text turn with no tool result tries Anthropic again if it is ready or can accept a recovery probe.
 If Anthropic is still unavailable, that turn uses list order. It can move from a later fallback to an earlier one.
 If all fallbacks are skipped, the relay uses Anthropic.
-A failed fallback shows its own error. The relay does not try another fallback in the same request.
+The relay returns the fallback error without another hop.
+Only a recognized Codex limit starts a cooldown for a ready fallback. The relay skips that target until the cooldown ends.
+Together and Kimi do not record limits for this rule. An ordinary 403 or 500 can leave the same fallback eligible for the next request.
 If no fallback can serve after an Anthropic limit, the client gets the original Anthropic reply.
 The relay caps fallback cooldowns at one hour. A restart clears cooldowns and conversation pins.
 Use **one account per relay**. Two Anthropic sign-ins share the same cooldown for a source model.
