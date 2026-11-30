@@ -55,6 +55,7 @@
     "probe:kimi": "tsx e2e/gates/kimi-live-check.ts",
     "probe:cursor": "npm run build && tsx e2e/gates/cursor-live-check.ts",
     "probe:redirect": "tsx e2e/gates/redirect-live-check.ts",
+    "probe:explicit-messages": "tsx e2e/gates/explicit-messages-live-check.ts",
     "check": "npm run typecheck && npm run test",
     "build": "tsc -p tsconfig.build.json",
     "prepack": "npm run build",

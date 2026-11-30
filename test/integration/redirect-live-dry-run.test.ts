@@ -14,7 +14,7 @@ const entry = new URL("../../e2e/gates/redirect-live-check.ts", import.meta.url)
 const pkg = new URL("../../package.json", import.meta.url);
 const probe = async () => {
   assert.ok(existsSync(entry), "The redirect gate must provide a dry run.");
-  return import("../../e2e/gates/redirect-live-check.js");
+  return { ...await import("../../e2e/gates/redirect-live-check.js"), ...await import("../../e2e/gates/live-check-shared.js") };
 };
 const answerCheck = async () => {
   const { checkResult } = await probe();
