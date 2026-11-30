@@ -4,16 +4,18 @@ import { isPlainObject } from "../../src/plain-object.js";
 import { respondJson } from "../../src/provider-transport.js";
 import type { ServerDeps } from "../../src/server.js";
 import { closeWithCompletion, type NativeProcessResult } from "./native-process.js";
-import { copyFile, lstat, mkdtemp, realpath } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { copyFile, lstat, mkdtemp, realpath, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { isAbsolute, join, normalize } from "node:path";
 import { createInterface } from "node:readline";
+import { z } from "zod";
 import { err, ok, type Result } from "../../src/result.js";
 
 export type Mode = "dry-run" | "live";
 export interface LiveArguments { readonly mode: Mode; readonly evidenceRoot: string }
 
-const PRIVATE_SEGMENTS: ReadonlySet<string> = new Set([".claude", ".codex", ".kimi-code", ".kimi", ".ssh", ".gnupg"]);
+const PRIVATE_SEGMENTS: ReadonlySet<string> = new Set([".claude", ".codex", ".cursor", ".kimi-code", ".kimi", ".ssh", ".gnupg"]);
 const plainAbsolute = (path: string): boolean => isAbsolute(path) && normalize(path) === path &&
   !/[\x00-\x1f\x7f]/.test(path) && !path.split("/").some((part) => PRIVATE_SEGMENTS.has(part));
 const MODE_FLAGS: ReadonlyMap<string, Mode> = new Map([["--dry-run", "dry-run"], ["--live", "live"]]);
@@ -44,6 +46,25 @@ export async function confirmLive(io: GateIO, phrase: string): Promise<Result<vo
   return answer?.trim() === phrase ? ok(undefined) : err("phrase_mismatch");
 }
 
+export interface MainIO extends GateIO {
+  out(line: string): void;
+  run(args: LiveArguments): Promise<boolean>;
+}
+
+export async function gatedMain(args: readonly string[], io: MainIO, phrase: string,
+  beforeLive?: () => Promise<Result<void, string>>): Promise<number> {
+  const refuse = (code: string): number => { io.out(JSON.stringify({ success: false, code })); return 2; };
+  const parsed = parseArguments(args);
+  if (parsed === undefined) return refuse("invalid_input");
+  if (parsed.mode === "live") {
+    const gate = await confirmLive(io, phrase);
+    if (!gate.ok) return refuse(gate.error);
+    const ready = await beforeLive?.();
+    if (ready?.ok === false) return refuse(ready.error);
+  }
+  return (await io.run(parsed)) ? 0 : 1;
+}
+
 export const askLine = (prompt: string): Promise<string | undefined> => new Promise((resolve) => {
   const terminal = createInterface({ input: process.stdin, output: process.stdout, terminal: true });
   const timer = setTimeout(() => terminal.close(), 120_000);
@@ -51,15 +72,65 @@ export const askLine = (prompt: string): Promise<string | undefined> => new Prom
   terminal.question(prompt, (answer) => { resolve(answer.slice(0, 512)); terminal.close(); });
 });
 
-export const prepareClientFolder = async (scratch: string, repo: string): Promise<Result<string, "client_folder_failed">> => {
+export const createReadFixture = (): { readonly packageJson: string; readonly readOutput: string } => {
+  const packageJson = JSON.stringify({ name: `probe-${randomUUID()}` });
+  // Claude Code 2.1.332 Read prefixes a one-line file with its line number and a tab.
+  return { packageJson, readOutput: `1\t${packageJson}` };
+};
+
+/** Use the probe fixture if supplied. Otherwise copy the repo package file. */
+export const prepareClientFolder = async (scratch: string, repo: string, packageJson?: string): Promise<Result<string, "client_folder_failed">> => {
   try {
     const folder = await mkdtemp(join(scratch, "client-"));
-    await copyFile(join(repo, "package.json"), join(folder, "package.json"));
+    const path = join(folder, "package.json");
+    if (packageJson === undefined) await copyFile(join(repo, "package.json"), path);
+    else await writeFile(path, packageJson, { mode: 0o600, flag: "wx" });
     return ok(folder);
   } catch {
     return err("client_folder_failed");
   }
 };
+
+const MAX_TOOL_RESULT_BYTES = 4 * 1024;
+const CacheControl = z.strictObject({ type: z.literal("ephemeral"), ttl: z.enum(["5m", "1h"]).optional(),
+  scope: z.enum(["global", "organization"]).optional() });
+const TextResult = z.strictObject({ type: z.literal("text"), text: z.string(), cache_control: CacheControl.optional() });
+const ToolResult = z.strictObject({ type: z.literal("tool_result"), tool_use_id: z.string().regex(/^[\w-]+$/),
+  content: z.union([z.string(), z.tuple([TextResult])]), is_error: z.literal(false).optional(), cache_control: CacheControl.optional() });
+
+/** Check all tool results, not just the first result or the most recent turn. */
+export function checkToolResults(body: Record<string, unknown>, expected: string | undefined): Result<boolean, "broken_cap"> {
+  const messages = body["messages"];
+  if (!Array.isArray(messages)) return err("broken_cap");
+  let found = false;
+  for (const message of messages) {
+    if (!isPlainObject(message)) return err("broken_cap");
+    const content = message["content"];
+    if (typeof content === "string") continue;
+    if (!Array.isArray(content)) return err("broken_cap");
+    for (const block of content) {
+      if (!isPlainObject(block)) return err("broken_cap");
+      if (block["type"] !== "tool_result") continue;
+      if (expected === undefined || Buffer.byteLength(JSON.stringify(block)) > MAX_TOOL_RESULT_BYTES) return err("broken_cap");
+      const parsed = ToolResult.safeParse(block);
+      if (!parsed.success) return err("broken_cap");
+      const value = parsed.data.content;
+      if ((typeof value === "string" ? value : value[0].text) !== expected) return err("broken_cap");
+      found = true;
+    }
+  }
+  return ok(found);
+}
+
+/** Neither the harness nor run-action loads a user or project config in a dry run. */
+export async function dryConfigEnv(scratch: string, home: string, temp: string, port: number): Promise<Record<string, string>> {
+  const config = join(scratch, "dry-config.json");
+  await writeFile(config, JSON.stringify({ port }), { mode: 0o600, flag: "wx" });
+  return { PATH: process.env["PATH"] ?? "/usr/bin:/bin", HOME: home, XDG_CONFIG_HOME: join(home, ".config"),
+    XDG_CACHE_HOME: join(home, ".cache"), TMPDIR: temp, LANG: "C", SUBSWITCH_CONFIG: config };
+}
+
+export const actionsDirectory = (home: string): string => join(home, ".cache", "subswitch", "actions");
 
 export const freePort = (): Promise<number> => new Promise((resolve, reject) => {
   const probe = createServer();
@@ -70,6 +141,18 @@ export const freePort = (): Promise<number> => new Promise((resolve, reject) => 
   });
 });
 
+/** Native Claude Code controls shared by the live checks. */
+export const claudeClientEnv = (maxOutputTokens: number): Readonly<Record<string, string>> => ({
+  CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(maxOutputTokens), CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+});
+
+export const claudePrintArgs = (options: { readonly tools: string; readonly allowedTools: string;
+  readonly model: string }): string[] => [
+  "--print", "--setting-sources", "", "--settings", '{"disableAllHooks":true}', "--disable-slash-commands",
+  "--strict-mcp-config", "--no-session-persistence", "--tools", options.tools, "--allowedTools", options.allowedTools,
+  "--permission-mode", "dontAsk", "--model", options.model, "--effort", "low", "--output-format", "json",
+];
+
 /** Require a real folder that only its owner can write. */
 export const privateFolder = async (path: string): Promise<boolean> => {
   try {
@@ -79,6 +162,21 @@ export const privateFolder = async (path: string): Promise<boolean> => {
   } catch {
     return false;
   }
+};
+
+export const readCapped = async (response: Response, limit: number): Promise<string> => {
+  const reader = response.body?.getReader();
+  if (reader === undefined) return "";
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (let step = 0; step < 65_536 && size <= limit; step++) {
+    const { done, value } = await reader.read();
+    if (done) return Buffer.concat(chunks).toString("utf8");
+    size += value.byteLength;
+    chunks.push(value);
+  }
+  await reader.cancel();
+  return "";
 };
 
 /** A fixed class of child output. The report never holds the raw text. */

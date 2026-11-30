@@ -39,7 +39,10 @@ const fixture = () => {
   const coordinator = createFallbackCoordinator({ quota, clock, signedIn: provider => !unsigned.has(provider),
     logger: { log: (level, event, fields) => { if (level === "warn" && event === "model_fallback" && fields) warnings.push(fields); } },
     forwardAnthropic: (_req, res, _body, hooks) => { calls.push("primary"); if (hooks) heads.set(res, hooks); },
-    providers: { codex: { handleMessages }, kimi: { handleMessages }, together: { handleMessages } },
+    providers: {
+      codex: { handleMessages }, kimi: { handleMessages }, together: { handleMessages },
+      cursor: { handleMessages }, gemini: { handleMessages },
+    },
   });
   const start = async (text: unknown = "start", continuation?: unknown, url = "/v1/messages", body?: Buffer) => {
     const req = new IncomingMessage(new Socket());

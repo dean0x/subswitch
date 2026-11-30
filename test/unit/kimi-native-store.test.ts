@@ -223,23 +223,23 @@ describe("Kimi native store: CLI lock", () => {
 
   for (const change of ["replaced by a successor", "renewed by its owner"] as const) {
     it(`never removes a stale-looking lock that is ${change} during the stale check`, async (t) => {
-      const home = await kimiHome(t);
+      t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+      let ownerInode: number | undefined;
+      const home = await kimiHome(t, { beforeStaleLockRecheck: async () => {
+        if (change === "replaced by a successor") await takeOver(home.lock);
+        // Keep the lock older than the stale limit. A freshness check alone must not pass this test.
+        const updated = new Date(Date.now() - 8_000);
+        await utimes(home.lock, updated, updated);
+        ownerInode = (await lstat(home.lock)).ino;
+        // End the wait after the recheck. A later attempt could reclaim the changed lock.
+        t.mock.timers.tick(6_000);
+      } });
       await staleLock(home);
-      let ran = false;
-      const pending = home.store.withLease(signal(), async () => { ran = true; });
-      await delay(30);
-      if (change === "replaced by a successor") await takeOver(home.lock);
-      else {
-        const now = new Date();
-        await utimes(home.lock, now, now);
-      }
-      const owner = await lstat(home.lock);
-      await delay(250);
-      assert.equal((await lstat(home.lock)).ino, owner.ino, "the new owner keeps its lock");
-      assert.equal(ran, false);
-      await rm(home.lock, { recursive: true });
-      await pending;
-      assert.equal(ran, true);
+
+      await rejectsWith(home.store.withLease(signal(), async () => "ran"), "lock_busy");
+
+      assert.notEqual(ownerInode, undefined, "the store checks the stale lock again");
+      assert.equal((await lstat(home.lock)).ino, ownerInode, "the owner keeps its lock");
     });
   }
 

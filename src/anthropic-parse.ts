@@ -31,7 +31,7 @@ export const MODEL_SNIFF_BYTES = 8 * 1024;
  *   - The three alternation arms are mutually exclusive: `[^"\\\x00-\x1f]` matches
  *     any printable non-special character; `\\["\\/bfnrt]` matches escape sequences;
  *     `\\u[0-9a-fA-F]{4}` matches Unicode escapes.  No arm overlaps another.
- *   - The byte window bounds the captured string, including an invalid Together id.
+ *   - The byte window bounds the captured string, including an invalid qualified ID.
  *
  * Intentional divergence from JSON.parse on duplicate top-level `model` keys: this
  * regex takes the FIRST occurrence; JSON.parse takes the LAST.  This case is only
@@ -46,7 +46,7 @@ const MODEL_SNIFF_REGEX =
  *
  * Returns the unescaped model name string on a match, or `undefined` when:
  *   - the buffer does not begin with `{"model": ...`,
- *   - the value exceeds 200 characters and has no Together qualifier,
+ *   - the value exceeds 200 characters and has no Cursor, Together or Gemini qualifier,
  *   - the captured literal is malformed JSON (JSON.parse throws), or
  *   - the buffer is empty.
  *

@@ -8,8 +8,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- Add `target` rules in `modelRedirects` to send an exact Claude Code model name to Codex, Kimi or Together.
-  Run `subswitch doctor` before you restart the relay. Together targets require `metered: true`.
 - Add `primary` rules in `modelRedirects` to keep Anthropic as the first choice and list up to three fallback targets.
   Each paid fallback requires its own `metered: true`. The relay keeps the fallback for tool turns and checks recovery on a user text turn.
   Only a specific Anthropic 429 starts fallback. The limit signature has no live confirmation yet.
@@ -17,8 +15,39 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- Explicit Messages routes from Claude Code keep later text-only system entries in place, with their role and content unchanged.
 - Explicit routes treat a Codex `usage_limit_reached` HTTP 429 as a quota limit.
+
+## [0.10.0] - 2026-11-30
+
+### Added
+
+- **Opt-in Gemini route for Claude Code on macOS.** The route lists nine Hydrogen, Neon, and Carbon IDs.
+  It uses the User-Agent and request fields from the agy 1.5.20 capture.
+  On 2026-11-29, a live check through Subswitch verified the `loadCodeAssist` bootstrap and one streamed reply on `gemini-4-hydrogen-low`.
+  Only a check with the real Claude Code client and a fake Google server verified a subagent turn with a `Read` tool round trip.
+  A live subagent check stopped on the Google free-tier quota.
+
+  The `gemini-4-hydrogen-medium`, `gemini-4-hydrogen-high`, and `gemini-4-hydrogen-xhigh` models use the same wire format as `gemini-4-hydrogen-low`.
+  No live Subswitch check used those three models.
+  No live Subswitch check used the Neon or Carbon models on paid plans.
+
+  The code maps a Gemini quota reply with `RESOURCE_EXHAUSTED` from a generate request to HTTP 429 `rate_limit_error` for Claude Code.
+  The fixed text is “Gemini has no quota for this request. Retry later.”
+
+- **Cursor CLI route for Claude Code (opt-in).** Set `providers.cursor` in your user
+  config and use `cursor:<model-id>` with your Cursor CLI sign-in. Models outside
+  the base pool need `providers.cursor.allowPaidModels: true`. The route supports
+  streamed and JSON replies and tool-result continuation. The Codex client does not
+  use this route. See [Cursor (CLI)](README.md#cursor-cli) for setup and limits.
+- Set `modelRedirects` in the user config to send an exact Claude Code model name to Codex, Kimi or Together.
+  Run `subswitch doctor` before you restart the relay. Together rules require `metered: true`.
+  A live check covered one Codex target (`codex:gpt-6.2-sol`) with one main turn and one subagent turn.
+  The Kimi and Together targets had no live check.
+
+### Fixed
+
+- Explicit Messages routes from Claude Code keep later text-only system entries in place, with their role and content unchanged.
+  This fix had no live check. Tests and a simulated probe cover it.
 
 ## [0.9.1] - 2026-11-29
 
@@ -30,7 +59,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- The release workflow publishes with npm trusted publishing. No npm token is used.
 - The Kimi docs state the result of the first capped live check (2026-11-29). Only
   `kimi-for-coding` had a live check. The README Known limitations section gives the result.
 

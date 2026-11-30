@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Logger } from "./logger.js";
 import type { LimitObservation } from "./limit-observation.js";
-import { appendRotatingPrivateFile } from "./private-file.js";
+import { PrivateJsonlWriter } from "./private-jsonl-writer.js";
 
 const FILE_BYTES = 2 * 1024 * 1024;
 const FILES = 4;
@@ -21,51 +21,29 @@ export function limitDirectory(
 }
 /** Asynchronous bounded private artifacts. Disk failure never blocks inference. */
 export class LimitRecorder {
-  private pending = Promise.resolve();
-  private queued = 0;
-  private warned = false;
+  private readonly writer: PrivateJsonlWriter;
   private readonly tasks = new Set<Promise<void>>();
-  constructor(
-    readonly directory: string,
-    private readonly logger: Logger,
-  ) {}
-  readonly record = (observation: LimitObservation): void => {
-    const line = JSON.stringify(observation) + "\n";
-    if (Buffer.byteLength(line) > RECORD_BYTES || this.queued >= 32) {
-      this.warn("limit_recording_dropped");
-      return;
-    }
-    this.queued++;
-    this.pending = this.pending
-      .then(() => this.append(line))
-      .catch(() => this.warn("limit_recording_unavailable"))
-      .finally(() => this.queued--);
-  };
-  private warn(code: string): void {
-    if (this.warned) return;
-    this.warned = true;
-    try {
-      this.logger.log("warn", code);
-    } catch {
-      /* Diagnostics remain optional. */
-    }
-  }
-  private append(line: string): Promise<void> {
-    return appendRotatingPrivateFile({
-      directory: this.directory,
+  constructor(readonly directory: string, logger: Logger) {
+    this.writer = new PrivateJsonlWriter({
+      directory,
       stem: "events",
-      extension: "jsonl",
       maxBytes: FILE_BYTES,
       fileCount: FILES,
-    }, line);
+      recordBytes: RECORD_BYTES,
+      droppedCode: "limit_recording_dropped",
+      unavailableCode: "limit_recording_unavailable",
+    }, logger);
   }
+  readonly record = (observation: LimitObservation): void => {
+    this.writer.record(observation);
+  };
   readonly track = (task: Promise<void>): void => {
     this.tasks.add(task);
     void task.finally(() => this.tasks.delete(task)).catch(() => undefined);
   };
   async flush(): Promise<void> {
     await Promise.allSettled([...this.tasks]);
-    await this.pending;
+    await this.writer.flush();
   }
 }
 export function withLimitRecorder(

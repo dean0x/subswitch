@@ -28,13 +28,14 @@ update to the newest commit before reporting.
 subswitch is a **loopback-only development proxy**. Its intended clients are the developer's own tools on the same machine.
 It connects Claude Code to `api.anthropic.com` and the Codex backend.
 It uses the paid Together AI API for direct `together:` requests and active redirects to Together.
-The Kimi coding API requires a `providers.kimi` block. All upstream connections use TLS.
+The Kimi coding API requires a `providers.kimi` block. The relay's HTTP upstreams use TLS.
+The Cursor route requires a `providers.cursor` block and uses the signed-in Cursor CLI.
 
 Defense-in-depth controls built into the proxy:
 
 - **Loopback binding.** The server binds `127.0.0.1` and does not listen on other interfaces.
   Claude Code uses a plain HTTP local URL. Client traffic to subswitch stays on the machine.
-  Each upstream leg uses TLS.
+  The Cursor CLI connects to Cursor directly.
   Loopback is not authentication. The relay has no local token.
   Any local process that can reach the port can use the relay, including paid Together requests.
   See [Together AI API key](#together-ai-api-key).
@@ -144,7 +145,7 @@ See [production acceptance](e2e/gates/production-parity.md).
 
 ## Together AI API key
 
-The Together AI route is the only paid destination. Together bills each request per
+The Together AI route is the only paid API-key destination. Together bills each request per
 token to the user's own API key. A `together:<model-id>` request can use the key.
 A [model redirect](README.md#model-redirect) to Together can also use it and requires `metered: true`.
 No other destination or fallback uses the key.
@@ -254,3 +255,20 @@ and they use the user's Kimi plan. Each Kimi request sends the conversation to K
 with tool results (which can hold file contents) and images. Kimi's terms and data
 policies apply. Kimi thinking stays in bounded process memory and is never sent to the
 client.
+
+## Cursor CLI sign-in
+
+The Cursor route is off by default. The whole `providers.cursor` block loads only from
+user config or a file that `SUBSWITCH_CONFIG` names. SubSwitch does not start the CLI
+without the block. The CLI uses your Cursor sign-in. SubSwitch does not read or renew it.
+
+**Local access and data.** Any local process that can reach the relay can use the route.
+Models outside the base pool can incur charges if `providers.cursor.allowPaidModels` is true.
+The CLI sends prompts, system text, tool definitions, and tool results to Cursor.
+The CLI controls which local files it sends to Cursor. SubSwitch cannot prevent the CLI
+from sending files that your account can read.
+
+**Local files.** SubSwitch removes the private config folder with its chat workspace.
+The CLI can keep chat data under the Cursor home. The `agent mcp enable` approval stays
+under your home, outside the workspace config. SubSwitch cannot remove either.
+See [Cursor data and local access](README.md#cursor-data-and-local-access).

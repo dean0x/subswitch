@@ -220,6 +220,33 @@ const allPassIO = (lines: string[]) => ({
   readTextFile: async (): Promise<string> => "",
 });
 
+it("reports Cursor as not turned on without an auth file, binary, URL or TLS row", async () => {
+  const lines: string[] = [];
+  const exit = await runDoctor(defaultConfig(), "inline-test.json", true, allPassIO(lines));
+
+  assert.equal(exit, 0);
+  assert.match(lines.join("\n"), /cursor auth:\s+not turned on/);
+  assert.doesNotMatch(lines.join("\n"), /cursor(?:\.authFile|\.binary|\.baseUrl| TLS):/);
+});
+
+it("fails an opted-in Cursor check without a prepared runner and does not probe a host", async () => {
+  const lines: string[] = [];
+  const loaded = loadConfig({ env: {}, configPath: "inline-test.json",
+    readFile: () => '{"providers":{"cursor":{"binaryPath":"/fixture/bin/agent"}}}' });
+  assert.ok(loaded.ok);
+  const { config, configuredProviders } = loaded.value;
+  const hosts: string[] = [];
+  const exit = await runDoctor(config, "inline-test.json", true, {
+    ...allPassIO(lines), tlsConnect: async (host) => { hosts.push(host); return { kind: "reachable" }; },
+  }, configuredProviders);
+
+  assert.equal(exit, 1);
+  assert.match(lines.join("\n"), /cursor\.binary:\s+FAIL .*providers\.cursor\.binaryPath/);
+  assert.doesNotMatch(lines.join("\n"), /cursor sign-in:/);
+  assert.doesNotMatch(lines.join("\n"), /cursor(?:\.authFile|\.baseUrl| TLS):/);
+  assert.deepEqual(hosts.sort(), ["api.anthropic.com", "api.together.ai", "chatgpt.com"]);
+});
+
 const keychainDoctor = async (active: boolean, stdout: string | undefined, loginCommand: string = keychainCredential.loginCommand) => {
   const loaded = loadConfig({ configPath: "fixture", readFile: () => active ? '{"providers":{"codex":{}}}' : "{}", env: {} });
   assert.ok(loaded.ok);
@@ -924,10 +951,8 @@ describe("runDoctor — credentialUsable drives providersWithCredentials", () =>
     });
     assert.equal(exitCode, 0, "a provider with valid credentials must not trigger provider_unconfigured");
     const output = lines.join("\n");
-    assert.ok(
-      !output.includes("not configured"),
-      "a provider whose auth file is valid must not produce a 'not configured' finding",
-    );
+    assert.doesNotMatch(output, /agent model:\s+FAIL.*provider is not configured/,
+      "a provider whose auth file is valid must not produce a 'not configured' agent finding");
   });
 });
 

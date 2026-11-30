@@ -1,6 +1,7 @@
 import { withCredential, type CredentialKindTable, type ProviderRuntimeConfig, type RoutingDestination } from "./config.js";
 import type { RedirectTable, redirectSummary } from "./model-redirect.js";
 import type { ProviderId } from "./models.js";
+import { GEMINI_TERMS } from "./gemini-constants.js";
 
 const BANNER_HOST: CredentialKindTable<string> = {
   "api-key": ({ baseUrl }) => new URL(baseUrl).hostname,
@@ -12,6 +13,7 @@ const BANNER_HOST: CredentialKindTable<string> = {
       return baseUrl;
     }
   },
+  "cli-signin": () => "Cursor CLI",
 };
 
 export const formatProviderBanner = (id: ProviderId, modelCount: number, credential: ProviderRuntimeConfig): string => {
@@ -20,7 +22,8 @@ export const formatProviderBanner = (id: ProviderId, modelCount: number, credent
     const host = withCredential(credential, BANNER_HOST);
     suffix = host !== "" ? `  → ${host}` : "";
   }
-  return `  ${id.padEnd(8)}  ${modelCount} model${modelCount === 1 ? "" : "s"}${suffix}`;
+  const terms = id === "gemini" && credential.active ? `\n  ${GEMINI_TERMS}` : "";
+  return `  ${id.padEnd(8)}  ${modelCount} model${modelCount === 1 ? "" : "s"}${suffix}${terms}`;
 };
 
 type RedirectEntry = ReturnType<typeof redirectSummary>[number] | RedirectTable["rules"][number];

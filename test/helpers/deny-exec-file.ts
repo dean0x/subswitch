@@ -12,7 +12,8 @@
  * If SUBSWITCH_TEST_EXEC_ALLOW holds a JSON array of strings, spawn, spawnSync, execFile
  * and execFileSync can start this Node binary (process.execPath) with those exact arguments.
  * The preload logs each such call as "allowed <function> <file>". It refuses all other
- * calls to the seven replacements.
+ * calls to the seven replacements. SUBSWITCH_TEST_CURSOR_FAKE=1 permits only spawn of
+ * the fake Cursor executable next to the test log.
  *
  * If SUBSWITCH_TEST_FS_WATCH names a folder, the preload also logs each call of the file
  * functions in fs-path-recorder.ts at or inside that folder as "<module>.<function> <path>".
@@ -20,6 +21,7 @@
  */
 import { appendFileSync } from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
+import { dirname, join } from "node:path";
 import { recordFsPaths } from "./fs-path-recorder.js";
 
 const log = process.env["SUBSWITCH_TEST_EXEC_LOG"];
@@ -42,9 +44,12 @@ type Denied = (typeof DENIED)[number];
 /** The functions that take a program file and an argument array. Only these can be allowed. */
 const ALLOWABLE: ReadonlySet<Denied> = new Set(["spawn", "spawnSync", "execFile", "execFileSync"]);
 
-const isAllowed = (name: Denied, file: unknown, args: unknown): boolean =>
-  allowArgs !== undefined && ALLOWABLE.has(name) && file === process.execPath && Array.isArray(args) &&
-  args.length === allowArgs.length && args.every((arg, index) => arg === allowArgs[index]);
+const cursorFake = process.env["SUBSWITCH_TEST_CURSOR_FAKE"] === "1" ? join(dirname(log), "fake-cursor-agent") : undefined;
+const isAllowed = (name: Denied, file: unknown, args: unknown): boolean => {
+  if (cursorFake !== undefined && file === cursorFake && name === "spawn") return true;
+  return allowArgs !== undefined && ALLOWABLE.has(name) && file === process.execPath && Array.isArray(args) &&
+    args.length === allowArgs.length && args.every((arg, index) => arg === allowArgs[index]);
+};
 
 type Starter = (file: unknown, args?: unknown, ...rest: unknown[]) => unknown;
 const childProcess: Record<Denied, Starter> = createRequire(import.meta.url)("node:child_process");
@@ -58,6 +63,17 @@ for (const name of DENIED) {
     appendFileSync(log, `${name} ${String(file)}\n`);
     throw new Error(`${name} is disabled in this test process`);
   };
+}
+// Doctor tests can exercise the macOS branch without a real TLS or Keychain call.
+if (process.env["SUBSWITCH_TEST_OFFLINE_DARWIN"] === "1") {
+  Object.defineProperty(process, "platform", { value: "darwin" });
+  const tls: typeof import("node:tls") = createRequire(import.meta.url)("node:tls");
+  const { Socket }: typeof import("node:net") = createRequire(import.meta.url)("node:net");
+  Object.defineProperty(tls, "connect", { value: () => {
+    const socket = new Socket();
+    queueMicrotask(() => socket.destroy(new Error("TLS is disabled in this test process")));
+    return socket;
+  } });
 }
 // Copy the replacements into the ESM named exports, which src modules import.
 syncBuiltinESMExports();

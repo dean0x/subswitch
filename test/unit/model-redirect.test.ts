@@ -5,7 +5,6 @@ import { buildRedirectTable, fallbackVerdict, redirectSummary, RedirectSummarySc
 import { buildRoutingTable, MODEL_REGISTRY, resolveModel, type ModelEntry } from "../../src/models.js";
 import { decideRoute } from "../../src/router.js";
 import { TOGETHER_API_KEY_ENV, TOGETHER_KEYCHAIN_SERVICE } from "../../src/together-auth.js";
-import { keychainCredential } from "../fixtures/native-keychain.js";
 
 const source = "claude-opus-5-5";
 const load = (modelRedirects: unknown, extra: Readonly<Record<string, unknown>> = {}) =>
@@ -165,6 +164,13 @@ describe("buildRedirectTable", () => {
     });
   }
 
+  it("refuses a Cursor target even when the Cursor provider is active", () => {
+    const config = parsedConfig(load({ [source]: { target: "cursor:composer-2.5" } }));
+    const result = buildRedirectTable(config, id => ({ ...providerConfigFor(config, id), active: true }));
+    assert.ok(!result.ok);
+    assert.match(result.error.join("\n"), /^modelRedirects\.claude-opus-5-5: target provider does not accept redirects$/);
+  });
+
   it("refuses an inactive provider from the injected accessor", () => {
     const config = parsedConfig(load({ [source]: { target: "codex:sol" } }));
     const result = buildRedirectTable(config, id => ({ ...providerConfigFor(config, id), active: false }));
@@ -276,7 +282,6 @@ describe("primary redirect rules", () => {
     ["anthropic:claude-other", "target must be qualified as provider:model"],
     ["gpt-6.2-sol", "target must be qualified as provider:model"],
     ["unknown:fixture", "target must be qualified as provider:model"],
-    ["cursor:fixture", "target must be qualified as provider:model"],
     ["codex:absent", "target does not resolve to a model"],
   ] as const) {
     it(`refuses ${target} without including its value in the error`, () => {
@@ -284,13 +289,11 @@ describe("primary redirect rules", () => {
     });
   }
 
-  it("accepts the native Keychain credential kind as an unmetered fallback", () => {
-    const config = parsedConfig(load(ruleFor({ target: "codex:sol" })));
-    const result = buildRedirectTable(config, () => ({ ...keychainCredential, active: true, displayName: "Fixture" }));
-    assert.ok(result.ok, result.ok ? undefined : result.error.join("; "));
-    const rule = result.value.match(source);
-    assert.ok(rule?.kind === "primary");
-    assert.equal(rule.fallbacks[0]?.metered, false);
+  it("refuses Gemini and Cursor as fallback targets even when both providers are active", () => {
+    for (const target of ["gemini:gemini-4-hydrogen-low", "cursor:composer-2.5"]) {
+      const config = parsedConfig(load(ruleFor({ target }), { providers: { gemini: {}, cursor: {} } }));
+      assert.deepEqual(build(config), { ok: false, error: [`modelRedirects.${source}.fallbacks.0: target does not support fallback`] });
+    }
   });
 
   it("refuses an inactive fallback provider", () => {

@@ -2,6 +2,7 @@
 // No external dependencies — a parser for one `model:` line does not warrant one.
 
 import { MODEL_REGISTRY, isReservedAnthropicName, type RoutingTable, type ModelEntry, resolveModel } from "./models.js";
+import { CURSOR_POOL_MODEL_IDS } from "./cursor-models.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -20,7 +21,7 @@ interface AgentFindingBase {
    * previously lived in three places (this doc comment, doctor's failures++ calls,
    * and a Set in the tests) with nothing keeping them in agreement. (applies PF-006)
    */
-  readonly severity: "fail" | "info";
+  readonly severity: "fail" | "info" | "warn";
 }
 
 /**
@@ -74,6 +75,7 @@ export type AgentFinding =
       readonly kind: "provider_unconfigured";
       readonly canonical: string;
     })
+  | (AgentFindingBase & { readonly kind: "cursor_paid_model"; readonly severity: "warn" })
   /** Resolves to a preview model — excluded from family alias derivation. */
   | (AgentFindingBase & {
       readonly kind: "preview_only";
@@ -169,6 +171,7 @@ export const parseFrontmatterModel = (text: string): string | undefined => {
  * @param configuredProviders Set of provider ids that have credentials available.
  * @param registry           Model registry — injectable for testing retired/preview kinds.
  * @param keyRequiredProviders Providers whose pin fails without a credential.
+ * @param cursorPaidModels Whether Cursor is opted in and permits models outside its base pool.
  *
  * Finding kinds (in resolution order):
  * - unresolvable  (fail): resolveModel returns "unresolved" or "invalid_qualified".
@@ -176,6 +179,7 @@ export const parseFrontmatterModel = (text: string): string | undefined => {
  * - unknown_provider (info): resolveModel returns "unknown_qualifier". Informational because
  *   subswitch forwards the request to Anthropic unchanged — the qualifier does not block
  *   the request; only `ambiguous` stays "fail" because that conflict is subswitch-derived.
+ * - cursor_paid_model (warn): a Cursor pin is outside the base pool and paid models are on.
  * - retired       (info): resolves to a registry entry marked retired.
  * - provider_unconfigured (info, or fail for a provider in keyRequiredProviders): resolves ok
  *   but provider is not in configuredProviders.
@@ -187,6 +191,7 @@ export const checkAgentModels = (
   configuredProviders: ReadonlySet<string>,
   registry: readonly ModelEntry[] = MODEL_REGISTRY,
   keyRequiredProviders: ReadonlySet<string> = new Set(),
+  cursorPaidModels = false,
 ): readonly AgentFinding[] => {
   const findings: AgentFinding[] = [];
 
@@ -216,6 +221,10 @@ export const checkAgentModels = (
 
       case "resolved": {
         const { target } = resolution;
+        if (target.provider === "cursor" && cursorPaidModels && !CURSOR_POOL_MODEL_IDS.has(target.id)) {
+          findings.push({ file: path, model, kind: "cursor_paid_model", severity: "warn" });
+          break;
+        }
         const entry = registry.find((e) => e.id === target.id);
 
         if (entry?.retired === true) {

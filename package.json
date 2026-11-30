@@ -1,6 +1,6 @@
 {
   "name": "subswitch",
-  "version": "0.9.1",
+  "version": "0.10.0",
   "type": "module",
   "description": "Local subscription-routing proxy for native Claude Code and Codex sub-agents. Model-based routing with native tool execution.",
   "bin": {
@@ -53,6 +53,8 @@
     "probe:native-codex": "tsx e2e/gates/native-codex.ts",
     "probe:native-claude": "tsx e2e/gates/native-claude.ts",
     "probe:kimi": "tsx e2e/gates/kimi-live-check.ts",
+    "probe:cursor": "npm run build && tsx e2e/gates/cursor-live-check.ts",
+    "probe:gemini": "tsx e2e/gates/gemini-live-check.ts",
     "probe:redirect": "tsx e2e/gates/redirect-live-check.ts",
     "probe:fallback": "tsx e2e/gates/fallback-live-check.ts",
     "probe:explicit-messages": "tsx e2e/gates/explicit-messages-live-check.ts",
