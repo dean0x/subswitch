@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { readFile, readdir } from "node:fs/promises";
 import { resolve } from "node:path";
 import assert from "node:assert/strict";
@@ -20,6 +21,8 @@ const paid = model === "cursor:grok-4.7-high";
 const prompt = args.at(-1);
 const MAX_REPLY = 256 * 1024;
 const PAID_TRIES = 3;
+const scenarioPath = resolve("..", "cursor-test-scenario");
+const scenarioType = z.enum(["paid-cap", "auth", "endpoint", "loopback_cap", "claude_cap", "after_stop", "body"]);
 const reply = (text: string, failed = false): void => {
   process.stdout.write(JSON.stringify({ result: text, is_error: failed }));
   process.exitCode = failed ? 1 : 0;
@@ -43,13 +46,36 @@ async function run(): Promise<void> {
     "--permission-mode", "dontAsk", "--model", model, "--effort", "low", "--output-format", "json", "--max-turns", read ? "2" : "1",
     read ? "Call the Read tool of the subswitch_cursor_bridge MCP server once. Set its file_path argument to the absolute path of package.json in Claude Code's working directory. Use no other argument. Use no built-in tool. Return only the name field." :
       "Reply with the single word ready."]);
-  const post = (path: "/v1/messages" | "/v1/messages/count_tokens", body: object) => fetch(`${base}${path}?beta=true`, {
-    method: "POST", redirect: "error", signal: AbortSignal.timeout(95_000),
-    headers: { "content-type": "application/json", authorization: `Bearer ${admission}` }, body: JSON.stringify(body),
+  const post = (path: "/v1/messages" | "/v1/messages/count_tokens" | "/fixture", body: object,
+    options: { readonly authorized?: boolean; readonly signal?: AbortSignal } = {}) => fetch(`${base}${path}?beta=true`, {
+    method: "POST", redirect: "error", signal: options.signal === undefined ? AbortSignal.timeout(95_000) :
+      AbortSignal.any([options.signal, AbortSignal.timeout(95_000)]),
+    headers: { "content-type": "application/json", ...(options.authorized === false ? {} : { authorization: `Bearer ${admission}` }) },
+    body: JSON.stringify(body),
   });
   const sideModel = "claude-haiku-5-5";
   const messages = [{ role: "user", content: prompt }];
+  // Only integration tests put a scenario beside the client folder.
+  const scenario = existsSync(scenarioPath) ? scenarioType.parse(await readFile(scenarioPath, "utf8")) : undefined;
+  const checked = async (response: Response, status: number): Promise<void> => {
+    assert.equal(response.status, status);
+    await readCapped(response, MAX_REPLY);
+  };
   if (!paid && !read) {
+    if (scenario === "auth" || scenario === "endpoint" || scenario === "body") {
+      await checked(await post(scenario === "endpoint" ? "/fixture" : "/v1/messages",
+        { model, messages, max_tokens: 256, stream: scenario !== "body" }, { authorized: scenario !== "auth" }), scenario === "auth" ? 403 : 400);
+      reply("ready");
+      return;
+    }
+    if (scenario === "claude_cap" || scenario === "loopback_cap") {
+      const limit = scenario === "claude_cap" ? 8 : 24;
+      const body = { model: scenario === "claude_cap" ? sideModel : model, messages };
+      for (let count = 0; count < limit; count++) await checked(await post("/v1/messages/count_tokens", body), 200);
+      await checked(await post("/v1/messages/count_tokens", body), 400);
+      reply("ready");
+      return;
+    }
     const count = await post("/v1/messages/count_tokens", { model: sideModel, messages });
     assert.equal(count.status, 200);
     await readCapped(count, MAX_REPLY);
@@ -60,6 +86,19 @@ async function run(): Promise<void> {
   const body = { model, messages, max_tokens: 256, stream: true, ...(read ? { tools: [{ name: "Read", description: "Read one file.",
     input_schema: { type: "object", properties: { file_path: { type: "string" }, offset: { type: "integer" }, limit: { type: "integer" },
       pages: { type: "string" } }, required: ["file_path"] } }] } : {}) };
+  if (read && scenario === "after_stop") {
+    const pending = new AbortController();
+    try {
+      // The fake CLI sends text but holds the first reply open.
+      const first = await post("/v1/messages", body, { signal: pending.signal });
+      assert.equal(first.status, 200);
+      await checked(await post("/v1/messages", body), 400);
+    } finally {
+      pending.abort();
+    }
+    reply("ready");
+    return;
+  }
   const first = await post("/v1/messages", body);
   if (paid) {
     // Claude Code retries the refused request (run 12 sent it 3 times). Each try gets the same refusal.
@@ -70,7 +109,12 @@ async function run(): Promise<void> {
       assert.equal(await readCapped(response, MAX_REPLY), toAnthropicErrorBody(failure.type, failure.text));
     };
     await refused(first);
-    for (let retry = 1; retry < PAID_TRIES; retry++) await refused(await post("/v1/messages", body));
+    const tries = scenario === "paid-cap" ? 5 : PAID_TRIES;
+    for (let retry = 1; retry < tries; retry++) {
+      const response = await post("/v1/messages", body);
+      if (scenario === "paid-cap" && retry === 4) await checked(response, 400);
+      else await refused(response);
+    }
     reply(failure.text, true);
     return;
   }

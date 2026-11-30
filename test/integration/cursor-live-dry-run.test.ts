@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync } from "node:fs";
+import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { mkdtemp, mkdir, readFile, readdir, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { it, type TestContext } from "node:test";
 import { main, runCheck } from "../../e2e/gates/cursor-live-check.js";
 import { assistant, claudeReadText, init, liveTool, mcp, result, tool } from "../fixtures/cursor-events.js";
@@ -18,7 +18,11 @@ const quiet = (cursorRequests: number) => ({ cursorRequests, legEvent: null, rep
 const paidShape = { stream: "true", messages: 1, roles: ["user"], blocks: { text: 1, toolUse: 0, toolResult: 0, other: 0 } };
 const READ_SCHEMA = { offset: "integer", limit: "integer", pages: "string" };
 const readFact = (fields: Record<string, string>, exactPath: boolean) => ({ fields, schema: READ_SCHEMA, exactPath });
-type Variant = "builtin" | "extra-read" | "read-input" | "read-type" | "read-path" | "read-extra";
+const refusalScenarios = ["auth", "endpoint", "loopback_cap", "claude_cap", "after_stop", "body"] as const;
+type ClientScenario = (typeof refusalScenarios)[number] | "paid-cap";
+type Variant = "builtin" | "extra-read" | "read-input" | "read-type" | "read-path" | "read-extra" | ClientScenario;
+const isClientScenario = (variant: Variant): variant is ClientScenario =>
+  variant === "paid-cap" || refusalScenarios.some((reason) => reason === variant);
 const READ_INPUTS: Readonly<Partial<Record<Variant, Record<string, unknown>>>> = {
   "read-input": { file_path: "./package.json", encoding: "utf8" },
   "read-type": { file_path: "./package.json", limit: "5" },
@@ -39,10 +43,11 @@ const fixture = async (t: TestContext, variant?: Variant) => {
     [plain]: { events: variant === "builtin" ? [init, tool("readToolCall", "fixture-read"),
       tool("readToolCall", "fixture-read", {}, { error: { errorMessage: "Permission denied" } }), assistant("ready"), result]
       : [init, assistant("ready"), result] },
-    [ask.slice(-128)]: { sessionId, events: [init,
-      liveTool("mcpToolCall", "fixture-request", mcp("Read", (variant === undefined ? undefined : READ_INPUTS[variant]) ??
-        { file_path: "./package.json" })),
-      ...(variant === "extra-read" ? [liveTool("mcpToolCall", "fixture-extra", mcp("Read", { file_path: "./package.json" }))] : [])], hold: true },
+    [ask.slice(-128)]: variant === "after_stop" ? { events: [init, assistant("ready")], hold: true } : {
+      sessionId, events: [init,
+        liveTool("mcpToolCall", "fixture-request", mcp("Read", (variant === undefined ? undefined : READ_INPUTS[variant]) ??
+          { file_path: "./package.json" })),
+        ...(variant === "extra-read" ? [liveTool("mcpToolCall", "fixture-extra", mcp("Read", { file_path: "./package.json" }))] : [])], hold: true },
     [JSON.stringify({ content: claudeReadText(await readFile(packageFile, "utf8")) }).slice(-128)]: {
       sessionId, events: [init, assistant("subswitch"), result] },
   } });
@@ -53,6 +58,9 @@ const fixture = async (t: TestContext, variant?: Variant) => {
     const client = line.slice("Client folder: ".length);
     assert.deepEqual(readdirSync(client), ["package.json"]);
     assert.equal(readFileSync(join(client, "package.json"), "utf8"), readFileSync(new URL("../../package.json", import.meta.url), "utf8"));
+    if (variant !== undefined && isClientScenario(variant)) {
+      writeFileSync(join(dirname(client), "cursor-test-scenario"), variant, { mode: 0o600, flag: "wx" });
+    }
   };
   const run = () => main(["--dry-run", "--evidence-root", evidence], {
     env: { CI: "true" }, stdinIsTTY: false, stdoutIsTTY: false,
@@ -108,6 +116,32 @@ it("uses only the fake CLI, verifies a tool resume, and writes only fixed report
   assert.ok(scratch);
   await assert.rejects(readdir(join(scratch, "..")), { code: "ENOENT" });
 });
+
+it("admits four paid requests and refuses the fifth without more CLI starts", async (t) => {
+  const site = await fixture(t, "paid-cap");
+  const code = await site.run();
+  const report = await site.report();
+  assert.ok(Array.isArray(report));
+  const [, toolStep, paid] = report;
+  assert.deepEqual({ code, step: paid?.step, requests: paid?.diagnosis.cursorRequests, outcome: paid?.outcome,
+    firstRefusal: paid?.refusals.first, cliStarts: paid?.cliStarts }, {
+    code: 1, step: "paid_refusal", requests: 4, outcome: "start_cap", firstRefusal: "admission_cap", cliStarts: toolStep?.cliStarts,
+  });
+});
+
+for (const reason of refusalScenarios) {
+  it(`reports ${reason} as the first client refusal`, async (t) => {
+    const site = await fixture(t, reason);
+    const code = await site.run();
+    const report = await site.report();
+    assert.ok(Array.isArray(report));
+    assert.equal(code, 1);
+    const step = report.at(-1);
+    assert.equal(step?.step, reason === "after_stop" ? "tool_round_trip" : "plain_stream");
+    assert.equal(step?.refusals.first, reason);
+    assert.deepEqual(step?.client, answered);
+  });
+}
 
 it("stops the check on a non-bridge tool event and does not retry", async (t) => {
   const site = await fixture(t, "builtin");
