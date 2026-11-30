@@ -1,0 +1,327 @@
+import assert from "node:assert/strict";
+import http from "node:http";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { it, type TestContext } from "node:test";
+import { createConsoleLogger } from "../../src/logger.js";
+import type { LimitObservation } from "../../src/limit-observation.js";
+import { systemClock } from "../../src/routing/clock.js";
+import { QuotaStore } from "../../src/routing/quota-store.js";
+import { RoutingError } from "../../src/routing/routing-types.js";
+import { TOGETHER_API_KEY_ENV } from "../../src/together-auth.js";
+import { textTurn } from "../fixtures/together/streams.js";
+import {
+  makeAccessToken, makeAuthFileContent, rawHttpRequest, sseHandler, startFakeUpstream, startSubswitch,
+  type UpstreamHandler,
+} from "./fake-upstreams.js";
+
+const source = "claude-opus-5-5";
+const codex = "codex:gpt-6.2-sol";
+const together = "together:fixture/fallback";
+const modelRedirects = { [source]: { primary: "anthropic", fallbacks: [{ target: codex }, { target: together, metered: true }] } };
+const firstTurn = [{ role: "user", content: "fixture private prompt" }];
+const toolTurn = [...firstTurn,
+  { role: "assistant", content: [{ type: "tool_use", id: "toolu_fixture", name: "Lookup", input: {} }] },
+  { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_fixture", content: "result" }] },
+];
+const requestBody = (messages: readonly unknown[] = firstTurn) => JSON.stringify({ model: source, max_tokens: 64, messages });
+const originBody = "{ \"type\": \"error\", \"error\": { \"type\": \"rate_limit_error\" } }\n";
+const limitHeaders = {
+  "content-type": "application/json", "anthropic-ratelimit-unified-status": "rejected", "request-id": "fixture-origin-id",
+};
+const limited: UpstreamHandler = (_req, res) => res.writeHead(429, limitHeaders).end(originBody);
+
+const fixture = async (t: TestContext, options: {
+  origin?: UpstreamHandler; codexReply?: UpstreamHandler;
+  codexFile?: boolean; redirects?: unknown; window?: number; codexOnly?: boolean; onLog?: (line: string) => void;
+} = {}) => {
+  const anthropic = await startFakeUpstream(options.origin ?? limited);
+  t.after(anthropic.close);
+  const sse = await readFile(new URL("../fixtures/response/text-only.sse", import.meta.url), "utf8");
+  const codexUpstream = await startFakeUpstream(options.codexReply ?? sseHandler(sse));
+  t.after(codexUpstream.close);
+  const togetherUpstream = await startFakeUpstream(sseHandler(textTurn("stop")));
+  t.after(togetherUpstream.close);
+  const authDir = await mkdtemp(join(tmpdir(), "subswitch-fallback-"));
+  t.after(() => rm(authDir, { recursive: true, force: true }));
+  const authFile = join(authDir, "test-auth.json");
+  const access = makeAccessToken(Date.now() + 3_600_000);
+  if (options.codexFile !== false) await writeFile(authFile, makeAuthFileContent(access), { mode: 0o600 });
+  const logs: string[] = [];
+  const limits: LimitObservation[] = [];
+  const proxy = await startSubswitch({
+    modelRedirects: options.redirects ?? (options.codexOnly ? { [source]: { primary: "anthropic", fallbacks: [{ target: codex }] } } : modelRedirects),
+    anthropic: { baseUrl: anthropic.url },
+    providers: {
+      codex: { baseUrl: codexUpstream.url, oauthTokenUrl: `${codexUpstream.url}/token`, authFile },
+      together: { baseUrl: `${togetherUpstream.url}/v1` },
+    },
+    codexIngress: { enabled: true, apiBaseUrl: `${codexUpstream.url}/v1`, subscriptionBaseUrl: `${codexUpstream.url}/backend-api/codex` },
+    limits: { maxBufferedBodyBytes: options.window },
+  }, {
+    logger: {
+      ...createConsoleLogger("info", line => { logs.push(line); options.onLog?.(line); }),
+      recordLimit: observation => limits.push(observation),
+    },
+    providerDeps: { together: {
+      env: { [TOGETHER_API_KEY_ENV]: "fixture-only-key" }, platform: "linux",
+      exec: async () => assert.fail("Unexpected Keychain call"), setTimer: () => () => {},
+    } },
+  });
+  t.after(proxy.close);
+  const post = (body = requestBody(), path = "/v1/messages") => rawHttpRequest(`${proxy.url}${path}`, {
+    method: "POST", body: Buffer.from(body), rawHeaders: ["Content-Type", "application/json"],
+  });
+  return { anthropic, codexUpstream, togetherUpstream, proxy, post, logs, limits, access, authFile };
+};
+
+it("serves a rejected origin 429 through the canonical fallback and logs only route data", async (t) => {
+  const rig = await fixture(t);
+  const reply = await rig.post();
+  assert.equal(reply.status, 200);
+  assert.match(reply.body.toString(), /"model":"gpt-6\.2-sol"/);
+  assert.equal(reply.rawHeaders.some(header => /anthropic-ratelimit|request-id|fixture-origin-id/i.test(header)), false);
+  assert.deepEqual([rig.anthropic.requests.length, rig.codexUpstream.requests.length, rig.togetherUpstream.requests.length], [1, 1, 0]);
+  const complete = rig.logs.find(line => line.includes("event=request_complete") && line.includes("path=/v1/messages"));
+  assert.match(complete ?? "", /model=claude-opus-5-5 .*route=codex:messages:gpt-6\.2-sol redirect=claude-opus-5-5->codex:gpt-6\.2-sol/);
+  assert.match(complete ?? "", /attemptOrder=2/);
+  assert.match(complete ?? "", /fallbackTo=codex:gpt-6\.2-sol/);
+  assert.doesNotMatch(rig.logs.join("\n"), /fixture private prompt/);
+  assert.deepEqual(rig.limits.map(({ status, headers }) => [status, headers["anthropic-ratelimit-unified-status"]]), [[429, "rejected"]]);
+  assert.deepEqual(rig.logs.filter(line => line.includes("event=model_redirect_metered")), [
+    `level=warn event=model_redirect_metered model=${source}->${together}`,
+  ]);
+});
+
+it("uses the canonical fallback model in a streamed reply", async (t) => {
+  const rig = await fixture(t);
+  const body = JSON.stringify({ model: source, max_tokens: 64, messages: firstTurn, stream: true });
+  const response = await rig.post(body);
+  assert.equal(response.status, 200);
+  assert.match(response.body.toString(), /"model":"gpt-6\.2-sol"/);
+});
+
+for (const event of [
+  { type: "error", message: "opaque-stream-marker" },
+  { type: "response.failed", response: { id: "resp_fixture", error: { message: "opaque-stream-marker" } } },
+]) {
+  it(`keeps a fallback stream on its leg and omits ${event.type} error text`, async (t) => {
+    const rig = await fixture(t, { codexReply: sseHandler([
+      'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_fixture","model":"upstream-model"}}\n\n',
+      `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`,
+    ].join("")) });
+    const body = JSON.stringify({ model: source, max_tokens: 64, messages: firstTurn, stream: true });
+    const response = await rig.post(body);
+    assert.equal(response.status, 200);
+    assert.match(response.body.toString(), /event: message_start[\s\S]*event: error/);
+    assert.doesNotMatch(response.body.toString(), /opaque-stream-marker/);
+    assert.deepEqual([rig.anthropic.requests.length, rig.codexUpstream.requests.length, rig.togetherUpstream.requests.length], [1, 1, 0]);
+  });
+}
+
+it("skips a missing sign-in and serves the next fallback", async (t) => {
+  const rig = await fixture(t, { codexFile: false });
+  assert.equal((await rig.post()).status, 200);
+  assert.deepEqual([rig.codexUpstream.requests.length, rig.togetherUpstream.requests.length], [0, 1]);
+});
+
+it("replays the exact origin error when all fallbacks are unavailable", async (t) => {
+  const rig = await fixture(t, { codexFile: false, codexOnly: true });
+  const original = await rig.post();
+  assert.equal(original.status, 429);
+  assert.equal(original.body.toString(), originBody);
+  assert.ok(original.rawHeaders.includes("fixture-origin-id"));
+  await writeFile(rig.authFile, makeAuthFileContent(rig.access), { mode: 0o600 });
+  assert.equal((await rig.post()).status, 200);
+  assert.deepEqual([rig.anthropic.requests.length, rig.codexUpstream.requests.length], [1, 1]);
+});
+
+it("returns a fallback's own limit without another hop and skips that leg on the next tool turn", async (t) => {
+  let fakeAccess = "";
+  const rig = await fixture(t, { codexReply: (_req, res, _body, index) => {
+    if (index === 0) {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end('event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed","output":[]}}\n\n');
+      return;
+    }
+    res.writeHead(429, { "content-type": "application/json", "retry-after": "120" });
+    res.end(JSON.stringify({ error: { type: "usage_limit_reached", message: `opaque-marker ${fakeAccess}` } }));
+  } });
+  fakeAccess = rig.access;
+  assert.equal((await rig.post()).status, 200);
+  const failure = await rig.post(requestBody(toolTurn));
+  assert.equal(failure.status, 429);
+  assert.doesNotMatch(failure.body.toString(), /opaque-marker/);
+  assert.equal(failure.body.includes(fakeAccess), false);
+  assert.equal(rig.togetherUpstream.requests.length, 0);
+  assert.equal((await rig.post(requestBody(toolTurn))).status, 200);
+  assert.deepEqual([rig.anthropic.requests.length, rig.codexUpstream.requests.length, rig.togetherUpstream.requests.length], [1, 2, 1]);
+  const health = await (await fetch(`${rig.proxy.url}/__subswitch/health`)).text();
+  assert.doesNotMatch(health, /opaque-marker/);
+  assert.equal(health.includes(fakeAccess), false);
+  assert.equal(rig.logs.join("\n").includes(fakeAccess), false);
+  assert.doesNotMatch(rig.logs.join("\n"), /opaque-marker/);
+  assert.deepEqual(rig.logs.filter(line => line.includes("event=model_fallback")).map(line => line.match(/fallbackReason=\w+/)?.[0]), [
+    "fallbackReason=limit", "fallbackReason=fallback_limit",
+  ]);
+});
+
+it("forwards again without a hook when the primary is in cooldown and no fallback can run", async (t) => {
+  const rig = await fixture(t, { codexOnly: true });
+  assert.equal((await rig.post()).status, 200);
+  await rm(rig.authFile);
+  const reply = await rig.post();
+  assert.equal(reply.status, 429);
+  assert.equal(reply.body.toString(), originBody);
+  assert.deepEqual([rig.anthropic.requests.length, rig.codexUpstream.requests.length], [2, 1]);
+  assert.equal(rig.logs.filter(line => line.includes("event=model_fallback")).length, 1);
+});
+
+it("streams an over-window primary body unchanged even during cooldown", async (t) => {
+  const rig = await fixture(t, { window: 512 });
+  assert.equal((await rig.post()).status, 200);
+  const body = requestBody([{ role: "user", content: "x".repeat(1024) }]);
+  const reply = await rig.post(body);
+  assert.equal(reply.status, 429);
+  assert.equal(reply.body.toString(), originBody);
+  assert.equal(rig.anthropic.requests[1]?.body.toString(), body);
+  assert.deepEqual([rig.codexUpstream.requests.length, rig.togetherUpstream.requests.length], [1, 0]);
+});
+
+it("keeps the origin reply if a coordinator callback fails before takeover", async (t) => {
+  let faults = 0;
+  const rig = await fixture(t, { onLog: line => {
+    if (!line.includes("fallbackReason=limit")) return;
+    faults++;
+    throw new Error("fixture callback fault");
+  } });
+  const response = await rig.post();
+  assert.equal(faults, 1);
+  assert.equal(response.status, 429);
+  assert.equal(response.body.toString(), originBody);
+  assert.ok(response.rawHeaders.includes("fixture-origin-id"));
+  assert.deepEqual([rig.codexUpstream.requests.length, rig.togetherUpstream.requests.length], [0, 0]);
+});
+
+it("keeps the pin on a tool turn, then probes and returns at a text boundary", async (t) => {
+  let now = Date.now();
+  t.mock.method(systemClock, "now", () => now);
+  const rig = await fixture(t, { origin: (_req, res, body, index) => {
+    if (index === 0) res.writeHead(429, { ...limitHeaders, "retry-after": "10" }).end(originBody);
+    else res.end(body);
+  } });
+  assert.equal((await rig.post()).status, 200);
+  assert.equal((await rig.post()).status, 200);
+  assert.equal(rig.anthropic.requests.length, 1);
+  now += 10_001;
+  assert.equal((await rig.post(requestBody(toolTurn))).status, 200);
+  assert.deepEqual([rig.anthropic.requests.length, rig.codexUpstream.requests.length], [1, 3]);
+  const boundary = requestBody([...firstTurn, { role: "assistant", content: "Answer" }, { role: "user", content: "Next" }]);
+  assert.equal((await rig.post(boundary)).body.toString(), boundary);
+  assert.equal((await rig.post(requestBody(toolTurn))).body.toString(), requestBody(toolTurn));
+  assert.deepEqual([rig.anthropic.requests.length, rig.codexUpstream.requests.length], [3, 3]);
+  assert.deepEqual(rig.logs.filter(line => line.includes("event=model_fallback")).map(line => line.match(/fallbackReason=\w+/)?.[0]), [
+    "fallbackReason=limit", "fallbackReason=probe", "fallbackReason=returned",
+  ]);
+});
+
+it("releases the fallback path when the client closes during the origin limit body", async (t) => {
+  let seeLimit = (): void => {};
+  let closeOrigin = (): void => {};
+  const limitSeen = new Promise<void>(resolve => { seeLimit = resolve; });
+  const originClosed = new Promise<void>(resolve => { closeOrigin = resolve; });
+  const rig = await fixture(t, {
+    onLog: line => { if (line.includes("fallbackReason=limit")) seeLimit(); },
+    origin: (_req, res) => {
+      res.once("close", closeOrigin);
+      res.writeHead(429, limitHeaders).flushHeaders();
+    },
+  });
+  const client = http.request(`${rig.proxy.url}/v1/messages`, { method: "POST" });
+  client.on("error", () => {});
+  const clientClosed = new Promise<void>(resolve => client.once("close", resolve));
+  client.end(requestBody());
+  try {
+    await limitSeen;
+  } finally {
+    client.destroy();
+  }
+  await Promise.all([clientClosed, originClosed]);
+  assert.equal(rig.codexUpstream.requests.length, 0);
+  assert.equal((await rig.post()).status, 200);
+  assert.deepEqual([rig.anthropic.requests.length, rig.codexUpstream.requests.length], [1, 1]);
+});
+
+it("relays the captured origin reply when the quota store cannot admit a fallback", async (t) => {
+  const reserve = QuotaStore.prototype.reserve;
+  const attempted = t.mock.method(QuotaStore.prototype, "reserve", function (this: QuotaStore, ...args: Parameters<QuotaStore["reserve"]>) {
+    if (args[0].provider !== "claude") throw new RoutingError("quota_store_full", 503);
+    return reserve.apply(this, args);
+  });
+  const rig = await fixture(t);
+  const reply = await rig.post();
+  assert.equal(reply.status, 429);
+  assert.equal(reply.body.toString(), originBody);
+  assert.ok(reply.rawHeaders.includes("fixture-origin-id"));
+  assert.equal(attempted.mock.callCount(), 2);
+  assert.deepEqual([rig.codexUpstream.requests.length, rig.togetherUpstream.requests.length], [0, 0]);
+});
+
+it("relays a synthesized 502 without dispatch to a fallback", async (t) => {
+  const rig = await fixture(t, { origin: (_req, res) => res.destroy() });
+  const reply = await rig.post();
+  assert.equal(reply.status, 502);
+  assert.deepEqual([rig.anthropic.requests.length, rig.codexUpstream.requests.length, rig.togetherUpstream.requests.length], [1, 0, 0]);
+});
+
+it("preserves a primary 200 error stream and all its origin headers", async (t) => {
+  const body = 'event: error\ndata: {"type":"error"}\n\n';
+  const rig = await fixture(t, { origin: (_req, res) => res.writeHead(200, {
+    ...limitHeaders, "content-type": "text/event-stream",
+  }).end(body) });
+  for (const model of [source, "claude-unmatched"]) {
+    const reply = await rig.post(JSON.stringify({ model }));
+    assert.equal(reply.status, 200);
+    assert.equal(reply.body.toString(), body);
+    assert.ok(reply.rawHeaders.includes("fixture-origin-id"));
+  }
+  assert.deepEqual([rig.codexUpstream.requests.length, rig.togetherUpstream.requests.length], [0, 0]);
+});
+
+for (const [status, originHeaders] of [
+  [429, { "anthropic-ratelimit-unified-overage-status": "rejected" }],
+  [429, { "anthropic-ratelimit-unified-status": "allowed" }],
+  [429, { "anthropic-ratelimit-unified-status": ["rejected", "allowed"] }],
+  [529, limitHeaders], [500, limitHeaders], [401, limitHeaders], [403, limitHeaders], [400, limitHeaders],
+] satisfies Array<[number, http.OutgoingHttpHeaders]>) {
+  it(`relays non-trigger status ${status} with ${JSON.stringify(originHeaders)} unchanged`, async (t) => {
+    const rig = await fixture(t, { origin: (_req, res) => res.writeHead(status, {
+      ...originHeaders, "x-fixture": "origin",
+    }).end(originBody) });
+    const reply = await rig.post();
+    assert.equal(reply.status, status);
+    assert.equal(reply.body.toString(), originBody);
+    assert.ok(reply.rawHeaders.includes("x-fixture"));
+    assert.deepEqual([rig.codexUpstream.requests.length, rig.togetherUpstream.requests.length], [0, 0]);
+  });
+}
+
+it("does not apply the rule on messages subpaths, disabled rules, or Codex ingress", async (t) => {
+  const rig = await fixture(t, { codexReply: (_req, res, body) => res.end(body) });
+  for (const path of ["/v1/messages/count_tokens", "/v1/messages/other"]) {
+    const reply = await rig.post(requestBody(), path);
+    assert.equal(reply.status, 429);
+    assert.equal(reply.body.toString(), originBody);
+    assert.equal(rig.anthropic.requests.at(-1)?.url, path);
+    assert.equal(rig.anthropic.requests.at(-1)?.body.toString(), requestBody());
+  }
+  const codexReply = await rig.post(requestBody(), "/codex/v1/responses");
+  assert.equal(codexReply.status, 200);
+  assert.equal(codexReply.body.toString(), requestBody());
+  assert.equal(rig.logs.some(line => line.includes("path=/codex") && line.includes(" redirect=")), false);
+  assert.deepEqual([rig.anthropic.requests.length, rig.codexUpstream.requests.length, rig.togetherUpstream.requests.length], [2, 1, 0]);
+  const off = await fixture(t, { redirects: { [source]: { ...modelRedirects[source], enabled: false } } });
+  assert.equal((await off.post()).status, 429);
+  assert.deepEqual([off.codexUpstream.requests.length, off.togetherUpstream.requests.length], [0, 0]);
+});

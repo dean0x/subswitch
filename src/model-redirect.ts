@@ -148,6 +148,11 @@ export const buildRedirectTable = (
   return ok({ rules, uncatalogued, match: model => active.get(model) });
 };
 
+export const redirectTargets = (rule: RedirectRule): readonly FallbackTarget[] => {
+  if (rule.kind === "primary") return rule.fallbacks;
+  return rule.kind === "on" ? [rule] : [];
+};
+
 type Verdict = "dispatch" | "refuse";
 
 export const fallbackVerdict = (target: FallbackTarget, decision: Route): Verdict =>
@@ -181,9 +186,15 @@ export const RedirectSummarySchema = z.array(z.discriminatedUnion("kind", [
   }),
 ])).max(MAX_MODEL_REDIRECTS).readonly();
 
-export const redirectSummary = (table: RedirectTable): z.output<typeof RedirectSummarySchema> =>
+type RedirectSummary = z.output<typeof RedirectSummarySchema>;
+export type PrimaryRedirectState = NonNullable<Extract<RedirectSummary[number], { kind: "primary" }>["state"]>;
+
+export const redirectSummary = (table: RedirectTable, readiness?: (source: string) => PrimaryRedirectState): RedirectSummary =>
   table.rules.map(rule => {
-    if (rule.kind === "primary") return { kind: "primary", source: rule.source, enabled: true, fallbacks: rule.fallbacks.length };
+    if (rule.kind === "primary") return {
+      kind: "primary", source: rule.source, enabled: true, fallbacks: rule.fallbacks.length,
+      ...(readiness === undefined ? {} : { state: readiness(rule.source) }),
+    };
     if (rule.kind === "off") {
       if ("target" in rule) return { kind: "off", source: rule.source, target: rule.target };
       return { kind: "primary", source: rule.source, enabled: false, fallbacks: rule.fallbackCount };

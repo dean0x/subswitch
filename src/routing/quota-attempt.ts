@@ -37,7 +37,7 @@ export const recordScopeLimit = (
     ...(retryAt === undefined ? {} : { retryAt: Math.min(retryAt, maxRetryAt) }),
     windows: failure.windows.map(window => window.resetAt === undefined ? window
       : { ...window, resetAt: Math.min(window.resetAt, maxRetryAt) }),
-  }, reservation);
+  }, reservation, { preferRetryAt: true });
   return true;
 };
 

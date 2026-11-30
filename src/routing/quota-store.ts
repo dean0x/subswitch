@@ -94,7 +94,7 @@ export class QuotaStore {
     );
   }
 
-  fail(failure: ClassifiedFailure, reservation?: symbol): void {
+  fail(failure: ClassifiedFailure, reservation?: symbol, options?: { readonly preferRetryAt: boolean }): void {
     if (!failure.scope || !["quota", "rate_limit"].includes(failure.kind))
       return;
     if (failure.windows.length > 16)
@@ -110,10 +110,9 @@ export class QuotaStore {
       state.retryConstraint,
       failure.retryAt ?? 0,
     );
-    state.nextRetry = Math.max(
-      now + this.cooldown(state),
-      state.retryConstraint,
-    );
+    state.nextRetry = options?.preferRetryAt === true && failure.retryAt !== undefined
+      ? state.retryConstraint
+      : Math.max(now + this.cooldown(state), state.retryConstraint);
     state.failures++;
     for (const window of failure.windows) {
       if (!this.validWindow(window)) continue;

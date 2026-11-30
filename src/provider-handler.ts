@@ -27,6 +27,7 @@ export interface ProviderHandler {
     parsed: unknown,
     canonicalModel: string,
     observe?: UpstreamFailureObserver,
+    replyMode?: "fallback",
   ): Promise<void>;
   handleCountTokens(req: IncomingMessage, res: ServerResponse, rawBody: Buffer): void;
 }

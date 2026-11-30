@@ -160,7 +160,7 @@ export const createCodexHandler = <P extends ProviderId>(deps: CodexHandlerDeps<
   const transportConstants = codexTransportConstants(provider.userAgent);
 
   const handleMessages = async (_req: IncomingMessage, res: ServerResponse, _rawBody: Buffer, parsedBody: unknown, canonicalModel: string,
-    observe?: UpstreamFailureObserver): Promise<void> => {
+    observe?: UpstreamFailureObserver, replyMode?: "fallback"): Promise<void> => {
     // parsedBody is pre-parsed by the server (JSON.parse called once at the request level).
     // The handler must not call JSON.parse again — that would violate the P4 contract.
     const parsed = AnthropicRequestSchema.safeParse(parsedBody);
@@ -222,15 +222,15 @@ export const createCodexHandler = <P extends ProviderId>(deps: CodexHandlerDeps<
         const remediation = status === 401 ? authHint : "";
         return {
           ...upstreamStatusToAnthropicError(status),
-          message: `${providerId} upstream error (${status})${detail === "" ? "" : `: ${detail}`}${remediation}`,
+          message: `${providerId} upstream error (${status})${replyMode === "fallback" || detail === "" ? "" : `: ${detail}`}${remediation}`,
           ...(retryAfter !== null ? { headers: { "retry-after": retryAfter } } : {}),
         };
       },
       createTranslator: () => ({
         parser: createSseParser(provider.maxSseEventBytes),
         translator: createAnthropicSseTranslator({
-          // Use the canonical model when the upstream response omits it.
           model: request.model,
+          replyMode,
           logger,
           providerId,
           onReasoningItems: (callId, items) => cache.put(callId, items),

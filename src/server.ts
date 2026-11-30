@@ -14,7 +14,8 @@ import type { IncomingMessage, Server } from "node:http";
 import { toAnthropicErrorBody, SYNTHESIZED_HEADER, SYNTHESIZED_MARKER } from "./errors.js";
 import { applyInboundPolicy, hostGateVerdict, SERVER_TUNING } from "./inbound-policy.js";
 import { type Result, ok, err } from "./result.js";
-import { buildRedirectTable, redirectSummary, redirectVerdict, type RedirectTable } from "./model-redirect.js";
+import { buildRedirectTable, redirectSummary, redirectTargets, redirectVerdict, type PrimaryRedirectState, type RedirectTable } from "./model-redirect.js";
+import { createFallbackCoordinator, type FallbackCoordinator } from "./model-fallback.js";
 import {
   aliasesByProvider, enumerateDestinations, withCredential, codexCredentialFor, isLoopbackHost, providerConfigFor,
   type Config, type CredentialKindTable, type RoutingDestination,
@@ -48,11 +49,14 @@ import { hasNativeDecoders } from "./content-encoding.js";
 import { claudeResolver } from "./claude-models.js";
 import { codexIngressHealth } from "./codex-health.js";
 import { SharedRouting } from "./routing/shared-routing.js";
+import { QuotaStore, type Readiness } from "./routing/quota-store.js";
+import { passthroughScope } from "./routing/quota-attempt.js";
 import { RoutingError } from "./routing/routing-types.js";
 import { object as routingObject } from "./plain-object.js";
 
 export interface ServerDeps {
   readonly sharedRouting?: SharedRouting;
+  readonly fallback?: FallbackCoordinator;
   readonly config: Config;
   readonly logger: Logger;
   readonly destinations: readonly RoutingDestination[];
@@ -295,13 +299,37 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
   const resolveClaude = claudeResolver(config.codexIngress.claude.aliases);
   if (resolveClaude.rejectedAliases.length) return err(`Invalid Claude aliases: ${resolveClaude.rejectedAliases.join(", ")}`);
   for (const rule of redirects.value.rules) {
-    if (rule.kind === "on" && rule.metered) logger.log("warn", "model_redirect_metered", { model: rule.marker });
+    for (const target of redirectTargets(rule)) {
+      if (target.metered) logger.log("warn", "model_redirect_metered", { model: target.marker });
+    }
   }
   for (const model of redirects.value.uncatalogued) logger.log("warn", "model_redirect_source_not_catalog", { model });
   const keyReaderDeps = routingOptions.providerDeps?.together ?? liveTogetherKeyReaderDeps();
   const codexFetch = routingOptions.providerDeps?.codex?.fetch;
   const codexAuth = createCodexAuth(config, logger, codexFetch);
-  const sharedRouting = new SharedRouting(config, logger, undefined, routingOptions.fetchImpl);
+  const quota = new QuotaStore();
+  const sharedRouting = new SharedRouting(config, logger, quota.clock, routingOptions.fetchImpl, undefined, quota);
+  const forwardAnthropic = createAnthropicForwarder({
+    baseUrl: config.anthropic.baseUrl,
+    connectTimeoutMs: config.anthropic.connectTimeoutMs,
+    maxUpstreamSockets: config.anthropic.maxUpstreamSockets,
+    logger,
+  });
+  const providers = {
+    codex: createCodexProvider(config, logger, codexAuth, codexFetch),
+    together: createTogetherProvider(config, logger, keyReaderDeps, routingOptions.fetchImpl),
+    // Without the block, the fixed local error makes no store and reads no credential, file or network.
+    kimi: config.providers.kimi.optedIn ? createKimiProvider(config, logger, kimiDeps ?? liveKimiStoreDeps())
+      : notOptedInHandler("Kimi", "kimi"),
+  } satisfies ServerDeps["providers"];
+  const signedIn = (id: ProviderId): boolean => {
+    const destination = destinations.find(entry => entry.id === id);
+    return destination?.routing === "registry" && destination.active && withCredential(destination.credential, {
+      "oauth-file": ({ authFile }) => existsSync(authFile),
+      "native-keychain": () => true,
+      "api-key": () => true,
+    });
+  };
 
   return ok({
     config,
@@ -312,19 +340,11 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
       claudeAuth: new ClaudeAuthManager({ store: createClaudeCredentialStore(config.codexIngress.claude),
         oauthTokenUrl: config.codexIngress.claude.oauthTokenUrl, logger }),
     }) : undefined,
-    forwardAnthropic: createAnthropicForwarder({
-      baseUrl: config.anthropic.baseUrl,
-      connectTimeoutMs: config.anthropic.connectTimeoutMs,
-      maxUpstreamSockets: config.anthropic.maxUpstreamSockets,
-      logger,
-    }),
-    providers: {
-      codex: createCodexProvider(config, logger, codexAuth, codexFetch),
-      together: createTogetherProvider(config, logger, keyReaderDeps, routingOptions.fetchImpl),
-      // Without the block, the fixed local error makes no store and reads no credential, file or network.
-      kimi: config.providers.kimi.optedIn ? createKimiProvider(config, logger, kimiDeps ?? liveKimiStoreDeps())
-        : notOptedInHandler("Kimi", "kimi"),
-    },
+    forwardAnthropic,
+    providers,
+    ...(redirects.value.rules.some(rule => rule.kind === "primary") ? {
+      fallback: createFallbackCoordinator({ quota, clock: quota.clock, logger, forwardAnthropic, providers, signedIn }),
+    } : {}),
     togetherEnv: keyReaderDeps.env,
     resolve: (name) => resolveModelFromTable(table, name),
     modelRedirects: redirects.value,
@@ -354,7 +374,13 @@ export const listenServer = (
     server.listen(port, host);
   });
 
-// A local file check is acceptable here. Health does not read its contents.
+const PRIMARY_STATE: Readonly<Record<Readiness, PrimaryRedirectState>> = {
+  unknown: "ready",
+  available: "ready",
+  exhausted: "cooldown",
+  "eligible-for-retry": "retry",
+  probing: "probing",
+};
 
 /**
  * Build the health response body for a given config.
@@ -366,13 +392,15 @@ export const listenServer = (
  */
 const buildHealthBody = (
   config: Config, destinations: readonly RoutingDestination[], env: Readonly<NodeJS.ProcessEnv>, identity: ServerDeps["identity"],
-  modelRedirects: RedirectTable,
+  modelRedirects: RedirectTable, quota: QuotaStore | undefined,
 ): string =>
   JSON.stringify({
     name: SUBSWITCH_NAME,
     version: SUBSWITCH_VERSION,
     codexIngress: codexIngressHealth(config),
-    modelRedirects: modelRedirects.rules.length > 0 ? redirectSummary(modelRedirects) : undefined,
+    modelRedirects: modelRedirects.rules.length > 0
+      ? redirectSummary(modelRedirects, source => PRIMARY_STATE[quota?.readiness(passthroughScope(source)) ?? "unknown"])
+      : undefined,
     providers: destinations.map((d) => {
       if (d.routing === "passthrough") {
         // Anthropic is always reachable — no auth file, no model list. (applies ADR-002)
@@ -538,6 +566,8 @@ export const createProxyServer = (deps: ServerDeps): Server => {
     const logPath = pathname.startsWith("/__subswitch/actions") ? "/__subswitch/actions" : ingress.kind === "other" ? pathname : "/codex";
     let model: string | undefined;
     let redirect: string | undefined;
+    let attemptOrder: number | undefined;
+    let fallbackTo: string | undefined;
     let route = "anthropic";
     let bodyMode: "buffered" | "streamed" | undefined;
 
@@ -552,6 +582,8 @@ export const createProxyServer = (deps: ServerDeps): Server => {
           route,
           ...(model !== undefined ? { model } : {}),
           ...(redirect !== undefined ? { redirect } : {}),
+          ...(attemptOrder !== undefined ? { attemptOrder } : {}),
+          ...(fallbackTo !== undefined ? { fallbackTo } : {}),
           latencyMs: Date.now() - startedAt,
         });
         return;
@@ -561,6 +593,8 @@ export const createProxyServer = (deps: ServerDeps): Server => {
         route,
         ...(model !== undefined ? { model } : {}),
         ...(redirect !== undefined ? { redirect } : {}),
+        ...(attemptOrder !== undefined ? { attemptOrder } : {}),
+        ...(fallbackTo !== undefined ? { fallbackTo } : {}),
         ...(bodyMode !== undefined ? { bodyMode } : {}),
         status: res.statusCode,
         latencyMs: Date.now() - startedAt,
@@ -624,7 +658,7 @@ export const createProxyServer = (deps: ServerDeps): Server => {
         if (req.method === "GET" && pathname === "/__subswitch/health") {
           if (deps.healthReady?.() === false) { res.destroy(); return; }
           res.writeHead(200, synthesizedHeaders());
-          res.end(buildHealthBody(config, deps.destinations, deps.togetherEnv ?? {}, deps.identity, deps.modelRedirects));
+          res.end(buildHealthBody(config, deps.destinations, deps.togetherEnv ?? {}, deps.identity, deps.modelRedirects, deps.sharedRouting?.quota));
           return;
         }
         res.writeHead(404, synthesizedHeaders());
@@ -692,7 +726,7 @@ export const createProxyServer = (deps: ServerDeps): Server => {
 
       // A matched rule skips explicit routes and aliases. Target rules use the startup resolution.
       const rule = model === undefined ? undefined : deps.modelRedirects.match(model);
-      redirect = rule?.kind === "on" ? rule.marker : undefined;
+      redirect = rule?.marker;
       if (ingest.value.kind === "over_window" && model === undefined && deps.modelRedirects.rules.some(entry => entry.kind === "on")) {
         logger.log("warn", "model_redirect_unsniffed", { path: logPath });
       }
@@ -721,6 +755,15 @@ export const createProxyServer = (deps: ServerDeps): Server => {
 
       switch (decision.kind) {
         case "anthropic": {
+          if (rule?.kind === "primary") {
+            attemptOrder = 1;
+            if (deps.fallback && pathname === "/v1/messages" && ingest.value.kind === "complete") {
+              await deps.fallback.run(req, res, rule, ingest.value.body, parsedBody, state => {
+                ({ route, redirect, attemptOrder, fallbackTo } = state);
+              });
+              return;
+            }
+          }
           // Over-window Anthropic-bound bodies are forwarded as a stream: the relay
           // buffers only a prefix, then pipes the rest.  This is the correct behavior
           // per ADR-010: a relay-synthesized 413 for a body the origin would have

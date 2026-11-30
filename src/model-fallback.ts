@@ -173,7 +173,7 @@ export const createFallbackCoordinator = ({ quota, clock, logger, forwardAnthrop
             report(state);
             if (canDispatch(res)) {
               dispatched = true;
-              await providers[target.provider].handleMessages(req, res, body, parsed, target.id, observe);
+              await providers[target.provider].handleMessages(req, res, body, parsed, target.id, observe, "fallback");
               return "served";
             }
           }
