@@ -9,12 +9,12 @@ import type { CursorArgv, WorkspaceDir } from "../../src/cursor-runner.js";
 import { err } from "../../src/result.js";
 
 const live = ["--live", "--evidence-root", "/private-evidence"];
-const gates = async (overrides: Partial<MainIO>) => {
+const gates = async (overrides: Partial<MainIO>, { phrase = LIVE_PHRASE, ready = true } = {}) => {
   const seen: (string | number)[] = [];
   const code = await main(live, {
     env: {}, stdinIsTTY: true, stdoutIsTTY: true,
-    ask: async () => { seen.push("ask"); return LIVE_PHRASE; },
-    clientReady: async () => true,
+    ask: async () => { seen.push("ask"); return phrase; },
+    clientReady: async () => { seen.push("version"); return ready; },
     wait: async (ms) => { seen.push(ms); return true; },
     out: (line) => { seen.push(line); },
     run: async () => { seen.push("ran"); return true; }, ...overrides,
@@ -32,22 +32,22 @@ for (const [name, input] of [["CI", { env: { CI: "" } }], ["GITHUB_ACTIONS", { e
   });
 }
 
-it("refuses the wrong phrase before the cooldown or any work", async () => {
-  const { code, seen } = await gates({ ask: async () => "start" });
+it("refuses the wrong phrase before the version check or cooldown", async () => {
+  const { code, seen } = await gates({}, { phrase: "start" });
   assert.equal(code, 2);
-  assert.deepEqual(seen, ['{"success":false,"code":"phrase_mismatch"}']);
+  assert.deepEqual(seen, ["ask", '{"success":false,"code":"phrase_mismatch"}']);
 });
 
 it("does not start if the cooldown is interrupted", async () => {
   const { code, seen } = await gates({ wait: async (ms) => { assert.equal(ms, 75_000); return false; } });
   assert.equal(code, 2);
-  assert.deepEqual(seen, ["ask", '{"success":false,"code":"cooldown_interrupted"}']);
+  assert.deepEqual(seen, ["ask", "version", '{"success":false,"code":"cooldown_interrupted"}']);
 });
 
 it("refuses before the cooldown if native Claude Code does not start", async () => {
-  const { code, seen } = await gates({ clientReady: async () => false });
+  const { code, seen } = await gates({}, { ready: false });
   assert.equal(code, 2);
-  assert.deepEqual(seen, ["ask", '{"success":false,"code":"claude_unavailable"}']);
+  assert.deepEqual(seen, ["ask", "version", '{"success":false,"code":"claude_unavailable"}']);
 });
 
 const native = (over: Partial<NativeProcessResult>): NativeProcessResult =>
@@ -77,10 +77,10 @@ it("keeps only closed client facts, never client text", () => {
     { failure: null, code: null, signal: "SIGTERM", answer: "none" });
 });
 
-it("starts only after the phrase and the full cooldown", async () => {
+it("checks the phrase, checks the version, waits for the cooldown, then runs", async () => {
   const { code, seen } = await gates({});
   assert.equal(code, 0);
-  assert.deepEqual(seen, ["ask", COOLDOWN_MS, "ran"]);
+  assert.deepEqual(seen, ["ask", "version", COOLDOWN_MS, "ran"]);
 });
 
 const load = (cursor?: object) => loadConfig({ configPath: "gate-test.json", globalConfigPath: false, env: {},
@@ -264,7 +264,13 @@ it("accepts the numbered Read result with one trailing reminder block, and names
   assert.equal(check(continuation([{ type: "text", text: `${NUMBERED}\n${MALWARE_NOTE}` }], [note])), null);
   assert.equal(check(continuation(PKG)), null);
   const [opening, system, assistant, user] = continuation(NUMBERED);
+  const read = { type: "tool_use", id: "toolu_1", name: "Read", input: { file_path: "/fixture/package.json" } };
+  const turn = (...content: readonly unknown[]) => [opening, system, { role: "assistant", content }, user];
   const cases: readonly (readonly [string, readonly unknown[], string])[] = [
+    ["an assistant message before the prompt", [{ role: "assistant", content: "early" }, opening, assistant, user], "opening"],
+    ["two tool calls in the assistant turn", turn(read, { ...read, id: "toolu_2" }), "tool_count"],
+    ["a call to a tool other than Read", turn({ ...read, name: "Glob" }), "read_call"],
+    ["a Read key not in the schema", turn({ ...read, input: { ...read.input, encoding: "utf8" } }), "read_input"],
     ["a reminder before the file", continuation(`${MALWARE_NOTE}${NUMBERED}`), "result_text"],
     ["two trailing reminders", continuation(`${NUMBERED}\n${MALWARE_NOTE}${MALWARE_NOTE}`), "result_text"],
     ["a reminder over 8 KiB", continuation(`${NUMBERED}\n<system-reminder>${"r".repeat(8192)}</system-reminder>`), "result_text"],
@@ -279,7 +285,7 @@ it("accepts the numbered Read result with one trailing reminder block, and names
     ["no assistant message", [opening, user], "roles"],
     ["an assistant turn with an image", [opening, system, { role: "assistant", content: [{ type: "image" },
       ...(assistant?.content as unknown[]).slice(1)] }, user], "assistant_blocks"],
-    ["a later assistant message", [...continuation(NUMBERED), { role: "user", content: [{ type: "tool_result" }] }], "later_turn"],
+    ["a tool result in a later user message", [...continuation(NUMBERED), { role: "user", content: [{ type: "tool_result" }] }], "later_turn"],
   ];
   for (const [name, messages, expected] of cases) assert.equal(check(messages), expected, name);
 });
