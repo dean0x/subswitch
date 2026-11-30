@@ -47,7 +47,7 @@ Codex ───────► SubSwitch ──► Anthropic for selected Claude
 
 ## Model redirect
 
-Use `modelRedirects` to send a Claude Code model name to a different provider.
+Use `modelRedirects` to select the provider for an exact Claude Code model name.
 A rule can affect both the main session and subagents. It does not affect the Codex client.
 
 > **The Claude Code harness works best with Claude models.** The target can have a
@@ -92,14 +92,64 @@ Run `subswitch doctor` again before you restart the relay. Then start a new Clau
 - **Paid use requires opt-in.** Name `together:<model-id>` in a request to authorize paid use, even if the model is not in the registry.
   If a rule to a paid target has `"metered": true`, requests for the rule's Claude source model can incur charges.
   See [Together spend](#together-spend).
-- A match uses the target provider, not Anthropic. There is no fallback.
+- If a request matches a `target` rule, it never reaches Anthropic. This rule has no fallback list.
   `POST /v1/messages` uses the target model. `POST /v1/messages/count_tokens` gives a local estimate.
-  Other `/v1/messages` paths with a matched rule get a local 400.
+  Other `/v1/messages` paths that match this rule get a local 400.
 - The response `model` is the target ID, not the source name.
-  For Codex, the relay uses the model ID from the upstream reply if it is present.
-- For a body above `limits.maxBufferedBodyBytes`, a match on either supported path gives a local 413.
-  If the relay cannot read the model from the body prefix, it skips the rule and streams the body to Anthropic.
-  If any rule is on, the relay logs `model_redirect_unsniffed` for that request.
+  For a `target` rule to Codex, the relay uses the model ID from the upstream reply if it is present.
+- If a body exceeds `limits.maxBufferedBodyBytes`, a `target` match on either supported path gives a local 413.
+  If the relay cannot read the model from the body prefix, it skips the rule and sends the body to Anthropic.
+  If any `target` rule is on, the relay logs `model_redirect_unsniffed` for that request.
+
+### Use Anthropic first, with model fallback
+
+Use a `primary` rule to keep Anthropic as the first choice. A match can reach Anthropic.
+Use the same config and restart steps as for a `target` rule.
+
+```json
+{
+  "modelRedirects": {
+    "claude-opus-5-5": {
+      "primary": "anthropic",
+      "fallbacks": [
+        { "target": "codex:gpt-6.2-sol" },
+        { "target": "together:ORG/MODEL", "metered": true }
+      ]
+    }
+  }
+}
+```
+
+List one to three distinct `provider:model` entries in order. Use exact model IDs, not aliases or family names.
+Replace `ORG/MODEL` with the exact model ID from Together.
+For each paid entry, set its own `"metered": true`. Do not set `metered` on the rule.
+Kimi requires `providers.kimi`. The relay refuses Anthropic and Cursor as fallback targets.
+Set `"enabled": false` on the rule to turn it off.
+
+**One trigger.** An Anthropic HTTP 429 must have a unified status header with the value `rejected`.
+The accepted headers are `anthropic-ratelimit-unified-status` and the `-5h-status`, `-7d-status`,
+`-7d-sonnet-status` and `-7d-opus-status` forms of that prefix.
+This signature has no live confirmation yet. If it does not match, the relay does not start a fallback.
+A generic 429, overload, blocked model, transport error or error in a 200 stream does not start a fallback.
+A fallback also requires a complete `POST /v1/messages` body and must start before the reply reaches the client.
+Larger bodies, `count_tokens` and other `/v1/messages` paths go to Anthropic as usual.
+
+**Order and return.** A new conversation tries Anthropic first. On a limit, the relay tries the fallback list in order.
+It skips targets in cooldown, targets with a probe in progress, and targets that do not pass the dispatch checks.
+After a fallback succeeds, the next tool turn tries that target first.
+A new user text turn with no tool result tries Anthropic again if it is ready or can accept a recovery probe.
+If Anthropic is still unavailable, that turn uses list order. It can move from a later fallback to an earlier one.
+If all fallbacks are skipped, the relay uses Anthropic.
+A failed fallback shows its own error. The relay does not try another fallback in the same request.
+If no fallback can serve after an Anthropic limit, the client gets the original Anthropic reply.
+The relay caps fallback cooldowns at one hour. A restart clears cooldowns and conversation pins.
+Use **one account per relay**. Two Anthropic sign-ins share the same cooldown for a source model.
+
+**Cost and context.** Each affected session can start a cold cache on the other provider.
+The target gets the full context apart from signed `thinking` and `redacted_thinking` blocks.
+A paid target can charge for that full input and its output. See [Together spend](#together-spend).
+The fallback reply names the target model. The serve banner and `subswitch doctor` list the targets in order.
+Health shows the number of targets and the Anthropic state, but not the target IDs.
 
 ## Requirements
 
@@ -937,7 +987,8 @@ If no [model redirect](#model-redirect) matches, an exact model ID takes precede
 A `providers.codex.aliases` entry cannot use a reserved Claude Code name as its key or target.
 Reserved names include `claude-*`, `sonnet`, `opus`, `haiku`, `fable`, `best` and `inherit`.
 `fable` and `best` are reserved as exact words or with a `[...]` suffix, so `bestie` stays available.
-Use `modelRedirects` to route a reserved Claude Code name to another provider.
+Use a `target` rule in `modelRedirects` to route a reserved Claude Code name to another provider.
+Use a `primary` rule to keep Anthropic first and add fallback targets.
 
 **Retired models.** A model that Codex is shutting down is marked retired in the
 registry. It still routes by its exact id, but it no longer wins a family alias,
@@ -969,7 +1020,7 @@ All keys and their defaults:
 |-----|---------|-------------|
 | `port` | `4141` | Port the proxy listens on |
 | `logLevel` | `"info"` | Log verbosity: `debug`, `info`, `warn`, or `error` |
-| `modelRedirects` | `{}` | Up to 16 exact Claude Code source names. Each rule has a `target`, `enabled` (default `true`), and `metered: true` for Together. See [Model redirect](#model-redirect). |
+| `modelRedirects` | `{}` | Up to 16 exact Claude Code source names. Use `target` or `primary: "anthropic"` with `fallbacks`. The `enabled` field defaults to `true`. See [Model redirect](#model-redirect). |
 | `anthropic.baseUrl` | `"https://api.anthropic.com"` | Anthropic passthrough base URL |
 | `anthropic.connectTimeoutMs` | `10000` (10 s) | **Anthropic leg only** — DNS resolution and TCP connection establishment timeout (see note below) |
 | `anthropic.maxUpstreamSockets` | `256` | **Anthropic leg only** — max sockets in the keep-alive pool (see note below) |
@@ -1320,16 +1371,18 @@ Check `redirect` to identify the match.
 
 | Event | Level | Fields | Notes |
 |-------|-------|--------|-------|
-| `request_complete` | `info` | path, route, model, redirect, status, latencyMs | The relay logs this once per request that gets response headers. |
+| `request_complete` | `info` | path, route, model, redirect, attemptOrder, fallbackTo, status, latencyMs | The relay logs this once per request that gets response headers. `attemptOrder` and `fallbackTo` apply to primary rules. |
 | `client_disconnected` | `info` | path, route, model, redirect, latencyMs | The relay logs this instead of `request_complete` if the client disconnects before the relay sends response headers. It omits `status`. |
-| `model_redirect_metered` | `warn` | model | At startup, the relay logs one warning for each active metered rule. `model` has the form `source->provider:id`. |
+| `model_redirect_metered` | `warn` | model | At startup, the relay logs one warning for each active metered target. `model` has the form `source->provider:id`. |
 | `model_redirect_source_not_catalog` | `warn` | model | At startup, the relay logs each rule source that is not in the Claude catalog. |
-| `model_redirect_unsniffed` | `warn` | path | At least one rule is on, but the prefix of a body above the buffer limit does not identify a model. |
+| `model_redirect_unsniffed` | `warn` | path | A `target` rule is on, but the prefix of a body above the buffer limit does not identify a model. |
+| `model_fallback` | `warn` | route, redirect, attemptOrder, fallbackTo, fallbackReason, cooldownUntil | A fallback starts, a recovery probe starts, a primary recovers, or a fallback reaches a limit. |
 | `ambiguous_model_name` | `warn` | model | Two providers claim the same family name. `model` carries the ambiguous name annotated with the provider list: `"name (p1, p2)"`. Request is forwarded to Anthropic (route `anthropic:ambiguous`). |
 | `unknown_provider_qualifier` | `warn` | model | Colon-qualified model name whose prefix is not a registered provider. `model` is the full as-requested name (e.g. `"kimee:k2"`). Request is forwarded to Anthropic (route `anthropic:fallback`). |
 | `host_rejected` | `warn` | path, errorCode, status | The [loopback `Host`/`Origin` gate](#loopback-hostorigin-gate) refused the request. `errorCode` is the reason (`missing_host`, `foreign_host`, `foreign_origin`) followed by the offending value, lower-cased, restricted to the authority charset and capped at 64 characters. The value appears here and nowhere else — it is never reflected into the response body. |
 
-For a redirect match, `model` is the source name and `redirect` is `source->provider:id`.
+For a rule match, `model` is the source name. The `redirect` field names `source->provider:id` on a target leg.
+On the primary leg of a `primary` rule, `redirect` names `source->anthropic`.
 If no rule matches, the relay omits `redirect`. If the relay has no model name, it omits `model`.
 
 ## `x-subswitch-synthesized`
@@ -1469,6 +1522,6 @@ process on the machine can send a `together:` request that spends your Together 
 Version 2 access profiles, action-scoped failover, recovery behavior, configuration examples
 and current evidence gates are described in [the Wave 1 notes](e2e/gates/wave1.md).
 Explicit routes use Claude and Codex subscription sign-ins only.
-Each profile uses `native-oauth` and `billing: "subscription"`. Provider keys and paid fallback are not supported.
-Fallback between subscription profiles remains available.
+Each profile uses `native-oauth` and `billing: "subscription"`. Explicit routes do not support provider keys or paid fallback.
+Fallback between subscription profiles remains available. A Codex HTTP 429 with `usage_limit_reached` counts as a quota limit.
 See the [evidence manifest](e2e/gates/wave1-evidence.json) for past runs.

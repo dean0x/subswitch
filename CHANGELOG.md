@@ -8,12 +8,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- Set `modelRedirects` in the user config to send an exact Claude Code model name to Codex, Kimi or Together.
-  Run `subswitch doctor` before you restart the relay. Together rules require `metered: true`.
+- Add `target` rules in `modelRedirects` to send an exact Claude Code model name to Codex, Kimi or Together.
+  Run `subswitch doctor` before you restart the relay. Together targets require `metered: true`.
+- Add `primary` rules in `modelRedirects` to keep Anthropic as the first choice and list up to three fallback targets.
+  Each paid fallback requires its own `metered: true`. The relay keeps the fallback for tool turns and checks recovery on a user text turn.
+  Only a specific Anthropic 429 starts fallback. The limit signature has no live confirmation yet.
+  The serve banner, doctor, health and logs show fallback details.
 
 ### Fixed
 
 - Explicit Messages routes from Claude Code keep later text-only system entries in place, with their role and content unchanged.
+- Explicit routes treat a Codex `usage_limit_reached` HTTP 429 as a quota limit.
 
 ## [0.9.1] - 2026-11-29
 
