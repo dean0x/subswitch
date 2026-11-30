@@ -7,7 +7,7 @@ import type { Logger } from "./logger.js";
 import { providerEvents } from "./provider-events.js";
 import type { ProviderId } from "./models.js";
 import type { ProviderAuth, ProviderCredential } from "./provider-auth.js";
-import type { ProviderHandler } from "./provider-handler.js";
+import type { ProviderHandler, UpstreamFailureObserver } from "./provider-handler.js";
 import type { ReasoningCache } from "./reasoning-cache.js";
 import { estimateTokens, translateRequest } from "./codex-request.js";
 import { deriveConversationKey } from "./conversation-key.js";
@@ -159,7 +159,8 @@ export const createCodexHandler = <P extends ProviderId>(deps: CodexHandlerDeps<
   // slice, so there is no reason to rebuild on every request. (avoids PF-005)
   const transportConstants = codexTransportConstants(provider.userAgent);
 
-  const handleMessages = async (_req: IncomingMessage, res: ServerResponse, _rawBody: Buffer, parsedBody: unknown, canonicalModel: string): Promise<void> => {
+  const handleMessages = async (_req: IncomingMessage, res: ServerResponse, _rawBody: Buffer, parsedBody: unknown, canonicalModel: string,
+    observe?: UpstreamFailureObserver): Promise<void> => {
     // parsedBody is pre-parsed by the server (JSON.parse called once at the request level).
     // The handler must not call JSON.parse again — that would violate the P4 contract.
     const parsed = AnthropicRequestSchema.safeParse(parsedBody);
@@ -215,6 +216,7 @@ export const createCodexHandler = <P extends ProviderId>(deps: CodexHandlerDeps<
       redirect: "follow",
       buildHeaders: (credential) => buildHeaders(credential, sessionId, transportConstants),
       limitKey: CODEX_LIMIT_KEY,
+      onUpstreamFailure: observe,
       renderUpstreamError: (status, detail, headers) => {
         const retryAfter = headers.get("retry-after");
         const remediation = status === 401 ? authHint : "";

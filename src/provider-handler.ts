@@ -1,4 +1,8 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import type { ClassifiedFailure } from "./routing/routing-types.js";
+
+/** Observe the failure without access to the response or the upstream body. */
+export type UpstreamFailureObserver = (failure: ClassifiedFailure) => void;
 
 /**
  * Contract every provider handler must satisfy.
@@ -22,6 +26,7 @@ export interface ProviderHandler {
     rawBody: Buffer,
     parsed: unknown,
     canonicalModel: string,
+    observe?: UpstreamFailureObserver,
   ): Promise<void>;
   handleCountTokens(req: IncomingMessage, res: ServerResponse, rawBody: Buffer): void;
 }

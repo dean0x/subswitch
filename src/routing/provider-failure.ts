@@ -152,7 +152,7 @@ export function classifyFailure(
       permission_error: "permission",
       invalid_request_error: "invalid_request",
     };
-    const matches = candidates.filter((c) => common[c]);
+    const matches = candidates.filter((c) => Object.hasOwn(common, c));
     if (
       matches.length &&
       matches.every((c) => common[c] === common[matches[0]!])
