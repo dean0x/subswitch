@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { listenServer } from "../../src/server.js";
 import { close } from "../../e2e/gates/live-check-shared.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
-import { main, runCheck } from "../../e2e/gates/fallback-live-check.js";
+import { clientGate, main, runCheck, Transcript } from "../../e2e/gates/fallback-live-check.js";
 import { captureLimit } from "../../e2e/gates/fallback-limit-capture.js";
 import { limitInjector, upstreamBudget } from "../../e2e/gates/fallback-limit-injector.js";
 
@@ -26,6 +27,48 @@ it("serves a tool turn and continuation on Codex, then two turns on Anthropic", 
   const codex = { route: "codex:messages:gpt-6.2-sol", fallbackTo: "codex:gpt-6.2-sol", status: 200 };
   const primary = { route: "anthropic", attemptOrder: 1, status: 200 };
   assert.deepEqual(evidence, [{ ...codex, attemptOrder: 2 }, { ...codex, attemptOrder: 1 }, primary, primary]);
+});
+
+const probePrompt = "Read the first line of package.json.";
+const userTurn = { role: "user", content: probePrompt };
+const reminder = (size: number) => ({ role: "user", content: `<system-reminder>${"x".repeat(size)}</system-reminder>` });
+const system = (content: unknown) => ({ role: "system", content });
+
+async function sendProbe(t: TestContext, messages: readonly unknown[]) {
+  const upstream = t.mock.fn((_req: IncomingMessage, res: ServerResponse) => { res.writeHead(204).end(); });
+  const transcript = new Transcript({ path: "/fixture", packagePath: "/fixture/package.json", firstLine: "{",
+    prompts: [probePrompt, "Continue.", "Finish."] });
+  const gate = clientGate(Object.assign(upstream, { close: () => {} }), "Bearer test", "test", transcript, t.signal);
+  t.after(() => close(gate));
+  assert.ok((await listenServer(gate, 0, "127.0.0.1")).ok);
+  const addr = gate.address();
+  assert.ok(addr !== null && typeof addr !== "string");
+  const response = await fetch(`http://127.0.0.1:${addr.port}/v1/messages`, {
+    method: "POST", headers: { authorization: "Bearer test", "content-type": "application/json" }, signal: t.signal,
+    body: JSON.stringify({ model: "claude-opus-5-5", max_tokens: 64, system: "Dry fallback probe.", messages }),
+  });
+  await response.arrayBuffer();
+  return { status: response.status, calls: upstream.mock.callCount() };
+}
+
+for (const [name, messages] of [
+  ["a system message before the first user turn", [system("test"), userTurn]],
+  ["two system messages", [userTurn, system("first"), system("second"), reminder(1)]],
+  ["a system text block without text", [userTurn, system([{ type: "text" }]), reminder(1)]],
+  ["system text over 32 KiB", [userTurn, system([
+    { type: "text", text: "x".repeat(32 * 1024) }, { type: "text", text: "y" },
+  ]), reminder(1)]],
+  ["user text over 64 KiB with reminders", [userTurn, reminder(32 * 1024), reminder(32 * 1024)]],
+] as const) {
+  it(`refuses ${name} before any upstream call`, async (t) => {
+    assert.deepEqual(await sendProbe(t, messages), { status: 400, calls: 0 });
+  });
+}
+
+it("accepts one later system message and user text at the probe limits", async (t) => {
+  const atLimit = reminder(64 * 1024 - probePrompt.length - reminder(0).content.length);
+  const messages = [userTurn, atLimit, system("x".repeat(32 * 1024))];
+  assert.deepEqual(await sendProbe(t, messages), { status: 204, calls: 1 });
 });
 
 for (const gate of ["ci", "no_tty", "phrase_mismatch"] as const) {

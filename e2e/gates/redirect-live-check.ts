@@ -11,9 +11,9 @@ import { isPlainObject } from "../../src/plain-object.js";
 import type { ProviderHandler } from "../../src/provider-handler.js";
 import { respondJson } from "../../src/provider-transport.js";
 import { buildDeps, createProxyServer, listenServer, type ServerDeps } from "../../src/server.js";
-import { answerAccepted, answerFit, anthropicStub, askLine, childDiagnostics, close, confirmLive, freePort,
-  objectFromJson, ownText, parseArguments, prepareClientFolder, privateFolder, REMINDER_OPEN, RESULT_TEXT_LIMIT, type AnswerFit, type ChildDiagnostics,
-  type GateIO, type LiveArguments } from "./live-check-shared.js";
+import { answerAccepted, answerFit, anthropicStub, askLine, blocksOf, childDiagnostics, close, confirmLive, freePort,
+  objectFromJson, ownText, parseArguments, prepareClientFolder, privateFolder, REMINDER_OPEN, RESULT_TEXT_LIMIT,
+  textOf, turnsOf, userTextWithinLimit, type AnswerFit, type ChildDiagnostics, type GateIO, type LiveArguments } from "./live-check-shared.js";
 import { nativeProcess } from "./native-process.js";
 import { fakeCodex } from "./redirect-live-fake-upstream.js";
 
@@ -75,49 +75,6 @@ export async function main(args: readonly string[], io: MainIO): Promise<number>
 type Block = Record<string, unknown>;
 const AGENT_NOTE = /^agentId: /m;
 const ASSISTANT_BLOCKS: ReadonlySet<unknown> = new Set(["text", "thinking", "redacted_thinking", "tool_use"]);
-/** The probe forwards no request text over these sizes. */
-const USER_TEXT_LIMIT = 64 * 1024;
-const SYSTEM_TEXT_LIMIT = 32 * 1024;
-
-const blocksOf = (content: unknown): readonly Block[] | undefined => {
-  if (typeof content === "string") return [{ type: "text", text: content }];
-  return Array.isArray(content) && content.every(isPlainObject) ? content : undefined;
-};
-const textOf = (block: Block): string | undefined =>
-  block["type"] === "text" && typeof block["text"] === "string" ? block["text"] : undefined;
-
-/** The size of all user text in a request: text blocks and the text of tool results. */
-const userTextSize = (messages: readonly Block[]): number => {
-  let size = 0;
-  for (const message of messages) {
-    if (message["role"] !== "user") continue;
-    for (const block of blocksOf(message["content"]) ?? []) {
-      size += textOf(block)?.length ?? 0;
-      if (block["type"] === "tool_result") {
-        for (const part of blocksOf(block["content"]) ?? []) size += textOf(part)?.length ?? 0;
-      }
-    }
-  }
-  return size;
-};
-
-/** Claude Code adds one text-only system message after the prompt. It is not a probe turn. */
-const turnsOf = (messages: readonly Block[]): readonly Block[] | undefined => {
-  if (messages.some(message => message["role"] !== "user" && message["role"] !== "assistant" && message["role"] !== "system")) {
-    return undefined;
-  }
-  const systems = messages.flatMap((message, index) => message["role"] === "system" ? [index] : []);
-  if (systems.length > 1) return undefined;
-  const [at] = systems;
-  if (at !== undefined) {
-    const firstUser = messages.findIndex(message => message["role"] === "user");
-    const texts = blocksOf(messages[at]?.["content"])?.map(textOf);
-    const size = texts?.reduce((total, text) => total + (text?.length ?? 0), 0) ?? 0;
-    if (firstUser === -1 || at < firstUser || texts === undefined || texts.some(text => text === undefined) ||
-      size > SYSTEM_TEXT_LIMIT) return undefined;
-  }
-  return messages.filter(message => message["role"] !== "system");
-};
 
 /** Closed facts about a refused Agent result. The report never holds its text. */
 export type ResultFacts = {
@@ -255,7 +212,7 @@ export class Probe {
       !parsed["messages"].every(isPlainObject)) return refuse("body");
     const messages = turnsOf(parsed["messages"]);
     if (messages === undefined) return refuse("body");
-    if (userTextSize(messages) > USER_TEXT_LIMIT) return refuse("user_text");
+    if (!userTextWithinLimit(messages)) return refuse("user_text");
     const split = messages.findIndex(message => message["role"] === "assistant");
     const prompt = this.promptOf(split === -1 ? messages : messages.slice(0, split));
     if (split === -1) {

@@ -16,7 +16,7 @@ import { probeHeaders } from "./credentials.js";
 import { captureLimit } from "./fallback-limit-capture.js";
 import { limitInjector, upstreamBudget, UPSTREAM_CAP } from "./fallback-limit-injector.js";
 import { anthropicStub, askLine, close, confirmLive, freePort, objectFromJson, ownText, parseArguments, prepareClientFolder,
-  privateFolder, type GateIO, type LiveArguments } from "./live-check-shared.js";
+  privateFolder, turnsOf, userTextWithinLimit, type GateIO, type LiveArguments } from "./live-check-shared.js";
 import { nativeProcess } from "./native-process.js";
 
 const FILE = fileURLToPath(import.meta.url);
@@ -81,7 +81,8 @@ function readResult(value: unknown, firstLine: string): boolean {
 function probeKey(value: unknown, step: number, folder: ClientFolder): string | undefined {
   const parsed = Request.safeParse(value);
   if (!parsed.success) return undefined;
-  const messages = parsed.data.messages;
+  const messages = turnsOf(parsed.data.messages);
+  if (messages === undefined || !userTextWithinLimit(messages)) return undefined;
   const prompts: string[] = [];
   let call: string | undefined;
   let result = false;
@@ -125,7 +126,7 @@ async function requestBody(req: IncomingMessage): Promise<Buffer | undefined> {
 }
 
 type RouteRow = { readonly route: string; readonly status: number; readonly attemptOrder: number; readonly fallbackTo?: string };
-class Transcript {
+export class Transcript {
   readonly rows: RouteRow[] = [];
   refused = false;
   primaryProbe = false;
@@ -206,8 +207,8 @@ function protectRelay(server: Server, proof: string): boolean {
   return true;
 }
 
-function clientGate(port: number, authorization: string, proof: string, transcript: Transcript, signal: AbortSignal) {
-  const forward = forwarder(loopback(port));
+export function clientGate(forward: ReturnType<typeof forwarder>, authorization: string, proof: string, transcript: Transcript,
+  signal: AbortSignal) {
   const server = createServer({ requestTimeout: 10_000, maxHeaderSize: 16 * 1024 }, (req, res) => {
     const reject = () => { transcript.refuse(); if (!res.destroyed) res.writeHead(400, { connection: "close" }).end(); };
     if (signal.aborted || req.method !== "POST" || req.headers.authorization !== authorization || req.headers["x-api-key"] !== undefined) {
@@ -317,7 +318,7 @@ async function exercise(args: LiveArguments, scratch: string, rows: RouteRow[], 
   } } });
   if (!deps.ok) return false;
   const relay = createProxyServer(deps.value);
-  const gate = clientGate(relayPort, authorization, proof, transcript, signal);
+  const gate = clientGate(forwarder(loopback(relayPort)), authorization, proof, transcript, signal);
   const upstream = live ? forwarder(ANTHROPIC_BASE) : undefined;
   const injector = limitInjector({ retryAfter: live ? 25 : 1, signal, take, admit: transcript.admit, refuse: transcript.refuse,
     authorized: req => req.headers.authorization === authorization && req.headers[PRIVATE_HEADER] === proof,

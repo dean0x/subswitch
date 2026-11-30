@@ -211,6 +211,50 @@ export const objectFromJson = (value: unknown, maxChars = 1024 * 1024): Record<s
   } catch { return undefined; }
 };
 
+type Block = Record<string, unknown>;
+const USER_TEXT_LIMIT = 64 * 1024;
+const SYSTEM_TEXT_LIMIT = 32 * 1024;
+
+export const blocksOf = (content: unknown): readonly Block[] | undefined => {
+  if (typeof content === "string") return [{ type: "text", text: content }];
+  return Array.isArray(content) && content.every(isPlainObject) ? content : undefined;
+};
+export const textOf = (block: Block): string | undefined =>
+  block["type"] === "text" && typeof block["text"] === "string" ? block["text"] : undefined;
+
+/** Count all user text, with reminders and text in tool results. */
+export const userTextWithinLimit = (messages: readonly Block[]): boolean => {
+  let size = 0;
+  for (const message of messages) {
+    if (message["role"] !== "user") continue;
+    for (const block of blocksOf(message["content"]) ?? []) {
+      size += textOf(block)?.length ?? 0;
+      if (block["type"] === "tool_result") {
+        for (const part of blocksOf(block["content"]) ?? []) size += textOf(part)?.length ?? 0;
+      }
+    }
+  }
+  return size <= USER_TEXT_LIMIT;
+};
+
+/** Claude Code can add one text-only system message after the first user turn. It is not a probe turn. */
+export const turnsOf = <Message extends Block>(messages: readonly Message[]): readonly Message[] | undefined => {
+  if (messages.some(message => message["role"] !== "user" && message["role"] !== "assistant" && message["role"] !== "system")) {
+    return undefined;
+  }
+  const systems = messages.flatMap((message, index) => message["role"] === "system" ? [index] : []);
+  if (systems.length > 1) return undefined;
+  const [at] = systems;
+  if (at !== undefined) {
+    const firstUser = messages.findIndex(message => message["role"] === "user");
+    const texts = blocksOf(messages[at]?.["content"])?.map(textOf);
+    const size = texts?.reduce((total, text) => total + (text?.length ?? 0), 0) ?? 0;
+    if (firstUser === -1 || at < firstUser || texts === undefined || texts.some(text => text === undefined) ||
+      size > SYSTEM_TEXT_LIMIT) return undefined;
+  }
+  return messages.filter(message => message["role"] !== "system");
+};
+
 export const REMINDER_OPEN = "<system-reminder>";
 const REMINDER_CLOSE = "</system-reminder>";
 
