@@ -45,6 +45,19 @@ const redirectFieldType = (): void => {
 };
 void redirectFieldType;
 
+const fallbackFieldTypes = (): void => {
+  type Fields = Pick<LogFields, "fallbackTo" | "fallbackReason" | "cooldownUntil">;
+  type Expected = {
+    readonly fallbackTo?: string;
+    readonly fallbackReason?: "limit" | "probe" | "returned" | "fallback_limit";
+    readonly cooldownUntil?: number;
+  };
+  type Matches = [Fields, Expected] extends [Expected, Fields] ? true : false;
+  const matches: Matches = true;
+  void matches;
+};
+void fallbackFieldTypes;
+
 const lifecycleFieldTypes = (): void => {
   type LifecycleFields = Pick<LogFields, "pid" | "signal" | "exitCode" | "version" | "requesterPid" | "requesterPpid">;
   type Expected = {
