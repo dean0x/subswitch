@@ -16,16 +16,20 @@ const replies = { "--version": "2026.11.9-build Fixture account\n", status: "Log
 type Replies = Readonly<Record<string, string | null>>;
 const fixture = (output: Replies = replies) => {
   const calls: Parameters<CursorSpawn>[] = [];
-  const signals: Array<readonly [number, NodeJS.Signals | 0]> = [];
+  const commands = new Map<number, string>();
+  const signals: Array<readonly [string | undefined, NodeJS.Signals | 0]> = [];
   const runner = createCursorRunner(binaryPath, { neutralCwd, cliConfigDir }, {
     env: { HOME: "/fixture/home", LC_ALL: "C", CURSOR_CONFIG_DIR: "/fixture/ignored", UNSHARED: "fixture" },
     spawn: (...args) => {
       calls.push(args);
+      const pid = 12345 + calls.length;
+      const command = args[1][0] ?? "";
+      commands.set(pid, command);
       const child = Object.assign(new EventEmitter(), {
-        pid: 12345, stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+        pid, stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
       });
       child.stdin.once("finish", () => {
-        const text = output[args[1][0] ?? ""];
+        const text = output[command];
         if (text === null) return;
         child.stdout.end(text ?? "");
         child.stderr.end("Fixture stderr");
@@ -33,7 +37,7 @@ const fixture = (output: Replies = replies) => {
       });
       return child;
     },
-    signalGroup: (pid, signal) => { signals.push([pid, signal]); return false; },
+    signalGroup: (pid, signal) => { signals.push([commands.get(pid), signal]); return false; },
   });
   return { calls, signals, cursorRunner: ok({ binaryPath, runner }) };
 };
@@ -92,8 +96,7 @@ for (const [name, response] of [["byte cap", `Logged in\n${"x".repeat(257 * 1024
     const { cursorRunner, signals } = fixture({ ...replies, status: response });
     const { code, report } = await examine(cursorRunner);
     assert.match(report, /cursor sign-in: +WARN .*unknown/);
-    // Version and models probe on normal close. Only status receives SIGTERM.
-    assert.deepEqual(signals, [[12345, 0], [12345, "SIGTERM"], [12345, 0]]);
+    assert.deepEqual(signals.filter(([, signal]) => signal !== 0), [["status", "SIGTERM"]]);
     assert.equal(code, 0);
   });
 }
