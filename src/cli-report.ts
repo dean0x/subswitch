@@ -1,5 +1,5 @@
 import { withCredential, type CredentialKindTable, type ProviderRuntimeConfig, type RoutingDestination } from "./config.js";
-import type { redirectSummary } from "./model-redirect.js";
+import type { RedirectTable, redirectSummary } from "./model-redirect.js";
 import type { ProviderId } from "./models.js";
 
 const BANNER_HOST: CredentialKindTable<string> = {
@@ -23,10 +23,20 @@ export const formatProviderBanner = (id: ProviderId, modelCount: number, credent
   return `  ${id.padEnd(8)}  ${modelCount} model${modelCount === 1 ? "" : "s"}${suffix}`;
 };
 
-type RedirectEntry = ReturnType<typeof redirectSummary>[number];
+type RedirectEntry = ReturnType<typeof redirectSummary>[number] | RedirectTable["rules"][number];
+
+const formatPrimary = (source: string, count: number, enabled: boolean): string =>
+  `${source} (${count} fallback${count === 1 ? "" : "s"}${enabled ? "" : ", off"})`;
 
 export const formatRedirectRule = (entry: RedirectEntry): string => {
-  if (entry.kind === "off") return `${entry.source} → ${entry.target} (off)`;
+  if (entry.kind === "primary") {
+    if ("enabled" in entry) return formatPrimary(entry.source, entry.fallbacks, entry.enabled);
+    return formatPrimary(entry.source, entry.fallbacks.length, true);
+  }
+  if (entry.kind === "off") {
+    if ("target" in entry) return `${entry.source} → ${entry.target} (off)`;
+    return formatPrimary(entry.source, entry.fallbackCount, false);
+  }
   return `${entry.source} → ${entry.provider}:${entry.id}${entry.metered ? " (metered)" : ""}`;
 };
 

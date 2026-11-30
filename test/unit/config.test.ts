@@ -48,7 +48,10 @@ describe("modelRedirects config sources", () => {
       readFile: path => Object.hasOwn(files, path) ? JSON.stringify(files[path]) : missingFile(),
     });
 
-  for (const [name, modelRedirects] of Object.entries({ rule, "empty object": {}, "empty array": [], null: null })) {
+  const primary = { primary: "anthropic", fallbacks: [{ target: "codex:sol" }] };
+  const primaryRule = { "claude-opus-5-5": primary };
+
+  for (const [name, modelRedirects] of Object.entries({ rule, "primary rule": primaryRule, "empty object": {}, "empty array": [], null: null })) {
     it(`refuses a project ${name} and names only modelRedirects`, () => {
       const result = loadFiles({ [projectPath]: { modelRedirects } });
       assert.ok(!result.ok && result.error.kind === "translate");
@@ -65,6 +68,39 @@ describe("modelRedirects config sources", () => {
     assert.deepEqual(user.value.config.modelRedirects, expected);
     assert.deepEqual(selected.value.config.modelRedirects, expected);
   });
+
+  it("loads the primary rule only from a user or selected file", () => {
+    const user = loadFiles({ [userPath]: { modelRedirects: primaryRule } });
+    const selected = loadFiles({ [selectedPath]: { modelRedirects: primaryRule } }, { SUBSWITCH_CONFIG: selectedPath });
+    assert.ok(user.ok && selected.ok);
+    const expected = { "claude-opus-5-5": { ...primary, enabled: true } };
+    assert.deepEqual(user.value.config.modelRedirects, expected);
+    assert.deepEqual(selected.value.config.modelRedirects, expected);
+  });
+
+  const cases = [
+    ["both kinds", { ...primary, ...rule["claude-opus-5-5"] }],
+    ["neither kind", {}],
+    ["an unknown key", { ...primary, extra: "fixture-value" }],
+    ["a different primary", { ...primary, primary: "fixture-value" }],
+    ["no fallback list", { primary: "anthropic" }],
+    ["an empty fallback list", { ...primary, fallbacks: [] }],
+    ["four fallback entries", { ...primary, fallbacks: Array(4).fill(primary.fallbacks[0]) }],
+    ["rule-level metered", { ...primary, metered: true }],
+    ["fallbacks on a target rule", { ...rule["claude-opus-5-5"], fallbacks: primary.fallbacks }],
+    ["a trigger key", { ...primary, triggers: ["limit"] }],
+    ["an unknown entry key", { ...primary, fallbacks: [{ target: "codex:sol", extra: "fixture-value" }] }],
+    ["an entry with metered false", { ...primary, fallbacks: [{ target: "codex:sol", metered: false }] }],
+    ["an entry without a target", { ...primary, fallbacks: [{}] }],
+  ] as const;
+  for (const [name, invalid] of cases) {
+    it(`refuses ${name} and names the rule without its values`, () => {
+      const result = loadFiles({ [userPath]: { modelRedirects: { "claude-opus-5-5": invalid } } });
+      assert.ok(!result.ok && result.error.kind === "translate");
+      assert.match(result.error.message, /modelRedirects\.claude-opus-5-5[:.]/);
+      assert.doesNotMatch(result.error.message, /fixture-value|codex:sol/);
+    });
+  }
 
   for (const [role, aliases] of Object.entries({
     key: { "claude-opus-5-5": "gpt-6.2-sol" },

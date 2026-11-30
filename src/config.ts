@@ -190,13 +190,27 @@ export const ModelRedirectSourceSchema = z.string()
   .refine(isReservedAnthropicName);
 export const ModelRedirectTargetSchema = z.string().min(1).max(200).regex(/^[A-Za-z0-9][A-Za-z0-9._/:-]*$/);
 
-const ModelRedirectSchema = z.strictObject({
+export const MAX_MODEL_FALLBACKS = 3;
+const ModelFallbackEntrySchema = z.strictObject({
   target: ModelRedirectTargetSchema,
-  enabled: z.boolean().default(true),
   metered: z.literal(true).optional(),
-});
+}).readonly();
 
-export type ModelRedirectConfig = Readonly<z.infer<typeof ModelRedirectSchema>>;
+const ModelRedirectSchema = z.union([
+  z.strictObject({
+    target: ModelRedirectTargetSchema,
+    enabled: z.boolean().default(true),
+    metered: z.literal(true).optional(),
+  }),
+  z.strictObject({
+    primary: z.literal("anthropic"),
+    enabled: z.boolean().default(true),
+    fallbacks: z.array(ModelFallbackEntrySchema).min(1).max(MAX_MODEL_FALLBACKS).readonly(),
+  }),
+]);
+
+export type ModelFallbackConfig = z.output<typeof ModelFallbackEntrySchema>;
+export type ModelRedirectConfig = Readonly<z.output<typeof ModelRedirectSchema>>;
 
 // Check raw keys before Zod parses the record and drops an own __proto__ key.
 const ModelRedirectsSchema = z.unknown().superRefine((raw, ctx) => {

@@ -1,10 +1,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { aliasesByProvider, loadConfig, providerConfigFor, type Config, type ProviderRuntimeConfig } from "../../src/config.js";
-import { buildRedirectTable, redirectSummary, RedirectSummarySchema, redirectVerdict } from "../../src/model-redirect.js";
+import { buildRedirectTable, fallbackVerdict, redirectSummary, RedirectSummarySchema, redirectVerdict, type RedirectTable } from "../../src/model-redirect.js";
 import { buildRoutingTable, MODEL_REGISTRY, resolveModel, type ModelEntry } from "../../src/models.js";
 import { decideRoute } from "../../src/router.js";
 import { TOGETHER_API_KEY_ENV, TOGETHER_KEYCHAIN_SERVICE } from "../../src/together-auth.js";
+import { keychainCredential } from "../fixtures/native-keychain.js";
 
 const source = "claude-opus-5-5";
 const load = (modelRedirects: unknown, extra: Readonly<Record<string, unknown>> = {}) =>
@@ -52,7 +53,7 @@ describe("modelRedirects config", () => {
 
   for (const [name, rule, error] of [
     ["unknown rule field", { target: "codex:sol", extra: true }, /modelRedirects\.claude-opus-5-5:.*Unrecognized key/],
-    ["false metered flag", { target: "together:org/model", metered: false }, /modelRedirects\.claude-opus-5-5\.metered:/],
+    ["false metered flag", { target: "together:org/model", metered: false }, /modelRedirects\.claude-opus-5-5:/],
     ["target with a space", { target: "codex:sol test" }, /modelRedirects\.claude-opus-5-5\.target:/],
     ["target with a line break", { target: "codex:sol\n" }, /modelRedirects\.claude-opus-5-5\.target:/],
     ["overlong target", { target: `codex:${"x".repeat(195)}` }, /modelRedirects\.claude-opus-5-5\.target:.*200/],
@@ -98,6 +99,12 @@ const tableFor = (modelRedirects: unknown) => {
   return result.value;
 };
 
+const targetFor = (table: RedirectTable, model = source) => {
+  const rule = table.match(model);
+  assert.ok(rule?.kind === "on");
+  return rule;
+};
+
 describe("buildRedirectTable", () => {
   it("retains a disabled target without resolving it or reading provider config", () => {
     const config = parsedConfig(load({ [source]: { target: "retired:old-model", enabled: false } }));
@@ -121,7 +128,7 @@ describe("buildRedirectTable", () => {
     assert.deepEqual(table.uncatalogued, []);
 
     const withVariant = tableFor({ [source]: { target: "codex:sol" }, [variant]: { target: "codex:astra" } });
-    assert.equal(withVariant.match(variant)?.id, "gpt-6.2-astra");
+    assert.equal(targetFor(withVariant, variant).id, "gpt-6.2-astra");
     assert.deepEqual(withVariant.uncatalogued, [variant]);
   });
 
@@ -180,7 +187,7 @@ describe("buildRedirectTable", () => {
     });
     const result = build(config);
     assert.ok(result.ok);
-    assert.equal(result.value.match(source)?.id, "gpt-6.2-sol");
+    assert.equal(targetFor(result.value).id, "gpt-6.2-sol");
   });
 
   it("requires opt-in for a metered target and accepts an unlisted Together model id", () => {
@@ -208,12 +215,12 @@ describe("buildRedirectTable", () => {
     assert.deepEqual(buildFor(), { ok: false, error: [`modelRedirects.${source}: target requires metered:true`] });
     const allowed = buildFor(true);
     assert.ok(allowed.ok);
-    assert.equal(allowed.value.match(source)?.metered, true);
+    assert.equal(targetFor(allowed.value).metered, true);
   });
 
   it("accepts metered:true for an unmetered target without marking it as metered", () => {
     const table = tableFor({ [source]: { target: "codex:sol", metered: true } });
-    assert.equal(table.match(source)?.metered, false);
+    assert.equal(targetFor(table).metered, false);
   });
 
   for (const target of ["codex:claude-external", "codex:sonnet"]) {
@@ -221,8 +228,8 @@ describe("buildRedirectTable", () => {
       const registry = [{ id: "claude-external", provider: "codex", family: "sonnet", gen: [1] }] as const;
       const result = build(parsedConfig(load({ [source]: { target } })), registry);
       assert.ok(result.ok);
-      const rule = result.value.match(source);
-      assert.equal(rule?.provider, "codex");
+      const rule = targetFor(result.value);
+      assert.equal(rule.provider, "codex");
       assert.equal(rule.id, "claude-external");
     });
   }
@@ -235,10 +242,108 @@ describe("buildRedirectTable", () => {
   });
 });
 
+describe("primary redirect rules", () => {
+  const ruleFor = (...fallbacks: { target: string; metered?: true }[]) => ({
+    [source]: { primary: "anthropic", fallbacks },
+  });
+  const buildFor = (...fallbacks: Parameters<typeof ruleFor>) =>
+    build(parsedConfig(load(ruleFor(...fallbacks))));
+
+  it("builds ordered canonical fallbacks without configured aliases", () => {
+    const config = parsedConfig(load(ruleFor({ target: "codex:sol" }, { target: "together:org/model", metered: true }), {
+      providers: { codex: { aliases: { sol: "gpt-6.1-sol" } } },
+    }));
+    const built = build(config);
+    assert.ok(built.ok);
+    assert.deepEqual(built.value.match(source), {
+      kind: "primary", source, marker: `${source}->anthropic`, fallbacks: [
+        { provider: "codex", id: "gpt-6.2-sol", metered: false, marker: `${source}->codex:gpt-6.2-sol` },
+        { provider: "together", id: "org/model", metered: true, marker: `${source}->together:org/model` },
+      ],
+    });
+  });
+
+  it("keeps a disabled rule off without provider access", () => {
+    const config = parsedConfig(load({ [source]: { primary: "anthropic", enabled: false, fallbacks: [{ target: "cursor:x" }] } }));
+    const built = buildRedirectTable(config, () => assert.fail("disabled rule read provider config"));
+    assert.ok(built.ok);
+    assert.deepEqual(built.value.rules, [{ kind: "off", source, primary: "anthropic", fallbackCount: 1 }]);
+    assert.equal(built.value.match(source), undefined);
+    assert.deepEqual(redirectSummary(built.value), [{ kind: "primary", source, enabled: false, fallbacks: 1 }]);
+  });
+
+  for (const [target, reason] of [
+    ["anthropic:claude-other", "target must be qualified as provider:model"],
+    ["gpt-6.2-sol", "target must be qualified as provider:model"],
+    ["unknown:fixture", "target must be qualified as provider:model"],
+    ["cursor:fixture", "target must be qualified as provider:model"],
+    ["codex:absent", "target does not resolve to a model"],
+  ] as const) {
+    it(`refuses ${target} without including its value in the error`, () => {
+      assert.deepEqual(buildFor({ target }), { ok: false, error: [`modelRedirects.${source}.fallbacks.0: ${reason}`] });
+    });
+  }
+
+  it("accepts the native Keychain credential kind as an unmetered fallback", () => {
+    const config = parsedConfig(load(ruleFor({ target: "codex:sol" })));
+    const result = buildRedirectTable(config, () => ({ ...keychainCredential, active: true, displayName: "Fixture" }));
+    assert.ok(result.ok, result.ok ? undefined : result.error.join("; "));
+    const rule = result.value.match(source);
+    assert.ok(rule?.kind === "primary");
+    assert.equal(rule.fallbacks[0]?.metered, false);
+  });
+
+  it("refuses an inactive fallback provider", () => {
+    const config = parsedConfig(load(ruleFor({ target: "codex:sol" })));
+    const result = buildRedirectTable(config, id => ({ ...providerConfigFor(config, id), active: false }));
+    assert.deepEqual(result, { ok: false, error: [`modelRedirects.${source}.fallbacks.0: target provider is inactive`] });
+  });
+
+  it("refuses a target resolved under another provider", () => {
+    const registry = [{ id: "codex:shadow", provider: "together", gen: [] }] as const;
+    const result = build(parsedConfig(load(ruleFor({ target: "codex:shadow", metered: true }))), registry);
+    assert.deepEqual(result, { ok: false, error: [`modelRedirects.${source}.fallbacks.0: target resolves to a different provider`] });
+  });
+
+  it("refuses duplicates after canonical resolution", () => {
+    assert.deepEqual(buildFor({ target: "codex:sol" }, { target: "codex:gpt-6.2-sol" }), {
+      ok: false, error: [`modelRedirects.${source}.fallbacks.1: duplicate fallback target`],
+    });
+  });
+
+  it("requires separate opt-in for each metered fallback", () => {
+    assert.deepEqual(buildFor({ target: "codex:sol", metered: true }, { target: "together:org/model" }), {
+      ok: false, error: [`modelRedirects.${source}.fallbacks.1: target requires metered:true`],
+    });
+  });
+
+  it("dispatches only Anthropic for a primary rule and only the stored provider for a fallback", () => {
+    const rule = tableFor(ruleFor({ target: "codex:sol" })).match(source);
+    assert.ok(rule?.kind === "primary");
+    const target = rule.fallbacks[0];
+    assert.ok(target);
+    const matching = decideRoute("POST", "/v1/messages", { kind: "resolved", target });
+    const other = decideRoute("POST", "/v1/messages", { kind: "resolved", target: { ...target, provider: "together" } });
+    const anthropic = { kind: "anthropic" } as const;
+    assert.equal(redirectVerdict(rule, anthropic), "dispatch");
+    assert.equal(redirectVerdict(rule, matching), "refuse");
+    assert.equal(fallbackVerdict(target, anthropic), "refuse");
+    assert.equal(fallbackVerdict(target, other), "refuse");
+    assert.equal(fallbackVerdict(target, matching), "dispatch");
+  });
+
+  it("reports a primary rule without exposing its fallbacks", () => {
+    const summary = redirectSummary(tableFor(ruleFor({ target: "codex:sol" })));
+    assert.deepEqual(summary, [{ kind: "primary", source, enabled: true, fallbacks: 1 }]);
+    assert.deepEqual(RedirectSummarySchema.safeParse(summary), { success: true, data: summary });
+    assert.ok(!RedirectSummarySchema.safeParse([{ ...summary[0], id: "not-public" }]).success);
+    assert.ok(!RedirectSummarySchema.safeParse([{ ...summary[0], fallbacks: 4 }]).success);
+  });
+});
+
 describe("redirectVerdict", () => {
   it("refuses a matched rule on a non-provider decision or a different provider", () => {
-    const match = tableFor({ [source]: { target: "codex:sol" } }).match(source);
-    assert.ok(match);
+    const match = targetFor(tableFor({ [source]: { target: "codex:sol" } }));
     assert.equal(redirectVerdict(match, { kind: "anthropic" }), "refuse");
     const wrongProvider = decideRoute("POST", "/v1/messages", {
       kind: "resolved", target: { provider: "together", id: match.id },
@@ -247,8 +352,7 @@ describe("redirectVerdict", () => {
   });
 
   it("dispatches a same-provider decision and leaves an unmatched request alone", () => {
-    const match = tableFor({ [source]: { target: "codex:sol" } }).match(source);
-    assert.ok(match);
+    const match = targetFor(tableFor({ [source]: { target: "codex:sol" } }));
     const decision = decideRoute("POST", "/v1/messages", { kind: "resolved", target: match });
     assert.equal(redirectVerdict(match, decision), "dispatch");
     assert.equal(redirectVerdict(undefined, { kind: "anthropic" }), "dispatch");

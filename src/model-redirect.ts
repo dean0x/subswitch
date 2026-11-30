@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { claudeModel } from "./claude-models.js";
 import {
-  MAX_MODEL_REDIRECTS, ModelRedirectSourceSchema, ModelRedirectTargetSchema, withCredential,
+  MAX_MODEL_FALLBACKS, MAX_MODEL_REDIRECTS, ModelRedirectSourceSchema, ModelRedirectTargetSchema, withCredential,
   type Config, type CredentialKindTable, type ModelRedirectConfig, type ProviderRuntimeConfig,
 } from "./config.js";
 import {
@@ -11,25 +11,37 @@ import {
 import { err, ok, type Result } from "./result.js";
 import type { Route } from "./router.js";
 
-type ActiveRedirect = {
-  readonly kind: "on";
-  readonly source: string;
+type ResolvedTarget = {
   readonly provider: ProviderId;
   readonly id: string;
   readonly metered: boolean;
-  readonly marker: string;
 };
 
-type RedirectRule = ActiveRedirect | {
-  readonly kind: "off";
+export type FallbackTarget = ResolvedTarget & { readonly marker: string };
+
+type ActiveRedirect = FallbackTarget & {
+  readonly kind: "on";
   readonly source: string;
-  readonly target: string;
 };
+
+export type PrimaryRedirect = {
+  readonly kind: "primary";
+  readonly source: string;
+  readonly marker: string;
+  readonly fallbacks: readonly FallbackTarget[];
+};
+
+type ActiveRule = ActiveRedirect | PrimaryRedirect;
+type PrimaryConfig = Extract<ModelRedirectConfig, { primary: string }>;
+type RedirectRule = ActiveRule | ({ readonly kind: "off"; readonly source: string } & (
+  | { readonly target: string }
+  | { readonly primary: PrimaryConfig["primary"]; readonly fallbackCount: number }
+));
 
 export interface RedirectTable {
   readonly rules: readonly RedirectRule[];
   readonly uncatalogued: readonly string[];
-  readonly match: (model: string) => ActiveRedirect | undefined;
+  readonly match: (model: string) => ActiveRule | undefined;
 }
 
 // Derive every key from the closed provider list. No configured alias enters this table.
@@ -41,15 +53,21 @@ const METERED: CredentialKindTable<boolean> = {
   "native-keychain": () => false,
 };
 
+const FALLBACK_CAPABLE: CredentialKindTable<boolean> = {
+  "oauth-file": () => true,
+  "api-key": () => true,
+  "native-keychain": () => true,
+};
+
 type ProviderConfigAccessor = (id: ProviderId) => ProviderRuntimeConfig;
 
-const resolveRedirect = (
-  source: string,
-  rule: ModelRedirectConfig,
+const resolveTarget = (
+  target: string,
+  meteredOptIn: true | undefined,
   routing: RoutingTable,
   providerConfig: ProviderConfigAccessor,
-): Result<ActiveRedirect, string> => {
-  const { target } = rule;
+  fallback: boolean,
+): Result<ResolvedTarget, string> => {
   const colon = target.indexOf(":");
   const prefix = target.slice(0, colon);
   const provider = PROVIDER_IDS.find(id => id === prefix);
@@ -62,11 +80,40 @@ const resolveRedirect = (
 
   const runtime = providerConfig(provider);
   if (!runtime.active) return err("target provider is inactive");
+  if (fallback && !withCredential(runtime, FALLBACK_CAPABLE)) return err("target does not support fallback");
   const metered = withCredential(runtime, METERED);
-  if (metered && rule.metered !== true) return err("target requires metered:true");
+  if (metered && meteredOptIn !== true) return err("target requires metered:true");
 
-  const { id } = resolution.target;
-  return ok({ kind: "on", source, provider, id, metered, marker: `${source}->${provider}:${id}` });
+  return ok({ provider, id: resolution.target.id, metered });
+};
+
+const withMarker = (source: string, target: ResolvedTarget): FallbackTarget => ({
+  ...target, marker: `${source}->${target.provider}:${target.id}`,
+});
+
+const resolveRule = (
+  source: string,
+  rule: ModelRedirectConfig,
+  routing: RoutingTable,
+  providerConfig: ProviderConfigAccessor,
+): Result<ActiveRule, string> => {
+  const path = `modelRedirects.${source}`;
+  if ("target" in rule) {
+    const result = resolveTarget(rule.target, rule.metered, routing, providerConfig, false);
+    return result.ok ? ok({ kind: "on", source, ...withMarker(source, result.value) }) : err(`${path}: ${result.error}`);
+  }
+
+  const fallbacks: FallbackTarget[] = [];
+  for (const [index, entry] of rule.fallbacks.entries()) {
+    const entryPath = `${path}.fallbacks.${index}`;
+    const result = resolveTarget(entry.target, entry.metered, routing, providerConfig, true);
+    if (!result.ok) return err(`${entryPath}: ${result.error}`);
+    const target = withMarker(source, result.value);
+    if (fallbacks.some(previous => previous.provider === target.provider && previous.id === target.id))
+      return err(`${entryPath}: duplicate fallback target`);
+    fallbacks.push(target);
+  }
+  return ok({ kind: "primary", source, marker: `${source}->${rule.primary}`, fallbacks });
 };
 
 export const buildRedirectTable = (
@@ -77,19 +124,20 @@ export const buildRedirectTable = (
   const rules: RedirectRule[] = [];
   const uncatalogued: string[] = [];
   const errors: string[] = [];
-  const active = new Map<string, ActiveRedirect>();
+  const active = new Map<string, ActiveRule>();
   let routing: RoutingTable | undefined;
 
   for (const [source, rule] of Object.entries(config.modelRedirects)) {
     if (claudeModel(source) === undefined) uncatalogued.push(source);
     if (!rule.enabled) {
-      rules.push({ kind: "off", source, target: rule.target });
+      rules.push("target" in rule ? { kind: "off", source, target: rule.target }
+        : { kind: "off", source, primary: rule.primary, fallbackCount: rule.fallbacks.length });
       continue;
     }
     routing ??= buildRoutingTable(registry, NO_ALIASES).table;
-    const result = resolveRedirect(source, rule, routing, providerConfig);
+    const result = resolveRule(source, rule, routing, providerConfig);
     if (!result.ok) {
-      errors.push(`modelRedirects.${source}: ${result.error}`);
+      errors.push(result.error);
       continue;
     }
     rules.push(result.value);
@@ -100,8 +148,16 @@ export const buildRedirectTable = (
   return ok({ rules, uncatalogued, match: model => active.get(model) });
 };
 
-export const redirectVerdict = (rule: ActiveRedirect | undefined, decision: Route): "dispatch" | "refuse" =>
-  rule !== undefined && (decision.kind !== "provider" || decision.provider !== rule.provider) ? "refuse" : "dispatch";
+type Verdict = "dispatch" | "refuse";
+
+export const fallbackVerdict = (target: FallbackTarget, decision: Route): Verdict =>
+  decision.kind === "provider" && decision.provider === target.provider ? "dispatch" : "refuse";
+
+export const redirectVerdict = (rule: ActiveRule | undefined, decision: Route): Verdict => {
+  if (rule === undefined) return "dispatch";
+  if (rule.kind === "primary") return decision.kind === "anthropic" ? "dispatch" : "refuse";
+  return fallbackVerdict(rule, decision);
+};
 
 export const RedirectSummarySchema = z.array(z.discriminatedUnion("kind", [
   z.strictObject({
@@ -116,11 +172,22 @@ export const RedirectSummarySchema = z.array(z.discriminatedUnion("kind", [
     source: ModelRedirectSourceSchema,
     target: ModelRedirectTargetSchema,
   }),
+  z.strictObject({
+    kind: z.literal("primary"),
+    source: ModelRedirectSourceSchema,
+    enabled: z.boolean(),
+    fallbacks: z.int().min(1).max(MAX_MODEL_FALLBACKS),
+    state: z.enum(["ready", "retry", "cooldown", "probing"]).optional(),
+  }),
 ])).max(MAX_MODEL_REDIRECTS).readonly();
 
 export const redirectSummary = (table: RedirectTable): z.output<typeof RedirectSummarySchema> =>
   table.rules.map(rule => {
-    if (rule.kind === "off") return { kind: rule.kind, source: rule.source, target: rule.target };
+    if (rule.kind === "primary") return { kind: "primary", source: rule.source, enabled: true, fallbacks: rule.fallbacks.length };
+    if (rule.kind === "off") {
+      if ("target" in rule) return { kind: "off", source: rule.source, target: rule.target };
+      return { kind: "primary", source: rule.source, enabled: false, fallbacks: rule.fallbackCount };
+    }
     const { kind, source, provider, id, metered } = rule;
     return { kind, source, provider, id, metered };
   });

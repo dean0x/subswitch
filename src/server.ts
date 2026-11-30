@@ -690,9 +690,9 @@ export const createProxyServer = (deps: ServerDeps): Server => {
         bodyMode = "streamed";
       }
 
-      // A matched request uses the target resolved at startup. It skips explicit routes and aliases.
+      // A matched rule skips explicit routes and aliases. Target rules use the startup resolution.
       const rule = model === undefined ? undefined : deps.modelRedirects.match(model);
-      redirect = rule?.marker;
+      redirect = rule?.kind === "on" ? rule.marker : undefined;
       if (ingest.value.kind === "over_window" && model === undefined && deps.modelRedirects.rules.some(entry => entry.kind === "on")) {
         logger.log("warn", "model_redirect_unsniffed", { path: logPath });
       }
@@ -709,8 +709,8 @@ export const createProxyServer = (deps: ServerDeps): Server => {
         if (pathname === "/v1/messages" && routedBody) { await deps.sharedRouting.http(req, res, routedBody, "claude-code", explicit); return; }
       }
       let resolution: ModelResolution = { kind: "unresolved" };
-      if (rule !== undefined) resolution = { kind: "resolved", target: { provider: rule.provider, id: rule.id } };
-      else if (model !== undefined) resolution = deps.resolve(model);
+      if (rule?.kind === "on") resolution = { kind: "resolved", target: { provider: rule.provider, id: rule.id } };
+      else if (rule === undefined && model !== undefined) resolution = deps.resolve(model);
       const decision = decideRoute(req.method ?? "POST", path, resolution);
       if (redirectVerdict(rule, decision) === "refuse") {
         route = "redirect_refused";
