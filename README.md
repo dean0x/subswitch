@@ -797,6 +797,10 @@ SubSwitch resolves `agent`, then `cursor-agent`, on the relay's `PATH`, unless y
 login service cannot find the CLI. The service does not use your shell's `PATH`.
 If a CLI update moves the binary, correct the path if necessary and restart the relay.
 
+SubSwitch refuses the resolved binary path if any folder belongs to an account other
+than the relay user or root. It also refuses a group- or world-writable folder without
+the sticky bit. This limit does not affect the standard Cursor CLI install.
+
 ## Codex → Claude
 
 Sign in normally with both clients, then enable the reverse path:

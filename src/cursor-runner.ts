@@ -38,7 +38,8 @@ const checkBinaryParents = (directory: string, fs: CursorBinaryFs, uid: number):
   let parent = directory;
   for (let depth = 0; depth < MAX_BINARY_PARENT_DEPTH; depth++) {
     const stat = fs.lstat(parent);
-    if (!stat.isDirectory() || (sharedWrite(stat) && !ownedByUserOrRoot(stat, uid))) return false;
+    if (!stat.isDirectory() || !ownedByUserOrRoot(stat, uid)) return false;
+    if (sharedWrite(stat) && (stat.mode & 0o1000) === 0) return false;
     const next = dirname(parent);
     if (next === parent) return true;
     parent = next;

@@ -90,7 +90,9 @@ Wiring is in `src/server.ts`: `resolveLiveCursor`, `liveCursorDeps`, `liveCursor
 
 ### Binary and env
 
-`resolveCursorBinary` takes `providers.cursor.binaryPath`, or it searches `agent` and then `cursor-agent` in the absolute entries of `PATH`. The resolved file must be a regular, executable file that the user or root owns. Its mode must permit only the owner to write. The resolver checks the parent chain and the bundled `node` and `index.js` for the standard versioned launcher. A failure gives `binary_missing`. Server code calls it only after the opt-in gate.
+`resolveCursorBinary` takes `providers.cursor.binaryPath`, or it searches `agent` and then `cursor-agent` in the absolute entries of `PATH`. The resolved file must be a regular, executable file that the user or root owns. Its mode must permit only the owner to write. The user or root must own each folder in the resolved path. A folder with group or world write access must have the sticky bit.
+
+For the standard versioned launcher, the resolver also checks the bundled `node` and `index.js`. The bundled `node` must be executable. A failure gives `binary_missing`. Server code calls the resolver only after the opt-in gate.
 
 The runner sets `PATH` to the binary folder plus the system path. The server spawn wrapper adds `detached: true` so `process.kill(-pid)` reaches the group. It clears `NODE_V8_COVERAGE`. The runner sends SIGTERM on a stop request or when group members remain after the leader closes. If the group has not stopped, the runner sends SIGKILL after `CURSOR_KILL_GRACE_MS`. The runner waits at most 500 ms for pipe closure after SIGKILL, or after a stop request if the group is already gone. At that limit, the runner closes both output streams and settles `exited` with `run_failed`.
 

@@ -59,12 +59,24 @@ it("accepts a root-owned explicit binary at its absolute real path", () => {
   assert.deepEqual(resolveCursorBinary("/explicit", "/first", fs), ok("/trusted/agent"));
 });
 
-it("refuses foreign writable ancestors of the resolved binary", () => {
-  const paths = { "/explicit": { real: "/foreign/private/agent" } };
-  for (const mode of [0o775, 0o757]) {
-    const fs = binaryFs(paths, { "/foreign": { uid: 101, mode } });
+for (const [name, stat] of Object.entries({
+  "user-owned 0775": { uid: 100, mode: 0o775 },
+  "user-owned 0777": { uid: 100, mode: 0o777 },
+  "root-owned 0777": { uid: 0, mode: 0o777 },
+  "foreign-owned 0755": { uid: 101, mode: 0o755 },
+  "foreign-owned 0775": { uid: 101, mode: 0o775 },
+  "foreign-owned 0757": { uid: 101, mode: 0o757 },
+})) {
+  it(`refuses a ${name} ancestor of the resolved binary`, () => {
+    const fs = binaryFs({ "/explicit": { real: "/install/bin/agent" } }, { "/install": stat });
     assert.deepEqual(resolveCursorBinary("/explicit", undefined, fs), { ok: false, error: "binary_missing" });
-  }
+  });
+}
+
+it("accepts a root-owned 1777 ancestor of the resolved binary", () => {
+  const real = "/install/bin/agent";
+  const fs = binaryFs({ "/explicit": { real } }, { "/install": { uid: 0, mode: 0o1777 } });
+  assert.deepEqual(resolveCursorBinary("/explicit", undefined, fs), ok(real));
 });
 
 const install = "/home/me/.local/share/cursor-agent/versions/test-version";
@@ -81,6 +93,16 @@ it("accepts a private versioned launcher and its private companion files", () =>
 
 it("refuses a versioned launcher with a writable bundled Node binary", () => {
   const fs = binaryFs(launcher, { ...companions, [bundledNode]: { file: true, mode: 0o770 } });
+  assert.deepEqual(resolveCursorBinary("/explicit", undefined, fs), { ok: false, error: "binary_missing" });
+});
+
+it("refuses a versioned launcher when its bundled Node cannot execute", () => {
+  const fs = {
+    ...binaryFs(launcher, companions),
+    checkExecutable: (path: string) => {
+      if (path === bundledNode) throw new Error("Not executable");
+    },
+  };
   assert.deepEqual(resolveCursorBinary("/explicit", undefined, fs), { ok: false, error: "binary_missing" });
 });
 
