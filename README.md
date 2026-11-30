@@ -53,6 +53,8 @@ Codex ───────► SubSwitch ──► Anthropic for selected Claude
 
 Use `modelRedirects` to send a Claude Code model name to a different provider.
 A rule can affect both the main session and subagents. It does not affect the Codex client.
+A live check covered one Codex target (`codex:gpt-6.2-sol`) with one main turn and one subagent turn.
+The Kimi and Together targets and longer sessions had no live check.
 
 > **The Claude Code harness works best with Claude models.** The target can have a
 > smaller context window. The target does not receive Claude's signed `thinking`

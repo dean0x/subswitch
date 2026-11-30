@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.10.0] - 2026-11-30
 
 ### Added
 
@@ -28,10 +28,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   use this route. See [Cursor (CLI)](README.md#cursor-cli) for setup and limits.
 - Set `modelRedirects` in the user config to send an exact Claude Code model name to Codex, Kimi or Together.
   Run `subswitch doctor` before you restart the relay. Together rules require `metered: true`.
+  A live check covered one Codex target (`codex:gpt-6.2-sol`) with one main turn and one subagent turn.
+  The Kimi and Together targets had no live check.
 
 ### Fixed
 
 - Explicit Messages routes from Claude Code keep later text-only system entries in place, with their role and content unchanged.
+  This fix had no live check. Tests and a simulated probe cover it.
 
 ## [0.9.1] - 2026-11-29
 
@@ -43,7 +46,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- The release workflow publishes with npm trusted publishing. No npm token is used.
 - The Kimi docs state the result of the first capped live check (2026-11-29). Only
   `kimi-for-coding` had a live check. The README Known limitations section gives the result.
 
