@@ -205,6 +205,10 @@ export class QuotaStore {
     return "exhausted";
   }
 
+  ownsProbe(scope: AllowanceScope, reservation: symbol): boolean {
+    return this.scopes.get(scopeKey(scope))?.probing === reservation;
+  }
+
   reserve(scope: AllowanceScope, reservation = Symbol("quota-probe")): boolean {
     const readiness = this.readiness(scope);
     if (readiness === "exhausted" || readiness === "probing") return false;

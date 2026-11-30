@@ -1,3 +1,5 @@
+import type { ProviderId } from "../models.js";
+
 /** Explicit-route contracts. Legacy provider identifiers retain their existing meaning. */
 export type DestinationProviderId = "codex" | "claude";
 export type OriginatingClient = "claude-code" | "codex";
@@ -25,7 +27,7 @@ export interface RoutePolicy {
   affinity: "native-or-explicit";
 }
 export interface AllowanceScope {
-  provider: DestinationProviderId;
+  provider: DestinationProviderId | ProviderId;
   product: string;
   account: string;
   allowanceGroup: string;
