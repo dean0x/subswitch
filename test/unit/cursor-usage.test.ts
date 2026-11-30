@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { it, type TestContext } from "node:test";
 import {
   CursorUsageRecorder, cursorUsageRecordSchema, estimateCursorUsage, sumCursorUsage,
@@ -22,7 +22,7 @@ async function fixture(t: TestContext, randomUUID?: () => string) {
   const recorder = new CursorUsageRecorder(stateDir, 4317, { log: (...args) => { events.push(args); } }, {
     now: () => NOW, ...(randomUUID && { randomUUID }),
   });
-  return { file: join(stateDir, "cursor-usage", "4317", "cursor-usage.jsonl"), recorder, events };
+  return { stateDir, file: join(stateDir, "cursor-usage", "4317", "cursor-usage.jsonl"), recorder, events };
 }
 
 async function records(file: string) {
@@ -86,6 +86,67 @@ it("writes the estimate and its outcome with the injected run ID", async (t) => 
 
   assert.deepEqual(await records(file), [{ ...expected, runId: RUN_ID, inputTokens: 6, outputTokens: 7,
     cacheReadTokens: 0, cacheWriteTokens: 0, source: "estimate", outcome: "stopped" }]);
+});
+
+it("refuses a symlink in the usage folder path and warns once", async (t) => {
+  const { stateDir, recorder, events } = await fixture(t);
+  const alternate = join(stateDir, "alternate");
+  await mkdir(alternate, { mode: 0o700 });
+  await symlink(alternate, join(stateDir, "cursor-usage"), "dir");
+
+  recorder.record(result);
+  recorder.record(result);
+  await recorder.flush();
+
+  assert.deepEqual(await readdir(alternate), []);
+  assert.deepEqual(events, [["warn", "cursor_usage_recording_unavailable"]]);
+});
+
+it("does not append to an active usage file with mode 0700", async (t) => {
+  const { file, recorder } = await fixture(t);
+  await mkdir(dirname(file), { recursive: true, mode: 0o700 });
+  await writeFile(file, "keep\n", { mode: 0o600 });
+  await chmod(file, 0o700);
+
+  recorder.record(result);
+  await recorder.flush();
+
+  assert.equal(await readFile(file, "utf8"), "keep\n");
+});
+
+it("fits the 2 MiB usage cap and retains the newest eight files", async (t) => {
+  const { file, recorder, events } = await fixture(t, () => RUN_ID);
+  recorder.record(result);
+  await recorder.flush();
+
+  const directory = dirname(file);
+  const cap = 2 * 1024 * 1024;
+  const lineBytes = (await stat(file)).size;
+  const archives = Array.from({ length: 7 }, (_, index) => `cursor-usage.${index + 1}.jsonl`);
+  for (const name of archives) await writeFile(join(directory, name), name, { mode: 0o600 });
+
+  await truncate(file, cap - lineBytes);
+  recorder.record(result);
+  await recorder.flush();
+  assert.equal((await stat(file)).size, cap);
+
+  await truncate(file, cap - lineBytes + 1);
+  recorder.record(result);
+  await recorder.flush();
+
+  assert.deepEqual((await readdir(directory)).sort(), [...archives, "cursor-usage.jsonl"]);
+  assert.equal((await stat(join(directory, "cursor-usage.1.jsonl"))).size, cap - lineBytes + 1);
+  assert.equal(await readFile(join(directory, "cursor-usage.7.jsonl"), "utf8"), "cursor-usage.6.jsonl");
+  assert.deepEqual(await records(file), [{ ...expected, runId: RUN_ID }]);
+  assert.deepEqual(events, []);
+});
+
+it("uses the Cursor dropped warning code when the queue is full", async (t) => {
+  const { recorder, events } = await fixture(t);
+  for (let index = 0; index < 34; index++) recorder.record(result);
+  await recorder.flush();
+
+  assert.deepEqual(events, [["warn", "cursor_usage_recording_dropped"]]);
 });
 
 it("adds input, output and cache-write tokens but not cache-read tokens", () => {
