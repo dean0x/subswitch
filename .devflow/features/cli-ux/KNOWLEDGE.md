@@ -1,11 +1,11 @@
 ---
 feature: cli-ux
 name: CLI / init command / terminal UX
-description: "Use for the CLI, init wizard, doctor, serve banner, redirect and Kimi doctor rows, probe:kimi, probe:gemini, probe:redirect, config load, models table or terminal UX (TTY, colors, dry-run). Keywords: cli, doctor, banner, optedIn, config, redirect."
+description: "Use for the CLI, init, doctor, serve banner, redirect and fallback rows, probe:kimi, probe:gemini, probe:redirect, probe:fallback, config load or terminal UX. Keywords: cli, doctor, banner, config, fallback."
 category: architecture
-directories: [src/cli.ts, src/init.ts, src/doctor.ts, src/codex-doctor.ts, src/logger.ts, src/provider-events.ts, src/tty.ts, src/models.ts, src/agent-scan.ts, src/config.ts, src/server.ts, src/plain-object.ts, src/inbound-policy.ts, src/provider-transport.ts, e2e/gates/kimi-live-check.ts, src/model-redirect.ts, src/cli-report.ts, e2e/gates/redirect-live-check.ts, e2e/gates/live-check-shared.ts, test/helpers]
+directories: [src/cli.ts, src/init.ts, src/doctor.ts, src/codex-doctor.ts, src/logger.ts, src/provider-events.ts, src/tty.ts, src/models.ts, src/agent-scan.ts, src/config.ts, src/server.ts, src/plain-object.ts, src/inbound-policy.ts, src/provider-transport.ts, e2e/gates/kimi-live-check.ts, src/model-redirect.ts, src/cli-report.ts, e2e/gates/redirect-live-check.ts, e2e/gates/live-check-shared.ts, e2e/gates/fallback-live-check.ts, e2e/gates/fallback-limit-injector.ts, e2e/gates/fallback-limit-capture.ts, test/helpers]
 created: 2026-07-23
-updated: 2026-11-29
+updated: 2026-11-30
 ---
 
 # CLI / init command / terminal UX
@@ -26,6 +26,12 @@ updated: 2026-11-29
 - **KB-INV-13** `npm run probe:redirect` keeps its bounds. `--live` refuses under CI, without a TTY on stdin and stdout, and without the typed cap phrase. The transport sends at most `CODEX_CAP` Codex requests, with no retry and no token refresh, and only after `Probe.identify` accepts the exact parent turn shape.
 - **KB-AP-1** Do not add a new check of "is the block there" next to `detectConfiguredProviders`, and do not read, stat or probe for a provider before you test `active`. A provider without its block must cause no file call under its home and no host probe.
 - **KB-AP-2** Do not write a "no file call" CLI test without a positive control. Use `recordFsUnder` in `test/helpers/cli-child.ts` and also run the same command with the block, so you see the recorder log the read.
+- **KB-INV-14** A `primary` rule shows as `source (N fallbacks)` in a summary and adds `, off` when disabled (`formatPrimary` in `src/cli-report.ts`). The serve banner row for a file rule lists the targets in order and marks a metered one. Health shows the count and the Anthropic state (`ready`, `retry`, `cooldown`, `probing`), never the target ids.
+- **KB-INV-15** The doctor restart hint compares the file summary with the live summary after it drops `state` from live `primary` entries (`redirectDoctorRows`). A changed fallback list with the same count gives no hint; the live row shows the count only.
+- **KB-INV-16** `redirectTargets(rule)` returns the fallbacks of a `primary` rule, so doctor marks each fallback provider `optedIn` and fails a missing or broken credential for it, as for a `target` rule. A fallback to Gemini or Cursor fails the load (see the Codex leg rules).
+- **KB-INV-17** `npm run probe:fallback` shares the gate helpers in `e2e/gates/live-check-shared.ts` with `probe:redirect`, among them `userTextWithinLimit`, `turnsOf` and `ownText`; the client text limit has one owner there. Live mode refuses CI, needs a TTY and the typed `CAP_PHRASE`, and sends at most `UPSTREAM_CAP` requests in all and `LEG_CAP` to each upstream, with no retry and no token refresh. The body and turn caps are `MAX_BODY` and `TURNS`.
+- **KB-INV-18** The probe injects one synthetic 429 (`limitInjector`); that first reply stays on loopback. Only the exact probe transcript (`probeKey`) may leave the front end. `--capture <limit_dir> <output>` makes no network request, needs private folders, selects the first retained Anthropic passthrough 429, saves only `anthropic-ratelimit-unified-*` headers, and does not overwrite a file (`flag: "wx"`).
+- **KB-AP-3** Do not run `probe:fallback --live` in an agent session and do not treat a dry pass as proof. Live mode reads the Claude sign-in through `probeHeaders` in `e2e/gates/credentials.ts` (Keychain on macOS) and the Codex `auth.json`. The route has no live check, and the live return and the real limit signature stay unconfirmed. Do not use the synthetic 429 to confirm the real limit signature.
 - The Rules list starts with this refresh. Older rules stay in `## Anti-Patterns` and `## Gotchas` below.
 
 ## Overview
@@ -422,6 +428,10 @@ To verify a relay, they also require a live record PID.
 
 **Parallel-agent git atomicity.** `git add <paths>` followed by a separate `git commit` is not atomic — another agent can stage its own files between the two commands. Use `git commit --only -m "…" -- <paths>` (no prior `git add`) to stage and commit only the named paths in a single operation.
 
+**KB-INV-14 / KB-INV-15 — A `primary` rule changes the summary shapes.** `RedirectSummarySchema` has a `primary` kind with `enabled`, a count from 1 to `MAX_MODEL_FALLBACKS`, and an optional `state`. The key `modelRedirects` stays absent with no rules (KB-INV-10). An off `primary` rule reports as `kind: "primary"` with `enabled: false`, not as `off`. The schema is strict, so a new summary field needs a schema change and a health test.
+
+**KB-INV-17 / KB-INV-18 / KB-AP-3 — The fallback probe.** `e2e/gates/fallback-live-check.ts` starts a separate loopback relay (not the default port) with a fake client, in a temporary home and a folder that holds only a copy of `package.json`. The dry run uses fake upstreams and a test sign-in. Codex serves the first turn and its `Read` result; after the cooldown Anthropic must serve two more turns of the same conversation key, the first of them a recovery probe. The evidence file `fallback-<mode>-<id>.json` has only the route, attempt order, target and status of each verified request. `captureLimit` returns `written`, `no_limit` or `failed`; a folder that is not private gives `failed`.
+
 ## Key Files
 
 - `src/tty.ts` — `resolveColorEnabled(env, isTTY)` — single color-enable source of truth
@@ -439,7 +449,8 @@ To verify a relay, they also require a live record PID.
 - `src/model-redirect.ts` — `buildRedirectTable` (load-time checks), `redirectVerdict`, `RedirectSummarySchema` and `redirectSummary` (health, doctor and banner shape)
 - `src/cli-report.ts` — `formatProviderBanner`, `formatRedirectRule`, `formatRedirectBanner`
 - `e2e/gates/redirect-live-check.ts` — `npm run probe:redirect`: `--live` (CI, TTY and phrase gate) and `--dry-run` (fakes); exact parent turn shapes; `CODEX_CAP`
-- `e2e/gates/live-check-shared.ts` — Shared live-check helpers, such as `parseArguments`, `confirmLive`, `privateFolder` and `dryConfigEnv`.
+- `e2e/gates/live-check-shared.ts` — Shared live-check helpers, such as `parseArguments`, `confirmLive`, `privateFolder`, `dryConfigEnv` and `userTextWithinLimit`.
+- `e2e/gates/fallback-live-check.ts`, `e2e/gates/fallback-limit-injector.ts`, `e2e/gates/fallback-limit-capture.ts` — `npm run probe:fallback`: `--live`, `--dry-run`, `--capture`; the one synthetic 429 and the upstream budget; the passive limit capture
 - `test/helpers/cli-child.ts`, `test/helpers/fs-path-recorder.ts` — the one CLI child starter and its file-call recorder; `test/integration/kimi-cli.test.ts` and `test/unit/kimi-doctor.test.ts` pin the Kimi banner and doctor rows
 - `src/init.ts` — Pure planning + `InitFsDeps` / `InitPrompts` seams; wizard prompts only port + settings-target
 - `src/agent-scan.ts` — `parseFrontmatterModel`; `checkAgentModels`; `unknown_provider` severity `"info"` (ADR-010)
@@ -466,6 +477,7 @@ To verify a relay, they also require a live record PID.
 - PF-011: A green suite proves nothing until each control has been proven RED against the mutation it claims to catch.
 - PF-010: Zod strips unknown keys → a pre-restructure config parses clean while every setting silently reverts to defaults. `z.strictObject` now guards leaf sub-schemas; the raw pre-parse scans guard the outer structure.
 - PF-006: Doctor exits non-zero without live services; smoke uses `--version` not `doctor`; drives the `configuredProviders` severity split.
+- `.devflow/features/codex-leg/KNOWLEDGE.md` — Holds the fallback coordinator, trigger, cooldown and pin rules; `src/model-fallback.ts` and `src/fallback-plan.ts` are the code
 - `.devflow/features/codex-leg/KNOWLEDGE.md` — Full model resolution contract, `buildHeaders`, the `ProviderEvents<P>` table, the runner's credential fault log, the `run-action` child env filter for the Together key, the Kimi sign-in store, `kimiRenewalDue` and renewal, and the Codex handler/translator/auth side.
 - `src/version.ts` — Source of `SUBSWITCH_VERSION` used by `--version`, doctor, `/__subswitch/health`, and `models --json`.
 

@@ -1,11 +1,11 @@
 ---
 feature: codex-leg
 name: Registry leg (Codex, Together, Kimi and Gemini translated legs)
-description: "Use for the Codex, Together, Kimi or Gemini leg, the shared runner, model resolution and redirects, sign-in stores and renewal, provider events or the Together key. Keywords: gemini, kimi, codex, together, redirect, runTranslatedLeg."
+description: "Use for the Codex, Together, Kimi or Gemini leg, the shared runner, model redirects and fallbacks, sign-in stores and renewal, provider events or the Together key. Keywords: kimi, codex, fallback, runTranslatedLeg."
 category: domain-knowledge
 directories: [src, test/integration, test/unit, test/helpers, e2e/gates]
 created: 2026-07-22
-updated: 2026-11-29
+updated: 2026-11-30
 ---
 
 # Codex Translation Leg (gpt-* → /responses)
@@ -47,6 +47,19 @@ updated: 2026-11-29
 - **KB-INV-29** The key-byte rule of `ReasoningCache` is the third constructor argument `"entry"`, and only the Gemini signature cache sets it. Together and Kimi pass `true` (strict mode: UTF-8 value bytes, old value kept after an oversized replacement). The Codex cache passes nothing and keeps the default mode.
 - **KB-INV-30** The UTF-8 byte count in `collectFrames` of `src/translated-leg.ts` is the runner option `countAggregateUtf8Bytes`, and only `createGeminiHandler` sets it. Every other leg counts string length against `maxAggregateBytes`.
 - **KB-AP-6** Do not add an `ETIMEDOUT` arm to the Keychain exec-error map: the reader's own deadline aborts and gives `timeout` (a signal on any other exec error gives `exec_failed`). Do not register one Gemini token alone: `registerExactCredential("gemini", access, refresh)` takes the pair as one unit, and the scrub keeps the current and previous pair per provider.
+- **KB-INV-31** A `primary` redirect rule (`primary: "anthropic"`) keeps Anthropic first and lists 1 to `MAX_MODEL_FALLBACKS` distinct `provider:model` fallbacks, each resolved at load. Each metered entry needs its own `metered: true`; a rule-level `metered` key, a `target` rule with a fallback list, and a project-file rule fail the load.
+- **KB-INV-32** `FALLBACK_CAPABLE` in `src/model-redirect.ts` is a credential-kind table, total by type: only `oauth-file` and `api-key` targets are allowed. Gemini (`native-keychain`) and Cursor (`cli-signin`) are refused. A new credential kind needs a row; the test "covers every kind in the fallback-capable credential-kind table and names each refusal" pins it.
+- **KB-INV-33** Only the first Anthropic HTTP 429 head whose accepted `anthropic-ratelimit-unified-*` status headers all read `rejected` starts a fallback (`anthropicLimitFailure`), and only for a complete `POST /v1/messages` body. A generic 429, overload, a blocked model, a transport error, an error in a 200 stream, an over-window body and `count_tokens` go to Anthropic unchanged.
+- **KB-INV-34** The hook `onLimitReply` returns a takeover. The coordinator reserves a hop only after the forwarder holds the whole limit reply (at most `MAX_LIMIT_REPLY_BYTES`); if no fallback can serve, or the reply is larger, `replay` sends the original Anthropic reply.
+- **KB-INV-35** A fallback is one hop for each request. A fallback that fails shows its own error; the coordinator does not try the next entry in that request. The takeover is used once (`used`).
+- **KB-AP-7** Do not claim that "the next request skips a failed fallback". Only a recognized Codex limit starts a fallback cooldown. The observer runs only when a leg sets `limitKey`, and only the Codex leg does; Together and Kimi handlers take no observer, so their 429 records nothing. A 403 or 500 calls `recoveryFailure`, which changes state only for the probe owner, so a ready fallback stays eligible.
+- **KB-INV-36** A fallback cooldown prefers the reset or `retry-after` over the store backoff (`preferRetryAt`) and is capped at `MAX_FALLBACK_COOLDOWN_MS` (one hour). A valid `retry-after` of 0 is allowed by design: it gives an immediate recovery probe, not a second hop. State is process-local; a restart clears cooldowns and pins.
+- **KB-INV-37** Success and the pin depend on a committed 2xx head, not a full body (`decideOutcome`): a throw after a 2xx head counts as success and sets the pin. A close with no committed head aborts and releases the attempt. `watch` calls `attempt.finish()` once in every case.
+- **KB-INV-38** A pin (`PinMap`, bounded, idle expiry) is keyed by `conversationKey(view, rule.source)`. A tool turn stays on the pinned target when it can serve; a user text turn with no tool result (`isBoundaryTurn`) tries Anthropic again, and then uses list order. A new key loses the pin.
+- **KB-INV-39** A Codex fallback reply uses `replyMode: "fallback"`: the `model` field is the target id (not the upstream value) and the error text has no upstream detail. Signed thinking does not cross a hop.
+- **KB-INV-40** One `QuotaStore` serves the explicit-route path and the fallback path. The scopes are `passthroughScope(source)` for Anthropic and `fallbackScope(provider, id)` for each target. The coordinator exists only when a `primary` rule is on, and `signedIn` checks only an `oauth-file` by stat (an `api-key` counts as present), with no credential read at request time.
+- **KB-AP-8** Do not add a provider id literal to `src/model-redirect.ts`, `src/model-fallback.ts` or `src/fallback-plan.ts` (guard G11). Do not add a trigger for overload or a transport error: the origin may already have run the inference and a POST cannot be retried safely. Do not peek the first frame of a 200 stream: it would change raw SSE delivery.
+- **KB-INV-41** `classifyFailure` maps the Codex code `usage_limit_reached` to `quota` only when the status is 429 and every matched type and code gives the same kind; a mixed envelope gives `unknown` (fail closed). Only a synthetic fixture covers this reply; the live status is unconfirmed, so a status other than 429 starts nothing. The map also feeds the explicit-route failover.
 - The Rules list starts with this refresh. Older rules stay in `## Anti-Patterns` and `## Gotchas` below.
 
 ## Overview
@@ -515,8 +528,19 @@ For a body hook failure result, declare each fixed code in `prepareErrorCodes`. 
 
 **KB-INV-19 — Thinking beyond the turn bound is dropped, not truncated.** Above `maxTurnBytes` the translator drops all thinking of that turn and reports the warning `thinking_too_large`; the next request then has no Kimi thinking to replay. A stop reason that is not in the known set maps to `end_turn` and reports `unknown_stop_reason`. The handler logs each warning as `translateWarning` with the warning as `errorCode`.
 
+**KB-AP-7 / KB-INV-35 — Which failures change fallback state.** The fallback hop passes `observe` and the mode `"fallback"` to every leg, but Together and Kimi handlers ignore both, and the runner calls the observer only when `limitKey` is set (`recordLimitFailure` site in `src/translated-leg.ts`). Their 429 gives the upstream text and no cooldown, so the next request can pick the same limited fallback. A fresh scope reads as `unknown`, which is ready. A first request after a fallback's own limit shows that leg's error; the cooldown acts on the next request. To add the feed to a leg, set its `limitKey` and add a test that fails first.
+
+**KB-INV-36 / KB-INV-37 — Cooldown and pin edge cases.** Two Anthropic sign-ins share one cooldown for a source model (one account for each relay). The explicit-route profile and the passthrough use two scopes for one allowance, so a limit on one path does not tell the other. A late success from an older request does not undo a newer limit (`isCurrent` and the observation revision give `stale`). A reset that does not parse uses the store backoff. All sessions fall back together and each starts a cold cache on the target.
+
+**KB-INV-38 — Pin loss and order moves.** A change of the system prompt or the first user message changes the conversation key and loses the pin; a tool-loop turn can then reach Anthropic with turns from another vendor, and Anthropic can refuse them (its reply relays unchanged). On a boundary turn the fallbacks use list order, so a conversation pinned to fallback 2 moves to fallback 1 when fallback 1 is ready. Codex ingress gets no fallback.
+
 ## Key Files
 
+- `src/model-fallback.ts` — `createFallbackCoordinator`: plan, admit, dispatch each hop, the `onLimitReply` takeover, `watch` (outcome and quota release), log record `model_fallback`
+- `src/fallback-plan.ts` — `planAttempts`, `PinMap`, `isBoundaryTurn`, `conversationKey`, `decideOutcome`, `FALLBACK_TRIGGERS` (the place for a later trigger)
+- `src/routing/quota-attempt.ts` — `beginQuotaAttempt`, `recordScopeLimit`, `passthroughScope`, `fallbackScope`; shared by the explicit-route path and the fallback path
+- `src/routing/provider-failure.ts` — `anthropicLimitFailure`, `classifyFailure`, `MAX_FALLBACK_COOLDOWN_MS`
+- `test/unit/model-fallback.test.ts`, `test/unit/fallback-plan.test.ts`, `test/integration/model-fallback.test.ts` — coordinator, plan and the server boundary
 - `src/server.ts` — Wiring site for resolve→route→send; `liveKimiStoreDeps` and `createKimiProvider` (built only when the Kimi block is opted in); the startup refusal of a loopback Kimi URL; `buildDeps` calls `buildRoutingTable` once and logs its diagnostics (`alias_rejected`, `alias_dangling_target`, `ambiguous_family`, `registry_entry_uses_reserved_name`, `registry_entry_unknown_effort`); `deps.resolve` closure; `deps.providers[decision.provider].handleMessages` dispatch; ambiguous fail-open policy; `IngestError` (server-local, single variant `client_disconnected`, not `ProxyError`); `readBodyForRouting` + over-window routing (Anthropic→stream, Codex→413); `drainRejectedUpload` in `dispatch().catch` for paused-req safety; `applyInboundPolicy` (from `src/inbound-policy.ts`) owns `SERVER_TUNING` + `clientError` handler
 - `src/model-redirect.ts` — `buildRedirectTable` (startup rule check and canonical target), `redirectVerdict` (refuse a matched request that does not route to the rule's provider), `RedirectSummarySchema`; `server.ts` matches it before `resolveModel`
 - `src/models.ts` — Pure registry module (no repo imports); `MODEL_REGISTRY` (`gpt-6-astra` is the first entry with per-model `reasoningEfforts`), `PROVIDER_IDS`, `AliasesByProvider`, `DEFAULT_REASONING_EFFORTS`, `reasoningEffortsForModel`, `buildRoutingTable` (`unknownReasoningEfforts` diagnostic), `resolveModel`, `isReservedAnthropicName`, `routableModelCount`, `formatModelsReport`, `buildModelRows` (`ModelRow.reasoningEfforts`), `buildAliasRows`
@@ -583,6 +607,7 @@ For a body hook failure result, declare each fixed code in `prepareErrorCodes`. 
 - PF-022: A one-way "we have replied" latch cannot guard teardown — `codex-recorder.ts`'s `failExchange` predicate is independent of `res.headersSent`
 - PF-023: Prose drifts — cited by the `gpt-6-astra` registry comment for why no registry-vs-native-fixture equality test exists
 - PF-026: A loopback predicate must not be a prefix test — `codex-recorder.ts` reuses `isLoopbackHost` from `src/config.ts` rather than a hand-rolled check
+- `.devflow/features/cli-ux/KNOWLEDGE.md` — also holds the fallback banner, doctor and health rules, and the `probe:fallback` bounds; `src/model-redirect.ts` and `src/cli-report.ts` are the shared code
 - `.devflow/features/cli-ux/KNOWLEDGE.md` — CLI UX layer; `subswitch models` command; doctor agent-scan; N-provider fan-out; `ProviderEvents<P>` compile-time log-injection control; the doctor Kimi row and the serve banner mark for a provider without its block
 - Decisions that shape the Kimi leg, in words: sign-in credentials come from the user's subscription sign-in (Kimi: read, renew and write back the CLI file under its lock); every credential-bearing URL is vetted against its expected host at startup; credential-bearing config keys come only from the user config or `SUBSWITCH_CONFIG`; credentials are redacted once at the error render site; Kimi thinking replays from a bounded server-side cache; tests of shared behaviour stay out of provider-named test files.
 
