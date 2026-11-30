@@ -10,6 +10,7 @@ import { ContinuationStore } from "./continuation-store.js";
 import { RequestHistory } from "./request-history.js";
 import { SelectionQueue } from "./selection-queue.js";
 import { QuotaStore, scopeKey } from "./quota-store.js";
+import { beginQuotaAttempt, isLimitFailure, mayFailOver } from "./quota-attempt.js";
 import {
   systemClock,
   scheduleRoutingTimer,
@@ -58,8 +59,9 @@ export class SharedRouting {
     readonly clock: RoutingClock = systemClock,
     fetchImpl: typeof fetch = fetch,
     usageDriver?: UsageDriver,
+    quota = new QuotaStore(clock),
   ) {
-    this.quota = new QuotaStore(clock);
+    this.quota = quota;
     this.usage = new UsageCoordinator(this.quota, usageDriver);
     this.attempts = new RoutedAttempts(
       new ProfileAuth(config.accessProfiles ?? {}, logger),
@@ -320,8 +322,8 @@ export class SharedRouting {
             effort: target.effort,
             errorCode: "client_effort_overridden",
           });
-        const reservation = Symbol("route-attempt");
-        if (!pinned && !this.quota.reserve(scope, reservation)) {
+        const quotaAttempt = beginQuotaAttempt(this.quota, scope, { bypassReserve: pinned });
+        if (quotaAttempt === undefined) {
           this.diagnostic(
             routeName,
             target.profile,
@@ -332,15 +334,9 @@ export class SharedRouting {
           continue;
         }
         let prepared: RoutedPrepared | undefined;
-        const localId = `resp_subswitch_route_${randomUUID()}`;
-        this.diagnostic(
-          routeName,
-          target.profile,
-          index,
-          "attempt_started",
-          scope,
-        );
         try {
+          const localId = `resp_subswitch_route_${randomUUID()}`;
+          this.diagnostic(routeName, target.profile, index, "attempt_started", scope);
           prepared = await this.attempts.prepare({
             profile,
             target,
@@ -411,25 +407,16 @@ export class SharedRouting {
               // These operations are synchronous: budgets are checked before either store is published.
               ready.commit();
               publishContinuation?.();
-              this.quota.success(scope, reservation);
+              quotaAttempt.succeed();
             },
           });
           return;
         } catch (error) {
           if (
             !combined.aborted &&
-            !(
-              error instanceof AttemptFailure &&
-              ["quota", "rate_limit"].includes(error.failure.kind)
-            )
+            !(error instanceof AttemptFailure && isLimitFailure(error.failure.kind))
           )
-            this.quota.recoveryFailure(
-              scope,
-              error instanceof AttemptFailure
-                ? error.failure.retryAt
-                : undefined,
-              reservation,
-            );
+            quotaAttempt.fail(error instanceof AttemptFailure ? error.failure.retryAt : undefined);
           if (combined.aborted) {
             if (affinity) affinity.phase = "interrupted";
             throw combined.reason instanceof RoutingError
@@ -438,7 +425,7 @@ export class SharedRouting {
           }
           if (error instanceof AttemptFailure) {
             failure = { ...error.failure, scope, responseCommitted: committed };
-            this.quota.fail(failure, reservation);
+            if (isLimitFailure(failure.kind)) quotaAttempt.limit(failure);
             this.diagnostic(
               routeName,
               target.profile,
@@ -446,13 +433,7 @@ export class SharedRouting {
               committed ? "committed_failure" : failure.kind,
               scope,
             );
-            if (
-              committed ||
-              (!["quota", "rate_limit"].includes(failure.kind) &&
-                !policy.transientTriggers.includes(
-                  failure.kind as "overload" | "transport",
-                ))
-            ) {
+            if (!mayFailOver(failure.kind, committed, policy.transientTriggers)) {
               if (affinity) affinity.phase = "interrupted";
               throw error;
             }
@@ -481,7 +462,7 @@ export class SharedRouting {
           throw error;
         } finally {
           try {
-            this.quota.release(scope, reservation);
+            quotaAttempt.finish();
           } finally {
             await prepared?.cancel();
           }

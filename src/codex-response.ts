@@ -246,6 +246,7 @@ const toAnthropicUsage = (usage: ResponsesUsage | null | undefined): AnthropicUs
 
 export interface TranslatorOptions {
   readonly model: string;
+  readonly replyMode?: "fallback" | undefined;
   readonly logger: Logger;
   readonly onReasoningItems?: (callId: string, items: readonly unknown[]) => void;
   readonly pingIntervalMs?: number;
@@ -376,7 +377,7 @@ export const createAnthropicSseTranslator = (options: TranslatorOptions): Transf
               id: id ?? msgIdFallback,
               type: "message",
               role: "assistant",
-              model: model ?? options.model,
+              model: options.replyMode === "fallback" ? options.model : (model ?? options.model),
               content: [],
               stop_reason: null,
               stop_sequence: null,
@@ -551,7 +552,7 @@ export const createAnthropicSseTranslator = (options: TranslatorOptions): Transf
         case "response.failed": {
           const parsed = ResponsesLifecycleEventSchema.safeParse(json);
           const message =
-            parsed.success && typeof parsed.data.response.error?.["message"] === "string"
+            options.replyMode !== "fallback" && parsed.success && typeof parsed.data.response.error?.["message"] === "string"
               ? (parsed.data.response.error["message"] as string)
               : `${providerId} response failed`;
           ensureStarted();
@@ -560,13 +561,14 @@ export const createAnthropicSseTranslator = (options: TranslatorOptions): Transf
         }
         case "error": {
           const parsed = ResponsesErrorEventSchema.safeParse(json);
-          const message = parsed.success && parsed.data.message != null ? parsed.data.message : `${providerId} stream error`;
+          const message = options.replyMode !== "fallback" && parsed.success && parsed.data.message != null
+            ? parsed.data.message : `${providerId} stream error`;
           ensureStarted();
           emitError("api_error", message);
           break;
         }
         default:
-          options.logger.log("debug", events.sseEventIgnored, { eventType: type });
+          options.logger.log("debug", events.sseEventIgnored, { eventType: options.replyMode === "fallback" ? "unknown" : type });
           break;
       }
       callback();

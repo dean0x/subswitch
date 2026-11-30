@@ -11,8 +11,10 @@ import {
 import { observeReadableSse } from "./limit-http-observer.js";
 import { recordLimitFailure, type LimitContext } from "./limit-observation.js";
 import type { LoggedUpstreamErrorType, Logger } from "./logger.js";
-import { createFrameWriter, readBoundedBody, readBoundedText, respondJson, respondProxyError } from "./provider-transport.js";
+import type { UpstreamFailureObserver } from "./provider-handler.js";
+import { createFrameWriter, readBoundedBody, respondJson, respondProxyError, type BoundedText } from "./provider-transport.js";
 import type { Result } from "./result.js";
+import { classifyFailure } from "./routing/provider-failure.js";
 
 const ERROR_BODY_PEEK_BYTES = 2048;
 const UpstreamErrorBodySchema = z.object({ error: z.object({ type: z.string() }) });
@@ -70,6 +72,7 @@ export interface TranslatedLegOptions<C> {
   readonly aggregateFrames: (frames: readonly string[]) => Result<AggregateOutcome, ProxyError>;
   readonly renderUpstreamError: (status: number, detail: string, headers: Headers) => UpstreamError;
   readonly limitKey?: LimitContext;
+  readonly onUpstreamFailure?: UpstreamFailureObserver | undefined;
   readonly proxyErrorHeaders?: (kind: ProxyError["kind"]) => Record<string, string> | undefined;
   readonly redirect: "follow" | "error";
   readonly abortOnResponseTimeout?: true;
@@ -204,8 +207,8 @@ const requestUpstream = async <C>(res: ServerResponse, options: TranslatedLegOpt
   respondJson(res, 500, toAnthropicErrorBody("api_error", `${name} internal error`));
 };
 
-const peekErrorBody = async (response: Response, signal: AbortSignal): Promise<string> =>
-  (await readBoundedBody(response.body, ERROR_BODY_PEEK_BYTES, signal).catch(() => undefined))?.text ?? "";
+const peekErrorBody = (response: Response, signal: AbortSignal): Promise<BoundedText> =>
+  readBoundedBody(response.body, ERROR_BODY_PEEK_BYTES, signal).catch(() => ({ text: "", complete: false, truncated: false }));
 
 const classifyUpstreamErrorType = (detail: string): LoggedUpstreamErrorType => {
   let value: unknown;
@@ -218,9 +221,10 @@ const classifyUpstreamErrorType = (detail: string): LoggedUpstreamErrorType => {
 
 const relayUpstreamError = async <C>(res: ServerResponse, options: TranslatedLegOptions<C>, upstream: Response,
   signal: AbortSignal, replyError: ReplyError): Promise<void> => {
-  const { logger, limitKey, events, model } = options;
-  const detail = options.abortOnResponseTimeout ? await peekErrorBody(upstream, signal)
-    : await readBoundedText(upstream.body, ERROR_BODY_PEEK_BYTES);
+  const { logger, limitKey, events, model, onUpstreamFailure } = options;
+  const body = options.abortOnResponseTimeout ? await peekErrorBody(upstream, signal)
+    : await readBoundedBody(upstream.body, ERROR_BODY_PEEK_BYTES);
+  const detail = body.text;
   if (options.abortOnResponseTimeout && signal.aborted) {
     replyError(timeoutError(options));
     return;
@@ -229,6 +233,14 @@ const relayUpstreamError = async <C>(res: ServerResponse, options: TranslatedLeg
     recordLimitFailure(logger, limitKey,
       { transport: "http", status: upstream.status, committed: false, headers: upstream.headers,
         text: detail, truncated: Buffer.byteLength(detail) >= ERROR_BODY_PEEK_BYTES });
+    if (onUpstreamFailure !== undefined) {
+      try {
+        onUpstreamFailure(classifyFailure({ provider: limitKey.provider, product: limitKey.product, account: "translated" },
+          upstream.status, body, Date.now(), upstream.headers.get("retry-after")));
+      } catch {
+        // The observer cannot replace the leg's reply or add a log line.
+      }
+    }
   }
   logger.log("warn", events.upstreamError, {
     model, status: upstream.status,
@@ -333,7 +345,7 @@ export const runTranslatedLeg = async <C>(res: ServerResponse, options: Translat
       return;
     }
     if (options.renderJsonResponse && upstream.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() === "application/json") {
-      const detail = await peekErrorBody(upstream, signal);
+      const { text: detail } = await peekErrorBody(upstream, signal);
       if (signal.aborted) {
         replyError(timeoutError(options));
         return;

@@ -14,6 +14,7 @@ import {
   type FakeUpstream,
   type UpstreamHandler,
 } from "./fake-upstreams.js";
+import type { ModelRedirectConfig } from "../../src/config.js";
 import { PROVIDER_IDS } from "../../src/models.js";
 
 const FAR_FUTURE_MS = Date.now() + 24 * 3600 * 1000;
@@ -50,14 +51,15 @@ const setupRig = async (
   options: {
     authFileContent?: string;
     codexConfig?: Record<string, unknown>;
-    modelRedirects?: Readonly<Record<string, { target: string }>>;
+    modelRedirects?: Readonly<Record<string, ModelRedirectConfig>>;
+    anthropicHandler?: UpstreamHandler;
   } = {},
 ): Promise<Rig> => {
   const codex = await startFakeUpstream(codexHandler);
-  const anthropic = await startFakeUpstream((_req, res) => {
+  const anthropic = await startFakeUpstream(options.anthropicHandler ?? ((_req, res) => {
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({ id: "msg_from_anthropic" }));
-  });
+  }));
   const oauth = await startFakeUpstream((_req, res) => {
     res.writeHead(200, { "content-type": "application/json" });
     res.end(
@@ -139,47 +141,54 @@ describe("codex leg", () => {
     assert.equal(rig.oauth.requests.length, 0);
   });
 
-  it("PROVIDER-ISOLATION Codex: a redirect does not forward client thinking or headers", async (t) => {
-    const source = "claude-opus-5-5";
-    const rig = await setupRig(sseHandler(loadSse("text-only.sse")), {
-      modelRedirects: { [source]: { target: "codex:sol" } },
-    });
-    const response = await fetch(`${rig.subswitch.url}/v1/messages?beta=true`, {
-      method: "POST", signal: t.signal,
-      headers: {
-        "content-type": "application/json",
-        authorization: "Bearer fabricated-client-auth",
-        "x-api-key": "fabricated-client-key",
-        "anthropic-beta": "fabricated-client-beta",
-      },
-      body: JSON.stringify({ model: source, max_tokens: 64, stream: true, messages: [
-        { role: "user", content: "Hello." },
-        { role: "assistant", content: [
-          { type: "thinking", thinking: "isolation-private-thought", signature: "isolation-private-signature" },
-          { type: "redacted_thinking", data: "isolation-private-redacted" },
-          { type: "text", text: "isolation-visible-answer" },
-        ] },
-        { role: "user", content: "Continue." },
-      ] }),
-    });
-    await response.text();
+  for (const kind of ["redirect", "fallback hop"] as const) {
+    it(`PROVIDER-ISOLATION Codex: a ${kind} does not forward client thinking or headers`, async (t) => {
+      const source = "claude-opus-5-5";
+      const entry = { target: "codex:gpt-6.2-sol" };
+      const hop = kind === "fallback hop";
+      const rig = await setupRig(sseHandler(loadSse("text-only.sse")), {
+        modelRedirects: { [source]: hop ? { primary: "anthropic", enabled: true, fallbacks: [entry] }
+          : { target: "codex:sol", enabled: true } },
+        ...(hop ? { anthropicHandler: (_req, res) =>
+          res.writeHead(429, { "anthropic-ratelimit-unified-status": "rejected" }).end("{}") } : {}),
+      });
+      const response = await fetch(`${rig.subswitch.url}/v1/messages?beta=true`, {
+        method: "POST", signal: t.signal,
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer fabricated-client-auth",
+          "x-api-key": "fabricated-client-key",
+          "anthropic-beta": "fabricated-client-beta",
+        },
+        body: JSON.stringify({ model: source, max_tokens: 64, stream: true, messages: [
+          { role: "user", content: "Hello." },
+          { role: "assistant", content: [
+            { type: "thinking", thinking: "isolation-private-thought", signature: "isolation-private-signature" },
+            { type: "redacted_thinking", data: "isolation-private-redacted" },
+            { type: "text", text: "isolation-visible-answer" },
+          ] },
+          { role: "user", content: "Continue." },
+        ] }),
+      });
+      await response.text();
 
-    assert.equal(response.status, 200);
-    assert.equal(rig.anthropic.requests.length, 0);
-    assert.equal(rig.codex.requests.length, 1);
-    const [call] = rig.codex.requests;
-    assert.ok(call);
-    assert.equal(call.url, "/responses");
-    assert.equal(call.headers.authorization, `Bearer ${makeAccessToken(FAR_FUTURE_MS)}`);
-    assert.equal(call.headers["x-api-key"], undefined);
-    assert.equal(call.headers["anthropic-beta"], undefined);
-    const wire = call.body.toString();
-    const parsed: unknown = JSON.parse(wire);
-    assert.ok(typeof parsed === "object" && parsed !== null && "model" in parsed);
-    assert.equal(parsed.model, "gpt-6.2-sol");
-    assert.match(wire, /isolation-visible-answer/);
-    assert.doesNotMatch(wire, /"(?:thinking|redacted_thinking)"|isolation-private-/);
-  });
+      assert.equal(response.status, 200);
+      assert.equal(rig.anthropic.requests.length, hop ? 1 : 0);
+      assert.equal(rig.codex.requests.length, 1);
+      const [call] = rig.codex.requests;
+      assert.ok(call);
+      assert.equal(call.url, "/responses");
+      assert.equal(call.headers.authorization, `Bearer ${makeAccessToken(FAR_FUTURE_MS)}`);
+      assert.equal(call.headers["x-api-key"], undefined);
+      assert.equal(call.headers["anthropic-beta"], undefined);
+      const wire = call.body.toString();
+      const parsed: unknown = JSON.parse(wire);
+      assert.ok(typeof parsed === "object" && parsed !== null && "model" in parsed);
+      assert.equal(parsed.model, "gpt-6.2-sol");
+      assert.match(wire, /isolation-visible-answer/);
+      assert.doesNotMatch(wire, /"(?:thinking|redacted_thinking)"|isolation-private-/);
+    });
+  }
 
   it("forwards output_config.effort to the codex upstream as reasoning.effort", async () => {
     const rig = await setupRig(sseHandler(loadSse("text-only.sse")));

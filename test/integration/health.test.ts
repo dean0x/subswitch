@@ -10,6 +10,7 @@ import { startSubswitch, startFakeUpstream } from "./fake-upstreams.js";
 import { loadConfig } from "../../src/config.js";
 import { makeLiveHttpGet, probeSubswitch } from "../../src/doctor.js";
 import { classifyRelay } from "../../src/relay-record.js";
+import { systemClock } from "../../src/routing/clock.js";
 import { createProxyServer, listenServer } from "../../src/server.js";
 import { buildTestDeps } from "../helpers/server-deps.js";
 import { keychainBackedCodex } from "../fixtures/native-keychain.js";
@@ -194,6 +195,71 @@ it("keeps the health body below 8 KiB at the redirect caps", async (t) => {
   assert.equal(doctor.kind, "running");
   assert.deepEqual(doctor.redirects, body.modelRedirects);
   assert.deepEqual(await classifyRelay(port, { home: authDir }), { kind: "legacy" });
+});
+
+it("keeps the primary rule health body below 8 KiB and omits all fallback ids at the caps", async (t) => {
+  const targets = [1, 2, 3].map(index => `together:fixture/fallback-${index}`);
+  const modelRedirects = Object.fromEntries(Array.from({ length: 16 }, (_, index) => [
+    `claude-${String(index).padStart(2, "0")}-${"x".repeat(118)}`,
+    { primary: "anthropic", fallbacks: targets.map(target => ({ target, metered: true })) },
+  ]));
+  const proxy = await startSubswitch({ modelRedirects });
+  t.after(proxy.close);
+  const text = await (await fetch(`${proxy.url}/__subswitch/health`)).text();
+  assert.ok(Buffer.byteLength(text) < 8192);
+  for (const target of targets) assert.equal(text.includes(target.split(":")[1] ?? ""), false);
+  const doctor = await probeSubswitch(Number(new URL(proxy.url).port), { httpGet: makeLiveHttpGet() });
+  assert.equal(doctor.kind, "running");
+  assert.deepEqual(doctor.redirects, Object.keys(modelRedirects).map(source => ({
+    kind: "primary", source, enabled: true, fallbacks: 3, state: "ready",
+  })));
+  assert.deepEqual(proxy.refusedStoreCalls, []);
+});
+
+it("reports the primary scope as ready, in cooldown, ready to retry, and under probe", async (t) => {
+  const source = "claude-opus-5-5";
+  let now = Date.now();
+  t.mock.method(systemClock, "now", () => now);
+  let startProbe = (): void => {};
+  let finishProbe = (): void => {};
+  const probeStarted = new Promise<void>(resolve => { startProbe = resolve; });
+  const completeProbe = new Promise<void>(resolve => { finishProbe = resolve; });
+  const upstream = await startFakeUpstream((_req, res, _body, index) => {
+    if (index === 0) {
+      res.writeHead(429, { "anthropic-ratelimit-unified-status": "rejected", "retry-after": "10" }).end("origin limit");
+      return;
+    }
+    startProbe();
+    void completeProbe.then(() => res.writeHead(529).end("origin overload"));
+  });
+  t.after(upstream.close);
+  const proxy = await startSubswitch({ anthropic: { baseUrl: upstream.url }, modelRedirects: {
+    [source]: { primary: "anthropic", fallbacks: [{ target: "codex:sol" }] },
+  } });
+  t.after(proxy.close);
+  t.after(() => finishProbe());
+  const post = () => fetch(`${proxy.url}/v1/messages`, {
+    method: "POST", body: JSON.stringify({ model: source, messages: [{ role: "user", content: "fixture" }] }), signal: t.signal,
+  });
+  const readState = async (state: string) => {
+    const status = await probeSubswitch(Number(new URL(proxy.url).port), { httpGet: makeLiveHttpGet() });
+    assert.equal(status.kind, "running");
+    assert.deepEqual(status.redirects, [{ kind: "primary", source, enabled: true, fallbacks: 1, state }]);
+  };
+  await readState("ready");
+  assert.equal(await (await post()).text(), "origin limit");
+  await readState("cooldown");
+  now += 10_001;
+  await readState("retry");
+  const response = post();
+  await probeStarted;
+  try {
+    await readState("probing");
+  } finally {
+    finishProbe();
+  }
+  assert.equal(await (await response).text(), "origin overload");
+  await readState("cooldown");
 });
 
 describe("__subswitch health namespace", () => {

@@ -573,6 +573,25 @@ const standardAuthFor = <P extends ProviderId>(provider: P): ProviderAuth<P> => 
 });
 const makeStandardAuth = (): ProviderAuth<"codex"> => standardAuthFor("codex");
 
+it("passes a classified Codex limit to the provider handler observer", async () => {
+  const config = loadConfig({ configPath: "inline-observer.json", readFile: () => "{}" });
+  assert.ok(config.ok);
+  const handler = createCodexHandler({
+    ...codexDepsFrom(config.value.config), auth: makeStandardAuth(), logger: noopLogger,
+    cache: new ReasoningCache(4, 1024),
+    fetchImpl: async () => new Response('{"error":{"type":"usage_limit_reached"}}', { status: 429 }),
+  });
+  const res = new StubResponse();
+  const kinds: string[] = [];
+  const body = { model: "gpt-5.4", max_tokens: 32, messages: [{ role: "user", content: "hi" }] };
+
+  await handler.handleMessages({} as IncomingMessage, res as unknown as ServerResponse, Buffer.alloc(0), body, body.model,
+    failure => { kinds.push(failure.kind); });
+
+  assert.equal(res.statusCode, 429);
+  assert.deepEqual(kinds, ["quota"]);
+});
+
 /** Run the handler far enough to call fetchImpl, then return the captured headers. */
 const captureOutgoingHeaders = async (
   auth: ProviderAuth<"codex">,

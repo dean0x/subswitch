@@ -94,7 +94,7 @@ export class QuotaStore {
     );
   }
 
-  fail(failure: ClassifiedFailure, reservation?: symbol): void {
+  fail(failure: ClassifiedFailure, reservation?: symbol, options?: { readonly preferRetryAt: boolean }): void {
     if (!failure.scope || !["quota", "rate_limit"].includes(failure.kind))
       return;
     if (failure.windows.length > 16)
@@ -110,10 +110,9 @@ export class QuotaStore {
       state.retryConstraint,
       failure.retryAt ?? 0,
     );
-    state.nextRetry = Math.max(
-      now + this.cooldown(state),
-      state.retryConstraint,
-    );
+    state.nextRetry = options?.preferRetryAt === true && failure.retryAt !== undefined
+      ? state.retryConstraint
+      : Math.max(now + this.cooldown(state), state.retryConstraint);
     state.failures++;
     for (const window of failure.windows) {
       if (!this.validWindow(window)) continue;
@@ -203,6 +202,14 @@ export class QuotaStore {
     )
       return "eligible-for-retry";
     return "exhausted";
+  }
+
+  cooldownUntil(scope: AllowanceScope): number | undefined {
+    return this.scopes.get(scopeKey(scope))?.nextRetry;
+  }
+
+  ownsProbe(scope: AllowanceScope, reservation: symbol): boolean {
+    return this.scopes.get(scopeKey(scope))?.probing === reservation;
   }
 
   reserve(scope: AllowanceScope, reservation = Symbol("quota-probe")): boolean {

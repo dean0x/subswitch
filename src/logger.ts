@@ -17,6 +17,9 @@ export interface LogFields {
   readonly route?: string;
   /** Fixed value from the built rule; never request content. */
   readonly redirect?: string;
+  readonly fallbackTo?: string;
+  readonly fallbackReason?: "limit" | "probe" | "returned" | "fallback_limit";
+  readonly cooldownUntil?: number;
   readonly status?: number | null;
   readonly upstreamErrorType?: LoggedUpstreamErrorType;
   readonly latencyMs?: number;
@@ -66,6 +69,9 @@ export const FIELD_KEYS = [
   "path",
   "route",
   "redirect",
+  "fallbackTo",
+  "fallbackReason",
+  "cooldownUntil",
   "status",
   "upstreamErrorType",
   "latencyMs",

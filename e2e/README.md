@@ -411,6 +411,46 @@ Its `diagnostics` block records the client exit code, a fixed class of the clien
 For a refused request, it records the refusal reason and block counts. For a refused Agent result, it records closed facts about its form.
 It does not save prompts, request bodies, or client output.
 
+## Model fallback probe
+
+A `target` rule never sends a matched request to Anthropic. A `primary` rule can send it to Anthropic.
+This probe tests a `primary` rule. It starts a separate loopback relay and does not use port 4141.
+Set `evidence_dir` to the real, absolute path of a private directory that only you can write to.
+
+- **Dry run:** The probe uses a fake client, fake upstreams, and a test sign-in. It does not contact live providers.
+
+  ```sh
+  npm run probe:fallback -- --dry-run --evidence-root "$evidence_dir"
+  ```
+
+- **Live return check:** Wait for the release owner's approval. Install Claude Code and sign in to Claude Code and Codex CLI.
+  Run the command in a terminal. Type the cap phrase at the prompt. The probe refuses to run in CI.
+
+  ```sh
+  npm run probe:fallback -- --live --evidence-root "$evidence_dir"
+  ```
+
+The probe injects one synthetic Anthropic 429. Codex serves the first turn and its `Read` result.
+After the cooldown, Anthropic must serve two more turns in the same conversation.
+The probe checks that the conversation key stays the same and that the first Anthropic turn is a recovery probe.
+It sends at most two requests to each upstream, with no retries or sign-in refresh.
+The client uses a temporary home and a directory with only a copy of `package.json`.
+The probe uses the subscription credentials only at the upstream transports.
+The `fallback-<mode>-<id>.json` file contains only the route, attempt order, fallback target and status for each verified request.
+A dry pass does not confirm the live return or the limit signature.
+
+**Passive limit capture:** In normal use, wait for a real Anthropic limit reply.
+Set `limit_dir` to the relay port's private limit directory. By default, use `~/.cache/subswitch/limits/<port>`.
+Use its real, absolute path. Run this command after the release owner's approval:
+
+```sh
+npm run probe:fallback -- --capture "$limit_dir" "$evidence_dir/fallback-limit.json"
+```
+
+The command makes no network request. It selects the first retained Anthropic passthrough 429.
+It saves only the `anthropic-ratelimit-unified*` header names and values. It does not save the body or overwrite a file.
+Do not use the synthetic reply from the live return check to confirm the real limit signature.
+
 ## Explicit Messages route probe
 
 This probe supports simulated dry runs only. It uses a fake client and a fake upstream.

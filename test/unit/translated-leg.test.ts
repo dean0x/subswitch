@@ -6,6 +6,7 @@ import { it } from "node:test";
 import type { LimitObservation } from "../../src/limit-observation.js";
 import type { Logger } from "../../src/logger.js";
 import { err, ok } from "../../src/result.js";
+import type { ClassifiedFailure } from "../../src/routing/routing-types.js";
 import { runTranslatedLeg, type TranslatedLegOptions } from "../../src/translated-leg.js";
 import { sampleLimitKey } from "../fixtures/limit-context.js";
 
@@ -587,6 +588,84 @@ it("reports one upstream 401 and retries only with a renewable credential", asyn
       : [{ "x-fixture-auth": "initial" }]);
   }
 });
+
+it("reports a fixed failure after the limit record and preserves the leg reply and logs", async (t) => {
+  const trace: string[] = [];
+  const logs: unknown[] = [];
+  const failures: ClassifiedFailure[] = [];
+  const marker = "fixture-body-marker";
+  const detail = JSON.stringify({ error: { type: "usage_limit_reached", message: marker } });
+  const init = {
+    limitKey: { provider: "codex", product: "chatgpt-codex", protocol: "responses" } as const,
+    fetchImpl: async () => new Response(detail, { status: 429, headers: { "retry-after": "60" } }),
+    logger: {
+      log: (level, event, fields) => { trace.push("log"); logs.push({ level, event, fields }); },
+      recordLimit: () => { trace.push("record"); },
+    } satisfies Logger,
+    renderUpstreamError: (_status: number, text: string) => {
+      trace.push("render");
+      assert.equal(text, detail);
+      return { status: 429, type: "rate_limit_error" as const, message: "rendered limit" };
+    },
+  };
+  const run = async (overrides: Partial<TranslatedLegOptions<string>>) => {
+    const res = response();
+    const end = t.mock.method(res, "end");
+    await runTranslatedLeg(res, options({ ...init, ...overrides }));
+    return { status: res.statusCode, body: end.mock.calls[0]?.arguments, trace: trace.splice(0), logs: logs.splice(0) };
+  };
+
+  const withoutFeed = await run({});
+  const withFeed = await run({ onUpstreamFailure: failure => {
+    trace.push("feed");
+    failures.push(failure);
+    throw new Error(marker);
+  } });
+
+  assert.deepEqual(withFeed.trace, ["record", "feed", "log", "render"]);
+  assert.equal(withFeed.status, 429);
+  assert.deepEqual(withFeed.body, ['{"type":"error","error":{"type":"rate_limit_error","message":"rendered limit"}}']);
+  assert.deepEqual({ ...withFeed, trace: withFeed.trace.filter(event => event !== "feed") }, withoutFeed);
+  assert.equal(failures.length, 1);
+  const [failure] = failures;
+  assert.ok(failure);
+  const now = failure.windows[0]?.observedAt;
+  assert.equal(typeof now, "number");
+  assert.ok(now !== undefined);
+  assert.deepEqual(failure, {
+    kind: "quota", status: 429, providerCode: "usage_limit_reached", evidence: "documented",
+    scope: { provider: "codex", product: "chatgpt-codex", account: "translated", allowanceGroup: "chatgpt-codex" },
+    windows: [{ id: "quota", exhausted: true, source: "inference", observedAt: now, resetAt: now + 60000 }],
+    retryAt: now + 60000, bodyTruncated: false, responseCommitted: false,
+  });
+});
+
+it("does not report a failure without a limit key", async (t) => {
+  const observe = t.mock.fn();
+  const res = response();
+  await runTranslatedLeg(res, options({
+    fetchImpl: async () => new Response(null, { status: 429 }), onUpstreamFailure: observe,
+  }));
+  assert.equal(res.statusCode, 429);
+  assert.equal(observe.mock.callCount(), 0);
+});
+
+for (const scenario of ["truncated", "outside the classifier vocabulary"] as const) {
+  it(`reports an unknown failure for an envelope ${scenario}`, async (t) => {
+    const observe = t.mock.fn<(failure: ClassifiedFailure) => void>();
+    const detail = scenario === "truncated"
+      ? '{"error":{"type":"usage_limit_reached"}}'.padEnd(2049)
+      : '{"error":{"type":"constructor"}}';
+    await runTranslatedLeg(response(), options({
+      limitKey: sampleLimitKey, fetchImpl: async () => new Response(detail, { status: 429 }), onUpstreamFailure: observe,
+    }));
+    assert.equal(observe.mock.callCount(), 1);
+    const failure = observe.mock.calls[0]?.arguments[0];
+    assert.equal(failure?.bodyTruncated, scenario === "truncated");
+    assert.equal(failure?.kind, "unknown");
+    assert.equal(failure?.providerCode, undefined);
+  });
+}
 
 it("uses one optional limit key for HTTP and SSE observations", async () => {
   const records: LimitObservation[] = [];

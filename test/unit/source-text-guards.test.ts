@@ -397,15 +397,17 @@ describe("source-text guards: model redirects", () => {
     }
   });
 
-  it("G11: model-redirect.ts names no provider id literal", () => {
-    const source = readSrc("model-redirect.ts");
-    for (const id of PROVIDER_IDS) {
-      for (const quote of ['"', "'", "`"]) {
-        assert.ok(!source.includes(`${quote}${id}${quote}`) && !source.includes(`${quote}${id}:`),
-          `src/model-redirect.ts must not name ${id} as a literal`);
+  for (const file of ["model-redirect.ts", "model-fallback.ts", "fallback-plan.ts"]) {
+    it(`G11: ${file} names no provider id literal`, () => {
+      const source = readSrc(file);
+      for (const id of PROVIDER_IDS) {
+        for (const quote of ['"', "'", "`"]) {
+          assert.ok(!source.includes(`${quote}${id}${quote}`) && !source.includes(`${quote}${id}:`),
+            `src/${file} must not name ${id} as a literal`);
+        }
       }
-    }
-  });
+    });
+  }
 });
 
 describe("source-text guards: provider fixtures", () => {

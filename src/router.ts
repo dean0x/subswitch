@@ -63,7 +63,7 @@ export const decideRoute = (
           endpoint: "count_tokens",
         };
       }
-      // The server refuses a redirect match on other paths instead of using Anthropic.
+      // The server refuses a target rule on other paths. A primary rule uses Anthropic.
       return { kind: "anthropic" };
     }
 

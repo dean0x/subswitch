@@ -49,6 +49,75 @@ export function validatedRetryAt(
   const parsed = Date.parse(value);
   return Number.isFinite(parsed) && parsed >= now ? parsed : undefined;
 }
+
+export const MAX_FALLBACK_COOLDOWN_MS = 60 * 60 * 1000;
+const LIMIT_WINDOWS = ["", "-5h", "-7d", "-7d-sonnet", "-7d-opus"]
+  .map(suffix => `anthropic-ratelimit-unified${suffix}`);
+const LIMIT_HEADERS = new Set([
+  "retry-after",
+  ...LIMIT_WINDOWS.flatMap(window => [`${window}-status`, `${window}-reset`]),
+]);
+
+const readLimitHeaders = (rawHeaders: readonly string[]): ReadonlyMap<string, string | null> => {
+  const fields = new Map<string, string | null>();
+  for (let i = 0; i + 1 < rawHeaders.length; i += 2) {
+    const name = rawHeaders[i]!.toLowerCase();
+    if (!LIMIT_HEADERS.has(name)) continue;
+    const value = rawHeaders[i + 1]!;
+    const prior = fields.get(name);
+    fields.set(name, prior === undefined || prior === value ? value : null);
+  }
+  return fields;
+};
+
+// The raw 429 signature and Unix seconds reset format are unconfirmed.
+const rejectedWindows = (fields: ReadonlyMap<string, string | null>): readonly string[] => {
+  const windows: string[] = [];
+  for (const window of LIMIT_WINDOWS) {
+    const value = fields.get(`${window}-status`);
+    if (value === undefined) continue;
+    if (value !== "rejected") return [];
+    windows.push(window);
+  }
+  return windows;
+};
+
+const retryAtFor = (fields: ReadonlyMap<string, string | null>, windows: readonly string[], now: number): number | undefined => {
+  let resetAt: number | undefined;
+  for (const window of windows) {
+    const reset = fields.get(`${window}-reset`);
+    if (reset == null || !/^\d{1,10}$/.test(reset)) continue;
+    const time = Number(reset) * 1000;
+    if (time >= now) resetAt = Math.max(resetAt ?? time, time);
+  }
+  const retryAt = resetAt ?? validatedRetryAt(fields.get("retry-after") ?? null, now);
+  return retryAt === undefined ? undefined : Math.min(retryAt, now + MAX_FALLBACK_COOLDOWN_MS);
+};
+
+export const fallbackRetryAt = (rawHeaders: readonly string[], now: number): number | undefined => {
+  const fields = readLimitHeaders(rawHeaders);
+  return retryAtFor(fields, rejectedWindows(fields), now);
+};
+
+/** Use only for the first HTTP 429 head from the Anthropic origin. */
+export const anthropicLimitFailure = (
+  rawHeaders: readonly string[],
+  scope: AllowanceScope,
+  now: number,
+): ClassifiedFailure | undefined => {
+  const fields = readLimitHeaders(rawHeaders);
+  const windows = rejectedWindows(fields);
+  if (windows.length === 0) return undefined;
+  const retryAt = retryAtFor(fields, windows, now);
+  const reset = retryAt === undefined ? {} : { resetAt: retryAt };
+  return {
+    kind: "rate_limit", status: 429, evidence: "unknown", scope,
+    windows: windows.map(id => ({ id, exhausted: true, observedAt: now, source: "inference", ...reset })),
+    ...(retryAt === undefined ? {} : { retryAt }),
+    bodyTruncated: false, responseCommitted: false,
+  };
+};
+
 /** Classify the original envelope, before any ingress error translation. Never echo it. */
 export function classifyFailure(
   profile: Pick<AllowanceScope, "provider" | "product" | "account">,
@@ -75,6 +144,7 @@ export function classifyFailure(
     );
     const common: Record<string, FailureKind> = {
       insufficient_quota: "quota",
+      usage_limit_reached: "quota",
       rate_limit_error: "rate_limit",
       rate_limit_exceeded: "rate_limit",
       overloaded_error: "overload",
@@ -82,7 +152,7 @@ export function classifyFailure(
       permission_error: "permission",
       invalid_request_error: "invalid_request",
     };
-    const matches = candidates.filter((c) => common[c]);
+    const matches = candidates.filter((c) => Object.hasOwn(common, c));
     if (
       matches.length &&
       matches.every((c) => common[c] === common[matches[0]!])

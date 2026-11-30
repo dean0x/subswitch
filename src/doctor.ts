@@ -13,7 +13,7 @@ import {
 import { createKeychainReader, type KeychainReaderDeps, type KeychainReadError } from "./keychain-read.js";
 import { GEMINI_TERMS, GEMINI_USER_AGENT } from "./gemini-constants.js";
 import { inspectAuthFile, type AuthInspection } from "./codex-auth.js";
-import { buildRedirectTable, redirectSummary, RedirectSummarySchema, type RedirectTable } from "./model-redirect.js";
+import { buildRedirectTable, redirectSummary, RedirectSummarySchema, redirectTargets, type RedirectTable } from "./model-redirect.js";
 import { isPlainObject } from "./plain-object.js";
 import { readBoundedBody } from "./provider-transport.js";
 import { requestLoopbackHealth } from "./relay-record.js";
@@ -382,7 +382,7 @@ export { row as doctorRow };
 
 const redirectDoctorRows = (table: RedirectTable, live: SubswitchStatus): readonly string[] => {
   const file = redirectSummary(table);
-  const lines = file.map(entry => row("redirect:", formatRedirectRule(entry)));
+  const lines = table.rules.map(entry => row("redirect:", formatRedirectRule(entry)));
   for (const source of table.uncatalogued) {
     lines.push(row("redirect info:", `${source} is not in the Claude catalog`));
   }
@@ -390,7 +390,12 @@ const redirectDoctorRows = (table: RedirectTable, live: SubswitchStatus): readon
   if (live.kind !== "running") return lines;
   const current = live.redirects ?? [];
   const bySource = (a: RedirectSummary[number], b: RedirectSummary[number]): number => a.source.localeCompare(b.source);
-  if (isDeepStrictEqual(file.toSorted(bySource), current.toSorted(bySource))) return lines;
+  const comparable = current.map(entry => {
+    if (entry.kind !== "primary") return entry;
+    const { state: _state, ...rule } = entry;
+    return rule;
+  });
+  if (isDeepStrictEqual(file.toSorted(bySource), comparable.toSorted(bySource))) return lines;
 
   if (current.length === 0) {
     lines.push(row("live redirect:", live.redirects === undefined ? "not reported" : "(no rules)"));
@@ -542,7 +547,7 @@ export const runDoctor = async (
       ? await inspectNativeKeychain(credential, io.keychainReader)
       : await inspectProvider(id);
     const optedIn = configuredProviderIds.has(id) || (redirects.ok &&
-      redirects.value.rules.some(rule => rule.kind === "on" && rule.provider === id));
+      redirects.value.rules.some(rule => redirectTargets(rule).some(target => target.provider === id)));
     switch (inspection.kind) {
       case "not-opted-in": return {
         lines: [row(`${id} auth:`, pc.dim(id === "gemini" ? "not configured" : "not turned on") +

@@ -36,6 +36,22 @@ it("formats one banner line per rule with its resolved target and applicable tag
   ]);
 });
 
+it("lists primary fallbacks in order and marks the metered target", () => {
+  const loaded = loadConfig({ configPath: "fixture.json", env: {}, globalConfigPath: false,
+    readFile: () => JSON.stringify({ modelRedirects: { "claude-opus-5-5": {
+      primary: "anthropic", fallbacks: [
+        { target: "together:fixture/fallback", metered: true }, { target: "codex:sol" },
+      ],
+    } } }) });
+  assert.ok(loaded.ok);
+  const { config } = loaded.value;
+  const built = buildRedirectTable(config, id => providerConfigFor(config, id));
+  assert.ok(built.ok);
+  assert.deepEqual(built.value.rules.map(formatRedirectBanner), [
+    "  redirect  claude-opus-5-5 → anthropic; fallbacks: together:fixture/fallback (metered), codex:gpt-6.2-sol",
+  ]);
+});
+
 it("lists model provider metadata without any Keychain fields", () => {
   const destinations = enumerateDestinations(config.value.config, keychainBackedCodex(true));
   assert.equal(destinations.some((d) => d.routing === "registry" && d.credential.kind === "native-keychain"), true);
