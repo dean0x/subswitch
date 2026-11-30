@@ -78,7 +78,7 @@ describe("Kimi registry entries", () => {
   };
 
   it("adds kimi after codex and together, so codex stays first", () => {
-    assert.deepEqual([...PROVIDER_IDS], ["codex", "together", "kimi"]);
+    assert.deepEqual(PROVIDER_IDS.slice(0, 3), ["codex", "together", "kimi"]);
   });
 
   it("routes each Kimi id to the Kimi leg by bare id and by the kimi: qualifier", () => {
@@ -123,6 +123,30 @@ describe("Kimi registry entries", () => {
     for (const id of KIMI_IDS) {
       const expected = id === "kimi-for-coding-highspeed" ? [] : ["low", "high", "max"];
       assert.deepEqual(reasoningEffortsForModel(MODEL_REGISTRY, id), expected, id);
+    }
+  });
+});
+
+describe("Gemini registry", () => {
+  it("adds gemini after every existing provider", () => {
+    assert.equal(PROVIDER_IDS.at(-1), "gemini");
+  });
+
+  it("does not let another provider claim a Gemini-qualified alias", () => {
+    const { table } = buildRoutingTable(MODEL_REGISTRY, { ...emptyAliases(), codex: { "gemini:fixture": "gpt-6.2-sol" } });
+    assert.deepEqual(resolveModel(table, "gemini:fixture"), { kind: "invalid_qualified", provider: "gemini" });
+  });
+
+  it("lists and resolves only the nine allowed Gemini IDs", () => {
+    const { table } = buildRoutingTable(MODEL_REGISTRY, emptyAliases());
+    const allowed = ["gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh",
+      "gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-4-carbon-low", "gemini-4-carbon-medium", "gemini-4-carbon-high"];
+    assert.deepEqual(MODEL_REGISTRY.filter(({ provider }) => provider === "gemini").map(({ id }) => id), allowed);
+    for (const id of allowed) {
+      assert.deepEqual(resolveModel(table, `gemini:${id}`), { kind: "resolved", target: { id, provider: "gemini" } });
+    }
+    for (const id of ["fixture-unlisted", "claude-sonnet-4-6", "gpt-oss-120b-medium", "gemini-4-neon-disabled", "gemini-4-hydrogen-tiered-high"]) {
+      assert.deepEqual(resolveModel(table, `gemini:${id}`), { kind: "invalid_qualified", provider: "gemini" });
     }
   });
 });

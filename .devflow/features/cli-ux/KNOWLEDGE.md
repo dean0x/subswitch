@@ -1,7 +1,7 @@
 ---
 feature: cli-ux
 name: CLI / init command / terminal UX
-description: "Use when changing the CLI, init wizard, doctor, serve banner, redirect rows, Kimi doctor row, probe:kimi, probe:redirect, config load, models table or terminal UX. Keywords: cli, doctor, banner, optedIn, redirect."
+description: "Use for the CLI, init wizard, doctor, serve banner, redirect and Kimi doctor rows, probe:kimi, probe:gemini, probe:redirect, config load, models table or terminal UX (TTY, colors, dry-run). Keywords: cli, doctor, banner, optedIn, config, redirect."
 category: architecture
 directories: [src/cli.ts, src/init.ts, src/doctor.ts, src/codex-doctor.ts, src/logger.ts, src/provider-events.ts, src/tty.ts, src/models.ts, src/agent-scan.ts, src/config.ts, src/server.ts, src/plain-object.ts, src/inbound-policy.ts, src/provider-transport.ts, e2e/gates/kimi-live-check.ts, src/model-redirect.ts, src/cli-report.ts, e2e/gates/redirect-live-check.ts, e2e/gates/live-check-shared.ts, test/helpers]
 created: 2026-07-23
@@ -15,11 +15,11 @@ updated: 2026-11-29
 - **KB-INV-2** `subswitch doctor` lists a Together agent pin only when no usable key is found; with a key, a workspace `together:` pin routes to Together and spends the user's balance.
 - **KB-INV-3** `src/doctor.ts` writes each provider auth line through `redactCredentials` at the write site, so a credential in an inspector line never reaches the terminal.
 - **KB-INV-4** `detectConfiguredProviders` in `src/config.ts` is the one owner of "the provider block exists". `resolveConfig` sets each `optedIn` from its set, `LoadConfigResult.configuredProviders` returns the same set, and `buildDeps` and doctor both read these two. No other code decides this.
-- **KB-INV-5** `ProviderRuntimeConfig.active` is false only for a provider that needs its block and has none (today Kimi, from `optedIn`). Then the serve banner, doctor and health do not read or stat its credential and do not probe its host.
+- **KB-INV-5** `ProviderRuntimeConfig.active` is false for Kimi and Gemini without their provider block. The serve banner, doctor and health do not read or stat that credential or probe that host.
 - **KB-INV-6** The doctor Kimi row only reads. With the block, it reads the file through the store, then shows the expiry and whether renewal is due (`kimiRenewalDue`). It never renews and makes no lock or marker. A store fault shows the fixed text of its code, with no path and no file text.
 - **KB-INV-7** The Kimi sign-in hint is `kimi login`. Only the `mainland-cn` region adds `--region mainland-cn`. `kimiCredentialFor` builds it, and Kimi has no host opt-in (`hostOptIn` false, https required).
-- **KB-INV-8** `npm run probe:kimi` has two modes. `--live` refuses under CI, without a TTY on stdin and stdout, and without the typed cap phrase. `--dry-run` skips that gate and the cooldown: it uses fake upstreams and a fabricated sign-in.
-- **KB-INV-9** The live check starts its client (Claude Code, or the fake client in the dry run) in a new temp folder that holds only a copy of `package.json`. The narrow allow rule (`Read(./package.json)`) stays as the second control. A `finally` path removes the folder with the scratch folder. The dry run uses the same path and runs in the suite in `test/integration/kimi-live-dry-run.test.ts`.
+- **KB-INV-8** `npm run probe:kimi` and `npm run probe:gemini` share the parser, gate, folder and env helpers in `e2e/gates/live-check-shared.ts`. Live mode refuses CI and requires a TTY on stdin and stdout and the typed cap phrase. Gemini live mode sends real requests within the limits in `e2e/gates/gemini-live-caps.ts`. Its `--session-only` option requires `--models` and skips the probe and pause. Dry runs skip the gate and pause and use fake upstreams and sign-in data. Both set `SUBSWITCH_CONFIG` to a scratch file that holds only a port. `--evidence-root` requires an absolute physical path.
+- **KB-INV-9** The Kimi and Gemini checks start the client in a new temp folder. It holds only a small `package.json` with a new name for each run. The narrow allow rule (`Read(./package.json)`) stays as the second control. A `finally` path removes the folder with the scratch folder. The dry run uses the same path and runs in the suite in `test/integration/kimi-live-dry-run.test.ts`.
 - **KB-INV-10** The health key `modelRedirects` exists only when one or more rules exist (`buildHealthBody` in `src/server.ts` sends `undefined`, which JSON drops). A 0.9.1 strict health reader stays valid when no rules exist; `test/integration/health.test.ts` pins this. `RedirectSummarySchema` in `src/model-redirect.ts` is the one shape for health, `src/relay-record.ts` and doctor.
 - **KB-INV-11** `modelRedirects` comes only from the user config or a `SUBSWITCH_CONFIG` file. `PROJECT_REFUSED_KEYS` in `src/config.ts` refuses it in a project file. A rule that fails a load-time check makes `serve` refuse to start (`vetConfig`) and makes doctor fail, so no request ever meets a half-valid rule.
 - **KB-INV-12** An active redirect makes its target provider `optedIn` for doctor. A missing or broken credential for that target is a failure, not an informational row. A rule that does not resolve is a `redirect:` FAIL row.
@@ -214,7 +214,7 @@ Per-command flag validation walks `parseArgs` **tokens**, not `values`. The main
 
 `ProxyError` (no `body_too_large`/`client_disconnected`); `AnthropicErrorType` (includes `not_found_error`; `overloaded_error` removed — upstream 5xx incl. 529 → `api_error`); `SYNTHESIZED_HEADER`/`SYNTHESIZED_MARKER` exported as single chokepoint for `x-subswitch-synthesized`; `redactCredentials` inside `toAnthropicErrorBody` (ADR-008).
 
-The scrub matches exact values only if a caller registers them. It keeps one current and one previous value per provider ID. In production, only `src/server.ts` registers a value: the Together key. If registration fails, the server treats the key as malformed. The scrub also matches Bearer and JWT patterns.
+The scrub keeps the current and previous credential per provider ID. Gemini registers the access and refresh tokens as one pair. Together registers its API key. Kimi registers its access token. Each caller refuses a credential that the scrub cannot hold. The scrub also matches Bearer and JWT patterns.
 
 ### src/init.ts — Functional-core / imperative-shell
 
@@ -251,7 +251,7 @@ Pure planning layer (no side effects): `resolveInitDispatch`, `resolveOptionsFro
 - With the block: the row shows the configured file path, `token expires:` and `renewal due:`. Doctor gets only the store maker and the clock (`kimiStore` in `DoctorIO`, built by `liveKimiStoreDeps` in `src/cli.ts`), not the fetch, so it can not renew.
 - Fault split: `invalid_record`, `unsafe_path`, `layout_unsupported` and `platform_unsupported` are an invalid file. `credential_missing` is a missing file. Other codes are an unreadable file. All with a block are failures. The login hint comes from `kimiCredentialFor`.
 
-**Read-only Keychain (`native-keychain` kind).** No provider uses this kind yet. Doctor probes only attributes and reports the modification time. It makes no probe for an inactive provider. Health reports whether the provider is active, with no Keychain access.
+**Read-only Keychain (`native-keychain` kind).** Gemini uses this kind. Doctor probes only attributes and reports the modification time. It makes no probe for an inactive provider. Health reports whether the provider is active, with no Keychain access.
 
 ### src/model-redirect.ts — Model redirect table (serve banner, doctor, health, probe)
 
@@ -435,9 +435,11 @@ To verify a relay, they also require a live record PID.
 - `src/errors.ts` — `ProxyError` (no `client_disconnected`); `AnthropicErrorType` (includes `not_found_error`; `overloaded_error` removed); `SYNTHESIZED_HEADER`/`SYNTHESIZED_MARKER` single chokepoint
 - `src/doctor.ts` — `runDoctor`; `PROVIDER_AUTH_INSPECTORS` (exported totality anchor); `inspectKimiAuth` (read-only Kimi row); `makeLiveListAgentFiles` (absolute-path resolution critical)
 - `e2e/gates/kimi-live-check.ts` — `npm run probe:kimi`: `--live` (CI, TTY and phrase gate) and `--dry-run` (fakes)
+- `e2e/gates/gemini-live-check.ts`, `e2e/gates/gemini-live-caps.ts` — `npm run probe:gemini`: live mode with caps and dry run on fakes.
 - `src/model-redirect.ts` — `buildRedirectTable` (load-time checks), `redirectVerdict`, `RedirectSummarySchema` and `redirectSummary` (health, doctor and banner shape)
 - `src/cli-report.ts` — `formatProviderBanner`, `formatRedirectRule`, `formatRedirectBanner`
-- `e2e/gates/redirect-live-check.ts` — `npm run probe:redirect`: `--live` (CI, TTY and phrase gate) and `--dry-run` (fakes); exact parent turn shapes; `CODEX_CAP`; `e2e/gates/live-check-shared.ts` holds the helpers shared with `probe:kimi`
+- `e2e/gates/redirect-live-check.ts` — `npm run probe:redirect`: `--live` (CI, TTY and phrase gate) and `--dry-run` (fakes); exact parent turn shapes; `CODEX_CAP`
+- `e2e/gates/live-check-shared.ts` — Shared live-check helpers, such as `parseArguments`, `confirmLive`, `privateFolder` and `dryConfigEnv`.
 - `test/helpers/cli-child.ts`, `test/helpers/fs-path-recorder.ts` — the one CLI child starter and its file-call recorder; `test/integration/kimi-cli.test.ts` and `test/unit/kimi-doctor.test.ts` pin the Kimi banner and doctor rows
 - `src/init.ts` — Pure planning + `InitFsDeps` / `InitPrompts` seams; wizard prompts only port + settings-target
 - `src/agent-scan.ts` — `parseFrontmatterModel`; `checkAgentModels`; `unknown_provider` severity `"info"` (ADR-010)

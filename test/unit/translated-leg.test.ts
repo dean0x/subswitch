@@ -55,6 +55,20 @@ const response = (): ServerResponse => {
   return res;
 };
 
+it("limits aggregate frames by UTF-8 bytes when selected", async () => {
+  const res = response();
+  await runTranslatedLeg(res, options({ maxAggregateBytes: 3, countAggregateUtf8Bytes: true, fetchImpl: async () => new Response("éé"),
+    aggregateFrames: () => assert.fail("An incomplete response must not reach the aggregator"),
+  }));
+  assert.equal(res.statusCode, 502);
+});
+
+it("accepts multibyte aggregate frames within the default string length limit", async () => {
+  const res = response();
+  await runTranslatedLeg(res, options({ maxAggregateBytes: 3, fetchImpl: async () => new Response("éé") }));
+  assert.equal(res.statusCode, 200);
+});
+
 it("sets the close listener before credential load", async () => {
   const res = response();
   const { auth } = options();
@@ -284,7 +298,7 @@ for (const source of ["result", "exception"] as const) {
   });
 }
 
-it("does not start another credential step after close while it discards a 401", async (t) => {
+it("does not start another credential step after close while it discards a 401", { timeout: 1000 }, async (t) => {
   const res = response();
   const prepareBody = t.mock.fn(async () => ok({ input: "prepared" }));
   const forceRefresh = t.mock.fn(async () => ok("renewed"));

@@ -22,6 +22,7 @@ import { globSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join, dirname } from "node:path";
 import { homedir } from "node:os";
+import { GEMINI_TERMS, GEMINI_USER_AGENT } from "../../src/gemini-constants.js";
 import { PROVIDER_IDS } from "../../src/models.js";
 
 const SRC_DIR = join(dirname(fileURLToPath(import.meta.url)), "../../src");
@@ -438,6 +439,57 @@ it("uses execFile with no shell for the Together Keychain read", () => {
   }
 });
 
+// G7: wire Gemini's live reader and transport only at the composition root.
+const GEMINI_MODULE = /(?:^|\/)gemini-[^/]+\.ts$/;
+const GEMINI_LIVE_CALL = /\b(?:createKeychainReader\s*\(|(?:globalThis\s*\.\s*)?fetch\s*\(|node:(?:http|https|http2|net|tls)\b)/;
+const KEYCHAIN_MUTATION = /\b(?:add|delete|update)-(?:generic|internet)-password\b/;
+const GEMINI_GRANT = /\bclient[_-]?secret\b|\bgrant[_-]?type\b/i;
+
+it("G7: only server.ts wires the live Gemini reader and fetch", () => {
+  const source = readSrc(LIVE_FACTORY_HOME);
+  assert.match(source, /export const liveGeminiDeps = /);
+  assert.match(source, /reader: createKeychainReader\(/);
+  assert.match(source, /fetch: liveGeminiFetch/);
+  const files = globSync("**/*.ts", { cwd: SRC_DIR }).filter((file) => GEMINI_MODULE.test(file));
+  assert.ok(files.includes("gemini-auth.ts") && files.includes("gemini-handler.ts"));
+  for (const file of files) {
+    assert.doesNotMatch(readSrc(file), GEMINI_LIVE_CALL, `Inject the Gemini reader and transport in ${file}`);
+  }
+  for (const text of ['createKeychainReader(deps)', 'fetch(url)', 'globalThis.fetch(url)', 'import https from "node:https"']) {
+    assert.match(text, GEMINI_LIVE_CALL);
+  }
+});
+
+it("G7: Gemini source has no Keychain mutations, client secrets or refresh grants", () => {
+  const files = globSync("**/*.ts", { cwd: SRC_DIR }).filter((file) => GEMINI_MODULE.test(file));
+  assert.ok(files.includes("gemini-auth.ts"));
+  for (const file of [...files, "keychain-read.ts"]) {
+    assert.doesNotMatch(readSrc(file), KEYCHAIN_MUTATION, file);
+    assert.doesNotMatch(readSrc(file), GEMINI_GRANT, file);
+  }
+  for (const verb of ["add", "delete", "update"]) assert.match(`${verb}-generic-password`, KEYCHAIN_MUTATION);
+  assert.match('client_secret: "fixture"', GEMINI_GRANT);
+  assert.match('grant_type: "refresh_token"', GEMINI_GRANT);
+  assert.doesNotMatch("refresh_token: z.string()", GEMINI_GRANT);
+});
+
+it("uses the User-Agent from the agy 1.5.20 capture", () => {
+  assert.equal(GEMINI_USER_AGENT,
+    "antigravity/cli/1.5.20 (aidev_client; os_type=darwin; arch=arm64; cl=1031873201; auth_method=consumer)");
+});
+
+it("TP-41: the Gemini terms sentence appears once in source and once in the README", () => {
+  const prefix = "Google's terms do not allow third-party tools such as Subswitch";
+  const occurrences = (text: string) => text.split(prefix).length - 1;
+  const matches = globSync("**/*.ts", { cwd: SRC_DIR }).flatMap((file) =>
+    Array<string>(occurrences(readSrc(file))).fill(file));
+  assert.deepEqual(matches, ["gemini-constants.ts"]);
+  assert.equal(occurrences(readRepo("README.md")), 1);
+  assert.equal(readRepo("README.md").split(GEMINI_TERMS).length - 1, 1);
+  const docs = globSync(["*.md", "docs/**/*.md", "e2e/**/*.md", ".github/**/*.md", ".devflow/features/**/*.md"], { cwd: REPO_DIR });
+  assert.deepEqual(docs.filter((file) => file !== "README.md" && occurrences(readRepo(file)) > 0), []);
+});
+
 // G5: the Kimi live check never sets the Claude Code base URL or sign-in variables.
 // `run-action` sets the base URL for its own child. The live run uses the sign-in
 // that Claude Code already has.
@@ -461,12 +513,16 @@ it("the package smoke script isolates both serve calls and checks normal exit", 
   assert.match(script, /^kill "\$\{SERVE_PID\}"\nwait "\$\{SERVE_PID\}"$/m);
 });
 
-describe("source-text guards: the Kimi live check", () => {
-  it("G5: the live check names no Claude Code override variable, and no Kimi live file sets one", () => {
-    assert.doesNotMatch(readRepo(LIVE_CHECK), CLIENT_VARIABLE);
-    const files = globSync("e2e/gates/kimi-live-*", { cwd: REPO_DIR });
-    assert.ok(files.includes(LIVE_CHECK) && files.length > 1, "The search must find the live check and its fake client");
-    assert.deepEqual(files.filter((file) => CLIENT_VARIABLE_SET.test(readRepo(file))), []);
+describe("source-text guards: the provider live checks", () => {
+  it("G5: only the fake clients read override variables, and no live check sets one", () => {
+    for (const provider of ["kimi", "gemini"]) {
+      const check = `e2e/gates/${provider}-live-check.ts`;
+      assert.doesNotMatch(readRepo(check), CLIENT_VARIABLE);
+      const files = globSync(`e2e/gates/${provider}-live-*`, { cwd: REPO_DIR });
+      assert.ok(files.includes(check) && files.length > 1, "The search must find the live check and its fake client");
+      assert.deepEqual(files.filter((file) => CLIENT_VARIABLE_SET.test(readRepo(file))), []);
+    }
+    assert.doesNotMatch(readRepo("e2e/gates/live-check-shared.ts"), CLIENT_VARIABLE);
   });
 
   it("G5 positive control: the pattern finds each way to set a variable, and not a read", () => {
@@ -488,10 +544,10 @@ describe("source-text guards: the Kimi live check", () => {
   }
 });
 
-// G6: The docs, source and Kimi check files must not contain home paths,
+// G6: The docs, source and provider check files must not contain home paths,
 // workspace IDs or private plan paths. The guard also checks the local paths.
 const CLI_KNOWLEDGE = ".devflow/features/cli-ux/KNOWLEDGE.md";
-const PUBLIC_TEXT = ["*.md", "e2e/**/*.md", "src/**/*.{ts,mts,cts,js,mjs,cjs}", "e2e/gates/kimi-*", CLI_KNOWLEDGE];
+const PUBLIC_TEXT = ["*.md", "e2e/**/*.md", "src/**/*.{ts,mts,cts,js,mjs,cjs}", "e2e/gates/{kimi,gemini}-*", "e2e/gates/live-check-shared.ts", CLI_KNOWLEDGE];
 const PRIVATE_SHAPES: readonly RegExp[] = [
   /\/(?:Users|home)\/[A-Za-z0-9._-]+/,
   /\b[A-Za-z]:\\{1,2}Users\\{1,2}[A-Za-z0-9._-]+/,
@@ -506,11 +562,12 @@ const privateText = (text: string, paths: readonly string[] = machinePaths()): b
   PRIVATE_SHAPES.some((shape) => shape.test(text)) || paths.some((path) => text.includes(path));
 
 describe("source-text guards: public text", () => {
-  it("G6: no public doc, source file or Kimi check file holds local text", () => {
+  it("G6: no public doc, source file or provider check file holds local text", () => {
     const files = globSync(PUBLIC_TEXT, { cwd: REPO_DIR });
     for (const name of ["README.md", "SECURITY.md", "CHANGELOG.md", CLI_KNOWLEDGE,
       "src/cli.ts", "src/logger.ts", "src/server.ts", "src/relay-detach.ts", "src/relay-exec.ts", "src/relay-log.ts",
-      "src/relay-record.ts", "src/relay-service.ts", "src/relay-stop.ts", "src/kimi-native-auth.ts", LIVE_CHECK]) {
+      "src/relay-record.ts", "src/relay-service.ts", "src/relay-stop.ts", "src/kimi-native-auth.ts", LIVE_CHECK,
+      "e2e/gates/gemini-live-check.ts", "e2e/gates/live-check-shared.ts"]) {
       assert.ok(files.includes(name), `The search must find ${name}`);
     }
     assert.deepEqual(files.filter((file) => privateText(readRepo(file))), [], "Remove the local text from these files");

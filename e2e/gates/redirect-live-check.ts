@@ -346,7 +346,7 @@ function probeServer(deps: ServerDeps, probe: Probe, counts: Counts): Server {
       }
       probe.observe(res, verdict.turn);
       await codex.handleMessages(req, res, raw, parsed, model);
-    } }, together: blocked, kimi: blocked,
+    } }, together: blocked, kimi: blocked, gemini: blocked,
   } });
   server.prependListener("request", (req: IncomingMessage) => {
     const path = req.url?.split("?")[0];

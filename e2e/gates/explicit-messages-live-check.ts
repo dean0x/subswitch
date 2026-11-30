@@ -247,7 +247,7 @@ function probeServer(deps: ServerDeps, localAuth: string, state: CheckState): Se
     handleCountTokens: (_req: unknown, res: Parameters<RequestListener>[1]) => denied(res) };
   const server = createProxyServer({ ...deps, forwardAnthropic: anthropicStub(() => { state.stubReplies += 1; },
     "Explicit Messages probe", "The explicit Messages probe does not use this endpoint."),
-  providers: { codex: blocked, together: blocked, kimi: blocked } });
+  providers: { codex: blocked, together: blocked, kimi: blocked, gemini: blocked } });
   const [handler] = server.listeners("request");
   server.removeAllListeners("request");
   server.removeAllListeners("upgrade");

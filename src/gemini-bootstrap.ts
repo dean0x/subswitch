@@ -1,0 +1,195 @@
+import { isUtf8 } from "node:buffer";
+import { createHash } from "node:crypto";
+import { z } from "zod";
+import { abortable } from "./abortable.js";
+import { decodeBody } from "./content-encoding.js";
+import { GEMINI_BOOTSTRAP_PATH, GEMINI_DEFAULT_HOST, GEMINI_USER_AGENT } from "./gemini-constants.js";
+import type { GeminiAccountBlockLatch, GeminiPrepareCode } from "./gemini-errors.js";
+import type { ProviderCredential } from "./provider-auth.js";
+import { err, ok, type Result } from "./result.js";
+import type { PrepareBodyError } from "./translated-leg.js";
+
+const LOAD_CODE_ASSIST_URL = `https://${GEMINI_DEFAULT_HOST}${GEMINI_BOOTSTRAP_PATH}`;
+const DEADLINE_MS = 10_000;
+const MAX_WIRE_BYTES = 64 * 1024;
+const MAX_DECODED_BYTES = 256 * 1024;
+const MAX_LINEAGES = 16;
+const DEADLINE = Symbol("Gemini bootstrap deadline");
+
+const BOOTSTRAP_BODY = '{"metadata":{"ideType":"ANTIGRAVITY"}}';
+// VERIFIED-LIVE field name. The character set and limits are REPORTED.
+const ProjectSchema = z.object({ cloudaicompanionProject: z.string().regex(/^[a-z][a-z0-9-]{5,62}$/) });
+
+export interface GeminiBootstrapDeps {
+  readonly accountBlock: GeminiAccountBlockLatch;
+  /** The transport must expose raw body bytes. Standard fetch can decode them before the cap. */
+  readonly fetchRaw: typeof fetch;
+  readonly clock: { readonly schedule: (onDeadline: () => void, delayMs: number) => () => void };
+}
+
+type Credential = ProviderCredential<"gemini">;
+type ProjectResult = Result<GeminiProject, PrepareBodyError>;
+export interface GeminiProject {
+  readonly kind: "project";
+  readonly id: string;
+}
+interface Flight {
+  readonly kind: "flight";
+  readonly controller: AbortController;
+  readonly result: Promise<ProjectResult>;
+  waiters: number;
+}
+type Entry = Flight | GeminiProject;
+
+const failed = (errorCode: GeminiPrepareCode) => err({ kind: "failed" as const, errorCode });
+
+const accessToken = (credential: Credential): string | undefined => {
+  const header = credential.authHeaders.authorization;
+  return header?.startsWith("Bearer ") && header.length > 7 ? header.slice(7) : undefined;
+};
+const fingerprint = (access: string): string => createHash("sha256").update(access).digest("hex");
+
+const discard = (body: Response["body"]): void => { void body?.cancel().catch(() => undefined); };
+
+const readWire = async (response: Response, signal: AbortSignal): Promise<Buffer | undefined> => {
+  if (response.body === null || Number(response.headers.get("content-length")) > MAX_WIRE_BYTES) {
+    discard(response.body);
+    return undefined;
+  }
+  const reader = response.body.getReader();
+  const raw = Buffer.alloc(MAX_WIRE_BYTES);
+  let size = 0;
+  try {
+    // Empty chunks also count. One-byte chunks at the byte limit still have one read for EOF.
+    for (let n = 0; n <= MAX_WIRE_BYTES && !signal.aborted; n++) {
+      const { done, value } = await abortable(reader.read(), signal);
+      if (done) return raw.subarray(0, size);
+      if (value.byteLength > MAX_WIRE_BYTES - size) return undefined;
+      raw.set(value, size);
+      size += value.byteLength;
+    }
+    return undefined;
+  } finally {
+    void reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+};
+
+export const createGeminiBootstrap = ({ accountBlock, fetchRaw, clock }: GeminiBootstrapDeps) => {
+  const entries = new Map<string, Entry>();
+
+  const exchange = async (access: string, signal: AbortSignal): Promise<ProjectResult> => {
+    const response = await fetchRaw(LOAD_CODE_ASSIST_URL, {
+      method: "POST", redirect: "error", signal, body: BOOTSTRAP_BODY,
+      headers: { authorization: `Bearer ${access}`, "user-agent": GEMINI_USER_AGENT,
+        "content-type": "application/json", "accept-encoding": "identity" },
+    });
+    // A refusal applies to the account even if the last waiter has left.
+    if (response.status === 403) {
+      discard(response.body);
+      accountBlock.block();
+      return failed("account_blocked");
+    }
+    if (signal.aborted) {
+      discard(response.body);
+      return failed("bootstrap_cancelled");
+    }
+    if (response.redirected || (response.status >= 300 && response.status < 400)) {
+      discard(response.body);
+      return failed("bootstrap_transport");
+    }
+    if (!response.ok) {
+      discard(response.body);
+      if (response.status === 401) return err({ kind: "unauthorized" });
+      return failed("bootstrap_response");
+    }
+    try {
+      const raw = await readWire(response, signal);
+      if (raw === undefined || signal.aborted) return failed("bootstrap_response");
+      const decoded = await decodeBody(raw, response.headers.get("content-encoding") ?? undefined, MAX_DECODED_BYTES);
+      if (signal.aborted || !isUtf8(decoded)) return failed("bootstrap_response");
+      const body: unknown = JSON.parse(decoded.toString("utf8"));
+      const project = ProjectSchema.safeParse(body);
+      return project.success ? ok({ kind: "project", id: project.data.cloudaicompanionProject }) : failed("bootstrap_project");
+    } catch {
+      return failed("bootstrap_response");
+    }
+  };
+
+  const run = async (access: string, controller: AbortController): Promise<ProjectResult> => {
+    const { signal } = controller;
+    if (signal.aborted) return failed("bootstrap_cancelled");
+    if (accountBlock.isBlocked()) return failed("account_blocked");
+    const stopDeadline = clock.schedule(() => controller.abort(DEADLINE), DEADLINE_MS);
+    try {
+      const result = await abortable(exchange(access, signal), signal);
+      return accountBlock.isBlocked() ? failed("account_blocked") : result;
+    } catch {
+      if (signal.reason === DEADLINE) return failed("bootstrap_timeout");
+      if (signal.aborted) return failed("bootstrap_cancelled");
+      return failed("bootstrap_transport");
+    } finally {
+      stopDeadline();
+    }
+  };
+
+  const makeRoom = (): boolean => {
+    if (entries.size < MAX_LINEAGES) return true;
+    for (const [digest, entry] of entries) {
+      if (entry.kind === "project") {
+        entries.delete(digest);
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const start = (digest: string, access: string): Flight => {
+    const controller = new AbortController();
+    const result = Promise.resolve().then(() => run(access, controller)).then((loaded) => {
+      if (entries.get(digest) === flight) {
+        if (loaded.ok) entries.set(digest, loaded.value);
+        else entries.delete(digest);
+      }
+      return loaded;
+    });
+    const flight: Flight = { kind: "flight", controller, result, waiters: 0 };
+    entries.set(digest, flight);
+    return flight;
+  };
+
+  const loadProject = async (credential: Credential, signal: AbortSignal): Promise<ProjectResult> => {
+    if (signal.aborted) return failed("bootstrap_cancelled");
+    if (accountBlock.isBlocked()) return failed("account_blocked");
+    const access = accessToken(credential);
+    if (access === undefined) return failed("bootstrap_credential");
+    const digest = fingerprint(access);
+    const cached = entries.get(digest);
+    if (cached?.kind === "project") return ok(cached);
+    if (cached === undefined && !makeRoom()) return failed("bootstrap_busy");
+    const flight = cached ?? start(digest, access);
+    flight.waiters++;
+    try {
+      const loaded = await abortable(flight.result, signal);
+      return accountBlock.isBlocked() ? failed("account_blocked") : loaded;
+    } catch {
+      return failed("bootstrap_cancelled");
+    } finally {
+      flight.waiters--;
+      if (flight.waiters === 0 && entries.get(digest) === flight) {
+        entries.delete(digest);
+        flight.controller.abort();
+      }
+    }
+  };
+
+  const invalidate = (credential: Credential, project: GeminiProject): void => {
+    const access = accessToken(credential);
+    if (access === undefined) return;
+    const digest = fingerprint(access);
+    // A later bootstrap can return the same ID. Compare the entry, not the ID.
+    if (entries.get(digest) === project) entries.delete(digest);
+  };
+
+  return { loadProject, invalidate };
+};

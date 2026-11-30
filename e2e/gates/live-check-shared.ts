@@ -4,10 +4,12 @@ import { isPlainObject } from "../../src/plain-object.js";
 import { respondJson } from "../../src/provider-transport.js";
 import type { ServerDeps } from "../../src/server.js";
 import { closeWithCompletion, type NativeProcessResult } from "./native-process.js";
-import { copyFile, lstat, mkdtemp, realpath } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { copyFile, lstat, mkdtemp, realpath, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { isAbsolute, join, normalize } from "node:path";
 import { createInterface } from "node:readline";
+import { z } from "zod";
 import { err, ok, type Result } from "../../src/result.js";
 
 export type Mode = "dry-run" | "live";
@@ -51,15 +53,65 @@ export const askLine = (prompt: string): Promise<string | undefined> => new Prom
   terminal.question(prompt, (answer) => { resolve(answer.slice(0, 512)); terminal.close(); });
 });
 
-export const prepareClientFolder = async (scratch: string, repo: string): Promise<Result<string, "client_folder_failed">> => {
+export const createReadFixture = (): { readonly packageJson: string; readonly readOutput: string } => {
+  const packageJson = JSON.stringify({ name: `probe-${randomUUID()}` });
+  // Claude Code 2.1.332 Read prefixes a one-line file with its line number and a tab.
+  return { packageJson, readOutput: `1\t${packageJson}` };
+};
+
+/** Use the probe fixture if supplied. Otherwise copy the repo package file. */
+export const prepareClientFolder = async (scratch: string, repo: string, packageJson?: string): Promise<Result<string, "client_folder_failed">> => {
   try {
     const folder = await mkdtemp(join(scratch, "client-"));
-    await copyFile(join(repo, "package.json"), join(folder, "package.json"));
+    const path = join(folder, "package.json");
+    if (packageJson === undefined) await copyFile(join(repo, "package.json"), path);
+    else await writeFile(path, packageJson, { mode: 0o600, flag: "wx" });
     return ok(folder);
   } catch {
     return err("client_folder_failed");
   }
 };
+
+const MAX_TOOL_RESULT_BYTES = 4 * 1024;
+const CacheControl = z.strictObject({ type: z.literal("ephemeral"), ttl: z.enum(["5m", "1h"]).optional(),
+  scope: z.enum(["global", "organization"]).optional() });
+const TextResult = z.strictObject({ type: z.literal("text"), text: z.string(), cache_control: CacheControl.optional() });
+const ToolResult = z.strictObject({ type: z.literal("tool_result"), tool_use_id: z.string().regex(/^[\w-]+$/),
+  content: z.union([z.string(), z.tuple([TextResult])]), is_error: z.literal(false).optional(), cache_control: CacheControl.optional() });
+
+/** Check all tool results, not just the first result or the most recent turn. */
+export function checkToolResults(body: Record<string, unknown>, expected: string | undefined): Result<boolean, "broken_cap"> {
+  const messages = body["messages"];
+  if (!Array.isArray(messages)) return err("broken_cap");
+  let found = false;
+  for (const message of messages) {
+    if (!isPlainObject(message)) return err("broken_cap");
+    const content = message["content"];
+    if (typeof content === "string") continue;
+    if (!Array.isArray(content)) return err("broken_cap");
+    for (const block of content) {
+      if (!isPlainObject(block)) return err("broken_cap");
+      if (block["type"] !== "tool_result") continue;
+      if (expected === undefined || Buffer.byteLength(JSON.stringify(block)) > MAX_TOOL_RESULT_BYTES) return err("broken_cap");
+      const parsed = ToolResult.safeParse(block);
+      if (!parsed.success) return err("broken_cap");
+      const value = parsed.data.content;
+      if ((typeof value === "string" ? value : value[0].text) !== expected) return err("broken_cap");
+      found = true;
+    }
+  }
+  return ok(found);
+}
+
+/** Neither the harness nor run-action loads a user or project config in a dry run. */
+export async function dryConfigEnv(scratch: string, home: string, temp: string, port: number): Promise<Record<string, string>> {
+  const config = join(scratch, "dry-config.json");
+  await writeFile(config, JSON.stringify({ port }), { mode: 0o600, flag: "wx" });
+  return { PATH: process.env["PATH"] ?? "/usr/bin:/bin", HOME: home, XDG_CONFIG_HOME: join(home, ".config"),
+    XDG_CACHE_HOME: join(home, ".cache"), TMPDIR: temp, LANG: "C", SUBSWITCH_CONFIG: config };
+}
+
+export const actionsDirectory = (home: string): string => join(home, ".cache", "subswitch", "actions");
 
 export const freePort = (): Promise<number> => new Promise((resolve, reject) => {
   const probe = createServer();

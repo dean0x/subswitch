@@ -3,6 +3,11 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { IncomingMessage, ServerResponse } from "node:http";
+import { Socket } from "node:net";
+import { runDoctor } from "../../src/doctor.js";
+import { createProxyServer } from "../../src/server.js";
+import { buildTestDeps, refusingProviderDeps } from "../helpers/server-deps.js";
 import {
   loadConfig,
   detectLegacyConfigKeys,
@@ -291,6 +296,177 @@ describe("Kimi config block", () => {
       const result = loadKimi({ aliases });
       assert.ok(!result.ok, `${JSON.stringify(aliases)} must fail the load`);
       assert.match(result.error.message, /providers\.kimi\.aliases/);
+    }
+  });
+});
+
+describe("Gemini config block", () => {
+  const userPath = "/fixture/user.json";
+  const selectedPath = "/fixture/selected.json";
+  const loadGemini = (gemini: unknown, env: Record<string, string> = { SUBSWITCH_CONFIG: selectedPath }) =>
+    loadConfig({ cwd: "/fixture/project", globalConfigPath: userPath, env,
+      readFile: (path) => path === (env["SUBSWITCH_CONFIG"] ?? userPath)
+        ? JSON.stringify({ providers: { codex: { authFile: "/fixture/no-codex-auth" }, gemini } }) : missingFile() });
+
+  it("refuses the whole project block even when empty or null", () => {
+    for (const gemini of [{}, null]) {
+      const result = loadConfig({ cwd: "/fixture/project", globalConfigPath: false, env: {},
+        readFile: () => JSON.stringify({ providers: { gemini } }) });
+      assert.ok(!result.ok);
+      assert.match(result.error.message, /providers\.gemini not allowed in project configuration/);
+    }
+  });
+
+  it("refuses unknown keys, host and credential overrides, and renewal settings at load", () => {
+    for (const gemini of [
+      { allowInsecureBaseUrl: true }, { typo: true }, { optedIn: true },
+      { defaultHost: "other.example.test" }, { keychainService: "other" }, { keychainAccount: "other" },
+      { loginCommand: "other" }, { renewal: "none" }, { agyPath: "/fixture/agy" },
+    ]) {
+      const result = loadGemini(gemini);
+      assert.ok(!result.ok, `must refuse ${Object.keys(gemini).join(", ")}`);
+      assert.match(result.error.message, /^invalid config: providers\.gemini:/);
+    }
+  });
+
+  it("opts in only for a literal block in the user config or SUBSWITCH_CONFIG", () => {
+    for (const [result, optedIn] of [
+      [loadGemini(undefined, {}), false],
+      [loadGemini({}, {}), true],
+      [loadGemini({}), true],
+    ] as const) {
+      assert.ok(result.ok, !result.ok ? result.error.message : undefined);
+      assert.equal(result.value.configuredProviders.has("gemini"), optedIn);
+      assert.equal(result.value.config.providers.gemini.optedIn, optedIn);
+      assert.equal(providerConfigFor(result.value.config, "gemini").active, optedIn);
+    }
+  });
+
+  it("uses fixed Keychain metadata and allows only the base URL to change", () => {
+    for (const [settings, baseUrl] of [
+      [{}, "https://daily-cloudcode-pa.googleapis.com"],
+      [{ baseUrl: "https://daily-cloudcode-pa.googleapis.com:443/" }, "https://daily-cloudcode-pa.googleapis.com:443/"],
+    ] as const) {
+      const result = loadGemini(settings);
+      assert.ok(result.ok, !result.ok ? result.error.message : undefined);
+      assert.deepEqual(providerConfigFor(result.value.config, "gemini"), {
+        displayName: "Gemini", active: true, kind: "native-keychain", baseUrl,
+        defaultHost: "daily-cloudcode-pa.googleapis.com", keychainService: "gemini", keychainAccount: "antigravity",
+        loginCommand: "agy", renewal: "none",
+      });
+    }
+  });
+
+  it("refuses a Gemini alias that would dispatch to a different provider", () => {
+    for (const aliases of [{ "fixture-pin": "k3" }, { k3: "fixture-target" }]) {
+      const result = loadGemini({ aliases });
+      assert.ok(!result.ok);
+      assert.match(result.error.message, /providers\.gemini\.aliases/);
+    }
+  });
+
+  it("carries aliases, timeouts and signature cache bounds through config load", () => {
+    const settings = {
+      aliases: { "fixture-pin": "fixture-target" }, requestTimeoutMs: 111, streamIdleTimeoutMs: 222,
+      signatureCache: { maxEntries: 3, maxBytes: 444 },
+    };
+    const result = loadGemini(settings);
+    assert.ok(result.ok, !result.ok ? result.error.message : undefined);
+    const { config } = result.value;
+    assert.deepEqual(aliasesByProvider(config).gemini, settings.aliases);
+    assert.equal(config.providers.gemini.requestTimeoutMs, settings.requestTimeoutMs);
+    assert.equal(config.providers.gemini.streamIdleTimeoutMs, settings.streamIdleTimeoutMs);
+    assert.deepEqual(config.providers.gemini.signatureCache, settings.signatureCache);
+  });
+
+  it("refuses an unapproved Gemini host or port at startup without an opt-in hint", () => {
+    for (const host of ["127.0.0.1", "daily-cloudcode-pa.googleapis.com:8443", "other.example.test"]) {
+      const result = loadGemini({ baseUrl: `https://${host}` });
+      assert.ok(result.ok, !result.ok ? result.error.message : undefined);
+      assert.deepEqual(buildTestDeps(result.value.config, { log: () => {} }), {
+        ok: false, error: "providers.gemini.baseUrl must use the default host on port 443.",
+      });
+    }
+  });
+
+  it("reports the opt-in in health and refuses long Gemini qualifiers without a forward", async (t) => {
+    for (const active of [false, true]) {
+      const loaded = loadGemini(active ? {} : undefined);
+      assert.ok(loaded.ok);
+      const deps = buildTestDeps(loaded.value.config, { log: () => {} });
+      assert.ok(deps.ok);
+      const server = createProxyServer({ ...deps.value, forwardAnthropic: (_req, res) => res.end("unexpected forward") });
+      t.after(() => { server.close(); });
+      for (const path of ["/__subswitch/health", "/v1/messages", "/v1/messages/count_tokens"]) {
+        const req = new IncomingMessage(new Socket());
+        const res = new ServerResponse(req);
+        req.method = path === "/__subswitch/health" ? "GET" : "POST";
+        req.url = path;
+        req.headers.host = "localhost";
+        const body = await new Promise<string>(done => {
+          t.mock.method(res, "end", (data: unknown) => { done(String(data)); return res; });
+          server.emit("request", req, res);
+          if (req.method === "POST") {
+            req.emit("data", Buffer.from(JSON.stringify({ model: `gemini:${"x".repeat(201)}` })));
+            req.emit("end");
+          }
+        });
+        req.destroy();
+        if (req.method === "GET") {
+          assert.equal(res.statusCode, 200);
+          const { providers } = JSON.parse(body) as { providers: { id: string; configured: boolean }[] };
+          assert.deepEqual(providers.find(({ id }) => id === "gemini"), { id: "gemini", configured: active, modelCount: 9 });
+        } else {
+          assert.equal(res.statusCode, 400);
+          assert.match(body, active ? /Invalid model id after the gemini: qualifier/ : /Gemini is not turned on/);
+        }
+      }
+    }
+  });
+
+  it("gives a fixed local reply for both endpoints and agrees with doctor on opt-in", async (t) => {
+    for (const optedIn of [false, true]) {
+      const result = loadGemini(optedIn ? {} : undefined);
+      assert.ok(result.ok, !result.ok ? result.error.message : undefined);
+      const { config, configPath, fileFound, configuredProviders } = result.value;
+      const refused: string[] = [];
+      const deps = buildTestDeps(config, { log: () => {} }, { refusedStoreCalls: refused });
+      assert.ok(deps.ok);
+      const handler = deps.value.providers.gemini;
+      assert.ok(handler);
+      const req = new IncomingMessage(new Socket());
+      for (const endpoint of ["messages", "count_tokens"]) {
+        const res = new ServerResponse(req);
+        const end = t.mock.method(res, "end", () => res);
+        if (endpoint === "messages") await handler.handleMessages(req, res, Buffer.alloc(0), {}, "fixture-target");
+        else handler.handleCountTokens(req, res, Buffer.alloc(0));
+        assert.equal(res.statusCode, optedIn && endpoint === "count_tokens" ? 200 : 400);
+        assert.equal(end.mock.callCount(), 1);
+        const body = String(end.mock.calls[0]?.arguments[0]);
+        if (!optedIn) assert.match(body, /Gemini is not turned on/);
+        else if (endpoint === "count_tokens") assert.deepEqual(JSON.parse(body), { input_tokens: 0 });
+        else assert.doesNotMatch(body, /sign in/i);
+      }
+      req.destroy();
+      const lines: string[] = [];
+      const itemCalls: (readonly string[])[] = [];
+      const hosts: string[] = [];
+      await runDoctor(config, configPath, fileFound, {
+        write: (line) => lines.push(line), color: false, readAuthFile: async () => "{}",
+        keychainReader: { platform: "darwin", env: {}, loginKeychainPath: "/fixture/keychain", setTimer: () => () => {},
+          exec: async (_file, args) => { itemCalls.push(args); throw { code: 44 }; } },
+        togetherKeyReader: refusingProviderDeps(refused).together,
+        httpGet: async () => ({ ok: false, connectionRefused: true }),
+        tlsConnect: async (host) => { hosts.push(host); return { kind: "reachable" }; },
+        listAgentFiles: async () => [], readTextFile: async () => "",
+      }, configuredProviders);
+      assert.match(lines.join("\n"), optedIn ? /gemini auth:\s+UNAVAILABLE \(missing .*agy/ : /gemini auth:\s+not configured/);
+      assert.equal(lines.filter((line) => line.includes("Google's terms do not allow third-party tools")).length, optedIn ? 1 : 0);
+      assert.equal(lines.some((line) => /Gemini user agent:\s+antigravity\/cli\/1\.5\.20 \(aidev_client; os_type=darwin; arch=arm64; cl=1031873201; auth_method=consumer\)$/.test(line)), optedIn);
+      assert.equal(hosts.includes("daily-cloudcode-pa.googleapis.com"), optedIn);
+      assert.deepEqual(itemCalls, optedIn ? [["find-generic-password", "-s", "gemini", "-a", "antigravity", "/fixture/keychain"]] : []);
+      // Only the Together doctor row uses a refusing fake in these cases.
+      assert.deepEqual(refused, ["together.exec"]);
     }
   });
 });

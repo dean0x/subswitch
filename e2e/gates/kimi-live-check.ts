@@ -51,8 +51,8 @@ import { actionControlPath, publishActionControl } from "../../src/routing/actio
 import { buildDeps, createProxyServer, listenServer, liveKimiStoreDeps, type ServerDeps } from "../../src/server.js";
 import type { TogetherKeyReaderDeps } from "../../src/together-auth.js";
 import { closeWithCompletion, nativeProcess } from "./native-process.js";
-import { askLine, confirmLive, freePort, parseArguments, prepareClientFolder, privateFolder,
-  type GateCode, type GateIO, type LiveArguments, type Mode } from "./live-check-shared.js";
+import { actionsDirectory, askLine, checkToolResults, confirmLive, createReadFixture, dryConfigEnv, freePort, parseArguments,
+  prepareClientFolder, privateFolder, type GateCode, type GateIO, type LiveArguments, type Mode } from "./live-check-shared.js";
 export { parseArguments, type GateCode, type GateIO, type LiveArguments, type Mode } from "./live-check-shared.js";
 
 // The owner-approved caps of one run.
@@ -236,9 +236,7 @@ const parseObject = (text: string): Record<string, unknown> | undefined => {
   }
 };
 
-const holdsToolResult = (body: Record<string, unknown>): boolean => Array.isArray(body["messages"]) &&
-  body["messages"].some((message) => isPlainObject(message) && Array.isArray(message["content"]) &&
-    message["content"].some((block) => isPlainObject(block) && block["type"] === "tool_result"));
+const PROBE_RESULT = "blue";
 
 /**
  * A refused dispatch did not leave, so it fails as a refused connection. The Kimi sign-in
@@ -253,7 +251,7 @@ const KIMI_KINDS: ReadonlyMap<string, DispatchKind> = new Map([[`POST ${KIMI_MES
  * providerDeps.kimi.fetch of the check: only the two hard-coded Kimi URLs, a body of at most
  * 4 MiB, the probe model and an output cap of at most 256 tokens. It reserves before it sends.
  */
-export const cappedKimiFetch = (ledger: CapLedger, transport: typeof fetch): typeof fetch => async (input, init) => {
+export const cappedKimiFetch = (ledger: CapLedger, transport: typeof fetch, readOutput?: string): typeof fetch => async (input, init) => {
   const refused = (code: RefusalCode): never => {
     ledger.refuse(code);
     throw notSent(code);
@@ -267,9 +265,11 @@ export const cappedKimiFetch = (ledger: CapLedger, transport: typeof fetch): typ
   const body = kind === "kimi" ? parseObject(text) : undefined;
   if (kind === "kimi" && body === undefined) return refused("invalid_body");
   if (body !== undefined && body["model"] !== PROBE_MODEL) return refused("unexpected_model");
+  const results = body === undefined ? ok(false) : checkToolResults(body, ledger.phase === "probe" ? PROBE_RESULT : readOutput);
+  if (!results.ok) return refused(results.error);
   const reserved = ledger.reserve(kind, body?.["max_tokens"]);
   if (!reserved.ok) throw notSent(reserved.error);
-  const dispatch = ledger.record(kind, body !== undefined && holdsToolResult(body));
+  const dispatch = ledger.record(kind, results.value);
   const signal = init?.signal ?? undefined;
   signal?.addEventListener("abort", () => { dispatch.aborted = true; }, { once: true });
   const response = await transport(url, {
@@ -480,9 +480,10 @@ const fakeKimiTransport: typeof fetch = async (input, init) => {
   const choice = isPlainObject(body["tool_choice"]) ? body["tool_choice"] : undefined;
   const tools = body["tools"];
   const hasProbeTool = Array.isArray(tools) && tools.some((tool: unknown) => isPlainObject(tool) && tool["name"] === PROBE_TOOL.name);
+  const results = checkToolResults(body, PROBE_RESULT);
   const block = choice?.["type"] === "auto" && hasProbeTool
     ? { type: "tool_use", id: `toolu_${randomUUID().replaceAll("-", "")}`, name: PROBE_TOOL.name, input: { key: "color" } }
-    : { type: "text", text: holdsToolResult(body) ? "blue" : "ready" };
+    : { type: "text", text: results.ok && results.value ? PROBE_RESULT : "ready" };
   const events = replyEvents(String(body["model"]), block);
   const held = JSON.stringify(body["messages"]).includes(CANCEL_ASK.content);
   return new Response(held ? heldStream(sseText(events.slice(0, 3)), init?.signal) : sseText(events),
@@ -512,11 +513,7 @@ async function openDrySite(scratch: string): Promise<Site> {
   await writeFile(kimiAuthFile, JSON.stringify({ access_token: fabricated("access"), refresh_token: fabricated("refresh"),
     expires_at: Math.floor(Date.now() / 1000) + 240, scope: "kimi-code", token_type: "Bearer", expires_in: 3600 }),
   { mode: 0o600, flag: "wx" });
-  const configFolder = join(home, ".config", "subswitch");
-  await mkdir(configFolder, { recursive: true, mode: 0o700 });
-  await writeFile(join(configFolder, "config.json"), JSON.stringify({ port: await freePort() }), { mode: 0o600, flag: "wx" });
-  const env = { PATH: process.env["PATH"] ?? "/usr/bin:/bin", HOME: home, XDG_CONFIG_HOME: join(home, ".config"),
-    XDG_CACHE_HOME: join(home, ".cache"), TMPDIR: temp, LANG: "C" };
+  const env = await dryConfigEnv(scratch, home, temp, await freePort());
   return { mode: "dry-run", home, env, kimiAuthFile, scratch, renewalExpected: true, kimiTransport: fakeKimiTransport,
     claudeForwarder: fakeClaudeForwarder, sessionTimeoutMs: ATTACH_TIMEOUT_MS + 10_000,
     attach: (folder, signal, out) => runAttach(folder, env, signal, out) };
@@ -528,8 +525,6 @@ function openLiveSite(scratch: string): Site {
     renewalExpected: false, kimiTransport: liveKimiStoreDeps().fetch, claudeForwarder: undefined, sessionTimeoutMs: LIVE_SESSION_MS,
     attach: async () => true };
 }
-
-const actionsDirectory = (home: string): string => join(home, ".cache", "subswitch", "actions");
 
 // ---------------------------------------------------------------------------
 // Preflight
@@ -648,7 +643,7 @@ async function runProbes(origin: string, ledger: CapLedger): Promise<ProbeResult
   const use = toolUse(call);
   if (call !== undefined && use !== undefined) {
     await probe("tool_result", "/v1/messages", { ...base, stream: false, tools: [PROBE_TOOL], messages: [TOOL_ASK,
-      { role: "assistant", content: call["content"] }, { role: "user", content: [{ type: "tool_result", tool_use_id: use["id"], content: "blue" }] }] },
+      { role: "assistant", content: call["content"] }, { role: "user", content: [{ type: "tool_result", tool_use_id: use["id"], content: PROBE_RESULT }] }] },
     (text) => jsonMessage(text) !== undefined);
   } else {
     results.push({ name: "tool_result", status: "none", ok: false });
@@ -742,12 +737,17 @@ async function exercise(site: Site, start: Start, ledger: CapLedger, out: (line:
   let probes: ProbeResult[] = [], proxy: Server | undefined, remove: (() => Promise<void>) | undefined, cleanupOk = true;
   const controlFile = actionControlPath(start.port, actionsDirectory(site.home));
   try {
+    const fixture = createReadFixture();
+    const folder = await prepareClientFolder(site.scratch, REPO_ROOT, fixture.packageJson);
     const config = checkConfig(site, start.port);
-    if (!config.ok || !config.value.config.providers.kimi.optedIn) {
+    if (!folder.ok) {
+      ledger.fail(folder.error);
+    } else if (!config.ok || !config.value.config.providers.kimi.optedIn) {
       ledger.fail("config_failed");
     } else {
       const deps = buildDeps(config.value.config, checkLogger(ledger), { fetchImpl: async () => { ledger.refuse("unknown_destination"); throw notSent("unknown_destination"); },
-        providerDeps: { kimi: { openStore: liveKimiStoreDeps().openStore, fetch: cappedKimiFetch(ledger, site.kimiTransport), now: Date.now },
+        providerDeps: { kimi: { openStore: liveKimiStoreDeps().openStore,
+          fetch: cappedKimiFetch(ledger, site.kimiTransport, fixture.readOutput), now: Date.now },
           together: REFUSING_TOGETHER } });
       const routing = deps.ok ? deps.value.sharedRouting : undefined;
       if (!deps.ok || routing === undefined) {
@@ -775,19 +775,15 @@ async function exercise(site: Site, start: Start, ledger: CapLedger, out: (line:
               .catch(() => { ledger.fail("control_failed"); return undefined; });
           }
           if (ledger.failure === undefined) {
-            const folder = await prepareClientFolder(site.scratch, REPO_ROOT);
-            if (!folder.ok) ledger.fail(folder.error);
-            else if (ledger.failure === undefined) {
-              out(`Client folder: ${folder.value}`);
-              out(`  dry run: ${renderCommand(folder.value, DRY_RUN_COMMAND)}`);
-              out(`  live:    ${renderCommand(folder.value, LIVE_COMMAND)}`);
-              out(site.mode === "live" ? `Run the live command in a second Terminal now. The check waits up to ${LIVE_SESSION_MS / 60_000} min.`
-                : "The dry run now runs the dry-run command itself.");
-              const ended = waitForEnd(session, site.sessionTimeoutMs, ledger.stop.signal);
-              const attached = await site.attach(folder.value, ledger.stop.signal, out);
-              if (!attached) ledger.fail("attach_failed");
-              if (!await ended) ledger.fail(ledger.stop.signal.aborted ? "interrupted" : "session_timeout");
-            }
+            out(`Client folder: ${folder.value}`);
+            out(`  dry run: ${renderCommand(folder.value, DRY_RUN_COMMAND)}`);
+            out(`  live:    ${renderCommand(folder.value, LIVE_COMMAND)}`);
+            out(site.mode === "live" ? `Run the live command in a second Terminal now. The check waits up to ${LIVE_SESSION_MS / 60_000} min.`
+              : "The dry run now runs the dry-run command itself.");
+            const ended = waitForEnd(session, site.sessionTimeoutMs, ledger.stop.signal);
+            const attached = await site.attach(folder.value, ledger.stop.signal, out);
+            if (!attached) ledger.fail("attach_failed");
+            if (!await ended) ledger.fail(ledger.stop.signal.aborted ? "interrupted" : "session_timeout");
           }
         }
       }
