@@ -10,6 +10,8 @@ import { loadConfig } from "../../src/config.js";
 import { createProxyServer } from "../../src/server.js";
 import { buildTestDeps } from "../helpers/server-deps.js";
 import type { AnthropicForwarder } from "../../src/anthropic-passthrough.js";
+import { SYNTHESIZED_HEADER, SYNTHESIZED_MARKER } from "../../src/errors.js";
+import type { ForwardHooks } from "../../src/raw-http-passthrough.js";
 
 const cleanups: (() => Promise<void>)[] = [];
 after(async () => {
@@ -32,6 +34,186 @@ const toPairs = (raw: string[]): [string, string][] => {
   for (let i = 0; i + 1 < raw.length; i += 2) pairs.push([raw[i]!, raw[i + 1]!]);
   return pairs;
 };
+
+const setupLimitForwarder = async (
+  handler: Parameters<typeof startFakeUpstream>[0],
+  onLimitReply: (res: http.ServerResponse) => NonNullable<ForwardHooks["onLimitReply"]>,
+  logger: Parameters<typeof createAnthropicForwarder>[0]["logger"] = { log() {} },
+) => {
+  const origin = await startFakeUpstream(handler);
+  const forward = createAnthropicForwarder({ baseUrl: origin.url, connectTimeoutMs: 1000, maxUpstreamSockets: 1, logger });
+  // Use plain HTTP on loopback to check the wire bytes. The requests have no credentials.
+  const relay = http.createServer((req, res) => {
+    const kind = req.headers["x-fixture-prefix"] ? "prefix" : "complete";
+    forward(req, res, { kind, bytes: Buffer.alloc(0) }, req.headers["x-fixture-hookless"] ? undefined : { onLimitReply: onLimitReply(res) });
+  });
+  cleanups.push(origin.close, () => new Promise<void>((resolve) => {
+    forward.close?.();
+    relay.closeAllConnections();
+    relay.close(() => resolve());
+  }));
+  await new Promise<void>((resolve) => relay.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${(relay.address() as AddressInfo).port}`;
+  return { url, request: (path = "/v1/messages", rawHeaders: string[] = [], method = "POST") =>
+    rawHttpRequest(`${url}${path}`, { method, rawHeaders }) };
+};
+
+const rejectedHeader = "anthropic-ratelimit-unified-status";
+
+describe("anthropic passthrough limit hook", () => {
+  it("offers only an origin 429 for a complete POST to the messages endpoint", async () => {
+    const offered: number[] = [];
+    const body = Buffer.from("event: error\ndata: {}\n\n");
+    const { request } = await setupLimitForwarder((req, res) => {
+      res.writeHead(Number(req.headers["x-fixture-status"] ?? 429), {
+        "Content-Type": "text/event-stream", "Anthropic-Version": "fixture", "Date": "Thu, 01 Jan 1970 00:00:00 GMT",
+      });
+      res.end(body);
+    }, () => (head) => { offered.push(head.status); });
+
+    for (const status of [200, 401, 500, 529]) {
+      const reply = await request("/v1/messages", ["x-fixture-status", String(status)]);
+      assert.equal(reply.status, status);
+      assert.deepEqual(reply.body, body);
+      assert.deepEqual(toPairs(reply.rawHeaders).filter(([name]) => name.startsWith("Anthropic-")), [["Anthropic-Version", "fixture"]]);
+    }
+    await request("/v1/messages/count_tokens");
+    await request("/v1/messages", [], "GET");
+    await request("/v1/messages", ["x-fixture-prefix", "1"]);
+    assert.deepEqual(await request(), await request("/v1/messages", ["x-fixture-hookless", "1"]));
+    assert.deepEqual(offered, [429]);
+  });
+
+  it("reports the limit before takeover and sends no origin headers on a replacement", async () => {
+    const order: string[] = [];
+    let beforeHead: boolean | undefined;
+    const { request } = await setupLimitForwarder((_req, res) => {
+      res.writeHead(429, { [rejectedHeader]: "rejected", "request-id": "fixture-origin" });
+      res.end("origin body");
+    }, res => head => {
+      order.push(`head:${head.status}:${toPairs([...head.rawHeaders]).find(([name]) => name === rejectedHeader)?.[1]}`);
+      return () => {
+        order.push("takeover");
+        beforeHead = res.headersSent;
+        res.writeHead(200);
+        res.end("replacement");
+      };
+    }, { log() {}, recordLimit: record => order.push(`record:${record.status}`) });
+
+    const reply = await request();
+    assert.deepEqual(order, ["head:429:rejected", "record:429", "takeover"]);
+    assert.equal(beforeHead, false);
+    assert.equal(reply.status, 200);
+    assert.equal(reply.body.toString(), "replacement");
+    assert.ok(!reply.rawHeaders.includes(rejectedHeader) && !reply.rawHeaders.includes("request-id"));
+  });
+
+  for (const mode of ["replay", "reject", "hook throws"] as const) {
+    it(`relays the same status, headers and body when ${mode}`, async () => {
+      const calls: string[] = [];
+      const body = Buffer.alloc(64 * 1024, 0xaf);
+      const { request } = await setupLimitForwarder((_req, res) => {
+        res.writeHead(429, [rejectedHeader, "rejected", "Request-Id", "fixture-origin",
+          "Set-Cookie", "a=1", "Set-Cookie", "b=2", "Connection", "x-hop",
+          "x-hop", "omit", SYNTHESIZED_HEADER, SYNTHESIZED_MARKER, "Date", "Thu, 01 Jan 1970 00:00:00 GMT"]);
+        res.end(body);
+      }, () => () => {
+        calls.push("hook");
+        if (mode === "hook throws") throw new Error("fixture hook fault");
+        return async ({ replay }) => {
+          calls.push("takeover");
+          if (mode === "reject") throw new Error("fixture takeover fault");
+          replay();
+          replay();
+        };
+      });
+
+      const direct = await request("/v1/messages", ["x-fixture-hookless", "1"]);
+      const reply = await request();
+      assert.deepEqual(calls, mode === "hook throws" ? ["hook"] : ["hook", "takeover"]);
+      assert.deepEqual(reply, direct);
+      assert.equal(reply.status, 429);
+      assert.deepEqual(reply.body, body);
+      assert.ok(!reply.rawHeaders.includes(SYNTHESIZED_HEADER) && !reply.rawHeaders.includes("x-hop"));
+    });
+  }
+
+  for (const mode of ["decline", "throw", "overflow"] as const) {
+    it(`starts the origin stream before it ends (${mode})`, async () => {
+      const calls: string[] = [];
+      const first = Buffer.alloc(48 * 1024, 0xaf);
+      const second = Buffer.alloc(mode === "overflow" ? 32 * 1024 : 1, 0xfe);
+      const last = Buffer.from("last origin bytes");
+      let finish = () => {};
+      const { url } = await setupLimitForwarder((_req, res) => {
+        res.writeHead(429, { [rejectedHeader]: "rejected" });
+        res.write(first);
+        res.write(second);
+        finish = () => { res.end(last); };
+      }, () => () => {
+        calls.push("hook");
+        if (mode === "decline") return;
+        if (mode === "throw") throw new Error("fixture hook fault");
+        return ({ replay }) => { calls.push("takeover"); replay(); };
+      });
+
+      const reply = await fetch(`${url}/v1/messages`, { method: "POST", signal: AbortSignal.timeout(3000) }).catch(() => undefined);
+      assert.ok(reply, "the relay must not wait for the origin to finish");
+      finish();
+      assert.equal(reply.status, 429);
+      assert.deepEqual(Buffer.from(await reply.arrayBuffer()), Buffer.concat([first, second, last]));
+      assert.deepEqual(calls, ["hook"]);
+    });
+  }
+
+  for (const peer of ["client", "origin"] as const) {
+    it(`skips takeover and ends the other connection when the ${peer} closes mid-read`, { timeout: 5000 }, async () => {
+      let sawHead = () => {};
+      let closedOrigin = () => {};
+      const headSeen = new Promise<void>(resolve => { sawHead = resolve; });
+      const originClosed = new Promise<void>(resolve => { closedOrigin = resolve; });
+      let originSocket: net.Socket | undefined;
+      let takeovers = 0;
+      const { url, request } = await setupLimitForwarder((req, res) => {
+        originSocket = req.socket;
+        req.socket.once("close", closedOrigin);
+        res.writeHead(429, { [rejectedHeader]: "rejected" });
+        res.write("partial body");
+      }, () => () => {
+        sawHead();
+        return () => { takeovers++; };
+      });
+
+      if (peer === "origin") {
+        const ended = assert.rejects(request(), { code: "ECONNRESET" });
+        await headSeen;
+        assert.ok(originSocket);
+        originSocket.destroy();
+        await ended;
+      } else {
+        const controller = new AbortController();
+        const ended = assert.rejects(fetch(`${url}/v1/messages`, { method: "POST", signal: controller.signal }), { name: "AbortError" });
+        await headSeen;
+        controller.abort();
+        await ended;
+        await originClosed;
+      }
+      assert.equal(takeovers, 0);
+    });
+  }
+
+  it("closes the client when a takeover rejects after it writes a head", async () => {
+    const { request } = await setupLimitForwarder((_req, res) => {
+      res.writeHead(429, { [rejectedHeader]: "rejected" });
+      res.end("origin body");
+    }, res => () => async () => {
+      res.writeHead(200);
+      throw new Error("fixture takeover fault after head");
+    });
+
+    await assert.rejects(request(), { code: "ECONNRESET" });
+  });
+});
 
 describe("anthropic passthrough", () => {
   it("forwards method, path+query, auth headers, and body verbatim", async () => {
