@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import http from "node:http";
+import { Socket, type AddressInfo } from "node:net";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
+import { loadConfig } from "../../src/config.js";
 import { createConsoleLogger } from "../../src/logger.js";
+import { createProxyServer, listenServer } from "../../src/server.js";
+import { buildTestDeps } from "../helpers/server-deps.js";
 import type { LimitObservation } from "../../src/limit-observation.js";
 import { systemClock } from "../../src/routing/clock.js";
 import { QuotaStore } from "../../src/routing/quota-store.js";
@@ -33,7 +37,7 @@ const limitHeaders = {
 const limited: UpstreamHandler = (_req, res) => res.writeHead(429, limitHeaders).end(originBody);
 
 const fixture = async (t: TestContext, options: {
-  origin?: UpstreamHandler; codexReply?: UpstreamHandler;
+  origin?: UpstreamHandler; codexReply?: UpstreamHandler; connectTimeoutMs?: number;
   codexFile?: boolean; redirects?: unknown; window?: number; codexOnly?: boolean; onLog?: (line: string) => void;
 } = {}) => {
   const anthropic = await startFakeUpstream(options.origin ?? limited);
@@ -52,7 +56,7 @@ const fixture = async (t: TestContext, options: {
   const limits: LimitObservation[] = [];
   const proxy = await startSubswitch({
     modelRedirects: options.redirects ?? (options.codexOnly ? { [source]: { primary: "anthropic", fallbacks: [{ target: codex }] } } : modelRedirects),
-    anthropic: { baseUrl: anthropic.url },
+    anthropic: { baseUrl: anthropic.url, connectTimeoutMs: options.connectTimeoutMs },
     providers: {
       codex: { baseUrl: codexUpstream.url, oauthTokenUrl: `${codexUpstream.url}/token`, authFile },
       together: { baseUrl: `${togetherUpstream.url}/v1` },
@@ -226,6 +230,26 @@ it("keeps the pin on a tool turn, then probes and returns at a text boundary", a
   ]);
 });
 
+it("serves a fallback after a second primary limit and waits for the longer backoff", async (t) => {
+  let now = Date.now();
+  t.mock.method(systemClock, "now", () => now);
+  t.mock.method(systemClock, "random", () => 0.5);
+  const rig = await fixture(t, { origin: (req, res, body, index) => {
+    if (index < 2) limited(req, res, body, index);
+    else res.end("origin recovered");
+  } });
+  assert.equal((await rig.post()).status, 200);
+  now += 60_000;
+  assert.equal((await rig.post()).status, 200);
+  assert.deepEqual([rig.anthropic.requests.length, rig.codexUpstream.requests.length], [2, 2]);
+  now += 119_999;
+  assert.equal((await rig.post()).status, 200);
+  assert.deepEqual([rig.anthropic.requests.length, rig.codexUpstream.requests.length], [2, 3]);
+  now += 1;
+  assert.equal((await rig.post()).body.toString(), "origin recovered");
+  assert.deepEqual([rig.anthropic.requests.length, rig.codexUpstream.requests.length], [3, 3]);
+});
+
 it("releases the fallback path when the client closes during the origin limit body", async (t) => {
   let seeLimit = (): void => {};
   let closeOrigin = (): void => {};
@@ -238,16 +262,17 @@ it("releases the fallback path when the client closes during the origin limit bo
       res.writeHead(429, limitHeaders).flushHeaders();
     },
   });
-  const client = http.request(`${rig.proxy.url}/v1/messages`, { method: "POST" });
-  client.on("error", () => {});
-  const clientClosed = new Promise<void>(resolve => client.once("close", resolve));
-  client.end(requestBody());
+  const controller = new AbortController();
+  const client = fetch(`${rig.proxy.url}/v1/messages`, {
+    method: "POST", body: requestBody(), signal: controller.signal,
+  }).catch((cause: unknown) => cause);
   try {
     await limitSeen;
   } finally {
-    client.destroy();
+    controller.abort();
   }
-  await Promise.all([clientClosed, originClosed]);
+  const [outcome] = await Promise.all([client, originClosed]);
+  assert.ok(outcome instanceof DOMException && outcome.name === "AbortError");
   assert.equal(rig.codexUpstream.requests.length, 0);
   assert.equal((await rig.post()).status, 200);
   assert.deepEqual([rig.anthropic.requests.length, rig.codexUpstream.requests.length], [1, 1]);
@@ -273,6 +298,65 @@ it("relays a synthesized 502 without dispatch to a fallback", async (t) => {
   const reply = await rig.post();
   assert.equal(reply.status, 502);
   assert.deepEqual([rig.anthropic.requests.length, rig.codexUpstream.requests.length, rig.togetherUpstream.requests.length], [1, 0, 0]);
+});
+
+it("returns the local 504 without fallback when the origin connect times out", { timeout: 2_000 }, async (t) => {
+  const rig = await fixture(t, { connectTimeoutMs: 20 });
+  const originPort = Number(new URL(rig.anthropic.url).port);
+  const connect = http.Agent.prototype.createConnection;
+  let pendingConnections = 0;
+  t.mock.method(http.Agent.prototype, "createConnection", function (this: http.Agent, ...args: Parameters<typeof connect>) {
+    if (Number(args[0].port) !== originPort) return connect.apply(this, args);
+    pendingConnections++;
+    // Hold the lookup without DNS or a dial. The relay owns the connect timer.
+    const socket = new Socket().connect({ host: "localhost", port: originPort, lookup: () => {} });
+    t.after(() => { socket.destroy(); });
+    return socket;
+  });
+
+  const reply = await rig.post();
+  assert.equal(pendingConnections, 1);
+  assert.deepEqual([rig.anthropic.requests.length, rig.codexUpstream.requests.length, rig.togetherUpstream.requests.length], [0, 0, 0]);
+  assert.equal(reply.status, 504);
+  assert.match(reply.body.toString(), /upstream timed out/);
+  assert.equal(rig.logs.filter(line => line.includes("event=anthropic_upstream_timeout")).length, 1);
+});
+
+it("never calls the Anthropic forwarder for a target-kind rule", async (t) => {
+  const authDir = await mkdtemp(join(tmpdir(), "subswitch-target-verdict-"));
+  t.after(() => rm(authDir, { recursive: true, force: true }));
+  const loaded = loadConfig({ configPath: "fixture.json", env: {}, globalConfigPath: false, readFile: () => JSON.stringify({
+    modelRedirects: { [source]: { target: codex } },
+    providers: { codex: { authFile: join(authDir, "missing-codex.json") } },
+    codexIngress: { claude: { authFile: join(authDir, "missing-claude.json") } },
+    limits: { maxBufferedBodyBytes: 512 },
+  }) });
+  assert.ok(loaded.ok);
+  const built = buildTestDeps(loaded.value.config, { log: () => {} });
+  assert.ok(built.ok);
+  const origin = t.mock.fn<typeof built.value.forwardAnthropic>((_req, res) => { res.writeHead(500).end(); });
+  let targetStatus = 200;
+  const relay = createProxyServer({
+    ...built.value,
+    forwardAnthropic: origin,
+    providers: { ...built.value.providers, codex: { ...built.value.providers.codex,
+      handleMessages: async (_req, res) => { res.writeHead(targetStatus).end("target reply"); },
+    } },
+  });
+  t.after(() => new Promise<void>(resolve => { relay.close(() => resolve()); relay.closeAllConnections(); }));
+  assert.ok((await listenServer(relay, 0, "127.0.0.1")).ok);
+  const post = (path: string, body = requestBody()) => rawHttpRequest(`http://127.0.0.1:${(relay.address() as AddressInfo).port}${path}`, {
+    method: "POST", rawHeaders: ["Content-Type", "application/json"], body: Buffer.from(body),
+  });
+
+  const success = await post("/v1/messages");
+  targetStatus = 429;
+  const targetError = await post("/v1/messages");
+  const refused = await post("/v1/messages/other");
+  const overWindow = await post("/v1/messages", requestBody([{ role: "user", content: "x".repeat(1024) }]));
+  assert.equal(origin.mock.callCount(), 0);
+  assert.deepEqual([success.status, targetError.status, refused.status, overWindow.status], [200, 429, 400, 413]);
+  assert.equal(targetError.body.toString(), "target reply");
 });
 
 it("preserves a primary 200 error stream and all its origin headers", async (t) => {
