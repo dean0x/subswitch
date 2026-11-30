@@ -2,7 +2,7 @@ import {
   closeSync, constants, fstatSync, lstatSync, openSync, writeSync, type Stats,
 } from "node:fs";
 import { lstat, mkdir, open, rename, unlink } from "node:fs/promises";
-import { join } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 import { err, ok, type Result } from "./result.js";
 import { isPrivateFolder } from "./routing/state-dir.js";
 
@@ -15,6 +15,8 @@ export interface PrivateFilePath {
 export interface PrivateFileRotation extends PrivateFilePath {
   readonly maxBytes: number;
   readonly fileCount: number;
+  /** Require a private directory chain from this root and exact private file modes. */
+  readonly privateRoot?: string | undefined;
 }
 
 // NONBLOCK prevents an open on a FIFO from waiting before fstat can refuse it.
@@ -23,6 +25,7 @@ const APPEND = constants.O_APPEND | constants.O_CREAT | constants.O_WRONLY |
 const FILE_MODE = 0o600;
 const DIRECTORY_MODE = 0o700;
 const MAX_FILES = 32;
+const MAX_PRIVATE_PATH_DEPTH = 8;
 const NAME_PART = /^[a-zA-Z0-9_-]+$/;
 
 function pathAt(target: PrivateFilePath, index: number): string {
@@ -45,8 +48,35 @@ export function isPrivateFile(stat: Stats): boolean {
     (uid === undefined || uid === stat.uid);
 }
 
-function assertPrivateFile(stat: Stats): void {
-  if (!isPrivateFile(stat)) throw new Error("unsafe_private_file");
+function assertPrivateFile(stat: Stats, exactMode = false): void {
+  if (!isPrivateFile(stat) || (exactMode && (stat.mode & 0o7777) !== FILE_MODE)) {
+    throw new Error("unsafe_private_file");
+  }
+}
+
+async function prepareDirectory({ directory, privateRoot }: PrivateFileRotation): Promise<void> {
+  if (privateRoot === undefined) {
+    await mkdir(directory, { recursive: true, mode: DIRECTORY_MODE });
+    assertPrivateFolder(await lstat(directory));
+    return;
+  }
+
+  const childPath = relative(privateRoot, directory);
+  const parts = childPath.split(sep);
+  if (!isAbsolute(privateRoot) || !childPath || isAbsolute(childPath) || parts[0] === ".." ||
+      parts.length > MAX_PRIVATE_PATH_DEPTH || join(privateRoot, childPath) !== directory) {
+    throw new Error("invalid_private_directory");
+  }
+  assertPrivateFolder(await lstat(privateRoot));
+  let path = privateRoot;
+  for (const part of parts) {
+    path = join(path, part);
+    try { await mkdir(path, { mode: DIRECTORY_MODE }); }
+    catch (error) {
+      if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
+    }
+    assertPrivateFolder(await lstat(path));
+  }
 }
 
 async function rotate(target: PrivateFileRotation, active: string): Promise<void> {
@@ -55,7 +85,7 @@ async function rotate(target: PrivateFileRotation, active: string): Promise<void
   for (let index = 1; index < target.fileCount; index++) {
     const path = pathAt(target, index);
     try {
-      assertPrivateFile(await lstat(path));
+      assertPrivateFile(await lstat(path), target.privateRoot !== undefined);
       slots.push(path);
     } catch (error) {
       if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
@@ -78,13 +108,13 @@ export async function appendRotatingPrivateFile(target: PrivateFileRotation, dat
     throw new Error("invalid_private_file_rotation");
   }
   const path = pathAt(target, 0);
-  await mkdir(target.directory, { recursive: true, mode: DIRECTORY_MODE });
-  assertPrivateFolder(await lstat(target.directory));
+  await prepareDirectory(target);
+  const exactMode = target.privateRoot !== undefined;
 
   const file = await open(path, APPEND, FILE_MODE);
   try {
     const stat = await file.stat();
-    assertPrivateFile(stat);
+    assertPrivateFile(stat, exactMode);
     if (stat.size + bytes <= target.maxBytes) {
       await file.writeFile(data);
       return;
@@ -97,7 +127,7 @@ export async function appendRotatingPrivateFile(target: PrivateFileRotation, dat
   const fresh = await open(path, APPEND, FILE_MODE);
   try {
     const stat = await fresh.stat();
-    assertPrivateFile(stat);
+    assertPrivateFile(stat, exactMode);
     if (stat.size + bytes > target.maxBytes) throw new Error("private_file_full");
     await fresh.writeFile(data);
   } finally {

@@ -128,8 +128,8 @@ describe("Kimi registry entries", () => {
 });
 
 describe("Gemini registry", () => {
-  it("adds gemini after every existing provider", () => {
-    assert.equal(PROVIDER_IDS.at(-1), "gemini");
+  it("adds gemini after codex, together and kimi", () => {
+    assert.deepEqual(PROVIDER_IDS.slice(0, 4), ["codex", "together", "kimi", "gemini"]);
   });
 
   it("does not let another provider claim a Gemini-qualified alias", () => {

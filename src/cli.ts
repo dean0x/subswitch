@@ -8,7 +8,10 @@ import { parseArgs } from "node:util";
 import { createColors } from "picocolors";
 import { type Config, type LoadConfigResult, aliasesByProvider, enumerateDestinations, loadConfig, providerConfigFor, DEFAULT_PORT } from "./config.js";
 import { formatProviderBanner, formatRedirectBanner, modelProviderRows } from "./cli-report.js";
-import { liveGeminiDeps, liveKimiStoreDeps, liveTogetherKeyReaderDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
+import { liveCursorCommandDeps, liveGeminiDeps, liveKimiStoreDeps, liveTogetherKeyReaderDeps, buildDeps, closeProviders, createProxyServer, listenServer, vetConfig } from "./server.js";
+import { CURSOR_ERRORS } from "./cursor-errors.js";
+import { CURSOR_MODEL_QUALIFIER, CURSOR_POOL_MODEL_IDS } from "./cursor-models.js";
+import { readCursorModels } from "./cursor-runner.js";
 import { noopLogger } from "./logger.js";
 import { runDoctor, makeLiveHttpGet, makeLiveTlsConnect, makeLiveListAgentFiles, makeLiveReadTextFile } from "./doctor.js";
 import {
@@ -438,6 +441,7 @@ const serve = async (
     const request = readStopRequest(effectivePort, home, pid, nonce);
     if (stop !== undefined) return;
     stop = { signal };
+    const providersClosed = closeProviders(deps.providers);
     if (signal === "SIGTERM" && request.ok && request.value !== undefined) {
       const { requestedAt, requesterPid, requesterPpid } = request.value;
       const age = signalAt - Date.parse(requestedAt);
@@ -447,8 +451,13 @@ const serve = async (
       settleNativeRefreshes(NATIVE_REFRESH_SHUTDOWN_MS).then(() => process.exit(code));
     deps.logger.log("info", "shutting_down");
     removeRelayRecordOnce();
-    server.close(() => { void Promise.all([removeActionControl?.(), recorder?.flush(), relayLog.flush()]).finally(() => exitAfterRenewals(0)); });
-    server.closeIdleConnections();
+    void providersClosed.then(() => {
+      server.close(() => {
+        void Promise.all([providersClosed, removeActionControl?.(), recorder?.flush(), relayLog.flush()])
+          .finally(() => exitAfterRenewals(0));
+      });
+      server.closeIdleConnections();
+    });
     setTimeout(() => { void exitAfterRenewals(1); }, SHUTDOWN_GRACE_MS).unref();
   };
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
@@ -483,6 +492,9 @@ const serve = async (
 // doctor
 // ---------------------------------------------------------------------------
 
+const prepareCursorCommand = ({ providers: { cursor }, port }: Config) =>
+  cursor.optedIn ? liveCursorCommandDeps({ binaryPath: cursor.binaryPath, port }) : undefined;
+
 const doctor = async (result: LoadConfigResult, client: Client): Promise<void> => {
   const color = resolveColorEnabled(
     process.env as Record<string, string | undefined>,
@@ -500,6 +512,7 @@ const doctor = async (result: LoadConfigResult, client: Client): Promise<void> =
       readAuthFile: (path) => readFile(path, "utf8"),
       togetherKeyReader: liveTogetherKeyReaderDeps(),
       kimiStore: { openStore, now },
+      cursorRunner: await prepareCursorCommand(result.config),
       ...(result.config.providers.gemini.optedIn ? { keychainReader: liveGeminiDeps().reader } : {}),
       httpGet: makeLiveHttpGet(),
       tlsConnect: makeLiveTlsConnect(),
@@ -559,8 +572,24 @@ const modelsJson = (result: LoadConfigResult, client: Client): void => {
   out(JSON.stringify(catalogs[client]));
 };
 
-const models = (config: Config, client: Client): void => {
-  if (client === "all") { for (const id of selectedClients(client)) models(config, id); return; }
+const cursorModelsLine = async (config: Config): Promise<string> => {
+  const prefix = `  ${CURSOR_MODEL_QUALIFIER}<model-id>`;
+  const key = "providers.cursor.allowPaidModels";
+  const ready = await prepareCursorCommand(config);
+  if (ready === undefined) return `${prefix}  →  not turned on (add providers.cursor; paid models: ${key})`;
+  const paid = config.providers.cursor.allowPaidModels;
+  const mode = paid ? "paid models allowed" : "base pool only";
+  const summary = `${prefix}  →  ${mode} (${key})`;
+  if (!ready.ok) return `${summary}; ${CURSOR_ERRORS[ready.error].text}`;
+  const catalog = await readCursorModels(ready.value.runner);
+  if (!catalog.ok) return `${summary}; model list unknown`;
+  const ids = catalog.value.filter((id) => paid || CURSOR_POOL_MODEL_IDS.has(id));
+  if (ids.length === 0) return `${summary}; no eligible models listed`;
+  return `${summary}; ${ids.map((id) => `${CURSOR_MODEL_QUALIFIER}${id}`).join(", ")}`;
+};
+
+const models = async (config: Config, client: Client): Promise<void> => {
+  if (client === "all") { for (const id of selectedClients(client)) await models(config, id); return; }
   if (client === "codex") {
     out(`subswitch models — Codex → Claude (${config.codexIngress.enabled && config.codexIngress.claude.enabled ? "enabled" : "disabled"})`);
     for (const row of claudeModelRows(config.codexIngress.claude.aliases)) out(`  ${row.id}${row.aliases.length ? `  ${row.aliases.join(", ")}` : ""}`);
@@ -589,6 +618,7 @@ const models = (config: Config, client: Client): void => {
       .replace("(direct)", pc.dim("(direct)"));
     out(`  ${colorized}`);
   }
+  out(await cursorModelsLine(config));
   // Any id with the together: prefix routes, so the vetted rows above are not the whole set.
   out(`  together:<model-id>  →  any Together AI model (pass-through; output cap ${config.providers.together.outputCap} tokens)`);
 };
@@ -764,7 +794,7 @@ const main = async (): Promise<void> => {
         modelsJson(configResult.value, command.client);
         return;
       }
-      models(configResult.value.config, command.client);
+      await models(configResult.value.config, command.client);
       return;
     }
     case "limits": {

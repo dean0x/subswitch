@@ -16,10 +16,13 @@ export const notOptedInBody = (displayName: string, key: string): string => toAn
   `${displayName} is not turned on. Add a "providers.${key}" block to the user configuration, ` +
   "or to a file selected with SUBSWITCH_CONFIG, then restart subswitch.");
 
-export const notOptedInHandler = (displayName: string, key: string): ProviderHandler => {
+export const notOptedInHandler = (
+  displayName: string, key: string,
+): ProviderHandler & { readonly reply: (res: ServerResponse) => void } => {
   const body = notOptedInBody(displayName, key);
   const reply = (res: ServerResponse): void => respondJson(res, 400, body);
   return {
+    reply,
     handleMessages: async (_req, res) => { reply(res); },
     handleCountTokens: (_req, res) => { reply(res); },
   };

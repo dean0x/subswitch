@@ -15,7 +15,7 @@ import { err, ok, type Result } from "../../src/result.js";
 export type Mode = "dry-run" | "live";
 export interface LiveArguments { readonly mode: Mode; readonly evidenceRoot: string }
 
-const PRIVATE_SEGMENTS: ReadonlySet<string> = new Set([".claude", ".codex", ".kimi-code", ".kimi", ".ssh", ".gnupg"]);
+const PRIVATE_SEGMENTS: ReadonlySet<string> = new Set([".claude", ".codex", ".cursor", ".kimi-code", ".kimi", ".ssh", ".gnupg"]);
 const plainAbsolute = (path: string): boolean => isAbsolute(path) && normalize(path) === path &&
   !/[\x00-\x1f\x7f]/.test(path) && !path.split("/").some((part) => PRIVATE_SEGMENTS.has(part));
 const MODE_FLAGS: ReadonlyMap<string, Mode> = new Map([["--dry-run", "dry-run"], ["--live", "live"]]);
@@ -44,6 +44,25 @@ export async function confirmLive(io: GateIO, phrase: string): Promise<Result<vo
   if (!io.stdinIsTTY || !io.stdoutIsTTY) return err("no_tty");
   const answer = await io.ask(`Type this line to start the live check with its caps:\n  ${phrase}\n> `);
   return answer?.trim() === phrase ? ok(undefined) : err("phrase_mismatch");
+}
+
+export interface MainIO extends GateIO {
+  out(line: string): void;
+  run(args: LiveArguments): Promise<boolean>;
+}
+
+export async function gatedMain(args: readonly string[], io: MainIO, phrase: string,
+  beforeLive?: () => Promise<Result<void, string>>): Promise<number> {
+  const refuse = (code: string): number => { io.out(JSON.stringify({ success: false, code })); return 2; };
+  const parsed = parseArguments(args);
+  if (parsed === undefined) return refuse("invalid_input");
+  if (parsed.mode === "live") {
+    const gate = await confirmLive(io, phrase);
+    if (!gate.ok) return refuse(gate.error);
+    const ready = await beforeLive?.();
+    if (ready?.ok === false) return refuse(ready.error);
+  }
+  return (await io.run(parsed)) ? 0 : 1;
 }
 
 export const askLine = (prompt: string): Promise<string | undefined> => new Promise((resolve) => {
@@ -122,6 +141,18 @@ export const freePort = (): Promise<number> => new Promise((resolve, reject) => 
   });
 });
 
+/** Native Claude Code controls shared by the live checks. */
+export const claudeClientEnv = (maxOutputTokens: number): Readonly<Record<string, string>> => ({
+  CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(maxOutputTokens), CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+});
+
+export const claudePrintArgs = (options: { readonly tools: string; readonly allowedTools: string;
+  readonly model: string }): string[] => [
+  "--print", "--setting-sources", "", "--settings", '{"disableAllHooks":true}', "--disable-slash-commands",
+  "--strict-mcp-config", "--no-session-persistence", "--tools", options.tools, "--allowedTools", options.allowedTools,
+  "--permission-mode", "dontAsk", "--model", options.model, "--effort", "low", "--output-format", "json",
+];
+
 /** Require a real folder that only its owner can write. */
 export const privateFolder = async (path: string): Promise<boolean> => {
   try {
@@ -131,6 +162,21 @@ export const privateFolder = async (path: string): Promise<boolean> => {
   } catch {
     return false;
   }
+};
+
+export const readCapped = async (response: Response, limit: number): Promise<string> => {
+  const reader = response.body?.getReader();
+  if (reader === undefined) return "";
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (let step = 0; step < 65_536 && size <= limit; step++) {
+    const { done, value } = await reader.read();
+    if (done) return Buffer.concat(chunks).toString("utf8");
+    size += value.byteLength;
+    chunks.push(value);
+  }
+  await reader.cancel();
+  return "";
 };
 
 /** A fixed class of child output. The report never holds the raw text. */

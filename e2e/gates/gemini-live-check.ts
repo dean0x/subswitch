@@ -23,8 +23,8 @@ import { buildDeps, createProxyServer, listenServer, liveGeminiDeps, type Provid
 import { BOOTSTRAP_URL, CAPS, CountsSchema, GENERATE_URL, MAX_MODELS, ModelSchema, PROBE_BYTES, PROBE_MS, REQUEST_MS, SESSION_MS,
   OUTPUT_CODES, OutputCount, STOP_CODES, cappedFetch, createLedger, emptyCounts, sessionOnlyTotal, type Ledger,
   type RequestBudget } from "./gemini-live-caps.js";
-import { actionsDirectory, askLine, checkToolResults, confirmLive, createReadFixture, dryConfigEnv, freePort, parseArguments,
-  prepareClientFolder, privateFolder, type GateIO, type LiveArguments } from "./live-check-shared.js";
+import { actionsDirectory, askLine, checkToolResults, claudeClientEnv, claudePrintArgs, confirmLive, createReadFixture, dryConfigEnv,
+  freePort, parseArguments, prepareClientFolder, privateFolder, type GateIO, type LiveArguments } from "./live-check-shared.js";
 import { closeWithCompletion, nativeProcess } from "./native-process.js";
 
 const REPO_ROOT = fileURLToPath(new URL("../../", import.meta.url));
@@ -306,7 +306,7 @@ function openProxy(site: Site, ledger: Ledger, rows: ModelRow[], readOutput: str
     },
   };
   const proxy = createProxyServer({ ...deps.value, providers: {
-    codex: refusalHandler, together: refusalHandler, kimi: refusalHandler, gemini,
+    codex: refusalHandler, together: refusalHandler, kimi: refusalHandler, gemini, cursor: refusalHandler,
   }, forwardAnthropic: cappedClaude(deps.value.forwardAnthropic, site.mode, ledger, () => phase === "session") });
   return { proxy, capability: routing.actions.capability,
     startSession() { phase = "session"; end = performance.now() + SESSION_MS; } };
@@ -381,17 +381,15 @@ async function runProbe(port: number, model: string, signal: AbortSignal): Promi
 
 const RUN_ACTION = [process.execPath, "--import", import.meta.resolve("tsx"), join(REPO_ROOT, "src/cli.ts"),
   "run-action", "--client", "claude-code", "--"] as const;
-const CLIENT_ENV = { CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(CAPS.session.output), CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" };
+const CLIENT_ENV = claudeClientEnv(CAPS.session.output);
 const shellWord = (word: string): string => /^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`;
 const liveCommand = (folder: string, configPath: string, models: readonly string[]): string => {
   const agents = Object.fromEntries(models.map((model, index) => [`gemini_${index + 1}`, {
     description: "Read one file and report one value.", model, tools: ["Read"],
     prompt: "Use Read once on package.json. Reply with the value of its name field only. Use no other tool.",
   }]));
-  const command = [...RUN_ACTION, "claude", "--print", "--setting-sources", "", "--settings", '{"disableAllHooks":true}',
-    "--disable-slash-commands", "--strict-mcp-config", "--no-session-persistence", "--tools", "Agent,Read",
-    "--allowedTools", "Agent,Read(./package.json)", "--permission-mode", "dontAsk", "--model", "sonnet", "--effort", "low",
-    "--output-format", "json", "--agents", JSON.stringify(agents),
+  const command = [...RUN_ACTION, "claude",
+    ...claudePrintArgs({ tools: "Agent,Read", allowedTools: "Agent,Read(./package.json)", model: "sonnet" }), "--agents", JSON.stringify(agents),
     `Delegate once to each of these agents in order: ${Object.keys(agents).join(", ")}. List their answers. Do not read the file yourself.`];
   const env = { ...CLIENT_ENV, SUBSWITCH_CONFIG: configPath };
   return `(cd ${shellWord(folder)} && ${[...Object.entries(env).map(([name, value]) => `${name}=${shellWord(value)}`),

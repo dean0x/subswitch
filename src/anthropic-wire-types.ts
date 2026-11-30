@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { CURSOR_MODEL_QUALIFIER } from "./cursor-models.js";
 
 // ---------------------------------------------------------------------------
 // Anthropic Messages API (inbound). Tolerant: passthrough everywhere so fields
@@ -40,6 +41,8 @@ export type AnthropicMessage = z.infer<typeof AnthropicMessageSchema>;
 export type AnthropicTool = z.infer<typeof AnthropicToolSchema>;
 
 // A qualified name with a local refusal must reach the resolver even when it exceeds the plain-name limit.
+// The resolver must distinguish a malformed qualified name from a missing model.
 export const ModelPeekSchema = z.object({
-  model: z.string().max(200).or(z.string().startsWith("together:")).or(z.string().startsWith("gemini:")),
+  model: z.string().max(200).or(z.string().startsWith("together:")).or(z.string().startsWith("gemini:"))
+    .or(z.string().startsWith(CURSOR_MODEL_QUALIFIER)),
 });

@@ -1,3 +1,4 @@
+import { err } from "../../src/result.js";
 import { buildDeps, type ProviderDepsById } from "../../src/server.js";
 import type { KimiStoreDeps } from "../../src/kimi-native-auth.js";
 import type { KimiNativeStore } from "../../src/kimi-native-store.js";
@@ -33,8 +34,8 @@ const refusingGeminiDeps = (refused: string[]): ProviderDepsById["gemini"] => {
   };
 };
 
-/** The default test deps: each one records an unexpected call in `refused` and throws. */
-export const refusingProviderDeps = (refused: string[]): ProviderDepsById => ({
+/** The default test deps record each store call, Gemini call or Cursor start in `refused` and throw. */
+export const refusingProviderDeps = (refused: string[]) => ({
   codex: undefined,
   together: {
     // Select the store call on every test platform.
@@ -46,7 +47,17 @@ export const refusingProviderDeps = (refused: string[]): ProviderDepsById => ({
   },
   kimi: refusingKimiDeps(refused),
   gemini: refusingGeminiDeps(refused),
-});
+  cursor: {
+    prepare: async (_port: number) => {
+      refused.push("cursor.prepare");
+      throw new Error("Unexpected Cursor start: inject the Cursor deps");
+    },
+  },
+} satisfies ProviderDepsById);
+
+export const missingCursorBinaryDeps = {
+  prepare: async () => err("binary_missing"),
+} satisfies ProviderDepsById["cursor"];
 
 type TestOptions = NonNullable<Parameters<typeof buildDeps>[2]> & { readonly refusedStoreCalls?: string[] };
 

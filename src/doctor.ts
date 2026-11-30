@@ -7,7 +7,7 @@ import { createColors } from "picocolors";
 import { formatRedirectRule } from "./cli-report.js";
 import {
   aliasesByProvider, codexCredentialFor, geminiRuntimeConfigFor, kimiCredentialFor, providerConfigFor, withCredential,
-  type CodexProviderConfig, type Config, type CredentialKindTable, type KimiProviderConfig, type ProviderConfigs,
+  type CodexProviderConfig, type Config, type CredentialKindTable, type CursorProviderConfig, type KimiProviderConfig, type ProviderConfigs,
   type ProviderRuntimeConfig, type TogetherProviderConfig,
 } from "./config.js";
 import { createKeychainReader, type KeychainReaderDeps, type KeychainReadError } from "./keychain-read.js";
@@ -25,6 +25,9 @@ import { redactCredentials } from "./errors.js";
 import { KIMI_ERRORS, kimiErrorCodeOf, type KimiErrorCode } from "./kimi-errors.js";
 import { kimiRenewalDue, type KimiStoreDeps } from "./kimi-native-auth.js";
 import type { KimiTokenRecord } from "./kimi-native-store.js";
+import { CURSOR_ERRORS, type CursorErrorCode } from "./cursor-errors.js";
+import { CURSOR_POOL_MODEL_IDS } from "./cursor-models.js";
+import { readCursorCommandOutput, readCursorModels, type CursorRunner } from "./cursor-runner.js";
 
 type KeychainProbe = Pick<ReturnType<typeof createKeychainReader>, "probe">;
 
@@ -78,7 +81,17 @@ export type DoctorAuthInspection =
       readonly kind: "native-keychain";
       readonly loginCommand: string;
       readonly result: Result<{ readonly modifiedAtMs: number }, KeychainReadError | "probe_unavailable">;
-    };
+    }
+  | { readonly kind: "cli-signin"; readonly check: Result<CursorInspection, CursorStartupFault> };
+
+type CursorStartupFault = Extract<CursorErrorCode, "binary_missing" | "state_folder">;
+type CursorSignIn = "signed in" | "signed out" | "unknown";
+interface CursorInspection {
+  readonly binaryPath: string;
+  readonly version: string;
+  readonly signIn: CursorSignIn;
+  readonly catalog: Result<readonly string[], CursorErrorCode>;
+}
 
 /** The Codex summary as a neutral row. inspectAuthFile and AuthInspection stay Codex's own. */
 const codexAuthRow = (info: AuthInspection): DoctorAuthRow => ({
@@ -149,6 +162,25 @@ const inspectKimiAuth = async (slice: KimiProviderConfig, io: DoctorIO): Promise
   }
 };
 
+const CURSOR_DOCTOR_LIMIT = { timeoutMs: 5_000, maxBytes: 4 * 1024 } as const;
+
+const inspectCursor = async (slice: CursorProviderConfig, io: DoctorIO): Promise<DoctorAuthInspection> => {
+  if (!slice.optedIn) return { kind: "not-opted-in" };
+  const ready = io.cursorRunner ?? err("binary_missing" as const);
+  if (!ready.ok) return { kind: "cli-signin", check: ready };
+  const { binaryPath, runner } = ready.value;
+  const version = await readCursorCommandOutput(runner, { kind: "version" }, CURSOR_DOCTOR_LIMIT);
+  const status = await readCursorCommandOutput(runner, { kind: "status" }, CURSOR_DOCTOR_LIMIT);
+  const catalog = await readCursorModels(runner);
+  const versionText = version.ok ? version.value.toString("utf8") : "";
+  const statusText = status.ok ? status.value.toString("utf8").replace(/\r?\n$/, "") : "";
+  let signIn: CursorSignIn = "unknown";
+  if (statusText === "Logged in") signIn = "signed in";
+  if (statusText === "Not logged in") signIn = "signed out";
+  return { kind: "cli-signin", check: ok({ binaryPath, version: /^\d{4}\.\d{1,2}\.\d{1,2}/.exec(versionText)?.[0] ?? "unknown",
+    signIn, catalog }) };
+};
+
 const inspectNativeKeychain = async (
   credential: Extract<ProviderRuntimeConfig, { kind: "native-keychain" }>, reader: KeychainProbe | KeychainReaderDeps | undefined,
 ): Promise<DoctorAuthInspection> => {
@@ -175,6 +207,7 @@ export const PROVIDER_AUTH_INSPECTORS: {
   together: inspectTogetherKey,
   kimi: inspectKimiAuth,
   gemini: (slice, io) => inspectNativeKeychain(geminiRuntimeConfigFor(slice), io.keychainReader),
+  cursor: inspectCursor,
 };
 
 // ---------------------------------------------------------------------------
@@ -327,6 +360,8 @@ export interface DoctorIO {
   readonly togetherKeyReader?: TogetherKeyReaderDeps;
   /** The Kimi store maker and the clock. Doctor gets no fetch, so it can not renew a sign-in. */
   readonly kimiStore?: Pick<KimiStoreDeps, "openStore" | "now">;
+  /** One registered runner for the three neutral-folder commands. */
+  readonly cursorRunner?: Result<{ readonly binaryPath: string; readonly runner: CursorRunner }, CursorStartupFault> | undefined;
   readonly keychainReader?: KeychainProbe | KeychainReaderDeps;
   readonly providerConfigFor?: typeof providerConfigFor;
   readonly httpGet: (url: string) => Promise<HttpGetResult>;
@@ -393,7 +428,8 @@ export const runDoctor = async (
   io.write(row("logLevel:", config.logLevel));
   io.write(row("anthropic.baseUrl:", config.anthropic.baseUrl));
   for (const id of PROVIDER_IDS) {
-    io.write(row(`${id}.baseUrl:`, providerConfigFor(config, id).baseUrl));
+    const credential = providerConfigFor(config, id);
+    if (credential.kind !== "cli-signin") io.write(row(`${id}.baseUrl:`, credential.baseUrl));
   }
 
   const resolveProvider = io.providerConfigFor ?? providerConfigFor;
@@ -520,6 +556,31 @@ export const runDoctor = async (
         if (id !== "gemini" || !credential.active) return check;
         return { ...check, lines: [...check.lines, row("Gemini user agent:", GEMINI_USER_AGENT), `  ${GEMINI_TERMS}`] };
       }
+      case "cli-signin": {
+        const { check: result } = inspection;
+        if (!result.ok) return {
+          lines: [row("cursor.binary:", failStr(`FAIL (${CURSOR_ERRORS[result.error].text})`))],
+          failed: true, credentialUsable: false,
+        };
+        const { binaryPath, version, signIn, catalog } = result.value;
+        const paid = config.providers.cursor.allowPaidModels;
+        const count = catalog.ok
+          ? catalog.value.filter((model) => CURSOR_POOL_MODEL_IDS.has(model) !== paid).length
+          : undefined;
+        const modes = paid ? "enabled" : "disabled";
+        const availability = count === undefined ? "model list unknown" : `${count}${paid ? " paid" : " base pool"} available`;
+        const statusText = {
+          "signed in": passStr("signed in"),
+          "signed out": failStr("FAIL (signed out)"),
+          unknown: pc.yellow("WARN (unknown)"),
+        }[signIn];
+        return {
+          lines: [row("cursor.binary:", JSON.stringify(binaryPath)), row("cursor version:", version),
+            row("cursor sign-in:", statusText),
+            row("cursor paid models:", `${modes} (${availability}) — providers.cursor.allowPaidModels`)],
+          failed: signIn === "signed out", credentialUsable: signIn === "signed in",
+        };
+      }
     }
   };
 
@@ -530,11 +591,11 @@ export const runDoctor = async (
 
   // Resolve provider hosts up front so the probes can all be issued in parallel.
   // Only URL parsing is guarded here; a probe rejection must never be swallowed.
-  const providerHosts = runtimeProviders.map(({ id, credential: { baseUrl, active } }) => {
-    // A provider without its block gets no probe.
-    if (!active) return { id, host: "" };
+  const providerHosts = runtimeProviders.map(({ id, credential }) => {
+    // A provider without its block or a network host gets no probe.
+    if (!credential.active || credential.kind === "cli-signin") return { id, host: "" };
     try {
-      return { id, host: new URL(baseUrl).hostname };
+      return { id, host: new URL(credential.baseUrl).hostname };
     } catch {
       // Unreachable: z.url() validated the URL at config parse time.
       return { id, host: "" };
@@ -628,10 +689,13 @@ export const runDoctor = async (
 
   // A pin to a key or Keychain provider fails the check if its credential is absent.
   const pinNeedsKey: CredentialKindTable<boolean> = {
-    "oauth-file": () => false, "api-key": () => true, "native-keychain": () => true,
+    "oauth-file": () => false, "api-key": () => true, "native-keychain": () => true, "cli-signin": () => false,
   };
   const keyRequiredProviders = new Set(runtimeProviders.filter(({ credential }) => withCredential(credential, pinNeedsKey)).map(({ id }) => id));
-  const agentFindings = checkAgentModels(fileTexts, table, providersWithCredentials, MODEL_REGISTRY, keyRequiredProviders);
+  const cursor = config.providers.cursor;
+  const agentFindings = checkAgentModels(fileTexts, table, providersWithCredentials, MODEL_REGISTRY, keyRequiredProviders,
+    cursor.optedIn && cursor.allowPaidModels);
+  const findingTags = { fail: failStr("FAIL"), warn: pc.yellow("WARN"), info: pc.dim("info") };
 
   // Label the first finding row; blank-label subsequent rows to avoid N identical "agent model:"
   // labels in the columnar output when multiple agents are misconfigured.
@@ -642,7 +706,7 @@ export const runDoctor = async (
 
     // Severity travels with the finding, so this renderer never re-derives it.
     if (finding.severity === "fail") failures++;
-    const tag = finding.severity === "fail" ? failStr("FAIL") : pc.dim("info");
+    const tag = findingTags[finding.severity];
     const where = `${finding.file}: model "${finding.model}"`;
 
     switch (finding.kind) {
@@ -670,6 +734,10 @@ export const runDoctor = async (
         io.write(
           row(label, `${tag} ${where} resolves to "${finding.canonical}" but its provider is not configured`),
         );
+        break;
+
+      case "cursor_paid_model":
+        io.write(row(label, `${tag} ${where} can use paid Cursor tokens (providers.cursor.allowPaidModels is true)`));
         break;
 
       case "preview_only":

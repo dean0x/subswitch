@@ -1,17 +1,18 @@
 import assert from "node:assert/strict";
-import { chmod, link, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, truncate, writeFile } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, readdir, readFile, readlink, rm, stat, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { it, type TestContext } from "node:test";
 import { recordLimitFailure } from "../../src/limit-observation.js";
 import { LimitRecorder, readLimitObservations, withLimitRecorder } from "../../src/limit-recorder.js";
 import { noopLogger } from "../../src/logger.js";
-import { appendPrivateLineSync, appendRotatingPrivateFile } from "../../src/private-file.js";
+import { appendPrivateLineSync, appendRotatingPrivateFile, type PrivateFileRotation } from "../../src/private-file.js";
 import { sampleLimitKey } from "../fixtures/limit-context.js";
 
 const MIB = 1024 * 1024;
 const relay = { stem: "relay", extension: "log", maxBytes: 4 * MIB, fileCount: 4 };
 const limits = { stem: "events", extension: "jsonl", maxBytes: 2 * MIB, fileCount: 4 };
+const rootedLog = { stem: "sample", extension: "log", maxBytes: 16, fileCount: 3 };
 
 async function tempDir(t: TestContext): Promise<string> {
   const directory = await mkdtemp(join(tmpdir(), "subswitch-private-"));
@@ -136,6 +137,146 @@ it("refuses an unsafe rotation slot before it moves any file", async (t) => {
   assert.deepEqual((await readdir(directory)).sort(), ["relay.1.log", "relay.log"]);
   assert.equal((await stat(active)).size, 4 * MIB);
 });
+
+async function seedLog(directory: string): Promise<string> {
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const active = join(directory, "sample.log");
+  await writeFile(active, "keep\n", { mode: 0o600 });
+  return active;
+}
+
+async function assertRefusedWithoutChanges(target: PrivateFileRotation, message: string, directory = target.directory) {
+  const snapshot = async () => {
+    const names = (await readdir(directory)).sort();
+    assert.ok(names.length <= rootedLog.fileCount);
+    return Promise.all(names.map(async (name) => {
+      const path = join(directory, name);
+      return { name, mode: (await lstat(path)).mode, contents: await readFile(path, "utf8") };
+    }));
+  };
+  const before = await snapshot();
+  await assert.rejects(appendRotatingPrivateFile(target, "new\n"), { message });
+  assert.deepEqual(await snapshot(), before);
+}
+
+it("creates a private folder chain and an exact-mode file under privateRoot", async (t) => {
+  const privateRoot = await tempDir(t);
+  const parent = join(privateRoot, "logs");
+  const directory = join(parent, "current");
+
+  await appendRotatingPrivateFile({ ...rootedLog, privateRoot, directory }, "new\n");
+
+  assert.equal((await lstat(parent)).mode & 0o7777, 0o700);
+  assert.equal((await lstat(directory)).mode & 0o7777, 0o700);
+  assert.equal((await lstat(join(directory, "sample.log"))).mode & 0o7777, 0o600);
+});
+
+it("fits an exact byte cap and keeps eight files under privateRoot", async (t) => {
+  const privateRoot = await tempDir(t);
+  const directory = join(privateRoot, "logs");
+  const active = await seedLog(directory);
+  const maxBytes = 2 * MIB;
+  const target = { ...rootedLog, privateRoot, directory, maxBytes, fileCount: 8 };
+  await truncate(active, maxBytes - 4);
+  for (let slot = 1; slot <= 7; slot++) {
+    await writeFile(join(directory, `sample.${slot}.log`), `slot ${slot}`, { mode: 0o600 });
+  }
+
+  await appendRotatingPrivateFile(target, "new\n");
+  assert.equal((await stat(active)).size, maxBytes);
+  await appendRotatingPrivateFile(target, "new\n");
+
+  assert.equal((await readdir(directory)).length, 8);
+  assert.equal((await stat(join(directory, "sample.1.log"))).size, maxBytes);
+  assert.equal(await readFile(join(directory, "sample.7.log"), "utf8"), "slot 6");
+  assert.equal(await readFile(active, "utf8"), "new\n");
+});
+
+it("refuses a symlink inside the private folder chain", async (t) => {
+  const privateRoot = await tempDir(t);
+  const alternate = join(privateRoot, "alternate");
+  const linked = join(privateRoot, "linked");
+  const directory = join(alternate, "logs");
+  await seedLog(directory);
+  await symlink(alternate, linked);
+
+  await assertRefusedWithoutChanges({ ...rootedLog, privateRoot, directory: join(linked, "logs") },
+    "unsafe_private_directory", directory);
+  assert.equal(await readlink(linked), alternate);
+});
+
+it("refuses a non-private privateRoot even if the destination is private", async (t) => {
+  const privateRoot = await tempDir(t);
+  const directory = join(privateRoot, "logs");
+  await seedLog(directory);
+  await chmod(privateRoot, 0o755);
+
+  await assertRefusedWithoutChanges({ ...rootedLog, privateRoot, directory }, "unsafe_private_directory");
+});
+
+it("refuses a relative privateRoot", async (t) => {
+  const privateRoot = relative(process.cwd(), await tempDir(t));
+  const directory = join(privateRoot, "logs");
+  await seedLog(directory);
+
+  await assertRefusedWithoutChanges({ ...rootedLog, privateRoot, directory }, "invalid_private_directory");
+});
+
+it("refuses to use privateRoot as the destination itself", async (t) => {
+  const privateRoot = await tempDir(t);
+  await seedLog(privateRoot);
+
+  await assertRefusedWithoutChanges({ ...rootedLog, privateRoot, directory: privateRoot }, "invalid_private_directory");
+});
+
+it("refuses a destination whose relative path starts with a parent segment", async (t) => {
+  const root = await tempDir(t);
+  const privateRoot = join(root, "state");
+  const directory = join(root, "logs");
+  await mkdir(privateRoot, { mode: 0o700 });
+  await seedLog(directory);
+
+  await assertRefusedWithoutChanges({ ...rootedLog, privateRoot, directory }, "invalid_private_directory");
+});
+
+it("refuses a destination nine folders below privateRoot", async (t) => {
+  const privateRoot = await tempDir(t);
+  const directory = join(privateRoot, ...Array.from({ length: 9 }, () => "logs"));
+  await seedLog(directory);
+
+  await assertRefusedWithoutChanges({ ...rootedLog, privateRoot, directory }, "invalid_private_directory");
+});
+
+it("refuses a destination that does not match its joined path", async (t) => {
+  const privateRoot = await tempDir(t);
+  const directory = join(privateRoot, "logs");
+  await seedLog(directory);
+
+  await assertRefusedWithoutChanges({ ...rootedLog, privateRoot, directory: `${directory}/` },
+    "invalid_private_directory", directory);
+});
+
+it("refuses an active file with mode 0700 under privateRoot", async (t) => {
+  const privateRoot = await tempDir(t);
+  const directory = join(privateRoot, "logs");
+  await chmod(await seedLog(directory), 0o700);
+
+  await assertRefusedWithoutChanges({ ...rootedLog, privateRoot, directory }, "unsafe_private_file");
+});
+
+for (const mode of [0o400, 0o700]) {
+  it(`refuses a rotation when the oldest slot has mode 0${mode.toString(8)} under privateRoot`, async (t) => {
+    const privateRoot = await tempDir(t);
+    const directory = join(privateRoot, "logs");
+    await truncate(await seedLog(directory), rootedLog.maxBytes);
+    await writeFile(join(directory, "sample.1.log"), "previous\n", { mode: 0o600 });
+    const oldest = join(directory, "sample.2.log");
+    await writeFile(oldest, "oldest\n", { mode: 0o600 });
+    await chmod(oldest, mode);
+
+    await assertRefusedWithoutChanges({ ...rootedLog, privateRoot, directory }, "unsafe_private_file");
+  });
+}
 
 it("appends a stop line synchronously to a private file", async (t) => {
   const directory = await tempDir(t);

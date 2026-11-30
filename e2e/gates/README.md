@@ -113,7 +113,7 @@ temporary home, a free port, a fabricated Kimi sign-in, and fake Kimi and Claude
 `run-action` starts a fake client in the same type of client folder. The dry run makes no
 request off the loopback host.
 
-`live-check-shared.ts` has the shared live-check helpers. Kimi and Gemini use a new Read fixture for each run.
+`live-check-shared.ts` has the helpers that the Kimi, Gemini, Cursor and redirect live checks share. Kimi and Gemini use a new Read fixture for each run.
 The redirect check uses the same folder helper with a copy of the repository `package.json`.
 
 ## Gemini live check
@@ -170,6 +170,78 @@ A model passes only if the proxy sees a dispatch, a tool result, and no error re
 The check does not use the parent Claude reply as evidence. It removes the action control file and client folder.
 It writes `report.json` in the evidence folder. The report has only model IDs, fixed codes, status classes, counts, and booleans.
 The last line gives the result and evidence folder. Exit 0 means pass, 1 means fail, and 2 means the gate refused the run.
+
+## Cursor live check
+
+```sh
+npm run probe:cursor -- --dry-run --evidence-root <absolute private folder>
+npm run probe:cursor -- --live --evidence-root <absolute private folder>
+```
+
+Run from a source checkout with its dependencies installed. The command builds the package
+first and requires `dist/cursor-mcp.js`. Use an existing private evidence folder that you own.
+Only the owner runs `--live`, with an active Cursor CLI sign-in. The live mode refuses CI,
+requires a terminal on stdin and stdout, and requires the exact phrase it prints. It then
+starts `claude --version` with the same `PATH` as the steps. If that start fails, the check
+stops with `claude_unavailable` before the cooldown. It then waits 75 s. It refuses a `providers.cursor` user config block and forces `allowPaidModels`
+off in the check's own relay.
+
+Install Claude Code before the live check. The check starts `claude --print` once per
+step and sends its requests to the loopback relay. The client uses a temporary home and
+Claude config folder. It loads no hooks or MCP servers. Its work folder contains only a
+copy of `package.json`. Only step 2 enables `Read`, with the `Read(./package.json)` allow
+rule. The fixed prompt asks for one call of the `Read` tool of the
+`subswitch_cursor_bridge` MCP server, no built-in tool, and only the `name` field value. The relay checks the tool call and the exact file result before resumption.
+
+1. Stream one plain turn on `cursor:composer-2.5`.
+2. Use the same model for one tool round trip. Stop the first run for the tool call.
+   Resume once with the tool result and check the final text.
+3. Request `cursor:grok-4.7-high` with paid models off. Require the fixed local 400 that
+   names `providers.cursor.allowPaidModels`. This step permits no CLI start or inference.
+
+Each step in `report.json` also records `client` and `refusals`. `client` holds the closed
+exit facts of `claude`: the failure kind, the exit code, the signal, and the answer class
+(`none`, `result` or `error_result`). It never holds client text. `refusals` counts the
+loopback requests that the relay refused in the step. It names the first refusal reason and,
+for a refused body, its closed shape: stream class, message count, roles and block counts.
+`diagnosis` counts the admitted Cursor requests. It names the fixed event of the first leg
+failure, the probe reply check that refused (`reply_shape`, `extra_tool`, `plain_stop`,
+`tool_stop`, `read_input` or `read_path`), and `toolRefusal`: the stream path that refused a
+CLI tool event, with the schema issue code, path and key names. Its `shape` gives the type
+class of each field (`absent`, `null`, `boolean`, `integer`, `fraction`, `digits`, `string`,
+`array` or `object`) and the issues of each schema check run on its own, so one run names every
+refused field. `readInput` gives the Read call that the relay built: the type class of each
+input field, the extra keys that Claude Code's Read tool defines with their declared types,
+and `exactPath`. An extra Read key passes only if that tool defines it with a matching type
+and the path is exact. `continuation` gives the first continuation request: the failed check
+and, per message, the block kinds in order, the reminder text blocks, and for the tool result
+its content form, size class, `is_error` form and text class, and `detail`: line counts, the
+number format, the extra lines before and after the file, a reminder tag, and whether the
+file text is in the result after the numbers are stripped. The Read result is the whole
+file, raw or numbered as Claude Code numbers it, with at most one empty last numbered line,
+and can end with one reminder block. Only name-like values (letters, digits,
+`_ . : -`, at most 64 characters) and closed classes enter these facts.
+`claudeRequests` counts only the requests for Claude models, which never go upstream.
+
+The check permits at most three inference runs, three `mcp list` starts, and two
+`mcp enable` starts. It checks the cap for each form before each start. Each run has a
+64 KiB prompt cap and a 90 s request limit. A built-in tool event stops the check.
+The check stops at the first failed step and does not retry.
+
+Claude model side requests do not start Cursor or reach Anthropic. The relay returns a
+local token count or refuses a Messages request. The check permits at most eight Claude
+side requests in total and at most 24 admitted loopback requests.
+
+The plain step admits one Cursor request and the tool step two. Claude Code retries a refused
+paid request even with `x-should-retry: false`, so the paid step admits at most four. Each
+must get the paid-model refusal, and the CLI counts must not change. `diagnosis.paidRequests`
+gives the closed shape of each admitted paid request. A refused request also records its
+closed body shape.
+
+The check writes `report.json` in a new folder under the evidence root. Each row holds
+only the step, outcome, CLI start counts, Claude side request counts, and usage source
+label. The check removes its scratch folder. `--dry-run` skips consent and cooldown.
+It uses a fake Claude Code client and a fake Cursor CLI. It does not establish live behavior.
 
 ## Direct backend checks
 

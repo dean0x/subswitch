@@ -24,4 +24,5 @@ export interface ProviderHandler {
     canonicalModel: string,
   ): Promise<void>;
   handleCountTokens(req: IncomingMessage, res: ServerResponse, rawBody: Buffer): void;
+  close?(): Promise<void>;
 }

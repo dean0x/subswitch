@@ -39,6 +39,16 @@ const METERED: CredentialKindTable<boolean> = {
   "oauth-file": () => false,
   "api-key": () => true,
   "native-keychain": () => false,
+  // REDIRECTABLE refuses a CLI sign-in target before this table; that sign-in is a subscription sign-in.
+  "cli-signin": () => false,
+};
+
+// A CLI sign-in route keeps its own model and paid-model checks. No redirect plan or live check covers it.
+const REDIRECTABLE: CredentialKindTable<boolean> = {
+  "oauth-file": () => true,
+  "api-key": () => true,
+  "native-keychain": () => true,
+  "cli-signin": () => false,
 };
 
 type ProviderConfigAccessor = (id: ProviderId) => ProviderRuntimeConfig;
@@ -62,6 +72,7 @@ const resolveRedirect = (
 
   const runtime = providerConfig(provider);
   if (!runtime.active) return err("target provider is inactive");
+  if (!withCredential(runtime, REDIRECTABLE)) return err("target provider does not accept redirects");
   const metered = withCredential(runtime, METERED);
   if (metered && rule.metered !== true) return err("target requires metered:true");
 

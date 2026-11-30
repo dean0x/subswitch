@@ -158,6 +158,13 @@ describe("buildRedirectTable", () => {
     });
   }
 
+  it("refuses a Cursor target even when the Cursor provider is active", () => {
+    const config = parsedConfig(load({ [source]: { target: "cursor:composer-2.5" } }));
+    const result = buildRedirectTable(config, id => ({ ...providerConfigFor(config, id), active: true }));
+    assert.ok(!result.ok);
+    assert.match(result.error.join("\n"), /^modelRedirects\.claude-opus-5-5: target provider does not accept redirects$/);
+  });
+
   it("refuses an inactive provider from the injected accessor", () => {
     const config = parsedConfig(load({ [source]: { target: "codex:sol" } }));
     const result = buildRedirectTable(config, id => ({ ...providerConfigFor(config, id), active: false }));

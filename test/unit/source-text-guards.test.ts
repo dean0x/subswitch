@@ -429,6 +429,89 @@ describe("source-text guards: provider fixtures", () => {
   }
 });
 
+const CURSOR_TEST_FILE = /(?:^|\/)cursor-[^/]*\.ts$/;
+// The shared exec recorder names the executable, not its fixture data.
+const CURSOR_FIXTURE_MARKER = /FAKE-CURSOR/i;
+const misplacedCursorFixture = (file: string, source: string): boolean =>
+  file !== THIS_GUARD && !CURSOR_TEST_FILE.test(file) && CURSOR_FIXTURE_MARKER.test(
+    file === "helpers/deny-exec-file.ts" ? source.replace('"fake-cursor-agent"', "") : source);
+
+const CURSOR_MCP_ENTRY = "cursor-mcp.ts";
+const CURSOR_MCP_IMPORT = /\b(?:from\s*|import\s*|(?:import|require|getBuiltinModule)\s*\(\s*)(["'`])([^"'`]+)\1/g;
+const CURSOR_MCP_ALLOWED = new Set(["node:fs", "node:fs/promises", "node:path", "./cursor-mcp.js"]);
+const CURSOR_RUNNER_MAKER = /\bcreateCursorRunner\b/;
+const cursorSourceViolations = (file: string, source: string): string[] => {
+  const violations: string[] = [];
+  if (/(?:^|\/)cursor-[^/]*\.[cm]?[jt]s$/.test(file) && CHILD_PROCESS_MODULE.test(source)) {
+    violations.push("loads node:child_process");
+  }
+  if (file === CURSOR_MCP_ENTRY) {
+    for (const [, , name] of source.matchAll(CURSOR_MCP_IMPORT)) {
+      if (name === undefined || !CURSOR_MCP_ALLOWED.has(name)) violations.push("loads a module outside the MCP import list");
+    }
+  }
+  if (file !== LIVE_FACTORY_HOME && file !== "cursor-runner.ts" && CURSOR_RUNNER_MAKER.test(source)) {
+    violations.push("builds a Cursor runner outside server.ts");
+  }
+  return violations;
+};
+const forbiddenCursorFlag = (source: string): boolean => /--(?:force|yolo|approve-mcps)\b/.test(source);
+const liveCheckHasOverride = (source: string): boolean => CLIENT_VARIABLE.test(source);
+
+it("G4: only Cursor-named test files hold marked Cursor fixtures", () => {
+  const files = globSync("**/*.{ts,mts,cts,js,mjs,cjs,json,sse}", { cwd: TEST_DIR });
+  assert.match(readFileSync(join(TEST_DIR, "fixtures/cursor-events.ts"), "utf8"), CURSOR_FIXTURE_MARKER);
+  assert.deepEqual(files.filter((file) => misplacedCursorFixture(file, readFileSync(join(TEST_DIR, file), "utf8"))), []);
+});
+
+it("limits Cursor module loads, runner factories and CLI flags in source", () => {
+  const files = globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: SRC_DIR });
+  for (const file of ["cursor-runner.ts", CURSOR_MCP_ENTRY, LIVE_FACTORY_HOME]) assert.ok(files.includes(file));
+  assert.match(readSrc(LIVE_FACTORY_HOME), CURSOR_RUNNER_MAKER);
+  for (const file of files) {
+    const source = readSrc(file);
+    assert.deepEqual(cursorSourceViolations(file, source), [], file);
+    assert.equal(forbiddenCursorFlag(source), false, file);
+  }
+});
+
+it("G4 control: catches a marked Cursor fixture in a shared file", () => {
+  assert.equal(misplacedCursorFixture("integration/shared.test.ts", "// fake-cursor fixture"), true);
+  assert.equal(misplacedCursorFixture("cursor/shared.test.ts", "FAKE-CURSOR"), true);
+  assert.equal(misplacedCursorFixture("fixtures/cursor-events.ts", "// FAKE-CURSOR"), false);
+  assert.equal(misplacedCursorFixture("helpers/deny-exec-file.ts", '"fake-cursor-agent"'), false);
+});
+
+it("Cursor source control catches child_process loads", () => {
+  for (const sample of ['import { spawn } from "node:child_process";', "const child = await import('child_process');",
+    'const child = require("node:child_process");', 'export { spawn } from "node:child_process";',
+    'process.getBuiltinModule("node:child_process");']) {
+    assert.deepEqual(cursorSourceViolations("cursor-runner.ts", sample), ["loads node:child_process"], sample);
+  }
+});
+
+it("Cursor MCP control catches each load outside the import list", () => {
+  for (const sample of ['import "./config.js";', 'const deps = await import("./config.js");',
+    'const deps = require("./config.js");', 'export * from "./config.js";', 'import module = require("pkg");']) {
+    assert.notDeepEqual(cursorSourceViolations("cursor-mcp.ts", sample), [], sample);
+  }
+  assert.deepEqual(cursorSourceViolations("cursor-mcp.ts", 'import { open } from "node:fs/promises";'), []);
+});
+
+it("Cursor runner control catches factories outside server.ts", () => {
+  assert.notDeepEqual(cursorSourceViolations("cli.ts", "const runner = createCursorRunner(path, folders, io);"), []);
+});
+
+it("Cursor flag control catches all three forbidden flag literals", () => {
+  for (const flag of ["--force", "--yolo", "--approve-mcps"]) {
+    assert.equal(forbiddenCursorFlag(`args.push(${JSON.stringify(flag)})`), true, flag);
+  }
+});
+
+it("G5 Cursor control catches a Claude Code override", () => {
+  assert.equal(liveCheckHasOverride("env.ANTHROPIC_BASE_URL = base;"), true);
+});
+
 it("uses execFile with no shell for the Together Keychain read", () => {
   const reader = readSrc("together-auth.ts");
   const factory = readSrc("server.ts");
@@ -490,11 +573,11 @@ it("TP-41: the Gemini terms sentence appears once in source and once in the READ
   assert.deepEqual(docs.filter((file) => file !== "README.md" && occurrences(readRepo(file)) > 0), []);
 });
 
-// G5: the Kimi live check never sets the Claude Code base URL or sign-in variables.
-// `run-action` sets the base URL for its own child. The live run uses the sign-in
-// that Claude Code already has.
+// G5: only the Cursor native child receives the loopback URL and in-memory admission value.
 const REPO_DIR = join(SRC_DIR, "..");
-const LIVE_CHECK = "e2e/gates/kimi-live-check.ts";
+const LIVE_CHECKS = ["e2e/gates/kimi-live-check.ts", "e2e/gates/gemini-live-check.ts", "e2e/gates/cursor-live-check.ts",
+  "e2e/gates/live-check-shared.ts"];
+const LIVE_CHECK_FILES = ["e2e/gates/kimi-live-*", "e2e/gates/gemini-live-*", "e2e/gates/cursor-live-*", "e2e/gates/live-check-shared.ts"];
 const CLIENT_VARIABLE = /\b(?:ANTHROPIC_BASE_URL|CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)\b/;
 /** An object key, a property or index assignment, or a shell prefix that sets one of these variables. */
 const CLIENT_VARIABLE_SET = /\b(?:ANTHROPIC_BASE_URL|CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)["'`]?\]?\s*(?::|=(?!=))/;
@@ -513,16 +596,19 @@ it("the package smoke script isolates both serve calls and checks normal exit", 
   assert.match(script, /^kill "\$\{SERVE_PID\}"\nwait "\$\{SERVE_PID\}"$/m);
 });
 
-describe("source-text guards: the provider live checks", () => {
-  it("G5: only the fake clients read override variables, and no live check sets one", () => {
-    for (const provider of ["kimi", "gemini"]) {
-      const check = `e2e/gates/${provider}-live-check.ts`;
-      assert.doesNotMatch(readRepo(check), CLIENT_VARIABLE);
-      const files = globSync(`e2e/gates/${provider}-live-*`, { cwd: REPO_DIR });
-      assert.ok(files.includes(check) && files.length > 1, "The search must find the live check and its fake client");
-      assert.deepEqual(files.filter((file) => CLIENT_VARIABLE_SET.test(readRepo(file))), []);
+describe("source-text guards: live checks", () => {
+  it("G5: only the Cursor native child gets a loopback URL and its admission value", () => {
+    const cursor = "e2e/gates/cursor-live-check.ts";
+    const files = globSync(LIVE_CHECK_FILES, { cwd: REPO_DIR });
+    for (const file of [...LIVE_CHECKS, "e2e/gates/kimi-live-fake-client.mjs", "e2e/gates/gemini-live-fake-client.ts",
+      "e2e/gates/cursor-live-fake-client.ts"]) {
+      assert.ok(files.includes(file), `The search must find ${file}`);
     }
-    assert.doesNotMatch(readRepo("e2e/gates/live-check-shared.ts"), CLIENT_VARIABLE);
+    const childEnv = /env: \{ PATH: process\.env\["PATH"\], HOME: clientHome, CLAUDE_CONFIG_DIR: clientConfig,\s+\.\.\.claudeClientEnv\(MAX_OUTPUT_TOKENS\), ANTHROPIC_BASE_URL: `http:\/\/127\.0\.0\.1:\$\{address\.port\}`,\s+ANTHROPIC_AUTH_TOKEN: session\.key \}/;
+    assert.match(readRepo(cursor), childEnv);
+    const checked = (file: string): string => file === cursor ? readRepo(file).replace(childEnv, "") : readRepo(file);
+    assert.deepEqual(LIVE_CHECKS.filter((file) => liveCheckHasOverride(checked(file))), []);
+    assert.deepEqual(files.filter((file) => CLIENT_VARIABLE_SET.test(checked(file))), []);
   });
 
   it("G5 positive control: the pattern finds each way to set a variable, and not a read", () => {
@@ -544,10 +630,9 @@ describe("source-text guards: the provider live checks", () => {
   }
 });
 
-// G6: The docs, source and provider check files must not contain home paths,
-// workspace IDs or private plan paths. The guard also checks the local paths.
+// G6: Public text must not hold home paths, workspace IDs or private plan paths.
 const CLI_KNOWLEDGE = ".devflow/features/cli-ux/KNOWLEDGE.md";
-const PUBLIC_TEXT = ["*.md", "e2e/**/*.md", "src/**/*.{ts,mts,cts,js,mjs,cjs}", "e2e/gates/{kimi,gemini}-*", "e2e/gates/live-check-shared.ts", CLI_KNOWLEDGE];
+const PUBLIC_TEXT = ["*.md", "e2e/**/*.md", "src/**/*.{ts,mts,cts,js,mjs,cjs}", ...LIVE_CHECK_FILES, CLI_KNOWLEDGE];
 const PRIVATE_SHAPES: readonly RegExp[] = [
   /\/(?:Users|home)\/[A-Za-z0-9._-]+/,
   /\b[A-Za-z]:\\{1,2}Users\\{1,2}[A-Za-z0-9._-]+/,
@@ -562,12 +647,11 @@ const privateText = (text: string, paths: readonly string[] = machinePaths()): b
   PRIVATE_SHAPES.some((shape) => shape.test(text)) || paths.some((path) => text.includes(path));
 
 describe("source-text guards: public text", () => {
-  it("G6: no public doc, source file or provider check file holds local text", () => {
+  it("G6: no public doc, source file or live check file holds local text", () => {
     const files = globSync(PUBLIC_TEXT, { cwd: REPO_DIR });
     for (const name of ["README.md", "SECURITY.md", "CHANGELOG.md", CLI_KNOWLEDGE,
       "src/cli.ts", "src/logger.ts", "src/server.ts", "src/relay-detach.ts", "src/relay-exec.ts", "src/relay-log.ts",
-      "src/relay-record.ts", "src/relay-service.ts", "src/relay-stop.ts", "src/kimi-native-auth.ts", LIVE_CHECK,
-      "e2e/gates/gemini-live-check.ts", "e2e/gates/live-check-shared.ts"]) {
+      "src/relay-record.ts", "src/relay-service.ts", "src/relay-stop.ts", "src/kimi-native-auth.ts", ...LIVE_CHECKS]) {
       assert.ok(files.includes(name), `The search must find ${name}`);
     }
     assert.deepEqual(files.filter((file) => privateText(readRepo(file))), [], "Remove the local text from these files");

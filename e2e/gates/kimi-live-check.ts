@@ -51,9 +51,10 @@ import { actionControlPath, publishActionControl } from "../../src/routing/actio
 import { buildDeps, createProxyServer, listenServer, liveKimiStoreDeps, type ServerDeps } from "../../src/server.js";
 import type { TogetherKeyReaderDeps } from "../../src/together-auth.js";
 import { closeWithCompletion, nativeProcess } from "./native-process.js";
-import { actionsDirectory, askLine, checkToolResults, confirmLive, createReadFixture, dryConfigEnv, freePort, parseArguments,
-  prepareClientFolder, privateFolder, type GateCode, type GateIO, type LiveArguments, type Mode } from "./live-check-shared.js";
-export { parseArguments, type GateCode, type GateIO, type LiveArguments, type Mode } from "./live-check-shared.js";
+import { actionsDirectory, askLine, checkToolResults, claudeClientEnv, claudePrintArgs, confirmLive, createReadFixture, dryConfigEnv,
+  freePort, gatedMain, prepareClientFolder, privateFolder, readCapped,
+  type GateCode, type GateIO, type LiveArguments, type MainIO, type Mode } from "./live-check-shared.js";
+export { parseArguments, type GateCode, type GateIO, type LiveArguments, type MainIO, type Mode } from "./live-check-shared.js";
 
 // The owner-approved caps of one run.
 export const MAX_KIMI_ATTEMPTS = 18;
@@ -111,29 +112,12 @@ type Phase = "probe" | "session";
 // Arguments and the live gate
 // ---------------------------------------------------------------------------
 
-/** The live gate: no CI, a TTY on stdin and stdout, and the typed phrase that names the caps. */
-export const liveGate = (io: GateIO): Promise<Result<void, GateCode>> => confirmLive(io, LIVE_PHRASE);
-
-export interface MainIO extends GateIO {
-  out(line: string): void;
-  run(args: LiveArguments): Promise<boolean>;
+export function liveGate(io: GateIO): Promise<Result<void, GateCode>> {
+  return confirmLive(io, LIVE_PHRASE);
 }
 
-/** Exit 2 for refused input or a refused gate, 1 for a failed check, 0 for a passed check. */
-export async function main(args: readonly string[], io: MainIO): Promise<number> {
-  const parsed = parseArguments(args);
-  if (parsed === undefined) {
-    io.out(JSON.stringify({ success: false, code: "invalid_input" }));
-    return 2;
-  }
-  if (parsed.mode === "live") {
-    const gate = await liveGate(io);
-    if (!gate.ok) {
-      io.out(JSON.stringify({ success: false, code: gate.error }));
-      return 2;
-    }
-  }
-  return (await io.run(parsed)) ? 0 : 1;
+export function main(args: readonly string[], io: MainIO): Promise<number> {
+  return gatedMain(args, io, LIVE_PHRASE);
 }
 
 // ---------------------------------------------------------------------------
@@ -392,19 +376,15 @@ export function checkUserConfig(loaded: Result<LoadConfigResult, ProxyError>): R
 const RUN_ACTION = [process.execPath, "--import", import.meta.resolve("tsx"), join(REPO_ROOT, "src/cli.ts"),
   "run-action", "--client", "claude-code", "--"] as const;
 /** Claude Code reads these: a 256-token output cap and no extra traffic. */
-const CLIENT_ENV: Readonly<Record<string, string>> = {
-  CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(MAX_OUTPUT_TOKENS), CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
-};
+const CLIENT_ENV = claudeClientEnv(MAX_OUTPUT_TOKENS);
 const KIMI_AGENT = JSON.stringify({ kimi_probe: {
   description: "Read one file and report one value.", model: PROBE_MODEL, tools: ["Read"],
   prompt: "Use Read once on package.json. Reply with the value of its name field only. Use no other tool.",
 } });
 const DRY_RUN_COMMAND: readonly string[] = [...RUN_ACTION, process.execPath, join(REPO_ROOT, "e2e/gates/kimi-live-fake-client.mjs")];
 /** Claude, then a Kimi sub-agent with one Read call and its result, then Claude again. */
-const LIVE_COMMAND: readonly string[] = [...RUN_ACTION, "claude", "--print", "--setting-sources", "",
-  "--settings", '{"disableAllHooks":true}', "--disable-slash-commands", "--strict-mcp-config", "--no-session-persistence",
-  "--tools", "Agent,Read", "--allowedTools", "Agent,Read(./package.json)", "--permission-mode", "dontAsk",
-  "--model", "sonnet", "--effort", "low", "--output-format", "json", "--agents", KIMI_AGENT,
+const LIVE_COMMAND: readonly string[] = [...RUN_ACTION, "claude",
+  ...claudePrintArgs({ tools: "Agent,Read", allowedTools: "Agent,Read(./package.json)", model: "sonnet" }), "--agents", KIMI_AGENT,
   "Delegate once to kimi_probe. Return its exact answer. Do not read the file yourself."];
 
 const shellWord = (word: string): string => /^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`;
@@ -564,21 +544,6 @@ const PROBE_TOOL = { name: "read_value", description: "Return the stored value f
 const ASK = { role: "user", content: "Reply with the single word ready." };
 const TOOL_ASK = { role: "user", content: "Call read_value with the key color, then report the value." };
 const CANCEL_ASK = { role: "user", content: "Count from 1 to 200, one number on each line." };
-
-const readCapped = async (response: Response, limit: number): Promise<string> => {
-  const reader = response.body?.getReader();
-  if (reader === undefined) return "";
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  for (let step = 0; step < 65_536 && size <= limit; step++) {
-    const { done, value } = await reader.read();
-    if (done) return Buffer.concat(chunks).toString("utf8");
-    size += value.byteLength;
-    chunks.push(value);
-  }
-  await reader.cancel();
-  return "";
-};
 
 const sseEvents = (text: string): Record<string, unknown>[] => text.split("\n")
   .filter((line) => line.startsWith("data: ")).flatMap((line): Record<string, unknown>[] => {

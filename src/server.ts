@@ -1,8 +1,18 @@
 import { vetCredentialUrl } from "./upstream-policy.js";
 import { ClaudeAuthManager, createClaudeCredentialStore } from "./claude-auth.js";
 import { openaiErrorBody, registerExactCredential } from "./errors.js";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
+import { homedir } from "node:os";
+import { CursorConversations } from "./cursor-conversations.js";
+import { CURSOR_ERRORS, type CursorErrorCode } from "./cursor-errors.js";
+import { createCursorLeg, replyCursorFailure } from "./cursor-leg.js";
+import { createCursorMcpPreflight } from "./cursor-mcp-list.js";
+import { CursorRegistry, registeredRunner } from "./cursor-registry.js";
+import { createCursorRunner, prepareCursorFolders, resolveCursorBinary, type CursorFolders, type CursorRunner } from "./cursor-runner.js";
+import { CursorUsageRecorder } from "./cursor-usage.js";
+import { prepareCursorWorkspaces } from "./cursor-workspace.js";
+import { subswitchStateDir } from "./routing/state-dir.js";
 import { createTogetherAuth, createTogetherKeyReader, envKeyPresent, type TogetherKeyReaderDeps } from "./together-auth.js";
 import { createTogetherHandler } from "./together-handler.js";
 import { createKimiAuth, type KimiStoreDeps } from "./kimi-native-auth.js";
@@ -15,11 +25,10 @@ import { GEMINI_BOOTSTRAP_PATH, GEMINI_DEFAULT_HOST } from "./gemini-constants.j
 import { createKeychainReader } from "./keychain-read.js";
 import http from "node:http";
 import https from "node:https";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
-import { existsSync } from "node:fs";
-import type { IncomingMessage, Server } from "node:http";
+import { accessSync, constants, existsSync, lstatSync, realpathSync } from "node:fs";
+import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { toAnthropicErrorBody, SYNTHESIZED_HEADER, SYNTHESIZED_MARKER } from "./errors.js";
 import { applyInboundPolicy, hostGateVerdict, SERVER_TUNING } from "./inbound-policy.js";
 import { type Result, ok, err } from "./result.js";
@@ -41,6 +50,7 @@ import { ModelPeekSchema } from "./anthropic-wire-types.js";
 import { drainRejectedUpload, respondJson } from "./provider-transport.js";
 import {
   buildRoutingTable,
+  invalidQualifiedModelError,
   resolveModel as resolveModelFromTable,
   MODEL_REGISTRY,
   routableModelCount,
@@ -78,6 +88,8 @@ export interface ServerDeps {
    * `ProviderId` being a closed union is that the completeness check is structural.
    */
   readonly providers: Readonly<Record<ProviderId, ProviderHandler>>;
+  /** Start Cursor workspace recovery only after this server owns its TCP port. */
+  readonly startCursor?: (ownedPort: number) => void;
   /**
    * Model resolver built once at startup (applies ADR-005).
    * "Built once" is structural: the table is closed over in this closure and
@@ -119,7 +131,7 @@ const createCodexProvider = (config: Config, logger: Logger, auth: ProviderAuth<
  * The deps of each provider that read a credential store, run a program or read the
  * environment. Every provider id needs an entry, so a new provider must state its deps.
  * The integration test harness uses absent auth files for Codex and Claude by default.
- * The default test fakes refuse Together, Kimi and Gemini store calls and Gemini fetch calls.
+ * The default test fakes refuse Together, Kimi and Gemini store calls, Gemini fetch calls and Cursor starts.
  */
 interface GeminiProviderDeps {
   readonly reader: GeminiAuthDeps["reader"];
@@ -131,6 +143,7 @@ export interface ProviderDepsById {
   readonly together: TogetherKeyReaderDeps;
   readonly kimi: KimiStoreDeps;
   readonly gemini: GeminiProviderDeps;
+  readonly cursor: { readonly prepare: (port: number) => Promise<Result<CursorStartup, CursorErrorCode>> };
 }
 
 /** Injected provider deps, by provider id. buildDeps uses the live deps for a missing entry. */
@@ -229,6 +242,116 @@ const createKimiProvider = (config: Config, logger: Logger, deps: KimiStoreDeps)
   });
 };
 
+export interface LiveCursorDeps extends CursorFolders {
+  readonly stateDir: string;
+  readonly binaryPath: string;
+  readonly runner: CursorRunner;
+}
+
+/** Call only after the opt-in check. Resolve the executable once before any start. */
+const resolveLiveCursor = async (
+  binaryPath: string | undefined, env: Readonly<NodeJS.ProcessEnv>, home: string,
+): Promise<Result<CursorStartup & { readonly binaryPath: string }, "binary_missing" | "state_folder">> => {
+  const binary = resolveCursorBinary(binaryPath, env["PATH"], {
+    realpath: realpathSync.native, lstat: lstatSync,
+    checkExecutable: (path) => accessSync(path, constants.X_OK), uid: process.getuid?.(),
+  });
+  if (!binary.ok) return binary;
+  const stateDir = await subswitchStateDir(env, home);
+  if (!stateDir.ok) return err("state_folder");
+  return ok({ stateDir: stateDir.value, binaryPath: binary.value, runnerFor: (folders) => createCursorRunner(binary.value, folders, {
+    env,
+    // Node copies the parent's coverage setting unless the child env owns the key.
+    spawn: (path, args, { cwd, env: childEnv }) => spawn(path, args, {
+      cwd, env: { ...childEnv, NODE_V8_COVERAGE: undefined }, detached: true, stdio: "pipe",
+    }),
+    signalGroup: (pid, signal) => {
+      try {
+        return process.kill(-pid, signal);
+      } catch {
+        // A group can exit before a signal reaches it.
+        return false;
+      }
+    },
+  }) });
+};
+
+export const liveCursorDeps = async (
+  { binaryPath, port }: { readonly binaryPath?: string | undefined; readonly port: number },
+  env: Readonly<NodeJS.ProcessEnv> = process.env, home: string = homedir(),
+): Promise<Result<LiveCursorDeps, "binary_missing" | "state_folder">> => {
+  const resolved = await resolveLiveCursor(binaryPath, env, home);
+  if (!resolved.ok) return resolved;
+  const { stateDir, binaryPath: resolvedPath, runnerFor } = resolved.value;
+  const folders = await prepareCursorFolders(stateDir, port);
+  if (!folders.ok) return folders;
+  return ok({ stateDir, binaryPath: resolvedPath, ...folders.value, runner: runnerFor(folders.value) });
+};
+
+/** The standalone commands own no conversations, workspaces or usage records. */
+export const liveCursorCommandDeps = async (options: Parameters<typeof liveCursorDeps>[0]) => {
+  const ready = await liveCursorDeps(options);
+  if (!ready.ok) return ready;
+  const registry = new CursorRegistry({ maxConcurrentRuns: 1, removeWorkspace: () => {},
+    conversations: { closeAll: () => {} }, usage: { flush: () => {} } });
+  return ok({ binaryPath: ready.value.binaryPath, runner: registeredRunner(ready.value.runner, registry) });
+};
+
+const cursorNotOptedInHandler = notOptedInHandler("Cursor", "cursor");
+
+interface CursorStartup {
+  readonly stateDir: string;
+  readonly runnerFor: (folders: CursorFolders) => CursorRunner;
+  readonly entryPath?: string;
+  readonly probe?: Parameters<typeof createCursorLeg>[0]["probe"];
+}
+
+const PROVIDER_SHUTDOWN_MS = 3000;
+
+const createCursorProvider = (config: Config, logger: Logger, deps?: ProviderDepsById["cursor"]) => {
+  const provider = config.providers.cursor;
+  type Ready = Result<ProviderHandler, CursorErrorCode>;
+  let startup: Promise<Ready> | undefined;
+  let closing: Promise<void> | undefined;
+  let registry: CursorRegistry | undefined;
+  const prepare = async (port: number): Promise<Ready> => {
+    const inputs = await (deps?.prepare(port) ?? resolveLiveCursor(provider.binaryPath, process.env, homedir()));
+    if (!inputs.ok) return inputs;
+    if (closing !== undefined) return err("relay_shutting_down");
+    const { stateDir, runnerFor, entryPath, probe } = inputs.value;
+    const workspaces = await prepareCursorWorkspaces(stateDir, port, {
+      ...(entryPath === undefined ? {} : { entryPath }),
+      onCleanupFault: () => logger.log("warn", CURSOR_ERRORS.state_folder.event),
+    });
+    if (!workspaces.ok) return workspaces;
+    if (closing !== undefined) return err("relay_shutting_down");
+    const usage = new CursorUsageRecorder(stateDir, port, logger);
+    const now = (): number => performance.now();
+    const conversations = new CursorConversations({ maxConversations: provider.maxConversations,
+      conversationIdleMs: provider.conversationIdleMs, now, onEvict: workspaces.value.remove });
+    registry = new CursorRegistry({ maxConcurrentRuns: provider.maxConcurrentRuns,
+      removeWorkspace: workspaces.value.remove, conversations, usage });
+    const runner = registeredRunner(runnerFor(workspaces.value.folders), registry);
+    return ok(createCursorLeg({ provider, runner, registry, workspaces: workspaces.value, conversations,
+      preflight: createCursorMcpPreflight(runner, now), usage, logger, probe }));
+  };
+  const dispatch = async (res: ServerResponse, run: (leg: ProviderHandler) => void | Promise<void>): Promise<void> => {
+    if (res.destroyed || res.writableEnded) return;
+    const ready = await startup;
+    if (closing !== undefined) replyCursorFailure(res, logger, CURSOR_ERRORS.relay_shutting_down);
+    else if (!ready?.ok) replyCursorFailure(res, logger, CURSOR_ERRORS[ready?.error ?? "state_folder"]);
+    else await run(ready.value);
+  };
+  const handler: ProviderHandler = {
+    handleMessages: (req, res, raw, parsed, model) => dispatch(res, (leg) => leg.handleMessages(req, res, raw, parsed, model)),
+    handleCountTokens: (req, res, raw) => dispatch(res, (leg) => leg.handleCountTokens(req, res, raw)),
+    close: () => (closing ??= registry?.closeAll(PROVIDER_SHUTDOWN_MS) ?? Promise.resolve()),
+  };
+  return { handler, start: (port: number) => {
+    if (closing === undefined) startup ??= prepare(port).catch(() => err("state_folder"));
+  } };
+};
+
 /**
  * The first Kimi URL key on a loopback address. Only injected test deps can serve one:
  * the live store pairs only with the region hosts.
@@ -263,6 +386,7 @@ type CredentialUrl = Pick<Parameters<typeof vetCredentialUrl>[0],
 };
 
 const CREDENTIAL_URLS: CredentialKindTable<readonly CredentialUrl[]> = {
+  "cli-signin": () => [],
   "oauth-file": ({ baseUrl, defaultHost, oauthTokenUrl, defaultOauthHost, allowInsecureBaseUrl, hostOptIn, requireHttps }) => [
     { url: baseUrl, expectedHost: defaultHost, key: "baseUrl", allowOverride: allowInsecureBaseUrl, hostOptIn, refreshToken: false,
       requireHttps },
@@ -341,6 +465,7 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
   if (!redirects.ok) return redirects;
   const destinations = providerDestinations ?? enumerateDestinations(config);
   const kimiDeps = routingOptions.providerDeps?.kimi;
+  const cursor = config.providers.cursor.optedIn ? createCursorProvider(config, logger, routingOptions.providerDeps?.cursor) : undefined;
 
   // Build the routing table once. The resolver is a pure closure over this table;
   // "built once at startup" is a structural guarantee, not a comment. (applies ADR-005)
@@ -405,11 +530,22 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
       gemini: config.providers.gemini.optedIn
         ? createGeminiProvider(config, logger, routingOptions.providerDeps?.gemini ?? liveGeminiDeps())
         : notOptedInHandler("Gemini", "gemini"),
+      cursor: cursor?.handler ?? cursorNotOptedInHandler,
     },
+    ...(cursor === undefined ? {} : { startCursor: cursor.start }),
     togetherEnv: keyReaderDeps.env,
     resolve: (name) => resolveModelFromTable(table, name),
     modelRedirects: redirects.value,
   });
+};
+
+/** Start every provider close before the HTTP listener drains. */
+export const closeProviders = async (providers: ServerDeps["providers"]): Promise<void> => {
+  const closes = Promise.allSettled(Object.values(providers).map(async (provider) => provider.close?.()));
+  let timer: NodeJS.Timeout | undefined;
+  const bound = new Promise<void>((resolve) => { timer = setTimeout(resolve, PROVIDER_SHUTDOWN_MS); });
+  try { await Promise.race([closes, bound]); }
+  finally { clearTimeout(timer); }
 };
 
 /**
@@ -466,6 +602,7 @@ const buildHealthBody = (
         ...(d.active ? withCredential<{ configured: boolean; keySource?: "env" | null }>(credential, {
           "oauth-file": ({ authFile }) => ({ configured: existsSync(authFile) }),
           "native-keychain": () => ({ configured: true }),
+          "cli-signin": () => ({ configured: true }),
           "api-key": () => {
             const configured = envKeyPresent(env);
             return { configured, keySource: configured ? "env" : null };
@@ -822,6 +959,11 @@ export const createProxyServer = (deps: ServerDeps): Server => {
           // Fold canonical id into route log field: "codex:messages:gpt-5.6-sol"
           route = `${decision.provider}:${decision.endpoint}:${decision.model}`;
           if (ingest.value.kind === "over_window") {
+            if (decision.provider === "cursor" && !config.providers.cursor.optedIn) {
+              cursorNotOptedInHandler.reply(res);
+              drainRejectedUpload(req);
+              return;
+            }
             // The relay is the origin on the translated leg — it cannot translate a body
             // it cannot hold.  413 is authoritative here, not relay-invented (ADR-010):
             // the origin (subswitch) genuinely cannot process this request.
@@ -846,12 +988,12 @@ export const createProxyServer = (deps: ServerDeps): Server => {
 
         case "invalid_qualified": {
           route = "invalid_qualified";
+          const { status, type, text, headers } = invalidQualifiedModelError(model);
           model = undefined;
-          const qualifier = decision.provider ?? "together";
-          const body = qualifier === "gemini" && !deps.config.providers.gemini.optedIn
+          const body = decision.provider === "gemini" && !deps.config.providers.gemini.optedIn
             ? notOptedInBody("Gemini", "gemini")
-            : toAnthropicErrorBody("invalid_request_error", `Invalid model id after the ${qualifier}: qualifier.`);
-          respondJson(res, 400, body);
+            : toAnthropicErrorBody(type, text);
+          respondJson(res, status, body, headers);
           if (ingest.value.kind === "over_window") drainRejectedUpload(req);
           return;
         }
@@ -920,6 +1062,14 @@ export const createProxyServer = (deps: ServerDeps): Server => {
       drainRejectedUpload(req);
     });
   });
+
+  if (deps.startCursor !== undefined) {
+    const startCursor = deps.startCursor;
+    server.once("listening", () => {
+      const address = server.address();
+      if (address !== null && typeof address === "object") startCursor(address.port);
+    });
+  }
 
   // Inbound transport policy: the post-construction tuning knobs and the
   // clientError handler that owns the responses those knobs produce.  One call —

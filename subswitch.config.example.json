@@ -61,6 +61,17 @@
       "maxSseEventBytes": 4194304,
       "maxAggregateBytes": 67108864,
       "allowInsecureBaseUrl": false
+    },
+    "cursor": {
+      "allowPaidModels": false,
+      "requestTimeoutMs": 600000,
+      "streamIdleTimeoutMs": 300000,
+      "maxRunOutputTokens": 32000,
+      "maxConversationTokens": 2000000,
+      "toolCallWindowMs": 150,
+      "maxConversations": 32,
+      "conversationIdleMs": 14400000,
+      "maxConcurrentRuns": 4
     }
   },
   "limits": {

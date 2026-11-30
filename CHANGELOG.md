@@ -21,6 +21,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   The code maps a Gemini quota reply with `RESOURCE_EXHAUSTED` from a generate request to HTTP 429 `rate_limit_error` for Claude Code.
   The fixed text is “Gemini has no quota for this request. Retry later.”
 
+- **Cursor CLI route for Claude Code (opt-in).** Set `providers.cursor` in your user
+  config and use `cursor:<model-id>` with your Cursor CLI sign-in. Models outside
+  the base pool need `providers.cursor.allowPaidModels: true`. The route supports
+  streamed and JSON replies and tool-result continuation. The Codex client does not
+  use this route. See [Cursor (CLI)](README.md#cursor-cli) for setup and limits.
 - Set `modelRedirects` in the user config to send an exact Claude Code model name to Codex, Kimi or Together.
   Run `subswitch doctor` before you restart the relay. Together rules require `metered: true`.
 

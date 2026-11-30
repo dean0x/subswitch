@@ -29,6 +29,7 @@ it("dispatches Keychain service, account, sign-in command and renewal mode to th
   const fields = withCredential<readonly string[]>(keychainCredential, {
     "oauth-file": () => ["file"],
     "api-key": () => ["key"],
+    "cli-signin": () => ["cli"],
     "native-keychain": ({ keychainService, keychainAccount, loginCommand, renewal }) =>
       [keychainService, keychainAccount, loginCommand, renewal],
   });
