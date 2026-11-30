@@ -156,6 +156,7 @@ Together and Kimi do not record limits for this rule. An ordinary 403 or 500 can
 If no fallback can serve after an Anthropic limit, the client gets the original Anthropic reply.
 The relay caps fallback cooldowns at one hour. A restart clears cooldowns and conversation pins.
 Use **one account per relay**. Two Anthropic sign-ins share the same cooldown for a source model.
+The fallback route has no live check yet. Tests and a simulated probe cover it.
 
 **Cost and context.** Each affected session can start a cold cache on the other provider.
 The target gets the full context apart from signed `thinking` and `redacted_thinking` blocks.

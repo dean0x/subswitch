@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   The relay skips that target until the cooldown ends. Together and Kimi do not record limits for this rule.
   An ordinary 403 or 500 can leave the same fallback eligible for the next request.
   The serve banner, doctor, health and logs show fallback details.
+  The fallback route has no live check yet. Tests and a simulated probe cover it.
 
 ### Fixed
 
