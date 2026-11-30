@@ -12,7 +12,7 @@ import { isPrivateFolder } from "./routing/state-dir.js";
 
 const MAX_PATH_ENTRIES = 1024;
 const MAX_BINARY_PARENT_DEPTH = 1024;
-const CLOSE_AFTER_KILL_MS = 500;
+export const CLOSE_AFTER_KILL_MS = 500;
 const MODELS_TIMEOUT_MS = 10_000;
 const MAX_MODELS_BYTES = 256 * 1024;
 const MAX_MODEL_IDS = 2000;

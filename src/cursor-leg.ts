@@ -13,7 +13,7 @@ import { cursorSystemDigest, cursorToolDigest, hashCursorHistory, matchCursorToo
   splitCursorResume } from "./cursor-history.js";
 import type { createCursorMcpPreflight } from "./cursor-mcp-list.js";
 import type { CursorRegistry } from "./cursor-registry.js";
-import type { CursorProcess, CursorRunner, WorkspaceDir } from "./cursor-runner.js";
+import { CLOSE_AFTER_KILL_MS, type CursorProcess, type CursorRunner, type WorkspaceDir } from "./cursor-runner.js";
 import { createCursorStream, type CursorToolRefusal } from "./cursor-stream.js";
 import { estimateCursorUsage, sumCursorUsage, type CursorTokenCounts, type CursorUsageRecorder, type CursorUsageSample } from "./cursor-usage.js";
 import type { prepareCursorWorkspaces } from "./cursor-workspace.js";
@@ -25,6 +25,8 @@ import { err, ok, type Result } from "./result.js";
 import { collectFrames, withLegLifecycle } from "./translated-leg.js";
 
 const MAX_REPLY_BYTES = 64 * 1024 * 1024;
+// Give the runner time to settle before the fallback timer fires.
+const MAX_STOP_WAIT_MS = CURSOR_KILL_GRACE_MS + CLOSE_AFTER_KILL_MS + 100;
 type Value<R> = R extends { readonly ok: true; readonly value: infer T } ? T : never;
 type PreparedRequest = Value<ReturnType<typeof prepareCursorRequest>>;
 type WorkspaceOwner = Value<Awaited<ReturnType<typeof prepareCursorWorkspaces>>>;
@@ -136,7 +138,7 @@ const observeRun = async (child: CursorProcess, model: string, wantStream: boole
     if (needsStopWait) {
       child.killGroup();
       let timer: NodeJS.Timeout | undefined;
-      const bound = new Promise<void>((resolve) => { timer = setTimeout(resolve, CURSOR_KILL_GRACE_MS + 100); });
+      const bound = new Promise<void>((resolve) => { timer = setTimeout(resolve, MAX_STOP_WAIT_MS); });
       try { await Promise.race([child.exited, bound]); }
       finally { clearTimeout(timer); }
     }
