@@ -387,9 +387,12 @@ describe("CLI models --json", () => {
     const watch = folders.configHome;
     const configPath = join(watch, "config.json");
     const authFile = join(watch, "auth.json");
+    const kimiCredentials = join(watch, "credentials");
+    const kimiAuthFile = join(kimiCredentials, "kimi-code.json");
     const binaryPath = join(watch, "agent");
-    await mkdir(watch);
+    await mkdir(kimiCredentials, { recursive: true, mode: 0o700 });
     await writeFile(authFile, "{}", { mode: 0o600 });
+    await writeFile(kimiAuthFile, "{}", { mode: 0o600 });
     await writeFile(binaryPath, "", { mode: 0o700 });
 
     let connections = 0;
@@ -409,11 +412,14 @@ describe("CLI models --json", () => {
       providers: {
         codex: { authFile, baseUrl: `${baseUrl}/backend-api/codex` },
         together: { baseUrl: `${baseUrl}/v1` },
+        kimi: { region: "mainland-cn", authFile: kimiAuthFile },
         cursor: { binaryPath },
       },
       modelRedirects: {
         "claude-haiku-5-5": { target: "codex:sol" },
-        "claude-sonnet-5-5": { primary: "anthropic", fallbacks: [{ target: "kimi:kimi-for-coding" }] },
+        "claude-sonnet-5-5": { primary: "anthropic", fallbacks: [
+          { target: "kimi:kimi-for-coding" }, { target: "together:fixture/model", metered: true },
+        ] },
       },
     }));
     const options = { env: { SUBSWITCH_CONFIG: configPath }, recordFsUnder: watch, offlineDarwin: true };
@@ -422,9 +428,19 @@ describe("CLI models --json", () => {
     assert.equal(result.code, 0, result.stderr);
     const calls = await readExecLog(folders);
     assert.ok(calls.includes(`fs.readFileSync ${configPath}`), "Record the config read in the JSON command");
-    assert.deepEqual(calls.filter(call => !call.endsWith(` ${configPath}`)), ["preload"]);
+    assert.deepEqual(calls.filter(call => !call.endsWith(` ${configPath}`)), ["preload"],
+      "The JSON command must not touch watched credentials or attempt to start Keychain");
     assert.equal(connections, 0);
     const parsed = z.record(z.string(), z.unknown()).parse(JSON.parse(result.stdout));
+    const redirects = z.array(z.object({ source: z.string(), status: z.string(), targets: z.array(z.unknown()) }))
+      .parse(parsed["modelRedirects"]);
+    assert.deepEqual(redirects.find(({ source }) => source === "claude-sonnet-5-5"), {
+      source: "claude-sonnet-5-5", status: "on",
+      targets: [
+        { provider: "kimi", id: "kimi-for-coding", metered: false },
+        { provider: "together", id: "fixture/model", metered: true },
+      ],
+    });
     assert.deepEqual(parsed["cursor"], {
       qualifier: "cursor:", active: true, allowPaidModels: false,
       basePool: ["composer-2.5", "cursor-grok-4.5-high", "cursor-grok-4.6-high"],
@@ -434,6 +450,7 @@ describe("CLI models --json", () => {
     const control = await runCliChild(folders, ["doctor"], options);
     const controlCalls = await readExecLog(folders);
     assert.ok(controlCalls.includes(`fs/promises.readFile ${authFile}`), control.stderr);
+    assert.ok(controlCalls.includes(`fs/promises.open ${kimiAuthFile}`), "Record the Kimi credential open in the control");
     assert.ok(controlCalls.includes("tls.connect"), "Record the stubbed provider TLS probe in the control");
     assert.ok(connections > 0, "Record the local relay probe in the control");
   });
