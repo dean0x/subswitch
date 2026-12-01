@@ -336,6 +336,40 @@ test("an overload probe caps Retry-After at 60 seconds without a new limit", asy
   ], [["primary", "first"], 60_000, observations]);
 });
 
+test("a non-limit recovery probe also caps the store backoff after a rejected 429", async () => {
+  const f = fixture(overloadRule);
+  await engage(f);
+  f.advance(60_000);
+  const probe = await f.start("start", "continue");
+  const hop = probe.head?.(overloadHead);
+  assert.ok(hop);
+  await hop({ replay: () => assert.fail("fallback available") });
+  f.advance(59_999);
+  assert.equal(f.quota.readiness(primaryScope), "exhausted");
+  f.advance(1);
+  assert.equal(f.quota.readiness(primaryScope), "eligible-for-retry");
+});
+
+test("a non-limit hop clears a prior limit pin but not a newer pin from a parallel turn", async () => {
+  for (const parallelLimit of [false, true]) {
+    const f = fixture(overloadRule);
+    await engage(f);
+    f.advance(60_000);
+    close((await f.start("another conversation")).res, 200);
+    const request = await f.start("start", "continue");
+    const hop = request.head?.(overloadHead);
+    assert.ok(hop);
+    if (parallelLimit) {
+      await engage(f);
+      f.advance(60_000);
+      close((await f.start("another conversation")).res, 200);
+    }
+    await hop({ replay: () => assert.fail("fallback available") });
+    await f.start("start", toolResult);
+    assert.equal(f.calls.at(-1), parallelLimit ? "first" : "primary");
+  }
+});
+
 test("a quota fault before fallback admission leaves the client on the origin reply", async () => {
   const f = fixture();
   const request = await f.start();

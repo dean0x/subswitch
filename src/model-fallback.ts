@@ -116,13 +116,15 @@ export const createFallbackCoordinator = ({ quota, clock, logger, forwardAnthrop
       }
 
       let key: string | undefined;
+      let priorPin: ReturnType<PinMap["get"]>;
       let boundary: boolean;
       let plan: readonly PlanEntry[];
       try {
         const view = fallbackView(parsed);
         key = conversationKey(view, rule.source);
         boundary = isBoundaryTurn(view);
-        plan = planAttempts({ rule, pin: key === undefined ? undefined : pins.get(key), boundary });
+        priorPin = key === undefined ? undefined : pins.get(key);
+        plan = planAttempts({ rule, pin: priorPin?.target, boundary });
       } catch {
         // A request too deep to hash must still reach the origin without a hook.
         reportPrimary();
@@ -160,7 +162,11 @@ export const createFallbackCoordinator = ({ quota, clock, logger, forwardAnthrop
           route: `${target.provider}:messages:${target.id}`, redirect: target.marker,
           fallbackTo: `${target.provider}:${target.id}`, attemptOrder,
         };
-        const watchLeg = watch(res, admission, () => { if (pin && key !== undefined) pins.set(key, target); });
+        const watchLeg = watch(res, admission, () => {
+          if (key === undefined) return;
+          if (pin) pins.set(key, target);
+          else if (priorPin !== undefined) pins.delete(key, priorPin);
+        });
         const observe: UpstreamFailureObserver = failure => {
           if (!watchLeg.active() || res.destroyed) return;
           try {
@@ -229,8 +235,7 @@ export const createFallbackCoordinator = ({ quota, clock, logger, forwardAnthrop
         } else {
           watchLeg.end(() => {
             if (!isCurrent(admission)) return;
-            const retryAt = transientRetryAt(rawHeaders, now);
-            admission.attempt.fail(retryAt === undefined ? undefined : Math.min(retryAt, now + MAX_TRANSIENT_RETRY_MS));
+            admission.attempt.fail(transientRetryAt(rawHeaders, now), now + MAX_TRANSIENT_RETRY_MS);
             warn(primary, trigger);
           });
         }

@@ -65,13 +65,13 @@ test("pins use 256-entry LRU order and expire after four hours idle", () => {
   const pins = new PinMap({ now: () => now, monotonic: () => now, random: () => 0.5 });
   for (let n = 0; n < 256; n++) pins.set(`key-${n}`, first);
   now = 1;
-  assert.equal(pins.get("key-0"), first);
+  assert.equal(pins.get("key-0")?.target, first);
   pins.set("key-256", second);
   assert.equal(pins.get("key-1"), undefined);
   now = 4 * 60 * 60 * 1000;
   assert.equal(pins.get("key-2"), undefined);
-  assert.equal(pins.get("key-0"), first);
-  assert.equal(pins.get("key-256"), second);
+  assert.equal(pins.get("key-0")?.target, first);
+  assert.equal(pins.get("key-256")?.target, second);
 });
 
 test("a close without a head cannot count as success", () => {

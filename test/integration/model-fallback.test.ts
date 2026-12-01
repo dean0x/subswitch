@@ -442,6 +442,24 @@ it("relays a transport failure with no hop when all triggers are on", async (t) 
   ], [502, SYNTHESIZED_MARKER, 1, 0, 0]);
 });
 
+it("returns the origin refusal of a tool result after an overload hop", async (t) => {
+  const toolReply = await readFile(new URL("../fixtures/response/tool-call-with-reasoning.sse", import.meta.url), "utf8");
+  const refused = '{"type":"error","error":{"type":"invalid_request_error","message":"fixture refusal"}}';
+  const rig = await fixture(t, {
+    redirects: withTriggers(allTriggers), codexReply: sseHandler(toolReply),
+    origin: (_req, res, _body, index) => index === 0 ? res.writeHead(529).end() : res.writeHead(400).end(refused),
+  });
+  const first = await rig.post();
+  assert.equal(first.status, 200);
+  const { content } = JSON.parse(first.body.toString()) as { content: Record<string, unknown>[] };
+  assert.ok(content.some(block => block["type"] === "tool_use" && block["id"] === "call_abc"));
+  const next = requestBody([...firstTurn, { role: "assistant", content },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "call_abc", content: "done" }] }]);
+  const reply = await rig.post(next);
+  assert.deepEqual([reply.status, reply.body.toString(), rig.anthropic.requests[1]?.body.toString(),
+    rig.codexUpstream.requests.length, rig.togetherUpstream.requests.length], [400, refused, next, 1, 0]);
+});
+
 it("relays the one fallback's failure after a non-limit head", async (t) => {
   const rig = await fixture(t, {
     redirects: withTriggers(allTriggers),

@@ -23,7 +23,7 @@ export const conversationKey = (view: TurnView | undefined, source: string): str
   view === undefined ? undefined : deriveConversationKey({ ...view, model: source });
 
 export class PinMap {
-  private readonly pins = new Map<string, { readonly target: FallbackTarget; readonly touched: number }>();
+  private readonly pins = new Map<string, { readonly target: FallbackTarget; touched: number }>();
 
   constructor(private readonly clock: RoutingClock, private readonly capacity = MAX_PINS, private readonly idleMs = PIN_IDLE_MS) {
     if (!Number.isInteger(capacity) || capacity < 1 || capacity > MAX_PINS ||
@@ -32,15 +32,16 @@ export class PinMap {
     }
   }
 
-  get(key: string): FallbackTarget | undefined {
+  get(key: string): { readonly target: FallbackTarget } | undefined {
     const pin = this.pins.get(key);
     if (pin === undefined) return undefined;
-    if (this.clock.monotonic() - pin.touched >= this.idleMs) {
-      this.delete(key);
-      return undefined;
-    }
-    this.set(key, pin.target);
-    return pin.target;
+    this.delete(key);
+    const now = this.clock.monotonic();
+    if (now - pin.touched >= this.idleMs) return undefined;
+    // A read refreshes LRU order but keeps the same pin. A new assignment replaces it.
+    pin.touched = now;
+    this.pins.set(key, pin);
+    return pin;
   }
 
   set(key: string, target: FallbackTarget): void {
@@ -52,7 +53,9 @@ export class PinMap {
     this.pins.set(key, { target, touched: this.clock.monotonic() });
   }
 
-  delete(key: string): boolean { return this.pins.delete(key); }
+  delete(key: string, expected?: { readonly target: FallbackTarget }): boolean {
+    return (expected === undefined || expected === this.pins.get(key)) && this.pins.delete(key);
+  }
 }
 
 export type FallbackEntry = { readonly kind: "fallback"; readonly target: FallbackTarget };

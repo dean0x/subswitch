@@ -74,6 +74,14 @@
       "maxConcurrentRuns": 4
     }
   },
+  "modelRedirects": {
+    "claude-opus-5-5": {
+      "primary": "anthropic",
+      "enabled": false,
+      "fallbacks": [{ "target": "codex:gpt-6.2-sol" }],
+      "triggers": ["limit", "overload"]
+    }
+  },
   "limits": {
     "maxBufferedBodyBytes": 33554432,
     "pingIntervalMs": 15000

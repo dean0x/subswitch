@@ -165,7 +165,9 @@ If Anthropic is still unavailable, that turn uses list order and can move from a
 
 Only a recognized Codex limit starts a cooldown for a ready fallback. The relay skips that target until the cooldown ends.
 Together and Kimi do not record limits for this rule. An ordinary 403 or 500 can leave the same fallback eligible for the next request.
-The relay caps fallback cooldowns at one hour. A restart clears cooldowns and conversation pins.
+The relay caps limit cooldowns at one hour. An ordinary `overload` or `server_error` reply starts no cooldown.
+If an Anthropic recovery probe gets either configured trigger, the relay waits at most 60 seconds before another probe can run.
+A restart clears cooldowns and conversation pins.
 
 Use **one account per relay**. Two Anthropic sign-ins share the same cooldown for a source model.
 The fallback route and the opt-in triggers have no live check yet. The Anthropic limit signature also has no live confirmation.
