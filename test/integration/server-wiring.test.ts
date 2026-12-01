@@ -611,6 +611,13 @@ describe("loadConfig — example config schema sync (PF-010)", () => {
       defaultConfig().anthropic.maxUpstreamSockets,
       "anthropic.maxUpstreamSockets in example must match real default",
     );
+    assert.deepStrictEqual(result.value.config.modelRedirects["review-with-fallback"], {
+      primary: "anthropic",
+      claudeModel: "claude-opus-5-5",
+      enabled: false,
+      fallbacks: [{ target: "codex:gpt-6.2-sol" }],
+      triggers: ["limit"],
+    });
   });
 });
 
