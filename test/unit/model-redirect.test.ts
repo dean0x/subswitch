@@ -1,7 +1,10 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { aliasesByProvider, loadConfig, providerConfigFor, type Config, type CredentialKindTable, type ProviderRuntimeConfig } from "../../src/config.js";
-import { buildRedirectTable, fallbackVerdict, redirectSummary, RedirectSummarySchema, redirectVerdict, type RedirectTable } from "../../src/model-redirect.js";
+import {
+  buildRedirectTable, createRedirectRuleResolver, fallbackVerdict, redirectSummary, RedirectSummarySchema, redirectVerdict,
+  type RedirectTable,
+} from "../../src/model-redirect.js";
 import { buildRoutingTable, MODEL_REGISTRY, resolveModel, type ModelEntry } from "../../src/models.js";
 import { decideRoute } from "../../src/router.js";
 import { TOGETHER_API_KEY_ENV, TOGETHER_KEYCHAIN_SERVICE } from "../../src/together-auth.js";
@@ -104,6 +107,47 @@ const targetFor = (table: RedirectTable, model = source) => {
   assert.ok(rule?.kind === "on");
   return rule;
 };
+
+describe("per-rule redirect resolution", () => {
+  it("resolves a disabled rule without adding it to the relay table", () => {
+    const config = parsedConfig(load({ [source]: { target: "codex:sol", enabled: false } }));
+    const rule = config.modelRedirects[source];
+    assert.ok(rule);
+    const resolve = createRedirectRuleResolver(id => providerConfigFor(config, id));
+    assert.deepEqual(resolve(source, rule), {
+      ok: true, value: { kind: "on", source, provider: "codex", id: "gpt-6.2-sol", metered: false,
+        marker: `${source}->codex:gpt-6.2-sol` },
+    });
+    assert.equal(tableFor(config.modelRedirects).match(source), undefined);
+  });
+
+  const primary = (...targets: string[]) => ({ primary: "anthropic", fallbacks: targets.map(target => ({ target })) });
+  const shadowRegistry = [{ id: "codex:shadow", provider: "together", gen: [] }] as const;
+  const cases = [
+    { code: "target_unqualified", rule: { target: "sol" }, message: "target must be qualified as provider:model" },
+    { code: "target_unresolved", rule: { target: "codex:absent" }, message: "target does not resolve to a model" },
+    { code: "target_provider_mismatch", rule: { target: "codex:shadow" }, message: "target resolves to a different provider", registry: shadowRegistry },
+    { code: "provider_inactive", rule: { target: "kimi:kimi-for-coding" }, message: "target provider is inactive" },
+    { code: "fallback_unsupported", rule: primary("cursor:composer-2.5"), message: "target does not support fallback", fallbackIndex: 0 },
+    { code: "redirect_unsupported", rule: { target: "cursor:composer-2.5" }, message: "target provider does not accept redirects" },
+    { code: "metered_opt_in_required", rule: primary("codex:sol", "together:fixture/model"), message: "target requires metered:true", fallbackIndex: 1 },
+    { code: "duplicate_target", rule: primary("codex:sol", "codex:gpt-6.2-sol"), message: "duplicate fallback target", fallbackIndex: 1 },
+  ];
+
+  for (const { code, rule: input, message, fallbackIndex, registry } of cases) {
+    it(`reports ${code} without a change to the load error text`, () => {
+      const config = parsedConfig(load({ [source]: input }, { providers: { cursor: {} } }));
+      const rule = config.modelRedirects[source];
+      assert.ok(rule);
+      const resolve = createRedirectRuleResolver(id => providerConfigFor(config, id), registry);
+      const path = fallbackIndex === undefined ? `modelRedirects.${source}` : `modelRedirects.${source}.fallbacks.${fallbackIndex}`;
+      const error = fallbackIndex === undefined ? { code } : { code, fallbackIndex };
+      assert.deepEqual(resolve(source, rule), { ok: false, error });
+      assert.deepEqual(resolve(source, { ...rule, enabled: false }), { ok: false, error });
+      assert.deepEqual(build(config, registry), { ok: false, error: [`${path}: ${message}`] });
+    });
+  }
+});
 
 describe("buildRedirectTable", () => {
   it("retains a disabled target without resolving it or reading provider config", () => {

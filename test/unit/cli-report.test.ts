@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
+import { z } from "zod";
 import { loadConfig, enumerateDestinations, providerConfigFor } from "../../src/config.js";
-import { formatProviderBanner, formatRedirectBanner, modelProviderRows } from "../../src/cli-report.js";
+import { cursorPolicy, formatProviderBanner, formatRedirectBanner, modelProviderRows, modelRedirectRows } from "../../src/cli-report.js";
 import { buildRedirectTable } from "../../src/model-redirect.js";
 import { keychainBackedCodex } from "../fixtures/native-keychain.js";
 
@@ -50,6 +51,60 @@ it("lists primary fallbacks in order and marks the metered target", () => {
   assert.deepEqual(built.value.rules.map(formatRedirectBanner), [
     "  redirect  claude-opus-5-5 → anthropic; fallbacks: together:fixture/fallback (metered), codex:gpt-6.2-sol",
   ]);
+});
+
+const targetRow = z.strictObject({ provider: z.string(), id: z.string(), metered: z.boolean() });
+const redirectRow = z.strictObject({
+  source: z.string(), kind: z.enum(["primary", "target"]), claudeModel: z.null(), enabled: z.boolean(),
+  triggers: z.union([z.tuple([z.literal("limit")]), z.tuple([])]), targets: z.array(targetRow),
+  status: z.enum(["on", "off", "invalid"]), reason: z.enum([
+    "ok", "disabled", "target_unqualified", "target_unresolved", "target_provider_mismatch", "provider_inactive",
+    "fallback_unsupported", "redirect_unsupported", "metered_opt_in_required", "duplicate_target",
+  ]),
+});
+
+const reportConfig = () => {
+  const loaded = loadConfig({ configPath: "fixture.json", env: {}, globalConfigPath: false,
+    readFile: () => JSON.stringify({
+      providers: {
+        codex: { authFile: "/fixture/private/auth.json", baseUrl: "https://upstream.example.test" },
+        cursor: { binaryPath: "/fixture/private/agent", allowPaidModels: true },
+      },
+      modelRedirects: {
+        "claude-opus-5-5": { primary: "anthropic", enabled: false, fallbacks: [
+          { target: "together:fixture/fallback", metered: true }, { target: "codex:sol" },
+        ] },
+        "claude-haiku-5-5": { target: "codex:astra" },
+        "claude-sonnet-5-5": { target: "codex:absent", enabled: false },
+      },
+    }) });
+  assert.ok(loaded.ok);
+  return loaded.value.config;
+};
+
+it("reports off, on and invalid rules with strict row and target shapes", () => {
+  const rows = modelRedirectRows(reportConfig());
+  assert.deepEqual(z.array(redirectRow).parse(rows), [
+    { source: "claude-opus-5-5", kind: "primary", claudeModel: null, enabled: false, triggers: ["limit"],
+      targets: [
+        { provider: "together", id: "fixture/fallback", metered: true },
+        { provider: "codex", id: "gpt-6.2-sol", metered: false },
+      ], status: "off", reason: "disabled" },
+    { source: "claude-haiku-5-5", kind: "target", claudeModel: null, enabled: true, triggers: [],
+      targets: [{ provider: "codex", id: "gpt-6.2-astra", metered: false }], status: "on", reason: "ok" },
+    { source: "claude-sonnet-5-5", kind: "target", claudeModel: null, enabled: false, triggers: [],
+      targets: [], status: "invalid", reason: "target_unresolved" },
+  ]);
+});
+
+it("keeps only public fields in the rule rows and Cursor policy", () => {
+  const config = reportConfig();
+  const rows = modelRedirectRows(config);
+  assert.ok(z.array(redirectRow).safeParse(rows).success);
+  assert.deepEqual(cursorPolicy(config), {
+    qualifier: "cursor:", active: true, allowPaidModels: true,
+    basePool: ["composer-2.5", "cursor-grok-4.5-high", "cursor-grok-4.6-high"],
+  });
 });
 
 it("lists model provider metadata without any Keychain fields", () => {

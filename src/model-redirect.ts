@@ -72,29 +72,44 @@ const FALLBACK_CAPABLE: CredentialKindTable<boolean> = {
 
 type ProviderConfigAccessor = (id: ProviderId) => ProviderRuntimeConfig;
 
+const REDIRECT_ERROR_MESSAGES = {
+  target_unqualified: "target must be qualified as provider:model",
+  target_unresolved: "target does not resolve to a model",
+  target_provider_mismatch: "target resolves to a different provider",
+  provider_inactive: "target provider is inactive",
+  fallback_unsupported: "target does not support fallback",
+  redirect_unsupported: "target provider does not accept redirects",
+  metered_opt_in_required: "target requires metered:true",
+  duplicate_target: "duplicate fallback target",
+} as const;
+
+type RedirectErrorCode = keyof typeof REDIRECT_ERROR_MESSAGES;
+type TargetErrorCode = Exclude<RedirectErrorCode, "duplicate_target">;
+type RedirectError = { readonly code: RedirectErrorCode; readonly fallbackIndex?: number };
+
 const resolveTarget = (
   target: string,
   meteredOptIn: true | undefined,
   routing: RoutingTable,
   providerConfig: ProviderConfigAccessor,
   fallback: boolean,
-): Result<ResolvedTarget, string> => {
+): Result<ResolvedTarget, TargetErrorCode> => {
   const colon = target.indexOf(":");
   const prefix = target.slice(0, colon);
   const provider = PROVIDER_IDS.find(id => id === prefix);
   if (colon < 1 || colon === target.length - 1 || provider === undefined)
-    return err("target must be qualified as provider:model");
+    return err("target_unqualified");
 
   const resolution = resolveModel(routing, target);
-  if (resolution.kind !== "resolved") return err("target does not resolve to a model");
-  if (resolution.target.provider !== provider) return err("target resolves to a different provider");
+  if (resolution.kind !== "resolved") return err("target_unresolved");
+  if (resolution.target.provider !== provider) return err("target_provider_mismatch");
 
   const runtime = providerConfig(provider);
-  if (!runtime.active) return err("target provider is inactive");
-  if (fallback && !withCredential(runtime, FALLBACK_CAPABLE)) return err("target does not support fallback");
-  if (!fallback && !withCredential(runtime, REDIRECTABLE)) return err("target provider does not accept redirects");
+  if (!runtime.active) return err("provider_inactive");
+  if (fallback && !withCredential(runtime, FALLBACK_CAPABLE)) return err("fallback_unsupported");
+  if (!fallback && !withCredential(runtime, REDIRECTABLE)) return err("redirect_unsupported");
   const metered = withCredential(runtime, METERED);
-  if (metered && meteredOptIn !== true) return err("target requires metered:true");
+  if (metered && meteredOptIn !== true) return err("metered_opt_in_required");
 
   return ok({ provider, id: resolution.target.id, metered });
 };
@@ -108,24 +123,39 @@ const resolveRule = (
   rule: ModelRedirectConfig,
   routing: RoutingTable,
   providerConfig: ProviderConfigAccessor,
-): Result<ActiveRule, string> => {
-  const path = `modelRedirects.${source}`;
+): Result<ActiveRule, RedirectError> => {
   if ("target" in rule) {
     const result = resolveTarget(rule.target, rule.metered, routing, providerConfig, false);
-    return result.ok ? ok({ kind: "on", source, ...withMarker(source, result.value) }) : err(`${path}: ${result.error}`);
+    return result.ok ? ok({ kind: "on", source, ...withMarker(source, result.value) }) : err({ code: result.error });
   }
 
   const fallbacks: FallbackTarget[] = [];
   for (const [index, entry] of rule.fallbacks.entries()) {
-    const entryPath = `${path}.fallbacks.${index}`;
     const result = resolveTarget(entry.target, entry.metered, routing, providerConfig, true);
-    if (!result.ok) return err(`${entryPath}: ${result.error}`);
+    if (!result.ok) return err({ code: result.error, fallbackIndex: index });
     const target = withMarker(source, result.value);
     if (fallbacks.some(previous => previous.provider === target.provider && previous.id === target.id))
-      return err(`${entryPath}: duplicate fallback target`);
+      return err({ code: "duplicate_target", fallbackIndex: index });
     fallbacks.push(target);
   }
   return ok({ kind: "primary", source, marker: `${source}->${rule.primary}`, fallbacks });
+};
+
+/** Resolve a parsed rule regardless of its enabled flag. Share the registry lookup across rules. */
+export const createRedirectRuleResolver = (
+  providerConfig: ProviderConfigAccessor,
+  registry: readonly ModelEntry[] = MODEL_REGISTRY,
+) => {
+  let routing: RoutingTable | undefined;
+  return (source: string, rule: ModelRedirectConfig): Result<ActiveRule, RedirectError> => {
+    routing ??= buildRoutingTable(registry, NO_ALIASES).table;
+    return resolveRule(source, rule, routing, providerConfig);
+  };
+};
+
+const formatRedirectError = (source: string, { code, fallbackIndex }: RedirectError): string => {
+  const path = fallbackIndex === undefined ? `modelRedirects.${source}` : `modelRedirects.${source}.fallbacks.${fallbackIndex}`;
+  return `${path}: ${REDIRECT_ERROR_MESSAGES[code]}`;
 };
 
 export const buildRedirectTable = (
@@ -137,7 +167,7 @@ export const buildRedirectTable = (
   const uncatalogued: string[] = [];
   const errors: string[] = [];
   const active = new Map<string, ActiveRule>();
-  let routing: RoutingTable | undefined;
+  const resolve = createRedirectRuleResolver(providerConfig, registry);
 
   for (const [source, rule] of Object.entries(config.modelRedirects)) {
     if (claudeModel(source) === undefined) uncatalogued.push(source);
@@ -146,10 +176,9 @@ export const buildRedirectTable = (
         : { kind: "off", source, primary: rule.primary, fallbackCount: rule.fallbacks.length });
       continue;
     }
-    routing ??= buildRoutingTable(registry, NO_ALIASES).table;
-    const result = resolveRule(source, rule, routing, providerConfig);
+    const result = resolve(source, rule);
     if (!result.ok) {
-      errors.push(result.error);
+      errors.push(formatRedirectError(source, result.error));
       continue;
     }
     rules.push(result.value);

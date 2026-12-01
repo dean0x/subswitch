@@ -7,7 +7,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { createColors } from "picocolors";
 import { type Config, type LoadConfigResult, aliasesByProvider, enumerateDestinations, loadConfig, providerConfigFor, DEFAULT_PORT } from "./config.js";
-import { formatProviderBanner, formatRedirectBanner, modelProviderRows } from "./cli-report.js";
+import { cursorPolicy, formatProviderBanner, formatRedirectBanner, modelProviderRows, modelRedirectRows } from "./cli-report.js";
 import { liveCursorCommandDeps, liveGeminiDeps, liveKimiStoreDeps, liveTogetherKeyReaderDeps, buildDeps, closeProviders, createProxyServer, listenServer, vetConfig } from "./server.js";
 import { CURSOR_ERRORS } from "./cursor-errors.js";
 import { CURSOR_MODEL_QUALIFIER, CURSOR_POOL_MODEL_IDS } from "./cursor-models.js";
@@ -559,6 +559,8 @@ const modelsJson = (result: LoadConfigResult, client: Client): void => {
     // endpoint — Anthropic (passthrough) first, then registered providers.  (ARCH-04)
     providers: modelProviderRows(enumerateDestinations(config)),
     models: rows,
+    modelRedirects: modelRedirectRows(config),
+    cursor: cursorPolicy(config),
   };
 
   const reverse = { kind: "models", schemaVersion: 2, client: "codex", subswitchVersion: SUBSWITCH_VERSION,
