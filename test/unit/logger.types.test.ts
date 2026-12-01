@@ -49,7 +49,7 @@ const fallbackFieldTypes = (): void => {
   type Fields = Pick<LogFields, "fallbackTo" | "fallbackReason" | "cooldownUntil">;
   type Expected = {
     readonly fallbackTo?: string;
-    readonly fallbackReason?: "limit" | "probe" | "returned" | "fallback_limit";
+    readonly fallbackReason?: "limit" | "overload" | "server_error" | "probe" | "returned" | "fallback_limit";
     readonly cooldownUntil?: number;
   };
   type Matches = [Fields, Expected] extends [Expected, Fields] ? true : false;

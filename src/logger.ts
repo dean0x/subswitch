@@ -18,7 +18,7 @@ export interface LogFields {
   /** Fixed value from the built rule; never request content. */
   readonly redirect?: string;
   readonly fallbackTo?: string;
-  readonly fallbackReason?: "limit" | "probe" | "returned" | "fallback_limit";
+  readonly fallbackReason?: "limit" | "overload" | "server_error" | "probe" | "returned" | "fallback_limit";
   readonly cooldownUntil?: number;
   readonly status?: number | null;
   readonly upstreamErrorType?: LoggedUpstreamErrorType;

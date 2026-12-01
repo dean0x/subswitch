@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { it, type TestContext } from "node:test";
 import { loadConfig } from "../../src/config.js";
 import { createConsoleLogger } from "../../src/logger.js";
+import { SYNTHESIZED_HEADER, SYNTHESIZED_MARKER } from "../../src/errors.js";
 import { createProxyServer, listenServer } from "../../src/server.js";
 import { buildTestDeps } from "../helpers/server-deps.js";
 import type { LimitObservation } from "../../src/limit-observation.js";
@@ -24,6 +25,8 @@ const source = "claude-opus-5-5";
 const codex = "codex:gpt-6.2-sol";
 const together = "together:fixture/fallback";
 const modelRedirects = { [source]: { primary: "anthropic", fallbacks: [{ target: codex }, { target: together, metered: true }] } };
+const allTriggers = ["limit", "overload", "server_error"] as const;
+const withTriggers = (triggers: readonly string[]) => ({ [source]: { ...modelRedirects[source], triggers } });
 const firstTurn = [{ role: "user", content: "fixture private prompt" }];
 const toolTurn = [...firstTurn,
   { role: "assistant", content: [{ type: "tool_use", id: "toolu_fixture", name: "Lookup", input: {} }] },
@@ -380,7 +383,7 @@ for (const [status, originHeaders] of [
   [429, { "anthropic-ratelimit-unified-overage-status": "rejected" }],
   [429, { "anthropic-ratelimit-unified-status": "allowed" }],
   [429, { "anthropic-ratelimit-unified-status": ["rejected", "allowed"] }],
-  [529, limitHeaders], [500, limitHeaders], [401, limitHeaders], [403, limitHeaders], [400, limitHeaders],
+  [529, limitHeaders], [500, limitHeaders], [503, limitHeaders], [401, limitHeaders], [403, limitHeaders], [400, limitHeaders],
 ] satisfies Array<[number, http.OutgoingHttpHeaders]>) {
   it(`relays non-trigger status ${status} with ${JSON.stringify(originHeaders)} unchanged`, async (t) => {
     const rig = await fixture(t, { origin: (_req, res) => res.writeHead(status, {
@@ -393,6 +396,65 @@ for (const [status, originHeaders] of [
     assert.deepEqual([rig.codexUpstream.requests.length, rig.togetherUpstream.requests.length], [0, 0]);
   });
 }
+
+for (const [status, reason] of [[529, "overload"], [500, "server_error"], [503, "server_error"]] as const) {
+  it(`hops on origin ${status} only when the rule opts into ${reason}`, async (t) => {
+    const origin: UpstreamHandler = (_req, res) => res.writeHead(status).end("plain origin body");
+    const other = reason === "overload" ? "server_error" : "overload";
+    const declined = await fixture(t, { origin, redirects: withTriggers(["limit", other]) });
+    assert.deepEqual([(await declined.post()).status, declined.codexUpstream.requests.length], [status, 0]);
+    const accepted = await fixture(t, { origin, redirects: withTriggers(["limit", reason]) });
+    assert.deepEqual([
+      (await accepted.post()).status,
+      accepted.anthropic.requests.length, accepted.codexUpstream.requests.length, accepted.togetherUpstream.requests.length,
+      accepted.logs.find(line => line.includes("event=model_fallback"))?.match(/fallbackReason=\w+/)?.[0],
+    ], [200, 1, 1, 0, `fallbackReason=${reason}`]);
+  });
+}
+
+for (const [name, status, path, body] of [
+  ["bad gateway", 502, "/v1/messages", requestBody()],
+  ["gateway timeout", 504, "/v1/messages", requestBody()],
+  ["successful head", 201, "/v1/messages", requestBody()],
+  ["SSE error", 200, "/v1/messages", requestBody()],
+  ["over-window request", 529, "/v1/messages", requestBody([{ role: "user", content: "x".repeat(1024) }])],
+  ["count_tokens", 529, "/v1/messages/count_tokens", requestBody()],
+] as const) {
+  it(`relays ${name} with all triggers on`, async (t) => {
+    const bytes = status === 200 ? 'event: error\ndata: {"type":"error"}\n\n' : "plain origin body";
+    const rig = await fixture(t, { window: 512, redirects: withTriggers(allTriggers), origin: (_req, res) =>
+      res.writeHead(status, { "content-type": status === 200 ? "text/event-stream" : "text/plain", "request-id": "origin-fixture" }).end(bytes) });
+    const reply = await rig.post(body, path);
+    assert.deepEqual([
+      reply.status, reply.body.toString(), reply.rawHeaders.includes("origin-fixture"),
+      rig.anthropic.requests[0]?.url, rig.anthropic.requests[0]?.body.toString(),
+      rig.anthropic.requests.length, rig.codexUpstream.requests.length, rig.togetherUpstream.requests.length,
+    ], [status, bytes, true, path, body, 1, 0, 0]);
+  });
+}
+
+it("relays a transport failure with no hop when all triggers are on", async (t) => {
+  const rig = await fixture(t, { redirects: withTriggers(allTriggers), origin: req => req.socket.destroy() });
+  const reply = await rig.post();
+  assert.deepEqual([
+    reply.status, reply.rawHeaders[reply.rawHeaders.indexOf(SYNTHESIZED_HEADER) + 1],
+    rig.anthropic.requests.length, rig.codexUpstream.requests.length, rig.togetherUpstream.requests.length,
+  ], [502, SYNTHESIZED_MARKER, 1, 0, 0]);
+});
+
+it("relays the one fallback's failure after a non-limit head", async (t) => {
+  const rig = await fixture(t, {
+    redirects: withTriggers(allTriggers),
+    origin: (_req, res) => res.writeHead(529).end("origin overload"),
+    codexReply: (_req, res) => res.writeHead(429, { "content-type": "application/json" })
+      .end(JSON.stringify({ error: { type: "usage_limit_reached" } })),
+  });
+  const reply = await rig.post();
+  assert.deepEqual([
+    reply.status, /"type":\s*"rate_limit_error"/.test(reply.body.toString()),
+    rig.anthropic.requests.length, rig.codexUpstream.requests.length, rig.togetherUpstream.requests.length,
+  ], [429, true, 1, 1, 0]);
+});
 
 it("does not apply the rule on messages subpaths, disabled rules, or Codex ingress", async (t) => {
   const rig = await fixture(t, { codexReply: (_req, res, body) => res.end(body) });

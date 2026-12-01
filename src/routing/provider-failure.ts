@@ -94,6 +94,9 @@ const retryAtFor = (fields: ReadonlyMap<string, string | null>, windows: readonl
   return retryAt === undefined ? undefined : Math.min(retryAt, now + MAX_FALLBACK_COOLDOWN_MS);
 };
 
+export const transientRetryAt = (rawHeaders: readonly string[], now: number): number | undefined =>
+  validatedRetryAt(readLimitHeaders(rawHeaders).get("retry-after") ?? null, now);
+
 export const fallbackRetryAt = (rawHeaders: readonly string[], now: number): number | undefined => {
   const fields = readLimitHeaders(rawHeaders);
   return retryAtFor(fields, rejectedWindows(fields), now);

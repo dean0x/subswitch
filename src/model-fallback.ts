@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import type { AnthropicForwarder, AnthropicForwardHooks } from "./anthropic-passthrough.js";
+import type { AnthropicForwarder, AnthropicForwardHooks, LimitReplyStatus } from "./anthropic-passthrough.js";
 import {
   conversationKey, decideOutcome, fallbackView, isBoundaryTurn, pickCandidate, PinMap, planAttempts,
   type FallbackEntry, type PlanEntry,
@@ -10,7 +10,7 @@ import type { ProviderId } from "./models.js";
 import type { ProviderHandler, UpstreamFailureObserver } from "./provider-handler.js";
 import { decideRoute } from "./router.js";
 import type { RoutingClock } from "./routing/clock.js";
-import { anthropicLimitFailure, MAX_FALLBACK_COOLDOWN_MS } from "./routing/provider-failure.js";
+import { anthropicLimitFailure, MAX_FALLBACK_COOLDOWN_MS, transientRetryAt } from "./routing/provider-failure.js";
 import { beginQuotaAttempt, fallbackScope, passthroughScope, recordScopeLimit, type QuotaAttempt } from "./routing/quota-attempt.js";
 import type { QuotaStore } from "./routing/quota-store.js";
 import type { AllowanceScope } from "./routing/routing-types.js";
@@ -44,6 +44,11 @@ type Admission = {
 };
 type Selection = { readonly kind: "fallback"; readonly target: FallbackTarget; readonly admission: Admission }
   | { readonly kind: "primary"; readonly admission?: Admission };
+
+const MAX_TRANSIENT_RETRY_MS = 60_000;
+const TRIGGER_STATUSES: Readonly<Record<PrimaryRedirect["triggers"][number], readonly LimitReplyStatus[]>> = {
+  limit: [429], overload: [529], server_error: [500, 503],
+};
 
 const canDispatch = (res: ServerResponse): boolean => !res.destroyed && !res.headersSent && !res.writableEnded;
 
@@ -150,12 +155,12 @@ export const createFallbackCoordinator = ({ quota, clock, logger, forwardAnthrop
         return admission === undefined ? undefined : { kind: "primary", admission };
       };
 
-      const dispatchFallback = async (target: FallbackTarget, admission: Admission, attemptOrder: number): Promise<"served" | "skipped" | "fault"> => {
+      const dispatchFallback = async (target: FallbackTarget, admission: Admission, attemptOrder: number, pin: boolean): Promise<"served" | "skipped" | "fault"> => {
         const state: FallbackReport = {
           route: `${target.provider}:messages:${target.id}`, redirect: target.marker,
           fallbackTo: `${target.provider}:${target.id}`, attemptOrder,
         };
-        const watchLeg = watch(res, admission, () => { if (key !== undefined) pins.set(key, target); });
+        const watchLeg = watch(res, admission, () => { if (pin && key !== undefined) pins.set(key, target); });
         const observe: UpstreamFailureObserver = failure => {
           if (!watchLeg.active() || res.destroyed) return;
           try {
@@ -196,7 +201,7 @@ export const createFallbackCoordinator = ({ quota, clock, logger, forwardAnthrop
         // A quota or credential check fault before dispatch uses the origin without a hook.
       }
       if (selection?.kind === "fallback") {
-        const result = await dispatchFallback(selection.target, selection.admission, 1);
+        const result = await dispatchFallback(selection.target, selection.admission, 1, true);
         if (result === "served") return;
         if (result === "fault") { res.destroy(); return; }
       }
@@ -208,16 +213,27 @@ export const createFallbackCoordinator = ({ quota, clock, logger, forwardAnthrop
         const unpinned = key !== undefined && pins.delete(key);
         if (state === "recovered" || unpinned) warn(primary, "returned");
       });
-      const onLimitReply: NonNullable<AnthropicForwardHooks["onLimitReply"]> = ({ rawHeaders }) => {
+      const onLimitReply: AnthropicForwardHooks["onLimitReply"] = ({ status, rawHeaders }) => {
         if (admission === undefined || !watchLeg.active() || !canDispatch(res)) return undefined;
+        const trigger = rule.triggers.find(candidate => TRIGGER_STATUSES[candidate].includes(status));
+        if (trigger === undefined) return undefined;
         const now = clock.now();
-        const failure = anthropicLimitFailure(rawHeaders, primaryScope, now);
-        if (failure === undefined) return undefined;
-        watchLeg.end(() => {
-          if (!isCurrent(admission)) return;
-          admission.attempt.limit(failure, { maxRetryAt: now + MAX_FALLBACK_COOLDOWN_MS });
-          if (!isCurrent(admission)) warn(primary, "limit", quota.cooldownUntil(primaryScope));
-        });
+        if (trigger === "limit") {
+          const failure = anthropicLimitFailure(rawHeaders, primaryScope, now);
+          if (failure === undefined) return undefined;
+          watchLeg.end(() => {
+            if (!isCurrent(admission)) return;
+            admission.attempt.limit(failure, { maxRetryAt: now + MAX_FALLBACK_COOLDOWN_MS });
+            if (!isCurrent(admission)) warn(primary, "limit", quota.cooldownUntil(primaryScope));
+          });
+        } else {
+          watchLeg.end(() => {
+            if (!isCurrent(admission)) return;
+            const retryAt = transientRetryAt(rawHeaders, now);
+            admission.attempt.fail(retryAt === undefined ? undefined : Math.min(retryAt, now + MAX_TRANSIENT_RETRY_MS));
+            warn(primary, trigger);
+          });
+        }
         // Do not reserve a hop until the forwarder has the full origin reply.
         if (pickCandidate(hops, runnable) === undefined) return undefined;
         let used = false;
@@ -231,7 +247,7 @@ export const createFallbackCoordinator = ({ quota, clock, logger, forwardAnthrop
             // A full store cannot admit the hop. Keep the captured origin reply.
           }
           if (hop === undefined) { replay(); return; }
-          const result = await dispatchFallback(hop.target, hop.admission, 2);
+          const result = await dispatchFallback(hop.target, hop.admission, 2, trigger === "limit");
           if (result === "served" || res.destroyed) return;
           if (res.headersSent) { res.destroy(); return; }
           reportPrimary();
@@ -242,7 +258,9 @@ export const createFallbackCoordinator = ({ quota, clock, logger, forwardAnthrop
       try {
         reportPrimary();
         if (admission?.attempt.probing) warn(primary, "probe");
-        if (admission !== undefined && hops.length > 0) hooks = { onLimitReply };
+        if (admission !== undefined && hops.length > 0) {
+          hooks = { onLimitReply, limitReplyStatuses: new Set(rule.triggers.flatMap(trigger => TRIGGER_STATUSES[trigger])) };
+        }
       } catch {
         watchLeg.end();
       }

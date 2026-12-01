@@ -24,9 +24,9 @@ const limit: ClassifiedFailure = {
   kind: "quota", status: 429, evidence: "unknown", windows: [], bodyTruncated: false, responseCommitted: false,
 };
 
-const fixture = () => {
+const fixture = (activeRule = rule, jitter = 0.5) => {
   let now = 0;
-  const clock = { now: () => now, monotonic: () => now, random: () => 0.5 };
+  const clock = { now: () => now, monotonic: () => now, random: () => jitter };
   const quota = new QuotaStore(clock);
   const warnings: LogFields[] = [];
   const calls: string[] = [];
@@ -53,8 +53,8 @@ const fixture = () => {
     const res = new ServerResponse(req);
     const reports: FallbackReport[] = [];
     const messages = [{ role: "user", content: text }, ...(continuation === undefined ? [] : [{ role: "user", content: continuation }])];
-    const parsed = { model: rule.source, messages };
-    await coordinator.run(req, res, rule, body ?? Buffer.from(JSON.stringify(parsed)), parsed, state => reports.push(state));
+    const parsed = { model: activeRule.source, messages };
+    await coordinator.run(req, res, activeRule, body ?? Buffer.from(JSON.stringify(parsed)), parsed, state => reports.push(state));
     return { res, reports, head: heads.get(res)?.onLimitReply };
   };
   return { quota, warnings, calls, unsigned, start, advance: (ms: number) => { now += ms; },
@@ -303,6 +303,37 @@ test("a non-limit probe error restores cooldown, but a close without a head free
   const failed = await f.start("start", "continue");
   close(failed.res, 500);
   assert.equal(f.quota.readiness(primaryScope), "exhausted");
+});
+
+const overloadRule: PrimaryRedirect = { ...rule, triggers: ["limit", "overload"] };
+const overloadHead = { status: 529, rawHeaders: ["Retry-After", "86400"] } as const;
+
+test("an overload hop starts no cooldown or pin and relays the next tool turn refusal", async () => {
+  const f = fixture(overloadRule);
+  const request = await f.start();
+  await request.head?.(overloadHead)?.({ replay: () => close(request.res, 529) });
+  const next = await f.start("start", toolResult);
+  await next.head?.({ status: 429, rawHeaders: [] })?.({ replay: () => close(next.res, 429) });
+  if (!next.res.headersSent) close(next.res, 429);
+  assert.deepEqual([
+    request.res.headersSent && request.res.statusCode,
+    f.quota.readiness(primaryScope), f.calls, next.res.headersSent && next.res.statusCode,
+  ], [200, "unknown", ["primary", "first", "primary"], 429]);
+});
+
+test("an overload probe caps Retry-After at 60 seconds without a new limit", async () => {
+  // A seeded observation gives a probe with no prior failures. The fixture's
+  // jitter gives a 48 s local backoff, so dropping Retry-After also fails.
+  const f = fixture(overloadRule, 0);
+  f.quota.observe(primaryScope, [{ id: "window", exhausted: true, observedAt: 0, source: "inference" }], 0);
+  const observations = f.quota.observations(primaryScope);
+  const request = await f.start();
+  await request.head?.({ ...overloadHead, rawHeaders: [...overloadHead.rawHeaders, ...trigger.rawHeaders] })?.({
+    replay: () => close(request.res, 529),
+  });
+  assert.deepEqual([
+    f.calls, f.quota.cooldownUntil(primaryScope), f.quota.observations(primaryScope),
+  ], [["primary", "first"], 60_000, observations]);
 });
 
 test("a quota fault before fallback admission leaves the client on the origin reply", async () => {
