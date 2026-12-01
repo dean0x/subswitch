@@ -250,7 +250,7 @@ it("keeps named primary health below 8 KiB at the caps", async (t) => {
 });
 
 for (const enabled of [true, false]) {
-  it(`does not forward a named rule before rewrite support, with enabled=${enabled}`, async (t) => {
+  it(`forwards a named rule with its configured Claude model, with enabled=${enabled}`, async (t) => {
     const upstream = await startFakeUpstream((_req, res) => res.writeHead(200).end("origin"));
     t.after(upstream.close);
     const proxy = await startSubswitch({ anthropic: { baseUrl: upstream.url }, modelRedirects: {
@@ -261,7 +261,7 @@ for (const enabled of [true, false]) {
       method: "POST", body: JSON.stringify({ model: "review" }), signal: t.signal,
     });
     await response.text();
-    assert.deepEqual([response.status, upstream.requests.length], [400, 0]);
+    assert.deepEqual([response.status, upstream.requests.map(req => req.body)], [200, [Buffer.from('{"model":"claude-opus-5-5"}')]]);
   });
 }
 
