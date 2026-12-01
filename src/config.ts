@@ -5,8 +5,11 @@ import { z } from "zod";
 import { type Result, ok, err } from "./result.js";
 import type { ProxyError } from "./errors.js";
 import type { LogLevel } from "./logger.js";
-import { isReservedAnthropicName, MODEL_REGISTRY, PROVIDER_IDS, type ProviderId, type AliasesByProvider } from "./models.js";
-import { validClaudeAlias } from "./claude-models.js";
+import {
+  buildRoutingTable, isReservedAnthropicName, MODEL_REGISTRY, PROVIDER_IDS, resolveModel,
+  type ProviderId, type AliasesByProvider,
+} from "./models.js";
+import { claudeModel, displayModelName, validClaudeAlias } from "./claude-models.js";
 import { AccessProfilesSchema, RoutesSchema, validateExplicitConfig } from "./routing/routing-config.js";
 import type { AccessProfile, RoutePolicy } from "./routing/routing-types.js";
 import { ownValue } from "./plain-object.js";
@@ -186,9 +189,8 @@ const AliasesSchema = z
   .default({});
 
 export const MAX_MODEL_REDIRECTS = 16;
-export const ModelRedirectSourceSchema = z.string()
-  .regex(/^[a-z0-9][a-z0-9._[\]-]{0,127}$/)
-  .refine(isReservedAnthropicName);
+const ModelRedirectKeySchema = z.string().regex(/^[a-z0-9][a-z0-9._[\]-]{0,127}$/);
+export const ModelRedirectSourceSchema = ModelRedirectKeySchema.refine(isReservedAnthropicName);
 export const ModelRedirectTargetSchema = z.string().min(1).max(200).regex(/^[A-Za-z0-9][A-Za-z0-9._/:-]*$/);
 
 export const MAX_MODEL_FALLBACKS = 3;
@@ -215,6 +217,7 @@ const ModelRedirectSchema = z.union([
     enabled: z.boolean().default(true),
     fallbacks: z.array(ModelFallbackEntrySchema).min(1).max(MAX_MODEL_FALLBACKS).readonly(),
     triggers: ModelFallbackTriggersSchema.prefault(["limit"]),
+    claudeModel: z.string().refine(id => claudeModel(id) !== undefined, { message: "must be a Claude catalog id" }).optional(),
   }),
 ]);
 
@@ -227,10 +230,21 @@ const ModelRedirectsSchema = z.unknown().superRefine((raw, ctx) => {
   const keys = Object.keys(raw);
   if (keys.length > MAX_MODEL_REDIRECTS) {
     ctx.addIssue({ code: "custom", message: `at most ${MAX_MODEL_REDIRECTS} rules are allowed` });
-  } else if (keys.some(key => !ModelRedirectSourceSchema.safeParse(key).success)) {
-    ctx.addIssue({ code: "custom", message: "each source must be a lower-case reserved Claude name of at most 128 characters" });
+  } else if (keys.some(key => !ModelRedirectKeySchema.safeParse(key).success)) {
+    ctx.addIssue({ code: "custom", message: "each source must start with a lower-case letter or digit and use at most 128 characters from a-z, 0-9, '.', '_', '[', ']', '-'" });
   }
-}).pipe(z.record(z.string(), ModelRedirectSchema)).default({});
+}).pipe(z.record(z.string(), ModelRedirectSchema)).superRefine((rules, ctx) => {
+  for (const [source, rule] of Object.entries(rules)) {
+    const reserved = isReservedAnthropicName(source);
+    if ("target" in rule) {
+      if (!reserved) ctx.addIssue({ code: "custom", path: [source], message: "a target rule requires a reserved Claude source" });
+    } else if (reserved && rule.claudeModel !== undefined) {
+      ctx.addIssue({ code: "custom", path: [source, "claudeModel"], message: "not allowed on a reserved source" });
+    } else if (!reserved && rule.claudeModel === undefined) {
+      ctx.addIssue({ code: "custom", path: [source, "claudeModel"], message: "required on a named source" });
+    }
+  }
+}).default({});
 
 const CodexProviderSchema = z
   .strictObject({
@@ -567,8 +581,6 @@ const FileConfigSchema = z.strictObject({
   for (const name of Object.keys(file.routes)) {
     if (Object.hasOwn(file.providers.codex.aliases, name) || Object.hasOwn(file.codexIngress.claude.aliases, name))
       ctx.addIssue({ code: "custom", message: `${name}: conflicting legacy/explicit declaration; remove the legacy alias to migrate` });
-    if (Object.hasOwn(file.modelRedirects, name))
-      ctx.addIssue({ code: "custom", path: ["modelRedirects", name], message: "source is also a routes key" });
   }
   for (const message of validateExplicitConfig(file.accessProfiles, file.routes, isLoopbackHost))
     ctx.addIssue({ code: "custom", message });
@@ -1263,6 +1275,28 @@ const PROJECT_REFUSED_KEYS: readonly string[] = [
   "codexIngress.claude.allowInsecureBaseUrl",
 ];
 
+const modelRedirectCollisions = (config: Config): readonly string[] => {
+  const sources = Object.keys(config.modelRedirects);
+  if (sources.length === 0) return [];
+  const { table } = buildRoutingTable(MODEL_REGISTRY, aliasesByProvider(config));
+  const errors: string[] = [];
+  for (const source of sources) {
+    const path = `modelRedirects.${source}`;
+    const resolution = resolveModel(table, source);
+    if (resolution.kind !== "unresolved") {
+      const name = resolution.kind === "resolved"
+        ? `${resolution.target.provider}:${displayModelName(resolution.target.id)}`
+        : source;
+      errors.push(`${path}: source collides with routing name ${name}`);
+    }
+    if (Object.hasOwn(config.codexIngress.claude.aliases, source))
+      errors.push(`${path}: source is also a Claude ingress alias (codexIngress.claude.aliases.${source})`);
+    if (config.routes !== undefined && Object.hasOwn(config.routes, source))
+      errors.push(`${path}: source is also a routes key (routes.${source})`);
+  }
+  return errors;
+};
+
 /**
  * Load subswitch.config.json (all fields optional) merged over defaults.
  *
@@ -1412,8 +1446,16 @@ export const loadConfig = (options: LoadConfigOptions = {}): Result<LoadConfigRe
   }
 
   const configuredProviders = detectConfiguredProviders(raw);
+  const config = resolveConfig(parsed.data, configuredProviders);
+  const collisions = modelRedirectCollisions(config);
+  if (collisions.length > 0) {
+    return err({
+      kind: "translate",
+      message: `invalid config: ${collisions.join("; ")} (sources: ${sources.map(source => source.path).join(" + ") || resolvedPath})`,
+    });
+  }
   return ok({
-    config: resolveConfig(parsed.data, configuredProviders),
+    config,
     configPaths: sources.map(source => source.path),
     configPath: !fileFound && loadedGlobal ? loadedGlobal : resolvedPath,
     fileFound: fileFound || loadedGlobal !== undefined,

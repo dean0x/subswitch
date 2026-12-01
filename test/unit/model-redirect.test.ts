@@ -11,6 +11,7 @@ import { TOGETHER_API_KEY_ENV, TOGETHER_KEYCHAIN_SERVICE } from "../../src/toget
 import { keychainBackedCodex } from "../fixtures/native-keychain.js";
 
 const source = "claude-opus-5-5";
+const namedPrimary = { primary: "anthropic", claudeModel: source, fallbacks: [{ target: "codex:sol" }] };
 const load = (modelRedirects: unknown, extra: Readonly<Record<string, unknown>> = {}) =>
   loadConfig({ configPath: "fixture.json", env: {}, readFile: () => JSON.stringify({ ...extra, modelRedirects }) });
 
@@ -67,12 +68,15 @@ describe("modelRedirects config", () => {
 
   for (const [name, key] of Object.entries({
     "overlong source": `claude-${"x".repeat(122)}`,
-    "non-Claude source": "gpt-6.2-sol",
     "source with upper-case letters": "claude-Opus-5-5",
     "source with a line break": "claude-opus-5-5\n",
+    "source with a qualifier": "codex:sol",
     "source named __proto__": "__proto__",
   })) {
-    it(`rejects a ${name}`, () => assertInvalid({ [key]: { target: "codex:sol" } }, /modelRedirects:.*source/));
+    it(`rejects a ${name} before it parses the rule`, () => assertInvalid(
+      { [key]: namedPrimary },
+      /modelRedirects: each source must start with a lower-case letter or digit and use at most 128 characters/,
+    ));
   }
 
   it("rejects seventeen rules", () => {
@@ -86,6 +90,63 @@ describe("modelRedirects config", () => {
     assert.ok(!result.ok && result.error.kind === "translate");
     assert.match(result.error.message, /modelRedirects\.claude-opus-5-5:.*routes/);
   });
+});
+
+describe("named modelRedirects config", () => {
+  it("loads a 128-character named source with a catalog Claude model", () => {
+    const key = `0review_agent.${"x".repeat(109)}-[1m]`;
+    const result = load({ [key]: namedPrimary });
+    assert.deepEqual(result.ok ? result.value.config.modelRedirects : result.error.message, {
+      [key]: { ...namedPrimary, enabled: true, triggers: ["limit"] },
+    });
+  });
+
+  it("keeps an own constructor source without a prototype match", () => {
+    const result = load({ constructor: { ...namedPrimary, enabled: false } }, explicitRoute);
+    assert.deepEqual(result.ok ? result.value.config.modelRedirects : result.error.message, {
+      constructor: { ...namedPrimary, enabled: false, triggers: ["limit"] },
+    });
+  });
+
+  it("refuses claudeModel on a reserved source", () => {
+    assertInvalid({ [source]: namedPrimary }, /modelRedirects\.claude-opus-5-5\.claudeModel:.*not allowed on a reserved source/);
+  });
+
+  it("requires claudeModel on a named source", () => {
+    const rule = { primary: "anthropic", fallbacks: namedPrimary.fallbacks };
+    assertInvalid({ review: rule }, /modelRedirects\.review\.claudeModel:.*required on a named source/);
+  });
+
+  for (const [name, claudeModel] of Object.entries({
+    "tier word": "sonnet",
+    "bracket form": "claude-opus-5-5[1m]",
+    "non-catalog id": "claude-unknown",
+  })) {
+    it(`refuses a ${name} as claudeModel`, () => {
+      assertInvalid({ review: { ...namedPrimary, claudeModel } }, /modelRedirects\.review\.claudeModel:.*catalog id/);
+    });
+  }
+
+  it("refuses a named source on a target rule", () => {
+    assertInvalid({ review: { target: "codex:sol" } }, /modelRedirects\.review:.*target rule requires a reserved Claude source/);
+  });
+
+  const routes = { review: explicitRoute.routes[source] };
+  const cases = [
+    ["registry id", "gpt-6.2-sol", {}, "codex:gpt-6.2-sol"],
+    ["family", "sol", {}, "codex:gpt-6.2-sol"],
+    ["Claude ingress alias", "review", { codexIngress: { claude: { aliases: { review: source } } } }, "codexIngress.claude.aliases.review"],
+    ["route id", "review", { ...explicitRoute, routes }, "routes.review"],
+  ] as const;
+  for (const [name, key, extra, conflict] of cases) {
+    for (const enabled of [true, false]) {
+      it(`refuses a ${name} collision with enabled=${enabled}`, () => {
+        const result = load({ [key]: { ...namedPrimary, enabled } }, extra);
+        const message = result.ok ? "accepted" : result.error.message;
+        assert.ok(message.includes(`modelRedirects.${key}:`) && message.includes(conflict), message);
+      });
+    }
+  }
 });
 
 const parsedConfig = (result: ReturnType<typeof loadConfig>): Config => {
