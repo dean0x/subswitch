@@ -5,7 +5,8 @@ import { createRawHttpForwarder, type PassthroughOptions as RawOptions, type For
 export type { ForwardedBody, LimitReplyStatus, Takeover } from "./raw-http-passthrough.js";
 export type PassthroughOptions = Omit<RawOptions, "errorBody" | "logPath" | "events">;
 export type AnthropicForwardHooks = LimitReplyHooks;
-export type AnthropicForwarder = ((req: IncomingMessage, res: ServerResponse, body?: ForwardedBody, hooks?: AnthropicForwardHooks) => void) & { close?(): void };
+export type AnthropicForwarder = ((req: IncomingMessage, res: ServerResponse, body?: ForwardedBody,
+  hooks?: AnthropicForwardHooks, rawHeaders?: readonly string[]) => void) & { close?(): void };
 
 /** Existing Claude-facing transport, with its original errors and connect-only timeout. */
 export const createAnthropicForwarder = (options: PassthroughOptions): AnthropicForwarder => {
@@ -16,8 +17,8 @@ export const createAnthropicForwarder = (options: PassthroughOptions): Anthropic
     logPath: (req) => req.url ?? "/",
     events: { timeout: "anthropic_upstream_timeout", error: "anthropic_upstream_error" },
   });
-  const forward: AnthropicForwarder = (req, res, body, hooks) =>
-    raw(req, res, body, undefined, undefined, hooks && {
+  const forward: AnthropicForwarder = (req, res, body, hooks, rawHeaders) =>
+    raw(req, res, body, undefined, rawHeaders, hooks && {
       onLimitReply: hooks.onLimitReply, limitReplyStatuses: hooks.limitReplyStatuses,
     });
   return Object.assign(forward, { close: raw.close });

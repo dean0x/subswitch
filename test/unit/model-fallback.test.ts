@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { IncomingMessage, ServerResponse } from "node:http";
 import { Socket } from "node:net";
 import { test } from "node:test";
-import type { AnthropicForwardHooks } from "../../src/anthropic-passthrough.js";
+import type { AnthropicForwardHooks, ForwardedBody } from "../../src/anthropic-passthrough.js";
 import type { LogFields } from "../../src/logger.js";
 import { createFallbackCoordinator, type FallbackReport } from "../../src/model-fallback.js";
 import type { PrimaryRedirect } from "../../src/model-redirect.js";
@@ -30,34 +30,46 @@ const fixture = (activeRule = rule, jitter = 0.5) => {
   const quota = new QuotaStore(clock);
   const warnings: LogFields[] = [];
   const calls: string[] = [];
+  const forwards: { body: ForwardedBody | undefined; rawHeaders: readonly string[] | undefined; hasHook: boolean }[] = [];
+  const hops: { id: string; body: Buffer; parsed: unknown }[] = [];
   const unsigned = new Set<string>();
   let reply = (res: ServerResponse, _observe?: UpstreamFailureObserver): void => close(res, 200);
-  const handleMessages = async (_req: IncomingMessage, res: ServerResponse, _body: Buffer, _parsed: unknown,
+  const handleMessages = async (_req: IncomingMessage, res: ServerResponse, body: Buffer, parsed: unknown,
     id: string, observe?: UpstreamFailureObserver): Promise<void> => {
     calls.push(id);
+    hops.push({ id, body, parsed });
     reply(res, observe);
   };
   const heads = new WeakMap<ServerResponse, AnthropicForwardHooks>();
   const coordinator = createFallbackCoordinator({ quota, clock, signedIn: provider => !unsigned.has(provider),
     logger: { log: (level, event, fields) => { if (level === "warn" && event === "model_fallback" && fields) warnings.push(fields); } },
-    forwardAnthropic: (_req, res, _body, hooks) => { calls.push("primary"); if (hooks) heads.set(res, hooks); },
+    forwardAnthropic: (_req, res, body, hooks, rawHeaders?: readonly string[]) => {
+      calls.push("primary");
+      forwards.push({ body, rawHeaders, hasHook: hooks !== undefined });
+      if (hooks) heads.set(res, hooks);
+    },
     providers: {
       codex: { handleMessages }, kimi: { handleMessages }, together: { handleMessages },
       cursor: { handleMessages }, gemini: { handleMessages },
     },
   });
-  const start = async (text: unknown = "start", continuation?: unknown, url = "/v1/messages", body?: Buffer) => {
+  const start = async (text: unknown = "start", continuation?: unknown, url = "/v1/messages", body?: Buffer, options?: {
+    rule?: PrimaryRedirect;
+    method?: string;
+    anthropic?: { bytes: Buffer; rawHeaders: readonly string[] };
+  }) => {
     const req = new IncomingMessage(new Socket());
-    req.method = "POST";
+    req.method = options?.method ?? "POST";
     req.url = url;
     const res = new ServerResponse(req);
     const reports: FallbackReport[] = [];
+    const selected = options?.rule ?? activeRule;
     const messages = [{ role: "user", content: text }, ...(continuation === undefined ? [] : [{ role: "user", content: continuation }])];
-    const parsed = { model: activeRule.source, messages };
-    await coordinator.run(req, res, activeRule, body ?? Buffer.from(JSON.stringify(parsed)), parsed, state => reports.push(state));
+    const parsed = { model: selected.source, messages };
+    await coordinator.run(req, res, selected, body ?? Buffer.from(JSON.stringify(parsed)), parsed, state => reports.push(state), options?.anthropic);
     return { res, reports, head: heads.get(res)?.onLimitReply };
   };
-  return { quota, warnings, calls, unsigned, start, advance: (ms: number) => { now += ms; },
+  return { quota, warnings, calls, unsigned, start, forwards, hops, advance: (ms: number) => { now += ms; },
     setReply: (handler: typeof reply) => { reply = handler; } };
 };
 
@@ -178,6 +190,43 @@ test("an out-of-scope path forwards without a hook even during cooldown", async 
   const result = await f.start("start", undefined, "/v1/messages/count_tokens");
   assert.equal(result.head, undefined);
   assert.deepEqual(f.calls, ["primary"]);
+});
+
+const namedRule = { ...rule, source: "review-agent", claudeModel: "claude-opus-5-5" };
+const anthropic = { bytes: Buffer.from('{"model":"claude-opus-5-5","messages":[{"role":"user","content":"start"}]}'),
+  rawHeaders: ["Anthropic-Beta", "feature", "content-length", "75"] };
+
+for (const [method, path, hasHook] of [
+  ["POST", "/v1/messages", true],
+  ["POST", "/v1/messages/count_tokens", false],
+  ["GET", "/v1/messages", false],
+] as const) {
+  test(`${method} ${path} forwards the supplied primary body and headers`, async () => {
+    const f = fixture(namedRule);
+    const { res } = await f.start("start", undefined, path, undefined, { method, anthropic });
+    close(res, 200);
+    assert.deepEqual(f.forwards, [{ body: { kind: "complete", bytes: anthropic.bytes }, rawHeaders: anthropic.rawHeaders, hasHook }]);
+  });
+}
+
+test("a named fallback hop receives the original bytes, parsed body and target id", async () => {
+  const f = fixture(namedRule);
+  const original = Buffer.from(' { "model":"review-agent", "messages":[{"role":"user","content":"start"}] }');
+  const { res, head } = await f.start("start", undefined, undefined, original, { anthropic });
+  await head?.(trigger)?.({ replay: () => close(res, 429) });
+  assert.deepEqual(f.hops, [{ body: original, parsed: { model: "review-agent", messages: [{ role: "user", content: "start" }] }, id: "first" }]);
+});
+
+test("named sources on the same Claude model do not share a conversation pin", async () => {
+  const f = fixture(namedRule);
+  f.unsigned.add(first.provider);
+  await engage(f);
+  f.unsigned.delete(first.provider);
+  f.advance(60_000);
+  const other = await f.start("start", toolResult, undefined, undefined, { rule: { ...namedRule, source: "survey-agent" } });
+  close(other.res, 200);
+  await f.start("start", toolResult);
+  assert.deepEqual(f.calls, ["primary", "second", "primary", "second"]);
 });
 
 test("a conversation key fault cannot start a fallback or stop the origin relay", async () => {
