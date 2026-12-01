@@ -32,7 +32,10 @@ import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { toAnthropicErrorBody, SYNTHESIZED_HEADER, SYNTHESIZED_MARKER } from "./errors.js";
 import { applyInboundPolicy, hostGateVerdict, SERVER_TUNING } from "./inbound-policy.js";
 import { type Result, ok, err } from "./result.js";
-import { buildRedirectTable, redirectSummary, redirectTargets, redirectVerdict, type PrimaryRedirectState, type RedirectTable } from "./model-redirect.js";
+import {
+  buildRedirectTable, nonDefaultTriggers, redirectSummary, redirectTargets, redirectVerdict,
+  type PrimaryRedirectState, type RedirectTable,
+} from "./model-redirect.js";
 import { createFallbackCoordinator, type FallbackCoordinator } from "./model-fallback.js";
 import {
   aliasesByProvider, enumerateDestinations, withCredential, codexCredentialFor, isLoopbackHost, providerConfigFor,
@@ -502,8 +505,14 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
   const resolveClaude = claudeResolver(config.codexIngress.claude.aliases);
   if (resolveClaude.rejectedAliases.length) return err(`Invalid Claude aliases: ${resolveClaude.rejectedAliases.join(", ")}`);
   for (const rule of redirects.value.rules) {
+    const triggers = nonDefaultTriggers(rule.kind === "primary" ? rule.triggers : undefined);
     for (const target of redirectTargets(rule)) {
-      if (target.metered) logger.log("warn", "model_redirect_metered", { model: target.marker });
+      if (target.metered) {
+        logger.log("warn", "model_redirect_metered", {
+          model: target.marker,
+          ...(triggers === undefined ? {} : { triggers }),
+        });
+      }
     }
   }
   for (const model of redirects.value.uncatalogued) logger.log("warn", "model_redirect_source_not_catalog", { model });

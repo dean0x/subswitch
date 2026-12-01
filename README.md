@@ -1671,7 +1671,7 @@ Check `redirect` to identify the match.
 |-------|-------|--------|-------|
 | `request_complete` | `info` | path, route, model, redirect, attemptOrder, fallbackTo, status, latencyMs | The relay logs this once per request that gets response headers. `attemptOrder` and `fallbackTo` apply to primary rules. |
 | `client_disconnected` | `info` | path, route, model, redirect, latencyMs | The relay logs this instead of `request_complete` if the client disconnects before the relay sends response headers. It omits `status`. |
-| `model_redirect_metered` | `warn` | model | At startup, the relay logs one warning for each active metered target. `model` has the form `source->provider:id`. |
+| `model_redirect_metered` | `warn` | model, triggers (optional) | At startup, the relay logs one warning for each active metered target. `model` has the form `source->provider:id`. For a `primary` rule with non-default triggers, `triggers` lists them with commas, for example `limit,server_error`. |
 | `model_redirect_source_not_catalog` | `warn` | model | At startup, the relay logs each rule source that is not in the Claude catalog. |
 | `model_redirect_unsniffed` | `warn` | path | A `target` rule is on, but the prefix of a body above the buffer limit does not identify a model. |
 | `model_fallback` | `warn` | route, redirect, attemptOrder, fallbackTo, fallbackReason, cooldownUntil | The primary hits a configured trigger or recovers, a recovery probe starts, or a fallback hits a limit. |

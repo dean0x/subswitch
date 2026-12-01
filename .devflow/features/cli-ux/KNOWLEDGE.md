@@ -283,7 +283,9 @@ The `cursorPolicy` helper reports config and the compiled base pool, not a live 
 
 An older CLI can detect a newer relay but cannot verify its live redirect rules if health includes `triggers`. Its strict schema rejects the extra field.
 
-**Request path.** `server.ts` matches the exact request model name against the table. A match skips explicit routes and aliases. A direct rule selects its provider and sets the `redirect` log field to `source->provider:id`. A primary rule keeps Anthropic first. If the route does not match the rule, the relay returns a 400 and logs `redirect_refused`. An over-window body with no detected model logs `model_redirect_unsniffed` only if a direct rule is on. The relay logs `model_redirect_metered` at startup for each active metered target. See the codex-leg knowledge base for the fallback checks.
+**Request path.** `server.ts` matches the exact request model name against the table. A match skips explicit routes and aliases. A direct rule selects its provider and sets the `redirect` log field to `source->provider:id`. A primary rule keeps Anthropic first. If the route does not match the rule, the relay returns a 400 and logs `redirect_refused`. An over-window body with no detected model logs `model_redirect_unsniffed` only if a direct rule is on. See the codex-leg knowledge base for the fallback checks.
+
+**Startup warning.** The relay logs `model_redirect_metered` for each active metered target. `model` has the form `source->provider:id`. For a `primary` rule with non-default triggers, `triggers` lists them with commas.
 
 **`npm run probe:redirect` (`e2e/gates/redirect-live-check.ts`).** It shares the gate helpers (`confirmLive`, `parseArguments`, `prepareClientFolder`, `freePort`, `privateFolder`) with `probe:kimi` in `e2e/gates/live-check-shared.ts`.
 - `--live`: refuses under `CI` or `GITHUB_ACTIONS`, without a TTY on stdin and stdout, and without the typed cap phrase (`CAP_PHRASE`). With no other flag, the evidence folder is `e2e/gates`.

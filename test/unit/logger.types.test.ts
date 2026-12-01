@@ -46,10 +46,11 @@ const redirectFieldType = (): void => {
 void redirectFieldType;
 
 const fallbackFieldTypes = (): void => {
-  type Fields = Pick<LogFields, "fallbackTo" | "fallbackReason" | "cooldownUntil">;
+  type Fields = Pick<LogFields, "fallbackTo" | "fallbackReason" | "triggers" | "cooldownUntil">;
   type Expected = {
     readonly fallbackTo?: string;
     readonly fallbackReason?: "limit" | "overload" | "server_error" | "probe" | "returned" | "fallback_limit";
+    readonly triggers?: readonly ("limit" | "overload" | "server_error")[];
     readonly cooldownUntil?: number;
   };
   type Matches = [Fields, Expected] extends [Expected, Fields] ? true : false;

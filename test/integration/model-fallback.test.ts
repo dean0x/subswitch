@@ -101,6 +101,18 @@ it("serves a rejected origin 429 through the canonical fallback and logs only ro
   ]);
 });
 
+for (const { name, triggers, suffix } of [
+  { name: "non-default", triggers: ["limit", "server_error"], suffix: " triggers=limit,server_error" },
+  { name: "default", triggers: ["limit"], suffix: "" },
+]) {
+  it(`logs the metered startup warning with ${name} configured triggers`, async (t) => {
+    const { logs } = await fixture(t, { redirects: withTriggers(triggers) });
+    assert.deepEqual(logs.filter(line => line.includes("event=model_redirect_metered")), [
+      `level=warn event=model_redirect_metered model=${source}->${together}${suffix}`,
+    ]);
+  });
+}
+
 it("uses the canonical fallback model in a streamed reply", async (t) => {
   const rig = await fixture(t);
   const body = JSON.stringify({ model: source, max_tokens: 64, messages: firstTurn, stream: true });
