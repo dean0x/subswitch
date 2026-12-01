@@ -134,35 +134,54 @@ For each paid entry, set its own `"metered": true`. Do not set `metered` on the 
 Kimi requires `providers.kimi`. The relay refuses Anthropic, Cursor, and Gemini as fallback targets.
 Set `"enabled": false` on the rule to turn it off.
 
-**One trigger.** An Anthropic HTTP 429 must have a unified status header with the value `rejected`.
-The accepted headers are `anthropic-ratelimit-unified-status` and the `-5h-status`, `-7d-status`,
-`-7d-sonnet-status` and `-7d-opus-status` forms of that prefix.
-If the reply has more than one accepted status, all values must be `rejected`.
-This signature has no live confirmation yet. If it does not match, the relay does not start a fallback.
-A generic 429, overload, blocked model, transport error or error in a 200 stream does not start a fallback.
-A fallback also requires a complete `POST /v1/messages` body and must start before the reply reaches the client.
-Larger request bodies, `count_tokens` and other `/v1/messages` paths go to Anthropic as usual.
-If a limit reply exceeds 64 KiB, the relay sends the original reply to the client.
+**Triggers.** The default is `["limit"]`. Set `triggers` on a `primary` rule to opt in to other Anthropic replies.
+Each list must include `limit`. Use only these values, with no duplicates:
 
-**Order and return.** A new conversation tries Anthropic first. On a limit, the relay tries the fallback list in order.
+- `limit`: HTTP 429 with at least one accepted unified status header. All accepted values in the reply must be `rejected`.
+  The accepted headers are `anthropic-ratelimit-unified-status` and the `-5h-status`, `-7d-status`,
+  `-7d-sonnet-status` and `-7d-opus-status` forms of that prefix.
+- `overload`: HTTP 529 only.
+- `server_error`: HTTP 500 or 503 only.
+
+For example, use `"triggers": ["limit", "overload"]` to add HTTP 529.
+A generic 429, blocked-model refusal, HTTP 502 or 504, transport error or error in a 200 stream does not start a fallback.
+A hop requires a complete `POST /v1/messages` body and must start before the reply reaches the client.
+Larger request bodies, `count_tokens` and other `/v1/messages` paths go to Anthropic as usual.
+If the Anthropic reply exceeds 64 KiB, the relay sends the original reply to the client.
+
+**Order and return.** A new conversation tries Anthropic first. If a trigger matches, the relay checks the fallback list in order.
 It skips targets in cooldown, targets with a probe in progress, and targets that do not pass the dispatch checks.
-After a fallback succeeds, the next tool turn tries that target first.
+If no fallback can serve, the client gets the original Anthropic reply.
+If a fallback returns an error, the client gets that error without another hop.
+After a non-limit hop returns an error, the client does not get the original Anthropic error.
+The client does not run its overload retry for the original error.
+
+After a successful limit hop, the next tool turn tries that target first.
+A hop for `overload` or `server_error` does not pin the conversation to the fallback target.
+The next tool turn can return to Anthropic.
+If Anthropic refuses that turn as invalid, the relay returns the refusal and the subagent run ends.
 A new user text turn with no tool result tries Anthropic again if it is ready or can accept a recovery probe.
-If Anthropic is still unavailable, that turn uses list order. It can move from a later fallback to an earlier one.
-If all fallbacks are skipped, the relay uses Anthropic.
-The relay returns the fallback error without another hop.
+If Anthropic is still unavailable, that turn uses list order and can move from a later fallback to an earlier one.
+
 Only a recognized Codex limit starts a cooldown for a ready fallback. The relay skips that target until the cooldown ends.
 Together and Kimi do not record limits for this rule. An ordinary 403 or 500 can leave the same fallback eligible for the next request.
-If no fallback can serve after an Anthropic limit, the client gets the original Anthropic reply.
 The relay caps fallback cooldowns at one hour. A restart clears cooldowns and conversation pins.
-Use **one account per relay**. Two Anthropic sign-ins share the same cooldown for a source model.
-The fallback route has no live check yet. Tests and a simulated probe cover it.
 
-**Cost and context.** Each affected session can start a cold cache on the other provider.
+Use **one account per relay**. Two Anthropic sign-ins share the same cooldown for a source model.
+The fallback route and the opt-in triggers have no live check yet. The Anthropic limit signature also has no live confirmation.
+Tests cover the opt-in triggers. Tests and a simulated probe cover the limit path.
+
+**Cost and context.** An HTTP 500 or 503 can follow a full inference. The same request can run twice.
+A metered fallback bills each hop it serves.
+Each affected session can start a cold cache on the other provider.
 The target gets the full context apart from signed `thinking` and `redacted_thinking` blocks.
 A paid target can charge for that full input and its output. See [Together spend](#together-spend).
-The fallback reply names the target model. The serve banner and `subswitch doctor` list the targets in order.
-Health shows the number of targets and the Anthropic state, but not the target IDs.
+
+**Reports.** The fallback reply names the target model.
+The serve banner and `subswitch doctor` list the targets in order for enabled file rules.
+Both show triggers only if the list differs from the default.
+Health shows the number of targets, the Anthropic state and non-default triggers, but not the target IDs.
+An older CLI can detect a newer relay, but it cannot verify its live redirect rules if health reports non-default triggers.
 
 ## Requirements
 
@@ -1458,7 +1477,7 @@ The array has one row per rule, in config key order. If there are no rules, it i
 | `kind` | `"primary"` for an Anthropic-first rule, or `"target"` for a direct redirect. |
 | `claudeModel` | Always `null` in this release. |
 | `enabled` | The rule's boolean flag. The default is `true`. |
-| `triggers` | Fixed in this release: `["limit"]` for `primary`, or `[]` for `target`. |
+| `triggers` | The trigger list for a `primary` rule, in config order. The default is `["limit"]`. A `target` rule reports `[]`. |
 | `targets` | One resolved target for `target`, or resolved fallbacks in config order for `primary`. Each entry has only `provider`, `id` (the resolved model ID), and `metered` (a boolean). An invalid rule has `[]`. |
 | `status` and `reason` | A valid rule has `"on"` / `"ok"` if enabled, or `"off"` / `"disabled"` if disabled. An invalid rule has `"invalid"` and one of the codes below. |
 
@@ -1475,12 +1494,14 @@ The array has one row per rule, in config key order. If there are no rules, it i
 
 An invalid rule does not stop the report. If the rule is enabled, `serve` refuses to start.
 If the rule is disabled, `serve` skips target resolution for that rule, but the report still checks it.
-A source that is also a `routes` key, or a rule with `claudeModel` or `triggers`, fails config load.
+Config load fails if a source is also a `routes` key, a rule sets `claudeModel`, or a `target` rule sets `triggers`.
+It also fails if a `primary` rule has an invalid [trigger list](#use-anthropic-first-with-model-fallback).
 On a config load failure, `models --json` exits with code 1 and leaves stdout empty.
 
 Do not copy report fields into a user config. In particular, do not add `metered: true` on the user's behalf.
 Only the user can opt in to a metered target. Older releases can reject that config field.
-Do not write `triggers` or `claudeModel` into the config. This release and older releases reject both keys.
+Do not write non-default `triggers` into a user config on the user's behalf. Older releases reject the `triggers` key.
+Omit `triggers` to keep the default and support those releases.
 
 **Cursor policy (`cursor`)**
 
@@ -1649,7 +1670,7 @@ Check `redirect` to identify the match.
 | `model_redirect_metered` | `warn` | model | At startup, the relay logs one warning for each active metered target. `model` has the form `source->provider:id`. |
 | `model_redirect_source_not_catalog` | `warn` | model | At startup, the relay logs each rule source that is not in the Claude catalog. |
 | `model_redirect_unsniffed` | `warn` | path | A `target` rule is on, but the prefix of a body above the buffer limit does not identify a model. |
-| `model_fallback` | `warn` | route, redirect, attemptOrder, fallbackTo, fallbackReason, cooldownUntil | A fallback starts, a recovery probe starts, a primary recovers, or a fallback reaches a limit. |
+| `model_fallback` | `warn` | route, redirect, attemptOrder, fallbackTo, fallbackReason, cooldownUntil | The primary hits a configured trigger or recovers, a recovery probe starts, or a fallback hits a limit. |
 | `ambiguous_model_name` | `warn` | model | Two providers claim the same family name. `model` carries the ambiguous name annotated with the provider list: `"name (p1, p2)"`. Request is forwarded to Anthropic (route `anthropic:ambiguous`). |
 | `unknown_provider_qualifier` | `warn` | model | Colon-qualified model name whose prefix is not a registered provider. `model` is the full as-requested name (e.g. `"kimee:k2"`). Request is forwarded to Anthropic (route `anthropic:fallback`). |
 | `host_rejected` | `warn` | path, errorCode, status | The [loopback `Host`/`Origin` gate](#loopback-hostorigin-gate) refused the request. `errorCode` is the reason (`missing_host`, `foreign_host`, `foreign_origin`) followed by the offending value, lower-cased, restricted to the authority charset and capped at 64 characters. The value appears here and nowhere else — it is never reflected into the response body. |

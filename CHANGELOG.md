@@ -11,6 +11,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Add `modelRedirects` and `cursor` to the Claude Code `subswitch models --json` output. The schema version stays 1.
   The report lists redirect rules with ordered targets and status codes. It also shows the static Cursor policy.
   With `--client all`, only the Claude Code child has these keys.
+- Add opt-in `triggers` to Anthropic-first rules for Claude Code. The default stays `["limit"]` for a rejected usage-limit HTTP 429.
+  `overload` adds HTTP 529. `server_error` adds HTTP 500 and 503.
+  A 500 or 503 can follow a full inference, so the same request can run twice. A metered fallback bills each hop it serves.
+  A non-limit hop does not pin the conversation. The new triggers have no live check yet.
 
 ## [0.11.0] - 2026-12-01
 
