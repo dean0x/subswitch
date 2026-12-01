@@ -70,6 +70,7 @@ if (process.env["SUBSWITCH_TEST_OFFLINE_DARWIN"] === "1") {
   const tls: typeof import("node:tls") = createRequire(import.meta.url)("node:tls");
   const { Socket }: typeof import("node:net") = createRequire(import.meta.url)("node:net");
   Object.defineProperty(tls, "connect", { value: () => {
+    appendFileSync(log, "tls.connect\n");
     const socket = new Socket();
     queueMicrotask(() => socket.destroy(new Error("TLS is disabled in this test process")));
     return socket;

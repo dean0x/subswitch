@@ -685,6 +685,9 @@ describe("CLI models --json", () => {
         { target: "codex:sol" }, { target: "kimi:kimi-for-coding" },
       ] },
       "claude-haiku-5-5": { target: "codex:astra" },
+      "claude-opus-5-5": { primary: "anthropic", fallbacks: [
+        { target: "together:fixture/model", metered: true }, { target: "codex:sol" },
+      ] },
     } }));
 
     const first = await runCliChild(folders, ["models", "--json"]);
@@ -698,6 +701,9 @@ describe("CLI models --json", () => {
         targets: [], status: "invalid", reason: "provider_inactive" },
       { source: "claude-haiku-5-5", kind: "target", claudeModel: null, enabled: true, triggers: [],
         targets: [{ provider: "codex", id: "gpt-6.2-astra", metered: false }], status: "on", reason: "ok" },
+      { source: "claude-opus-5-5", kind: "primary", claudeModel: null, enabled: true, triggers: ["limit"],
+        targets: [{ provider: "together", id: "fixture/model", metered: true }, { provider: "codex", id: "gpt-6.2-sol", metered: false }],
+        status: "on", reason: "ok" },
     ]);
     assert.deepEqual(parsed["cursor"], {
       qualifier: "cursor:", active: false, allowPaidModels: false,
@@ -733,14 +739,14 @@ describe("CLI models --json", () => {
       providers: {
         codex: { authFile, baseUrl: `${baseUrl}/backend-api/codex` },
         together: { baseUrl: `${baseUrl}/v1` },
-        cursor: { binaryPath, allowPaidModels: true },
+        cursor: { binaryPath },
       },
       modelRedirects: {
         "claude-haiku-5-5": { target: "codex:sol" },
         "claude-sonnet-5-5": { primary: "anthropic", fallbacks: [{ target: "kimi:kimi-for-coding" }] },
       },
     }));
-    const options = { env: { SUBSWITCH_CONFIG: configPath }, recordFsUnder: watch };
+    const options = { env: { SUBSWITCH_CONFIG: configPath }, recordFsUnder: watch, offlineDarwin: true };
 
     const result = await runCliChild(folders, ["models", "--json"], options);
     assert.equal(result.code, 0, result.stderr);
@@ -750,13 +756,15 @@ describe("CLI models --json", () => {
     assert.equal(connections, 0);
     const parsed = z.record(z.string(), z.unknown()).parse(JSON.parse(result.stdout));
     assert.deepEqual(parsed["cursor"], {
-      qualifier: "cursor:", active: true, allowPaidModels: true,
+      qualifier: "cursor:", active: true, allowPaidModels: false,
       basePool: ["composer-2.5", "cursor-grok-4.5-high", "cursor-grok-4.6-high"],
     });
 
-    // Doctor uses the same config and checks its auth file and local relay.
-    const control = await runCliChild(folders, ["doctor"], { ...options, offlineDarwin: true });
-    assert.ok((await readExecLog(folders)).includes(`fs/promises.readFile ${authFile}`), control.stderr);
+    // Doctor uses the same config and exercises all three recorders.
+    const control = await runCliChild(folders, ["doctor"], options);
+    const controlCalls = await readExecLog(folders);
+    assert.ok(controlCalls.includes(`fs/promises.readFile ${authFile}`), control.stderr);
+    assert.ok(controlCalls.includes("tls.connect"), "Record the stubbed provider TLS probe in the control");
     assert.ok(connections > 0, "Record the local relay probe in the control");
   });
 
