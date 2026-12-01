@@ -46,7 +46,7 @@ import { CLAUDE_EVENTS, OPENAI_EVENTS, ANTHROPIC_EVENTS, providerEvents } from "
 import { decideRoute } from "./router.js";
 import { createAnthropicForwarder, type AnthropicForwarder, type ForwardedBody } from "./anthropic-passthrough.js";
 import { sniffLeadingModel, MODEL_SNIFF_BYTES } from "./anthropic-parse.js";
-import { rewriteModel } from "./model-rewrite.js";
+import { createBufferedModelSelector, rewriteModel } from "./model-rewrite.js";
 import { CodexAuthManager, createFsAuthFileStore } from "./codex-auth.js";
 import type { ProviderAuth } from "./provider-auth.js";
 import { ReasoningCache } from "./reasoning-cache.js";
@@ -785,6 +785,7 @@ class SubswitchServer extends http.Server {
 
 export const createProxyServer = (deps: ServerDeps): Server => {
   const { config, logger } = deps;
+  const selectBufferedModel = createBufferedModelSelector(deps.modelRedirects);
 
   const server = new SubswitchServer(() => { deps.sharedRouting?.close(); deps.forwardOpenai?.close(); deps.forwardAnthropic.close?.(); }, (req, res) => {
     const startedAt = Date.now();
@@ -942,7 +943,7 @@ export const createProxyServer = (deps: ServerDeps): Server => {
         }
         // `model` is the as-requested name — preserved for the request_complete log so
         // operators can grep for what the client typed (a typo like "sol" not "sool").
-        model = peekModel(parsedBody);
+        model = parsedBody === null ? undefined : selectBufferedModel(ingest.value.body, peekModel(parsedBody));
         forwardBody = { kind: "complete", bytes: ingest.value.body };
         bodyMode = "buffered";
       } else {

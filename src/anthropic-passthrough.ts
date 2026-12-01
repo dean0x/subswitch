@@ -3,7 +3,7 @@ import { toAnthropicErrorBody } from "./errors.js";
 import { createRawHttpForwarder, type PassthroughOptions as RawOptions, type ForwardedBody, type LimitReplyHooks } from "./raw-http-passthrough.js";
 
 export type { ForwardedBody, LimitReplyStatus, Takeover } from "./raw-http-passthrough.js";
-export type PassthroughOptions = Omit<RawOptions, "errorBody" | "logPath" | "events">;
+export type PassthroughOptions = Omit<RawOptions, "errorBody" | "logPath" | "events" | "preserveOverrideHeaderLines">;
 export type AnthropicForwardHooks = LimitReplyHooks;
 export type AnthropicForwarder = ((req: IncomingMessage, res: ServerResponse, body?: ForwardedBody,
   hooks?: AnthropicForwardHooks, rawHeaders?: readonly string[]) => void) & { close?(): void };
@@ -12,6 +12,7 @@ export type AnthropicForwarder = ((req: IncomingMessage, res: ServerResponse, bo
 export const createAnthropicForwarder = (options: PassthroughOptions): AnthropicForwarder => {
   const raw = createRawHttpForwarder({
     ...options,
+    preserveOverrideHeaderLines: true,
     limitContext: options.limitContext ?? { provider: "claude", product: "anthropic-unknown", protocol: "messages" },
     errorBody: (message) => toAnthropicErrorBody("api_error", message),
     logPath: (req) => req.url ?? "/",

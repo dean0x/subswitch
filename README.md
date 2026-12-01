@@ -83,7 +83,8 @@ The Kimi and Together targets and longer sessions had no live check.
    For the login service, use the [service restart command](#macos-login-service) instead.
 4. Start a new Claude Code session on the source model. The relay reads rules only at startup.
 
-To turn a rule off, remove it or set `"enabled": false` in its rule object.
+To turn a rule off, set `"enabled": false`. A disabled named rule still selects its Claude model.
+To stop that model selection too, remove the rule.
 Run `subswitch doctor` again before you restart the relay. Then start a new Claude Code session.
 
 ### Rule and request behavior
@@ -107,7 +108,7 @@ Run `subswitch doctor` again before you restart the relay. Then start a new Clau
   For a `target` rule to Codex, the relay uses the model ID from the upstream reply if it is present.
 - If a body exceeds `limits.maxBufferedBodyBytes`, a `target` match on either supported path gives a local 413.
   If the relay cannot read the model from the body prefix, it skips the rule and sends the body to Anthropic.
-  If any `target` rule is on, the relay logs `model_redirect_unsniffed` for that request.
+  If any `target` rule is on or a named rule exists, the relay logs `model_redirect_unsniffed` for that request.
 
 ### Use Anthropic first, with model fallback
 
@@ -129,11 +130,11 @@ Use the same config and restart steps as for a `target` rule.
 ```
 
 List one to three distinct `provider:model` entries in order. Use exact model IDs or built-in families, not config aliases.
-The relay resolves each entry at startup. Two entries cannot resolve to the same target.
+For an enabled rule, the relay resolves each entry at startup. Two entries cannot resolve to the same target.
 Replace `ORG/MODEL` with the exact model ID from Together.
 For each paid entry, set its own `"metered": true`. Do not set `metered` on the rule.
 Kimi requires `providers.kimi`. The relay refuses Anthropic, Cursor, and Gemini as fallback targets.
-Set `"enabled": false` on the rule to turn it off.
+Set `"enabled": false` to stop fallbacks for this rule.
 
 **Triggers.** The default is `["limit"]`. Set `triggers` on a `primary` rule to opt in to other Anthropic replies.
 Each list must include `limit`. Use only these values, with no duplicates:

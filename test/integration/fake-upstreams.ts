@@ -204,10 +204,7 @@ export interface RawResponse {
  * case-insensitively) is set via `req.setHeader`, which preserves the original
  * casing when serialized. Duplicate names are sent as multi-value arrays so
  * they appear as separate header lines on the wire.
- *
- * Note: `http.request({ headers: flatArray })` uses `Object.keys` internally
- * (producing numeric indices), so we do NOT pass the flat array to `options.headers`.
- * We use `setHeader` calls instead.
+ * The first spelling of a repeated field name applies to all its lines.
  */
 export const rawHttpRequest = (
   url: string,

@@ -163,12 +163,17 @@ it("rewrites count_tokens for Anthropic without a hop after a rejected 429", asy
     [429, path, expectedBody(input(claude)), 0]);
 });
 
-it("refuses a buffered named body with duplicate top-level model keys before contact with any upstream", async t => {
-  const rig = await fixture(t, { [short]: rule() });
-  const reply = await rig.post(`{"model":"${short}","mo\\u0064el":"${short}"}`);
-  const body: unknown = reply.status === 400 ? JSON.parse(reply.body.toString()) : reply.body.toString();
-  assert.deepEqual([reply.status, wireHeaders(reply.rawHeaders, name => name === "x-subswitch-synthesized").at(-1),
-    body, rig.origin.connectionCount, rig.fallback.connectionCount,
-    rig.log.find(entry => entry.event === "request_complete")?.fields?.route],
-  [400, "1", refused, 0, 0, "redirect_refused"]);
-});
+for (const [label, input] of [
+  ["two named values", `{"model":"${short}","mo\\u0064el":"${short}"}`],
+  ["a named value before a different model", `{"tools":[],"mo\\u0064el":"re\\u0076iew","model":"${claude}"}`],
+] as const) {
+  it(`refuses duplicate top-level model keys with ${label} before contact with any upstream`, async t => {
+    const rig = await fixture(t, { [short]: rule() });
+    const reply = await rig.post(input);
+    const body: unknown = reply.status === 400 ? JSON.parse(reply.body.toString()) : reply.body.toString();
+    assert.deepEqual([reply.status, wireHeaders(reply.rawHeaders, name => name === "x-subswitch-synthesized").at(-1),
+      body, rig.origin.connectionCount, rig.fallback.connectionCount,
+      rig.log.find(entry => entry.event === "request_complete")?.fields?.route],
+    [400, "1", refused, 0, 0, "redirect_refused"]);
+  });
+}

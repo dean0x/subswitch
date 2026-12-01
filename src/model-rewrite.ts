@@ -1,5 +1,6 @@
 import { sniffLeadingModel } from "./anthropic-parse.js";
 import type { ForwardedBody } from "./anthropic-passthrough.js";
+import type { RedirectTable } from "./model-redirect.js";
 import { err, ok, type Result } from "./result.js";
 
 type Span = { readonly start: number; readonly end: number };
@@ -53,21 +54,21 @@ const valueEnd = (bytes: Buffer, start: number): number | undefined => {
   return undefined;
 };
 
-const isString = (bytes: Buffer, start: number, end: number, expected: string): boolean => {
+const stringValue = (bytes: Buffer, start: number, end: number, maxLength: number): string | undefined => {
   // A JSON escape uses at most six bytes per UTF-16 code unit.
-  if (bytes[start] !== QUOTE || end - start > expected.length * 6 + 2) return false;
+  if (bytes[start] !== QUOTE || end - start > maxLength * 6 + 2) return undefined;
   try {
-    return JSON.parse(bytes.toString("utf8", start, end)) === expected;
+    const value: unknown = JSON.parse(bytes.toString("utf8", start, end));
+    return typeof value === "string" ? value : undefined;
   } catch {
-    return false;
+    return undefined;
   }
 };
 
-/** Find the model span in JSON that the request parser has already validated. */
-const completeModel = (bytes: Buffer, source: string): Result<Span, ModelError> => {
+/** Select a top-level model field in JSON that the request parser has already validated. */
+const selectModelField = <T>(bytes: Buffer, select: (span: Span) => T | undefined): Result<T | undefined, "missing"> => {
   const open = skipSpace(bytes, 0);
   if (bytes[open] !== OBJECT_OPEN) return err("missing");
-  let model: Span | undefined;
   for (let key = skipSpace(bytes, open + 1); key < bytes.length && bytes[key] !== OBJECT_CLOSE;) {
     const end = stringEnd(bytes, key);
     if (end === undefined) return err("missing");
@@ -76,17 +77,43 @@ const completeModel = (bytes: Buffer, source: string): Result<Span, ModelError> 
     const start = skipSpace(bytes, colon + 1);
     const value = valueEnd(bytes, start);
     if (value === undefined || value === start) return err("missing");
-    if (isString(bytes, key, end, "model")) {
-      if (model !== undefined) return err("duplicate");
-      model = { start, end: value };
+    if (stringValue(bytes, key, end, "model".length) === "model") {
+      const selected = select({ start, end: value });
+      if (selected !== undefined) return ok(selected);
     }
     const separator = skipSpace(bytes, value);
     if (bytes[separator] === OBJECT_CLOSE) break;
     if (bytes[separator] !== COMMA) return err("missing");
     key = skipSpace(bytes, separator + 1);
   }
+  return ok(undefined);
+};
+
+const completeModel = (bytes: Buffer, source: string): Result<Span, ModelError> => {
+  let model: Span | undefined;
+  const second = selectModelField(bytes, span => {
+    if (model !== undefined) return span;
+    model = span;
+    return undefined;
+  });
+  if (!second.ok) return second;
+  if (second.value !== undefined) return err("duplicate");
   if (model === undefined) return err("missing");
-  return isString(bytes, model.start, model.end, source) ? ok(model) : err("mismatch");
+  return stringValue(bytes, model.start, model.end, source.length) === source ? ok(model) : err("mismatch");
+};
+
+/** JSON.parse keeps the last value. An earlier named field must still reach the duplicate check. */
+export const createBufferedModelSelector = (table: RedirectTable) => {
+  const longest = table.rules.reduce((max, rule) => "claudeModel" in rule ? Math.max(max, rule.source.length) : max, 0);
+  const namedSource = (name: string | undefined): string | undefined => {
+    const rule = name === undefined ? undefined : table.match(name);
+    return rule && "claudeModel" in rule ? rule.source : undefined;
+  };
+  return (bytes: Buffer, last: string | undefined): string | undefined => {
+    if (longest === 0 || namedSource(last) !== undefined) return last;
+    const named = selectModelField(bytes, ({ start, end }) => namedSource(stringValue(bytes, start, end, longest)));
+    return named.ok ? named.value ?? last : last;
+  };
 };
 
 const prefixModel = (bytes: Buffer, source: string): Result<Span, ModelError> => {

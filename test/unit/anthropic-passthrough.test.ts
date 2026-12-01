@@ -16,6 +16,8 @@ test("the Anthropic forwarder sends override headers instead of request headers"
   t.after(() => forward.close?.());
   const req = new IncomingMessage(new Socket());
   req.rawHeaders = ["Anthropic-Beta", "original"];
-  forward(req, new ServerResponse(req), { kind: "complete", bytes: Buffer.alloc(0) }, undefined, ["Anthropic-Beta", "override"]);
-  assert.match(await sent, /\r\nAnthropic-Beta: override\r\n/);
+  forward(req, new ServerResponse(req), { kind: "complete", bytes: Buffer.alloc(0) }, undefined, [
+    "Anthropic-Beta", "override", "Anthropic-Version", "2023-06-01", "anthropic-beta", "second",
+  ]);
+  assert.match(await sent, /\r\nAnthropic-Beta: override\r\nAnthropic-Version: 2023-06-01\r\nanthropic-beta: second\r\n/);
 });
