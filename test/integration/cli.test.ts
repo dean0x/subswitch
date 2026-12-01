@@ -15,10 +15,13 @@
 import { after, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdir, mkdtemp, rm, readdir, writeFile, readFile } from "node:fs/promises";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { cliChildCommand, cliChildFolders, type CliChildFolders } from "../helpers/cli-child.js";
+import { z } from "zod";
+import { cliChildCommand, cliChildFolders, readExecLog, runCliChild, type CliChildFolders } from "../helpers/cli-child.js";
 
 interface SpawnResult {
   exitCode: number;
@@ -439,11 +442,28 @@ describe("CLI models --json", () => {
     assert.equal(parsed["kind"], "models");
   });
 
-  // A17: JSON has schemaVersion: 1
-  it("A17 — JSON.schemaVersion === 1", async () => {
+  it("A17 — keeps schema 1 and adds only the redirect and Cursor keys", async () => {
     const result = await runCli(["models", "--json"]);
-    const parsed = JSON.parse(result.stdout) as Record<string, unknown>;
+    const parsed = z.record(z.string(), z.unknown()).parse(JSON.parse(result.stdout));
     assert.equal(parsed["schemaVersion"], 1);
+    assert.deepEqual(Object.keys(parsed).sort(), [
+      "configFileFound", "configPath", "cursor", "fallbackProvider", "kind", "modelRedirects",
+      "models", "name", "providers", "schemaVersion", "subswitchVersion",
+    ]);
+    assert.deepEqual(parsed["modelRedirects"], []);
+  });
+
+  it("puts the same Claude Code contract in the all-client wrapper only", async () => {
+    const direct = await runCli(["models", "--json"]);
+    const all = await runCli(["models", "--json", "--client", "all"]);
+    const codex = await runCli(["models", "--json", "--client", "codex"]);
+    assert.equal(all.exitCode, 0);
+    const codexJson = z.record(z.string(), z.unknown()).parse(JSON.parse(codex.stdout));
+    assert.equal(codexJson["schemaVersion"], 2);
+    assert.ok(!Object.hasOwn(codexJson, "modelRedirects") && !Object.hasOwn(codexJson, "cursor"));
+    assert.deepEqual(JSON.parse(all.stdout), {
+      kind: "models", schemaVersion: 2, client: "all", clients: { "claude-code": JSON.parse(direct.stdout), codex: codexJson },
+    });
   });
 
   // A18: models array is present and non-empty
@@ -657,31 +677,87 @@ describe("CLI models --json", () => {
     }
   });
 
-  // A22: two consecutive runs produce byte-identical stdout.
-  // The models command must be deterministic — same registry, same config, same output.
-  it("A22 — two consecutive runs produce byte-identical stdout", async () => {
-    const run1 = await runCli(["models", "--json"]);
-    const run2 = await runCli(["models", "--json"]);
-    assert.equal(run1.exitCode, 0, "first run must exit 0");
-    assert.equal(run2.exitCode, 0, "second run must exit 0");
-    assert.equal(run1.stdout, run2.stdout, "models --json stdout must be deterministic across runs");
+  it("A22 — reports an inactive fallback without dropping other rows or changing across runs", async (t) => {
+    const folders = await cliChildFolders();
+    t.after(() => rm(folders.home, { recursive: true, force: true }));
+    await writeFile(folders.configFile, JSON.stringify({ modelRedirects: {
+      "claude-sonnet-5-5": { primary: "anthropic", fallbacks: [
+        { target: "codex:sol" }, { target: "kimi:kimi-for-coding" },
+      ] },
+      "claude-haiku-5-5": { target: "codex:astra" },
+    } }));
+
+    const first = await runCliChild(folders, ["models", "--json"]);
+    const second = await runCliChild(folders, ["models", "--json"]);
+    for (const result of [first, second]) assert.equal(result.code, 0, result.stderr);
+    assert.equal(first.stdout, second.stdout);
+    const parsed = z.record(z.string(), z.unknown()).parse(JSON.parse(first.stdout));
+    assert.ok(Array.isArray(parsed["models"]) && parsed["models"].length > 0);
+    assert.deepEqual(parsed["modelRedirects"], [
+      { source: "claude-sonnet-5-5", kind: "primary", claudeModel: null, enabled: true, triggers: ["limit"],
+        targets: [], status: "invalid", reason: "provider_inactive" },
+      { source: "claude-haiku-5-5", kind: "target", claudeModel: null, enabled: true, triggers: [],
+        targets: [{ provider: "codex", id: "gpt-6.2-astra", metered: false }], status: "on", reason: "ok" },
+    ]);
+    assert.deepEqual(parsed["cursor"], {
+      qualifier: "cursor:", active: false, allowPaidModels: false,
+      basePool: ["composer-2.5", "cursor-grok-4.5-high", "cursor-grok-4.6-high"],
+    });
   });
 
-  // P5: models --json requires no network and no auth file — it reads only the config.
-  // Verified by running in an empty directory (no config, no auth file) and confirming
-  // the command exits 0 with valid JSON (pure registry + defaults).
-  it("P5 — models --json exits 0 and produces valid JSON without auth file and without network", async () => {
-    const tmpDir = await mkdtemp(join(tmpdir(), "subswitch-p5-test-"));
-    try {
-      // No subswitch.config.json, no auth file — pure defaults from embedded registry.
-      const result = await runCli(["models", "--json"], { cwd: tmpDir });
-      assert.equal(result.exitCode, 0, "models --json must exit 0 (no network or auth required)");
-      assert.doesNotThrow(() => JSON.parse(result.stdout), "output must be valid JSON");
-      const parsed = JSON.parse(result.stdout) as { kind: string };
-      assert.equal(parsed.kind, "models", "JSON kind must be 'models'");
-    } finally {
-      await rm(tmpDir, { recursive: true, force: true });
-    }
+  it("P5 — reports the static Cursor policy without a process, credential read or network probe", async (t) => {
+    const folders = await cliChildFolders();
+    t.after(() => rm(folders.home, { recursive: true, force: true }));
+    const watch = folders.configHome;
+    const configPath = join(watch, "config.json");
+    const authFile = join(watch, "auth.json");
+    const binaryPath = join(watch, "agent");
+    await mkdir(watch);
+    await writeFile(authFile, "{}", { mode: 0o600 });
+    await writeFile(binaryPath, "", { mode: 0o700 });
+
+    let connections = 0;
+    const server = createServer(socket => {
+      connections++;
+      socket.destroy();
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+    const address = server.address();
+    assert.ok(address !== null && typeof address !== "string");
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+    await writeFile(configPath, JSON.stringify({
+      port: address.port,
+      anthropic: { baseUrl },
+      providers: {
+        codex: { authFile, baseUrl: `${baseUrl}/backend-api/codex` },
+        together: { baseUrl: `${baseUrl}/v1` },
+        cursor: { binaryPath, allowPaidModels: true },
+      },
+      modelRedirects: {
+        "claude-haiku-5-5": { target: "codex:sol" },
+        "claude-sonnet-5-5": { primary: "anthropic", fallbacks: [{ target: "kimi:kimi-for-coding" }] },
+      },
+    }));
+    const options = { env: { SUBSWITCH_CONFIG: configPath }, recordFsUnder: watch };
+
+    const result = await runCliChild(folders, ["models", "--json"], options);
+    assert.equal(result.code, 0, result.stderr);
+    const calls = await readExecLog(folders);
+    assert.ok(calls.includes(`fs.readFileSync ${configPath}`), "Record the config read in the JSON command");
+    assert.deepEqual(calls.filter(call => !call.endsWith(` ${configPath}`)), ["preload"]);
+    assert.equal(connections, 0);
+    const parsed = z.record(z.string(), z.unknown()).parse(JSON.parse(result.stdout));
+    assert.deepEqual(parsed["cursor"], {
+      qualifier: "cursor:", active: true, allowPaidModels: true,
+      basePool: ["composer-2.5", "cursor-grok-4.5-high", "cursor-grok-4.6-high"],
+    });
+
+    // Doctor uses the same config and checks its auth file and local relay.
+    const control = await runCliChild(folders, ["doctor"], { ...options, offlineDarwin: true });
+    assert.ok((await readExecLog(folders)).includes(`fs/promises.readFile ${authFile}`), control.stderr);
+    assert.ok(connections > 0, "Record the local relay probe in the control");
   });
 
   it("models --json output does not contain aliases when there are no config overrides", async () => {

@@ -1,5 +1,6 @@
-import { withCredential, type CredentialKindTable, type ProviderRuntimeConfig, type RoutingDestination } from "./config.js";
-import type { RedirectTable, redirectSummary } from "./model-redirect.js";
+import { providerConfigFor, withCredential, type Config, type CredentialKindTable, type ProviderRuntimeConfig, type RoutingDestination } from "./config.js";
+import { CURSOR_MODEL_QUALIFIER, CURSOR_POOL_MODEL_IDS } from "./cursor-models.js";
+import { createRedirectRuleResolver, redirectTargets, type RedirectTable, type redirectSummary } from "./model-redirect.js";
 import type { ProviderId } from "./models.js";
 import { GEMINI_TERMS } from "./gemini-constants.js";
 
@@ -50,3 +51,25 @@ export const formatRedirectBanner = (entry: RedirectEntry): string => `  redirec
 
 export const modelProviderRows = (destinations: readonly RoutingDestination[]) =>
   destinations.map(({ id, displayName, routing }) => ({ id, displayName, routing }));
+
+export const modelRedirectRows = (config: Config) => {
+  const resolve = createRedirectRuleResolver(id => providerConfigFor(config, id));
+  return Object.entries(config.modelRedirects).map(([source, rule]) => {
+    const kind = "primary" in rule ? "primary" : "target";
+    const triggers = kind === "primary" ? ["limit"] as const : [] as const;
+    const { enabled } = rule;
+    const row = { source, kind, claudeModel: null, enabled, triggers } as const;
+    const result = resolve(source, rule);
+    if (!result.ok) return { ...row, targets: [], status: "invalid", reason: result.error.code } as const;
+
+    const targets = redirectTargets(result.value).map(({ provider, id, metered }) => ({ provider, id, metered }));
+    return { ...row, targets, status: enabled ? "on" : "off", reason: enabled ? "ok" : "disabled" } as const;
+  });
+};
+
+export const cursorPolicy = ({ providers: { cursor } }: Config) => ({
+  qualifier: CURSOR_MODEL_QUALIFIER,
+  active: cursor.optedIn,
+  allowPaidModels: cursor.allowPaidModels,
+  basePool: [...CURSOR_POOL_MODEL_IDS],
+});
