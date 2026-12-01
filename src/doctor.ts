@@ -17,7 +17,7 @@ import { buildRedirectTable, redirectSummary, RedirectSummarySchema, redirectTar
 import { isPlainObject } from "./plain-object.js";
 import { readBoundedBody } from "./provider-transport.js";
 import { requestLoopbackHealth } from "./relay-record.js";
-import { MODEL_REGISTRY, buildRoutingTable, formatModelsReport, PROVIDER_IDS, type ProviderId } from "./models.js";
+import { MODEL_REGISTRY, buildRoutingTable, formatModelsReport, isReservedAnthropicName, PROVIDER_IDS, type ProviderId } from "./models.js";
 import { err, ok, type Result } from "./result.js";
 import { createTogetherKeyReader, togetherKeyHintFor, type TogetherKeyReaderDeps } from "./together-auth.js";
 import { checkAgentModels } from "./agent-scan.js";
@@ -698,8 +698,9 @@ export const runDoctor = async (
   };
   const keyRequiredProviders = new Set(runtimeProviders.filter(({ credential }) => withCredential(credential, pinNeedsKey)).map(({ id }) => id));
   const cursor = config.providers.cursor;
+  const namedSources = new Set(Object.keys(config.modelRedirects).filter(source => !isReservedAnthropicName(source)));
   const agentFindings = checkAgentModels(fileTexts, table, providersWithCredentials, MODEL_REGISTRY, keyRequiredProviders,
-    cursor.optedIn && cursor.allowPaidModels);
+    cursor.optedIn && cursor.allowPaidModels, namedSources);
   const findingTags = { fail: failStr("FAIL"), warn: pc.yellow("WARN"), info: pc.dim("info") };
 
   // Label the first finding row; blank-label subsequent rows to avoid N identical "agent model:"

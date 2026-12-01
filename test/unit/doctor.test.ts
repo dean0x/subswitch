@@ -592,6 +592,18 @@ describe("runDoctor — model redirects", () => {
     assert.equal(output.match(/redirect info:\s+claude-fixture-v1 is not in the Claude catalog$/gm)?.length, 1);
   });
 
+  for (const enabled of [true, false]) {
+    it(`accepts an agent's named rule without an agent or catalog row (enabled=${enabled})`, async () => {
+      const { code, output } = await redirectDoctor({
+        "review-agent": { primary: "anthropic", claudeModel: source, fallbacks: [{ target: "codex:sol" }], enabled },
+      }, undefined, {
+        listAgentFiles: async () => ["/project/.claude/agents/review.md"],
+        readTextFile: async () => "---\nmodel: review-agent\n---\n",
+      });
+      assert.deepEqual([code, output.match(/^  (?:agent model|redirect info):.*$/gm) ?? []], [0, []]);
+    });
+  }
+
   it("fails with the same invalid-rule message as relay start", async () => {
     const { code, output, config } = await redirectDoctor({ [source]: { target: "codex:not-in-registry" } });
     const built = buildTestDeps(config, { log: () => {} });
