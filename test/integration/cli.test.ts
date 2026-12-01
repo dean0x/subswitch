@@ -14,10 +14,28 @@
  */
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, readdir, readFile } from "node:fs/promises";
+import { mkdtemp, rm, readdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { z } from "zod";
 import { runCli } from "../helpers/cached-cli-child.js";
+import { cliChildFolders, runCliChild } from "../helpers/cli-child.js";
+
+it("includes the Claude model for a named rule in the schema 1 contract", async (t) => {
+  const folders = await cliChildFolders();
+  t.after(() => rm(folders.home, { recursive: true, force: true }));
+  await writeFile(folders.configFile, JSON.stringify({ modelRedirects: {
+    review: { primary: "anthropic", claudeModel: "claude-opus-5-5", fallbacks: [{ target: "codex:sol" }] },
+  } }));
+
+  const result = await runCliChild(folders, ["models", "--json"]);
+  assert.equal(result.code, 0, result.stderr);
+  const parsed = z.record(z.string(), z.unknown()).parse(JSON.parse(result.stdout));
+  assert.deepEqual([parsed["schemaVersion"], parsed["modelRedirects"]], [1, [
+    { source: "review", kind: "primary", claudeModel: "claude-opus-5-5", enabled: true, triggers: ["limit"],
+      targets: [{ provider: "codex", id: "gpt-6.2-sol", metered: false }], status: "on", reason: "ok" },
+  ]]);
+});
 
 // ---------------------------------------------------------------------------
 // --help / --version → exit 0

@@ -189,9 +189,10 @@ const AliasesSchema = z
   .default({});
 
 export const MAX_MODEL_REDIRECTS = 16;
-const ModelRedirectKeySchema = z.string().regex(/^[a-z0-9][a-z0-9._[\]-]{0,127}$/);
+export const ModelRedirectKeySchema = z.string().regex(/^[a-z0-9][a-z0-9._[\]-]{0,127}$/);
 export const ModelRedirectSourceSchema = ModelRedirectKeySchema.refine(isReservedAnthropicName);
 export const ModelRedirectTargetSchema = z.string().min(1).max(200).regex(/^[A-Za-z0-9][A-Za-z0-9._/:-]*$/);
+export const ClaudeCatalogIdSchema = z.string().refine(id => claudeModel(id) !== undefined, { message: "must be a Claude catalog id" });
 
 export const MAX_MODEL_FALLBACKS = 3;
 const ModelFallbackEntrySchema = z.strictObject({
@@ -217,7 +218,7 @@ const ModelRedirectSchema = z.union([
     enabled: z.boolean().default(true),
     fallbacks: z.array(ModelFallbackEntrySchema).min(1).max(MAX_MODEL_FALLBACKS).readonly(),
     triggers: ModelFallbackTriggersSchema.prefault(["limit"]),
-    claudeModel: z.string().refine(id => claudeModel(id) !== undefined, { message: "must be a Claude catalog id" }).optional(),
+    claudeModel: ClaudeCatalogIdSchema.optional(),
   }),
 ]);
 

@@ -974,7 +974,9 @@ export const createProxyServer = (deps: ServerDeps): Server => {
       if (rule?.kind === "on") resolution = { kind: "resolved", target: { provider: rule.provider, id: rule.id } };
       else if (rule === undefined && model !== undefined) resolution = deps.resolve(model);
       const decision = decideRoute(req.method ?? "POST", path, resolution);
-      if (redirectVerdict(rule, decision) === "refuse") {
+      // Refuse named matches until this path can replace the model in the request body.
+      if (rule?.kind === "rewrite" || (rule?.kind === "primary" && rule.claudeModel !== undefined)
+        || redirectVerdict(rule, decision) === "refuse") {
         route = "redirect_refused";
         respondJson(res, 400, toAnthropicErrorBody("invalid_request_error", "Model redirect is not available for this request."));
         if (ingest.value.kind === "over_window") drainRejectedUpload(req);

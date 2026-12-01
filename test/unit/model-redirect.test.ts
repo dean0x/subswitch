@@ -486,6 +486,72 @@ describe("primary redirect rules", () => {
   });
 });
 
+describe("named redirect table", () => {
+  const disabled = { ...namedPrimary, enabled: false };
+  const rewrite = { kind: "rewrite", source: "constructor", claudeModel: source, marker: "constructor->anthropic" } as const;
+
+  it("keeps distinct fallback plans for two names on one Claude model", () => {
+    const table = tableFor({
+      review: namedPrimary,
+      research: { ...namedPrimary, fallbacks: [{ target: "codex:astra" }] },
+    });
+    assert.deepEqual(["review", "research"].map(name => table.match(name)), [
+      { kind: "primary", source: "review", marker: "review->anthropic", claudeModel: source, triggers: ["limit"],
+        fallbacks: [{ provider: "codex", id: "gpt-6.2-sol", metered: false, marker: "review->codex:gpt-6.2-sol" }] },
+      { kind: "primary", source: "research", marker: "research->anthropic", claudeModel: source, triggers: ["limit"],
+        fallbacks: [{ provider: "codex", id: "gpt-6.2-astra", metered: false, marker: "research->codex:gpt-6.2-astra" }] },
+    ]);
+  });
+
+  it("matches a disabled name exactly without provider access", () => {
+    const config = parsedConfig(load({ constructor: disabled }));
+    const built = buildRedirectTable(config, () => assert.fail("disabled rule read provider config"));
+    assert.ok(built.ok);
+    assert.deepEqual(["constructor", "constructor-more", "toString", source].map(built.value.match), [
+      rewrite, undefined, undefined, undefined,
+    ]);
+  });
+
+  it("dispatches a rewrite only on an Anthropic decision", () => {
+    const provider = decideRoute("POST", "/v1/messages", {
+      kind: "resolved", target: { provider: "codex", id: "gpt-6.2-sol" },
+    });
+    assert.deepEqual([redirectVerdict(rewrite, { kind: "anthropic" }), redirectVerdict(rewrite, provider)], ["dispatch", "refuse"]);
+  });
+
+  it("warns only about uncatalogued reserved sources", () => {
+    const table = tableFor({ review: namedPrimary, research: disabled, "claude-unknown": { target: "codex:sol" } });
+    assert.deepEqual(table.uncatalogued, ["claude-unknown"]);
+  });
+
+  it("summarizes enabled and disabled names without fallback ids or default triggers", () => {
+    const table = tableFor({ review: namedPrimary, research: { ...disabled, triggers: ["limit", "overload"] } });
+    assert.deepEqual(redirectSummary(table, () => "ready"), [
+      { kind: "primary", source: "review", claudeModel: source, enabled: true, fallbacks: 1, state: "ready" },
+      { kind: "primary", source: "research", claudeModel: source, enabled: false, fallbacks: 1, triggers: ["limit", "overload"] },
+    ]);
+  });
+});
+
+describe("named redirect summary schema", () => {
+  const row = { kind: "primary", source: "0review_agent.[1m]", claudeModel: source, enabled: true, fallbacks: 1 };
+
+  it("accepts a named primary row", () => {
+    assert.deepEqual(RedirectSummarySchema.safeParse([row]), { success: true, data: [row] });
+  });
+
+  for (const [label, entry] of [
+    ["an invalid source", { ...row, source: "review:agent" }],
+    ["a non-catalog Claude model", { ...row, claudeModel: "claude-unknown" }],
+    ["an active named target", { kind: "on", source: row.source, provider: "codex", id: "gpt-6.2-sol", metered: false }],
+    ["a disabled named target", { kind: "off", source: row.source, target: "codex:sol" }],
+  ] as const) {
+    it(`refuses ${label}`, () => {
+      assert.equal(RedirectSummarySchema.safeParse([entry]).success, false);
+    });
+  }
+});
+
 describe("redirectVerdict", () => {
   it("refuses a matched rule on a non-provider decision or a different provider", () => {
     const match = targetFor(tableFor({ [source]: { target: "codex:sol" } }));

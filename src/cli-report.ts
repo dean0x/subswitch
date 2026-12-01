@@ -66,9 +66,10 @@ export const modelRedirectRows = (config: Config) => {
   return Object.entries(config.modelRedirects).map(([source, rule]) => {
     const primary = "primary" in rule;
     const kind = primary ? "primary" : "target";
+    const claudeModel = primary ? rule.claudeModel ?? null : null;
     const triggers = primary ? rule.triggers : [] as const;
     const { enabled } = rule;
-    const row = { source, kind, claudeModel: null, enabled, triggers } as const;
+    const row = { source, kind, claudeModel, enabled, triggers } as const;
     const result = resolve(source, rule);
     if (!result.ok) return { ...row, targets: [], status: "invalid", reason: result.error.code } as const;
 
