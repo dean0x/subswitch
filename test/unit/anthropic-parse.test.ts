@@ -7,7 +7,7 @@ import { sniffLeadingModel, MODEL_SNIFF_BYTES } from "../../src/anthropic-parse.
 // ---------------------------------------------------------------------------
 //
 // The contract:
-//   - Returns the unescaped model name when "model" is the first key.
+//   - Returns the unescaped model name and its byte span when "model" is the first key.
 //   - Returns undefined when the model is not the first key, when the value
 //     exceeds 200 chars, when the prefix is truncated mid-value, or when the
 //     input is not parseable JSON.
@@ -19,20 +19,30 @@ import { sniffLeadingModel, MODEL_SNIFF_BYTES } from "../../src/anthropic-parse.
 // nested "model" key — the "nested model" assertion would fail.
 
 describe("sniffLeadingModel", () => {
+  it("returns the byte span of the quoted model value", () => {
+    const buf = Buffer.from(' {"model" : "é\\u0067",');
+    assert.deepEqual(sniffLeadingModel(buf), { name: "ég", start: 12, end: 22 });
+  });
+
+  it("counts an escaped leading model key", () => {
+    const buf = Buffer.from('{"mo\\u0064el":"review-agent",');
+    assert.deepEqual(sniffLeadingModel(buf), { name: "review-agent", start: 14, end: 28 });
+  });
+
   it("returns the model name when 'model' is the first key", () => {
     const buf = Buffer.from('{"model":"claude-sonnet-4-6","messages":[]}');
-    assert.equal(sniffLeadingModel(buf), "claude-sonnet-4-6");
+    assert.equal(sniffLeadingModel(buf)?.name, "claude-sonnet-4-6");
   });
 
   it("returns the model name with leading whitespace and newlines before the opening brace", () => {
     const buf = Buffer.from('  \n\t{ "model" : "gpt-5.6-sol" , "messages":[] }');
-    assert.equal(sniffLeadingModel(buf), "gpt-5.6-sol");
+    assert.equal(sniffLeadingModel(buf)?.name, "gpt-5.6-sol");
   });
 
   it("returns the unescaped value when the model name contains a JSON escape sequence", () => {
     // \"A\" in the JSON string → "A" as the JavaScript value.
     const buf = Buffer.from('{"model":"\\\"A\\\"","messages":[]}');
-    assert.equal(sniffLeadingModel(buf), '"A"');
+    assert.equal(sniffLeadingModel(buf)?.name, '"A"');
   });
 
   it("returns undefined when 'model' is a nested key inside messages, not the first top-level key", () => {
@@ -75,7 +85,7 @@ describe("sniffLeadingModel", () => {
   it("correctly handles Unicode escape sequences in model values", () => {
     const buf = Buffer.from('{"model":"\\u0067pt-5","messages":[]}');
     // g = 'g', so the model name is "gpt-5"
-    assert.equal(sniffLeadingModel(buf), "gpt-5");
+    assert.equal(sniffLeadingModel(buf)?.name, "gpt-5");
   });
 
   // ---------------------------------------------------------------------------
@@ -91,7 +101,7 @@ describe("sniffLeadingModel", () => {
     ];
     for (const body of corpus) {
       const parsed = (JSON.parse(body) as { model: string }).model;
-      const sniffed = sniffLeadingModel(Buffer.from(body));
+      const sniffed = sniffLeadingModel(Buffer.from(body))?.name;
       assert.equal(sniffed, parsed, `sniffLeadingModel must agree with JSON.parse for: ${body}`);
     }
   });
@@ -104,7 +114,7 @@ describe("sniffLeadingModel", () => {
     ];
     for (const body of corpus) {
       const parsed = (JSON.parse(body) as { model: string }).model;
-      const sniffed = sniffLeadingModel(Buffer.from(body));
+      const sniffed = sniffLeadingModel(Buffer.from(body))?.name;
       assert.equal(sniffed, parsed, `sniffLeadingModel must agree with JSON.parse for: ${body}`);
     }
   });

@@ -947,7 +947,7 @@ export const createProxyServer = (deps: ServerDeps): Server => {
       } else {
         // over_window: scan the prefix for the model key.
         // JSON.parse is not available — the body is not fully buffered.
-        model = sniffLeadingModel(ingest.value.prefix);
+        model = sniffLeadingModel(ingest.value.prefix)?.name;
         forwardBody = { kind: "prefix", bytes: ingest.value.prefix };
         bodyMode = "streamed";
       }

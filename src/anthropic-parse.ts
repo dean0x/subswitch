@@ -33,34 +33,28 @@ export const MODEL_SNIFF_BYTES = 8 * 1024;
  *     `\\u[0-9a-fA-F]{4}` matches Unicode escapes.  No arm overlaps another.
  *   - The byte window bounds the captured string, including an invalid qualified ID.
  *
- * Intentional divergence from JSON.parse on duplicate top-level `model` keys: this
- * regex takes the FIRST occurrence; JSON.parse takes the LAST.  This case is only
- * reachable on a body that exceeds the routing window, and in practice no client
- * sends duplicate top-level keys, so the divergence is theoretical.
+ * The scan sees only the first key. It cannot detect a duplicate in the rest of
+ * an over-window body.
  */
-const MODEL_SNIFF_REGEX =
-  /^\s*\{\s*"model"\s*:\s*("(?:[^"\\\x00-\x1f]|\\["\\\/bfnrt]|\\u[0-9a-fA-F]{4})*")/;
+const JSON_STRING = String.raw`"(?:[^"\\\x00-\x1f]|\\["\\/bfnrt]|\\u[0-9a-fA-F]{4})*"`;
+const MODEL_SNIFF_REGEX = new RegExp(String.raw`^[ \t\r\n]*\{[ \t\r\n]*(${JSON_STRING})[ \t\r\n]*:[ \t\r\n]*(${JSON_STRING})`, "d");
 
-/**
- * Scan the leading bytes of a request body for the top-level `"model"` key.
- *
- * Returns the unescaped model name string on a match, or `undefined` when:
- *   - the buffer does not begin with `{"model": ...`,
- *   - the value exceeds 200 characters and has no Cursor, Together or Gemini qualifier,
- *   - the captured literal is malformed JSON (JSON.parse throws), or
- *   - the buffer is empty.
- *
- * The return is the MODEL NAME STRING, not the quoted JSON literal — escape
- * sequences are resolved by delegating to JSON.parse rather than re-implementing
- * its escape handling.
- */
-export const sniffLeadingModel = (prefix: Buffer): string | undefined => {
-  const text = prefix.subarray(0, MODEL_SNIFF_BYTES).toString("utf8");
-  const match = MODEL_SNIFF_REGEX.exec(text);
-  if (match === null || match[1] === undefined) return undefined;
+/** The model name and the byte span of its quoted value, with an exclusive end. */
+export type LeadingModel = { readonly name: string; readonly start: number; readonly end: number };
+
+/** Scan the prefix for a complete model string at the first top-level key. */
+export const sniffLeadingModel = (prefix: Buffer): LeadingModel | undefined => {
+  // Latin-1 keeps regex offsets equal to byte offsets. Decode only the literals as UTF-8.
+  const text = prefix.toString("latin1", 0, MODEL_SNIFF_BYTES);
+  const spans = MODEL_SNIFF_REGEX.exec(text)?.indices;
+  const key = spans?.[1];
+  const value = spans?.[2];
+  if (key === undefined || value === undefined) return undefined;
   try {
-    const parsed: unknown = JSON.parse(match[1]);
-    return ModelPeekSchema.safeParse({ model: parsed }).data?.model;
+    if (JSON.parse(prefix.toString("utf8", ...key)) !== "model") return undefined;
+    const parsed: unknown = JSON.parse(prefix.toString("utf8", ...value));
+    const name = ModelPeekSchema.safeParse({ model: parsed }).data?.model;
+    return name === undefined ? undefined : { name, start: value[0], end: value[1] };
   } catch {
     return undefined;
   }
