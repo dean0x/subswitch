@@ -158,6 +158,7 @@ The client does not run its overload retry for the original error.
 
 After a successful limit hop, the next tool turn tries that target first.
 A hop for `overload` or `server_error` does not pin the conversation to the fallback target.
+If the hop serves the request, the relay clears the older pin for that conversation unless a newer pin exists.
 The next tool turn can return to Anthropic.
 If Anthropic refuses that turn as invalid, the relay returns the refusal and the subagent run ends.
 A new user text turn with no tool result tries Anthropic again if it is ready or can accept a recovery probe.
@@ -166,7 +167,8 @@ If Anthropic is still unavailable, that turn uses list order and can move from a
 Only a recognized Codex limit starts a cooldown for a ready fallback. The relay skips that target until the cooldown ends.
 Together and Kimi do not record limits for this rule. An ordinary 403 or 500 can leave the same fallback eligible for the next request.
 The relay caps limit cooldowns at one hour. An ordinary `overload` or `server_error` reply starts no cooldown.
-If an Anthropic recovery probe gets either configured trigger, the relay waits at most 60 seconds before another probe can run.
+If an Anthropic recovery probe gets an `overload` or `server_error` reply, the relay caps the wait before the next probe at 60 seconds.
+A `limit` reply keeps the one-hour cap.
 A restart clears cooldowns and conversation pins.
 
 Use **one account per relay**. Two Anthropic sign-ins share the same cooldown for a source model.
