@@ -150,12 +150,21 @@ export type ForwardedBody =
 /** Own the client reply after a complete origin body, or call replay to send the origin reply. */
 export type Takeover = (reply: { readonly replay: () => void }) => void | Promise<void>;
 
-export interface ForwardHooks {
+export type LimitReplyStatus = 429 | 500 | 503 | 529;
+
+export interface LimitReplyHooks {
+  readonly limitReplyStatuses: ReadonlySet<LimitReplyStatus>;
+  readonly onLimitReply: (head: { readonly status: LimitReplyStatus; readonly rawHeaders: readonly string[] }) => Takeover | undefined;
+}
+
+export type ForwardHooks = {
   readonly onResponse?: ((response: IncomingMessage) => Promise<void>) | undefined;
   readonly onUnauthorized?: (() => Promise<readonly string[]>) | undefined;
   readonly onError?: ((error: unknown) => void) | undefined;
-  readonly onLimitReply?: ((head: { readonly status: 429; readonly rawHeaders: readonly string[] }) => Takeover | undefined) | undefined;
-}
+} & (LimitReplyHooks | { readonly onLimitReply?: undefined; readonly limitReplyStatuses?: undefined });
+
+const isLimitReplyStatus = (status: number | undefined): status is LimitReplyStatus =>
+  status === 429 || status === 500 || status === 503 || status === 529;
 
 // Keep origin header casing, order, and duplicates. Only the relay can mark a synthesized reply.
 const relayHead = (res: ServerResponse, origin: IncomingMessage): void => {
@@ -285,7 +294,9 @@ export const createRawHttpForwarder = (options: PassthroughOptions): RawHttpForw
           upstreamRes.destroy(); upstream.destroy();
           res.off("close", onClose);
           void hooks.onUnauthorized().then(headers => {
-            forward(req, res, consumed, requestPath, headers, { ...hooks, onUnauthorized: undefined, onLimitReply: undefined });
+            forward(req, res, consumed, requestPath, headers, {
+              ...hooks, onUnauthorized: undefined, onLimitReply: undefined, limitReplyStatuses: undefined,
+            });
           }).catch(error => hooks.onError ? hooks.onError(error) : res.destroy());
           return;
         }
@@ -298,11 +309,12 @@ export const createRawHttpForwarder = (options: PassthroughOptions): RawHttpForw
         // Keep the transport error handler after read cleanup: a client close can
         // destroy the upstream before the upstream response emits its error.
         upstreamRes.on("error", () => res.destroy());
-        if (hooks?.onLimitReply && upstreamRes.statusCode === 429 && consumed.kind === "complete" &&
+        const status = upstreamRes.statusCode;
+        if (hooks?.onLimitReply && isLimitReplyStatus(status) && hooks.limitReplyStatuses.has(status) && consumed.kind === "complete" &&
           req.method === "POST" && (requestPath ?? req.url)?.split("?", 1)[0] === "/v1/messages" && !res.headersSent) {
           let takeover: Takeover | undefined;
           try {
-            takeover = hooks.onLimitReply({ status: 429, rawHeaders: upstreamRes.rawHeaders.slice() });
+            takeover = hooks.onLimitReply({ status, rawHeaders: upstreamRes.rawHeaders.slice() });
           } catch {
             // A hook fault must not replace the origin reply.
           }

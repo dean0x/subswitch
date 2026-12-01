@@ -39,13 +39,15 @@ const setupLimitForwarder = async (
   handler: Parameters<typeof startFakeUpstream>[0],
   onLimitReply: (res: http.ServerResponse) => NonNullable<ForwardHooks["onLimitReply"]>,
   logger: Parameters<typeof createAnthropicForwarder>[0]["logger"] = { log() {} },
+  limitReplyStatuses: ReadonlySet<429 | 500 | 503 | 529> = new Set([429]),
 ) => {
   const origin = await startFakeUpstream(handler);
   const forward = createAnthropicForwarder({ baseUrl: origin.url, connectTimeoutMs: 1000, maxUpstreamSockets: 1, logger });
   // Use plain HTTP on loopback to check the wire bytes. The requests have no credentials.
   const relay = http.createServer((req, res) => {
     const kind = req.headers["x-fixture-prefix"] ? "prefix" : "complete";
-    forward(req, res, { kind, bytes: Buffer.alloc(0) }, req.headers["x-fixture-hookless"] ? undefined : { onLimitReply: onLimitReply(res) });
+    const hooks = req.headers["x-fixture-hookless"] ? undefined : { limitReplyStatuses, onLimitReply: onLimitReply(res) };
+    forward(req, res, { kind, bytes: Buffer.alloc(0) }, hooks);
   });
   cleanups.push(origin.close, () => new Promise<void>((resolve) => {
     forward.close?.();
@@ -82,6 +84,22 @@ describe("anthropic passthrough limit hook", () => {
     await request("/v1/messages", ["x-fixture-prefix", "1"]);
     assert.deepEqual(await request(), await request("/v1/messages", ["x-fixture-hookless", "1"]));
     assert.deepEqual(offered, [429]);
+  });
+
+  it("offers only a configured head on a complete POST to messages", async () => {
+    const offered: number[] = [];
+    const { request } = await setupLimitForwarder((req, res) => {
+      res.writeHead(Number(req.headers["x-fixture-status"] ?? 529)).end("origin");
+    }, () => head => { offered.push(head.status); }, undefined, new Set([529]));
+
+    for (const status of [200, 429, 500, 502, 503, 504]) {
+      await request("/v1/messages", ["x-fixture-status", String(status)]);
+    }
+    await request("/v1/messages/count_tokens");
+    await request("/v1/messages", [], "GET");
+    await request("/v1/messages", ["x-fixture-prefix", "1"]);
+    await request("/v1/messages?beta=true");
+    assert.deepEqual(offered, [529]);
   });
 
   it("reports the limit before takeover and sends no origin headers on a replacement", async () => {

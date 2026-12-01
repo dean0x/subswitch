@@ -1,4 +1,5 @@
 import { createColors } from "picocolors";
+import type { MODEL_FALLBACK_TRIGGERS } from "./config.js";
 import type { AnthropicErrorType } from "./errors.js";
 import { resolveColorEnabled } from "./tty.js";
 import type { LimitObservation } from "./limit-observation.js";
@@ -18,7 +19,9 @@ export interface LogFields {
   /** Fixed value from the built rule; never request content. */
   readonly redirect?: string;
   readonly fallbackTo?: string;
-  readonly fallbackReason?: "limit" | "probe" | "returned" | "fallback_limit";
+  readonly fallbackReason?: "limit" | "overload" | "server_error" | "probe" | "returned" | "fallback_limit";
+  /** Trigger list from the built rule; never request content. */
+  readonly triggers?: readonly (typeof MODEL_FALLBACK_TRIGGERS)[number][];
   readonly cooldownUntil?: number;
   readonly status?: number | null;
   readonly upstreamErrorType?: LoggedUpstreamErrorType;
@@ -71,6 +74,7 @@ export const FIELD_KEYS = [
   "redirect",
   "fallbackTo",
   "fallbackReason",
+  "triggers",
   "cooldownUntil",
   "status",
   "upstreamErrorType",

@@ -247,6 +247,7 @@ export class QuotaStore {
     scope: AllowanceScope,
     retryAt?: number,
     reservation?: symbol,
+    maxRetryAt = Infinity,
   ): void {
     const current = this.scopes.get(scopeKey(scope));
     if (
@@ -256,11 +257,8 @@ export class QuotaStore {
       return;
     const state = this.copy(scope),
       now = this.clock.now();
-    state.retryConstraint = Math.max(state.retryConstraint, retryAt ?? 0);
-    state.nextRetry = Math.max(
-      now + this.cooldown(state),
-      state.retryConstraint,
-    );
+    state.retryConstraint = Math.max(state.retryConstraint, Math.min(retryAt ?? 0, maxRetryAt));
+    state.nextRetry = Math.max(Math.min(now + this.cooldown(state), maxRetryAt), state.retryConstraint);
     state.failureAt = now;
     state.failures++;
     state.failureRevision++;

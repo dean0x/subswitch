@@ -319,7 +319,7 @@ describe("Kimi leg: credential leak rows", () => {
       const entry = { target: "kimi:k3" };
       const hop = kind === "fallback hop";
       const rig = await startRig(t, {
-        modelRedirects: { [source]: hop ? { primary: "anthropic", enabled: true, fallbacks: [entry] }
+        modelRedirects: { [source]: hop ? { primary: "anthropic", enabled: true, fallbacks: [entry], triggers: ["limit"] }
           : { ...entry, enabled: true } },
         ...(hop ? { anthropic: jsonReply(429, {}, { "anthropic-ratelimit-unified-status": "rejected" }) } : {}),
       });

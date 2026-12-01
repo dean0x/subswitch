@@ -46,7 +46,7 @@ export interface QuotaAttempt {
   readonly probing: boolean;
   readonly succeed: () => void;
   readonly limit: (failure: ClassifiedFailure, options?: { readonly maxRetryAt?: number }) => void;
-  readonly fail: (retryAt?: number) => void;
+  readonly fail: (retryAt?: number, maxRetryAt?: number) => void;
   readonly abort: () => void;
   readonly finish: () => void;
 }
@@ -82,7 +82,7 @@ export const beginQuotaAttempt = (
       if (options === undefined) quota.fail(scoped, reservation);
       else recordScopeLimit(quota, scoped, reservation, options.maxRetryAt);
     }),
-    fail: retryAt => end(() => quota.recoveryFailure(scope, retryAt, reservation)),
+    fail: (retryAt, maxRetryAt) => end(() => quota.recoveryFailure(scope, retryAt, reservation, maxRetryAt)),
     abort: finish,
     finish,
   };

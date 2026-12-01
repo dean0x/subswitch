@@ -57,7 +57,10 @@ describe("modelRedirects config sources", () => {
   const primary = { primary: "anthropic", fallbacks: [{ target: "codex:sol" }] };
   const primaryRule = { "claude-opus-5-5": primary };
 
-  for (const [name, modelRedirects] of Object.entries({ rule, "primary rule": primaryRule, "empty object": {}, "empty array": [], null: null })) {
+  const triggeredRule = { "claude-opus-5-5": { ...primary, triggers: ["limit", "overload"] } };
+  for (const [name, modelRedirects] of Object.entries({
+    rule, "primary rule": primaryRule, "primary rule with triggers": triggeredRule, "empty object": {}, "empty array": [], null: null,
+  })) {
     it(`refuses a project ${name} and names only modelRedirects`, () => {
       const result = loadFiles({ [projectPath]: { modelRedirects } });
       assert.ok(!result.ok && result.error.kind === "translate");
@@ -79,7 +82,7 @@ describe("modelRedirects config sources", () => {
     const user = loadFiles({ [userPath]: { modelRedirects: primaryRule } });
     const selected = loadFiles({ [selectedPath]: { modelRedirects: primaryRule } }, { SUBSWITCH_CONFIG: selectedPath });
     assert.ok(user.ok && selected.ok);
-    const expected = { "claude-opus-5-5": { ...primary, enabled: true } };
+    const expected = { "claude-opus-5-5": { ...primary, enabled: true, triggers: ["limit"] } };
     assert.deepEqual(user.value.config.modelRedirects, expected);
     assert.deepEqual(selected.value.config.modelRedirects, expected);
   });
@@ -94,7 +97,6 @@ describe("modelRedirects config sources", () => {
     ["four fallback entries", { ...primary, fallbacks: Array(4).fill(primary.fallbacks[0]) }],
     ["rule-level metered", { ...primary, metered: true }],
     ["fallbacks on a target rule", { ...rule["claude-opus-5-5"], fallbacks: primary.fallbacks }],
-    ["a trigger key", { ...primary, triggers: ["limit"] }],
     ["an unknown entry key", { ...primary, fallbacks: [{ target: "codex:sol", extra: "fixture-value" }] }],
     ["an entry with metered false", { ...primary, fallbacks: [{ target: "codex:sol", metered: false }] }],
     ["an entry without a target", { ...primary, fallbacks: [{}] }],

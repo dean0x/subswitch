@@ -147,7 +147,7 @@ describe("codex leg", () => {
       const entry = { target: "codex:gpt-6.2-sol" };
       const hop = kind === "fallback hop";
       const rig = await setupRig(sseHandler(loadSse("text-only.sse")), {
-        modelRedirects: { [source]: hop ? { primary: "anthropic", enabled: true, fallbacks: [entry] }
+        modelRedirects: { [source]: hop ? { primary: "anthropic", enabled: true, fallbacks: [entry], triggers: ["limit"] }
           : { target: "codex:sol", enabled: true } },
         ...(hop ? { anthropicHandler: (_req, res) =>
           res.writeHead(429, { "anthropic-ratelimit-unified-status": "rejected" }).end("{}") } : {}),

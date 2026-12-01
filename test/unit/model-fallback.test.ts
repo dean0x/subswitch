@@ -13,7 +13,9 @@ import type { ClassifiedFailure } from "../../src/routing/routing-types.js";
 
 const first = { provider: "codex", id: "first", marker: "source->codex:first", metered: false } as const;
 const second = { provider: "kimi", id: "second", marker: "source->kimi:second", metered: false } as const;
-const rule: PrimaryRedirect = { kind: "primary", source: "source", marker: "source->anthropic", fallbacks: [first, second] };
+const rule: PrimaryRedirect = {
+  kind: "primary", source: "source", marker: "source->anthropic", fallbacks: [first, second], triggers: ["limit"],
+};
 const primaryScope = passthroughScope(rule.source);
 const firstScope = fallbackScope(first.provider, first.id);
 const secondScope = fallbackScope(second.provider, second.id);
@@ -22,9 +24,9 @@ const limit: ClassifiedFailure = {
   kind: "quota", status: 429, evidence: "unknown", windows: [], bodyTruncated: false, responseCommitted: false,
 };
 
-const fixture = () => {
+const fixture = (activeRule = rule, jitter = 0.5) => {
   let now = 0;
-  const clock = { now: () => now, monotonic: () => now, random: () => 0.5 };
+  const clock = { now: () => now, monotonic: () => now, random: () => jitter };
   const quota = new QuotaStore(clock);
   const warnings: LogFields[] = [];
   const calls: string[] = [];
@@ -51,8 +53,8 @@ const fixture = () => {
     const res = new ServerResponse(req);
     const reports: FallbackReport[] = [];
     const messages = [{ role: "user", content: text }, ...(continuation === undefined ? [] : [{ role: "user", content: continuation }])];
-    const parsed = { model: rule.source, messages };
-    await coordinator.run(req, res, rule, body ?? Buffer.from(JSON.stringify(parsed)), parsed, state => reports.push(state));
+    const parsed = { model: activeRule.source, messages };
+    await coordinator.run(req, res, activeRule, body ?? Buffer.from(JSON.stringify(parsed)), parsed, state => reports.push(state));
     return { res, reports, head: heads.get(res)?.onLimitReply };
   };
   return { quota, warnings, calls, unsigned, start, advance: (ms: number) => { now += ms; },
@@ -301,6 +303,71 @@ test("a non-limit probe error restores cooldown, but a close without a head free
   const failed = await f.start("start", "continue");
   close(failed.res, 500);
   assert.equal(f.quota.readiness(primaryScope), "exhausted");
+});
+
+const overloadRule: PrimaryRedirect = { ...rule, triggers: ["limit", "overload"] };
+const overloadHead = { status: 529, rawHeaders: ["Retry-After", "86400"] } as const;
+
+test("an overload hop starts no cooldown or pin and relays the next tool turn refusal", async () => {
+  const f = fixture(overloadRule);
+  const request = await f.start();
+  await request.head?.(overloadHead)?.({ replay: () => close(request.res, 529) });
+  const next = await f.start("start", toolResult);
+  await next.head?.({ status: 429, rawHeaders: [] })?.({ replay: () => close(next.res, 429) });
+  if (!next.res.headersSent) close(next.res, 429);
+  assert.deepEqual([
+    request.res.headersSent && request.res.statusCode,
+    f.quota.readiness(primaryScope), f.calls, next.res.headersSent && next.res.statusCode,
+  ], [200, "unknown", ["primary", "first", "primary"], 429]);
+});
+
+test("an overload probe caps Retry-After at 60 seconds without a new limit", async () => {
+  // A seeded observation gives a probe with no prior failures. The fixture's
+  // jitter gives a 48 s local backoff, so dropping Retry-After also fails.
+  const f = fixture(overloadRule, 0);
+  f.quota.observe(primaryScope, [{ id: "window", exhausted: true, observedAt: 0, source: "inference" }], 0);
+  const observations = f.quota.observations(primaryScope);
+  const request = await f.start();
+  await request.head?.({ ...overloadHead, rawHeaders: [...overloadHead.rawHeaders, ...trigger.rawHeaders] })?.({
+    replay: () => close(request.res, 529),
+  });
+  assert.deepEqual([
+    f.calls, f.quota.cooldownUntil(primaryScope), f.quota.observations(primaryScope),
+  ], [["primary", "first"], 60_000, observations]);
+});
+
+test("a non-limit recovery probe also caps the store backoff after a rejected 429", async () => {
+  const f = fixture(overloadRule);
+  await engage(f);
+  f.advance(60_000);
+  const probe = await f.start("start", "continue");
+  const hop = probe.head?.(overloadHead);
+  assert.ok(hop);
+  await hop({ replay: () => assert.fail("fallback available") });
+  f.advance(59_999);
+  assert.equal(f.quota.readiness(primaryScope), "exhausted");
+  f.advance(1);
+  assert.equal(f.quota.readiness(primaryScope), "eligible-for-retry");
+});
+
+test("a non-limit hop clears a prior limit pin but not a newer pin from a parallel turn", async () => {
+  for (const parallelLimit of [false, true]) {
+    const f = fixture(overloadRule);
+    await engage(f);
+    f.advance(60_000);
+    close((await f.start("another conversation")).res, 200);
+    const request = await f.start("start", "continue");
+    const hop = request.head?.(overloadHead);
+    assert.ok(hop);
+    if (parallelLimit) {
+      await engage(f);
+      f.advance(60_000);
+      close((await f.start("another conversation")).res, 200);
+    }
+    await hop({ replay: () => assert.fail("fallback available") });
+    await f.start("start", toolResult);
+    assert.equal(f.calls.at(-1), parallelLimit ? "first" : "primary");
+  }
 });
 
 test("a quota fault before fallback admission leaves the client on the origin reply", async () => {

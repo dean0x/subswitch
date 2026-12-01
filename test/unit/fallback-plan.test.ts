@@ -5,7 +5,9 @@ import type { FallbackTarget, PrimaryRedirect } from "../../src/model-redirect.j
 
 const first = { provider: "codex", id: "first", marker: "source->codex:first", metered: false } as const;
 const second = { provider: "kimi", id: "second", marker: "source->kimi:second", metered: false } as const;
-const rule: PrimaryRedirect = { kind: "primary", source: "source", marker: "source->anthropic", fallbacks: [first, second] };
+const rule: PrimaryRedirect = {
+  kind: "primary", source: "source", marker: "source->anthropic", fallbacks: [first, second], triggers: ["limit"],
+};
 const guarded = { kind: "primary", mode: "guarded", allowProbe: true };
 const normal = { kind: "primary", mode: "normal" };
 const hop = (target: FallbackTarget) => ({ kind: "fallback", target });
@@ -63,13 +65,13 @@ test("pins use 256-entry LRU order and expire after four hours idle", () => {
   const pins = new PinMap({ now: () => now, monotonic: () => now, random: () => 0.5 });
   for (let n = 0; n < 256; n++) pins.set(`key-${n}`, first);
   now = 1;
-  assert.equal(pins.get("key-0"), first);
+  assert.equal(pins.get("key-0")?.target, first);
   pins.set("key-256", second);
   assert.equal(pins.get("key-1"), undefined);
   now = 4 * 60 * 60 * 1000;
   assert.equal(pins.get("key-2"), undefined);
-  assert.equal(pins.get("key-0"), first);
-  assert.equal(pins.get("key-256"), second);
+  assert.equal(pins.get("key-0")?.target, first);
+  assert.equal(pins.get("key-256")?.target, second);
 });
 
 test("a close without a head cannot count as success", () => {

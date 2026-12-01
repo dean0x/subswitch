@@ -197,6 +197,13 @@ const ModelFallbackEntrySchema = z.strictObject({
   metered: z.literal(true).optional(),
 }).readonly();
 
+export const MODEL_FALLBACK_TRIGGERS = ["limit", "overload", "server_error"] as const;
+export const ModelFallbackTriggersSchema = z.array(z.enum(MODEL_FALLBACK_TRIGGERS))
+  .max(MODEL_FALLBACK_TRIGGERS.length)
+  .refine(triggers => triggers.includes("limit"), { message: "triggers must include limit" })
+  .refine(triggers => new Set(triggers).size === triggers.length, { message: "triggers must be unique" })
+  .readonly();
+
 const ModelRedirectSchema = z.union([
   z.strictObject({
     target: ModelRedirectTargetSchema,
@@ -207,6 +214,7 @@ const ModelRedirectSchema = z.union([
     primary: z.literal("anthropic"),
     enabled: z.boolean().default(true),
     fallbacks: z.array(ModelFallbackEntrySchema).min(1).max(MAX_MODEL_FALLBACKS).readonly(),
+    triggers: ModelFallbackTriggersSchema.prefault(["limit"]),
   }),
 ]);
 

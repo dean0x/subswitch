@@ -1,7 +1,8 @@
 import { z } from "zod";
 import { claudeModel } from "./claude-models.js";
 import {
-  MAX_MODEL_FALLBACKS, MAX_MODEL_REDIRECTS, ModelRedirectSourceSchema, ModelRedirectTargetSchema, withCredential,
+  MAX_MODEL_FALLBACKS, MAX_MODEL_REDIRECTS, ModelFallbackTriggersSchema, ModelRedirectSourceSchema, ModelRedirectTargetSchema,
+  withCredential,
   type Config, type CredentialKindTable, type ModelRedirectConfig, type ProviderRuntimeConfig,
 } from "./config.js";
 import {
@@ -24,18 +25,21 @@ type ActiveRedirect = FallbackTarget & {
   readonly source: string;
 };
 
+type PrimaryConfig = Extract<ModelRedirectConfig, { primary: string }>;
+type Triggers = PrimaryConfig["triggers"];
+
 export type PrimaryRedirect = {
   readonly kind: "primary";
   readonly source: string;
   readonly marker: string;
   readonly fallbacks: readonly FallbackTarget[];
+  readonly triggers: Triggers;
 };
 
 type ActiveRule = ActiveRedirect | PrimaryRedirect;
-type PrimaryConfig = Extract<ModelRedirectConfig, { primary: string }>;
 type RedirectRule = ActiveRule | ({ readonly kind: "off"; readonly source: string } & (
   | { readonly target: string }
-  | { readonly primary: PrimaryConfig["primary"]; readonly fallbackCount: number }
+  | { readonly primary: PrimaryConfig["primary"]; readonly fallbackCount: number; readonly triggers: Triggers }
 ));
 
 export interface RedirectTable {
@@ -138,7 +142,7 @@ const resolveRule = (
       return err({ code: "duplicate_target", fallbackIndex: index });
     fallbacks.push(target);
   }
-  return ok({ kind: "primary", source, marker: `${source}->${rule.primary}`, fallbacks });
+  return ok({ kind: "primary", source, marker: `${source}->${rule.primary}`, fallbacks, triggers: rule.triggers });
 };
 
 /** Resolve a parsed rule regardless of its enabled flag. Share the registry lookup across rules. */
@@ -173,7 +177,7 @@ export const buildRedirectTable = (
     if (claudeModel(source) === undefined) uncatalogued.push(source);
     if (!rule.enabled) {
       rules.push("target" in rule ? { kind: "off", source, target: rule.target }
-        : { kind: "off", source, primary: rule.primary, fallbackCount: rule.fallbacks.length });
+        : { kind: "off", source, primary: rule.primary, fallbackCount: rule.fallbacks.length, triggers: rule.triggers });
       continue;
     }
     const result = resolve(source, rule);
@@ -223,6 +227,7 @@ export const RedirectSummarySchema = z.array(z.discriminatedUnion("kind", [
     source: ModelRedirectSourceSchema,
     enabled: z.boolean(),
     fallbacks: z.int().min(1).max(MAX_MODEL_FALLBACKS),
+    triggers: ModelFallbackTriggersSchema.optional(),
     state: z.enum(["ready", "retry", "cooldown", "probing"]).optional(),
   }),
 ])).max(MAX_MODEL_REDIRECTS).readonly();
@@ -230,15 +235,24 @@ export const RedirectSummarySchema = z.array(z.discriminatedUnion("kind", [
 type RedirectSummary = z.output<typeof RedirectSummarySchema>;
 export type PrimaryRedirectState = NonNullable<Extract<RedirectSummary[number], { kind: "primary" }>["state"]>;
 
+export const nonDefaultTriggers = (triggers: Triggers | undefined): Triggers | undefined =>
+  triggers !== undefined && triggers.length > 1 ? triggers : undefined;
+
+const summaryTriggers = (triggers: Triggers): { readonly triggers?: Triggers } => {
+  const configured = nonDefaultTriggers(triggers);
+  return configured === undefined ? {} : { triggers: configured };
+};
+
 export const redirectSummary = (table: RedirectTable, readiness?: (source: string) => PrimaryRedirectState): RedirectSummary =>
   table.rules.map(rule => {
     if (rule.kind === "primary") return {
       kind: "primary", source: rule.source, enabled: true, fallbacks: rule.fallbacks.length,
+      ...summaryTriggers(rule.triggers),
       ...(readiness === undefined ? {} : { state: readiness(rule.source) }),
     };
     if (rule.kind === "off") {
       if ("target" in rule) return { kind: "off", source: rule.source, target: rule.target };
-      return { kind: "primary", source: rule.source, enabled: false, fallbacks: rule.fallbackCount };
+      return { kind: "primary", source: rule.source, enabled: false, fallbacks: rule.fallbackCount, ...summaryTriggers(rule.triggers) };
     }
     const { kind, source, provider, id, metered } = rule;
     return { kind, source, provider, id, metered };
