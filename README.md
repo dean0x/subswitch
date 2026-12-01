@@ -1354,30 +1354,31 @@ The estimate is the least-wrong option available.
 
 ### `subswitch models --json`
 
-`subswitch models --json` outputs a single JSON object describing the full model registry
-and alias resolution under the current config. It is the machine-readable counterpart to
-the human-readable `subswitch models` table.
+`subswitch models --json` returns one JSON object. It reports the model registry,
+aliases, redirect rules, and Cursor policy for the current config.
+It makes no network calls, reads no credentials, and does not start the Cursor CLI.
 
 ```
 subswitch models --json | jq .models[].id
 ```
 
-**Schema** (`schemaVersion: 1`):
+**Claude Code schema** (`schemaVersion: 1`, with an abbreviated `models` array):
 
 ```json
 {
   "kind": "models",
   "schemaVersion": 1,
-  "subswitchVersion": "0.1.0",
+  "subswitchVersion": "<installed version>",
   "name": "subswitch",
   "fallbackProvider": "anthropic",
   "configPath": "/path/to/subswitch.config.json",
-  "configFileFound": false,
+  "configFileFound": true,
   "providers": [
     { "id": "anthropic", "displayName": "Anthropic", "routing": "passthrough" },
     { "id": "codex", "displayName": "Codex", "routing": "registry" },
     { "id": "together", "displayName": "Together", "routing": "registry" },
     { "id": "kimi", "displayName": "Kimi", "routing": "registry" },
+    { "id": "gemini", "displayName": "Gemini", "routing": "registry" },
     { "id": "cursor", "displayName": "Cursor CLI", "routing": "registry" }
   ],
   "models": [
@@ -1403,32 +1404,94 @@ subswitch models --json | jq .models[].id
       "retired": true,
       "source": "registry"
     }
-  ]
+  ],
+  "modelRedirects": [
+    {
+      "source": "claude-opus-5-5",
+      "kind": "primary",
+      "claudeModel": null,
+      "enabled": true,
+      "triggers": ["limit"],
+      "targets": [{ "provider": "codex", "id": "gpt-6.2-sol", "metered": false }],
+      "status": "on",
+      "reason": "ok"
+    }
+  ],
+  "cursor": {
+    "qualifier": "cursor:",
+    "active": false,
+    "allowPaidModels": false,
+    "basePool": ["composer-2.5", "cursor-grok-4.5-high", "cursor-grok-4.6-high"]
+  }
 }
 ```
 
 **Field notes**:
 
-- `schemaVersion` is an integer that bumps on any breaking change to this structure.
-  Consumers of the default/`--client claude-code` shape must check `schemaVersion === 1` before reading other fields.
-  The Codex and combined shapes use version 2 and the `client` discriminator described below.
-- `gen` is an integer tuple (`[5, 6]`), not a string (`"5.6"`). String comparison sorts
-  `"5.10"` before `"5.9"` — the tuple is the correct form for numeric comparison.
-  `gen` is omitted when the generation is unknown; it is always present for registry entries.
-- `preview` and `retired` are always-present booleans — no `?? false` needed in consumers.
-  A retired entry is still listed so consumers can see it, but it reports
-  `routable: false` and carries no derived alias; it routes only by its exact id.
-- `family` is omitted for models with no family alias (e.g. `gpt-5.5`).
+- `schemaVersion` is an integer. A change that breaks compatibility increases it.
+  For the default or `--client claude-code` output, check `schemaVersion === 1` first.
+  The Codex and combined outputs use version 2 and the `client` field.
+- `modelRedirects` and `cursor` are new keys in schema 1. If either key is absent, the CLI is an older version.
+  Check for each key before use. Do not treat a missing `modelRedirects` key as an empty list.
+- `configPath` is a local path. Do not publish it.
+- `gen` is an integer tuple (`[5, 6]`), not a string (`"5.6"`). Use it to compare generations as numbers.
+  The report omits `gen` when the registry does not give a generation.
+- `preview` and `retired` are booleans in every model row.
+  A retired entry stays in the report with `routable: false` and no derived alias.
+- The report omits `family` when the registry entry has no family (for example, `gpt-5.5`).
 - `reasoningEfforts` is an array of strings, present only when the registry entry
   narrows the accepted Responses effort vocabulary below the backend default
   (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). Absence means the
   full backend set applies. Every GPT-6 entry declares `low`, `medium`, `high`, `xhigh`, `max`.
-- Anthropic appears in `providers` with zero model rows. subswitch cannot enumerate Claude
-  model names — it prefix-matches them and relays verbatim — so including a fabricated list
-  would be a lie that consumers might cache. The `fallbackProvider: "anthropic"` field
-  identifies where everything unresolved goes.
-- `aliases[].source` is `"derived"` for family aliases computed from the registry, or
-  `"config"` for entries you wrote in `providers.codex.aliases`.
+- Schema 1 `providers[].id` uses `anthropic`, `codex`, `together`, `kimi`, `gemini`, and `cursor`.
+  `fallbackProvider: "anthropic"` names the default passthrough destination. It has no entries in `models`.
+- `aliases[].source` is `"derived"` for family aliases from the registry, or
+  `"config"` for aliases from the provider config.
+
+**Redirect rules (`modelRedirects`)**
+
+The array has one row per rule, in config key order. If there are no rules, it is `[]`.
+
+| Field | Value |
+| --- | --- |
+| `source` | The source name from the config. |
+| `kind` | `"primary"` for an Anthropic-first rule, or `"target"` for a direct redirect. |
+| `claudeModel` | Always `null` in this release. |
+| `enabled` | The rule's boolean flag. The default is `true`. |
+| `triggers` | Fixed in this release: `["limit"]` for `primary`, or `[]` for `target`. |
+| `targets` | One resolved target for `target`, or resolved fallbacks in config order for `primary`. Each entry has only `provider`, `id` (the resolved model ID), and `metered` (a boolean). An invalid rule has `[]`. |
+| `status` and `reason` | A valid rule has `"on"` / `"ok"` if enabled, or `"off"` / `"disabled"` if disabled. An invalid rule has `"invalid"` and one of the codes below. |
+
+| Invalid `reason` | Meaning |
+| --- | --- |
+| `target_unqualified` | The target does not use a known `provider:model` qualifier. |
+| `target_unresolved` | The target does not resolve to a model. |
+| `target_provider_mismatch` | The target resolves to a different provider. |
+| `provider_inactive` | The target provider is inactive. |
+| `fallback_unsupported` | The target does not support fallback. |
+| `redirect_unsupported` | The target provider does not accept redirects. |
+| `metered_opt_in_required` | The target requires `metered: true`. |
+| `duplicate_target` | Two fallback entries resolve to the same provider and model ID. |
+
+An invalid rule does not stop the report. If the rule is enabled, `serve` refuses to start.
+If the rule is disabled, `serve` skips target resolution for that rule, but the report still checks it.
+A source that is also a `routes` key, or a rule with `claudeModel` or `triggers`, fails config load.
+On a config load failure, `models --json` exits with code 1 and leaves stdout empty.
+
+Do not copy report fields into a user config. In particular, do not add `metered: true` on the user's behalf.
+Only the user can opt in to a metered target. Older releases can reject that config field.
+Do not write `triggers` or `claudeModel` into the config. This release and older releases reject both keys.
+
+**Cursor policy (`cursor`)**
+
+| Field | Value |
+| --- | --- |
+| `qualifier` | `"cursor:"`. |
+| `active` | `true` when the config has a `providers.cursor` block. It does not report sign-in or CLI availability. |
+| `allowPaidModels` | The boolean value of `providers.cursor.allowPaidModels`. The default is `false`. |
+| `basePool` | The model IDs compiled into subswitch. This list is not a live Cursor catalog. |
+
+**Other JSON outputs**
 
 For `--client codex`, version 2 has this shape (model rows are abbreviated):
 
@@ -1438,8 +1501,11 @@ For `--client codex`, version 2 has this shape (model rows are abbreviated):
 
 For `--client all`, version 2 uses `client: "all"` and a `clients` object:
 `{"kind":"models","schemaVersion":2,"client":"all","clients":{"claude-code":<version-1 object>,"codex":<version-2 Codex object>}}`.
-Branch on both `schemaVersion` and `client`. Codex rows contain `id`, `provider`,
-`registered`, and `aliases`; they do not use the version-1 row schema.
+Check both `schemaVersion` and `client`. Codex rows have `id`, `provider`, `registered`, and `aliases`.
+Codex model rows use `provider: "claude"`. Only `clients["claude-code"]` has `modelRedirects` and `cursor`.
+
+Use `subswitch models --json --schema-version 3 --client <client>` to discover explicit routes.
+Only schema 3 reports `routes`. Its provider IDs are `codex` and `claude`, not the schema 1 list.
 
 ## How the Codex leg works
 

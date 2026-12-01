@@ -21,7 +21,7 @@ updated: 2026-11-30
 - **KB-INV-8** `npm run probe:kimi` and `npm run probe:gemini` share the parser, gate, folder and env helpers in `e2e/gates/live-check-shared.ts`. Live mode refuses CI and requires a TTY on stdin and stdout and the typed cap phrase. Gemini live mode sends real requests within the limits in `e2e/gates/gemini-live-caps.ts`. Its `--session-only` option requires `--models` and skips the probe and pause. Dry runs skip the gate and pause and use fake upstreams and sign-in data. Both set `SUBSWITCH_CONFIG` to a scratch file that holds only a port. `--evidence-root` requires an absolute physical path.
 - **KB-INV-9** The Kimi and Gemini checks start the client in a new temp folder. It holds only a small `package.json` with a new name for each run. The narrow allow rule (`Read(./package.json)`) stays as the second control. A `finally` path removes the folder with the scratch folder. The dry run uses the same path and runs in the suite in `test/integration/kimi-live-dry-run.test.ts`.
 - **KB-INV-10** The health key `modelRedirects` exists only when one or more rules exist (`buildHealthBody` in `src/server.ts` sends `undefined`, which JSON drops). A 0.9.1 strict health reader stays valid when no rules exist; `test/integration/health.test.ts` pins this. `RedirectSummarySchema` in `src/model-redirect.ts` is the one shape for health, `src/relay-record.ts` and doctor.
-- **KB-INV-11** `modelRedirects` comes only from the user config or a `SUBSWITCH_CONFIG` file. `PROJECT_REFUSED_KEYS` in `src/config.ts` refuses it in a project file. A rule that fails a load-time check makes `serve` refuse to start (`vetConfig`) and makes doctor fail, so no request ever meets a half-valid rule.
+- **KB-INV-11** `modelRedirects` comes only from the user config or a `SUBSWITCH_CONFIG` file. `PROJECT_REFUSED_KEYS` in `src/config.ts` refuses it in a project file. If an enabled rule fails target resolution, `vetConfig` stops `serve`, and doctor fails. The relay skips target resolution for disabled rules.
 - **KB-INV-12** An active redirect makes its target provider `optedIn` for doctor. A missing or broken credential for that target is a failure, not an informational row. A rule that does not resolve is a `redirect:` FAIL row.
 - **KB-INV-13** `npm run probe:redirect` keeps its bounds. `--live` refuses under CI, without a TTY on stdin and stdout, and without the typed cap phrase. The transport sends at most `CODEX_CAP` Codex requests, with no retry and no token refresh, and only after `Probe.identify` accepts the exact parent turn shape.
 - **KB-AP-1** Do not add a new check of "is the block there" next to `detectConfiguredProviders`, and do not read, stat or probe for a provider before you test `active`. A provider without its block must cause no file call under its home and no host probe.
@@ -32,6 +32,7 @@ updated: 2026-11-30
 - **KB-INV-17** `npm run probe:fallback` shares the gate helpers in `e2e/gates/live-check-shared.ts` with `probe:redirect`, among them `userTextWithinLimit`, `turnsOf` and `ownText`; the client text limit has one owner there. Live mode refuses CI, needs a TTY and the typed `CAP_PHRASE`, and sends at most `UPSTREAM_CAP` requests in all and `LEG_CAP` to each upstream, with no retry and no token refresh. The body and turn caps are `MAX_BODY` and `TURNS`.
 - **KB-INV-18** The probe injects one synthetic 429 (`limitInjector`); that first reply stays on loopback. Only the exact probe transcript (`probeKey`) may leave the front end. `--capture <limit_dir> <output>` makes no network request, needs private folders, selects the first retained Anthropic passthrough 429, saves only `anthropic-ratelimit-unified-*` headers, and does not overwrite a file (`flag: "wx"`).
 - **KB-AP-3** Do not run `probe:fallback --live` in an agent session and do not treat a dry pass as proof. Live mode reads the Claude sign-in through `probeHeaders` in `e2e/gates/credentials.ts` (Keychain on macOS) and the Codex `auth.json`. The route has no live check, and the live return and the real limit signature stay unconfirmed. Do not use the synthetic 429 to confirm the real limit signature.
+- **KB-INV-19** The Claude Code `models --json` schema stays at 1 and adds `modelRedirects` and `cursor`. The JSON command reads no credentials, makes no network calls, and does not start Cursor. Keep the rule rows separate from the health summary (KB-INV-10). With `--client all`, only the Claude Code child has the two keys.
 - The Rules list starts with this refresh. Older rules stay in `## Anti-Patterns` and `## Gotchas` below.
 
 ## Overview
@@ -144,7 +145,7 @@ Key exports: `PROVIDER_IDS`, `ProviderId`, `AliasesByProvider`, `MODEL_REGISTRY`
 - `service install`: `port`, `config`
 - `service uninstall`: no command flags
 - `doctor`: `client` (defaults to `all`; reverse checks run when configured)
-- `models`: `json`, `client` (defaults to `claude-code`)
+- `models`: `json`, `client` (defaults to `claude-code`), `schema-version` (`3` requires `--json` and an explicit `--client`)
 - `init`: `yes`, `dry-run`, `port`, `settings-target`, `client` (defaults to `claude-code`)
 
 Per-command flag validation walks `parseArgs` **tokens**, not `values`. The main switch is exhaustive (`default` assigns to `never` and calls `fail()`).
@@ -242,7 +243,7 @@ Pure planning layer (no side effects): `resolveInitDispatch`, `resolveOptionsFro
 - Provider absent from config file and no active redirect targets it → informational (`unconfigured`, or `not turned on` for Kimi).
 - Provider present, or the target of an active redirect rule, but credential missing/broken → failure (`UNAVAILABLE`). `optedIn` in `checkOneProvider` is true for a provider with a block and for an active redirect target.
 - Credential file exists but does not parse → failure regardless of opt-in.
-- `modelRedirects` fails a load-time check → failure (`redirect: FAIL (Invalid modelRedirects: …)`). A redirect to a provider that needs its block and has none (today Kimi) fails here, because that provider is inactive.
+- If an enabled rule fails target resolution, doctor reports `redirect: FAIL (Invalid modelRedirects: …)`. An inactive target provider is one cause.
 - A live relay whose redirect rules differ from the file → warning rows only, no failure (see the model-redirect section).
 
 **Together (`api-key` kind).** Doctor reads the key once per run through the injected reader (env first, then the Keychain on macOS). It never prints the value.
@@ -263,12 +264,9 @@ Pure planning layer (no side effects): `resolveInitDispatch`, `resolveOptionsFro
 
 **Config.** `modelRedirects` is a record keyed by source model name. A rule is `{ target, enabled?, metered? }` (strict object; `enabled` defaults to true; `metered` only as `true`). The source must be a lower-case reserved Claude name (`ModelRedirectSourceSchema`, built on `isReservedAnthropicName`), and the rule count is capped by `MAX_MODEL_REDIRECTS`. A source that is also a `routes` key is a config error. A project file can not set the key (see KB-INV-11).
 
-**Load-time checks.** `buildRedirectTable(config, providerConfig)` checks each enabled rule and collects every error as `modelRedirects.<source>: <reason>`. One error makes the result `Err`. A disabled rule skips the checks. Reasons:
-- The target is not `provider:model` with a known provider.
-- The target does not resolve to a model, or resolves to a different provider. The routing table for this check has no configured alias.
-- The target provider is inactive (not turned on).
-- The target credential kind is `api-key` (today Together) and the rule has no `metered: true`.
-`vetConfig` in `src/server.ts` runs this check last, so `serve` returns `Invalid modelRedirects: …` and does not start. Doctor runs the same function.
+**Target checks.** `createRedirectRuleResolver` in `src/model-redirect.ts` resolves targets without configured aliases. It returns a closed reason code for the first fault in a rule. `buildRedirectTable` checks enabled rules only. It formats the errors for `serve` and doctor. `vetConfig` stops `serve` on any such error.
+
+**Model JSON.** `modelRedirectRows` in `src/cli-report.ts` uses the same resolver for all rules, even disabled ones. Rows keep config key order. An invalid row has a closed reason code and no targets. A config load error is different: the CLI exits 1 with empty stdout. The `cursorPolicy` helper reports config and the compiled base pool, not a live catalog. See the [schema 1 contract](../../../README.md#subswitch-models---json) for the field and code lists.
 
 **Serve banner.** `src/cli.ts` writes one `  redirect  <rule>` row per rule (active and off) after the provider rows and before the codex ingress row. `formatRedirectRule` in `src/cli-report.ts` builds the text for the banner and for doctor: `source → provider:id`, with ` (metered)` added for a metered target, or `source → target (off)`.
 
@@ -487,8 +485,9 @@ To verify a relay, they also require a live record PID.
 controls Claude translation. `init --client codex|all` plans native TOML and SubSwitch
 writes through `codex-init.ts` Result-returning helpers; custom upstream trust is explicit.
 `doctor --client codex` checks native setup/auth/connectivity without refresh. Default
-`doctor` selects `all` but skips disabled reverse checks. `models --json` stays version 1
-for `claude-code`; version 2 has `client: codex|all` and separately documented shapes.
+`doctor` selects `all` but skips disabled reverse checks. The default `models --json`
+output is the Claude Code schema 1 contract (KB-INV-19). `--client codex` and `--client all`
+use schema 2 with a `client` field. Explicit route discovery uses only schema 3.
 
 Configuration precedence is explicit `SUBSWITCH_CONFIG` (no merge), otherwise permitted project
 settings over `$XDG_CONFIG_HOME/subswitch/config.json` over defaults. `userConfigPath` uses

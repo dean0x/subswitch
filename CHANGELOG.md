@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- Add `modelRedirects` and `cursor` to the Claude Code `subswitch models --json` output. The schema version stays 1.
+  The report lists redirect rules with ordered targets and status codes. It also shows the static Cursor policy.
+  With `--client all`, only the Claude Code child has these keys.
+
 ## [0.11.0] - 2026-12-01
 
 ### Added
