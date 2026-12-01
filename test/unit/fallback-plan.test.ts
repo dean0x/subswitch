@@ -5,7 +5,9 @@ import type { FallbackTarget, PrimaryRedirect } from "../../src/model-redirect.j
 
 const first = { provider: "codex", id: "first", marker: "source->codex:first", metered: false } as const;
 const second = { provider: "kimi", id: "second", marker: "source->kimi:second", metered: false } as const;
-const rule: PrimaryRedirect = { kind: "primary", source: "source", marker: "source->anthropic", fallbacks: [first, second] };
+const rule: PrimaryRedirect = {
+  kind: "primary", source: "source", marker: "source->anthropic", fallbacks: [first, second], triggers: ["limit"],
+};
 const guarded = { kind: "primary", mode: "guarded", allowProbe: true };
 const normal = { kind: "primary", mode: "normal" };
 const hop = (target: FallbackTarget) => ({ kind: "fallback", target });

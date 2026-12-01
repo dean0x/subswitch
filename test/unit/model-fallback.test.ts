@@ -13,7 +13,9 @@ import type { ClassifiedFailure } from "../../src/routing/routing-types.js";
 
 const first = { provider: "codex", id: "first", marker: "source->codex:first", metered: false } as const;
 const second = { provider: "kimi", id: "second", marker: "source->kimi:second", metered: false } as const;
-const rule: PrimaryRedirect = { kind: "primary", source: "source", marker: "source->anthropic", fallbacks: [first, second] };
+const rule: PrimaryRedirect = {
+  kind: "primary", source: "source", marker: "source->anthropic", fallbacks: [first, second], triggers: ["limit"],
+};
 const primaryScope = passthroughScope(rule.source);
 const firstScope = fallbackScope(first.provider, first.id);
 const secondScope = fallbackScope(second.provider, second.id);

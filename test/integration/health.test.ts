@@ -197,23 +197,43 @@ it("keeps the health body below 8 KiB at the redirect caps", async (t) => {
   assert.deepEqual(await classifyRelay(port, { home: authDir }), { kind: "legacy" });
 });
 
-it("keeps the primary rule health body below 8 KiB and omits all fallback ids at the caps", async (t) => {
-  const targets = [1, 2, 3].map(index => `together:fixture/fallback-${index}`);
+it("keeps primary health with all triggers below 8 KiB and omits fallback ids at the caps", async (t) => {
+  const ids = [1, 2, 3].map(index => `fixture/fallback-${index}`);
+  const fallbacks = ids.map(id => ({ target: `together:${id}`, metered: true }));
   const modelRedirects = Object.fromEntries(Array.from({ length: 16 }, (_, index) => [
     `claude-${String(index).padStart(2, "0")}-${"x".repeat(118)}`,
-    { primary: "anthropic", fallbacks: targets.map(target => ({ target, metered: true })) },
+    { primary: "anthropic", fallbacks, triggers: ["limit", "overload", "server_error"] },
   ]));
   const proxy = await startSubswitch({ modelRedirects });
   t.after(proxy.close);
+  const port = Number(new URL(proxy.url).port);
   const text = await (await fetch(`${proxy.url}/__subswitch/health`)).text();
-  assert.ok(Buffer.byteLength(text) < 8192);
-  for (const target of targets) assert.equal(text.includes(target.split(":")[1] ?? ""), false);
-  const doctor = await probeSubswitch(Number(new URL(proxy.url).port), { httpGet: makeLiveHttpGet() });
-  assert.equal(doctor.kind, "running");
-  assert.deepEqual(doctor.redirects, Object.keys(modelRedirects).map(source => ({
-    kind: "primary", source, enabled: true, fallbacks: 3, state: "ready",
-  })));
+
+  await t.test("bounds the health bytes", () => assert.ok(Buffer.byteLength(text) < 8192));
+  await t.test("omits each fallback id", () => assert.deepEqual(ids.filter(id => text.includes(id)), []));
+  await t.test("lets doctor read the primary summaries", async () => {
+    const doctor = await probeSubswitch(port, { httpGet: makeLiveHttpGet() });
+    assert.deepEqual(doctor.kind === "running" ? doctor.redirects : doctor.kind, Object.keys(modelRedirects).map(source => ({
+      kind: "primary", source, enabled: true, fallbacks: 3, triggers: ["limit", "overload", "server_error"], state: "ready",
+    })));
+  });
+  await t.test("lets the relay reader verify a legacy instance", async () => {
+    assert.deepEqual(await classifyRelay(port, { home: authDir }), { kind: "legacy" });
+  });
   assert.deepEqual(proxy.refusedStoreCalls, []);
+});
+
+it("keeps the same health bytes for implicit and explicit limit-only triggers", async (t) => {
+  const source = "claude-opus-5-5";
+  const primary = { primary: "anthropic", fallbacks: [{ target: "codex:sol" }] };
+  const implicit = await startSubswitch({ modelRedirects: { [source]: primary } });
+  t.after(implicit.close);
+  const explicit = await startSubswitch({ modelRedirects: { [source]: { ...primary, triggers: ["limit"] } } });
+  t.after(explicit.close);
+  const read = async (url: string) => (await fetch(`${url}/__subswitch/health`)).text();
+  const baseline = await read(implicit.url);
+  assert.match(baseline, /"modelRedirects":\[\{"kind":"primary","source":"claude-opus-5-5","enabled":true,"fallbacks":1,"state":"ready"\}\]/);
+  assert.equal(await read(explicit.url), baseline);
 });
 
 it("reports the primary scope as ready, in cooldown, ready to retry, and under probe", async (t) => {

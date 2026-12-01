@@ -53,10 +53,32 @@ it("lists primary fallbacks in order and marks the metered target", () => {
   ]);
 });
 
+it("shows non-default triggers after the banner targets or the off count", () => {
+  const loaded = loadConfig({ configPath: "fixture.json", env: {}, globalConfigPath: false,
+    readFile: () => JSON.stringify({ modelRedirects: {
+      "claude-opus-5-5": {
+        primary: "anthropic", fallbacks: [{ target: "together:fixture/fallback", metered: true }],
+        triggers: ["limit", "overload"],
+      },
+      "claude-haiku-5-5": {
+        primary: "anthropic", fallbacks: [{ target: "codex:sol" }],
+        triggers: ["server_error", "limit"], enabled: false,
+      },
+    } }) });
+  assert.ok(loaded.ok);
+  const { config } = loaded.value;
+  const built = buildRedirectTable(config, id => providerConfigFor(config, id));
+  assert.ok(built.ok);
+  assert.deepEqual(built.value.rules.map(formatRedirectBanner), [
+    "  redirect  claude-opus-5-5 → anthropic; fallbacks: together:fixture/fallback (metered); triggers: limit, overload",
+    "  redirect  claude-haiku-5-5 (1 fallback, off); triggers: server_error, limit",
+  ]);
+});
+
 const targetRow = z.strictObject({ provider: z.string(), id: z.string(), metered: z.boolean() });
 const redirectRow = z.strictObject({
   source: z.string(), kind: z.enum(["primary", "target"]), claudeModel: z.null(), enabled: z.boolean(),
-  triggers: z.union([z.tuple([z.literal("limit")]), z.tuple([])]), targets: z.array(targetRow),
+  triggers: z.array(z.enum(["limit", "overload", "server_error"])).max(3), targets: z.array(targetRow),
   status: z.enum(["on", "off", "invalid"]), reason: z.enum([
     "ok", "disabled", "target_unqualified", "target_unresolved", "target_provider_mismatch", "provider_inactive",
     "fallback_unsupported", "redirect_unsupported", "metered_opt_in_required", "duplicate_target",
@@ -94,6 +116,22 @@ it("reports off, on and invalid rules with strict row and target shapes", () => 
       targets: [{ provider: "codex", id: "gpt-6.2-astra", metered: false }], status: "on", reason: "ok" },
     { source: "claude-sonnet-5-5", kind: "target", claudeModel: null, enabled: false, triggers: [],
       targets: [], status: "invalid", reason: "target_unresolved" },
+  ]);
+});
+
+it("reports the configured trigger order for each primary contract row", () => {
+  const loaded = loadConfig({ configPath: "fixture.json", env: {}, globalConfigPath: false,
+    readFile: () => JSON.stringify({ modelRedirects: {
+      "claude-opus-5-5": { primary: "anthropic", fallbacks: [{ target: "codex:sol" }], triggers: ["limit", "overload"] },
+      "claude-haiku-5-5": { primary: "anthropic", fallbacks: [{ target: "codex:sol" }], triggers: ["server_error", "limit"], enabled: false },
+      "claude-sonnet-5-5": { primary: "anthropic", fallbacks: [{ target: "codex:absent" }], triggers: ["overload", "limit", "server_error"] },
+    } }) });
+  assert.ok(loaded.ok);
+  const rows = z.array(redirectRow).parse(modelRedirectRows(loaded.value.config));
+  assert.deepEqual(rows.map(({ source, triggers }) => [source, triggers]), [
+    ["claude-opus-5-5", ["limit", "overload"]],
+    ["claude-haiku-5-5", ["server_error", "limit"]],
+    ["claude-sonnet-5-5", ["overload", "limit", "server_error"]],
   ]);
 });
 

@@ -544,6 +544,18 @@ describe("runDoctor — model redirects", () => {
     assert.match(output, /restart the relay/);
   });
 
+  it("shows file and live trigger lists and gives a restart hint when only the list differs", async () => {
+    const { output } = await redirectDoctor({
+      [source]: { ...primaryRule[source], triggers: ["limit", "overload"] },
+    }, [{ kind: "primary", source, enabled: true, fallbacks: 2, triggers: ["limit", "server_error"], state: "ready" }]);
+    const rows = output.match(/^  (?:redirect:|live redirect:|redirect warning:).*$/gm);
+    assert.deepEqual(rows?.map(line => line.trim().replace(/:\s+/, ": ")), [
+      "redirect: claude-opus-5-5 → anthropic; fallbacks: codex:gpt-6.2-sol, together:fixture/fallback (metered); triggers: limit, overload",
+      "live redirect: claude-opus-5-5 (2 fallbacks); triggers: limit, server_error",
+      "redirect warning: restart the relay to apply the file rules",
+    ]);
+  });
+
   it("requires credentials for each active fallback but not for an off rule", async () => {
     const enabled = await redirectDoctor(primaryRule);
     assert.equal(enabled.code, 1);

@@ -4,7 +4,6 @@ import { deriveConversationKey } from "./conversation-key.js";
 import type { FallbackTarget, PrimaryRedirect } from "./model-redirect.js";
 import type { RoutingClock } from "./routing/clock.js";
 
-export const FALLBACK_TRIGGERS = ["limit"] as const;
 const MAX_PINS = 256;
 const PIN_IDLE_MS = 4 * 60 * 60 * 1000;
 const TurnView = AnthropicRequestSchema.pick({ system: true, messages: true }).strip();

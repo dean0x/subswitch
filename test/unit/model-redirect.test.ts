@@ -300,6 +300,23 @@ describe("primary redirect rules", () => {
   const buildFor = (...fallbacks: Parameters<typeof ruleFor>) =>
     build(parsedConfig(load(ruleFor(...fallbacks))));
 
+  for (const [name, triggers] of [
+    ["an empty list", []],
+    ["an unknown value", ["limit", "other"]],
+    ["a duplicate", ["limit", "overload", "overload"]],
+    ["transport", ["limit", "transport"]],
+    ["a list without limit", ["overload", "server_error"]],
+  ] as const) {
+    it(`refuses fallback triggers with ${name}`, () => {
+      const rules = ruleFor({ target: "codex:sol" });
+      assertInvalid({ [source]: { ...rules[source], triggers } }, /modelRedirects\.claude-opus-5-5[:.]/);
+    });
+  }
+
+  it("refuses fallback triggers on a target rule", () => {
+    assertInvalid({ [source]: { target: "codex:sol", triggers: ["limit"] } }, /modelRedirects\.claude-opus-5-5[:.]/);
+  });
+
   it("builds ordered canonical fallbacks without configured aliases", () => {
     const config = parsedConfig(load(ruleFor({ target: "codex:sol" }, { target: "together:org/model", metered: true }), {
       providers: { codex: { aliases: { sol: "gpt-6.1-sol" } } },
@@ -307,7 +324,7 @@ describe("primary redirect rules", () => {
     const built = build(config);
     assert.ok(built.ok);
     assert.deepEqual(built.value.match(source), {
-      kind: "primary", source, marker: `${source}->anthropic`, fallbacks: [
+      kind: "primary", source, marker: `${source}->anthropic`, triggers: ["limit"], fallbacks: [
         { provider: "codex", id: "gpt-6.2-sol", metered: false, marker: `${source}->codex:gpt-6.2-sol` },
         { provider: "together", id: "org/model", metered: true, marker: `${source}->together:org/model` },
       ],
@@ -318,7 +335,7 @@ describe("primary redirect rules", () => {
     const config = parsedConfig(load({ [source]: { primary: "anthropic", enabled: false, fallbacks: [{ target: "cursor:x" }] } }));
     const built = buildRedirectTable(config, () => assert.fail("disabled rule read provider config"));
     assert.ok(built.ok);
-    assert.deepEqual(built.value.rules, [{ kind: "off", source, primary: "anthropic", fallbackCount: 1 }]);
+    assert.deepEqual(built.value.rules, [{ kind: "off", source, primary: "anthropic", fallbackCount: 1, triggers: ["limit"] }]);
     assert.equal(built.value.match(source), undefined);
     assert.deepEqual(redirectSummary(built.value), [{ kind: "primary", source, enabled: false, fallbacks: 1 }]);
   });

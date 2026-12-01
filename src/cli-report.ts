@@ -1,6 +1,9 @@
 import { providerConfigFor, withCredential, type Config, type CredentialKindTable, type ProviderRuntimeConfig, type RoutingDestination } from "./config.js";
 import { CURSOR_MODEL_QUALIFIER, CURSOR_POOL_MODEL_IDS } from "./cursor-models.js";
-import { createRedirectRuleResolver, redirectTargets, type RedirectTable, type redirectSummary } from "./model-redirect.js";
+import {
+  createRedirectRuleResolver, nonDefaultTriggers, redirectTargets,
+  type PrimaryRedirect, type RedirectTable, type redirectSummary,
+} from "./model-redirect.js";
 import type { ProviderId } from "./models.js";
 import { GEMINI_TERMS } from "./gemini-constants.js";
 
@@ -35,14 +38,20 @@ const formatPrimary = (source: string, count: number, enabled: boolean): string 
 const formatTarget = ({ provider, id, metered }: { provider: ProviderId; id: string; metered: boolean }): string =>
   `${provider}:${id}${metered ? " (metered)" : ""}`;
 
+const formatTriggers = (triggers: PrimaryRedirect["triggers"] | undefined): string => {
+  const configured = nonDefaultTriggers(triggers);
+  return configured === undefined ? "" : `; triggers: ${configured.join(", ")}`;
+};
+
 export const formatRedirectRule = (entry: RedirectEntry): string => {
   if (entry.kind === "primary") {
-    if ("enabled" in entry) return formatPrimary(entry.source, entry.fallbacks, entry.enabled);
-    return `${entry.source} → anthropic; fallbacks: ${entry.fallbacks.map(formatTarget).join(", ")}`;
+    const triggers = formatTriggers(entry.triggers);
+    if ("enabled" in entry) return formatPrimary(entry.source, entry.fallbacks, entry.enabled) + triggers;
+    return `${entry.source} → anthropic; fallbacks: ${entry.fallbacks.map(formatTarget).join(", ")}${triggers}`;
   }
   if (entry.kind === "off") {
     if ("target" in entry) return `${entry.source} → ${entry.target} (off)`;
-    return formatPrimary(entry.source, entry.fallbackCount, false);
+    return formatPrimary(entry.source, entry.fallbackCount, false) + formatTriggers(entry.triggers);
   }
   return `${entry.source} → ${formatTarget(entry)}`;
 };
@@ -55,8 +64,9 @@ export const modelProviderRows = (destinations: readonly RoutingDestination[]) =
 export const modelRedirectRows = (config: Config) => {
   const resolve = createRedirectRuleResolver(id => providerConfigFor(config, id));
   return Object.entries(config.modelRedirects).map(([source, rule]) => {
-    const kind = "primary" in rule ? "primary" : "target";
-    const triggers = kind === "primary" ? ["limit"] as const : [] as const;
+    const primary = "primary" in rule;
+    const kind = primary ? "primary" : "target";
+    const triggers = primary ? rule.triggers : [] as const;
     const { enabled } = rule;
     const row = { source, kind, claudeModel: null, enabled, triggers } as const;
     const result = resolve(source, rule);
