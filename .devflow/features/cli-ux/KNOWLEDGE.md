@@ -283,7 +283,7 @@ The `cursorPolicy` helper reports config and the compiled base pool, not a live 
 
 An older CLI can detect a newer relay but cannot verify live redirect rules with named sources or non-default triggers.
 
-**Request path.** `server.ts` matches the exact request model name against the table. A match skips explicit routes and aliases. A direct rule selects its provider and sets the `redirect` log field to `source->provider:id`. A named primary rule rewrites the model for Anthropic, even if off. If the route cannot serve a match or the rewrite fails, the relay returns a 400 and logs `redirect_refused`. If an over-window prefix has no model, the relay logs `model_redirect_unsniffed` when a direct rule is on or any named rule exists. See the codex-leg knowledge base for the fallback checks.
+**Request path.** `server.ts` matches the exact request model name against the table. A match skips explicit routes and aliases. A direct rule selects its provider and sets the `redirect` log field to `source->provider:id`. A named primary rule rewrites the model for Anthropic, even if off. Named rules have no live provider check yet. If the route cannot serve a match or the rewrite fails, the relay returns a 400 and logs `redirect_refused`. If an over-window prefix has no model, the relay logs `model_redirect_unsniffed` when a direct rule is on or any named rule exists. See the codex-leg knowledge base for the fallback checks.
 
 **Startup warning.** The relay logs `model_redirect_metered` for each active metered target. `model` has the form `source->provider:id`. For a `primary` rule with non-default triggers, `triggers` lists them with commas.
 

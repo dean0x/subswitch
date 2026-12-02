@@ -19,6 +19,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   The new triggers have no live check yet.
 - Add named Anthropic-first rules for Claude Code. Each name maps to a Claude catalog ID and its own fallback list.
   A disabled named rule still maps to Anthropic but cannot use a fallback.
+  `count_tokens` and requests above the buffer limit cannot use a fallback.
+  For a buffered named match, a duplicate top-level `model` key causes a local HTTP 400.
+  For a streamed named match, the relay checks only the first field. It does not detect a second top-level `model` key.
+  Only Anthropic can receive that body.
   The Claude Code model report and relay health show `claudeModel` for named rules. The named path has no live check yet.
 
 ## [0.11.0] - 2026-12-01

@@ -15,8 +15,10 @@ permissions, and execution loop.
 
 - **Claude Code → Codex:** SubSwitch translates registered OpenAI models and aliases
   to Responses.
-- **Claude Code → Anthropic:** By default, SubSwitch relays Claude requests unchanged.
-  A [model redirect](#model-redirect) can send them to a different provider.
+- **Claude Code → Anthropic:** By default, SubSwitch sends the request body to Anthropic unchanged.
+  For a named match on this path, SubSwitch replaces the model value with `claudeModel` and adjusts `content-length` as needed.
+  It preserves all other body bytes. An off named rule still selects `claudeModel`, but it cannot use a fallback.
+  A [model redirect](#model-redirect) can send a request to a different provider.
 - **Claude Code → Together AI (paid, opt-in per model):** `together:<model-id>` names
   go to Together Chat Completions. Together charges your balance for each request.
   Claude Code is the only supported client for this route; the Codex client integration
@@ -1682,7 +1684,7 @@ how the request was dispatched. Valid values:
 
 | Value | When |
 |-------|------|
-| `anthropic` | Normal passthrough to Anthropic. This includes requests that a `primary` rule sends to Anthropic. |
+| `anthropic` | The relay sends the body to Anthropic unchanged by default. For a named match, it replaces the model value with `claudeModel` and adjusts `content-length` as needed. It preserves all other body bytes. An off named rule still selects `claudeModel`, but it cannot use a fallback. |
 | `anthropic:streamed` | The body exceeds the buffer limit. The relay reads the model from the prefix and streams the body to Anthropic. |
 | `anthropic:streamed:unsniffed` | The body exceeds the buffer limit. The prefix does not identify a model, so the relay streams the body to Anthropic. |
 | `anthropic:ambiguous` | Fail-open forward: two providers claim the same family name; relay forwards to Anthropic and emits `ambiguous_model_name` warn |
