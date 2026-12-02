@@ -19,14 +19,12 @@ async function directory(t: TestContext): Promise<string> {
 it("serves a tool turn and continuation on Codex, then two turns on Anthropic", async (t) => {
   const evidenceRoot = await directory(t);
   const out: string[] = [];
-  assert.equal(await runCheck({ mode: "dry-run", evidenceRoot }, line => out.push(line)), true, out.join("\n"));
+  assert.equal(await runCheck({ mode: "dry-run", evidenceRoot, case: "limit" }, line => out.push(line)), true, out.join("\n"));
   const files = await readdir(evidenceRoot);
   assert.equal(files.length, 1);
   assert.match(files[0] ?? "", /^fallback-dry-run-.*\.json$/);
   const evidence: unknown = JSON.parse(await readFile(join(evidenceRoot, files[0] ?? ""), "utf8"));
-  const codex = { route: "codex:messages:gpt-6.2-sol", fallbackTo: "codex:gpt-6.2-sol", status: 200 };
-  const primary = { route: "anthropic", attemptOrder: 1, status: 200 };
-  assert.deepEqual(evidence, [{ ...codex, attemptOrder: 2 }, { ...codex, attemptOrder: 1 }, primary, primary]);
+  assert.deepEqual(evidence, { cases: [limitCase("limit", "claude-opus-5-5")] });
 });
 
 const probePrompt = "Read the first line of package.json.";
@@ -128,4 +126,77 @@ it("writes only unified headers from the first passthrough 429", async (t) => {
   assert.equal(await captureLimit(dir, dest), "written");
   assert.deepEqual(JSON.parse(await readFile(dest, "utf8")), { ...first, "anthropic-ratelimit-unified-7d-status": "<redacted>" });
   assert.equal(await captureLimit(dir, dest), "failed");
+});
+
+const codexRoute = "codex:messages:gpt-6.2-sol";
+const codexRow = (model: string, attemptOrder: number) => ({ route: codexRoute, fallbackTo: "codex:gpt-6.2-sol", status: 200, model, attemptOrder });
+const primaryRow = (model: string, status = 200) => ({ route: "anthropic", status, model, attemptOrder: 1 });
+const limitCase = (name: "limit" | "named", model: string) => ({ name, result: "pass",
+  rows: [codexRow(model, 2), codexRow(model, 1), primaryRow(model), primaryRow(model)],
+  fallbackReasons: ["limit", "probe", "returned"], ...(name === "named" ? { claudeModel: "claude-haiku-5-5" } : {}),
+});
+const triggerCase = (status: 200 | 400) => ({ name: "triggers", result: "pass",
+  rows: [codexRow("claude-opus-5-5", 2), primaryRow("claude-opus-5-5", status), codexRow("claude-opus-5-5", 2)],
+  fallbackReasons: ["overload", "server_error"], anthropicToolTurn: status, toolTurnIsError: status === 400,
+});
+
+const rejectToolResult = (req: IncomingMessage, res: ServerResponse) => {
+  req.resume();
+  res.writeHead(400, { "content-type": "application/json" }).end('{"type":"error","error":{"type":"invalid_request_error","message":"Fixture refusal"}}');
+};
+
+for (const [name, status] of [["named", 200], ["triggers", 200], ["triggers", 400], ["all", 200]] as const) {
+  it(`records the ${name} dry run with Anthropic tool status ${status}`, { timeout: 25_000 }, async (t) => {
+    const evidenceRoot = await directory(t);
+    const out: string[] = [];
+    const passed = await runCheck({ mode: "dry-run", evidenceRoot, case: name }, line => out.push(line), status === 400 ? rejectToolResult : undefined);
+    const [file, extra] = await readdir(evidenceRoot);
+    const named = limitCase("named", "live-check-named");
+    const triggers = triggerCase(status);
+    const cases = name === "all" ? [limitCase("limit", "claude-opus-5-5"), named, triggers] : [name === "named" ? named : triggers];
+    const evidence: unknown = file === undefined ? null : JSON.parse(await readFile(join(evidenceRoot, file), "utf8"));
+    assert.deepEqual({ passed, extra, evidence, summaries: out.filter(line => line.startsWith("case=")) }, {
+      passed: true, extra: undefined, evidence: { cases }, summaries: cases.map(entry =>
+        `case=${entry.name} result=pass rows=${entry.rows.map(row => row.route).join(",")}` +
+        ("anthropicToolTurn" in entry ? ` anthropicToolTurn=${entry.anthropicToolTurn}` : "")),
+    });
+  });
+}
+
+it("stops all cases at the first failure", async (t) => {
+  const evidenceRoot = await directory(t);
+  const out: string[] = [];
+  const passed = await runCheck({ mode: "dry-run", evidenceRoot, case: "all" }, line => out.push(line), rejectToolResult);
+  assert.deepEqual({ passed, summaries: out.filter(line => line.startsWith("case=")) }, {
+    passed: false, summaries: [`case=limit result=fail rows=${codexRoute},${codexRoute}`],
+  });
+});
+
+for (const [args, expected] of [
+  [["--dry-run", "--evidence-root", "/evidence"], "limit"],
+  [["--case", "named", "--dry-run", "--evidence-root", "/evidence"], "named"],
+  [["--dry-run", "--evidence-root", "/evidence", "--case", "triggers"], "triggers"],
+  [["--dry-run", "--case", "unknown", "--evidence-root", "/evidence"], undefined],
+  [["--dry-run", "--case", "named", "--evidence-root", "/evidence", "--case", "all"], undefined],
+  [["--dry-run", "--evidence-root", "/evidence", "--case"], undefined],
+] as const) {
+  it(`parses fallback arguments: ${args.join(" ")}`, async (t) => {
+    const run = t.mock.fn(async (_args: unknown) => true);
+    const exit = await main(args, { env: {}, stdinIsTTY: false, stdoutIsTTY: false, ask: async () => undefined, out: () => {}, run });
+    assert.deepEqual({ exit, calls: run.mock.calls.map(call => call.arguments[0]) }, expected === undefined
+      ? { exit: 2, calls: [] } : { exit: 0, calls: [{ mode: "dry-run", evidenceRoot: "/evidence", case: expected }] });
+  });
+}
+
+it("asks for the total cap once before the combined check", async (t) => {
+  const phrase = "start the fallback live check: all, 12 upstream requests, no retries or refresh";
+  const ask = t.mock.fn(async (_prompt: string) => phrase);
+  const run = t.mock.fn(async (_args: unknown) => true);
+  const exit = await main(["--live", "--case", "all", "--evidence-root", "/evidence"], {
+    env: {}, stdinIsTTY: true, stdoutIsTTY: true, ask, out: () => {}, run,
+  });
+  assert.deepEqual({ exit, asks: ask.mock.calls.map(call => call.arguments[0]), calls: run.mock.calls.map(call => call.arguments[0]) }, {
+    exit: 0, asks: [`Type this line to start the live check with its caps:\n  ${phrase}\n> `],
+    calls: [{ mode: "live", evidenceRoot: "/evidence", case: "all" }],
+  });
 });

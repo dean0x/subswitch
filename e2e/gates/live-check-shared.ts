@@ -1,4 +1,4 @@
-import type { Server } from "node:http";
+import type { IncomingMessage, Server } from "node:http";
 import { toAnthropicErrorBody } from "../../src/errors.js";
 import { isPlainObject } from "../../src/plain-object.js";
 import { respondJson } from "../../src/provider-transport.js";
@@ -163,6 +163,22 @@ export const privateFolder = async (path: string): Promise<boolean> => {
     return false;
   }
 };
+
+
+export async function readRequestBody(req: IncomingMessage, maxBytes: number): Promise<Buffer | undefined> {
+  const parts: Buffer[] = [];
+  let bytes = 0;
+  try {
+    for await (const part of req as AsyncIterable<Buffer>) {
+      bytes += part.length;
+      if (bytes > maxBytes) return undefined;
+      parts.push(part);
+    }
+    return Buffer.concat(parts, bytes);
+  } catch {
+    return undefined;
+  }
+}
 
 export const readCapped = async (response: Response, limit: number): Promise<string> => {
   const reader = response.body?.getReader();
