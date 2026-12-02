@@ -69,6 +69,21 @@ const recordingStore = (value: KimiTokenRecord) => {
   return { calls, openStore };
 };
 
+/**
+ * The Kimi file store, with a read that the doctor deadline can not end. That deadline is
+ * wall-clock time, so a stall of a busy test machine would fail the read and the test.
+ */
+const fileStore = (authFile: string): KimiNativeStore => {
+  const store = createKimiNativeStore(authFile);
+  return {
+    ...store,
+    read: (signal) => {
+      assert.equal(signal.aborted, false, "doctor gives a live signal to the read");
+      return store.read(new AbortController().signal);
+    },
+  };
+};
+
 const doctorIO = (lines: string[], hosts: string[], kimiStore?: Pick<KimiStoreDeps, "openStore" | "now">): DoctorIO => ({
   write: (line) => lines.push(line),
   readAuthFile: async () => { throw Object.assign(new Error("ENOENT: fixture"), { code: "ENOENT" }); },
@@ -125,7 +140,7 @@ describe("doctor Kimi row", () => {
     const before = await readdir(home, { recursive: true });
     const lines: string[] = [];
     const exit = await runDoctor(loaded.config, "fixture", true,
-      doctorIO(lines, [], { openStore: createKimiNativeStore, now: () => NOW }), loaded.configuredProviders);
+      doctorIO(lines, [], { openStore: fileStore, now: () => NOW }), loaded.configuredProviders);
     assert.ok(lines.includes(`${label("renewal due:")}no`), lines.join("\n"));
     assert.deepEqual(await readdir(home, { recursive: true }), before);
     assert.equal(exit, 0);
@@ -137,7 +152,7 @@ describe("doctor Kimi row", () => {
       const loaded = load({ region, authFile });
       const lines: string[] = [];
       const exit = await runDoctor(loaded.config, "fixture", true,
-        doctorIO(lines, [], { openStore: createKimiNativeStore, now: () => NOW }), loaded.configuredProviders);
+        doctorIO(lines, [], { openStore: fileStore, now: () => NOW }), loaded.configuredProviders);
       assert.ok(lines.includes(`${label("kimi auth:")}UNAVAILABLE (no auth file — run \`${hint}\`)`), lines.join("\n"));
       assert.equal(exit, 1);
     });
@@ -149,7 +164,7 @@ describe("doctor Kimi row", () => {
     const loaded = load({ authFile });
     const lines: string[] = [];
     const exit = await runDoctor(loaded.config, "fixture", true,
-      doctorIO(lines, [], { openStore: createKimiNativeStore, now: () => NOW }), loaded.configuredProviders);
+      doctorIO(lines, [], { openStore: fileStore, now: () => NOW }), loaded.configuredProviders);
     assert.ok(lines.includes(`${label("kimi auth:")}INVALID (The Kimi sign-in file does not hold a valid sign-in record. ` +
       "Run `kimi login` in your own Terminal.)"), lines.join("\n"));
     assert.equal(lines.join("\n").includes(ACCESS), false);
