@@ -69,6 +69,30 @@ describe("modelRedirects config sources", () => {
     });
   }
 
+  const namedSource = "review-agent";
+  const namedRules = (enabled: boolean) => ({
+    [namedSource]: { ...primary, claudeModel: "claude-opus-5-5", enabled },
+  });
+
+  it("refuses a named source in the project file", () => {
+    const result = loadFiles({ [projectPath]: { modelRedirects: namedRules(true) } });
+    assert.match(result.ok ? "accepted" : result.error.message, /^modelRedirects not allowed in project configuration at /);
+  });
+
+  for (const [name, path] of [["user", userPath], ["project", projectPath]] as const) {
+    for (const enabled of [true, false]) {
+      it(`refuses a ${name} Codex alias collision with enabled=${enabled}`, () => {
+        const aliases = { [namedSource]: "gpt-6.2-sol" };
+        const user = { modelRedirects: namedRules(enabled) };
+        const result = loadFiles({
+          [userPath]: user,
+          [path]: { ...(path === userPath ? user : {}), providers: { codex: { aliases } } },
+        });
+        assert.match(result.ok ? "accepted" : result.error.message, /modelRedirects\.review-agent:.*codex:gpt-6\.2-sol/);
+      });
+    }
+  }
+
   it("loads the same rule from the user and selected config files", () => {
     const user = loadFiles({ [userPath]: { modelRedirects: rule } });
     const selected = loadFiles({ [selectedPath]: { modelRedirects: rule } }, { SUBSWITCH_CONFIG: selectedPath });

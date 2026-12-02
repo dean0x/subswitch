@@ -56,9 +56,7 @@ export const RESPONSE_STRIP = new Set([...HOP_BY_HOP, SYNTHESIZED_HEADER]);
  * - Response direction (upstream → client): pass RESPONSE_STRIP
  * - Request direction (client → upstream): pass HOP_BY_HOP
  *
- * Node's http.ServerResponse.writeHead() accepts the flat-array form directly
- * (via _storeHeader's Array branch).  For the request direction we use setHeader
- * calls instead (http.request options.headers uses Object.keys, not flat pairs).
+ * Node accepts this flat array for response headers and for the request headers option.
  */
 export const filterRawHeaders = (rawHeaders: readonly string[], strip: ReadonlySet<string>): string[] => {
   const connectionFields = new Set<string>();
@@ -127,6 +125,8 @@ export interface PassthroughOptions {
    */
   readonly agent?: http.Agent;
   readonly limitContext?: LimitContext;
+  /** Keep the spelling and position of each field in an explicit header override. */
+  readonly preserveOverrideHeaderLines?: boolean;
 }
 
 /**
@@ -272,6 +272,8 @@ export const createRawHttpForwarder = (options: PassthroughOptions): RawHttpForw
       return true;
     };
 
+    const filteredRaw = filterRawHeaders(rawHeaders ?? req.rawHeaders, HOP_BY_HOP);
+    const keepLines = options.preserveOverrideHeaderLines && rawHeaders !== undefined;
     const upstream = client.request(
       {
         protocol: target.protocol,
@@ -280,10 +282,8 @@ export const createRawHttpForwarder = (options: PassthroughOptions): RawHttpForw
         method: req.method ?? "GET",
         path,
         agent,
-        // No headers here — http.request uses Object.keys on the headers option,
-        // which would produce numeric indices for an array.  We apply headers via
-        // setHeader calls below to preserve original casing and per-name value order
-        // (cross-name position of interleaved duplicates is not guaranteed).
+        // The flat-array form preserves repeated lines and needs an explicit upstream Host.
+        ...(keepLines ? { headers: ["Host", target.host, ...filteredRaw] } : {}),
       },
       // Terminal outcome 1 (upstream response headers).
       (upstreamRes) => {
@@ -348,15 +348,7 @@ export const createRawHttpForwarder = (options: PassthroughOptions): RawHttpForw
     // For pooled/keep-alive sockets (no connect phase) this budget has no effect.
     boundTcpConnect(upstream, options.connectTimeoutMs);
 
-    // Request direction: build a Map from the filtered rawHeaders so that
-    // duplicates (same lowercase key, different values) are preserved as array
-    // values, and setHeader sends them with original name casing.  Caveat:
-    // interleaved duplicates of the same name (A,B,A) are regrouped adjacent
-    // (A,A,B); per-name value order is preserved (RFC 7230 §3.2.2) and adjacent
-    // duplicates are byte-exact.  Anthropic clients do not interleave duplicate
-    // header names, so this is safe in practice.
-    const filteredRaw = filterRawHeaders(rawHeaders ?? req.rawHeaders, HOP_BY_HOP);
-    setRawRequestHeaders(upstream, filteredRaw);
+    if (!keepLines) setRawRequestHeaders(upstream, filteredRaw);
 
     // Terminal outcome 2 (connect timeout): only the connect-phase timeout can fire;
     // no other timer is ever armed.  settle() ensures the error handler does

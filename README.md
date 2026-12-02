@@ -15,8 +15,10 @@ permissions, and execution loop.
 
 - **Claude Code → Codex:** SubSwitch translates registered OpenAI models and aliases
   to Responses.
-- **Claude Code → Anthropic:** By default, SubSwitch relays Claude requests unchanged.
-  A [model redirect](#model-redirect) can send them to a different provider.
+- **Claude Code → Anthropic:** By default, SubSwitch sends the request body to Anthropic unchanged.
+  For a named match on this path, SubSwitch replaces the model value with `claudeModel` and adjusts `content-length` as needed.
+  It preserves all other body bytes. An off named rule still selects `claudeModel`, but it cannot use a fallback.
+  A [model redirect](#model-redirect) can send a request to a different provider.
 - **Claude Code → Together AI (paid, opt-in per model):** `together:<model-id>` names
   go to Together Chat Completions. Together charges your balance for each request.
   Claude Code is the only supported client for this route; the Codex client integration
@@ -83,13 +85,15 @@ The Kimi and Together targets and longer sessions had no live check.
    For the login service, use the [service restart command](#macos-login-service) instead.
 4. Start a new Claude Code session on the source model. The relay reads rules only at startup.
 
-To turn a rule off, remove it or set `"enabled": false` in its rule object.
+To turn a rule off, set `"enabled": false`. A disabled named rule still selects its Claude model.
+To stop that model selection too, remove the rule.
 Run `subswitch doctor` again before you restart the relay. Then start a new Claude Code session.
 
 ### Rule and request behavior
 
-- The source must be a lowercase Claude name. Use the exact name that Claude Code sends.
-  A rule for `opus` does not match `claude-opus-5-5`. A source cannot also be a `routes` key.
+- Use the exact source name that Claude Code sends. A rule for `opus` does not match `claude-opus-5-5`.
+  A `target` rule requires a reserved Claude name. A `primary` rule can also use a [named source](#use-a-named-source-for-a-subagent).
+  A source cannot also be a `routes` key.
 - Use `provider:model` for the target. Use a registered ID or a built-in family such as `codex:sol`.
   Redirects ignore config aliases. An explicit route name or another Claude model cannot be a target.
   A `cursor:` model cannot be a target.
@@ -102,11 +106,11 @@ Run `subswitch doctor` again before you restart the relay. Then start a new Clau
 - If a request matches a `target` rule, it never reaches Anthropic. This rule has no fallback list.
   `POST /v1/messages` uses the target model. `POST /v1/messages/count_tokens` gives a local estimate.
   Other `/v1/messages` paths that match this rule get a local 400.
-- The response `model` is the target ID, not the source name.
+- For a `target` rule, the response `model` is the target ID, not the source name.
   For a `target` rule to Codex, the relay uses the model ID from the upstream reply if it is present.
 - If a body exceeds `limits.maxBufferedBodyBytes`, a `target` match on either supported path gives a local 413.
   If the relay cannot read the model from the body prefix, it skips the rule and sends the body to Anthropic.
-  If any `target` rule is on, the relay logs `model_redirect_unsniffed` for that request.
+  If any `target` rule is on or a named rule exists, the relay logs `model_redirect_unsniffed` for that request.
 
 ### Use Anthropic first, with model fallback
 
@@ -128,11 +132,11 @@ Use the same config and restart steps as for a `target` rule.
 ```
 
 List one to three distinct `provider:model` entries in order. Use exact model IDs or built-in families, not config aliases.
-The relay resolves each entry at startup. Two entries cannot resolve to the same target.
+For an enabled rule, the relay resolves each entry at startup. Two entries cannot resolve to the same target.
 Replace `ORG/MODEL` with the exact model ID from Together.
 For each paid entry, set its own `"metered": true`. Do not set `metered` on the rule.
 Kimi requires `providers.kimi`. The relay refuses Anthropic, Cursor, and Gemini as fallback targets.
-Set `"enabled": false` on the rule to turn it off.
+Set `"enabled": false` to stop fallbacks for this rule.
 
 **Triggers.** The default is `["limit"]`. Set `triggers` on a `primary` rule to opt in to other Anthropic replies.
 Each list must include `limit`. Use only these values, with no duplicates:
@@ -146,7 +150,7 @@ Each list must include `limit`. Use only these values, with no duplicates:
 For example, use `"triggers": ["limit", "overload"]` to add HTTP 529.
 A generic 429, blocked-model refusal, HTTP 502 or 504, transport error or error in a 200 stream does not start a fallback.
 A hop requires a complete `POST /v1/messages` body and must start before the reply reaches the client.
-Larger request bodies, `count_tokens` and other `/v1/messages` paths go to Anthropic as usual.
+Larger request bodies, `count_tokens` and other `/v1/messages` paths go to Anthropic without fallback.
 If the Anthropic reply exceeds 64 KiB, the relay sends the original reply to the client.
 
 **Order and return.** A new conversation tries Anthropic first. If a trigger matches, the relay checks the fallback list in order.
@@ -185,7 +189,46 @@ A paid target can charge for that full input and its output. See [Together spend
 The serve banner and `subswitch doctor` list the targets in order for enabled file rules.
 Both show triggers only if the list differs from the default.
 Health shows the number of targets, the Anthropic state and non-default triggers, but not the target IDs.
-An older CLI can detect a newer relay, but it cannot verify its live redirect rules if health reports non-default triggers.
+For a named rule, health also reports `claudeModel`.
+An older CLI can detect a newer relay but cannot verify live redirect rules if health reports named sources or non-default triggers.
+
+### Use a named source for a subagent
+
+Use a named `primary` rule to give a subagent its own fallback list.
+Put `model: review-with-fallback` in the agent file. The relay matches the rule only if Claude Code sends that exact name.
+This path has no live check yet.
+
+```json
+{
+  "modelRedirects": {
+    "review-with-fallback": {
+      "primary": "anthropic",
+      "claudeModel": "claude-opus-5-5",
+      "fallbacks": [{ "target": "codex:gpt-6.2-sol" }]
+    }
+  }
+}
+```
+
+- Use a Claude catalog ID for `claudeModel`. Tier names, bracket forms and IDs outside the catalog do not qualify.
+  A new Claude model needs a subswitch release that lists it. Do not set `claudeModel` on a reserved source.
+- Choose a source of at most 128 characters. Start with a lowercase letter or digit.
+  Use only lowercase letters, digits, `.`, `_`, `[`, `]` and `-`.
+  Do not reuse a model ID, model family, provider alias, Claude ingress alias or explicit `routes` key.
+  The config load fails on a collision, even if the rule is off. A registry upgrade can cause this failure by design.
+- A named match uses the rule, not an explicit route or alias. Explicit routes stay in the separate schema 3 contract.
+  The relay does not match the replacement model against another rule. Rules do not chain or apply to Codex client ingress.
+- The relay replaces only the `model` value for Anthropic and adjusts `content-length` as needed. Logs keep the original name.
+  Set `"enabled": false` to keep the model rewrite but stop all fallbacks for this name.
+  `subswitch doctor` accepts this name in an agent file whether the rule is on or off.
+  On a machine without the rule, the name resolves like any other model name.
+- Fallback pins and the Anthropic cooldown are per source name, not per `claudeModel`.
+  Two named rules for the same Claude model do not share pins.
+- The relay also rewrites `count_tokens` and bodies above `limits.maxBufferedBodyBytes`. Neither can use fallback.
+  For a buffered named match, two top-level `model` keys give a local 400 with no upstream request.
+  Above the buffer limit, the relay can rewrite only a first top-level `model` field that fits in the first 8 KiB.
+  If the prefix does not identify a model, the relay sends the body unchanged to Anthropic. If a match cannot be rewritten, it returns 400.
+  The relay cannot detect a duplicate in the rest of the streamed body. Only Anthropic can receive that body.
 
 ## Requirements
 
@@ -1237,7 +1280,7 @@ All keys and their defaults:
 |-----|---------|-------------|
 | `port` | `4141` | Port the proxy listens on |
 | `logLevel` | `"info"` | Log verbosity: `debug`, `info`, `warn`, or `error` |
-| `modelRedirects` | `{}` | Up to 16 exact Claude Code source names. Use `target` or `primary: "anthropic"` with `fallbacks`. The `enabled` field defaults to `true`. See [Model redirect](#model-redirect). |
+| `modelRedirects` | `{}` | Up to 16 exact Claude Code source names. Use `target` or `primary: "anthropic"` with `fallbacks`. A named source also needs `claudeModel`. The `enabled` field defaults to `true`. See [Model redirect](#model-redirect). |
 | `anthropic.baseUrl` | `"https://api.anthropic.com"` | Anthropic passthrough base URL |
 | `anthropic.connectTimeoutMs` | `10000` (10 s) | **Anthropic leg only** — DNS resolution and TCP connection establishment timeout (see note below) |
 | `anthropic.maxUpstreamSockets` | `256` | **Anthropic leg only** — max sockets in the keep-alive pool (see note below) |
@@ -1323,13 +1366,10 @@ All keys and their defaults:
 > the budget ends when the TCP connection is established (`'connect'` event); the TLS
 > handshake occurs after and is not bounded by this knob.
 
-> **BREAKING (0.4.0):** `limits.maxBodyBytes` has been renamed to
-> `limits.maxBufferedBodyBytes`. If your config contains `limits.maxBodyBytes`, subswitch
-> will refuse to start and print a message naming the replacement key. Rename the key to
-> continue. Additionally, the cap no longer applies to Anthropic-bound request bodies:
-> a body above the window is now streamed to `api.anthropic.com` verbatim instead of
-> being answered with a relay-synthesized `413 request_too_large`, because Anthropic
-> enforces its own payload limits with authoritative errors.
+> **BREAKING (0.4.0):** Use `limits.maxBufferedBodyBytes` in place of `limits.maxBodyBytes`.
+> If your config contains `limits.maxBodyBytes`, subswitch refuses to start and shows the replacement key.
+> For Anthropic-bound bodies above the window, subswitch streams the body to `api.anthropic.com`.
+> Anthropic enforces its own payload limits. The relay does not return `413 request_too_large` for these bodies.
 
 > **BREAKING (0.3.0):** Two config keys were removed: `anthropic.streamIdleTimeoutMs`
 > and `limits.maxConcurrentRequests`. If your config contains either of these,
@@ -1361,10 +1401,12 @@ subswitch configures its inbound `http.Server` with the following fixed values:
 When a client sends a body larger than `limits.maxBufferedBodyBytes` to a translated
 (Codex, Together, Kimi, or Cursor) route that is on, subswitch returns 413 and then **drains the remaining upload bytes** before
 closing the connection. This lets the client read the 413 response; without the drain, the
-TCP write-buffer fills and the client's `recv()` never sees the 413 body. For
-Anthropic-bound bodies above the window, subswitch streams the body verbatim and Anthropic
-enforces its own payload limits with authoritative errors. Note that to route an over-window
-body the relay must read enough bytes to identify the model; a client that declares a large
+TCP write-buffer fills and the client's `recv()` never sees the 413 body.
+For Anthropic-bound bodies above the window, subswitch streams the body unchanged except
+for the first top-level `model` value of a named match.
+See [Use a named source for a subagent](#use-a-named-source-for-a-subagent).
+Anthropic enforces its own payload limits. To route an over-window body, the relay must read
+enough bytes to identify the model; a client that declares a large
 Content-Length and then dribbles data slowly will hold the connection open until
 `server.requestTimeout` (10 min) — this is inherent to needing the model name for routing.
 
@@ -1479,7 +1521,7 @@ The array has one row per rule, in config key order. If there are no rules, it i
 | --- | --- |
 | `source` | The source name from the config. |
 | `kind` | `"primary"` for an Anthropic-first rule, or `"target"` for a direct redirect. |
-| `claudeModel` | Always `null` in this release. |
+| `claudeModel` | The Claude catalog ID for a named rule, even if the rule is off. Other rules report `null`. |
 | `enabled` | The rule's boolean flag. The default is `true`. |
 | `triggers` | The trigger list for a `primary` rule, in config order. The default is `["limit"]`. A `target` rule reports `[]`. |
 | `targets` | One resolved target for `target`, or resolved fallbacks in config order for `primary`. Each entry has only `provider`, `id` (the resolved model ID), and `metered` (a boolean). An invalid rule has `[]`. |
@@ -1498,8 +1540,8 @@ The array has one row per rule, in config key order. If there are no rules, it i
 
 An invalid rule does not stop the report. If the rule is enabled, `serve` refuses to start.
 If the rule is disabled, `serve` skips target resolution for that rule, but the report still checks it.
-Config load fails if a source is also a `routes` key, a rule sets `claudeModel`, or a `target` rule sets `triggers`.
-It also fails if a `primary` rule has an invalid [trigger list](#use-anthropic-first-with-model-fallback).
+Config load fails on [source collisions or invalid `claudeModel` values](#use-a-named-source-for-a-subagent).
+It also fails if a `target` rule sets `triggers` or a `primary` rule has an invalid [trigger list](#use-anthropic-first-with-model-fallback).
 On a config load failure, `models --json` exits with code 1 and leaves stdout empty.
 
 Do not copy report fields into a user config. In particular, do not add `metered: true` on the user's behalf.
@@ -1642,7 +1684,7 @@ how the request was dispatched. Valid values:
 
 | Value | When |
 |-------|------|
-| `anthropic` | Normal passthrough to Anthropic. This includes requests that a `primary` rule sends to Anthropic. |
+| `anthropic` | The relay sends the body to Anthropic unchanged by default. For a named match, it replaces the model value with `claudeModel` and adjusts `content-length` as needed. It preserves all other body bytes. An off named rule still selects `claudeModel`, but it cannot use a fallback. |
 | `anthropic:streamed` | The body exceeds the buffer limit. The relay reads the model from the prefix and streams the body to Anthropic. |
 | `anthropic:streamed:unsniffed` | The body exceeds the buffer limit. The prefix does not identify a model, so the relay streams the body to Anthropic. |
 | `anthropic:ambiguous` | Fail-open forward: two providers claim the same family name; relay forwards to Anthropic and emits `ambiguous_model_name` warn |
@@ -1652,7 +1694,7 @@ how the request was dispatched. Valid values:
 | `kimi:{endpoint}:{model}` | Request routed to the Kimi leg (e.g. `kimi:messages:kimi-for-coding`). Without a `providers.kimi` block, the relay returned a synthesized 400 and sent nothing upstream |
 | `cursor:{endpoint}:{model}` | Cursor route, for example `cursor:messages:composer-2.5` or `cursor:count_tokens:composer-2.5`. `{model}` is the ID without `cursor:`. Without a `providers.cursor` block, the relay returns a local 400. |
 | `invalid_qualified` | Malformed model ID after `together:` or `cursor:`. The relay returns a local 400 and sends nothing upstream. |
-| `redirect_refused` | A `target` rule matches, but the request cannot use the target provider. The relay returns a local 400 and sends nothing upstream. |
+| `redirect_refused` | A rule matches, but the request cannot use its route or the relay cannot rewrite a named source. The relay returns a local 400 and sends nothing upstream. |
 | `host_rejected` | Request refused by the loopback `Host`/`Origin` gate before routing; relay returned a synthesized 403 |
 | `codex_ingress:subscription:passthrough` | Subscription-mode Codex ingress; the gateway may translate a resolved Claude request. |
 | `codex_ingress:api:passthrough` | API-mode Codex ingress; the gateway may translate a resolved Claude request. |
@@ -1672,8 +1714,8 @@ Check `redirect` to identify the match.
 | `request_complete` | `info` | path, route, model, redirect, attemptOrder, fallbackTo, status, latencyMs | The relay logs this once per request that gets response headers. `attemptOrder` and `fallbackTo` apply to primary rules. |
 | `client_disconnected` | `info` | path, route, model, redirect, latencyMs | The relay logs this instead of `request_complete` if the client disconnects before the relay sends response headers. It omits `status`. |
 | `model_redirect_metered` | `warn` | model, triggers (optional) | At startup, the relay logs one warning for each active metered target. `model` has the form `source->provider:id`. For a `primary` rule with non-default triggers, `triggers` lists them with commas, for example `limit,server_error`. |
-| `model_redirect_source_not_catalog` | `warn` | model | At startup, the relay logs each rule source that is not in the Claude catalog. |
-| `model_redirect_unsniffed` | `warn` | path | A `target` rule is on, but the prefix of a body above the buffer limit does not identify a model. |
+| `model_redirect_source_not_catalog` | `warn` | model | At startup, the relay logs each reserved source that is not in the Claude catalog. |
+| `model_redirect_unsniffed` | `warn` | path | A `target` rule is on or a named rule exists. The prefix of a body above the buffer limit does not identify a model. |
 | `model_fallback` | `warn` | route, redirect, attemptOrder, fallbackTo, fallbackReason, cooldownUntil | The primary hits a configured trigger or recovers, a recovery probe starts, or a fallback hits a limit. |
 | `ambiguous_model_name` | `warn` | model | Two providers claim the same family name. `model` carries the ambiguous name annotated with the provider list: `"name (p1, p2)"`. Request is forwarded to Anthropic (route `anthropic:ambiguous`). |
 | `unknown_provider_qualifier` | `warn` | model | Colon-qualified model name whose prefix is not a registered provider. `model` is the full as-requested name (e.g. `"kimee:k2"`). Request is forwarded to Anthropic (route `anthropic:fallback`). |

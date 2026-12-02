@@ -34,8 +34,10 @@ export interface FallbackCoordinatorDeps {
 
 export interface FallbackCoordinator {
   run(req: IncomingMessage, res: ServerResponse, rule: PrimaryRedirect, body: Buffer, parsed: unknown,
-    report: (state: FallbackReport) => void): Promise<void>;
+    report: (state: FallbackReport) => void, anthropic?: PrimaryBody): Promise<void>;
 }
+
+type PrimaryBody = { readonly bytes: Buffer; readonly rawHeaders: readonly string[] };
 
 type Admission = {
   readonly scope: AllowanceScope;
@@ -99,14 +101,14 @@ export const createFallbackCoordinator = ({ quota, clock, logger, forwardAnthrop
   };
 
   return {
-    async run(req, res, rule, body, parsed, report) {
+    async run(req, res, rule, body, parsed, report, anthropic) {
       if (!canDispatch(res)) return;
       const method = req.method ?? "GET";
       const path = req.url ?? "/";
-      const complete = { kind: "complete", bytes: body } as const;
+      const complete = { kind: "complete", bytes: anthropic?.bytes ?? body } as const;
       const primary: FallbackReport = { route: "anthropic", redirect: rule.marker, attemptOrder: 1 };
       const forward = (hooks?: AnthropicForwardHooks): void => {
-        if (canDispatch(res)) forwardAnthropic(req, res, complete, hooks);
+        if (canDispatch(res)) forwardAnthropic(req, res, complete, hooks, anthropic?.rawHeaders);
       };
       const reportPrimary = (): void => { report(primary); };
       if (method !== "POST" || path.split("?", 1)[0] !== "/v1/messages") {

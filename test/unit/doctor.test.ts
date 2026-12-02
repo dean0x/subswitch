@@ -556,6 +556,16 @@ describe("runDoctor — model redirects", () => {
     ]);
   });
 
+  for (const [liveModel, hint] of [["claude-sonnet-5-5", true], [source, false]] as const) {
+    it(`reports a named rule restart hint only when the Claude model differs (live=${liveModel})`, async () => {
+      const namedSource = "review-agent";
+      const { output } = await redirectDoctor({
+        [namedSource]: { primary: "anthropic", claudeModel: source, fallbacks: [{ target: "codex:sol" }] },
+      }, [{ kind: "primary", source: namedSource, claudeModel: liveModel, enabled: true, fallbacks: 1, state: "ready" }]);
+      assert.equal(output.includes("restart the relay to apply the file rules"), hint);
+    });
+  }
+
   it("requires credentials for each active fallback but not for an off rule", async () => {
     const enabled = await redirectDoctor(primaryRule);
     assert.equal(enabled.code, 1);
@@ -591,6 +601,18 @@ describe("runDoctor — model redirects", () => {
     assert.equal(code, 0);
     assert.equal(output.match(/redirect info:\s+claude-fixture-v1 is not in the Claude catalog$/gm)?.length, 1);
   });
+
+  for (const enabled of [true, false]) {
+    it(`accepts an agent's named rule without an agent or catalog row (enabled=${enabled})`, async () => {
+      const { code, output } = await redirectDoctor({
+        "review-agent": { primary: "anthropic", claudeModel: source, fallbacks: [{ target: "codex:sol" }], enabled },
+      }, undefined, {
+        listAgentFiles: async () => ["/project/.claude/agents/review.md"],
+        readTextFile: async () => "---\nmodel: review-agent\n---\n",
+      });
+      assert.deepEqual([code, output.match(/^  (?:agent model|redirect info):.*$/gm) ?? []], [0, []]);
+    });
+  }
 
   it("fails with the same invalid-rule message as relay start", async () => {
     const { code, output, config } = await redirectDoctor({ [source]: { target: "codex:not-in-registry" } });

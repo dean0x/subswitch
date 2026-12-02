@@ -15,7 +15,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `overload` adds HTTP 529. `server_error` adds HTTP 500 and 503.
   A 500 or 503 can follow a full inference, so the same request can run twice. A metered fallback bills each hop it serves.
   A non-limit hop does not pin the conversation. Anthropic can refuse the next tool turn after an `overload` or `server_error` hop.
+  The startup event `model_redirect_metered` has a `triggers` field for each active metered fallback with non-default triggers.
   The new triggers have no live check yet.
+- Add named Anthropic-first rules for Claude Code. Each name maps to a Claude catalog ID and its own fallback list.
+  A disabled named rule still maps to Anthropic but cannot use a fallback.
+  `count_tokens` and requests above the buffer limit cannot use a fallback.
+  For a buffered named match, a duplicate top-level `model` key causes a local HTTP 400.
+  For a streamed named match, the relay checks only the first field. It does not detect a second top-level `model` key.
+  Only Anthropic can receive that body.
+  The Claude Code model report and relay health show `claudeModel` for named rules. The named path has no live check yet.
 
 ## [0.11.0] - 2026-12-01
 

@@ -77,7 +77,7 @@ it("shows non-default triggers after the banner targets or the off count", () =>
 
 const targetRow = z.strictObject({ provider: z.string(), id: z.string(), metered: z.boolean() });
 const redirectRow = z.strictObject({
-  source: z.string(), kind: z.enum(["primary", "target"]), claudeModel: z.null(), enabled: z.boolean(),
+  source: z.string(), kind: z.enum(["primary", "target"]), claudeModel: z.string().nullable(), enabled: z.boolean(),
   triggers: z.array(z.enum(["limit", "overload", "server_error"])).max(3), targets: z.array(targetRow),
   status: z.enum(["on", "off", "invalid"]), reason: z.enum([
     "ok", "disabled", "target_unqualified", "target_unresolved", "target_provider_mismatch", "provider_inactive",
@@ -132,6 +132,21 @@ it("reports the configured trigger order for each primary contract row", () => {
     ["claude-opus-5-5", ["limit", "overload"]],
     ["claude-haiku-5-5", ["server_error", "limit"]],
     ["claude-sonnet-5-5", ["overload", "limit", "server_error"]],
+  ]);
+});
+
+it("keeps the Claude model in disabled and invalid named contract rows", () => {
+  const primary = { primary: "anthropic", claudeModel: "claude-sonnet-5-5" };
+  const loaded = loadConfig({ configPath: "fixture.json", env: {}, globalConfigPath: false,
+    readFile: () => JSON.stringify({ modelRedirects: {
+      review: { ...primary, enabled: false, fallbacks: [{ target: "codex:sol" }] },
+      research: { ...primary, fallbacks: [{ target: "codex:absent" }] },
+    } }) });
+  assert.ok(loaded.ok);
+  const rows = z.array(redirectRow).parse(modelRedirectRows(loaded.value.config));
+  assert.deepEqual(rows.map(({ source, claudeModel, status, reason }) => [source, claudeModel, status, reason]), [
+    ["review", "claude-sonnet-5-5", "off", "disabled"],
+    ["research", "claude-sonnet-5-5", "invalid", "target_unresolved"],
   ]);
 });
 

@@ -146,6 +146,18 @@ describe("checkAgentModels", () => {
     assert.equal(findings[0]!.file, "/agent.md");
   });
 
+  it("accepts a configured named source and fails a name with no rule", () => {
+    const files = [
+      { path: "/review.md", text: "---\nmodel: review-agent\n---\n" },
+      { path: "/typo.md", text: "---\nmodel: review-agent-typo\n---\n" },
+    ];
+    const findings = checkAgentModels(files, table, configuredProviders, MODEL_REGISTRY, new Set(), false,
+      new Set(["review-agent"]));
+    assert.deepEqual(findings, [
+      { file: "/typo.md", model: "review-agent-typo", kind: "unresolvable", severity: "fail" },
+    ]);
+  });
+
   it("accepts a valid Together pin and fails a malformed Together pin", () => {
     const files = [
       { path: "/valid.md", text: "---\nmodel: together:fixture/unlisted\n---\n" },

@@ -172,6 +172,7 @@ export const parseFrontmatterModel = (text: string): string | undefined => {
  * @param registry           Model registry — injectable for testing retired/preview kinds.
  * @param keyRequiredProviders Providers whose pin fails without a credential.
  * @param cursorPaidModels Whether Cursor is opted in and permits models outside its base pool.
+ * @param namedSources      Configured named redirect sources, enabled or disabled.
  *
  * Finding kinds (in resolution order):
  * - unresolvable  (fail): resolveModel returns "unresolved" or "invalid_qualified".
@@ -192,6 +193,7 @@ export const checkAgentModels = (
   registry: readonly ModelEntry[] = MODEL_REGISTRY,
   keyRequiredProviders: ReadonlySet<string> = new Set(),
   cursorPaidModels = false,
+  namedSources: ReadonlySet<string> = new Set(),
 ): readonly AgentFinding[] => {
   const findings: AgentFinding[] = [];
 
@@ -202,6 +204,7 @@ export const checkAgentModels = (
     // Skip Anthropic-leg names — they are valid and route to Anthropic, not Codex.
     // Without this skip doctor would fail on every repo that has Claude subagents.
     if (isReservedAnthropicName(model)) continue;
+    if (namedSources.has(model)) continue;
 
     const resolution = resolveModel(table, model);
 

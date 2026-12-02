@@ -223,6 +223,48 @@ it("keeps primary health with all triggers below 8 KiB and omits fallback ids at
   assert.deepEqual(proxy.refusedStoreCalls, []);
 });
 
+it("keeps named primary health below 8 KiB at the caps", async (t) => {
+  const ids = [1, 2, 3].map(index => `fixture/fallback-${index}${"x".repeat(173)}`);
+  const fallbacks = ids.map(id => ({ target: `together:${id}`, metered: true }));
+  const modelRedirects = Object.fromEntries(Array.from({ length: 16 }, (_, index) => [
+    `review-${String(index).padStart(2, "0")}-${"x".repeat(118)}`,
+    { primary: "anthropic", claudeModel: "claude-opus-5-5", fallbacks, triggers: ["limit", "overload", "server_error"] },
+  ]));
+  const proxy = await startSubswitch({ modelRedirects });
+  t.after(proxy.close);
+  const port = Number(new URL(proxy.url).port);
+  const text = await (await fetch(`${proxy.url}/__subswitch/health`, { signal: t.signal })).text();
+
+  await t.test("bounds the health bytes", () => assert.ok(Buffer.byteLength(text) < 8192));
+  await t.test("omits each fallback id", () => assert.deepEqual(ids.filter(id => text.includes(id)), []));
+  await t.test("lets doctor read the named summaries", async () => {
+    const doctor = await probeSubswitch(port, { httpGet: makeLiveHttpGet() });
+    assert.deepEqual(doctor.kind === "running" ? doctor.redirects : doctor.kind, Object.keys(modelRedirects).map(source => ({
+      kind: "primary", source, claudeModel: "claude-opus-5-5", enabled: true, fallbacks: 3,
+      triggers: ["limit", "overload", "server_error"], state: "ready",
+    })));
+  });
+  await t.test("lets the relay reader verify a legacy instance with named summaries", async () => {
+    assert.deepEqual(await classifyRelay(port, { home: authDir }), { kind: "legacy" });
+  });
+});
+
+for (const enabled of [true, false]) {
+  it(`forwards a named rule with its configured Claude model, with enabled=${enabled}`, async (t) => {
+    const upstream = await startFakeUpstream((_req, res) => res.writeHead(200).end("origin"));
+    t.after(upstream.close);
+    const proxy = await startSubswitch({ anthropic: { baseUrl: upstream.url }, modelRedirects: {
+      review: { primary: "anthropic", claudeModel: "claude-opus-5-5", enabled, fallbacks: [{ target: "codex:sol" }] },
+    } });
+    t.after(proxy.close);
+    const response = await fetch(`${proxy.url}/v1/messages`, {
+      method: "POST", body: JSON.stringify({ model: "review" }), signal: t.signal,
+    });
+    await response.text();
+    assert.deepEqual([response.status, upstream.requests.map(req => req.body)], [200, [Buffer.from('{"model":"claude-opus-5-5"}')]]);
+  });
+}
+
 it("keeps the same health bytes for implicit and explicit limit-only triggers", async (t) => {
   const source = "claude-opus-5-5";
   const primary = { primary: "anthropic", fallbacks: [{ target: "codex:sol" }] };

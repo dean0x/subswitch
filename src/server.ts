@@ -46,6 +46,7 @@ import { CLAUDE_EVENTS, OPENAI_EVENTS, ANTHROPIC_EVENTS, providerEvents } from "
 import { decideRoute } from "./router.js";
 import { createAnthropicForwarder, type AnthropicForwarder, type ForwardedBody } from "./anthropic-passthrough.js";
 import { sniffLeadingModel, MODEL_SNIFF_BYTES } from "./anthropic-parse.js";
+import { createBufferedModelSelector, rewriteModel } from "./model-rewrite.js";
 import { CodexAuthManager, createFsAuthFileStore } from "./codex-auth.js";
 import type { ProviderAuth } from "./provider-auth.js";
 import { ReasoningCache } from "./reasoning-cache.js";
@@ -784,6 +785,7 @@ class SubswitchServer extends http.Server {
 
 export const createProxyServer = (deps: ServerDeps): Server => {
   const { config, logger } = deps;
+  const selectBufferedModel = createBufferedModelSelector(deps.modelRedirects);
 
   const server = new SubswitchServer(() => { deps.sharedRouting?.close(); deps.forwardOpenai?.close(); deps.forwardAnthropic.close?.(); }, (req, res) => {
     const startedAt = Date.now();
@@ -900,7 +902,7 @@ export const createProxyServer = (deps: ServerDeps): Server => {
 
       // Inspect only POST /v1/messages* bodies to select a route.
       // Read the full body within the buffer limit, or keep a prefix above that limit.
-      // Only the Anthropic route forwards those bytes as received.
+      // The Anthropic route uses those bytes for passthrough.
       if (req.method !== "POST" || !pathname.startsWith("/v1/messages")) {
         deps.forwardAnthropic(req, res);
         return;
@@ -941,13 +943,13 @@ export const createProxyServer = (deps: ServerDeps): Server => {
         }
         // `model` is the as-requested name — preserved for the request_complete log so
         // operators can grep for what the client typed (a typo like "sol" not "sool").
-        model = peekModel(parsedBody);
+        model = parsedBody === null ? undefined : selectBufferedModel(ingest.value.body, peekModel(parsedBody));
         forwardBody = { kind: "complete", bytes: ingest.value.body };
         bodyMode = "buffered";
       } else {
         // over_window: scan the prefix for the model key.
         // JSON.parse is not available — the body is not fully buffered.
-        model = sniffLeadingModel(ingest.value.prefix);
+        model = sniffLeadingModel(ingest.value.prefix)?.name;
         forwardBody = { kind: "prefix", bytes: ingest.value.prefix };
         bodyMode = "streamed";
       }
@@ -955,7 +957,8 @@ export const createProxyServer = (deps: ServerDeps): Server => {
       // A matched rule skips explicit routes and aliases. Target rules use the startup resolution.
       const rule = model === undefined ? undefined : deps.modelRedirects.match(model);
       redirect = rule?.marker;
-      if (ingest.value.kind === "over_window" && model === undefined && deps.modelRedirects.rules.some(entry => entry.kind === "on")) {
+      if (ingest.value.kind === "over_window" && model === undefined &&
+          deps.modelRedirects.rules.some(entry => entry.kind === "on" || "claudeModel" in entry)) {
         logger.log("warn", "model_redirect_unsniffed", { path: logPath });
       }
       const routedBody = routingObject(parsedBody);
@@ -974,7 +977,11 @@ export const createProxyServer = (deps: ServerDeps): Server => {
       if (rule?.kind === "on") resolution = { kind: "resolved", target: { provider: rule.provider, id: rule.id } };
       else if (rule === undefined && model !== undefined) resolution = deps.resolve(model);
       const decision = decideRoute(req.method ?? "POST", path, resolution);
-      if (redirectVerdict(rule, decision) === "refuse") {
+      // Rewrite only the Anthropic leg, after rule, route and alias selection.
+      const rewrite = decision.kind === "anthropic" && rule && "claudeModel" in rule && rule.claudeModel !== undefined
+        ? rewriteModel(forwardBody, req.rawHeaders, rule.source, rule.claudeModel)
+        : undefined;
+      if (redirectVerdict(rule, decision) === "refuse" || rewrite?.ok === false) {
         route = "redirect_refused";
         respondJson(res, 400, toAnthropicErrorBody("invalid_request_error", "Model redirect is not available for this request."));
         if (ingest.value.kind === "over_window") drainRejectedUpload(req);
@@ -983,12 +990,13 @@ export const createProxyServer = (deps: ServerDeps): Server => {
 
       switch (decision.kind) {
         case "anthropic": {
+          const rewritten = rewrite?.value;
           if (rule?.kind === "primary") {
             attemptOrder = 1;
             if (deps.fallback && pathname === "/v1/messages" && ingest.value.kind === "complete") {
               await deps.fallback.run(req, res, rule, ingest.value.body, parsedBody, state => {
                 ({ route, redirect, attemptOrder, fallbackTo } = state);
-              });
+              }, rewritten && { bytes: rewritten.body.bytes, rawHeaders: rewritten.rawHeaders });
               return;
             }
           }
@@ -1004,7 +1012,7 @@ export const createProxyServer = (deps: ServerDeps): Server => {
             // window — the relay fails open to Anthropic per ADR-010.
             route = model !== undefined ? "anthropic:streamed" : "anthropic:streamed:unsniffed";
           }
-          deps.forwardAnthropic(req, res, forwardBody);
+          deps.forwardAnthropic(req, res, rewritten?.body ?? forwardBody, undefined, rewritten?.rawHeaders);
           return;
         }
 
