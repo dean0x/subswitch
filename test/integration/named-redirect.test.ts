@@ -19,7 +19,10 @@ const astra = "gpt-6.2-astra";
 const rule = (id = sol) => ({ primary: "anthropic", claudeModel: claude, fallbacks: [{ target: `codex:${id}` }] });
 const turn = (model: string, text = "é") =>
   ` { "model" : "${model}", "max_tokens":64, "messages":[{"role":"user","content":"${text}"}] }\n`;
-const headers = ["Anthropic-Beta", "feature-one", "Anthropic-Beta", "feature-two", "Anthropic-Version", "2023-06-01"];
+const headers = [
+  "Anthropic-Beta", "feature-one", "Anthropic-Beta", "feature-two", "Anthropic-Version", "2023-06-01",
+  "X-Client-Trace", "named-redirect-test",
+];
 const requestHeaders = (length: string) => ["Content-Type", "application/json", "Content-Length", length, ...headers];
 const limited: UpstreamHandler = (_req, res) => res.writeHead(429, { "anthropic-ratelimit-unified-status": "rejected" }).end("origin limit");
 const refused = {
@@ -85,14 +88,32 @@ it("uses each named source's own fallback after a rejected 429", async t => {
 });
 
 for (const [source, size] of [[short, "longer"], [long, "shorter"]] as const) {
-  it(`sets the byte length for a ${size} Claude id and preserves Anthropic headers`, async t => {
+  it(`sets the byte length for a ${size} Claude id and preserves origin-bound header lines`, async t => {
     const rig = await fixture(t, { [source]: rule() });
     const reply = await rig.post(turn(source));
     const request = rig.origin.requests[0];
-    assert.deepEqual([reply.status, wireBody(request), wireHeaders(request?.rawHeaders ?? [], name => name.startsWith("anthropic-"))],
-      [200, expectedBody(turn(claude)), headers]);
+    const expected = expectedBody(turn(claude));
+    const originHeaders = wireHeaders(request?.rawHeaders ?? [], name => name !== "host" && name !== "connection");
+    assert.deepEqual([reply.status, request?.body, originHeaders],
+      [200, expected.body, ["Content-Type", "application/json", ...headers, "content-length", expected.length]]);
   });
 }
+
+it("sends one origin Host and byte length for a buffered chunked named request", async t => {
+  const rig = await fixture(t, { [short]: rule() });
+  const reply = await rawHttpRequest(`${rig.url}/v1/messages`, {
+    method: "POST", body: Buffer.from(turn(short)), rawHeaders: [
+      "Content-Type", "application/json", "Transfer-Encoding", "chunked",
+      "Connection", "close, X-Local-Hop", "X-Local-Hop", "test-hop", "x-subswitch-capability", "test-only",
+    ],
+  });
+  const request = rig.origin.requests[0];
+  const expected = expectedBody(turn(claude));
+  const framing = wireHeaders(request?.rawHeaders ?? [], name =>
+    ["host", "content-length", "transfer-encoding", "x-local-hop", "x-subswitch-capability"].includes(name));
+  assert.deepEqual([reply.status, request?.body, framing],
+    [200, expected.body, ["Host", new URL(rig.origin.url).host, "content-length", expected.length]]);
+});
 
 it("does not match a second rule or resolve the rewritten model", async t => {
   const rig = await fixture(t, { [short]: rule(), [claude]: { target: `codex:${astra}` } });
@@ -152,6 +173,14 @@ it("warns and forwards an unsniffed body unchanged when the only named rule is d
   const reply = await rig.post(input);
   assert.deepEqual([reply.status, wireBody(rig.origin.requests[0]), rig.log.filter(entry => entry.event === "model_redirect_unsniffed")],
     [200, expectedBody(input), [{ event: "model_redirect_unsniffed", fields: { path: "/v1/messages" } }]]);
+});
+
+it("forwards an unsniffed body unchanged without a warning for a reserved primary rule", async t => {
+  const rig = await fixture(t, { [claude]: { primary: "anthropic", fallbacks: [{ target: `codex:${sol}` }] } }, { window: 8 * 1024 });
+  const input = `${" ".repeat(9 * 1024)}${turn(claude)}`;
+  const reply = await rig.post(input);
+  const warnings = rig.log.filter(entry => entry.event === "model_redirect_unsniffed");
+  assert.deepEqual([reply.status, rig.origin.requests[0]?.body, warnings], [200, Buffer.from(input), []]);
 });
 
 it("rewrites count_tokens for Anthropic without a hop after a rejected 429", async t => {

@@ -556,6 +556,16 @@ describe("runDoctor — model redirects", () => {
     ]);
   });
 
+  for (const [liveModel, hint] of [["claude-sonnet-5-5", true], [source, false]] as const) {
+    it(`reports a named rule restart hint only when the Claude model differs (live=${liveModel})`, async () => {
+      const namedSource = "review-agent";
+      const { output } = await redirectDoctor({
+        [namedSource]: { primary: "anthropic", claudeModel: source, fallbacks: [{ target: "codex:sol" }] },
+      }, [{ kind: "primary", source: namedSource, claudeModel: liveModel, enabled: true, fallbacks: 1, state: "ready" }]);
+      assert.equal(output.includes("restart the relay to apply the file rules"), hint);
+    });
+  }
+
   it("requires credentials for each active fallback but not for an off rule", async () => {
     const enabled = await redirectDoctor(primaryRule);
     assert.equal(enabled.code, 1);
