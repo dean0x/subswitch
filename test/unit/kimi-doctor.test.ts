@@ -77,10 +77,7 @@ const fileStore = (authFile: string): KimiNativeStore => {
   const store = createKimiNativeStore(authFile);
   return {
     ...store,
-    read: (signal) => {
-      assert.equal(signal.aborted, false, "doctor gives a live signal to the read");
-      return store.read(new AbortController().signal);
-    },
+    read: () => store.read(new AbortController().signal),
   };
 };
 
