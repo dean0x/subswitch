@@ -14,7 +14,6 @@ import { nativeProcess } from "./native-process.js";
 
 const HOST = "127.0.0.1";
 const BODY_CAP = 256 * 1024;
-const CHILD_WAIT_MS = 10_000;
 const CALL_ID = "toolu_named_probe";
 const CHILD_PROMPT = "Reply with OK. Do not use tools.";
 const MAIN_PROMPT = `Call ${AGENT_NAME} once with this prompt: ${CHILD_PROMPT} Then reply with OK.`;
@@ -51,19 +50,12 @@ function reply(res: ServerResponse, stream: boolean, model: string, tool?: Agent
 }
 
 function stub(check: Check, token: string) {
-  let mainStarted = false;
-  let mainContinued = false;
-  let releaseMain: ((childArrived: boolean) => void) | undefined;
+  let mainPhase: "start" | "continuation" | "notification" | "complete" = "start";
   let requests = 0;
   let seen: Seen = "none";
   let refused = false;
   const server = createServer({ requestTimeout: 5000, maxHeaderSize: 16 * 1024 }, (req, res) => {
-    const reject = () => { if (!res.destroyed) res.writeHead(400, { connection: "close" }).end(); };
-    const deny = () => {
-      refused = true;
-      releaseMain?.(false);
-      reject();
-    };
+    const deny = () => { refused = true; if (!res.destroyed) res.writeHead(400, { connection: "close" }).end(); };
     if (refused || requests >= 8 || req.method !== "POST" || req.headers.authorization !== `Bearer ${token}` ||
       req.headers["x-api-key"] !== undefined) { deny(); return; }
     requests += 1;
@@ -74,10 +66,10 @@ function stub(check: Check, token: string) {
       const body = Request.safeParse(objectFromJson(bytes?.toString(), BODY_CAP)).data;
       if (body === undefined || refused || res.destroyed) { deny(); return; }
       const stream = body.stream === true;
-      if (check === "B" && !mainStarted) {
+      if (check === "B" && mainPhase === "start") {
         const tool = body.tools?.find(item => item.name === "Agent" || item.name === "Task")?.name;
         if (body.model !== HAIKU || (tool !== "Agent" && tool !== "Task")) { deny(); return; }
-        mainStarted = true;
+        mainPhase = "continuation";
         reply(res, stream, HAIKU, tool);
         return;
       }
@@ -91,25 +83,28 @@ function stub(check: Check, token: string) {
         seen = body.model === NAMED_SOURCE ? NAMED_SOURCE : "unexpected";
         if (seen === "unexpected") { deny(); return; }
         reply(res, stream, NAMED_SOURCE);
-        releaseMain?.(true);
         return;
       }
-      const hasResult = body.messages.some(message => message.role === "user" && blocksOf(message.content)?.some(block =>
-        block["type"] === "tool_result" && block["tool_use_id"] === CALL_ID));
-      if (mainContinued || body.model !== HAIKU || !hasResult) { deny(); return; }
-      mainContinued = true;
-      if (seen === NAMED_SOURCE) { reply(res, stream, HAIKU); return; }
-      // Keep the main process active until the child request reaches the stub.
-      const stop = () => releaseMain?.(false);
-      const timer = setTimeout(stop, CHILD_WAIT_MS);
-      releaseMain = childArrived => {
-        clearTimeout(timer);
-        res.off("close", stop);
-        releaseMain = undefined;
-        if (childArrived && !res.destroyed) reply(res, stream, HAIKU);
-        else { refused = true; reject(); }
-      };
-      res.once("close", stop);
+      const blocks = blocksOf(body.messages.findLast(message => message.role === "user")?.content);
+      const hasResult = blocks?.some(block => block["type"] === "tool_result" && block["tool_use_id"] === CALL_ID);
+      if (body.model !== HAIKU || !hasResult || mainPhase === "complete") { deny(); return; }
+      const notice = blocks?.some(block => {
+        const text = textOf(block);
+        if (text === undefined) return false;
+        const open = "<task-notification>";
+        const start = text.indexOf(open);
+        if (start < 0) return false;
+        const contentStart = start + open.length;
+        const end = text.indexOf("</task-notification>", contentStart);
+        if (end < 0) return false;
+        const content = text.slice(contentStart, end);
+        return content.includes(`<tool-use-id>${CALL_ID}</tool-use-id>`) && content.includes("<status>completed</status>");
+      });
+      // A background agent can add a completion notice to a new main request.
+      if (notice && seen === NAMED_SOURCE) mainPhase = "complete";
+      else if (mainPhase === "continuation") mainPhase = "notification";
+      else { deny(); return; }
+      reply(res, stream, HAIKU);
     }).catch(deny);
   });
   return { server, seen: () => seen, passed: () => !refused && seen === NAMED_SOURCE };

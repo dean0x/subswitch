@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { setTimeout as delay } from "node:timers/promises";
 
 const [variant, ...args] = process.argv.slice(2);
 if (args[0] === "--version") {
@@ -48,11 +47,15 @@ if (args[0] === "--version") {
     const continuation = { messages: [{ role: "user", content: args.at(-1) }, { role: "user", content: [
       { type: "tool_result", tool_use_id: "toolu_named_probe", content: "Async agent launched successfully." },
     ] }] };
-    if (variant === "background") {
-      const main = post(mainModel, continuation);
-      await Promise.race([main.then(() => assert.fail("The main reply came before the subagent request.")), delay(100)]);
+    if (variant === "background" || variant === "bad-notice" || variant === "duplicate-notice") {
+      await post(mainModel, continuation);
       await post(name, child);
-      await main;
+      const callId = variant === "bad-notice" ? "another_call" : "toolu_named_probe";
+      const notice = { type: "text", text: `<system-reminder>\n<task-notification>\n<tool-use-id>${callId}</tool-use-id>\n` +
+        "<status>completed</status>\n<result>OK</result>\n</task-notification>\n</system-reminder>" };
+      const complete = { messages: [continuation.messages[0], { role: "user", content: [...continuation.messages[1].content, notice] }] };
+      await post(mainModel, complete);
+      if (variant === "duplicate-notice") await post(mainModel, complete);
     } else {
       await post(variant === "bad-B" ? mainModel : name, child);
       await post(mainModel, continuation);
