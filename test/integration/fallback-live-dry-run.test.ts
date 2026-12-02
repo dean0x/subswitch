@@ -16,17 +16,6 @@ async function directory(t: TestContext): Promise<string> {
   return dir;
 }
 
-it("serves a tool turn and continuation on Codex, then two turns on Anthropic", async (t) => {
-  const evidenceRoot = await directory(t);
-  const out: string[] = [];
-  assert.equal(await runCheck({ mode: "dry-run", evidenceRoot, case: "limit" }, line => out.push(line)), true, out.join("\n"));
-  const files = await readdir(evidenceRoot);
-  assert.equal(files.length, 1);
-  assert.match(files[0] ?? "", /^fallback-dry-run-.*\.json$/);
-  const evidence: unknown = JSON.parse(await readFile(join(evidenceRoot, files[0] ?? ""), "utf8"));
-  assert.deepEqual(evidence, { cases: [limitCase("limit", "claude-opus-5-5")] });
-});
-
 const probePrompt = "Read the first line of package.json.";
 const userTurn = { role: "user", content: probePrompt };
 const reminder = (size: number) => ({ role: "user", content: `<system-reminder>${"x".repeat(size)}</system-reminder>` });
@@ -145,18 +134,20 @@ const rejectToolResult = (req: IncomingMessage, res: ServerResponse) => {
   res.writeHead(400, { "content-type": "application/json" }).end('{"type":"error","error":{"type":"invalid_request_error","message":"Fixture refusal"}}');
 };
 
-for (const [name, status] of [["named", 200], ["triggers", 200], ["triggers", 400], ["all", 200]] as const) {
+// Each dry case starts a child process per turn. The `all` run covers the limit, named and triggers (200) cases
+// in one run, so no single-case run repeats them; the 400 run covers the single-case path.
+for (const [name, status] of [["triggers", 400], ["all", 200]] as const) {
   it(`records the ${name} dry run with Anthropic tool status ${status}`, { timeout: 25_000 }, async (t) => {
     const evidenceRoot = await directory(t);
     const out: string[] = [];
     const passed = await runCheck({ mode: "dry-run", evidenceRoot, case: name }, line => out.push(line), status === 400 ? rejectToolResult : undefined);
     const [file, extra] = await readdir(evidenceRoot);
-    const named = limitCase("named", "live-check-named");
     const triggers = triggerCase(status);
-    const cases = name === "all" ? [limitCase("limit", "claude-opus-5-5"), named, triggers] : [name === "named" ? named : triggers];
+    const cases = name === "all" ? [limitCase("limit", "claude-opus-5-5"), limitCase("named", "live-check-named"), triggers] : [triggers];
     const evidence: unknown = file === undefined ? null : JSON.parse(await readFile(join(evidenceRoot, file), "utf8"));
-    assert.deepEqual({ passed, extra, evidence, summaries: out.filter(line => line.startsWith("case=")) }, {
-      passed: true, extra: undefined, evidence: { cases }, summaries: cases.map(entry =>
+    assert.deepEqual({ passed, file: /^fallback-dry-run-.*\.json$/.test(file ?? ""), extra, evidence,
+      summaries: out.filter(line => line.startsWith("case=")) }, {
+      passed: true, file: true, extra: undefined, evidence: { cases }, summaries: cases.map(entry =>
         `case=${entry.name} result=pass rows=${entry.rows.map(row => row.route).join(",")}` +
         ("anthropicToolTurn" in entry ? ` anthropicToolTurn=${entry.anthropicToolTurn}` : "")),
     });
