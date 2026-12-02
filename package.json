@@ -57,6 +57,8 @@
     "probe:gemini": "tsx e2e/gates/gemini-live-check.ts",
     "probe:redirect": "tsx e2e/gates/redirect-live-check.ts",
     "probe:fallback": "tsx e2e/gates/fallback-live-check.ts",
+    "probe:fallback:all": "tsx e2e/gates/fallback-live-check.ts --live --case all",
+    "probe:named-client": "tsx e2e/gates/named-source-client-check.ts",
     "probe:explicit-messages": "tsx e2e/gates/explicit-messages-live-check.ts",
     "check": "npm run typecheck && npm run test",
     "build": "tsc -p tsconfig.build.json",
