@@ -143,7 +143,10 @@ const rewriteLength = (body: ForwardedBody, raw: readonly string[], delta: numbe
   return ok(headers);
 };
 
-/** Change only the model literal and the length. Leave the original body and headers intact. */
+/**
+ * Change only the model literal and the length. Leave the original body and headers intact.
+ * Validate the complete body as JSON before the call. This precondition does not apply to a prefix.
+ */
 export const rewriteModel = (body: ForwardedBody, rawHeaders: readonly string[], source: string, claudeModel: string):
   Result<Rewrite, RewriteError> => {
   const span = body.kind === "complete" ? completeModel(body.bytes, source) : prefixModel(body.bytes, source);
