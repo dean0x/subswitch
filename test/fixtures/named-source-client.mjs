@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { setTimeout as delay } from "node:timers/promises";
 
 const [variant, ...args] = process.argv.slice(2);
 if (args[0] === "--version") {
@@ -39,8 +40,23 @@ if (args[0] === "--version") {
       assert.match(reply, /\\"subagent_type\\":\\"named-check\\"/);
       assert.match(reply, /"stop_reason":"tool_use"/);
     }
-    await post(variant === "bad-B" ? mainModel : name);
-    await post(mainModel, { messages: [{ role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_named_probe" }] }] });
+    const childPrompt = "Reply with OK. Do not use tools.";
+    const child = { messages: [
+      { role: "user", content: [{ type: "text", text: variant === "wrong-prompt" ? "Different prompt." : childPrompt }] },
+      { role: "user", content: childPrompt },
+    ] };
+    const continuation = { messages: [{ role: "user", content: args.at(-1) }, { role: "user", content: [
+      { type: "tool_result", tool_use_id: "toolu_named_probe", content: "Async agent launched successfully." },
+    ] }] };
+    if (variant === "background") {
+      const main = post(mainModel, continuation);
+      await Promise.race([main.then(() => assert.fail("The main reply came before the subagent request.")), delay(100)]);
+      await post(name, child);
+      await main;
+    } else {
+      await post(variant === "bad-B" ? mainModel : name, child);
+      await post(mainModel, continuation);
+    }
   }
   process.stdout.write('{"is_error":false}\n');
 }
