@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Changed
+
+- The docs state the result of the capped fallback live check (2026-12-02). The `limit`, `named` and `triggers` cases passed.
+  In that check, Anthropic accepted a tool result for a Codex `tool_use` after an `overload` hop.
+  The 429, 529 and 500 replies were synthetic. The real Anthropic limit signature still has no live confirmation.
+
 ## [0.12.0] - 2026-12-02
 
 ### Added

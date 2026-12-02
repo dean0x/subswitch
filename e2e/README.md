@@ -455,6 +455,16 @@ The probe uses the subscription credentials only at the upstream transports.
 One `fallback-<mode>-<id>.json` file records the route rows and results by case.
 A dry pass does not confirm live behavior or the limit signature.
 
+**Live result (2026-12-02, commit 2a6258d):** One combined live run passed all three cases.
+
+| Case | Route rows | Result |
+|---|---|---|
+| `limit` | Codex, Codex, Anthropic, Anthropic | pass; reasons `limit`, `probe`, `returned` |
+| `named` | Codex, Codex, Anthropic, Anthropic | pass; `claudeModel` `claude-haiku-5-5`, rows keep `live-check-named` |
+| `triggers` | Codex, Anthropic, Codex | pass; reasons `overload`, `server_error`; Anthropic tool turn 200, `is_error` false |
+
+Every 429, 529 and 500 in this run came from the local injector. The run does not confirm the real limit signature.
+
 **Passive limit capture:** In normal use, wait for a real Anthropic limit reply.
 Set `limit_dir` to the relay port's private limit directory. By default, use `~/.cache/subswitch/limits/<port>`.
 Use its real, absolute path. Run this command after the release owner's approval:

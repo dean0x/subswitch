@@ -5,7 +5,7 @@ description: "Use for the CLI, init, doctor, serve banner, redirect and fallback
 category: architecture
 directories: [src/cli.ts, src/init.ts, src/doctor.ts, src/codex-doctor.ts, src/logger.ts, src/provider-events.ts, src/tty.ts, src/models.ts, src/agent-scan.ts, src/config.ts, src/server.ts, src/plain-object.ts, src/inbound-policy.ts, src/provider-transport.ts, e2e/gates/kimi-live-check.ts, src/model-redirect.ts, src/cli-report.ts, e2e/gates/redirect-live-check.ts, e2e/gates/live-check-shared.ts, e2e/gates/fallback-live-check.ts, e2e/gates/fallback-limit-injector.ts, e2e/gates/fallback-limit-capture.ts, test/helpers]
 created: 2026-07-23
-updated: 2026-12-01
+updated: 2026-12-02
 ---
 
 # CLI / init command / terminal UX
@@ -31,7 +31,7 @@ updated: 2026-12-01
 - **KB-INV-16** Doctor checks credentials for active fallback providers through `redirectTargets`, as for active direct targets. `serve` refuses enabled Gemini or Cursor fallbacks. Doctor accepts exact named source matches in agent files, even if the rule is off. It does not give a catalog notice for a named rule.
 - **KB-INV-17** `npm run probe:fallback` shares the gate helpers in `e2e/gates/live-check-shared.ts` with `probe:redirect`, among them `userTextWithinLimit`, `turnsOf` and `ownText`; the client text limit has one owner there. Live mode refuses CI, needs a TTY and the typed `CAP_PHRASE`, and sends at most `UPSTREAM_CAP` requests in all and `LEG_CAP` to each upstream, with no retry and no token refresh. The body and turn caps are `MAX_BODY` and `TURNS`.
 - **KB-INV-18** The probe injects one synthetic 429 (`limitInjector`); that first reply stays on loopback. Only the exact probe transcript (`probeKey`) may leave the front end. `--capture <limit_dir> <output>` makes no network request, needs private folders, selects the first retained Anthropic passthrough 429, saves only `anthropic-ratelimit-unified-*` headers, and does not overwrite a file (`flag: "wx"`).
-- **KB-AP-3** Do not run `probe:fallback --live` in an agent session and do not treat a dry pass as proof. Live mode reads the Claude sign-in through `probeHeaders` in `e2e/gates/credentials.ts` (Keychain on macOS) and the Codex `auth.json`. The route has no live check, and the live return and the real limit signature stay unconfirmed. Do not use the synthetic 429 to confirm the real limit signature.
+- **KB-AP-3** Do not run `probe:fallback --live` in an agent session and do not treat a dry pass as proof. Live mode reads the Claude sign-in through `probeHeaders` in `e2e/gates/credentials.ts` (Keychain on macOS) and the Codex `auth.json`. The owner's live run of 2026-12-02 passed all three cases (`limit`, `named`, `triggers`), with the live return to Anthropic; in `triggers`, Anthropic accepted a tool result for a Codex `tool_use` (200). The real limit signature stays unconfirmed. Do not use the synthetic 429 to confirm the real limit signature.
 - **KB-INV-19** The Claude Code `models --json` schema stays at 1 and adds `modelRedirects` and `cursor`. The JSON command reads no credentials, makes no network calls, and does not start Cursor. Keep the rule rows separate from the health summary (KB-INV-10). With `--client all`, only the Claude Code child has the two keys.
 - The Rules list starts with this refresh. Older rules stay in `## Anti-Patterns` and `## Gotchas` below.
 
@@ -283,7 +283,7 @@ The `cursorPolicy` helper reports config and the compiled base pool, not a live 
 
 An older CLI can detect a newer relay but cannot verify live redirect rules with named sources or non-default triggers.
 
-**Request path.** `server.ts` matches the exact request model name against the table. A match skips explicit routes and aliases. A direct rule selects its provider and sets the `redirect` log field to `source->provider:id`. A named primary rule rewrites the model for Anthropic, even if off. Named rules have no live provider check yet. If the route cannot serve a match or the rewrite fails, the relay returns a 400 and logs `redirect_refused`. If an over-window prefix has no model, the relay logs `model_redirect_unsniffed` when a direct rule is on or any named rule exists. See the codex-leg knowledge base for the fallback checks.
+**Request path.** `server.ts` matches the exact request model name against the table. A match skips explicit routes and aliases. A direct rule selects its provider and sets the `redirect` log field to `source->provider:id`. A named primary rule rewrites the model for Anthropic, even if off. The live check of 2026-12-02 passed for a named rule. If the route cannot serve a match or the rewrite fails, the relay returns a 400 and logs `redirect_refused`. If an over-window prefix has no model, the relay logs `model_redirect_unsniffed` when a direct rule is on or any named rule exists. See the codex-leg knowledge base for the fallback checks.
 
 **Startup warning.** The relay logs `model_redirect_metered` for each active metered target. `model` has the form `source->provider:id`. For a `primary` rule with non-default triggers, `triggers` lists them with commas.
 

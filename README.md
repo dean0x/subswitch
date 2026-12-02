@@ -165,6 +165,8 @@ A hop for `overload` or `server_error` does not pin the conversation to the fall
 If the hop serves the request, the relay clears the older pin for that conversation unless a newer pin exists.
 The next tool turn can return to Anthropic.
 If Anthropic refuses that turn as invalid, the relay returns the refusal and the subagent run ends.
+In the live check of 2026-12-02, Anthropic accepted a tool result for a Codex `tool_use` after an `overload` hop (HTTP 200).
+That was one run with one `Read` call. It does not prove that Anthropic always accepts such a turn.
 A new user text turn with no tool result tries Anthropic again if it is ready or can accept a recovery probe.
 If Anthropic is still unavailable, that turn uses list order and can move from a later fallback to an earlier one.
 
@@ -176,8 +178,12 @@ A `limit` reply keeps the one-hour cap.
 A restart clears cooldowns and conversation pins.
 
 Use **one account per relay**. Two Anthropic sign-ins share the same cooldown for a source model.
-The fallback route and the opt-in triggers have no live check yet. The Anthropic limit signature also has no live confirmation.
-Tests cover the opt-in triggers. Tests and a simulated probe cover the limit path.
+A capped live check on 2026-12-02 covered the fallback route and the opt-in triggers, with `codex:gpt-6.2-sol` as the target.
+In that check, a local injector sent a synthetic 429, 529 and 500 in place of Anthropic. Real Anthropic and real Codex served the other requests.
+The `limit` hop, the tool-turn pin, the recovery probe and the return to Anthropic passed.
+The `overload` and `server_error` hops passed with no pin.
+The Anthropic limit signature still has no live confirmation. A real 529, 500 or 503 from Anthropic had no live check.
+Tests also cover the opt-in triggers and the limit path. See the [model fallback probe](e2e/README.md#model-fallback-probe).
 
 **Cost and context.** An HTTP 500 or 503 can follow a full inference. The same request can run twice.
 A metered fallback bills each hop it serves.
@@ -196,7 +202,9 @@ An older CLI can detect a newer relay but cannot verify live redirect rules if h
 
 Use a named `primary` rule to give a subagent its own fallback list.
 Put `model: review-with-fallback` in the agent file. The relay matches the rule only if Claude Code sends that exact name.
-This path has no live check yet.
+A capped live check on 2026-12-02 passed for a named rule with `claudeModel` `claude-haiku-5-5`.
+In that check, the client sent the named source with `--agent`. Real Anthropic accepted the rewritten body.
+The relay logs kept the named source. The limit hop, pin and return to Anthropic passed as for a reserved source.
 
 ```json
 {

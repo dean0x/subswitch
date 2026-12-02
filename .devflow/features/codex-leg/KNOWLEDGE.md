@@ -5,7 +5,7 @@ description: "Use for the Codex, Together, Kimi or Gemini leg, the shared runner
 category: domain-knowledge
 directories: [src, test/integration, test/unit, test/helpers, e2e/gates]
 created: 2026-07-22
-updated: 2026-11-30
+updated: 2026-12-02
 ---
 
 # Codex Translation Leg (gpt-* → /responses)
@@ -58,9 +58,9 @@ updated: 2026-11-30
 - **KB-INV-38** `PinMap` has a size limit and idle expiry. It keys pins by conversation and `rule.source`, not `claudeModel`. A tool turn stays on the pinned target if it can serve. A boundary turn tries Anthropic again, then uses list order. A new key loses the pin. A successful non-limit hop clears an older pin unless a newer pin exists. If Anthropic refuses the next tool turn, the relay returns the refusal and the subagent run ends.
 - **KB-INV-39** A Codex fallback reply uses `replyMode: "fallback"`: the `model` field is the target id (not the upstream value) and the error text has no upstream detail. Signed thinking does not cross a hop.
 - **KB-INV-40** One `QuotaStore` serves the explicit-route path and the fallback path. The scopes are `passthroughScope(source)` for Anthropic and `fallbackScope(provider, id)` for each target. The coordinator exists only when a `primary` rule is on, and `signedIn` checks only an `oauth-file` by stat (an `api-key` counts as present), with no credential read at request time.
-- **KB-AP-8** Do not add a provider id literal to `src/model-redirect.ts`, `src/model-fallback.ts` or `src/fallback-plan.ts` (guard G11). Keep non-limit triggers opt-in and limited to 529, 500 and 503. Do not add a trigger for a transport error. A 500 or 503 can follow a full inference, so the same request can run twice. A metered fallback bills each hop it serves. The opt-in triggers have no live check yet. Do not peek the first frame of a 200 stream: it would change raw SSE delivery.
+- **KB-AP-8** Do not add a provider id literal to `src/model-redirect.ts`, `src/model-fallback.ts` or `src/fallback-plan.ts` (guard G11). Keep non-limit triggers opt-in and limited to 529, 500 and 503. Do not add a trigger for a transport error. A 500 or 503 can follow a full inference, so the same request can run twice. A metered fallback bills each hop it serves. The live check of 2026-12-02 passed for the opt-in triggers with a synthetic 529 and 500; a real Anthropic 529, 500 or 503 had no live check. Do not peek the first frame of a 200 stream: it would change raw SSE delivery.
 - **KB-INV-41** `classifyFailure` maps the Codex code `usage_limit_reached` to `quota` only when the status is 429 and every matched type and code gives the same kind; a mixed envelope gives `unknown` (fail closed). Only a synthetic fixture covers this reply; the live status is unconfirmed, so a status other than 429 starts nothing. The map also feeds the explicit-route failover.
-- **KB-INV-42** Never rewrite the model in place. A named `primary` rule is the exception to Anthropic byte passthrough: splice the model value into a new body and adjust `content-length`. Keep the original model in logs and the original body for fallbacks. An off rule still rewrites, with no fallback. Do not match the new model again. Named rules have no live provider check yet.
+- **KB-INV-42** Never rewrite the model in place. A named `primary` rule is the exception to Anthropic byte passthrough: splice the model value into a new body and adjust `content-length`. Keep the original model in logs and the original body for fallbacks. An off rule still rewrites, with no fallback. Do not match the new model again. The live check of 2026-12-02 passed for a named rule: real Anthropic accepted the rewritten body (`claude-haiku-5-5`).
 - The Rules list starts with this refresh. Older rules stay in `## Anti-Patterns` and `## Gotchas` below.
 
 ## Overview
