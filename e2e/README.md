@@ -423,21 +423,37 @@ Set `evidence_dir` to the real, absolute path of a private directory that only y
   npm run probe:fallback -- --dry-run --evidence-root "$evidence_dir"
   ```
 
-- **Live return check:** Wait for the release owner's approval. Install Claude Code and sign in to Claude Code and Codex CLI.
-  Run the command in a terminal. Type the cap phrase at the prompt. The probe refuses to run in CI.
+- **Offline client check (macOS):** Run this before the live check. The probe uses the real `claude` binary and a loopback stub.
+  It prints the client version and checks the exact source name with `--agent` and with an Agent or Task tool call.
 
   ```sh
-  npm run probe:fallback -- --live --evidence-root "$evidence_dir"
+  npm run probe:named-client
   ```
 
-The probe injects one synthetic Anthropic 429. Codex serves the first turn and its `Read` result.
-After the cooldown, Anthropic must serve two more turns in the same conversation.
-The probe checks that the conversation key stays the same and that the first Anthropic turn is a recovery probe.
-It sends at most two requests to each upstream, with no retries or sign-in refresh.
+- **Live check:** Wait for the release owner's approval. Install Claude Code and sign in to Claude Code and Codex CLI.
+  Run the command in a terminal. The probe refuses to run in CI.
+
+  ```sh
+  npm run probe:fallback:all -- --evidence-root "$evidence_dir"
+  ```
+
+  Type `start the fallback live check: all, 12 upstream requests, no retries or refresh` at the prompt.
+
+The combined check runs `limit`, `named`, and `triggers` in that order. It stops at the first failure.
+Each case has a maximum of two requests to each upstream. The combined maximum is six per upstream.
+To select one case, add `--case <limit|named|triggers>` to `npm run probe:fallback -- --live --evidence-root "$evidence_dir"`.
+Without `--case`, the probe runs `limit`. The same case option works in a dry run.
+
+The `limit` and `named` cases inject a local 429. Codex serves the first turn and its `Read` result.
+After the cooldown, Anthropic must serve two more turns. The probe checks the conversation key and the recovery probe.
+The `named` case also checks the Anthropic model and body length, the logged source name, and the rule's health entry.
+The `triggers` case injects a local 529 and a local 500. Each starts a hop to Codex.
+The tool result goes to Anthropic. The probe records either a 200 or a 400 for that request.
+
 The client uses a temporary home and a directory with only a copy of `package.json`.
 The probe uses the subscription credentials only at the upstream transports.
-The `fallback-<mode>-<id>.json` file contains only the route, attempt order, fallback target and status for each verified request.
-A dry pass does not confirm the live return or the limit signature.
+One `fallback-<mode>-<id>.json` file records the route rows and results by case.
+A dry pass does not confirm live behavior or the limit signature.
 
 **Passive limit capture:** In normal use, wait for a real Anthropic limit reply.
 Set `limit_dir` to the relay port's private limit directory. By default, use `~/.cache/subswitch/limits/<port>`.

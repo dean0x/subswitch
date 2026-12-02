@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { createServer, type IncomingMessage, type Server } from "node:http";
+import { createServer, type RequestListener, type Server } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -14,9 +14,10 @@ import { createRawHttpForwarder, filterRawHeaders } from "../../src/raw-http-pas
 import { buildDeps, createProxyServer, listenServer } from "../../src/server.js";
 import { probeHeaders } from "./credentials.js";
 import { captureLimit } from "./fallback-limit-capture.js";
-import { limitInjector, upstreamBudget, UPSTREAM_CAP } from "./fallback-limit-injector.js";
+import { limitInjector, upstreamBudget, UPSTREAM_CAP, type SyntheticStatus } from "./fallback-limit-injector.js";
+import { AGENT_NAME, clientArgs, clientEnv, namedAgents, NAMED_SOURCE, HAIKU } from "./fallback-client.js";
 import { anthropicStub, askLine, close, confirmLive, freePort, objectFromJson, ownText, parseArguments, prepareClientFolder,
-  privateFolder, turnsOf, userTextWithinLimit, type GateIO, type LiveArguments } from "./live-check-shared.js";
+  privateFolder, readRequestBody, turnsOf, userTextWithinLimit, type GateIO, type LiveArguments } from "./live-check-shared.js";
 import { nativeProcess } from "./native-process.js";
 
 const FILE = fileURLToPath(import.meta.url);
@@ -27,10 +28,8 @@ const TARGET = "gpt-6.2-sol";
 const FALLBACK = `codex:${TARGET}`;
 const CODEX_BASE = "https://chatgpt.com/backend-api/codex";
 const CODEX_ROUTE = `codex:messages:${TARGET}`;
-const CAP_PHRASE = `start the fallback live check: ${UPSTREAM_CAP} upstream requests, no retries or refresh`;
 const ANTHROPIC_BASE = "https://api.anthropic.com";
 const MAX_BODY = 128 * 1024;
-const TURNS = 4; // The first user turn has one continuation.
 const CHILD_MS = 90_000;
 const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 const PRIVATE_HEADER = "x-fallback-probe";
@@ -39,16 +38,33 @@ const PROBE_AUTH_HEADERS = new Set([PRIVATE_HEADER, "authorization"]);
 const loopback = (port: number) => `http://${HOST}:${port}`;
 
 type Output = (line: string) => void;
-interface IO extends GateIO { out: Output; run(args: LiveArguments): Promise<boolean> }
-export async function main(args: readonly string[], io: IO): Promise<number> {
+const CASES = ["limit", "named", "triggers"] as const;
+const Case = z.enum([...CASES, "all"]);
+type CaseName = typeof CASES[number];
+type FallbackArguments = LiveArguments & { readonly case: z.infer<typeof Case> };
+const caseList = (name: FallbackArguments["case"]): readonly CaseName[] => name === "all" ? CASES : [name];
+
+function parseFallbackArguments(args: readonly string[]): FallbackArguments | undefined {
+  if (args.length > 5) return undefined;
+  const at = args.indexOf("--case");
+  const choice = Case.safeParse(at < 0 ? "limit" : args[at + 1]);
+  if (!choice.success) return undefined;
+  const shared = at < 0 ? args : args.filter((_, index) => index !== at && index !== at + 1);
   const parsed = parseArguments(args.length === 1 && args[0] === "--live"
-    ? [...args, "--evidence-root", join(REPO, "e2e/gates")] : args);
+    ? [...args, "--evidence-root", join(REPO, "e2e/gates")] : shared);
+  return parsed === undefined ? undefined : { ...parsed, case: choice.data };
+}
+
+interface IO extends GateIO { out: Output; run(args: FallbackArguments): Promise<boolean> }
+export async function main(args: readonly string[], io: IO): Promise<number> {
+  const parsed = parseFallbackArguments(args);
   if (parsed === undefined) {
-    io.out("Use --live or --dry-run --evidence-root <absolute directory>.");
+    io.out("Use --live or --dry-run --evidence-root <absolute directory> [--case limit|named|triggers|all].");
     return 2;
   }
   if (parsed.mode === "live") {
-    const gate = await confirmLive(io, CAP_PHRASE);
+    const cap = caseList(parsed.case).length * UPSTREAM_CAP;
+    const gate = await confirmLive(io, `start the fallback live check: ${parsed.case}, ${cap} upstream requests, no retries or refresh`);
     if (!gate.ok) { io.out(`Live check refused: ${gate.error}.`); return 2; }
   }
   return await io.run(parsed) ? 0 : 1;
@@ -62,7 +78,7 @@ interface ClientFolder {
 }
 const Block = z.looseObject({ type: z.string(), text: z.string().optional() });
 const Content = z.union([z.string(), z.array(Block).max(32)]);
-const Request = z.object({ model: z.literal(SOURCE), max_tokens: z.number().int().min(1).max(1024),
+const Request = z.object({ model: z.string(), max_tokens: z.number().int().min(1).max(1024),
   messages: z.array(z.object({ role: z.enum(["user", "assistant", "system"]), content: Content })).min(1).max(16) });
 const ReadInput = z.strictObject({ file_path: z.string(), offset: z.literal(1).optional(), limit: z.literal(1) });
 const asBlocks = (value: z.infer<typeof Content>): readonly z.infer<typeof Block>[] =>
@@ -78,9 +94,9 @@ function readResult(value: unknown, firstLine: string): boolean {
 }
 
 /** Admit only the probe transcript. No other tool or user content can leave the loopback front end. */
-function probeKey(value: unknown, step: number, folder: ClientFolder): string | undefined {
+function probeKey(value: unknown, step: number, folder: ClientFolder, plan: CasePlan): string | undefined {
   const parsed = Request.safeParse(value);
-  if (!parsed.success) return undefined;
+  if (!parsed.success || parsed.data.model !== plan.source) return undefined;
   const messages = turnsOf(parsed.data.messages);
   if (messages === undefined || !userTextWithinLimit(messages)) return undefined;
   const prompts: string[] = [];
@@ -105,50 +121,82 @@ function probeKey(value: unknown, step: number, folder: ClientFolder): string | 
         (part.type === "thinking" || part.type === "redacted_thinking"))) return undefined;
     }
   }
-  if (result !== (step > 0) || (call !== undefined) !== result || messages.at(-1)?.role !== "user" ||
-      prompts.length !== Math.max(1, step) || prompts.some((text, i) => text !== folder.prompts[i])) return undefined;
-  return conversationKey(fallbackView(value), SOURCE);
+  const freshTextTurn = plan.name === "triggers" && step === 2;
+  if (result !== (step > 0 && !freshTextTurn) || (call !== undefined) !== result || messages.at(-1)?.role !== "user" ||
+      prompts.length !== (freshTextTurn ? 1 : Math.max(1, step)) ||
+      prompts.some((text, i) => text !== folder.prompts[freshTextTurn ? 1 : i])) return undefined;
+  return conversationKey(fallbackView(value), plan.source);
 }
 
-async function requestBody(req: IncomingMessage): Promise<Buffer | undefined> {
-  const parts: Buffer[] = [];
-  let bytes = 0;
-  try {
-    for await (const part of req as AsyncIterable<Buffer>) {
-      bytes += part.length;
-      if (bytes > MAX_BODY) return undefined;
-      parts.push(part);
-    }
-    return Buffer.concat(parts, bytes);
-  } catch {
-    return undefined;
-  }
+type Reason = NonNullable<NonNullable<Parameters<Logger["log"]>[2]>["fallbackReason"]>;
+type Leg = Parameters<ReturnType<typeof upstreamBudget>>[0];
+interface Step { readonly leg: Leg; readonly attempt: number; readonly reasons?: readonly Reason[] }
+interface CasePlan {
+  readonly name: CaseName;
+  readonly source: string;
+  readonly claudeModel?: string;
+  readonly steps: readonly Step[];
+  readonly status: SyntheticStatus | readonly (SyntheticStatus | undefined)[];
 }
+const limitSteps = [
+  { leg: "codex", attempt: 2, reasons: ["limit"] }, { leg: "codex", attempt: 1 },
+  { leg: "anthropic", attempt: 1, reasons: ["probe", "returned"] }, { leg: "anthropic", attempt: 1 },
+] as const satisfies readonly Step[];
+const plans: Readonly<Record<CaseName, CasePlan>> = {
+  limit: { name: "limit", source: SOURCE, steps: limitSteps, status: 429 },
+  named: { name: "named", source: NAMED_SOURCE, claudeModel: HAIKU, steps: limitSteps, status: 429 },
+  triggers: { name: "triggers", source: SOURCE, status: [529, undefined, 500], steps: [
+    { leg: "codex", attempt: 2, reasons: ["overload"] }, { leg: "anthropic", attempt: 1 },
+    { leg: "codex", attempt: 2, reasons: ["server_error"] },
+  ] },
+};
 
-type RouteRow = { readonly route: string; readonly status: number; readonly attemptOrder: number; readonly fallbackTo?: string };
+type RouteRow = { readonly route: string; readonly model: string; readonly status: number; readonly attemptOrder: number; readonly fallbackTo?: string };
+interface CaseFacts {
+  readonly rows: RouteRow[];
+  readonly fallbackReasons: Reason[];
+  claudeModel?: string;
+  anthropicToolTurn?: number;
+  toolTurnIsError?: boolean;
+}
+type CaseRecord = CaseFacts & { readonly name: CaseName; readonly result: "pass" | "fail" };
 export class Transcript {
-  readonly rows: RouteRow[] = [];
   refused = false;
-  primaryProbe = false;
-  primaryReturned = false;
+  readonly rows: RouteRow[];
+  private readonly reasons: Reason[];
+  private reasonIndex = 0;
   private key: string | undefined;
   private step = -1;
   private dispatched = false;
 
-  constructor(private readonly folder: ClientFolder) {}
+  constructor(private readonly folder: ClientFolder, private readonly plan = plans.limit,
+    evidence?: Pick<CaseFacts, "rows" | "fallbackReasons">) {
+    this.rows = evidence?.rows ?? [];
+    this.reasons = evidence?.fallbackReasons ?? [];
+  }
+
+  complete(): boolean {
+    return !this.refused && this.rows.length === this.plan.steps.length && this.reasonsComplete();
+  }
+
+  private reasonsComplete(): boolean {
+    return this.reasonIndex === (this.plan.steps[this.step]?.reasons?.length ?? 0);
+  }
 
   accept(body: Buffer): boolean {
-    if (this.refused || this.step >= TURNS - 1 || this.rows.length !== this.step + 1) return false;
-    const key = probeKey(objectFromJson(body.toString(), MAX_BODY), this.step + 1, this.folder);
-    if (key === undefined || (this.key !== undefined && key !== this.key)) return false;
+    if (this.refused || this.step >= this.plan.steps.length - 1 || this.rows.length !== this.step + 1 || !this.reasonsComplete()) return false;
+    const key = probeKey(objectFromJson(body.toString(), MAX_BODY), this.step + 1, this.folder, this.plan);
+    const freshTextTurn = this.plan.name === "triggers" && this.step === 1;
+    if (key === undefined || (this.key !== undefined && (key === this.key) === freshTextTurn)) return false;
     this.key = key;
     this.step += 1;
+    this.reasonIndex = 0;
     this.dispatched = false;
     return true;
   }
 
-  admit = (leg: "codex" | "anthropic"): boolean => {
-    if (this.refused || this.dispatched || this.step < 0 || leg !== (this.step < 2 ? "codex" : "anthropic")) return false;
+  admit = (leg: Leg): boolean => {
+    if (this.refused || this.dispatched || leg !== this.plan.steps[this.step]?.leg) return false;
     this.dispatched = true;
     return true;
   };
@@ -156,19 +204,23 @@ export class Transcript {
   refuse = (): void => { this.refused = true; };
 
   readonly logger: Logger = { log: (_level, event, fields) => {
-    if (event === "model_fallback" && this.step === 2 && fields?.route === "anthropic") {
-      if (fields.fallbackReason === "probe") this.primaryProbe = true;
-      if (fields.fallbackReason === "returned") this.primaryReturned = true;
+    const step = this.plan.steps[this.step];
+    if (event === "model_fallback") {
+      const expected = step?.reasons?.[this.reasonIndex];
+      if (expected === undefined || fields?.fallbackReason !== expected || fields.route !== "anthropic") { this.refuse(); return; }
+      this.reasons.push(expected);
+      this.reasonIndex += 1;
     }
     if (event !== "request_complete" || fields?.path !== "/v1/messages") return;
-    const expectedRoute = this.step < 2 ? CODEX_ROUTE : "anthropic";
-    const fallbackTo = this.step < 2 ? FALLBACK : undefined;
-    if (!this.dispatched || this.rows.length !== this.step || fields.status !== 200 || fields.route !== expectedRoute ||
-        fields.attemptOrder !== (this.step === 0 ? 2 : 1) || fields.fallbackTo !== fallbackTo) {
+    const expectedRoute = step?.leg === "codex" ? CODEX_ROUTE : "anthropic";
+    const fallbackTo = step?.leg === "codex" ? FALLBACK : undefined;
+    const validStatus = fields.status === 200 || (this.plan.name === "triggers" && this.step === 1 && fields.status === 400);
+    if (step === undefined || !this.dispatched || this.rows.length !== this.step || !validStatus || fields.route !== expectedRoute ||
+        fields.model !== this.plan.source || fields.attemptOrder !== step.attempt || fields.fallbackTo !== fallbackTo) {
       this.refuse();
       return;
     }
-    this.rows.push({ route: expectedRoute, status: fields.status, attemptOrder: fields.attemptOrder,
+    this.rows.push({ route: expectedRoute, model: fields.model, status: fields.status, attemptOrder: fields.attemptOrder,
       ...(fallbackTo === undefined ? {} : { fallbackTo }) });
   } };
 }
@@ -218,7 +270,7 @@ export function clientGate(forward: ReturnType<typeof forwarder>, authorization:
     const path = req.url?.split("?", 1)[0];
     if (path === "/v1/messages/count_tokens") { respondJson(res, 200, '{"input_tokens":1}'); return; }
     if (path !== "/v1/messages") { reject(); return; }
-    void requestBody(req).then(bytes => {
+    void readRequestBody(req, MAX_BODY).then(bytes => {
       if (bytes === undefined || signal.aborted || res.destroyed || !transcript.accept(bytes)) { reject(); return; }
       forward(req, res, { kind: "complete", bytes }, undefined,
         [...filterRawHeaders(req.rawHeaders, PRIVATE_HEADERS), PRIVATE_HEADER, proof]);
@@ -228,17 +280,21 @@ export function clientGate(forward: ReturnType<typeof forwarder>, authorization:
   return server;
 }
 
-const Health = z.object({ modelRedirects: z.array(z.object({ source: z.literal(SOURCE),
+const Health = z.object({ modelRedirects: z.array(z.object({ source: z.string(), claudeModel: z.string().optional(),
   state: z.enum(["ready", "retry", "cooldown", "probing"]) })).length(1) });
-async function waitForRetry(port: number, proof: string, signal: AbortSignal): Promise<boolean> {
+async function readHealth(port: number, proof: string, signal: AbortSignal, plan: CasePlan) {
+  const response = await fetch(`${loopback(port)}/__subswitch/health`, {
+    headers: { [PRIVATE_HEADER]: proof }, signal, redirect: "error",
+  });
+  if (!response.ok) return undefined;
+  const rule = Health.safeParse(await response.json()).data?.modelRedirects[0];
+  return rule?.source === plan.source && rule.claudeModel === plan.claudeModel ? rule : undefined;
+}
+
+async function waitForRetry(port: number, proof: string, signal: AbortSignal, plan: CasePlan): Promise<boolean> {
   const wait = AbortSignal.any([signal, AbortSignal.timeout(90_000)]);
   for (let poll = 0; poll < 360 && !wait.aborted; poll += 1) {
-    const response = await fetch(`${loopback(port)}/__subswitch/health`, {
-      headers: { [PRIVATE_HEADER]: proof }, signal: wait, redirect: "error",
-    });
-    if (!response.ok) return false;
-    const health = Health.safeParse(await response.json());
-    const state = health.data?.modelRedirects[0]?.state;
+    const state = (await readHealth(port, proof, wait, plan))?.state;
     if (state === "retry") return true;
     if (state !== "cooldown") return false;
     await delay(250, undefined, { signal: wait });
@@ -247,34 +303,45 @@ async function waitForRetry(port: number, proof: string, signal: AbortSignal): P
 }
 
 function launch(folder: ClientFolder, home: string, port: number, token: string, session: string, mode: LiveArguments["mode"],
-  turn: number, signal: AbortSignal) {
-  const env = { PATH: process.env["PATH"] ?? "/usr/bin:/bin", HOME: home, CLAUDE_CONFIG_DIR: join(home, "config"),
-    XDG_CONFIG_HOME: join(home, "config"), XDG_CACHE_HOME: join(home, "cache"), TMPDIR: join(home, "tmp"),
-    ANTHROPIC_BASE_URL: loopback(port), CLAUDE_CODE_OAUTH_TOKEN: token, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
-    CLAUDE_CODE_MAX_OUTPUT_TOKENS: "1024", CLAUDE_CODE_MAX_RETRIES: "0" };
-  const opts = { cwd: folder.path, env, timeoutMs: CHILD_MS, signal };
+  turn: number, signal: AbortSignal, plan: CasePlan) {
+  const opts = { cwd: folder.path, env: clientEnv(home, port, token), timeoutMs: CHILD_MS, signal };
+  const prompt = folder.prompts[turn] ?? "";
+  const fresh = turn === 0 || plan.name === "triggers";
   if (mode === "dry-run") return nativeProcess(process.execPath, ["--import", import.meta.resolve("tsx"), FILE,
-    "--fake-client", String(port), String(turn), folder.prompts[turn] ?? ""], opts);
-  return nativeProcess("claude", ["--print", "--restricted", "--no-chrome", "--setting-sources", "", "--settings", '{"disableAllHooks":true}',
-    "--disable-slash-commands", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--permission-mode", "dontAsk",
-    "--tools", "Read", "--allowedTools", "Read(./package.json)", "--model", SOURCE, "--effort", "low", "--output-format", "json",
-    turn === 0 ? "--session-id" : "--resume", session, "--max-turns", "2", "--", folder.prompts[turn] ?? ""], opts);
+    "--fake-client", String(port), String(turn), prompt, plan.name], opts);
+  const model = plan.name === "named" ? ["--agents", namedAgents, "--agent", AGENT_NAME] : ["--model", plan.source];
+  return nativeProcess("claude", [...clientArgs("Read", "Read(./package.json)", model),
+    fresh ? "--session-id" : "--resume", fresh && turn > 0 ? randomUUID() : session, "--max-turns", "2", "--", prompt], opts);
 }
 
 async function checkTurns(folder: ClientFolder, home: string, port: number, relayPort: number, token: string,
-  mode: LiveArguments["mode"], transcript: Transcript, proof: string, signal: AbortSignal, out: Output): Promise<boolean> {
+  mode: LiveArguments["mode"], transcript: Transcript, proof: string, signal: AbortSignal, out: Output,
+  plan: CasePlan, facts: CaseFacts): Promise<boolean> {
   const session = randomUUID();
-  for (let turn = 0; turn < folder.prompts.length; turn += 1) {
-    if (turn === 1 && !await waitForRetry(relayPort, proof, signal)) { out("The primary did not enter retry state."); return false; }
-    const child = await launch(folder, home, port, token, session, mode, turn, signal);
+  const triggers = plan.name === "triggers";
+  for (let turn = 0; turn < (triggers ? 2 : folder.prompts.length); turn += 1) {
+    if (signal.aborted) return false;
+    if (turn === 1 && !triggers && !await waitForRetry(relayPort, proof, signal, plan)) {
+      out("The primary did not enter retry state."); return false;
+    }
+    const child = await launch(folder, home, port, token, session, mode, turn, signal, plan);
     const result = objectFromJson(child.stdout);
-    if (child.code !== 0 || child.failure !== undefined || result?.["is_error"] !== false || transcript.refused ||
-        transcript.rows.length !== turn + 2) { out(`Turn ${turn + 1} did not pass.`); return false; }
+    let expectedError = false;
+    if (triggers && turn === 0) {
+      const status = transcript.rows[1]?.status;
+      if (status !== undefined) facts.anthropicToolTurn = status;
+      if (typeof result?.["is_error"] === "boolean") facts.toolTurnIsError = result["is_error"];
+      expectedError = status === 400;
+    }
+    const validExit = child.code === 0 || (expectedError && child.code === 1);
+    if (!validExit || child.failure !== undefined || child.signal !== null || result?.["is_error"] !== expectedError ||
+        transcript.refused || transcript.rows.length !== turn + 2) { out(`Turn ${turn + 1} did not pass.`); return false; }
   }
-  return transcript.rows.length === TURNS && transcript.primaryProbe && transcript.primaryReturned;
+  return transcript.complete();
 }
 
-async function exercise(args: LiveArguments, scratch: string, rows: RouteRow[], signal: AbortSignal, out: Output): Promise<boolean> {
+async function exercise(args: LiveArguments, scratch: string, plan: CasePlan, facts: CaseFacts, signal: AbortSignal,
+  out: Output, dryAnthropic?: RequestListener): Promise<boolean> {
   const path = await prepareClientFolder(scratch, REPO);
   if (!path.ok) return false;
   const packagePath = join(path.value, "package.json");
@@ -299,7 +366,7 @@ async function exercise(args: LiveArguments, scratch: string, rows: RouteRow[], 
   const upstreamAuth = live ? (await probeHeaders({ provider: "claude", auth: "subscription" }))["authorization"] : undefined;
   if (live && (upstreamAuth === undefined || !/^Bearer [a-zA-Z0-9._-]{1,4096}$/.test(upstreamAuth))) return false;
 
-  const transcript = new Transcript(folder);
+  const transcript = new Transcript(folder, plan, facts);
   const take = upstreamBudget();
   const proof = randomUUID();
   const injectorPort = await freePort();
@@ -309,7 +376,10 @@ async function exercise(args: LiveArguments, scratch: string, rows: RouteRow[], 
   const configPath = join(scratch, "relay.json");
   await writeFile(configPath, JSON.stringify({ port: relayPort, anthropic: { baseUrl: loopback(injectorPort) },
     codexIngress: { enabled: false }, limits: { maxBufferedBodyBytes: MAX_BODY }, providers: { codex: { authFile, baseUrl: CODEX_BASE } },
-    modelRedirects: { [SOURCE]: { primary: "anthropic", fallbacks: [{ target: FALLBACK }] } },
+    modelRedirects: { [plan.source]: { primary: "anthropic", fallbacks: [{ target: FALLBACK }],
+      ...(plan.claudeModel === undefined ? {} : { claudeModel: plan.claudeModel }),
+      ...(plan.name === "triggers" ? { triggers: ["limit", "overload", "server_error"] } : {}),
+    } },
   }), { mode: 0o600, flag: "wx" });
   const config = loadConfig({ env: {}, configPath, globalConfigPath: false });
   if (!config.ok) return false;
@@ -320,10 +390,13 @@ async function exercise(args: LiveArguments, scratch: string, rows: RouteRow[], 
   const relay = createProxyServer(deps.value);
   const gate = clientGate(forwarder(loopback(relayPort)), authorization, proof, transcript, signal);
   const upstream = live ? forwarder(ANTHROPIC_BASE) : undefined;
-  const injector = limitInjector({ retryAfter: live ? 25 : 1, signal, take, admit: transcript.admit, refuse: transcript.refuse,
+  const dryForward = dryAnthropic ?? anthropicStub(() => {}, "Dry reply", "Messages only");
+  const injector = limitInjector({ status: plan.status, retryAfter: live ? 25 : 1, signal, take,
+    admit: transcript.admit, refuse: transcript.refuse,
+    ...(plan.claudeModel === undefined ? {} : { rewrite: { model: plan.claudeModel, maxBytes: MAX_BODY } }),
     authorized: req => req.headers.authorization === authorization && req.headers[PRIVATE_HEADER] === proof,
-    forward: upstream === undefined || upstreamAuth === undefined ? anthropicStub(() => {}, "Dry reply", "Messages only")
-      : (req, res) => upstream(req, res, undefined, undefined,
+    forward: upstream === undefined || upstreamAuth === undefined ? (req, res) => dryForward(req, res)
+      : (req, res, bytes) => upstream(req, res, bytes === undefined ? undefined : { kind: "complete", bytes }, undefined,
         [...filterRawHeaders(req.rawHeaders, PROBE_AUTH_HEADERS), "authorization", upstreamAuth]),
   });
   try {
@@ -331,9 +404,13 @@ async function exercise(args: LiveArguments, scratch: string, rows: RouteRow[], 
     for (const [server, listenPort] of [[injector, injectorPort], [relay, relayPort], [gate, port]] as const) {
       if (signal.aborted || !(await listenServer(server, listenPort, HOST)).ok) return false;
     }
-    return await checkTurns(folder, home, port, relayPort, authorization.slice(7), args.mode, transcript, proof, signal, out);
-  } finally {
-    rows.push(...transcript.rows);
+  if (plan.claudeModel !== undefined) {
+    const rule = await readHealth(relayPort, proof, AbortSignal.any([signal, AbortSignal.timeout(5000)]), plan);
+    if (rule?.claudeModel !== plan.claudeModel) return false;
+    facts.claudeModel = rule.claudeModel;
+  }
+  return await checkTurns(folder, home, port, relayPort, token, args.mode, transcript, proof, signal, out, plan, facts);
+} finally {
     await close(gate);
     await close(relay);
     await close(injector);
@@ -341,27 +418,46 @@ async function exercise(args: LiveArguments, scratch: string, rows: RouteRow[], 
   }
 }
 
-export async function runCheck(args: LiveArguments, out: Output): Promise<boolean> {
-  if (!await privateFolder(args.evidenceRoot)) { out("Use a private evidence directory."); return false; }
-  const stop = new AbortController();
-  const interrupt = () => stop.abort();
-  for (const signal of SIGNALS) process.on(signal, interrupt);
-  const rows: RouteRow[] = [];
+async function runCase(args: LiveArguments, plan: CasePlan, signal: AbortSignal, out: Output,
+  dryAnthropic?: RequestListener): Promise<CaseRecord> {
+  const facts: CaseFacts = { rows: [], fallbackReasons: [] };
   let scratch: string | undefined;
   let success = false;
   try {
     scratch = await mkdtemp(join(await realpath(tmpdir()), "subswitch-fallback-probe-"));
-    success = await exercise(args, scratch, rows, stop.signal, out);
+    success = await exercise(args, scratch, plan, facts, signal, out, dryAnthropic);
   } catch {
     out("The fallback check could not finish.");
   } finally {
     if (scratch !== undefined) await rm(scratch, { recursive: true, force: true }).catch(() => { success = false; });
+  }
+  return { name: plan.name, result: success && !signal.aborted ? "pass" : "fail", ...facts };
+}
+
+export async function runCheck(args: FallbackArguments, out: Output, dryAnthropic?: RequestListener): Promise<boolean> {
+  if (!await privateFolder(args.evidenceRoot)) { out("Use a private evidence directory."); return false; }
+  const stop = new AbortController();
+  const interrupt = () => stop.abort();
+  for (const signal of SIGNALS) process.on(signal, interrupt);
+  const cases: CaseRecord[] = [];
+  try {
+    for (const name of caseList(args.case)) {
+      if (stop.signal.aborted) break;
+      const entry = await runCase(args, plans[name], stop.signal, out, dryAnthropic);
+      cases.push(entry);
+      const rows = entry.rows.map(row => row.route).join(",");
+      const status = name === "triggers" ? ` anthropicToolTurn=${entry.anthropicToolTurn ?? "none"}` : "";
+      out(`case=${name} result=${entry.result} rows=${rows}${status}`);
+      if (entry.result === "fail") break;
+    }
+    const evidence = join(args.evidenceRoot, `fallback-${args.mode}-${randomUUID()}.json`);
+    const written = await writeFile(evidence, `${JSON.stringify({ cases }, null, 2)}\n`, { mode: 0o600, flag: "wx" })
+      .then(() => true, () => false);
+    out(written ? `Evidence: ${evidence}` : "The check could not save evidence.");
+    return written && !stop.signal.aborted && cases.length === caseList(args.case).length && cases.every(entry => entry.result === "pass");
+  } finally {
     for (const signal of SIGNALS) process.off(signal, interrupt);
   }
-  const evidence = join(args.evidenceRoot, `fallback-${args.mode}-${randomUUID()}.json`);
-  const written = await writeFile(evidence, `${JSON.stringify(rows, null, 2)}\n`, { mode: 0o600, flag: "wx" }).then(() => true, () => false);
-  out(written ? `Evidence: ${evidence}` : "The check could not save evidence.");
-  return written && success && !stop.signal.aborted;
 }
 
 /** The dry provider verifies sign-in and sends the real Responses event shapes. */
@@ -393,20 +489,26 @@ function fakeCodex(access: string, folder: ClientFolder): typeof fetch {
 
 /** The fake child uses the same directory and loopback front end as the native child. */
 async function fakeClient(args: readonly string[]): Promise<number> {
-  const [portArg, turn, prompt] = args;
+  const [portArg, turn, prompt, name] = args;
   const port = Number(portArg);
+  const choice = Case.safeParse(name);
+  if (!choice.success || choice.data === "all") return 1;
+  const plan = plans[choice.data];
   const home = process.env["HOME"];
   const token = process.env["CLAUDE_CODE_OAUTH_TOKEN"];
   if (!Number.isInteger(port) || port < 1024 || port > 65535 || port === DEFAULT_PORT ||
       (turn !== "0" && turn !== "1" && turn !== "2") || prompt === undefined || home === undefined || token === undefined) return 1;
   const path = join(home, "fake-session.json");
-  const history: unknown = turn === "0" ? [] : JSON.parse(await readFile(path, "utf8"));
+  const history: unknown = turn === "0" || plan.name === "triggers" ? [] : JSON.parse(await readFile(path, "utf8"));
   if (!Array.isArray(history) || history.length > 8) return 1;
+  let status: number | undefined;
   const post = async () => {
     const reply = await fetch(`${loopback(port)}/v1/messages`, { method: "POST", redirect: "error", signal: AbortSignal.timeout(5000),
       headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
-      body: JSON.stringify({ model: SOURCE, max_tokens: 64, system: "Dry fallback probe.", messages: history }) });
-    const message = reply.ok ? objectFromJson(await reply.text()) : undefined;
+      body: JSON.stringify({ model: plan.source, max_tokens: 64, system: "Dry fallback probe.", messages: history }) });
+    status = reply.status;
+    const text = await reply.text();
+    const message = reply.ok ? objectFromJson(text) : undefined;
     if (!Array.isArray(message?.["content"])) return undefined;
     history.push({ role: "assistant", content: message["content"] });
     return message["content"] as unknown[];
@@ -421,7 +523,10 @@ async function fakeClient(args: readonly string[]): Promise<number> {
         input.data.file_path !== join(process.cwd(), "package.json")) return 1;
     const firstLine = (await readFile("./package.json", "utf8")).split("\n", 1)[0];
     history.push({ role: "user", content: [{ type: "tool_result", tool_use_id: call.data["id"], content: firstLine }] });
-    if (await post() === undefined) return 1;
+    if (await post() === undefined) {
+      if (plan.name === "triggers" && status === 400) process.stdout.write('{"is_error":true}\n');
+      return 1;
+    }
   }
   await writeFile(path, JSON.stringify(history), { mode: 0o600 });
   process.stdout.write('{"is_error":false}\n');
