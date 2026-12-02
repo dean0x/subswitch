@@ -52,7 +52,7 @@ import { buildDeps, createProxyServer, listenServer, liveKimiStoreDeps, type Ser
 import type { TogetherKeyReaderDeps } from "../../src/together-auth.js";
 import { closeWithCompletion, nativeProcess } from "./native-process.js";
 import { actionsDirectory, askLine, checkToolResults, claudeClientEnv, claudePrintArgs, confirmLive, createReadFixture, dryConfigEnv,
-  freePort, gatedMain, prepareClientFolder, privateFolder, readCapped,
+  gatedMain, prepareClientFolder, privateFolder, readCapped, setDryConfigPort,
   type GateCode, type GateIO, type LiveArguments, type MainIO, type Mode } from "./live-check-shared.js";
 export { parseArguments, type GateCode, type GateIO, type LiveArguments, type MainIO, type Mode } from "./live-check-shared.js";
 
@@ -410,6 +410,8 @@ interface Site {
   readonly sessionTimeoutMs: number;
   /** The dry run runs the dry-run command here. The live mode waits for the owner. */
   attach(folder: string, signal: AbortSignal, out: (line: string) => void): Promise<boolean>;
+  /** The dry run records the bound port for `run-action`. The live port comes from the user configuration. */
+  publishPort(port: number): Promise<boolean>;
 }
 
 const fabricated = (kind: string): string => `dry-run-kimi-${kind}-${randomUUID()}`;
@@ -493,24 +495,29 @@ async function openDrySite(scratch: string): Promise<Site> {
   await writeFile(kimiAuthFile, JSON.stringify({ access_token: fabricated("access"), refresh_token: fabricated("refresh"),
     expires_at: Math.floor(Date.now() / 1000) + 240, scope: "kimi-code", token_type: "Bearer", expires_in: 3600 }),
   { mode: 0o600, flag: "wx" });
-  const env = await dryConfigEnv(scratch, home, temp, await freePort());
+  const env = await dryConfigEnv(scratch, home, temp);
   return { mode: "dry-run", home, env, kimiAuthFile, scratch, renewalExpected: true, kimiTransport: fakeKimiTransport,
     claudeForwarder: fakeClaudeForwarder, sessionTimeoutMs: ATTACH_TIMEOUT_MS + 10_000,
-    attach: (folder, signal, out) => runAttach(folder, env, signal, out) };
+    attach: (folder, signal, out) => runAttach(folder, env, signal, out), publishPort: (port) => setDryConfigPort(scratch, port) };
 }
 
 function openLiveSite(scratch: string): Site {
   const home = homedir();
   return { mode: "live", home, env: process.env, kimiAuthFile: join(home, ".kimi-code", "credentials", KIMI_SLOT), scratch,
     renewalExpected: false, kimiTransport: liveKimiStoreDeps().fetch, claudeForwarder: undefined, sessionTimeoutMs: LIVE_SESSION_MS,
-    attach: async () => true };
+    attach: async () => true, publishPort: async () => true };
 }
 
 // ---------------------------------------------------------------------------
 // Preflight
 // ---------------------------------------------------------------------------
 
-interface Start { readonly port: number; readonly evidenceDir: string; readonly signIn: Stats }
+interface Start {
+  /** The configured port in live mode. 0 in the dry run: the system gives a free port when the proxy listens. */
+  readonly port: number;
+  readonly evidenceDir: string;
+  readonly signIn: Stats;
+}
 
 const sameRealPath = async (left: string, right: string): Promise<boolean> => {
   try { return await realpath(left) === await realpath(right); } catch { return false; }
@@ -523,14 +530,13 @@ async function preflight(args: LiveArguments, site: Site, startedAt: string): Pr
   if (region.baseUrl !== KIMI_API || region.oauthTokenUrl !== KIMI_TOKEN_URL) return err("host_mismatch");
   const user = checkUserConfig(loadConfig({ env: site.env, homeDir: site.home, cwd: REPO_ROOT, allowProjectPort: false }));
   if (!user.ok) return user;
-  if (site.mode === "dry-run" && user.value.port === DEFAULT_PORT) return err("dry_run_port_refused");
   // A stat only. The Kimi sign-in store reads the file when the first Kimi request needs it.
   const signIn = await lstat(site.kimiAuthFile).catch(() => undefined);
   if (signIn?.isFile() !== true) return err("kimi_sign_in_missing");
   // The new dated folder is the one-run guard: mkdir fails when it exists.
   const evidenceDir = join(args.evidenceRoot, `kimi-${site.mode}-${startedAt.replaceAll(/[:.]/g, "-")}`);
   try { await mkdir(evidenceDir, { mode: 0o700 }); } catch { return err("evidence_dir_exists"); }
-  return ok({ port: user.value.port, evidenceDir, signIn });
+  return ok({ port: site.mode === "dry-run" ? 0 : user.value.port, evidenceDir, signIn });
 }
 
 // ---------------------------------------------------------------------------
@@ -659,11 +665,14 @@ const present = async (path: string): Promise<boolean> => {
   try { await lstat(path); return true; } catch (error) { return (error as NodeJS.ErrnoException).code !== "ENOENT"; }
 };
 
-/** The in-process configuration: the only place that has the Kimi opt-in block. */
-const checkConfig = (site: Site, port: number) => loadConfig({
+/**
+ * The in-process configuration: the only place that has the Kimi opt-in block.
+ * It has no port: the server reads its port from the bound address (`bindProxy`).
+ */
+const checkConfig = (site: Site) => loadConfig({
   configPath: join(site.scratch, "check-config.json"), env: {},
   readFile: () => JSON.stringify({
-    port, logLevel: "warn",
+    logLevel: "warn",
     providers: { codex: { authFile: join(site.scratch, "absent-codex-auth.json") }, kimi: { region: "global", authFile: site.kimiAuthFile } },
     codexIngress: { enabled: false },
     limits: { maxBufferedBodyBytes: MAX_BODY_BYTES },
@@ -697,14 +706,27 @@ const waitForEnd = (session: Session, ms: number, signal: AbortSignal): Promise<
   session.onEnd = () => finish(true);
 });
 
+/**
+ * Listen on the configured port, or on port 0 in the dry run, and return the bound port.
+ * The dry run records that port only after the bind, so no other process can take it first.
+ */
+async function bindProxy(proxy: Server, site: Site, port: number): Promise<Result<number, FailureCode>> {
+  if (!(await listenServer(proxy, port, "127.0.0.1")).ok) return err("listen_failed");
+  const address = proxy.address();
+  const bound = typeof address === "object" && address !== null ? address.port : undefined;
+  if (bound === undefined || (port !== 0 && bound !== port)) return err("listen_failed");
+  if (site.mode === "dry-run" && bound === DEFAULT_PORT) return err("dry_run_port_refused");
+  return await site.publishPort(bound) ? ok(bound) : err("config_failed");
+}
+
 async function exercise(site: Site, start: Start, ledger: CapLedger, out: (line: string) => void): Promise<Exercise> {
   const session: Session = { actionStarted: false, outcome: "none", requests: 0, errorReplies: 0, onEnd: () => undefined };
   let probes: ProbeResult[] = [], proxy: Server | undefined, remove: (() => Promise<void>) | undefined, cleanupOk = true;
-  const controlFile = actionControlPath(start.port, actionsDirectory(site.home));
+  let port: number | undefined;
   try {
     const fixture = createReadFixture();
     const folder = await prepareClientFolder(site.scratch, REPO_ROOT, fixture.packageJson);
-    const config = checkConfig(site, start.port);
+    const config = checkConfig(site);
     if (!folder.ok) {
       ledger.fail(folder.error);
     } else if (!config.ok || !config.value.config.providers.kimi.optedIn) {
@@ -722,10 +744,11 @@ async function exercise(site: Site, start: Start, ledger: CapLedger, out: (line:
         const wrapped: ServerDeps = { ...deps.value, forwardAnthropic: cappedClaudeForwarder(ledger, site.claudeForwarder ?? deps.value.forwardAnthropic),
           providers: { ...deps.value.providers, codex: refusingHandler(ledger), together: refusingHandler(ledger) } };
         proxy = createProxyServer(wrapped);
-        if (!capInbound(proxy, ledger, session)) ledger.fail("server_failed");
-        else if (!(await listenServer(proxy, start.port, "127.0.0.1")).ok) ledger.fail("listen_failed");
+        const bound = capInbound(proxy, ledger, session) ? await bindProxy(proxy, site, start.port) : err("server_failed" as const);
+        if (!bound.ok) ledger.fail(bound.error);
         else {
-          const origin = `http://127.0.0.1:${start.port}`;
+          port = bound.value;
+          const origin = `http://127.0.0.1:${port}`;
           out(`The capped proxy listens on ${origin}. Probe layer: ${PROBE_NAMES.length} probes.`);
           probes = await runProbes(origin, ledger);
           if (probes.some((probe) => !probe.ok)) ledger.fail("probe_failed");
@@ -736,7 +759,7 @@ async function exercise(site: Site, start: Start, ledger: CapLedger, out: (line:
           }
           if (ledger.failure === undefined) {
             ledger.phase = "session";
-            remove = await publishActionControl(start.port, routing.actions.capability, actionsDirectory(site.home))
+            remove = await publishActionControl(port, routing.actions.capability, actionsDirectory(site.home))
               .catch(() => { ledger.fail("control_failed"); return undefined; });
           }
           if (ledger.failure === undefined) {
@@ -761,7 +784,8 @@ async function exercise(site: Site, start: Start, ledger: CapLedger, out: (line:
       await closeWithCompletion((done) => server.close(done), "node_server").catch(() => { cleanupOk = false; });
     }
   }
-  const removed = !(await present(controlFile));
+  // Without a bound port, the check published no control file.
+  const removed = port === undefined || !(await present(actionControlPath(port, actionsDirectory(site.home))));
   const refreshes = ledger.dispatches.filter((item) => item.kind === "refresh");
   const after = await lstat(site.kimiAuthFile).catch(() => undefined);
   const renewal: Renewal = { expected: site.renewalExpected, tokenPosts: refreshes.length, status: refreshes[0]?.status ?? "none",

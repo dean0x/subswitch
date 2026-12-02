@@ -122,13 +122,22 @@ export function checkToolResults(body: Record<string, unknown>, expected: string
   return ok(found);
 }
 
-/** Neither the harness nor run-action loads a user or project config in a dry run. */
-export async function dryConfigEnv(scratch: string, home: string, temp: string, port: number): Promise<Record<string, string>> {
-  const config = join(scratch, "dry-config.json");
-  await writeFile(config, JSON.stringify({ port }), { mode: 0o600, flag: "wx" });
+const dryConfigFile = (scratch: string): string => join(scratch, "dry-config.json");
+
+/**
+ * Neither the harness nor run-action loads a user or project config in a dry run.
+ * Without a port, the file holds no port until `setDryConfigPort` records the bound port.
+ */
+export async function dryConfigEnv(scratch: string, home: string, temp: string, port?: number): Promise<Record<string, string>> {
+  const config = dryConfigFile(scratch);
+  await writeFile(config, JSON.stringify(port === undefined ? {} : { port }), { mode: 0o600, flag: "wx" });
   return { PATH: process.env["PATH"] ?? "/usr/bin:/bin", HOME: home, XDG_CONFIG_HOME: join(home, ".config"),
     XDG_CACHE_HOME: join(home, ".cache"), TMPDIR: temp, LANG: "C", SUBSWITCH_CONFIG: config };
 }
+
+/** Record the port that a dry-run server bound, so that run-action finds it. */
+export const setDryConfigPort = async (scratch: string, port: number): Promise<boolean> =>
+  writeFile(dryConfigFile(scratch), JSON.stringify({ port }), { mode: 0o600 }).then(() => true, () => false);
 
 export const actionsDirectory = (home: string): string => join(home, ".cache", "subswitch", "actions");
 
