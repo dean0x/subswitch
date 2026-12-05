@@ -81,6 +81,34 @@ only that run's processes and files. Reports contain allowlisted counts, statuse
 and booleans; they never emit native stdout/stderr, tool output, prompts, credentials,
 signatures, or raw metadata.
 
+## Codex model check
+
+```sh
+npm run probe:codex-models -- --dry-run --evidence-root <absolute private folder>
+npm run probe:codex-models -- --live --evidence-root <absolute private folder>
+```
+
+Use an existing private folder with a physical path. Dry mode uses fabricated sign-in data and a fake Codex reply.
+It does not contact a provider. A dry pass does not establish live model support.
+
+Live mode requires a terminal on stdin and stdout. It refuses under CI.
+Type the exact phrase for each stage. A skipped or incorrect phrase stops that stage before it makes a request.
+The check uses the Codex CLI sign-in file. It does not refresh or change that file.
+It uses a separate loopback proxy. It does not start Claude Code or use your Subswitch configuration.
+
+- Stage 1 uses the default user agent. It checks Terra with two tool turns and checks each 5.6 model with one status request.
+- Stage 2 requires a confirmed Terra refusal from stage 1 of the same process. The refusal binds the raised user agent version.
+  The check sends no Sol request until Terra passes both turns. Stage 2 cannot resume from a report.
+- Each stage permits at most four Codex requests. One sequence permits at most seven, with no retries or refreshes.
+  Each upstream reply has a local 256 KiB byte limit and a 60 second time limit. Each stage has a five minute deadline.
+  These limits do not set a provider output token limit.
+- The check accepts only the declared `Read` call. It returns a fabricated fixture and never reads the path from the call.
+  A pass requires a complete upstream event and a complete translated result.
+- Each stage writes a new private `codex-models-<variant>-*/report.json` file. It does not overwrite an earlier report.
+  The report lists counts, status, outcomes and the next action. It contains no raw replies or identifiers from the provider.
+
+If the result is inconclusive, keep the report and stop. Do not repeat the live run to replace evidence.
+
 ## Kimi live check
 
 ```sh

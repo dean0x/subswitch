@@ -39,12 +39,19 @@ export const fakeCodex = (fixture: Fixture): typeof fetch => async (_url, init) 
     ? reply(fixture.target, { text: `${fixture.answer}.` }) : new Response(null, { status: 400 });
 };
 
-const reply = (model: string, content: { readonly text: string } | { readonly agentPrompt: string }): Response => {
+export type ReplyContent = { readonly text: string } | { readonly agentPrompt: string } |
+  { readonly call: { readonly name: string; readonly args: object } };
+export type ReplyTerminal = "completed" | "incomplete" | "failed" | "eof";
+
+export const reply = (model: string, content: ReplyContent, terminal: ReplyTerminal = "completed"): Response => {
   const id = randomUUID();
   const frames: Record<string, unknown>[] = [{ type: "response.created", response: { id, model } }];
-  if ("agentPrompt" in content) {
-    const args = JSON.stringify({ subagent_type: "redirect_probe", description: "Run redirect probe", prompt: content.agentPrompt });
-    const item = { type: "function_call", id, call_id: "call_dry_agent", name: "Agent" };
+  if (!("text" in content)) {
+    const call = "agentPrompt" in content ? { name: "Agent", id: "call_dry_agent",
+      args: { subagent_type: "redirect_probe", description: "Run redirect probe", prompt: content.agentPrompt } }
+      : { ...content.call, id: "call_dry_tool" };
+    const args = JSON.stringify(call.args);
+    const item = { type: "function_call", id, call_id: call.id, name: call.name };
     frames.push(
       { type: "response.output_item.added", output_index: 0, item: { ...item, arguments: "" } },
       { type: "response.function_call_arguments.delta", item_id: id, output_index: 0, delta: args },
@@ -58,7 +65,9 @@ const reply = (model: string, content: { readonly text: string } | { readonly ag
       { type: "response.output_item.done", output_index: 0, item },
     );
   }
-  frames.push({ type: "response.completed", response: { id, status: "completed", usage: { input_tokens: 1, output_tokens: 1 } } });
+  if (terminal !== "eof") {
+    frames.push({ type: `response.${terminal}`, response: { id, status: terminal, usage: { input_tokens: 1, output_tokens: 1 } } });
+  }
   return new Response(frames.map(frame => `event: ${String(frame["type"])}\ndata: ${JSON.stringify(frame)}\n\n`).join(""),
     { headers: { "content-type": "text/event-stream" } });
 };

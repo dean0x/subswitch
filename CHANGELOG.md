@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `probe:codex-models` adds a bounded Codex model check with an offline dry run and a separate approval for each live stage.
+
 ### Changed
 
 - The docs state the result of the capped fallback live check (2026-12-02). The `limit`, `named` and `triggers` cases passed.
