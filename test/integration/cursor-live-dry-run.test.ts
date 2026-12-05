@@ -58,6 +58,8 @@ it("cancels the fake CLI when stdout exceeds the gate byte limit", async (t) => 
   const runs = trace.filter(({ kind }) => kind === "-p");
   assert.equal(runs.length, 1);
   assert.ok(trace.some(({ kind, cwd }) => kind === "term" && cwd === runs[0]?.cwd));
+  assert.ok(trace.some(({ kind, cwd }) => kind === "term-stdout" && cwd === runs[0]?.cwd),
+    "The first run must finish its last stdout write on SIGTERM.");
 });
 
 it("stops the check on a non-bridge tool event and does not retry", async (t) => {

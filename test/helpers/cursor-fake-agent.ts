@@ -56,7 +56,9 @@ if (args[0] === 'fixture-orphan') {
       clearTimeout(timer);
       trace({ kind: 'term', cwd: process.cwd() });
       send(run.onTerm);
-      if (run.termStdout) process.stdout.write(run.termStdout);
+      if (run.termStdout) process.stdout.write(run.termStdout, (error) => {
+        if (!error) trace({ kind: 'term-stdout', cwd: process.cwd() });
+      });
     });
   }
   if (run?.orphanPort !== undefined) {

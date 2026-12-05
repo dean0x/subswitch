@@ -3,7 +3,7 @@ import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:f
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { pipeline, Transform } from "node:stream";
+import { finished, Transform } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { z } from "zod";
@@ -185,7 +185,11 @@ function boundRunReply(child: CursorProcess): CursorProcess {
   timer.unref();
   const stop = (): void => { clearTimeout(timer); child.killGroup(); };
   void child.exited.then(() => clearTimeout(timer));
-  pipeline(child.stdout, stdout, () => {});
+  finished(child.stdout, { writable: false }, (error) => { if (error) stdout.destroy(error); });
+  stdout.on("error", () => {});
+  child.stdout.pipe(stdout);
+  // Discard the rest without closing the pipe before the child can exit on SIGTERM.
+  stdout.once("close", () => child.stdout.resume());
   return { ...child, stdout };
 }
 
