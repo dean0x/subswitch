@@ -48,7 +48,7 @@ export const keychainReadErrors = {
 export type KeychainReadError = keyof typeof keychainReadErrors;
 type KeychainResult<T> = Result<T, KeychainReadError>;
 
-const classifyExecError = (cause: unknown): KeychainReadError => {
+export const classifyExecError = (cause: unknown): KeychainReadError => {
   if (typeof cause !== "object" || cause === null) return "exec_failed";
   if ("signal" in cause && cause.signal != null) return "exec_failed";
   if (!("code" in cause)) return "exec_failed";
@@ -92,8 +92,9 @@ const isItemName = (value: string): boolean => value.trim().length > 0
 
 export const createKeychainReader = (deps: KeychainReaderDeps) => {
   const run = async <T>(
-    item: KeychainItem, reveal: boolean, parse: (stdout: string) => KeychainResult<T>,
+    item: KeychainItem, reveal: boolean, parse: (stdout: string) => KeychainResult<T>, caller?: AbortSignal,
   ): Promise<KeychainResult<T>> => {
+    if (caller?.aborted) return err("timeout");
     if (deps.platform !== "darwin") return err("unsupported_platform");
     const path = deps.loginKeychainPath;
     const { service, account } = item;
@@ -101,8 +102,8 @@ export const createKeychainReader = (deps: KeychainReaderDeps) => {
     const find: FindArgs = ["find-generic-password", "-s", service, "-a", account];
     const args: KeychainArgs = reveal ? [...find, "-w", path] : [...find, path];
     const controller = new AbortController();
-    const { signal } = controller;
-    // Use our own deadline to tell a timeout from an unrelated signal end.
+    const signal = caller === undefined ? controller.signal : AbortSignal.any([controller.signal, caller]);
+    // Use the deadline signals to tell a timeout from an unrelated signal end.
     const cancelTimer = deps.setTimer(() => controller.abort(), KEYCHAIN_TIMEOUT_MS);
     try {
       const { stdout } = await abortable(deps.exec(SECURITY_PATH, args, {
@@ -110,6 +111,7 @@ export const createKeychainReader = (deps: KeychainReaderDeps) => {
         encoding: "utf8", shell: false, timeout: KEYCHAIN_TIMEOUT_MS, maxBuffer: KEYCHAIN_MAX_BYTES,
         killSignal: "SIGKILL", signal,
       }), signal);
+      if (signal.aborted) return err("timeout");
       if (Buffer.byteLength(stdout, "utf8") > KEYCHAIN_MAX_BYTES) return err("output_too_large");
       return parse(stdout);
     } catch (cause) {
@@ -122,6 +124,6 @@ export const createKeychainReader = (deps: KeychainReaderDeps) => {
 
   return {
     readSecret: (item: KeychainItem) => run(item, true, parseSecret),
-    probe: (item: KeychainItem) => run(item, false, parseModificationTime),
+    probe: (item: KeychainItem, signal?: AbortSignal) => run(item, false, parseModificationTime, signal),
   };
 };

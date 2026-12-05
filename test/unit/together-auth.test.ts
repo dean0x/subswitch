@@ -65,9 +65,9 @@ it("runs the fixed Keychain command with bounded options and a HOME-only env", a
 });
 
 it("does not call Keychain or start a timer on Linux", async () => {
-  const { readKey, keychainItemExists, calls, timers } = harness({ platform: "linux" });
+  const { readKey, keychainItemPresence, calls, timers } = harness({ platform: "linux" });
   assert.deepEqual(await readKey(signal()), missing);
-  assert.equal(await keychainItemExists(), false);
+  assert.equal(await keychainItemPresence(), "unknown");
   assert.equal(calls.length, 0);
   assert.equal(timers.length, 0);
 });
@@ -80,33 +80,82 @@ it("reports an env key only when its value has a valid format", () => {
 });
 
 it("checks for the Keychain item without reading or holding its value", async () => {
-  const { keychainItemExists, readKey, calls } = harness();
-  assert.equal(await keychainItemExists(), true);
-  assert.deepEqual(calls[0]?.[1], ["find-generic-password", "-s", "Subswitch Together API key", "-a", "subswitch"]);
+  const { keychainItemPresence, readKey, calls, timers } = harness({
+    exec: async (_file, args) => ({ stdout: args.includes("-w") ? keys.primary : "attributes:\n" }),
+  });
+  assert.equal(await keychainItemPresence(), "present");
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0]?.slice(0, 2), [
+    "/usr/bin/security", ["find-generic-password", "-s", "Subswitch Together API key", "-a", "subswitch"],
+  ]);
+  assert.deepEqual(calls[0]?.[2], {
+    env: {}, timeout: 10_000, maxBuffer: 8192, encoding: "utf8",
+    killSignal: "SIGKILL", signal: calls[0]?.[2].signal,
+  });
+  assert.deepEqual(timers.map(({ delay, cleared }) => ({ delay, cleared })), [{ delay: 10_000, cleared: true }]);
   assert.deepEqual(await readKey(signal()), keyFrom(keys.primary, "keychain"));
   assert.equal(calls.length, 2);
-  assert.deepEqual(calls[1]?.[2].env, {});
 });
 
-for (const [name, code] of [
-  ["non-zero exit", 1], ["exec timeout", "ETIMEDOUT"],
-  ["buffer overflow", "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"], ["denial", 36],
+for (const [name, fields, presence] of [
+  ["item not found", { code: 44 }, "absent"],
+  ["string exit status", { code: "44" }, "unknown"],
+  ["signal with exit 44", { code: 44, signal: "SIGTERM" }, "unknown"],
+  ["non-zero exit", { code: 1 }, "unknown"],
+  ["exec timeout", { code: "ETIMEDOUT" }, "unknown"],
+  ["buffer overflow", { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" }, "unknown"],
+  ["denial", { code: 36 }, "unknown"],
 ] as const) {
-  it(`returns no key or log for ${name}, even if the error has stdout`, async (t) => {
-    const error = Object.assign(new Error(keys.secondary), { code, stdout: keys.primary });
-    const { readKey, keychainItemExists, timers } = harness({ exec: async () => { throw error; } });
+  it(`returns ${presence} and no key or log for ${name}`, async (t) => {
+    const error = Object.assign(new Error(keys.secondary), fields, { stdout: keys.primary });
+    const { readKey, keychainItemPresence, timers } = harness({ exec: async () => { throw error; } });
     const stdout = t.mock.method(process.stdout, "write", () => true);
     const stderr = t.mock.method(process.stderr, "write", () => true);
     const result = await readKey(signal());
-    const exists = await keychainItemExists();
+    const observed = await keychainItemPresence();
     stdout.mock.restore();
     stderr.mock.restore();
     assert.deepEqual(result, missing);
-    assert.equal(exists, false);
+    assert.equal(observed, presence);
     assert.equal(stdout.mock.callCount() + stderr.mock.callCount(), 0);
     assert.ok(timers.every((timer) => timer.cleared));
   });
 }
+
+it("does not start a presence probe when the caller has already aborted", async () => {
+  const { keychainItemPresence, calls, timers } = harness();
+  const result = await keychainItemPresence(AbortSignal.abort());
+  assert.equal(calls.length, 0);
+  assert.equal(timers.length, 0);
+  assert.equal(result, "unknown");
+});
+
+for (const bound of ["caller", "reader"] as const) {
+  it(`ends the presence probe and aborts exec at the ${bound} deadline`, async () => {
+    const { keychainItemPresence, calls, timers } = harness({ exec: () => new Promise(() => {}) });
+    const caller = new AbortController();
+    const pending = keychainItemPresence(caller.signal);
+    if (bound === "caller") caller.abort({ code: 44, stdout: keys.primary });
+    else timers[0]?.expire();
+    const result = await Promise.race([pending, new Promise<undefined>((done) => setImmediate(() => done(undefined)))]);
+    assert.equal(result, "unknown");
+    assert.equal(calls[0]?.[2].signal.aborted, true);
+    assert.equal(timers[0]?.cleared, true);
+  });
+}
+
+it("reports unknown if the caller aborts as the presence probe completes", async () => {
+  const { keychainItemPresence } = harness({ exec: async () => ({ stdout: "attributes:\n" }) });
+  const caller = new AbortController();
+  const pending = keychainItemPresence(caller.signal);
+  queueMicrotask(() => queueMicrotask(() => caller.abort()));
+  assert.equal(await pending, "unknown");
+});
+
+it("reports unknown on probe output above the byte limit", async () => {
+  const { keychainItemPresence } = harness({ exec: async () => ({ stdout: "é".repeat(4097) }) });
+  assert.equal(await keychainItemPresence(), "unknown");
+});
 
 it("removes one trailing newline and accepts 16 and 512 printable ASCII characters", async () => {
   for (const key of [keys.primary.slice(0, 16), keys.primary.padEnd(512, "X")]) {
