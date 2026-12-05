@@ -1,6 +1,7 @@
 import type { ProviderAuth } from "./provider-auth.js";
 import type { ProxyError } from "./errors.js";
 import { abortable } from "./abortable.js";
+import { classifyExecError, type KeychainReadError } from "./keychain-read.js";
 import { err, ok, type Result } from "./result.js";
 
 export const TOGETHER_API_KEY_ENV = "TOGETHER_API_KEY";
@@ -46,14 +47,16 @@ export const envKeyPresent = (env: Readonly<NodeJS.ProcessEnv>): boolean => {
 };
 
 const runKeychain = async (
-  deps: TogetherKeyReaderDeps, controller: AbortController, readValue: boolean,
-): Promise<{ stdout: string } | undefined> => {
+  deps: TogetherKeyReaderDeps, readValue: boolean, caller?: AbortSignal,
+): Promise<Result<string, KeychainReadError>> => {
+  if (caller?.aborted) return err("exec_failed");
   const args = ["find-generic-password", "-s", TOGETHER_KEYCHAIN_SERVICE, "-a", TOGETHER_KEYCHAIN_ACCOUNT];
   if (readValue) args.push("-w");
-  const { signal } = controller;
-  const cancelTimer = deps.setTimer(() => controller.abort(), KEYCHAIN_TIMEOUT_MS);
+  const deadline = new AbortController();
+  const signal = caller === undefined ? deadline.signal : AbortSignal.any([deadline.signal, caller]);
+  const cancelTimer = deps.setTimer(() => deadline.abort(), KEYCHAIN_TIMEOUT_MS);
   try {
-    const result = await abortable(deps.exec(SECURITY_PATH, args, {
+    const { stdout } = await abortable(deps.exec(SECURITY_PATH, args, {
       env: deps.env.HOME === undefined ? {} : { HOME: deps.env.HOME },
       timeout: KEYCHAIN_TIMEOUT_MS,
       maxBuffer: KEYCHAIN_MAX_BYTES,
@@ -61,10 +64,13 @@ const runKeychain = async (
       killSignal: "SIGKILL",
       signal,
     }), signal);
-    return signal.aborted ? undefined : result;
-  } catch {
+    if (signal.aborted) return err(deadline.signal.aborted ? "timeout" : "exec_failed");
+    if (!readValue && Buffer.byteLength(stdout, "utf8") > KEYCHAIN_MAX_BYTES) return err("output_too_large");
+    return ok(stdout);
+  } catch (cause) {
     // An exec error can contain the key in stdout or in the error text.
-    return undefined;
+    if (deadline.signal.aborted) return err("timeout");
+    return err(signal.aborted ? "exec_failed" : classifyExecError(cause));
   } finally {
     cancelTimer();
   }
@@ -89,11 +95,11 @@ export const createTogetherKeyReader = (deps: TogetherKeyReaderDeps) => {
 
   const beginRead = (): SharedRead => {
     const controller = new AbortController();
-    const result = runKeychain(deps, controller, true).then<TogetherKeyResult>((output) => {
+    const result = runKeychain(deps, true, controller.signal).then<TogetherKeyResult>((output) => {
       if (pending?.controller !== controller) return err("missing");
       pending = undefined;
-      if (controller.signal.aborted || output === undefined) return err("missing");
-      return remember(parseKey(output.stdout, "keychain"));
+      if (controller.signal.aborted || !output.ok) return err("missing");
+      return remember(parseKey(output.value, "keychain"));
     });
     return { controller, result, waiters: 0 };
   };
@@ -124,12 +130,15 @@ export const createTogetherKeyReader = (deps: TogetherKeyReaderDeps) => {
     }
   };
 
-  const keychainItemExists = async (): Promise<boolean> => {
-    if (deps.platform !== "darwin") return false;
-    return (await runKeychain(deps, new AbortController(), false)) !== undefined;
+  const keychainItemPresence = async (signal?: AbortSignal): Promise<"present" | "absent" | "unknown"> => {
+    if (deps.platform !== "darwin") return "unknown";
+    const result = await runKeychain(deps, false, signal);
+    if (signal?.aborted) return "unknown";
+    if (result.ok) return "present";
+    return result.error === "missing" ? "absent" : "unknown";
   };
 
-  return { readKey, keychainItemExists };
+  return { readKey, keychainItemPresence };
 };
 
 const togetherKeyHint = `Set ${TOGETHER_API_KEY_ENV} or add the macOS Keychain item "${TOGETHER_KEYCHAIN_SERVICE}".`;
