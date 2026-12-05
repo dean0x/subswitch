@@ -1,18 +1,16 @@
 /**
  * The Kimi live check: its live gate, its caps, its run rules, its user config check and
- * its evidence check. No test here starts the check, reads a real home or a sign-in file,
+ * its evidence check. No test here starts a live probe, reads a real home or sign-in file,
  * or sends a request off the loopback host. Every Kimi value is fabricated.
  */
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { createServer, Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { actionsDirectory, freePort } from "../../e2e/gates/live-check-shared.js";
-import { nativeProcess } from "../../e2e/gates/native-process.js";
 import { DEFAULT_PORT, loadConfig, userConfigPath } from "../../src/config.js";
 import { KIMI_REGION_TABLE } from "../../src/kimi-constants.js";
 import { KIMI_MODELS } from "../../src/kimi-models.js";
@@ -23,6 +21,7 @@ import {
   cappedClaudeForwarder, cappedKimiFetch, checkEvidence, checkUserConfig, emptyCounts, liveGate, main, parseArguments,
   reserveDispatch, verdict, type Counts, type Evidence, type Exercise, type GateIO, type DispatchKind, type LiveArguments,
 } from "../../e2e/gates/kimi-live-check.js";
+import { cliChildFolders, runCliChild } from "../helpers/cli-child.js";
 
 const ROOT = "/fabricated/evidence";
 
@@ -492,21 +491,22 @@ describe("Kimi live check: the user config", () => {
   });
 
   async function scratchConfig(t: TestContext) {
-    const home = await mkdtemp(join(tmpdir(), "subswitch-kimi-config-"));
+    const folders = await cliChildFolders();
+    const { home, configHome, configFile } = folders;
     t.after(() => rm(home, { recursive: true, force: true }));
-    const env = { HOME: home, XDG_CONFIG_HOME: join(home, ".config"), TMPDIR: home, SUBSWITCH_CONFIG: join(home, "kimi-check.json") };
+    const env = { HOME: home, XDG_CONFIG_HOME: configHome, TMPDIR: home, SUBSWITCH_CONFIG: configFile };
     const port = await freePort();
     assert.notEqual(port, DEFAULT_PORT);
     const userFile = userConfigPath(env);
     await mkdir(dirname(userFile), { recursive: true });
     await writeFile(env.SUBSWITCH_CONFIG, JSON.stringify({ port }));
-    return { home, env, port, userFile };
+    return { folders, env, port, userFile };
   }
 
   const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
 
   it("uses the scratch port in live setup with or without a Kimi block in the user file", async (t) => {
-    const { home, env, port, userFile } = await scratchConfig(t);
+    const { folders: { home }, env, port, userFile } = await scratchConfig(t);
     const signIn = join(home, ".kimi-code", "credentials", KIMI_REGION_TABLE.global.credentialFile);
     await mkdir(dirname(signIn), { recursive: true });
     await writeFile(signIn, "");
@@ -540,7 +540,8 @@ describe("Kimi live check: the user config", () => {
   });
 
   it("looks up the same action control path in run-action with the same scratch config", async (t) => {
-    const { home, env, userFile } = await scratchConfig(t);
+    const { folders, env, userFile } = await scratchConfig(t);
+    const { home } = folders;
     await writeFile(userFile, JSON.stringify({ port: DEFAULT_PORT }));
     const check = checkUserConfig(loadConfig({ env, homeDir: home, cwd: repoRoot, allowProjectPort: false }));
     assert.ok(check.ok);
@@ -550,8 +551,8 @@ describe("Kimi live check: the user config", () => {
     await mkdir(actionControlPath(DEFAULT_PORT, directory), { recursive: true });
     await mkdir(dirname(selected), { recursive: true });
     await writeFile(selected, "{}", { mode: 0o600 });
-    const result = await nativeProcess(process.execPath, ["--import", import.meta.resolve("tsx"), join(repoRoot, "src/cli.ts"),
-      "run-action", "--client", "claude-code", "--", process.execPath, "--version"], { cwd: home, env, timeoutMs: 10_000 });
+    const result = await runCliChild(folders, ["run-action", "--client", "claude-code", "--", process.execPath, "--version"],
+      { env: { TMPDIR: home } });
     assert.equal(result.code, 1);
     assert.equal(result.stderr.trim(), "subswitch: invalid_action_control_file");
   });

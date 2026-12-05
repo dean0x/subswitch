@@ -35,7 +35,9 @@ export const fixture = async (t: TestContext, variant?: Variant) => {
       tool("readToolCall", "fixture-read", {}, { error: { errorMessage: "Permission denied" } }), assistant("ready"), result]
       : [init, assistant("ready"), result],
       // Leave a write pending when the gate stops the run. Each line stays below the parser limit.
-      ...(variant === "reply-bytes" ? { hold: true, stdout: `${" ".repeat(1023)}\n`.repeat(1024), termStdout: "\n" } : {}) },
+      ...(variant === "reply-bytes" ? {
+        hold: true, stdout: `${" ".repeat(1023)}\n`.repeat(1024), termStdout: "\n", traceTermStdout: true,
+      } : {}) },
     [ask.slice(-128)]: variant === "after_stop" ? { events: [init, assistant("ready")], hold: true } : {
       sessionId, events: [init,
         liveTool("mcpToolCall", "fixture-request", mcp("Read", (variant === undefined ? undefined : READ_INPUTS[variant]) ??

@@ -7,6 +7,7 @@ interface FakeRun {
   readonly stdout?: string;
   readonly stderr?: string;
   readonly termStdout?: string;
+  readonly traceTermStdout?: boolean;
   readonly exit?: number;
   readonly hold?: boolean;
   readonly orphanPort?: number;
@@ -57,7 +58,7 @@ if (args[0] === 'fixture-orphan') {
       trace({ kind: 'term', cwd: process.cwd() });
       send(run.onTerm);
       if (run.termStdout) process.stdout.write(run.termStdout, (error) => {
-        if (!error) trace({ kind: 'term-stdout', cwd: process.cwd() });
+        if (!error && run.traceTermStdout) trace({ kind: 'term-stdout', cwd: process.cwd() });
       });
     });
   }
