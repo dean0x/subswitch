@@ -8,6 +8,8 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, it, type TestContext } from "node:test";
 import { loadConfig } from "../../src/config.js";
+import { KIMI_MODELS } from "../../src/kimi-models.js";
+import * as gate from "../../e2e/gates/kimi-live-check.js";
 import {
   CAP_LIMITS, COOLDOWN_MS, CapLedger, KIMI_MESSAGES_URL, KIMI_TOKEN_URL, LIVE_PHRASE, MAX_BODY_BYTES, PROBE_MODEL,
   cappedClaudeForwarder, cappedKimiFetch, checkEvidence, checkUserConfig, emptyCounts, liveGate, main, parseArguments,
@@ -87,15 +89,49 @@ describe("Kimi live check: the entry", () => {
 
     const passed = await runMain(["--live", "--evidence-root", ROOT]);
     assert.equal(passed.code, 0);
-    assert.deepEqual(passed.runs, [{ mode: "live", evidenceRoot: ROOT }]);
+    assert.deepEqual(passed.runs, [{ mode: "live", evidenceRoot: ROOT, model: "kimi-for-coding" }]);
   });
 
   it("passes the dry-run arguments through without the live gate", async () => {
     const dry = await runMain(["--evidence-root", ROOT, "--dry-run"], { env: { CI: "true" }, stdinIsTTY: false, stdoutIsTTY: false });
     assert.equal(dry.code, 0);
     assert.deepEqual(dry.asked, [], "the dry run does not ask for the phrase");
-    assert.deepEqual(dry.runs, [{ mode: "dry-run", evidenceRoot: ROOT }]);
+    assert.deepEqual(dry.runs, [{ mode: "dry-run", evidenceRoot: ROOT, model: "kimi-for-coding" }]);
   });
+
+  const models = ["kimi-for-coding", "k3.1-pro", "k3.1-pro-highspeed"] as const;
+
+  it("restricts the gate models to the three exact catalog IDs", () => {
+    assert.deepEqual(gate.KIMI_PROBE_MODELS, models);
+    assert.ok(models.every((model) => KIMI_MODELS.some(({ id }) => id === model)));
+  });
+
+  for (const model of models) {
+    it(`prompts for the exact phrase for ${model}`, async () => {
+      const args = ["--live", "--evidence-root", ROOT, "--model", model];
+      const phrase = model === "kimi-for-coding" ? LIVE_PHRASE :
+        `start the Kimi live check on ${model}: 18 Kimi attempts, 8 Claude requests, 1 refresh, 1 MiB and 180 s per reply, 15 min session`;
+      const result = await runMain(args, {}, { line: phrase });
+      assert.equal(result.code, 0);
+      assert.deepEqual(result.runs, [{ mode: "live", evidenceRoot: ROOT, model }]);
+      assert.equal(result.asked[0]?.split("\n")[1]?.trim(), phrase);
+      const refused = await runMain(args, {}, { line: model === "kimi-for-coding" ? "yes" : LIVE_PHRASE });
+      assert.equal(refused.code, 2);
+      assert.deepEqual(refused.runs, []);
+      assert.deepEqual(refused.lines, [JSON.stringify({ success: false, code: "phrase_mismatch" })]);
+    });
+  }
+
+  for (const modelArgs of [["--model"], ["--model", "k3"], ["--model", "kimi:k3.1-pro"],
+    ["--model", "k3.1-pro", "--model", "k3.1-pro"]]) {
+    it(`refuses model options ${JSON.stringify(modelArgs)} before the gate`, async () => {
+      const result = await runMain(["--live", "--evidence-root", ROOT, ...modelArgs]);
+      assert.equal(result.code, 2);
+      assert.deepEqual(result.lines, [JSON.stringify({ success: false, code: "invalid_model" })]);
+      assert.deepEqual(result.asked, []);
+      assert.deepEqual(result.runs, []);
+    });
+  }
 
   for (const args of [[], ["--live"], ["--live", "--evidence-root"], ["--live", "--dry-run", "--evidence-root", ROOT],
     ["--live", "--evidence-root", ROOT, "--extra"], ["--live", "--evidence-root", "relative/evidence"],
@@ -224,6 +260,47 @@ describe("Kimi live check: the capped Kimi fetch", () => {
     await assert.rejects(cappedKimiFetch(ledger, transport)(KIMI_MESSAGES_URL, { method: "GET" }), { message: "unknown_destination" });
     assert.equal(calls.length, 0);
   });
+
+  it("refuses the default body when a different model is selected", async () => {
+    const ledger = new CapLedger();
+    const { calls, transport } = recorder();
+    const send = cappedKimiFetch(ledger, transport, undefined, { model: "k3.1-pro" });
+    assert.equal((await send(KIMI_MESSAGES_URL, post(body({ model: "k3.1-pro" })))).status, 200);
+    await assert.rejects(send(KIMI_MESSAGES_URL, post(body())), { message: "unexpected_model" });
+    assert.equal(calls.length, 1);
+  });
+
+  const replyBytes = 1024 * 1024;
+  for (const variant of ["exact", "over", "stall"] as const) {
+    it(`checks the Kimi reply cutoff: ${variant}`, async () => {
+      let cancelled = false;
+      const upstream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array(replyBytes));
+          if (variant === "over") controller.enqueue(new Uint8Array(1));
+          if (variant === "exact") controller.close();
+        },
+        cancel() { cancelled = true; },
+      });
+      const ledger = new CapLedger();
+      const { transport } = recorder(async () => new Response(upstream));
+      const send = cappedKimiFetch(ledger, transport, undefined, variant === "stall" ? { timeoutMs: 30 } : undefined);
+      const reply = await send(KIMI_MESSAGES_URL, post(body()));
+      if (variant === "exact") assert.equal((await reply.arrayBuffer()).byteLength, replyBytes);
+      else {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const guard = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("test_timeout")), 500); });
+        try {
+          await assert.rejects(Promise.race([reply.arrayBuffer(), guard]),
+            { message: variant === "over" ? "cost_cap" : "reply_timeout" });
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+      assert.equal(cancelled, variant !== "exact");
+      assert.deepEqual(ledger.refusals, variant === "exact" ? [] : [variant === "over" ? "cost_cap" : "reply_timeout"]);
+    });
+  }
 
   const refusedBodies: ReadonlyArray<readonly [string, string, string]> = [
     ["a body over 4 MiB", body({ padding: "x".repeat(MAX_BODY_BYTES) }), "invalid_body"],
@@ -409,7 +486,7 @@ describe("Kimi live check: the user config", () => {
 
 describe("Kimi live check: the evidence", () => {
   const sample = (): Evidence => ({
-    schemaVersion: 1, mode: "dry-run", success: true, failure: null, durationMs: 1200, cooldownMs: 75_000,
+    schemaVersion: 1, mode: "dry-run", model: "kimi-for-coding", success: true, failure: null, durationMs: 1200, cooldownMs: 75_000,
     caps: { limits: CAP_LIMITS, used: { ...emptyCounts(), kimi: 6, kimiTokens: 1536, refresh: 1, loopback: 9 } },
     refusals: [], probes: [{ name: "stream", status: "2xx", ok: true }, { name: "cancel", status: "2xx", ok: true }],
     renewal: { expected: true, tokenPosts: 1, status: "2xx", storeChanged: true },
@@ -425,6 +502,13 @@ describe("Kimi live check: the evidence", () => {
 
   it("accepts a report of counts, status classes, fixed codes and booleans", () => {
     assert.equal(checkEvidence(sample()), true);
+  });
+
+  it("requires a model from the closed list in the evidence", () => {
+    assert.equal(checkEvidence({ ...sample(), model: "k3.1-pro-highspeed" }), true);
+    assert.equal(checkEvidence({ ...sample(), model: "dry-run" }), false);
+    const { model: _model, ...withoutModel } = sample();
+    assert.equal(checkEvidence(withoutModel), false);
   });
 
   for (const leak of LEAKS) {

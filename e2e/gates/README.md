@@ -114,7 +114,15 @@ If the result is inconclusive, keep the report and stop. Do not repeat the live 
 ```sh
 npm run probe:kimi -- --dry-run --evidence-root <absolute private folder>
 npm run probe:kimi -- --live --evidence-root <absolute private folder>
+npm run probe:kimi -- --live --model k3.1-pro --evidence-root <absolute private folder>
 ```
+
+Use `--model` in either mode. The accepted IDs are `kimi-for-coding` (default), `k3.1-pro`, and `k3.1-pro-highspeed`.
+The default uses the original phrase. For either other model, replace `<model>` with its exact ID in this phrase:
+
+> start the Kimi live check on <model>: 18 Kimi attempts, 8 Claude requests, 1 refresh, 1 MiB and 180 s per reply, 15 min session
+
+The local byte and time limits apply to Kimi and Claude replies in both modes.
 
 Run the check from the repository root. It starts a capped SubSwitch proxy in the same
 process, with the Kimi opt-in block only in its own configuration. It refuses to start
@@ -133,7 +141,7 @@ sign-in variables.
    The check fails if no Claude Code request goes through the action ingress.
    On exit, the check removes the control file and the client folder.
 3. The check writes `report.json` in a new dated folder under the evidence root. The
-   report holds only counts, status classes, fixed codes and booleans.
+   report holds only the selected model ID, counts, status classes, fixed codes and booleans.
 
 `--live` refuses under CI, without a terminal on stdin and stdout, and without the typed
 phrase that names the caps. `--dry-run` skips that gate and the 75 s cooldown. It uses a

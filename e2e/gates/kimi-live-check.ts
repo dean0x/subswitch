@@ -52,9 +52,9 @@ import { buildDeps, createProxyServer, listenServer, liveKimiStoreDeps, type Ser
 import type { TogetherKeyReaderDeps } from "../../src/together-auth.js";
 import { closeWithCompletion, nativeProcess } from "./native-process.js";
 import { actionsDirectory, askLine, checkToolResults, claudeClientEnv, claudePrintArgs, confirmLive, createReadFixture, dryConfigEnv,
-  gatedMain, prepareClientFolder, privateFolder, readCapped, setDryConfigPort,
-  type GateCode, type GateIO, type LiveArguments, type MainIO, type Mode } from "./live-check-shared.js";
-export { parseArguments, type GateCode, type GateIO, type LiveArguments, type MainIO, type Mode } from "./live-check-shared.js";
+  parseArguments, prepareClientFolder, privateFolder, readCapped, setDryConfigPort,
+  type GateCode, type GateIO, type LiveArguments, type Mode } from "./live-check-shared.js";
+export { parseArguments, type GateCode, type GateIO, type LiveArguments, type Mode } from "./live-check-shared.js";
 
 // The owner-approved caps of one run.
 export const MAX_KIMI_ATTEMPTS = 18;
@@ -72,12 +72,15 @@ export const LIVE_PHRASE = `start the Kimi live check: ${MAX_KIMI_ATTEMPTS} Kimi
 const KIMI_API = "https://api.kimi.ai/coding/v1";
 export const KIMI_MESSAGES_URL = `${KIMI_API}/messages?beta=true`;
 export const KIMI_TOKEN_URL = "https://auth.kimi.ai/api/oauth/token";
-export const PROBE_MODEL = "kimi-for-coding";
+export const KIMI_PROBE_MODELS = ["kimi-for-coding", "k3.1-pro", "k3.1-pro-highspeed"] as const;
+export const PROBE_MODEL = KIMI_PROBE_MODELS[0];
+type ProbeModel = (typeof KIMI_PROBE_MODELS)[number];
+const isProbeModel = (value: unknown): value is ProbeModel => KIMI_PROBE_MODELS.some((model) => model === value);
 const KIMI_SLOT = KIMI_REGION_TABLE.global.credentialFile;
 
 const SEND_TIMEOUT_MS = 180_000;
 const PROBE_TIMEOUT_MS = 240_000;
-const PROBE_REPLY_BYTES = 1024 * 1024;
+export const MAX_REPLY_BYTES = 1024 * 1024;
 const CANCEL_WAIT_MS = 5_000;
 const HELD_STREAM_MS = 10_000;
 const ATTACH_TIMEOUT_MS = 90_000;
@@ -89,7 +92,7 @@ const cooldownFor = (mode: Mode): number => mode === "live" ? COOLDOWN_MS : 0;
 const MODES = ["dry-run", "live"] as const;
 const CAP_CODES = ["broken_cap", "cost_cap", "request_cap"] as const;
 const REFUSAL_CODES = [...CAP_CODES, "unknown_destination", "invalid_body", "unexpected_model", "unexpected_request",
-  "refused_route"] as const;
+  "refused_route", "reply_timeout"] as const;
 const FAILURE_CODES = ["repo_root_required", "evidence_root_invalid", "host_mismatch", "user_config_invalid",
   "user_config_has_kimi_block", "dry_run_port_refused", "kimi_sign_in_missing", "evidence_dir_exists", "config_failed",
   "server_failed", "listen_failed", "probe_failed", "renewal_missing", "renewal_failed", "control_failed", "client_folder_failed", "attach_failed",
@@ -112,12 +115,37 @@ type Phase = "probe" | "session";
 // Arguments and the live gate
 // ---------------------------------------------------------------------------
 
-export function liveGate(io: GateIO): Promise<Result<void, GateCode>> {
-  return confirmLive(io, LIVE_PHRASE);
+interface KimiArguments extends LiveArguments { readonly model: ProbeModel }
+export interface MainIO extends GateIO {
+  out(line: string): void;
+  run(args: KimiArguments): Promise<boolean>;
 }
 
-export function main(args: readonly string[], io: MainIO): Promise<number> {
-  return gatedMain(args, io, LIVE_PHRASE);
+function parseKimiArguments(args: readonly string[]): Result<KimiArguments, "invalid_input" | "invalid_model"> {
+  const index = args.indexOf("--model");
+  const model = index === -1 ? PROBE_MODEL : args[index + 1];
+  if (!isProbeModel(model) || index !== args.lastIndexOf("--model")) return err("invalid_model");
+  const common = parseArguments(index === -1 ? args : args.filter((_, at) => at !== index && at !== index + 1));
+  return common === undefined || args[index - 1] === "--evidence-root" ? err("invalid_input") : ok({ ...common, model });
+}
+
+const modelPhrase = (model: ProbeModel): string => model === PROBE_MODEL ? LIVE_PHRASE :
+  `start the Kimi live check on ${model}: ${MAX_KIMI_ATTEMPTS} Kimi attempts, ${MAX_CLAUDE_REQUESTS} Claude requests, ` +
+  `${MAX_OAUTH_REFRESHES} refresh, ${MAX_REPLY_BYTES / 1024 ** 2} MiB and ${SEND_TIMEOUT_MS / 1000} s per reply, ${LIVE_SESSION_MS / 60_000} min session`;
+
+export function liveGate(io: GateIO, phrase = LIVE_PHRASE): Promise<Result<void, GateCode>> {
+  return confirmLive(io, phrase);
+}
+
+export async function main(args: readonly string[], io: MainIO): Promise<number> {
+  const parsed = parseKimiArguments(args);
+  const refuse = (code: string): number => { io.out(JSON.stringify({ success: false, code })); return 2; };
+  if (!parsed.ok) return refuse(parsed.error);
+  if (parsed.value.mode === "live") {
+    const gate = await liveGate(io, modelPhrase(parsed.value.model));
+    if (!gate.ok) return refuse(gate.error);
+  }
+  return await io.run(parsed.value) ? 0 : 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -231,11 +259,65 @@ const notSent = (code: string): TypeError => new TypeError(code, { cause: Object
 
 const KIMI_KINDS: ReadonlyMap<string, DispatchKind> = new Map([[`POST ${KIMI_MESSAGES_URL}`, "kimi"], [`POST ${KIMI_TOKEN_URL}`, "refresh"]]);
 
+/** Cancel the source even if the consumer has no read pending. */
+function boundKimiReply(body: ReadableStream<Uint8Array>, signal: AbortSignal, timedOut: () => boolean, ledger: CapLedger) {
+  const reader = body.getReader();
+  let bytes = 0;
+  let settled = false;
+  let detach = (): void => undefined;
+  const settle = (): void => { settled = true; detach(); };
+  const stop = (): Promise<void> => {
+    settle();
+    return reader.cancel().catch(() => undefined).finally(() => reader.releaseLock());
+  };
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      const abort = (): void => {
+        const timeout = timedOut();
+        void stop();
+        controller.error(new Error(timeout ? "reply_timeout" : "reply_cancelled"));
+        if (timeout) ledger.refuse("reply_timeout");
+      };
+      if (signal.aborted) abort();
+      else {
+        signal.addEventListener("abort", abort, { once: true });
+        detach = () => signal.removeEventListener("abort", abort);
+      }
+    },
+    async pull(controller) {
+      try {
+        const chunk = await reader.read();
+        if (settled) return;
+        if (chunk.done) {
+          settle();
+          reader.releaseLock();
+          controller.close();
+          return;
+        }
+        bytes += chunk.value.byteLength;
+        if (bytes > MAX_REPLY_BYTES) {
+          void stop();
+          controller.error(new Error("cost_cap"));
+          ledger.refuse("cost_cap");
+        } else controller.enqueue(chunk.value);
+      } catch (error) {
+        if (settled) return;
+        settle();
+        reader.releaseLock();
+        controller.error(error);
+      }
+    },
+    cancel() { return stop(); },
+  });
+}
+
 /**
  * providerDeps.kimi.fetch of the check: only the two hard-coded Kimi URLs, a body of at most
  * 4 MiB, the probe model and an output cap of at most 256 tokens. It reserves before it sends.
  */
-export const cappedKimiFetch = (ledger: CapLedger, transport: typeof fetch, readOutput?: string): typeof fetch => async (input, init) => {
+export const cappedKimiFetch = (ledger: CapLedger, transport: typeof fetch, readOutput?: string,
+  { model = PROBE_MODEL, timeoutMs = SEND_TIMEOUT_MS }: { readonly model?: ProbeModel; readonly timeoutMs?: number } = {},
+): typeof fetch => async (input, init) => {
   const refused = (code: RefusalCode): never => {
     ledger.refuse(code);
     throw notSent(code);
@@ -248,20 +330,29 @@ export const cappedKimiFetch = (ledger: CapLedger, transport: typeof fetch, read
   if (text === undefined || Buffer.byteLength(text) > MAX_BODY_BYTES) return refused("invalid_body");
   const body = kind === "kimi" ? parseObject(text) : undefined;
   if (kind === "kimi" && body === undefined) return refused("invalid_body");
-  if (body !== undefined && body["model"] !== PROBE_MODEL) return refused("unexpected_model");
+  if (body !== undefined && body["model"] !== model) return refused("unexpected_model");
   const results = body === undefined ? ok(false) : checkToolResults(body, ledger.phase === "probe" ? PROBE_RESULT : readOutput);
   if (!results.ok) return refused(results.error);
+  const caller = init?.signal ?? undefined;
+  if (ledger.stop.signal.aborted || caller?.aborted) throw notSent("reply_cancelled");
   const reserved = ledger.reserve(kind, body?.["max_tokens"]);
   if (!reserved.ok) throw notSent(reserved.error);
   const dispatch = ledger.record(kind, results.value);
-  const signal = init?.signal ?? undefined;
-  signal?.addEventListener("abort", () => { dispatch.aborted = true; }, { once: true });
-  const response = await transport(url, {
-    ...init, redirect: "error",
-    signal: AbortSignal.any([ledger.stop.signal, AbortSignal.timeout(SEND_TIMEOUT_MS), ...(signal === undefined ? [] : [signal])]),
-  });
+  caller?.addEventListener("abort", () => { dispatch.aborted = true; }, { once: true });
+  const deadline = AbortSignal.timeout(timeoutMs);
+  const signal = AbortSignal.any([ledger.stop.signal, deadline, ...(caller === undefined ? [] : [caller])]);
+  const timedOut = () => deadline.aborted && signal.reason === deadline.reason;
+  let response: Response;
+  try {
+    response = await transport(url, { ...init, redirect: "error", signal });
+  } catch (error) {
+    if (!timedOut()) throw error;
+    ledger.refuse("reply_timeout");
+    throw new Error("reply_timeout");
+  }
   dispatch.status = statusClass(response.status);
-  return response;
+  if (response.body === null) return response;
+  return new Response(boundKimiReply(response.body, signal, timedOut, ledger), response);
 };
 
 const refusalReply = (req: IncomingMessage, res: ServerResponse, status: 400 | 429, message: string): void => {
@@ -271,8 +362,40 @@ const refusalReply = (req: IncomingMessage, res: ServerResponse, status: 400 | 4
 
 const CLAUDE_KINDS: ReadonlyMap<string, DispatchKind> = new Map([["POST /v1/messages", "claude"], ["POST /v1/messages/count_tokens", "claude_count"]]);
 
+/** Meter the raw forwarder's pipe and direct end(body) writes. Closing res cancels its upstream request. */
+function boundClaudeReply(res: ServerResponse, ledger: CapLedger, timeoutMs: number): void {
+  const write = res.write.bind(res);
+  const end = res.end.bind(res);
+  const signal = ledger.stop.signal;
+  const abort = () => res.destroy();
+  const timer = setTimeout(() => ledger.refuse("reply_timeout"), timeoutMs);
+  timer.unref();
+  signal.addEventListener("abort", abort, { once: true });
+  const cleanup = () => { clearTimeout(timer); signal.removeEventListener("abort", abort); };
+  res.once("finish", cleanup);
+  res.once("close", cleanup);
+  let bytes = 0;
+  const admit = (chunk: string | Uint8Array, encoding?: BufferEncoding): boolean => {
+    if (res.destroyed) return false;
+    bytes += typeof chunk === "string" ? Buffer.byteLength(chunk, encoding) : chunk.byteLength;
+    if (bytes <= MAX_REPLY_BYTES) return true;
+    ledger.refuse("cost_cap");
+    return false;
+  };
+  type WriteCallback = (error?: Error | null) => void;
+  res.write = (chunk: string | Uint8Array, arg?: BufferEncoding | WriteCallback, callback?: WriteCallback) => {
+    if (!admit(chunk, typeof arg === "string" ? arg : undefined)) return false;
+    return typeof arg === "string" ? write(chunk, arg, callback) : write(chunk, arg);
+  };
+  res.end = (chunk?: string | Uint8Array | (() => void), arg?: BufferEncoding | (() => void), callback?: () => void) => {
+    if (chunk === undefined || typeof chunk === "function") return end(chunk);
+    if (!admit(chunk, typeof arg === "string" ? arg : undefined)) return res;
+    return typeof arg === "string" ? end(chunk, arg, callback) : end(chunk, arg);
+  };
+}
+
 /** The Anthropic forwarder of the check: only complete Messages and count_tokens bodies, reserved before they are sent. */
-export const cappedClaudeForwarder = (ledger: CapLedger, inner: AnthropicForwarder): AnthropicForwarder => {
+export const cappedClaudeForwarder = (ledger: CapLedger, inner: AnthropicForwarder, timeoutMs = SEND_TIMEOUT_MS): AnthropicForwarder => {
   const forward = (req: IncomingMessage, res: ServerResponse, body?: ForwardedBody): void => {
     const kind = CLAUDE_KINDS.get(`${req.method ?? ""} ${(req.url ?? "").split("?")[0] ?? ""}`);
     const parsed = kind !== undefined && body?.kind === "complete" && body.bytes.length <= MAX_BODY_BYTES
@@ -282,12 +405,13 @@ export const cappedClaudeForwarder = (ledger: CapLedger, inner: AnthropicForward
       refusalReply(req, res, 400, "The live check refused this request.");
       return;
     }
-    if (!ledger.reserve(kind, parsed["max_tokens"]).ok) {
+    if (ledger.stop.signal.aborted || !ledger.reserve(kind, parsed["max_tokens"]).ok) {
       refusalReply(req, res, 400, "The live check refused this request.");
       return;
     }
     const dispatch = ledger.record(kind, false);
     res.once("close", () => { dispatch.status = res.headersSent ? statusClass(res.statusCode) : "none"; });
+    boundClaudeReply(res, ledger, timeoutMs);
     inner(req, res, body);
   };
   return Object.assign(forward, { close: () => inner.close?.() });
@@ -377,14 +501,15 @@ const RUN_ACTION = [process.execPath, "--import", import.meta.resolve("tsx"), jo
   "run-action", "--client", "claude-code", "--"] as const;
 /** Claude Code reads these: a 256-token output cap and no extra traffic. */
 const CLIENT_ENV = claudeClientEnv(MAX_OUTPUT_TOKENS);
-const KIMI_AGENT = JSON.stringify({ kimi_probe: {
-  description: "Read one file and report one value.", model: PROBE_MODEL, tools: ["Read"],
+const kimiAgent = (model: ProbeModel): string => JSON.stringify({ kimi_probe: {
+  description: "Read one file and report one value.", model, tools: ["Read"],
   prompt: "Use Read once on package.json. Reply with the value of its name field only. Use no other tool.",
 } });
-const DRY_RUN_COMMAND: readonly string[] = [...RUN_ACTION, process.execPath, join(REPO_ROOT, "e2e/gates/kimi-live-fake-client.mjs")];
+const dryRunCommand = (model: ProbeModel): readonly string[] =>
+  [...RUN_ACTION, process.execPath, join(REPO_ROOT, "e2e/gates/kimi-live-fake-client.mjs"), model];
 /** Claude, then a Kimi sub-agent with one Read call and its result, then Claude again. */
-const LIVE_COMMAND: readonly string[] = [...RUN_ACTION, "claude",
-  ...claudePrintArgs({ tools: "Agent,Read", allowedTools: "Agent,Read(./package.json)", model: "sonnet" }), "--agents", KIMI_AGENT,
+const liveCommand = (model: ProbeModel): readonly string[] => [...RUN_ACTION, "claude",
+  ...claudePrintArgs({ tools: "Agent,Read", allowedTools: "Agent,Read(./package.json)", model: "sonnet" }), "--agents", kimiAgent(model),
   "Delegate once to kimi_probe. Return its exact answer. Do not read the file yourself."];
 
 const shellWord = (word: string): string => /^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`;
@@ -397,6 +522,7 @@ const renderCommand = (folder: string, argv: readonly string[]): string =>
 
 interface Site {
   readonly mode: Mode;
+  readonly model: ProbeModel;
   /** The home of the control file and of the user configuration that `run-action` loads. */
   readonly home: string;
   readonly env: Readonly<Record<string, string | undefined>>;
@@ -478,15 +604,16 @@ const fakeClaudeForwarder: AnthropicForwarder = (_req, res) => respondJson(res, 
 }));
 
 /** Run the dry-run command: `run-action` attaches to the check proxy and starts the fake client. */
-const runAttach = async (folder: string, env: Readonly<Record<string, string>>, signal: AbortSignal, out: (line: string) => void): Promise<boolean> => {
-  const result = await nativeProcess(process.execPath, DRY_RUN_COMMAND.slice(1),
+const runAttach = async (model: ProbeModel, folder: string, env: Readonly<Record<string, string>>, signal: AbortSignal,
+  out: (line: string) => void): Promise<boolean> => {
+  const result = await nativeProcess(process.execPath, dryRunCommand(model).slice(1),
     { cwd: folder, env: { ...env, ...CLIENT_ENV }, timeoutMs: ATTACH_TIMEOUT_MS, signal });
   const passed = result.failure === undefined && result.code === 0;
   if (!passed) out(`The dry-run command failed (${result.failure ?? `exit ${String(result.code)}`}): ${result.stderr.slice(-2000)}`);
   return passed;
 };
 
-async function openDrySite(scratch: string): Promise<Site> {
+async function openDrySite(scratch: string, model: ProbeModel): Promise<Site> {
   const home = join(scratch, "home"), temp = join(scratch, "tmp"), credentials = join(home, ".kimi-code", "credentials");
   await mkdir(credentials, { recursive: true, mode: 0o700 });
   await mkdir(temp, { mode: 0o700 });
@@ -496,14 +623,14 @@ async function openDrySite(scratch: string): Promise<Site> {
     expires_at: Math.floor(Date.now() / 1000) + 240, scope: "kimi-code", token_type: "Bearer", expires_in: 3600 }),
   { mode: 0o600, flag: "wx" });
   const env = await dryConfigEnv(scratch, home, temp);
-  return { mode: "dry-run", home, env, kimiAuthFile, scratch, renewalExpected: true, kimiTransport: fakeKimiTransport,
+  return { mode: "dry-run", model, home, env, kimiAuthFile, scratch, renewalExpected: true, kimiTransport: fakeKimiTransport,
     claudeForwarder: fakeClaudeForwarder, sessionTimeoutMs: ATTACH_TIMEOUT_MS + 10_000,
-    attach: (folder, signal, out) => runAttach(folder, env, signal, out), publishPort: (port) => setDryConfigPort(scratch, port) };
+    attach: (folder, signal, out) => runAttach(model, folder, env, signal, out), publishPort: (port) => setDryConfigPort(scratch, port) };
 }
 
-function openLiveSite(scratch: string): Site {
+function openLiveSite(scratch: string, model: ProbeModel): Site {
   const home = homedir();
-  return { mode: "live", home, env: process.env, kimiAuthFile: join(home, ".kimi-code", "credentials", KIMI_SLOT), scratch,
+  return { mode: "live", model, home, env: process.env, kimiAuthFile: join(home, ".kimi-code", "credentials", KIMI_SLOT), scratch,
     renewalExpected: false, kimiTransport: liveKimiStoreDeps().fetch, claudeForwarder: undefined, sessionTimeoutMs: LIVE_SESSION_MS,
     attach: async () => true, publishPort: async () => true };
 }
@@ -557,15 +684,15 @@ const sseEvents = (text: string): Record<string, unknown>[] => text.split("\n")
     return event === undefined ? [] : [event];
   });
 
-const streamPassed = (text: string): boolean => {
+const streamPassed = (text: string, model: ProbeModel): boolean => {
   const events = sseEvents(text);
   const start = events.find((event) => event["type"] === "message_start")?.["message"];
-  return events.some((event) => event["type"] === "message_stop") && isPlainObject(start) && start["model"] === PROBE_MODEL;
+  return events.some((event) => event["type"] === "message_stop") && isPlainObject(start) && start["model"] === model;
 };
 
-const jsonMessage = (text: string): Record<string, unknown> | undefined => {
+const jsonMessage = (text: string, model: ProbeModel): Record<string, unknown> | undefined => {
   const message = parseObject(text);
-  return message?.["type"] === "message" && message["model"] === PROBE_MODEL && Array.isArray(message["content"]) ? message : undefined;
+  return message?.["type"] === "message" && message["model"] === model && Array.isArray(message["content"]) ? message : undefined;
 };
 
 const toolUse = (message: Record<string, unknown> | undefined): Record<string, unknown> | undefined => {
@@ -582,7 +709,7 @@ const until = async (predicate: () => boolean, ms: number, signal: AbortSignal):
   return predicate();
 };
 
-async function runProbes(origin: string, ledger: CapLedger): Promise<ProbeResult[]> {
+async function runProbes(origin: string, ledger: CapLedger, model: ProbeModel): Promise<ProbeResult[]> {
   const results: ProbeResult[] = [];
   const send = (path: string, body: unknown, signal: AbortSignal): Promise<Response> => fetch(`${origin}${path}`, {
     method: "POST", redirect: "error", signal: AbortSignal.any([signal, ledger.stop.signal, AbortSignal.timeout(PROBE_TIMEOUT_MS)]),
@@ -596,7 +723,7 @@ async function runProbes(origin: string, ledger: CapLedger): Promise<ProbeResult
     }
     try {
       const response = await send(path, body, new AbortController().signal);
-      const text = await readCapped(response, PROBE_REPLY_BYTES);
+      const text = await readCapped(response, MAX_REPLY_BYTES);
       const passed = response.status === 200 && check(text);
       results.push({ name, status: statusClass(response.status), ok: passed });
       return passed ? text : undefined;
@@ -605,22 +732,22 @@ async function runProbes(origin: string, ledger: CapLedger): Promise<ProbeResult
       return undefined;
     }
   };
-  const base = { model: PROBE_MODEL, max_tokens: MAX_OUTPUT_TOKENS };
-  await probe("stream", "/v1/messages", { ...base, stream: true, messages: [ASK] }, streamPassed);
-  await probe("json", "/v1/messages", { ...base, stream: false, messages: [ASK] }, (text) => jsonMessage(text) !== undefined);
+  const base = { model, max_tokens: MAX_OUTPUT_TOKENS };
+  await probe("stream", "/v1/messages", { ...base, stream: true, messages: [ASK] }, (text) => streamPassed(text, model));
+  await probe("json", "/v1/messages", { ...base, stream: false, messages: [ASK] }, (text) => jsonMessage(text, model) !== undefined);
   const callText = await probe("tool_call", "/v1/messages", { ...base, stream: false, tools: [PROBE_TOOL],
-    tool_choice: { type: "auto" }, messages: [TOOL_ASK] }, (text) => toolUse(jsonMessage(text)) !== undefined);
-  const call = callText === undefined ? undefined : jsonMessage(callText);
+    tool_choice: { type: "auto" }, messages: [TOOL_ASK] }, (text) => toolUse(jsonMessage(text, model)) !== undefined);
+  const call = callText === undefined ? undefined : jsonMessage(callText, model);
   const use = toolUse(call);
   if (call !== undefined && use !== undefined) {
     await probe("tool_result", "/v1/messages", { ...base, stream: false, tools: [PROBE_TOOL], messages: [TOOL_ASK,
       { role: "assistant", content: call["content"] }, { role: "user", content: [{ type: "tool_result", tool_use_id: use["id"], content: PROBE_RESULT }] }] },
-    (text) => jsonMessage(text) !== undefined);
+    (text) => jsonMessage(text, model) !== undefined);
   } else {
     results.push({ name: "tool_result", status: "none", ok: false });
   }
   const kimiBefore = ledger.counts.kimi;
-  await probe("count_tokens", "/v1/messages/count_tokens", { model: PROBE_MODEL, messages: [ASK] },
+  await probe("count_tokens", "/v1/messages/count_tokens", { model, messages: [ASK] },
     (text) => typeof parseObject(text)?.["input_tokens"] === "number" && ledger.counts.kimi === kimiBefore);
   results.push(await cancelProbe(send, ledger, base));
   return results;
@@ -734,7 +861,7 @@ async function exercise(site: Site, start: Start, ledger: CapLedger, out: (line:
     } else {
       const deps = buildDeps(config.value.config, checkLogger(ledger), { fetchImpl: async () => { ledger.refuse("unknown_destination"); throw notSent("unknown_destination"); },
         providerDeps: { kimi: { openStore: liveKimiStoreDeps().openStore,
-          fetch: cappedKimiFetch(ledger, site.kimiTransport, fixture.readOutput), now: Date.now },
+          fetch: cappedKimiFetch(ledger, site.kimiTransport, fixture.readOutput, { model: site.model }), now: Date.now },
           together: REFUSING_TOGETHER } });
       const routing = deps.ok ? deps.value.sharedRouting : undefined;
       if (!deps.ok || routing === undefined) {
@@ -750,7 +877,7 @@ async function exercise(site: Site, start: Start, ledger: CapLedger, out: (line:
           port = bound.value;
           const origin = `http://127.0.0.1:${port}`;
           out(`The capped proxy listens on ${origin}. Probe layer: ${PROBE_NAMES.length} probes.`);
-          probes = await runProbes(origin, ledger);
+          probes = await runProbes(origin, ledger, site.model);
           if (probes.some((probe) => !probe.ok)) ledger.fail("probe_failed");
           if (ledger.failure === undefined) {
             const cooldownMs = cooldownFor(site.mode);
@@ -764,8 +891,8 @@ async function exercise(site: Site, start: Start, ledger: CapLedger, out: (line:
           }
           if (ledger.failure === undefined) {
             out(`Client folder: ${folder.value}`);
-            out(`  dry run: ${renderCommand(folder.value, DRY_RUN_COMMAND)}`);
-            out(`  live:    ${renderCommand(folder.value, LIVE_COMMAND)}`);
+            out(`  dry run: ${renderCommand(folder.value, dryRunCommand(site.model))}`);
+            out(`  live:    ${renderCommand(folder.value, liveCommand(site.model))}`);
             out(site.mode === "live" ? `Run the live command in a second Terminal now. The check waits up to ${LIVE_SESSION_MS / 60_000} min.`
               : "The dry run now runs the dry-run command itself.");
             const ended = waitForEnd(session, site.sessionTimeoutMs, ledger.stop.signal);
@@ -816,6 +943,7 @@ export const verdict = (run: Exercise, ledger: CapLedger): FailureCode | undefin
 export interface Evidence {
   readonly schemaVersion: 1;
   readonly mode: Mode;
+  readonly model: ProbeModel;
   readonly success: boolean;
   readonly failure: FailureCode | null;
   readonly durationMs: number;
@@ -841,11 +969,11 @@ export interface Evidence {
   readonly cleanupOk: boolean;
 }
 
-const EVIDENCE_KEYS: ReadonlySet<string> = new Set(["schemaVersion", "mode", "success", "failure", "durationMs", "cooldownMs",
+const EVIDENCE_KEYS: ReadonlySet<string> = new Set(["schemaVersion", "mode", "model", "success", "failure", "durationMs", "cooldownMs",
   "caps", "limits", "used", ...COUNT_KEYS, "refusals", "probes", "name", "status", "ok", "renewal", "expected", "tokenPosts",
   "storeChanged", "session", "actionStarted", "outcome", "requests", "errorReplies", "kimiDispatches", "claudeDispatches",
   "switchObserved", "toolRoundTrip", "kimiCodes", "control", "published", "removed", "cleanupOk"]);
-const EVIDENCE_STRINGS: ReadonlySet<string> = new Set([...MODES, ...FAILURE_CODES, ...REFUSAL_CODES, ...PROBE_NAMES,
+const EVIDENCE_STRINGS: ReadonlySet<string> = new Set([...MODES, ...KIMI_PROBE_MODELS, ...FAILURE_CODES, ...REFUSAL_CODES, ...PROBE_NAMES,
   ...STATUS_CLASSES, ...OUTCOMES, ...Object.keys(KIMI_ERRORS)]);
 
 /**
@@ -853,6 +981,7 @@ const EVIDENCE_STRINGS: ReadonlySet<string> = new Set([...MODES, ...FAILURE_CODE
  * Any other string fails, so a path, an e-mail address or a token can not reach the file.
  */
 export function checkEvidence(value: unknown): boolean {
+  if (!isPlainObject(value) || !isProbeModel(value["model"])) return false;
   let nodes = 0;
   const walk = (item: unknown, depth: number): boolean => {
     nodes += 1;
@@ -866,13 +995,13 @@ export function checkEvidence(value: unknown): boolean {
   return walk(value, 0);
 }
 
-const buildEvidence = (mode: Mode, startedMs: number, run: Exercise, ledger: CapLedger): Evidence => {
+const buildEvidence = ({ mode, model }: KimiArguments, startedMs: number, run: Exercise, ledger: CapLedger): Evidence => {
   const failure = verdict(run, ledger);
   const session = ledger.dispatches.filter((item) => item.phase === "session" && item.kind !== "refresh" && item.kind !== "loopback");
   const order = session.map((item) => (item.kind === "kimi" ? "kimi" : "claude"));
   const firstKimi = order.indexOf("kimi");
   return {
-    schemaVersion: 1, mode, success: failure === undefined, failure: failure ?? null, durationMs: Date.now() - startedMs,
+    schemaVersion: 1, mode, model, success: failure === undefined, failure: failure ?? null, durationMs: Date.now() - startedMs,
     cooldownMs: cooldownFor(mode), caps: { limits: CAP_LIMITS, used: ledger.counts }, refusals: [...ledger.refusals], probes: run.probes,
     renewal: run.renewal,
     session: {
@@ -889,7 +1018,7 @@ const buildEvidence = (mode: Mode, startedMs: number, run: Exercise, ledger: Cap
 /** Write report.json, or a fixed refusal when the report fails the evidence check. */
 const writeEvidence = async (folder: string, evidence: Evidence): Promise<boolean> => {
   const accepted = checkEvidence(evidence);
-  const report = accepted ? evidence : { schemaVersion: 1, mode: evidence.mode, success: false, failure: "evidence_rejected" };
+  const report = accepted ? evidence : { schemaVersion: 1, mode: evidence.mode, model: evidence.model, success: false, failure: "evidence_rejected" };
   try {
     await writeFile(join(folder, "report.json"), `${JSON.stringify(report, null, 2)}\n`, { mode: 0o600, flag: "wx" });
     return accepted;
@@ -901,7 +1030,7 @@ const writeEvidence = async (folder: string, evidence: Evidence): Promise<boolea
 const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 
 /** One run of the check in the given mode. True only when every rule held and the evidence was written. */
-export async function runCheck(args: LiveArguments, out: (line: string) => void): Promise<boolean> {
+export async function runCheck(args: KimiArguments, out: (line: string) => void): Promise<boolean> {
   const startedMs = Date.now();
   const ledger = new CapLedger();
   const interrupt = (): void => ledger.fail("interrupted");
@@ -911,7 +1040,7 @@ export async function runCheck(args: LiveArguments, out: (line: string) => void)
   let start: Start, run: Exercise;
   try {
     scratch = await mkdtemp(join(await realpath(tmpdir()), `subswitch-kimi-${args.mode}-`));
-    const site = args.mode === "dry-run" ? await openDrySite(scratch) : openLiveSite(scratch);
+    const site = args.mode === "dry-run" ? await openDrySite(scratch, args.model) : openLiveSite(scratch, args.model);
     const prepared = await preflight(args, site, new Date(startedMs).toISOString());
     if (!prepared.ok) {
       out(JSON.stringify({ success: false, code: prepared.error }));
@@ -923,7 +1052,7 @@ export async function runCheck(args: LiveArguments, out: (line: string) => void)
     if (scratch !== undefined) scratchRemoved = await rm(scratch, { recursive: true, force: true }).then(() => true, () => false);
     for (const name of SIGNALS) process.off(name, interrupt);
   }
-  const evidence = buildEvidence(args.mode, startedMs, { ...run, cleanupOk: run.cleanupOk && scratchRemoved }, ledger);
+  const evidence = buildEvidence(args, startedMs, { ...run, cleanupOk: run.cleanupOk && scratchRemoved }, ledger);
   const written = await writeEvidence(start.evidenceDir, evidence);
   out(JSON.stringify({ success: evidence.success && written, failure: evidence.failure, evidence: start.evidenceDir }));
   return evidence.success && written;

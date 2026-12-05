@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `probe:kimi` accepts `--model` with `kimi-for-coding`, `k3.1-pro`, or `k3.1-pro-highspeed`. Each non-default model has its own approval phrase. The check stops Kimi and Claude replies at the local byte or time limit.
 - The docs state the result of the capped fallback live check (2026-12-02). The `limit`, `named` and `triggers` cases passed.
   In that check, Anthropic accepted a tool result for a Codex `tool_use` after an `overload` hop.
   The 429, 529 and 500 replies were synthetic. The real Anthropic limit signature still has no live confirmation.
