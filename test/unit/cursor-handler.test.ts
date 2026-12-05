@@ -36,14 +36,14 @@ const OVER_CAP = "The request exceeds a Cursor input size limit.";
 const OVER_BUDGET = "The Cursor session exceeds providers.cursor.maxConversationTokens. Start a new session, or use /compact.";
 
 describe("Cursor request rules", () => {
-  it("refuses paid and near-match IDs by default (TP-14)", () => {
+  it("refuses paid and near-match IDs when paid models are off (TP-14, TP-92)", () => {
     for (const id of ["auto", "composer-2.5-fast", "cursor-grok-4.5-low", "cursor-grok-4.6-thinking", "cursor-grok-4.7-high", "another-model"]) {
       refused(prepare({ model: `cursor:${id}` }, id),
-        "This model is not in the Cursor base pool. Set providers.cursor.allowPaidModels to true to use paid models.");
+        "This model is not in the Cursor base pool, and this config turns paid models off (providers.cursor.allowPaidModels is false).");
     }
   });
 
-  it("accepts each exact base pool ID without paid opt-in", () => {
+  it("accepts each exact base pool ID when paid models are off", () => {
     for (const id of ["composer-2.5", "cursor-grok-4.5-high", "cursor-grok-4.6-high"]) {
       assert.equal(accepted(prepare({ model: `cursor:${id}` }, id)).model, id);
     }

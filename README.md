@@ -867,7 +867,7 @@ for the scope of the check.
 3. Add this block to your user config or the file that `SUBSWITCH_CONFIG` names.
 
    ```json
-   { "providers": { "cursor": { "allowPaidModels": false } } }
+   { "providers": { "cursor": {} } }
    ```
 
 4. Restart the relay. Run `subswitch doctor` to check the binary, version, sign-in,
@@ -881,13 +881,12 @@ for the scope of the check.
   SubSwitch has no Cursor model registry or Cursor aliases. The CLI decides if a model is available.
 - The base pool contains exactly `composer-2.5`, `cursor-grok-4.5-high`, and
   `cursor-grok-4.6-high`. The list is built in and can become out of date.
-- All other IDs need `providers.cursor.allowPaidModels: true` and can incur charges on your
+- All other IDs are paid models. They are allowed by default and can incur charges on your
   Cursor account. This includes `auto`, all Grok 4.7 IDs, `-fast` variants, and other effort IDs.
   Grok 4.7 has no base pool ID. Use an explicit model variant to select effort.
-- `subswitch models` shows a `cursor:<model-id>` line with the current policy and eligible
-  IDs from the CLI when available. The relay does not request the catalog for each turn.
-- Check agent pins in projects before you use them. If paid models are on, `subswitch doctor`
-  warns about Cursor pins outside the base pool.
+- `subswitch models` shows the base pool IDs and the paid IDs in separate groups.
+  The relay does not request the catalog for each turn.
+- When paid models are allowed, `subswitch doctor` shows an info row for each Cursor pin outside the base pool.
 
 ### Cursor requests and recovery
 
@@ -896,7 +895,7 @@ for the scope of the check.
 | New chat | One inference run and one `mcp enable`, plus at most one `mcp list` |
 | Resume, including a tool result | One inference run, plus at most one `mcp list` |
 | `count_tokens` | None. SubSwitch returns a local estimate. |
-| Paid model refusal on `messages` | None. SubSwitch returns a local 400. |
+| Paid model refusal on `messages` (only with `allowPaidModels: false`) | None. SubSwitch returns a local 400. |
 
 A successful `mcp list` check is shared and stays valid for 30 s. For a tool round trip,
 SubSwitch stops the first run after the tool call window. Claude Code executes the tools.
@@ -956,7 +955,7 @@ cannot put the record in the queue before the shutdown deadline.
 The CLI sends your prompt, system text, tool definitions, and tool results to Cursor.
 Tool results can contain file contents. Cursor's terms and data policies apply.
 Any local process that can reach the relay can submit a Cursor request when the route is on.
-Such requests can use your base pool or incur charges if paid models are on.
+Such requests can use your base pool or incur charges on your Cursor account.
 
 `<stateDir>` is `~/.cache/subswitch` by default, or `subswitch` under an absolute
 `XDG_CACHE_HOME`. SubSwitch uses the private `<stateDir>/cursor-cwd` folder for CLI
@@ -1340,7 +1339,7 @@ All keys and their defaults:
 | `providers.kimi.maxAggregateBytes` | `67108864` (64 MiB) | Maximum total accumulated frame bytes for non-streaming response aggregation; exceeding this returns 502 |
 | `providers.cursor` | not set | **Opt-in block.** User config or `SUBSWITCH_CONFIG` only. Without the block, valid `cursor:` names get a local 400. |
 | `providers.cursor.binaryPath` | not set | Absolute path to the Cursor CLI. If unset, look for `agent`, then `cursor-agent`, on `PATH`. |
-| `providers.cursor.allowPaidModels` | `false` | Permit models outside the Cursor base pool. |
+| `providers.cursor.allowPaidModels` | `true` | Permit models outside the Cursor base pool. `false` refuses them with a local 400. |
 | `providers.cursor.requestTimeoutMs` | `600000` (10 min) | Wall-clock limit per Cursor Messages request. |
 | `providers.cursor.streamIdleTimeoutMs` | `300000` (5 min) | Idle limit for a Cursor run. |
 | `providers.cursor.maxRunOutputTokens` | `32000` | Maximum estimated output tokens per run. This is not a hard CLI cap. |
@@ -1502,7 +1501,7 @@ subswitch models --json | jq .models[].id
   "cursor": {
     "qualifier": "cursor:",
     "active": false,
-    "allowPaidModels": false,
+    "allowPaidModels": true,
     "basePool": ["composer-2.5", "cursor-grok-4.5-high", "cursor-grok-4.6-high"]
   }
 }
@@ -1572,7 +1571,7 @@ Omit `triggers` to keep the default and support those releases.
 | --- | --- |
 | `qualifier` | `"cursor:"`. |
 | `active` | `true` when the config has a `providers.cursor` block. It does not report sign-in or CLI availability. |
-| `allowPaidModels` | The boolean value of `providers.cursor.allowPaidModels`. The default is `false`. |
+| `allowPaidModels` | The boolean value of `providers.cursor.allowPaidModels`. The default is `true`. |
 | `basePool` | The model IDs compiled into subswitch. This list is not a live Cursor catalog. |
 
 **Other JSON outputs**
@@ -1837,7 +1836,7 @@ End-to-end verification against the real CLI and real upstreams:
 
 ### Cursor limits
 
-- The owner live check covers only a plain stream, a tool round trip, and a paid model refusal.
+- The owner live check covers only a plain stream, a tool round trip, and a paid model refusal with `allowPaidModels: false`.
   It does not recheck the CLI's tool rules. Tests with a fake CLI cover parallel runs,
   cancel, shutdown, and orphan cleanup, not which calls the real CLI denies.
 - For built-in `read`, `shell`, `edit`, `webFetch`, `grep`, and `glob` calls, SubSwitch
