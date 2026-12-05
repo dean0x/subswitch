@@ -22,7 +22,7 @@ import { globSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join, dirname } from "node:path";
 import { homedir } from "node:os";
-import { GEMINI_TERMS, GEMINI_USER_AGENT } from "../../src/gemini-constants.js";
+import { GEMINI_USER_AGENT } from "../../src/gemini-constants.js";
 import { PROVIDER_IDS } from "../../src/models.js";
 
 const SRC_DIR = join(dirname(fileURLToPath(import.meta.url)), "../../src");
@@ -563,16 +563,25 @@ it("uses the User-Agent from the agy 1.5.20 capture", () => {
     "antigravity/cli/1.5.20 (aidev_client; os_type=darwin; arch=arm64; cl=1031873201; auth_method=consumer)");
 });
 
-it("TP-41: the Gemini terms sentence appears once in source and once in the README", () => {
-  const prefix = "Google's terms do not allow third-party tools such as Subswitch";
-  const occurrences = (text: string) => text.split(prefix).length - 1;
-  const matches = globSync("**/*.ts", { cwd: SRC_DIR }).flatMap((file) =>
-    Array<string>(occurrences(readSrc(file))).fill(file));
-  assert.deepEqual(matches, ["gemini-constants.ts"]);
-  assert.equal(occurrences(readRepo("README.md")), 1);
-  assert.equal(readRepo("README.md").split(GEMINI_TERMS).length - 1, 1);
-  const docs = globSync(["*.md", "docs/**/*.md", "e2e/**/*.md", ".github/**/*.md", ".devflow/features/**/*.md"], { cwd: REPO_DIR });
-  assert.deepEqual(docs.filter((file) => file !== "README.md" && occurrences(readRepo(file)) > 0), []);
+it("TP-98: source files and current docs omit the Gemini terms sentence", () => {
+  const prefix = "Google's terms do not allow third-party tools";
+  const files = globSync([
+    "{src,e2e,scripts}/**/*.{ts,mts,cts,js,mjs,cjs,sh}",
+    "*.md", "{docs,e2e,.github,.devflow/features,.release,.claude}/**/*.md",
+  ], { cwd: REPO_DIR });
+  assert.ok(files.includes("src/gemini-constants.ts") && files.includes("README.md"));
+  assert.deepEqual(files.filter((file) => {
+    const text = readRepo(file);
+    const currentText = file === "CHANGELOG.md" ? text.split(/^## \[\d/m, 1)[0] ?? "" : text;
+    return currentText.includes(prefix);
+  }), []);
+});
+
+it("TP-98: the README Gemini section states what data goes to Google", () => {
+  const section = readRepo("README.md").split("\n## Gemini (agy sign-in)\n")[1]?.split("\n## ")[0] ?? "";
+  assert.ok(section.split("\n").includes(
+    "Each Gemini request sends the conversation to Google: the system prompt, the messages, the tool definitions and the tool results. Google's terms and data policies apply to this data.",
+  ));
 });
 
 // G5: only the Cursor native child receives the loopback URL and in-memory admission value.

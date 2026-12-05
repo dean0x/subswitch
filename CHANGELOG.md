@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   An explicit `false` keeps the local 400. Configs that copied the old example keep paid models off.
   When paid models are allowed, `subswitch doctor` shows a paid Cursor pin as info, not a warning.
   `subswitch models` shows base pool and paid Cursor IDs in separate groups.
+- Doctor, the `subswitch serve` banner and the README omit the Gemini terms sentence. The README Gemini section states what data goes to Google.
 - The Gemini session-only and Cursor base checks state request counts, CLI starts, local reply bytes, and deadlines in their approval phrases.
 - `probe:kimi` accepts `--model` with `kimi-for-coding`, `k3.1-pro`, or `k3.1-pro-highspeed`. Each non-default model has its own approval phrase. The check stops Kimi and Claude replies at the local byte or time limit.
 - The docs state the result of the capped fallback live check (2026-12-02). The `limit`, `named` and `triggers` cases passed.

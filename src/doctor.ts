@@ -11,7 +11,7 @@ import {
   type ProviderRuntimeConfig, type TogetherProviderConfig,
 } from "./config.js";
 import { createKeychainReader, type KeychainReaderDeps, type KeychainReadError } from "./keychain-read.js";
-import { GEMINI_TERMS, GEMINI_USER_AGENT } from "./gemini-constants.js";
+import { GEMINI_USER_AGENT } from "./gemini-constants.js";
 import { inspectAuthFile, type AuthInspection } from "./codex-auth.js";
 import { buildRedirectTable, redirectSummary, RedirectSummarySchema, redirectTargets, type RedirectTable } from "./model-redirect.js";
 import { isPlainObject } from "./plain-object.js";
@@ -559,7 +559,7 @@ export const runDoctor = async (
       case "native-keychain": {
         const check = nativeKeychainCheck(id, inspection, optedIn);
         if (id !== "gemini" || !credential.active) return check;
-        return { ...check, lines: [...check.lines, row("Gemini user agent:", GEMINI_USER_AGENT), `  ${GEMINI_TERMS}`] };
+        return { ...check, lines: [...check.lines, row("Gemini user agent:", GEMINI_USER_AGENT)] };
       }
       case "cli-signin": {
         const { check: result } = inspection;
