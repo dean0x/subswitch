@@ -5,7 +5,6 @@ import {
   type PrimaryRedirect, type RedirectTable, type redirectSummary,
 } from "./model-redirect.js";
 import type { ProviderId } from "./models.js";
-import { GEMINI_TERMS } from "./gemini-constants.js";
 
 const BANNER_HOST: CredentialKindTable<string> = {
   "api-key": ({ baseUrl }) => new URL(baseUrl).hostname,
@@ -26,8 +25,7 @@ export const formatProviderBanner = (id: ProviderId, modelCount: number, credent
     const host = withCredential(credential, BANNER_HOST);
     suffix = host !== "" ? `  → ${host}` : "";
   }
-  const terms = id === "gemini" && credential.active ? `\n  ${GEMINI_TERMS}` : "";
-  return `  ${id.padEnd(8)}  ${modelCount} model${modelCount === 1 ? "" : "s"}${suffix}${terms}`;
+  return `  ${id.padEnd(8)}  ${modelCount} model${modelCount === 1 ? "" : "s"}${suffix}`;
 };
 
 type RedirectEntry = ReturnType<typeof redirectSummary>[number] | RedirectTable["rules"][number];

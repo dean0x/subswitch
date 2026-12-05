@@ -828,6 +828,8 @@ Use the `gemini:` prefix to select one of these IDs explicitly.
 | `neon` | `gemini-4-neon-high` |
 | `carbon` | `gemini-4-carbon-high` |
 
+Each Gemini request sends the conversation to Google: the system prompt, the messages, the tool definitions and the tool results. Google's terms and data policies apply to this data.
+
 Each short name selects the fixed effort `high`. Pin the full ID for another effort.
 Neon and Carbon require a paid Google AI plan. The route does not map the Claude token budget.
 These short names do not name the vendor. They send the full request to Google only with a `providers.gemini` block.
@@ -835,8 +837,6 @@ These short names do not name the vendor. They send the full request to Google o
 The live check for these short names did not pass on 2026-12-06.
 The first run stopped on a quota refusal for Hydrogen. In the second run, Neon got a 5xx reply, then the gate stopped at its cost limit.
 Neither run sent a Carbon request. The group did not complete.
-
-Google's terms do not allow third-party tools such as Subswitch to use the Gemini subscription sign-in, and if you turn this route on, that choice is yours.
 
 The `providers.gemini` block loads only from the user configuration or the file that `SUBSWITCH_CONFIG` names.
 Without the block, Subswitch does not read the Gemini Keychain item or send a Gemini request.

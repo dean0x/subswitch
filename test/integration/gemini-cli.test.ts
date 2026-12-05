@@ -1,8 +1,8 @@
 /**
- * Gemini through the CLI child. The serve banner shows the Gemini terms only with the
- * block, and a Gemini request starts the Keychain read only with the block. The models
- * commands list the nine Gemini ids. Doctor probes Gemini only with the block and does
- * not stat the Keychain file. Each child has fresh HOME and XDG folders.
+ * Gemini through the CLI child. The serve banner has no terms notice. A Gemini request
+ * starts the Keychain read only with the block. The models commands list the nine Gemini
+ * ids. Doctor probes Gemini only with the block and does not stat the Keychain file.
+ * Each child has fresh HOME and XDG folders.
  */
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
@@ -12,11 +12,11 @@ import { cliChildFolders, offlineDoctorConfig, readExecLog, runCliChild } from "
 import { startRelayChild } from "../helpers/relay-child.js";
 import { GEMINI_TEST_MODEL, geminiTestProvider } from "../fixtures/gemini.js";
 
-const geminiTerms = "Google's terms do not allow third-party tools such as Subswitch to use the Gemini subscription sign-in, and if you turn this route on, that choice is yours.";
+const geminiNotice = /Google's terms\s+do not allow third-party tools/;
 
 describe("CLI Gemini surfaces", () => {
   for (const active of [false, true]) {
-    it(`TP-43: shows terms and attempts Gemini exec only with the block (${active})`, async (t) => {
+    it(`TP-98: serve omits the Gemini terms notice and reads Keychain only with the block (${active})`, async (t) => {
       const config = await offlineDoctorConfig(active ? { providers: { gemini: geminiTestProvider } } : {});
       const relay = await startRelayChild({ config, offlineDarwin: true, env: { SUBSWITCH_LIMIT_RECORDING: "0" } });
       t.after(relay.cleanup);
@@ -24,7 +24,7 @@ describe("CLI Gemini surfaces", () => {
       const banner = relay.stderr;
       assert.match(banner, /subswitch ready/);
       assert.match(banner, /gemini\s+9 models/);
-      assert.equal(banner.split(geminiTerms).length - 1, active ? 1 : 0);
+      assert.doesNotMatch(banner, geminiNotice);
       assert.deepEqual(await readExecLog(relay.folders), ["preload"], "serve must not start an exec before the request");
       const reply = await fetch(`http://127.0.0.1:${relay.port}/v1/messages`, {
         method: "POST", headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(5_000),
@@ -48,7 +48,8 @@ describe("CLI Gemini surfaces", () => {
     const rows: { providers: { id: string }[]; models: { provider: string }[] } = JSON.parse(json.stdout);
     assert.ok(rows.providers.some(({ id }) => id === "gemini"));
     assert.equal(rows.models.filter(({ provider }) => provider === "gemini").length, 9);
-    assert.ok(!text.stdout.includes(geminiTerms) && !json.stdout.includes(geminiTerms));
+    assert.doesNotMatch(text.stdout + text.stderr, geminiNotice);
+    assert.doesNotMatch(json.stdout + json.stderr, geminiNotice);
   });
 
   it("probes Gemini only with the block and does not stat the Keychain file", async (t) => {
@@ -63,7 +64,7 @@ describe("CLI Gemini surfaces", () => {
       await writeFile(folders.configFile, JSON.stringify(config));
       const result = await runCliChild(folders, ["doctor"], { recordFsUnder: keychains, offlineDarwin: true });
       const log = await readExecLog(folders);
-      assert.equal(result.stdout.split(geminiTerms).length - 1, active ? 1 : 0);
+      assert.doesNotMatch(result.stdout + result.stderr, geminiNotice);
       assert.match(result.stdout, active ? /gemini auth:\s+UNAVAILABLE/ : /gemini auth:\s+not configured/);
       assert.equal(log.filter((line) => line === "execFile /usr/bin/security").length, active ? 2 : 1,
         "Together probes once independently of Gemini");

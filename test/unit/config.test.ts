@@ -537,7 +537,7 @@ describe("Gemini config block", () => {
         listAgentFiles: async () => [], readTextFile: async () => "",
       }, configuredProviders);
       assert.match(lines.join("\n"), optedIn ? /gemini auth:\s+UNAVAILABLE \(missing .*agy/ : /gemini auth:\s+not configured/);
-      assert.equal(lines.filter((line) => line.includes("Google's terms do not allow third-party tools")).length, optedIn ? 1 : 0);
+      assert.doesNotMatch(lines.join("\n"), /Google's terms\s+do not allow third-party tools/);
       assert.equal(lines.some((line) => /Gemini user agent:\s+antigravity\/cli\/1\.5\.20 \(aidev_client; os_type=darwin; arch=arm64; cl=1031873201; auth_method=consumer\)$/.test(line)), optedIn);
       assert.equal(hosts.includes("daily-cloudcode-pa.googleapis.com"), optedIn);
       assert.deepEqual(itemCalls, optedIn ? [["find-generic-password", "-s", "gemini", "-a", "antigravity", "/fixture/keychain"]] : []);
