@@ -156,7 +156,14 @@ describe("startSubswitch auth files", () => {
       assert.deepEqual(await readdir(dir), []);
       const codex = await post(proxy.url, "/v1/messages", messages("gpt-5.6-sol"));
       assert.equal(codex.status, 401);
-      assert.match(await codex.text(), /cannot read codex auth file/);
+      const body: unknown = await codex.json();
+      assert.deepEqual(body, {
+        type: "error",
+        error: {
+          type: "authentication_error",
+          message: "Subswitch did not find the Codex sign-in. Run `codex login` in your own Terminal.",
+        },
+      });
       const claude = await post(proxy.url, "/codex/v1/responses", { model: "sonnet", input: "hi" });
       assert.equal(claude.status, 503);
       assert.match(await claude.text(), /Cannot read Claude subscription credentials/);
