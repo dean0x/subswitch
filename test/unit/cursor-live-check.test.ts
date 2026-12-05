@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { PassThrough } from "node:stream";
 import { it } from "node:test";
 import { COOLDOWN_MS, LIVE_PHRASE, RUN_TIMEOUT_MS, bodyShape, cappedStarts, claudeReady, clientFacts, exercise, isOpening,
   continuationCheck, continuationFact, isReadContinuation, resultTextFact, main, preflight, probeConfig, promptAllowed, readInputCheck, readSchemaOf, type MainIO, type StartCounts,
@@ -6,7 +7,7 @@ import { COOLDOWN_MS, LIVE_PHRASE, RUN_TIMEOUT_MS, bodyShape, cappedStarts, clau
 import type { NativeProcessResult } from "../../e2e/gates/native-process.js";
 import { loadConfig } from "../../src/config.js";
 import type { CursorArgv, WorkspaceDir } from "../../src/cursor-runner.js";
-import { err } from "../../src/result.js";
+import { err, ok } from "../../src/result.js";
 
 const live = ["--live", "--evidence-root", "/private-evidence"];
 const gates = async (overrides: Partial<MainIO>, { phrase = LIVE_PHRASE, ready = true } = {}) => {
@@ -77,8 +78,10 @@ it("keeps only closed client facts, never client text", () => {
     { failure: null, code: null, signal: "SIGTERM", answer: "none" });
 });
 
-it("checks the phrase, checks the version, waits for the cooldown, then runs", async () => {
-  const { code, seen } = await gates({});
+it("checks the exact phrase, checks the version, waits for the cooldown, then runs", async () => {
+  const phrase = "start the Cursor live check: 7 admitted Claude requests, 3 CLI runs, 3 mcp lists, 2 mcp enables, " +
+    "256 KiB and 90 s per run, no paid models";
+  const { code, seen } = await gates({}, { phrase });
   assert.equal(code, 0);
   assert.deepEqual(seen, ["ask", "version", COOLDOWN_MS, "ran"]);
 });
@@ -109,6 +112,53 @@ it("refuses actual rendered prompt bytes only above 64 KiB", () => {
 });
 
 const workspace = { cwd: "/fixture", configDir: "/fixture" } as WorkspaceDir;
+const replyLimit = 256 * 1024;
+const startRun = () => {
+  const stdout = new PassThrough();
+  let kills = 0;
+  const runner = cappedStarts({ start: () => ok({ stdout, stdin: new PassThrough(),
+    stderr: Promise.resolve(ok(Buffer.alloc(0))), exited: new Promise(() => {}), killGroup: () => { kills++; } }) }).runner;
+  const run = runner.start({ kind: "run", workspace, model: "composer-2.5" });
+  assert.ok(run.ok);
+  return { stdout, reply: run.value.stdout, kills: () => kills };
+};
+
+for (const [name, chunks] of [
+  ["a multibyte chunk after the last allowed byte", ["é".repeat(replyLimit / 2), "é"]],
+  ["an oversized first chunk", ["x".repeat(replyLimit + 1)]],
+] as const) {
+  it(`cancels a run on ${name}`, async () => {
+    const { stdout, reply, kills } = startRun();
+    const seen: Buffer[] = [];
+    reply.on("data", (chunk: Buffer) => seen.push(chunk));
+    const error = new Promise<Error | undefined>((resolve) => {
+      reply.once("error", resolve);
+      reply.once("end", () => resolve(undefined));
+    });
+    for (const chunk of chunks) stdout.write(chunk);
+    stdout.end();
+    assert.equal((await error)?.message, "reply_bytes");
+    assert.equal(kills(), 1);
+    assert.equal(Buffer.concat(seen).byteLength, chunks.length === 2 ? replyLimit : 0);
+  });
+}
+
+it("cancels a silent run at 90 seconds", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { stdout, reply, kills } = startRun();
+  const error = new Promise<Error | undefined>((resolve) => {
+    reply.once("error", resolve);
+    reply.once("end", () => resolve(undefined));
+  });
+  reply.resume();
+  t.mock.timers.tick(89_999);
+  assert.equal(kills(), 0);
+  t.mock.timers.tick(1);
+  stdout.end();
+  assert.equal((await error)?.message, "reply_timeout");
+  assert.equal(kills(), 1);
+});
+
 const forms: readonly (readonly [CursorArgv, number])[] = [
   [{ kind: "run", workspace, model: "composer-2.5" }, 3], [{ kind: "mcp-list" }, 3], [{ kind: "mcp-enable", workspace }, 2],
 ];

@@ -51,7 +51,7 @@ import { actionControlPath, publishActionControl } from "../../src/routing/actio
 import { buildDeps, createProxyServer, listenServer, liveKimiStoreDeps, type ServerDeps } from "../../src/server.js";
 import type { TogetherKeyReaderDeps } from "../../src/together-auth.js";
 import { closeWithCompletion, nativeProcess } from "./native-process.js";
-import { actionsDirectory, askLine, checkToolResults, claudeClientEnv, claudePrintArgs, confirmLive, createReadFixture, dryConfigEnv,
+import { actionsDirectory, askLine, boundClaudeReply, checkToolResults, claudeClientEnv, claudePrintArgs, confirmLive, createReadFixture, dryConfigEnv,
   parseArguments, prepareClientFolder, privateFolder, readCapped, setDryConfigPort,
   type GateCode, type GateIO, type LiveArguments, type Mode } from "./live-check-shared.js";
 export { parseArguments, type GateCode, type GateIO, type LiveArguments, type Mode } from "./live-check-shared.js";
@@ -362,38 +362,6 @@ const refusalReply = (req: IncomingMessage, res: ServerResponse, status: 400 | 4
 
 const CLAUDE_KINDS: ReadonlyMap<string, DispatchKind> = new Map([["POST /v1/messages", "claude"], ["POST /v1/messages/count_tokens", "claude_count"]]);
 
-/** Meter the raw forwarder's pipe and direct end(body) writes. Closing res cancels its upstream request. */
-function boundClaudeReply(res: ServerResponse, ledger: CapLedger, timeoutMs: number): void {
-  const write = res.write.bind(res);
-  const end = res.end.bind(res);
-  const signal = ledger.stop.signal;
-  const abort = () => res.destroy();
-  const timer = setTimeout(() => ledger.refuse("reply_timeout"), timeoutMs);
-  timer.unref();
-  signal.addEventListener("abort", abort, { once: true });
-  const cleanup = () => { clearTimeout(timer); signal.removeEventListener("abort", abort); };
-  res.once("finish", cleanup);
-  res.once("close", cleanup);
-  let bytes = 0;
-  const admit = (chunk: string | Uint8Array, encoding?: BufferEncoding): boolean => {
-    if (res.destroyed) return false;
-    bytes += typeof chunk === "string" ? Buffer.byteLength(chunk, encoding) : chunk.byteLength;
-    if (bytes <= MAX_REPLY_BYTES) return true;
-    ledger.refuse("cost_cap");
-    return false;
-  };
-  type WriteCallback = (error?: Error | null) => void;
-  res.write = (chunk: string | Uint8Array, arg?: BufferEncoding | WriteCallback, callback?: WriteCallback) => {
-    if (!admit(chunk, typeof arg === "string" ? arg : undefined)) return false;
-    return typeof arg === "string" ? write(chunk, arg, callback) : write(chunk, arg);
-  };
-  res.end = (chunk?: string | Uint8Array | (() => void), arg?: BufferEncoding | (() => void), callback?: () => void) => {
-    if (chunk === undefined || typeof chunk === "function") return end(chunk);
-    if (!admit(chunk, typeof arg === "string" ? arg : undefined)) return res;
-    return typeof arg === "string" ? end(chunk, arg, callback) : end(chunk, arg);
-  };
-}
-
 /** The Anthropic forwarder of the check: only complete Messages and count_tokens bodies, reserved before they are sent. */
 export const cappedClaudeForwarder = (ledger: CapLedger, inner: AnthropicForwarder, timeoutMs = SEND_TIMEOUT_MS): AnthropicForwarder => {
   const forward = (req: IncomingMessage, res: ServerResponse, body?: ForwardedBody): void => {
@@ -411,7 +379,7 @@ export const cappedClaudeForwarder = (ledger: CapLedger, inner: AnthropicForward
     }
     const dispatch = ledger.record(kind, false);
     res.once("close", () => { dispatch.status = res.headersSent ? statusClass(res.statusCode) : "none"; });
-    boundClaudeReply(res, ledger, timeoutMs);
+    boundClaudeReply(res, ledger.stop.signal, (code) => ledger.refuse(code), MAX_REPLY_BYTES, timeoutMs);
     inner(req, res, body);
   };
   return Object.assign(forward, { close: () => inner.close?.() });

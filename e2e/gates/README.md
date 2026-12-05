@@ -196,7 +196,12 @@ It stops on quota or unusable sign-in and does not renew the sign-in.
 
 For a live session without the probe or pause, add `--session-only` and supply `--models`.
 The check counts one bootstrap on the first session request and at most two generate requests per model.
-For two models, the typed cap phrase states a limit of five Google requests.
+The session stops each Google or Claude reply that exceeds 1 MiB or reaches the 60 s deadline.
+For three models, type this exact phrase:
+
+```text
+start the Gemini live check: session only: 1 loadCodeAssist, 0 onboardUser, 0 probe calls; 2 calls per model; 7 Google requests, 32 Claude requests, 128 loopback calls, 1 MiB and 60 s per reply, 15 min session, 0 cancel runs, 0 agy runs
+```
 
 Thinking tokens count as output. Before each send, the check caps `maxOutputTokens` at the remaining budget.
 The check adds the reported candidate and thinking tokens after each reply. One reply can exceed the budget.
@@ -204,7 +209,9 @@ At or above the cap, the check refuses the next send for that model or probe lay
 
 A model passes only if the proxy sees a dispatch, a tool result, and no error replies for that model.
 The check does not use the parent Claude reply as evidence. It removes the action control file and client folder.
-It writes `report.json` in the evidence folder. The report has only model IDs, fixed codes, status classes, counts, and booleans.
+It writes `report.json` in the evidence folder. The group row records the bootstrap count, session state, and group outcome.
+Each model row records its own sends, pass facts, and outcome. After a partial batch, an unpassed model has `attempted_failed` even with zero sends.
+A failed check is not proof of non-execution.
 The last line gives the result and evidence folder. Exit 0 means pass, 1 means fail, and 2 means the gate refused the run.
 
 ## Cursor live check
@@ -261,8 +268,13 @@ and can end with one reminder block. Only name-like values (letters, digits,
 
 The check permits at most three inference runs, three `mcp list` starts, and two
 `mcp enable` starts. It checks the cap for each form before each start. Each run has a
-64 KiB prompt cap and a 90 s request limit. A built-in tool event stops the check.
-The check stops at the first failed step and does not retry.
+64 KiB prompt cap and a 90 s deadline. The gate counts raw Cursor CLI stdout bytes before the NDJSON parser.
+It cancels the run at the first byte over 256 KiB, even in the first chunk. These are local cutoffs, not provider limits.
+A built-in tool event stops the check. The check stops at the first failed step and does not retry.
+
+```text
+start the Cursor live check: 7 admitted Claude requests, 3 CLI runs, 3 mcp lists, 2 mcp enables, 256 KiB and 90 s per run, no paid models
+```
 
 Claude model side requests do not start Cursor or reach Anthropic. The relay returns a
 local token count or refuses a Messages request. The check permits at most eight Claude

@@ -11,7 +11,7 @@ import { writeFakeCursorAgent } from "./cursor-fake-agent.js";
 export const answered = { failure: null, code: 0, signal: null, answer: "result" };
 export const refusalScenarios = ["auth", "endpoint", "loopback_cap", "claude_cap", "after_stop", "body"] as const;
 type ClientScenario = (typeof refusalScenarios)[number] | "paid-cap";
-type Variant = "builtin" | "extra-read" | "read-input" | "read-type" | "read-path" | "read-extra" | ClientScenario;
+type Variant = "builtin" | "extra-read" | "read-input" | "read-type" | "read-path" | "read-extra" | "reply-bytes" | ClientScenario;
 const isClientScenario = (variant: Variant): variant is ClientScenario =>
   variant === "paid-cap" || refusalScenarios.some((reason) => reason === variant);
 const READ_INPUTS: Readonly<Partial<Record<Variant, Record<string, unknown>>>> = {
@@ -33,7 +33,8 @@ export const fixture = async (t: TestContext, variant?: Variant) => {
   const binary = await writeFakeCursorAgent(root, { runs: {
     [plain]: { events: variant === "builtin" ? [init, tool("readToolCall", "fixture-read"),
       tool("readToolCall", "fixture-read", {}, { error: { errorMessage: "Permission denied" } }), assistant("ready"), result]
-      : [init, assistant("ready"), result] },
+      : [init, assistant("ready"), result],
+      ...(variant === "reply-bytes" ? { hold: true, stdout: `${" ".repeat(1023)}\n`.repeat(256) } : {}) },
     [ask.slice(-128)]: variant === "after_stop" ? { events: [init, assistant("ready")], hold: true } : {
       sessionId, events: [init,
         liveTool("mcpToolCall", "fixture-request", mcp("Read", (variant === undefined ? undefined : READ_INPUTS[variant]) ??

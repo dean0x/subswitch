@@ -4,8 +4,11 @@ import { mkdtemp, readFile, readdir, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
-import { GENERATE_URL } from "../../e2e/gates/gemini-live-caps.js";
-import { checkEvidence, main, runCheck } from "../../e2e/gates/gemini-live-check.js";
+import { cappedFetch, createLedger, GENERATE_URL } from "../../e2e/gates/gemini-live-caps.js";
+import { cappedClaude, checkEvidence, main, runCheck } from "../../e2e/gates/gemini-live-check.js";
+import { createAnthropicForwarder } from "../../src/anthropic-passthrough.js";
+import { noopLogger } from "../../src/logger.js";
+import { startFakeUpstream } from "./fake-upstreams.js";
 import { GEMINI_MODELS } from "../../src/gemini-models.js";
 import { isPlainObject } from "../../src/plain-object.js";
 
@@ -14,6 +17,7 @@ interface DryRun {
   onClientFolder?(folder: string): void;
   alterProbe?(body: string): string;
   dryFetch?(fallback: typeof fetch): typeof fetch;
+  models?: readonly string[];
   defaultModels?: boolean;
   sessionOnly?: boolean;
 }
@@ -43,7 +47,7 @@ async function runDry(t: TestContext, options: DryRun = {}) {
     clientFolder = line.slice(prefix.length);
     options.onClientFolder?.(clientFolder);
   };
-  const selection = options.defaultModels ? [] : ["--models", `${model},${other}`];
+  const selection = options.defaultModels ? [] : ["--models", (options.models ?? [model, other]).join(",")];
   const code = await main(["--dry-run", "--evidence-root", root, ...selection], {
     env: { CI: "true" }, stdinIsTTY: false, stdoutIsTTY: false,
     ask: async () => assert.fail("The dry run must not prompt"), out,
@@ -78,11 +82,12 @@ it("TP-47/48: records one probe, four model round trips, and cleanup within ten 
   assert.ok(clientFolder);
   assert.deepEqual(report, {
     success: true, failure: null,
+    group: { outcome: "passed", bootstrapDispatches: 1, session: "complete" },
     caps: { probe: { load: 1, generate: 1, output: 2 },
       session: Object.fromEntries(defaults.map((id) => [id, { generate: 2, output: 4 }])), total: 10 },
     probes: [{ name: "stream", status: "2xx", ok: true }],
     models: defaults.map((id) => ({ model: id, dispatches: 2, outputTokens: 4, toolRoundTrip: true, errorReplies: 0,
-      statusClasses: ["2xx"], pass: true })),
+      statusClasses: ["2xx"], pass: true, outcome: "passed" })),
     cleanupOk: true,
   });
 });
@@ -96,6 +101,91 @@ it("starts a two-model session without a probe and counts its bootstrap", async 
     session: Object.fromEntries([model, other].map((id) => [id, { generate: 2, output: 4 }])), total: 5,
   });
 });
+
+const replyLimit = 1024 * 1024;
+const highModels = ["gemini-4-hydrogen-high", "gemini-4-neon-high", "gemini-4-carbon-high"] as const;
+
+it("records a failed group and no sends for the last model after a partial batch", async (t) => {
+  let cancelled = false;
+  const { code, report } = await runDry(t, {
+    models: highModels, sessionOnly: true,
+    dryFetch: (fallback) => async (input, init) => {
+      if (input !== GENERATE_URL || !String(init?.body).includes(`"model":"${highModels[1]}"`)) return fallback(input, init);
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) { controller.enqueue(new Uint8Array(replyLimit + 1).fill(32)); },
+        cancel() { cancelled = true; },
+      }));
+    },
+  });
+  assert.equal(code, 1);
+  assert.equal(report["failure"], "cost_cap");
+  assert.equal(cancelled, true);
+  assert.deepEqual(report["group"], { outcome: "attempted_failed", bootstrapDispatches: 1, session: "incomplete" });
+  const rows = report["models"];
+  assert.ok(Array.isArray(rows));
+  assert.deepEqual(rows.map(({ model, dispatches, outcome }) => ({ model, dispatches, outcome })), [
+    { model: highModels[0], dispatches: 2, outcome: "passed" },
+    { model: highModels[1], dispatches: 1, outcome: "attempted_failed" },
+    { model: highModels[2], dispatches: 0, outcome: "attempted_failed" },
+  ]);
+});
+
+it("stops a stalled Google session reply at the deadline and cancels the source", { timeout: 2000 }, async () => {
+  let cancelled = false;
+  const ledger = createLedger();
+  const model = highModels[0];
+  const deadline = performance.now() + 100;
+  const send = cappedFetch(ledger, () => ({ phase: "session", deadline, tools: false, model }), async () =>
+    new Response(new ReadableStream<Uint8Array>({ cancel() { cancelled = true; } })));
+  const response = await send(GENERATE_URL, { method: "POST", body: JSON.stringify({ model,
+    request: { generationConfig: { maxOutputTokens: 1 } } }) });
+  // AbortSignal.timeout does not keep the process alive.
+  const keepAlive = setTimeout(() => {}, 1000);
+  try { await assert.rejects(response.arrayBuffer(), { message: "reply_timeout" }); }
+  finally { clearTimeout(keepAlive); }
+  assert.equal(ledger.failure, "reply_timeout");
+  assert.equal(cancelled, true);
+});
+
+it("passes an exact-limit Google session reply and still records usage", async () => {
+  const ledger = createLedger();
+  const model = highModels[0];
+  const usage = 'data: {"response":{"usageMetadata":{"candidatesTokenCount":1,"thoughtsTokenCount":1}}}\n\n';
+  const send = cappedFetch(ledger, () => ({ phase: "session", deadline: performance.now() + 1000, tools: false, model }), async () =>
+    new Response(usage + ":" + " ".repeat(replyLimit - usage.length - 3) + "\n\n"));
+  const reply = await send(GENERATE_URL, { method: "POST", body: JSON.stringify({ model,
+    request: { generationConfig: { maxOutputTokens: 2 } } }) });
+  assert.equal((await reply.arrayBuffer()).byteLength, replyLimit);
+  assert.equal(ledger.used.session[model]?.output, 2);
+  assert.equal(ledger.failure, undefined);
+});
+
+for (const variant of ["exact", "over", "stall"] as const) {
+  it(`checks the Claude session reply cutoff: ${variant}`, { timeout: 2000 }, async (t) => {
+    let sawClose = (_aborted: boolean): void => undefined;
+    const closed = new Promise<boolean>((resolve) => { sawClose = resolve; });
+    const upstream = await startFakeUpstream((_req, res) => {
+      res.once("close", () => sawClose(!res.writableFinished));
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(Buffer.alloc(replyLimit));
+      if (variant === "over") res.write("x");
+      if (variant === "exact") res.end();
+    });
+    t.after(() => upstream.close());
+    const ledger = createLedger();
+    const inner = createAnthropicForwarder({ baseUrl: upstream.url, connectTimeoutMs: 500, maxUpstreamSockets: 1, logger: noopLogger });
+    const forward = cappedClaude(inner, "live", ledger, () => true, variant === "stall" ? 300 : undefined);
+    t.after(() => forward.close?.());
+    const relay = await startFakeUpstream((req, res, bytes) => forward(req, res, { kind: "complete", bytes }));
+    t.after(() => relay.close());
+    const body = fetch(`${relay.url}/v1/messages`, { method: "POST", body: '{"max_tokens":1}',
+      signal: AbortSignal.timeout(1200) }).then((res) => res.arrayBuffer());
+    if (variant === "exact") assert.equal((await body).byteLength, replyLimit);
+    else await assert.rejects(body);
+    assert.equal(ledger.failure, variant === "exact" ? undefined : variant === "over" ? "cost_cap" : "reply_timeout");
+    assert.equal(await closed, variant !== "exact");
+  });
+}
 
 it("refuses a changed session Read result before the fake Gemini transport sees it", async (t) => {
   let toolResults = 0;

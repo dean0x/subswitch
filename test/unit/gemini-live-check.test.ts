@@ -36,11 +36,11 @@ it("passes control to the check after the correct live phrase", async () => {
   assert.deepEqual(lines, []);
 });
 
-it("asks for the five-request session-only phrase for two models", async () => {
+it("asks for the seven-request session-only phrase for three models", async () => {
   const phrase = "start the Gemini live check: session only: 1 loadCodeAssist, 0 onboardUser, 0 probe calls; " +
-    "2 calls, 2048 output tokens with thinking per model; " +
-    "5 Google requests, 32 Claude requests, 128 loopback calls, 60 s per request, 15 min session, 0 cancel runs, 0 agy runs";
-  const models = ["gemini-4-hydrogen-low", "gemini-4-hydrogen-xhigh"];
+    "2 calls per model; 7 Google requests, 32 Claude requests, 128 loopback calls, " +
+    "1 MiB and 60 s per reply, 15 min session, 0 cancel runs, 0 agy runs";
+  const models = ["gemini-4-hydrogen-high", "gemini-4-neon-high", "gemini-4-carbon-high"];
   const code = await main(["--live", "--session-only", "--models", models.join(","), "--evidence-root", tmpdir()], {
     env: {}, stdinIsTTY: true, stdoutIsTTY: true,
     ask: async (prompt) => { assert.ok(prompt.includes(phrase)); return phrase; },
@@ -459,8 +459,10 @@ for (const [name, model, tools, error] of [
 }
 
 it("TP-46: accepts fixed evidence only", async () => {
-  const row = { model: GEMINI_MODELS[0], dispatches: 0, outputTokens: 0, toolRoundTrip: false, errorReplies: 0, statusClasses: [], pass: false };
-  const report = { success: false, failure: "probe_failed", caps: emptyCounts(), probes: [], models: [row], cleanupOk: true };
+  const row = { model: GEMINI_MODELS[0], dispatches: 0, outputTokens: 0, toolRoundTrip: false, errorReplies: 0, statusClasses: [],
+    pass: false, outcome: "check_failed" };
+  const report = { success: false, failure: "probe_failed", caps: emptyCounts(), probes: [], models: [row], cleanupOk: true,
+    group: { outcome: "check_failed", bootstrapDispatches: 0, session: "not_started" } };
   assert.equal(checkEvidence(report), true);
   for (const text of ["a free text message", "/fixture/record.json", "fixture@example.invalid", "Bearer fixture.value", "fixture-project-001"]) {
     assert.equal(checkEvidence({ ...report, failure: text }), false);

@@ -51,6 +51,15 @@ it("uses only the fake CLI, verifies a tool resume, and writes only fixed report
   await assert.rejects(readdir(join(scratch, "..")), { code: "ENOENT" });
 });
 
+it("cancels the fake CLI when stdout exceeds the gate byte limit", async (t) => {
+  const site = await fixture(t, "reply-bytes");
+  assert.equal(await site.run(), 1);
+  const trace = await site.trace();
+  const runs = trace.filter(({ kind }) => kind === "-p");
+  assert.equal(runs.length, 1);
+  assert.ok(trace.some(({ kind, cwd }) => kind === "term" && cwd === runs[0]?.cwd));
+});
+
 it("stops the check on a non-bridge tool event and does not retry", async (t) => {
   const site = await fixture(t, "builtin");
   assert.equal(await site.run(), 1);

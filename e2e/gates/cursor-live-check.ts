@@ -3,6 +3,7 @@ import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:f
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { pipeline, Transform } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { z } from "zod";
@@ -11,7 +12,7 @@ import { loadConfig, type Config, type LoadConfigResult } from "../../src/config
 import { CURSOR_ERRORS } from "../../src/cursor-errors.js";
 import { cursorFieldTypes, type CursorFieldType, type CursorToolRefusal } from "../../src/cursor-stream.js";
 import { CURSOR_EVENTS } from "../../src/provider-events.js";
-import type { CursorRunner } from "../../src/cursor-runner.js";
+import type { CursorProcess, CursorRunner } from "../../src/cursor-runner.js";
 import { isReservedAnthropicName } from "../../src/models.js";
 import { toAnthropicErrorBody, type ProxyError } from "../../src/errors.js";
 import type { ProviderHandler } from "../../src/provider-handler.js";
@@ -22,9 +23,9 @@ import { askLine, claudeClientEnv, claudePrintArgs, gatedMain, prepareClientFold
   type LiveArguments, type MainIO as GateMainIO } from "./live-check-shared.js";
 import { closeWithCompletion, nativeProcess, type NativeProcessResult } from "./native-process.js";
 
-export const LIVE_PHRASE = "start the Cursor live check: 3 runs, 3 mcp lists, 2 mcp enables, no paid models";
 export const COOLDOWN_MS = 75_000;
 export const RUN_TIMEOUT_MS = 90_000;
+export const RUN_REPLY_BYTES = 256 * 1024;
 export const START_CAPS = { run: 3, "mcp-list": 3, "mcp-enable": 2 } as const;
 export type StartCounts = { readonly [K in keyof typeof START_CAPS]: number };
 export type StepOutcome = "passed" | "check_failed" | "start_cap" | "paid_counts_changed";
@@ -123,6 +124,10 @@ const expectedRuns = { plain_stream: 1, tool_round_trip: 3, paid_refusal: 3 } as
  * same paid-model refusal and start no CLI.
  */
 const admittedRequests = { plain_stream: 1, tool_round_trip: 2, paid_refusal: 4 } as const;
+const totalAdmittedRequests = STEPS.reduce((total, step) => total + admittedRequests[step], 0);
+export const LIVE_PHRASE = `start the Cursor live check: ${totalAdmittedRequests} admitted Claude requests, ` +
+  `${START_CAPS.run} CLI runs, ${START_CAPS["mcp-list"]} mcp lists, ${START_CAPS["mcp-enable"]} mcp enables, ` +
+  `${RUN_REPLY_BYTES / 1024} KiB and ${RUN_TIMEOUT_MS / 1000} s per run, no paid models`;
 const modelFor = (step: Step): string => step === "paid_refusal" ? PAID_MODEL : POOL_MODEL;
 
 export const main = (args: readonly string[], io: MainIO): Promise<number> =>
@@ -165,6 +170,25 @@ export const promptAllowed = (bytes: number): Result<void, "input_over_cap"> =>
 
 const isCounted = (kind: string): kind is keyof StartCounts => Object.hasOwn(START_CAPS, kind);
 
+/** Meter raw Cursor CLI stdout for each inference run, before the NDJSON parser. */
+function boundRunReply(child: CursorProcess): CursorProcess {
+  let bytes = 0;
+  const stdout = new Transform({
+    transform(chunk: Buffer, _encoding, done) {
+      bytes += chunk.byteLength;
+      if (bytes <= RUN_REPLY_BYTES) { done(null, chunk); return; }
+      stop();
+      done(new Error("reply_bytes"));
+    },
+  });
+  const timer = setTimeout(() => { stop(); stdout.destroy(new Error("reply_timeout")); }, RUN_TIMEOUT_MS);
+  timer.unref();
+  const stop = (): void => { clearTimeout(timer); child.killGroup(); };
+  void child.exited.then(() => clearTimeout(timer));
+  pipeline(child.stdout, stdout, () => {});
+  return { ...child, stdout };
+}
+
 /** The Cursor registry calls this wrapper after its own admission checks and before spawn. */
 export function cappedStarts(inner: CursorRunner, canStart: () => boolean = () => true) {
   let counts = noStarts();
@@ -177,7 +201,8 @@ export function cappedStarts(inner: CursorRunner, canStart: () => boolean = () =
         return err("run_failed");
       }
       counts = { ...counts, [kind]: counts[kind] + 1 };
-      return inner.start(form);
+      const started = inner.start(form);
+      return kind === "run" && started.ok ? ok(boundRunReply(started.value)) : started;
     },
   };
   return { runner, counts: () => counts, capped: () => capped };
