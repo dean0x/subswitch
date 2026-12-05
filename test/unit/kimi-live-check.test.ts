@@ -4,11 +4,19 @@
  * or sends a request off the loopback host. Every Kimi value is fabricated.
  */
 import assert from "node:assert/strict";
-import { createServer } from "node:http";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer, Server } from "node:http";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { describe, it, type TestContext } from "node:test";
-import { loadConfig } from "../../src/config.js";
+import { fileURLToPath } from "node:url";
+import { actionsDirectory, freePort } from "../../e2e/gates/live-check-shared.js";
+import { nativeProcess } from "../../e2e/gates/native-process.js";
+import { DEFAULT_PORT, loadConfig, userConfigPath } from "../../src/config.js";
+import { KIMI_REGION_TABLE } from "../../src/kimi-constants.js";
 import { KIMI_MODELS } from "../../src/kimi-models.js";
+import { actionControlPath } from "../../src/routing/action-control.js";
 import * as gate from "../../e2e/gates/kimi-live-check.js";
 import {
   CAP_LIMITS, COOLDOWN_MS, CapLedger, KIMI_MESSAGES_URL, KIMI_TOKEN_URL, LIVE_PHRASE, MAX_BODY_BYTES, PROBE_MODEL,
@@ -481,6 +489,71 @@ describe("Kimi live check: the user config", () => {
 
   it("refuses a user config that does not load", () => {
     assert.deepEqual(checkUserConfig(loaded("{ not json")), { ok: false, error: "user_config_invalid" });
+  });
+
+  async function scratchConfig(t: TestContext) {
+    const home = await mkdtemp(join(tmpdir(), "subswitch-kimi-config-"));
+    t.after(() => rm(home, { recursive: true, force: true }));
+    const env = { HOME: home, XDG_CONFIG_HOME: join(home, ".config"), TMPDIR: home, SUBSWITCH_CONFIG: join(home, "kimi-check.json") };
+    const port = await freePort();
+    assert.notEqual(port, DEFAULT_PORT);
+    const userFile = userConfigPath(env);
+    await mkdir(dirname(userFile), { recursive: true });
+    await writeFile(env.SUBSWITCH_CONFIG, JSON.stringify({ port }));
+    return { home, env, port, userFile };
+  }
+
+  const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
+
+  it("uses the scratch port in live setup with or without a Kimi block in the user file", async (t) => {
+    const { home, env, port, userFile } = await scratchConfig(t);
+    const signIn = join(home, ".kimi-code", "credentials", KIMI_REGION_TABLE.global.credentialFile);
+    await mkdir(dirname(signIn), { recursive: true });
+    await writeFile(signIn, "");
+    for (const [key, value] of Object.entries(env)) {
+      const original = process.env[key];
+      t.after(() => { if (original === undefined) delete process.env[key]; else process.env[key] = original; });
+      process.env[key] = value;
+    }
+    t.mock.method(process, "cwd", () => repoRoot);
+    const ports: unknown[] = [];
+    // Refuse at the listen boundary. The check never binds or starts the probe.
+    t.mock.method(Server.prototype, "listen", function (this: Server, ...args: unknown[]) {
+      ports.push(args[0]);
+      this.emit("error", new Error("test bind refused"));
+      return this;
+    });
+    for (const [folder, userConfig] of [
+      ["plain", { port: DEFAULT_PORT }],
+      ["kimi", { port: DEFAULT_PORT, providers: { kimi: {} } }],
+    ] as const) {
+      const evidenceRoot = join(home, folder);
+      await mkdir(evidenceRoot, { mode: 0o700 });
+      await writeFile(userFile, JSON.stringify(userConfig));
+      assert.deepEqual(checkUserConfig(loadConfig({ env, homeDir: home, cwd: repoRoot, allowProjectPort: false })),
+        { ok: true, value: { port } });
+      const lines: string[] = [];
+      assert.equal(await gate.runCheck({ mode: "live", model: PROBE_MODEL, evidenceRoot }, (line) => lines.push(line)), false);
+      assert.match(lines.at(-1) ?? "", /"failure":"listen_failed"/);
+    }
+    assert.deepEqual(ports, [port, port]);
+  });
+
+  it("looks up the same action control path in run-action with the same scratch config", async (t) => {
+    const { home, env, userFile } = await scratchConfig(t);
+    await writeFile(userFile, JSON.stringify({ port: DEFAULT_PORT }));
+    const check = checkUserConfig(loadConfig({ env, homeDir: home, cwd: repoRoot, allowProjectPort: false }));
+    assert.ok(check.ok);
+    const directory = actionsDirectory(home);
+    const selected = actionControlPath(check.value.port, directory);
+    // Use distinct local refusals. Neither path starts an action or makes a request.
+    await mkdir(actionControlPath(DEFAULT_PORT, directory), { recursive: true });
+    await mkdir(dirname(selected), { recursive: true });
+    await writeFile(selected, "{}", { mode: 0o600 });
+    const result = await nativeProcess(process.execPath, ["--import", import.meta.resolve("tsx"), join(repoRoot, "src/cli.ts"),
+      "run-action", "--client", "claude-code", "--", process.execPath, "--version"], { cwd: home, env, timeoutMs: 10_000 });
+    assert.equal(result.code, 1);
+    assert.equal(result.stderr.trim(), "subswitch: invalid_action_control_file");
   });
 });
 

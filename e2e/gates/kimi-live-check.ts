@@ -4,14 +4,15 @@
  *   npm run probe:kimi -- --dry-run --evidence-root <absolute folder>
  *   npm run probe:kimi -- --live --evidence-root <absolute folder>
  *
- * Run it from the repository root, and stop `subswitch serve` first: the check listens on
- * the configured port. Only the owner runs the live mode, in his own Terminal, after a
- * passing dry run. The live mode refuses under CI, without a TTY on stdin and stdout, and
+ * Run it from the repository root. For the live check, set `SUBSWITCH_CONFIG` to a scratch
+ * file with a free port in both Terminal windows. The relay stays up on its own port.
+ * Only the owner runs the live mode, in his own Terminal, after a passing dry run.
+ * The live mode refuses under CI, without a TTY on stdin and stdout, and
  * without the typed cap phrase. The dry run skips that gate and the cooldown. It uses a
  * temporary home, a free port, a fabricated Kimi sign-in and in-process fake upstreams.
  *
  * Both modes run these steps:
- * 1. Check the folders and the hosts, stat the Kimi sign-in file, and load the user
+ * 1. Check the folders and the hosts, stat the Kimi sign-in file, and load the selected
  *    configuration as `run-action` does. That configuration must have no providers.kimi
  *    block. The opt-in block exists only in the in-process configuration of the check, so
  *    a client that does not attach gets the fixed "not turned on" error.

@@ -124,9 +124,14 @@ The default uses the original phrase. For either other model, replace `<model>` 
 
 The local byte and time limits apply to Kimi and Claude replies in both modes.
 
-Run the check from the repository root. It starts a capped SubSwitch proxy in the same
-process, with the Kimi opt-in block only in its own configuration. It refuses to start
-when your user configuration has a `providers.kimi` block. Every upstream request
+Run the check from the repository root. For the live check, set `SUBSWITCH_CONFIG` to the same
+scratch file in both Terminal windows. Put a free port in that file, for example `{"port":4199}`.
+The relay stays up on its own port.
+
+The check starts a capped SubSwitch proxy in the same process, with the Kimi opt-in block
+only in its own configuration. It refuses to start when the selected configuration has a
+`providers.kimi` block. A block in the default user config does not prevent the use of a
+scratch file without that block. Every upstream request
 reserves a cap before it is sent: 18 Kimi requests, 4608 requested Kimi tokens, 256
 output tokens per request, 8 Claude requests, 1 sign-in renewal, 32 loopback calls and
 4 MiB per body. Hosts are fixed. The check never sets the Claude Code base URL or
@@ -175,7 +180,9 @@ The dry check uses a temporary home, a free loopback port, a fake client, a fake
 It tests one stream probe on the first model and a tool round trip for each selected model.
 It skips the prompt and cooldown. It makes no provider calls.
 
-Stop `subswitch serve` first. Run this command in your terminal:
+Set `SUBSWITCH_CONFIG` to the same scratch file in both Terminal windows. Put a free port in
+that file, for example `{"port":4199}`. The relay stays up on its own port. Run this command
+in the first Terminal:
 
 ```sh
 npm run probe:gemini -- --live --evidence-root /absolute/private/folder
@@ -188,6 +195,7 @@ Use `--models <id,id,...>` in either mode to select one to four distinct IDs fro
 
 The probe layer uses the first model. It permits one bootstrap and one stream probe with at most 64 output tokens.
 It permits no tools. It has a 30 s and 1 MiB cap. After a 75 s pause, run the printed `live:` command in a second terminal.
+The command sets its own config file with the same port.
 The check waits up to 15 min. It permits two generate requests per model, one for the Read call and one for its result.
 It permits at most 2048 output tokens per model and no retries. It accepts only the exact Read result from the run's small `package.json`.
 It caps Google requests at 10: one bootstrap, one stream probe, and eight session requests for the four models.

@@ -1,15 +1,17 @@
 import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { IncomingMessage, Server, ServerResponse } from "node:http";
 import { Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { it } from "node:test";
+import { dirname, join } from "node:path";
+import { it, type TestContext } from "node:test";
 import * as check from "../../e2e/gates/gemini-live-check.js";
-import { loadConfig, userConfigPath } from "../../src/config.js";
+import { DEFAULT_PORT, userConfigPath } from "../../src/config.js";
 import { GEMINI_MODELS } from "../../src/gemini-models.js";
 
 const { checkEvidence, liveGate, LIVE_PHRASE, main } = check;
 import { BOOTSTRAP_URL, cappedFetch, createLedger, emptyCounts, GENERATE_URL } from "../../e2e/gates/gemini-live-caps.js";
-import type { GateIO } from "../../e2e/gates/live-check-shared.js";
+import { freePort, type GateIO } from "../../e2e/gates/live-check-shared.js";
 
 it("TP-44: refuses CI, either missing TTY, and the wrong cap phrase before the check", async () => {
   const terminal: GateIO = { env: {}, stdinIsTTY: true, stdoutIsTTY: true, ask: async () => "wrong" };
@@ -83,15 +85,28 @@ it("uses the product models in order and refuses incorrect model lists before th
   }
 });
 
-it("refuses a match in the default user config even if SUBSWITCH_CONFIG names another file", () => {
-  const homeDir = tmpdir();
-  const env = { SUBSWITCH_CONFIG: `${homeDir}/explicit.json` };
-  const readFile = (path: string): string => path === userConfigPath(env, homeDir) ? '{"providers":{"gemini":{}}}' : '{"port":49123}';
-  assert.equal(typeof check.checkUserConfig, "function");
-  const load = (options: Parameters<typeof loadConfig>[0]) => loadConfig({ ...options, readFile });
-  assert.deepEqual(check.checkUserConfig(env, homeDir, load), { ok: false, error: "user_config_has_gemini_block" });
-  assert.deepEqual(check.checkUserConfig(env, homeDir, (options) => loadConfig({ ...options, readFile: () => '{"port":49123}' })),
-    { ok: true, value: { port: 49123 } });
+async function scratchConfig(t: TestContext) {
+  const home = await mkdtemp(join(tmpdir(), "subswitch-gemini-config-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const env = { HOME: home, SUBSWITCH_CONFIG: join(home, "gemini-check.json") };
+  const port = await freePort();
+  assert.notEqual(port, DEFAULT_PORT);
+  const userFile = userConfigPath(env, home);
+  await mkdir(dirname(userFile), { recursive: true });
+  await writeFile(env.SUBSWITCH_CONFIG, JSON.stringify({ port }));
+  return { home, env, port, userFile };
+}
+
+it("uses the scratch port instead of the relay port in the default user config", async (t) => {
+  const { home, env, port, userFile } = await scratchConfig(t);
+  await writeFile(userFile, JSON.stringify({ port: DEFAULT_PORT }));
+  assert.deepEqual(check.checkUserConfig(env, home), { ok: true, value: { port } });
+});
+
+it("refuses a Gemini block in the default user config even if SUBSWITCH_CONFIG names another file", async (t) => {
+  const { home, env, userFile } = await scratchConfig(t);
+  await writeFile(userFile, JSON.stringify({ port: DEFAULT_PORT, providers: { gemini: {} } }));
+  assert.deepEqual(check.checkUserConfig(env, home), { ok: false, error: "user_config_has_gemini_block" });
 });
 
 it("keeps the first terminal quota or sign-in stop and does not send again", async () => {
