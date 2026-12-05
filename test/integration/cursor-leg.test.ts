@@ -147,6 +147,26 @@ test("starts one Cursor run for a paid model after explicit opt-in (TP-15)", asy
   assert.deepEqual(relay.forms.flatMap((form) => form.kind === "run" ? [form.model] : []), [paidModel]);
 });
 
+test("starts one Cursor run for a paid model when the Cursor block has no paid key (TP-99)", async (t) => {
+  const relay = await fixture(t, { runs: { paid: success("paid reply") } });
+
+  const response = await relay.post({ ...request("paid"), model: "cursor:grok-4.7-high" });
+
+  assert.equal(response.status, 200);
+  assert.deepEqual((await messageOf(response)).content, [textBlock("paid reply")]);
+  assert.deepEqual(relay.forms.flatMap((form) => form.kind === "run" ? [form.model] : []), ["grok-4.7-high"]);
+});
+
+test("refuses a paid model with explicit opt-out before any Cursor CLI start (TP-92)", async (t) => {
+  const relay = await fixture(t, { runs: {} }, { allowPaidModels: false });
+
+  const response = await relay.post({ ...request("paid"), model: "cursor:grok-4.7-high" });
+
+  await issue(response, 400, "invalid_request_error",
+    "This model is not in the Cursor base pool, and this config turns paid models off (providers.cursor.allowPaidModels is false).");
+  assert.deepEqual(relay.forms, []);
+});
+
 test("refuses a prompt over the echo cap before any Cursor CLI start", async (t) => {
   const relay = await fixture(t, { runs: {} });
 

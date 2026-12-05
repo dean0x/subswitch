@@ -699,9 +699,9 @@ export const runDoctor = async (
   const keyRequiredProviders = new Set(runtimeProviders.filter(({ credential }) => withCredential(credential, pinNeedsKey)).map(({ id }) => id));
   const cursor = config.providers.cursor;
   const namedSources = new Set(Object.keys(config.modelRedirects).filter(source => !isReservedAnthropicName(source)));
-  const agentFindings = checkAgentModels(fileTexts, table, providersWithCredentials, MODEL_REGISTRY, keyRequiredProviders,
-    cursor.optedIn && cursor.allowPaidModels, namedSources);
-  const findingTags = { fail: failStr("FAIL"), warn: pc.yellow("WARN"), info: pc.dim("info") };
+  const agentFindings = checkAgentModels(fileTexts, table, providersWithCredentials,
+    cursor.optedIn && cursor.allowPaidModels, MODEL_REGISTRY, keyRequiredProviders, namedSources);
+  const findingTags = { fail: failStr("FAIL"), info: pc.dim("info") };
 
   // Label the first finding row; blank-label subsequent rows to avoid N identical "agent model:"
   // labels in the columnar output when multiple agents are misconfigured.
@@ -743,7 +743,7 @@ export const runDoctor = async (
         break;
 
       case "cursor_paid_model":
-        io.write(row(label, `${tag} ${where} can use paid Cursor tokens (providers.cursor.allowPaidModels is true)`));
+        io.write(row(label, `${tag} ${where} is outside the Cursor base pool and can incur charges on your Cursor account`));
         break;
 
       case "preview_only":

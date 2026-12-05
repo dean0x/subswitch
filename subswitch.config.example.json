@@ -63,7 +63,7 @@
       "allowInsecureBaseUrl": false
     },
     "cursor": {
-      "allowPaidModels": false,
+      "allowPaidModels": true,
       "requestTimeoutMs": 600000,
       "streamIdleTimeoutMs": 300000,
       "maxRunOutputTokens": 32000,

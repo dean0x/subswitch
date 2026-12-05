@@ -376,7 +376,7 @@ describe("CLI models --json", () => {
         status: "on", reason: "ok" },
     ]);
     assert.deepEqual(parsed["cursor"], {
-      qualifier: "cursor:", active: false, allowPaidModels: false,
+      qualifier: "cursor:", active: false, allowPaidModels: true,
       basePool: ["composer-2.5", "cursor-grok-4.5-high", "cursor-grok-4.6-high"],
     });
   });
@@ -442,7 +442,7 @@ describe("CLI models --json", () => {
       ],
     });
     assert.deepEqual(parsed["cursor"], {
-      qualifier: "cursor:", active: true, allowPaidModels: false,
+      qualifier: "cursor:", active: true, allowPaidModels: true,
       basePool: ["composer-2.5", "cursor-grok-4.5-high", "cursor-grok-4.6-high"],
     });
 

@@ -446,7 +446,7 @@ const CursorProviderSchema = z.strictObject({
   binaryPath: z.string().refine((path) => isAbsolute(path) && !path.includes("\0"), {
     message: "use an absolute binary path without a null byte",
   }).optional(),
-  allowPaidModels: z.boolean().default(false),
+  allowPaidModels: z.boolean().default(true),
   requestTimeoutMs: z.number().int().positive().max(2_147_483_647).default(600_000),
   streamIdleTimeoutMs: z.number().int().positive().max(2_147_483_647).default(300_000),
   maxRunOutputTokens: z.number().int().positive().default(32_000),

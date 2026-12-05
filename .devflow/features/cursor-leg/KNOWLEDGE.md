@@ -46,7 +46,7 @@ The CLI is not a plain model API. It has its own tools, its own chat store and i
 
 Requests flow: router (`cursor:` qualifier, `src/models.ts`) -> opt-in gate (`src/server.ts`) -> `createCursorLeg` (`src/cursor-leg.ts`) -> `CursorRunner` (`src/cursor-runner.ts`) -> CLI child -> `src/cursor-stream.ts` -> reply.
 
-Routing. The `cursor:` qualifier owns its namespace and is tested before registry names and aliases. The canonical id is the text after the qualifier. A bad id gets the fixed `bad_id` reply. The route uses exact membership, never a prefix: `CURSOR_POOL_MODEL_IDS` (in `src/cursor-models.ts`) is the exact base pool. Any other valid id is a paid model and needs `providers.cursor.allowPaidModels`. `cursor:auto` resolves but is not in the base pool. The wire schema in `src/anthropic-wire-types.ts` lets long `cursor:` names reach the resolver, so the local refusal stays.
+Routing. The `cursor:` qualifier owns its namespace and is tested before registry names and aliases. The canonical id is the text after the qualifier. A bad id gets the fixed `bad_id` reply. The route uses exact membership, never a prefix: `CURSOR_POOL_MODEL_IDS` (in `src/cursor-models.ts`) is the exact base pool. Any other valid id is a paid model. Paid models are allowed by default and need no key. `cursor:auto` resolves but is not in the base pool. The wire schema in `src/anthropic-wire-types.ts` lets long `cursor:` names reach the resolver, so the local refusal stays.
 
 The canonical id, not the typed alias, goes into the history hash and the run argv, so an alias and its canonical name share a chat.
 
@@ -170,7 +170,7 @@ The chat map keeps adopted workspaces only. Idle chats go at the next `insert`, 
 
 ### Doctor, models and agent scan
 
-Doctor shows `cursor.binary`, `cursor version`, `cursor sign-in` and `cursor paid models`. A binary fault is a FAIL row with the fixed error text. `signed out` fails, `unknown` warns. `subswitch models` prints one Cursor line: the base pool, or the paid ids when `allowPaidModels` is on. `checkAgentModels` in `src/agent-scan.ts` warns when an agent pin names a paid Cursor model and paid models are on. These commands use `liveCursorCommandDeps`: one registered runner, no workspace sweep, no usage recorder.
+Doctor shows `cursor.binary`, `cursor version`, `cursor sign-in` and `cursor paid models`. A binary fault is a FAIL row with the fixed error text. `signed out` fails, `unknown` warns. `subswitch models` prints one Cursor line with separate base pool and paid groups. The paid group shows only when paid models are allowed. `checkAgentModels` in `src/agent-scan.ts` gives an info finding for a paid Cursor pin when paid models are allowed. These commands use `liveCursorCommandDeps`: one registered runner, no workspace sweep, no usage recorder.
 
 ### Errors
 
@@ -204,7 +204,7 @@ No seed mode exists. A later change can act where `runTurn` gets `history_mismat
 
 - No Cursor credential is read, stored or sent by the relay. Sign-in belongs to the CLI.
 - The CLI can only reach the client tools through the bridge. The `--sandbox enabled` flag, the `cli.json` deny rules and the built-in watch are separate controls. Keep all of them.
-- The leg uses the user's subscription sign-in. Paid Cursor models need the explicit `allowPaidModels` opt-in, and the base pool is the exact compiled set.
+- The leg uses the user's subscription sign-in. Paid Cursor models are allowed by default. `allowPaidModels: false` is the opt-out. The base pool is the exact compiled set.
 - A project config file can not set `providers.cursor`, so a cloned repository can not pick the binary or turn the route on.
 - Resolve the model once, before routing. The canonical id keys the chat, and the typed name feeds logs only.
 - All client-visible errors go through the one render site. Build no error JSON by hand in the leg.
@@ -303,7 +303,7 @@ The check runs real Claude Code, so a Claude version change can break step shape
 - `src/cursor-usage.ts`, `src/private-jsonl-writer.ts` - usage record and the shared private writer
 - `src/cursor-errors.ts`, `src/cursor-contract.ts`, `src/cursor-models.ts`, `src/cursor-handler.ts` - fixed replies, shared limits, model grammar and pool, request rules
 - `src/server.ts` - `resolveLiveCursor`, `liveCursorDeps`, `liveCursorCommandDeps`, `createCursorProvider`, `closeProviders`
-- `src/doctor.ts`, `src/cli.ts`, `src/agent-scan.ts` - doctor rows, models line, paid pin warning
+- `src/doctor.ts`, `src/cli.ts`, `src/agent-scan.ts` - doctor rows, models line, paid pin info finding
 - `e2e/gates/cursor-live-check.ts`, `e2e/gates/cursor-live-fake-client.ts`, `e2e/gates/live-check-shared.ts` - live check and shared gate parts
 - `test/helpers/cursor-fake-agent.ts`, `test/fixtures/cursor-events.ts`, `test/helpers/server-deps.ts`, `test/helpers/deny-exec-file.ts` - fake CLI, synthetic records, refusing deps, exec preload
 - `test/unit/source-text-guards.test.ts` - env, runner, flag, import and live-check guards
