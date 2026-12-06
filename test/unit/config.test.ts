@@ -45,6 +45,63 @@ const missingFile = (): never => {
   throw error;
 };
 
+describe("hints schema", () => {
+  const loadHints = (hints: unknown) => loadConfig({
+    configPath: "/fixture/selected/subswitch.json",
+    readFile: () => JSON.stringify({ hints }),
+  });
+
+  it("leaves the hint unset when the block is empty", () => {
+    const result = loadHints({});
+    assert.ok(result.ok, result.ok ? "" : result.error.message);
+    assert.equal(result.value.config.hints?.notEnabled, undefined);
+  });
+
+  for (const [name, notEnabled] of [
+    ["one character", "é"],
+    ["200 Unicode characters", "𐐀".repeat(200)],
+    ["{id} placeholders", "Sélectionnez {id} pour activer {id}."],
+  ]) {
+    it(`preserves a hint with ${name}`, () => {
+      const result = loadHints({ notEnabled });
+      assert.ok(result.ok, result.ok ? "" : result.error.message);
+      assert.equal(result.value.config.hints?.notEnabled, notEnabled);
+    });
+  }
+
+  const rejectedHints = [
+    ["an empty hint", ""],
+    ["over 200 characters", "é".repeat(201)],
+    ["a Cc character", `fixture hint text${String.fromCodePoint(0x001b)}`],
+    ["a Cf character", `fixture hint text${String.fromCodePoint(0x200b)}`],
+    ["a Zl character", `fixture hint text${String.fromCodePoint(0x2028)}`],
+    ["a Zp character", `fixture hint text${String.fromCodePoint(0x2029)}`],
+    ["a Cs character", `fixture hint text${String.fromCodePoint(0xd800)}`],
+    ["an unknown placeholder", "fixture hint text {model}"],
+    ["nested braces", "{{id}}"],
+    ["an unmatched opening brace", "{id"],
+    ["an unmatched closing brace", "id}"],
+    ["a non-string hint", 123],
+  ] as const;
+  for (const [name, notEnabled] of rejectedHints) {
+    it(`rejects ${name} without echoing hint text`, () => {
+      const result = loadHints({ notEnabled });
+      assert.ok(!result.ok);
+      assert.equal(result.error.reason, "schema");
+      assert.match(result.error.message, /^invalid config: hints\.notEnabled:/);
+      assert.doesNotMatch(result.error.message, /fixture hint text/);
+    });
+  }
+
+  it("rejects unknown keys in the hints block without echoing them", () => {
+    const result = loadHints({ "fixture hint text": "a value" });
+    assert.ok(!result.ok);
+    assert.equal(result.error.reason, "schema");
+    assert.match(result.error.message, /^invalid config: hints:/);
+    assert.doesNotMatch(result.error.message, /fixture hint text/);
+  });
+});
+
 describe("modelRedirects config sources", () => {
   const projectDir = "/fixture/project";
   const projectPath = `${projectDir}/subswitch.config.json`;
@@ -1860,6 +1917,35 @@ describe("a project config can not change sign-in addresses or credential files"
       readFile: path => Object.hasOwn(files, path) ? JSON.stringify(files[path]) : missingFile(),
       ...options,
     });
+
+  for (const [name, hints] of [
+    ["set", { notEnabled: "fixture hint text {id}" }],
+    ["empty", {}],
+    ["null", null],
+  ] as const) {
+    it(`refuses the whole hints key in a project config when ${name}`, () => {
+      const result = loadFiles({ [projectPath]: { hints } });
+      assert.ok(!result.ok, "a project hints key must fail the load");
+      assert.equal(result.error.reason, "schema");
+      assert.match(result.error.message, /^hints not allowed in project configuration/);
+      assert.doesNotMatch(result.error.message, /fixture hint text/);
+    });
+  }
+
+  it("accepts hints from the user config while project settings still merge", () => {
+    const notEnabled = "Activez {id}.";
+    const result = loadFiles({ [userPath]: { hints: { notEnabled } }, [projectPath]: { port: 4567 } });
+    assert.ok(result.ok, result.ok ? "" : result.error.message);
+    assert.equal(result.value.config.hints?.notEnabled, notEnabled);
+    assert.equal(result.value.config.port, 4567);
+  });
+
+  it("accepts hints from the file selected with SUBSWITCH_CONFIG", () => {
+    const notEnabled = "Activez {id}.";
+    const result = loadFiles({ [explicitPath]: { hints: { notEnabled } } }, { env: { SUBSWITCH_CONFIG: explicitPath } });
+    assert.ok(result.ok, result.ok ? "" : result.error.message);
+    assert.equal(result.value.config.hints?.notEnabled, notEnabled);
+  });
 
   for (const { group, entries } of refusedKeyGroups) {
     describe(`${group} refused keys`, () => {
