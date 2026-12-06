@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
 import { z } from "zod";
@@ -95,7 +95,14 @@ it("reads the default Kimi record with no provider blocks and makes no Keychain 
   await writeFile(path, JSON.stringify(credential), { mode: 0o600 });
   await configure({ codexIngress: {} });
   const check = { recordFsUnder: home, env: { SUBSWITCH_TEST_DOCTOR_JSON: "linux" } };
+  // Exclude access times. A read can change them without a write.
+  const storeState = async () => Promise.all(["", ...(await readdir(home, { recursive: true })).sort()].map(async (entry) => {
+    const { ino, ctimeNs, mtimeNs } = await lstat(join(home, entry), { bigint: true });
+    return { entry, ino, ctimeNs, mtimeNs };
+  }));
+  const before = await storeState();
   const result = await runCliChild(folders, args, check);
+  assert.deepEqual(await storeState(), before, "The report must leave the Kimi store unchanged");
   assert.deepEqual(report(result).providers, [row("codex", true, "signed_out"), row("together", false, "not_checked"),
     row("kimi", false, "signed_in", new Date(expires_at * 1000).toISOString(), true),
     row("gemini", false, "unknown"), row("cursor", false, "unknown")]);
@@ -104,7 +111,12 @@ it("reads the default Kimi record with no provider blocks and makes no Keychain 
   assert.ok(!calls.some(line => /^(network|execFile) /.test(line) || line.includes(".mkdir") || line.includes("/oauth/")));
   for (const text of [home, fakeAccess, fakeRefresh]) assert.ok(!(result.stdout + result.stderr).includes(text));
   await writeFile(path, JSON.stringify({ ...credential, access_token: "", refresh_token: "" }));
+  const revoked = await storeState();
   assert.deepEqual(report(await runCliChild(folders, args, check)).providers[2], row("kimi", false, "expired"));
+  assert.deepEqual(await storeState(), revoked);
+  await rm(home, { recursive: true });
+  assert.deepEqual(report(await runCliChild(folders, args, check)).providers[2], row("kimi", false, "signed_out"));
+  await assert.rejects(lstat(home), { code: "ENOENT" });
 });
 
 it("reports unknown if a bounded Codex read does not finish", async (t) => {
