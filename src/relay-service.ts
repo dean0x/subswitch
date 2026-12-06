@@ -118,8 +118,8 @@ function readOwnedFile(path: string, uid: number, limit: number): Result<string 
   }
 }
 
-function checkServiceParents(path: string, uid: number): boolean {
-  if (path.length >= MAX_PATH_LENGTH) return false;
+export function checkServiceParents(path: string, uid: number): boolean {
+  if (path.length >= MAX_PATH_LENGTH || !safePath(path)) return false;
   try {
     // Check from the root down, before the next lookup can follow a link.
     let folder = "/";

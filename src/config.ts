@@ -1252,6 +1252,27 @@ export const userConfigPath = (env: Record<string, string | undefined> = process
   return join(xdgBaseDir(env["XDG_CONFIG_HOME"], join(homeDir, ".config")), "subswitch", "config.json");
 };
 
+export type ConfigCandidatePaths = readonly [primary: string] | readonly [primary: string, user: string];
+
+type ConfigCandidates =
+  | { readonly kind: "explicit" | "user"; readonly paths: readonly [string] }
+  | { readonly kind: "project"; readonly paths: ConfigCandidatePaths };
+
+/** Select the paths for both the start loader and the reload checks. */
+export function resolveConfigCandidates(options: LoadConfigOptions = {}): ConfigCandidates {
+  if (options.configPath !== undefined) return { kind: "explicit", paths: [options.configPath] };
+  const env = options.env ?? process.env;
+  const explicit = env["SUBSWITCH_CONFIG"];
+  if (explicit !== undefined && explicit !== "") {
+    return { kind: "explicit", paths: [expandHome(explicit)] };
+  }
+  const project = join(options.cwd ?? process.cwd(), "subswitch.config.json");
+  if (options.globalConfigPath === false) return { kind: "project", paths: [project] };
+  const user = options.globalConfigPath ?? userConfigPath(env, options.homeDir);
+  if (user === project) return { kind: "user", paths: [user] };
+  return { kind: "project", paths: [project, user] };
+}
+
 /** Own properties only; arrays and scalars replace, nested configuration objects merge. */
 export function mergeConfigObjects(base: Record<string, unknown>, overlay: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries([...new Set([...Object.keys(base), ...Object.keys(overlay)])].map(key => {
@@ -1394,26 +1415,15 @@ const modelRedirectCollisions = (config: Config): readonly string[] => {
 export const loadConfig = (options: LoadConfigOptions = {}): Result<LoadConfigResult, LoadConfigError> => {
   const env = options.env ?? process.env;
 
-  let resolvedPath: string;
-  let isExplicit: boolean;
-
-  if (options.configPath !== undefined) {
-    resolvedPath = options.configPath;
-    isExplicit = true;
-  } else if (env["SUBSWITCH_CONFIG"] !== undefined && env["SUBSWITCH_CONFIG"] !== "") {
-    resolvedPath = expandHome(env["SUBSWITCH_CONFIG"]);
-    isExplicit = true;
-  } else {
-    resolvedPath = join(options.cwd ?? process.cwd(), "subswitch.config.json");
-    isExplicit = false;
-  }
+  const { kind, paths: [resolvedPath, globalPath] } = resolveConfigCandidates(options);
+  const isProject = kind === "project";
 
   const file = readConfigText(resolvedPath, options.readFile);
   if (!file.ok) {
     return err({ kind: "translate", reason: file.error.reason, message: `failed to read config at ${resolvedPath}: ${file.error.message}` });
   }
   const fileFound = file.value !== undefined;
-  if (!fileFound && isExplicit) {
+  if (!fileFound && kind === "explicit") {
     return err({ kind: "translate", reason: "read", message: `config file not found at ${resolvedPath}` });
   }
 
@@ -1430,9 +1440,6 @@ export const loadConfig = (options: LoadConfigOptions = {}): Result<LoadConfigRe
     }
   }
 
-  const globalPath = options.globalConfigPath === false ? undefined :
-    options.globalConfigPath ?? userConfigPath(env, options.homeDir);
-  const isProject = !isExplicit && resolvedPath !== globalPath;
   if (isProject && isPlainObject(raw)) {
     const project = raw;
     const matched = PROJECT_REFUSED_KEYS.filter(path => hasOwnPath(project, path));
@@ -1454,7 +1461,7 @@ export const loadConfig = (options: LoadConfigOptions = {}): Result<LoadConfigRe
     raw = Object.fromEntries(Object.entries(raw).filter(([key]) => key !== "port"));
   }
   let loadedGlobal: string | undefined;
-  if (!isExplicit && globalPath !== undefined && globalPath !== resolvedPath) {
+  if (globalPath !== undefined) {
     const globalFile = readConfigText(globalPath, options.readFile);
     if (!globalFile.ok) {
       return err({ kind: "translate", reason: globalFile.error.reason, message: `cannot read user configuration at ${globalPath}` });
