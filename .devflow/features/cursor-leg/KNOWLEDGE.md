@@ -48,7 +48,7 @@ Requests flow: router (`cursor:` qualifier, `src/models.ts`) -> opt-in gate (`sr
 
 Routing. The `cursor:` qualifier owns its namespace and is tested before registry names and aliases. The canonical id is the text after the qualifier. A bad id gets the fixed `bad_id` reply. The route uses exact membership, never a prefix: `CURSOR_POOL_MODEL_IDS` (in `src/cursor-models.ts`) is the exact base pool. Any other valid id is a paid model. Paid models are allowed by default and need no key. `cursor:auto` resolves but is not in the base pool. The wire schema in `src/anthropic-wire-types.ts` lets long `cursor:` names reach the resolver, so the local refusal stays.
 
-The canonical id, not the typed alias, goes into the history hash and the run argv, so an alias and its canonical name share a chat.
+The canonical ID goes into the history hash and the CLI arguments.
 
 Sign-in. The relay checks the `system/init` event of every run: `apiKeySource` must be `login`, else the run fails with `sign_in_source`. Doctor shows the sign-in state from `status` output (`Logged in` or `Not logged in`; any other text is a warning).
 

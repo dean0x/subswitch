@@ -28,8 +28,8 @@ permissions, and execution loop.
   your Kimi CLI. Claude Code is the only supported client for this route; the Codex
   client integration does not route to Kimi. See [Kimi Code](#kimi-code-kimi-cli-sign-in).
 - **Claude Code → Cursor CLI (opt-in):** `cursor:<model-id>` uses your Cursor CLI
-  sign-in when your user config has a `providers.cursor` block. Models outside the
-  base pool need a separate opt-in. See [Cursor (CLI)](#cursor-cli).
+  sign-in when your user config has a `providers.cursor` block. With that block, paid models
+  are allowed by default and can incur charges. See [Cursor (CLI)](#cursor-cli).
 - **Codex → Claude:** registered Claude models and aliases are translated to
   Messages. OpenAI models continue to OpenAI. Reverse-enabled sessions adapt the
   collaboration namespace so cross-provider task messages are readable.
@@ -1226,9 +1226,10 @@ the provider still determines model availability and account access. Run
 
 **Family aliases** let you select the newest stable, non-retired generation in your SubSwitch registry. Upgrading SubSwitch advances these defaults without editing agents.
 The proxy does not poll provider catalogs or guess future model IDs at startup.
-Config aliases override family defaults, and exact canonical IDs stay pinned.
+With default routing, each bare name selects its target in the table.
+A configured alias of the same name wins over a bare family. Exact model IDs stay pinned.
 
-The table gives the default targets. The Codex and Claude rows, except `terra`, match the
+The Codex and Claude rows, except `terra`, match the
 [Codex catalog](https://learn.chatgpt.com/docs/models) and [Claude catalog](https://platform.claude.com/docs/en/models/overview) as of 2026-11-18.
 
 | Client | Agent model | Default upstream model |

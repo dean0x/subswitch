@@ -14,12 +14,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- `terra` and `codex:terra` now select `gpt-6.1-terra`. It passed the live tool round trip on 2026-12-06 with the default user agent, `codex_cli_rs/0.144.6`.
+- By default, `terra` and `codex:terra` now select `gpt-6.1-terra`. It passed the live tool round trip on 2026-12-06 with the default user agent, `codex_cli_rs/0.144.6`.
 - Retire `gpt-5.6-sol` and `gpt-5.6-terra` because the Codex picker removed them on 2026-12-02. Both completed a live request on 2026-12-06. Exact IDs and `codex:` pins still route to Codex. `models --json` marks both IDs as retired.
 - A `primary` rule with both `codex:terra` and `codex:gpt-6.1-terra` now fails at startup: `modelRedirects.<source>.fallbacks.1: duplicate fallback target`. Remove one of the two targets.
 - A named redirect source that uses one of the five short names now fails to load: `modelRedirects.<name>: source collides with routing name <provider>:<id>`. Rename the redirect source and update the agent that uses it.
 - A `codexIngress.claude.aliases` key that uses one of the five short names now fails to load: `Claude aliases must target claude-* IDs and must not claim OpenAI model names`. Rename the alias key and update the agent that uses it.
 - By default, bare `kimi` and `kimi-highspeed` select Kimi models `k3.1-pro` and `k3.1-pro-highspeed`. Bare `hydrogen`, `neon` and `carbon` select Google models `gemini-4-hydrogen-high`, `gemini-4-neon-high` and `gemini-4-carbon-high`. Without the provider block, the relay returns a local 400 (`Kimi is not turned on. ...` or `Gemini is not turned on. ...`). Add the provider block to use the new target. To keep the request on Claude, use a Claude model ID instead.
+  A configured alias of the same name wins over a bare family.
 - Paid Cursor models are allowed by default (`providers.cursor.allowPaidModels` now defaults to `true`).
   A Cursor block with no `allowPaidModels` key now sends requests for models outside the base pool to the Cursor CLI.
   These requests can incur charges on your Cursor account.
