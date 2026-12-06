@@ -4,26 +4,25 @@
  *   npm run probe:kimi -- --dry-run --evidence-root <absolute folder>
  *   npm run probe:kimi -- --live --evidence-root <absolute folder>
  *
- * Run it from the repository root. For the live check, set `SUBSWITCH_CONFIG` to a scratch
- * file with a free port in both Terminal windows. The relay stays up on its own port.
+ * Run the check from the repository root. For live mode, set `SUBSWITCH_CONFIG` to a
+ * scratch file with a free port. The relay stays up on its own port.
  * Only the owner runs the live mode, in his own Terminal, after a passing dry run.
  * The live mode refuses under CI, without a TTY on stdin and stdout, and
  * without the typed cap phrase. The dry run skips that gate and the cooldown. It uses a
  * temporary home, a free port, a fabricated Kimi sign-in and in-process fake upstreams.
  *
  * Both modes run these steps:
- * 1. Check the folders and the hosts, stat the Kimi sign-in file, and load the selected
- *    configuration as `run-action` does. That configuration must have no providers.kimi
- *    block. The opt-in block exists only in the in-process configuration of the check, so
- *    a client that does not attach gets the fixed "not turned on" error.
+ * 1. Check the folders and hosts. Load the selected config as `run-action` does. In live
+ *    mode, check the default user config too. Refuse a `providers.kimi` block in either file.
+ *    Only the in-process config of the check has the opt-in block. Stat the Kimi sign-in file.
  * 2. Start the capped proxy on the configured port. Each Kimi request goes through
  *    providerDeps.kimi.fetch, which reserves a cap before it sends. Each Claude request goes
  *    through the capped Anthropic forwarder, and each loopback call through the capped
  *    request listener.
  * 3. Probe layer: plain HTTP requests to the proxy. No Claude Code process.
- * 4. Wait the cooldown, publish the action control file and print the client commands.
- *    Live: run the printed live command in a second Terminal. Dry run: the check runs the
- *    printed dry-run command. Both start the client in a new folder with only package.json.
+ * 4. Wait the cooldown. Publish the action control file. Print the client command.
+ *    In live mode, run the printed command in a second Terminal. It sets `SUBSWITCH_CONFIG`.
+ *    In dry mode, the check starts the client. Both modes use a new folder with only package.json.
  * 5. Remove the control file and client folder, stop the proxy, and write report.json with fixed fields only
  *    to a new dated folder under the evidence root.
  *
@@ -31,15 +30,15 @@
  * force one. The dry run makes its fabricated sign-in due, so it runs the renewal.
  */
 import { randomUUID } from "node:crypto";
-import type { Stats } from "node:fs";
+import { readFileSync, type Stats } from "node:fs";
 import { lstat, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { AnthropicForwarder, ForwardedBody } from "../../src/anthropic-passthrough.js";
-import { DEFAULT_PORT, loadConfig, type LoadConfigResult } from "../../src/config.js";
+import { DEFAULT_PORT, loadConfig, userConfigPath, type LoadConfigResult } from "../../src/config.js";
 import { toAnthropicErrorBody, type ProxyError } from "../../src/errors.js";
 import { KIMI_REGION_TABLE } from "../../src/kimi-constants.js";
 import { KIMI_ERRORS, type KimiErrorCode } from "../../src/kimi-errors.js";
@@ -94,7 +93,7 @@ const MODES = ["dry-run", "live"] as const;
 const CAP_CODES = ["broken_cap", "cost_cap", "request_cap"] as const;
 const REFUSAL_CODES = [...CAP_CODES, "unknown_destination", "invalid_body", "unexpected_model", "unexpected_request",
   "refused_route", "reply_timeout"] as const;
-const FAILURE_CODES = ["repo_root_required", "evidence_root_invalid", "host_mismatch", "user_config_invalid",
+const FAILURE_CODES = ["repo_root_required", "evidence_root_invalid", "host_mismatch", "scratch_config_required", "user_config_invalid",
   "user_config_has_kimi_block", "dry_run_port_refused", "kimi_sign_in_missing", "evidence_dir_exists", "config_failed",
   "server_failed", "listen_failed", "probe_failed", "renewal_missing", "renewal_failed", "control_failed", "client_folder_failed", "attach_failed",
   "session_timeout", "action_not_completed", "no_session_requests", "session_error_reply", "no_kimi_session_dispatch",
@@ -455,11 +454,12 @@ const capInbound = (server: Server, ledger: CapLedger, session: Session): boolea
 // The user configuration (opt-in only in the check)
 // ---------------------------------------------------------------------------
 
-/** The port of the user configuration that `run-action` loads. A providers.kimi block there stops the check. */
-export function checkUserConfig(loaded: Result<LoadConfigResult, ProxyError>): Result<{ readonly port: number }, FailureCode> {
+/** Refuse a providers.kimi block in a config that `run-action` can load. */
+export function checkUserConfig(loaded: Result<LoadConfigResult, ProxyError>):
+  Result<{ readonly port: number; readonly configPath: string }, FailureCode> {
   if (!loaded.ok) return err("user_config_invalid");
   if (loaded.value.configuredProviders.has("kimi")) return err("user_config_has_kimi_block");
-  return ok({ port: loaded.value.config.port });
+  return ok({ port: loaded.value.config.port, configPath: loaded.value.configPath });
 }
 
 // ---------------------------------------------------------------------------
@@ -482,8 +482,13 @@ const liveCommand = (model: ProbeModel): readonly string[] => [...RUN_ACTION, "c
   "Delegate once to kimi_probe. Return its exact answer. Do not read the file yourself."];
 
 const shellWord = (word: string): string => /^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`;
-const renderCommand = (folder: string, argv: readonly string[]): string =>
-  `(cd ${shellWord(folder)} && ${[...Object.entries(CLIENT_ENV).map(([name, value]) => `${name}=${value}`), ...argv.map(shellWord)].join(" ")})`;
+const renderCommand = (folder: string, argv: readonly string[], env: Readonly<Record<string, string>> = CLIENT_ENV): string =>
+  `(cd ${shellWord(folder)} && ${[...Object.entries(env).map(([name, value]) => `${name}=${shellWord(value)}`), ...argv.map(shellWord)].join(" ")})`;
+
+export const renderLiveCommand = (folder: string, configPath: string, model: ProbeModel): string =>
+  renderCommand(folder, liveCommand(model), {
+    ...CLIENT_ENV, SUBSWITCH_CONFIG: isAbsolute(configPath) ? configPath : `${REPO_ROOT}/${configPath}`,
+  });
 
 // ---------------------------------------------------------------------------
 // Sites: the live home, or a fabricated one with fake upstreams
@@ -611,9 +616,21 @@ function openLiveSite(scratch: string, model: ProbeModel): Site {
 interface Start {
   /** The configured port in live mode. 0 in the dry run: the system gives a free port when the proxy listens. */
   readonly port: number;
+  readonly configPath: string;
   readonly evidenceDir: string;
   readonly signIn: Stats;
 }
+
+const checkDefaultUserConfig = (site: Site) => checkUserConfig(loadConfig({
+  configPath: userConfigPath(site.env, site.home), env: {}, globalConfigPath: false,
+  readFile(path) {
+    try { return readFileSync(path, "utf8"); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return "{}";
+      throw error;
+    }
+  },
+}));
 
 const sameRealPath = async (left: string, right: string): Promise<boolean> => {
   try { return await realpath(left) === await realpath(right); } catch { return false; }
@@ -624,15 +641,20 @@ async function preflight(args: LiveArguments, site: Site, startedAt: string): Pr
   if (!await privateFolder(args.evidenceRoot)) return err("evidence_root_invalid");
   const region = KIMI_REGION_TABLE.global;
   if (region.baseUrl !== KIMI_API || region.oauthTokenUrl !== KIMI_TOKEN_URL) return err("host_mismatch");
-  const user = checkUserConfig(loadConfig({ env: site.env, homeDir: site.home, cwd: REPO_ROOT, allowProjectPort: false }));
-  if (!user.ok) return user;
+  if (site.mode === "live") {
+    if (!site.env["SUBSWITCH_CONFIG"]) return err("scratch_config_required");
+    const user = checkDefaultUserConfig(site);
+    if (!user.ok) return user;
+  }
+  const selected = checkUserConfig(loadConfig({ env: site.env, homeDir: site.home, cwd: REPO_ROOT, allowProjectPort: false }));
+  if (!selected.ok) return selected;
   // A stat only. The Kimi sign-in store reads the file when the first Kimi request needs it.
   const signIn = await lstat(site.kimiAuthFile).catch(() => undefined);
   if (signIn?.isFile() !== true) return err("kimi_sign_in_missing");
   // The new dated folder is the one-run guard: mkdir fails when it exists.
   const evidenceDir = join(args.evidenceRoot, `kimi-${site.mode}-${startedAt.replaceAll(/[:.]/g, "-")}`);
   try { await mkdir(evidenceDir, { mode: 0o700 }); } catch { return err("evidence_dir_exists"); }
-  return ok({ port: site.mode === "dry-run" ? 0 : user.value.port, evidenceDir, signIn });
+  return ok({ ...selected.value, port: site.mode === "dry-run" ? 0 : selected.value.port, evidenceDir, signIn });
 }
 
 // ---------------------------------------------------------------------------
@@ -860,10 +882,13 @@ async function exercise(site: Site, start: Start, ledger: CapLedger, out: (line:
           }
           if (ledger.failure === undefined) {
             out(`Client folder: ${folder.value}`);
-            out(`  dry run: ${renderCommand(folder.value, dryRunCommand(site.model))}`);
-            out(`  live:    ${renderCommand(folder.value, liveCommand(site.model))}`);
-            out(site.mode === "live" ? `Run the live command in a second Terminal now. The check waits up to ${LIVE_SESSION_MS / 60_000} min.`
-              : "The dry run now runs the dry-run command itself.");
+            if (site.mode === "live") {
+              out(`  live:    ${renderLiveCommand(folder.value, start.configPath, site.model)}`);
+              out(`Run the live command in a second Terminal now. The check waits up to ${LIVE_SESSION_MS / 60_000} min.`);
+            } else {
+              out(`  dry run: ${renderCommand(folder.value, dryRunCommand(site.model))}`);
+              out("The dry run now runs the dry-run command itself.");
+            }
             const ended = waitForEnd(session, site.sessionTimeoutMs, ledger.stop.signal);
             const attached = await site.attach(folder.value, ledger.stop.signal, out);
             if (!attached) ledger.fail("attach_failed");

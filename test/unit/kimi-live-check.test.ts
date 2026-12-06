@@ -7,8 +7,9 @@ import assert from "node:assert/strict";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { createServer, Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { describe, it, type TestContext } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { actionsDirectory, freePort } from "../../e2e/gates/live-check-shared.js";
 import { DEFAULT_PORT, loadConfig, userConfigPath } from "../../src/config.js";
@@ -21,7 +22,8 @@ import {
   cappedClaudeForwarder, cappedKimiFetch, checkEvidence, checkUserConfig, emptyCounts, liveGate, main, parseArguments,
   reserveDispatch, verdict, type Counts, type Evidence, type Exercise, type GateIO, type DispatchKind, type LiveArguments,
 } from "../../e2e/gates/kimi-live-check.js";
-import { cliChildFolders, runCliChild } from "../helpers/cli-child.js";
+import { nativeProcess } from "../../e2e/gates/native-process.js";
+import { cliChildFolders } from "../helpers/cli-child.js";
 
 const ROOT = "/fabricated/evidence";
 
@@ -277,6 +279,18 @@ describe("Kimi live check: the capped Kimi fetch", () => {
     assert.equal(calls.length, 1);
   });
 
+  it("records a reply timeout when the transport rejects before headers", async () => {
+    const ledger = new CapLedger();
+    const send = cappedKimiFetch(ledger, async (_url, init) => {
+      const signal = init?.signal;
+      assert.ok(signal);
+      await sleep(1000, undefined, { signal });
+      assert.fail("The transport must abort before it returns headers");
+    }, undefined, { timeoutMs: 30 });
+    await assert.rejects(send(KIMI_MESSAGES_URL, post(body())), { message: "reply_timeout" });
+    assert.deepEqual(ledger.refusals, ["reply_timeout"]);
+  });
+
   const replyBytes = 1024 * 1024;
   for (const variant of ["exact", "over", "stall"] as const) {
     it(`checks the Kimi reply cutoff: ${variant}`, async () => {
@@ -483,7 +497,9 @@ describe("Kimi live check: the user config", () => {
   });
 
   it("takes the port from a user config without the block", () => {
-    assert.deepEqual(checkUserConfig(loaded(JSON.stringify({ port: 4999 }))), { ok: true, value: { port: 4999 } });
+    assert.deepEqual(checkUserConfig(loaded(JSON.stringify({ port: 4999 }))), {
+      ok: true, value: { port: 4999, configPath: `${HOME}/.config/subswitch/config.json` },
+    });
   });
 
   it("refuses a user config that does not load", () => {
@@ -505,7 +521,7 @@ describe("Kimi live check: the user config", () => {
 
   const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
 
-  it("uses the scratch port in live setup with or without a Kimi block in the user file", async (t) => {
+  it("binds the scratch port only when an explicit config exists and neither config has a Kimi block", async (t) => {
     const { folders: { home }, env, port, userFile } = await scratchConfig(t);
     const signIn = join(home, ".kimi-code", "credentials", KIMI_REGION_TABLE.global.credentialFile);
     await mkdir(dirname(signIn), { recursive: true });
@@ -523,37 +539,49 @@ describe("Kimi live check: the user config", () => {
       this.emit("error", new Error("test bind refused"));
       return this;
     });
-    for (const [folder, userConfig] of [
-      ["plain", { port: DEFAULT_PORT }],
-      ["kimi", { port: DEFAULT_PORT, providers: { kimi: {} } }],
-    ] as const) {
-      const evidenceRoot = join(home, folder);
+    const runSetup = async (label: string): Promise<string> => {
+      const evidenceRoot = join(home, label);
       await mkdir(evidenceRoot, { mode: 0o700 });
-      await writeFile(userFile, JSON.stringify(userConfig));
-      assert.deepEqual(checkUserConfig(loadConfig({ env, homeDir: home, cwd: repoRoot, allowProjectPort: false })),
-        { ok: true, value: { port } });
       const lines: string[] = [];
       assert.equal(await gate.runCheck({ mode: "live", model: PROBE_MODEL, evidenceRoot }, (line) => lines.push(line)), false);
-      assert.match(lines.at(-1) ?? "", /"failure":"listen_failed"/);
-    }
-    assert.deepEqual(ports, [port, port]);
+      return lines.at(-1) ?? "";
+    };
+    await t.test("uses the scratch port", async () => {
+      await writeFile(userFile, JSON.stringify({ port: DEFAULT_PORT }));
+      assert.match(await runSetup("plain"), /"failure":"listen_failed"/);
+      assert.deepEqual(ports, [port]);
+    });
+    await t.test("refuses a Kimi block in the default user config", async () => {
+      await writeFile(userFile, JSON.stringify({ port: DEFAULT_PORT, providers: { kimi: {} } }));
+      assert.equal(await runSetup("default-block"), '{"success":false,"code":"user_config_has_kimi_block"}');
+    });
+    await t.test("refuses a Kimi block in the scratch config", async () => {
+      await writeFile(userFile, JSON.stringify({ port: DEFAULT_PORT }));
+      await writeFile(env.SUBSWITCH_CONFIG, JSON.stringify({ port, providers: { kimi: {} } }));
+      assert.equal(await runSetup("scratch-block"), '{"success":false,"code":"user_config_has_kimi_block"}');
+    });
+    await t.test("refuses when SUBSWITCH_CONFIG is not set", async () => {
+      delete process.env["SUBSWITCH_CONFIG"];
+      assert.equal(await runSetup("missing"), '{"success":false,"code":"scratch_config_required"}');
+    });
+    assert.deepEqual(ports, [port]);
   });
 
-  it("looks up the same action control path in run-action with the same scratch config", async (t) => {
-    const { folders, env, userFile } = await scratchConfig(t);
-    const { home } = folders;
+  it("selects the printed scratch config in a shell without SUBSWITCH_CONFIG", async (t) => {
+    const { folders: { home, configHome }, port, userFile } = await scratchConfig(t);
+    const configPath = join(home, "owner's scratch config.json");
+    await writeFile(configPath, JSON.stringify({ port }));
     await writeFile(userFile, JSON.stringify({ port: DEFAULT_PORT }));
-    const check = checkUserConfig(loadConfig({ env, homeDir: home, cwd: repoRoot, allowProjectPort: false }));
-    assert.ok(check.ok);
     const directory = actionsDirectory(home);
-    const selected = actionControlPath(check.value.port, directory);
+    const selected = actionControlPath(port, directory);
     // Use distinct local refusals. Neither path starts an action or makes a request.
     await mkdir(actionControlPath(DEFAULT_PORT, directory), { recursive: true });
     await mkdir(dirname(selected), { recursive: true });
     await writeFile(selected, "{}", { mode: 0o600 });
-    const result = await runCliChild(folders, ["run-action", "--client", "claude-code", "--", process.execPath, "--version"],
-      { env: { TMPDIR: home } });
-    assert.equal(result.code, 1);
+    const command = gate.renderLiveCommand(home, relative(repoRoot, configPath), PROBE_MODEL);
+    const result = await nativeProcess("/bin/sh", ["-c", command],
+      { cwd: home, env: { HOME: home, XDG_CONFIG_HOME: configHome, TMPDIR: home, PATH: home }, timeoutMs: 5000 });
+    assert.equal(result.code, 1, result.stderr);
     assert.equal(result.stderr.trim(), "subswitch: invalid_action_control_file");
   });
 });

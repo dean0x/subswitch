@@ -5,6 +5,7 @@ import { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { it, type TestContext } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import * as check from "../../e2e/gates/gemini-live-check.js";
 import { DEFAULT_PORT, userConfigPath } from "../../src/config.js";
 import { GEMINI_MODELS } from "../../src/gemini-models.js";
@@ -165,6 +166,60 @@ const usageFrame = (candidatesTokenCount: number, thoughtsTokenCount: number): s
   `data: ${JSON.stringify({ response: { usageMetadata: { candidatesTokenCount, thoughtsTokenCount } } })}\r\n\r\n`;
 const usageReply = (candidates: number, thoughts: number): Response => new Response(usageFrame(candidates, thoughts),
   { headers: { "content-type": "text/event-stream" } });
+
+it("records a Gemini session timeout when the transport rejects before headers", async () => {
+  const [model = ""] = GEMINI_MODELS;
+  const ledger = createLedger();
+  const send = cappedFetch(ledger, () => ({ phase: "session", model, tools: false, deadline: performance.now() + 100 }),
+    async (_url, init) => {
+      const signal = init?.signal;
+      assert.ok(signal);
+      await sleep(1000, undefined, { signal });
+      assert.fail("The transport must abort before it returns headers");
+    });
+  await assert.rejects(send(GENERATE_URL, generateInit(model, 1)), { message: "reply_timeout" });
+  assert.equal(ledger.failure, "reply_timeout");
+});
+
+it("cancels the body of Gemini session headers that arrive after the deadline", async () => {
+  const [model = ""] = GEMINI_MODELS;
+  const ledger = createLedger();
+  let cancelled = false;
+  const body = new ReadableStream({ cancel() { cancelled = true; } });
+  const send = cappedFetch(ledger, () => ({ phase: "session", model, tools: false, deadline: performance.now() + 100 }),
+    async (_url, init) => {
+      const signal = init?.signal;
+      assert.ok(signal);
+      await sleep(1000, undefined, { signal }).catch(() => undefined);
+      assert.equal(signal.aborted, true);
+      return new Response(body);
+    });
+  await assert.rejects(send(GENERATE_URL, generateInit(model, 1)), { message: "reply_timeout" });
+  assert.equal(ledger.failure, "reply_timeout");
+  assert.equal(cancelled, true);
+});
+
+it("preserves a plain 503 reply in a Gemini session", async () => {
+  const [model = ""] = GEMINI_MODELS;
+  const ledger = createLedger();
+  const send = cappedFetch(ledger, () => ({ phase: "session", model, tools: false, deadline: performance.now() + 5000 }),
+    async () => new Response("Unavailable", { status: 503 }));
+  const reply = await send(GENERATE_URL, generateInit(model, 1));
+  assert.equal(reply.status, 503);
+  assert.equal(await reply.text(), "Unavailable");
+  assert.equal(ledger.failure, undefined);
+});
+
+it("stops a Gemini session on a 403 reply with RESOURCE_EXHAUSTED", async () => {
+  const [model = ""] = GEMINI_MODELS;
+  const ledger = createLedger();
+  const send = cappedFetch(ledger, () => ({ phase: "session", model, tools: false, deadline: performance.now() + 5000 }),
+    async () => Response.json({ error: { status: "RESOURCE_EXHAUSTED" } }, { status: 403 }));
+  const reply = await send(GENERATE_URL, generateInit(model, 1));
+  assert.equal(reply.status, 429);
+  assert.equal(ledger.failure, "quota");
+  assert.equal(ledger.signal.aborted, true);
+});
 
 it("states the exact caps in the live phrase", () => {
   assert.equal(LIVE_PHRASE, "start the Gemini live check: 1 loadCodeAssist, 0 onboardUser, " +

@@ -131,15 +131,12 @@ The default uses the original phrase. For either other model, replace `<model>` 
 
 The local byte and time limits apply to Kimi and Claude replies in both modes.
 
-Run the check from the repository root. For the live check, set `SUBSWITCH_CONFIG` to the same
-scratch file in both Terminal windows. Put a free port in that file, for example `{"port":4199}`.
-The relay stays up on its own port.
+Run the check from the repository root. For live mode, set `SUBSWITCH_CONFIG` to a scratch file.
+Put a free port in that file, for example `{"port":4199}`. The relay stays up on its own port.
 
-The check starts a capped SubSwitch proxy in the same process, with the Kimi opt-in block
-only in its own configuration. It refuses to start when the selected configuration has a
-`providers.kimi` block. A block in the default user config does not prevent the use of a
-scratch file without that block. Every upstream request
-reserves a cap before it is sent: 18 Kimi requests, 4608 requested Kimi tokens, 256
+The check refuses to start if either the scratch file or the default user config has a `providers.kimi` block.
+The check starts a capped SubSwitch proxy with the Kimi opt-in block only in its own configuration.
+The proxy reserves a cap before each upstream request: 18 Kimi requests, 4608 requested Kimi tokens, 256
 output tokens per request, 8 Claude requests, 1 sign-in renewal, 32 loopback calls and
 4 MiB per body. Hosts are fixed. The check never sets the Claude Code base URL or
 sign-in variables.
@@ -147,8 +144,9 @@ sign-in variables.
 1. The probe layer sends six plain HTTP requests to the proxy: a stream, a JSON reply, a
    tool call, a tool result, `count_tokens` and a cancelled stream.
 2. The live check waits 75 s. Then it publishes the action control file and prints the
-   `subswitch run-action` command for Claude Code. Run it in a second Terminal. The command
-   starts Claude Code in a new folder that contains only a small `package.json` with a new name for each run.
+   `subswitch run-action` command for Claude Code. Run the full `live:` command in a second Terminal.
+   The command sets `SUBSWITCH_CONFIG` to the absolute path of the scratch file.
+   It starts Claude Code in a new folder that contains only a small `package.json` with a new name for each run.
    The check accepts only the exact Read result from that file during the session.
    The check fails if no Claude Code request goes through the action ingress.
    On exit, the check removes the control file and the client folder.
