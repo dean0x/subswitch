@@ -186,6 +186,13 @@ describe("Kimi registry entries", () => {
     assert.deepEqual(kimiTarget("kimi-highspeed"), { id: "k3.1-pro-highspeed", provider: "kimi", family: "kimi-highspeed" });
   });
 
+  it("reports the generation of each Kimi family member", () => {
+    const rows = buildModelRows(MODEL_REGISTRY, emptyAliases());
+    for (const [id, gen] of [["k3.1-pro", [3, 1]], ["k3.1-pro-highspeed", [3, 1]], ["k3", [3]]] as const) {
+      assert.deepEqual(rows.find(row => row.id === id)?.gen, gen, id);
+    }
+  });
+
   it("resolves kimi to k3 when k3.1-pro retires", () => {
     const registry = MODEL_REGISTRY.filter(({ provider }) => provider === "kimi")
       .map((entry) => entry.id === "k3.1-pro" ? { ...entry, retired: true } : entry);
@@ -240,9 +247,11 @@ describe("Gemini registry", () => {
     for (const id of GEMINI_FAMILY_BY_ID.keys()) assert.ok(GEMINI_MODELS.includes(id), id);
   });
 
-  it("resolves the three Gemini families by bare and qualified name", () => {
+  it("resolves the three Gemini families by bare and qualified name and reports generation 4", () => {
     const { table } = buildRoutingTable(MODEL_REGISTRY, emptyAliases());
+    const rows = buildModelRows(MODEL_REGISTRY, emptyAliases());
     for (const [id, family] of families) {
+      assert.deepEqual(rows.find(row => row.id === id)?.gen, [4], id);
       const target = { id, provider: "gemini", family };
       assert.deepEqual(resolveModel(table, family), { kind: "resolved", target });
       assert.deepEqual(resolveModel(table, `gemini:${family}`), { kind: "resolved", target });

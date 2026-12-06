@@ -50,10 +50,20 @@ const terminalSchema = z.enum(["completed", "incomplete", "failed", "eof"]);
 const nextSchema = z.enum(["row_a", "raised_run", "row_b", "row_c", "stop"]);
 const count = (max: number) => z.number().int().min(0).max(max);
 const mediaTypeSchema = z.string().regex(/^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$/);
+const knownMedia = z.enum([EVENT_STREAM, "application/json", "text/plain", "text/html", "application/octet-stream", "application/problem+json"]);
+const contentTypeSchema = z.union([knownMedia, z.enum(["other", "missing", "invalid"])]);
+// Preserve case and spacing only for known media types and the standard UTF-8 parameter.
+const knownMediaItem = (item: string): boolean => {
+  const [type, ...params] = item.toLowerCase().split(";");
+  if (!knownMedia.safeParse(type?.trim()).success) return false;
+  return params.length === 0 || (params.length === 1 && /^charset *= *(?:utf-8|"utf-8")$/.test(params[0]?.trim() ?? ""));
+};
+const rawMediaSchema = z.string().refine(value => value.length <= MAX_RAW_CONTENT_TYPE && PRINTABLE_ASCII.test(value) &&
+  (value === "" || value.split(",").every(knownMediaItem)));
 const resultSchema = z.strictObject({
   model: z.enum(["gpt-6.1-terra", "gpt-6.2-sol", "gpt-5.6-sol", "gpt-5.6-terra"]), sent: count(2),
-  status: count(599).nullable(), contentType: z.union([mediaTypeSchema, z.enum(["missing", "invalid"])]).nullable(),
-  contentTypeRaw: z.string().max(MAX_RAW_CONTENT_TYPE).regex(PRINTABLE_ASCII).nullable(),
+  status: count(599).nullable(), contentType: contentTypeSchema.nullable(),
+  contentTypeRaw: z.union([rawMediaSchema, z.enum(["other", "missing", "unprintable", "over_limit"])]).nullable(),
   streamed: z.boolean(), terminal: terminalSchema.nullable(), toolCall: z.boolean().nullable(),
   answer: z.enum(["exact", "contained", "too_long", "absent"]).nullable(),
   outcome: z.enum(["pass", "confirmed_refusal", "inconclusive", "not_sent"]),
@@ -176,8 +186,14 @@ const failReply = (turn: WireTurn, signal: AbortSignal, kind: ReplyFailure): Res
 };
 const userAgent = (variant: StageVariant) => `${CODEX_USER_AGENT_NAME}/${variant.version}`;
 
-function normalizeContentType(header: string): string {
-  let first = "invalid";
+function rawContentType(header: string): string {
+  if (!PRINTABLE_ASCII.test(header)) return "unprintable";
+  if (header.length > MAX_RAW_CONTENT_TYPE) return "over_limit";
+  return rawMediaSchema.safeParse(header).success ? header : "other";
+}
+
+function normalizeContentType(header: string): z.infer<typeof contentTypeSchema> {
+  let first: z.infer<typeof contentTypeSchema> = "invalid";
   let start = 0;
   let quoted = false;
   for (let end = 0; end <= header.length; end++) {
@@ -192,7 +208,7 @@ function normalizeContentType(header: string): string {
     const media = mediaTypeSchema.safeParse(header.slice(start, end).split(";", 1)[0]?.trim().toLowerCase());
     if (media.success) {
       if (media.data === EVENT_STREAM) return EVENT_STREAM;
-      if (first === "invalid") first = media.data;
+      if (first === "invalid") first = knownMedia.safeParse(media.data).data ?? "other";
     }
     start = end + 1;
   }
@@ -275,7 +291,7 @@ export const createTransport = (options: TransportOptions): typeof fetch => asyn
       turn.contentTypeRaw = "missing";
     } else {
       turn.contentType = normalizeContentType(header);
-      turn.contentTypeRaw = PRINTABLE_ASCII.test(header) ? header.slice(0, MAX_RAW_CONTENT_TYPE) : "unprintable";
+      turn.contentTypeRaw = rawContentType(header);
     }
     if (response.redirected || (response.status >= 300 && response.status < 400)) {
       void response.body?.cancel().catch(() => {});

@@ -158,7 +158,8 @@ for (const [label, value, normalized, raw] of [
   ["no header", null, "missing", "missing"],
   ["mixed case and a parameter", "TEXT/Event-Stream; charset=utf-8", "text/event-stream", "TEXT/Event-Stream; charset=utf-8"],
   ["a list with an event stream", "application/json, text/event-stream", "text/event-stream", "application/json, text/event-stream"],
-  ["an event stream past the raw cap", longList, "text/event-stream", longList.slice(0, 100)],
+  ["an event stream past the raw cap", longList, "text/event-stream", "over_limit"],
+  ["an event stream with an unlisted parameter", "text/event-stream; note=fixture-note", "text/event-stream", "other"],
 ] as const) {
   test(`passes a complete round trip with ${label}`, async t => {
     const { code, first } = await run(t, { reply: ({ reply }) => withContentType(reply(), value) });
@@ -180,10 +181,11 @@ const quotedParameter = 'application/json; note="a, text/event-stream, b"';
 for (const [label, value, normalized, raw] of [
   ["JSON", "application/json", "application/json", "application/json"],
   ["a list without an event stream", "Application/JSON; charset=utf-8, text/plain", "application/json", "Application/JSON; charset=utf-8, text/plain"],
-  ["an event stream only in a quoted parameter", quotedParameter, "application/json", quotedParameter],
-  ["an invalid media type", "text /event-stream; charset=utf-8", "invalid", "text /event-stream; charset=utf-8"],
+  ["an event stream only in a quoted parameter", quotedParameter, "application/json", "other"],
+  ["an unlisted media type", "application/fixture-type", "other", "other"],
+  ["an invalid media type", "text /event-stream; charset=utf-8", "invalid", "other"],
   ["an empty header", "", "invalid", ""],
-  ["a 150 character header", longValue, "invalid", longValue.slice(0, 100)],
+  ["a 150 character header", longValue, "invalid", "over_limit"],
   ["an unprintable character past the raw cap", `application/json; note=${longValue}é`, "application/json", "unprintable"],
 ] as const) {
   test(`rejects ${label} before it reads the stream`, async t => {
@@ -480,6 +482,8 @@ test("writes only a fixed refusal if evidence contains unapproved fields or text
   const { folder: _folder, ...validated } = first;
   for (const extra of [{ headers: {} }, { account_id: "demo" }, { response_id: "demo" }, { session_id: "demo" },
     { tool_call_id: "demo" }, { failure: "raw text" }, { results: [{ ...validated.results[0], text: "raw text" }] },
+    { results: [{ ...validated.results[0], contentTypeRaw: "text/event-stream; note=fixture-note" }] },
+    { results: [{ ...validated.results[0], contentType: "application/fixture-type" }] },
     { results: [{ ...validated.results[0], contentType: "text/event-stream; charset=utf-8" }] },
     { results: [{ ...validated.results[0], contentType: `text/${"a".repeat(65)}` }] }]) {
     const { root } = await temp(t);

@@ -107,10 +107,11 @@ It uses a separate loopback proxy. It does not start Claude Code or use your Sub
 - Each stage writes a new private `codex-models-<variant>-*/report.json` file. It does not overwrite an earlier report.
   The report lists counts, reply status, content type, outcomes, failure codes and the next action.
   The check reads the stream if the header is absent or lists `text/event-stream`. It ignores case and parameters.
-  `contentType` records `text/event-stream` if listed, or the first valid media type in lower case.
+  `contentType` records `text/event-stream` if present. Otherwise, it records the first valid media type or `other` for an unknown type.
   It records `missing` for an absent header, `invalid` for a value with no media type, or `null` if no reply arrives.
-  `contentTypeRaw` records up to 100 characters from the header. It records `unprintable` if any character is not printable ASCII.
-  `contentTypeRaw` is `missing` for an absent header and `null` if no reply arrives.
+  `contentTypeRaw` preserves case and spaces for known media types with an optional UTF-8 charset.
+  It records `unprintable` for nonprintable text, `over_limit` for printable text above 100 characters, and `other` for unknown text.
+  It records `missing` for an absent header and `null` if no reply arrives.
   The report contains no other reply headers or body text.
 
 If the result is inconclusive, keep the report and stop. Do not repeat the live run to replace evidence.
