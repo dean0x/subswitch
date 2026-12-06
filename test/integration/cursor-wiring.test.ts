@@ -67,7 +67,7 @@ it("does not let an alias send a Cursor request to a different provider", async 
   assert.deepEqual(relay.refusedStoreCalls, []);
 });
 
-it("refuses Cursor but forwards Claude requests when the Cursor binary is absent (TP-20)", async (t) => {
+it("refuses Cursor but forwards Claude requests when the Cursor binary is absent (TP-20, TP-93)", async (t) => {
   const upstream = await startFakeUpstream((_req, res) => res.end("upstream"));
   t.after(() => upstream.close());
   const relay = await startSubswitch({ anthropic: { baseUrl: upstream.url }, providers: { cursor: {} } }, missingCursorBinary);
@@ -75,8 +75,9 @@ it("refuses Cursor but forwards Claude requests when the Cursor binary is absent
 
   const response = await post(relay.url, "/v1/messages", "cursor:composer-2.5");
   assert.equal(response.status, 503);
+  assert.equal(response.headers.get("x-should-retry"), "false");
   assert.deepEqual(await response.json(), {
-    type: "error", error: { type: "api_error", message: "Subswitch could not find a usable Cursor CLI binary. Set providers.cursor.binaryPath to its absolute path." },
+    type: "error", error: { type: "api_error", message: "Subswitch could not find a usable Cursor CLI binary." },
   });
   assert.equal(upstream.requests.length, 0);
 

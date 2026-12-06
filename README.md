@@ -76,18 +76,16 @@ The Kimi and Together targets and longer sessions had no live check.
    }
    ```
 
-2. Run `subswitch doctor` **before you restart the relay**. Check the same config file that the relay uses.
-   Check the `redirect:` rows for the file rules. Each active target needs a usable credential.
-   Fix any rule or credential error before you restart.
-   If `doctor` finds a relay with different rules, it shows `live redirect:` rows and a restart warning.
-3. For a foreground or detached relay, run `subswitch stop` on its port.
-   Start it again with the same config and flags.
-   For the login service, use the [service restart command](#macos-login-service) instead.
-4. Start a new Claude Code session on the source model. The relay reads rules only at startup.
+2. Run `subswitch doctor` with the same config file as the relay.
+   Check the `redirect:` rows for the file rules.
+   If the active rules differ from the file rules, `doctor` shows `live redirect:` rows.
+3. Wait at least 1 s after the file write.
+   Start a new Claude Code session on the source model.
+   The relay can apply valid rule changes with no restart. See [Reload the config](#reload-the-config).
 
 To turn a rule off, set `"enabled": false`. A disabled named rule still selects its Claude model.
 To stop that model selection too, remove the rule.
-Run `subswitch doctor` again before you restart the relay. Then start a new Claude Code session.
+Check the file rules with `subswitch doctor`. Wait at least 1 s after the write. Start a new Claude Code session.
 
 ### Rule and request behavior
 
@@ -115,7 +113,7 @@ Run `subswitch doctor` again before you restart the relay. Then start a new Clau
 ### Use Anthropic first, with model fallback
 
 Use a `primary` rule to keep Anthropic as the first choice. A match can reach Anthropic.
-Use the same config and restart steps as for a `target` rule.
+Use the same config and reload steps as for a `target` rule.
 
 ```json
 {
@@ -132,7 +130,7 @@ Use the same config and restart steps as for a `target` rule.
 ```
 
 List one to three distinct `provider:model` entries in order. Use exact model IDs or built-in families, not config aliases.
-For an enabled rule, the relay resolves each entry at startup. Two entries cannot resolve to the same target.
+For an enabled rule, the relay resolves each entry at startup and on reload. Two entries cannot resolve to the same target.
 Replace `ORG/MODEL` with the exact model ID from Together.
 For each paid entry, set its own `"metered": true`. Do not set `metered` on the rule.
 Kimi requires `providers.kimi`. The relay refuses Anthropic, Cursor, and Gemini as fallback targets.
@@ -176,6 +174,8 @@ The relay caps limit cooldowns at one hour. An ordinary `overload` or `server_er
 If an Anthropic recovery probe gets an `overload` or `server_error` reply, the relay caps the wait before the next probe at 60 seconds.
 A `limit` reply keeps the one-hour cap.
 A restart clears cooldowns and conversation pins.
+A reload keeps a fallback pin if its source still has a `primary` rule with the same target.
+If the rule loses the target, the relay drops that pin. A request that finishes later cannot restore it.
 
 Use **one account per relay**. Two Anthropic sign-ins share the same cooldown for a source model.
 A capped live check on 2026-12-02 covered the fallback route and the opt-in triggers, with `codex:gpt-6.2-sol` as the target.
@@ -742,7 +742,7 @@ no usable key is found.
 
 > **The Kimi route is off by default.** Add a `providers.kimi` block to your user config to enable it.
 > Select a Kimi model directly or with a [model redirect](#model-redirect).
-> Without the block, a direct Kimi request gets a local 400 (`Kimi is not turned on. ...`).
+> Without the block, a direct Kimi request gets a local 400 (`Kimi is not turned on.`).
 > Without the block, an active redirect to Kimi stops the relay at startup.
 
 Claude Code is the only supported client for this route. The Codex client integration
@@ -762,7 +762,7 @@ simulated Kimi servers. See [Kimi models](#kimi-models) for the live check resul
    }
    ```
 
-   Restart the relay. For the login service, use the [service restart command](#macos-login-service).
+   If the relay is already on, it can apply this change at the next [config check](#reload-the-config).
 
 3. Set a Claude Code subagent to a Kimi model. For example, use `model: kimi`.
 
@@ -898,6 +898,8 @@ Other programs that run `security` as your user can then also read the item.
 
 Run one `subswitch serve` process for many sessions. This lets the sessions share the sign-in reads.
 When the token expires, run agy once.
+A config reload does not clear a Gemini account block, a persistent Keychain refusal, or the record of recent sign-in refusals.
+This also applies if you turn Gemini off and on again. An account block or persistent Keychain refusal stays until restart.
 
 ## Cursor (CLI)
 
@@ -919,8 +921,9 @@ for the scope of the check.
    { "providers": { "cursor": {} } }
    ```
 
-4. Restart the relay. Run `subswitch doctor` to check the binary, version, sign-in,
-   and paid model status. An unknown sign-in status gives a warning.
+4. Run `subswitch doctor` to check the binary, version, sign-in, and paid model status.
+   An unknown sign-in status gives a warning.
+   If the relay is already on, it can apply this change at the next [config check](#reload-the-config).
 5. Set the model of a Claude Code subagent to `cursor:composer-2.5`. Keep the small,
    fast model on Anthropic to avoid Cursor CLI start and new-chat costs for those requests.
 
@@ -1024,10 +1027,35 @@ that `SUBSWITCH_CONFIG` names. A project file that sets the block fails at load.
 The [config reference](#config-reference) lists every key. Cursor does not use a
 `baseUrl` or `accessProfiles` route.
 
+Remove `providers.cursor` to turn Cursor off with no restart. After the reload, new Cursor
+requests get a local 400 (`Cursor is not turned on.`). The relay appends `hints.notEnabled`
+if you set it. A run that already started can finish. The relay does not log a restart
+notice for the removal. Add the block again to turn Cursor on. The relay uses the same
+Cursor instance and does not repeat workspace setup.
+
+The relay keeps Cursor conversations and their workspaces when you turn Cursor off.
+A chat can resume after you turn Cursor on again if it has not expired and the request matches.
+The relay removes an expired chat when a request tries to resume it. When the relay stores a new chat,
+it also removes idle chats. Shutdown removes retained chats and their workspaces.
+
+The relay does not retry a failed Cursor start when you add the block again. If the first
+start could not find a usable Cursor CLI binary, new Cursor requests get the same failure.
+
+`allowPaidModels` and `maxRunOutputTokens` use the config in effect at the start of each request.
+The relay keeps the first Cursor start values for `binaryPath`, `requestTimeoutMs`, `streamIdleTimeoutMs`,
+`maxConversationTokens`, `toolCallWindowMs`, `maxConversations`, `conversationIdleMs`, and `maxConcurrentRuns`.
+If you add the block again with a different value for one of these keys, the relay logs `config_restart_required`.
+
+To refuse paid model runs, set `providers.cursor.allowPaidModels` to `false`. No restart is necessary.
+The relay refuses paid runs for requests that use the new config after the reload. A file write alone
+does not apply the change. A request with an older config can still start or finish a paid run and
+incur charges. The paid model limit does not apply to `count_tokens`.
+If the Cursor block stays on, remove `allowPaidModels` to use the config default.
+Without the block, Cursor stays off.
+
 SubSwitch resolves `agent`, then `cursor-agent`, on the relay's `PATH`, unless you set
 `providers.cursor.binaryPath`. Set that key to the absolute binary path if the macOS
 login service cannot find the CLI. The service does not use your shell's `PATH`.
-If a CLI update moves the binary, correct the path if necessary and restart the relay.
 
 SubSwitch refuses the resolved binary path if any folder belongs to an account other
 than the relay user or root. It also refuses a group- or world-writable folder without
@@ -1326,6 +1354,40 @@ The Codex picker removed `gpt-5.6-sol` and `gpt-5.6-terra` on 2026-12-02.
 Both IDs completed a live request on 2026-12-06, but the registry marks both as retired.
 `gpt-5.5` is also retired. Codex stopped its service for that ID on 2026-10-14.
 
+### Reload the config
+
+`subswitch serve` checks for config changes as requests arrive, at most once per second.
+The first request at least 1 s after a write can use an accepted change without a restart.
+An idle relay checks on its next request, not in the background.
+A request in progress keeps the config it got at the start.
+
+The relay checks only the file paths it selects at startup. It can load a new file at one of those paths.
+It detects changes to the device, inode, size, modification time, or status change time (`ctime`).
+If a source from the last accepted load can no longer be read, the relay keeps that config.
+It does not replace the missing source with defaults.
+
+| Settings that apply on reload | Scope |
+| --- | --- |
+| `modelRedirects`, `hints.notEnabled` | Claude Code model rules and provider-off hints |
+| `providers.codex.aliases` | Codex model aliases on the Claude Code path |
+| `providers.together`, `providers.kimi`, `providers.gemini` | Provider settings and opt-in blocks |
+| `providers.cursor` block off or on; `allowPaidModels` and `maxRunOutputTokens` | See [Cursor configuration](#cursor-configuration) |
+| `limits.maxBufferedBodyBytes` | Claude Code requests |
+
+These keys need a relay restart: `port`, `logLevel`, `configVersion`, `accessProfiles`, `routes`,
+`anthropic`, `codexIngress`, `limits.pingIntervalMs`, and all `providers.codex` keys except `aliases`.
+The relay keeps the start values for these keys. After Cursor first starts, its other keys also need a restart.
+If the Codex client ingress is on, a change to `limits.maxBufferedBodyBytes` logs `config_restart_required`.
+The new limit applies to Claude Code requests, but the Codex client ingress keeps its start limit.
+
+A rejected reload keeps the last accepted config. See [Log events](#log-events) for the reason codes.
+If the reload would leave more than 32 old provider instances in use or not yet closed, the relay defers it.
+It keeps the current config and tries again at a later check.
+
+`doctor` reads the files on disk, so its result can differ from the relay after a rejection.
+Reload adds no fields to the health reply or to `doctor --json`.
+For Cursor on and off by reload, check for `version` 0.13.0 or later in `/__subswitch/health`.
+
 ### Config reference
 
 Minimal example — only override what you need:
@@ -1424,7 +1486,8 @@ All keys and their defaults:
 | `codexIngress.claude.reasoningCache.maxBytes` | `67108864` | Shared serialized UTF-8 byte ceiling, including cache keys. Oversized entries are not cached; evicted continuation/replay state returns 409. |
 
 Set `hints.notEnabled` in the user config or a file selected with `SUBSWITCH_CONFIG`.
-The hint replaces the default setup advice. The first sentence still says the provider is not turned on.
+The relay adds the hint after the sentence that says the provider is not turned on.
+Without a hint, the reply has only that sentence.
 Use 1 to 200 characters on one line. Use `{id}` for the provider ID. Do not use other braces.
 
 ```json
@@ -1803,8 +1866,12 @@ Check `redirect` to identify the match.
 |-------|-------|--------|-------|
 | `request_complete` | `info` | path, route, model, redirect, attemptOrder, fallbackTo, status, latencyMs | The relay logs this once per request that gets response headers. `attemptOrder` and `fallbackTo` apply to primary rules. |
 | `client_disconnected` | `info` | path, route, model, redirect, latencyMs | The relay logs this instead of `request_complete` if the client disconnects before the relay sends response headers. It omits `status`. |
-| `model_redirect_metered` | `warn` | model, triggers (optional) | At startup, the relay logs one warning for each active metered target. `model` has the form `source->provider:id`. For a `primary` rule with non-default triggers, `triggers` lists them with commas, for example `limit,server_error`. |
-| `model_redirect_source_not_catalog` | `warn` | model | At startup, the relay logs each reserved source that is not in the Claude catalog. |
+| `config_reloaded` | `info` | — | The relay accepted a config reload. |
+| `config_reload_rejected` | `warn` | reason | The relay kept the active config. It logs once per observed file change. `parse`: invalid JSON or not an object; `schema`: invalid config or rule; `size`: file over 1 MiB; `host`: a configured address does not meet the provider rules; `read`: a file could not be read or a loaded source is missing. |
+| `config_restart_required` | `info` | — | A reload has a change that needs a restart. The relay keeps the value in use for that part. |
+| `config_reload_deferred` | `info` | — | The reload would exceed the limit of 32 retired provider instances. The relay logs once per observed file change and tries again at a later check. |
+| `model_redirect_metered` | `warn` | model, triggers (optional) | At startup and on an accepted reload, the relay logs one warning for each active metered target. `model` has the form `source->provider:id`. For a `primary` rule with non-default triggers, `triggers` lists them with commas, for example `limit,server_error`. |
+| `model_redirect_source_not_catalog` | `warn` | model | At startup and on an accepted reload, the relay logs each reserved source that is not in the Claude catalog. |
 | `model_redirect_unsniffed` | `warn` | path | A `target` rule is on or a named rule exists. The prefix of a body above the buffer limit does not identify a model. |
 | `model_fallback` | `warn` | route, redirect, attemptOrder, fallbackTo, fallbackReason, cooldownUntil | The primary hits a configured trigger or recovers, a recovery probe starts, or a fallback hits a limit. |
 | `ambiguous_model_name` | `warn` | model | Two providers claim the same family name. `model` carries the ambiguous name annotated with the provider list: `"name (p1, p2)"`. Request is forwarded to Anthropic (route `anthropic:ambiguous`). |
