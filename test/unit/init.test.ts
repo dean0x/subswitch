@@ -16,29 +16,61 @@ import {
   runInitDryRun,
 } from "../../src/init.js";
 import { MAX_CONFIG_BYTES, renderLegacyKeyEntry } from "../../src/config.js";
+import { recordFsPaths } from "../helpers/fs-path-recorder.js";
 import { makeFakeDeps } from "./init-test-helpers.js";
 
 describe("setup config size", () => {
-  it("refuses an oversized or nonregular config before it writes either file", async (t) => {
+  const observeConfigCalls = async <T>(root: string, path: string, run: () => Promise<T>) => {
+    const calls: string[] = [];
+    const restore = recordFsPaths(root, (call, target) => {
+      if (target === path) calls.push(call);
+    }, { syncReads: true });
+    try {
+      return { result: await run(), calls };
+    } finally {
+      restore();
+    }
+  };
+
+  it("refuses an oversized config before it reads or writes its contents", async (t) => {
     const root = await mkdtemp(join(tmpdir(), "subswitch-init-"));
     t.after(() => rm(root, { recursive: true, force: true }));
     const path = join(root, "subswitch.config.json");
-    const deps = makeRealFsDeps();
-    const options = { port: 4142, settingsTarget: "local" } as const;
     const oversized = "{}".padEnd(MAX_CONFIG_BYTES + 1);
     await writeFile(path, oversized);
-    assert.equal((await executeInit(options, deps, root)).ok, false);
+
+    const { result, calls } = await observeConfigCalls(root, path, () =>
+      executeInit({ port: 4142, settingsTarget: "local" }, makeRealFsDeps(), root));
+
+    assert.ok(!result.ok);
+    assert.equal(result.error.message, `cannot read ${path}: Error: file exceeds ${MAX_CONFIG_BYTES} bytes`);
+    assert.deepEqual(calls, ["fs.openSync"]);
     assert.equal(await readFile(path, "utf8"), oversized);
-    await rm(path);
-    await mkdir(path);
-    assert.equal(await runInitDryRun({}, root, deps, () => assert.fail(), () => {}), 1);
     assert.deepEqual(await readdir(root), ["subswitch.config.json"]);
+  });
+
+  it("reports a nonregular config during dry run without a file read or write", async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "subswitch-init-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const path = join(root, "subswitch.config.json");
+    await mkdir(path);
+    const errors: string[] = [];
+
+    const { result, calls } = await observeConfigCalls(root, path, () =>
+      runInitDryRun({}, root, makeRealFsDeps(), () => assert.fail(), line => errors.push(line)));
+
+    assert.equal(result, 1);
+    assert.deepEqual(errors, [`subswitch init --dry-run: cannot read ${path}: Error: not a safe regular file`]);
+    assert.deepEqual(calls, ["fs.openSync"]);
+    assert.deepEqual(await readdir(root), ["subswitch.config.json"]);
+    assert.deepEqual(await readdir(path), []);
   });
 
   it("refuses a setup edit that would exceed the relay cap", () => {
     const input = JSON.stringify({ _note: "x".repeat(MAX_CONFIG_BYTES - 20) });
     assert.ok(Buffer.byteLength(input) < MAX_CONFIG_BYTES);
-    assert.equal(planConfigWrite(input, 4142, "/project").ok, false);
+    const result = planConfigWrite(input, 4142, "/project");
+    assert.equal(result.ok ? "accepted" : result.error.message, `Subswitch config exceeds ${MAX_CONFIG_BYTES} bytes`);
   });
 });
 
