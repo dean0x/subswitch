@@ -59,6 +59,15 @@ const fallbackFieldTypes = (): void => {
 };
 void fallbackFieldTypes;
 
+const reloadReasonFieldType = (): void => {
+  type Field = Pick<LogFields, "reason">;
+  type Expected = { readonly reason?: "parse" | "schema" | "size" | "host" | "read" };
+  type Matches = [Field, Expected] extends [Expected, Field] ? true : false;
+  const matches: Matches = true;
+  void matches;
+};
+void reloadReasonFieldType;
+
 const lifecycleFieldTypes = (): void => {
   type LifecycleFields = Pick<LogFields, "pid" | "signal" | "exitCode" | "version" | "requesterPid" | "requesterPpid">;
   type Expected = {

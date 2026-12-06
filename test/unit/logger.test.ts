@@ -11,6 +11,14 @@ it("renders a plain line with only the allowed fields", () => {
   );
 });
 
+it("renders a reload rejection with its reason", () => {
+  const fields = { reason: "read", message: "omit" } as const;
+  assert.equal(
+    renderLogLine("warn", "config_reload_rejected", fields),
+    "level=warn event=config_reload_rejected reason=read",
+  );
+});
+
 it("preserves the console format for a quoted event and its fields", () => {
   const lines: string[] = [];
   const logger = createConsoleLogger("info", (line) => lines.push(line), true);

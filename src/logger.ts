@@ -20,6 +20,7 @@ export interface LogFields {
   readonly redirect?: string;
   readonly fallbackTo?: string;
   readonly fallbackReason?: "limit" | "overload" | "server_error" | "probe" | "returned" | "fallback_limit";
+  readonly reason?: "parse" | "schema" | "size" | "host" | "read";
   /** Trigger list from the built rule; never request content. */
   readonly triggers?: readonly (typeof MODEL_FALLBACK_TRIGGERS)[number][];
   readonly cooldownUntil?: number;
@@ -74,6 +75,7 @@ export const FIELD_KEYS = [
   "redirect",
   "fallbackTo",
   "fallbackReason",
+  "reason",
   "triggers",
   "cooldownUntil",
   "status",
