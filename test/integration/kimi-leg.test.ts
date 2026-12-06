@@ -249,25 +249,29 @@ const errorOf = (reply: Reply): { type: string; message: string } =>
 const counts = (fakes: readonly FakeUpstream[]): number[] => fakes.map((fake) => fake.requests.length);
 
 describe("Kimi leg: the block turns the route on", () => {
-  it("without the block, each Kimi name gets the fixed local error, and nothing reads the Kimi home", async (t) => {
-    const rig = await startRig(t, { block: false });
-    const seen: string[] = [];
-    const stop = recordFsPaths(rig.kimiFolder, (call, path) => seen.push(`${call} ${path}`));
-    const replies: Reply[] = [];
-    try {
-      for (const model of ["k3", "kimi:k3"]) replies.push(await rig.post(chatRequest(model, HELLO)));
-      replies.push(await rig.post(chatRequest("k3", HELLO), {}, "/v1/messages/count_tokens"));
-    } finally {
-      stop();
-    }
-    for (const reply of replies) {
-      assert.equal(reply.status, 400);
-      assert.match(errorOf(reply).message, /^Kimi is not turned on\. Add a "providers\.kimi" block/);
-    }
-    assert.deepEqual(seen, [], "no file call under the Kimi home");
-    assert.deepEqual(counts([rig.kimi, rig.token, rig.anthropic]), [0, 0, 0], "no Kimi request and no other route");
-    assert.deepEqual(rig.refused, []);
-  });
+  for (const [model, path] of [
+    ["k3", "/v1/messages"], ["kimi:k3", "/v1/messages"], ["k3", "/v1/messages/count_tokens"],
+    ["kimi", "/v1/messages"], ["kimi-highspeed", "/v1/messages"],
+  ] as const) {
+    it(`refuses ${model} at ${path} without the Kimi block or any file read`, async (t) => {
+      const rig = await startRig(t, { block: false });
+      const seen: string[] = [];
+      const stop = recordFsPaths(rig.kimiFolder, (call, file) => seen.push(`${call} ${file}`));
+      try {
+        const reply = await rig.post(chatRequest(model, HELLO), {}, path);
+        assert.equal(reply.status, 400);
+        assert.deepEqual(errorOf(reply), {
+          type: "invalid_request_error",
+          message: 'Kimi is not turned on. Add a "providers.kimi" block to the user configuration, or to a file selected with SUBSWITCH_CONFIG, then restart subswitch.',
+        });
+      } finally {
+        stop();
+      }
+      assert.deepEqual(seen, [], "no file call under the Kimi home");
+      assert.deepEqual(counts([rig.kimi, rig.token, rig.anthropic, rig.codex, rig.together, rig.openai]), [0, 0, 0, 0, 0, 0]);
+      assert.deepEqual(rig.refused, []);
+    });
+  }
 
   it("rejects a redirect to Kimi when the provider block is absent", async (t) => {
     const authDir = await mkdtemp(join(tmpdir(), "subswitch-kimi-redirect-"));
@@ -310,6 +314,18 @@ describe("Kimi leg: the block turns the route on", () => {
     assert.ok(seen.some((line) => line.endsWith(` ${rig.authFile}`)), `the store reads the sign-in file: ${seen.join(", ")}`);
     assert.equal(rig.anthropic.requests.length, 0);
   });
+
+  for (const [model, id] of [["kimi", "k3.1-pro"], ["kimi-highspeed", "k3.1-pro-highspeed"]] as const) {
+    it(`sends ${model} to Kimi as ${id} with the Kimi block`, async (t) => {
+      const rig = await startRig(t);
+
+      const reply = await rig.post(chatRequest(model, HELLO));
+      assert.equal(reply.status, 200);
+      assert.deepEqual(rig.kimi.requests.map((request) => [request.url, bodyOf(request)["model"]]),
+        [["/coding/v1/messages?beta=true", id]]);
+      assert.equal(rig.anthropic.requests.length, 0);
+    });
+  }
 });
 
 describe("Kimi leg: credential leak rows", () => {

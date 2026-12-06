@@ -36,8 +36,8 @@ describe("isOpenaiModelName", () => {
   });
 
   it("reserves a family name exactly, or followed by a variant suffix — never as a prefix of a longer word", () => {
-    for (const name of ["sol", "SOL", "sol[1m]", "terra", "luna", "astra[1m]"])
-      assert.equal(isOpenaiModelName(name), true, `'${name}' must be reserved for OpenAI routing`);
+    for (const name of ["sol", "SOL", "sol[1m]", "terra", "luna", "astra[1m]", "kimi", "kimi-highspeed", "hydrogen", "neon", "carbon"])
+      assert.equal(isOpenaiModelName(name), true, `'${name}' must be reserved against Claude aliases`);
     for (const name of ["solaris", "terraform", "lunatic", "astral"])
       assert.equal(isOpenaiModelName(name), false, `'${name}' is not a family name and must stay available`);
   });

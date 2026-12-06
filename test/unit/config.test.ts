@@ -93,6 +93,19 @@ describe("modelRedirects config sources", () => {
     }
   }
 
+  for (const [source, target] of Object.entries({
+    kimi: "kimi:k3.1-pro", "kimi-highspeed": "kimi:k3.1-pro-highspeed",
+    hydrogen: "gemini:gemini-4-hydrogen-high", neon: "gemini:gemini-4-neon-high", carbon: "gemini:gemini-4-carbon-high",
+  })) {
+    it(`refuses a named redirect source that claims the ${source} family`, () => {
+      const result = loadFiles({ [userPath]: { modelRedirects: {
+        [source]: { ...primary, claudeModel: "claude-opus-5-5" },
+      } } });
+      assert.ok(!result.ok && result.error.kind === "translate");
+      assert.ok(result.error.message.includes(`modelRedirects.${source}: source collides with routing name ${target}`));
+    });
+  }
+
   it("loads the same rule from the user and selected config files", () => {
     const user = loadFiles({ [userPath]: { modelRedirects: rule } });
     const selected = loadFiles({ [selectedPath]: { modelRedirects: rule } }, { SUBSWITCH_CONFIG: selectedPath });
@@ -800,6 +813,14 @@ describe("loadConfig", () => {
       assert.match(result.error.message, /OpenAI model names/);
     }
   });
+
+  for (const key of ["kimi", "kimi-highspeed", "hydrogen", "neon", "carbon"]) {
+    it(`rejects ${key} as a codexIngress.claude.aliases key`, () => {
+      const result = loadConfig({ configPath: "x", readFile: () => claudeIngressAliases({ [key]: "claude-sonnet-5" }) });
+      assert.ok(!result.ok && result.error.kind === "translate");
+      assert.match(result.error.message, /codexIngress\.claude\.aliases: Claude aliases must target claude-\* IDs and must not claim OpenAI model names/);
+    });
+  }
 
   it("rejects a codexIngress.claude.aliases TARGET that is an OpenAI model name", () => {
     for (const target of ["astra", "sol", "gpt-6-astra", "codex:astra"]) {

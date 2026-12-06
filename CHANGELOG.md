@@ -8,10 +8,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Claude Code can use the `kimi` and `kimi-highspeed` short names with Kimi Code.
+- Claude Code can use the `hydrogen`, `neon` and `carbon` short names with Gemini at fixed effort `high`.
 - `probe:codex-models` adds a bounded Codex model check with an offline dry run and a separate approval for each live stage.
 
 ### Changed
 
+- A named redirect source that uses one of the five short names now fails to load: `modelRedirects.<name>: source collides with routing name <provider>:<id>`. Rename the redirect source and update the agent that uses it.
+- A `codexIngress.claude.aliases` key that uses one of the five short names now fails to load: `Claude aliases must target claude-* IDs and must not claim OpenAI model names`. Rename the alias key and update the agent that uses it.
+- By default, bare `kimi` and `kimi-highspeed` select Kimi models `k3.1-pro` and `k3.1-pro-highspeed`. Bare `hydrogen`, `neon` and `carbon` select Google models `gemini-4-hydrogen-high`, `gemini-4-neon-high` and `gemini-4-carbon-high`. Without the provider block, the relay returns a local 400 (`Kimi is not turned on. ...` or `Gemini is not turned on. ...`). Add the provider block to use the new target. To keep the request on Claude, use a Claude model ID instead.
 - The Gemini session-only and Cursor base checks state request counts, CLI starts, local reply bytes, and deadlines in their approval phrases.
 - `probe:kimi` accepts `--model` with `kimi-for-coding`, `k3.1-pro`, or `k3.1-pro-highspeed`. Each non-default model has its own approval phrase. The check stops Kimi and Claude replies at the local byte or time limit.
 - The docs state the result of the capped fallback live check (2026-12-02). The `limit`, `named` and `triggers` cases passed.

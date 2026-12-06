@@ -3,7 +3,7 @@ import { isTogetherModelId, TOGETHER_MODELS } from "./together-models.js";
 import { KIMI_MODELS } from "./kimi-models.js";
 import { CURSOR_MODEL_QUALIFIER, isCursorModelId } from "./cursor-models.js";
 import { CURSOR_ERRORS } from "./cursor-errors.js";
-import { GEMINI_MODELS } from "./gemini-models.js";
+import { GEMINI_FAMILY_BY_ID, GEMINI_MODELS } from "./gemini-models.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -244,12 +244,16 @@ export const MODEL_REGISTRY: readonly ModelEntry[] = [
   ...TOGETHER_MODELS.map(({ id, family }): ModelEntry => ({
     id, family, gen: [1], provider: "together",
   })),
-  // Kimi models have no family alias and no generation order: each one routes by its
-  // exact id, so no bare Kimi name can take a Codex family.
-  ...KIMI_MODELS.map(({ id, reasoningEfforts }): ModelEntry => ({
-    id, gen: [], provider: "kimi", reasoningEfforts,
+  ...KIMI_MODELS.map(({ id, family, gen, reasoningEfforts }): ModelEntry => ({
+    id, gen: gen ?? [], provider: "kimi", reasoningEfforts,
+    ...(family !== undefined ? { family } : {}),
   })),
-  ...GEMINI_MODELS.map((id): ModelEntry => ({ id, gen: [], provider: "gemini" })),
+  ...GEMINI_MODELS.map((id): ModelEntry => {
+    const family = GEMINI_FAMILY_BY_ID.get(id);
+    return family === undefined
+      ? { id, gen: [], provider: "gemini" }
+      : { id, family, gen: [4], provider: "gemini" };
+  }),
 ];
 
 // ---------------------------------------------------------------------------

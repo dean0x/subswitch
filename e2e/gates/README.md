@@ -169,9 +169,11 @@ On 2026-11-29, a live check through Subswitch verified the `loadCodeAssist` boot
 Only a check with the real Claude Code client and a fake Google server verified a subagent turn with a `Read` tool round trip.
 A live subagent check stopped on the Google free-tier quota.
 
-The `gemini-4-hydrogen-medium`, `gemini-4-hydrogen-high`, and `gemini-4-hydrogen-xhigh` models use the same wire format as `gemini-4-hydrogen-low`.
-No live Subswitch check used those three models.
-No live Subswitch check used the Neon or Carbon models on paid plans.
+The session-only live check for the three high IDs did not pass on 2026-12-06.
+The first run stopped on a quota refusal for `gemini-4-hydrogen-high`.
+In the second run, `gemini-4-neon-high` got a 5xx reply, then the gate stopped at `cost_cap`.
+Neither run sent a request for `gemini-4-carbon-high`.
+The group and all three IDs have the outcome `attempted_failed`.
 
 The code maps a Gemini quota reply with `RESOURCE_EXHAUSTED` from a generate request to HTTP 429 `rate_limit_error` for Claude Code.
 The fixed text is “Gemini has no quota for this request. Retry later.”
