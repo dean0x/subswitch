@@ -428,11 +428,14 @@ The rows are in this order: Codex (`codex`), Together (`together`), Kimi (`kimi`
 | `unknown` | The command could not determine the sign-in state. |
 | `not_checked` | The command did not check the provider's sign-in store. |
 
-The command checks Gemini and Cursor sign-in even when their blocks are absent.
-For Gemini, it checks if the Keychain item exists. It does not read the item's contents.
+`doctor --json` reads and parses the Kimi sign-in file through the Kimi store, even without a Kimi block.
+It takes no Kimi lock, writes no file, does not renew the sign-in and prints no tokens.
+
+Gemini and Cursor get presence checks even without their blocks.
+On macOS, the command queries only Keychain item attributes for these two providers. It does not read their secrets.
+For Cursor, it can also use one `lstat` to check for a regular sign-in file. It does not open the file.
 This release did not qualify `cursor-agent status`, so `doctor --json` never runs the Cursor CLI.
-It checks only if the Cursor Keychain item or a regular Cursor sign-in file exists. It reads neither.
-Both rows always have `expiresAt: null` and `renewable: false`.
+The Gemini and Cursor rows always have `expiresAt: null` and `renewable: false`.
 Cursor `signed_out` can also mean that Cursor moved its sign-in store. Subswitch never turns a provider off because of a row state.
 
 In a test on macOS 27.2.1 with a locked keychain, the Gemini and Cursor checks showed no dialog and still gave a result.

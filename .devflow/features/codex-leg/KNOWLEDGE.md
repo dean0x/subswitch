@@ -386,7 +386,7 @@ The manager has two deadlines: the renewal (`RENEWAL_DEADLINE_MS`, under the loc
 
 ### Config and startup (`src/config.ts`, `src/server.ts`)
 
-`KimiProviderSchema` resolves each missing URL and the credential file from the region profile, then rejects a URL that is not on the region host and an `authFile` that is not the region slot. `ProviderRuntimeConfig.active` is false for a Kimi block that is absent, so doctor and health do not read, stat or probe anything for it. The startup sweep that vets credential URLs includes `providers.kimi.baseUrl` and `providers.kimi.oauthTokenUrl`; the error text names no host opt-in key for Kimi. `parseCredentialUrl` (renamed from the Together-only parser) is the shared URL parser.
+`KimiProviderSchema` resolves each missing URL and the credential file from the region profile, then rejects a URL that is not on the region host and an `authFile` that is not the region slot. Without a Kimi block, `ProviderRuntimeConfig.active` is false. Text `doctor` and health do not read or stat its sign-in file or probe its host. `doctor --json` can read the sign-in file but does not probe the host or turn on the route. The startup sweep that vets credential URLs includes `providers.kimi.baseUrl` and `providers.kimi.oauthTokenUrl`; the error text names no host opt-in key for Kimi. `parseCredentialUrl` (renamed from the Together-only parser) is the shared URL parser.
 
 ### Tests and gates
 
