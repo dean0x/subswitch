@@ -115,7 +115,7 @@ test("writes one schema 1 object with all five neutral states and no file or acc
 });
 
 test("an import from an unrelated worker does not start a doctor read", async (t) => {
-  const worker = new Worker(new URL("../helpers/import-doctor-reader.ts", import.meta.url), {
+  const worker = new Worker(new URL("../helpers/import-doctor-reader.mjs", import.meta.url), {
     workerData: { path: join(home, "missing-fixture"), cap: 16 },
   });
   t.after(() => worker.terminate());
