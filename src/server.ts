@@ -409,27 +409,29 @@ const CREDENTIAL_URLS: CredentialKindTable<readonly CredentialUrl[]> = {
   ],
 };
 
+const configRefusal = (reason: "schema" | "host", message: string) => ({ ...err(message), reason });
+
 /** Run the serve-time config checks without constructing handlers or stores. */
 export const vetConfig = (config: Config, logger: Logger, options: {
   readonly providerDeps?: ProviderDeps;
   readonly providerDestinations?: ReturnType<typeof enumerateDestinations>;
   readonly providerConfigFor?: typeof providerConfigFor;
-} = {}): Result<RedirectTable, string> => {
+} = {}): ReturnType<typeof ok<RedirectTable>> | ReturnType<typeof configRefusal> => {
   if (config.codexIngress.enabled && config.codexIngress.claude.enabled && !hasNativeDecoders())
-    return err("Codex → Claude routing requires native zstd support. Use Node 22.15 or newer; forward routing remains available.");
+    return configRefusal("schema", "Codex → Claude routing requires native zstd support. Use Node 22.15 or newer; forward routing remains available.");
 
   // All credential-bearing URL checks share the same opt-in vocabulary and diagnostics.
   for (const [key, expectedHost] of [["baseUrl", "api.anthropic.com"], ["oauthTokenUrl", "platform.claude.com"]] as const) {
     const result = vetCredentialUrl({ url: config.codexIngress.claude[key], path: `codexIngress.claude.${key}`,
       expectedHost, optInKey: "codexIngress.claude.allowInsecureBaseUrl", allowOverride: config.codexIngress.claude.allowInsecureBaseUrl,
       logger, events: CLAUDE_EVENTS, refreshToken: key === "oauthTokenUrl" });
-    if (!result.ok) return result;
+    if (!result.ok) return configRefusal("host", result.error);
   }
   for (const [key, expectedHost] of [["subscriptionBaseUrl", "chatgpt.com"], ["apiBaseUrl", "api.openai.com"]] as const) {
     const result = vetCredentialUrl({ url: config.codexIngress[key], path: `codexIngress.${key}`,
       expectedHost, optInKey: "codexIngress.allowInsecureBaseUrl", allowOverride: config.codexIngress.allowInsecureBaseUrl,
       logger, events: OPENAI_EVENTS });
-    if (!result.ok) return result;
+    if (!result.ok) return configRefusal("host", result.error);
   }
   const configuredDestinations = enumerateDestinations(config);
   // The handlers use config. An injected report must not replace the checks for their URLs.
@@ -441,7 +443,7 @@ export const vetConfig = (config: Config, logger: Logger, options: {
     for (const { hostOptIn, ...url } of withCredential(credential, CREDENTIAL_URLS)) {
       const result = vetCredentialUrl({ ...url, path: `providers.${id}.${url.key}`,
         ...(hostOptIn ? { optInKey: `providers.${id}.allowInsecureBaseUrl` } : {}), logger, events: providerEvents(id) });
-      if (!result.ok) return result;
+      if (!result.ok) return configRefusal("host", result.error);
     }
   }
   // Without injected deps, buildDeps uses the live Kimi store, which never pairs with a loopback URL.
@@ -449,14 +451,14 @@ export const vetConfig = (config: Config, logger: Logger, options: {
   if (kimiLoopback !== undefined) {
     const path = `providers.kimi.${kimiLoopback}`;
     logger.log("error", providerEvents("kimi").baseUrlHostRejected, { path });
-    return err(`${path} points at a loopback address, which only test deps can serve. ` +
+    return configRefusal("host", `${path} points at a loopback address, which only test deps can serve. ` +
       `Remove the key to use the ${config.providers.kimi.region} region host.`);
   }
   const anthropic = vetCredentialUrl({ url: config.anthropic.baseUrl, path: "anthropic.baseUrl", expectedHost: "api.anthropic.com",
     optInKey: "anthropic.allowInsecureBaseUrl", allowOverride: config.anthropic.allowInsecureBaseUrl, logger, events: ANTHROPIC_EVENTS });
-  if (!anthropic.ok) return anthropic;
+  if (!anthropic.ok) return configRefusal("host", anthropic.error);
   const redirects = buildRedirectTable(config, id => (options.providerConfigFor ?? providerConfigFor)(config, id));
-  return redirects.ok ? redirects : err(`Invalid modelRedirects: ${redirects.error.join(", ")}`);
+  return redirects.ok ? redirects : configRefusal("schema", `Invalid modelRedirects: ${redirects.error.join(", ")}`);
 };
 
 /** Vet config before the server wires its production dependencies. */
@@ -469,7 +471,7 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     ...routingOptions,
     ...(providerDestinations === undefined ? {} : { providerDestinations }),
   });
-  if (!redirects.ok) return redirects;
+  if (!redirects.ok) return err(redirects.error);
   const destinations = providerDestinations ?? enumerateDestinations(config);
   const kimiDeps = routingOptions.providerDeps?.kimi;
   const cursor = config.providers.cursor.optedIn ? createCursorProvider(config, logger, routingOptions.providerDeps?.cursor) : undefined;
