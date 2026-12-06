@@ -3,7 +3,8 @@ import { readBoundedRegularFile } from "./config.js";
 import type { DoctorJsonDeps } from "./doctor-json.js";
 import { err, ok } from "./result.js";
 
-if (parentPort !== null) {
+// An import from another worker must not use that worker's data or message port.
+if (parentPort !== null && process.argv[1] === import.meta.filename) {
   const input: unknown = workerData;
   if (typeof input === "object" && input !== null && "path" in input && typeof input.path === "string"
     && "cap" in input && typeof input.cap === "number") {
