@@ -9,6 +9,7 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { Worker } from "node:worker_threads";
 import { loadConfig, MAX_CONFIG_BYTES, readBoundedRegularFile } from "../../src/config.js";
 import { runDoctorJson, type DoctorJsonDeps } from "../../src/doctor-json.js";
 import { createKeychainReader, type KeychainReaderDeps } from "../../src/keychain-read.js";
@@ -111,6 +112,21 @@ test("writes one schema 1 object with all five neutral states and no file or acc
     expected("codex", true, "signed_in", expiresAt, true), expected("together", false, "not_checked"),
     expected("kimi", true, "expired"), expected("gemini", false, "signed_out"), expected("cursor", false, "unknown"),
   ] });
+});
+
+test("an import from an unrelated worker does not start a doctor read", async (t) => {
+  const worker = new Worker(new URL("../helpers/import-doctor-reader.ts", import.meta.url), {
+    workerData: { path: join(home, "missing-fixture"), cap: 16 },
+  });
+  t.after(() => worker.terminate());
+  let replies = 0;
+  worker.on("message", () => { replies++; });
+  const exit = await new Promise<number>((resolve, reject) => {
+    worker.once("error", reject);
+    worker.once("exit", resolve);
+  });
+  assert.equal(exit, 0);
+  assert.equal(replies, 0);
 });
 
 test("Codex always checks a bounded regular file and refuses bad record bytes", async (t) => {
