@@ -1,0 +1,39 @@
+import { parentPort, Worker, workerData } from "node:worker_threads";
+import { readBoundedRegularFile } from "./config.js";
+import type { DoctorJsonDeps } from "./doctor-json.js";
+import { err, ok } from "./result.js";
+
+if (parentPort !== null) {
+  const input: unknown = workerData;
+  if (typeof input === "object" && input !== null && "path" in input && typeof input.path === "string"
+    && "cap" in input && typeof input.cap === "number") {
+    const result = readBoundedRegularFile(input.path, input.cap);
+    parentPort.postMessage(result.ok ? result.value : result.error.reason);
+  }
+}
+
+/** Keep synchronous credential I/O off the report thread. Stop the worker at the probe deadline. */
+export const readDoctorFile: DoctorJsonDeps["readBoundedFile"] = async (path, cap, signal) => {
+  const failed = (reason: "read" | "size" = "read") => err({ reason, message: "credential read failed" });
+  if (signal.aborted) return failed();
+  try {
+    const worker = new Worker(new URL(import.meta.url), { workerData: { path, cap } });
+    const abort = (): void => { void worker.terminate().catch(() => undefined); };
+    signal.addEventListener("abort", abort, { once: true });
+    try {
+      return await new Promise((resolve) => {
+        worker.once("message", (value: unknown) => {
+          if (value === undefined) resolve(ok(undefined));
+          else if (value instanceof Uint8Array && value.byteLength <= cap) resolve(ok(Buffer.from(value)));
+          else resolve(failed(value === "size" ? "size" : "read"));
+        });
+        worker.once("error", () => resolve(failed()));
+        worker.once("exit", () => resolve(failed()));
+      });
+    } finally {
+      signal.removeEventListener("abort", abort);
+    }
+  } catch {
+    return failed();
+  }
+};
