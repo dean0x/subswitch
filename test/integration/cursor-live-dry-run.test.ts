@@ -9,6 +9,9 @@ const errorExit = { failure: null, code: 1, signal: null, answer: "error_result"
 const stopped = { auth: 0, relay: 1, first: "status", shape: null };
 const quiet = (cursorRequests: number) => ({ cursorRequests, legEvent: null, replyCheck: null, toolRefusal: null, readInput: null, paidRequests: [],
   continuation: null });
+const exit = (kind: string, stdout = "not_metered", code: number | null = 0, signal: string | null = null) =>
+  ({ kind, failure: null, code, signal, stdout, stderr: "empty" });
+const preflight = [exit("mcp-list"), exit("mcp-enable")];
 /** The fake client sends the paid request 3 times, as Claude Code did in run 12. */
 const paidShape = { stream: "true", messages: 1, roles: ["user"], blocks: { text: 1, toolUse: 0, toolResult: 0, other: 0 } };
 const READ_SCHEMA = { offset: "integer", limit: "integer", pages: "string" };
@@ -32,8 +35,11 @@ it("uses only the fake CLI, verifies a tool resume, and writes only fixed report
   assert.ok(list > 0 && list <= 3);
   assert.deepEqual(await site.report(), [
     { step: "plain_stream", outcome: "passed", cliStarts: { run: 1, "mcp-list": 1, "mcp-enable": 1 },
+      cliExits: [...preflight, exit("run", "under_1k")],
       claudeRequests: { messages: 1, countTokens: 1 }, usageSource: "result", client: answered, refusals: clean, diagnosis: quiet(1) },
     { step: "tool_round_trip", outcome: "passed", cliStarts: { run: 3, "mcp-list": list, "mcp-enable": 2 },
+      cliExits: [...Array.from({ length: list - 1 }, () => exit("mcp-list")), exit("mcp-enable"), exit("run", "under_1k"),
+        exit("run", "under_1k")],
       claudeRequests: { messages: 0, countTokens: 0 }, usageSource: "estimate_then_result", client: answered, refusals: clean,
       diagnosis: { ...quiet(2), readInput: readFact({ file_path: "string" }, true), continuation: { check: null, messages: [
         { role: "user", blocks: [{ kind: "text", reminder: false, result: null }] },
@@ -42,7 +48,7 @@ it("uses only the fake CLI, verifies a tool resume, and writes only fixed report
           isError: "absent", text: "file", detail: { resultLines: fileLines + 1, fileLines, numbered: true, numberFormat: "arrow",
             padded: true, leadingExtra: 0, trailingExtra: 1, reminder: false, fileInText: true } } }] },
       ] } } },
-    { step: "paid_refusal", outcome: "passed", cliStarts: { run: 3, "mcp-list": list, "mcp-enable": 2 },
+    { step: "paid_refusal", outcome: "passed", cliStarts: { run: 3, "mcp-list": list, "mcp-enable": 2 }, cliExits: [],
       claudeRequests: { messages: 0, countTokens: 0 }, usageSource: "none", client: errorExit, refusals: clean,
       diagnosis: { ...quiet(3), legEvent: "cursor_model_not_in_pool", paidRequests: [paidShape, paidShape, paidShape] } },
   ]);
@@ -67,6 +73,7 @@ it("stops the check on a non-bridge tool event and does not retry", async (t) =>
   assert.equal(await site.run(), 1);
   assert.deepEqual(await site.report(), [
     { step: "plain_stream", outcome: "check_failed", cliStarts: { run: 1, "mcp-list": 1, "mcp-enable": 1 },
+      cliExits: [...preflight, exit("run", "under_64k", null, "SIGTERM")],
       claudeRequests: { messages: 1, countTokens: 1 }, usageSource: "none", client: errorExit, refusals: stopped,
       diagnosis: { ...quiet(1), legEvent: "cursor_tool_not_allowed",
         toolRefusal: { site: "builtin", code: null, path: [], keys: ["readToolCall"], shape: {
@@ -84,8 +91,10 @@ it("stops at the cap if Cursor asks for a second Read in the same turn", async (
   assert.equal(await site.run(), 1);
   assert.deepEqual(await site.report(), [
     { step: "plain_stream", outcome: "passed", cliStarts: { run: 1, "mcp-list": 1, "mcp-enable": 1 },
+      cliExits: [...preflight, exit("run", "under_1k")],
       claudeRequests: { messages: 1, countTokens: 1 }, usageSource: "result", client: answered, refusals: clean, diagnosis: quiet(1) },
     { step: "tool_round_trip", outcome: "start_cap", cliStarts: { run: 2, "mcp-list": 1, "mcp-enable": 2 },
+      cliExits: [exit("mcp-enable"), exit("run", "under_64k")],
       claudeRequests: { messages: 0, countTokens: 0 }, usageSource: "none", client: errorExit, refusals: stopped,
       diagnosis: { ...quiet(1), legEvent: "cursor_tool_not_allowed", replyCheck: "extra_tool" } },
   ]);

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
 import { it } from "node:test";
-import { COOLDOWN_MS, LIVE_PHRASE, RUN_TIMEOUT_MS, bodyShape, cappedStarts, claudeReady, clientFacts, exercise, isOpening,
+import { COOLDOWN_MS, LIVE_PHRASE, RUN_TIMEOUT_MS, bodyShape, cappedStarts, claudeReady, clientFacts, exercise, isOpening, stderrClass,
   continuationCheck, continuationFact, isReadContinuation, resultTextFact, main, preflight, probeConfig, promptAllowed, readInputCheck, readSchemaOf, type MainIO, type StartCounts,
   type Step } from "../../e2e/gates/cursor-live-check.js";
 import type { NativeProcessResult } from "../../e2e/gates/native-process.js";
@@ -180,6 +180,37 @@ it("charges no CLI starts when the paid step tries to start a command", () => {
   assert.equal(ledger.capped(), true);
 });
 
+for (const [text, expected] of [
+  ["", "empty"],
+  ["Cannot use this model: composer-2.5. Available models: auto", "unknown_model"],
+  ["Authentication required. Please run 'agent login' first.", "sign_in"],
+  ["You are not logged in.", "sign_in"],
+  ["Error: Unauthorized", "sign_in"],
+  ["You have reached your usage limit.", "usage_limit"],
+  ["Error: something broke", "other"],
+] as const) {
+  it(`classes CLI stderr ${JSON.stringify(text.slice(0, 24))} as ${expected}`, () => {
+    assert.equal(stderrClass(Buffer.from(text)), expected);
+  });
+}
+
+it("records closed exit facts of each CLI process and no CLI text", async () => {
+  const secret = "token-like-value-0123456789";
+  const ledger = cappedStarts({ start: ({ kind }) => ok({ stdout: new PassThrough(), stdin: new PassThrough(),
+    stderr: Promise.resolve(ok(Buffer.from(kind === "run" ? `Authentication required ${secret}` : ""))),
+    exited: Promise.resolve(kind === "run" ? ok({ code: 1, signal: null }) : err("timeout" as const)), killGroup: () => {} }) });
+  const run = ledger.runner.start({ kind: "run", workspace, model: "composer-2.5" });
+  assert.ok(run.ok);
+  run.value.stdout.resume();
+  assert.ok(ledger.runner.start({ kind: "mcp-list" }).ok);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(ledger.exits(), [
+    { kind: "run", failure: null, code: 1, signal: null, stdout: "empty", stderr: "sign_in" },
+    { kind: "mcp-list", failure: "timeout", code: null, signal: null, stdout: "not_metered", stderr: "empty" },
+  ]);
+  assert.equal(JSON.stringify(ledger.exits()).includes(secret), false);
+});
+
 it("never retries or continues after a failed step", async () => {
   const steps: Step[] = [];
   const client = { failure: "spawn_error", code: null, signal: null, answer: "none" } as const;
@@ -206,7 +237,7 @@ it("refuses a paid step that changes any CLI count", async () => {
     if (step === "paid_refusal") counts = { ...counts, "mcp-list": 3 };
     return { passed: true, claudeRequests: { messages: 0, countTokens: 0 }, client: null, refusals: { auth: 0, relay: 0, first: null, shape: null },
       diagnosis: { cursorRequests: 1, legEvent: null, replyCheck: null, toolRefusal: null, readInput: null, continuation: null, paidRequests: [] } };
-  }, { counts: () => counts, capped: () => false });
+  }, { counts: () => counts, capped: () => false, exits: () => [] });
   assert.deepEqual(steps, ["plain_stream", "tool_round_trip", "paid_refusal"]);
   assert.equal(report[2]?.outcome, "paid_counts_changed");
 });
