@@ -13,10 +13,13 @@ import { createCursorRunner, prepareCursorFolders, resolveCursorBinary, type Cur
 import { CursorUsageRecorder } from "./cursor-usage.js";
 import { prepareCursorWorkspaces } from "./cursor-workspace.js";
 import { subswitchStateDir } from "./routing/state-dir.js";
-import { createTogetherAuth, createTogetherKeyReader, envKeyPresent, type TogetherKeyReaderDeps } from "./together-auth.js";
+import { createTogetherAuth, createTogetherKeyReader, envKeyPresence, envKeyPresent, type TogetherKeyReaderDeps } from "./together-auth.js";
 import { createTogetherHandler } from "./together-handler.js";
 import { createKimiAuth, type KimiStoreDeps } from "./kimi-native-auth.js";
+import { KimiNativeError } from "./kimi-errors.js";
 import { createKimiNativeStore } from "./kimi-native-store.js";
+import { readDoctorFile } from "./doctor-file-read.js";
+import type { DoctorJsonDeps } from "./doctor-json.js";
 import { createKimiHandler } from "./kimi-handler.js";
 import { createGeminiAuth, type GeminiAuthDeps } from "./gemini-auth.js";
 import { createGeminiAccountBlockLatch } from "./gemini-errors.js";
@@ -28,6 +31,7 @@ import https from "node:https";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { accessSync, constants, existsSync, lstatSync, realpathSync } from "node:fs";
+import { lstat } from "node:fs/promises";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { toAnthropicErrorBody, SYNTHESIZED_HEADER, SYNTHESIZED_MARKER } from "./errors.js";
 import { applyInboundPolicy, hostGateVerdict, SERVER_TUNING } from "./inbound-policy.js";
@@ -226,6 +230,33 @@ export const liveGeminiDeps = (): GeminiProviderDeps => ({
   }),
   fetch: liveGeminiFetch,
 });
+
+/** Give JSON doctor only local reads and presence probes. */
+export const liveDoctorJsonDeps = (): DoctorJsonDeps => {
+  const together = liveTogetherKeyReaderDeps();
+  const { env, platform } = together;
+  const { keychainItemPresence } = createTogetherKeyReader(together);
+  const { openStore } = liveKimiStoreDeps();
+  const { probe } = createKeychainReader({
+    env, platform, loginKeychainPath: join(homedir(), "Library", "Keychains", "login.keychain-db"),
+    exec: promisify(execFile), setTimer: scheduleTimer,
+  });
+  return {
+    now: Date.now, platform, home: env.HOME, togetherEnv: envKeyPresence(env),
+    readBoundedFile: readDoctorFile,
+    readKimi: async (path, signal) => {
+      try {
+        const { record } = await openStore(path).read(signal);
+        return ok({ expires_at: record.expires_at });
+      } catch (cause) {
+        return err(cause instanceof KimiNativeError ? cause.code : "unavailable");
+      }
+    },
+    probeTogether: keychainItemPresence,
+    probeKeychain: probe,
+    lstat: (path) => lstat(path),
+  };
+};
 
 const createGeminiProvider = (config: Config, logger: Logger, deps: GeminiProviderDeps): ProviderHandler => {
   const provider = config.providers.gemini;

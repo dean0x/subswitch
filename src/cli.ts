@@ -1,28 +1,20 @@
 #!/usr/bin/env node
 import { CLIENT_IDS, parseClientSelection, selectedClients, type ClientId, type ClientSelection as Client } from "./clients.js";
-import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { lstat, readFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { parseArgs, promisify } from "node:util";
+import { parseArgs } from "node:util";
 import { createColors } from "picocolors";
 import { type Config, type LoadConfigResult, aliasesByProvider, enumerateDestinations, loadConfig, providerConfigFor, DEFAULT_PORT } from "./config.js";
 import { cursorPolicy, formatProviderBanner, formatRedirectBanner, modelProviderRows, modelRedirectRows } from "./cli-report.js";
-import { liveCursorCommandDeps, liveGeminiDeps, liveKimiStoreDeps, liveTogetherKeyReaderDeps, buildDeps, closeProviders, createProxyServer, listenServer, vetConfig } from "./server.js";
+import { liveCursorCommandDeps, liveDoctorJsonDeps, liveGeminiDeps, liveKimiStoreDeps, liveTogetherKeyReaderDeps, buildDeps, closeProviders, createProxyServer, listenServer, vetConfig } from "./server.js";
 import { CURSOR_ERRORS } from "./cursor-errors.js";
 import { CURSOR_MODEL_QUALIFIER, CURSOR_POOL_MODEL_IDS } from "./cursor-models.js";
 import { readCursorModels } from "./cursor-runner.js";
 import { noopLogger } from "./logger.js";
 import { runDoctor, makeLiveHttpGet, makeLiveTlsConnect, makeLiveListAgentFiles, makeLiveReadTextFile } from "./doctor.js";
-import { runDoctorJson, type DoctorJsonDeps } from "./doctor-json.js";
-import { readDoctorFile } from "./doctor-file-read.js";
-import { createKeychainReader } from "./keychain-read.js";
-import { KimiNativeError } from "./kimi-errors.js";
-import { createKimiNativeStore } from "./kimi-native-store.js";
-import { err, ok } from "./result.js";
-import { createTogetherKeyReader, envKeyPresent, TOGETHER_API_KEY_ENV } from "./together-auth.js";
+import { runDoctorJson } from "./doctor-json.js";
 import {
   runInitInteractive,
   runInitNonInteractive,
@@ -504,36 +496,6 @@ const serve = async (
 // ---------------------------------------------------------------------------
 // doctor
 // ---------------------------------------------------------------------------
-
-const liveDoctorJsonDeps = (): DoctorJsonDeps => {
-  const { env, platform } = process;
-  const { keychainItemPresence } = createTogetherKeyReader(liveTogetherKeyReaderDeps());
-  const { probe } = createKeychainReader({
-    env, platform, loginKeychainPath: join(homedir(), "Library", "Keychains", "login.keychain-db"),
-    exec: promisify(execFile),
-    setTimer: (expire, delay) => {
-      const timer = setTimeout(expire, delay);
-      return () => clearTimeout(timer);
-    },
-  });
-  let togetherEnv: DoctorJsonDeps["togetherEnv"] = "absent";
-  if (env[TOGETHER_API_KEY_ENV] !== undefined) togetherEnv = envKeyPresent(env) ? "present" : "unknown";
-  return {
-    now: Date.now, platform, home: env.HOME, togetherEnv,
-    readBoundedFile: readDoctorFile,
-    readKimi: async (path, signal) => {
-      try {
-        const { record } = await createKimiNativeStore(path).read(signal);
-        return ok({ expires_at: record.expires_at });
-      } catch (cause) {
-        return err(cause instanceof KimiNativeError ? cause.code : "unavailable");
-      }
-    },
-    probeTogether: keychainItemPresence,
-    probeKeychain: probe,
-    lstat: (path) => lstat(path),
-  };
-};
 
 const doctorJson = async (loaded: ReturnType<typeof loadConfig>): Promise<void> => {
   if (!loaded.ok) {
