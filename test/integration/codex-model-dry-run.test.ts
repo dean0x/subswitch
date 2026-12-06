@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { lstat, mkdtemp, readFile, readdir, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { Transform } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { createLedger, type TurnObservation } from "../../e2e/gates/codex-model-ledger.js";
 import type { DryOptions } from "../../e2e/gates/codex-model-check.js";
@@ -73,6 +74,7 @@ test("sends a completed Read and linked continuation, then two status checks, wi
   assert.equal(first.anthropicCalls, 0);
   assert.equal(first.uaVersion, DEFAULT);
   assert.equal(first.next, "row_a");
+  assert.ok(first.results.every(row => row.contentType === "text/event-stream"));
   assert.deepEqual(first.results.map(r => [r.model, r.sent, r.terminal, r.toolCall, r.answer, r.outcome]), [
     [TERRA, 2, "completed", true, "exact", "pass"], [OLD_SOL, 1, "completed", null, null, "pass"],
     [OLD_TERRA, 1, "completed", null, null, "pass"],
@@ -120,7 +122,9 @@ for (const [label, response, sent, next] of [
     assert.equal(second.codexRequests, sent);
     assert.equal(second.checkRequests, sent + 3);
     assert.equal(second.next, next);
-    assert.equal(second.results.find(r => r.model === SOL)?.outcome, "not_sent");
+    const sol = second.results.find(r => r.model === SOL);
+    assert.equal(sol?.outcome, "not_sent");
+    assert.equal(sol?.contentType, null);
   });
 }
 
@@ -133,9 +137,56 @@ for (const [status, code] of [[401, "other_4xx"], [429, "other_4xx"], [500, "htt
     assert.equal(first.codexAttempts, 3);
     assert.equal(first.codexRequests, 3);
     assert.equal(first.results[0]?.status, status);
+    assert.equal(first.results[0]?.contentType, "invalid");
     assert.equal(first.results[0]?.code, code);
     assert.equal(first.results[0]?.outcome, "inconclusive");
     assert.equal(reads, 1);
+  });
+}
+
+const sseHeaders = { "content-type": "text/event-stream" };
+const failureCases = [
+  { code: "not_event_stream", contentType: "application/json", status: 200, dry: { reply: () => new Response("{}", {
+    headers: { "content-type": "Application/JSON; charset=utf-8" },
+  }) } },
+  { code: "not_event_stream", contentType: "invalid", status: 200, dry: { reply: () => new Response("{}", {
+    headers: { "content-type": "text /event-stream; charset=utf-8" },
+  }) } },
+  { code: "no_body", contentType: "text/event-stream", status: 200,
+    dry: { reply: () => new Response(null, { headers: sseHeaders }) } },
+  { code: "empty_chunk", contentType: "text/event-stream", status: 200, dry: { reply: () => new Response(
+    new ReadableStream({ start(controller) { controller.enqueue(new Uint8Array(0)); controller.close(); } }),
+    { headers: sseHeaders },
+  ) } },
+  { code: "read_error", contentType: "text/event-stream", status: 200, dry: { reply: () => new Response(
+    new ReadableStream({ start(controller) { controller.error(new Error("Fixture read error.")); } }),
+    { headers: sseHeaders },
+  ) } },
+  { code: "decode_error", contentType: "text/event-stream", status: 200,
+    dry: { reply: () => new Response(Uint8Array.of(0xff), { headers: sseHeaders }) } },
+  { code: "sse_parse_error", contentType: "text/event-stream", status: 200, dry: {
+    createParser: () => new Transform({ transform(_chunk, _encoding, callback) {
+      callback(new Error("Fixture parser error."));
+    } }),
+  } },
+  { code: "transport_failure", contentType: null, status: null,
+    dry: { reply: () => Promise.reject(new Error("Fixture send error.")) } },
+] as const;
+
+for (const { code, contentType, status, dry } of failureCases) {
+  test(`records ${code} with content type ${contentType} and no refusal`, async t => {
+    const { code: exit, first, second } = await run(t, dry);
+    assert.equal(exit, 1);
+    assert.equal(second, undefined);
+    assert.equal(first.codexRequests, 3);
+    assert.deepEqual(first.refusals, []);
+    for (const row of first.results) {
+      assert.equal(row.code, code);
+      assert.equal(row.status, status);
+      assert.equal(row.contentType, contentType);
+      assert.equal(row.streamed, false);
+      assert.equal(row.outcome, "inconclusive");
+    }
   });
 }
 
@@ -219,7 +270,7 @@ test("refuses another destination and a send outside the ledger before either ca
 
 test("retains the real 401 but returns a bodyless 502 to the handler", async () => {
   const { createTransport } = await gate();
-  const turn = { slot: { model: TERRA, turn: 1 }, status: null, fact: { kind: "transport_failure" } } as const;
+  const turn = { slot: { model: TERRA, turn: 1 }, status: null, contentType: null, fact: { kind: "missing" } } as const;
   const transport = createTransport({ signal: new AbortController().signal, variant: { variant: "default", version: DEFAULT },
     pending: () => turn, reserve: () => true, refuse: () => assert.fail("The request is valid."),
     send: async () => Response.json({ detail: "Do not relay this." }, { status: 401 }) });
@@ -297,6 +348,8 @@ test("accepts the last permitted byte, then cancels at the next byte or the dead
     const report = reportSchema.parse(JSON.parse(await readFile(join(root, folder, "report.json"), "utf8")));
     const cutoff = variant === "over" ? "bytes" : variant === "stall" ? "time" : null;
     assert.equal(report.results[0]?.cutoff, cutoff);
+    assert.equal(report.results[0]?.code, cutoff === null ? null : `cutoff_${cutoff}`);
+    assert.equal(report.results[0]?.contentType, "text/event-stream");
     assert.equal(report.results[0]?.outcome, cutoff === null ? "pass" : "inconclusive");
     assert.equal(code, cutoff === null ? 0 : 1);
     assert.equal(cancellations, variant === "exact" ? 0 : variant === "over" ? 1 : 2);
@@ -357,7 +410,9 @@ test("writes only a fixed refusal if evidence contains unapproved fields or text
   assert.ok(second);
   const { folder: _folder, ...validated } = first;
   for (const extra of [{ headers: {} }, { account_id: "demo" }, { response_id: "demo" }, { session_id: "demo" },
-    { tool_call_id: "demo" }, { failure: "raw text" }, { results: [{ ...validated.results[0], text: "raw text" }] }]) {
+    { tool_call_id: "demo" }, { failure: "raw text" }, { results: [{ ...validated.results[0], text: "raw text" }] },
+    { results: [{ ...validated.results[0], contentType: "text/event-stream; charset=utf-8" }] },
+    { results: [{ ...validated.results[0], contentType: `text/${"a".repeat(65)}` }] }]) {
     const { root } = await temp(t);
     assert.equal(await saveReport(root, { ...validated, ...extra }), false);
     assert.deepEqual(JSON.parse(await readFile(join(root, "report.json"), "utf8")), { success: false, failure: "evidence" });

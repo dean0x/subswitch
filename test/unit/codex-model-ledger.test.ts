@@ -112,8 +112,9 @@ for (const status of [400, 404, 422, 401, 403, 408, 429, 500, 503]) {
   });
 }
 
-test("transport, missing evidence, cutoffs and a local refusal do not qualify", () => {
-  for (const kind of ["transport_failure", "cutoff_bytes", "cutoff_time", "local_refusal", "missing"] as const) {
+test("reply failures, cutoffs and missing evidence give no pass or refusal", () => {
+  for (const kind of ["transport_failure", "not_event_stream", "no_body", "empty_chunk", "read_error", "decode_error",
+    "sse_parse_error", "cutoff_bytes", "cutoff_time", "local_refusal", "missing"] as const) {
     assert.deepEqual(modelOutcome("round_trip", { kind }), { outcome: "inconclusive", code: kind });
     assert.deepEqual(modelOutcome("round_trip", read, { kind }), { outcome: "inconclusive", code: kind });
     assert.deepEqual(modelOutcome("status", { kind }), { outcome: "inconclusive", code: kind });

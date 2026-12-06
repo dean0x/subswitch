@@ -85,7 +85,10 @@ export const toolUseFact = (calls: readonly { readonly name: string; readonly in
 export const linkToolResult = (callId: string | undefined, resultIds: readonly string[]): boolean =>
   Boolean(callId) && resultIds.length === 1 && resultIds[0] === callId;
 
-type TurnFailure = "transport_failure" | "cutoff_bytes" | "cutoff_time" | "local_refusal" | "missing";
+export const REPLY_FAILURE_CODES = ["transport_failure", "not_event_stream", "no_body", "empty_chunk", "read_error",
+  "decode_error", "sse_parse_error", "cutoff_bytes", "cutoff_time"] as const;
+export type ReplyFailure = (typeof REPLY_FAILURE_CODES)[number];
+type TurnFailure = ReplyFailure | "local_refusal" | "missing";
 export type RunFailure = "gate" | "cleanup" | "evidence";
 interface StreamObservation {
   readonly kind: "stream";

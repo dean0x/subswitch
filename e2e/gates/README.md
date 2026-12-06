@@ -105,7 +105,9 @@ It uses a separate loopback proxy. It does not start Claude Code or use your Sub
 - The check accepts only the declared `Read` call. It returns a fabricated fixture and never reads the path from the call.
   A pass requires a complete upstream event and a complete translated result.
 - Each stage writes a new private `codex-models-<variant>-*/report.json` file. It does not overwrite an earlier report.
-  The report lists counts, status, outcomes and the next action. It contains no raw replies or identifiers from the provider.
+  The report lists counts, reply status, media type, outcomes, failure codes and the next action.
+  The media type has no parameters. It is `invalid` for an absent or invalid header and `null` if no reply arrives.
+  The report contains no raw replies or identifiers from the provider.
 
 If the result is inconclusive, keep the report and stop. Do not repeat the live run to replace evidence.
 

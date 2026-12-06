@@ -16,8 +16,8 @@ import { buildDeps, createProxyServer, listenServer, type ServerDeps } from "../
 import type { ProviderHandler } from "../../src/provider-handler.js";
 import {
   CODEX_RESPONSES_URL, CODEX_USER_AGENT_NAME, ERROR_TEXT_BYTES, MAX_REPLY_BYTES, MAX_STAGE_REQUESTS,
-  READ_FIXTURE_PATH, REQUEST_MS, RUN_MS, classifyError, createLedger, linkToolResult, stagePhrase, toolUseFact,
-  type ModelId, type RunFailure, type Slot, type StageResult, type StageVariant, type TurnObservation,
+  READ_FIXTURE_PATH, REPLY_FAILURE_CODES, REQUEST_MS, RUN_MS, classifyError, createLedger, linkToolResult, stagePhrase, toolUseFact,
+  type ModelId, type ReplyFailure, type RunFailure, type Slot, type StageResult, type StageVariant, type TurnObservation,
 } from "./codex-model-ledger.js";
 import {
   answerFit, anthropicStub, askLine, close, confirmLive, createReadFixture, freePort, parseArguments, privateFolder,
@@ -46,12 +46,14 @@ const refusalSchema = z.enum(["auth", "model", "shape", "slot", "provider", "des
 const terminalSchema = z.enum(["completed", "incomplete", "failed", "eof"]);
 const nextSchema = z.enum(["row_a", "raised_run", "row_b", "row_c", "stop"]);
 const count = (max: number) => z.number().int().min(0).max(max);
+const mediaTypeSchema = z.string().regex(/^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$/);
 const resultSchema = z.strictObject({
   model: z.enum(["gpt-6.1-terra", "gpt-6.2-sol", "gpt-5.6-sol", "gpt-5.6-terra"]), sent: count(2),
-  status: count(599).nullable(), streamed: z.boolean(), terminal: terminalSchema.nullable(), toolCall: z.boolean().nullable(),
+  status: count(599).nullable(), contentType: z.union([mediaTypeSchema, z.literal("invalid")]).nullable(),
+  streamed: z.boolean(), terminal: terminalSchema.nullable(), toolCall: z.boolean().nullable(),
   answer: z.enum(["exact", "contained", "too_long", "absent"]).nullable(),
   outcome: z.enum(["pass", "confirmed_refusal", "inconclusive", "not_sent"]),
-  code: z.enum(["model_unsupported", "client_version", "other_4xx", "transport_failure", "cutoff_bytes", "cutoff_time",
+  code: z.enum(["model_unsupported", "client_version", "other_4xx", ...REPLY_FAILURE_CODES,
     "local_refusal", "missing", "gate", "cleanup", "evidence", "http_status", "incomplete_stream", "wrong_tool",
     "unlinked_result", "another_tool", "answer_missing"]).nullable(),
   floorVersion: versionSchema.nullable(), cutoff: z.enum(["bytes", "time"]).nullable(),
@@ -72,16 +74,16 @@ type StageFile = { readonly folder: string; readonly result: StageResult };
 type MainIO = GateIO & { out(line: string): void };
 type Next = z.infer<typeof nextSchema>;
 type OutcomeEvidence = z.infer<typeof resultSchema>;
-type ReadFailure = "cutoff_time" | "cutoff_bytes" | "transport_failure";
+type ReadFailure = "cutoff_time" | "cutoff_bytes" | "empty_chunk" | "read_error";
 type ByteReply = Result<Buffer, ReadFailure>;
-const failure = (signal: AbortSignal): ReadFailure => signal.aborted ? "cutoff_time" : "transport_failure";
 
 /** Retain at most the byte allowance. Cancel the reader on the first excess byte or deadline. */
 async function readBytes(body: NonNullable<Response["body"]>, max: number, signal: AbortSignal): Promise<ByteReply> {
-  const reader = body.getReader();
-  const cancel = () => { void reader.cancel().catch(() => {}); };
-  signal.addEventListener("abort", cancel, { once: true });
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  const cancel = () => { void reader?.cancel().catch(() => {}); };
   try {
+    reader = body.getReader();
+    signal.addEventListener("abort", cancel, { once: true });
     const parts: Uint8Array[] = [];
     let bytes = 0;
     for (let i = 0; i <= max; i++) {
@@ -89,18 +91,18 @@ async function readBytes(body: NonNullable<Response["body"]>, max: number, signa
       const { done, value } = await reader.read();
       if (signal.aborted) return err("cutoff_time");
       if (done) return ok(Buffer.concat(parts, bytes));
-      if (value.byteLength === 0) return err("transport_failure");
+      if (value.byteLength === 0) return err("empty_chunk");
       bytes += value.byteLength;
       if (bytes > max) return err("cutoff_bytes");
       parts.push(value);
     }
     return err("cutoff_bytes");
   } catch {
-    return err(failure(signal));
+    return err(signal.aborted ? "cutoff_time" : "read_error");
   } finally {
     signal.removeEventListener("abort", cancel);
     cancel();
-    reader.releaseLock();
+    reader?.releaseLock();
   }
 }
 
@@ -113,8 +115,8 @@ const objectJson = (text: string): Record<string, unknown> | undefined => {
   }
 };
 
-const parseFrames = async (body: Buffer): Promise<SseEvent[]> => {
-  const parser = createSseParser(MAX_REPLY_BYTES);
+const parseFrames = async (body: Buffer, createParser = createSseParser): Promise<SseEvent[]> => {
+  const parser = createParser(MAX_REPLY_BYTES);
   const frames: SseEvent[] = [];
   parser.on("data", (event: SseEvent) => frames.push(event));
   await new Promise<void>((resolve, reject) => {
@@ -148,6 +150,7 @@ interface WireTurn {
   readonly slot: Slot;
   readonly continuation?: { readonly id: string; readonly value: string };
   status: number | null;
+  contentType: OutcomeEvidence["contentType"];
   fact: TransportFact;
 }
 interface TransportOptions {
@@ -159,9 +162,13 @@ interface TransportOptions {
   readonly refuse: (code: Refusal) => void;
   readonly requestMs?: number;
   readonly replyBytes?: number;
+  readonly createParser?: typeof createSseParser;
 }
 const refusedReply = () => new Response(null, { status: 502 });
-const eventStream = (headers: Headers) => headers.get("content-type")?.split(";", 1)[0]?.trim() === "text/event-stream";
+const failReply = (turn: WireTurn, signal: AbortSignal, kind: ReplyFailure): Response => {
+  turn.fact = { kind: signal.aborted ? "cutoff_time" : kind };
+  return refusedReply();
+};
 const userAgent = (variant: StageVariant) => `${CODEX_USER_AGENT_NAME}/${variant.version}`;
 
 function validLink(input: unknown, continuation: WireTurn["continuation"]): boolean {
@@ -176,35 +183,40 @@ function validLink(input: unknown, continuation: WireTurn["continuation"]): bool
     outputs[0]?.["output"] === continuation.value;
 }
 
-async function captureReply(response: Response, turn: WireTurn, signal: AbortSignal, variant: StageVariant, max: number): Promise<Response> {
-  turn.status = response.status;
+async function captureReply(response: Response, turn: WireTurn, signal: AbortSignal,
+  { variant, replyBytes: max = MAX_REPLY_BYTES, createParser }: Pick<TransportOptions, "variant" | "replyBytes" | "createParser">): Promise<Response> {
   if (!response.ok) {
-    const { text, complete, truncated } = await readBoundedBody(response.body, Math.min(max, ERROR_TEXT_BYTES), signal);
+    const read = await readBoundedBody(response.body, Math.min(max, ERROR_TEXT_BYTES), signal).then(ok, () => err("read_error" as const));
+    if (!read.ok) return failReply(turn, signal, read.error);
+    const { text, complete, truncated } = read.value;
     turn.fact = signal.aborted ? { kind: "cutoff_time" } : truncated ? { kind: "cutoff_bytes" } : {
       kind: "http_error", status: response.status,
       error: classifyError(Buffer.from(text), complete && !text.includes("�"), turn.slot.model, variant.version),
     };
     return response.status < 200 || response.status === 401 ? refusedReply() : new Response(null, { status: response.status });
   }
-  if (response.body === null || !eventStream(response.headers)) {
+  if (turn.contentType !== "text/event-stream") {
     void response.body?.cancel().catch(() => {});
-    return refusedReply();
+    return failReply(turn, signal, "not_event_stream");
   }
+  if (response.body === null) return failReply(turn, signal, "no_body");
   const body = await readBytes(response.body, max, signal);
-  if (!body.ok) {
-    turn.fact = { kind: body.error };
-    return refusedReply();
+  if (!body.ok) return failReply(turn, signal, body.error);
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(body.value);
+  } catch {
+    return failReply(turn, signal, "decode_error");
   }
   // The SSE parser can flush an unterminated tail. Do not count that tail as a terminal frame.
-  const text = new TextDecoder("utf-8", { fatal: true }).decode(body.value);
   const lf = text.lastIndexOf("\n\n");
   const crlf = text.lastIndexOf("\n\r\n");
   const boundary = Math.max(lf < 0 ? 0 : lf + 2, crlf < 0 ? 0 : crlf + 3);
-  const terminal = upstreamTerminal(await parseFrames(Buffer.from(text.slice(0, boundary))));
-  turn.fact = signal.aborted ? { kind: "cutoff_time" } : {
-    kind: "upstream_stream", terminal: terminal === "completed" && text.slice(boundary).trim() !== "" ? "failed" : terminal,
-  };
-  if (signal.aborted) return refusedReply();
+  const frames = await parseFrames(Buffer.from(text.slice(0, boundary)), createParser).then(ok, () => err("sse_parse_error" as const));
+  if (!frames.ok) return failReply(turn, signal, frames.error);
+  if (signal.aborted) return failReply(turn, signal, "cutoff_time");
+  const terminal = upstreamTerminal(frames.value);
+  turn.fact = { kind: "upstream_stream", terminal: terminal === "completed" && text.slice(boundary).trim() !== "" ? "failed" : terminal };
   return new Response(new Uint8Array(body.value), { status: response.status, headers: { "content-type": "text/event-stream" } });
 }
 
@@ -222,24 +234,30 @@ export const createTransport = (options: TransportOptions): typeof fetch => asyn
     if (!options.reserve()) return reject("slot");
     const timeout = AbortSignal.timeout(options.requestMs ?? REQUEST_MS);
     const signal = AbortSignal.any([options.signal, timeout, ...(init.signal ? [init.signal] : [])]);
+    let response: Response;
     try {
-      const response = await options.send(CODEX_RESPONSES_URL, { ...init, redirect: "error", signal });
-      turn.status = response.status;
-      if (response.redirected || (response.status >= 300 && response.status < 400)) {
-        void response.body?.cancel().catch(() => {});
-        return reject("redirect");
-      }
-      return await captureReply(response, turn, signal, options.variant, options.replyBytes ?? MAX_REPLY_BYTES);
+      response = await options.send(CODEX_RESPONSES_URL, { ...init, redirect: "error", signal });
     } catch {
-      turn.fact = { kind: failure(signal) };
-      return refusedReply();
+      return failReply(turn, signal, "transport_failure");
     }
+    turn.status = response.status;
+    const mediaType = mediaTypeSchema.safeParse(response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase());
+    turn.contentType = mediaType.success ? mediaType.data : "invalid";
+    if (response.redirected || (response.status >= 300 && response.status < 400)) {
+      void response.body?.cancel().catch(() => {});
+      return reject("redirect");
+    }
+    return await captureReply(response, turn, signal, options);
   } catch {
     return reject("wire");
   }
 };
 
-interface LocalReply { readonly status: number; readonly streamed: boolean; readonly body: ByteReply }
+interface LocalReply {
+  readonly status: number;
+  readonly streamed: boolean;
+  readonly body: Result<Buffer, ReadFailure | "transport_failure">;
+}
 const localRequest = (port: number, credential: string, body: Buffer, signal: AbortSignal): Promise<LocalReply> =>
   new Promise(resolve => {
     const req = request({ host: HOST, port, path: MESSAGES_PATH, method: "POST", signal, agent: false,
@@ -249,7 +267,7 @@ const localRequest = (port: number, credential: string, body: Buffer, signal: Ab
       void readBytes(Readable.toWeb(res) as NonNullable<Response["body"]>, MAX_REPLY_BYTES, signal)
         .then(result => resolve({ status: res.statusCode ?? 0, streamed, body: result }));
     });
-    req.on("error", () => resolve({ status: 0, streamed: false, body: err(failure(signal)) }));
+    req.on("error", () => resolve({ status: 0, streamed: false, body: err(signal.aborted ? "cutoff_time" : "transport_failure") }));
     req.end(body);
   });
 
@@ -265,6 +283,7 @@ export interface DryOptions {
   readonly reply?: (input: DryReply) => Response | Promise<Response>;
   readonly replyBytes?: number;
   readonly requestMs?: number;
+  readonly createParser?: typeof createSseParser;
   readonly expiring?: boolean;
 }
 const isRoundTrip = (model: ModelId) => model === "gpt-6.1-terra" || model === "gpt-6.2-sol";
@@ -303,7 +322,8 @@ interface StageIO {
   readonly signal: AbortSignal;
   readonly credential: string;
   readonly refusals: Set<Refusal>;
-  readonly turns: { readonly slot: Slot; readonly status: number | null; readonly observed: TurnObservation }[];
+  readonly turns: { readonly slot: Slot; readonly status: number | null; readonly contentType: WireTurn["contentType"];
+    readonly observed: TurnObservation }[];
   pending?: Pending;
   attempts: number;
   anthropicCalls: number;
@@ -390,7 +410,7 @@ async function exercise(port: number, stage: StageIO, fixture: ReturnType<typeof
     if (slot.turn === 2 && id === undefined) return false;
     const continuation = id === undefined ? undefined : { id, value: fixture.readOutput };
     const body = modelBody(slot, slot.turn === 2 ? previous?.content : undefined, continuation);
-    const turn: Pending = { body, slot, claimed: false, fact: { kind: "transport_failure" }, status: null,
+    const turn: Pending = { body, slot, claimed: false, fact: { kind: "missing" }, status: null, contentType: null,
       ...(continuation === undefined ? {} : { continuation }) };
     stage.pending = turn;
     const [credential, requestBody] = dryLocal(turn, stage, i === 0 ? dry?.admission : undefined);
@@ -400,10 +420,12 @@ async function exercise(port: number, stage: StageIO, fixture: ReturnType<typeof
       if (dry?.admission !== undefined && stage.refusals.size > 0 && !localRefused(reply)) stage.refusals.add("wire");
       return false;
     }
-    if (stage.signal.aborted && turn.fact.kind === "transport_failure") turn.fact = { kind: "cutoff_time" };
+    if (stage.signal.aborted && (turn.fact.kind === "missing" || turn.fact.kind === "transport_failure")) {
+      turn.fact = { kind: "cutoff_time" };
+    }
     previous = await translated(reply, turn, answer);
     if (!turn.reservation.finish(previous.observed).ok) return false;
-    stage.turns.push({ slot, status: turn.status, observed: previous.observed });
+    stage.turns.push({ slot, status: turn.status, contentType: turn.contentType, observed: previous.observed });
     if (stage.refusals.size > 0 || stage.anthropicCalls > 0) return false;
     lastBody = body;
   }
@@ -446,6 +468,7 @@ async function serveStage(scratch: string, args: LiveArguments, stage: StageIO, 
   const transport = createTransport({ signal: stage.signal, variant: stage.variant, send,
     pending: () => stage.pending?.claimed ? stage.pending : undefined, reserve: () => reserveSend(stage),
     refuse: code => stage.refusals.add(code),
+    ...(dry?.createParser === undefined ? {} : { createParser: dry.createParser }),
     ...(dry?.replyBytes === undefined ? {} : { replyBytes: Math.min(MAX_REPLY_BYTES, dry.replyBytes) }),
     ...(dry?.requestMs === undefined ? {} : { requestMs: Math.min(REQUEST_MS, dry.requestMs) }),
   });
@@ -484,7 +507,8 @@ function modelEvidence(stage: StageIO, result: StageResult): OutcomeEvidence[] {
     const stream = last?.observed.kind === "stream" ? last.observed : undefined;
     const first = turns[0]?.observed;
     rows.push({ model: model as ModelId, sent: result.slots.filter(slot => slot.model === model).length,
-      status: last?.status ?? null, streamed: stream !== undefined, terminal: stream?.terminal ?? null,
+      status: last?.status ?? null, contentType: last?.contentType ?? null, streamed: stream !== undefined,
+      terminal: stream?.terminal ?? null,
       toolCall: isRoundTrip(model as ModelId) && first?.kind === "stream" ? first.toolUse === "fixture_read" : null,
       answer: last?.slot.turn === 2 ? stream?.answer ?? null : null,
       outcome: outcome.outcome, code: outcome.outcome === "inconclusive" ? outcome.code
