@@ -41,6 +41,9 @@ const SIGNALS = ["SIGINT", "SIGTERM"] as const;
 const EMPTY = Buffer.alloc(0);
 const logger = { log: () => {} };
 const MAX_SEQUENCE_SENDS = 7;
+const EVENT_STREAM = "text/event-stream";
+const MAX_RAW_CONTENT_TYPE = 100;
+const PRINTABLE_ASCII = /^[\x20-\x7E]*$/;
 const versionSchema = z.string().regex(/^(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d{0,2})$/);
 const refusalSchema = z.enum(["auth", "model", "shape", "slot", "provider", "destination", "wire", "redirect"]);
 const terminalSchema = z.enum(["completed", "incomplete", "failed", "eof"]);
@@ -49,7 +52,8 @@ const count = (max: number) => z.number().int().min(0).max(max);
 const mediaTypeSchema = z.string().regex(/^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$/);
 const resultSchema = z.strictObject({
   model: z.enum(["gpt-6.1-terra", "gpt-6.2-sol", "gpt-5.6-sol", "gpt-5.6-terra"]), sent: count(2),
-  status: count(599).nullable(), contentType: z.union([mediaTypeSchema, z.literal("invalid")]).nullable(),
+  status: count(599).nullable(), contentType: z.union([mediaTypeSchema, z.enum(["missing", "invalid"])]).nullable(),
+  contentTypeRaw: z.string().max(MAX_RAW_CONTENT_TYPE).regex(PRINTABLE_ASCII).nullable(),
   streamed: z.boolean(), terminal: terminalSchema.nullable(), toolCall: z.boolean().nullable(),
   answer: z.enum(["exact", "contained", "too_long", "absent"]).nullable(),
   outcome: z.enum(["pass", "confirmed_refusal", "inconclusive", "not_sent"]),
@@ -151,6 +155,7 @@ interface WireTurn {
   readonly continuation?: { readonly id: string; readonly value: string };
   status: number | null;
   contentType: OutcomeEvidence["contentType"];
+  contentTypeRaw: OutcomeEvidence["contentTypeRaw"];
   fact: TransportFact;
 }
 interface TransportOptions {
@@ -170,6 +175,29 @@ const failReply = (turn: WireTurn, signal: AbortSignal, kind: ReplyFailure): Res
   return refusedReply();
 };
 const userAgent = (variant: StageVariant) => `${CODEX_USER_AGENT_NAME}/${variant.version}`;
+
+function normalizeContentType(header: string): string {
+  let first = "invalid";
+  let start = 0;
+  let quoted = false;
+  for (let end = 0; end <= header.length; end++) {
+    const char = header[end];
+    // A comma inside a quoted parameter does not start a new item.
+    if (char === '"') quoted = !quoted;
+    if (quoted && char === "\\" && end + 1 < header.length) {
+      end++;
+      continue;
+    }
+    if (end < header.length && (char !== "," || quoted)) continue;
+    const media = mediaTypeSchema.safeParse(header.slice(start, end).split(";", 1)[0]?.trim().toLowerCase());
+    if (media.success) {
+      if (media.data === EVENT_STREAM) return EVENT_STREAM;
+      if (first === "invalid") first = media.data;
+    }
+    start = end + 1;
+  }
+  return first;
+}
 
 function validLink(input: unknown, continuation: WireTurn["continuation"]): boolean {
   if (!Array.isArray(input)) return false;
@@ -195,7 +223,7 @@ async function captureReply(response: Response, turn: WireTurn, signal: AbortSig
     };
     return response.status < 200 || response.status === 401 ? refusedReply() : new Response(null, { status: response.status });
   }
-  if (turn.contentType !== "text/event-stream") {
+  if (turn.contentType !== EVENT_STREAM && turn.contentType !== "missing") {
     void response.body?.cancel().catch(() => {});
     return failReply(turn, signal, "not_event_stream");
   }
@@ -217,7 +245,7 @@ async function captureReply(response: Response, turn: WireTurn, signal: AbortSig
   if (signal.aborted) return failReply(turn, signal, "cutoff_time");
   const terminal = upstreamTerminal(frames.value);
   turn.fact = { kind: "upstream_stream", terminal: terminal === "completed" && text.slice(boundary).trim() !== "" ? "failed" : terminal };
-  return new Response(new Uint8Array(body.value), { status: response.status, headers: { "content-type": "text/event-stream" } });
+  return new Response(new Uint8Array(body.value), { status: response.status, headers: { "content-type": EVENT_STREAM } });
 }
 
 export const createTransport = (options: TransportOptions): typeof fetch => async (url, init) => {
@@ -241,8 +269,14 @@ export const createTransport = (options: TransportOptions): typeof fetch => asyn
       return failReply(turn, signal, "transport_failure");
     }
     turn.status = response.status;
-    const mediaType = mediaTypeSchema.safeParse(response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase());
-    turn.contentType = mediaType.success ? mediaType.data : "invalid";
+    const header = response.headers.get("content-type");
+    if (header === null) {
+      turn.contentType = "missing";
+      turn.contentTypeRaw = "missing";
+    } else {
+      turn.contentType = normalizeContentType(header);
+      turn.contentTypeRaw = PRINTABLE_ASCII.test(header) ? header.slice(0, MAX_RAW_CONTENT_TYPE) : "unprintable";
+    }
     if (response.redirected || (response.status >= 300 && response.status < 400)) {
       void response.body?.cancel().catch(() => {});
       return reject("redirect");
@@ -322,8 +356,8 @@ interface StageIO {
   readonly signal: AbortSignal;
   readonly credential: string;
   readonly refusals: Set<Refusal>;
-  readonly turns: { readonly slot: Slot; readonly status: number | null; readonly contentType: WireTurn["contentType"];
-    readonly observed: TurnObservation }[];
+  readonly turns: (Readonly<Pick<WireTurn, "slot" | "status" | "contentType" | "contentTypeRaw">> &
+    { readonly observed: TurnObservation })[];
   pending?: Pending;
   attempts: number;
   anthropicCalls: number;
@@ -411,7 +445,7 @@ async function exercise(port: number, stage: StageIO, fixture: ReturnType<typeof
     const continuation = id === undefined ? undefined : { id, value: fixture.readOutput };
     const body = modelBody(slot, slot.turn === 2 ? previous?.content : undefined, continuation);
     const turn: Pending = { body, slot, claimed: false, fact: { kind: "missing" }, status: null, contentType: null,
-      ...(continuation === undefined ? {} : { continuation }) };
+      contentTypeRaw: null, ...(continuation === undefined ? {} : { continuation }) };
     stage.pending = turn;
     const [credential, requestBody] = dryLocal(turn, stage, i === 0 ? dry?.admission : undefined);
     const reply = await localRequest(port, credential, requestBody, stage.signal);
@@ -425,7 +459,8 @@ async function exercise(port: number, stage: StageIO, fixture: ReturnType<typeof
     }
     previous = await translated(reply, turn, answer);
     if (!turn.reservation.finish(previous.observed).ok) return false;
-    stage.turns.push({ slot, status: turn.status, contentType: turn.contentType, observed: previous.observed });
+    stage.turns.push({ slot, status: turn.status, contentType: turn.contentType, contentTypeRaw: turn.contentTypeRaw,
+      observed: previous.observed });
     if (stage.refusals.size > 0 || stage.anthropicCalls > 0) return false;
     lastBody = body;
   }
@@ -507,7 +542,8 @@ function modelEvidence(stage: StageIO, result: StageResult): OutcomeEvidence[] {
     const stream = last?.observed.kind === "stream" ? last.observed : undefined;
     const first = turns[0]?.observed;
     rows.push({ model: model as ModelId, sent: result.slots.filter(slot => slot.model === model).length,
-      status: last?.status ?? null, contentType: last?.contentType ?? null, streamed: stream !== undefined,
+      status: last?.status ?? null, contentType: last?.contentType ?? null, contentTypeRaw: last?.contentTypeRaw ?? null,
+      streamed: stream !== undefined,
       terminal: stream?.terminal ?? null,
       toolCall: isRoundTrip(model as ModelId) && first?.kind === "stream" ? first.toolUse === "fixture_read" : null,
       answer: last?.slot.turn === 2 ? stream?.answer ?? null : null,

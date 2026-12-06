@@ -74,7 +74,7 @@ test("sends a completed Read and linked continuation, then two status checks, wi
   assert.equal(first.anthropicCalls, 0);
   assert.equal(first.uaVersion, DEFAULT);
   assert.equal(first.next, "row_a");
-  assert.ok(first.results.every(row => row.contentType === "text/event-stream"));
+  assert.ok(first.results.every(row => row.contentType === "text/event-stream" && row.contentTypeRaw === "text/event-stream"));
   assert.deepEqual(first.results.map(r => [r.model, r.sent, r.terminal, r.toolCall, r.answer, r.outcome]), [
     [TERRA, 2, "completed", true, "exact", "pass"], [OLD_SOL, 1, "completed", null, null, "pass"],
     [OLD_TERRA, 1, "completed", null, null, "pass"],
@@ -125,6 +125,7 @@ for (const [label, response, sent, next] of [
     const sol = second.results.find(r => r.model === SOL);
     assert.equal(sol?.outcome, "not_sent");
     assert.equal(sol?.contentType, null);
+    assert.equal(sol?.contentTypeRaw, null);
   });
 }
 
@@ -137,7 +138,8 @@ for (const [status, code] of [[401, "other_4xx"], [429, "other_4xx"], [500, "htt
     assert.equal(first.codexAttempts, 3);
     assert.equal(first.codexRequests, 3);
     assert.equal(first.results[0]?.status, status);
-    assert.equal(first.results[0]?.contentType, "invalid");
+    assert.equal(first.results[0]?.contentType, "missing");
+    assert.equal(first.results[0]?.contentTypeRaw, "missing");
     assert.equal(first.results[0]?.code, code);
     assert.equal(first.results[0]?.outcome, "inconclusive");
     assert.equal(reads, 1);
@@ -145,13 +147,66 @@ for (const [status, code] of [[401, "other_4xx"], [429, "other_4xx"], [500, "htt
 }
 
 const sseHeaders = { "content-type": "text/event-stream" };
+const withContentType = (response: Response, value: string | null): Response => {
+  if (value === null) response.headers.delete("content-type");
+  else response.headers.set("content-type", value);
+  return response;
+};
+
+const longList = `application/json; note=${"a".repeat(100)}, text/event-stream`;
+for (const [label, value, normalized, raw] of [
+  ["no header", null, "missing", "missing"],
+  ["mixed case and a parameter", "TEXT/Event-Stream; charset=utf-8", "text/event-stream", "TEXT/Event-Stream; charset=utf-8"],
+  ["a list with an event stream", "application/json, text/event-stream", "text/event-stream", "application/json, text/event-stream"],
+  ["an event stream past the raw cap", longList, "text/event-stream", longList.slice(0, 100)],
+] as const) {
+  test(`passes a complete round trip with ${label}`, async t => {
+    const { code, first } = await run(t, { reply: ({ reply }) => withContentType(reply(), value) });
+    assert.equal(code, 0);
+    assert.equal(first.next, "row_a");
+    assert.equal(first.codexRequests, 4);
+    assert.deepEqual(first.results.map(row => [row.sent, row.terminal, row.toolCall, row.answer, row.outcome]), [
+      [2, "completed", true, "exact", "pass"], [1, "completed", null, null, "pass"], [1, "completed", null, null, "pass"],
+    ]);
+    for (const row of first.results) {
+      assert.equal(row.contentType, normalized);
+      assert.equal(row.contentTypeRaw, raw);
+    }
+  });
+}
+
+const longValue = "a".repeat(150);
+const quotedParameter = 'application/json; note="a, text/event-stream, b"';
+for (const [label, value, normalized, raw] of [
+  ["JSON", "application/json", "application/json", "application/json"],
+  ["a list without an event stream", "Application/JSON; charset=utf-8, text/plain", "application/json", "Application/JSON; charset=utf-8, text/plain"],
+  ["an event stream only in a quoted parameter", quotedParameter, "application/json", quotedParameter],
+  ["an invalid media type", "text /event-stream; charset=utf-8", "invalid", "text /event-stream; charset=utf-8"],
+  ["an empty header", "", "invalid", ""],
+  ["a 150 character header", longValue, "invalid", longValue.slice(0, 100)],
+  ["an unprintable character past the raw cap", `application/json; note=${longValue}é`, "application/json", "unprintable"],
+] as const) {
+  test(`rejects ${label} before it reads the stream`, async t => {
+    const { code, first, second } = await run(t, { reply: ({ reply }) => withContentType(reply(), value) });
+    assert.equal(code, 1);
+    assert.equal(second, undefined);
+    assert.equal(first.codexRequests, 3);
+    assert.deepEqual(first.refusals, []);
+    for (const row of first.results) {
+      assert.equal(row.code, "not_event_stream");
+      assert.equal(row.status, 200);
+      assert.equal(row.contentType, normalized);
+      assert.equal(row.contentTypeRaw, raw);
+      assert.equal(row.streamed, false);
+      assert.equal(row.outcome, "inconclusive");
+    }
+  });
+}
+
+const brokenParser = () => new Transform({ transform(_chunk, _encoding, callback) {
+  callback(new Error("Fixture parser error."));
+} });
 const failureCases = [
-  { code: "not_event_stream", contentType: "application/json", status: 200, dry: { reply: () => new Response("{}", {
-    headers: { "content-type": "Application/JSON; charset=utf-8" },
-  }) } },
-  { code: "not_event_stream", contentType: "invalid", status: 200, dry: { reply: () => new Response("{}", {
-    headers: { "content-type": "text /event-stream; charset=utf-8" },
-  }) } },
   { code: "no_body", contentType: "text/event-stream", status: 200,
     dry: { reply: () => new Response(null, { headers: sseHeaders }) } },
   { code: "empty_chunk", contentType: "text/event-stream", status: 200, dry: { reply: () => new Response(
@@ -164,11 +219,10 @@ const failureCases = [
   ) } },
   { code: "decode_error", contentType: "text/event-stream", status: 200,
     dry: { reply: () => new Response(Uint8Array.of(0xff), { headers: sseHeaders }) } },
-  { code: "sse_parse_error", contentType: "text/event-stream", status: 200, dry: {
-    createParser: () => new Transform({ transform(_chunk, _encoding, callback) {
-      callback(new Error("Fixture parser error."));
-    } }),
-  } },
+  { code: "sse_parse_error", contentType: "text/event-stream", status: 200, dry: { createParser: brokenParser } },
+  { code: "sse_parse_error", contentType: "missing", status: 200, dry: {
+    reply: ({ reply }) => withContentType(reply(), null), createParser: brokenParser,
+  } satisfies DryOptions },
   { code: "transport_failure", contentType: null, status: null,
     dry: { reply: () => Promise.reject(new Error("Fixture send error.")) } },
 ] as const;
@@ -184,6 +238,7 @@ for (const { code, contentType, status, dry } of failureCases) {
       assert.equal(row.code, code);
       assert.equal(row.status, status);
       assert.equal(row.contentType, contentType);
+      assert.equal(row.contentTypeRaw, contentType);
       assert.equal(row.streamed, false);
       assert.equal(row.outcome, "inconclusive");
     }
@@ -197,15 +252,18 @@ for (const [label, turn, content, terminal, problem] of [
   ["absent answer", 2, { text: "No fixture value." }, "completed", "answer_missing"],
   ["EOF after the answer", 2, undefined, "eof", "incomplete_stream"],
   ["incomplete terminal", 2, undefined, "incomplete", "incomplete_stream"],
+  ["failed terminal", 2, undefined, "failed", "incomplete_stream"],
 ] as const) {
-  test(`rejects ${label}`, async t => {
-    const { first, code } = await run(t, { reply: ({ slot, reply }) =>
-      slot.model === TERRA && slot.turn === turn ? reply(content, terminal) : reply() });
+  test(`rejects ${label} with no content type`, async t => {
+    const { first, code } = await run(t, { reply: ({ slot, reply }) => withContentType(
+      slot.model === TERRA && slot.turn === turn ? reply(content, terminal) : reply(), null,
+    ) });
     assert.equal(code, 1);
     assert.equal(first.results[0]?.sent, turn);
     assert.equal(first.results[0]?.terminal, terminal);
     assert.equal(first.results[0]?.outcome, "inconclusive");
     assert.equal(first.results[0]?.code, problem);
+    assert.equal(first.results[0]?.contentTypeRaw, "missing");
   });
 }
 
@@ -270,7 +328,8 @@ test("refuses another destination and a send outside the ledger before either ca
 
 test("retains the real 401 but returns a bodyless 502 to the handler", async () => {
   const { createTransport } = await gate();
-  const turn = { slot: { model: TERRA, turn: 1 }, status: null, contentType: null, fact: { kind: "missing" } } as const;
+  const turn = { slot: { model: TERRA, turn: 1 }, status: null, contentType: null,
+    contentTypeRaw: null, fact: { kind: "missing" } } as const;
   const transport = createTransport({ signal: new AbortController().signal, variant: { variant: "default", version: DEFAULT },
     pending: () => turn, reserve: () => true, refuse: () => assert.fail("The request is valid."),
     send: async () => Response.json({ detail: "Do not relay this." }, { status: 401 }) });
@@ -402,6 +461,16 @@ test("requires an eligible unused stage 1 result and a separate phrase for stage
   } }, noSend), undefined);
   assert.equal(await runRaisedStage(ledger, first, terminal, noSend), undefined);
   assert.equal(ledger.sent, 3);
+});
+
+test("rejects overlong or non-printable raw content types in the report schema", async t => {
+  const { reportSchema } = await gate();
+  const { first: { folder: _folder, ...report } } = await run(t);
+  for (const contentTypeRaw of ["a".repeat(101), "application/json\n"]) {
+    const checked = reportSchema.safeParse({ ...report, results: [{ ...report.results[0], contentTypeRaw }] });
+    assert.equal(checked.success, false);
+    assert.deepEqual(checked.error?.issues.map(issue => issue.path), [["results", 0, "contentTypeRaw"]]);
+  }
 });
 
 test("writes only a fixed refusal if evidence contains unapproved fields or text", async t => {
