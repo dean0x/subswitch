@@ -6,8 +6,10 @@ import { hasNativeDecoders } from "./content-encoding.js";
 import { userConfigPath, expandHome, loadConfig, isLoopbackHost } from "./config.js";
 import { object } from "./claude-contract.js";
 import {
+  checkSetupConfigText,
   planConfigWrite,
   planSettingsWrite,
+  readSetupConfig,
   PortSchema,
   type InitFsDeps,
   type SettingsTarget,
@@ -86,10 +88,11 @@ export async function planCodexSetup(
     const endpoint = planCodexEndpoint(source, options.port, options.mode);
     if (!endpoint.ok) return endpoint;
     const native = endpoint.value;
-    const existing = await fs.readFile(paths.subswitchConfig);
+    const existing = await readSetupConfig(fs, paths.subswitchConfig);
+    if (!existing.ok) return existing;
     let global: Record<string, unknown> | undefined;
     try {
-      global = existing === null ? {} : object(JSON.parse(existing));
+      global = existing.value === null ? {} : object(JSON.parse(existing.value));
     } catch {
       return invalidSetup("Cannot parse SubSwitch configuration JSON.");
     }
@@ -151,8 +154,10 @@ export async function planCodexSetup(
     if (options.client === "all") {
       const projectConfigPath = join(paths.project, "subswitch.config.json");
       const sameConfig = resolve(projectConfigPath) === resolve(paths.subswitchConfig);
+      const existingProject = sameConfig ? ok(configContent) : await readSetupConfig(fs, projectConfigPath);
+      if (!existingProject.ok) return existingProject;
       const projectConfig = planConfigWrite(
-        sameConfig ? configContent : await fs.readFile(projectConfigPath),
+        existingProject.value,
         options.port,
         paths.project,
       );
@@ -173,6 +178,8 @@ export async function planCodexSetup(
             null,
             2,
           ) + "\n";
+        const size = checkSetupConfigText(content);
+        if (!size.ok) return size;
         writes.push({ path: projectConfigPath, content, preview: content.trimEnd() });
       }
       const settingsPath = join(
