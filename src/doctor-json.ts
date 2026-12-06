@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import { isAbsolute, join } from "node:path";
 import { abortable } from "./abortable.js";
 import { codexRecordState } from "./codex-auth.js";
@@ -89,6 +90,7 @@ const probes: Readonly<Record<ProviderId, Probe>> = {
     const result = await observe(() => deps.readBoundedFile(config.providers.codex.authFile, MAX_CONFIG_BYTES, signal), signal);
     if (!result?.ok) return signIn("unknown");
     if (result.value === undefined) return signIn("signed_out");
+    if (!isUtf8(result.value)) return signIn("unknown");
     const { usable, expiresAtMs, renewable } = codexRecordState(result.value.toString("utf8"));
     if (!usable) return signIn("unknown");
     return signIn("signed_in", expiresAtMs === null ? null : new Date(expiresAtMs).toISOString(), renewable);
