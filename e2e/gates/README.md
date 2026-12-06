@@ -264,6 +264,10 @@ exit facts of `claude`: the failure kind, the exit code, the signal, and the ans
 (`none`, `result` or `error_result`). It never holds client text. `refusals` counts the
 loopback requests that the relay refused in the step. It names the first refusal reason and,
 for a refused body, its closed shape: stream class, message count, roles and block counts.
+`cliExits` lists the closed exit facts of each Cursor CLI process that ended in the step: the
+kind (`run`, `mcp-list` or `mcp-enable`), the runner failure code, the exit code, the signal, a
+stdout size class (inference runs only), and a fixed stderr class (`empty`, `unknown_model`,
+`sign_in`, `usage_limit`, `other` or `unread`). It never holds CLI text.
 `diagnosis` counts the admitted Cursor requests. It names the fixed event of the first leg
 failure, the probe reply check that refused (`reply_shape`, `extra_tool`, `plain_stop`,
 `tool_stop`, `read_input` or `read_path`), and `toolRefusal`: the stream path that refused a
