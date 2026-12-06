@@ -37,9 +37,10 @@ import { applyInboundPolicy, hostGateVerdict, SERVER_TUNING } from "./inbound-po
 import { type Result, ok, err } from "./result.js";
 import {
   buildRedirectTable, nonDefaultTriggers, redirectSummary, redirectTargets, redirectVerdict,
-  type PrimaryRedirectState, type RedirectTable,
+  type PrimaryRedirect, type PrimaryRedirectState, type RedirectTable,
 } from "./model-redirect.js";
 import { createFallbackCoordinator, type FallbackCoordinator } from "./model-fallback.js";
+import { PinMap } from "./fallback-plan.js";
 import {
   aliasesByProvider, enumerateDestinations, withCredential, codexCredentialFor, isLoopbackHost, modelRedirectCollisions, providerConfigFor,
   type Config, type CredentialKindTable, type CursorProviderConfig, type LoadConfigResult, type RoutingDestination,
@@ -540,6 +541,7 @@ interface RoutingOptions {
 interface HotBuildDeps {
   readonly logger: Logger;
   readonly quota: QuotaStore;
+  readonly pins: PinMap;
   readonly forwardAnthropic: AnthropicForwarder;
   readonly codex: ProviderHandler;
   readonly lifecycle: ReturnType<typeof createProviderLifecycle<CursorProviderConfig, ReturnType<typeof createCursorProvider>>>;
@@ -550,8 +552,30 @@ interface HotBuildDeps {
   readonly routingOptions: RoutingOptions;
 }
 
+const signInInput = (destinations: HotDeps["destinations"], id: ProviderId): string | boolean => {
+  const destination = destinations.find(entry => entry.id === id);
+  return destination?.routing === "registry" && destination.active && withCredential<string | boolean>(destination.credential, {
+    "oauth-file": ({ authFile }) => authFile,
+    "native-keychain": () => false,
+    "api-key": () => true,
+    "cli-signin": () => false,
+  });
+};
+
+function reuseFallback(current: HotDeps | undefined, rules: readonly PrimaryRedirect[],
+  providers: HotDeps["providers"], destinations: HotDeps["destinations"],
+): FallbackCoordinator | undefined {
+  if (current?.fallback === undefined ||
+      current.modelRedirects.rules.filter(rule => rule.kind === "primary").length !== rules.length) return undefined;
+  // Only a primary-rule target can use these handlers or sign-in inputs.
+  const unchanged = rules.every(rule => isDeepStrictEqual(rule, current.modelRedirects.match(rule.source)) &&
+    rule.fallbacks.every(({ provider }) => providers[provider] === current.providers[provider] &&
+      signInInput(destinations, provider) === signInInput(current.destinations, provider)));
+  return unchanged ? current.fallback : undefined;
+}
+
 function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBuildDeps, current?: HotDeps): Result<HotDeps, "deferred"> {
-  const { logger, quota, forwardAnthropic, codex, lifecycle, geminiProcessState, keyReaderDeps, kimiDeps, geminiDeps, routingOptions } = deps;
+  const { logger, quota, pins, forwardAnthropic, codex, lifecycle, geminiProcessState, keyReaderDeps, kimiDeps, geminiDeps, routingOptions } = deps;
   const { together, kimi, gemini, cursor: cursorConfig } = config.providers;
   // These factories read only their provider slices. Global limits act at ingress or on the static Codex leg.
   const generation = lifecycle.replace({
@@ -621,14 +645,13 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
     cursor: cursorHandler,
   } satisfies HotDeps["providers"];
   const signedIn = (id: ProviderId): boolean => {
-    const destination = destinations.find(entry => entry.id === id);
-    return destination?.routing === "registry" && destination.active && withCredential(destination.credential, {
-      "oauth-file": ({ authFile }) => existsSync(authFile),
-      "native-keychain": () => false,
-      "api-key": () => true,
-      "cli-signin": () => false,
-    });
+    const input = signInInput(destinations, id);
+    return typeof input === "string" ? existsSync(input) : input;
   };
+
+  const primaryRules = modelRedirects.rules.filter(rule => rule.kind === "primary");
+  const fallback = primaryRules.length === 0 ? undefined : reuseFallback(current, primaryRules, providers, destinations) ??
+    createFallbackCoordinator({ quota, clock: quota.clock, pins, logger, forwardAnthropic, providers, signedIn });
 
   return ok({
     config,
@@ -636,9 +659,7 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
     providers,
     acquireProviders: generation.value.acquire,
     replyCursorNotOptedIn: cursorNotOptedInHandler.reply,
-    ...(modelRedirects.rules.some(rule => rule.kind === "primary") ? {
-      fallback: createFallbackCoordinator({ quota, clock: quota.clock, logger, forwardAnthropic, providers, signedIn }),
-    } : {}),
+    ...(fallback === undefined ? {} : { fallback }),
     resolve: (name) => resolveModelFromTable(table, name),
     modelRedirects,
     selectBufferedModel: createBufferedModelSelector(modelRedirects),
@@ -716,7 +737,8 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
   });
   const lifecycle = createProviderLifecycle((cursor: CursorProviderConfig) =>
     createCursorProvider(cursor, logger, routingOptions.providerDeps?.cursor));
-  const hotBuild = { logger, quota, forwardAnthropic, routingOptions, keyReaderDeps, lifecycle,
+  const pins = new PinMap(quota.clock);
+  const hotBuild = { logger, quota, pins, forwardAnthropic, routingOptions, keyReaderDeps, lifecycle,
     kimiDeps: routingOptions.providerDeps?.kimi ?? liveKimiStoreDeps(),
     geminiDeps: routingOptions.providerDeps?.gemini ?? liveGeminiDeps(),
     geminiProcessState: createGeminiProcessState(),
@@ -724,6 +746,7 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
   const initial = buildHotDeps(config, redirects.value, hotBuild);
   if (!initial.ok) return err("Cannot build initial providers");
   const initialSnapshot = initial.value;
+  pins.publishBindings(initialSnapshot.modelRedirects);
   const buildReloadSnapshot: ServerDeps["buildReloadSnapshot"] = ({ config: raw }, previousFile, current) => {
     if (!vetCredentialHosts(raw, noopLogger, vetOptions(raw)).ok) return err("host");
     const startedCursor = lifecycle.cursor?.restartOnly;
@@ -732,7 +755,10 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     const table = vetRedirects(effective, routingOptions.providerConfigFor);
     if (!table.ok) return err("schema");
     const snapshot = buildHotDeps(effective, table.value, hotBuild, current);
-    if (snapshot.ok && restartRequired(config, raw, previousFile.config, startedCursor)) logger.log("info", "config_restart_required");
+    if (!snapshot.ok) return snapshot;
+    if (restartRequired(config, raw, previousFile.config, startedCursor)) logger.log("info", "config_restart_required");
+    // The reload gate publishes this snapshot in the same synchronous call.
+    pins.publishBindings(snapshot.value.modelRedirects);
     return snapshot;
   };
 

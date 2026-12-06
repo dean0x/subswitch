@@ -63,15 +63,24 @@ test("a malformed view or a request without a user message cannot get a key", ()
 test("pins use 256-entry LRU order and expire after four hours idle", () => {
   let now = 0;
   const pins = new PinMap({ now: () => now, monotonic: () => now, random: () => 0.5 });
-  for (let n = 0; n < 256; n++) pins.set(`key-${n}`, first);
+  for (let n = 0; n < 256; n++) pins.set(`key-${n}`, rule.source, first);
   now = 1;
   assert.equal(pins.get("key-0")?.target, first);
-  pins.set("key-256", second);
+  pins.set("key-256", rule.source, second);
   assert.equal(pins.get("key-1"), undefined);
   now = 4 * 60 * 60 * 1000;
   assert.equal(pins.get("key-2"), undefined);
   assert.equal(pins.get("key-0")?.target, first);
   assert.equal(pins.get("key-256")?.target, second);
+});
+
+test("retention drops only the pin whose source lost the target", () => {
+  const pins = new PinMap({ now: () => 0, monotonic: () => 0, random: () => 0.5 });
+  pins.set("a", rule.source, first);
+  pins.set("b", "other-source", first);
+  pins.retain((source, target) => source === "other-source" && target === first);
+  assert.equal(pins.get("a"), undefined);
+  assert.equal(pins.get("b")?.target, first);
 });
 
 test("a close without a head cannot count as success", () => {
