@@ -5,7 +5,9 @@
  */
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import fs, { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, type TestContext } from "node:test";
@@ -64,6 +66,18 @@ describe("Kimi native store: read", () => {
     assert.equal(snapshot.raw, await readFile(file, "utf8"));
     assert.equal(snapshot.record.access_token, "FAKE-access-0001");
     assert.equal(snapshot.record["custom"], "kept");
+  });
+
+  it("opens the record without a wait for a writer", async (t) => {
+    const { file, store } = await kimiHome(t);
+    const open = t.mock.method(fs, "open");
+    syncBuiltinESMExports();
+    t.after(() => { open.mock.restore(); syncBuiltinESMExports(); });
+    await store.read(signal());
+    const calls = open.mock.calls.filter(call => call.arguments[0] === file);
+    assert.equal(calls.length, 1);
+    const flags = calls[0]?.arguments[1];
+    assert.equal(typeof flags === "number" && (flags & constants.O_NONBLOCK) !== 0, true);
   });
 
   it("creates no file or folder when it reads the record and the marker", async (t) => {
