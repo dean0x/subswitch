@@ -416,6 +416,28 @@ test("the first Cursor reload owns one record through rejection, removal, re-add
   }
 });
 
+test("an empty Cursor block restores the same record after removal", async t => {
+  const relay = await cursorRig(t, cursorLimits);
+  const first = await relay.send(cursorModel);
+  assert.equal(first.status, 200);
+  const { content } = outputSchema.parse(await first.json());
+  assert.equal(relay.calls.starts.length, 1);
+  assert.equal(relay.calls.workspaces, 1);
+
+  await relay.apply();
+  await expectError(await relay.send(cursorModel), 400, relay.off);
+  await relay.apply({});
+  const next = await relay.send(cursorModel, "/v1/messages", { messages: [
+    { role: "user", content: "fixture" }, { role: "assistant", content }, { role: "user", content: "next" },
+  ] });
+
+  assert.equal(relay.calls.starts.length, 1);
+  assert.equal(relay.calls.workspaces, 1);
+  await expectCursorText(next, "Full fixture reply.");
+  const resumed = relay.calls.runs.at(-1);
+  assert.ok(resumed?.kind === "run" && resumed.resume === CHAT_ID);
+});
+
 test("new paid requests stop at the new rule while an upload holds the old rule and output cap", async t => {
   const captured = barrier();
   const relay = await cursorRig(t, { allowPaidModels: true, maxRunOutputTokens: 100 }, {
