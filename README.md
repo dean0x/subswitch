@@ -1202,6 +1202,7 @@ The config file is located by the following precedence (highest wins):
 3. `$XDG_CONFIG_HOME/subswitch/config.json` (default `~/.config/subswitch/config.json`), then built-in defaults.
    SubSwitch uses `XDG_CONFIG_HOME` only when it is an absolute path. A relative or empty value is ignored.
 
+Each Subswitch config must be a regular file of at most 1 MiB. `init` checks this limit before it writes a config.
 An explicit `SUBSWITCH_CONFIG` file is authoritative and is not merged with the user fallback.
 Explicit config paths passed by callers of `loadConfig` also bypass the merge.
 Without `--json`, `doctor` displays every loaded source, and errors identify source paths.
