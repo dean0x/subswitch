@@ -84,6 +84,7 @@ Commands:
   service install     Install the macOS login service
   service uninstall   Remove the macOS login service
   doctor    Check config, subscription auth, and network reachability
+            --json   Report local provider sign-in as JSON. Do not use with --client.
   init      Interactive setup — wires the selected client(s)
   models    Show effective alias table (registry × aliases)
             --json   Output model registry as JSON (no color, no TTY check)
