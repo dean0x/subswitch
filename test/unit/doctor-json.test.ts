@@ -1,0 +1,315 @@
+import assert from "node:assert/strict";
+import childProcess from "node:child_process";
+import fs from "node:fs";
+import fsPromises from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { Worker } from "node:worker_threads";
+import { loadConfig, MAX_CONFIG_BYTES, readBoundedRegularFile } from "../../src/config.js";
+import { runDoctorJson, type DoctorJsonDeps } from "../../src/doctor-json.js";
+import { createKeychainReader, type KeychainReaderDeps } from "../../src/keychain-read.js";
+import { KIMI_REGION_TABLE } from "../../src/kimi-constants.js";
+import { PROVIDER_IDS, type ProviderId } from "../../src/models.js";
+import { err, ok } from "../../src/result.js";
+import { createTogetherKeyReader, type TogetherKeyReaderDeps } from "../../src/together-auth.js";
+import { SUBSWITCH_VERSION } from "../../src/version.js";
+
+const now = Date.UTC(2026, 0, 1);
+const expiresAt = "2025-12-31T23:59:59.000Z";
+const home = join(tmpdir(), "doctor-json-fixture");
+const keychain = join(home, "Library/Keychains/login.keychain-db");
+const cursorPath = join(home, ".cursor/auth.json");
+const codexPath = join(home, ".codex/auth.json");
+const kimiPath = join(home, ".kimi", "credentials", KIMI_REGION_TABLE.global.credentialFile);
+const account = "fixture-account-9d37c6";
+const payload = Buffer.from(JSON.stringify({ exp: now / 1000 - 1 })).toString("base64url");
+const codexRaw = JSON.stringify({ tokens: {
+  access_token: `fixture.${payload}.fixture`, refresh_token: "fixture-renewal", account_id: account,
+} });
+const present = { stdout: '    "mdat"<timedate>=0x32303234303232393132333435365A00  "20240229123456Z\\000"\n' };
+const fileError = (code: string) => Object.assign(new Error(cursorPath), { code });
+const setTimer: KeychainReaderDeps["setTimer"] = (expire, ms) => {
+  const timer = setTimeout(expire, ms);
+  return () => clearTimeout(timer);
+};
+
+const config = (providers: object = {}) => {
+  const result = loadConfig({ globalConfigPath: false, configPath: join(home, "subswitch.json"), readFile: () => JSON.stringify({ providers }) });
+  assert.ok(result.ok);
+  return result.value;
+};
+const defaults = (overrides: Partial<DoctorJsonDeps> = {}): DoctorJsonDeps => ({
+  now: () => now, home, platform: "darwin", togetherEnv: "absent",
+  readBoundedFile: async () => ok(undefined), readKimi: async () => err("credential_missing"),
+  lstat: async () => { throw fileError("ENOENT"); },
+  probeKeychain: async () => err("missing"), probeTogether: async () => "absent",
+  ...overrides,
+});
+const expected = (id: ProviderId, enabled: boolean, state: string, expiry: string | null = null, renewable = false) => ({
+  id, enabled, state, expiresAt: expiry, renewable,
+});
+
+const report = (deps: DoctorJsonDeps, loaded = config()) => runDoctorJson(loaded, deps);
+const decode = async (deps: DoctorJsonDeps, loaded = config()) => {
+  const result = await report(deps, loaded);
+  assert.ok(result.ok);
+  return JSON.parse(result.value) as { schema: number; version: string; checkedAt: string; providers: ReturnType<typeof expected>[] };
+};
+const row = async (id: ProviderId, deps: DoctorJsonDeps, loaded = config()) =>
+  (await decode(deps, loaded)).providers.find((value) => value.id === id);
+
+const fakeKeychain = (result: KeychainReaderDeps["exec"]) => {
+  const calls: { file: string; args: readonly string[] }[] = [];
+  const { probe } = createKeychainReader({ platform: "darwin", env: { HOME: home }, loginKeychainPath: keychain, setTimer,
+    exec: (file, args, options) => {
+      calls.push({ file, args });
+      assert.equal(options.shell, false);
+      assert.ok(options.signal instanceof AbortSignal);
+      return result(file, args, options);
+    },
+  });
+  return { probe, calls };
+};
+
+const checkedLookup = (service: string, accountName: string) => ({
+  file: "/usr/bin/security", args: ["find-generic-password", "-s", service, "-a", accountName, keychain],
+});
+
+const pendingProbe = () => {
+  let active = 0;
+  const wait = <T>(signal: AbortSignal): Promise<T> => new Promise((_, reject) => {
+    assert.equal(signal.aborted, false);
+    active++;
+    signal.addEventListener("abort", () => {
+      active--;
+      reject(signal.reason);
+    }, { once: true });
+  });
+  return { wait, active: () => active };
+};
+
+test("writes one schema 1 object with all five neutral states and no file or account text", async () => {
+  const deps = defaults({
+    readBoundedFile: async (path, cap) => {
+      assert.equal(path, codexPath);
+      assert.equal(cap, MAX_CONFIG_BYTES);
+      return ok(Buffer.from(codexRaw));
+    },
+    readKimi: async (path) => { assert.equal(path, kimiPath); return err("reauthorization_required"); },
+    probeKeychain: async (item) => err(item.service === "cursor-access-token" ? "denied" : "missing"),
+  });
+  const result = await report(deps, config({ codex: { authFile: codexPath }, kimi: { authFile: kimiPath } }));
+  assert.ok(result.ok);
+  for (const marker of [home, account, "fixture-renewal", payload, "cursor-access-token", "cursor-user"]) {
+    assert.equal(result.value.includes(marker), false, `The report must omit ${marker}`);
+  }
+  assert.deepEqual(JSON.parse(result.value), { schema: 1, version: SUBSWITCH_VERSION, checkedAt: new Date(now).toISOString(), providers: [
+    expected("codex", true, "signed_in", expiresAt, true), expected("together", false, "not_checked"),
+    expected("kimi", true, "expired"), expected("gemini", false, "signed_out"), expected("cursor", false, "unknown"),
+  ] });
+});
+
+test("an import from an unrelated worker does not start a doctor read", async (t) => {
+  const worker = new Worker(new URL("../helpers/import-doctor-reader.mjs", import.meta.url), {
+    workerData: { path: join(home, "missing-fixture"), cap: 16 },
+  });
+  t.after(() => worker.terminate());
+  let replies = 0;
+  worker.on("message", () => { replies++; });
+  const exit = await new Promise<number>((resolve, reject) => {
+    worker.once("error", reject);
+    worker.once("exit", resolve);
+  });
+  assert.equal(exit, 0);
+  assert.equal(replies, 0);
+});
+
+test("Codex always checks a bounded regular file and refuses bad record bytes", async (t) => {
+  const scratch = await fsPromises.mkdtemp(join(tmpdir(), "doctor-json-"));
+  t.after(() => fsPromises.rm(scratch, { recursive: true, force: true }));
+  const path = join(scratch, "auth.json");
+  const loaded = config({ codex: { authFile: path } });
+  const deps = defaults({ readBoundedFile: async (target, cap) => readBoundedRegularFile(target, cap) });
+  assert.deepEqual(await row("codex", deps, loaded), expected("codex", true, "signed_out"));
+  await fsPromises.mkdir(path);
+  assert.deepEqual(await row("codex", deps, loaded), expected("codex", true, "unknown"));
+  await fsPromises.rmdir(path);
+  if (process.platform !== "win32") {
+    childProcess.execFileSync("mkfifo", ["-m", "600", path], { timeout: 2_000 });
+    assert.deepEqual(await row("codex", deps, loaded), expected("codex", true, "unknown"));
+    await fsPromises.unlink(path);
+  }
+  const badEncoding = Buffer.concat([Buffer.from('{"tokens":{"access_token":"'), Buffer.from([0xff]),
+    Buffer.from('","refresh_token":"","account_id":"fixture"}}')]);
+  for (const raw of [Buffer.alloc(MAX_CONFIG_BYTES + 1), badEncoding, "{", "{}", '{"tokens":{"access_token":"","refresh_token":""}}']) {
+    await fsPromises.writeFile(path, raw);
+    assert.deepEqual(await row("codex", deps, loaded), expected("codex", true, "unknown"));
+  }
+  assert.deepEqual(await row("codex", defaults({ readBoundedFile: async () => err({ reason: "read", message: path }) }), loaded),
+    expected("codex", true, "unknown"));
+});
+
+test("Kimi checks the store also when off and reports only proven state", async () => {
+  const cases = [
+    [ok({ expires_at: now / 1000 - 1 }), expected("kimi", false, "signed_in", expiresAt, true)],
+    [err("credential_missing" as const), expected("kimi", false, "signed_out")],
+    [err("reauthorization_required" as const), expected("kimi", false, "expired")],
+    [err("invalid_record" as const), expected("kimi", false, "unknown")],
+  ] as const;
+  for (const [result, want] of cases) assert.deepEqual(await row("kimi", defaults({ readKimi: async () => result })), want);
+});
+
+test("Together calls Keychain only when configured and the environment key is absent", async () => {
+  let calls = 0;
+  for (const [enabled, togetherEnv, state] of [[false, "absent", "not_checked"], [false, "present", "signed_in"],
+    [true, "present", "signed_in"], [true, "unknown", "unknown"], [true, "absent", "signed_out"]] as const) {
+    const deps = defaults({ togetherEnv, probeTogether: async () => { calls++; return "absent"; } });
+    assert.deepEqual(await row("together", deps, config(enabled ? { together: {} } : {})), expected("together", enabled, state));
+    assert.equal(calls, enabled && togetherEnv === "absent" ? 1 : 0);
+  }
+});
+
+test("Together uses attribute-only lookup and treats only exit 44 as absent", async () => {
+  for (const [code, state] of [[0, "signed_in"], [44, "signed_out"], [36, "unknown"]] as const) {
+    const calls: unknown[] = [];
+    const exec: TogetherKeyReaderDeps["exec"] = async (file, args) => {
+      calls.push({ file, args });
+      if (code !== 0) throw { code };
+      return present;
+    };
+    const { keychainItemPresence } = createTogetherKeyReader({ platform: "darwin", env: {}, exec, setTimer });
+    assert.deepEqual(await row("together", defaults({ probeTogether: keychainItemPresence }), config({ together: {} })), expected("together", true, state));
+    assert.deepEqual(calls, [{ file: "/usr/bin/security", args: ["find-generic-password", "-s", "Subswitch Together API key", "-a", "subswitch"] }]);
+  }
+});
+
+test("Gemini off uses one exact attribute-only lookup and maps every fault to unknown", async () => {
+  for (const [code, state] of [[0, "signed_in"], [44, "signed_out"], [36, "unknown"], [128, "unknown"],
+    [1, "unknown"], ["malformed", "unknown"]] as const) {
+    const { probe, calls } = fakeKeychain(async () => {
+      if (code === "malformed") return { stdout: home };
+      if (code !== 0) throw { code };
+      return present;
+    });
+    const deps = defaults({ probeKeychain: (item, signal) => item.service === "cursor-access-token" ? Promise.resolve(err("missing")) : probe(item, signal) });
+    assert.deepEqual(await row("gemini", deps), expected("gemini", false, state));
+    assert.deepEqual(calls, [checkedLookup("gemini", "antigravity")]);
+  }
+});
+
+test("Cursor on and off use one lstat and one exact attribute-only lookup", async () => {
+  for (const enabled of [false, true]) {
+    const { probe, calls } = fakeKeychain(async () => present);
+    const paths: string[] = [];
+    const deps = defaults({ probeKeychain: (item, signal) => item.service === "cursor-access-token" ? probe(item, signal) : Promise.resolve(err("missing")),
+      lstat: async (path) => { paths.push(path); throw fileError("ENOENT"); },
+    });
+    assert.deepEqual(await row("cursor", deps, config(enabled ? { cursor: {} } : {})), expected("cursor", enabled, "signed_in"));
+    assert.deepEqual(calls, [checkedLookup("cursor-access-token", "cursor-user")]);
+    assert.deepEqual(paths, [cursorPath]);
+  }
+});
+
+test("Cursor combines presence, absence and faults without following a file link", async () => {
+  const file = { isFile: () => true };
+  const link = { isFile: () => false, isSymbolicLink: () => true };
+  const folder = { isFile: () => false, isDirectory: () => true };
+  for (const [code, entry, state] of [[44, "ENOENT", "signed_out"], [36, "ENOENT", "unknown"], [44, "EACCES", "unknown"],
+    [44, "ENOTDIR", "unknown"], [44, link, "unknown"], [44, folder, "unknown"], [36, file, "signed_in"],
+    [44, file, "signed_in"], [0, "EACCES", "signed_in"]] as const) {
+    const { probe } = fakeKeychain(async () => { if (code !== 0) throw { code }; return present; });
+    const deps = defaults({ probeKeychain: probe, lstat: async () => { if (typeof entry === "string") throw fileError(entry); return entry; } });
+    assert.deepEqual(await row("cursor", deps), expected("cursor", false, state));
+  }
+  for (const invalid of [undefined, "relative"]) {
+    const paths: string[] = [];
+    const deps = defaults({ home: invalid, lstat: async (path) => { paths.push(path); return file; } });
+    assert.deepEqual(await row("cursor", deps), expected("cursor", false, "unknown"));
+    assert.deepEqual(paths, []);
+  }
+});
+
+test("Gemini and Cursor make no Keychain calls off Darwin", async () => {
+  const { probe, calls } = fakeKeychain(async () => present);
+  const deps = defaults({ platform: "linux", probeKeychain: probe });
+  const result = await decode(deps);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(result.providers.slice(-2), [expected("gemini", false, "unknown"), expected("cursor", false, "unknown")]);
+  assert.deepEqual(await row("cursor", { ...deps, lstat: async () => ({ isFile: () => true }) }), expected("cursor", false, "signed_in"));
+});
+
+test("deadlines cancel stalled credential probes in parallel and preserve Cursor file evidence", async () => {
+  const stalled = pendingProbe();
+  const { probe, calls } = fakeKeychain((_file, _args, options) => stalled.wait(options.signal));
+  const { keychainItemPresence } = createTogetherKeyReader({ platform: "darwin", env: {}, setTimer,
+    exec: (_file, _args, options) => stalled.wait(options.signal),
+  });
+  const deps = defaults({ probeKeychain: probe, probeTogether: keychainItemPresence, readBoundedFile: (_path, _cap, signal) => stalled.wait(signal),
+    readKimi: (_path, signal) => stalled.wait(signal), lstat: async () => ({ isFile: () => true }),
+  });
+  const start = performance.now();
+  const pending = decode(deps, config({ together: {} }));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(stalled.active(), 5);
+  const { providers } = await pending;
+  assert.ok(performance.now() - start < 2_000, "All probes must end near the one-second deadline");
+  assert.equal(stalled.active(), 0, "No stalled read or Keychain child can remain active");
+  assert.equal(calls.length, 2);
+  assert.deepEqual(providers, [expected("codex", true, "unknown"), expected("together", true, "unknown"),
+    expected("kimi", false, "unknown"), expected("gemini", false, "unknown"), expected("cursor", false, "signed_in")]);
+});
+
+test("Cursor returns unknown when lstat stalls and Keychain confirms absence", async () => {
+  const stalled = pendingProbe();
+  assert.deepEqual(await row("cursor", defaults({ lstat: (_path, signal) => stalled.wait(signal) })), expected("cursor", false, "unknown"));
+  assert.equal(stalled.active(), 0);
+});
+
+test("JSON doctor does not spawn, write, use the network, or open, read or follow auth.json", async (t) => {
+  const loaded = [config(), config({ cursor: {} })];
+  const deps = defaults({ home: join(home, "effect-guard") });
+  const effects: string[] = [];
+  const block = (name: string) => () => { effects.push(name); throw new Error(name); };
+  for (const name of ["exec", "execFile", "spawn", "execSync", "execFileSync", "spawnSync", "fork"] as const) t.mock.method(childProcess, name, block(name));
+  for (const name of ["mkdir", "open", "readFile", "stat", "writeFile"] as const) t.mock.method(fsPromises, name, block(name));
+  for (const name of ["mkdirSync", "openSync", "readFileSync", "statSync", "writeFileSync", "createReadStream"] as const) t.mock.method(fs, name, block(name));
+  for (const transport of [http, https]) for (const name of ["get", "request"] as const) t.mock.method(transport, name, block(name));
+  t.mock.method(net, "connect", block("connect"));
+  t.mock.method(globalThis, "fetch", block("fetch"));
+  syncBuiltinESMExports();
+  try {
+    // Use the static import so this test intercepts probe I/O, not module loader I/O.
+    for (const options of loaded) assert.ok((await report(deps, options)).ok);
+    assert.deepEqual(effects, [], "Only injected I/O is permitted");
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
+
+test("fails closed if the serialized report exceeds the byte cap", async (t) => {
+  const stringify = JSON.stringify;
+  const loaded = config();
+  t.mock.method(JSON, "stringify", (value: unknown) =>
+    typeof value === "object" && value !== null && "schema" in value ? "é".repeat(8193) : stringify(value));
+  assert.deepEqual(await report(defaults(), loaded), err("output_limit"));
+});
+
+test("fails closed if the provider list exceeds its cap", async () => {
+  const length = PROVIDER_IDS.length;
+  Object.defineProperty(PROVIDER_IDS, "length", { value: 17 });
+  try {
+    assert.deepEqual(await report(defaults()), err("provider_limit"));
+  } finally {
+    Object.defineProperty(PROVIDER_IDS, "length", { value: length });
+  }
+});
+
+test("fails closed when the clock cannot produce an ISO date", async () => {
+  assert.deepEqual(await report(defaults({ now: () => Infinity })), err("invalid_clock"));
+});

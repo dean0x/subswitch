@@ -206,7 +206,7 @@ const privateRead = async (path: string, folderRule: "private-folder" | "shared-
   const before = await lstat(path);
   if (!isSafeNode(before, "private-file", uid)) throw failure("unsafe_path");
   if (before.size > MAX_BYTES) throw failure(tooLarge);
-  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const opened = await handle.stat();
     if (!isSafeNode(opened, "private-file", uid)) throw failure("unsafe_path");

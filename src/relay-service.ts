@@ -1,10 +1,9 @@
 import { randomUUID } from "node:crypto";
 import {
-  closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync,
-  renameSync, unlinkSync, writeFileSync,
+  closeSync, fchmodSync, lstatSync, mkdirSync, openSync, realpathSync, renameSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
-import { loadConfig, userConfigPath } from "./config.js";
+import { loadConfig, MAX_CONFIG_BYTES, readBoundedRegularFile, userConfigPath, type BoundedFileReadError } from "./config.js";
 import { PortSchema } from "./init.js";
 import type { Logger } from "./logger.js";
 import { BOOT_LOG_NAME, openBootLog, relayFolder, type classifyRelay } from "./relay-record.js";
@@ -43,10 +42,8 @@ const UNLOAD_MS = 45_000;
 const PRINT_MISSING = 113;
 const BOOTOUT_MISSING = 3;
 const PLIST_BYTES = 32 * 1024;
-const CONFIG_BYTES = 1024 * 1024;
 const CA_BYTES = 1024 * 1024;
 const MAX_PATH_LENGTH = 1024;
-const NOFOLLOW = constants.O_NOFOLLOW | constants.O_NONBLOCK;
 
 const safePath = (path: string): boolean => isAbsolute(path) && !/[\u0000-\u001f\u007f-\u009f\uD800-\uDFFF￾￿]/u.test(path);
 const xml = (value: string): string => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
@@ -107,23 +104,17 @@ function checkLaunchAgents(d: ServiceDeps, create: boolean): boolean {
   }
 }
 
-function readOwnedFile(path: string, uid: number, limit: number): Result<string | undefined, string> {
+function readOwnedFile(path: string, uid: number, limit: number): Result<string | undefined, BoundedFileReadError> {
+  const file = readBoundedRegularFile(path, limit, {
+    noFollow: true,
+    acceptStat: (stat) => stat.nlink === 1 && stat.uid === uid && (stat.mode & 0o022) === 0,
+  });
+  if (!file.ok) return file;
+  if (file.value === undefined) return ok(undefined);
   try {
-    const fd = openSync(path, constants.O_RDONLY | NOFOLLOW);
-    try {
-      const stat = fstatSync(fd);
-      if (!stat.isFile() || stat.nlink !== 1 || stat.uid !== uid || (stat.mode & 0o022) !== 0 || stat.size > limit) {
-        return err("not a safe regular file");
-      }
-      const bytes = Buffer.alloc(stat.size + 1);
-      const read = readSync(fd, bytes, 0, bytes.length, 0);
-      if (read !== stat.size) return err("file size changed");
-      return ok(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, read)));
-    } finally {
-      closeSync(fd);
-    }
-  } catch (error) {
-    return error instanceof Error && "code" in error && error.code === "ENOENT" ? ok(undefined) : err("cannot read file");
+    return ok(new TextDecoder("utf-8", { fatal: true }).decode(file.value));
+  } catch {
+    return err({ reason: "read", message: "cannot read file" });
   }
 }
 
@@ -144,22 +135,30 @@ function checkServiceParents(path: string, uid: number): boolean {
   }
 }
 
-function readServiceFile(path: string, uid: number | undefined, limit: number, name: string): Result<string, string> {
-  if (!safePath(path) || uid === undefined) return err(`the service needs an absolute ${name} path and a user ID`);
+function readServiceFile(path: string, uid: number | undefined, limit: number, name: string): Result<string, BoundedFileReadError> {
+  if (!safePath(path) || uid === undefined) {
+    return err({ reason: "read", message: `the service needs an absolute ${name} path and a user ID` });
+  }
   if (!checkServiceParents(path, uid)) {
-    return err(`parent folders of the service ${name} path must have no links or group or other write bits. The user or root must own them`);
+    return err({
+      reason: "read",
+      message: `parent folders of the service ${name} path must have no links or group or other write bits. The user or root must own them`,
+    });
   }
   const file = readOwnedFile(path, uid, limit);
   if (!file.ok || file.value === undefined) {
-    return err(`the service needs a regular user-owned ${name} file with one link and no group or other write access`);
+    return err({
+      reason: file.ok ? "read" : file.error.reason,
+      message: `the service needs a regular user-owned ${name} file with one link and no group or other write access`,
+    });
   }
   return ok(file.value);
 }
 
-/** Check and read the pinned config at install and on each service start. */
+/** Check and read the pinned service config. */
 export function loadServiceConfig(configPath: string, uid: number | undefined): ReturnType<typeof loadConfig> {
-  const file = readServiceFile(configPath, uid, CONFIG_BYTES, "config");
-  if (!file.ok) return err({ kind: "translate", message: file.error });
+  const file = readServiceFile(configPath, uid, MAX_CONFIG_BYTES, "config");
+  if (!file.ok) return err({ kind: "translate", ...file.error });
   return loadConfig({ configPath, globalConfigPath: false, env: {}, readFile: () => file.value });
 }
 
@@ -241,7 +240,7 @@ export async function installService(d: ServiceDeps): Promise<0 | 1> {
   if (!safePath(node) || !safePath(entry) || dirname(node).includes(":")) return fail(d, "invalid real node or CLI path");
   if (ca !== undefined) {
     const file = readServiceFile(ca, d.uid, CA_BYTES, "NODE_EXTRA_CA_CERTS");
-    if (!file.ok) return fail(d, file.error);
+    if (!file.ok) return fail(d, file.error.message);
   }
   const loaded = loadServiceConfig(configPath, d.uid);
   if (!loaded.ok) return fail(d, loaded.error.message);

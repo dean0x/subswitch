@@ -1,10 +1,12 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { homedir } from "node:os";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   planSettingsWrite,
   planConfigWrite,
+  makeRealFsDeps,
   settingsPathFor,
   resolveOptionsFromFlags,
   resolveInitDispatch,
@@ -13,12 +15,32 @@ import {
   runInitNonInteractive,
   runInitDryRun,
 } from "../../src/init.js";
-import { renderLegacyKeyEntry } from "../../src/config.js";
+import { MAX_CONFIG_BYTES, renderLegacyKeyEntry } from "../../src/config.js";
 import { makeFakeDeps } from "./init-test-helpers.js";
 
-// ---------------------------------------------------------------------------
-// settingsPathFor — pure path resolution
-// ---------------------------------------------------------------------------
+describe("setup config size", () => {
+  it("refuses an oversized or nonregular config before it writes either file", async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "subswitch-init-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const path = join(root, "subswitch.config.json");
+    const deps = makeRealFsDeps();
+    const options = { port: 4142, settingsTarget: "local" } as const;
+    const oversized = "{}".padEnd(MAX_CONFIG_BYTES + 1);
+    await writeFile(path, oversized);
+    assert.equal((await executeInit(options, deps, root)).ok, false);
+    assert.equal(await readFile(path, "utf8"), oversized);
+    await rm(path);
+    await mkdir(path);
+    assert.equal(await runInitDryRun({}, root, deps, () => assert.fail(), () => {}), 1);
+    assert.deepEqual(await readdir(root), ["subswitch.config.json"]);
+  });
+
+  it("refuses a setup edit that would exceed the relay cap", () => {
+    const input = JSON.stringify({ _note: "x".repeat(MAX_CONFIG_BYTES - 20) });
+    assert.ok(Buffer.byteLength(input) < MAX_CONFIG_BYTES);
+    assert.equal(planConfigWrite(input, 4142, "/project").ok, false);
+  });
+});
 
 describe("settingsPathFor", () => {
   it("local target uses settings.local.json", () => {

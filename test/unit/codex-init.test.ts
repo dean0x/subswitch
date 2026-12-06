@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { planCodexEndpoint as planEndpointResult, planCodexSetup as planSetupResult } from "../../src/codex-init.js";
-import { loadConfig, mergeConfigObjects } from "../../src/config.js";
+import { loadConfig, MAX_CONFIG_BYTES, mergeConfigObjects } from "../../src/config.js";
 import type { InitFsDeps } from "../../src/init.js";
 import { resolve } from "node:path";
 
@@ -41,6 +41,15 @@ describe("Codex setup parity", () => {
     assert.deepEqual(global.codexIngress.claude.aliases, { worker: "claude-sonnet-5" });
     assert.ok(!plans[1]!.preview.includes('model ='));
   });
+  for (const oversized of ["/global/config.json", "/project/subswitch.config.json"]) {
+    it(`refuses an oversized setup input at ${oversized}`, async () => {
+      const fs: InitFsDeps = { readFile: async path => path === oversized ? "{}".padEnd(MAX_CONFIG_BYTES + 1) : null,
+        exists: () => false, writeFile: async () => assert.fail() };
+      const result = await planSetupResult({ client: "all", port: 4142, settingsTarget: "local" },
+        { codexConfig: "/native/config.toml", subswitchConfig: "/global/config.json", project: "/project" }, fs);
+      assert.equal(result.ok ? "accepted" : result.error.message, `Subswitch config exceeds ${MAX_CONFIG_BYTES} bytes`);
+    });
+  }
   it("does not overwrite reverse configuration when both clients use the same config file", async () => {
     const fs: InitFsDeps = { readFile: async () => null, exists: () => false, writeFile: async () => assert.fail() };
     const plans = await planCodexSetup({ client: "all", port: 4141, settingsTarget: "local" },

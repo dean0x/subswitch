@@ -247,6 +247,7 @@ describe("source-text guards: live deps factories", () => {
     }
     assert.match(readSrc(LIVE_FACTORY_HOME), /export const liveTogetherKeyReaderDeps = /);
     assert.match(readSrc(LIVE_FACTORY_HOME), /export const liveKimiStoreDeps = /);
+    assert.match(readSrc(LIVE_FACTORY_HOME), /export const liveDoctorJsonDeps = /);
     for (const file of files) {
       assert.deepEqual(liveFactoryViolations(file, readSrc(file)), [], `Move the live factory to src/${LIVE_FACTORY_HOME}`);
     }

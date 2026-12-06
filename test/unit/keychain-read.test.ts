@@ -67,6 +67,34 @@ it("probes with attributes only and returns the UTC modification time", async ()
   assert.equal(stderrReads, 0);
 });
 
+it("does not start a probe when the caller has already aborted", async () => {
+  const { probe, calls, timers } = harness();
+  const result = await probe(item, AbortSignal.abort(new Error(fakeValue)));
+  assert.equal(calls.length, 0);
+  assert.equal(timers.length, 0);
+  assertError(result, "timeout");
+});
+
+it("ends the probe and aborts exec at the caller's bound", async () => {
+  const { probe, calls, timers } = harness({ exec: () => new Promise(() => {}) });
+  const caller = new AbortController();
+  const pending = probe(item, caller.signal);
+  caller.abort({ code: 44, stdout: fakeValue });
+  const result = await Promise.race([pending, new Promise<undefined>((done) => setImmediate(() => done(undefined)))]);
+  assert.ok(result, "the probe must settle even if exec does not");
+  assertError(result, "timeout");
+  assert.equal(calls[0]?.[2].signal.aborted, true);
+  assert.equal(timers[0]?.canceled, true);
+});
+
+it("does not report modification data if the caller aborts as exec completes", async () => {
+  const { probe } = harness({ exec: async () => ({ stdout: metadata(date) }) });
+  const caller = new AbortController();
+  const pending = probe(item, caller.signal);
+  queueMicrotask(() => caller.abort());
+  assertError(await pending, "timeout");
+});
+
 it("rejects an option in place of the Keychain path without exec", async () => {
   const { readSecret, probe, calls } = harness({ loginKeychainPath: "-g" });
   assertError(await readSecret(item), "malformed");

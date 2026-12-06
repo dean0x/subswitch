@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import fs, { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import fs, { chmodSync, constants, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
@@ -178,6 +179,50 @@ it("refuses the pinned config on the next start if a parent folder becomes writa
 
   assert.equal(loadServiceConfig(f.configPath, UID).ok, false);
 });
+
+it("refuses an oversized service config before it reads any bytes", (t) => {
+  const f = fixture(t);
+  writeFileSync(f.configPath, "{}".padEnd(1024 * 1024 + 1));
+  const read = t.mock.method(fs, "readSync");
+  syncBuiltinESMExports();
+  t.after(() => { read.mock.restore(); syncBuiltinESMExports(); });
+
+  const result = loadServiceConfig(f.configPath, UID);
+  assert.ok(!result.ok);
+  assert.equal(result.error.reason, "size");
+  assert.match(result.error.message, /regular user-owned config file with one link/);
+  assert.equal(read.mock.callCount(), 0);
+});
+
+for (const phase of ["start", "reload"] as const) {
+  it(`refuses a service config FIFO with no writer at ${phase}`, { skip: process.platform === "win32" }, (t) => {
+    const f = fixture(t);
+    const load = () => loadServiceConfig(f.configPath, UID);
+    if (phase === "reload") assert.ok(load().ok);
+    unlinkSync(f.configPath);
+    execFileSync("mkfifo", ["-m", "600", f.configPath], { timeout: 2_000 });
+
+    const openSync = fs.openSync;
+    const requiredFlags = constants.O_NOFOLLOW | constants.O_NONBLOCK;
+    let flags = 0;
+    const open = t.mock.method(fs, "openSync", (...args: Parameters<typeof openSync>) => {
+      if (args[0] === f.configPath) {
+        flags = typeof args[1] === "number" ? args[1] : 0;
+        // Do not let a regression block the runner in openSync.
+        if ((flags & requiredFlags) !== requiredFlags) throw new Error("missing FIFO open flags");
+      }
+      return openSync(...args);
+    });
+    const read = t.mock.method(fs, "readSync");
+    syncBuiltinESMExports();
+    t.after(() => { open.mock.restore(); read.mock.restore(); syncBuiltinESMExports(); });
+
+    const result = load();
+    assert.equal(flags & requiredFlags, requiredFlags);
+    assert.equal(result.ok ? "accepted" : result.error.reason, "read");
+    assert.equal(read.mock.callCount(), 0);
+  });
+}
 
 it("refuses a config file owned by another user even if root owns its parents", async (t) => {
   const f = fixture(t);
