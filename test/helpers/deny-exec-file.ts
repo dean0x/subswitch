@@ -17,6 +17,7 @@
  *
  * If SUBSWITCH_TEST_FS_WATCH names a folder, the preload also logs each call of the file
  * functions in fs-path-recorder.ts at or inside that folder as "<module>.<function> <path>".
+ * SUBSWITCH_TEST_FS_SYNC_READS=1 also records successful synchronous descriptor reads.
  * It does not refuse these calls, and it does not see other file functions.
  */
 import { appendFileSync } from "node:fs";
@@ -37,7 +38,7 @@ if (watch !== undefined) recordFsPaths(watch, (call, path) => {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 4_000);
     appendFileSync(log, "read completed\n");
   }
-});
+}, { syncReads: process.env["SUBSWITCH_TEST_FS_SYNC_READS"] === "1" });
 
 const parseAllowArgs = (value: string): readonly string[] => {
   const parsed: unknown = JSON.parse(value);
