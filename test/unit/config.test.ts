@@ -657,7 +657,7 @@ it("refuses a terminal config FIFO with no writer", { skip: process.platform ===
   });
   assert.equal(child.error, undefined, "the FIFO load must return before the child deadline");
   assert.equal(child.status, 0, child.stdout + child.stderr);
-  assert.match(child.stdout, /# pass 1\b/);
+  assert.match(child.stdout, /^(?:#|ℹ) pass 1$/m);
 });
 
 describe("loadConfig", () => {
