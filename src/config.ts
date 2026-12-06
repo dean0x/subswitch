@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
@@ -1161,10 +1161,59 @@ export const resolveConfig = (file: FileConfig, configuredProviders: ReadonlySet
 // loadConfig — discovers, reads, parses, and resolves the config file
 // ---------------------------------------------------------------------------
 
+export const MAX_CONFIG_BYTES = MIB;
+
+export interface BoundedFileReadError {
+  readonly reason: "size" | "read";
+  readonly message: string;
+}
+
+export interface BoundedFileReadOptions {
+  readonly noFollow?: boolean;
+  readonly acceptStat?: (stat: Stats) => boolean;
+}
+
+const isEnoent = (cause: unknown): boolean =>
+  cause instanceof Error && "code" in cause && cause.code === "ENOENT";
+
+/** Read one regular file. Return undefined only if the open reports ENOENT. */
+export function readBoundedRegularFile(
+  path: string, cap: number, options?: BoundedFileReadOptions,
+): Result<Buffer | undefined, BoundedFileReadError> {
+  if (!Number.isSafeInteger(cap) || cap < 0) return err({ reason: "read", message: "invalid file cap" });
+  let fd: number;
+  try {
+    const linkFlag = options?.noFollow ? constants.O_NOFOLLOW : 0;
+    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | linkFlag);
+  } catch (cause) {
+    return isEnoent(cause) ? ok(undefined) : err({ reason: "read", message: String(cause) });
+  }
+  try {
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile() || options?.acceptStat?.(stat) === false) {
+        return err({ reason: "read", message: "not a safe regular file" });
+      }
+      if (stat.size > cap) return err({ reason: "size", message: `file exceeds ${cap} bytes` });
+      const bytes = Buffer.alloc(stat.size + 1);
+      const read = readSync(fd, bytes, 0, bytes.length, 0);
+      if (read !== stat.size) return err({ reason: "read", message: "file size changed" });
+      return ok(bytes.subarray(0, read));
+    } finally {
+      closeSync(fd);
+    }
+  } catch (cause) {
+    return err({ reason: "read", message: String(cause) });
+  }
+}
+
+export type LoadConfigReason = "parse" | "schema" | BoundedFileReadError["reason"];
+export type LoadConfigError = Extract<ProxyError, { kind: "translate" }> & { readonly reason: LoadConfigReason };
+
 export interface LoadConfigOptions {
   /** Explicit config file path. Takes precedence over SUBSWITCH_CONFIG and the implicit cwd default. */
   readonly configPath?: string;
-  /** Injectable file reader. Defaults to `readFileSync`. Used by tests to supply inline config. */
+  /** Optional text reader. Its UTF-8 byte length must not exceed MAX_CONFIG_BYTES. */
   readonly readFile?: (path: string) => string;
   /** Injectable environment variable map. Defaults to `process.env`. Used by tests. */
   readonly env?: Record<string, string | undefined>;
@@ -1276,6 +1325,21 @@ const PROJECT_REFUSED_KEYS: readonly string[] = [
   "codexIngress.claude.allowInsecureBaseUrl",
 ];
 
+function readConfigText(path: string, readFile: LoadConfigOptions["readFile"]): Result<string | undefined, BoundedFileReadError> {
+  if (readFile === undefined) {
+    const file = readBoundedRegularFile(path, MAX_CONFIG_BYTES);
+    return file.ok ? ok(file.value?.toString("utf8")) : file;
+  }
+  try {
+    const text = readFile(path);
+    return Buffer.byteLength(text, "utf8") > MAX_CONFIG_BYTES
+      ? err({ reason: "size", message: `file exceeds ${MAX_CONFIG_BYTES} bytes` })
+      : ok(text);
+  } catch (cause) {
+    return isEnoent(cause) ? ok(undefined) : err({ reason: "read", message: String(cause) });
+  }
+}
+
 const modelRedirectCollisions = (config: Config): readonly string[] => {
   const sources = Object.keys(config.modelRedirects);
   if (sources.length === 0) return [];
@@ -1315,9 +1379,8 @@ const modelRedirectCollisions = (config: Config): readonly string[] => {
  * Explicit config selection bypasses the user/project merge.
  * An explicitly-requested path (option or SUBSWITCH_CONFIG) that is missing is an error.
  */
-export const loadConfig = (options: LoadConfigOptions = {}): Result<LoadConfigResult, ProxyError> => {
+export const loadConfig = (options: LoadConfigOptions = {}): Result<LoadConfigResult, LoadConfigError> => {
   const env = options.env ?? process.env;
-  const readFile = options.readFile ?? ((path: string) => readFileSync(path, "utf8"));
 
   let resolvedPath: string;
   let isExplicit: boolean;
@@ -1333,32 +1396,23 @@ export const loadConfig = (options: LoadConfigOptions = {}): Result<LoadConfigRe
     isExplicit = false;
   }
 
-  let raw: unknown = {};
-  let fileFound = false;
-
-  // Step 1: read the file (isolates ENOENT / permission errors from JSON errors).
-  let rawString: string | undefined;
-  try {
-    rawString = readFile(resolvedPath);
-    fileFound = true;
-  } catch (cause) {
-    const isEnoent = cause instanceof Error && (cause as NodeJS.ErrnoException).code === "ENOENT";
-    if (isEnoent && isExplicit) {
-      return err({ kind: "translate", message: `config file not found at ${resolvedPath}` });
-    }
-    if (!isEnoent) {
-      return err({ kind: "translate", message: `failed to read config at ${resolvedPath}: ${String(cause)}` });
-    }
-    // Implicit cwd ENOENT — silently fall back to pure defaults.
+  const file = readConfigText(resolvedPath, options.readFile);
+  if (!file.ok) {
+    return err({ kind: "translate", reason: file.error.reason, message: `failed to read config at ${resolvedPath}: ${file.error.message}` });
+  }
+  const fileFound = file.value !== undefined;
+  if (!fileFound && isExplicit) {
+    return err({ kind: "translate", reason: "read", message: `config file not found at ${resolvedPath}` });
   }
 
-  // Step 2: parse JSON (only when a file was successfully read).
-  if (rawString !== undefined) {
+  let raw: unknown = {};
+  if (file.value !== undefined) {
     try {
-      raw = JSON.parse(rawString);
+      raw = JSON.parse(file.value);
     } catch {
       return err({
         kind: "translate",
+        reason: "parse",
         message: `malformed JSON in ${resolvedPath} — fix or delete the file`,
       });
     }
@@ -1375,6 +1429,7 @@ export const loadConfig = (options: LoadConfigOptions = {}): Result<LoadConfigRe
     if (forbidden.length > 0) {
       return err({
         kind: "translate",
+        reason: "schema",
         message: `${forbidden.join(", ")} not allowed in project configuration at ${resolvedPath}. ` +
           `Put these keys in the user configuration at ${globalPath ?? userConfigPath(env, options.homeDir)} ` +
           `or select a file with SUBSWITCH_CONFIG.`,
@@ -1387,61 +1442,57 @@ export const loadConfig = (options: LoadConfigOptions = {}): Result<LoadConfigRe
     raw = Object.fromEntries(Object.entries(raw).filter(([key]) => key !== "port"));
   }
   let loadedGlobal: string | undefined;
-  if (!isExplicit && globalPath !== undefined) {
-    if (globalPath !== resolvedPath) {
-      let globalText: string | undefined;
-      try { globalText = readFile(globalPath); }
-      catch (cause) {
-        if (!(cause instanceof Error && (cause as NodeJS.ErrnoException).code === "ENOENT"))
-          return err({ kind: "translate", message: `cannot read user configuration at ${globalPath}` });
-      }
-      if (globalText !== undefined) {
-        let global: unknown;
-        try { global = JSON.parse(globalText); }
-        catch { return err({ kind: "translate", message: `malformed JSON in ${globalPath} — fix or delete the file` }); }
-        if (!isPlainObject(global)) return err({ kind: "translate", message: `configuration at ${globalPath} must be a JSON object` });
-        sources.unshift({ path: globalPath, raw: global });
-        if (isPlainObject(raw)) raw = mergeConfigObjects(global, raw);
-        loadedGlobal = globalPath;
-      }
+  if (!isExplicit && globalPath !== undefined && globalPath !== resolvedPath) {
+    const globalFile = readConfigText(globalPath, options.readFile);
+    if (!globalFile.ok) {
+      return err({ kind: "translate", reason: globalFile.error.reason, message: `cannot read user configuration at ${globalPath}` });
+    }
+    if (globalFile.value !== undefined) {
+      let global: unknown;
+      try { global = JSON.parse(globalFile.value); }
+      catch { return err({ kind: "translate", reason: "parse", message: `malformed JSON in ${globalPath} — fix or delete the file` }); }
+      if (!isPlainObject(global)) return err({ kind: "translate", reason: "parse", message: `configuration at ${globalPath} must be a JSON object` });
+      sources.unshift({ path: globalPath, raw: global });
+      if (isPlainObject(raw)) raw = mergeConfigObjects(global, raw);
+      loadedGlobal = globalPath;
     }
   }
 
   for (const source of sources) {
-  // Step 3: reject the pre-`providers.*` layout before parsing. Zod strips unknown
-  // keys, so a legacy config would otherwise parse clean and silently run on defaults.
-  const legacy = detectLegacyConfigKeys(source.raw);
-  if (legacy.length > 0) {
-    return err({
-      kind: "translate",
-      message:
-        `unsupported config keys in ${source.path} — ` +
-        legacy.map(renderLegacyKeyEntry).join("; ") +
-        `. Edit the file to match subswitch.config.example.json, or delete it to run on defaults.`,
-    });
+    // Reject legacy layouts before Zod can strip their keys and use defaults.
+    const legacy = detectLegacyConfigKeys(source.raw);
+    if (legacy.length > 0) {
+      return err({
+        kind: "translate",
+        reason: "schema",
+        message:
+          `unsupported config keys in ${source.path} — ` +
+          legacy.map(renderLegacyKeyEntry).join("; ") +
+          `. Edit the file to match subswitch.config.example.json, or delete it to run on defaults.`,
+      });
+    }
+
+    // Zod also strips unknown provider names.
+    const unknownProviders = detectUnknownProviderKeys(source.raw);
+    if (unknownProviders.length > 0) {
+      return err({
+        kind: "translate",
+        reason: "schema",
+        message:
+          `unknown provider block(s) in ${source.path}: ` +
+          unknownProviders.map((key) => `\`providers.${key}\``).join(", ") +
+          `. Known providers: ${PROVIDER_IDS.join(", ")}. ` +
+          `An unrecognised provider block is ignored entirely, so leaving it in place would silently change nothing.`,
+      });
+    }
   }
 
-  // Step 3b: reject provider blocks written under an unknown id. Same reason as
-  // step 3 — z.object strips them, so the block would silently do nothing.
-  const unknownProviders = detectUnknownProviderKeys(source.raw);
-  if (unknownProviders.length > 0) {
-    return err({
-      kind: "translate",
-      message:
-        `unknown provider block(s) in ${source.path}: ` +
-        unknownProviders.map((key) => `\`providers.${key}\``).join(", ") +
-        `. Known providers: ${PROVIDER_IDS.join(", ")}. ` +
-        `An unrecognised provider block is ignored entirely, so leaving it in place would silently change nothing.`,
-    });
-  }
-
-  }
-
-  // Step 4: validate against FileConfigSchema and resolve to runtime Config.
+  // Validate against FileConfigSchema and resolve to runtime Config.
   const parsed = FileConfigSchema.safeParse(raw);
   if (!parsed.success) {
     return err({
       kind: "translate",
+      reason: "schema",
       message: `invalid config: ${parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")} (sources: ${sources.map(source => source.path).join(" + ") || resolvedPath})`,
     });
   }
@@ -1452,6 +1503,7 @@ export const loadConfig = (options: LoadConfigOptions = {}): Result<LoadConfigRe
   if (collisions.length > 0) {
     return err({
       kind: "translate",
+      reason: "schema",
       message: `invalid config: ${collisions.join("; ")} (sources: ${sources.map(source => source.path).join(" + ") || resolvedPath})`,
     });
   }

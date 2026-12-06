@@ -1,7 +1,10 @@
-import { describe, it } from "node:test";
+import { describe, it, type TestContext } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { homedir } from "node:os";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { IncomingMessage, ServerResponse } from "node:http";
 import { Socket } from "node:net";
@@ -64,6 +67,7 @@ describe("modelRedirects config sources", () => {
     it(`refuses a project ${name} and names only modelRedirects`, () => {
       const result = loadFiles({ [projectPath]: { modelRedirects } });
       assert.ok(!result.ok && result.error.kind === "translate");
+      assert.equal(result.error.reason, "schema");
       assert.match(result.error.message, /^modelRedirects not allowed in project configuration at /);
       assert.doesNotMatch(result.error.message, /claude-opus-5-5|codex:sol/);
     });
@@ -88,7 +92,9 @@ describe("modelRedirects config sources", () => {
           [userPath]: user,
           [path]: { ...(path === userPath ? user : {}), providers: { codex: { aliases } } },
         });
-        assert.match(result.ok ? "accepted" : result.error.message, /modelRedirects\.review-agent:.*codex:gpt-6\.2-sol/);
+        assert.ok(!result.ok);
+        assert.equal(result.error.reason, "schema");
+        assert.match(result.error.message, /modelRedirects\.review-agent:.*codex:gpt-6\.2-sol/);
       });
     }
   }
@@ -534,7 +540,141 @@ describe("Gemini config block", () => {
   });
 });
 
+const CONFIG_CAP = 1024 * 1024;
+
+function scratchConfig(t: TestContext): string {
+  const home = fs.mkdtempSync(join(tmpdir(), "subswitch-config-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  return home;
+}
+
+function observeConfigIO(t: TestContext, path: string, beforeRead?: () => void) {
+  const { openSync, readSync, closeSync } = fs;
+  let configFd: number | undefined;
+  const calls = { opens: 0, closes: 0, readSizes: new Array<number>() };
+  const open = t.mock.method(fs, "openSync", (...args: Parameters<typeof openSync>) => {
+    const fd = openSync(...args);
+    if (args[0] === path) {
+      configFd = fd;
+      calls.opens++;
+    }
+    return fd;
+  });
+  const read = t.mock.method(fs, "readSync", (fd: number, buffer: Buffer, offset: number, length: number, position: number | null) => {
+    if (fd === configFd) {
+      calls.readSizes.push(length);
+      beforeRead?.();
+    }
+    return readSync(fd, buffer, offset, length, position);
+  });
+  const close = t.mock.method(fs, "closeSync", (fd: number) => {
+    closeSync(fd);
+    if (fd === configFd) {
+      configFd = undefined;
+      calls.closes++;
+    }
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    for (const spy of [open, read, close]) spy.mock.restore();
+    syncBuiltinESMExports();
+  });
+  return calls;
+}
+
+it("refuses a terminal config FIFO with no writer", { skip: process.platform === "win32" }, (t) => {
+  const childHome = process.env["SUBSWITCH_TEST_FIFO_HOME"];
+  if (childHome !== undefined) {
+    const configPath = join(childHome, "config.fifo");
+    const calls = observeConfigIO(t, configPath);
+    const result = loadConfig({ configPath, env: {} });
+    assert.equal(result.ok ? "accepted" : result.error.reason, "read");
+    assert.deepEqual(calls, { opens: 1, closes: 1, readSizes: [] });
+    return;
+  }
+  const home = scratchConfig(t);
+  execFileSync("mkfifo", [join(home, "config.fifo")], { timeout: 2_000 });
+  // A test timeout in this process cannot interrupt a blocking open.
+  const child = spawnSync(process.execPath, ["--import", "tsx", `--test-name-pattern=^${t.name}$`, import.meta.filename], {
+    env: { HOME: home, SUBSWITCH_TEST_FIFO_HOME: home }, encoding: "utf8", timeout: 5_000, killSignal: "SIGKILL",
+  });
+  assert.equal(child.error, undefined, "the FIFO load must return before the child deadline");
+  assert.equal(child.status, 0, child.stdout + child.stderr);
+  assert.match(child.stdout, /# pass 1\b/);
+});
+
 describe("loadConfig", () => {
+  for (const source of ["explicit", "project", "user"] as const) {
+    it(`refuses an oversized ${source} config before it reads any bytes`, (t) => {
+      const home = scratchConfig(t);
+      const path = join(home, "subswitch.config.json");
+      fs.writeFileSync(path, "{}".padEnd(CONFIG_CAP + 1));
+      const calls = observeConfigIO(t, path);
+      const options = {
+        explicit: { configPath: path, globalConfigPath: false },
+        project: { cwd: home, globalConfigPath: false },
+        user: { cwd: join(home, "project"), globalConfigPath: path },
+      } satisfies Record<typeof source, LoadConfigOptions>;
+
+      const result = loadConfig({ ...options[source], env: {}, homeDir: home });
+
+      assert.equal(result.ok ? "accepted" : result.error.reason, "size");
+      assert.deepEqual(calls, { opens: 1, closes: 1, readSizes: [] });
+    });
+  }
+
+  it("accepts a linked terminal config at the byte cap and closes its descriptor", { skip: process.platform === "win32" }, (t) => {
+    const home = scratchConfig(t);
+    const file = join(home, "source.json");
+    const link = join(home, "config.json");
+    fs.writeFileSync(file, "{}".padEnd(CONFIG_CAP));
+    fs.symlinkSync(file, link);
+    const calls = observeConfigIO(t, link);
+
+    assert.ok(loadConfig({ configPath: link, env: {}, homeDir: home }).ok);
+    assert.deepEqual(calls, { opens: 1, closes: 1, readSizes: [CONFIG_CAP + 1] });
+  });
+
+  it("caps injected text by UTF-8 bytes, not by its string length", () => {
+    const readFile = () => `{"_note":"${"é".repeat(CONFIG_CAP / 2)}"}`;
+    const result = loadConfig({ configPath: "/fixture/config.json", env: {}, readFile });
+    assert.equal(result.ok ? "accepted" : result.error.reason, "size");
+  });
+
+  for (const cause of ["growth", "shrinkage", "read error"] as const) {
+    it(`refuses ${cause} after stat and closes the config descriptor`, (t) => {
+      const path = join(scratchConfig(t), "config.json");
+      fs.writeFileSync(path, "{} ");
+      const editor = fs.openSync(path, "r+");
+      t.after(() => fs.closeSync(editor));
+      const calls = observeConfigIO(t, path, () => {
+        if (cause === "read error") throw new Error("fixture read error");
+        if (cause === "growth") fs.writeSync(editor, " ".repeat(128), 3, "utf8");
+        else fs.ftruncateSync(editor, 2);
+      });
+
+      const result = loadConfig({ configPath: path, env: {} });
+      assert.equal(result.ok ? "accepted" : result.error.reason, "read");
+      assert.deepEqual(calls, { opens: 1, closes: 1, readSizes: [4] });
+    });
+  }
+
+  it("refuses a directory without a read and closes the config descriptor", (t) => {
+    const path = scratchConfig(t);
+    const calls = observeConfigIO(t, path);
+    const result = loadConfig({ configPath: path, env: {} });
+    assert.equal(result.ok ? "accepted" : result.error.reason, "read");
+    assert.deepEqual(calls, { opens: 1, closes: 1, readSizes: [] });
+  });
+
+  it("classifies a user config that is not an object as parse", () => {
+    const user = "/fixture/user.json";
+    const result = loadConfig({ cwd: "/fixture/project", globalConfigPath: user, env: {},
+      readFile: path => path === user ? "[]" : missingFile(),
+    });
+    assert.equal(result.ok ? "accepted" : result.error.reason, "parse");
+  });
+
   it("returns full defaults when the implicit cwd config file is missing", () => {
     // No configPath, no SUBSWITCH_CONFIG env var — implicit cwd path → silently use defaults.
     const result = loadConfig({ readFile: missingFile, env: {} });
@@ -591,6 +731,7 @@ describe("loadConfig", () => {
     const result = loadConfig({ configPath: "x", readFile: () => JSON.stringify({ port: -1 }) });
     assert.ok(!result.ok);
     assert.equal(result.error.kind, "translate");
+    assert.equal(result.error.reason, "schema");
   });
 
   it("rejects unreadable (non-ENOENT) config files", () => {
@@ -601,6 +742,8 @@ describe("loadConfig", () => {
       },
     });
     assert.ok(!result.ok);
+    assert.equal(result.error.reason, "read");
+    assert.equal(result.error.message, "failed to read config at x: Error: EACCES");
   });
 
   it("returns an actionable error for malformed JSON", () => {
@@ -610,6 +753,7 @@ describe("loadConfig", () => {
     });
     assert.ok(!result.ok);
     assert.equal(result.error.kind, "translate");
+    assert.equal(result.error.reason, "parse");
     assert.match(
       result.error.message,
       /malformed JSON in \/some\/path\/subswitch\.config\.json — fix or delete the file/,
@@ -620,6 +764,7 @@ describe("loadConfig", () => {
     const result = loadConfig({ configPath: "/nope/subswitch.config.json", readFile: missingFile });
     assert.ok(!result.ok);
     assert.equal(result.error.kind, "translate");
+    assert.equal(result.error.reason, "read");
     assert.match(result.error.message, /not found/);
   });
 
@@ -1108,6 +1253,7 @@ describe("detectLegacyConfigKeys", () => {
     });
     assert.ok(!result.ok, "legacy config must be rejected");
     assert.equal(result.error.kind, "translate");
+    assert.equal(result.error.reason, "schema");
     assert.ok(result.error.message.includes("unsupported config keys"), "error must name the problem");
     assert.ok(result.error.message.includes("codex"), "error must name the detected key");
   });
@@ -1220,6 +1366,7 @@ describe("detectUnknownProviderKeys", () => {
     });
     assert.ok(!result.ok, "a provider block under an unknown id must be rejected, not stripped");
     assert.equal(result.error.kind, "translate");
+    assert.equal(result.error.reason, "schema");
     assert.match(result.error.message, /providers\.codexx/, "error must name the offending key");
     assert.match(result.error.message, /codex/, "error must list the known provider ids");
   });
