@@ -553,11 +553,20 @@ const CodexIngressSchema = z.strictObject({
 
 export type CodexIngressConfig = z.infer<typeof CodexIngressSchema>;
 
+const HintsSchema = z.strictObject({
+  notEnabled: z.string()
+    .refine(text => /^.{1,200}$/su.test(text), { message: "use 1 to 200 characters", abort: true })
+    .refine(text => !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}]/u.test(text), "contains a disallowed character")
+    .regex(/^(?:[^{}]|\{id\})*$/u, "use only {id} as a brace form")
+    .optional(),
+}, { error: issue => issue.code === "unrecognized_keys" ? "unrecognized hint key" : undefined }).optional();
+
 const FileConfigSchema = z.strictObject({
   configVersion: z.literal(2).optional(),
   accessProfiles: AccessProfilesSchema,
   routes: RoutesSchema,
   modelRedirects: ModelRedirectsSchema,
+  hints: HintsSchema,
   port: z.number().int().min(1).max(65535).default(DEFAULT_PORT),
   logLevel: z.enum(["debug", "info", "warn", "error"]).default("info"),
   anthropic: AnthropicSchema,
@@ -671,6 +680,7 @@ export interface Config {
   readonly accessProfiles?: Readonly<Record<string, AccessProfile>>;
   readonly routes?: Readonly<Record<string, RoutePolicy>>;
   readonly modelRedirects: Readonly<Record<string, ModelRedirectConfig>>;
+  readonly hints?: Readonly<NonNullable<FileConfig["hints"]>>;
   readonly port: number;
   readonly logLevel: LogLevel;
   readonly codexIngress: CodexIngressConfig;
@@ -1135,6 +1145,7 @@ const PROVIDER_RESOLVERS: {
 export const resolveConfig = (file: FileConfig, configuredProviders: ReadonlySet<ProviderId>): Config => ({
   ...(file.configVersion === 2 ? { configVersion: 2 as const, accessProfiles: file.accessProfiles, routes: file.routes } : {}),
   modelRedirects: file.modelRedirects,
+  ...(file.hints === undefined ? {} : { hints: { ...file.hints } }),
   port: file.port,
   logLevel: file.logLevel,
   codexIngress: file.codexIngress,
@@ -1287,7 +1298,7 @@ const detectConfiguredProviders = (raw: unknown): ReadonlySet<ProviderId> => {
 
 /**
  * Dotted keys that a project `subswitch.config.json` can not set: explicit profiles
- * and routes, model redirects, the whole Together block (it selects a paid key and its host), the whole
+ * and routes, model redirects, hints, the whole Together block (it selects a paid key and its host), the whole
  * Kimi block (its presence turns on a sign-in route, and it selects the region, the
  * credential file and the hosts), the whole Gemini and Cursor blocks (their presence turns on a sign-in
  * route), every sign-in address, every key that selects a credential file or folder, and every
@@ -1303,6 +1314,7 @@ const PROJECT_REFUSED_KEYS: readonly string[] = [
   "accessProfiles",
   "routes",
   "modelRedirects",
+  "hints",
   "providers.together",
   "providers.kimi",
   "providers.gemini",
@@ -1370,7 +1382,7 @@ const modelRedirectCollisions = (config: Config): readonly string[] => {
  *   2. `SUBSWITCH_CONFIG` env var (tilde-expanded)
  *   3. implicit user config merged under `<cwd>/subswitch.config.json` (permitted project fields win)
  *
- * Profiles, routes, model redirects, the Together, Kimi, Gemini and Cursor blocks, sign-in addresses, credential
+ * Profiles, routes, model redirects, hints, the Together, Kimi, Gemini and Cursor blocks, sign-in addresses, credential
  * file and folder keys, and the `allowInsecureBaseUrl` opt-ins (PROJECT_REFUSED_KEYS) require a user
  * or explicit config. Project files that declare any of these keys fail before the
  * merge, even for empty values.
