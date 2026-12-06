@@ -17,7 +17,7 @@
  *
  * If SUBSWITCH_TEST_FS_WATCH names a folder, the preload also logs each call of the file
  * functions in fs-path-recorder.ts at or inside that folder as "<module>.<function> <path>".
- * SUBSWITCH_TEST_FS_SYNC_READS=1 also records successful synchronous descriptor reads.
+ * SUBSWITCH_TEST_FS_SYNC_READS=1 also records synchronous descriptor read attempts and successful reads of bytes.
  * It does not refuse these calls, and it does not see other file functions.
  */
 import { appendFileSync } from "node:fs";

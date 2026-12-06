@@ -3,8 +3,8 @@
  *
  * The recorder replaces the functions named in FS_FUNCTIONS and FS_PROMISES_FUNCTIONS on
  * node:fs and node:fs/promises, then copies them into the ESM named exports. Each call
- * still runs. With `syncReads`, the recorder also reports successful `readSync` calls
- * on descriptors that it saw `openSync` open. It does not see other functions,
+ * still runs. With `syncReads`, the recorder also reports each `readSync` attempt and
+ * each successful read of bytes on descriptors from `openSync`. It does not see other functions,
  * handles that are already open, native code or other processes.
  */
 import { createRequire, syncBuiltinESMExports } from "node:module";
@@ -88,7 +88,8 @@ const wrap = (target: Module, name: string, label: string, folder: string,
 /**
  * Report each call of a named file function whose first path argument is at or inside
  * `folder`, as `<module>.<function>` and the resolved path. With `syncReads`, also report
- * `fs.readSync` after it reads bytes. Returns the function that puts the original functions back.
+ * `fs.readSync.attempt` before a descriptor read and `fs.readSync` if it reads bytes.
+ * Returns the function that puts the original functions back.
  */
 export const recordFsPaths = (folder: string, onCall: ReportCall,
   { syncReads = false }: { readonly syncReads?: boolean } = {}): (() => void) => {
@@ -105,7 +106,7 @@ export const recordFsPaths = (folder: string, onCall: ReportCall,
     ...FS_PROMISES_FUNCTIONS.map((name) => wrap(fsPromises, name, `fs/promises.${name}`, root, onCall)),
   ];
   if (syncReads) {
-    undo.push(wrap(fs, "readSync", "fs.readSync", root, undefined, { path: fdPath, after: (_, path, bytes) => {
+    undo.push(wrap(fs, "readSync", "fs.readSync.attempt", root, onCall, { path: fdPath, after: (_, path, bytes) => {
       if (typeof bytes === "number" && bytes > 0) report(onCall, "fs.readSync", path);
     } }));
     undo.push(wrap(fs, "closeSync", "fs.closeSync", root, undefined, { path: fdPath, after: (fd) => {

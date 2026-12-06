@@ -129,24 +129,22 @@ test("an import from an unrelated worker does not start a doctor read", async (t
   assert.equal(replies, 0);
 });
 
-test("Codex always checks a bounded regular file and refuses bad record bytes", async (t) => {
+test("Codex accepts a valid record within the file cap and refuses bad record bytes", async (t) => {
   const scratch = await fsPromises.mkdtemp(join(tmpdir(), "doctor-json-"));
   t.after(() => fsPromises.rm(scratch, { recursive: true, force: true }));
   const path = join(scratch, "auth.json");
   const loaded = config({ codex: { authFile: path } });
   const deps = defaults({ readBoundedFile: async (target, cap) => readBoundedRegularFile(target, cap) });
   assert.deepEqual(await row("codex", deps, loaded), expected("codex", true, "signed_out"));
-  await fsPromises.mkdir(path);
+
+  await fsPromises.writeFile(path, codexRaw);
+  assert.deepEqual(await row("codex", deps, loaded), expected("codex", true, "signed_in", expiresAt, true));
+  await fsPromises.writeFile(path, codexRaw.padEnd(MAX_CONFIG_BYTES + 1, " "));
   assert.deepEqual(await row("codex", deps, loaded), expected("codex", true, "unknown"));
-  await fsPromises.rmdir(path);
-  if (process.platform !== "win32") {
-    childProcess.execFileSync("mkfifo", ["-m", "600", path], { timeout: 2_000 });
-    assert.deepEqual(await row("codex", deps, loaded), expected("codex", true, "unknown"));
-    await fsPromises.unlink(path);
-  }
+
   const badEncoding = Buffer.concat([Buffer.from('{"tokens":{"access_token":"'), Buffer.from([0xff]),
     Buffer.from('","refresh_token":"","account_id":"fixture"}}')]);
-  for (const raw of [Buffer.alloc(MAX_CONFIG_BYTES + 1), badEncoding, "{", "{}", '{"tokens":{"access_token":"","refresh_token":""}}']) {
+  for (const raw of [badEncoding, "{", "{}", '{"tokens":{"access_token":"","refresh_token":""}}']) {
     await fsPromises.writeFile(path, raw);
     assert.deepEqual(await row("codex", deps, loaded), expected("codex", true, "unknown"));
   }

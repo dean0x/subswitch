@@ -5,6 +5,7 @@ import { lstat, mkdir, readdir, rm, symlink, writeFile } from "node:fs/promises"
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
 import { z } from "zod";
+import { MAX_CONFIG_BYTES } from "../../src/config.js";
 import { GEMINI_KEYCHAIN_ACCOUNT, GEMINI_KEYCHAIN_SERVICE } from "../../src/gemini-constants.js";
 import { KIMI_REGION_TABLE } from "../../src/kimi-constants.js";
 import { SUBSWITCH_VERSION } from "../../src/version.js";
@@ -135,15 +136,40 @@ it("reports unknown if a bounded Codex read does not finish", async (t) => {
   assert.ok(!calls.includes("read completed"), "The stalled read does not complete");
 });
 
-it("reports unknown for a nonregular or over-cap Codex file", async (t) => {
+it("reads a valid Codex file but does not read an oversized or nonregular file", async (t) => {
   const { folders, configure, opts } = await fixture(t);
-  const codex = join(folders.home, "fixture-codex");
+  const marker = join(folders.home, "fixture-codex");
+  const codex = join(marker, "auth.json");
+  await mkdir(marker);
   await configure({ providers: { codex: { authFile: codex } } });
-  await writeFile(codex, Buffer.alloc(1024 * 1024 + 1));
-  assert.deepEqual(report(await runCliChild(folders, args, opts)).providers[0], row("codex", true, "unknown"));
-  await rm(codex);
-  execFileSync("mkfifo", ["-m", "600", codex], { timeout: 2_000 });
-  assert.deepEqual(report(await runCliChild(folders, args, opts)).providers[0], row("codex", true, "unknown"));
+  const options = { ...opts, recordFsUnder: marker, env: { ...opts.env, SUBSWITCH_TEST_FS_SYNC_READS: "1" } };
+  const record = JSON.stringify({ tokens: { access_token: fakeAccess, refresh_token: fakeRefresh, account_id: fakeAccount } });
+  const open = `fs.openSync ${codex}`;
+  const check = async (expectedRow: ReturnType<typeof row>, expectedCalls: string[]) => {
+    await rm(folders.execLog, { force: true });
+    const result = await runCliChild(folders, args, options);
+    assert.deepEqual(report(result).providers[0], expectedRow);
+    assert.deepEqual((await readExecLog(folders)).filter(line => line.endsWith(` ${codex}`)), expectedCalls);
+  };
+  const unknown = row("codex", true, "unknown");
+
+  await writeFile(codex, record);
+  await check(row("codex", true, "signed_in", null, true), [open, `fs.readSync.attempt ${codex}`, `fs.readSync ${codex}`]);
+
+  await t.test("rejects a valid record over the cap before it reads bytes", async () => {
+    await writeFile(codex, record.padEnd(MAX_CONFIG_BYTES + 1, " "));
+    await check(unknown, [open]);
+  });
+  await t.test("rejects a directory before it attempts a read", async () => {
+    await rm(codex);
+    await mkdir(codex);
+    await check(unknown, [open]);
+  });
+  await t.test("rejects a FIFO before it attempts a read", { skip: process.platform === "win32" }, async () => {
+    await rm(codex, { recursive: true });
+    execFileSync("mkfifo", ["-m", "600", codex], { timeout: 2_000 });
+    await check(unknown, [open]);
+  });
 });
 
 it("refuses --client with --json before it checks config", async (t) => {
