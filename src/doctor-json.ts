@@ -37,7 +37,11 @@ export interface DoctorJsonDeps {
   /** Read the validated store record only. Stop the read on abort. */
   readonly readKimi: (path: string, signal: AbortSignal) => Promise<Result<{ readonly expires_at: number }, KimiErrorCode>>;
   readonly probeTogether: (signal: AbortSignal) => Promise<Presence>;
-  /** Query only attributes in the login keychain. Forbid interaction at the lookup. Stop on abort. */
+  /**
+   * Query only attributes at the fixed login Keychain path. Omit `-w` and `-g`.
+   * Apply a deadline and use `SIGKILL` on timeout or abort.
+   * One test with a locked Keychain showed no dialog. This result is not a platform guarantee.
+   */
   readonly probeKeychain: (item: KeychainItem, signal: AbortSignal) => Promise<Result<{ readonly modifiedAtMs: number }, KeychainReadError>>;
   /** Check the directory entry once. Do not open or follow the file. */
   readonly lstat: (path: string, signal: AbortSignal) => Promise<{ readonly isFile: () => boolean }>;
