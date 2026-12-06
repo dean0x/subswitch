@@ -16,7 +16,8 @@ import { buildDeps, createProxyServer, listenServer, type ServerDeps } from "../
 import type { ProviderHandler } from "../../src/provider-handler.js";
 import {
   CODEX_RESPONSES_URL, CODEX_USER_AGENT_NAME, ERROR_TEXT_BYTES, MAX_REPLY_BYTES, MAX_STAGE_REQUESTS,
-  READ_FIXTURE_PATH, REPLY_FAILURE_CODES, REQUEST_MS, RUN_MS, classifyError, createLedger, linkToolResult, stagePhrase, toolUseFact,
+  READ_FIXTURE_PATH, REPLY_FAILURE_CODES, REQUEST_MS, RUN_MS, VERSION_PATTERN,
+  classifyError, createLedger, linkToolResult, stagePhrase, toolUseFact,
   type ModelId, type ReplyFailure, type RunFailure, type Slot, type StageResult, type StageVariant, type TurnObservation,
 } from "./codex-model-ledger.js";
 import {
@@ -44,7 +45,7 @@ const MAX_SEQUENCE_SENDS = 7;
 const EVENT_STREAM = "text/event-stream";
 const MAX_RAW_CONTENT_TYPE = 100;
 const PRINTABLE_ASCII = /^[\x20-\x7E]*$/;
-const versionSchema = z.string().regex(/^(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d{0,2})$/);
+const versionSchema = z.string().regex(VERSION_PATTERN);
 const refusalSchema = z.enum(["auth", "model", "shape", "slot", "provider", "destination", "wire", "redirect"]);
 const terminalSchema = z.enum(["completed", "incomplete", "failed", "eof"]);
 const nextSchema = z.enum(["row_a", "raised_run", "row_b", "row_c", "stop"]);

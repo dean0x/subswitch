@@ -31,14 +31,14 @@ export const stagePhrase = ({ variant, version }: StageVariant): string => {
     `${MAX_REPLY_BYTES / 1024} KiB and ${REQUEST_MS / 1000} s per reply, ${RUN_MS / 60_000} min run, ${agent}`;
 };
 
-const VERSION = /^(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})$/;
+export const VERSION_PATTERN = /^(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d{0,2})$/;
 const compareVersions = (left: string, right: string): number => {
   const [majorL = 0, minorL = 0, patchL = 0] = left.split(".").map(Number);
   const [majorR = 0, minorR = 0, patchR = 0] = right.split(".").map(Number);
   return majorL - majorR || minorL - minorR || patchL - patchR;
 };
 const raisesVersion = (version: string, current: string): boolean =>
-  VERSION.test(version) && VERSION.test(current) && compareVersions(version, current) > 0;
+  VERSION_PATTERN.test(version) && VERSION_PATTERN.test(current) && compareVersions(version, current) > 0;
 
 export type ModelRefusal = { readonly code: "model_unsupported" } |
   { readonly code: "client_version"; readonly floorVersion: string };
@@ -220,7 +220,7 @@ export const createLedger = (defaultVersion: string) => {
   const finished = () => stage.variant === "default" ? first : second;
   const sent = () => stage.entries.length + (stage.variant === "raised" ? first?.summary.sent ?? 0 : 0);
   const nextSlot = (): Slot | undefined => {
-    if (finished() !== undefined || !VERSION.test(stage.version) || stage.entries.length >= MAX_STAGE_REQUESTS || sent() >= MAX_CHECK_REQUESTS) {
+    if (finished() !== undefined || !VERSION_PATTERN.test(stage.version) || stage.entries.length >= MAX_STAGE_REQUESTS || sent() >= MAX_CHECK_REQUESTS) {
       return undefined;
     }
     return plannedSlot(stage);
@@ -261,7 +261,7 @@ export const createLedger = (defaultVersion: string) => {
       const prior = finished();
       if (prior !== undefined) return prior.summary;
       const summary = summarize(stage, failure);
-      const complete = VERSION.test(stage.version) && stage.entries.every((item) => item.observation !== undefined) &&
+      const complete = VERSION_PATTERN.test(stage.version) && stage.entries.every((item) => item.observation !== undefined) &&
         plannedSlot(stage) === undefined;
       if (stage.variant === "default") first = { summary, complete };
       else second = { summary, complete };

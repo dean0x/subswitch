@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { Transform } from "node:stream";
 import { test, type TestContext } from "node:test";
-import { createLedger, type TurnObservation } from "../../e2e/gates/codex-model-ledger.js";
+import { createLedger, type StageVariant, type TurnObservation } from "../../e2e/gates/codex-model-ledger.js";
 import type { DryOptions } from "../../e2e/gates/codex-model-check.js";
 import { recordFsPaths } from "../helpers/fs-path-recorder.js";
 
@@ -19,6 +19,7 @@ const SOL = "gpt-6.2-sol";
 const OLD_SOL = "gpt-5.6-sol";
 const OLD_TERRA = "gpt-5.6-terra";
 const DEFAULT = "0.144.6";
+const DEFAULT_PHRASE = "start the Codex model check: at most 4 Codex requests, 0 refreshes, 256 KiB and 60 s per reply, 5 min run, default user agent";
 const FIXTURE_PATH = "package.json";
 const askNever = async () => assert.fail("This run must not ask for approval.");
 const io = { env: { CI: "" }, stdinIsTTY: false, stdoutIsTTY: false, ask: askNever, out: () => {} };
@@ -44,7 +45,9 @@ const run = async (t: TestContext, dry?: DryOptions) => {
     assert.deepEqual(await readdir(path), ["report.json"]);
     const report = join(path, "report.json");
     assert.equal((await lstat(report)).mode & 0o777, 0o600);
-    return { folder, ...reportSchema.parse(JSON.parse(await readFile(report, "utf8"))) };
+    const checked = reportSchema.safeParse(JSON.parse(await readFile(report, "utf8")));
+    assert.ok(checked.success, "The check must save a schema-valid report.");
+    return { folder, ...checked.data };
   }));
   const code = await checks();
   assert.equal(network.mock.callCount(), 0);
@@ -59,8 +62,8 @@ const run = async (t: TestContext, dry?: DryOptions) => {
 const modelRefusal = (model: string) => Response.json({
   detail: `The '${model}' model is not supported when using Codex with a ChatGPT account.`,
 }, { status: 400 });
-const versionRefusal = (model: string) => Response.json({
-  error: { type: "invalid_request_error", message: `The '${model}' model requires Codex CLI version 0.160.1 or later.` },
+const versionRefusal = (model: string, floor = "0.160.1") => Response.json({
+  error: { type: "invalid_request_error", message: `The '${model}' model requires Codex CLI version ${floor} or later.` },
 }, { status: 400 });
 const raised: DryOptions = { reply: ({ slot, variant, reply }) =>
   slot.model === TERRA && variant.variant === "default" ? versionRefusal(slot.model) : reply() };
@@ -90,6 +93,9 @@ test("binds the raised version to stage 1 and makes fresh private folders for bo
   assert.equal(first.codexRequests, 3);
   assert.equal(first.variant, "default");
   assert.equal(first.next, "raised_run");
+  const terra = first.results.find(row => row.model === TERRA);
+  assert.equal(terra?.outcome, "confirmed_refusal");
+  assert.equal(terra?.floorVersion, "0.160.1");
   assert.ok(second);
   assert.equal(second.variant, "raised");
   assert.equal(second.uaVersion, "0.160.1");
@@ -106,6 +112,23 @@ test("binds the raised version to stage 1 and makes fresh private folders for bo
   for (const report of reports.filter(r => r.variant === "raised")) {
     assert.ok(reports.some(r => r.variant === "default" && r.folder === report.predecessor));
   }
+});
+
+test("keeps the default report and request count when a refusal names a four-digit version part", async t => {
+  const { code, first, second } = await run(t, { reply: ({ slot, reply }) =>
+    slot.model === TERRA ? versionRefusal(slot.model, "0.1000.0") : reply() });
+
+  assert.equal(code, 1);
+  assert.equal(first.stage, 1);
+  assert.equal(first.next, "stop");
+  assert.equal(first.codexRequests, 3);
+  assert.equal(first.checkRequests, 3);
+  assert.deepEqual(first.results.map(row => [row.model, row.sent, row.outcome, row.code, row.floorVersion]), [
+    [TERRA, 1, "inconclusive", "other_4xx", null],
+    [OLD_SOL, 1, "pass", null, null],
+    [OLD_TERRA, 1, "pass", null, null],
+  ]);
+  assert.equal(second, undefined);
 });
 
 for (const [label, response, sent, next] of [
@@ -424,10 +447,10 @@ test("refuses live input before I/O under CI, without both TTYs, or without the 
   const traces: string[] = [];
   t.after(recordFsPaths(base, (call) => traces.push(call)));
   const network = t.mock.method(globalThis, "fetch", async () => assert.fail("Do not send a live request."));
-  const terminal = { ...io, env: {}, stdinIsTTY: true, stdoutIsTTY: true };
+  const terminal = { ...io, env: { CODEX_HOME: root }, stdinIsTTY: true, stdoutIsTTY: true };
   const args = ["--live", "--evidence-root", root];
   for (const state of [
-    { ...terminal, env: { CI: "" } }, { ...terminal, stdinIsTTY: false }, { ...terminal, stdoutIsTTY: false },
+    { ...terminal, env: { ...terminal.env, CI: "" } }, { ...terminal, stdinIsTTY: false }, { ...terminal, stdoutIsTTY: false },
     { ...terminal, ask: async () => "wrong phrase" }, { ...terminal, ask: async () => undefined },
     { ...terminal, ask: async (prompt: string) => `${prompt.split("\n")[1]?.trim()} ` },
   ]) assert.equal(await main(args, state, { reply: () => assert.fail("Live mode must not use dry options.") }), 2);
@@ -435,6 +458,25 @@ test("refuses live input before I/O under CI, without both TTYs, or without the 
   assert.deepEqual(traces, []);
   assert.equal(network.mock.callCount(), 0);
   assert.deepEqual(await readdir(root), []);
+});
+
+test("accepts the exact default phrase and reports missing sign-in without a fetch", async t => {
+  const { main, reportSchema } = await gate();
+  const { root } = await temp(t);
+  const { root: codexHome } = await temp(t);
+  const network = t.mock.method(globalThis, "fetch", async () => assert.fail("Do not send a live request."));
+  const terminal = { ...io, env: { CODEX_HOME: codexHome }, stdinIsTTY: true, stdoutIsTTY: true,
+    ask: async () => DEFAULT_PHRASE };
+
+  assert.equal(await main(["--live", "--evidence-root", root], terminal), 1);
+  const folders = await readdir(root);
+  assert.equal(folders.length, 1);
+  const [folder] = folders;
+  assert.ok(folder);
+  const report = reportSchema.parse(JSON.parse(await readFile(join(root, folder, "report.json"), "utf8")));
+  assert.equal(report.stage, 1);
+  assert.equal(report.failure, "sign_in_missing");
+  assert.equal(network.mock.callCount(), 0);
 });
 
 const refusal: TurnObservation = { kind: "http_error", status: 400, error: { code: "client_version", floorVersion: "0.160.1" } };
@@ -459,10 +501,27 @@ test("requires an eligible unused stage 1 result and a separate phrase for stage
   const first = finishDefault(ledger, refusal);
   assert.equal(await runRaisedStage(ledger, first, { ...terminal, ask: async prompt => {
     assert.match(prompt, /user agent codex_cli_rs\/0\.160\.1/);
-    return "start the Codex model check: at most 4 Codex requests, 0 refreshes, 256 KiB and 60 s per reply, 5 min run, default user agent";
+    return DEFAULT_PHRASE;
   } }, noSend), undefined);
   assert.equal(await runRaisedStage(ledger, first, terminal, noSend), undefined);
   assert.equal(ledger.sent, 3);
+});
+
+test("accepts the exact raised phrase and starts stage 2 once at the agreed version", async () => {
+  const { runRaisedStage } = await gate();
+  const ledger = createLedger(DEFAULT);
+  const first = finishDefault(ledger, refusal);
+  const terminal = { ...io, env: {}, stdinIsTTY: true, stdoutIsTTY: true, ask: async () =>
+    "start the Codex model check: at most 4 Codex requests, 0 refreshes, 256 KiB and 60 s per reply, 5 min run, user agent codex_cli_rs/0.160.1" };
+  const started: StageVariant[] = [];
+
+  const result = await runRaisedStage(ledger, first, terminal, async variant => {
+    started.push(variant);
+    return "ran";
+  });
+
+  assert.equal(result, "ran");
+  assert.deepEqual(started, [{ variant: "raised", version: "0.160.1" }]);
 });
 
 test("rejects overlong or non-printable raw content types in the report schema", async t => {
