@@ -2,9 +2,12 @@ import http from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { loadConfig, mergeConfigObjects, type Config } from "../../src/config.js";
+import { DEFAULT_CODEX_AUTH_FILE, loadConfig, mergeConfigObjects, type Config } from "../../src/config.js";
+import { prepareConfigReload, type ConfigReloadSource } from "../../src/config-reload.js";
+import type { RoutingClock } from "../../src/routing/clock.js";
+import { ok } from "../../src/result.js";
 import { createProxyServer, listenServer, type ProviderDeps } from "../../src/server.js";
 import type { Logger } from "../../src/logger.js";
 import type { ModelResolution } from "../../src/models.js";
@@ -75,6 +78,7 @@ export interface SubswitchInstance {
   readonly url: string;
   /** Each store call that a refusing default fake got, in order. */
   readonly refusedStoreCalls: readonly string[];
+  shutdownProviders(): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -89,6 +93,7 @@ export interface SubswitchInstance {
  *   plus Gemini reader and fetch calls. Keep Gemini's default host in config and map it to a fake in the injected fetch.
  * @param options.fetchImpl - Send the explicit-route and Together requests through this fetch.
  * @param options.checkConfig - Check resolved config before the stores use it.
+ * @param options.reload - Use a file source instead of inline overrides. Supply a controlled clock.
  *
  * Usage:
  *   const captured: Array<{ event: string }> = [];
@@ -104,6 +109,11 @@ export const startSubswitch = async (
     providerDeps?: ProviderDeps;
     fetchImpl?: typeof fetch;
     checkConfig?: (config: Config) => void;
+    reload?: {
+      readonly source: ConfigReloadSource;
+      readonly clock: Pick<RoutingClock, "monotonic">;
+      readonly onSnapshot?: () => void;
+    };
   } = {},
 ): Promise<SubswitchInstance> => {
   const authDir = await mkdtemp(join(tmpdir(), "subswitch-test-auth-"));
@@ -117,12 +127,32 @@ export const startSubswitch = async (
     // Omit undefined override values before the merge.
     const input: unknown = JSON.parse(JSON.stringify(overrides));
     if (!isPlainObject(input)) throw new Error("Test config must be an object");
-    const configResult = loadConfig({
+    const { reload } = options;
+    const prepared = reload === undefined ? undefined : prepareConfigReload({
+      ...reload.source,
+      load: parse => {
+        const loaded = reload.source.load(parse);
+        if (!loaded.ok) return loaded;
+        const { config } = loaded.value;
+        const { codex } = config.providers;
+        const { claude } = config.codexIngress;
+        return ok({ ...loaded.value, config: {
+          ...config,
+          providers: { ...config.providers, codex: { ...codex,
+            authFile: codex.authFile === join(homedir(), DEFAULT_CODEX_AUTH_FILE.slice(2))
+              ? defaults.providers.codex.authFile : codex.authFile } },
+          codexIngress: { ...config.codexIngress, claude: { ...claude,
+            authFile: claude.authFile ?? defaults.codexIngress.claude.authFile } },
+        } });
+      },
+    });
+    if (prepared?.ok === false) throw new Error(prepared.error.message);
+    const configResult = prepared === undefined ? loadConfig({
       configPath: "inline-test-config.json",
       globalConfigPath: false,
       env: {},
       readFile: () => JSON.stringify(mergeConfigObjects(defaults, input)),
-    });
+    }) : ok(prepared.value.initial);
     if (!configResult.ok) throw new Error(configResult.error.message);
     options.checkConfig?.(configResult.value.config);
     const refusedStoreCalls: string[] = [];
@@ -132,18 +162,25 @@ export const startSubswitch = async (
       ...(options.fetchImpl === undefined ? {} : { fetchImpl: options.fetchImpl }),
     });
     if (!depsResult.ok) throw new Error(`buildDeps rejected config: ${depsResult.error}`);
-    const server = createProxyServer({
-      ...depsResult.value,
-      ...(options.resolve === undefined ? {} : { resolve: options.resolve }),
-    });
+    const deps = depsResult.value;
+    const check = prepared?.ok === true ? deps.watchConfig(prepared.value, reload?.clock) : undefined;
+    const resolve = options.resolve;
+    const server = createProxyServer({ ...deps, ...(resolve === undefined ? {} : { resolve }) },
+      check === undefined ? undefined : () => {
+        const snapshot = check();
+        reload?.onSnapshot?.();
+        return resolve === undefined ? snapshot : { ...snapshot, resolve };
+      });
     const listen = await listenServer(server, 0, "127.0.0.1");
     if (!listen.ok) throw new Error(`listenServer failed: ${listen.error.message}`);
     const { port } = server.address() as AddressInfo;
     return {
       url: `http://127.0.0.1:${port}`,
       refusedStoreCalls,
+      shutdownProviders: deps.shutdownProviders,
       async close() {
         try {
+          await deps.shutdownProviders();
           await new Promise<void>((resolve) => {
             server.close(() => resolve());
             server.closeAllConnections();

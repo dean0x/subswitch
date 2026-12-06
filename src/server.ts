@@ -69,6 +69,8 @@ import {
 import { SUBSWITCH_NAME, SUBSWITCH_VERSION } from "./version.js";
 import type { ProviderHandler } from "./provider-handler.js";
 import { createProviderLifecycle, PROVIDER_SHUTDOWN_MS, waitForProviderCloses } from "./provider-lifecycle.js";
+import type { PreparedConfigReload } from "./config-reload.js";
+import { systemClock, type RoutingClock } from "./routing/clock.js";
 import { notOptedInBody, notOptedInHandler } from "./provider-opt-in.js";
 import { codexIngressRoute } from "./codex-ingress.js";
 import { rejectCodexUpgrade, type CodexIngressEntry } from "./openai-passthrough.js";
@@ -110,6 +112,7 @@ export interface HotDeps {
 }
 
 export interface ServerDeps extends ServerStaticDeps, HotDeps {
+  readonly watchConfig: (prepared: PreparedConfigReload, clock?: Pick<RoutingClock, "monotonic">) => () => HotDeps;
   readonly initialSnapshot: HotDeps;
   readonly buildReloadSnapshot: (
     candidate: LoadConfigResult, previousFile: LoadConfigResult, current: HotDeps,
@@ -163,6 +166,9 @@ export interface ProviderDepsById {
   readonly cursor: {
     readonly prepare: (port: number) => Promise<Result<CursorStartup, CursorErrorCode>>;
     readonly prepareWorkspaces?: typeof prepareCursorWorkspaces;
+    readonly now?: () => number;
+    readonly onStart?: (port: number) => void;
+    readonly onClose?: () => void;
   };
 }
 
@@ -369,7 +375,7 @@ const createCursorProvider = (provider: CursorProviderConfig, logger: Logger, de
     if (!workspaces.ok) return workspaces;
     if (startAbort.signal.aborted) return err("timeout");
     const usage = new CursorUsageRecorder(stateDir, port, logger);
-    const now = (): number => performance.now();
+    const now = deps?.now ?? systemClock.monotonic;
     const conversations = new CursorConversations({ maxConversations: restartOnly.maxConversations,
       conversationIdleMs: restartOnly.conversationIdleMs, now, onEvict: workspaces.value.remove });
     registry = new CursorRegistry({ maxConcurrentRuns: restartOnly.maxConcurrentRuns,
@@ -379,6 +385,7 @@ const createCursorProvider = (provider: CursorProviderConfig, logger: Logger, de
       preflight: createCursorMcpPreflight(runner, now), usage, logger, probe }));
   };
   const start = (port: number): void => {
+    deps?.onStart?.(port);
     if (startup !== undefined || closing !== undefined) return;
     let onStop = (): void => {};
     const stopped = new Promise<Ready>((resolve) => {
@@ -392,6 +399,7 @@ const createCursorProvider = (provider: CursorProviderConfig, logger: Logger, de
     });
   };
   const close = (): Promise<void> => {
+    deps?.onClose?.();
     closing ??= registry?.closeAll(PROVIDER_SHUTDOWN_MS) ?? Promise.resolve();
     startAbort.abort();
     return closing;
@@ -747,7 +755,9 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
   if (!initial.ok) return err("Cannot build initial providers");
   const initialSnapshot = initial.value;
   pins.publishBindings(initialSnapshot.modelRedirects);
+  let stopping = false;
   const buildReloadSnapshot: ServerDeps["buildReloadSnapshot"] = ({ config: raw }, previousFile, current) => {
+    if (stopping) return err("deferred");
     if (!vetCredentialHosts(raw, noopLogger, vetOptions(raw)).ok) return err("host");
     const startedCursor = lifecycle.cursor?.restartOnly;
     const effective = effectiveConfig(config, raw, startedCursor);
@@ -766,6 +776,11 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     ...initialSnapshot,
     initialSnapshot,
     buildReloadSnapshot,
+    watchConfig(prepared, clock = systemClock) {
+      const check = prepared.watch({ initialSnapshot, build: buildReloadSnapshot, clock, logger });
+      let current = initialSnapshot;
+      return () => stopping ? current : (current = check());
+    },
     logger,
     sharedRouting,
     forwardOpenai: config.codexIngress.enabled ? new CodexGateway({ config, logger, parentAuth: codexAuth, resolveClaude, sharedRouting,
@@ -774,7 +789,10 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     }) : undefined,
     forwardAnthropic,
     startCursor: lifecycle.listen,
-    shutdownProviders: lifecycle.shutdown,
+    shutdownProviders() {
+      stopping = true;
+      return lifecycle.shutdown();
+    },
     togetherEnv: keyReaderDeps.env,
   });
 };
