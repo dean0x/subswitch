@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, open, mkdir, stat, access, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { CodexAuthManager, createFsAuthFileStore, inspectAuthFile, type AuthFileStore } from "../../src/codex-auth.js";
+import { CodexAuthManager, codexRecordState, createFsAuthFileStore, inspectAuthFile, type AuthFileStore } from "../../src/codex-auth.js";
 import { noopLogger } from "../../src/logger.js";
 import type { ProviderAuth } from "../../src/provider-auth.js";
 import { providerEvents } from "../../src/provider-events.js";
@@ -763,6 +763,29 @@ describe("CodexAuthManager", () => {
       loggedEvents.includes(events.authFileWriteFailed),
       `authFileWriteFailed must be logged via the events record; logged: ${loggedEvents.join(", ")}`,
     );
+  });
+});
+
+describe("codexRecordState", () => {
+  it("reports only expiry and renewal for an effective account identity", () => {
+    assert.deepEqual(codexRecordState(JSON.stringify(authFile(accessToken(60_000)))), {
+      usable: true, expiresAtMs: NOW_MS + 60_000, renewable: true,
+    });
+    const access = makeJwt({ "https://api.openai.com/auth": { chatgpt_account_id: "fixture-claim" } });
+    assert.deepEqual(codexRecordState(JSON.stringify({ tokens: { access_token: access, refresh_token: " " } })), {
+      usable: true, expiresAtMs: null, renewable: false,
+    });
+  });
+
+  it("refuses empty access, absent or empty identity, and invalid expiry", () => {
+    const invalid = { usable: false, expiresAtMs: null, renewable: false };
+    for (const access of ["", " ", makeJwt({ exp: "123" }), makeJwt({ exp: 8.64e12 + 1 }), makeJwt({ exp: null }),
+      `fixture.${Buffer.from('{"exp":1e999}').toString("base64url")}.fixture`]) {
+      assert.deepEqual(codexRecordState(JSON.stringify(authFile(access))), invalid);
+    }
+    for (const account_id of [undefined, "", " "]) {
+      assert.deepEqual(codexRecordState(JSON.stringify({ tokens: { access_token: "fixture", refresh_token: "fixture", account_id } })), invalid);
+    }
   });
 });
 

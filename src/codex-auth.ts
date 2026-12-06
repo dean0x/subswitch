@@ -505,6 +505,21 @@ export class CodexAuthManager implements ProviderAuth<"codex"> {
 // Doctor support: summarize auth state without ever exposing token material.
 // ---------------------------------------------------------------------------
 
+/** Report only facts from a usable record. Do not return credential or identity text. */
+export const codexRecordState = (raw: string): { usable: boolean; expiresAtMs: number | null; renewable: boolean } => {
+  const unusable = { usable: false, expiresAtMs: null, renewable: false };
+  const file = parseAuthFile(raw);
+  if (!file.ok) return unusable;
+  const { access_token: access, refresh_token: refresh } = file.value.tokens;
+  if (access.trim() === "") return unusable;
+  const identity = accountIdentityFrom(file.value);
+  if (!identity.ok || identity.value.trim() === "") return unusable;
+  const exp = decodeJwtPayload(access)?.["exp"];
+  const expiresAtMs = typeof exp === "number" ? exp * 1000 : null;
+  if (exp !== undefined && (expiresAtMs === null || !Number.isFinite(new Date(expiresAtMs).getTime()))) return unusable;
+  return { usable: true, expiresAtMs, renewable: refresh.trim() !== "" };
+};
+
 export interface AuthInspection {
   readonly authMode: string;
   readonly accountIdSuffix: string;
