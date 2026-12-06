@@ -1,0 +1,132 @@
+import { isDeepStrictEqual } from "node:util";
+import type { ProviderHandler } from "./provider-handler.js";
+import { err, ok, type Result } from "./result.js";
+
+type HotProvider = "kimi" | "gemini" | "together";
+const MAX_RETIRED = 32;
+export const PROVIDER_SHUTDOWN_MS = 3000;
+
+interface CursorSlot {
+  start(port: number): void;
+  close(): Promise<void>;
+}
+
+interface ProviderInput {
+  readonly config: object;
+  readonly deps: object;
+  readonly create: () => ProviderHandler;
+}
+
+type ProviderInputs = Readonly<{
+  together: ProviderInput;
+  kimi?: ProviderInput;
+  gemini?: ProviderInput;
+}>;
+
+interface Instance {
+  readonly config: object;
+  readonly deps: object;
+  readonly handler: ProviderHandler;
+  users: number;
+  closing?: Promise<void>;
+}
+
+export interface ProviderGeneration {
+  readonly providers: Readonly<{ together: ProviderHandler; kimi?: ProviderHandler; gemini?: ProviderHandler }>;
+  acquire(): () => void;
+}
+
+export async function waitForProviderCloses(closes: readonly Promise<void>[]): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  const bound = new Promise<void>((resolve) => { timer = setTimeout(resolve, PROVIDER_SHUTDOWN_MS); });
+  try { await Promise.race([Promise.allSettled(closes), bound]); }
+  finally { clearTimeout(timer); }
+}
+
+export function createProviderLifecycle<CursorConfig, Cursor extends CursorSlot>(createCursor: (config: CursorConfig) => Cursor) {
+  const retired = new Set<Instance>();
+  let current = new Map<HotProvider, Instance>();
+  let cursor: Cursor | undefined;
+  let ownedPort: number | undefined;
+  let closing: Promise<void> | undefined;
+
+  const close = (instance: Instance): Promise<void> => {
+    if (instance.handler.close === undefined) {
+      retired.delete(instance);
+      return Promise.resolve();
+    }
+    if (instance.closing !== undefined) return instance.closing;
+    const forget = (): void => { retired.delete(instance); };
+    instance.closing = Promise.resolve().then(() => instance.handler.close?.()).then(forget, forget);
+    return instance.closing;
+  };
+
+  const replace = (inputs: ProviderInputs, cursorConfig?: CursorConfig): Result<ProviderGeneration, "deferred"> => {
+    if (closing !== undefined) return err("deferred");
+    const next = new Map<HotProvider, Instance>();
+    const outgoing: Instance[] = [];
+    for (const [id, instance] of current) {
+      const input = inputs[id];
+      if (input !== undefined && input.deps === instance.deps && isDeepStrictEqual(input.config, instance.config)) {
+        next.set(id, instance);
+      } else if (instance.users > 0 || instance.handler.close !== undefined) {
+        outgoing.push(instance);
+      }
+    }
+    // Count each outgoing instance until its last user and its close operation finish.
+    if (retired.size + outgoing.length > MAX_RETIRED) return err("deferred");
+
+    const handlerFor = (id: HotProvider, input: ProviderInput): ProviderHandler => {
+      const instance = next.get(id) ?? { config: input.config, deps: input.deps, handler: input.create(), users: 0 };
+      next.set(id, instance);
+      return instance.handler;
+    };
+    const providers = {
+      ...(inputs.kimi === undefined ? {} : { kimi: handlerFor("kimi", inputs.kimi) }),
+      ...(inputs.gemini === undefined ? {} : { gemini: handlerFor("gemini", inputs.gemini) }),
+      together: handlerFor("together", inputs.together),
+    };
+    current = next;
+    for (const instance of outgoing) {
+      retired.add(instance);
+      if (instance.users === 0) void close(instance);
+    }
+    if (cursor === undefined && cursorConfig !== undefined) {
+      cursor = createCursor(cursorConfig);
+      if (ownedPort !== undefined) cursor.start(ownedPort);
+    }
+
+    const instances = [...next.values()];
+    return ok({ providers, acquire: () => {
+      for (const instance of instances) instance.users++;
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        for (const instance of instances) {
+          instance.users--;
+          if (instance.users === 0 && retired.has(instance)) void close(instance);
+        }
+      };
+    } });
+  };
+
+  return {
+    get cursor(): Cursor | undefined { return cursor; },
+    replace,
+    listen(port: number): void {
+      if (ownedPort !== undefined || closing !== undefined) return;
+      ownedPort = port;
+      cursor?.start(port);
+    },
+    shutdown(): Promise<void> {
+      if (closing !== undefined) return closing;
+      const closes = [...current.values(), ...retired].map(close);
+      current.clear();
+      const slot = cursor;
+      if (slot !== undefined) closes.push(Promise.resolve().then(() => slot.close()));
+      closing = waitForProviderCloses(closes);
+      return closing;
+    },
+  };
+}

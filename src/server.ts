@@ -67,6 +67,7 @@ import {
 } from "./models.js";
 import { SUBSWITCH_NAME, SUBSWITCH_VERSION } from "./version.js";
 import type { ProviderHandler } from "./provider-handler.js";
+import { createProviderLifecycle, PROVIDER_SHUTDOWN_MS, waitForProviderCloses } from "./provider-lifecycle.js";
 import { notOptedInBody, notOptedInHandler } from "./provider-opt-in.js";
 import { codexIngressRoute } from "./codex-ingress.js";
 import { rejectCodexUpgrade, type CodexIngressEntry } from "./openai-passthrough.js";
@@ -98,6 +99,7 @@ export interface HotDeps {
   readonly config: Config;
   readonly destinations: readonly RoutingDestination[];
   readonly providers: Readonly<Record<ProviderId, ProviderHandler>>;
+  readonly acquireProviders: () => () => void;
   readonly replyCursorNotOptedIn: (res: ServerResponse) => void;
   /** The resolver closes over the routing table of this snapshot. */
   readonly resolve: (name: string) => ModelResolution;
@@ -110,7 +112,8 @@ export interface ServerDeps extends ServerStaticDeps, HotDeps {
   readonly initialSnapshot: HotDeps;
   readonly buildReloadSnapshot: (
     candidate: LoadConfigResult, previousFile: LoadConfigResult, current: HotDeps,
-  ) => Result<HotDeps, "host" | "schema">;
+  ) => Result<HotDeps, "host" | "schema" | "deferred">;
+  readonly shutdownProviders: () => Promise<void>;
 }
 
 /**
@@ -156,7 +159,10 @@ export interface ProviderDepsById {
   readonly together: TogetherKeyReaderDeps;
   readonly kimi: KimiStoreDeps;
   readonly gemini: GeminiProviderDeps;
-  readonly cursor: { readonly prepare: (port: number) => Promise<Result<CursorStartup, CursorErrorCode>> };
+  readonly cursor: {
+    readonly prepare: (port: number) => Promise<Result<CursorStartup, CursorErrorCode>>;
+    readonly prepareWorkspaces?: typeof prepareCursorWorkspaces;
+  };
 }
 
 /** Injected provider deps, by provider id. buildDeps uses the live deps for a missing entry. */
@@ -258,9 +264,8 @@ export const liveDoctorJsonDeps = (): DoctorJsonDeps => {
 };
 
 const createGeminiProvider = (
-  config: Config, logger: Logger, deps: GeminiProviderDeps, processState: GeminiProcessState,
+  provider: Config["providers"]["gemini"], logger: Logger, deps: GeminiProviderDeps, processState: GeminiProcessState,
 ): ProviderHandler => {
-  const provider = config.providers.gemini;
   const { maxEntries, maxBytes } = provider.signatureCache;
   return createGeminiHandler({
     provider, logger, accountBlock: processState.accountBlock,
@@ -271,8 +276,7 @@ const createGeminiProvider = (
 };
 
 /** The Kimi leg. buildDeps calls it only when the Kimi block is in the user config or SUBSWITCH_CONFIG. */
-const createKimiProvider = (config: Config, logger: Logger, deps: KimiStoreDeps): ProviderHandler => {
-  const provider = config.providers.kimi;
+const createKimiProvider = (provider: Config["providers"]["kimi"], logger: Logger, deps: KimiStoreDeps): ProviderHandler => {
   const { maxEntries, maxBytes } = provider.reasoningCache;
   return createKimiHandler({
     provider, logger, fetchImpl: deps.fetch,
@@ -344,8 +348,6 @@ interface CursorStartup {
   readonly probe?: Parameters<typeof createCursorLegCore>[0]["probe"];
 }
 
-const PROVIDER_SHUTDOWN_MS = 3000;
-
 const createCursorProvider = (provider: CursorProviderConfig, logger: Logger, deps?: ProviderDepsById["cursor"]) => {
   const restartOnly = cursorRestartSettings(provider);
   type Core = ReturnType<typeof createCursorLegCore>;
@@ -359,7 +361,7 @@ const createCursorProvider = (provider: CursorProviderConfig, logger: Logger, de
     if (!inputs.ok) return inputs;
     if (startAbort.signal.aborted) return err("timeout");
     const { stateDir, runnerFor, entryPath, probe } = inputs.value;
-    const workspaces = await prepareCursorWorkspaces(stateDir, port, {
+    const workspaces = await (deps?.prepareWorkspaces ?? prepareCursorWorkspaces)(stateDir, port, {
       ...(entryPath === undefined ? {} : { entryPath }),
       onCleanupFault: () => logger.log("warn", CURSOR_ERRORS.state_folder.event),
     });
@@ -427,9 +429,8 @@ const loopbackKimiKey = ({ baseUrl, oauthTokenUrl }: Config["providers"]["kimi"]
   return (["baseUrl", "oauthTokenUrl"] as const).find((key) => URL.canParse(urls[key]) && isLoopbackHost(new URL(urls[key]).hostname));
 };
 
-const createTogetherProvider = (config: Config, logger: Logger, keyReaderDeps: TogetherKeyReaderDeps,
+const createTogetherProvider = (provider: Config["providers"]["together"], logger: Logger, keyReaderDeps: TogetherKeyReaderDeps,
   fetchImpl: typeof fetch = fetch): ProviderHandler => {
-  const provider = config.providers.together;
   const { maxEntries, maxBytes } = provider.reasoningCache;
   const cache = new ReasoningCache(maxEntries, maxBytes, true);
   // A key that the error scrub can not hold is refused with the fixed "malformed" error.
@@ -541,14 +542,26 @@ interface HotBuildDeps {
   readonly quota: QuotaStore;
   readonly forwardAnthropic: AnthropicForwarder;
   readonly codex: ProviderHandler;
-  readonly cursor: ReturnType<typeof createCursorProvider> | undefined;
+  readonly lifecycle: ReturnType<typeof createProviderLifecycle<CursorProviderConfig, ReturnType<typeof createCursorProvider>>>;
   readonly geminiProcessState: GeminiProcessState;
   readonly keyReaderDeps: TogetherKeyReaderDeps;
+  readonly kimiDeps: KimiStoreDeps;
+  readonly geminiDeps: GeminiProviderDeps;
   readonly routingOptions: RoutingOptions;
 }
 
-function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBuildDeps, current?: HotDeps): HotDeps {
-  const { logger, quota, forwardAnthropic, codex, cursor, geminiProcessState, keyReaderDeps, routingOptions } = deps;
+function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBuildDeps, current?: HotDeps): Result<HotDeps, "deferred"> {
+  const { logger, quota, forwardAnthropic, codex, lifecycle, geminiProcessState, keyReaderDeps, kimiDeps, geminiDeps, routingOptions } = deps;
+  const { together, kimi, gemini, cursor: cursorConfig } = config.providers;
+  // These factories read only their provider slices. Global limits act at ingress or on the static Codex leg.
+  const generation = lifecycle.replace({
+    together: { config: together, deps: keyReaderDeps, create: () => createTogetherProvider(together, logger, keyReaderDeps, routingOptions.fetchImpl) },
+    ...(kimi.optedIn ? { kimi: { config: kimi, deps: kimiDeps, create: () => createKimiProvider(kimi, logger, kimiDeps) } } : {}),
+    ...(gemini.optedIn ? { gemini: { config: gemini, deps: geminiDeps,
+      create: () => createGeminiProvider(gemini, logger, geminiDeps, geminiProcessState) } } : {}),
+  }, cursorConfig.optedIn ? cursorConfig : undefined);
+  if (!generation.ok) return generation;
+
   const destinations = enumerateDestinations(config, routingOptions.providerConfigFor);
   // Each snapshot closes over its own routing table.
   const {
@@ -591,25 +604,21 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
   for (const model of modelRedirects.uncatalogued) logger.log("warn", "model_redirect_source_not_catalog", { model });
   const hint = config.hints?.notEnabled;
   const cursorNotOptedInHandler = notOptedInHandler("Cursor", "cursor", hint);
-  const { optedIn, allowPaidModels, maxRunOutputTokens } = config.providers.cursor;
-  const reuse = (id: "together" | "kimi" | "gemini" | "cursor", build: () => ProviderHandler): ProviderHandler =>
-    current !== undefined && isDeepStrictEqual(current.config.providers[id], config.providers[id])
-      ? current.providers[id] : build();
+  const cursor = lifecycle.cursor;
+  const { optedIn, allowPaidModels, maxRunOutputTokens } = cursorConfig;
+  let cursorHandler: ProviderHandler = cursorNotOptedInHandler;
+  if (optedIn && cursor !== undefined) {
+    cursorHandler = current !== undefined && isDeepStrictEqual(current.config.providers.cursor, cursorConfig)
+      ? current.providers.cursor : cursor.viewFor({ allowPaidModels, maxRunOutputTokens });
+  }
+  const hot = generation.value.providers;
   const providers = {
     codex,
-    together: reuse("together", () => createTogetherProvider(config, logger, keyReaderDeps, routingOptions.fetchImpl)),
+    together: hot.together,
     // Without the block, the fixed local error makes no store and reads no credential, file or network.
-    kimi: config.providers.kimi.optedIn
-      ? reuse("kimi", () => createKimiProvider(config, logger, routingOptions.providerDeps?.kimi ?? liveKimiStoreDeps()))
-      : notOptedInHandler("Kimi", "kimi", hint),
-    gemini: config.providers.gemini.optedIn
-      ? reuse("gemini", () => createGeminiProvider(
-        config, logger, routingOptions.providerDeps?.gemini ?? liveGeminiDeps(), geminiProcessState,
-      ))
-      : notOptedInHandler("Gemini", "gemini", hint),
-    cursor: optedIn && cursor !== undefined
-      ? reuse("cursor", () => cursor.viewFor({ allowPaidModels, maxRunOutputTokens }))
-      : cursorNotOptedInHandler,
+    kimi: hot.kimi ?? notOptedInHandler("Kimi", "kimi", hint),
+    gemini: hot.gemini ?? notOptedInHandler("Gemini", "gemini", hint),
+    cursor: cursorHandler,
   } satisfies HotDeps["providers"];
   const signedIn = (id: ProviderId): boolean => {
     const destination = destinations.find(entry => entry.id === id);
@@ -621,10 +630,11 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
     });
   };
 
-  return {
+  return ok({
     config,
     destinations,
     providers,
+    acquireProviders: generation.value.acquire,
     replyCursorNotOptedIn: cursorNotOptedInHandler.reply,
     ...(modelRedirects.rules.some(rule => rule.kind === "primary") ? {
       fallback: createFallbackCoordinator({ quota, clock: quota.clock, logger, forwardAnthropic, providers, signedIn }),
@@ -632,7 +642,7 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
     resolve: (name) => resolveModelFromTable(table, name),
     modelRedirects,
     selectBufferedModel: createBufferedModelSelector(modelRedirects),
-  };
+  });
 }
 
 function restartSettings({ configVersion, accessProfiles, routes, logLevel, anthropic, codexIngress, providers, limits }: Config) {
@@ -704,21 +714,26 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     maxUpstreamSockets: config.anthropic.maxUpstreamSockets,
     logger,
   });
-  const cursorConfig = config.providers.cursor;
-  const cursor = cursorConfig.optedIn ? createCursorProvider(cursorConfig, logger, routingOptions.providerDeps?.cursor) : undefined;
-  const hotBuild = { logger, quota, forwardAnthropic, routingOptions, keyReaderDeps, cursor,
+  const lifecycle = createProviderLifecycle((cursor: CursorProviderConfig) =>
+    createCursorProvider(cursor, logger, routingOptions.providerDeps?.cursor));
+  const hotBuild = { logger, quota, forwardAnthropic, routingOptions, keyReaderDeps, lifecycle,
+    kimiDeps: routingOptions.providerDeps?.kimi ?? liveKimiStoreDeps(),
+    geminiDeps: routingOptions.providerDeps?.gemini ?? liveGeminiDeps(),
     geminiProcessState: createGeminiProcessState(),
     codex: createCodexProvider(config, logger, codexAuth, codexFetch) };
-  const initialSnapshot = buildHotDeps(config, redirects.value, hotBuild);
+  const initial = buildHotDeps(config, redirects.value, hotBuild);
+  if (!initial.ok) return err("Cannot build initial providers");
+  const initialSnapshot = initial.value;
   const buildReloadSnapshot: ServerDeps["buildReloadSnapshot"] = ({ config: raw }, previousFile, current) => {
     if (!vetCredentialHosts(raw, noopLogger, vetOptions(raw)).ok) return err("host");
-    const effective = effectiveConfig(config, raw, cursor?.restartOnly);
+    const startedCursor = lifecycle.cursor?.restartOnly;
+    const effective = effectiveConfig(config, raw, startedCursor);
     if (modelRedirectCollisions(effective).length > 0) return err("schema");
     const table = vetRedirects(effective, routingOptions.providerConfigFor);
     if (!table.ok) return err("schema");
     const snapshot = buildHotDeps(effective, table.value, hotBuild, current);
-    if (restartRequired(config, raw, previousFile.config, cursor?.restartOnly)) logger.log("info", "config_restart_required");
-    return ok(snapshot);
+    if (snapshot.ok && restartRequired(config, raw, previousFile.config, startedCursor)) logger.log("info", "config_restart_required");
+    return snapshot;
   };
 
   return ok({
@@ -732,19 +747,15 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
         oauthTokenUrl: config.codexIngress.claude.oauthTokenUrl, logger }),
     }) : undefined,
     forwardAnthropic,
-    ...(cursor === undefined ? {} : { startCursor: cursor.start }),
+    startCursor: lifecycle.listen,
+    shutdownProviders: lifecycle.shutdown,
     togetherEnv: keyReaderDeps.env,
   });
 };
 
 /** Start every provider close before the HTTP listener drains. */
-export const closeProviders = async (providers: ServerDeps["providers"]): Promise<void> => {
-  const closes = Promise.allSettled(Object.values(providers).map(async (provider) => provider.close?.()));
-  let timer: NodeJS.Timeout | undefined;
-  const bound = new Promise<void>((resolve) => { timer = setTimeout(resolve, PROVIDER_SHUTDOWN_MS); });
-  try { await Promise.race([closes, bound]); }
-  finally { clearTimeout(timer); }
-};
+export const closeProviders = (providers: ServerDeps["providers"]): Promise<void> =>
+  waitForProviderCloses(Object.values(providers).map(async (provider) => provider.close?.()));
 
 /**
  * Listen on `port`/`host` and return a Result rather than throwing.
@@ -1032,6 +1043,8 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
       }
 
       const snapshot: HotDeps = getSnapshot === undefined ? deps : getSnapshot();
+      if (res.destroyed) return;
+      res.once("close", snapshot.acquireProviders());
       const { config } = snapshot;
 
       // Reserve the whole Codex namespace before the Claude-facing fallback.

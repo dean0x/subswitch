@@ -12,7 +12,7 @@ export interface ConfigReloadSource {
 
 export interface ConfigReloadOptions<Snapshot> {
   readonly initialSnapshot: Snapshot;
-  readonly build: (candidate: LoadConfigResult, previousFile: LoadConfigResult, current: Snapshot) => Result<Snapshot, "host" | "schema">;
+  readonly build: (candidate: LoadConfigResult, previousFile: LoadConfigResult, current: Snapshot) => Result<Snapshot, "host" | "schema" | "deferred">;
   readonly clock: Pick<RoutingClock, "monotonic">;
   readonly logger: Logger;
 }
@@ -51,6 +51,7 @@ export function prepareConfigReload(source: ConfigReloadSource): Result<Prepared
       let current = initialSnapshot;
       let accepted = initial.value;
       let observedKeys = initialKeys;
+      let deferred = false;
       let nextCheck = clock.monotonic() + CHECK_INTERVAL_MS;
       const reject = (reason: NonNullable<LogFields["reason"]>) => {
         logger.log("warn", "config_reload_rejected", { reason });
@@ -63,8 +64,11 @@ export function prepareConfigReload(source: ConfigReloadSource): Result<Prepared
         nextCheck = now + CHECK_INTERVAL_MS;
 
         const keys = readKeys();
-        if (keys.every((key, i) => key === observedKeys[i])) return current;
+        const sameKeys = keys.every((key, i) => key === observedKeys[i]);
+        const retry = sameKeys && deferred;
+        if (sameKeys && !retry) return current;
         observedKeys = keys;
+        deferred = false;
         const sourceUnavailable = paths.some((path, i) => {
           const key = keys[i];
           return key === "read" || key === "untrusted" || (key === "absent" && accepted.configPaths.includes(path));
@@ -78,7 +82,12 @@ export function prepareConfigReload(source: ConfigReloadSource): Result<Prepared
           accepted.configPaths.some(path => !nextPaths.includes(path))) return reject("read");
 
         const built = build(candidate.value, accepted, current);
-        if (!built.ok) return reject(built.error);
+        if (!built.ok) {
+          if (built.error !== "deferred") return reject(built.error);
+          deferred = true;
+          if (!retry) logger.log("info", "config_reload_deferred");
+          return current;
+        }
         current = built.value;
         accepted = candidate.value;
         logger.log("info", "config_reloaded");
