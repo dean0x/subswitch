@@ -96,6 +96,7 @@ export interface ServerDeps {
    * `ProviderId` being a closed union is that the completeness check is structural.
    */
   readonly providers: Readonly<Record<ProviderId, ProviderHandler>>;
+  readonly replyCursorNotOptedIn: (res: ServerResponse) => void;
   /** Start Cursor workspace recovery only after this server owns its TCP port. */
   readonly startCursor?: (ownedPort: number) => void;
   /**
@@ -304,8 +305,6 @@ export const liveCursorCommandDeps = async (options: Parameters<typeof liveCurso
     conversations: { closeAll: () => {} }, usage: { flush: () => {} } });
   return ok({ binaryPath: ready.value.binaryPath, runner: registeredRunner(ready.value.runner, registry) });
 };
-
-const cursorNotOptedInHandler = notOptedInHandler("Cursor", "cursor");
 
 interface CursorStartup {
   readonly stateDir: string;
@@ -528,15 +527,17 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     maxUpstreamSockets: config.anthropic.maxUpstreamSockets,
     logger,
   });
+  const hint = config.hints?.notEnabled;
+  const cursorNotOptedInHandler = notOptedInHandler("Cursor", "cursor", hint);
   const providers = {
     codex: createCodexProvider(config, logger, codexAuth, codexFetch),
     together: createTogetherProvider(config, logger, keyReaderDeps, routingOptions.fetchImpl),
     // Without the block, the fixed local error makes no store and reads no credential, file or network.
     kimi: config.providers.kimi.optedIn ? createKimiProvider(config, logger, kimiDeps ?? liveKimiStoreDeps())
-      : notOptedInHandler("Kimi", "kimi"),
+      : notOptedInHandler("Kimi", "kimi", hint),
     gemini: config.providers.gemini.optedIn
       ? createGeminiProvider(config, logger, routingOptions.providerDeps?.gemini ?? liveGeminiDeps())
-      : notOptedInHandler("Gemini", "gemini"),
+      : notOptedInHandler("Gemini", "gemini", hint),
     cursor: cursor?.handler ?? cursorNotOptedInHandler,
   } satisfies ServerDeps["providers"];
   const signedIn = (id: ProviderId): boolean => {
@@ -560,6 +561,7 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     }) : undefined,
     forwardAnthropic,
     providers,
+    replyCursorNotOptedIn: cursorNotOptedInHandler.reply,
     ...(cursor === undefined ? {} : { startCursor: cursor.start }),
     ...(redirects.value.rules.some(rule => rule.kind === "primary") ? {
       fallback: createFallbackCoordinator({ quota, clock: quota.clock, logger, forwardAnthropic, providers, signedIn }),
@@ -1021,7 +1023,7 @@ export const createProxyServer = (deps: ServerDeps): Server => {
           route = `${decision.provider}:${decision.endpoint}:${decision.model}`;
           if (ingest.value.kind === "over_window") {
             if (decision.provider === "cursor" && !config.providers.cursor.optedIn) {
-              cursorNotOptedInHandler.reply(res);
+              deps.replyCursorNotOptedIn(res);
               drainRejectedUpload(req);
               return;
             }
@@ -1051,8 +1053,8 @@ export const createProxyServer = (deps: ServerDeps): Server => {
           route = "invalid_qualified";
           const { status, type, text, headers } = invalidQualifiedModelError(model);
           model = undefined;
-          const body = decision.provider === "gemini" && !deps.config.providers.gemini.optedIn
-            ? notOptedInBody("Gemini", "gemini")
+          const body = decision.provider === "gemini" && !config.providers.gemini.optedIn
+            ? notOptedInBody("Gemini", "gemini", config.hints?.notEnabled)
             : toAnthropicErrorBody(type, text);
           respondJson(res, status, body, headers);
           if (ingest.value.kind === "over_window") drainRejectedUpload(req);
