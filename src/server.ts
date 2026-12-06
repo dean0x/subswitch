@@ -21,8 +21,7 @@ import { createKimiNativeStore } from "./kimi-native-store.js";
 import { readDoctorFile } from "./doctor-file-read.js";
 import type { DoctorJsonDeps } from "./doctor-json.js";
 import { createKimiHandler } from "./kimi-handler.js";
-import { createGeminiAuth, type GeminiAuthDeps } from "./gemini-auth.js";
-import { createGeminiAccountBlockLatch } from "./gemini-errors.js";
+import { createGeminiAuth, createGeminiProcessState, type GeminiAuthDeps, type GeminiProcessState } from "./gemini-auth.js";
 import { createGeminiHandler } from "./gemini-handler.js";
 import { GEMINI_BOOTSTRAP_PATH, GEMINI_DEFAULT_HOST } from "./gemini-constants.js";
 import { createKeychainReader } from "./keychain-read.js";
@@ -258,13 +257,14 @@ export const liveDoctorJsonDeps = (): DoctorJsonDeps => {
   };
 };
 
-const createGeminiProvider = (config: Config, logger: Logger, deps: GeminiProviderDeps): ProviderHandler => {
+const createGeminiProvider = (
+  config: Config, logger: Logger, deps: GeminiProviderDeps, processState: GeminiProcessState,
+): ProviderHandler => {
   const provider = config.providers.gemini;
   const { maxEntries, maxBytes } = provider.signatureCache;
-  const accountBlock = createGeminiAccountBlockLatch();
   return createGeminiHandler({
-    provider, logger, accountBlock,
-    auth: createGeminiAuth({ reader: deps.reader, now: Date.now, register: registerExactCredential, accountBlock, logger }),
+    provider, logger, accountBlock: processState.accountBlock,
+    auth: createGeminiAuth({ reader: deps.reader, now: Date.now, register: registerExactCredential, processState, logger }),
     signatures: new ReasoningCache(maxEntries, maxBytes, "entry"),
     fetchRaw: deps.fetch, fetchImpl: deps.fetch, clock: { schedule: scheduleTimer },
   });
@@ -514,12 +514,13 @@ interface HotBuildDeps {
   readonly forwardAnthropic: AnthropicForwarder;
   readonly codex: ProviderHandler;
   readonly cursor: ReturnType<typeof createCursorProvider> | undefined;
+  readonly geminiProcessState: GeminiProcessState;
   readonly keyReaderDeps: TogetherKeyReaderDeps;
   readonly routingOptions: RoutingOptions;
 }
 
 function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBuildDeps, current?: HotDeps): HotDeps {
-  const { logger, quota, forwardAnthropic, codex, cursor, keyReaderDeps, routingOptions } = deps;
+  const { logger, quota, forwardAnthropic, codex, cursor, geminiProcessState, keyReaderDeps, routingOptions } = deps;
   const destinations = enumerateDestinations(config, routingOptions.providerConfigFor);
   // Each snapshot closes over its own routing table.
   const {
@@ -573,7 +574,9 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
       ? reuse("kimi", () => createKimiProvider(config, logger, routingOptions.providerDeps?.kimi ?? liveKimiStoreDeps()))
       : notOptedInHandler("Kimi", "kimi", hint),
     gemini: config.providers.gemini.optedIn
-      ? reuse("gemini", () => createGeminiProvider(config, logger, routingOptions.providerDeps?.gemini ?? liveGeminiDeps()))
+      ? reuse("gemini", () => createGeminiProvider(
+        config, logger, routingOptions.providerDeps?.gemini ?? liveGeminiDeps(), geminiProcessState,
+      ))
       : notOptedInHandler("Gemini", "gemini", hint),
     cursor: (config.providers.cursor.optedIn ? cursor?.handler : undefined) ?? cursorNotOptedInHandler,
   } satisfies HotDeps["providers"];
@@ -670,6 +673,7 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
   });
   const cursor = config.providers.cursor.optedIn ? createCursorProvider(config, logger, routingOptions.providerDeps?.cursor) : undefined;
   const hotBuild = { logger, quota, forwardAnthropic, routingOptions, keyReaderDeps, cursor,
+    geminiProcessState: createGeminiProcessState(),
     codex: createCodexProvider(config, logger, codexAuth, codexFetch) };
   const initialSnapshot = buildHotDeps(config, redirects.value, hotBuild);
   const buildReloadSnapshot: ServerDeps["buildReloadSnapshot"] = ({ config: raw }, previousFile, current) => {

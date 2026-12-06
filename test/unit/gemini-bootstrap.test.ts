@@ -4,9 +4,9 @@ import { Socket } from "node:net";
 import { PassThrough } from "node:stream";
 import { it } from "node:test";
 import { gzipSync } from "node:zlib";
-import { createGeminiAuth } from "../../src/gemini-auth.js";
+import { createGeminiAuth, createGeminiProcessState } from "../../src/gemini-auth.js";
 import { createGeminiBootstrap } from "../../src/gemini-bootstrap.js";
-import { createGeminiAccountBlockLatch, geminiPrepareErrorCodes } from "../../src/gemini-errors.js";
+import { geminiPrepareErrorCodes } from "../../src/gemini-errors.js";
 import type { ProviderCredential } from "../../src/provider-auth.js";
 import { err, ok } from "../../src/result.js";
 import { runTranslatedLeg } from "../../src/translated-leg.js";
@@ -30,13 +30,14 @@ const deferred = <T>() => {
 };
 
 const rig = (fetchRaw: typeof fetch) => {
-  const accountBlock = createGeminiAccountBlockLatch();
+  const processState = createGeminiProcessState();
+  const { accountBlock } = processState;
   const deadlines = new Map<() => void, number>();
   const bootstrap = createGeminiBootstrap({
     accountBlock, fetchRaw,
     clock: { schedule: (fn, ms) => { deadlines.set(fn, ms); return () => { deadlines.delete(fn); }; } },
   });
-  return { ...bootstrap, accountBlock, deadlines };
+  return { ...bootstrap, accountBlock, processState, deadlines };
 };
 
 it("shares one bootstrap per token and reuses each project for the same token", async () => {
@@ -235,11 +236,11 @@ for (const body of ['{"fixture":"TOS_VIOLATION"}', "not JSON"]) {
   it(`blocks later Google calls and credential reads after a 403 with ${body}`, async (t) => {
     let calls = 0;
     const fetchRaw = t.mock.fn(async () => ++calls === 1 ? projectResponse() : new Response(body, { status: 403 }));
-    const { accountBlock, loadProject } = rig(fetchRaw);
+    const { accountBlock, loadProject, processState } = rig(fetchRaw);
     const probe = t.mock.fn(async () => err("missing" as const));
     const readSecret = t.mock.fn(async () => err("missing" as const));
     const auth = createGeminiAuth({
-      accountBlock, reader: { probe, readSecret }, now: () => 0, register: () => true, logger: { log() {} },
+      processState, reader: { probe, readSecret }, now: () => 0, register: () => true, logger: { log() {} },
     });
 
     assert.deepEqual(await loadProject(second, activeSignal()), loaded(project));

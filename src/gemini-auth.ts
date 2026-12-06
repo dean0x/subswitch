@@ -4,7 +4,9 @@ import { z } from "zod";
 import { abortable } from "./abortable.js";
 import type { registerExactCredential, ProxyError } from "./errors.js";
 import { GEMINI_KEYCHAIN_ACCOUNT, GEMINI_KEYCHAIN_SERVICE } from "./gemini-constants.js";
-import { GEMINI_ERRORS, toGeminiProxyError, type GeminiAccountBlockLatch, type GeminiErrorCode } from "./gemini-errors.js";
+import {
+  createGeminiAccountBlockLatch, GEMINI_ERRORS, toGeminiProxyError, type GeminiAccountBlockLatch, type GeminiErrorCode,
+} from "./gemini-errors.js";
 import { keychainReadErrors, type createKeychainReader, type KeychainReadError } from "./keychain-read.js";
 import type { Logger } from "./logger.js";
 import type { ProviderAuth, ProviderCredential } from "./provider-auth.js";
@@ -30,11 +32,40 @@ interface Snapshot {
 
 type SignInResult = Result<Snapshot, GeminiErrorCode>;
 
+export interface GeminiProcessState {
+  readonly accountBlock: GeminiAccountBlockLatch;
+  readonly blockedCode: () => "account_blocked" | KeychainReadError | undefined;
+  readonly noteReadFailure: (code: KeychainReadError) => void;
+  readonly rememberRefusal: (digest: string) => void;
+  readonly isRefused: (digest: string) => boolean;
+}
+
+/** Gemini stops outlive every provider instance in the relay. */
+export const createGeminiProcessState = (): GeminiProcessState => {
+  const accountBlock = createGeminiAccountBlockLatch();
+  let readLatch: KeychainReadError | undefined;
+  const refused = new Set<string>();
+  return {
+    accountBlock,
+    blockedCode: () => accountBlock.isBlocked() ? "account_blocked" : readLatch,
+    noteReadFailure: (code) => {
+      if (keychainReadErrors[code].latchUntilRestart) readLatch ??= code;
+    },
+    rememberRefusal: (digest) => {
+      refused.delete(digest);
+      refused.add(digest);
+      const oldest = refused.values().next();
+      if (refused.size > REFUSED_LIMIT && !oldest.done) refused.delete(oldest.value);
+    },
+    isRefused: (digest) => refused.has(digest),
+  };
+};
+
 export interface GeminiAuthDeps {
   readonly reader: ReturnType<typeof createKeychainReader>;
   readonly now: () => number;
   readonly register: (source: "gemini", access: string, refresh: string) => ReturnType<typeof registerExactCredential>;
-  readonly accountBlock: GeminiAccountBlockLatch;
+  readonly processState: GeminiProcessState;
   readonly logger: Logger;
 }
 
@@ -76,26 +107,18 @@ const parseRecord = (value: string, register: GeminiAuthDeps["register"]): SignI
 const fingerprint = (value: string): string => createHash("sha256").update(value).digest("hex");
 
 /** Read one account. A 401 allows a re-read, not renewal or a write to Keychain. */
-export const createGeminiAuth = ({ reader, now, register, accountBlock, logger }: GeminiAuthDeps): ProviderAuth<"gemini"> => {
+export const createGeminiAuth = ({ reader, now, register, processState, logger }: GeminiAuthDeps): ProviderAuth<"gemini"> => {
+  const { blockedCode, noteReadFailure, rememberRefusal, isRefused } = processState;
   let cached: SignInResult | undefined;
   let modifiedAt: number | undefined;
   let nextProbeAt = -Infinity;
-  let readLatch: KeychainReadError | undefined;
-  const refused = new Set<string>();
   let flight: { readonly forced: boolean; readonly result: Promise<SignInResult> } | undefined;
 
-  const blockedCode = (): GeminiErrorCode | undefined => accountBlock.isBlocked() ? "account_blocked" : readLatch;
   const failedRead = (code: KeychainReadError): SignInResult => {
     modifiedAt = undefined;
-    if (keychainReadErrors[code].latchUntilRestart) readLatch = code;
+    noteReadFailure(code);
     cached = err(code);
     return cached;
-  };
-  const rememberRefusal = (digest: string): void => {
-    refused.delete(digest);
-    refused.add(digest);
-    const oldest = refused.values().next();
-    if (refused.size > REFUSED_LIMIT && !oldest.done) refused.delete(oldest.value);
   };
 
   const load = async (forced: boolean): Promise<SignInResult> => {
@@ -108,13 +131,15 @@ export const createGeminiAuth = ({ reader, now, register, accountBlock, logger }
       if (modifiedAt !== probe.value.modifiedAtMs) cached = undefined;
       modifiedAt = probe.value.modifiedAtMs;
     }
-    if (accountBlock.isBlocked()) return err("account_blocked");
+    const probeBlock = blockedCode();
+    if (probeBlock !== undefined) return err(probeBlock);
     if (!forced && cached !== undefined && (!cached.ok || cached.value.expiresAtMs > now())) return cached;
     const secret = await reader.readSecret(ITEM);
     if (!secret.ok) return failedRead(secret.error);
-    if (accountBlock.isBlocked()) return err("account_blocked");
+    const readBlock = blockedCode();
+    if (readBlock !== undefined) return err(readBlock);
     const parsed = parseRecord(secret.value, register);
-    cached = parsed.ok && (parsed.value.expiresAtMs <= now() || refused.has(fingerprint(parsed.value.access)))
+    cached = parsed.ok && (parsed.value.expiresAtMs <= now() || isRefused(fingerprint(parsed.value.access)))
       ? err("sign_in_again") : parsed;
     return cached;
   };
@@ -157,7 +182,7 @@ export const createGeminiAuth = ({ reader, now, register, accountBlock, logger }
     if (!loaded.ok) return failure(loaded.error);
     const { access, expiresAtMs } = loaded.value;
     const digest = fingerprint(access);
-    if (expiresAtMs <= now() || refused.has(digest) || digest === callerRefused) return failure("sign_in_again");
+    if (expiresAtMs <= now() || isRefused(digest) || digest === callerRefused) return failure("sign_in_again");
     return ok({ provider: "gemini", authHeaders: { authorization: `Bearer ${access}` } });
   };
 
