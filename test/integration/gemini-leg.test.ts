@@ -151,7 +151,7 @@ it("TP-29: refuses the same Gemini request before Keychain or Google unless the 
   const off = await startRoute(t, fake, false);
   await assertError(await off.send(), 400, {
     type: "invalid_request_error",
-    message: 'Gemini is not turned on. Add a "providers.gemini" block to the user configuration, or to a file selected with SUBSWITCH_CONFIG, then restart subswitch.',
+    message: "Gemini is not turned on.",
   });
   assert.deepEqual(fake.execs, []);
   assert.deepEqual(fake.fetches, []);

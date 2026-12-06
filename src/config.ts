@@ -1373,7 +1373,7 @@ function readConfigText(path: string, readFile: LoadConfigOptions["readFile"]): 
   }
 }
 
-const modelRedirectCollisions = (config: Config): readonly string[] => {
+export const modelRedirectCollisions = (config: Config): readonly string[] => {
   const sources = Object.keys(config.modelRedirects);
   if (sources.length === 0) return [];
   const { table } = buildRoutingTable(MODEL_REGISTRY, aliasesByProvider(config));
@@ -1413,6 +1413,19 @@ const modelRedirectCollisions = (config: Config): readonly string[] => {
  * An explicitly-requested path (option or SUBSWITCH_CONFIG) that is missing is an error.
  */
 export const loadConfig = (options: LoadConfigOptions = {}): Result<LoadConfigResult, LoadConfigError> => {
+  const loaded = loadConfigCandidate(options);
+  if (!loaded.ok) return loaded;
+  const { config, configPaths, configPath } = loaded.value;
+  const collisions = modelRedirectCollisions(config);
+  return collisions.length === 0 ? loaded : err({
+    kind: "translate",
+    reason: "schema",
+    message: `invalid config: ${collisions.join("; ")} (sources: ${configPaths.join(" + ") || configPath})`,
+  });
+};
+
+/** Parse a reload candidate. Check redirect collisions only after vetting hosts and applying restart-only values. */
+export const loadConfigCandidate = (options: LoadConfigOptions = {}): Result<LoadConfigResult, LoadConfigError> => {
   const env = options.env ?? process.env;
 
   const { kind, paths: [resolvedPath, globalPath] } = resolveConfigCandidates(options);
@@ -1518,14 +1531,6 @@ export const loadConfig = (options: LoadConfigOptions = {}): Result<LoadConfigRe
 
   const configuredProviders = detectConfiguredProviders(raw);
   const config = resolveConfig(parsed.data, configuredProviders);
-  const collisions = modelRedirectCollisions(config);
-  if (collisions.length > 0) {
-    return err({
-      kind: "translate",
-      reason: "schema",
-      message: `invalid config: ${collisions.join("; ")} (sources: ${sources.map(source => source.path).join(" + ") || resolvedPath})`,
-    });
-  }
   return ok({
     config,
     configPaths: sources.map(source => source.path),

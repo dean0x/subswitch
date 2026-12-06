@@ -1,18 +1,18 @@
 import { lstatSync, statSync } from "node:fs";
-import type { ConfigCandidatePaths, LoadConfigError, LoadConfigResult } from "./config.js";
+import { loadConfig, loadConfigCandidate, type ConfigCandidatePaths, type LoadConfigError, type LoadConfigResult } from "./config.js";
 import type { LogFields, Logger } from "./logger.js";
 import { ok, type Result } from "./result.js";
 import type { RoutingClock } from "./routing/clock.js";
 
 export interface ConfigReloadSource {
   readonly paths: ConfigCandidatePaths;
-  readonly load: () => Result<LoadConfigResult, LoadConfigError>;
+  readonly load: (parse: typeof loadConfig) => Result<LoadConfigResult, LoadConfigError>;
   readonly serviceParentsTrusted?: (path: string) => boolean;
 }
 
 export interface ConfigReloadOptions<Snapshot> {
   readonly initialSnapshot: Snapshot;
-  readonly build: (candidate: LoadConfigResult) => Result<Snapshot, "host" | "schema">;
+  readonly build: (candidate: LoadConfigResult, previousFile: LoadConfigResult, current: Snapshot) => Result<Snapshot, "host" | "schema">;
   readonly clock: Pick<RoutingClock, "monotonic">;
   readonly logger: Logger;
 }
@@ -42,14 +42,14 @@ export function prepareConfigReload(source: ConfigReloadSource): Result<Prepared
   const paths = [...candidates];
   const readKeys = () => paths.map(path => changeKey(path, serviceParentsTrusted));
   const initialKeys = readKeys();
-  const initial = load();
+  const initial = load(loadConfig);
   if (!initial.ok) return initial;
 
   return ok({
     initial: initial.value,
     watch<Snapshot>({ initialSnapshot, build, clock, logger }: ConfigReloadOptions<Snapshot>) {
       let current = initialSnapshot;
-      let acceptedPaths = initial.value.configPaths;
+      let accepted = initial.value;
       let observedKeys = initialKeys;
       let nextCheck = clock.monotonic() + CHECK_INTERVAL_MS;
       const reject = (reason: NonNullable<LogFields["reason"]>) => {
@@ -67,20 +67,20 @@ export function prepareConfigReload(source: ConfigReloadSource): Result<Prepared
         observedKeys = keys;
         const sourceUnavailable = paths.some((path, i) => {
           const key = keys[i];
-          return key === "read" || key === "untrusted" || (key === "absent" && acceptedPaths.includes(path));
+          return key === "read" || key === "untrusted" || (key === "absent" && accepted.configPaths.includes(path));
         });
         if (sourceUnavailable) return reject("read");
 
-        const candidate = load();
+        const candidate = load(loadConfigCandidate);
         if (!candidate.ok) return reject(candidate.error.reason);
         const nextPaths = candidate.value.configPaths;
         if (nextPaths.length > paths.length || nextPaths.some(path => !paths.includes(path)) ||
-          acceptedPaths.some(path => !nextPaths.includes(path))) return reject("read");
+          accepted.configPaths.some(path => !nextPaths.includes(path))) return reject("read");
 
-        const built = build(candidate.value);
+        const built = build(candidate.value, accepted, current);
         if (!built.ok) return reject(built.error);
         current = built.value;
-        acceptedPaths = nextPaths;
+        accepted = candidate.value;
         logger.log("info", "config_reloaded");
         return current;
       };

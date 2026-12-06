@@ -19,7 +19,7 @@ function fixture(t: TestContext, base = tmpdir()) {
   const user = join(cwd, "user.json");
   const project = join(cwd, "subswitch.config.json");
   const options = { env: {}, cwd, globalConfigPath: user };
-  const source: ConfigReloadSource = { paths: [project, user], load: () => loadConfig(options) };
+  const source: ConfigReloadSource = { paths: [project, user], load: parse => parse(options) };
   return { cwd, user, project, source };
 }
 
@@ -30,7 +30,7 @@ function watch(
   let elapsed = 0;
   let loads = 0;
   const lines: string[] = [];
-  const prepared = prepareConfigReload({ ...source, load: () => { loads++; return source.load(); } });
+  const prepared = prepareConfigReload({ ...source, load: parse => { loads++; return source.load(parse); } });
   assert.equal(prepared.ok, true);
   const get = prepared.value.watch({
     initialSnapshot: prepared.value.initial.config.port,
@@ -88,9 +88,9 @@ it("rejects a successful load that omits a source lost after stat", t => {
   setPort(user, 22001);
   setPort(project, 22002);
   let removeDuringLoad = false;
-  const relay = watch({ ...source, load: () => {
+  const relay = watch({ ...source, load: parse => {
     if (removeDuringLoad) unlinkSync(project);
-    return source.load();
+    return source.load(parse);
   } });
   setPort(project, 3200);
   removeDuringLoad = true;
@@ -103,8 +103,8 @@ it("checks again after a write inside a read", t => {
   const { project, source } = fixture(t);
   setPort(project, 22001);
   let writeDuringRead = true;
-  const relay = watch({ ...source, load: () => {
-    const loaded = source.load();
+  const relay = watch({ ...source, load: parse => {
+    const loaded = source.load(parse);
     if (writeDuringRead) setPort(project, 3200);
     return loaded;
   } });
@@ -156,6 +156,30 @@ it("keeps the snapshot and source set when the snapshot build rejects the load",
   setPort(user, 3200);
   assert.equal(relay.at(2000), 3200);
   assert.deepEqual(relay.lines, [rejected("host"), reloaded]);
+});
+
+it("passes the last accepted file and snapshot to the builder after a rejection", t => {
+  const { user, source } = fixture(t);
+  setPort(user, 22001);
+  const prepared = prepareConfigReload(source);
+  assert.equal(prepared.ok, true);
+  let now = 0;
+  const transitions: number[][] = [];
+  const get = prepared.value.watch({
+    initialSnapshot: 1,
+    build: (next, previous, current) => {
+      transitions.push([next.config.port, previous.config.port, current]);
+      return next.config.port === 22002 ? err("host") : ok(current + 1);
+    },
+    clock: { monotonic: () => now },
+    logger: { log: () => {} },
+  });
+  for (const [port, snapshot] of [[22002, 1], [22003, 2], [22004, 3]] as const) {
+    setPort(user, port);
+    now += 1000;
+    assert.equal(get(), snapshot);
+  }
+  assert.deepEqual(transitions, [[22002, 22001, 1], [22003, 22001, 1], [22004, 22003, 2]]);
 });
 
 function serviceFixture(t: TestContext) {

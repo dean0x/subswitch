@@ -24,8 +24,7 @@ const notOptedIn = {
   type: "error",
   error: {
     type: "invalid_request_error",
-    message: 'Cursor is not turned on. Add a "providers.cursor" block to the user configuration, ' +
-      "or to a file selected with SUBSWITCH_CONFIG, then restart subswitch.",
+    message: "Cursor is not turned on.",
   },
 };
 

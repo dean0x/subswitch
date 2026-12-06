@@ -2,7 +2,7 @@ import { vetCredentialUrl } from "./upstream-policy.js";
 import { ClaudeAuthManager, createClaudeCredentialStore } from "./claude-auth.js";
 import { openaiErrorBody, registerExactCredential } from "./errors.js";
 import { execFile, spawn } from "node:child_process";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 import { homedir } from "node:os";
 import { CursorConversations } from "./cursor-conversations.js";
 import { CURSOR_ERRORS, type CursorErrorCode } from "./cursor-errors.js";
@@ -42,10 +42,10 @@ import {
 } from "./model-redirect.js";
 import { createFallbackCoordinator, type FallbackCoordinator } from "./model-fallback.js";
 import {
-  aliasesByProvider, enumerateDestinations, withCredential, codexCredentialFor, isLoopbackHost, providerConfigFor,
-  type Config, type CredentialKindTable, type RoutingDestination,
+  aliasesByProvider, enumerateDestinations, withCredential, codexCredentialFor, isLoopbackHost, modelRedirectCollisions, providerConfigFor,
+  type Config, type CredentialKindTable, type CursorProviderConfig, type LoadConfigResult, type RoutingDestination,
 } from "./config.js";
-import { createConsoleLogger, type Logger } from "./logger.js";
+import { createConsoleLogger, noopLogger, type Logger } from "./logger.js";
 import { CLAUDE_EVENTS, OPENAI_EVENTS, ANTHROPIC_EVENTS, providerEvents } from "./provider-events.js";
 import { decideRoute } from "./router.js";
 import { createAnthropicForwarder, type AnthropicForwarder, type ForwardedBody } from "./anthropic-passthrough.js";
@@ -81,12 +81,9 @@ import { passthroughScope } from "./routing/quota-attempt.js";
 import { RoutingError } from "./routing/routing-types.js";
 import { object as routingObject } from "./plain-object.js";
 
-export interface ServerDeps {
+interface ServerStaticDeps {
   readonly sharedRouting?: SharedRouting;
-  readonly fallback?: FallbackCoordinator;
-  readonly config: Config;
   readonly logger: Logger;
-  readonly destinations: readonly RoutingDestination[];
   readonly togetherEnv?: Readonly<NodeJS.ProcessEnv>;
   readonly identity?: { readonly pid: number; readonly nonce: string };
   /** Do not acknowledge a relay until its startup files and signal handlers are ready. */
@@ -94,23 +91,27 @@ export interface ServerDeps {
   /** Privileged default leg — handles everything that is not POST /v1/messages*. */
   readonly forwardAnthropic: AnthropicForwarder;
   readonly forwardOpenai: CodexIngressEntry | undefined;
-  /**
-   * Provider dispatch table. `Record<ProviderId, …>` — NOT `Partial`, NOT `Map`.
-   * Adding a `ProviderId` without a handler is a compile error: the whole point of
-   * `ProviderId` being a closed union is that the completeness check is structural.
-   */
-  readonly providers: Readonly<Record<ProviderId, ProviderHandler>>;
-  readonly replyCursorNotOptedIn: (res: ServerResponse) => void;
   /** Start Cursor workspace recovery only after this server owns its TCP port. */
   readonly startCursor?: (ownedPort: number) => void;
-  /**
-   * Model resolver built once at startup (applies ADR-005).
-   * "Built once" is structural: the table is closed over in this closure and
-   * cannot be replaced at request time. `buildDeps` calls `buildRoutingTable` once
-   * and closes `resolveModelFromTable` over the result.
-   */
+}
+
+export interface HotDeps {
+  readonly config: Config;
+  readonly destinations: readonly RoutingDestination[];
+  readonly providers: Readonly<Record<ProviderId, ProviderHandler>>;
+  readonly replyCursorNotOptedIn: (res: ServerResponse) => void;
+  /** The resolver closes over the routing table of this snapshot. */
   readonly resolve: (name: string) => ModelResolution;
   readonly modelRedirects: RedirectTable;
+  readonly selectBufferedModel: ReturnType<typeof createBufferedModelSelector>;
+  readonly fallback?: FallbackCoordinator;
+}
+
+export interface ServerDeps extends ServerStaticDeps, HotDeps {
+  readonly initialSnapshot: HotDeps;
+  readonly buildReloadSnapshot: (
+    candidate: LoadConfigResult, previousFile: LoadConfigResult, current: HotDeps,
+  ) => Result<HotDeps, "host" | "schema">;
 }
 
 /**
@@ -384,7 +385,7 @@ const createCursorProvider = (config: Config, logger: Logger, deps?: ProviderDep
     handleCountTokens: (req, res, raw) => dispatch(res, (leg) => leg.handleCountTokens(req, res, raw)),
     close: () => (closing ??= registry?.closeAll(PROVIDER_SHUTDOWN_MS) ?? Promise.resolve()),
   };
-  return { handler, start: (port: number) => {
+  return { provider, handler, start: (port: number) => {
     if (closing === undefined) startup ??= prepare(port).catch(() => err("state_folder"));
   } };
 };
@@ -441,27 +442,25 @@ const CREDENTIAL_URLS: CredentialKindTable<readonly CredentialUrl[]> = {
 
 const configRefusal = (reason: "schema" | "host", message: string) => ({ ...err(message), reason });
 
-/** Run the serve-time config checks without constructing handlers or stores. */
-export const vetConfig = (config: Config, logger: Logger, options: {
+interface VetConfigOptions {
   readonly providerDeps?: ProviderDeps;
-  readonly providerDestinations?: ReturnType<typeof enumerateDestinations>;
+  readonly providerDestinations?: readonly RoutingDestination[];
   readonly providerConfigFor?: typeof providerConfigFor;
-} = {}): ReturnType<typeof ok<RedirectTable>> | ReturnType<typeof configRefusal> => {
-  if (config.codexIngress.enabled && config.codexIngress.claude.enabled && !hasNativeDecoders())
-    return configRefusal("schema", "Codex → Claude routing requires native zstd support. Use Node 22.15 or newer; forward routing remains available.");
+}
 
+const vetCredentialHosts = (config: Config, logger: Logger, options: VetConfigOptions): Result<void, string> => {
   // All credential-bearing URL checks share the same opt-in vocabulary and diagnostics.
   for (const [key, expectedHost] of [["baseUrl", "api.anthropic.com"], ["oauthTokenUrl", "platform.claude.com"]] as const) {
     const result = vetCredentialUrl({ url: config.codexIngress.claude[key], path: `codexIngress.claude.${key}`,
       expectedHost, optInKey: "codexIngress.claude.allowInsecureBaseUrl", allowOverride: config.codexIngress.claude.allowInsecureBaseUrl,
       logger, events: CLAUDE_EVENTS, refreshToken: key === "oauthTokenUrl" });
-    if (!result.ok) return configRefusal("host", result.error);
+    if (!result.ok) return result;
   }
   for (const [key, expectedHost] of [["subscriptionBaseUrl", "chatgpt.com"], ["apiBaseUrl", "api.openai.com"]] as const) {
     const result = vetCredentialUrl({ url: config.codexIngress[key], path: `codexIngress.${key}`,
       expectedHost, optInKey: "codexIngress.allowInsecureBaseUrl", allowOverride: config.codexIngress.allowInsecureBaseUrl,
       logger, events: OPENAI_EVENTS });
-    if (!result.ok) return configRefusal("host", result.error);
+    if (!result.ok) return result;
   }
   const configuredDestinations = enumerateDestinations(config);
   // The handlers use config. An injected report must not replace the checks for their URLs.
@@ -473,7 +472,7 @@ export const vetConfig = (config: Config, logger: Logger, options: {
     for (const { hostOptIn, ...url } of withCredential(credential, CREDENTIAL_URLS)) {
       const result = vetCredentialUrl({ ...url, path: `providers.${id}.${url.key}`,
         ...(hostOptIn ? { optInKey: `providers.${id}.allowInsecureBaseUrl` } : {}), logger, events: providerEvents(id) });
-      if (!result.ok) return configRefusal("host", result.error);
+      if (!result.ok) return result;
     }
   }
   // Without injected deps, buildDeps uses the live Kimi store, which never pairs with a loopback URL.
@@ -481,33 +480,48 @@ export const vetConfig = (config: Config, logger: Logger, options: {
   if (kimiLoopback !== undefined) {
     const path = `providers.kimi.${kimiLoopback}`;
     logger.log("error", providerEvents("kimi").baseUrlHostRejected, { path });
-    return configRefusal("host", `${path} points at a loopback address, which only test deps can serve. ` +
+    return err(`${path} points at a loopback address, which only test deps can serve. ` +
       `Remove the key to use the ${config.providers.kimi.region} region host.`);
   }
   const anthropic = vetCredentialUrl({ url: config.anthropic.baseUrl, path: "anthropic.baseUrl", expectedHost: "api.anthropic.com",
     optInKey: "anthropic.allowInsecureBaseUrl", allowOverride: config.anthropic.allowInsecureBaseUrl, logger, events: ANTHROPIC_EVENTS });
-  if (!anthropic.ok) return configRefusal("host", anthropic.error);
-  const redirects = buildRedirectTable(config, id => (options.providerConfigFor ?? providerConfigFor)(config, id));
+  return anthropic.ok ? ok(undefined) : anthropic;
+};
+
+const vetRedirects = (config: Config, resolveProvider: typeof providerConfigFor = providerConfigFor) => {
+  const redirects = buildRedirectTable(config, id => resolveProvider(config, id));
   return redirects.ok ? redirects : configRefusal("schema", `Invalid modelRedirects: ${redirects.error.join(", ")}`);
 };
 
-/** Vet config before the server wires its production dependencies. */
-export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(config.logLevel),
-  routingOptions: { fetchImpl?: typeof fetch; providerDeps?: ProviderDeps; providerConfigFor?: typeof providerConfigFor } = {},
-): Result<ServerDeps, string> => {
-  const providerDestinations = routingOptions.providerConfigFor === undefined ? undefined
-    : enumerateDestinations(config, routingOptions.providerConfigFor);
-  const redirects = vetConfig(config, logger, {
-    ...routingOptions,
-    ...(providerDestinations === undefined ? {} : { providerDestinations }),
-  });
-  if (!redirects.ok) return err(redirects.error);
-  const destinations = providerDestinations ?? enumerateDestinations(config);
-  const kimiDeps = routingOptions.providerDeps?.kimi;
-  const cursor = config.providers.cursor.optedIn ? createCursorProvider(config, logger, routingOptions.providerDeps?.cursor) : undefined;
+/** Run the serve-time config checks without constructing handlers or stores. */
+export const vetConfig = (config: Config, logger: Logger, options: VetConfigOptions = {}):
+  ReturnType<typeof ok<RedirectTable>> | ReturnType<typeof configRefusal> => {
+  if (config.codexIngress.enabled && config.codexIngress.claude.enabled && !hasNativeDecoders())
+    return configRefusal("schema", "Codex → Claude routing requires native zstd support. Use Node 22.15 or newer; forward routing remains available.");
+  const hosts = vetCredentialHosts(config, logger, options);
+  return hosts.ok ? vetRedirects(config, options.providerConfigFor) : configRefusal("host", hosts.error);
+};
 
-  // Build the routing table once. The resolver is a pure closure over this table;
-  // "built once at startup" is a structural guarantee, not a comment. (applies ADR-005)
+interface RoutingOptions {
+  readonly fetchImpl?: typeof fetch;
+  readonly providerDeps?: ProviderDeps;
+  readonly providerConfigFor?: typeof providerConfigFor;
+}
+
+interface HotBuildDeps {
+  readonly logger: Logger;
+  readonly quota: QuotaStore;
+  readonly forwardAnthropic: AnthropicForwarder;
+  readonly codex: ProviderHandler;
+  readonly cursor: ReturnType<typeof createCursorProvider> | undefined;
+  readonly keyReaderDeps: TogetherKeyReaderDeps;
+  readonly routingOptions: RoutingOptions;
+}
+
+function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBuildDeps, current?: HotDeps): HotDeps {
+  const { logger, quota, forwardAnthropic, codex, cursor, keyReaderDeps, routingOptions } = deps;
+  const destinations = enumerateDestinations(config, routingOptions.providerConfigFor);
+  // Each snapshot closes over its own routing table.
   const {
     table, rejectedAliases, danglingAliases, ambiguousFamilies, reservedNameEntries, unknownReasoningEfforts,
   } = buildRoutingTable(MODEL_REGISTRY, aliasesByProvider(config));
@@ -534,9 +548,7 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     logger.log("warn", "registry_entry_unknown_effort", { model: `${id} (${efforts.join(", ")})` });
   }
 
-  const resolveClaude = claudeResolver(config.codexIngress.claude.aliases);
-  if (resolveClaude.rejectedAliases.length) return err(`Invalid Claude aliases: ${resolveClaude.rejectedAliases.join(", ")}`);
-  for (const rule of redirects.value.rules) {
+  for (const rule of modelRedirects.rules) {
     const triggers = nonDefaultTriggers(rule.kind === "primary" ? rule.triggers : undefined);
     for (const target of redirectTargets(rule)) {
       if (target.metered) {
@@ -547,7 +559,104 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
       }
     }
   }
-  for (const model of redirects.value.uncatalogued) logger.log("warn", "model_redirect_source_not_catalog", { model });
+  for (const model of modelRedirects.uncatalogued) logger.log("warn", "model_redirect_source_not_catalog", { model });
+  const hint = config.hints?.notEnabled;
+  const cursorNotOptedInHandler = notOptedInHandler("Cursor", "cursor", hint);
+  const reuse = (id: "together" | "kimi" | "gemini", build: () => ProviderHandler): ProviderHandler =>
+    current !== undefined && isDeepStrictEqual(current.config.providers[id], config.providers[id])
+      ? current.providers[id] : build();
+  const providers = {
+    codex,
+    together: reuse("together", () => createTogetherProvider(config, logger, keyReaderDeps, routingOptions.fetchImpl)),
+    // Without the block, the fixed local error makes no store and reads no credential, file or network.
+    kimi: config.providers.kimi.optedIn
+      ? reuse("kimi", () => createKimiProvider(config, logger, routingOptions.providerDeps?.kimi ?? liveKimiStoreDeps()))
+      : notOptedInHandler("Kimi", "kimi", hint),
+    gemini: config.providers.gemini.optedIn
+      ? reuse("gemini", () => createGeminiProvider(config, logger, routingOptions.providerDeps?.gemini ?? liveGeminiDeps()))
+      : notOptedInHandler("Gemini", "gemini", hint),
+    cursor: (config.providers.cursor.optedIn ? cursor?.handler : undefined) ?? cursorNotOptedInHandler,
+  } satisfies HotDeps["providers"];
+  const signedIn = (id: ProviderId): boolean => {
+    const destination = destinations.find(entry => entry.id === id);
+    return destination?.routing === "registry" && destination.active && withCredential(destination.credential, {
+      "oauth-file": ({ authFile }) => existsSync(authFile),
+      "native-keychain": () => false,
+      "api-key": () => true,
+      "cli-signin": () => false,
+    });
+  };
+
+  return {
+    config,
+    destinations,
+    providers,
+    replyCursorNotOptedIn: cursorNotOptedInHandler.reply,
+    ...(modelRedirects.rules.some(rule => rule.kind === "primary") ? {
+      fallback: createFallbackCoordinator({ quota, clock: quota.clock, logger, forwardAnthropic, providers, signedIn }),
+    } : {}),
+    resolve: (name) => resolveModelFromTable(table, name),
+    modelRedirects,
+    selectBufferedModel: createBufferedModelSelector(modelRedirects),
+  };
+}
+
+function restartSettings({ configVersion, accessProfiles, routes, logLevel, anthropic, codexIngress, providers, limits }: Config) {
+  const { aliases: _aliases, ...codex } = providers.codex;
+  return {
+    ...(configVersion === undefined ? {} : { configVersion }),
+    ...(accessProfiles === undefined ? {} : { accessProfiles }),
+    ...(routes === undefined ? {} : { routes }),
+    logLevel, anthropic, codexIngress, codex, pingIntervalMs: limits.pingIntervalMs,
+  };
+}
+
+function cursorRestartSettings(cursor: CursorProviderConfig) {
+  const { binaryPath, requestTimeoutMs, streamIdleTimeoutMs, maxConversationTokens, toolCallWindowMs,
+    maxConversations, conversationIdleMs, maxConcurrentRuns } = cursor;
+  return { ...(binaryPath === undefined ? {} : { binaryPath }), requestTimeoutMs, streamIdleTimeoutMs,
+    maxConversationTokens, toolCallWindowMs, maxConversations, conversationIdleMs, maxConcurrentRuns };
+}
+
+function effectiveConfig(start: Config, candidate: Config, startedCursor: CursorProviderConfig | undefined): Config {
+  const { codex, pingIntervalMs, ...kept } = restartSettings(start);
+  const { optedIn, allowPaidModels, maxRunOutputTokens } = candidate.providers.cursor;
+  const { configVersion: _version, accessProfiles: _profiles, routes: _routes, ...hot } = candidate;
+  return {
+    ...hot,
+    ...kept,
+    port: start.port,
+    limits: { ...candidate.limits, pingIntervalMs },
+    providers: {
+      ...candidate.providers,
+      codex: { ...codex, aliases: candidate.providers.codex.aliases },
+      cursor: optedIn && startedCursor !== undefined
+        ? { ...cursorRestartSettings(startedCursor), optedIn, allowPaidModels, maxRunOutputTokens }
+        : candidate.providers.cursor,
+    },
+  };
+}
+
+function restartRequired(start: Config, candidate: Config, previousFile: Config, startedCursor: CursorProviderConfig | undefined): boolean {
+  return candidate.port !== previousFile.port ||
+    !isDeepStrictEqual(restartSettings(candidate), restartSettings(start)) ||
+    (start.codexIngress.enabled && candidate.limits.maxBufferedBodyBytes !== start.limits.maxBufferedBodyBytes) ||
+    (candidate.providers.cursor.optedIn && startedCursor !== undefined &&
+      !isDeepStrictEqual(cursorRestartSettings(candidate.providers.cursor), cursorRestartSettings(startedCursor)));
+}
+
+/** Vet config before the server wires its production dependencies. */
+export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(config.logLevel),
+  routingOptions: RoutingOptions = {},
+): Result<ServerDeps, string> => {
+  const vetOptions = (raw: Config): VetConfigOptions => routingOptions.providerConfigFor === undefined ? routingOptions : {
+    ...routingOptions, providerDestinations: enumerateDestinations(raw, routingOptions.providerConfigFor),
+  };
+  const redirects = vetConfig(config, logger, vetOptions(config));
+  if (!redirects.ok) return err(redirects.error);
+  const resolveClaude = claudeResolver(config.codexIngress.claude.aliases);
+  if (resolveClaude.rejectedAliases.length) return err(`Invalid Claude aliases: ${resolveClaude.rejectedAliases.join(", ")}`);
+
   const keyReaderDeps = routingOptions.providerDeps?.together ?? liveTogetherKeyReaderDeps();
   const codexFetch = routingOptions.providerDeps?.codex?.fetch;
   const codexAuth = createCodexAuth(config, logger, codexFetch);
@@ -559,48 +668,34 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     maxUpstreamSockets: config.anthropic.maxUpstreamSockets,
     logger,
   });
-  const hint = config.hints?.notEnabled;
-  const cursorNotOptedInHandler = notOptedInHandler("Cursor", "cursor", hint);
-  const providers = {
-    codex: createCodexProvider(config, logger, codexAuth, codexFetch),
-    together: createTogetherProvider(config, logger, keyReaderDeps, routingOptions.fetchImpl),
-    // Without the block, the fixed local error makes no store and reads no credential, file or network.
-    kimi: config.providers.kimi.optedIn ? createKimiProvider(config, logger, kimiDeps ?? liveKimiStoreDeps())
-      : notOptedInHandler("Kimi", "kimi", hint),
-    gemini: config.providers.gemini.optedIn
-      ? createGeminiProvider(config, logger, routingOptions.providerDeps?.gemini ?? liveGeminiDeps())
-      : notOptedInHandler("Gemini", "gemini", hint),
-    cursor: cursor?.handler ?? cursorNotOptedInHandler,
-  } satisfies ServerDeps["providers"];
-  const signedIn = (id: ProviderId): boolean => {
-    const destination = destinations.find(entry => entry.id === id);
-    return destination?.routing === "registry" && destination.active && withCredential(destination.credential, {
-      "oauth-file": ({ authFile }) => existsSync(authFile),
-      "native-keychain": () => false,
-      "api-key": () => true,
-      "cli-signin": () => false,
-    });
+  const cursor = config.providers.cursor.optedIn ? createCursorProvider(config, logger, routingOptions.providerDeps?.cursor) : undefined;
+  const hotBuild = { logger, quota, forwardAnthropic, routingOptions, keyReaderDeps, cursor,
+    codex: createCodexProvider(config, logger, codexAuth, codexFetch) };
+  const initialSnapshot = buildHotDeps(config, redirects.value, hotBuild);
+  const buildReloadSnapshot: ServerDeps["buildReloadSnapshot"] = ({ config: raw }, previousFile, current) => {
+    if (!vetCredentialHosts(raw, noopLogger, vetOptions(raw)).ok) return err("host");
+    const effective = effectiveConfig(config, raw, cursor?.provider);
+    if (modelRedirectCollisions(effective).length > 0) return err("schema");
+    const table = vetRedirects(effective, routingOptions.providerConfigFor);
+    if (!table.ok) return err("schema");
+    const snapshot = buildHotDeps(effective, table.value, hotBuild, current);
+    if (restartRequired(config, raw, previousFile.config, cursor?.provider)) logger.log("info", "config_restart_required");
+    return ok(snapshot);
   };
 
   return ok({
-    config,
+    ...initialSnapshot,
+    initialSnapshot,
+    buildReloadSnapshot,
     logger,
-    destinations,
     sharedRouting,
     forwardOpenai: config.codexIngress.enabled ? new CodexGateway({ config, logger, parentAuth: codexAuth, resolveClaude, sharedRouting,
       claudeAuth: new ClaudeAuthManager({ store: createClaudeCredentialStore(config.codexIngress.claude),
         oauthTokenUrl: config.codexIngress.claude.oauthTokenUrl, logger }),
     }) : undefined,
     forwardAnthropic,
-    providers,
-    replyCursorNotOptedIn: cursorNotOptedInHandler.reply,
     ...(cursor === undefined ? {} : { startCursor: cursor.start }),
-    ...(redirects.value.rules.some(rule => rule.kind === "primary") ? {
-      fallback: createFallbackCoordinator({ quota, clock: quota.clock, logger, forwardAnthropic, providers, signedIn }),
-    } : {}),
     togetherEnv: keyReaderDeps.env,
-    resolve: (name) => resolveModelFromTable(table, name),
-    modelRedirects: redirects.value,
   });
 };
 
@@ -817,9 +912,8 @@ class SubswitchServer extends http.Server {
   }
 }
 
-export const createProxyServer = (deps: ServerDeps): Server => {
-  const { config, logger } = deps;
-  const selectBufferedModel = createBufferedModelSelector(deps.modelRedirects);
+export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps): Server => {
+  const { logger } = deps;
 
   const server = new SubswitchServer(() => { deps.sharedRouting?.close(); deps.forwardOpenai?.close(); deps.forwardAnthropic.close?.(); }, (req, res) => {
     const startedAt = Date.now();
@@ -899,6 +993,9 @@ export const createProxyServer = (deps: ServerDeps): Server => {
         return;
       }
 
+      const snapshot: HotDeps = getSnapshot === undefined ? deps : getSnapshot();
+      const { config } = snapshot;
+
       // Reserve the whole Codex namespace before the Claude-facing fallback.
       deps.sharedRouting?.admitHttp(req, res, ingress.kind === "codex" ? "codex" : "claude-code");
       if (pathname.startsWith("/__subswitch/actions") && deps.sharedRouting) {
@@ -922,7 +1019,7 @@ export const createProxyServer = (deps: ServerDeps): Server => {
         if (req.method === "GET" && pathname === "/__subswitch/health") {
           if (deps.healthReady?.() === false) { res.destroy(); return; }
           res.writeHead(200, synthesizedHeaders());
-          res.end(buildHealthBody(config, deps.destinations, deps.togetherEnv ?? {}, deps.identity, deps.modelRedirects, deps.sharedRouting?.quota));
+          res.end(buildHealthBody(config, snapshot.destinations, deps.togetherEnv ?? {}, deps.identity, snapshot.modelRedirects, deps.sharedRouting?.quota));
           return;
         }
         res.writeHead(404, synthesizedHeaders());
@@ -977,7 +1074,7 @@ export const createProxyServer = (deps: ServerDeps): Server => {
         }
         // `model` is the as-requested name — preserved for the request_complete log so
         // operators can grep for what the client typed (a typo like "sol" not "sool").
-        model = parsedBody === null ? undefined : selectBufferedModel(ingest.value.body, peekModel(parsedBody));
+        model = parsedBody === null ? undefined : snapshot.selectBufferedModel(ingest.value.body, peekModel(parsedBody));
         forwardBody = { kind: "complete", bytes: ingest.value.body };
         bodyMode = "buffered";
       } else {
@@ -988,11 +1085,11 @@ export const createProxyServer = (deps: ServerDeps): Server => {
         bodyMode = "streamed";
       }
 
-      // A matched rule skips explicit routes and aliases. Target rules use the startup resolution.
-      const rule = model === undefined ? undefined : deps.modelRedirects.match(model);
+      // A matched rule skips explicit routes and aliases. Target rules use the snapshot resolution.
+      const rule = model === undefined ? undefined : snapshot.modelRedirects.match(model);
       redirect = rule?.marker;
       if (ingest.value.kind === "over_window" && model === undefined &&
-          deps.modelRedirects.rules.some(entry => entry.kind === "on" || "claudeModel" in entry)) {
+          snapshot.modelRedirects.rules.some(entry => entry.kind === "on" || "claudeModel" in entry)) {
         logger.log("warn", "model_redirect_unsniffed", { path: logPath });
       }
       const routedBody = routingObject(parsedBody);
@@ -1009,7 +1106,7 @@ export const createProxyServer = (deps: ServerDeps): Server => {
       }
       let resolution: ModelResolution = { kind: "unresolved" };
       if (rule?.kind === "on") resolution = { kind: "resolved", target: { provider: rule.provider, id: rule.id } };
-      else if (rule === undefined && model !== undefined) resolution = deps.resolve(model);
+      else if (rule === undefined && model !== undefined) resolution = snapshot.resolve(model);
       const decision = decideRoute(req.method ?? "POST", path, resolution);
       // Rewrite only the Anthropic leg, after rule, route and alias selection.
       const rewrite = decision.kind === "anthropic" && rule && "claudeModel" in rule && rule.claudeModel !== undefined
@@ -1027,8 +1124,8 @@ export const createProxyServer = (deps: ServerDeps): Server => {
           const rewritten = rewrite?.value;
           if (rule?.kind === "primary") {
             attemptOrder = 1;
-            if (deps.fallback && pathname === "/v1/messages" && ingest.value.kind === "complete") {
-              await deps.fallback.run(req, res, rule, ingest.value.body, parsedBody, state => {
+            if (snapshot.fallback && pathname === "/v1/messages" && ingest.value.kind === "complete") {
+              await snapshot.fallback.run(req, res, rule, ingest.value.body, parsedBody, state => {
                 ({ route, redirect, attemptOrder, fallbackTo } = state);
               }, rewritten && { bytes: rewritten.body.bytes, rawHeaders: rewritten.rawHeaders });
               return;
@@ -1055,7 +1152,7 @@ export const createProxyServer = (deps: ServerDeps): Server => {
           route = `${decision.provider}:${decision.endpoint}:${decision.model}`;
           if (ingest.value.kind === "over_window") {
             if (decision.provider === "cursor" && !config.providers.cursor.optedIn) {
-              deps.replyCursorNotOptedIn(res);
+              snapshot.replyCursorNotOptedIn(res);
               drainRejectedUpload(req);
               return;
             }
@@ -1068,10 +1165,10 @@ export const createProxyServer = (deps: ServerDeps): Server => {
             return;
           }
           if (decision.endpoint === "count_tokens") {
-            deps.providers[decision.provider].handleCountTokens(req, res, ingest.value.body);
+            snapshot.providers[decision.provider].handleCountTokens(req, res, ingest.value.body);
             return;
           }
-          await deps.providers[decision.provider].handleMessages(
+          await snapshot.providers[decision.provider].handleMessages(
             req,
             res,
             ingest.value.body,

@@ -6,8 +6,7 @@ import { notOptedInHandler } from "../../src/provider-opt-in.js";
 
 // A fake provider: this id is never a real provider id.
 const handler = (hint?: string) => notOptedInHandler("Not A Provider", "not-a-provider", hint);
-const EXPECTED_MESSAGE = "Not A Provider is not turned on. Add a \"providers.not-a-provider\" block to the user " +
-  "configuration, or to a file selected with SUBSWITCH_CONFIG, then restart subswitch.";
+const EXPECTED_MESSAGE = "Not A Provider is not turned on.";
 
 interface Reply {
   readonly status: unknown;
@@ -43,7 +42,7 @@ const body = (model: string) => ({ model, max_tokens: 16, messages: [{ role: "us
 const raw = (model: string) => Buffer.from(JSON.stringify(body(model)));
 
 describe("notOptedInHandler", () => {
-  it("answers a messages request with a fixed local 400 that names the providers block in the user configuration", async (t) => {
+  it("answers a messages request with a fixed local 400 and neutral text", async (t) => {
     const { res, replies } = recordedResponse(t);
     await handler().handleMessages(request(), res, raw("not-a-provider:fixture"), body("not-a-provider:fixture"), "fixture");
     const [reply] = replies();

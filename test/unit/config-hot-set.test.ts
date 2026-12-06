@@ -1,0 +1,141 @@
+import assert from "node:assert/strict";
+import { it } from "node:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { loadConfig } from "../../src/config.js";
+import { prepareConfigReload } from "../../src/config-reload.js";
+import { createConsoleLogger } from "../../src/logger.js";
+import { buildTestDeps } from "../helpers/server-deps.js";
+
+function parsed(input: object) {
+  const result = loadConfig({ configPath: "fixture.json", env: {}, readFile: () => JSON.stringify(input) });
+  assert.equal(result.ok, true);
+  return result.value;
+}
+
+function fixture(initial: object = {}, portOverride?: number) {
+  const previous = parsed(initial);
+  const start = { ...previous.config, port: portOverride ?? previous.config.port };
+  const lines: string[] = [];
+  const built = buildTestDeps(start, createConsoleLogger("info", line => lines.push(line), false));
+  assert.equal(built.ok, true);
+  const deps = built.value;
+  assert.equal(typeof deps.buildReloadSnapshot, "function", "buildDeps supplies a reload builder");
+  const reload = (input: object, file = previous, snapshot = deps.initialSnapshot) =>
+    deps.buildReloadSnapshot(parsed(input), file, snapshot);
+  return { deps, previous, reload, lines };
+}
+
+const restart = "level=info event=config_restart_required";
+const routePolicy = { clients: ["claude-code"], primary: { profile: "fixture", model: "gpt-6.2-sol", effort: "high" } };
+const profile = { provider: "codex", product: "chatgpt-codex", billing: "subscription", account: "fixture",
+  credential: { kind: "native-oauth", authFile: "/synthetic/auth.json" } };
+const namedRule = { primary: "anthropic", claudeModel: "claude-opus-5-5", fallbacks: [{ target: "codex:sol" }] };
+
+it("keeps restart-only settings and writes one fixed line for their changes", () => {
+  const { deps, reload, lines } = fixture({ port: 22001 });
+  const result = reload({
+    port: 22002, logLevel: "error", limits: { pingIntervalMs: 1234 },
+    anthropic: { connectTimeoutMs: 1234 }, codexIngress: { enabled: true },
+    configVersion: 2, accessProfiles: { fixture: profile }, routes: { explicit: routePolicy },
+    providers: { codex: { requestTimeoutMs: 1234, aliases: { "fixture-alias": "gpt-6.2-sol" } } },
+  });
+  assert.equal(result.ok, true);
+  const next = result.value;
+  assert.deepEqual(next.config, {
+    ...deps.config,
+    providers: { ...deps.config.providers, codex: { ...deps.config.providers.codex, aliases: { "fixture-alias": "gpt-6.2-sol" } } },
+  });
+  assert.equal(next.resolve("fixture-alias").kind, "resolved");
+  assert.deepEqual(lines, [restart]);
+});
+
+it("compares the candidate port with the previous file port, not the bound port", () => {
+  const { reload, lines } = fixture({ port: 22001 }, 22003);
+  const moved = parsed({ port: 22002 });
+  assert.equal(reload({ port: 22001 }).ok, true);
+  const first = reload({ port: 22002 });
+  assert.equal(first.ok, true);
+  assert.equal(reload({ port: 22002 }, moved, first.value).ok, true);
+  assert.equal(first.value.config.port, 22003);
+  assert.deepEqual(lines, [restart]);
+});
+
+it("keeps every enabled provider instance on a hint-only change", () => {
+  const initial = { providers: { kimi: {}, gemini: {}, cursor: { allowPaidModels: false } } };
+  const { deps, reload, lines } = fixture(initial);
+  const result = reload({ ...initial, hints: { notEnabled: "Ask about {id}." } });
+  assert.equal(result.ok, true);
+  for (const id of ["codex", "together", "kimi", "gemini", "cursor"] as const) {
+    assert.equal(result.value.providers[id], deps.providers[id], id);
+  }
+  assert.deepEqual(lines, []);
+});
+
+for (const enabled of [false, true]) {
+  it(`publishes the new body cap with Codex ingress enabled=${enabled}`, () => {
+    const codexIngress = { enabled };
+    const { deps, reload, lines } = fixture({ codexIngress });
+    const result = reload({ codexIngress, limits: { maxBufferedBodyBytes: 64 } });
+    assert.equal(result.ok, true);
+    assert.equal(result.value.config.limits.maxBufferedBodyBytes, 64);
+    assert.equal(result.value.providers.codex, deps.providers.codex);
+    assert.deepEqual(lines, enabled ? [restart] : []);
+  });
+}
+
+it("vets a raw restart-only host before it checks a redirect collision", (t) => {
+  const { deps, lines } = fixture();
+  const dir = mkdtempSync(join(tmpdir(), "subswitch-hot-set-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const configPath = join(dir, "config.json");
+  const options = { configPath, env: {} };
+  writeFileSync(configPath, "{}");
+  const prepared = prepareConfigReload({ paths: [configPath], load: parse => parse(options) });
+  assert.equal(prepared.ok, true);
+  let now = 0;
+  const get = prepared.value.watch({ initialSnapshot: deps.initialSnapshot, build: deps.buildReloadSnapshot,
+    clock: { monotonic: () => now }, logger: deps.logger });
+  writeFileSync(configPath, JSON.stringify({
+    anthropic: { baseUrl: "https://different.invalid" }, modelRedirects: { sol: namedRule },
+  }));
+  const startup = loadConfig(options);
+  assert.equal(startup.ok, false);
+  assert.match(startup.error.message, /source collides with routing name/);
+  now = 1000;
+  assert.equal(get(), deps.initialSnapshot);
+  assert.deepEqual(lines, ["level=warn event=config_reload_rejected reason=host"]);
+});
+
+it("checks redirect collisions against the kept routes", () => {
+  const { deps, reload, lines } = fixture({
+    configVersion: 2, accessProfiles: { fixture: profile }, routes: { explicit: routePolicy },
+  });
+  const result = reload({ modelRedirects: { explicit: namedRule } });
+  assert.equal(result.ok, false);
+  assert.equal(result.error, "schema");
+  assert.deepEqual(deps.modelRedirects.rules, []);
+  assert.deepEqual(lines, []);
+});
+
+it("uses the parsed Cursor limits and only the restart keys from the start record", () => {
+  const { deps, reload, lines } = fixture({ providers: { cursor: { allowPaidModels: false, maxConcurrentRuns: 1 } } });
+  const off = reload({ hints: { notEnabled: "Ask about {id}." } });
+  assert.equal(off.ok, true);
+  assert.equal(off.value.config.providers.cursor.optedIn, false);
+  assert.notEqual(off.value.providers.cursor, deps.providers.cursor);
+  assert.deepEqual(lines, []);
+  const on = reload({ providers: { cursor: {
+    binaryPath: "/unused/fixture", maxConcurrentRuns: 2, allowPaidModels: true, maxRunOutputTokens: 73,
+  } } }, parsed({}), off.value);
+  assert.equal(on.ok, true);
+  assert.deepEqual(on.value.config.providers.cursor, {
+    ...deps.config.providers.cursor, optedIn: true, allowPaidModels: true, maxRunOutputTokens: 73,
+  });
+  assert.equal(on.value.providers.cursor, deps.providers.cursor);
+  assert.deepEqual(lines, [restart]);
+  const unchanged = reload({ providers: { cursor: { allowPaidModels: true, maxConcurrentRuns: 1 } } });
+  assert.equal(unchanged.ok, true);
+  assert.deepEqual(lines, [restart]);
+});
