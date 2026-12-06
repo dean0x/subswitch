@@ -41,10 +41,14 @@ const parseKey = (raw: string, source: KeySource): TogetherKeyResult => {
   return ok({ key, source });
 };
 
-export const envKeyPresent = (env: Readonly<NodeJS.ProcessEnv>): boolean => {
+/** Report the env key state without returning its value or checking the Keychain. */
+export const envKeyPresence = (env: Readonly<NodeJS.ProcessEnv>): "present" | "absent" | "unknown" => {
   const raw = env[TOGETHER_API_KEY_ENV];
-  return raw !== undefined && parseKey(raw, "env").ok;
+  if (raw === undefined) return "absent";
+  return parseKey(raw, "env").ok ? "present" : "unknown";
 };
+
+export const envKeyPresent = (env: Readonly<NodeJS.ProcessEnv>): boolean => envKeyPresence(env) === "present";
 
 const runKeychain = async (
   deps: TogetherKeyReaderDeps, readValue: boolean, caller?: AbortSignal,
