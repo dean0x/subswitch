@@ -128,7 +128,9 @@ test("Codex always checks a bounded regular file and refuses bad record bytes", 
     assert.deepEqual(await row("codex", deps, loaded), expected("codex", true, "unknown"));
     await fsPromises.unlink(path);
   }
-  for (const raw of [Buffer.alloc(MAX_CONFIG_BYTES + 1), "{", "{}", '{"tokens":{"access_token":"","refresh_token":""}}']) {
+  const badEncoding = Buffer.concat([Buffer.from('{"tokens":{"access_token":"'), Buffer.from([0xff]),
+    Buffer.from('","refresh_token":"","account_id":"fixture"}}')]);
+  for (const raw of [Buffer.alloc(MAX_CONFIG_BYTES + 1), badEncoding, "{", "{}", '{"tokens":{"access_token":"","refresh_token":""}}']) {
     await fsPromises.writeFile(path, raw);
     assert.deepEqual(await row("codex", deps, loaded), expected("codex", true, "unknown"));
   }
