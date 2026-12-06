@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `subswitch serve` checks the config at most once per second when a request arrives. Model rules, hints, and supported provider settings can change without a restart. A rejected change leaves the active config in use.
+
 ### Changed
 
 - For Kimi, Gemini, and Cursor, the default reply for a route that is off says only that the provider is not turned on.

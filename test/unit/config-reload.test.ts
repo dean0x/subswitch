@@ -146,6 +146,24 @@ it("uses the start loader and logs only its reason once per rejected key", t => 
   assert.deepEqual(relay.lines, [rejected("parse"), rejected("schema"), rejected("size"), reloaded]);
 });
 
+it("serves the active snapshot if the file loader throws", t => {
+  const { project, source } = fixture(t);
+  setPort(project, 22001);
+  let fail = false;
+  const relay = watch({ ...source, load: parse => {
+    if (fail) throw new Error("fixture read failure");
+    return source.load(parse);
+  } });
+  fail = true;
+  setPort(project, 3200);
+  assert.equal(relay.at(1000), 22001);
+  assert.equal(relay.at(2000), 22001);
+  fail = false;
+  setPort(project, 22003);
+  assert.equal(relay.at(3000), 22003);
+  assert.deepEqual(relay.lines, [rejected("read"), reloaded]);
+});
+
 it("keeps the snapshot and source set when the snapshot build rejects the load", t => {
   const { project, user, source } = fixture(t);
   setPort(user, 22001);

@@ -640,9 +640,9 @@ security add-generic-password -s "Subswitch Together API key" -a subswitch -w
   `subswitch run-action` removes it from the native client's environment.
 - The macOS login service uses only the Keychain item. It ignores `TOGETHER_API_KEY`.
 - For other relays, a set `TOGETHER_API_KEY` takes precedence, even if its value is malformed.
-- SubSwitch reads the key on the first Together request.
-  It keeps the key in process memory until the relay stops.
-  After you change the key, restart the relay.
+- Each Together handler reads the key on its first request and keeps it in memory.
+  If a reload changes the Together settings, the new handler reads the key on its first request.
+  To use a new key without a config change, restart the relay.
   For the login service, use the [service restart command](#macos-login-service).
   The Keychain read has a 10 s limit. A failed read is not kept: the next Together
   request tries again, so macOS can ask again.
@@ -1370,7 +1370,8 @@ It does not replace the missing source with defaults.
 | --- | --- |
 | `modelRedirects`, `hints.notEnabled` | Claude Code model rules and provider-off hints |
 | `providers.codex.aliases` | Codex model aliases on the Claude Code path |
-| `providers.together`, `providers.kimi`, `providers.gemini` | Provider settings and opt-in blocks |
+| `providers.together` | Together settings. Removal restores the defaults; it does not turn the provider off. |
+| `providers.kimi`, `providers.gemini` | Provider settings and opt-in blocks |
 | `providers.cursor` block off or on; `allowPaidModels` and `maxRunOutputTokens` | See [Cursor configuration](#cursor-configuration) |
 | `limits.maxBufferedBodyBytes` | Claude Code requests |
 

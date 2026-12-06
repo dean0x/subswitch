@@ -42,7 +42,7 @@ import {
 import { createFallbackCoordinator, type FallbackCoordinator } from "./model-fallback.js";
 import { PinMap } from "./fallback-plan.js";
 import {
-  aliasesByProvider, enumerateDestinations, withCredential, codexCredentialFor, isLoopbackHost, modelRedirectCollisions, providerConfigFor,
+  aliasesByProvider, enumerateDestinations, withCredential, codexCredentialFor, explicitAliasConflicts, isLoopbackHost, routingNameCollisions, providerConfigFor,
   type Config, type CredentialKindTable, type CursorProviderConfig, type LoadConfigResult, type RoutingDestination,
 } from "./config.js";
 import { createConsoleLogger, noopLogger, type Logger } from "./logger.js";
@@ -756,17 +756,18 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
   const initialSnapshot = initial.value;
   pins.publishBindings(initialSnapshot.modelRedirects);
   let stopping = false;
-  const buildReloadSnapshot: ServerDeps["buildReloadSnapshot"] = ({ config: raw }, previousFile, current) => {
+  const reloadBuilder = (startFile: Config): ServerDeps["buildReloadSnapshot"] => ({ config: raw }, previousFile, current) => {
     if (stopping) return err("deferred");
     if (!vetCredentialHosts(raw, noopLogger, vetOptions(raw)).ok) return err("host");
     const startedCursor = lifecycle.cursor?.restartOnly;
     const effective = effectiveConfig(config, raw, startedCursor);
-    if (modelRedirectCollisions(effective).length > 0) return err("schema");
+    // The overlay must neither hide a file conflict nor introduce a live one.
+    if (explicitAliasConflicts(raw).length > 0 || routingNameCollisions(effective).length > 0) return err("schema");
     const table = vetRedirects(effective, routingOptions.providerConfigFor);
     if (!table.ok) return err("schema");
     const snapshot = buildHotDeps(effective, table.value, hotBuild, current);
     if (!snapshot.ok) return snapshot;
-    if (restartRequired(config, raw, previousFile.config, startedCursor)) logger.log("info", "config_restart_required");
+    if (restartRequired(startFile, raw, previousFile.config, startedCursor)) logger.log("info", "config_restart_required");
     // The reload gate publishes this snapshot in the same synchronous call.
     pins.publishBindings(snapshot.value.modelRedirects);
     return snapshot;
@@ -775,9 +776,10 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
   return ok({
     ...initialSnapshot,
     initialSnapshot,
-    buildReloadSnapshot,
+    buildReloadSnapshot: reloadBuilder(config),
     watchConfig(prepared, clock = systemClock) {
-      const check = prepared.watch({ initialSnapshot, build: buildReloadSnapshot, clock, logger });
+      // Compare the files, not the verbosity flag that sets the logger level.
+      const check = prepared.watch({ initialSnapshot, build: reloadBuilder(prepared.initial.config), clock, logger });
       let current = initialSnapshot;
       return () => stopping ? current : (current = check());
     },

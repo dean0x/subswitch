@@ -588,10 +588,6 @@ const FileConfigSchema = z.strictObject({
       }
     }
   }
-  for (const name of Object.keys(file.routes)) {
-    if (Object.hasOwn(file.providers.codex.aliases, name) || Object.hasOwn(file.codexIngress.claude.aliases, name))
-      ctx.addIssue({ code: "custom", message: `${name}: conflicting legacy/explicit declaration; remove the legacy alias to migrate` });
-  }
   for (const message of validateExplicitConfig(file.accessProfiles, file.routes, isLoopbackHost))
     ctx.addIssue({ code: "custom", message });
 });
@@ -1373,11 +1369,15 @@ function readConfigText(path: string, readFile: LoadConfigOptions["readFile"]): 
   }
 }
 
-export const modelRedirectCollisions = (config: Config): readonly string[] => {
+export const explicitAliasConflicts = (config: Config): string[] => Object.keys(config.routes ?? {})
+  .filter(name => Object.hasOwn(config.providers.codex.aliases, name) || Object.hasOwn(config.codexIngress.claude.aliases, name))
+  .map(name => `${name}: conflicting legacy/explicit declaration; remove the legacy alias to migrate`);
+
+export const routingNameCollisions = (config: Config): readonly string[] => {
+  const errors = explicitAliasConflicts(config);
   const sources = Object.keys(config.modelRedirects);
-  if (sources.length === 0) return [];
+  if (sources.length === 0) return errors;
   const { table } = buildRoutingTable(MODEL_REGISTRY, aliasesByProvider(config));
-  const errors: string[] = [];
   for (const source of sources) {
     const path = `modelRedirects.${source}`;
     const resolution = resolveModel(table, source);
@@ -1416,7 +1416,7 @@ export const loadConfig = (options: LoadConfigOptions = {}): Result<LoadConfigRe
   const loaded = loadConfigCandidate(options);
   if (!loaded.ok) return loaded;
   const { config, configPaths, configPath } = loaded.value;
-  const collisions = modelRedirectCollisions(config);
+  const collisions = routingNameCollisions(config);
   return collisions.length === 0 ? loaded : err({
     kind: "translate",
     reason: "schema",
@@ -1424,7 +1424,7 @@ export const loadConfig = (options: LoadConfigOptions = {}): Result<LoadConfigRe
   });
 };
 
-/** Parse a reload candidate. Check redirect collisions only after vetting hosts and applying restart-only values. */
+/** Parse a reload candidate. Check route names after the host checks and the restart-only overlay. */
 export const loadConfigCandidate = (options: LoadConfigOptions = {}): Result<LoadConfigResult, LoadConfigError> => {
   const env = options.env ?? process.env;
 

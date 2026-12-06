@@ -1,7 +1,7 @@
 import { lstatSync, statSync } from "node:fs";
 import { loadConfig, loadConfigCandidate, type ConfigCandidatePaths, type LoadConfigError, type LoadConfigResult } from "./config.js";
 import type { LogFields, Logger } from "./logger.js";
-import { ok, type Result } from "./result.js";
+import { err, ok, type Result } from "./result.js";
 import type { RoutingClock } from "./routing/clock.js";
 
 export interface ConfigReloadSource {
@@ -36,13 +36,18 @@ function changeKey(path: string, serviceParentsTrusted: ConfigReloadSource["serv
   }
 }
 
+function readSource(load: ConfigReloadSource["load"], parse: typeof loadConfig): ReturnType<typeof loadConfig> {
+  try { return load(parse); }
+  catch { return err({ kind: "translate", reason: "read", message: "Cannot load the config file." }); }
+}
+
 /** Save the change key before the start loader reads any file. */
 export function prepareConfigReload(source: ConfigReloadSource): Result<PreparedConfigReload, LoadConfigError> {
   const { paths: candidates, load, serviceParentsTrusted } = source;
   const paths = [...candidates];
   const readKeys = () => paths.map(path => changeKey(path, serviceParentsTrusted));
   const initialKeys = readKeys();
-  const initial = load(loadConfig);
+  const initial = readSource(load, loadConfig);
   if (!initial.ok) return initial;
 
   return ok({
@@ -75,7 +80,7 @@ export function prepareConfigReload(source: ConfigReloadSource): Result<Prepared
         });
         if (sourceUnavailable) return reject("read");
 
-        const candidate = load(loadConfigCandidate);
+        const candidate = readSource(load, loadConfigCandidate);
         if (!candidate.ok) return reject(candidate.error.reason);
         const nextPaths = candidate.value.configPaths;
         if (nextPaths.length > paths.length || nextPaths.some(path => !paths.includes(path)) ||

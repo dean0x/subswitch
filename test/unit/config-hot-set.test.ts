@@ -3,7 +3,7 @@ import { it } from "node:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { loadConfig } from "../../src/config.js";
+import { loadConfig, loadConfigCandidate } from "../../src/config.js";
 import { prepareConfigReload } from "../../src/config-reload.js";
 import { createConsoleLogger } from "../../src/logger.js";
 import { buildTestDeps } from "../helpers/server-deps.js";
@@ -62,6 +62,26 @@ it("compares the candidate port with the previous file port, not the bound port"
   assert.deepEqual(lines, [restart]);
 });
 
+it("keeps the CLI log level without a restart notice for a hot edit", t => {
+  const dir = mkdtempSync(join(tmpdir(), "subswitch-log-level-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const configPath = join(dir, "config.json");
+  writeFileSync(configPath, "{}");
+  const prepared = prepareConfigReload({ paths: [configPath], load: parse => parse({ configPath, env: {} }) });
+  assert.ok(prepared.ok);
+  const events: string[] = [];
+  const built = buildTestDeps({ ...prepared.value.initial.config, logLevel: "debug" }, { log: (_level, event) => events.push(event) });
+  assert.ok(built.ok);
+  let now = 0;
+  const current = built.value.watchConfig(prepared.value, { monotonic: () => now });
+  writeFileSync(configPath, JSON.stringify({ hints: { notEnabled: "Hot edit." } }));
+  now = 1000;
+  const next = current();
+  assert.equal(next.config.logLevel, "debug");
+  assert.equal(next.config.hints?.notEnabled, "Hot edit.");
+  assert.deepEqual(events, ["config_reloaded"]);
+});
+
 it("keeps every enabled provider instance on a hint-only change", () => {
   const initial = { providers: { kimi: {}, gemini: {}, cursor: { allowPaidModels: false } } };
   const { deps, reload, lines } = fixture(initial);
@@ -116,6 +136,28 @@ it("checks redirect collisions against the kept routes", () => {
   assert.equal(result.ok, false);
   assert.equal(result.error, "schema");
   assert.deepEqual(deps.modelRedirects.rules, []);
+  assert.deepEqual(lines, []);
+});
+
+it("rejects a hot alias that conflicts with a restart-only route", () => {
+  const routes = { explicit: routePolicy };
+  const aliases = { explicit: "gpt-6.2-sol" };
+  const start = { configVersion: 2, accessProfiles: { fixture: profile }, routes };
+  const { reload, deps, lines } = fixture(start);
+  const invalidFile = { configPath: "fixture.json", env: {},
+    readFile: () => JSON.stringify({ ...start, providers: { codex: { aliases } } }) };
+  const cold = loadConfig(invalidFile);
+  assert.equal(cold.ok, false);
+  assert.equal(cold.error.reason, "schema");
+  const candidate = loadConfigCandidate(invalidFile);
+  assert.ok(candidate.ok);
+  const empty = fixture();
+  assert.deepEqual(empty.deps.buildReloadSnapshot(candidate.value, empty.previous, empty.deps.initialSnapshot),
+    { ok: false, error: "schema" });
+  const next = reload({ providers: { codex: { aliases } } });
+  assert.equal(next.ok, false);
+  assert.equal(next.error, "schema");
+  assert.equal(deps.resolve("explicit").kind, "unresolved");
   assert.deepEqual(lines, []);
 });
 
