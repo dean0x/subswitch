@@ -73,7 +73,7 @@ describe("F2 — family alias resolution", () => {
   for (const [family, id, defaultId] of [
     ["sol", "gpt-6.2-sol", "gpt-6.2-sol"],
     ["astra", "gpt-6.2-astra", "gpt-6.2-astra"],
-    ["terra", "gpt-6.1-terra", "gpt-5.6-terra"],
+    ["terra", "gpt-6.1-terra", "gpt-6.1-terra"],
   ] as const) {
     it(`resolves ${family} and its qualified family to ${defaultId}`, () => {
       const { table } = buildRoutingTable(MODEL_REGISTRY, NO_ALIASES);
@@ -128,10 +128,10 @@ describe("F2 — family alias resolution", () => {
     }
   });
 
-  it("F2: Terra family names retain the existing default while exact IDs stay pinned", () => {
+  it("F2: Terra family names select gpt-6.1-terra and exact IDs stay pinned", () => {
     const { table } = buildRoutingTable(MODEL_REGISTRY, NO_ALIASES);
     for (const [name, expected] of [
-      ["terra", "gpt-5.6-terra"], ["codex:terra", "gpt-5.6-terra"],
+      ["terra", "gpt-6.1-terra"], ["codex:terra", "gpt-6.1-terra"],
       ["gpt-6.1-terra", "gpt-6.1-terra"], ["codex:gpt-6.1-terra", "gpt-6.1-terra"],
       ["gpt-5.6-terra", "gpt-5.6-terra"], ["codex:gpt-5.6-terra", "gpt-5.6-terra"],
     ] as const) {

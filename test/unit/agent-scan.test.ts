@@ -171,7 +171,7 @@ describe("checkAgentModels", () => {
   it("fails a pin to a key provider with no key and keeps other unconfigured pins informational", () => {
     const files = [
       { path: "/paid.md", text: "---\nmodel: together:fixture/unlisted\n---\n" },
-      { path: "/codex.md", text: "---\nmodel: gpt-5.6-sol\n---\n" },
+      { path: "/codex.md", text: "---\nmodel: gpt-6.2-sol\n---\n" },
     ];
     const findings = checkAgentModels(files, table, noConfiguredProviders, MODEL_REGISTRY, new Set(["together"]));
     assert.deepEqual(findings.map(({ file, kind, severity }) => ({ file, kind, severity })), [
@@ -231,11 +231,18 @@ describe("checkAgentModels", () => {
   });
 
   it("returns 'provider_unconfigured' finding when the provider is not in configuredProviders", () => {
-    const files = [{ path: "/agent.md", text: "---\nmodel: gpt-5.6-sol\n---\n" }];
+    const files = [{ path: "/agent.md", text: "---\nmodel: gpt-6.2-sol\n---\n" }];
     const findings = checkAgentModels(files, table, noConfiguredProviders);
     assert.equal(findings.length, 1);
     assert.equal(findings[0]!.kind, "provider_unconfigured");
-    assert.equal(findings[0]!.canonical, "gpt-5.6-sol");
+    assert.equal(findings[0]!.canonical, "gpt-6.2-sol");
+  });
+
+  it("reports an informational 'retired' finding for an agent pinned to gpt-5.6-sol", () => {
+    const files = [{ path: "/agent.md", text: "---\nmodel: gpt-5.6-sol\n---\n" }];
+    assert.deepEqual(checkAgentModels(files, table, configuredProviders), [
+      { file: "/agent.md", model: "gpt-5.6-sol", canonical: "gpt-5.6-sol", kind: "retired", severity: "info" },
+    ]);
   });
 
   it("returns 'preview_only' finding when the model resolves to a preview registry entry", () => {
@@ -317,8 +324,8 @@ describe("checkAgentModels", () => {
     assert.equal(findings.length, 0, "known alias should produce no finding");
   });
 
-  it("returns no finding when the model is a canonical id in the registry", () => {
-    const files = [{ path: "/agent.md", text: "---\nmodel: gpt-5.6-sol\n---\n" }];
+  it("returns no finding when the model is a live canonical id in the registry", () => {
+    const files = [{ path: "/agent.md", text: "---\nmodel: gpt-6.2-sol\n---\n" }];
     const findings = checkAgentModels(files, table, configuredProviders);
     assert.equal(findings.length, 0);
   });
@@ -340,14 +347,14 @@ describe("checkAgentModels", () => {
 
   it("handles multiple files and returns a finding per problematic file", () => {
     const files = [
-      { path: "/good.md", text: "---\nmodel: gpt-5.6-sol\n---\n" },
+      { path: "/good.md", text: "---\nmodel: gpt-6.2-sol\n---\n" },
       { path: "/bad.md", text: "---\nmodel: totally-unknown\n---\n" },
       { path: "/also-bad.md", text: "---\nmodel: another-unknown\n---\n" },
     ];
     const findings = checkAgentModels(files, table, configuredProviders);
     assert.equal(findings.length, 2);
-    assert.ok(findings.some((f) => f.file === "/bad.md"), "bad.md should produce a finding");
-    assert.ok(findings.some((f) => f.file === "/also-bad.md"), "also-bad.md should produce a finding");
+    assert.equal(findings.find((f) => f.file === "/bad.md")?.kind, "unresolvable");
+    assert.equal(findings.find((f) => f.file === "/also-bad.md")?.kind, "unresolvable");
   });
 
   it("'retired', 'provider_unconfigured', 'preview_only' and 'unknown_provider' findings are informational (severity is 'info')", () => {
@@ -369,7 +376,7 @@ describe("checkAgentModels", () => {
     cases.push({
       label: "provider_unconfigured",
       findings: checkAgentModels(
-        [{ path: "/agent.md", text: "---\nmodel: gpt-5.6-sol\n---\n" }],
+        [{ path: "/agent.md", text: "---\nmodel: gpt-6.2-sol\n---\n" }],
         table,
         noConfiguredProviders,
       ),

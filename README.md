@@ -1207,11 +1207,11 @@ to run on the raw file first and why a refusal to start is the better failure.
 
 ### Routable set and aliases
 
-The routable set is the **built-in model registry**:
+The **built-in model registry** includes eight active Codex IDs:
 `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6-astra`, `gpt-6-sol`,
-`gpt-6-luna`, `gpt-5.6-sol`, `gpt-5.6-terra`, and `gpt-5.6-luna`, plus the six
-[Kimi models](#kimi-models). A Kimi model name routes to Kimi only with a `providers.kimi`
-block; without it, the name gets a local 400 and does not go to Anthropic. Routing follows
+`gpt-6-luna` and `gpt-5.6-luna`. It also includes the six [Kimi models](#kimi-models).
+Without a `providers.kimi` block, a Kimi model name gets a local 400.
+The request does not go to Anthropic. Routing follows
 the registry so a new model becomes available on upgrade with no config edit, and
 names outside it pass through to Anthropic unless another route, such as a model redirect, applies,
 or a provider reserves that qualifier. Cursor reserves `cursor:` and passes the ID to the CLI after its
@@ -1237,7 +1237,7 @@ The table gives the default targets. The Codex and Claude rows, except `terra`, 
 | Claude Code | `sol` | `gpt-6.2-sol` |
 | Claude Code | `astra` | `gpt-6.2-astra` |
 | Claude Code | `luna` | `gpt-6-luna` |
-| Claude Code | `terra` | `gpt-5.6-terra` |
+| Claude Code | `terra` | `gpt-6.1-terra` |
 | Claude Code | `kimi` | `k3.1-pro` |
 | Claude Code | `kimi-highspeed` | `k3.1-pro-highspeed` |
 | Claude Code | `hydrogen` | `gemini-4-hydrogen-high` |
@@ -1248,15 +1248,12 @@ The table gives the default targets. The Codex and Claude rows, except `terra`, 
 | Codex (Claude routing enabled) | `fable` | `claude-fable-5-2` |
 | Codex (Claude routing enabled) | `haiku` | `claude-haiku-5-5` |
 
-The `terra` row retains `gpt-5.6-terra`, which was not checked again on 2026-11-18.
-
-The Codex catalog requires Codex CLI 0.159.0 or later for Terra 6.1.
-Subswitch sends `codex_cli_rs/0.144.6` as its default user agent.
-Access to the new Codex models with this value is not verified.
-Set `providers.codex.userAgent` to change this value.
-Terra 6.1 stays available by exact ID only because its documented client floor exceeds the default user agent.
-The `terra` family default stays on `gpt-5.6-terra`.
-Catalog registration does not verify live provider access.
+Both `terra` and `codex:terra` select `gpt-6.1-terra` by default.
+On 2026-12-06, the relay sent its default user agent, `codex_cli_rs/0.144.6`.
+Terra 6.1 returned a streamed tool call with the expected argument.
+The relay sent the linked tool result, and the model returned the exact final answer with a completed terminal event.
+This check applies to the relay. The Codex catalog lists Codex CLI 0.159.0 or later for Terra 6.1.
+Set `providers.codex.userAgent` to change the relay value.
 
 Run `subswitch models --client all` to see both catalogs and effective aliases,
 or add `--json` for machine-readable output. Older registered IDs such as
@@ -1269,13 +1266,14 @@ Reserved names include `claude-*`, `sonnet`, `opus`, `haiku`, `fable`, `best` an
 Use a `target` rule in `modelRedirects` to route a reserved Claude Code name to another provider.
 Use a `primary` rule to keep Anthropic first and add fallback targets.
 
-**Retired models.** A model that Codex is shutting down is marked retired in the
-registry. It still routes by its exact id, but it no longer wins a family alias,
-counts toward the routable set, or appears in the `subswitch models` table.
-`models --json` lists it with `retired: true` and `routable: false`, and `doctor`
-reports any agent pinned to it as an info finding so you can move it. `gpt-5.5` is
-retired: Codex stops serving it on 2026-10-14, after which requests for it fail
-upstream.
+**Retired models.** Exact IDs and `codex:<id>` pins still route to Codex.
+Retired models do not win family aliases, count as active, or appear in the default `subswitch models` table.
+`models --json` lists these IDs with `retired: true` and `routable: false`.
+`doctor` reports an info finding for each agent with a retired pin.
+
+The Codex picker removed `gpt-5.6-sol` and `gpt-5.6-terra` on 2026-12-02.
+Both IDs completed a live request on 2026-12-06, but the registry marks both as retired.
+`gpt-5.5` is also retired. Codex stopped its service for that ID on 2026-10-14.
 
 ### Config reference
 
@@ -1286,7 +1284,7 @@ Minimal example — only override what you need:
   "providers": {
     "codex": {
       "aliases": {
-        "fast": "gpt-5.6-sol"
+        "fast": "gpt-6.2-sol"
       }
     }
   }
@@ -1708,7 +1706,7 @@ how the request was dispatched. Valid values:
 | `anthropic:streamed:unsniffed` | The body exceeds the buffer limit. The prefix does not identify a model, so the relay streams the body to Anthropic. |
 | `anthropic:ambiguous` | Fail-open forward: two providers claim the same family name; relay forwards to Anthropic and emits `ambiguous_model_name` warn |
 | `anthropic:fallback` | Fail-open forward: colon-qualified name whose prefix is not a registered provider; relay forwards to Anthropic and emits `unknown_provider_qualifier` warn |
-| `codex:{endpoint}:{model}` | Request routed to the Codex provider leg (e.g. `codex:messages:gpt-5.6-sol`, `codex:count_tokens:gpt-5.6-sol`) |
+| `codex:{endpoint}:{model}` | The relay sends the request to Codex, for example `codex:messages:gpt-6.2-sol` or `codex:count_tokens:gpt-6.2-sol`. |
 | `together:{endpoint}:{model}` | Request routed to the paid Together AI leg; `{model}` is the id after the `together:` prefix |
 | `kimi:{endpoint}:{model}` | Request routed to the Kimi leg (e.g. `kimi:messages:kimi-for-coding`). Without a `providers.kimi` block, the relay returned a synthesized 400 and sent nothing upstream |
 | `cursor:{endpoint}:{model}` | Cursor route, for example `cursor:messages:composer-2.5` or `cursor:count_tokens:composer-2.5`. `{model}` is the ID without `cursor:`. Without a `providers.cursor` block, the relay returns a local 400. |

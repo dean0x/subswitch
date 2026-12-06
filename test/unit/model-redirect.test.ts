@@ -456,6 +456,12 @@ describe("primary redirect rules", () => {
     });
   });
 
+  it("refuses Terra fallbacks that resolve to the same Codex model", () => {
+    assert.deepEqual(buildFor({ target: "codex:terra" }, { target: "codex:gpt-6.1-terra" }), {
+      ok: false, error: [`modelRedirects.${source}.fallbacks.1: duplicate fallback target`],
+    });
+  });
+
   it("requires separate opt-in for each metered fallback", () => {
     assert.deepEqual(buildFor({ target: "codex:sol", metered: true }, { target: "together:org/model" }), {
       ok: false, error: [`modelRedirects.${source}.fallbacks.1: target requires metered:true`],

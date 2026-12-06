@@ -270,7 +270,7 @@ const keychainDoctor = async (active: boolean, stdout: string | undefined, login
     readAuthFile: async (path) => { authReads.push(path); return ""; },
     tlsConnect: async (host) => { hosts.push(host); return { kind: "reachable" }; },
     listAgentFiles: async () => ["/fixture/agent.md"],
-    readTextFile: async () => "---\nmodel: gpt-5.6-sol\n---\n",
+    readTextFile: async () => "---\nmodel: gpt-6.2-sol\n---\n",
   }, configuredProviders);
   assert.deepEqual(authReads, []);
   return { code, calls, hosts, output: lines.join("\n") };
@@ -296,7 +296,7 @@ it("does not probe an inactive Keychain provider and reports its workspace pin",
   assert.deepEqual(calls, []);
   assert.equal(hosts.includes("upstream.example.test"), false);
   assert.match(output, /codex auth:\s+not turned on/);
-  assert.match(output, /agent model:\s+FAIL.*gpt-5\.6-sol.*provider is not configured/);
+  assert.match(output, /agent model:\s+FAIL.*gpt-6\.2-sol.*provider is not configured/);
   assert.equal(code, 1);
 });
 
@@ -410,9 +410,7 @@ describe("runDoctor", () => {
   it("prints the alias table rows (one line per alias)", async () => {
     const lines: string[] = [];
     await runDoctor(defaultConfig(), "/path/subswitch.config.json", true, allPassIO(lines));
-    // The alias table renders rows like: "sol  →  gpt-5.6-sol  codex  gen:5.6  enabled  (derived)"
-    const tableLine = lines.find((l) => l.includes("sol") && l.includes("→") && l.includes("gpt-5.6-sol") && l.includes("gen:5.6"));
-    assert.ok(tableLine !== undefined, "alias table must render a row: sol → gpt-5.6-sol gen:5.6 ...");
+    assert.match(lines.join("\n"), /^\s*sol\s+→\s+gpt-6\.2-sol\s+codex\s+gen:6\.2\s+enabled\s+\(derived\)$/m);
   });
 
   // PF-006: unconfigured provider (ENOENT auth file) must NOT increment failures.
@@ -772,16 +770,13 @@ describe("runDoctor — agent model scan", () => {
   });
 
   it("does not increment failures for a provider_unconfigured finding (informational)", async () => {
-    // When the auth file is absent (ENOENT), the provider is unconfigured.
-    // Agent models that resolve to that provider produce provider_unconfigured (info, no failure).
     const lines: string[] = [];
     const exitCode = await runDoctor(defaultConfig(), "/path/subswitch.config.json", true, {
       ...enoentAuthIO(lines),
       listAgentFiles: async () => ["/project/.claude/agents/worker.md"],
-      readTextFile: async () => "---\nmodel: gpt-5.6-sol\n---\n",
+      readTextFile: async () => "---\nmodel: gpt-6.2-sol\n---\n",
     });
-    // codex is unconfigured → gpt-5.6-sol gets provider_unconfigured (info).
-    // No other failures from enoentAuthIO + allPass TLS/subswitch.
+    assert.match(lines.join("\n"), /agent model:\s+info .*model "gpt-6\.2-sol" resolves to "gpt-6\.2-sol" but its provider is not configured/);
     assert.equal(exitCode, 0, "provider_unconfigured finding must not cause failure");
   });
 
@@ -976,16 +971,13 @@ describe("doctor auth inspector dispatch", () => {
 describe("runDoctor — credentialUsable drives providersWithCredentials", () => {
   it("a provider with a valid auth file is in providersWithCredentials — its agent models are not flagged as provider_unconfigured", async () => {
     const lines: string[] = [];
-    // allPassIO returns a valid auth file → credentialUsable=true → codex in providersWithCredentials.
-    // gpt-5.6-sol resolves to codex; with codex in the set there must be no provider_unconfigured row.
     const exitCode = await runDoctor(defaultConfig(), "/path/subswitch.config.json", true, {
       ...allPassIO(lines),
       listAgentFiles: async () => ["/project/.claude/agents/worker.md"],
-      readTextFile: async () => "---\nmodel: gpt-5.6-sol\n---\n",
+      readTextFile: async () => "---\nmodel: gpt-6.2-sol\n---\n",
     });
     assert.equal(exitCode, 0, "a provider with valid credentials must not trigger provider_unconfigured");
-    const output = lines.join("\n");
-    assert.doesNotMatch(output, /agent model:\s+FAIL.*provider is not configured/,
+    assert.doesNotMatch(lines.join("\n"), /agent model:.*provider is not configured/,
       "a provider whose auth file is valid must not produce a 'not configured' agent finding");
   });
 });

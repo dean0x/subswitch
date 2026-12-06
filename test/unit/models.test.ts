@@ -266,7 +266,7 @@ describe("routableModelCount", () => {
     // Update the literal — never the registry — when MODEL_REGISTRY changes.
     assert.equal(
       routableModelCount(MODEL_REGISTRY, "codex"),
-      10,
+      8,
       "update this literal when MODEL_REGISTRY changes",
     );
   });
@@ -421,13 +421,11 @@ describe("formatModelsReport", () => {
     assert.equal(solDirectLines.length, 0, "gpt-6.2-sol is already the canonical of the sol alias row — no extra (direct) row");
   });
 
-  it("keeps a superseded family member visible as a '(direct)' row", () => {
-    // gpt-5.6-sol lost the 'sol' alias to gpt-6.2-sol but is still served and routable by
-    // exact id, so the table must still list it — otherwise a pinned agent's model vanishes.
+  it("keeps a live older family member visible as a '(direct)' row", () => {
     const result = formatModelsReport({ registry: MODEL_REGISTRY, aliasesByProvider: emptyAliases() });
-    const directLine = result.find((l) => l.includes("gpt-5.6-sol") && l.includes("(direct)"));
-    assert.ok(directLine !== undefined, "gpt-5.6-sol must appear as a (direct) row once GPT-6 holds 'sol'");
-    assert.ok(directLine.includes("enabled"), "gpt-5.6-sol direct row must be marked enabled");
+    const directLine = result.find((l) => l.includes("gpt-6.1-sol") && l.includes("(direct)"));
+    assert.ok(directLine !== undefined, "gpt-6.1-sol must appear as a (direct) row");
+    assert.ok(directLine.includes("enabled"), "gpt-6.1-sol direct row must be marked enabled");
   });
 
   it("does not include retired models", () => {
@@ -720,8 +718,9 @@ describe("canary — current generation resolution via routing table (update whe
     assert.equal(resolvedId("sol"), "gpt-6.2-sol");
   });
 
-  it("'terra' stays on gpt-5.6-terra while Terra 6.1 client access is unverified", () => {
-    assert.equal(resolvedId("terra"), "gpt-5.6-terra");
+  it("bare and qualified 'terra' resolve to gpt-6.1-terra", () => {
+    assert.equal(resolvedId("terra"), "gpt-6.1-terra");
+    assert.equal(resolvedId("codex:terra"), "gpt-6.1-terra");
   });
 
   it("'luna' resolves to gpt-6-luna — GPT-6 generation", () => {
@@ -760,10 +759,23 @@ describe("canary — current generation resolution via routing table (update whe
     assert.deepEqual(row.aliases, [], "a retired model wins no family alias");
   });
 
-  it("every live gpt-5.6 entry stays routable (only gpt-5.5 is retired)", () => {
-    const rows = buildModelRows(MODEL_REGISTRY, emptyAliases());
-    for (const id of ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"]) {
-      assert.equal(rows.find((r) => r.id === id)?.routable, true, `${id} must remain routable`);
-    }
+  for (const id of ["gpt-5.6-sol", "gpt-5.6-terra"]) {
+    it(`keeps exact and qualified pins for retired ${id}`, () => {
+      assert.equal(resolvedId(id), id);
+      assert.equal(resolvedId(`codex:${id}`), id);
+    });
+
+    it(`marks ${id} as retired and not routable in the model rows`, () => {
+      const row = buildModelRows(MODEL_REGISTRY, emptyAliases()).find((r) => r.id === id);
+      assert.ok(row);
+      assert.equal(row.retired, true);
+      assert.equal(row.routable, false);
+      assert.deepEqual(row.aliases, []);
+    });
+  }
+
+  it("keeps gpt-5.6-luna routable", () => {
+    const row = buildModelRows(MODEL_REGISTRY, emptyAliases()).find((r) => r.id === "gpt-5.6-luna");
+    assert.equal(row?.routable, true);
   });
 });
