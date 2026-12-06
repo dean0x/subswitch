@@ -1,12 +1,78 @@
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import type { ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { it } from "node:test";
+import { it, type TestContext } from "node:test";
 import * as shared from "../../e2e/gates/live-check-shared.js";
+import { startFakeUpstream } from "../integration/fake-upstreams.js";
 
 const repo = fileURLToPath(new URL("../../", import.meta.url));
+const replyLimit = 16;
+const fullReply = "é".repeat(8);
+const replyTestOptions = { timeout: 4000 };
+
+async function requestBoundReply(t: TestContext, send: (res: ServerResponse) => void,
+  options: { readonly aborted?: boolean; readonly timeoutMs?: number } = {}) {
+  const stop = new AbortController();
+  const refusals: string[] = [];
+  if (options.aborted) stop.abort();
+  const loopback = await startFakeUpstream((_req, res) => {
+    shared.boundClaudeReply(res, stop.signal, (code) => {
+      refusals.push(code);
+      stop.abort();
+    }, replyLimit, options.timeoutMs ?? 1000);
+    send(res);
+  });
+  t.after(() => loopback.close());
+  const reply = await fetch(loopback.url, { signal: AbortSignal.timeout(2000), redirect: "error" })
+    .then((res) => res.text())
+    .then((text) => ({ ok: true, text } as const), (error: unknown) => ({ ok: false, error } as const));
+  return { reply, refusals };
+}
+
+it("allows a Claude reply at the byte limit", replyTestOptions, async (t) => {
+  const { reply, refusals } = await requestBoundReply(t, (res) => {
+    res.write(fullReply);
+    res.end();
+  });
+  assert.deepEqual(refusals, []);
+  assert.deepEqual(reply, { ok: true, text: fullReply });
+});
+
+it("refuses a Claude reply over the byte limit across writes", replyTestOptions, async (t) => {
+  const { reply, refusals } = await requestBoundReply(t, (res) => {
+    res.write(fullReply);
+    res.write("x");
+    res.end();
+  });
+  assert.deepEqual(refusals, ["cost_cap"]);
+  assert.ok(!reply.ok && reply.error instanceof TypeError);
+});
+
+it("refuses a Claude reply over the byte limit in one end call", replyTestOptions, async (t) => {
+  const { reply, refusals } = await requestBoundReply(t, (res) => res.end(`${fullReply}x`));
+  assert.deepEqual(refusals, ["cost_cap"]);
+  assert.ok(!reply.ok && reply.error instanceof TypeError);
+});
+
+it("refuses a stalled Claude reply after its deadline", replyTestOptions, async (t) => {
+  const { reply, refusals } = await requestBoundReply(t, (res) => res.write("start"), { timeoutMs: 50 });
+  assert.deepEqual(refusals, ["reply_timeout"]);
+  assert.ok(!reply.ok && reply.error instanceof TypeError);
+});
+
+it("closes a Claude reply immediately if its signal starts aborted", replyTestOptions, async (t) => {
+  let closedImmediately = false;
+  const { reply, refusals } = await requestBoundReply(t, (res) => {
+    closedImmediately = res.destroyed;
+    if (!closedImmediately) res.end("unexpected");
+  }, { aborted: true });
+  assert.equal(closedImmediately, true);
+  assert.deepEqual(refusals, []);
+  assert.ok(!reply.ok && reply.error instanceof TypeError);
+});
 
 it("copies the repo package file when the check has no Read fixture", async (t) => {
   const scratch = await mkdtemp(join(tmpdir(), "subswitch-read-test-"));
