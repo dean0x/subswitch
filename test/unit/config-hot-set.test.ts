@@ -133,7 +133,8 @@ it("uses the parsed Cursor limits and only the restart keys from the start recor
   assert.deepEqual(on.value.config.providers.cursor, {
     ...deps.config.providers.cursor, optedIn: true, allowPaidModels: true, maxRunOutputTokens: 73,
   });
-  assert.equal(on.value.providers.cursor, deps.providers.cursor);
+  assert.notEqual(on.value.providers.cursor, deps.providers.cursor);
+  assert.equal(on.value.providers.cursor.close, deps.providers.cursor.close);
   assert.deepEqual(lines, [restart]);
   const unchanged = reload({ providers: { cursor: { allowPaidModels: true, maxConcurrentRuns: 1 } } });
   assert.equal(unchanged.ok, true);

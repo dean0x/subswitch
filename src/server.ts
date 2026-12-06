@@ -6,7 +6,7 @@ import { isDeepStrictEqual, promisify } from "node:util";
 import { homedir } from "node:os";
 import { CursorConversations } from "./cursor-conversations.js";
 import { CURSOR_ERRORS, type CursorErrorCode } from "./cursor-errors.js";
-import { createCursorLeg, replyCursorFailure } from "./cursor-leg.js";
+import { createCursorLegCore, replyCursorFailure, type CursorLegLimits } from "./cursor-leg.js";
 import { createCursorMcpPreflight } from "./cursor-mcp-list.js";
 import { CursorRegistry, registeredRunner } from "./cursor-registry.js";
 import { createCursorRunner, prepareCursorFolders, resolveCursorBinary, type CursorFolders, type CursorRunner } from "./cursor-runner.js";
@@ -341,53 +341,81 @@ interface CursorStartup {
   readonly stateDir: string;
   readonly runnerFor: (folders: CursorFolders) => CursorRunner;
   readonly entryPath?: string;
-  readonly probe?: Parameters<typeof createCursorLeg>[0]["probe"];
+  readonly probe?: Parameters<typeof createCursorLegCore>[0]["probe"];
 }
 
 const PROVIDER_SHUTDOWN_MS = 3000;
 
-const createCursorProvider = (config: Config, logger: Logger, deps?: ProviderDepsById["cursor"]) => {
-  const provider = config.providers.cursor;
-  type Ready = Result<ProviderHandler, CursorErrorCode>;
+const createCursorProvider = (provider: CursorProviderConfig, logger: Logger, deps?: ProviderDepsById["cursor"]) => {
+  const restartOnly = cursorRestartSettings(provider);
+  type Core = ReturnType<typeof createCursorLegCore>;
+  type Ready = Result<Core, CursorErrorCode>;
+  const startAbort = new AbortController();
   let startup: Promise<Ready> | undefined;
   let closing: Promise<void> | undefined;
   let registry: CursorRegistry | undefined;
   const prepare = async (port: number): Promise<Ready> => {
-    const inputs = await (deps?.prepare(port) ?? resolveLiveCursor(provider.binaryPath, process.env, homedir()));
+    const inputs = await (deps?.prepare(port) ?? resolveLiveCursor(restartOnly.binaryPath, process.env, homedir()));
     if (!inputs.ok) return inputs;
-    if (closing !== undefined) return err("relay_shutting_down");
+    if (startAbort.signal.aborted) return err("timeout");
     const { stateDir, runnerFor, entryPath, probe } = inputs.value;
     const workspaces = await prepareCursorWorkspaces(stateDir, port, {
       ...(entryPath === undefined ? {} : { entryPath }),
       onCleanupFault: () => logger.log("warn", CURSOR_ERRORS.state_folder.event),
     });
     if (!workspaces.ok) return workspaces;
-    if (closing !== undefined) return err("relay_shutting_down");
+    if (startAbort.signal.aborted) return err("timeout");
     const usage = new CursorUsageRecorder(stateDir, port, logger);
     const now = (): number => performance.now();
-    const conversations = new CursorConversations({ maxConversations: provider.maxConversations,
-      conversationIdleMs: provider.conversationIdleMs, now, onEvict: workspaces.value.remove });
-    registry = new CursorRegistry({ maxConcurrentRuns: provider.maxConcurrentRuns,
+    const conversations = new CursorConversations({ maxConversations: restartOnly.maxConversations,
+      conversationIdleMs: restartOnly.conversationIdleMs, now, onEvict: workspaces.value.remove });
+    registry = new CursorRegistry({ maxConcurrentRuns: restartOnly.maxConcurrentRuns,
       removeWorkspace: workspaces.value.remove, conversations, usage });
     const runner = registeredRunner(runnerFor(workspaces.value.folders), registry);
-    return ok(createCursorLeg({ provider, runner, registry, workspaces: workspaces.value, conversations,
+    return ok(createCursorLegCore({ provider: restartOnly, runner, registry, workspaces: workspaces.value, conversations,
       preflight: createCursorMcpPreflight(runner, now), usage, logger, probe }));
   };
-  const dispatch = async (res: ServerResponse, run: (leg: ProviderHandler) => void | Promise<void>): Promise<void> => {
+  const start = (port: number): void => {
+    if (startup !== undefined || closing !== undefined) return;
+    let onStop = (): void => {};
+    const stopped = new Promise<Ready>((resolve) => {
+      onStop = () => resolve(err("timeout"));
+      startAbort.signal.addEventListener("abort", onStop, { once: true });
+    });
+    const timer = setTimeout(() => startAbort.abort(), restartOnly.requestTimeoutMs).unref();
+    startup = Promise.race([prepare(port).catch((): Ready => err("state_folder")), stopped]).finally(() => {
+      clearTimeout(timer);
+      startAbort.signal.removeEventListener("abort", onStop);
+    });
+  };
+  const close = (): Promise<void> => {
+    closing ??= registry?.closeAll(PROVIDER_SHUTDOWN_MS) ?? Promise.resolve();
+    startAbort.abort();
+    return closing;
+  };
+  const dispatch = async (res: ServerResponse, run: (core: Core) => void | Promise<void>): Promise<void> => {
     if (res.destroyed || res.writableEnded) return;
-    const ready = await startup;
+    let onClose = (): void => {};
+    const disconnected = new Promise<null>((resolve) => {
+      onClose = () => resolve(null);
+      res.once("close", onClose);
+    });
+    const ready = await Promise.race([startup, disconnected]).finally(() => res.off("close", onClose));
+    if (ready === null || res.destroyed || res.writableEnded) return;
     if (closing !== undefined) replyCursorFailure(res, logger, CURSOR_ERRORS.relay_shutting_down);
     else if (!ready?.ok) replyCursorFailure(res, logger, CURSOR_ERRORS[ready?.error ?? "state_folder"]);
     else await run(ready.value);
   };
-  const handler: ProviderHandler = {
-    handleMessages: (req, res, raw, parsed, model) => dispatch(res, (leg) => leg.handleMessages(req, res, raw, parsed, model)),
-    handleCountTokens: (req, res, raw) => dispatch(res, (leg) => leg.handleCountTokens(req, res, raw)),
-    close: () => (closing ??= registry?.closeAll(PROVIDER_SHUTDOWN_MS) ?? Promise.resolve()),
+  const viewFor = (limits: CursorLegLimits): ProviderHandler => {
+    let handler: ProviderHandler | undefined;
+    return {
+      handleMessages: (req, res, raw, parsed, model) => dispatch(res, (core) =>
+        (handler ??= core.handlerFor(limits)).handleMessages(req, res, raw, parsed, model)),
+      handleCountTokens: (req, res, raw) => dispatch(res, (core) => (handler ??= core.handlerFor(limits)).handleCountTokens(req, res, raw)),
+      close,
+    };
   };
-  return { provider, handler, start: (port: number) => {
-    if (closing === undefined) startup ??= prepare(port).catch(() => err("state_folder"));
-  } };
+  return { restartOnly, start, close, viewFor };
 };
 
 /**
@@ -563,7 +591,8 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
   for (const model of modelRedirects.uncatalogued) logger.log("warn", "model_redirect_source_not_catalog", { model });
   const hint = config.hints?.notEnabled;
   const cursorNotOptedInHandler = notOptedInHandler("Cursor", "cursor", hint);
-  const reuse = (id: "together" | "kimi" | "gemini", build: () => ProviderHandler): ProviderHandler =>
+  const { optedIn, allowPaidModels, maxRunOutputTokens } = config.providers.cursor;
+  const reuse = (id: "together" | "kimi" | "gemini" | "cursor", build: () => ProviderHandler): ProviderHandler =>
     current !== undefined && isDeepStrictEqual(current.config.providers[id], config.providers[id])
       ? current.providers[id] : build();
   const providers = {
@@ -578,7 +607,9 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
         config, logger, routingOptions.providerDeps?.gemini ?? liveGeminiDeps(), geminiProcessState,
       ))
       : notOptedInHandler("Gemini", "gemini", hint),
-    cursor: (config.providers.cursor.optedIn ? cursor?.handler : undefined) ?? cursorNotOptedInHandler,
+    cursor: optedIn && cursor !== undefined
+      ? reuse("cursor", () => cursor.viewFor({ allowPaidModels, maxRunOutputTokens }))
+      : cursorNotOptedInHandler,
   } satisfies HotDeps["providers"];
   const signedIn = (id: ProviderId): boolean => {
     const destination = destinations.find(entry => entry.id === id);
@@ -621,7 +652,9 @@ function cursorRestartSettings(cursor: CursorProviderConfig) {
     maxConversationTokens, toolCallWindowMs, maxConversations, conversationIdleMs, maxConcurrentRuns };
 }
 
-function effectiveConfig(start: Config, candidate: Config, startedCursor: CursorProviderConfig | undefined): Config {
+type CursorRestartSettings = ReturnType<typeof cursorRestartSettings>;
+
+function effectiveConfig(start: Config, candidate: Config, startedCursor: CursorRestartSettings | undefined): Config {
   const { codex, pingIntervalMs, ...kept } = restartSettings(start);
   const { optedIn, allowPaidModels, maxRunOutputTokens } = candidate.providers.cursor;
   const { configVersion: _version, accessProfiles: _profiles, routes: _routes, ...hot } = candidate;
@@ -634,18 +667,18 @@ function effectiveConfig(start: Config, candidate: Config, startedCursor: Cursor
       ...candidate.providers,
       codex: { ...codex, aliases: candidate.providers.codex.aliases },
       cursor: optedIn && startedCursor !== undefined
-        ? { ...cursorRestartSettings(startedCursor), optedIn, allowPaidModels, maxRunOutputTokens }
+        ? { ...startedCursor, optedIn, allowPaidModels, maxRunOutputTokens }
         : candidate.providers.cursor,
     },
   };
 }
 
-function restartRequired(start: Config, candidate: Config, previousFile: Config, startedCursor: CursorProviderConfig | undefined): boolean {
+function restartRequired(start: Config, candidate: Config, previousFile: Config, startedCursor: CursorRestartSettings | undefined): boolean {
   return candidate.port !== previousFile.port ||
     !isDeepStrictEqual(restartSettings(candidate), restartSettings(start)) ||
     (start.codexIngress.enabled && candidate.limits.maxBufferedBodyBytes !== start.limits.maxBufferedBodyBytes) ||
     (candidate.providers.cursor.optedIn && startedCursor !== undefined &&
-      !isDeepStrictEqual(cursorRestartSettings(candidate.providers.cursor), cursorRestartSettings(startedCursor)));
+      !isDeepStrictEqual(cursorRestartSettings(candidate.providers.cursor), startedCursor));
 }
 
 /** Vet config before the server wires its production dependencies. */
@@ -671,19 +704,20 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     maxUpstreamSockets: config.anthropic.maxUpstreamSockets,
     logger,
   });
-  const cursor = config.providers.cursor.optedIn ? createCursorProvider(config, logger, routingOptions.providerDeps?.cursor) : undefined;
+  const cursorConfig = config.providers.cursor;
+  const cursor = cursorConfig.optedIn ? createCursorProvider(cursorConfig, logger, routingOptions.providerDeps?.cursor) : undefined;
   const hotBuild = { logger, quota, forwardAnthropic, routingOptions, keyReaderDeps, cursor,
     geminiProcessState: createGeminiProcessState(),
     codex: createCodexProvider(config, logger, codexAuth, codexFetch) };
   const initialSnapshot = buildHotDeps(config, redirects.value, hotBuild);
   const buildReloadSnapshot: ServerDeps["buildReloadSnapshot"] = ({ config: raw }, previousFile, current) => {
     if (!vetCredentialHosts(raw, noopLogger, vetOptions(raw)).ok) return err("host");
-    const effective = effectiveConfig(config, raw, cursor?.provider);
+    const effective = effectiveConfig(config, raw, cursor?.restartOnly);
     if (modelRedirectCollisions(effective).length > 0) return err("schema");
     const table = vetRedirects(effective, routingOptions.providerConfigFor);
     if (!table.ok) return err("schema");
     const snapshot = buildHotDeps(effective, table.value, hotBuild, current);
-    if (restartRequired(config, raw, previousFile.config, cursor?.provider)) logger.log("info", "config_restart_required");
+    if (restartRequired(config, raw, previousFile.config, cursor?.restartOnly)) logger.log("info", "config_restart_required");
     return ok(snapshot);
   };
 
