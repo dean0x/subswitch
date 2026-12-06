@@ -222,12 +222,14 @@ const scheduleTimer = (expire: () => void, delay: number): (() => void) => {
   return () => clearTimeout(timer);
 };
 
+const loginKeychainReader = () => createKeychainReader({
+  env: process.env, platform: process.platform, loginKeychainPath: join(homedir(), "Library", "Keychains", "login.keychain-db"),
+  exec: promisify(execFile), setTimer: scheduleTimer,
+});
+
 /** The read-only Gemini Keychain reader and network transport. Calling it reads nothing. */
 export const liveGeminiDeps = (): GeminiProviderDeps => ({
-  reader: createKeychainReader({
-    env: process.env, platform: process.platform, loginKeychainPath: join(homedir(), "Library", "Keychains", "login.keychain-db"),
-    exec: promisify(execFile), setTimer: scheduleTimer,
-  }),
+  reader: loginKeychainReader(),
   fetch: liveGeminiFetch,
 });
 
@@ -237,10 +239,7 @@ export const liveDoctorJsonDeps = (): DoctorJsonDeps => {
   const { env, platform } = together;
   const { keychainItemPresence } = createTogetherKeyReader(together);
   const { openStore } = liveKimiStoreDeps();
-  const { probe } = createKeychainReader({
-    env, platform, loginKeychainPath: join(homedir(), "Library", "Keychains", "login.keychain-db"),
-    exec: promisify(execFile), setTimer: scheduleTimer,
-  });
+  const { probe } = loginKeychainReader();
   return {
     now: Date.now, platform, home: env.HOME, togetherEnv: envKeyPresence(env),
     readBoundedFile: readDoctorFile,
