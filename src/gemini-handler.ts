@@ -72,7 +72,7 @@ export const createGeminiHandler = (deps: GeminiHandlerDeps): ProviderHandler =>
   };
 
   return {
-    async handleMessages(_req, res, _rawBody, parsedBody, model) {
+    async handleMessages(_req, res, _rawBody, parsedBody, model, options) {
       const refuse = (code: GeminiErrorCode): void => {
         logCode(logger, code);
         respondProxyError(res, toGeminiProxyError(code));
@@ -96,7 +96,8 @@ export const createGeminiHandler = (deps: GeminiHandlerDeps): ProviderHandler =>
         if (status === 403) accountBlock.block();
       };
 
-      await runTranslatedLeg<Credential>(res, {
+      return runTranslatedLeg<Credential>(res, {
+        handOff: options?.handOff,
         url, name: "Gemini", model, body: translated.value, wantStream: request.stream === true,
         requestTimeoutMs: provider.requestTimeoutMs, streamIdleTimeoutMs: provider.streamIdleTimeoutMs,
         maxAggregateBytes: MAX_AGGREGATE_BYTES, countAggregateUtf8Bytes: true, logger: runnerLogger, events: GEMINI_EVENTS, auth,

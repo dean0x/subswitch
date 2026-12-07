@@ -357,15 +357,46 @@ interface CursorStartup {
   readonly probe?: Parameters<typeof createCursorLegCore>[0]["probe"];
 }
 
+type CursorCore = ReturnType<typeof createCursorLegCore>;
+type CursorReady = Result<CursorCore, CursorErrorCode>;
+
+interface CursorViewState {
+  readonly startup: () => Promise<CursorReady> | undefined;
+  readonly isClosing: () => boolean;
+  readonly close: () => Promise<void>;
+}
+
+export const createCursorHandlerView = (state: CursorViewState, limits: CursorLegLimits,
+  logger: Pick<Logger, "log">): ProviderHandler => {
+  const dispatch = async <T>(res: ServerResponse, run: (core: CursorCore) => T | Promise<T>): Promise<T | undefined> => {
+    if (res.destroyed || res.writableEnded) return;
+    let onClose = (): void => {};
+    const disconnected = new Promise<null>((resolve) => {
+      onClose = () => resolve(null);
+      res.once("close", onClose);
+    });
+    const ready = await Promise.race([state.startup(), disconnected]).finally(() => res.off("close", onClose));
+    if (ready === null || res.destroyed || res.writableEnded) return;
+    if (state.isClosing()) replyCursorFailure(res, logger, CURSOR_ERRORS.relay_shutting_down);
+    else if (!ready?.ok) replyCursorFailure(res, logger, CURSOR_ERRORS[ready?.error ?? "state_folder"]);
+    else return run(ready.value);
+  };
+  let handler: ProviderHandler | undefined;
+  return {
+    handleMessages: (req, res, raw, parsed, model, options) => dispatch(res, (core) =>
+      (handler ??= core.handlerFor(limits)).handleMessages(req, res, raw, parsed, model, options)),
+    handleCountTokens: (req, res, raw) => dispatch(res, (core) => (handler ??= core.handlerFor(limits)).handleCountTokens(req, res, raw)),
+    close: state.close,
+  };
+};
+
 const createCursorProvider = (provider: CursorProviderConfig, logger: Logger, deps?: ProviderDepsById["cursor"]) => {
   const restartOnly = cursorRestartSettings(provider);
-  type Core = ReturnType<typeof createCursorLegCore>;
-  type Ready = Result<Core, CursorErrorCode>;
   const startAbort = new AbortController();
-  let startup: Promise<Ready> | undefined;
+  let startup: Promise<CursorReady> | undefined;
   let closing: Promise<void> | undefined;
   let registry: CursorRegistry | undefined;
-  const prepare = async (port: number): Promise<Ready> => {
+  const prepare = async (port: number): Promise<CursorReady> => {
     const inputs = await (deps?.prepare(port) ?? resolveLiveCursor(restartOnly.binaryPath, process.env, homedir()));
     if (!inputs.ok) return inputs;
     if (startAbort.signal.aborted) return err("timeout");
@@ -390,12 +421,12 @@ const createCursorProvider = (provider: CursorProviderConfig, logger: Logger, de
     deps?.onStart?.(port);
     if (startup !== undefined || closing !== undefined) return;
     let onStop = (): void => {};
-    const stopped = new Promise<Ready>((resolve) => {
+    const stopped = new Promise<CursorReady>((resolve) => {
       onStop = () => resolve(err("timeout"));
       startAbort.signal.addEventListener("abort", onStop, { once: true });
     });
     const timer = setTimeout(() => startAbort.abort(), restartOnly.requestTimeoutMs).unref();
-    startup = Promise.race([prepare(port).catch((): Ready => err("state_folder")), stopped]).finally(() => {
+    startup = Promise.race([prepare(port).catch((): CursorReady => err("state_folder")), stopped]).finally(() => {
       clearTimeout(timer);
       startAbort.signal.removeEventListener("abort", onStop);
     });
@@ -406,28 +437,8 @@ const createCursorProvider = (provider: CursorProviderConfig, logger: Logger, de
     startAbort.abort();
     return closing;
   };
-  const dispatch = async (res: ServerResponse, run: (core: Core) => void | Promise<void>): Promise<void> => {
-    if (res.destroyed || res.writableEnded) return;
-    let onClose = (): void => {};
-    const disconnected = new Promise<null>((resolve) => {
-      onClose = () => resolve(null);
-      res.once("close", onClose);
-    });
-    const ready = await Promise.race([startup, disconnected]).finally(() => res.off("close", onClose));
-    if (ready === null || res.destroyed || res.writableEnded) return;
-    if (closing !== undefined) replyCursorFailure(res, logger, CURSOR_ERRORS.relay_shutting_down);
-    else if (!ready?.ok) replyCursorFailure(res, logger, CURSOR_ERRORS[ready?.error ?? "state_folder"]);
-    else await run(ready.value);
-  };
-  const viewFor = (limits: CursorLegLimits): ProviderHandler => {
-    let handler: ProviderHandler | undefined;
-    return {
-      handleMessages: (req, res, raw, parsed, model, options) => dispatch(res, (core) =>
-        (handler ??= core.handlerFor(limits)).handleMessages(req, res, raw, parsed, model, options)),
-      handleCountTokens: (req, res, raw) => dispatch(res, (core) => (handler ??= core.handlerFor(limits)).handleCountTokens(req, res, raw)),
-      close,
-    };
-  };
+  const state: CursorViewState = { startup: () => startup, isClosing: () => closing !== undefined, close };
+  const viewFor = (limits: CursorLegLimits): ProviderHandler => createCursorHandlerView(state, limits, logger);
   return { restartOnly, start, close, viewFor };
 };
 

@@ -1,14 +1,24 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import type { ProxyError } from "./errors.js";
 import type { AuthFallbackLogTarget } from "./logger.js";
 import type { ClassifiedFailure } from "./routing/routing-types.js";
 
 /** Observe the failure without access to the response or the upstream body. */
 export type UpstreamFailureObserver = (failure: ClassifiedFailure) => void;
 
+export type LegOutcome = {
+  readonly kind: "sign_in_failed";
+  readonly reason: "credential_missing" | "credential_expired" | "upstream_auth";
+  readonly error: ProxyError;
+};
+
+export type HandOff = { readonly mode: "take" } | { readonly mode: "report"; readonly note: string };
+
 export interface ProviderMessageOptions {
   readonly observe?: UpstreamFailureObserver;
   readonly replyMode?: "fallback";
   readonly logLabel?: AuthFallbackLogTarget;
+  readonly handOff?: HandOff;
 }
 
 /**
@@ -34,7 +44,7 @@ export interface ProviderHandler {
     parsed: unknown,
     canonicalModel: string,
     options?: ProviderMessageOptions,
-  ): Promise<void>;
+  ): Promise<LegOutcome | undefined>;
   handleCountTokens(req: IncomingMessage, res: ServerResponse, rawBody: Buffer): void;
   close?(): Promise<void>;
 }

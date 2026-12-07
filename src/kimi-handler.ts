@@ -73,7 +73,7 @@ export const createKimiHandler = (deps: KimiHandlerDeps): ProviderHandler => {
   const putThinking = (key: string, blocks: readonly KimiThinkingBlock[]): void => cache.put(key, blocks);
 
   return {
-    async handleMessages(_req, res, _rawBody, parsedBody, canonicalModel) {
+    async handleMessages(_req, res, _rawBody, parsedBody, canonicalModel, options) {
       const parsed = AnthropicRequestSchema.safeParse(parsedBody);
       if (!parsed.success) {
         respondProxyError(res, { kind: "translate", message: "request body is not a valid messages request" });
@@ -91,7 +91,8 @@ export const createKimiHandler = (deps: KimiHandlerDeps): ProviderHandler => {
       const body = buildKimiRequest(request, { model: canonicalModel, getThinking, ...(conversationKey === undefined ? {} : { conversationKey }) });
 
       let diagnostics: ReturnType<typeof createKimiSseTranslator>["diagnostics"] | undefined;
-      await runTranslatedLeg(res, {
+      const outcome = await runTranslatedLeg(res, {
+        handOff: options?.handOff,
         url, name: "Kimi", model, body, wantStream: request.stream === true,
         requestTimeoutMs: provider.requestTimeoutMs, streamIdleTimeoutMs: provider.streamIdleTimeoutMs,
         maxAggregateBytes: provider.maxAggregateBytes, logger, events: KIMI_EVENTS, auth, fetchImpl,
@@ -110,6 +111,7 @@ export const createKimiHandler = (deps: KimiHandlerDeps): ProviderHandler => {
         aggregateFrames: (frames) => aggregateFrames(frames, "kimi"),
       });
       for (const warning of diagnostics?.().warnings ?? []) logger.log("warn", KIMI_EVENTS.translateWarning, { model, errorCode: warning });
+      return outcome;
     },
     handleCountTokens(_req, res, rawBody) {
       respondJson(res, 200, JSON.stringify({ input_tokens: estimateTokens(rawBody) }));

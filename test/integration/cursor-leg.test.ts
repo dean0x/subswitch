@@ -11,8 +11,10 @@ import { z } from "zod";
 import { loadConfig } from "../../src/config.js";
 import type { CursorArgv } from "../../src/cursor-runner.js";
 import { cursorUsageRecordSchema } from "../../src/cursor-usage.js";
+import { noopLogger } from "../../src/logger.js";
+import type { LegOutcome, ProviderHandler, ProviderMessageOptions } from "../../src/provider-handler.js";
 import { err, ok } from "../../src/result.js";
-import { createProxyServer, listenServer, liveCursorDeps } from "../../src/server.js";
+import { createCursorHandlerView, createProxyServer, listenServer, liveCursorDeps } from "../../src/server.js";
 import { assistant, builtins, CHAT_ID, init, mcp, result, thinking, tool } from "../fixtures/cursor-events.js";
 import { writeFakeCursorAgent, type FakeCursorScenario } from "../helpers/cursor-fake-agent.js";
 import { buildTestDeps } from "../helpers/server-deps.js";
@@ -254,6 +256,24 @@ test("bounds the wait for a Cursor record that does not start in time", async (t
   } finally {
     start.abort();
   }
+});
+
+test("returns the exact outcome from the Cursor core (TP-63)", async () => {
+  const outcome: LegOutcome = { kind: "sign_in_failed", reason: "credential_missing",
+    error: { kind: "auth", message: "Fixture sign-in failure" } };
+  const options: ProviderMessageOptions = { handOff: { mode: "take" } };
+  const fake: ProviderHandler = {
+    async handleMessages(_req, _res, _raw, _parsed, _model, received) {
+      assert.equal(received, options);
+      return outcome;
+    },
+    handleCountTokens() {},
+  };
+  const startup = Promise.resolve(ok({ handlerFor: () => fake }));
+  const view = createCursorHandlerView({ startup: () => startup, isClosing: () => false, close: async () => {} },
+    { allowPaidModels: true, maxRunOutputTokens: 1024 }, noopLogger);
+  const req = new IncomingMessage(new Socket());
+  assert.equal(await view.handleMessages(req, new ServerResponse(req), Buffer.alloc(0), {}, "composer-2.5", options), outcome);
 });
 
 test("releases a closed response before the Cursor record is ready", async (t) => {

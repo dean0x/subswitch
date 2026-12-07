@@ -120,7 +120,7 @@ it("logs the cause name and returns a 500 without a fetch when the credential so
   const end = t.mock.method(res, "end");
   const fetchImpl = t.mock.fn(async () => new Response("frame"));
   const logs: unknown[] = [];
-  await runTranslatedLeg(res, options({
+  const outcome = await runTranslatedLeg(res, options({
     auth: {
       ...options().auth,
       getCredentials: async () => {
@@ -131,6 +131,7 @@ it("logs the cause name and returns a 500 without a fetch when the credential so
     fetchImpl,
   }));
 
+  assert.equal(outcome, undefined);
   assert.equal(res.statusCode, 500);
   assert.equal(end.mock.calls[0]?.arguments[0],
     '{"type":"error","error":{"type":"api_error","message":"fixture credential load failed"}}');

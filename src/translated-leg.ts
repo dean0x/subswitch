@@ -11,7 +11,7 @@ import {
 import { observeReadableSse } from "./limit-http-observer.js";
 import { recordLimitFailure, type LimitContext } from "./limit-observation.js";
 import type { LoggedUpstreamErrorType, Logger } from "./logger.js";
-import type { UpstreamFailureObserver } from "./provider-handler.js";
+import type { HandOff, LegOutcome, UpstreamFailureObserver } from "./provider-handler.js";
 import { createFrameWriter, readBoundedBody, respondJson, respondProxyError, type BoundedText } from "./provider-transport.js";
 import type { Result } from "./result.js";
 import { classifyFailure } from "./routing/provider-failure.js";
@@ -73,6 +73,7 @@ export interface TranslatedLegOptions<C> {
   readonly renderUpstreamError: (status: number, detail: string, headers: Headers) => UpstreamError;
   readonly limitKey?: LimitContext;
   readonly onUpstreamFailure?: UpstreamFailureObserver | undefined;
+  readonly handOff?: HandOff | undefined;
   readonly proxyErrorHeaders?: (kind: ProxyError["kind"]) => Record<string, string> | undefined;
   readonly redirect: "follow" | "error";
   readonly abortOnResponseTimeout?: true;
@@ -331,9 +332,9 @@ export const withLegLifecycle = async <T>(res: ServerResponse, options: LegTimeo
   }
 };
 
-export const runTranslatedLeg = async <C>(res: ServerResponse, options: TranslatedLegOptions<C>): Promise<void> => {
+export const runTranslatedLeg = async <C>(res: ServerResponse, options: TranslatedLegOptions<C>): Promise<LegOutcome | undefined> => {
   const replyError: ReplyError = (error) => respondProxyError(res, error, options.proxyErrorHeaders?.(error.kind));
-  await withLegLifecycle(res, options, async (signal, resetIdle) => {
+  return withLegLifecycle<LegOutcome | undefined>(res, options, async (signal, resetIdle) => {
     const upstream = await requestUpstream(res, options, signal, replyError);
     if (upstream === undefined) return;
     if (!upstream.ok) {
@@ -363,5 +364,6 @@ export const runTranslatedLeg = async <C>(res: ServerResponse, options: Translat
     const streams = [bodyStream, parser, translator] as const;
     if (options.wantStream) await streamFrames(res, options, streams, signal);
     else await collectFrames(res, options, streams, signal, replyError);
+    return undefined;
   });
 };

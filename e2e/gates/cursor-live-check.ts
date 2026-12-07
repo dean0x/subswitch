@@ -723,7 +723,7 @@ function controlClient(folder: string, pkg: string) {
           if (valid) session.replies++;
           else { refused(session, "status"); session.failed = true; }
         });
-        await inner.handleMessages(req, res, raw, parsed, model, options);
+        return inner.handleMessages(req, res, raw, parsed, model, options);
       } };
     },
   };

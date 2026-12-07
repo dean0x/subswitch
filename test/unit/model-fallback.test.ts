@@ -37,10 +37,11 @@ const fixture = (activeRule = rule, jitter = 0.5) => {
   const unsigned = new Set<string>();
   let reply = (res: ServerResponse, _observe?: UpstreamFailureObserver): void => close(res, 200);
   const handleMessages = async (_req: IncomingMessage, res: ServerResponse, body: Buffer, parsed: unknown,
-    id: string, options?: ProviderMessageOptions): Promise<void> => {
+    id: string, options?: ProviderMessageOptions): Promise<undefined> => {
     calls.push(id);
     hops.push({ id, body, parsed });
     reply(res, options?.observe);
+    return undefined;
   };
   const heads = new WeakMap<ServerResponse, AnthropicForwardHooks>();
   const coordinator = createFallbackCoordinator({ quota, clock, signedIn: provider => !unsigned.has(provider),
@@ -170,6 +171,7 @@ function reloadFixture(t: TestContext, destinationFor = providerConfigFor) {
   let hold = false;
   const handle = t.mock.method(snapshot.providers.together, "handleMessages", async (_req: IncomingMessage, res: ServerResponse) => {
     if (!hold) close(res, 200);
+    return undefined;
   });
   const reload = (input: object) => {
     const next = parse(input);

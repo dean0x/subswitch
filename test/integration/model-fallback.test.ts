@@ -358,7 +358,7 @@ it("never calls the Anthropic forwarder for a target-kind rule", async (t) => {
     ...built.value,
     forwardAnthropic: origin,
     providers: { ...built.value.providers, codex: { ...built.value.providers.codex,
-      handleMessages: async (_req, res) => { res.writeHead(targetStatus).end("target reply"); },
+      handleMessages: async (_req, res) => { res.writeHead(targetStatus).end("target reply"); return undefined; },
     } },
   });
   t.after(() => new Promise<void>(resolve => { relay.close(() => resolve()); relay.closeAllConnections(); }));

@@ -385,6 +385,7 @@ function probeServer(deps: ServerDeps, stage: StageIO, duplicate?: () => Promise
   const deny = (res: ServerResponse, reason: Refusal) => {
     stage.refusals.add(reason);
     respondJson(res, 400, toAnthropicErrorBody("invalid_request_error", LOCAL_REFUSAL));
+    return undefined;
   };
   const blocked: ProviderHandler = { handleMessages: async (_req, res) => deny(res, "provider"),
     handleCountTokens: (_req, res) => deny(res, "provider") };
@@ -402,7 +403,7 @@ function probeServer(deps: ServerDeps, stage: StageIO, duplicate?: () => Promise
         pending.claimed = true;
         // In this dry case, give the duplicate a chance before the first request reads the file.
         if (duplicate !== undefined && stage.attempts === 0 && !localRefused(await duplicate())) return deny(res, "wire");
-        await codex.handleMessages(req, res, raw, parsed, model, options);
+        return codex.handleMessages(req, res, raw, parsed, model, options);
       },
     } },
   });

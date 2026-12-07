@@ -391,7 +391,7 @@ const refusingHandler = (ledger: CapLedger): ProviderHandler => {
     ledger.refuse("refused_route");
     refusalReply(req, res, 400, "The live check sends only Kimi and Claude requests.");
   };
-  return { handleMessages: async (req, res) => reply(req, res), handleCountTokens: (req, res) => reply(req, res) };
+  return { handleMessages: async (req, res) => { reply(req, res); return undefined; }, handleCountTokens: (req, res) => reply(req, res) };
 };
 
 const REFUSING_TOGETHER: TogetherKeyReaderDeps = {
