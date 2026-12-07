@@ -250,6 +250,8 @@ describe("authFallbacks config", () => {
   const projectPath = `${projectDir}/subswitch.config.json`;
   const userPath = `${homeDir}/.config/subswitch/config.json`;
   const selectedPath = "/fixture/selected/config.json";
+  const escape = "\\";
+  const escapedField = `authFallb${escape}u0061cks`;
   const entry = { claudeModel: "sonnet" };
   const rules = {
     terra: entry,
@@ -270,6 +272,7 @@ describe("authFallbacks config", () => {
     const result = loadConfig(loadFiles({}));
     assert.ok(result.ok);
     assert.deepEqual(result.value.config.authFallbacks, {});
+    assert.deepEqual(result.value.config.authFallbackOrder, []);
   });
 
   it("keeps the exact keys from the file selected by SUBSWITCH_CONFIG", () => {
@@ -286,6 +289,29 @@ describe("authFallbacks config", () => {
     assert.ok(result.ok, result.ok ? "" : result.error.message);
     assert.deepEqual(result.value.config.authFallbacks, rules);
     assert.equal(result.value.config.port, 4567);
+  });
+
+  it("uses the selected file's byte order for distinct keys that include integer aliases", () => {
+    const text = `{"${escapedField}":{"terra":{"claudeModel":"sonnet"},"9":{"claudeModel":"opus"},"gpt-6.1-terra":{"claudeModel":"haiku"},"2":{"claudeModel":"sonnet"}}}`;
+    const result = loadConfig(loadFiles({ [selectedPath]: text }, { SUBSWITCH_CONFIG: selectedPath }));
+    assert.ok(result.ok, result.ok ? "" : result.error.message);
+    assert.deepEqual(result.value.config.authFallbackOrder, ["terra", "9", "gpt-6.1-terra", "2"]);
+  });
+
+  it("keeps the user file's byte order in a reload candidate with a project file", () => {
+    const result = loadConfigCandidate(loadFiles({
+      [userPath]: '{"authFallbacks":{"kimi":{"claudeModel":"sonnet"},"1":{"claudeModel":"opus"}}}',
+      [projectPath]: '{"port":4567}',
+    }));
+    assert.ok(result.ok, result.ok ? "" : result.error.message);
+    assert.deepEqual(result.value.config.authFallbackOrder, ["kimi", "1"]);
+  });
+
+  it("uses the effective table when the top-level field occurs twice", () => {
+    const text = `{"authFallbacks":{"terra":{"claudeModel":"sonnet"}},"${escapedField}":{"kimi":{"claudeModel":"haiku"}}}`;
+    const result = loadConfig(loadFiles({ [selectedPath]: text }, { SUBSWITCH_CONFIG: selectedPath }));
+    assert.ok(result.ok, result.ok ? "" : result.error.message);
+    assert.deepEqual(result.value.config.authFallbackOrder, ["kimi"]);
   });
 
   const entryCount = (count: number) => Object.fromEntries(Array.from({ length: count }, (_, i) => [`model-${i}`, entry]));
@@ -313,6 +339,14 @@ describe("authFallbacks config", () => {
     assert.match(result.error.message, message);
     assert.doesNotMatch(result.error.message, /fixture-marker/);
   };
+
+  for (const [label, key] of [["literal", "fixture-marker"], ["escaped", `fixture${escape}u002dmarker`]] as const) {
+    it(`refuses a repeated source key (${label}) without copying it`, () => {
+      const text = `{"authFallbacks":{"fixture-marker":{"claudeModel":"sonnet"},"${key}":{"claudeModel":"opus"}}}`;
+      const result = loadConfigCandidate(loadFiles({ [userPath]: text }));
+      assertSchemaError(result, /^authFallbacks has a repeated source key$/);
+    });
+  }
 
   const invalidCases = [
     ["a null table", null, /must be an object/],

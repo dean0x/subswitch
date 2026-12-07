@@ -1,58 +1,14 @@
 import { sniffLeadingModel } from "./anthropic-parse.js";
 import type { ForwardedBody } from "./anthropic-passthrough.js";
 import type { RedirectTable } from "./model-redirect.js";
+import { COLON, COMMA, OBJECT_CLOSE, OBJECT_OPEN, skipSpace, stringEnd, valueEnd, type Span } from "./json-members.js";
 import { err, ok, type Result } from "./result.js";
 
-type Span = { readonly start: number; readonly end: number };
 type Rewrite = { readonly body: ForwardedBody; readonly rawHeaders: readonly string[] };
 type ModelError = "missing" | "duplicate" | "mismatch";
 type RewriteError = ModelError | "invalid_content_length";
 
 const QUOTE = 0x22;
-const BACKSLASH = 0x5c;
-const OBJECT_OPEN = 0x7b;
-const OBJECT_CLOSE = 0x7d;
-const ARRAY_OPEN = 0x5b;
-const ARRAY_CLOSE = 0x5d;
-const COMMA = 0x2c;
-const COLON = 0x3a;
-
-const skipSpace = (bytes: Buffer, start: number): number => {
-  for (let at = start; at < bytes.length; at++) {
-    const byte = bytes[at];
-    if (byte !== 0x20 && byte !== 0x09 && byte !== 0x0a && byte !== 0x0d) return at;
-  }
-  return bytes.length;
-};
-
-const stringEnd = (bytes: Buffer, start: number): number | undefined => {
-  if (bytes[start] !== QUOTE) return undefined;
-  for (let at = start + 1; at < bytes.length; at++) {
-    const byte = bytes[at];
-    if (byte === QUOTE) return at + 1;
-    if (byte === BACKSLASH) at++;
-  }
-  return undefined;
-};
-
-const valueEnd = (bytes: Buffer, start: number): number | undefined => {
-  if (bytes[start] === QUOTE) return stringEnd(bytes, start);
-  let depth = 0;
-  for (let at = start; at < bytes.length; at++) {
-    const byte = bytes[at];
-    if (depth === 0 && (byte === COMMA || byte === OBJECT_CLOSE)) return at;
-    if (byte === QUOTE) {
-      const end = stringEnd(bytes, at);
-      if (end === undefined) return undefined;
-      at = end - 1;
-    } else if (byte === OBJECT_OPEN || byte === ARRAY_OPEN) {
-      depth++;
-    } else if (byte === OBJECT_CLOSE || byte === ARRAY_CLOSE) {
-      depth--;
-    }
-  }
-  return undefined;
-};
 
 const stringValue = (bytes: Buffer, start: number, end: number, maxLength: number): string | undefined => {
   // A JSON escape uses at most six bytes per UTF-16 code unit.

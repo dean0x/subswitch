@@ -12,6 +12,7 @@ import {
 import { claudeModel, displayModelName, validClaudeAlias } from "./claude-models.js";
 import { AccessProfilesSchema, RoutesSchema, validateExplicitConfig } from "./routing/routing-config.js";
 import type { AccessProfile, RoutePolicy } from "./routing/routing-types.js";
+import { objectMembers } from "./json-members.js";
 import { ownValue } from "./plain-object.js";
 import { TOGETHER_API_KEY_ENV, TOGETHER_KEYCHAIN_SERVICE } from "./together-auth.js";
 import { TOGETHER_DEFAULT_OUTPUT_CAP } from "./together-request.js";
@@ -711,6 +712,8 @@ export interface Config {
   readonly routes?: Readonly<Record<string, RoutePolicy>>;
   readonly modelRedirects: Readonly<Record<string, ModelRedirectConfig>>;
   readonly authFallbacks: Readonly<Record<string, AuthFallbackConfig>>;
+  /** Decoded authFallbacks keys in source byte order. */
+  readonly authFallbackOrder: readonly string[];
   readonly hints?: Readonly<NonNullable<FileConfig["hints"]>>;
   readonly port: number;
   readonly logLevel: LogLevel;
@@ -1173,10 +1176,12 @@ const PROVIDER_RESOLVERS: {
  * `configuredProviders` is the set from detectConfiguredProviders, the one owner of
  * "the block is in the file". A provider's `optedIn` comes only from this set.
  */
-export const resolveConfig = (file: FileConfig, configuredProviders: ReadonlySet<ProviderId>): Config => ({
+export const resolveConfig = (file: FileConfig, configuredProviders: ReadonlySet<ProviderId>,
+  authFallbackOrder: readonly string[]): Config => ({
   ...(file.configVersion === 2 ? { configVersion: 2 as const, accessProfiles: file.accessProfiles, routes: file.routes } : {}),
   modelRedirects: file.modelRedirects,
   authFallbacks: file.authFallbacks,
+  authFallbackOrder,
   ...(file.hints === undefined ? {} : { hints: { ...file.hints } }),
   port: file.port,
   logLevel: file.logLevel,
@@ -1406,6 +1411,29 @@ function readConfigText(path: string, readFile: LoadConfigOptions["readFile"]): 
   }
 }
 
+const readAuthFallbackOrder = (text: string | undefined, fallbacks: Config["authFallbacks"]): Result<readonly string[], string> => {
+  const mismatch = "authFallbacks source keys do not match the parsed table";
+  const remaining = new Set(Object.keys(fallbacks));
+  if (text === undefined) return remaining.size === 0 ? ok([]) : err(mismatch);
+  const bytes = Buffer.from(text);
+  const root = objectMembers(bytes, 0);
+  if (!root.ok) return err(mismatch);
+  // Match JSON.parse's last value for a repeated top-level field.
+  const table = root.value.findLast(({ key }) => key === "authFallbacks");
+  if (table === undefined) return err(mismatch);
+  const members = objectMembers(bytes, table.value.start);
+  if (!members.ok) return err(mismatch);
+
+  const order: string[] = [];
+  for (const { key } of members.value) {
+    if (!remaining.delete(key)) {
+      return err(Object.hasOwn(fallbacks, key) ? "authFallbacks has a repeated source key" : mismatch);
+    }
+    order.push(key);
+  }
+  return remaining.size === 0 ? ok(order) : err(mismatch);
+};
+
 export const explicitAliasConflicts = (config: Config): string[] => Object.keys(config.routes ?? {})
   .filter(name => Object.hasOwn(config.providers.codex.aliases, name) || Object.hasOwn(config.codexIngress.claude.aliases, name))
   .map(name => `${name}: conflicting legacy/explicit declaration; remove the legacy alias to migrate`);
@@ -1511,6 +1539,7 @@ export const loadConfigCandidate = (options: LoadConfigOptions = {}): Result<Loa
     raw = Object.fromEntries(Object.entries(raw).filter(([key]) => key !== "port"));
   }
   let loadedGlobal: string | undefined;
+  let authFallbackText = isProject ? undefined : file.value;
   if (globalPath !== undefined) {
     const globalFile = readConfigText(globalPath, options.readFile);
     if (!globalFile.ok) {
@@ -1524,6 +1553,7 @@ export const loadConfigCandidate = (options: LoadConfigOptions = {}): Result<Loa
       sources.unshift({ path: globalPath, raw: global });
       if (isPlainObject(raw)) raw = mergeConfigObjects(global, raw);
       loadedGlobal = globalPath;
+      authFallbackText = globalFile.value;
     }
   }
 
@@ -1566,8 +1596,12 @@ export const loadConfigCandidate = (options: LoadConfigOptions = {}): Result<Loa
     });
   }
 
+  const hasAuthFallbacks = isPlainObject(raw) && Object.hasOwn(raw, "authFallbacks");
+  const order = readAuthFallbackOrder(hasAuthFallbacks ? authFallbackText : undefined, parsed.data.authFallbacks);
+  if (!order.ok) return err({ kind: "translate", reason: "schema", message: order.error });
+
   const configuredProviders = detectConfiguredProviders(raw);
-  const config = resolveConfig(parsed.data, configuredProviders);
+  const config = resolveConfig(parsed.data, configuredProviders, order.value);
   return ok({
     config,
     configPaths: sources.map(source => source.path),
