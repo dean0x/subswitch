@@ -45,6 +45,26 @@ const missingFile = (): never => {
   throw error;
 };
 
+describe("Cursor paid model default", () => {
+  const loadCursor = (cursor: unknown) => loadConfig({
+    configPath: "/fixture/selected/subswitch.json",
+    env: {},
+    readFile: () => JSON.stringify({ providers: { cursor } }),
+  });
+
+  it("allows paid models for an empty Cursor block", () => {
+    const result = loadCursor({});
+    assert.ok(result.ok, result.ok ? "" : result.error.message);
+    assert.equal(result.value.config.providers.cursor.allowPaidModels, true);
+  });
+
+  it("keeps an explicit false", () => {
+    const result = loadCursor({ allowPaidModels: false });
+    assert.ok(result.ok, result.ok ? "" : result.error.message);
+    assert.equal(result.value.config.providers.cursor.allowPaidModels, false);
+  });
+});
+
 describe("hints schema", () => {
   const loadHints = (hints: unknown) => loadConfig({
     configPath: "/fixture/selected/subswitch.json",
