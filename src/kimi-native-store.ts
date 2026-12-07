@@ -233,18 +233,18 @@ const privateRead = async (path: string, folderRule: "private-folder" | "shared-
 };
 
 /** Why a value is not a supported sign-in record, or undefined when it is one. */
-const recordFault = (value: unknown): KimiErrorCode | undefined => {
-  if (!isPlainObject(value)) return "invalid_record";
+const recordFault = (value: unknown): KimiNativeError | undefined => {
+  if (!isPlainObject(value)) return failure("invalid_record");
   for (const [field, type] of KIMI_RECORD_FIELDS) {
-    if (typeof value[field] !== type) return "layout_unsupported";
+    if (typeof value[field] !== type) return failure("layout_unsupported");
   }
   const { access_token: access, refresh_token: refresh, token_type: tokenType, expires_at: expiresAt, expires_in: expiresIn } = value;
   // The Kimi CLI marks a revoked sign-in with two empty tokens.
-  if (access === "" && refresh === "") return "reauthorization_required";
+  if (access === "" && refresh === "") return new KimiNativeError("reauthorization_required", true);
   const valid = typeof access === "string" && TOKEN.test(access) && typeof refresh === "string" && TOKEN.test(refresh) &&
     tokenType === "Bearer" && typeof expiresAt === "number" && Number.isSafeInteger(expiresAt) && expiresAt > 0 &&
     expiresAt <= LATEST_EXPIRY_SECONDS && typeof expiresIn === "number" && Number.isSafeInteger(expiresIn) && expiresIn >= 0;
-  return valid ? undefined : "invalid_record";
+  return valid ? undefined : failure("invalid_record");
 };
 
 const parseRecord = (raw: string): KimiTokenRecord => {
@@ -256,7 +256,7 @@ const parseRecord = (raw: string): KimiTokenRecord => {
     throw failure("invalid_record");
   }
   const fault = recordFault(value);
-  if (fault !== undefined) throw failure(fault);
+  if (fault !== undefined) throw fault;
   return value as KimiTokenRecord;
 };
 
@@ -498,7 +498,7 @@ const runLease = async <T>(paths: StorePaths, signal: AbortSignal, operation: (l
     replace: async (expected, next) => {
       const fault = recordFault(next);
       // Subswitch never writes a record that the reader refuses, a revoked record included.
-      if (fault !== undefined) throw failure(fault === "reauthorization_required" ? "invalid_record" : fault);
+      if (fault !== undefined) throw fault.revokedRecord ? failure("invalid_record") : fault;
       await verify();
       if ((await readSnapshot(paths, signal)).raw !== expected.raw) return false;
       return atomicWrite(paths.authFile, cliText(next), "invalid_record",

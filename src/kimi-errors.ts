@@ -117,12 +117,13 @@ export const KIMI_ERRORS = {
 } as const satisfies Readonly<Record<string, KimiErrorEntry>>;
 
 export type KimiErrorCode = keyof typeof KIMI_ERRORS;
+export type KimiErrorOrigin = "revoked_record" | "token_reply";
 
 /** A typed Kimi failure. Its message is its code only: no path, no record text, no cause. */
 export class KimiNativeError extends Error {
   override readonly name = "KimiNativeError";
 
-  constructor(readonly code: KimiErrorCode) {
+  constructor(readonly code: KimiErrorCode, readonly revokedRecord = false) {
     super(code);
   }
 }
@@ -132,8 +133,12 @@ export const kimiErrorCodeOf = (error: unknown): KimiErrorCode =>
   error instanceof KimiNativeError ? error.code : "unavailable";
 
 /** The client error for a code: its kind, its status and its fixed text and hint. */
-export const toKimiProxyError = (code: KimiErrorCode): ProxyError => {
+export const toKimiProxyError = (code: KimiErrorCode, origin?: KimiErrorOrigin): ProxyError => {
   const entry: KimiErrorEntry = KIMI_ERRORS[code];
   const message = `${entry.text} ${entry.hint}`;
+  if (code === "credential_missing") return { kind: "auth", message, cause: "credential_missing" };
+  if (code === "reauthorization_required" && origin === "token_reply") {
+    return { kind: "auth", message, cause: "credential_expired" };
+  }
   return entry.kind === "upstream" ? { kind: "upstream", status: entry.status, message } : { kind: entry.kind, message };
 };
