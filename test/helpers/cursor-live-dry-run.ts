@@ -30,7 +30,7 @@ const plain = "Reply with the single word ready.";
 const ask = "Call the Read tool of the subswitch_cursor_bridge MCP server once. Set its file_path argument to the absolute path of package.json in Claude Code's working directory. Use no other argument. Use no built-in tool. Return only the name field.";
 export const packageFile = new URL("../../package.json", import.meta.url);
 
-export const fixture = async (t: TestContext, variant?: Variant) => {
+export const fixture = async (t: TestContext, variant?: Variant, extraArgs: readonly string[] = []) => {
   const root = await mkdtemp(join(await realpath(tmpdir()), "cursor-live-dry-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const evidence = join(root, "evidence");
@@ -67,7 +67,7 @@ export const fixture = async (t: TestContext, variant?: Variant) => {
       writeFileSync(join(dirname(client), "cursor-test-scenario"), variant, { mode: 0o600, flag: "wx" });
     }
   };
-  const run = () => main(["--dry-run", "--evidence-root", evidence], {
+  const run = () => main(["--dry-run", "--evidence-root", evidence, ...extraArgs], {
     env: { CI: "true" }, stdinIsTTY: false, stdoutIsTTY: false,
     ask: async () => assert.fail("The dry run must not ask for the live phrase."),
     wait: async () => assert.fail("The dry run must not wait for the live cooldown."),

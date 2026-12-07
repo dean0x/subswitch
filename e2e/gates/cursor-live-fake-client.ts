@@ -102,7 +102,8 @@ async function run(): Promise<void> {
     return;
   }
   const first = await post("/v1/messages", body);
-  if (paid) {
+  // In the `--paid-grok` mode the paid model gets a normal reply; in the base check it gets the refusal.
+  if (paid && first.status === CURSOR_ERRORS.not_in_pool.status) {
     // Claude Code retries the refused request (run 12 sent it 3 times). Each try gets the same refusal.
     const failure = CURSOR_ERRORS.not_in_pool;
     const refused = async (response: Response): Promise<void> => {

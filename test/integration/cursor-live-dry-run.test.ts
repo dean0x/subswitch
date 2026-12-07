@@ -153,3 +153,19 @@ it("names the stream check and schema path that refused the CLI output, with no 
   assert.doesNotMatch(JSON.stringify(report), /-1|unused full text|00000000-/);
   assert.equal((await site.trace()).filter(({ kind }) => kind === "-p").length, 1);
 });
+
+it("runs one paid reply on the full paid id with one CLI run in --paid-grok mode", async (t) => {
+  const site = await fixture(t, undefined, ["--paid-grok"]);
+  const code = await site.run();
+  const report = await site.report();
+  assert.equal(code, 0, JSON.stringify(report));
+  assert.deepEqual(report, [
+    { step: "paid_reply", outcome: "passed", cliStarts: { run: 1, "mcp-list": 1, "mcp-enable": 1 },
+      cliExits: [...preflight, exit("run", "under_1k")],
+      claudeRequests: { messages: 0, countTokens: 0 }, usageSource: "result", client: answered, refusals: clean, diagnosis: quiet(1) },
+  ]);
+  const runs = (await site.trace()).filter(({ kind }) => kind === "-p");
+  assert.equal(runs.length, 1);
+  const argv = runs[0]?.argv ?? [];
+  assert.equal(argv[argv.indexOf("--model") + 1], "grok-4.7-high");
+});

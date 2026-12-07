@@ -241,8 +241,8 @@ first and requires `dist/cursor-mcp.js`. Use an existing private evidence folder
 Only the owner runs `--live`, with an active Cursor CLI sign-in. The live mode refuses CI,
 requires a terminal on stdin and stdout, and requires the exact phrase it prints. It then
 starts `claude --version` with the same `PATH` as the steps. If that start fails, the check
-stops with `claude_unavailable` before the cooldown. It then waits 75 s. It refuses a `providers.cursor` user config block and forces `allowPaidModels`
-off in the check's own relay.
+stops with `claude_unavailable` before the cooldown. It then waits 75 s. It refuses a `providers.cursor` user config block. In the default mode, it forces
+`allowPaidModels` off in the check's own relay.
 
 Install Claude Code before the live check. The check starts `claude --print` once per
 step and sends its requests to the loopback relay. The client uses a temporary home and
@@ -312,6 +312,27 @@ The check writes `report.json` in a new folder under the evidence root. Each row
 only the step, outcome, CLI start counts, Claude side request counts, and usage source
 label. The check removes its scratch folder. `--dry-run` skips consent and cooldown.
 It uses a fake Claude Code client and a fake Cursor CLI. It does not establish live behavior.
+
+### Paid mode (`--paid-grok`)
+
+```sh
+npm run probe:cursor -- --live --paid-grok --evidence-root <absolute private folder>
+```
+
+The default mode above refuses paid models. The separate `--paid-grok` mode (founder card
+D-477 A) runs one step, `paid_reply`: one plain turn on the full id `cursor:grok-4.7-high`.
+It allows paid models only in the check's own relay config, for this run. It admits one
+Cursor request and permits one inference run, one `mcp list` and one `mcp enable`. A
+second CLI start or a retried request is refused before the CLI. The run has the same 64 KiB
+prompt cap, 256 KiB stdout cutoff and 90 s deadline. These are local cutoffs of this check.
+They are not provider limits, and they do not limit paid Cursor requests of users. The
+mode requires its own phrase:
+
+```text
+start the Cursor paid check: 1 admitted Claude request, 1 paid CLI run on grok-4.7-high, 1 mcp lists, 1 mcp enables, 256 KiB and 90 s per run, local cutoffs only, no provider limit
+```
+
+The flag is accepted once. `--dry-run --paid-grok` runs the same step with the fakes.
 
 ## Direct backend checks
 

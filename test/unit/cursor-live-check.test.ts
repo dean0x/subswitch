@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
 import { it } from "node:test";
-import { COOLDOWN_MS, LIVE_PHRASE, RUN_TIMEOUT_MS, bodyShape, cappedStarts, claudeReady, clientFacts, exercise, isOpening, stderrClass,
+import { COOLDOWN_MS, LIVE_PHRASE, PAID_LIVE_PHRASE, PAID_START_CAPS, PAID_STEPS, RUN_TIMEOUT_MS, paidProbeConfig,
+  bodyShape, cappedStarts, claudeReady, clientFacts, exercise, isOpening, stderrClass,
   continuationCheck, continuationFact, isReadContinuation, resultTextFact, main, preflight, probeConfig, promptAllowed, readInputCheck, readSchemaOf, type MainIO, type StartCounts,
   type Step } from "../../e2e/gates/cursor-live-check.js";
 import type { NativeProcessResult } from "../../e2e/gates/native-process.js";
@@ -427,4 +428,71 @@ it("records only closed facts of a refused body", () => {
   assert.equal(bodyShape({ stream: "yes", messages: [] }).stream, "other");
   assert.equal(bodyShape({ stream: false }).stream, "false");
   assert.equal(bodyShape({ messages: Array.from({ length: 70 }, () => prompt) }).roles.length, 64);
+});
+
+const paidPhrase = "start the Cursor paid check: 1 admitted Claude request, 1 paid CLI run on grok-4.7-high, 1 mcp lists, " +
+  "1 mcp enables, 256 KiB and 90 s per run, local cutoffs only, no provider limit";
+const paidGates = async (args: readonly string[], phrase: string) => {
+  const seen: unknown[] = [];
+  const code = await main(args, {
+    env: {}, stdinIsTTY: true, stdoutIsTTY: true,
+    ask: async (prompt) => { seen.push(prompt.includes(paidPhrase) ? "ask paid" : "ask base"); return phrase; },
+    clientReady: async () => true, wait: async () => true,
+    out: (line) => { seen.push(line); },
+    run: async (parsed) => { seen.push(parsed); return true; },
+  });
+  return { code, seen };
+};
+
+it("asks for the paid phrase only with --paid-grok and passes the paid mode to the run", async () => {
+  assert.equal(PAID_LIVE_PHRASE, paidPhrase);
+  const paid = await paidGates([...live, "--paid-grok"], paidPhrase);
+  assert.equal(paid.code, 0);
+  assert.deepEqual(paid.seen, ["ask paid", { mode: "live", evidenceRoot: "/private-evidence", paidGrok: true }]);
+  const base = await paidGates(live, LIVE_PHRASE);
+  assert.equal(base.code, 0);
+  assert.deepEqual(base.seen, ["ask base", { mode: "live", evidenceRoot: "/private-evidence", paidGrok: false }]);
+});
+
+it("refuses the base phrase in paid mode and a repeated --paid-grok flag", async () => {
+  const mismatch = await paidGates(["--paid-grok", ...live], LIVE_PHRASE);
+  assert.equal(mismatch.code, 2);
+  assert.deepEqual(mismatch.seen, ["ask paid", JSON.stringify({ success: false, code: "phrase_mismatch" })]);
+  const twice = await paidGates([...live, "--paid-grok", "--paid-grok"], paidPhrase);
+  assert.equal(twice.code, 2);
+  assert.deepEqual(twice.seen, [JSON.stringify({ success: false, code: "invalid_input" })]);
+});
+
+it("permits one paid CLI run and refuses a second before it reaches the runner", () => {
+  assert.deepEqual(PAID_START_CAPS, { run: 1, "mcp-list": 1, "mcp-enable": 1 });
+  const starts: string[] = [];
+  const ledger = cappedStarts({ start: ({ kind }) => { starts.push(kind); return err("run_failed"); } }, () => true, PAID_START_CAPS);
+  const run = { kind: "run", workspace, model: "grok-4.7-high" } as const;
+  ledger.runner.start(run);
+  assert.equal(ledger.capped(), false);
+  ledger.runner.start(run);
+  assert.deepEqual(starts, ["run"]);
+  assert.equal(ledger.capped(), true);
+});
+
+it("allows paid models only in the paid config and keeps the base config refusal", () => {
+  const loaded = load();
+  assert.ok(loaded.ok);
+  const paid = paidProbeConfig(loaded.value.config);
+  assert.equal(paid.providers.cursor.allowPaidModels, true);
+  assert.equal(paid.providers.cursor.requestTimeoutMs, RUN_TIMEOUT_MS);
+  assert.equal(probeConfig(loaded.value.config).providers.cursor.allowPaidModels, false);
+});
+
+it("runs only the paid reply step in paid mode", async () => {
+  const steps: Step[] = [];
+  const report = await exercise(async (step) => {
+    steps.push(step);
+    return { passed: true, claudeRequests: { messages: 0, countTokens: 0 }, client: null, refusals: { auth: 0, relay: 0, first: null, shape: null },
+      diagnosis: { cursorRequests: 1, legEvent: null, replyCheck: null, toolRefusal: null, streamRefusal: null, readInput: null, continuation: null,
+        paidRequests: [] } };
+  }, { counts: () => ({ run: 1, "mcp-list": 1, "mcp-enable": 1 }), capped: () => false, exits: () => [] }, PAID_STEPS);
+  assert.deepEqual(steps, ["paid_reply"]);
+  assert.deepEqual(report.map(({ step, outcome, usageSource }) => ({ step, outcome, usageSource })),
+    [{ step: "paid_reply", outcome: "passed", usageSource: "result" }]);
 });
