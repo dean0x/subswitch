@@ -160,6 +160,9 @@ interface CaseFacts {
   toolTurnIsError?: boolean;
 }
 type CaseRecord = CaseFacts & { readonly name: CaseName; readonly result: "pass" | "fail" };
+type TraceSource = "gate" | "codex" | "injector" | "fallback_event" | "complete_event";
+const MAX_TRACE = 40;
+const FAKE_NOTE = /^fake-client (status=[0-9]{3}|error=[A-Za-z]{1,40})$/;
 export class Transcript {
   refused = false;
   readonly rows: RouteRow[];
@@ -184,10 +187,13 @@ export class Transcript {
   }
 
   accept(body: Buffer): boolean {
-    if (this.refused || this.step >= this.plan.steps.length - 1 || this.rows.length !== this.step + 1 || !this.reasonsComplete()) return false;
+    if (this.refused || this.step >= this.plan.steps.length - 1 || this.rows.length !== this.step + 1 || !this.reasonsComplete()) {
+      this.note("request_out_of_order");
+      return false;
+    }
     const key = probeKey(objectFromJson(body.toString(), MAX_BODY), this.step + 1, this.folder, this.plan);
     const freshTextTurn = this.plan.name === "triggers" && this.step === 1;
-    if (key === undefined || (this.key !== undefined && (key === this.key) === freshTextTurn)) return false;
+    if (key === undefined || (this.key !== undefined && (key === this.key) === freshTextTurn)) { this.note("body_refused"); return false; }
     this.key = key;
     this.step += 1;
     this.reasonIndex = 0;
@@ -196,18 +202,38 @@ export class Transcript {
   }
 
   admit = (leg: Leg): boolean => {
-    if (this.refused || this.dispatched || leg !== this.plan.steps[this.step]?.leg) return false;
+    if (this.refused || this.dispatched || leg !== this.plan.steps[this.step]?.leg) { this.note(`admit_refused:${leg}`); return false; }
     this.dispatched = true;
     return true;
   };
 
-  refuse = (): void => { this.refused = true; };
+  refuse = (source: TraceSource): void => {
+    if (!this.refused) this.note(`refused:${source}`);
+    this.refused = true;
+  };
+
+  /** A bounded failure trace. It holds only fixed names, catalog routes and numbers: no paths, prompts or credentials. */
+  trace(): string {
+    return [...this.notes, ...(this.dropped > 0 ? [`dropped=${this.dropped}`] : [])].join(" ") || "none";
+  }
+
+  private readonly notes: string[] = [];
+  private dropped = 0;
+  private note(entry: string): void {
+    if (this.notes.length < MAX_TRACE) this.notes.push(`step${this.step}:${entry}`);
+    else this.dropped += 1;
+  }
 
   readonly logger: Logger = { log: (_level, event, fields) => {
+    // Health polls are not part of the probe turns.
+    if (event !== "request_complete" || fields?.path === "/v1/messages") {
+      const values = [fields?.route, fields?.status, fields?.attemptOrder, fields?.fallbackReason].filter(value => value !== undefined);
+      this.note([event, ...values].join(","));
+    }
     const step = this.plan.steps[this.step];
     if (event === "model_fallback") {
       const expected = step?.reasons?.[this.reasonIndex];
-      if (expected === undefined || fields?.fallbackReason !== expected || fields.route !== "anthropic") { this.refuse(); return; }
+      if (expected === undefined || fields?.fallbackReason !== expected || fields.route !== "anthropic") { this.refuse("fallback_event"); return; }
       this.reasons.push(expected);
       this.reasonIndex += 1;
     }
@@ -217,7 +243,7 @@ export class Transcript {
     const validStatus = fields.status === 200 || (this.plan.name === "triggers" && this.step === 1 && fields.status === 400);
     if (step === undefined || !this.dispatched || this.rows.length !== this.step || !validStatus || fields.route !== expectedRoute ||
         fields.model !== this.plan.source || fields.attemptOrder !== step.attempt || fields.fallbackTo !== fallbackTo) {
-      this.refuse();
+      this.refuse("complete_event");
       return;
     }
     this.rows.push({ route: expectedRoute, model: fields.model, status: fields.status, attemptOrder: fields.attemptOrder,
@@ -230,13 +256,13 @@ function codexTransport(send: typeof fetch, transcript: Transcript, take: Take, 
   return async (url, init) => {
     if (url !== `${CODEX_BASE}/responses` || init?.method !== "POST" || signal.aborted || init.signal?.aborted ||
         !transcript.admit("codex") || !take("codex")) {
-      transcript.refuse();
+      transcript.refuse("codex");
       return new Response(null, { status: 502 });
     }
     const response = await send(url, { ...init, redirect: "error", signal: init.signal ? AbortSignal.any([signal, init.signal]) : signal })
       .catch(() => undefined);
     if (response?.ok) return response;
-    transcript.refuse();
+    transcript.refuse("codex");
     await response?.body?.cancel().catch(() => undefined);
     // Keep 401 out of the provider's refresh path.
     return new Response(null, { status: 502 });
@@ -262,7 +288,7 @@ function protectRelay(server: Server, proof: string): boolean {
 export function clientGate(forward: ReturnType<typeof forwarder>, authorization: string, proof: string, transcript: Transcript,
   signal: AbortSignal) {
   const server = createServer({ requestTimeout: 10_000, maxHeaderSize: 16 * 1024 }, (req, res) => {
-    const reject = () => { transcript.refuse(); if (!res.destroyed) res.writeHead(400, { connection: "close" }).end(); };
+    const reject = () => { transcript.refuse("gate"); if (!res.destroyed) res.writeHead(400, { connection: "close" }).end(); };
     if (signal.aborted || req.method !== "POST" || req.headers.authorization !== authorization || req.headers["x-api-key"] !== undefined) {
       reject();
       return;
@@ -335,18 +361,26 @@ async function checkTurns(folder: ClientFolder, home: string, port: number, rela
     }
     const validExit = child.code === 0 || (expectedError && child.code === 1);
     if (!validExit || child.failure !== undefined || child.signal !== null || result?.["is_error"] !== expectedError ||
-        transcript.refused || transcript.rows.length !== turn + 2) { out(`Turn ${turn + 1} did not pass.`); return false; }
+        transcript.refused || transcript.rows.length !== turn + 2) {
+      // Only the dry child writes these fixed lines. A native child's stderr stays unread.
+      const notes = mode === "dry-run" ? child.stderr.split("\n").filter(line => FAKE_NOTE.test(line)).slice(0, 8) : [];
+      out(`Turn ${turn + 1} did not pass: exit=${child.code ?? "none"} signal=${child.signal ?? "none"} ` +
+        `failure=${child.failure ?? "none"} is_error=${String(result?.["is_error"] ?? "none")} refused=${transcript.refused} ` +
+        `rows=${transcript.rows.length} child=${notes.join(",") || "none"}.`);
+      return false;
+    }
   }
   return transcript.complete();
 }
 
 async function exercise(args: LiveArguments, scratch: string, plan: CasePlan, facts: CaseFacts, signal: AbortSignal,
   out: Output, dryAnthropic?: RequestListener): Promise<boolean> {
+  const stop = (stage: string): false => { out(`Setup stopped at ${stage}.`); return false; };
   const path = await prepareClientFolder(scratch, REPO);
-  if (!path.ok) return false;
+  if (!path.ok) return stop("folder");
   const packagePath = join(path.value, "package.json");
   const firstLine = (await readFile(packagePath, "utf8")).split("\n", 1)[0];
-  if (firstLine === undefined || firstLine.length > 128) return false;
+  if (firstLine === undefined || firstLine.length > 128) return stop("folder");
   const nonce = randomUUID();
   const folder: ClientFolder = { path: path.value, packagePath, firstLine, prompts: [
     `Check ${nonce}. Use Read once on ./package.json with offset 1 and limit 1. Then reply with OK.`,
@@ -360,11 +394,11 @@ async function exercise(args: LiveArguments, scratch: string, plan: CasePlan, fa
   const access = randomUUID();
   if (!live) await writeFile(authFile, JSON.stringify({ tokens: { access_token: access, account_id: "dry-run", refresh_token: randomUUID() } }),
     { mode: 0o600, flag: "wx" });
-  if (!(await lstat(authFile)).isFile()) return false;
+  if (!(await lstat(authFile)).isFile()) return stop("auth_file");
   const token = `sk-ant-oat01-${randomUUID()}`;
   const authorization = `Bearer ${token}`;
   const upstreamAuth = live ? (await probeHeaders({ provider: "claude", auth: "subscription" }))["authorization"] : undefined;
-  if (live && (upstreamAuth === undefined || !/^Bearer [a-zA-Z0-9._-]{1,4096}$/.test(upstreamAuth))) return false;
+  if (live && (upstreamAuth === undefined || !/^Bearer [a-zA-Z0-9._-]{1,4096}$/.test(upstreamAuth))) return stop("upstream_auth");
 
   const transcript = new Transcript(folder, plan, facts);
   const take = upstreamBudget();
@@ -372,7 +406,7 @@ async function exercise(args: LiveArguments, scratch: string, plan: CasePlan, fa
   const injectorPort = await freePort();
   const port = await freePort();
   const relayPort = await freePort();
-  if (new Set([injectorPort, relayPort, port, DEFAULT_PORT]).size !== 4) return false;
+  if (new Set([injectorPort, relayPort, port, DEFAULT_PORT]).size !== 4) return stop("ports");
   const configPath = join(scratch, "relay.json");
   await writeFile(configPath, JSON.stringify({ port: relayPort, anthropic: { baseUrl: loopback(injectorPort) },
     codexIngress: { enabled: false }, limits: { maxBufferedBodyBytes: MAX_BODY }, providers: { codex: { authFile, baseUrl: CODEX_BASE } },
@@ -382,17 +416,17 @@ async function exercise(args: LiveArguments, scratch: string, plan: CasePlan, fa
     } },
   }), { mode: 0o600, flag: "wx" });
   const config = loadConfig({ env: {}, configPath, globalConfigPath: false });
-  if (!config.ok) return false;
+  if (!config.ok) return stop("config");
   const deps = buildDeps(config.value.config, transcript.logger, { providerDeps: { codex: {
     fetch: codexTransport(live ? fetch : fakeCodex(access, folder), transcript, take, signal),
   } } });
-  if (!deps.ok) return false;
+  if (!deps.ok) return stop("deps");
   const relay = createProxyServer(deps.value);
   const gate = clientGate(forwarder(loopback(relayPort)), authorization, proof, transcript, signal);
   const upstream = live ? forwarder(ANTHROPIC_BASE) : undefined;
   const dryForward = dryAnthropic ?? anthropicStub(() => {}, "Dry reply", "Messages only");
   const injector = limitInjector({ status: plan.status, retryAfter: live ? 25 : 1, signal, take,
-    admit: transcript.admit, refuse: transcript.refuse,
+    admit: transcript.admit, refuse: () => transcript.refuse("injector"),
     ...(plan.claudeModel === undefined ? {} : { rewrite: { model: plan.claudeModel, maxBytes: MAX_BODY } }),
     authorized: req => req.headers.authorization === authorization && req.headers[PRIVATE_HEADER] === proof,
     forward: upstream === undefined || upstreamAuth === undefined ? (req, res) => dryForward(req, res)
@@ -400,16 +434,18 @@ async function exercise(args: LiveArguments, scratch: string, plan: CasePlan, fa
         [...filterRawHeaders(req.rawHeaders, PROBE_AUTH_HEADERS), "authorization", upstreamAuth]),
   });
   try {
-    if (!protectRelay(relay, proof)) return false;
-    for (const [server, listenPort] of [[injector, injectorPort], [relay, relayPort], [gate, port]] as const) {
-      if (signal.aborted || !(await listenServer(server, listenPort, HOST)).ok) return false;
+    if (!protectRelay(relay, proof)) return stop("relay_guard");
+    for (const [name, server, listenPort] of [["injector", injector, injectorPort], ["relay", relay, relayPort], ["gate", gate, port]] as const) {
+      if (signal.aborted || !(await listenServer(server, listenPort, HOST)).ok) return stop(`listen_${name}`);
     }
   if (plan.claudeModel !== undefined) {
     const rule = await readHealth(relayPort, proof, AbortSignal.any([signal, AbortSignal.timeout(5000)]), plan);
-    if (rule?.claudeModel !== plan.claudeModel) return false;
+    if (rule?.claudeModel !== plan.claudeModel) return stop("health");
     facts.claudeModel = rule.claudeModel;
   }
-  return await checkTurns(folder, home, port, relayPort, token, args.mode, transcript, proof, signal, out, plan, facts);
+  const passed = await checkTurns(folder, home, port, relayPort, token, args.mode, transcript, proof, signal, out, plan, facts);
+  if (!passed) out(`Trace: ${transcript.trace()}.`);
+  return passed;
 } finally {
     await close(gate);
     await close(relay);
@@ -507,6 +543,7 @@ async function fakeClient(args: readonly string[]): Promise<number> {
       headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
       body: JSON.stringify({ model: plan.source, max_tokens: 64, system: "Dry fallback probe.", messages: history }) });
     status = reply.status;
+    process.stderr.write(`fake-client status=${status}\n`);
     const text = await reply.text();
     const message = reply.ok ? objectFromJson(text) : undefined;
     if (!Array.isArray(message?.["content"])) return undefined;
@@ -534,7 +571,10 @@ async function fakeClient(args: readonly string[]): Promise<number> {
 }
 
 async function cli(args: readonly string[], out: Output): Promise<number> {
-  if (args[0] === "--fake-client") return fakeClient(args.slice(1)).catch(() => 1);
+  if (args[0] === "--fake-client") return fakeClient(args.slice(1)).catch((error: unknown) => {
+    process.stderr.write(`fake-client error=${error instanceof Error && /^[A-Za-z]{1,40}$/.test(error.name) ? error.name : "other"}\n`);
+    return 1;
+  });
   if (args[0] === "--capture" && args.length === 3 && args[1]?.startsWith("/") && args[2]?.startsWith("/")) {
     const captured = await captureLimit(args[1], args[2]);
     out(`Limit capture: ${captured}.`);
