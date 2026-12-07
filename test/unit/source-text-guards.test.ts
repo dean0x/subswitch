@@ -684,15 +684,17 @@ describe("source-text guards: public text", () => {
   });
 });
 
-// G12: each assert.ok or assert call in e2e/gates gives a fixed message.
+// G12: each assert.ok or assert call in src/ and e2e/gates gives a fixed message.
 //
 //   Background: without a message, Node 22.15 makes the assert.ok message from the source text.
 //   It reads the file at the stack position and parses it again and again with acorn. For the Cursor
 //   fake client, which tsx runs, this parse did not end within 30 s, so the client did not exit and the
 //   byte-cap dry run timed out on Node 22.15.0 in CI. Node 22.22 and 24.22 do not parse the file.
+//   The package supports Node ^22.15.0, so a failed product assert without a message can stop the relay
+//   for users on that version.
 //
-//   Mutation that proves it: remove the message from one assert.ok call in a gate file and this test
-//   goes RED. Put the message back and it returns GREEN.
+//   Mutation that proves it: remove the message from one assert call in src/ or a gate file and this
+//   test goes RED. Put the message back and it returns GREEN.
 const ASSERT_CALL = /(?<![\w$.])assert(?:\.ok)?\s*\(/g;
 const OPENERS: Readonly<Record<string, string>> = { "(": ")", "[": "]", "{": "}" };
 /** A "/" after one of these characters (or at the start) opens a regex literal, not a division. */
@@ -746,12 +748,13 @@ const assertsWithoutMessage = (text: string): number[] => [...text.matchAll(ASSE
   .filter((match) => hasMessage(text, match.index + match[0].length - 1) !== true)
   .map((match) => text.slice(0, match.index).split("\n").length);
 
-describe("source-text guards: gate asserts", () => {
-  it("G12: each assert.ok call in e2e/gates gives a fixed message", () => {
-    const files = globSync("e2e/gates/**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: REPO_DIR });
-    const client = "e2e/gates/cursor-live-fake-client.ts";
-    assert.ok(files.includes(client), `The search must find ${client}`);
-    assert.ok([...readRepo(client).matchAll(ASSERT_CALL)].length >= 8, `The scan must find the assert.ok calls in ${client}`);
+describe("source-text guards: assert messages", () => {
+  it("G12: each assert.ok call in src/ and e2e/gates gives a fixed message", () => {
+    const files = globSync(["src/**/*.{ts,mts,cts,js,mjs,cjs}", "e2e/gates/**/*.{ts,mts,cts,js,mjs,cjs}"], { cwd: REPO_DIR });
+    for (const [file, calls] of [["e2e/gates/cursor-live-fake-client.ts", 8], ["src/reasoning-cache.ts", 5]] as const) {
+      assert.ok(files.includes(file), `The search must find ${file}`);
+      assert.ok([...readRepo(file).matchAll(ASSERT_CALL)].length >= calls, `The scan must find the assert calls in ${file}`);
+    }
     const found = files.flatMap((file) => assertsWithoutMessage(readRepo(file)).map((line) => `${file}:${line}`));
     assert.deepEqual(found, [], "Give each of these assert.ok calls a fixed message");
   });
