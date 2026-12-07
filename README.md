@@ -272,7 +272,7 @@ An older relay refuses a config file with this key.
 | Cursor | Cursor signed-out fallback not verified live. The signed-out test found no specific sign-out signal in the run output. The relay does not switch on a Cursor failure. |
 
 A token service limit (HTTP 429) or timeout (HTTP 408) does not mean the sign-in has ended.
-The relay does not switch on HTTP 403 or after it starts the client reply.
+An HTTP 403 from the model call does not cause a switch. The relay never switches after it starts the client reply.
 Only complete Claude Code `/v1/messages` requests within `limits.maxBufferedBodyBytes` can switch.
 The switch does not apply to `count_tokens`, a primary-rule hop, or the Codex client ingress.
 A duplicate key on the message path stops the switch. The client gets the normal provider reply.
