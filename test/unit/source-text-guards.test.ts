@@ -22,7 +22,7 @@ import { globSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join, dirname } from "node:path";
 import { homedir } from "node:os";
-import { GEMINI_TERMS, GEMINI_USER_AGENT } from "../../src/gemini-constants.js";
+import { GEMINI_USER_AGENT } from "../../src/gemini-constants.js";
 import { PROVIDER_IDS } from "../../src/models.js";
 
 const SRC_DIR = join(dirname(fileURLToPath(import.meta.url)), "../../src");
@@ -563,16 +563,25 @@ it("uses the User-Agent from the agy 1.5.20 capture", () => {
     "antigravity/cli/1.5.20 (aidev_client; os_type=darwin; arch=arm64; cl=1031873201; auth_method=consumer)");
 });
 
-it("TP-41: the Gemini terms sentence appears once in source and once in the README", () => {
-  const prefix = "Google's terms do not allow third-party tools such as Subswitch";
-  const occurrences = (text: string) => text.split(prefix).length - 1;
-  const matches = globSync("**/*.ts", { cwd: SRC_DIR }).flatMap((file) =>
-    Array<string>(occurrences(readSrc(file))).fill(file));
-  assert.deepEqual(matches, ["gemini-constants.ts"]);
-  assert.equal(occurrences(readRepo("README.md")), 1);
-  assert.equal(readRepo("README.md").split(GEMINI_TERMS).length - 1, 1);
-  const docs = globSync(["*.md", "docs/**/*.md", "e2e/**/*.md", ".github/**/*.md", ".devflow/features/**/*.md"], { cwd: REPO_DIR });
-  assert.deepEqual(docs.filter((file) => file !== "README.md" && occurrences(readRepo(file)) > 0), []);
+it("TP-98: source files and current docs omit the Gemini terms sentence", () => {
+  const prefix = "Google's terms do not allow third-party tools";
+  const files = globSync([
+    "{src,e2e,scripts}/**/*.{ts,mts,cts,js,mjs,cjs,sh}",
+    "*.md", "{docs,e2e,.github,.devflow/features,.release,.claude}/**/*.md",
+  ], { cwd: REPO_DIR });
+  assert.ok(files.includes("src/gemini-constants.ts") && files.includes("README.md"));
+  assert.deepEqual(files.filter((file) => {
+    const text = readRepo(file);
+    const currentText = file === "CHANGELOG.md" ? text.split(/^## \[\d/m, 1)[0] ?? "" : text;
+    return currentText.includes(prefix);
+  }), []);
+});
+
+it("TP-98: the README Gemini section states what data goes to Google", () => {
+  const section = readRepo("README.md").split("\n## Gemini (agy sign-in)\n")[1]?.split("\n## ")[0] ?? "";
+  assert.ok(section.split("\n").includes(
+    "Each Gemini request sends the conversation to Google: the system prompt, the messages, the tool definitions and the tool results. Google's terms and data policies apply to this data.",
+  ));
 });
 
 // G5: only the Cursor native child receives the loopback URL and in-memory admission value.
@@ -672,5 +681,93 @@ describe("source-text guards: public text", () => {
     assert.equal(privateText("built in /srv/build/work/x", ["/srv/build"]), true);
     assert.equal(privateText("built in /srv/build/work/x", []), false);
     assert.ok(machinePaths().includes(dirname(REPO_DIR)) || dirname(REPO_DIR).split("/").filter(Boolean).length < 2);
+  });
+});
+
+// G12: each assert.ok or assert call in src/ and e2e/gates gives a fixed message.
+//
+//   Background: without a message, Node 22.15 makes the assert.ok message from the source text.
+//   It reads the file at the stack position and parses it again and again with acorn. For the Cursor
+//   fake client, which tsx runs, this parse did not end within 30 s, so the client did not exit and the
+//   byte-cap dry run timed out on Node 22.15.0 in CI. Node 22.22 and 24.22 do not parse the file.
+//   The package supports Node ^22.15.0, so a failed product assert without a message can stop the relay
+//   for users on that version.
+//
+//   Mutation that proves it: remove the message from one assert call in src/ or a gate file and this
+//   test goes RED. Put the message back and it returns GREEN.
+const ASSERT_CALL = /(?<![\w$.])assert(?:\.ok)?\s*\(/g;
+const OPENERS: Readonly<Record<string, string>> = { "(": ")", "[": "]", "{": "}" };
+/** A "/" after one of these characters (or at the start) opens a regex literal, not a division. */
+const REGEX_PREFIX = /[(,=:[!&|?{};]$|^$/;
+
+/** The index of the last character of the string, template or regex literal that starts at `start`. */
+const literalEnd = (text: string, start: number): number => {
+  const quote = text[start];
+  let inClass = false;
+  for (let i = start + 1; i < text.length; i++) {
+    const char = text[i];
+    if (char === "\\") { i++; continue; }
+    if (quote === "/") {
+      if (char === "[") inClass = true;
+      else if (char === "]") inClass = false;
+      else if (char === "/" && !inClass) return i;
+      continue;
+    }
+    if (char === quote) return i;
+  }
+  return text.length;
+};
+
+/** True when the call whose "(" is at `open` has two or more non-empty top-level arguments; undefined when it does not close. */
+const hasMessage = (text: string, open: number): boolean | undefined => {
+  const closers: string[] = [];
+  let args = 0;
+  let filled = false;
+  for (let i = open; i < text.length; i++) {
+    const char = text[i] ?? "";
+    const next = text[i + 1];
+    if (char === "/" && next === "/") { i = text.indexOf("\n", i); if (i < 0) return undefined; continue; }
+    if (char === "/" && next === "*") { i = text.indexOf("*/", i + 2) + 1; if (i <= 0) return undefined; continue; }
+    if (closers.length === 1 && char === ",") { if (filled) args++; filled = false; continue; }
+    if (closers.length === 1 && char === ")") return args + (filled ? 1 : 0) >= 2;
+    if (i > open && char.trim() !== "") filled = true;
+    if (char === '"' || char === "'" || char === "`" ||
+      (char === "/" && REGEX_PREFIX.test(text.slice(open, i).trimEnd().slice(-1)))) {
+      i = literalEnd(text, i);
+      continue;
+    }
+    const closer = OPENERS[char];
+    if (closer !== undefined) closers.push(closer);
+    else if (char === closers.at(-1)) closers.pop();
+  }
+  return undefined;
+};
+
+/** The line numbers of the assert.ok or assert calls in `text` that give no message or do not close. */
+const assertsWithoutMessage = (text: string): number[] => [...text.matchAll(ASSERT_CALL)]
+  .filter((match) => hasMessage(text, match.index + match[0].length - 1) !== true)
+  .map((match) => text.slice(0, match.index).split("\n").length);
+
+describe("source-text guards: assert messages", () => {
+  it("G12: each assert.ok call in src/ and e2e/gates gives a fixed message", () => {
+    const files = globSync(["src/**/*.{ts,mts,cts,js,mjs,cjs}", "e2e/gates/**/*.{ts,mts,cts,js,mjs,cjs}"], { cwd: REPO_DIR });
+    for (const [file, calls] of [["e2e/gates/cursor-live-fake-client.ts", 8], ["src/reasoning-cache.ts", 5]] as const) {
+      assert.ok(files.includes(file), `The search must find ${file}`);
+      assert.ok([...readRepo(file).matchAll(ASSERT_CALL)].length >= calls, `The scan must find the assert calls in ${file}`);
+    }
+    const found = files.flatMap((file) => assertsWithoutMessage(readRepo(file)).map((line) => `${file}:${line}`));
+    assert.deepEqual(found, [], "Give each of these assert.ok calls a fixed message");
+  });
+
+  it("G12 positive control: the scan finds a call without a message and accepts a call with one", () => {
+    for (const text of ["assert.ok(a);", "assert(a && b);", "assert.ok(f(a, b));", "assert.ok(/^\\d{1,5}$/.test(x));",
+      'assert.ok(s.includes("a, b"));', "assert.ok(`${a}, ${b}`);", "assert.ok([a, b].includes(c));", "assert.ok(a,);",
+      "assert.ok(a // why, not a message\n);", "assert.ok(a"]) {
+      assert.deepEqual(assertsWithoutMessage(text), [1], text);
+    }
+    for (const text of ['assert.ok(a, "m");', 'assert(a && b, "m");', 'assert.ok(/\\(/.test(x), "m");', "assert.ok(f(a, b), `m`);",
+      'assert.ok(\n  a,\n  "m",\n);', 'assert.ok(x / 2 > 1, "m");', 'assert.equal(a, b); notassert(a); x.assert(a);']) {
+      assert.deepEqual(assertsWithoutMessage(text), [], text);
+    }
   });
 });

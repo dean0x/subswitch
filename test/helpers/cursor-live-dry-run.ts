@@ -11,7 +11,7 @@ import { writeFakeCursorAgent } from "./cursor-fake-agent.js";
 export const answered = { failure: null, code: 0, signal: null, answer: "result" };
 export const refusalScenarios = ["auth", "endpoint", "loopback_cap", "claude_cap", "after_stop", "body"] as const;
 type ClientScenario = (typeof refusalScenarios)[number] | "paid-cap";
-type Variant = "builtin" | "extra-read" | "read-input" | "read-type" | "read-path" | "read-extra" | ClientScenario;
+type Variant = "builtin" | "builtin-self-exit" | "extra-read" | "read-input" | "read-type" | "read-path" | "read-extra" | "reply-bytes" | ClientScenario;
 const isClientScenario = (variant: Variant): variant is ClientScenario =>
   variant === "paid-cap" || refusalScenarios.some((reason) => reason === variant);
 const READ_INPUTS: Readonly<Partial<Record<Variant, Record<string, unknown>>>> = {
@@ -30,10 +30,18 @@ export const fixture = async (t: TestContext, variant?: Variant) => {
   const evidence = join(root, "evidence");
   await mkdir(evidence, { mode: 0o700 });
   const sessionId = "00000000-0000-4000-8000-000000000002";
+  const builtin = variant === "builtin" || variant === "builtin-self-exit";
   const binary = await writeFakeCursorAgent(root, { runs: {
-    [plain]: { events: variant === "builtin" ? [init, tool("readToolCall", "fixture-read"),
+    [plain]: { events: builtin ? [init, tool("readToolCall", "fixture-read"),
       tool("readToolCall", "fixture-read", {}, { error: { errorMessage: "Permission denied" } }), assistant("ready"), result]
-      : [init, assistant("ready"), result] },
+      : [init, assistant("ready"), result],
+      // A real CLI does not end at a tool event. Keep the run open, so the stop and the exit come in a fixed order.
+      ...(variant === "builtin" ? { untilStop: true } : {}),
+      ...(variant === "builtin-self-exit" ? { hold: true } : {}),
+      // Leave a write pending when the gate stops the run. Each line stays below the parser limit.
+      ...(variant === "reply-bytes" ? {
+        hold: true, stdout: `${" ".repeat(1023)}\n`.repeat(1024), termStdout: "\n", traceTermStdout: true,
+      } : {}) },
     [ask.slice(-128)]: variant === "after_stop" ? { events: [init, assistant("ready")], hold: true } : {
       sessionId, events: [init,
         liveTool("mcpToolCall", "fixture-request", mcp("Read", (variant === undefined ? undefined : READ_INPUTS[variant]) ??

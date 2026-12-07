@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
+import { PassThrough } from "node:stream";
 import { it } from "node:test";
-import { COOLDOWN_MS, LIVE_PHRASE, RUN_TIMEOUT_MS, bodyShape, cappedStarts, claudeReady, clientFacts, exercise, isOpening,
+import { COOLDOWN_MS, LIVE_PHRASE, RUN_TIMEOUT_MS, bodyShape, cappedStarts, claudeReady, clientFacts, exercise, isOpening, stderrClass,
   continuationCheck, continuationFact, isReadContinuation, resultTextFact, main, preflight, probeConfig, promptAllowed, readInputCheck, readSchemaOf, type MainIO, type StartCounts,
   type Step } from "../../e2e/gates/cursor-live-check.js";
 import type { NativeProcessResult } from "../../e2e/gates/native-process.js";
 import { loadConfig } from "../../src/config.js";
 import type { CursorArgv, WorkspaceDir } from "../../src/cursor-runner.js";
-import { err } from "../../src/result.js";
+import { err, ok } from "../../src/result.js";
 
 const live = ["--live", "--evidence-root", "/private-evidence"];
 const gates = async (overrides: Partial<MainIO>, { phrase = LIVE_PHRASE, ready = true } = {}) => {
@@ -77,8 +78,10 @@ it("keeps only closed client facts, never client text", () => {
     { failure: null, code: null, signal: "SIGTERM", answer: "none" });
 });
 
-it("checks the phrase, checks the version, waits for the cooldown, then runs", async () => {
-  const { code, seen } = await gates({});
+it("checks the exact phrase, checks the version, waits for the cooldown, then runs", async () => {
+  const phrase = "start the Cursor live check: 7 admitted Claude requests, 3 CLI runs, 3 mcp lists, 2 mcp enables, " +
+    "256 KiB and 90 s per run, no paid models";
+  const { code, seen } = await gates({}, { phrase });
   assert.equal(code, 0);
   assert.deepEqual(seen, ["ask", "version", COOLDOWN_MS, "ran"]);
 });
@@ -109,6 +112,53 @@ it("refuses actual rendered prompt bytes only above 64 KiB", () => {
 });
 
 const workspace = { cwd: "/fixture", configDir: "/fixture" } as WorkspaceDir;
+const replyLimit = 256 * 1024;
+const startRun = () => {
+  const stdout = new PassThrough();
+  let kills = 0;
+  const runner = cappedStarts({ start: () => ok({ stdout, stdin: new PassThrough(),
+    stderr: Promise.resolve(ok(Buffer.alloc(0))), exited: new Promise(() => {}), killGroup: () => { kills++; } }) }).runner;
+  const run = runner.start({ kind: "run", workspace, model: "composer-2.5" });
+  assert.ok(run.ok);
+  return { stdout, reply: run.value.stdout, kills: () => kills };
+};
+
+for (const [name, chunks] of [
+  ["a multibyte chunk after the last allowed byte", ["é".repeat(replyLimit / 2), "é"]],
+  ["an oversized first chunk", ["x".repeat(replyLimit + 1)]],
+] as const) {
+  it(`cancels a run on ${name}`, async () => {
+    const { stdout, reply, kills } = startRun();
+    const seen: Buffer[] = [];
+    reply.on("data", (chunk: Buffer) => seen.push(chunk));
+    const error = new Promise<Error | undefined>((resolve) => {
+      reply.once("error", resolve);
+      reply.once("end", () => resolve(undefined));
+    });
+    for (const chunk of chunks) stdout.write(chunk);
+    stdout.end();
+    assert.equal((await error)?.message, "reply_bytes");
+    assert.equal(kills(), 1);
+    assert.equal(Buffer.concat(seen).byteLength, chunks.length === 2 ? replyLimit : 0);
+  });
+}
+
+it("cancels a silent run at 90 seconds", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { stdout, reply, kills } = startRun();
+  const error = new Promise<Error | undefined>((resolve) => {
+    reply.once("error", resolve);
+    reply.once("end", () => resolve(undefined));
+  });
+  reply.resume();
+  t.mock.timers.tick(89_999);
+  assert.equal(kills(), 0);
+  t.mock.timers.tick(1);
+  stdout.end();
+  assert.equal((await error)?.message, "reply_timeout");
+  assert.equal(kills(), 1);
+});
+
 const forms: readonly (readonly [CursorArgv, number])[] = [
   [{ kind: "run", workspace, model: "composer-2.5" }, 3], [{ kind: "mcp-list" }, 3], [{ kind: "mcp-enable", workspace }, 2],
 ];
@@ -128,6 +178,37 @@ it("charges no CLI starts when the paid step tries to start a command", () => {
   assert.deepEqual(ledger.runner.start({ kind: "mcp-list" }), err("run_failed"));
   assert.deepEqual(ledger.counts(), { run: 0, "mcp-list": 0, "mcp-enable": 0 });
   assert.equal(ledger.capped(), true);
+});
+
+for (const [text, expected] of [
+  ["", "empty"],
+  ["Cannot use this model: composer-2.5. Available models: auto", "unknown_model"],
+  ["Authentication required. Please run 'agent login' first.", "sign_in"],
+  ["You are not logged in.", "sign_in"],
+  ["Error: Unauthorized", "sign_in"],
+  ["You have reached your usage limit.", "usage_limit"],
+  ["Error: something broke", "other"],
+] as const) {
+  it(`classes CLI stderr ${JSON.stringify(text.slice(0, 24))} as ${expected}`, () => {
+    assert.equal(stderrClass(Buffer.from(text)), expected);
+  });
+}
+
+it("records closed exit facts of each CLI process and no CLI text", async () => {
+  const secret = "token-like-value-0123456789";
+  const ledger = cappedStarts({ start: ({ kind }) => ok({ stdout: new PassThrough(), stdin: new PassThrough(),
+    stderr: Promise.resolve(ok(Buffer.from(kind === "run" ? `Authentication required ${secret}` : ""))),
+    exited: Promise.resolve(kind === "run" ? ok({ code: 1, signal: null }) : err("timeout" as const)), killGroup: () => {} }) });
+  const run = ledger.runner.start({ kind: "run", workspace, model: "composer-2.5" });
+  assert.ok(run.ok);
+  run.value.stdout.resume();
+  assert.ok(ledger.runner.start({ kind: "mcp-list" }).ok);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(ledger.exits(), [
+    { kind: "run", failure: null, code: 1, signal: null, stdout: "empty", stderr: "sign_in" },
+    { kind: "mcp-list", failure: "timeout", code: null, signal: null, stdout: "not_metered", stderr: "empty" },
+  ]);
+  assert.equal(JSON.stringify(ledger.exits()).includes(secret), false);
 });
 
 it("never retries or continues after a failed step", async () => {
@@ -156,7 +237,7 @@ it("refuses a paid step that changes any CLI count", async () => {
     if (step === "paid_refusal") counts = { ...counts, "mcp-list": 3 };
     return { passed: true, claudeRequests: { messages: 0, countTokens: 0 }, client: null, refusals: { auth: 0, relay: 0, first: null, shape: null },
       diagnosis: { cursorRequests: 1, legEvent: null, replyCheck: null, toolRefusal: null, readInput: null, continuation: null, paidRequests: [] } };
-  }, { counts: () => counts, capped: () => false });
+  }, { counts: () => counts, capped: () => false, exits: () => [] });
   assert.deepEqual(steps, ["plain_stream", "tool_round_trip", "paid_refusal"]);
   assert.equal(report[2]?.outcome, "paid_counts_changed");
 });

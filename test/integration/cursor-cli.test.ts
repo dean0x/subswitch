@@ -9,13 +9,15 @@ import { startRelayChild } from "../helpers/relay-child.js";
 const scenario = {
   "--version": { stdout: "2026.11.29 Fixture build\n" },
   status: { stdout: "Unparsed fixture status\n" },
-  models: { stdout: "Available models\n\ncomposer-2.5 - ​Fixture label\ncursor-grok-4.7-high - Fixture paid label\n\nTip: Fixture tip\n" },
+  models: { stdout: "Available models\n\ncomposer-2.5 - ​Fixture label\ncomposer-2.5-fast - Fixture paid label\ncursor-grok-4.5-high - Fixture label\ncursor-grok-4.7-high - Fixture paid label\n\nTip: Fixture tip\n" },
 };
 
-const setup = async (t: TestContext) => {
+const paidOnlyCatalog = "Available models\n\ncomposer-2.5-fast - Fixture paid label\ncursor-grok-4.7-high - Fixture paid label\n\nTip: Fixture tip\n";
+
+const setup = async (t: TestContext, catalog = scenario.models.stdout) => {
   const folders = await cliChildFolders();
   t.after(() => rm(folders.home, { recursive: true, force: true }));
-  const binaryPath = await writeFakeCursorAgent(folders.home, scenario);
+  const binaryPath = await writeFakeCursorAgent(folders.home, { ...scenario, models: { stdout: catalog } });
   return { folders, binaryPath, state: join(folders.cacheHome, "subswitch") };
 };
 
@@ -50,7 +52,9 @@ for (const command of ["doctor", "models"] as const) {
     assert.ok(optedIn.includes(`fs.lstatSync ${candidate}`), "Record PATH discovery with the block");
     assert.ok(optedIn.includes(`fs/promises.mkdir ${join(folders.cacheHome, "subswitch", "cursor-cwd")}`));
     assert.ok(optedIn.includes(`spawn ${candidate}`), "Record the refused start with the block");
-    if (command === "models") assert.match(modelLine(absent.stdout), /cursor:<model-id>.*not turned on.*providers\.cursor\.allowPaidModels/);
+    if (command === "models") {
+      assert.match(modelLine(absent.stdout), /cursor:<model-id>.*not turned on \(add providers\.cursor\)$/);
+    }
   });
 }
 
@@ -102,27 +106,50 @@ it("reads the fake catalog once per doctor or models invocation from the neutral
   const linkPath = join(folders.home, "cursor-link");
   await symlink(binaryPath, linkPath);
   const opts = options(folders.home, state);
-  const configure = async (allowPaidModels: boolean) => writeFile(folders.configFile,
-    JSON.stringify(await offlineDoctorConfig({ providers: { cursor: { binaryPath: linkPath, allowPaidModels } } })));
+  const configure = async (cursor: { readonly allowPaidModels?: boolean }) => writeFile(folders.configFile,
+    JSON.stringify(await offlineDoctorConfig({ providers: { cursor: { binaryPath: linkPath, ...cursor } } })));
 
-  await configure(false);
+  await configure({ allowPaidModels: false });
   const doctor = await runCliChild(folders, ["doctor"], opts);
   assert.ok(doctor.stdout.includes(binaryPath));
   assert.ok(!doctor.stdout.includes(linkPath));
   assert.match(doctor.stdout, /cursor sign-in: +WARN .*unknown/);
   const base = await runCliChild(folders, ["models"], opts);
   assert.equal(base.code, 0);
-  assert.match(modelLine(base.stdout), /cursor:<model-id>.*base pool only.*providers\.cursor\.allowPaidModels.*cursor:composer-2\.5/);
-  assert.doesNotMatch(base.stdout, /cursor:cursor-grok-4\.7-high|Fixture/);
-  await configure(true);
+  assert.match(modelLine(base.stdout), /cursor:<model-id>.*base pool only.*base pool: cursor:composer-2\.5, cursor:cursor-grok-4\.5-high$/);
+  assert.doesNotMatch(base.stdout, /paid:|cursor:composer-2\.5-fast|cursor:cursor-grok-4\.7-high|Fixture/);
+  await configure({});
   const paid = await runCliChild(folders, ["models"], opts);
-  assert.match(modelLine(paid.stdout), /paid models allowed.*cursor:cursor-grok-4\.7-high/);
+  assert.equal(paid.code, 0);
+  assert.match(modelLine(paid.stdout),
+    /paid models allowed.*base pool: cursor:composer-2\.5, cursor:cursor-grok-4\.5-high; paid: cursor:composer-2\.5-fast, cursor:cursor-grok-4\.7-high.*can incur charges/);
+  assert.doesNotMatch(base.stdout + paid.stdout, /providers\.cursor\.allowPaidModels/);
   assert.doesNotMatch(doctor.stdout + doctor.stderr + paid.stdout, /Fixture|Unparsed/);
 
   const trace = await readFile(join(folders.home, "trace.jsonl"), "utf8");
   assert.deepEqual([...trace.matchAll(/"kind":"([^"]+)"/g)].map(([, kind]) => kind), ["--version", "status", "models", "models", "models"]);
   assert.deepEqual([...trace.matchAll(/"cwd":"([^"]+)"/g)].map(([, cwd]) => cwd),
     Array<string>(5).fill(join(state, "cursor-cwd")));
+});
+
+it("lists only the paid group when the catalog has only paid models and uses the default policy", async (t) => {
+  const { folders, binaryPath, state } = await setup(t, paidOnlyCatalog);
+  await writeFile(folders.configFile, JSON.stringify(await offlineDoctorConfig({ providers: { cursor: { binaryPath } } })));
+  const result = await runCliChild(folders, ["models"], options(folders.home, state));
+  assert.equal(result.code, 0);
+  assert.match(modelLine(result.stdout),
+    /paid models allowed; paid: cursor:composer-2\.5-fast, cursor:cursor-grok-4\.7-high \(can incur charges\)$/);
+  assert.doesNotMatch(result.stdout, /base pool:/);
+});
+
+it("lists no eligible models when the catalog has only paid models and the policy refuses them", async (t) => {
+  const { folders, binaryPath, state } = await setup(t, paidOnlyCatalog);
+  const cursor = { binaryPath, allowPaidModels: false };
+  await writeFile(folders.configFile, JSON.stringify(await offlineDoctorConfig({ providers: { cursor } })));
+  const result = await runCliChild(folders, ["models"], options(folders.home, state));
+  assert.equal(result.code, 0);
+  assert.match(modelLine(result.stdout), /base pool only; no eligible models listed$/);
+  assert.doesNotMatch(result.stdout, /composer-2\.5-fast|cursor-grok-4\.7-high/);
 });
 
 it("fails doctor before a spawn when the Cursor neutral folder is not private", async (t) => {

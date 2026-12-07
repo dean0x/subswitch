@@ -263,7 +263,7 @@ user config or a file that `SUBSWITCH_CONFIG` names. SubSwitch does not start th
 without the block. The CLI uses your Cursor sign-in. SubSwitch does not read or renew it.
 
 **Local access and data.** Any local process that can reach the relay can use the route.
-Models outside the base pool can incur charges if `providers.cursor.allowPaidModels` is true.
+Models outside the base pool can incur charges. `providers.cursor.allowPaidModels` is `true` by default. Set it to `false` to refuse them locally.
 The CLI sends prompts, system text, tool definitions, and tool results to Cursor.
 The CLI controls which local files it sends to Cursor. SubSwitch cannot prevent the CLI
 from sending files that your account can read.

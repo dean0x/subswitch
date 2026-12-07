@@ -116,6 +116,36 @@ it("PROVIDER-ISOLATION Gemini: a redirect keeps later instructions without forwa
   });
 });
 
+for (const [model, target] of [
+  ["hydrogen", "gemini-4-hydrogen-high"], ["neon", "gemini-4-neon-high"], ["carbon", "gemini-4-carbon-high"],
+] as const) {
+  it(`refuses ${model} without the Gemini block or any Keychain call`, async (t) => {
+    const fake = await startGeminiFake(t, textReply);
+    const { send } = await startRoute(t, fake, false);
+
+    await assertError(await send({ model }), 400, {
+      type: "invalid_request_error",
+      message: 'Gemini is not turned on. Add a "providers.gemini" block to the user configuration, or to a file selected with SUBSWITCH_CONFIG, then restart subswitch.',
+    });
+    assert.deepEqual(fake.execs, []);
+    assert.deepEqual(fake.fetches, []);
+    assert.equal(fake.upstream.connectionCount, 0, "no Google or Anthropic call");
+  });
+
+  it(`sends ${model} to Google as ${target} with the Gemini block`, async (t) => {
+    const fake = await startGeminiFake(t, textReply);
+    const { send } = await startRoute(t, fake);
+
+    const reply = await send({ model });
+    assert.equal(reply.status, 200);
+    await reply.text();
+    assert.deepEqual(fake.upstream.requests.map(({ url }) => url), [BOOTSTRAP, GENERATE]);
+    const body: unknown = JSON.parse(fake.upstream.requests[1]?.body.toString() ?? "null");
+    assert.ok(isPlainObject(body));
+    assert.equal(body["model"], target);
+  });
+}
+
 it("TP-29: refuses the same Gemini request before Keychain or Google unless the block exists", async (t) => {
   const fake = await startGeminiFake(t, textReply);
   const off = await startRoute(t, fake, false);

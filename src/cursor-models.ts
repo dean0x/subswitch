@@ -4,7 +4,7 @@ const CURSOR_MODEL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 export const isCursorModelId = (id: string): boolean => CURSOR_MODEL_ID_PATTERN.test(id);
 
-// Only these exact IDs use the base pool. Other IDs require paid model opt-in.
+// Only these exact IDs use the base pool. Other IDs are paid models; allowPaidModels: false refuses them.
 export const CURSOR_POOL_MODEL_IDS: ReadonlySet<string> = new Set([
   "composer-2.5",
   "cursor-grok-4.5-high",

@@ -10,6 +10,7 @@ export const BOOTSTRAP_URL = `${ORIGIN}${GEMINI_BOOTSTRAP_PATH}`;
 export const GENERATE_URL = `${ORIGIN}/v1internal:streamGenerateContent?alt=sse`;
 export const PROBE_MS = 30_000;
 export const PROBE_BYTES = 1024 * 1024;
+export const SESSION_REPLY_BYTES = 1024 * 1024;
 export const REQUEST_MS = 60_000;
 export const SESSION_MS = 15 * 60_000;
 export const MAX_MODELS = 4;
@@ -46,7 +47,7 @@ export interface RequestBudget {
   readonly onUnauthorized?: () => void;
 }
 
-export const STOP_CODES = ["broken_cap", "cost_cap", "quota", "sign_in_expired", "interrupted"] as const;
+export const STOP_CODES = ["broken_cap", "cost_cap", "quota", "sign_in_expired", "interrupted", "reply_timeout"] as const;
 export const OUTPUT_CODES = ["output_cap", "usage_missing"] as const;
 type StopCode = typeof STOP_CODES[number];
 type OutputCode = typeof OUTPUT_CODES[number];
@@ -156,14 +157,16 @@ const hasQuotaError = (value: unknown): boolean => {
     error.details?.some((item) => QuotaDetail.safeParse(item).success) === true);
 };
 
-/** Keep the maximum cumulative usage reported on this response. Forward the original bytes. */
-function meterReply(source: ReadableStream<Uint8Array>, reservation: Reservation, ledger: Ledger, signal: AbortSignal): ReadableStream<Uint8Array> {
+/** Count session reply bytes before parsing usage. Forward the original bytes. */
+function meterReply(source: ReadableStream<Uint8Array>, reservation: Reservation | undefined, ledger: Ledger, signal: AbortSignal,
+  replyTimedOut?: () => boolean): ReadableStream<Uint8Array> {
   const reader = source.getReader();
-  const parser = createSseParser(PROBE_BYTES);
+  const parser = reservation === undefined ? undefined : createSseParser(PROBE_BYTES);
+  let bytes = 0;
   let output: number | undefined;
   let ended = false;
-  parser.on("error", () => { ledger.refuse("broken_cap"); });
-  parser.on("data", (event: SseEvent) => {
+  parser?.on("error", () => { ledger.refuse("broken_cap"); });
+  parser?.on("data", (event: SseEvent) => {
     const value = parseJson(event.data);
     if (hasQuotaError(value)) { ledger.refuse("quota"); return; }
     const usage = UsageFrame.safeParse(value).data?.response.usageMetadata;
@@ -176,33 +179,51 @@ function meterReply(source: ReadableStream<Uint8Array>, reservation: Reservation
     if (ended) return;
     ended = true;
     signal.removeEventListener("abort", stop);
-    reservation.finish(output ?? 0, complete && output !== undefined);
+    reservation?.finish(output ?? 0, complete && output !== undefined);
   };
-  const stop = (): void => {
+  const cancel = (): void => {
+    if (ended) return;
     finish(false);
-    parser.destroy();
+    parser?.destroy();
     void reader.cancel().catch(() => undefined);
+    reader.releaseLock();
   };
-  if (signal.aborted) stop();
-  else signal.addEventListener("abort", stop, { once: true });
+  let stop = (): void => undefined;
   return new ReadableStream({
+    start(controller) {
+      stop = () => {
+        cancel();
+        if (replyTimedOut?.()) ledger.refuse("reply_timeout");
+        controller.error(new Error(ledger.failure ?? "interrupted"));
+      };
+      if (signal.aborted) stop();
+      else signal.addEventListener("abort", stop, { once: true });
+    },
     async pull(controller) {
       try {
-        if (signal.aborted) { controller.error(new Error(ledger.failure ?? "interrupted")); return; }
         const { done, value } = await reader.read();
-        if (signal.aborted) { controller.error(new Error(ledger.failure ?? "interrupted")); return; }
+        if (ended) return;
         if (done) {
-          if (!ended) await new Promise<void>((resolve) => { parser.end(() => resolve()); });
+          if (parser !== undefined) await new Promise<void>((resolve) => { parser.end(() => resolve()); });
+          if (ended) return;
           finish(true);
+          reader.releaseLock();
           controller.close();
           return;
         }
-        await new Promise<void>((resolve) => { parser.write(value, () => resolve()); });
-        if (signal.aborted) { controller.error(new Error(ledger.failure ?? "interrupted")); return; }
-        controller.enqueue(value);
-      } catch { stop(); controller.error(new Error("broken_cap")); }
+        if (replyTimedOut !== undefined) {
+          bytes += value.byteLength;
+          if (bytes > SESSION_REPLY_BYTES) { ledger.refuse("cost_cap"); return; }
+        }
+        if (parser !== undefined) await new Promise<void>((resolve) => { parser.write(value, () => resolve()); });
+        if (!ended) controller.enqueue(value);
+      } catch {
+        if (ended) return;
+        cancel();
+        controller.error(new Error("broken_cap"));
+      }
     },
-    cancel: stop,
+    cancel,
   });
 }
 
@@ -240,10 +261,21 @@ export const cappedFetch = (ledger: Ledger, current: () => RequestBudget | undef
       const reserved = ledger.reserveLoad(budget);
       if (!reserved.ok) throw new Error(reserved.error);
     }
-    const signal = AbortSignal.any([AbortSignal.timeout(time), ledger.signal, ...(init.signal == null ? [] : [init.signal])]);
+    const deadline = AbortSignal.timeout(time);
+    const signal = AbortSignal.any([deadline, ledger.signal, ...(init.signal == null ? [] : [init.signal])]);
+    const replyTimedOut = budget.phase === "session" ? () => deadline.aborted || performance.now() >= budget.deadline : undefined;
     let response: Response;
     try { response = await transport(input, { ...init, body, ...(headers === undefined ? {} : { headers }), redirect: "error", signal }); }
-    catch (error) { reservation?.finish(0, false); throw error; }
+    catch (error) {
+      reservation?.finish(0, false);
+      if (signal.aborted && replyTimedOut?.()) return refuse("reply_timeout");
+      throw error;
+    }
+    if (signal.aborted && replyTimedOut?.()) {
+      reservation?.finish(0, false);
+      void response.body?.cancel().catch(() => undefined);
+      return refuse("reply_timeout");
+    }
     if (response.redirected) {
       reservation?.finish(0, false);
       void response.body?.cancel().catch(() => undefined);
@@ -268,6 +300,9 @@ export const cappedFetch = (ledger: Ledger, current: () => RequestBudget | undef
         controller.enqueue(chunk);
       },
     }), { signal });
+    if (budget.phase === "session" || (response.ok && reservation !== undefined)) {
+      readable = meterReply(readable, response.ok ? reservation : undefined, ledger, signal, replyTimedOut);
+    }
     if (!response.ok && response.status !== 401) {
       const detail = await readBoundedBody(readable, 64 * 1024, signal);
       if (detail.complete && hasQuotaError(parseJson(detail.text))) {
@@ -276,6 +311,5 @@ export const cappedFetch = (ledger: Ledger, current: () => RequestBudget | undef
       }
       return new Response(detail.complete ? detail.text : null, { status: response.status, headers: response.headers });
     }
-    if (response.ok && reservation !== undefined) readable = meterReply(readable, reservation, ledger, signal);
     return new Response(readable, { status: response.status, headers: response.headers });
   };

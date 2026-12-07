@@ -3,7 +3,7 @@ import { isTogetherModelId, TOGETHER_MODELS } from "./together-models.js";
 import { KIMI_MODELS } from "./kimi-models.js";
 import { CURSOR_MODEL_QUALIFIER, isCursorModelId } from "./cursor-models.js";
 import { CURSOR_ERRORS } from "./cursor-errors.js";
-import { GEMINI_MODELS } from "./gemini-models.js";
+import { GEMINI_FAMILY_BY_ID, GEMINI_MODELS } from "./gemini-models.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -60,7 +60,7 @@ export interface ModelEntry {
 
 /**
  * A fully-resolved model destination. Carries id + provider so the caller can
- * dispatch to the right handler and log `route=codex:messages:gpt-5.6-sol`.
+ * dispatch to the right handler and log `route=codex:messages:gpt-6.2-sol`.
  * family is optional (omitted for entries with no family field).
  */
 export interface ResolvedModel {
@@ -143,12 +143,10 @@ export type ModelResolution =
 // ---------------------------------------------------------------------------
 
 /**
- * Canonical model registry — THE exact-membership set for routing (applies ADR-005).
- * Never delete entries: deleting silently unroutes anyone who pinned that id, sending
- * that agent to Anthropic instead. Mark them `retired` instead, which keeps them
- * resolvable so the request still reaches the provider and gets the upstream's own
- * answer. For the Codex backend that answer is an HTTP 400 ("The `<model>` model is not
- * supported when using Codex with a ChatGPT account"), not a 404.
+ * The canonical model registry defines the exact IDs for routing.
+ * Do not delete entries. Mark them `retired` to keep existing pins valid.
+ * The relay sends an exact pin to its provider, not to Anthropic.
+ * The provider determines if the model still accepts requests.
  */
 export const MODEL_REGISTRY: readonly ModelEntry[] = [
   // Checked 2026-11-18. Both models have 1,050,000 context and 128,000 max output tokens.
@@ -174,16 +172,16 @@ export const MODEL_REGISTRY: readonly ModelEntry[] = [
   },
   // https://developers.openai.com/api/docs/models/gpt-6.1-terra lists none/low/medium/high/xhigh/max.
   // Omit `none`: the Codex catalog does not list it, and Claude Code subagent frontmatter cannot send it.
-  // https://learn.chatgpt.com/docs/models requires Codex CLI 0.159.0 or later for Terra 6.1.
-  // This client floor exceeds the default user agent, codex_cli_rs/0.144.6. Access is not live-verified.
-  // Keep Terra 6.1 exact-ID-only as preview until access is verified with the default user agent.
+  // The Codex catalog lists a client minimum of 0.159.0.
+  // The relay check passed on 2026-12-06 with its default user agent, codex_cli_rs/0.144.6.
+  // It verified a streamed tool call with the declared argument and a linked tool result.
+  // It also verified the exact final answer and a completed terminal event.
   {
     id: "gpt-6.1-terra",
     provider: "codex",
     family: "terra",
     gen: [6, 1],
     reasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
-    preview: true,
   },
   // Released 2026-09-29. Older Sol IDs remain routable by exact ID.
   // https://developers.openai.com/api/docs/models/gpt-6.1-sol
@@ -236,20 +234,25 @@ export const MODEL_REGISTRY: readonly ModelEntry[] = [
     gen: [6],
     reasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
   },
-  { id: "gpt-5.6-sol", provider: "codex", family: "sol", gen: [5, 6] },
-  { id: "gpt-5.6-terra", provider: "codex", family: "terra", gen: [5, 6] },
+  // The Codex picker removed these IDs on 2026-12-02. Both completed a live request on 2026-12-06.
+  { id: "gpt-5.6-sol", provider: "codex", family: "sol", gen: [5, 6], retired: true },
+  { id: "gpt-5.6-terra", provider: "codex", family: "terra", gen: [5, 6], retired: true },
   { id: "gpt-5.6-luna", provider: "codex", family: "luna", gen: [5, 6] },
   // Retired from ChatGPT/Codex on 2026-10-14.
   { id: "gpt-5.5", provider: "codex", gen: [5, 5], retired: true },
   ...TOGETHER_MODELS.map(({ id, family }): ModelEntry => ({
     id, family, gen: [1], provider: "together",
   })),
-  // Kimi models have no family alias and no generation order: each one routes by its
-  // exact id, so no bare Kimi name can take a Codex family.
-  ...KIMI_MODELS.map(({ id, reasoningEfforts }): ModelEntry => ({
-    id, gen: [], provider: "kimi", reasoningEfforts,
+  ...KIMI_MODELS.map(({ id, family, gen, reasoningEfforts }): ModelEntry => ({
+    id, gen: gen ?? [], provider: "kimi", reasoningEfforts,
+    ...(family !== undefined ? { family } : {}),
   })),
-  ...GEMINI_MODELS.map((id): ModelEntry => ({ id, gen: [], provider: "gemini" })),
+  ...GEMINI_MODELS.map((id): ModelEntry => {
+    const family = GEMINI_FAMILY_BY_ID.get(id);
+    return family === undefined
+      ? { id, gen: [], provider: "gemini" }
+      : { id, family, gen: [4], provider: "gemini" };
+  }),
 ];
 
 // ---------------------------------------------------------------------------

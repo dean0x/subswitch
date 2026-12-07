@@ -42,9 +42,11 @@ const fixture = (output: Replies = replies) => {
   return { calls, signals, cursorRunner: ok({ binaryPath, runner }) };
 };
 
-const examine = async (cursorRunner: NonNullable<DoctorIO["cursorRunner"]>, allowPaidModels = false, pins: readonly string[] = []) => {
+const examine = async (cursorRunner: NonNullable<DoctorIO["cursorRunner"]>,
+  providers: { readonly cursor?: { readonly allowPaidModels?: boolean } } = { cursor: { allowPaidModels: false } },
+  pins: readonly string[] = []) => {
   const loaded = loadConfig({ configPath: "fixture.json", globalConfigPath: false, env: {}, homeDir: "/fixture/home",
-    readFile: () => JSON.stringify({ providers: { cursor: { allowPaidModels } } }) });
+    readFile: () => JSON.stringify({ providers }) });
   assert.ok(loaded.ok);
   const lines: string[] = [];
   const hosts: string[] = [];
@@ -112,11 +114,24 @@ for (const [fault, text] of [["binary_missing", /providers\.cursor\.binaryPath/]
   });
 }
 
-it("warns about a paid pin but not the three exact base pool pins", async () => {
+it("reports a paid pin as info and leaves the three exact base pool pins alone (TP-93)", async () => {
   const { cursorRunner } = fixture();
-  const { code, report } = await examine(cursorRunner, true, ["cursor:cursor-grok-4.7-high", "cursor:composer-2.5",
+  const { code, report } = await examine(cursorRunner, { cursor: {} }, ["cursor:grok-4.7-high", "cursor:composer-2.5",
     "cursor:cursor-grok-4.5-high", "cursor:cursor-grok-4.6-high"]);
-  assert.match(report, /agent model: +WARN .*cursor:cursor-grok-4\.7-high.*paid/);
+  assert.match(report, /agent model: +info .*cursor:grok-4\.7-high" is outside the Cursor base pool and can incur charges on your Cursor account\n/);
   assert.doesNotMatch(report, /agent-[123]\.md/);
   assert.equal(code, 0);
+});
+
+it("does not report charges for a paid pin with explicit opt-out (TP-100)", async () => {
+  const { cursorRunner } = fixture();
+  const { report } = await examine(cursorRunner, { cursor: { allowPaidModels: false } }, ["cursor:grok-4.7-high"]);
+  assert.doesNotMatch(report, /agent model:/);
+});
+
+it("does not report charges for a paid pin without a Cursor block (TP-100)", async () => {
+  const { cursorRunner } = fixture();
+  const { report } = await examine(cursorRunner, {}, ["cursor:grok-4.7-high"]);
+  assert.match(report, /agent model: +info .*provider is not configured/);
+  assert.doesNotMatch(report, /can incur charges/);
 });

@@ -4,10 +4,32 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.12.1] - 2026-12-06
+
+### Added
+
+- Claude Code can use the `kimi` and `kimi-highspeed` short names with Kimi Code.
+- Claude Code can use the `hydrogen`, `neon` and `carbon` short names with Gemini at fixed effort `high`.
+- `probe:codex-models` adds a bounded Codex model check with an offline dry run and a separate approval for each live stage.
 
 ### Changed
 
+- By default, `terra` and `codex:terra` now select `gpt-6.1-terra`. It passed the live tool round trip on 2026-12-06 with the default user agent, `codex_cli_rs/0.144.6`.
+- Retire `gpt-5.6-sol` and `gpt-5.6-terra` because the Codex picker removed them on 2026-12-02. Both completed a live request on 2026-12-06. Exact IDs and `codex:` pins still route to Codex. `models --json` marks both IDs as retired.
+- A `primary` rule with both `codex:terra` and `codex:gpt-6.1-terra` now fails at startup: `modelRedirects.<source>.fallbacks.1: duplicate fallback target`. Remove one of the two targets.
+- A named redirect source that uses one of the five short names now fails to load: `modelRedirects.<name>: source collides with routing name <provider>:<id>`. Rename the redirect source and update the agent that uses it.
+- A `codexIngress.claude.aliases` key that uses one of the five short names now fails to load: `Claude aliases must target claude-* IDs and must not claim OpenAI model names`. Rename the alias key and update the agent that uses it.
+- By default, bare `kimi` and `kimi-highspeed` select Kimi models `k3.1-pro` and `k3.1-pro-highspeed`. Bare `hydrogen`, `neon` and `carbon` select Google models `gemini-4-hydrogen-high`, `gemini-4-neon-high` and `gemini-4-carbon-high`. Without the provider block, the relay returns a local 400 (`Kimi is not turned on. ...` or `Gemini is not turned on. ...`). Add the provider block to use the new target. To keep the request on Claude, use a Claude model ID instead.
+  A configured alias of the same name wins over a bare family.
+- Paid Cursor models are allowed by default (`providers.cursor.allowPaidModels` now defaults to `true`).
+  A Cursor block with no `allowPaidModels` key now sends requests for models outside the base pool to the Cursor CLI.
+  These requests can incur charges on your Cursor account.
+  An explicit `false` keeps the local 400. Configs that copied the old example keep paid models off.
+  When paid models are allowed, `subswitch doctor` shows a paid Cursor pin as info, not a warning.
+  `subswitch models` shows base pool and paid Cursor IDs in separate groups.
+- Doctor, the `subswitch serve` banner and the README omit the Gemini terms sentence. The README Gemini section states what data goes to Google.
+- The Gemini session-only and Cursor base checks state request counts, CLI starts, local reply bytes, and deadlines in their approval phrases.
+- `probe:kimi` accepts `--model` with `kimi-for-coding`, `k3.1-pro`, or `k3.1-pro-highspeed`. Each non-default model has its own approval phrase. The check stops Kimi and Claude replies at the local byte or time limit.
 - The docs state the result of the capped fallback live check (2026-12-02). The `limit`, `named` and `triggers` cases passed.
   In that check, Anthropic accepted a tool result for a Codex `tool_use` after an `overload` hop.
   The 429, 529 and 500 replies were synthetic. The real Anthropic limit signature still has no live confirmation.

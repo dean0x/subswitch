@@ -35,7 +35,7 @@ updated: 2026-12-02
 - **KB-INV-19** Kimi thinking stays on the server. `buildKimiRequest` removes every client `thinking` and `redacted_thinking` block. The stream translator hides them, renumbers the visible blocks, and saves them in the `ReasoningCache` under `reasoningKey(conversationKey, first tool_use id)` only at a valid `message_stop`. The next request replays them before the content of that tool turn.
 - **KB-INV-20** A Kimi error reply is fixed text from `KIMI_REPLY_ERRORS` by error type; the Kimi body never enters it, and only a digits-only `retry-after` passes. The stream translator rebuilds each frame from known fields only, and turns an error frame or a protocol failure into fixed text.
 - **KB-INV-21** The Kimi `region` picks the hosts and the credential slot from `KIMI_REGION_TABLE`. `baseUrl` and `oauthTokenUrl` must be on the region host over https on the default port (a loopback address is for injected test deps only), and `authFile` must be an absolute normal `<home>/credentials/<slot>` for that region. The block has no host opt-in key.
-- **KB-INV-22** Kimi models route by exact id (no family alias, `gen: []`), and `PROVIDER_IDS` lists `gemini` last (after `kimi`). A test fixture with the `FAKE-KIMI` marker lives only in a `kimi-*` test file (guard G4); a test of shared behaviour uses a Claude or Codex fixture, so removing a provider cannot remove a shared guard.
+- **KB-INV-22** Kimi models route by exact ID, family or configured alias. The `kimi` family selects `k3.1-pro`, then `k3` if a later release retires `k3.1-pro`. The `kimi-highspeed` family selects `k3.1-pro-highspeed`. `PROVIDER_IDS` lists `gemini` last (after `kimi`). Use a fixture with the `FAKE-KIMI` marker only in a `kimi-*` test file (guard G4). Use a Claude or Codex fixture in a shared test so a provider change cannot remove a shared guard.
 - **KB-INV-23** The `serve` stop waits for open native renewals through write-back: `settleNativeRefreshes` (in `src/native-auth-coordination.ts`) resolves when no tracked renewal is open, or after `NATIVE_REFRESH_SHUTDOWN_MS` (in `src/cli.ts`, at least the full Kimi renewal deadline). With no open renewal it adds no delay. The first stop signal starts the stop; a later one does nothing.
 - **KB-AP-4** Do not write the Kimi CLI file without `lease.replace(expected, next)`: it writes only while the file text still equals `expected.raw`, keeps every key of the file, and never writes a record that the reader refuses. A blind write can undo a CLI rotation. After a rotation during the request, use the CLI record.
 - **KB-AP-5** Do not keep or log Kimi token text in the manager or in a log field. The manager holds only SHA-256 fingerprints of refused access tokens (bounded by `REFUSED_LIMIT`), and `registerExactCredential("kimi", token)` must hold each access token before a request; a token it cannot hold gives `invalid_record`.
@@ -345,7 +345,7 @@ The Kimi leg is the third translated leg on `runTranslatedLeg`. Kimi speaks the 
 ### Data flow
 
 ```
-client /v1/messages (Kimi model, exact id or alias)
+client /v1/messages (Kimi model, exact id, family or alias)
   → resolveModel → provider "kimi" → deps.providers.kimi.handleMessages
        not opted in → notOptedInHandler: fixed local 400, no file or network read
   → createKimiHandler: parse request, refuse tool_choice type "tool", canonical model, deriveConversationKey
@@ -382,7 +382,7 @@ The manager has two deadlines: the renewal (`RENEWAL_DEADLINE_MS`, under the loc
 - The request keeps the client fields except `metadata`, replaces `model` with the canonical id, and sets `stream: true`. Both client modes use the upstream stream; the runner folds it with `aggregateFrames(frames, "kimi")` for a JSON reply. A JSON reply to a stream request is a fixed 502.
 - A client assistant turn that holds only thinking is dropped. The cached Kimi thinking comes first in the content of its tool turn, found by the first `tool_use` id of that turn. The cache entry must pass `isKimiThinkingBlock`, or nothing is replayed.
 - The translator accepts only `ping`, `message_start`, the block events, `message_delta`, `message_stop` and `error`; an unknown event is a warning and is dropped. A second `message_start`, a bad block index, an unsupported block or delta, an event over `maxSseEventBytes`, an open block at the end, or a stream that ends early gives one fixed `api_error` frame. The model name in `message_start` is the canonical id.
-- Kimi models are listed in `src/kimi-models.ts` from the public Kimi Code documentation. Only `kimi-for-coding` had a live check on this route (2026-11-29). In that check the Kimi subagent gave the expected value, but the parent Claude model added words around it. No other Kimi model had a live check. A model with fixed thinking has an empty `reasoningEfforts` list.
+- Kimi models are listed in `src/kimi-models.ts` from the public Kimi Code documentation. Only `kimi-for-coding` had a live check on this route (2026-11-29). In that check the Kimi subagent gave the expected value, but the parent Claude model added words around it. On 2026-12-06, `k3.1-pro` passed the live check, and the test account plan refused `k3.1-pro-highspeed` with a 403 `permission_error`. No other Kimi model had a live check. A model with fixed thinking has an empty `reasoningEfforts` list.
 
 ### Config and startup (`src/config.ts`, `src/server.ts`)
 
@@ -396,7 +396,7 @@ The manager has two deadlines: the renewal (`RENEWAL_DEADLINE_MS`, under the loc
 
 ## Gemini leg
 
-**KB-INV-24 — Model IDs, opt-in and bootstrap.** `GEMINI_MODELS` lists nine IDs. The route accepts these IDs and aliases from the configuration. An unknown `gemini:` name gets a local 400. Without the block, a Gemini-qualified request gets the opt-in message.
+**KB-INV-24 — Model IDs, opt-in and bootstrap.** `GEMINI_MODELS` lists nine IDs. The route accepts these IDs, the `hydrogen`, `neon` and `carbon` families, and configured aliases. Each family selects its `-high` ID. An unknown `gemini:` name gets a local 400. Without the block, a Gemini-qualified request or a bare family name gets the opt-in message.
 
 `createGeminiBootstrap` sends a POST to `loadCodeAssist` on the default Google host with the access token. It returns `bootstrap_project` if the parsed reply does not have a valid `cloudaicompanionProject`. It caches a valid project by access token fingerprint. `createGeminiHandler` uses the project and access token for `streamGenerateContent`. The live transport requires the default Google origin for both calls and does not follow redirects. `providerDeps.gemini` lets tests use a fake reader and transport.
 

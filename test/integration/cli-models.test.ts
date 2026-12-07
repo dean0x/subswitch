@@ -24,11 +24,10 @@ describe("CLI models", () => {
     }
   });
 
-  it("exits 0 and prints both the alias (sol) and its canonical (gpt-5.6-sol)", async () => {
+  it("exits 0 and prints sol with its canonical ID gpt-6.2-sol", async () => {
     const result = await runCli(["models"]);
     assert.equal(result.exitCode, 0);
-    assert.ok(result.stdout.includes("sol"), "output should include the 'sol' alias");
-    assert.ok(result.stdout.includes("gpt-5.6-sol"), "output should include the canonical 'gpt-5.6-sol'");
+    assert.match(result.stdout, /^\s*sol\s+→\s+gpt-6\.2-sol\s/m);
   });
 
   it("prints the generation for each alias", async () => {
@@ -65,20 +64,20 @@ describe("CLI models", () => {
     );
   });
 
-  it("shows gpt-5.6-sol as a (direct) row — still routable after GPT-6 took the sol alias", async () => {
-    // gpt-5.6-sol is no longer the canonical of any alias row. Without a direct row it
-    // would silently disappear from the output even though it is routable by exact id.
+  it("shows gpt-6.1-sol as a direct row", async () => {
     const result = await runCli(["models"]);
     assert.equal(result.exitCode, 0);
-    const line = result.stdout.split("\n").find((l) => l.includes("gpt-5.6-sol"));
-    assert.ok(line !== undefined, "output must include gpt-5.6-sol");
-    assert.ok(line.includes("(direct)"), "gpt-5.6-sol must appear as a (direct) row");
+    const line = result.stdout.split("\n").find((l) => l.includes("gpt-6.1-sol"));
+    assert.ok(line !== undefined, "output must include gpt-6.1-sol");
+    assert.ok(line.includes("(direct)"), "gpt-6.1-sol must appear as a (direct) row");
   });
 
-  it("omits the retired gpt-5.5 from the human-readable table", async () => {
+  it("omits retired Codex models from the human-readable table", async () => {
     const result = await runCli(["models"]);
     assert.equal(result.exitCode, 0);
-    assert.equal(result.stdout.includes("gpt-5.5"), false, "retired gpt-5.5 must not be listed");
+    for (const id of ["gpt-5.5", "gpt-5.6-sol", "gpt-5.6-terra"]) {
+      assert.equal(result.stdout.includes(id), false, `retired ${id} must not be listed`);
+    }
   });
 
   it("shows the provider column in human-readable output", async () => {
@@ -229,28 +228,34 @@ describe("CLI models --json", () => {
     }
   });
 
-  it("lists Terra 6.1 as preview without changing the terra family default", async () => {
+  it("lists Terra 6.1 as the stable terra family default", async () => {
     const result = await runCli(["models", "--json"]);
+    assert.equal(result.exitCode, 0);
     const parsed = JSON.parse(result.stdout) as {
-      models: Array<{ id: string; gen: number[]; aliases: Array<{ name: string }>; reasoningEfforts?: string[]; preview: boolean; routable: boolean }>;
+      models: Array<{ id: string; gen: number[]; aliases: Array<{ name: string; source: string }>; reasoningEfforts?: string[]; preview: boolean; routable: boolean }>;
     };
-    const preview = parsed.models.find((model) => model.id === "gpt-6.1-terra");
-    assert.ok(preview);
-    assert.equal(preview.preview, true);
-    assert.equal(preview.routable, true);
-    assert.deepEqual(preview.gen, [6, 1]);
-    assert.deepEqual(preview.reasoningEfforts, ["low", "medium", "high", "xhigh", "max"]);
-    assert.deepEqual(preview.aliases, []);
-    assert.ok(parsed.models.find((model) => model.id === "gpt-5.6-terra")?.aliases.some((alias) => alias.name === "terra"));
+    const terra = parsed.models.find((model) => model.id === "gpt-6.1-terra");
+    assert.ok(terra);
+    assert.equal(terra.preview, false);
+    assert.equal(terra.routable, true);
+    assert.deepEqual(terra.gen, [6, 1]);
+    assert.deepEqual(terra.reasoningEfforts, ["low", "medium", "high", "xhigh", "max"]);
+    assert.deepEqual(terra.aliases, [{ name: "terra", source: "derived" }]);
+    const oldTerra = parsed.models.find((model) => model.id === "gpt-5.6-terra");
+    assert.ok(oldTerra);
+    assert.deepEqual(oldTerra.aliases, []);
   });
 
-  it("lists the retired gpt-5.5 as retired and not routable", async () => {
+  it("lists retired Codex models as retired and not routable", async () => {
     const result = await runCli(["models", "--json"]);
+    assert.equal(result.exitCode, 0);
     const parsed = JSON.parse(result.stdout) as { models: Array<{ id: string; retired: boolean; routable: boolean }> };
-    const gpt55 = parsed.models.find((m) => m.id === "gpt-5.5");
-    assert.ok(gpt55 !== undefined, "retired models stay in the registry and in models --json");
-    assert.equal(gpt55.retired, true, "gpt-5.5 must be marked retired");
-    assert.equal(gpt55.routable, false, "gpt-5.5 must not be advertised as routable");
+    for (const id of ["gpt-5.5", "gpt-5.6-sol", "gpt-5.6-terra"]) {
+      const model = parsed.models.find((m) => m.id === id);
+      assert.ok(model, `models --json must include retired ${id}`);
+      assert.equal(model.retired, true, `${id} must be marked retired`);
+      assert.equal(model.routable, false, `${id} must not be listed as routable`);
+    }
   });
 
   // Conditional spread, not `?? undefined`: exactOptionalPropertyTypes is on, so an entry
@@ -376,7 +381,7 @@ describe("CLI models --json", () => {
         status: "on", reason: "ok" },
     ]);
     assert.deepEqual(parsed["cursor"], {
-      qualifier: "cursor:", active: false, allowPaidModels: false,
+      qualifier: "cursor:", active: false, allowPaidModels: true,
       basePool: ["composer-2.5", "cursor-grok-4.5-high", "cursor-grok-4.6-high"],
     });
   });
@@ -442,7 +447,7 @@ describe("CLI models --json", () => {
       ],
     });
     assert.deepEqual(parsed["cursor"], {
-      qualifier: "cursor:", active: true, allowPaidModels: false,
+      qualifier: "cursor:", active: true, allowPaidModels: true,
       basePool: ["composer-2.5", "cursor-grok-4.5-high", "cursor-grok-4.6-high"],
     });
 

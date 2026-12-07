@@ -1,4 +1,4 @@
-import type { IncomingMessage, Server } from "node:http";
+import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { toAnthropicErrorBody } from "../../src/errors.js";
 import { isPlainObject } from "../../src/plain-object.js";
 import { respondJson } from "../../src/provider-transport.js";
@@ -11,6 +11,39 @@ import { isAbsolute, join, normalize } from "node:path";
 import { createInterface } from "node:readline";
 import { z } from "zod";
 import { err, ok, type Result } from "../../src/result.js";
+
+/** Meter the raw forwarder's pipe and direct end(body) writes. Closing res cancels its upstream request. */
+export function boundClaudeReply(res: ServerResponse, signal: AbortSignal, refuse: (code: "reply_timeout" | "cost_cap") => void,
+  maxBytes: number, timeoutMs: number): void {
+  const write = res.write.bind(res);
+  const end = res.end.bind(res);
+  const abort = () => res.destroy();
+  if (signal.aborted) { abort(); return; }
+  const timer = setTimeout(() => refuse("reply_timeout"), timeoutMs);
+  timer.unref();
+  signal.addEventListener("abort", abort, { once: true });
+  const cleanup = () => { clearTimeout(timer); signal.removeEventListener("abort", abort); };
+  res.once("finish", cleanup);
+  res.once("close", cleanup);
+  let bytes = 0;
+  const admit = (chunk: string | Uint8Array, encoding?: BufferEncoding): boolean => {
+    if (res.destroyed) return false;
+    bytes += typeof chunk === "string" ? Buffer.byteLength(chunk, encoding) : chunk.byteLength;
+    if (bytes <= maxBytes) return true;
+    refuse("cost_cap");
+    return false;
+  };
+  type WriteCallback = (error?: Error | null) => void;
+  res.write = (chunk: string | Uint8Array, arg?: BufferEncoding | WriteCallback, callback?: WriteCallback) => {
+    if (!admit(chunk, typeof arg === "string" ? arg : undefined)) return false;
+    return typeof arg === "string" ? write(chunk, arg, callback) : write(chunk, arg);
+  };
+  res.end = (chunk?: string | Uint8Array | (() => void), arg?: BufferEncoding | (() => void), callback?: () => void) => {
+    if (chunk === undefined || typeof chunk === "function") return end(chunk);
+    if (!admit(chunk, typeof arg === "string" ? arg : undefined)) return res;
+    return typeof arg === "string" ? end(chunk, arg, callback) : end(chunk, arg);
+  };
+}
 
 export type Mode = "dry-run" | "live";
 export interface LiveArguments { readonly mode: Mode; readonly evidenceRoot: string }

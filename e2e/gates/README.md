@@ -81,17 +81,62 @@ only that run's processes and files. Reports contain allowlisted counts, statuse
 and booleans; they never emit native stdout/stderr, tool output, prompts, credentials,
 signatures, or raw metadata.
 
+## Codex model check
+
+```sh
+npm run probe:codex-models -- --dry-run --evidence-root <absolute private folder>
+npm run probe:codex-models -- --live --evidence-root <absolute private folder>
+```
+
+Use an existing private folder with a physical path. Dry mode uses fabricated sign-in data and a fake Codex reply.
+It does not contact a provider. A dry pass does not establish live model support.
+
+Live mode requires a terminal on stdin and stdout. It refuses under CI.
+Type the exact phrase for each stage. A skipped or incorrect phrase stops that stage before it makes a request.
+The check uses the Codex CLI sign-in file. It does not refresh or change that file.
+It uses a separate loopback proxy. It does not start Claude Code or use your Subswitch configuration.
+
+- Stage 1 uses the default user agent. It checks Terra with two tool turns and checks each 5.6 model with one status request.
+- Stage 2 requires a confirmed Terra refusal from stage 1 of the same process. The refusal binds the raised user agent version.
+  The check sends no Sol request until Terra passes both turns. Stage 2 cannot resume from a report.
+- Each stage permits at most four Codex requests. One sequence permits at most seven, with no retries or refreshes.
+  Each upstream reply has a local 256 KiB byte limit and a 60 second time limit. Each stage has a five minute deadline.
+  These limits do not set a provider output token limit.
+- The check accepts only the declared `Read` call. It returns a fabricated fixture and never reads the path from the call.
+  A pass requires a complete upstream event and a complete translated result.
+- Each stage writes a new private `codex-models-<variant>-*/report.json` file. It does not overwrite an earlier report.
+  The report lists counts, reply status, content type, outcomes, failure codes and the next action.
+  The check reads the stream if the header is absent or lists `text/event-stream`. It ignores case and parameters.
+  `contentType` records `text/event-stream` if present. Otherwise, it records the first valid media type or `other` for an unknown type.
+  It records `missing` for an absent header, `invalid` for a value with no media type, or `null` if no reply arrives.
+  `contentTypeRaw` preserves case and spaces for known media types with an optional UTF-8 charset.
+  It records `unprintable` for nonprintable text, `over_limit` for printable text above 100 characters, and `other` for unknown text.
+  It records `missing` for an absent header and `null` if no reply arrives.
+  The report contains no other reply headers or body text.
+
+If the result is inconclusive, keep the report and stop. Do not repeat the live run to replace evidence.
+
 ## Kimi live check
 
 ```sh
 npm run probe:kimi -- --dry-run --evidence-root <absolute private folder>
 npm run probe:kimi -- --live --evidence-root <absolute private folder>
+npm run probe:kimi -- --live --model k3.1-pro --evidence-root <absolute private folder>
 ```
 
-Run the check from the repository root. It starts a capped SubSwitch proxy in the same
-process, with the Kimi opt-in block only in its own configuration. It refuses to start
-when your user configuration has a `providers.kimi` block. Every upstream request
-reserves a cap before it is sent: 18 Kimi requests, 4608 requested Kimi tokens, 256
+Use `--model` in either mode. The accepted IDs are `kimi-for-coding` (default), `k3.1-pro`, and `k3.1-pro-highspeed`.
+The default uses the original phrase. For either other model, replace `<model>` with its exact ID in this phrase:
+
+> start the Kimi live check on <model>: 18 Kimi attempts, 8 Claude requests, 1 refresh, 1 MiB and 180 s per reply, 15 min session
+
+The local byte and time limits apply to Kimi and Claude replies in both modes.
+
+Run the check from the repository root. For live mode, set `SUBSWITCH_CONFIG` to a scratch file.
+Put a free port in that file, for example `{"port":4199}`. The relay stays up on its own port.
+
+The check refuses to start if either the scratch file or the default user config has a `providers.kimi` block.
+The check starts a capped SubSwitch proxy with the Kimi opt-in block only in its own configuration.
+The proxy reserves a cap before each upstream request: 18 Kimi requests, 4608 requested Kimi tokens, 256
 output tokens per request, 8 Claude requests, 1 sign-in renewal, 32 loopback calls and
 4 MiB per body. Hosts are fixed. The check never sets the Claude Code base URL or
 sign-in variables.
@@ -99,13 +144,14 @@ sign-in variables.
 1. The probe layer sends six plain HTTP requests to the proxy: a stream, a JSON reply, a
    tool call, a tool result, `count_tokens` and a cancelled stream.
 2. The live check waits 75 s. Then it publishes the action control file and prints the
-   `subswitch run-action` command for Claude Code. Run it in a second Terminal. The command
-   starts Claude Code in a new folder that contains only a small `package.json` with a new name for each run.
+   `subswitch run-action` command for Claude Code. Run the full `live:` command in a second Terminal.
+   The command sets `SUBSWITCH_CONFIG` to the absolute path of the scratch file.
+   It starts Claude Code in a new folder that contains only a small `package.json` with a new name for each run.
    The check accepts only the exact Read result from that file during the session.
    The check fails if no Claude Code request goes through the action ingress.
    On exit, the check removes the control file and the client folder.
 3. The check writes `report.json` in a new dated folder under the evidence root. The
-   report holds only counts, status classes, fixed codes and booleans.
+   report holds only the selected model ID, counts, status classes, fixed codes and booleans.
 
 `--live` refuses under CI, without a terminal on stdin and stdout, and without the typed
 phrase that names the caps. `--dry-run` skips that gate and the 75 s cooldown. It uses a
@@ -122,9 +168,11 @@ On 2026-11-29, a live check through Subswitch verified the `loadCodeAssist` boot
 Only a check with the real Claude Code client and a fake Google server verified a subagent turn with a `Read` tool round trip.
 A live subagent check stopped on the Google free-tier quota.
 
-The `gemini-4-hydrogen-medium`, `gemini-4-hydrogen-high`, and `gemini-4-hydrogen-xhigh` models use the same wire format as `gemini-4-hydrogen-low`.
-No live Subswitch check used those three models.
-No live Subswitch check used the Neon or Carbon models on paid plans.
+The session-only live check for the three high IDs did not pass on 2026-12-06.
+The first run stopped on a quota refusal for `gemini-4-hydrogen-high`.
+In the second run, `gemini-4-neon-high` got a 5xx reply, then the gate stopped at `cost_cap`.
+Neither run sent a request for `gemini-4-carbon-high`.
+The group and all three IDs have the outcome `attempted_failed`.
 
 The code maps a Gemini quota reply with `RESOURCE_EXHAUSTED` from a generate request to HTTP 429 `rate_limit_error` for Claude Code.
 The fixed text is “Gemini has no quota for this request. Retry later.”
@@ -139,7 +187,9 @@ The dry check uses a temporary home, a free loopback port, a fake client, a fake
 It tests one stream probe on the first model and a tool round trip for each selected model.
 It skips the prompt and cooldown. It makes no provider calls.
 
-Stop `subswitch serve` first. Run this command in your terminal:
+Set `SUBSWITCH_CONFIG` to the same scratch file in both Terminal windows. Put a free port in
+that file, for example `{"port":4199}`. The relay stays up on its own port. Run this command
+in the first Terminal:
 
 ```sh
 npm run probe:gemini -- --live --evidence-root /absolute/private/folder
@@ -152,6 +202,7 @@ Use `--models <id,id,...>` in either mode to select one to four distinct IDs fro
 
 The probe layer uses the first model. It permits one bootstrap and one stream probe with at most 64 output tokens.
 It permits no tools. It has a 30 s and 1 MiB cap. After a 75 s pause, run the printed `live:` command in a second terminal.
+The command sets its own config file with the same port.
 The check waits up to 15 min. It permits two generate requests per model, one for the Read call and one for its result.
 It permits at most 2048 output tokens per model and no retries. It accepts only the exact Read result from the run's small `package.json`.
 It caps Google requests at 10: one bootstrap, one stream probe, and eight session requests for the four models.
@@ -160,7 +211,12 @@ It stops on quota or unusable sign-in and does not renew the sign-in.
 
 For a live session without the probe or pause, add `--session-only` and supply `--models`.
 The check counts one bootstrap on the first session request and at most two generate requests per model.
-For two models, the typed cap phrase states a limit of five Google requests.
+The session stops each Google or Claude reply that exceeds 1 MiB or reaches the 60 s deadline.
+For three models, type this exact phrase:
+
+```text
+start the Gemini live check: session only: 1 loadCodeAssist, 0 onboardUser, 0 probe calls; 2 calls per model; 7 Google requests, 32 Claude requests, 128 loopback calls, 1 MiB and 60 s per reply, 15 min session, 0 cancel runs, 0 agy runs
+```
 
 Thinking tokens count as output. Before each send, the check caps `maxOutputTokens` at the remaining budget.
 The check adds the reported candidate and thinking tokens after each reply. One reply can exceed the budget.
@@ -168,7 +224,9 @@ At or above the cap, the check refuses the next send for that model or probe lay
 
 A model passes only if the proxy sees a dispatch, a tool result, and no error replies for that model.
 The check does not use the parent Claude reply as evidence. It removes the action control file and client folder.
-It writes `report.json` in the evidence folder. The report has only model IDs, fixed codes, status classes, counts, and booleans.
+It writes `report.json` in the evidence folder. The group row records the bootstrap count, session state, and group outcome.
+Each model row records its own sends, pass facts, and outcome. After a partial batch, an unpassed model has `attempted_failed` even with zero sends.
+A failed check is not proof of non-execution.
 The last line gives the result and evidence folder. Exit 0 means pass, 1 means fail, and 2 means the gate refused the run.
 
 ## Cursor live check
@@ -204,6 +262,10 @@ exit facts of `claude`: the failure kind, the exit code, the signal, and the ans
 (`none`, `result` or `error_result`). It never holds client text. `refusals` counts the
 loopback requests that the relay refused in the step. It names the first refusal reason and,
 for a refused body, its closed shape: stream class, message count, roles and block counts.
+`cliExits` lists the closed exit facts of each Cursor CLI process that ended in the step: the
+kind (`run`, `mcp-list` or `mcp-enable`), the runner failure code, the exit code, the signal, a
+stdout size class (inference runs only), and a fixed stderr class (`empty`, `unknown_model`,
+`sign_in`, `usage_limit`, `other` or `unread`). It never holds CLI text.
 `diagnosis` counts the admitted Cursor requests. It names the fixed event of the first leg
 failure, the probe reply check that refused (`reply_shape`, `extra_tool`, `plain_stop`,
 `tool_stop`, `read_input` or `read_path`), and `toolRefusal`: the stream path that refused a
@@ -225,8 +287,13 @@ and can end with one reminder block. Only name-like values (letters, digits,
 
 The check permits at most three inference runs, three `mcp list` starts, and two
 `mcp enable` starts. It checks the cap for each form before each start. Each run has a
-64 KiB prompt cap and a 90 s request limit. A built-in tool event stops the check.
-The check stops at the first failed step and does not retry.
+64 KiB prompt cap and a 90 s deadline. The gate counts raw Cursor CLI stdout bytes before the NDJSON parser.
+It cancels the run at the first byte over 256 KiB, even in the first chunk. These are local cutoffs, not provider limits.
+A built-in tool event stops the check. The check stops at the first failed step and does not retry.
+
+```text
+start the Cursor live check: 7 admitted Claude requests, 3 CLI runs, 3 mcp lists, 2 mcp enables, 256 KiB and 90 s per run, no paid models
+```
 
 Claude model side requests do not start Cursor or reach Anthropic. The relay returns a
 local token count or refuses a Messages request. The check permits at most eight Claude

@@ -1,15 +1,18 @@
 import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { IncomingMessage, Server, ServerResponse } from "node:http";
 import { Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { it } from "node:test";
+import { dirname, join } from "node:path";
+import { it, type TestContext } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import * as check from "../../e2e/gates/gemini-live-check.js";
-import { loadConfig, userConfigPath } from "../../src/config.js";
+import { DEFAULT_PORT, userConfigPath } from "../../src/config.js";
 import { GEMINI_MODELS } from "../../src/gemini-models.js";
 
 const { checkEvidence, liveGate, LIVE_PHRASE, main } = check;
 import { BOOTSTRAP_URL, cappedFetch, createLedger, emptyCounts, GENERATE_URL } from "../../e2e/gates/gemini-live-caps.js";
-import type { GateIO } from "../../e2e/gates/live-check-shared.js";
+import { freePort, type GateIO } from "../../e2e/gates/live-check-shared.js";
 
 it("TP-44: refuses CI, either missing TTY, and the wrong cap phrase before the check", async () => {
   const terminal: GateIO = { env: {}, stdinIsTTY: true, stdoutIsTTY: true, ask: async () => "wrong" };
@@ -36,11 +39,11 @@ it("passes control to the check after the correct live phrase", async () => {
   assert.deepEqual(lines, []);
 });
 
-it("asks for the five-request session-only phrase for two models", async () => {
+it("asks for the seven-request session-only phrase for three models", async () => {
   const phrase = "start the Gemini live check: session only: 1 loadCodeAssist, 0 onboardUser, 0 probe calls; " +
-    "2 calls, 2048 output tokens with thinking per model; " +
-    "5 Google requests, 32 Claude requests, 128 loopback calls, 60 s per request, 15 min session, 0 cancel runs, 0 agy runs";
-  const models = ["gemini-4-hydrogen-low", "gemini-4-hydrogen-xhigh"];
+    "2 calls per model; 7 Google requests, 32 Claude requests, 128 loopback calls, " +
+    "1 MiB and 60 s per reply, 15 min session, 0 cancel runs, 0 agy runs";
+  const models = ["gemini-4-hydrogen-high", "gemini-4-neon-high", "gemini-4-carbon-high"];
   const code = await main(["--live", "--session-only", "--models", models.join(","), "--evidence-root", tmpdir()], {
     env: {}, stdinIsTTY: true, stdoutIsTTY: true,
     ask: async (prompt) => { assert.ok(prompt.includes(phrase)); return phrase; },
@@ -83,15 +86,28 @@ it("uses the product models in order and refuses incorrect model lists before th
   }
 });
 
-it("refuses a match in the default user config even if SUBSWITCH_CONFIG names another file", () => {
-  const homeDir = tmpdir();
-  const env = { SUBSWITCH_CONFIG: `${homeDir}/explicit.json` };
-  const readFile = (path: string): string => path === userConfigPath(env, homeDir) ? '{"providers":{"gemini":{}}}' : '{"port":49123}';
-  assert.equal(typeof check.checkUserConfig, "function");
-  const load = (options: Parameters<typeof loadConfig>[0]) => loadConfig({ ...options, readFile });
-  assert.deepEqual(check.checkUserConfig(env, homeDir, load), { ok: false, error: "user_config_has_gemini_block" });
-  assert.deepEqual(check.checkUserConfig(env, homeDir, (options) => loadConfig({ ...options, readFile: () => '{"port":49123}' })),
-    { ok: true, value: { port: 49123 } });
+async function scratchConfig(t: TestContext) {
+  const home = await mkdtemp(join(tmpdir(), "subswitch-gemini-config-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const env = { HOME: home, SUBSWITCH_CONFIG: join(home, "gemini-check.json") };
+  const port = await freePort();
+  assert.notEqual(port, DEFAULT_PORT);
+  const userFile = userConfigPath(env, home);
+  await mkdir(dirname(userFile), { recursive: true });
+  await writeFile(env.SUBSWITCH_CONFIG, JSON.stringify({ port }));
+  return { home, env, port, userFile };
+}
+
+it("uses the scratch port instead of the relay port in the default user config", async (t) => {
+  const { home, env, port, userFile } = await scratchConfig(t);
+  await writeFile(userFile, JSON.stringify({ port: DEFAULT_PORT }));
+  assert.deepEqual(check.checkUserConfig(env, home), { ok: true, value: { port } });
+});
+
+it("refuses a Gemini block in the default user config even if SUBSWITCH_CONFIG names another file", async (t) => {
+  const { home, env, userFile } = await scratchConfig(t);
+  await writeFile(userFile, JSON.stringify({ port: DEFAULT_PORT, providers: { gemini: {} } }));
+  assert.deepEqual(check.checkUserConfig(env, home), { ok: false, error: "user_config_has_gemini_block" });
 });
 
 it("keeps the first terminal quota or sign-in stop and does not send again", async () => {
@@ -150,6 +166,60 @@ const usageFrame = (candidatesTokenCount: number, thoughtsTokenCount: number): s
   `data: ${JSON.stringify({ response: { usageMetadata: { candidatesTokenCount, thoughtsTokenCount } } })}\r\n\r\n`;
 const usageReply = (candidates: number, thoughts: number): Response => new Response(usageFrame(candidates, thoughts),
   { headers: { "content-type": "text/event-stream" } });
+
+it("records a Gemini session timeout when the transport rejects before headers", async () => {
+  const [model = ""] = GEMINI_MODELS;
+  const ledger = createLedger();
+  const send = cappedFetch(ledger, () => ({ phase: "session", model, tools: false, deadline: performance.now() + 100 }),
+    async (_url, init) => {
+      const signal = init?.signal;
+      assert.ok(signal);
+      await sleep(1000, undefined, { signal });
+      assert.fail("The transport must abort before it returns headers");
+    });
+  await assert.rejects(send(GENERATE_URL, generateInit(model, 1)), { message: "reply_timeout" });
+  assert.equal(ledger.failure, "reply_timeout");
+});
+
+it("cancels the body of Gemini session headers that arrive after the deadline", async () => {
+  const [model = ""] = GEMINI_MODELS;
+  const ledger = createLedger();
+  let cancelled = false;
+  const body = new ReadableStream({ cancel() { cancelled = true; } });
+  const send = cappedFetch(ledger, () => ({ phase: "session", model, tools: false, deadline: performance.now() + 100 }),
+    async (_url, init) => {
+      const signal = init?.signal;
+      assert.ok(signal);
+      await sleep(1000, undefined, { signal }).catch(() => undefined);
+      assert.equal(signal.aborted, true);
+      return new Response(body);
+    });
+  await assert.rejects(send(GENERATE_URL, generateInit(model, 1)), { message: "reply_timeout" });
+  assert.equal(ledger.failure, "reply_timeout");
+  assert.equal(cancelled, true);
+});
+
+it("preserves a plain 503 reply in a Gemini session", async () => {
+  const [model = ""] = GEMINI_MODELS;
+  const ledger = createLedger();
+  const send = cappedFetch(ledger, () => ({ phase: "session", model, tools: false, deadline: performance.now() + 5000 }),
+    async () => new Response("Unavailable", { status: 503 }));
+  const reply = await send(GENERATE_URL, generateInit(model, 1));
+  assert.equal(reply.status, 503);
+  assert.equal(await reply.text(), "Unavailable");
+  assert.equal(ledger.failure, undefined);
+});
+
+it("stops a Gemini session on a 403 reply with RESOURCE_EXHAUSTED", async () => {
+  const [model = ""] = GEMINI_MODELS;
+  const ledger = createLedger();
+  const send = cappedFetch(ledger, () => ({ phase: "session", model, tools: false, deadline: performance.now() + 5000 }),
+    async () => Response.json({ error: { status: "RESOURCE_EXHAUSTED" } }, { status: 403 }));
+  const reply = await send(GENERATE_URL, generateInit(model, 1));
+  assert.equal(reply.status, 429);
+  assert.equal(ledger.failure, "quota");
+  assert.equal(ledger.signal.aborted, true);
+});
 
 it("states the exact caps in the live phrase", () => {
   assert.equal(LIVE_PHRASE, "start the Gemini live check: 1 loadCodeAssist, 0 onboardUser, " +
@@ -459,8 +529,10 @@ for (const [name, model, tools, error] of [
 }
 
 it("TP-46: accepts fixed evidence only", async () => {
-  const row = { model: GEMINI_MODELS[0], dispatches: 0, outputTokens: 0, toolRoundTrip: false, errorReplies: 0, statusClasses: [], pass: false };
-  const report = { success: false, failure: "probe_failed", caps: emptyCounts(), probes: [], models: [row], cleanupOk: true };
+  const row = { model: GEMINI_MODELS[0], dispatches: 0, outputTokens: 0, toolRoundTrip: false, errorReplies: 0, statusClasses: [],
+    pass: false, outcome: "check_failed" };
+  const report = { success: false, failure: "probe_failed", caps: emptyCounts(), probes: [], models: [row], cleanupOk: true,
+    group: { outcome: "check_failed", bootstrapDispatches: 0, session: "not_started" } };
   assert.equal(checkEvidence(report), true);
   for (const text of ["a free text message", "/fixture/record.json", "fixture@example.invalid", "Bearer fixture.value", "fixture-project-001"]) {
     assert.equal(checkEvidence({ ...report, failure: text }), false);

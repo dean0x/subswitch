@@ -21,9 +21,9 @@ import { err, ok, type Result } from "../../src/result.js";
 import { actionControlPath, publishActionControl } from "../../src/routing/action-control.js";
 import { buildDeps, createProxyServer, listenServer, liveGeminiDeps, type ProviderDepsById } from "../../src/server.js";
 import { BOOTSTRAP_URL, CAPS, CountsSchema, GENERATE_URL, MAX_MODELS, ModelSchema, PROBE_BYTES, PROBE_MS, REQUEST_MS, SESSION_MS,
-  OUTPUT_CODES, OutputCount, STOP_CODES, cappedFetch, createLedger, emptyCounts, sessionOnlyTotal, type Ledger,
+  OUTPUT_CODES, OutputCount, SESSION_REPLY_BYTES, STOP_CODES, cappedFetch, createLedger, emptyCounts, sessionOnlyTotal, type Ledger,
   type RequestBudget } from "./gemini-live-caps.js";
-import { actionsDirectory, askLine, checkToolResults, claudeClientEnv, claudePrintArgs, confirmLive, createReadFixture, dryConfigEnv,
+import { actionsDirectory, askLine, boundClaudeReply, checkToolResults, claudeClientEnv, claudePrintArgs, confirmLive, createReadFixture, dryConfigEnv,
   freePort, parseArguments, prepareClientFolder, privateFolder, type GateIO, type LiveArguments } from "./live-check-shared.js";
 import { closeWithCompletion, nativeProcess } from "./native-process.js";
 
@@ -41,7 +41,10 @@ export const LIVE_PHRASE = `start the Gemini live check: ${CAPS.load} loadCodeAs
   sessionCapsPhrase(CAPS.total);
 const sessionOnlyPhrase = (modelCount: number): string =>
   `start the Gemini live check: session only: ${CAPS.load} loadCodeAssist, 0 onboardUser, 0 probe calls; ` +
-  sessionCapsPhrase(sessionOnlyTotal(modelCount));
+  `${CAPS.session.generate} calls per model; ${sessionOnlyTotal(modelCount)} Google requests, ` +
+  `${MAX_CLAUDE_CALLS} Claude requests, ${MAX_LOOPBACK_CALLS} loopback calls, ` +
+  `${SESSION_REPLY_BYTES / 1024 ** 2} MiB and ${REQUEST_MS / 1000} s per reply, ` +
+  `${SESSION_MS / 60_000} min session, 0 cancel runs, 0 agy runs`;
 export const liveGate = (io: GateIO, phrase = LIVE_PHRASE) => confirmLive(io, phrase);
 
 interface GeminiArguments extends LiveArguments {
@@ -106,13 +109,16 @@ type StatusClass = z.infer<typeof StatusSchema>;
 const statusClass = (status: number): StatusClass => StatusSchema.safeParse(`${Math.floor(status / 100)}xx`).data ?? "none";
 const ProbeSchema = z.strictObject({ name: z.literal("stream"), status: StatusSchema, ok: z.boolean() });
 type Probe = z.infer<typeof ProbeSchema>;
+const OutcomeSchema = z.enum(["passed", "attempted_failed", "check_failed"]);
 const ModelSchemaRow = z.strictObject({ model: ModelSchema, dispatches: z.number().int().min(0).max(CAPS.session.generate),
   outputTokens: OutputCount, toolRoundTrip: z.boolean(), errorReplies: z.number().int().min(0).max(MAX_LOOPBACK_CALLS),
-  statusClasses: z.array(StatusSchema).max(StatusSchema.options.length), pass: z.boolean() });
+  statusClasses: z.array(StatusSchema).max(StatusSchema.options.length), pass: z.boolean(), outcome: OutcomeSchema });
 type ModelRow = z.infer<typeof ModelSchemaRow>;
 const EvidenceSchema = z.strictObject({
   success: z.boolean(), failure: FailureSchema.nullable(), caps: CountsSchema, probes: z.array(ProbeSchema).max(1),
   models: z.array(ModelSchemaRow).min(1).max(MAX_MODELS), cleanupOk: z.boolean(),
+  group: z.strictObject({ outcome: OutcomeSchema, bootstrapDispatches: z.number().int().min(0).max(CAPS.load),
+    session: z.enum(["not_started", "incomplete", "complete"]) }),
 });
 type Evidence = z.infer<typeof EvidenceSchema>;
 export const checkEvidence = (value: unknown): boolean => EvidenceSchema.safeParse(value).success;
@@ -125,7 +131,7 @@ export function observeGeminiFailure(ledger: Ledger, status: number): void {
 }
 
 const makeRows = (models: readonly string[]): ModelRow[] => models.map((model) => ({
-  model, dispatches: 0, outputTokens: 0, toolRoundTrip: false, errorReplies: 0, statusClasses: [], pass: false,
+  model, dispatches: 0, outputTokens: 0, toolRoundTrip: false, errorReplies: 0, statusClasses: [], pass: false, outcome: "check_failed",
 }));
 const refuseReply = (res: Parameters<ProviderHandler["handleMessages"]>[1]): void =>
   respondJson(res, 400, toAnthropicErrorBody("invalid_request_error", "The live check refused this request."));
@@ -200,7 +206,8 @@ const refusalHandler: ProviderHandler = {
 };
 const CLAUDE_PATHS = new Set(["/v1/messages", "/v1/messages/count_tokens"]);
 
-export function cappedClaude(inner: AnthropicForwarder, mode: Site["mode"], ledger: Ledger, session: () => boolean): AnthropicForwarder {
+export function cappedClaude(inner: AnthropicForwarder, mode: Site["mode"], ledger: Ledger, session: () => boolean,
+  timeoutMs = REQUEST_MS): AnthropicForwarder {
   let calls = 0;
   const forward: AnthropicForwarder = (req, res, body) => {
     const path = (req.url ?? "").split("?")[0] ?? "";
@@ -219,10 +226,7 @@ export function cappedClaude(inner: AnthropicForwarder, mode: Site["mode"], ledg
       }
     }
     calls++;
-    const timer = setTimeout(() => res.destroy(), REQUEST_MS);
-    const abort = () => res.destroy();
-    ledger.signal.addEventListener("abort", abort, { once: true });
-    res.once("close", () => { clearTimeout(timer); ledger.signal.removeEventListener("abort", abort); });
+    boundClaudeReply(res, ledger.signal, ledger.refuse, SESSION_REPLY_BYTES, timeoutMs);
     res.once("finish", () => { if (res.statusCode === 429) ledger.refuse("quota"); });
     inner(req, res, body);
   };
@@ -429,6 +433,7 @@ async function exercise(site: Site, scratch: string, out: Out, report: Evidence,
     unpublish = await publishActionControl(site.port, setup.capability, directory).catch(() => undefined);
     if (unpublish === undefined) return "control_failed";
     setup.startSession();
+    report.group.session = "incomplete";
     const session = AbortSignal.any([ledger.signal, finish.signal, AbortSignal.timeout(SESSION_MS)]);
     const end = inbound.wait(session);
     out(`Client folder: ${folder.value}`);
@@ -440,6 +445,7 @@ async function exercise(site: Site, scratch: string, out: Out, report: Evidence,
     const outcome = await end;
     if (outcome === undefined) return "session_timeout";
     if (outcome !== "complete") return "action_not_completed";
+    report.group.session = "complete";
     return report.models.every(modelPassed) ? null : "model_failed";
   } finally {
     finish.abort();
@@ -457,7 +463,8 @@ async function exercise(site: Site, scratch: string, out: Out, report: Evidence,
 const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 export async function runCheck(args: GeminiArguments, out: Out, wrapDryFetch?: WrapDryFetch): Promise<boolean> {
   const ledger = createLedger(emptyCounts(), args.sessionOnly ? args.models.length : undefined);
-  const report: Evidence = { success: false, failure: null, caps: ledger.used, probes: [], models: makeRows(args.models), cleanupOk: true };
+  const report: Evidence = { success: false, failure: null, caps: ledger.used, probes: [], models: makeRows(args.models), cleanupOk: true,
+    group: { outcome: "check_failed", bootstrapDispatches: 0, session: "not_started" } };
   let evidence: string | undefined;
   let scratch: string | undefined;
   const interrupt = () => { ledger.refuse("interrupted"); };
@@ -479,11 +486,15 @@ export async function runCheck(args: GeminiArguments, out: Out, wrapDryFetch?: W
   }
   report.failure = ledger.failure ?? ledger.outputFailure ?? report.failure ?? (report.cleanupOk ? null : "cleanup_failed");
   report.caps = ledger.used;
+  report.success = report.failure === null;
+  const failedOutcome = report.caps.total > 0 ? "attempted_failed" : "check_failed";
+  report.group.outcome = report.success ? "passed" : failedOutcome;
+  report.group.bootstrapDispatches = report.caps.probe.load + (report.caps.sessionLoad ?? 0);
   for (const row of report.models) {
     row.outputTokens = report.caps.session[row.model]?.output ?? 0;
     row.pass = modelPassed(row);
+    row.outcome = row.pass ? "passed" : failedOutcome;
   }
-  report.success = report.failure === null;
   if (evidence !== undefined) {
     const written = checkEvidence(report) && await writeFile(join(evidence, "report.json"), `${JSON.stringify(report, null, 2)}\n`,
       { mode: 0o600, flag: "wx" }).then(() => true, () => false);

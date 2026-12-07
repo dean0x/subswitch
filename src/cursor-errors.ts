@@ -17,7 +17,7 @@ type CursorErrorEntry = AnthropicError & {
 export const CURSOR_ERRORS = {
   not_in_pool: {
     status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.modelNotInPool, headers: NO_RETRY,
-    text: "This model is not in the Cursor base pool. Set providers.cursor.allowPaidModels to true to use paid models.",
+    text: "This model is not in the Cursor base pool, and this config turns paid models off (providers.cursor.allowPaidModels is false).",
   },
   bad_id: {
     status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.badModelId, headers: NO_RETRY,

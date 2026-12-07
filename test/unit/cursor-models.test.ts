@@ -22,6 +22,20 @@ it("has no other Cursor base pool models", () => {
   assert.deepEqual([...CURSOR_POOL_MODEL_IDS].sort(), [...BASE_POOL_IDS].sort());
 });
 
+it("leaves bare grok unresolved and sends it unchanged to Anthropic", async (t) => {
+  const upstream = await startFakeUpstream((_req, res) => res.end("upstream"));
+  t.after(() => upstream.close());
+  const relay = await startSubswitch({ anthropic: { baseUrl: upstream.url }, providers: { cursor: {} } },
+    { providerDeps: { cursor: missingCursorBinaryDeps } });
+  t.after(() => relay.close());
+  const body = JSON.stringify({ model: "grok", max_tokens: 16, messages: [{ role: "user", content: "ready" }] });
+  const response = await fetch(`${relay.url}/v1/messages`, { method: "POST", body,
+    headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(5000) });
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), "upstream");
+  assert.deepEqual(upstream.requests.map(({ body }) => body.toString()), [body]);
+});
+
 const cursorText = "The cursor: qualifier must name a valid Cursor model ID.";
 const longName = `cursor:${"x".repeat(201)}`;
 

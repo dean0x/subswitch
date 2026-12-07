@@ -576,18 +576,25 @@ const modelsJson = (result: LoadConfigResult, client: Client): void => {
 
 const cursorModelsLine = async (config: Config): Promise<string> => {
   const prefix = `  ${CURSOR_MODEL_QUALIFIER}<model-id>`;
-  const key = "providers.cursor.allowPaidModels";
   const ready = await prepareCursorCommand(config);
-  if (ready === undefined) return `${prefix}  →  not turned on (add providers.cursor; paid models: ${key})`;
-  const paid = config.providers.cursor.allowPaidModels;
-  const mode = paid ? "paid models allowed" : "base pool only";
-  const summary = `${prefix}  →  ${mode} (${key})`;
+  if (ready === undefined) return `${prefix}  →  not turned on (add providers.cursor)`;
+  const { allowPaidModels } = config.providers.cursor;
+  const mode = allowPaidModels ? "paid models allowed" : "base pool only";
+  const summary = `${prefix}  →  ${mode}`;
   if (!ready.ok) return `${summary}; ${CURSOR_ERRORS[ready.error].text}`;
   const catalog = await readCursorModels(ready.value.runner);
   if (!catalog.ok) return `${summary}; model list unknown`;
-  const ids = catalog.value.filter((id) => paid || CURSOR_POOL_MODEL_IDS.has(id));
-  if (ids.length === 0) return `${summary}; no eligible models listed`;
-  return `${summary}; ${ids.map((id) => `${CURSOR_MODEL_QUALIFIER}${id}`).join(", ")}`;
+
+  const base: string[] = [];
+  const paid: string[] = [];
+  for (const id of catalog.value) {
+    if (CURSOR_POOL_MODEL_IDS.has(id)) base.push(`${CURSOR_MODEL_QUALIFIER}${id}`);
+    else if (allowPaidModels) paid.push(`${CURSOR_MODEL_QUALIFIER}${id}`);
+  }
+  const groups: string[] = [];
+  if (base.length > 0) groups.push(`base pool: ${base.join(", ")}`);
+  if (paid.length > 0) groups.push(`paid: ${paid.join(", ")} (can incur charges)`);
+  return `${summary}; ${groups.length > 0 ? groups.join("; ") : "no eligible models listed"}`;
 };
 
 const models = async (config: Config, client: Client): Promise<void> => {

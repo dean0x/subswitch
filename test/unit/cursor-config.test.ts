@@ -15,7 +15,7 @@ const loadSelected = (cursor: unknown) => loadConfig({
 
 const binaryPath = "/fixture/bin/agent";
 const defaults = {
-  allowPaidModels: false,
+  allowPaidModels: true,
   requestTimeoutMs: 600_000,
   streamIdleTimeoutMs: 300_000,
   maxRunOutputTokens: 32_000,
@@ -63,7 +63,7 @@ it("leaves Cursor inactive when the config does not include its block", () => {
 for (const [label, cursor] of [
   ["an empty object", {}],
   ["null", null],
-  ...Object.entries({ ...defaults, binaryPath, allowPaidModels: true }).map(([key, value]) => [key, { [key]: value }] as const),
+  ...Object.entries({ ...defaults, binaryPath, allowPaidModels: false }).map(([key, value]) => [key, { [key]: value }] as const),
 ] as const) {
   it(`refuses a project Cursor block with ${label}`, () => {
     const loaded = loadConfig({

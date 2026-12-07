@@ -3,15 +3,16 @@ import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:f
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { finished, Transform } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { z } from "zod";
 import { AnthropicMessageSchema } from "../../src/anthropic-wire-types.js";
 import { loadConfig, type Config, type LoadConfigResult } from "../../src/config.js";
-import { CURSOR_ERRORS } from "../../src/cursor-errors.js";
+import { CURSOR_ERRORS, type CursorErrorCode } from "../../src/cursor-errors.js";
 import { cursorFieldTypes, type CursorFieldType, type CursorToolRefusal } from "../../src/cursor-stream.js";
 import { CURSOR_EVENTS } from "../../src/provider-events.js";
-import type { CursorRunner } from "../../src/cursor-runner.js";
+import type { CursorProcess, CursorRunner } from "../../src/cursor-runner.js";
 import { isReservedAnthropicName } from "../../src/models.js";
 import { toAnthropicErrorBody, type ProxyError } from "../../src/errors.js";
 import type { ProviderHandler } from "../../src/provider-handler.js";
@@ -22,9 +23,9 @@ import { askLine, claudeClientEnv, claudePrintArgs, gatedMain, prepareClientFold
   type LiveArguments, type MainIO as GateMainIO } from "./live-check-shared.js";
 import { closeWithCompletion, nativeProcess, type NativeProcessResult } from "./native-process.js";
 
-export const LIVE_PHRASE = "start the Cursor live check: 3 runs, 3 mcp lists, 2 mcp enables, no paid models";
 export const COOLDOWN_MS = 75_000;
 export const RUN_TIMEOUT_MS = 90_000;
+export const RUN_REPLY_BYTES = 256 * 1024;
 export const START_CAPS = { run: 3, "mcp-list": 3, "mcp-enable": 2 } as const;
 export type StartCounts = { readonly [K in keyof typeof START_CAPS]: number };
 export type StepOutcome = "passed" | "check_failed" | "start_cap" | "paid_counts_changed";
@@ -88,6 +89,8 @@ interface StepReport {
   readonly step: Step;
   readonly outcome: StepOutcome;
   readonly cliStarts: StartCounts;
+  /** The closed exit facts of each CLI process that ended in this step, in order. */
+  readonly cliExits: readonly CliExit[];
   readonly claudeRequests: ClaudeRequests;
   readonly usageSource: UsageSource;
   readonly client: ClientFacts | null;
@@ -123,6 +126,10 @@ const expectedRuns = { plain_stream: 1, tool_round_trip: 3, paid_refusal: 3 } as
  * same paid-model refusal and start no CLI.
  */
 const admittedRequests = { plain_stream: 1, tool_round_trip: 2, paid_refusal: 4 } as const;
+const totalAdmittedRequests = STEPS.reduce((total, step) => total + admittedRequests[step], 0);
+export const LIVE_PHRASE = `start the Cursor live check: ${totalAdmittedRequests} admitted Claude requests, ` +
+  `${START_CAPS.run} CLI runs, ${START_CAPS["mcp-list"]} mcp lists, ${START_CAPS["mcp-enable"]} mcp enables, ` +
+  `${RUN_REPLY_BYTES / 1024} KiB and ${RUN_TIMEOUT_MS / 1000} s per run, no paid models`;
 const modelFor = (step: Step): string => step === "paid_refusal" ? PAID_MODEL : POOL_MODEL;
 
 export const main = (args: readonly string[], io: MainIO): Promise<number> =>
@@ -165,10 +172,63 @@ export const promptAllowed = (bytes: number): Result<void, "input_over_cap"> =>
 
 const isCounted = (kind: string): kind is keyof StartCounts => Object.hasOwn(START_CAPS, kind);
 
+export type StderrClass = "empty" | "unknown_model" | "sign_in" | "usage_limit" | "other";
+/** Closed facts of one Cursor CLI exit. CLI text never enters the report. */
+export interface CliExit {
+  readonly kind: keyof StartCounts;
+  readonly failure: CursorErrorCode | null;
+  readonly code: number | null;
+  readonly signal: NodeJS.Signals | null;
+  readonly stdout: SizeClass | "not_metered";
+  readonly stderr: StderrClass | "unread";
+}
+const SIGN_IN_TEXT = /\b(?:log ?in|sign ?in|logged (?:in|out)|authenticat\w*|unauthori[sz]ed|api key)\b/i;
+const USAGE_TEXT = /\b(?:usage limit|rate limit|quota|too many requests|limit reached)\b/i;
+/** Map CLI stderr to a fixed class. The text itself is never kept. */
+export function stderrClass(stderr: Buffer): StderrClass {
+  if (stderr.byteLength === 0) return "empty";
+  const text = stderr.toString("utf8");
+  if (text.startsWith("Cannot use this model:")) return "unknown_model";
+  if (SIGN_IN_TEXT.test(text)) return "sign_in";
+  return USAGE_TEXT.test(text) ? "usage_limit" : "other";
+}
+
+/** Meter raw Cursor CLI stdout for each inference run, before the NDJSON parser. */
+function boundRunReply(child: CursorProcess, meter: { bytes: number }): CursorProcess {
+  let bytes = 0;
+  const stdout = new Transform({
+    transform(chunk: Buffer, _encoding, done) {
+      bytes += chunk.byteLength;
+      meter.bytes = bytes;
+      if (bytes <= RUN_REPLY_BYTES) { done(null, chunk); return; }
+      stop();
+      done(new Error("reply_bytes"));
+    },
+  });
+  const timer = setTimeout(() => { stop(); stdout.destroy(new Error("reply_timeout")); }, RUN_TIMEOUT_MS);
+  timer.unref();
+  const stop = (): void => { clearTimeout(timer); child.killGroup(); };
+  void child.exited.then(() => clearTimeout(timer));
+  finished(child.stdout, { writable: false }, (error) => { if (error) stdout.destroy(error); });
+  stdout.on("error", () => {});
+  child.stdout.pipe(stdout);
+  // Discard the rest without closing the pipe before the child can exit on SIGTERM.
+  stdout.once("close", () => child.stdout.resume());
+  return { ...child, stdout };
+}
+
 /** The Cursor registry calls this wrapper after its own admission checks and before spawn. */
 export function cappedStarts(inner: CursorRunner, canStart: () => boolean = () => true) {
   let counts = noStarts();
   let capped = false;
+  const exits: CliExit[] = [];
+  const record = (kind: keyof StartCounts, child: CursorProcess, meter?: { bytes: number }): void => {
+    void Promise.all([child.exited, child.stderr]).then(([exit, stderr]) => {
+      exits.push({ kind, failure: exit.ok ? null : exit.error, code: exit.ok ? exit.value.code : null,
+        signal: exit.ok ? exit.value.signal : null, stdout: meter === undefined ? "not_metered" : sizeClass(meter.bytes),
+        stderr: stderr.ok ? stderrClass(stderr.value) : "unread" });
+    });
+  };
   const runner: CursorRunner = {
     start: (form) => {
       const { kind } = form;
@@ -177,10 +237,15 @@ export function cappedStarts(inner: CursorRunner, canStart: () => boolean = () =
         return err("run_failed");
       }
       counts = { ...counts, [kind]: counts[kind] + 1 };
-      return inner.start(form);
+      const started = inner.start(form);
+      if (!started.ok) return started;
+      if (kind !== "run") { record(kind, started.value); return started; }
+      const meter = { bytes: 0 };
+      record(kind, started.value, meter);
+      return ok(boundRunReply(started.value, meter));
     },
   };
-  return { runner, counts: () => counts, capped: () => capped };
+  return { runner, counts: () => counts, capped: () => capped, exits: (): readonly CliExit[] => [...exits] };
 }
 
 interface StepResult {
@@ -190,11 +255,12 @@ interface StepResult {
   readonly refusals: Refusals;
   readonly diagnosis: Diagnosis;
 }
-export async function exercise(start: (step: Step) => Promise<StepResult>, ledger: Pick<ReturnType<typeof cappedStarts>, "counts" | "capped">):
+export async function exercise(start: (step: Step) => Promise<StepResult>, ledger: Pick<ReturnType<typeof cappedStarts>, "counts" | "capped" | "exits">):
   Promise<readonly StepReport[]> {
   const report: StepReport[] = [];
   for (const step of STEPS) {
     const before = ledger.counts();
+    const exitsBefore = ledger.exits().length;
     const { passed, claudeRequests, client, refusals, diagnosis } = await start(step);
     const after = ledger.counts();
     let outcome: StepOutcome = "passed";
@@ -202,7 +268,8 @@ export async function exercise(start: (step: Step) => Promise<StepResult>, ledge
         before["mcp-enable"] !== after["mcp-enable"])) outcome = "paid_counts_changed";
     else if (ledger.capped()) outcome = "start_cap";
     else if (!passed || after.run !== expectedRuns[step]) outcome = "check_failed";
-    report.push({ step, outcome, cliStarts: after, claudeRequests, usageSource: outcome === "passed" ? usage[step] : "none",
+    report.push({ step, outcome, cliStarts: after, cliExits: ledger.exits().slice(exitsBefore), claudeRequests,
+      usageSource: outcome === "passed" ? usage[step] : "none",
       client, refusals, diagnosis });
     if (outcome !== "passed") break;
   }
@@ -715,7 +782,7 @@ async function runRelay(scratch: string, folder: string, args: LiveArguments, si
       } finally {
         client.close();
       }
-    }, { counts: () => caps.counts(), capped: () => caps.capped() || active?.capped === true }));
+    }, { counts: () => caps.counts(), capped: () => caps.capped() || active?.capped === true, exits: () => caps.exits() }));
   } finally {
     await closeProviders(deps.value.providers);
     await closeWithCompletion((done) => { relay.close(done); relay.closeAllConnections(); }, "node_server");
