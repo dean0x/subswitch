@@ -13,10 +13,13 @@ import { createCursorRunner, prepareCursorFolders, resolveCursorBinary, type Cur
 import { CursorUsageRecorder } from "./cursor-usage.js";
 import { prepareCursorWorkspaces } from "./cursor-workspace.js";
 import { subswitchStateDir } from "./routing/state-dir.js";
-import { createTogetherAuth, createTogetherKeyReader, envKeyPresent, type TogetherKeyReaderDeps } from "./together-auth.js";
+import { createTogetherAuth, createTogetherKeyReader, envKeyPresence, envKeyPresent, type TogetherKeyReaderDeps } from "./together-auth.js";
 import { createTogetherHandler } from "./together-handler.js";
 import { createKimiAuth, type KimiStoreDeps } from "./kimi-native-auth.js";
+import { KimiNativeError } from "./kimi-errors.js";
 import { createKimiNativeStore } from "./kimi-native-store.js";
+import { readDoctorFile } from "./doctor-file-read.js";
+import type { DoctorJsonDeps } from "./doctor-json.js";
 import { createKimiHandler } from "./kimi-handler.js";
 import { createGeminiAuth, type GeminiAuthDeps } from "./gemini-auth.js";
 import { createGeminiAccountBlockLatch } from "./gemini-errors.js";
@@ -28,6 +31,7 @@ import https from "node:https";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { accessSync, constants, existsSync, lstatSync, realpathSync } from "node:fs";
+import { lstat } from "node:fs/promises";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { toAnthropicErrorBody, SYNTHESIZED_HEADER, SYNTHESIZED_MARKER } from "./errors.js";
 import { applyInboundPolicy, hostGateVerdict, SERVER_TUNING } from "./inbound-policy.js";
@@ -96,6 +100,7 @@ export interface ServerDeps {
    * `ProviderId` being a closed union is that the completeness check is structural.
    */
   readonly providers: Readonly<Record<ProviderId, ProviderHandler>>;
+  readonly replyCursorNotOptedIn: (res: ServerResponse) => void;
   /** Start Cursor workspace recovery only after this server owns its TCP port. */
   readonly startCursor?: (ownedPort: number) => void;
   /**
@@ -217,14 +222,40 @@ const scheduleTimer = (expire: () => void, delay: number): (() => void) => {
   return () => clearTimeout(timer);
 };
 
+const loginKeychainDeps = () => ({
+  env: process.env, platform: process.platform, loginKeychainPath: join(homedir(), "Library", "Keychains", "login.keychain-db"),
+  exec: promisify(execFile), setTimer: scheduleTimer,
+});
+
 /** The read-only Gemini Keychain reader and network transport. Calling it reads nothing. */
 export const liveGeminiDeps = (): GeminiProviderDeps => ({
-  reader: createKeychainReader({
-    env: process.env, platform: process.platform, loginKeychainPath: join(homedir(), "Library", "Keychains", "login.keychain-db"),
-    exec: promisify(execFile), setTimer: scheduleTimer,
-  }),
+  reader: createKeychainReader(loginKeychainDeps()),
   fetch: liveGeminiFetch,
 });
+
+/** Give JSON doctor only local reads and presence probes. */
+export const liveDoctorJsonDeps = (): DoctorJsonDeps => {
+  const together = liveTogetherKeyReaderDeps();
+  const { env, platform } = together;
+  const { keychainItemPresence } = createTogetherKeyReader(together);
+  const { openStore } = liveKimiStoreDeps();
+  const { probe } = createKeychainReader(loginKeychainDeps());
+  return {
+    now: Date.now, platform, home: env.HOME, togetherEnv: envKeyPresence(env),
+    readBoundedFile: readDoctorFile,
+    readKimi: async (path, signal) => {
+      try {
+        const { record } = await openStore(path).read(signal);
+        return ok({ expires_at: record.expires_at });
+      } catch (cause) {
+        return err(cause instanceof KimiNativeError ? cause.code : "unavailable");
+      }
+    },
+    probeTogether: keychainItemPresence,
+    probeKeychain: probe,
+    lstat: (path) => lstat(path),
+  };
+};
 
 const createGeminiProvider = (config: Config, logger: Logger, deps: GeminiProviderDeps): ProviderHandler => {
   const provider = config.providers.gemini;
@@ -304,8 +335,6 @@ export const liveCursorCommandDeps = async (options: Parameters<typeof liveCurso
     conversations: { closeAll: () => {} }, usage: { flush: () => {} } });
   return ok({ binaryPath: ready.value.binaryPath, runner: registeredRunner(ready.value.runner, registry) });
 };
-
-const cursorNotOptedInHandler = notOptedInHandler("Cursor", "cursor");
 
 interface CursorStartup {
   readonly stateDir: string;
@@ -410,27 +439,29 @@ const CREDENTIAL_URLS: CredentialKindTable<readonly CredentialUrl[]> = {
   ],
 };
 
+const configRefusal = (reason: "schema" | "host", message: string) => ({ ...err(message), reason });
+
 /** Run the serve-time config checks without constructing handlers or stores. */
 export const vetConfig = (config: Config, logger: Logger, options: {
   readonly providerDeps?: ProviderDeps;
   readonly providerDestinations?: ReturnType<typeof enumerateDestinations>;
   readonly providerConfigFor?: typeof providerConfigFor;
-} = {}): Result<RedirectTable, string> => {
+} = {}): ReturnType<typeof ok<RedirectTable>> | ReturnType<typeof configRefusal> => {
   if (config.codexIngress.enabled && config.codexIngress.claude.enabled && !hasNativeDecoders())
-    return err("Codex → Claude routing requires native zstd support. Use Node 22.15 or newer; forward routing remains available.");
+    return configRefusal("schema", "Codex → Claude routing requires native zstd support. Use Node 22.15 or newer; forward routing remains available.");
 
   // All credential-bearing URL checks share the same opt-in vocabulary and diagnostics.
   for (const [key, expectedHost] of [["baseUrl", "api.anthropic.com"], ["oauthTokenUrl", "platform.claude.com"]] as const) {
     const result = vetCredentialUrl({ url: config.codexIngress.claude[key], path: `codexIngress.claude.${key}`,
       expectedHost, optInKey: "codexIngress.claude.allowInsecureBaseUrl", allowOverride: config.codexIngress.claude.allowInsecureBaseUrl,
       logger, events: CLAUDE_EVENTS, refreshToken: key === "oauthTokenUrl" });
-    if (!result.ok) return result;
+    if (!result.ok) return configRefusal("host", result.error);
   }
   for (const [key, expectedHost] of [["subscriptionBaseUrl", "chatgpt.com"], ["apiBaseUrl", "api.openai.com"]] as const) {
     const result = vetCredentialUrl({ url: config.codexIngress[key], path: `codexIngress.${key}`,
       expectedHost, optInKey: "codexIngress.allowInsecureBaseUrl", allowOverride: config.codexIngress.allowInsecureBaseUrl,
       logger, events: OPENAI_EVENTS });
-    if (!result.ok) return result;
+    if (!result.ok) return configRefusal("host", result.error);
   }
   const configuredDestinations = enumerateDestinations(config);
   // The handlers use config. An injected report must not replace the checks for their URLs.
@@ -442,7 +473,7 @@ export const vetConfig = (config: Config, logger: Logger, options: {
     for (const { hostOptIn, ...url } of withCredential(credential, CREDENTIAL_URLS)) {
       const result = vetCredentialUrl({ ...url, path: `providers.${id}.${url.key}`,
         ...(hostOptIn ? { optInKey: `providers.${id}.allowInsecureBaseUrl` } : {}), logger, events: providerEvents(id) });
-      if (!result.ok) return result;
+      if (!result.ok) return configRefusal("host", result.error);
     }
   }
   // Without injected deps, buildDeps uses the live Kimi store, which never pairs with a loopback URL.
@@ -450,14 +481,14 @@ export const vetConfig = (config: Config, logger: Logger, options: {
   if (kimiLoopback !== undefined) {
     const path = `providers.kimi.${kimiLoopback}`;
     logger.log("error", providerEvents("kimi").baseUrlHostRejected, { path });
-    return err(`${path} points at a loopback address, which only test deps can serve. ` +
+    return configRefusal("host", `${path} points at a loopback address, which only test deps can serve. ` +
       `Remove the key to use the ${config.providers.kimi.region} region host.`);
   }
   const anthropic = vetCredentialUrl({ url: config.anthropic.baseUrl, path: "anthropic.baseUrl", expectedHost: "api.anthropic.com",
     optInKey: "anthropic.allowInsecureBaseUrl", allowOverride: config.anthropic.allowInsecureBaseUrl, logger, events: ANTHROPIC_EVENTS });
-  if (!anthropic.ok) return anthropic;
+  if (!anthropic.ok) return configRefusal("host", anthropic.error);
   const redirects = buildRedirectTable(config, id => (options.providerConfigFor ?? providerConfigFor)(config, id));
-  return redirects.ok ? redirects : err(`Invalid modelRedirects: ${redirects.error.join(", ")}`);
+  return redirects.ok ? redirects : configRefusal("schema", `Invalid modelRedirects: ${redirects.error.join(", ")}`);
 };
 
 /** Vet config before the server wires its production dependencies. */
@@ -470,7 +501,7 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     ...routingOptions,
     ...(providerDestinations === undefined ? {} : { providerDestinations }),
   });
-  if (!redirects.ok) return redirects;
+  if (!redirects.ok) return err(redirects.error);
   const destinations = providerDestinations ?? enumerateDestinations(config);
   const kimiDeps = routingOptions.providerDeps?.kimi;
   const cursor = config.providers.cursor.optedIn ? createCursorProvider(config, logger, routingOptions.providerDeps?.cursor) : undefined;
@@ -528,15 +559,17 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     maxUpstreamSockets: config.anthropic.maxUpstreamSockets,
     logger,
   });
+  const hint = config.hints?.notEnabled;
+  const cursorNotOptedInHandler = notOptedInHandler("Cursor", "cursor", hint);
   const providers = {
     codex: createCodexProvider(config, logger, codexAuth, codexFetch),
     together: createTogetherProvider(config, logger, keyReaderDeps, routingOptions.fetchImpl),
     // Without the block, the fixed local error makes no store and reads no credential, file or network.
     kimi: config.providers.kimi.optedIn ? createKimiProvider(config, logger, kimiDeps ?? liveKimiStoreDeps())
-      : notOptedInHandler("Kimi", "kimi"),
+      : notOptedInHandler("Kimi", "kimi", hint),
     gemini: config.providers.gemini.optedIn
       ? createGeminiProvider(config, logger, routingOptions.providerDeps?.gemini ?? liveGeminiDeps())
-      : notOptedInHandler("Gemini", "gemini"),
+      : notOptedInHandler("Gemini", "gemini", hint),
     cursor: cursor?.handler ?? cursorNotOptedInHandler,
   } satisfies ServerDeps["providers"];
   const signedIn = (id: ProviderId): boolean => {
@@ -560,6 +593,7 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     }) : undefined,
     forwardAnthropic,
     providers,
+    replyCursorNotOptedIn: cursorNotOptedInHandler.reply,
     ...(cursor === undefined ? {} : { startCursor: cursor.start }),
     ...(redirects.value.rules.some(rule => rule.kind === "primary") ? {
       fallback: createFallbackCoordinator({ quota, clock: quota.clock, logger, forwardAnthropic, providers, signedIn }),
@@ -1021,7 +1055,7 @@ export const createProxyServer = (deps: ServerDeps): Server => {
           route = `${decision.provider}:${decision.endpoint}:${decision.model}`;
           if (ingest.value.kind === "over_window") {
             if (decision.provider === "cursor" && !config.providers.cursor.optedIn) {
-              cursorNotOptedInHandler.reply(res);
+              deps.replyCursorNotOptedIn(res);
               drainRejectedUpload(req);
               return;
             }
@@ -1051,8 +1085,8 @@ export const createProxyServer = (deps: ServerDeps): Server => {
           route = "invalid_qualified";
           const { status, type, text, headers } = invalidQualifiedModelError(model);
           model = undefined;
-          const body = decision.provider === "gemini" && !deps.config.providers.gemini.optedIn
-            ? notOptedInBody("Gemini", "gemini")
+          const body = decision.provider === "gemini" && !config.providers.gemini.optedIn
+            ? notOptedInBody("Gemini", "gemini", config.hints?.notEnabled)
             : toAnthropicErrorBody(type, text);
           respondJson(res, status, body, headers);
           if (ingest.value.kind === "over_window") drainRejectedUpload(req);

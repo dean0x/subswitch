@@ -8,12 +8,13 @@ import { parseArgs } from "node:util";
 import { createColors } from "picocolors";
 import { type Config, type LoadConfigResult, aliasesByProvider, enumerateDestinations, loadConfig, providerConfigFor, DEFAULT_PORT } from "./config.js";
 import { cursorPolicy, formatProviderBanner, formatRedirectBanner, modelProviderRows, modelRedirectRows } from "./cli-report.js";
-import { liveCursorCommandDeps, liveGeminiDeps, liveKimiStoreDeps, liveTogetherKeyReaderDeps, buildDeps, closeProviders, createProxyServer, listenServer, vetConfig } from "./server.js";
+import { liveCursorCommandDeps, liveDoctorJsonDeps, liveGeminiDeps, liveKimiStoreDeps, liveTogetherKeyReaderDeps, buildDeps, closeProviders, createProxyServer, listenServer, vetConfig } from "./server.js";
 import { CURSOR_ERRORS } from "./cursor-errors.js";
 import { CURSOR_MODEL_QUALIFIER, CURSOR_POOL_MODEL_IDS } from "./cursor-models.js";
 import { readCursorModels } from "./cursor-runner.js";
 import { noopLogger } from "./logger.js";
 import { runDoctor, makeLiveHttpGet, makeLiveTlsConnect, makeLiveListAgentFiles, makeLiveReadTextFile } from "./doctor.js";
+import { runDoctorJson } from "./doctor-json.js";
 import {
   runInitInteractive,
   runInitNonInteractive,
@@ -75,6 +76,7 @@ Commands:
   service install     Install the macOS login service
   service uninstall   Remove the macOS login service
   doctor    Check config, subscription auth, and network reachability
+            --json   Report local provider sign-in as JSON. Do not use with --client.
   init      Interactive setup — wires the selected client(s)
   models    Show effective alias table (registry × aliases)
             --json   Output model registry as JSON (no color, no TTY check)
@@ -142,7 +144,7 @@ type CliCommand =
   | { readonly kind: "stop"; readonly port?: string; readonly label?: string }
   | { readonly kind: "service"; readonly action: "install"; readonly port?: string; readonly configPath?: string }
   | { readonly kind: "service"; readonly action: "uninstall" }
-  | { readonly kind: "doctor"; readonly client: Client }
+  | { readonly kind: "doctor"; readonly client: Client; readonly json: boolean }
   | { readonly kind: "models"; readonly json: boolean; readonly client: Client; readonly schemaVersion?: 3 }
   | { readonly kind: "limits"; readonly json: boolean; readonly port?: string }
   | { readonly kind: "run-action"; readonly client: ClientId; readonly native: string[]; readonly conversation?: string }
@@ -154,7 +156,7 @@ const SERVE_FLAGS = new Set(["verbose", "quiet", "port", "detach"]);
 const STOP_FLAGS = new Set(["by", "port"]);
 const SERVICE_INSTALL_FLAGS = new Set(["port", "config"]);
 const SERVICE_UNINSTALL_FLAGS = new Set<string>();
-const DOCTOR_FLAGS = new Set(["client"]);
+const DOCTOR_FLAGS = new Set(["client", "json"]);
 const MODELS_FLAGS = new Set(["json", "client", "schema-version"]);
 const LIMITS_FLAGS = new Set(["json", "port"]);
 const INIT_FLAGS = new Set(["yes", "dry-run", "port", "settings-target", "client"]);
@@ -207,6 +209,9 @@ const parseCliArgs = (argv: string[]): { ok: true; value: CliCommand } | { ok: f
     if (values.version === true) return { ok: true, value: { kind: "version" } };
 
     const command = positionals[0] ?? "serve";
+    if (command === "doctor" && values.json === true && values.client !== undefined) {
+      return { ok: false, error: { message: "doctor --json does not accept --client" } };
+    }
     const client = parseClientSelection(values.client ?? (command === "doctor" ? "all" : "claude-code"));
     if (!client) return { ok: false, error: { message: `client must be ${CLIENT_IDS.join(", ")}, or all` } };
 
@@ -310,7 +315,7 @@ const parseCliArgs = (argv: string[]): { ok: true; value: CliCommand } | { ok: f
     }
 
     if (command === "doctor") {
-      return { ok: true, value: { kind: "doctor", client } };
+      return { ok: true, value: { kind: "doctor", client, json: values.json === true } };
     }
     if (command === "limits")
       return { ok: true, value: { kind: "limits", json: values.json === true, ...(typeof values.port === "string" ? { port: values.port } : {}) } };
@@ -491,6 +496,26 @@ const serve = async (
 // ---------------------------------------------------------------------------
 // doctor
 // ---------------------------------------------------------------------------
+
+const doctorJson = async (loaded: ReturnType<typeof loadConfig>): Promise<void> => {
+  if (!loaded.ok) {
+    errOut(`subswitch: config ${loaded.error.reason}`);
+    process.exitCode = 2;
+    return;
+  }
+  const vetted = vetConfig(loaded.value.config, noopLogger);
+  if (!vetted.ok) {
+    errOut(`subswitch: config ${vetted.reason}`);
+    process.exitCode = 2;
+    return;
+  }
+  const report = await runDoctorJson(loaded.value, liveDoctorJsonDeps());
+  if (!report.ok) {
+    fail(`doctor ${report.error}`);
+    return;
+  }
+  process.stdout.write(report.value, (error) => process.exit(error ? 1 : 0));
+};
 
 const prepareCursorCommand = ({ providers: { cursor }, port }: Config) =>
   cursor.optedIn ? liveCursorCommandDeps({ binaryPath: cursor.binaryPath, port }) : undefined;
@@ -783,6 +808,7 @@ const main = async (): Promise<void> => {
 
     case "doctor": {
       const configResult = loadConfig();
+      if (command.json) return doctorJson(configResult);
       if (!configResult.ok) {
         fail(configResult.error.message);
         return;

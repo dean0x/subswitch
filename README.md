@@ -309,6 +309,7 @@ Commands:
   service install     Install the macOS login service
   service uninstall   Remove the macOS login service
   doctor    Check config, subscription auth, and network reachability
+            --json   Report local provider sign-in as JSON. Do not use with --client.
   init      Interactive setup — wires the selected client(s)
   models    Show effective alias table (registry × aliases)
             --json   Output model registry as JSON (no color, no TTY check)
@@ -400,7 +401,55 @@ To verify a relay, they also require a live record PID.
 | `init` | non-TTY or CI without `--yes` (fail-closed, zero writes) | 1 |
 | unknown command or flag | always | 1 |
 
-`doctor` exits 1 whenever any preflight check fails — use it as a gate in scripts. `init` without `--yes` refuses to write anything when stdin is not a TTY (e.g. in CI) and exits 1 immediately with no filesystem side effects.
+Use `doctor` without `--json` as a preflight check. It exits 1 if any check fails.
+`init` without `--yes` refuses to write anything when stdin is not a TTY (e.g. in CI) and exits 1 immediately with no filesystem side effects.
+
+### `subswitch doctor --json`
+
+Use `subswitch doctor --json` for a local report. It uses the config file for this shell, not the config of the active relay.
+It does not search the shell's `PATH` for provider CLIs. It makes no network call, renews no token, writes no file and does not check the relay port.
+
+The JSON line has `schema` (always `1`), `version` (Subswitch version), `checkedAt` (UTC time) and a `providers` array.
+The rows are in this order: Codex (`codex`), Together (`together`), Kimi (`kimi`), Gemini (`gemini`) and Cursor (`cursor`).
+
+| Row field | Meaning |
+|-----------|---------|
+| `id` | Provider ID. |
+| `enabled` | Always `true` for Codex. For other providers, `true` only if their block is in the config file. The relay accepts Together model names even without the block. |
+| `state` | Result of the local check. See the states below. |
+| `expiresAt` | Access-token expiry in UTC, or `null`. It can be in the past even when the state is `signed_in`. |
+| `renewable` | Whether the local sign-in record has data for a renewal. |
+
+| State | Meaning |
+|-------|---------|
+| `signed_in` | The local check found a sign-in or API key. This does not confirm that the provider accepts it. |
+| `signed_out` | The local check did not find a sign-in or API key. |
+| `expired` | The Kimi sign-in file marks the sign-in as ended. |
+| `unknown` | The command could not determine the sign-in state. |
+| `not_checked` | The command did not check the provider's sign-in store. |
+
+`doctor --json` reads and parses the Kimi sign-in file through the Kimi store, even without a Kimi block.
+It takes no Kimi lock, writes no file, does not renew the sign-in and prints no tokens.
+
+Gemini and Cursor get presence checks even without their blocks.
+On macOS, the command queries only Keychain item attributes for these two providers. It does not read their secrets.
+For Cursor, it can also use one `lstat` to check for a regular sign-in file. It does not open the file.
+This release did not qualify `cursor-agent status`, so `doctor --json` never runs the Cursor CLI.
+The Gemini and Cursor rows always have `expiresAt: null` and `renewable: false`.
+Cursor `signed_out` can also mean that Cursor moved its sign-in store. Subswitch never turns a provider off because of a row state.
+
+In a test on macOS 27.2.1 with a locked keychain, the Gemini and Cursor checks showed no dialog and still gave a result.
+A locked keychain can still give `signed_in` because the lookup checks only if the item exists.
+This result is not a macOS guarantee.
+
+**Exit codes:**
+
+- **0:** Stdout has one JSON line, for any provider state.
+- **2:** Stdout is empty. Stderr has `subswitch: config <reason>`. The reason is `parse`, `schema`, `read`, `size` or `host`.
+  Exit 2 covers every config that `serve` refuses at start.
+- **1:** Stdout is empty. If you use `--client`, stderr has `subswitch: doctor --json does not accept --client`.
+  If the command cannot make a report, stderr has `subswitch: doctor <reason>`.
+  The reason is `provider_limit`, `output_limit` or `invalid_clock`.
 
 ### Start a relay in its own session
 
@@ -1156,12 +1205,14 @@ The config file is located by the following precedence (highest wins):
 3. `$XDG_CONFIG_HOME/subswitch/config.json` (default `~/.config/subswitch/config.json`), then built-in defaults.
    SubSwitch uses `XDG_CONFIG_HOME` only when it is an absolute path. A relative or empty value is ignored.
 
+Each Subswitch config must be a regular file of at most 1 MiB. `init` checks this limit before it writes a config.
 An explicit `SUBSWITCH_CONFIG` file is authoritative and is not merged with the user fallback.
 Explicit config paths passed by callers of `loadConfig` also bypass the merge.
-`doctor` displays every loaded source, and errors identify source paths.
+Without `--json`, `doctor` displays every loaded source, and errors identify source paths.
 
-`accessProfiles`, `routes`, `modelRedirects`, and the whole `providers.together`, `providers.kimi`, and
-`providers.cursor` blocks load only from the user configuration or an explicit file.
+`accessProfiles`, `routes`, `modelRedirects`, `hints`, and the whole `providers.together`,
+`providers.kimi`, `providers.gemini` and `providers.cursor` blocks load only from the user
+configuration or an explicit file.
 This rule includes each profile's `allowInsecureBaseUrl` value.
 A project file that declares any of these keys fails with an error, even for an empty value.
 Move those keys to the user file, or select the file with `SUBSWITCH_CONFIG`.
@@ -1298,6 +1349,7 @@ All keys and their defaults:
 | `port` | `4141` | Port the proxy listens on |
 | `logLevel` | `"info"` | Log verbosity: `debug`, `info`, `warn`, or `error` |
 | `modelRedirects` | `{}` | Up to 16 exact Claude Code source names. Use `target` or `primary: "anthropic"` with `fallbacks`. A named source also needs `claudeModel`. The `enabled` field defaults to `true`. See [Model redirect](#model-redirect). |
+| `hints.notEnabled` | not set | Text after the first sentence of a Kimi, Gemini or Cursor reply when that provider is off. |
 | `anthropic.baseUrl` | `"https://api.anthropic.com"` | Anthropic passthrough base URL |
 | `anthropic.connectTimeoutMs` | `10000` (10 s) | **Anthropic leg only** — DNS resolution and TCP connection establishment timeout (see note below) |
 | `anthropic.maxUpstreamSockets` | `256` | **Anthropic leg only** — max sockets in the keep-alive pool (see note below) |
@@ -1370,6 +1422,20 @@ All keys and their defaults:
 | `codexIngress.claude.maxAggregateBytes` | `67108864` | Maximum accumulated Claude event bytes per response; excess returns a synthesized 502. |
 | `codexIngress.claude.reasoningCache.maxEntries` | `4096` | Shared LRU entry ceiling across continuation snapshots, thinking replay, and adapted-response markers. |
 | `codexIngress.claude.reasoningCache.maxBytes` | `67108864` | Shared serialized UTF-8 byte ceiling, including cache keys. Oversized entries are not cached; evicted continuation/replay state returns 409. |
+
+Set `hints.notEnabled` in the user config or a file selected with `SUBSWITCH_CONFIG`.
+The hint replaces the default setup advice. The first sentence still says the provider is not turned on.
+Use 1 to 200 characters on one line. Use `{id}` for the provider ID. Do not use other braces.
+
+```json
+{
+  "hints": {
+    "notEnabled": "Ask the relay operator about {id}."
+  }
+}
+```
+
+An older relay refuses a config file with the new `hints` key.
 
 > **Transport scope**: `anthropic.*` and `codexIngress.*` transport limits control their
 > raw HTTP pools. `codexIngress.maxUpstreamSockets` also bounds the total pending/active
@@ -1609,6 +1675,13 @@ Only schema 3 reports `routes`. Its provider IDs are `codex` and `claude`, not t
 - **Response**: Responses SSE is translated to the Anthropic SSE event
   sequence, with pings during upstream silence; non-streaming clients get an
   aggregated JSON message.
+
+Codex sign-in errors include these messages:
+
+- “Subswitch did not find the Codex sign-in. Run `codex login` in your own Terminal.”
+- “Subswitch cannot read the Codex sign-in. Run `codex login` in your own Terminal.”
+- “The Codex sign-in has ended. Run `codex login` in your own Terminal.”
+- “Subswitch cannot write the Codex sign-in.”
 
 ## How the Claude reverse leg works
 

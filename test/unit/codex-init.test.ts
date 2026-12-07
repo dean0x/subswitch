@@ -1,8 +1,8 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { planCodexEndpoint as planEndpointResult, planCodexSetup as planSetupResult } from "../../src/codex-init.js";
-import { loadConfig, mergeConfigObjects } from "../../src/config.js";
-import type { InitFsDeps } from "../../src/init.js";
+import { loadConfig, MAX_CONFIG_BYTES, mergeConfigObjects } from "../../src/config.js";
+import { planConfigWrite, type InitFsDeps } from "../../src/init.js";
 import { resolve } from "node:path";
 
 const unwrap = <T>(result: import("../../src/result.js").Result<T, { message: string }>): T => {
@@ -40,6 +40,32 @@ describe("Codex setup parity", () => {
     assert.equal(global.codexIngress.allowInsecureBaseUrl, true); assert.equal(global.codexIngress.claude.enabled, true);
     assert.deepEqual(global.codexIngress.claude.aliases, { worker: "claude-sonnet-5" });
     assert.ok(!plans[1]!.preview.includes('model ='));
+  });
+  for (const oversized of ["/global/config.json", "/project/subswitch.config.json"]) {
+    it(`refuses an oversized setup input at ${oversized}`, async () => {
+      const fs: InitFsDeps = { readFile: async path => path === oversized ? "{}".padEnd(MAX_CONFIG_BYTES + 1) : null,
+        exists: () => false, writeFile: async () => assert.fail() };
+      const result = await planSetupResult({ client: "all", port: 4142, settingsTarget: "local" },
+        { codexConfig: "/native/config.toml", subswitchConfig: "/global/config.json", project: "/project" }, fs);
+      assert.equal(result.ok ? "accepted" : result.error.message, `Subswitch config exceeds ${MAX_CONFIG_BYTES} bytes`);
+    });
+  }
+  it("refuses a project config that exceeds the cap only after Codex setup", async () => {
+    const paths = { codexConfig: "/native/config.toml", subswitchConfig: "/global/config.json", project: "/project" };
+    const projectConfig = "/project/subswitch.config.json";
+    const options = { client: "all", port: 4142, settingsTarget: "local" } as const;
+    // Leave room for indentation and port, but not for the added Codex ingress block.
+    const input = JSON.stringify({ providers: { codex: { userAgent: "x".repeat(MAX_CONFIG_BYTES - 128) } } });
+    const fs: InitFsDeps = { readFile: async path => path === projectConfig ? input : null,
+      exists: () => false, writeFile: async () => assert.fail("planning wrote files") };
+    assert.ok(Buffer.byteLength(input) < MAX_CONFIG_BYTES);
+    const firstPlan = planConfigWrite(input, options.port, paths.project);
+    assert.ok(firstPlan.ok);
+    assert.ok(Buffer.byteLength(firstPlan.value.content) < MAX_CONFIG_BYTES);
+
+    const result = await planSetupResult(options, paths, fs);
+
+    assert.equal(result.ok ? "accepted" : result.error.message, `Subswitch config exceeds ${MAX_CONFIG_BYTES} bytes`);
   });
   it("does not overwrite reverse configuration when both clients use the same config file", async () => {
     const fs: InitFsDeps = { readFile: async () => null, exists: () => false, writeFile: async () => assert.fail() };

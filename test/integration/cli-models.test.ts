@@ -427,12 +427,13 @@ describe("CLI models --json", () => {
         ] },
       },
     }));
-    const options = { env: { SUBSWITCH_CONFIG: configPath }, recordFsUnder: watch, offlineDarwin: true };
+    const options = { env: { SUBSWITCH_CONFIG: configPath, SUBSWITCH_TEST_FS_SYNC_READS: "1" },
+      recordFsUnder: watch, offlineDarwin: true };
 
     const result = await runCliChild(folders, ["models", "--json"], options);
     assert.equal(result.code, 0, result.stderr);
     const calls = await readExecLog(folders);
-    assert.ok(calls.includes(`fs.readFileSync ${configPath}`), "Record the config read in the JSON command");
+    assert.ok(calls.includes(`fs.readSync ${configPath}`), "Record the config read in the JSON command");
     assert.deepEqual(calls.filter(call => !call.endsWith(` ${configPath}`)), ["preload"],
       "The JSON command must not touch watched credentials or attempt to start Keychain");
     assert.equal(connections, 0);

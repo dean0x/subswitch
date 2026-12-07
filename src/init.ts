@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import { type Result, ok, err } from "./result.js";
-import { DEFAULT_PORT, DEFAULT_CODEX_AUTH_FILE, expandHome, detectLegacyConfigKeys, renderLegacyKeyEntry } from "./config.js";
+import { DEFAULT_PORT, DEFAULT_CODEX_AUTH_FILE, expandHome, detectLegacyConfigKeys, MAX_CONFIG_BYTES, readBoundedRegularFile, renderLegacyKeyEntry } from "./config.js";
 import { isPlainObject } from "./plain-object.js";
 
 // ---------------------------------------------------------------------------
@@ -266,24 +266,44 @@ export const planConfigWrite = (
     port,
   };
 
-  return ok({ path, content: `${JSON.stringify(merged, null, 2)}\n` });
+  const content = checkSetupConfigText(`${JSON.stringify(merged, null, 2)}\n`);
+  return content.ok ? ok({ path, content: content.value }) : content;
 };
+
+/** Refuse a setup input or output that the relay cannot load. */
+export const checkSetupConfigText = (text: string): Result<string, InitError> =>
+  Buffer.byteLength(text, "utf8") <= MAX_CONFIG_BYTES ? ok(text)
+    : err({ kind: "invalid_input", message: `Subswitch config exceeds ${MAX_CONFIG_BYTES} bytes` });
 
 // ---------------------------------------------------------------------------
 // Effectful write (injectable fs deps for tests)
 // ---------------------------------------------------------------------------
 
 export interface InitFsDeps {
-  /** Read file; returns null on ENOENT, throws on other errors. */
-  readonly readFile: (path: string) => Promise<string | null>;
+  /** Return null for a missing file. Bound a Subswitch config read at the file descriptor. */
+  readonly readFile: (path: string, kind?: "subswitch-config") => Promise<string | null>;
   /** Write file atomically (creates parent directories first). */
   readonly writeFile: (path: string, content: string) => Promise<void>;
   /** Returns true if path exists. */
   readonly exists: (path: string) => boolean;
 }
 
+export const readSetupConfig = async (deps: InitFsDeps, path: string): Promise<Result<string | null, InitError>> => {
+  try {
+    const text = await deps.readFile(path, "subswitch-config");
+    return text === null ? ok(null) : checkSetupConfigText(text);
+  } catch (cause) {
+    return err({ kind: "write_error", message: `cannot read ${path}: ${String(cause)}` });
+  }
+};
+
 export const makeRealFsDeps = (): InitFsDeps => ({
-  readFile: async (path: string): Promise<string | null> => {
+  readFile: async (path, kind): Promise<string | null> => {
+    if (kind === "subswitch-config") {
+      const file = readBoundedRegularFile(path, MAX_CONFIG_BYTES);
+      if (!file.ok) throw new Error(file.error.message);
+      return file.value?.toString("utf8") ?? null;
+    }
     try {
       return await fsReadFile(path, "utf8");
     } catch (e) {
@@ -335,13 +355,9 @@ export const executeInit = async (
   const settingsPath = settingsPathFor(options.settingsTarget, projectDir);
 
   // 1. Read both existing files (all reads before any write).
-  let existingConfigJson: string | null;
+  const existingConfig = await readSetupConfig(deps, configPath);
+  if (!existingConfig.ok) return existingConfig;
   let existingSettingsJson: string | null;
-  try {
-    existingConfigJson = await deps.readFile(configPath);
-  } catch (e) {
-    return err({ kind: "write_error", message: `cannot read ${configPath}: ${String(e)}` });
-  }
   try {
     existingSettingsJson = await deps.readFile(settingsPath);
   } catch (e) {
@@ -349,7 +365,7 @@ export const executeInit = async (
   }
 
   // 2. Plan both writes (pure — if either fails, nothing is written).
-  const configPlan = planConfigWrite(existingConfigJson, options.port, projectDir);
+  const configPlan = planConfigWrite(existingConfig.value, options.port, projectDir);
   if (!configPlan.ok) return err(configPlan.error);
 
   const settingsPlan = planSettingsWrite(existingSettingsJson, options.port, options.settingsTarget, projectDir);
@@ -457,9 +473,9 @@ const seedWizard = async (
   const configPath = join(projectDir, "subswitch.config.json");
   let existingPort: number | undefined;
   try {
-    const existingJson = await deps.readFile(configPath);
-    if (existingJson !== null) {
-      const parsed: unknown = JSON.parse(existingJson);
+    const existing = await readSetupConfig(deps, configPath);
+    if (existing.ok && existing.value !== null) {
+      const parsed: unknown = JSON.parse(existing.value);
       if (isPlainObject(parsed)) {
         if (typeof parsed["port"] === "number") existingPort = parsed["port"];
       }
@@ -642,10 +658,14 @@ export const runInitDryRun = async (
   const configPath = join(projectDir, "subswitch.config.json");
   const settingsPath = settingsPathFor(options.settingsTarget, projectDir);
 
-  const existingConfigJson = await deps.readFile(configPath);
+  const existingConfig = await readSetupConfig(deps, configPath);
+  if (!existingConfig.ok) {
+    errWrite(`subswitch init --dry-run: ${existingConfig.error.message}`);
+    return 1;
+  }
   const existingSettingsJson = await deps.readFile(settingsPath);
 
-  const configPlan = planConfigWrite(existingConfigJson, options.port, projectDir);
+  const configPlan = planConfigWrite(existingConfig.value, options.port, projectDir);
   if (!configPlan.ok) {
     errWrite(`subswitch init --dry-run: ${configPlan.error.message}`);
     return 1;

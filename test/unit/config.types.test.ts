@@ -93,3 +93,18 @@ const providerSettingsAreReachableOnlyThroughProviders = (config: Config): void 
   void anthropicAsProvider;
 };
 void providerSettingsAreReachableOnlyThroughProviders;
+
+const hintsAreOptionalAndReadOnly = (config: Config): string | undefined => {
+  const missingBlock: Pick<Config, "hints"> = {};
+  const missingText: NonNullable<Config["hints"]> = {};
+  void [missingBlock, missingText];
+
+  // @ts-expect-error resolved config does not accept a new hints block.
+  config.hints = {};
+  if (config.hints !== undefined) {
+    // @ts-expect-error resolved hint text is read-only.
+    config.hints.notEnabled = "replacement";
+  }
+  return config.hints?.notEnabled;
+};
+void hintsAreOptionalAndReadOnly;

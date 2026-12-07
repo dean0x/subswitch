@@ -35,8 +35,8 @@ const run = async (t: TestContext, dry?: DryOptions) => {
   const network = t.mock.method(globalThis, "fetch", async () => assert.fail("No external fetch in a dry run."));
   const paths: string[] = [];
   const stop = recordFsPaths(base, (call, path) => {
-    if (call.endsWith("readFile") || call === "fs.readFileSync") paths.push(path);
-  });
+    if (call.endsWith("readFile") || call === "fs.readFileSync" || call === "fs.readSync") paths.push(path);
+  }, { syncReads: true });
   t.after(stop);
   const checks = () => main(["--dry-run", "--evidence-root", root], io, dry);
   const evidence = async () => Promise.all((await readdir(root)).sort().map(async folder => {
