@@ -683,3 +683,88 @@ describe("source-text guards: public text", () => {
     assert.ok(machinePaths().includes(dirname(REPO_DIR)) || dirname(REPO_DIR).split("/").filter(Boolean).length < 2);
   });
 });
+
+// G12: each assert.ok or assert call in e2e/gates gives a fixed message.
+//
+//   Background: without a message, Node 22.15 makes the assert.ok message from the source text.
+//   It reads the file at the stack position and parses it again and again with acorn. For the Cursor
+//   fake client, which tsx runs, this parse did not end within 30 s, so the client did not exit and the
+//   byte-cap dry run timed out on Node 22.15.0 in CI. Node 22.22 and 24.22 do not parse the file.
+//
+//   Mutation that proves it: remove the message from one assert.ok call in a gate file and this test
+//   goes RED. Put the message back and it returns GREEN.
+const ASSERT_CALL = /(?<![\w$.])assert(?:\.ok)?\s*\(/g;
+const OPENERS: Readonly<Record<string, string>> = { "(": ")", "[": "]", "{": "}" };
+/** A "/" after one of these characters (or at the start) opens a regex literal, not a division. */
+const REGEX_PREFIX = /[(,=:[!&|?{};]$|^$/;
+
+/** The index of the last character of the string, template or regex literal that starts at `start`. */
+const literalEnd = (text: string, start: number): number => {
+  const quote = text[start];
+  let inClass = false;
+  for (let i = start + 1; i < text.length; i++) {
+    const char = text[i];
+    if (char === "\\") { i++; continue; }
+    if (quote === "/") {
+      if (char === "[") inClass = true;
+      else if (char === "]") inClass = false;
+      else if (char === "/" && !inClass) return i;
+      continue;
+    }
+    if (char === quote) return i;
+  }
+  return text.length;
+};
+
+/** True when the call whose "(" is at `open` has two or more non-empty top-level arguments; undefined when it does not close. */
+const hasMessage = (text: string, open: number): boolean | undefined => {
+  const closers: string[] = [];
+  let args = 0;
+  let filled = false;
+  for (let i = open; i < text.length; i++) {
+    const char = text[i] ?? "";
+    const next = text[i + 1];
+    if (char === "/" && next === "/") { i = text.indexOf("\n", i); if (i < 0) return undefined; continue; }
+    if (char === "/" && next === "*") { i = text.indexOf("*/", i + 2) + 1; if (i <= 0) return undefined; continue; }
+    if (closers.length === 1 && char === ",") { if (filled) args++; filled = false; continue; }
+    if (closers.length === 1 && char === ")") return args + (filled ? 1 : 0) >= 2;
+    if (i > open && char.trim() !== "") filled = true;
+    if (char === '"' || char === "'" || char === "`" ||
+      (char === "/" && REGEX_PREFIX.test(text.slice(open, i).trimEnd().slice(-1)))) {
+      i = literalEnd(text, i);
+      continue;
+    }
+    const closer = OPENERS[char];
+    if (closer !== undefined) closers.push(closer);
+    else if (char === closers.at(-1)) closers.pop();
+  }
+  return undefined;
+};
+
+/** The line numbers of the assert.ok or assert calls in `text` that give no message or do not close. */
+const assertsWithoutMessage = (text: string): number[] => [...text.matchAll(ASSERT_CALL)]
+  .filter((match) => hasMessage(text, match.index + match[0].length - 1) !== true)
+  .map((match) => text.slice(0, match.index).split("\n").length);
+
+describe("source-text guards: gate asserts", () => {
+  it("G12: each assert.ok call in e2e/gates gives a fixed message", () => {
+    const files = globSync("e2e/gates/**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: REPO_DIR });
+    const client = "e2e/gates/cursor-live-fake-client.ts";
+    assert.ok(files.includes(client), `The search must find ${client}`);
+    assert.ok([...readRepo(client).matchAll(ASSERT_CALL)].length >= 8, `The scan must find the assert.ok calls in ${client}`);
+    const found = files.flatMap((file) => assertsWithoutMessage(readRepo(file)).map((line) => `${file}:${line}`));
+    assert.deepEqual(found, [], "Give each of these assert.ok calls a fixed message");
+  });
+
+  it("G12 positive control: the scan finds a call without a message and accepts a call with one", () => {
+    for (const text of ["assert.ok(a);", "assert(a && b);", "assert.ok(f(a, b));", "assert.ok(/^\\d{1,5}$/.test(x));",
+      'assert.ok(s.includes("a, b"));', "assert.ok(`${a}, ${b}`);", "assert.ok([a, b].includes(c));", "assert.ok(a,);",
+      "assert.ok(a // why, not a message\n);", "assert.ok(a"]) {
+      assert.deepEqual(assertsWithoutMessage(text), [1], text);
+    }
+    for (const text of ['assert.ok(a, "m");', 'assert(a && b, "m");', 'assert.ok(/\\(/.test(x), "m");', "assert.ok(f(a, b), `m`);",
+      'assert.ok(\n  a,\n  "m",\n);', 'assert.ok(x / 2 > 1, "m");', 'assert.equal(a, b); notassert(a); x.assert(a);']) {
+      assert.deepEqual(assertsWithoutMessage(text), [], text);
+    }
+  });
+});

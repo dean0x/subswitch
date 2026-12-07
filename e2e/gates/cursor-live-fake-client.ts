@@ -32,15 +32,17 @@ const use = z.object({ type: z.literal("tool_use"), name: z.literal("Read"), id:
 const text = z.object({ type: z.literal("text"), text: z.string() });
 
 async function run(): Promise<void> {
-  assert.ok(base !== undefined && /^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(base));
-  assert.ok(admission !== undefined && /^[a-f0-9-]{36}$/.test(admission));
-  assert.ok(home && config && home !== config && home !== process.cwd() && config !== process.cwd());
+  // Give each assert.ok a fixed message: without one, Node 22.15 parses this file and the client can hang (guard G12).
+  assert.ok(base !== undefined && /^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(base), "Expected a loopback base URL.");
+  assert.ok(admission !== undefined && /^[a-f0-9-]{36}$/.test(admission), "Expected an admission value.");
+  assert.ok(home && config && home !== config && home !== process.cwd() && config !== process.cwd(),
+    "Expected separate home, config and work folders.");
   assert.deepEqual(await readdir(home), []);
   assert.deepEqual(await readdir(config), []);
   assert.deepEqual(await readdir(process.cwd()), ["package.json"]);
   assert.equal(process.env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1");
   assert.equal(process.env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "256");
-  assert.ok(paid || model === "cursor:composer-2.5");
+  assert.ok(paid || model === "cursor:composer-2.5", "Expected the base or the paid Cursor model.");
   assert.deepEqual(args, ["--print", "--setting-sources", "", "--settings", '{"disableAllHooks":true}', "--disable-slash-commands",
     "--strict-mcp-config", "--no-session-persistence", "--tools", read ? "Read" : "", "--allowedTools", read ? "Read(./package.json)" : "",
     "--permission-mode", "dontAsk", "--model", model, "--effort", "low", "--output-format", "json", "--max-turns", read ? "2" : "1",
@@ -119,12 +121,11 @@ async function run(): Promise<void> {
     return;
   }
   const decode = async (response: Response) => {
-    // Use a fixed message so Node does not read source text for this assertion.
     assert.ok(response.ok && response.headers.get("content-type")?.startsWith("text/event-stream"), "Expected a successful event stream.");
     const stream = await readCapped(response, MAX_REPLY);
-    assert.ok(stream.includes("event: message_stop\n"));
+    assert.ok(stream.includes("event: message_stop\n"), "Expected a message_stop event.");
     const folded = aggregateFrames(stream.split("\n\n"), "cursor");
-    assert.ok(folded.ok && folded.value.kind === "message");
+    assert.ok(folded.ok && folded.value.kind === "message", "Expected one complete message.");
     assert.match(String(folded.value.message["id"]), /^msg_cursor_[a-f0-9]{32}$/);
     return folded.value.message;
   };
@@ -136,7 +137,8 @@ async function run(): Promise<void> {
   }
   assert.equal(initial["stop_reason"], "tool_use");
   const [call] = z.tuple([use]).parse(initial["content"]);
-  assert.ok(call.input.file_path === "./package.json" || call.input.file_path === resolve("package.json"));
+  assert.ok(call.input.file_path === "./package.json" || call.input.file_path === resolve("package.json"),
+    "Expected a Read call for package.json.");
   const result = claudeReadText(await readFile("./package.json", "utf8"));
   const resumed = await post("/v1/messages", { ...body, messages: [...messages, { role: "assistant", content: [call] },
     { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: result }] }] });
