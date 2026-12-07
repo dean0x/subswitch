@@ -3,13 +3,13 @@ import { Readable } from "node:stream";
 import { finished, pipeline } from "node:stream/promises";
 import { test } from "node:test";
 import { aggregateFrames } from "../../src/codex-response.js";
-import { createCursorStream, type CursorStreamStop, type CursorToolRefusal } from "../../src/cursor-stream.js";
+import { createCursorStream, type CursorStreamRefusal, type CursorStreamStop, type CursorToolRefusal } from "../../src/cursor-stream.js";
 import { assistant, builtins, CHAT_ID, init, LIVE_MCP_FIELDS, liveTool, mcp, result, thinking, tool } from "../fixtures/cursor-events.js";
 
 const wire = (...events: unknown[]): Buffer => Buffer.from(events.map((event) => JSON.stringify(event)).join("\n") + "\n");
 
 const setup = (maxOutputTokens = 20_000,
-  options: Pick<Parameters<typeof createCursorStream>[0], "onToolRefusal" | "onStreamRefusal" | "stopOnBuiltinTool"> = {}) => {
+  options: Pick<Parameters<typeof createCursorStream>[0], "expectedChatId" | "onToolRefusal" | "onStreamRefusal" | "stopOnBuiltinTool"> = {}) => {
   const stops: CursorStreamStop[] = [];
   let time = 0;
   let alarmCount = 0;
@@ -579,26 +579,41 @@ test("accepts unknown telemetry keys on the result, thinking and assistant event
   assert.doesNotMatch(frames.join(""), /fixture-(?:thinking|event|message|result)|HIDE/);
 });
 
-for (const [label, event] of [
-  ["a negative reasoningTokens", { ...result, usage: { ...liveUsage, reasoningTokens: -1 } }],
-  ["a fractional reasoningTokens", { ...result, usage: { ...liveUsage, reasoningTokens: 1.5 } }],
-  ["an extra key on an assistant text block",
-    { ...assistant("fixture-text"), message: { role: "assistant", content: [{ type: "text", text: "fixture-text", citations: [] }] } }],
+const streamFact = (check: CursorStreamRefusal["check"], code: string | null = null,
+  path: string[] = [], keys: string[] = []): CursorStreamRefusal => ({ check, code, path, keys });
+
+for (const [label, reasoningTokens, code] of [
+  ["a negative reasoningTokens", -1, "too_small"],
+  ["a fractional reasoningTokens", 1.5, "invalid_type"],
 ] as const) {
   test(`still refuses ${label}`, async () => {
-    const stream = setup();
-    const frames = await run(stream, wire(init, event, result));
-    expectStop(stream, "run_failed", "cursor_run_failed");
-    assert.doesNotMatch(frames.join(""), /fixture-text|message_stop/);
+    const facts: CursorStreamRefusal[] = [];
+    const stream = setup(undefined, { onStreamRefusal: (fact) => { facts.push(fact); } });
+    const frames = await run(stream, wire(init, { ...result, usage: { ...liveUsage, reasoningTokens } }));
+    assert.deepEqual(facts, [streamFact("result", code, ["usage", "reasoningTokens"])]);
+    expectStop(stream, ...runFailed);
+    assert.doesNotMatch(frames.join(""), /message_stop/);
   });
 }
 
-const streamFact = (check: string, code: string | null = null, path: string[] = [], keys: string[] = []) => ({ check, code, path, keys });
-for (const [label, events, expected] of [
+test("still refuses an extra key on an assistant text block", async () => {
+  const stream = setup();
+  const event = { ...assistant("fixture-text"),
+    message: { role: "assistant", content: [{ type: "text", text: "fixture-text", citations: [] }] } };
+  const frames = await run(stream, wire(init, event, result));
+  expectStop(stream, ...runFailed);
+  assert.doesNotMatch(frames.join(""), /fixture-text|message_stop/);
+});
+
+type StreamFactCase = readonly [label: string, events: readonly Buffer[], expected: CursorStreamRefusal,
+  options?: { expectedChatId?: string; maxOutputTokens?: number }];
+const streamFactCases: readonly StreamFactCase[] = [
   ["malformed JSON", [Buffer.from('{"fixture"\n')], streamFact("line")],
   ["an invalid event type", [wire(init, { type: 7 })], streamFact("envelope", "invalid_type", ["type"])],
   ["an unknown init key", [wire({ ...init, other: "fixture-field" })], streamFact("init", "unrecognized_keys", [], ["other"])],
   ["a second init", [wire(init, init)], streamFact("init_repeat")],
+  ["a different chat on resume", [wire(init)], streamFact("resume_chat"),
+    { expectedChatId: "00000000-0000-4000-8000-000000000002" }],
   ["output before init", [wire(assistant("fixture-text"))], streamFact("chat_order")],
   ["an invalid usage count", [wire(init, { ...result, usage: { ...result.usage, outputTokens: -1 } })],
     streamFact("result", "too_small", ["usage", "outputTokens"])],
@@ -606,13 +621,17 @@ for (const [label, events, expected] of [
   ["a thinking delta with no text", [wire(init, { type: "thinking", subtype: "delta" })], streamFact("thinking")],
   ["an invalid assistant role", [wire(init, { ...assistant("fixture-text"), message: { role: "user", content: [] } })],
     streamFact("assistant", "invalid_value", ["message", "role"])],
+  ["too many total MCP input bytes", [wire(init, largeMcp("fixture-first")), wire(largeMcp("fixture-next"))],
+    streamFact("tool_input"), { maxOutputTokens: 2_000_000 }],
   ["a missing result", [wire(init, assistant("fixture-text"))], streamFact("no_result")],
-] as const) {
+  ["a result before the tool window ends", [wire(init, mcpStart("alpha"), result)], streamFact("tool_window")],
+];
+for (const [label, events, expected, { maxOutputTokens, ...options } = {}] of streamFactCases) {
   test(`reports the stream check that refused ${label}, with closed schema facts only`, async () => {
-    const facts: unknown[] = [];
-    const stream = setup(20_000, { onStreamRefusal: (fact) => { facts.push(fact); } });
+    const facts: CursorStreamRefusal[] = [];
+    const stream = setup(maxOutputTokens, { ...options, onStreamRefusal: (fact) => { facts.push(fact); } });
     await run(stream, ...events);
-    expectStop(stream, "run_failed", "cursor_run_failed");
+    expectStop(stream, ...runFailed);
     assert.deepEqual(facts, [expected]);
     assert.doesNotMatch(JSON.stringify(facts), /fixture|00000000/);
   });
