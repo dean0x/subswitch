@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.14.0] - 2026-12-07
+
+### Added
+
+- `authFallbacks` lets Claude Code switch to Claude on selected Codex, Kimi, Together and Gemini sign-in failures. Each entry matches the exact request model name. The relay can reload the table without a restart.
+- If a thinking block stops a switch to Claude, the provider reply tells the client why.
+- `npm run probe:auth-fallback` checks one switch through a scratch relay. The dry run uses a fake Anthropic reply. The live check requires typed confirmation and an Anthropic subscription.
+
+### Changed
+
+- Older relays refuse a config file with `authFallbacks`. Set it in the user config or the file that `SUBSWITCH_CONFIG` names, not in a project config.
+
+### Fixed
+
+- A 429 or 408 from the Codex or Kimi sign-in service does not indicate an ended sign-in or cause a switch to Claude.
+
 ## [0.13.0] - 2026-12-07
 
 ### Added
