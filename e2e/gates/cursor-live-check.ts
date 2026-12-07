@@ -11,7 +11,7 @@ import { AnthropicMessageSchema } from "../../src/anthropic-wire-types.js";
 import { loadConfig, type Config, type LoadConfigResult } from "../../src/config.js";
 import { CURSOR_FOLDERS } from "../../src/cursor-contract.js";
 import { CURSOR_ERRORS, type CursorErrorCode } from "../../src/cursor-errors.js";
-import { cursorFieldTypes, type CursorFieldType, type CursorToolRefusal } from "../../src/cursor-stream.js";
+import { cursorFieldTypes, type CursorFieldType, type CursorStreamRefusal, type CursorToolRefusal } from "../../src/cursor-stream.js";
 import { CURSOR_EVENTS } from "../../src/provider-events.js";
 import type { CursorProcess, CursorRunner } from "../../src/cursor-runner.js";
 import { isReservedAnthropicName } from "../../src/models.js";
@@ -29,10 +29,14 @@ export const RUN_TIMEOUT_MS = 90_000;
 export const RUN_REPLY_BYTES = 256 * 1024;
 export const START_CAPS = { run: 3, "mcp-list": 3, "mcp-enable": 2 } as const;
 export type StartCounts = { readonly [K in keyof typeof START_CAPS]: number };
+/** `--paid-grok` mode (founder card D-477 A): one paid CLI run, with the one mcp list and one mcp enable of a plain step. */
+export const PAID_START_CAPS: StartCounts = { run: 1, "mcp-list": 1, "mcp-enable": 1 };
 export type StepOutcome = "passed" | "check_failed" | "start_cap" | "paid_counts_changed";
 type UsageSource = "none" | "result" | "estimate_then_result";
 const STEPS = ["plain_stream", "tool_round_trip", "paid_refusal"] as const;
-export type Step = (typeof STEPS)[number];
+export const PAID_STEPS = ["paid_reply"] as const;
+export type Step = (typeof STEPS)[number] | (typeof PAID_STEPS)[number];
+type Steps = typeof STEPS | typeof PAID_STEPS;
 interface ClaudeRequests { readonly messages: number; readonly countTokens: number }
 /** Closed facts of the native client exit. Client text never enters the report. */
 export interface ClientFacts {
@@ -71,21 +75,23 @@ export interface ReadInputFact {
 }
 /**
  * Closed facts of the Cursor route in one step. `legEvent` is the fixed event of the first leg failure,
- * `replyCheck` the probe reply check that refused, and `toolRefusal` the stream path that refused a CLI tool event.
+ * `replyCheck` the probe reply check that refused, `toolRefusal` the stream path that refused a CLI tool event, and
+ * `streamRefusal` the stream check that ended a run with `run_failed`.
  */
 export interface Diagnosis {
   readonly cursorRequests: number;
   readonly legEvent: string | null;
   readonly replyCheck: ReplyCheck | null;
   readonly toolRefusal: CursorToolRefusal | null;
+  readonly streamRefusal: CursorStreamRefusal | null;
   readonly readInput: ReadInputFact | null;
   readonly continuation: ContinuationFact | null;
   /** The closed shape of each admitted paid-step request, in order. */
   readonly paidRequests: readonly BodyShape[];
 }
 const LEG_EVENTS: ReadonlySet<string> = new Set(Object.values(CURSOR_EVENTS));
-const noDiagnosis = (): Diagnosis => ({ cursorRequests: 0, legEvent: null, replyCheck: null, toolRefusal: null, readInput: null, continuation: null,
-  paidRequests: [] });
+const noDiagnosis = (): Diagnosis => ({ cursorRequests: 0, legEvent: null, replyCheck: null, toolRefusal: null, streamRefusal: null,
+  readInput: null, continuation: null, paidRequests: [] });
 interface StepReport {
   readonly step: Step;
   readonly outcome: StepOutcome;
@@ -98,7 +104,10 @@ interface StepReport {
   readonly refusals: Refusals;
   readonly diagnosis: Diagnosis;
 }
-export type MainIO = GateMainIO & {
+/** `paidGrok` selects the one-step paid mode of `--paid-grok`. */
+export interface CursorArguments extends LiveArguments { readonly paidGrok: boolean }
+export type MainIO = Omit<GateMainIO, "run"> & {
+  readonly run: (args: CursorArguments) => Promise<boolean>;
   readonly wait: (ms: number) => Promise<boolean>;
   readonly clientReady: () => Promise<boolean>;
 };
@@ -107,7 +116,7 @@ const ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const MCP_ENTRY = join(ROOT, "dist/cursor-mcp.js");
 const FAKE_CLIENT = fileURLToPath(new URL("./cursor-live-fake-client.ts", import.meta.url));
 const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
-const POOL_MODEL = "cursor:composer-2.5";
+const POOL_MODEL = "cursor:composer";
 const PAID_MODEL = "cursor:grok-4.7-high";
 const PLAIN_ASK = "Reply with the single word ready.";
 const TOOL_ASK = "Call the Read tool of the subswitch_cursor_bridge MCP server once. Set its file_path argument to the absolute path of package.json in Claude Code's working directory. Use no other argument. Use no built-in tool. Return only the name field.";
@@ -119,25 +128,40 @@ const noClaudeRequests = (): ClaudeRequests => ({ messages: 0, countTokens: 0 })
 const noRefusals = (): Refusals => ({ auth: 0, relay: 0, first: null, shape: null });
 const MAX_SHAPE_ITEMS = 64;
 const VERSION_TIMEOUT_MS = 10_000;
-const usage = { plain_stream: "result", tool_round_trip: "estimate_then_result", paid_refusal: "none" } as const;
-const expectedRuns = { plain_stream: 1, tool_round_trip: 3, paid_refusal: 3 } as const;
+const usage = { plain_stream: "result", tool_round_trip: "estimate_then_result", paid_refusal: "none", paid_reply: "result" } as const;
+const expectedRuns = { plain_stream: 1, tool_round_trip: 3, paid_refusal: 3, paid_reply: 1 } as const;
 /**
  * The Cursor requests each step admits. Claude Code retries a refused paid request even with `x-should-retry: false`
  * (run 12, 2026-11-30: 3 requests), so the paid step admits the refusal and at most 3 retries. Each must get the
- * same paid-model refusal and start no CLI.
+ * same paid-model refusal and start no CLI. The paid reply admits one request: a retry is refused before the CLI.
  */
-const admittedRequests = { plain_stream: 1, tool_round_trip: 2, paid_refusal: 4 } as const;
+const admittedRequests = { plain_stream: 1, tool_round_trip: 2, paid_refusal: 4, paid_reply: 1 } as const;
 const totalAdmittedRequests = STEPS.reduce((total, step) => total + admittedRequests[step], 0);
+const perRun = `${RUN_REPLY_BYTES / 1024} KiB and ${RUN_TIMEOUT_MS / 1000} s per run`;
 export const LIVE_PHRASE = `start the Cursor live check: ${totalAdmittedRequests} admitted Claude requests, ` +
   `${START_CAPS.run} CLI runs, ${START_CAPS["mcp-list"]} mcp lists, ${START_CAPS["mcp-enable"]} mcp enables, ` +
-  `${RUN_REPLY_BYTES / 1024} KiB and ${RUN_TIMEOUT_MS / 1000} s per run, no paid models`;
-const modelFor = (step: Step): string => step === "paid_refusal" ? PAID_MODEL : POOL_MODEL;
+  `${perRun}, no paid models`;
+export const PAID_LIVE_PHRASE = `start the Cursor paid check: ${admittedRequests.paid_reply} admitted Claude request, ` +
+  `${PAID_START_CAPS.run} paid CLI run on grok-4.7-high, ${PAID_START_CAPS["mcp-list"]} mcp lists, ` +
+  `${PAID_START_CAPS["mcp-enable"]} mcp enables, ${perRun}, local cutoffs only, no provider limit`;
+const PAID_FLAG = "--paid-grok";
+const stepsOf = ({ paidGrok }: CursorArguments): Steps => paidGrok ? PAID_STEPS : STEPS;
+const modelFor = (step: Step): string => step === "paid_refusal" || step === "paid_reply" ? PAID_MODEL : POOL_MODEL;
 
-export const main = (args: readonly string[], io: MainIO): Promise<number> =>
-  gatedMain(args, io, LIVE_PHRASE, async () => {
-    if (!await io.clientReady()) return err("claude_unavailable");
-    return (await io.wait(COOLDOWN_MS)) ? ok(undefined) : err("cooldown_interrupted");
-  });
+/** Without `--paid-grok`, the check is the base check. With it once, the check is the one-step paid check. */
+export const main = (args: readonly string[], io: MainIO): Promise<number> => {
+  const flags = args.filter((arg) => arg === PAID_FLAG).length;
+  if (flags > 1) {
+    io.out(JSON.stringify({ success: false, code: "invalid_input" }));
+    return Promise.resolve(2);
+  }
+  const paidGrok = flags === 1;
+  return gatedMain(args.filter((arg) => arg !== PAID_FLAG), { ...io, run: (parsed) => io.run({ ...parsed, paidGrok }) },
+    paidGrok ? PAID_LIVE_PHRASE : LIVE_PHRASE, async () => {
+      if (!await io.clientReady()) return err("claude_unavailable");
+      return (await io.wait(COOLDOWN_MS)) ? ok(undefined) : err("cooldown_interrupted");
+    });
+};
 
 /** Start `claude --version` with the PATH of the live steps. It makes no model request. */
 export async function claudeReady(run: typeof nativeProcess = nativeProcess): Promise<boolean> {
@@ -166,6 +190,12 @@ export function preflight(userConfig: Result<LoadConfigResult, ProxyError>, mcpE
 export function probeConfig(config: Config): Config {
   return { ...config, providers: { ...config.providers, cursor: { ...config.providers.cursor,
     allowPaidModels: false, requestTimeoutMs: RUN_TIMEOUT_MS, maxRunOutputTokens: MAX_OUTPUT_TOKENS } } };
+}
+
+/** The `--paid-grok` config: the base bounds, with paid models allowed for this run only. */
+export function paidProbeConfig(config: Config): Config {
+  const base = probeConfig(config);
+  return { ...base, providers: { ...base.providers, cursor: { ...base.providers.cursor, allowPaidModels: true } } };
 }
 
 export const promptAllowed = (bytes: number): Result<void, "input_over_cap"> =>
@@ -219,7 +249,7 @@ function boundRunReply(child: CursorProcess, meter: { bytes: number }): CursorPr
 }
 
 /** The Cursor registry calls this wrapper after its own admission checks and before spawn. */
-export function cappedStarts(inner: CursorRunner, canStart: () => boolean = () => true) {
+export function cappedStarts(inner: CursorRunner, canStart: () => boolean = () => true, caps: StartCounts = START_CAPS) {
   let counts = noStarts();
   let capped = false;
   const exits: CliExit[] = [];
@@ -233,7 +263,7 @@ export function cappedStarts(inner: CursorRunner, canStart: () => boolean = () =
   const runner: CursorRunner = {
     start: (form) => {
       const { kind } = form;
-      if (capped || !canStart() || !isCounted(kind) || counts[kind] >= START_CAPS[kind]) {
+      if (capped || !canStart() || !isCounted(kind) || counts[kind] >= caps[kind]) {
         capped = true;
         return err("run_failed");
       }
@@ -256,10 +286,11 @@ interface StepResult {
   readonly refusals: Refusals;
   readonly diagnosis: Diagnosis;
 }
-export async function exercise(start: (step: Step) => Promise<StepResult>, ledger: Pick<ReturnType<typeof cappedStarts>, "counts" | "capped" | "exits">):
+export async function exercise(start: (step: Step) => Promise<StepResult>, ledger: Pick<ReturnType<typeof cappedStarts>, "counts" | "capped" | "exits">,
+  steps: Steps = STEPS):
   Promise<readonly StepReport[]> {
   const report: StepReport[] = [];
-  for (const step of STEPS) {
+  for (const step of steps) {
     const before = ledger.counts();
     const exitsBefore = ledger.exits().length;
     const { passed, claudeRequests, client, refusals, diagnosis } = await start(step);
@@ -541,6 +572,7 @@ interface Session {
   legEvent: string | null;
   replyCheck: ReplyCheck | null;
   toolRefusal: CursorToolRefusal | null;
+  streamRefusal: CursorStreamRefusal | null;
   readSchema: ReadSchema;
   readInput: ReadInputFact | null;
   continuation: ContinuationFact | null;
@@ -593,7 +625,7 @@ function controlClient(folder: string, pkg: string) {
   return {
     open(step: Step): Session {
       current = { step, key: randomUUID(), claimed: 0, replies: 0, failed: false, capped: false,
-        claudeRequests: noClaudeRequests(), refusals: noRefusals(), legEvent: null, replyCheck: null, toolRefusal: null,
+        claudeRequests: noClaudeRequests(), refusals: noRefusals(), legEvent: null, replyCheck: null, toolRefusal: null, streamRefusal: null,
         readSchema: {}, readInput: null, continuation: null, paidRequests: [] };
       return current;
     },
@@ -607,6 +639,9 @@ function controlClient(folder: string, pkg: string) {
     },
     toolRefused(fact: CursorToolRefusal): void {
       if (current !== undefined) current.toolRefusal ??= fact;
+    },
+    streamRefused(fact: CursorStreamRefusal): void {
+      if (current !== undefined) current.streamRefusal ??= fact;
     },
     checkReply(message: Readonly<Record<string, unknown>>, lateTools: number): Result<void, "tool_not_allowed" | "run_failed"> {
       const session = current;
@@ -717,7 +752,7 @@ function passedClient(child: NativeProcessResult, session: Session, expected: st
     child.code === 0 && !reply.data.is_error && reply.data.result.trim() === expected;
 }
 
-async function runRelay(scratch: string, folder: string, args: LiveArguments, signal: AbortSignal,
+async function runRelay(scratch: string, folder: string, args: CursorArguments, signal: AbortSignal,
   fixture?: string): Promise<Result<readonly StepReport[], string>> {
   const dry = args.mode === "dry-run";
   const home = dry ? scratch : homedir();
@@ -737,14 +772,15 @@ async function runRelay(scratch: string, folder: string, args: LiveArguments, si
   let dryWorkspaces: string | undefined;
   let caps = cappedStarts({ start: () => err("run_failed") });
   // Keep only the fixed event name of a leg failure; drop all other log fields.
-  const deps = buildDeps(probeConfig(isolated.value.config), { log: (level, event) => client.observe(level, event) }, {
+  const deps = buildDeps((args.paidGrok ? paidProbeConfig : probeConfig)(isolated.value.config), { log: (level, event) => client.observe(level, event) }, {
     providerDeps: { cursor: { prepare: async (port) => {
       const ready = await liveCursorDeps({ binaryPath, port }, env, home);
       if (!ready.ok) return ready;
       if (dry) dryWorkspaces = join(ready.value.stateDir, CURSOR_FOLDERS.workspaceRoot, String(port));
-      caps = cappedStarts(ready.value.runner, () => !signal.aborted && client.canStart());
+      caps = cappedStarts(ready.value.runner, () => !signal.aborted && client.canStart(), args.paidGrok ? PAID_START_CAPS : START_CAPS);
       return ok({ stateDir: ready.value.stateDir, entryPath: MCP_ENTRY, runnerFor: () => caps.runner,
-        probe: { checkPrompt: promptAllowed, stopOnBuiltinTool: true, onToolRefusal: client.toolRefused, checkReply: client.checkReply } });
+        probe: { checkPrompt: promptAllowed, stopOnBuiltinTool: true, onToolRefusal: client.toolRefused,
+          onStreamRefusal: client.streamRefused, checkReply: client.checkReply } });
     } } },
   });
   if (!deps.ok) return err("config_failed");
@@ -782,12 +818,12 @@ async function runRelay(scratch: string, folder: string, args: LiveArguments, si
         });
         return { passed: passedClient(child, session, read ? name.data.name : "ready"), claudeRequests: session.claudeRequests,
           client: clientFacts(child), refusals: session.refusals, diagnosis: { cursorRequests: session.claimed,
-            legEvent: session.legEvent, replyCheck: session.replyCheck, toolRefusal: session.toolRefusal,
+            legEvent: session.legEvent, replyCheck: session.replyCheck, toolRefusal: session.toolRefusal, streamRefusal: session.streamRefusal,
             readInput: session.readInput, continuation: session.continuation, paidRequests: session.paidRequests } };
       } finally {
         client.close();
       }
-    }, { counts: () => caps.counts(), capped: () => caps.capped() || active?.capped === true, exits: () => caps.exits() });
+    }, { counts: () => caps.counts(), capped: () => caps.capped() || active?.capped === true, exits: () => caps.exits() }, stepsOf(args));
   } finally {
     await closeProviders(ownedProviders);
     await closeWithCompletion((done) => { relay.close(done); relay.closeAllConnections(); }, "node_server");
@@ -799,7 +835,7 @@ async function runRelay(scratch: string, folder: string, args: LiveArguments, si
   return ok(report);
 }
 
-export async function runCheck(args: LiveArguments, out: (line: string) => void, dryBinary?: string,
+export async function runCheck(args: CursorArguments, out: (line: string) => void, dryBinary?: string,
   signal: AbortSignal = AbortSignal.timeout(6 * 60_000)): Promise<boolean> {
   const fail = (code: string): false => { out(JSON.stringify({ success: false, code })); return false; };
   if (!await privateFolder(args.evidenceRoot)) return fail("evidence_root_invalid");
@@ -834,7 +870,7 @@ export async function runCheck(args: LiveArguments, out: (line: string) => void,
     return fail("report_failed");
   }
   if (!removed) return fail("cleanup_failed");
-  return report.value.length === STEPS.length && report.value.every(({ outcome }) => outcome === "passed");
+  return report.value.length === stepsOf(args).length && report.value.every(({ outcome }) => outcome === "passed");
 }
 
 if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {

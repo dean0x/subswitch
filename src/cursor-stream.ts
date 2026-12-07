@@ -17,17 +17,23 @@ const timestamp = count.optional();
 const session = z.guid().optional();
 const jsonObject = z.custom<Record<string, unknown>>(isPlainObject);
 const envelope = z.looseObject({ type: z.string() });
+// Strict: init states the sign-in source and the session form. An unknown key can change how the relay must read them.
 const init = z.strictObject({ type: z.literal("system"), subtype: z.literal("init"), session_id: z.guid(),
   apiKeySource: z.string().optional(), cwd: z.string().optional(), model: z.string().optional(), permissionMode: z.string().optional() });
-const assistant = z.strictObject({ type: z.literal("assistant"), session_id: session, timestamp_ms: count,
-  model_call_id: z.string().optional(), message: z.strictObject({ role: z.literal("assistant"),
+/**
+ * The event and message envelopes below carry telemetry. The CLI adds such keys over time (CLI 2026.11.22 added
+ * `usage.reasoningTokens`, 2026-12-07). They drop an unknown key and check the known keys as before. A text block
+ * stays strict: an unknown key there can carry content that the relay would drop.
+ */
+const assistant = z.object({ type: z.literal("assistant"), session_id: session, timestamp_ms: count,
+  model_call_id: z.string().optional(), message: z.object({ role: z.literal("assistant"),
     content: z.array(z.strictObject({ type: z.literal("text"), text: z.string() })).max(MAX_CONTENT_BLOCKS) }) });
-const thinking = z.strictObject({ type: z.literal("thinking"), subtype: z.enum(["delta", "completed"]),
+const thinking = z.object({ type: z.literal("thinking"), subtype: z.enum(["delta", "completed"]),
   text: z.string().optional(), session_id: session, timestamp_ms: timestamp, model_call_id: z.string().optional() });
-const result = z.strictObject({ type: z.literal("result"), subtype: z.literal("success"), is_error: z.literal(false),
+const result = z.object({ type: z.literal("result"), subtype: z.literal("success"), is_error: z.literal(false),
   session_id: session, request_id: z.string().optional(), duration_ms: timestamp, duration_api_ms: timestamp,
-  result: z.string().optional(), usage: z.strictObject({ inputTokens: count, outputTokens: count,
-    cacheReadTokens: count, cacheWriteTokens: count }) });
+  result: z.string().optional(), usage: z.object({ inputTokens: count, outputTokens: count,
+    cacheReadTokens: count, cacheWriteTokens: count, reasoningTokens: count.optional() }) });
 
 const emptyMatches = z.strictObject({ matches: z.tuple([]), totalLines: z.literal(0), totalMatchedLines: z.literal(0),
   clientTruncated: z.literal(false), ripgrepTruncated: z.literal(false) });
@@ -74,6 +80,11 @@ export interface CursorToolShape {
 }
 /** Probe mode only: the path that refused a tool event, with name-like schema facts. It never holds a value. */
 export interface CursorToolRefusal extends RefusalPath { readonly shape: CursorToolShape }
+/** The stream check that ended a run with `run_failed`. */
+export type CursorStreamCheck = "line" | "envelope" | "init" | "init_repeat" | "resume_chat" | "chat_order" | "result" |
+  "thinking" | "assistant" | "tool_input" | "no_result" | "tool_window";
+/** Probe mode only: the stream check that refused, with the name-like facts of its first schema issue. It never holds a value. */
+export interface CursorStreamRefusal extends SchemaFact { readonly check: CursorStreamCheck }
 const NAME_LIKE = /^[A-Za-z0-9_.:-]{1,64}$/;
 const MAX_FACT_NAMES = 8;
 const MAX_SHAPE_FIELDS = 16;
@@ -185,6 +196,8 @@ interface CursorStreamOptions {
   readonly stopOnBuiltinTool?: boolean;
   /** Probe mode only: the path that refused a tool event. */
   readonly onToolRefusal?: (fact: CursorToolRefusal) => void;
+  /** Probe mode only: the stream check that ended the run with `run_failed`. */
+  readonly onStreamRefusal?: (fact: CursorStreamRefusal) => void;
   readonly expectedChatId?: string;
   /** Ask the process owner to stop the group. The owner logs only the fixed error event. */
   readonly stop: (stop: CursorStreamStop) => void;
@@ -340,6 +353,10 @@ export const createCursorStream = (options: CursorStreamOptions) => {
     options.stop({ type: "error", code, event });
     translator.push(toAnthropicErrorSse(type, text));
   };
+  const failRun = (check: CursorStreamCheck, error?: z.ZodError): void => {
+    options.onStreamRefusal?.({ check, ...issueFact(error?.issues[0]) });
+    fail("run_failed");
+  };
   const requireBuiltinDenials = (): boolean => {
     if (pendingBuiltins.size === 0) return true;
     fail("builtin_result_not_denied");
@@ -418,7 +435,7 @@ export const createCursorStream = (options: CursorStreamOptions) => {
     if (!input.ok || toolIds.has(id) || tools.length >= MAX_CONTENT_BLOCKS - 1) { refuseTool(refusalFact("mcp_input"), event); return; }
     if (!account(input.value.length)) return;
     toolInputBytes += Buffer.byteLength(input.value);
-    if (toolInputBytes > LINE_CAP) { fail("run_failed"); return; }
+    if (toolInputBytes > LINE_CAP) { failRun("tool_input"); return; }
     toolIds.add(id);
     tools.push({ id: `toolu_${randomBytes(16).toString("hex")}`, name: args.data.toolName, inputJson: input.value });
     if (deadline === undefined) {
@@ -429,21 +446,22 @@ export const createCursorStream = (options: CursorStreamOptions) => {
 
   const accept = (line: Line): void => {
     if (outcome !== undefined) return;
-    if (!line.ok) { fail(line.error); return; }
+    if (!line.ok) { failRun("line"); return; }
     if (!deadlineReached && deadline !== undefined && now() >= deadline) {
       endWindow();
       if (outcome !== undefined) return;
     }
     const event = envelope.safeParse(line.value);
-    if (!event.success) { fail("run_failed"); return; }
+    if (!event.success) { failRun("envelope", event.error); return; }
     const { type } = event.data;
     if (type === "user") return;
     if (type === "interaction_query") { interactionQueries++; return; }
     if (type === "system") {
       const parsed = init.safeParse(line.value);
-      if (!parsed.success || chatId !== undefined) { fail("run_failed"); return; }
+      if (!parsed.success) { failRun("init", parsed.error); return; }
+      if (chatId !== undefined) { failRun("init_repeat"); return; }
       if (parsed.data.apiKeySource !== "login") { fail("sign_in_source"); return; }
-      if (options.expectedChatId !== undefined && parsed.data.session_id !== options.expectedChatId) { fail("run_failed"); return; }
+      if (options.expectedChatId !== undefined && parsed.data.session_id !== options.expectedChatId) { failRun("resume_chat"); return; }
       chatId = parsed.data.session_id;
       return;
     }
@@ -454,7 +472,7 @@ export const createCursorStream = (options: CursorStreamOptions) => {
     }
     const eventChat = event.data["session_id"];
     if (chatId === undefined || (eventChat !== undefined && eventChat !== chatId) || usage !== undefined) {
-      fail("run_failed");
+      failRun("chat_order");
       return;
     }
     if (type === "tool_call") { watchTool(line.value); return; }
@@ -462,20 +480,21 @@ export const createCursorStream = (options: CursorStreamOptions) => {
     if (type === "result") {
       if (!requireBuiltinDenials()) return;
       const parsed = result.safeParse(line.value);
-      if (!parsed.success) { fail("run_failed"); return; }
+      if (!parsed.success) { failRun("result", parsed.error); return; }
       usage = usageOf(parsed.data.usage);
       return;
     }
     if (type === "thinking") {
       const parsed = thinking.safeParse(line.value);
-      if (!parsed.success || (parsed.data.subtype === "delta" && parsed.data.text === undefined)) { fail("run_failed"); return; }
+      if (!parsed.success) { failRun("thinking", parsed.error); return; }
+      if (parsed.data.subtype === "delta" && parsed.data.text === undefined) { failRun("thinking"); return; }
       if (parsed.data.subtype === "delta") account(parsed.data.text?.length ?? 0);
       return;
     }
     // The CLI emits an opaque full message after the deltas. Only deltas enter the content path.
     if (!Object.hasOwn(event.data, "timestamp_ms")) return;
     const parsed = assistant.safeParse(line.value);
-    if (!parsed.success) { fail("run_failed"); return; }
+    if (!parsed.success) { failRun("assistant", parsed.error); return; }
     const text = parsed.data.message.content.map((part) => part.text).join("");
     if (text === "") return;
     startMessage();
@@ -494,7 +513,8 @@ export const createCursorStream = (options: CursorStreamOptions) => {
       if (outcome !== undefined || !requireBuiltinDenials()) { done(); return; }
       // Return held calls only when the relay requested the stop before stdout closed.
       if (deadlineReached) complete("tool_use", usage ?? estimate());
-      else if (deadline !== undefined || usage === undefined) fail("run_failed");
+      else if (usage === undefined) failRun("no_result");
+      else if (deadline !== undefined) failRun("tool_window");
       else complete("end_turn", usage);
       done();
     },

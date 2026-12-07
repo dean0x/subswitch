@@ -14,7 +14,7 @@ import { cursorSystemDigest, cursorToolDigest, hashCursorHistory, matchCursorToo
 import type { createCursorMcpPreflight } from "./cursor-mcp-list.js";
 import type { CursorRegistry } from "./cursor-registry.js";
 import { CLOSE_AFTER_KILL_MS, type CursorProcess, type CursorRunner, type WorkspaceDir } from "./cursor-runner.js";
-import { createCursorStream, type CursorToolRefusal } from "./cursor-stream.js";
+import { createCursorStream, type CursorStreamRefusal, type CursorToolRefusal } from "./cursor-stream.js";
 import { estimateCursorUsage, sumCursorUsage, type CursorTokenCounts, type CursorUsageRecorder, type CursorUsageSample } from "./cursor-usage.js";
 import type { prepareCursorWorkspaces } from "./cursor-workspace.js";
 import { SYNTHESIZED_HEADER, SYNTHESIZED_MARKER, toAnthropicErrorBody, toAnthropicErrorSse } from "./errors.js";
@@ -50,6 +50,7 @@ interface Options {
     readonly checkPrompt: (bytes: number) => Result<void, CursorErrorCode>;
     readonly stopOnBuiltinTool: true;
     readonly onToolRefusal?: (fact: CursorToolRefusal) => void;
+    readonly onStreamRefusal?: (fact: CursorStreamRefusal) => void;
     readonly checkReply?: (message: Readonly<Record<string, unknown>>, lateTools: number) => Result<void, CursorErrorCode>;
   } | undefined;
 }
@@ -247,6 +248,7 @@ const runTurn = async (options: Options, request: PreparedRequest, io: RunIo): P
       toolCallWindowMs: provider.toolCallWindowMs, toolNames: new Set(tools.map(({ name }) => name)),
       stopOnBuiltinTool: options.probe?.stopOnBuiltinTool ?? false,
       ...(options.probe?.onToolRefusal === undefined ? {} : { onToolRefusal: options.probe.onToolRefusal }),
+      ...(options.probe?.onStreamRefusal === undefined ? {} : { onStreamRefusal: options.probe.onStreamRefusal }),
       ...(lease === undefined ? {} : { expectedChatId: lease.entry.chatId }),
       stop: () => child.killGroup(), holdFinalFrame: (frame) => finalFrames.push(frame) });
     let sample: CursorUsageSample = { ...estimate, model: request.model, source: "estimate", outcome: "error" };

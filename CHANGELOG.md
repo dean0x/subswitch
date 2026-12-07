@@ -4,16 +4,23 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.13.0] - 2026-12-07
 
 ### Added
 
 - `subswitch serve` checks the config at most once per second when a request arrives. Model rules, hints, and supported provider settings can change without a restart. A rejected change leaves the active config in use.
+- Claude Code can use the Cursor short name `cursor:composer`. It selects `composer-2.5` in the Cursor base pool. The bare name `composer` still goes to Anthropic.
+- Claude Code can use the Cursor short name `cursor:grok`. It selects the paid model `grok-4.7-high`, which can incur charges on your Cursor account. `allowPaidModels: false` refuses it. The bare name `grok` still goes to Anthropic.
 
 ### Changed
 
 - For Kimi, Gemini, and Cursor, the default reply for a route that is off says only that the provider is not turned on.
 - The Cursor reply for a missing CLI states the failure in one sentence. Its status, error type, and retry header stay the same.
+- The Cursor live check report names the stream check that stopped a failed run, with the schema issue path.
+
+### Fixed
+
+- The Cursor route works again with Cursor CLI 2026.11.22. A Cursor request failed with "Cursor CLI run failed" when the CLI sent a new usage count. Subswitch now ignores new keys in the CLI usage and telemetry events and still checks the known keys.
 
 ## [0.12.1] - 2026-12-06
 

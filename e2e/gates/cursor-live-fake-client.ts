@@ -42,7 +42,7 @@ async function run(): Promise<void> {
   assert.deepEqual(await readdir(process.cwd()), ["package.json"]);
   assert.equal(process.env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1");
   assert.equal(process.env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "256");
-  assert.ok(paid || model === "cursor:composer-2.5", "Expected the base or the paid Cursor model.");
+  assert.ok(paid || model === "cursor:composer", "Expected the Cursor short name or the paid Cursor model.");
   assert.deepEqual(args, ["--print", "--setting-sources", "", "--settings", '{"disableAllHooks":true}', "--disable-slash-commands",
     "--strict-mcp-config", "--no-session-persistence", "--tools", read ? "Read" : "", "--allowedTools", read ? "Read(./package.json)" : "",
     "--permission-mode", "dontAsk", "--model", model, "--effort", "low", "--output-format", "json", "--max-turns", read ? "2" : "1",
@@ -102,7 +102,8 @@ async function run(): Promise<void> {
     return;
   }
   const first = await post("/v1/messages", body);
-  if (paid) {
+  // In the `--paid-grok` mode the paid model gets a normal reply; in the base check it gets the refusal.
+  if (paid && first.status === CURSOR_ERRORS.not_in_pool.status) {
     // Claude Code retries the refused request (run 12 sent it 3 times). Each try gets the same refusal.
     const failure = CURSOR_ERRORS.not_in_pool;
     const refused = async (response: Response): Promise<void> => {
