@@ -26,6 +26,8 @@ const REFRESH_MARGIN_MS = 120_000;
  */
 const FORCE_REFRESH_COOLDOWN_MS = 30_000;
 
+const grantDigest = (grant: string): string => createHash("sha256").update(grant).digest("hex");
+
 const signInExpired = () => err<ProxyError>({
   kind: "auth",
   cause: "credential_expired",
@@ -286,6 +288,9 @@ export class CodexAuthManager implements ProviderAuth<"codex"> {
     if (!file.ok) return file;
     const fromFile = materialFrom(file.value);
     if (fromFile.ok && fromFile.value.expiresAtMs - this.now() > REFRESH_MARGIN_MS) {
+      if (this.refusedRenewal !== undefined && this.refusedRenewal.digest !== grantDigest(file.value.tokens.refresh_token)) {
+        this.refusedRenewal = undefined;
+      }
       this.cached = fromFile.value;
       return ok(fromFile.value.material);
     }
@@ -334,7 +339,7 @@ export class CodexAuthManager implements ProviderAuth<"codex"> {
     // attempt only happens after invalid_grant when another process (the Codex
     // CLI) rotated the refresh token under us — re-read and use the file's token.
     for (let attempt = 0; attempt < 2; attempt++) {
-      const digest = createHash("sha256").update(refreshToken).digest("hex");
+      const digest = grantDigest(refreshToken);
       if (this.refusedRenewal !== undefined) {
         const age = this.now() - this.refusedRenewal.at;
         if (this.refusedRenewal.digest === digest && age >= 0 && age < REFUSED_RENEWAL_TTL_MS) {

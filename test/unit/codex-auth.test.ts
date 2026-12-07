@@ -203,6 +203,24 @@ describe("CodexAuthManager", () => {
     assert.equal(endpoint.calls.at(2)?.refresh_token, "refresh-1");
   });
 
+  for (const changedGrant of [false, true]) {
+    it(`a fresh access token ${changedGrant ? "clears" : "keeps"} the cached refusal when its grant ${changedGrant ? "changes" : "stays the same"}`, async () => {
+      const store = memoryStore(authFile(accessToken(60_000)));
+      const endpoint = fakeTokenEndpoint((_call, index) => index === 0
+        ? new Response(invalidGrantBody, { status: 400 }) : tokenResponse(accessToken(3_600_000)));
+      const auth = manager(store, endpoint);
+      assert.deepEqual(await auth.getCredentials(), expiredSignIn);
+
+      replaceRefreshToken(store, changedGrant ? "refresh-rotated" : "refresh-1", accessToken(3_600_000));
+      assert.equal((await auth.getCredentials()).ok, true);
+      assert.equal(endpoint.calls.length, 1);
+
+      replaceRefreshToken(store, "refresh-1");
+      assert.equal((await auth.forceRefresh()).ok, changedGrant);
+      assert.equal(endpoint.calls.length, changedGrant ? 2 : 1);
+    });
+  }
+
   it("caches the final refused grant when the CLI rotates during renewal", async () => {
     const store = memoryStore(authFile(accessToken(60_000)));
     const endpoint = fakeTokenEndpoint((_call, index) => {
