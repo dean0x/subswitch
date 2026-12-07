@@ -25,7 +25,7 @@ export const CURSOR_ERRORS = {
   },
   binary_missing: {
     status: 503, type: "api_error", event: CURSOR_EVENTS.binaryMissing, headers: NO_RETRY,
-    text: "Subswitch could not find a usable Cursor CLI binary. Set providers.cursor.binaryPath to its absolute path.",
+    text: "Subswitch could not find a usable Cursor CLI binary.",
   },
   history_mismatch: {
     status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.historyMismatch, headers: NO_RETRY,

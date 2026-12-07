@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { IncomingMessage, ServerResponse } from "node:http";
 import { Socket } from "node:net";
+import { PassThrough, Readable } from "node:stream";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -10,7 +11,7 @@ import { z } from "zod";
 import { loadConfig } from "../../src/config.js";
 import type { CursorArgv } from "../../src/cursor-runner.js";
 import { cursorUsageRecordSchema } from "../../src/cursor-usage.js";
-import { ok } from "../../src/result.js";
+import { err, ok } from "../../src/result.js";
 import { createProxyServer, listenServer, liveCursorDeps } from "../../src/server.js";
 import { assistant, builtins, CHAT_ID, init, mcp, result, thinking, tool } from "../fixtures/cursor-events.js";
 import { writeFakeCursorAgent, type FakeCursorScenario } from "../helpers/cursor-fake-agent.js";
@@ -41,7 +42,8 @@ const sse = (body: string): Record<string, unknown>[] => body.split("\n\n").flat
 });
 
 const fixture = async (t: TestContext, scenario: FakeCursorScenario, overrides: Record<string, unknown> = {},
-  files: { readonly missingEntry?: boolean; readonly unsafeState?: boolean; readonly staleWorkspace?: boolean } = {}) => {
+  files: { readonly missingEntry?: boolean; readonly unsafeState?: boolean; readonly staleWorkspace?: boolean;
+    readonly allowPrepare?: () => Promise<boolean>; readonly onSnapshot?: () => void } = {}) => {
   const home = await realpath(await mkdtemp(join(tmpdir(), "cursor-leg-")));
   const cleanup: (() => Promise<void>)[] = [() => rm(home, { recursive: true, force: true })];
   t.after(async () => {
@@ -59,13 +61,18 @@ const fixture = async (t: TestContext, scenario: FakeCursorScenario, overrides: 
   const preparedPorts: number[] = [];
   const logs: unknown[] = [];
   const makeRelay = (port?: number) => {
-    const config = loadConfig({ configPath: "inline-test-config.json", globalConfigPath: false, env: {},
-      readFile: () => JSON.stringify({ port, anthropic: { baseUrl: upstream.url },
-        providers: { cursor: overrides, codex: { authFile: join(home, "absent.json") } } }) });
-    assert.ok(config.ok);
-    const deps = buildTestDeps(config.value.config, { log: (_level, event, fields) => logs.push({ event, fields }) }, {
+    const parse = (cursor: Record<string, unknown> | undefined, notEnabled?: string) => {
+      const parsed = loadConfig({ configPath: "inline-test-config.json", globalConfigPath: false, env: {},
+        readFile: () => JSON.stringify({ port, anthropic: { baseUrl: upstream.url }, hints: { notEnabled },
+          providers: { cursor, codex: { authFile: join(home, "absent.json") } } }) });
+      assert.ok(parsed.ok);
+      return parsed.value;
+    };
+    let previousFile = parse(overrides);
+    const deps = buildTestDeps(previousFile.config, { log: (_level, event, fields) => logs.push({ event, fields }) }, {
       providerDeps: { cursor: { prepare: async (port: number) => {
         preparedPorts.push(port);
+        if (files.allowPrepare !== undefined && !await files.allowPrepare()) return err("state_folder");
         const ready = await liveCursorDeps({ binaryPath: binary, port }, { XDG_CACHE_HOME: cache, HOME: home }, home);
         if (!ready.ok) return ready;
         if (files.staleWorkspace) {
@@ -82,7 +89,17 @@ const fixture = async (t: TestContext, scenario: FakeCursorScenario, overrides: 
       } } },
     });
     assert.ok(deps.ok);
-    return { server: createProxyServer(deps.value), handler: deps.value.providers.cursor };
+    let snapshot = deps.value.initialSnapshot;
+    const server = createProxyServer(deps.value, () => { files.onSnapshot?.(); return snapshot; });
+    const reload = (cursor: Record<string, unknown> | undefined, notEnabled?: string) => {
+      const candidate = parse(cursor, notEnabled);
+      const next = deps.value.buildReloadSnapshot(candidate, previousFile, snapshot);
+      assert.ok(next.ok);
+      snapshot = next.value;
+      previousFile = candidate;
+      return snapshot;
+    };
+    return { server, reload, handler: deps.value.providers.cursor };
   };
   const relay = makeRelay();
   const listened = await listenServer(relay.server, 0, "127.0.0.1");
@@ -165,6 +182,114 @@ test("refuses a paid model with explicit opt-out before any Cursor CLI start (TP
   await issue(response, 400, "invalid_request_error",
     "This model is not in the Cursor base pool, and this config turns paid models off (providers.cursor.allowPaidModels is false).");
   assert.deepEqual(relay.forms, []);
+});
+
+test("keeps both captured limits while Cursor is removed and added during startup", async (t) => {
+  const start = new AbortController();
+  t.after(() => start.abort());
+  let capture = (): void => {};
+  const captured = new Promise<void>((resolve) => { capture = resolve; });
+  const chunks = ["a".repeat(200), "b".repeat(200), "c".repeat(200)] as const;
+  const capped = { events: [init, ...chunks.map((text) => assistant(text))], hold: true };
+  const relay = await fixture(t, { runs: { old: capped, new: capped } },
+    { allowPaidModels: true, maxRunOutputTokens: 100, maxConcurrentRuns: 1 }, {
+      allowPrepare: async () => { await delay(6_000, undefined, { signal: start.signal }).catch(() => {}); return true; },
+      onSnapshot: capture,
+    });
+  const paidModel = "cursor:cursor-grok-4.7-high";
+  const raw = JSON.stringify({ ...request("old"), model: paidModel });
+  const pending = new PassThrough();
+  const options = { method: "POST", signal: AbortSignal.timeout(5000), redirect: "error", duplex: "half",
+    headers: { "content-type": "application/json", "content-length": String(Buffer.byteLength(raw)) },
+    body: Readable.toWeb(pending) } as const;
+  const reply = fetch(`http://127.0.0.1:${relay.port}/v1/messages`, options);
+  void reply.catch(() => {});
+  try {
+    pending.write(raw.slice(0, 1));
+    await Promise.race([captured, reply.then(() => assert.fail("The body is incomplete"))]);
+    relay.reload(undefined, "Ask about {id}.");
+    const off = await relay.post({ ...request("off"), model: paidModel });
+    assert.equal(off.status, 400);
+    assert.deepEqual(await off.json(), errorBody("invalid_request_error", "Cursor is not turned on. Ask about cursor."));
+    const next = relay.reload({ allowPaidModels: false, maxRunOutputTokens: 50, maxConcurrentRuns: 1, binaryPath: "/unused/fixture" });
+    assert.equal(Object.hasOwn(next.config.providers.cursor, "binaryPath"), false);
+    assert.deepEqual(relay.preparedPorts, [relay.port]);
+    start.abort();
+    await issue(await relay.post({ ...request("new"), model: paidModel }), 400, "invalid_request_error",
+      "This model is not in the Cursor base pool, and this config turns paid models off (providers.cursor.allowPaidModels is false).");
+    const count = await relay.post({ ...request("new"), model: paidModel }, "/v1/messages/count_tokens");
+    assert.equal(count.status, 200);
+    assert.ok(z.object({ input_tokens: z.number().positive() }).safeParse(await count.json()).success);
+    assert.deepEqual(relay.forms, []);
+    const newResponse = await relay.post(request("new"));
+    assert.equal(newResponse.status, 200);
+    const newReply = await messageOf(newResponse);
+    assert.equal(newReply.stop_reason, "max_tokens");
+    assert.deepEqual(newReply.content, [textBlock(chunks[0])]);
+    assert.partialDeepStrictEqual(newReply.usage, { output_tokens: 50 });
+    pending.end(raw.slice(1));
+    const oldResponse = await reply;
+    assert.equal(oldResponse.status, 200);
+    const oldReply = await messageOf(oldResponse);
+    assert.equal(oldReply.stop_reason, "max_tokens");
+    assert.deepEqual(oldReply.content, [textBlock(chunks.slice(0, 2).join(""))]);
+    assert.partialDeepStrictEqual(oldReply.usage, { output_tokens: 100 });
+    assert.deepEqual(relay.preparedPorts, [relay.port]);
+  } finally {
+    pending.destroy();
+    start.abort();
+  }
+});
+
+test("bounds the wait for a Cursor record that does not start in time", async (t) => {
+  const start = new AbortController();
+  const relay = await fixture(t, { runs: {} }, { requestTimeoutMs: 100 }, {
+    allowPrepare: async () => { await delay(2000, undefined, { signal: start.signal }).catch(() => {}); return false; },
+  });
+  try {
+    const reply = await Promise.race([relay.post(request("wait")),
+      delay(1000, undefined, { ref: false }).then(() => assert.fail("Cursor startup did not time out"))]);
+    await issue(reply, 504, "api_error", "Cursor CLI timed out.");
+    assert.deepEqual(relay.forms, []);
+  } finally {
+    start.abort();
+  }
+});
+
+test("releases a closed response before the Cursor record is ready", async (t) => {
+  const start = new AbortController();
+  t.after(() => start.abort());
+  const relay = await fixture(t, { runs: {} }, {}, {
+    allowPrepare: async () => { await delay(2000, undefined, { signal: start.signal }).catch(() => {}); return false; },
+  });
+  const req = new IncomingMessage(new Socket());
+  const res = new ServerResponse(req);
+  const parsed = request("disconnect");
+  const waiting = relay.handler.handleMessages(req, res, Buffer.from(JSON.stringify(parsed)), parsed, "composer-2.5");
+  try {
+    res.emit("close");
+    await Promise.race([waiting, delay(500, undefined, { ref: false }).then(() => assert.fail("The response still waits for startup"))]);
+    assert.deepEqual(relay.forms, []);
+  } finally {
+    start.abort();
+    req.socket.destroy();
+    await waiting;
+  }
+});
+
+test("closes the original registry once after a snapshot turns Cursor off", async (t) => {
+  const relay = await fixture(t, { runs: { first: success("reply") } });
+  assert.equal((await messageOf(await relay.post(request("first")))).stop_reason, "end_turn");
+  assert.equal((await relay.workspaces()).length, 1);
+  relay.reload(undefined);
+  assert.equal((await relay.workspaces()).length, 1);
+  const close = relay.handler.close?.();
+  assert.ok(close);
+  assert.equal(relay.handler.close?.(), close);
+  await close;
+  assert.deepEqual(await relay.workspaces(), []);
+  assert.deepEqual(await relay.configs(), ["cli"]);
+  assert.deepEqual((await relay.usage()).map(({ outcome }) => outcome), ["end_turn"]);
 });
 
 test("refuses a prompt over the echo cap before any Cursor CLI start", async (t) => {

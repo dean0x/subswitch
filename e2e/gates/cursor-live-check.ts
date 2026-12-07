@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { z } from "zod";
 import { AnthropicMessageSchema } from "../../src/anthropic-wire-types.js";
 import { loadConfig, type Config, type LoadConfigResult } from "../../src/config.js";
+import { CURSOR_FOLDERS } from "../../src/cursor-contract.js";
 import { CURSOR_ERRORS, type CursorErrorCode } from "../../src/cursor-errors.js";
 import { cursorFieldTypes, type CursorFieldType, type CursorToolRefusal } from "../../src/cursor-stream.js";
 import { CURSOR_EVENTS } from "../../src/provider-events.js";
@@ -733,12 +734,14 @@ async function runRelay(scratch: string, folder: string, args: LiveArguments, si
   if (!isolated.ok) return err("config_failed");
   const client = controlClient(folder, pkg);
   let active: Session | undefined;
+  let dryWorkspaces: string | undefined;
   let caps = cappedStarts({ start: () => err("run_failed") });
   // Keep only the fixed event name of a leg failure; drop all other log fields.
   const deps = buildDeps(probeConfig(isolated.value.config), { log: (level, event) => client.observe(level, event) }, {
     providerDeps: { cursor: { prepare: async (port) => {
       const ready = await liveCursorDeps({ binaryPath, port }, env, home);
       if (!ready.ok) return ready;
+      if (dry) dryWorkspaces = join(ready.value.stateDir, CURSOR_FOLDERS.workspaceRoot, String(port));
       caps = cappedStarts(ready.value.runner, () => !signal.aborted && client.canStart());
       return ok({ stateDir: ready.value.stateDir, entryPath: MCP_ENTRY, runnerFor: () => caps.runner,
         probe: { checkPrompt: promptAllowed, stopOnBuiltinTool: true, onToolRefusal: client.toolRefused, checkReply: client.checkReply } });
@@ -746,19 +749,21 @@ async function runRelay(scratch: string, folder: string, args: LiveArguments, si
   });
   if (!deps.ok) return err("config_failed");
   deps.value.forwardAnthropic.close?.();
+  const ownedProviders = deps.value.initialSnapshot.providers;
   const relay = createProxyServer({ ...deps.value, forwardAnthropic: client.claudeSide,
-    providers: { ...deps.value.providers, cursor: client.cursor(deps.value.providers.cursor) },
+    providers: { ...ownedProviders, cursor: client.cursor(ownedProviders.cursor) },
     resolve: (model) => {
       if (client.resolveModel(model)) return deps.value.resolve(model);
       return { kind: isReservedAnthropicName(model) ? "unresolved" : "invalid_qualified" };
     } });
   client.attach(relay);
+  let report: readonly StepReport[];
   try {
     if (signal.aborted) return err("interrupted");
     const listening = await listenServer(relay, 0, "127.0.0.1");
     const address = relay.address();
     if (!listening.ok || address === null || typeof address === "string") return err("listen_failed");
-    return ok(await exercise(async (step) => {
+    report = await exercise(async (step) => {
       if (signal.aborted) {
         return { passed: false, claudeRequests: noClaudeRequests(), client: null, refusals: noRefusals(), diagnosis: noDiagnosis() };
       }
@@ -782,11 +787,16 @@ async function runRelay(scratch: string, folder: string, args: LiveArguments, si
       } finally {
         client.close();
       }
-    }, { counts: () => caps.counts(), capped: () => caps.capped() || active?.capped === true, exits: () => caps.exits() }));
+    }, { counts: () => caps.counts(), capped: () => caps.capped() || active?.capped === true, exits: () => caps.exits() });
   } finally {
-    await closeProviders(deps.value.providers);
+    await closeProviders(ownedProviders);
     await closeWithCompletion((done) => { relay.close(done); relay.closeAllConnections(); }, "node_server");
   }
+  // Check the registry before the outer dry-run cleanup can remove its workspaces.
+  if (dryWorkspaces !== undefined && !await readdir(dryWorkspaces).then((entries) => entries.length === 0, () => false)) {
+    return err("cleanup_failed");
+  }
+  return ok(report);
 }
 
 export async function runCheck(args: LiveArguments, out: (line: string) => void, dryBinary?: string,

@@ -233,6 +233,42 @@ const togetherRig = async (t: TestContext, options: Parameters<typeof startSubsw
   return { together, subswitch, status: response.status, body: await response.text() };
 };
 
+it("uses the snapshot body cap for the next Anthropic request", async (t) => {
+  const upstream = await startFakeUpstream((_req, res) => res.end("origin"));
+  t.after(upstream.close);
+  const makeConfig = (maxBufferedBodyBytes: number) => loadConfig({ configPath: "fixture", env: {},
+    readFile: () => JSON.stringify({ anthropic: { baseUrl: upstream.url }, limits: { maxBufferedBodyBytes } }),
+  });
+  const start = makeConfig(4_096);
+  const changed = makeConfig(64);
+  assert.equal(start.ok, true);
+  assert.equal(changed.ok, true);
+  const modes: LogFields["bodyMode"][] = [];
+  const built = buildTestDeps(start.value.config, { log: (_level, event, fields) => {
+    if (event === "request_complete") modes.push(fields?.bodyMode);
+  } });
+  assert.equal(built.ok, true);
+  let current = built.value.initialSnapshot;
+  const server = createProxyServer(built.value, () => current);
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  assert.equal((await listenServer(server, 0, "127.0.0.1")).ok, true);
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const body = JSON.stringify({ model: "claude-fixture", messages: [{ role: "user", content: "x".repeat(100) }] });
+  const post = async () => {
+    const response = await fetch(`http://127.0.0.1:${address.port}/v1/messages`, { method: "POST", body, signal: t.signal });
+    assert.equal(await response.text(), "origin");
+  };
+  await post();
+  assert.equal(typeof built.value.buildReloadSnapshot, "function");
+  const reloaded = built.value.buildReloadSnapshot(changed.value, start.value, current);
+  assert.equal(reloaded.ok, true);
+  current = reloaded.value;
+  await post();
+  assert.deepEqual(modes, ["buffered", "streamed"]);
+  assert.deepEqual(upstream.requests.map(request => request.body.toString()), [body, body]);
+});
+
 it("refuses the Together store in the direct test builder", async (t) => {
   const upstream = await startFakeUpstream(sseHandler(lateToolNames));
   t.after(upstream.close);

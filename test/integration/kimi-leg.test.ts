@@ -262,7 +262,7 @@ describe("Kimi leg: the block turns the route on", () => {
         assert.equal(reply.status, 400);
         assert.deepEqual(errorOf(reply), {
           type: "invalid_request_error",
-          message: 'Kimi is not turned on. Add a "providers.kimi" block to the user configuration, or to a file selected with SUBSWITCH_CONFIG, then restart subswitch.',
+          message: "Kimi is not turned on.",
         });
       } finally {
         stop();

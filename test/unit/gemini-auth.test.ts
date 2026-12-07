@@ -1,11 +1,18 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { IncomingMessage, ServerResponse } from "node:http";
+import { Socket } from "node:net";
 import { it } from "node:test";
-import { createGeminiAuth, type GeminiAuthDeps } from "../../src/gemini-auth.js";
-import { createGeminiAccountBlockLatch, renderGeminiUpstreamError } from "../../src/gemini-errors.js";
+import { loadConfig } from "../../src/config.js";
+import { createGeminiAuth, createGeminiProcessState, type GeminiAuthDeps } from "../../src/gemini-auth.js";
+import { renderGeminiUpstreamError } from "../../src/gemini-errors.js";
 import { redactCredentials, registerExactCredential } from "../../src/errors.js";
 import { createKeychainReader, type KeychainReaderDeps } from "../../src/keychain-read.js";
+import { noopLogger } from "../../src/logger.js";
 import type { ProviderCredential } from "../../src/provider-auth.js";
+import type { ProviderHandler } from "../../src/provider-handler.js";
+import { err, ok } from "../../src/result.js";
+import { buildTestDeps } from "../helpers/server-deps.js";
 
 const access = `FAKE-GEMINI-ACCESS-ONE-${randomUUID()}`;
 const refresh = `FAKE-GEMINI-REFRESH-ONE-${randomUUID()}`;
@@ -40,13 +47,13 @@ const deferred = () => {
 };
 
 const harness = (platform: NodeJS.Platform = "darwin", register: GeminiAuthDeps["register"] = registerExactCredential) => {
-  const latch = createGeminiAccountBlockLatch();
+  const processState = createGeminiProcessState();
   const calls: Parameters<KeychainReaderDeps["exec"]>[] = [];
   const logs: unknown[] = [];
   const state = {
     now, secret: record(), modified: "20310101000000Z", failure: undefined as { code: number } | undefined,
     probeFailure: undefined as { code: number } | undefined,
-    timeout: false, onRead: (): void => {}, onProbe: (): void => {}, expire: (): void => {},
+    timeout: false, onRead: (): void => {}, onProbe: (): void | Promise<void> => {}, expire: (): void => {},
     wait: undefined as Promise<void> | undefined,
   };
   const reader = createKeychainReader({
@@ -56,7 +63,7 @@ const harness = (platform: NodeJS.Platform = "darwin", register: GeminiAuthDeps[
       calls.push(args);
       const reveal = args[1].includes("-w");
       if (!reveal) {
-        state.onProbe();
+        await state.onProbe();
         if (state.probeFailure !== undefined) throw state.probeFailure;
         return { stdout: mdat(state.modified) };
       }
@@ -67,11 +74,11 @@ const harness = (platform: NodeJS.Platform = "darwin", register: GeminiAuthDeps[
       return { stdout: state.secret };
     },
   });
-  const restart = () => createGeminiAuth({ reader, now: () => state.now, register, accountBlock: latch,
+  const createReader = () => createGeminiAuth({ reader, now: () => state.now, register, processState,
     logger: { log: (level, event, fields) => logs.push({ level, event, fields }) },
   });
   const ops = () => calls.map(([, args]) => args.includes("-w") ? "read" : "probe");
-  return { auth: restart(), restart, calls, logs, latch, state, ops };
+  return { auth: createReader(), createReader, calls, logs, latch: processState.accountBlock, state, ops };
 };
 
 it("reads the fixed item and returns only the bearer header from a strict record", async () => {
@@ -159,9 +166,9 @@ it("reports a malformed record with only a fixed error and log code", async (t) 
   assert.equal(stdout.mock.callCount() + stderr.mock.callCount(), 0);
 });
 
-it("latches denial, timeout and failed exec until a new manager starts", async () => {
+it("keeps each latched Keychain failure for new readers until restart", async () => {
   for (const [cause, errorCode] of [[51, "denied"], [null, "timeout"], [1, "exec_failed"]] as const) {
-    const { auth, restart, ops, logs, state } = harness();
+    const { auth, createReader, ops, logs, state, latch } = harness();
     if (cause === null) state.timeout = true;
     else state.failure = { code: cause };
     const first = await auth.getCredentials();
@@ -173,9 +180,13 @@ it("latches denial, timeout and failed exec until a new manager starts", async (
     state.now += 60_000;
     assert.deepEqual(await auth.getCredentials(), first);
     assert.deepEqual(await auth.forceRefresh(undefined, failed), first);
+    const next = createReader();
+    assert.deepEqual(await next.getCredentials(), first);
+    assert.deepEqual(await next.forceRefresh(undefined, failed), first);
+    latch.block();
+    assert.deepEqual(await next.getCredentials(), blocked);
     assert.deepEqual(ops(), ["probe", "read"]);
-    assert.deepEqual(await restart().getCredentials(), credential());
-    assert.deepEqual(ops(), ["probe", "read", "probe", "read"]);
+    assert.deepEqual(await harness().auth.getCredentials(), credential());
   }
 });
 
@@ -241,6 +252,16 @@ it("probes and re-reads once after a 401, refuses the same token, and accepts a 
   assert.deepEqual(await auth.forceRefresh(undefined, failed), signInAgain);
 });
 
+it("refuses the same digest in both a warm and a new reader", async () => {
+  const { auth, createReader, ops } = harness();
+  const warm = createReader();
+  assert.deepEqual(await warm.getCredentials(), credential());
+  assert.deepEqual(await auth.forceRefresh(undefined, failed), signInAgain);
+  assert.deepEqual(await warm.getCredentials(), signInAgain);
+  assert.deepEqual(await createReader().getCredentials(), signInAgain);
+  assert.deepEqual(ops(), ["probe", "read", "probe", "read", "probe", "read"]);
+});
+
 it("queues the forced probe and read behind a held ordinary read", async () => {
   const { auth, state, ops } = harness();
   const began = deferred();
@@ -287,11 +308,123 @@ it("uses the same account block in the error mapper and auth, even if auth has a
   assert.deepEqual(ops(), ["probe", "read"]);
 });
 
+const geminiConfig = (gemini?: object) => {
+  const result = loadConfig({ configPath: "fixture.json", env: {},
+    readFile: () => JSON.stringify(gemini === undefined ? {} : { providers: { gemini } }) });
+  assert.equal(result.ok, true);
+  return result.value;
+};
+
+const geminiReply = async (handler: ProviderHandler) => {
+  const req = new IncomingMessage(new Socket());
+  const res = new ServerResponse(req);
+  let reply: unknown;
+  res.end = (body?: unknown) => { reply = body; return res; };
+  const model = "gemini-fixture";
+  const body = { model, messages: [{ role: "user", content: "hello" }] };
+  await handler.handleMessages(req, res, Buffer.from(JSON.stringify(body)), body, model);
+  assert.equal(typeof reply, "string");
+  return { status: res.statusCode, body: String(reply) };
+};
+
+for (const { stop, status, text, firstCalls, freshCalls } of [
+  { stop: "account block", status: 403, text: "Gemini account access is blocked.",
+    firstCalls: ["probe", "read", "bootstrap", "generate"], freshCalls: [] },
+  { stop: "Keychain denial", status: 401, text: "Keychain did not permit access to the Gemini sign-in.",
+    firstCalls: ["probe", "read"], freshCalls: [] },
+  { stop: "refused digest", status: 401, text: "The Gemini sign-in is not usable.",
+    firstCalls: ["probe", "read", "bootstrap", "generate", "probe", "read"], freshCalls: ["probe", "read"] },
+]) {
+  it(`keeps the Gemini ${stop} across edits and off/on snapshots`, async () => {
+    const calls: string[] = [];
+    let deny = stop === "Keychain denial";
+    const start = geminiConfig({});
+    const built = buildTestDeps(start.config, noopLogger, { providerDeps: { gemini: {
+      reader: {
+        probe: async () => { calls.push("probe"); return ok({ modifiedAtMs: 1 }); },
+        readSecret: async () => {
+          calls.push("read");
+          return deny ? err("denied") : ok(record({ expiry: "9999-01-01T00:00:00Z" }));
+        },
+      },
+      fetch: async (input) => {
+        if (String(input).endsWith(":loadCodeAssist")) {
+          calls.push("bootstrap");
+          return Response.json({ cloudaicompanionProject: "fixture-project" });
+        }
+        calls.push("generate");
+        return new Response(null, { status });
+      },
+    } } });
+    assert.equal(built.ok, true);
+    let previous = start;
+    let snapshot = built.value.initialSnapshot;
+    const apply = (candidate: typeof start) => {
+      const result = built.value.buildReloadSnapshot(candidate, previous, snapshot);
+      assert.equal(result.ok, true);
+      previous = candidate;
+      snapshot = result.value;
+      return geminiReply(snapshot.providers.gemini);
+    };
+    const first = await geminiReply(snapshot.providers.gemini);
+    assert.equal(first.status, status);
+    assert.ok(first.body.includes(text));
+    assert.deepEqual(calls.splice(0), firstCalls);
+    deny = false;
+
+    assert.deepEqual(await apply(geminiConfig({ requestTimeoutMs: 1234 })), first);
+    assert.deepEqual(calls.splice(0), freshCalls);
+    const off = await apply(geminiConfig());
+    assert.equal(off.status, 400);
+    assert.ok(off.body.includes("Gemini is not turned on."));
+    assert.deepEqual(calls, []);
+    assert.deepEqual(await apply(start), first);
+    assert.deepEqual(calls, freshCalls);
+  });
+}
+
 it("does not reveal the item when an account block arrives during a probe", async () => {
   const { auth, latch, ops, state } = harness();
   state.onProbe = latch.block;
   assert.deepEqual(await auth.getCredentials(), blocked);
   assert.deepEqual(ops(), ["probe"]);
+});
+
+it("does not read a secret if another reader latches denial during a probe", async () => {
+  const { auth, createReader, ops, state } = harness();
+  const began = deferred();
+  const release = deferred();
+  state.onProbe = () => {
+    state.onProbe = () => {};
+    began.resolve();
+    return release.promise;
+  };
+  const pending = auth.getCredentials();
+  await began.promise;
+  state.failure = { code: 51 };
+  const denied = await createReader().getCredentials();
+  state.failure = undefined;
+  release.resolve();
+  assert.equal(denied.ok, false);
+  assert.deepEqual(await pending, denied);
+  assert.deepEqual(ops(), ["probe", "probe", "read"]);
+});
+
+it("does not register a sign-in if another reader latches denial during a read", async (t) => {
+  const register = t.mock.fn(() => true);
+  const { auth, createReader, state } = harness("darwin", register);
+  const began = deferred();
+  const release = deferred();
+  state.wait = release.promise;
+  state.onRead = began.resolve;
+  const pending = auth.getCredentials();
+  await began.promise;
+  state.failure = { code: 51 };
+  const denied = await createReader().getCredentials();
+  release.resolve();
+  assert.equal(denied.ok, false);
+  assert.deepEqual(await pending, denied);
+  assert.equal(register.mock.callCount(), 0);
 });
 
 it("stops one caller wait on abort and lets the shared read or re-read finish", async () => {

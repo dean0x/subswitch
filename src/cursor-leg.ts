@@ -35,8 +35,10 @@ type Stream = ReturnType<typeof createCursorStream>;
 type Turn = Value<NonNullable<ReturnType<Stream["outcome"]>>>;
 type Failure = (typeof CURSOR_ERRORS)[CursorErrorCode];
 
+export type CursorLegLimits = Parameters<typeof prepareCursorRequest>[2];
+
 interface Options {
-  readonly provider: CursorProviderConfig;
+  readonly provider: Omit<CursorProviderConfig, "optedIn" | keyof CursorLegLimits>;
   readonly runner: CursorRunner;
   readonly registry: Pick<CursorRegistry, "closed" | "registerLeg" | "registerWorkspace" | "adoptWorkspace" | "removeWorkspace">;
   readonly workspaces: Pick<WorkspaceOwner, "create" | "writeRunFiles" | "enable">;
@@ -287,13 +289,13 @@ const runTurn = async (options: Options, request: PreparedRequest, io: RunIo): P
   }
 };
 
-export const createCursorLeg = (options: Options): ProviderHandler => {
+export const createCursorLegCore = (options: Options) => {
   let active = 0;
-  return {
+  const handlerFor = (limits: CursorLegLimits): ProviderHandler => ({
     async handleMessages(_req, res, _rawBody, parsed, model) {
       await withLegLifecycle(res, options.provider, async (signal, resetIdle) => {
         if (unavailable(res)) return;
-        const request = prepareCursorRequest(parsed, model, options.provider);
+        const request = prepareCursorRequest(parsed, model, limits);
         if (!request.ok) { replyCursorFailure(res, options.logger, request.error); return; }
         if (active >= options.provider.maxConcurrentRuns) {
           replyCursorFailure(res, options.logger, CURSOR_ERRORS.concurrent_runs_exceeded);
@@ -309,5 +311,9 @@ export const createCursorLeg = (options: Options): ProviderHandler => {
     handleCountTokens(_req, res, rawBody) {
       respondJson(res, 200, JSON.stringify(countCursorTokens(rawBody)));
     },
-  };
+  });
+  return { handlerFor };
 };
+
+export const createCursorLeg = (options: Options & { readonly provider: CursorProviderConfig }): ProviderHandler =>
+  createCursorLegCore(options).handlerFor(options.provider);

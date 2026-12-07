@@ -142,6 +142,35 @@ it("does not expose the relay identity to an origin outside loopback", async (t)
   assert.doesNotMatch(await response.text(), /"(?:pid|nonce)":/);
 });
 
+it("uses one snapshot for health and does not read it for a refused origin", async (t) => {
+  const start = loadConfig({ configPath: "fixture", env: {}, readFile: () => "{}" });
+  const changed = loadConfig({ configPath: "fixture", env: {}, readFile: () => JSON.stringify({
+    modelRedirects: { "claude-opus-5-5": { target: "retired:model", enabled: false } },
+  }) });
+  assert.equal(start.ok, true);
+  assert.equal(changed.ok, true);
+  const before = buildTestDeps(start.value.config, { log: () => {} });
+  const after = buildTestDeps(changed.value.config, { log: () => {} });
+  assert.equal(before.ok, true);
+  assert.equal(after.ok, true);
+  let reads = 0;
+  const server = createProxyServer(before.value, () => { reads++; return after.value; });
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  assert.equal((await listenServer(server, 0, "127.0.0.1")).ok, true);
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const url = `http://127.0.0.1:${address.port}/__subswitch/health`;
+  const denied = await fetch(url, { headers: { Origin: "http://outside.invalid" }, signal: t.signal });
+  assert.equal(denied.status, 403);
+  await denied.text();
+  assert.equal(reads, 0);
+  const allowed = await fetch(url, { signal: t.signal });
+  assert.equal(allowed.status, 200);
+  const body = await allowed.json() as { modelRedirects?: unknown };
+  assert.deepEqual(body.modelRedirects, [{ kind: "off", source: "claude-opus-5-5", target: "retired:model" }]);
+  assert.equal(reads, 1);
+});
+
 it("lists the resolved and disabled redirect rules without credential state", async (t) => {
   const proxy = await startSubswitch({ modelRedirects: {
     "claude-opus-5-5": { target: "codex:sol" },

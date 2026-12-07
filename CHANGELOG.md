@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- `subswitch serve` checks the config at most once per second when a request arrives. Model rules, hints, and supported provider settings can change without a restart. A rejected change leaves the active config in use.
+
+### Changed
+
+- For Kimi, Gemini, and Cursor, the default reply for a route that is off says only that the provider is not turned on.
+- The Cursor reply for a missing CLI states the failure in one sentence. Its status, error type, and retry header stay the same.
+
 ## [0.12.1] - 2026-12-06
 
 ### Added

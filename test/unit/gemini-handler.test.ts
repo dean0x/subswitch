@@ -4,8 +4,7 @@ import { EventEmitter } from "node:events";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { it } from "node:test";
 import type { GeminiProviderConfig } from "../../src/config.js";
-import { createGeminiAuth } from "../../src/gemini-auth.js";
-import { createGeminiAccountBlockLatch } from "../../src/gemini-errors.js";
+import { createGeminiAuth, createGeminiProcessState } from "../../src/gemini-auth.js";
 import { createGeminiHandler, type GeminiHandlerDeps } from "../../src/gemini-handler.js";
 import { ReasoningCache } from "../../src/reasoning-cache.js";
 import { ok } from "../../src/result.js";
@@ -49,13 +48,14 @@ class ClientResponse extends EventEmitter {
 }
 
 const rig = (generate: typeof fetch, overrides: Partial<GeminiHandlerDeps> = {}, projectId = project) => {
-  const accountBlock = createGeminiAccountBlockLatch();
+  const processState = createGeminiProcessState();
+  const { accountBlock } = processState;
   const logs: unknown[] = [];
   const calls: { url: string; init: RequestInit | undefined }[] = [];
   const reads: string[] = [];
   const signIn = { access };
   const logger: GeminiHandlerDeps["logger"] = { log: (_level, event, fields) => logs.push({ event, fields }) };
-  const auth = createGeminiAuth({ now: () => Date.parse("2026-01-01"), accountBlock, logger, register: () => true,
+  const auth = createGeminiAuth({ now: () => Date.parse("2026-01-01"), processState, logger, register: () => true,
     reader: {
       probe: async () => { reads.push("probe"); return ok({ modifiedAtMs: 1 }); },
       readSecret: async () => {

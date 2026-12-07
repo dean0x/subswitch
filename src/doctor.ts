@@ -85,6 +85,11 @@ export type DoctorAuthInspection =
   | { readonly kind: "cli-signin"; readonly check: Result<CursorInspection, CursorStartupFault> };
 
 type CursorStartupFault = Extract<CursorErrorCode, "binary_missing" | "state_folder">;
+const CURSOR_DOCTOR_FAILURE_TEXT = {
+  binary_missing: "Subswitch could not find a usable Cursor CLI binary. Set providers.cursor.binaryPath to its absolute path.",
+  state_folder: CURSOR_ERRORS.state_folder.text,
+} satisfies Readonly<Record<CursorStartupFault, string>>;
+
 type CursorSignIn = "signed in" | "signed out" | "unknown";
 interface CursorInspection {
   readonly binaryPath: string;
@@ -564,7 +569,7 @@ export const runDoctor = async (
       case "cli-signin": {
         const { check: result } = inspection;
         if (!result.ok) return {
-          lines: [row("cursor.binary:", failStr(`FAIL (${CURSOR_ERRORS[result.error].text})`))],
+          lines: [row("cursor.binary:", failStr(`FAIL (${CURSOR_DOCTOR_FAILURE_TEXT[result.error]})`))],
           failed: true, credentialUsable: false,
         };
         const { binaryPath, version, signIn, catalog } = result.value;

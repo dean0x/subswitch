@@ -118,8 +118,8 @@ function readOwnedFile(path: string, uid: number, limit: number): Result<string 
   }
 }
 
-function checkServiceParents(path: string, uid: number): boolean {
-  if (path.length >= MAX_PATH_LENGTH) return false;
+export function checkServiceParents(path: string, uid: number): boolean {
+  if (path.length >= MAX_PATH_LENGTH || !safePath(path)) return false;
   try {
     // Check from the root down, before the next lookup can follow a link.
     let folder = "/";
@@ -156,10 +156,10 @@ function readServiceFile(path: string, uid: number | undefined, limit: number, n
 }
 
 /** Check and read the pinned service config. */
-export function loadServiceConfig(configPath: string, uid: number | undefined): ReturnType<typeof loadConfig> {
+export function loadServiceConfig(configPath: string, uid: number | undefined, parse = loadConfig): ReturnType<typeof loadConfig> {
   const file = readServiceFile(configPath, uid, MAX_CONFIG_BYTES, "config");
   if (!file.ok) return err({ kind: "translate", ...file.error });
-  return loadConfig({ configPath, globalConfigPath: false, env: {}, readFile: () => file.value });
+  return parse({ configPath, globalConfigPath: false, env: {}, readFile: () => file.value });
 }
 
 function checkPlist(d: ServiceDeps, path: string): Result<boolean, string> {

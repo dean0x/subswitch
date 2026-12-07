@@ -30,6 +30,7 @@ export interface FallbackCoordinatorDeps {
   readonly forwardAnthropic: AnthropicForwarder;
   readonly providers: Readonly<Record<ProviderId, Pick<ProviderHandler, "handleMessages">>>;
   readonly signedIn: (provider: ProviderId) => boolean;
+  readonly pins?: Pick<PinMap, "get" | "set" | "delete" | "bindingRevision">;
 }
 
 export interface FallbackCoordinator {
@@ -54,8 +55,9 @@ const TRIGGER_STATUSES: Readonly<Record<PrimaryRedirect["triggers"][number], rea
 
 const canDispatch = (res: ServerResponse): boolean => !res.destroyed && !res.headersSent && !res.writableEnded;
 
-export const createFallbackCoordinator = ({ quota, clock, logger, forwardAnthropic, providers, signedIn }: FallbackCoordinatorDeps): FallbackCoordinator => {
-  const pins = new PinMap(clock);
+export const createFallbackCoordinator = ({ quota, clock, logger, forwardAnthropic, providers, signedIn,
+  pins = new PinMap(clock),
+}: FallbackCoordinatorDeps): FallbackCoordinator => {
   const reserve = (scope: AllowanceScope): Admission | undefined => {
     const revision = quota.observationRevision(scope);
     const attempt = beginQuotaAttempt(quota, scope, { bypassReserve: false });
@@ -164,10 +166,12 @@ export const createFallbackCoordinator = ({ quota, clock, logger, forwardAnthrop
           route: `${target.provider}:messages:${target.id}`, redirect: target.marker,
           fallbackTo: `${target.provider}:${target.id}`, attemptOrder,
         };
+        const binding = pin && key !== undefined ? pins.bindingRevision(rule.source, target) : undefined;
         const watchLeg = watch(res, admission, () => {
           if (key === undefined) return;
-          if (pin) pins.set(key, target);
-          else if (priorPin !== undefined) pins.delete(key, priorPin);
+          if (pin) {
+            if (binding !== undefined && pins.bindingRevision(rule.source, target) === binding) pins.set(key, rule.source, target);
+          } else if (priorPin !== undefined) pins.delete(key, priorPin);
         });
         const observe: UpstreamFailureObserver = failure => {
           if (!watchLeg.active() || res.destroyed) return;

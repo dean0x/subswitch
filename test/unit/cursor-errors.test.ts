@@ -10,7 +10,7 @@ type ErrorRow = readonly [status: number, type: AnthropicErrorType, text: string
 const EXPECTED = {
   not_in_pool: [400, "invalid_request_error", "This model is not in the Cursor base pool, and this config turns paid models off (providers.cursor.allowPaidModels is false).", "cursor_model_not_in_pool"],
   bad_id: [400, "invalid_request_error", "The cursor: qualifier must name a valid Cursor model ID.", "cursor_bad_model_id"],
-  binary_missing: [503, "api_error", "Subswitch could not find a usable Cursor CLI binary. Set providers.cursor.binaryPath to its absolute path.", "cursor_binary_missing"],
+  binary_missing: [503, "api_error", "Subswitch could not find a usable Cursor CLI binary.", "cursor_binary_missing"],
   history_mismatch: [400, "invalid_request_error", "The conversation history does not match an active Cursor session. Start a new session, or use /compact.", "cursor_history_mismatch"],
   history_unusable: [400, "invalid_request_error", "The Cursor session can not resume. Start a new session, or use /compact.", "cursor_history_unusable"],
   tool_results_mismatch: [400, "invalid_request_error", "The tool results do not match the pending Cursor tool calls. Start a new session, or use /compact.", "cursor_tool_results_mismatch"],

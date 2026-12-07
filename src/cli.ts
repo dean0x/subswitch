@@ -6,9 +6,10 @@ import { homedir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { createColors } from "picocolors";
-import { type Config, type LoadConfigResult, aliasesByProvider, enumerateDestinations, loadConfig, providerConfigFor, DEFAULT_PORT } from "./config.js";
+import { type Config, type LoadConfigResult, aliasesByProvider, enumerateDestinations, loadConfig, providerConfigFor, resolveConfigCandidates, DEFAULT_PORT } from "./config.js";
+import { prepareConfigReload, type ConfigReloadSource, type PreparedConfigReload } from "./config-reload.js";
 import { cursorPolicy, formatProviderBanner, formatRedirectBanner, modelProviderRows, modelRedirectRows } from "./cli-report.js";
-import { liveCursorCommandDeps, liveDoctorJsonDeps, liveGeminiDeps, liveKimiStoreDeps, liveTogetherKeyReaderDeps, buildDeps, closeProviders, createProxyServer, listenServer, vetConfig } from "./server.js";
+import { liveCursorCommandDeps, liveDoctorJsonDeps, liveGeminiDeps, liveKimiStoreDeps, liveTogetherKeyReaderDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
 import { CURSOR_ERRORS } from "./cursor-errors.js";
 import { CURSOR_MODEL_QUALIFIER, CURSOR_POOL_MODEL_IDS } from "./cursor-models.js";
 import { readCursorModels } from "./cursor-runner.js";
@@ -34,7 +35,7 @@ import { runAction } from "./run-action.js";
 import { publishActionControl } from "./routing/action-control.js";
 import { detachRelay } from "./relay-detach.js";
 import { runLaunchctl, spawnRelay } from "./relay-exec.js";
-import { installService, loadServiceConfig, uninstallService, type ServiceDeps } from "./relay-service.js";
+import { checkServiceParents, installService, loadServiceConfig, uninstallService, type ServiceDeps } from "./relay-service.js";
 import { createRelayLogger, truncateLaunchdStderr, writeFatalLineSync, writeStopLineSync, type RelayLogMode, type RelayStopFields } from "./relay-log.js";
 import { classifyRelay, createRelayNonce, ensureRelayFolder, publishRelayRecord, readRelayRecord, readStopRequest, relayFolder, removeOwnRelayRecord, requestLoopbackHealth } from "./relay-record.js";
 import { stopRelay } from "./relay-stop.js";
@@ -347,14 +348,28 @@ const parseCliArgs = (argv: string[]): { ok: true; value: CliCommand } | { ok: f
 // serve
 // ---------------------------------------------------------------------------
 
+function serveConfigSource(managedBy: "detach" | "launchd" | undefined): ConfigReloadSource {
+  if (managedBy === "launchd") {
+    const pinned = process.env["SUBSWITCH_CONFIG"] ?? "";
+    const uid = process.getuid?.();
+    return {
+      paths: [pinned],
+      load: parse => loadServiceConfig(pinned, uid, parse),
+      serviceParentsTrusted: path => uid !== undefined && checkServiceParents(path, uid),
+    };
+  }
+  const options = { allowProjectPort: managedBy === undefined, env: { ...process.env }, cwd: process.cwd() };
+  return { paths: resolveConfigCandidates(options).paths, load: parse => parse(options) };
+}
+
 const serve = async (
-  result: LoadConfigResult,
+  reload: PreparedConfigReload,
   verbose: boolean,
   quiet: boolean,
   mode: RelayLogMode,
   portStr?: string,
 ): Promise<void> => {
-  const { config, configPath, fileFound } = result;
+  const { config, configPath, fileFound } = reload.initial;
 
   // Validate --port if given, with byte-identical wording to init port validation. [F3/F15]
   let effectivePort = config.port;
@@ -397,7 +412,7 @@ const serve = async (
   }
   const deps = depsResult.value;
   let ready = false;
-  const server = createProxyServer({ ...deps, identity: { pid, nonce }, healthReady: () => ready });
+  const server = createProxyServer({ ...deps, identity: { pid, nonce }, healthReady: () => ready }, deps.watchConfig(reload));
   const listenResult = await listenServer(server, effectiveConfig.port, "127.0.0.1");
   if (!listenResult.ok) {
     if (listenResult.error.code === "EADDRINUSE") {
@@ -410,6 +425,7 @@ const serve = async (
   const published = await publishRelayRecord(effectivePort, home, nonce, mode === "launchd" ? "launchd" : "none");
   if (!published.ok) {
     if (mode !== "foreground") {
+      await deps.shutdownProviders();
       server.close();
       server.closeAllConnections();
       fail("relay record unavailable");
@@ -439,14 +455,14 @@ const serve = async (
   let removeActionControl: (() => Promise<void>) | undefined;
   if (effectiveConfig.configVersion === 2 && deps.sharedRouting) {
     try { removeActionControl = await publishActionControl(effectiveConfig.port, deps.sharedRouting.actions.capability); }
-    catch (error) { removeRelayRecordOnce(); server.close(); throw error; }
+    catch (error) { removeRelayRecordOnce(); await deps.shutdownProviders(); server.close(); throw error; }
   }
   const shutdown = (signal: NonNullable<RelayStopFields["signal"]>): void => {
     const signalAt = Date.now();
     const request = readStopRequest(effectivePort, home, pid, nonce);
     if (stop !== undefined) return;
     stop = { signal };
-    const providersClosed = closeProviders(deps.providers);
+    const providersClosed = deps.shutdownProviders();
     if (signal === "SIGTERM" && request.ok && request.value !== undefined) {
       const { requestedAt, requesterPid, requesterPpid } = request.value;
       const age = signalAt - Date.parse(requestedAt);
@@ -766,14 +782,12 @@ const main = async (): Promise<void> => {
         return;
       }
       if (managedBy === "launchd") truncateLaunchdStderr();
-      const configResult = managedBy === "launchd"
-        ? loadServiceConfig(process.env["SUBSWITCH_CONFIG"] ?? "", process.getuid?.())
-        : loadConfig({ allowProjectPort: managedBy === undefined });
-      if (!configResult.ok) {
-        fail(configResult.error.message);
+      const reload = prepareConfigReload(serveConfigSource(managedBy));
+      if (!reload.ok) {
+        fail(reload.error.message);
         return;
       }
-      await serve(configResult.value, command.verbose, command.quiet, managedBy ?? "foreground", command.port);
+      await serve(reload.value, command.verbose, command.quiet, managedBy ?? "foreground", command.port);
       return;
     }
 

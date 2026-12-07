@@ -141,6 +141,8 @@ for (const [name, status] of [["triggers", 400], ["all", 200]] as const) {
     const evidenceRoot = await directory(t);
     const out: string[] = [];
     const passed = await runCheck({ mode: "dry-run", evidenceRoot, case: name }, line => out.push(line), status === 400 ? rejectToolResult : undefined);
+    // A failure shows where the case stopped. The evidence line holds a machine path, so it stays out.
+    if (!passed) for (const line of out) if (!line.startsWith("Evidence:")) t.diagnostic(line);
     const [file, extra] = await readdir(evidenceRoot);
     const triggers = triggerCase(status);
     const cases = name === "all" ? [limitCase("limit", "claude-opus-5-5"), limitCase("named", "live-check-named"), triggers] : [triggers];
@@ -161,6 +163,11 @@ it("stops all cases at the first failure", async (t) => {
   assert.deepEqual({ passed, summaries: out.filter(line => line.startsWith("case=")) }, {
     passed: false, summaries: [`case=limit result=fail rows=${codexRoute},${codexRoute}`],
   });
+  const details = out.filter(line => !line.startsWith("Evidence:") && !line.startsWith("case="));
+  assert.equal(details.length, 2);
+  assert.match(details[0] ?? "", /^Turn 2 did not pass: exit=1 .* refused=true rows=2 child=fake-client status=400\.$/);
+  assert.match(details[1] ?? "", /^Trace: step0:model_fallback,anthropic,1,limit .* step2:request_complete,anthropic,400,1 step2:refused:complete_event\.$/);
+  assert.ok(details.every(line => !line.includes("/")), "failure lines hold no paths");
 });
 
 for (const [args, expected] of [

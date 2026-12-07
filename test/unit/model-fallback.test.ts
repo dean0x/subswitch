@@ -1,15 +1,17 @@
 import assert from "node:assert/strict";
 import { IncomingMessage, ServerResponse } from "node:http";
 import { Socket } from "node:net";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import type { AnthropicForwardHooks, ForwardedBody } from "../../src/anthropic-passthrough.js";
-import type { LogFields } from "../../src/logger.js";
+import { loadConfig, providerConfigFor } from "../../src/config.js";
+import { noopLogger, type LogFields } from "../../src/logger.js";
 import { createFallbackCoordinator, type FallbackReport } from "../../src/model-fallback.js";
 import type { PrimaryRedirect } from "../../src/model-redirect.js";
 import type { UpstreamFailureObserver } from "../../src/provider-handler.js";
 import { fallbackScope, passthroughScope } from "../../src/routing/quota-attempt.js";
 import { QuotaStore } from "../../src/routing/quota-store.js";
 import type { ClassifiedFailure } from "../../src/routing/routing-types.js";
+import { buildTestDeps } from "../helpers/server-deps.js";
 
 const first = { provider: "codex", id: "first", marker: "source->codex:first", metered: false } as const;
 const second = { provider: "kimi", id: "second", marker: "source->kimi:second", metered: false } as const;
@@ -137,6 +139,135 @@ test("a tool result keeps its pin while a boundary request can take the probe", 
   assert.equal(f.calls.at(-1), "primary");
   assert.deepEqual(f.warnings.map(line => line.fallbackReason), ["limit", "probe", "returned"]);
 });
+
+const sourceA = "claude-fixture-a";
+const sourceB = "claude-fixture-b";
+const sharedTarget = { target: "together:fixture/shared", metered: true };
+const otherTarget = { target: "together:fixture/other", metered: true };
+const reloadRules = {
+  [sourceA]: { primary: "anthropic", fallbacks: [sharedTarget] },
+  [sourceB]: { primary: "anthropic", fallbacks: [sharedTarget] },
+};
+const withoutBinding = { ...reloadRules, [sourceA]: { primary: "anthropic", fallbacks: [otherTarget] } };
+const reordered = { ...reloadRules, [sourceA]: { primary: "anthropic", fallbacks: [otherTarget, sharedTarget] } };
+const sharedRoute = "together:messages:fixture/shared";
+
+function reloadFixture(t: TestContext, destinationFor = providerConfigFor) {
+  const parse = (input: object) => {
+    const result = loadConfig({ configPath: "fixture.json", env: {}, readFile: () => JSON.stringify(input) });
+    assert.ok(result.ok);
+    return result.value;
+  };
+  let file = parse({ modelRedirects: reloadRules });
+  const built = buildTestDeps(file.config, noopLogger, { providerConfigFor: destinationFor });
+  assert.ok(built.ok);
+  const deps = built.value;
+  let snapshot = deps.initialSnapshot;
+  const quota = deps.sharedRouting?.quota;
+  assert.ok(quota);
+
+  // Stub the provider boundary. Do not open a listener or contact an upstream.
+  let hold = false;
+  const handle = t.mock.method(snapshot.providers.together, "handleMessages", async (_req: IncomingMessage, res: ServerResponse) => {
+    if (!hold) close(res, 200);
+  });
+  const reload = (input: object) => {
+    const next = parse(input);
+    const result = deps.buildReloadSnapshot(next, file, snapshot);
+    assert.ok(result.ok);
+    snapshot = result.value;
+    file = next;
+  };
+  const start = async (source: string, continuation?: unknown) => {
+    const selected = snapshot.modelRedirects.match(source);
+    assert.equal(selected?.kind, "primary");
+    assert.ok(snapshot.fallback);
+    const req = new IncomingMessage(new Socket());
+    req.method = "POST";
+    req.url = "/v1/messages";
+    const res = new ServerResponse(req);
+    const messages = [{ role: "user", content: "start" }, ...(continuation === undefined ? [] : [{ role: "user", content: continuation }])];
+    const parsed = { model: source, messages };
+    let route: string | undefined;
+    await snapshot.fallback.run(req, res, selected, Buffer.from(JSON.stringify(parsed)), parsed, report => {
+      route = report.route;
+      if (route === "anthropic") res.destroy();
+    });
+    return { res, route };
+  };
+  const pin = async (source: string, pending = false) => {
+    const scope = passthroughScope(source);
+    quota.fail({ ...limit, scope, retryAt: quota.clock.now() + 60_000 });
+    hold = pending;
+    const { res, route } = await start(source);
+    hold = false;
+    assert.equal(route, sharedRoute);
+    assert.equal(handle.mock.calls.at(-1)?.arguments[1], res);
+    quota.success(scope);
+    return res;
+  };
+  return { reload, start, pin, get fallback() { return snapshot.fallback; } };
+}
+
+test("a hint or unrelated redirect change keeps the coordinator and its tool pin", async t => {
+  const f = reloadFixture(t);
+  const before = f.fallback;
+  await f.pin(sourceA);
+  f.reload({ modelRedirects: reloadRules, hints: { notEnabled: "Ask about {id}." } });
+  assert.equal(f.fallback, before);
+  assert.equal((await f.start(sourceA, toolResult)).route, sharedRoute);
+  f.reload({ modelRedirects: { ...reloadRules, "claude-fixture-other": otherTarget } });
+  assert.equal(f.fallback, before);
+  assert.equal((await f.start(sourceA, toolResult)).route, sharedRoute);
+});
+
+test("a provider change replaces the coordinator", t => {
+  const f = reloadFixture(t);
+  const before = f.fallback;
+  f.reload({ modelRedirects: reloadRules, providers: { together: { outputCap: 123 } } });
+  assert.notEqual(f.fallback, before);
+});
+
+test("only a sign-in input change replaces the coordinator when the provider stays the same", t => {
+  const f = reloadFixture(t, (config, id) => {
+    if (id !== "together") return providerConfigFor(config, id);
+    const credential = providerConfigFor(config, "codex");
+    assert.equal(credential.kind, "oauth-file");
+    return { ...credential, displayName: config.hints?.notEnabled ?? "Before",
+      authFile: `/fixture/auth-${config.limits.maxBufferedBodyBytes}.json` };
+  });
+  const before = f.fallback;
+  f.reload({ modelRedirects: reloadRules, hints: { notEnabled: "After" } });
+  assert.equal(f.fallback, before);
+  f.reload({ modelRedirects: reloadRules, limits: { maxBufferedBodyBytes: 12345 } });
+  assert.notEqual(f.fallback, before);
+});
+
+test("a reload removes only the pin whose source rule lost the shared target", async t => {
+  const f = reloadFixture(t);
+  await f.pin(sourceA);
+  await f.pin(sourceB);
+  f.reload({ modelRedirects: withoutBinding });
+  assert.equal((await f.start(sourceB, toolResult)).route, sharedRoute);
+  assert.equal((await f.start(sourceA, toolResult)).route, "anthropic");
+  f.reload({ modelRedirects: reloadRules });
+  assert.equal((await f.start(sourceA, toolResult)).route, "anthropic");
+  assert.equal((await f.start(sourceB, toolResult)).route, sharedRoute);
+});
+
+for (const change of ["retained", "removed", "restored"] as const) {
+  test(`a late hop writes a pin only if its binding stayed present (${change})`, async t => {
+    const f = reloadFixture(t);
+    const before = f.fallback;
+    const pending = await f.pin(sourceA, true);
+    f.reload({ modelRedirects: change === "retained" ? reordered : withoutBinding });
+    assert.notEqual(f.fallback, before);
+    if (change === "restored") f.reload({ modelRedirects: reloadRules });
+    close(pending, 200);
+    if (change === "removed") f.reload({ modelRedirects: reloadRules });
+    assert.equal((await f.start(sourceA, toolResult)).route, change === "retained" ? sharedRoute : "anthropic");
+  });
+}
 
 test("a pinned tool result skips its fallback in cooldown and does not probe the primary", async () => {
   const f = fixture();
