@@ -251,11 +251,15 @@ copy of `package.json`. Only step 2 enables `Read`, with the `Read(./package.jso
 rule. The fixed prompt asks for one call of the `Read` tool of the
 `subswitch_cursor_bridge` MCP server, no built-in tool, and only the `name` field value. The relay checks the tool call and the exact file result before resumption.
 
-1. Stream one plain turn on the short name `cursor:composer`. Each CLI run must get `composer-2.5`.
-2. Use the same model for one tool round trip. Stop the first run for the tool call.
+The base check has three steps:
+
+1. `plain_stream`: Stream one plain turn on the short name `cursor:composer`.
+   Each CLI run must get `composer-2.5`.
+2. `tool_round_trip`: Use the same model for one tool round trip. Stop the first run for the tool call.
    Resume once with the tool result and check the final text.
-3. Request `cursor:grok-4.7-high` with paid models off. Require the fixed local 400 that
-   names `providers.cursor.allowPaidModels`. This step permits no CLI start or inference.
+3. `paid_refusal`: Request `cursor:grok-4.7-high` with paid models off.
+   Require the fixed local 400 that names `providers.cursor.allowPaidModels`.
+   This step permits no Cursor CLI start.
 
 Each step in `report.json` also records `client` and `refusals`. `client` holds the closed
 exit facts of `claude`: the failure kind, the exit code, the signal, and the answer class
@@ -288,8 +292,8 @@ and can end with one reminder block. Only name-like values (letters, digits,
 `_ . : -`, at most 64 characters) and closed classes enter these facts.
 `claudeRequests` counts only the requests for Claude models, which never go upstream.
 
-The check permits at most three inference runs, three `mcp list` starts, and two
-`mcp enable` starts. It checks the cap for each form before each start. Each run has a
+In the base check, `START_CAPS` permits at most three inference runs, three `mcp list` starts, and two
+`mcp enable` starts. The runner checks the cap for each form before each start. Each run has a
 64 KiB prompt cap and a 90 s deadline. The gate counts raw Cursor CLI stdout bytes before the NDJSON parser.
 It cancels the run at the first byte over 256 KiB, even in the first chunk. These are local cutoffs, not provider limits.
 A built-in tool event stops the check. The check stops at the first failed step and does not retry.
@@ -302,11 +306,12 @@ Claude model side requests do not start Cursor or reach Anthropic. The relay ret
 local token count or refuses a Messages request. The check permits at most eight Claude
 side requests in total and at most 24 admitted loopback requests.
 
-The plain step admits one Cursor request and the tool step two. Claude Code retries a refused
-paid request even with `x-should-retry: false`, so the paid step admits at most four. Each
-must get the paid-model refusal, and the CLI counts must not change. `diagnosis.paidRequests`
-gives the closed shape of each admitted paid request. A refused request also records its
-closed body shape.
+In the base check, `plain_stream` admits one Cursor request and `tool_round_trip` admits two.
+In `paid_refusal`, Claude Code can retry the request even with `x-should-retry: false`.
+The step admits the first request and at most three retries, for at most four requests.
+Each must get the paid-model refusal, and the CLI counts must not change.
+`diagnosis.paidRequests` gives the closed shape of each admitted request in `paid_refusal`.
+A refused request also records its closed body shape.
 
 The check writes `report.json` in a new folder under the evidence root. Each row holds
 only the step, outcome, CLI start counts, Claude side request counts, and usage source
@@ -322,8 +327,8 @@ npm run probe:cursor -- --live --paid-grok --evidence-root <absolute private fol
 The default mode above refuses paid models. The separate `--paid-grok` mode (founder card
 D-477 A) runs one step, `paid_reply`: one plain turn on the full id `cursor:grok-4.7-high`.
 It allows paid models only in the check's own relay config, for this run. It admits one
-Cursor request and permits one inference run, one `mcp list` and one `mcp enable`. A
-second CLI start or a retried request is refused before the CLI. The run has the same 64 KiB
+Cursor request. `PAID_START_CAPS` permits at most one inference run, one `mcp list` start,
+and one `mcp enable` start. The check refuses a second start of any form or a retried request. The run has the same 64 KiB
 prompt cap, 256 KiB stdout cutoff and 90 s deadline. These are local cutoffs of this check.
 They are not provider limits, and they do not limit paid Cursor requests of users. The
 mode requires its own phrase:

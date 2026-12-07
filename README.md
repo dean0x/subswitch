@@ -1990,8 +1990,13 @@ End-to-end verification against the real CLI and real upstreams:
 
 ### Cursor limits
 
-- The owner live check covers only a plain stream, a tool round trip, and a paid model refusal with `allowPaidModels: false`.
-  It does not recheck the CLI's tool rules. Tests with a fake CLI cover parallel runs,
+- The base owner live check has three steps: `plain_stream`, `tool_round_trip`, and `paid_refusal`.
+  With `allowPaidModels: false`, `paid_refusal` cannot start a Cursor CLI process.
+  `START_CAPS` permits at most three runs, three `mcp list` starts, and two `mcp enable` starts in the base check.
+- The separate [`--paid-grok` mode](e2e/gates/README.md#paid-mode---paid-grok) requires its own consent phrase.
+  Its only step, `paid_reply`, admits one request on `grok-4.7-high`.
+  `PAID_START_CAPS` permits at most one run, one `mcp list` start, and one `mcp enable` start.
+- Neither mode rechecks the CLI's tool rules. Tests with a fake CLI cover parallel runs,
   cancel, shutdown, and orphan cleanup, not which calls the real CLI denies.
 - For built-in `read`, `shell`, `edit`, `webFetch`, `grep`, and `glob` calls, SubSwitch
   waits for the result. The run can continue only if the result exactly matches the
