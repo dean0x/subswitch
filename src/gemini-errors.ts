@@ -125,9 +125,11 @@ export const GEMINI_ERRORS = {
 
 export type GeminiErrorCode = keyof typeof GEMINI_ERRORS;
 
-export const toGeminiProxyError = (code: GeminiErrorCode): ProxyError => {
+export const toGeminiProxyError = (code: GeminiErrorCode, cause?: "credential_refused"): ProxyError => {
   const entry: GeminiErrorEntry = GEMINI_ERRORS[code];
   const message = `${entry.text} ${entry.hint}`;
+  if (code === "missing") return { kind: "auth", message, cause: "credential_missing" };
+  if (code === "sign_in_again" && cause !== undefined) return { kind: "auth", message, cause };
   return entry.kind === "upstream" ? { kind: "upstream", status: entry.status, message } : { kind: entry.kind, message };
 };
 
