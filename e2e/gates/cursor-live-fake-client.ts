@@ -42,7 +42,7 @@ async function run(): Promise<void> {
   assert.deepEqual(await readdir(process.cwd()), ["package.json"]);
   assert.equal(process.env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1");
   assert.equal(process.env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "256");
-  assert.ok(paid || model === "cursor:composer-2.5", "Expected the base or the paid Cursor model.");
+  assert.ok(paid || model === "cursor:composer", "Expected the Cursor short name or the paid Cursor model.");
   assert.deepEqual(args, ["--print", "--setting-sources", "", "--settings", '{"disableAllHooks":true}', "--disable-slash-commands",
     "--strict-mcp-config", "--no-session-persistence", "--tools", read ? "Read" : "", "--allowedTools", read ? "Read(./package.json)" : "",
     "--permission-mode", "dontAsk", "--model", model, "--effort", "low", "--output-format", "json", "--max-turns", read ? "2" : "1",

@@ -46,7 +46,7 @@ The CLI is not a plain model API. It has its own tools, its own chat store and i
 
 Requests flow: router (`cursor:` qualifier, `src/models.ts`) -> opt-in gate (`src/server.ts`) -> `createCursorLeg` (`src/cursor-leg.ts`) -> `CursorRunner` (`src/cursor-runner.ts`) -> CLI child -> `src/cursor-stream.ts` -> reply.
 
-Routing. The `cursor:` qualifier owns its namespace and is tested before registry names and aliases. The canonical id is the text after the qualifier. A bad id gets the fixed `bad_id` reply. The route uses exact membership, never a prefix: `CURSOR_POOL_MODEL_IDS` (in `src/cursor-models.ts`) is the exact base pool. Any other valid id is a paid model. Paid models are allowed by default and need no key. `cursor:auto` resolves but is not in the base pool. The wire schema in `src/anthropic-wire-types.ts` lets long `cursor:` names reach the resolver, so the local refusal stays.
+Routing. The `cursor:` qualifier owns its namespace and is tested before registry names and aliases. The canonical id is the target of a fixed short name in `CURSOR_SHORT_NAMES` (`src/cursor-models.ts`: exact, case-sensitive match), else the text after the qualifier. Short names do not show in `models` rows, and bare names do not route to Cursor. A bad id gets the fixed `bad_id` reply. The route uses exact membership, never a prefix: `CURSOR_POOL_MODEL_IDS` (in `src/cursor-models.ts`) is the exact base pool. Any other valid id is a paid model. Paid models are allowed by default and need no key. `cursor:auto` resolves but is not in the base pool. The wire schema in `src/anthropic-wire-types.ts` lets long `cursor:` names reach the resolver, so the local refusal stays.
 
 The canonical ID goes into the history hash and the CLI arguments.
 

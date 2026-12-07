@@ -930,7 +930,15 @@ for the scope of the check.
 ### Cursor models
 
 - Only `cursor:<model-id>` routes to Cursor. Use a CLI model ID after `cursor:`.
-  SubSwitch has no Cursor model registry or Cursor aliases. The CLI decides if a model is available.
+  SubSwitch has no Cursor model registry. The CLI decides if a model is available.
+- SubSwitch has a fixed map of Cursor short names. Use them only after `cursor:`:
+
+  | Short name | Cursor model ID |
+  |---|---|
+  | `cursor:composer` | `composer-2.5` (base pool) |
+
+  A short name is exact and case-sensitive. Short names do not show in `subswitch models`.
+  The bare names `composer` and `grok` do not route to Cursor; they go to Anthropic as before.
 - The base pool contains exactly `composer-2.5`, `cursor-grok-4.5-high`, and
   `cursor-grok-4.6-high`. The list is built in and can become out of date.
 - All other IDs are paid models. They are allowed by default and can incur charges on your

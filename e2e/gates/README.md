@@ -251,7 +251,7 @@ copy of `package.json`. Only step 2 enables `Read`, with the `Read(./package.jso
 rule. The fixed prompt asks for one call of the `Read` tool of the
 `subswitch_cursor_bridge` MCP server, no built-in tool, and only the `name` field value. The relay checks the tool call and the exact file result before resumption.
 
-1. Stream one plain turn on `cursor:composer-2.5`.
+1. Stream one plain turn on the short name `cursor:composer`. Each CLI run must get `composer-2.5`.
 2. Use the same model for one tool round trip. Stop the first run for the tool call.
    Resume once with the tool result and check the final text.
 3. Request `cursor:grok-4.7-high` with paid models off. Require the fixed local 400 that

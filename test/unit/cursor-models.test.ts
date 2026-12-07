@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import { CURSOR_POOL_MODEL_IDS } from "../../src/cursor-models.js";
+import { CURSOR_POOL_MODEL_IDS, CURSOR_SHORT_NAMES, isCursorModelId } from "../../src/cursor-models.js";
+import { buildRoutingTable, MODEL_REGISTRY, resolveModel } from "../../src/models.js";
+import { emptyAliases } from "../helpers/provider-aliases.js";
 import { missingCursorBinaryDeps } from "../helpers/server-deps.js";
 import { startFakeUpstream, startSubswitch } from "../integration/fake-upstreams.js";
 
@@ -71,5 +73,32 @@ for (const { label, model, path, windowBytes, text, retry } of [
     assert.equal(response.headers.get("x-should-retry"), retry);
     assert.equal(upstream.requests.length, 0);
     assert.deepEqual(relay.refusedStoreCalls, []);
+  });
+}
+
+const cursorTable = buildRoutingTable(MODEL_REGISTRY, emptyAliases()).table;
+
+it("resolves cursor:composer and cursor:composer-2.5 to the same Cursor target (TP-46)", () => {
+  const target = { kind: "resolved", target: { id: "composer-2.5", provider: "cursor" } };
+  assert.deepEqual(resolveModel(cursorTable, "cursor:composer"), target);
+  assert.deepEqual(resolveModel(cursorTable, "cursor:composer-2.5"), target);
+});
+
+for (const bare of ["composer", "grok"]) {
+  it(`leaves bare ${bare} unresolved (TP-46)`, () => {
+    assert.deepEqual(resolveModel(cursorTable, bare), { kind: "unresolved" });
+  });
+}
+
+it("pins the Cursor short-name map, and each target is a valid Cursor model ID (TP-47)", () => {
+  assert.deepEqual([...CURSOR_SHORT_NAMES], [["composer", "composer-2.5"]]);
+  for (const target of CURSOR_SHORT_NAMES.values()) assert.equal(isCursorModelId(target), true);
+});
+
+for (const name of ["constructor", "toString", "__proto__", "Composer", "composer "]) {
+  it(`passes cursor:${name} through without a short-name match (TP-47)`, () => {
+    const resolved = resolveModel(cursorTable, `cursor:${name}`);
+    if (isCursorModelId(name)) assert.deepEqual(resolved, { kind: "resolved", target: { id: name, provider: "cursor" } });
+    else assert.deepEqual(resolved, { kind: "invalid_qualified" });
   });
 }

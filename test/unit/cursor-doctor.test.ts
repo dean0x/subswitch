@@ -135,3 +135,10 @@ it("does not report charges for a paid pin without a Cursor block (TP-100)", asy
   assert.match(report, /agent model: +info .*provider is not configured/);
   assert.doesNotMatch(report, /can incur charges/);
 });
+
+it("gives no paid-model finding for an agent pinned to cursor:composer (TP-48)", async () => {
+  const { cursorRunner } = fixture();
+  const { code, report } = await examine(cursorRunner, { cursor: {} }, ["cursor:composer"]);
+  assert.doesNotMatch(report, /agent model:/);
+  assert.equal(code, 0);
+});

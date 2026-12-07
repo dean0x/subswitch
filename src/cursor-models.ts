@@ -10,3 +10,7 @@ export const CURSOR_POOL_MODEL_IDS: ReadonlySet<string> = new Set([
   "cursor-grok-4.5-high",
   "cursor-grok-4.6-high",
 ]);
+
+// Fixed short names after `cursor:`: exact, case-sensitive. A Map, so prototype keys do not match.
+// Each change of a target needs a CHANGELOG line.
+export const CURSOR_SHORT_NAMES: ReadonlyMap<string, string> = new Map([["composer", "composer-2.5"]]);

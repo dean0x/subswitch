@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - `subswitch serve` checks the config at most once per second when a request arrives. Model rules, hints, and supported provider settings can change without a restart. A rejected change leaves the active config in use.
+- Claude Code can use the Cursor short name `cursor:composer`. It selects `composer-2.5` in the Cursor base pool. The bare name `composer` still goes to Anthropic.
 
 ### Changed
 

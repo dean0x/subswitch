@@ -1,7 +1,7 @@
 // Model registry and resolver for subswitch.
 import { isTogetherModelId, TOGETHER_MODELS } from "./together-models.js";
 import { KIMI_MODELS } from "./kimi-models.js";
-import { CURSOR_MODEL_QUALIFIER, isCursorModelId } from "./cursor-models.js";
+import { CURSOR_MODEL_QUALIFIER, CURSOR_SHORT_NAMES, isCursorModelId } from "./cursor-models.js";
 import { CURSOR_ERRORS } from "./cursor-errors.js";
 import { GEMINI_FAMILY_BY_ID, GEMINI_MODELS } from "./gemini-models.js";
 
@@ -713,7 +713,8 @@ export const invalidQualifiedModelError = (name: string | undefined) => {
  * The server uses this resolver when no model redirect matches.
  * The router accepts the result and does not match model names.
  *
- * The Cursor qualifier owns its namespace. It does not use registry ids or aliases.
+ * The Cursor qualifier owns its namespace. It does not use registry ids or aliases. A fixed Cursor short name
+ * (CURSOR_SHORT_NAMES) maps to its target id before the Cursor id check.
  * For all other model names, resolution follows these rules:
  *
  * 1. Exact id in byId → resolved. Canonical ids ALWAYS win; no alias can hijack one.
@@ -729,7 +730,8 @@ export const invalidQualifiedModelError = (name: string | undefined) => {
  */
 export const resolveModel = (table: RoutingTable, name: string): ModelResolution => {
   if (name.startsWith(CURSOR_MODEL_QUALIFIER)) {
-    const id = name.slice(CURSOR_MODEL_QUALIFIER.length);
+    const typed = name.slice(CURSOR_MODEL_QUALIFIER.length);
+    const id = CURSOR_SHORT_NAMES.get(typed) ?? typed;
     if (!isCursorModelId(id)) return { kind: "invalid_qualified" };
     return { kind: "resolved", target: { id, provider: "cursor" } };
   }

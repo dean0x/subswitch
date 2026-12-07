@@ -169,3 +169,13 @@ it("runs one paid reply on the full paid id with one CLI run in --paid-grok mode
   const argv = runs[0]?.argv ?? [];
   assert.equal(argv[argv.indexOf("--model") + 1], "grok-4.7-high");
 });
+
+it("sends cursor:composer from the client, and each base CLI run gets composer-2.5 (TP-49)", async (t) => {
+  const site = await fixture(t);
+  assert.equal(await site.run(), 0, JSON.stringify(await site.report()));
+  const trace = await site.trace();
+  const runs = trace.filter(({ kind }) => kind === "-p");
+  assert.equal(runs.length, 3);
+  for (const { argv = [] } of runs) assert.equal(argv[argv.indexOf("--model") + 1], "composer-2.5");
+  assert.equal(trace.some(({ argv = [] }) => argv.includes("cursor:composer")), false);
+});
