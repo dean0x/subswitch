@@ -37,7 +37,7 @@ test("keeps distinct source names for one model in file order", () => {
   assert.deepEqual(logs, []);
 });
 
-test("keeps grammar routes and assigns file positions to ids outside the catalog", () => {
+test("keeps grammar routes, gives short names their catalog id and file positions to ids outside the catalog", () => {
   const { entries, logs } = build(`{"authFallbacks":{
     "together:fixture/model":{"claudeModel":"opus"},
     "cursor:composer":{"claudeModel":"sonnet"},
@@ -46,7 +46,7 @@ test("keeps grammar routes and assigns file positions to ids outside the catalog
   }}`);
   assert.deepEqual(entries, [
     ["together:fixture/model", { target: { kind: "family", name: "opus" }, identity: { entry: 1 } }],
-    ["cursor:composer", { target: { kind: "family", name: "sonnet" }, identity: { entry: 2 } }],
+    ["cursor:composer", { target: { kind: "family", name: "sonnet" }, identity: { model: "composer-2.5" } }],
     ["cursor:grok", { target: { kind: "family", name: "haiku" }, identity: { entry: 3 } }],
     ["cursor:composer-2.5", { target: { kind: "family", name: "opus" }, identity: { model: "composer-2.5" } }],
   ]);
