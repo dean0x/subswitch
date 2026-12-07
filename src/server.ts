@@ -40,6 +40,7 @@ import {
   type PrimaryRedirect, type PrimaryRedirectState, type RedirectTable,
 } from "./model-redirect.js";
 import { createFallbackCoordinator, type FallbackCoordinator } from "./model-fallback.js";
+import { buildAuthFallbackTable, type AuthFallbackTable } from "./auth-fallback.js";
 import { PinMap } from "./fallback-plan.js";
 import {
   aliasesByProvider, enumerateDestinations, withCredential, codexCredentialFor, explicitAliasConflicts, isLoopbackHost, routingNameCollisions, providerConfigFor,
@@ -107,6 +108,7 @@ export interface HotDeps {
   /** The resolver closes over the routing table of this snapshot. */
   readonly resolve: (name: string) => ModelResolution;
   readonly modelRedirects: RedirectTable;
+  readonly authFallbacks: AuthFallbackTable;
   readonly selectBufferedModel: ReturnType<typeof createBufferedModelSelector>;
   readonly fallback?: FallbackCoordinator;
 }
@@ -661,14 +663,17 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
   const fallback = primaryRules.length === 0 ? undefined : reuseFallback(current, primaryRules, providers, destinations) ??
     createFallbackCoordinator({ quota, clock: quota.clock, pins, logger, forwardAnthropic, providers, signedIn });
 
+  const resolve: HotDeps["resolve"] = name => resolveModelFromTable(table, name);
   return ok({
     config,
     destinations,
     providers,
+    authFallbacks: buildAuthFallbackTable(config, resolve, id =>
+      (id !== "together" || together.optedIn) && destinations.some(destination => destination.id === id && destination.active), logger),
     acquireProviders: generation.value.acquire,
     replyCursorNotOptedIn: cursorNotOptedInHandler.reply,
     ...(fallback === undefined ? {} : { fallback }),
-    resolve: (name) => resolveModelFromTable(table, name),
+    resolve,
     modelRedirects,
     selectBufferedModel: createBufferedModelSelector(modelRedirects),
   });

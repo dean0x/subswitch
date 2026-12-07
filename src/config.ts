@@ -673,7 +673,9 @@ interface ProviderConfigShape {
   readonly cursor: CursorProviderConfig;
 }
 
-export type TogetherProviderConfig = Readonly<Omit<z.infer<typeof TogetherProviderSchema>, "kind">>;
+export type TogetherProviderConfig = Readonly<Omit<z.infer<typeof TogetherProviderSchema>, "kind">> & {
+  readonly optedIn: boolean;
+};
 
 /**
  * The Kimi settings. `authFile` is tilde-expanded and checked at load. `optedIn` is true
@@ -1145,7 +1147,7 @@ const PROVIDER_RESOLVERS: {
     maxAggregateBytes: file.maxAggregateBytes,
     allowInsecureBaseUrl: file.allowInsecureBaseUrl,
   }),
-  together: ({ kind: _kind, ...file }) => file,
+  together: ({ kind: _kind, ...file }, optedIn) => ({ ...file, optedIn }),
   kimi: (file, optedIn) => ({
     region: file.region,
     authFile: file.authFile,

@@ -1,10 +1,10 @@
 import { createColors } from "picocolors";
-import { claudeModel } from "./claude-models.js";
+import { CURSOR_POOL_MODEL_IDS } from "./cursor-models.js";
 import type { MODEL_FALLBACK_TRIGGERS } from "./config.js";
 import type { AnthropicErrorType } from "./errors.js";
 import { resolveColorEnabled } from "./tty.js";
 import type { LimitObservation } from "./limit-observation.js";
-import type { ProviderId } from "./models.js";
+import { MODEL_REGISTRY, type ProviderId } from "./models.js";
 import type { SUBSWITCH_VERSION } from "./version.js";
 
 export type LogLevel = "debug" | "info" | "warn" | "error";
@@ -16,9 +16,18 @@ export type AuthFallbackLogTarget = string & { readonly [authFallbackTargetBrand
 const isEntry = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 
-/** Accept only a Claude catalog ID or the label of a one-based entry. */
+const authFallbackCatalog = [
+  ...MODEL_REGISTRY,
+  ...Array.from(CURSOR_POOL_MODEL_IDS, id => ({ id, provider: "cursor" as const })),
+];
+
+/** Return the compiled-in ID, not a string from the source key or alias. */
+export const authFallbackCatalogId = (id: string, provider?: ProviderId): string | undefined =>
+  authFallbackCatalog.find(model => model.id === id && (provider === undefined || model.provider === provider))?.id;
+
+/** Accept only a non-Claude catalog ID or the label of a one-based entry. */
 export const isAuthFallbackLogTarget = (value: unknown): value is AuthFallbackLogTarget =>
-  typeof value === "string" && (claudeModel(value) !== undefined ||
+  typeof value === "string" && (authFallbackCatalogId(value) !== undefined ||
     (/^entry=[1-9][0-9]*$/.test(value) && isEntry(Number(value.slice("entry=".length)))));
 
 /**

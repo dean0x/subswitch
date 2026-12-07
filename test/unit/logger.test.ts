@@ -22,8 +22,10 @@ it("renders a reload rejection with its reason", () => {
 describe("auth fallback log lines", () => {
   const history = "omit this fixture history";
   const cases = [
-    { event: "auth_fallback", fields: { provider: "codex", model: "gpt-6.1-terra", target: "claude-sonnet-5-5", reason: "credential_missing" },
-      suffix: "model=gpt-6.1-terra provider=codex target=claude-sonnet-5-5 reason=credential_missing" },
+    { event: "auth_fallback", fields: { provider: "codex", model: "gpt-6.1-terra", target: "gpt-6.1-terra", reason: "credential_missing" },
+      suffix: "model=gpt-6.1-terra provider=codex target=gpt-6.1-terra reason=credential_missing" },
+    { event: "auth_fallback", fields: { provider: "cursor", target: "composer-2.5", reason: "credential_missing" },
+      suffix: "provider=cursor target=composer-2.5 reason=credential_missing" },
     { event: "auth_fallback", fields: { provider: "together", entry: 2, target: "entry=2", reason: "upstream_auth" },
       suffix: 'provider=together target="entry=2" entry=2 reason=upstream_auth' },
     { event: "auth_fallback_ignored", fields: { entry: 3, reason: "unknown_model" },
@@ -46,7 +48,7 @@ describe("auth fallback log lines", () => {
     });
   }
 
-  for (const target of ["fixture/marker", "claude-unknown-model", "entry=0", "entry=1.5", "entry=9007199254740992"]) {
+  for (const target of ["fixture/marker", "claude-sonnet-5-5", "claude-unknown-model", "entry=0", "entry=1.5", "entry=9007199254740992"]) {
     it(`omits a target outside the catalog and entry labels (${target})`, () => {
       assert.equal(renderLogLine("warn", "auth_fallback", { target } as unknown as LogFields),
         "level=warn event=auth_fallback");
