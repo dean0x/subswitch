@@ -11,7 +11,7 @@ import { AnthropicMessageSchema } from "../../src/anthropic-wire-types.js";
 import { loadConfig, type Config, type LoadConfigResult } from "../../src/config.js";
 import { CURSOR_FOLDERS } from "../../src/cursor-contract.js";
 import { CURSOR_ERRORS, type CursorErrorCode } from "../../src/cursor-errors.js";
-import { cursorFieldTypes, type CursorFieldType, type CursorToolRefusal } from "../../src/cursor-stream.js";
+import { cursorFieldTypes, type CursorFieldType, type CursorStreamRefusal, type CursorToolRefusal } from "../../src/cursor-stream.js";
 import { CURSOR_EVENTS } from "../../src/provider-events.js";
 import type { CursorProcess, CursorRunner } from "../../src/cursor-runner.js";
 import { isReservedAnthropicName } from "../../src/models.js";
@@ -71,21 +71,23 @@ export interface ReadInputFact {
 }
 /**
  * Closed facts of the Cursor route in one step. `legEvent` is the fixed event of the first leg failure,
- * `replyCheck` the probe reply check that refused, and `toolRefusal` the stream path that refused a CLI tool event.
+ * `replyCheck` the probe reply check that refused, `toolRefusal` the stream path that refused a CLI tool event, and
+ * `streamRefusal` the stream check that ended a run with `run_failed`.
  */
 export interface Diagnosis {
   readonly cursorRequests: number;
   readonly legEvent: string | null;
   readonly replyCheck: ReplyCheck | null;
   readonly toolRefusal: CursorToolRefusal | null;
+  readonly streamRefusal: CursorStreamRefusal | null;
   readonly readInput: ReadInputFact | null;
   readonly continuation: ContinuationFact | null;
   /** The closed shape of each admitted paid-step request, in order. */
   readonly paidRequests: readonly BodyShape[];
 }
 const LEG_EVENTS: ReadonlySet<string> = new Set(Object.values(CURSOR_EVENTS));
-const noDiagnosis = (): Diagnosis => ({ cursorRequests: 0, legEvent: null, replyCheck: null, toolRefusal: null, readInput: null, continuation: null,
-  paidRequests: [] });
+const noDiagnosis = (): Diagnosis => ({ cursorRequests: 0, legEvent: null, replyCheck: null, toolRefusal: null, streamRefusal: null,
+  readInput: null, continuation: null, paidRequests: [] });
 interface StepReport {
   readonly step: Step;
   readonly outcome: StepOutcome;
@@ -541,6 +543,7 @@ interface Session {
   legEvent: string | null;
   replyCheck: ReplyCheck | null;
   toolRefusal: CursorToolRefusal | null;
+  streamRefusal: CursorStreamRefusal | null;
   readSchema: ReadSchema;
   readInput: ReadInputFact | null;
   continuation: ContinuationFact | null;
@@ -593,7 +596,7 @@ function controlClient(folder: string, pkg: string) {
   return {
     open(step: Step): Session {
       current = { step, key: randomUUID(), claimed: 0, replies: 0, failed: false, capped: false,
-        claudeRequests: noClaudeRequests(), refusals: noRefusals(), legEvent: null, replyCheck: null, toolRefusal: null,
+        claudeRequests: noClaudeRequests(), refusals: noRefusals(), legEvent: null, replyCheck: null, toolRefusal: null, streamRefusal: null,
         readSchema: {}, readInput: null, continuation: null, paidRequests: [] };
       return current;
     },
@@ -607,6 +610,9 @@ function controlClient(folder: string, pkg: string) {
     },
     toolRefused(fact: CursorToolRefusal): void {
       if (current !== undefined) current.toolRefusal ??= fact;
+    },
+    streamRefused(fact: CursorStreamRefusal): void {
+      if (current !== undefined) current.streamRefusal ??= fact;
     },
     checkReply(message: Readonly<Record<string, unknown>>, lateTools: number): Result<void, "tool_not_allowed" | "run_failed"> {
       const session = current;
@@ -744,7 +750,8 @@ async function runRelay(scratch: string, folder: string, args: LiveArguments, si
       if (dry) dryWorkspaces = join(ready.value.stateDir, CURSOR_FOLDERS.workspaceRoot, String(port));
       caps = cappedStarts(ready.value.runner, () => !signal.aborted && client.canStart());
       return ok({ stateDir: ready.value.stateDir, entryPath: MCP_ENTRY, runnerFor: () => caps.runner,
-        probe: { checkPrompt: promptAllowed, stopOnBuiltinTool: true, onToolRefusal: client.toolRefused, checkReply: client.checkReply } });
+        probe: { checkPrompt: promptAllowed, stopOnBuiltinTool: true, onToolRefusal: client.toolRefused,
+          onStreamRefusal: client.streamRefused, checkReply: client.checkReply } });
     } } },
   });
   if (!deps.ok) return err("config_failed");
@@ -782,7 +789,7 @@ async function runRelay(scratch: string, folder: string, args: LiveArguments, si
         });
         return { passed: passedClient(child, session, read ? name.data.name : "ready"), claudeRequests: session.claudeRequests,
           client: clientFacts(child), refusals: session.refusals, diagnosis: { cursorRequests: session.claimed,
-            legEvent: session.legEvent, replyCheck: session.replyCheck, toolRefusal: session.toolRefusal,
+            legEvent: session.legEvent, replyCheck: session.replyCheck, toolRefusal: session.toolRefusal, streamRefusal: session.streamRefusal,
             readInput: session.readInput, continuation: session.continuation, paidRequests: session.paidRequests } };
       } finally {
         client.close();

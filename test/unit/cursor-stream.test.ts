@@ -8,7 +8,8 @@ import { assistant, builtins, CHAT_ID, init, LIVE_MCP_FIELDS, liveTool, mcp, res
 
 const wire = (...events: unknown[]): Buffer => Buffer.from(events.map((event) => JSON.stringify(event)).join("\n") + "\n");
 
-const setup = (maxOutputTokens = 20_000, options: Pick<Parameters<typeof createCursorStream>[0], "onToolRefusal" | "stopOnBuiltinTool"> = {}) => {
+const setup = (maxOutputTokens = 20_000,
+  options: Pick<Parameters<typeof createCursorStream>[0], "onToolRefusal" | "onStreamRefusal" | "stopOnBuiltinTool"> = {}) => {
   const stops: CursorStreamStop[] = [];
   let time = 0;
   let alarmCount = 0;
@@ -552,4 +553,76 @@ test("accepts the full live tool event form as one bridge tool call", async () =
   const message = messageOf(frames);
   assert.equal(message.stop_reason, "tool_use");
   assert.match(JSON.stringify(message.content), /"name":"alpha"/);
+});
+
+// The live CLI 2026.11.22 (2026-12-07) adds `usage.reasoningTokens`. Its result event otherwise has the fixture form.
+const liveUsage = { ...result.usage, reasoningTokens: 5 };
+const fourCounts = { input_tokens: 17, output_tokens: 11, cache_read_input_tokens: 23, cache_creation_input_tokens: 7 };
+
+test("accepts the live usage with reasoningTokens and an unknown usage key, and maps the same four counts", async () => {
+  const stream = setup();
+  const frames = await run(stream, wire(init, assistant("ready"), { ...result, usage: { ...liveUsage, futureTokens: 3 } }));
+  assert.deepEqual(stream.stops, []);
+  assert.equal(messageOf(frames).stop_reason, "end_turn");
+  assert.deepEqual(messageOf(frames).usage, fourCounts);
+});
+
+test("accepts unknown telemetry keys on the result, thinking and assistant events and drops their values", async () => {
+  const stream = setup();
+  const frames = await run(stream, wire(init, { ...thinking("HIDE"), future_key: "fixture-thinking" },
+    { ...assistant("ready"), future_key: "fixture-event" },
+    { ...assistant("!"), message: { role: "assistant", future_key: "fixture-message", content: [{ type: "text", text: "!" }] } },
+    { ...result, usage: liveUsage, future_key: "fixture-result" }));
+  assert.deepEqual(stream.stops, []);
+  assert.deepEqual(messageOf(frames).content, [{ type: "text", text: "ready!" }]);
+  assert.deepEqual(messageOf(frames).usage, fourCounts);
+  assert.doesNotMatch(frames.join(""), /fixture-(?:thinking|event|message|result)|HIDE/);
+});
+
+for (const [label, event] of [
+  ["a negative reasoningTokens", { ...result, usage: { ...liveUsage, reasoningTokens: -1 } }],
+  ["a fractional reasoningTokens", { ...result, usage: { ...liveUsage, reasoningTokens: 1.5 } }],
+  ["an extra key on an assistant text block",
+    { ...assistant("fixture-text"), message: { role: "assistant", content: [{ type: "text", text: "fixture-text", citations: [] }] } }],
+] as const) {
+  test(`still refuses ${label}`, async () => {
+    const stream = setup();
+    const frames = await run(stream, wire(init, event, result));
+    expectStop(stream, "run_failed", "cursor_run_failed");
+    assert.doesNotMatch(frames.join(""), /fixture-text|message_stop/);
+  });
+}
+
+const streamFact = (check: string, code: string | null = null, path: string[] = [], keys: string[] = []) => ({ check, code, path, keys });
+for (const [label, events, expected] of [
+  ["malformed JSON", [Buffer.from('{"fixture"\n')], streamFact("line")],
+  ["an invalid event type", [wire(init, { type: 7 })], streamFact("envelope", "invalid_type", ["type"])],
+  ["an unknown init key", [wire({ ...init, other: "fixture-field" })], streamFact("init", "unrecognized_keys", [], ["other"])],
+  ["a second init", [wire(init, init)], streamFact("init_repeat")],
+  ["output before init", [wire(assistant("fixture-text"))], streamFact("chat_order")],
+  ["an invalid usage count", [wire(init, { ...result, usage: { ...result.usage, outputTokens: -1 } })],
+    streamFact("result", "too_small", ["usage", "outputTokens"])],
+  ["a failed result", [wire(init, { ...result, is_error: true })], streamFact("result", "invalid_value", ["is_error"])],
+  ["a thinking delta with no text", [wire(init, { type: "thinking", subtype: "delta" })], streamFact("thinking")],
+  ["an invalid assistant role", [wire(init, { ...assistant("fixture-text"), message: { role: "user", content: [] } })],
+    streamFact("assistant", "invalid_value", ["message", "role"])],
+  ["a missing result", [wire(init, assistant("fixture-text"))], streamFact("no_result")],
+] as const) {
+  test(`reports the stream check that refused ${label}, with closed schema facts only`, async () => {
+    const facts: unknown[] = [];
+    const stream = setup(20_000, { onStreamRefusal: (fact) => { facts.push(fact); } });
+    await run(stream, ...events);
+    expectStop(stream, "run_failed", "cursor_run_failed");
+    assert.deepEqual(facts, [expected]);
+    assert.doesNotMatch(JSON.stringify(facts), /fixture|00000000/);
+  });
+}
+
+test("reports no stream refusal for a passed run or a refused sign-in source", async () => {
+  const facts: unknown[] = [];
+  await run(setup(20_000, { onStreamRefusal: (fact) => { facts.push(fact); } }), wire(init, assistant("ready"), { ...result, usage: liveUsage }));
+  const refused = setup(20_000, { onStreamRefusal: (fact) => { facts.push(fact); } });
+  await run(refused, wire({ ...init, apiKeySource: "fixture-key-source" }, result));
+  expectStop(refused, "sign_in_source", "cursor_sign_in_source");
+  assert.deepEqual(facts, []);
 });

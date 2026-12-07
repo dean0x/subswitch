@@ -272,7 +272,10 @@ failure, the probe reply check that refused (`reply_shape`, `extra_tool`, `plain
 CLI tool event, with the schema issue code, path and key names. Its `shape` gives the type
 class of each field (`absent`, `null`, `boolean`, `integer`, `fraction`, `digits`, `string`,
 `array` or `object`) and the issues of each schema check run on its own, so one run names every
-refused field. `readInput` gives the Read call that the relay built: the type class of each
+refused field. `streamRefusal` names the stream check that ended a run with `run_failed`
+(`line`, `envelope`, `init`, `init_repeat`, `resume_chat`, `chat_order`, `result`, `thinking`,
+`assistant`, `tool_input`, `no_result` or `tool_window`), with the schema issue code, path and
+key names. `readInput` gives the Read call that the relay built: the type class of each
 input field, the extra keys that Claude Code's Read tool defines with their declared types,
 and `exactPath`. An extra Read key passes only if that tool defines it with a matching type
 and the path is exact. `continuation` gives the first continuation request: the failed check
