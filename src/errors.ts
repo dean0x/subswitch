@@ -104,7 +104,11 @@ export const SYNTHESIZED_HEADER = "x-subswitch-synthesized" as const;
 export const SYNTHESIZED_MARKER = "1" as const;
 
 export type ProxyError =
-  | { readonly kind: "auth"; readonly message: string }
+  | {
+      readonly kind: "auth";
+      readonly message: string;
+      readonly cause?: "credential_missing" | "credential_expired" | "credential_refused";
+    }
   | { readonly kind: "upstream"; readonly message: string; readonly status?: number }
   | { readonly kind: "translate"; readonly message: string }
   | { readonly kind: "timeout"; readonly message: string };
