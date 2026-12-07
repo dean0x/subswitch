@@ -748,3 +748,23 @@ test("reports fixed errors before and after the SSE head and keeps diagnostics o
   assert.deepEqual((await relay.usage()).map(({ source, outcome }) => [source, outcome]),
     [["estimate", "error"], ["estimate", "error"], ["estimate", "error"]]);
 });
+
+test("starts one Cursor run with grok-4.7-high for cursor:grok when the Cursor block has no paid key (TP-53)", async (t) => {
+  const relay = await fixture(t, { runs: { paid: success("paid reply") } });
+
+  const response = await relay.post({ ...request("paid"), model: "cursor:grok" });
+
+  assert.equal(response.status, 200);
+  assert.deepEqual((await messageOf(response)).content, [textBlock("paid reply")]);
+  assert.deepEqual(relay.forms.flatMap((form) => form.kind === "run" ? [form.model] : []), ["grok-4.7-high"]);
+});
+
+test("refuses cursor:grok with explicit opt-out before any Cursor CLI start (TP-53)", async (t) => {
+  const relay = await fixture(t, { runs: {} }, { allowPaidModels: false });
+
+  const response = await relay.post({ ...request("paid"), model: "cursor:grok" });
+
+  await issue(response, 400, "invalid_request_error",
+    "This model is not in the Cursor base pool, and this config turns paid models off (providers.cursor.allowPaidModels is false).");
+  assert.deepEqual(relay.forms, []);
+});

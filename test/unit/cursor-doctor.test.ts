@@ -142,3 +142,10 @@ it("gives no paid-model finding for an agent pinned to cursor:composer (TP-48)",
   assert.doesNotMatch(report, /agent model:/);
   assert.equal(code, 0);
 });
+
+it("reports the cursor:grok short name as a paid pin with an info finding (TP-53)", async () => {
+  const { cursorRunner } = fixture();
+  const { code, report } = await examine(cursorRunner, { cursor: {} }, ["cursor:grok"]);
+  assert.match(report, /agent model: +info .*cursor:grok" is outside the Cursor base pool and can incur charges on your Cursor account\n/);
+  assert.equal(code, 0);
+});

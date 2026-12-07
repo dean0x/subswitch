@@ -936,7 +936,11 @@ for the scope of the check.
   | Short name | Cursor model ID |
   |---|---|
   | `cursor:composer` | `composer-2.5` (base pool) |
+  | `cursor:grok` | `grok-4.7-high` (paid model) |
 
+  `cursor:grok` is a paid model. It can incur charges on your Cursor account, and
+  `allowPaidModels: false` refuses it. The limits of the one paid live check are limits of
+  that check only, not limits on your requests.
   A short name is exact and case-sensitive. Short names do not show in `subswitch models`.
   The bare names `composer` and `grok` do not route to Cursor; they go to Anthropic as before.
 - The base pool contains exactly `composer-2.5`, `cursor-grok-4.5-high`, and

@@ -91,7 +91,7 @@ for (const bare of ["composer", "grok"]) {
 }
 
 it("pins the Cursor short-name map, and each target is a valid Cursor model ID (TP-47)", () => {
-  assert.deepEqual([...CURSOR_SHORT_NAMES], [["composer", "composer-2.5"]]);
+  assert.deepEqual([...CURSOR_SHORT_NAMES], [["composer", "composer-2.5"], ["grok", "grok-4.7-high"]]);
   for (const target of CURSOR_SHORT_NAMES.values()) assert.equal(isCursorModelId(target), true);
 });
 
@@ -102,3 +102,10 @@ for (const name of ["constructor", "toString", "__proto__", "Composer", "compose
     else assert.deepEqual(resolved, { kind: "invalid_qualified" });
   });
 }
+
+it("resolves cursor:grok and cursor:grok-4.7-high to the same paid Cursor target (TP-53)", () => {
+  const target = { kind: "resolved", target: { id: "grok-4.7-high", provider: "cursor" } };
+  assert.deepEqual(resolveModel(cursorTable, "cursor:grok"), target);
+  assert.deepEqual(resolveModel(cursorTable, "cursor:grok-4.7-high"), target);
+  assert.equal(CURSOR_POOL_MODEL_IDS.has("grok-4.7-high"), false);
+});
