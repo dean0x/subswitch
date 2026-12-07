@@ -10,6 +10,8 @@ interface FakeRun {
   readonly traceTermStdout?: boolean;
   readonly exit?: number;
   readonly hold?: boolean;
+  /** Stay open with no stop handler, so only the stop signal ends the run early. hold instead ends the run itself on the stop. */
+  readonly untilStop?: boolean;
   readonly orphanPort?: number;
   readonly workspaceSession?: boolean;
   readonly sessionId?: string;
@@ -62,6 +64,7 @@ if (args[0] === 'fixture-orphan') {
       });
     });
   }
+  if (run?.untilStop) setTimeout(() => { process.exitCode = 2; }, 5000);
   if (run?.orphanPort !== undefined) {
     const { spawn } = require('node:child_process');
     spawn(process.execPath, [__filename, 'fixture-orphan', String(run.orphanPort)], { stdio: 'ignore' }).unref();

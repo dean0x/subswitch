@@ -68,12 +68,15 @@ it("cancels the fake CLI when stdout exceeds the gate byte limit", async (t) => 
     "The first run must finish its last stdout write on SIGTERM.");
 });
 
-it("stops the check on a non-bridge tool event and does not retry", async (t) => {
-  const site = await fixture(t, "builtin");
+// The report keeps the real exit facts: SIGTERM when the stop ends the CLI, code 0 when the CLI ends by itself.
+for (const [variant, ending, run] of [["builtin", "the stop ends the CLI", exit("run", "under_64k", null, "SIGTERM")],
+  ["builtin-self-exit", "the CLI ends by itself", exit("run", "under_64k")]] as const) it(
+  `stops the check on a non-bridge tool event and does not retry when ${ending}`, async (t) => {
+  const site = await fixture(t, variant);
   assert.equal(await site.run(), 1);
   assert.deepEqual(await site.report(), [
     { step: "plain_stream", outcome: "check_failed", cliStarts: { run: 1, "mcp-list": 1, "mcp-enable": 1 },
-      cliExits: [...preflight, exit("run", "under_64k", null, "SIGTERM")],
+      cliExits: [...preflight, run],
       claudeRequests: { messages: 1, countTokens: 1 }, usageSource: "none", client: errorExit, refusals: stopped,
       diagnosis: { ...quiet(1), legEvent: "cursor_tool_not_allowed",
         toolRefusal: { site: "builtin", code: null, path: [], keys: ["readToolCall"], shape: {
