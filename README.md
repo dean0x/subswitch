@@ -238,6 +238,56 @@ The relay logs kept the named source. The limit hop, pin and return to Anthropic
   If the prefix does not identify a model, the relay sends the body unchanged to Anthropic. If a match cannot be rewritten, it returns 400.
   The relay cannot detect a duplicate in the rest of the streamed body. Only Anthropic can receive that body.
 
+### Switch to Claude when a provider sign-in fails
+
+Set `authFallbacks` in the user config or the file that `SUBSWITCH_CONFIG` names. A project config cannot set it.
+An older relay refuses a config file with this key.
+
+```json
+{
+  "authFallbacks": {
+    "terra": { "claudeModel": "haiku" },
+    "gpt-6.1-terra": { "claudeModel": "claude-haiku-5-5" }
+  }
+}
+```
+
+- Use the model name exactly as the client sends it. A short name and its full ID are two separate keys.
+  In this example, `terra` resolves to `gpt-6.1-terra`. Each key selects only its own entry.
+- The key must resolve to a non-Claude provider target. The request must use that same target.
+  A catalog ID is not required. A redirect does not let a request use the entry for its destination name.
+- Use a Claude catalog ID or one of the Claude families `opus`, `sonnet` and `haiku` for `claudeModel`.
+  The relay resolves the family when it switches. It does not apply user aliases or model redirects to that choice.
+- The relay checks up to 64 entries in file order. The one-based position counts all entries, even ignored entries.
+  A repeated source key rejects the config, even if one spelling uses JSON escapes.
+- The relay ignores an entry if the source does not resolve, its provider is off, or the Claude model is not valid.
+  Kimi, Gemini and Cursor need their provider blocks. Together needs its block for this table even though direct routes do not.
+
+| Provider | When the relay can switch to Claude |
+| --- | --- |
+| Codex | No sign-in file, a renewal that confirms the sign-in has ended, or a final model call that returns HTTP 401. |
+| Kimi | No sign-in file, a renewal reply that confirms the sign-in has ended, or a final model call that returns HTTP 401. |
+| Together | No key in the relay environment or Keychain, or a final model call that returns HTTP 401. A malformed key or a failed Keychain check does not qualify. |
+| Gemini | No sign-in in Keychain, or a model call that refuses the sign-in. The model call must return HTTP 401. A refusal at the initial setup call does not qualify. Local expiry alone does not qualify. |
+| Cursor | Cursor signed-out fallback not verified live. The signed-out test found no specific sign-out signal in the run output. The relay does not switch on a Cursor failure. |
+
+A token service limit (HTTP 429) or timeout (HTTP 408) does not mean the sign-in has ended.
+The relay does not switch on HTTP 403 or after it starts the client reply.
+Only complete Claude Code `/v1/messages` requests within `limits.maxBufferedBodyBytes` can switch.
+The switch does not apply to `count_tokens`, a primary-rule hop, or the Codex client ingress.
+A duplicate key on the message path stops the switch. The client gets the normal provider reply.
+
+Any `thinking` or `redacted_thinking` block in the history stops the switch, even if a Claude model wrote it.
+For example, a `/model` change in the same session does not remove blocks from a turn with extended thinking.
+If the switch would run without that block, the client gets the normal provider error with this sentence added:
+
+> The switch to Claude did not run because the conversation holds thinking blocks.
+
+If the switch runs, the relay sends one request to Anthropic with the client's sign-in.
+It changes only the model value in the body. It keeps the history and does not retry if Anthropic refuses the request.
+With thinking on, Anthropic may refuse a tool turn that has no thinking block. This case has no live confirmation.
+See [Log events](#log-events) for the switch, ignored entries and the history stop.
+
 ## Requirements
 
 - Node 22.15 or newer within Node 22, or Node 24+ (native zstd support); Node 23 is unsupported
@@ -650,10 +700,10 @@ security add-generic-password -s "Subswitch Together API key" -a subswitch -w
   credentials and client headers never go to Together. The key is not in logs, error
   bodies, `doctor` output, `models --json` or `/__subswitch/health`.
 - A missing or malformed key gives a local 401 (`Together key is missing.` or
-  `Together key is malformed.`, then the env var and Keychain item names). SubSwitch
-  sends no upstream request and does not fall back to Anthropic. A key is malformed
-  when it has fewer than 16 or more than 512 characters, or any whitespace, control or
-  non-ASCII character. One trailing newline is removed.
+  `Together key is malformed.`, then the env var and Keychain item names).
+  No request goes to Together. Only a missing key can qualify for [a switch to Claude](#switch-to-claude-when-a-provider-sign-in-fails).
+  A key is malformed if it has fewer than 16 or more than 512 characters, or has whitespace, control or non-ASCII characters.
+  The relay removes one trailing newline.
 - `subswitch doctor` reads the key and shows only its source: `OK (env)` or
   `OK (keychain)`. A Together provider block, agent pin or active redirect requires a usable key.
   If one of these needs the key and no key is usable, the check fails.
@@ -811,12 +861,13 @@ row shows the Kimi host.
   belong to another service. Kimi thinking is not shown to the client. SubSwitch keeps the
   Kimi thinking of a tool turn in process memory and sends it back only to Kimi.
 
-### Kimi failures (no fallback)
+### Kimi failures
 
-A Kimi failure gives a fixed local error: an error status from Kimi, an error in the
-stream, a refused connection or a sign-in problem. SubSwitch does not send the request to
-Anthropic or to another provider, and it does not retry, except for the one renewal after
-a 401.
+A Kimi failure gives a fixed local error unless it qualifies for [a switch to Claude](#switch-to-claude-when-a-provider-sign-in-fails).
+The relay can renew the sign-in once after a 401 and try Kimi again.
+A 429 or 408 from the token service does not mean the sign-in has ended and does not cause a switch.
+If the Kimi CLI marked the sign-in file as ended, the relay does not switch.
+`subswitch doctor --json` shows `expired`, and the client gets the normal Kimi reply.
 
 The Kimi route refuses `tool_choice` type `"tool"` with a local HTTP 400. Types `"auto"`,
 `"any"` and `"none"` pass through unchanged. The live check sends only `"auto"`.
@@ -1380,7 +1431,7 @@ It does not replace the missing source with defaults.
 
 | Settings that apply on reload | Scope |
 | --- | --- |
-| `modelRedirects`, `hints.notEnabled` | Claude Code model rules and provider-off hints |
+| `modelRedirects`, `authFallbacks`, `hints.notEnabled` | Claude Code model rules, sign-in fallbacks and provider-off hints |
 | `providers.codex.aliases` | Codex model aliases on the Claude Code path |
 | `providers.together` | Together settings. Removal restores the defaults; it does not turn the provider off. |
 | `providers.kimi`, `providers.gemini` | Provider settings and opt-in blocks |
@@ -1424,6 +1475,7 @@ All keys and their defaults:
 | `port` | `4141` | Port the proxy listens on |
 | `logLevel` | `"info"` | Log verbosity: `debug`, `info`, `warn`, or `error` |
 | `modelRedirects` | `{}` | Up to 16 exact Claude Code source names. Use `target` or `primary: "anthropic"` with `fallbacks`. A named source also needs `claudeModel`. The `enabled` field defaults to `true`. See [Model redirect](#model-redirect). |
+| `authFallbacks` | `{}` | Up to 64 exact request model names. Each entry specifies a `claudeModel`. Use the user config or `SUBSWITCH_CONFIG`. See [Switch to Claude when a provider sign-in fails](#switch-to-claude-when-a-provider-sign-in-fails). |
 | `hints.notEnabled` | not set | Text after the first sentence of a Kimi, Gemini or Cursor reply when that provider is off. |
 | `anthropic.baseUrl` | `"https://api.anthropic.com"` | Anthropic passthrough base URL |
 | `anthropic.connectTimeoutMs` | `10000` (10 s) | **Anthropic leg only** — DNS resolution and TCP connection establishment timeout (see note below) |
@@ -1861,6 +1913,7 @@ how the request was dispatched. Valid values:
 | `cursor:{endpoint}:{model}` | Cursor route, for example `cursor:messages:composer-2.5` or `cursor:count_tokens:composer-2.5`. `{model}` is the ID without `cursor:`. Without a `providers.cursor` block, the relay returns a local 400. |
 | `invalid_qualified` | Malformed model ID after `together:` or `cursor:`. The relay returns a local 400 and sends nothing upstream. |
 | `redirect_refused` | A rule matches, but the request cannot use its route or the relay cannot rewrite a named source. The relay returns a local 400 and sends nothing upstream. |
+| `auth_fallback:{provider}` | The relay switches from this provider to Claude. |
 | `host_rejected` | Request refused by the loopback `Host`/`Origin` gate before routing; relay returned a synthesized 403 |
 | `codex_ingress:subscription:passthrough` | Subscription-mode Codex ingress; the gateway may translate a resolved Claude request. |
 | `codex_ingress:api:passthrough` | API-mode Codex ingress; the gateway may translate a resolved Claude request. |
@@ -1877,8 +1930,8 @@ Check `redirect` to identify the match.
 
 | Event | Level | Fields | Notes |
 |-------|-------|--------|-------|
-| `request_complete` | `info` | path, route, model, redirect, attemptOrder, fallbackTo, status, latencyMs | The relay logs this once per request that gets response headers. `attemptOrder` and `fallbackTo` apply to primary rules. |
-| `client_disconnected` | `info` | path, route, model, redirect, latencyMs | The relay logs this instead of `request_complete` if the client disconnects before the relay sends response headers. It omits `status`. |
+| `request_complete` | `info` | path, route, model or entry, redirect, attemptOrder, fallbackTo, status, latencyMs | The relay logs this once per request that gets response headers. `attemptOrder` and `fallbackTo` apply to primary rules. |
+| `client_disconnected` | `info` | path, route, model or entry, redirect, latencyMs | The relay logs this instead of `request_complete` if the client disconnects before the relay sends response headers. It omits `status`. |
 | `config_reloaded` | `info` | — | The relay accepted a config reload. |
 | `config_reload_rejected` | `warn` | reason | The relay kept the active config. It logs once per observed file change. `parse`: invalid JSON or not an object; `schema`: invalid config or rule; `size`: file over 1 MiB; `host`: a configured address does not meet the provider rules; `read`: a file could not be read or a loaded source is missing. |
 | `config_restart_required` | `info` | — | A reload has a change that needs a restart. The relay keeps the value in use for that part. |
@@ -1887,6 +1940,9 @@ Check `redirect` to identify the match.
 | `model_redirect_source_not_catalog` | `warn` | model | At startup and on an accepted reload, the relay logs each reserved source that is not in the Claude catalog. |
 | `model_redirect_unsniffed` | `warn` | path | A `target` rule is on or a named rule exists. The prefix of a body above the buffer limit does not identify a model. |
 | `model_fallback` | `warn` | route, redirect, attemptOrder, fallbackTo, fallbackReason, cooldownUntil | The primary hits a configured trigger or recovers, a recovery probe starts, or a fallback hits a limit. |
+| `auth_fallback_ignored` | `warn` | model or entry, reason | The relay skips an entry at startup or reload: `unknown_model`, `provider_off` or `not_claude`. It uses `model=<catalog id>` if the source resolves to a non-Claude catalog ID. Otherwise it uses `entry=<n>` for the one-based file position. |
+| `auth_fallback` | `warn` | provider, model or entry, target, reason | The relay sends one request to Claude. The reason is `credential_missing`, `credential_expired` or `upstream_auth`. The `target` field names the source: its non-Claude catalog ID or `entry=<n>`. |
+| `auth_fallback_declined` | `warn` | provider, model or entry, reason | A thinking block stops a switch that would run. The reason is `history_thinking`. |
 | `ambiguous_model_name` | `warn` | model | Two providers claim the same family name. `model` carries the ambiguous name annotated with the provider list: `"name (p1, p2)"`. Request is forwarded to Anthropic (route `anthropic:ambiguous`). |
 | `unknown_provider_qualifier` | `warn` | model | Colon-qualified model name whose prefix is not a registered provider. `model` is the full as-requested name (e.g. `"kimee:k2"`). Request is forwarded to Anthropic (route `anthropic:fallback`). |
 | `host_rejected` | `warn` | path, errorCode, status | The [loopback `Host`/`Origin` gate](#loopback-hostorigin-gate) refused the request. `errorCode` is the reason (`missing_host`, `foreign_host`, `foreign_origin`) followed by the offending value, lower-cased, restricted to the authority charset and capped at 64 characters. The value appears here and nowhere else — it is never reflected into the response body. |
@@ -1894,6 +1950,9 @@ Check `redirect` to identify the match.
 For a rule match, `model` is the source name. The `redirect` field names `source->provider:id` on a target leg.
 On the primary leg of a `primary` rule, `redirect` names `source->anthropic`.
 If no rule matches, the relay omits `redirect`. If the relay has no model name, it omits `model`.
+When a request uses an `authFallbacks` table entry, the provider lines use the source label, not the raw request name.
+The label is the non-Claude catalog ID or `entry=<n>` if the source has no catalog ID.
+The request and fallback event fields use `model=<catalog id>` or `entry=<n>` by the same rule.
 
 ## `x-subswitch-synthesized`
 
