@@ -1,8 +1,15 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import type { AuthFallbackLogTarget } from "./logger.js";
 import type { ClassifiedFailure } from "./routing/routing-types.js";
 
 /** Observe the failure without access to the response or the upstream body. */
 export type UpstreamFailureObserver = (failure: ClassifiedFailure) => void;
+
+export interface ProviderMessageOptions {
+  readonly observe?: UpstreamFailureObserver;
+  readonly replyMode?: "fallback";
+  readonly logLabel?: AuthFallbackLogTarget;
+}
 
 /**
  * Contract every provider handler must satisfy.
@@ -26,8 +33,7 @@ export interface ProviderHandler {
     rawBody: Buffer,
     parsed: unknown,
     canonicalModel: string,
-    observe?: UpstreamFailureObserver,
-    replyMode?: "fallback",
+    options?: ProviderMessageOptions,
   ): Promise<void>;
   handleCountTokens(req: IncomingMessage, res: ServerResponse, rawBody: Buffer): void;
   close?(): Promise<void>;

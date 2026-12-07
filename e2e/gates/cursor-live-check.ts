@@ -699,7 +699,7 @@ function controlClient(folder: string, pkg: string) {
       else refuse(res);
     },
     cursor(inner: ProviderHandler): ProviderHandler {
-      return { ...inner, async handleMessages(req, res, raw, parsed, model) {
+      return { ...inner, async handleMessages(req, res, raw, parsed, model, options) {
         const session = current;
         if (session === undefined) { refuse(res); return; }
         if (session.claimed >= admittedRequests[session.step]) {
@@ -723,7 +723,7 @@ function controlClient(folder: string, pkg: string) {
           if (valid) session.replies++;
           else { refused(session, "status"); session.failed = true; }
         });
-        await inner.handleMessages(req, res, raw, parsed, model);
+        await inner.handleMessages(req, res, raw, parsed, model, options);
       } };
     },
   };

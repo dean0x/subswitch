@@ -392,7 +392,7 @@ function probeServer(deps: ServerDeps, stage: StageIO, duplicate?: () => Promise
   return createProxyServer({ ...deps, forwardAnthropic: anthropicStub(() => { stage.anthropicCalls++; }, LOCAL_REFUSAL, LOCAL_REFUSAL),
     providers: { together: blocked, kimi: blocked, gemini: blocked, cursor: blocked, codex: {
       ...codex, handleCountTokens: blocked.handleCountTokens,
-      async handleMessages(req, res, raw, parsed, model) {
+      async handleMessages(req, res, raw, parsed, model, options) {
         if (req.headers.authorization !== stage.credential) return deny(res, "auth");
         const pending = stage.pending;
         const open = stage.ledger.nextSlot();
@@ -402,7 +402,7 @@ function probeServer(deps: ServerDeps, stage: StageIO, duplicate?: () => Promise
         pending.claimed = true;
         // In this dry case, give the duplicate a chance before the first request reads the file.
         if (duplicate !== undefined && stage.attempts === 0 && !localRefused(await duplicate())) return deny(res, "wire");
-        await codex.handleMessages(req, res, raw, parsed, model);
+        await codex.handleMessages(req, res, raw, parsed, model, options);
       },
     } },
   });

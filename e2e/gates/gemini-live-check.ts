@@ -272,7 +272,7 @@ function openProxy(site: Site, ledger: Ledger, rows: ModelRow[], readOutput: str
   let end = performance.now() + PROBE_MS;
   const gemini: ProviderHandler = {
     ...handler,
-    async handleMessages(req, res, raw, parsed, model) {
+    async handleMessages(req, res, raw, parsed, model, options) {
       const body = isPlainObject(parsed) ? parsed : {};
       const requested = OutputCount.safeParse(body["max_tokens"]);
       const row = rows.find((item) => item.model === model);
@@ -306,7 +306,7 @@ function openProxy(site: Site, ledger: Ledger, rows: ModelRow[], readOutput: str
         if (!row.statusClasses.includes(status)) row.statusClasses.push(status);
         if (failed) row.errorReplies++;
       });
-      await budget.run(scope, () => handler.handleMessages(req, res, raw, parsed, model));
+      await budget.run(scope, () => handler.handleMessages(req, res, raw, parsed, model, options));
     },
   };
   const proxy = createProxyServer({ ...deps.value, providers: {

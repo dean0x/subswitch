@@ -422,8 +422,8 @@ const createCursorProvider = (provider: CursorProviderConfig, logger: Logger, de
   const viewFor = (limits: CursorLegLimits): ProviderHandler => {
     let handler: ProviderHandler | undefined;
     return {
-      handleMessages: (req, res, raw, parsed, model) => dispatch(res, (core) =>
-        (handler ??= core.handlerFor(limits)).handleMessages(req, res, raw, parsed, model)),
+      handleMessages: (req, res, raw, parsed, model, options) => dispatch(res, (core) =>
+        (handler ??= core.handlerFor(limits)).handleMessages(req, res, raw, parsed, model, options)),
       handleCountTokens: (req, res, raw) => dispatch(res, (core) => (handler ??= core.handlerFor(limits)).handleCountTokens(req, res, raw)),
       close,
     };

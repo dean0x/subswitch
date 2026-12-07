@@ -7,7 +7,7 @@ import { loadConfig, providerConfigFor } from "../../src/config.js";
 import { noopLogger, type LogFields } from "../../src/logger.js";
 import { createFallbackCoordinator, type FallbackReport } from "../../src/model-fallback.js";
 import type { PrimaryRedirect } from "../../src/model-redirect.js";
-import type { UpstreamFailureObserver } from "../../src/provider-handler.js";
+import type { ProviderMessageOptions, UpstreamFailureObserver } from "../../src/provider-handler.js";
 import { fallbackScope, passthroughScope } from "../../src/routing/quota-attempt.js";
 import { QuotaStore } from "../../src/routing/quota-store.js";
 import type { ClassifiedFailure } from "../../src/routing/routing-types.js";
@@ -37,10 +37,10 @@ const fixture = (activeRule = rule, jitter = 0.5) => {
   const unsigned = new Set<string>();
   let reply = (res: ServerResponse, _observe?: UpstreamFailureObserver): void => close(res, 200);
   const handleMessages = async (_req: IncomingMessage, res: ServerResponse, body: Buffer, parsed: unknown,
-    id: string, observe?: UpstreamFailureObserver): Promise<void> => {
+    id: string, options?: ProviderMessageOptions): Promise<void> => {
     calls.push(id);
     hops.push({ id, body, parsed });
-    reply(res, observe);
+    reply(res, options?.observe);
   };
   const heads = new WeakMap<ServerResponse, AnthropicForwardHooks>();
   const coordinator = createFallbackCoordinator({ quota, clock, signedIn: provider => !unsigned.has(provider),

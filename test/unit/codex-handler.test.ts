@@ -586,7 +586,7 @@ it("passes a classified Codex limit to the provider handler observer", async () 
   const body = { model: "gpt-5.4", max_tokens: 32, messages: [{ role: "user", content: "hi" }] };
 
   await handler.handleMessages({} as IncomingMessage, res as unknown as ServerResponse, Buffer.alloc(0), body, body.model,
-    failure => { kinds.push(failure.kind); });
+    { observe: failure => { kinds.push(failure.kind); } });
 
   assert.equal(res.statusCode, 429);
   assert.deepEqual(kinds, ["quota"]);

@@ -291,7 +291,7 @@ function probeServer(deps: ServerDeps, probe: Probe, counts: Counts): Server {
   const codex = deps.providers.codex;
   const server = createProxyServer({ ...deps, forwardAnthropic: anthropicStub(() => { counts.stubReplies += 1; },
     "Redirect probe", "The redirect probe does not use this endpoint."), providers: {
-    codex: { ...codex, async handleMessages(req, res, raw, parsed, model) {
+    codex: { ...codex, async handleMessages(req, res, raw, parsed, model, options) {
       if (req.headers.authorization !== `Bearer ${probe.localAuth}`) { deny(res, "auth"); return; }
       if (model !== TARGET) { deny(res, "model"); return; }
       const verdict = probe.identify(parsed);
@@ -302,7 +302,7 @@ function probeServer(deps: ServerDeps, probe: Probe, counts: Counts): Server {
         return;
       }
       probe.observe(res, verdict.turn);
-      await codex.handleMessages(req, res, raw, parsed, model);
+      await codex.handleMessages(req, res, raw, parsed, model, options);
     } }, together: blocked, kimi: blocked, gemini: blocked, cursor: blocked,
   } });
   server.prependListener("request", (req: IncomingMessage) => {

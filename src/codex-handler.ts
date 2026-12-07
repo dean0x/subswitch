@@ -7,7 +7,7 @@ import type { Logger } from "./logger.js";
 import { providerEvents } from "./provider-events.js";
 import type { ProviderId } from "./models.js";
 import type { ProviderAuth, ProviderCredential } from "./provider-auth.js";
-import type { ProviderHandler, UpstreamFailureObserver } from "./provider-handler.js";
+import type { ProviderHandler, ProviderMessageOptions } from "./provider-handler.js";
 import type { ReasoningCache } from "./reasoning-cache.js";
 import { estimateTokens, translateRequest } from "./codex-request.js";
 import { deriveConversationKey } from "./conversation-key.js";
@@ -160,7 +160,8 @@ export const createCodexHandler = <P extends ProviderId>(deps: CodexHandlerDeps<
   const transportConstants = codexTransportConstants(provider.userAgent);
 
   const handleMessages = async (_req: IncomingMessage, res: ServerResponse, _rawBody: Buffer, parsedBody: unknown, canonicalModel: string,
-    observe?: UpstreamFailureObserver, replyMode?: "fallback"): Promise<void> => {
+    options?: ProviderMessageOptions): Promise<void> => {
+    const { observe, replyMode } = options ?? {};
     // parsedBody is pre-parsed by the server (JSON.parse called once at the request level).
     // The handler must not call JSON.parse again — that would violate the P4 contract.
     const parsed = AnthropicRequestSchema.safeParse(parsedBody);
