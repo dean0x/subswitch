@@ -365,7 +365,7 @@ test("the next request after the gate can turn Kimi on without a restart", async
 });
 
 const paidModel = "cursor:cursor-grok-4.7-high";
-const paidRefusal = "This model is not in the Cursor base pool. Set providers.cursor.allowPaidModels to true to use paid models.";
+const paidRefusal = "This model is not in the Cursor base pool, and this config turns paid models off (providers.cursor.allowPaidModels is false).";
 const concurrencyRefusal = "Cursor CLI has reached the providers.cursor.maxConcurrentRuns limit.";
 const chunkA = "a".repeat(200);
 const chunkB = "b".repeat(200);
@@ -526,6 +526,21 @@ test("an empty Cursor block restores the same record after removal", async t => 
   await expectCursorText(next, "Full fixture reply.");
   const resumed = relay.calls.runs.at(-1);
   assert.ok(resumed?.kind === "run" && resumed.resume === CHAT_ID);
+});
+
+test("a re-added Cursor block without the paid key runs paid models again", async t => {
+  const relay = await cursorRig(t, {});
+  await relay.apply();
+  await expectError(await relay.send(paidModel), 400, relay.off);
+  await relay.apply({ allowPaidModels: false });
+  await expectError(await relay.send(paidModel), 400, paidRefusal);
+  assert.equal(relay.calls.runs.length, 0);
+  await relay.apply({});
+  await expectCursorText(await relay.send(paidModel), "Full fixture reply.");
+  assert.deepEqual(relay.calls.runs.map(form => form.kind === "run" && form.model), ["cursor-grok-4.7-high"]);
+  assert.equal(relay.calls.starts.length, 1);
+  assert.equal(relay.calls.workspaces, 1);
+  assert.deepEqual(relay.events(), [reloaded, reloaded, reloaded]);
 });
 
 test("new paid requests stop at the new rule while an upload holds the old rule and output cap", async t => {
