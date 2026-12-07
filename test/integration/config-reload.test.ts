@@ -168,6 +168,35 @@ test("adds and removes the Together fallback row with its block at reload", asyn
   assert.deepEqual(events(), [ignored, unknownAlias, reloaded, rejected("schema"), ignored, unknownAlias, reloaded]);
 });
 
+test("forwards a missing Together sign-in only while its provider block is active", async t => {
+  const files = await configFiles(t);
+  const origin = await startFakeUpstream((_req, res) => res.end("from Claude"));
+  t.after(origin.close);
+  const model = "together:fixture/reload-wire";
+  const base = { anthropic: { baseUrl: origin.url }, authFallbacks: { [model]: { claudeModel: "opus" } } };
+  await files.write(base);
+  const relay = await watched(t, files.source, { providerDeps: { together: { env: {}, platform: "linux", setTimer: () => () => {},
+    exec: async () => assert.fail("unexpected Keychain call") } } });
+  const missing = 'Together key is missing. Set TOGETHER_API_KEY or add the macOS Keychain item "Subswitch Together API key".';
+
+  await expectError(await post(relay.url, model), 401, missing);
+  assert.equal(origin.requests.length, 0);
+
+  await files.write({ ...base, providers: { together: {} } });
+  relay.nextGate();
+  const switched = await post(relay.url, model);
+  assert.equal(switched.status, 200);
+  assert.equal(await switched.text(), "from Claude");
+  assert.equal(origin.requests.length, 1);
+  assert.equal(JSON.parse(origin.requests[0]?.body.toString() ?? "null")?.model, "claude-opus-5-5");
+
+  await files.write(base);
+  relay.nextGate();
+  await expectError(await post(relay.url, model), 401, missing);
+  assert.equal(origin.requests.length, 1);
+  assert.deepEqual(relay.events(), [reloaded, reloaded]);
+});
+
 test("omits fallback keys from stderr and health and keeps the normal Together reply", async t => {
   const origin = await startFakeUpstream((_req, res) => res.end("unexpected upstream request"));
   t.after(origin.close);

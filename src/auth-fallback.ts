@@ -16,6 +16,8 @@ export interface AuthFallbackEntry {
 
 export type AuthFallbackTable = ReadonlyMap<string, AuthFallbackEntry>;
 
+export const THINKING_DECLINE_NOTE = "The switch to Claude did not run because the conversation holds thinking blocks.";
+
 const parseTarget = (name: string): ClaudeFallbackTarget | undefined => {
   if (name === "opus" || name === "sonnet" || name === "haiku") return { kind: "family", name };
   const model = claudeModel(name);

@@ -39,14 +39,15 @@ import {
   buildRedirectTable, nonDefaultTriggers, redirectSummary, redirectTargets, redirectVerdict,
   type PrimaryRedirect, type PrimaryRedirectState, type RedirectTable,
 } from "./model-redirect.js";
-import { createFallbackCoordinator, type FallbackCoordinator } from "./model-fallback.js";
-import { buildAuthFallbackTable, type AuthFallbackTable } from "./auth-fallback.js";
+import { canDispatch, createFallbackCoordinator, type FallbackCoordinator } from "./model-fallback.js";
+import { buildAuthFallbackTable, THINKING_DECLINE_NOTE, type AuthFallbackTable } from "./auth-fallback.js";
+import { checkAuthFallbackEligibility } from "./auth-fallback-eligibility.js";
 import { PinMap } from "./fallback-plan.js";
 import {
   aliasesByProvider, enumerateDestinations, withCredential, codexCredentialFor, explicitAliasConflicts, isLoopbackHost, routingNameCollisions, providerConfigFor,
   type Config, type CredentialKindTable, type CursorProviderConfig, type LoadConfigResult, type RoutingDestination,
 } from "./config.js";
-import { createConsoleLogger, noopLogger, type Logger } from "./logger.js";
+import { createConsoleLogger, isAuthFallbackLogTarget, noopLogger, type Logger } from "./logger.js";
 import { CLAUDE_EVENTS, OPENAI_EVENTS, ANTHROPIC_EVENTS, providerEvents } from "./provider-events.js";
 import { decideRoute } from "./router.js";
 import { createAnthropicForwarder, type AnthropicForwarder, type ForwardedBody } from "./anthropic-passthrough.js";
@@ -68,7 +69,7 @@ import {
   type ProviderId,
 } from "./models.js";
 import { SUBSWITCH_NAME, SUBSWITCH_VERSION } from "./version.js";
-import type { ProviderHandler } from "./provider-handler.js";
+import type { HandOff, ProviderHandler } from "./provider-handler.js";
 import { createProviderLifecycle, PROVIDER_SHUTDOWN_MS, waitForProviderCloses } from "./provider-lifecycle.js";
 import type { PreparedConfigReload } from "./config-reload.js";
 import { systemClock, type RoutingClock } from "./routing/clock.js";
@@ -1036,6 +1037,7 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
     const ingress = codexIngressRoute(path);
     const logPath = pathname.startsWith("/__subswitch/actions") ? "/__subswitch/actions" : ingress.kind === "other" ? pathname : "/codex";
     let model: string | undefined;
+    let entry: number | undefined;
     let redirect: string | undefined;
     let attemptOrder: number | undefined;
     let fallbackTo: string | undefined;
@@ -1052,6 +1054,7 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
           path: logPath,
           route,
           ...(model !== undefined ? { model } : {}),
+          ...(entry !== undefined ? { entry } : {}),
           ...(redirect !== undefined ? { redirect } : {}),
           ...(attemptOrder !== undefined ? { attemptOrder } : {}),
           ...(fallbackTo !== undefined ? { fallbackTo } : {}),
@@ -1063,6 +1066,7 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
         path: logPath,
         route,
         ...(model !== undefined ? { model } : {}),
+        ...(entry !== undefined ? { entry } : {}),
         ...(redirect !== undefined ? { redirect } : {}),
         ...(attemptOrder !== undefined ? { attemptOrder } : {}),
         ...(fallbackTo !== undefined ? { fallbackTo } : {}),
@@ -1179,6 +1183,7 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
       // On failure: parsedBody stays null, peekModel returns undefined, and the
       // request routes to Anthropic where the upstream will return its own error.
       let parsedBody: unknown = null;
+      let requestedModel: string | undefined;
       let forwardBody: ForwardedBody;
 
       if (ingest.value.kind === "complete") {
@@ -1187,9 +1192,10 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
         } catch {
           // Invalid JSON: peekModel will return undefined → decideRoute routes to anthropic.
         }
-        // `model` is the as-requested name — preserved for the request_complete log so
-        // operators can grep for what the client typed (a typo like "sol" not "sool").
-        model = parsedBody === null ? undefined : snapshot.selectBufferedModel(ingest.value.body, peekModel(parsedBody));
+        // Named redirects can select an earlier field to refuse a duplicate. Keep the
+        // request name separate from that selection for the auth fallback lookup.
+        requestedModel = peekModel(parsedBody);
+        model = parsedBody === null ? undefined : snapshot.selectBufferedModel(ingest.value.body, requestedModel);
         forwardBody = { kind: "complete", bytes: ingest.value.body };
         bodyMode = "buffered";
       } else {
@@ -1283,13 +1289,44 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
             snapshot.providers[decision.provider].handleCountTokens(req, res, ingest.value.body);
             return;
           }
-          await snapshot.providers[decision.provider].handleMessages(
-            req,
-            res,
-            ingest.value.body,
-            parsedBody,
-            decision.model,
-          );
+          const row = requestedModel === undefined ? undefined : snapshot.authFallbacks.get(requestedModel);
+          const handler = snapshot.providers[decision.provider];
+          if (row === undefined || requestedModel === undefined) {
+            await handler.handleMessages(req, res, ingest.value.body, parsedBody, decision.model);
+            return;
+          }
+
+          const identity = row.identity;
+          const logLabel = "model" in identity ? identity.model : `entry=${identity.entry}`;
+          const original = rule === undefined ? resolution : snapshot.resolve(requestedModel);
+          if (!isAuthFallbackLogTarget(logLabel) || original.kind !== "resolved" ||
+              original.target.provider !== decision.provider || original.target.id !== decision.model) {
+            await handler.handleMessages(req, res, ingest.value.body, parsedBody, decision.model);
+            return;
+          }
+
+          model = "model" in identity ? identity.model : undefined;
+          entry = "entry" in identity ? identity.entry : undefined;
+          route = `${decision.provider}:${decision.endpoint}:${logLabel}`;
+          const eligibility = checkAuthFallbackEligibility(ingest.value.body, req.rawHeaders, parsedBody, requestedModel, row);
+          let handOff: HandOff | undefined;
+          if (eligibility.ok) handOff = { mode: "take" };
+          else if (eligibility.error === "history_thinking") handOff = { mode: "report", note: THINKING_DECLINE_NOTE };
+          const outcome = await handler.handleMessages(req, res, ingest.value.body, parsedBody, decision.model, {
+            logLabel, ...(handOff === undefined ? {} : { handOff }),
+          });
+          if (outcome === undefined) return;
+
+          const fields = { provider: decision.provider, ...identity };
+          if (!eligibility.ok) {
+            if (eligibility.error === "history_thinking") logger.log("warn", "auth_fallback_declined", { ...fields, reason: "history_thinking" });
+            return;
+          }
+          if (!canDispatch(res)) return;
+          const { body, rawHeaders } = eligibility.value;
+          route = `auth_fallback:${decision.provider}`;
+          logger.log("warn", "auth_fallback", { ...fields, target: logLabel, reason: outcome.reason });
+          deps.forwardAnthropic(req, res, body, undefined, rawHeaders);
           return;
         }
 
