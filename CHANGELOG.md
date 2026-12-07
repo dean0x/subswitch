@@ -18,7 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- A 429 or 408 from the Codex or Kimi sign-in service does not indicate an ended sign-in or cause a switch to Claude.
+- A 429 or 408 from the Kimi sign-in service does not indicate an ended sign-in or cause a switch to Claude.
 
 ## [0.13.0] - 2026-12-07
 

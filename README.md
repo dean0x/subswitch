@@ -273,6 +273,8 @@ An older relay refuses a config file with this key.
 
 A token service limit (HTTP 429) or timeout (HTTP 408) does not mean the sign-in has ended.
 An HTTP 403 from the model call does not cause a switch. The relay never switches after it starts the client reply.
+For Kimi and Gemini, only the request that sees the refusal switches. Later requests with the same sign-in get the normal provider reply until you sign in again.
+For Codex, the relay keeps a confirmed ended renewal for 60 seconds. Requests with the same sign-in in that time also switch.
 Only complete Claude Code `/v1/messages` requests within `limits.maxBufferedBodyBytes` can switch.
 The switch does not apply to `count_tokens`, a primary-rule hop, or the Codex client ingress.
 A duplicate key on the message path stops the switch. The client gets the normal provider reply.
@@ -1953,6 +1955,7 @@ If no rule matches, the relay omits `redirect`. If the relay has no model name, 
 When a request uses an `authFallbacks` table entry, the provider lines use the source label, not the raw request name.
 The label is the non-Claude catalog ID or `entry=<n>` if the source has no catalog ID.
 The request and fallback event fields use `model=<catalog id>` or `entry=<n>` by the same rule.
+The provider route uses the same label, for example `codex:messages:entry=2`.
 
 ## `x-subswitch-synthesized`
 
