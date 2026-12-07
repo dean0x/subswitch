@@ -60,7 +60,7 @@ export const createTogetherHandler = (deps: TogetherHandlerDeps): ProviderHandle
         return;
       }
       const request = { ...parsed.data, model: canonicalModel };
-      const model = parsed.data.model;
+      const model = options?.logLabel ?? parsed.data.model;
       const conversationKey = deriveConversationKey(request);
       const capability = capabilities.get(canonicalModel);
       const translated = translateTogetherRequest(request, {

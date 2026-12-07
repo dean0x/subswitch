@@ -169,8 +169,8 @@ export const createCodexHandler = <P extends ProviderId>(deps: CodexHandlerDeps<
       respondJson(res, 400, toAnthropicErrorBody("invalid_request_error", "request body is not a valid messages request"));
       return;
     }
-    // Keep the as-requested model name for log sites — users grep for what they typed.
-    const model = parsed.data.model;
+    // Keep the label separate from the model used for translation and the conversation key.
+    const model = options?.logLabel ?? parsed.data.model;
 
     // Substitute the canonical id so that deriveConversationKey and translateRequest
     // both see a stable, alias-free model string. When the inbound model is already

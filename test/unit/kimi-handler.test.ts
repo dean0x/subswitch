@@ -6,7 +6,8 @@ import { setImmediate as nextTurn } from "node:timers/promises";
 import type { KimiProviderConfig } from "../../src/config.js";
 import { createKimiHandler } from "../../src/kimi-handler.js";
 import type { KimiAuth } from "../../src/kimi-native-auth.js";
-import { renderLogLine } from "../../src/logger.js";
+import { isAuthFallbackLogTarget, renderLogLine } from "../../src/logger.js";
+import type { ProviderMessageOptions } from "../../src/provider-handler.js";
 import type { ProviderCredential } from "../../src/provider-auth.js";
 import { ReasoningCache } from "../../src/reasoning-cache.js";
 import { err, ok } from "../../src/result.js";
@@ -124,8 +125,8 @@ const rig = (replies: readonly Reply[], overrides: RigOverrides = {}) => {
     provider: { ...provider, ...overrides.provider }, auth, fetchImpl, cache: new ReasoningCache(8, 64 * 1024, true),
     logger: { log: (level, event, fields) => logs.push(renderLogLine(level, event, fields)) },
   });
-  const send = async (body: Record<string, unknown>, res = new StubResponse()) => {
-    await handler.handleMessages(clientRequest, res as unknown as ServerResponse, Buffer.from(JSON.stringify(body)), body, "kimi-for-coding");
+  const send = async (body: Record<string, unknown>, res = new StubResponse(), options?: ProviderMessageOptions) => {
+    await handler.handleMessages(clientRequest, res as unknown as ServerResponse, Buffer.from(JSON.stringify(body)), body, "kimi-for-coding", options);
     return res;
   };
   return { handler, send, sent, logs, refreshes, credentialCalls: () => credentialCalls };
@@ -170,6 +171,17 @@ it("refuses a forced tool choice before it reads the sign-in or sends a request"
   assert.equal(credentialCalls(), 0);
   assert.equal(sent.length, 0);
   assert.deepEqual(logs, ["level=warn event=kimi_request_rejected model=kimi:kimi-for-coding errorCode=forced_tool_choice"]);
+});
+
+it("uses the safe label in Kimi provider logs when set", async () => {
+  const { send, logs } = rig([]);
+  const logLabel = "kimi-for-coding";
+  assert.ok(isAuthFallbackLogTarget(logLabel));
+  const body = request({ model: "fixture-kimi-alias", tools: [tool], tool_choice: { type: "tool", name: tool.name } });
+
+  await send(body, undefined, { logLabel });
+
+  assert.deepEqual(logs, ["level=warn event=kimi_request_rejected model=kimi-for-coding errorCode=forced_tool_choice"]);
 });
 
 it("returns a generic request error for a string tool_choice before sign-in or send", async () => {

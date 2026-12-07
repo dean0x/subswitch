@@ -79,7 +79,7 @@ export const createKimiHandler = (deps: KimiHandlerDeps): ProviderHandler => {
         respondProxyError(res, { kind: "translate", message: "request body is not a valid messages request" });
         return;
       }
-      const model = parsed.data.model;
+      const model = options?.logLabel ?? parsed.data.model;
       if (parsed.data.tool_choice?.["type"] === "tool") {
         const { code, event, error } = KIMI_FORCED_TOOL_CHOICE;
         logger.log("warn", event, { model, errorCode: code });
