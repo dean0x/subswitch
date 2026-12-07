@@ -42,6 +42,7 @@ import {
 import { canDispatch, createFallbackCoordinator, type FallbackCoordinator } from "./model-fallback.js";
 import { buildAuthFallbackTable, THINKING_DECLINE_NOTE, type AuthFallbackTable } from "./auth-fallback.js";
 import { checkAuthFallbackEligibility } from "./auth-fallback-eligibility.js";
+import { ParsedJsonBody } from "./json-members.js";
 import { PinMap } from "./fallback-plan.js";
 import {
   aliasesByProvider, enumerateDestinations, withCredential, codexCredentialFor, explicitAliasConflicts, isLoopbackHost, routingNameCollisions, providerConfigFor,
@@ -1182,16 +1183,12 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
       // the provider handler so it never needs to call JSON.parse again (P4 contract).
       // On failure: parsedBody stays null, peekModel returns undefined, and the
       // request routes to Anthropic where the upstream will return its own error.
-      let parsedBody: unknown = null;
+      const document = ingest.value.kind === "complete" ? ParsedJsonBody.parse(ingest.value.body) : undefined;
+      const parsedBody = document?.value ?? null;
       let requestedModel: string | undefined;
       let forwardBody: ForwardedBody;
 
       if (ingest.value.kind === "complete") {
-        try {
-          parsedBody = JSON.parse(ingest.value.body.toString("utf8"));
-        } catch {
-          // Invalid JSON: peekModel will return undefined → decideRoute routes to anthropic.
-        }
         // Named redirects can select an earlier field to refuse a duplicate. Keep the
         // request name separate from that selection for the auth fallback lookup.
         requestedModel = peekModel(parsedBody);
@@ -1291,7 +1288,7 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
           }
           const row = requestedModel === undefined ? undefined : snapshot.authFallbacks.get(requestedModel);
           const handler = snapshot.providers[decision.provider];
-          if (row === undefined || requestedModel === undefined) {
+          if (row === undefined || requestedModel === undefined || document === undefined) {
             await handler.handleMessages(req, res, ingest.value.body, parsedBody, decision.model);
             return;
           }
@@ -1308,7 +1305,7 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
           model = "model" in identity ? identity.model : undefined;
           entry = "entry" in identity ? identity.entry : undefined;
           route = `${decision.provider}:${decision.endpoint}:${logLabel}`;
-          const eligibility = checkAuthFallbackEligibility(ingest.value.body, req.rawHeaders, parsedBody, requestedModel, row);
+          const eligibility = checkAuthFallbackEligibility(document, req.rawHeaders, requestedModel, row);
           let handOff: HandOff | undefined;
           if (eligibility.ok) handOff = { mode: "take" };
           else if (eligibility.error === "history_thinking") handOff = { mode: "report", note: THINKING_DECLINE_NOTE };

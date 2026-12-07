@@ -2,17 +2,19 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { AuthFallbackEntry } from "../../src/auth-fallback.js";
 import { checkAuthFallbackEligibility } from "../../src/auth-fallback-eligibility.js";
+import { ParsedJsonBody } from "../../src/json-members.js";
 
 const entry: AuthFallbackEntry = { target: { kind: "family", name: "opus" }, identity: { model: "gpt-6.1-terra" } };
 const model = "terra";
 const simple = '{"model":"terra","messages":[]}';
 const slash = String.fromCharCode(92);
 const check = (text: string, source = model, row = entry, headers: readonly string[] = []) => {
-  const parsed: unknown = JSON.parse(text);
   const bytes = Buffer.from(text);
-  const result = checkAuthFallbackEligibility(bytes, headers, parsed, source, row);
+  const document = ParsedJsonBody.parse(bytes);
+  assert.ok(document);
+  const result = checkAuthFallbackEligibility(document, headers, source, row);
   assert.deepEqual(bytes, Buffer.from(text));
-  assert.deepEqual(parsed, JSON.parse(text));
+  assert.deepEqual(document.value, JSON.parse(text));
   return result;
 };
 
@@ -47,6 +49,24 @@ for (const type of ["thinking", "redacted_thinking"]) {
     assert.deepEqual(check(text), { ok: false, error: "history_thinking" });
   });
 }
+
+test("checks the message path without another decode of the tool payload", t => {
+  const payload = "opaque tool payload";
+  const document = ParsedJsonBody.parse(Buffer.from(JSON.stringify({ model, messages: [
+    { role: "assistant", content: [{ type: "tool_use", input: { text: payload } }] },
+  ] })));
+  assert.ok(document);
+  const parse = t.mock.method(JSON, "parse");
+  assert.ok(checkAuthFallbackEligibility(document, [], model, entry).ok);
+  assert.ok(!parse.mock.calls.some(call => call.arguments[0].includes(payload)));
+});
+
+test("declines invalid UTF-8 even when the ordinary routing parse accepts it", () => {
+  const bytes = Buffer.concat([Buffer.from('{"model":"terra","text":"'), Buffer.from([0xff]), Buffer.from('"}')]);
+  const document = ParsedJsonBody.parse(bytes);
+  assert.ok(document);
+  assert.deepEqual(checkAuthFallbackEligibility(document, [], model, entry), { ok: false, error: undefined });
+});
 
 test("allows tool values with thinking data and duplicate keys", () => {
   const text = '{"model":"terra","messages":[{"content":[{"type":"tool_use","input":{"type":"thinking","x":1,"x":2}}]},{"content":[{"type":"tool_result","content":[{"type":"thinking","type":"redacted_thinking"}]}]}]}';

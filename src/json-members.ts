@@ -62,13 +62,15 @@ const parseSlice = (bytes: Buffer, start: number, end: number): unknown => {
   }
 };
 
-const valueSpan = (bytes: Buffer, start: number, close: ContainerClose): Span | undefined => {
+type Syntax = "check" | "parsed";
+
+const valueSpan = (bytes: Buffer, start: number, close: ContainerClose, syntax: Syntax): Span | undefined => {
   const end = valueEnd(bytes, start, close);
   if (end === undefined) return undefined;
   let last = end;
   for (; last > start && isSpace(bytes[last - 1]); last--) { /* Exclude trailing space. */ }
-  // Validate disjoint slices, but do not use their parsed values as spans.
-  return parseSlice(bytes, start, last) === undefined ? undefined : { start, end: last };
+  if (syntax === "check" && parseSlice(bytes, start, last) === undefined) return undefined;
+  return { start, end: last };
 };
 
 const walk = <T>(bytes: Buffer, start: number, open: number, close: ContainerClose,
@@ -91,8 +93,7 @@ const walk = <T>(bytes: Buffer, start: number, open: number, close: ContainerClo
   return err("malformed");
 };
 
-/** Read one object at a byte offset. Keep repeated keys and stop at the object's close. */
-export const objectMembers = (bytes: Buffer, start: number): Result<readonly JsonMember[], "malformed"> =>
+const readObject = (bytes: Buffer, start: number, syntax: Syntax): Result<readonly JsonMember[], "malformed"> =>
   walk(bytes, start, OBJECT_OPEN, OBJECT_CLOSE, at => {
     const keyEnd = stringEnd(bytes, at);
     if (keyEnd === undefined) return undefined;
@@ -100,13 +101,43 @@ export const objectMembers = (bytes: Buffer, start: number): Result<readonly Jso
     if (typeof key !== "string") return undefined;
     const colon = skipSpace(bytes, keyEnd);
     if (bytes[colon] !== COLON) return undefined;
-    const value = valueSpan(bytes, skipSpace(bytes, colon + 1), OBJECT_CLOSE);
+    const value = valueSpan(bytes, skipSpace(bytes, colon + 1), OBJECT_CLOSE, syntax);
     return value === undefined ? undefined : { item: { key, value }, end: value.end };
   });
 
-/** Read one array at a byte offset. Return absolute spans without surrounding space. */
-export const arrayElements = (bytes: Buffer, start: number): Result<readonly Span[], "malformed"> =>
+const readArray = (bytes: Buffer, start: number, syntax: Syntax): Result<readonly Span[], "malformed"> =>
   walk(bytes, start, ARRAY_OPEN, ARRAY_CLOSE, at => {
-    const value = valueSpan(bytes, at, ARRAY_CLOSE);
+    const value = valueSpan(bytes, at, ARRAY_CLOSE, syntax);
     return value === undefined ? undefined : { item: value, end: value.end };
   });
+
+/** Read one object at a byte offset. Keep repeated keys and stop at the object's close. */
+export const objectMembers = (bytes: Buffer, start: number) => readObject(bytes, start, "check");
+
+/** Read one array at a byte offset. Return absolute spans without surrounding space. */
+export const arrayElements = (bytes: Buffer, start: number) => readArray(bytes, start, "check");
+
+/** Keep the ordinary routing parse. Only valid UTF-8 permits a splice of the original bytes. */
+export class ParsedJsonBody {
+  private constructor(readonly bytes: Buffer, readonly value: unknown) {}
+
+  static parse(bytes: Buffer): ParsedJsonBody | undefined {
+    try {
+      return new ParsedJsonBody(bytes, JSON.parse(bytes.toString("utf8")));
+    } catch {
+      return undefined;
+    }
+  }
+
+  memberReader() {
+    const { bytes } = this;
+    if (!isUtf8(bytes)) return undefined;
+    return {
+      bytes,
+      object: (start: number) => readObject(bytes, start, "parsed"),
+      array: (start: number) => readArray(bytes, start, "parsed"),
+    };
+  }
+}
+
+export type JsonMemberReader = NonNullable<ReturnType<ParsedJsonBody["memberReader"]>>;

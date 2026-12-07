@@ -1,5 +1,5 @@
 import { resolveTarget, type AuthFallbackEntry } from "./auth-fallback.js";
-import { arrayElements, OBJECT_OPEN, objectMembers, type Span } from "./json-members.js";
+import { OBJECT_OPEN, type JsonMemberReader, type ParsedJsonBody, type Span } from "./json-members.js";
 import { rewriteModel } from "./model-rewrite.js";
 import { object } from "./plain-object.js";
 import { err, ok, type Result } from "./result.js";
@@ -9,8 +9,8 @@ type Decline = PathError | "history_thinking";
 type Rewrite = Extract<ReturnType<typeof rewriteModel>, { ok: true }>["value"];
 const ARRAY_OPEN = 0x5b;
 
-const uniqueMembers = (bytes: Buffer, start: number): Result<ReadonlyMap<string, Span>, PathError> => {
-  const members = objectMembers(bytes, start);
+const uniqueMembers = (reader: JsonMemberReader, start: number): Result<ReadonlyMap<string, Span>, PathError> => {
+  const members = reader.object(start);
   if (!members.ok) return err(undefined);
   const spans = new Map<string, Span>();
   for (const { key, value } of members.value) {
@@ -20,24 +20,24 @@ const uniqueMembers = (bytes: Buffer, start: number): Result<ReadonlyMap<string,
   return ok(spans);
 };
 
-const objectElements = (bytes: Buffer, span: Span | undefined): Result<readonly Span[], undefined> => {
-  if (span === undefined || bytes[span.start] !== ARRAY_OPEN) return ok([]);
-  const elements = arrayElements(bytes, span.start);
-  return elements.ok ? ok(elements.value.filter(element => bytes[element.start] === OBJECT_OPEN)) : err(undefined);
+const objectElements = (reader: JsonMemberReader, span: Span | undefined): Result<readonly Span[], undefined> => {
+  if (span === undefined || reader.bytes[span.start] !== ARRAY_OPEN) return ok([]);
+  const elements = reader.array(span.start);
+  return elements.ok ? ok(elements.value.filter(element => reader.bytes[element.start] === OBJECT_OPEN)) : err(undefined);
 };
 
-const scanMessagePath = (bytes: Buffer): Result<undefined, PathError> => {
-  const root = uniqueMembers(bytes, 0);
+const scanMessagePath = (reader: JsonMemberReader): Result<undefined, PathError> => {
+  const root = uniqueMembers(reader, 0);
   if (!root.ok) return root;
-  const messages = objectElements(bytes, root.value.get("messages"));
+  const messages = objectElements(reader, root.value.get("messages"));
   if (!messages.ok) return messages;
   for (const message of messages.value) {
-    const fields = uniqueMembers(bytes, message.start);
+    const fields = uniqueMembers(reader, message.start);
     if (!fields.ok) return fields;
-    const blocks = objectElements(bytes, fields.value.get("content"));
+    const blocks = objectElements(reader, fields.value.get("content"));
     if (!blocks.ok) return blocks;
     for (const block of blocks.value) {
-      const fields = uniqueMembers(bytes, block.start);
+      const fields = uniqueMembers(reader, block.start);
       if (!fields.ok) return fields;
     }
   }
@@ -55,14 +55,16 @@ const hasThinking = (parsed: unknown): boolean => {
   });
 };
 
-/** The parsed value and byte buffer must come from the same complete request. */
-export const checkAuthFallbackEligibility = (bytes: Buffer, rawHeaders: readonly string[], parsed: unknown,
+/** Inspect only message-path keys in the complete, parsed request. */
+export const checkAuthFallbackEligibility = (document: ParsedJsonBody, rawHeaders: readonly string[],
   model: string, entry: AuthFallbackEntry): Result<Rewrite, Decline> => {
-  const scan = scanMessagePath(bytes);
+  const reader = document.memberReader();
+  if (reader === undefined) return err(undefined);
+  const scan = scanMessagePath(reader);
   if (!scan.ok) return scan;
   const target = resolveTarget(entry.target);
   if (target === undefined) return err(undefined);
-  const rewritten = rewriteModel({ kind: "complete", bytes }, rawHeaders, model, target);
+  const rewritten = rewriteModel({ kind: "complete", bytes: document.bytes }, rawHeaders, model, target);
   if (!rewritten.ok) return err(undefined);
-  return hasThinking(parsed) ? err("history_thinking") : rewritten;
+  return hasThinking(document.value) ? err("history_thinking") : rewritten;
 };
