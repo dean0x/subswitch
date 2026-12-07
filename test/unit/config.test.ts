@@ -13,6 +13,7 @@ import { createProxyServer } from "../../src/server.js";
 import { buildTestDeps, refusingProviderDeps } from "../helpers/server-deps.js";
 import {
   loadConfig,
+  loadConfigCandidate,
   detectLegacyConfigKeys,
   renderLegacyKeyEntry,
   detectUnknownProviderKeys,
@@ -241,6 +242,104 @@ describe("modelRedirects config sources", () => {
       assert.match(result.error.message, new RegExp(`providers\\.codex\\.aliases: alias ${role}s matching`));
     });
   }
+});
+
+describe("authFallbacks config", () => {
+  const projectDir = "/fixture/project";
+  const homeDir = "/fixture/home";
+  const projectPath = `${projectDir}/subswitch.config.json`;
+  const userPath = `${homeDir}/.config/subswitch/config.json`;
+  const selectedPath = "/fixture/selected/config.json";
+  const entry = { claudeModel: "sonnet" };
+  const rules = {
+    terra: entry,
+    "gpt-6.1-terra": { claudeModel: "opus" },
+    "cursor:composer-2.5": entry,
+    "together:fixture/model": entry,
+    "Alias_2.test[high]": { claudeModel: "fixture-model" },
+  };
+  const loadFiles = (files: Readonly<Record<string, string>>, env: LoadConfigOptions["env"] = {}) => ({
+    cwd: projectDir, homeDir, env,
+    readFile: (path: string) => files[path] ?? missingFile(),
+  });
+  const loadSelected = (authFallbacks: unknown) => loadConfig(loadFiles({
+    [selectedPath]: JSON.stringify({ authFallbacks }),
+  }, { SUBSWITCH_CONFIG: selectedPath }));
+
+  it("defaults to an empty record", () => {
+    const result = loadConfig(loadFiles({}));
+    assert.ok(result.ok);
+    assert.deepEqual(result.value.config.authFallbacks, {});
+  });
+
+  it("keeps the exact keys from the file selected by SUBSWITCH_CONFIG", () => {
+    const result = loadSelected(rules);
+    assert.ok(result.ok, result.ok ? "" : result.error.message);
+    assert.deepEqual(result.value.config.authFallbacks, rules);
+  });
+
+  it("loads authFallbacks from the user file and keeps permitted project values", () => {
+    const result = loadConfig(loadFiles({
+      [userPath]: JSON.stringify({ authFallbacks: rules }),
+      [projectPath]: JSON.stringify({ port: 4567 }),
+    }));
+    assert.ok(result.ok, result.ok ? "" : result.error.message);
+    assert.deepEqual(result.value.config.authFallbacks, rules);
+    assert.equal(result.value.config.port, 4567);
+  });
+
+  const entryCount = (count: number) => Object.fromEntries(Array.from({ length: count }, (_, i) => [`model-${i}`, entry]));
+  it("accepts 64 entries and the inclusive length limits", () => {
+    const authFallbacks = { ...entryCount(62), A: { claudeModel: "x" }, ["z".repeat(128)]: { claudeModel: "a".repeat(200) } };
+    const result = loadSelected(authFallbacks);
+    assert.ok(result.ok, result.ok ? "" : result.error.message);
+    assert.deepEqual(result.value.config.authFallbacks, authFallbacks);
+  });
+
+  for (const [source, load] of [["start", loadConfig], ["reload", loadConfigCandidate]] as const) {
+    for (const [name, authFallbacks] of Object.entries({ populated: rules, empty: {}, null: null })) {
+      it(`refuses ${name} authFallbacks in a project file at ${source}`, () => {
+        const result = load(loadFiles({ [projectPath]: JSON.stringify({ authFallbacks }) }));
+        assert.ok(!result.ok);
+        assert.equal(result.error.reason, "schema");
+        assert.match(result.error.message, /^authFallbacks not allowed in project configuration at /);
+      });
+    }
+  }
+
+  const assertSchemaError = (result: ReturnType<typeof loadConfig>, message: RegExp) => {
+    assert.ok(!result.ok);
+    assert.equal(result.error.reason, "schema");
+    assert.match(result.error.message, message);
+    assert.doesNotMatch(result.error.message, /fixture-marker/);
+  };
+
+  const invalidCases = [
+    ["a null table", null, /must be an object/],
+    ["an array table", [entry], /must be an object/],
+    ["a string table", "fixture-marker", /must be an object/],
+    ["65 keys", entryCount(65), /at most 64 entries/],
+    ["an empty key", { "": entry }, /each source/],
+    ["a key with disallowed characters", { "fixture-marker key": entry }, /each source/],
+    ["a key with a non-alphanumeric start", { "_fixture-marker": entry }, /each source/],
+    ["a 129-character key", { ["k".repeat(129)]: entry }, /each source/],
+    ["a string entry", { "fixture-marker": "sonnet" }, /each entry/],
+    ["an extra entry field", { "fixture-marker": { ...entry, "fixture-marker-extra": true } }, /each entry/],
+    ["a missing claudeModel", { "fixture-marker": {} }, /each entry/],
+    ["a non-string claudeModel", { "fixture-marker": { claudeModel: 1 } }, /each entry/],
+    ["an empty claudeModel", { "fixture-marker": { claudeModel: "" } }, /each entry/],
+    ["a 201-character claudeModel", { "fixture-marker": { claudeModel: "a".repeat(201) } }, /each entry/],
+  ] as const;
+  for (const [name, authFallbacks, message] of invalidCases) {
+    it(`refuses ${name}`, () => assertSchemaError(loadSelected(authFallbacks), message));
+  }
+
+  it("refuses an own __proto__ key before record parsing", () => {
+    const result = loadConfig(loadFiles({
+      [selectedPath]: '{"authFallbacks":{"__proto__":{"claudeModel":"sonnet"}}}',
+    }, { SUBSWITCH_CONFIG: selectedPath }));
+    assertSchemaError(result, /each source/);
+  });
 });
 
 describe("Together config sources", () => {

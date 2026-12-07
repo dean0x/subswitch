@@ -247,6 +247,39 @@ const ModelRedirectsSchema = z.unknown().superRefine((raw, ctx) => {
   }
 }).default({});
 
+const MAX_AUTH_FALLBACKS = 64;
+const AUTH_FALLBACK_KEY = /^[A-Za-z0-9][A-Za-z0-9._\[\]/:-]{0,127}$/;
+const AuthFallbackEntrySchema = z.strictObject({
+  claudeModel: z.string().min(1).max(200),
+}).readonly();
+const AuthFallbackRecordSchema = z.record(z.string(), AuthFallbackEntrySchema).readonly();
+
+const AuthFallbacksSchema = z.unknown().transform((raw, ctx) => {
+  if (!isPlainObject(raw)) {
+    ctx.addIssue({ code: "custom", message: "must be an object" });
+    return z.NEVER;
+  }
+  // Check raw keys before Zod drops an own __proto__ key.
+  const keys = Object.keys(raw);
+  if (keys.length > MAX_AUTH_FALLBACKS) {
+    ctx.addIssue({ code: "custom", message: `at most ${MAX_AUTH_FALLBACKS} entries are allowed` });
+    return z.NEVER;
+  }
+  if (keys.some(key => !AUTH_FALLBACK_KEY.test(key))) {
+    ctx.addIssue({ code: "custom", message: "each source must start with an ASCII letter or digit and use at most 128 characters from A-Z, a-z, 0-9, '.', '_', '[', ']', '/', ':', '-'" });
+    return z.NEVER;
+  }
+  const parsed = AuthFallbackRecordSchema.safeParse(raw);
+  if (!parsed.success) {
+    // Report the entry contract without copying its keys or values.
+    ctx.addIssue({ code: "custom", message: "each entry must contain only claudeModel, a string of 1 to 200 characters" });
+    return z.NEVER;
+  }
+  return parsed.data;
+}).prefault({});
+
+export type AuthFallbackConfig = z.output<typeof AuthFallbackEntrySchema>;
+
 const CodexProviderSchema = z
   .strictObject({
     /**
@@ -566,6 +599,7 @@ const FileConfigSchema = z.strictObject({
   accessProfiles: AccessProfilesSchema,
   routes: RoutesSchema,
   modelRedirects: ModelRedirectsSchema,
+  authFallbacks: AuthFallbacksSchema,
   hints: HintsSchema,
   port: z.number().int().min(1).max(65535).default(DEFAULT_PORT),
   logLevel: z.enum(["debug", "info", "warn", "error"]).default("info"),
@@ -676,6 +710,7 @@ export interface Config {
   readonly accessProfiles?: Readonly<Record<string, AccessProfile>>;
   readonly routes?: Readonly<Record<string, RoutePolicy>>;
   readonly modelRedirects: Readonly<Record<string, ModelRedirectConfig>>;
+  readonly authFallbacks: Readonly<Record<string, AuthFallbackConfig>>;
   readonly hints?: Readonly<NonNullable<FileConfig["hints"]>>;
   readonly port: number;
   readonly logLevel: LogLevel;
@@ -1141,6 +1176,7 @@ const PROVIDER_RESOLVERS: {
 export const resolveConfig = (file: FileConfig, configuredProviders: ReadonlySet<ProviderId>): Config => ({
   ...(file.configVersion === 2 ? { configVersion: 2 as const, accessProfiles: file.accessProfiles, routes: file.routes } : {}),
   modelRedirects: file.modelRedirects,
+  authFallbacks: file.authFallbacks,
   ...(file.hints === undefined ? {} : { hints: { ...file.hints } }),
   port: file.port,
   logLevel: file.logLevel,
@@ -1315,8 +1351,8 @@ const detectConfiguredProviders = (raw: unknown): ReadonlySet<ProviderId> => {
 
 /**
  * Dotted keys that a project `subswitch.config.json` can not set: explicit profiles
- * and routes, model redirects, hints, the whole Together block (it selects a paid key and its host), the whole
- * Kimi block (its presence turns on a sign-in route, and it selects the region, the
+ * and routes, model redirects, auth fallbacks, hints, the whole Together block (it selects a paid key and its host),
+ * the whole Kimi block (its presence turns on a sign-in route, and it selects the region, the
  * credential file and the hosts), the whole Gemini and Cursor blocks (their presence turns on a sign-in
  * route), every sign-in address, every key that selects a credential file or folder, and every
  * `allowInsecureBaseUrl` opt-in. Only the user configuration or a
@@ -1331,6 +1367,7 @@ const PROJECT_REFUSED_KEYS: readonly string[] = [
   "accessProfiles",
   "routes",
   "modelRedirects",
+  "authFallbacks",
   "hints",
   "providers.together",
   "providers.kimi",
@@ -1403,8 +1440,8 @@ export const routingNameCollisions = (config: Config): readonly string[] => {
  *   2. `SUBSWITCH_CONFIG` env var (tilde-expanded)
  *   3. implicit user config merged under `<cwd>/subswitch.config.json` (permitted project fields win)
  *
- * Profiles, routes, model redirects, hints, the Together, Kimi, Gemini and Cursor blocks, sign-in addresses, credential
- * file and folder keys, and the `allowInsecureBaseUrl` opt-ins (PROJECT_REFUSED_KEYS) require a user
+ * Profiles, routes, model redirects, auth fallbacks, hints, the Together, Kimi, Gemini and Cursor blocks,
+ * sign-in addresses, credential file and folder keys, and the `allowInsecureBaseUrl` opt-ins (PROJECT_REFUSED_KEYS) require a user
  * or explicit config. Project files that declare any of these keys fail before the
  * merge, even for empty values.
  * With allowProjectPort false, the project port does not participate in the merge.

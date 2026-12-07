@@ -108,3 +108,20 @@ const hintsAreOptionalAndReadOnly = (config: Config): string | undefined => {
   return config.hints?.notEnabled;
 };
 void hintsAreOptionalAndReadOnly;
+
+const authFallbacksAreReadOnly = (config: Config): string | undefined => {
+  type Expected = Readonly<Record<string, { readonly claudeModel: string }>>;
+  const shape: [Config["authFallbacks"], Expected] extends [Expected, Config["authFallbacks"]] ? true : false = true;
+  void shape;
+  // @ts-expect-error the resolved config owns the fallback record.
+  config.authFallbacks = {};
+  // @ts-expect-error the record does not accept new entries.
+  config.authFallbacks.terra = { claudeModel: "opus" };
+  const entry = config.authFallbacks["terra"];
+  if (entry !== undefined) {
+    // @ts-expect-error an entry does not accept a new target.
+    entry.claudeModel = "opus";
+  }
+  return entry?.claudeModel;
+};
+void authFallbacksAreReadOnly;
