@@ -1,12 +1,25 @@
 import { createColors } from "picocolors";
+import { claudeModel } from "./claude-models.js";
 import type { MODEL_FALLBACK_TRIGGERS } from "./config.js";
 import type { AnthropicErrorType } from "./errors.js";
 import { resolveColorEnabled } from "./tty.js";
 import type { LimitObservation } from "./limit-observation.js";
+import type { ProviderId } from "./models.js";
 import type { SUBSWITCH_VERSION } from "./version.js";
 
 export type LogLevel = "debug" | "info" | "warn" | "error";
 export type LoggedUpstreamErrorType = AnthropicErrorType | "overloaded_error" | "other" | "none";
+
+declare const authFallbackTargetBrand: unique symbol;
+export type AuthFallbackLogTarget = string & { readonly [authFallbackTargetBrand]: true };
+
+const isEntry = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+
+/** Accept only a Claude catalog ID or the label of a one-based entry. */
+export const isAuthFallbackLogTarget = (value: unknown): value is AuthFallbackLogTarget =>
+  typeof value === "string" && (claudeModel(value) !== undefined ||
+    (/^entry=[1-9][0-9]*$/.test(value) && isEntry(Number(value.slice("entry=".length)))));
 
 /**
  * The closed field set is the redaction mechanism: nothing that can carry
@@ -20,7 +33,13 @@ export interface LogFields {
   readonly redirect?: string;
   readonly fallbackTo?: string;
   readonly fallbackReason?: "limit" | "overload" | "server_error" | "probe" | "returned" | "fallback_limit";
-  readonly reason?: "parse" | "schema" | "size" | "host" | "read";
+  readonly provider?: ProviderId;
+  readonly target?: AuthFallbackLogTarget;
+  /** One-based position in the config file. */
+  readonly entry?: number;
+  readonly reason?: "parse" | "schema" | "size" | "host" | "read" |
+    "credential_missing" | "credential_expired" | "upstream_auth" |
+    "unknown_model" | "not_claude" | "provider_off" | "history_thinking";
   /** Trigger list from the built rule; never request content. */
   readonly triggers?: readonly (typeof MODEL_FALLBACK_TRIGGERS)[number][];
   readonly cooldownUntil?: number;
@@ -75,6 +94,9 @@ export const FIELD_KEYS = [
   "redirect",
   "fallbackTo",
   "fallbackReason",
+  "provider",
+  "target",
+  "entry",
   "reason",
   "triggers",
   "cooldownUntil",
@@ -132,7 +154,10 @@ export function renderLogLine(level: LogLevel, event: string, fields?: LogFields
   if (fields !== undefined) {
     for (const key of FIELD_KEYS) {
       const value = fields[key];
-      if (value !== undefined) parts.push(`${key}=${renderToken(String(value))}`);
+      if (value === undefined) continue;
+      if (key === "entry" && !isEntry(value)) continue;
+      if (key === "target" && !isAuthFallbackLogTarget(value)) continue;
+      parts.push(`${key}=${renderToken(String(value))}`);
     }
   }
   return parts.join(" ");
