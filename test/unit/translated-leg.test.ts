@@ -3,6 +3,7 @@ import { IncomingMessage, ServerResponse } from "node:http";
 import { Socket } from "node:net";
 import { PassThrough, Transform } from "node:stream";
 import { it } from "node:test";
+import type { ProxyError } from "../../src/errors.js";
 import type { LimitObservation } from "../../src/limit-observation.js";
 import type { Logger } from "../../src/logger.js";
 import { err, ok } from "../../src/result.js";
@@ -55,6 +56,171 @@ const response = (): ServerResponse => {
   res.setHeader("x-test", "1");
   return res;
 };
+
+const note = "The switch to Claude did not run because the conversation holds thinking blocks.";
+const take = { mode: "take" } as const;
+const report = { mode: "report", note } as const;
+
+for (const cause of ["credential_missing", "credential_expired"] as const) {
+  for (const step of ["getCredentials", "forceRefresh"] as const) {
+    it(`takes ${cause} from ${step} without a reply`, async (t) => {
+      const res = response();
+      const error = { kind: "auth", cause, message: "sign in again" } as const;
+      const fetchImpl = t.mock.fn(async () => new Response(null, { status: 401 }));
+      const refreshable = step === "forceRefresh";
+      const outcome = await runTranslatedLeg(res, options({ handOff: take, fetchImpl,
+        auth: { ...options().auth, refreshable, [step]: async () => err(error) },
+      }));
+
+      assert.deepEqual(outcome, { kind: "sign_in_failed", reason: cause, error });
+      assert.equal(res.headersSent, false);
+      assert.equal(res.writableEnded, false);
+      assert.equal(fetchImpl.mock.callCount(), refreshable ? 1 : 0);
+      assert.equal(res.listenerCount("close"), 0);
+    });
+  }
+}
+
+it("does not return a hand-off after the response head is sent", async (t) => {
+  const res = response();
+  const end = t.mock.method(res, "end");
+  const outcome = await runTranslatedLeg(res, options({ handOff: take, auth: {
+    ...options().auth, getCredentials: async () => {
+      res.writeHead(200);
+      return err({ kind: "auth", cause: "credential_missing", message: "sign in again" });
+    },
+  } }));
+
+  assert.equal(outcome, undefined);
+  assert.equal(res.statusCode, 200);
+  assert.equal(end.mock.callCount(), 0);
+});
+
+for (const source of ["initial read", "prepare", "inference"] as const) {
+  it(`only takes a caller refusal from inference, not from ${source === "inference" ? "another source" : source}`, async (t) => {
+    const res = response();
+    const end = t.mock.method(res, "end");
+    const error = { kind: "auth", cause: "credential_refused", message: "sign in again" } as const;
+    const fetchImpl = t.mock.fn(async () => new Response(null, { status: 401 }));
+    const outcome = await runTranslatedLeg(res, options({ handOff: take, fetchImpl,
+      ...(source === "prepare" ? { prepareBody: async () => err({ kind: "unauthorized" as const }) } : {}),
+      auth: { refreshable: true, getCredentials: async () => source === "initial read" ? err(error) : ok("initial"),
+        forceRefresh: async () => err(error) },
+    }));
+
+    assert.equal(fetchImpl.mock.callCount(), source === "inference" ? 1 : 0);
+    if (source === "inference") {
+      assert.deepEqual(outcome, { kind: "sign_in_failed", reason: "upstream_auth", error });
+      assert.equal(res.headersSent, false);
+    } else {
+      assert.equal(outcome, undefined);
+      assert.equal(res.statusCode, 401);
+      assert.equal(end.mock.calls[0]?.arguments[0], '{"type":"error","error":{"type":"authentication_error","message":"sign in again"}}');
+    }
+  });
+}
+
+for (const error of [
+  { kind: "auth", message: "reauthorization_required" },
+  { kind: "upstream", status: 500, message: "credential load failed" },
+  { kind: "timeout", message: "credential load timed out" },
+] as const satisfies readonly ProxyError[]) {
+  it(`keeps the original ${error.kind} reply after a 401 when no cause maps`, async (t) => {
+    const baseline = response();
+    const res = response();
+    const before = t.mock.method(baseline, "end");
+    const after = t.mock.method(res, "end");
+    const inputs = options({ fetchImpl: async () => new Response(null, { status: 401 }),
+      auth: { ...options().auth, refreshable: true, forceRefresh: async () => err(error) },
+    });
+    await runTranslatedLeg(baseline, inputs);
+    const outcome = await runTranslatedLeg(res, { ...inputs, handOff: report });
+
+    assert.equal(outcome, undefined);
+    assert.equal(res.statusCode, baseline.statusCode);
+    assert.equal(after.mock.calls[0]?.arguments[0], before.mock.calls[0]?.arguments[0]);
+  });
+}
+
+for (const handOff of [undefined, report]) {
+  it(`writes the local sign-in error ${handOff === undefined ? "without an option" : "with the report note"}`, async (t) => {
+    const res = response();
+    const end = t.mock.method(res, "end");
+    const error = { kind: "auth", cause: "credential_missing", message: "sign in again" } as const;
+    const outcome = await runTranslatedLeg(res, options({ handOff, auth: {
+      ...options().auth, getCredentials: async () => err(error),
+    } }));
+
+    assert.equal(res.statusCode, 401);
+    const message = handOff === undefined ? "sign in again" : `sign in again ${note}`;
+    assert.equal(end.mock.calls[0]?.arguments[0], `{"type":"error","error":{"type":"authentication_error","message":"${message}"}}`);
+    assert.deepEqual(outcome, handOff === undefined ? undefined : { kind: "sign_in_failed", reason: "credential_missing", error });
+  });
+}
+
+it("takes the final inference 401, cancels its body and keeps the warning", async (t) => {
+  const res = response();
+  const cancel = t.mock.fn();
+  const pull = t.mock.fn((controller: ReadableStreamDefaultController<Uint8Array>) => {
+    controller.enqueue(new Uint8Array(4096));
+  });
+  const log = t.mock.fn<Logger["log"]>();
+  const final = new Response(new ReadableStream({ pull, cancel }, { highWaterMark: 0 }), { status: 401 });
+  const fetchImpl = t.mock.fn(async () => final);
+  fetchImpl.mock.mockImplementationOnce(async () => new Response(null, { status: 401 }));
+  const outcome = await runTranslatedLeg(res, options({ handOff: take, logger: { log }, fetchImpl,
+    auth: { ...options().auth, refreshable: true, forceRefresh: async () => ok("renewed") },
+  }));
+
+  assert.equal(fetchImpl.mock.callCount(), 2);
+  assert.equal(cancel.mock.callCount(), 1);
+  assert.equal(pull.mock.callCount(), 0);
+  assert.equal(res.headersSent, false);
+  assert.equal(res.writableEnded, false);
+  assert.equal(outcome?.reason, "upstream_auth");
+  assert.deepEqual(log.mock.calls.map(({ arguments: args }) => args), [
+    ["warn", "fixture_upstream_401_refreshing", { model: "fixture-model" }],
+    ["warn", "fixture_upstream_error", { model: "fixture-model", status: 401 }],
+  ]);
+});
+
+for (const retryAfter of ["25", "PRIVATE-RETRY-MARKER"]) {
+  it(`reports a fixed 401 and keeps only safe headers (${retryAfter === "25" ? "valid" : "invalid"} retry-after)`, async (t) => {
+    const res = response();
+    const writeHead = t.mock.method(res, "writeHead");
+    const end = t.mock.method(res, "end");
+    const log = t.mock.fn<Logger["log"]>();
+    const outcome = await runTranslatedLeg(res, options({ handOff: report, logger: { log },
+      fetchImpl: async () => new Response("PRIVATE-BODY-MARKER", { status: 401,
+        headers: { "retry-after": retryAfter, "x-private": "PRIVATE-HEADER-MARKER" } }),
+      renderUpstreamError: (status, detail, headers) => ({ status, type: "authentication_error",
+        message: detail || "fixed provider text", headers: Object.fromEntries(headers),
+      }),
+    }));
+
+    assert.equal(res.statusCode, 401);
+    const body = end.mock.calls[0]?.arguments[0];
+    assert.equal(body, `{"type":"error","error":{"type":"authentication_error","message":"fixed provider text ${note}"}}`);
+    const head = writeHead.mock.calls[0]?.arguments[1];
+    assert.deepEqual(head, { "content-type": "application/json", "x-subswitch-synthesized": "1",
+      ...(retryAfter === "25" ? { "retry-after": "25" } : {}) });
+    assert.equal(JSON.stringify({ head, body, logs: log.mock.calls.map(({ arguments: args }) => args), outcome }).includes("PRIVATE-"), false);
+    assert.equal(outcome?.reason, "upstream_auth");
+  });
+}
+
+for (const status of [400, 403, 408, 429, 500, 503, 529]) {
+  it(`does not map HTTP ${status} even if the upstream body says authentication_error`, async (t) => {
+    const res = response();
+    const end = t.mock.method(res, "end");
+    const outcome = await runTranslatedLeg(res, options({ handOff: report, fetchImpl: async () =>
+      Response.json({ error: { type: "authentication_error" } }, { status }) }));
+
+    assert.equal(outcome, undefined);
+    assert.equal(res.statusCode, status);
+    assert.equal(end.mock.calls[0]?.arguments[0], '{"type":"error","error":{"type":"api_error","message":"upstream rejected request"}}');
+  });
+}
 
 it("limits aggregate frames by UTF-8 bytes when selected", async () => {
   const res = response();
@@ -215,10 +381,12 @@ for (const [refreshable, rejects] of [
     const fetchImpl = t.mock.fn(async () => new Response("denied", { status: 401 }));
     const logs: string[] = [];
 
-    await runTranslatedLeg(res, options({
+    const outcome = await runTranslatedLeg(res, options({ handOff: report,
       auth: { ...options().auth, refreshable, forceRefresh }, prepareBody, fetchImpl,
       logger: { log: (_level, event) => logs.push(event) },
     }));
+
+    assert.equal(outcome?.reason, rejects.at(-1) === "upstream" ? "upstream_auth" : undefined);
 
     assert.equal(forceRefresh.mock.callCount(), refreshable ? 1 : 0);
     assert.equal(prepareBody.mock.callCount(), rejects.length);
@@ -226,7 +394,7 @@ for (const [refreshable, rejects] of [
     assert.equal(res.statusCode, 401);
     assert.equal(end.mock.calls[0]?.arguments[0], rejects.at(-1) === "prepareBody"
       ? '{"type":"error","error":{"type":"authentication_error","message":"fixture request unauthorized"}}'
-      : '{"type":"error","error":{"type":"api_error","message":"upstream rejected request"}}');
+      : `{"type":"error","error":{"type":"api_error","message":"upstream rejected request ${note}"}}`);
     assert.deepEqual(logs, [
       ...(refreshable ? ["fixture_upstream_401_refreshing"] : []),
       ...(rejects.at(-1) === "upstream" ? ["fixture_upstream_error"] : []),
@@ -395,7 +563,8 @@ it("aborts a request before headers at the total bound and adds the timeout head
   const res = response();
   const keepAlive = setTimeout(() => undefined, 1000);
   t.after(() => clearTimeout(keepAlive));
-  await runTranslatedLeg(res, options({
+  const outcome = await runTranslatedLeg(res, options({
+    handOff: report,
     requestTimeoutMs: 20,
     proxyErrorHeaders: (kind) => kind === "timeout" ? { "x-should-retry": "false" } : undefined,
     fetchImpl: async (_url, init) => new Promise((_resolve, reject) => {
@@ -403,9 +572,24 @@ it("aborts a request before headers at the total bound and adds the timeout head
     }),
   }));
 
+  assert.equal(outcome, undefined);
   assert.equal(res.statusCode, 504);
   assert.equal(res.getHeader("x-should-retry"), "false");
   assert.equal(res.listenerCount("close"), 0);
+});
+
+it("does not take a 401 that arrives after the request deadline", { timeout: 1000 }, async (t) => {
+  const res = response();
+  const keepAlive = setTimeout(() => undefined, 1000);
+  t.after(() => clearTimeout(keepAlive));
+  const outcome = await runTranslatedLeg(res, options({ handOff: take, requestTimeoutMs: 20,
+    fetchImpl: async (_url, init) => new Promise((resolve) => {
+      init?.signal?.addEventListener("abort", () => resolve(new Response(null, { status: 401 })), { once: true });
+    }),
+  }));
+
+  assert.equal(outcome, undefined);
+  assert.equal(res.statusCode, 504);
 });
 
 it("aborts a stalled body at the idle bound", { timeout: 1000 }, async (t) => {
@@ -459,8 +643,9 @@ it("returns a 502 with the error from a completed aggregate", async (t) => {
 it("returns an upstream unreachable 502 when fetch rejects without an abort", async (t) => {
   const res = response();
   const end = t.mock.method(res, "end");
-  await runTranslatedLeg(res, options({ fetchImpl: async () => { throw new Error("fixture network error"); } }));
+  const outcome = await runTranslatedLeg(res, options({ handOff: report, fetchImpl: async () => { throw new Error("fixture network error"); } }));
 
+  assert.equal(outcome, undefined);
   assert.equal(res.statusCode, 502);
   assert.equal(end.mock.calls[0]?.arguments[0],
     '{"type":"error","error":{"type":"api_error","message":"fixture upstream unreachable"}}');

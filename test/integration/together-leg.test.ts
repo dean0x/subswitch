@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { EventEmitter, once } from "node:events";
+import { IncomingMessage, ServerResponse } from "node:http";
+import { Socket } from "node:net";
 import { z } from "zod";
 import { it, type TestContext } from "node:test";
+import { loadConfig } from "../../src/config.js";
 import { registerExactCredential, toAnthropicErrorBody } from "../../src/errors.js";
 import type { LogFields } from "../../src/logger.js";
 import { PROVIDER_IDS } from "../../src/models.js";
@@ -9,6 +12,7 @@ import { TOGETHER_API_KEY_ENV } from "../../src/together-auth.js";
 import { TOGETHER_MODELS } from "../../src/together-models.js";
 import { lateToolNames, repeatedToolIds } from "../fixtures/together/streams.js";
 import { chatChunk, chatSse } from "../helpers/chat-sse.js";
+import { buildTestDeps } from "../helpers/server-deps.js";
 import { sseHandler, startFakeUpstream, startSubswitch, type UpstreamHandler } from "./fake-upstreams.js";
 
 const MODEL = "fixture/explicit-route";
@@ -61,6 +65,28 @@ for (const [key, reason] of [[null, "missing"], [BAD_KEY, "malformed"]] as const
     assert.match(body, new RegExp(`Together key is ${reason}.*TOGETHER_API_KEY.*Subswitch Together API key`));
     assert.ok(!(body + JSON.stringify(logs)).includes(BAD_KEY));
     assert.equal(together.requests.length + fallback.requests.length, 0);
+  });
+}
+
+for (const exitCode of [44, 1]) {
+  it(`returns a leg outcome only for a confirmed absent Together item (exit ${exitCode})`, async (t) => {
+    const loaded = loadConfig({ configPath: "inline-together.json", readFile: () => '{"providers":{"together":{}}}' });
+    assert.ok(loaded.ok);
+    const exec = t.mock.fn(async () => { throw Object.assign(new Error("fixture lookup failed"), { code: exitCode }); });
+    const deps = buildTestDeps(loaded.value.config, { log() {} }, { providerDeps: {
+      together: { env: {}, platform: "darwin", exec, setTimer: () => () => {} },
+    } });
+    assert.ok(deps.ok);
+    const { providers, shutdownProviders } = deps.value;
+    t.after(shutdownProviders);
+    const req = new IncomingMessage(new Socket());
+    const res = new ServerResponse(req);
+    const outcome = await providers.together.handleMessages(req, res, Buffer.from(JSON.stringify(REQUEST)), REQUEST, MODEL, { handOff: { mode: "take" } });
+
+    assert.equal(exec.mock.callCount(), 1);
+    assert.equal(outcome?.reason, exitCode === 44 ? "credential_missing" : undefined);
+    assert.equal(res.headersSent, exitCode !== 44);
+    if (exitCode !== 44) assert.equal(res.statusCode, 401);
   });
 }
 
