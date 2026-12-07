@@ -11,9 +11,11 @@ import { cliChildFolders, offlineDoctorConfig, runCliChild } from "../helpers/cl
 import { startRelayChild } from "../helpers/relay-child.js";
 import { log as relayLog } from "../helpers/relay-lifecycle.js";
 import { resolveConfigCandidates, type LoadConfigOptions } from "../../src/config.js";
-import type { ConfigReloadSource } from "../../src/config-reload.js";
+import { prepareConfigReload, type ConfigReloadSource } from "../../src/config-reload.js";
+import type { KimiStoreDeps } from "../../src/kimi-native-auth.js";
 import { createConsoleLogger } from "../../src/logger.js";
-import { GEMINI_TEST_MODEL, geminiTestProvider, startGeminiFake } from "../fixtures/gemini.js";
+import { GENERATE, GEMINI_TEST_MODEL, geminiCandidate, geminiTestProvider, startGeminiFake } from "../fixtures/gemini.js";
+import { buildTestDeps } from "../helpers/server-deps.js";
 import { messageFrames, nativeEvents } from "../fixtures/native-messages.js";
 import { TOGETHER_API_KEY_ENV } from "../../src/together-auth.js";
 import { textTurn } from "../fixtures/together/streams.js";
@@ -92,6 +94,34 @@ const reloaded = "level=info event=config_reloaded";
 const restart = "level=info event=config_restart_required";
 const rejected = (reason: string) => `level=warn event=config_reload_rejected reason=${reason}`;
 const cursorOff = (hint: string) => `Cursor is not turned on. ${hint}`;
+
+test("warns about a Together host override only when the reload accepts it", async t => {
+  const files = await configFiles(t);
+  const base = { providers: { codex: { authFile: join(files.root, "codex.json") } },
+    codexIngress: { claude: { authFile: join(files.root, "claude.json") } } };
+  await files.write(base);
+  const prepared = prepareConfigReload(files.source);
+  assert.ok(prepared.ok);
+  const logs: string[] = [];
+  const deps = buildTestDeps(prepared.value.initial.config, createConsoleLogger("info", line => logs.push(line)));
+  assert.ok(deps.ok);
+  t.after(deps.value.shutdownProviders);
+  let now = 0;
+  const check = deps.value.watchConfig(prepared.value, { monotonic: () => now });
+  const events = () => logs.filter(line => /event=(?:config_(?:reload|restart)|\w+_(?:base_url_override_detected|insecure_base_url_scheme))/.test(line));
+  const override = { ...base, providers: { ...base.providers,
+    together: { baseUrl: "https://api-inference.together.ai/v1", allowInsecureBaseUrl: true } } };
+
+  await files.write({ ...override, modelRedirects: { "claude-opus-5-5": { target: "codex:no-such-fixture" } } });
+  now += 1000;
+  check();
+  assert.deepEqual(events(), [rejected("schema")]);
+
+  await files.write({ ...override, anthropic: { baseUrl: "https://restart-only.invalid", allowInsecureBaseUrl: true } });
+  now += 1000;
+  check();
+  assert.deepEqual(events(), [rejected("schema"), "level=warn event=together_base_url_override_detected", restart, reloaded]);
+});
 
 test("accepts a new user file, refuses project hints, and keeps the last config after source loss", async t => {
   const files = await configFiles(t, true);
@@ -251,18 +281,78 @@ for (const [label, status, message] of [
   });
 }
 
+test("the next Gemini request uses the edited request timeout", async t => {
+  const reply = sseHandler(geminiCandidate([{ text: "Gemini fixture output" }], "STOP"));
+  const fake = await startGeminiFake(t, (...args) => {
+    const timer = setTimeout(() => reply(...args), 1500);
+    args[1].once("close", () => clearTimeout(timer));
+  });
+  const files = await configFiles(t);
+  const writeTimeout = (requestTimeoutMs: number) => files.write({ providers: { gemini: { ...geminiTestProvider, requestTimeoutMs } } });
+  await writeTimeout(4000);
+  const relay = await watched(t, files.source, { providerDeps: { gemini: fake.deps } });
+  const before = await post(relay.url, GEMINI_TEST_MODEL);
+  assert.equal(before.status, 200);
+  assert.match(await before.text(), /Gemini fixture output/);
+
+  await writeTimeout(1000);
+  relay.nextGate();
+  await expectError(await post(relay.url, GEMINI_TEST_MODEL), 504, "The Gemini request timed out. Retry the request.");
+  assert.equal(fake.fetches.filter(({ url }) => url === GENERATE).length, 2);
+  assert.deepEqual(relay.events(), [reloaded]);
+});
+
+const kimiReply = messageFrames(nativeEvents([{ type: "text", text: "Kimi fixture output" }])).join("");
+
+const kimiFixture = (...origins: string[]): KimiStoreDeps => ({
+  openStore: () => ({ coordinationKey: "reload-fixture", read: async () => ({ raw: "{}", record: {
+    access_token: randomUUID(), refresh_token: randomUUID(), scope: "fixture", token_type: "Bearer",
+    expires_at: 2_000_000_000, expires_in: 3600,
+  } }), readMarker: async () => undefined, withLease: async () => assert.fail("Unexpected Kimi renewal") }),
+  async fetch(input, init) {
+    const url = new URL(input instanceof Request ? input.url : input);
+    assert.ok(origins.includes(url.origin), "Unexpected Kimi fixture origin");
+    return fetch(input, init);
+  },
+  now: () => 1_900_000_000_000,
+});
+
+for (const [provider, model, frames] of [
+  ["together", "together:fixture/reload", textTurn("stop")],
+  ["kimi", "kimi:k3", kimiReply],
+] as const) {
+  test(`the next ${provider} request uses the edited base URL`, async t => {
+    const first = await startFakeUpstream(sseHandler(frames));
+    t.after(first.close);
+    const next = await startFakeUpstream(sseHandler(frames));
+    t.after(next.close);
+    const files = await configFiles(t);
+    const writeUrl = (url: string) => files.write({ providers: { [provider]: { baseUrl: provider === "together" ? `${url}/v1` : url } } });
+    await writeUrl(first.url);
+    const relay = await watched(t, files.source, { providerDeps: { together: togetherFixture, kimi: kimiFixture(first.url, next.url) } });
+    const send = async () => {
+      const reply = await post(relay.url, model);
+      assert.equal(reply.status, 200);
+      await reply.text();
+    };
+    await send();
+    assert.deepEqual([first.requests.length, next.requests.length], [1, 0]);
+
+    await writeUrl(next.url);
+    relay.nextGate();
+    await send();
+    assert.deepEqual([first.requests.length, next.requests.length], [1, 1]);
+    assert.deepEqual(relay.events(), [reloaded]);
+  });
+}
+
 test("the next request after the gate can turn Kimi on without a restart", async t => {
-  const fixtureReply = messageFrames(nativeEvents([{ type: "text", text: "Kimi fixture output" }])).join("");
-  const kimi = await startFakeUpstream(sseHandler(fixtureReply));
+  const kimi = await startFakeUpstream(sseHandler(kimiReply));
   t.after(kimi.close);
   const files = await configFiles(t);
   const base = { anthropic: { baseUrl: kimi.url } };
   await files.write(base);
-  const store = { coordinationKey: "reload-fixture", read: async () => ({ raw: "{}", record: {
-    access_token: randomUUID(), refresh_token: randomUUID(), scope: "fixture", token_type: "Bearer" as const,
-    expires_at: 2_000_000_000, expires_in: 3600,
-  } }), readMarker: async () => undefined, withLease: async () => assert.fail("Unexpected Kimi renewal") };
-  const relay = await watched(t, files.source, { providerDeps: { kimi: { openStore: () => store, fetch, now: () => 1_900_000_000_000 } } });
+  const relay = await watched(t, files.source, { providerDeps: { kimi: kimiFixture(kimi.url) } });
   const model = "kimi:k3";
   await expectError(await post(relay.url, model), 400, "Kimi is not turned on.");
   await files.write({ ...base, providers: { kimi: { baseUrl: kimi.url } } });

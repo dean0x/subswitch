@@ -767,6 +767,8 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     if (!table.ok) return err("schema");
     const snapshot = buildHotDeps(effective, table.value, hotBuild, current);
     if (!snapshot.ok) return snapshot;
+    // Report host warnings for the settings that take effect, not for the file candidate.
+    vetCredentialHosts(effective, logger, vetOptions(effective));
     if (restartRequired(startFile, raw, previousFile.config, startedCursor)) logger.log("info", "config_restart_required");
     // The reload gate publishes this snapshot in the same synchronous call.
     pins.publishBindings(snapshot.value.modelRedirects);
