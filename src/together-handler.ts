@@ -53,14 +53,14 @@ export const createTogetherHandler = (deps: TogetherHandlerDeps): ProviderHandle
   const capabilities = new Map(TOGETHER_MODELS.map((model) => [model.id, model]));
 
   return {
-    async handleMessages(_req, res, _rawBody, parsedBody, canonicalModel) {
+    async handleMessages(_req, res, _rawBody, parsedBody, canonicalModel, options) {
       const parsed = AnthropicRequestSchema.safeParse(parsedBody);
       if (!parsed.success) {
         respondProxyError(res, { kind: "translate", message: "request body is not a valid messages request" });
         return;
       }
       const request = { ...parsed.data, model: canonicalModel };
-      const model = parsed.data.model;
+      const model = options?.logLabel ?? parsed.data.model;
       const conversationKey = deriveConversationKey(request);
       const capability = capabilities.get(canonicalModel);
       const translated = translateTogetherRequest(request, {
@@ -76,7 +76,8 @@ export const createTogetherHandler = (deps: TogetherHandlerDeps): ProviderHandle
       if (translated.value.clamp) logger.log("warn", "output_cap_clamped", { model, requestedTokens: translated.value.clamp.requested, appliedTokens: translated.value.clamp.applied });
 
       let diagnostics: ReturnType<typeof createTogetherSseTranslator>["diagnostics"] | undefined;
-      await runTranslatedLeg(res, {
+      const outcome = await runTranslatedLeg(res, {
+        handOff: options?.handOff,
         url, name: "Together", model, body: translated.value.body, wantStream: request.stream === true,
         requestTimeoutMs: provider.requestTimeoutMs, streamIdleTimeoutMs: provider.streamIdleTimeoutMs,
         maxAggregateBytes: provider.maxAggregateBytes, logger, events, auth, fetchImpl,
@@ -105,6 +106,7 @@ export const createTogetherHandler = (deps: TogetherHandlerDeps): ProviderHandle
         for (const warning of info.warnings) logger.log("warn", events.translateWarning, { model, errorCode: warning });
         if (info.unparsableChunks > 0) logger.log("warn", events.translateWarning, { model, errorCode: "unparsable_chunk" });
       }
+      return outcome;
     },
     handleCountTokens(_req, res, rawBody) {
       respondJson(res, 200, JSON.stringify({ input_tokens: estimateTokens(rawBody) }));

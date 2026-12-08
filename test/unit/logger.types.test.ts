@@ -59,14 +59,22 @@ const fallbackFieldTypes = (): void => {
 };
 void fallbackFieldTypes;
 
-const reloadReasonFieldType = (): void => {
-  type Field = Pick<LogFields, "reason">;
-  type Expected = { readonly reason?: "parse" | "schema" | "size" | "host" | "read" };
-  type Matches = [Field, Expected] extends [Expected, Field] ? true : false;
+const authFallbackFieldTypes = (): void => {
+  type Fields = Pick<LogFields, "provider" | "entry" | "reason">;
+  type Expected = {
+    readonly provider?: "codex" | "together" | "kimi" | "gemini" | "cursor";
+    readonly entry?: number;
+    readonly reason?: "parse" | "schema" | "size" | "host" | "read" |
+      "credential_missing" | "credential_expired" | "upstream_auth" |
+      "unknown_model" | "not_claude" | "provider_off" | "history_thinking";
+  };
+  type Matches = [Fields, Expected] extends [Expected, Fields] ? true : false;
   const matches: Matches = true;
-  void matches;
+  const closedTarget: string extends NonNullable<LogFields["target"]> ? false : true = true;
+  const noHistory: "history" extends keyof LogFields ? false : true = true;
+  void [matches, closedTarget, noHistory];
 };
-void reloadReasonFieldType;
+void authFallbackFieldTypes;
 
 const lifecycleFieldTypes = (): void => {
   type LifecycleFields = Pick<LogFields, "pid" | "signal" | "exitCode" | "version" | "requesterPid" | "requesterPpid">;

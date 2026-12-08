@@ -75,15 +75,30 @@ const tokenResponse = (token: string, refreshToken?: string): Response =>
     { status: 200, headers: { "content-type": "application/json" } },
   );
 
-const manager = (store: AuthFileStore, endpoint: FakeTokenEndpoint): CodexAuthManager =>
+const manager = (
+  store: AuthFileStore,
+  endpoint: FakeTokenEndpoint,
+  now = () => NOW_MS,
+): CodexAuthManager =>
   new CodexAuthManager({
     store,
     oauthTokenUrl: "http://oauth.test/token",
     logger: noopLogger,
     events: providerEvents("codex"),
     fetchImpl: endpoint.fetchImpl,
-    now: () => NOW_MS,
+    now,
   });
+
+const invalidGrantBody = JSON.stringify({ error: "invalid_grant" });
+const expiredSignIn = err({
+  kind: "auth",
+  cause: "credential_expired",
+  message: "The Codex sign-in has ended. Run `codex login` in your own Terminal.",
+});
+
+const replaceRefreshToken = (store: MemoryStore, refreshToken: string, access = accessToken(60_000)): void => {
+  store.content = JSON.stringify(authFile(access, { tokens: { access_token: access, refresh_token: refreshToken } }));
+};
 
 describe("CodexAuthManager", () => {
   it("serves a fresh token without touching the token endpoint", async () => {
@@ -143,28 +158,89 @@ describe("CodexAuthManager", () => {
     );
   });
 
-  it("reports that the sign-in ended after invalid_grant with no rotation", async () => {
+  for (const status of [400, 401]) {
+    it(`reports an expired sign-in after a final invalid_grant with HTTP ${status}`, async () => {
+      const store = memoryStore(authFile(accessToken(60_000)));
+      const endpoint = fakeTokenEndpoint(() => new Response(invalidGrantBody, { status }));
+      assert.deepEqual(await manager(store, endpoint).getCredentials(), expiredSignIn);
+      assert.equal(endpoint.calls.length, 1);
+    });
+  }
+
+  it("does not resend a refused grant before 60 seconds and shares the next renewal", async () => {
+    let now = NOW_MS;
     const store = memoryStore(authFile(accessToken(60_000)));
-    const endpoint = fakeTokenEndpoint(() => new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400 }));
-    const result = await manager(store, endpoint).getCredentials();
-    assert.deepEqual(result, err({
-      kind: "auth",
-      message: "The Codex sign-in has ended. Run `codex login` in your own Terminal.",
-    }));
+    const endpoint = fakeTokenEndpoint(() => new Response(invalidGrantBody, { status: 400 }));
+    const auth = manager(store, endpoint, () => now);
+    await auth.getCredentials();
+
+    now += 59_999;
+    replaceRefreshToken(store, "refresh-1", accessToken(30_000));
+    const cached = await auth.forceRefresh();
     assert.equal(endpoint.calls.length, 1);
+    assert.deepEqual(cached, expiredSignIn);
+
+    now += 1;
+    const renewed = await Promise.all([auth.getCredentials(), auth.forceRefresh()]);
+    assert.equal(endpoint.calls.length, 2);
+    assert.deepEqual(renewed, [expiredSignIn, expiredSignIn]);
+  });
+
+  it("sends a replacement grant at once and drops the old refusal", async () => {
+    const store = memoryStore(authFile(accessToken(60_000)));
+    const endpoint = fakeTokenEndpoint((_call, index) => index === 0
+      ? new Response(invalidGrantBody, { status: 400 })
+      : new Response(null, { status: 503 }));
+    const auth = manager(store, endpoint);
+    await auth.getCredentials();
+
+    replaceRefreshToken(store, "refresh-rotated");
+    await auth.getCredentials();
+    assert.equal(endpoint.calls.at(1)?.refresh_token, "refresh-rotated");
+
+    replaceRefreshToken(store, "refresh-1");
+    await auth.getCredentials();
+    assert.equal(endpoint.calls.at(2)?.refresh_token, "refresh-1");
+  });
+
+  for (const changedGrant of [false, true]) {
+    it(`a fresh access token ${changedGrant ? "clears" : "keeps"} the cached refusal when its grant ${changedGrant ? "changes" : "stays the same"}`, async () => {
+      const store = memoryStore(authFile(accessToken(60_000)));
+      const endpoint = fakeTokenEndpoint((_call, index) => index === 0
+        ? new Response(invalidGrantBody, { status: 400 }) : tokenResponse(accessToken(3_600_000)));
+      const auth = manager(store, endpoint);
+      assert.deepEqual(await auth.getCredentials(), expiredSignIn);
+
+      replaceRefreshToken(store, changedGrant ? "refresh-rotated" : "refresh-1", accessToken(3_600_000));
+      assert.equal((await auth.getCredentials()).ok, true);
+      assert.equal(endpoint.calls.length, 1);
+
+      replaceRefreshToken(store, "refresh-1");
+      assert.equal((await auth.forceRefresh()).ok, changedGrant);
+      assert.equal(endpoint.calls.length, changedGrant ? 2 : 1);
+    });
+  }
+
+  it("caches the final refused grant when the CLI rotates during renewal", async () => {
+    const store = memoryStore(authFile(accessToken(60_000)));
+    const endpoint = fakeTokenEndpoint((_call, index) => {
+      if (index === 0) replaceRefreshToken(store, "refresh-rotated");
+      return new Response(invalidGrantBody, { status: 400 });
+    });
+    const auth = manager(store, endpoint);
+    const final = await auth.getCredentials();
+    const cached = await auth.getCredentials();
+    assert.deepEqual(endpoint.calls.map(call => call.refresh_token), ["refresh-1", "refresh-rotated"]);
+    assert.deepEqual(final, expiredSignIn);
+    assert.deepEqual(cached, expiredSignIn);
   });
 
   const endpointWithRotation = (store: MemoryStore, reply: () => Response): FakeTokenEndpoint =>
     fakeTokenEndpoint((_call, index) => {
       if (index !== 0) return tokenResponse(accessToken(3_600_000));
-      const access = accessToken(60_000);
-      store.content = JSON.stringify(authFile(access, {
-        tokens: { access_token: access, refresh_token: "refresh-rotated" },
-      }));
+      replaceRefreshToken(store, "refresh-rotated");
       return reply();
     });
-
-  const invalidGrantBody = JSON.stringify({ error: "invalid_grant" });
 
   for (const status of [302, 408, 429, 500]) {
     it(`does not read or retry an invalid_grant reply with HTTP ${status}`, async () => {
@@ -178,28 +254,46 @@ describe("CodexAuthManager", () => {
         },
       }, { highWaterMark: 0 });
       const endpoint = endpointWithRotation(store, () => new Response(body, { status }));
-      const result = await manager(store, endpoint).getCredentials();
+      const auth = manager(store, endpoint);
+      const result = await auth.getCredentials();
       assert.equal(endpoint.calls.length, 1, "must not retry after a non-refusal status");
       assert.equal(pulls, 0, "must decide from the status before it reads the body");
       assert.deepEqual(result, err({
         kind: "auth", message: `codex token refresh failed (token endpoint returned ${status}) — run \`codex login\``,
       }));
+      replaceRefreshToken(store, "refresh-1");
+      const renewed = await auth.getCredentials();
+      assert.deepEqual(endpoint.calls.map(call => call.refresh_token), ["refresh-1", "refresh-1"]);
+      assert.equal(renewed.ok, true);
     });
   }
 
-  it("does not retry when the token request has a transport fault", async () => {
-    const store = memoryStore(authFile(accessToken(60_000)));
-    const endpoint = endpointWithRotation(store, () => { throw new TypeError("test transport fault"); });
-    const result = await manager(store, endpoint).getCredentials();
-    assert.equal(endpoint.calls.length, 1, "must not retry a transport fault");
-    assert.deepEqual(result, err({
-      kind: "auth", message: "codex token refresh failed (token endpoint unreachable) — run `codex login`",
-    }));
-  });
+  for (const { name, first, detail } of [
+    { name: "a transport fault", first: () => { throw new TypeError("test transport fault"); }, detail: "token endpoint unreachable" },
+    { name: "the token-call deadline", first: () => { throw new DOMException("test deadline", "TimeoutError"); }, detail: "token endpoint unreachable" },
+    { name: "a 503 without a body", first: () => new Response(null, { status: 503 }), detail: "token endpoint returned 503" },
+    { name: "a different 4xx error code", first: () => new Response('{"error":"invalid_request"}', { status: 400 }), detail: "token endpoint returned 400" },
+    { name: "bad JSON in a 4xx reply", first: () => new Response("{", { status: 400 }), detail: "token endpoint returned 400" },
+    { name: "bad JSON in a 2xx reply", first: () => new Response("{", { status: 200 }), detail: "token endpoint returned invalid JSON" },
+    { name: "a 2xx reply without an access token", first: () => new Response("{}", { status: 200 }), detail: "token endpoint response missing access_token" },
+  ]) {
+    it(`reports ${name} without a cause and allows the next renewal`, async () => {
+      const store = memoryStore(authFile(accessToken(60_000)));
+      const endpoint = fakeTokenEndpoint((_call, index) => index === 0 ? first() : tokenResponse(accessToken(3_600_000)));
+      const auth = manager(store, endpoint);
+      assert.deepEqual(await auth.getCredentials(), err({
+        kind: "auth", message: `codex token refresh failed (${detail}) — run \`codex login\``,
+      }));
+      assert.equal(endpoint.calls.length, 1);
+      const renewed = await auth.getCredentials();
+      assert.equal(endpoint.calls.length, 2);
+      assert.equal(renewed.ok, true);
+    });
+  }
 
   it("does not retry when the body deadline ends a reply after a valid invalid_grant prefix", async (t) => {
     const deadline = new AbortController();
-    t.mock.method(AbortSignal, "timeout", () => deadline.signal);
+    const timeout = t.mock.method(AbortSignal, "timeout", () => deadline.signal);
     let sent = false;
     let cancelled = false;
     const body = new ReadableStream<Uint8Array>({
@@ -217,12 +311,18 @@ describe("CodexAuthManager", () => {
     }, { highWaterMark: 0 });
     const store = memoryStore(authFile(accessToken(60_000)));
     const endpoint = endpointWithRotation(store, () => new Response(body, { status: 400 }));
-    const result = await manager(store, endpoint).getCredentials();
+    const auth = manager(store, endpoint);
+    const result = await auth.getCredentials();
     assert.equal(endpoint.calls.length, 1, "an interrupted reply must not prove refusal");
     assert.equal(cancelled, true, "the token request deadline must cancel the body read");
     assert.deepEqual(result, err({
       kind: "auth", message: "codex token refresh failed (token endpoint returned 400) — run `codex login`",
     }));
+    timeout.mock.restore();
+    replaceRefreshToken(store, "refresh-1");
+    const renewed = await auth.getCredentials();
+    assert.deepEqual(endpoint.calls.map(call => call.refresh_token), ["refresh-1", "refresh-1"]);
+    assert.equal(renewed.ok, true);
   });
 
   for (const { status, text, detail } of [
@@ -298,7 +398,24 @@ describe("CodexAuthManager", () => {
       if (name === "unreadable") await mkdir(path);
       const endpoint = fakeTokenEndpoint(() => tokenResponse(accessToken(3_600_000)));
       const result = await manager(createFsAuthFileStore(path), endpoint).getCredentials();
-      assert.deepEqual(result, err({ kind: "auth", message }));
+      assert.deepEqual(result, err(name === "missing"
+        ? { kind: "auth", message, cause: "credential_missing" }
+        : { kind: "auth", message }));
+      assert.equal(endpoint.calls.length, 0);
+    });
+  }
+
+  for (const { raw, detail } of [
+    { raw: "{", detail: "is not valid JSON" },
+    { raw: "{}", detail: "has an unexpected shape" },
+  ]) {
+    it(`omits the cause when the sign-in file ${detail}`, async () => {
+      const store = memoryStore({});
+      store.content = raw;
+      const endpoint = fakeTokenEndpoint(() => tokenResponse(accessToken(3_600_000)));
+      assert.deepEqual(await manager(store, endpoint).getCredentials(), err({
+        kind: "auth", message: `codex auth file ${detail} — run \`codex login\``,
+      }));
       assert.equal(endpoint.calls.length, 0);
     });
   }

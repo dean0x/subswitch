@@ -53,11 +53,19 @@ it("uses a closed table with fixed client and log mappings", () => {
     "missing", "output_too_large", "rate_limited", "request_timeout", "sign_in_again", "signature_missing", "timeout",
     "unsupported_platform", "upstream_error",
   ]);
-  for (const code of Object.keys(GEMINI_ERRORS) as (keyof typeof GEMINI_ERRORS)[]) {
+});
+
+for (const code of Object.keys(GEMINI_ERRORS) as (keyof typeof GEMINI_ERRORS)[]) {
+  it(`keeps the fixed reply and cause for ${code}`, () => {
     const entry = GEMINI_ERRORS[code];
     const error = toGeminiProxyError(code);
     assert.equal(proxyErrorToAnthropic(error).status, entry.status);
     assert.match(entry.event, /^gemini_(?:upstream_error|credential_load_failed|token_refresh_failed|translate_warning|stream_interrupted)$/);
     assert.equal(error.message, `${entry.text} ${entry.hint}`);
-  }
-});
+    if (code === "missing") {
+      assert.equal(error.kind === "auth" && error.cause, "credential_missing");
+    } else {
+      assert.equal(Object.hasOwn(error, "cause"), false);
+    }
+  });
+}

@@ -33,6 +33,13 @@ const failed: ProviderCredential<"gemini"> = { provider: "gemini", authHeaders: 
 const signInAgain = {
   ok: false, error: { kind: "auth", message: "The Gemini sign-in is not usable. Sign in again with `agy` in your own Terminal." },
 };
+const refusedSignIn = {
+  ...signInAgain, error: { ...signInAgain.error, cause: "credential_refused" },
+};
+const missingSignIn = { ok: false, error: {
+  kind: "auth", message: "Subswitch did not find the Gemini sign-in in Keychain. Sign in again with `agy` in your own Terminal.",
+  cause: "credential_missing",
+} };
 const invalid = {
   ok: false, error: { kind: "auth", message: "The Gemini sign-in record is not valid. Sign in again with `agy` in your own Terminal." },
 };
@@ -173,6 +180,7 @@ it("keeps each latched Keychain failure for new readers until restart", async ()
     else state.failure = { code: cause };
     const first = await auth.getCredentials();
     assert.equal(first.ok, false);
+    assert.equal(Object.hasOwn(first.error, "cause"), false, errorCode);
     assert.deepEqual(ops(), ["probe", "read"]);
     assert.match(JSON.stringify(logs), new RegExp(`"errorCode":"${errorCode}"`));
     state.timeout = false;
@@ -197,6 +205,7 @@ it("does not read a secret or probe again after a denied attribute probe", async
   state.now += 60_000;
   const denied = await auth.getCredentials();
   assert.equal(denied.ok, false);
+  assert.equal(Object.hasOwn(denied.error, "cause"), false);
   state.probeFailure = undefined;
   assert.deepEqual(await auth.forceRefresh(undefined, failed), denied);
   assert.deepEqual(ops(), ["probe", "read", "probe"]);
@@ -205,18 +214,21 @@ it("does not read a secret or probe again after a denied attribute probe", async
 it("lets a missing item recover without a restart", async () => {
   const { auth, state, logs, ops } = harness();
   state.failure = { code: 44 };
-  assert.deepEqual(await auth.getCredentials(), { ok: false, error: {
-    kind: "auth", message: "Subswitch did not find the Gemini sign-in in Keychain. Sign in again with `agy` in your own Terminal.",
-  } });
+  assert.deepEqual(await auth.getCredentials(), missingSignIn);
   assert.match(JSON.stringify(logs), /"errorCode":"missing"/);
   state.failure = undefined;
-  assert.deepEqual(await auth.getCredentials(), { ok: false, error: {
-    kind: "auth", message: "Subswitch did not find the Gemini sign-in in Keychain. Sign in again with `agy` in your own Terminal.",
-  } });
+  assert.deepEqual(await auth.getCredentials(), missingSignIn);
   assert.deepEqual(ops(), ["probe", "read"]);
   state.now += 60_000;
   assert.deepEqual(await auth.getCredentials(), credential());
   assert.deepEqual(ops(), ["probe", "read", "probe", "read"]);
+});
+
+it("reports a missing item from the probe without reading the secret", async () => {
+  const { auth, state, ops } = harness();
+  state.probeFailure = { code: 44 };
+  assert.deepEqual(await auth.getCredentials(), missingSignIn);
+  assert.deepEqual(ops(), ["probe"]);
 });
 
 it("shares first use and due probes, and reads only when modification data changes", async () => {
@@ -236,18 +248,33 @@ it("shares first use and due probes, and reads only when modification data chang
   assert.deepEqual(ops(), ["probe", "read", "probe", "probe", "read"]);
 });
 
-it("probes and re-reads once after a 401, refuses the same token, and accepts a new token", async () => {
-  const { auth, state, ops } = harness();
+it("shares the forced read but gives the refusal cause only to callers with the same failed bearer", async () => {
+  const { auth, logs, ops } = harness();
   assert.deepEqual(await auth.getCredentials(), credential());
-  assert.deepEqual(await Promise.all([auth.forceRefresh(undefined, failed), auth.forceRefresh(undefined, failed)]),
-    [signInAgain, signInAgain]);
-  assert.deepEqual(ops(), ["probe", "read", "probe", "read"]);
+  assert.deepEqual(await Promise.all([
+    auth.forceRefresh(undefined, failed), auth.forceRefresh(undefined, failed), auth.forceRefresh(),
+  ]), [refusedSignIn, refusedSignIn, signInAgain]);
   assert.deepEqual(await auth.getCredentials(), signInAgain);
   assert.deepEqual(ops(), ["probe", "read", "probe", "read"]);
+  assert.deepEqual(logs, Array.from({ length: 4 }, () => ({
+    level: "warn", event: "gemini_token_refresh_failed", fields: { errorCode: "sign_in_again" },
+  })));
+});
+
+it("does not give a cause to an expired bearer, even if this caller refused it", async () => {
+  const { auth, state } = harness();
+  assert.deepEqual(await auth.getCredentials(), credential());
+  state.now += 5 * 60_000;
+  assert.deepEqual(await auth.forceRefresh(undefined, failed), signInAgain);
+});
+
+it("accepts a replacement after a refusal unless it was already refused", async () => {
+  const { auth, state } = harness();
+  assert.deepEqual(await auth.getCredentials(), credential());
   state.secret = record({ access_token: rotated });
   assert.deepEqual(await auth.forceRefresh(undefined, failed), credential(rotated));
   const nextFailed: ProviderCredential<"gemini"> = { provider: "gemini", authHeaders: { authorization: `Bearer ${rotated}` } };
-  assert.deepEqual(await auth.forceRefresh(undefined, nextFailed), signInAgain);
+  assert.deepEqual(await auth.forceRefresh(undefined, nextFailed), refusedSignIn);
   // A late 401 for the first token must not make the second token usable again.
   assert.deepEqual(await auth.forceRefresh(undefined, failed), signInAgain);
 });
@@ -256,7 +283,7 @@ it("refuses the same digest in both a warm and a new reader", async () => {
   const { auth, createReader, ops } = harness();
   const warm = createReader();
   assert.deepEqual(await warm.getCredentials(), credential());
-  assert.deepEqual(await auth.forceRefresh(undefined, failed), signInAgain);
+  assert.deepEqual(await auth.forceRefresh(undefined, failed), refusedSignIn);
   assert.deepEqual(await warm.getCredentials(), signInAgain);
   assert.deepEqual(await createReader().getCredentials(), signInAgain);
   assert.deepEqual(ops(), ["probe", "read", "probe", "read", "probe", "read"]);
@@ -282,14 +309,17 @@ it("queues the forced probe and read behind a held ordinary read", async () => {
   assert.deepEqual(ops(), ["probe", "read", "probe", "read"]);
 });
 
-it("drops only the oldest refused bearer when the seventeenth arrives", async () => {
-  const { auth, state } = harness("darwin", () => true);
+it("drops only the oldest digest at the set limit without reusing a stopped cached bearer", async () => {
+  const { auth, createReader, state } = harness("darwin", () => true);
+  const stopped = createReader();
   const bearers = Array.from({ length: 17 }, () => `FAKE-GEMINI-ACCESS-${randomUUID()}`);
   const use = (token: string) => { state.secret = record({ access_token: token, expiry: "2031-01-02T00:00:00Z" }); };
-  for (const token of bearers) {
+  for (const [index, token] of bearers.entries()) {
     use(token);
-    assert.deepEqual(await auth.forceRefresh(undefined, { provider: "gemini", authHeaders: { authorization: `Bearer ${token}` } }), signInAgain);
+    assert.deepEqual(await auth.forceRefresh(undefined, { provider: "gemini", authHeaders: { authorization: `Bearer ${token}` } }), refusedSignIn);
+    if (index === 0) assert.deepEqual(await stopped.getCredentials(), signInAgain);
   }
+  assert.deepEqual(await stopped.getCredentials(), signInAgain);
   for (const [index, token] of bearers.entries()) {
     use(token);
     state.now += 60_000;

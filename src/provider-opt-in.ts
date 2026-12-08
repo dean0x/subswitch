@@ -23,7 +23,7 @@ export const notOptedInHandler = (
   const reply = (res: ServerResponse): void => respondJson(res, 400, body);
   return {
     reply,
-    handleMessages: async (_req, res) => { reply(res); },
+    handleMessages: async (_req, res) => { reply(res); return undefined; },
     handleCountTokens: (_req, res) => { reply(res); },
   };
 };

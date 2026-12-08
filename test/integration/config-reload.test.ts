@@ -123,6 +123,104 @@ test("warns about a Together host override only when the reload accepts it", asy
   assert.deepEqual(events(), [rejected("schema"), "level=warn event=together_base_url_override_detected", restart, reloaded]);
 });
 
+test("adds and removes the Together fallback row with its block at reload", async t => {
+  const files = await configFiles(t, true);
+  const model = "together:fixture/reload";
+  const base = { authFallbacks: { [model]: { claudeModel: "opus" }, "reload-alias": { claudeModel: "sonnet" } },
+    providers: { codex: { authFile: join(files.root, "codex.json") } },
+    codexIngress: { claude: { authFile: join(files.root, "claude.json") } } };
+  await files.write(base);
+  const prepared = prepareConfigReload(files.source);
+  assert.ok(prepared.ok);
+  const logs: string[] = [];
+  const deps = buildTestDeps(prepared.value.initial.config, createConsoleLogger("info", line => logs.push(line)));
+  assert.ok(deps.ok);
+  t.after(deps.value.shutdownProviders);
+  let now = 0;
+  const check = deps.value.watchConfig(prepared.value, { monotonic: () => now });
+  const ignored = "level=warn event=auth_fallback_ignored entry=1 reason=provider_off";
+  const events = () => logs.filter(line => /event=(?:config_(?:reload|restart)|auth_fallback)/.test(line));
+  const unknownAlias = "level=warn event=auth_fallback_ignored entry=2 reason=unknown_model";
+  const initial = check();
+  assert.equal(initial.authFallbacks.size, 0);
+  assert.deepEqual(events(), [ignored, unknownAlias]);
+
+  await files.write({ ...base, providers: { together: {},
+    codex: { ...base.providers.codex, aliases: { "reload-alias": "gpt-6.1-terra" } } } });
+  now += 1000;
+  const enabled = check();
+  assert.deepEqual([...enabled.authFallbacks], [
+    [model, { target: { kind: "family", name: "opus" }, identity: { entry: 1 } }],
+    ["reload-alias", { target: { kind: "family", name: "sonnet" }, identity: { model: "gpt-6.1-terra" } }],
+  ]);
+  assert.deepEqual(events(), [ignored, unknownAlias, reloaded]);
+
+  await files.write({ authFallbacks: {} }, files.project);
+  now += 1000;
+  assert.ok(check() === enabled, "A refused project file changed the snapshot");
+  assert.deepEqual(events(), [ignored, unknownAlias, reloaded, rejected("schema")]);
+
+  await unlink(files.project);
+  await files.write(base);
+  now += 1000;
+  assert.equal(check().authFallbacks.size, 0);
+  assert.equal(enabled.authFallbacks.size, 2);
+  assert.deepEqual(events(), [ignored, unknownAlias, reloaded, rejected("schema"), ignored, unknownAlias, reloaded]);
+});
+
+test("forwards a missing Together sign-in only while its provider block is active", async t => {
+  const files = await configFiles(t);
+  const origin = await startFakeUpstream((_req, res) => res.end("from Claude"));
+  t.after(origin.close);
+  const model = "together:fixture/reload-wire";
+  const base = { anthropic: { baseUrl: origin.url }, authFallbacks: { [model]: { claudeModel: "opus" } } };
+  await files.write(base);
+  const relay = await watched(t, files.source, { providerDeps: { together: { env: {}, platform: "linux", setTimer: () => () => {},
+    exec: async () => assert.fail("unexpected Keychain call") } } });
+  const missing = 'Together key is missing. Set TOGETHER_API_KEY or add the macOS Keychain item "Subswitch Together API key".';
+
+  await expectError(await post(relay.url, model), 401, missing);
+  assert.equal(origin.requests.length, 0);
+
+  await files.write({ ...base, providers: { together: {} } });
+  relay.nextGate();
+  const switched = await post(relay.url, model);
+  assert.equal(switched.status, 200);
+  assert.equal(await switched.text(), "from Claude");
+  assert.equal(origin.requests.length, 1);
+  assert.equal(JSON.parse(origin.requests[0]?.body.toString() ?? "null")?.model, "claude-opus-5-5");
+
+  await files.write(base);
+  relay.nextGate();
+  await expectError(await post(relay.url, model), 401, missing);
+  assert.equal(origin.requests.length, 1);
+  assert.deepEqual(relay.events(), [reloaded, reloaded]);
+});
+
+test("omits fallback keys from stderr and health and keeps the normal Together reply", async t => {
+  const origin = await startFakeUpstream((_req, res) => res.end("unexpected upstream request"));
+  t.after(origin.close);
+  const model = "together:path-fixture/private-model";
+  const markers = [model, "shape-fixture-A1b2C3d4", "acct_fixture_probe"];
+  const authFallbacks = Object.fromEntries(markers.map(key => [key, { claudeModel: "sonnet" }]));
+  const relay = await startRelayChild({ config: { anthropic: { baseUrl: origin.url }, authFallbacks } });
+  t.after(relay.cleanup);
+  await relay.waitFor("subswitch ready");
+  const ignored = relay.stderr.match(/level=warn event=auth_fallback_ignored[^\n]*/g);
+  assert.deepEqual(ignored, [
+    "level=warn event=auth_fallback_ignored entry=1 reason=provider_off",
+    "level=warn event=auth_fallback_ignored entry=2 reason=unknown_model",
+    "level=warn event=auth_fallback_ignored entry=3 reason=unknown_model",
+  ]);
+  const url = `http://127.0.0.1:${relay.port}`;
+  const health = JSON.stringify(await readHealth(url));
+  for (const marker of markers) assert.ok(!`${relay.stderr}\n${health}`.includes(marker), "A source key reached an output");
+
+  await expectError(await post(url, model), 401,
+    'Together key is missing. Set TOGETHER_API_KEY or add the macOS Keychain item "Subswitch Together API key".');
+  assert.equal(origin.requests.length, 0);
+});
+
 test("accepts a new user file, refuses project hints, and keeps the last config after source loss", async t => {
   const files = await configFiles(t, true);
   const relay = await watched(t, files.source);

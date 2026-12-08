@@ -26,7 +26,7 @@ function fixture() {
   const spec = (revision: number, deps = upstream) => ({
     config: { revision }, deps,
     create: (): ProviderHandler => ({
-      handleMessages: async () => {}, handleCountTokens: () => {},
+      handleMessages: async () => undefined, handleCountTokens: () => {},
       close: async () => { events.push(`close ${revision}`); },
     }),
   });
@@ -36,7 +36,7 @@ function fixture() {
     close: async () => { events.push(`close ${name}`); },
   }));
   const together = { config: {}, deps: upstream, create: (): ProviderHandler => ({
-    handleMessages: async () => {}, handleCountTokens: () => {},
+    handleMessages: async () => undefined, handleCountTokens: () => {},
   }) };
   return { events, lifecycle, spec, together };
 }

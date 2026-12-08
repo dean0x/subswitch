@@ -30,7 +30,12 @@ interface Snapshot {
   readonly expiresAtMs: number;
 }
 
-type SignInResult = Result<Snapshot, GeminiErrorCode>;
+interface LoadedSnapshot extends Snapshot {
+  readonly digest: string;
+  readonly stopOnRead: "expired" | "refused" | undefined;
+}
+
+type SignInResult = Result<LoadedSnapshot, GeminiErrorCode>;
 
 export interface GeminiProcessState {
   readonly accountBlock: GeminiAccountBlockLatch;
@@ -83,7 +88,7 @@ const expiryMs = (value: string): number | undefined => {
   return wallMs + (sign === "-" ? offsetMs : -offsetMs) + fractionMs;
 };
 
-const parseRecord = (value: string, register: GeminiAuthDeps["register"]): SignInResult => {
+const parseRecord = (value: string, register: GeminiAuthDeps["register"]): Result<Snapshot, GeminiErrorCode> => {
   if (!value.startsWith(PREFIX)) return err("invalid_record");
   const encoded = value.slice(PREFIX.length);
   const decoded = Buffer.from(encoded, "base64");
@@ -133,14 +138,23 @@ export const createGeminiAuth = ({ reader, now, register, processState, logger }
     }
     const probeBlock = blockedCode();
     if (probeBlock !== undefined) return err(probeBlock);
-    if (!forced && cached !== undefined && (!cached.ok || cached.value.expiresAtMs > now())) return cached;
+    if (!forced && cached !== undefined &&
+        (!cached.ok || cached.value.stopOnRead !== undefined || cached.value.expiresAtMs > now())) return cached;
     const secret = await reader.readSecret(ITEM);
     if (!secret.ok) return failedRead(secret.error);
     const readBlock = blockedCode();
     if (readBlock !== undefined) return err(readBlock);
     const parsed = parseRecord(secret.value, register);
-    cached = parsed.ok && (parsed.value.expiresAtMs <= now() || isRefused(fingerprint(parsed.value.access)))
-      ? err("sign_in_again") : parsed;
+    if (!parsed.ok) {
+      cached = parsed;
+      return cached;
+    }
+    const digest = fingerprint(parsed.value.access);
+    // Keep the prior cache stop, but let each caller classify the parsed record.
+    let stopOnRead: LoadedSnapshot["stopOnRead"];
+    if (parsed.value.expiresAtMs <= now()) stopOnRead = "expired";
+    else if (isRefused(digest)) stopOnRead = "refused";
+    cached = ok({ ...parsed.value, digest, stopOnRead });
     return cached;
   };
 
@@ -155,9 +169,9 @@ export const createGeminiAuth = ({ reader, now, register, processState, logger }
     return result;
   };
 
-  const failure = (code: GeminiErrorCode): Result<never, ProxyError> => {
+  const failure = (code: GeminiErrorCode, cause?: "credential_refused"): Result<never, ProxyError> => {
     logger.log("warn", GEMINI_ERRORS[code].event, { errorCode: code });
-    return err(toGeminiProxyError(code));
+    return err(toGeminiProxyError(code, cause));
   };
 
   const get = async (
@@ -180,9 +194,10 @@ export const createGeminiAuth = ({ reader, now, register, processState, logger }
     const finalBlock = blockedCode();
     if (finalBlock !== undefined) return failure(finalBlock);
     if (!loaded.ok) return failure(loaded.error);
-    const { access, expiresAtMs } = loaded.value;
-    const digest = fingerprint(access);
-    if (expiresAtMs <= now() || isRefused(digest) || digest === callerRefused) return failure("sign_in_again");
+    const { access, digest, expiresAtMs, stopOnRead } = loaded.value;
+    if (stopOnRead === "expired" || expiresAtMs <= now()) return failure("sign_in_again");
+    if (digest === callerRefused) return failure("sign_in_again", "credential_refused");
+    if (stopOnRead === "refused" || isRefused(digest)) return failure("sign_in_again");
     return ok({ provider: "gemini", authHeaders: { authorization: `Bearer ${access}` } });
   };
 

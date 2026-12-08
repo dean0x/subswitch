@@ -39,13 +39,16 @@ import {
   buildRedirectTable, nonDefaultTriggers, redirectSummary, redirectTargets, redirectVerdict,
   type PrimaryRedirect, type PrimaryRedirectState, type RedirectTable,
 } from "./model-redirect.js";
-import { createFallbackCoordinator, type FallbackCoordinator } from "./model-fallback.js";
+import { canDispatch, createFallbackCoordinator, type FallbackCoordinator } from "./model-fallback.js";
+import { buildAuthFallbackTable, THINKING_DECLINE_NOTE, type AuthFallbackTable } from "./auth-fallback.js";
+import { checkAuthFallbackEligibility } from "./auth-fallback-eligibility.js";
+import { ParsedJsonBody } from "./json-members.js";
 import { PinMap } from "./fallback-plan.js";
 import {
   aliasesByProvider, enumerateDestinations, withCredential, codexCredentialFor, explicitAliasConflicts, isLoopbackHost, routingNameCollisions, providerConfigFor,
   type Config, type CredentialKindTable, type CursorProviderConfig, type LoadConfigResult, type RoutingDestination,
 } from "./config.js";
-import { createConsoleLogger, noopLogger, type Logger } from "./logger.js";
+import { createConsoleLogger, isAuthFallbackLogTarget, noopLogger, type Logger } from "./logger.js";
 import { CLAUDE_EVENTS, OPENAI_EVENTS, ANTHROPIC_EVENTS, providerEvents } from "./provider-events.js";
 import { decideRoute } from "./router.js";
 import { createAnthropicForwarder, type AnthropicForwarder, type ForwardedBody } from "./anthropic-passthrough.js";
@@ -67,7 +70,7 @@ import {
   type ProviderId,
 } from "./models.js";
 import { SUBSWITCH_NAME, SUBSWITCH_VERSION } from "./version.js";
-import type { ProviderHandler } from "./provider-handler.js";
+import type { HandOff, ProviderHandler } from "./provider-handler.js";
 import { createProviderLifecycle, PROVIDER_SHUTDOWN_MS, waitForProviderCloses } from "./provider-lifecycle.js";
 import type { PreparedConfigReload } from "./config-reload.js";
 import { systemClock, type RoutingClock } from "./routing/clock.js";
@@ -107,6 +110,7 @@ export interface HotDeps {
   /** The resolver closes over the routing table of this snapshot. */
   readonly resolve: (name: string) => ModelResolution;
   readonly modelRedirects: RedirectTable;
+  readonly authFallbacks: AuthFallbackTable;
   readonly selectBufferedModel: ReturnType<typeof createBufferedModelSelector>;
   readonly fallback?: FallbackCoordinator;
 }
@@ -355,15 +359,46 @@ interface CursorStartup {
   readonly probe?: Parameters<typeof createCursorLegCore>[0]["probe"];
 }
 
+type CursorCore = ReturnType<typeof createCursorLegCore>;
+type CursorReady = Result<CursorCore, CursorErrorCode>;
+
+interface CursorViewState {
+  readonly startup: () => Promise<CursorReady> | undefined;
+  readonly isClosing: () => boolean;
+  readonly close: () => Promise<void>;
+}
+
+export const createCursorHandlerView = (state: CursorViewState, limits: CursorLegLimits,
+  logger: Pick<Logger, "log">): ProviderHandler => {
+  const dispatch = async <T>(res: ServerResponse, run: (core: CursorCore) => T | Promise<T>): Promise<T | undefined> => {
+    if (res.destroyed || res.writableEnded) return;
+    let onClose = (): void => {};
+    const disconnected = new Promise<null>((resolve) => {
+      onClose = () => resolve(null);
+      res.once("close", onClose);
+    });
+    const ready = await Promise.race([state.startup(), disconnected]).finally(() => res.off("close", onClose));
+    if (ready === null || res.destroyed || res.writableEnded) return;
+    if (state.isClosing()) replyCursorFailure(res, logger, CURSOR_ERRORS.relay_shutting_down);
+    else if (!ready?.ok) replyCursorFailure(res, logger, CURSOR_ERRORS[ready?.error ?? "state_folder"]);
+    else return run(ready.value);
+  };
+  let handler: ProviderHandler | undefined;
+  return {
+    handleMessages: (req, res, raw, parsed, model, options) => dispatch(res, (core) =>
+      (handler ??= core.handlerFor(limits)).handleMessages(req, res, raw, parsed, model, options)),
+    handleCountTokens: (req, res, raw) => dispatch(res, (core) => (handler ??= core.handlerFor(limits)).handleCountTokens(req, res, raw)),
+    close: state.close,
+  };
+};
+
 const createCursorProvider = (provider: CursorProviderConfig, logger: Logger, deps?: ProviderDepsById["cursor"]) => {
   const restartOnly = cursorRestartSettings(provider);
-  type Core = ReturnType<typeof createCursorLegCore>;
-  type Ready = Result<Core, CursorErrorCode>;
   const startAbort = new AbortController();
-  let startup: Promise<Ready> | undefined;
+  let startup: Promise<CursorReady> | undefined;
   let closing: Promise<void> | undefined;
   let registry: CursorRegistry | undefined;
-  const prepare = async (port: number): Promise<Ready> => {
+  const prepare = async (port: number): Promise<CursorReady> => {
     const inputs = await (deps?.prepare(port) ?? resolveLiveCursor(restartOnly.binaryPath, process.env, homedir()));
     if (!inputs.ok) return inputs;
     if (startAbort.signal.aborted) return err("timeout");
@@ -388,12 +423,12 @@ const createCursorProvider = (provider: CursorProviderConfig, logger: Logger, de
     deps?.onStart?.(port);
     if (startup !== undefined || closing !== undefined) return;
     let onStop = (): void => {};
-    const stopped = new Promise<Ready>((resolve) => {
+    const stopped = new Promise<CursorReady>((resolve) => {
       onStop = () => resolve(err("timeout"));
       startAbort.signal.addEventListener("abort", onStop, { once: true });
     });
     const timer = setTimeout(() => startAbort.abort(), restartOnly.requestTimeoutMs).unref();
-    startup = Promise.race([prepare(port).catch((): Ready => err("state_folder")), stopped]).finally(() => {
+    startup = Promise.race([prepare(port).catch((): CursorReady => err("state_folder")), stopped]).finally(() => {
       clearTimeout(timer);
       startAbort.signal.removeEventListener("abort", onStop);
     });
@@ -404,28 +439,8 @@ const createCursorProvider = (provider: CursorProviderConfig, logger: Logger, de
     startAbort.abort();
     return closing;
   };
-  const dispatch = async (res: ServerResponse, run: (core: Core) => void | Promise<void>): Promise<void> => {
-    if (res.destroyed || res.writableEnded) return;
-    let onClose = (): void => {};
-    const disconnected = new Promise<null>((resolve) => {
-      onClose = () => resolve(null);
-      res.once("close", onClose);
-    });
-    const ready = await Promise.race([startup, disconnected]).finally(() => res.off("close", onClose));
-    if (ready === null || res.destroyed || res.writableEnded) return;
-    if (closing !== undefined) replyCursorFailure(res, logger, CURSOR_ERRORS.relay_shutting_down);
-    else if (!ready?.ok) replyCursorFailure(res, logger, CURSOR_ERRORS[ready?.error ?? "state_folder"]);
-    else await run(ready.value);
-  };
-  const viewFor = (limits: CursorLegLimits): ProviderHandler => {
-    let handler: ProviderHandler | undefined;
-    return {
-      handleMessages: (req, res, raw, parsed, model) => dispatch(res, (core) =>
-        (handler ??= core.handlerFor(limits)).handleMessages(req, res, raw, parsed, model)),
-      handleCountTokens: (req, res, raw) => dispatch(res, (core) => (handler ??= core.handlerFor(limits)).handleCountTokens(req, res, raw)),
-      close,
-    };
-  };
+  const state: CursorViewState = { startup: () => startup, isClosing: () => closing !== undefined, close };
+  const viewFor = (limits: CursorLegLimits): ProviderHandler => createCursorHandlerView(state, limits, logger);
   return { restartOnly, start, close, viewFor };
 };
 
@@ -661,14 +676,17 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
   const fallback = primaryRules.length === 0 ? undefined : reuseFallback(current, primaryRules, providers, destinations) ??
     createFallbackCoordinator({ quota, clock: quota.clock, pins, logger, forwardAnthropic, providers, signedIn });
 
+  const resolve: HotDeps["resolve"] = name => resolveModelFromTable(table, name);
   return ok({
     config,
     destinations,
     providers,
+    authFallbacks: buildAuthFallbackTable(config, resolve, id =>
+      (id !== "together" || together.optedIn) && destinations.some(destination => destination.id === id && destination.active), logger),
     acquireProviders: generation.value.acquire,
     replyCursorNotOptedIn: cursorNotOptedInHandler.reply,
     ...(fallback === undefined ? {} : { fallback }),
-    resolve: (name) => resolveModelFromTable(table, name),
+    resolve,
     modelRedirects,
     selectBufferedModel: createBufferedModelSelector(modelRedirects),
   });
@@ -1020,6 +1038,7 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
     const ingress = codexIngressRoute(path);
     const logPath = pathname.startsWith("/__subswitch/actions") ? "/__subswitch/actions" : ingress.kind === "other" ? pathname : "/codex";
     let model: string | undefined;
+    let entry: number | undefined;
     let redirect: string | undefined;
     let attemptOrder: number | undefined;
     let fallbackTo: string | undefined;
@@ -1036,6 +1055,7 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
           path: logPath,
           route,
           ...(model !== undefined ? { model } : {}),
+          ...(entry !== undefined ? { entry } : {}),
           ...(redirect !== undefined ? { redirect } : {}),
           ...(attemptOrder !== undefined ? { attemptOrder } : {}),
           ...(fallbackTo !== undefined ? { fallbackTo } : {}),
@@ -1047,6 +1067,7 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
         path: logPath,
         route,
         ...(model !== undefined ? { model } : {}),
+        ...(entry !== undefined ? { entry } : {}),
         ...(redirect !== undefined ? { redirect } : {}),
         ...(attemptOrder !== undefined ? { attemptOrder } : {}),
         ...(fallbackTo !== undefined ? { fallbackTo } : {}),
@@ -1162,18 +1183,16 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
       // the provider handler so it never needs to call JSON.parse again (P4 contract).
       // On failure: parsedBody stays null, peekModel returns undefined, and the
       // request routes to Anthropic where the upstream will return its own error.
-      let parsedBody: unknown = null;
+      const document = ingest.value.kind === "complete" ? ParsedJsonBody.parse(ingest.value.body) : undefined;
+      const parsedBody = document?.value ?? null;
+      let requestedModel: string | undefined;
       let forwardBody: ForwardedBody;
 
       if (ingest.value.kind === "complete") {
-        try {
-          parsedBody = JSON.parse(ingest.value.body.toString("utf8"));
-        } catch {
-          // Invalid JSON: peekModel will return undefined → decideRoute routes to anthropic.
-        }
-        // `model` is the as-requested name — preserved for the request_complete log so
-        // operators can grep for what the client typed (a typo like "sol" not "sool").
-        model = parsedBody === null ? undefined : snapshot.selectBufferedModel(ingest.value.body, peekModel(parsedBody));
+        // Named redirects can select an earlier field to refuse a duplicate. Keep the
+        // request name separate from that selection for the auth fallback lookup.
+        requestedModel = peekModel(parsedBody);
+        model = parsedBody === null ? undefined : snapshot.selectBufferedModel(ingest.value.body, requestedModel);
         forwardBody = { kind: "complete", bytes: ingest.value.body };
         bodyMode = "buffered";
       } else {
@@ -1267,13 +1286,44 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
             snapshot.providers[decision.provider].handleCountTokens(req, res, ingest.value.body);
             return;
           }
-          await snapshot.providers[decision.provider].handleMessages(
-            req,
-            res,
-            ingest.value.body,
-            parsedBody,
-            decision.model,
-          );
+          const row = requestedModel === undefined ? undefined : snapshot.authFallbacks.get(requestedModel);
+          const handler = snapshot.providers[decision.provider];
+          if (row === undefined || requestedModel === undefined || document === undefined) {
+            await handler.handleMessages(req, res, ingest.value.body, parsedBody, decision.model);
+            return;
+          }
+
+          const identity = row.identity;
+          const logLabel = "model" in identity ? identity.model : `entry=${identity.entry}`;
+          const original = rule === undefined ? resolution : snapshot.resolve(requestedModel);
+          if (!isAuthFallbackLogTarget(logLabel) || original.kind !== "resolved" ||
+              original.target.provider !== decision.provider || original.target.id !== decision.model) {
+            await handler.handleMessages(req, res, ingest.value.body, parsedBody, decision.model);
+            return;
+          }
+
+          model = "model" in identity ? identity.model : undefined;
+          entry = "entry" in identity ? identity.entry : undefined;
+          route = `${decision.provider}:${decision.endpoint}:${logLabel}`;
+          const eligibility = checkAuthFallbackEligibility(document, req.rawHeaders, requestedModel, row);
+          let handOff: HandOff | undefined;
+          if (eligibility.ok) handOff = { mode: "take" };
+          else if (eligibility.error === "history_thinking") handOff = { mode: "report", note: THINKING_DECLINE_NOTE };
+          const outcome = await handler.handleMessages(req, res, ingest.value.body, parsedBody, decision.model, {
+            logLabel, ...(handOff === undefined ? {} : { handOff }),
+          });
+          if (outcome === undefined) return;
+
+          const fields = { provider: decision.provider, ...identity };
+          if (!eligibility.ok) {
+            if (eligibility.error === "history_thinking") logger.log("warn", "auth_fallback_declined", { ...fields, reason: "history_thinking" });
+            return;
+          }
+          if (!canDispatch(res)) return;
+          const { body, rawHeaders } = eligibility.value;
+          route = `auth_fallback:${decision.provider}`;
+          logger.log("warn", "auth_fallback", { ...fields, target: logLabel, reason: outcome.reason });
+          deps.forwardAnthropic(req, res, body, undefined, rawHeaders);
           return;
         }
 

@@ -53,7 +53,7 @@ const TRIGGER_STATUSES: Readonly<Record<PrimaryRedirect["triggers"][number], rea
   limit: [429], overload: [529], server_error: [500, 503],
 };
 
-const canDispatch = (res: ServerResponse): boolean => !res.destroyed && !res.headersSent && !res.writableEnded;
+export const canDispatch = (res: ServerResponse): boolean => !res.destroyed && !res.headersSent && !res.writableEnded;
 
 export const createFallbackCoordinator = ({ quota, clock, logger, forwardAnthropic, providers, signedIn,
   pins = new PinMap(clock),
@@ -191,7 +191,7 @@ export const createFallbackCoordinator = ({ quota, clock, logger, forwardAnthrop
             report(state);
             if (canDispatch(res)) {
               dispatched = true;
-              await providers[target.provider].handleMessages(req, res, body, parsed, target.id, observe, "fallback");
+              await providers[target.provider].handleMessages(req, res, body, parsed, target.id, { observe, replyMode: "fallback" });
               return "served";
             }
           }

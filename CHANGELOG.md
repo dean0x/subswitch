@@ -4,16 +4,36 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.14.0] - 2026-12-07
+
+### Added
+
+- `authFallbacks` lets Claude Code switch to Claude on selected Codex, Kimi, Together and Gemini sign-in failures. Each entry matches the exact request model name. The relay can reload the table without a restart.
+- If a thinking block stops a switch to Claude, the provider reply tells the client why.
+- `npm run probe:auth-fallback` checks one switch through a scratch relay. The dry run uses a fake Anthropic reply. The live check requires typed confirmation and an Anthropic subscription.
+
+### Changed
+
+- Older relays refuse a config file with `authFallbacks`. Set it in the user config or the file that `SUBSWITCH_CONFIG` names, not in a project config.
+
+### Fixed
+
+- A 429 or 408 from the Kimi sign-in service does not indicate an ended sign-in or cause a switch to Claude.
+
 ## [0.13.0] - 2026-12-07
 
 ### Added
 
+- `subswitch doctor --json` prints one JSON object with the sign-in state of each provider. It exits 0 for provider states, and 2 for a config that stops `serve` at start. `--json` with `--client` is a usage error.
+- `hints.notEnabled` adds text after the first sentence of the reply for a Kimi, Gemini or Cursor provider that is not turned on.
 - `subswitch serve` checks the config at most once per second when a request arrives. Model rules, hints, and supported provider settings can change without a restart. A rejected change leaves the active config in use.
 - Claude Code can use the Cursor short name `cursor:composer`. It selects `composer-2.5` in the Cursor base pool. The bare name `composer` still goes to Anthropic.
 - Claude Code can use the Cursor short name `cursor:grok`. It selects the paid model `grok-4.7-high`, which can incur charges on your Cursor account. `allowPaidModels: false` refuses it. The bare name `grok` still goes to Anthropic.
 
 ### Changed
 
+- Each config load has a 1 MiB cap. A config source that is not a regular file stops start with a clear reason.
+- Older relays refuse a config file with `hints`. A project config file with `hints` stops at start, also with an empty or null value.
 - For Kimi, Gemini, and Cursor, the default reply for a route that is off says only that the provider is not turned on.
 - The Cursor reply for a missing CLI states the failure in one sentence. Its status, error type, and retry header stay the same.
 - The Cursor live check report names the stream check that stopped a failed run, with the schema issue path.

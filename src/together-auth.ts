@@ -33,7 +33,12 @@ export interface TogetherKeyReaderDeps {
 
 type KeySource = "env" | "keychain";
 type TogetherKey = { readonly key: string; readonly source: KeySource };
-type TogetherKeyResult = Result<TogetherKey, "missing" | "malformed" | "aborted">;
+// Text doctor uses "missing" for an absent key or a Keychain fault. Only absence is confirmed.
+type TogetherKeyResult =
+  | Result<TogetherKey, "malformed" | "aborted">
+  | { readonly ok: false; readonly error: "missing"; readonly confirmed?: true };
+
+const confirmedMissing = (): TogetherKeyResult => ({ ok: false, error: "missing", confirmed: true });
 
 const parseKey = (raw: string, source: KeySource): TogetherKeyResult => {
   const key = raw.endsWith("\n") ? raw.slice(0, -1) : raw;
@@ -100,9 +105,10 @@ export const createTogetherKeyReader = (deps: TogetherKeyReaderDeps) => {
   const beginRead = (): SharedRead => {
     const controller = new AbortController();
     const result = runKeychain(deps, true, controller.signal).then<TogetherKeyResult>((output) => {
-      if (pending?.controller !== controller) return err("missing");
+      if (pending?.controller !== controller) return err("aborted");
       pending = undefined;
-      if (controller.signal.aborted || !output.ok) return err("missing");
+      if (controller.signal.aborted) return err("aborted");
+      if (!output.ok) return output.error === "missing" ? confirmedMissing() : err("missing");
       return remember(parseKey(output.value, "keychain"));
     });
     return { controller, result, waiters: 0 };
@@ -116,7 +122,7 @@ export const createTogetherKeyReader = (deps: TogetherKeyReaderDeps) => {
       if (raw !== undefined) {
         return remember(parseKey(raw, "env"));
       }
-      if (deps.platform !== "darwin") return err("missing");
+      if (deps.platform !== "darwin") return confirmedMissing();
       pending = beginRead();
     }
     const read = pending;
@@ -158,7 +164,11 @@ export const createTogetherAuth = (reader: ReturnType<typeof createTogetherKeyRe
     if (result.ok) return ok({ provider: "together", authHeaders: { authorization: `Bearer ${result.value.key}` } });
     if (result.error === "aborted") return err({ kind: "timeout", message: "Together request timed out" });
     const reason = result.error === "malformed" ? "Together key is malformed." : "Together key is missing.";
-    return err({ kind: "auth", message: `${reason} ${togetherKeyHint}` });
+    const message = `${reason} ${togetherKeyHint}`;
+    if (result.error === "missing" && result.confirmed) {
+      return err({ kind: "auth", message, cause: "credential_missing" });
+    }
+    return err({ kind: "auth", message });
   },
   forceRefresh: async () => err<ProxyError>({ kind: "auth", message: `Together uses a static key. ${togetherKeyHint}` }),
 });

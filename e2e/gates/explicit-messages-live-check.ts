@@ -243,7 +243,7 @@ function installDryAuth(auth: ProfileAuth, access: string, expired: boolean, log
 function probeServer(deps: ServerDeps, localAuth: string, state: CheckState): Server {
   deps.forwardAnthropic.close?.();
   const denied = (res: Parameters<RequestListener>[1]) => respondJson(res, 403, toAnthropicErrorBody("permission_error", "Probe request refused."));
-  const blocked = { handleMessages: async (_req: unknown, res: Parameters<RequestListener>[1]) => denied(res),
+  const blocked = { handleMessages: async (_req: unknown, res: Parameters<RequestListener>[1]) => { denied(res); return undefined; },
     handleCountTokens: (_req: unknown, res: Parameters<RequestListener>[1]) => denied(res) };
   const server = createProxyServer({ ...deps, forwardAnthropic: anthropicStub(() => { state.stubReplies += 1; },
     "Explicit Messages probe", "The explicit Messages probe does not use this endpoint."),

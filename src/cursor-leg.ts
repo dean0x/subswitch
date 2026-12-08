@@ -309,6 +309,7 @@ export const createCursorLegCore = (options: Options) => {
         if (!reply.ok) replyCursorFailure(res, options.logger, reply.error);
         else await flushReply(io, request.value.wantStream, reply.value.run, reply.value.folded, options.logger);
       });
+      return undefined;
     },
     handleCountTokens(_req, res, rawBody) {
       respondJson(res, 200, JSON.stringify(countCursorTokens(rawBody)));

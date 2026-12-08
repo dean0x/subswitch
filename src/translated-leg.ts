@@ -5,14 +5,14 @@ import type { ReadableStream as WebReadableStream } from "node:stream/web";
 import { z } from "zod";
 import { abortable } from "./abortable.js";
 import {
-  SYNTHESIZED_HEADER, SYNTHESIZED_MARKER, toAnthropicErrorBody, toAnthropicErrorSse,
+  SYNTHESIZED_HEADER, SYNTHESIZED_MARKER, proxyErrorToAnthropic, toAnthropicErrorBody, toAnthropicErrorSse,
   type AnthropicError, type AnthropicErrorType, type ProxyError,
 } from "./errors.js";
 import { observeReadableSse } from "./limit-http-observer.js";
 import { recordLimitFailure, type LimitContext } from "./limit-observation.js";
 import type { LoggedUpstreamErrorType, Logger } from "./logger.js";
-import type { UpstreamFailureObserver } from "./provider-handler.js";
-import { createFrameWriter, readBoundedBody, respondJson, respondProxyError, type BoundedText } from "./provider-transport.js";
+import type { HandOff, LegOutcome, UpstreamFailureObserver } from "./provider-handler.js";
+import { createFrameWriter, readBoundedBody, respondJson, type BoundedText } from "./provider-transport.js";
 import type { Result } from "./result.js";
 import { classifyFailure } from "./routing/provider-failure.js";
 
@@ -27,9 +27,9 @@ type AggregateOutcome =
   | { readonly kind: "message"; readonly message: Record<string, unknown> }
   | { readonly kind: "error"; readonly errorType: AnthropicErrorType; readonly message: string };
 
-interface UpstreamError extends AnthropicError {
+interface RenderedError extends AnthropicError {
   readonly message: string;
-  readonly headers?: Record<string, string>;
+  readonly headers?: Record<string, string> | undefined;
 }
 
 export type PrepareBodyError =
@@ -70,17 +70,20 @@ export interface TranslatedLegOptions<C> {
   readonly buildHeaders: (credential: C) => Record<string, string>;
   readonly createTranslator: () => { readonly parser: Transform; readonly translator: Transform };
   readonly aggregateFrames: (frames: readonly string[]) => Result<AggregateOutcome, ProxyError>;
-  readonly renderUpstreamError: (status: number, detail: string, headers: Headers) => UpstreamError;
+  readonly renderUpstreamError: (status: number, detail: string, headers: Headers) => RenderedError;
   readonly limitKey?: LimitContext;
   readonly onUpstreamFailure?: UpstreamFailureObserver | undefined;
+  readonly handOff?: HandOff | undefined;
   readonly proxyErrorHeaders?: (kind: ProxyError["kind"]) => Record<string, string> | undefined;
   readonly redirect: "follow" | "error";
   readonly abortOnResponseTimeout?: true;
   readonly logUpstreamErrorType?: true;
-  readonly renderJsonResponse?: (detail: string) => UpstreamError;
+  readonly renderJsonResponse?: (detail: string) => RenderedError;
 }
 
-type ReplyError = (error: ProxyError) => void;
+type Refusal = { readonly source: "inference" | "prepare" };
+type ReplyError = (error: ProxyError, reason?: LegOutcome["reason"]) => void;
+type ReplyRenderedError = (error: RenderedError, mapped?: LegOutcome) => void;
 export type FramePipeline = readonly [Readable, Transform, Transform];
 type RunnerErrorOptions = Pick<TranslatedLegOptions<unknown>, "name" | "renderRunnerError">;
 export type FrameSinkOptions = Pick<TranslatedLegOptions<unknown>, "name" | "logger" | "model" | "maxAggregateBytes" | "renderRunnerError"> & {
@@ -89,6 +92,35 @@ export type FrameSinkOptions = Pick<TranslatedLegOptions<unknown>, "name" | "log
 type CollectFramesOptions = Pick<FrameSinkOptions, "name" | "maxAggregateBytes" | "renderRunnerError"> &
   Pick<TranslatedLegOptions<unknown>, "aggregateFrames" | "abortOnResponseTimeout" | "countAggregateUtf8Bytes">;
 type LegTimeouts = Pick<TranslatedLegOptions<unknown>, "requestTimeoutMs" | "streamIdleTimeoutMs">;
+
+const signInFailure = (reason: LegOutcome["reason"], error: ProxyError): LegOutcome =>
+  ({ kind: "sign_in_failed", reason, error });
+
+const credentialFailureReason = (error: ProxyError, lastRefusal: Refusal | undefined): LegOutcome["reason"] | undefined => {
+  if (error.kind !== "auth") return;
+  switch (error.cause) {
+    case "credential_missing":
+    case "credential_expired":
+      return error.cause;
+    case "credential_refused":
+      return lastRefusal?.source === "inference" ? "upstream_auth" : undefined;
+    case undefined:
+      return;
+    default: {
+      const unhandled: never = error.cause;
+      void unhandled;
+      return;
+    }
+  }
+};
+
+const respondLegError = (res: ServerResponse, error: RenderedError, handOff?: HandOff, mapped?: LegOutcome): LegOutcome | undefined => {
+  if (res.headersSent || res.destroyed || res.writableEnded) return;
+  if (mapped !== undefined && handOff?.mode === "take") return mapped;
+  const message = mapped !== undefined && handOff?.mode === "report" ? `${error.message} ${handOff.note}` : error.message;
+  respondJson(res, error.status, toAnthropicErrorBody(error.type, message), error.headers);
+  return handOff === undefined ? undefined : mapped;
+};
 
 const runnerError = (options: RunnerErrorOptions, error: ProxyError, diagnostic?: string): ProxyError =>
   options.renderRunnerError?.(error, diagnostic) ?? error;
@@ -133,11 +165,12 @@ const waitForAuthStep = async <C, T, E>(res: ServerResponse, options: Translated
 };
 
 const waitForCredential = async <C>(res: ServerResponse, options: TranslatedLegOptions<C>,
-  start: () => Promise<Result<C, ProxyError>>, signal: AbortSignal, replyError: ReplyError): Promise<{ readonly value: C } | undefined> => {
+  start: () => Promise<Result<C, ProxyError>>, signal: AbortSignal, replyError: ReplyError,
+  lastRefusal?: Refusal): Promise<{ readonly value: C } | undefined> => {
   const result = await waitForAuthStep(res, options, start, signal, replyError, errorName);
   if (result === undefined) return;
   if (result.ok) return result;
-  replyError(result.error);
+  replyError(result.error, options.handOff === undefined ? undefined : credentialFailureReason(result.error, lastRefusal));
 };
 
 /** Return unauthorized only for a local preparation step. An HTTP 401 keeps its response. */
@@ -197,14 +230,15 @@ const requestUpstream = async <C>(res: ServerResponse, options: TranslatedLegOpt
     if (response !== "unauthorized" && response.body !== null) {
       await abortable(response.body.cancel(), signal).catch(() => undefined);
     }
+    const lastRefusal: Refusal = { source: response === "unauthorized" ? "prepare" : "inference" };
     // The refresh gets the request signal for its waits only, so a sent refresh still completes and is saved.
-    const refreshed = await waitForCredential(res, options, () => auth.forceRefresh(signal, credential), signal, replyError);
+    const refreshed = await waitForCredential(res, options, () => auth.forceRefresh(signal, credential), signal, replyError, lastRefusal);
     if (refreshed === undefined) return;
     credential = refreshed.value;
   }
   // The last attempt must return a response or report an error.
   logger.log("error", events.retryBoundViolated, { model });
-  respondJson(res, 500, toAnthropicErrorBody("api_error", `${name} internal error`));
+  replyError({ kind: "upstream", status: 500, message: `${name} internal error` });
 };
 
 const peekErrorBody = (response: Response, signal: AbortSignal): Promise<BoundedText> =>
@@ -219,13 +253,21 @@ const classifyUpstreamErrorType = (detail: string): LoggedUpstreamErrorType => {
   return type.success ? type.data : "other";
 };
 
-const relayUpstreamError = async <C>(res: ServerResponse, options: TranslatedLegOptions<C>, upstream: Response,
-  signal: AbortSignal, replyError: ReplyError): Promise<void> => {
+const handOffHeaders = (headers: Headers): Headers => {
+  const retryAfter = headers.get("retry-after");
+  return new Headers(retryAfter !== null && /^\d{1,6}$/.test(retryAfter) ? { "retry-after": retryAfter } : undefined);
+};
+
+const relayUpstreamError = async <C>(options: TranslatedLegOptions<C>, upstream: Response,
+  signal: AbortSignal, replyError: ReplyError, replyRenderedError: ReplyRenderedError): Promise<void> => {
   const { logger, limitKey, events, model, onUpstreamFailure } = options;
-  const body = options.abortOnResponseTimeout ? await peekErrorBody(upstream, signal)
-    : await readBoundedBody(upstream.body, ERROR_BODY_PEEK_BYTES);
+  const mapped = options.handOff !== undefined && upstream.status === 401;
+  // The mapped reply needs no body detail. Do not wait for upstream cancellation.
+  if (mapped) void upstream.body?.cancel().catch(() => undefined);
+  const body = mapped ? { text: "", complete: false, truncated: false }
+    : await (options.abortOnResponseTimeout ? peekErrorBody(upstream, signal) : readBoundedBody(upstream.body, ERROR_BODY_PEEK_BYTES));
   const detail = body.text;
-  if (options.abortOnResponseTimeout && signal.aborted) {
+  if ((mapped || options.abortOnResponseTimeout) && signal.aborted) {
     replyError(timeoutError(options));
     return;
   }
@@ -246,8 +288,8 @@ const relayUpstreamError = async <C>(res: ServerResponse, options: TranslatedLeg
     model, status: upstream.status,
     ...(options.logUpstreamErrorType ? { upstreamErrorType: classifyUpstreamErrorType(detail) } : {}),
   });
-  const error = options.renderUpstreamError(upstream.status, detail, upstream.headers);
-  respondJson(res, error.status, toAnthropicErrorBody(error.type, error.message), error.headers);
+  const error = options.renderUpstreamError(upstream.status, detail, mapped ? handOffHeaders(upstream.headers) : upstream.headers);
+  replyRenderedError(error, mapped ? signInFailure("upstream_auth", { kind: "auth", message: error.message }) : undefined);
 };
 
 const streamFailure = (options: RunnerErrorOptions, signal: AbortSignal): ProxyError =>
@@ -299,7 +341,7 @@ export const collectFrames = async (res: ServerResponse, options: CollectFramesO
   if (!aggregated.ok) {
     replyError(aggregated.error);
   } else if (aggregated.value.kind === "error") {
-    respondJson(res, 502, toAnthropicErrorBody(aggregated.value.errorType, aggregated.value.message));
+    respondLegError(res, { status: 502, type: aggregated.value.errorType, message: aggregated.value.message });
   } else {
     respondJson(res, 200, JSON.stringify(aggregated.value.message));
   }
@@ -331,14 +373,20 @@ export const withLegLifecycle = async <T>(res: ServerResponse, options: LegTimeo
   }
 };
 
-export const runTranslatedLeg = async <C>(res: ServerResponse, options: TranslatedLegOptions<C>): Promise<void> => {
-  const replyError: ReplyError = (error) => respondProxyError(res, error, options.proxyErrorHeaders?.(error.kind));
-  await withLegLifecycle(res, options, async (signal, resetIdle) => {
+export const runTranslatedLeg = async <C>(res: ServerResponse, options: TranslatedLegOptions<C>): Promise<LegOutcome | undefined> => {
+  return withLegLifecycle(res, options, async (signal, resetIdle) => {
+    let outcome: LegOutcome | undefined;
+    const replyRenderedError: ReplyRenderedError = (error, mapped) => {
+      outcome = respondLegError(res, error, options.handOff, mapped);
+    };
+    const replyError: ReplyError = (error, reason) => replyRenderedError({
+      ...proxyErrorToAnthropic(error), message: error.message, headers: options.proxyErrorHeaders?.(error.kind),
+    }, reason === undefined ? undefined : signInFailure(reason, error));
     const upstream = await requestUpstream(res, options, signal, replyError);
-    if (upstream === undefined) return;
+    if (upstream === undefined) return outcome;
     if (!upstream.ok) {
-      await relayUpstreamError(res, options, upstream, signal, replyError);
-      return;
+      await relayUpstreamError(options, upstream, signal, replyError, replyRenderedError);
+      return outcome;
     }
     if (upstream.body === null) {
       replyError(runnerError(options, { kind: "upstream", message: `${options.name} upstream returned an empty body` }));
@@ -351,7 +399,7 @@ export const runTranslatedLeg = async <C>(res: ServerResponse, options: Translat
         return;
       }
       const error = options.renderJsonResponse(detail);
-      respondJson(res, error.status, toAnthropicErrorBody(error.type, error.message), error.headers);
+      replyRenderedError(error);
       return;
     }
     const { parser, translator } = options.createTranslator();
@@ -363,5 +411,6 @@ export const runTranslatedLeg = async <C>(res: ServerResponse, options: Translat
     const streams = [bodyStream, parser, translator] as const;
     if (options.wantStream) await streamFrames(res, options, streams, signal);
     else await collectFrames(res, options, streams, signal, replyError);
+    return undefined;
   });
 };

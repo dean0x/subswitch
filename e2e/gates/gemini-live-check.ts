@@ -201,7 +201,7 @@ async function openSite(mode: Site["mode"], scratch: string, wrapDryFetch?: Wrap
 }
 
 const refusalHandler: ProviderHandler = {
-  async handleMessages(_req, res) { refuseReply(res); },
+  async handleMessages(_req, res) { refuseReply(res); return undefined; },
   handleCountTokens(_req, res) { refuseReply(res); },
 };
 const CLAUDE_PATHS = new Set(["/v1/messages", "/v1/messages/count_tokens"]);
@@ -272,7 +272,7 @@ function openProxy(site: Site, ledger: Ledger, rows: ModelRow[], readOutput: str
   let end = performance.now() + PROBE_MS;
   const gemini: ProviderHandler = {
     ...handler,
-    async handleMessages(req, res, raw, parsed, model) {
+    async handleMessages(req, res, raw, parsed, model, options) {
       const body = isPlainObject(parsed) ? parsed : {};
       const requested = OutputCount.safeParse(body["max_tokens"]);
       const row = rows.find((item) => item.model === model);
@@ -306,7 +306,7 @@ function openProxy(site: Site, ledger: Ledger, rows: ModelRow[], readOutput: str
         if (!row.statusClasses.includes(status)) row.statusClasses.push(status);
         if (failed) row.errorReplies++;
       });
-      await budget.run(scope, () => handler.handleMessages(req, res, raw, parsed, model));
+      return budget.run(scope, () => handler.handleMessages(req, res, raw, parsed, model, options));
     },
   };
   const proxy = createProxyServer({ ...deps.value, providers: {

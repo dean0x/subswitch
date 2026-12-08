@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { IncomingMessage, ServerResponse } from "node:http";
+import { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
 import { loadConfig } from "../../src/config.js";
+import { ok } from "../../src/result.js";
+import { buildTestDeps } from "../helpers/server-deps.js";
 import { nativeCredential } from "../fixtures/native-profile.js";
 import { messageFrames, nativeEvents } from "../fixtures/native-messages.js";
 import {
@@ -43,6 +47,60 @@ const assertError = async (reply: Response, status: number, error: { type: strin
 };
 
 const events = (body: string): unknown[] => body.split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)));
+
+for (const scenario of ["same bearer", "replacement bearer", "inference refusal"] as const) {
+  it(`TP-68: distinguishes a Gemini bootstrap 401 from inference (${scenario})`, async (t) => {
+    const inference = scenario === "inference refusal";
+    const fake = await startGeminiFake(t, (_req, res) => res.writeHead(401).end(), inference ? undefined
+      : (_req, res) => res.writeHead(401).end());
+    const loaded = loadConfig({ configPath: "inline-gemini.json",
+      readFile: () => JSON.stringify({ providers: { gemini: geminiTestProvider } }) });
+    assert.ok(loaded.ok);
+    const { reader } = fake.deps;
+    const replacement = Buffer.from(JSON.stringify({ token: {
+      access_token: `replacement-${fake.access}`, refresh_token: fake.refresh, expiry: "2099-01-01T00:00:00Z",
+    } })).toString("base64");
+    const readSecret = t.mock.fn<typeof reader.readSecret>((...args) => reader.readSecret(...args));
+    if (scenario === "replacement bearer") readSecret.mock.mockImplementationOnce(async () => ok(`go-keyring-base64:${replacement}`), 1);
+    const deps = buildTestDeps(loaded.value.config, { log() {} }, { providerDeps: {
+      gemini: { ...fake.deps, reader: { probe: reader.probe, readSecret } },
+    } });
+    assert.ok(deps.ok);
+    const { providers, shutdownProviders } = deps.value;
+    t.after(shutdownProviders);
+    const send = async () => {
+      const parsed = { model: GEMINI_TEST_MODEL, max_tokens: 16, messages: [hello] };
+      const req = new IncomingMessage(new Socket());
+      const res = new ServerResponse(req);
+      const end = t.mock.method(res, "end");
+      const outcome = await providers.gemini.handleMessages(req, res, Buffer.from(JSON.stringify(parsed)), parsed,
+        "fixture-target", { handOff: { mode: "take" } });
+      return { outcome, res, body: end.mock.calls[0]?.arguments[0] };
+    };
+
+    const first = await send();
+    assert.equal(readSecret.mock.callCount(), 2);
+    if (inference) {
+      assert.equal(first.outcome?.reason, "upstream_auth");
+      assert.equal(first.res.headersSent, false);
+      assert.equal(first.body, undefined);
+      assert.deepEqual(fake.fetches.map(({ url }) => url), [BOOTSTRAP, GENERATE]);
+    } else {
+      assert.equal(first.outcome, undefined);
+      assert.equal(first.res.statusCode, 401);
+      assert.equal(first.body, '{"type":"error","error":{"type":"authentication_error","message":"The Gemini sign-in is not usable. Sign in again with `agy` in your own Terminal."}}');
+      assert.deepEqual(fake.fetches.map(({ url }) => url), scenario === "same bearer" ? [BOOTSTRAP] : [BOOTSTRAP, BOOTSTRAP]);
+      if (scenario === "same bearer") {
+        const next = await send();
+        assert.equal(next.outcome, undefined);
+        assert.equal(next.res.statusCode, 401);
+        assert.equal(next.body, first.body);
+        assert.equal(readSecret.mock.callCount(), 2);
+        assert.deepEqual(fake.fetches.map(({ url }) => url), [BOOTSTRAP]);
+      }
+    }
+  });
+}
 
 it("TP-28: maps Gemini text to Anthropic SSE and to one Messages reply", async (t) => {
   const fake = await startGeminiFake(t, textReply);

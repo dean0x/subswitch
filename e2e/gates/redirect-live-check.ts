@@ -286,12 +286,12 @@ function probeServer(deps: ServerDeps, probe: Probe, counts: Counts): Server {
     probe.relay.refused[reason] += 1;
     respondJson(res, 400, toAnthropicErrorBody("invalid_request_error", "The redirect probe refused the request."));
   };
-  const blocked: ProviderHandler = { handleMessages: async (_req, res) => deny(res, "provider"),
+  const blocked: ProviderHandler = { handleMessages: async (_req, res) => { deny(res, "provider"); return undefined; },
     handleCountTokens: (_req, res) => deny(res, "provider") };
   const codex = deps.providers.codex;
   const server = createProxyServer({ ...deps, forwardAnthropic: anthropicStub(() => { counts.stubReplies += 1; },
     "Redirect probe", "The redirect probe does not use this endpoint."), providers: {
-    codex: { ...codex, async handleMessages(req, res, raw, parsed, model) {
+    codex: { ...codex, async handleMessages(req, res, raw, parsed, model, options) {
       if (req.headers.authorization !== `Bearer ${probe.localAuth}`) { deny(res, "auth"); return; }
       if (model !== TARGET) { deny(res, "model"); return; }
       const verdict = probe.identify(parsed);
@@ -302,7 +302,7 @@ function probeServer(deps: ServerDeps, probe: Probe, counts: Counts): Server {
         return;
       }
       probe.observe(res, verdict.turn);
-      await codex.handleMessages(req, res, raw, parsed, model);
+      return codex.handleMessages(req, res, raw, parsed, model, options);
     } }, together: blocked, kimi: blocked, gemini: blocked, cursor: blocked,
   } });
   server.prependListener("request", (req: IncomingMessage) => {

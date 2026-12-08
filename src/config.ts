@@ -12,6 +12,7 @@ import {
 import { claudeModel, displayModelName, validClaudeAlias } from "./claude-models.js";
 import { AccessProfilesSchema, RoutesSchema, validateExplicitConfig } from "./routing/routing-config.js";
 import type { AccessProfile, RoutePolicy } from "./routing/routing-types.js";
+import { objectMembers } from "./json-members.js";
 import { ownValue } from "./plain-object.js";
 import { TOGETHER_API_KEY_ENV, TOGETHER_KEYCHAIN_SERVICE } from "./together-auth.js";
 import { TOGETHER_DEFAULT_OUTPUT_CAP } from "./together-request.js";
@@ -246,6 +247,39 @@ const ModelRedirectsSchema = z.unknown().superRefine((raw, ctx) => {
     }
   }
 }).default({});
+
+const MAX_AUTH_FALLBACKS = 64;
+const AUTH_FALLBACK_KEY = /^[A-Za-z0-9][A-Za-z0-9._\[\]/:-]{0,127}$/;
+const AuthFallbackEntrySchema = z.strictObject({
+  claudeModel: z.string().min(1).max(200),
+}).readonly();
+const AuthFallbackRecordSchema = z.record(z.string(), AuthFallbackEntrySchema).readonly();
+
+const AuthFallbacksSchema = z.unknown().transform((raw, ctx) => {
+  if (!isPlainObject(raw)) {
+    ctx.addIssue({ code: "custom", message: "must be an object" });
+    return z.NEVER;
+  }
+  // Check raw keys before Zod drops an own __proto__ key.
+  const keys = Object.keys(raw);
+  if (keys.length > MAX_AUTH_FALLBACKS) {
+    ctx.addIssue({ code: "custom", message: `at most ${MAX_AUTH_FALLBACKS} entries are allowed` });
+    return z.NEVER;
+  }
+  if (keys.some(key => !AUTH_FALLBACK_KEY.test(key))) {
+    ctx.addIssue({ code: "custom", message: "each source must start with an ASCII letter or digit and use at most 128 characters from A-Z, a-z, 0-9, '.', '_', '[', ']', '/', ':', '-'" });
+    return z.NEVER;
+  }
+  const parsed = AuthFallbackRecordSchema.safeParse(raw);
+  if (!parsed.success) {
+    // Report the entry contract without copying its keys or values.
+    ctx.addIssue({ code: "custom", message: "each entry must contain only claudeModel, a string of 1 to 200 characters" });
+    return z.NEVER;
+  }
+  return parsed.data;
+}).prefault({});
+
+export type AuthFallbackConfig = z.output<typeof AuthFallbackEntrySchema>;
 
 const CodexProviderSchema = z
   .strictObject({
@@ -566,6 +600,7 @@ const FileConfigSchema = z.strictObject({
   accessProfiles: AccessProfilesSchema,
   routes: RoutesSchema,
   modelRedirects: ModelRedirectsSchema,
+  authFallbacks: AuthFallbacksSchema,
   hints: HintsSchema,
   port: z.number().int().min(1).max(65535).default(DEFAULT_PORT),
   logLevel: z.enum(["debug", "info", "warn", "error"]).default("info"),
@@ -638,7 +673,9 @@ interface ProviderConfigShape {
   readonly cursor: CursorProviderConfig;
 }
 
-export type TogetherProviderConfig = Readonly<Omit<z.infer<typeof TogetherProviderSchema>, "kind">>;
+export type TogetherProviderConfig = Readonly<Omit<z.infer<typeof TogetherProviderSchema>, "kind">> & {
+  readonly optedIn: boolean;
+};
 
 /**
  * The Kimi settings. `authFile` is tilde-expanded and checked at load. `optedIn` is true
@@ -676,6 +713,9 @@ export interface Config {
   readonly accessProfiles?: Readonly<Record<string, AccessProfile>>;
   readonly routes?: Readonly<Record<string, RoutePolicy>>;
   readonly modelRedirects: Readonly<Record<string, ModelRedirectConfig>>;
+  readonly authFallbacks: Readonly<Record<string, AuthFallbackConfig>>;
+  /** Decoded authFallbacks keys in source byte order. */
+  readonly authFallbackOrder: readonly string[];
   readonly hints?: Readonly<NonNullable<FileConfig["hints"]>>;
   readonly port: number;
   readonly logLevel: LogLevel;
@@ -1107,7 +1147,7 @@ const PROVIDER_RESOLVERS: {
     maxAggregateBytes: file.maxAggregateBytes,
     allowInsecureBaseUrl: file.allowInsecureBaseUrl,
   }),
-  together: ({ kind: _kind, ...file }) => file,
+  together: ({ kind: _kind, ...file }, optedIn) => ({ ...file, optedIn }),
   kimi: (file, optedIn) => ({
     region: file.region,
     authFile: file.authFile,
@@ -1138,9 +1178,12 @@ const PROVIDER_RESOLVERS: {
  * `configuredProviders` is the set from detectConfiguredProviders, the one owner of
  * "the block is in the file". A provider's `optedIn` comes only from this set.
  */
-export const resolveConfig = (file: FileConfig, configuredProviders: ReadonlySet<ProviderId>): Config => ({
+export const resolveConfig = (file: FileConfig, configuredProviders: ReadonlySet<ProviderId>,
+  authFallbackOrder: readonly string[]): Config => ({
   ...(file.configVersion === 2 ? { configVersion: 2 as const, accessProfiles: file.accessProfiles, routes: file.routes } : {}),
   modelRedirects: file.modelRedirects,
+  authFallbacks: file.authFallbacks,
+  authFallbackOrder,
   ...(file.hints === undefined ? {} : { hints: { ...file.hints } }),
   port: file.port,
   logLevel: file.logLevel,
@@ -1315,8 +1358,8 @@ const detectConfiguredProviders = (raw: unknown): ReadonlySet<ProviderId> => {
 
 /**
  * Dotted keys that a project `subswitch.config.json` can not set: explicit profiles
- * and routes, model redirects, hints, the whole Together block (it selects a paid key and its host), the whole
- * Kimi block (its presence turns on a sign-in route, and it selects the region, the
+ * and routes, model redirects, auth fallbacks, hints, the whole Together block (it selects a paid key and its host),
+ * the whole Kimi block (its presence turns on a sign-in route, and it selects the region, the
  * credential file and the hosts), the whole Gemini and Cursor blocks (their presence turns on a sign-in
  * route), every sign-in address, every key that selects a credential file or folder, and every
  * `allowInsecureBaseUrl` opt-in. Only the user configuration or a
@@ -1331,6 +1374,7 @@ const PROJECT_REFUSED_KEYS: readonly string[] = [
   "accessProfiles",
   "routes",
   "modelRedirects",
+  "authFallbacks",
   "hints",
   "providers.together",
   "providers.kimi",
@@ -1369,6 +1413,29 @@ function readConfigText(path: string, readFile: LoadConfigOptions["readFile"]): 
   }
 }
 
+const readAuthFallbackOrder = (text: string | undefined, fallbacks: Config["authFallbacks"]): Result<readonly string[], string> => {
+  const mismatch = "authFallbacks source keys do not match the parsed table";
+  const remaining = new Set(Object.keys(fallbacks));
+  if (text === undefined) return remaining.size === 0 ? ok([]) : err(mismatch);
+  const bytes = Buffer.from(text);
+  const root = objectMembers(bytes, 0);
+  if (!root.ok) return err(mismatch);
+  // Match JSON.parse's last value for a repeated top-level field.
+  const table = root.value.findLast(({ key }) => key === "authFallbacks");
+  if (table === undefined) return err(mismatch);
+  const members = objectMembers(bytes, table.value.start);
+  if (!members.ok) return err(mismatch);
+
+  const order: string[] = [];
+  for (const { key } of members.value) {
+    if (!remaining.delete(key)) {
+      return err(Object.hasOwn(fallbacks, key) ? "authFallbacks has a repeated source key" : mismatch);
+    }
+    order.push(key);
+  }
+  return remaining.size === 0 ? ok(order) : err(mismatch);
+};
+
 export const explicitAliasConflicts = (config: Config): string[] => Object.keys(config.routes ?? {})
   .filter(name => Object.hasOwn(config.providers.codex.aliases, name) || Object.hasOwn(config.codexIngress.claude.aliases, name))
   .map(name => `${name}: conflicting legacy/explicit declaration; remove the legacy alias to migrate`);
@@ -1403,8 +1470,8 @@ export const routingNameCollisions = (config: Config): readonly string[] => {
  *   2. `SUBSWITCH_CONFIG` env var (tilde-expanded)
  *   3. implicit user config merged under `<cwd>/subswitch.config.json` (permitted project fields win)
  *
- * Profiles, routes, model redirects, hints, the Together, Kimi, Gemini and Cursor blocks, sign-in addresses, credential
- * file and folder keys, and the `allowInsecureBaseUrl` opt-ins (PROJECT_REFUSED_KEYS) require a user
+ * Profiles, routes, model redirects, auth fallbacks, hints, the Together, Kimi, Gemini and Cursor blocks,
+ * sign-in addresses, credential file and folder keys, and the `allowInsecureBaseUrl` opt-ins (PROJECT_REFUSED_KEYS) require a user
  * or explicit config. Project files that declare any of these keys fail before the
  * merge, even for empty values.
  * With allowProjectPort false, the project port does not participate in the merge.
@@ -1474,6 +1541,7 @@ export const loadConfigCandidate = (options: LoadConfigOptions = {}): Result<Loa
     raw = Object.fromEntries(Object.entries(raw).filter(([key]) => key !== "port"));
   }
   let loadedGlobal: string | undefined;
+  let authFallbackText = isProject ? undefined : file.value;
   if (globalPath !== undefined) {
     const globalFile = readConfigText(globalPath, options.readFile);
     if (!globalFile.ok) {
@@ -1487,6 +1555,7 @@ export const loadConfigCandidate = (options: LoadConfigOptions = {}): Result<Loa
       sources.unshift({ path: globalPath, raw: global });
       if (isPlainObject(raw)) raw = mergeConfigObjects(global, raw);
       loadedGlobal = globalPath;
+      authFallbackText = globalFile.value;
     }
   }
 
@@ -1529,8 +1598,12 @@ export const loadConfigCandidate = (options: LoadConfigOptions = {}): Result<Loa
     });
   }
 
+  const hasAuthFallbacks = isPlainObject(raw) && Object.hasOwn(raw, "authFallbacks");
+  const order = readAuthFallbackOrder(hasAuthFallbacks ? authFallbackText : undefined, parsed.data.authFallbacks);
+  if (!order.ok) return err({ kind: "translate", reason: "schema", message: order.error });
+
   const configuredProviders = detectConfiguredProviders(raw);
-  const config = resolveConfig(parsed.data, configuredProviders);
+  const config = resolveConfig(parsed.data, configuredProviders, order.value);
   return ok({
     config,
     configPaths: sources.map(source => source.path),
