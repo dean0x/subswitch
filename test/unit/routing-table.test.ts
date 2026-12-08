@@ -18,6 +18,7 @@ import {
   type ProviderId,
   type ModelResolution,
 } from "../../src/models.js";
+import { decideRoute } from "../../src/router.js";
 import { emptyAliases } from "../helpers/provider-aliases.js";
 
 // ---------------------------------------------------------------------------
@@ -72,7 +73,7 @@ describe("F2 — family alias resolution", () => {
   for (const [family, id, defaultId] of [
     ["sol", "gpt-6.2-sol", "gpt-6.2-sol"],
     ["astra", "gpt-6.2-astra", "gpt-6.2-astra"],
-    ["terra", "gpt-6.1-terra", "gpt-5.6-terra"],
+    ["terra", "gpt-6.1-terra", "gpt-6.1-terra"],
   ] as const) {
     it(`resolves ${family} and its qualified family to ${defaultId}`, () => {
       const { table } = buildRoutingTable(MODEL_REGISTRY, NO_ALIASES);
@@ -127,10 +128,10 @@ describe("F2 — family alias resolution", () => {
     }
   });
 
-  it("F2: Terra family names retain the existing default while exact IDs stay pinned", () => {
+  it("F2: Terra family names select gpt-6.1-terra and exact IDs stay pinned", () => {
     const { table } = buildRoutingTable(MODEL_REGISTRY, NO_ALIASES);
     for (const [name, expected] of [
-      ["terra", "gpt-5.6-terra"], ["codex:terra", "gpt-5.6-terra"],
+      ["terra", "gpt-6.1-terra"], ["codex:terra", "gpt-6.1-terra"],
       ["gpt-6.1-terra", "gpt-6.1-terra"], ["codex:gpt-6.1-terra", "gpt-6.1-terra"],
       ["gpt-5.6-terra", "gpt-5.6-terra"], ["codex:gpt-5.6-terra", "gpt-5.6-terra"],
     ] as const) {
@@ -256,6 +257,41 @@ describe("Together qualified resolution", () => {
     }
     assert.deepEqual(resolveModel(table, "together:"), { kind: "invalid_qualified" });
   });
+});
+
+describe("Cursor qualified routing", () => {
+  const { table } = buildTable(MODEL_REGISTRY, { "cursor:bad/id": "gpt-6.2-sol" });
+
+  it("requires the qualifier for a base pool model", () => {
+    const path = "/v1/messages";
+    assert.deepEqual(decideRoute("POST", path, resolveModel(table, "cursor:composer-2.5")), {
+      kind: "provider", provider: "cursor", model: "composer-2.5", endpoint: "messages",
+    });
+    assert.deepEqual(decideRoute("POST", path, resolveModel(table, "composer-2.5")), { kind: "anthropic" });
+  });
+
+  for (const id of ["auto", `A0._-${"x".repeat(123)}`]) {
+    it(`routes a valid Cursor id of ${id.length} characters for token count`, () => {
+      assert.deepEqual(decideRoute("POST", "/v1/messages/count_tokens", resolveModel(table, `cursor:${id}`)), {
+        kind: "provider", provider: "cursor", model: id, endpoint: "count_tokens",
+      });
+    });
+  }
+
+  for (const [label, id] of [
+    ["empty", ""],
+    ["leading dash", "-bad"],
+    ["slash", "bad/id"],
+    ["colon", "bad:id"],
+    ["space", "bad id"],
+    ["line break", "bad\n"],
+    ["129 characters", "x".repeat(129)],
+  ]) {
+    it(`refuses a Cursor id with ${label} before any provider route`, () => {
+      const decision = decideRoute("POST", "/v1/messages", resolveModel(table, `cursor:${id}`));
+      assert.deepEqual(decision, { kind: "invalid_qualified" });
+    });
+  }
 });
 
 describe("F5 — qualified resolution and unknown_qualifier discrimination", () => {

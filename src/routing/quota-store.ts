@@ -94,7 +94,7 @@ export class QuotaStore {
     );
   }
 
-  fail(failure: ClassifiedFailure, reservation?: symbol): void {
+  fail(failure: ClassifiedFailure, reservation?: symbol, options?: { readonly preferRetryAt: boolean }): void {
     if (!failure.scope || !["quota", "rate_limit"].includes(failure.kind))
       return;
     if (failure.windows.length > 16)
@@ -110,10 +110,9 @@ export class QuotaStore {
       state.retryConstraint,
       failure.retryAt ?? 0,
     );
-    state.nextRetry = Math.max(
-      now + this.cooldown(state),
-      state.retryConstraint,
-    );
+    state.nextRetry = options?.preferRetryAt === true && failure.retryAt !== undefined
+      ? state.retryConstraint
+      : Math.max(now + this.cooldown(state), state.retryConstraint);
     state.failures++;
     for (const window of failure.windows) {
       if (!this.validWindow(window)) continue;
@@ -205,6 +204,14 @@ export class QuotaStore {
     return "exhausted";
   }
 
+  cooldownUntil(scope: AllowanceScope): number | undefined {
+    return this.scopes.get(scopeKey(scope))?.nextRetry;
+  }
+
+  ownsProbe(scope: AllowanceScope, reservation: symbol): boolean {
+    return this.scopes.get(scopeKey(scope))?.probing === reservation;
+  }
+
   reserve(scope: AllowanceScope, reservation = Symbol("quota-probe")): boolean {
     const readiness = this.readiness(scope);
     if (readiness === "exhausted" || readiness === "probing") return false;
@@ -240,6 +247,7 @@ export class QuotaStore {
     scope: AllowanceScope,
     retryAt?: number,
     reservation?: symbol,
+    maxRetryAt = Infinity,
   ): void {
     const current = this.scopes.get(scopeKey(scope));
     if (
@@ -249,11 +257,8 @@ export class QuotaStore {
       return;
     const state = this.copy(scope),
       now = this.clock.now();
-    state.retryConstraint = Math.max(state.retryConstraint, retryAt ?? 0);
-    state.nextRetry = Math.max(
-      now + this.cooldown(state),
-      state.retryConstraint,
-    );
+    state.retryConstraint = Math.max(state.retryConstraint, Math.min(retryAt ?? 0, maxRetryAt));
+    state.nextRetry = Math.max(Math.min(now + this.cooldown(state), maxRetryAt), state.retryConstraint);
     state.failureAt = now;
     state.failures++;
     state.failureRevision++;

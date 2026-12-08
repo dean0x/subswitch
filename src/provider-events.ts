@@ -46,6 +46,8 @@ export interface ProviderEvents<P extends ProviderId | "claude" | "openai" | "an
   readonly sseEventIgnored: `${P}_sse_event_ignored`;
   /** Cached input-token count from the upstream's terminal usage report. */
   readonly cacheTokens: `${P}_cache_tokens`;
+  readonly usageRecordingDropped: `${P}_usage_recording_dropped`;
+  readonly usageRecordingUnavailable: `${P}_usage_recording_unavailable`;
   /** Truncated conversation-key prefix, for verifying session stability. */
   readonly sessionKey: `${P}_session_key`;
   /** The configured base URL points at a host other than this provider's default. */
@@ -133,6 +135,8 @@ const scopedEvents = <P extends ProviderId | "claude" | "openai" | "anthropic">(
   sseUnparseableData: `${providerId}_sse_unparseable_data`,
   sseEventIgnored: `${providerId}_sse_event_ignored`,
   cacheTokens: `${providerId}_cache_tokens`,
+  usageRecordingDropped: `${providerId}_usage_recording_dropped`,
+  usageRecordingUnavailable: `${providerId}_usage_recording_unavailable`,
   sessionKey: `${providerId}_session_key`,
   baseUrlOverrideDetected: `${providerId}_base_url_override_detected`,
   insecureBaseUrlScheme: `${providerId}_insecure_base_url_scheme`,
@@ -156,12 +160,14 @@ export const OPENAI_EVENTS = {
   compatOverWindowPassthrough: "codex_compat_over_window_passthrough", upstreamTimeout: "openai_upstream_timeout",
 } as const;
 export const ANTHROPIC_EVENTS = scopedEvents("anthropic");
+export const GEMINI_EVENTS = providerEvents("gemini");
 /**
- * Kimi leg events: the provider table, plus the events of the Kimi sign-in store and its
- * renewal. The type pins each added name to the `kimi_` prefix.
+ * Kimi leg events: the provider table, plus local request and sign-in events.
+ * The type pins each added name to the `kimi_` prefix.
  */
 export const KIMI_EVENTS = {
   ...providerEvents("kimi"),
+  requestRejected: "kimi_request_rejected",
   /** Another process held the Kimi CLI lock for the whole lock wait. */
   lockBusy: "kimi_lock_busy",
   /** Subswitch lost its Kimi CLI lock before the renewal was saved. */
@@ -171,3 +177,36 @@ export const KIMI_EVENTS = {
   /** The credential wait ended before a credential was ready: the request ended, or the wait timed out. */
   credentialWaitEnded: "kimi_credential_wait_ended",
 } as const satisfies Readonly<Record<string, `kimi_${string}`>>;
+
+/** Cursor leg events: shared leg names and one fixed name per local failure. */
+export const CURSOR_EVENTS = {
+  ...providerEvents("cursor"),
+  modelNotInPool: "cursor_model_not_in_pool",
+  badModelId: "cursor_bad_model_id",
+  binaryMissing: "cursor_binary_missing",
+  historyMismatch: "cursor_history_mismatch",
+  historyUnusable: "cursor_history_unusable",
+  toolResultsMismatch: "cursor_tool_results_mismatch",
+  systemTextChanged: "cursor_system_text_changed",
+  toolListChanged: "cursor_tool_list_changed",
+  busyChat: "cursor_busy_chat",
+  concurrentRunsExceeded: "cursor_concurrent_runs_exceeded",
+  conversationTokensExceeded: "cursor_conversation_tokens_exceeded",
+  unknownModel: "cursor_unknown_model",
+  runFailed: "cursor_run_failed",
+  timeout: "cursor_timeout",
+  signInSource: "cursor_sign_in_source",
+  toolNotAllowed: "cursor_tool_not_allowed",
+  builtinResultNotDenied: "cursor_builtin_result_not_denied",
+  deniedBuiltinLimit: "cursor_denied_builtin_limit",
+  preflightFailed: "cursor_preflight_failed",
+  stateFolder: "cursor_state_folder",
+  mcpEntryMissing: "cursor_mcp_entry_missing",
+  inputOverCap: "cursor_input_over_cap",
+  invalidRequest: "cursor_invalid_request",
+  forcedToolChoice: "cursor_forced_tool_choice",
+  stopSequencesUnsupported: "cursor_stop_sequences_unsupported",
+  imageUnsupported: "cursor_image_unsupported",
+  documentUnsupported: "cursor_document_unsupported",
+  relayShuttingDown: "cursor_relay_shutting_down",
+} as const satisfies Readonly<Record<string, `cursor_${string}`>>;

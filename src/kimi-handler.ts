@@ -14,6 +14,7 @@ import type { KimiProviderConfig } from "./config.js";
 import { deriveConversationKey } from "./conversation-key.js";
 import { upstreamStatusToAnthropicError } from "./errors.js";
 import { kimiIdentityHeaders } from "./kimi-constants.js";
+import { KIMI_FORCED_TOOL_CHOICE } from "./kimi-errors.js";
 import type { KimiAuth } from "./kimi-native-auth.js";
 import { buildKimiRequest, isKimiThinkingBlock, type KimiThinkingBlock } from "./kimi-request.js";
 import { createKimiSseTranslator, KIMI_REPLY_ERRORS } from "./kimi-stream.js";
@@ -37,7 +38,7 @@ export interface KimiHandlerDeps {
 const ANTHROPIC_VERSION = "2023-06-01";
 /**
  * The anthropic-beta values that Kimi gets. The list starts empty. A value joins it only
- * after a live check on Kimi. A client beta value never reaches Kimi.
+ * after a live check shows that Kimi accepts it. A client beta value never reaches Kimi.
  */
 const KIMI_ANTHROPIC_BETA: readonly string[] = [];
 const RETRY_AFTER = /^\d{1,6}$/;
@@ -72,23 +73,30 @@ export const createKimiHandler = (deps: KimiHandlerDeps): ProviderHandler => {
   const putThinking = (key: string, blocks: readonly KimiThinkingBlock[]): void => cache.put(key, blocks);
 
   return {
-    async handleMessages(_req, res, _rawBody, parsedBody, canonicalModel) {
+    async handleMessages(_req, res, _rawBody, parsedBody, canonicalModel, options) {
       const parsed = AnthropicRequestSchema.safeParse(parsedBody);
       if (!parsed.success) {
         respondProxyError(res, { kind: "translate", message: "request body is not a valid messages request" });
         return;
       }
+      const model = options?.logLabel ?? parsed.data.model;
+      if (parsed.data.tool_choice?.["type"] === "tool") {
+        const { code, event, error } = KIMI_FORCED_TOOL_CHOICE;
+        logger.log("warn", event, { model, errorCode: code });
+        respondProxyError(res, error);
+        return;
+      }
       const request = { ...parsed.data, model: canonicalModel };
-      const model = parsed.data.model;
       const conversationKey = deriveConversationKey(request);
       const body = buildKimiRequest(request, { model: canonicalModel, getThinking, ...(conversationKey === undefined ? {} : { conversationKey }) });
 
       let diagnostics: ReturnType<typeof createKimiSseTranslator>["diagnostics"] | undefined;
-      await runTranslatedLeg(res, {
+      const outcome = await runTranslatedLeg(res, {
+        handOff: options?.handOff,
         url, name: "Kimi", model, body, wantStream: request.stream === true,
         requestTimeoutMs: provider.requestTimeoutMs, streamIdleTimeoutMs: provider.streamIdleTimeoutMs,
         maxAggregateBytes: provider.maxAggregateBytes, logger, events: KIMI_EVENTS, auth, fetchImpl,
-        redirect: "error", abortOnResponseTimeout: true,
+        redirect: "error", abortOnResponseTimeout: true, logUpstreamErrorType: true,
         buildHeaders: (credential) => kimiHeaders(auth.deviceId, credential),
         renderUpstreamError,
         renderJsonResponse: () => ({ status: 502, type: "api_error", message: "Kimi returned a JSON reply to a stream request." }),
@@ -103,6 +111,7 @@ export const createKimiHandler = (deps: KimiHandlerDeps): ProviderHandler => {
         aggregateFrames: (frames) => aggregateFrames(frames, "kimi"),
       });
       for (const warning of diagnostics?.().warnings ?? []) logger.log("warn", KIMI_EVENTS.translateWarning, { model, errorCode: warning });
+      return outcome;
     },
     handleCountTokens(_req, res, rawBody) {
       respondJson(res, 200, JSON.stringify({ input_tokens: estimateTokens(rawBody) }));

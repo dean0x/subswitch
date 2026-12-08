@@ -1,11 +1,21 @@
 #!/usr/bin/env node
 import { CLIENT_IDS, parseClientSelection, selectedClients, type ClientId, type ClientSelection as Client } from "./clients.js";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { createColors } from "picocolors";
-import { type Config, withCredential, type CredentialKindTable, type LoadConfigResult, aliasesByProvider, enumerateDestinations, loadConfig, providerConfigFor, DEFAULT_PORT } from "./config.js";
-import { liveKimiStoreDeps, liveTogetherKeyReaderDeps, buildDeps, createProxyServer, listenServer } from "./server.js";
+import { type Config, type LoadConfigResult, aliasesByProvider, enumerateDestinations, loadConfig, providerConfigFor, resolveConfigCandidates, DEFAULT_PORT } from "./config.js";
+import { prepareConfigReload, type ConfigReloadSource, type PreparedConfigReload } from "./config-reload.js";
+import { cursorPolicy, formatProviderBanner, formatRedirectBanner, modelProviderRows, modelRedirectRows } from "./cli-report.js";
+import { liveCursorCommandDeps, liveDoctorJsonDeps, liveGeminiDeps, liveKimiStoreDeps, liveTogetherKeyReaderDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
+import { CURSOR_ERRORS } from "./cursor-errors.js";
+import { CURSOR_MODEL_QUALIFIER, CURSOR_POOL_MODEL_IDS } from "./cursor-models.js";
+import { readCursorModels } from "./cursor-runner.js";
+import { noopLogger } from "./logger.js";
 import { runDoctor, makeLiveHttpGet, makeLiveTlsConnect, makeLiveListAgentFiles, makeLiveReadTextFile } from "./doctor.js";
+import { runDoctorJson } from "./doctor-json.js";
 import {
   runInitInteractive,
   runInitNonInteractive,
@@ -23,11 +33,18 @@ import { claudeModelRows } from "./claude-models.js";
 import { routingDiscovery } from "./routing/routing-discovery.js";
 import { runAction } from "./run-action.js";
 import { publishActionControl } from "./routing/action-control.js";
-import { createConsoleLogger } from "./logger.js";
+import { detachRelay } from "./relay-detach.js";
+import { runLaunchctl, spawnRelay } from "./relay-exec.js";
+import { checkServiceParents, installService, loadServiceConfig, uninstallService, type ServiceDeps } from "./relay-service.js";
+import { createRelayLogger, truncateLaunchdStderr, writeFatalLineSync, writeStopLineSync, type RelayLogMode, type RelayStopFields } from "./relay-log.js";
+import { classifyRelay, createRelayNonce, ensureRelayFolder, publishRelayRecord, readRelayRecord, readStopRequest, relayFolder, removeOwnRelayRecord, requestLoopbackHealth } from "./relay-record.js";
+import { stopRelay } from "./relay-stop.js";
+import { appendRotatingPrivateFile } from "./private-file.js";
 import { LimitRecorder, limitDirectory, withLimitRecorder, readLimitObservations } from "./limit-recorder.js";
 import { settleNativeRefreshes } from "./native-auth-coordination.js";
 
 const SHUTDOWN_GRACE_MS = 5000;
+const STOP_REQUEST_MAX_AGE_MS = 40_000;
 // Allow at least the full Kimi renewal deadline (20 s), including write-back.
 const NATIVE_REFRESH_SHUTDOWN_MS = 25_000;
 
@@ -56,7 +73,11 @@ Usage: subswitch [command] [flags]
 
 Commands:
   serve     Start the proxy (default command)
+  stop      Stop a verified local relay
+  service install     Install the macOS login service
+  service uninstall   Remove the macOS login service
   doctor    Check config, subscription auth, and network reachability
+            --json   Report local provider sign-in as JSON. Do not use with --client.
   init      Interactive setup — wires the selected client(s)
   models    Show effective alias table (registry × aliases)
             --json   Output model registry as JSON (no color, no TTY check)
@@ -73,6 +94,16 @@ Flags (serve):
       --verbose    Set log level to debug for this run
       --quiet      Set log level to warn for this run
       --port <n>   Override listen port (default: ${DEFAULT_PORT})
+      --detach     Start the proxy in its own session and print its PID
+
+Flags (stop):
+      --port <n>   Select the relay port (default: user config port or ${DEFAULT_PORT})
+      --by <label> Add a label to the stop request (1 to 32 lowercase letters,
+                   digits, dots, underscores or dashes)
+
+Flags (service install):
+      --port <n>       Override the config port
+      --config <path>  Use an absolute config path instead of the user config
 
 Flags (init):
   -y, --yes                  Non-interactive mode — use flags + defaults
@@ -110,8 +141,11 @@ Environment:
 type CliCommand =
   | { readonly kind: "help" }
   | { readonly kind: "version" }
-  | { readonly kind: "serve"; readonly verbose: boolean; readonly quiet: boolean; readonly port?: string }
-  | { readonly kind: "doctor"; readonly client: Client }
+  | { readonly kind: "serve"; readonly verbose: boolean; readonly quiet: boolean; readonly detach: boolean; readonly port?: string }
+  | { readonly kind: "stop"; readonly port?: string; readonly label?: string }
+  | { readonly kind: "service"; readonly action: "install"; readonly port?: string; readonly configPath?: string }
+  | { readonly kind: "service"; readonly action: "uninstall" }
+  | { readonly kind: "doctor"; readonly client: Client; readonly json: boolean }
   | { readonly kind: "models"; readonly json: boolean; readonly client: Client; readonly schemaVersion?: 3 }
   | { readonly kind: "limits"; readonly json: boolean; readonly port?: string }
   | { readonly kind: "run-action"; readonly client: ClientId; readonly native: string[]; readonly conversation?: string }
@@ -119,8 +153,11 @@ type CliCommand =
 
 // Flag sets per command — used for per-command validation (A3.19)
 const GLOBAL_FLAGS = new Set(["help", "version"]);
-const SERVE_FLAGS = new Set(["verbose", "quiet", "port"]);
-const DOCTOR_FLAGS = new Set(["client"]);
+const SERVE_FLAGS = new Set(["verbose", "quiet", "port", "detach"]);
+const STOP_FLAGS = new Set(["by", "port"]);
+const SERVICE_INSTALL_FLAGS = new Set(["port", "config"]);
+const SERVICE_UNINSTALL_FLAGS = new Set<string>();
+const DOCTOR_FLAGS = new Set(["client", "json"]);
 const MODELS_FLAGS = new Set(["json", "client", "schema-version"]);
 const LIMITS_FLAGS = new Set(["json", "port"]);
 const INIT_FLAGS = new Set(["yes", "dry-run", "port", "settings-target", "client"]);
@@ -148,6 +185,7 @@ const parseCliArgs = (argv: string[]): { ok: true; value: CliCommand } | { ok: f
         // serve flags
         verbose:           { type: "boolean" },
         quiet:             { type: "boolean" },
+        detach:            { type: "boolean" },
         // init flags
         yes:               { type: "boolean", short: "y" },
         "dry-run":         { type: "boolean" },
@@ -157,6 +195,8 @@ const parseCliArgs = (argv: string[]): { ok: true; value: CliCommand } | { ok: f
         json:              { type: "boolean" },
         client:            { type: "string" },
         "schema-version":  { type: "string" },
+        by:                { type: "string" },
+        config:            { type: "string" },
       },
       allowPositionals: true,
       strict: true,
@@ -170,21 +210,33 @@ const parseCliArgs = (argv: string[]): { ok: true; value: CliCommand } | { ok: f
     if (values.version === true) return { ok: true, value: { kind: "version" } };
 
     const command = positionals[0] ?? "serve";
+    if (command === "doctor" && values.json === true && values.client !== undefined) {
+      return { ok: false, error: { message: "doctor --json does not accept --client" } };
+    }
     const client = parseClientSelection(values.client ?? (command === "doctor" ? "all" : "claude-code"));
     if (!client) return { ok: false, error: { message: `client must be ${CLIENT_IDS.join(", ")}, or all` } };
 
     // Unknown command
-    if (command !== "serve" && command !== "doctor" && command !== "init" && command !== "models" && command !== "limits") {
+    if (command !== "serve" && command !== "stop" && command !== "service" && command !== "doctor" && command !== "init" && command !== "models" && command !== "limits") {
       return {
         ok: false,
         error: { message: `unknown command "${command}" — run \`subswitch --help\` for usage` },
       };
     }
 
+    const serviceAction = positionals[1];
+    if (command === "service" && (positionals.length !== 2 || (serviceAction !== "install" && serviceAction !== "uninstall"))) {
+      return { ok: false, error: { message: "service requires install or uninstall with no extra arguments" } };
+    }
+
     // Per-command flag validation from tokens (A3.19)
     let allowedFlags: Set<string>;
     if (command === "serve") {
       allowedFlags = SERVE_FLAGS;
+    } else if (command === "stop") {
+      allowedFlags = STOP_FLAGS;
+    } else if (command === "service") {
+      allowedFlags = serviceAction === "install" ? SERVICE_INSTALL_FLAGS : SERVICE_UNINSTALL_FLAGS;
     } else if (command === "doctor") {
       allowedFlags = DOCTOR_FLAGS;
     } else if (command === "models") {
@@ -196,6 +248,7 @@ const parseCliArgs = (argv: string[]): { ok: true; value: CliCommand } | { ok: f
     }
 
     if (tokens !== undefined) {
+      let sawStopLabel = false;
       for (const token of tokens) {
         if (token.kind !== "option") continue;
         const flagName = token.name;
@@ -208,7 +261,27 @@ const parseCliArgs = (argv: string[]): { ok: true; value: CliCommand } | { ok: f
             },
           };
         }
+        if (command === "stop" && flagName === "by") {
+          if (sawStopLabel) return { ok: false, error: { message: "stop accepts --by only once" } };
+          sawStopLabel = true;
+        }
       }
+    }
+
+    if (command === "stop") {
+      if (positionals.length > 1) return { ok: false, error: { message: "stop does not take positional arguments" } };
+      return { ok: true, value: { kind: "stop",
+        ...(values.port === undefined ? {} : { port: values.port }),
+        ...(values.by === undefined ? {} : { label: values.by }),
+      } };
+    }
+
+    if (command === "service") {
+      if (serviceAction === "uninstall") return { ok: true, value: { kind: "service", action: "uninstall" } };
+      return { ok: true, value: { kind: "service", action: "install",
+        ...(values.port === undefined ? {} : { port: values.port }),
+        ...(values.config === undefined ? {} : { configPath: values.config }),
+      } };
     }
 
     if (command === "init") {
@@ -236,13 +309,14 @@ const parseCliArgs = (argv: string[]): { ok: true; value: CliCommand } | { ok: f
           kind: "serve",
           verbose: values.verbose === true,
           quiet: values.quiet === true,
+          detach: values.detach === true,
           ...(typeof values.port === "string" ? { port: values.port } : {}),
         },
       };
     }
 
     if (command === "doctor") {
-      return { ok: true, value: { kind: "doctor", client } };
+      return { ok: true, value: { kind: "doctor", client, json: values.json === true } };
     }
     if (command === "limits")
       return { ok: true, value: { kind: "limits", json: values.json === true, ...(typeof values.port === "string" ? { port: values.port } : {}) } };
@@ -274,24 +348,28 @@ const parseCliArgs = (argv: string[]): { ok: true; value: CliCommand } | { ok: f
 // serve
 // ---------------------------------------------------------------------------
 
-const BANNER_HOST: CredentialKindTable<string> = {
-  "api-key": ({ baseUrl }) => new URL(baseUrl).hostname,
-  "oauth-file": ({ baseUrl }) => {
-    try {
-      return new URL(baseUrl).hostname;
-    } catch {
-      return baseUrl;
-    }
-  },
-};
+function serveConfigSource(managedBy: "detach" | "launchd" | undefined): ConfigReloadSource {
+  if (managedBy === "launchd") {
+    const pinned = process.env["SUBSWITCH_CONFIG"] ?? "";
+    const uid = process.getuid?.();
+    return {
+      paths: [pinned],
+      load: parse => loadServiceConfig(pinned, uid, parse),
+      serviceParentsTrusted: path => uid !== undefined && checkServiceParents(path, uid),
+    };
+  }
+  const options = { allowProjectPort: managedBy === undefined, env: { ...process.env }, cwd: process.cwd() };
+  return { paths: resolveConfigCandidates(options).paths, load: parse => parse(options) };
+}
 
 const serve = async (
-  result: LoadConfigResult,
+  reload: PreparedConfigReload,
   verbose: boolean,
   quiet: boolean,
+  mode: RelayLogMode,
   portStr?: string,
 ): Promise<void> => {
-  const { config, configPath, fileFound } = result;
+  const { config, configPath, fileFound } = reload.initial;
 
   // Validate --port if given, with byte-identical wording to init port validation. [F3/F15]
   let effectivePort = config.port;
@@ -316,15 +394,25 @@ const serve = async (
 
   const effectiveConfig = { ...config, logLevel, port: effectivePort };
 
-  const baseLogger = createConsoleLogger(logLevel);
-  const recorder = process.env["SUBSWITCH_LIMIT_RECORDING"] === "0" ? undefined : new LimitRecorder(limitDirectory(effectivePort), baseLogger);
-  const depsResult = buildDeps(effectiveConfig, recorder ? withLimitRecorder(baseLogger, recorder) : baseLogger);
+  const home = homedir();
+  const pid = process.pid;
+  const nonce = createRelayNonce();
+  const relayLog = createRelayLogger({
+    directory: relayFolder(effectivePort, home), minLevel: logLevel, mode,
+    append: (target, lines) => ensureRelayFolder(effectivePort, home).ok
+      ? appendRotatingPrivateFile(target, lines) : Promise.reject(new Error("relay log unavailable")),
+  });
+  const recorder = process.env["SUBSWITCH_LIMIT_RECORDING"] === "0" ? undefined : new LimitRecorder(limitDirectory(effectivePort), relayLog.logger);
+  const logger = recorder ? withLimitRecorder(relayLog.logger, recorder) : relayLog.logger;
+  const depsResult = buildDeps(effectiveConfig, logger, mode === "launchd"
+    ? { providerDeps: { together: liveTogetherKeyReaderDeps({ HOME: home }) } } : {});
   if (!depsResult.ok) {
     fail(depsResult.error);
     return;
   }
   const deps = depsResult.value;
-  const server = createProxyServer(deps);
+  let ready = false;
+  const server = createProxyServer({ ...deps, identity: { pid, nonce }, healthReady: () => ready }, deps.watchConfig(reload));
   const listenResult = await listenServer(server, effectiveConfig.port, "127.0.0.1");
   if (!listenResult.ok) {
     if (listenResult.error.code === "EADDRINUSE") {
@@ -334,11 +422,70 @@ const serve = async (
     }
     return;
   }
+  const published = await publishRelayRecord(effectivePort, home, nonce, mode === "launchd" ? "launchd" : "none");
+  if (!published.ok) {
+    if (mode !== "foreground") {
+      await deps.shutdownProviders();
+      server.close();
+      server.closeAllConnections();
+      fail("relay record unavailable");
+      return;
+    }
+    errOut("subswitch: relay record unavailable");
+  }
+  let triedRecordCleanup = false;
+  const removeRelayRecordOnce = (): void => {
+    // Do not retry record cleanup after the port is free.
+    if (triedRecordCleanup) return;
+    triedRecordCleanup = true;
+    removeOwnRelayRecord(effectivePort, home, nonce);
+  };
+  let stop: Omit<RelayStopFields, "pid" | "exitCode"> | undefined;
+  process.once("exit", (exitCode) => {
+    removeRelayRecordOnce();
+    const folder = ensureRelayFolder(effectivePort, home);
+    writeStopLineSync(folder.ok ? folder.value : undefined, { pid, exitCode, ...stop }, mode === "foreground");
+  });
+  process.once("uncaughtExceptionMonitor", () => {
+    const folder = ensureRelayFolder(effectivePort, home);
+    if (folder.ok) writeFatalLineSync(folder.value, pid);
+  });
+  deps.logger.log("info", "relay_started", { pid, version: SUBSWITCH_VERSION });
+
   let removeActionControl: (() => Promise<void>) | undefined;
   if (effectiveConfig.configVersion === 2 && deps.sharedRouting) {
     try { removeActionControl = await publishActionControl(effectiveConfig.port, deps.sharedRouting.actions.capability); }
-    catch (error) { server.close(); throw error; }
+    catch (error) { removeRelayRecordOnce(); await deps.shutdownProviders(); server.close(); throw error; }
   }
+  const shutdown = (signal: NonNullable<RelayStopFields["signal"]>): void => {
+    const signalAt = Date.now();
+    const request = readStopRequest(effectivePort, home, pid, nonce);
+    if (stop !== undefined) return;
+    stop = { signal };
+    const providersClosed = deps.shutdownProviders();
+    if (signal === "SIGTERM" && request.ok && request.value !== undefined) {
+      const { requestedAt, requesterPid, requesterPpid } = request.value;
+      const age = signalAt - Date.parse(requestedAt);
+      if (age >= 0 && age <= STOP_REQUEST_MAX_AGE_MS) stop = { signal, requesterPid, requesterPpid };
+    }
+    const exitAfterRenewals = (code: number): Promise<never> =>
+      settleNativeRefreshes(NATIVE_REFRESH_SHUTDOWN_MS).then(() => process.exit(code));
+    deps.logger.log("info", "shutting_down");
+    removeRelayRecordOnce();
+    void providersClosed.then(() => {
+      server.close(() => {
+        void Promise.all([providersClosed, removeActionControl?.(), recorder?.flush(), relayLog.flush()])
+          .finally(() => exitAfterRenewals(0));
+      });
+      server.closeIdleConnections();
+    });
+    setTimeout(() => { void exitAfterRenewals(1); }, SHUTDOWN_GRACE_MS).unref();
+  };
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+    process.on(signal, () => shutdown(signal));
+  }
+  ready = true;
+
   deps.logger.log("info", "config_loaded", {
     path: configPath,
     eventType: fileFound ? "loaded" : "defaults",
@@ -346,19 +493,13 @@ const serve = async (
 
   deps.logger.log("info", "listening", { path: `http://127.0.0.1:${effectiveConfig.port}` });
 
-  // Human-readable ready banner — one line per provider (7d).
+  // Human-readable ready banner.
   errOut(`\nsubswitch ready — http://127.0.0.1:${effectiveConfig.port}`);
   for (const id of PROVIDER_IDS) {
     const modelCount = routableModelCount(MODEL_REGISTRY, id);
-    const credential = providerConfigFor(effectiveConfig, id);
-    // A provider without its block sends nothing, so its row names no host.
-    let suffix = "  (not turned on)";
-    if (credential.active) {
-      const host = withCredential(credential, BANNER_HOST);
-      suffix = host !== "" ? `  → ${host}` : "";
-    }
-    errOut(`  ${id.padEnd(8)}  ${modelCount} model${modelCount === 1 ? "" : "s"}${suffix}`);
+    errOut(formatProviderBanner(id, modelCount, providerConfigFor(effectiveConfig, id)));
   }
+  for (const entry of deps.modelRedirects.rules) errOut(formatRedirectBanner(entry));
   if (effectiveConfig.codexIngress.enabled) {
     errOut(effectiveConfig.codexIngress.claude.enabled ? "  codex ingress  OpenAI passthrough + Claude model routing (HTTP/WebSocket)" :
       "  codex ingress  native OpenAI passthrough (HTTP/WebSocket); Claude translation unavailable");
@@ -366,24 +507,34 @@ const serve = async (
   errOut(`  run \`subswitch doctor\` to verify setup\n`);
 
   if (recorder) errOut("  limit observations: " + recorder.directory + " (view with subswitch limits --json)\n");
-  let stopping = false;
-  const shutdown = (): void => {
-    if (stopping) return;
-    stopping = true;
-    const exitAfterRenewals = (code: number): Promise<never> =>
-      settleNativeRefreshes(NATIVE_REFRESH_SHUTDOWN_MS).then(() => process.exit(code));
-    deps.logger.log("info", "shutting_down");
-    server.close(() => { void Promise.all([removeActionControl?.(), recorder?.flush()]).finally(() => exitAfterRenewals(0)); });
-    server.closeIdleConnections();
-    setTimeout(() => { void exitAfterRenewals(1); }, SHUTDOWN_GRACE_MS).unref();
-  };
-  process.on("SIGINT", shutdown);
-  process.on("SIGTERM", shutdown);
 };
 
 // ---------------------------------------------------------------------------
 // doctor
 // ---------------------------------------------------------------------------
+
+const doctorJson = async (loaded: ReturnType<typeof loadConfig>): Promise<void> => {
+  if (!loaded.ok) {
+    errOut(`subswitch: config ${loaded.error.reason}`);
+    process.exitCode = 2;
+    return;
+  }
+  const vetted = vetConfig(loaded.value.config, noopLogger);
+  if (!vetted.ok) {
+    errOut(`subswitch: config ${vetted.reason}`);
+    process.exitCode = 2;
+    return;
+  }
+  const report = await runDoctorJson(loaded.value, liveDoctorJsonDeps());
+  if (!report.ok) {
+    fail(`doctor ${report.error}`);
+    return;
+  }
+  process.stdout.write(report.value, (error) => process.exit(error ? 1 : 0));
+};
+
+const prepareCursorCommand = ({ providers: { cursor }, port }: Config) =>
+  cursor.optedIn ? liveCursorCommandDeps({ binaryPath: cursor.binaryPath, port }) : undefined;
 
 const doctor = async (result: LoadConfigResult, client: Client): Promise<void> => {
   const color = resolveColorEnabled(
@@ -402,13 +553,15 @@ const doctor = async (result: LoadConfigResult, client: Client): Promise<void> =
       readAuthFile: (path) => readFile(path, "utf8"),
       togetherKeyReader: liveTogetherKeyReaderDeps(),
       kimiStore: { openStore, now },
+      cursorRunner: await prepareCursorCommand(result.config),
+      ...(result.config.providers.gemini.optedIn ? { keychainReader: liveGeminiDeps().reader } : {}),
       httpGet: makeLiveHttpGet(),
       tlsConnect: makeLiveTlsConnect(),
       color,
       listAgentFiles: makeLiveListAgentFiles(),
       readTextFile: makeLiveReadTextFile(),
     },
-    // Only providers explicitly present in the loaded configuration sources can fail the exit code. (avoids PF-006)
+    // A provider with a block or an active redirect target can cause a nonzero exit code.
     result.configuredProviders,
   );
   if (client === "codex" || (client === "all" && result.config.codexIngress.claude.enabled)) {
@@ -445,12 +598,10 @@ const modelsJson = (result: LoadConfigResult, client: Client): void => {
     configFileFound: fileFound,
     // enumerateDestinations provides the single topology source shared with the health
     // endpoint — Anthropic (passthrough) first, then registered providers.  (ARCH-04)
-    providers: enumerateDestinations(config).map((d) => ({
-      id: d.id,
-      displayName: d.displayName,
-      routing: d.routing,
-    })),
+    providers: modelProviderRows(enumerateDestinations(config)),
     models: rows,
+    modelRedirects: modelRedirectRows(config),
+    cursor: cursorPolicy(config),
   };
 
   const reverse = { kind: "models", schemaVersion: 2, client: "codex", subswitchVersion: SUBSWITCH_VERSION,
@@ -464,8 +615,31 @@ const modelsJson = (result: LoadConfigResult, client: Client): void => {
   out(JSON.stringify(catalogs[client]));
 };
 
-const models = (config: Config, client: Client): void => {
-  if (client === "all") { for (const id of selectedClients(client)) models(config, id); return; }
+const cursorModelsLine = async (config: Config): Promise<string> => {
+  const prefix = `  ${CURSOR_MODEL_QUALIFIER}<model-id>`;
+  const ready = await prepareCursorCommand(config);
+  if (ready === undefined) return `${prefix}  →  not turned on (add providers.cursor)`;
+  const { allowPaidModels } = config.providers.cursor;
+  const mode = allowPaidModels ? "paid models allowed" : "base pool only";
+  const summary = `${prefix}  →  ${mode}`;
+  if (!ready.ok) return `${summary}; ${CURSOR_ERRORS[ready.error].text}`;
+  const catalog = await readCursorModels(ready.value.runner);
+  if (!catalog.ok) return `${summary}; model list unknown`;
+
+  const base: string[] = [];
+  const paid: string[] = [];
+  for (const id of catalog.value) {
+    if (CURSOR_POOL_MODEL_IDS.has(id)) base.push(`${CURSOR_MODEL_QUALIFIER}${id}`);
+    else if (allowPaidModels) paid.push(`${CURSOR_MODEL_QUALIFIER}${id}`);
+  }
+  const groups: string[] = [];
+  if (base.length > 0) groups.push(`base pool: ${base.join(", ")}`);
+  if (paid.length > 0) groups.push(`paid: ${paid.join(", ")} (can incur charges)`);
+  return `${summary}; ${groups.length > 0 ? groups.join("; ") : "no eligible models listed"}`;
+};
+
+const models = async (config: Config, client: Client): Promise<void> => {
+  if (client === "all") { for (const id of selectedClients(client)) await models(config, id); return; }
   if (client === "codex") {
     out(`subswitch models — Codex → Claude (${config.codexIngress.enabled && config.codexIngress.claude.enabled ? "enabled" : "disabled"})`);
     for (const row of claudeModelRows(config.codexIngress.claude.aliases)) out(`  ${row.id}${row.aliases.length ? `  ${row.aliases.join(", ")}` : ""}`);
@@ -494,6 +668,7 @@ const models = (config: Config, client: Client): void => {
       .replace("(direct)", pc.dim("(direct)"));
     out(`  ${colorized}`);
   }
+  out(await cursorModelsLine(config));
   // Any id with the together: prefix routes, so the vetted rows above are not the whole set.
   out(`  together:<model-id>  →  any Together AI model (pass-through; output cap ${config.providers.together.outputCap} tokens)`);
 };
@@ -557,6 +732,13 @@ const runInit = async (command: Extract<CliCommand, { kind: "init" }>): Promise<
 // main — exhaustive switch with never guard
 // ---------------------------------------------------------------------------
 
+const runStop = (home: string, uid: number | undefined, port?: string, label?: string): Promise<0 | 1> => stopRelay({
+  home, uid, port, pid: process.pid, ppid: process.ppid,
+  ...(label === undefined ? {} : { label }),
+  kill: (pid, signal) => process.kill(pid, signal), requestHealth: requestLoopbackHealth,
+  clock: { now: Date.now, monotonic: () => performance.now() }, sleep, loadConfig, out, errOut,
+});
+
 const main = async (): Promise<void> => {
   const parsed = parseCliArgs(process.argv.slice(2));
   if (!parsed.ok) {
@@ -580,17 +762,67 @@ const main = async (): Promise<void> => {
       return;
 
     case "serve": {
-      const configResult = loadConfig();
-      if (!configResult.ok) {
-        fail(configResult.error.message);
+      const managedBy = process.env["SUBSWITCH_MANAGED_BY"];
+      if (managedBy !== undefined && managedBy !== "detach" && managedBy !== "launchd") {
+        fail("SUBSWITCH_MANAGED_BY must be unset, detach or launchd");
         return;
       }
-      await serve(configResult.value, command.verbose, command.quiet, command.port);
+      if (command.detach) {
+        process.exitCode = await detachRelay({
+          platform: process.platform, home: homedir(),
+          verbose: command.verbose, quiet: command.quiet,
+          ...(command.port === undefined ? {} : { port: command.port }),
+          node: { execPath: process.execPath, execArgv: process.execArgv, entry: process.argv[1], env: process.env },
+          clock: { now: () => performance.now(), after: (ms, run) => {
+            const timer = setTimeout(run, ms);
+            return () => clearTimeout(timer);
+          } },
+          plistExists: existsSync, spawn: spawnRelay, classify: classifyRelay, readRecord: readRelayRecord, loadConfig, out, errOut, fail,
+        });
+        return;
+      }
+      if (managedBy === "launchd") truncateLaunchdStderr();
+      const reload = prepareConfigReload(serveConfigSource(managedBy));
+      if (!reload.ok) {
+        fail(reload.error.message);
+        return;
+      }
+      await serve(reload.value, command.verbose, command.quiet, managedBy ?? "foreground", command.port);
+      return;
+    }
+
+    case "stop":
+      process.exitCode = await runStop(homedir(), process.getuid?.(), command.port, command.label);
+      return;
+
+    case "service": {
+      const platform = process.platform;
+      if (platform !== "darwin") { fail("the service needs launchd on macOS"); return; }
+      const uid = process.getuid?.();
+      if (uid === undefined) { fail("the service needs a user ID"); return; }
+      const home = homedir();
+      const deps: ServiceDeps = {
+        home, uid, platform, execPath: process.execPath, entry: process.argv[1] ?? "",
+        runner: runLaunchctl, probe: classifyRelay, stop: (port) => runStop(home, uid, String(port)),
+        vet: vetConfig, logger: noopLogger, monotonic: () => performance.now(), sleep, out, errOut,
+      };
+      if (command.action === "install") {
+        const ca = process.env["NODE_EXTRA_CA_CERTS"];
+        process.exitCode = await installService({
+          ...deps,
+          ...(command.port === undefined ? {} : { port: command.port }),
+          ...(command.configPath === undefined ? {} : { configPath: command.configPath }),
+          ...(ca === undefined ? {} : { nodeExtraCaCerts: ca }),
+        });
+      } else {
+        process.exitCode = await uninstallService(deps);
+      }
       return;
     }
 
     case "doctor": {
       const configResult = loadConfig();
+      if (command.json) return doctorJson(configResult);
       if (!configResult.ok) {
         fail(configResult.error.message);
         return;
@@ -611,7 +843,7 @@ const main = async (): Promise<void> => {
         modelsJson(configResult.value, command.client);
         return;
       }
-      models(configResult.value.config, command.client);
+      await models(configResult.value.config, command.client);
       return;
     }
     case "limits": {

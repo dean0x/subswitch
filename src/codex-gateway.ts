@@ -270,7 +270,7 @@ export class CodexGateway implements CodexIngressEntry {
     if (this.closed) throw new ClaudeHttpError(503, "SubSwitch is shutting down.", "proxy_closing");
     const raw = consumed.bytes;
     if (consumed.kind === "prefix") {
-      const name = sniffLeadingModel(raw.subarray(0, MODEL_SNIFF_BYTES));
+      const name = sniffLeadingModel(raw.subarray(0, MODEL_SNIFF_BYTES))?.name;
       const resolution = name === undefined ? undefined : this.resolveName(name);
       if (resolution?.kind === "claude" || resolution?.kind === "unregistered") {
         drainRejectedUpload(req);

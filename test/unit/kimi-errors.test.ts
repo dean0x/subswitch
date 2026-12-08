@@ -50,6 +50,27 @@ describe("Kimi error table", () => {
     }
   });
 
+  for (const code of CODES) {
+    it(`maps only approved sources to a fallback cause for ${code}`, () => {
+      const error = toKimiProxyError(code);
+      if (code === "credential_missing") {
+        assert.equal(error.kind === "auth" ? error.cause : undefined, "credential_missing");
+      } else {
+        assert.equal(Object.hasOwn(error, "cause"), false);
+      }
+    });
+  }
+
+  it("gives a cause for a refused renewal without a change to the client reply", () => {
+    const { kind, message } = toKimiProxyError("reauthorization_required");
+    assert.deepEqual(toKimiProxyError("reauthorization_required", "token_reply"), { kind, message, cause: "credential_expired" });
+  });
+
+  it("gives no cause for the revoked record", () => {
+    const { kind, message } = toKimiProxyError("reauthorization_required");
+    assert.deepEqual(toKimiProxyError("reauthorization_required", "revoked_record"), { kind, message });
+  });
+
   it("renders fixed text and a hint with no path, braces or internal code", () => {
     for (const code of CODES) {
       const { text, hint } = KIMI_ERRORS[code];
@@ -91,11 +112,12 @@ describe("Kimi events", () => {
 });
 
 describe("KimiNativeError", () => {
-  it("carries only its code", () => {
+  it("uses the code as the message and does not mark an unrelated fault as revoked", () => {
     const error = new KimiNativeError("lock_busy");
     assert.equal(error.message, "lock_busy");
     assert.equal(error.name, "KimiNativeError");
     assert.equal(error.code, "lock_busy");
+    assert.equal(error.revokedRecord, false);
     assert.equal(error.cause, undefined);
   });
 

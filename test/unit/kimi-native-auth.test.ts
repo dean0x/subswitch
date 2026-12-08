@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { describe, it, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { toAnthropicErrorBody, type ProxyError } from "../../src/errors.js";
-import { KIMI_ERRORS, toKimiProxyError, type KimiErrorCode } from "../../src/kimi-errors.js";
+import { KIMI_ERRORS, KimiNativeError, type KimiErrorCode } from "../../src/kimi-errors.js";
 import { createKimiAuth, kimiGrantOf, type KimiAuthDeps } from "../../src/kimi-native-auth.js";
 import { createKimiNativeStore, type KimiNativeStore, type KimiStoreHooks, type KimiTokenRecord } from "../../src/kimi-native-store.js";
 import type { LogFields, LogLevel, Logger } from "../../src/logger.js";
@@ -92,13 +92,18 @@ function kimiAuth(home: Home, answer: Reply, extra: Partial<KimiAuthDeps> = {}) 
 }
 
 type CredentialResult = Result<ProviderCredential<"kimi">, ProxyError>;
+type AuthCause = Extract<ProxyError, { kind: "auth" }>["cause"];
 const bearer = (result: CredentialResult): string => {
   assert.ok(result.ok, `a credential, not: ${result.ok ? "" : result.error.message}`);
   return result.value.authHeaders["authorization"] ?? "";
 };
-const failsWith = (result: CredentialResult, code: KimiErrorCode): void => {
+const failsWith = (result: CredentialResult, code: KimiErrorCode, cause?: AuthCause): void => {
   assert.equal(result.ok, false, `the ${code} failure`);
-  if (!result.ok) assert.deepEqual(result.error, toKimiProxyError(code));
+  if (result.ok) return;
+  const { kind, status, text, hint } = KIMI_ERRORS[code];
+  assert.deepEqual(result.error, {
+    kind, message: `${text} ${hint}`, ...(kind === "upstream" ? { status } : {}), ...(cause === undefined ? {} : { cause }),
+  });
 };
 const messageOf = (result: CredentialResult): string => (result.ok ? "" : result.error.message);
 const readMarker = async (home: Home) => JSON.parse(await readFile(home.marker, "utf8")) as Record<string, unknown>;
@@ -133,6 +138,17 @@ describe("Kimi sign-in: read", () => {
     assert.equal(auth.refreshable, true);
     assert.equal(calls.length, 0);
     assert.deepEqual(await readdir(home.root), ["credentials"]);
+  });
+
+  it("keeps the revoked record fault distinct from a refused renewal", async (t) => {
+    const home = await kimiHome(t);
+    await writeFile(home.file, cliText({ ...record("", EXPIRED, ""), expires_at: 0, expires_in: 0 }));
+    const { auth, calls, logs } = kimiAuth(home, neverAnswer);
+    failsWith(await auth.getCredentials(signal()), "reauthorization_required");
+    assert.equal(calls.length, 0);
+    assert.deepEqual(logs, [{ level: "error", event: "kimi_token_refresh_failed", fields: { errorCode: "reauthorization_required" } }]);
+    await assert.rejects(home.store.read(signal()), (error: unknown) =>
+      error instanceof KimiNativeError && error.code === "reauthorization_required" && error.revokedRecord === true);
   });
 
   it("refuses an access token that the scrub can not hold with invalid_record", async (t) => {
@@ -420,18 +436,49 @@ describe("Kimi sign-in: a request that may have left is never sent again", () =>
     });
   }
 
-  it("marks the grant denied after invalid_grant and gives reauthorization_required with the sign-in hint", async (t) => {
+  it("gives credential_expired only on the received invalid_grant reply, not on the denied marker", async (t) => {
     const home = await kimiHome(t, EXPIRED);
     const raw = await readFile(home.file, "utf8");
     const { auth, calls } = kimiAuth(home, () => reply({ error: "invalid_grant", error_description: "FAKE-detail" }, 400));
     const result = await auth.getCredentials(signal());
-    failsWith(result, "reauthorization_required");
+    failsWith(result, "reauthorization_required", "credential_expired");
     assert.match(messageOf(result), /kimi login/);
     assert.equal((await readMarker(home))["outcome"], "denied");
     failsWith(await auth.getCredentials(signal()), "reauthorization_required");
     assert.equal(calls.length, 1);
     assert.equal(await readFile(home.file, "utf8"), raw, "the file is not changed or emptied");
   });
+
+  for (const [status, code, outcome] of [[429, "refresh_busy", "busy"], [408, "refresh_recovery_required", "pending"]] as const) {
+    for (const error of ["invalid_grant", "invalid_client", "unauthorized_client"]) {
+      it(`keeps ${code} and the ${outcome} marker on HTTP ${status} with ${error}`, async (t) => {
+        const home = await kimiHome(t, EXPIRED);
+        const steps: string[] = [];
+        let bodyReads = 0;
+        const body = new ReadableStream<Uint8Array>({ pull: (controller) => {
+          bodyReads++;
+          controller.enqueue(Buffer.from(JSON.stringify({ error })));
+          controller.close();
+        } }, { highWaterMark: 0 });
+        const { auth, calls, clock, logs } = kimiAuth(home, (_, count) => count === 1 ? new Response(body, { status }) : renewed(),
+          { store: recordingStore(home.store, steps) });
+        failsWith(await auth.getCredentials(signal()), code);
+        assert.equal(bodyReads, 0, "the status settles the reply without a body read");
+        assert.deepEqual(steps, outcome === "busy" ? ["marker:prepared", "marker:pending", "marker:busy"] : ["marker:prepared", "marker:pending"]);
+        assert.deepEqual(logs.map(({ event, fields }) => [event, fields]), [[KIMI_ERRORS[code].event, { errorCode: code }]]);
+        failsWith(await auth.getCredentials(signal()), code);
+        assert.equal(calls.length, 1);
+        clock.now += 30_001;
+        if (status === 408) {
+          failsWith(await auth.getCredentials(signal()), code);
+          assert.equal(calls.length, 1, "a pending grant cannot be sent again");
+          await writeFile(home.file, cliText(record(PEER, EXPIRED)));
+        }
+        assert.equal(bearer(await auth.getCredentials(signal())), `Bearer ${RENEWED}`);
+        assert.equal(calls.length, 2);
+      });
+    }
+  }
 
   it("keeps a due bearer that is still valid when the renewal result is unknown, but not a refused one", async (t) => {
     const home = await kimiHome(t, DUE);
@@ -574,12 +621,12 @@ describe("Kimi sign-in: one renewal queue for each sign-in file", () => {
 
 describe("Kimi sign-in: logs, replies and the scrub", () => {
   type Make = (answer: Reply) => ReturnType<typeof kimiAuth>["auth"];
-  const failures: ReadonlyArray<readonly [KimiErrorCode, (home: Home, make: Make) => Promise<CredentialResult>]> = [
+  const failures: ReadonlyArray<readonly [KimiErrorCode, (home: Home, make: Make) => Promise<CredentialResult>, AuthCause?]> = [
     ["refresh_required", (_, make) => make(neverAnswer).forceRefresh(signal())],
     ["credential_missing", async (home, make) => {
       await rm(home.file);
       return make(neverAnswer).getCredentials(signal());
-    }],
+    }, "credential_missing"],
     ["unsafe_path", async (home, make) => {
       await chmod(home.file, 0o640);
       return make(neverAnswer).getCredentials(signal());
@@ -588,13 +635,13 @@ describe("Kimi sign-in: logs, replies and the scrub", () => {
     ["reauthorization_required", async (home, make) => {
       await writeFile(home.file, cliText(record(ACCESS, EXPIRED)));
       return make(() => reply({ error: "invalid_grant", error_description: "FAKE-detail" }, 400)).getCredentials(signal());
-    }],
+    }, "credential_expired"],
     ["refresh_recovery_required", async (home, make) => {
       await writeFile(home.file, cliText(record(ACCESS, EXPIRED)));
       return make(() => { throw networkError("ECONNRESET"); }).getCredentials(signal());
     }],
   ];
-  for (const [code, run] of failures) {
+  for (const [code, run, cause] of failures) {
     it(`logs ${code} once with its fixed event and code only, and the reply names no path and no token`, async (t) => {
       const home = await kimiHome(t);
       const made: { readonly logs: LogRecord[] }[] = [];
@@ -604,7 +651,7 @@ describe("Kimi sign-in: logs, replies and the scrub", () => {
         return manager.auth;
       });
       const all = made.flatMap((manager) => manager.logs);
-      failsWith(result, code);
+      failsWith(result, code, cause);
       assert.deepEqual(all.map(({ event, fields }) => ({ event, fields })), [{ event: KIMI_ERRORS[code].event, fields: { errorCode: code } }]);
       const seen = JSON.stringify(all) + messageOf(result);
       assert.equal(seen.includes(home.root), false, "no path");

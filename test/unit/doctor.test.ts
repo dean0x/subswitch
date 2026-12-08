@@ -4,9 +4,12 @@ import { join } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { mkdtemp, mkdir, writeFile, rm, realpath } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
+import { createServer } from "node:http";
+import { listenServer } from "../../src/server.js";
 import {
   probeSubswitch,
   probeTlsReachable,
+  makeLiveHttpGet,
   runDoctor,
   makeLiveListAgentFiles,
   PROVIDER_AUTH_INSPECTORS,
@@ -21,6 +24,15 @@ import { loadConfig, type Config } from "../../src/config.js";
 import { PROVIDER_IDS, type ProviderId, type RoutingTable } from "../../src/models.js";
 import { checkAgentModels } from "../../src/agent-scan.js";
 import { TOGETHER_API_KEY_ENV } from "../../src/together-auth.js";
+import { keychainBackedCodex, keychainCredential } from "../fixtures/native-keychain.js";
+import type { KeychainReaderDeps } from "../../src/keychain-read.js";
+import { buildTestDeps, refusingProviderDeps } from "../helpers/server-deps.js";
+
+const healthResponse = (modelRedirects?: unknown): DoctorIO["httpGet"] => async () => ({
+  ok: true,
+  status: 200,
+  body: JSON.stringify({ name: "subswitch", version: "0.1.0", modelRedirects }),
+});
 
 describe("probeSubswitch", () => {
   it("returns running when the health endpoint responds with the subswitch shape", async () => {
@@ -37,10 +49,50 @@ describe("probeSubswitch", () => {
     }
   });
 
+  it("parses the live redirect summary at the rule and identifier limits on a browser-excluded port", async (t) => {
+    const redirects = Array.from({ length: 16 }, (_, index) => ({
+      kind: "on", source: `claude-${String(index).padStart(2, "0")}-${"x".repeat(118)}`,
+      provider: "together", id: "x".repeat(191), metered: true,
+    }));
+    let body = JSON.stringify({ name: "subswitch", version: "test", modelRedirects: redirects });
+    const server = createServer((_req, res) => res.end(body));
+    const probe = { httpGet: makeLiveHttpGet() };
+    for (const port of [10080, 6667, 6000]) {
+      const listening = await listenServer(server, port, "127.0.0.1");
+      if (!listening.ok && listening.error.code === "EADDRINUSE") continue;
+      assert.ok(listening.ok);
+      t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+      const result = await probeSubswitch(port, probe);
+      assert.equal(result.kind, "running");
+      assert.deepEqual(result.redirects, redirects);
+      body = body.padEnd(8193, " ");
+      assert.deepEqual(await probeSubswitch(port, probe), { kind: "not_subswitch" });
+      return;
+    }
+    assert.fail("No free test port");
+  });
+
+  it("discards an invalid redirect summary but still recognizes the live relay", async () => {
+    const invalid = [{ kind: "on", source: "claude-opus-5-5", provider: "together", id: "fixture/model", metered: "yes" }];
+    const result = await probeSubswitch(9999, { httpGet: healthResponse(invalid) });
+    assert.deepEqual(result, { kind: "running", name: "subswitch", version: "0.1.0" });
+  });
+
   it("returns connection_refused when nothing is listening on the port", async () => {
     const httpGet = async (): Promise<HttpGetResult> => ({ ok: false, connectionRefused: true });
     const result = await probeSubswitch(4141, { httpGet });
     assert.equal(result.kind, "connection_refused");
+  });
+
+  it("reports a refused connection through the live HTTP probe", async () => {
+    const server = createServer();
+    assert.ok((await listenServer(server, 0, "127.0.0.1")).ok);
+    const address = server.address();
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    assert.ok(address && typeof address !== "string");
+
+    const result = await probeSubswitch(address.port, { httpGet: makeLiveHttpGet() });
+    assert.deepEqual(result, { kind: "connection_refused" });
   });
 
   it("returns not_subswitch when a different service responds with a non-subswitch body", async () => {
@@ -168,6 +220,108 @@ const allPassIO = (lines: string[]) => ({
   readTextFile: async (): Promise<string> => "",
 });
 
+it("reports Cursor as not turned on without an auth file, binary, URL or TLS row", async () => {
+  const lines: string[] = [];
+  const exit = await runDoctor(defaultConfig(), "inline-test.json", true, allPassIO(lines));
+
+  assert.equal(exit, 0);
+  assert.match(lines.join("\n"), /cursor auth:\s+not turned on/);
+  assert.doesNotMatch(lines.join("\n"), /cursor(?:\.authFile|\.binary|\.baseUrl| TLS):/);
+});
+
+it("fails an opted-in Cursor check without a prepared runner and does not probe a host", async () => {
+  const lines: string[] = [];
+  const loaded = loadConfig({ env: {}, configPath: "inline-test.json",
+    readFile: () => '{"providers":{"cursor":{"binaryPath":"/fixture/bin/agent"}}}' });
+  assert.ok(loaded.ok);
+  const { config, configuredProviders } = loaded.value;
+  const hosts: string[] = [];
+  const exit = await runDoctor(config, "inline-test.json", true, {
+    ...allPassIO(lines), tlsConnect: async (host) => { hosts.push(host); return { kind: "reachable" }; },
+  }, configuredProviders);
+
+  assert.equal(exit, 1);
+  assert.match(lines.join("\n"), /cursor\.binary:\s+FAIL .*providers\.cursor\.binaryPath/);
+  assert.doesNotMatch(lines.join("\n"), /cursor sign-in:/);
+  assert.doesNotMatch(lines.join("\n"), /cursor(?:\.authFile|\.baseUrl| TLS):/);
+  assert.deepEqual(hosts.sort(), ["api.anthropic.com", "api.together.ai", "chatgpt.com"]);
+});
+
+const keychainDoctor = async (active: boolean, stdout: string | undefined, loginCommand: string = keychainCredential.loginCommand) => {
+  const loaded = loadConfig({ configPath: "fixture", readFile: () => active ? '{"providers":{"codex":{}}}' : "{}", env: {} });
+  assert.ok(loaded.ok);
+  const { config, configuredProviders } = loaded.value;
+  const providerConfigFor = keychainBackedCodex(configuredProviders.has("codex"), { ...keychainCredential, loginCommand });
+  const server = buildTestDeps(config, { log: () => {} }, { providerConfigFor });
+  assert.ok(server.ok);
+  const destination = server.value.destinations.find((d) => d.id === "codex");
+  assert.ok(destination?.routing === "registry");
+  assert.equal(destination.active, active);
+  const lines: string[] = [];
+  const calls: (readonly [string, readonly string[]])[] = [];
+  const hosts: string[] = [];
+  const authReads: string[] = [];
+  const keychainReader: KeychainReaderDeps = {
+    platform: "darwin", env: {}, loginKeychainPath: "/fixture/login.keychain-db", setTimer: () => () => {},
+    exec: async (file, args) => { calls.push([file, args]); return { stdout: stdout ?? "" }; },
+  };
+  const code = await runDoctor(config, "fixture", true, {
+    ...allPassIO(lines), providerConfigFor, ...(stdout === undefined ? {} : { keychainReader }),
+    readAuthFile: async (path) => { authReads.push(path); return ""; },
+    tlsConnect: async (host) => { hosts.push(host); return { kind: "reachable" }; },
+    listAgentFiles: async () => ["/fixture/agent.md"],
+    readTextFile: async () => "---\nmodel: gpt-6.2-sol\n---\n",
+  }, configuredProviders);
+  assert.deepEqual(authReads, []);
+  return { code, calls, hosts, output: lines.join("\n") };
+};
+
+it("probes only Keychain attributes and shows the modification time when the block exists", async () => {
+  const fake = "FAKE-KEYCHAIN-OUTPUT";
+  const { code, calls, hosts, output } = await keychainDoctor(true,
+    `attributes:\n    "mdat"<timedate>=0x32303234303232393132333435365A00  "20240229123456Z\\000"\n${fake}\n`);
+  assert.deepEqual(calls, [["/usr/bin/security", [
+    "find-generic-password", "-s", "Fake Codex Sign-in", "-a", "fake-account", "/fixture/login.keychain-db",
+  ]]]);
+  assert.equal(code, 0);
+  assert.ok(hosts.includes("upstream.example.test"));
+  assert.match(output, /codex auth:\s+Keychain item found/);
+  assert.match(output, /Keychain modified:\s+2024-02-29T12:34:56\.000Z/);
+  assert.equal(output.includes(fake), false);
+  assert.doesNotMatch(output, /agent model:/);
+});
+
+it("does not probe an inactive Keychain provider and reports its workspace pin", async () => {
+  const { code, calls, hosts, output } = await keychainDoctor(false, "");
+  assert.deepEqual(calls, []);
+  assert.equal(hosts.includes("upstream.example.test"), false);
+  assert.match(output, /codex auth:\s+not turned on/);
+  assert.match(output, /agent model:\s+FAIL.*gpt-6\.2-sol.*provider is not configured/);
+  assert.equal(code, 1);
+});
+
+it("returns exit code 1 and reports probe_unavailable when the Keychain probe is absent", async () => {
+  const { code, output } = await keychainDoctor(true, undefined);
+  assert.equal(code, 1);
+  assert.match(output, /codex auth:\s+UNAVAILABLE \(probe_unavailable .*fixture login/);
+});
+
+it("prints only a fixed failure code for malformed Keychain output", async () => {
+  const fake = "FAKE-MALFORMED-KEYCHAIN-OUTPUT";
+  const { code, output } = await keychainDoctor(true, fake);
+  assert.match(output, /codex auth:\s+UNAVAILABLE \(malformed .*fixture login/);
+  assert.equal(output.includes(fake), false);
+  assert.equal(code, 1);
+});
+
+it("redacts the Keychain auth row at the doctor write site", async () => {
+  const fake = "FAKE-KEYCHAIN-REDACTION-CONTROL";
+  assert.equal(registerExactCredential("codex", fake), true);
+  const { output } = await keychainDoctor(true, "", `fixture login ${fake}`);
+  assert.match(output, /codex auth:\s+UNAVAILABLE .*fixture login /);
+  assert.equal(output.includes(fake), false);
+});
+
 const failingProbeIO = (lines: string[]) => ({
   ...allPassIO(lines),
   httpGet: async (): Promise<HttpGetResult> => ({ ok: false, connectionRefused: true }),
@@ -256,9 +410,7 @@ describe("runDoctor", () => {
   it("prints the alias table rows (one line per alias)", async () => {
     const lines: string[] = [];
     await runDoctor(defaultConfig(), "/path/subswitch.config.json", true, allPassIO(lines));
-    // The alias table renders rows like: "sol  →  gpt-5.6-sol  codex  gen:5.6  enabled  (derived)"
-    const tableLine = lines.find((l) => l.includes("sol") && l.includes("→") && l.includes("gpt-5.6-sol") && l.includes("gen:5.6"));
-    assert.ok(tableLine !== undefined, "alias table must render a row: sol → gpt-5.6-sol gen:5.6 ...");
+    assert.match(lines.join("\n"), /^\s*sol\s+→\s+gpt-6\.2-sol\s+codex\s+gen:6\.2\s+enabled\s+\(derived\)$/m);
   });
 
   // PF-006: unconfigured provider (ENOENT auth file) must NOT increment failures.
@@ -346,6 +498,205 @@ describe("runDoctor", () => {
   });
 });
 
+describe("runDoctor — model redirects", () => {
+  const source = "claude-opus-5-5";
+  const codexRule = { [source]: { target: "codex:sol" } };
+  const liveCodexRule = { kind: "on", source, provider: "codex", id: "gpt-6.2-sol", metered: false };
+
+  const redirectDoctor = async (
+    modelRedirects: Readonly<Record<string, unknown>>,
+    live?: unknown,
+    overrides: Partial<DoctorIO> = {},
+  ) => {
+    const loaded = loadConfig({ configPath: "fixture.json", env: {}, globalConfigPath: false,
+      readFile: () => JSON.stringify({ modelRedirects }) });
+    assert.ok(loaded.ok);
+    const lines: string[] = [];
+    const { config, configuredProviders } = loaded.value;
+    const code = await runDoctor(config, "fixture.json", true, {
+      ...allPassIO(lines), httpGet: healthResponse(live), ...overrides,
+    }, configuredProviders);
+    return { config, code, output: lines.join("\n") };
+  };
+
+  const primaryRule = { [source]: { primary: "anthropic", fallbacks: [
+    { target: "codex:sol" }, { target: "together:fixture/fallback", metered: true },
+  ] } };
+
+  it("lists the file fallbacks in order but ignores live readiness for the restart hint", async () => {
+    const { code, output } = await redirectDoctor(primaryRule, [
+      { kind: "primary", source, enabled: true, fallbacks: 2, state: "probing" },
+    ], { togetherKeyReader: {
+      ...refusingProviderDeps([]).together, env: { [TOGETHER_API_KEY_ENV]: "fixture-only-key" }, platform: "linux",
+    } });
+    assert.equal(code, 0);
+    assert.match(output, /^  redirect:\s+claude-opus-5-5 → anthropic; fallbacks: codex:gpt-6\.2-sol, together:fixture\/fallback \(metered\)$/m);
+    assert.doesNotMatch(output, /restart the relay/);
+  });
+
+  it("gives a restart hint when the live fallback count differs", async () => {
+    const { output } = await redirectDoctor(primaryRule, [
+      { kind: "primary", source, enabled: true, fallbacks: 1, state: "ready" },
+    ]);
+    assert.match(output, /^  live redirect:\s+claude-opus-5-5 \(1 fallback\)$/m);
+    assert.match(output, /restart the relay/);
+  });
+
+  it("shows file and live trigger lists and gives a restart hint when only the list differs", async () => {
+    const { output } = await redirectDoctor({
+      [source]: { ...primaryRule[source], triggers: ["limit", "overload"] },
+    }, [{ kind: "primary", source, enabled: true, fallbacks: 2, triggers: ["limit", "server_error"], state: "ready" }]);
+    const rows = output.match(/^  (?:redirect:|live redirect:|redirect warning:).*$/gm);
+    assert.deepEqual(rows?.map(line => line.trim().replace(/:\s+/, ": ")), [
+      "redirect: claude-opus-5-5 → anthropic; fallbacks: codex:gpt-6.2-sol, together:fixture/fallback (metered); triggers: limit, overload",
+      "live redirect: claude-opus-5-5 (2 fallbacks); triggers: limit, server_error",
+      "redirect warning: restart the relay to apply the file rules",
+    ]);
+  });
+
+  for (const [liveModel, hint] of [["claude-sonnet-5-5", true], [source, false]] as const) {
+    it(`reports a named rule restart hint only when the Claude model differs (live=${liveModel})`, async () => {
+      const namedSource = "review-agent";
+      const { output } = await redirectDoctor({
+        [namedSource]: { primary: "anthropic", claudeModel: source, fallbacks: [{ target: "codex:sol" }] },
+      }, [{ kind: "primary", source: namedSource, claudeModel: liveModel, enabled: true, fallbacks: 1, state: "ready" }]);
+      assert.equal(output.includes("restart the relay to apply the file rules"), hint);
+    });
+  }
+
+  it("requires credentials for each active fallback but not for an off rule", async () => {
+    const enabled = await redirectDoctor(primaryRule);
+    assert.equal(enabled.code, 1);
+    assert.match(enabled.output, /together auth:\s+UNAVAILABLE/);
+    const off = await redirectDoctor({ [source]: { ...primaryRule[source], enabled: false } });
+    assert.equal(off.code, 0);
+    assert.match(off.output, /together auth:\s+unconfigured/);
+  });
+
+  it("reports an invalid fallback with the startup error and does not probe its inactive provider", async (t) => {
+    const tlsConnect = t.mock.fn(async (_host: string): Promise<TlsStatus> => ({ kind: "reachable" }));
+    const storeCalls: string[] = [];
+    const { code, output, config } = await redirectDoctor({ [source]: { primary: "anthropic", fallbacks: [
+      { target: "kimi:kimi-for-coding" },
+    ] } }, undefined, { tlsConnect, kimiStore: refusingProviderDeps(storeCalls).kimi });
+    const built = buildTestDeps(config, { log: () => {} });
+    assert.equal(built.ok, false);
+    assert.equal(code, 1);
+    assert.equal(output.match(/^  redirect:\s+FAIL \((.+)\)$/m)?.[1], built.error);
+    assert.match(built.error, /fallbacks\.0: target provider is inactive/);
+    assert.deepEqual(storeCalls, []);
+    assert.equal(tlsConnect.mock.calls.some(({ arguments: [host] }) => host.includes("kimi")), false);
+  });
+
+  it("shows an off rule without requiring its target to resolve", async () => {
+    const { code, output } = await redirectDoctor({ [source]: { target: "retired:model", enabled: false } });
+    assert.equal(code, 0);
+    assert.match(output, /redirect:\s+claude-opus-5-5 → retired:model \(off\)$/m);
+  });
+
+  it("reports one info row for an uncatalogued source without a failure", async () => {
+    const { code, output } = await redirectDoctor({ "claude-fixture-v1": { target: "codex:sol" } });
+    assert.equal(code, 0);
+    assert.equal(output.match(/redirect info:\s+claude-fixture-v1 is not in the Claude catalog$/gm)?.length, 1);
+  });
+
+  for (const enabled of [true, false]) {
+    it(`accepts an agent's named rule without an agent or catalog row (enabled=${enabled})`, async () => {
+      const { code, output } = await redirectDoctor({
+        "review-agent": { primary: "anthropic", claudeModel: source, fallbacks: [{ target: "codex:sol" }], enabled },
+      }, undefined, {
+        listAgentFiles: async () => ["/project/.claude/agents/review.md"],
+        readTextFile: async () => "---\nmodel: review-agent\n---\n",
+      });
+      assert.deepEqual([code, output.match(/^  (?:agent model|redirect info):.*$/gm) ?? []], [0, []]);
+    });
+  }
+
+  it("fails with the same invalid-rule message as relay start", async () => {
+    const { code, output, config } = await redirectDoctor({ [source]: { target: "codex:not-in-registry" } });
+    const built = buildTestDeps(config, { log: () => {} });
+    assert.equal(built.ok, false);
+    assert.equal(code, 1);
+    const fail = output.match(/^  redirect:\s+FAIL \((.+)\)$/m);
+    assert.equal(fail?.[1], built.error);
+  });
+
+  it("names an inactive target without a credential read or TLS probe for its provider", async (t) => {
+    const storeCalls: string[] = [];
+    const kimi = refusingProviderDeps(storeCalls).kimi;
+    assert.ok(kimi);
+    const openStore = t.mock.fn(kimi.openStore);
+    const tlsConnect = t.mock.fn(async (_host: string): Promise<TlsStatus> => ({ kind: "reachable" }));
+    const { code, output } = await redirectDoctor({ [source]: { target: "kimi:kimi-for-coding" } }, [], {
+      kimiStore: { ...kimi, openStore }, tlsConnect,
+    });
+    assert.match(output, /redirect:\s+FAIL \(Invalid modelRedirects: modelRedirects\.claude-opus-5-5: target provider is inactive\)/);
+    assert.equal(code, 1);
+    assert.equal(openStore.mock.callCount(), 0);
+    assert.deepEqual(storeCalls, []);
+    assert.equal(tlsConnect.mock.calls.some(({ arguments: [host] }) => host.includes("kimi")), false);
+  });
+
+  it("requires the destination credential for an active redirect but not a disabled one", async () => {
+    for (const enabled of [false, true]) {
+      const { code, output } = await redirectDoctor({ [source]: { target: "together:fixture/model", metered: true, enabled } });
+      assert.equal(code, enabled ? 1 : 0);
+      assert.match(output, enabled ? /together auth:\s+UNAVAILABLE/ : /together auth:\s+unconfigured/);
+    }
+  });
+
+  it("shows metered file and live rules despite usable auth and warns without a failure when they differ", async () => {
+    const { code, output } = await redirectDoctor({ [source]: { target: "together:fixture/new", metered: true } }, [
+      { kind: "on", source, provider: "together", id: "fixture/old", metered: true },
+    ], { togetherKeyReader: {
+      ...refusingProviderDeps([]).together,
+      env: { [TOGETHER_API_KEY_ENV]: "FAKE-TOGETHER-KEY-doctor-redirect" }, platform: "linux",
+    } });
+    assert.equal(code, 0);
+    assert.match(output, /together auth:\s+OK \(env\)/);
+    assert.match(output, /^  redirect:\s+claude-opus-5-5 → together:fixture\/new \(metered\)$/m);
+    assert.match(output, /^  live redirect:\s+claude-opus-5-5 → together:fixture\/old \(metered\)$/m);
+    assert.match(output, /restart the relay/);
+  });
+
+  it("shows the canonical target and gives no hint when live and file rules agree in another order", async () => {
+    const offSource = "claude-haiku-5-5";
+    const { code, output } = await redirectDoctor({ ...codexRule, [offSource]: { target: "retired:model", enabled: false } }, [
+      { kind: "off", source: offSource, target: "retired:model" }, liveCodexRule,
+    ]);
+    assert.equal(code, 0);
+    assert.match(output, /^  redirect:\s+claude-opus-5-5 → codex:gpt-6\.2-sol$/m);
+    assert.doesNotMatch(output, /live redirect:|restart the relay/);
+  });
+
+  it("gives a restart hint when an older relay does not report the configured rules", async () => {
+    const { code, output } = await redirectDoctor(codexRule);
+    assert.equal(code, 0);
+    assert.match(output, /live redirect:\s+not reported/);
+    assert.match(output, /restart the relay/);
+  });
+
+  it("gives no hint when neither the file nor an older relay has rules", async () => {
+    const { code, output } = await redirectDoctor({});
+    assert.equal(code, 0);
+    assert.doesNotMatch(output, /redirect:|restart the relay/);
+  });
+
+  it("shows the stale live rule when the file has no rules", async () => {
+    const { code, output } = await redirectDoctor({}, [liveCodexRule]);
+    assert.equal(code, 0);
+    assert.match(output, /live redirect:\s+claude-opus-5-5 → codex:gpt-6\.2-sol/);
+    assert.match(output, /restart the relay/);
+  });
+
+  it("shows an explicit empty live rule list as no rules", async () => {
+    const { code, output } = await redirectDoctor(codexRule, []);
+    assert.equal(code, 0);
+    assert.match(output, /live redirect:\s+\(no rules\)/);
+    assert.match(output, /restart the relay/);
+  });
+});
+
 describe("runDoctor — agent model scan", () => {
   it("returns exit code 1 when an agent file has an unresolvable model", async () => {
     const lines: string[] = [];
@@ -419,16 +770,13 @@ describe("runDoctor — agent model scan", () => {
   });
 
   it("does not increment failures for a provider_unconfigured finding (informational)", async () => {
-    // When the auth file is absent (ENOENT), the provider is unconfigured.
-    // Agent models that resolve to that provider produce provider_unconfigured (info, no failure).
     const lines: string[] = [];
     const exitCode = await runDoctor(defaultConfig(), "/path/subswitch.config.json", true, {
       ...enoentAuthIO(lines),
       listAgentFiles: async () => ["/project/.claude/agents/worker.md"],
-      readTextFile: async () => "---\nmodel: gpt-5.6-sol\n---\n",
+      readTextFile: async () => "---\nmodel: gpt-6.2-sol\n---\n",
     });
-    // codex is unconfigured → gpt-5.6-sol gets provider_unconfigured (info).
-    // No other failures from enoentAuthIO + allPass TLS/subswitch.
+    assert.match(lines.join("\n"), /agent model:\s+info .*model "gpt-6\.2-sol" resolves to "gpt-6\.2-sol" but its provider is not configured/);
     assert.equal(exitCode, 0, "provider_unconfigured finding must not cause failure");
   });
 
@@ -502,7 +850,7 @@ describe("runDoctor — agent model scan", () => {
       byAlias: new Map(),
     };
     const files = [{ path: "/agent.md", text: "---\nmodel: sol\n---\n" }];
-    const findings = checkAgentModels(files, ambiguousTable, new Set());
+    const findings = checkAgentModels(files, ambiguousTable, new Set(), false);
     assert.equal(findings.length, 1);
     assert.equal(findings[0]!.kind, "ambiguous");
     assert.equal(
@@ -623,19 +971,14 @@ describe("doctor auth inspector dispatch", () => {
 describe("runDoctor — credentialUsable drives providersWithCredentials", () => {
   it("a provider with a valid auth file is in providersWithCredentials — its agent models are not flagged as provider_unconfigured", async () => {
     const lines: string[] = [];
-    // allPassIO returns a valid auth file → credentialUsable=true → codex in providersWithCredentials.
-    // gpt-5.6-sol resolves to codex; with codex in the set there must be no provider_unconfigured row.
     const exitCode = await runDoctor(defaultConfig(), "/path/subswitch.config.json", true, {
       ...allPassIO(lines),
       listAgentFiles: async () => ["/project/.claude/agents/worker.md"],
-      readTextFile: async () => "---\nmodel: gpt-5.6-sol\n---\n",
+      readTextFile: async () => "---\nmodel: gpt-6.2-sol\n---\n",
     });
     assert.equal(exitCode, 0, "a provider with valid credentials must not trigger provider_unconfigured");
-    const output = lines.join("\n");
-    assert.ok(
-      !output.includes("not configured"),
-      "a provider whose auth file is valid must not produce a 'not configured' finding",
-    );
+    assert.doesNotMatch(lines.join("\n"), /agent model:.*provider is not configured/,
+      "a provider whose auth file is valid must not produce a 'not configured' agent finding");
   });
 });
 

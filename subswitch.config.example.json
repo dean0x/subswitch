@@ -61,6 +61,31 @@
       "maxSseEventBytes": 4194304,
       "maxAggregateBytes": 67108864,
       "allowInsecureBaseUrl": false
+    },
+    "cursor": {
+      "allowPaidModels": true,
+      "requestTimeoutMs": 600000,
+      "streamIdleTimeoutMs": 300000,
+      "maxRunOutputTokens": 32000,
+      "maxConversationTokens": 2000000,
+      "toolCallWindowMs": 150,
+      "maxConversations": 32,
+      "conversationIdleMs": 14400000,
+      "maxConcurrentRuns": 4
+    }
+  },
+  "modelRedirects": {
+    "claude-opus-5-5": {
+      "primary": "anthropic",
+      "enabled": false,
+      "fallbacks": [{ "target": "codex:gpt-6.2-sol" }],
+      "triggers": ["limit", "overload"]
+    },
+    "review-with-fallback": {
+      "primary": "anthropic",
+      "claudeModel": "claude-opus-5-5",
+      "enabled": false,
+      "fallbacks": [{ "target": "codex:gpt-6.2-sol" }]
     }
   },
   "limits": {

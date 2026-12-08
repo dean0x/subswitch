@@ -11,16 +11,27 @@
  * but the annotation is removed. That two-sidedness is what makes these lines a test
  * rather than a comment.
  */
-import { withCredential, type Config, type ProviderConfigs, type CodexProviderConfig, type CredentialKindTable, type providerConfigFor } from "../../src/config.js";
+import { withCredential, type Config, type ProviderConfigs, type CodexProviderConfig, type CredentialKindTable, type Credential } from "../../src/config.js";
 
-const credentialKindsRequireHandlers = (credential: ReturnType<typeof providerConfigFor>): string => {
-  // @ts-expect-error a credential kind with no handler must not compile.
-  const missingKind: CredentialKindTable<string> = { "oauth-file": (source) => source.authFile };
+const credentialKindsRequireHandlers = (credential: Credential): string => {
+  const existingKinds = {
+    "oauth-file": (source: Extract<typeof credential, { kind: "oauth-file" }>) => source.authFile,
+    "api-key": (source: Extract<typeof credential, { kind: "api-key" }>) => source.envName,
+    "cli-signin": (source: Extract<typeof credential, { kind: "cli-signin" }>) => source.loginCommand,
+  };
+  // @ts-expect-error a table without a native-keychain handler must not compile.
+  const missingKind: CredentialKindTable<string> = existingKinds;
   void missingKind;
 
   const complete: CredentialKindTable<string> = {
-    "oauth-file": (source) => source.authFile,
-    "api-key": (source) => source.envName,
+    ...existingKinds,
+    "native-keychain": (source) => {
+      // @ts-expect-error a native-keychain credential has no token URL.
+      void source.oauthTokenUrl;
+      // @ts-expect-error a native-keychain credential has no host override.
+      void source.allowInsecureBaseUrl;
+      return source.keychainService;
+    },
   };
   return withCredential(credential, complete);
 };
@@ -40,9 +51,12 @@ const codexSlice: CodexProviderConfig = {
   allowInsecureBaseUrl: false,
 };
 
-const providerConfigsIsTotalOverProviderId = (together: ProviderConfigs["together"], kimi: ProviderConfigs["kimi"]): void => {
+const providerConfigsIsTotalOverProviderId = (
+  together: ProviderConfigs["together"], kimi: ProviderConfigs["kimi"], gemini: ProviderConfigs["gemini"],
+  cursor: ProviderConfigs["cursor"],
+): void => {
   // A record covering every ProviderId is the only accepted shape.
-  const complete: ProviderConfigs = { codex: codexSlice, together, kimi };
+  const complete: ProviderConfigs = { codex: codexSlice, together, kimi, gemini, cursor };
   void complete;
 
   // @ts-expect-error a ProviderId with no slice must not compile.
@@ -79,3 +93,35 @@ const providerSettingsAreReachableOnlyThroughProviders = (config: Config): void 
   void anthropicAsProvider;
 };
 void providerSettingsAreReachableOnlyThroughProviders;
+
+const hintsAreOptionalAndReadOnly = (config: Config): string | undefined => {
+  const missingBlock: Pick<Config, "hints"> = {};
+  const missingText: NonNullable<Config["hints"]> = {};
+  void [missingBlock, missingText];
+
+  // @ts-expect-error resolved config does not accept a new hints block.
+  config.hints = {};
+  if (config.hints !== undefined) {
+    // @ts-expect-error resolved hint text is read-only.
+    config.hints.notEnabled = "replacement";
+  }
+  return config.hints?.notEnabled;
+};
+void hintsAreOptionalAndReadOnly;
+
+const authFallbacksAreReadOnly = (config: Config): string | undefined => {
+  type Expected = Readonly<Record<string, { readonly claudeModel: string }>>;
+  const shape: [Config["authFallbacks"], Expected] extends [Expected, Config["authFallbacks"]] ? true : false = true;
+  void shape;
+  // @ts-expect-error the resolved config owns the fallback record.
+  config.authFallbacks = {};
+  // @ts-expect-error the record does not accept new entries.
+  config.authFallbacks.terra = { claudeModel: "opus" };
+  const entry = config.authFallbacks["terra"];
+  if (entry !== undefined) {
+    // @ts-expect-error an entry does not accept a new target.
+    entry.claudeModel = "opus";
+  }
+  return entry?.claudeModel;
+};
+void authFallbacksAreReadOnly;

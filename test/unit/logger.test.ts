@@ -1,6 +1,67 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { createConsoleLogger } from "../../src/logger.js";
+import { createConsoleLogger, renderLogLine, type LogFields } from "../../src/logger.js";
+import { SUBSWITCH_VERSION } from "../../src/version.js";
+
+it("renders a plain line with only the allowed fields", () => {
+  const fields = { pid: 42, signal: "SIGHUP", exitCode: 0, version: SUBSWITCH_VERSION, other: "omit" } as const;
+  assert.equal(
+    renderLogLine("info", "relay\x1b stopped", fields),
+    `level=info event="relay stopped" pid=42 signal=SIGHUP exitCode=0 version=${SUBSWITCH_VERSION}`,
+  );
+});
+
+it("renders a reload rejection with its reason", () => {
+  const fields = { reason: "read", message: "omit" } as const;
+  assert.equal(
+    renderLogLine("warn", "config_reload_rejected", fields),
+    "level=warn event=config_reload_rejected reason=read",
+  );
+});
+
+describe("auth fallback log lines", () => {
+  const history = "omit this fixture history";
+  const cases = [
+    { event: "auth_fallback", fields: { provider: "codex", model: "gpt-6.1-terra", target: "gpt-6.1-terra", reason: "credential_missing" },
+      suffix: "model=gpt-6.1-terra provider=codex target=gpt-6.1-terra reason=credential_missing" },
+    { event: "auth_fallback", fields: { provider: "cursor", target: "composer-2.5", reason: "credential_missing" },
+      suffix: "provider=cursor target=composer-2.5 reason=credential_missing" },
+    { event: "auth_fallback", fields: { provider: "together", entry: 2, target: "entry=2", reason: "upstream_auth" },
+      suffix: 'provider=together target="entry=2" entry=2 reason=upstream_auth' },
+    { event: "auth_fallback_ignored", fields: { entry: 3, reason: "unknown_model" },
+      suffix: "entry=3 reason=unknown_model" },
+    { event: "auth_fallback_declined", fields: { provider: "kimi", model: "k3", reason: "history_thinking" },
+      suffix: "model=k3 provider=kimi reason=history_thinking" },
+  ];
+  for (const { event, fields, suffix } of cases) {
+    it(`renders ${event} with ${suffix}`, () => {
+      // Exercise the sink with fields from an unchecked caller.
+      assert.equal(renderLogLine("warn", event, { ...fields, history } as unknown as LogFields),
+        `level=warn event=${event} ${suffix}`);
+    });
+  }
+
+  for (const entry of [0, -1, 1.5, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1, "2"]) {
+    it(`omits an invalid entry (${typeof entry} ${entry})`, () => {
+      assert.equal(renderLogLine("warn", "auth_fallback_ignored", { entry } as unknown as LogFields),
+        "level=warn event=auth_fallback_ignored");
+    });
+  }
+
+  for (const target of ["fixture/marker", "claude-sonnet-5-5", "claude-unknown-model", "entry=0", "entry=1.5", "entry=9007199254740992"]) {
+    it(`omits a target outside the catalog and entry labels (${target})`, () => {
+      assert.equal(renderLogLine("warn", "auth_fallback", { target } as unknown as LogFields),
+        "level=warn event=auth_fallback");
+    });
+  }
+});
+
+it("preserves the console format for a quoted event and its fields", () => {
+  const lines: string[] = [];
+  const logger = createConsoleLogger("info", (line) => lines.push(line), true);
+  logger.log("info", "a b", { status: 200 });
+  assert.match(lines[0] ?? "", /^\x1b\[2m\d{2}:\d{2}:\d{2}\x1b\[22m level=\x1b\[36minfo\x1b\[39m event=\x1b\[1m"a b"\x1b\[22m status=200$/);
+});
 
 describe("createConsoleLogger", () => {
   it("filters below the minimum level", () => {

@@ -7,7 +7,7 @@ import type { Logger } from "./logger.js";
 import { providerEvents } from "./provider-events.js";
 import type { ProviderId } from "./models.js";
 import type { ProviderAuth, ProviderCredential } from "./provider-auth.js";
-import type { ProviderHandler } from "./provider-handler.js";
+import type { LegOutcome, ProviderHandler, ProviderMessageOptions } from "./provider-handler.js";
 import type { ReasoningCache } from "./reasoning-cache.js";
 import { estimateTokens, translateRequest } from "./codex-request.js";
 import { deriveConversationKey } from "./conversation-key.js";
@@ -159,7 +159,9 @@ export const createCodexHandler = <P extends ProviderId>(deps: CodexHandlerDeps<
   // slice, so there is no reason to rebuild on every request. (avoids PF-005)
   const transportConstants = codexTransportConstants(provider.userAgent);
 
-  const handleMessages = async (_req: IncomingMessage, res: ServerResponse, _rawBody: Buffer, parsedBody: unknown, canonicalModel: string): Promise<void> => {
+  const handleMessages = async (_req: IncomingMessage, res: ServerResponse, _rawBody: Buffer, parsedBody: unknown, canonicalModel: string,
+    options?: ProviderMessageOptions): Promise<LegOutcome | undefined> => {
+    const { observe, replyMode } = options ?? {};
     // parsedBody is pre-parsed by the server (JSON.parse called once at the request level).
     // The handler must not call JSON.parse again — that would violate the P4 contract.
     const parsed = AnthropicRequestSchema.safeParse(parsedBody);
@@ -167,8 +169,8 @@ export const createCodexHandler = <P extends ProviderId>(deps: CodexHandlerDeps<
       respondJson(res, 400, toAnthropicErrorBody("invalid_request_error", "request body is not a valid messages request"));
       return;
     }
-    // Keep the as-requested model name for log sites — users grep for what they typed.
-    const model = parsed.data.model;
+    // Keep the label separate from the model used for translation and the conversation key.
+    const model = options?.logLabel ?? parsed.data.model;
 
     // Substitute the canonical id so that deriveConversationKey and translateRequest
     // both see a stable, alias-free model string. When the inbound model is already
@@ -199,7 +201,8 @@ export const createCodexHandler = <P extends ProviderId>(deps: CodexHandlerDeps<
       logger.log("info", events.effortApplied, { model, effort: translated.value.effort });
     }
 
-    await runTranslatedLeg(res, {
+    return runTranslatedLeg(res, {
+      handOff: options?.handOff,
       url: responsesUrl,
       name: providerId,
       model,
@@ -215,20 +218,21 @@ export const createCodexHandler = <P extends ProviderId>(deps: CodexHandlerDeps<
       redirect: "follow",
       buildHeaders: (credential) => buildHeaders(credential, sessionId, transportConstants),
       limitKey: CODEX_LIMIT_KEY,
+      onUpstreamFailure: observe,
       renderUpstreamError: (status, detail, headers) => {
         const retryAfter = headers.get("retry-after");
         const remediation = status === 401 ? authHint : "";
         return {
           ...upstreamStatusToAnthropicError(status),
-          message: `${providerId} upstream error (${status})${detail === "" ? "" : `: ${detail}`}${remediation}`,
+          message: `${providerId} upstream error (${status})${replyMode === "fallback" || detail === "" ? "" : `: ${detail}`}${remediation}`,
           ...(retryAfter !== null ? { headers: { "retry-after": retryAfter } } : {}),
         };
       },
       createTranslator: () => ({
         parser: createSseParser(provider.maxSseEventBytes),
         translator: createAnthropicSseTranslator({
-          // Use the canonical model when the upstream response omits it.
           model: request.model,
+          replyMode,
           logger,
           providerId,
           onReasoningItems: (callId, items) => cache.put(callId, items),

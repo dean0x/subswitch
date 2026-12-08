@@ -156,7 +156,14 @@ describe("startSubswitch auth files", () => {
       assert.deepEqual(await readdir(dir), []);
       const codex = await post(proxy.url, "/v1/messages", messages("gpt-5.6-sol"));
       assert.equal(codex.status, 401);
-      assert.match(await codex.text(), /cannot read codex auth file/);
+      const body: unknown = await codex.json();
+      assert.deepEqual(body, {
+        type: "error",
+        error: {
+          type: "authentication_error",
+          message: "Subswitch did not find the Codex sign-in. Run `codex login` in your own Terminal.",
+        },
+      });
       const claude = await post(proxy.url, "/codex/v1/responses", { model: "sonnet", input: "hi" });
       assert.equal(claude.status, 503);
       assert.match(await claude.text(), /Cannot read Claude subscription credentials/);
@@ -225,6 +232,42 @@ const togetherRig = async (t: TestContext, options: Parameters<typeof startSubsw
   const response = await post(subswitch.url, "/v1/messages", messages("together:fixture/model"));
   return { together, subswitch, status: response.status, body: await response.text() };
 };
+
+it("uses the snapshot body cap for the next Anthropic request", async (t) => {
+  const upstream = await startFakeUpstream((_req, res) => res.end("origin"));
+  t.after(upstream.close);
+  const makeConfig = (maxBufferedBodyBytes: number) => loadConfig({ configPath: "fixture", env: {},
+    readFile: () => JSON.stringify({ anthropic: { baseUrl: upstream.url }, limits: { maxBufferedBodyBytes } }),
+  });
+  const start = makeConfig(4_096);
+  const changed = makeConfig(64);
+  assert.equal(start.ok, true);
+  assert.equal(changed.ok, true);
+  const modes: LogFields["bodyMode"][] = [];
+  const built = buildTestDeps(start.value.config, { log: (_level, event, fields) => {
+    if (event === "request_complete") modes.push(fields?.bodyMode);
+  } });
+  assert.equal(built.ok, true);
+  let current = built.value.initialSnapshot;
+  const server = createProxyServer(built.value, () => current);
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  assert.equal((await listenServer(server, 0, "127.0.0.1")).ok, true);
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const body = JSON.stringify({ model: "claude-fixture", messages: [{ role: "user", content: "x".repeat(100) }] });
+  const post = async () => {
+    const response = await fetch(`http://127.0.0.1:${address.port}/v1/messages`, { method: "POST", body, signal: t.signal });
+    assert.equal(await response.text(), "origin");
+  };
+  await post();
+  assert.equal(typeof built.value.buildReloadSnapshot, "function");
+  const reloaded = built.value.buildReloadSnapshot(changed.value, start.value, current);
+  assert.equal(reloaded.ok, true);
+  current = reloaded.value;
+  await post();
+  assert.deepEqual(modes, ["buffered", "streamed"]);
+  assert.deepEqual(upstream.requests.map(request => request.body.toString()), [body, body]);
+});
 
 it("refuses the Together store in the direct test builder", async (t) => {
   const upstream = await startFakeUpstream(sseHandler(lateToolNames));

@@ -1,9 +1,10 @@
 import { constants } from "node:fs";
-import { mkdir, open, rename, unlink, lstat } from "node:fs/promises";
+import { open } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Logger } from "./logger.js";
 import type { LimitObservation } from "./limit-observation.js";
+import { PrivateJsonlWriter } from "./private-jsonl-writer.js";
 
 const FILE_BYTES = 2 * 1024 * 1024;
 const FILES = 4;
@@ -20,105 +21,29 @@ export function limitDirectory(
 }
 /** Asynchronous bounded private artifacts. Disk failure never blocks inference. */
 export class LimitRecorder {
-  private pending = Promise.resolve();
-  private queued = 0;
-  private warned = false;
+  private readonly writer: PrivateJsonlWriter;
   private readonly tasks = new Set<Promise<void>>();
-  constructor(
-    readonly directory: string,
-    private readonly logger: Logger,
-  ) {}
+  constructor(readonly directory: string, logger: Logger) {
+    this.writer = new PrivateJsonlWriter({
+      directory,
+      stem: "events",
+      maxBytes: FILE_BYTES,
+      fileCount: FILES,
+      recordBytes: RECORD_BYTES,
+      droppedCode: "limit_recording_dropped",
+      unavailableCode: "limit_recording_unavailable",
+    }, logger);
+  }
   readonly record = (observation: LimitObservation): void => {
-    const line = JSON.stringify(observation) + "\n";
-    if (Buffer.byteLength(line) > RECORD_BYTES || this.queued >= 32) {
-      this.warn("limit_recording_dropped");
-      return;
-    }
-    this.queued++;
-    this.pending = this.pending
-      .then(() => this.append(line))
-      .catch(() => this.warn("limit_recording_unavailable"))
-      .finally(() => this.queued--);
+    this.writer.record(observation);
   };
-  private warn(code: string): void {
-    if (this.warned) return;
-    this.warned = true;
-    try {
-      this.logger.log("warn", code);
-    } catch {
-      /* Diagnostics remain optional. */
-    }
-  }
-  private async append(line: string): Promise<void> {
-    await mkdir(this.directory, { recursive: true, mode: 0o700 });
-    const directory = await lstat(this.directory);
-    if (
-      !directory.isDirectory() ||
-      directory.isSymbolicLink() ||
-      (process.getuid && directory.uid !== process.getuid()) ||
-      directory.mode & 0o077
-    )
-      throw new Error("unsafe_limit_directory");
-    const path = join(this.directory, "events.jsonl");
-    let file: Awaited<ReturnType<typeof open>> | undefined = await open(
-      path,
-      constants.O_APPEND |
-        constants.O_CREAT |
-        constants.O_WRONLY |
-        constants.O_NOFOLLOW,
-      0o600,
-    );
-    try {
-      const stat = await file.stat();
-      if (
-        !stat.isFile() ||
-        stat.size > FILE_BYTES ||
-        stat.nlink !== 1 ||
-        stat.mode & 0o077 ||
-        (process.getuid && stat.uid !== process.getuid())
-      )
-        throw new Error("unsafe_limit_file");
-      if (stat.size + Buffer.byteLength(line) > FILE_BYTES) {
-        await file.close();
-        file = undefined;
-        await unlink(
-          join(this.directory, "events." + (FILES - 1) + ".jsonl"),
-        ).catch((error) => {
-          if (error.code !== "ENOENT") throw error;
-        });
-        for (let index = FILES - 2; index >= 0; index--) {
-          const from = join(
-            this.directory,
-            index === 0 ? "events.jsonl" : "events." + index + ".jsonl",
-          );
-          await rename(
-            from,
-            join(this.directory, "events." + (index + 1) + ".jsonl"),
-          ).catch((error) => {
-            if (error.code !== "ENOENT") throw error;
-          });
-        }
-        file = await open(
-          path,
-          constants.O_APPEND |
-            constants.O_CREAT |
-            constants.O_WRONLY |
-            constants.O_NOFOLLOW,
-          0o600,
-        );
-      }
-      await file!.writeFile(line);
-    } finally {
-      await file?.close();
-    }
-  }
   readonly track = (task: Promise<void>): void => {
     this.tasks.add(task);
     void task.finally(() => this.tasks.delete(task)).catch(() => undefined);
   };
   async flush(): Promise<void> {
     await Promise.allSettled([...this.tasks]);
-    await this.pending;
+    await this.writer.flush();
   }
 }
 export function withLimitRecorder(

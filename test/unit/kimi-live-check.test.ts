@@ -1,18 +1,29 @@
 /**
  * The Kimi live check: its live gate, its caps, its run rules, its user config check and
- * its evidence check. No test here starts the check, reads a real home or a sign-in file,
+ * its evidence check. No test here starts a live probe, reads a real home or sign-in file,
  * or sends a request off the loopback host. Every Kimi value is fabricated.
  */
 import assert from "node:assert/strict";
-import { createServer } from "node:http";
+import { mkdir, rm, writeFile } from "node:fs/promises";
+import { createServer, Server } from "node:http";
 import type { AddressInfo } from "node:net";
+import { dirname, join, relative } from "node:path";
 import { describe, it, type TestContext } from "node:test";
-import { loadConfig } from "../../src/config.js";
+import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { actionsDirectory, freePort } from "../../e2e/gates/live-check-shared.js";
+import { DEFAULT_PORT, loadConfig, userConfigPath } from "../../src/config.js";
+import { KIMI_REGION_TABLE } from "../../src/kimi-constants.js";
+import { KIMI_MODELS } from "../../src/kimi-models.js";
+import { actionControlPath } from "../../src/routing/action-control.js";
+import * as gate from "../../e2e/gates/kimi-live-check.js";
 import {
   CAP_LIMITS, COOLDOWN_MS, CapLedger, KIMI_MESSAGES_URL, KIMI_TOKEN_URL, LIVE_PHRASE, MAX_BODY_BYTES, PROBE_MODEL,
   cappedClaudeForwarder, cappedKimiFetch, checkEvidence, checkUserConfig, emptyCounts, liveGate, main, parseArguments,
   reserveDispatch, verdict, type Counts, type Evidence, type Exercise, type GateIO, type DispatchKind, type LiveArguments,
 } from "../../e2e/gates/kimi-live-check.js";
+import { nativeProcess } from "../../e2e/gates/native-process.js";
+import { cliChildFolders } from "../helpers/cli-child.js";
 
 const ROOT = "/fabricated/evidence";
 
@@ -87,15 +98,49 @@ describe("Kimi live check: the entry", () => {
 
     const passed = await runMain(["--live", "--evidence-root", ROOT]);
     assert.equal(passed.code, 0);
-    assert.deepEqual(passed.runs, [{ mode: "live", evidenceRoot: ROOT }]);
+    assert.deepEqual(passed.runs, [{ mode: "live", evidenceRoot: ROOT, model: "kimi-for-coding" }]);
   });
 
   it("passes the dry-run arguments through without the live gate", async () => {
     const dry = await runMain(["--evidence-root", ROOT, "--dry-run"], { env: { CI: "true" }, stdinIsTTY: false, stdoutIsTTY: false });
     assert.equal(dry.code, 0);
     assert.deepEqual(dry.asked, [], "the dry run does not ask for the phrase");
-    assert.deepEqual(dry.runs, [{ mode: "dry-run", evidenceRoot: ROOT }]);
+    assert.deepEqual(dry.runs, [{ mode: "dry-run", evidenceRoot: ROOT, model: "kimi-for-coding" }]);
   });
+
+  const models = ["kimi-for-coding", "k3.1-pro", "k3.1-pro-highspeed"] as const;
+
+  it("restricts the gate models to the three exact catalog IDs", () => {
+    assert.deepEqual(gate.KIMI_PROBE_MODELS, models);
+    assert.ok(models.every((model) => KIMI_MODELS.some(({ id }) => id === model)));
+  });
+
+  for (const model of models) {
+    it(`prompts for the exact phrase for ${model}`, async () => {
+      const args = ["--live", "--evidence-root", ROOT, "--model", model];
+      const phrase = model === "kimi-for-coding" ? LIVE_PHRASE :
+        `start the Kimi live check on ${model}: 18 Kimi attempts, 8 Claude requests, 1 refresh, 1 MiB and 180 s per reply, 15 min session`;
+      const result = await runMain(args, {}, { line: phrase });
+      assert.equal(result.code, 0);
+      assert.deepEqual(result.runs, [{ mode: "live", evidenceRoot: ROOT, model }]);
+      assert.equal(result.asked[0]?.split("\n")[1]?.trim(), phrase);
+      const refused = await runMain(args, {}, { line: model === "kimi-for-coding" ? "yes" : LIVE_PHRASE });
+      assert.equal(refused.code, 2);
+      assert.deepEqual(refused.runs, []);
+      assert.deepEqual(refused.lines, [JSON.stringify({ success: false, code: "phrase_mismatch" })]);
+    });
+  }
+
+  for (const modelArgs of [["--model"], ["--model", "k3"], ["--model", "kimi:k3.1-pro"],
+    ["--model", "k3.1-pro", "--model", "k3.1-pro"]]) {
+    it(`refuses model options ${JSON.stringify(modelArgs)} before the gate`, async () => {
+      const result = await runMain(["--live", "--evidence-root", ROOT, ...modelArgs]);
+      assert.equal(result.code, 2);
+      assert.deepEqual(result.lines, [JSON.stringify({ success: false, code: "invalid_model" })]);
+      assert.deepEqual(result.asked, []);
+      assert.deepEqual(result.runs, []);
+    });
+  }
 
   for (const args of [[], ["--live"], ["--live", "--evidence-root"], ["--live", "--dry-run", "--evidence-root", ROOT],
     ["--live", "--evidence-root", ROOT, "--extra"], ["--live", "--evidence-root", "relative/evidence"],
@@ -225,6 +270,59 @@ describe("Kimi live check: the capped Kimi fetch", () => {
     assert.equal(calls.length, 0);
   });
 
+  it("refuses the default body when a different model is selected", async () => {
+    const ledger = new CapLedger();
+    const { calls, transport } = recorder();
+    const send = cappedKimiFetch(ledger, transport, undefined, { model: "k3.1-pro" });
+    assert.equal((await send(KIMI_MESSAGES_URL, post(body({ model: "k3.1-pro" })))).status, 200);
+    await assert.rejects(send(KIMI_MESSAGES_URL, post(body())), { message: "unexpected_model" });
+    assert.equal(calls.length, 1);
+  });
+
+  it("records a reply timeout when the transport rejects before headers", async () => {
+    const ledger = new CapLedger();
+    const send = cappedKimiFetch(ledger, async (_url, init) => {
+      const signal = init?.signal;
+      assert.ok(signal);
+      await sleep(1000, undefined, { signal });
+      assert.fail("The transport must abort before it returns headers");
+    }, undefined, { timeoutMs: 30 });
+    await assert.rejects(send(KIMI_MESSAGES_URL, post(body())), { message: "reply_timeout" });
+    assert.deepEqual(ledger.refusals, ["reply_timeout"]);
+  });
+
+  const replyBytes = 1024 * 1024;
+  for (const variant of ["exact", "over", "stall"] as const) {
+    it(`checks the Kimi reply cutoff: ${variant}`, async () => {
+      let cancelled = false;
+      const upstream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array(replyBytes));
+          if (variant === "over") controller.enqueue(new Uint8Array(1));
+          if (variant === "exact") controller.close();
+        },
+        cancel() { cancelled = true; },
+      });
+      const ledger = new CapLedger();
+      const { transport } = recorder(async () => new Response(upstream));
+      const send = cappedKimiFetch(ledger, transport, undefined, variant === "stall" ? { timeoutMs: 30 } : undefined);
+      const reply = await send(KIMI_MESSAGES_URL, post(body()));
+      if (variant === "exact") assert.equal((await reply.arrayBuffer()).byteLength, replyBytes);
+      else {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const guard = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("test_timeout")), 500); });
+        try {
+          await assert.rejects(Promise.race([reply.arrayBuffer(), guard]),
+            { message: variant === "over" ? "cost_cap" : "reply_timeout" });
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+      assert.equal(cancelled, variant !== "exact");
+      assert.deepEqual(ledger.refusals, variant === "exact" ? [] : [variant === "over" ? "cost_cap" : "reply_timeout"]);
+    });
+  }
+
   const refusedBodies: ReadonlyArray<readonly [string, string, string]> = [
     ["a body over 4 MiB", body({ padding: "x".repeat(MAX_BODY_BYTES) }), "invalid_body"],
     ["a body that is not JSON", "not json", "invalid_body"],
@@ -238,6 +336,25 @@ describe("Kimi live check: the capped Kimi fetch", () => {
       const { calls, transport } = recorder();
       await assert.rejects(cappedKimiFetch(ledger, transport)(KIMI_MESSAGES_URL, post(text)), { message: code });
       assert.equal(calls.length, 0);
+    });
+  }
+
+  const sessionRead = '1\t{"name":"probe-this-run"}';
+  for (const [phase, content] of [["probe", "blue"], ["session", sessionRead]] as const) {
+    it(`forwards the exact ${phase} result and nothing from the other phase`, async () => {
+      const ledger = new CapLedger();
+      ledger.phase = phase;
+      const { calls, transport } = recorder();
+      const send = cappedKimiFetch(ledger, transport, sessionRead);
+      const result = (value: string) => body({ messages: [{ role: "user", content: [{
+        type: "tool_result", tool_use_id: "toolu_fixture", content: value,
+      }] }] });
+      assert.equal((await send(KIMI_MESSAGES_URL, post(result(content)))).status, 200);
+      assert.equal(ledger.dispatches[0]?.toolResult, true);
+      await assert.rejects(send(KIMI_MESSAGES_URL, post(result(phase === "probe" ? sessionRead : "blue"))),
+        { message: "broken_cap" });
+      assert.equal(calls.length, 1);
+      assert.deepEqual(ledger.refusals, ["broken_cap"]);
     });
   }
 
@@ -380,17 +497,98 @@ describe("Kimi live check: the user config", () => {
   });
 
   it("takes the port from a user config without the block", () => {
-    assert.deepEqual(checkUserConfig(loaded(JSON.stringify({ port: 4999 }))), { ok: true, value: { port: 4999 } });
+    assert.deepEqual(checkUserConfig(loaded(JSON.stringify({ port: 4999 }))), {
+      ok: true, value: { port: 4999, configPath: `${HOME}/.config/subswitch/config.json` },
+    });
   });
 
   it("refuses a user config that does not load", () => {
     assert.deepEqual(checkUserConfig(loaded("{ not json")), { ok: false, error: "user_config_invalid" });
   });
+
+  async function scratchConfig(t: TestContext) {
+    const folders = await cliChildFolders();
+    const { home, configHome, configFile } = folders;
+    t.after(() => rm(home, { recursive: true, force: true }));
+    const env = { HOME: home, XDG_CONFIG_HOME: configHome, TMPDIR: home, SUBSWITCH_CONFIG: configFile };
+    const port = await freePort();
+    assert.notEqual(port, DEFAULT_PORT);
+    const userFile = userConfigPath(env);
+    await mkdir(dirname(userFile), { recursive: true });
+    await writeFile(env.SUBSWITCH_CONFIG, JSON.stringify({ port }));
+    return { folders, env, port, userFile };
+  }
+
+  const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
+
+  it("binds the scratch port only when an explicit config exists and neither config has a Kimi block", async (t) => {
+    const { folders: { home }, env, port, userFile } = await scratchConfig(t);
+    const signIn = join(home, ".kimi-code", "credentials", KIMI_REGION_TABLE.global.credentialFile);
+    await mkdir(dirname(signIn), { recursive: true });
+    await writeFile(signIn, "");
+    for (const [key, value] of Object.entries(env)) {
+      const original = process.env[key];
+      t.after(() => { if (original === undefined) delete process.env[key]; else process.env[key] = original; });
+      process.env[key] = value;
+    }
+    t.mock.method(process, "cwd", () => repoRoot);
+    const ports: unknown[] = [];
+    // Refuse at the listen boundary. The check never binds or starts the probe.
+    t.mock.method(Server.prototype, "listen", function (this: Server, ...args: unknown[]) {
+      ports.push(args[0]);
+      this.emit("error", new Error("test bind refused"));
+      return this;
+    });
+    const runSetup = async (label: string): Promise<string> => {
+      const evidenceRoot = join(home, label);
+      await mkdir(evidenceRoot, { mode: 0o700 });
+      const lines: string[] = [];
+      assert.equal(await gate.runCheck({ mode: "live", model: PROBE_MODEL, evidenceRoot }, (line) => lines.push(line)), false);
+      return lines.at(-1) ?? "";
+    };
+    await t.test("uses the scratch port", async () => {
+      await writeFile(userFile, JSON.stringify({ port: DEFAULT_PORT }));
+      assert.match(await runSetup("plain"), /"failure":"listen_failed"/);
+      assert.deepEqual(ports, [port]);
+    });
+    await t.test("refuses a Kimi block in the default user config", async () => {
+      await writeFile(userFile, JSON.stringify({ port: DEFAULT_PORT, providers: { kimi: {} } }));
+      assert.equal(await runSetup("default-block"), '{"success":false,"code":"user_config_has_kimi_block"}');
+    });
+    await t.test("refuses a Kimi block in the scratch config", async () => {
+      await writeFile(userFile, JSON.stringify({ port: DEFAULT_PORT }));
+      await writeFile(env.SUBSWITCH_CONFIG, JSON.stringify({ port, providers: { kimi: {} } }));
+      assert.equal(await runSetup("scratch-block"), '{"success":false,"code":"user_config_has_kimi_block"}');
+    });
+    await t.test("refuses when SUBSWITCH_CONFIG is not set", async () => {
+      delete process.env["SUBSWITCH_CONFIG"];
+      assert.equal(await runSetup("missing"), '{"success":false,"code":"scratch_config_required"}');
+    });
+    assert.deepEqual(ports, [port]);
+  });
+
+  it("selects the printed scratch config in a shell without SUBSWITCH_CONFIG", async (t) => {
+    const { folders: { home, configHome }, port, userFile } = await scratchConfig(t);
+    const configPath = join(home, "owner's scratch config.json");
+    await writeFile(configPath, JSON.stringify({ port }));
+    await writeFile(userFile, JSON.stringify({ port: DEFAULT_PORT }));
+    const directory = actionsDirectory(home);
+    const selected = actionControlPath(port, directory);
+    // Use distinct local refusals. Neither path starts an action or makes a request.
+    await mkdir(actionControlPath(DEFAULT_PORT, directory), { recursive: true });
+    await mkdir(dirname(selected), { recursive: true });
+    await writeFile(selected, "{}", { mode: 0o600 });
+    const command = gate.renderLiveCommand(home, relative(repoRoot, configPath), PROBE_MODEL);
+    const result = await nativeProcess("/bin/sh", ["-c", command],
+      { cwd: home, env: { HOME: home, XDG_CONFIG_HOME: configHome, TMPDIR: home, PATH: home }, timeoutMs: 5000 });
+    assert.equal(result.code, 1, result.stderr);
+    assert.equal(result.stderr.trim(), "subswitch: invalid_action_control_file");
+  });
 });
 
 describe("Kimi live check: the evidence", () => {
   const sample = (): Evidence => ({
-    schemaVersion: 1, mode: "dry-run", success: true, failure: null, durationMs: 1200, cooldownMs: 75_000,
+    schemaVersion: 1, mode: "dry-run", model: "kimi-for-coding", success: true, failure: null, durationMs: 1200, cooldownMs: 75_000,
     caps: { limits: CAP_LIMITS, used: { ...emptyCounts(), kimi: 6, kimiTokens: 1536, refresh: 1, loopback: 9 } },
     refusals: [], probes: [{ name: "stream", status: "2xx", ok: true }, { name: "cancel", status: "2xx", ok: true }],
     renewal: { expected: true, tokenPosts: 1, status: "2xx", storeChanged: true },
@@ -406,6 +604,13 @@ describe("Kimi live check: the evidence", () => {
 
   it("accepts a report of counts, status classes, fixed codes and booleans", () => {
     assert.equal(checkEvidence(sample()), true);
+  });
+
+  it("requires a model from the closed list in the evidence", () => {
+    assert.equal(checkEvidence({ ...sample(), model: "k3.1-pro-highspeed" }), true);
+    assert.equal(checkEvidence({ ...sample(), model: "dry-run" }), false);
+    const { model: _model, ...withoutModel } = sample();
+    assert.equal(checkEvidence(withoutModel), false);
   });
 
   for (const leak of LEAKS) {

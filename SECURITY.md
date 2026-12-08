@@ -25,20 +25,32 @@ update to the newest commit before reporting.
 
 ## Security model
 
-subswitch is a **loopback-only development proxy**. It binds `127.0.0.1` and its
-only clients are the developer's own tools on the same machine. It sits between
-Claude Code and its upstreams — `api.anthropic.com`, the Codex backend, only for
-requests that name a Together model the paid Together AI API, and only with a
-`providers.kimi` block the Kimi coding API — all reached over TLS.
+subswitch is a **loopback-only development proxy**. Its intended clients are the developer's own tools on the same machine.
+It connects Claude Code to `api.anthropic.com` and the Codex backend.
+It uses the paid Together AI API for requests that name a Together model and for active redirects to Together.
+The Kimi coding API requires a `providers.kimi` block. The relay's HTTP upstreams use TLS.
+The Cursor route requires a `providers.cursor` block and uses the signed-in Cursor CLI.
 
 Defense-in-depth controls built into the proxy:
 
-- **Loopback binding.** The server binds `127.0.0.1` and is never exposed to the
-  network. Claude Code requires a plain-HTTP local base URL; traffic to subswitch
-  never leaves the machine, and every upstream leg uses TLS. Loopback binding is not
-  authentication: subswitch has no local token, so any local process can send
-  requests through it, including paid Together requests (see
-  [Together AI API key](#together-ai-api-key)).
+- **Loopback binding.** The server binds `127.0.0.1` and does not listen on other interfaces.
+  Claude Code uses a plain HTTP local URL. Client traffic to subswitch stays on the machine.
+  The Cursor CLI connects to Cursor directly.
+  Loopback is not authentication. The relay has no local token.
+  Any local process that can reach the port can use the relay, including paid Together requests.
+  See [Together AI API key](#together-ai-api-key).
+- **macOS login service.** The service runs the relay from login. The relay has no local token in this mode.
+  Install checks the config file and any file that `NODE_EXTRA_CA_CERTS` names.
+  Both files must be regular files that you own, with one link and no group or other write bits.
+  Parent folders must belong to you or root, with no symbolic links or group or other write bits.
+  Install saves and prints the extra certificate path. Node reads that file at each start.
+  The relay checks the config file and its parent folders at each start.
+  Use `subswitch service uninstall` to unload the service and remove its plist.
+- **Private relay files.** The relay writes `relay.json` and `relay.log` under
+  `~/.cache/subswitch/relay/<port>/`. The port folder has mode `0700`.
+  The relay creates files with mode `0600`. Detached and service starts use `boot.log` for stderr.
+  `GET /__subswitch/health` returns the relay PID and nonce. These fields identify the relay.
+  The relay does not use them for access control.
 - **Credentials never transit subswitch's config.** The Anthropic leg is a verbatim
   byte relay — `authorization` and every `anthropic-*` header pass through
   untouched. The Codex leg reads `~/.codex/auth.json` (written by the Codex CLI),
@@ -133,17 +145,19 @@ See [production acceptance](e2e/gates/production-parity.md).
 
 ## Together AI API key
 
-The Together AI route is the only paid destination. Together bills each request per
-token to the user's own API key. SubSwitch uses the key only for a Claude Code request
-that names a Together model; no other route and no fallback uses it. A Together model
-name is a `together:<model-id>` name, or the full id or family name of one of the six
-registered Together models: `Qwen/Qwen3.8-Flash`, `deepseek-ai/DeepSeek-V4-Pro-0813`,
+The Together AI route is the only paid API-key destination. Together bills each request per
+token to the user's own API key. A request that names a Together model can use the key.
+A Together model name is a `together:<model-id>` name, or the full id or family name of one
+of the six registered Together models: `Qwen/Qwen3.8-Flash`, `deepseek-ai/DeepSeek-V4-Pro-0813`,
 `deepseek-ai/DeepSeek-V4.1-Flash-1017`, `zai-org/GLM-5.3`, `zai-org/GLM-5.3-Flash` and
 `moonshotai/Kimi-K3.1-Pro` (the README lists their family names). A bare id or family
 name of a registered model routes to the paid Together route and spends the user's
-balance, the same as `together:<id>`. Claude Code is the only supported client for this
-route. This section describes the configured behavior; a live check against the Together
-API is not done yet (`npm run probe:together`, see
+balance, the same as `together:<id>`.
+A [model redirect](README.md#model-redirect) to Together can also use the key and requires `metered: true`.
+No other destination or fallback uses the key.
+Claude Code is the only supported client for this route. This section describes the
+configured behavior; a live check against the Together API is not done yet
+(`npm run probe:together`, see
 [Together live check (paid)](e2e/gates/README.md#together-live-check-paid)). Until it
 runs, the prices, the image support and the max output of the six registered models are
 UNCONFIRMED.
@@ -151,8 +165,8 @@ UNCONFIRMED.
 **Local spend exposure.** SubSwitch listens on loopback and has no local token. Any
 local process on the machine can send a Together request to the proxy, and
 SubSwitch sends it to Together with the key. The `Host`/`Origin` gate stops web
-pages, not local processes. Use a small prepaid Together balance with auto-recharge
-off, and stop `subswitch serve` when you do not use Together.
+pages, not local processes. Use a small prepaid Together balance with auto-recharge off.
+When you do not use Together, stop the relay. For the login service, use `subswitch service uninstall`.
 
 **Spend limits.** Together has no budgets and no per-key spend caps, and Together
 meters usage with a delay, so spend can overshoot a prepaid balance. SubSwitch has no
@@ -165,7 +179,7 @@ request and does not retry.
 
 **Key source and handling.**
 
-- SubSwitch reads `TOGETHER_API_KEY` first. On macOS only, when that variable is not
+- A foreground or detached relay reads `TOGETHER_API_KEY` first. On macOS only, when that variable is not
   set, it reads the Keychain item with service `Subswitch Together API key` and
   account `subswitch`. It runs `/usr/bin/security` with fixed arguments, no shell, a
   10 s limit, an 8 KiB output limit and an environment that holds only `HOME`. Any
@@ -174,9 +188,9 @@ request and does not retry.
   `security add-generic-password -s "Subswitch Together API key" -a subswitch -w`.
   `-w` is last with no value, so `security` prompts for the key. Never put the key
   on a command line.
-- Set `TOGETHER_API_KEY` only in the environment of `subswitch serve`, not in Claude
-  Code settings. `subswitch run-action` removes it from the environment of the
-  native client that it starts.
+- For a manual relay start, set `TOGETHER_API_KEY` only in the environment of `subswitch serve`.
+  Do not set it in Claude Code settings. `subswitch run-action` removes it from the native client's environment.
+- The login service uses only the Keychain item for the Together key. It ignores `TOGETHER_API_KEY`.
 - SubSwitch reads the key once, on the first Together request, and keeps it in
   process memory until the process stops. A failed Keychain read is not kept, so
   the next request tries again and macOS can ask again.
@@ -189,19 +203,18 @@ request and does not retry.
 - A missing or malformed key gives a local 401 with no upstream request and no
   fallback to Anthropic. A malformed `together:` model name gives a local 400.
 
-**Configuration trust.** The whole `providers.together` block loads only from the
-user configuration or an explicit `SUBSWITCH_CONFIG` file. A project
-`subswitch.config.json` that sets it, even to `{}` or `null`, fails at load, so a
-workspace file cannot redirect the key or change the output cap. A workspace file can
-name a Together model, for example in a project `.claude/agents/*.md` file or a
-project Claude Code settings file. The name can be a `together:` name, or the id or
-family name of a registered Together model. When a key is available, those requests
-spend the user's Together balance and send the conversation to Together. Check a cloned
-repository for such names. `subswitch doctor` lists a Together agent pin only when no usable key is
+**Configuration trust.** The `providers.together` block and `modelRedirects` load only
+from the user configuration or an explicit `SUBSWITCH_CONFIG` file.
+A project `subswitch.config.json` that sets either key fails at load, even with `{}` or `null`.
+A workspace file can name a Together model in a project `.claude/agents/*.md` file
+or a project Claude Code settings file. The name can be a `together:` name, or the id or
+family name of a registered Together model. When a key is available, those requests spend the
+user's Together balance and send the conversation to Together. Check a cloned repository
+for such names. `subswitch doctor` lists a Together agent pin only when no usable key is
 found. The startup host check accepts `https://api.together.ai/v1` by default. With
 `providers.together.allowInsecureBaseUrl: true` it also accepts `api-inference.together.ai`
 and `us-api.together.ai`, and no other host; `api.together.xyz` is refused. Loopback
-is always accepted, for tests. A refused host stops `subswitch serve`.
+is accepted for tests. A refused host prevents relay startup.
 
 **Data disclosure.** Each Together request sends the conversation to Together: the
 system prompt, the messages, the tool definitions, the tool results (which can hold
@@ -213,7 +226,8 @@ reasoning stays in bounded process memory and is never sent to the client.
 The Kimi route is off by default. SubSwitch reads no Kimi file and sends nothing to Kimi
 unless the user configuration has a `providers.kimi` block. Claude Code is the only
 supported client for this route. This section describes the configured behavior; the
-tests use simulated Kimi servers, and a live check against Kimi is not done yet.
+tests use simulated Kimi servers. One capped live check against Kimi ran on 2026-11-29.
+The README [Known limitations](README.md#known-limitations) section gives its result.
 
 **Sign-in file.** The user signs in with `kimi login` in their own Terminal. SubSwitch
 never runs the Kimi CLI and never starts a sign-in. It reads the Kimi CLI sign-in file of
@@ -242,8 +256,7 @@ configuration or an explicit `SUBSWITCH_CONFIG` file. A project `subswitch.confi
 that sets it fails at load, so a workspace file cannot turn the route on, change the
 hosts or select another sign-in file. The region selects the hosts from a fixed table.
 A host, port or file name that does not match the region fails at load, and the block
-has no opt-in for other hosts. A loopback URL loads, but it stops `subswitch serve` at
-startup.
+has no opt-in for other hosts. A loopback URL passes the config load but prevents relay startup.
 
 **No fallback.** A Kimi failure gives a fixed local error. The request does not go to
 Anthropic or to another provider.
@@ -253,3 +266,20 @@ and they use the user's Kimi plan. Each Kimi request sends the conversation to K
 with tool results (which can hold file contents) and images. Kimi's terms and data
 policies apply. Kimi thinking stays in bounded process memory and is never sent to the
 client.
+
+## Cursor CLI sign-in
+
+The Cursor route is off by default. The whole `providers.cursor` block loads only from
+user config or a file that `SUBSWITCH_CONFIG` names. SubSwitch does not start the CLI
+without the block. The CLI uses your Cursor sign-in. SubSwitch does not read or renew it.
+
+**Local access and data.** Any local process that can reach the relay can use the route.
+Models outside the base pool can incur charges. `providers.cursor.allowPaidModels` is `true` by default. Set it to `false` to refuse them locally.
+The CLI sends prompts, system text, tool definitions, and tool results to Cursor.
+The CLI controls which local files it sends to Cursor. SubSwitch cannot prevent the CLI
+from sending files that your account can read.
+
+**Local files.** SubSwitch removes the private config folder with its chat workspace.
+The CLI can keep chat data under the Cursor home. The `agent mcp enable` approval stays
+under your home, outside the workspace config. SubSwitch cannot remove either.
+See [Cursor data and local access](README.md#cursor-data-and-local-access).

@@ -1,18 +1,22 @@
-/** One Kimi Code model. Kimi models have no family alias: they route by exact id. */
+/** One Kimi Code model. A family gives the model a short routing name. */
 export interface KimiModel {
   readonly id: string;
+  readonly family?: string;
+  readonly gen?: readonly number[];
   /** The effort values the model takes. Empty when the model has fixed thinking. */
   readonly reasoningEfforts: readonly string[];
 }
 
-// Source: https://www.kimi.com/code/docs/en/kimi-code/models.html (checked 2026-10-28).
-// The docs list these models for Kimi Code. They are not live-verified on this route.
+// Source: https://www.kimi.com/code/docs/en/kimi-code/models.html (2026-10-28).
+// The HTTP probes for kimi-for-coding passed on 2026-11-29.
+// On 2026-12-06, k3.1-pro passed the live check. The account plan refused k3.1-pro-highspeed.
+// No other model had a live check.
 const ADJUSTABLE_EFFORTS = ["low", "high", "max"] as const;
 
 export const KIMI_MODELS: readonly KimiModel[] = [
-  { id: "k3.1-pro", reasoningEfforts: ADJUSTABLE_EFFORTS },
-  { id: "k3.1-pro-highspeed", reasoningEfforts: ADJUSTABLE_EFFORTS },
-  { id: "k3", reasoningEfforts: ADJUSTABLE_EFFORTS },
+  { id: "k3.1-pro", family: "kimi", gen: [3, 1], reasoningEfforts: ADJUSTABLE_EFFORTS },
+  { id: "k3.1-pro-highspeed", family: "kimi-highspeed", gen: [3, 1], reasoningEfforts: ADJUSTABLE_EFFORTS },
+  { id: "k3", family: "kimi", gen: [3], reasoningEfforts: ADJUSTABLE_EFFORTS },
   { id: "k3-256k", reasoningEfforts: ADJUSTABLE_EFFORTS },
   { id: "kimi-for-coding", reasoningEfforts: ADJUSTABLE_EFFORTS },
   // The Highspeed coding model has fixed thinking, not an adjustable effort.

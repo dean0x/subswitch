@@ -12,20 +12,33 @@
  * If SUBSWITCH_TEST_EXEC_ALLOW holds a JSON array of strings, spawn, spawnSync, execFile
  * and execFileSync can start this Node binary (process.execPath) with those exact arguments.
  * The preload logs each such call as "allowed <function> <file>". It refuses all other
- * calls to the seven replacements.
+ * calls to the seven replacements. SUBSWITCH_TEST_CURSOR_FAKE=1 permits only spawn of
+ * the fake Cursor executable next to the test log.
  *
  * If SUBSWITCH_TEST_FS_WATCH names a folder, the preload also logs each call of the file
  * functions in fs-path-recorder.ts at or inside that folder as "<module>.<function> <path>".
+ * SUBSWITCH_TEST_FS_SYNC_READS=1 also records synchronous descriptor read attempts and successful reads of bytes.
  * It does not refuse these calls, and it does not see other file functions.
  */
 import { appendFileSync } from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
+import { dirname, join } from "node:path";
+import { isMainThread, Worker } from "node:worker_threads";
 import { recordFsPaths } from "./fs-path-recorder.js";
 
 const log = process.env["SUBSWITCH_TEST_EXEC_LOG"];
 if (log === undefined) throw new Error("SUBSWITCH_TEST_EXEC_LOG must name the exec log file");
 const watch = process.env["SUBSWITCH_TEST_FS_WATCH"];
-if (watch !== undefined) recordFsPaths(watch, (call, path) => appendFileSync(log, `${call} ${path}\n`));
+const doctorJson = process.env["SUBSWITCH_TEST_DOCTOR_JSON"];
+const stalledPath = process.env["SUBSWITCH_TEST_STALL_READ"];
+if (watch !== undefined) recordFsPaths(watch, (call, path) => {
+  appendFileSync(log, `${call} ${path}\n`);
+  if (stalledPath === path && call === "fs.openSync") {
+    appendFileSync(log, `read started ${isMainThread ? "on main" : "off main"}\n`);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 4_000);
+    appendFileSync(log, "read completed\n");
+  }
+}, { syncReads: process.env["SUBSWITCH_TEST_FS_SYNC_READS"] === "1" });
 
 const parseAllowArgs = (value: string): readonly string[] => {
   const parsed: unknown = JSON.parse(value);
@@ -42,9 +55,12 @@ type Denied = (typeof DENIED)[number];
 /** The functions that take a program file and an argument array. Only these can be allowed. */
 const ALLOWABLE: ReadonlySet<Denied> = new Set(["spawn", "spawnSync", "execFile", "execFileSync"]);
 
-const isAllowed = (name: Denied, file: unknown, args: unknown): boolean =>
-  allowArgs !== undefined && ALLOWABLE.has(name) && file === process.execPath && Array.isArray(args) &&
-  args.length === allowArgs.length && args.every((arg, index) => arg === allowArgs[index]);
+const cursorFake = process.env["SUBSWITCH_TEST_CURSOR_FAKE"] === "1" ? join(dirname(log), "fake-cursor-agent") : undefined;
+const isAllowed = (name: Denied, file: unknown, args: unknown): boolean => {
+  if (cursorFake !== undefined && file === cursorFake && name === "spawn") return true;
+  return allowArgs !== undefined && ALLOWABLE.has(name) && file === process.execPath && Array.isArray(args) &&
+    args.length === allowArgs.length && args.every((arg, index) => arg === allowArgs[index]);
+};
 
 type Starter = (file: unknown, args?: unknown, ...rest: unknown[]) => unknown;
 const childProcess: Record<Denied, Starter> = createRequire(import.meta.url)("node:child_process");
@@ -56,9 +72,47 @@ for (const name of DENIED) {
       return original(file, args, ...rest);
     }
     appendFileSync(log, `${name} ${String(file)}\n`);
+    if (doctorJson !== undefined && file === "/usr/bin/security") {
+      appendFileSync(log, `keychain ${JSON.stringify(args)}\n`);
+    }
     throw new Error(`${name} is disabled in this test process`);
   };
 }
+// Doctor tests can exercise the macOS branch without a real TLS or Keychain call.
+if (process.env["SUBSWITCH_TEST_OFFLINE_DARWIN"] === "1") {
+  Object.defineProperty(process, "platform", { value: "darwin" });
+  const tls: typeof import("node:tls") = createRequire(import.meta.url)("node:tls");
+  const { Socket }: typeof import("node:net") = createRequire(import.meta.url)("node:net");
+  Object.defineProperty(tls, "connect", { value: () => {
+    appendFileSync(log, "tls.connect\n");
+    const socket = new Socket();
+    queueMicrotask(() => socket.destroy(new Error("TLS is disabled in this test process")));
+    return socket;
+  } });
+}
+if (doctorJson !== undefined) {
+  const cache = process.env["XDG_CACHE_HOME"];
+  if (cache !== undefined && cache !== watch) recordFsPaths(cache, (call, path) => appendFileSync(log, `${call} ${path}\n`));
+  if (stalledPath !== undefined && isMainThread) {
+    const terminate = Worker.prototype.terminate;
+    Worker.prototype.terminate = function () {
+      appendFileSync(log, "stop worker\n");
+      return terminate.call(this);
+    };
+  }
+  if (doctorJson === "linux") Object.defineProperty(process, "platform", { value: "linux" });
+  if (doctorJson === "no-zstd") {
+    Object.defineProperty(createRequire(import.meta.url)("node:zlib"), "zstdDecompress", { value: undefined });
+  }
+  const net: typeof import("node:net") = createRequire(import.meta.url)("node:net");
+  const denyNetwork = (call: string): never => {
+    appendFileSync(log, `network ${call}\n`);
+    throw new Error("Network calls are disabled in this test process");
+  };
+  net.Socket.prototype.connect = () => denyNetwork("connect");
+  net.Server.prototype.listen = () => denyNetwork("listen");
+  globalThis.fetch = async () => denyNetwork("fetch");
+}
 // Copy the replacements into the ESM named exports, which src modules import.
 syncBuiltinESMExports();
-appendFileSync(log, "preload\n");
+appendFileSync(log, isMainThread ? "preload\n" : "worker preload\n");

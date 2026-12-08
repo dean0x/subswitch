@@ -9,6 +9,7 @@ import {
   redactCredentials,
   SYNTHESIZED_HEADER,
   SYNTHESIZED_MARKER,
+  type ProxyError,
 } from "../../src/errors.js";
 
 /**
@@ -70,6 +71,18 @@ describe("upstreamStatusToAnthropicError", () => {
 });
 
 describe("proxyErrorToAnthropic", () => {
+  it("keeps each typed auth cause out of the client status and body", () => {
+    for (const cause of ["credential_missing", "credential_expired", "credential_refused"] as const) {
+      const error = { kind: "auth", cause, message: "Sign in again." } satisfies ProxyError;
+      const mapped = proxyErrorToAnthropic(error);
+      assert.deepEqual(mapped, { status: 401, type: "authentication_error" });
+      assert.equal(
+        toAnthropicErrorBody(mapped.type, error.message),
+        '{"type":"error","error":{"type":"authentication_error","message":"Sign in again."}}',
+      );
+    }
+  });
+
   it("maps each error kind", () => {
     assert.equal(proxyErrorToAnthropic({ kind: "auth", message: "x" }).status, 401);
     assert.equal(proxyErrorToAnthropic({ kind: "translate", message: "x" }).status, 400);

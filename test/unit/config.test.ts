@@ -1,10 +1,19 @@
-import { describe, it } from "node:test";
+import { describe, it, type TestContext } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { homedir } from "node:os";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { IncomingMessage, ServerResponse } from "node:http";
+import { Socket } from "node:net";
+import { runDoctor } from "../../src/doctor.js";
+import { createProxyServer } from "../../src/server.js";
+import { buildTestDeps, refusingProviderDeps } from "../helpers/server-deps.js";
 import {
   loadConfig,
+  loadConfigCandidate,
   detectLegacyConfigKeys,
   renderLegacyKeyEntry,
   detectUnknownProviderKeys,
@@ -13,16 +22,359 @@ import {
   isLoopbackHost,
   providerConfigFor,
   userConfigPath,
+  withCredential,
   type LoadConfigOptions,
   type RoutingDestination,
 } from "../../src/config.js";
 import { PROVIDER_IDS } from "../../src/models.js";
+import { keychainCredential } from "../fixtures/native-keychain.js";
+
+it("dispatches Keychain service, account, sign-in command and renewal mode to the native arm", () => {
+  const fields = withCredential<readonly string[]>(keychainCredential, {
+    "oauth-file": () => ["file"],
+    "api-key": () => ["key"],
+    "cli-signin": () => ["cli"],
+    "native-keychain": ({ keychainService, keychainAccount, loginCommand, renewal }) =>
+      [keychainService, keychainAccount, loginCommand, renewal],
+  });
+  assert.deepEqual(fields, ["Fake Codex Sign-in", "fake-account", "fixture login", "none"]);
+});
 
 const missingFile = (): never => {
   const error = new Error("ENOENT") as Error & { code: string };
   error.code = "ENOENT";
   throw error;
 };
+
+describe("Cursor paid model default", () => {
+  const loadCursor = (cursor: unknown) => loadConfig({
+    configPath: "/fixture/selected/subswitch.json",
+    env: {},
+    readFile: () => JSON.stringify({ providers: { cursor } }),
+  });
+
+  it("allows paid models for an empty Cursor block", () => {
+    const result = loadCursor({});
+    assert.ok(result.ok, result.ok ? "" : result.error.message);
+    assert.equal(result.value.config.providers.cursor.allowPaidModels, true);
+  });
+
+  it("keeps an explicit false", () => {
+    const result = loadCursor({ allowPaidModels: false });
+    assert.ok(result.ok, result.ok ? "" : result.error.message);
+    assert.equal(result.value.config.providers.cursor.allowPaidModels, false);
+  });
+});
+
+describe("hints schema", () => {
+  const loadHints = (hints: unknown) => loadConfig({
+    configPath: "/fixture/selected/subswitch.json",
+    readFile: () => JSON.stringify({ hints }),
+  });
+
+  it("leaves the hint unset when the block is empty", () => {
+    const result = loadHints({});
+    assert.ok(result.ok, result.ok ? "" : result.error.message);
+    assert.equal(result.value.config.hints?.notEnabled, undefined);
+  });
+
+  for (const [name, notEnabled] of [
+    ["one character", "é"],
+    ["200 Unicode characters", "𐐀".repeat(200)],
+    ["{id} placeholders", "Sélectionnez {id} pour activer {id}."],
+  ]) {
+    it(`preserves a hint with ${name}`, () => {
+      const result = loadHints({ notEnabled });
+      assert.ok(result.ok, result.ok ? "" : result.error.message);
+      assert.equal(result.value.config.hints?.notEnabled, notEnabled);
+    });
+  }
+
+  const rejectedHints = [
+    ["an empty hint", ""],
+    ["over 200 characters", "é".repeat(201)],
+    ["a Cc character", `fixture hint text${String.fromCodePoint(0x001b)}`],
+    ["a Cf character", `fixture hint text${String.fromCodePoint(0x200b)}`],
+    ["a Zl character", `fixture hint text${String.fromCodePoint(0x2028)}`],
+    ["a Zp character", `fixture hint text${String.fromCodePoint(0x2029)}`],
+    ["a Cs character", `fixture hint text${String.fromCodePoint(0xd800)}`],
+    ["an unknown placeholder", "fixture hint text {model}"],
+    ["nested braces", "{{id}}"],
+    ["an unmatched opening brace", "{id"],
+    ["an unmatched closing brace", "id}"],
+    ["a non-string hint", 123],
+  ] as const;
+  for (const [name, notEnabled] of rejectedHints) {
+    it(`rejects ${name} without echoing hint text`, () => {
+      const result = loadHints({ notEnabled });
+      assert.ok(!result.ok);
+      assert.equal(result.error.reason, "schema");
+      assert.match(result.error.message, /^invalid config: hints\.notEnabled:/);
+      assert.doesNotMatch(result.error.message, /fixture hint text/);
+    });
+  }
+
+  it("rejects unknown keys in the hints block without echoing them", () => {
+    const result = loadHints({ "fixture hint text": "a value" });
+    assert.ok(!result.ok);
+    assert.equal(result.error.reason, "schema");
+    assert.match(result.error.message, /^invalid config: hints:/);
+    assert.doesNotMatch(result.error.message, /fixture hint text/);
+  });
+});
+
+describe("modelRedirects config sources", () => {
+  const projectDir = "/fixture/project";
+  const projectPath = `${projectDir}/subswitch.config.json`;
+  const userPath = "/fixture/home/.config/subswitch/config.json";
+  const selectedPath = "/fixture/selected/config.json";
+  const rule = { "claude-opus-5-5": { target: "codex:sol" } };
+  const loadFiles = (files: Readonly<Record<string, unknown>>, env: LoadConfigOptions["env"] = {}) =>
+    loadConfig({
+      env, cwd: projectDir, homeDir: "/fixture/home",
+      readFile: path => Object.hasOwn(files, path) ? JSON.stringify(files[path]) : missingFile(),
+    });
+
+  const primary = { primary: "anthropic", fallbacks: [{ target: "codex:sol" }] };
+  const primaryRule = { "claude-opus-5-5": primary };
+
+  const triggeredRule = { "claude-opus-5-5": { ...primary, triggers: ["limit", "overload"] } };
+  for (const [name, modelRedirects] of Object.entries({
+    rule, "primary rule": primaryRule, "primary rule with triggers": triggeredRule, "empty object": {}, "empty array": [], null: null,
+  })) {
+    it(`refuses a project ${name} and names only modelRedirects`, () => {
+      const result = loadFiles({ [projectPath]: { modelRedirects } });
+      assert.ok(!result.ok && result.error.kind === "translate");
+      assert.equal(result.error.reason, "schema");
+      assert.match(result.error.message, /^modelRedirects not allowed in project configuration at /);
+      assert.doesNotMatch(result.error.message, /claude-opus-5-5|codex:sol/);
+    });
+  }
+
+  const namedSource = "review-agent";
+  const namedRules = (enabled: boolean) => ({
+    [namedSource]: { ...primary, claudeModel: "claude-opus-5-5", enabled },
+  });
+
+  it("refuses a named source in the project file", () => {
+    const result = loadFiles({ [projectPath]: { modelRedirects: namedRules(true) } });
+    assert.match(result.ok ? "accepted" : result.error.message, /^modelRedirects not allowed in project configuration at /);
+  });
+
+  for (const [name, path] of [["user", userPath], ["project", projectPath]] as const) {
+    for (const enabled of [true, false]) {
+      it(`refuses a ${name} Codex alias collision with enabled=${enabled}`, () => {
+        const aliases = { [namedSource]: "gpt-6.2-sol" };
+        const user = { modelRedirects: namedRules(enabled) };
+        const result = loadFiles({
+          [userPath]: user,
+          [path]: { ...(path === userPath ? user : {}), providers: { codex: { aliases } } },
+        });
+        assert.ok(!result.ok);
+        assert.equal(result.error.reason, "schema");
+        assert.match(result.error.message, /modelRedirects\.review-agent:.*codex:gpt-6\.2-sol/);
+      });
+    }
+  }
+
+  for (const [source, target] of Object.entries({
+    kimi: "kimi:k3.1-pro", "kimi-highspeed": "kimi:k3.1-pro-highspeed",
+    hydrogen: "gemini:gemini-4-hydrogen-high", neon: "gemini:gemini-4-neon-high", carbon: "gemini:gemini-4-carbon-high",
+  })) {
+    it(`refuses a named redirect source that claims the ${source} family`, () => {
+      const result = loadFiles({ [userPath]: { modelRedirects: {
+        [source]: { ...primary, claudeModel: "claude-opus-5-5" },
+      } } });
+      assert.ok(!result.ok && result.error.kind === "translate");
+      assert.ok(result.error.message.includes(`modelRedirects.${source}: source collides with routing name ${target}`));
+    });
+  }
+
+  it("loads the same rule from the user and selected config files", () => {
+    const user = loadFiles({ [userPath]: { modelRedirects: rule } });
+    const selected = loadFiles({ [selectedPath]: { modelRedirects: rule } }, { SUBSWITCH_CONFIG: selectedPath });
+    assert.ok(user.ok && selected.ok);
+    const expected = { "claude-opus-5-5": { target: "codex:sol", enabled: true } };
+    assert.deepEqual(user.value.config.modelRedirects, expected);
+    assert.deepEqual(selected.value.config.modelRedirects, expected);
+  });
+
+  it("loads the primary rule only from a user or selected file", () => {
+    const user = loadFiles({ [userPath]: { modelRedirects: primaryRule } });
+    const selected = loadFiles({ [selectedPath]: { modelRedirects: primaryRule } }, { SUBSWITCH_CONFIG: selectedPath });
+    assert.ok(user.ok && selected.ok);
+    const expected = { "claude-opus-5-5": { ...primary, enabled: true, triggers: ["limit"] } };
+    assert.deepEqual(user.value.config.modelRedirects, expected);
+    assert.deepEqual(selected.value.config.modelRedirects, expected);
+  });
+
+  const cases = [
+    ["both kinds", { ...primary, ...rule["claude-opus-5-5"] }],
+    ["neither kind", {}],
+    ["an unknown key", { ...primary, extra: "fixture-value" }],
+    ["a different primary", { ...primary, primary: "fixture-value" }],
+    ["no fallback list", { primary: "anthropic" }],
+    ["an empty fallback list", { ...primary, fallbacks: [] }],
+    ["four fallback entries", { ...primary, fallbacks: Array(4).fill(primary.fallbacks[0]) }],
+    ["rule-level metered", { ...primary, metered: true }],
+    ["fallbacks on a target rule", { ...rule["claude-opus-5-5"], fallbacks: primary.fallbacks }],
+    ["an unknown entry key", { ...primary, fallbacks: [{ target: "codex:sol", extra: "fixture-value" }] }],
+    ["an entry with metered false", { ...primary, fallbacks: [{ target: "codex:sol", metered: false }] }],
+    ["an entry without a target", { ...primary, fallbacks: [{}] }],
+  ] as const;
+  for (const [name, invalid] of cases) {
+    it(`refuses ${name} and names the rule without its values`, () => {
+      const result = loadFiles({ [userPath]: { modelRedirects: { "claude-opus-5-5": invalid } } });
+      assert.ok(!result.ok && result.error.kind === "translate");
+      assert.match(result.error.message, /modelRedirects\.claude-opus-5-5[:.]/);
+      assert.doesNotMatch(result.error.message, /fixture-value|codex:sol/);
+    });
+  }
+
+  for (const [role, aliases] of Object.entries({
+    key: { "claude-opus-5-5": "gpt-6.2-sol" },
+    target: { fast: "claude-opus-5-5" },
+  })) {
+    it(`refuses a reserved Codex alias ${role} even with a redirect for that name`, () => {
+      const file = { modelRedirects: rule, providers: { codex: { aliases } } };
+      const result = loadFiles({ [userPath]: file });
+      assert.ok(!result.ok && result.error.kind === "translate");
+      assert.match(result.error.message, new RegExp(`providers\\.codex\\.aliases: alias ${role}s matching`));
+    });
+  }
+});
+
+describe("authFallbacks config", () => {
+  const projectDir = "/fixture/project";
+  const homeDir = "/fixture/home";
+  const projectPath = `${projectDir}/subswitch.config.json`;
+  const userPath = `${homeDir}/.config/subswitch/config.json`;
+  const selectedPath = "/fixture/selected/config.json";
+  const escape = "\\";
+  const escapedField = `authFallb${escape}u0061cks`;
+  const entry = { claudeModel: "sonnet" };
+  const rules = {
+    terra: entry,
+    "gpt-6.1-terra": { claudeModel: "opus" },
+    "cursor:composer-2.5": entry,
+    "together:fixture/model": entry,
+    "Alias_2.test[high]": { claudeModel: "fixture-model" },
+  };
+  const loadFiles = (files: Readonly<Record<string, string>>, env: LoadConfigOptions["env"] = {}) => ({
+    cwd: projectDir, homeDir, env,
+    readFile: (path: string) => files[path] ?? missingFile(),
+  });
+  const loadSelected = (authFallbacks: unknown) => loadConfig(loadFiles({
+    [selectedPath]: JSON.stringify({ authFallbacks }),
+  }, { SUBSWITCH_CONFIG: selectedPath }));
+
+  it("defaults to an empty record", () => {
+    const result = loadConfig(loadFiles({}));
+    assert.ok(result.ok);
+    assert.deepEqual(result.value.config.authFallbacks, {});
+    assert.deepEqual(result.value.config.authFallbackOrder, []);
+  });
+
+  it("keeps the exact keys from the file selected by SUBSWITCH_CONFIG", () => {
+    const result = loadSelected(rules);
+    assert.ok(result.ok, result.ok ? "" : result.error.message);
+    assert.deepEqual(result.value.config.authFallbacks, rules);
+  });
+
+  it("loads authFallbacks from the user file and keeps permitted project values", () => {
+    const result = loadConfig(loadFiles({
+      [userPath]: JSON.stringify({ authFallbacks: rules }),
+      [projectPath]: JSON.stringify({ port: 4567 }),
+    }));
+    assert.ok(result.ok, result.ok ? "" : result.error.message);
+    assert.deepEqual(result.value.config.authFallbacks, rules);
+    assert.equal(result.value.config.port, 4567);
+  });
+
+  it("uses the selected file's byte order for distinct keys that include integer aliases", () => {
+    const text = `{"${escapedField}":{"terra":{"claudeModel":"sonnet"},"9":{"claudeModel":"opus"},"gpt-6.1-terra":{"claudeModel":"haiku"},"2":{"claudeModel":"sonnet"}}}`;
+    const result = loadConfig(loadFiles({ [selectedPath]: text }, { SUBSWITCH_CONFIG: selectedPath }));
+    assert.ok(result.ok, result.ok ? "" : result.error.message);
+    assert.deepEqual(result.value.config.authFallbackOrder, ["terra", "9", "gpt-6.1-terra", "2"]);
+  });
+
+  it("keeps the user file's byte order in a reload candidate with a project file", () => {
+    const result = loadConfigCandidate(loadFiles({
+      [userPath]: '{"authFallbacks":{"kimi":{"claudeModel":"sonnet"},"1":{"claudeModel":"opus"}}}',
+      [projectPath]: '{"port":4567}',
+    }));
+    assert.ok(result.ok, result.ok ? "" : result.error.message);
+    assert.deepEqual(result.value.config.authFallbackOrder, ["kimi", "1"]);
+  });
+
+  it("uses the effective table when the top-level field occurs twice", () => {
+    const text = `{"authFallbacks":{"terra":{"claudeModel":"sonnet"}},"${escapedField}":{"kimi":{"claudeModel":"haiku"}}}`;
+    const result = loadConfig(loadFiles({ [selectedPath]: text }, { SUBSWITCH_CONFIG: selectedPath }));
+    assert.ok(result.ok, result.ok ? "" : result.error.message);
+    assert.deepEqual(result.value.config.authFallbackOrder, ["kimi"]);
+  });
+
+  const entryCount = (count: number) => Object.fromEntries(Array.from({ length: count }, (_, i) => [`model-${i}`, entry]));
+  it("accepts 64 entries and the inclusive length limits", () => {
+    const authFallbacks = { ...entryCount(62), A: { claudeModel: "x" }, ["z".repeat(128)]: { claudeModel: "a".repeat(200) } };
+    const result = loadSelected(authFallbacks);
+    assert.ok(result.ok, result.ok ? "" : result.error.message);
+    assert.deepEqual(result.value.config.authFallbacks, authFallbacks);
+  });
+
+  for (const [source, load] of [["start", loadConfig], ["reload", loadConfigCandidate]] as const) {
+    for (const [name, authFallbacks] of Object.entries({ populated: rules, empty: {}, null: null })) {
+      it(`refuses ${name} authFallbacks in a project file at ${source}`, () => {
+        const result = load(loadFiles({ [projectPath]: JSON.stringify({ authFallbacks }) }));
+        assert.ok(!result.ok);
+        assert.equal(result.error.reason, "schema");
+        assert.match(result.error.message, /^authFallbacks not allowed in project configuration at /);
+      });
+    }
+  }
+
+  const assertSchemaError = (result: ReturnType<typeof loadConfig>, message: RegExp) => {
+    assert.ok(!result.ok);
+    assert.equal(result.error.reason, "schema");
+    assert.match(result.error.message, message);
+    assert.doesNotMatch(result.error.message, /fixture-marker/);
+  };
+
+  for (const [label, key] of [["literal", "fixture-marker"], ["escaped", `fixture${escape}u002dmarker`]] as const) {
+    it(`refuses a repeated source key (${label}) without copying it`, () => {
+      const text = `{"authFallbacks":{"fixture-marker":{"claudeModel":"sonnet"},"${key}":{"claudeModel":"opus"}}}`;
+      const result = loadConfigCandidate(loadFiles({ [userPath]: text }));
+      assertSchemaError(result, /^authFallbacks has a repeated source key$/);
+    });
+  }
+
+  const invalidCases = [
+    ["a null table", null, /must be an object/],
+    ["an array table", [entry], /must be an object/],
+    ["a string table", "fixture-marker", /must be an object/],
+    ["65 keys", entryCount(65), /at most 64 entries/],
+    ["an empty key", { "": entry }, /each source/],
+    ["a key with disallowed characters", { "fixture-marker key": entry }, /each source/],
+    ["a key with a non-alphanumeric start", { "_fixture-marker": entry }, /each source/],
+    ["a 129-character key", { ["k".repeat(129)]: entry }, /each source/],
+    ["a string entry", { "fixture-marker": "sonnet" }, /each entry/],
+    ["an extra entry field", { "fixture-marker": { ...entry, "fixture-marker-extra": true } }, /each entry/],
+    ["a missing claudeModel", { "fixture-marker": {} }, /each entry/],
+    ["a non-string claudeModel", { "fixture-marker": { claudeModel: 1 } }, /each entry/],
+    ["an empty claudeModel", { "fixture-marker": { claudeModel: "" } }, /each entry/],
+    ["a 201-character claudeModel", { "fixture-marker": { claudeModel: "a".repeat(201) } }, /each entry/],
+  ] as const;
+  for (const [name, authFallbacks, message] of invalidCases) {
+    it(`refuses ${name}`, () => assertSchemaError(loadSelected(authFallbacks), message));
+  }
+
+  it("refuses an own __proto__ key before record parsing", () => {
+    const result = loadConfig(loadFiles({
+      [selectedPath]: '{"authFallbacks":{"__proto__":{"claudeModel":"sonnet"}}}',
+    }, { SUBSWITCH_CONFIG: selectedPath }));
+    assertSchemaError(result, /each source/);
+  });
+});
 
 describe("Together config sources", () => {
   for (const [label, together] of [
@@ -240,7 +592,312 @@ describe("Kimi config block", () => {
   });
 });
 
+describe("Gemini config block", () => {
+  const userPath = "/fixture/user.json";
+  const selectedPath = "/fixture/selected.json";
+  const loadGemini = (gemini: unknown, env: Record<string, string> = { SUBSWITCH_CONFIG: selectedPath }) =>
+    loadConfig({ cwd: "/fixture/project", globalConfigPath: userPath, env,
+      readFile: (path) => path === (env["SUBSWITCH_CONFIG"] ?? userPath)
+        ? JSON.stringify({ providers: { codex: { authFile: "/fixture/no-codex-auth" }, gemini } }) : missingFile() });
+
+  it("refuses the whole project block even when empty or null", () => {
+    for (const gemini of [{}, null]) {
+      const result = loadConfig({ cwd: "/fixture/project", globalConfigPath: false, env: {},
+        readFile: () => JSON.stringify({ providers: { gemini } }) });
+      assert.ok(!result.ok);
+      assert.match(result.error.message, /providers\.gemini not allowed in project configuration/);
+    }
+  });
+
+  it("refuses unknown keys, host and credential overrides, and renewal settings at load", () => {
+    for (const gemini of [
+      { allowInsecureBaseUrl: true }, { typo: true }, { optedIn: true },
+      { defaultHost: "other.example.test" }, { keychainService: "other" }, { keychainAccount: "other" },
+      { loginCommand: "other" }, { renewal: "none" }, { agyPath: "/fixture/agy" },
+    ]) {
+      const result = loadGemini(gemini);
+      assert.ok(!result.ok, `must refuse ${Object.keys(gemini).join(", ")}`);
+      assert.match(result.error.message, /^invalid config: providers\.gemini:/);
+    }
+  });
+
+  it("opts in only for a literal block in the user config or SUBSWITCH_CONFIG", () => {
+    for (const [result, optedIn] of [
+      [loadGemini(undefined, {}), false],
+      [loadGemini({}, {}), true],
+      [loadGemini({}), true],
+    ] as const) {
+      assert.ok(result.ok, !result.ok ? result.error.message : undefined);
+      assert.equal(result.value.configuredProviders.has("gemini"), optedIn);
+      assert.equal(result.value.config.providers.gemini.optedIn, optedIn);
+      assert.equal(providerConfigFor(result.value.config, "gemini").active, optedIn);
+    }
+  });
+
+  it("uses fixed Keychain metadata and allows only the base URL to change", () => {
+    for (const [settings, baseUrl] of [
+      [{}, "https://daily-cloudcode-pa.googleapis.com"],
+      [{ baseUrl: "https://daily-cloudcode-pa.googleapis.com:443/" }, "https://daily-cloudcode-pa.googleapis.com:443/"],
+    ] as const) {
+      const result = loadGemini(settings);
+      assert.ok(result.ok, !result.ok ? result.error.message : undefined);
+      assert.deepEqual(providerConfigFor(result.value.config, "gemini"), {
+        displayName: "Gemini", active: true, kind: "native-keychain", baseUrl,
+        defaultHost: "daily-cloudcode-pa.googleapis.com", keychainService: "gemini", keychainAccount: "antigravity",
+        loginCommand: "agy", renewal: "none",
+      });
+    }
+  });
+
+  it("refuses a Gemini alias that would dispatch to a different provider", () => {
+    for (const aliases of [{ "fixture-pin": "k3" }, { k3: "fixture-target" }]) {
+      const result = loadGemini({ aliases });
+      assert.ok(!result.ok);
+      assert.match(result.error.message, /providers\.gemini\.aliases/);
+    }
+  });
+
+  it("carries aliases, timeouts and signature cache bounds through config load", () => {
+    const settings = {
+      aliases: { "fixture-pin": "fixture-target" }, requestTimeoutMs: 111, streamIdleTimeoutMs: 222,
+      signatureCache: { maxEntries: 3, maxBytes: 444 },
+    };
+    const result = loadGemini(settings);
+    assert.ok(result.ok, !result.ok ? result.error.message : undefined);
+    const { config } = result.value;
+    assert.deepEqual(aliasesByProvider(config).gemini, settings.aliases);
+    assert.equal(config.providers.gemini.requestTimeoutMs, settings.requestTimeoutMs);
+    assert.equal(config.providers.gemini.streamIdleTimeoutMs, settings.streamIdleTimeoutMs);
+    assert.deepEqual(config.providers.gemini.signatureCache, settings.signatureCache);
+  });
+
+  it("refuses an unapproved Gemini host or port at startup without an opt-in hint", () => {
+    for (const host of ["127.0.0.1", "daily-cloudcode-pa.googleapis.com:8443", "other.example.test"]) {
+      const result = loadGemini({ baseUrl: `https://${host}` });
+      assert.ok(result.ok, !result.ok ? result.error.message : undefined);
+      assert.deepEqual(buildTestDeps(result.value.config, { log: () => {} }), {
+        ok: false, error: "providers.gemini.baseUrl must use the default host on port 443.",
+      });
+    }
+  });
+
+  it("reports the opt-in in health and refuses long Gemini qualifiers without a forward", async (t) => {
+    for (const active of [false, true]) {
+      const loaded = loadGemini(active ? {} : undefined);
+      assert.ok(loaded.ok);
+      const deps = buildTestDeps(loaded.value.config, { log: () => {} });
+      assert.ok(deps.ok);
+      const server = createProxyServer({ ...deps.value, forwardAnthropic: (_req, res) => res.end("unexpected forward") });
+      t.after(() => { server.close(); });
+      for (const path of ["/__subswitch/health", "/v1/messages", "/v1/messages/count_tokens"]) {
+        const req = new IncomingMessage(new Socket());
+        const res = new ServerResponse(req);
+        req.method = path === "/__subswitch/health" ? "GET" : "POST";
+        req.url = path;
+        req.headers.host = "localhost";
+        const body = await new Promise<string>(done => {
+          t.mock.method(res, "end", (data: unknown) => { done(String(data)); return res; });
+          server.emit("request", req, res);
+          if (req.method === "POST") {
+            req.emit("data", Buffer.from(JSON.stringify({ model: `gemini:${"x".repeat(201)}` })));
+            req.emit("end");
+          }
+        });
+        req.destroy();
+        if (req.method === "GET") {
+          assert.equal(res.statusCode, 200);
+          const { providers } = JSON.parse(body) as { providers: { id: string; configured: boolean }[] };
+          assert.deepEqual(providers.find(({ id }) => id === "gemini"), { id: "gemini", configured: active, modelCount: 9 });
+        } else {
+          assert.equal(res.statusCode, 400);
+          assert.match(body, active ? /Invalid model id after the gemini: qualifier/ : /Gemini is not turned on/);
+        }
+      }
+    }
+  });
+
+  it("gives a fixed local reply for both endpoints and agrees with doctor on opt-in", async (t) => {
+    for (const optedIn of [false, true]) {
+      const result = loadGemini(optedIn ? {} : undefined);
+      assert.ok(result.ok, !result.ok ? result.error.message : undefined);
+      const { config, configPath, fileFound, configuredProviders } = result.value;
+      const refused: string[] = [];
+      const deps = buildTestDeps(config, { log: () => {} }, { refusedStoreCalls: refused });
+      assert.ok(deps.ok);
+      const handler = deps.value.providers.gemini;
+      assert.ok(handler);
+      const req = new IncomingMessage(new Socket());
+      for (const endpoint of ["messages", "count_tokens"]) {
+        const res = new ServerResponse(req);
+        const end = t.mock.method(res, "end", () => res);
+        if (endpoint === "messages") await handler.handleMessages(req, res, Buffer.alloc(0), {}, "fixture-target");
+        else handler.handleCountTokens(req, res, Buffer.alloc(0));
+        assert.equal(res.statusCode, optedIn && endpoint === "count_tokens" ? 200 : 400);
+        assert.equal(end.mock.callCount(), 1);
+        const body = String(end.mock.calls[0]?.arguments[0]);
+        if (!optedIn) assert.match(body, /Gemini is not turned on/);
+        else if (endpoint === "count_tokens") assert.deepEqual(JSON.parse(body), { input_tokens: 0 });
+        else assert.doesNotMatch(body, /sign in/i);
+      }
+      req.destroy();
+      const lines: string[] = [];
+      const itemCalls: (readonly string[])[] = [];
+      const hosts: string[] = [];
+      await runDoctor(config, configPath, fileFound, {
+        write: (line) => lines.push(line), color: false, readAuthFile: async () => "{}",
+        keychainReader: { platform: "darwin", env: {}, loginKeychainPath: "/fixture/keychain", setTimer: () => () => {},
+          exec: async (_file, args) => { itemCalls.push(args); throw { code: 44 }; } },
+        togetherKeyReader: refusingProviderDeps(refused).together,
+        httpGet: async () => ({ ok: false, connectionRefused: true }),
+        tlsConnect: async (host) => { hosts.push(host); return { kind: "reachable" }; },
+        listAgentFiles: async () => [], readTextFile: async () => "",
+      }, configuredProviders);
+      assert.match(lines.join("\n"), optedIn ? /gemini auth:\s+UNAVAILABLE \(missing .*agy/ : /gemini auth:\s+not configured/);
+      assert.doesNotMatch(lines.join("\n"), /Google's terms\s+do not allow third-party tools/);
+      assert.equal(lines.some((line) => /Gemini user agent:\s+antigravity\/cli\/1\.5\.20 \(aidev_client; os_type=darwin; arch=arm64; cl=1031873201; auth_method=consumer\)$/.test(line)), optedIn);
+      assert.equal(hosts.includes("daily-cloudcode-pa.googleapis.com"), optedIn);
+      assert.deepEqual(itemCalls, optedIn ? [["find-generic-password", "-s", "gemini", "-a", "antigravity", "/fixture/keychain"]] : []);
+      // Only the Together doctor row uses a refusing fake in these cases.
+      assert.deepEqual(refused, ["together.exec"]);
+    }
+  });
+});
+
+const CONFIG_CAP = 1024 * 1024;
+
+function scratchConfig(t: TestContext): string {
+  const home = fs.mkdtempSync(join(tmpdir(), "subswitch-config-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  return home;
+}
+
+function observeConfigIO(t: TestContext, path: string, beforeRead?: () => void) {
+  const { openSync, readSync, closeSync } = fs;
+  let configFd: number | undefined;
+  const calls = { opens: 0, closes: 0, readSizes: new Array<number>() };
+  const open = t.mock.method(fs, "openSync", (...args: Parameters<typeof openSync>) => {
+    const fd = openSync(...args);
+    if (args[0] === path) {
+      configFd = fd;
+      calls.opens++;
+    }
+    return fd;
+  });
+  const read = t.mock.method(fs, "readSync", (fd: number, buffer: Buffer, offset: number, length: number, position: number | null) => {
+    if (fd === configFd) {
+      calls.readSizes.push(length);
+      beforeRead?.();
+    }
+    return readSync(fd, buffer, offset, length, position);
+  });
+  const close = t.mock.method(fs, "closeSync", (fd: number) => {
+    closeSync(fd);
+    if (fd === configFd) {
+      configFd = undefined;
+      calls.closes++;
+    }
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    for (const spy of [open, read, close]) spy.mock.restore();
+    syncBuiltinESMExports();
+  });
+  return calls;
+}
+
+it("refuses a terminal config FIFO with no writer", { skip: process.platform === "win32" }, (t) => {
+  const childHome = process.env["SUBSWITCH_TEST_FIFO_HOME"];
+  if (childHome !== undefined) {
+    const configPath = join(childHome, "config.fifo");
+    const calls = observeConfigIO(t, configPath);
+    const result = loadConfig({ configPath, env: {} });
+    assert.equal(result.ok ? "accepted" : result.error.reason, "read");
+    assert.deepEqual(calls, { opens: 1, closes: 1, readSizes: [] });
+    return;
+  }
+  const home = scratchConfig(t);
+  execFileSync("mkfifo", [join(home, "config.fifo")], { timeout: 2_000 });
+  // A test timeout in this process cannot interrupt a blocking open.
+  const child = spawnSync(process.execPath, ["--import", "tsx", `--test-name-pattern=^${t.name}$`, import.meta.filename], {
+    env: { HOME: home, SUBSWITCH_TEST_FIFO_HOME: home }, encoding: "utf8", timeout: 5_000, killSignal: "SIGKILL",
+  });
+  assert.equal(child.error, undefined, "the FIFO load must return before the child deadline");
+  assert.equal(child.status, 0, child.stdout + child.stderr);
+  assert.match(child.stdout, /^(?:#|ℹ) pass 1$/m);
+});
+
 describe("loadConfig", () => {
+  for (const source of ["explicit", "project", "user"] as const) {
+    it(`refuses an oversized ${source} config before it reads any bytes`, (t) => {
+      const home = scratchConfig(t);
+      const path = join(home, "subswitch.config.json");
+      fs.writeFileSync(path, "{}".padEnd(CONFIG_CAP + 1));
+      const calls = observeConfigIO(t, path);
+      const options = {
+        explicit: { configPath: path, globalConfigPath: false },
+        project: { cwd: home, globalConfigPath: false },
+        user: { cwd: join(home, "project"), globalConfigPath: path },
+      } satisfies Record<typeof source, LoadConfigOptions>;
+
+      const result = loadConfig({ ...options[source], env: {}, homeDir: home });
+
+      assert.equal(result.ok ? "accepted" : result.error.reason, "size");
+      assert.deepEqual(calls, { opens: 1, closes: 1, readSizes: [] });
+    });
+  }
+
+  it("accepts a linked terminal config at the byte cap and closes its descriptor", { skip: process.platform === "win32" }, (t) => {
+    const home = scratchConfig(t);
+    const file = join(home, "source.json");
+    const link = join(home, "config.json");
+    fs.writeFileSync(file, "{}".padEnd(CONFIG_CAP));
+    fs.symlinkSync(file, link);
+    const calls = observeConfigIO(t, link);
+
+    assert.ok(loadConfig({ configPath: link, env: {}, homeDir: home }).ok);
+    assert.deepEqual(calls, { opens: 1, closes: 1, readSizes: [CONFIG_CAP + 1] });
+  });
+
+  it("caps injected text by UTF-8 bytes, not by its string length", () => {
+    const readFile = () => `{"_note":"${"é".repeat(CONFIG_CAP / 2)}"}`;
+    const result = loadConfig({ configPath: "/fixture/config.json", env: {}, readFile });
+    assert.equal(result.ok ? "accepted" : result.error.reason, "size");
+  });
+
+  for (const cause of ["growth", "shrinkage", "read error"] as const) {
+    it(`refuses ${cause} after stat and closes the config descriptor`, (t) => {
+      const path = join(scratchConfig(t), "config.json");
+      fs.writeFileSync(path, "{} ");
+      const editor = fs.openSync(path, "r+");
+      t.after(() => fs.closeSync(editor));
+      const calls = observeConfigIO(t, path, () => {
+        if (cause === "read error") throw new Error("fixture read error");
+        if (cause === "growth") fs.writeSync(editor, " ".repeat(128), 3, "utf8");
+        else fs.ftruncateSync(editor, 2);
+      });
+
+      const result = loadConfig({ configPath: path, env: {} });
+      assert.equal(result.ok ? "accepted" : result.error.reason, "read");
+      assert.deepEqual(calls, { opens: 1, closes: 1, readSizes: [4] });
+    });
+  }
+
+  it("refuses a directory without a read and closes the config descriptor", (t) => {
+    const path = scratchConfig(t);
+    const calls = observeConfigIO(t, path);
+    const result = loadConfig({ configPath: path, env: {} });
+    assert.equal(result.ok ? "accepted" : result.error.reason, "read");
+    assert.deepEqual(calls, { opens: 1, closes: 1, readSizes: [] });
+  });
+
+  it("classifies a user config that is not an object as parse", () => {
+    const user = "/fixture/user.json";
+    const result = loadConfig({ cwd: "/fixture/project", globalConfigPath: user, env: {},
+      readFile: path => path === user ? "[]" : missingFile(),
+    });
+    assert.equal(result.ok ? "accepted" : result.error.reason, "parse");
+  });
+
   it("returns full defaults when the implicit cwd config file is missing", () => {
     // No configPath, no SUBSWITCH_CONFIG env var — implicit cwd path → silently use defaults.
     const result = loadConfig({ readFile: missingFile, env: {} });
@@ -297,6 +954,7 @@ describe("loadConfig", () => {
     const result = loadConfig({ configPath: "x", readFile: () => JSON.stringify({ port: -1 }) });
     assert.ok(!result.ok);
     assert.equal(result.error.kind, "translate");
+    assert.equal(result.error.reason, "schema");
   });
 
   it("rejects unreadable (non-ENOENT) config files", () => {
@@ -307,6 +965,8 @@ describe("loadConfig", () => {
       },
     });
     assert.ok(!result.ok);
+    assert.equal(result.error.reason, "read");
+    assert.equal(result.error.message, "failed to read config at x: Error: EACCES");
   });
 
   it("returns an actionable error for malformed JSON", () => {
@@ -316,6 +976,7 @@ describe("loadConfig", () => {
     });
     assert.ok(!result.ok);
     assert.equal(result.error.kind, "translate");
+    assert.equal(result.error.reason, "parse");
     assert.match(
       result.error.message,
       /malformed JSON in \/some\/path\/subswitch\.config\.json — fix or delete the file/,
@@ -326,6 +987,7 @@ describe("loadConfig", () => {
     const result = loadConfig({ configPath: "/nope/subswitch.config.json", readFile: missingFile });
     assert.ok(!result.ok);
     assert.equal(result.error.kind, "translate");
+    assert.equal(result.error.reason, "read");
     assert.match(result.error.message, /not found/);
   });
 
@@ -506,6 +1168,14 @@ describe("loadConfig", () => {
       assert.match(result.error.message, /OpenAI model names/);
     }
   });
+
+  for (const key of ["kimi", "kimi-highspeed", "hydrogen", "neon", "carbon"]) {
+    it(`rejects ${key} as a codexIngress.claude.aliases key`, () => {
+      const result = loadConfig({ configPath: "x", readFile: () => claudeIngressAliases({ [key]: "claude-sonnet-5" }) });
+      assert.ok(!result.ok && result.error.kind === "translate");
+      assert.match(result.error.message, /codexIngress\.claude\.aliases: Claude aliases must target claude-\* IDs and must not claim OpenAI model names/);
+    });
+  }
 
   it("rejects a codexIngress.claude.aliases TARGET that is an OpenAI model name", () => {
     for (const target of ["astra", "sol", "gpt-6-astra", "codex:astra"]) {
@@ -814,6 +1484,7 @@ describe("detectLegacyConfigKeys", () => {
     });
     assert.ok(!result.ok, "legacy config must be rejected");
     assert.equal(result.error.kind, "translate");
+    assert.equal(result.error.reason, "schema");
     assert.ok(result.error.message.includes("unsupported config keys"), "error must name the problem");
     assert.ok(result.error.message.includes("codex"), "error must name the detected key");
   });
@@ -926,6 +1597,7 @@ describe("detectUnknownProviderKeys", () => {
     });
     assert.ok(!result.ok, "a provider block under an unknown id must be rejected, not stripped");
     assert.equal(result.error.kind, "translate");
+    assert.equal(result.error.reason, "schema");
     assert.match(result.error.message, /providers\.codexx/, "error must name the offending key");
     assert.match(result.error.message, /codex/, "error must list the known provider ids");
   });
@@ -1419,6 +2091,35 @@ describe("a project config can not change sign-in addresses or credential files"
       readFile: path => Object.hasOwn(files, path) ? JSON.stringify(files[path]) : missingFile(),
       ...options,
     });
+
+  for (const [name, hints] of [
+    ["set", { notEnabled: "fixture hint text {id}" }],
+    ["empty", {}],
+    ["null", null],
+  ] as const) {
+    it(`refuses the whole hints key in a project config when ${name}`, () => {
+      const result = loadFiles({ [projectPath]: { hints } });
+      assert.ok(!result.ok, "a project hints key must fail the load");
+      assert.equal(result.error.reason, "schema");
+      assert.match(result.error.message, /^hints not allowed in project configuration/);
+      assert.doesNotMatch(result.error.message, /fixture hint text/);
+    });
+  }
+
+  it("accepts hints from the user config while project settings still merge", () => {
+    const notEnabled = "Activez {id}.";
+    const result = loadFiles({ [userPath]: { hints: { notEnabled } }, [projectPath]: { port: 4567 } });
+    assert.ok(result.ok, result.ok ? "" : result.error.message);
+    assert.equal(result.value.config.hints?.notEnabled, notEnabled);
+    assert.equal(result.value.config.port, 4567);
+  });
+
+  it("accepts hints from the file selected with SUBSWITCH_CONFIG", () => {
+    const notEnabled = "Activez {id}.";
+    const result = loadFiles({ [explicitPath]: { hints: { notEnabled } } }, { env: { SUBSWITCH_CONFIG: explicitPath } });
+    assert.ok(result.ok, result.ok ? "" : result.error.message);
+    assert.equal(result.value.config.hints?.notEnabled, notEnabled);
+  });
 
   for (const { group, entries } of refusedKeyGroups) {
     describe(`${group} refused keys`, () => {

@@ -1,6 +1,7 @@
 import type { ProviderAuth } from "./provider-auth.js";
 import type { ProxyError } from "./errors.js";
 import { abortable } from "./abortable.js";
+import { classifyExecError, type KeychainReadError } from "./keychain-read.js";
 import { err, ok, type Result } from "./result.js";
 
 export const TOGETHER_API_KEY_ENV = "TOGETHER_API_KEY";
@@ -32,7 +33,12 @@ export interface TogetherKeyReaderDeps {
 
 type KeySource = "env" | "keychain";
 type TogetherKey = { readonly key: string; readonly source: KeySource };
-type TogetherKeyResult = Result<TogetherKey, "missing" | "malformed" | "aborted">;
+// Text doctor uses "missing" for an absent key or a Keychain fault. Only absence is confirmed.
+type TogetherKeyResult =
+  | Result<TogetherKey, "malformed" | "aborted">
+  | { readonly ok: false; readonly error: "missing"; readonly confirmed?: true };
+
+const confirmedMissing = (): TogetherKeyResult => ({ ok: false, error: "missing", confirmed: true });
 
 const parseKey = (raw: string, source: KeySource): TogetherKeyResult => {
   const key = raw.endsWith("\n") ? raw.slice(0, -1) : raw;
@@ -40,20 +46,26 @@ const parseKey = (raw: string, source: KeySource): TogetherKeyResult => {
   return ok({ key, source });
 };
 
-export const envKeyPresent = (env: Readonly<NodeJS.ProcessEnv>): boolean => {
+/** Report the env key state without returning its value or checking the Keychain. */
+export const envKeyPresence = (env: Readonly<NodeJS.ProcessEnv>): "present" | "absent" | "unknown" => {
   const raw = env[TOGETHER_API_KEY_ENV];
-  return raw !== undefined && parseKey(raw, "env").ok;
+  if (raw === undefined) return "absent";
+  return parseKey(raw, "env").ok ? "present" : "unknown";
 };
 
+export const envKeyPresent = (env: Readonly<NodeJS.ProcessEnv>): boolean => envKeyPresence(env) === "present";
+
 const runKeychain = async (
-  deps: TogetherKeyReaderDeps, controller: AbortController, readValue: boolean,
-): Promise<{ stdout: string } | undefined> => {
+  deps: TogetherKeyReaderDeps, readValue: boolean, caller?: AbortSignal,
+): Promise<Result<string, KeychainReadError>> => {
+  if (caller?.aborted) return err("exec_failed");
   const args = ["find-generic-password", "-s", TOGETHER_KEYCHAIN_SERVICE, "-a", TOGETHER_KEYCHAIN_ACCOUNT];
   if (readValue) args.push("-w");
-  const { signal } = controller;
-  const cancelTimer = deps.setTimer(() => controller.abort(), KEYCHAIN_TIMEOUT_MS);
+  const deadline = new AbortController();
+  const signal = caller === undefined ? deadline.signal : AbortSignal.any([deadline.signal, caller]);
+  const cancelTimer = deps.setTimer(() => deadline.abort(), KEYCHAIN_TIMEOUT_MS);
   try {
-    const result = await abortable(deps.exec(SECURITY_PATH, args, {
+    const { stdout } = await abortable(deps.exec(SECURITY_PATH, args, {
       env: deps.env.HOME === undefined ? {} : { HOME: deps.env.HOME },
       timeout: KEYCHAIN_TIMEOUT_MS,
       maxBuffer: KEYCHAIN_MAX_BYTES,
@@ -61,10 +73,13 @@ const runKeychain = async (
       killSignal: "SIGKILL",
       signal,
     }), signal);
-    return signal.aborted ? undefined : result;
-  } catch {
+    if (signal.aborted) return err(deadline.signal.aborted ? "timeout" : "exec_failed");
+    if (!readValue && Buffer.byteLength(stdout, "utf8") > KEYCHAIN_MAX_BYTES) return err("output_too_large");
+    return ok(stdout);
+  } catch (cause) {
     // An exec error can contain the key in stdout or in the error text.
-    return undefined;
+    if (deadline.signal.aborted) return err("timeout");
+    return err(signal.aborted ? "exec_failed" : classifyExecError(cause));
   } finally {
     cancelTimer();
   }
@@ -89,11 +104,12 @@ export const createTogetherKeyReader = (deps: TogetherKeyReaderDeps) => {
 
   const beginRead = (): SharedRead => {
     const controller = new AbortController();
-    const result = runKeychain(deps, controller, true).then<TogetherKeyResult>((output) => {
-      if (pending?.controller !== controller) return err("missing");
+    const result = runKeychain(deps, true, controller.signal).then<TogetherKeyResult>((output) => {
+      if (pending?.controller !== controller) return err("aborted");
       pending = undefined;
-      if (controller.signal.aborted || output === undefined) return err("missing");
-      return remember(parseKey(output.stdout, "keychain"));
+      if (controller.signal.aborted) return err("aborted");
+      if (!output.ok) return output.error === "missing" ? confirmedMissing() : err("missing");
+      return remember(parseKey(output.value, "keychain"));
     });
     return { controller, result, waiters: 0 };
   };
@@ -106,7 +122,7 @@ export const createTogetherKeyReader = (deps: TogetherKeyReaderDeps) => {
       if (raw !== undefined) {
         return remember(parseKey(raw, "env"));
       }
-      if (deps.platform !== "darwin") return err("missing");
+      if (deps.platform !== "darwin") return confirmedMissing();
       pending = beginRead();
     }
     const read = pending;
@@ -124,12 +140,15 @@ export const createTogetherKeyReader = (deps: TogetherKeyReaderDeps) => {
     }
   };
 
-  const keychainItemExists = async (): Promise<boolean> => {
-    if (deps.platform !== "darwin") return false;
-    return (await runKeychain(deps, new AbortController(), false)) !== undefined;
+  const keychainItemPresence = async (signal?: AbortSignal): Promise<"present" | "absent" | "unknown"> => {
+    if (deps.platform !== "darwin") return "unknown";
+    const result = await runKeychain(deps, false, signal);
+    if (signal?.aborted) return "unknown";
+    if (result.ok) return "present";
+    return result.error === "missing" ? "absent" : "unknown";
   };
 
-  return { readKey, keychainItemExists };
+  return { readKey, keychainItemPresence };
 };
 
 const togetherKeyHint = `Set ${TOGETHER_API_KEY_ENV} or add the macOS Keychain item "${TOGETHER_KEYCHAIN_SERVICE}".`;
@@ -145,7 +164,11 @@ export const createTogetherAuth = (reader: ReturnType<typeof createTogetherKeyRe
     if (result.ok) return ok({ provider: "together", authHeaders: { authorization: `Bearer ${result.value.key}` } });
     if (result.error === "aborted") return err({ kind: "timeout", message: "Together request timed out" });
     const reason = result.error === "malformed" ? "Together key is malformed." : "Together key is missing.";
-    return err({ kind: "auth", message: `${reason} ${togetherKeyHint}` });
+    const message = `${reason} ${togetherKeyHint}`;
+    if (result.error === "missing" && result.confirmed) {
+      return err({ kind: "auth", message, cause: "credential_missing" });
+    }
+    return err({ kind: "auth", message });
   },
   forceRefresh: async () => err<ProxyError>({ kind: "auth", message: `Together uses a static key. ${togetherKeyHint}` }),
 });

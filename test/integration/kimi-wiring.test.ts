@@ -117,7 +117,9 @@ describe("Kimi wiring: the opt-in gate", () => {
     t.after(subswitch.close);
     const response = await postKimi(subswitch.url);
     assert.equal(response.status, 400);
-    assert.match(await response.text(), /Add a \\"providers\.kimi\\" block/);
+    assert.equal(await response.text(), JSON.stringify({
+      type: "error", error: { type: "invalid_request_error", message: "Kimi is not turned on." },
+    }));
     assert.deepEqual(probe.opened, [], "no Kimi store is made without the block");
     assert.deepEqual(probe.calls, []);
   });

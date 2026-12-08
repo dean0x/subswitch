@@ -2,6 +2,7 @@
 // No external dependencies — a parser for one `model:` line does not warrant one.
 
 import { MODEL_REGISTRY, isReservedAnthropicName, type RoutingTable, type ModelEntry, resolveModel } from "./models.js";
+import { CURSOR_POOL_MODEL_IDS } from "./cursor-models.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -74,6 +75,7 @@ export type AgentFinding =
       readonly kind: "provider_unconfigured";
       readonly canonical: string;
     })
+  | (AgentFindingBase & { readonly kind: "cursor_paid_model"; readonly severity: "info" })
   /** Resolves to a preview model — excluded from family alias derivation. */
   | (AgentFindingBase & {
       readonly kind: "preview_only";
@@ -167,8 +169,10 @@ export const parseFrontmatterModel = (text: string): string | undefined => {
  * @param files              Agent file path + text pairs to inspect.
  * @param table              Pre-built routing table (built once at startup by doctor).
  * @param configuredProviders Set of provider ids that have credentials available.
+ * @param cursorPaidModels Whether Cursor is opted in and permits models outside its base pool.
  * @param registry           Model registry — injectable for testing retired/preview kinds.
  * @param keyRequiredProviders Providers whose pin fails without a credential.
+ * @param namedSources      Configured named redirect sources, enabled or disabled.
  *
  * Finding kinds (in resolution order):
  * - unresolvable  (fail): resolveModel returns "unresolved" or "invalid_qualified".
@@ -176,6 +180,7 @@ export const parseFrontmatterModel = (text: string): string | undefined => {
  * - unknown_provider (info): resolveModel returns "unknown_qualifier". Informational because
  *   subswitch forwards the request to Anthropic unchanged — the qualifier does not block
  *   the request; only `ambiguous` stays "fail" because that conflict is subswitch-derived.
+ * - cursor_paid_model (info): a Cursor pin is outside the base pool and paid models are allowed.
  * - retired       (info): resolves to a registry entry marked retired.
  * - provider_unconfigured (info, or fail for a provider in keyRequiredProviders): resolves ok
  *   but provider is not in configuredProviders.
@@ -185,8 +190,10 @@ export const checkAgentModels = (
   files: ReadonlyArray<{ readonly path: string; readonly text: string }>,
   table: RoutingTable,
   configuredProviders: ReadonlySet<string>,
+  cursorPaidModels: boolean,
   registry: readonly ModelEntry[] = MODEL_REGISTRY,
   keyRequiredProviders: ReadonlySet<string> = new Set(),
+  namedSources: ReadonlySet<string> = new Set(),
 ): readonly AgentFinding[] => {
   const findings: AgentFinding[] = [];
 
@@ -197,6 +204,7 @@ export const checkAgentModels = (
     // Skip Anthropic-leg names — they are valid and route to Anthropic, not Codex.
     // Without this skip doctor would fail on every repo that has Claude subagents.
     if (isReservedAnthropicName(model)) continue;
+    if (namedSources.has(model)) continue;
 
     const resolution = resolveModel(table, model);
 
@@ -216,6 +224,10 @@ export const checkAgentModels = (
 
       case "resolved": {
         const { target } = resolution;
+        if (target.provider === "cursor" && cursorPaidModels && !CURSOR_POOL_MODEL_IDS.has(target.id)) {
+          findings.push({ file: path, model, kind: "cursor_paid_model", severity: "info" });
+          break;
+        }
         const entry = registry.find((e) => e.id === target.id);
 
         if (entry?.retired === true) {

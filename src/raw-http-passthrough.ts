@@ -1,4 +1,5 @@
 import { boundTcpConnect } from "./tcp-connect.js";
+import { BoundedCapture } from "./bounded-capture.js";
 import http from "node:http";
 import https from "node:https";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -55,9 +56,7 @@ export const RESPONSE_STRIP = new Set([...HOP_BY_HOP, SYNTHESIZED_HEADER]);
  * - Response direction (upstream → client): pass RESPONSE_STRIP
  * - Request direction (client → upstream): pass HOP_BY_HOP
  *
- * Node's http.ServerResponse.writeHead() accepts the flat-array form directly
- * (via _storeHeader's Array branch).  For the request direction we use setHeader
- * calls instead (http.request options.headers uses Object.keys, not flat pairs).
+ * Node accepts this flat array for response headers and for the request headers option.
  */
 export const filterRawHeaders = (rawHeaders: readonly string[], strip: ReadonlySet<string>): string[] => {
   const connectionFields = new Set<string>();
@@ -126,6 +125,8 @@ export interface PassthroughOptions {
    */
   readonly agent?: http.Agent;
   readonly limitContext?: LimitContext;
+  /** Keep the spelling and position of each field in an explicit header override. */
+  readonly preserveOverrideHeaderLines?: boolean;
 }
 
 /**
@@ -146,11 +147,81 @@ export type ForwardedBody =
   | { readonly kind: "complete"; readonly bytes: Buffer }
   | { readonly kind: "prefix"; readonly bytes: Buffer };
 
-export interface ForwardHooks {
+/** Own the client reply after a complete origin body, or call replay to send the origin reply. */
+export type Takeover = (reply: { readonly replay: () => void }) => void | Promise<void>;
+
+export type LimitReplyStatus = 429 | 500 | 503 | 529;
+
+export interface LimitReplyHooks {
+  readonly limitReplyStatuses: ReadonlySet<LimitReplyStatus>;
+  readonly onLimitReply: (head: { readonly status: LimitReplyStatus; readonly rawHeaders: readonly string[] }) => Takeover | undefined;
+}
+
+export type ForwardHooks = {
   readonly onResponse?: ((response: IncomingMessage) => Promise<void>) | undefined;
   readonly onUnauthorized?: (() => Promise<readonly string[]>) | undefined;
   readonly onError?: ((error: unknown) => void) | undefined;
-}
+} & (LimitReplyHooks | { readonly onLimitReply?: undefined; readonly limitReplyStatuses?: undefined });
+
+const isLimitReplyStatus = (status: number | undefined): status is LimitReplyStatus =>
+  status === 429 || status === 500 || status === 503 || status === 529;
+
+// Keep origin header casing, order, and duplicates. Only the relay can mark a synthesized reply.
+const relayHead = (res: ServerResponse, origin: IncomingMessage): void => {
+  res.writeHead(origin.statusCode ?? 502, filterRawHeaders(origin.rawHeaders, RESPONSE_STRIP));
+  res.socket?.setNoDelay(true);
+};
+
+const MAX_LIMIT_REPLY_BYTES = 64 * 1024;
+
+const takeOverLimitReply = async (res: ServerResponse, origin: IncomingMessage, body: Buffer, takeover: Takeover): Promise<void> => {
+  const replay = (): void => {
+    if (res.destroyed || res.headersSent) return;
+    relayHead(res, origin);
+    res.end(body);
+  };
+  try {
+    await takeover({ replay });
+  } catch {
+    if (res.headersSent) res.destroy();
+    else replay();
+  }
+};
+
+const readLimitReply = (res: ServerResponse, origin: IncomingMessage, takeover: Takeover): void => {
+  const capture = new BoundedCapture(MAX_LIMIT_REPLY_BYTES);
+  const cleanup = (): void => {
+    origin.off("data", onData);
+    origin.off("end", onEnd);
+    origin.off("error", onFailure);
+    origin.off("close", onFailure);
+    res.off("close", cleanup);
+  };
+  const onFailure = (): void => {
+    cleanup();
+    res.destroy();
+  };
+  const onEnd = (): void => {
+    cleanup();
+    if (!origin.complete) res.destroy();
+    else if (!res.destroyed) void takeOverLimitReply(res, origin, capture.bytes, takeover);
+  };
+  const onData = (chunk: Buffer): void => {
+    if (capture.append(chunk)) return;
+    cleanup();
+    if (res.destroyed) return;
+    relayHead(res, origin);
+    res.write(capture.bytes);
+    res.write(chunk);
+    origin.pipe(res);
+  };
+  origin.once("end", onEnd);
+  origin.once("error", onFailure);
+  origin.once("close", onFailure);
+  res.once("close", cleanup);
+  origin.on("data", onData);
+  origin.resume();
+};
 
 export interface RawHttpForwarder {
   (req: IncomingMessage, res: ServerResponse, body?: ForwardedBody, requestPath?: string, rawHeaders?: readonly string[], hooks?: ForwardHooks): void;
@@ -201,6 +272,8 @@ export const createRawHttpForwarder = (options: PassthroughOptions): RawHttpForw
       return true;
     };
 
+    const filteredRaw = filterRawHeaders(rawHeaders ?? req.rawHeaders, HOP_BY_HOP);
+    const keepLines = options.preserveOverrideHeaderLines && rawHeaders !== undefined;
     const upstream = client.request(
       {
         protocol: target.protocol,
@@ -209,10 +282,8 @@ export const createRawHttpForwarder = (options: PassthroughOptions): RawHttpForw
         method: req.method ?? "GET",
         path,
         agent,
-        // No headers here — http.request uses Object.keys on the headers option,
-        // which would produce numeric indices for an array.  We apply headers via
-        // setHeader calls below to preserve original casing and per-name value order
-        // (cross-name position of interleaved duplicates is not guaranteed).
+        // The flat-array form preserves repeated lines and needs an explicit upstream Host.
+        ...(keepLines ? { headers: ["Host", target.host, ...filteredRaw] } : {}),
       },
       // Terminal outcome 1 (upstream response headers).
       (upstreamRes) => {
@@ -223,7 +294,9 @@ export const createRawHttpForwarder = (options: PassthroughOptions): RawHttpForw
           upstreamRes.destroy(); upstream.destroy();
           res.off("close", onClose);
           void hooks.onUnauthorized().then(headers => {
-            forward(req, res, consumed, requestPath, headers, { ...hooks, onUnauthorized: undefined });
+            forward(req, res, consumed, requestPath, headers, {
+              ...hooks, onUnauthorized: undefined, onLimitReply: undefined, limitReplyStatuses: undefined,
+            });
           }).catch(error => hooks.onError ? hooks.onError(error) : res.destroy());
           return;
         }
@@ -233,15 +306,25 @@ export const createRawHttpForwarder = (options: PassthroughOptions): RawHttpForw
           }).finally(() => upstream.destroy());
           return;
         }
-        // Response direction: writeHead accepts a flat [name, value, ...] array
-        // directly (Node's _storeHeader Array branch), preserving the upstream's
-        // original header casing, order, and duplicates byte-for-byte.
-        // filterRawHeaders strips SYNTHESIZED_HEADER so an origin that sets it
-        // cannot impersonate the relay's synthesized-response marker.
-        res.writeHead(upstreamRes.statusCode ?? 502, filterRawHeaders(upstreamRes.rawHeaders, RESPONSE_STRIP));
-        res.socket?.setNoDelay(true);
-        upstreamRes.pipe(res);
+        // Keep the transport error handler after read cleanup: a client close can
+        // destroy the upstream before the upstream response emits its error.
         upstreamRes.on("error", () => res.destroy());
+        const status = upstreamRes.statusCode;
+        if (hooks?.onLimitReply && isLimitReplyStatus(status) && hooks.limitReplyStatuses.has(status) && consumed.kind === "complete" &&
+          req.method === "POST" && (requestPath ?? req.url)?.split("?", 1)[0] === "/v1/messages" && !res.headersSent) {
+          let takeover: Takeover | undefined;
+          try {
+            takeover = hooks.onLimitReply({ status, rawHeaders: upstreamRes.rawHeaders.slice() });
+          } catch {
+            // A hook fault must not replace the origin reply.
+          }
+          if (takeover !== undefined) {
+            readLimitReply(res, upstreamRes, takeover);
+            return;
+          }
+        }
+        relayHead(res, upstreamRes);
+        upstreamRes.pipe(res);
       },
     );
 
@@ -265,15 +348,7 @@ export const createRawHttpForwarder = (options: PassthroughOptions): RawHttpForw
     // For pooled/keep-alive sockets (no connect phase) this budget has no effect.
     boundTcpConnect(upstream, options.connectTimeoutMs);
 
-    // Request direction: build a Map from the filtered rawHeaders so that
-    // duplicates (same lowercase key, different values) are preserved as array
-    // values, and setHeader sends them with original name casing.  Caveat:
-    // interleaved duplicates of the same name (A,B,A) are regrouped adjacent
-    // (A,A,B); per-name value order is preserved (RFC 7230 §3.2.2) and adjacent
-    // duplicates are byte-exact.  Anthropic clients do not interleave duplicate
-    // header names, so this is safe in practice.
-    const filteredRaw = filterRawHeaders(rawHeaders ?? req.rawHeaders, HOP_BY_HOP);
-    setRawRequestHeaders(upstream, filteredRaw);
+    if (!keepLines) setRawRequestHeaders(upstream, filteredRaw);
 
     // Terminal outcome 2 (connect timeout): only the connect-phase timeout can fire;
     // no other timer is ever armed.  settle() ensures the error handler does

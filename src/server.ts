@@ -1,28 +1,59 @@
 import { vetCredentialUrl } from "./upstream-policy.js";
 import { ClaudeAuthManager, createClaudeCredentialStore } from "./claude-auth.js";
 import { openaiErrorBody, registerExactCredential } from "./errors.js";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
-import { createTogetherAuth, createTogetherKeyReader, envKeyPresent, type TogetherKeyReaderDeps } from "./together-auth.js";
+import { execFile, spawn } from "node:child_process";
+import { isDeepStrictEqual, promisify } from "node:util";
+import { homedir } from "node:os";
+import { CursorConversations } from "./cursor-conversations.js";
+import { CURSOR_ERRORS, type CursorErrorCode } from "./cursor-errors.js";
+import { createCursorLegCore, replyCursorFailure, type CursorLegLimits } from "./cursor-leg.js";
+import { createCursorMcpPreflight } from "./cursor-mcp-list.js";
+import { CursorRegistry, registeredRunner } from "./cursor-registry.js";
+import { createCursorRunner, prepareCursorFolders, resolveCursorBinary, type CursorFolders, type CursorRunner } from "./cursor-runner.js";
+import { CursorUsageRecorder } from "./cursor-usage.js";
+import { prepareCursorWorkspaces } from "./cursor-workspace.js";
+import { subswitchStateDir } from "./routing/state-dir.js";
+import { createTogetherAuth, createTogetherKeyReader, envKeyPresence, envKeyPresent, type TogetherKeyReaderDeps } from "./together-auth.js";
 import { createTogetherHandler } from "./together-handler.js";
 import { createKimiAuth, type KimiStoreDeps } from "./kimi-native-auth.js";
+import { KimiNativeError } from "./kimi-errors.js";
 import { createKimiNativeStore } from "./kimi-native-store.js";
+import { readDoctorFile } from "./doctor-file-read.js";
+import type { DoctorJsonDeps } from "./doctor-json.js";
 import { createKimiHandler } from "./kimi-handler.js";
+import { createGeminiAuth, createGeminiProcessState, type GeminiAuthDeps, type GeminiProcessState } from "./gemini-auth.js";
+import { createGeminiHandler } from "./gemini-handler.js";
+import { GEMINI_BOOTSTRAP_PATH, GEMINI_DEFAULT_HOST } from "./gemini-constants.js";
+import { createKeychainReader } from "./keychain-read.js";
 import http from "node:http";
-import { existsSync } from "node:fs";
-import type { IncomingMessage, Server } from "node:http";
+import https from "node:https";
+import { join } from "node:path";
+import { Readable } from "node:stream";
+import { accessSync, constants, existsSync, lstatSync, realpathSync } from "node:fs";
+import { lstat } from "node:fs/promises";
+import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { toAnthropicErrorBody, SYNTHESIZED_HEADER, SYNTHESIZED_MARKER } from "./errors.js";
 import { applyInboundPolicy, hostGateVerdict, SERVER_TUNING } from "./inbound-policy.js";
 import { type Result, ok, err } from "./result.js";
 import {
-  aliasesByProvider, enumerateDestinations, providerConfigFor, withCredential, codexCredentialFor, isLoopbackHost,
-  type Config, type CredentialKindTable,
+  buildRedirectTable, nonDefaultTriggers, redirectSummary, redirectTargets, redirectVerdict,
+  type PrimaryRedirect, type PrimaryRedirectState, type RedirectTable,
+} from "./model-redirect.js";
+import { canDispatch, createFallbackCoordinator, type FallbackCoordinator } from "./model-fallback.js";
+import { buildAuthFallbackTable, THINKING_DECLINE_NOTE, type AuthFallbackTable } from "./auth-fallback.js";
+import { checkAuthFallbackEligibility } from "./auth-fallback-eligibility.js";
+import { ParsedJsonBody } from "./json-members.js";
+import { PinMap } from "./fallback-plan.js";
+import {
+  aliasesByProvider, enumerateDestinations, withCredential, codexCredentialFor, explicitAliasConflicts, isLoopbackHost, routingNameCollisions, providerConfigFor,
+  type Config, type CredentialKindTable, type CursorProviderConfig, type LoadConfigResult, type RoutingDestination,
 } from "./config.js";
-import { createConsoleLogger, type Logger } from "./logger.js";
+import { createConsoleLogger, isAuthFallbackLogTarget, noopLogger, type Logger } from "./logger.js";
 import { CLAUDE_EVENTS, OPENAI_EVENTS, ANTHROPIC_EVENTS, providerEvents } from "./provider-events.js";
 import { decideRoute } from "./router.js";
 import { createAnthropicForwarder, type AnthropicForwarder, type ForwardedBody } from "./anthropic-passthrough.js";
 import { sniffLeadingModel, MODEL_SNIFF_BYTES } from "./anthropic-parse.js";
+import { createBufferedModelSelector, rewriteModel } from "./model-rewrite.js";
 import { CodexAuthManager, createFsAuthFileStore } from "./codex-auth.js";
 import type { ProviderAuth } from "./provider-auth.js";
 import { ReasoningCache } from "./reasoning-cache.js";
@@ -31,16 +62,19 @@ import { ModelPeekSchema } from "./anthropic-wire-types.js";
 import { drainRejectedUpload, respondJson } from "./provider-transport.js";
 import {
   buildRoutingTable,
+  invalidQualifiedModelError,
   resolveModel as resolveModelFromTable,
   MODEL_REGISTRY,
-  PROVIDER_IDS,
   routableModelCount,
   type ModelResolution,
   type ProviderId,
 } from "./models.js";
 import { SUBSWITCH_NAME, SUBSWITCH_VERSION } from "./version.js";
-import type { ProviderHandler } from "./provider-handler.js";
-import { notOptedInHandler } from "./provider-opt-in.js";
+import type { HandOff, ProviderHandler } from "./provider-handler.js";
+import { createProviderLifecycle, PROVIDER_SHUTDOWN_MS, waitForProviderCloses } from "./provider-lifecycle.js";
+import type { PreparedConfigReload } from "./config-reload.js";
+import { systemClock, type RoutingClock } from "./routing/clock.js";
+import { notOptedInBody, notOptedInHandler } from "./provider-opt-in.js";
 import { codexIngressRoute } from "./codex-ingress.js";
 import { rejectCodexUpgrade, type CodexIngressEntry } from "./openai-passthrough.js";
 import { CodexGateway } from "./codex-gateway.js";
@@ -48,30 +82,46 @@ import { hasNativeDecoders } from "./content-encoding.js";
 import { claudeResolver } from "./claude-models.js";
 import { codexIngressHealth } from "./codex-health.js";
 import { SharedRouting } from "./routing/shared-routing.js";
+import { QuotaStore, type Readiness } from "./routing/quota-store.js";
+import { passthroughScope } from "./routing/quota-attempt.js";
 import { RoutingError } from "./routing/routing-types.js";
 import { object as routingObject } from "./plain-object.js";
 
-export interface ServerDeps {
+interface ServerStaticDeps {
   readonly sharedRouting?: SharedRouting;
-  readonly config: Config;
   readonly logger: Logger;
   readonly togetherEnv?: Readonly<NodeJS.ProcessEnv>;
+  readonly identity?: { readonly pid: number; readonly nonce: string };
+  /** Do not acknowledge a relay until its startup files and signal handlers are ready. */
+  readonly healthReady?: () => boolean;
   /** Privileged default leg — handles everything that is not POST /v1/messages*. */
   readonly forwardAnthropic: AnthropicForwarder;
   readonly forwardOpenai: CodexIngressEntry | undefined;
-  /**
-   * Provider dispatch table. `Record<ProviderId, …>` — NOT `Partial`, NOT `Map`.
-   * Adding a `ProviderId` without a handler is a compile error: the whole point of
-   * `ProviderId` being a closed union is that the completeness check is structural.
-   */
+  /** Start Cursor workspace recovery only after this server owns its TCP port. */
+  readonly startCursor?: (ownedPort: number) => void;
+}
+
+export interface HotDeps {
+  readonly config: Config;
+  readonly destinations: readonly RoutingDestination[];
   readonly providers: Readonly<Record<ProviderId, ProviderHandler>>;
-  /**
-   * Model resolver built once at startup (applies ADR-005).
-   * "Built once" is structural: the table is closed over in this closure and
-   * cannot be replaced at request time. `buildDeps` calls `buildRoutingTable` once
-   * and closes `resolveModelFromTable` over the result.
-   */
+  readonly acquireProviders: () => () => void;
+  readonly replyCursorNotOptedIn: (res: ServerResponse) => void;
+  /** The resolver closes over the routing table of this snapshot. */
   readonly resolve: (name: string) => ModelResolution;
+  readonly modelRedirects: RedirectTable;
+  readonly authFallbacks: AuthFallbackTable;
+  readonly selectBufferedModel: ReturnType<typeof createBufferedModelSelector>;
+  readonly fallback?: FallbackCoordinator;
+}
+
+export interface ServerDeps extends ServerStaticDeps, HotDeps {
+  readonly watchConfig: (prepared: PreparedConfigReload, clock?: Pick<RoutingClock, "monotonic">) => () => HotDeps;
+  readonly initialSnapshot: HotDeps;
+  readonly buildReloadSnapshot: (
+    candidate: LoadConfigResult, previousFile: LoadConfigResult, current: HotDeps,
+  ) => Result<HotDeps, "host" | "schema" | "deferred">;
+  readonly shutdownProviders: () => Promise<void>;
 }
 
 /**
@@ -81,12 +131,13 @@ export interface ServerDeps {
  * only allocated when a Codex provider is actually wired — not unconditionally
  * for every process. (applies ADR-002)
  */
-const createCodexAuth = (config: Config, logger: Logger): ProviderAuth<"codex"> => new CodexAuthManager({
+const createCodexAuth = (config: Config, logger: Logger, fetchImpl?: typeof fetch): ProviderAuth<"codex"> => new CodexAuthManager({
   store: createFsAuthFileStore(config.providers.codex.authFile),
   oauthTokenUrl: config.providers.codex.oauthTokenUrl, logger, events: providerEvents("codex"),
+  ...(fetchImpl === undefined ? {} : { fetchImpl }),
 });
 
-const createCodexProvider = (config: Config, logger: Logger, auth: ProviderAuth<"codex">): ProviderHandler => {
+const createCodexProvider = (config: Config, logger: Logger, auth: ProviderAuth<"codex">, fetchImpl?: typeof fetch): ProviderHandler => {
   const provider = config.providers.codex;
   return createCodexHandler({
     providerId: "codex",
@@ -95,6 +146,7 @@ const createCodexProvider = (config: Config, logger: Logger, auth: ProviderAuth<
     loginCommand: codexCredentialFor(provider).loginCommand,
     logger,
     auth,
+    ...(fetchImpl === undefined ? {} : { fetchImpl }),
     cache: new ReasoningCache(provider.reasoningCache.maxEntries, provider.reasoningCache.maxBytes),
   });
 };
@@ -103,20 +155,33 @@ const createCodexProvider = (config: Config, logger: Logger, auth: ProviderAuth<
  * The deps of each provider that read a credential store, run a program or read the
  * environment. Every provider id needs an entry, so a new provider must state its deps.
  * The integration test harness uses absent auth files for Codex and Claude by default.
- * The default test fakes refuse Together and Kimi store calls.
+ * The default test fakes refuse Together, Kimi and Gemini store calls, Gemini fetch calls and Cursor starts.
  */
+interface GeminiProviderDeps {
+  readonly reader: GeminiAuthDeps["reader"];
+  readonly fetch: typeof fetch;
+}
+
 export interface ProviderDepsById {
-  readonly codex: undefined;
+  readonly codex: { readonly fetch: typeof fetch } | undefined;
   readonly together: TogetherKeyReaderDeps;
   readonly kimi: KimiStoreDeps;
+  readonly gemini: GeminiProviderDeps;
+  readonly cursor: {
+    readonly prepare: (port: number) => Promise<Result<CursorStartup, CursorErrorCode>>;
+    readonly prepareWorkspaces?: typeof prepareCursorWorkspaces;
+    readonly now?: () => number;
+    readonly onStart?: (port: number) => void;
+    readonly onClose?: () => void;
+  };
 }
 
 /** Injected provider deps, by provider id. buildDeps uses the live deps for a missing entry. */
 export type ProviderDeps = { readonly [K in ProviderId]?: ProviderDepsById[K] };
 
 /** Only this file defines live deps factories. The CLI and run-action may call them. */
-export const liveTogetherKeyReaderDeps = (): TogetherKeyReaderDeps => ({
-  env: process.env,
+export const liveTogetherKeyReaderDeps = (env: Readonly<NodeJS.ProcessEnv> = process.env): TogetherKeyReaderDeps => ({
+  env,
   platform: process.platform,
   exec: promisify(execFile),
   setTimer: (expire, delay) => {
@@ -132,9 +197,97 @@ export const liveKimiStoreDeps = (): KimiStoreDeps => ({
   now: Date.now,
 });
 
+const geminiOrigin = `https://${GEMINI_DEFAULT_HOST}`;
+
+/** Do not decode bootstrap bytes before its wire-size check. */
+const liveGeminiFetch: typeof fetch = async (input, init) => {
+  const url = typeof input === "string" ? URL.parse(input) : null;
+  if (url?.origin !== geminiOrigin || url.username !== "" || url.password !== "" || init?.method !== "POST"
+    || typeof init.body !== "string") return new Response(null, { status: 502 });
+  if (url.pathname !== GEMINI_BOOTSTRAP_PATH) return fetch(url, { ...init, redirect: "error" });
+
+  const { body, signal } = init;
+  return new Promise<Response>((resolve, reject) => {
+    const request = https.request(url, {
+      method: "POST", headers: Object.fromEntries(new Headers(init.headers)), signal: signal ?? undefined,
+    }, (response) => {
+      const status = response.statusCode ?? 502;
+      if (status !== 200) {
+        response.destroy();
+        resolve(new Response(null, { status: status >= 200 && status <= 599 ? status : 502 }));
+        return;
+      }
+      try {
+        const headers = new Headers();
+        for (const key of ["content-length", "content-encoding"] as const) {
+          const value = response.headers[key];
+          if (typeof value === "string") headers.set(key, value);
+        }
+        resolve(new Response(Readable.toWeb(response) as ReadableStream<Uint8Array>, { status, headers }));
+      } catch {
+        response.destroy();
+        resolve(new Response(null, { status: 502 }));
+      }
+    });
+    request.on("error", reject);
+    request.end(body);
+  });
+};
+
+const scheduleTimer = (expire: () => void, delay: number): (() => void) => {
+  const timer = setTimeout(expire, delay);
+  return () => clearTimeout(timer);
+};
+
+const loginKeychainDeps = () => ({
+  env: process.env, platform: process.platform, loginKeychainPath: join(homedir(), "Library", "Keychains", "login.keychain-db"),
+  exec: promisify(execFile), setTimer: scheduleTimer,
+});
+
+/** The read-only Gemini Keychain reader and network transport. Calling it reads nothing. */
+export const liveGeminiDeps = (): GeminiProviderDeps => ({
+  reader: createKeychainReader(loginKeychainDeps()),
+  fetch: liveGeminiFetch,
+});
+
+/** Give JSON doctor only local reads and presence probes. */
+export const liveDoctorJsonDeps = (): DoctorJsonDeps => {
+  const together = liveTogetherKeyReaderDeps();
+  const { env, platform } = together;
+  const { keychainItemPresence } = createTogetherKeyReader(together);
+  const { openStore } = liveKimiStoreDeps();
+  const { probe } = createKeychainReader(loginKeychainDeps());
+  return {
+    now: Date.now, platform, home: env.HOME, togetherEnv: envKeyPresence(env),
+    readBoundedFile: readDoctorFile,
+    readKimi: async (path, signal) => {
+      try {
+        const { record } = await openStore(path).read(signal);
+        return ok({ expires_at: record.expires_at });
+      } catch (cause) {
+        return err(cause instanceof KimiNativeError ? cause.code : "unavailable");
+      }
+    },
+    probeTogether: keychainItemPresence,
+    probeKeychain: probe,
+    lstat: (path) => lstat(path),
+  };
+};
+
+const createGeminiProvider = (
+  provider: Config["providers"]["gemini"], logger: Logger, deps: GeminiProviderDeps, processState: GeminiProcessState,
+): ProviderHandler => {
+  const { maxEntries, maxBytes } = provider.signatureCache;
+  return createGeminiHandler({
+    provider, logger, accountBlock: processState.accountBlock,
+    auth: createGeminiAuth({ reader: deps.reader, now: Date.now, register: registerExactCredential, processState, logger }),
+    signatures: new ReasoningCache(maxEntries, maxBytes, "entry"),
+    fetchRaw: deps.fetch, fetchImpl: deps.fetch, clock: { schedule: scheduleTimer },
+  });
+};
+
 /** The Kimi leg. buildDeps calls it only when the Kimi block is in the user config or SUBSWITCH_CONFIG. */
-const createKimiProvider = (config: Config, logger: Logger, deps: KimiStoreDeps): ProviderHandler => {
-  const provider = config.providers.kimi;
+const createKimiProvider = (provider: Config["providers"]["kimi"], logger: Logger, deps: KimiStoreDeps): ProviderHandler => {
   const { maxEntries, maxBytes } = provider.reasoningCache;
   return createKimiHandler({
     provider, logger, fetchImpl: deps.fetch,
@@ -142,6 +295,153 @@ const createKimiProvider = (config: Config, logger: Logger, deps: KimiStoreDeps)
       now: deps.now, logger }),
     cache: new ReasoningCache(maxEntries, maxBytes, true),
   });
+};
+
+export interface LiveCursorDeps extends CursorFolders {
+  readonly stateDir: string;
+  readonly binaryPath: string;
+  readonly runner: CursorRunner;
+}
+
+/** Call only after the opt-in check. Resolve the executable once before any start. */
+const resolveLiveCursor = async (
+  binaryPath: string | undefined, env: Readonly<NodeJS.ProcessEnv>, home: string,
+): Promise<Result<CursorStartup & { readonly binaryPath: string }, "binary_missing" | "state_folder">> => {
+  const binary = resolveCursorBinary(binaryPath, env["PATH"], {
+    realpath: realpathSync.native, lstat: lstatSync,
+    checkExecutable: (path) => accessSync(path, constants.X_OK), uid: process.getuid?.(),
+  });
+  if (!binary.ok) return binary;
+  const stateDir = await subswitchStateDir(env, home);
+  if (!stateDir.ok) return err("state_folder");
+  return ok({ stateDir: stateDir.value, binaryPath: binary.value, runnerFor: (folders) => createCursorRunner(binary.value, folders, {
+    env,
+    // Node copies the parent's coverage setting unless the child env owns the key.
+    spawn: (path, args, { cwd, env: childEnv }) => spawn(path, args, {
+      cwd, env: { ...childEnv, NODE_V8_COVERAGE: undefined }, detached: true, stdio: "pipe",
+    }),
+    signalGroup: (pid, signal) => {
+      try {
+        return process.kill(-pid, signal);
+      } catch {
+        // A group can exit before a signal reaches it.
+        return false;
+      }
+    },
+  }) });
+};
+
+export const liveCursorDeps = async (
+  { binaryPath, port }: { readonly binaryPath?: string | undefined; readonly port: number },
+  env: Readonly<NodeJS.ProcessEnv> = process.env, home: string = homedir(),
+): Promise<Result<LiveCursorDeps, "binary_missing" | "state_folder">> => {
+  const resolved = await resolveLiveCursor(binaryPath, env, home);
+  if (!resolved.ok) return resolved;
+  const { stateDir, binaryPath: resolvedPath, runnerFor } = resolved.value;
+  const folders = await prepareCursorFolders(stateDir, port);
+  if (!folders.ok) return folders;
+  return ok({ stateDir, binaryPath: resolvedPath, ...folders.value, runner: runnerFor(folders.value) });
+};
+
+/** The standalone commands own no conversations, workspaces or usage records. */
+export const liveCursorCommandDeps = async (options: Parameters<typeof liveCursorDeps>[0]) => {
+  const ready = await liveCursorDeps(options);
+  if (!ready.ok) return ready;
+  const registry = new CursorRegistry({ maxConcurrentRuns: 1, removeWorkspace: () => {},
+    conversations: { closeAll: () => {} }, usage: { flush: () => {} } });
+  return ok({ binaryPath: ready.value.binaryPath, runner: registeredRunner(ready.value.runner, registry) });
+};
+
+interface CursorStartup {
+  readonly stateDir: string;
+  readonly runnerFor: (folders: CursorFolders) => CursorRunner;
+  readonly entryPath?: string;
+  readonly probe?: Parameters<typeof createCursorLegCore>[0]["probe"];
+}
+
+type CursorCore = ReturnType<typeof createCursorLegCore>;
+type CursorReady = Result<CursorCore, CursorErrorCode>;
+
+interface CursorViewState {
+  readonly startup: () => Promise<CursorReady> | undefined;
+  readonly isClosing: () => boolean;
+  readonly close: () => Promise<void>;
+}
+
+export const createCursorHandlerView = (state: CursorViewState, limits: CursorLegLimits,
+  logger: Pick<Logger, "log">): ProviderHandler => {
+  const dispatch = async <T>(res: ServerResponse, run: (core: CursorCore) => T | Promise<T>): Promise<T | undefined> => {
+    if (res.destroyed || res.writableEnded) return;
+    let onClose = (): void => {};
+    const disconnected = new Promise<null>((resolve) => {
+      onClose = () => resolve(null);
+      res.once("close", onClose);
+    });
+    const ready = await Promise.race([state.startup(), disconnected]).finally(() => res.off("close", onClose));
+    if (ready === null || res.destroyed || res.writableEnded) return;
+    if (state.isClosing()) replyCursorFailure(res, logger, CURSOR_ERRORS.relay_shutting_down);
+    else if (!ready?.ok) replyCursorFailure(res, logger, CURSOR_ERRORS[ready?.error ?? "state_folder"]);
+    else return run(ready.value);
+  };
+  let handler: ProviderHandler | undefined;
+  return {
+    handleMessages: (req, res, raw, parsed, model, options) => dispatch(res, (core) =>
+      (handler ??= core.handlerFor(limits)).handleMessages(req, res, raw, parsed, model, options)),
+    handleCountTokens: (req, res, raw) => dispatch(res, (core) => (handler ??= core.handlerFor(limits)).handleCountTokens(req, res, raw)),
+    close: state.close,
+  };
+};
+
+const createCursorProvider = (provider: CursorProviderConfig, logger: Logger, deps?: ProviderDepsById["cursor"]) => {
+  const restartOnly = cursorRestartSettings(provider);
+  const startAbort = new AbortController();
+  let startup: Promise<CursorReady> | undefined;
+  let closing: Promise<void> | undefined;
+  let registry: CursorRegistry | undefined;
+  const prepare = async (port: number): Promise<CursorReady> => {
+    const inputs = await (deps?.prepare(port) ?? resolveLiveCursor(restartOnly.binaryPath, process.env, homedir()));
+    if (!inputs.ok) return inputs;
+    if (startAbort.signal.aborted) return err("timeout");
+    const { stateDir, runnerFor, entryPath, probe } = inputs.value;
+    const workspaces = await (deps?.prepareWorkspaces ?? prepareCursorWorkspaces)(stateDir, port, {
+      ...(entryPath === undefined ? {} : { entryPath }),
+      onCleanupFault: () => logger.log("warn", CURSOR_ERRORS.state_folder.event),
+    });
+    if (!workspaces.ok) return workspaces;
+    if (startAbort.signal.aborted) return err("timeout");
+    const usage = new CursorUsageRecorder(stateDir, port, logger);
+    const now = deps?.now ?? systemClock.monotonic;
+    const conversations = new CursorConversations({ maxConversations: restartOnly.maxConversations,
+      conversationIdleMs: restartOnly.conversationIdleMs, now, onEvict: workspaces.value.remove });
+    registry = new CursorRegistry({ maxConcurrentRuns: restartOnly.maxConcurrentRuns,
+      removeWorkspace: workspaces.value.remove, conversations, usage });
+    const runner = registeredRunner(runnerFor(workspaces.value.folders), registry);
+    return ok(createCursorLegCore({ provider: restartOnly, runner, registry, workspaces: workspaces.value, conversations,
+      preflight: createCursorMcpPreflight(runner, now), usage, logger, probe }));
+  };
+  const start = (port: number): void => {
+    deps?.onStart?.(port);
+    if (startup !== undefined || closing !== undefined) return;
+    let onStop = (): void => {};
+    const stopped = new Promise<CursorReady>((resolve) => {
+      onStop = () => resolve(err("timeout"));
+      startAbort.signal.addEventListener("abort", onStop, { once: true });
+    });
+    const timer = setTimeout(() => startAbort.abort(), restartOnly.requestTimeoutMs).unref();
+    startup = Promise.race([prepare(port).catch((): CursorReady => err("state_folder")), stopped]).finally(() => {
+      clearTimeout(timer);
+      startAbort.signal.removeEventListener("abort", onStop);
+    });
+  };
+  const close = (): Promise<void> => {
+    deps?.onClose?.();
+    closing ??= registry?.closeAll(PROVIDER_SHUTDOWN_MS) ?? Promise.resolve();
+    startAbort.abort();
+    return closing;
+  };
+  const state: CursorViewState = { startup: () => startup, isClosing: () => closing !== undefined, close };
+  const viewFor = (limits: CursorLegLimits): ProviderHandler => createCursorHandlerView(state, limits, logger);
+  return { restartOnly, start, close, viewFor };
 };
 
 /**
@@ -153,9 +453,8 @@ const loopbackKimiKey = ({ baseUrl, oauthTokenUrl }: Config["providers"]["kimi"]
   return (["baseUrl", "oauthTokenUrl"] as const).find((key) => URL.canParse(urls[key]) && isLoopbackHost(new URL(urls[key]).hostname));
 };
 
-const createTogetherProvider = (config: Config, logger: Logger, keyReaderDeps: TogetherKeyReaderDeps,
+const createTogetherProvider = (provider: Config["providers"]["together"], logger: Logger, keyReaderDeps: TogetherKeyReaderDeps,
   fetchImpl: typeof fetch = fetch): ProviderHandler => {
-  const provider = config.providers.together;
   const { maxEntries, maxBytes } = provider.reasoningCache;
   const cache = new ReasoningCache(maxEntries, maxBytes, true);
   // A key that the error scrub can not hold is refused with the fixed "malformed" error.
@@ -171,13 +470,14 @@ const createTogetherProvider = (config: Config, logger: Logger, keyReaderDeps: T
 };
 
 type CredentialUrl = Pick<Parameters<typeof vetCredentialUrl>[0],
-  "url" | "expectedHost" | "allowOverride" | "refreshToken" | "requireHttps" | "together"> & {
+  "url" | "expectedHost" | "allowOverride" | "refreshToken" | "requireHttps" | "together" | "requireDefaultHost"> & {
   readonly key: string;
   /** The block has an allowInsecureBaseUrl key, so the host error can name it. */
   readonly hostOptIn: boolean;
 };
 
 const CREDENTIAL_URLS: CredentialKindTable<readonly CredentialUrl[]> = {
+  "cli-signin": () => [],
   "oauth-file": ({ baseUrl, defaultHost, oauthTokenUrl, defaultOauthHost, allowInsecureBaseUrl, hostOptIn, requireHttps }) => [
     { url: baseUrl, expectedHost: defaultHost, key: "baseUrl", allowOverride: allowInsecureBaseUrl, hostOptIn, refreshToken: false,
       requireHttps },
@@ -187,29 +487,21 @@ const CREDENTIAL_URLS: CredentialKindTable<readonly CredentialUrl[]> = {
   "api-key": ({ baseUrl, defaultHost, allowInsecureBaseUrl }) => [
     { url: baseUrl, expectedHost: defaultHost, key: "baseUrl", allowOverride: allowInsecureBaseUrl, hostOptIn: true, together: true },
   ],
+  "native-keychain": ({ baseUrl, defaultHost }) => [
+    { url: baseUrl, expectedHost: defaultHost, key: "baseUrl", allowOverride: false, hostOptIn: false,
+      requireHttps: true, requireDefaultHost: true },
+  ],
 };
 
-/**
- * The only wiring site: every production dependency is constructed here.
- *
- * `logger` is a parameter rather than a local so that an injected logger reaches the
- * provider handlers too. It defaults to the real console logger, so production callers
- * are unchanged. Constructing it internally made `startSubswitch`'s `logger` option
- * silently partial — it replaced only the request-loop's logger, while every handler
- * kept the one built here, so a test that injected a logger to observe handler records
- * saw none of them and its assertions passed vacuously.
- *
- * Returns `err(message)` when a security gate rejects the config (e.g. a credential-
- * bearing URL points at a non-default host without `allowInsecureBaseUrl: true`).
- * The `serve` command exits non-zero on err; diagnostic commands (`doctor`, `models`)
- * do not call `buildDeps` and are unaffected.
- */
-export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(config.logLevel),
-  routingOptions: { fetchImpl?: typeof fetch; providerDeps?: ProviderDeps } = {}): Result<ServerDeps, string> => {
+const configRefusal = (reason: "schema" | "host", message: string) => ({ ...err(message), reason });
 
-  if (config.codexIngress.enabled && config.codexIngress.claude.enabled && !hasNativeDecoders())
-    return err("Codex → Claude routing requires native zstd support. Use Node 22.15 or newer; forward routing remains available.");
+interface VetConfigOptions {
+  readonly providerDeps?: ProviderDeps;
+  readonly providerDestinations?: readonly RoutingDestination[];
+  readonly providerConfigFor?: typeof providerConfigFor;
+}
 
+const vetCredentialHosts = (config: Config, logger: Logger, options: VetConfigOptions): Result<void, string> => {
   // All credential-bearing URL checks share the same opt-in vocabulary and diagnostics.
   for (const [key, expectedHost] of [["baseUrl", "api.anthropic.com"], ["oauthTokenUrl", "platform.claude.com"]] as const) {
     const result = vetCredentialUrl({ url: config.codexIngress.claude[key], path: `codexIngress.claude.${key}`,
@@ -223,8 +515,13 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
       logger, events: OPENAI_EVENTS });
     if (!result.ok) return result;
   }
-  for (const id of PROVIDER_IDS) {
-    const credential = providerConfigFor(config, id);
+  const configuredDestinations = enumerateDestinations(config);
+  // The handlers use config. An injected report must not replace the checks for their URLs.
+  const urlsToVet = options.providerDestinations === undefined ? configuredDestinations
+    : [...configuredDestinations, ...options.providerDestinations];
+  for (const destination of urlsToVet) {
+    if (destination.routing === "passthrough") continue;
+    const { id, credential } = destination;
     for (const { hostOptIn, ...url } of withCredential(credential, CREDENTIAL_URLS)) {
       const result = vetCredentialUrl({ ...url, path: `providers.${id}.${url.key}`,
         ...(hostOptIn ? { optInKey: `providers.${id}.allowInsecureBaseUrl` } : {}), logger, events: providerEvents(id) });
@@ -232,8 +529,7 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     }
   }
   // Without injected deps, buildDeps uses the live Kimi store, which never pairs with a loopback URL.
-  const kimiDeps = routingOptions.providerDeps?.kimi;
-  const kimiLoopback = kimiDeps === undefined ? loopbackKimiKey(config.providers.kimi) : undefined;
+  const kimiLoopback = options.providerDeps?.kimi === undefined ? loopbackKimiKey(config.providers.kimi) : undefined;
   if (kimiLoopback !== undefined) {
     const path = `providers.kimi.${kimiLoopback}`;
     logger.log("error", providerEvents("kimi").baseUrlHostRejected, { path });
@@ -242,10 +538,79 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
   }
   const anthropic = vetCredentialUrl({ url: config.anthropic.baseUrl, path: "anthropic.baseUrl", expectedHost: "api.anthropic.com",
     optInKey: "anthropic.allowInsecureBaseUrl", allowOverride: config.anthropic.allowInsecureBaseUrl, logger, events: ANTHROPIC_EVENTS });
-  if (!anthropic.ok) return anthropic;
+  return anthropic.ok ? ok(undefined) : anthropic;
+};
 
-  // Build the routing table once. The resolver is a pure closure over this table;
-  // "built once at startup" is a structural guarantee, not a comment. (applies ADR-005)
+const vetRedirects = (config: Config, resolveProvider: typeof providerConfigFor = providerConfigFor) => {
+  const redirects = buildRedirectTable(config, id => resolveProvider(config, id));
+  return redirects.ok ? redirects : configRefusal("schema", `Invalid modelRedirects: ${redirects.error.join(", ")}`);
+};
+
+/** Run the serve-time config checks without constructing handlers or stores. */
+export const vetConfig = (config: Config, logger: Logger, options: VetConfigOptions = {}):
+  ReturnType<typeof ok<RedirectTable>> | ReturnType<typeof configRefusal> => {
+  if (config.codexIngress.enabled && config.codexIngress.claude.enabled && !hasNativeDecoders())
+    return configRefusal("schema", "Codex → Claude routing requires native zstd support. Use Node 22.15 or newer; forward routing remains available.");
+  const hosts = vetCredentialHosts(config, logger, options);
+  return hosts.ok ? vetRedirects(config, options.providerConfigFor) : configRefusal("host", hosts.error);
+};
+
+interface RoutingOptions {
+  readonly fetchImpl?: typeof fetch;
+  readonly providerDeps?: ProviderDeps;
+  readonly providerConfigFor?: typeof providerConfigFor;
+}
+
+interface HotBuildDeps {
+  readonly logger: Logger;
+  readonly quota: QuotaStore;
+  readonly pins: PinMap;
+  readonly forwardAnthropic: AnthropicForwarder;
+  readonly codex: ProviderHandler;
+  readonly lifecycle: ReturnType<typeof createProviderLifecycle<CursorProviderConfig, ReturnType<typeof createCursorProvider>>>;
+  readonly geminiProcessState: GeminiProcessState;
+  readonly keyReaderDeps: TogetherKeyReaderDeps;
+  readonly kimiDeps: KimiStoreDeps;
+  readonly geminiDeps: GeminiProviderDeps;
+  readonly routingOptions: RoutingOptions;
+}
+
+const signInInput = (destinations: HotDeps["destinations"], id: ProviderId): string | boolean => {
+  const destination = destinations.find(entry => entry.id === id);
+  return destination?.routing === "registry" && destination.active && withCredential<string | boolean>(destination.credential, {
+    "oauth-file": ({ authFile }) => authFile,
+    "native-keychain": () => false,
+    "api-key": () => true,
+    "cli-signin": () => false,
+  });
+};
+
+function reuseFallback(current: HotDeps | undefined, rules: readonly PrimaryRedirect[],
+  providers: HotDeps["providers"], destinations: HotDeps["destinations"],
+): FallbackCoordinator | undefined {
+  if (current?.fallback === undefined ||
+      current.modelRedirects.rules.filter(rule => rule.kind === "primary").length !== rules.length) return undefined;
+  // Only a primary-rule target can use these handlers or sign-in inputs.
+  const unchanged = rules.every(rule => isDeepStrictEqual(rule, current.modelRedirects.match(rule.source)) &&
+    rule.fallbacks.every(({ provider }) => providers[provider] === current.providers[provider] &&
+      signInInput(destinations, provider) === signInInput(current.destinations, provider)));
+  return unchanged ? current.fallback : undefined;
+}
+
+function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBuildDeps, current?: HotDeps): Result<HotDeps, "deferred"> {
+  const { logger, quota, pins, forwardAnthropic, codex, lifecycle, geminiProcessState, keyReaderDeps, kimiDeps, geminiDeps, routingOptions } = deps;
+  const { together, kimi, gemini, cursor: cursorConfig } = config.providers;
+  // These factories read only their provider slices. Global limits act at ingress or on the static Codex leg.
+  const generation = lifecycle.replace({
+    together: { config: together, deps: keyReaderDeps, create: () => createTogetherProvider(together, logger, keyReaderDeps, routingOptions.fetchImpl) },
+    ...(kimi.optedIn ? { kimi: { config: kimi, deps: kimiDeps, create: () => createKimiProvider(kimi, logger, kimiDeps) } } : {}),
+    ...(gemini.optedIn ? { gemini: { config: gemini, deps: geminiDeps,
+      create: () => createGeminiProvider(gemini, logger, geminiDeps, geminiProcessState) } } : {}),
+  }, cursorConfig.optedIn ? cursorConfig : undefined);
+  if (!generation.ok) return generation;
+
+  const destinations = enumerateDestinations(config, routingOptions.providerConfigFor);
+  // Each snapshot closes over its own routing table.
   const {
     table, rejectedAliases, danglingAliases, ambiguousFamilies, reservedNameEntries, unknownReasoningEfforts,
   } = buildRoutingTable(MODEL_REGISTRY, aliasesByProvider(config));
@@ -272,37 +637,191 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     logger.log("warn", "registry_entry_unknown_effort", { model: `${id} (${efforts.join(", ")})` });
   }
 
-  const resolveClaude = claudeResolver(config.codexIngress.claude.aliases);
-  if (resolveClaude.rejectedAliases.length) return err(`Invalid Claude aliases: ${resolveClaude.rejectedAliases.join(", ")}`);
-  const keyReaderDeps = routingOptions.providerDeps?.together ?? liveTogetherKeyReaderDeps();
-  const codexAuth = createCodexAuth(config, logger);
-  const sharedRouting = new SharedRouting(config, logger, undefined, routingOptions.fetchImpl);
+  for (const rule of modelRedirects.rules) {
+    const triggers = nonDefaultTriggers(rule.kind === "primary" ? rule.triggers : undefined);
+    for (const target of redirectTargets(rule)) {
+      if (target.metered) {
+        logger.log("warn", "model_redirect_metered", {
+          model: target.marker,
+          ...(triggers === undefined ? {} : { triggers }),
+        });
+      }
+    }
+  }
+  for (const model of modelRedirects.uncatalogued) logger.log("warn", "model_redirect_source_not_catalog", { model });
+  const hint = config.hints?.notEnabled;
+  const cursorNotOptedInHandler = notOptedInHandler("Cursor", "cursor", hint);
+  const cursor = lifecycle.cursor;
+  const { optedIn, allowPaidModels, maxRunOutputTokens } = cursorConfig;
+  let cursorHandler: ProviderHandler = cursorNotOptedInHandler;
+  if (optedIn && cursor !== undefined) {
+    cursorHandler = current !== undefined && isDeepStrictEqual(current.config.providers.cursor, cursorConfig)
+      ? current.providers.cursor : cursor.viewFor({ allowPaidModels, maxRunOutputTokens });
+  }
+  const hot = generation.value.providers;
+  const providers = {
+    codex,
+    together: hot.together,
+    // Without the block, the fixed local error makes no store and reads no credential, file or network.
+    kimi: hot.kimi ?? notOptedInHandler("Kimi", "kimi", hint),
+    gemini: hot.gemini ?? notOptedInHandler("Gemini", "gemini", hint),
+    cursor: cursorHandler,
+  } satisfies HotDeps["providers"];
+  const signedIn = (id: ProviderId): boolean => {
+    const input = signInInput(destinations, id);
+    return typeof input === "string" ? existsSync(input) : input;
+  };
 
+  const primaryRules = modelRedirects.rules.filter(rule => rule.kind === "primary");
+  const fallback = primaryRules.length === 0 ? undefined : reuseFallback(current, primaryRules, providers, destinations) ??
+    createFallbackCoordinator({ quota, clock: quota.clock, pins, logger, forwardAnthropic, providers, signedIn });
+
+  const resolve: HotDeps["resolve"] = name => resolveModelFromTable(table, name);
   return ok({
     config,
+    destinations,
+    providers,
+    authFallbacks: buildAuthFallbackTable(config, resolve, id =>
+      (id !== "together" || together.optedIn) && destinations.some(destination => destination.id === id && destination.active), logger),
+    acquireProviders: generation.value.acquire,
+    replyCursorNotOptedIn: cursorNotOptedInHandler.reply,
+    ...(fallback === undefined ? {} : { fallback }),
+    resolve,
+    modelRedirects,
+    selectBufferedModel: createBufferedModelSelector(modelRedirects),
+  });
+}
+
+function restartSettings({ configVersion, accessProfiles, routes, logLevel, anthropic, codexIngress, providers, limits }: Config) {
+  const { aliases: _aliases, ...codex } = providers.codex;
+  return {
+    ...(configVersion === undefined ? {} : { configVersion }),
+    ...(accessProfiles === undefined ? {} : { accessProfiles }),
+    ...(routes === undefined ? {} : { routes }),
+    logLevel, anthropic, codexIngress, codex, pingIntervalMs: limits.pingIntervalMs,
+  };
+}
+
+function cursorRestartSettings(cursor: CursorProviderConfig) {
+  const { binaryPath, requestTimeoutMs, streamIdleTimeoutMs, maxConversationTokens, toolCallWindowMs,
+    maxConversations, conversationIdleMs, maxConcurrentRuns } = cursor;
+  return { ...(binaryPath === undefined ? {} : { binaryPath }), requestTimeoutMs, streamIdleTimeoutMs,
+    maxConversationTokens, toolCallWindowMs, maxConversations, conversationIdleMs, maxConcurrentRuns };
+}
+
+type CursorRestartSettings = ReturnType<typeof cursorRestartSettings>;
+
+function effectiveConfig(start: Config, candidate: Config, startedCursor: CursorRestartSettings | undefined): Config {
+  const { codex, pingIntervalMs, ...kept } = restartSettings(start);
+  const { optedIn, allowPaidModels, maxRunOutputTokens } = candidate.providers.cursor;
+  const { configVersion: _version, accessProfiles: _profiles, routes: _routes, ...hot } = candidate;
+  return {
+    ...hot,
+    ...kept,
+    port: start.port,
+    limits: { ...candidate.limits, pingIntervalMs },
+    providers: {
+      ...candidate.providers,
+      codex: { ...codex, aliases: candidate.providers.codex.aliases },
+      cursor: optedIn && startedCursor !== undefined
+        ? { ...startedCursor, optedIn, allowPaidModels, maxRunOutputTokens }
+        : candidate.providers.cursor,
+    },
+  };
+}
+
+function restartRequired(start: Config, candidate: Config, previousFile: Config, startedCursor: CursorRestartSettings | undefined): boolean {
+  return candidate.port !== previousFile.port ||
+    !isDeepStrictEqual(restartSettings(candidate), restartSettings(start)) ||
+    (start.codexIngress.enabled && candidate.limits.maxBufferedBodyBytes !== start.limits.maxBufferedBodyBytes) ||
+    (candidate.providers.cursor.optedIn && startedCursor !== undefined &&
+      !isDeepStrictEqual(cursorRestartSettings(candidate.providers.cursor), startedCursor));
+}
+
+/** Vet config before the server wires its production dependencies. */
+export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(config.logLevel),
+  routingOptions: RoutingOptions = {},
+): Result<ServerDeps, string> => {
+  const vetOptions = (raw: Config): VetConfigOptions => routingOptions.providerConfigFor === undefined ? routingOptions : {
+    ...routingOptions, providerDestinations: enumerateDestinations(raw, routingOptions.providerConfigFor),
+  };
+  const redirects = vetConfig(config, logger, vetOptions(config));
+  if (!redirects.ok) return err(redirects.error);
+  const resolveClaude = claudeResolver(config.codexIngress.claude.aliases);
+  if (resolveClaude.rejectedAliases.length) return err(`Invalid Claude aliases: ${resolveClaude.rejectedAliases.join(", ")}`);
+
+  const keyReaderDeps = routingOptions.providerDeps?.together ?? liveTogetherKeyReaderDeps();
+  const codexFetch = routingOptions.providerDeps?.codex?.fetch;
+  const codexAuth = createCodexAuth(config, logger, codexFetch);
+  const quota = new QuotaStore();
+  const sharedRouting = new SharedRouting(config, logger, quota.clock, routingOptions.fetchImpl, undefined, quota);
+  const forwardAnthropic = createAnthropicForwarder({
+    baseUrl: config.anthropic.baseUrl,
+    connectTimeoutMs: config.anthropic.connectTimeoutMs,
+    maxUpstreamSockets: config.anthropic.maxUpstreamSockets,
+    logger,
+  });
+  const lifecycle = createProviderLifecycle((cursor: CursorProviderConfig) =>
+    createCursorProvider(cursor, logger, routingOptions.providerDeps?.cursor));
+  const pins = new PinMap(quota.clock);
+  const hotBuild = { logger, quota, pins, forwardAnthropic, routingOptions, keyReaderDeps, lifecycle,
+    kimiDeps: routingOptions.providerDeps?.kimi ?? liveKimiStoreDeps(),
+    geminiDeps: routingOptions.providerDeps?.gemini ?? liveGeminiDeps(),
+    geminiProcessState: createGeminiProcessState(),
+    codex: createCodexProvider(config, logger, codexAuth, codexFetch) };
+  const initial = buildHotDeps(config, redirects.value, hotBuild);
+  if (!initial.ok) return err("Cannot build initial providers");
+  const initialSnapshot = initial.value;
+  pins.publishBindings(initialSnapshot.modelRedirects);
+  let stopping = false;
+  const reloadBuilder = (startFile: Config): ServerDeps["buildReloadSnapshot"] => ({ config: raw }, previousFile, current) => {
+    if (stopping) return err("deferred");
+    if (!vetCredentialHosts(raw, noopLogger, vetOptions(raw)).ok) return err("host");
+    const startedCursor = lifecycle.cursor?.restartOnly;
+    const effective = effectiveConfig(config, raw, startedCursor);
+    // The overlay must neither hide a file conflict nor introduce a live one.
+    if (explicitAliasConflicts(raw).length > 0 || routingNameCollisions(effective).length > 0) return err("schema");
+    const table = vetRedirects(effective, routingOptions.providerConfigFor);
+    if (!table.ok) return err("schema");
+    const snapshot = buildHotDeps(effective, table.value, hotBuild, current);
+    if (!snapshot.ok) return snapshot;
+    // Report host warnings for the settings that take effect, not for the file candidate.
+    vetCredentialHosts(effective, logger, vetOptions(effective));
+    if (restartRequired(startFile, raw, previousFile.config, startedCursor)) logger.log("info", "config_restart_required");
+    // The reload gate publishes this snapshot in the same synchronous call.
+    pins.publishBindings(snapshot.value.modelRedirects);
+    return snapshot;
+  };
+
+  return ok({
+    ...initialSnapshot,
+    initialSnapshot,
+    buildReloadSnapshot: reloadBuilder(config),
+    watchConfig(prepared, clock = systemClock) {
+      // Compare the files, not the verbosity flag that sets the logger level.
+      const check = prepared.watch({ initialSnapshot, build: reloadBuilder(prepared.initial.config), clock, logger });
+      let current = initialSnapshot;
+      return () => stopping ? current : (current = check());
+    },
     logger,
     sharedRouting,
     forwardOpenai: config.codexIngress.enabled ? new CodexGateway({ config, logger, parentAuth: codexAuth, resolveClaude, sharedRouting,
       claudeAuth: new ClaudeAuthManager({ store: createClaudeCredentialStore(config.codexIngress.claude),
         oauthTokenUrl: config.codexIngress.claude.oauthTokenUrl, logger }),
     }) : undefined,
-    forwardAnthropic: createAnthropicForwarder({
-      baseUrl: config.anthropic.baseUrl,
-      connectTimeoutMs: config.anthropic.connectTimeoutMs,
-      maxUpstreamSockets: config.anthropic.maxUpstreamSockets,
-      logger,
-    }),
-    providers: {
-      codex: createCodexProvider(config, logger, codexAuth),
-      together: createTogetherProvider(config, logger, keyReaderDeps, routingOptions.fetchImpl),
-      // Without the block, the fixed local error makes no store and reads no credential, file or network.
-      kimi: config.providers.kimi.optedIn ? createKimiProvider(config, logger, kimiDeps ?? liveKimiStoreDeps())
-        : notOptedInHandler("Kimi", "kimi"),
+    forwardAnthropic,
+    startCursor: lifecycle.listen,
+    shutdownProviders() {
+      stopping = true;
+      return lifecycle.shutdown();
     },
     togetherEnv: keyReaderDeps.env,
-    resolve: (name) => resolveModelFromTable(table, name),
   });
 };
+
+/** Start every provider close before the HTTP listener drains. */
+export const closeProviders = (providers: ServerDeps["providers"]): Promise<void> =>
+  waitForProviderCloses(Object.values(providers).map(async (provider) => provider.close?.()));
 
 /**
  * Listen on `port`/`host` and return a Result rather than throwing.
@@ -327,7 +846,13 @@ export const listenServer = (
     server.listen(port, host);
   });
 
-// A local file check is acceptable here. Health does not read its contents.
+const PRIMARY_STATE: Readonly<Record<Readiness, PrimaryRedirectState>> = {
+  unknown: "ready",
+  available: "ready",
+  exhausted: "cooldown",
+  "eligible-for-retry": "retry",
+  probing: "probing",
+};
 
 /**
  * Build the health response body for a given config.
@@ -337,12 +862,18 @@ export const listenServer = (
  * Uses enumerateDestinations so the topology (Anthropic passthrough + registry
  * providers) is the single source of truth shared with models --json.  (ARCH-04)
  */
-const buildHealthBody = (config: Config, env: Readonly<NodeJS.ProcessEnv>): string =>
+const buildHealthBody = (
+  config: Config, destinations: readonly RoutingDestination[], env: Readonly<NodeJS.ProcessEnv>, identity: ServerDeps["identity"],
+  modelRedirects: RedirectTable, quota: QuotaStore | undefined,
+): string =>
   JSON.stringify({
     name: SUBSWITCH_NAME,
     version: SUBSWITCH_VERSION,
     codexIngress: codexIngressHealth(config),
-    providers: enumerateDestinations(config).map((d) => {
+    modelRedirects: modelRedirects.rules.length > 0
+      ? redirectSummary(modelRedirects, source => PRIMARY_STATE[quota?.readiness(passthroughScope(source)) ?? "unknown"])
+      : undefined,
+    providers: destinations.map((d) => {
       if (d.routing === "passthrough") {
         // Anthropic is always reachable — no auth file, no model list. (applies ADR-002)
         return { id: d.id, configured: true, modelCount: 0 };
@@ -353,6 +884,8 @@ const buildHealthBody = (config: Config, env: Readonly<NodeJS.ProcessEnv>): stri
         // A provider without its block is not configured, and health does not stat its file.
         ...(d.active ? withCredential<{ configured: boolean; keySource?: "env" | null }>(credential, {
           "oauth-file": ({ authFile }) => ({ configured: existsSync(authFile) }),
+          "native-keychain": () => ({ configured: true }),
+          "cli-signin": () => ({ configured: true }),
           "api-key": () => {
             const configured = envKeyPresent(env);
             return { configured, keySource: configured ? "env" : null };
@@ -361,6 +894,7 @@ const buildHealthBody = (config: Config, env: Readonly<NodeJS.ProcessEnv>): stri
         modelCount: routableModelCount(MODEL_REGISTRY, d.id),
       };
     }),
+    ...(identity === undefined ? {} : { pid: identity.pid, nonce: identity.nonce }),
   });
 
 /**
@@ -378,14 +912,11 @@ type IngestError = { readonly kind: "client_disconnected"; readonly message: str
 /**
  * What readBodyForRouting hands back on success.
  *
- * "complete"   — the full body fits within the routing window; `body` is the
- *                complete bytes.  Exactly today's path: JSON.parse → peekModel →
- *                resolve → decideRoute → dispatch.
+ * "complete" — `body` holds the full request within the routing window.
  *
- * "over_window" — the body exceeded the window (or declared a Content-Length above
- *                 it); `prefix` holds the bytes that were read before the trip.
- *                 The rest is still on `req`.  The caller scans the prefix for the
- *                 model key and either streams to Anthropic or answers 413.
+ * "over_window" — The body or Content-Length exceeds the window.
+ * `prefix` holds the bytes read so far. The rest stays on `req`.
+ * The caller scans the prefix for the model name before it selects the route.
  *
  * Invariant: peak buffered bytes per request ≤ window + one socket read.
  */
@@ -496,8 +1027,8 @@ class SubswitchServer extends http.Server {
   }
 }
 
-export const createProxyServer = (deps: ServerDeps): Server => {
-  const { config, logger } = deps;
+export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps): Server => {
+  const { logger } = deps;
 
   const server = new SubswitchServer(() => { deps.sharedRouting?.close(); deps.forwardOpenai?.close(); deps.forwardAnthropic.close?.(); }, (req, res) => {
     const startedAt = Date.now();
@@ -507,6 +1038,10 @@ export const createProxyServer = (deps: ServerDeps): Server => {
     const ingress = codexIngressRoute(path);
     const logPath = pathname.startsWith("/__subswitch/actions") ? "/__subswitch/actions" : ingress.kind === "other" ? pathname : "/codex";
     let model: string | undefined;
+    let entry: number | undefined;
+    let redirect: string | undefined;
+    let attemptOrder: number | undefined;
+    let fallbackTo: string | undefined;
     let route = "anthropic";
     let bodyMode: "buffered" | "streamed" | undefined;
 
@@ -520,6 +1055,10 @@ export const createProxyServer = (deps: ServerDeps): Server => {
           path: logPath,
           route,
           ...(model !== undefined ? { model } : {}),
+          ...(entry !== undefined ? { entry } : {}),
+          ...(redirect !== undefined ? { redirect } : {}),
+          ...(attemptOrder !== undefined ? { attemptOrder } : {}),
+          ...(fallbackTo !== undefined ? { fallbackTo } : {}),
           latencyMs: Date.now() - startedAt,
         });
         return;
@@ -528,6 +1067,10 @@ export const createProxyServer = (deps: ServerDeps): Server => {
         path: logPath,
         route,
         ...(model !== undefined ? { model } : {}),
+        ...(entry !== undefined ? { entry } : {}),
+        ...(redirect !== undefined ? { redirect } : {}),
+        ...(attemptOrder !== undefined ? { attemptOrder } : {}),
+        ...(fallbackTo !== undefined ? { fallbackTo } : {}),
         ...(bodyMode !== undefined ? { bodyMode } : {}),
         status: res.statusCode,
         latencyMs: Date.now() - startedAt,
@@ -568,6 +1111,11 @@ export const createProxyServer = (deps: ServerDeps): Server => {
         return;
       }
 
+      const snapshot: HotDeps = getSnapshot === undefined ? deps : getSnapshot();
+      if (res.destroyed) return;
+      res.once("close", snapshot.acquireProviders());
+      const { config } = snapshot;
+
       // Reserve the whole Codex namespace before the Claude-facing fallback.
       deps.sharedRouting?.admitHttp(req, res, ingress.kind === "codex" ? "codex" : "claude-code");
       if (pathname.startsWith("/__subswitch/actions") && deps.sharedRouting) {
@@ -589,8 +1137,9 @@ export const createProxyServer = (deps: ServerDeps): Server => {
       // /__subswitch/* namespace: handled locally, never forwarded upstream.
       if (pathname.startsWith("/__subswitch/")) {
         if (req.method === "GET" && pathname === "/__subswitch/health") {
+          if (deps.healthReady?.() === false) { res.destroy(); return; }
           res.writeHead(200, synthesizedHeaders());
-          res.end(buildHealthBody(config, deps.togetherEnv ?? {}));
+          res.end(buildHealthBody(config, snapshot.destinations, deps.togetherEnv ?? {}, deps.identity, snapshot.modelRedirects, deps.sharedRouting?.quota));
           return;
         }
         res.writeHead(404, synthesizedHeaders());
@@ -602,9 +1151,9 @@ export const createProxyServer = (deps: ServerDeps): Server => {
         return;
       }
 
-      // Only /v1/messages* bodies are read for routing — to peek the model field.
-      // Bodies that fit within the routing window are buffered and forwarded byte-for-byte.
-      // Over-window bodies are streamed: only a prefix is read, then req is piped.
+      // Inspect only POST /v1/messages* bodies to select a route.
+      // Read the full body within the buffer limit, or keep a prefix above that limit.
+      // The Anthropic route uses those bytes for passthrough.
       if (req.method !== "POST" || !pathname.startsWith("/v1/messages")) {
         deps.forwardAnthropic(req, res);
         return;
@@ -634,31 +1183,35 @@ export const createProxyServer = (deps: ServerDeps): Server => {
       // the provider handler so it never needs to call JSON.parse again (P4 contract).
       // On failure: parsedBody stays null, peekModel returns undefined, and the
       // request routes to Anthropic where the upstream will return its own error.
-      let parsedBody: unknown = null;
+      const document = ingest.value.kind === "complete" ? ParsedJsonBody.parse(ingest.value.body) : undefined;
+      const parsedBody = document?.value ?? null;
+      let requestedModel: string | undefined;
       let forwardBody: ForwardedBody;
 
       if (ingest.value.kind === "complete") {
-        try {
-          parsedBody = JSON.parse(ingest.value.body.toString("utf8"));
-        } catch {
-          // Invalid JSON: peekModel will return undefined → decideRoute routes to anthropic.
-        }
-        // `model` is the as-requested name — preserved for the request_complete log so
-        // operators can grep for what the client typed (a typo like "sol" not "sool").
-        model = peekModel(parsedBody);
+        // Named redirects can select an earlier field to refuse a duplicate. Keep the
+        // request name separate from that selection for the auth fallback lookup.
+        requestedModel = peekModel(parsedBody);
+        model = parsedBody === null ? undefined : snapshot.selectBufferedModel(ingest.value.body, requestedModel);
         forwardBody = { kind: "complete", bytes: ingest.value.body };
         bodyMode = "buffered";
       } else {
         // over_window: scan the prefix for the model key.
         // JSON.parse is not available — the body is not fully buffered.
-        model = sniffLeadingModel(ingest.value.prefix);
+        model = sniffLeadingModel(ingest.value.prefix)?.name;
         forwardBody = { kind: "prefix", bytes: ingest.value.prefix };
         bodyMode = "streamed";
       }
 
-      // Resolve the model name once before routing (ADR-005: resolution strictly before dispatch).
+      // A matched rule skips explicit routes and aliases. Target rules use the snapshot resolution.
+      const rule = model === undefined ? undefined : snapshot.modelRedirects.match(model);
+      redirect = rule?.marker;
+      if (ingest.value.kind === "over_window" && model === undefined &&
+          snapshot.modelRedirects.rules.some(entry => entry.kind === "on" || "claudeModel" in entry)) {
+        logger.log("warn", "model_redirect_unsniffed", { path: logPath });
+      }
       const routedBody = routingObject(parsedBody);
-      const explicit = model && deps.sharedRouting?.match({ model }, "claude-code");
+      const explicit = rule === undefined && model && deps.sharedRouting?.match({ model }, "claude-code");
       if (explicit && deps.sharedRouting) {
         route = `explicit:${explicit}`;
         if (ingest.value.kind === "over_window") {
@@ -669,12 +1222,33 @@ export const createProxyServer = (deps: ServerDeps): Server => {
         }
         if (pathname === "/v1/messages" && routedBody) { await deps.sharedRouting.http(req, res, routedBody, "claude-code", explicit); return; }
       }
-      // deps.resolve was built once at startup by buildDeps — structural guarantee.
-      const resolution = model !== undefined ? deps.resolve(model) : { kind: "unresolved" as const };
+      let resolution: ModelResolution = { kind: "unresolved" };
+      if (rule?.kind === "on") resolution = { kind: "resolved", target: { provider: rule.provider, id: rule.id } };
+      else if (rule === undefined && model !== undefined) resolution = snapshot.resolve(model);
       const decision = decideRoute(req.method ?? "POST", path, resolution);
+      // Rewrite only the Anthropic leg, after rule, route and alias selection.
+      const rewrite = decision.kind === "anthropic" && rule && "claudeModel" in rule && rule.claudeModel !== undefined
+        ? rewriteModel(forwardBody, req.rawHeaders, rule.source, rule.claudeModel)
+        : undefined;
+      if (redirectVerdict(rule, decision) === "refuse" || rewrite?.ok === false) {
+        route = "redirect_refused";
+        respondJson(res, 400, toAnthropicErrorBody("invalid_request_error", "Model redirect is not available for this request."));
+        if (ingest.value.kind === "over_window") drainRejectedUpload(req);
+        return;
+      }
 
       switch (decision.kind) {
         case "anthropic": {
+          const rewritten = rewrite?.value;
+          if (rule?.kind === "primary") {
+            attemptOrder = 1;
+            if (snapshot.fallback && pathname === "/v1/messages" && ingest.value.kind === "complete") {
+              await snapshot.fallback.run(req, res, rule, ingest.value.body, parsedBody, state => {
+                ({ route, redirect, attemptOrder, fallbackTo } = state);
+              }, rewritten && { bytes: rewritten.body.bytes, rawHeaders: rewritten.rawHeaders });
+              return;
+            }
+          }
           // Over-window Anthropic-bound bodies are forwarded as a stream: the relay
           // buffers only a prefix, then pipes the rest.  This is the correct behavior
           // per ADR-010: a relay-synthesized 413 for a body the origin would have
@@ -687,7 +1261,7 @@ export const createProxyServer = (deps: ServerDeps): Server => {
             // window — the relay fails open to Anthropic per ADR-010.
             route = model !== undefined ? "anthropic:streamed" : "anthropic:streamed:unsniffed";
           }
-          deps.forwardAnthropic(req, res, forwardBody);
+          deps.forwardAnthropic(req, res, rewritten?.body ?? forwardBody, undefined, rewritten?.rawHeaders);
           return;
         }
 
@@ -695,6 +1269,11 @@ export const createProxyServer = (deps: ServerDeps): Server => {
           // Fold canonical id into route log field: "codex:messages:gpt-5.6-sol"
           route = `${decision.provider}:${decision.endpoint}:${decision.model}`;
           if (ingest.value.kind === "over_window") {
+            if (decision.provider === "cursor" && !config.providers.cursor.optedIn) {
+              snapshot.replyCursorNotOptedIn(res);
+              drainRejectedUpload(req);
+              return;
+            }
             // The relay is the origin on the translated leg — it cannot translate a body
             // it cannot hold.  413 is authoritative here, not relay-invented (ADR-010):
             // the origin (subswitch) genuinely cannot process this request.
@@ -704,24 +1283,58 @@ export const createProxyServer = (deps: ServerDeps): Server => {
             return;
           }
           if (decision.endpoint === "count_tokens") {
-            deps.providers[decision.provider].handleCountTokens(req, res, ingest.value.body);
+            snapshot.providers[decision.provider].handleCountTokens(req, res, ingest.value.body);
             return;
           }
-          await deps.providers[decision.provider].handleMessages(
-            req,
-            res,
-            ingest.value.body,
-            parsedBody,
-            decision.model,
-          );
+          const row = requestedModel === undefined ? undefined : snapshot.authFallbacks.get(requestedModel);
+          const handler = snapshot.providers[decision.provider];
+          if (row === undefined || requestedModel === undefined || document === undefined) {
+            await handler.handleMessages(req, res, ingest.value.body, parsedBody, decision.model);
+            return;
+          }
+
+          const identity = row.identity;
+          const logLabel = "model" in identity ? identity.model : `entry=${identity.entry}`;
+          const original = rule === undefined ? resolution : snapshot.resolve(requestedModel);
+          if (!isAuthFallbackLogTarget(logLabel) || original.kind !== "resolved" ||
+              original.target.provider !== decision.provider || original.target.id !== decision.model) {
+            await handler.handleMessages(req, res, ingest.value.body, parsedBody, decision.model);
+            return;
+          }
+
+          model = "model" in identity ? identity.model : undefined;
+          entry = "entry" in identity ? identity.entry : undefined;
+          route = `${decision.provider}:${decision.endpoint}:${logLabel}`;
+          const eligibility = checkAuthFallbackEligibility(document, req.rawHeaders, requestedModel, row);
+          let handOff: HandOff | undefined;
+          if (eligibility.ok) handOff = { mode: "take" };
+          else if (eligibility.error === "history_thinking") handOff = { mode: "report", note: THINKING_DECLINE_NOTE };
+          const outcome = await handler.handleMessages(req, res, ingest.value.body, parsedBody, decision.model, {
+            logLabel, ...(handOff === undefined ? {} : { handOff }),
+          });
+          if (outcome === undefined) return;
+
+          const fields = { provider: decision.provider, ...identity };
+          if (!eligibility.ok) {
+            if (eligibility.error === "history_thinking") logger.log("warn", "auth_fallback_declined", { ...fields, reason: "history_thinking" });
+            return;
+          }
+          if (!canDispatch(res)) return;
+          const { body, rawHeaders } = eligibility.value;
+          route = `auth_fallback:${decision.provider}`;
+          logger.log("warn", "auth_fallback", { ...fields, target: logLabel, reason: outcome.reason });
+          deps.forwardAnthropic(req, res, body, undefined, rawHeaders);
           return;
         }
 
         case "invalid_qualified": {
           route = "invalid_qualified";
+          const { status, type, text, headers } = invalidQualifiedModelError(model);
           model = undefined;
-          res.writeHead(400, synthesizedHeaders());
-          res.end(toAnthropicErrorBody("invalid_request_error", "Invalid model id after the together: qualifier."));
+          const body = decision.provider === "gemini" && !config.providers.gemini.optedIn
+            ? notOptedInBody("Gemini", "gemini", config.hints?.notEnabled)
+            : toAnthropicErrorBody(type, text);
+          respondJson(res, status, body, headers);
           if (ingest.value.kind === "over_window") drainRejectedUpload(req);
           return;
         }
@@ -790,6 +1403,14 @@ export const createProxyServer = (deps: ServerDeps): Server => {
       drainRejectedUpload(req);
     });
   });
+
+  if (deps.startCursor !== undefined) {
+    const startCursor = deps.startCursor;
+    server.once("listening", () => {
+      const address = server.address();
+      if (address !== null && typeof address === "object") startCursor(address.port);
+    });
+  }
 
   // Inbound transport policy: the post-construction tuning knobs and the
   // clientError handler that owns the responses those knobs produce.  One call —

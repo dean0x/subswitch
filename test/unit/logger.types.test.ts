@@ -19,6 +19,7 @@
  */
 import type { LogFields } from "../../src/logger.js";
 import { FIELD_KEYS } from "../../src/logger.js";
+import type { SUBSWITCH_VERSION } from "../../src/version.js";
 
 const fieldKeysCoversAllLogFields = (): void => {
   // Every key declared in LogFields must appear in FIELD_KEYS.
@@ -34,3 +35,59 @@ const fieldKeysCoversAllLogFields = (): void => {
   // Together the two constraints make the mapping a bijection at compile time.
 };
 void fieldKeysCoversAllLogFields;
+
+const redirectFieldType = (): void => {
+  type RedirectField = Pick<LogFields, "redirect">;
+  type Expected = { readonly redirect?: string };
+  type Matches = [RedirectField, Expected] extends [Expected, RedirectField] ? true : false;
+  const matches: Matches = true;
+  void matches;
+};
+void redirectFieldType;
+
+const fallbackFieldTypes = (): void => {
+  type Fields = Pick<LogFields, "fallbackTo" | "fallbackReason" | "triggers" | "cooldownUntil">;
+  type Expected = {
+    readonly fallbackTo?: string;
+    readonly fallbackReason?: "limit" | "overload" | "server_error" | "probe" | "returned" | "fallback_limit";
+    readonly triggers?: readonly ("limit" | "overload" | "server_error")[];
+    readonly cooldownUntil?: number;
+  };
+  type Matches = [Fields, Expected] extends [Expected, Fields] ? true : false;
+  const matches: Matches = true;
+  void matches;
+};
+void fallbackFieldTypes;
+
+const authFallbackFieldTypes = (): void => {
+  type Fields = Pick<LogFields, "provider" | "entry" | "reason">;
+  type Expected = {
+    readonly provider?: "codex" | "together" | "kimi" | "gemini" | "cursor";
+    readonly entry?: number;
+    readonly reason?: "parse" | "schema" | "size" | "host" | "read" |
+      "credential_missing" | "credential_expired" | "upstream_auth" |
+      "unknown_model" | "not_claude" | "provider_off" | "history_thinking";
+  };
+  type Matches = [Fields, Expected] extends [Expected, Fields] ? true : false;
+  const matches: Matches = true;
+  const closedTarget: string extends NonNullable<LogFields["target"]> ? false : true = true;
+  const noHistory: "history" extends keyof LogFields ? false : true = true;
+  void [matches, closedTarget, noHistory];
+};
+void authFallbackFieldTypes;
+
+const lifecycleFieldTypes = (): void => {
+  type LifecycleFields = Pick<LogFields, "pid" | "signal" | "exitCode" | "version" | "requesterPid" | "requesterPpid">;
+  type Expected = {
+    readonly pid?: number;
+    readonly signal?: "SIGINT" | "SIGTERM" | "SIGHUP";
+    readonly exitCode?: number;
+    readonly version?: typeof SUBSWITCH_VERSION;
+    readonly requesterPid?: number;
+    readonly requesterPpid?: number;
+  };
+  type Matches = [LifecycleFields, Expected] extends [Expected, LifecycleFields] ? true : false;
+  const matches: Matches = true;
+  void matches;
+};
+void lifecycleFieldTypes;

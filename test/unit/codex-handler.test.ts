@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createCodexHandler, buildHeaders, type CodexTransportConstants } from "../../src/codex-handler.js";
-import { noopLogger } from "../../src/logger.js";
+import { isAuthFallbackLogTarget, noopLogger, renderLogLine } from "../../src/logger.js";
 import { ReasoningCache } from "../../src/reasoning-cache.js";
 import { CodexAuthManager, type AuthFileStore } from "../../src/codex-auth.js";
 import type { ProviderAuth, ProviderCredential } from "../../src/provider-auth.js";
@@ -572,6 +572,51 @@ const standardAuthFor = <P extends ProviderId>(provider: P): ProviderAuth<P> => 
     ok({ provider, authHeaders: { authorization: "Bearer tok", "chatgpt-account-id": "acct_x" } }),
 });
 const makeStandardAuth = (): ProviderAuth<"codex"> => standardAuthFor("codex");
+
+it("passes a classified Codex limit to the provider handler observer", async () => {
+  const config = loadConfig({ configPath: "inline-observer.json", readFile: () => "{}" });
+  assert.ok(config.ok);
+  const handler = createCodexHandler({
+    ...codexDepsFrom(config.value.config), auth: makeStandardAuth(), logger: noopLogger,
+    cache: new ReasoningCache(4, 1024),
+    fetchImpl: async () => new Response('{"error":{"type":"usage_limit_reached"}}', { status: 429 }),
+  });
+  const res = new StubResponse();
+  const kinds: string[] = [];
+  const body = { model: "gpt-5.4", max_tokens: 32, messages: [{ role: "user", content: "hi" }] };
+
+  await handler.handleMessages({} as IncomingMessage, res as unknown as ServerResponse, Buffer.alloc(0), body, body.model,
+    { observe: failure => { kinds.push(failure.kind); } });
+
+  assert.equal(res.statusCode, 429);
+  assert.deepEqual(kinds, ["quota"]);
+});
+
+it("uses the safe label in Codex provider logs when set", async () => {
+  const config = loadConfig({ configPath: "inline-log-label.json", readFile: () => "{}" });
+  assert.ok(config.ok);
+  const logLabel = "gpt-5.5";
+  assert.ok(isAuthFallbackLogTarget(logLabel));
+  const model = "fixture-codex-alias";
+  const logs: string[] = [];
+  const handler = createCodexHandler({
+    ...codexDepsFrom(config.value.config), auth: makeStandardAuth(), cache: new ReasoningCache(4, 1024),
+    logger: { log: (level, event, fields) => logs.push(renderLogLine(level, event, fields)) },
+    fetchImpl: async () => new Response(null, { status: 502 }),
+  });
+  const body = { model, max_tokens: 32, output_config: { effort: "low" }, messages: [{ role: "user", content: "hi" }] };
+  for (const options of [undefined, { logLabel }]) {
+    const res = new StubResponse();
+    await handler.handleMessages({} as IncomingMessage, res as unknown as ServerResponse, Buffer.alloc(0), body, logLabel, options);
+  }
+
+  assert.deepEqual(logs.filter(line => /event=codex_(effort_applied|upstream_error) /.test(line)), [
+    `level=info event=codex_effort_applied model=${model} effort=low`,
+    `level=warn event=codex_upstream_error model=${model} status=502`,
+    "level=info event=codex_effort_applied model=gpt-5.5 effort=low",
+    "level=warn event=codex_upstream_error model=gpt-5.5 status=502",
+  ]);
+});
 
 /** Run the handler far enough to call fetchImpl, then return the captured headers. */
 const captureOutgoingHeaders = async (

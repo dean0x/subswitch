@@ -5,10 +5,15 @@ import type { ProxyError } from "./errors.js";
 import type { Logger } from "./logger.js";
 import type { ProviderAuth, ProviderCredential } from "./provider-auth.js";
 import type { ProviderEvents } from "./provider-events.js";
+import { readBoundedBody } from "./provider-transport.js";
 import { AuthFileSchema, TokenResponseSchema, type AuthFile, type TokenResponse } from "./wire-types.js";
 import { coordinateNativeRefresh, nativeAuthFilePath } from "./native-auth-coordination.js";
 
 export const CODEX_OAUTH_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
+
+const SIGN_IN = "Run `codex login` in your own Terminal.";
+const TOKEN_REPLY_MAX_BYTES = 16 * 1024;
+const REFUSED_RENEWAL_TTL_MS = 60_000;
 
 /** Refresh proactively when the access token expires within this margin. */
 const REFRESH_MARGIN_MS = 120_000;
@@ -20,6 +25,14 @@ const REFRESH_MARGIN_MS = 120_000;
  * RELI-05: apply this floor in forceRefresh() using the lastForcedRefreshMs field.
  */
 const FORCE_REFRESH_COOLDOWN_MS = 30_000;
+
+const grantDigest = (grant: string): string => createHash("sha256").update(grant).digest("hex");
+
+const signInExpired = () => err<ProxyError>({
+  kind: "auth",
+  cause: "credential_expired",
+  message: `The Codex sign-in has ended. ${SIGN_IN}`,
+});
 
 /**
  * What this file parses out of `~/.codex/auth.json` — deliberately NOT exported.
@@ -67,8 +80,12 @@ export const createFsAuthFileStore = (path: string): AuthFileStore => {
     async read() {
       try {
         return ok(await readFile(storagePath, "utf8"));
-      } catch {
-        return err({ kind: "auth", message: `cannot read codex auth file at ${path} — run \`codex login\`` });
+      } catch (error) {
+        const missing = typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
+        if (missing) return err({
+          kind: "auth", cause: "credential_missing", message: `Subswitch did not find the Codex sign-in. ${SIGN_IN}`,
+        });
+        return err({ kind: "auth", message: `Subswitch cannot read the Codex sign-in. ${SIGN_IN}` });
       }
     },
     async writeAtomic(content) {
@@ -106,7 +123,7 @@ export const createFsAuthFileStore = (path: string): AuthFileStore => {
         return ok(undefined);
       } catch {
         await unlink(tmpPath).catch(() => undefined);
-        return err({ kind: "auth", message: `cannot write codex auth file at ${path}` });
+        return err({ kind: "auth", message: "Subswitch cannot write the Codex sign-in." });
       }
     },
   };
@@ -177,10 +194,9 @@ const materialFrom = (file: AuthFile): Result<CachedTokenMaterial, ProxyError> =
   });
 };
 
-interface TokenCallFailure {
-  readonly invalidGrant: boolean;
-  readonly message: string;
-}
+type TokenCallFailure =
+  | { readonly status: number; readonly invalidGrant: boolean; readonly message?: never }
+  | { readonly status: number | undefined; readonly invalidGrant: false; readonly message: string };
 
 export interface CodexAuthOptions {
   readonly store: AuthFileStore;
@@ -218,6 +234,7 @@ export class CodexAuthManager implements ProviderAuth<"codex"> {
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
   private cached: CachedTokenMaterial | undefined;
+  private refusedRenewal: { readonly digest: string; readonly at: number } | undefined;
   private refreshInflight: Promise<Result<CodexTokenMaterial, ProxyError>> | undefined;
   /** Timestamp of the last successful forceRefresh() call, for RELI-05 cooldown. */
   private lastForcedRefreshMs: number | undefined;
@@ -244,8 +261,7 @@ export class CodexAuthManager implements ProviderAuth<"codex"> {
     // one fsync'd rewrite of auth.json. Without this floor, every concurrent request getting
     // 401 would launch its own token-endpoint call and fsync'd credential rewrite simultaneously.
     //
-    // The cooldown only applies when we have a cached token — if the previous refresh
-    // produced no usable credential, we always try again.
+    // This cooldown applies only when the previous refresh produced a usable credential.
     if (
       this.lastForcedRefreshMs !== undefined &&
       now - this.lastForcedRefreshMs < FORCE_REFRESH_COOLDOWN_MS &&
@@ -272,6 +288,9 @@ export class CodexAuthManager implements ProviderAuth<"codex"> {
     if (!file.ok) return file;
     const fromFile = materialFrom(file.value);
     if (fromFile.ok && fromFile.value.expiresAtMs - this.now() > REFRESH_MARGIN_MS) {
+      if (this.refusedRenewal !== undefined && this.refusedRenewal.digest !== grantDigest(file.value.tokens.refresh_token)) {
+        this.refusedRenewal = undefined;
+      }
       this.cached = fromFile.value;
       return ok(fromFile.value.material);
     }
@@ -320,6 +339,14 @@ export class CodexAuthManager implements ProviderAuth<"codex"> {
     // attempt only happens after invalid_grant when another process (the Codex
     // CLI) rotated the refresh token under us — re-read and use the file's token.
     for (let attempt = 0; attempt < 2; attempt++) {
+      const digest = grantDigest(refreshToken);
+      if (this.refusedRenewal !== undefined) {
+        const age = this.now() - this.refusedRenewal.at;
+        if (this.refusedRenewal.digest === digest && age >= 0 && age < REFUSED_RENEWAL_TTL_MS) {
+          return signInExpired();
+        }
+        this.refusedRenewal = undefined;
+      }
       const tokenResult = await this.callTokenEndpoint(refreshToken);
       if (tokenResult.ok) {
         this.logger.log("info", this.events.tokenRefreshed);
@@ -337,8 +364,14 @@ export class CodexAuthManager implements ProviderAuth<"codex"> {
           }
         }
       }
-      this.logger.log("error", this.events.tokenRefreshFailed, { errorCode: tokenResult.error.invalidGrant ? "invalid_grant" : "token_endpoint_error" });
-      return err({ kind: "auth", message: `codex token refresh failed (${tokenResult.error.message}) — run \`codex login\`` });
+      const failure = tokenResult.error;
+      this.logger.log("error", this.events.tokenRefreshFailed, { errorCode: failure.invalidGrant ? "invalid_grant" : "token_endpoint_error" });
+      if (failure.invalidGrant) {
+        this.refusedRenewal = { digest, at: this.now() };
+        return signInExpired();
+      }
+      const detail = failure.message ?? `token endpoint returned ${failure.status}`;
+      return err({ kind: "auth", message: `codex token refresh failed (${detail}) — run \`codex login\`` });
     }
     // INVARIANT VIOLATION — this line is unreachable when the loop bound (attempt < 2) and
     // the continue guard (attempt === 0) are in sync. The loop always exits via a return:
@@ -353,12 +386,10 @@ export class CodexAuthManager implements ProviderAuth<"codex"> {
   }
 
   private async callTokenEndpoint(refreshToken: string): Promise<Result<TokenResponse, TokenCallFailure>> {
+    // RELI-04: one deadline bounds the token request and its body read for all callers.
+    const signal = AbortSignal.timeout(15_000);
     let response: Response;
     try {
-      // RELI-04: bound the token-endpoint call to 15 s. Without a timeout, a hung OAuth
-      // server holds the single-flight promise open indefinitely — all concurrent requests
-      // share the one refreshInflight promise, blocking every pending request that needs
-      // a token until the hung promise resolves or the 15 s AbortSignal.timeout fires.
       response = await this.fetchImpl(this.oauthTokenUrl, {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -368,31 +399,35 @@ export class CodexAuthManager implements ProviderAuth<"codex"> {
           refresh_token: refreshToken,
           scope: "openid profile email",
         }),
-        signal: AbortSignal.timeout(15_000),
+        signal,
       });
     } catch {
-      return err({ invalidGrant: false, message: "token endpoint unreachable" });
+      return err({ status: undefined, invalidGrant: false, message: "token endpoint unreachable" });
     }
-    if (!response.ok) {
-      let invalidGrant = false;
-      try {
-        const body: unknown = await response.json();
-        invalidGrant =
-          typeof body === "object" && body !== null && (body as Record<string, unknown>)["error"] === "invalid_grant";
-      } catch {
-        // Non-JSON error body: status alone decides.
-      }
-      return err({ invalidGrant, message: `token endpoint returned ${response.status}` });
+    const { status } = response;
+    if (!response.ok && (status < 400 || status >= 500 || status === 429 || status === 408)) {
+      // A limit or timeout takes priority over any body code.
+      void response.body?.cancel().catch(() => undefined);
+      return err({ status, invalidGrant: false });
     }
     let body: unknown;
     try {
-      body = await response.json();
+      const reply = await readBoundedBody(response.body, TOKEN_REPLY_MAX_BYTES, signal);
+      // Cancellation at the deadline can make a partial stream look complete.
+      if (!signal.aborted && reply.complete && !reply.truncated) body = JSON.parse(reply.text);
     } catch {
-      return err({ invalidGrant: false, message: "token endpoint returned invalid JSON" });
+      // A failed read or decode does not prove a refusal.
+    }
+    if (!response.ok) {
+      const invalidGrant = typeof body === "object" && body !== null && "error" in body && body.error === "invalid_grant";
+      return err({ status, invalidGrant });
+    }
+    if (body === undefined) {
+      return err({ status, invalidGrant: false, message: "token endpoint returned invalid JSON" });
     }
     const parsed = TokenResponseSchema.safeParse(body);
     if (!parsed.success) {
-      return err({ invalidGrant: false, message: "token endpoint response missing access_token" });
+      return err({ status, invalidGrant: false, message: "token endpoint response missing access_token" });
     }
     return ok(parsed.data);
   }
@@ -494,6 +529,21 @@ export class CodexAuthManager implements ProviderAuth<"codex"> {
 // ---------------------------------------------------------------------------
 // Doctor support: summarize auth state without ever exposing token material.
 // ---------------------------------------------------------------------------
+
+/** Report only facts from a usable record. Do not return credential or identity text. */
+export const codexRecordState = (raw: string): { usable: boolean; expiresAtMs: number | null; renewable: boolean } => {
+  const unusable = { usable: false, expiresAtMs: null, renewable: false };
+  const file = parseAuthFile(raw);
+  if (!file.ok) return unusable;
+  const { access_token: access, refresh_token: refresh } = file.value.tokens;
+  if (access.trim() === "") return unusable;
+  const identity = accountIdentityFrom(file.value);
+  if (!identity.ok || identity.value.trim() === "") return unusable;
+  const exp = decodeJwtPayload(access)?.["exp"];
+  const expiresAtMs = typeof exp === "number" ? exp * 1000 : null;
+  if (exp !== undefined && (expiresAtMs === null || !Number.isFinite(new Date(expiresAtMs).getTime()))) return unusable;
+  return { usable: true, expiresAtMs, renewable: refresh.trim() !== "" };
+};
 
 export interface AuthInspection {
   readonly authMode: string;

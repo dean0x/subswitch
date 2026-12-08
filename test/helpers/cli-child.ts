@@ -16,11 +16,11 @@
  */
 import { execFile } from "node:child_process";
 import { mkdtemp, readFile, realpath, writeFile } from "node:fs/promises";
-import { createServer, type AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isPlainObject } from "../../src/plain-object.js";
+import { reserveTestPort } from "./test-port.js";
 
 const CLI_ENTRY = fileURLToPath(new URL("../../src/cli.ts", import.meta.url));
 const TSX = import.meta.resolve("tsx");
@@ -29,6 +29,7 @@ const DENY_PRELOAD = new URL("./deny-exec-file.ts", import.meta.url).href;
 /** The variables that only the helper sets. */
 const HELPER_VARIABLES = [
   "HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "SUBSWITCH_TEST_EXEC_LOG", "SUBSWITCH_TEST_EXEC_ALLOW", "SUBSWITCH_TEST_FS_WATCH",
+  "SUBSWITCH_TEST_OFFLINE_DARWIN",
 ] as const;
 const FIXTURE_FOLDER_VARIABLES = [
   "CODEX_HOME", "CLAUDE_CONFIG_DIR", "SUBSWITCH_LIMIT_DIR", "XDG_STATE_HOME", "XDG_DATA_HOME",
@@ -67,6 +68,8 @@ export interface CliChildOptions {
    * in it.
    */
   readonly recordFsUnder?: string;
+  /** Select the macOS paths and stub TLS probes. The preload still refuses all exec calls. */
+  readonly offlineDarwin?: boolean;
 }
 
 export interface CliChildCommand {
@@ -83,17 +86,15 @@ export interface CliChildResult {
   readonly stderr: string;
 }
 
-/**
- * Make a fresh folder set for CLI children. With `resolveTemp`, the home is below the
- * temporary root with its links resolved, as the Kimi store checks need.
- */
-export const cliChildFolders = async ({ resolveTemp = false }: { readonly resolveTemp?: boolean } = {}): Promise<CliChildFolders> => {
-  const home = await mkdtemp(join(resolveTemp ? await realpath(tmpdir()) : tmpdir(), "subswitch-cli-child-"));
+/** Make a fresh CLI home. Use a real path outside shared temporary folders on Linux. */
+export const cliChildFolders = async ({ resolveTemp = true }: { readonly resolveTemp?: boolean } = {}): Promise<CliChildFolders> => {
+  const base = process.platform === "darwin" ? tmpdir() : homedir();
+  const home = await mkdtemp(join(resolveTemp ? await realpath(base) : tmpdir(), "subswitch-cli-child-"));
   const folders: CliChildFolders = {
     home, configHome: join(home, "xdg-config"), cacheHome: join(home, "xdg-cache"),
     configFile: join(home, "subswitch-test-config.json"), execLog: join(home, "exec.log"),
   };
-  await writeFile(folders.configFile, "{}");
+  await writeFile(folders.configFile, "{}", { mode: 0o600 });
   return folders;
 };
 
@@ -144,6 +145,7 @@ export const cliChildCommand = (
       PATH: process.env["PATH"], TMPDIR: process.env["TMPDIR"], ...extra, SUBSWITCH_CONFIG: config,
       HOME: folders.home, XDG_CONFIG_HOME: folders.configHome, XDG_CACHE_HOME: folders.cacheHome,
       SUBSWITCH_TEST_EXEC_LOG: folders.execLog, ...allow, ...watch,
+      ...(options.offlineDarwin === true ? { SUBSWITCH_TEST_OFFLINE_DARWIN: "1" } : {}),
     },
   };
 };
@@ -167,14 +169,11 @@ export const runCliChild = (
 };
 
 /**
- * A config for a doctor child whose probes stay on the loopback host: a free port, and
- * loopback base URLs for Anthropic, Codex and Together. Add more keys with `extra`.
+ * A config for a doctor child with loopback probes. The test process holds the port claim
+ * until exit. Add more keys with `extra`.
  */
 export const offlineDoctorConfig = async (extra: Readonly<Record<string, unknown>> = {}): Promise<Record<string, unknown>> => {
-  const server = createServer();
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address() as AddressInfo;
-  await new Promise<void>((resolve) => server.close(() => resolve()));
+  const { port } = await reserveTestPort();
   const providers = isPlainObject(extra["providers"]) ? extra["providers"] : {};
   return {
     ...extra,

@@ -1,8 +1,34 @@
 import { createColors } from "picocolors";
+import { CURSOR_POOL_MODEL_IDS } from "./cursor-models.js";
+import type { MODEL_FALLBACK_TRIGGERS } from "./config.js";
+import type { AnthropicErrorType } from "./errors.js";
 import { resolveColorEnabled } from "./tty.js";
 import type { LimitObservation } from "./limit-observation.js";
+import { MODEL_REGISTRY, type ProviderId } from "./models.js";
+import type { SUBSWITCH_VERSION } from "./version.js";
 
 export type LogLevel = "debug" | "info" | "warn" | "error";
+export type LoggedUpstreamErrorType = AnthropicErrorType | "overloaded_error" | "other" | "none";
+
+declare const authFallbackTargetBrand: unique symbol;
+export type AuthFallbackLogTarget = string & { readonly [authFallbackTargetBrand]: true };
+
+const isEntry = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+
+const authFallbackCatalog = [
+  ...MODEL_REGISTRY,
+  ...Array.from(CURSOR_POOL_MODEL_IDS, id => ({ id, provider: "cursor" as const })),
+];
+
+/** Return the compiled-in ID, not a string from the source key or alias. */
+export const authFallbackCatalogId = (id: string, provider?: ProviderId): string | undefined =>
+  authFallbackCatalog.find(model => model.id === id && (provider === undefined || model.provider === provider))?.id;
+
+/** Accept only a non-Claude catalog ID or the label of a one-based entry. */
+export const isAuthFallbackLogTarget = (value: unknown): value is AuthFallbackLogTarget =>
+  typeof value === "string" && (authFallbackCatalogId(value) !== undefined ||
+    (/^entry=[1-9][0-9]*$/.test(value) && isEntry(Number(value.slice("entry=".length)))));
 
 /**
  * The closed field set is the redaction mechanism: nothing that can carry
@@ -12,7 +38,22 @@ export interface LogFields {
   readonly model?: string;
   readonly path?: string;
   readonly route?: string;
+  /** Fixed value from the built rule; never request content. */
+  readonly redirect?: string;
+  readonly fallbackTo?: string;
+  readonly fallbackReason?: "limit" | "overload" | "server_error" | "probe" | "returned" | "fallback_limit";
+  readonly provider?: ProviderId;
+  readonly target?: AuthFallbackLogTarget;
+  /** One-based position in the config file. */
+  readonly entry?: number;
+  readonly reason?: "parse" | "schema" | "size" | "host" | "read" |
+    "credential_missing" | "credential_expired" | "upstream_auth" |
+    "unknown_model" | "not_claude" | "provider_off" | "history_thinking";
+  /** Trigger list from the built rule; never request content. */
+  readonly triggers?: readonly (typeof MODEL_FALLBACK_TRIGGERS)[number][];
+  readonly cooldownUntil?: number;
   readonly status?: number | null;
+  readonly upstreamErrorType?: LoggedUpstreamErrorType;
   readonly latencyMs?: number;
   readonly eventType?: string;
   readonly errorCode?: string;
@@ -38,6 +79,12 @@ export interface LogFields {
   readonly observationAgeMs?: number;
   readonly retryEligible?: boolean;
   readonly evidence?: "documented" | "source-inspected" | "live-observed" | "unknown";
+  readonly pid?: number;
+  readonly signal?: "SIGINT" | "SIGTERM" | "SIGHUP";
+  readonly exitCode?: number;
+  readonly version?: typeof SUBSWITCH_VERSION;
+  readonly requesterPid?: number;
+  readonly requesterPpid?: number;
 }
 
 export interface Logger {
@@ -53,7 +100,17 @@ export const FIELD_KEYS = [
   "model",
   "path",
   "route",
+  "redirect",
+  "fallbackTo",
+  "fallbackReason",
+  "provider",
+  "target",
+  "entry",
+  "reason",
+  "triggers",
+  "cooldownUntil",
   "status",
+  "upstreamErrorType",
   "latencyMs",
   "eventType",
   "errorCode",
@@ -64,6 +121,12 @@ export const FIELD_KEYS = [
   "sessionKey",
   "bodyMode",
   "attemptOrder", "targetProfile", "product", "commitState", "quotaWindow", "observationAgeMs", "retryEligible", "evidence",
+  "pid",
+  "signal",
+  "exitCode",
+  "version",
+  "requesterPid",
+  "requesterPpid",
 ] as const satisfies readonly (keyof LogFields)[];
 // Completeness proof lives in test/unit/logger.types.test.ts (module-level type
 // proofs follow the *.types.test.ts convention; in-src guards are function-local
@@ -87,12 +150,27 @@ export const FIELD_KEYS = [
  * Real values (model ids, route names, event names, status codes) contain none of
  * these characters, so this is a no-op on every log line the tree emits.
  */
-const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/g;
+export const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/g;
 
 const renderToken = (value: string): string => {
   const safe = value.replace(CONTROL_CHARS, "");
   return /[\s="\\]/.test(safe) ? `"${safe.replace(/["\\]/g, (c) => `\\${c}`)}"` : safe;
 };
+
+/** Render the line without a timestamp or color. */
+export function renderLogLine(level: LogLevel, event: string, fields?: LogFields): string {
+  const parts = [`level=${level}`, `event=${renderToken(event)}`];
+  if (fields !== undefined) {
+    for (const key of FIELD_KEYS) {
+      const value = fields[key];
+      if (value === undefined) continue;
+      if (key === "entry" && !isEntry(value)) continue;
+      if (key === "target" && !isAuthFallbackLogTarget(value)) continue;
+      parts.push(`${key}=${renderToken(String(value))}`);
+    }
+  }
+  return parts.join(" ");
+}
 
 const formatTime = (): string => {
   const d = new Date();
@@ -139,32 +217,14 @@ export const createConsoleLogger = (
   return {
     log(level, event, fields) {
       if (LEVEL_ORDER[level] < LEVEL_ORDER[minLevel]) return;
-      const levelStr = colorLevelStr(level);
-      // `event` gets the same treatment as a field value. It is a different axis from
-      // FIELD_KEYS — the closed allow-list bounds which fields may be logged and says
-      // nothing about the event token — and it is interpolated into the same line, so
-      // an unsanitised event name forges records exactly as an unsanitised value would.
-      // Every event name in the tree is a compile-time string literal — no config value
-      // and no request value can become one — which is the primary control; this is
-      // defence in depth. The guarantee is fully table-derived: all provider-scoped
-      // names come from the closed provider-events.ts tables (including CLAUDE_EVENTS
-      // and OPENAI_EVENTS for native ingress). This includes the seven auth
-      // events in codex-auth.ts, which were formerly hardcoded `codex_*` literals
-      // outside that table and have been brought in.
-      const eventStr = `event=${pc.bold(renderToken(event))}`;
-      const parts = [levelStr, eventStr];
-      if (fields !== undefined) {
-        for (const key of FIELD_KEYS) {
-          const value = fields[key];
-          if (value !== undefined) {
-            // FIELD_KEYS is a closed allow-list, so no token material can reach this
-            // path — but a crafted model string could still carry a newline or an `=`.
-            parts.push(`${key}=${renderToken(String(value))}`);
-          }
-        }
+      const line = renderLogLine(level, event, fields);
+      if (!color) {
+        write(line);
+        return;
       }
-      const ts = color ? `${pc.dim(formatTime())} ` : "";
-      write(`${ts}${parts.join(" ")}`);
+      const token = renderToken(event);
+      const prefix = `level=${level} event=${token}`;
+      write(`${pc.dim(formatTime())} ${colorLevelStr(level)} event=${pc.bold(token)}${line.slice(prefix.length)}`);
     },
   };
 };

@@ -1,18 +1,23 @@
-import { readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
 import { type Result, ok, err } from "./result.js";
 import type { ProxyError } from "./errors.js";
 import type { LogLevel } from "./logger.js";
-import { isReservedAnthropicName, PROVIDER_IDS, type ProviderId, type AliasesByProvider } from "./models.js";
-import { validClaudeAlias } from "./claude-models.js";
+import {
+  buildRoutingTable, isReservedAnthropicName, MODEL_REGISTRY, PROVIDER_IDS, resolveModel,
+  type ProviderId, type AliasesByProvider,
+} from "./models.js";
+import { claudeModel, displayModelName, validClaudeAlias } from "./claude-models.js";
 import { AccessProfilesSchema, RoutesSchema, validateExplicitConfig } from "./routing/routing-config.js";
 import type { AccessProfile, RoutePolicy } from "./routing/routing-types.js";
+import { objectMembers } from "./json-members.js";
 import { ownValue } from "./plain-object.js";
 import { TOGETHER_API_KEY_ENV, TOGETHER_KEYCHAIN_SERVICE } from "./together-auth.js";
 import { TOGETHER_DEFAULT_OUTPUT_CAP } from "./together-models.js";
 import { KIMI_CREDENTIALS_FOLDER, KIMI_DEFAULT_HOME, KIMI_REGION_TABLE, KIMI_REGIONS } from "./kimi-constants.js";
+import { GEMINI_DEFAULT_HOST, GEMINI_KEYCHAIN_ACCOUNT, GEMINI_KEYCHAIN_SERVICE, GEMINI_LOGIN_COMMAND } from "./gemini-constants.js";
 
 export const DEFAULT_PORT = 4141 as const;
 
@@ -169,8 +174,8 @@ const AnthropicSchema = z
 // Both sides are bounded to 200 chars: an alias target flows into the outbound request
 // body and the `route` log field, so an unbounded one would be a config-side hole in the
 // request-side limits. Those limits are: ModelPeekSchema caps a plain `model` at 200
-// chars; a `together:` name of any length reaches the resolver, which accepts its id only
-// under the 200-char Together id grammar; the server clears `model` for an invalid
+// chars; Together and Gemini qualifiers of any length reach the resolver for a local
+// decision. The server clears `model` for an invalid
 // qualified name before it logs; and the logger strips control characters from each value.
 const AliasesSchema = z
   .record(z.string().min(1).max(200), z.string().min(1).max(200))
@@ -183,6 +188,98 @@ const AliasesSchema = z
       "alias targets matching 'claude-*' or Claude Code model names (sonnet, opus, haiku, fable, best, inherit) are rejected — the target becomes routable and would silently misroute Anthropic traffic to Codex",
   })
   .default({});
+
+export const MAX_MODEL_REDIRECTS = 16;
+export const ModelRedirectKeySchema = z.string().regex(/^[a-z0-9][a-z0-9._[\]-]{0,127}$/);
+export const ModelRedirectSourceSchema = ModelRedirectKeySchema.refine(isReservedAnthropicName);
+export const ModelRedirectTargetSchema = z.string().min(1).max(200).regex(/^[A-Za-z0-9][A-Za-z0-9._/:-]*$/);
+export const ClaudeCatalogIdSchema = z.string().refine(id => claudeModel(id) !== undefined, { message: "must be a Claude catalog id" });
+
+export const MAX_MODEL_FALLBACKS = 3;
+const ModelFallbackEntrySchema = z.strictObject({
+  target: ModelRedirectTargetSchema,
+  metered: z.literal(true).optional(),
+}).readonly();
+
+export const MODEL_FALLBACK_TRIGGERS = ["limit", "overload", "server_error"] as const;
+export const ModelFallbackTriggersSchema = z.array(z.enum(MODEL_FALLBACK_TRIGGERS))
+  .max(MODEL_FALLBACK_TRIGGERS.length)
+  .refine(triggers => triggers.includes("limit"), { message: "triggers must include limit" })
+  .refine(triggers => new Set(triggers).size === triggers.length, { message: "triggers must be unique" })
+  .readonly();
+
+const ModelRedirectSchema = z.union([
+  z.strictObject({
+    target: ModelRedirectTargetSchema,
+    enabled: z.boolean().default(true),
+    metered: z.literal(true).optional(),
+  }),
+  z.strictObject({
+    primary: z.literal("anthropic"),
+    enabled: z.boolean().default(true),
+    fallbacks: z.array(ModelFallbackEntrySchema).min(1).max(MAX_MODEL_FALLBACKS).readonly(),
+    triggers: ModelFallbackTriggersSchema.prefault(["limit"]),
+    claudeModel: ClaudeCatalogIdSchema.optional(),
+  }),
+]);
+
+export type ModelFallbackConfig = z.output<typeof ModelFallbackEntrySchema>;
+export type ModelRedirectConfig = Readonly<z.output<typeof ModelRedirectSchema>>;
+
+// Check raw keys before Zod parses the record and drops an own __proto__ key.
+const ModelRedirectsSchema = z.unknown().superRefine((raw, ctx) => {
+  if (!isPlainObject(raw)) return;
+  const keys = Object.keys(raw);
+  if (keys.length > MAX_MODEL_REDIRECTS) {
+    ctx.addIssue({ code: "custom", message: `at most ${MAX_MODEL_REDIRECTS} rules are allowed` });
+  } else if (keys.some(key => !ModelRedirectKeySchema.safeParse(key).success)) {
+    ctx.addIssue({ code: "custom", message: "each source must start with a lower-case letter or digit and use at most 128 characters from a-z, 0-9, '.', '_', '[', ']', '-'" });
+  }
+}).pipe(z.record(z.string(), ModelRedirectSchema)).superRefine((rules, ctx) => {
+  for (const [source, rule] of Object.entries(rules)) {
+    const reserved = isReservedAnthropicName(source);
+    if ("target" in rule) {
+      if (!reserved) ctx.addIssue({ code: "custom", path: [source], message: "a target rule requires a reserved Claude source" });
+    } else if (reserved && rule.claudeModel !== undefined) {
+      ctx.addIssue({ code: "custom", path: [source, "claudeModel"], message: "not allowed on a reserved source" });
+    } else if (!reserved && rule.claudeModel === undefined) {
+      ctx.addIssue({ code: "custom", path: [source, "claudeModel"], message: "required on a named source" });
+    }
+  }
+}).default({});
+
+const MAX_AUTH_FALLBACKS = 64;
+const AUTH_FALLBACK_KEY = /^[A-Za-z0-9][A-Za-z0-9._\[\]/:-]{0,127}$/;
+const AuthFallbackEntrySchema = z.strictObject({
+  claudeModel: z.string().min(1).max(200),
+}).readonly();
+const AuthFallbackRecordSchema = z.record(z.string(), AuthFallbackEntrySchema).readonly();
+
+const AuthFallbacksSchema = z.unknown().transform((raw, ctx) => {
+  if (!isPlainObject(raw)) {
+    ctx.addIssue({ code: "custom", message: "must be an object" });
+    return z.NEVER;
+  }
+  // Check raw keys before Zod drops an own __proto__ key.
+  const keys = Object.keys(raw);
+  if (keys.length > MAX_AUTH_FALLBACKS) {
+    ctx.addIssue({ code: "custom", message: `at most ${MAX_AUTH_FALLBACKS} entries are allowed` });
+    return z.NEVER;
+  }
+  if (keys.some(key => !AUTH_FALLBACK_KEY.test(key))) {
+    ctx.addIssue({ code: "custom", message: "each source must start with an ASCII letter or digit and use at most 128 characters from A-Z, a-z, 0-9, '.', '_', '[', ']', '/', ':', '-'" });
+    return z.NEVER;
+  }
+  const parsed = AuthFallbackRecordSchema.safeParse(raw);
+  if (!parsed.success) {
+    // Report the entry contract without copying its keys or values.
+    ctx.addIssue({ code: "custom", message: "each entry must contain only claudeModel, a string of 1 to 200 characters" });
+    return z.NEVER;
+  }
+  return parsed.data;
+}).prefault({});
+
+export type AuthFallbackConfig = z.output<typeof AuthFallbackEntrySchema>;
 
 const CodexProviderSchema = z
   .strictObject({
@@ -379,6 +476,34 @@ const KimiProviderSchema = z.strictObject({
   return resolved;
 });
 
+const CursorProviderSchema = z.strictObject({
+  binaryPath: z.string().refine((path) => isAbsolute(path) && !path.includes("\0"), {
+    message: "use an absolute binary path without a null byte",
+  }).optional(),
+  allowPaidModels: z.boolean().default(true),
+  requestTimeoutMs: z.number().int().positive().max(2_147_483_647).default(600_000),
+  streamIdleTimeoutMs: z.number().int().positive().max(2_147_483_647).default(300_000),
+  maxRunOutputTokens: z.number().int().positive().default(32_000),
+  maxConversationTokens: z.number().int().positive().default(2_000_000),
+  toolCallWindowMs: z.number().int().positive().max(2_000).default(150),
+  maxConversations: z.number().int().positive().default(32),
+  conversationIdleMs: z.number().int().positive().max(2_147_483_647).default(14_400_000),
+  maxConcurrentRuns: z.number().int().positive().default(4),
+}).prefault({});
+
+const GeminiProviderSchema = z.strictObject({
+  baseUrl: CredentialUrlSchema.default(`https://${GEMINI_DEFAULT_HOST}`),
+  aliases: AliasesSchema.refine(aliases => Object.entries(aliases).every(([name, target]) =>
+    !MODEL_REGISTRY.some(entry => entry.provider !== "gemini" && (entry.id === name || entry.id === target))),
+  { message: "Gemini aliases cannot use another provider's model ID." }),
+  requestTimeoutMs: z.number().int().positive().max(2_147_483_647).default(600_000),
+  streamIdleTimeoutMs: z.number().int().positive().max(2_147_483_647).default(300_000),
+  signatureCache: z.strictObject({
+    maxEntries: z.number().int().positive().default(1024),
+    maxBytes: z.number().int().positive().default(16 * MIB),
+  }).prefault({}),
+});
+
 /**
  * Per-provider file schemas, keyed by ProviderId.
  *
@@ -391,6 +516,8 @@ const PROVIDER_SCHEMAS = {
   codex: z.preprocess((raw) => injectKind(raw, "codex"), CodexProviderSchema).prefault({ kind: "codex" }),
   together: z.preprocess((raw) => injectKind(raw, "together"), TogetherProviderSchema).prefault({ kind: "together" }),
   kimi: z.preprocess((raw) => injectKind(raw, "kimi"), KimiProviderSchema).prefault({ kind: "kimi" }),
+  gemini: GeminiProviderSchema.prefault({}),
+  cursor: CursorProviderSchema,
 } satisfies { readonly [K in ProviderId]: z.ZodType };
 
 const ProvidersSchema = z.object(PROVIDER_SCHEMAS).prefault({});
@@ -460,10 +587,21 @@ const CodexIngressSchema = z.strictObject({
 
 export type CodexIngressConfig = z.infer<typeof CodexIngressSchema>;
 
+const HintsSchema = z.strictObject({
+  notEnabled: z.string()
+    .refine(text => /^.{1,200}$/su.test(text), { message: "use 1 to 200 characters", abort: true })
+    .refine(text => !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}]/u.test(text), "contains a disallowed character")
+    .regex(/^(?:[^{}]|\{id\})*$/u, "use only {id} as a brace form")
+    .optional(),
+}, { error: issue => issue.code === "unrecognized_keys" ? "unrecognized hint key" : undefined }).optional();
+
 const FileConfigSchema = z.strictObject({
   configVersion: z.literal(2).optional(),
   accessProfiles: AccessProfilesSchema,
   routes: RoutesSchema,
+  modelRedirects: ModelRedirectsSchema,
+  authFallbacks: AuthFallbacksSchema,
+  hints: HintsSchema,
   port: z.number().int().min(1).max(65535).default(DEFAULT_PORT),
   logLevel: z.enum(["debug", "info", "warn", "error"]).default("info"),
   anthropic: AnthropicSchema,
@@ -484,10 +622,6 @@ const FileConfigSchema = z.strictObject({
         else target.model = alias;
       }
     }
-  }
-  for (const name of Object.keys(file.routes)) {
-    if (Object.hasOwn(file.providers.codex.aliases, name) || Object.hasOwn(file.codexIngress.claude.aliases, name))
-      ctx.addIssue({ code: "custom", message: `${name}: conflicting legacy/explicit declaration; remove the legacy alias to migrate` });
   }
   for (const message of validateExplicitConfig(file.accessProfiles, file.routes, isLoopbackHost))
     ctx.addIssue({ code: "custom", message });
@@ -535,15 +669,28 @@ interface ProviderConfigShape {
   readonly codex: CodexProviderConfig;
   readonly together: TogetherProviderConfig;
   readonly kimi: KimiProviderConfig;
+  readonly gemini: GeminiProviderConfig;
+  readonly cursor: CursorProviderConfig;
 }
 
-export type TogetherProviderConfig = Readonly<Omit<z.infer<typeof TogetherProviderSchema>, "kind">>;
+export type TogetherProviderConfig = Readonly<Omit<z.infer<typeof TogetherProviderSchema>, "kind">> & {
+  readonly optedIn: boolean;
+};
 
 /**
  * The Kimi settings. `authFile` is tilde-expanded and checked at load. `optedIn` is true
  * only when a `providers.kimi` block is in the user configuration or in SUBSWITCH_CONFIG.
  */
 export type KimiProviderConfig = Readonly<Omit<z.infer<typeof KimiProviderSchema>, "kind">> & {
+  readonly optedIn: boolean;
+};
+
+export type GeminiProviderConfig = Readonly<Omit<z.infer<typeof GeminiProviderSchema>, "signatureCache">> & {
+  readonly signatureCache: Readonly<z.infer<typeof GeminiProviderSchema>["signatureCache"]>;
+  readonly optedIn: boolean;
+};
+
+export type CursorProviderConfig = Readonly<z.infer<typeof CursorProviderSchema>> & {
   readonly optedIn: boolean;
 };
 
@@ -565,6 +712,11 @@ export interface Config {
   readonly configVersion?: 2;
   readonly accessProfiles?: Readonly<Record<string, AccessProfile>>;
   readonly routes?: Readonly<Record<string, RoutePolicy>>;
+  readonly modelRedirects: Readonly<Record<string, ModelRedirectConfig>>;
+  readonly authFallbacks: Readonly<Record<string, AuthFallbackConfig>>;
+  /** Decoded authFallbacks keys in source byte order. */
+  readonly authFallbackOrder: readonly string[];
+  readonly hints?: Readonly<NonNullable<FileConfig["hints"]>>;
   readonly port: number;
   readonly logLevel: LogLevel;
   readonly codexIngress: CodexIngressConfig;
@@ -623,7 +775,28 @@ export type Credential =
       readonly allowInsecureBaseUrl: boolean;
       readonly envName: typeof TOGETHER_API_KEY_ENV;
       readonly keychainService: typeof TOGETHER_KEYCHAIN_SERVICE;
+    }
+  | {
+      readonly kind: "native-keychain";
+      readonly baseUrl: string;
+      readonly defaultHost: string;
+      readonly keychainService: string;
+      readonly keychainAccount: string;
+      readonly loginCommand: string;
+      readonly renewal: "none";
+    }
+  | {
+      readonly kind: "cli-signin";
+      readonly binaryPath?: string;
+      readonly loginCommand: string;
     };
+
+type GeminiCredential = Extract<Credential, { kind: "native-keychain" }> & {
+  readonly defaultHost: typeof GEMINI_DEFAULT_HOST;
+  readonly keychainService: typeof GEMINI_KEYCHAIN_SERVICE;
+  readonly keychainAccount: typeof GEMINI_KEYCHAIN_ACCOUNT;
+  readonly loginCommand: typeof GEMINI_LOGIN_COMMAND;
+};
 
 type CredentialKind = Credential["kind"];
 
@@ -635,6 +808,8 @@ export const withCredential = <R>(credential: Credential, table: CredentialKindT
   switch (credential.kind) {
     case "oauth-file": return table["oauth-file"](credential);
     case "api-key": return table["api-key"](credential);
+    case "native-keychain": return table["native-keychain"](credential);
+    case "cli-signin": return table["cli-signin"](credential);
   }
 };
 
@@ -681,6 +856,18 @@ export const kimiCredentialFor = (provider: KimiProviderConfig): Extract<Credent
   requireHttps: true,
 });
 
+export const geminiRuntimeConfigFor = (provider: GeminiProviderConfig): GeminiCredential & Pick<ProviderRuntimeConfig, "displayName" | "active"> => ({
+  displayName: "Gemini",
+  active: provider.optedIn,
+  kind: "native-keychain",
+  baseUrl: provider.baseUrl,
+  defaultHost: GEMINI_DEFAULT_HOST,
+  keychainService: GEMINI_KEYCHAIN_SERVICE,
+  keychainAccount: GEMINI_KEYCHAIN_ACCOUNT,
+  loginCommand: GEMINI_LOGIN_COMMAND,
+  renewal: "none",
+});
+
 /**
  * Total map from ProviderId to its config slice.
  *
@@ -710,6 +897,14 @@ const PROVIDER_CONFIG_ACCESSORS: Readonly<Record<ProviderId, (config: Config) =>
     active: config.providers.kimi.optedIn,
     ...kimiCredentialFor(config.providers.kimi),
   }),
+  gemini: ({ providers: { gemini } }) => geminiRuntimeConfigFor(gemini),
+  cursor: ({ providers: { cursor } }) => ({
+    displayName: "Cursor CLI",
+    active: cursor.optedIn,
+    kind: "cli-signin",
+    loginCommand: "agent login",
+    ...(cursor.binaryPath === undefined ? {} : { binaryPath: cursor.binaryPath }),
+  }),
 };
 
 /**
@@ -734,6 +929,8 @@ export const aliasesByProvider = (config: Config): AliasesByProvider => ({
   codex: config.providers.codex.aliases,
   together: config.providers.together.aliases,
   kimi: config.providers.kimi.aliases,
+  gemini: config.providers.gemini.aliases,
+  cursor: {},
 });
 
 // ---------------------------------------------------------------------------
@@ -771,10 +968,12 @@ export type RoutingDestination =
  * Before this helper, each site assembled its own providers list and they drifted:
  * health omitted Anthropic while models --json included it.  (ARCH-04)
  */
-export const enumerateDestinations = (config: Config): readonly RoutingDestination[] => [
+export const enumerateDestinations = (
+  config: Config, resolveProvider: typeof providerConfigFor = providerConfigFor,
+): readonly RoutingDestination[] => [
   { routing: "passthrough", id: "anthropic", displayName: "Anthropic" },
   ...PROVIDER_IDS.map((id): RoutingDestination => {
-    const { displayName, active, ...credential } = providerConfigFor(config, id);
+    const { displayName, active, ...credential } = resolveProvider(config, id);
     return { routing: "registry", id, displayName, active, credential };
   }),
 ];
@@ -948,7 +1147,7 @@ const PROVIDER_RESOLVERS: {
     maxAggregateBytes: file.maxAggregateBytes,
     allowInsecureBaseUrl: file.allowInsecureBaseUrl,
   }),
-  together: ({ kind: _kind, ...file }) => file,
+  together: ({ kind: _kind, ...file }, optedIn) => ({ ...file, optedIn }),
   kimi: (file, optedIn) => ({
     region: file.region,
     authFile: file.authFile,
@@ -962,6 +1161,8 @@ const PROVIDER_RESOLVERS: {
     reasoningCache: file.reasoningCache,
     optedIn,
   }),
+  gemini: (file, optedIn) => ({ ...file, optedIn }),
+  cursor: (file, optedIn) => ({ ...file, optedIn }),
 };
 
 /**
@@ -977,8 +1178,13 @@ const PROVIDER_RESOLVERS: {
  * `configuredProviders` is the set from detectConfiguredProviders, the one owner of
  * "the block is in the file". A provider's `optedIn` comes only from this set.
  */
-export const resolveConfig = (file: FileConfig, configuredProviders: ReadonlySet<ProviderId>): Config => ({
+export const resolveConfig = (file: FileConfig, configuredProviders: ReadonlySet<ProviderId>,
+  authFallbackOrder: readonly string[]): Config => ({
   ...(file.configVersion === 2 ? { configVersion: 2 as const, accessProfiles: file.accessProfiles, routes: file.routes } : {}),
+  modelRedirects: file.modelRedirects,
+  authFallbacks: file.authFallbacks,
+  authFallbackOrder,
+  ...(file.hints === undefined ? {} : { hints: { ...file.hints } }),
   port: file.port,
   logLevel: file.logLevel,
   codexIngress: file.codexIngress,
@@ -992,6 +1198,8 @@ export const resolveConfig = (file: FileConfig, configuredProviders: ReadonlySet
     codex: PROVIDER_RESOLVERS.codex(file.providers.codex, configuredProviders.has("codex")),
     together: PROVIDER_RESOLVERS.together(file.providers.together, configuredProviders.has("together")),
     kimi: PROVIDER_RESOLVERS.kimi(file.providers.kimi, configuredProviders.has("kimi")),
+    gemini: PROVIDER_RESOLVERS.gemini(file.providers.gemini, configuredProviders.has("gemini")),
+    cursor: PROVIDER_RESOLVERS.cursor(file.providers.cursor, configuredProviders.has("cursor")),
   },
   limits: {
     maxBufferedBodyBytes: file.limits.maxBufferedBodyBytes,
@@ -1003,10 +1211,59 @@ export const resolveConfig = (file: FileConfig, configuredProviders: ReadonlySet
 // loadConfig — discovers, reads, parses, and resolves the config file
 // ---------------------------------------------------------------------------
 
+export const MAX_CONFIG_BYTES = MIB;
+
+export interface BoundedFileReadError {
+  readonly reason: "size" | "read";
+  readonly message: string;
+}
+
+export interface BoundedFileReadOptions {
+  readonly noFollow?: boolean;
+  readonly acceptStat?: (stat: Stats) => boolean;
+}
+
+const isEnoent = (cause: unknown): boolean =>
+  cause instanceof Error && "code" in cause && cause.code === "ENOENT";
+
+/** Read one regular file. Return undefined only if the open reports ENOENT. */
+export function readBoundedRegularFile(
+  path: string, cap: number, options?: BoundedFileReadOptions,
+): Result<Buffer | undefined, BoundedFileReadError> {
+  if (!Number.isSafeInteger(cap) || cap < 0) return err({ reason: "read", message: "invalid file cap" });
+  let fd: number;
+  try {
+    const linkFlag = options?.noFollow ? constants.O_NOFOLLOW : 0;
+    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | linkFlag);
+  } catch (cause) {
+    return isEnoent(cause) ? ok(undefined) : err({ reason: "read", message: String(cause) });
+  }
+  try {
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile() || options?.acceptStat?.(stat) === false) {
+        return err({ reason: "read", message: "not a safe regular file" });
+      }
+      if (stat.size > cap) return err({ reason: "size", message: `file exceeds ${cap} bytes` });
+      const bytes = Buffer.alloc(stat.size + 1);
+      const read = readSync(fd, bytes, 0, bytes.length, 0);
+      if (read !== stat.size) return err({ reason: "read", message: "file size changed" });
+      return ok(bytes.subarray(0, read));
+    } finally {
+      closeSync(fd);
+    }
+  } catch (cause) {
+    return err({ reason: "read", message: String(cause) });
+  }
+}
+
+export type LoadConfigReason = "parse" | "schema" | BoundedFileReadError["reason"];
+export type LoadConfigError = Extract<ProxyError, { kind: "translate" }> & { readonly reason: LoadConfigReason };
+
 export interface LoadConfigOptions {
   /** Explicit config file path. Takes precedence over SUBSWITCH_CONFIG and the implicit cwd default. */
   readonly configPath?: string;
-  /** Injectable file reader. Defaults to `readFileSync`. Used by tests to supply inline config. */
+  /** Optional text reader. Its UTF-8 byte length must not exceed MAX_CONFIG_BYTES. */
   readonly readFile?: (path: string) => string;
   /** Injectable environment variable map. Defaults to `process.env`. Used by tests. */
   readonly env?: Record<string, string | undefined>;
@@ -1033,6 +1290,27 @@ export const xdgBaseDir = (value: string | undefined, fallback: string): string 
 export const userConfigPath = (env: Record<string, string | undefined> = process.env, homeDir = env["HOME"] ?? homedir()): string => {
   return join(xdgBaseDir(env["XDG_CONFIG_HOME"], join(homeDir, ".config")), "subswitch", "config.json");
 };
+
+export type ConfigCandidatePaths = readonly [primary: string] | readonly [primary: string, user: string];
+
+type ConfigCandidates =
+  | { readonly kind: "explicit" | "user"; readonly paths: readonly [string] }
+  | { readonly kind: "project"; readonly paths: ConfigCandidatePaths };
+
+/** Select the paths for both the start loader and the reload checks. */
+export function resolveConfigCandidates(options: LoadConfigOptions = {}): ConfigCandidates {
+  if (options.configPath !== undefined) return { kind: "explicit", paths: [options.configPath] };
+  const env = options.env ?? process.env;
+  const explicit = env["SUBSWITCH_CONFIG"];
+  if (explicit !== undefined && explicit !== "") {
+    return { kind: "explicit", paths: [expandHome(explicit)] };
+  }
+  const project = join(options.cwd ?? process.cwd(), "subswitch.config.json");
+  if (options.globalConfigPath === false) return { kind: "project", paths: [project] };
+  const user = options.globalConfigPath ?? userConfigPath(env, options.homeDir);
+  if (user === project) return { kind: "user", paths: [user] };
+  return { kind: "project", paths: [project, user] };
+}
 
 /** Own properties only; arrays and scalars replace, nested configuration objects merge. */
 export function mergeConfigObjects(base: Record<string, unknown>, overlay: Record<string, unknown>): Record<string, unknown> {
@@ -1080,13 +1358,13 @@ const detectConfiguredProviders = (raw: unknown): ReadonlySet<ProviderId> => {
 
 /**
  * Dotted keys that a project `subswitch.config.json` can not set: explicit profiles
- * and routes, the whole Together block (it selects a paid key and its host), the whole
- * Kimi block (its presence turns on a sign-in route, and it selects the region, the
- * credential file and the hosts), every
- * sign-in address, every key that selects a credential file or folder, and every
+ * and routes, model redirects, auth fallbacks, hints, the whole Together block (it selects a paid key and its host),
+ * the whole Kimi block (its presence turns on a sign-in route, and it selects the region, the
+ * credential file and the hosts), the whole Gemini and Cursor blocks (their presence turns on a sign-in
+ * route), every sign-in address, every key that selects a credential file or folder, and every
  * `allowInsecureBaseUrl` opt-in. Only the user configuration or a
  * file selected with SUBSWITCH_CONFIG sets them, so a file in the current folder can
- * not change where subswitch sends a sign-in or which credential it loads.
+ * not redirect Claude Code traffic, change where subswitch sends a sign-in, or select a credential.
  *
  * Matched with `hasOwnPath`, so an inherited key can not forge or hide a match.
  * Provider keys come from PROVIDER_IDS: a new provider with these key names is
@@ -1095,8 +1373,13 @@ const detectConfiguredProviders = (raw: unknown): ReadonlySet<ProviderId> => {
 const PROJECT_REFUSED_KEYS: readonly string[] = [
   "accessProfiles",
   "routes",
+  "modelRedirects",
+  "authFallbacks",
+  "hints",
   "providers.together",
   "providers.kimi",
+  "providers.gemini",
+  "providers.cursor",
   "anthropic.baseUrl",
   "anthropic.allowInsecureBaseUrl",
   ...PROVIDER_IDS.flatMap(id => [
@@ -1115,6 +1398,70 @@ const PROJECT_REFUSED_KEYS: readonly string[] = [
   "codexIngress.claude.allowInsecureBaseUrl",
 ];
 
+function readConfigText(path: string, readFile: LoadConfigOptions["readFile"]): Result<string | undefined, BoundedFileReadError> {
+  if (readFile === undefined) {
+    const file = readBoundedRegularFile(path, MAX_CONFIG_BYTES);
+    return file.ok ? ok(file.value?.toString("utf8")) : file;
+  }
+  try {
+    const text = readFile(path);
+    return Buffer.byteLength(text, "utf8") > MAX_CONFIG_BYTES
+      ? err({ reason: "size", message: `file exceeds ${MAX_CONFIG_BYTES} bytes` })
+      : ok(text);
+  } catch (cause) {
+    return isEnoent(cause) ? ok(undefined) : err({ reason: "read", message: String(cause) });
+  }
+}
+
+const readAuthFallbackOrder = (text: string | undefined, fallbacks: Config["authFallbacks"]): Result<readonly string[], string> => {
+  const mismatch = "authFallbacks source keys do not match the parsed table";
+  const remaining = new Set(Object.keys(fallbacks));
+  if (text === undefined) return remaining.size === 0 ? ok([]) : err(mismatch);
+  const bytes = Buffer.from(text);
+  const root = objectMembers(bytes, 0);
+  if (!root.ok) return err(mismatch);
+  // Match JSON.parse's last value for a repeated top-level field.
+  const table = root.value.findLast(({ key }) => key === "authFallbacks");
+  if (table === undefined) return err(mismatch);
+  const members = objectMembers(bytes, table.value.start);
+  if (!members.ok) return err(mismatch);
+
+  const order: string[] = [];
+  for (const { key } of members.value) {
+    if (!remaining.delete(key)) {
+      return err(Object.hasOwn(fallbacks, key) ? "authFallbacks has a repeated source key" : mismatch);
+    }
+    order.push(key);
+  }
+  return remaining.size === 0 ? ok(order) : err(mismatch);
+};
+
+export const explicitAliasConflicts = (config: Config): string[] => Object.keys(config.routes ?? {})
+  .filter(name => Object.hasOwn(config.providers.codex.aliases, name) || Object.hasOwn(config.codexIngress.claude.aliases, name))
+  .map(name => `${name}: conflicting legacy/explicit declaration; remove the legacy alias to migrate`);
+
+export const routingNameCollisions = (config: Config): readonly string[] => {
+  const errors = explicitAliasConflicts(config);
+  const sources = Object.keys(config.modelRedirects);
+  if (sources.length === 0) return errors;
+  const { table } = buildRoutingTable(MODEL_REGISTRY, aliasesByProvider(config));
+  for (const source of sources) {
+    const path = `modelRedirects.${source}`;
+    const resolution = resolveModel(table, source);
+    if (resolution.kind !== "unresolved") {
+      const name = resolution.kind === "resolved"
+        ? `${resolution.target.provider}:${displayModelName(resolution.target.id)}`
+        : source;
+      errors.push(`${path}: source collides with routing name ${name}`);
+    }
+    if (Object.hasOwn(config.codexIngress.claude.aliases, source))
+      errors.push(`${path}: source is also a Claude ingress alias (codexIngress.claude.aliases.${source})`);
+    if (config.routes !== undefined && Object.hasOwn(config.routes, source))
+      errors.push(`${path}: source is also a routes key (routes.${source})`);
+  }
+  return errors;
+};
+
 /**
  * Load subswitch.config.json (all fields optional) merged over defaults.
  *
@@ -1123,8 +1470,8 @@ const PROJECT_REFUSED_KEYS: readonly string[] = [
  *   2. `SUBSWITCH_CONFIG` env var (tilde-expanded)
  *   3. implicit user config merged under `<cwd>/subswitch.config.json` (permitted project fields win)
  *
- * Profiles, routes, the Together and Kimi blocks, sign-in addresses, credential file and folder
- * keys, and the `allowInsecureBaseUrl` opt-ins (PROJECT_REFUSED_KEYS) require a user
+ * Profiles, routes, model redirects, auth fallbacks, hints, the Together, Kimi, Gemini and Cursor blocks,
+ * sign-in addresses, credential file and folder keys, and the `allowInsecureBaseUrl` opt-ins (PROJECT_REFUSED_KEYS) require a user
  * or explicit config. Project files that declare any of these keys fail before the
  * merge, even for empty values.
  * With allowProjectPort false, the project port does not participate in the merge.
@@ -1132,58 +1479,47 @@ const PROJECT_REFUSED_KEYS: readonly string[] = [
  * Explicit config selection bypasses the user/project merge.
  * An explicitly-requested path (option or SUBSWITCH_CONFIG) that is missing is an error.
  */
-export const loadConfig = (options: LoadConfigOptions = {}): Result<LoadConfigResult, ProxyError> => {
+export const loadConfig = (options: LoadConfigOptions = {}): Result<LoadConfigResult, LoadConfigError> => {
+  const loaded = loadConfigCandidate(options);
+  if (!loaded.ok) return loaded;
+  const { config, configPaths, configPath } = loaded.value;
+  const collisions = routingNameCollisions(config);
+  return collisions.length === 0 ? loaded : err({
+    kind: "translate",
+    reason: "schema",
+    message: `invalid config: ${collisions.join("; ")} (sources: ${configPaths.join(" + ") || configPath})`,
+  });
+};
+
+/** Parse a reload candidate. Check route names after the host checks and the restart-only overlay. */
+export const loadConfigCandidate = (options: LoadConfigOptions = {}): Result<LoadConfigResult, LoadConfigError> => {
   const env = options.env ?? process.env;
-  const readFile = options.readFile ?? ((path: string) => readFileSync(path, "utf8"));
 
-  let resolvedPath: string;
-  let isExplicit: boolean;
+  const { kind, paths: [resolvedPath, globalPath] } = resolveConfigCandidates(options);
+  const isProject = kind === "project";
 
-  if (options.configPath !== undefined) {
-    resolvedPath = options.configPath;
-    isExplicit = true;
-  } else if (env["SUBSWITCH_CONFIG"] !== undefined && env["SUBSWITCH_CONFIG"] !== "") {
-    resolvedPath = expandHome(env["SUBSWITCH_CONFIG"]);
-    isExplicit = true;
-  } else {
-    resolvedPath = join(options.cwd ?? process.cwd(), "subswitch.config.json");
-    isExplicit = false;
+  const file = readConfigText(resolvedPath, options.readFile);
+  if (!file.ok) {
+    return err({ kind: "translate", reason: file.error.reason, message: `failed to read config at ${resolvedPath}: ${file.error.message}` });
+  }
+  const fileFound = file.value !== undefined;
+  if (!fileFound && kind === "explicit") {
+    return err({ kind: "translate", reason: "read", message: `config file not found at ${resolvedPath}` });
   }
 
   let raw: unknown = {};
-  let fileFound = false;
-
-  // Step 1: read the file (isolates ENOENT / permission errors from JSON errors).
-  let rawString: string | undefined;
-  try {
-    rawString = readFile(resolvedPath);
-    fileFound = true;
-  } catch (cause) {
-    const isEnoent = cause instanceof Error && (cause as NodeJS.ErrnoException).code === "ENOENT";
-    if (isEnoent && isExplicit) {
-      return err({ kind: "translate", message: `config file not found at ${resolvedPath}` });
-    }
-    if (!isEnoent) {
-      return err({ kind: "translate", message: `failed to read config at ${resolvedPath}: ${String(cause)}` });
-    }
-    // Implicit cwd ENOENT — silently fall back to pure defaults.
-  }
-
-  // Step 2: parse JSON (only when a file was successfully read).
-  if (rawString !== undefined) {
+  if (file.value !== undefined) {
     try {
-      raw = JSON.parse(rawString);
+      raw = JSON.parse(file.value);
     } catch {
       return err({
         kind: "translate",
+        reason: "parse",
         message: `malformed JSON in ${resolvedPath} — fix or delete the file`,
       });
     }
   }
 
-  const globalPath = options.globalConfigPath === false ? undefined :
-    options.globalConfigPath ?? userConfigPath(env, options.homeDir);
-  const isProject = !isExplicit && resolvedPath !== globalPath;
   if (isProject && isPlainObject(raw)) {
     const project = raw;
     const matched = PROJECT_REFUSED_KEYS.filter(path => hasOwnPath(project, path));
@@ -1192,6 +1528,7 @@ export const loadConfig = (options: LoadConfigOptions = {}): Result<LoadConfigRe
     if (forbidden.length > 0) {
       return err({
         kind: "translate",
+        reason: "schema",
         message: `${forbidden.join(", ")} not allowed in project configuration at ${resolvedPath}. ` +
           `Put these keys in the user configuration at ${globalPath ?? userConfigPath(env, options.homeDir)} ` +
           `or select a file with SUBSWITCH_CONFIG.`,
@@ -1204,68 +1541,71 @@ export const loadConfig = (options: LoadConfigOptions = {}): Result<LoadConfigRe
     raw = Object.fromEntries(Object.entries(raw).filter(([key]) => key !== "port"));
   }
   let loadedGlobal: string | undefined;
-  if (!isExplicit && globalPath !== undefined) {
-    if (globalPath !== resolvedPath) {
-      let globalText: string | undefined;
-      try { globalText = readFile(globalPath); }
-      catch (cause) {
-        if (!(cause instanceof Error && (cause as NodeJS.ErrnoException).code === "ENOENT"))
-          return err({ kind: "translate", message: `cannot read user configuration at ${globalPath}` });
-      }
-      if (globalText !== undefined) {
-        let global: unknown;
-        try { global = JSON.parse(globalText); }
-        catch { return err({ kind: "translate", message: `malformed JSON in ${globalPath} — fix or delete the file` }); }
-        if (!isPlainObject(global)) return err({ kind: "translate", message: `configuration at ${globalPath} must be a JSON object` });
-        sources.unshift({ path: globalPath, raw: global });
-        if (isPlainObject(raw)) raw = mergeConfigObjects(global, raw);
-        loadedGlobal = globalPath;
-      }
+  let authFallbackText = isProject ? undefined : file.value;
+  if (globalPath !== undefined) {
+    const globalFile = readConfigText(globalPath, options.readFile);
+    if (!globalFile.ok) {
+      return err({ kind: "translate", reason: globalFile.error.reason, message: `cannot read user configuration at ${globalPath}` });
+    }
+    if (globalFile.value !== undefined) {
+      let global: unknown;
+      try { global = JSON.parse(globalFile.value); }
+      catch { return err({ kind: "translate", reason: "parse", message: `malformed JSON in ${globalPath} — fix or delete the file` }); }
+      if (!isPlainObject(global)) return err({ kind: "translate", reason: "parse", message: `configuration at ${globalPath} must be a JSON object` });
+      sources.unshift({ path: globalPath, raw: global });
+      if (isPlainObject(raw)) raw = mergeConfigObjects(global, raw);
+      loadedGlobal = globalPath;
+      authFallbackText = globalFile.value;
     }
   }
 
   for (const source of sources) {
-  // Step 3: reject the pre-`providers.*` layout before parsing. Zod strips unknown
-  // keys, so a legacy config would otherwise parse clean and silently run on defaults.
-  const legacy = detectLegacyConfigKeys(source.raw);
-  if (legacy.length > 0) {
-    return err({
-      kind: "translate",
-      message:
-        `unsupported config keys in ${source.path} — ` +
-        legacy.map(renderLegacyKeyEntry).join("; ") +
-        `. Edit the file to match subswitch.config.example.json, or delete it to run on defaults.`,
-    });
+    // Reject legacy layouts before Zod can strip their keys and use defaults.
+    const legacy = detectLegacyConfigKeys(source.raw);
+    if (legacy.length > 0) {
+      return err({
+        kind: "translate",
+        reason: "schema",
+        message:
+          `unsupported config keys in ${source.path} — ` +
+          legacy.map(renderLegacyKeyEntry).join("; ") +
+          `. Edit the file to match subswitch.config.example.json, or delete it to run on defaults.`,
+      });
+    }
+
+    // Zod also strips unknown provider names.
+    const unknownProviders = detectUnknownProviderKeys(source.raw);
+    if (unknownProviders.length > 0) {
+      return err({
+        kind: "translate",
+        reason: "schema",
+        message:
+          `unknown provider block(s) in ${source.path}: ` +
+          unknownProviders.map((key) => `\`providers.${key}\``).join(", ") +
+          `. Known providers: ${PROVIDER_IDS.join(", ")}. ` +
+          `An unrecognised provider block is ignored entirely, so leaving it in place would silently change nothing.`,
+      });
+    }
   }
 
-  // Step 3b: reject provider blocks written under an unknown id. Same reason as
-  // step 3 — z.object strips them, so the block would silently do nothing.
-  const unknownProviders = detectUnknownProviderKeys(source.raw);
-  if (unknownProviders.length > 0) {
-    return err({
-      kind: "translate",
-      message:
-        `unknown provider block(s) in ${source.path}: ` +
-        unknownProviders.map((key) => `\`providers.${key}\``).join(", ") +
-        `. Known providers: ${PROVIDER_IDS.join(", ")}. ` +
-        `An unrecognised provider block is ignored entirely, so leaving it in place would silently change nothing.`,
-    });
-  }
-
-  }
-
-  // Step 4: validate against FileConfigSchema and resolve to runtime Config.
+  // Validate against FileConfigSchema and resolve to runtime Config.
   const parsed = FileConfigSchema.safeParse(raw);
   if (!parsed.success) {
     return err({
       kind: "translate",
+      reason: "schema",
       message: `invalid config: ${parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")} (sources: ${sources.map(source => source.path).join(" + ") || resolvedPath})`,
     });
   }
 
+  const hasAuthFallbacks = isPlainObject(raw) && Object.hasOwn(raw, "authFallbacks");
+  const order = readAuthFallbackOrder(hasAuthFallbacks ? authFallbackText : undefined, parsed.data.authFallbacks);
+  if (!order.ok) return err({ kind: "translate", reason: "schema", message: order.error });
+
   const configuredProviders = detectConfiguredProviders(raw);
+  const config = resolveConfig(parsed.data, configuredProviders, order.value);
   return ok({
-    config: resolveConfig(parsed.data, configuredProviders),
+    config,
     configPaths: sources.map(source => source.path),
     configPath: !fileFound && loadedGlobal ? loadedGlobal : resolvedPath,
     fileFound: fileFound || loadedGlobal !== undefined,

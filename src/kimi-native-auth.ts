@@ -22,7 +22,7 @@ import { randomUUID } from "node:crypto";
 import { abortable } from "./abortable.js";
 import { registerExactCredential, type ProxyError } from "./errors.js";
 import { KIMI_OAUTH_CLIENT_ID, kimiIdentityHeaders } from "./kimi-constants.js";
-import { KIMI_ERRORS, kimiErrorCodeOf, toKimiProxyError, type KimiErrorCode } from "./kimi-errors.js";
+import { KIMI_ERRORS, KimiNativeError, kimiErrorCodeOf, toKimiProxyError, type KimiErrorCode, type KimiErrorOrigin } from "./kimi-errors.js";
 import { kimiFingerprint, type KimiLease, type KimiNativeStore, type KimiSnapshot, type KimiTokenRecord } from "./kimi-native-store.js";
 import type { LogLevel, Logger } from "./logger.js";
 import { coordinateNativeRefresh } from "./native-auth-coordination.js";
@@ -91,7 +91,17 @@ export interface KimiAuth extends ProviderAuth<"kimi"> {
   readonly deviceId: string;
 }
 
-type Renewal = Result<KimiSnapshot, KimiErrorCode>;
+interface SignInFault {
+  readonly code: KimiErrorCode;
+  readonly origin: KimiErrorOrigin | undefined;
+}
+
+type SignInResult = Result<KimiSnapshot, SignInFault>;
+
+const signInFault = (code: KimiErrorCode, origin?: KimiErrorOrigin): SignInResult => err({ code, origin });
+
+const storeFault = (error: unknown): SignInResult =>
+  signInFault(kimiErrorCodeOf(error), error instanceof KimiNativeError && error.revokedRecord ? "revoked_record" : undefined);
 
 /** One renewal request: the lease, the record whose refresh token it sends, its grant and its failure count. */
 interface RenewalAttempt {
@@ -179,9 +189,9 @@ export const createKimiAuth = (deps: KimiAuthDeps): KimiAuth => {
     record.expires_at * 1000 > deps.now() + USABLE_MARGIN_MS && !refused.has(accessOf(record));
 
   /** Log the fixed event of `code` with the code only, and give the fixed reply of `code`. */
-  const failure = (code: KimiErrorCode): Result<never, ProxyError> => {
+  const failure = (code: KimiErrorCode, origin?: KimiErrorOrigin): Result<never, ProxyError> => {
     logger.log(levelOf(code), KIMI_ERRORS[code].event, { errorCode: code });
-    return err(toKimiProxyError(code));
+    return err(toKimiProxyError(code, origin));
   };
 
   /** Save a busy marker, so that the grant waits before its next request. */
@@ -190,17 +200,17 @@ export const createKimiAuth = (deps: KimiAuthDeps): KimiAuth => {
 
   /** One renewal under the lock. The lease signal aborts at the renewal deadline or when the lock is lost. */
   const renewUnderLock = async (lease: KimiLease, renewal: AbortSignal, refusedAccess: string | undefined,
-    progress: { sent: boolean }): Promise<Renewal> => {
+    progress: { sent: boolean }): Promise<SignInResult> => {
     const { signal } = lease;
     const current = await lease.read();
     if (!kimiRenewalDue(current.record, deps.now()) && accessOf(current.record) !== refusedAccess) return ok(current);
     const grant = kimiGrantOf(current.record);
     const prior = await lease.readMarker();
     const same = prior !== undefined && prior.grant === grant ? prior : undefined;
-    if (same?.outcome === "denied") return err("reauthorization_required");
-    if (same?.outcome === "rejected") return err("client_rejected");
-    if (same?.outcome === "pending") return err("refresh_recovery_required");
-    if (same !== undefined && same.retryAt > deps.now()) return err("refresh_busy");
+    if (same?.outcome === "denied") return signInFault("reauthorization_required");
+    if (same?.outcome === "rejected") return signInFault("client_rejected");
+    if (same?.outcome === "pending") return signInFault("refresh_recovery_required");
+    if (same !== undefined && same.retryAt > deps.now()) return signInFault("refresh_busy");
     const attempt: RenewalAttempt = {
       lease, current, grant, failures: same === undefined ? 1 : Math.min(same.failures + 1, MAX_FAILURES),
       lockLost: () => signal.aborted && !renewal.aborted,
@@ -223,27 +233,32 @@ export const createKimiAuth = (deps: KimiAuthDeps): KimiAuth => {
         body: new URLSearchParams({ client_id: KIMI_OAUTH_CLIENT_ID, grant_type: "refresh_token", refresh_token: current.record.refresh_token }),
       }), signal);
     } catch (error) {
-      if (attempt.lockLost()) return err("lock_lost");
-      if (!provedNotSent(error)) return err("refresh_recovery_required");
+      if (attempt.lockLost()) return signInFault("lock_lost");
+      if (!provedNotSent(error)) return signInFault("refresh_recovery_required");
       await backoff(attempt);
-      return err("refresh_unavailable");
+      return signInFault("refresh_unavailable");
     }
     return settleReply(attempt, response);
   };
 
   /** The result of a token reply: a saved refusal, an adopted CLI rotation, or the new record written back. */
-  const settleReply = async (attempt: RenewalAttempt, response: Response): Promise<Renewal> => {
+  const settleReply = async (attempt: RenewalAttempt, response: Response): Promise<SignInResult> => {
     const { lease, current, grant, failures } = attempt;
-    // The 429 status alone proves the cooldown, so it is saved before a slow body can use up the deadline.
-    if (response.status === 429) await backoff(attempt);
+    // A limit or timeout status takes precedence over any body code.
+    if (response.status === 429 || response.status === 408) {
+      void response.body?.cancel().catch(() => undefined);
+      if (response.status === 408) return signInFault("refresh_recovery_required");
+      await backoff(attempt);
+      return signInFault("refresh_busy");
+    }
     let body: BoundedText;
     try {
       body = await readBoundedBody(response.body, TOKEN_REPLY_MAX_BYTES, lease.signal);
       // An abort can end the body read as if the body were complete.
       lease.signal.throwIfAborted();
     } catch {
-      if (attempt.lockLost()) return err("lock_lost");
-      return err(response.status === 429 ? "refresh_busy" : "refresh_recovery_required");
+      if (attempt.lockLost()) return signInFault("lock_lost");
+      return signInFault("refresh_recovery_required");
     }
     const whole = body.complete && !body.truncated;
     const reply = parseReply(body.text);
@@ -255,7 +270,7 @@ export const createKimiAuth = (deps: KimiAuthDeps): KimiAuth => {
     }
     if (response.status >= 400 && response.status < 500 && whole && reply?.["error"] === "invalid_grant") {
       await lease.writeMarker(grant, "denied", 0, failures);
-      return err("reauthorization_required");
+      return signInFault("reauthorization_required", "token_reply");
     }
     const clientRefused = (response.status === 401 || response.status === 403) && whole &&
       (reply?.["error"] === "invalid_client" || reply?.["error"] === "unauthorized_client") &&
@@ -263,25 +278,25 @@ export const createKimiAuth = (deps: KimiAuthDeps): KimiAuth => {
     // A refused client is refused again on each request, so the grant is never sent again.
     if (clientRefused) {
       await lease.writeMarker(grant, "rejected", 0, failures);
-      return err("client_rejected");
+      return signInFault("client_rejected");
     }
-    if (!response.ok) return err(response.status === 429 ? "refresh_busy" : "refresh_recovery_required");
+    if (!response.ok) return signInFault("refresh_recovery_required");
     const next = response.status === 200 && whole && reply !== undefined ? renewedRecord(current.record, reply, deps.now()) : undefined;
-    if (next === undefined) return err("refresh_recovery_required");
+    if (next === undefined) return signInFault("refresh_recovery_required");
     // replace() is false when the file changed after the last read: that record wins.
     if (await lease.replace(current, next)) logger.log("info", KIMI_EVENTS.tokenRefreshed);
     return ok(await lease.read());
   };
 
   /** A renewal that never rejects. The caller signal does not reach it. */
-  const renew = async (refusedAccess: string | undefined): Promise<Renewal> => {
+  const renew = async (refusedAccess: string | undefined): Promise<SignInResult> => {
     const renewal = deadline(RENEWAL_DEADLINE_MS);
     const progress = { sent: false };
     try {
       return await store.withLease(renewal, (lease) => renewUnderLock(lease, renewal, refusedAccess, progress));
     } catch (error) {
-      if (!renewal.aborted) return err(kimiErrorCodeOf(error));
-      return err(progress.sent ? "refresh_recovery_required" : "timeout");
+      if (!renewal.aborted) return storeFault(error);
+      return signInFault(progress.sent ? "refresh_recovery_required" : "timeout");
     }
   };
 
@@ -289,23 +304,23 @@ export const createKimiAuth = (deps: KimiAuthDeps): KimiAuth => {
     const bound = deadline(WAIT_DEADLINE_MS);
     const wait = caller === undefined ? bound : AbortSignal.any([caller, bound]);
     const ended = (): KimiErrorCode => (caller?.aborted ? "cancelled" : "timeout");
-    const read = async (): Promise<Result<KimiSnapshot, KimiErrorCode>> => {
+    const read = async (): Promise<SignInResult> => {
       try {
         return ok(await store.read(wait));
       } catch (error) {
-        return err(wait.aborted ? ended() : kimiErrorCodeOf(error));
+        return wait.aborted ? signInFault(ended()) : storeFault(error);
       }
     };
     if (wait.aborted) return failure(ended());
     const first = await read();
-    if (!first.ok) return failure(first.error);
+    if (!first.ok) return failure(first.error.code, first.error.origin);
     let selected = first.value;
     const access = accessOf(selected.record);
     if (kimiRenewalDue(selected.record, deps.now()) || refused.has(access)) {
       const refusedAccess = refused.has(access) ? access : undefined;
       // Managers of one file share one renewal of one grant; another grant waits for it to settle.
       const flight = coordinateNativeRefresh("kimi", store.coordinationKey, kimiGrantOf(selected.record), () => renew(refusedAccess));
-      let renewal: Renewal;
+      let renewal: SignInResult;
       try {
         renewal = await abortable(flight, wait);
       } catch {
@@ -314,11 +329,12 @@ export const createKimiAuth = (deps: KimiAuthDeps): KimiAuth => {
       if (renewal.ok) {
         selected = renewal.value;
       } else {
-        if (!KEEP_VALID_BEARER.has(renewal.error)) return failure(renewal.error);
+        const { code, origin } = renewal.error;
+        if (!KEEP_VALID_BEARER.has(code)) return failure(code, origin);
         const again = await read();
-        if (!again.ok) return failure(again.error);
-        if (!usable(again.value.record)) return failure(renewal.error);
-        logger.log("warn", KIMI_ERRORS[renewal.error].event, { errorCode: renewal.error });
+        if (!again.ok) return failure(again.error.code, again.error.origin);
+        if (!usable(again.value.record)) return failure(code, origin);
+        logger.log("warn", KIMI_ERRORS[code].event, { errorCode: code });
         selected = again.value;
       }
     }

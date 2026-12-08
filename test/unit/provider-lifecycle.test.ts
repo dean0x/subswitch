@@ -1,0 +1,271 @@
+import assert from "node:assert/strict";
+import { EventEmitter, once } from "node:events";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { it } from "node:test";
+import { setImmediate } from "node:timers/promises";
+import { loadConfig, type LoadConfigResult } from "../../src/config.js";
+import { prepareConfigReload } from "../../src/config-reload.js";
+import { prepareCursorWorkspaces } from "../../src/cursor-workspace.js";
+import { noopLogger } from "../../src/logger.js";
+import type { ProviderHandler } from "../../src/provider-handler.js";
+import { createProviderLifecycle } from "../../src/provider-lifecycle.js";
+import { err, ok, type Result } from "../../src/result.js";
+import { createProxyServer, listenServer } from "../../src/server.js";
+import { buildTestDeps } from "../helpers/server-deps.js";
+
+function value<T, E>(result: Result<T, E>): T {
+  assert.ok(result.ok);
+  return result.value;
+}
+
+function fixture() {
+  const events: string[] = [];
+  const upstream = {};
+  const spec = (revision: number, deps = upstream) => ({
+    config: { revision }, deps,
+    create: (): ProviderHandler => ({
+      handleMessages: async () => undefined, handleCountTokens: () => {},
+      close: async () => { events.push(`close ${revision}`); },
+    }),
+  });
+  const lifecycle = createProviderLifecycle((name: string) => ({
+    name,
+    start: (port: number) => { events.push(`start ${name} on ${port}`); },
+    close: async () => { events.push(`close ${name}`); },
+  }));
+  const together = { config: {}, deps: upstream, create: (): ProviderHandler => ({
+    handleMessages: async () => undefined, handleCountTokens: () => {},
+  }) };
+  return { events, lifecycle, spec, together };
+}
+
+it("keeps each shared instance open until the last generation releases it", async () => {
+  const { events, lifecycle, spec, together } = fixture();
+  const a = value(lifecycle.replace({ kimi: spec(1), gemini: spec(2), together: spec(3) }));
+  const releaseA = a.acquire();
+  const b = value(lifecycle.replace({ kimi: spec(1), gemini: spec(2, {}), together: spec(4) }));
+  const releaseB = b.acquire();
+  assert.equal(b.providers.kimi, a.providers.kimi);
+  assert.notEqual(b.providers.gemini, a.providers.gemini);
+  assert.notEqual(b.providers.together, a.providers.together);
+  value(lifecycle.replace({ kimi: spec(5), together }));
+
+  await setImmediate();
+  assert.deepEqual(events, []);
+  releaseA();
+  releaseA();
+  await setImmediate();
+  assert.deepEqual(events, ["close 2", "close 3"]);
+  releaseB();
+  await setImmediate();
+  assert.deepEqual(events, ["close 2", "close 3", "close 1", "close 2", "close 4"]);
+  await lifecycle.shutdown();
+  assert.deepEqual(events, ["close 2", "close 3", "close 1", "close 2", "close 4", "close 5"]);
+});
+
+it("keeps Cursor outside the cap and defers a replacement until a retired instance closes", async () => {
+  const { events, lifecycle, spec, together } = fixture();
+  const replace = (revision: number, cursor?: string) => lifecycle.replace({ kimi: spec(revision), together }, cursor);
+  const releases = Array.from({ length: 33 }, (_, i) => value(replace(i)).acquire());
+  assert.deepEqual(replace(33, "Cursor"), err("deferred"));
+  assert.equal(lifecycle.cursor, undefined);
+  lifecycle.listen(3159);
+  value(replace(32, "Cursor"));
+  const cursor = lifecycle.cursor;
+  assert.ok(cursor);
+  value(replace(32));
+  assert.equal(lifecycle.cursor, cursor);
+  value(replace(32, "unused"));
+  assert.equal(lifecycle.cursor, cursor);
+  assert.deepEqual(events, ["start Cursor on 3159"]);
+
+  const release = releases[0];
+  assert.ok(release);
+  release();
+  assert.deepEqual(replace(33), err("deferred"), "a close in progress still counts");
+  await setImmediate();
+  assert.deepEqual(events, ["start Cursor on 3159", "close 0"]);
+  value(replace(33));
+  const close = lifecycle.shutdown();
+  assert.equal(lifecycle.shutdown(), close);
+  await close;
+  for (const release of releases) release();
+  assert.deepEqual(events.sort(), ["start Cursor on 3159", "close Cursor",
+    ...Array.from({ length: 34 }, (_, i) => `close ${i}`)].sort());
+  assert.deepEqual(replace(33, "after shutdown"), err("deferred"));
+});
+
+function parsed(input: object): LoadConfigResult {
+  const result = loadConfig({ configPath: "fixture.json", globalConfigPath: false, env: {}, readFile: () => JSON.stringify(input) });
+  assert.ok(result.ok);
+  return result.value;
+}
+
+it("starts Cursor on the owned port at first turn-on and keeps its record through removal", async (t) => {
+  const stateDir = await mkdtemp(join(tmpdir(), "provider-lifecycle-"));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const first = parsed({});
+  const events: string[] = [];
+  const preparedPorts: number[] = [];
+  let workspacePreparations = 0;
+  const built = buildTestDeps(first.config, { log: (_level, event) => events.push(event) }, {
+    providerDeps: { cursor: {
+      prepare: async (port) => {
+        preparedPorts.push(port);
+        return ok({ stateDir, runnerFor: () => ({ start: () => assert.fail("count must not run a child") }) });
+      },
+      prepareWorkspaces: (...args: Parameters<typeof prepareCursorWorkspaces>) => {
+        workspacePreparations++;
+        return prepareCursorWorkspaces(...args);
+      },
+    } },
+  });
+  assert.ok(built.ok);
+  const deps = built.value;
+  let snapshot = deps.initialSnapshot;
+  let previousFile = first;
+  const reload = (cursor: object | undefined) => {
+    const candidate = parsed({ providers: { cursor } });
+    const result = deps.buildReloadSnapshot(candidate, previousFile, snapshot);
+    assert.ok(result.ok);
+    previousFile = candidate;
+    return snapshot = result.value;
+  };
+  const identity = { pid: 7234, nonce: "synthetic-nonce" };
+  const server = createProxyServer({ ...deps, identity }, () => snapshot);
+  server.setTimeout(3000);
+  t.after(async () => {
+    await deps.shutdownProviders();
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections();
+    });
+  });
+  assert.ok((await listenServer(server, 0, "127.0.0.1")).ok);
+  const address = server.address();
+  assert.ok(address !== null && typeof address === "object");
+  const url = `http://127.0.0.1:${address.port}`;
+  const count = async () => {
+    const reply = await fetch(`${url}/v1/messages/count_tokens`, {
+      method: "POST", signal: AbortSignal.timeout(3000), headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "cursor:composer-2.5", messages: [{ role: "user", content: "Count this." }] }),
+    });
+    await reply.text();
+    return reply.status;
+  };
+
+  const invalid = parsed({ anthropic: { baseUrl: "https://different.invalid" }, providers: { cursor: {} } });
+  assert.deepEqual(deps.buildReloadSnapshot(invalid, first, snapshot), err("host"));
+  assert.deepEqual(preparedPorts, []);
+  const on = reload({ maxConcurrentRuns: 1, allowPaidModels: false });
+  assert.equal(await count(), 200);
+  assert.deepEqual(preparedPorts, [address.port]);
+  assert.equal(workspacePreparations, 1);
+  reload(undefined);
+  assert.equal(await count(), 400);
+  assert.deepEqual(events.filter(event => event === "config_restart_required"), []);
+
+  const again = reload({ maxConcurrentRuns: 2, binaryPath: "/unused/fixture", allowPaidModels: true });
+  assert.equal(await count(), 200);
+  assert.equal(again.providers.cursor.close, on.providers.cursor.close);
+  assert.equal(again.config.providers.cursor.maxConcurrentRuns, 1);
+  assert.equal(again.config.providers.cursor.binaryPath, undefined);
+  assert.equal(again.config.providers.cursor.allowPaidModels, true);
+  assert.deepEqual(preparedPorts, [address.port]);
+  assert.equal(workspacePreparations, 1);
+  assert.deepEqual(events.filter(event => event === "config_restart_required"), ["config_restart_required"]);
+  const health = await fetch(`${url}/__subswitch/health`, { signal: AbortSignal.timeout(3000) });
+  const body: unknown = await health.json();
+  assert.ok(typeof body === "object" && body !== null);
+  assert.ok("pid" in body && "nonce" in body);
+  assert.equal(body.pid, 7234);
+  assert.equal(body.nonce, "synthetic-nonce");
+
+  reload(undefined);
+  const closed = deps.shutdownProviders();
+  assert.equal(deps.shutdownProviders(), closed);
+  await closed;
+  snapshot = again; // Use the view of the record that was not in the last published snapshot.
+  assert.equal(await count(), 503);
+});
+
+it("pins the snapshot after the Host gate and releases it once when an upload disconnects", { timeout: 5000 }, async (t) => {
+  const deps = value(buildTestDeps(parsed({}).config, noopLogger));
+  const trace = new EventEmitter();
+  const events: string[] = [];
+  const server = createProxyServer(deps, () => ({
+    ...deps.initialSnapshot,
+    acquireProviders: () => {
+      const release = deps.initialSnapshot.acquireProviders();
+      events.push("acquire");
+      trace.emit("acquire");
+      return () => { release(); events.push("release"); };
+    },
+  }));
+  t.after(async () => {
+    await deps.shutdownProviders();
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections();
+    });
+  });
+  server.setTimeout(3000);
+  assert.ok((await listenServer(server, 0, "127.0.0.1")).ok);
+  const address = server.address();
+  assert.ok(address !== null && typeof address === "object");
+  const url = `http://127.0.0.1:${address.port}`;
+  const signal = AbortSignal.timeout(3000);
+  // Node's HTTP client sends only synthetic input to the local test server.
+  const rejected = await fetch(`${url}/__subswitch/health`, { headers: { Origin: "https://different.invalid" }, signal });
+  assert.equal(rejected.status, 403);
+  await rejected.text();
+  assert.deepEqual(events, []);
+
+  const acquired = once(trace, "acquire", { signal });
+  const closed = new Promise<void>((resolve) => server.once("request", (_req, res) => res.once("close", resolve)));
+  const abort = new AbortController();
+  const upload = new ReadableStream<Uint8Array>({ start: (controller) => controller.enqueue(Buffer.from("{")) });
+  const options: RequestInit = { method: "POST", duplex: "half", body: upload, signal: AbortSignal.any([signal, abort.signal]) };
+  const reply = fetch(`${url}/v1/messages`, options);
+  const rejectedUpload = assert.rejects(reply, { name: "AbortError" });
+  await acquired;
+  abort.abort();
+  await rejectedUpload;
+  await closed;
+  assert.deepEqual(events, ["acquire", "release"]);
+});
+
+it("tries each deferred file again but logs its deferral only once", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "provider-lifecycle-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const configPath = join(dir, "config.json");
+  await writeFile(configPath, "{}");
+  const prepared = prepareConfigReload({ paths: [configPath], load: parse => parse({ configPath, env: {} }) });
+  assert.ok(prepared.ok);
+  const events: string[] = [];
+  const attempts: number[] = [];
+  let now = 0;
+  let saturated = true;
+  const get = prepared.value.watch({
+    initialSnapshot: 1, clock: { monotonic: () => now }, logger: { log: (_level, event) => events.push(event) },
+    build: ({ config }) => {
+      attempts.push(config.port);
+      return saturated ? err("deferred" as const) : ok(config.port);
+    },
+  });
+  const check = () => { now += 1000; return get(); };
+
+  await writeFile(configPath, JSON.stringify({ port: 12345 }));
+  assert.equal(check(), 1);
+  assert.equal(check(), 1);
+  await writeFile(configPath, JSON.stringify({ port: 12346 }));
+  assert.equal(check(), 1);
+  assert.deepEqual(attempts, [12345, 12345, 12346]);
+  assert.deepEqual(events, ["config_reload_deferred", "config_reload_deferred"]);
+  saturated = false;
+  assert.equal(check(), 12346);
+  assert.equal(check(), 12346);
+  assert.deepEqual(events, ["config_reload_deferred", "config_reload_deferred", "config_reloaded"]);
+});

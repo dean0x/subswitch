@@ -1,8 +1,16 @@
-// The closed set of Kimi sign-in failures. Each code has one ProxyError kind and client
-// status, fixed text, a hint for the user and one log event. The text names no path and
-// holds no record text, so a reply or a log line can not carry a credential or a local path.
+// Fixed Kimi client errors and their log events. The text names no path and holds no
+// record text, so a reply or a log line can not carry a credential or a local path.
 import type { ProxyError } from "./errors.js";
 import { KIMI_EVENTS } from "./provider-events.js";
+
+export const KIMI_FORCED_TOOL_CHOICE = {
+  code: "forced_tool_choice",
+  event: KIMI_EVENTS.requestRejected,
+  error: {
+    kind: "translate",
+    message: 'The Kimi route does not accept a forced tool choice (tool_choice type "tool").',
+  } satisfies ProxyError,
+} as const;
 
 type KimiEventName = (typeof KIMI_EVENTS)[keyof typeof KIMI_EVENTS];
 
@@ -109,12 +117,13 @@ export const KIMI_ERRORS = {
 } as const satisfies Readonly<Record<string, KimiErrorEntry>>;
 
 export type KimiErrorCode = keyof typeof KIMI_ERRORS;
+export type KimiErrorOrigin = "revoked_record" | "token_reply";
 
 /** A typed Kimi failure. Its message is its code only: no path, no record text, no cause. */
 export class KimiNativeError extends Error {
   override readonly name = "KimiNativeError";
 
-  constructor(readonly code: KimiErrorCode) {
+  constructor(readonly code: KimiErrorCode, readonly revokedRecord = false) {
     super(code);
   }
 }
@@ -124,8 +133,12 @@ export const kimiErrorCodeOf = (error: unknown): KimiErrorCode =>
   error instanceof KimiNativeError ? error.code : "unavailable";
 
 /** The client error for a code: its kind, its status and its fixed text and hint. */
-export const toKimiProxyError = (code: KimiErrorCode): ProxyError => {
+export const toKimiProxyError = (code: KimiErrorCode, origin?: KimiErrorOrigin): ProxyError => {
   const entry: KimiErrorEntry = KIMI_ERRORS[code];
   const message = `${entry.text} ${entry.hint}`;
+  if (code === "credential_missing") return { kind: "auth", message, cause: "credential_missing" };
+  if (code === "reauthorization_required" && origin === "token_reply") {
+    return { kind: "auth", message, cause: "credential_expired" };
+  }
   return entry.kind === "upstream" ? { kind: "upstream", status: entry.status, message } : { kind: entry.kind, message };
 };

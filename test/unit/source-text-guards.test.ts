@@ -22,6 +22,8 @@ import { globSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join, dirname } from "node:path";
 import { homedir } from "node:os";
+import { GEMINI_USER_AGENT } from "../../src/gemini-constants.js";
+import { PROVIDER_IDS } from "../../src/models.js";
 
 const SRC_DIR = join(dirname(fileURLToPath(import.meta.url)), "../../src");
 
@@ -178,6 +180,7 @@ const CHILD_PROCESS_FILES: ReadonlyMap<string, string> = new Map([
   ["server.ts", "the live deps factories build the program runners"],
   ["claude-auth.ts", "the Claude client-ingress store runs the macOS Keychain tool"],
   ["run-action.ts", "run-action starts the client command that the user names"],
+  ["relay-exec.ts", "starts the detached relay and runs launchctl"],
 ]);
 const CHILD_PROCESS_MODULE = /["'](?:node:)?child_process["']/;
 /** The Kimi file store module, and the name of its maker. Only the live Kimi factory may name it. */
@@ -239,14 +242,20 @@ describe("source-text guards: CLI child processes", () => {
 describe("source-text guards: live deps factories", () => {
   it("G2: only server.ts defines a live factory, and only cli.ts and run-action.ts call one", () => {
     const files = globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: SRC_DIR });
-    for (const file of [LIVE_FACTORY_HOME, ...LIVE_FACTORY_CALLERS, ...CHILD_PROCESS_FILES.keys()]) {
+    for (const file of [LIVE_FACTORY_HOME, ...LIVE_FACTORY_CALLERS, "claude-auth.ts", "relay-exec.ts", "relay-service.ts"]) {
       assert.ok(files.includes(file), `The source list must include ${file}`);
     }
     assert.match(readSrc(LIVE_FACTORY_HOME), /export const liveTogetherKeyReaderDeps = /);
     assert.match(readSrc(LIVE_FACTORY_HOME), /export const liveKimiStoreDeps = /);
+    assert.match(readSrc(LIVE_FACTORY_HOME), /export const liveDoctorJsonDeps = /);
     for (const file of files) {
       assert.deepEqual(liveFactoryViolations(file, readSrc(file)), [], `Move the live factory to src/${LIVE_FACTORY_HOME}`);
     }
+  });
+
+  it("G2: the exec module runs the absolute launchctl path without a shell", () => {
+    assert.match(readSrc("relay-service.ts"), /LAUNCHCTL_PATH = "\/bin\/launchctl"/);
+    assert.match(readSrc("relay-exec.ts"), /execFile\(LAUNCHCTL_PATH, \[\.\.\.args\], \{[\s\S]*?shell: false/);
   });
 
   it("G2: only server.ts names the Kimi file store maker outside its own module", () => {
@@ -276,7 +285,11 @@ describe("source-text guards: live deps factories", () => {
       assert.notDeepEqual(liveFactoryViolations("cli.ts", line), [], `The guard must catch: ${line}`);
     }
     const runners = ['import { spawn } from "node:child_process";', "const { execFile } = await import('child_process');"];
-    for (const line of runners) assert.notDeepEqual(liveFactoryViolations("gemini-renewal.ts", line), [], `The guard must catch: ${line}`);
+    for (const line of runners) {
+      assert.deepEqual(liveFactoryViolations("relay-service.ts", line), ["loads node:child_process"]);
+      assert.deepEqual(liveFactoryViolations("relay-exec.ts", line), []);
+      assert.notDeepEqual(liveFactoryViolations("gemini-renewal.ts", line), [], `The guard must catch: ${line}`);
+    }
     assert.notDeepEqual(liveFactoryViolations("doctor.ts", "togetherKeyReader: liveTogetherKeyReaderDeps(),"), [],
       "a file that is not a named caller must not call a live factory");
     const calls = [
@@ -299,6 +312,104 @@ describe("source-text guards: live deps factories", () => {
 const KIMI_FIXTURE_MARKER = /FAKE-KIMI/i;
 const KIMI_TEST_FILE = /(?:^|\/)kimi-[^/]*\.ts$/;
 const THIS_GUARD = "unit/source-text-guards.test.ts";
+const RELAY_CHILD_HELPER = "helpers/relay-child.ts";
+// Literal arrays only. The runCli wrapper takes the array as its first argument.
+const CLI_CHILD_ARRAY = /\b(?:runCli\s*\(|(?:cliChildCommand|runCliChild)\s*\([^,]*,)\s*\[([^\]]*)\](?:\s*\))?/g;
+// Help and version exit before command selection. The unknown option fixture fails in parseArgs.
+const NON_SERVE_ARGS = /^\s*(["'`])(?:--help|--version|--nope)\1\s*,?\s*$/;
+const serveLaunches = (source: string): string[] => [...source.matchAll(CLI_CHILD_ARRAY)]
+  .filter(([, args = ""]) => !NON_SERVE_ARGS.test(args) &&
+    /^\s*(?:$|["'`]-)|(?:^|,)\s*(["'`])serve\1\s*(?:,|$)/.test(args))
+  .map(([call]) => call);
+
+// These exact calls in cli.test.ts fail port validation before bind. Each entry permits one call.
+const CLI_PORT_VALIDATION_CALLS = [
+  'runCli(["serve", "--port", "abc"])', // Reject a non-numeric port.
+  'runCli(["serve", "--port", "abc"])', // Check that the rejection has no ready banner.
+  'runCli(["serve", "--port", "99999"])', // Reject a port above 65535.
+];
+const unexpectedServeLaunches = (file: string, source: string): string[] => {
+  const allowed = file === "integration/cli.test.ts" ? [...CLI_PORT_VALIDATION_CALLS] : [];
+  return serveLaunches(source).filter((call) => {
+    const index = allowed.indexOf(call);
+    if (index < 0) return true;
+    allowed.splice(index, 1);
+    return false;
+  });
+};
+const healthProbe = (source: string): boolean => source.includes("/__subswitch/health") && /\b(?:fetch|get|request)\s*\(/.test(source);
+const RELAY_DETACH_SIGNAL = /\.\s*kill\s*\(|\[\s*["'`]kill["'`]\s*\]/;
+
+describe("source-text guards: relay lifecycle", () => {
+  it("G7: serve launches use the isolated relay child helper", () => {
+    const files = globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: TEST_DIR });
+    assert.ok(files.includes(RELAY_CHILD_HELPER));
+    assert.deepEqual([...files].sort().flatMap((file) =>
+      [RELAY_CHILD_HELPER, THIS_GUARD].includes(file) ? [] :
+        unexpectedServeLaunches(file, readFileSync(join(TEST_DIR, file), "utf8")).map((call) => `${file}: ${call}`)), []);
+  });
+
+  it("G7 positive control: detects direct serve, empty and flag-first arrays", () => {
+    for (const args of ['["serve"]', "['models', 'serve']", "[ ]", '[\n "--port", "42193"]']) {
+      for (const name of ["cliChildCommand", "runCliChild"]) {
+        const call = `${name}(folders, ${args}`;
+        assert.deepEqual(serveLaunches(`${call}, options)`), [call]);
+      }
+    }
+    assert.deepEqual(serveLaunches('runCliChild(folders, ["models", "--json"])'), []);
+  });
+
+  for (const args of ['["serve"]', '[]', '["--verbose"]']) {
+    it(`G7 positive control: detects runCli(${args})`, () => {
+      const call = `runCli(${args})`;
+      assert.deepEqual(unexpectedServeLaunches("integration/cli.test.ts", call), [call]);
+    });
+  }
+
+  it("G8: only the record module probes health for the relay lifecycle", () => {
+    const files = globSync("**/relay-*.{ts,mts,cts,js,mjs,cjs}", { cwd: SRC_DIR });
+    assert.ok(files.includes("relay-record.ts") && files.includes("relay-log.ts"));
+    assert.ok(healthProbe(readSrc("relay-record.ts")), "The guard must find the owner probe");
+    assert.deepEqual(files.filter((file) => file !== "relay-record.ts" && healthProbe(readSrc(file))), []);
+  });
+
+  it("G9: relay detach sends no signal and only relay exec can load child_process", () => {
+    assert.match('process.kill(pid, "SIGTERM");', RELAY_DETACH_SIGNAL);
+    const exec = readSrc("relay-exec.ts");
+    assert.match(exec, CHILD_PROCESS_MODULE);
+    assert.match(CHILD_PROCESS_FILES.get("relay-exec.ts") ?? "", /detached relay.*launchctl/);
+    assert.deepEqual(liveFactoryViolations("relay-detach.ts", exec), ["loads node:child_process"]);
+    assert.deepEqual(liveFactoryViolations("relay-exec.ts", exec), []);
+    const files = globSync("**/relay-detach.{ts,mts,cts,js,mjs,cjs}", { cwd: SRC_DIR });
+    assert.ok(files.includes("relay-detach.ts"));
+    for (const file of files) {
+      assert.doesNotMatch(readSrc(file), RELAY_DETACH_SIGNAL, `src/${file} must not send signals`);
+    }
+  });
+});
+
+describe("source-text guards: model redirects", () => {
+  it("G10: each provider leg declares a PROVIDER-ISOLATION test", () => {
+    for (const id of PROVIDER_IDS) {
+      const file = `integration/${id}-leg.test.ts`;
+      assert.match(readFileSync(join(TEST_DIR, file), "utf8"),
+        /^\s*(?:it|test)\(\s*["'`]PROVIDER-ISOLATION\b/m,
+        `test/${file} must declare a PROVIDER-ISOLATION test`);
+    }
+  });
+
+  for (const file of ["model-redirect.ts", "model-fallback.ts", "fallback-plan.ts"]) {
+    it(`G11: ${file} names no provider id literal`, () => {
+      const source = readSrc(file);
+      for (const id of PROVIDER_IDS) {
+        for (const quote of ['"', "'", "`"]) {
+          assert.ok(!source.includes(`${quote}${id}${quote}`) && !source.includes(`${quote}${id}:`),
+            `src/${file} must not name ${id} as a literal`);
+        }
+      }
+    });
+  }
+});
 
 describe("source-text guards: provider fixtures", () => {
   it("G4: only Kimi-named test files hold a marked Kimi fixture", () => {
@@ -321,6 +432,89 @@ describe("source-text guards: provider fixtures", () => {
   }
 });
 
+const CURSOR_TEST_FILE = /(?:^|\/)cursor-[^/]*\.ts$/;
+// The shared exec recorder names the executable, not its fixture data.
+const CURSOR_FIXTURE_MARKER = /FAKE-CURSOR/i;
+const misplacedCursorFixture = (file: string, source: string): boolean =>
+  file !== THIS_GUARD && !CURSOR_TEST_FILE.test(file) && CURSOR_FIXTURE_MARKER.test(
+    file === "helpers/deny-exec-file.ts" ? source.replace('"fake-cursor-agent"', "") : source);
+
+const CURSOR_MCP_ENTRY = "cursor-mcp.ts";
+const CURSOR_MCP_IMPORT = /\b(?:from\s*|import\s*|(?:import|require|getBuiltinModule)\s*\(\s*)(["'`])([^"'`]+)\1/g;
+const CURSOR_MCP_ALLOWED = new Set(["node:fs", "node:fs/promises", "node:path", "./cursor-mcp.js"]);
+const CURSOR_RUNNER_MAKER = /\bcreateCursorRunner\b/;
+const cursorSourceViolations = (file: string, source: string): string[] => {
+  const violations: string[] = [];
+  if (/(?:^|\/)cursor-[^/]*\.[cm]?[jt]s$/.test(file) && CHILD_PROCESS_MODULE.test(source)) {
+    violations.push("loads node:child_process");
+  }
+  if (file === CURSOR_MCP_ENTRY) {
+    for (const [, , name] of source.matchAll(CURSOR_MCP_IMPORT)) {
+      if (name === undefined || !CURSOR_MCP_ALLOWED.has(name)) violations.push("loads a module outside the MCP import list");
+    }
+  }
+  if (file !== LIVE_FACTORY_HOME && file !== "cursor-runner.ts" && CURSOR_RUNNER_MAKER.test(source)) {
+    violations.push("builds a Cursor runner outside server.ts");
+  }
+  return violations;
+};
+const forbiddenCursorFlag = (source: string): boolean => /--(?:force|yolo|approve-mcps)\b/.test(source);
+const liveCheckHasOverride = (source: string): boolean => CLIENT_VARIABLE.test(source);
+
+it("G4: only Cursor-named test files hold marked Cursor fixtures", () => {
+  const files = globSync("**/*.{ts,mts,cts,js,mjs,cjs,json,sse}", { cwd: TEST_DIR });
+  assert.match(readFileSync(join(TEST_DIR, "fixtures/cursor-events.ts"), "utf8"), CURSOR_FIXTURE_MARKER);
+  assert.deepEqual(files.filter((file) => misplacedCursorFixture(file, readFileSync(join(TEST_DIR, file), "utf8"))), []);
+});
+
+it("limits Cursor module loads, runner factories and CLI flags in source", () => {
+  const files = globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: SRC_DIR });
+  for (const file of ["cursor-runner.ts", CURSOR_MCP_ENTRY, LIVE_FACTORY_HOME]) assert.ok(files.includes(file));
+  assert.match(readSrc(LIVE_FACTORY_HOME), CURSOR_RUNNER_MAKER);
+  for (const file of files) {
+    const source = readSrc(file);
+    assert.deepEqual(cursorSourceViolations(file, source), [], file);
+    assert.equal(forbiddenCursorFlag(source), false, file);
+  }
+});
+
+it("G4 control: catches a marked Cursor fixture in a shared file", () => {
+  assert.equal(misplacedCursorFixture("integration/shared.test.ts", "// fake-cursor fixture"), true);
+  assert.equal(misplacedCursorFixture("cursor/shared.test.ts", "FAKE-CURSOR"), true);
+  assert.equal(misplacedCursorFixture("fixtures/cursor-events.ts", "// FAKE-CURSOR"), false);
+  assert.equal(misplacedCursorFixture("helpers/deny-exec-file.ts", '"fake-cursor-agent"'), false);
+});
+
+it("Cursor source control catches child_process loads", () => {
+  for (const sample of ['import { spawn } from "node:child_process";', "const child = await import('child_process');",
+    'const child = require("node:child_process");', 'export { spawn } from "node:child_process";',
+    'process.getBuiltinModule("node:child_process");']) {
+    assert.deepEqual(cursorSourceViolations("cursor-runner.ts", sample), ["loads node:child_process"], sample);
+  }
+});
+
+it("Cursor MCP control catches each load outside the import list", () => {
+  for (const sample of ['import "./config.js";', 'const deps = await import("./config.js");',
+    'const deps = require("./config.js");', 'export * from "./config.js";', 'import module = require("pkg");']) {
+    assert.notDeepEqual(cursorSourceViolations("cursor-mcp.ts", sample), [], sample);
+  }
+  assert.deepEqual(cursorSourceViolations("cursor-mcp.ts", 'import { open } from "node:fs/promises";'), []);
+});
+
+it("Cursor runner control catches factories outside server.ts", () => {
+  assert.notDeepEqual(cursorSourceViolations("cli.ts", "const runner = createCursorRunner(path, folders, io);"), []);
+});
+
+it("Cursor flag control catches all three forbidden flag literals", () => {
+  for (const flag of ["--force", "--yolo", "--approve-mcps"]) {
+    assert.equal(forbiddenCursorFlag(`args.push(${JSON.stringify(flag)})`), true, flag);
+  }
+});
+
+it("G5 Cursor control catches a Claude Code override", () => {
+  assert.equal(liveCheckHasOverride("env.ANTHROPIC_BASE_URL = base;"), true);
+});
+
 it("uses execFile with no shell for the Together Keychain read", () => {
   const reader = readSrc("together-auth.ts");
   const factory = readSrc("server.ts");
@@ -331,22 +525,102 @@ it("uses execFile with no shell for the Together Keychain read", () => {
   }
 });
 
-// G5: the Kimi live check never sets the Claude Code base URL or sign-in variables.
-// `run-action` sets the base URL for its own child. The live run uses the sign-in
-// that Claude Code already has.
+// G7: wire Gemini's live reader and transport only at the composition root.
+const GEMINI_MODULE = /(?:^|\/)gemini-[^/]+\.ts$/;
+const GEMINI_LIVE_CALL = /\b(?:createKeychainReader\s*\(|(?:globalThis\s*\.\s*)?fetch\s*\(|node:(?:http|https|http2|net|tls)\b)/;
+const KEYCHAIN_MUTATION = /\b(?:add|delete|update)-(?:generic|internet)-password\b/;
+const GEMINI_GRANT = /\bclient[_-]?secret\b|\bgrant[_-]?type\b/i;
+
+it("G7: only server.ts wires the live Gemini reader and fetch", () => {
+  const source = readSrc(LIVE_FACTORY_HOME);
+  assert.match(source, /export const liveGeminiDeps = /);
+  assert.match(source, /reader: createKeychainReader\(/);
+  assert.match(source, /fetch: liveGeminiFetch/);
+  const files = globSync("**/*.ts", { cwd: SRC_DIR }).filter((file) => GEMINI_MODULE.test(file));
+  assert.ok(files.includes("gemini-auth.ts") && files.includes("gemini-handler.ts"));
+  for (const file of files) {
+    assert.doesNotMatch(readSrc(file), GEMINI_LIVE_CALL, `Inject the Gemini reader and transport in ${file}`);
+  }
+  for (const text of ['createKeychainReader(deps)', 'fetch(url)', 'globalThis.fetch(url)', 'import https from "node:https"']) {
+    assert.match(text, GEMINI_LIVE_CALL);
+  }
+});
+
+it("G7: Gemini source has no Keychain mutations, client secrets or refresh grants", () => {
+  const files = globSync("**/*.ts", { cwd: SRC_DIR }).filter((file) => GEMINI_MODULE.test(file));
+  assert.ok(files.includes("gemini-auth.ts"));
+  for (const file of [...files, "keychain-read.ts"]) {
+    assert.doesNotMatch(readSrc(file), KEYCHAIN_MUTATION, file);
+    assert.doesNotMatch(readSrc(file), GEMINI_GRANT, file);
+  }
+  for (const verb of ["add", "delete", "update"]) assert.match(`${verb}-generic-password`, KEYCHAIN_MUTATION);
+  assert.match('client_secret: "fixture"', GEMINI_GRANT);
+  assert.match('grant_type: "refresh_token"', GEMINI_GRANT);
+  assert.doesNotMatch("refresh_token: z.string()", GEMINI_GRANT);
+});
+
+it("uses the User-Agent from the agy 1.5.20 capture", () => {
+  assert.equal(GEMINI_USER_AGENT,
+    "antigravity/cli/1.5.20 (aidev_client; os_type=darwin; arch=arm64; cl=1031873201; auth_method=consumer)");
+});
+
+it("TP-98: source files and current docs omit the Gemini terms sentence", () => {
+  const prefix = "Google's terms do not allow third-party tools";
+  const files = globSync([
+    "{src,e2e,scripts}/**/*.{ts,mts,cts,js,mjs,cjs,sh}",
+    "*.md", "{docs,e2e,.github,.devflow/features,.release,.claude}/**/*.md",
+  ], { cwd: REPO_DIR });
+  assert.ok(files.includes("src/gemini-constants.ts") && files.includes("README.md"));
+  assert.deepEqual(files.filter((file) => {
+    const text = readRepo(file);
+    const currentText = file === "CHANGELOG.md" ? text.split(/^## \[\d/m, 1)[0] ?? "" : text;
+    return currentText.includes(prefix);
+  }), []);
+});
+
+it("TP-98: the README Gemini section states what data goes to Google", () => {
+  const section = readRepo("README.md").split("\n## Gemini (agy sign-in)\n")[1]?.split("\n## ")[0] ?? "";
+  assert.ok(section.split("\n").includes(
+    "Each Gemini request sends the conversation to Google: the system prompt, the messages, the tool definitions and the tool results. Google's terms and data policies apply to this data.",
+  ));
+});
+
+// G5: only the Cursor native child receives the loopback URL and in-memory admission value.
 const REPO_DIR = join(SRC_DIR, "..");
-const LIVE_CHECK = "e2e/gates/kimi-live-check.ts";
+const LIVE_CHECKS = ["e2e/gates/kimi-live-check.ts", "e2e/gates/gemini-live-check.ts", "e2e/gates/cursor-live-check.ts",
+  "e2e/gates/live-check-shared.ts"];
+const LIVE_CHECK_FILES = ["e2e/gates/kimi-live-*", "e2e/gates/gemini-live-*", "e2e/gates/cursor-live-*", "e2e/gates/live-check-shared.ts"];
 const CLIENT_VARIABLE = /\b(?:ANTHROPIC_BASE_URL|CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)\b/;
 /** An object key, a property or index assignment, or a shell prefix that sets one of these variables. */
 const CLIENT_VARIABLE_SET = /\b(?:ANTHROPIC_BASE_URL|CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)["'`]?\]?\s*(?::|=(?!=))/;
 const readRepo = (name: string): string => readFileSync(join(REPO_DIR, name), "utf8");
 
-describe("source-text guards: the Kimi live check", () => {
-  it("G5: the live check names no Claude Code override variable, and no Kimi live file sets one", () => {
-    assert.doesNotMatch(readRepo(LIVE_CHECK), CLIENT_VARIABLE);
-    const files = globSync("e2e/gates/kimi-live-*", { cwd: REPO_DIR });
-    assert.ok(files.includes(LIVE_CHECK) && files.length > 1, "The search must find the live check and its fake client");
-    assert.deepEqual(files.filter((file) => CLIENT_VARIABLE_SET.test(readRepo(file))), []);
+it("the package smoke script isolates both serve calls and checks normal exit", () => {
+  const script = readRepo("scripts/smoke-tarball.sh");
+  const serves = script.replaceAll("\\\n", "").split("\n")
+    .filter((line) => line.endsWith("node_modules/.bin/subswitch serve &"));
+  assert.equal(serves.length, 2);
+  for (const line of serves) {
+    assert.match(line, /(?:^| )HOME="\$\{TMPDIR_INSTALL\}(?:\/[^" ]+)?" /);
+    assert.match(line, /(?:^| )XDG_CACHE_HOME="\$\{TMPDIR_INSTALL\}\/[^" ]+" /);
+  }
+  assert.match(script, /^set -euo pipefail$/m);
+  assert.match(script, /^kill "\$\{SERVE_PID\}"\nwait "\$\{SERVE_PID\}"$/m);
+});
+
+describe("source-text guards: live checks", () => {
+  it("G5: only the Cursor native child gets a loopback URL and its admission value", () => {
+    const cursor = "e2e/gates/cursor-live-check.ts";
+    const files = globSync(LIVE_CHECK_FILES, { cwd: REPO_DIR });
+    for (const file of [...LIVE_CHECKS, "e2e/gates/kimi-live-fake-client.mjs", "e2e/gates/gemini-live-fake-client.ts",
+      "e2e/gates/cursor-live-fake-client.ts"]) {
+      assert.ok(files.includes(file), `The search must find ${file}`);
+    }
+    const childEnv = /env: \{ PATH: process\.env\["PATH"\], HOME: clientHome, CLAUDE_CONFIG_DIR: clientConfig,\s+\.\.\.claudeClientEnv\(MAX_OUTPUT_TOKENS\), ANTHROPIC_BASE_URL: `http:\/\/127\.0\.0\.1:\$\{address\.port\}`,\s+ANTHROPIC_AUTH_TOKEN: session\.key \}/;
+    assert.match(readRepo(cursor), childEnv);
+    const checked = (file: string): string => file === cursor ? readRepo(file).replace(childEnv, "") : readRepo(file);
+    assert.deepEqual(LIVE_CHECKS.filter((file) => liveCheckHasOverride(checked(file))), []);
+    assert.deepEqual(files.filter((file) => CLIENT_VARIABLE_SET.test(checked(file))), []);
   });
 
   it("G5 positive control: the pattern finds each way to set a variable, and not a read", () => {
@@ -368,12 +642,11 @@ describe("source-text guards: the Kimi live check", () => {
   }
 });
 
-// G6: the public docs, the source and the Kimi check files hold no local text: no home
-// folder path, no workspace id and no path of a private planning folder. The paths of this
-// machine (its home folder and the folder that holds this repo) are checked as values too.
-const PUBLIC_TEXT = ["*.md", "e2e/**/*.md", "src/**/*.{ts,mts,cts,js,mjs,cjs}", "e2e/gates/kimi-*"];
+// G6: Public text must not hold home paths, workspace IDs or private plan paths.
+const CLI_KNOWLEDGE = ".devflow/features/cli-ux/KNOWLEDGE.md";
+const PUBLIC_TEXT = ["*.md", "e2e/**/*.md", "src/**/*.{ts,mts,cts,js,mjs,cjs}", ...LIVE_CHECK_FILES, CLI_KNOWLEDGE];
 const PRIVATE_SHAPES: readonly RegExp[] = [
-  /\/(?:Users|home)\/[A-Za-z0-9._-]+\//,
+  /\/(?:Users|home)\/[A-Za-z0-9._-]+/,
   /\b[A-Za-z]:\\{1,2}Users\\{1,2}[A-Za-z0-9._-]+/,
   /\bwrkspc_[A-Za-z0-9]/,
   /\.devflow\/docs\/lanes\//,
@@ -386,25 +659,116 @@ const privateText = (text: string, paths: readonly string[] = machinePaths()): b
   PRIVATE_SHAPES.some((shape) => shape.test(text)) || paths.some((path) => text.includes(path));
 
 describe("source-text guards: public text", () => {
-  it("G6: no public doc, source file or Kimi check file holds local text", () => {
+  it("G6: no public doc, source file or live check file holds local text", () => {
     const files = globSync(PUBLIC_TEXT, { cwd: REPO_DIR });
-    for (const name of ["README.md", "SECURITY.md", "CHANGELOG.md", "src/kimi-native-auth.ts", LIVE_CHECK]) {
+    for (const name of ["README.md", "SECURITY.md", "CHANGELOG.md", CLI_KNOWLEDGE,
+      "src/cli.ts", "src/logger.ts", "src/server.ts", "src/relay-detach.ts", "src/relay-exec.ts", "src/relay-log.ts",
+      "src/relay-record.ts", "src/relay-service.ts", "src/relay-stop.ts", "src/kimi-native-auth.ts", ...LIVE_CHECKS]) {
       assert.ok(files.includes(name), `The search must find ${name}`);
     }
     assert.deepEqual(files.filter((file) => privateText(readRepo(file))), [], "Remove the local text from these files");
   });
 
   it("G6 positive control: each shape and each machine path is found", () => {
-    for (const text of ["see /Users/someone/project", "in /home/someone/repo", "C:\\Users\\someone", "wrkspc_01ABC",
+    for (const text of ["see /Users/someone/project", "see /Users/someone", "in /home/someone/repo", "C:\\Users\\someone", "wrkspc_01ABC",
       "notes in .devflow/docs/lanes/plan.md", "the .orchestrator folder", `${homedir()}/project`, `${dirname(REPO_DIR)}/other`]) {
       assert.equal(privateText(text), true, text);
     }
-    for (const text of ["~/.kimi-code/credentials", ".devflow/docs/usability/run/", "$HOME/.config/subswitch/config.json", "/home/<user>/.cache"]) {
+    for (const text of ["~/.kimi-code/credentials", "~/Library/LaunchAgents/com.subswitch.relay.plist",
+      ".devflow/docs/usability/run/", "$HOME/.config/subswitch/config.json", "/home/<user>/.cache"]) {
       assert.equal(privateText(text), false, text);
     }
     // A machine path that no shape matches is found only through the machine path values.
     assert.equal(privateText("built in /srv/build/work/x", ["/srv/build"]), true);
     assert.equal(privateText("built in /srv/build/work/x", []), false);
     assert.ok(machinePaths().includes(dirname(REPO_DIR)) || dirname(REPO_DIR).split("/").filter(Boolean).length < 2);
+  });
+});
+
+// G12: each assert.ok or assert call in src/ and e2e/gates gives a fixed message.
+//
+//   Background: without a message, Node 22.15 makes the assert.ok message from the source text.
+//   It reads the file at the stack position and parses it again and again with acorn. For the Cursor
+//   fake client, which tsx runs, this parse did not end within 30 s, so the client did not exit and the
+//   byte-cap dry run timed out on Node 22.15.0 in CI. Node 22.22 and 24.22 do not parse the file.
+//   The package supports Node ^22.15.0, so a failed product assert without a message can stop the relay
+//   for users on that version.
+//
+//   Mutation that proves it: remove the message from one assert call in src/ or a gate file and this
+//   test goes RED. Put the message back and it returns GREEN.
+const ASSERT_CALL = /(?<![\w$.])assert(?:\.ok)?\s*\(/g;
+const OPENERS: Readonly<Record<string, string>> = { "(": ")", "[": "]", "{": "}" };
+/** A "/" after one of these characters (or at the start) opens a regex literal, not a division. */
+const REGEX_PREFIX = /[(,=:[!&|?{};]$|^$/;
+
+/** The index of the last character of the string, template or regex literal that starts at `start`. */
+const literalEnd = (text: string, start: number): number => {
+  const quote = text[start];
+  let inClass = false;
+  for (let i = start + 1; i < text.length; i++) {
+    const char = text[i];
+    if (char === "\\") { i++; continue; }
+    if (quote === "/") {
+      if (char === "[") inClass = true;
+      else if (char === "]") inClass = false;
+      else if (char === "/" && !inClass) return i;
+      continue;
+    }
+    if (char === quote) return i;
+  }
+  return text.length;
+};
+
+/** True when the call whose "(" is at `open` has two or more non-empty top-level arguments; undefined when it does not close. */
+const hasMessage = (text: string, open: number): boolean | undefined => {
+  const closers: string[] = [];
+  let args = 0;
+  let filled = false;
+  for (let i = open; i < text.length; i++) {
+    const char = text[i] ?? "";
+    const next = text[i + 1];
+    if (char === "/" && next === "/") { i = text.indexOf("\n", i); if (i < 0) return undefined; continue; }
+    if (char === "/" && next === "*") { i = text.indexOf("*/", i + 2) + 1; if (i <= 0) return undefined; continue; }
+    if (closers.length === 1 && char === ",") { if (filled) args++; filled = false; continue; }
+    if (closers.length === 1 && char === ")") return args + (filled ? 1 : 0) >= 2;
+    if (i > open && char.trim() !== "") filled = true;
+    if (char === '"' || char === "'" || char === "`" ||
+      (char === "/" && REGEX_PREFIX.test(text.slice(open, i).trimEnd().slice(-1)))) {
+      i = literalEnd(text, i);
+      continue;
+    }
+    const closer = OPENERS[char];
+    if (closer !== undefined) closers.push(closer);
+    else if (char === closers.at(-1)) closers.pop();
+  }
+  return undefined;
+};
+
+/** The line numbers of the assert.ok or assert calls in `text` that give no message or do not close. */
+const assertsWithoutMessage = (text: string): number[] => [...text.matchAll(ASSERT_CALL)]
+  .filter((match) => hasMessage(text, match.index + match[0].length - 1) !== true)
+  .map((match) => text.slice(0, match.index).split("\n").length);
+
+describe("source-text guards: assert messages", () => {
+  it("G12: each assert.ok call in src/ and e2e/gates gives a fixed message", () => {
+    const files = globSync(["src/**/*.{ts,mts,cts,js,mjs,cjs}", "e2e/gates/**/*.{ts,mts,cts,js,mjs,cjs}"], { cwd: REPO_DIR });
+    for (const [file, calls] of [["e2e/gates/cursor-live-fake-client.ts", 8], ["src/reasoning-cache.ts", 5]] as const) {
+      assert.ok(files.includes(file), `The search must find ${file}`);
+      assert.ok([...readRepo(file).matchAll(ASSERT_CALL)].length >= calls, `The scan must find the assert calls in ${file}`);
+    }
+    const found = files.flatMap((file) => assertsWithoutMessage(readRepo(file)).map((line) => `${file}:${line}`));
+    assert.deepEqual(found, [], "Give each of these assert.ok calls a fixed message");
+  });
+
+  it("G12 positive control: the scan finds a call without a message and accepts a call with one", () => {
+    for (const text of ["assert.ok(a);", "assert(a && b);", "assert.ok(f(a, b));", "assert.ok(/^\\d{1,5}$/.test(x));",
+      'assert.ok(s.includes("a, b"));', "assert.ok(`${a}, ${b}`);", "assert.ok([a, b].includes(c));", "assert.ok(a,);",
+      "assert.ok(a // why, not a message\n);", "assert.ok(a"]) {
+      assert.deepEqual(assertsWithoutMessage(text), [1], text);
+    }
+    for (const text of ['assert.ok(a, "m");', 'assert(a && b, "m");', 'assert.ok(/\\(/.test(x), "m");', "assert.ok(f(a, b), `m`);",
+      'assert.ok(\n  a,\n  "m",\n);', 'assert.ok(x / 2 > 1, "m");', 'assert.equal(a, b); notassert(a); x.assert(a);']) {
+      assert.deepEqual(assertsWithoutMessage(text), [], text);
+    }
   });
 });

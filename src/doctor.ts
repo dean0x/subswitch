@@ -2,15 +2,22 @@ import tls from "node:tls";
 import { readdir, readFile as fsReadFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve as pathResolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { createColors } from "picocolors";
+import { formatRedirectRule } from "./cli-report.js";
 import {
-  aliasesByProvider, codexCredentialFor, kimiCredentialFor, providerConfigFor, withCredential,
-  type CodexProviderConfig, type Config, type CredentialKindTable, type KimiProviderConfig, type ProviderConfigs,
-  type TogetherProviderConfig,
+  aliasesByProvider, codexCredentialFor, geminiRuntimeConfigFor, kimiCredentialFor, providerConfigFor, withCredential,
+  type CodexProviderConfig, type Config, type CredentialKindTable, type CursorProviderConfig, type KimiProviderConfig, type ProviderConfigs,
+  type ProviderRuntimeConfig, type TogetherProviderConfig,
 } from "./config.js";
+import { createKeychainReader, type KeychainReaderDeps, type KeychainReadError } from "./keychain-read.js";
+import { GEMINI_USER_AGENT } from "./gemini-constants.js";
 import { inspectAuthFile, type AuthInspection } from "./codex-auth.js";
+import { buildRedirectTable, redirectSummary, RedirectSummarySchema, redirectTargets, type RedirectTable } from "./model-redirect.js";
 import { isPlainObject } from "./plain-object.js";
-import { MODEL_REGISTRY, buildRoutingTable, formatModelsReport, PROVIDER_IDS, type ProviderId } from "./models.js";
+import { readBoundedBody } from "./provider-transport.js";
+import { requestLoopbackHealth } from "./relay-record.js";
+import { MODEL_REGISTRY, buildRoutingTable, formatModelsReport, isReservedAnthropicName, PROVIDER_IDS, type ProviderId } from "./models.js";
 import { err, ok, type Result } from "./result.js";
 import { createTogetherKeyReader, togetherKeyHintFor, type TogetherKeyReaderDeps } from "./together-auth.js";
 import { checkAgentModels } from "./agent-scan.js";
@@ -18,6 +25,11 @@ import { redactCredentials } from "./errors.js";
 import { KIMI_ERRORS, kimiErrorCodeOf, type KimiErrorCode } from "./kimi-errors.js";
 import { kimiRenewalDue, type KimiStoreDeps } from "./kimi-native-auth.js";
 import type { KimiTokenRecord } from "./kimi-native-store.js";
+import { CURSOR_ERRORS, type CursorErrorCode } from "./cursor-errors.js";
+import { CURSOR_POOL_MODEL_IDS } from "./cursor-models.js";
+import { readCursorCommandOutput, readCursorModels, type CursorRunner } from "./cursor-runner.js";
+
+type KeychainProbe = Pick<ReturnType<typeof createKeychainReader>, "probe">;
 
 // ---------------------------------------------------------------------------
 // Per-provider auth inspection: neutral row types
@@ -64,7 +76,27 @@ export type DoctorAuthInspection =
   | {
       readonly kind: "api-key";
       readonly key: { readonly kind: "present"; readonly source: string } | { readonly kind: "missing" | "malformed" | "aborted" };
-    };
+    }
+  | {
+      readonly kind: "native-keychain";
+      readonly loginCommand: string;
+      readonly result: Result<{ readonly modifiedAtMs: number }, KeychainReadError | "probe_unavailable">;
+    }
+  | { readonly kind: "cli-signin"; readonly check: Result<CursorInspection, CursorStartupFault> };
+
+type CursorStartupFault = Extract<CursorErrorCode, "binary_missing" | "state_folder">;
+const CURSOR_DOCTOR_FAILURE_TEXT = {
+  binary_missing: "Subswitch could not find a usable Cursor CLI binary. Set providers.cursor.binaryPath to its absolute path.",
+  state_folder: CURSOR_ERRORS.state_folder.text,
+} satisfies Readonly<Record<CursorStartupFault, string>>;
+
+type CursorSignIn = "signed in" | "signed out" | "unknown";
+interface CursorInspection {
+  readonly binaryPath: string;
+  readonly version: string;
+  readonly signIn: CursorSignIn;
+  readonly catalog: Result<readonly string[], CursorErrorCode>;
+}
 
 /** The Codex summary as a neutral row. inspectAuthFile and AuthInspection stay Codex's own. */
 const codexAuthRow = (info: AuthInspection): DoctorAuthRow => ({
@@ -135,13 +167,42 @@ const inspectKimiAuth = async (slice: KimiProviderConfig, io: DoctorIO): Promise
   }
 };
 
+const CURSOR_DOCTOR_LIMIT = { timeoutMs: 5_000, maxBytes: 4 * 1024 } as const;
+
+const inspectCursor = async (slice: CursorProviderConfig, io: DoctorIO): Promise<DoctorAuthInspection> => {
+  if (!slice.optedIn) return { kind: "not-opted-in" };
+  const ready = io.cursorRunner ?? err("binary_missing" as const);
+  if (!ready.ok) return { kind: "cli-signin", check: ready };
+  const { binaryPath, runner } = ready.value;
+  const version = await readCursorCommandOutput(runner, { kind: "version" }, CURSOR_DOCTOR_LIMIT);
+  const status = await readCursorCommandOutput(runner, { kind: "status" }, CURSOR_DOCTOR_LIMIT);
+  const catalog = await readCursorModels(runner);
+  const versionText = version.ok ? version.value.toString("utf8") : "";
+  const statusText = status.ok ? status.value.toString("utf8").replace(/\r?\n$/, "") : "";
+  let signIn: CursorSignIn = "unknown";
+  if (statusText === "Logged in") signIn = "signed in";
+  if (statusText === "Not logged in") signIn = "signed out";
+  return { kind: "cli-signin", check: ok({ binaryPath, version: /^\d{4}\.\d{1,2}\.\d{1,2}/.exec(versionText)?.[0] ?? "unknown",
+    signIn, catalog }) };
+};
+
+const inspectNativeKeychain = async (
+  credential: Extract<ProviderRuntimeConfig, { kind: "native-keychain" }>, reader: KeychainProbe | KeychainReaderDeps | undefined,
+): Promise<DoctorAuthInspection> => {
+  if (!credential.active) return { kind: "not-opted-in" };
+  const { keychainService: service, keychainAccount: account, loginCommand } = credential;
+  const probe = reader === undefined || "probe" in reader ? reader : createKeychainReader(reader);
+  const result = probe === undefined ? err("probe_unavailable" as const) : await probe.probe({ service, account });
+  return { kind: "native-keychain", loginCommand, result };
+};
+
 // ---------------------------------------------------------------------------
 // Per-provider auth inspector registry (totality anchor)
 //
 // One inspector per ProviderId, keyed by id: a ProviderId without an entry is a
 // tsc error. Each inspector takes its own provider's config slice and the doctor
 // io, and does its own credential read, so each provider applies its own store
-// checks. runDoctor calls every inspector through this record, by id.
+// checks. The shared Keychain arm uses the credential kind; the other arms use this record.
 // ---------------------------------------------------------------------------
 
 export const PROVIDER_AUTH_INSPECTORS: {
@@ -150,14 +211,18 @@ export const PROVIDER_AUTH_INSPECTORS: {
   codex: inspectCodexAuth,
   together: inspectTogetherKey,
   kimi: inspectKimiAuth,
+  gemini: (slice, io) => inspectNativeKeychain(geminiRuntimeConfigFor(slice), io.keychainReader),
+  cursor: inspectCursor,
 };
 
 // ---------------------------------------------------------------------------
 // Discriminated-union result types
 // ---------------------------------------------------------------------------
 
+type RedirectSummary = ReturnType<typeof redirectSummary>;
+
 export type SubswitchStatus =
-  | { readonly kind: "running"; readonly name: string; readonly version: string }
+  | { readonly kind: "running"; readonly name: string; readonly version: string; readonly redirects?: RedirectSummary }
   | { readonly kind: "connection_refused" }
   | { readonly kind: "not_subswitch" };
 
@@ -204,7 +269,11 @@ export const probeSubswitch = async (port: number, deps: ProbeSubswitchDeps): Pr
   try {
     const parsed: unknown = JSON.parse(result.body);
     if (isPlainObject(parsed) && parsed["name"] === "subswitch" && typeof parsed["version"] === "string") {
-      return { kind: "running", name: parsed["name"] as string, version: parsed["version"] };
+      const redirects = RedirectSummarySchema.safeParse(parsed["modelRedirects"]);
+      return {
+        kind: "running", name: parsed["name"], version: parsed["version"],
+        ...(redirects.success ? { redirects: redirects.data } : {}),
+      };
     }
     return { kind: "not_subswitch" };
   } catch {
@@ -223,55 +292,20 @@ export const probeTlsReachable = async (host: string, deps: ProbeTlsDeps): Promi
 // Production implementations (wired by cli.ts; not imported by tests)
 // ---------------------------------------------------------------------------
 
-const isConnectionRefused = (e: unknown): boolean => {
-  if (!(e instanceof Error)) return false;
-  if (e.message.includes("ECONNREFUSED")) return true;
-  const cause: unknown = (e as { cause?: unknown }).cause;
-  if (cause instanceof AggregateError) {
-    return cause.errors.some(
-      (ce: unknown) => ce instanceof Error && ce.message.includes("ECONNREFUSED"),
-    );
-  }
-  if (cause instanceof Error) return cause.message.includes("ECONNREFUSED");
-  return false;
-};
-
-// Maximum bytes read from the health-endpoint body — the response is small JSON;
-// cap prevents unbounded buffering if the port is occupied by a chatty service. [F49]
 const MAX_BODY_BYTES = 8 * 1024;
 
 export const makeLiveHttpGet = (): ProbeSubswitchDeps["httpGet"] => async (url) => {
+  const match = /^http:\/\/127\.0\.0\.1:(\d{1,5})\/__subswitch\/health$/.exec(url);
+  if (!match) return { ok: false, connectionRefused: false, message: "invalid relay health URL" };
   try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(3_000) });
-    let body = "";
-    const { body: stream } = res;
-    if (stream !== null) {
-      const reader = stream.getReader();
-      const chunks: Uint8Array[] = [];
-      let totalBytes = 0;
-      try {
-        while (totalBytes < MAX_BODY_BYTES) {
-          const { done, value } = await reader.read();
-          if (done || value === undefined) break;
-          chunks.push(value);
-          totalBytes += value.byteLength;
-        }
-      } finally {
-        reader.releaseLock();
-      }
-      body = new TextDecoder().decode(
-        chunks.reduce<Uint8Array>((acc, chunk) => {
-          const merged = new Uint8Array(acc.byteLength + chunk.byteLength);
-          merged.set(acc);
-          merged.set(chunk, acc.byteLength);
-          return merged;
-        }, new Uint8Array(0)),
-      );
-    }
-    return { ok: true, status: res.status, body };
+    const signal = AbortSignal.timeout(3_000);
+    const res = await requestLoopbackHealth(Number(match[1]), signal);
+    const body = await readBoundedBody(res.body, MAX_BODY_BYTES, signal);
+    if (!body.complete || body.truncated) return { ok: false, connectionRefused: false, message: "invalid relay health response" };
+    return { ok: true, status: res.status, body: body.text };
   } catch (e) {
-    if (isConnectionRefused(e)) return { ok: false, connectionRefused: true };
-    return { ok: false, connectionRefused: false, message: String(e) };
+    if (e instanceof Error && "code" in e && e.code === "ECONNREFUSED") return { ok: false, connectionRefused: true };
+    return { ok: false, connectionRefused: false, message: "relay health request failed" };
   }
 };
 
@@ -331,6 +365,10 @@ export interface DoctorIO {
   readonly togetherKeyReader?: TogetherKeyReaderDeps;
   /** The Kimi store maker and the clock. Doctor gets no fetch, so it can not renew a sign-in. */
   readonly kimiStore?: Pick<KimiStoreDeps, "openStore" | "now">;
+  /** One registered runner for the three neutral-folder commands. */
+  readonly cursorRunner?: Result<{ readonly binaryPath: string; readonly runner: CursorRunner }, CursorStartupFault> | undefined;
+  readonly keychainReader?: KeychainProbe | KeychainReaderDeps;
+  readonly providerConfigFor?: typeof providerConfigFor;
   readonly httpGet: (url: string) => Promise<HttpGetResult>;
   readonly tlsConnect: (host: string, port: number) => Promise<TlsStatus>;
   readonly color: boolean;
@@ -347,13 +385,38 @@ const LABEL_WIDTH = 22;
 const row = (label: string, value: string): string => `  ${label}`.padEnd(LABEL_WIDTH) + value;
 export { row as doctorRow };
 
+const redirectDoctorRows = (table: RedirectTable, live: SubswitchStatus): readonly string[] => {
+  const file = redirectSummary(table);
+  const lines = table.rules.map(entry => row("redirect:", formatRedirectRule(entry)));
+  for (const source of table.uncatalogued) {
+    lines.push(row("redirect info:", `${source} is not in the Claude catalog`));
+  }
+
+  if (live.kind !== "running") return lines;
+  const current = live.redirects ?? [];
+  const bySource = (a: RedirectSummary[number], b: RedirectSummary[number]): number => a.source.localeCompare(b.source);
+  const comparable = current.map(entry => {
+    if (entry.kind !== "primary") return entry;
+    const { state: _state, ...rule } = entry;
+    return rule;
+  });
+  if (isDeepStrictEqual(file.toSorted(bySource), comparable.toSorted(bySource))) return lines;
+
+  if (current.length === 0) {
+    lines.push(row("live redirect:", live.redirects === undefined ? "not reported" : "(no rules)"));
+  } else {
+    for (const entry of current) lines.push(row("live redirect:", formatRedirectRule(entry)));
+  }
+  lines.push(row("redirect warning:", "restart the relay to apply the file rules"));
+  return lines;
+};
+
 /**
  * Run all doctor checks and write output to io.write.
  * Returns 0 if all checks passed, 1 if any check failed. (applies PF-006)
  *
- * @param configuredProviderIds Providers the user explicitly opted into. Defaults to
- *   the empty set, i.e. treat every provider as unconfigured — the conservative choice,
- *   because a provider the user never asked for must never fail their exit code.
+ * @param configuredProviderIds Providers with a block in the loaded config.
+ *   An active redirect also requires a usable credential for its target.
  */
 export const runDoctor = async (
   config: Config,
@@ -375,8 +438,11 @@ export const runDoctor = async (
   io.write(row("logLevel:", config.logLevel));
   io.write(row("anthropic.baseUrl:", config.anthropic.baseUrl));
   for (const id of PROVIDER_IDS) {
-    io.write(row(`${id}.baseUrl:`, providerConfigFor(config, id).baseUrl));
+    const credential = providerConfigFor(config, id);
+    if (credential.kind !== "cli-signin") io.write(row(`${id}.baseUrl:`, credential.baseUrl));
   }
+
+  const resolveProvider = io.providerConfigFor ?? providerConfigFor;
 
   // Build the routing table once for display and agent-scan. The displayed alias table
   // reads the same per-provider record, so the two cannot disagree about the input.
@@ -397,14 +463,17 @@ export const runDoctor = async (
     io.write(row("alias warning:", pc.yellow(`"${alias}" → "${target}" — target not in registry (explicit override; upstream support is not verified)`)));
   }
 
+  const redirects = buildRedirectTable(config, id => resolveProvider(config, id));
+  if (!redirects.ok) {
+    failures++;
+    io.write(row("redirect:", failStr(`FAIL (Invalid modelRedirects: ${redirects.error.join(", ")})`)));
+  }
+
   // N-provider auth check.
   //
   // PF-006 severity rules:
-  //  - provider absent from the config file  → informational, never a failure. A
-  //    Codex-only user must not start failing the moment a second provider ships
-  //    in the registry.
-  //  - provider present in the config file but its credential is missing or broken
-  //    → failure. The user opted in, so a broken opt-in is a real problem.
+  // A missing credential fails the check if a provider block or an active redirect requires it.
+  // An unused provider does not fail the check.
   //
   // Each check RETURNS its output instead of writing it, so N concurrent checks
   // cannot interleave — rows are written afterwards in PROVIDER_IDS order.
@@ -453,21 +522,75 @@ export const runDoctor = async (
     return { lines: [row(`${id} auth:`, `${status}${reason} (${hint})`)], failed: optedIn, credentialUsable: false };
   };
 
+  const nativeKeychainCheck = (
+    id: ProviderId, { result, loginCommand }: Extract<DoctorAuthInspection, { kind: "native-keychain" }>, optedIn: boolean,
+  ): ProviderCheck => {
+    if (result.ok) {
+      return {
+        lines: [
+          row(`${id} auth:`, passStr("Keychain item found")),
+          row("Keychain modified:", new Date(result.value.modifiedAtMs).toISOString()),
+        ],
+        failed: false, credentialUsable: true,
+      };
+    }
+    const status = optedIn ? failStr("UNAVAILABLE") : pc.dim("unconfigured");
+    return {
+      lines: [row(`${id} auth:`, `${status} (${result.error} — run \`${loginCommand}\`)`)],
+      failed: optedIn, credentialUsable: false,
+    };
+  };
+
+  const runtimeProviders = PROVIDER_IDS.map((id) => ({ id, credential: resolveProvider(config, id) }));
+
   // Dispatch by id: the generic key keeps each inspector paired with its own config slice.
   const inspectProvider = <K extends ProviderId>(id: K): Promise<DoctorAuthInspection> =>
     PROVIDER_AUTH_INSPECTORS[id](config.providers[id], io);
 
-  const checkOneProvider = async (id: ProviderId): Promise<ProviderCheck> => {
-    const inspection = await inspectProvider(id);
-    const optedIn = configuredProviderIds.has(id);
+  const checkOneProvider = async ({ id, credential }: typeof runtimeProviders[number]): Promise<ProviderCheck> => {
+    const inspection = credential.kind === "native-keychain"
+      ? await inspectNativeKeychain(credential, io.keychainReader)
+      : await inspectProvider(id);
+    const optedIn = configuredProviderIds.has(id) || (redirects.ok &&
+      redirects.value.rules.some(rule => redirectTargets(rule).some(target => target.provider === id)));
     switch (inspection.kind) {
       case "not-opted-in": return {
-        lines: [row(`${id} auth:`, pc.dim("not turned on") +
+        lines: [row(`${id} auth:`, pc.dim(id === "gemini" ? "not configured" : "not turned on") +
           ` (add a "providers.${id}" block to the user configuration or to a file selected with SUBSWITCH_CONFIG)`)],
         failed: false, credentialUsable: false,
       };
       case "oauth-file": return oauthFileCheck(id, inspection, optedIn);
       case "api-key": return apiKeyCheck(id, inspection, optedIn);
+      case "native-keychain": {
+        const check = nativeKeychainCheck(id, inspection, optedIn);
+        if (id !== "gemini" || !credential.active) return check;
+        return { ...check, lines: [...check.lines, row("Gemini user agent:", GEMINI_USER_AGENT)] };
+      }
+      case "cli-signin": {
+        const { check: result } = inspection;
+        if (!result.ok) return {
+          lines: [row("cursor.binary:", failStr(`FAIL (${CURSOR_DOCTOR_FAILURE_TEXT[result.error]})`))],
+          failed: true, credentialUsable: false,
+        };
+        const { binaryPath, version, signIn, catalog } = result.value;
+        const paid = config.providers.cursor.allowPaidModels;
+        const count = catalog.ok
+          ? catalog.value.filter((model) => CURSOR_POOL_MODEL_IDS.has(model) !== paid).length
+          : undefined;
+        const modes = paid ? "enabled" : "disabled";
+        const availability = count === undefined ? "model list unknown" : `${count}${paid ? " paid" : " base pool"} available`;
+        const statusText = {
+          "signed in": passStr("signed in"),
+          "signed out": failStr("FAIL (signed out)"),
+          unknown: pc.yellow("WARN (unknown)"),
+        }[signIn];
+        return {
+          lines: [row("cursor.binary:", JSON.stringify(binaryPath)), row("cursor version:", version),
+            row("cursor sign-in:", statusText),
+            row("cursor paid models:", `${modes} (${availability}) — providers.cursor.allowPaidModels`)],
+          failed: signIn === "signed out", credentialUsable: signIn === "signed in",
+        };
+      }
     }
   };
 
@@ -478,12 +601,11 @@ export const runDoctor = async (
 
   // Resolve provider hosts up front so the probes can all be issued in parallel.
   // Only URL parsing is guarded here; a probe rejection must never be swallowed.
-  const providerHosts = PROVIDER_IDS.map((id) => {
-    const { baseUrl, active } = providerConfigFor(config, id);
-    // A provider without its block gets no probe.
-    if (!active) return { id, host: "" };
+  const providerHosts = runtimeProviders.map(({ id, credential }) => {
+    // A provider without its block or a network host gets no probe.
+    if (!credential.active || credential.kind === "cli-signin") return { id, host: "" };
     try {
-      return { id, host: new URL(baseUrl).hostname };
+      return { id, host: new URL(credential.baseUrl).hostname };
     } catch {
       // Unreachable: z.url() validated the URL at config parse time.
       return { id, host: "" };
@@ -493,7 +615,7 @@ export const runDoctor = async (
   const [subswitchStatus, anthropicTls, providerResults, providerTls] = await Promise.all([
     probeSubswitch(config.port, { httpGet: io.httpGet }),
     probeTlsReachable(anthropicHost, { tlsConnect: io.tlsConnect }),
-    Promise.all(PROVIDER_IDS.map((id) => checkOneProvider(id))),
+    Promise.all(runtimeProviders.map(checkOneProvider)),
     Promise.all(
       providerHosts.map(async ({ host }) =>
         host === "" ? undefined : probeTlsReachable(host, { tlsConnect: io.tlsConnect }),
@@ -524,6 +646,10 @@ export const runDoctor = async (
       failures++;
       io.write(row("subswitch running:", failStr("UNKNOWN") + ` (something else is on port ${config.port})`));
       break;
+  }
+
+  if (redirects.ok) {
+    for (const line of redirectDoctorRows(redirects.value, subswitchStatus)) io.write(line);
   }
 
   // Write TLS results using a shared helper to eliminate duplication. [F28]
@@ -571,11 +697,16 @@ export const runDoctor = async (
     }),
   );
 
-  // A pin to a provider whose key the user supplies is an explicit opt-in. Without
-  // the key, every request of that agent gets a local 401, so the finding fails.
-  const pinNeedsKey: CredentialKindTable<boolean> = { "oauth-file": () => false, "api-key": () => true };
-  const keyRequiredProviders = new Set(PROVIDER_IDS.filter((id) => withCredential(providerConfigFor(config, id), pinNeedsKey)));
-  const agentFindings = checkAgentModels(fileTexts, table, providersWithCredentials, MODEL_REGISTRY, keyRequiredProviders);
+  // A pin to a key or Keychain provider fails the check if its credential is absent.
+  const pinNeedsKey: CredentialKindTable<boolean> = {
+    "oauth-file": () => false, "api-key": () => true, "native-keychain": () => true, "cli-signin": () => false,
+  };
+  const keyRequiredProviders = new Set(runtimeProviders.filter(({ credential }) => withCredential(credential, pinNeedsKey)).map(({ id }) => id));
+  const cursor = config.providers.cursor;
+  const namedSources = new Set(Object.keys(config.modelRedirects).filter(source => !isReservedAnthropicName(source)));
+  const agentFindings = checkAgentModels(fileTexts, table, providersWithCredentials,
+    cursor.optedIn && cursor.allowPaidModels, MODEL_REGISTRY, keyRequiredProviders, namedSources);
+  const findingTags = { fail: failStr("FAIL"), info: pc.dim("info") };
 
   // Label the first finding row; blank-label subsequent rows to avoid N identical "agent model:"
   // labels in the columnar output when multiple agents are misconfigured.
@@ -586,7 +717,7 @@ export const runDoctor = async (
 
     // Severity travels with the finding, so this renderer never re-derives it.
     if (finding.severity === "fail") failures++;
-    const tag = finding.severity === "fail" ? failStr("FAIL") : pc.dim("info");
+    const tag = findingTags[finding.severity];
     const where = `${finding.file}: model "${finding.model}"`;
 
     switch (finding.kind) {
@@ -614,6 +745,10 @@ export const runDoctor = async (
         io.write(
           row(label, `${tag} ${where} resolves to "${finding.canonical}" but its provider is not configured`),
         );
+        break;
+
+      case "cursor_paid_model":
+        io.write(row(label, `${tag} ${where} is outside the Cursor base pool and can incur charges on your Cursor account`));
         break;
 
       case "preview_only":

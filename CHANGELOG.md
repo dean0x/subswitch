@@ -8,11 +8,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- **Together AI route for Claude Code (paid, opt-in per model).** A Claude Code
-  request for `together:<model-id>` goes to Together Chat Completions with your own
-  Together API key. Together bills each request per token. Claude Code is the only
-  supported client for this route. The Codex client integration does not route to
-  Together. Live behavior against the Together API is not verified yet.
 - Six registered Together models: Qwen3.8 Flash (`Qwen/Qwen3.8-Flash`), DeepSeek V4
   Pro (`deepseek-ai/DeepSeek-V4-Pro-0813`), DeepSeek V4.1 Flash
   (`deepseek-ai/DeepSeek-V4.1-Flash-1017`), GLM-5.3 (`zai-org/GLM-5.3`), GLM-5.3 Flash
@@ -36,10 +31,191 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `npm run probe:together` runs a bounded, paid live check against the Together API.
   It needs your spend ceiling in USD, and `npm test` and CI do not run it. See
   `e2e/gates/README.md`, "Together live check (paid)". The live check has not run yet.
-- Subswitch reads the Together key from `TOGETHER_API_KEY`. On macOS, when that
-  variable is not set, it reads the Keychain item `Subswitch Together API key`
-  (account `subswitch`). It reads the key once and keeps it in memory only. Set the
-  key only in the environment of `subswitch serve`. `subswitch run-action` removes
+
+### Changed
+
+- `subswitch models` shows the six Together models, then the `together:<model-id>`
+  pass-through line with the output cap.
+- A `providers.together.aliases` target must be one of the six registered Together
+  model ids. Any other target gets an `alias_rejected` warning.
+- Together ids no longer show in the Codex model lists.
+
+## [0.14.0] - 2026-12-08
+
+### Added
+
+- `authFallbacks` lets Claude Code switch to Claude on selected Codex, Kimi, Together and Gemini sign-in failures. Each entry matches the exact request model name. The relay can reload the table without a restart.
+- If a thinking block stops a switch to Claude, the provider reply tells the client why.
+- `npm run probe:auth-fallback` checks one switch through a scratch relay. The dry run uses a fake Anthropic reply. The live check requires typed confirmation and an Anthropic subscription.
+
+### Changed
+
+- Older relays refuse a config file with `authFallbacks`. Set it in the user config or the file that `SUBSWITCH_CONFIG` names, not in a project config.
+
+### Fixed
+
+- A 429 or 408 from the Kimi sign-in service does not indicate an ended sign-in or cause a switch to Claude.
+
+## [0.13.0] - 2026-12-07
+
+### Added
+
+- `subswitch doctor --json` prints one JSON object with the sign-in state of each provider. It exits 0 for provider states, and 2 for a config that stops `serve` at start. `--json` with `--client` is a usage error.
+- `hints.notEnabled` adds text after the first sentence of the reply for a Kimi, Gemini or Cursor provider that is not turned on.
+- `subswitch serve` checks the config at most once per second when a request arrives. Model rules, hints, and supported provider settings can change without a restart. A rejected change leaves the active config in use.
+- Claude Code can use the Cursor short name `cursor:composer`. It selects `composer-2.5` in the Cursor base pool. The bare name `composer` still goes to Anthropic.
+- Claude Code can use the Cursor short name `cursor:grok`. It selects the paid model `grok-4.7-high`, which can incur charges on your Cursor account. `allowPaidModels: false` refuses it. The bare name `grok` still goes to Anthropic.
+
+### Changed
+
+- Each config load has a 1 MiB cap. A config source that is not a regular file stops start with a clear reason.
+- Older relays refuse a config file with `hints`. A project config file with `hints` stops at start, also with an empty or null value.
+- For Kimi, Gemini, and Cursor, the default reply for a route that is off says only that the provider is not turned on.
+- The Cursor reply for a missing CLI states the failure in one sentence. Its status, error type, and retry header stay the same.
+- The Cursor live check report names the stream check that stopped a failed run, with the schema issue path.
+
+### Fixed
+
+- The Cursor route works again with Cursor CLI 2026.11.22. A Cursor request failed with "Cursor CLI run failed" when the CLI sent a new usage count. Subswitch now ignores new keys in the CLI usage and telemetry events and still checks the known keys.
+
+## [0.12.1] - 2026-12-06
+
+### Added
+
+- Claude Code can use the `kimi` and `kimi-highspeed` short names with Kimi Code.
+- Claude Code can use the `hydrogen`, `neon` and `carbon` short names with Gemini at fixed effort `high`.
+- `probe:codex-models` adds a bounded Codex model check with an offline dry run and a separate approval for each live stage.
+
+### Changed
+
+- By default, `terra` and `codex:terra` now select `gpt-6.1-terra`. It passed the live tool round trip on 2026-12-06 with the default user agent, `codex_cli_rs/0.144.6`.
+- Retire `gpt-5.6-sol` and `gpt-5.6-terra` because the Codex picker removed them on 2026-12-02. Both completed a live request on 2026-12-06. Exact IDs and `codex:` pins still route to Codex. `models --json` marks both IDs as retired.
+- A `primary` rule with both `codex:terra` and `codex:gpt-6.1-terra` now fails at startup: `modelRedirects.<source>.fallbacks.1: duplicate fallback target`. Remove one of the two targets.
+- A named redirect source that uses one of the five short names now fails to load: `modelRedirects.<name>: source collides with routing name <provider>:<id>`. Rename the redirect source and update the agent that uses it.
+- A `codexIngress.claude.aliases` key that uses one of the five short names now fails to load: `Claude aliases must target claude-* IDs and must not claim OpenAI model names`. Rename the alias key and update the agent that uses it.
+- By default, bare `kimi` and `kimi-highspeed` select Kimi models `k3.1-pro` and `k3.1-pro-highspeed`. Bare `hydrogen`, `neon` and `carbon` select Google models `gemini-4-hydrogen-high`, `gemini-4-neon-high` and `gemini-4-carbon-high`. Without the provider block, the relay returns a local 400 (`Kimi is not turned on. ...` or `Gemini is not turned on. ...`). Add the provider block to use the new target. To keep the request on Claude, use a Claude model ID instead.
+  A configured alias of the same name wins over a bare family.
+- Paid Cursor models are allowed by default (`providers.cursor.allowPaidModels` now defaults to `true`).
+  A Cursor block with no `allowPaidModels` key now sends requests for models outside the base pool to the Cursor CLI.
+  These requests can incur charges on your Cursor account.
+  An explicit `false` keeps the local 400. Configs that copied the old example keep paid models off.
+  When paid models are allowed, `subswitch doctor` shows a paid Cursor pin as info, not a warning.
+  `subswitch models` shows base pool and paid Cursor IDs in separate groups.
+- Doctor, the `subswitch serve` banner and the README omit the Gemini terms sentence. The README Gemini section states what data goes to Google.
+- The Gemini session-only and Cursor base checks state request counts, CLI starts, local reply bytes, and deadlines in their approval phrases.
+- `probe:kimi` accepts `--model` with `kimi-for-coding`, `k3.1-pro`, or `k3.1-pro-highspeed`. Each non-default model has its own approval phrase. The check stops Kimi and Claude replies at the local byte or time limit.
+- The docs state the result of the capped fallback live check (2026-12-02). The `limit`, `named` and `triggers` cases passed.
+  In that check, Anthropic accepted a tool result for a Codex `tool_use` after an `overload` hop.
+  The 429, 529 and 500 replies were synthetic. The real Anthropic limit signature still has no live confirmation.
+
+## [0.12.0] - 2026-12-02
+
+### Added
+
+- Add `modelRedirects` and `cursor` to the Claude Code `subswitch models --json` output. The schema version stays 1.
+  The report lists redirect rules with ordered targets and status codes. It also shows the static Cursor policy.
+  With `--client all`, only the Claude Code child has these keys.
+- Add opt-in `triggers` to Anthropic-first rules for Claude Code. The default stays `["limit"]` for a rejected usage-limit HTTP 429.
+  `overload` adds HTTP 529. `server_error` adds HTTP 500 and 503.
+  A 500 or 503 can follow a full inference, so the same request can run twice. A metered fallback bills each hop it serves.
+  A non-limit hop does not pin the conversation. Anthropic can refuse the next tool turn after an `overload` or `server_error` hop.
+  The startup event `model_redirect_metered` has a `triggers` field for each active metered fallback with non-default triggers.
+  The new triggers have no live check yet.
+- Add named Anthropic-first rules for Claude Code. Each name maps to a Claude catalog ID and its own fallback list.
+  A disabled named rule still maps to Anthropic but cannot use a fallback.
+  `count_tokens` and requests above the buffer limit cannot use a fallback.
+  For a buffered named match, a duplicate top-level `model` key causes a local HTTP 400.
+  For a streamed named match, the relay checks only the first field. It does not detect a second top-level `model` key.
+  Only Anthropic can receive that body.
+  The Claude Code model report and relay health show `claudeModel` for named rules. The named path has no live check yet.
+
+## [0.11.0] - 2026-12-01
+
+### Added
+
+- Add `primary` rules in `modelRedirects` to keep Anthropic as the first choice and list up to three fallback targets.
+  Each paid fallback requires its own `metered: true`. The relay keeps the fallback for tool turns and checks recovery on a user text turn.
+  Only a specific Anthropic 429 starts fallback. The limit signature has no live confirmation yet.
+  The relay returns the fallback error without another hop. A recognized Codex limit puts that fallback in cooldown.
+  The relay skips that target until the cooldown ends. Together and Kimi do not record limits for this rule.
+  An ordinary 403 or 500 can leave the same fallback eligible for the next request.
+  The serve banner, doctor, health and logs show fallback details.
+  The fallback route has no live check yet. Tests and a simulated probe cover it.
+
+### Fixed
+
+- Explicit routes treat a Codex `usage_limit_reached` HTTP 429 as a quota limit.
+
+## [0.10.0] - 2026-11-30
+
+### Added
+
+- **Opt-in Gemini route for Claude Code on macOS.** The route lists nine Hydrogen, Neon, and Carbon IDs.
+  It uses the User-Agent and request fields from the agy 1.5.20 capture.
+  On 2026-11-29, a live check through Subswitch verified the `loadCodeAssist` bootstrap and one streamed reply on `gemini-4-hydrogen-low`.
+  Only a check with the real Claude Code client and a fake Google server verified a subagent turn with a `Read` tool round trip.
+  A live subagent check stopped on the Google free-tier quota.
+
+  The `gemini-4-hydrogen-medium`, `gemini-4-hydrogen-high`, and `gemini-4-hydrogen-xhigh` models use the same wire format as `gemini-4-hydrogen-low`.
+  No live Subswitch check used those three models.
+  No live Subswitch check used the Neon or Carbon models on paid plans.
+
+  The code maps a Gemini quota reply with `RESOURCE_EXHAUSTED` from a generate request to HTTP 429 `rate_limit_error` for Claude Code.
+  The fixed text is “Gemini has no quota for this request. Retry later.”
+
+- **Cursor CLI route for Claude Code (opt-in).** Set `providers.cursor` in your user
+  config and use `cursor:<model-id>` with your Cursor CLI sign-in. Models outside
+  the base pool need `providers.cursor.allowPaidModels: true`. The route supports
+  streamed and JSON replies and tool-result continuation. The Codex client does not
+  use this route. See [Cursor (CLI)](README.md#cursor-cli) for setup and limits.
+- Set `modelRedirects` in the user config to send an exact Claude Code model name to Codex, Kimi or Together.
+  Run `subswitch doctor` before you restart the relay. Together rules require `metered: true`.
+  A live check covered one Codex target (`codex:gpt-6.2-sol`) with one main turn and one subagent turn.
+  The Kimi and Together targets had no live check.
+
+### Fixed
+
+- Explicit Messages routes from Claude Code keep later text-only system entries in place, with their role and content unchanged.
+  This fix had no live check. Tests and a simulated probe cover it.
+
+## [0.9.1] - 2026-11-29
+
+### Fixed
+
+- On a Codex route for Claude Code, the usage now reports cached prompt tokens as
+  `cache_read_input_tokens`. `input_tokens` now excludes them. The sum of the two is
+  equal to the upstream input count. A usage with no cached tokens keeps its shape.
+
+### Changed
+
+- The Kimi docs state the result of the first capped live check (2026-11-29). Only
+  `kimi-for-coding` had a live check. The README Known limitations section gives the result.
+
+## [0.9.0] - 2026-11-22
+
+### Added
+
+- `subswitch serve --detach` starts a relay in its own session on macOS and Linux.
+  It prints an active relay's PID when the health response matches the record.
+  If the macOS service plist exists, it waits for the service and does not start a child.
+- `subswitch stop` stops a foreground or detached relay and waits up to 35 seconds for it to exit.
+- `subswitch service install` installs and starts the macOS login service.
+  The service starts the relay at login.
+  `subswitch service uninstall` stops the service and removes it. It keeps the logs.
+- Each relay port has a record and a rotating log in `~/.cache/subswitch/relay/<port>/`.
+  Detached and service starts save stderr to `boot.log`. The relay log records stops and fatal errors.
+- `GET /__subswitch/health` includes the relay PID and nonce.
+- **Together AI route for Claude Code (paid, opt-in per model).** A Claude Code
+  request for `together:<model-id>` goes to Together Chat Completions with your own
+  Together API key. Together bills each request per token. Only `together:<model-id>`
+  names route to Together in this version; no Together model IDs are registered.
+  Claude Code is the only supported client for this route. The Codex client
+  integration does not route to Together. Live behavior against the Together API is
+  not verified yet.
+- Foreground and detached relays read the Together key from `TOGETHER_API_KEY`. On macOS, when that
+  variable is not set, they read the Keychain item `Subswitch Together API key`
+  (account `subswitch`). They read the key once and keep it in memory only.
+  Use the Keychain item for the login service. `subswitch run-action` removes
   `TOGETHER_API_KEY` from the environment of the native client.
 - A missing or malformed Together key gives a local 401. A malformed `together:`
   model name gives a local 400. In both cases Subswitch sends no upstream request and
@@ -59,10 +235,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Subswitch also accepts `api-inference.together.ai` and `us-api.together.ai`, and
   no other host.
 - `doctor` shows the Together key source (`env` or `keychain`), never the value.
-  `subswitch models` shows the six Together models, then the `together:<model-id>`
-  pass-through line with the output cap.
-- A `providers.together.aliases` target must be one of the six registered Together
-  model ids. Any other target gets an `alias_rejected` warning.
+  `subswitch models` shows the `together:<model-id>` pass-through line with the
+  output cap.
 - Together requests send the conversation to Together, with tool results, file
   contents that tools read, and images.
 - Subswitch listens on loopback and has no local token. Any local process can send
@@ -74,7 +248,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   to the Kimi coding Messages API. Without the block, a Kimi model name gets a local
   400 and Subswitch reads no Kimi file. Claude Code is the only supported client for
   this route. The tests use simulated Kimi servers; live behavior against Kimi is not
-  verified yet.
+  verified yet. The route returns a local 400 for `tool_choice` type `"tool"` and logs
+  known upstream error types.
 - Sign in with `kimi login` in your own Terminal. Subswitch reads the sign-in file of
   the Kimi CLI (versions 0.38.0 to 2.7.2), renews it when it is due or once after a
   401, and writes it back under the Kimi CLI lock. Subswitch never runs the Kimi CLI.
@@ -90,6 +265,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `npm run probe:kimi` runs the Kimi live check. `--dry-run` uses only fakes and the
   loopback host. `--live` is for the owner: it needs a terminal and a typed phrase, and
   it caps every request.
+
+### Fixed
+
+- A refused stop no longer leaves its request behind.
 
 ## [0.8.0] - 2026-11-19
 

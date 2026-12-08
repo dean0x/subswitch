@@ -1,0 +1,84 @@
+import { providerConfigFor, withCredential, type Config, type CredentialKindTable, type ProviderRuntimeConfig, type RoutingDestination } from "./config.js";
+import { CURSOR_MODEL_QUALIFIER, CURSOR_POOL_MODEL_IDS } from "./cursor-models.js";
+import {
+  createRedirectRuleResolver, nonDefaultTriggers, redirectTargets,
+  type PrimaryRedirect, type RedirectTable, type redirectSummary,
+} from "./model-redirect.js";
+import type { ProviderId } from "./models.js";
+
+const BANNER_HOST: CredentialKindTable<string> = {
+  "api-key": ({ baseUrl }) => new URL(baseUrl).hostname,
+  "native-keychain": ({ baseUrl }) => new URL(baseUrl).hostname,
+  "oauth-file": ({ baseUrl }) => {
+    try {
+      return new URL(baseUrl).hostname;
+    } catch {
+      return baseUrl;
+    }
+  },
+  "cli-signin": () => "Cursor CLI",
+};
+
+export const formatProviderBanner = (id: ProviderId, modelCount: number, credential: ProviderRuntimeConfig): string => {
+  let suffix = "  (not turned on)";
+  if (credential.active) {
+    const host = withCredential(credential, BANNER_HOST);
+    suffix = host !== "" ? `  → ${host}` : "";
+  }
+  return `  ${id.padEnd(8)}  ${modelCount} model${modelCount === 1 ? "" : "s"}${suffix}`;
+};
+
+type RedirectEntry = ReturnType<typeof redirectSummary>[number] | RedirectTable["rules"][number];
+
+const formatPrimary = (source: string, count: number, enabled: boolean): string =>
+  `${source} (${count} fallback${count === 1 ? "" : "s"}${enabled ? "" : ", off"})`;
+
+const formatTarget = ({ provider, id, metered }: { provider: ProviderId; id: string; metered: boolean }): string =>
+  `${provider}:${id}${metered ? " (metered)" : ""}`;
+
+const formatTriggers = (triggers: PrimaryRedirect["triggers"] | undefined): string => {
+  const configured = nonDefaultTriggers(triggers);
+  return configured === undefined ? "" : `; triggers: ${configured.join(", ")}`;
+};
+
+export const formatRedirectRule = (entry: RedirectEntry): string => {
+  if (entry.kind === "primary") {
+    const triggers = formatTriggers(entry.triggers);
+    if ("enabled" in entry) return formatPrimary(entry.source, entry.fallbacks, entry.enabled) + triggers;
+    return `${entry.source} → anthropic; fallbacks: ${entry.fallbacks.map(formatTarget).join(", ")}${triggers}`;
+  }
+  if (entry.kind === "off") {
+    if ("target" in entry) return `${entry.source} → ${entry.target} (off)`;
+    return formatPrimary(entry.source, entry.fallbackCount, false) + formatTriggers(entry.triggers);
+  }
+  return `${entry.source} → ${formatTarget(entry)}`;
+};
+
+export const formatRedirectBanner = (entry: RedirectEntry): string => `  redirect  ${formatRedirectRule(entry)}`;
+
+export const modelProviderRows = (destinations: readonly RoutingDestination[]) =>
+  destinations.map(({ id, displayName, routing }) => ({ id, displayName, routing }));
+
+export const modelRedirectRows = (config: Config) => {
+  const resolve = createRedirectRuleResolver(id => providerConfigFor(config, id));
+  return Object.entries(config.modelRedirects).map(([source, rule]) => {
+    const primary = "primary" in rule;
+    const kind = primary ? "primary" : "target";
+    const claudeModel = primary ? rule.claudeModel ?? null : null;
+    const triggers = primary ? rule.triggers : [] as const;
+    const { enabled } = rule;
+    const row = { source, kind, claudeModel, enabled, triggers } as const;
+    const result = resolve(source, rule);
+    if (!result.ok) return { ...row, targets: [], status: "invalid", reason: result.error.code } as const;
+
+    const targets = redirectTargets(result.value).map(({ provider, id, metered }) => ({ provider, id, metered }));
+    return { ...row, targets, status: enabled ? "on" : "off", reason: enabled ? "ok" : "disabled" } as const;
+  });
+};
+
+export const cursorPolicy = ({ providers: { cursor } }: Config) => ({
+  qualifier: CURSOR_MODEL_QUALIFIER,
+  active: cursor.optedIn,
+  allowPaidModels: cursor.allowPaidModels,
+  basePool: [...CURSOR_POOL_MODEL_IDS],
+});

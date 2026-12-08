@@ -1,13 +1,18 @@
 import assert from "node:assert/strict";
 import { EventEmitter, once } from "node:events";
+import { IncomingMessage, ServerResponse } from "node:http";
+import { Socket } from "node:net";
 import { z } from "zod";
 import { it, type TestContext } from "node:test";
+import { loadConfig } from "../../src/config.js";
 import { registerExactCredential, toAnthropicErrorBody } from "../../src/errors.js";
+import type { LogFields } from "../../src/logger.js";
 import { PROVIDER_IDS } from "../../src/models.js";
 import { TOGETHER_API_KEY_ENV } from "../../src/together-auth.js";
 import { TOGETHER_MODELS } from "../../src/together-models.js";
 import { lateToolNames, repeatedToolIds } from "../fixtures/together/streams.js";
 import { chatChunk, chatSse } from "../helpers/chat-sse.js";
+import { buildTestDeps } from "../helpers/server-deps.js";
 import { sseHandler, startFakeUpstream, startSubswitch, type UpstreamHandler } from "./fake-upstreams.js";
 
 const MODEL = "fixture/explicit-route";
@@ -27,12 +32,13 @@ const readMessage = async (response: Response) => Message.parse(await response.j
 
 const fixture = async (t: TestContext, handler: UpstreamHandler, key: string | null = KEY,
   options: { readonly requestTimeoutMs?: number; readonly streamIdleTimeoutMs?: number; readonly reasoningCache?: { readonly maxBytes: number } } = {},
-  overrides: Record<string, unknown> = {}, platform: NodeJS.Platform = "linux") => {
+  overrides: Record<string, unknown> = {}, platform: NodeJS.Platform = "linux",
+  origin: UpstreamHandler = (_req, res) => res.writeHead(418).end()) => {
   const together = await startFakeUpstream(handler);
   t.after(together.close);
-  const fallback = await startFakeUpstream((_req, res) => { res.writeHead(418); res.end(); });
+  const fallback = await startFakeUpstream(origin);
   t.after(fallback.close);
-  const logs: unknown[] = [];
+  const logs: { event: string; fields: LogFields | undefined }[] = [];
   const exec = t.mock.fn(async () => ({ stdout: "" }));
   const proxy = await startSubswitch({ ...overrides, providers: { together: { baseUrl: `${together.url}/v1`, ...options } },
     anthropic: { baseUrl: fallback.url } }, {
@@ -59,6 +65,28 @@ for (const [key, reason] of [[null, "missing"], [BAD_KEY, "malformed"]] as const
     assert.match(body, new RegExp(`Together key is ${reason}.*TOGETHER_API_KEY.*Subswitch Together API key`));
     assert.ok(!(body + JSON.stringify(logs)).includes(BAD_KEY));
     assert.equal(together.requests.length + fallback.requests.length, 0);
+  });
+}
+
+for (const exitCode of [44, 1]) {
+  it(`returns a leg outcome only for a confirmed absent Together item (exit ${exitCode})`, async (t) => {
+    const loaded = loadConfig({ configPath: "inline-together.json", readFile: () => '{"providers":{"together":{}}}' });
+    assert.ok(loaded.ok);
+    const exec = t.mock.fn(async () => { throw Object.assign(new Error("fixture lookup failed"), { code: exitCode }); });
+    const deps = buildTestDeps(loaded.value.config, { log() {} }, { providerDeps: {
+      together: { env: {}, platform: "darwin", exec, setTimer: () => () => {} },
+    } });
+    assert.ok(deps.ok);
+    const { providers, shutdownProviders } = deps.value;
+    t.after(shutdownProviders);
+    const req = new IncomingMessage(new Socket());
+    const res = new ServerResponse(req);
+    const outcome = await providers.together.handleMessages(req, res, Buffer.from(JSON.stringify(REQUEST)), REQUEST, MODEL, { handOff: { mode: "take" } });
+
+    assert.equal(exec.mock.callCount(), 1);
+    assert.equal(outcome?.reason, exitCode === 44 ? "credential_missing" : undefined);
+    assert.equal(res.headersSent, exitCode !== 44);
+    if (exitCode !== 44) assert.equal(res.statusCode, 401);
   });
 }
 
@@ -124,6 +152,47 @@ it("sends only the Together credential and fixed transport headers", async (t) =
     { event: "output_cap_clamped", fields: { model: REQUEST.model, requestedTokens: 100_000, appliedTokens: 16_384 } },
   ]);
 });
+
+for (const kind of ["redirect", "fallback hop"] as const) {
+  it(`PROVIDER-ISOLATION Together: a metered ${kind} does not forward client thinking or headers`, async (t) => {
+    const source = "claude-opus-5-5";
+    const entry = { target: `together:${MODEL}`, metered: true };
+    const hop = kind === "fallback hop";
+    const origin: UpstreamHandler | undefined = hop ? (_req, res) =>
+      res.writeHead(429, { "anthropic-ratelimit-unified-status": "rejected" }).end("{}") : undefined;
+    const { post, together, fallback } = await fixture(t, sseHandler(lateToolNames), KEY, {}, {
+      modelRedirects: { [source]: hop ? { primary: "anthropic", fallbacks: [entry] } : entry },
+    }, "linux", origin);
+    const response = await post({ ...REQUEST, model: source, messages: [
+      ...REQUEST.messages,
+      { role: "assistant", content: [
+        { type: "thinking", thinking: "isolation-private-thought", signature: "isolation-private-signature" },
+        { type: "redacted_thinking", data: "isolation-private-redacted" },
+        { type: "text", text: "isolation-visible-answer" },
+      ] },
+      { role: "user", content: "Continue." },
+    ] });
+    await response.text();
+
+    assert.equal(response.status, 200);
+    assert.equal(fallback.requests.length, hop ? 1 : 0);
+    assert.equal(together.requests.length, 1);
+    const [call] = together.requests;
+    assert.ok(call);
+    assert.equal(call.url, "/v1/chat/completions");
+    assert.equal(call.headers.authorization, `Bearer ${KEY}`);
+    assert.equal(call.headers["x-api-key"], undefined);
+    assert.equal(call.headers["anthropic-beta"], undefined);
+    assert.equal(call.headers["user-agent"], "subswitch");
+    assert.equal(call.headers.session_id, undefined);
+    const wire = call.body.toString();
+    const parsed: unknown = JSON.parse(wire);
+    assert.ok(typeof parsed === "object" && parsed !== null && "model" in parsed);
+    assert.equal(parsed.model, MODEL);
+    assert.match(wire, /isolation-visible-answer/);
+    assert.doesNotMatch(wire, /"(?:thinking|redacted_thinking)"|isolation-private-/);
+  });
+}
 
 it("folds tool turns, reports usage, and uses unique message and tool IDs", async (t) => {
   const { post, logs } = await fixture(t, (_req, res, _body, index) =>
@@ -212,7 +281,10 @@ it("keeps the loaded key redacted when every other credential source rotates", a
   // Two new values fill the current and the previous slot of each other source. The key
   // stays redacted only when the Together reader registers it under its own source.
   for (const source of PROVIDER_IDS.filter((id) => id !== "together")) {
-    for (const rotation of [1, 2]) assert.ok(registerExactCredential(source, `FAKE-OTHER-SOURCE-${source}-rotation-${rotation}`));
+    for (const rotation of [1, 2]) {
+      const value = `FAKE-OTHER-SOURCE-${source}-rotation-${rotation}`;
+      assert.ok(source === "gemini" ? registerExactCredential(source, value, `${value}-refresh`) : registerExactCredential(source, value));
+    }
   }
   assert.equal(JSON.parse(toAnthropicErrorBody("api_error", `A ${key} B`)).error.message, "A <redacted> B");
 });
@@ -241,6 +313,19 @@ for (const [status, code, retryAfter, expectedStatus, expectedBody, noRetry] of 
     assert.equal(fallback.requests.length, 0);
   });
 }
+
+it("logs only the original fields for a Together upstream HTTP error", async (t) => {
+  const { post, logs } = await fixture(t, (_req, res) => {
+    res.writeHead(400, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: { type: "invalid_request_error" } }));
+  });
+  const response = await post();
+  await response.text();
+
+  assert.deepEqual(logs.filter(({ event }) => event === "together_upstream_error"), [
+    { event: "together_upstream_error", fields: { model: REQUEST.model, status: 400 } },
+  ]);
+});
 
 it("maps an upstream SSE error without copying its text", async (t) => {
   const stream = chatSse([chatChunk({ content: "Partial text" }), { error: { code: "bad_chunk", message: KEY } }]);

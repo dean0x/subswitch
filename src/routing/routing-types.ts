@@ -1,3 +1,5 @@
+import type { ProviderId } from "../models.js";
+
 /** Explicit-route contracts. Legacy provider identifiers retain their existing meaning. */
 export type DestinationProviderId = "codex" | "claude";
 export type OriginatingClient = "claude-code" | "codex";
@@ -25,7 +27,7 @@ export interface RoutePolicy {
   affinity: "native-or-explicit";
 }
 export interface AllowanceScope {
-  provider: DestinationProviderId;
+  provider: DestinationProviderId | ProviderId;
   product: string;
   account: string;
   allowanceGroup: string;
@@ -88,12 +90,6 @@ export class RoutingError extends Error {
     readonly status = 400,
   ) {
     super(code);
-  }
-}
-/** Local Messages instruction placement refusal; the caller owns any reconstruction. */
-export class MidConversationSystemError extends RoutingError {
-  constructor() {
-    super("unsupported_mid_conversation_system", 400);
   }
 }
 export const allowanceScope = (profile: Pick<AllowanceScope, "provider" | "product" | "account">): AllowanceScope => ({

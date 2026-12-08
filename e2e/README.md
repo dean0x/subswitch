@@ -7,8 +7,9 @@ follow-ups outside the current parity implementation.
 
 The instructions below cover the existing Claude Code → OpenAI direction.
 
-Manual verification against the real Claude Code CLI and real upstreams.
-Run each step in order; every step depends on the previous one working.
+Steps 1 to 4 check the default routes against the real Claude Code CLI and upstreams.
+Turn off [model redirects](../README.md#model-redirect) before these steps.
+Run the steps in order.
 
 ## 1. Start the proxy
 
@@ -365,10 +366,141 @@ WebSocket, not HTTP POST).
 | 5 | `accept` header | `*/*` | `text/event-stream` | Update in `buildHeaders` |
 | 6 | `session_id` | body field (analytics only) | request header | Remove header; keep body only |
 
+## Model redirect probe
+
+Run `probe:redirect` from the repository root. It starts its own relay with a temporary config.
+It uses a separate loopback port and does not use port 4141.
+
+- **Dry run:** The probe uses a fake client, fake upstream replies and a test sign-in file.
+  It does not contact a live provider or ask for confirmation.
+  Set `evidence_dir` to the absolute path of an existing folder that only you can write to.
+  Use its real path, not a symbolic link.
+
+  ```sh
+  npm run probe:redirect -- --dry-run --evidence-root "$evidence_dir"
+  ```
+
+- **Live:** Install Claude Code and sign in with `codex login` before the check.
+  The probe refuses to run under CI or without a terminal on both stdin and stdout.
+  Type the cap phrase in the prompt to start the check.
+
+  ```sh
+  npm run probe:redirect -- --live
+  ```
+
+The live mode starts one Claude Code process in a temporary folder with only a copy of `package.json`.
+The client has a temporary home and no Claude sign-in.
+The relay translates the real Claude Code request body for Codex. It does not replace the body with a fixed prompt.
+Codex receives the system prompt, tool definitions, probe prompt, subagent turn, and parent continuation with the Agent result.
+Both the main session and the subagent use `claude-opus-5-5`, which the relay redirects to `codex:gpt-6.2-sol`.
+
+Live mode sends at most six Codex requests, with no retries or sign-in refresh.
+The relay sends unmatched Anthropic requests to a local stub, not to the Anthropic API.
+The probe also checks that an invalid rule blocks relay startup, names the rule, and sends no upstream request.
+
+Before a request goes to Codex, the probe checks its shape.
+The user text must be the probe prompt only. Claude Code `<system-reminder>` blocks are not counted.
+All user text in one request, reminders included, has a limit of 64 KiB.
+One `system` message with text only is allowed after the prompt, up to 32 KiB. The probe refuses all other message roles.
+The Agent result must hold the subagent answer, a random value. The Claude Code `agentId:` note can follow it.
+The whole result text, the note included, has a limit of 4,000 characters. The final reply uses the same answer rule.
+
+The report is `redirect-live-<date>.json`. Live mode uses `e2e/gates/` by default.
+It records step results, Codex sends and attempts, local stub replies, the `model` and `redirect` log fields, and the invalid rule name.
+Its `diagnostics` block records the client exit code, a fixed class of the client error, and relay request counts.
+For a refused request, it records the refusal reason and block counts. For a refused Agent result, it records closed facts about its form.
+It does not save prompts, request bodies, or client output.
+
+## Model fallback probe
+
+A `target` rule never sends a matched request to Anthropic. A `primary` rule can send it to Anthropic.
+This probe tests a `primary` rule. It starts a separate loopback relay and does not use port 4141.
+Set `evidence_dir` to the real, absolute path of a private directory that only you can write to.
+
+- **Dry run:** The probe uses a fake client, fake upstreams, and a test sign-in. It does not contact live providers.
+
+  ```sh
+  npm run probe:fallback -- --dry-run --evidence-root "$evidence_dir"
+  ```
+
+- **Offline client check (macOS):** Run this before the live check. The probe uses the real `claude` binary and a loopback stub.
+  It prints the client version and checks the exact source name with `--agent` and with an Agent or Task tool call.
+
+  ```sh
+  npm run probe:named-client
+  ```
+
+- **Live check:** Wait for the release owner's approval. Install Claude Code and sign in to Claude Code and Codex CLI.
+  Run the command in a terminal. The probe refuses to run in CI.
+
+  ```sh
+  npm run probe:fallback:all -- --evidence-root "$evidence_dir"
+  ```
+
+  Type `start the fallback live check: all, 12 upstream requests, no retries or refresh` at the prompt.
+
+The combined check runs `limit`, `named`, and `triggers` in that order. It stops at the first failure.
+Each case has a maximum of two requests to each upstream. The combined maximum is six per upstream.
+To select one case, add `--case <limit|named|triggers>` to `npm run probe:fallback -- --live --evidence-root "$evidence_dir"`.
+Without `--case`, the probe runs `limit`. The same case option works in a dry run.
+
+The `limit` and `named` cases inject a local 429. Codex serves the first turn and its `Read` result.
+After the cooldown, Anthropic must serve two more turns. The probe checks the conversation key and the recovery probe.
+The `named` case also checks the Anthropic model and body length, the logged source name, and the rule's health entry.
+The `triggers` case injects a local 529 and a local 500. Each starts a hop to Codex.
+The tool result goes to Anthropic. The probe records either a 200 or a 400 for that request.
+
+The client uses a temporary home and a directory with only a copy of `package.json`.
+The probe uses the subscription credentials only at the upstream transports.
+One `fallback-<mode>-<id>.json` file records the route rows and results by case.
+A dry pass does not confirm live behavior or the limit signature.
+
+**Live result (2026-12-02, commit 2a6258d):** One combined live run passed all three cases.
+
+| Case | Route rows | Result |
+|---|---|---|
+| `limit` | Codex, Codex, Anthropic, Anthropic | pass; reasons `limit`, `probe`, `returned` |
+| `named` | Codex, Codex, Anthropic, Anthropic | pass; `claudeModel` `claude-haiku-5-5`, rows keep `live-check-named` |
+| `triggers` | Codex, Anthropic, Codex | pass; reasons `overload`, `server_error`; Anthropic tool turn 200, `is_error` false |
+
+Every 429, 529 and 500 in this run came from the local injector. The run does not confirm the real limit signature.
+
+**Passive limit capture:** In normal use, wait for a real Anthropic limit reply.
+Set `limit_dir` to the relay port's private limit directory. By default, use `~/.cache/subswitch/limits/<port>`.
+Use its real, absolute path. Run this command after the release owner's approval:
+
+```sh
+npm run probe:fallback -- --capture "$limit_dir" "$evidence_dir/fallback-limit.json"
+```
+
+The command makes no network request. It selects the first retained Anthropic passthrough 429.
+It saves only the `anthropic-ratelimit-unified*` header names and values. It does not save the body or overwrite a file.
+Do not use the synthetic reply from the live return check to confirm the real limit signature.
+
+## Explicit Messages route probe
+
+This probe supports simulated dry runs only. It uses a fake client and a fake upstream.
+For explicit Messages routes from Claude Code, SubSwitch moves leading system entries to the top-level `system` field.
+Later text-only system entries stay in place in `messages[]`. This form is not live-verified.
+A CI pass does not verify live behavior.
+
+Set `evidence_dir` to the absolute path of an existing folder that only you can write to.
+Use its real path, not a symbolic link. Run the command from the repository root.
+
+```sh
+npm run probe:explicit-messages -- --dry-run --evidence-root "$evidence_dir"
+```
+
+The probe starts a separate loopback relay. It does not use port 4141.
+It checks the role order on the first turn and on the continuation after a `Read` result.
+It sends at most four requests to the fake upstream. It stops after the first upstream error.
+One `explicit-messages-live-<date>-<id>.json` report records the simulated result, role orders, status codes and fixed refusal reasons.
+The report contains no prompt, system text, tool data or sign-in data.
+
 ## Troubleshooting
 
 - `npm run doctor` — prints config plus codex auth state (mode, account
   suffix, token expiry). Never prints token material.
 - Codex requests failing 401 after a refresh → run `codex login`, then retry.
-- `claude-*` traffic must never appear with `route=codex:*` in the logs;
-  if it does, check the model registry (`subswitch models`) and your `providers.codex.aliases` config.
+- `claude-*` traffic does not use `route=codex:*` unless a model redirect is on for that name.
+  Check the `redirect` log field and the file and live rules in `subswitch doctor`.
