@@ -14,13 +14,12 @@ import { join } from "node:path";
 import { loadConfig, type ModelRedirectConfig } from "../../src/config.js";
 import { runDoctorJson } from "../../src/doctor-json.js";
 import { KIMI_REGION_TABLE } from "../../src/kimi-constants.js";
-import { toKimiProxyError } from "../../src/kimi-errors.js";
+import { kimiErrorCodeOf, toKimiProxyError } from "../../src/kimi-errors.js";
 import { kimiGrantOf, type KimiStoreDeps } from "../../src/kimi-native-auth.js";
 import { createKimiNativeStore, type KimiTokenRecord } from "../../src/kimi-native-store.js";
 import { KIMI_REPLY_ERRORS } from "../../src/kimi-stream.js";
 import { err, ok } from "../../src/result.js";
 import type { Item } from "../../src/routing/routing-types.js";
-import { liveDoctorJsonDeps } from "../../src/server.js";
 import { TOGETHER_API_KEY_ENV, type TogetherKeyReaderDeps } from "../../src/together-auth.js";
 import { messageFrames, nativeEvents } from "../fixtures/native-messages.js";
 import { nativeCredential } from "../fixtures/native-profile.js";
@@ -573,14 +572,38 @@ describe("Kimi leg: local sign-in stops", () => {
   }
 
   it("reports the revoked file as expired in JSON doctor", async (t) => {
-    const { authFile } = await startRig(t, { signInFile: "revoked" });
+    const { authFile, kimiFolder } = await startRig(t, { signInFile: "revoked" });
+    const codexAuthFile = join(kimiFolder, "absent-codex.json");
     const loaded = loadConfig({ configPath: "kimi-doctor-fixture.json", globalConfigPath: false, env: {},
-      readFile: () => JSON.stringify({ providers: { kimi: { authFile } } }) });
+      readFile: () => JSON.stringify({ providers: { kimi: { authFile }, codex: { authFile: codexAuthFile } } }) });
     assert.ok(loaded.ok);
+    // Doctor can catch probe errors. Record refusals so the test still fails.
+    const refused: string[] = [];
+    const refuse = (call: string): never => {
+      refused.push(call);
+      return assert.fail(`Unexpected JSON doctor call: ${call}`);
+    };
+    const previousEnv = process.env;
+    t.after(() => { process.env = previousEnv; });
+    process.env = { get [TOGETHER_API_KEY_ENV]() { return refuse("Together environment read"); } };
+
     const report = await runDoctorJson(loaded.value, {
-      ...liveDoctorJsonDeps(), home: undefined, togetherEnv: "absent",
-      readBoundedFile: async () => ok(undefined), probeKeychain: async () => err("missing"),
+      now: () => 0, platform: "linux", home: undefined, togetherEnv: "absent",
+      readBoundedFile: async (path) => path === codexAuthFile ? ok(undefined) : refuse("unexpected file path"),
+      readKimi: async (path, signal) => {
+        if (path !== authFile) return refuse("unexpected Kimi path");
+        try {
+          const { record } = await createKimiNativeStore(authFile).read(signal);
+          return ok({ expires_at: record.expires_at });
+        } catch (cause) {
+          return err(kimiErrorCodeOf(cause));
+        }
+      },
+      probeTogether: async () => refuse("Together probe"),
+      probeKeychain: async () => refuse("Keychain probe"),
+      lstat: async () => refuse("lstat"),
     });
+    assert.deepEqual(refused, [], "JSON doctor must use only fixture data");
     assert.ok(report.ok);
     const { providers } = JSON.parse(report.value) as { providers: readonly Item[] };
     assert.deepEqual(providers.find((row) => row["id"] === "kimi"), {
