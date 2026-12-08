@@ -3,8 +3,15 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
+import { loadConfig } from "../../src/config.js";
 import { KimiNativeError } from "../../src/kimi-errors.js";
+import type { KimiStoreDeps } from "../../src/kimi-native-auth.js";
+import type { KimiNativeStore } from "../../src/kimi-native-store.js";
 import { createConsoleLogger } from "../../src/logger.js";
+import type { LegOutcome } from "../../src/provider-handler.js";
+import { createProxyServer, listenServer } from "../../src/server.js";
+import { buildTestDeps } from "../helpers/server-deps.js";
 import { makeAccessToken, makeAuthFileContent, sseHandler, startFakeUpstream, startSubswitch,
   type RecordedRequest, type UpstreamHandler } from "./fake-upstreams.js";
 
@@ -23,9 +30,22 @@ const entry = (claudeModel: string) => ({ claudeModel });
 const authRows = (model: string, target = opus) => ({ [model]: entry(target) });
 const callerHeaders = { "content-type": "application/json", "Anthropic-Version": "2023-06-01",
   "Anthropic-Beta": "fixture-first,fixture-second", Authorization: "Bearer fixture-caller" };
-const post = (url: string, text: string, path = "/v1/messages") => fetch(`${url}${path}`, {
-  method: "POST", headers: callerHeaders, body: text, signal: AbortSignal.timeout(5000),
+const post = (url: string, text: string, path = "/v1/messages", signal = AbortSignal.timeout(5000)) => fetch(`${url}${path}`, {
+  method: "POST", headers: callerHeaders, body: text, signal,
 });
+const replyClaude: UpstreamHandler = (_req, res) => res.writeHead(200, { "content-type": "application/json" }).end(success);
+const kimiDeps = (read: KimiNativeStore["read"]): KimiStoreDeps => ({
+  openStore: () => ({ coordinationKey: "fixture:kimi-missing", read,
+    readMarker: async () => undefined, withLease: async () => assert.fail("unexpected lease") }),
+  fetch: async () => assert.fail("unexpected Kimi request"), now: () => 0,
+});
+const missingKimiSignIn = (): never => { throw new KimiNativeError("credential_missing"); };
+
+function deferred<T>() {
+  let resolve: (value: T) => void = () => assert.fail("missing promise resolver");
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
 
 async function fake(t: TestContext, handle: UpstreamHandler) {
   const upstream = await startFakeUpstream(handle);
@@ -34,7 +54,7 @@ async function fake(t: TestContext, handle: UpstreamHandler) {
 }
 
 async function relay(t: TestContext, config: Record<string, unknown>, options: NonNullable<Parameters<typeof startSubswitch>[1]> = {},
-  handle: UpstreamHandler = (_req, res) => res.writeHead(200, { "content-type": "application/json" }).end(success)) {
+  handle = replyClaude) {
   const anthropic = await fake(t, handle);
   const logs: string[] = [];
   const proxy = await startSubswitch({ anthropic: { baseUrl: anthropic.url }, ...config },
@@ -54,15 +74,76 @@ async function expectReply(res: Response, status: number, text: string) {
 }
 
 test("forwards a missing Kimi sign-in to Claude once", async t => {
-  const rig = await relay(t, { providers: { kimi: {} }, authFallbacks: authRows("k3") }, { providerDeps: { kimi: {
-    openStore: () => ({ coordinationKey: "fixture:kimi-missing", read: async () => { throw new KimiNativeError("credential_missing"); },
-      readMarker: async () => undefined, withLease: async () => assert.fail("unexpected lease") }),
-    fetch: async () => assert.fail("unexpected Kimi request"), now: () => 0,
-  } } });
+  const rig = await relay(t, { providers: { kimi: {} }, authFallbacks: authRows("k3") },
+    { providerDeps: { kimi: kimiDeps(async () => missingKimiSignIn()) } });
   await expectReply(await post(rig.url, body("k3")), 200, success);
   expectBodies(rig.anthropic.requests, [body(opus)]);
   assert.deepEqual(rig.events("auth_fallback"), ["level=warn event=auth_fallback model=k3 provider=kimi target=k3 reason=credential_missing"]);
 });
+
+async function disconnectRig(t: TestContext, read: KimiNativeStore["read"], closeAfterOutcome: boolean) {
+  const anthropic = await fake(t, replyClaude);
+  const config = loadConfig({ configPath: "inline-test-config.json", globalConfigPath: false, env: {},
+    readFile: () => JSON.stringify({ anthropic: { baseUrl: anthropic.url }, providers: { kimi: {}, codex: { authFile: "/dev/null" } },
+      authFallbacks: authRows("k3") }) });
+  assert.ok(config.ok);
+  const logs: string[] = [];
+  const built = buildTestDeps(config.value.config, createConsoleLogger("debug", line => logs.push(line)),
+    { providerDeps: { kimi: kimiDeps(read) } });
+  assert.ok(built.ok);
+  const deps = built.value;
+  const kimi = deps.providers.kimi;
+  const settled = deferred<{ reason: LegOutcome["reason"] | undefined; destroyed: boolean }>();
+  const server = createProxyServer({ ...deps, providers: { ...deps.providers, kimi: { ...kimi,
+    async handleMessages(...args) {
+      const outcome = await kimi.handleMessages(...args);
+      const [, res] = args;
+      // Close after the real leg maps the failure, before the relay can dispatch it.
+      if (closeAfterOutcome) res.destroy();
+      settled.resolve({ reason: outcome?.reason, destroyed: res.destroyed });
+      return outcome;
+    },
+  } } });
+  t.after(async () => {
+    await deps.shutdownProviders();
+    await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); });
+  });
+  const listen = await listenServer(server, 0, "127.0.0.1");
+  assert.ok(listen.ok);
+  const address = server.address();
+  assert.ok(address !== null && typeof address === "object");
+  return { url: `http://127.0.0.1:${address.port}`, anthropic, logs, settled: settled.promise };
+}
+
+for (const closeDuringRead of [true, false]) {
+  test(closeDuringRead ? "does not switch when the client closes during sign-in" :
+    "does not dispatch a mapped sign-in failure on a closed response", { timeout: 5000 }, async t => {
+    const started = deferred<void>();
+    const release = deferred<void>();
+    t.after(() => release.resolve());
+    const rig = await disconnectRig(t, async () => {
+      started.resolve();
+      await release.promise;
+      return missingKimiSignIn();
+    }, !closeDuringRead);
+    const client = new AbortController();
+    t.after(() => client.abort());
+    const reply = post(rig.url, body("k3", user, { stream: true }), "/v1/messages",
+      AbortSignal.any([client.signal, t.signal])).catch((cause: unknown) => cause);
+
+    await started.promise;
+    if (closeDuringRead) client.abort();
+    else release.resolve();
+    assert.deepEqual(await rig.settled, { reason: closeDuringRead ? undefined : "credential_missing", destroyed: true });
+    release.resolve();
+    const failure = await reply;
+    assert.ok(failure instanceof Error);
+    assert.equal(failure.name, closeDuringRead ? "AbortError" : "TypeError");
+    await nextTurn();
+    assert.deepEqual(rig.logs.filter(line => line.includes("event=auth_fallback ")), []);
+    assert.equal(rig.anthropic.requests.length, 0);
+  });
+}
 
 test("forwards original bytes and caller headers and does not match Claude redirects", async t => {
   const external = await fake(t, (_req, res) => res.writeHead(500).end());
@@ -177,7 +258,7 @@ test("declines duplicate keys on the message path and allows duplicates inside t
 });
 
 async function codexRig(t: TestContext, expiresInMs: number, oauthHandler: UpstreamHandler, inference: UpstreamHandler,
-  extra: Record<string, unknown> = {}) {
+  anthropic = replyClaude) {
   const dir = await mkdtemp(join(tmpdir(), "subswitch-auth-fallback-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const authFile = join(dir, "codex.json");
@@ -185,18 +266,56 @@ async function codexRig(t: TestContext, expiresInMs: number, oauthHandler: Upstr
   const oauth = await fake(t, oauthHandler);
   const codex = await fake(t, inference);
   const rig = await relay(t, { providers: { codex: { authFile, baseUrl: codex.url, oauthTokenUrl: `${oauth.url}/token`,
-    aliases: { [alias]: terra } } }, authFallbacks: authRows(alias), ...extra });
+    aliases: { [alias]: terra } } }, authFallbacks: authRows(alias) }, {}, anthropic);
   return { ...rig, oauth, codex, authFile };
 }
 
-test("falls back on refused Codex renewal and sends the next request to Codex after a new sign-in", async t => {
+for (const status of [200, 403]) {
+  test(`keeps the original Codex ${status} reply for thinking history`, async t => {
+    const fixture = await readFile(new URL("../fixtures/response/text-only.sse", import.meta.url), "utf8");
+    const forbidden: UpstreamHandler = (_req, res) => res.writeHead(403).end("fixture refusal");
+    const rig = await codexRig(t, 3_600_000, (_req, res) => res.writeHead(500).end(),
+      status === 200 ? sseHandler(fixture) : forbidden);
+    const res = await post(rig.url, body(alias, history("thinking")));
+    if (status === 200) {
+      assert.equal(res.status, 200);
+      assert.deepEqual(await res.json(), { id: "resp_text1", type: "message", role: "assistant", model: "gpt-5.5",
+        content: [{ type: "text", text: "Hello from codex" }], stop_reason: "end_turn", stop_sequence: null,
+        usage: { input_tokens: 12, output_tokens: 5 } });
+    } else {
+      await expectReply(res, 403,
+        '{"type":"error","error":{"type":"permission_error","message":"codex upstream error (403): fixture refusal"}}');
+    }
+    assert.equal(rig.codex.requests.length, 1);
+    assert.equal(rig.oauth.requests.length, 0);
+    assert.equal(rig.anthropic.requests.length, 0);
+    assert.deepEqual(rig.events("auth_fallback_declined"), []);
+  });
+}
+
+test("streams the Claude fallback on refused Codex renewal and uses Codex after a new sign-in", async t => {
   const fixture = await readFile(new URL("../fixtures/response/text-only.sse", import.meta.url), "utf8");
-  const rig = await codexRig(t, -1000, (_req, res) => res.writeHead(403).end('{"error":"invalid_grant"}'), sseHandler(fixture));
-  await expectReply(await post(rig.url, body(alias)), 200, success);
+  const claudeSse = [
+    `event: message_start\ndata: {"type":"message_start","message":{"id":"msg_claude","type":"message","role":"assistant","model":"${opus}","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":0}}}`,
+    'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}',
+    'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"héllo from Claude"}}',
+    'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}',
+    'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":4}}',
+    'event: message_stop\ndata: {"type":"message_stop"}',
+  ].join("\n\n") + "\n\n";
+  const rig = await codexRig(t, -1000, (_req, res) => res.writeHead(403).end('{"error":"invalid_grant"}'),
+    sseHandler(fixture), sseHandler(claudeSse));
+  const stream = { stream: true };
+  const first = await post(rig.url, body(alias, user, stream));
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get("content-type"), "text/event-stream");
+  assert.deepEqual(Buffer.from(await first.arrayBuffer()), Buffer.from(claudeSse));
   assert.equal(rig.oauth.requests.length, 1);
   assert.equal(rig.codex.requests.length, 0);
-  assert.equal(rig.anthropic.requests.length, 1);
-  assert.ok(rig.events("auth_fallback")[0]?.endsWith("reason=credential_expired"));
+  expectBodies(rig.anthropic.requests, [body(opus, user, stream)]);
+  assert.deepEqual(rig.events("auth_fallback"), [
+    `level=warn event=auth_fallback model=${terra} provider=codex target=${terra} reason=credential_expired`,
+  ]);
 
   await writeFile(rig.authFile, makeAuthFileContent(makeAccessToken(Date.now() + 3_600_000), "fixture-new-grant"));
   const next = await post(rig.url, body(alias));
