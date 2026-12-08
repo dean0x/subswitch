@@ -49,10 +49,12 @@ if (args[0] === 'fixture-orphan') {
   const trace = (record) => appendFileSync(join(__dirname, 'trace.jsonl'), JSON.stringify(record) + '\\n');
   const run = kind === '-p' ? scenario.runs?.[stdin.slice(-128).split('\\n').at(-1)] : scenario[kind];
   const sessionId = run?.workspaceSession ? basename(process.cwd()) : run?.sessionId;
-  const send = (events) => { for (const event of events ?? []) {
-    const value = sessionId !== undefined && Object.hasOwn(event, 'session_id') ? { ...event, session_id: sessionId } : event;
-    console.log(JSON.stringify(value));
-  } };
+  // Write each event batch in one write. A stop signal then can not end the run in the middle of a batch.
+  const send = (events) => {
+    const lines = (events ?? []).map((event) => JSON.stringify(
+      sessionId !== undefined && Object.hasOwn(event, 'session_id') ? { ...event, session_id: sessionId } : event) + '\\n');
+    if (lines.length > 0) process.stdout.write(lines.join(''));
+  };
   if (run?.hold) {
     const timer = setTimeout(() => { process.exitCode = 2; }, kind === 'list' ? 12000 : 5000);
     process.once('SIGTERM', () => {
