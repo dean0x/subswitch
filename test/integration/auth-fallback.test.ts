@@ -206,7 +206,7 @@ test("does not borrow an entry through an alias or a redirect", async t => {
 test("keeps unknown names, off providers and invalid qualified names on their normal routes", async t => {
   const unknown = "not-a-catalog-fixture";
   const invalid = "together:";
-  const rig = await codexRefusal(t, { authFallbacks: { ...authRows(unknown), ...authRows("k3"), ...authRows(invalid), ...authRows(terra) } });
+  const rig = await codexRefusal(t, { providers: { kimi: { enabled: false } }, authFallbacks: { ...authRows(unknown), ...authRows("k3"), ...authRows(invalid), ...authRows(terra) } });
   await expectReply(await post(rig.url, body(unknown)), 200, success);
   const off = await post(rig.url, body("k3"));
   assert.equal(off.status, 400);
@@ -267,8 +267,10 @@ async function codexRig(t: TestContext, expiresInMs: number, oauthHandler: Upstr
   await writeFile(authFile, makeAuthFileContent(makeAccessToken(Date.now() + expiresInMs)), { mode: 0o600 });
   const oauth = await fake(t, oauthHandler);
   const codex = await fake(t, inference);
-  const rig = await relay(t, { providers: { codex: { authFile, baseUrl: codex.url, oauthTokenUrl: `${oauth.url}/token`,
-    aliases: { [alias]: terra } } }, authFallbacks: authRows(alias), ...extra }, {}, anthropic);
+  const { providers, ...overrides } = extra;
+  const rig = await relay(t, { providers: { ...(typeof providers === "object" && providers !== null ? providers : {}),
+    codex: { authFile, baseUrl: codex.url, oauthTokenUrl: `${oauth.url}/token`, aliases: { [alias]: terra } } },
+    authFallbacks: authRows(alias), ...overrides }, {}, anthropic);
   return { ...rig, oauth, codex, authFile };
 }
 

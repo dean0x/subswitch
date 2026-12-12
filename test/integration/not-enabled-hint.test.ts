@@ -35,6 +35,7 @@ for (const { route, model, name, key, overWindow } of cases) {
       t.after(upstream.close);
       const relay = await startSubswitch({
         anthropic: { baseUrl: upstream.url },
+        providers: { [key]: { enabled: false } },
         ...(overWindow ? { limits: { maxBufferedBodyBytes: 64 } } : {}),
         ...(withHint ? { hints: { notEnabled: "Ask the operator about {id}." } } : {}),
       });
@@ -55,7 +56,7 @@ for (const { route, model, name, key, overWindow } of cases) {
 it("uses the current Cursor choice for complete and over-window requests", async (t) => {
   const stateDir = await mkdtemp(join(tmpdir(), "subswitch-cursor-choice-"));
   const load = (cursorOn: boolean) => loadConfig({ configPath: "fixture", env: {}, readFile: () => JSON.stringify({
-    providers: cursorOn ? { cursor: { allowPaidModels: false } } : {},
+    providers: { cursor: { enabled: cursorOn } },
     limits: { maxBufferedBodyBytes: 256 }, hints: { notEnabled: "Ask about {id}." },
   }) });
   const start = load(true);

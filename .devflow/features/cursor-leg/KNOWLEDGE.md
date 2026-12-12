@@ -24,7 +24,7 @@ updated: 2026-11-29
 - **KB-INV-11** `closeProviders` starts every provider `close()` before `server.close`. `CursorRegistry.closeAll` stops groups, waits for usage queues, removes workspaces, closes the chat map, then flushes usage, all under one deadline.
 - **KB-INV-12** Each started run queues one usage line with a new `runId` (UUID v4). `CursorUsageRecorder` writes through the shared `PrivateJsonlWriter` with `privateRoot` set to the state folder. No disk wait is on the reply path.
 - **KB-INV-13** A Cursor reply message id starts with `msg_cursor_`, in the stream and in the `stream:false` reply (`test/unit/message-reply-ids.test.ts`).
-- **KB-INV-14** The route is on only with a `providers.cursor` block in the user config or a `SUBSWITCH_CONFIG` file. Without it, `serve`, text `doctor` and `models` make no Cursor `exec`, `PATH` search or folder call. `doctor --json` is the only exception. For Cursor, it can query Keychain item attributes and make one `lstat` of the sign-in file without the block. It does not open that file, probe a host, run the Cursor CLI or change provider enablement.
+- **KB-INV-14** An absent Cursor block selects auto mode. Set `enabled: false` for the fixed local off reply. Text `doctor` and `models` do not probe auto or off Cursor. `doctor --json` can check Keychain item attributes and the sign-in file type without a block. It does not run the CLI.
 - **KB-INV-15** `refusingProviderDeps` in `test/helpers/server-deps.ts` gives a Cursor dep that records `cursor.prepare` and throws. A test that needs the leg injects its own deps. `buildTestDeps` uses the refusing set.
 - **KB-INV-16** The live check uses native Claude Code. In both modes `paid_refusal` uses an unknown ID and permits no CLI start. The base check uses `START_CAPS`. The `--paid-grok` mode uses `PAID_START_CAPS` and permits one included Grok run.
 - **KB-AP-1** Do not build a runner outside `src/server.ts` and `src/cursor-runner.ts`, and do not load `node:child_process` in any `src/cursor-*.ts` file. The spawn function comes from `src/server.ts`. A guard in `test/unit/source-text-guards.test.ts` refuses both.
@@ -168,7 +168,7 @@ The chat map keeps adopted workspaces only. Idle chats go at the next `insert`, 
 
 ### Opt-in gate
 
-`config.providers.cursor.optedIn` comes from `detectConfiguredProviders`. In `buildDeps`, the Cursor provider is built only when `optedIn` is true. Without it, the handler is `cursorNotOptedInHandler` (a fixed local 400). The over-window body path in `src/server.ts` uses the same reply before its 413. In `src/cli.ts`, `prepareCursorCommand` returns nothing without opt-in, and doctor gives `not-opted-in`. `resolveLiveCursor` (binary search, `realpath`, state folder) is called only on the opted-in paths.
+`providerState` selects the Cursor route. The server uses `cursorNotOptedInHandler` for explicit off, also for an identified over-window request. Auto Cursor needs positive status before it sends a prompt.
 
 ### Doctor, models and agent scan
 

@@ -269,14 +269,14 @@ for (const exitCode of [44, 1]) {
 }
 
 test("keeps the off-provider reply before a Kimi store read", async t => {
-  const rig = await relay(t, kimiModel);
+  const rig = await relay(t, kimiModel, { providers: { kimi: { enabled: false } } });
   await expectReply(await rig.send(), 400, error("invalid_request_error", "Kimi is not turned on."));
   rig.empty();
   assert.deepEqual(rig.proxy.refusedStoreCalls, []);
 });
 
 async function kimi(t: TestContext, renew = unreachable, state: "expired" | "missing" | "unsafe" | "revoked" | "legacy-denied" | "clock-fault" | "valid" = "expired",
-  inference = unreachable, row = true) {
+  inference = unreachable, row = true, auto = false) {
   const [dir, upstream, token] = await Promise.all([scratch(t), fake(t, inference), fake(t, renew)]);
   const slot = KIMI_REGION_TABLE.global.credentialFile;
   const file = join(dir, "credentials", slot);
@@ -296,15 +296,22 @@ async function kimi(t: TestContext, renew = unreachable, state: "expired" | "mis
   }
   const store = createKimiNativeStore(file);
   const logs: string[] = [];
-  const rig = await relay(t, kimiModel, { ...(row ? {} : { authFallbacks: {} }), providers: { kimi: { authFile: file,
-    baseUrl: `${upstream.url}/coding/v1`, oauthTokenUrl: `${token.url}/api/oauth/token` } } }, {
+  const direct = `${upstream.url}/coding/v1`;
+  const renewUrl = `${token.url}/api/oauth/token`;
+  const rig = await relay(t, kimiModel, { ...(row ? {} : { authFallbacks: {} }),
+    ...(auto ? {} : { providers: { kimi: { authFile: file, baseUrl: direct, oauthTokenUrl: renewUrl } } }) }, {
     logger: createConsoleLogger("debug", line => logs.push(line)),
-    providerDeps: { kimi: { openStore: () => store, fetch, now: () => {
+    providerDeps: { kimi: { openStore: () => store, fetch: auto ? async (input, init) => {
+      const url = String(input);
+      if (url === "https://api.kimi.ai/coding/v1/messages?beta=true") return fetch(`${direct}/messages?beta=true`, init);
+      assert.equal(url, "https://auth.kimi.ai/api/oauth/token");
+      return fetch(renewUrl, init);
+    } : fetch, now: () => {
       if (state === "clock-fault") throw new Error("fixture credential clock failure");
       return now;
     } } },
   });
-  return { ...rig, token, upstream, store, logs, advance: () => { now += 30_001; } };
+  return { ...rig, token, upstream, store, logs, file, record, advance: () => { now += 30_001; } };
 }
 
 const kimiExpired = authError("The Kimi sign-in expired. Run `kimi login` in your own Terminal.");
@@ -333,6 +340,19 @@ for (const row of [false, true]) {
   });
 }
 
+test("TP-120: an auto Kimi request uses a sign-in file created after an absent request", async t => {
+  const rig = await kimi(t, unreachable, "missing", reply(503), true, true);
+  await expectReply(await rig.send(), 401, authError("Subswitch did not find the Kimi sign-in file. Run `kimi login` in your own Terminal."));
+  assert.equal(rig.upstream.requests.length, 0);
+  await writeFile(rig.file, JSON.stringify({ ...rig.record, expires_at: Math.floor(Date.now() / 1000) + 3600 }), { mode: 0o600 });
+  const response = await rig.send();
+  assert.equal(response.status, 503);
+  await response.arrayBuffer();
+  assert.equal(rig.upstream.requests.length, 1);
+  assert.equal(rig.token.requests.length, 0);
+  rig.empty();
+});
+
 test("keeps an expired Kimi sign-in local after an invalid grant", async t => {
   const rig = await kimi(t, reply(400, invalidGrant));
   await expectReply(await rig.send(), 401, kimiExpired);
@@ -341,9 +361,9 @@ test("keeps an expired Kimi sign-in local after an invalid grant", async t => {
   assert.equal(rig.upstream.requests.length, 0);
 });
 
-test("switches only after Kimi inference refuses the renewed sign-in", async t => {
+test("TP-94: switches an auto Kimi source only after inference refuses the renewed sign-in", async t => {
   const renewed = randomUUID();
-  const rig = await kimi(t, reply(200, JSON.stringify({ access_token: renewed, expires_in: 3600 })), "valid", reply(401));
+  const rig = await kimi(t, reply(200, JSON.stringify({ access_token: renewed, expires_in: 3600 })), "valid", reply(401), true, true);
   await expectReply(await rig.send(), 200, success);
   rig.forwarded();
   assert.equal(rig.token.requests.length, 1);

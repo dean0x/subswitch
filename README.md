@@ -24,13 +24,10 @@ permissions, and execution loop.
   Completions. Together charges your balance for each request.
   Claude Code is the only supported client for this route; the Codex client integration
   does not route to Together. See [Together AI (paid API key)](#together-ai-paid-api-key).
-- **Claude Code → Kimi Code (opt-in):** with a `providers.kimi` block in your user
-  configuration, Kimi model names go to the Kimi coding Messages API with the sign-in of
-  your Kimi CLI. Claude Code is the only supported client for this route; the Codex
-  client integration does not route to Kimi. See [Kimi Code](#kimi-code-kimi-cli-sign-in).
-- **Claude Code → Cursor CLI (opt-in):** `cursor:<model-id>` uses your Cursor CLI
-  sign-in when your user config has a `providers.cursor` block. Paid models need
-  explicit opt-in and can incur charges. See [Cursor (CLI)](#cursor-cli).
+- **Claude Code → Kimi Code:** A Kimi request uses your Kimi CLI sign-in.
+  The global region does not need a config block. See [Kimi Code](#kimi-code-kimi-cli-sign-in).
+- **Claude Code → Cursor CLI:** `cursor:<model-id>` uses your Cursor CLI sign-in.
+  Paid models need explicit opt-in and can incur charges. See [Cursor (CLI)](#cursor-cli).
 - **Codex → Claude:** registered Claude models and aliases are translated to
   Messages. OpenAI models continue to OpenAI. Reverse-enabled sessions adapt the
   collaboration namespace so cross-provider task messages are readable.
@@ -44,8 +41,8 @@ settings and client binaries are not patched or downgraded.
 ```
 Claude Code ──► SubSwitch ──► OpenAI for selected OpenAI models
                          ├─► Together for together: models (your paid key)
-                         ├─► Kimi for Kimi models (with the opt-in block)
-                         ├─► Cursor CLI for cursor: models (with the opt-in block)
+                         ├─► Kimi for Kimi models
+                         ├─► Cursor CLI for cursor: models
                          └─► Anthropic for other requests
 
 Codex ───────► SubSwitch ──► Anthropic for selected Claude models
@@ -263,7 +260,7 @@ An older relay refuses a config file with this key.
   A repeated source key rejects the config, even if one spelling uses JSON escapes.
 - The relay ignores an entry if the source does not resolve, its provider is off, or the Claude model is not valid.
   A Gemini, Kimi or Cursor source does not need a provider block. An explicit off setting excludes the source.
-  Together still needs its block for this table even though direct routes do not.
+  Together needs its block for direct requests and for this table.
 
 | Provider | When the relay can switch to Claude |
 | --- | --- |
@@ -468,7 +465,7 @@ The rows are in this order: Codex (`codex`), Together (`together`), Kimi (`kimi`
 | Row field | Meaning |
 |-----------|---------|
 | `id` | Provider ID. |
-| `enabled` | Always `true` for Codex. For other providers, `true` only if their block is in the config file. The relay accepts Together model names even without the block. |
+| `enabled` | Always `true` for Codex. For other providers, `true` only if their block is in the config file. This field does not determine whether an auto provider can serve a direct request. |
 | `state` | Result of the local check. See the states below. |
 | `expiresAt` | Access-token expiry in UTC, or `null`. It can be in the past even when the state is `signed_in`. |
 | `renewable` | Whether the local sign-in record has data for a renewal. |
@@ -817,6 +814,9 @@ When you do not use Together, stop the relay. For the login service, use `subswi
 
 ### Together configuration
 
+Add a `providers.together` block before you make direct Together requests. An empty block is sufficient.
+An explicit metered redirect permits Together only for that rule.
+
 The whole `providers.together` block loads only from the user configuration
 (`$XDG_CONFIG_HOME/subswitch/config.json`, default `~/.config/subswitch/config.json`) or
 from the file that `SUBSWITCH_CONFIG` names. A project `subswitch.config.json` that sets
@@ -863,10 +863,9 @@ output of the [registered Together models](#together-models) stay UNCONFIRMED.
 
 ## Kimi Code (Kimi CLI sign-in)
 
-> **The Kimi route is off by default.** Add a `providers.kimi` block to your user config to enable it.
-> Select a Kimi model directly or with a [model redirect](#model-redirect).
-> Without the block, a direct Kimi request gets a local 400 (`Kimi is not turned on.`).
-> Without the block, an active redirect to Kimi stops the relay at startup.
+> **Kimi uses auto mode without a config block.** Only a Kimi request reads the global sign-in.
+> Add a user config block for mainland China or for a [model redirect](#model-redirect) to Kimi.
+> Set `providers.kimi.enabled: false` to turn Kimi off.
 
 Claude Code is the only supported client for this route. The Codex client integration
 does not route to Kimi. The Kimi route works on macOS and Linux. The automated tests use
@@ -875,7 +874,7 @@ simulated Kimi servers. See [Kimi models](#kimi-models) for the live check resul
 1. Sign in with `kimi login` in your own Terminal. For the mainland China region, use
    `kimi login --region mainland-cn`. SubSwitch supports the files of Kimi CLI versions
    0.38.0 to 2.7.2.
-2. Add this block to your user configuration (`~/.config/subswitch/config.json`):
+2. For a custom setup, add a block to your user configuration (`~/.config/subswitch/config.json`):
 
    ```json
    {
@@ -889,9 +888,8 @@ simulated Kimi servers. See [Kimi models](#kimi-models) for the live check resul
 
 3. Set a Claude Code subagent to a Kimi model. For example, use `model: kimi`.
 
-Without the block, the `kimi` row of the serve banner ends in `(not turned on)`, and the
-`kimi auth:` row of `subswitch doctor` shows `not turned on`. With the block, the banner
-row shows the Kimi host.
+Text `subswitch doctor` checks Kimi only with an enabled block.
+Health and the serve banner also report only the configured route.
 
 ### Kimi sign-in
 
@@ -1033,8 +1031,8 @@ This also applies if you turn Gemini off and on again. An account block or persi
 
 ## Cursor (CLI)
 
-> **The Cursor route is off by default.** Without a `providers.cursor` block, a valid
-> `cursor:` name gets a local 400. SubSwitch does not start the CLI or fall back to Anthropic.
+> **Cursor uses auto mode without a config block.** Cursor requires a verified sign-in before it sends a prompt.
+> Set `providers.cursor.enabled: false` to turn Cursor off. Cursor never falls back to Anthropic.
 > If a body exceeds `limits.maxBufferedBodyBytes` and `model` is not its first field,
 > SubSwitch streams the body to Anthropic unmodified.
 
@@ -1045,7 +1043,7 @@ for the scope of the check.
 1. Install Cursor CLI. Sign in from your terminal with `agent login`.
 2. Use the installed SubSwitch package. If you use a source checkout, build it first
    with `npm run build`. The route needs `dist/cursor-mcp.js`.
-3. Add this block to your user config or the file that `SUBSWITCH_CONFIG` names.
+3. For explicit diagnostics, add this block to your user config or the file that `SUBSWITCH_CONFIG` names.
 
    ```json
    { "providers": { "cursor": {} } }
@@ -1174,11 +1172,11 @@ that `SUBSWITCH_CONFIG` names. A project file that sets the block fails at load.
 The [config reference](#config-reference) lists every key. Cursor does not use a
 `baseUrl` or `accessProfiles` route.
 
-Remove `providers.cursor` to turn Cursor off with no restart. After the reload, new Cursor
-requests get a local 400 (`Cursor is not turned on.`). The relay appends `hints.notEnabled`
+Set `providers.cursor.enabled: false` to turn Cursor off with no restart.
+After the off setting takes effect, new Cursor requests get a local 400 (`Cursor is not turned on.`). The relay appends `hints.notEnabled`
 if you set it. A run that already started can finish. The relay does not log a restart
-notice for the removal. Add the block again to turn Cursor on. The relay uses the same
-Cursor instance and does not repeat workspace setup.
+notice for this change. Set `enabled: true` to turn Cursor on. The relay uses the same
+Cursor instance and does not repeat workspace setup. Remove the block to return to auto mode.
 
 The relay keeps Cursor conversations and their workspaces when you turn Cursor off.
 A chat can resume after you turn Cursor on again if it has not expired and the request matches.
@@ -1376,7 +1374,7 @@ These two effort sets are not live-verified.
 Optional configuration goes in the user config or in a project `subswitch.config.json`
 (gitignored). See [`subswitch.config.example.json`](subswitch.config.example.json) for
 examples and defaults. Some keys load only from the user config or an explicit file.
-Remove the `providers.cursor` block from the example if you want Cursor to stay off.
+Set `providers.cursor.enabled: false` in the example to turn Cursor off.
 
 The config file is located by the following precedence (highest wins):
 
@@ -1601,7 +1599,8 @@ All keys and their defaults:
 | `providers.together.streamIdleTimeoutMs` | `300000` (5 min) | Together stream idle timeout — resets on each SSE chunk |
 | `providers.together.maxSseEventBytes` | `4194304` (4 MiB) | Maximum bytes per individual SSE event from Together |
 | `providers.together.maxAggregateBytes` | `67108864` (64 MiB) | Maximum total accumulated frame bytes for non-streaming response aggregation; exceeding this returns 502 |
-| `providers.kimi` | not set | **Opt-in block.** Without it, Kimi model names get a local 400 and SubSwitch reads no Kimi file. **User config or `SUBSWITCH_CONFIG` only** — a project file that sets any `providers.kimi` key fails at load. |
+| `providers.kimi` | not set | Auto mode without the block. Set only in the user config or a file that `SUBSWITCH_CONFIG` names. |
+| `providers.kimi.enabled` | not set | Set to `false` for a fixed local off reply. An empty block enables explicit diagnostics. |
 | `providers.kimi.region` | `"global"` | `global` (`api.kimi.ai`, `auth.kimi.ai`) or `mainland-cn` (`api.kimi.com`, `auth.kimi.com`). Selects the Kimi hosts and the Kimi CLI sign-in file. |
 | `providers.kimi.baseUrl` | `"https://api.kimi.ai/coding/v1"` (global), `"https://api.kimi.com/coding/v1"` (mainland-cn) | Kimi coding API base URL; requests go to `<baseUrl>/messages?beta=true`. Must use the HTTPS host of the region on the default port. |
 | `providers.kimi.oauthTokenUrl` | `"https://auth.kimi.ai/api/oauth/token"` (global), `"https://auth.kimi.com/api/oauth/token"` (mainland-cn) | Kimi sign-in renewal endpoint. Must use the HTTPS sign-in host of the region on the default port. |
@@ -1614,7 +1613,8 @@ All keys and their defaults:
 | `providers.kimi.streamIdleTimeoutMs` | `300000` (5 min) | Kimi stream idle timeout — resets on each SSE chunk |
 | `providers.kimi.maxSseEventBytes` | `4194304` (4 MiB) | Maximum bytes per individual SSE event from Kimi |
 | `providers.kimi.maxAggregateBytes` | `67108864` (64 MiB) | Maximum total accumulated frame bytes for non-streaming response aggregation; exceeding this returns 502 |
-| `providers.cursor` | not set | **Opt-in block.** User config or `SUBSWITCH_CONFIG` only. Without the block, requests that route to Cursor get a local 400. |
+| `providers.cursor` | not set | Auto mode without the block. Set only in the user config or a file that `SUBSWITCH_CONFIG` names. |
+| `providers.cursor.enabled` | not set | Set to `false` for a fixed local off reply. An empty block enables explicit diagnostics. |
 | `providers.cursor.aliases` | `{}` | Map a name under `cursor:` to a Cursor family, version or CLI ID. Changes apply at reload. |
 | `providers.cursor.binaryPath` | not set | Absolute path to the Cursor CLI. If unset, look for `agent`, then `cursor-agent`, on `PATH`. |
 | `providers.cursor.allowPaidModels` | `false` | Set to `true` to permit verified paid Cursor models. Unknown or unverified models always get a local 400. |

@@ -53,9 +53,9 @@ const sse = (body: string): Record<string, unknown>[] => body.split("\n\n").flat
 const fixture = async (t: TestContext, scenario: FakeCursorScenario, overrides: Record<string, unknown> = {},
   files: { readonly missingEntry?: boolean; readonly unsafeState?: boolean; readonly staleWorkspace?: boolean;
     readonly allowPrepare?: () => Promise<boolean>; readonly onSnapshot?: () => void;
-    readonly gemini?: Readonly<{ enabled: boolean }>; readonly authFallbacks?: Readonly<Record<string, { readonly claudeModel: string }>> } = {}) => {
+    readonly kimi?: Readonly<{ enabled: boolean }>; readonly auto?: boolean; readonly gemini?: Readonly<{ enabled: boolean }>; readonly authFallbacks?: Readonly<Record<string, { readonly claudeModel: string }>> } = {}) => {
   const home = await realpath(await mkdtemp(join(tmpdir(), "cursor-leg-")));
-  const cleanup: (() => Promise<void>)[] = [() => rm(home, { recursive: true, force: true })];
+  const cleanup: (() => Promise<void>)[] = [() => rm(home, { recursive: true, force: true, maxRetries: 3 })];
   t.after(async () => {
     for (const close of cleanup.reverse()) await close();
   });
@@ -74,11 +74,11 @@ const fixture = async (t: TestContext, scenario: FakeCursorScenario, overrides: 
     const parse = (cursor: Record<string, unknown> | undefined, notEnabled?: string) => {
       const parsed = loadConfig({ configPath: "inline-test-config.json", globalConfigPath: false, env: {},
         readFile: () => JSON.stringify({ port, anthropic: { baseUrl: upstream.url }, hints: { notEnabled },
-          authFallbacks: files.authFallbacks, providers: { cursor, gemini: files.gemini, codex: { authFile: join(home, "absent.json") } } }) });
+          authFallbacks: files.authFallbacks, providers: { cursor, kimi: files.kimi, gemini: files.gemini, codex: { authFile: join(home, "absent.json") } } }) });
       assert.ok(parsed.ok);
       return parsed.value;
     };
-    let previousFile = parse(overrides);
+    let previousFile = parse(files.auto ? undefined : overrides);
     const deps = buildTestDeps(previousFile.config, { log: (_level, event, fields) => logs.push({ event, fields }) }, {
       providerDeps: { cursor: { prepare: async (port: number) => {
         preparedPorts.push(port);
@@ -195,6 +195,20 @@ for (const enabled of [false, true, undefined]) {
   });
 }
 
+for (const [label, cursor, files] of [
+  ["Kimi on", {}, { kimi: { enabled: true } }],
+  ["Kimi off", {}, { kimi: { enabled: false } }],
+  ["Cursor on", { enabled: true }, {}],
+  ["Cursor auto", {}, { auto: true }],
+] as const) {
+  test(`TP-23: ${label} does not allow paid Cursor use`, async t => {
+    const relay = await fixture(t, { runs: {} }, cursor, files);
+    await issue(await relay.post({ ...request("paid"), model: "cursor:claude-opus-5-5-high" }), 400,
+      "invalid_request_error", paidRefusal);
+    assert.deepEqual(relay.forms, []);
+  });
+}
+
 test("refuses a paid model with explicit opt-out before any Cursor CLI start (TP-92)", async (t) => {
   const relay = await fixture(t, { runs: {} }, { allowPaidModels: false });
 
@@ -238,7 +252,7 @@ test("bare Cursor families send the mapped CLI ID and get the fixed reply when o
     assert.deepEqual(await reply.json(), errorBody("invalid_request_error", "Gemini is not turned on."));
   };
   await expectGeminiOff();
-  relay.reload(undefined);
+  relay.reload({ enabled: false });
   for (const name of ["grok", "cursor:grok"]) {
     const reply = await relay.post({ ...request(name), model: name });
     assert.equal(reply.status, 400);
@@ -270,7 +284,7 @@ test("refuses a simulated paid effort from a bare Cursor family without startup 
   assert.deepEqual(events, ["cursor_model_not_in_pool"]);
 });
 
-test("keeps both captured limits while Cursor is removed and added during startup", async (t) => {
+test("keeps both captured limits while Cursor is off and back on during startup", async (t) => {
   const start = new AbortController();
   t.after(() => start.abort());
   let capture = (): void => {};
@@ -293,7 +307,7 @@ test("keeps both captured limits while Cursor is removed and added during startu
   try {
     pending.write(raw.slice(0, 1));
     await Promise.race([captured, reply.then(() => assert.fail("The body is incomplete"))]);
-    relay.reload(undefined, "Ask about {id}.");
+    relay.reload({ enabled: false }, "Ask about {id}.");
     const off = await relay.post({ ...request("off"), model: paidModel });
     assert.equal(off.status, 400);
     assert.deepEqual(await off.json(), errorBody("invalid_request_error", "Cursor is not turned on. Ask about cursor."));
@@ -404,7 +418,7 @@ test("closes the original registry once after a snapshot turns Cursor off", asyn
   const relay = await fixture(t, { runs: { first: success("reply") } });
   assert.equal((await messageOf(await relay.post(request("first")))).stop_reason, "end_turn");
   assert.equal((await relay.workspaces()).length, 1);
-  relay.reload(undefined);
+  relay.reload({ enabled: false });
   assert.equal((await relay.workspaces()).length, 1);
   const close = relay.handler.close?.();
   assert.ok(close);

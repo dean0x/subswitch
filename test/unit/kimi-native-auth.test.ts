@@ -142,7 +142,7 @@ describe("Kimi sign-in: read", () => {
     assert.deepEqual(await readdir(home.root), ["credentials"]);
   });
 
-  it("reads a sign-in file created after an absent request without a restart", async t => {
+  it("TP-120: reads a sign-in file created after an absent request without a restart", async t => {
     const home = await kimiHome(t);
     const original = await lstat(home.file);
     await rm(home.file);

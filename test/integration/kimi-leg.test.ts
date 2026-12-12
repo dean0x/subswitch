@@ -222,7 +222,7 @@ const startRig = async (t: TestContext, options: RigOptions = {}) => {
     providers: {
       codex: { baseUrl: codex.url, authFile: codexAuthFile },
       together: { baseUrl: `${together.url}/v1` },
-      ...(options.block === false ? {} : { kimi: {
+      ...(options.block === false ? { kimi: { enabled: false } } : { kimi: {
         region: options.region, authFile, baseUrl: `${kimi.url}/coding/v1`, oauthTokenUrl: `${token.url}/api/oauth/token`, aliases: { [ALIAS]: "k3" },
       } }),
     },
@@ -265,12 +265,12 @@ const errorOf = (reply: Reply): { type: string; message: string } =>
   (JSON.parse(reply.text) as { error: { type: string; message: string } }).error;
 const counts = (fakes: readonly FakeUpstream[]): number[] => fakes.map((fake) => fake.requests.length);
 
-describe("Kimi leg: the block turns the route on", () => {
+describe("Kimi leg: explicit off stops the route", () => {
   for (const [model, path] of [
     ["k3", "/v1/messages"], ["kimi:k3", "/v1/messages"], ["k3", "/v1/messages/count_tokens"],
     ["kimi", "/v1/messages"], ["kimi-highspeed", "/v1/messages"],
   ] as const) {
-    it(`refuses ${model} at ${path} without the Kimi block or any file read`, async (t) => {
+    it(`refuses ${model} at ${path} with explicit off and no file read`, async (t) => {
       const rig = await startRig(t, { block: false });
       const seen: string[] = [];
       const stop = recordFsPaths(rig.kimiFolder, (call, file) => seen.push(`${call} ${file}`));

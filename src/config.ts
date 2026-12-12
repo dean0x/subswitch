@@ -445,6 +445,7 @@ const isKimiCredentialPath = (path: string, credentialFile: string): boolean =>
  */
 const KimiProviderSchema = z.strictObject({
   kind: z.literal("kimi"),
+  enabled: z.boolean().optional(),
   region: z.enum(KIMI_REGIONS).default("global"),
   authFile: z.string().min(1).optional(),
   baseUrl: CredentialUrlSchema.optional(),
@@ -484,6 +485,7 @@ const CursorAliasesSchema = AliasesSchema.refine(
 );
 
 const CursorProviderSchema = z.strictObject({
+  enabled: z.boolean().optional(),
   aliases: CursorAliasesSchema,
   binaryPath: z.string().refine((path) => isAbsolute(path) && !path.includes("\0"), {
     message: "use an absolute binary path without a null byte",
@@ -1173,6 +1175,7 @@ const PROVIDER_RESOLVERS: {
   }),
   together: ({ kind: _kind, ...file }, optedIn) => ({ ...file, optedIn }),
   kimi: (file, optedIn) => ({
+    ...(file.enabled === undefined ? {} : { enabled: file.enabled }),
     region: file.region,
     authFile: file.authFile,
     baseUrl: file.baseUrl,

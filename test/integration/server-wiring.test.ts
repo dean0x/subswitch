@@ -14,9 +14,17 @@ import net from "node:net";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { loadConfig, type Config } from "../../src/config.js";
-import { createProxyServer, liveGeminiDeps } from "../../src/server.js";
+import { createProxyServer, liveCursorDeps, liveGeminiDeps } from "../../src/server.js";
 import { buildTestDeps, refusingProviderDeps } from "../helpers/server-deps.js";
-import { err } from "../../src/result.js";
+import { err, ok } from "../../src/result.js";
+import { homedir, tmpdir } from "node:os";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { writeFakeCursorAgent } from "../helpers/cursor-fake-agent.js";
+import { runDoctor } from "../../src/doctor.js";
+import { KIMI_REGION_TABLE } from "../../src/kimi-constants.js";
+import { createKimiNativeStore } from "../../src/kimi-native-store.js";
+import { KimiNativeError } from "../../src/kimi-errors.js";
+import type { KimiStoreDeps } from "../../src/kimi-native-auth.js";
 import { createKeychainReader } from "../../src/keychain-read.js";
 import { GEMINI_DEFAULT_HOST } from "../../src/gemini-constants.js";
 import { randomUUID } from "node:crypto";
@@ -72,6 +80,86 @@ for (const abort of [false, true]) {
     assert.deepEqual(await health(), idle);
   });
 }
+
+const sendModel = (url: string, model: string) => fetch(`${url}/v1/messages`, {
+  method: "POST", headers: { "content-type": "application/json" },
+  body: JSON.stringify({ model, max_tokens: 16, messages: [{ role: "user", content: "hello" }] }),
+});
+
+it("TP-119: reads only the global Kimi slot and only for a Kimi request", async t => {
+  const opened: string[] = [], reads: string[] = [];
+  const now = Date.now();
+  const kimi: KimiStoreDeps = { now: () => now, openStore: (path: string) => {
+    opened.push(path);
+    return { ...createKimiNativeStore(path), read: async () => {
+      reads.push(path);
+      return { raw: "{}", record: { access_token: randomUUID(), refresh_token: randomUUID(), token_type: "Bearer",
+        scope: "fixture", expires_at: Math.floor(now / 1000) + 3600, expires_in: 3600 } };
+    } };
+  }, fetch: async input => {
+    assert.equal(String(input), "https://api.kimi.ai/coding/v1/messages?beta=true");
+    return new Response("{}", { status: 503 });
+  } };
+  const proxy = await startSubswitch({}, { providerDeps: { kimi } });
+  t.after(proxy.close);
+  assert.deepEqual(reads, []);
+  assert.match(await (await fetch(`${proxy.url}/__subswitch/health`)).text(), /"id":"kimi","configured":false/);
+  const loaded = loadConfig({ configPath: "/fixture/config.json", env: {}, readFile: () => "{}" });
+  assert.ok(loaded.ok);
+  await runDoctor(loaded.value.config, "/fixture/config.json", true, {
+    write: () => {}, readAuthFile: async () => "{}", httpGet: async () => ({ ok: false, connectionRefused: true }),
+    tlsConnect: async host => { assert.notEqual(host, "api.kimi.ai"); return { kind: "reachable" }; },
+    listAgentFiles: async () => [], readTextFile: async () => "", color: false, kimiStore: kimi,
+  });
+  const codex = await sendModel(proxy.url, "terra");
+  assert.equal(codex.status, 401);
+  await codex.arrayBuffer();
+  assert.deepEqual(reads, []);
+  const response = await sendModel(proxy.url, "kimi");
+  assert.equal(response.status, 503);
+  await response.arrayBuffer();
+  const globalSlot = join(homedir(), ".kimi-code", "credentials", KIMI_REGION_TABLE.global.credentialFile);
+  assert.deepEqual(opened, [globalSlot]);
+  assert.deepEqual(reads, [globalSlot]);
+});
+
+it("TP-129: unknown auto Kimi sign-in stops locally even with a fallback row", async t => {
+  const calls: string[] = [];
+  const origin = await startFakeUpstream((_req, res) => res.end("from Claude"));
+  t.after(origin.close);
+  const proxy = await startSubswitch({ anthropic: { baseUrl: origin.url }, authFallbacks: { kimi: { claudeModel: "opus" } } },
+    { providerDeps: { kimi: { now: Date.now, openStore: path => ({ ...createKimiNativeStore(path),
+      read: async () => { calls.push("read"); throw new KimiNativeError("unavailable"); },
+    }), fetch: async () => { calls.push("fetch"); return new Response("unexpected", { status: 500 }); } } } });
+  t.after(proxy.close);
+  const response = await sendModel(proxy.url, "kimi");
+  assert.equal(response.status, 401);
+  assert.match(await response.text(), /Subswitch could not read or write the Kimi sign-in files/);
+  assert.deepEqual(calls, ["read"]);
+  assert.equal(origin.requests.length, 0);
+});
+
+it("TP-129: unverified auto Cursor sign-in stops locally even with a fallback row", async t => {
+  const origin = await startFakeUpstream((_req, res) => res.end("from Claude"));
+  t.after(origin.close);
+  const home = await mkdtemp(join(await realpath(tmpdir()), "subswitch-cursor-sign-in-"));
+  const entryPath = join(home, "cursor-mcp.js");
+  await writeFile(entryPath, "// Fake Cursor MCP entry.");
+  const binaryPath = await writeFakeCursorAgent(home, { status: { stdout: "Unknown status\n" } });
+  const proxy = await startSubswitch({ anthropic: { baseUrl: origin.url },
+    authFallbacks: { "cursor:grok": { claudeModel: "opus" } } }, { providerDeps: { cursor: { prepare: async port => {
+    const ready = await liveCursorDeps({ binaryPath, port }, { HOME: home, XDG_CACHE_HOME: join(home, "cache") }, home);
+    return ready.ok ? ok({ ...ready.value, entryPath, runnerFor: () => ready.value.runner }) : ready;
+  } } } });
+  t.after(async () => { await proxy.close(); await rm(home, { recursive: true, force: true }); });
+  const response = await sendModel(proxy.url, "cursor:grok");
+  assert.equal(response.status, 503);
+  assert.match(await response.text(), /Subswitch could not verify the Cursor sign-in/);
+  const trace = await readFile(join(home, "trace.jsonl"), "utf8");
+  assert.match(trace, /"kind":"status"/);
+  assert.doesNotMatch(trace, /"kind":"-p"/);
+  assert.equal(origin.requests.length, 0);
+});
 
 const geminiOrigin = `https://${GEMINI_DEFAULT_HOST}`;
 it("warns once about a legacy alias collision with bare Cursor routes active (TP-112)", t => {

@@ -21,6 +21,7 @@ import {
   enumerateDestinations,
   isLoopbackHost,
   providerConfigFor,
+  providerState,
   userConfigPath,
   withCredential,
   type LoadConfigOptions,
@@ -45,6 +46,41 @@ const missingFile = (): never => {
   error.code = "ENOENT";
   throw error;
 };
+
+for (const id of ["kimi", "cursor"] as const) {
+  it(`TP-126: ${id} uses an explicit off key, an empty block is on, and no block is auto`, () => {
+    for (const [block, state] of [[{ enabled: false }, "off"], [{}, "configured"], [undefined, "auto"]] as const) {
+      const loaded = loadConfig({ env: { SUBSWITCH_CONFIG: "/fixture/config.json" },
+        readFile: () => JSON.stringify({ providers: { [id]: block } }) });
+      assert.ok(loaded.ok, loaded.ok ? "" : loaded.error.message);
+      assert.equal(providerState(loaded.value.config.providers[id]).kind, state);
+      assert.equal(providerConfigFor(loaded.value.config, id).active, state === "configured");
+    }
+  });
+
+  it(`TP-127: refuses the ${id} off key from a project file`, () => {
+    const loaded = loadConfig({ cwd: "/project", globalConfigPath: "/user/config.json", env: {},
+      readFile: path => path === "/user/config.json" ? "{}" : JSON.stringify({ providers: { [id]: { enabled: false } } }) });
+    assert.ok(!loaded.ok);
+    assert.ok(loaded.error.message.includes(`providers.${id} not allowed in project configuration`));
+  });
+}
+
+it("TP-130: Together with no block stays off and reads no key on a direct route", async t => {
+  const loaded = loadConfig({ globalConfigPath: false, readFile: missingFile, env: {} });
+  assert.ok(loaded.ok);
+  const reads: string[] = [];
+  const result = buildTestDeps(loaded.value.config, { log: () => {} }, { refusedStoreCalls: reads });
+  assert.ok(result.ok);
+  t.after(result.value.shutdownProviders);
+  const req = new IncomingMessage(new Socket());
+  t.after(() => req.socket.destroy());
+  const res = new ServerResponse(req);
+  await result.value.providers.together.handleMessages(req, res, Buffer.alloc(0),
+    { model: "together:fixture/model", messages: [{ role: "user", content: "hello" }] }, "fixture/model");
+  assert.deepEqual(reads, []);
+  assert.equal(res.statusCode, 400);
+});
 
 describe("Cursor paid model default", () => {
   const loadCursor = (cursor: unknown) => loadConfig({
@@ -452,7 +488,7 @@ describe("Kimi config block", () => {
   const loadUser = (user: unknown) => loadConfig({ cwd: "/fixture/project", globalConfigPath: "/fixture/user.json", env: {},
     readFile: (path) => path === "/fixture/user.json" ? JSON.stringify(user) : missingFile() });
 
-  it("defaults to the global region, its hosts and its Kimi CLI slot, turned off", () => {
+  it("TP-131: defaults to the global region, its hosts and its Kimi CLI slot in auto", () => {
     const result = loadConfig({ readFile: missingFile, env: {} });
     assert.ok(result.ok);
     const { kimi } = result.value.config.providers;
@@ -464,7 +500,7 @@ describe("Kimi config block", () => {
     assert.equal(result.value.configuredProviders.has("kimi"), false);
   });
 
-  it("takes the mainland-cn hosts and slot from the region table", () => {
+  it("TP-131: takes the mainland-cn hosts and slot from the region table", () => {
     const result = loadKimi({ region: "mainland-cn" });
     assert.ok(result.ok, !result.ok ? result.error.message : undefined);
     const { kimi } = result.value.config.providers;
@@ -492,7 +528,7 @@ describe("Kimi config block", () => {
     });
   }
 
-  it("turns the route on only when the block is in the user config or in SUBSWITCH_CONFIG", () => {
+  it("marks Kimi configured with a user or SUBSWITCH_CONFIG block", () => {
     const fromUser = loadUser({ providers: { kimi: {} } });
     assert.ok(fromUser.ok, !fromUser.ok ? fromUser.error.message : undefined);
     assert.equal(fromUser.value.config.providers.kimi.optedIn, true);

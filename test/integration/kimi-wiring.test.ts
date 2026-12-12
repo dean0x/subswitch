@@ -111,16 +111,16 @@ const withHome = async <T>(home: string, body: () => Promise<T>): Promise<T> => 
 };
 
 describe("Kimi wiring: the opt-in gate", () => {
-  it("without the block, a Kimi model gets the fixed local error and no Kimi dep is used", async (t) => {
+  it("with explicit off, a Kimi model gets the fixed local error and no Kimi dep is used", async (t) => {
     const probe = recordingKimiDeps();
-    const subswitch = await startSubswitch({}, { providerDeps: { kimi: probe.deps } });
+    const subswitch = await startSubswitch({ providers: { kimi: { enabled: false } } }, { providerDeps: { kimi: probe.deps } });
     t.after(subswitch.close);
     const response = await postKimi(subswitch.url);
     assert.equal(response.status, 400);
     assert.equal(await response.text(), JSON.stringify({
       type: "error", error: { type: "invalid_request_error", message: "Kimi is not turned on." },
     }));
-    assert.deepEqual(probe.opened, [], "no Kimi store is made without the block");
+    assert.deepEqual(probe.opened, [], "no Kimi store is made when off");
     assert.deepEqual(probe.calls, []);
   });
 
@@ -260,7 +260,7 @@ describe("Kimi wiring: health", () => {
   });
 });
 
-describe("Kimi wiring: doctor and buildDeps agree", () => {
+describe("Kimi wiring: doctor does not read the auto sign-in", () => {
   const doctorIO = (kimi: KimiStoreDeps, hosts: string[]): DoctorIO => ({
     write: () => undefined,
     readAuthFile: async () => { throw Object.assign(new Error("ENOENT: fixture"), { code: "ENOENT" }); },
@@ -273,7 +273,7 @@ describe("Kimi wiring: doctor and buildDeps agree", () => {
   });
 
   for (const withBlock of [false, true]) {
-    it(`${withBlock ? "with" : "without"} the block, doctor reads the Kimi store only when the leg does`, async (t) => {
+    it(`${withBlock ? "with" : "without"} the block, only configured Kimi gets a doctor read`, async (t) => {
       const { home, authFile } = await kimiHome(t);
       const loaded = loadFixture(home, withBlock ? { providers: { kimi: { authFile } } } : {});
       const doctor = recordingKimiDeps();
@@ -290,8 +290,8 @@ describe("Kimi wiring: doctor and buildDeps agree", () => {
       await (await postKimi(`http://127.0.0.1:${port}`)).arrayBuffer();
       const doctorRead = doctor.calls.includes("read");
       const legRead = leg.calls.includes("read");
-      assert.equal(doctorRead, legRead, "doctor and the leg must agree on the block");
-      assert.equal(legRead, withBlock);
+      assert.equal(doctorRead, withBlock);
+      assert.equal(legRead, true);
       assert.equal(hosts.includes("api.kimi.ai"), withBlock, "doctor probes the Kimi host only with the block");
       assert.deepEqual(doctor.calls.filter((call) => call !== "read"), [], "doctor never renews or locks");
     });
