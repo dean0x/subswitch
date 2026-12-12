@@ -63,7 +63,7 @@ const report = { mode: "report", note } as const;
 
 for (const cause of ["credential_missing", "credential_expired"] as const) {
   for (const step of ["getCredentials", "forceRefresh"] as const) {
-    it(`takes ${cause} from ${step} without a reply`, async (t) => {
+    it(`keeps ${cause} from ${step} local even with a hand-off`, async (t) => {
       const res = response();
       const error = { kind: "auth", cause, message: "sign in again" } as const;
       const fetchImpl = t.mock.fn(async () => new Response(null, { status: 401 }));
@@ -72,9 +72,9 @@ for (const cause of ["credential_missing", "credential_expired"] as const) {
         auth: { ...options().auth, refreshable, [step]: async () => err(error) },
       }));
 
-      assert.deepEqual(outcome, { kind: "sign_in_failed", reason: cause, error });
-      assert.equal(res.headersSent, false);
-      assert.equal(res.writableEnded, false);
+      assert.equal(outcome, undefined);
+      assert.equal(res.statusCode, 401);
+      assert.equal(res.writableEnded, true);
       assert.equal(fetchImpl.mock.callCount(), refreshable ? 1 : 0);
       assert.equal(res.listenerCount("close"), 0);
     });
@@ -87,7 +87,7 @@ it("does not return a hand-off after the response head is sent", async (t) => {
   const outcome = await runTranslatedLeg(res, options({ handOff: take, auth: {
     ...options().auth, getCredentials: async () => {
       res.writeHead(200);
-      return err({ kind: "auth", cause: "credential_missing", message: "sign in again" });
+      return err({ kind: "auth", cause: "credential_refused", message: "sign in again" });
     },
   } }));
 
@@ -143,7 +143,7 @@ for (const error of [
 }
 
 for (const handOff of [undefined, report]) {
-  it(`writes the local sign-in error ${handOff === undefined ? "without an option" : "with the report note"}`, async (t) => {
+  it(`writes the local sign-in error ${handOff === undefined ? "without an option" : "without a report note even when requested"}`, async (t) => {
     const res = response();
     const end = t.mock.method(res, "end");
     const error = { kind: "auth", cause: "credential_missing", message: "sign in again" } as const;
@@ -152,9 +152,8 @@ for (const handOff of [undefined, report]) {
     } }));
 
     assert.equal(res.statusCode, 401);
-    const message = handOff === undefined ? "sign in again" : `sign in again ${note}`;
-    assert.equal(end.mock.calls[0]?.arguments[0], `{"type":"error","error":{"type":"authentication_error","message":"${message}"}}`);
-    assert.deepEqual(outcome, handOff === undefined ? undefined : { kind: "sign_in_failed", reason: "credential_missing", error });
+    assert.equal(end.mock.calls[0]?.arguments[0], '{"type":"error","error":{"type":"authentication_error","message":"sign in again"}}');
+    assert.equal(outcome, undefined);
   });
 }
 

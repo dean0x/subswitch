@@ -35,6 +35,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `authFallbacks` switches to Claude only after a model call returns HTTP 401.
+  A missing or expired sign-in gives local sign-in instructions. In 0.14.0 these cases could switch to Claude.
+- Gemini checks for a new sign-in on the next request after an absent, expired or invalid record, or a refused sign-in.
+
 - Gemini `hydrogen`, `neon` and `carbon` accept `output_config.effort`. Each tier
   defaults to `high`. Exact effort IDs keep their wire behavior.
 - The model list marks `k3` and `k3-256k` retired. Exact pins still go to Kimi.

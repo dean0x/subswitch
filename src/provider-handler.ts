@@ -8,7 +8,7 @@ export type UpstreamFailureObserver = (failure: ClassifiedFailure) => void;
 
 export type LegOutcome = {
   readonly kind: "sign_in_failed";
-  readonly reason: "credential_missing" | "credential_expired" | "upstream_auth";
+  readonly reason: "upstream_auth";
   readonly error: ProxyError;
 };
 

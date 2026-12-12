@@ -22,10 +22,10 @@ it("renders a reload rejection with its reason", () => {
 describe("auth fallback log lines", () => {
   const history = "omit this fixture history";
   const cases = [
-    { event: "auth_fallback", fields: { provider: "codex", model: "gpt-6.1-terra", target: "gpt-6.1-terra", reason: "credential_missing" },
-      suffix: "model=gpt-6.1-terra provider=codex target=gpt-6.1-terra reason=credential_missing" },
-    { event: "auth_fallback", fields: { provider: "cursor", target: "composer-2.5", reason: "credential_missing" },
-      suffix: "provider=cursor target=composer-2.5 reason=credential_missing" },
+    { event: "auth_fallback", fields: { provider: "codex", model: "gpt-6.1-terra", target: "gpt-6.1-terra", reason: "upstream_auth" },
+      suffix: "model=gpt-6.1-terra provider=codex target=gpt-6.1-terra reason=upstream_auth" },
+    { event: "auth_fallback", fields: { provider: "cursor", target: "composer-2.5", reason: "upstream_auth" },
+      suffix: "provider=cursor target=composer-2.5 reason=upstream_auth" },
     { event: "auth_fallback", fields: { provider: "together", entry: 2, target: "entry=2", reason: "upstream_auth" },
       suffix: 'provider=together target="entry=2" entry=2 reason=upstream_auth' },
     { event: "auth_fallback_ignored", fields: { entry: 3, reason: "unknown_model" },

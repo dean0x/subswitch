@@ -68,6 +68,10 @@ export const GEMINI_ERRORS = {
     kind: "auth", status: 401, event: GEMINI_EVENTS.credentialLoadFailed,
     text: "The Gemini sign-in record is not valid.", hint: SIGN_IN,
   },
+  sign_in_expired: {
+    kind: "auth", status: 401, event: GEMINI_EVENTS.tokenRefreshFailed,
+    text: "The Gemini sign-in expired.", hint: SIGN_IN,
+  },
   sign_in_again: {
     kind: "auth", status: 401, event: GEMINI_EVENTS.tokenRefreshFailed,
     text: "The Gemini sign-in is not usable.", hint: SIGN_IN,
@@ -129,6 +133,7 @@ export const toGeminiProxyError = (code: GeminiErrorCode, cause?: "credential_re
   const entry: GeminiErrorEntry = GEMINI_ERRORS[code];
   const message = `${entry.text} ${entry.hint}`;
   if (code === "missing") return { kind: "auth", message, cause: "credential_missing" };
+  if (code === "sign_in_expired") return { kind: "auth", message, cause: "credential_expired" };
   if (code === "sign_in_again" && cause !== undefined) return { kind: "auth", message, cause };
   return entry.kind === "upstream" ? { kind: "upstream", status: entry.status, message } : { kind: entry.kind, message };
 };

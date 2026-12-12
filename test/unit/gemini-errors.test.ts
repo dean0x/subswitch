@@ -50,7 +50,7 @@ it("uses a closed table with fixed client and log mappings", () => {
     "RESOURCE_EXHAUSTED", "TOS_VIOLATION", "UNSUPPORTED_CLIENT", "VALIDATION_REQUIRED", "account_blocked",
     "bootstrap_blocked", "bootstrap_busy", "bootstrap_cancelled", "bootstrap_credential", "bootstrap_project", "bootstrap_response",
     "bootstrap_timeout", "bootstrap_transport", "cancelled", "credential_failed", "denied", "empty_stream", "exec_failed", "image_unsupported", "invalid_record", "invalid_request", "malformed",
-    "missing", "output_too_large", "rate_limited", "request_timeout", "sign_in_again", "signature_missing", "timeout",
+    "missing", "output_too_large", "rate_limited", "request_timeout", "sign_in_again", "sign_in_expired", "signature_missing", "timeout",
     "unsupported_platform", "upstream_error",
   ]);
 });
@@ -64,6 +64,8 @@ for (const code of Object.keys(GEMINI_ERRORS) as (keyof typeof GEMINI_ERRORS)[])
     assert.equal(error.message, `${entry.text} ${entry.hint}`);
     if (code === "missing") {
       assert.equal(error.kind === "auth" && error.cause, "credential_missing");
+    } else if (code === "sign_in_expired") {
+      assert.equal(error.kind === "auth" && error.cause, "credential_expired");
     } else {
       assert.equal(Object.hasOwn(error, "cause"), false);
     }

@@ -266,16 +266,13 @@ An older relay refuses a config file with this key.
 
 | Provider | When the relay can switch to Claude |
 | --- | --- |
-| Codex | No sign-in file, a renewal that confirms the sign-in has ended, or a final model call that returns HTTP 401. |
-| Kimi | No sign-in file, a renewal reply that confirms the sign-in has ended, or a final model call that returns HTTP 401. |
-| Together | No key in the relay environment or Keychain, or a final model call that returns HTTP 401. A malformed key or a failed Keychain check does not qualify. |
-| Gemini | No sign-in in Keychain, or a model call that refuses the sign-in. The model call must return HTTP 401. A refusal at the initial setup call does not qualify. Local expiry alone does not qualify. |
-| Cursor | Cursor signed-out fallback not verified live. The signed-out test found no specific sign-out signal in the run output. The relay does not switch on a Cursor failure. |
+| Codex, Kimi, Together | A final model call returns HTTP 401. |
+| Gemini | A model call returns HTTP 401 and the relay cannot use a replacement sign-in. |
+| Cursor | The relay does not switch on a Cursor failure. |
 
-A token service limit (HTTP 429) or timeout (HTTP 408) does not mean the sign-in has ended.
+A missing or expired sign-in returns the provider's sign-in instructions. It does not cause a switch.
+An HTTP 401 from a setup call or a token service does not qualify.
 An HTTP 403 from the model call does not cause a switch. The relay never switches after it starts the client reply.
-For Kimi and Gemini, only the request that sees the refusal switches. Later requests with the same sign-in get the normal provider reply until you sign in again.
-For Codex, the relay keeps a confirmed ended renewal for 60 seconds. Requests with the same sign-in in that time also switch.
 Only complete Claude Code `/v1/messages` requests within `limits.maxBufferedBodyBytes` can switch.
 The switch does not apply to `count_tokens`, a primary-rule hop, or the Codex client ingress.
 A duplicate key on the message path stops the switch. The client gets the normal provider reply.
@@ -1027,7 +1024,7 @@ If the Keychain dialog names `security` for this read, choose **Allow**. A dialo
 Other programs that run `security` as your user can then also read the item.
 
 Run one `subswitch serve` process for many sessions. This lets the sessions share the sign-in reads.
-When the token expires, run agy once.
+If the sign-in is absent or expired, run `agy`. The next Gemini request checks for the new sign-in without a restart.
 A config reload does not clear a Gemini account block, a persistent Keychain refusal, or the record of recent sign-in refusals.
 This also applies if you turn Gemini off and on again. An account block or persistent Keychain refusal stays until restart.
 

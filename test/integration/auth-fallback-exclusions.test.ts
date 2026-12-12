@@ -8,6 +8,7 @@ import { createKeychainReader } from "../../src/keychain-read.js";
 import { KIMI_REGION_TABLE } from "../../src/kimi-constants.js";
 import { kimiGrantOf } from "../../src/kimi-native-auth.js";
 import { createKimiNativeStore, type KimiTokenRecord } from "../../src/kimi-native-store.js";
+import { createConsoleLogger } from "../../src/logger.js";
 import { ok } from "../../src/result.js";
 import { BOOTSTRAP, GENERATE, GEMINI_TEST_MODEL, geminiTestProvider, startGeminiFake } from "../fixtures/gemini.js";
 import { makeAccessToken, makeAuthFileContent, rawHttpRequest, startFakeUpstream, startSubswitch,
@@ -65,13 +66,17 @@ async function expectReply(response: Response, status: number, text: string) {
 }
 
 async function codex(t: TestContext, inference: UpstreamHandler, renew: UpstreamHandler = unreachable,
-  { expired = false, requestTimeoutMs = 4_000 } = {}) {
+  { expired = false, requestTimeoutMs = 4_000, extra = {} as Record<string, unknown> } = {}) {
   const [upstream, oauth, dir] = await Promise.all([fake(t, inference), fake(t, renew), scratch(t)]);
   const authFile = join(dir, "codex.json");
   await writeFile(authFile, makeAuthFileContent(makeAccessToken(Date.now() + (expired ? -60_000 : 3_600_000))), { mode: 0o600 });
   const rig = await relay(t, codexModel, { providers: { codex: { authFile,
-    baseUrl: upstream.url, oauthTokenUrl: `${oauth.url}/token`, requestTimeoutMs } } });
+    baseUrl: upstream.url, oauthTokenUrl: `${oauth.url}/token`, requestTimeoutMs } }, ...extra });
   return { ...rig, upstream, oauth };
+}
+
+function codexRefusal(t: TestContext, extra: Record<string, unknown>) {
+  return codex(t, reply(401), reply(200, JSON.stringify({ access_token: makeAccessToken(Date.now() + 7_200_000) })), { extra });
 }
 
 for (const [status, type] of [[429, "rate_limit_error"], [500, "api_error"], [503, "api_error"], [529, "api_error"],
@@ -115,10 +120,10 @@ for (const [name, handle, text] of [
   });
 }
 
-test("forwards when Codex renewal returns 400 with invalid_grant", async t => {
+test("keeps the Codex expiry reply after an invalid grant", async t => {
   const rig = await codex(t, unreachable, reply(400, invalidGrant), { expired: true });
-  await expectReply(await rig.send(), 200, success);
-  rig.forwarded();
+  await expectReply(await rig.send(), 401, authError("The Codex sign-in expired. Run `codex login` in your own Terminal."));
+  rig.empty();
   assert.equal(rig.oauth.requests.length, 1);
   assert.equal(rig.upstream.requests.length, 0);
 });
@@ -155,8 +160,8 @@ test("ends a committed Codex response with a stream error after the upstream clo
 
 const geminiSignIn = authError("The Gemini sign-in is not usable. Sign in again with `agy` in your own Terminal.");
 
-function gemini(t: TestContext, fixture: Awaited<ReturnType<typeof startGeminiFake>>, reader = fixture.deps.reader) {
-  return relay(t, GEMINI_TEST_MODEL, { providers: { gemini: geminiTestProvider } },
+function gemini(t: TestContext, fixture: Awaited<ReturnType<typeof startGeminiFake>>, reader = fixture.deps.reader, row = true) {
+  return relay(t, GEMINI_TEST_MODEL, { ...(row ? {} : { authFallbacks: {} }), providers: { gemini: geminiTestProvider } },
     { providerDeps: { gemini: { ...fixture.deps, reader } } });
 }
 
@@ -183,26 +188,25 @@ for (const scenario of ["same bearer", "replacement bearer", "inference refusal"
     if (scenario === "same bearer") {
       await expectReply(await rig.send(), 401, geminiSignIn);
       rig.empty();
-      assert.equal(readSecret.mock.callCount(), 2);
+      assert.equal(readSecret.mock.callCount(), 3);
       assert.deepEqual(fixture.upstream.requests.map(req => req.url), paths);
     }
   });
 }
 
-for (const exitCode of [44, 1]) {
-  test(`uses the Gemini Keychain exit ${exitCode} result`, async t => {
+for (const [exitCode, row] of [[44, true], [44, false], [1, true]] as const) {
+  test(`uses the Gemini Keychain exit ${exitCode} result (entry: ${row})`, async t => {
     const fixture = await startGeminiFake(t, unreachable);
     const exec = t.mock.fn(async () => Promise.reject(Object.assign(new Error("fixture Keychain exit"), { code: exitCode })));
     const reader = createKeychainReader({ platform: "darwin", env: {}, loginKeychainPath: "/fixture/login.keychain-db",
       setTimer: () => () => {}, exec });
-    const rig = await gemini(t, fixture, reader);
+    const rig = await gemini(t, fixture, reader, row);
     if (exitCode === 44) {
-      await expectReply(await rig.send(), 200, success);
-      rig.forwarded();
+      await expectReply(await rig.send(), 401, authError("Subswitch did not find the Gemini sign-in in Keychain. Sign in again with `agy` in your own Terminal."));
     } else {
       await expectReply(await rig.send(), 503, apiError("Subswitch could not read from Keychain. Check Keychain access, then restart Subswitch."));
-      rig.empty();
     }
+    rig.empty();
     assert.equal(exec.mock.callCount(), 1);
     assert.equal(fixture.upstream.requests.length, 0);
   });
@@ -212,7 +216,7 @@ test("keeps the local Gemini expiry reply without a Google call", async t => {
   const fixture = await startGeminiFake(t, unreachable);
   const rig = await gemini(t, fixture, { ...fixture.deps.reader,
     readSecret: async () => ok(geminiRecord(fixture.access, fixture.refresh, "2000-01-01T00:00:00Z")) });
-  await expectReply(await rig.send(), 401, geminiSignIn);
+  await expectReply(await rig.send(), 401, authError("The Gemini sign-in expired. Sign in again with `agy` in your own Terminal."));
   rig.empty();
   assert.equal(fixture.upstream.requests.length, 0);
 });
@@ -229,10 +233,15 @@ test("keeps the Gemini 403 reply and the account stop on the next request", asyn
   assert.deepEqual(fixture.upstream.requests.map(req => req.url), [BOOTSTRAP, GENERATE]);
 });
 
-function together(t: TestContext, exitCode: number, handle?: UpstreamHandler) {
-  const exec = t.mock.fn(async () => Promise.reject(Object.assign(new Error("fixture Keychain exit"), { code: exitCode })));
+async function together(t: TestContext, exitCode: number | undefined, handle?: UpstreamHandler, extra: Record<string, unknown> = {}) {
+  const upstream = await fake(t, reply(401));
+  const exec = t.mock.fn(async () => {
+    if (exitCode !== undefined) throw Object.assign(new Error("fixture Keychain exit"), { code: exitCode });
+    return { stdout: `fixture-together-${randomUUID()}` };
+  });
   const options: Options = { providerDeps: { together: { platform: "darwin", env: {}, setTimer: () => () => {}, exec } } };
-  return relay(t, togetherModel, { providers: { together: {} } }, options, handle).then(rig => ({ ...rig, exec }));
+  const rig = await relay(t, togetherModel, { providers: { together: { baseUrl: `${upstream.url}/v1` } }, ...extra }, options, handle);
+  return { ...rig, exec, upstream };
 }
 
 const togetherMissing = authError('Together key is missing. Set TOGETHER_API_KEY or add the macOS Keychain item "Subswitch Together API key".');
@@ -240,13 +249,8 @@ const togetherMissing = authError('Together key is missing. Set TOGETHER_API_KEY
 for (const exitCode of [44, 1]) {
   test(`uses the Together Keychain exit ${exitCode} result`, async t => {
     const rig = await together(t, exitCode);
-    if (exitCode === 44) {
-      await expectReply(await rig.send(), 200, success);
-      rig.forwarded();
-    } else {
-      await expectReply(await rig.send(), 401, togetherMissing);
-      rig.empty();
-    }
+    await expectReply(await rig.send(), 401, togetherMissing);
+    rig.empty();
     assert.equal(rig.exec.mock.callCount(), 1);
   });
 }
@@ -258,8 +262,9 @@ test("keeps the off-provider reply before a Kimi store read", async t => {
   assert.deepEqual(rig.proxy.refusedStoreCalls, []);
 });
 
-async function kimi(t: TestContext, renew = unreachable, state: "expired" | "missing" | "unsafe" | "revoked" | "legacy-denied" | "clock-fault" = "expired") {
-  const [dir, upstream, token] = await Promise.all([scratch(t), fake(t, unreachable), fake(t, renew)]);
+async function kimi(t: TestContext, renew = unreachable, state: "expired" | "missing" | "unsafe" | "revoked" | "legacy-denied" | "clock-fault" | "valid" = "expired",
+  inference = unreachable, row = true) {
+  const [dir, upstream, token] = await Promise.all([scratch(t), fake(t, inference), fake(t, renew)]);
   const slot = KIMI_REGION_TABLE.global.credentialFile;
   const file = join(dir, "credentials", slot);
   await mkdir(join(dir, "credentials"), { mode: 0o700 });
@@ -267,7 +272,7 @@ async function kimi(t: TestContext, renew = unreachable, state: "expired" | "mis
   const revoked = state === "revoked";
   const record: KimiTokenRecord = {
     access_token: revoked ? "" : randomUUID(), refresh_token: revoked ? "" : randomUUID(),
-    expires_at: revoked ? 0 : Math.floor(now / 1000) - 60, expires_in: revoked ? 0 : 3600, scope: "kimi-code", token_type: "Bearer",
+    expires_at: revoked ? 0 : Math.floor(now / 1000) + (state === "valid" ? 3600 : -60), expires_in: revoked ? 0 : 3600, scope: "kimi-code", token_type: "Bearer",
   };
   if (state !== "missing") await writeFile(file, JSON.stringify(record), { mode: 0o600 });
   if (state === "unsafe") await chmod(file, 0o644);
@@ -277,14 +282,16 @@ async function kimi(t: TestContext, renew = unreachable, state: "expired" | "mis
       JSON.stringify({ version: 1, grant: kimiGrantOf(record), outcome: "denied", retryAt: 0, failures: 1 }), { mode: 0o600 });
   }
   const store = createKimiNativeStore(file);
-  const rig = await relay(t, kimiModel, { providers: { kimi: { authFile: file,
+  const logs: string[] = [];
+  const rig = await relay(t, kimiModel, { ...(row ? {} : { authFallbacks: {} }), providers: { kimi: { authFile: file,
     baseUrl: `${upstream.url}/coding/v1`, oauthTokenUrl: `${token.url}/api/oauth/token` } } }, {
+    logger: createConsoleLogger("debug", line => logs.push(line)),
     providerDeps: { kimi: { openStore: () => store, fetch, now: () => {
       if (state === "clock-fault") throw new Error("fixture credential clock failure");
       return now;
     } } },
   });
-  return { ...rig, token, upstream, store, advance: () => { now += 30_001; } };
+  return { ...rig, token, upstream, store, logs, advance: () => { now += 30_001; } };
 }
 
 const kimiExpired = authError("The Kimi sign-in expired. Run `kimi login` in your own Terminal.");
@@ -304,11 +311,34 @@ for (const [state, status, text] of [
   });
 }
 
-test("forwards when the Kimi store has no sign-in file", async t => {
-  const rig = await kimi(t, unreachable, "missing");
+for (const row of [false, true]) {
+  test(`keeps the missing Kimi sign-in reply (entry: ${row})`, async t => {
+    const rig = await kimi(t, unreachable, "missing", unreachable, row);
+    await expectReply(await rig.send(), 401, authError("Subswitch did not find the Kimi sign-in file. Run `kimi login` in your own Terminal."));
+    rig.empty();
+    assert.equal(rig.token.requests.length + rig.upstream.requests.length, 0);
+  });
+}
+
+test("keeps an expired Kimi sign-in local after an invalid grant", async t => {
+  const rig = await kimi(t, reply(400, invalidGrant));
+  await expectReply(await rig.send(), 401, kimiExpired);
+  rig.empty();
+  assert.equal(rig.token.requests.length, 1);
+  assert.equal(rig.upstream.requests.length, 0);
+});
+
+test("switches only after Kimi inference refuses the renewed sign-in", async t => {
+  const renewed = randomUUID();
+  const rig = await kimi(t, reply(200, JSON.stringify({ access_token: renewed, expires_in: 3600 })), "valid", reply(401));
   await expectReply(await rig.send(), 200, success);
   rig.forwarded();
-  assert.equal(rig.token.requests.length + rig.upstream.requests.length, 0);
+  assert.equal(rig.token.requests.length, 1);
+  assert.equal(rig.upstream.requests.length, 2);
+  assert.notEqual(rig.upstream.requests[0]?.headers.authorization, `Bearer ${renewed}`);
+  assert.equal(rig.upstream.requests[1]?.headers.authorization, `Bearer ${renewed}`);
+  assert.ok(rig.logs.some(line => line.startsWith("level=warn event=auth_fallback ") && line.endsWith("reason=upstream_auth")));
+  assert.ok(rig.logs.some(line => line.includes("event=request_complete ") && line.includes("route=auth_fallback:kimi")));
 });
 
 test("keeps the Kimi client refusal and does not send the refused grant again", async t => {
@@ -343,7 +373,7 @@ for (const [status, marker, clientStatus, text, callsAfterBackoff] of [
 }
 
 test("refuses a foreign Host and Origin before an otherwise eligible route", async t => {
-  const rig = await together(t, 44);
+  const rig = await together(t, undefined);
   for (const [headers, text] of [
     [["Host", "foreign.invalid"], "request Host is not a loopback address this relay answers for"],
     [["Host", new URL(rig.proxy.url).host, "Origin", "https://foreign.invalid"], "request Origin is not a loopback origin"],
@@ -361,7 +391,7 @@ test("refuses a foreign Host and Origin before an otherwise eligible route", asy
 });
 
 test("keeps the exact 413 reply for an over-window keyed request", async t => {
-  const rig = await relay(t, codexModel, { limits: { maxBufferedBodyBytes: 128 } });
+  const rig = await codexRefusal(t, { limits: { maxBufferedBodyBytes: 128 } });
   await expectReply(await rig.send({ messages: [{ role: "user", content: "x".repeat(256) }] }), 413,
     error("request_too_large", "request body exceeds 128 bytes"));
   rig.empty();
@@ -371,20 +401,20 @@ test("keeps the exact 413 reply for an over-window keyed request", async t => {
 
 test("keeps the exact primary-hop reply and does not switch back to Claude", async t => {
   const anthropicReply: UpstreamHandler = (_req, res) => res.writeHead(429, { "anthropic-ratelimit-unified-status": "rejected" }).end("fixture limit");
-  const exec = t.mock.fn(async () => Promise.reject(Object.assign(new Error("fixture Keychain exit"), { code: 44 })));
-  const rig = await relay(t, togetherModel, { providers: { together: {} },
-    modelRedirects: { [claudeModel]: { primary: "anthropic", fallbacks: [{ target: togetherModel, metered: true }] } } },
-    { providerDeps: { together: { platform: "darwin", env: {}, setTimer: () => () => {}, exec } } }, anthropicReply);
-  await expectReply(await rig.send({ model: claudeModel }), 401, togetherMissing);
+  const rig = await together(t, undefined, anthropicReply, {
+    modelRedirects: { [claudeModel]: { primary: "anthropic", fallbacks: [{ target: togetherModel, metered: true }] } },
+  });
+  await expectReply(await rig.send({ model: claudeModel }), 401, authError("Together upstream error"));
   rig.forwarded();
-  assert.equal(exec.mock.callCount(), 1);
+  assert.equal(rig.exec.mock.callCount(), 1);
+  assert.equal(rig.upstream.requests.length, 1);
   await expectReply(await rig.send(), 429, "fixture limit");
   assert.deepEqual(rig.anthropic.requests.map(req => req.body), [Buffer.from(body(claudeModel)), Buffer.from(body(claudeModel))]);
 });
 
 test("keeps the exact Codex ingress reply on its own path", async t => {
   const upstream = await fake(t, reply(401, "fixture Codex ingress refusal"));
-  const rig = await relay(t, codexModel, { codexIngress: { enabled: true, apiBaseUrl: `${upstream.url}/v1` } });
+  const rig = await codexRefusal(t, { codexIngress: { enabled: true, apiBaseUrl: `${upstream.url}/v1` } });
   await expectReply(await rig.send({}, "/codex/v1/responses"), 401, "fixture Codex ingress refusal");
   rig.empty();
   assert.deepEqual(upstream.requests.map(req => req.body), [Buffer.from(body(codexModel))]);

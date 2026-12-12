@@ -95,7 +95,7 @@ for (const scenario of ["same bearer", "replacement bearer", "inference refusal"
         assert.equal(next.outcome, undefined);
         assert.equal(next.res.statusCode, 401);
         assert.equal(next.body, first.body);
-        assert.equal(readSecret.mock.callCount(), 2);
+        assert.equal(readSecret.mock.callCount(), 3);
         assert.deepEqual(fake.fetches.map(({ url }) => url), [BOOTSTRAP]);
       }
     }

@@ -353,7 +353,7 @@ test("bounds the wait for a Cursor record that does not start in time", async (t
 });
 
 test("returns the exact outcome from the Cursor core (TP-63)", async () => {
-  const outcome: LegOutcome = { kind: "sign_in_failed", reason: "credential_missing",
+  const outcome: LegOutcome = { kind: "sign_in_failed", reason: "upstream_auth",
     error: { kind: "auth", message: "Fixture sign-in failure" } };
   const options: ProviderMessageOptions = { handOff: { mode: "take" } };
   const startup = Promise.resolve(ok({

@@ -47,7 +47,7 @@ export interface LogFields {
   /** One-based position in the config file. */
   readonly entry?: number;
   readonly reason?: "parse" | "schema" | "size" | "host" | "read" |
-    "credential_missing" | "credential_expired" | "upstream_auth" |
+    "upstream_auth" |
     "unknown_model" | "not_claude" | "provider_off" | "history_thinking";
   /** Trigger list from the built rule; never request content. */
   readonly triggers?: readonly (typeof MODEL_FALLBACK_TRIGGERS)[number][];

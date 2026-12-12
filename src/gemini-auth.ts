@@ -129,7 +129,9 @@ export const createGeminiAuth = ({ reader, now, register, processState, logger }
   const load = async (forced: boolean): Promise<SignInResult> => {
     const initialBlock = blockedCode();
     if (initialBlock !== undefined) return err(initialBlock);
-    if (forced || now() >= nextProbeAt) {
+    const canReuse = !forced && cached?.ok && cached.value.stopOnRead === undefined &&
+      cached.value.expiresAtMs > now() && !isRefused(cached.value.digest);
+    if (!canReuse || now() >= nextProbeAt) {
       nextProbeAt = now() + PROBE_INTERVAL_MS;
       const probe = await reader.probe(ITEM);
       if (!probe.ok) return failedRead(probe.error);
@@ -138,8 +140,7 @@ export const createGeminiAuth = ({ reader, now, register, processState, logger }
     }
     const probeBlock = blockedCode();
     if (probeBlock !== undefined) return err(probeBlock);
-    if (!forced && cached !== undefined &&
-        (!cached.ok || cached.value.stopOnRead !== undefined || cached.value.expiresAtMs > now())) return cached;
+    if (canReuse && cached !== undefined) return cached;
     const secret = await reader.readSecret(ITEM);
     if (!secret.ok) return failedRead(secret.error);
     const readBlock = blockedCode();
@@ -195,7 +196,7 @@ export const createGeminiAuth = ({ reader, now, register, processState, logger }
     if (finalBlock !== undefined) return failure(finalBlock);
     if (!loaded.ok) return failure(loaded.error);
     const { access, digest, expiresAtMs, stopOnRead } = loaded.value;
-    if (stopOnRead === "expired" || expiresAtMs <= now()) return failure("sign_in_again");
+    if (stopOnRead === "expired" || expiresAtMs <= now()) return failure("sign_in_expired");
     if (digest === callerRefused) return failure("sign_in_again", "credential_refused");
     if (stopOnRead === "refused" || isRefused(digest)) return failure("sign_in_again");
     return ok({ provider: "gemini", authHeaders: { authorization: `Bearer ${access}` } });
