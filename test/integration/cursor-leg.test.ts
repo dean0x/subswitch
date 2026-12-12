@@ -5,7 +5,7 @@ import { Socket } from "node:net";
 import { PassThrough, Readable } from "node:stream";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test, type TestContext } from "node:test";
+import { describe, test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { loadConfig } from "../../src/config.js";
@@ -130,14 +130,17 @@ const fixture = async (t: TestContext, scenario: FakeCursorScenario, overrides: 
   const workspaces = () => readdir(join(stateDir, "cursor", String(port)));
   const siblingWorkspaces = () => readdir(join(stateDir, "cursor", port === 3131 ? "3132" : "3131"));
   const configs = () => readdir(join(stateDir, "cursor-config", String(port)));
-  const trace = async (): Promise<readonly { readonly kind: string; readonly cwd: string; readonly stdin: string }[]> =>
+  const trace = async (): Promise<readonly { readonly kind: string; readonly cwd: string; readonly stdin: string;
+    readonly configDir: string; readonly hasAgents: boolean }[]> =>
     (await readFile(join(home, "trace.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+  const setScenario = (next: FakeCursorScenario) => writeFile(join(home, "scenario.json"), JSON.stringify(next));
   const usage = async () => {
     await relay.handler.close?.();
     const data = await readFile(join(stateDir, "cursor-usage", String(port), "cursor-usage.jsonl"), "utf8");
     return data.trim().split("\n").map((line) => cursorUsageRecordSchema.parse(JSON.parse(line)));
   };
-  return { ...relay, makeRelay, post, forms, preparedPorts, logs, workspaces, siblingWorkspaces, configs, upstream, trace, usage, port };
+  return { ...relay, makeRelay, post, forms, preparedPorts, logs, workspaces, siblingWorkspaces, configs, upstream, trace,
+    setScenario, usage, port };
 };
 
 test("relays only text deltas, keeps the same content in both reply forms, and estimates counts locally", async (t) => {
@@ -160,7 +163,7 @@ test("relays only text deltas, keeps the same content in both reply forms, and e
   assert.match(message.id, /^msg_cursor_[0-9a-f]{32}$/);
   assert.deepEqual(message.content, [textBlock("delta")]);
   assert.deepEqual(message.usage, { input_tokens: 17, output_tokens: 11, cache_read_input_tokens: 23, cache_creation_input_tokens: 7 });
-  assert.deepEqual(relay.forms.map(({ kind }) => kind), ["mcp-list", "mcp-enable", "run", "mcp-enable", "run"]);
+  assert.deepEqual(relay.forms.map(({ kind }) => kind), ["mcp-list", "status", "mcp-enable", "run", "status", "mcp-enable", "run"]);
 });
 
 test("starts one Cursor run for a paid model after explicit opt-in (TP-15)", async (t) => {
@@ -452,6 +455,59 @@ test("returns a local sign-in error for stderr on exit 1 even with a fallback ro
   assert.deepEqual(await relay.workspaces(), []);
 });
 
+const signedOutText = "The Cursor sign-in is absent. Run `agent login` in your own Terminal.";
+const signInUnknownText = "Subswitch could not verify the Cursor sign-in.";
+const cursorFallback = { [model]: { claudeModel: "opus" } };
+
+for (const authFallbacks of [{}, cursorFallback]) {
+  test(`refuses a signed-out Cursor workspace ${Object.keys(authFallbacks).length === 0 ? "without" : "with"} a fallback row`, async t => {
+    const relay = await fixture(t, { status: { stdout: "Not logged in\n" }, neutralStatus: { stdout: "Logged in\n" } }, {}, { authFallbacks });
+    await issue(await relay.post(request("not for the CLI")), 401, "authentication_error", signedOutText);
+    assert.deepEqual((await relay.trace()).map(({ kind, stdin, hasAgents }) => [kind, stdin, hasAgents]),
+      [["list", "", false], ["status", "", false]]);
+    assert.equal(relay.upstream.requests.length, 0);
+    assert.deepEqual(await relay.workspaces(), []);
+    assert.deepEqual(await relay.configs(), ["cli"]);
+  });
+}
+
+for (const [name, status] of [
+  ["oversize output", { stdout: `Logged in\n${"x".repeat(4096)}` }],
+  ["garbled text", { stdout: "FAKE-CURSOR-UNEXPECTED", stderr: "Logged in\n" }],
+  ["a nonzero exit", { stdout: "Logged in\n", exit: 1 }],
+] as const) {
+  test(`keeps ${name} from Cursor status local even with a fallback row`, async t => {
+    const relay = await fixture(t, { status }, {}, { authFallbacks: cursorFallback });
+    await issue(await relay.post(request("not for the CLI")), 503, "api_error", signInUnknownText);
+    assert.deepEqual(relay.forms.map(({ kind }) => kind), ["mcp-list", "status"]);
+    assert.equal((await relay.trace()).find(row => row.kind === "status")?.stdin, "");
+    assert.equal(relay.upstream.requests.length, 0);
+    assert.doesNotMatch(JSON.stringify(relay.logs), /FAKE-CURSOR-UNEXPECTED/);
+    assert.deepEqual(await relay.workspaces(), []);
+  });
+}
+
+test("checks the same Cursor workspace again on resume and refuses a new sign-out", async t => {
+  const runs = { first: success("answer"), next: success("again") };
+  const relay = await fixture(t, { runs });
+  const first = request("first");
+  const response = await relay.post(first);
+  assert.equal(response.status, 200);
+  const answer = { role: "assistant", content: (await messageOf(response)).content };
+  const follow = { ...first, messages: [...first.messages, answer, user("next")] };
+  await relay.setScenario({ runs, neutralStatus: { stdout: "Logged in\n" }, status: { stdout: "Not logged in\n" } });
+  await issue(await relay.post(follow), 401, "authentication_error", signedOutText);
+  const trace = (await relay.trace()).filter(row => row.kind === "status" || row.kind === "-p");
+  assert.deepEqual(trace.map(row => [row.kind, row.stdin]), [["status", ""], ["-p", "first"], ["status", ""]]);
+  assert.equal(new Set(trace.map(row => row.cwd)).size, 1);
+  assert.equal(new Set(trace.map(row => row.configDir)).size, 1);
+  assert.equal(trace[0]?.hasAgents, false);
+  await relay.setScenario({ runs });
+  const next = await relay.post(follow);
+  assert.equal(next.status, 200);
+  assert.deepEqual((await messageOf(next)).content, [textBlock("again")]);
+});
+
 for (const [label, run] of [
   ["after stdout", { events: [init], exit: 1 }],
   ["on exit 0", { exit: 0 }],
@@ -522,18 +578,29 @@ for (const [label, list, timeout] of [
 test("refuses a new chat when MCP enable fails and removes its workspace", async (t) => {
   const relay = await fixture(t, { enable: { exit: 1 }, runs: { enable: success("unexpected reply") } });
   await issue(await relay.post(request("enable")), 503, "api_error", "Cursor CLI could not complete its MCP checks.");
-  assert.deepEqual(relay.forms.map(({ kind }) => kind), ["mcp-list", "mcp-enable"]);
+  assert.deepEqual(relay.forms.map(({ kind }) => kind), ["mcp-list", "status", "mcp-enable"]);
   assert.deepEqual(await relay.workspaces(), []);
 });
 
-test("stops the MCP list child at its own deadline", { timeout: 14_000 }, async (t) => {
-  const relay = await fixture(t, { list: { hold: true } }, { requestTimeoutMs: 12_000 });
-  const reply = await relay.post(request("list"), undefined, AbortSignal.timeout(13_000));
-  await issue(reply, 503, "api_error", "Cursor CLI could not complete its MCP checks.");
-  assert.deepEqual(relay.forms.map(({ kind }) => kind), ["mcp-list"]);
-  assert.deepEqual(await relay.workspaces(), []);
-  for (let i = 0; i < 50 && (await relay.trace()).length < 2; i++) await delay(20);
-  assert.deepEqual((await relay.trace()).map(({ kind }) => kind), ["list", "term"]);
+describe("Cursor prompt-free command deadlines", { concurrency: 2 }, () => {
+  test("keeps a status timeout local even with a fallback row", async t => {
+    const relay = await fixture(t, { status: { hold: true } }, {}, { authFallbacks: cursorFallback });
+    await issue(await relay.post(request("not for the CLI")), 503, "api_error", signInUnknownText);
+    assert.deepEqual((await relay.trace()).map(({ kind, stdin }) => [kind, stdin]),
+      [["list", ""], ["status", ""], ["term", undefined]]);
+    assert.equal(relay.upstream.requests.length, 0);
+    assert.deepEqual(await relay.workspaces(), []);
+  });
+
+  test("stops the MCP list child at its own deadline", { timeout: 14_000 }, async (t) => {
+    const relay = await fixture(t, { list: { hold: true } }, { requestTimeoutMs: 12_000 });
+    const reply = await relay.post(request("list"), undefined, AbortSignal.timeout(13_000));
+    await issue(reply, 503, "api_error", "Cursor CLI could not complete its MCP checks.");
+    assert.deepEqual(relay.forms.map(({ kind }) => kind), ["mcp-list"]);
+    assert.deepEqual(await relay.workspaces(), []);
+    for (let i = 0; i < 50 && (await relay.trace()).length < 2; i++) await delay(20);
+    assert.deepEqual((await relay.trace()).map(({ kind }) => kind), ["list", "term"]);
+  });
 });
 
 test("does not sweep another relay's live workspace when the port is busy", async (t) => {

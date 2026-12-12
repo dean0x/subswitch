@@ -14,6 +14,7 @@ import { cursorSystemDigest, cursorToolDigest, hashCursorHistory, matchCursorToo
 import type { createCursorMcpPreflight } from "./cursor-mcp-list.js";
 import type { CursorRegistry } from "./cursor-registry.js";
 import { CLOSE_AFTER_KILL_MS, type CursorProcess, type CursorRunner, type WorkspaceDir } from "./cursor-runner.js";
+import { createCursorSignIn } from "./cursor-sign-in.js";
 import { createCursorStream, type CursorStreamRefusal, type CursorToolRefusal } from "./cursor-stream.js";
 import { estimateCursorUsage, sumCursorUsage, type CursorTokenCounts, type CursorUsageRecorder, type CursorUsageSample } from "./cursor-usage.js";
 import type { prepareCursorWorkspaces } from "./cursor-workspace.js";
@@ -173,7 +174,8 @@ const flushReply = async (io: RunIo, wantStream: boolean, run: RunResult, folded
     () => replyCursorFailure(io.res, logger, CURSOR_ERRORS.run_failed));
 };
 
-const runTurn = async (options: Options, request: PreparedCursorRequest, io: RunIo): Promise<
+const runTurn = async (options: Options, request: PreparedCursorRequest, io: RunIo,
+  checkSignIn: ReturnType<typeof createCursorSignIn>): Promise<
   Result<{ readonly run: RunResult; readonly folded: ReturnType<typeof aggregateFrames> }, CursorReply>> => {
   const { registry, conversations, provider, workspaces, runner } = options;
   const { signal } = io;
@@ -220,7 +222,12 @@ const runTurn = async (options: Options, request: PreparedCursorRequest, io: Run
       if (!made.ok) return fail(made.error);
       workspace = fresh = made.value;
     }
+    if (registry.closed) return fail("relay_shutting_down");
     if (signal.aborted) return fail("timeout");
+    const signIn = await checkSignIn(workspace, signal);
+    if (registry.closed) return fail("relay_shutting_down");
+    if (signal.aborted || unavailable(io.res)) return fail("timeout");
+    if (signIn !== "signed in") return fail(signIn === "signed out" ? "signed_out" : "sign_in_unknown");
     const toolFileJson = JSON.stringify(tools);
     const written = await workspaces.writeRunFiles(workspace, registry, { systemText, toolFileJson });
     if (!written.ok) return fail(written.error);
@@ -295,6 +302,7 @@ interface CursorLegCore {
 
 export const createCursorLegCore = (options: Options): CursorLegCore => {
   let active = 0;
+  const checkSignIn = createCursorSignIn(options.runner);
   return {
     async handlePrepared(res, request) {
       await withLegLifecycle(res, options.provider, async (signal, resetIdle) => {
@@ -308,7 +316,7 @@ export const createCursorLegCore = (options: Options): CursorLegCore => {
         }
         active++;
         const io = { res, signal, resetIdle, write: createFrameWriter(res, signal) };
-        const reply = await runTurn(options, request, io).finally(() => { active--; });
+        const reply = await runTurn(options, request, io, checkSignIn).finally(() => { active--; });
         if (!reply.ok) replyCursorFailure(res, options.logger, reply.error);
         else await flushReply(io, request.wantStream, reply.value.run, reply.value.folded, options.logger);
       });

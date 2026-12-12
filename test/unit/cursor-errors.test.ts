@@ -22,6 +22,8 @@ const EXPECTED = {
   unknown_model: [400, "invalid_request_error", "Cursor CLI does not know this model.", "cursor_unknown_model"],
   run_failed: [502, "api_error", "Cursor CLI run failed. Cursor can refuse a run, for example at a usage limit. Check your Cursor account.", "cursor_run_failed"],
   timeout: [504, "api_error", "Cursor CLI timed out.", "cursor_timeout"],
+  signed_out: [401, "authentication_error", "The Cursor sign-in is absent. Run `agent login` in your own Terminal.", "cursor_signed_out"],
+  sign_in_unknown: [503, "api_error", "Subswitch could not verify the Cursor sign-in.", "cursor_sign_in_unknown"],
   sign_in_source: [401, "authentication_error", "Cursor CLI did not use a Cursor sign-in. Run `agent login` in your own Terminal.", "cursor_sign_in_source"],
   sign_in_failed: [401, "authentication_error", "The Cursor sign-in is absent or expired. Run `agent login` in your own Terminal.", "cursor_sign_in_failed"],
   tool_not_allowed: [502, "api_error", "Cursor CLI tried to use a tool outside the allowed set.", "cursor_tool_not_allowed"],

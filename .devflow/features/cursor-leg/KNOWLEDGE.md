@@ -12,7 +12,7 @@ updated: 2026-11-29
 
 ## Rules
 - **KB-INV-1** `CursorArgv` in `src/cursor-runner.ts` is a closed union of six forms: `run`, `mcp-enable`, `mcp-list`, `models`, `status`, `version`. `commandArgs` builds each argv and ends in a `never` check. No other code builds an argv or starts the CLI.
-- **KB-INV-2** `run` and `mcp-enable` use the branded `WorkspaceDir` pair (workspace cwd and its own config folder). The other four forms use the neutral cwd and the shared `cli` config folder. Only the workspace owner makes a `WorkspaceDir`.
+- **KB-INV-2** `run`, `mcp-enable` and the turn's `status` use the branded `WorkspaceDir` pair. Doctor `status` and the other three forms use the neutral cwd and the shared `cli` config folder. Only the workspace owner makes a `WorkspaceDir`.
 - **KB-INV-3** The child env is built by copy, then `Object.keys` plus `Reflect.deleteProperty` for each name outside `ENV_NAME` (HOME, USER, LOGNAME, LANG, LC_*, TMPDIR). `PATH` and `CURSOR_CONFIG_DIR` are then set by the runner. Do not use `Object.entries` on an env object, and do not add a `shell:` key in `src/server.ts`: the source-text guards refuse both.
 - **KB-INV-4** A built-in CLI tool (read, shell, edit, webFetch, grep, glob) does not stop the run at `started`. The run goes on only if the `completed` result is an exact match of the closed denial shape of that kind. Each shape is a strict object, so one extra field stops the run.
 - **KB-INV-5** The run stops at the eighth denied built-in attempt (`CURSOR_MAX_DENIED_BUILTIN_ATTEMPTS`, test "continues after seven exact denials and stops on the eighth"). An unknown tool kind, or a `providerIdentifier` other than the bridge name, stops the run at `started`.
@@ -85,7 +85,7 @@ Wiring is in `src/server.ts`: `resolveLiveCursor`, `liveCursorDeps`, `liveCursor
 | `mcp-enable` | `mcp enable <bridge name>` | workspace cwd | workspace config |
 | `mcp-list` | `mcp list` | neutral cwd (`cursor-cwd`) | `cursor-config/<port>/cli` |
 | `models` | `models` | neutral cwd | `cli` config |
-| `status` | `status` | neutral cwd | `cli` config |
+| `status` | `status` | chat workspace for a turn; neutral cwd for doctor | chat config for a turn; `cli` config for doctor |
 | `version` | `--version` | neutral cwd | `cli` config |
 
 `run` checks the model id against the id grammar (`bad_id`) and the resume id against the UUID shape. Only `run` gets a prompt, and it goes on stdin; the other forms close stdin at once. The CLI grows its config folder for each chat, so each workspace owns one config folder and the owner removes both together. The `cli` folder is shared and the startup sweep never removes it.
@@ -140,7 +140,7 @@ A workspace folder holds `.cursor/cli.json`, `.cursor/mcp.json`, `AGENTS.md` (th
 3. A turn is user messages plus system text messages, at least one user message; its blocks join in order, so system text becomes prompt text. Claude Code 2.1.332 sends a later system message after the prompt. A new chat is one turn and no assistant message (`newCursorChatTurn`). Any request with an assistant turn is a resume: `splitCursorResume` splits after the last assistant message (the history hash accepts the `system` role), then `conversations.acquire` (it checks and locks in one synchronous turn), then the conversation token budget.
 4. Render the prompt (`renderCursorPrompt`, with the late sibling note when needed). The probe prompt check runs here in the live check.
 5. Abort check, then the MCP preflight, then the closed check again.
-6. New chat: `workspaces.create`. Both: `writeRunFiles`. New chat: `enable`.
+6. New chat: `workspaces.create`. Both: check `status` in the chat workspace with empty stdin. The check must confirm sign-in before `writeRunFiles`. New chat: `enable`. Concurrent checks share one result only for the same workspace. A later turn checks again.
 7. Usage estimate, `registry.registerLeg()`, then `runner.start({ kind: "run", ... })`.
 8. `observeRun` pipes the stream, writes text frames, waits for the exit, and classifies the run.
 9. A full reply on a new chat calls `conversations.insert`, then `registry.adoptWorkspace`. A full reply on a resume calls `lease.finish` with the new progress.

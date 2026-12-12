@@ -29,6 +29,7 @@ import type { KimiTokenRecord } from "./kimi-native-store.js";
 import { CURSOR_ERRORS, type CursorErrorCode } from "./cursor-errors.js";
 import { cursorBilling, cursorBillingState } from "./cursor-models.js";
 import { readCursorCommandOutput, readCursorModels, type CursorRunner } from "./cursor-runner.js";
+import { readCursorSignIn, type CursorSignIn } from "./cursor-sign-in.js";
 
 type KeychainProbe = Pick<ReturnType<typeof createKeychainReader>, "probe">;
 
@@ -91,7 +92,6 @@ const CURSOR_DOCTOR_FAILURE_TEXT = {
   state_folder: CURSOR_ERRORS.state_folder.text,
 } satisfies Readonly<Record<CursorStartupFault, string>>;
 
-type CursorSignIn = "signed in" | "signed out" | "unknown";
 interface CursorInspection {
   readonly binaryPath: string;
   readonly version: string;
@@ -170,25 +170,15 @@ const inspectKimiAuth = async (slice: KimiProviderConfig, io: DoctorIO): Promise
 
 const CURSOR_DOCTOR_LIMIT = { timeoutMs: 5_000, maxBytes: 4 * 1024 } as const;
 
-/** Read only the status line. Account and team text never leave this parser. */
-export const parseCursorStatus = (stdout: string): CursorSignIn => {
-  const firstLine = stdout.split(/\r?\n/).find((line) => line.trim() !== "");
-  const status = firstLine?.replace(/^[^\p{L}]*/u, "").trimEnd();
-  if (status === "Logged in" || status?.startsWith("Logged in as ")) return "signed in";
-  if (status === "Not logged in") return "signed out";
-  return "unknown";
-};
-
 const inspectCursor = async (slice: CursorProviderConfig, io: DoctorIO): Promise<DoctorAuthInspection> => {
   if (!slice.optedIn) return { kind: "not-opted-in" };
   const ready = io.cursorRunner ?? err("binary_missing" as const);
   if (!ready.ok) return { kind: "cli-signin", check: ready };
   const { binaryPath, runner } = ready.value;
   const version = await readCursorCommandOutput(runner, { kind: "version" }, CURSOR_DOCTOR_LIMIT);
-  const status = await readCursorCommandOutput(runner, { kind: "status" }, CURSOR_DOCTOR_LIMIT);
+  const signIn = await readCursorSignIn(runner);
   const catalog = await readCursorModels(runner);
   const versionText = version.ok ? version.value.toString("utf8") : "";
-  const signIn = status.ok ? parseCursorStatus(status.value.toString("utf8")) : "unknown";
   return { kind: "cli-signin", check: ok({ binaryPath, version: /^\d{4}\.\d{1,2}\.\d{1,2}/.exec(versionText)?.[0] ?? "unknown",
     signIn, catalog }) };
 };

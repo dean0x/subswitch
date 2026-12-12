@@ -1155,11 +1155,16 @@ Such requests can use your base pool or incur charges on your Cursor account.
 commands that do not use a chat. Chat workspaces use `<stateDir>/cursor/<port>/<uuid>`.
 They hold the system text and tool definitions.
 
-The private `cursor-config` folder holds the CLI config. The inference run and
-`agent mcp enable` use `<stateDir>/cursor-config/<port>/<uuid>`, which SubSwitch
-removes with the workspace. The other forms (`mcp list`, `models`, `status`, and
-`--version`) use `<stateDir>/cursor-config/<port>/cli`. Startup removes old workspace
-and UUID config folders for its port, but keeps `cli`.
+The private `cursor-config` folder holds the CLI config. The inference run,
+`agent mcp enable` and the status check for each turn use `<stateDir>/cursor-config/<port>/<uuid>`.
+SubSwitch removes that folder with the workspace. The text doctor's `status`, plus
+`mcp list`, `models` and `--version`, use `<stateDir>/cursor-config/<port>/cli`.
+Startup removes old workspace and UUID config folders for its port, but keeps `cli`.
+
+Before each turn, SubSwitch checks `agent status` in the chat workspace without a prompt.
+If Cursor reports no sign-in, the relay returns 401 and tells you to run `agent login`.
+If the check cannot confirm the sign-in, the relay returns a local error.
+The relay checks again on the next request. It never sends a Cursor request to Claude.
 
 ### Cursor configuration
 

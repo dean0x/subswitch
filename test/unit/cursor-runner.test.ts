@@ -137,7 +137,8 @@ for (const [name, form, args, cwd, configDir] of [
   ["enable", { kind: "mcp-enable", workspace: work }, ["mcp", "enable", "subswitch_cursor_bridge"], work.cwd, work.configDir],
   ["list", { kind: "mcp-list" }, ["mcp", "list"], folders.neutralCwd, folders.cliConfigDir],
   ["models", { kind: "models" }, ["models"], folders.neutralCwd, folders.cliConfigDir],
-  ["status", { kind: "status" }, ["status"], folders.neutralCwd, folders.cliConfigDir],
+  ["neutral status", { kind: "status" }, ["status"], folders.neutralCwd, folders.cliConfigDir],
+  ["chat status", { kind: "status", workspace: work }, ["status"], work.cwd, work.configDir],
   ["version", { kind: "version" }, ["--version"], folders.neutralCwd, folders.cliConfigDir],
 ] as const satisfies readonly (readonly [string, CursorArgv, readonly string[], string, string])[]) {
   it(`starts ${name} with the closed tuple, fixed cwd and selected config folder`, () => {

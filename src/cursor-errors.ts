@@ -75,6 +75,14 @@ export const CURSOR_ERRORS = {
     status: 504, type: "api_error", event: CURSOR_EVENTS.timeout, headers: NO_RETRY,
     text: "Cursor CLI timed out.",
   },
+  signed_out: {
+    status: 401, type: "authentication_error", event: CURSOR_EVENTS.signedOut, headers: NO_RETRY,
+    text: `The Cursor sign-in is absent. ${SIGN_IN_HINT}`,
+  },
+  sign_in_unknown: {
+    status: 503, type: "api_error", event: CURSOR_EVENTS.signInUnknown, headers: NO_RETRY,
+    text: "Subswitch could not verify the Cursor sign-in.",
+  },
   sign_in_source: {
     status: 401, type: "authentication_error", event: CURSOR_EVENTS.signInSource, headers: NO_RETRY,
     text: `Cursor CLI did not use a Cursor sign-in. ${SIGN_IN_HINT}`,

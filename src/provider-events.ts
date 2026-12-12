@@ -198,6 +198,8 @@ export const CURSOR_EVENTS = {
   unknownModel: "cursor_unknown_model",
   runFailed: "cursor_run_failed",
   timeout: "cursor_timeout",
+  signedOut: "cursor_signed_out",
+  signInUnknown: "cursor_sign_in_unknown",
   signInSource: "cursor_sign_in_source",
   toolNotAllowed: "cursor_tool_not_allowed",
   builtinResultNotDenied: "cursor_builtin_result_not_denied",
