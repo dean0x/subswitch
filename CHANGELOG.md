@@ -42,8 +42,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   A missing or expired sign-in gives local sign-in instructions.
 - Gemini, global Kimi, and Cursor accept direct requests without a provider block.
   Set `enabled: false` in the provider block to turn off the route. An auto model can be an `authFallbacks` source.
-  Mainland China Kimi and direct Together requests still require a provider block.
+  Mainland China Kimi still requires a provider block.
   Older relays reject the three new `enabled` keys and `providers.cursor.aliases`.
+- A `together:` request now needs the `providers.together` block. Without it, the relay answers 400 and reads no key.
+  Add `"providers": { "together": {} }` to your user config to enable direct Together requests.
+  The previous release accepted these requests without the block.
 - Sign in again to let the next request use the new sign-in without a relay restart.
   Gemini account blocks and persistent Keychain refusals still require a restart.
 

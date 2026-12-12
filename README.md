@@ -829,7 +829,7 @@ When you do not use Together, stop the relay. For the login service, use `subswi
 
 ### Together configuration
 
-Add a `providers.together` block before you make direct Together requests. An empty block is sufficient.
+To enable direct Together requests, add `"providers": { "together": {} }` to your user config.
 An explicit metered redirect permits Together only for that rule.
 
 The whole `providers.together` block loads only from the user configuration
@@ -837,7 +837,8 @@ The whole `providers.together` block loads only from the user configuration
 from the file that `SUBSWITCH_CONFIG` names. A project `subswitch.config.json` that sets
 `providers.together`, even to `{}` or `null`, fails at load. Do not copy the
 `providers.together` block of the example config into a project file.
-Without the block, direct requests get a local 400. Metered redirects use the default settings.
+Without the block, the relay answers direct requests with a local 400 and reads no key.
+Metered redirects use the default settings.
 
 ```json
 {
