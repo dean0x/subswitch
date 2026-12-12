@@ -18,7 +18,9 @@ import { createProxyServer, liveCursorDeps, liveGeminiDeps } from "../../src/ser
 import { buildTestDeps, refusingProviderDeps } from "../helpers/server-deps.js";
 import { err, ok } from "../../src/result.js";
 import { homedir, tmpdir } from "node:os";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { prepareCursorWorkspaces } from "../../src/cursor-workspace.js";
+import { cliChildFolders, offlineDoctorConfig, readExecLog, runCliChild } from "../helpers/cli-child.js";
 import { writeFakeCursorAgent } from "../helpers/cursor-fake-agent.js";
 import { runDoctor } from "../../src/doctor.js";
 import { KIMI_REGION_TABLE } from "../../src/kimi-constants.js";
@@ -137,6 +139,66 @@ it("TP-129: unknown auto Kimi sign-in stops locally even with a fallback row", a
   assert.match(await response.text(), /Subswitch could not read or write the Kimi sign-in files/);
   assert.deepEqual(calls, ["read"]);
   assert.equal(origin.requests.length, 0);
+});
+
+it("TP-122: auto Cursor stays idle at bind, on health, in diagnostics and on Claude traffic", async t => {
+  const origin = await startFakeUpstream((_req, res) => res.end("from Claude"));
+  t.after(origin.close);
+  const proxy = await startSubswitch({ anthropic: { baseUrl: origin.url } });
+  t.after(proxy.close);
+  const folders = await cliChildFolders();
+  t.after(() => rm(folders.home, { recursive: true, force: true }));
+  await writeFile(folders.configFile, JSON.stringify(await offlineDoctorConfig({ providers: { together: undefined } })));
+  const bin = join(folders.cacheHome, "bin");
+  await mkdir(bin, { recursive: true });
+  await writeFile(join(bin, "agent"), "", { mode: 0o600 });
+  const options = { env: { PATH: bin }, recordFsUnder: folders.cacheHome, offlineDarwin: true };
+
+  const health = await fetch(`${proxy.url}/__subswitch/health`, { signal: t.signal });
+  assert.equal(health.status, 200);
+  await health.arrayBuffer();
+  assert.equal(await (await sendModel(proxy.url, "claude-opus-5-5")).text(), "from Claude");
+  assert.deepEqual(proxy.refusedStoreCalls, []);
+
+  const doctor = await runCliChild(folders, ["doctor"], options);
+  assert.match(doctor.stdout, /subswitch doctor/);
+  const models = await runCliChild(folders, ["models"], options);
+  assert.equal(models.code, 0);
+  assert.match(models.stdout, /cursor:<model-id>/);
+  // The preload refuses the separate Together Keychain probe and stubs TLS.
+  const calls = await readExecLog(folders);
+  assert.deepEqual(calls.filter(line => line !== "tls.connect" && line !== "execFile /usr/bin/security"), ["preload", "preload"]);
+});
+
+it("TP-125: a configured Cursor sweeps its port once, at the first valid request", async t => {
+  const stateDir = await realpath(await mkdtemp(join(tmpdir(), "subswitch-cursor-sweep-")));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const entryPath = join(stateDir, "cursor-mcp.js");
+  await writeFile(entryPath, "// Fake Cursor MCP entry.");
+  const calls: string[] = [];
+  const proxy = await startSubswitch({ providers: { cursor: {} } }, { providerDeps: { cursor: {
+    prepare: async port => {
+      calls.push(`prepare ${port}`);
+      return ok({ stateDir, entryPath, runnerFor: () => ({ start: form => { calls.push(form.kind); return err("binary_missing"); } }) });
+    },
+    prepareWorkspaces: (root, port, options) => {
+      calls.push(`sweep ${port}`);
+      return prepareCursorWorkspaces(root, port, options);
+    },
+  } } });
+  t.after(proxy.close);
+  const port = new URL(proxy.url).port;
+  const stale = join(stateDir, "cursor", port, "00000000-0000-4000-8000-000000000099");
+  await mkdir(stale, { recursive: true, mode: 0o700 });
+  assert.deepEqual(calls, []);
+
+  for (const _ of [1, 2]) {
+    const reply = await sendModel(proxy.url, "cursor:grok");
+    assert.equal(reply.status, 503);
+    assert.match(await reply.text(), /Cursor CLI could not complete its MCP checks/);
+    await assert.rejects(stat(stale), { code: "ENOENT" });
+  }
+  assert.deepEqual(calls, [`prepare ${port}`, `sweep ${port}`, "mcp-list", "mcp-list"]);
 });
 
 it("TP-129: unverified auto Cursor sign-in stops locally even with a fallback row", async t => {

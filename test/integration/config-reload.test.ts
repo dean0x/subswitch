@@ -734,6 +734,22 @@ test("removal of the paid key refuses the next paid request after a reload", asy
   assert.deepEqual(relay.events(), [reloaded]);
 });
 
+for (const cursor of [{ allowPaidModels: false }, undefined]) {
+  test(`TP-124: paid refusal and token count do not start cold Cursor after reload to ${cursor ? "configured" : "auto"}`, async t => {
+    const relay = await cursorRig(t, { allowPaidModels: true });
+    await relay.apply(cursor);
+
+    await expectError(await relay.send(paidModel), 400, paidRefusal);
+    const count = await relay.send(paidModel, "/v1/messages/count_tokens");
+    assert.equal(count.status, 200);
+    assert.ok(z.object({ input_tokens: z.number().positive() }).safeParse(await count.json()).success);
+    assert.deepEqual(relay.calls.starts, []);
+    assert.equal(relay.calls.prepare, 0);
+    assert.equal(relay.calls.workspaces, 0);
+    assert.deepEqual(relay.calls.runs, []);
+  });
+}
+
 test("new paid requests stop at the new rule while an upload holds the old rule and output cap", async t => {
   const captured = barrier();
   const relay = await cursorRig(t, { allowPaidModels: true, maxRunOutputTokens: 100 }, {
@@ -769,11 +785,12 @@ test("a first Cursor start still serves each view after removal and re-add", asy
   const captured = barrier();
   const relay = await cursorRig(t, { enabled: false }, { firstPrepare: async () => { entered.release(); await permit.wait(); } });
   await relay.apply({ allowPaidModels: true });
-  await entered.wait();
+  assert.deepEqual(relay.calls.starts, []);
   relay.onCapture(() => captured.release());
   const old = relay.send(paidModel);
   try {
     await captured.wait();
+    await entered.wait();
     await relay.apply({ enabled: false });
     await expectError(await relay.send(paidModel), 400, relay.off);
     await relay.apply({ allowPaidModels: false });

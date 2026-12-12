@@ -6,7 +6,7 @@ import { PassThrough, Readable } from "node:stream";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test, type TestContext } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { loadConfig } from "../../src/config.js";
 import type { CursorArgv } from "../../src/cursor-runner.js";
@@ -284,16 +284,55 @@ test("refuses a simulated paid effort from a bare Cursor family without startup 
   assert.deepEqual(events, ["cursor_model_not_in_pool"]);
 });
 
-test("keeps both captured limits while Cursor is off and back on during startup", async (t) => {
-  const start = new AbortController();
-  t.after(() => start.abort());
+test("TP-123: auto Cursor refuses invalid and paid requests before two valid requests share startup", async t => {
+  let allow = () => {};
+  const permit = new Promise<void>(resolve => { allow = resolve; });
+  let holdStartup = false;
+  const relay = await fixture(t, { runs: {
+    first: success("first reply"), second: success("second reply", "00000000-0000-4000-8000-000000000002"),
+  } }, {}, { auto: true, allowPrepare: async () => { if (holdStartup) await permit; return true; } });
+
+  await issue(await relay.post({ ...request("bad id"), model: "cursor:bad id" }), 400,
+    "invalid_request_error", "The cursor: qualifier must name a valid Cursor model ID.");
+  await issue(await relay.post({ ...request("unknown id"), model: "cursor:fixture-unknown" }), 400,
+    "invalid_request_error", "Subswitch has no verified billing for this Cursor model.");
+  await issue(await relay.post({ ...request("bad body"), max_tokens: 0 }), 400,
+    "invalid_request_error", "The request is not a valid Cursor Messages request.");
+  await issue(await relay.post({ ...request("paid"), model: "cursor:claude-opus-5-5-high" }), 400,
+    "invalid_request_error", paidRefusal);
+  assert.deepEqual(relay.preparedPorts, []);
+  assert.deepEqual(relay.forms, []);
+  await assert.rejects(relay.workspaces(), { code: "ENOENT" });
+
+  let received = () => {};
+  const uploads = new Promise<void>(resolve => { received = resolve; });
+  let remaining = 2;
+  relay.server.on("request", req => req.once("end", () => { if (--remaining === 0) received(); }));
+  holdStartup = true;
+  const replies = Promise.all([relay.post(request("first")), relay.post(request("second"))]);
+  try {
+    await Promise.race([uploads, replies.then(() => assert.fail("Replies arrived before startup"))]);
+    await setImmediate();
+    assert.deepEqual(relay.preparedPorts, [relay.port]);
+    assert.deepEqual(relay.forms, []);
+  } finally {
+    allow();
+    await replies.catch(() => {});
+  }
+  const responses = await replies;
+  assert.deepEqual(responses.map(reply => reply.status), [200, 200]);
+  assert.deepEqual(await Promise.all(responses.map(async reply => (await messageOf(reply)).content)),
+    [[textBlock("first reply")], [textBlock("second reply")]]);
+  assert.deepEqual(relay.preparedPorts, [relay.port]);
+});
+
+test("keeps both captured limits when Cursor turns off and back on before startup", async (t) => {
   let capture = (): void => {};
   const captured = new Promise<void>((resolve) => { capture = resolve; });
   const chunks = ["a".repeat(200), "b".repeat(200), "c".repeat(200)] as const;
   const capped = { events: [init, ...chunks.map((text) => assistant(text))], hold: true };
   const relay = await fixture(t, { runs: { old: capped, new: capped } },
     { allowPaidModels: true, maxRunOutputTokens: 100, maxConcurrentRuns: 1 }, {
-      allowPrepare: async () => { await delay(6_000, undefined, { signal: start.signal }).catch(() => {}); return true; },
       onSnapshot: capture,
     });
   const paidModel = "cursor:claude-opus-5-5-high";
@@ -312,15 +351,15 @@ test("keeps both captured limits while Cursor is off and back on during startup"
     assert.equal(off.status, 400);
     assert.deepEqual(await off.json(), errorBody("invalid_request_error", "Cursor is not turned on. Ask about cursor."));
     const next = relay.reload({ allowPaidModels: false, maxRunOutputTokens: 50, maxConcurrentRuns: 1, binaryPath: "/unused/fixture" });
-    assert.equal(Object.hasOwn(next.config.providers.cursor, "binaryPath"), false);
-    assert.deepEqual(relay.preparedPorts, [relay.port]);
-    start.abort();
+    assert.equal(next.config.providers.cursor.binaryPath, "/unused/fixture");
+    assert.deepEqual(relay.preparedPorts, []);
     await issue(await relay.post({ ...request("new"), model: paidModel }), 400, "invalid_request_error",
       paidRefusal);
     const count = await relay.post({ ...request("new"), model: paidModel }, "/v1/messages/count_tokens");
     assert.equal(count.status, 200);
     assert.ok(z.object({ input_tokens: z.number().positive() }).safeParse(await count.json()).success);
     assert.deepEqual(relay.forms, []);
+    assert.deepEqual(relay.preparedPorts, []);
     const newResponse = await relay.post(request("new"));
     assert.equal(newResponse.status, 200);
     const newReply = await messageOf(newResponse);
@@ -337,7 +376,6 @@ test("keeps both captured limits while Cursor is off and back on during startup"
     assert.deepEqual(relay.preparedPorts, [relay.port]);
   } finally {
     pending.destroy();
-    start.abort();
   }
 });
 

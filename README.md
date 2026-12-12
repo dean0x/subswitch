@@ -1159,7 +1159,9 @@ The private `cursor-config` folder holds the CLI config. The inference run,
 `agent mcp enable` and the status check for each turn use `<stateDir>/cursor-config/<port>/<uuid>`.
 SubSwitch removes that folder with the workspace. The text doctor's `status`, plus
 `mcp list`, `models` and `--version`, use `<stateDir>/cursor-config/<port>/cli`.
-Startup removes old workspace and UUID config folders for its port, but keeps `cli`.
+The first valid Cursor Messages request starts Cursor after the model and billing checks.
+This applies in auto mode and with a Cursor block. Token counts do not start Cursor.
+This first start removes old workspace and UUID config folders for the relay port but keeps `cli`.
 
 Before each turn, SubSwitch checks `agent status` in the chat workspace without a prompt.
 If Cursor reports no sign-in, the relay returns 401 and tells you to run `agent login`.
@@ -1202,7 +1204,7 @@ Paid model runs need `providers.cursor.allowPaidModels: true`. No restart is nec
 To turn off paid runs, remove the key or set it to `false`. The change applies after the reload.
 A request with an older config can still start or finish a paid run and incur charges.
 The paid model limit does not apply to `count_tokens`.
-Without the block, Cursor stays off.
+Without the block, Cursor uses auto mode and does not permit paid models.
 
 SubSwitch resolves `agent`, then `cursor-agent`, on the relay's `PATH`, unless you set
 `providers.cursor.binaryPath`. Set that key to the absolute binary path if the macOS
@@ -2174,9 +2176,9 @@ End-to-end verification against the real CLI and real upstreams:
 - The CLI can keep chat data under its own home folder. SubSwitch does not remove that data.
   `agent mcp enable` saves its approval under your home, outside the per-workspace config.
   SubSwitch cannot remove that approval.
-- If the relay crashes, a CLI process can finish its current turn. The next startup
-  removes old workspaces for the same port. A chat that can no longer resume can retain
-  its workspace until eviction, idle cleanup, or shutdown.
+- If the relay crashes, a CLI process can finish its current turn. The next Cursor start
+  removes old workspaces for the same port. A chat that cannot resume can retain its
+  workspace until eviction, idle cleanup, or shutdown.
 
 ## Contributing
 

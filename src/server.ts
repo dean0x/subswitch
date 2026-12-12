@@ -102,8 +102,8 @@ interface ServerStaticDeps {
   /** Privileged default leg — handles everything that is not POST /v1/messages*. */
   readonly forwardAnthropic: AnthropicForwarder;
   readonly forwardOpenai: CodexIngressEntry | undefined;
-  /** Start Cursor workspace recovery only after this server owns its TCP port. */
-  readonly startCursor?: (ownedPort: number) => void;
+  /** Record the TCP port before any request can start Cursor workspace recovery. */
+  readonly recordBoundPort?: (ownedPort: number) => void;
 }
 
 export interface HotDeps {
@@ -310,7 +310,7 @@ export interface LiveCursorDeps extends CursorFolders {
   readonly runner: CursorRunner;
 }
 
-/** Call only after the opt-in check. Resolve the executable once before any start. */
+/** Resolve the executable before any CLI start. Call only from Cursor startup or explicit diagnostics. */
 const resolveLiveCursor = async (
   binaryPath: string | undefined, env: Readonly<NodeJS.ProcessEnv>, home: string,
 ): Promise<Result<CursorStartup & { readonly binaryPath: string }, "binary_missing" | "state_folder">> => {
@@ -406,9 +406,8 @@ export const createCursorHandlerView = (state: CursorViewState, limits: CursorLe
   };
 };
 
-const createCursorProvider = (provider: CursorProviderConfig, logger: Logger, deps?: ProviderDepsById["cursor"]) => {
+const createCursorProvider = (ownedPort: () => number | undefined, logger: Logger, deps?: ProviderDepsById["cursor"]) => {
   let restartOnly: CursorRestartSettings | undefined;
-  let ownedPort: number | undefined;
   const startAbort = new AbortController();
   let startup: Promise<CursorReady> | undefined;
   let closing: Promise<void> | undefined;
@@ -434,8 +433,10 @@ const createCursorProvider = (provider: CursorProviderConfig, logger: Logger, de
     return ok(createCursorLegCore({ provider: restartOnly, runner, registry, workspaces: workspaces.value, conversations,
       preflight: createCursorMcpPreflight(runner, now), usage, logger, probe }));
   };
-  const begin = (port: number, settings: CursorProviderConfig): void => {
-    if (startup !== undefined || closing !== undefined) return;
+  const startCursor = (settings: CursorProviderConfig): Promise<CursorReady> | undefined => {
+    if (startup !== undefined || closing !== undefined) return startup;
+    const port = ownedPort();
+    if (port === undefined) return;
     deps?.onStart?.(port);
     restartOnly = cursorRestartSettings(settings);
     let onStop = (): void => {};
@@ -448,6 +449,7 @@ const createCursorProvider = (provider: CursorProviderConfig, logger: Logger, de
       clearTimeout(timer);
       startAbort.signal.removeEventListener("abort", onStop);
     });
+    return startup;
   };
   const close = (): Promise<void> => {
     deps?.onClose?.();
@@ -455,18 +457,11 @@ const createCursorProvider = (provider: CursorProviderConfig, logger: Logger, de
     startAbort.abort();
     return closing;
   };
-  const start = (port: number): void => {
-    ownedPort = port;
-    if (provider.optedIn) begin(port, provider);
-  };
   const viewFor = (settings: CursorProviderConfig, limits: CursorLegLimits): ProviderHandler => createCursorHandlerView({
-    startup: () => {
-      if (ownedPort !== undefined) begin(ownedPort, settings);
-      return startup;
-    },
+    startup: () => startCursor(settings),
     isClosing: () => closing !== undefined, close,
   }, limits, logger);
-  return { get restartOnly() { return restartOnly; }, start, close, viewFor };
+  return { get restartOnly() { return restartOnly; }, close, viewFor };
 };
 
 /**
@@ -592,7 +587,7 @@ interface HotBuildDeps {
   readonly pins: PinMap;
   readonly forwardAnthropic: AnthropicForwarder;
   readonly codex: ProviderHandler;
-  readonly lifecycle: ReturnType<typeof createProviderLifecycle<CursorProviderConfig, ReturnType<typeof createCursorProvider>>>;
+  readonly lifecycle: ReturnType<typeof createProviderLifecycle<ReturnType<typeof createCursorProvider>>>;
   readonly geminiProcessState: GeminiProcessState;
   readonly keyReaderDeps: TogetherKeyReaderDeps;
   readonly kimiDeps: KimiStoreDeps;
@@ -631,7 +626,7 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
     ...(providerState(kimi).requestable ? { kimi: { config: kimi, deps: kimiDeps, create: () => createKimiProvider(kimi, logger, kimiDeps) } } : {}),
     ...(providerState(gemini).requestable ? { gemini: { config: gemini, deps: geminiDeps,
       create: () => createGeminiProvider(gemini, logger, geminiDeps, geminiProcessState) } } : {}),
-  }, providerState(cursorConfig).requestable ? cursorConfig : undefined);
+  }, providerState(cursorConfig).requestable);
   if (!generation.ok) return generation;
 
   const destinations = enumerateDestinations(config, routingOptions.providerConfigFor);
@@ -795,8 +790,8 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     maxUpstreamSockets: config.anthropic.maxUpstreamSockets,
     logger,
   });
-  const lifecycle = createProviderLifecycle((cursor: CursorProviderConfig) =>
-    createCursorProvider(cursor, logger, routingOptions.providerDeps?.cursor));
+  const lifecycle = createProviderLifecycle(ownedPort =>
+    createCursorProvider(ownedPort, logger, routingOptions.providerDeps?.cursor));
   const pins = new PinMap(quota.clock);
   const hotBuild = { logger, quota, pins, forwardAnthropic, routingOptions, keyReaderDeps, lifecycle,
     kimiDeps: routingOptions.providerDeps?.kimi ?? liveKimiStoreDeps(),
@@ -844,7 +839,7 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
         oauthTokenUrl: config.codexIngress.claude.oauthTokenUrl, logger }),
     }) : undefined,
     forwardAnthropic,
-    startCursor: lifecycle.listen,
+    recordBoundPort: lifecycle.recordBoundPort,
     shutdownProviders() {
       stopping = true;
       return lifecycle.shutdown();
@@ -1449,11 +1444,11 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
     });
   });
 
-  if (deps.startCursor !== undefined) {
-    const startCursor = deps.startCursor;
+  if (deps.recordBoundPort !== undefined) {
+    const recordBoundPort = deps.recordBoundPort;
     server.once("listening", () => {
       const address = server.address();
-      if (address !== null && typeof address === "object") startCursor(address.port);
+      if (address !== null && typeof address === "object") recordBoundPort(address.port);
     });
   }
 

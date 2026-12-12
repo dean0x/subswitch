@@ -30,10 +30,9 @@ function fixture() {
       close: async () => { events.push(`close ${revision}`); },
     }),
   });
-  const lifecycle = createProviderLifecycle((name: string) => ({
-    name,
-    start: (port: number) => { events.push(`start ${name} on ${port}`); },
-    close: async () => { events.push(`close ${name}`); },
+  const lifecycle = createProviderLifecycle(ownedPort => ({
+    ownedPort,
+    close: async () => { events.push("close Cursor"); },
   }));
   const together = { config: {}, deps: upstream, create: (): ProviderHandler => ({
     handleMessages: async () => undefined, handleCountTokens: () => {},
@@ -67,34 +66,34 @@ it("keeps each shared instance open until the last generation releases it", asyn
 
 it("keeps Cursor outside the cap and defers a replacement until a retired instance closes", async () => {
   const { events, lifecycle, spec, together } = fixture();
-  const replace = (revision: number, cursor?: string) => lifecycle.replace({ kimi: spec(revision), together }, cursor);
+  const replace = (revision: number, cursor = false) => lifecycle.replace({ kimi: spec(revision), together }, cursor);
   const releases = Array.from({ length: 33 }, (_, i) => value(replace(i)).acquire());
-  assert.deepEqual(replace(33, "Cursor"), err("deferred"));
-  assert.equal(lifecycle.cursor, undefined);
-  lifecycle.listen(3159);
-  value(replace(32, "Cursor"));
+  assert.deepEqual(replace(33, true), err("deferred"));
+  assert.deepEqual({ cursor: lifecycle.cursor }, { cursor: undefined });
+  lifecycle.recordBoundPort(3159);
+  value(replace(32, true));
   const cursor = lifecycle.cursor;
   assert.ok(cursor);
+  assert.equal(cursor.ownedPort(), 3159);
   value(replace(32));
   assert.equal(lifecycle.cursor, cursor);
-  value(replace(32, "unused"));
+  value(replace(32, true));
   assert.equal(lifecycle.cursor, cursor);
-  assert.deepEqual(events, ["start Cursor on 3159"]);
+  assert.deepEqual(events, []);
 
   const release = releases[0];
   assert.ok(release);
   release();
   assert.deepEqual(replace(33), err("deferred"), "a close in progress still counts");
   await setImmediate();
-  assert.deepEqual(events, ["start Cursor on 3159", "close 0"]);
+  assert.deepEqual(events, ["close 0"]);
   value(replace(33));
   const close = lifecycle.shutdown();
   assert.equal(lifecycle.shutdown(), close);
   await close;
   for (const release of releases) release();
-  assert.deepEqual(events.sort(), ["start Cursor on 3159", "close Cursor",
-    ...Array.from({ length: 34 }, (_, i) => `close ${i}`)].sort());
-  assert.deepEqual(replace(33, "after shutdown"), err("deferred"));
+  assert.deepEqual(events.sort(), ["close Cursor", ...Array.from({ length: 34 }, (_, i) => `close ${i}`)].sort());
+  assert.deepEqual(replace(33, true), err("deferred"));
 });
 
 function parsed(input: object): LoadConfigResult {
@@ -103,10 +102,12 @@ function parsed(input: object): LoadConfigResult {
   return result.value;
 }
 
-it("starts Cursor on the owned port at first turn-on and keeps its record through removal", async (t) => {
+it("starts Cursor on the owned port at the first valid request and keeps its record when off", async (t) => {
   const stateDir = await mkdtemp(join(tmpdir(), "provider-lifecycle-"));
   t.after(() => rm(stateDir, { recursive: true, force: true }));
-  const first = parsed({});
+  const entryPath = join(stateDir, "cursor-mcp.js");
+  await writeFile(entryPath, "// Fake Cursor MCP entry.");
+  const first = parsed({ providers: { cursor: { enabled: false } } });
   const events: string[] = [];
   const preparedPorts: number[] = [];
   let workspacePreparations = 0;
@@ -114,7 +115,7 @@ it("starts Cursor on the owned port at first turn-on and keeps its record throug
     providerDeps: { cursor: {
       prepare: async (port) => {
         preparedPorts.push(port);
-        return ok({ stateDir, runnerFor: () => ({ start: () => assert.fail("count must not run a child") }) });
+        return ok({ stateDir, entryPath, runnerFor: () => ({ start: () => err("binary_missing") }) });
       },
       prepareWorkspaces: (...args: Parameters<typeof prepareCursorWorkspaces>) => {
         workspacePreparations++;
@@ -147,10 +148,10 @@ it("starts Cursor on the owned port at first turn-on and keeps its record throug
   const address = server.address();
   assert.ok(address !== null && typeof address === "object");
   const url = `http://127.0.0.1:${address.port}`;
-  const count = async () => {
-    const reply = await fetch(`${url}/v1/messages/count_tokens`, {
+  const send = async (path = "/v1/messages/count_tokens") => {
+    const reply = await fetch(`${url}${path}`, {
       method: "POST", signal: AbortSignal.timeout(3000), headers: { "content-type": "application/json" },
-      body: JSON.stringify({ model: "cursor:composer-2.5", messages: [{ role: "user", content: "Count this." }] }),
+      body: JSON.stringify({ model: "cursor:composer-2.5", max_tokens: 16, messages: [{ role: "user", content: "Fixture." }] }),
     });
     await reply.text();
     return reply.status;
@@ -160,15 +161,17 @@ it("starts Cursor on the owned port at first turn-on and keeps its record throug
   assert.deepEqual(deps.buildReloadSnapshot(invalid, first, snapshot), err("host"));
   assert.deepEqual(preparedPorts, []);
   const on = reload({ maxConcurrentRuns: 1, allowPaidModels: false });
-  assert.equal(await count(), 200);
+  assert.equal(await send(), 200);
+  assert.deepEqual(preparedPorts, []);
+  assert.equal(await send("/v1/messages"), 503);
   assert.deepEqual(preparedPorts, [address.port]);
   assert.equal(workspacePreparations, 1);
-  reload(undefined);
-  assert.equal(await count(), 400);
+  reload({ enabled: false });
+  assert.equal(await send(), 400);
   assert.deepEqual(events.filter(event => event === "config_restart_required"), []);
 
   const again = reload({ maxConcurrentRuns: 2, binaryPath: "/unused/fixture", allowPaidModels: true });
-  assert.equal(await count(), 200);
+  assert.equal(await send(), 200);
   assert.equal(again.providers.cursor.close, on.providers.cursor.close);
   assert.equal(again.config.providers.cursor.maxConcurrentRuns, 1);
   assert.equal(again.config.providers.cursor.binaryPath, undefined);
@@ -183,12 +186,12 @@ it("starts Cursor on the owned port at first turn-on and keeps its record throug
   assert.equal(body.pid, 7234);
   assert.equal(body.nonce, "synthetic-nonce");
 
-  reload(undefined);
+  reload({ enabled: false });
   const closed = deps.shutdownProviders();
   assert.equal(deps.shutdownProviders(), closed);
   await closed;
   snapshot = again; // Use the view of the record that was not in the last published snapshot.
-  assert.equal(await count(), 503);
+  assert.equal(await send(), 503);
 });
 
 it("pins the snapshot after the Host gate and releases it once when an upload disconnects", { timeout: 5000 }, async (t) => {

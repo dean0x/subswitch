@@ -20,11 +20,11 @@ updated: 2026-11-29
 - **KB-INV-7** `src/cursor-mcp.ts` imports only `node:fs`, `node:fs/promises` and `node:path`. It answers `initialize` and `tools/list`, and it never answers `tools/call`: the CLI owns that pending request.
 - **KB-INV-8** A chat is identified by content only: the hash of the canonical model and the normalized message history. No header, session field or client id picks a chat. Two chats with the same hash both become unusable.
 - **KB-INV-9** The leg start order is fixed (see Component Interactions). Each refusal after a step releases the run slot, the chat lock, the leg ticket and a new workspace in `finally`.
-- **KB-INV-10** The workspace sweep runs only after the relay owns its TCP port. `startCursor` fires on the server `listening` event and starts the preparation once.
+- **KB-INV-10** The server records its TCP port when it binds. The first valid Cursor Messages request calls `startCursor` for that port. Concurrent requests share one start and one workspace sweep.
 - **KB-INV-11** `closeProviders` starts every provider `close()` before `server.close`. `CursorRegistry.closeAll` stops groups, waits for usage queues, removes workspaces, closes the chat map, then flushes usage, all under one deadline.
 - **KB-INV-12** Each started run queues one usage line with a new `runId` (UUID v4). `CursorUsageRecorder` writes through the shared `PrivateJsonlWriter` with `privateRoot` set to the state folder. No disk wait is on the reply path.
 - **KB-INV-13** A Cursor reply message id starts with `msg_cursor_`, in the stream and in the `stream:false` reply (`test/unit/message-reply-ids.test.ts`).
-- **KB-INV-14** An absent Cursor block selects auto mode. Set `enabled: false` for the fixed local off reply. Text `doctor` and `models` do not probe auto or off Cursor. `doctor --json` can check Keychain item attributes and the sign-in file type without a block. It does not run the CLI.
+- **KB-INV-14** An absent Cursor block selects auto mode. Set `enabled: false` for the fixed local off reply. Bind, reload, health, unrelated requests and token counts do not start Cursor. Text `doctor` and `models` probe Cursor only with a configured block. `doctor --json` can check Keychain item attributes and the sign-in file type without a block. It does not run the CLI.
 - **KB-INV-15** `refusingProviderDeps` in `test/helpers/server-deps.ts` gives a Cursor dep that records `cursor.prepare` and throws. A test that needs the leg injects its own deps. `buildTestDeps` uses the refusing set.
 - **KB-INV-16** The live check uses native Claude Code. In both modes `paid_refusal` uses an unknown ID and permits no CLI start. The base check uses `START_CAPS`. The `--paid-grok` mode uses `PAID_START_CAPS` and permits one included Grok run.
 - **KB-AP-1** Do not build a runner outside `src/server.ts` and `src/cursor-runner.ts`, and do not load `node:child_process` in any `src/cursor-*.ts` file. The spawn function comes from `src/server.ts`. A guard in `test/unit/source-text-guards.test.ts` refuses both.
@@ -269,7 +269,7 @@ Two live chats with equal history hashes (for example two identical first turns)
 
 ### KB-INV-10: sweep after bind
 
-If two relays use one port by mistake, the second one must not sweep the first one's folders. The sweep is tied to the `listening` event for that reason. Requests that arrive before the preparation ends wait on `startup` in `dispatch`.
+If a relay cannot bind, it must not sweep the port's folders. The `listening` event supplies the port for the later `startCursor` call. A valid Messages request waits for the shared preparation or leaves on client close.
 
 ### KB-INV-11: shutdown order
 
