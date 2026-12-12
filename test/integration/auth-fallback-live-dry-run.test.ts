@@ -10,7 +10,7 @@ import { err } from "../../src/result.js";
 
 const gate = new URL("../../e2e/gates/auth-fallback-live-check.ts", import.meta.url);
 
-it("reports one fallback and a successful fake Anthropic status without a native sign-in", async t => {
+it("reports one fallback to fake Anthropic after a simulated inference refusal", async t => {
   const root = await mkdtemp(join(await realpath(tmpdir()), "auth-fallback-evidence-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const result = await new Promise<{ code: number | string | null; stdout: string; stderr: string }>(resolve => {

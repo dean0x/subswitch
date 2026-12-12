@@ -70,7 +70,7 @@ for (const [key, reason] of [[null, "missing"], [BAD_KEY, "malformed"]] as const
 }
 
 for (const exitCode of [44, 1]) {
-  it(`returns a leg outcome only for a confirmed absent Together item (exit ${exitCode})`, async (t) => {
+  it(`returns a local error without a hand-off for a Together lookup failure (exit ${exitCode})`, async (t) => {
     const loaded = loadConfig({ configPath: "inline-together.json", readFile: () => '{"providers":{"together":{}}}' });
     assert.ok(loaded.ok);
     const exec = t.mock.fn(async () => { throw Object.assign(new Error("fixture lookup failed"), { code: exitCode }); });
@@ -82,12 +82,18 @@ for (const exitCode of [44, 1]) {
     t.after(shutdownProviders);
     const req = new IncomingMessage(new Socket());
     const res = new ServerResponse(req);
+    const end = t.mock.method(res, "end");
     const outcome = await providers.together.handleMessages(req, res, Buffer.from(JSON.stringify(REQUEST)), REQUEST, MODEL, { handOff: { mode: "take" } });
 
     assert.equal(exec.mock.callCount(), 1);
-    assert.equal(outcome?.reason, exitCode === 44 ? "credential_missing" : undefined);
-    assert.equal(res.headersSent, exitCode !== 44);
-    if (exitCode !== 44) assert.equal(res.statusCode, 401);
+    assert.equal(outcome, undefined);
+    assert.equal(res.headersSent, true);
+    assert.equal(res.statusCode, 401);
+    assert.equal(end.mock.callCount(), 1);
+    assert.deepEqual(end.mock.calls[0]?.arguments, [JSON.stringify({ type: "error", error: {
+      type: "authentication_error",
+      message: 'Together key is missing. Set TOGETHER_API_KEY or add the macOS Keychain item "Subswitch Together API key".',
+    } })]);
   });
 }
 

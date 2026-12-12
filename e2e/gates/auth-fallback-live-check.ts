@@ -11,7 +11,7 @@ import { askLine, close, freePort, gatedMain, prepareClientFolder, privateFolder
   type GateIO, type LiveArguments } from "./live-check-shared.js";
 
 const REPO = fileURLToPath(new URL("../../", import.meta.url));
-// Local HTTP carries the fixed transcript. Only the dry fake receives a synthetic sign-in.
+// The loopback relay receives the fixed transcript, not the Anthropic sign-in.
 const HOST = "127.0.0.1";
 const PATH = "/v1/messages";
 const SOURCE = "terra";
@@ -125,19 +125,33 @@ async function exercise(scratch: string, headers: ProbeHeaders, fakePort?: numbe
   await mkdir(home, { mode: 0o700 });
   const port = await freePort();
   if (port === DEFAULT_PORT || port === fakePort) return err("port_unavailable");
+  const authFile = join(home, "fixture-auth.json");
+  await writeFile(authFile, JSON.stringify({ tokens: {
+    access_token: randomUUID(), refresh_token: randomUUID(), account_id: "fixture",
+  } }), { mode: 0o600, flag: "wx" });
   const configPath = join(scratch, "relay.json");
   await writeFile(configPath, JSON.stringify({ port,
     anthropic: { connectTimeoutMs: DEADLINE_MS, maxUpstreamSockets: 1,
       ...(fakePort === undefined ? {} : { baseUrl: origin(fakePort) }) },
-    providers: { codex: { authFile: join(home, "absent-auth.json") } },
+    providers: { codex: { authFile } },
     authFallbacks: { [SOURCE]: { claudeModel: TARGET } },
   }), { mode: 0o600, flag: "wx" });
   const config = loadConfig({ configPath, env: { HOME: home }, homeDir: home, cwd: client.value, globalConfigPath: false });
   if (!config.ok) return err("config_failed");
 
+  // Both modes simulate Codex. Only the Anthropic request can reach a live provider.
+  const { baseUrl, oauthTokenUrl } = config.value.config.providers.codex;
+  const responsesUrl = `${baseUrl}/responses`;
+  const expected = [responsesUrl, oauthTokenUrl, responsesUrl];
+  let calls = 0;
+  const fakeCodex: typeof fetch = async (url, init) => {
+    if (url !== expected[calls] || init?.method !== "POST") return new Response(null, { status: 503 });
+    calls += 1;
+    return url === oauthTokenUrl ? Response.json({ access_token: randomUUID() }) : new Response(null, { status: 401 });
+  };
   let fallbackLines = 0;
   const deps = buildDeps(config.value.config, { log: (_level, event) => { if (event === "auth_fallback") fallbackLines += 1; } },
-    { providerDeps: { codex: { fetch: async () => new Response(null, { status: 503 }) } } });
+    { providerDeps: { codex: { fetch: fakeCodex } } });
   if (!deps.ok) return err("relay_setup_failed");
   const proxy = createProxyServer({ ...deps.value, forwardAnthropic: boundForward(deps.value.forwardAnthropic, headers) });
   const proof = randomUUID();
@@ -145,6 +159,7 @@ async function exercise(scratch: string, headers: ProbeHeaders, fakePort?: numbe
   try {
     if (!(await listenServer(relay, port, HOST)).ok) return err("relay_listen_failed");
     const statusClass = await requestStatus(port, proof);
+    if (calls !== expected.length) return err("codex_sequence_failed");
     return ok({ statusClass, authFallback: fallbackLines === 1 });
   } finally {
     await Promise.all([close(relay), close(proxy), deps.value.shutdownProviders()]);
