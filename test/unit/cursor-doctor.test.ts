@@ -77,23 +77,38 @@ it("shows only checked Cursor values and uses the neutral runner forms", async (
   assert.deepEqual(calls, ["--version", "status", "models"].map((arg) => [binaryPath, [arg], { cwd: neutralCwd, env }]));
 });
 
-it("fails a known signed-out status", async () => {
-  const { cursorRunner } = fixture({ ...replies, status: "Not logged in\n" });
+it("reports sign-in from a masked status capture without account or team text", async () => {
+  const status = "\r\n  \r\n✓ Logged in as [masked account]\r\nTeam: [masked team]\r\n";
+  const { cursorRunner } = fixture({ ...replies, status, "--version": "Fixture build 2026.11.9\n" });
   const { code, report } = await examine(cursorRunner);
-  assert.match(report, /cursor sign-in: +FAIL .*signed out/);
-  assert.equal(code, 1);
-});
-
-it("warns for unparsed status and discards account text and invalid version text", async () => {
-  const { cursorRunner } = fixture({ ...replies, status: "Logged in as Fixture account\n", "--version": "Fixture build 2026.11.9\n" });
-  const { code, report } = await examine(cursorRunner);
-  assert.match(report, /cursor sign-in: +WARN .*unknown/);
+  assert.match(report, /cursor sign-in: +signed in\n/);
   assert.match(report, /cursor version: +unknown\n/);
-  assert.doesNotMatch(report, /Fixture account|Fixture build/);
+  assert.doesNotMatch(report, /masked account|masked team|Fixture build|Team:/);
   assert.equal(code, 0);
 });
 
-for (const [name, response] of [["byte cap", `Logged in\n${"x".repeat(257 * 1024)}`], ["timeout", null]] as const) {
+for (const [label, status] of [["plain", "Not logged in\n"], ["marked", "✗ Not logged in\n"]] as const) {
+  it(`fails a ${label} signed-out status`, async () => {
+    const { cursorRunner } = fixture({ ...replies, status });
+    const { code, report } = await examine(cursorRunner);
+    assert.match(report, /cursor sign-in: +FAIL .*signed out/);
+    assert.equal(code, 1);
+  });
+}
+
+for (const [label, status] of [
+  ["empty", " \n\t\n"], ["garbled", "�@!\n"], ["later match", "Unexpected line\nLogged in\n"],
+  ["partial match", "Logged in as \n"], ["leading letters", "错误 Logged in\n"],
+] as const) {
+  it(`warns for ${label} status output`, async () => {
+    const { cursorRunner } = fixture({ ...replies, status });
+    const { code, report } = await examine(cursorRunner);
+    assert.match(report, /cursor sign-in: +WARN .*unknown/);
+    assert.equal(code, 0);
+  });
+}
+
+for (const [name, response] of [["byte cap", `Logged in\n${"x".repeat(4 * 1024)}`], ["timeout", null]] as const) {
   it(`stops a status command at the ${name} and warns`, { timeout: 9000 }, async () => {
     const { cursorRunner, signals } = fixture({ ...replies, status: response });
     const { code, report } = await examine(cursorRunner);

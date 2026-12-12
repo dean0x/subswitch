@@ -169,6 +169,15 @@ const inspectKimiAuth = async (slice: KimiProviderConfig, io: DoctorIO): Promise
 
 const CURSOR_DOCTOR_LIMIT = { timeoutMs: 5_000, maxBytes: 4 * 1024 } as const;
 
+/** Read only the status line. Account and team text never leave this parser. */
+export const parseCursorStatus = (stdout: string): CursorSignIn => {
+  const firstLine = stdout.split(/\r?\n/).find((line) => line.trim() !== "");
+  const status = firstLine?.replace(/^[^\p{L}]*/u, "").trimEnd();
+  if (status === "Logged in" || status?.startsWith("Logged in as ")) return "signed in";
+  if (status === "Not logged in") return "signed out";
+  return "unknown";
+};
+
 const inspectCursor = async (slice: CursorProviderConfig, io: DoctorIO): Promise<DoctorAuthInspection> => {
   if (!slice.optedIn) return { kind: "not-opted-in" };
   const ready = io.cursorRunner ?? err("binary_missing" as const);
@@ -178,10 +187,7 @@ const inspectCursor = async (slice: CursorProviderConfig, io: DoctorIO): Promise
   const status = await readCursorCommandOutput(runner, { kind: "status" }, CURSOR_DOCTOR_LIMIT);
   const catalog = await readCursorModels(runner);
   const versionText = version.ok ? version.value.toString("utf8") : "";
-  const statusText = status.ok ? status.value.toString("utf8").replace(/\r?\n$/, "") : "";
-  let signIn: CursorSignIn = "unknown";
-  if (statusText === "Logged in") signIn = "signed in";
-  if (statusText === "Not logged in") signIn = "signed out";
+  const signIn = status.ok ? parseCursorStatus(status.value.toString("utf8")) : "unknown";
   return { kind: "cli-signin", check: ok({ binaryPath, version: /^\d{4}\.\d{1,2}\.\d{1,2}/.exec(versionText)?.[0] ?? "unknown",
     signIn, catalog }) };
 };
