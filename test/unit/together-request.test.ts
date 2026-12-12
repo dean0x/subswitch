@@ -233,6 +233,15 @@ const textTurn = (content: AnthropicMessage["content"], options: Partial<Togethe
     conversationKey: "fixture-session", capabilities: everyTurn, getReasoning: (key) => storedTextReasoning.get(key), ...options,
   }).body.messages;
 
+it("replays exact stored reasoning on a tool turn of an every-turn row", () => {
+  const { body } = translate({ messages: continuation }, {
+    conversationKey: "fixture-session", capabilities: everyTurn,
+    getReasoning: (key) => key === "fixture-session|call_1" ? "  prior reasoning\n" : undefined,
+  });
+  const [turn] = body.messages;
+  assert.equal(turn?.role === "assistant" ? turn.reasoning_content : undefined, "  prior reasoning\n");
+});
+
 it("replays exact stored reasoning on a text-only turn of an every-turn row", () => {
   for (const content of ["Answer text", [{ type: "text", text: "Answer text" }]]) {
     assert.deepEqual(textTurn(content), [{ role: "assistant", content: "Answer text", reasoning_content: "  text reasoning\n" }]);

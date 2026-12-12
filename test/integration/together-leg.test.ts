@@ -8,6 +8,7 @@ import { loadConfig } from "../../src/config.js";
 import { registerExactCredential, toAnthropicErrorBody } from "../../src/errors.js";
 import type { LogFields } from "../../src/logger.js";
 import { PROVIDER_IDS } from "../../src/models.js";
+import { ReasoningCache } from "../../src/reasoning-cache.js";
 import { TOGETHER_API_KEY_ENV } from "../../src/together-auth.js";
 import { TOGETHER_MODELS } from "../../src/together-models.js";
 import { lateToolNames, repeatedToolIds } from "../fixtures/together/streams.js";
@@ -226,7 +227,8 @@ for (const maxBytes of [16 * 1024 * 1024, 8]) {
 }
 
 for (const [id, replayed] of [["moonshotai/Kimi-K3.1-Pro", true], ["zai-org/GLM-5.3-Flash", false]] as const) {
-  it(`${replayed ? "replays" : "does not replay"} text-turn reasoning for ${id} on the next request`, async (t) => {
+  it(`${replayed ? "stores and replays" : "does not store or replay"} text-turn reasoning for ${id}`, async (t) => {
+    const put = t.mock.method(ReasoningCache.prototype, "put");
     const thought = "Text turn reasoning.";
     const stream = chatSse([chatChunk({ reasoning_content: thought }), chatChunk({ content: "Hello from the model" }, "stop"), "[DONE]"]);
     const { post, together } = await fixture(t, sseHandler(stream));
@@ -234,6 +236,7 @@ for (const [id, replayed] of [["moonshotai/Kimi-K3.1-Pro", true], ["zai-org/GLM-
     const answer = JSON.parse(await (await post(first)).text());
     assert.deepEqual(answer.content, [{ type: "text", text: "Hello from the model" }]);
     assert.doesNotMatch(JSON.stringify(answer), /Text turn reasoning/);
+    assert.deepEqual(put.mock.calls.map(({ arguments: [, items] }) => items), replayed ? [[thought]] : []);
     await (await post({ ...first, messages: [...first.messages, { role: "assistant", content: answer.content },
       { role: "user", content: "Continue." }] })).text();
     const replay = JSON.parse(together.requests[1]?.body.toString() ?? "{}");
