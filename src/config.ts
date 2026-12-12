@@ -255,7 +255,7 @@ const AUTH_FALLBACK_KEY = /^[A-Za-z0-9][A-Za-z0-9._\[\]/:-]{0,127}$/;
 const AuthFallbackEntrySchema = z.strictObject({
   claudeModel: z.string().min(1).max(200),
 }).readonly();
-const AuthFallbackRecordSchema = z.record(z.string(), AuthFallbackEntrySchema).readonly();
+export const AuthFallbackRecordSchema = z.record(z.string(), AuthFallbackEntrySchema).readonly();
 
 const AuthFallbacksSchema = z.unknown().transform((raw, ctx) => {
   if (!isPlainObject(raw)) {
@@ -604,7 +604,7 @@ const HintsSchema = z.strictObject({
     .optional(),
 }, { error: issue => issue.code === "unrecognized_keys" ? "unrecognized hint key" : undefined }).optional();
 
-const FileConfigSchema = z.strictObject({
+export const FileConfigSchema = z.strictObject({
   configVersion: z.literal(2).optional(),
   accessProfiles: AccessProfilesSchema,
   routes: RoutesSchema,
