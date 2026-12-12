@@ -9,7 +9,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - Set `providers.cursor.aliases` to add names under `cursor:`. Alias edits apply at reload.
-  Older Subswitch versions refuse a config with this key.
+- `subswitch models --json --schema-version 4` emits a Claude Code picker catalog without provider checks.
+- Relay health reports `inFlight`, the count of active requests outside `/__subswitch/`.
+  A 0.14.0 CLI cannot verify or stop a 0.15.0 relay.
+- The relay logs `model_unresolved` when it sends an undeclared, non-reserved model ID to Anthropic.
 - Six registered Together models: Qwen3.8 Flash (`Qwen/Qwen3.8-Flash`), DeepSeek V4
   Pro (`deepseek-ai/DeepSeek-V4-Pro-0813`), DeepSeek V4.1 Flash
   (`deepseek-ai/DeepSeek-V4.1-Flash-1017`), GLM-5.3 (`zai-org/GLM-5.3`), GLM-5.3 Flash
@@ -35,14 +38,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- `authFallbacks` switches to Claude only after a model call returns HTTP 401.
-  A missing or expired sign-in gives local sign-in instructions. In 0.14.0 these cases could switch to Claude.
-- Kimi uses the global sign-in in auto mode. Set `providers.kimi.enabled: false` or
-  `providers.cursor.enabled: false` to turn the respective route off.
-  Direct Together requests need a `providers.together` block.
-- Gemini works without a provider block. It checks the sign-in only for valid Gemini requests in auto mode.
-  Set `providers.gemini.enabled: false` to turn Gemini off. An auto Gemini model can be an `authFallbacks` source.
-- Gemini checks for a new sign-in on the next request after an absent, expired or invalid record, or a refused sign-in.
+- `authFallbacks` can switch to Claude only after a model call returns HTTP 401. Cursor never switches.
+  A missing or expired sign-in gives local sign-in instructions.
+- Gemini, global Kimi, and Cursor accept direct requests without a provider block.
+  Set `enabled: false` in the provider block to turn off the route. An auto model can be an `authFallbacks` source.
+  Mainland China Kimi and direct Together requests still require a provider block.
+  Older relays reject the three new `enabled` keys and `providers.cursor.aliases`.
+- Sign in again to let the next request use the new sign-in without a relay restart.
+  Gemini account blocks and persistent Keychain refusals still require a restart.
 
 - Gemini `hydrogen`, `neon` and `carbon` accept `output_config.effort`. Each tier
   defaults to `high`. Exact effort IDs keep their wire behavior.
@@ -52,14 +55,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Unregistered Codex IDs accept the five shared efforts.
 - The Codex leg sends `codex_cli_rs/0.177.3` by default. A `providers.codex.userAgent` value still takes precedence.
 
-- An empty `providers.cursor` block allows verified base-pool models, including Grok 4.7.
+- Cursor permits only verified base-pool models by default. The pool has Composer and Grok.
   Set `providers.cursor.allowPaidModels` to `true` to permit verified paid models.
-  Unknown models always get a local 400.
+  Unknown or unverified models always get a local 400.
+- Cursor starts on the first valid Cursor Messages request that passes the model and billing checks.
+  It checks sign-in status before each prompt. Token counts do not start Cursor.
 - Bare `grok` and `composer` route to Cursor unless a configured alias takes priority.
-  Without a Cursor block, both get the same local error as their `cursor:` forms.
   Bare `astra` stays on Codex. Bare `carbon` and `neon` stay on Gemini.
 - `cursor:grok` selects the latest included Grok version. Set `output_config.effort`
   to choose an effort. Exact effort IDs still use the same CLI IDs.
+  Start a fresh chat if an effort change selects a different CLI ID.
 - `subswitch models` shows the six Together models, then the `together:<model-id>`
   pass-through line with the output cap.
 - A `providers.together.aliases` target must be one of the six registered Together

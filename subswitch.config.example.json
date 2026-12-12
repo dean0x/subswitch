@@ -63,6 +63,8 @@
       "allowInsecureBaseUrl": false
     },
     "cursor": {
+      "enabled": true,
+      "aliases": {},
       "allowPaidModels": false,
       "requestTimeoutMs": 600000,
       "streamIdleTimeoutMs": 300000,

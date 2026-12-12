@@ -28,8 +28,8 @@ update to the newest commit before reporting.
 subswitch is a **loopback-only development proxy**. Its intended clients are the developer's own tools on the same machine.
 It connects Claude Code to `api.anthropic.com` and the Codex backend.
 It uses the paid Together AI API for requests that name a Together model and for active redirects to Together.
-The Kimi coding API requires a `providers.kimi` block. The relay's HTTP upstreams use TLS.
-The Cursor route requires a `providers.cursor` block and uses the signed-in Cursor CLI.
+Gemini, global Kimi, and Cursor can serve direct requests without provider blocks.
+The relay's HTTP upstreams use TLS. Cursor uses the signed-in Cursor CLI.
 
 Defense-in-depth controls built into the proxy:
 
@@ -222,10 +222,10 @@ reasoning stays in bounded process memory and is never sent to the client.
 
 ## Kimi sign-in
 
-The Kimi route is off by default. SubSwitch reads no Kimi file and sends nothing to Kimi
-unless the user configuration has a `providers.kimi` block. Claude Code is the only
-supported client for this route. This section describes the configured behavior; the
-tests use simulated Kimi servers. One capped live check against Kimi ran on 2026-11-29.
+Without a `providers.kimi` block, a Kimi request uses the global sign-in.
+Set `providers.kimi.enabled: false` to turn the route off. Mainland China requires the user config block.
+Claude Code is the only supported client for this route. The tests use simulated Kimi servers.
+The [Kimi model notes](README.md#kimi-models) describe the live checks.
 The README [Known limitations](README.md#known-limitations) section gives its result.
 
 **Sign-in file.** The user signs in with `kimi login` in their own Terminal. SubSwitch
@@ -257,8 +257,7 @@ hosts or select another sign-in file. The region selects the hosts from a fixed 
 A host, port or file name that does not match the region fails at load, and the block
 has no opt-in for other hosts. A loopback URL passes the config load but prevents relay startup.
 
-**No fallback.** A Kimi failure gives a fixed local error. The request does not go to
-Anthropic or to another provider.
+**Fallback.** A missing or expired Kimi sign-in gives a local error. Only a model call that returns HTTP 401 can qualify for a configured [`authFallbacks` switch](README.md#switch-to-claude-when-a-provider-sign-in-fails).
 
 **Local access and data.** Any local process can send Kimi requests through the proxy,
 and they use the user's Kimi plan. Each Kimi request sends the conversation to Kimi,
@@ -268,9 +267,10 @@ client.
 
 ## Cursor CLI sign-in
 
-The Cursor route is off by default. The whole `providers.cursor` block loads only from
-user config or a file that `SUBSWITCH_CONFIG` names. SubSwitch does not start the CLI
-without the block. The CLI uses your Cursor sign-in. SubSwitch does not read or renew it.
+Cursor uses auto mode without a block. The whole `providers.cursor` block loads only from
+user config or a file that `SUBSWITCH_CONFIG` names. Set `providers.cursor.enabled: false` to turn the route off.
+The relay starts Cursor only for a valid Cursor Messages request that passes the model and billing checks.
+Each turn checks sign-in status before the prompt. The CLI uses your sign-in. SubSwitch does not read or renew it.
 
 **Local access and data.** Any local process that can reach the relay can use the route.
 Paid models need `providers.cursor.allowPaidModels: true`. Subswitch always refuses unknown or unverified models.

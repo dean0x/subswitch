@@ -96,7 +96,7 @@ Type the exact phrase for each stage. A skipped or incorrect phrase stops that s
 The check uses the Codex CLI sign-in file. It does not refresh or change that file.
 It uses a separate loopback proxy. It does not start Claude Code or use your Subswitch configuration.
 
-- Stage 1 uses the default user agent. It checks Terra 6.1 with two tool turns. It sends one status request each to Astra 6.3 and Terra 5.6.
+- Stage 1 uses the default relay user agent, `codex_cli_rs/0.177.3`. It checks Terra 6.1 with two tool turns. It sends one status request each to Astra 6.3 and Terra 5.6.
 - Stage 2 requires a confirmed Terra refusal from stage 1 of the same process. The refusal binds a version above the default.
   The check sends no Sol request until Terra passes both turns. Stage 2 cannot resume from a report.
 - Each stage permits at most four Codex requests. One sequence permits at most seven, with no retries or refreshes.
@@ -136,6 +136,7 @@ Put a free port in that file, for example `{"port":4199}`. The relay stays up on
 
 The check refuses to start if either the scratch file or the default user config has a `providers.kimi` block.
 The check starts a capped SubSwitch proxy with the Kimi opt-in block only in its own configuration.
+This block belongs to the check. The normal relay uses the global Kimi sign-in in auto mode.
 The proxy reserves a cap before each upstream request: 18 Kimi requests, 4608 requested Kimi tokens, 256
 output tokens per request, 8 Claude requests, 1 sign-in renewal, 32 loopback calls and
 4 MiB per body. Hosts are fixed. The check never sets the Claude Code base URL or
@@ -238,11 +239,12 @@ npm run probe:cursor -- --live --evidence-root <absolute private folder>
 
 Run from a source checkout with its dependencies installed. The command builds the package
 first and requires `dist/cursor-mcp.js`. Use an existing private evidence folder that you own.
-Only the owner runs `--live`, with an active Cursor CLI sign-in. The live mode refuses CI,
+Only the owner runs `--live`, with an active Cursor CLI sign-in (`agent login`). The live mode refuses CI,
 requires a terminal on stdin and stdout, and requires the exact phrase it prints. It then
 starts `claude --version` with the same `PATH` as the steps. If that start fails, the check
 stops with `claude_unavailable` before the cooldown. It then waits 75 s. It refuses a `providers.cursor` user config block. In the default mode, it forces
-`allowPaidModels` off in the check's own relay.
+`allowPaidModels` off in the check's own relay. Composer and Grok are the only included families.
+The compiled Claude, GPT and Gemini rows are paid only. The default mode does not run them.
 
 Install Claude Code before the live check. The check starts `claude --print` once per
 step and sends its requests to the loopback relay. The client uses a temporary home and
@@ -292,6 +294,8 @@ and can end with one reminder block. Only name-like values (letters, digits,
 `_ . : -`, at most 64 characters) and closed classes enter these facts.
 `claudeRequests` counts only the requests for Claude models, which never go upstream.
 
+The first valid Cursor Messages request starts Cursor after the model and billing checks.
+Each turn checks `status` in its own workspace before the prompt.
 In the base check, `START_CAPS` permits three inference runs and three `status` starts.
 It also permits three `mcp list` starts and two `mcp enable` starts.
 The runner checks the cap for each form before each start. Each run has a
