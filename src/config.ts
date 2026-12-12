@@ -10,6 +10,7 @@ import {
   type ProviderId, type AliasesByProvider,
 } from "./models.js";
 import { claudeModel, displayModelName, validClaudeAlias } from "./claude-models.js";
+import { isCursorModelId } from "./cursor-models.js";
 import { AccessProfilesSchema, RoutesSchema, validateExplicitConfig } from "./routing/routing-config.js";
 import type { AccessProfile, RoutePolicy } from "./routing/routing-types.js";
 import { objectMembers } from "./json-members.js";
@@ -476,7 +477,13 @@ const KimiProviderSchema = z.strictObject({
   return resolved;
 });
 
+const CursorAliasesSchema = AliasesSchema.refine(
+  aliases => Object.entries(aliases).every(([alias, target]) => isCursorModelId(alias) && isCursorModelId(target)),
+  { message: "use valid Cursor model IDs for alias keys and targets" },
+);
+
 const CursorProviderSchema = z.strictObject({
+  aliases: CursorAliasesSchema,
   binaryPath: z.string().refine((path) => isAbsolute(path) && !path.includes("\0"), {
     message: "use an absolute binary path without a null byte",
   }).optional(),
@@ -925,12 +932,12 @@ export const providerConfigFor = (config: Config, id: ProviderId): ProviderRunti
  * The routing table and the displayed alias table must agree on that answer, so they
  * read the same function rather than each assembling the record at their call site.
  */
-const collectProviderAliases = (read: (provider: Exclude<ProviderId, "cursor">) => Readonly<Record<string, string>>): AliasesByProvider => ({
+const collectProviderAliases = (read: (provider: ProviderId) => Readonly<Record<string, string>>): AliasesByProvider => ({
   codex: read("codex"),
   together: read("together"),
   kimi: read("kimi"),
   gemini: read("gemini"),
-  cursor: {},
+  cursor: read("cursor"),
 });
 
 export const aliasesByProvider = (config: Config): AliasesByProvider =>

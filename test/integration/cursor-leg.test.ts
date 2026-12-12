@@ -196,6 +196,14 @@ test("refuses a paid Cursor pin at every effort without a paid opt-in", async (t
   assert.deepEqual(relay.forms, []);
 });
 
+test("refuses the final paid ID from a Cursor alias before any CLI run (TP-23, TP-46)", async (t) => {
+  const relay = await fixture(t, { runs: {} }, { aliases: { paid: "gpt-6.3-astra" } });
+  const body = { ...request("paid"), model: "cursor:paid", output_config: { effort: "low" } };
+
+  await issue(await relay.post(body), 400, "invalid_request_error", paidRefusal);
+  assert.deepEqual(relay.forms, []);
+});
+
 test("keeps both captured limits while Cursor is removed and added during startup", async (t) => {
   const start = new AbortController();
   t.after(() => start.abort());

@@ -33,7 +33,7 @@ it("appends Cursor to the provider order", () => {
 it("uses the Cursor defaults and opts in with an empty SUBSWITCH_CONFIG block", () => {
   const loaded = loadSelected({});
   assert.ok(loaded.ok);
-  assert.deepEqual(loaded.value.config.providers.cursor, { ...defaults, optedIn: true });
+  assert.deepEqual(loaded.value.config.providers.cursor, { ...defaults, aliases: {}, optedIn: true });
   assert.equal(loaded.value.configuredProviders.has("cursor"), true);
 });
 
@@ -51,6 +51,27 @@ it("opts in from the user config and exposes a CLI sign-in credential with no UR
   assert.match(formatProviderBanner("cursor", 0, credential), /→ Cursor CLI$/);
 });
 
+it("loads Cursor aliases for a family, version and CLI ID (TP-46)", () => {
+  const aliases = { quick: "grok", pinned: "grok-4.6", exact: "grok-4.7-medium" };
+  const loaded = loadSelected({ aliases });
+  assert.ok(loaded.ok, !loaded.ok ? loaded.error.message : undefined);
+  assert.deepEqual(loaded.value.config.providers.cursor.aliases, aliases);
+});
+
+for (const [label, aliases, message] of [
+  ["a reserved key", { opus: "composer" }, /alias keys matching/],
+  ["a reserved target", { quick: "claude-opus-5-5" }, /alias targets matching/],
+  ["a malformed key", { "cursor:quick": "composer" }, /use valid Cursor model IDs/],
+  ["a malformed target", { quick: "composer/2.5" }, /use valid Cursor model IDs/],
+] as const) {
+  it(`refuses Cursor aliases with ${label} (TP-46)`, () => {
+    const loaded = loadSelected({ aliases });
+    assert.ok(!loaded.ok);
+    assert.match(loaded.error.message, /^invalid config: providers\.cursor\.aliases:/);
+    assert.match(loaded.error.message, message);
+  });
+}
+
 it("leaves Cursor inactive when the config does not include its block", () => {
   const loaded = loadConfig({ configPath: "/fixture/selected.json", env: {}, readFile: () => "{}" });
   assert.ok(loaded.ok);
@@ -63,6 +84,7 @@ it("leaves Cursor inactive when the config does not include its block", () => {
 for (const [label, cursor] of [
   ["an empty object", {}],
   ["null", null],
+  ["aliases", { aliases: { quick: "grok" } }],
   ...Object.entries({ ...defaults, binaryPath, allowPaidModels: true }).map(([key, value]) => [key, { [key]: value }] as const),
 ] as const) {
   it(`refuses a project Cursor block with ${label}`, () => {

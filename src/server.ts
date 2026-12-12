@@ -726,7 +726,7 @@ type CursorRestartSettings = ReturnType<typeof cursorRestartSettings>;
 
 function effectiveConfig(start: Config, candidate: Config, startedCursor: CursorRestartSettings | undefined): Config {
   const { codex, pingIntervalMs, ...kept } = restartSettings(start);
-  const { optedIn, allowPaidModels, maxRunOutputTokens } = candidate.providers.cursor;
+  const { optedIn, aliases, allowPaidModels, maxRunOutputTokens } = candidate.providers.cursor;
   const { configVersion: _version, accessProfiles: _profiles, routes: _routes, ...hot } = candidate;
   return {
     ...hot,
@@ -737,7 +737,7 @@ function effectiveConfig(start: Config, candidate: Config, startedCursor: Cursor
       ...candidate.providers,
       codex: { ...codex, aliases: candidate.providers.codex.aliases },
       cursor: optedIn && startedCursor !== undefined
-        ? { ...startedCursor, optedIn, allowPaidModels, maxRunOutputTokens }
+        ? { ...startedCursor, optedIn, aliases, allowPaidModels, maxRunOutputTokens }
         : candidate.providers.cursor,
     },
   };

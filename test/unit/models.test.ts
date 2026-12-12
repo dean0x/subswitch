@@ -40,6 +40,22 @@ function expectedProvider(id: string): string {
   return "codex";
 }
 
+describe("Cursor aliases", () => {
+  it("resolves only qualified aliases in one hop and omits them from legacy reports (TP-46)", () => {
+    const aliases = { ...emptyAliases(), cursor: {
+      quick: "grok", pinned: "grok-4.6", exact: "grok-4.7-medium", chained: "quick", sol: "composer",
+    } };
+    const { table } = buildRoutingTable(MODEL_REGISTRY, aliases);
+    for (const [name, id] of [["quick", "grok-4.7"], ["pinned", "grok-4.6"], ["exact", "grok-4.7-medium"], ["chained", "quick"], ["sol", "composer-2.5"]]) {
+      assert.deepEqual(resolveModel(table, `cursor:${name}`), { kind: "resolved", target: { id, provider: "cursor" } });
+    }
+    assert.deepEqual(resolveModel(table, "quick"), { kind: "unresolved" });
+    assert.deepEqual(resolveModel(table, "codex:quick"), { kind: "unresolved" });
+    assert.deepEqual(buildAliasRows(MODEL_REGISTRY, aliases), buildAliasRows(MODEL_REGISTRY, emptyAliases()));
+    assert.deepEqual(buildModelRows(MODEL_REGISTRY, aliases), buildModelRows(MODEL_REGISTRY, emptyAliases()));
+  });
+});
+
 describe("Together registry guards", () => {
   const vetted = { id: "fixture/vetted", provider: "together", family: "fixture-family", gen: [1] } satisfies ModelEntry;
 

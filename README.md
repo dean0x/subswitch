@@ -1170,7 +1170,13 @@ it also removes idle chats. Shutdown removes retained chats and their workspaces
 The relay does not retry a failed Cursor start when you add the block again. If the first
 start could not find a usable Cursor CLI binary, new Cursor requests get the same failure.
 
-`allowPaidModels` and `maxRunOutputTokens` use the config in effect at the start of each request.
+Set `providers.cursor.aliases` to map a name under `cursor:` to a Cursor family, version or CLI ID.
+For example, `"aliases": { "quick": "grok" }` makes `cursor:quick` select the Grok family.
+The alias does not apply to bare `quick`. The relay follows one alias only.
+Alias keys and targets must be valid Cursor IDs and must not use reserved Claude names.
+The Cursor model and billing checks still apply to the final ID.
+
+`aliases`, `allowPaidModels` and `maxRunOutputTokens` use the config in effect at the start of each request.
 The relay keeps the first Cursor start values for `binaryPath`, `requestTimeoutMs`, `streamIdleTimeoutMs`,
 `maxConversationTokens`, `toolCallWindowMs`, `maxConversations`, `conversationIdleMs`, and `maxConcurrentRuns`.
 If you add the block again with a different value for one of these keys, the relay logs `config_restart_required`.
@@ -1586,6 +1592,7 @@ All keys and their defaults:
 | `providers.kimi.maxSseEventBytes` | `4194304` (4 MiB) | Maximum bytes per individual SSE event from Kimi |
 | `providers.kimi.maxAggregateBytes` | `67108864` (64 MiB) | Maximum total accumulated frame bytes for non-streaming response aggregation; exceeding this returns 502 |
 | `providers.cursor` | not set | **Opt-in block.** User config or `SUBSWITCH_CONFIG` only. Without the block, valid `cursor:` names get a local 400. |
+| `providers.cursor.aliases` | `{}` | Map a name under `cursor:` to a Cursor family, version or CLI ID. Changes apply at reload. |
 | `providers.cursor.binaryPath` | not set | Absolute path to the Cursor CLI. If unset, look for `agent`, then `cursor-agent`, on `PATH`. |
 | `providers.cursor.allowPaidModels` | `false` | Set to `true` to permit verified paid Cursor models. Unknown or unverified models always get a local 400. |
 | `providers.cursor.requestTimeoutMs` | `600000` (10 min) | Wall-clock limit per Cursor Messages request. |

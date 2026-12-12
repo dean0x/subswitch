@@ -197,6 +197,7 @@ describe("checkAgentModels", () => {
       byFamily: new Map([["sol", { kind: "ambiguous", providers: ["codex", "codex"] as readonly ["codex", "codex"] }]]),
       byQualified: new Map(),
       byAlias: new Map(),
+      cursorAliases: new Map(),
     };
     const files = [{ path: "/agent.md", text: "---\nmodel: sol\n---\n" }];
     const findings = checkAgentModels(files, ambiguousTable, configuredProviders, false);

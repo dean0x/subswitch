@@ -583,6 +583,19 @@ function holdUpload(url: string, model: string) {
   return { reply, release, close: () => abort.abort() };
 }
 
+test("reloads Cursor aliases, but keeps the first Cursor restart settings (TP-47)", async t => {
+  const relay = await cursorRig(t, { aliases: { quick: "composer" }, maxConcurrentRuns: 1 });
+  await expectCursorText(await relay.send("cursor:quick"), "Full fixture reply.");
+
+  await relay.apply({ aliases: { quick: "grok-4.6", new: "composer" }, maxConcurrentRuns: 2 });
+
+  assert.deepEqual(relay.events(), [restart, reloaded]);
+  await expectCursorText(await relay.send("cursor:quick"), "Full fixture reply.");
+  await expectCursorText(await relay.send("cursor:new"), "Full fixture reply.");
+  assert.deepEqual(relay.calls.runs.flatMap(form => form.kind === "run" ? [form.model] : []),
+    ["composer-2.5", "cursor-grok-4.6-high", "composer-2.5"]);
+});
+
 const cursorLimits = { allowPaidModels: false, maxConcurrentRuns: 1 };
 
 test("the first Cursor reload owns one record through rejection, removal, re-add, and shutdown", async t => {

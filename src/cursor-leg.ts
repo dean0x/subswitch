@@ -34,7 +34,7 @@ type Stream = ReturnType<typeof createCursorStream>;
 type Turn = Value<NonNullable<ReturnType<Stream["outcome"]>>>;
 
 interface Options {
-  readonly provider: Omit<CursorProviderConfig, "optedIn" | keyof CursorLegLimits>;
+  readonly provider: Omit<CursorProviderConfig, "optedIn" | "aliases" | keyof CursorLegLimits>;
   readonly runner: CursorRunner;
   readonly registry: Pick<CursorRegistry, "closed" | "registerLeg" | "registerWorkspace" | "adoptWorkspace" | "removeWorkspace">;
   readonly workspaces: Pick<WorkspaceOwner, "create" | "writeRunFiles" | "enable">;

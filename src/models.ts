@@ -92,6 +92,8 @@ export interface RoutingTable {
   readonly byQualified: ReadonlyMap<string, ResolvedModel>;
   /** Configured aliases and otherwise-unclaimed declared targets (own-property guarded). */
   readonly byAlias: ReadonlyMap<string, ResolvedModel>;
+  /** Unqualified alias keys local to the cursor: namespace. */
+  readonly cursorAliases: ReadonlyMap<string, string>;
 }
 
 /** Result of buildRoutingTable — table plus diagnostic lists. */
@@ -663,12 +665,17 @@ export const buildRoutingTable = (
     if (!byQualified.has(qualified)) byQualified.set(qualified, model);
   }
 
-  const table: RoutingTable = {
-    byId,
-    byFamily,
-    byQualified,
-    byAlias,
-  };
+  const cursorAliases = new Map<string, string>();
+  for (const [alias, target] of Object.entries(aliasesByProvider.cursor)) {
+    if (isReservedAnthropicName(alias) || isReservedAnthropicName(target) ||
+        !isCursorModelId(alias) || !isCursorModelId(target)) {
+      rejectedAliases.push({ alias, target });
+      continue;
+    }
+    cursorAliases.set(alias, target);
+  }
+
+  const table: RoutingTable = { byId, byFamily, byQualified, byAlias, cursorAliases };
 
   return { table, rejectedAliases, shadowedAliases, danglingAliases, ambiguousFamilies, reservedNameEntries, unknownReasoningEfforts };
 };
@@ -702,7 +709,7 @@ export const invalidQualifiedModelError = (name: string | undefined) => {
  * The server uses this resolver when no model redirect matches.
  * The router accepts the result and does not match model names.
  *
- * The Cursor qualifier owns its namespace. It does not use registry IDs or aliases.
+ * The Cursor qualifier owns its namespace. It uses only Cursor aliases, one hop.
  * A Cursor family maps to its newest included version before the ID check.
  * For all other model names, resolution follows these rules:
  *
@@ -720,8 +727,8 @@ export const invalidQualifiedModelError = (name: string | undefined) => {
 export const resolveModel = (table: RoutingTable, name: string): ModelResolution => {
   if (name.startsWith(CURSOR_MODEL_QUALIFIER)) {
     const typed = name.slice(CURSOR_MODEL_QUALIFIER.length);
-    const id = resolveCursorModelId(typed);
-    if (!isCursorModelId(id)) return { kind: "invalid_qualified" };
+    if (!isCursorModelId(typed)) return { kind: "invalid_qualified" };
+    const id = resolveCursorModelId(table.cursorAliases.get(typed) ?? typed);
     return { kind: "resolved", target: { id, provider: "cursor" } };
   }
 
