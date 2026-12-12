@@ -94,8 +94,12 @@ it("states when the relay can switch to Claude and which sources qualify", () =>
   ]);
 });
 
-it("states that a missing Together key does not cause a switch", () => {
-  assertClaims("### Together key", ["Neither case causes the relay to switch to Claude."]);
+it("states that a missing or malformed Together key does not cause a switch", () => {
+  assertClaims("### Together key", [
+    "A missing or malformed key gives a local 401 (`Together key is missing.` or " +
+      "`Together key is malformed.`, then the env var and Keychain item names). " +
+      "No request goes to Together. Neither case causes the relay to switch to Claude.",
+  ]);
 });
 
 it("states when Cursor needs a fresh chat and which CLI can stop the relay", () => {
