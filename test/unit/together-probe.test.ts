@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { describe, it, type TestContext } from "node:test";
-import { createCountingRelay, planRun, renderReport, runProbe, worstCaseUsd, type Price } from "../../e2e/gates/together.js";
+import { CredentialUnavailable } from "../../e2e/gates/credentials.js";
+import { buildPart1Launch, createCountingRelay, planRun, renderReport, runProbe, worstCaseUsd, type Price } from "../../e2e/gates/together.js";
 import { translateTogetherRequest } from "../../src/together-request.js";
 import { chatChunk, chatSse } from "../helpers/chat-sse.js";
 import { startFakeUpstream, type UpstreamHandler } from "../integration/fake-upstreams.js";
@@ -9,7 +11,7 @@ import { startFakeUpstream, type UpstreamHandler } from "../integration/fake-ups
 // Independent literals: the acknowledgement name, the row id and the bounds come from the plan.
 const ACK = "SUBSWITCH_TOGETHER_PROBE_ACK_USD";
 const KIMI = "moonshotai/Kimi-K3.1-Pro";
-const KEY = "FAKE-TOGETHER-KEY-probe-0001";
+const KEY = `FAKE-TOGETHER-KEY-${randomUUID()}`;
 const KEY_IN_REPORT = '{"success":false,"code":"key_in_report"}';
 const MIB = 1024 * 1024;
 
@@ -27,10 +29,10 @@ const okSse: UpstreamHandler = (_req, res) => {
   res.end(chatSse([chatChunk({ content: "ok" }, "stop"), "[DONE]"]));
 };
 
-const relayFixture = async (t: TestContext, handler: UpstreamHandler = okSse) => {
+const relayFixture = async (t: TestContext, handler: UpstreamHandler = okSse, timeoutMs?: number) => {
   const upstream = await startFakeUpstream(handler);
   t.after(upstream.close);
-  const created = await createCountingRelay({ upstream: upstream.url });
+  const created = await createCountingRelay({ upstream: upstream.url, ...(timeoutMs === undefined ? {} : { timeoutMs }) });
   assert.ok(created.ok);
   const relay = created.value;
   t.after(relay.close);
@@ -97,6 +99,25 @@ describe("planRun", () => {
   });
 });
 
+describe("Part 1 launch", () => {
+  const launch = () => buildPart1Launch("/fixture/check.txt", "/config", "fake-oauth", "http://127.0.0.1:1", {
+    Path: "/bin", TOGETHER_API_KEY: KEY, together_api_key: KEY,
+  });
+
+  it("sets the child retry and traffic bounds and removes every case form of the paid key", () => {
+    assert.deepEqual(launch().env, {
+      Path: "/bin", CLAUDE_CONFIG_DIR: "/config", CLAUDE_CODE_OAUTH_TOKEN: "fake-oauth",
+      ANTHROPIC_BASE_URL: "http://127.0.0.1:1", CLAUDE_CODE_MAX_RETRIES: "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+    });
+  });
+
+  it("limits Claude Code to two turns", () => {
+    const { args } = launch();
+    const index = args.indexOf("--max-turns");
+    assert.deepEqual(index < 0 ? [] : args.slice(index, index + 2), ["--max-turns", "2"]);
+  });
+});
+
 describe("createCountingRelay", () => {
   it("binds to loopback and forwards only authorization, content-type, accept and user-agent", async (t) => {
     const { relay, send, upstream } = await relayFixture(t);
@@ -115,6 +136,20 @@ describe("createCountingRelay", () => {
     assert.equal(forwarded?.headers["user-agent"], "probe-test");
     for (const name of ["x-api-key", "cookie", "anthropic-beta", "x-extra"]) assert.equal(forwarded?.headers[name], undefined, name);
   });
+
+  for (const [status, value, expected] of [[429, "7", "7"], [429, "soon", null], [429, "1234567", null], [402, "7", null]] as const) {
+    it(`forwards retry-after ${value} at status ${status} only when allowed`, async (t) => {
+      const { relay } = await relayFixture(t, (_req, res) => {
+        res.writeHead(status, { "retry-after": value, "x-extra": "not forwarded" });
+        res.end();
+      });
+      relay.setPart(2);
+      const response = await fetch(`${relay.url}/v1/chat/completions`, { method: "POST", body: bodyOf(100) });
+      await response.text();
+      assert.deepEqual([response.status, response.headers.get("retry-after"), response.headers.get("x-extra")],
+        [status, expected, null]);
+    });
+  }
 
   it("refuses the fifth Part 1 request with a local 400 and no upstream request", async (t) => {
     const { relay, sendMany, upstream } = await relayFixture(t);
@@ -339,7 +374,7 @@ describe("createCountingRelay", () => {
     await relay.settled();
     assert.deepEqual(statuses, redirects.map(() => 502));
     assert.equal(other.requests.length, 0);
-    assert.deepEqual(relay.records.map((entry) => entry.status), redirects.map(() => null));
+    assert.deepEqual(relay.records.map(({ status, upstreamFailed }) => [status, upstreamFailed]), redirects.map(() => [null, true]));
   });
 
   it("refuses another route, a second model list and a paid request before a part is set", async (t) => {
@@ -372,7 +407,62 @@ describe("createCountingRelay", () => {
     assert.deepEqual(record?.replayFields, ["reasoning"]);
     assert.equal(record?.toolResults, 1);
     assert.equal(record?.stream, true);
+    assert.equal(record?.upstreamFailed, false);
   });
+
+  for (const [reason, timeoutMs] of [["socket reset", undefined], ["relay deadline", 1_000]] as const) {
+    it(`breaks the response body after an upstream ${reason}`, { timeout: 5000 }, async (t) => {
+      const events = new EventEmitter();
+      const { relay, upstream } = await relayFixture(t, (_req, res) => {
+        if (timeoutMs === undefined) events.once("reset", () => res.destroy());
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write("data: partial\n\n");
+      }, timeoutMs);
+      relay.setPart(2);
+      const response = await fetch(`${relay.url}/v1/chat/completions`, { method: "POST", body: bodyOf(100) });
+      assert.equal(response.status, 200);
+      const reader = response.body?.getReader();
+      assert.ok(reader);
+      const first = await reader.read();
+      assert.equal(new TextDecoder().decode(first.value), "data: partial\n\n");
+      events.emit("reset");
+      await assert.rejects(reader.read(), TypeError);
+      await relay.settled();
+      assert.equal(upstream.requests.length, 1);
+      assert.deepEqual(relay.records.map(({ upstreamFailed, closedEarly }) => [upstreamFailed, closedEarly]), [[true, false]]);
+    });
+  }
+
+  for (const { part, next, prompt, completion, expected, code, name } of [
+    { part: 2, next: 2, prompt: 16_384, completion: 2_049, expected: 400, code: "usage_over_bound", name: "completion excess" },
+    { part: 3, next: 3, prompt: 12_289, completion: 16, expected: 400, code: "usage_over_bound", name: "prompt excess" },
+    { part: 1, next: 2, prompt: 196_608, completion: 4_097, expected: 400, code: "usage_over_bound", name: "excess in a prior part" },
+    { part: 2, next: 2, prompt: 16_384, completion: 2_048, expected: 200, code: null, name: "usage at both bounds" },
+  ] as const) {
+    it(`uses ${name} to decide whether to send the next paid request`, async (t) => {
+      const { relay, send, upstream } = await relayFixture(t, (req, res, body, index) => {
+        if (index !== 0) return okSse(req, res, body, index);
+        const usage = { prompt_tokens: prompt, completion_tokens: completion };
+        if (part === 3) {
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.end(chatSse([{ usage }, { usage: { ...usage, prompt_tokens: prompt - 1 } }, "[DONE]"]));
+        } else {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ usage }));
+        }
+      });
+      relay.setPart(part);
+      assert.equal(await send(bodyOf(100, 16, { stream: part === 3 })), 200);
+      if (next !== part) relay.setPart(next);
+      assert.equal(await send(bodyOf(100)), expected);
+      await relay.settled();
+      const [first, second] = relay.records;
+      assert.deepEqual([first?.phase, first?.refused, first?.usageOverBound, first?.promptTokens, first?.completionTokens],
+        [part, null, code !== null, prompt, completion]);
+      assert.deepEqual([second?.phase, second?.refused, second?.usageOverBound], [next, code, false]);
+      assert.equal(upstream.requests.length, code === null ? 2 : 1);
+    });
+  }
 
   it("closes the upstream when its client closes before the response ends", { timeout: 5000 }, async (t) => {
     const events = new EventEmitter();
@@ -391,7 +481,7 @@ describe("createCountingRelay", () => {
     controller.abort();
     await upstreamClose;
     await relay.settled();
-    assert.equal(relay.records[0]?.closedEarly, true);
+    assert.deepEqual(relay.records.map(({ upstreamFailed, closedEarly }) => [upstreamFailed, closedEarly]), [[false, true]]);
   });
 });
 
@@ -428,12 +518,16 @@ describe("runProbe control order", () => {
     res.end(text);
   };
   const probe = async (t: TestContext, env: Record<string, string>, options: { readonly upstream?: UpstreamHandler;
-    readonly keychain?: () => Promise<{ stdout: string }>; readonly report?: { readonly success: boolean; readonly [field: string]: unknown } } = {}) => {
+    readonly keychain?: () => Promise<{ stdout: string }>; readonly report?: { readonly success: boolean; readonly [field: string]: unknown };
+    readonly runLiveError?: Error } = {}) => {
     const upstream = await startFakeUpstream(options.upstream ?? okSse);
     t.after(upstream.close);
     const exec = t.mock.fn(options.keychain ?? (async () => { throw new Error("no Keychain item"); }));
     // The fake live run keeps every test away from the Claude sign-in and Claude Code.
-    const runLive = t.mock.fn(async () => options.report ?? { success: true });
+    const runLive = t.mock.fn(async () => {
+      if (options.runLiveError !== undefined) throw options.runLiveError;
+      return options.report ?? { success: true };
+    });
     const lines: string[] = [];
     // A darwin reader with no env key must call the exec seam, so its count shows each key read.
     const code = await runProbe({ env, upstream: upstream.url, print: (line) => lines.push(line), runLive,
@@ -509,6 +603,18 @@ describe("runProbe control order", () => {
     assert.deepEqual(run.upstream.requests.map((request) => `${request.method} ${request.url}`), ["GET /v1/models"]);
     assert.deepEqual([run.code, run.liveRuns], [2, 0]);
   });
+
+  for (const [error, fixedCode] of [
+    [new Error(`upstream said ${KEY}`), "probe_failed"],
+    [new CredentialUnavailable("claude_subscription_missing"), "claude_subscription_missing"],
+  ] as const) {
+    it(`prints only ${fixedCode} and exits 2 when the live run throws`, async (t) => {
+      const run = await probe(t, { [ACK]: "2.50" }, { upstream: modelList(2), keychain: keychainKey, runLiveError: error });
+      assert.ok(run.lines.every((line) => !line.includes(KEY)));
+      assert.equal(run.lines.at(-1), `{"success":false,"code":"${fixedCode}"}`);
+      assert.deepEqual([run.code, run.liveRuns], [2, 1]);
+    });
+  }
 
   it("exits 1 and prints the report when the live report does not pass", async (t) => {
     const run = await probe(t, { [ACK]: "2.50" }, { upstream: modelList(2), keychain: keychainKey,

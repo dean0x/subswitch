@@ -89,7 +89,7 @@ export const planRun = (env: Readonly<Record<string, string | undefined>>,
 };
 
 export type RelayRefusal = "route" | "no_part" | "request_cap" | "body_bound" | "max_tokens" | "model" | "choices"
-  | "body_field" | "content" | "tool_result_bound" | "tool_result_marker";
+  | "body_field" | "content" | "tool_result_bound" | "tool_result_marker" | "usage_over_bound";
 export interface RelayRecord {
   /** 0 is the free model list before Part 1. */
   readonly phase: 0 | Part;
@@ -108,6 +108,10 @@ export interface RelayRecord {
   readonly toolArguments: readonly unknown[];
   readonly promptTokens: number | null;
   readonly completionTokens: number | null;
+  /** This reply reported usage above its part's bound. */
+  readonly usageOverBound: boolean;
+  /** The upstream request failed or reached the relay deadline. */
+  readonly upstreamFailed: boolean;
   /** The relay client closed before the upstream response ended. */
   readonly closedEarly: boolean;
 }
@@ -252,8 +256,8 @@ const summarizeChat = (text: string) => {
       }
     }
     const prompt = usage?.["prompt_tokens"], completion = usage?.["completion_tokens"];
-    if (typeof prompt === "number") promptTokens = prompt;
-    if (typeof completion === "number") completionTokens = completion;
+    if (typeof prompt === "number") promptTokens = Math.max(promptTokens ?? prompt, prompt);
+    if (typeof completion === "number") completionTokens = Math.max(completionTokens ?? completion, completion);
   }
   return { finishReasons, toolArguments, promptTokens, completionTokens };
 };
@@ -279,6 +283,7 @@ export const createCountingRelay = async (options: { readonly upstream: string; 
   const records: RelayRecord[] = [];
   const counts: Record<Part, number> = { 1: 0, 2: 0, 3: 0 };
   let phase: 0 | Part = 0, fixture: string | undefined, firstPart1Bytes: number | undefined, modelListServed = false, inflight = 0;
+  let paidUsageOverBound = false;
   const record = (entry: RelayRecord): void => {
     if (records.length < MAX_RECORDS) records.push(entry);
   };
@@ -288,6 +293,7 @@ export const createCountingRelay = async (options: { readonly upstream: string; 
     if (route === "models") return current === 0 && !modelListServed && bytes === 0 ? undefined : "route";
     if (route !== "chat") return "route";
     if (current === 0) return "no_part";
+    if (paidUsageOverBound) return "usage_over_bound";
     const bound = PHASES[current];
     // The phase caps sum to the paid request total, so request 19 meets the Part 3 cap.
     if (counts[current] >= bound.requests) return "request_cap";
@@ -311,7 +317,7 @@ export const createCountingRelay = async (options: { readonly upstream: string; 
     facts: ReturnType<typeof requestFacts>): Promise<void> => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? RELAY_TIMEOUT_MS);
-    let closedEarly = false;
+    let closedEarly = false, upstreamFailed = false;
     res.on("error", () => undefined);
     res.once("close", () => {
       closedEarly = !res.writableFinished;
@@ -329,7 +335,10 @@ export const createCountingRelay = async (options: { readonly upstream: string; 
       const upstream = await fetch(`${options.upstream}${req.url}`, { method: req.method ?? "GET", headers,
         body: req.method === "POST" ? new Uint8Array(raw) : null, redirect: "error", signal: controller.signal });
       status = upstream.status;
-      res.writeHead(upstream.status, { "content-type": upstream.headers.get("content-type") ?? "application/octet-stream" });
+      const responseHeaders = { "content-type": upstream.headers.get("content-type") ?? "application/octet-stream" };
+      const retryAfter = upstream.headers.get("retry-after");
+      res.writeHead(status, status !== 402 && retryAfter !== null && /^\d{1,6}$/.test(retryAfter)
+        ? { ...responseHeaders, "retry-after": retryAfter } : responseHeaders);
       if (upstream.body) for await (const chunk of upstream.body) {
         bytes += chunk.length;
         if (bytes > MAX_RESPONSE_BYTES) break;
@@ -337,20 +346,32 @@ export const createCountingRelay = async (options: { readonly upstream: string; 
         res.write(chunk);
       }
     } catch {
-      // The record keeps what arrived before the stream stopped.
+      upstreamFailed = !closedEarly;
     } finally {
       clearTimeout(timer);
     }
+    const summary = summarizeChat(Buffer.concat(tap).toString("utf8"));
+    const bound = current === 0 ? undefined : PHASES[current];
+    const usageOverBound = bound !== undefined && ((summary.promptTokens ?? 0) > bound.worstInputTokens ||
+      (summary.completionTokens ?? 0) > bound.maxTokens);
+    // This cannot undo a charge for a request already sent. Without reported usage, it cannot act.
+    if (usageOverBound) paidUsageOverBound = true;
+    record({ phase: current, refused: null, status, requestBytes: raw.length, ...facts, ...summary,
+      closedEarly, upstreamFailed, usageOverBound });
+    if (res.destroyed) return;
     if (!res.headersSent) res.writeHead(502);
+    else if (upstreamFailed) {
+      res.destroy();
+      return;
+    }
     res.end();
-    record({ phase: current, refused: null, status, requestBytes: raw.length, ...facts, closedEarly,
-      ...summarizeChat(Buffer.concat(tap).toString("utf8")) });
   };
 
   /** `close` sends the 400 and then closes the connection. `drop` closes it with no reply. */
   const refuse = (res: http.ServerResponse, current: 0 | Part, refused: RelayRefusal, requestBytes: number,
     facts: ReturnType<typeof requestFacts>, end: "keep" | "close" | "drop" = "keep"): void => {
-    record({ phase: current, refused, status: null, requestBytes, ...facts, closedEarly: false, ...summarizeChat("") });
+    record({ phase: current, refused, status: null, requestBytes, ...facts, closedEarly: false, upstreamFailed: false,
+      usageOverBound: false, ...summarizeChat("") });
     if (end === "drop") {
       res.destroy();
       return;
@@ -519,6 +540,28 @@ const missingLivePrices = (live: ReadonlyMap<string, Price>): readonly string[] 
 const PART1_AGENT = "together_probe";
 const PART1_TIMEOUT_MS = 300_000;
 
+/** Build the child launch from an already isolated parent environment. */
+export const buildPart1Launch = (fixturePath: string, configDir: string, oauthToken: string, proxyUrl: string,
+  isolatedEnv: Readonly<NodeJS.ProcessEnv>) => {
+  // The leading double slash marks an absolute path, so the Read rule does not depend on cwd.
+  const readRule = `Read(/${fixturePath})`;
+  // The child gets no form of the paid key name: Windows matches env names in any letter case.
+  // Two planned requests at two attempts each use at most four relay slots.
+  const env = childEnvWithoutTogetherKey({ ...isolatedEnv, CLAUDE_CONFIG_DIR: configDir,
+    CLAUDE_CODE_OAUTH_TOKEN: oauthToken, ANTHROPIC_BASE_URL: proxyUrl,
+    CLAUDE_CODE_MAX_RETRIES: "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" });
+  const args = [
+    "--print", "--setting-sources", "", "--settings", '{"disableAllHooks":true}', "--disable-slash-commands",
+    "--strict-mcp-config", "--no-session-persistence", "--tools", "Agent,Read", "--allowedTools", `Agent,${readRule}`,
+    "--permission-mode", "dontAsk", "--model", "sonnet", "--effort", "low", "--output-format", "json",
+    "--agents", JSON.stringify({ [PART1_AGENT]: { description: "Read the probe fixture.", model: `together:${KIMI}`, tools: ["Read"],
+      prompt: "Read check.txt with the Read tool and report its exact content. Do not use other tools." } }),
+    "--max-turns", "2",
+    `Delegate to ${PART1_AGENT} to read check.txt. Return the exact value that the child reports. Do not read it yourself.`,
+  ];
+  return { args, env };
+};
+
 /** Part 1: a Claude Code parent on the subscription delegates one Read to a Together sub-agent. */
 const runPart1 = async (proxyUrl: string, temp: string, fixture: string) => {
   const claude = await probeHeaders({ provider: "claude", auth: "subscription" });
@@ -527,19 +570,9 @@ const runPart1 = async (proxyUrl: string, temp: string, fixture: string) => {
   await mkdir(configDir, { mode: 0o700 });
   const fixturePath = join(await realpath(work), "check.txt");
   await writeFile(fixturePath, fixture, { mode: 0o600 });
-  // The leading double slash marks an absolute path, so the Read rule does not depend on cwd.
-  const readRule = `Read(/${fixturePath})`;
-  // The child gets no form of the paid key name: Windows matches env names in any letter case.
-  const env = childEnvWithoutTogetherKey(isolatedNativeEnv({ CLAUDE_CONFIG_DIR: configDir,
-    CLAUDE_CODE_OAUTH_TOKEN: (claude["authorization"] ?? "").slice("Bearer ".length), ANTHROPIC_BASE_URL: proxyUrl }));
-  const result = await nativeProcess("claude", [
-    "--print", "--setting-sources", "", "--settings", '{"disableAllHooks":true}', "--disable-slash-commands",
-    "--strict-mcp-config", "--no-session-persistence", "--tools", "Agent,Read", "--allowedTools", `Agent,${readRule}`,
-    "--permission-mode", "dontAsk", "--model", "sonnet", "--effort", "low", "--output-format", "json",
-    "--agents", JSON.stringify({ [PART1_AGENT]: { description: "Read the probe fixture.", model: `together:${KIMI}`, tools: ["Read"],
-      prompt: "Read check.txt with the Read tool and report its exact content. Do not use other tools." } }),
-    `Delegate to ${PART1_AGENT} to read check.txt. Return the exact value that the child reports. Do not read it yourself.`,
-  ], { cwd: work, env, timeoutMs: PART1_TIMEOUT_MS });
+  const { args, env } = buildPart1Launch(fixturePath, configDir, (claude["authorization"] ?? "").slice("Bearer ".length),
+    proxyUrl, isolatedNativeEnv({}));
+  const result = await nativeProcess("claude", args, { cwd: work, env, timeoutMs: PART1_TIMEOUT_MS });
   let answer: Record<string, unknown> | undefined;
   try { answer = object(JSON.parse(result.stdout)); } catch { /* Never emit CLI output. */ }
   return { nativeExit: result.failure ?? `exit_${result.code}`,
@@ -620,9 +653,11 @@ const runPart3 = async (relay: CountingRelay, proxyUrl: string, key: string) => 
     // A failed row keeps the other rows. It records a fixed code, never an error text.
     const clientError = await sendImage(relay.url, proxyUrl, key, model).then(() => null, () => "request_failed");
     await relay.settled();
-    const status = relay.records.slice(before).find((entry) => entry.refused === null)?.status ?? null;
+    const entry = relay.records[before];
+    const status = entry?.status ?? null;
     rows.push({ id: model.id, route: model.images ? "subswitch" : "direct", catalogImages: model.images,
-      upstreamStatus: status, images: imageStatus(status), clientError });
+      upstreamStatus: status, images: imageStatus(status), clientError, refused: entry?.refused ?? null,
+      usageOverBound: entry?.usageOverBound ?? false });
   }
   return rows;
 };
@@ -652,8 +687,9 @@ const runLiveParts = async (relay: CountingRelay, key: string, live: ReadonlyMap
     const passed = part1.nativeExit === "exit_0" && part1.answerMatched &&
       part1Relay.some((entry) => entry.finishReasons.includes("tool_calls")) && part1Relay.some((entry) => entry.toolResults > 0);
     const refusals = relay.records.filter((entry) => entry.refused !== null).length;
+    const usageOverBound = relay.records.some((entry) => entry.usageOverBound);
     return {
-      schemaVersion: 1, success: passed && refusals === 0, refusals,
+      schemaVersion: 1, success: passed && refusals === 0 && !usageOverBound, refusals,
       plan: { ...plan, worstCaseUsdCatalog: worstCaseUsd() },
       prices: TOGETHER_MODELS.map((model) => ({ id: model.id,
         catalog: { in: model.priceInPerMTokens, out: model.priceOutPerMTokens }, live: live.get(model.id) ?? null })),
