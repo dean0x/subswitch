@@ -36,6 +36,13 @@ it("sends the canonical model and always asks Kimi for a stream", () => {
   }
 });
 
+it("sends the complete client output_config to Kimi unchanged", () => {
+  const output_config = { effort: "client-effort", format: { type: "json_schema" } };
+  const body = build({ output_config });
+
+  assert.equal(JSON.stringify(body["output_config"]), JSON.stringify(output_config));
+});
+
 it("does not send the client metadata to Kimi", () => {
   const body = build({ metadata: { user_id: "client-account-fixture" } });
   assert.equal(Object.hasOwn(body, "metadata"), false);

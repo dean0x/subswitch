@@ -4,6 +4,10 @@ import { KIMI_MODELS } from "./kimi-models.js";
 import { CURSOR_MODEL_QUALIFIER, CURSOR_SHORT_NAMES, isCursorModelId } from "./cursor-models.js";
 import { CURSOR_ERRORS } from "./cursor-errors.js";
 import { GEMINI_FAMILY_BY_ID, GEMINI_MODELS } from "./gemini-models.js";
+import { DEFAULT_REASONING_EFFORTS } from "./effort.js";
+import { compareGen } from "./model-gen.js";
+
+export { DEFAULT_REASONING_EFFORTS, compareGen };
 
 // ---------------------------------------------------------------------------
 // Types
@@ -260,17 +264,6 @@ export const MODEL_REGISTRY: readonly ModelEntry[] = [
 // Reasoning effort vocabulary
 // ---------------------------------------------------------------------------
 
-/**
- * Effort values the Codex backend accepts for `reasoning.effort` when a registry
- * entry declares no narrower set of its own. Its 400 error enumerates exactly this
- * set (verified live 2026-07-21).
- *
- * THE vocabulary — declared once, next to the registry it describes. A registry
- * entry's `reasoningEfforts` narrows this set; nothing else may re-spell it, because
- * a literal duplicated across files drifts the moment one copy is updated (PF-014).
- */
-export const DEFAULT_REASONING_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
-
 /** Widened membership view of DEFAULT_REASONING_EFFORTS — derived, never re-spelled. */
 const DEFAULT_REASONING_EFFORT_SET: ReadonlySet<string> = new Set(DEFAULT_REASONING_EFFORTS);
 
@@ -351,26 +344,6 @@ export const routableModelCount = (registry: readonly ModelEntry[], provider: Pr
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
-
-/**
- * Compare two generation tuples element-wise.
- * Returns positive if a is newer, negative if b is newer, 0 on exact tie.
- *
- * Numeric element comparison — NOT string comparison.
- * [5,10] > [5,6] and [6,0] > [5,99]; longer tuple wins on equal prefix ([5,6,1] > [5,6]).
- * On exact tie the caller must keep the first-declared winner (do NOT update on 0).
- *
- * noUncheckedIndexedAccess: every element read uses ?? 0.
- */
-export const compareGen = (a: readonly number[], b: readonly number[]): number => {
-  const len = Math.max(a.length, b.length);
-  for (let i = 0; i < len; i++) {
-    const ai = a[i] ?? 0;
-    const bi = b[i] ?? 0;
-    if (ai !== bi) return ai - bi;
-  }
-  return 0;
-};
 
 /**
  * Registry entry → routing destination.
