@@ -158,6 +158,18 @@ it("sends only the Kimi bearer, the fixed identity headers and the protocol head
   assert.equal(JSON.stringify(call).includes(CLIENT_SIGN_IN), false, "the client sign-in must not reach Kimi");
 });
 
+it("sends the client output_config to Kimi unchanged and logs no effort drop", async () => {
+  const output_config = { effort: "client-effort", format: { type: "json_schema" } };
+  const expected = JSON.stringify(output_config);
+  const { send, sent, logs } = rig([() => sseResponse(textReply)]);
+  const res = await send(request({ output_config }));
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(sent.length, 1);
+  assert.ok(String(sent[0]?.init.body).includes(`"output_config":${expected}`));
+  assert.deepEqual(logs.filter((line) => /\bevent=unsupported_effort_dropped\b/.test(line)), []);
+});
+
 const tool = { name: "Read", input_schema: { type: "object" } };
 
 it("refuses a forced tool choice before it reads the sign-in or sends a request", async () => {
