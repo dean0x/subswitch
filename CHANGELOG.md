@@ -12,12 +12,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Pro (`deepseek-ai/DeepSeek-V4-Pro-0813`), DeepSeek V4.1 Flash
   (`deepseek-ai/DeepSeek-V4.1-Flash-1017`), GLM-5.3 (`zai-org/GLM-5.3`), GLM-5.3 Flash
   (`zai-org/GLM-5.3-Flash`) and Kimi K3.1 Pro (`moonshotai/Kimi-K3.1-Pro`). The README
-  table gives the family name, context, max output, image support and price of each
-  model. **A bare id or a family name of these models routes to the paid Together route
-  and spends your Together balance, the same as `together:<id>`.** A model ID that is
-  not in the table routes to Together only with the `together:` prefix. The prices, the
-  image support and the max output (16,384 tokens, the default output cap) are
-  UNCONFIRMED until the live check runs.
+  table gives the context, max output, image support and price of each model. It lists
+  five family names. Kimi K3.1 Pro has no Together family name. A full id or a family
+  from the table uses your Together balance, the same as `together:<id>`. To select an
+  unlisted model ID, use the `together:` prefix. The prices, image support and max output
+  (16,384 tokens, the default output cap) are UNCONFIRMED until the live check runs.
 - A request with an image to GLM-5.3 or DeepSeek V4 Pro gets a local 400. Nothing goes
   upstream.
 - Subswitch sends the reasoning of a turn with tool calls back to Together on the next

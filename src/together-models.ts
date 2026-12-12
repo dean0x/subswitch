@@ -25,7 +25,7 @@ export interface TogetherModel extends TogetherCapabilities {
   /** Display name for reports and docs. Routing never reads it. */
   readonly name: string;
   readonly id: string;
-  readonly family: string;
+  readonly family?: string;
   readonly contextWindow: number;
   readonly maxOutputTokens: number;
   /** List price in USD per 1,000,000 input tokens. */
@@ -78,7 +78,7 @@ export const TOGETHER_MODELS: readonly TogetherModel[] = [
   },
   {
     // This model expects its reasoning back on every assistant turn, text-only turns too.
-    name: "Kimi K3.1 Pro", id: "moonshotai/Kimi-K3.1-Pro", family: "kimi-k3.1-pro",
+    name: "Kimi K3.1 Pro", id: "moonshotai/Kimi-K3.1-Pro",
     contextWindow: 1_048_576, maxOutputTokens: TOGETHER_DEFAULT_OUTPUT_CAP, images: true,
     reasoningReplay: "every-turn", reasoningField: "reasoning_content",
     priceInPerMTokens: 2.00, priceOutPerMTokens: 10.00, confirmed: UNCONFIRMED,

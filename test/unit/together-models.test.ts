@@ -18,7 +18,7 @@ it("holds the six Together catalog rows with their exact data", () => {
       contextWindow: 1_048_575, images: false, priceInPerMTokens: 1.40, priceOutPerMTokens: 4.40 },
     { ...row, name: "GLM-5.3 Flash", id: "zai-org/GLM-5.3-Flash", family: "glm-5.3-flash",
       contextWindow: 1_048_575, images: true, priceInPerMTokens: 0.15, priceOutPerMTokens: 0.50 },
-    { ...row, name: "Kimi K3.1 Pro", id: "moonshotai/Kimi-K3.1-Pro", family: "kimi-k3.1-pro",
+    { ...row, name: "Kimi K3.1 Pro", id: "moonshotai/Kimi-K3.1-Pro",
       contextWindow: 1_048_576, images: true, reasoningReplay: "every-turn", priceInPerMTokens: 2.00, priceOutPerMTokens: 10.00 },
   ]);
 });
@@ -41,8 +41,10 @@ it("turns off inline images only for GLM-5.3 and DeepSeek V4 Pro", () => {
   );
 });
 
-it("gives each catalog row its own family and an id that passes the Together id grammar", () => {
-  assert.equal(new Set(TOGETHER_MODELS.map((model) => model.family)).size, 6);
+it("declares five distinct families and uses ids that pass the Together id grammar", () => {
+  const families = TOGETHER_MODELS.map((model) => model.family).filter((family) => family !== undefined);
+  assert.equal(families.length, 5);
+  assert.equal(new Set(families).size, families.length);
   assert.deepEqual(TOGETHER_MODELS.filter((model) => !isTogetherModelId(model.id)), []);
 });
 

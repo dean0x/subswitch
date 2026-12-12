@@ -147,12 +147,11 @@ See [production acceptance](e2e/gates/production-parity.md).
 
 The Together AI route is the only paid API-key destination. Together bills each request per
 token to the user's own API key. A request that names a Together model can use the key.
-A Together model name is a `together:<model-id>` name, or the full id or family name of one
-of the six registered Together models: `Qwen/Qwen3.8-Flash`, `deepseek-ai/DeepSeek-V4-Pro-0813`,
+A Together model name can use the `together:<model-id>` form. It can also be one of the
+six registered ids: `Qwen/Qwen3.8-Flash`, `deepseek-ai/DeepSeek-V4-Pro-0813`,
 `deepseek-ai/DeepSeek-V4.1-Flash-1017`, `zai-org/GLM-5.3`, `zai-org/GLM-5.3-Flash` and
-`moonshotai/Kimi-K3.1-Pro` (the README lists their family names). A bare id or family
-name of a registered model routes to the paid Together route and spends the user's
-balance, the same as `together:<id>`.
+`moonshotai/Kimi-K3.1-Pro`. The README lists the five family names. A registered id
+or family name uses the user's Together balance, the same as `together:<id>`.
 A [model redirect](README.md#model-redirect) to Together can also use the key and requires `metered: true`.
 No other destination or fallback uses the key.
 Claude Code is the only supported client for this route. This section describes the

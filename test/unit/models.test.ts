@@ -25,7 +25,7 @@ const TOGETHER_CATALOG = [
   ["deepseek-ai/DeepSeek-V4.1-Flash-1017", "deepseek-v4.1-flash"],
   ["zai-org/GLM-5.3", "glm-5.3"],
   ["zai-org/GLM-5.3-Flash", "glm-5.3-flash"],
-  ["moonshotai/Kimi-K3.1-Pro", "kimi-k3.1-pro"],
+  ["moonshotai/Kimi-K3.1-Pro", undefined],
 ] as const;
 const TOGETHER_IDS: ReadonlySet<string> = new Set(TOGETHER_CATALOG.map(([id]) => id));
 // Spelled out apart from the code under test. The efforts come from the Kimi Code
@@ -43,13 +43,14 @@ function expectedProvider(id: string): string {
 describe("Together registry guards", () => {
   const vetted = { id: "fixture/vetted", provider: "together", family: "fixture-family", gen: [1] } satisfies ModelEntry;
 
-  it("routes each Together catalog row by its exact id, its family and the together: prefix", () => {
+  it("routes Together catalog rows by exact id and by family when present", () => {
     const { table } = buildRoutingTable(MODEL_REGISTRY, emptyAliases());
     for (const [id, family] of TOGETHER_CATALOG) {
-      for (const name of [id, family, `together:${id}`, `together:${family}`]) {
-        assert.deepEqual(resolveModel(table, name), {
-          kind: "resolved", target: { id, provider: "together", family },
-        }, name);
+      const names: string[] = [id, `together:${id}`];
+      if (family !== undefined) names.push(family, `together:${family}`);
+      const target = { id, provider: "together", ...(family === undefined ? {} : { family }) };
+      for (const name of names) {
+        assert.deepEqual(resolveModel(table, name), { kind: "resolved", target }, name);
       }
     }
   });
@@ -219,17 +220,20 @@ describe("Kimi registry entries", () => {
   it("keeps the Together ids and families apart from the Kimi short names", () => {
     const kimiNames = new Set([...KIMI_IDS, ...families.values()]);
     for (const [id, family] of TOGETHER_CATALOG) {
-      assert.equal(kimiNames.has(id) || kimiNames.has(family), false, `${id} must not share a Kimi name`);
-      assert.deepEqual(kimiTarget(family), { id, provider: "together", family }, family);
+      assert.equal(kimiNames.has(id), false, `${id} must not share a Kimi name`);
+      if (family !== undefined) {
+        assert.equal(kimiNames.has(family), false, `${family} must not share a Kimi name`);
+        assert.deepEqual(kimiTarget(family), { id, provider: "together", family }, family);
+      }
     }
     for (const name of kimiNames) {
       const resolution = resolveModel(table, name);
       assert.equal(resolution.kind === "resolved" ? resolution.target.provider : resolution.kind, "kimi", name);
     }
-    // The Together Kimi row has a Kimi-like family. The bare Kimi short name stays on the Kimi leg.
-    assert.deepEqual(kimiTarget("kimi"), { id: "k3.1-pro", provider: "kimi", family: "kimi" });
-    assert.deepEqual(kimiTarget("kimi-k3.1-pro"),
-      { id: "moonshotai/Kimi-K3.1-Pro", provider: "together", family: "kimi-k3.1-pro" });
+  });
+
+  it("does not route bare kimi-k3.1-pro to Together", () => {
+    assert.deepEqual(kimiTarget("kimi-k3.1-pro"), { kind: "unresolved" });
   });
 
   it("reports the generation of each Kimi family member", () => {

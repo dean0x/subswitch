@@ -20,7 +20,7 @@ permissions, and execution loop.
   It preserves all other body bytes. An off named rule still selects `claudeModel`, but it cannot use a fallback.
   A [model redirect](#model-redirect) can send a request to a different provider.
 - **Claude Code → Together AI (paid, opt-in per model):** `together:<model-id>` names,
-  and the id or family name of the six registered Together models, go to Together Chat
+  registered Together ids, and registered Together family names go to Together Chat
   Completions. Together charges your balance for each request.
   Claude Code is the only supported client for this route; the Codex client integration
   does not route to Together. See [Together AI (paid API key)](#together-ai-paid-api-key).
@@ -666,9 +666,9 @@ model: together:<model-id>   # replace with a Together model ID available to you
 ```
 
 - SubSwitch registers six Together models (see [Together models](#together-models)).
-  The full id, the family name, `together:<id>` and `together:<family>` of a row route
-  to Together. **A bare id or a family name of a row routes to the paid Together route
-  and spends your Together balance, the same as `together:<id>`.**
+  The full id and `together:<id>` of each row route to Together. If a row has a
+  family, its family name and `together:<family>` also route to Together.
+  **All of these names use your Together balance.**
 - A Together model ID that is not in the table routes to Together only with the
   `together:` prefix. Without the prefix, it does not route to Together.
 - `subswitch models` shows the six rows, then the `together:<model-id>` pass-through line
@@ -690,8 +690,9 @@ model: together:<model-id>   # replace with a Together model ID available to you
 | DeepSeek V4.1 Flash | `deepseek-ai/DeepSeek-V4.1-Flash-1017` | `deepseek-v4.1-flash` | 1,000,000 | 16,384 (UNCONFIRMED) | yes (UNCONFIRMED) | 0.30 / 1.20 (UNCONFIRMED) |
 | GLM-5.3 | `zai-org/GLM-5.3` | `glm-5.3` | 1,048,575 | 16,384 (UNCONFIRMED) | no (UNCONFIRMED) | 1.40 / 4.40 (UNCONFIRMED) |
 | GLM-5.3 Flash | `zai-org/GLM-5.3-Flash` | `glm-5.3-flash` | 1,048,575 | 16,384 (UNCONFIRMED) | yes (UNCONFIRMED) | 0.15 / 0.50 (UNCONFIRMED) |
-| Kimi K3.1 Pro | `moonshotai/Kimi-K3.1-Pro` | `kimi-k3.1-pro` | 1,048,576 | 16,384 (UNCONFIRMED) | yes (UNCONFIRMED) | 2.00 / 10.00 (UNCONFIRMED) |
+| Kimi K3.1 Pro | `moonshotai/Kimi-K3.1-Pro` | — | 1,048,576 | 16,384 (UNCONFIRMED) | yes (UNCONFIRMED) | 2.00 / 10.00 (UNCONFIRMED) |
 
+- Kimi K3.1 Pro has no Together family name so that Together and Kimi Code use distinct model names.
 - The ids, context windows and prices come from Together's public model pages. The
   live check has not run yet, so no price and no image value is confirmed. Each of
   these values has the mark UNCONFIRMED. Check the price on Together's pricing page

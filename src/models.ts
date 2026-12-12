@@ -241,7 +241,8 @@ export const MODEL_REGISTRY: readonly ModelEntry[] = [
   // Retired from ChatGPT/Codex on 2026-10-14.
   { id: "gpt-5.5", provider: "codex", gen: [5, 5], retired: true },
   ...TOGETHER_MODELS.map(({ id, family }): ModelEntry => ({
-    id, family, gen: [1], provider: "together",
+    id, gen: [1], provider: "together",
+    ...(family !== undefined ? { family } : {}),
   })),
   ...KIMI_MODELS.map(({ id, family, gen, reasoningEfforts }): ModelEntry => ({
     id, gen: gen ?? [], provider: "kimi", reasoningEfforts,
