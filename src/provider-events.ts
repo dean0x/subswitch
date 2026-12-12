@@ -40,6 +40,8 @@ export interface ProviderEvents<P extends ProviderId | "claude" | "openai" | "an
   readonly streamInterrupted: `${P}_stream_interrupted`;
   /** The credential source threw before the first request; the client gets a 500. */
   readonly credentialLoadFailed: `${P}_credential_load_failed`;
+  /** The provider run reports an absent or expired sign-in. */
+  readonly signInFailed: `${P}_sign_in_failed`;
   /** An SSE event whose `data:` payload is not JSON. */
   readonly sseUnparseableData: `${P}_sse_unparseable_data`;
   /** An SSE event of a type this translator does not handle. */
@@ -132,6 +134,7 @@ const scopedEvents = <P extends ProviderId | "claude" | "openai" | "anthropic">(
   upstreamError: `${providerId}_upstream_error`,
   streamInterrupted: `${providerId}_stream_interrupted`,
   credentialLoadFailed: `${providerId}_credential_load_failed`,
+  signInFailed: `${providerId}_sign_in_failed`,
   sseUnparseableData: `${providerId}_sse_unparseable_data`,
   sseEventIgnored: `${providerId}_sse_event_ignored`,
   cacheTokens: `${providerId}_cache_tokens`,

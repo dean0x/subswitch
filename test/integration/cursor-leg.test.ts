@@ -38,7 +38,10 @@ const issue = async (response: Response, status: number, type: string, message: 
   assert.deepEqual(await response.json(), errorBody(type, message));
 };
 const paidRefusal = "This model is not in the Cursor base pool. To use paid models, set providers.cursor.allowPaidModels to true.";
-const runFailed = (response: Response) => issue(response, 502, "api_error", "Cursor CLI run failed");
+const runFailedText = "Cursor CLI run failed. Cursor can refuse a run, for example at a usage limit. Check your Cursor account.";
+const signInFailedText = "The Cursor sign-in is absent or expired. Run `agent login` in your own Terminal.";
+const signInSourceText = "Cursor CLI did not use a Cursor sign-in. Run `agent login` in your own Terminal.";
+const runFailed = (response: Response) => issue(response, 502, "api_error", runFailedText);
 const messageSchema = z.object({ id: z.string(), content: z.array(z.looseObject({ type: z.string(),
   name: z.string().optional(), id: z.string().optional() })), usage: z.unknown(), stop_reason: z.string() });
 const messageOf = async (response: Response) => messageSchema.parse(await response.json());
@@ -49,7 +52,8 @@ const sse = (body: string): Record<string, unknown>[] => body.split("\n\n").flat
 
 const fixture = async (t: TestContext, scenario: FakeCursorScenario, overrides: Record<string, unknown> = {},
   files: { readonly missingEntry?: boolean; readonly unsafeState?: boolean; readonly staleWorkspace?: boolean;
-    readonly allowPrepare?: () => Promise<boolean>; readonly onSnapshot?: () => void } = {}) => {
+    readonly allowPrepare?: () => Promise<boolean>; readonly onSnapshot?: () => void;
+    readonly authFallbacks?: Readonly<Record<string, { readonly claudeModel: string }>> } = {}) => {
   const home = await realpath(await mkdtemp(join(tmpdir(), "cursor-leg-")));
   const cleanup: (() => Promise<void>)[] = [() => rm(home, { recursive: true, force: true })];
   t.after(async () => {
@@ -70,7 +74,7 @@ const fixture = async (t: TestContext, scenario: FakeCursorScenario, overrides: 
     const parse = (cursor: Record<string, unknown> | undefined, notEnabled?: string) => {
       const parsed = loadConfig({ configPath: "inline-test-config.json", globalConfigPath: false, env: {},
         readFile: () => JSON.stringify({ port, anthropic: { baseUrl: upstream.url }, hints: { notEnabled },
-          providers: { cursor, codex: { authFile: join(home, "absent.json") } } }) });
+          authFallbacks: files.authFallbacks, providers: { cursor, codex: { authFile: join(home, "absent.json") } } }) });
       assert.ok(parsed.ok);
       return parsed.value;
     };
@@ -415,9 +419,53 @@ test("refuses an unknown model exit without sending stderr or falling back", asy
   assert.doesNotMatch(JSON.stringify(relay.logs), /FAKE-CURSOR-STDERR/);
 });
 
+const signInStderr = "You are not logged in. FAKE-CURSOR-STDERR";
+const usageRefusal = "You have reached your usage limit. FAKE-CURSOR-USAGE";
+
+test("returns the fixed 502 for a Cursor usage refusal on stderr", async t => {
+  const relay = await fixture(t, { runs: { refused: { exit: 1, stderr: usageRefusal } } });
+  await runFailed(await relay.post(request("refused")));
+  assert.match(JSON.stringify(relay.logs), /"event":"cursor_run_failed"/);
+  assert.doesNotMatch(JSON.stringify(relay.logs), /FAKE-CURSOR-USAGE/);
+  assert.equal(relay.upstream.requests.length, 0);
+});
+
+test("passes a Cursor refusal in assistant text to the client unchanged", async t => {
+  const relay = await fixture(t, { runs: { refused: success(usageRefusal) } });
+  const reply = await relay.post(request("refused"));
+  assert.equal(reply.status, 200);
+  assert.deepEqual((await messageOf(reply)).content, [textBlock(usageRefusal)]);
+  assert.doesNotMatch(JSON.stringify(relay.logs), /FAKE-CURSOR-USAGE/);
+});
+
+test("returns a local sign-in error for stderr on exit 1 even with a fallback row", async t => {
+  const relay = await fixture(t, { runs: { refused: { exit: 1, stderr: signInStderr } } }, {}, {
+    authFallbacks: { [model]: { claudeModel: "opus" } },
+  });
+  await issue(await relay.post(request("refused")), 401, "authentication_error", signInFailedText);
+  const logs = JSON.stringify(relay.logs);
+  assert.match(logs, /"event":"cursor_sign_in_failed"/);
+  // The fallback route logs the catalog ID, not the qualified request name.
+  assert.match(logs, /"model":"composer-2\.5"/);
+  assert.doesNotMatch(logs, /FAKE-CURSOR-STDERR/);
+  assert.equal(relay.upstream.requests.length, 0);
+  assert.deepEqual(await relay.workspaces(), []);
+});
+
+for (const [label, run] of [
+  ["after stdout", { events: [init], exit: 1 }],
+  ["on exit 0", { exit: 0 }],
+] as const) {
+  test(`does not classify stderr as a sign-in error ${label}`, async t => {
+    const relay = await fixture(t, { runs: { refused: { ...run, stderr: signInStderr } } });
+    await runFailed(await relay.post(request("refused")));
+    assert.doesNotMatch(JSON.stringify(relay.logs), /cursor_sign_in_failed|FAKE-CURSOR-STDERR/);
+  });
+}
+
 for (const [label, event, expectedStatus, expectedType, message] of [
-  ["non-UUID init", { ...init, session_id: "FAKE-CURSOR-INVALID-ID" }, 502, "api_error", "Cursor CLI run failed"],
-  ["non-login init", { ...init, apiKeySource: "FAKE-CURSOR-NOT-LOGIN" }, 401, "authentication_error", "Cursor CLI did not use a Cursor sign-in. Sign in to Cursor CLI and retry."],
+  ["non-UUID init", { ...init, session_id: "FAKE-CURSOR-INVALID-ID" }, 502, "api_error", runFailedText],
+  ["non-login init", { ...init, apiKeySource: "FAKE-CURSOR-NOT-LOGIN" }, 401, "authentication_error", signInSourceText],
   ["unexpected built-in result", tool("readToolCall", "read", {}, { success: "FAKE-CURSOR-TOOL-CANARY" }), 502, "api_error", "Cursor CLI returned an unexpected built-in tool result."],
 ] as const) {
   test(`stops a run on ${label} and removes its workspace`, async (t) => {
@@ -838,22 +886,23 @@ test("reports fixed errors before and after the SSE head and keeps diagnostics o
     absent: { events: [init, { type: "future", raw }], stderr },
     partial: { events: [init, assistant("visible"), { type: "future", raw }], stderr },
     exit: { events: [init, assistant("visible"), result], stderr, exit: 1 },
+    resultError: { events: [init, assistant("visible"), { ...result, subtype: "error", is_error: true, raw }], stderr: signInStderr, exit: 1 },
   } });
   await runFailed(await relay.post({ ...request("absent"), stream: true }));
-  for (const prompt of ["partial", "exit"]) {
+  for (const prompt of ["partial", "exit", "resultError"]) {
     const streamed = await relay.post({ ...request(prompt), stream: true });
     assert.equal(streamed.status, 200);
     const body = await streamed.text();
     assert.doesNotMatch(body, /FAKE-CURSOR|message_stop|message_delta/);
     const frames = sse(body);
-    const error = errorBody("api_error", "Cursor CLI run failed");
+    const error = errorBody("api_error", runFailedText);
     assert.deepEqual(frames.filter(({ type }) => type === "error"), [error]);
     assert.deepEqual(frames.at(-1), error);
   }
   assert.doesNotMatch(JSON.stringify(relay.logs), /FAKE-CURSOR|00000000-0000-4000/);
   assert.deepEqual(await relay.workspaces(), []);
   assert.deepEqual((await relay.usage()).map(({ source, outcome }) => [source, outcome]),
-    [["estimate", "error"], ["estimate", "error"], ["estimate", "error"]]);
+    [["estimate", "error"], ["estimate", "error"], ["estimate", "error"], ["estimate", "error"]]);
 });
 
 test("starts one Cursor run with grok-4.7-high for cursor:grok after explicit opt-in (TP-53)", async (t) => {

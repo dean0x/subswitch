@@ -7,7 +7,7 @@ import { aggregateFrames } from "./codex-response.js";
 import type { CursorProviderConfig } from "./config.js";
 import { CURSOR_KILL_GRACE_MS } from "./cursor-contract.js";
 import type { CursorConversations } from "./cursor-conversations.js";
-import { CURSOR_ERRORS, type CursorErrorCode, type CursorReply } from "./cursor-errors.js";
+import { CURSOR_ERRORS, SIGN_IN_TEXT, type CursorErrorCode, type CursorReply } from "./cursor-errors.js";
 import { checkCursorConversationBudget, renderCursorPrompt, type CursorLegLimits, type PreparedCursorRequest } from "./cursor-handler.js";
 import { cursorSystemDigest, cursorToolDigest, hashCursorHistory, matchCursorToolResults, newCursorChatTurn,
   splitCursorResume } from "./cursor-history.js";
@@ -121,7 +121,9 @@ const observeRun = async (child: CursorProcess, model: string, wantStream: boole
       if (io.signal.aborted) return err("timeout");
       const stderr = await Promise.race([child.stderr, interrupted]);
       if (!stderr.ok) return stderr;
-      if (stderr.value.toString("utf8").startsWith(`Cannot use this model: ${model}. Available models:`)) return err("unknown_model");
+      const text = stderr.value.toString("utf8");
+      if (text.startsWith(`Cannot use this model: ${model}. Available models:`)) return err("unknown_model");
+      if (SIGN_IN_TEXT.test(text)) return err("sign_in_failed");
     }
     if (outcome?.ok === false) return outcome;
     const replyBytes = finalFrames.reduce((total, frame) => total + Buffer.byteLength(frame), outputBytes);

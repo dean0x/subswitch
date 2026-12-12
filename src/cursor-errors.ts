@@ -4,6 +4,10 @@ import { CURSOR_EVENTS } from "./provider-events.js";
 
 const NO_RETRY = { "x-should-retry": "false" } as const;
 const RESUME_HINT = "Start a new session, or use /compact.";
+const SIGN_IN_HINT = "Run `agent login` in your own Terminal.";
+
+/** Classify bounded stderr locally. Never return the matched text. */
+export const SIGN_IN_TEXT = /\b(?:log ?in|sign ?in|logged (?:in|out)|authenticat\w*|unauthori[sz]ed|api key)\b/i;
 
 type CursorEventName = (typeof CURSOR_EVENTS)[keyof typeof CURSOR_EVENTS];
 
@@ -65,7 +69,7 @@ export const CURSOR_ERRORS = {
   },
   run_failed: {
     status: 502, type: "api_error", event: CURSOR_EVENTS.runFailed, headers: NO_RETRY,
-    text: "Cursor CLI run failed",
+    text: "Cursor CLI run failed. Cursor can refuse a run, for example at a usage limit. Check your Cursor account.",
   },
   timeout: {
     status: 504, type: "api_error", event: CURSOR_EVENTS.timeout, headers: NO_RETRY,
@@ -73,7 +77,11 @@ export const CURSOR_ERRORS = {
   },
   sign_in_source: {
     status: 401, type: "authentication_error", event: CURSOR_EVENTS.signInSource, headers: NO_RETRY,
-    text: "Cursor CLI did not use a Cursor sign-in. Sign in to Cursor CLI and retry.",
+    text: `Cursor CLI did not use a Cursor sign-in. ${SIGN_IN_HINT}`,
+  },
+  sign_in_failed: {
+    status: 401, type: "authentication_error", event: CURSOR_EVENTS.signInFailed, headers: NO_RETRY,
+    text: `The Cursor sign-in is absent or expired. ${SIGN_IN_HINT}`,
   },
   tool_not_allowed: {
     status: 502, type: "api_error", event: CURSOR_EVENTS.toolNotAllowed, headers: NO_RETRY,

@@ -10,7 +10,7 @@ import { z } from "zod";
 import { AnthropicMessageSchema } from "../../src/anthropic-wire-types.js";
 import { loadConfig, type Config, type LoadConfigResult } from "../../src/config.js";
 import { CURSOR_FOLDERS } from "../../src/cursor-contract.js";
-import { CURSOR_ERRORS, CURSOR_UNVERIFIED_BILLING, type CursorErrorCode } from "../../src/cursor-errors.js";
+import { CURSOR_ERRORS, CURSOR_UNVERIFIED_BILLING, SIGN_IN_TEXT, type CursorErrorCode } from "../../src/cursor-errors.js";
 import { cursorBilling, isCursorPoolBilling } from "../../src/cursor-models.js";
 import { cursorFieldTypes, type CursorFieldType, type CursorStreamRefusal, type CursorToolRefusal } from "../../src/cursor-stream.js";
 import { CURSOR_EVENTS } from "../../src/provider-events.js";
@@ -218,7 +218,6 @@ export interface CliExit {
   readonly stdout: SizeClass | "not_metered";
   readonly stderr: StderrClass | "unread";
 }
-const SIGN_IN_TEXT = /\b(?:log ?in|sign ?in|logged (?:in|out)|authenticat\w*|unauthori[sz]ed|api key)\b/i;
 const USAGE_TEXT = /\b(?:usage limit|rate limit|quota|too many requests|limit reached)\b/i;
 /** Map CLI stderr to a fixed class. The text itself is never kept. */
 export function stderrClass(stderr: Buffer): StderrClass {

@@ -1112,8 +1112,10 @@ SubSwitch refuses image and document blocks, `stop_sequences`, and `tool_choice`
 tool result can use at most 1 MiB. The CLI echoes the prompt as a JSON string.
 If that string plus a 1 KiB event allowance exceeds 4 MiB, SubSwitch refuses the request
 before the CLI starts. A failure does not route to another model or provider.
-A usage-limit failure has no verified live classification;
-the generic response is 502 (`Cursor CLI run failed`).
+If Cursor returns a refusal as assistant text, the relay passes that text through unchanged.
+A general CLI run failure gives a fixed 502 error. It names Cursor and lists a usage limit as one possible cause.
+A CLI sign-in refusal gives a 401 error with the `agent login` command.
+The relay does not include CLI diagnostics in these errors.
 
 ### Cursor usage and cost
 
