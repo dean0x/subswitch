@@ -256,6 +256,7 @@ An older relay refuses a config file with this key.
 - Use the model name exactly as the client sends it. A short name and its full ID are two separate keys.
   In this example, `terra` resolves to `gpt-6.1-terra`. Each key selects only its own entry.
 - The key must resolve to a non-Claude provider target. The request must use that same target.
+  Without a matching entry, the relay does not switch.
   A catalog ID is not required. A redirect does not let a request use the entry for its destination name.
 - Use a Claude catalog ID or one of the Claude families `opus`, `sonnet` and `haiku` for `claudeModel`.
   The relay resolves the family when it switches. It does not apply user aliases or model redirects to that choice.
@@ -751,7 +752,7 @@ security add-generic-password -s "Subswitch Together API key" -a subswitch -w
   bodies, `doctor` output, `models --json` or `/__subswitch/health`.
 - A missing or malformed key gives a local 401 (`Together key is missing.` or
   `Together key is malformed.`, then the env var and Keychain item names).
-  No request goes to Together. Only a missing key can qualify for [a switch to Claude](#switch-to-claude-when-a-provider-sign-in-fails).
+  No request goes to Together. Neither case causes the relay to switch to Claude.
   A key is malformed if it has fewer than 16 or more than 512 characters, or has whitespace, control or non-ASCII characters.
   The relay removes one trailing newline.
 - `subswitch doctor` reads the key and shows only its source: `OK (env)` or
