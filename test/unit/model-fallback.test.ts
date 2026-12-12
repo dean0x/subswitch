@@ -167,9 +167,10 @@ function reloadFixture(t: TestContext, destinationFor = providerConfigFor) {
   const quota = deps.sharedRouting?.quota;
   assert.ok(quota);
 
-  // Stub the provider boundary. Do not open a listener or contact an upstream.
+  // Stub the metered rule handler, not the local reply for direct requests without a block.
+  assert.notEqual(snapshot.togetherRedirect, snapshot.providers.together);
   let hold = false;
-  const handle = t.mock.method(snapshot.providers.together, "handleMessages", async (_req: IncomingMessage, res: ServerResponse) => {
+  const handle = t.mock.method(snapshot.togetherRedirect, "handleMessages", async (_req: IncomingMessage, res: ServerResponse) => {
     if (!hold) close(res, 200);
     return undefined;
   });
