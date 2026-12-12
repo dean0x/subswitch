@@ -410,7 +410,7 @@ interface FamilySelection {
  * The claims map omits reserved families. The router and display use it for bare names.
  * A claim from two providers is contested. The router does not resolve it by bare name.
  */
-const selectFamilyWinners = (registry: readonly ModelEntry[]): FamilySelection => {
+export const selectFamilyWinners = (registry: readonly ModelEntry[]): FamilySelection => {
   const byProvider = new Map<ProviderId, Map<string, ModelEntry>>();
 
   for (const entry of registry) {

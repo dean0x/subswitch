@@ -90,10 +90,13 @@ describe("CLI models", () => {
 });
 
 describe("CLI models --schema-version 3 (route discovery)", () => {
-  it("lists only Codex model ids in the codex model list, never a Together catalog id", async () => {
+  it("TP-50 keeps the route discovery format and lists only Codex ids under codex", async () => {
     const result = await runCli(["models", "--schema-version", "3", "--client", "claude-code", "--json"]);
     assert.equal(result.exitCode, 0, result.stderr);
-    const parsed = JSON.parse(result.stdout) as { models: { codex: string[] } };
+    const parsed = z.looseObject({ models: z.strictObject({ codex: z.array(z.string()), claude: z.array(z.string()) }) })
+      .parse(JSON.parse(result.stdout));
+    assert.deepEqual(Object.keys(parsed).sort(), ["client", "kind", "lifecycle", "models", "profiles", "providers", "routes", "schemaVersion"]);
+    assert.equal(parsed["schemaVersion"], 3);
     assert.ok(parsed.models.codex.includes("gpt-6.2-sol"), "the codex list must still hold the Codex models");
     const togetherIds = [
       "Qwen/Qwen3.8-Flash", "deepseek-ai/DeepSeek-V4-Pro-0813", "deepseek-ai/DeepSeek-V4.1-Flash-1017",
@@ -101,6 +104,31 @@ describe("CLI models --schema-version 3 (route discovery)", () => {
     ];
     assert.deepEqual(parsed.models.codex.filter((id) => togetherIds.includes(id)), []);
   });
+});
+
+describe("CLI models --schema-version 4 (picker catalog)", () => {
+  it("TP-48 prints one compact line with only the picker contract", async () => {
+    const result = await runCli(["models", "--json", "--schema-version", "4"]);
+    assert.equal(result.exitCode, 0, result.stderr);
+    const parsed = z.object({ kind: z.literal("models"), schemaVersion: z.literal(4),
+      client: z.literal("claude-code"), families: z.array(z.record(z.string(), z.unknown())).nonempty(),
+    }).parse(JSON.parse(result.stdout));
+    assert.equal(result.stdout, `${JSON.stringify(JSON.parse(result.stdout))}\n`);
+    assert.doesNotMatch(result.stdout, /"(?:pins|billing|verified)":/);
+    for (const row of parsed.families) {
+      assert.deepEqual(Object.keys(row).sort(), ["aliases", "bareName", "contextWindow", "defaultEffort", "efforts",
+        "family", "modelLine", "picker", "provider", "resolvedId", "retired", "routable", "routedName"]);
+    }
+  });
+
+  for (const args of [[], ["--json", "--client", "codex"], ["--json", "--client", "all"]]) {
+    it(`TP-53 rejects schema 4 with ${args.join(" ") || "no JSON flag"}`, async () => {
+      const result = await runCli(["models", "--schema-version", "4", ...args]);
+      assert.equal(result.exitCode, 1);
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, /schema-version 4 requires models --json --schema-version 4 with client claude-code/);
+    });
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -127,7 +155,7 @@ describe("CLI models --json", () => {
     assert.equal(parsed["kind"], "models");
   });
 
-  it("A17 — keeps schema 1 and adds only the redirect and Cursor keys", async () => {
+  it("TP-50 keeps the schema 1 top-level and model row keys", async () => {
     const result = await runCli(["models", "--json"]);
     const parsed = z.record(z.string(), z.unknown()).parse(JSON.parse(result.stdout));
     assert.equal(parsed["schemaVersion"], 1);
@@ -136,16 +164,26 @@ describe("CLI models --json", () => {
       "models", "name", "providers", "schemaVersion", "subswitchVersion",
     ]);
     assert.deepEqual(parsed["modelRedirects"], []);
+    const rows = z.array(z.record(z.string(), z.unknown())).nonempty().parse(parsed["models"]);
+    const required = ["aliases", "id", "preview", "provider", "retired", "routable", "source"];
+    const optional = ["family", "gen", "reasoningEfforts"];
+    for (const row of rows) {
+      assert.deepEqual(Object.keys(row).filter(key => !optional.includes(key)).sort(), required);
+    }
+    assert.deepEqual(Object.keys(rows.find(row => row["id"] === "gpt-6.3-astra") ?? {}).sort(),
+      [...required, ...optional].sort());
   });
 
-  it("puts the same Claude Code contract in the all-client wrapper only", async () => {
+  it("TP-50 keeps schema 2 and puts the same Claude Code contract in the all-client wrapper", async () => {
     const direct = await runCli(["models", "--json"]);
     const all = await runCli(["models", "--json", "--client", "all"]);
     const codex = await runCli(["models", "--json", "--client", "codex"]);
     assert.equal(all.exitCode, 0);
     const codexJson = z.record(z.string(), z.unknown()).parse(JSON.parse(codex.stdout));
     assert.equal(codexJson["schemaVersion"], 2);
-    assert.ok(!Object.hasOwn(codexJson, "modelRedirects") && !Object.hasOwn(codexJson, "cursor"));
+    assert.deepEqual(Object.keys(codexJson).sort(), ["client", "enabled", "fallbackProvider", "kind", "models", "schemaVersion", "subswitchVersion"]);
+    const rows = z.array(z.record(z.string(), z.unknown())).nonempty().parse(codexJson["models"]);
+    for (const row of rows) assert.deepEqual(Object.keys(row).sort(), ["aliases", "id", "provider", "registered"]);
     assert.deepEqual(JSON.parse(all.stdout), {
       kind: "models", schemaVersion: 2, client: "all", clients: { "claude-code": JSON.parse(direct.stdout), codex: codexJson },
     });
