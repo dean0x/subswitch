@@ -96,8 +96,8 @@ Type the exact phrase for each stage. A skipped or incorrect phrase stops that s
 The check uses the Codex CLI sign-in file. It does not refresh or change that file.
 It uses a separate loopback proxy. It does not start Claude Code or use your Subswitch configuration.
 
-- Stage 1 uses the default user agent. It checks Terra with two tool turns and checks each 5.6 model with one status request.
-- Stage 2 requires a confirmed Terra refusal from stage 1 of the same process. The refusal binds the raised user agent version.
+- Stage 1 uses the default user agent. It checks Terra 6.1 with two tool turns. It sends one status request each to Astra 6.3 and Terra 5.6.
+- Stage 2 requires a confirmed Terra refusal from stage 1 of the same process. The refusal binds a version above the default.
   The check sends no Sol request until Terra passes both turns. Stage 2 cannot resume from a report.
 - Each stage permits at most four Codex requests. One sequence permits at most seven, with no retries or refreshes.
   Each upstream reply has a local 256 KiB byte limit and a 60 second time limit. Each stage has a five minute deadline.

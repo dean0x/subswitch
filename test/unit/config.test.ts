@@ -1614,10 +1614,14 @@ describe("detectUnknownProviderKeys", () => {
     assert.match(result.error.message, /codex/, "error must list the known provider ids");
   });
 
-  it("loadConfig still accepts a config whose only provider block is a known id", () => {
+  it("uses the user config value instead of the default Codex user agent (TP-41)", () => {
+    const homeDir = "/fixture/home";
+    const userPath = userConfigPath({}, homeDir);
     const result = loadConfig({
-      configPath: "x",
-      readFile: () => JSON.stringify({ providers: { codex: { userAgent: "ok/1.0" } } }),
+      cwd: "/fixture/project", homeDir, env: {},
+      readFile: (path) => path === userPath
+        ? JSON.stringify({ providers: { codex: { userAgent: "ok/1.0" } } })
+        : missingFile(),
     });
     assert.ok(result.ok, "the negative check must not reject a valid config");
     assert.equal(result.value.config.providers.codex.userAgent, "ok/1.0");

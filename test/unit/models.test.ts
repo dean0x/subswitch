@@ -303,7 +303,7 @@ describe("Astra registry", () => {
     assert.deepEqual(ambiguousFamilies, []);
     assert.deepEqual(reservedNameEntries, []);
     for (const [name, id] of [["astra", "gpt-6.3-astra"], ["gpt-6.3-astra", "gpt-6.3-astra"],
-      ["gpt-6.2-astra", "gpt-6.2-astra"], ["gpt-6-astra", "gpt-6-astra"]]) {
+      ["gpt-6.2-astra", "gpt-6.2-astra"], ["gpt-6-astra", "gpt-6-astra"]] as const) {
       for (const key of [name, `codex:${name}`]) {
         assert.deepEqual(resolveModel(table, key), { kind: "resolved", target: { id, provider: "codex", family: "astra" } });
       }

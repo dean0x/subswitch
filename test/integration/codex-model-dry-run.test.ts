@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { Transform } from "node:stream";
 import { test, type TestContext } from "node:test";
+import { DEFAULT_CODEX_USER_AGENT } from "../../src/config.js";
 import { createLedger, type StageVariant, type TurnObservation } from "../../e2e/gates/codex-model-ledger.js";
 import type { DryOptions } from "../../e2e/gates/codex-model-check.js";
 import { recordFsPaths } from "../helpers/fs-path-recorder.js";
@@ -16,9 +17,9 @@ const gate = async () => {
 };
 const TERRA = "gpt-6.1-terra";
 const SOL = "gpt-6.2-sol";
-const OLD_SOL = "gpt-5.6-sol";
+const ASTRA = "gpt-6.3-astra";
 const OLD_TERRA = "gpt-5.6-terra";
-const DEFAULT = "0.144.6";
+const DEFAULT = DEFAULT_CODEX_USER_AGENT.slice("codex_cli_rs/".length);
 const DEFAULT_PHRASE = "start the Codex model check: at most 4 Codex requests, 0 refreshes, 256 KiB and 60 s per reply, 5 min run, default user agent";
 const FIXTURE_PATH = "package.json";
 const askNever = async () => assert.fail("This run must not ask for approval.");
@@ -62,7 +63,7 @@ const run = async (t: TestContext, dry?: DryOptions) => {
 const modelRefusal = (model: string) => Response.json({
   detail: `The '${model}' model is not supported when using Codex with a ChatGPT account.`,
 }, { status: 400 });
-const versionRefusal = (model: string, floor = "0.160.1") => Response.json({
+const versionRefusal = (model: string, floor = "0.178.1") => Response.json({
   error: { type: "invalid_request_error", message: `The '${model}' model requires Codex CLI version ${floor} or later.` },
 }, { status: 400 });
 const raised: DryOptions = { reply: ({ slot, variant, reply }) =>
@@ -79,7 +80,7 @@ test("sends a completed Read and linked continuation, then two status checks, wi
   assert.equal(first.next, "row_a");
   assert.ok(first.results.every(row => row.contentType === "text/event-stream" && row.contentTypeRaw === "text/event-stream"));
   assert.deepEqual(first.results.map(r => [r.model, r.sent, r.terminal, r.toolCall, r.answer, r.outcome]), [
-    [TERRA, 2, "completed", true, "exact", "pass"], [OLD_SOL, 1, "completed", null, null, "pass"],
+    [TERRA, 2, "completed", true, "exact", "pass"], [ASTRA, 1, "completed", null, null, "pass"],
     [OLD_TERRA, 1, "completed", null, null, "pass"],
   ]);
   assert.equal(reads, 1);
@@ -95,10 +96,10 @@ test("binds the raised version to stage 1 and makes fresh private folders for bo
   assert.equal(first.next, "raised_run");
   const terra = first.results.find(row => row.model === TERRA);
   assert.equal(terra?.outcome, "confirmed_refusal");
-  assert.equal(terra?.floorVersion, "0.160.1");
+  assert.equal(terra?.floorVersion, "0.178.1");
   assert.ok(second);
   assert.equal(second.variant, "raised");
-  assert.equal(second.uaVersion, "0.160.1");
+  assert.equal(second.uaVersion, "0.178.1");
   assert.equal(second.predecessor, first.folder);
   assert.equal(second.next, "row_b");
   assert.equal(second.codexRequests, 4);
@@ -125,7 +126,7 @@ test("keeps the default report and request count when a refusal names a four-dig
   assert.equal(first.checkRequests, 3);
   assert.deepEqual(first.results.map(row => [row.model, row.sent, row.outcome, row.code, row.floorVersion]), [
     [TERRA, 1, "inconclusive", "other_4xx", null],
-    [OLD_SOL, 1, "pass", null, null],
+    [ASTRA, 1, "pass", null, null],
     [OLD_TERRA, 1, "pass", null, null],
   ]);
   assert.equal(second, undefined);
@@ -293,8 +294,10 @@ for (const [label, turn, content, terminal, problem] of [
 }
 
 test("does not count EOF after old Terra status text as a pass or select row C", async t => {
-  const { code, first, second } = await run(t, { reply: ({ slot, reply }) => {
-    if (slot.model === TERRA) return modelRefusal(slot.model);
+  const { code, first, second } = await run(t, { reply: ({ slot, variant, reply }) => {
+    if (slot.model === TERRA) {
+      return variant.variant === "default" ? versionRefusal(slot.model) : modelRefusal(slot.model);
+    }
     return reply(undefined, slot.model === OLD_TERRA ? "eof" : "completed");
   } });
   assert.equal(code, 1);
@@ -359,7 +362,7 @@ test("retains the real 401 but returns a bodyless 502 to the handler", async () 
     pending: () => turn, reserve: () => true, refuse: () => assert.fail("The request is valid."),
     send: async () => Response.json({ detail: "Do not relay this." }, { status: 401 }) });
   const response = await transport("https://chatgpt.com/backend-api/codex/responses", { method: "POST",
-    headers: { "user-agent": "codex_cli_rs/0.144.6", originator: "codex_cli_rs" }, body: JSON.stringify({ model: TERRA, input: [] }) });
+    headers: { "user-agent": DEFAULT_CODEX_USER_AGENT, originator: "codex_cli_rs" }, body: JSON.stringify({ model: TERRA, input: [] }) });
   assert.equal(response.status, 502);
   assert.equal(response.body, null);
   assert.equal(turn.status, 401);
@@ -479,9 +482,9 @@ test("accepts the exact default phrase and reports missing sign-in without a fet
   assert.equal(network.mock.callCount(), 0);
 });
 
-const refusal: TurnObservation = { kind: "http_error", status: 400, error: { code: "client_version", floorVersion: "0.160.1" } };
+const refusal: TurnObservation = { kind: "http_error", status: 400, error: { code: "client_version", floorVersion: "0.178.1" } };
 const finishDefault = (ledger: ReturnType<typeof createLedger>, observation: TurnObservation) => {
-  for (const model of [TERRA, OLD_SOL, OLD_TERRA] as const) {
+  for (const model of [TERRA, ASTRA, OLD_TERRA] as const) {
     const slot = ledger.reserve(model, 1);
     assert.ok(slot.ok);
     assert.ok(slot.value.finish(observation).ok);
@@ -500,7 +503,7 @@ test("requires an eligible unused stage 1 result and a separate phrase for stage
   const ledger = createLedger(DEFAULT);
   const first = finishDefault(ledger, refusal);
   assert.equal(await runRaisedStage(ledger, first, { ...terminal, ask: async prompt => {
-    assert.match(prompt, /user agent codex_cli_rs\/0\.160\.1/);
+    assert.match(prompt, /user agent codex_cli_rs\/0\.178\.1/);
     return DEFAULT_PHRASE;
   } }, noSend), undefined);
   assert.equal(await runRaisedStage(ledger, first, terminal, noSend), undefined);
@@ -512,7 +515,7 @@ test("accepts the exact raised phrase and starts stage 2 once at the agreed vers
   const ledger = createLedger(DEFAULT);
   const first = finishDefault(ledger, refusal);
   const terminal = { ...io, env: {}, stdinIsTTY: true, stdoutIsTTY: true, ask: async () =>
-    "start the Codex model check: at most 4 Codex requests, 0 refreshes, 256 KiB and 60 s per reply, 5 min run, user agent codex_cli_rs/0.160.1" };
+    "start the Codex model check: at most 4 Codex requests, 0 refreshes, 256 KiB and 60 s per reply, 5 min run, user agent codex_cli_rs/0.178.1" };
   const started: StageVariant[] = [];
 
   const result = await runRaisedStage(ledger, first, terminal, async variant => {
@@ -521,7 +524,7 @@ test("accepts the exact raised phrase and starts stage 2 once at the agreed vers
   });
 
   assert.equal(result, "ran");
-  assert.deepEqual(started, [{ variant: "raised", version: "0.160.1" }]);
+  assert.deepEqual(started, [{ variant: "raised", version: "0.178.1" }]);
 });
 
 test("rejects overlong or non-printable raw content types in the report schema", async t => {

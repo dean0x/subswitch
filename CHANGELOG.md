@@ -41,6 +41,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   The `kimi` family selects `k3.1-pro`.
 - `astra` and `codex:astra` select `gpt-6.3-astra`. Older Astra IDs remain exact pins.
   Unregistered Codex IDs accept the five shared efforts.
+- The Codex leg sends `codex_cli_rs/0.177.3` by default. A `providers.codex.userAgent` value still takes precedence.
 
 - An empty `providers.cursor` block allows verified base-pool models, including Grok 4.7.
   Set `providers.cursor.allowPaidModels` to `true` to permit verified paid models.

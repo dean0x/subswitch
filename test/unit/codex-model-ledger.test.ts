@@ -1,15 +1,17 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { DEFAULT_CODEX_USER_AGENT, loadConfig } from "../../src/config.js";
 import {
-  classifyError, createLedger, linkToolResult, modelOutcome, stagePhrase, toolUseFact,
+  classifyError, createLedger, RAISED_UA_FLOOR, VERSION_PATTERN, linkToolResult, modelOutcome, stagePhrase, toolUseFact,
   type ModelId, type StageResult, type TurnObservation,
 } from "../../e2e/gates/codex-model-ledger.js";
 
 const TERRA = "gpt-6.1-terra";
 const SOL = "gpt-6.2-sol";
-const OLD_SOL = "gpt-5.6-sol";
+const ASTRA = "gpt-6.3-astra";
 const OLD_TERRA = "gpt-5.6-terra";
-const DEFAULT = "0.144.6";
+// A pre-floor stage tests the fallback when an upstream refusal gives no version.
+const DEFAULT = "0.177.0";
 const json = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
 const modelError = { detail: `The '${TERRA}' model is not supported when using Codex with a ChatGPT account.` };
 const versionError = (version: string) => ({ error: { type: "invalid_request_error", message:
@@ -24,16 +26,32 @@ const completed = {
 const read = { ...completed, toolUse: "fixture_read", stopReason: "tool_use" } as const;
 const answer = { ...completed, linkedToolResult: true, answer: "contained" } as const;
 
+test("uses the documented default and meets both Codex client floors (TP-39)", () => {
+  const config = loadConfig({ env: {}, configPath: "fixture", readFile: () => "{}" });
+  assert.ok(config.ok);
+  const agent = config.value.config.providers.codex.userAgent;
+  assert.equal(agent, DEFAULT_CODEX_USER_AGENT);
+  assert.equal(agent, "codex_cli_rs/0.177.3");
+  const version = agent.slice("codex_cli_rs/".length);
+  assert.match(version, VERSION_PATTERN);
+  assert.equal(RAISED_UA_FLOOR, "0.177.1");
+  for (const floor of ["0.177.1", RAISED_UA_FLOOR]) {
+    assert.ok(version.localeCompare(floor, "en", { numeric: true }) >= 0);
+  }
+  const ledger = createLedger(version);
+  assert.deepEqual(ledger.nextAction(stage1(ledger)), { action: "stop" });
+});
+
 test("pins both phrases without a provider token allowance", () => {
   assert.equal(stagePhrase({ variant: "default", version: DEFAULT }),
     "start the Codex model check: at most 4 Codex requests, 0 refreshes, 256 KiB and 60 s per reply, 5 min run, default user agent");
-  assert.equal(stagePhrase({ variant: "raised", version: "0.160.1" }),
-    "start the Codex model check: at most 4 Codex requests, 0 refreshes, 256 KiB and 60 s per reply, 5 min run, user agent codex_cli_rs/0.160.1");
+  assert.equal(stagePhrase({ variant: "raised", version: "0.178.1" }),
+    "start the Codex model check: at most 4 Codex requests, 0 refreshes, 256 KiB and 60 s per reply, 5 min run, user agent codex_cli_rs/0.178.1");
 });
 
 test("recognizes only a complete and bounded refusal for the requested model", () => {
   assert.deepEqual(classify(modelError), { code: "model_unsupported" });
-  assert.deepEqual(classify(versionError("0.160.1")), { code: "client_version", floorVersion: "0.160.1" });
+  assert.deepEqual(classify(versionError("0.178.1")), { code: "client_version", floorVersion: "0.178.1" });
   const atLimit = new Uint8Array(4096).fill(32);
   atLimit.set(json(modelError));
   assert.deepEqual(classifyError(atLimit, true, TERRA, DEFAULT), { code: "model_unsupported" });
@@ -48,16 +66,16 @@ test("recognizes only a complete and bounded refusal for the requested model", (
 
 for (const [label, body] of [
   ["unknown wording", { detail: "Model not found." }],
-  ["invalid client schema version", { detail: "Invalid client schema version 0.160.1." }],
+  ["invalid client schema version", { detail: "Invalid client schema version 0.178.1." }],
   ["unsupported parameter", { detail: `${TERRA} does not support the parameter max_output_tokens.` }],
   ["a parameter error code", { ...modelError, error: { code: "unsupported_parameter" } }],
   ["a conflicting error type", { ...modelError, error: { type: "authentication_error" } }],
-  ["a conflicting error message", { ...modelError, ...versionError("0.160.1") }],
-  ["two versions", versionError("0.160.1 or 0.161.0")],
+  ["a conflicting error message", { ...modelError, ...versionError("0.178.1") }],
+  ["two versions", versionError("0.178.1 or 0.179.0")],
   ["no version", versionError("")],
   ["an equal version", versionError(DEFAULT)],
-  ["a lower version", versionError("0.144.5")],
-  ["a noncanonical version", versionError("00.160.1")],
+  ["a lower version", versionError("0.176.9")],
+  ["a noncanonical version", versionError("00.178.1")],
   ["an undocumented code", { error: { code: "unsupported_model" } }],
 ] as const) {
   test(`${label} gives an inconclusive model outcome`, () => {
@@ -139,17 +157,17 @@ function send(ledger: Ledger, model: ModelId, turn: 1 | 2, observation: TurnObse
 }
 
 function stage1(ledger: Ledger, terra: TurnObservation = refusal, oldTerra: TurnObservation = completed,
-  oldSol: TurnObservation = completed): StageResult {
+  astra: TurnObservation = completed): StageResult {
   send(ledger, TERRA, 1, terra);
   if (terra === read) send(ledger, TERRA, 2, answer);
-  send(ledger, OLD_SOL, 1, oldSol);
+  send(ledger, ASTRA, 1, astra);
   send(ledger, OLD_TERRA, 1, oldTerra);
   return ledger.finishStage();
 }
 
 test("the default plan counts four sends and refuses wrong, duplicate and extra slots", () => {
   const ledger = createLedger(DEFAULT);
-  assert.equal(ledger.reserve(OLD_SOL, 1).ok, false);
+  assert.equal(ledger.reserve(ASTRA, 1).ok, false);
   assert.equal(ledger.reserve(TERRA, 2).ok, false);
   const first = ledger.reserve(TERRA, 1);
   assert.ok(first.ok);
@@ -159,7 +177,7 @@ test("the default plan counts four sends and refuses wrong, duplicate and extra 
   assert.ok(first.value.finish(read).ok);
   assert.equal(first.value.finish(refusal).ok, false);
   send(ledger, TERRA, 2, answer);
-  send(ledger, OLD_SOL, 1, failed);
+  send(ledger, ASTRA, 1, failed);
   send(ledger, OLD_TERRA, 1, failed);
   assert.equal(ledger.reserve(OLD_TERRA, 1).ok, false);
   assert.equal(ledger.sent, 4);
@@ -174,7 +192,7 @@ test("the default plan counts four sends and refuses wrong, duplicate and extra 
 test("the default plan spends three slots when Terra turn 1 fails", () => {
   const ledger = createLedger(DEFAULT);
   const result = stage1(ledger, failed);
-  assert.deepEqual(result.slots, [{ model: TERRA, turn: 1 }, { model: OLD_SOL, turn: 1 }, { model: OLD_TERRA, turn: 1 }]);
+  assert.deepEqual(result.slots, [{ model: TERRA, turn: 1 }, { model: ASTRA, turn: 1 }, { model: OLD_TERRA, turn: 1 }]);
   assert.equal(result.sent, 3);
   assert.equal(ledger.checkIntegrity(result), true);
   assert.deepEqual(ledger.nextAction(result), { action: "stop" });
@@ -183,8 +201,8 @@ test("the default plan spends three slots when Terra turn 1 fails", () => {
 });
 
 test("the raised variant uses the higher floor and only a version above the default", () => {
-  for (const [floorVersion, version] of [["0.150.0", "0.159.0"], ["0.200.1", "0.200.1"], ["0.99.0", undefined]] as const) {
-    const ledger = createLedger(DEFAULT);
+  for (const [floorVersion, version] of [["0.177.0", "0.177.1"], ["0.200.1", "0.200.1"], ["0.99.0", undefined]] as const) {
+    const ledger = createLedger("0.176.0");
     const result = stage1(ledger, { ...refusal, error: { code: "client_version", floorVersion } });
     if (version === undefined) {
       assert.deepEqual(ledger.nextAction(result), { action: "stop" });
@@ -194,7 +212,7 @@ test("the raised variant uses the higher floor and only a version above the defa
       assert.deepEqual(ledger.openStage2(result), { ok: true, value: { variant: "raised", version } });
     }
   }
-  for (const defaultVersion of ["0.159.0", "0.200.0"]) {
+  for (const defaultVersion of ["0.177.1", "0.200.0"]) {
     const ledger = createLedger(defaultVersion);
     assert.deepEqual(ledger.nextAction(stage1(ledger)), { action: "stop" });
   }
@@ -290,7 +308,7 @@ for (const failure of ["gate", "cleanup", "evidence"] as const) {
     const ledger = createLedger(DEFAULT);
     send(ledger, TERRA, 1, read);
     send(ledger, TERRA, 2, answer);
-    send(ledger, OLD_SOL, 1, completed);
+    send(ledger, ASTRA, 1, completed);
     send(ledger, OLD_TERRA, 1, completed);
     const result = ledger.finishStage(failure);
     assert.deepEqual(result.outcomes[TERRA], { outcome: "inconclusive", code: failure });
@@ -307,7 +325,7 @@ for (const failure of ["gate", "cleanup", "evidence"] as const) {
 test("a preview cannot authorize stage 2 and the final snapshot keeps a run failure", () => {
   const ledger = createLedger(DEFAULT);
   send(ledger, TERRA, 1, refusal);
-  send(ledger, OLD_SOL, 1, completed);
+  send(ledger, ASTRA, 1, completed);
   send(ledger, OLD_TERRA, 1, completed);
   const preview = ledger.snapshot();
   assert.equal(preview.sent, 3);
@@ -323,7 +341,7 @@ test("a version refusal cannot name a floor the raised stage already meets", () 
   const ledger = createLedger(DEFAULT);
   const first = stage1(ledger);
   assert.ok(ledger.openStage2(first).ok);
-  send(ledger, TERRA, 1, { ...refusal, error: { code: "client_version", floorVersion: "0.159.0" } });
+  send(ledger, TERRA, 1, { ...refusal, error: { code: "client_version", floorVersion: "0.177.1" } });
   const second = ledger.finishStage();
   assert.deepEqual(second.outcomes[TERRA], { outcome: "inconclusive", code: "other_4xx" });
   assert.equal(ledger.selectRow(first, second), "stop");

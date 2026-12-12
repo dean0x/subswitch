@@ -1477,7 +1477,7 @@ OpenAI documents Codex CLI 0.177.1 or later for Astra 6.3.
 Use the full ID to pin Astra 6.2 or GPT-6 Astra.
 
 Both `terra` and `codex:terra` select `gpt-6.1-terra` by default.
-On 2026-12-06, the relay sent its default user agent, `codex_cli_rs/0.144.6`.
+On 2026-12-06, the relay sent its then-default user agent, `codex_cli_rs/0.144.6`.
 Terra 6.1 returned a streamed tool call with the expected argument.
 The relay sent the linked tool result, and the model returned the exact final answer with a completed terminal event.
 This check applies to the relay. The Codex catalog lists Codex CLI 0.159.0 or later for Terra 6.1.
@@ -1570,7 +1570,7 @@ All keys and their defaults:
 | `providers.codex.baseUrl` | `"https://chatgpt.com/backend-api/codex"` | Codex backend base URL — override to route subswitch through the wire recorder |
 | `providers.codex.oauthTokenUrl` | `"https://auth.openai.com/oauth/token"` | Token refresh endpoint for the Codex OAuth flow |
 | `providers.codex.authFile` | `"~/.codex/auth.json"` | Path to the Codex credential file written by `codex login` |
-| `providers.codex.userAgent` | `"codex_cli_rs/0.144.6"` | User-agent string sent on Codex leg requests |
+| `providers.codex.userAgent` | `"codex_cli_rs/0.177.3"` | User-agent string sent on Codex leg requests |
 | `providers.codex.aliases` | `{}` | Custom alias overrides — map a short name to a canonical model id. Wins over derived family aliases; loses to exact registry ids. |
 | `providers.codex.reasoningCache.maxEntries` | `4096` | Maximum LRU entries in the reasoning round-trip cache |
 | `providers.codex.reasoningCache.maxBytes` | `67108864` (64 MiB) | Maximum total byte footprint of the reasoning cache |

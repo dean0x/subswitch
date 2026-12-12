@@ -28,6 +28,7 @@ export const DEFAULT_PORT = 4141 as const;
  * hardcoding join(homedir(), ".codex", "auth.json") independently.
  */
 export const DEFAULT_CODEX_AUTH_FILE = "~/.codex/auth.json";
+export const DEFAULT_CODEX_USER_AGENT = "codex_cli_rs/0.177.3";
 
 // ---------------------------------------------------------------------------
 // Loopback helper — shared between schema refinements and buildDeps runtime checks
@@ -307,7 +308,7 @@ const CodexProviderSchema = z
     // default UA format verified from codex-cli 0.144.6 live capture 2026-07-22;
     // machine-telemetry (OS/arch/terminal) intentionally omitted — set providers.codex.userAgent
     // to override (vendor-drift pressure valve).
-    userAgent: z.string().min(1).default("codex_cli_rs/0.144.6"),
+    userAgent: z.string().min(1).default(DEFAULT_CODEX_USER_AGENT),
     // codex.aliases maps user-defined alias names to canonical model ids.
     // Both sides are checked against isReservedAnthropicName (PF-007).
     aliases: AliasesSchema,
