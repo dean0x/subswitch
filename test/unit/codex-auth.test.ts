@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, open, mkdir, stat, access, rm } from "node:fs/promises";
+import { mkdtemp, open, mkdir, stat, access, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { CodexAuthManager, codexRecordState, createFsAuthFileStore, inspectAuthFile, type AuthFileStore } from "../../src/codex-auth.js";
@@ -93,7 +93,7 @@ const invalidGrantBody = JSON.stringify({ error: "invalid_grant" });
 const expiredSignIn = err({
   kind: "auth",
   cause: "credential_expired",
-  message: "The Codex sign-in has ended. Run `codex login` in your own Terminal.",
+  message: "The Codex sign-in expired. Run `codex login` in your own Terminal.",
 });
 
 const replaceRefreshToken = (store: MemoryStore, refreshToken: string, access = accessToken(60_000)): void => {
@@ -160,7 +160,7 @@ describe("CodexAuthManager", () => {
 
   for (const status of [400, 401]) {
     it(`reports an expired sign-in after a final invalid_grant with HTTP ${status}`, async () => {
-      const store = memoryStore(authFile(accessToken(60_000)));
+      const store = memoryStore(authFile(accessToken(-60_000)));
       const endpoint = fakeTokenEndpoint(() => new Response(invalidGrantBody, { status }));
       assert.deepEqual(await manager(store, endpoint).getCredentials(), expiredSignIn);
       assert.equal(endpoint.calls.length, 1);
@@ -397,10 +397,17 @@ describe("CodexAuthManager", () => {
       const path = join(dir, "auth.json");
       if (name === "unreadable") await mkdir(path);
       const endpoint = fakeTokenEndpoint(() => tokenResponse(accessToken(3_600_000)));
-      const result = await manager(createFsAuthFileStore(path), endpoint).getCredentials();
-      assert.deepEqual(result, err(name === "missing"
+      const auth = manager(createFsAuthFileStore(path), endpoint);
+      assert.deepEqual(await auth.getCredentials(), err(name === "missing"
         ? { kind: "auth", message, cause: "credential_missing" }
         : { kind: "auth", message }));
+      if (name === "missing") {
+        const token = accessToken(3_600_000);
+        await writeFile(path, JSON.stringify(authFile(token)), { mode: 0o600 });
+        const current = await auth.getCredentials();
+        assert.ok(current.ok);
+        assert.equal(current.value.authHeaders["authorization"], `Bearer ${token}`);
+      }
       assert.equal(endpoint.calls.length, 0);
     });
   }

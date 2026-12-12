@@ -155,15 +155,28 @@ describe("doctor Kimi row", () => {
     });
   }
 
-  it("fails a file that the store refuses with the fixed text of its code and no file text", async (t) => {
-    // The parse error of this text quotes the token, so a row with the error text would show it.
-    const { authFile } = await kimiHome(t, "global", `{"access_token": "${ACCESS}",`);
-    const loaded = load({ authFile });
+  it("reports a revoked mainland-cn sign-in as expired with the regional command", async t => {
+    const region = "mainland-cn";
+    const revoked = { ...record(0), access_token: "", refresh_token: "", expires_at: 0, expires_in: 0 };
+    const { authFile } = await kimiHome(t, region, cliText(revoked));
+    const loaded = load({ region, authFile });
+    const lines: string[] = [];
+    const exit = await runDoctor(loaded.config, "fixture", true,
+      doctorIO(lines, [], { openStore: fileStore, now: () => NOW }), loaded.configuredProviders);
+    assert.ok(lines.includes(`${label("kimi auth:")}INVALID (The Kimi sign-in expired. ` +
+      "Run `kimi login --region mainland-cn` in your own Terminal.)"));
+    assert.equal(exit, 1);
+  });
+
+  it("reports an invalid mainland-cn file with the regional command and no file text", async (t) => {
+    const region = "mainland-cn";
+    const { authFile } = await kimiHome(t, region, `{"access_token": "${ACCESS}",`);
+    const loaded = load({ region, authFile });
     const lines: string[] = [];
     const exit = await runDoctor(loaded.config, "fixture", true,
       doctorIO(lines, [], { openStore: fileStore, now: () => NOW }), loaded.configuredProviders);
     assert.ok(lines.includes(`${label("kimi auth:")}INVALID (The Kimi sign-in file does not hold a valid sign-in record. ` +
-      "Run `kimi login` in your own Terminal.)"), lines.join("\n"));
+      "Run `kimi login --region mainland-cn` in your own Terminal.)"), lines.join("\n"));
     assert.equal(lines.join("\n").includes(ACCESS), false);
     assert.equal(exit, 1);
   });

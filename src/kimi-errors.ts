@@ -22,11 +22,11 @@ type KimiErrorClass =
 
 export type KimiErrorEntry = KimiErrorClass & {
   readonly text: string;
-  readonly hint: string;
+  readonly hint: string | ((loginCommand: string) => string);
   readonly event: KimiEventName;
 };
 
-const SIGN_IN = "Run `kimi login` in your own Terminal.";
+const SIGN_IN = (loginCommand: string): string => `Run \`${loginCommand}\` in your own Terminal.`;
 const RUN_CLI_ONCE = "Run the Kimi CLI once in your own Terminal, then retry.";
 const RETRY = "Retry the request.";
 
@@ -56,11 +56,11 @@ export const KIMI_ERRORS = {
   layout_unsupported: {
     kind: "auth", status: 401, event: KIMI_EVENTS.credentialLoadFailed,
     text: "The Kimi sign-in files do not match a supported Kimi CLI version.",
-    hint: "Use Kimi CLI version 0.38.0 to 2.7.2, then run `kimi login` in your own Terminal.",
+    hint: (loginCommand: string) => `Use Kimi CLI version 0.38.0 to 2.7.2. ${SIGN_IN(loginCommand)}`,
   },
   reauthorization_required: {
     kind: "auth", status: 401, event: KIMI_EVENTS.tokenRefreshFailed,
-    text: "The Kimi sign-in has ended.", hint: SIGN_IN,
+    text: "The Kimi sign-in expired.", hint: SIGN_IN,
   },
   invalid_marker: {
     kind: "auth", status: 401, event: KIMI_EVENTS.credentialLoadFailed,
@@ -133,9 +133,10 @@ export const kimiErrorCodeOf = (error: unknown): KimiErrorCode =>
   error instanceof KimiNativeError ? error.code : "unavailable";
 
 /** The client error for a code: its kind, its status and its fixed text and hint. */
-export const toKimiProxyError = (code: KimiErrorCode, origin?: KimiErrorOrigin): ProxyError => {
+export const toKimiProxyError = (code: KimiErrorCode, loginCommand: string, origin?: KimiErrorOrigin): ProxyError => {
   const entry: KimiErrorEntry = KIMI_ERRORS[code];
-  const message = `${entry.text} ${entry.hint}`;
+  const hint = typeof entry.hint === "function" ? entry.hint(loginCommand) : entry.hint;
+  const message = `${entry.text} ${hint}`;
   if (code === "credential_missing") return { kind: "auth", message, cause: "credential_missing" };
   if (code === "reauthorization_required" && origin === "token_reply") {
     return { kind: "auth", message, cause: "credential_expired" };

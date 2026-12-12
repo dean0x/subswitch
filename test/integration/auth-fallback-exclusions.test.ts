@@ -287,12 +287,12 @@ async function kimi(t: TestContext, renew = unreachable, state: "expired" | "mis
   return { ...rig, token, upstream, store, advance: () => { now += 30_001; } };
 }
 
-const kimiEnded = authError("The Kimi sign-in has ended. Run `kimi login` in your own Terminal.");
+const kimiExpired = authError("The Kimi sign-in expired. Run `kimi login` in your own Terminal.");
 
 for (const [state, status, text] of [
   ["unsafe", 401, authError("The Kimi sign-in file or one of its folders is not private to your user. Set mode 0700 on the folders and mode 0600 on the file, remove links, then retry.")],
-  ["revoked", 401, kimiEnded],
-  ["legacy-denied", 401, kimiEnded],
+  ["revoked", 401, kimiExpired],
+  ["legacy-denied", 401, kimiExpired],
   ["clock-fault", 500, apiError("Kimi credential load failed")],
 ] as const) {
   test(`keeps the Kimi ${state} reply`, async t => {

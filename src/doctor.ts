@@ -23,7 +23,7 @@ import { err, ok, type Result } from "./result.js";
 import { createTogetherKeyReader, togetherKeyHintFor, type TogetherKeyReaderDeps } from "./together-auth.js";
 import { checkAgentModels } from "./agent-scan.js";
 import { redactCredentials } from "./errors.js";
-import { KIMI_ERRORS, kimiErrorCodeOf, type KimiErrorCode } from "./kimi-errors.js";
+import { kimiErrorCodeOf, toKimiProxyError, type KimiErrorCode } from "./kimi-errors.js";
 import { kimiRenewalDue, type KimiStoreDeps } from "./kimi-native-auth.js";
 import type { KimiTokenRecord } from "./kimi-native-store.js";
 import { CURSOR_ERRORS, type CursorErrorCode } from "./cursor-errors.js";
@@ -137,7 +137,7 @@ const inspectTogetherKey = async (_slice: TogetherProviderConfig, io: DoctorIO):
 const KIMI_READ_MS = 5_000;
 /** Kimi store failures of a file that is there but can not be used. Other failures mean that doctor could not read it. */
 const KIMI_FILE_FAULTS: ReadonlySet<KimiErrorCode> = new Set<KimiErrorCode>([
-  "invalid_record", "unsafe_path", "layout_unsupported", "platform_unsupported",
+  "invalid_record", "unsafe_path", "layout_unsupported", "platform_unsupported", "reauthorization_required",
 ]);
 
 /** The Kimi record as a neutral row: only the expiry and whether a renewal is due. */
@@ -162,7 +162,7 @@ const inspectKimiAuth = async (slice: KimiProviderConfig, io: DoctorIO): Promise
     // The store fails only with a fixed code, so the row holds no path or record text.
     const code = kimiErrorCodeOf(error);
     const fault: OauthFileFault = KIMI_FILE_FAULTS.has(code)
-      ? { kind: "invalid", message: `${KIMI_ERRORS[code].text} ${KIMI_ERRORS[code].hint}` }
+      ? { kind: "invalid", message: toKimiProxyError(code, loginCommand).message }
       : { kind: "unreadable", missing: code === "credential_missing" };
     return { kind: "oauth-file", authFile, loginCommand, result: err(fault) };
   }

@@ -905,8 +905,9 @@ row shows the Kimi host.
   `~/.kimi-code/oauth/`, and SubSwitch writes the new sign-in back to the same file, with
   every key of the file. So the Kimi CLI and SubSwitch can share one sign-in.
 - SubSwitch keeps a small renewal record beside the lock (a file that ends in
-  `.subswitch-renewal.json`). A renewal that may have reached Kimi is not sent again. When
-  the sign-in ends, SubSwitch returns a local 401 that tells you to run `kimi login`.
+  `.subswitch-renewal.json`). A renewal that may have reached Kimi is not sent again.
+  If the sign-in expires, the reply tells you to run `kimi login` for `global`.
+  For `mainland-cn`, it tells you to run `kimi login --region mainland-cn`.
 - The sign-in file and its folders must be private to your user: mode 0700 on the folders,
   mode 0600 on the file, owned by you, with no links. A folder above them must not be open
   to writes by other users. Otherwise SubSwitch refuses the file with a local 401.

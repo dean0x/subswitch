@@ -214,7 +214,7 @@ describe("Kimi wiring: refusing test defaults", () => {
     const response = await postKimi(subswitch.url);
     assert.equal(response.status, 401);
     const body = await response.json() as { error: { message: string } };
-    assert.equal(body.error.message, toKimiProxyError("unavailable").message);
+    assert.equal(body.error.message, toKimiProxyError("unavailable", "kimi login").message);
     assert.deepEqual(subswitch.refusedStoreCalls, ["kimi.read"]);
   });
 });

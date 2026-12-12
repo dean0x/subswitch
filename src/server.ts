@@ -47,7 +47,8 @@ import { checkAuthFallbackEligibility } from "./auth-fallback-eligibility.js";
 import { ParsedJsonBody } from "./json-members.js";
 import { PinMap } from "./fallback-plan.js";
 import {
-  aliasesByProvider, enumerateDestinations, withCredential, codexCredentialFor, explicitAliasConflicts, isLoopbackHost, routingNameCollisions, providerConfigFor,
+  aliasesByProvider, enumerateDestinations, withCredential, codexCredentialFor, explicitAliasConflicts, isLoopbackHost, kimiCredentialFor,
+  routingNameCollisions, providerConfigFor,
   type Config, type CredentialKindTable, type CursorProviderConfig, type LoadConfigResult, type RoutingDestination,
 } from "./config.js";
 import { createConsoleLogger, isAuthFallbackLogTarget, noopLogger, type Logger } from "./logger.js";
@@ -293,10 +294,11 @@ const createGeminiProvider = (
 /** The Kimi leg. buildDeps calls it only when the Kimi block is in the user config or SUBSWITCH_CONFIG. */
 const createKimiProvider = (provider: Config["providers"]["kimi"], logger: Logger, deps: KimiStoreDeps): ProviderHandler => {
   const { maxEntries, maxBytes } = provider.reasoningCache;
+  const { authFile, loginCommand } = kimiCredentialFor(provider);
   return createKimiHandler({
     provider, logger, fetchImpl: deps.fetch,
-    auth: createKimiAuth({ store: deps.openStore(provider.authFile), oauthTokenUrl: provider.oauthTokenUrl, fetch: deps.fetch,
-      now: deps.now, logger }),
+    auth: createKimiAuth({ store: deps.openStore(authFile), loginCommand, oauthTokenUrl: provider.oauthTokenUrl,
+      fetch: deps.fetch, now: deps.now, logger }),
     cache: new ReasoningCache(maxEntries, maxBytes, true),
   });
 };

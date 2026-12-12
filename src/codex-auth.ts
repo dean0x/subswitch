@@ -31,7 +31,7 @@ const grantDigest = (grant: string): string => createHash("sha256").update(grant
 const signInExpired = () => err<ProxyError>({
   kind: "auth",
   cause: "credential_expired",
-  message: `The Codex sign-in has ended. ${SIGN_IN}`,
+  message: `The Codex sign-in expired. ${SIGN_IN}`,
 });
 
 /**
