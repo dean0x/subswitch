@@ -109,7 +109,7 @@ it("reads the fake catalog once per doctor or models invocation from the neutral
   const configure = async (cursor: { readonly allowPaidModels?: boolean }) => writeFile(folders.configFile,
     JSON.stringify(await offlineDoctorConfig({ providers: { cursor: { binaryPath: linkPath, ...cursor } } })));
 
-  await configure({ allowPaidModels: false });
+  await configure({});
   const doctor = await runCliChild(folders, ["doctor"], opts);
   assert.ok(doctor.stdout.includes(binaryPath));
   assert.ok(!doctor.stdout.includes(linkPath));
@@ -118,7 +118,7 @@ it("reads the fake catalog once per doctor or models invocation from the neutral
   assert.equal(base.code, 0);
   assert.match(modelLine(base.stdout), /cursor:<model-id>.*base pool only.*base pool: cursor:composer-2\.5, cursor:cursor-grok-4\.5-high$/);
   assert.doesNotMatch(base.stdout, /paid:|cursor:composer-2\.5-fast|cursor:cursor-grok-4\.7-high|Fixture/);
-  await configure({});
+  await configure({ allowPaidModels: true });
   const paid = await runCliChild(folders, ["models"], opts);
   assert.equal(paid.code, 0);
   assert.match(modelLine(paid.stdout),
@@ -132,9 +132,10 @@ it("reads the fake catalog once per doctor or models invocation from the neutral
     Array<string>(5).fill(join(state, "cursor-cwd")));
 });
 
-it("lists only the paid group when the catalog has only paid models and uses the default policy", async (t) => {
+it("lists only the paid group when the catalog has only paid models and the user opts in", async (t) => {
   const { folders, binaryPath, state } = await setup(t, paidOnlyCatalog);
-  await writeFile(folders.configFile, JSON.stringify(await offlineDoctorConfig({ providers: { cursor: { binaryPath } } })));
+  const cursor = { binaryPath, allowPaidModels: true };
+  await writeFile(folders.configFile, JSON.stringify(await offlineDoctorConfig({ providers: { cursor } })));
   const result = await runCliChild(folders, ["models"], options(folders.home, state));
   assert.equal(result.code, 0);
   assert.match(modelLine(result.stdout),

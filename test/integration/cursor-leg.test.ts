@@ -34,6 +34,7 @@ const issue = async (response: Response, status: number, type: string, message: 
   assert.equal(response.headers.get("x-should-retry"), "false");
   assert.deepEqual(await response.json(), errorBody(type, message));
 };
+const paidRefusal = "This model is not in the Cursor base pool. To use paid models, set providers.cursor.allowPaidModels to true.";
 const runFailed = (response: Response) => issue(response, 502, "api_error", "Cursor CLI run failed");
 const messageSchema = z.object({ id: z.string(), content: z.array(z.looseObject({ type: z.string(),
   name: z.string().optional(), id: z.string().optional() })), usage: z.unknown(), stop_reason: z.string() });
@@ -166,14 +167,13 @@ test("starts one Cursor run for a paid model after explicit opt-in (TP-15)", asy
   assert.deepEqual(relay.forms.flatMap((form) => form.kind === "run" ? [form.model] : []), [paidModel]);
 });
 
-test("starts one Cursor run for a paid model when the Cursor block has no paid key (TP-99)", async (t) => {
+test("refuses a paid model before any CLI start when the Cursor block is empty", async (t) => {
   const relay = await fixture(t, { runs: { paid: success("paid reply") } });
 
   const response = await relay.post({ ...request("paid"), model: "cursor:grok-4.7-high" });
 
-  assert.equal(response.status, 200);
-  assert.deepEqual((await messageOf(response)).content, [textBlock("paid reply")]);
-  assert.deepEqual(relay.forms.flatMap((form) => form.kind === "run" ? [form.model] : []), ["grok-4.7-high"]);
+  assert.deepEqual(relay.forms.map(({ kind }) => kind), []);
+  await issue(response, 400, "invalid_request_error", paidRefusal);
 });
 
 test("refuses a paid model with explicit opt-out before any Cursor CLI start (TP-92)", async (t) => {
@@ -182,7 +182,7 @@ test("refuses a paid model with explicit opt-out before any Cursor CLI start (TP
   const response = await relay.post({ ...request("paid"), model: "cursor:grok-4.7-high" });
 
   await issue(response, 400, "invalid_request_error",
-    "This model is not in the Cursor base pool, and this config turns paid models off (providers.cursor.allowPaidModels is false).");
+    paidRefusal);
   assert.deepEqual(relay.forms, []);
 });
 
@@ -218,7 +218,7 @@ test("keeps both captured limits while Cursor is removed and added during startu
     assert.deepEqual(relay.preparedPorts, [relay.port]);
     start.abort();
     await issue(await relay.post({ ...request("new"), model: paidModel }), 400, "invalid_request_error",
-      "This model is not in the Cursor base pool, and this config turns paid models off (providers.cursor.allowPaidModels is false).");
+      paidRefusal);
     const count = await relay.post({ ...request("new"), model: paidModel }, "/v1/messages/count_tokens");
     assert.equal(count.status, 200);
     assert.ok(z.object({ input_tokens: z.number().positive() }).safeParse(await count.json()).success);
@@ -769,8 +769,8 @@ test("reports fixed errors before and after the SSE head and keeps diagnostics o
     [["estimate", "error"], ["estimate", "error"], ["estimate", "error"]]);
 });
 
-test("starts one Cursor run with grok-4.7-high for cursor:grok when the Cursor block has no paid key (TP-53)", async (t) => {
-  const relay = await fixture(t, { runs: { paid: success("paid reply") } });
+test("starts one Cursor run with grok-4.7-high for cursor:grok after explicit opt-in (TP-53)", async (t) => {
+  const relay = await fixture(t, { runs: { paid: success("paid reply") } }, { allowPaidModels: true });
 
   const response = await relay.post({ ...request("paid"), model: "cursor:grok" });
 
@@ -785,6 +785,6 @@ test("refuses cursor:grok with explicit opt-out before any Cursor CLI start (TP-
   const response = await relay.post({ ...request("paid"), model: "cursor:grok" });
 
   await issue(response, 400, "invalid_request_error",
-    "This model is not in the Cursor base pool, and this config turns paid models off (providers.cursor.allowPaidModels is false).");
+    paidRefusal);
   assert.deepEqual(relay.forms, []);
 });

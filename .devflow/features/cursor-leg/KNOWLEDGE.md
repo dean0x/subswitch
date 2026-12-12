@@ -46,11 +46,11 @@ The CLI is not a plain model API. It has its own tools, its own chat store and i
 
 Requests flow: router (`cursor:` qualifier, `src/models.ts`) -> opt-in gate (`src/server.ts`) -> `createCursorLeg` (`src/cursor-leg.ts`) -> `CursorRunner` (`src/cursor-runner.ts`) -> CLI child -> `src/cursor-stream.ts` -> reply.
 
-Routing. The `cursor:` qualifier owns its namespace and is tested before registry names and aliases. The canonical id is the target of a fixed short name in `CURSOR_SHORT_NAMES` (`src/cursor-models.ts`: exact, case-sensitive match), else the text after the qualifier. Short names do not show in `models` rows, and bare names do not route to Cursor. A bad id gets the fixed `bad_id` reply. The route uses exact membership, never a prefix: `CURSOR_POOL_MODEL_IDS` (in `src/cursor-models.ts`) is the exact base pool. Any other valid id is a paid model. Paid models are allowed by default and need no key. `cursor:auto` resolves but is not in the base pool. The wire schema in `src/anthropic-wire-types.ts` lets long `cursor:` names reach the resolver, so the local refusal stays.
+Routing. The `cursor:` qualifier owns its namespace and is tested before registry names and aliases. The canonical id is the target of a fixed short name in `CURSOR_SHORT_NAMES` (`src/cursor-models.ts`: exact, case-sensitive match), else the text after the qualifier. Short names do not show in `models` rows, and bare names do not route to Cursor. A bad id gets the fixed `bad_id` reply. The route uses exact membership, never a prefix: `CURSOR_POOL_MODEL_IDS` (in `src/cursor-models.ts`) is the exact base pool. Any other valid id is a paid model. Paid models need `providers.cursor.allowPaidModels: true`. `cursor:auto` resolves but is not in the base pool. The wire schema in `src/anthropic-wire-types.ts` lets long `cursor:` names reach the resolver, so the local refusal stays.
 
 The canonical ID goes into the history hash and the CLI arguments.
 
-Sign-in. The relay checks the `system/init` event of every run: `apiKeySource` must be `login`, else the run fails with `sign_in_source`. Doctor shows the sign-in state from `status` output (`Logged in` or `Not logged in`; any other text is a warning).
+Sign-in. The relay checks the `system/init` event of every run: `apiKeySource` must be `login`, else the run fails with `sign_in_source`. The text doctor checks the first non-empty `status` line. It reports `Logged in` and `Logged in as ...` as signed in, and `Not logged in` as signed out. Other output gives a warning. It prints no account or team text.
 
 Config. `CursorProviderSchema` in `src/config.ts` is a strict object with defaults for timeouts, token caps, the tool window (`toolCallWindowMs`, with a schema ceiling), chat count, idle time and `maxConcurrentRuns`. The whole `providers.cursor` block, `binaryPath` included, is refused in a project `subswitch.config.json` (`PROJECT_REFUSED_KEYS`). A project file must not choose the binary the relay starts.
 
@@ -207,7 +207,7 @@ No seed mode exists. A later change can act where `runTurn` gets `history_mismat
 
 - No Cursor credential is read, stored or sent by the relay. Sign-in belongs to the CLI.
 - The CLI can only reach the client tools through the bridge. The `--sandbox enabled` flag, the `cli.json` deny rules and the built-in watch are separate controls. Keep all of them.
-- The leg uses the user's subscription sign-in. Paid Cursor models are allowed by default. `allowPaidModels: false` is the opt-out. The base pool is the exact compiled set.
+- The leg uses the user's subscription sign-in. Paid Cursor models are off by default. To use them, set `allowPaidModels` to `true`. The base pool is the exact compiled set.
 - A project config file can not set `providers.cursor`, so a cloned repository can not pick the binary or turn the route on.
 - Resolve the model once, before routing. The canonical id keys the chat, and the typed name feeds logs only.
 - All client-visible errors go through the one render site. Build no error JSON by hand in the leg.

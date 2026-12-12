@@ -171,7 +171,7 @@ it("uses the parsed Cursor limits and only the restart keys from the start recor
   const keyless = reload({ providers: { cursor: { maxConcurrentRuns: 1 } } }, parsed({}), off.value);
   assert.equal(keyless.ok, true);
   assert.equal(keyless.value.config.providers.cursor.optedIn, true);
-  assert.equal(keyless.value.config.providers.cursor.allowPaidModels, true);
+  assert.equal(keyless.value.config.providers.cursor.allowPaidModels, false);
   assert.deepEqual(lines, []);
   const on = reload({ providers: { cursor: {
     binaryPath: "/unused/fixture", maxConcurrentRuns: 2, allowPaidModels: true, maxRunOutputTokens: 73,

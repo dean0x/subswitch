@@ -33,6 +33,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- An empty `providers.cursor` block allows only Cursor base-pool models. To use paid
+  Cursor models, set `providers.cursor.allowPaidModels` to `true`.
 - `subswitch models` shows the six Together models, then the `together:<model-id>`
   pass-through line with the output cap.
 - A `providers.together.aliases` target must be one of the six registered Together

@@ -131,7 +131,7 @@ for (const [fault, text] of [["binary_missing", /providers\.cursor\.binaryPath/]
 
 it("reports a paid pin as info and leaves the three exact base pool pins alone (TP-93)", async () => {
   const { cursorRunner } = fixture();
-  const { code, report } = await examine(cursorRunner, { cursor: {} }, ["cursor:grok-4.7-high", "cursor:composer-2.5",
+  const { code, report } = await examine(cursorRunner, { cursor: { allowPaidModels: true } }, ["cursor:grok-4.7-high", "cursor:composer-2.5",
     "cursor:cursor-grok-4.5-high", "cursor:cursor-grok-4.6-high"]);
   assert.match(report, /agent model: +info .*cursor:grok-4\.7-high" is outside the Cursor base pool and can incur charges on your Cursor account\n/);
   assert.doesNotMatch(report, /agent-[123]\.md/);
@@ -160,7 +160,7 @@ it("gives no paid-model finding for an agent pinned to cursor:composer (TP-48)",
 
 it("reports the cursor:grok short name as a paid pin with an info finding (TP-53)", async () => {
   const { cursorRunner } = fixture();
-  const { code, report } = await examine(cursorRunner, { cursor: {} }, ["cursor:grok"]);
+  const { code, report } = await examine(cursorRunner, { cursor: { allowPaidModels: true } }, ["cursor:grok"]);
   assert.match(report, /agent model: +info .*cursor:grok" is outside the Cursor base pool and can incur charges on your Cursor account\n/);
   assert.equal(code, 0);
 });

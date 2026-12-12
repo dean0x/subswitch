@@ -39,7 +39,7 @@ describe("Cursor request rules", () => {
   it("refuses paid and near-match IDs when paid models are off (TP-14, TP-92)", () => {
     for (const id of ["auto", "composer-2.5-fast", "cursor-grok-4.5-low", "cursor-grok-4.6-thinking", "cursor-grok-4.7-high", "another-model"]) {
       refused(prepare({ model: `cursor:${id}` }, id),
-        "This model is not in the Cursor base pool, and this config turns paid models off (providers.cursor.allowPaidModels is false).");
+        "This model is not in the Cursor base pool. To use paid models, set providers.cursor.allowPaidModels to true.");
     }
   });
 

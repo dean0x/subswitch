@@ -77,7 +77,7 @@ const capped = (text: string, output_tokens: number) => ({
 test("refuses a paid model only in the view with paid models off", async () => {
   const { a, b, calls } = fixture();
   assert.deepEqual(await post(b, paid), { status: 400, reply: refusal("invalid_request_error",
-    "This model is not in the Cursor base pool, and this config turns paid models off (providers.cursor.allowPaidModels is false).") });
+    "This model is not in the Cursor base pool. To use paid models, set providers.cursor.allowPaidModels to true.") });
   assert.equal(calls.runs, 0);
   assert.equal((await post(a, paid)).status, 200);
   assert.equal(calls.runs, 1);

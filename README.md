@@ -29,8 +29,8 @@ permissions, and execution loop.
   your Kimi CLI. Claude Code is the only supported client for this route; the Codex
   client integration does not route to Kimi. See [Kimi Code](#kimi-code-kimi-cli-sign-in).
 - **Claude Code → Cursor CLI (opt-in):** `cursor:<model-id>` uses your Cursor CLI
-  sign-in when your user config has a `providers.cursor` block. With that block, paid models
-  are allowed by default and can incur charges. See [Cursor (CLI)](#cursor-cli).
+  sign-in when your user config has a `providers.cursor` block. Paid models need
+  explicit opt-in and can incur charges. See [Cursor (CLI)](#cursor-cli).
 - **Codex → Claude:** registered Claude models and aliases are translated to
   Messages. OpenAI models continue to OpenAI. Reverse-enabled sessions adapt the
   collaboration namespace so cross-provider task messages are readable.
@@ -1062,15 +1062,15 @@ for the scope of the check.
   | `cursor:composer` | `composer-2.5` (base pool) |
   | `cursor:grok` | `grok-4.7-high` (paid model) |
 
-  `cursor:grok` is a paid model. It can incur charges on your Cursor account, and
-  `allowPaidModels: false` refuses it. The limits of the one paid live check are limits of
-  that check only, not limits on your requests.
+  `cursor:grok` is a paid model. It can incur charges on your Cursor account.
+  To use it, set `providers.cursor.allowPaidModels` to `true`.
+  The limits of the paid live check do not apply to your requests.
   A short name is exact and case-sensitive. Short names do not show in `subswitch models`.
   The bare names `composer` and `grok` do not route to Cursor; they go to Anthropic as before.
 - The base pool contains exactly `composer-2.5`, `cursor-grok-4.5-high`, and
   `cursor-grok-4.6-high`. The list is built in and can become out of date.
-- All other IDs are paid models. They are allowed by default and can incur charges on your
-  Cursor account. This includes `auto`, all Grok 4.7 IDs, `-fast` variants, and other effort IDs.
+- Subswitch treats all other IDs as paid models and refuses them by default. This includes
+  `auto`, all Grok 4.7 IDs, `-fast` variants, and other effort IDs.
   Grok 4.7 has no base pool ID. Use an explicit model variant to select effort.
 - `subswitch models` shows the base pool IDs and the paid IDs in separate groups.
   The relay does not request the catalog for each turn.
@@ -1083,7 +1083,7 @@ for the scope of the check.
 | New chat | One inference run and one `mcp enable`, plus at most one `mcp list` |
 | Resume, including a tool result | One inference run, plus at most one `mcp list` |
 | `count_tokens` | None. SubSwitch returns a local estimate. |
-| Paid model refusal on `messages` (only with `allowPaidModels: false`) | None. SubSwitch returns a local 400. |
+| Paid model refusal on `messages` (default unless `allowPaidModels` is `true`) | None. Subswitch returns a local 400. |
 
 A successful `mcp list` check is shared and stays valid for 30 s. For a tool round trip,
 SubSwitch stops the first run after the tool call window. Claude Code executes the tools.
@@ -1182,11 +1182,10 @@ The relay keeps the first Cursor start values for `binaryPath`, `requestTimeoutM
 `maxConversationTokens`, `toolCallWindowMs`, `maxConversations`, `conversationIdleMs`, and `maxConcurrentRuns`.
 If you add the block again with a different value for one of these keys, the relay logs `config_restart_required`.
 
-To refuse paid model runs, set `providers.cursor.allowPaidModels` to `false`. No restart is necessary.
-The relay refuses paid runs for requests that use the new config after the reload. A file write alone
-does not apply the change. A request with an older config can still start or finish a paid run and
-incur charges. The paid model limit does not apply to `count_tokens`.
-If the Cursor block stays on, remove `allowPaidModels` to use the config default.
+Paid model runs need `providers.cursor.allowPaidModels: true`. No restart is necessary.
+To turn off paid runs, remove the key or set it to `false`. The change applies after the reload.
+A request with an older config can still start or finish a paid run and incur charges.
+The paid model limit does not apply to `count_tokens`.
 Without the block, Cursor stays off.
 
 SubSwitch resolves `agent`, then `cursor-agent`, on the relay's `PATH`, unless you set
@@ -1592,7 +1591,7 @@ All keys and their defaults:
 | `providers.kimi.maxAggregateBytes` | `67108864` (64 MiB) | Maximum total accumulated frame bytes for non-streaming response aggregation; exceeding this returns 502 |
 | `providers.cursor` | not set | **Opt-in block.** User config or `SUBSWITCH_CONFIG` only. Without the block, valid `cursor:` names get a local 400. |
 | `providers.cursor.binaryPath` | not set | Absolute path to the Cursor CLI. If unset, look for `agent`, then `cursor-agent`, on `PATH`. |
-| `providers.cursor.allowPaidModels` | `true` | Permit models outside the Cursor base pool. `false` refuses them with a local 400. |
+| `providers.cursor.allowPaidModels` | `false` | Set to `true` to permit models outside the Cursor base pool. The default gives a local 400. |
 | `providers.cursor.requestTimeoutMs` | `600000` (10 min) | Wall-clock limit per Cursor Messages request. |
 | `providers.cursor.streamIdleTimeoutMs` | `300000` (5 min) | Idle limit for a Cursor run. |
 | `providers.cursor.maxRunOutputTokens` | `32000` | Maximum estimated output tokens per run. This is not a hard CLI cap. |
@@ -1769,7 +1768,7 @@ subswitch models --json | jq .models[].id
   "cursor": {
     "qualifier": "cursor:",
     "active": false,
-    "allowPaidModels": true,
+    "allowPaidModels": false,
     "basePool": ["composer-2.5", "cursor-grok-4.5-high", "cursor-grok-4.6-high"]
   }
 }
@@ -1839,7 +1838,7 @@ Omit `triggers` to keep the default and support those releases.
 | --- | --- |
 | `qualifier` | `"cursor:"`. |
 | `active` | `true` when the config has a `providers.cursor` block. It does not report sign-in or CLI availability. |
-| `allowPaidModels` | The boolean value of `providers.cursor.allowPaidModels`. The default is `true`. |
+| `allowPaidModels` | The boolean value of `providers.cursor.allowPaidModels`. The default is `false`. |
 | `basePool` | The model IDs compiled into subswitch. This list is not a live Cursor catalog. |
 
 **Other JSON outputs**

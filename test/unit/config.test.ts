@@ -53,8 +53,14 @@ describe("Cursor paid model default", () => {
     readFile: () => JSON.stringify({ providers: { cursor } }),
   });
 
-  it("allows paid models for an empty Cursor block", () => {
+  it("accepts an empty Cursor block and defaults paid models to false", () => {
     const result = loadCursor({});
+    assert.ok(result.ok, result.ok ? "" : result.error.message);
+    assert.equal(result.value.config.providers.cursor.allowPaidModels, false);
+  });
+
+  it("keeps an explicit true", () => {
+    const result = loadCursor({ allowPaidModels: true });
     assert.ok(result.ok, result.ok ? "" : result.error.message);
     assert.equal(result.value.config.providers.cursor.allowPaidModels, true);
   });
