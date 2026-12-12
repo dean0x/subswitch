@@ -297,6 +297,21 @@ describe("Kimi registry entries", () => {
   });
 });
 
+describe("Astra registry", () => {
+  it("keeps the newest Astra family unique and older Astra pins exact (TP-37, TP-38)", () => {
+    const { table, ambiguousFamilies, reservedNameEntries } = buildRoutingTable(MODEL_REGISTRY, emptyAliases(), { cursorFamilies: true });
+    assert.deepEqual(ambiguousFamilies, []);
+    assert.deepEqual(reservedNameEntries, []);
+    for (const [name, id] of [["astra", "gpt-6.3-astra"], ["gpt-6.3-astra", "gpt-6.3-astra"],
+      ["gpt-6.2-astra", "gpt-6.2-astra"], ["gpt-6-astra", "gpt-6-astra"]]) {
+      for (const key of [name, `codex:${name}`]) {
+        assert.deepEqual(resolveModel(table, key), { kind: "resolved", target: { id, provider: "codex", family: "astra" } });
+      }
+    }
+    assert.equal(MODEL_REGISTRY.find(entry => entry.id === "gpt-6.3-astra")?.contextWindow, 1_050_000);
+  });
+});
+
 describe("Gemini registry", () => {
   it("adds gemini after codex, together and kimi", () => {
     assert.deepEqual(PROVIDER_IDS.slice(0, 4), ["codex", "together", "kimi", "gemini"]);
@@ -349,7 +364,7 @@ describe("routableModelCount", () => {
     // Update the literal — never the registry — when MODEL_REGISTRY changes.
     assert.equal(
       routableModelCount(MODEL_REGISTRY, "codex"),
-      8,
+       9,
       "update this literal when MODEL_REGISTRY changes",
     );
   });
@@ -750,7 +765,7 @@ describe("reasoningEffortsForModel", () => {
   });
 
   it("falls back to the default set for an id absent from the registry", () => {
-    assert.deepEqual(reasoningEffortsForModel(SYNTHETIC_REGISTRY, "gpt-9-nonexistent"), [...DEFAULT_REASONING_EFFORTS]);
+    assert.deepEqual(reasoningEffortsForModel(SYNTHETIC_REGISTRY, "gpt-9-nonexistent"), ["low", "medium", "high", "xhigh", "max"]);
   });
 
   it("declares the backend-wide effort set as the single vocabulary (avoids PF-014)", () => {

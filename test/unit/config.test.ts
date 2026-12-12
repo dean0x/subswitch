@@ -656,8 +656,8 @@ describe("Gemini config block", () => {
     }
   });
 
-  it("loads and reports Gemini aliases that collide with a Codex registry ID", t => {
-    const result = loadGemini({ aliases: { "gpt-6.2-astra": "gemini-4-hydrogen-low", worker: "gpt-6.2-astra" } });
+  it("loads and reports Gemini aliases that collide with a Codex registry ID (TP-117)", t => {
+    const result = loadGemini({ aliases: { "gpt-6.3-astra": "gemini-4-hydrogen-low", worker: "gpt-6.3-astra" } });
     assert.ok(result.ok, result.ok ? "" : result.error.message);
     const warnings: string[] = [], refusedStoreCalls: string[] = [];
     const deps = buildTestDeps(result.value.config, { log: (level, event) => {

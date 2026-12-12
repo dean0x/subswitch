@@ -1350,8 +1350,8 @@ sends it as `output_config.effort`, and subswitch forwards it as Responses
 `reasoning.effort`. The GPT-5.6 models and `gpt-5.5` retain the backend set:
 `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max` (Claude Code itself
 emits only the last five). The GPT-6 entries register `low`, `medium`, `high`, `xhigh`, and `max`:
-`gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6-astra`, `gpt-6-sol`, and `gpt-6-luna`.
-The registry excludes `none` and `minimal` for these entries.
+`gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6-astra`, `gpt-6-sol`, and `gpt-6-luna`.
+Unregistered Codex IDs also use these five efforts.
 The Codex leg drops an unsupported value with an `unsupported_effort_dropped` warning.
 The backend default then applies.
 Explicit `routes` targets instead reject an unsupported value with `unsupported_effort` at config load.
@@ -1428,8 +1428,8 @@ to run on the raw file first and why a refusal to start is the better failure.
 
 ### Routable set and aliases
 
-The **built-in model registry** includes eight active Codex IDs:
-`gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6-astra`, `gpt-6-sol`,
+The **built-in model registry** includes nine active Codex IDs:
+`gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6-astra`, `gpt-6-sol`,
 `gpt-6-luna` and `gpt-5.6-luna`. It also includes the six [Kimi models](#kimi-models).
 Without a `providers.kimi` block, a Kimi model name gets a local 400.
 The request does not go to Anthropic. Routing follows
@@ -1453,13 +1453,13 @@ A configured alias of the same name wins over a bare family. Exact model IDs sta
 The relay logs `alias_shadowed` when an exact ID takes precedence over an alias.
 If a Gemini alias targets an ID from another provider's registry, the alias stays on Gemini and the relay logs `alias_shadowed`.
 
-The Codex and Claude rows, except `terra`, match the
+The Codex rows other than `astra` and `terra`, and the Claude rows, match the
 [Codex catalog](https://learn.chatgpt.com/docs/models) and [Claude catalog](https://platform.claude.com/docs/en/models/overview) as of 2026-11-18.
 
 | Client | Agent model | Default upstream model |
 | --- | --- | --- |
 | Claude Code | `sol` | `gpt-6.2-sol` |
-| Claude Code | `astra` | `gpt-6.2-astra` |
+| Claude Code | `astra` | `gpt-6.3-astra` |
 | Claude Code | `luna` | `gpt-6-luna` |
 | Claude Code | `terra` | `gpt-6.1-terra` |
 | Claude Code | `kimi` | `k3.1-pro` |
@@ -1471,6 +1471,10 @@ The Codex and Claude rows, except `terra`, match the
 | Codex (Claude routing enabled) | `opus` | `claude-opus-5-5` |
 | Codex (Claude routing enabled) | `fable` | `claude-fable-5-2` |
 | Codex (Claude routing enabled) | `haiku` | `claude-haiku-5-5` |
+
+Both `astra` and `codex:astra` select `gpt-6.3-astra` by default.
+OpenAI documents Codex CLI 0.177.1 or later for Astra 6.3.
+Use the full ID to pin Astra 6.2 or GPT-6 Astra.
 
 Both `terra` and `codex:terra` select `gpt-6.1-terra` by default.
 On 2026-12-06, the relay sent its default user agent, `codex_cli_rs/0.144.6`.

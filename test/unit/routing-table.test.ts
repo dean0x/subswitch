@@ -72,7 +72,7 @@ const buildTable = (
 describe("F2 — family alias resolution", () => {
   for (const [family, id, defaultId] of [
     ["sol", "gpt-6.2-sol", "gpt-6.2-sol"],
-    ["astra", "gpt-6.2-astra", "gpt-6.2-astra"],
+    ["astra", "gpt-6.2-astra", "gpt-6.3-astra"],
     ["terra", "gpt-6.1-terra", "gpt-6.1-terra"],
   ] as const) {
     it(`resolves ${family} and its qualified family to ${defaultId}`, () => {
@@ -99,7 +99,7 @@ describe("F2 — family alias resolution", () => {
     const { table } = buildRoutingTable(MODEL_REGISTRY, NO_ALIASES);
     for (const [name, expected] of [
       ["gpt-6-astra", "gpt-6-astra"], ["codex:gpt-6-astra", "gpt-6-astra"],
-      ["astra", "gpt-6.2-astra"], ["codex:astra", "gpt-6.2-astra"],
+      ["astra", "gpt-6.3-astra"], ["codex:astra", "gpt-6.3-astra"],
     ] as const) {
       const resolution = resolveModel(table, name);
       assert.equal(resolution.kind, "resolved", name);
@@ -277,11 +277,11 @@ describe("alias upgrade compatibility", () => {
     }
   });
 
-  it("keeps both exact pins and the Gemini route when a registry adds Astra", () => {
+  it("keeps the Gemini alias target and gives the exact pin to Codex (TP-117)", () => {
     const astra = "gpt-6.3-astra";
     const aliases = { ...emptyAliases(), gemini: { [astra]: "gemini-4-hydrogen-low", worker: astra, hydrogen: "gemini-4-hydrogen-low" } };
-    const original = buildRoutingTable(MODEL_REGISTRY, aliases);
-    const upgraded = buildRoutingTable([...MODEL_REGISTRY, entry(astra, { family: "astra", gen: [6, 3] })], aliases);
+    const original = buildRoutingTable(MODEL_REGISTRY.filter(({ id }) => id !== astra), aliases);
+    const upgraded = buildRoutingTable(MODEL_REGISTRY, aliases);
     for (const name of ["worker", "gemini:worker"]) {
       assert.deepEqual(resolveModel(original.table, name), { kind: "resolved", target: { id: astra, provider: "gemini" } });
       assert.deepEqual(resolveModel(upgraded.table, name), resolveModel(original.table, name));

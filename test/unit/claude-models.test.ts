@@ -83,7 +83,7 @@ describe("isOpenaiModelName", () => {
 
 describe("validClaudeAlias", () => {
   it("reserves Astra family names for OpenAI routing, including variants", () => {
-    for (const name of ["astra", "ASTRA", "astra[1m]"]) assert.equal(validClaudeAlias(name, "claude-sonnet-5"), false);
+    for (const name of ["astra", "ASTRA", "astra[1m]", "gpt-6.3-astra"]) assert.equal(validClaudeAlias(name, "claude-sonnet-5"), false);
   });
 
   it("rejects every registry id and family as an alias key and as an alias target", () => {

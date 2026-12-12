@@ -208,12 +208,15 @@ describe("CLI models --json", () => {
     };
     const astra = parsed.models.find((model) => model.id === "gpt-6-astra");
     assert.ok(astra !== undefined, "models must include gpt-6-astra");
-    const latestAstra = parsed.models.find((model) => model.id === "gpt-6.2-astra");
+    const latestAstra = parsed.models.find((model) => model.id === "gpt-6.3-astra");
     assert.ok(
       latestAstra?.aliases?.some((alias) => alias.name === "astra"),
-      "gpt-6.2-astra must carry its derived 'astra' family alias",
+      "gpt-6.3-astra must carry its derived 'astra' family alias",
     );
     assert.equal(astra.aliases?.some((alias) => alias.name === "astra"), false);
+    assert.ok(latestAstra);
+    assert.deepEqual(Object.keys(latestAstra).sort(), Object.keys(astra).sort());
+    assert.equal(Object.hasOwn(latestAstra, "contextWindow"), false);
     // Keep the single-element generation tuple covered for the older exact ID.
     assert.deepEqual(astra.gen, [6], "gen for gpt-6-astra must be [6]");
     // The registry's narrowed effort vocabulary must reach the machine-readable registry:
@@ -230,7 +233,7 @@ describe("CLI models --json", () => {
     const parsed = JSON.parse(result.stdout) as {
       models: Array<{ id: string; gen?: number[]; aliases?: Array<{ name: string }>; reasoningEfforts?: string[] }>;
     };
-    for (const [id, family, gen] of [["gpt-6.2-sol", "sol", [6, 2]], ["gpt-6.2-astra", "astra", [6, 2]], ["gpt-6-luna", "luna", [6]]] as const) {
+    for (const [id, family, gen] of [["gpt-6.2-sol", "sol", [6, 2]], ["gpt-6.3-astra", "astra", [6, 3]], ["gpt-6-luna", "luna", [6]]] as const) {
       const model = parsed.models.find((m) => m.id === id);
       assert.ok(model !== undefined, `models must include ${id}`);
       assert.ok(model.aliases?.some((alias) => alias.name === family), `${id} must carry the derived '${family}' alias`);
@@ -391,7 +394,7 @@ describe("CLI models --json", () => {
       { source: "claude-sonnet-5-5", kind: "primary", claudeModel: null, enabled: true, triggers: ["limit"],
         targets: [], status: "invalid", reason: "provider_inactive" },
       { source: "claude-haiku-5-5", kind: "target", claudeModel: null, enabled: true, triggers: [],
-        targets: [{ provider: "codex", id: "gpt-6.2-astra", metered: false }], status: "on", reason: "ok" },
+        targets: [{ provider: "codex", id: "gpt-6.3-astra", metered: false }], status: "on", reason: "ok" },
       { source: "claude-opus-5-5", kind: "primary", claudeModel: null, enabled: true, triggers: ["limit"],
         targets: [{ provider: "together", id: "fixture/model", metered: true }, { provider: "codex", id: "gpt-6.2-sol", metered: false }],
         status: "on", reason: "ok" },

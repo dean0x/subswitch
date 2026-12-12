@@ -4,7 +4,7 @@ import { KIMI_MODELS } from "./kimi-models.js";
 import { CURSOR_FAMILIES, CURSOR_FAMILY_WINNERS, CURSOR_MODEL_QUALIFIER, isCursorModelId, resolveCursorModelId } from "./cursor-models.js";
 import { CURSOR_ERRORS } from "./cursor-errors.js";
 import { GEMINI_MODELS, GEMINI_TIERS } from "./gemini-models.js";
-import { DEFAULT_REASONING_EFFORTS } from "./effort.js";
+import { DEFAULT_REASONING_EFFORTS, EFFORTS } from "./effort.js";
 import { compareGen } from "./model-gen.js";
 
 export { DEFAULT_REASONING_EFFORTS, compareGen };
@@ -50,6 +50,7 @@ export interface ModelEntry {
    */
   readonly family?: string;
   readonly gen: readonly number[];
+  readonly contextWindow?: number;
   /** Optional model-specific set of accepted Responses reasoning efforts. */
   readonly reasoningEfforts?: readonly string[];
   /** Preview models are excluded from alias derivation but still routable by exact id. */
@@ -160,6 +161,16 @@ export type ModelResolution =
  * The provider determines if the model still accepts requests.
  */
 export const MODEL_REGISTRY: readonly ModelEntry[] = [
+  // https://developers.openai.com/api/docs/models/gpt-6.3-astra (checked 2026-12-12).
+  // Astra has 1,050,000 context and 128,000 max output tokens. The Codex default context is 272,000.
+  {
+    id: "gpt-6.3-astra",
+    provider: "codex",
+    family: "astra",
+    gen: [6, 3],
+    contextWindow: 1_050_000,
+    reasoningEfforts: EFFORTS,
+  },
   // Checked 2026-11-18. Both models have 1,050,000 context and 128,000 max output tokens.
   // https://developers.openai.com/api/docs/models/gpt-6.2-sol
   // https://developers.openai.com/api/docs/models/gpt-6.2-astra
@@ -276,22 +287,20 @@ const DEFAULT_REASONING_EFFORT_SET: ReadonlySet<string> = new Set(DEFAULT_REASON
 /**
  * The accepted effort vocabulary for one model.
  *
- * TOTAL: returns the entry's own `reasoningEfforts` when it declares one, otherwise
- * `DEFAULT_REASONING_EFFORTS`. Never returns undefined, so the caller makes a single
- * positive membership test rather than branching between two authorities.
+ * Use the entry's `reasoningEfforts` if it has one. Known entries without a list
+ * keep the backend defaults. An unregistered ID accepts only the shared effort axis.
  *
  * @param registry Model registry (pass MODEL_REGISTRY in production).
  * @param model    MUST be the CANONICAL registry id, never an alias or family name.
- *                 An alias misses the `find` and falls back to the default set, which
- *                 silently WIDENS validation for a model that declares a narrower one
- *                 (e.g. `astra` would accept `none`, which `gpt-6-astra` rejects).
- *                 `handleMessages` in codex-handler.ts substitutes the canonical id before
- *                 calling translateRequest, which guarantees this precondition. (applies ADR-007)
+ *                 `handleMessages` in codex-handler.ts passes the canonical ID to translateRequest.
  */
 export const reasoningEffortsForModel = (
   registry: readonly ModelEntry[],
   model: string,
-): readonly string[] => registry.find((entry) => entry.id === model)?.reasoningEfforts ?? DEFAULT_REASONING_EFFORTS;
+): readonly string[] => {
+  const entry = registry.find((row) => row.id === model);
+  return entry === undefined ? EFFORTS : entry.reasoningEfforts ?? DEFAULT_REASONING_EFFORTS;
+};
 
 // ---------------------------------------------------------------------------
 // Anthropic-leg model names

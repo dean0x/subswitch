@@ -235,7 +235,7 @@ describe("buildRedirectTable", () => {
     assert.deepEqual(table.uncatalogued, []);
 
     const withVariant = tableFor({ [source]: { target: "codex:sol" }, [variant]: { target: "codex:astra" } });
-    assert.equal(targetFor(withVariant, variant).id, "gpt-6.2-astra");
+    assert.equal(targetFor(withVariant, variant).id, "gpt-6.3-astra");
     assert.deepEqual(withVariant.uncatalogued, [variant]);
   });
 
@@ -507,7 +507,7 @@ describe("named redirect table", () => {
       { kind: "primary", source: "review", marker: "review->anthropic", claudeModel: source, triggers: ["limit"],
         fallbacks: [{ provider: "codex", id: "gpt-6.2-sol", metered: false, marker: "review->codex:gpt-6.2-sol" }] },
       { kind: "primary", source: "research", marker: "research->anthropic", claudeModel: source, triggers: ["limit"],
-        fallbacks: [{ provider: "codex", id: "gpt-6.2-astra", metered: false, marker: "research->codex:gpt-6.2-astra" }] },
+        fallbacks: [{ provider: "codex", id: "gpt-6.3-astra", metered: false, marker: "research->codex:gpt-6.3-astra" }] },
     ]);
   });
 
