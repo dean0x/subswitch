@@ -260,6 +260,26 @@ describe("Together qualified resolution", () => {
 });
 
 describe("Cursor qualified routing", () => {
+  it("excludes Cursor rows and aliases by provider without hiding a shared native ID", () => {
+    const shared = "gpt-6.3-astra";
+    const { table } = buildRoutingTable([
+      { id: shared, provider: "cursor", gen: [6, 3] },
+      { id: shared, provider: "codex", gen: [6, 3] },
+      { id: "cursor-only-fixture", provider: "cursor", gen: [1] },
+    ], { ...emptyAliases(), cursor: { "fixture-alias": shared } });
+    assert.deepEqual([...table.byId], [[shared, "codex"]]);
+    assert.equal(table.byAlias.has("fixture-alias"), false);
+    assert.ok([...table.byAlias.values()].every(({ provider }) => provider !== "cursor"));
+  });
+
+  it("keeps bare Claude names on Anthropic but permits their Cursor-qualified spelling", () => {
+    const { table } = buildRoutingTable(MODEL_REGISTRY, emptyAliases());
+    for (const name of ["opus", "sonnet", "haiku", "fable", "best", "inherit", "claude-opus-5-5"]) {
+      assert.equal(decideRoute("POST", "/v1/messages", resolveModel(table, name)).kind, "anthropic");
+      const qualified = decideRoute("POST", "/v1/messages", resolveModel(table, `cursor:${name}`));
+      assert.ok(qualified.kind === "provider" && qualified.provider === "cursor");
+    }
+  });
   const { table } = buildTable(MODEL_REGISTRY, { "cursor:bad/id": "gpt-6.2-sol" });
 
   it("requires the qualifier for a base pool model", () => {

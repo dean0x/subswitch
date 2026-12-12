@@ -191,6 +191,8 @@ describe("per-rule redirect resolution", () => {
     { code: "provider_inactive", rule: { target: "kimi:kimi-for-coding" }, message: "target provider is inactive" },
     { code: "fallback_unsupported", rule: primary("cursor:composer-2.5"), message: "target does not support fallback", fallbackIndex: 0 },
     { code: "redirect_unsupported", rule: { target: "cursor:composer-2.5" }, message: "target provider does not accept redirects" },
+    { code: "fallback_unsupported", rule: primary("cursor:gpt-6.3-astra"), message: "target does not support fallback", fallbackIndex: 0 },
+    { code: "redirect_unsupported", rule: { target: "cursor:gpt-6.3-astra" }, message: "target provider does not accept redirects" },
     { code: "metered_opt_in_required", rule: primary("codex:sol", "together:fixture/model"), message: "target requires metered:true", fallbackIndex: 1 },
     { code: "duplicate_target", rule: primary("codex:sol", "codex:gpt-6.2-sol"), message: "duplicate fallback target", fallbackIndex: 1 },
   ];

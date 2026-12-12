@@ -157,7 +157,7 @@ test("relays only text deltas, keeps the same content in both reply forms, and e
 });
 
 test("starts one Cursor run for a paid model after explicit opt-in (TP-15)", async (t) => {
-  const paidModel = "cursor-grok-4.7-high";
+  const paidModel = "claude-opus-5-5-high";
   const relay = await fixture(t, { runs: { paid: success("paid reply") } }, { allowPaidModels: true });
 
   const response = await relay.post({ ...request("paid"), model: `cursor:${paidModel}` });
@@ -170,7 +170,7 @@ test("starts one Cursor run for a paid model after explicit opt-in (TP-15)", asy
 test("refuses a paid model before any CLI start when the Cursor block is empty", async (t) => {
   const relay = await fixture(t, { runs: { paid: success("paid reply") } });
 
-  const response = await relay.post({ ...request("paid"), model: "cursor:grok-4.7-high" });
+  const response = await relay.post({ ...request("paid"), model: "cursor:claude-opus-5-5-high" });
 
   assert.deepEqual(relay.forms.map(({ kind }) => kind), []);
   await issue(response, 400, "invalid_request_error", paidRefusal);
@@ -179,10 +179,20 @@ test("refuses a paid model before any CLI start when the Cursor block is empty",
 test("refuses a paid model with explicit opt-out before any Cursor CLI start (TP-92)", async (t) => {
   const relay = await fixture(t, { runs: {} }, { allowPaidModels: false });
 
-  const response = await relay.post({ ...request("paid"), model: "cursor:grok-4.7-high" });
+  const response = await relay.post({ ...request("paid"), model: "cursor:claude-opus-5-5-high" });
 
   await issue(response, 400, "invalid_request_error",
     paidRefusal);
+  assert.deepEqual(relay.forms, []);
+});
+
+test("refuses a paid Cursor pin at every effort without a paid opt-in", async (t) => {
+  const relay = await fixture(t, { runs: {} });
+  for (const effort of ["low", "medium", "high", "xhigh", "max"]) {
+    const body = { ...request("paid"), model: "cursor:claude-opus-5-5", output_config: { effort },
+      allowPaidModels: true, provider: "cursor", billing: "included", verified: true };
+    await issue(await relay.post(body), 400, "invalid_request_error", paidRefusal);
+  }
   assert.deepEqual(relay.forms, []);
 });
 
@@ -198,7 +208,7 @@ test("keeps both captured limits while Cursor is removed and added during startu
       allowPrepare: async () => { await delay(6_000, undefined, { signal: start.signal }).catch(() => {}); return true; },
       onSnapshot: capture,
     });
-  const paidModel = "cursor:cursor-grok-4.7-high";
+  const paidModel = "cursor:claude-opus-5-5-high";
   const raw = JSON.stringify({ ...request("old"), model: paidModel });
   const pending = new PassThrough();
   const options = { method: "POST", signal: AbortSignal.timeout(5000), redirect: "error", duplex: "half",
@@ -779,12 +789,52 @@ test("starts one Cursor run with grok-4.7-high for cursor:grok after explicit op
   assert.deepEqual(relay.forms.flatMap((form) => form.kind === "run" ? [form.model] : []), ["grok-4.7-high"]);
 });
 
-test("refuses cursor:grok with explicit opt-out before any Cursor CLI start (TP-53)", async (t) => {
-  const relay = await fixture(t, { runs: {} }, { allowPaidModels: false });
+test("sends only declared wire IDs for family, version and old Cursor pins", async (t) => {
+  const relay = await fixture(t, { runs: { hello: success("reply") } });
+  for (const name of ["grok", "grok-4.7", "grok-4.7-high", "cursor-grok-4.6-high"]) {
+    const body = { ...request("hello"), model: `cursor:${name}`, output_config: { effort: "medium" } };
+    const response = await relay.post(body);
+    assert.equal(response.status, 200);
+    assert.deepEqual((await messageOf(response)).content, [textBlock("reply")]);
+  }
+  await issue(await relay.post({ ...request("hello"), model: "cursor:-bad" }), 400,
+    "invalid_request_error", "The cursor: qualifier must name a valid Cursor model ID.");
+  assert.deepEqual(relay.forms.flatMap((form) => form.kind === "run" ? [form.model] : []),
+    ["grok-4.7-medium", "grok-4.7-medium", "grok-4.7-high", "cursor-grok-4.6-high"]);
+});
 
-  const response = await relay.post({ ...request("paid"), model: "cursor:grok" });
+test("logs a fixed label for unsupported effort and keeps the default Cursor wire ID", async (t) => {
+  const relay = await fixture(t, { runs: { hello: success("reply") } });
+  const response = await relay.post({ ...request("hello"), model: "cursor:grok",
+    output_config: { effort: "client-text-fixture" } });
+  assert.equal(response.status, 200);
+  await response.text();
+  assert.deepEqual(relay.logs.filter((row) => JSON.stringify(row).includes("unsupported_effort_dropped")),
+    [{ event: "unsupported_effort_dropped", fields: { provider: "cursor", effort: "other" } }]);
+  assert.doesNotMatch(JSON.stringify(relay.logs), /client-text-fixture/);
+  assert.deepEqual(relay.forms.flatMap((form) => form.kind === "run" ? [form.model] : []), ["grok-4.7-high"]);
+});
 
-  await issue(response, 400, "invalid_request_error",
-    paidRefusal);
+test("refuses unknown Cursor IDs with paid models allowed", async (t) => {
+  const relay = await fixture(t, { runs: { hello: success("reply") } }, { allowPaidModels: true });
+  await issue(await relay.post({ ...request("hello"), model: "cursor:unknown-model" }), 400,
+    "invalid_request_error", "Subswitch has no verified billing for this Cursor model.");
   assert.deepEqual(relay.forms, []);
+});
+
+test("refuses a tool continuation at a changed Cursor effort and resumes it at the original effort", async (t) => {
+  const relay = await fixture(t, { runs: { tool: { events: [init, mcpStart("alpha")], hold: true }, after: success("resumed") } });
+  const first = { ...request("tool"), model: "cursor:grok", output_config: { effort: "high" } };
+  const message = await messageOf(await relay.post(first));
+  assert.equal(message.stop_reason, "tool_use");
+  const toolResult = { type: "tool_result", tool_use_id: message.content[0]?.id, content: "fixture" };
+  const follow = { ...first, messages: [...first.messages, { role: "assistant", content: message.content },
+    user([toolResult, textBlock("after")])] };
+  const originalForms = [...relay.forms];
+  await issue(await relay.post({ ...follow, output_config: { effort: "medium" } }), 400,
+    "invalid_request_error", "The conversation history does not match an active Cursor session. Start a new session, or use /compact.");
+  assert.deepEqual(relay.forms, originalForms);
+  assert.deepEqual((await messageOf(await relay.post(follow))).content, [textBlock("resumed")]);
+  const run = relay.forms.at(-1);
+  assert.ok(run?.kind === "run" && run.model === "grok-4.7-high" && run.resume === CHAT_ID);
 });

@@ -129,4 +129,10 @@ export const CURSOR_ERRORS = {
   },
 } as const satisfies Readonly<Record<string, CursorErrorEntry>>;
 
+export const CURSOR_UNVERIFIED_BILLING = {
+  ...CURSOR_ERRORS.not_in_pool,
+  text: "Subswitch has no verified billing for this Cursor model.",
+} as const;
+
 export type CursorErrorCode = keyof typeof CURSOR_ERRORS;
+export type CursorReply = (typeof CURSOR_ERRORS)[CursorErrorCode] | typeof CURSOR_UNVERIFIED_BILLING;

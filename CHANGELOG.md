@@ -33,8 +33,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- An empty `providers.cursor` block allows only Cursor base-pool models. To use paid
-  Cursor models, set `providers.cursor.allowPaidModels` to `true`.
+- An empty `providers.cursor` block allows verified base-pool models, including Grok 4.7.
+  Set `providers.cursor.allowPaidModels` to `true` to permit verified paid models.
+  Unknown models always get a local 400.
+- `cursor:grok` selects the latest included Grok version. Set `output_config.effort`
+  to choose an effort. Exact effort IDs still use the same CLI IDs.
 - `subswitch models` shows the six Together models, then the `together:<model-id>`
   pass-through line with the output cap.
 - A `providers.together.aliases` target must be one of the six registered Together

@@ -3,27 +3,28 @@ import { AnthropicRequestSchema, type AnthropicRequest, type AnthropicTool } fro
 import { estimateTokens } from "./codex-request.js";
 import type { CursorProviderConfig } from "./config.js";
 import { CURSOR_MAX_PROMPT_ECHO_BYTES } from "./cursor-contract.js";
-import { CURSOR_ERRORS, type CursorErrorCode } from "./cursor-errors.js";
+import { CURSOR_ERRORS, CURSOR_UNVERIFIED_BILLING, type CursorReply } from "./cursor-errors.js";
 import type { CursorResumeTurn } from "./cursor-history.js";
-import { CURSOR_POOL_MODEL_IDS } from "./cursor-models.js";
+import { cursorBillingState, cursorModelLookups, type CursorModelLookups } from "./cursor-models.js";
+import { selectEffortId, type Effort } from "./effort.js";
 import { err, ok, type Result } from "./result.js";
 
 const MAX_TOOL_RESULT_BYTES = 1 * 1024 * 1024;
 
-// Project only fields used by Cursor. Sampling, thinking and effort do not reach the CLI.
+// Project only fields used by Cursor. Effort selects a declared CLI ID.
 const cursorRequestSchema = AnthropicRequestSchema.pick({
   model: true, messages: true, system: true, tools: true, stream: true,
 }).strip().extend({
   max_tokens: z.int().positive(),
   tool_choice: z.object({ type: z.enum(["tool", "any", "none", "auto"]) }).optional(),
   stop_sequences: z.unknown().optional(),
+  output_config: z.object({ effort: z.unknown().optional() }).optional(),
 });
-
-type CursorReply = (typeof CURSOR_ERRORS)[CursorErrorCode];
 type RequestLimits = Pick<CursorProviderConfig, "allowPaidModels" | "maxRunOutputTokens">;
 
 interface PreparedCursorRequest {
   readonly model: string;
+  readonly droppedEffort?: Effort | "other";
   readonly messages: readonly AnthropicRequest["messages"][number][];
   readonly system: AnthropicRequest["system"];
   readonly tools: readonly AnthropicTool[];
@@ -58,14 +59,19 @@ const unsupportedMedia = (messages: PreparedCursorRequest["messages"]) => {
   return undefined;
 };
 
-/** Pass the canonical CLI model ID from the router, without the qualifier. */
+/** Map a resolved version or exact pin to its final CLI ID before the billing check. */
 export const prepareCursorRequest = (
-  parsedBody: unknown, canonicalModel: string, limits: RequestLimits,
+  parsedBody: unknown, canonicalModel: string, limits: RequestLimits, catalog: CursorModelLookups = cursorModelLookups,
 ): Result<PreparedCursorRequest, CursorReply> => {
-  if (!limits.allowPaidModels && !CURSOR_POOL_MODEL_IDS.has(canonicalModel)) return err(CURSOR_ERRORS.not_in_pool);
   const parsed = cursorRequestSchema.safeParse(parsedBody);
   if (!parsed.success) return err(CURSOR_ERRORS.invalid_request);
   const { data } = parsed;
+  const version = catalog.version(canonicalModel);
+  const selected = version === undefined ? { id: canonicalModel, dropped: undefined }
+    : selectEffortId(version.efforts, version.defaultId, data.output_config?.effort);
+  const billing = cursorBillingState(catalog.billing(selected.id));
+  if (billing === "unverified") return err(CURSOR_UNVERIFIED_BILLING);
+  if (billing === "paid-only" && limits.allowPaidModels !== true) return err(CURSOR_ERRORS.not_in_pool);
   if (data.stop_sequences !== undefined) return err(CURSOR_ERRORS.stop_sequences_unsupported);
   const choice = data.tool_choice?.type;
   if (choice === "tool" || choice === "any") return err(CURSOR_ERRORS.forced_tool_choice);
@@ -74,7 +80,8 @@ export const prepareCursorRequest = (
   if (media === "document") return err(CURSOR_ERRORS.document_unsupported);
 
   return ok({
-    model: canonicalModel, messages: data.messages, system: data.system,
+    model: selected.id, ...(selected.dropped === undefined ? {} : { droppedEffort: selected.dropped }),
+    messages: data.messages, system: data.system,
     tools: choice === "none" ? [] : (data.tools ?? []), wantStream: data.stream === true,
     maxOutputTokens: Math.min(data.max_tokens, limits.maxRunOutputTokens),
   });

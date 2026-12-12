@@ -10,7 +10,7 @@ import { err, ok } from "../../src/result.js";
 const binaryPath = "/fixture/canonical/fake-cursor-agent";
 const neutralCwd = "/fixture/state/cursor-cwd";
 const cliConfigDir = "/fixture/state/cursor-config/3000/cli";
-const catalog = "Available models\n\ncomposer-2.5 - ​Fixture label\ncursor-grok-4.7-high - Fixture label\n\nTip: fixture tip\n";
+const catalog = "Available models\n\ncomposer-2.5 - ​Fixture label\nclaude-opus-5-5-high - Fixture label\nunknown-model - Fixture label\n\nTip: fixture tip\n";
 const replies = { "--version": "2026.11.9-build Fixture account\n", status: "Logged in\n", models: catalog };
 
 type Replies = Readonly<Record<string, string | null>>;
@@ -131,22 +131,22 @@ for (const [fault, text] of [["binary_missing", /providers\.cursor\.binaryPath/]
 
 it("reports a paid pin as info and leaves the three exact base pool pins alone (TP-93)", async () => {
   const { cursorRunner } = fixture();
-  const { code, report } = await examine(cursorRunner, { cursor: { allowPaidModels: true } }, ["cursor:grok-4.7-high", "cursor:composer-2.5",
+  const { code, report } = await examine(cursorRunner, { cursor: { allowPaidModels: true } }, ["cursor:claude-opus-5-5-high", "cursor:composer-2.5",
     "cursor:cursor-grok-4.5-high", "cursor:cursor-grok-4.6-high"]);
-  assert.match(report, /agent model: +info .*cursor:grok-4\.7-high" is outside the Cursor base pool and can incur charges on your Cursor account\n/);
+  assert.match(report, /agent model: +info .*cursor:claude-opus-5-5-high" is outside the Cursor base pool and can incur charges on your Cursor account\n/);
   assert.doesNotMatch(report, /agent-[123]\.md/);
   assert.equal(code, 0);
 });
 
 it("does not report charges for a paid pin with explicit opt-out (TP-100)", async () => {
   const { cursorRunner } = fixture();
-  const { report } = await examine(cursorRunner, { cursor: { allowPaidModels: false } }, ["cursor:grok-4.7-high"]);
+  const { report } = await examine(cursorRunner, { cursor: { allowPaidModels: false } }, ["cursor:claude-opus-5-5-high"]);
   assert.doesNotMatch(report, /agent model:/);
 });
 
 it("does not report charges for a paid pin without a Cursor block (TP-100)", async () => {
   const { cursorRunner } = fixture();
-  const { report } = await examine(cursorRunner, {}, ["cursor:grok-4.7-high"]);
+  const { report } = await examine(cursorRunner, {}, ["cursor:claude-opus-5-5-high"]);
   assert.match(report, /agent model: +info .*provider is not configured/);
   assert.doesNotMatch(report, /can incur charges/);
 });
@@ -158,9 +158,13 @@ it("gives no paid-model finding for an agent pinned to cursor:composer (TP-48)",
   assert.equal(code, 0);
 });
 
-it("reports the cursor:grok short name as a paid pin with an info finding (TP-53)", async () => {
+it("counts only verified paid CLI IDs and checks pins at their default wire ID", async () => {
   const { cursorRunner } = fixture();
-  const { code, report } = await examine(cursorRunner, { cursor: { allowPaidModels: true } }, ["cursor:grok"]);
-  assert.match(report, /agent model: +info .*cursor:grok" is outside the Cursor base pool and can incur charges on your Cursor account\n/);
+  const { code, report } = await examine(cursorRunner, { cursor: { allowPaidModels: true } },
+    ["cursor:grok", "cursor:claude-opus-5-5", "cursor:unknown-model"]);
+  assert.match(report, /cursor paid models: +enabled \(1 paid available\)/);
+  assert.doesNotMatch(report, /agent-0\.md/);
+  assert.match(report, /"cursor:claude-opus-5-5" is outside the Cursor base pool and can incur charges/);
+  assert.match(report, /"cursor:unknown-model" has no verified Cursor billing and cannot run/);
   assert.equal(code, 0);
 });

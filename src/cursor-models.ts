@@ -140,8 +140,27 @@ export const CURSOR_POOL_MODEL_IDS: ReadonlySet<string> = new Set(
   [...byCliId].filter(([, record]) => isCursorPoolBilling(record)).map(([id]) => id),
 );
 
-// Fixed short names after `cursor:`: exact, case-sensitive.
-export const CURSOR_SHORT_NAMES: ReadonlyMap<string, string> = new Map([
-  ["composer", "composer-2.5"],
-  ["grok", "grok-4.7-high"],
-]);
+const versions = new Map(CURSOR_FAMILIES.map((version) => [version.id, version]));
+export const CURSOR_FAMILY_WINNERS = selectCursorFamilyWinners(CURSOR_FAMILIES);
+
+export const resolveCursorModelId = (name: string, families = CURSOR_FAMILY_WINNERS): string =>
+  families.get(name)?.id ?? name;
+
+export interface CursorModelLookups {
+  readonly version: (id: string) => Pick<CursorVersion, "defaultId" | "efforts"> | undefined;
+  readonly billing: typeof cursorBilling;
+}
+
+export const cursorModelLookups: CursorModelLookups = {
+  version: (id) => versions.get(id),
+  billing: cursorBilling,
+};
+
+/** Classify a final CLI ID. Unknown and unverified IDs do not qualify as paid IDs. */
+export const cursorBillingState = (record: CursorBillingRecord | undefined): "pool" | "paid-only" | "unverified" => {
+  if (isCursorPoolBilling(record)) return "pool";
+  return record?.verified === true && record.billing === "paid-only" ? "paid-only" : "unverified";
+};
+
+/** Use the default CLI ID for policy reports that have no request effort. */
+export const cursorDefaultId = (id: string): string => versions.get(id)?.defaultId ?? id;

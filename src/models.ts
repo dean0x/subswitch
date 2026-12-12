@@ -1,7 +1,7 @@
 // Model registry and resolver for subswitch.
 import { isTogetherModelId, TOGETHER_MODELS } from "./together-models.js";
 import { KIMI_MODELS } from "./kimi-models.js";
-import { CURSOR_MODEL_QUALIFIER, CURSOR_SHORT_NAMES, isCursorModelId } from "./cursor-models.js";
+import { CURSOR_MODEL_QUALIFIER, isCursorModelId, resolveCursorModelId } from "./cursor-models.js";
 import { CURSOR_ERRORS } from "./cursor-errors.js";
 import { GEMINI_FAMILY_BY_ID, GEMINI_MODELS } from "./gemini-models.js";
 import { DEFAULT_REASONING_EFFORTS } from "./effort.js";
@@ -479,6 +479,7 @@ const collectAliasDeclarations = (
   const bound = new Set<string>();
 
   for (const provider of PROVIDER_IDS) {
+    if (provider === "cursor") continue;
     const providerAliases = aliasesByProvider[provider];
     for (const alias of Object.keys(providerAliases)) {
       if (!Object.hasOwn(providerAliases, alias)) continue;
@@ -511,14 +512,15 @@ const collectAliasDeclarations = (
  * a provider is configured — gating on credentials would turn a 401 "run codex login"
  * into an opaque 404, collapsing two distinguishable failure modes into one.
  *
- * @param registry        Model registry (pass MODEL_REGISTRY in production).
+ * @param entries         Model registry (pass MODEL_REGISTRY in production).
  * @param aliasesByProvider Per-provider alias maps. Required key for every ProviderId
  *                          so the type system enforces completeness when providers are added.
  */
 export const buildRoutingTable = (
-  registry: readonly ModelEntry[],
+  entries: readonly ModelEntry[],
   aliasesByProvider: AliasesByProvider,
 ): RoutingTableBuild => {
+  const registry = entries.filter(({ provider }) => provider !== "cursor");
   // --- 1. Registry self-check ---
   // Report reserved ids and families. Only qualified lookups expose those names.
   // Also report efforts outside DEFAULT_REASONING_EFFORTS. A model can only narrow that set.
@@ -687,8 +689,8 @@ export const invalidQualifiedModelError = (name: string | undefined) => {
  * The server uses this resolver when no model redirect matches.
  * The router accepts the result and does not match model names.
  *
- * The Cursor qualifier owns its namespace. It does not use registry ids or aliases. A fixed Cursor short name
- * (CURSOR_SHORT_NAMES) maps to its target id before the Cursor id check.
+ * The Cursor qualifier owns its namespace. It does not use registry IDs or aliases.
+ * A Cursor family maps to its newest included version before the ID check.
  * For all other model names, resolution follows these rules:
  *
  * 1. Exact id in byId → resolved. Canonical ids ALWAYS win; no alias can hijack one.
@@ -705,7 +707,7 @@ export const invalidQualifiedModelError = (name: string | undefined) => {
 export const resolveModel = (table: RoutingTable, name: string): ModelResolution => {
   if (name.startsWith(CURSOR_MODEL_QUALIFIER)) {
     const typed = name.slice(CURSOR_MODEL_QUALIFIER.length);
-    const id = CURSOR_SHORT_NAMES.get(typed) ?? typed;
+    const id = resolveCursorModelId(typed);
     if (!isCursorModelId(id)) return { kind: "invalid_qualified" };
     return { kind: "resolved", target: { id, provider: "cursor" } };
   }

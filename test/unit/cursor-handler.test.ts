@@ -35,12 +35,36 @@ const sizedResult = (bytes: number): CursorResumeTurn => {
 const OVER_CAP = "The request exceeds a Cursor input size limit.";
 const OVER_BUDGET = "The Cursor session exceeds providers.cursor.maxConversationTokens. Start a new session, or use /compact.";
 
+const paidRefusal = "This model is not in the Cursor base pool. To use paid models, set providers.cursor.allowPaidModels to true.";
+const unverifiedRefusal = "Subswitch has no verified billing for this Cursor model.";
+const fakeLookup = (id: string) => new Map<string, { billing: "included-quota" | "paid-only"; verified: boolean }>([
+  ["fixture-high", { billing: "included-quota", verified: true }],
+  ["fixture-xhigh", { billing: "paid-only", verified: true }],
+  ["fixture-unverified", { billing: "paid-only", verified: false }],
+]).get(id);
+
+const fakeCatalog = {
+  billing: fakeLookup,
+  version: (id: string) => id === "fixture-version" ? {
+    defaultId: "fixture-high", efforts: { high: "fixture-high", xhigh: "fixture-xhigh" },
+  } : undefined,
+};
+
 describe("Cursor request rules", () => {
-  it("refuses paid and near-match IDs when paid models are off (TP-14, TP-92)", () => {
-    for (const id of ["auto", "composer-2.5-fast", "cursor-grok-4.5-low", "cursor-grok-4.6-thinking", "cursor-grok-4.7-high", "another-model"]) {
-      refused(prepare({ model: `cursor:${id}` }, id),
-        "This model is not in the Cursor base pool. To use paid models, set providers.cursor.allowPaidModels to true.");
+  it("checks the final effort ID for included quota, paid models and unverified models", () => {
+    const submit = (id: string, effort: string | undefined, allowPaidModels: boolean) => prepareCursorRequest(
+      { ...BODY, output_config: { effort } }, id, { ...LIMITS, allowPaidModels }, fakeCatalog,
+    );
+    assert.equal(accepted(submit("fixture-version", undefined, false)).model, "fixture-high");
+    refused(submit("fixture-version", "xhigh", false), paidRefusal);
+    assert.equal(accepted(submit("fixture-version", "xhigh", true)).model, "fixture-xhigh");
+    for (const paid of [false, true]) {
+      for (const id of ["fixture-unverified", "fixture-unknown"]) refused(submit(id, undefined, paid), unverifiedRefusal);
     }
+  });
+
+  it("refuses a known paid-only ID when paid models are off", () => {
+    refused(prepare({}, "claude-opus-5-5-high"), paidRefusal);
   });
 
   it("accepts each exact base pool ID when paid models are off", () => {
@@ -50,8 +74,8 @@ describe("Cursor request rules", () => {
   });
 
   it("prepares a paid model for the leg after explicit opt-in (TP-15)", () => {
-    assert.equal(accepted(prepare({ model: "cursor:cursor-grok-4.7-high" }, "cursor-grok-4.7-high",
-      { ...LIMITS, allowPaidModels: true })).model, "cursor-grok-4.7-high");
+    assert.equal(accepted(prepare({ model: "cursor:claude-opus-5-5-high" }, "claude-opus-5-5-high",
+      { ...LIMITS, allowPaidModels: true })).model, "claude-opus-5-5-high");
   });
 
   it("sets the output estimate bound to the smaller token limit (TP-86)", () => {
@@ -94,7 +118,7 @@ describe("Cursor request rules", () => {
   });
 
   const ignored = {
-    temperature: 0.2, top_p: 0.7, top_k: 10, thinking: { type: "enabled", budget_tokens: 16 }, output_config: { effort: "high" },
+    temperature: 0.2, top_p: 0.7, top_k: 10, thinking: { type: "enabled", budget_tokens: 16 },
   };
   for (const [field, value] of Object.entries(ignored)) {
     it(`does not put ${field} in the prepared request (TP-70)`, () => {

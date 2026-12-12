@@ -462,7 +462,7 @@ test("the next request after the gate can turn Kimi on without a restart", async
   assert.deepEqual(relay.events(), [reloaded]);
 });
 
-const paidModel = "cursor:cursor-grok-4.7-high";
+const paidModel = "cursor:claude-opus-5-5-high";
 const paidRefusal = "This model is not in the Cursor base pool. To use paid models, set providers.cursor.allowPaidModels to true.";
 const concurrencyRefusal = "Cursor CLI has reached the providers.cursor.maxConcurrentRuns limit.";
 const chunkA = "a".repeat(200);
@@ -662,7 +662,7 @@ test("new paid requests stop at the new rule while an upload holds the old rule 
     assert.deepEqual(outputSchema.parse(await next.json()), {
       stop_reason: "max_tokens", content: [{ type: "text", text: chunkA }], usage: { output_tokens: 50 },
     });
-    assert.deepEqual(relay.calls.runs.map(form => form.kind === "run" && form.model), ["cursor-grok-4.7-high", "composer-2.5"]);
+    assert.deepEqual(relay.calls.runs.map(form => form.kind === "run" && form.model), ["claude-opus-5-5-high", "composer-2.5"]);
     assert.deepEqual(relay.events(), [reloaded]);
   } finally { old.close(); }
 });

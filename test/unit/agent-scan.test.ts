@@ -159,11 +159,11 @@ describe("checkAgentModels", () => {
   });
 
   it("reports a paid Cursor pin as info only when the effective paid flag is true (TP-100)", () => {
-    const model = "cursor:grok-4.7-high";
+    const model = "cursor:claude-opus-5-5-high";
     const files = [{ path: "/agent.md", text: `---\nmodel: ${model}\n---\n` }];
     const providers = new Set(["cursor"]);
     assert.deepEqual(checkAgentModels(files, table, providers, true), [
-      { file: "/agent.md", model, kind: "cursor_paid_model", severity: "info" },
+      { file: "/agent.md", model, kind: "cursor_paid_model", severity: "info", billing: "paid-only" },
     ]);
     assert.deepEqual(checkAgentModels(files, table, providers, false), []);
   });

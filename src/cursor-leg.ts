@@ -7,11 +7,12 @@ import { aggregateFrames } from "./codex-response.js";
 import type { CursorProviderConfig } from "./config.js";
 import { CURSOR_KILL_GRACE_MS } from "./cursor-contract.js";
 import type { CursorConversations } from "./cursor-conversations.js";
-import { CURSOR_ERRORS, type CursorErrorCode } from "./cursor-errors.js";
+import { CURSOR_ERRORS, type CursorErrorCode, type CursorReply } from "./cursor-errors.js";
 import { checkCursorConversationBudget, countCursorTokens, prepareCursorRequest, renderCursorPrompt } from "./cursor-handler.js";
 import { cursorSystemDigest, cursorToolDigest, hashCursorHistory, matchCursorToolResults, newCursorChatTurn,
   splitCursorResume } from "./cursor-history.js";
 import type { createCursorMcpPreflight } from "./cursor-mcp-list.js";
+import type { CursorModelLookups } from "./cursor-models.js";
 import type { CursorRegistry } from "./cursor-registry.js";
 import { CLOSE_AFTER_KILL_MS, type CursorProcess, type CursorRunner, type WorkspaceDir } from "./cursor-runner.js";
 import { createCursorStream, type CursorStreamRefusal, type CursorToolRefusal } from "./cursor-stream.js";
@@ -33,13 +34,12 @@ type WorkspaceOwner = Value<Awaited<ReturnType<typeof prepareCursorWorkspaces>>>
 type Lease = Value<ReturnType<CursorConversations["acquire"]>>;
 type Stream = ReturnType<typeof createCursorStream>;
 type Turn = Value<NonNullable<ReturnType<Stream["outcome"]>>>;
-type Failure = (typeof CURSOR_ERRORS)[CursorErrorCode];
-
 export type CursorLegLimits = Parameters<typeof prepareCursorRequest>[2];
 
 interface Options {
   readonly provider: Omit<CursorProviderConfig, "optedIn" | keyof CursorLegLimits>;
   readonly runner: CursorRunner;
+  readonly modelLookups?: CursorModelLookups;
   readonly registry: Pick<CursorRegistry, "closed" | "registerLeg" | "registerWorkspace" | "adoptWorkspace" | "removeWorkspace">;
   readonly workspaces: Pick<WorkspaceOwner, "create" | "writeRunFiles" | "enable">;
   readonly conversations: Pick<CursorConversations, "acquire" | "insert">;
@@ -57,7 +57,7 @@ interface Options {
 
 const unavailable = (res: ServerResponse): boolean => res.destroyed || res.writableEnded;
 
-export const replyCursorFailure = (res: ServerResponse, logger: Pick<Logger, "log">, failure: Failure): void => {
+export const replyCursorFailure = (res: ServerResponse, logger: Pick<Logger, "log">, failure: CursorReply): void => {
   logger.log("warn", failure.event);
   if (unavailable(res)) return;
   if (res.headersSent) res.end(toAnthropicErrorSse(failure.type, failure.text));
@@ -176,7 +176,7 @@ const flushReply = async (io: RunIo, wantStream: boolean, run: RunResult, folded
 };
 
 const runTurn = async (options: Options, request: PreparedRequest, io: RunIo): Promise<
-  Result<{ readonly run: RunResult; readonly folded: ReturnType<typeof aggregateFrames> }, Failure>> => {
+  Result<{ readonly run: RunResult; readonly folded: ReturnType<typeof aggregateFrames> }, CursorReply>> => {
   const { registry, conversations, provider, workspaces, runner } = options;
   const { signal } = io;
   const fail = (code: CursorErrorCode) => err(CURSOR_ERRORS[code]);
@@ -297,8 +297,11 @@ export const createCursorLegCore = (options: Options) => {
     async handleMessages(_req, res, _rawBody, parsed, model) {
       await withLegLifecycle(res, options.provider, async (signal, resetIdle) => {
         if (unavailable(res)) return;
-        const request = prepareCursorRequest(parsed, model, limits);
+        const request = prepareCursorRequest(parsed, model, limits, options.modelLookups);
         if (!request.ok) { replyCursorFailure(res, options.logger, request.error); return; }
+        if (request.value.droppedEffort !== undefined) {
+          options.logger.log("warn", "unsupported_effort_dropped", { provider: "cursor", effort: request.value.droppedEffort });
+        }
         if (active >= options.provider.maxConcurrentRuns) {
           replyCursorFailure(res, options.logger, CURSOR_ERRORS.concurrent_runs_exceeded);
           return;

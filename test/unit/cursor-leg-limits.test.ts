@@ -12,12 +12,13 @@ import type { ProviderHandler } from "../../src/provider-handler.js";
 import { assistant, init, result } from "../fixtures/cursor-events.js";
 
 const pool = "composer-2.5";
-const paid = "cursor-grok-4.7-high";
+const paid = "claude-opus-5-5-high";
 const chunkA = "a".repeat(200);
 const chunkB = "b".repeat(200);
 const chunkC = "c".repeat(200);
 
-function fixture(check: (signal?: AbortSignal) => Promise<void> = async () => {}) {
+function fixture(check: (signal?: AbortSignal) => Promise<void> = async () => {},
+  modelLookups?: NonNullable<Parameters<typeof createCursorLegCore>[0]["modelLookups"]>) {
   const config = loadConfig({ configPath: "fixture.json", globalConfigPath: false, env: {},
     readFile: () => JSON.stringify({ providers: { cursor: { allowPaidModels: true,
       maxRunOutputTokens: 100, maxConcurrentRuns: 1, requestTimeoutMs: 3000 } } }) });
@@ -26,6 +27,7 @@ function fixture(check: (signal?: AbortSignal) => Promise<void> = async () => {}
   const calls = { preflights: 0, admissions: 0, runs: 0, stops: 0 };
   const core = createCursorLegCore({
     provider: config.value.config.providers.cursor,
+    ...(modelLookups === undefined ? {} : { modelLookups }),
     registry: {
       closed: false, registerLeg: () => { calls.admissions++; return ok(() => {}); },
       registerWorkspace: () => ok(undefined), adoptWorkspace: () => {}, removeWorkspace: async () => {},
@@ -80,6 +82,20 @@ test("refuses a paid model only in the view with paid models off", async () => {
     "This model is not in the Cursor base pool. To use paid models, set providers.cursor.allowPaidModels to true.") });
   assert.equal(calls.runs, 0);
   assert.equal((await post(a, paid)).status, 200);
+  assert.equal(calls.runs, 1);
+});
+
+test("starts a run for verified included quota but never for an unverified or unknown ID", async () => {
+  const { a, b, calls } = fixture(undefined, {
+    version: () => undefined,
+    billing: (id) => {
+      if (id === "fixture-quota") return { billing: "included-quota", verified: true };
+      if (id === "fixture-unverified") return { billing: "paid-only", verified: false };
+      return undefined;
+    },
+  });
+  assert.equal((await post(b, "fixture-quota")).status, 200);
+  for (const id of ["fixture-unverified", "fixture-unknown"]) assert.equal((await post(a, id)).status, 400);
   assert.equal(calls.runs, 1);
 });
 

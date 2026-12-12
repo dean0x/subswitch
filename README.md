@@ -1053,28 +1053,20 @@ for the scope of the check.
 
 ### Cursor models
 
-- Only `cursor:<model-id>` routes to Cursor. Use a CLI model ID after `cursor:`.
-  SubSwitch has no Cursor model registry. The CLI decides if a model is available.
-- SubSwitch has a fixed map of Cursor short names. Use them only after `cursor:`:
-
-  | Short name | Cursor model ID |
-  |---|---|
-  | `cursor:composer` | `composer-2.5` (base pool) |
-  | `cursor:grok` | `grok-4.7-high` (paid model) |
-
-  `cursor:grok` is a paid model. It can incur charges on your Cursor account.
-  To use it, set `providers.cursor.allowPaidModels` to `true`.
-  The limits of the paid live check do not apply to your requests.
-  A short name is exact and case-sensitive. Short names do not show in `subswitch models`.
-  The bare names `composer` and `grok` do not route to Cursor; they go to Anthropic as before.
-- The base pool contains exactly `composer-2.5`, `cursor-grok-4.5-high`, and
-  `cursor-grok-4.6-high`. The list is built in and can become out of date.
-- Subswitch treats all other IDs as paid models and refuses them by default. This includes
-  `auto`, all Grok 4.7 IDs, `-fast` variants, and other effort IDs.
-  Grok 4.7 has no base pool ID. Use an explicit model variant to select effort.
-- `subswitch models` shows the base pool IDs and the paid IDs in separate groups.
+- Use `cursor:` before a family, a version, or an exact CLI model ID. Names are case-sensitive.
+  `cursor:composer` selects Composer 2.5. `cursor:grok` selects Grok 4.7 and defaults to `high`.
+  A family selects its newest verified included version. The paid setting does not change this choice.
+- Use `output_config.effort` to select `low`, `medium`, `high`, `xhigh`, or `max`, if the version supports it.
+  For example, `cursor:grok-4.6` with `medium` sends `cursor-grok-4.6-medium` to the CLI.
+  If a version does not support the requested effort, Subswitch uses the default.
+  An exact effort ID, such as `cursor:grok-4.7-high`, ignores the request effort.
+- The compiled base pool covers Composer 2.5 and Grok 4.5, 4.6, and 4.7, including their listed Fast variants.
+  The pool list contains only verified models. Subswitch cannot see the balance of your Cursor plan.
+- To use a verified paid model, set `providers.cursor.allowPaidModels` to `true` and select a specific version or CLI ID.
+  For example, select `cursor:claude-opus-5-5-high` for a paid Opus pin.
+  Subswitch refuses unknown and unverified IDs, even when the paid setting is `true`.
+- `subswitch models` shows verified base-pool and allowed paid CLI IDs in separate groups.
   The relay does not request the catalog for each turn.
-- When paid models are allowed, `subswitch doctor` shows an info row for each Cursor pin outside the base pool.
 
 ### Cursor requests and recovery
 
@@ -1094,7 +1086,8 @@ A new chat holds user messages and later system text messages, with no assistant
 resume continues after the last assistant turn. The messages of a turn join in order into
 one prompt, so later system text reaches the Cursor CLI as prompt text. A resume must match the stored history, system
 text, tool list, and any pending tool calls. A restart, eviction, cancel, rewind,
-`max_tokens` stop, or `/model` switch ends the Cursor chat. If a session cannot resume,
+`max_tokens` stop, or `/model` switch ends the Cursor chat. If an effort change selects
+another CLI ID, start a fresh chat. If a session cannot resume,
 start a new session, or use `/compact`. SubSwitch does not replay the full conversation
 into a new Cursor chat.
 
@@ -1105,7 +1098,7 @@ session. The other session then gets the resume refusal and must start again.
 
 SubSwitch refuses image and document blocks, `stop_sequences`, and `tool_choice` types
 `"tool"` and `"any"`. The `"none"` type removes the tool list. The route ignores
-`temperature`, `top_p`, `top_k`, `thinking`, and `output_config.effort`. Each encoded
+`temperature`, `top_p`, `top_k`, and `thinking`. Each encoded
 tool result can use at most 1 MiB. The CLI echoes the prompt as a JSON string.
 If that string plus a 1 KiB event allowance exceeds 4 MiB, SubSwitch refuses the request
 before the CLI starts. A failure does not route to another model or provider.
@@ -1591,7 +1584,7 @@ All keys and their defaults:
 | `providers.kimi.maxAggregateBytes` | `67108864` (64 MiB) | Maximum total accumulated frame bytes for non-streaming response aggregation; exceeding this returns 502 |
 | `providers.cursor` | not set | **Opt-in block.** User config or `SUBSWITCH_CONFIG` only. Without the block, valid `cursor:` names get a local 400. |
 | `providers.cursor.binaryPath` | not set | Absolute path to the Cursor CLI. If unset, look for `agent`, then `cursor-agent`, on `PATH`. |
-| `providers.cursor.allowPaidModels` | `false` | Set to `true` to permit models outside the Cursor base pool. The default gives a local 400. |
+| `providers.cursor.allowPaidModels` | `false` | Set to `true` to permit verified paid Cursor models. Unknown or unverified models always get a local 400. |
 | `providers.cursor.requestTimeoutMs` | `600000` (10 min) | Wall-clock limit per Cursor Messages request. |
 | `providers.cursor.streamIdleTimeoutMs` | `300000` (5 min) | Idle limit for a Cursor run. |
 | `providers.cursor.maxRunOutputTokens` | `32000` | Maximum estimated output tokens per run. This is not a hard CLI cap. |

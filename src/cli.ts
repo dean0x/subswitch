@@ -11,7 +11,7 @@ import { prepareConfigReload, type ConfigReloadSource, type PreparedConfigReload
 import { cursorPolicy, formatProviderBanner, formatRedirectBanner, modelProviderRows, modelRedirectRows } from "./cli-report.js";
 import { liveCursorCommandDeps, liveDoctorJsonDeps, liveGeminiDeps, liveKimiStoreDeps, liveTogetherKeyReaderDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
 import { CURSOR_ERRORS } from "./cursor-errors.js";
-import { CURSOR_MODEL_QUALIFIER, CURSOR_POOL_MODEL_IDS } from "./cursor-models.js";
+import { CURSOR_MODEL_QUALIFIER, cursorBilling, cursorBillingState } from "./cursor-models.js";
 import { readCursorModels } from "./cursor-runner.js";
 import { noopLogger } from "./logger.js";
 import { runDoctor, makeLiveHttpGet, makeLiveTlsConnect, makeLiveListAgentFiles, makeLiveReadTextFile } from "./doctor.js";
@@ -629,8 +629,9 @@ const cursorModelsLine = async (config: Config): Promise<string> => {
   const base: string[] = [];
   const paid: string[] = [];
   for (const id of catalog.value) {
-    if (CURSOR_POOL_MODEL_IDS.has(id)) base.push(`${CURSOR_MODEL_QUALIFIER}${id}`);
-    else if (allowPaidModels) paid.push(`${CURSOR_MODEL_QUALIFIER}${id}`);
+    const billing = cursorBillingState(cursorBilling(id));
+    if (billing === "pool") base.push(`${CURSOR_MODEL_QUALIFIER}${id}`);
+    else if (billing === "paid-only" && allowPaidModels) paid.push(`${CURSOR_MODEL_QUALIFIER}${id}`);
   }
   const groups: string[] = [];
   if (base.length > 0) groups.push(`base pool: ${base.join(", ")}`);

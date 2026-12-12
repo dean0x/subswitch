@@ -6,8 +6,10 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
+import { CURSOR_POOL_MODEL_IDS } from "../../src/cursor-models.js";
 import { runCli } from "../helpers/cached-cli-child.js";
 import { cliChildFolders, readExecLog, runCliChild } from "../helpers/cli-child.js";
+import { writeFakeCursorAgent } from "../helpers/cursor-fake-agent.js";
 
 describe("CLI models", () => {
   it("ends the list with the Together pass-through line and the configured output cap", async () => {
@@ -396,8 +398,22 @@ describe("CLI models --json", () => {
     ]);
     assert.deepEqual(parsed["cursor"], {
       qualifier: "cursor:", active: false, allowPaidModels: false,
-      basePool: ["composer-2.5", "cursor-grok-4.5-high", "cursor-grok-4.6-high"],
+      basePool: [...CURSOR_POOL_MODEL_IDS],
     });
+  });
+
+  it("displays only verified Cursor CLI IDs under the correct billing group", async (t) => {
+    const folders = await cliChildFolders();
+    t.after(() => rm(folders.home, { recursive: true, force: true }));
+    const binaryPath = await writeFakeCursorAgent(folders.home, { models: { stdout: [
+      "Available models", "", "grok-4.7-high - Included", "claude-opus-5-5-high - Paid", "grok-4.7 - Version", "unknown-id - Unknown",
+      "", "Tip: Fixture catalog", "",
+    ].join("\n") } });
+    await writeFile(folders.configFile, JSON.stringify({ providers: { cursor: { binaryPath, allowPaidModels: true } } }));
+    const run = await runCliChild(folders, ["models"], { env: { NO_COLOR: "1", SUBSWITCH_TEST_CURSOR_FAKE: "1" } });
+    assert.equal(run.code, 0);
+    assert.match(run.stdout, /base pool: cursor:grok-4\.7-high; paid: cursor:claude-opus-5-5-high \(can incur charges\)/);
+    assert.doesNotMatch(run.stdout, /cursor:(?:unknown-id|grok-4\.7\b(?!-high))/);
   });
 
   it("P5 — reports the static Cursor policy without a process, credential read or network probe", async (t) => {
@@ -463,7 +479,7 @@ describe("CLI models --json", () => {
     });
     assert.deepEqual(parsed["cursor"], {
       qualifier: "cursor:", active: true, allowPaidModels: false,
-      basePool: ["composer-2.5", "cursor-grok-4.5-high", "cursor-grok-4.6-high"],
+      basePool: [...CURSOR_POOL_MODEL_IDS],
     });
 
     // Doctor uses the same config and exercises all three recorders.

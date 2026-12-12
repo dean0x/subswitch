@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import * as catalog from "../../src/cursor-models.js";
-import { CURSOR_POOL_MODEL_IDS, CURSOR_SHORT_NAMES, isCursorModelId } from "../../src/cursor-models.js";
+import { CURSOR_POOL_MODEL_IDS, isCursorModelId } from "../../src/cursor-models.js";
 import { buildRoutingTable, MODEL_REGISTRY, resolveModel } from "../../src/models.js";
 import { emptyAliases } from "../helpers/provider-aliases.js";
 import { missingCursorBinaryDeps } from "../helpers/server-deps.js";
@@ -105,9 +105,21 @@ for (const bare of ["composer", "grok"]) {
   });
 }
 
-it("pins the Cursor short-name map, and each target is a valid Cursor model ID (TP-47)", () => {
-  assert.deepEqual([...CURSOR_SHORT_NAMES], [["composer", "composer-2.5"], ["grok", "grok-4.7-high"]]);
-  for (const target of CURSOR_SHORT_NAMES.values()) assert.equal(isCursorModelId(target), true);
+it("pins the qualified Grok family to its included version, not a fixed wire ID", () => {
+  assert.deepEqual(resolveModel(cursorTable, "cursor:grok"), { kind: "resolved", target: { id: "grok-4.7", provider: "cursor" } });
+});
+
+it("selects the newest included family version, not a paid or unverified version", () => {
+  const included = catalog.CURSOR_FAMILIES.find(({ id }) => id === "grok-4.7");
+  assert.ok(included);
+  const winners = catalog.selectCursorFamilyWinners([
+    { ...included, id: "paid-fixture", gen: [7], billing: "paid-only" },
+    { ...included, id: "unverified-fixture", gen: [6], verified: false },
+    { ...included, id: "older-fixture", gen: [3] },
+    included,
+  ]);
+  assert.equal(catalog.resolveCursorModelId("grok", winners), "grok-4.7");
+  assert.equal(catalog.resolveCursorModelId("paid-fixture", winners), "paid-fixture");
 });
 
 for (const name of ["constructor", "toString", "__proto__", "Composer", "composer "]) {

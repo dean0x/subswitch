@@ -26,7 +26,7 @@ import { KIMI_ERRORS, kimiErrorCodeOf, type KimiErrorCode } from "./kimi-errors.
 import { kimiRenewalDue, type KimiStoreDeps } from "./kimi-native-auth.js";
 import type { KimiTokenRecord } from "./kimi-native-store.js";
 import { CURSOR_ERRORS, type CursorErrorCode } from "./cursor-errors.js";
-import { CURSOR_POOL_MODEL_IDS } from "./cursor-models.js";
+import { cursorBilling, cursorBillingState } from "./cursor-models.js";
 import { readCursorCommandOutput, readCursorModels, type CursorRunner } from "./cursor-runner.js";
 
 type KeychainProbe = Pick<ReturnType<typeof createKeychainReader>, "probe">;
@@ -580,8 +580,9 @@ export const runDoctor = async (
         };
         const { binaryPath, version, signIn, catalog } = result.value;
         const paid = config.providers.cursor.allowPaidModels;
+        const billing = paid ? "paid-only" : "pool";
         const count = catalog.ok
-          ? catalog.value.filter((model) => CURSOR_POOL_MODEL_IDS.has(model) !== paid).length
+          ? catalog.value.filter((id) => cursorBillingState(cursorBilling(id)) === billing).length
           : undefined;
         const modes = paid ? "enabled" : "disabled";
         const availability = count === undefined ? "model list unknown" : `${count}${paid ? " paid" : " base pool"} available`;
@@ -753,9 +754,12 @@ export const runDoctor = async (
         );
         break;
 
-      case "cursor_paid_model":
-        io.write(row(label, `${tag} ${where} is outside the Cursor base pool and can incur charges on your Cursor account`));
+      case "cursor_paid_model": {
+        const note = finding.billing === "paid-only" ? "is outside the Cursor base pool and can incur charges on your Cursor account"
+          : "has no verified Cursor billing and cannot run";
+        io.write(row(label, `${tag} ${where} ${note}`));
         break;
+      }
 
       case "preview_only":
         io.write(

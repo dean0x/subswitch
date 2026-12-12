@@ -2,7 +2,7 @@
 // No external dependencies — a parser for one `model:` line does not warrant one.
 
 import { MODEL_REGISTRY, isReservedAnthropicName, type RoutingTable, type ModelEntry, resolveModel } from "./models.js";
-import { CURSOR_POOL_MODEL_IDS } from "./cursor-models.js";
+import { cursorBilling, cursorBillingState, cursorDefaultId } from "./cursor-models.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -75,7 +75,8 @@ export type AgentFinding =
       readonly kind: "provider_unconfigured";
       readonly canonical: string;
     })
-  | (AgentFindingBase & { readonly kind: "cursor_paid_model"; readonly severity: "info" })
+  | (AgentFindingBase & { readonly kind: "cursor_paid_model"; readonly severity: "info";
+      readonly billing: "paid-only" | "unverified" })
   /** Resolves to a preview model — excluded from family alias derivation. */
   | (AgentFindingBase & {
       readonly kind: "preview_only";
@@ -224,11 +225,14 @@ export const checkAgentModels = (
 
       case "resolved": {
         const { target } = resolution;
-        if (target.provider === "cursor" && cursorPaidModels && !CURSOR_POOL_MODEL_IDS.has(target.id)) {
-          findings.push({ file: path, model, kind: "cursor_paid_model", severity: "info" });
-          break;
+        if (target.provider === "cursor" && cursorPaidModels) {
+          const billing = cursorBillingState(cursorBilling(cursorDefaultId(target.id)));
+          if (billing !== "pool") {
+            findings.push({ file: path, model, kind: "cursor_paid_model", severity: "info", billing });
+            break;
+          }
         }
-        const entry = registry.find((e) => e.id === target.id);
+        const entry = registry.find((e) => e.id === target.id && e.provider === target.provider);
 
         if (entry?.retired === true) {
           findings.push({ file: path, model, kind: "retired", severity: "info", canonical: target.id });
