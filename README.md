@@ -890,6 +890,7 @@ simulated Kimi servers. See [Kimi models](#kimi-models) for the live check resul
 
 Text `subswitch doctor` checks Kimi only with an enabled block.
 Health and the serve banner also report only the configured route.
+An auto provider pin in a Claude Code agent does not fail the text doctor check.
 
 ### Kimi sign-in
 

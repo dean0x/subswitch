@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { createColors } from "picocolors";
 import { formatRedirectRule } from "./cli-report.js";
 import {
-  aliasesByProvider, codexCredentialFor, geminiRuntimeConfigFor, kimiCredentialFor, providerConfigFor, withCredential,
+  aliasesByProvider, codexCredentialFor, geminiRuntimeConfigFor, kimiCredentialFor, providerConfigFor, providerState, withCredential,
   type CodexProviderConfig, type Config, type CredentialKindTable, type CursorProviderConfig, type KimiProviderConfig, type ProviderConfigs,
   type ProviderRuntimeConfig, type TogetherProviderConfig,
 } from "./config.js";
@@ -714,8 +714,11 @@ export const runDoctor = async (
   const keyRequiredProviders = new Set(runtimeProviders.filter(({ credential }) => withCredential(credential, pinNeedsKey)).map(({ id }) => id));
   const cursor = config.providers.cursor;
   const namedSources = new Set(Object.keys(config.modelRedirects).filter(source => !isReservedAnthropicName(source)));
+  // Auto mode is not credential evidence. Text doctor leaves its sign-in check to the request path.
+  const autoProviders = new Set((["gemini", "kimi", "cursor"] as const)
+    .filter(id => providerState(config.providers[id]).kind === "auto"));
   const agentFindings = checkAgentModels(fileTexts, table, providersWithCredentials,
-    cursor.optedIn && cursor.allowPaidModels, MODEL_REGISTRY, keyRequiredProviders, namedSources);
+    cursor.optedIn && cursor.allowPaidModels, MODEL_REGISTRY, keyRequiredProviders, namedSources, autoProviders);
   const findingTags = { fail: failStr("FAIL"), info: pc.dim("info") };
 
   // Label the first finding row; blank-label subsequent rows to avoid N identical "agent model:"

@@ -184,7 +184,7 @@ export const parseFrontmatterModel = (text: string): string | undefined => {
  * - cursor_paid_model (info): a Cursor pin is outside the base pool and paid models are allowed.
  * - retired       (info): resolves to a registry entry marked retired.
  * - provider_unconfigured (info, or fail for a provider in keyRequiredProviders): resolves ok
- *   but provider is not in configuredProviders.
+ *   but the provider has no credential evidence and is not in auto mode.
  * - preview_only  (info): resolves to a registry entry marked preview.
  */
 export const checkAgentModels = (
@@ -195,6 +195,7 @@ export const checkAgentModels = (
   registry: readonly ModelEntry[] = MODEL_REGISTRY,
   keyRequiredProviders: ReadonlySet<string> = new Set(),
   namedSources: ReadonlySet<string> = new Set(),
+  autoProviders: ReadonlySet<string> = new Set(),
 ): readonly AgentFinding[] => {
   const findings: AgentFinding[] = [];
 
@@ -239,7 +240,7 @@ export const checkAgentModels = (
           break;
         }
 
-        if (!configuredProviders.has(target.provider)) {
+        if (!configuredProviders.has(target.provider) && !autoProviders.has(target.provider)) {
           const severity = keyRequiredProviders.has(target.provider) ? "fail" : "info";
           findings.push({ file: path, model, kind: "provider_unconfigured", severity, canonical: target.id });
           break;
@@ -250,7 +251,7 @@ export const checkAgentModels = (
           break;
         }
 
-        // Resolves fine, provider configured, not retired, not preview → no finding.
+        // No other finding for a resolved pin with credential evidence or auto mode.
         break;
       }
 

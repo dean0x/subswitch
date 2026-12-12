@@ -178,6 +178,19 @@ describe("checkAgentModels", () => {
     ]);
   });
 
+  it("TP-128: skips only the credential finding for auto provider pins", () => {
+    const files = [
+      { path: "/gemini.md", text: "---\nmodel: gemini:carbon\n---\n" },
+      { path: "/cursor.md", text: "---\nmodel: cursor:composer\n---\n" },
+      { path: "/together.md", text: "---\nmodel: together:fixture/unlisted\n---\n" },
+    ];
+    const keyRequired = new Set(["gemini", "together"]);
+    const findings = checkAgentModels(files, table, noConfiguredProviders, false, MODEL_REGISTRY, keyRequired,
+      new Set(), new Set(["gemini", "cursor"]));
+    assert.deepEqual(findings, [{ file: "/together.md", model: "together:fixture/unlisted", kind: "provider_unconfigured",
+      severity: "fail", canonical: "fixture/unlisted" }]);
+  });
+
   it("fails a pin to a key provider with no key and keeps other unconfigured pins informational", () => {
     const files = [
       { path: "/paid.md", text: "---\nmodel: together:fixture/unlisted\n---\n" },

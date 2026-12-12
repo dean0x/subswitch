@@ -1371,9 +1371,10 @@ const detectConfiguredProviders = (raw: unknown, file: FileConfig): ReadonlySet<
   const providers = Object.hasOwn(raw, "providers") ? raw["providers"] : undefined;
   if (!isPlainObject(providers)) return found;
   for (const id of PROVIDER_IDS) {
+    if (!Object.hasOwn(providers, id)) continue;
     const settings = file.providers[id];
     const enabled = "enabled" in settings ? settings.enabled : undefined;
-    if (providerState({ optedIn: Object.hasOwn(providers, id), enabled }).kind === "configured") found.add(id);
+    if (providerState({ optedIn: true, enabled }).kind === "configured") found.add(id);
   }
   return found;
 };
