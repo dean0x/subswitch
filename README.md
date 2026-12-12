@@ -262,12 +262,13 @@ An older relay refuses a config file with this key.
 - The relay checks up to 64 entries in file order. The one-based position counts all entries, even ignored entries.
   A repeated source key rejects the config, even if one spelling uses JSON escapes.
 - The relay ignores an entry if the source does not resolve, its provider is off, or the Claude model is not valid.
-  Kimi, Gemini and Cursor need their provider blocks. Together needs its block for this table even though direct routes do not.
+  A Gemini, Kimi or Cursor source does not need a provider block. An explicit off setting excludes the source.
+  Together still needs its block for this table even though direct routes do not.
 
 | Provider | When the relay can switch to Claude |
 | --- | --- |
 | Codex, Kimi, Together | A final model call returns HTTP 401. |
-| Gemini | A model call returns HTTP 401 and the relay cannot use a replacement sign-in. |
+| Gemini | A model call returns HTTP 401 and the same sign-in is refused, or the replacement also gets HTTP 401. |
 | Cursor | The relay does not switch on a Cursor failure. |
 
 A missing or expired sign-in returns the provider's sign-in instructions. It does not cause a switch.
@@ -974,7 +975,7 @@ that `SUBSWITCH_CONFIG` names. A project `subswitch.config.json` that sets
 
 ## Gemini (agy sign-in)
 
-The opt-in Gemini route is for Claude Code on macOS only. It does not work with the Codex client.
+The Gemini route is for Claude Code on macOS only. It does not work with the Codex client.
 The agy 1.5.20 capture showed the bootstrap request, the project field, the User-Agent, and the generate request and stream fields.
 The capture showed live generation in agy only for `gemini-4-hydrogen-high`. It did not use Subswitch.
 
@@ -1008,14 +1009,16 @@ Use `output_config.effort` to select one of the efforts in the plan table.
 For an unsupported effort, the relay uses `high` and logs the dropped effort.
 An exact ID with an effort suffix still sends that ID and ignores the request effort.
 Neon and Carbon require a paid Google AI plan. The route does not map the Claude token budget.
-These short names do not name the vendor. They send the full request to Google only with a `providers.gemini` block.
+These short names do not name the vendor. They select Gemini even when Gemini is off.
 
 The live check for these short names did not pass on 2026-12-06.
 The first run stopped on a quota refusal for Hydrogen. In the second run, Neon got a 5xx reply, then the gate stopped at its cost limit.
 Neither run sent a Carbon request. The group did not complete.
 
 The `providers.gemini` block loads only from the user configuration or the file that `SUBSWITCH_CONFIG` names.
-Without the block, Subswitch does not read the Gemini Keychain item or send a Gemini request.
+Without a block, Gemini uses auto mode. A valid Gemini request checks for your `agy` sign-in before it goes to Google.
+Start, health, text `doctor`, `models` and other requests do not check the sign-in in auto mode.
+Set `providers.gemini.enabled: false` to turn Gemini off. An empty block or `enabled: true` sets up Gemini explicitly.
 
 Subswitch uses the macOS `security` command to read the `agy` sign-in from Keychain.
 Subswitch does not write to Keychain or run `agy`. It does not read a sign-in file.
@@ -1527,7 +1530,7 @@ It does not replace the missing source with defaults.
 | `modelRedirects`, `authFallbacks`, `hints.notEnabled` | Claude Code model rules, sign-in fallbacks and provider-off hints |
 | `providers.codex.aliases` | Codex model aliases on the Claude Code path |
 | `providers.together` | Together settings. Removal restores the defaults; it does not turn the provider off. |
-| `providers.kimi`, `providers.gemini` | Provider settings and opt-in blocks |
+| `providers.kimi`, `providers.gemini` | Provider settings for Kimi and Gemini |
 | `providers.cursor` block off or on; `allowPaidModels` and `maxRunOutputTokens` | See [Cursor configuration](#cursor-configuration) |
 | `limits.maxBufferedBodyBytes` | Claude Code requests |
 
@@ -1568,6 +1571,7 @@ All keys and their defaults:
 | `port` | `4141` | Port the proxy listens on |
 | `logLevel` | `"info"` | Log verbosity: `debug`, `info`, `warn`, or `error` |
 | `modelRedirects` | `{}` | Up to 16 exact Claude Code source names. Use `target` or `primary: "anthropic"` with `fallbacks`. A named source also needs `claudeModel`. The `enabled` field defaults to `true`. See [Model redirect](#model-redirect). |
+| `providers.gemini.enabled` | auto without a block | `false` turns Gemini off. `true` or an empty Gemini block sets up Gemini explicitly. |
 | `authFallbacks` | `{}` | Up to 64 exact request model names. Each entry specifies a `claudeModel`. Use the user config or `SUBSWITCH_CONFIG`. See [Switch to Claude when a provider sign-in fails](#switch-to-claude-when-a-provider-sign-in-fails). |
 | `hints.notEnabled` | not set | Text after the first sentence of a Kimi, Gemini or Cursor reply when that provider is off. |
 | `anthropic.baseUrl` | `"https://api.anthropic.com"` | Anthropic passthrough base URL |

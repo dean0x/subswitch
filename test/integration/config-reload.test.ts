@@ -199,7 +199,62 @@ test("adds and removes the Together fallback row with its block at reload", asyn
   assert.deepEqual(events(), [ignored, unknownAlias, reloaded, rejected("schema"), ignored, unknownAlias, reloaded]);
 });
 
-test("forwards a missing Together sign-in only while its provider block is active", async t => {
+test("TP-94 and TP-95: keeps auto source rows and drops an explicit off row without reads", async t => {
+  const files = await configFiles(t);
+  const base = { authFallbacks: { carbon: { claudeModel: "opus" }, "k3.1-pro": { claudeModel: "opus" },
+    "cursor:grok": { claudeModel: "opus" } } };
+  const off = { ...base, providers: { gemini: { enabled: false } } };
+  await files.write(off);
+  const prepared = prepareConfigReload(files.source);
+  assert.ok(prepared.ok);
+  const logs: string[] = [], refusedStoreCalls: string[] = [];
+  const deps = buildTestDeps(prepared.value.initial.config, createConsoleLogger("info", line => logs.push(line)), { refusedStoreCalls });
+  assert.ok(deps.ok);
+  t.after(deps.value.shutdownProviders);
+  let now = 0;
+  const check = deps.value.watchConfig(prepared.value, { monotonic: () => now });
+  const sources = () => [...check().authFallbacks.keys()];
+  assert.deepEqual(sources(), ["k3.1-pro", "cursor:grok"]);
+  await files.write(base);
+  now += 1000;
+  assert.deepEqual(sources(), ["carbon", "k3.1-pro", "cursor:grok"]);
+  await files.write(off);
+  now += 1000;
+  assert.deepEqual(sources(), ["k3.1-pro", "cursor:grok"]);
+  assert.deepEqual(logs.filter(line => line.includes("event=auth_fallback_ignored ")), [
+    "level=warn event=auth_fallback_ignored model=gemini-4-carbon reason=provider_off",
+    "level=warn event=auth_fallback_ignored model=gemini-4-carbon reason=provider_off",
+  ]);
+  assert.deepEqual(refusedStoreCalls, []);
+});
+
+test("TP-95 and TP-101: reloads the Gemini source without reads until a valid auto request", async t => {
+  const files = await configFiles(t);
+  const origin = await startFakeUpstream((_req, res) => res.end("from Claude"));
+  t.after(origin.close);
+  const base = { anthropic: { baseUrl: origin.url }, authFallbacks: { carbon: { claudeModel: "opus" } } };
+  await files.write(base);
+  const calls: string[] = [];
+  const relay = await watched(t, files.source, { providerDeps: { gemini: { reader: {
+    probe: async () => { calls.push("probe"); return ok({ modifiedAtMs: 1 }); },
+    readSecret: async () => { calls.push("read"); return err("missing"); },
+  }, fetch: async () => assert.fail("Unexpected Google request") } } });
+  assert.deepEqual(calls, []);
+  await files.write({ ...base, providers: { gemini: { enabled: false } } });
+  relay.nextGate();
+  await expectError(await post(relay.url, "carbon"), 400, "Gemini is not turned on.");
+  await files.write(base);
+  relay.nextGate();
+  assert.equal(await (await post(relay.url, "claude-opus-5-5")).text(), "from Claude");
+  assert.deepEqual(calls, []);
+  await expectError(await post(relay.url, "carbon"), 401,
+    "Subswitch did not find the Gemini sign-in in Keychain. Sign in again with `agy` in your own Terminal.");
+  assert.deepEqual(calls, ["probe", "read"]);
+  assert.equal(origin.requests.length, 1);
+  assert.deepEqual(relay.events(), [reloaded, reloaded]);
+});
+
+test("keeps a missing Together key local after either toggle", async t => {
   const files = await configFiles(t);
   const origin = await startFakeUpstream((_req, res) => res.end("from Claude"));
   t.after(origin.close);
@@ -215,16 +270,13 @@ test("forwards a missing Together sign-in only while its provider block is activ
 
   await files.write({ ...base, providers: { together: {} } });
   relay.nextGate();
-  const switched = await post(relay.url, model);
-  assert.equal(switched.status, 200);
-  assert.equal(await switched.text(), "from Claude");
-  assert.equal(origin.requests.length, 1);
-  assert.equal(JSON.parse(origin.requests[0]?.body.toString() ?? "null")?.model, "claude-opus-5-5");
+  await expectError(await post(relay.url, model), 401, missing);
+  assert.equal(origin.requests.length, 0);
 
   await files.write(base);
   relay.nextGate();
   await expectError(await post(relay.url, model), 401, missing);
-  assert.equal(origin.requests.length, 1);
+  assert.equal(origin.requests.length, 0);
   assert.deepEqual(relay.events(), [reloaded, reloaded]);
 });
 
@@ -398,7 +450,7 @@ for (const [label, status, message] of [
     await files.write(edited);
     relay.nextGate();
     await expectError(await post(relay.url, GEMINI_TEST_MODEL), status, message);
-    await files.write({ hints: { notEnabled: "Gemini off fixture." } });
+    await files.write({ hints: { notEnabled: "Gemini off fixture." }, providers: { gemini: { enabled: false } } });
     relay.nextGate();
     await expectError(await post(relay.url, GEMINI_TEST_MODEL), 400, "Gemini is not turned on. Gemini off fixture.");
     await files.write(on);
@@ -537,6 +589,7 @@ async function cursorRig(t: TestContext, initial?: Record<string, unknown>, opti
   let onSnapshot = () => {};
   let now = 0;
   const runner: CursorRunner = { start: form => {
+    if (form.kind === "status") return cursorProcess(Readable.from([Buffer.from("Logged in\n")]));
     if (form.kind !== "run") return cursorProcess(Readable.from([]));
     calls.runs.push(form);
     if (options.run !== undefined) return options.run(form);
@@ -801,7 +854,7 @@ test("the Gemini Keychain refusal stays latched after edit and off/on reloads", 
   await files.write({ providers: { gemini: { ...geminiTestProvider, requestTimeoutMs: 4000 } } });
   relay.nextGate();
   await expectError(await send(), 401, blocked);
-  await files.write({ hints: { notEnabled: "Gemini off fixture." } });
+  await files.write({ hints: { notEnabled: "Gemini off fixture." }, providers: { gemini: { enabled: false } } });
   relay.nextGate();
   await expectError(await send(), 400, "Gemini is not turned on. Gemini off fixture.");
   await files.write(on);

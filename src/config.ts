@@ -500,6 +500,7 @@ const CursorProviderSchema = z.strictObject({
 }).prefault({});
 
 const GeminiProviderSchema = z.strictObject({
+  enabled: z.boolean().optional(),
   baseUrl: CredentialUrlSchema.default(`https://${GEMINI_DEFAULT_HOST}`),
   aliases: AliasesSchema,
   requestTimeoutMs: z.number().int().positive().max(2_147_483_647).default(600_000),
@@ -821,13 +822,25 @@ export const withCredential = <R>(credential: Credential, table: CredentialKindT
   }
 };
 
+const PROVIDER_STATES = {
+  configured: { kind: "configured", requestable: true },
+  auto: { kind: "auto", requestable: true },
+  off: { kind: "off", requestable: false },
+} as const;
+
+/** Request eligibility does not imply a sign-in or enable startup probes. */
+export const providerState = ({ optedIn, enabled }: { readonly optedIn: boolean; readonly enabled?: boolean | undefined }) => {
+  if (enabled === false) return PROVIDER_STATES.off;
+  return optedIn ? PROVIDER_STATES.configured : PROVIDER_STATES.auto;
+};
+
 /** The provider-neutral slice of config that doctor, health, and the CLI banner need. */
 export type ProviderRuntimeConfig = Credential & {
   /** Human-facing name for CLI and JSON output (e.g. "Codex"). */
   readonly displayName: string;
   /**
-   * False when the provider needs its block and the block is absent. Then doctor and
-   * health do not read or stat its credential and do not probe its host.
+   * False for auto or explicitly off providers. Then doctor and health do not read
+   * or stat the credential and do not probe the host.
    */
   readonly active: boolean;
 };
@@ -1140,7 +1153,7 @@ export const detectUnknownProviderKeys = (raw: unknown): readonly string[] => {
  * added to the schema but not to the resolver fails to compile instead of silently
  * riding along untransformed.
  *
- * `optedIn` is true when the provider's block is in the file (detectConfiguredProviders).
+ * `optedIn` is true for a provider in the configured state.
  */
 const PROVIDER_RESOLVERS: {
   readonly [K in ProviderId]: (file: FileConfig["providers"][K], optedIn: boolean) => ProviderConfigShape[K];
@@ -1186,8 +1199,8 @@ const PROVIDER_RESOLVERS: {
  * exactly the completeness check PROVIDER_RESOLVERS exists to provide.
  * Expands tilde in authFile.
  *
- * `configuredProviders` is the set from detectConfiguredProviders, the one owner of
- * "the block is in the file". A provider's `optedIn` comes only from this set.
+ * `configuredProviders` comes from detectConfiguredProviders. A provider's `optedIn`
+ * comes only from this set.
  */
 export const resolveConfig = (file: FileConfig, configuredProviders: ReadonlySet<ProviderId>,
   authFallbackOrder: readonly string[]): Config => ({
@@ -1338,7 +1351,7 @@ export interface LoadConfigResult {
   readonly configPath: string;
   readonly fileFound: boolean;
   /**
-   * Providers the user explicitly opted into by writing a `providers.<id>` block.
+   * Providers with an enabled `providers.<id>` block in the user config.
    *
    * Zod fills every provider's defaults, so the resolved `Config` cannot answer
    * "did the user ask for this provider?" — but doctor's severity rules depend on
@@ -1348,21 +1361,16 @@ export interface LoadConfigResult {
   readonly configuredProviders: ReadonlySet<ProviderId>;
 }
 
-/**
- * Which `providers.<id>` blocks are literally present in the raw config object.
- * Own-property checks only — a JSON-parsed object's inherited keys must never
- * count as user intent.
- *
- * The one owner of "the block exists": doctor reads this set from LoadConfigResult,
- * and resolveConfig sets each provider's `optedIn` from the same set.
- */
-const detectConfiguredProviders = (raw: unknown): ReadonlySet<ProviderId> => {
+/** Inspect raw own properties once. Defaults must not count as user intent. */
+const detectConfiguredProviders = (raw: unknown, file: FileConfig): ReadonlySet<ProviderId> => {
   const found = new Set<ProviderId>();
   if (!isPlainObject(raw)) return found;
   const providers = Object.hasOwn(raw, "providers") ? raw["providers"] : undefined;
   if (!isPlainObject(providers)) return found;
   for (const id of PROVIDER_IDS) {
-    if (Object.hasOwn(providers, id)) found.add(id);
+    const settings = file.providers[id];
+    const enabled = "enabled" in settings ? settings.enabled : undefined;
+    if (providerState({ optedIn: Object.hasOwn(providers, id), enabled }).kind === "configured") found.add(id);
   }
   return found;
 };
@@ -1371,8 +1379,8 @@ const detectConfiguredProviders = (raw: unknown): ReadonlySet<ProviderId> => {
  * Dotted keys that a project `subswitch.config.json` can not set: explicit profiles
  * and routes, model redirects, auth fallbacks, hints, the whole Together block (it selects a paid key and its host),
  * the whole Kimi block (its presence turns on a sign-in route, and it selects the region, the
- * credential file and the hosts), the whole Gemini and Cursor blocks (their presence turns on a sign-in
- * route), every sign-in address, every key that selects a credential file or folder, and every
+ * credential file and the hosts), the whole Gemini and Cursor blocks (they control sign-in routes),
+ * every sign-in address, every key that selects a credential file or folder, and every
  * `allowInsecureBaseUrl` opt-in. Only the user configuration or a
  * file selected with SUBSWITCH_CONFIG sets them, so a file in the current folder can
  * not redirect Claude Code traffic, change where subswitch sends a sign-in, or select a credential.
@@ -1672,7 +1680,7 @@ export const loadConfigCandidate = (options: LoadConfigOptions = {}): Result<Loa
   const order = readAuthFallbackOrder(hasAuthFallbacks ? authFallbackText : undefined, parsed.data.authFallbacks);
   if (!order.ok) return err({ kind: "translate", reason: "schema", message: order.error });
 
-  const configuredProviders = detectConfiguredProviders(raw);
+  const configuredProviders = detectConfiguredProviders(raw, parsed.data);
   const config = resolveConfig(parsed.data, configuredProviders, order.value);
   return ok({
     config: rejectedProjectAliases.length === 0 ? config : { ...config, rejectedProjectAliases },

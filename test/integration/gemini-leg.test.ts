@@ -29,10 +29,10 @@ const post = (url: string, body: Record<string, unknown> = {}, headers: Record<s
   signal: AbortSignal.timeout(5_000),
 });
 
-const startRoute = async (t: TestContext, fake: Awaited<ReturnType<typeof startGeminiFake>>, active = true) => {
+const startRoute = async (t: TestContext, fake: Awaited<ReturnType<typeof startGeminiFake>>, active: boolean | "auto" = true) => {
   const codes: string[] = [];
   const proxy = await startSubswitch({ anthropic: { baseUrl: fake.upstream.url },
-    ...(active ? { providers: { gemini: geminiTestProvider } } : {}),
+    ...(active === "auto" ? {} : { providers: { gemini: { ...geminiTestProvider, ...(active ? {} : { enabled: false }) } } }),
   }, {
     providerDeps: { gemini: fake.deps },
     logger: { log: (_level, _event, fields) => { if (fields?.errorCode !== undefined) codes.push(fields.errorCode); } },
@@ -177,7 +177,7 @@ it("PROVIDER-ISOLATION Gemini: a redirect keeps later instructions without forwa
 for (const [model, target] of [
   ["hydrogen", "gemini-4-hydrogen-high"], ["neon", "gemini-4-neon-high"], ["carbon", "gemini-4-carbon-high"],
 ] as const) {
-  it(`refuses ${model} without the Gemini block or any Keychain call`, async (t) => {
+  it(`refuses ${model} when Gemini is explicitly off without a Keychain call`, async (t) => {
     const fake = await startGeminiFake(t, textReply);
     const { send } = await startRoute(t, fake, false);
 
@@ -190,9 +190,9 @@ for (const [model, target] of [
     assert.equal(fake.upstream.connectionCount, 0, "no Google or Anthropic call");
   });
 
-  it(`sends ${model} to Google as ${target} with the Gemini block`, async (t) => {
+  it(`sends ${model} to the Gemini leg as ${target} without a block`, async (t) => {
     const fake = await startGeminiFake(t, textReply);
-    const { send } = await startRoute(t, fake);
+    const { send } = await startRoute(t, fake, "auto");
 
     const reply = await send({ model });
     assert.equal(reply.status, 200);
@@ -204,7 +204,7 @@ for (const [model, target] of [
   });
 }
 
-it("TP-29: refuses the same Gemini request before Keychain or Google unless the block exists", async (t) => {
+it("TP-29: refuses the same Gemini request before Keychain or Google when explicitly off", async (t) => {
   const fake = await startGeminiFake(t, textReply);
   const off = await startRoute(t, fake, false);
   await assertError(await off.send(), 400, {

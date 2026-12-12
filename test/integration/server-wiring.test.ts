@@ -16,6 +16,7 @@ import type { AddressInfo } from "node:net";
 import { loadConfig, type Config } from "../../src/config.js";
 import { createProxyServer, liveGeminiDeps } from "../../src/server.js";
 import { buildTestDeps, refusingProviderDeps } from "../helpers/server-deps.js";
+import { err } from "../../src/result.js";
 import { createKeychainReader } from "../../src/keychain-read.js";
 import { GEMINI_DEFAULT_HOST } from "../../src/gemini-constants.js";
 import { randomUUID } from "node:crypto";
@@ -89,9 +90,9 @@ it("warns once about a legacy alias collision with bare Cursor routes active (TP
 });
 
 const geminiConfig = { providers: { gemini: { aliases: { "fixture-gemini": "fixture-target" } } } };
-const sendGemini = (url: string) => fetch(`${url}/v1/messages`, {
+const sendGemini = (url: string, model = "gemini:fixture-gemini", extra: object = {}) => fetch(`${url}/v1/messages`, {
   method: "POST", headers: { "content-type": "application/json" },
-  body: JSON.stringify({ model: "gemini:fixture-gemini", messages: [{ role: "user", content: "hello" }] }),
+  body: JSON.stringify({ model, messages: [{ role: "user", content: "hello" }], ...extra }),
 });
 
 const geminiReader = (calls: string[]) => {
@@ -128,6 +129,57 @@ it("starts Gemini without I/O and stops after a bootstrap reply with no project 
   assert.deepEqual(await reply.json(), { type: "error", error: { type: "api_error", message: "Gemini could not prepare the request. Check for a Subswitch update." } });
   assert.deepEqual(codes, ["bootstrap_project"]);
   assert.deepEqual(calls, ["probe", "readSecret", `${geminiOrigin}/v1internal:loadCodeAssist`]);
+});
+
+it("TP-96 and TP-100: reads auto Gemini only after a valid Gemini request", async t => {
+  const calls: string[] = [];
+  const anthropic = await startFakeUpstream((_req, res) => res.end("from Claude"));
+  t.after(anthropic.close);
+  const proxy = await startSubswitch({ anthropic: { baseUrl: anthropic.url } }, {
+    providerDeps: { gemini: { reader: geminiReader(calls), fetch: async () => {
+      calls.push("bootstrap");
+      return Response.json({ project: "fixture-invalid" });
+    } } },
+  });
+  t.after(proxy.close);
+  assert.deepEqual(calls, []);
+  const health = await fetch(`${proxy.url}/__subswitch/health`);
+  assert.match(await health.text(), /"id":"gemini","configured":false/);
+  assert.equal((await sendGemini(proxy.url, "terra")).status, 401);
+  assert.equal(await (await sendGemini(proxy.url, "claude-opus-5-5")).text(), "from Claude");
+  const invalid = await sendGemini(proxy.url, "gemini:no-such-model");
+  assert.equal(invalid.status, 400);
+  assert.match(await invalid.text(), /Invalid model id after the gemini: qualifier/);
+  assert.equal((await sendGemini(proxy.url, "carbon", { messages: "invalid" })).status, 400);
+  assert.deepEqual(calls, []);
+  assert.equal((await sendGemini(proxy.url, "carbon")).status, 500);
+  assert.deepEqual(calls, ["probe", "readSecret", "bootstrap"]);
+});
+
+it("TP-99: keeps a Gemini read error local in auto mode", async t => {
+  const proxy = await startSubswitch({}, { providerDeps: { gemini: {
+    reader: { probe: async () => err("denied"), readSecret: async () => assert.fail("Unexpected secret read") },
+    fetch: async () => assert.fail("Unexpected Google request"),
+  } } });
+  t.after(proxy.close);
+  const res = await sendGemini(proxy.url, "carbon");
+  assert.equal(res.status, 401);
+  assert.match(await res.text(), /Keychain did not permit access to the Gemini sign-in/);
+});
+
+it("TP-99: refuses an auto Gemini redirect or fallback target without I/O", t => {
+  const target = "gemini:carbon";
+  for (const rule of [{ target }, { primary: "anthropic", fallbacks: [{ target }] }]) {
+    const loaded = loadConfig({ configPath: "auto-gemini-fixture.json", env: {},
+      readFile: () => JSON.stringify({ modelRedirects: { "claude-opus-5-5": rule } }) });
+    assert.ok(loaded.ok);
+    const refusedStoreCalls: string[] = [];
+    const built = buildTestDeps(loaded.value.config, { log: () => {} }, { refusedStoreCalls });
+    if (built.ok) t.after(built.value.shutdownProviders);
+    assert.equal(built.ok, false);
+    assert.match(built.error, /target provider is inactive/);
+    assert.deepEqual(refusedStoreCalls, []);
+  }
 });
 
 it("keeps Gemini bootstrap response bytes raw and does not follow a redirect", async (t) => {

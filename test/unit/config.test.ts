@@ -608,7 +608,7 @@ describe("Gemini config block", () => {
         ? JSON.stringify({ providers: { codex: { authFile: "/fixture/no-codex-auth" }, gemini } }) : missingFile() });
 
   it("refuses the whole project block even when empty or null", () => {
-    for (const gemini of [{}, null]) {
+    for (const gemini of [{}, null, { enabled: false }, { enabled: true }]) {
       const result = loadConfig({ cwd: "/fixture/project", globalConfigPath: false, env: {},
         readFile: () => JSON.stringify({ providers: { gemini } }) });
       assert.ok(!result.ok);
@@ -633,6 +633,8 @@ describe("Gemini config block", () => {
       [loadGemini(undefined, {}), false],
       [loadGemini({}, {}), true],
       [loadGemini({}), true],
+      [loadGemini({ enabled: true }), true],
+      [loadGemini({ enabled: false }), false],
     ] as const) {
       assert.ok(result.ok, !result.ok ? result.error.message : undefined);
       assert.equal(result.value.configuredProviders.has("gemini"), optedIn);
@@ -694,8 +696,8 @@ describe("Gemini config block", () => {
   });
 
   it("reports the opt-in in health and refuses long Gemini qualifiers without a forward", async (t) => {
-    for (const active of [false, true]) {
-      const loaded = loadGemini(active ? {} : undefined);
+    for (const [settings, active, off] of [[undefined, false, false], [{}, true, false], [{ enabled: false }, false, true]] as const) {
+      const loaded = loadGemini(settings);
       assert.ok(loaded.ok);
       const deps = buildTestDeps(loaded.value.config, { log: () => {} });
       assert.ok(deps.ok);
@@ -722,15 +724,15 @@ describe("Gemini config block", () => {
           assert.deepEqual(providers.find(({ id }) => id === "gemini"), { id: "gemini", configured: active, modelCount: 12 });
         } else {
           assert.equal(res.statusCode, 400);
-          assert.match(body, active ? /Invalid model id after the gemini: qualifier/ : /Gemini is not turned on/);
+          assert.match(body, off ? /Gemini is not turned on/ : /Invalid model id after the gemini: qualifier/);
         }
       }
     }
   });
 
   it("gives a fixed local reply for both endpoints and agrees with doctor on opt-in", async (t) => {
-    for (const optedIn of [false, true]) {
-      const result = loadGemini(optedIn ? {} : undefined);
+    for (const [settings, optedIn, off] of [[undefined, false, false], [{}, true, false], [{ enabled: false }, false, true]] as const) {
+      const result = loadGemini(settings);
       assert.ok(result.ok, !result.ok ? result.error.message : undefined);
       const { config, configPath, fileFound, configuredProviders } = result.value;
       const refused: string[] = [];
@@ -744,10 +746,10 @@ describe("Gemini config block", () => {
         const end = t.mock.method(res, "end", () => res);
         if (endpoint === "messages") await handler.handleMessages(req, res, Buffer.alloc(0), {}, "fixture-target");
         else handler.handleCountTokens(req, res, Buffer.alloc(0));
-        assert.equal(res.statusCode, optedIn && endpoint === "count_tokens" ? 200 : 400);
+        assert.equal(res.statusCode, !off && endpoint === "count_tokens" ? 200 : 400);
         assert.equal(end.mock.callCount(), 1);
         const body = String(end.mock.calls[0]?.arguments[0]);
-        if (!optedIn) assert.match(body, /Gemini is not turned on/);
+        if (off) assert.match(body, /Gemini is not turned on/);
         else if (endpoint === "count_tokens") assert.deepEqual(JSON.parse(body), { input_tokens: 0 });
         else assert.doesNotMatch(body, /sign in/i);
       }

@@ -382,15 +382,15 @@ it("renders a transport interruption through the fixed Gemini error table in bot
   }
 });
 
-it("keeps count_tokens local and refuses requests when not opted in", async () => {
-  const active = rig(async () => reply());
+it("keeps auto count_tokens local and refuses explicitly off requests", async () => {
+  const active = rig(async () => reply(), { provider: { ...provider, optedIn: false } });
   const count = new ClientResponse();
   active.handler.handleCountTokens(client, count as unknown as ServerResponse, Buffer.from("a local request"));
   assert.equal(count.status, 200);
   assert.ok(JSON.parse(count.body).input_tokens > 0);
   assert.deepEqual(active.reads, []);
   assert.deepEqual(active.calls, []);
-  const disabled = rig(async () => reply(), { provider: { ...provider, optedIn: false } });
+  const disabled = rig(async () => reply(), { provider: { ...provider, optedIn: false, enabled: false } });
   assert.equal((await disabled.send()).status, 400);
   const offCount = new ClientResponse();
   disabled.handler.handleCountTokens(client, offCount as unknown as ServerResponse, Buffer.from("local"));

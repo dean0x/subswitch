@@ -48,7 +48,7 @@ import { ParsedJsonBody } from "./json-members.js";
 import { PinMap } from "./fallback-plan.js";
 import {
   aliasesByProvider, enumerateDestinations, withCredential, codexCredentialFor, explicitAliasConflicts, isLoopbackHost, kimiCredentialFor,
-  routingNameCollisions, providerConfigFor,
+  routingNameCollisions, providerConfigFor, providerState,
   type Config, type CredentialKindTable, type CursorProviderConfig, type LoadConfigResult, type RoutingDestination,
 } from "./config.js";
 import { createConsoleLogger, isAuthFallbackLogTarget, noopLogger, type Logger } from "./logger.js";
@@ -617,7 +617,7 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
   const generation = lifecycle.replace({
     together: { config: together, deps: keyReaderDeps, create: () => createTogetherProvider(together, logger, keyReaderDeps, routingOptions.fetchImpl) },
     ...(kimi.optedIn ? { kimi: { config: kimi, deps: kimiDeps, create: () => createKimiProvider(kimi, logger, kimiDeps) } } : {}),
-    ...(gemini.optedIn ? { gemini: { config: gemini, deps: geminiDeps,
+    ...(providerState(gemini).requestable ? { gemini: { config: gemini, deps: geminiDeps,
       create: () => createGeminiProvider(gemini, logger, geminiDeps, geminiProcessState) } } : {}),
   }, cursorConfig.optedIn ? cursorConfig : undefined);
   if (!generation.ok) return generation;
@@ -678,7 +678,7 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
   const providers = {
     codex,
     together: hot.together,
-    // Without the block, the fixed local error makes no store and reads no credential, file or network.
+    // A local off reply makes no credential, file or network call.
     kimi: hot.kimi ?? notOptedInHandler("Kimi", "kimi", hint),
     gemini: hot.gemini ?? notOptedInHandler("Gemini", "gemini", hint),
     cursor: cursorHandler,
@@ -697,8 +697,10 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
     config,
     destinations,
     providers,
-    authFallbacks: buildAuthFallbackTable(config, resolve, id =>
-      (id !== "together" || together.optedIn) && destinations.some(destination => destination.id === id && destination.active), logger),
+    authFallbacks: buildAuthFallbackTable(config, resolve, id => {
+      if (id !== "codex" && id !== "together") return providerState(config.providers[id]).requestable;
+      return (id !== "together" || together.optedIn) && destinations.some(destination => destination.id === id && destination.active);
+    }, logger),
     acquireProviders: generation.value.acquire,
     replyCursorNotOptedIn: cursorNotOptedInHandler.reply,
     ...(fallback === undefined ? {} : { fallback }),
@@ -1357,7 +1359,7 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
           route = "invalid_qualified";
           const { status, type, text, headers } = invalidQualifiedModelError(model);
           model = undefined;
-          const body = decision.provider === "gemini" && !config.providers.gemini.optedIn
+          const body = decision.provider === "gemini" && !providerState(config.providers.gemini).requestable
             ? notOptedInBody("Gemini", "gemini", config.hints?.notEnabled)
             : toAnthropicErrorBody(type, text);
           respondJson(res, status, body, headers);

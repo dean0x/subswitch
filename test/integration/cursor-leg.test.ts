@@ -53,7 +53,7 @@ const sse = (body: string): Record<string, unknown>[] => body.split("\n\n").flat
 const fixture = async (t: TestContext, scenario: FakeCursorScenario, overrides: Record<string, unknown> = {},
   files: { readonly missingEntry?: boolean; readonly unsafeState?: boolean; readonly staleWorkspace?: boolean;
     readonly allowPrepare?: () => Promise<boolean>; readonly onSnapshot?: () => void;
-    readonly authFallbacks?: Readonly<Record<string, { readonly claudeModel: string }>> } = {}) => {
+    readonly gemini?: Readonly<{ enabled: boolean }>; readonly authFallbacks?: Readonly<Record<string, { readonly claudeModel: string }>> } = {}) => {
   const home = await realpath(await mkdtemp(join(tmpdir(), "cursor-leg-")));
   const cleanup: (() => Promise<void>)[] = [() => rm(home, { recursive: true, force: true })];
   t.after(async () => {
@@ -74,7 +74,7 @@ const fixture = async (t: TestContext, scenario: FakeCursorScenario, overrides: 
     const parse = (cursor: Record<string, unknown> | undefined, notEnabled?: string) => {
       const parsed = loadConfig({ configPath: "inline-test-config.json", globalConfigPath: false, env: {},
         readFile: () => JSON.stringify({ port, anthropic: { baseUrl: upstream.url }, hints: { notEnabled },
-          authFallbacks: files.authFallbacks, providers: { cursor, codex: { authFile: join(home, "absent.json") } } }) });
+          authFallbacks: files.authFallbacks, providers: { cursor, gemini: files.gemini, codex: { authFile: join(home, "absent.json") } } }) });
       assert.ok(parsed.ok);
       return parsed.value;
     };
@@ -186,6 +186,15 @@ test("refuses a paid model before any CLI start when the Cursor block is empty",
   await issue(response, 400, "invalid_request_error", paidRefusal);
 });
 
+for (const enabled of [false, true, undefined]) {
+  test(`TP-23: Gemini state ${enabled} cannot permit a paid Cursor model`, async t => {
+    const relay = await fixture(t, { runs: {} }, {}, enabled === undefined ? {} : { gemini: { enabled } });
+    await issue(await relay.post({ ...request("paid"), model: "cursor:claude-opus-5-5-high" }), 400,
+      "invalid_request_error", paidRefusal);
+    assert.deepEqual(relay.forms, []);
+  });
+}
+
 test("refuses a paid model with explicit opt-out before any Cursor CLI start (TP-92)", async (t) => {
   const relay = await fixture(t, { runs: {} }, { allowPaidModels: false });
 
@@ -217,7 +226,7 @@ test("refuses the final paid ID from a Cursor alias before any CLI run (TP-23, T
 test("bare Cursor families send the mapped CLI ID and get the fixed reply when off (TP-103, TP-105)", async (t) => {
   const relay = await fixture(t, { runs: {
     grok: success("grok reply"), composer: success("composer reply", "00000000-0000-4000-8000-000000000002"),
-  } });
+  } }, {}, { gemini: { enabled: false } });
   for (const name of ["grok", "composer"]) {
     const response = await relay.post({ ...request(name), model: name, output_config: { effort: "medium" } });
     assert.equal(response.status, 200);

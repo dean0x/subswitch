@@ -413,7 +413,7 @@ for (const { stop, status, text, firstCalls, freshCalls } of [
 
     assert.deepEqual(await apply(geminiConfig({ requestTimeoutMs: 1234 })), first);
     assert.deepEqual(calls.splice(0), freshCalls);
-    const off = await apply(geminiConfig());
+    const off = await apply(geminiConfig({ enabled: false }));
     assert.equal(off.status, 400);
     assert.ok(off.body.includes("Gemini is not turned on."));
     assert.deepEqual(calls, []);

@@ -158,6 +158,19 @@ test("ends a committed Codex response with a stream error after the upstream clo
   assert.equal(rig.oauth.requests.length, 0);
 });
 
+test("TP-94: switches from an auto Gemini source after inference refuses the sign-in", async t => {
+  const fixture = await startGeminiFake(t, reply(401));
+  const logs: string[] = [];
+  const rig = await relay(t, "carbon", {}, { providerDeps: { gemini: fixture.deps },
+    logger: createConsoleLogger("info", line => logs.push(line)) });
+  assert.deepEqual(fixture.execs, []);
+  await expectReply(await rig.send(), 200, success);
+  rig.forwarded();
+  assert.deepEqual(fixture.upstream.requests.map(req => req.url), [BOOTSTRAP, GENERATE]);
+  assert.ok(logs.some(line => line.startsWith("level=warn event=auth_fallback ") && line.endsWith("reason=upstream_auth")));
+  assert.ok(logs.some(line => line.includes("event=request_complete ") && line.includes("route=auth_fallback:gemini")));
+});
+
 const geminiSignIn = authError("The Gemini sign-in is not usable. Sign in again with `agy` in your own Terminal.");
 
 function gemini(t: TestContext, fixture: Awaited<ReturnType<typeof startGeminiFake>>, reader = fixture.deps.reader, row = true) {

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { estimateTokens } from "./codex-request.js";
 import { aggregateFrames } from "./codex-response.js";
-import type { GeminiProviderConfig } from "./config.js";
+import { providerState, type GeminiProviderConfig } from "./config.js";
 import { deriveConversationKey } from "./conversation-key.js";
 import { createGeminiBootstrap, type GeminiBootstrapDeps, type GeminiProject } from "./gemini-bootstrap.js";
 import { GEMINI_USER_AGENT } from "./gemini-constants.js";
@@ -61,7 +61,7 @@ const fixedRunnerLogger = (logger: Logger): Logger => ({
 
 export const createGeminiHandler = (deps: GeminiHandlerDeps): ProviderHandler => {
   const { provider, auth, logger, signatures, accountBlock, fetchImpl } = deps;
-  if (!provider.optedIn) return notOptedInHandler("Gemini", "gemini");
+  if (!providerState(provider).requestable) return notOptedInHandler("Gemini", "gemini");
   const bootstrap = createGeminiBootstrap(deps);
   const runnerLogger = fixedRunnerLogger(logger);
   const url = `${provider.baseUrl.replace(/\/+$/, "")}/v1internal:streamGenerateContent?alt=sse`;
