@@ -13,6 +13,7 @@
  */
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { EventEmitter, once } from "node:events";
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -27,6 +28,39 @@ import { loadConfig } from "../../src/config.js";
 import { createProxyServer } from "../../src/server.js";
 import { buildTestDeps } from "../helpers/server-deps.js";
 import type { ModelResolution } from "../../src/models.js";
+import type { LogFields, LogLevel } from "../../src/logger.js";
+
+for (const [model, route, warnCount] of [
+  ["gpt-fixture-undeclared", "anthropic:unresolved", 1],
+  ["claude-sonnet-fixture", "anthropic", 0],
+] as const) {
+  it(`forwards ${model} unchanged and logs route ${route}`, async t => {
+    const anthropic = await startFakeUpstream((_req, res) => res.end("origin"));
+    t.after(anthropic.close);
+    const logs: Array<{ level: LogLevel; event: string; fields: LogFields | undefined }> = [];
+    const events = new EventEmitter();
+    const relay = await startSubswitch({ anthropic: { baseUrl: anthropic.url } }, {
+      logger: { log(level, event, fields) {
+        logs.push({ level, event, fields });
+        if (event === "request_complete" && fields?.path === "/v1/messages") events.emit("complete");
+      } },
+    });
+    t.after(relay.close);
+
+    const body = JSON.stringify({ model, max_tokens: 16, messages: [{ role: "user", content: "hi" }] });
+    const complete = once(events, "complete", { signal: t.signal });
+    const response = await fetch(`${relay.url}/v1/messages`, {
+      method: "POST", headers: { "content-type": "application/json" }, body,
+    });
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), "origin");
+    assert.deepEqual(anthropic.requests.map(request => request.body), [Buffer.from(body)]);
+    await complete;
+    const warnings = logs.filter(log => log.event === "model_unresolved");
+    assert.deepEqual(warnings.map(log => log.level), Array.from({ length: warnCount }, () => "warn"));
+    assert.equal(logs.find(log => log.event === "request_complete")?.fields?.route, route);
+  });
+}
 
 // ---------------------------------------------------------------------------
 // F7: ambiguous family → fail-open (forwarded to Anthropic, warn log carries provider list)

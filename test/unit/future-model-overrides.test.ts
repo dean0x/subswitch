@@ -8,7 +8,7 @@ import { loadConfig } from "../../src/config.js";
 import { buildTestDeps } from "../helpers/server-deps.js";
 import { runDoctor, type DoctorIO } from "../../src/doctor.js";
 import { noopLogger } from "../../src/logger.js";
-import { MODEL_REGISTRY, buildRoutingTable, resolveModel } from "../../src/models.js";
+import { MODEL_REGISTRY, buildRoutingTable, reasoningEffortsForModel, resolveModel } from "../../src/models.js";
 import { emptyAliases } from "../helpers/provider-aliases.js";
 
 const future = "gpt-fixture-next-sol";
@@ -61,7 +61,10 @@ describe("explicit future Codex model overrides", () => {
       const deps = buildTestDeps(config, noopLogger);
       assert.ok(deps.ok);
       try {
-        assert.deepEqual(deps.value.resolve(requested), { kind: "resolved", target: { id: future, provider: "codex" } });
+        const resolution = deps.value.resolve(requested);
+        assert.deepEqual(resolution, { kind: "resolved", target: { id: future, provider: "codex" } });
+        assert.equal(resolution.kind, "resolved");
+        assert.deepEqual(reasoningEffortsForModel(MODEL_REGISTRY, resolution.target.id), ["low", "medium", "high", "xhigh", "max"]);
       } finally { deps.value.forwardAnthropic.close?.(); deps.value.forwardOpenai?.close(); }
     });
   }

@@ -1992,6 +1992,7 @@ how the request was dispatched. Valid values:
 | `anthropic` | The relay sends the body to Anthropic unchanged by default. For a named match, it replaces the model value with `claudeModel` and adjusts `content-length` as needed. It preserves all other body bytes. An off named rule still selects `claudeModel`, but it cannot use a fallback. |
 | `anthropic:streamed` | The body exceeds the buffer limit. The relay reads the model from the prefix and streams the body to Anthropic. |
 | `anthropic:streamed:unsniffed` | The body exceeds the buffer limit. The prefix does not identify a model, so the relay streams the body to Anthropic. |
+| `anthropic:unresolved` | The relay sends an undeclared model ID to Anthropic unchanged and logs `model_unresolved` once. Reserved Claude names do not cause this warning. |
 | `anthropic:ambiguous` | Fail-open forward: two providers claim the same family name; relay forwards to Anthropic and emits `ambiguous_model_name` warn |
 | `anthropic:fallback` | Fail-open forward: colon-qualified name whose prefix is not a registered provider; relay forwards to Anthropic and emits `unknown_provider_qualifier` warn |
 | `codex:{endpoint}:{model}` | The relay sends the request to Codex, for example `codex:messages:gpt-6.2-sol` or `codex:count_tokens:gpt-6.2-sol`. |
@@ -2007,8 +2008,7 @@ how the request was dispatched. Valid values:
 | `codex_ingress:unknown` | Reserved `/codex` path not belonging to either supported endpoint base. |
 | `internal_error` | Unhandled exception during request handling; relay returned a synthesized 500 |
 
-The `anthropic:ambiguous` and `anthropic:fallback` values both carry the `anthropic` prefix so
-leg-level filtering (`route starts with anthropic`) continues to work. Codex ingress
+All Anthropic route labels start with `anthropic`. Use that prefix to filter for the Anthropic leg. Codex ingress
 uses the separate `codex_ingress` prefix; its ingress route label is not a destination-provider label.
 When a redirect selects a provider, the relay uses that provider's usual `route` value.
 Check `redirect` to identify the match.
@@ -2031,6 +2031,7 @@ Check `redirect` to identify the match.
 | `auth_fallback` | `warn` | provider, model or entry, target, reason | The relay sends one request to Claude. The reason is `credential_missing`, `credential_expired` or `upstream_auth`. The `target` field names the source: its non-Claude catalog ID or `entry=<n>`. |
 | `auth_fallback_declined` | `warn` | provider, model or entry, reason | A thinking block stops a switch that would run. The reason is `history_thinking`. |
 | `ambiguous_model_name` | `warn` | model | Two providers claim the same family name. `model` carries the ambiguous name annotated with the provider list: `"name (p1, p2)"`. Request is forwarded to Anthropic (route `anthropic:ambiguous`). |
+| `model_unresolved` | `warn` | model | The relay sends an undeclared model ID to Anthropic (route `anthropic:unresolved`). |
 | `unknown_provider_qualifier` | `warn` | model | Colon-qualified model name whose prefix is not a registered provider. `model` is the full as-requested name (e.g. `"kimee:k2"`). Request is forwarded to Anthropic (route `anthropic:fallback`). |
 | `host_rejected` | `warn` | path, errorCode, status | The [loopback `Host`/`Origin` gate](#loopback-hostorigin-gate) refused the request. `errorCode` is the reason (`missing_host`, `foreign_host`, `foreign_origin`) followed by the offending value, lower-cased, restricted to the authority charset and capped at 64 characters. The value appears here and nowhere else — it is never reflected into the response body. |
 

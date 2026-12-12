@@ -66,6 +66,7 @@ import {
   aliasShadowDetail,
   buildRoutingTable,
   invalidQualifiedModelError,
+  isReservedAnthropicName,
   resolveModel as resolveModelFromTable,
   MODEL_REGISTRY,
   routableModelCount,
@@ -1273,6 +1274,10 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
             // "anthropic:streamed:unsniffed" means the key was absent or beyond the sniff
             // window — the relay fails open to Anthropic per ADR-010.
             route = model !== undefined ? "anthropic:streamed" : "anthropic:streamed:unsniffed";
+          }
+          if (rule === undefined && resolution.kind === "unresolved" && model !== undefined && !isReservedAnthropicName(model)) {
+            route = "anthropic:unresolved";
+            logger.log("warn", "model_unresolved", { model });
           }
           deps.forwardAnthropic(req, res, rewritten?.body ?? forwardBody, undefined, rewritten?.rawHeaders);
           return;
