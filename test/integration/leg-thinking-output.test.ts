@@ -15,6 +15,7 @@ import { assistant, init, result, thinking } from "../fixtures/cursor-events.js"
 import { geminiCandidate, startGeminiFake } from "../fixtures/gemini.js";
 import { messageFrames, nativeEvents } from "../fixtures/native-messages.js";
 import { chatChunk, chatSse } from "../helpers/chat-sse.js";
+import { signedInProcess } from "../helpers/cursor-fake-agent.js";
 import { makeAccessToken, makeAuthFileContent, sseHandler, startFakeUpstream, startSubswitch } from "./fake-upstreams.js";
 
 const TEXT = "Visible reply sentinel";
@@ -97,11 +98,14 @@ const cursor = async (t: TestContext): Promise<LegFixture> => {
   await mkdir(stateDir, { mode: 0o700 });
   await writeFile(entryPath, "// Fixture entry.\n");
   const events = [init, thinking(THOUGHT), assistant(TEXT), result].map(event => `${JSON.stringify(event)}\n`);
-  const runner: CursorRunner = { start: ({ kind }) => ok({
-    stdin: new Writable({ write(_chunk, _encoding, done) { done(); } }),
-    stdout: Readable.from(kind === "run" ? events : []),
-    stderr: Promise.resolve(ok(Buffer.alloc(0))), exited: Promise.resolve(ok({ code: 0, signal: null })), killGroup: () => {},
-  }) };
+  const runner: CursorRunner = { start: ({ kind }) => {
+    if (kind === "status") return ok(signedInProcess());
+    return ok({
+      stdin: new Writable({ write(_chunk, _encoding, done) { done(); } }),
+      stdout: Readable.from(kind === "run" ? events : []),
+      stderr: Promise.resolve(ok(Buffer.alloc(0))), exited: Promise.resolve(ok({ code: 0, signal: null })), killGroup: () => {},
+    });
+  } };
   return { model: "cursor:composer-2.5", providers: { cursor: {} }, providerDeps: {
     cursor: { prepare: async () => ok({ stateDir, entryPath, runnerFor: () => runner }) },
   } };

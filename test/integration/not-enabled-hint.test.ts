@@ -1,10 +1,7 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { loadConfig } from "../../src/config.js";
-import { err, ok } from "../../src/result.js";
+import { err } from "../../src/result.js";
 import { closeProviders, createProxyServer, listenServer } from "../../src/server.js";
 import { buildTestDeps } from "../helpers/server-deps.js";
 import { startFakeUpstream, startSubswitch } from "./fake-upstreams.js";
@@ -54,7 +51,6 @@ for (const { route, model, name, key, overWindow } of cases) {
 }
 
 it("uses the current Cursor choice for complete and over-window requests", async (t) => {
-  const stateDir = await mkdtemp(join(tmpdir(), "subswitch-cursor-choice-"));
   const load = (cursorOn: boolean) => loadConfig({ configPath: "fixture", env: {}, readFile: () => JSON.stringify({
     providers: { cursor: { enabled: cursorOn } },
     limits: { maxBufferedBodyBytes: 256 }, hints: { notEnabled: "Ask about {id}." },
@@ -68,7 +64,7 @@ it("uses the current Cursor choice for complete and over-window requests", async
   const built = buildTestDeps(start.value.config, { log: (_level, event) => events.push(event) }, {
     providerDeps: { cursor: { prepare: async (port) => {
       ports.push(port);
-      return ok({ stateDir, runnerFor: () => ({ start: () => err("binary_missing") }) });
+      return err("binary_missing");
     } } },
   });
   assert.equal(built.ok, true);
@@ -77,7 +73,6 @@ it("uses the current Cursor choice for complete and over-window requests", async
   t.after(async () => {
     await closeProviders(built.value.providers);
     await new Promise<void>((resolve) => { server.close(() => resolve()); server.closeAllConnections(); });
-    await rm(stateDir, { recursive: true, force: true });
   });
   assert.equal((await listenServer(server, 0, "127.0.0.1")).ok, true);
   const address = server.address();
@@ -111,6 +106,12 @@ it("uses the current Cursor choice for complete and over-window requests", async
   assert.equal(back.ok, true);
   current = back.value;
   await count();
+  assert.deepEqual(ports, []);
+  const firstTurn = await send("/v1/messages");
+  assert.equal(firstTurn.status, 503);
+  assert.deepEqual(await firstTurn.json(), { type: "error", error: {
+    type: "api_error", message: "Subswitch could not find a usable Cursor CLI binary.",
+  } });
   assert.deepEqual(ports, [address.port]);
   assert.ok(!events.includes("config_restart_required"));
 });
