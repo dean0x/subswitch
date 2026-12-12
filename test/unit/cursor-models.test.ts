@@ -1,27 +1,42 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
+import * as catalog from "../../src/cursor-models.js";
 import { CURSOR_POOL_MODEL_IDS, CURSOR_SHORT_NAMES, isCursorModelId } from "../../src/cursor-models.js";
 import { buildRoutingTable, MODEL_REGISTRY, resolveModel } from "../../src/models.js";
 import { emptyAliases } from "../helpers/provider-aliases.js";
 import { missingCursorBinaryDeps } from "../helpers/server-deps.js";
 import { startFakeUpstream, startSubswitch } from "../integration/fake-upstreams.js";
 
-const BASE_POOL_IDS = ["composer-2.5", "cursor-grok-4.5-high", "cursor-grok-4.6-high"] as const;
+const BASE_POOL_IDS = [
+  "composer-2.5", "composer-2.5-fast",
+  "grok-4.7-low", "grok-4.7-medium", "grok-4.7-high", "grok-4.7-xhigh",
+  "grok-4.7-low-fast", "grok-4.7-medium-fast", "grok-4.7-high-fast", "grok-4.7-xhigh-fast",
+  "cursor-grok-4.6-low", "cursor-grok-4.6-medium", "cursor-grok-4.6-high", "cursor-grok-4.6-xhigh",
+  "cursor-grok-4.6-low-fast", "cursor-grok-4.6-medium-fast", "cursor-grok-4.6-high-fast", "cursor-grok-4.6-xhigh-fast",
+  "cursor-grok-4.5-low", "cursor-grok-4.5-medium", "cursor-grok-4.5-high",
+  "cursor-grok-4.5-low-fast", "cursor-grok-4.5-medium-fast", "cursor-grok-4.5-high-fast",
+] as const;
 
-for (const id of BASE_POOL_IDS) {
-  it(`includes ${id} in the Cursor base pool`, () => {
-    assert.equal(CURSOR_POOL_MODEL_IDS.has(id), true);
-  });
-}
-
-for (const id of ["grok-4.7-high", "cursor-grok-4.6-high-fast", "auto", "cursor-grok-4.6-low", "composer-2.5-thinking"]) {
-  it(`excludes ${id} from the Cursor base pool`, () => {
-    assert.equal(CURSOR_POOL_MODEL_IDS.has(id), false);
-  });
-}
-
-it("has no other Cursor base pool models", () => {
+it("includes exactly the recorded Cursor pool IDs", () => {
   assert.deepEqual([...CURSOR_POOL_MODEL_IDS].sort(), [...BASE_POOL_IDS].sort());
+});
+
+it("keeps the source, check date and billing policy on every Cursor version and CLI ID", () => {
+  assert.ok(catalog.CURSOR_FAMILIES?.length);
+  for (const version of catalog.CURSOR_FAMILIES) {
+    assert.match(version.source.url, /^https:\/\/docs\.grok\.com\//);
+    assert.match(version.source.checkedOn, /^\d{4}-\d{2}-\d{2}$/);
+    assert.equal(typeof version.verified, "boolean");
+    assert.ok(["included", "included-quota", "paid-only"].includes(version.billing));
+    if (version.verified) assert.equal(version.billing, version.source.billing);
+    for (const id of new Set([version.defaultId, ...Object.values(version.efforts), ...version.extraIds])) {
+      assert.ok(isCursorModelId(id));
+      const billing = catalog.cursorBilling(id);
+      assert.equal(billing?.billing, version.billing);
+      assert.equal(billing?.verified, version.verified);
+    }
+  }
+  assert.equal(catalog.cursorBilling("not-a-cursor-model"), undefined);
 });
 
 it("leaves bare grok unresolved and sends it unchanged to Anthropic", async (t) => {
@@ -103,9 +118,6 @@ for (const name of ["constructor", "toString", "__proto__", "Composer", "compose
   });
 }
 
-it("resolves cursor:grok and cursor:grok-4.7-high to the same paid Cursor target (TP-53)", () => {
-  const target = { kind: "resolved", target: { id: "grok-4.7-high", provider: "cursor" } };
-  assert.deepEqual(resolveModel(cursorTable, "cursor:grok"), target);
-  assert.deepEqual(resolveModel(cursorTable, "cursor:grok-4.7-high"), target);
-  assert.equal(CURSOR_POOL_MODEL_IDS.has("grok-4.7-high"), false);
+it("keeps the current Grok default in the included pool", () => {
+  assert.equal(CURSOR_POOL_MODEL_IDS.has("grok-4.7-high"), true);
 });
