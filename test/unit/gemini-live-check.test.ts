@@ -106,8 +106,10 @@ it("uses the scratch port instead of the relay port in the default user config",
 
 it("refuses a Gemini block in the default user config even if SUBSWITCH_CONFIG names another file", async (t) => {
   const { home, env, userFile } = await scratchConfig(t);
-  await writeFile(userFile, JSON.stringify({ port: DEFAULT_PORT, providers: { gemini: {} } }));
-  assert.deepEqual(check.checkUserConfig(env, home), { ok: false, error: "user_config_has_gemini_block" });
+  for (const gemini of [{}, { enabled: false }]) {
+    await writeFile(userFile, JSON.stringify({ port: DEFAULT_PORT, providers: { gemini } }));
+    assert.deepEqual(check.checkUserConfig(env, home), { ok: false, error: "user_config_has_gemini_block" });
+  }
 });
 
 it("keeps the first terminal quota or sign-in stop and does not send again", async () => {

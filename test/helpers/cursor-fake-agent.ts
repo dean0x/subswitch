@@ -1,5 +1,14 @@
 import { chmod, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { PassThrough, Readable } from "node:stream";
+import type { CursorProcess } from "../../src/cursor-runner.js";
+import { ok } from "../../src/result.js";
+
+export const signedInProcess = (): CursorProcess => ({
+  stdin: new PassThrough(), stdout: Readable.from([Buffer.from("Logged in\n")]),
+  stderr: Promise.resolve(ok(Buffer.alloc(0))), exited: Promise.resolve(ok({ code: 0, signal: null })),
+  killGroup: () => {},
+});
 
 interface FakeRun {
   readonly events?: readonly unknown[];

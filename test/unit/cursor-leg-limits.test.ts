@@ -12,6 +12,7 @@ import { err, ok } from "../../src/result.js";
 import { createCursorHandlerView } from "../../src/server.js";
 import type { ProviderHandler } from "../../src/provider-handler.js";
 import { assistant, init, result } from "../fixtures/cursor-events.js";
+import { signedInProcess } from "../helpers/cursor-fake-agent.js";
 
 const pool = "composer-2.5";
 const paid = "claude-opus-5-5-high";
@@ -34,7 +35,9 @@ function fixture(check: (signal?: AbortSignal) => Promise<void> = async () => {}
       closed: false, registerLeg: () => { calls.admissions++; return ok(() => {}); },
       registerWorkspace: () => ok(undefined), adoptWorkspace: () => {}, removeWorkspace: async () => {},
     },
-    runner: { start: () => {
+    runner: { start: ({ kind }) => {
+      if (kind === "status") return ok(signedInProcess());
+      assert.equal(kind, "run");
       calls.runs++;
       return ok({
         stdin: new Writable({ write(_data, _encoding, done) { done(); } }),

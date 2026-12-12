@@ -19,9 +19,9 @@ permissions, and execution loop.
   For a named match on this path, SubSwitch replaces the model value with `claudeModel` and adjusts `content-length` as needed.
   It preserves all other body bytes. An off named rule still selects `claudeModel`, but it cannot use a fallback.
   A [model redirect](#model-redirect) can send a request to a different provider.
-- **Claude Code → Together AI (paid, opt-in per model):** `together:<model-id>` names,
-  registered Together ids, and registered Together family names go to Together Chat
-  Completions. Together charges your balance for each request.
+- **Claude Code → Together AI (paid):** Direct requests require a `providers.together` block.
+  With this block, `together:<model-id>` names, registered Together IDs and registered family names go to Together Chat Completions.
+  Together charges your balance for each request.
   Claude Code is the only supported client for this route; the Codex client integration
   does not route to Together. See [Together AI (paid API key)](#together-ai-paid-api-key).
 - **Claude Code → Kimi Code:** A Kimi request uses your Kimi CLI sign-in.
@@ -99,7 +99,7 @@ Check the file rules with `subswitch doctor`. Wait at least 1 s after the write.
   Kimi needs a `providers.kimi` block. The relay refuses an invalid active rule at startup.
 - The health reply includes `modelRedirects` only if the relay has rules.
   This list includes disabled rules.
-- **Paid use requires opt-in.** Name `together:<model-id>` in a request to authorize paid use, even if the model is not in the registry.
+- **Paid use requires opt-in.** Direct requests require a `providers.together` block. Use `together:<model-id>` for an unregistered model.
   If a rule to a paid target has `"metered": true`, requests for the rule's Claude source model can incur charges.
   See [Together spend](#together-spend).
 - If a request matches a `target` rule, it never reaches Anthropic. This rule has no fallback list.
@@ -661,9 +661,9 @@ npm run doctor     # same as `subswitch doctor`
 ## Together AI (paid API key)
 
 > **This route costs money.** Together AI bills each request per token to your own
-> Together API key. It is the only paid API-key destination in SubSwitch. A request that
-> names a Together model, or an active [model redirect](#model-redirect) to Together, can
-> use your balance. A Together model name is a `together:<model-id>` name, or the id or
+> Together API key. Direct requests require a `providers.together` block.
+> An active metered [model redirect](#model-redirect) to Together can use your balance without that block.
+> A Together model name is a `together:<model-id>` name, or the id or
 > family name of a [registered Together model](#together-models).
 
 Claude Code is the only supported client for this route. The Codex client integration
@@ -823,9 +823,7 @@ Together model used the whole max_tokens limit (N tokens) for reasoning and retu
 
 ### Together local access
 
-SubSwitch listens on `127.0.0.1` and has no local token. **Any local process on this
-machine can send a Together request to the proxy, and SubSwitch sends that request to
-Together with your key.** The [`Host`/`Origin` gate](#loopback-hostorigin-gate) stops web
+SubSwitch listens on `127.0.0.1` and has no local token. **Any local process can use the Together routes that you enable.** The [`Host`/`Origin` gate](#loopback-hostorigin-gate) stops web
 pages, not local processes. Keep the Together balance small.
 When you do not use Together, stop the relay. For the login service, use `subswitch service uninstall`.
 
@@ -838,8 +836,8 @@ The whole `providers.together` block loads only from the user configuration
 (`$XDG_CONFIG_HOME/subswitch/config.json`, default `~/.config/subswitch/config.json`) or
 from the file that `SUBSWITCH_CONFIG` names. A project `subswitch.config.json` that sets
 `providers.together`, even to `{}` or `null`, fails at load. Do not copy the
-`providers.together` block of the example config into a project file. The block is
-optional; without it the defaults apply.
+`providers.together` block of the example config into a project file.
+Without the block, direct requests get a local 400. Metered redirects use the default settings.
 
 ```json
 {
@@ -1227,7 +1225,8 @@ The Cursor model and billing checks still apply to the final ID.
 `aliases`, `allowPaidModels` and `maxRunOutputTokens` use the config in effect at the start of each request.
 The relay keeps the first Cursor start values for `binaryPath`, `requestTimeoutMs`, `streamIdleTimeoutMs`,
 `maxConversationTokens`, `toolCallWindowMs`, `maxConversations`, `conversationIdleMs`, and `maxConcurrentRuns`.
-If you add the block again with a different value for one of these keys, the relay logs `config_restart_required`.
+If the new values differ from the first start values, the relay logs `config_restart_required`.
+This rule also applies when you remove the block to return to auto mode. It does not apply when you turn Cursor off.
 
 Paid model runs need `providers.cursor.allowPaidModels: true`. No restart is necessary.
 To turn off paid runs, remove the key or set it to `false`. The change applies after the reload.
@@ -1563,9 +1562,9 @@ It does not replace the missing source with defaults.
 | --- | --- |
 | `modelRedirects`, `authFallbacks`, `hints.notEnabled` | Claude Code model rules, sign-in fallbacks and provider-off hints |
 | `providers.codex.aliases` | Codex model aliases on the Claude Code path |
-| `providers.together` | Together settings. Removal restores the defaults; it does not turn the provider off. |
+| `providers.together` | Removal turns off direct requests and Together sources in `authFallbacks`. An explicit metered redirect still applies. |
 | `providers.kimi`, `providers.gemini` | Provider settings for Kimi and Gemini |
-| `providers.cursor` block off or on; `allowPaidModels` and `maxRunOutputTokens` | See [Cursor configuration](#cursor-configuration) |
+| `providers.cursor` mode, `aliases`, `allowPaidModels` and `maxRunOutputTokens` | See [Cursor configuration](#cursor-configuration) |
 | `limits.maxBufferedBodyBytes` | Claude Code requests |
 
 These keys need a relay restart: `port`, `logLevel`, `configVersion`, `accessProfiles`, `routes`,
@@ -2241,12 +2240,10 @@ commit conventions. By participating you agree to the
 ## Security
 
 subswitch is a loopback-only proxy that handles subscription credentials and, for the
-Together AI route, a paid API key. It has no local token, so any local process can send
-requests that spend the Together key; keep the Together balance small (see
-[Together local access](#together-local-access)). With a `providers.kimi` block,
-SubSwitch also reads and renews the sign-in file of your Kimi CLI (see
-[Kimi sign-in](#kimi-sign-in)), and any local process can send Kimi requests that use
-your Kimi plan. The [Cursor data and local access](#cursor-data-and-local-access)
+Together AI route, a paid API key. It has no local token. Any local process can use the Together routes that you enable.
+Keep the Together balance small (see [Together local access](#together-local-access)).
+In auto mode, Kimi requests use your global Kimi plan. SubSwitch reads and renews the Kimi CLI sign-in file on request
+(see [Kimi sign-in](#kimi-sign-in)). The [Cursor data and local access](#cursor-data-and-local-access)
 section describes the same local access for the Cursor route. Report vulnerabilities
 privately. See [SECURITY.md](SECURITY.md). Do not open a public issue for security reports.
 

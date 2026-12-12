@@ -8,7 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { z } from "zod";
 import { AnthropicMessageSchema } from "../../src/anthropic-wire-types.js";
-import { loadConfig, type Config, type LoadConfigResult } from "../../src/config.js";
+import { loadConfig, providerState, type Config, type LoadConfigResult } from "../../src/config.js";
 import { CURSOR_FOLDERS } from "../../src/cursor-contract.js";
 import { CURSOR_ERRORS, CURSOR_UNVERIFIED_BILLING, SIGN_IN_TEXT, type CursorErrorCode } from "../../src/cursor-errors.js";
 import { cursorBilling, isCursorPoolBilling } from "../../src/cursor-models.js";
@@ -186,7 +186,7 @@ export function preflight(userConfig: Result<LoadConfigResult, ProxyError>, mcpE
   { paidGrok = false, billing = cursorBilling }: { readonly paidGrok?: boolean; readonly billing?: typeof cursorBilling } = {}):
   Result<void, "user_config_invalid" | "user_config_has_cursor_block" | "mcp_entry_missing" | "grok_not_in_pool"> {
   if (!userConfig.ok) return err("user_config_invalid");
-  if (userConfig.value.configuredProviders.has("cursor")) return err("user_config_has_cursor_block");
+  if (providerState(userConfig.value.config.providers.cursor).kind !== "auto") return err("user_config_has_cursor_block");
   if (!mcpEntry) return err("mcp_entry_missing");
   if (paidGrok && !isCursorPoolBilling(billing(GROK_ID))) return err("grok_not_in_pool");
   return ok(undefined);

@@ -11,7 +11,7 @@ const quiet = (cursorRequests: number) => ({ cursorRequests, legEvent: null, rep
   continuation: null });
 const exit = (kind: string, stdout = "not_metered", code: number | null = 0, signal: string | null = null) =>
   ({ kind, failure: null, code, signal, stdout, stderr: "empty" });
-const preflight = [exit("mcp-list"), exit("mcp-enable")];
+const preflight = [exit("mcp-list"), exit("status"), exit("mcp-enable")];
 /** The fake client sends the unknown request three times. */
 const paidShape = { stream: "true", messages: 1, roles: ["user"], blocks: { text: 1, toolUse: 0, toolResult: 0, other: 0 } };
 const READ_SCHEMA = { offset: "integer", limit: "integer", pages: "string" };
@@ -34,12 +34,12 @@ it("uses only the fake CLI, verifies a tool resume, and writes only fixed report
   const list = trace.filter(({ kind }) => kind === "list").length;
   assert.ok(list > 0 && list <= 3);
   assert.deepEqual(await site.report(), [
-    { step: "plain_stream", outcome: "passed", cliStarts: { run: 1, status: 0, "mcp-list": 1, "mcp-enable": 1 },
+    { step: "plain_stream", outcome: "passed", cliStarts: { run: 1, status: 1, "mcp-list": 1, "mcp-enable": 1 },
       cliExits: [...preflight, exit("run", "under_1k")],
       claudeRequests: { messages: 1, countTokens: 1 }, usageSource: "result", client: answered, refusals: clean, diagnosis: quiet(1) },
-    { step: "tool_round_trip", outcome: "passed", cliStarts: { run: 3, status: 0, "mcp-list": list, "mcp-enable": 2 },
-      cliExits: [...Array.from({ length: list - 1 }, () => exit("mcp-list")), exit("mcp-enable"), exit("run", "under_1k"),
-        exit("run", "under_1k")],
+    { step: "tool_round_trip", outcome: "passed", cliStarts: { run: 3, status: 3, "mcp-list": list, "mcp-enable": 2 },
+      cliExits: [...Array.from({ length: list - 1 }, () => exit("mcp-list")), exit("status"), exit("mcp-enable"),
+        exit("run", "under_1k"), exit("status"), exit("run", "under_1k")],
       claudeRequests: { messages: 0, countTokens: 0 }, usageSource: "estimate_then_result", client: answered, refusals: clean,
       diagnosis: { ...quiet(2), readInput: readFact({ file_path: "string" }, true), continuation: { check: null, messages: [
         { role: "user", blocks: [{ kind: "text", reminder: false, result: null }] },
@@ -48,7 +48,7 @@ it("uses only the fake CLI, verifies a tool resume, and writes only fixed report
           isError: "absent", text: "file", detail: { resultLines: fileLines + 1, fileLines, numbered: true, numberFormat: "arrow",
             padded: true, leadingExtra: 0, trailingExtra: 1, reminder: false, fileInText: true } } }] },
       ] } } },
-    { step: "paid_refusal", outcome: "passed", cliStarts: { run: 3, status: 0, "mcp-list": list, "mcp-enable": 2 }, cliExits: [],
+    { step: "paid_refusal", outcome: "passed", cliStarts: { run: 3, status: 3, "mcp-list": list, "mcp-enable": 2 }, cliExits: [],
       claudeRequests: { messages: 0, countTokens: 0 }, usageSource: "none", client: errorExit, refusals: clean,
       diagnosis: { ...quiet(3), legEvent: "cursor_model_not_in_pool", paidRequests: [paidShape, paidShape, paidShape] } },
   ]);
@@ -75,7 +75,7 @@ for (const [variant, ending, run] of [["builtin", "the stop ends the CLI", exit(
   const site = await fixture(t, variant);
   assert.equal(await site.run(), 1);
   assert.deepEqual(await site.report(), [
-    { step: "plain_stream", outcome: "check_failed", cliStarts: { run: 1, status: 0, "mcp-list": 1, "mcp-enable": 1 },
+    { step: "plain_stream", outcome: "check_failed", cliStarts: { run: 1, status: 1, "mcp-list": 1, "mcp-enable": 1 },
       cliExits: [...preflight, run],
       claudeRequests: { messages: 1, countTokens: 1 }, usageSource: "none", client: errorExit, refusals: stopped,
       diagnosis: { ...quiet(1), legEvent: "cursor_tool_not_allowed",
@@ -93,11 +93,11 @@ it("stops at the cap if Cursor asks for a second Read in the same turn", async (
   const site = await fixture(t, "extra-read");
   assert.equal(await site.run(), 1);
   assert.deepEqual(await site.report(), [
-    { step: "plain_stream", outcome: "passed", cliStarts: { run: 1, status: 0, "mcp-list": 1, "mcp-enable": 1 },
+    { step: "plain_stream", outcome: "passed", cliStarts: { run: 1, status: 1, "mcp-list": 1, "mcp-enable": 1 },
       cliExits: [...preflight, exit("run", "under_1k")],
       claudeRequests: { messages: 1, countTokens: 1 }, usageSource: "result", client: answered, refusals: clean, diagnosis: quiet(1) },
-    { step: "tool_round_trip", outcome: "start_cap", cliStarts: { run: 2, status: 0, "mcp-list": 1, "mcp-enable": 2 },
-      cliExits: [exit("mcp-enable"), exit("run", "under_64k")],
+    { step: "tool_round_trip", outcome: "start_cap", cliStarts: { run: 2, status: 2, "mcp-list": 1, "mcp-enable": 2 },
+      cliExits: [exit("status"), exit("mcp-enable"), exit("run", "under_64k")],
       claudeRequests: { messages: 0, countTokens: 0 }, usageSource: "none", client: errorExit, refusals: stopped,
       diagnosis: { ...quiet(1), legEvent: "cursor_tool_not_allowed", replyCheck: "extra_tool" } },
   ]);
@@ -163,7 +163,7 @@ it("refuses the unknown ID before the one included Grok run in --paid-grok mode"
     { step: "paid_refusal", outcome: "passed", cliStarts: { run: 0, status: 0, "mcp-list": 0, "mcp-enable": 0 }, cliExits: [],
       claudeRequests: { messages: 0, countTokens: 0 }, usageSource: "none", client: errorExit, refusals: clean,
       diagnosis: { ...quiet(3), legEvent: "cursor_model_not_in_pool", paidRequests: [paidShape, paidShape, paidShape] } },
-    { step: "paid_reply", outcome: "passed", cliStarts: { run: 1, status: 0, "mcp-list": 1, "mcp-enable": 1 },
+    { step: "paid_reply", outcome: "passed", cliStarts: { run: 1, status: 1, "mcp-list": 1, "mcp-enable": 1 },
       cliExits: [...preflight, exit("run", "under_1k")],
       claudeRequests: { messages: 0, countTokens: 0 }, usageSource: "result", client: answered, refusals: clean, diagnosis: quiet(1) },
   ]);

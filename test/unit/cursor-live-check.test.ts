@@ -91,8 +91,10 @@ it("checks the exact phrase, checks the version, waits for the cooldown, then ru
 const load = (cursor?: object) => loadConfig({ configPath: "gate-test.json", globalConfigPath: false, env: {},
   readFile: () => JSON.stringify(cursor === undefined ? {} : { providers: { cursor } }) });
 
-it("refuses the user Cursor block even if paid models are off", () => {
-  assert.deepEqual(preflight(load({ allowPaidModels: false }), true), { ok: false, error: "user_config_has_cursor_block" });
+it("refuses the user Cursor block even if Cursor or paid models are off", () => {
+  for (const cursor of [{ allowPaidModels: false }, { enabled: false }]) {
+    assert.deepEqual(preflight(load(cursor), true), { ok: false, error: "user_config_has_cursor_block" });
+  }
 });
 
 it("refuses a missing built MCP entry with a fixed code", () => {

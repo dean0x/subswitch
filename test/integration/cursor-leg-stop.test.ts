@@ -9,6 +9,7 @@ import { CursorRegistry, registeredRunner } from "../../src/cursor-registry.js";
 import type { CursorProcess, WorkspaceDir } from "../../src/cursor-runner.js";
 import { err, ok } from "../../src/result.js";
 import { createCursorHandlerView } from "../../src/server.js";
+import { signedInProcess } from "../helpers/cursor-fake-agent.js";
 
 const nextTurn = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 
@@ -40,7 +41,11 @@ test("waits for a late stopped process exit before it records usage or removes t
   const logger = { log: () => {} };
   const core = createCursorLegCore({
     provider, registry,
-    runner: registeredRunner({ start: () => ok(delayedProcess(events)) }, registry),
+    runner: registeredRunner({ start: ({ kind }) => {
+      if (kind === "status") return ok(signedInProcess());
+      assert.equal(kind, "run");
+      return ok(delayedProcess(events));
+    } }, registry),
     workspaces: {
       create: async () => {
         assert.ok(registry.registerWorkspace(workspace).ok);

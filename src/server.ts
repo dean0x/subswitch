@@ -763,7 +763,7 @@ function restartRequired(start: Config, candidate: Config, previousFile: Config,
   return candidate.port !== previousFile.port ||
     !isDeepStrictEqual(restartSettings(candidate), restartSettings(start)) ||
     (start.codexIngress.enabled && candidate.limits.maxBufferedBodyBytes !== start.limits.maxBufferedBodyBytes) ||
-    (candidate.providers.cursor.optedIn && startedCursor !== undefined &&
+    (providerState(candidate.providers.cursor).requestable && startedCursor !== undefined &&
       !isDeepStrictEqual(cursorRestartSettings(candidate.providers.cursor), startedCursor));
 }
 

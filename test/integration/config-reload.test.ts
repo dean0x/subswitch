@@ -25,6 +25,7 @@ import { prepareCursorWorkspaces } from "../../src/cursor-workspace.js";
 import { CursorRegistry } from "../../src/cursor-registry.js";
 import type { CursorArgv, CursorRunner } from "../../src/cursor-runner.js";
 import { assistant, CHAT_ID, init, result } from "../fixtures/cursor-events.js";
+import { signedInProcess } from "../helpers/cursor-fake-agent.js";
 
 const healthPath = "/__subswitch/health";
 const cursorModel = "cursor:composer-2.5";
@@ -588,7 +589,7 @@ async function cursorRig(t: TestContext, initial?: Record<string, unknown>, opti
   let onSnapshot = () => {};
   let now = 0;
   const runner: CursorRunner = { start: form => {
-    if (form.kind === "status") return cursorProcess(Readable.from([Buffer.from("Logged in\n")]));
+    if (form.kind === "status") return ok(signedInProcess());
     if (form.kind !== "run") return cursorProcess(Readable.from([]));
     calls.runs.push(form);
     if (options.run !== undefined) return options.run(form);
@@ -646,6 +647,15 @@ test("reloads Cursor aliases, but keeps the first Cursor restart settings (TP-47
   await expectCursorText(await relay.send("cursor:new"), "Full fixture reply.");
   assert.deepEqual(relay.calls.runs.flatMap(form => form.kind === "run" ? [form.model] : []),
     ["composer-2.5", "cursor-grok-4.6-high", "composer-2.5"]);
+});
+
+test("reports a restart when a return to auto mode keeps the first Cursor binary path", async t => {
+  const relay = await cursorRig(t, { binaryPath: "/fixture/cursor-agent" });
+  await expectCursorText(await relay.send(), "Full fixture reply.");
+  await relay.apply();
+  assert.deepEqual(relay.events(), [restart, reloaded]);
+  await expectCursorText(await relay.send(), "Full fixture reply.");
+  assert.equal(relay.calls.prepare, 1);
 });
 
 const cursorLimits = { allowPaidModels: false, maxConcurrentRuns: 1 };

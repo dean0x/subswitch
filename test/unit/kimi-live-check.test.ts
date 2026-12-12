@@ -493,7 +493,9 @@ describe("Kimi live check: the user config", () => {
   });
 
   it("refuses a user config with a providers.kimi block", () => {
-    assert.deepEqual(checkUserConfig(loaded(JSON.stringify({ providers: { kimi: {} } }))), { ok: false, error: "user_config_has_kimi_block" });
+    for (const kimi of [{}, { enabled: false }]) {
+      assert.deepEqual(checkUserConfig(loaded(JSON.stringify({ providers: { kimi } }))), { ok: false, error: "user_config_has_kimi_block" });
+    }
   });
 
   it("takes the port from a user config without the block", () => {
