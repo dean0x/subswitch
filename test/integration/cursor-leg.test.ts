@@ -12,7 +12,7 @@ import { loadConfig } from "../../src/config.js";
 import type { CursorArgv } from "../../src/cursor-runner.js";
 import { cursorUsageRecordSchema } from "../../src/cursor-usage.js";
 import { noopLogger } from "../../src/logger.js";
-import type { LegOutcome, ProviderHandler, ProviderMessageOptions } from "../../src/provider-handler.js";
+import type { LegOutcome, ProviderMessageOptions } from "../../src/provider-handler.js";
 import { err, ok } from "../../src/result.js";
 import { createCursorHandlerView, createProxyServer, listenServer, liveCursorDeps } from "../../src/server.js";
 import { assistant, builtins, CHAT_ID, init, mcp, result, thinking, tool } from "../fixtures/cursor-events.js";
@@ -253,6 +253,25 @@ test("keeps both captured limits while Cursor is removed and added during startu
   }
 });
 
+test("refuses invalid and unpaid Cursor requests and estimates tokens without a startup call", async () => {
+  let starts = 0;
+  const view = createCursorHandlerView({ startup: () => { starts++; return Promise.resolve(err("binary_missing")); },
+    isClosing: () => false, close: async () => {} }, { allowPaidModels: false, maxRunOutputTokens: 1024 }, noopLogger);
+  const req = new IncomingMessage(new Socket());
+  try {
+    const bad = new ServerResponse(req);
+    await view.handleMessages(req, bad, Buffer.alloc(0), { ...request("invalid"), max_tokens: 0 }, "composer-2.5");
+    const unpaid = new ServerResponse(req);
+    const paid = { ...request("paid"), model: "cursor:claude-opus-5-5" };
+    await view.handleMessages(req, unpaid, Buffer.alloc(0), paid, "claude-opus-5-5");
+    const count = new ServerResponse(req);
+    await view.handleCountTokens(req, count, Buffer.from(JSON.stringify(paid)));
+
+    assert.deepEqual({ invalid: bad.statusCode, unpaid: unpaid.statusCode, count: count.statusCode, starts },
+      { invalid: 400, unpaid: 400, count: 200, starts: 0 });
+  } finally { req.socket.destroy(); }
+});
+
 test("bounds the wait for a Cursor record that does not start in time", async (t) => {
   const start = new AbortController();
   const relay = await fixture(t, { runs: {} }, { requestTimeoutMs: 100 }, {
@@ -272,18 +291,18 @@ test("returns the exact outcome from the Cursor core (TP-63)", async () => {
   const outcome: LegOutcome = { kind: "sign_in_failed", reason: "credential_missing",
     error: { kind: "auth", message: "Fixture sign-in failure" } };
   const options: ProviderMessageOptions = { handOff: { mode: "take" } };
-  const fake: ProviderHandler = {
-    async handleMessages(_req, _res, _raw, _parsed, _model, received) {
+  const startup = Promise.resolve(ok({
+    async handlePrepared(_res: ServerResponse, _request: unknown, received?: ProviderMessageOptions) {
       assert.equal(received, options);
       return outcome;
     },
-    handleCountTokens() {},
-  };
-  const startup = Promise.resolve(ok({ handlerFor: () => fake }));
+  }));
   const view = createCursorHandlerView({ startup: () => startup, isClosing: () => false, close: async () => {} },
     { allowPaidModels: true, maxRunOutputTokens: 1024 }, noopLogger);
   const req = new IncomingMessage(new Socket());
-  assert.equal(await view.handleMessages(req, new ServerResponse(req), Buffer.alloc(0), {}, "composer-2.5", options), outcome);
+  try {
+    assert.equal(await view.handleMessages(req, new ServerResponse(req), Buffer.alloc(0), request("fixture"), "composer-2.5", options), outcome);
+  } finally { req.socket.destroy(); }
 });
 
 test("releases a closed response before the Cursor record is ready", async (t) => {

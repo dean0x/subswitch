@@ -6,7 +6,9 @@ import { isDeepStrictEqual, promisify } from "node:util";
 import { homedir } from "node:os";
 import { CursorConversations } from "./cursor-conversations.js";
 import { CURSOR_ERRORS, type CursorErrorCode } from "./cursor-errors.js";
-import { createCursorLegCore, replyCursorFailure, type CursorLegLimits } from "./cursor-leg.js";
+import { countCursorTokens, prepareCursorRequest, type CursorLegLimits } from "./cursor-handler.js";
+import { createCursorLegCore, replyCursorFailure } from "./cursor-leg.js";
+import type { CursorModelLookups } from "./cursor-models.js";
 import { createCursorMcpPreflight } from "./cursor-mcp-list.js";
 import { CursorRegistry, registeredRunner } from "./cursor-registry.js";
 import { createCursorRunner, prepareCursorFolders, resolveCursorBinary, type CursorFolders, type CursorRunner } from "./cursor-runner.js";
@@ -369,25 +371,32 @@ interface CursorViewState {
 }
 
 export const createCursorHandlerView = (state: CursorViewState, limits: CursorLegLimits,
-  logger: Pick<Logger, "log">): ProviderHandler => {
-  const dispatch = async <T>(res: ServerResponse, run: (core: CursorCore) => T | Promise<T>): Promise<T | undefined> => {
-    if (res.destroyed || res.writableEnded) return;
-    let onClose = (): void => {};
-    const disconnected = new Promise<null>((resolve) => {
-      onClose = () => resolve(null);
-      res.once("close", onClose);
-    });
-    const ready = await Promise.race([state.startup(), disconnected]).finally(() => res.off("close", onClose));
-    if (ready === null || res.destroyed || res.writableEnded) return;
-    if (state.isClosing()) replyCursorFailure(res, logger, CURSOR_ERRORS.relay_shutting_down);
-    else if (!ready?.ok) replyCursorFailure(res, logger, CURSOR_ERRORS[ready?.error ?? "state_folder"]);
-    else return run(ready.value);
+  logger: Pick<Logger, "log">, modelLookups?: CursorModelLookups): ProviderHandler => {
+  const canReply = (res: ServerResponse): boolean => {
+    if (res.destroyed || res.writableEnded) return false;
+    if (!state.isClosing()) return true;
+    replyCursorFailure(res, logger, CURSOR_ERRORS.relay_shutting_down);
+    return false;
   };
-  let handler: ProviderHandler | undefined;
   return {
-    handleMessages: (req, res, raw, parsed, model, options) => dispatch(res, (core) =>
-      (handler ??= core.handlerFor(limits)).handleMessages(req, res, raw, parsed, model, options)),
-    handleCountTokens: (req, res, raw) => dispatch(res, (core) => (handler ??= core.handlerFor(limits)).handleCountTokens(req, res, raw)),
+    async handleMessages(_req, res, _raw, parsed, model, options) {
+      if (!canReply(res)) return;
+      const request = prepareCursorRequest(parsed, model, limits, modelLookups);
+      if (!request.ok) { replyCursorFailure(res, logger, request.error); return; }
+
+      let onClose = (): void => {};
+      const disconnected = new Promise<null>((resolve) => {
+        onClose = () => resolve(null);
+        res.once("close", onClose);
+      });
+      const ready = await Promise.race([state.startup(), disconnected]).finally(() => res.off("close", onClose));
+      if (ready === null || !canReply(res)) return;
+      if (!ready?.ok) { replyCursorFailure(res, logger, CURSOR_ERRORS[ready?.error ?? "state_folder"]); return; }
+      return ready.value.handlePrepared(res, request.value, options);
+    },
+    handleCountTokens(_req, res, raw) {
+      if (canReply(res)) respondJson(res, 200, JSON.stringify(countCursorTokens(raw)));
+    },
     close: state.close,
   };
 };

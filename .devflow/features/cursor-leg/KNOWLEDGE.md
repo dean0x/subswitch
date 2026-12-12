@@ -135,7 +135,7 @@ A workspace folder holds `.cursor/cli.json`, `.cursor/mcp.json`, `AGENTS.md` (th
 
 ### Start order in `runTurn` (`src/cursor-leg.ts`)
 
-1. `handleMessages` runs inside `withLegLifecycle`. It calls `prepareCursorRequest` (pool check, request rules), then checks `active` against `maxConcurrentRuns`, then increments `active` (released in `finally`).
+1. The handler view calls `prepareCursorRequest` before it waits for startup. The core receives the prepared request. Inside `withLegLifecycle`, it checks `active` against `maxConcurrentRuns`, then increments `active` (released in `finally`).
 2. `registry.closed` check. System digest, tool digest.
 3. A turn is user messages plus system text messages, at least one user message; its blocks join in order, so system text becomes prompt text. Claude Code 2.1.332 sends a later system message after the prompt. A new chat is one turn and no assistant message (`newCursorChatTurn`). Any request with an assistant turn is a resume: `splitCursorResume` splits after the last assistant message (the history hash accepts the `system` role), then `conversations.acquire` (it checks and locks in one synchronous turn), then the conversation token budget.
 4. Render the prompt (`renderCursorPrompt`, with the late sibling note when needed). The probe prompt check runs here in the live check.

@@ -681,12 +681,15 @@ test("a first Cursor start still serves each view after removal and re-add", asy
     await relay.apply();
     await expectError(await relay.send(paidModel), 400, relay.off);
     await relay.apply({ allowPaidModels: false });
-    const next = relay.send(paidModel);
+    await expectError(await relay.send(paidModel), 400, paidRefusal);
+    const count = await relay.send(paidModel, "/v1/messages/count_tokens");
+    assert.equal(count.status, 200);
+    assert.ok(z.object({ input_tokens: z.number().positive() }).safeParse(await count.json()).success);
     assert.equal(relay.calls.starts.length, 1);
     assert.equal(relay.calls.workspaces, 0);
+    assert.equal(relay.calls.runs.length, 0);
     permit.release();
     await expectCursorText(await old, "Full fixture reply.");
-    await expectError(await next, 400, paidRefusal);
     assert.equal(relay.calls.runs.length, 1);
     assert.equal(relay.calls.workspaces, 1);
     assert.deepEqual(relay.events(), [reloaded, reloaded, reloaded]);

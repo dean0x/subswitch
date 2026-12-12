@@ -20,9 +20,9 @@ const cursorRequestSchema = AnthropicRequestSchema.pick({
   stop_sequences: z.unknown().optional(),
   output_config: z.object({ effort: z.unknown().optional() }).optional(),
 });
-type RequestLimits = Pick<CursorProviderConfig, "allowPaidModels" | "maxRunOutputTokens">;
+export type CursorLegLimits = Pick<CursorProviderConfig, "allowPaidModels" | "maxRunOutputTokens">;
 
-interface PreparedCursorRequest {
+export interface PreparedCursorRequest {
   readonly model: string;
   readonly droppedEffort?: Effort | "other";
   readonly messages: readonly AnthropicRequest["messages"][number][];
@@ -61,7 +61,7 @@ const unsupportedMedia = (messages: PreparedCursorRequest["messages"]) => {
 
 /** Map a resolved version or exact pin to its final CLI ID before the billing check. */
 export const prepareCursorRequest = (
-  parsedBody: unknown, canonicalModel: string, limits: RequestLimits, catalog: CursorModelLookups = cursorModelLookups,
+  parsedBody: unknown, canonicalModel: string, limits: CursorLegLimits, catalog: CursorModelLookups = cursorModelLookups,
 ): Result<PreparedCursorRequest, CursorReply> => {
   const parsed = cursorRequestSchema.safeParse(parsedBody);
   if (!parsed.success) return err(CURSOR_ERRORS.invalid_request);

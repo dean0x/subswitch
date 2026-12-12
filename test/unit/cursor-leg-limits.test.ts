@@ -6,8 +6,10 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { loadConfig } from "../../src/config.js";
 import { createCursorLegCore } from "../../src/cursor-leg.js";
+import type { CursorModelLookups } from "../../src/cursor-models.js";
 import type { WorkspaceDir } from "../../src/cursor-runner.js";
 import { err, ok } from "../../src/result.js";
+import { createCursorHandlerView } from "../../src/server.js";
 import type { ProviderHandler } from "../../src/provider-handler.js";
 import { assistant, init, result } from "../fixtures/cursor-events.js";
 
@@ -18,16 +20,16 @@ const chunkB = "b".repeat(200);
 const chunkC = "c".repeat(200);
 
 function fixture(check: (signal?: AbortSignal) => Promise<void> = async () => {},
-  modelLookups?: NonNullable<Parameters<typeof createCursorLegCore>[0]["modelLookups"]>) {
+  modelLookups?: CursorModelLookups) {
   const config = loadConfig({ configPath: "fixture.json", globalConfigPath: false, env: {},
     readFile: () => JSON.stringify({ providers: { cursor: { allowPaidModels: true,
       maxRunOutputTokens: 100, maxConcurrentRuns: 1, requestTimeoutMs: 3000 } } }) });
   assert.ok(config.ok);
   const workspace = { cwd: "/state/workspace", configDir: "/state/config" } as WorkspaceDir;
   const calls = { preflights: 0, admissions: 0, runs: 0, stops: 0 };
+  const logger = { log: () => {} };
   const core = createCursorLegCore({
     provider: config.value.config.providers.cursor,
-    ...(modelLookups === undefined ? {} : { modelLookups }),
     registry: {
       closed: false, registerLeg: () => { calls.admissions++; return ok(() => {}); },
       registerWorkspace: () => ok(undefined), adoptWorkspace: () => {}, removeWorkspace: async () => {},
@@ -47,10 +49,12 @@ function fixture(check: (signal?: AbortSignal) => Promise<void> = async () => {}
     conversations: { acquire: () => err("history_mismatch"), insert: async () => false },
     preflight: { check: async (signal) => { calls.preflights++; await check(signal); return ok(undefined); } },
     usage: { record: () => {} },
-    logger: { log: () => {} },
+    logger,
   });
-  const a = core.handlerFor({ allowPaidModels: true, maxRunOutputTokens: 100 });
-  const b = core.handlerFor({ allowPaidModels: false, maxRunOutputTokens: 50 });
+  const ready = Promise.resolve(ok(core));
+  const state = { startup: () => ready, isClosing: () => false, close: async () => {} };
+  const a = createCursorHandlerView(state, { allowPaidModels: true, maxRunOutputTokens: 100 }, logger, modelLookups);
+  const b = createCursorHandlerView(state, { allowPaidModels: false, maxRunOutputTokens: 50 }, logger, modelLookups);
   return { a, b, calls };
 }
 
