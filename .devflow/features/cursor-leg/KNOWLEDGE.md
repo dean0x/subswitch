@@ -38,15 +38,15 @@ updated: 2026-11-29
 
 ## Overview
 
-The Cursor leg gives Claude Code access to Cursor models through the user's signed-in Cursor CLI (`agent`). The route is `cursor:<model-id>`. Subswitch holds no Cursor credential. It starts the CLI as a child process, sends the prompt on stdin, reads `stream-json` on stdout, and turns it into an Anthropic Messages reply (SSE or one JSON message).
+The Cursor leg gives Claude Code access to Cursor models through the user's signed-in Cursor CLI (`agent`). Use `cursor:<model-id>` or a bare Cursor family. Subswitch holds no Cursor credential. It starts the CLI as a child process, sends the prompt on stdin, reads `stream-json` on stdout, and turns it into an Anthropic Messages reply (SSE or one JSON message).
 
 The CLI is not a plain model API. It has its own tools, its own chat store and its own permission rules. The leg therefore does four extra jobs: it denies all CLI built-in tools, it offers the client tools through a private MCP bridge, it maps each Anthropic conversation to one CLI chat, and it keeps each chat in its own private workspace folder. Most rules in this KB exist to keep those four jobs safe and bounded.
 
 ## System Context
 
-Requests flow: router (`cursor:` qualifier, `src/models.ts`) -> opt-in gate (`src/server.ts`) -> `createCursorLeg` (`src/cursor-leg.ts`) -> `CursorRunner` (`src/cursor-runner.ts`) -> CLI child -> `src/cursor-stream.ts` -> reply.
+Requests flow: resolver (`src/models.ts`) -> opt-in gate (`src/server.ts`) -> `createCursorLeg` (`src/cursor-leg.ts`) -> `CursorRunner` (`src/cursor-runner.ts`) -> CLI child -> `src/cursor-stream.ts` -> reply.
 
-Routing. The `cursor:` qualifier owns its namespace. A family selects its newest verified included version. The request handler maps a version to a declared CLI ID by effort. An exact CLI ID does not use the effort map. A bad ID gets the fixed `bad_id` reply.
+Routing. The `cursor:` qualifier uses only Cursor aliases and follows one alias. `composer` and `grok` also route bare. Registry names and legacy aliases keep priority. A family selects its newest verified included version. The request handler maps the version to a declared CLI ID by effort. An exact CLI ID does not use the effort map. A bad ID gets the fixed `bad_id` reply.
 
 Billing. `cursorBilling` checks the final CLI ID. Verified included IDs pass by default. Verified paid IDs need `providers.cursor.allowPaidModels: true`. Unknown or unverified IDs always get `not_in_pool`.
 

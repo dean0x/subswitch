@@ -16,6 +16,7 @@ import {
   type ModelResolution,
 } from "../../src/models.js";
 import { GEMINI_FAMILY_BY_ID, GEMINI_MODELS } from "../../src/gemini-models.js";
+import { decideRoute } from "../../src/router.js";
 import { emptyAliases } from "../helpers/provider-aliases.js";
 
 // The Together catalog as [id, family], spelled here so the tests do not read the catalog under test.
@@ -53,6 +54,17 @@ describe("Cursor aliases", () => {
     assert.deepEqual(resolveModel(table, "codex:quick"), { kind: "unresolved" });
     assert.deepEqual(buildAliasRows(MODEL_REGISTRY, aliases), buildAliasRows(MODEL_REGISTRY, emptyAliases()));
     assert.deepEqual(buildModelRows(MODEL_REGISTRY, aliases), buildModelRows(MODEL_REGISTRY, emptyAliases()));
+  });
+});
+
+describe("Cursor family boundaries", () => {
+  it("leaves bare Claude names on Anthropic with Cursor family claims active (TP-25)", () => {
+    const { table } = buildRoutingTable(MODEL_REGISTRY, emptyAliases(), { cursorFamilies: true });
+    for (const name of ["opus", "sonnet", "haiku", "fable", "best", "inherit", "claude-opus-5-5"]) {
+      assert.equal(decideRoute("POST", "/v1/messages", resolveModel(table, name)).kind, "anthropic", name);
+      assert.partialDeepStrictEqual(decideRoute("POST", "/v1/messages", resolveModel(table, `cursor:${name}`)),
+        { kind: "provider", provider: "cursor" });
+    }
   });
 });
 

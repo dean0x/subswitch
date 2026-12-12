@@ -260,11 +260,13 @@ describe("Together qualified resolution", () => {
 });
 
 describe("alias upgrade compatibility", () => {
-  it("keeps Codex aliases for a Kimi target, a qualifier-shaped key and a Cursor family", () => {
-    const { table, rejectedAliases } = buildRoutingTable(MODEL_REGISTRY, { ...emptyAliases(),
+  it("keeps legacy aliases with bare Cursor families active (TP-112)", () => {
+    const { table, rejectedAliases, shadowedAliases } = buildRoutingTable(MODEL_REGISTRY, { ...emptyAliases(),
       codex: { worker: "k3.1-pro", "kimi:x": "gpt-5.5", grok: "gpt-5.5" },
-    });
+    }, { cursorFamilies: true });
     assert.deepEqual(rejectedAliases, []);
+    assert.deepEqual(shadowedAliases, [{ alias: "grok", target: "gpt-5.5", provider: "codex", reason: "cursor_family" }]);
+    assert.deepEqual(table.byFamily.get("grok"), { kind: "unique", model: { id: "grok-4.7", provider: "cursor" } });
     for (const [name, provider, id] of [
       ["worker", "kimi", "k3.1-pro"], ["kimi:x", "codex", "gpt-5.5"],
       ["grok", "codex", "gpt-5.5"], ["cursor:grok", "cursor", "grok-4.7"],
@@ -293,6 +295,67 @@ describe("alias upgrade compatibility", () => {
   });
 });
 
+describe("Bare Cursor families", () => {
+  const options = { cursorFamilies: true };
+  const build = (registry = MODEL_REGISTRY) => buildRoutingTable(registry, emptyAliases(), options);
+  const cursor = (id: string) => ({ kind: "resolved", target: { id, provider: "cursor" } });
+
+  it("claims the two unique families only when requested (TP-103)", () => {
+    const { table } = build();
+    const defaults = buildRoutingTable(MODEL_REGISTRY, emptyAliases()).table;
+    for (const [family, id] of [["grok", "grok-4.7"], ["composer", "composer-2.5"]] as const) {
+      assert.deepEqual(resolveModel(table, family), cursor(id));
+      assert.deepEqual(resolveModel(table, `cursor:${family}`), cursor(id));
+      assert.deepEqual(resolveModel(defaults, family), { kind: "unresolved" });
+      assert.deepEqual(resolveModel(table, id), { kind: "unresolved" });
+    }
+  });
+
+  it("keeps the native routes for Astra, Carbon and Neon (TP-104, TP-105)", () => {
+    const { table } = build();
+    for (const [family, provider] of [["astra", "codex"], ["carbon", "gemini"], ["neon", "gemini"]] as const) {
+      const native = resolveModel(table, family);
+      assert.equal(native.kind, "resolved");
+      assert.equal(native.target.provider, provider);
+      assert.deepEqual(native, resolveModel(table, `${provider}:${family}`));
+      assert.deepEqual(resolveModel(table, `cursor:${family}`), cursor(family));
+    }
+  });
+
+  it("reports collisions without adding Cursor to native family claims (TP-106)", () => {
+    const { table, shadowedCursorFamilies } = build([
+      entry("kimi-fixture", { provider: "kimi", family: "grok" }),
+      entry("codex-fixture", { family: "composer" }),
+    ]);
+    assert.deepEqual(resolveModel(table, "grok"), {
+      kind: "resolved", target: { id: "kimi-fixture", provider: "kimi", family: "grok" },
+    });
+    assert.deepEqual(resolveModel(table, "composer"), {
+      kind: "resolved", target: { id: "codex-fixture", provider: "codex", family: "composer" },
+    });
+    assert.deepEqual(shadowedCursorFamilies, [
+      { family: "composer", providers: ["codex"] }, { family: "grok", providers: ["kimi"] },
+    ]);
+
+    const { table: contested } = build([
+      entry("codex-fixture", { family: "grok" }),
+      entry("kimi-fixture", { provider: "kimi", family: "grok" }),
+    ]);
+    assert.deepEqual(resolveModel(contested, "grok"), { kind: "ambiguous", name: "grok", providers: ["codex", "kimi"] });
+  });
+
+  it("reports only Astra, Carbon and Neon as shared in the full registry (TP-108)", () => {
+    const { shadowedCursorFamilies, ambiguousFamilies } = build();
+    assert.ok(MODEL_REGISTRY.filter(({ provider }) => provider === "together").length >= 6);
+    assert.deepEqual(shadowedCursorFamilies, [
+      { family: "astra", providers: ["codex"] },
+      { family: "carbon", providers: ["gemini"] },
+      { family: "neon", providers: ["gemini"] },
+    ]);
+    assert.deepEqual(ambiguousFamilies, []);
+  });
+});
+
 describe("Cursor qualified routing", () => {
   it("excludes Cursor rows and aliases by provider without hiding a shared native ID", () => {
     const shared = "gpt-6.3-astra";
@@ -300,7 +363,7 @@ describe("Cursor qualified routing", () => {
       { id: shared, provider: "cursor", gen: [6, 3] },
       { id: shared, provider: "codex", gen: [6, 3] },
       { id: "cursor-only-fixture", provider: "cursor", gen: [1] },
-    ], { ...emptyAliases(), cursor: { "fixture-alias": shared } });
+    ], { ...emptyAliases(), cursor: { "fixture-alias": shared } }, { cursorFamilies: true });
     assert.deepEqual([...table.byId], [[shared, "codex"]]);
     assert.equal(table.byAlias.has("fixture-alias"), false);
     assert.ok([...table.byAlias.values()].every(({ provider }) => provider !== "cursor"));

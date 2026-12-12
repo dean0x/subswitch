@@ -454,7 +454,7 @@ export const runDoctor = async (
   // Build the routing table once for display and agent-scan. The displayed alias table
   // reads the same per-provider record, so the two cannot disagree about the input.
   const aliases = aliasesByProvider(config);
-  const { table, rejectedAliases, shadowedAliases, danglingAliases } = buildRoutingTable(MODEL_REGISTRY, aliases);
+  const { table, rejectedAliases, shadowedAliases, danglingAliases } = buildRoutingTable(MODEL_REGISTRY, aliases, { cursorFamilies: true });
 
   // Alias table — shows effective alias → canonical mapping for the current config.
   const aliasLines = formatModelsReport({ registry: MODEL_REGISTRY, aliasesByProvider: aliases });

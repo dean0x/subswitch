@@ -1053,8 +1053,13 @@ for the scope of the check.
 
 ### Cursor models
 
-- Use `cursor:` before a family, a version, or an exact CLI model ID. Names are case-sensitive.
-  `cursor:composer` selects Composer 2.5. `cursor:grok` selects Grok 4.7 and defaults to `high`.
+- Use `composer` or `grok` to select a Cursor family. `composer` selects Composer 2.5.
+  `grok` selects Grok 4.7 and defaults to `high`. Existing bare aliases keep priority.
+  Use `cursor:composer` or `cursor:grok` to select Cursor directly.
+- Bare `astra` goes to Codex. Bare `carbon` and `neon` go to Gemini.
+  Bare `opus`, `sonnet`, `haiku`, `fable`, `best`, `inherit` and `claude-*` go to Anthropic.
+  These routes do not change when you turn a provider off.
+- Use `cursor:` before a Cursor version or exact CLI ID. Names are case-sensitive.
   A family selects its newest verified included version. The paid setting does not change this choice.
 - Use `output_config.effort` to select `low`, `medium`, `high`, `xhigh`, or `max`, if the version supports it.
   For example, `cursor:grok-4.6` with `medium` sends `cursor-grok-4.6-medium` to the CLI.
@@ -1426,8 +1431,8 @@ The **built-in model registry** includes eight active Codex IDs:
 Without a `providers.kimi` block, a Kimi model name gets a local 400.
 The request does not go to Anthropic. Routing follows
 the registry so a new model becomes available on upgrade with no config edit, and
-names outside it pass through to Anthropic unless another route, such as a model redirect, applies,
-or a provider reserves that qualifier. Cursor reserves `cursor:` and passes the ID to the CLI after its
+names outside it pass through to Anthropic unless another route, such as a model redirect, applies.
+Cursor claims `composer`, `grok` and the `cursor:` qualifier. It sends the ID to the CLI after its
 [model checks](#cursor-models). The registry itself is not configurable. To reach a Codex model before SubSwitch registers it, point a
 `providers.codex.aliases` entry at its id (`"sol-next": "gpt-future-sol"`, replacing
 the illustrative target with a real model ID available to your account). The alias
@@ -1591,7 +1596,7 @@ All keys and their defaults:
 | `providers.kimi.streamIdleTimeoutMs` | `300000` (5 min) | Kimi stream idle timeout — resets on each SSE chunk |
 | `providers.kimi.maxSseEventBytes` | `4194304` (4 MiB) | Maximum bytes per individual SSE event from Kimi |
 | `providers.kimi.maxAggregateBytes` | `67108864` (64 MiB) | Maximum total accumulated frame bytes for non-streaming response aggregation; exceeding this returns 502 |
-| `providers.cursor` | not set | **Opt-in block.** User config or `SUBSWITCH_CONFIG` only. Without the block, valid `cursor:` names get a local 400. |
+| `providers.cursor` | not set | **Opt-in block.** User config or `SUBSWITCH_CONFIG` only. Without the block, requests that route to Cursor get a local 400. |
 | `providers.cursor.aliases` | `{}` | Map a name under `cursor:` to a Cursor family, version or CLI ID. Changes apply at reload. |
 | `providers.cursor.binaryPath` | not set | Absolute path to the Cursor CLI. If unset, look for `agent`, then `cursor-agent`, on `PATH`. |
 | `providers.cursor.allowPaidModels` | `false` | Set to `true` to permit verified paid Cursor models. Unknown or unverified models always get a local 400. |

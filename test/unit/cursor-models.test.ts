@@ -39,13 +39,13 @@ it("keeps the source, check date and billing policy on every Cursor version and 
   assert.equal(catalog.cursorBilling("not-a-cursor-model"), undefined);
 });
 
-it("leaves bare grok unresolved and sends it unchanged to Anthropic", async (t) => {
+it("sends an unqualified Cursor version ID unchanged to Anthropic", async (t) => {
   const upstream = await startFakeUpstream((_req, res) => res.end("upstream"));
   t.after(() => upstream.close());
   const relay = await startSubswitch({ anthropic: { baseUrl: upstream.url }, providers: { cursor: {} } },
     { providerDeps: { cursor: missingCursorBinaryDeps } });
   t.after(() => relay.close());
-  const body = JSON.stringify({ model: "grok", max_tokens: 16, messages: [{ role: "user", content: "ready" }] });
+  const body = JSON.stringify({ model: "composer-2.5", max_tokens: 16, messages: [{ role: "user", content: "ready" }] });
   const response = await fetch(`${relay.url}/v1/messages`, { method: "POST", body,
     headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(5000) });
   assert.equal(response.status, 200);
@@ -100,7 +100,7 @@ it("resolves cursor:composer and cursor:composer-2.5 to the same Cursor target (
 });
 
 for (const bare of ["composer", "grok"]) {
-  it(`leaves bare ${bare} unresolved (TP-46)`, () => {
+  it(`leaves bare ${bare} unresolved when bare claims are off`, () => {
     assert.deepEqual(resolveModel(cursorTable, bare), { kind: "unresolved" });
   });
 }

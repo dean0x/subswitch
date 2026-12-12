@@ -1,7 +1,7 @@
 // Model registry and resolver for subswitch.
 import { isTogetherModelId, TOGETHER_MODELS } from "./together-models.js";
 import { KIMI_MODELS } from "./kimi-models.js";
-import { CURSOR_FAMILY_WINNERS, CURSOR_MODEL_QUALIFIER, isCursorModelId, resolveCursorModelId } from "./cursor-models.js";
+import { CURSOR_FAMILIES, CURSOR_FAMILY_WINNERS, CURSOR_MODEL_QUALIFIER, isCursorModelId, resolveCursorModelId } from "./cursor-models.js";
 import { CURSOR_ERRORS } from "./cursor-errors.js";
 import { GEMINI_FAMILY_BY_ID, GEMINI_MODELS } from "./gemini-models.js";
 import { DEFAULT_REASONING_EFFORTS } from "./effort.js";
@@ -96,6 +96,11 @@ export interface RoutingTable {
   readonly cursorAliases: ReadonlyMap<string, string>;
 }
 
+interface FamilyProviders {
+  readonly family: string;
+  readonly providers: readonly ProviderId[];
+}
+
 /** Result of buildRoutingTable — table plus diagnostic lists. */
 export interface RoutingTableBuild {
   readonly table: RoutingTable;
@@ -109,10 +114,9 @@ export interface RoutingTableBuild {
    */
   readonly danglingAliases: readonly { readonly alias: string; readonly target: string; readonly provider: ProviderId }[];
   /** Families claimed by more than one provider. */
-  readonly ambiguousFamilies: readonly {
-    readonly family: string;
-    readonly providers: readonly ProviderId[];
-  }[];
+  readonly ambiguousFamilies: readonly FamilyProviders[];
+  /** Cursor families with a native registry name claim. */
+  readonly shadowedCursorFamilies: readonly FamilyProviders[];
   /** Registry entries whose id or family is a reserved Anthropic name (self-check). */
   readonly reservedNameEntries: readonly string[];
   /**
@@ -529,6 +533,8 @@ const collectAliasDeclarations = (
 // Routing table builder (Phase B)
 // ---------------------------------------------------------------------------
 
+const CURSOR_FAMILY_NAMES = new Set(CURSOR_FAMILIES.map(({ family }) => family));
+
 /**
  * Build an immutable routing table from the registry and per-provider alias maps.
  *
@@ -546,6 +552,7 @@ const collectAliasDeclarations = (
 export const buildRoutingTable = (
   entries: readonly ModelEntry[],
   aliasesByProvider: AliasesByProvider,
+  { cursorFamilies = false }: { readonly cursorFamilies?: boolean } = {},
 ): RoutingTableBuild => {
   const registry = entries.filter(({ provider }) => provider !== "cursor");
   // --- 1. Registry self-check ---
@@ -576,7 +583,7 @@ export const buildRoutingTable = (
   const { byProvider: perProviderFamilyBest, claims } = selectFamilyWinners(registry);
 
   const byFamily = new Map<string, FamilyResolution>();
-  const ambiguousFamilies: { readonly family: string; readonly providers: readonly ProviderId[] }[] = [];
+  const ambiguousFamilies: FamilyProviders[] = [];
 
   for (const [family, claim] of claims) {
     if (claim.kind === "unique") {
@@ -635,7 +642,7 @@ export const buildRoutingTable = (
       rejectedAliases.push({ alias, target });
       continue;
     }
-    // Report a prospective Cursor family collision without granting a bare claim.
+    // A configured alias keeps priority over a Cursor family.
     if (keyPinned) shadowedAliases.push({ alias, target, provider, reason: "exact_id" });
     else if (foreignTarget) shadowedAliases.push({ alias, target, provider, reason: "registry_target" });
     else if (CURSOR_FAMILY_WINNERS.has(alias) && !byFamily.has(alias))
@@ -675,9 +682,29 @@ export const buildRoutingTable = (
     cursorAliases.set(alias, target);
   }
 
+  // Register bare Cursor claims last. Native claims and legacy aliases keep priority.
+  const shadowedCursorFamilies: FamilyProviders[] = [];
+  if (cursorFamilies) {
+    for (const family of CURSOR_FAMILY_NAMES) {
+      if (isReservedAnthropicName(family)) continue;
+      const exact = byId.get(family);
+      const native = byFamily.get(family);
+      if (exact !== undefined) {
+        shadowedCursorFamilies.push({ family, providers: [exact] });
+      } else if (native !== undefined) {
+        const providers = native.kind === "unique" ? [native.model.provider] : native.providers;
+        shadowedCursorFamilies.push({ family, providers });
+      } else {
+        const winner = CURSOR_FAMILY_WINNERS.get(family);
+        if (winner !== undefined) byFamily.set(family, { kind: "unique", model: { id: winner.id, provider: "cursor" } });
+      }
+    }
+  }
+
   const table: RoutingTable = { byId, byFamily, byQualified, byAlias, cursorAliases };
 
-  return { table, rejectedAliases, shadowedAliases, danglingAliases, ambiguousFamilies, reservedNameEntries, unknownReasoningEfforts };
+  return { table, rejectedAliases, shadowedAliases, danglingAliases, ambiguousFamilies, shadowedCursorFamilies,
+    reservedNameEntries, unknownReasoningEfforts };
 };
 
 // ---------------------------------------------------------------------------

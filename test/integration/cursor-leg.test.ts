@@ -12,6 +12,9 @@ import { loadConfig } from "../../src/config.js";
 import type { CursorArgv } from "../../src/cursor-runner.js";
 import { cursorUsageRecordSchema } from "../../src/cursor-usage.js";
 import { noopLogger } from "../../src/logger.js";
+import { cursorModelLookups } from "../../src/cursor-models.js";
+import { buildRoutingTable, MODEL_REGISTRY, resolveModel } from "../../src/models.js";
+import { emptyAliases } from "../helpers/provider-aliases.js";
 import type { LegOutcome, ProviderMessageOptions } from "../../src/provider-handler.js";
 import { err, ok } from "../../src/result.js";
 import { createCursorHandlerView, createProxyServer, listenServer, liveCursorDeps } from "../../src/server.js";
@@ -202,6 +205,53 @@ test("refuses the final paid ID from a Cursor alias before any CLI run (TP-23, T
 
   await issue(await relay.post(body), 400, "invalid_request_error", paidRefusal);
   assert.deepEqual(relay.forms, []);
+});
+
+test("bare Cursor families send the mapped CLI ID and get the fixed reply when off (TP-103, TP-105)", async (t) => {
+  const relay = await fixture(t, { runs: {
+    grok: success("grok reply"), composer: success("composer reply", "00000000-0000-4000-8000-000000000002"),
+  } });
+  for (const name of ["grok", "composer"]) {
+    const response = await relay.post({ ...request(name), model: name, output_config: { effort: "medium" } });
+    assert.equal(response.status, 200);
+    assert.deepEqual((await messageOf(response)).content, [textBlock(`${name} reply`)]);
+  }
+  const expectGeminiOff = async () => {
+    const reply = await relay.post({ ...request("carbon"), model: "carbon" });
+    assert.equal(reply.status, 400);
+    assert.deepEqual(await reply.json(), errorBody("invalid_request_error", "Gemini is not turned on."));
+  };
+  await expectGeminiOff();
+  relay.reload(undefined);
+  for (const name of ["grok", "cursor:grok"]) {
+    const reply = await relay.post({ ...request(name), model: name });
+    assert.equal(reply.status, 400);
+    assert.deepEqual(await reply.json(), errorBody("invalid_request_error", "Cursor is not turned on."));
+  }
+  await expectGeminiOff();
+  assert.deepEqual(relay.forms.flatMap(form => form.kind === "run" ? [form.model] : []), ["grok-4.7-medium", "composer-2.5"]);
+  assert.equal(relay.upstream.requests.length, 0);
+});
+
+test("refuses a simulated paid effort from a bare Cursor family without startup (TP-23)", async t => {
+  const { table } = buildRoutingTable(MODEL_REGISTRY, emptyAliases(), { cursorFamilies: true });
+  const resolved = resolveModel(table, "grok");
+  assert.equal(resolved.kind, "resolved");
+  assert.equal(resolved.target.provider, "cursor");
+  const row = cursorModelLookups.billing("grok-4.7-medium");
+  assert.ok(row);
+  const events: string[] = [];
+  const view = createCursorHandlerView({ startup: async () => { events.push("start"); return err("binary_missing"); },
+    isClosing: () => false, close: async () => {} }, { allowPaidModels: false, maxRunOutputTokens: 1024 },
+  { log: (_level, event) => { events.push(event); } }, { ...cursorModelLookups,
+    billing: id => id === "grok-4.7-medium" ? { ...row, billing: "paid-only" } : cursorModelLookups.billing(id) });
+  const req = new IncomingMessage(new Socket());
+  t.after(() => { req.socket.destroy(); });
+  const res = new ServerResponse(req);
+  const body = { ...request("paid effort"), model: "grok", output_config: { effort: "medium" } };
+  await view.handleMessages(req, res, Buffer.alloc(0), body, resolved.target.id);
+  assert.equal(res.statusCode, 400);
+  assert.deepEqual(events, ["cursor_model_not_in_pool"]);
 });
 
 test("keeps both captured limits while Cursor is removed and added during startup", async (t) => {

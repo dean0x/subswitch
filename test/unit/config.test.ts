@@ -186,6 +186,7 @@ describe("modelRedirects config sources", () => {
   for (const [source, target] of Object.entries({
     kimi: "kimi:k3.1-pro", "kimi-highspeed": "kimi:k3.1-pro-highspeed",
     hydrogen: "gemini:gemini-4-hydrogen-high", neon: "gemini:gemini-4-neon-high", carbon: "gemini:gemini-4-carbon-high",
+    grok: "cursor:grok-4.7", composer: "cursor:composer-2.5",
   })) {
     it(`refuses a named redirect source that claims the ${source} family`, () => {
       const result = loadFiles({ [userPath]: { modelRedirects: {

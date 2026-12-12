@@ -28,6 +28,13 @@ const SYNTHETIC_REGISTRY: readonly ModelEntry[] = [
 // ---------------------------------------------------------------------------
 
 describe("isOpenaiModelName", () => {
+  it("leaves the default reverse route free of the new Cursor families (TP-107)", () => {
+    const resolve = claudeResolver({});
+    for (const name of ["grok", "composer"]) {
+      assert.equal(resolve(name), undefined);
+      assert.equal(resolve(`claude:${name}`), undefined);
+    }
+  });
   it("reserves the fixed OpenAI naming arms and nothing that merely looks like them", () => {
     for (const name of ["gpt-5.6-sol", "gpt-4o", "GPT-6-ASTRA", "o1", "o1-preview", "o3-mini", "o4", "codex:sol", "codex:anything"])
       assert.equal(isOpenaiModelName(name), true, `'${name}' must be reserved for OpenAI routing`);

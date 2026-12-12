@@ -623,7 +623,7 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
   // Each snapshot closes over its own routing table.
   const {
     table, rejectedAliases, shadowedAliases, danglingAliases, ambiguousFamilies, reservedNameEntries, unknownReasoningEfforts,
-  } = buildRoutingTable(MODEL_REGISTRY, aliasesByProvider(config));
+  } = buildRoutingTable(MODEL_REGISTRY, aliasesByProvider(config), { cursorFamilies: true });
 
   for (const alias of config.rejectedProjectAliases ?? []) {
     logger.log("warn", "alias_rejected", { model: `${alias} (project override changes provider)`, provider: "codex" });

@@ -1508,7 +1508,7 @@ export const routingNameCollisions = (config: Config): readonly string[] => {
   const errors = explicitAliasConflicts(config);
   const sources = Object.keys(config.modelRedirects);
   if (sources.length === 0) return errors;
-  const { table } = buildRoutingTable(MODEL_REGISTRY, aliasesByProvider(config));
+  const { table } = buildRoutingTable(MODEL_REGISTRY, aliasesByProvider(config), { cursorFamilies: true });
   for (const source of sources) {
     const path = `modelRedirects.${source}`;
     const resolution = resolveModel(table, source);

@@ -26,7 +26,7 @@ import type { Logger, LogLevel, LogFields } from "../../src/logger.js";
 import { startFakeUpstream, startSubswitch } from "./fake-upstreams.js";
 
 const geminiOrigin = `https://${GEMINI_DEFAULT_HOST}`;
-it("warns once about a Cursor family collision and preserves both routes", t => {
+it("warns once about a legacy alias collision with bare Cursor routes active (TP-112)", t => {
   const loaded = loadConfig({ configPath: "/fixture/config.json", env: {}, readFile: () => JSON.stringify({ providers: {
     codex: { aliases: { grok: "gpt-5.5" } },
   } }) });
@@ -37,6 +37,7 @@ it("warns once about a Cursor family collision and preserves both routes", t => 
   t.after(result.value.shutdownProviders);
   assert.deepEqual(result.value.resolve("grok"), { kind: "resolved", target: { id: "gpt-5.5", provider: "codex" } });
   assert.deepEqual(result.value.resolve("cursor:grok"), { kind: "resolved", target: { id: "grok-4.7", provider: "cursor" } });
+  assert.deepEqual(result.value.resolve("composer"), { kind: "resolved", target: { id: "composer-2.5", provider: "cursor" } });
   assert.deepEqual(events.filter(event => event.includes("alias_")), ["warn:alias_shadowed"]);
 });
 

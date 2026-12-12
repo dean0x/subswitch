@@ -38,6 +38,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - An empty `providers.cursor` block allows verified base-pool models, including Grok 4.7.
   Set `providers.cursor.allowPaidModels` to `true` to permit verified paid models.
   Unknown models always get a local 400.
+- Bare `grok` and `composer` route to Cursor unless a configured alias takes priority.
+  Without a Cursor block, both get the same local error as their `cursor:` forms.
+  Bare `astra` stays on Codex. Bare `carbon` and `neon` stay on Gemini.
 - `cursor:grok` selects the latest included Grok version. Set `output_config.effort`
   to choose an effort. Exact effort IDs still use the same CLI IDs.
 - `subswitch models` shows the six Together models, then the `together:<model-id>`
