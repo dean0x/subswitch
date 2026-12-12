@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { PassThrough } from "node:stream";
 import { it } from "node:test";
-import { COOLDOWN_MS, LIVE_PHRASE, PAID_LIVE_PHRASE, PAID_START_CAPS, PAID_STEPS, RUN_TIMEOUT_MS, paidProbeConfig,
+import { COOLDOWN_MS, LIVE_PHRASE, PAID_LIVE_PHRASE, PAID_START_CAPS, RUN_TIMEOUT_MS, paidProbeConfig,
   bodyShape, cappedStarts, claudeReady, clientFacts, exercise, isOpening, stderrClass,
-  continuationCheck, continuationFact, isReadContinuation, resultTextFact, main, preflight, probeConfig, promptAllowed, readInputCheck, readSchemaOf, type MainIO, type StartCounts,
+  continuationCheck, continuationFact, isReadContinuation, resultTextFact, main, preflight, probeConfig, promptAllowed, readInputCheck, readSchemaOf, type MainIO,
   type Step } from "../../e2e/gates/cursor-live-check.js";
 import type { NativeProcessResult } from "../../e2e/gates/native-process.js";
 import { loadConfig } from "../../src/config.js";
@@ -80,7 +81,7 @@ it("keeps only closed client facts, never client text", () => {
 });
 
 it("checks the exact phrase, checks the version, waits for the cooldown, then runs", async () => {
-  const phrase = "start the Cursor live check: 7 admitted Claude requests, 3 CLI runs, 3 mcp lists, 2 mcp enables, " +
+  const phrase = "start the Cursor live check: 7 admitted Claude requests, 3 CLI runs, 3 status checks, 3 mcp lists, 2 mcp enables, " +
     "256 KiB and 90 s per run, no paid models";
   const { code, seen } = await gates({}, { phrase });
   assert.equal(code, 0);
@@ -96,6 +97,12 @@ it("refuses the user Cursor block even if paid models are off", () => {
 
 it("refuses a missing built MCP entry with a fixed code", () => {
   assert.deepEqual(preflight(load(), false), { ok: false, error: "mcp_entry_missing" });
+});
+
+it("refuses the Grok mode if the catalog has no verified included Grok row", () => {
+  for (const record of [undefined, { billing: "included", verified: false }, { billing: "paid-only", verified: true }] as const) {
+    assert.deepEqual(preflight(load(), true, { paidGrok: true, billing: () => record }), { ok: false, error: "grok_not_in_pool" });
+  }
 });
 
 it("forces paid models off and bounds each request in the isolated config", () => {
@@ -161,7 +168,8 @@ it("cancels a silent run at 90 seconds", async (t) => {
 });
 
 const forms: readonly (readonly [CursorArgv, number])[] = [
-  [{ kind: "run", workspace, model: "composer-2.5" }, 3], [{ kind: "mcp-list" }, 3], [{ kind: "mcp-enable", workspace }, 2],
+  [{ kind: "run", workspace, model: "composer-2.5" }, 3], [{ kind: "status" }, 3],
+  [{ kind: "mcp-list" }, 3], [{ kind: "mcp-enable", workspace }, 2],
 ];
 for (const [form, limit] of forms) {
   it(`rejects ${form.kind} start ${limit + 1} before it reaches the runner`, () => {
@@ -177,7 +185,7 @@ for (const [form, limit] of forms) {
 it("charges no CLI starts when the paid step tries to start a command", () => {
   const ledger = cappedStarts({ start: () => assert.fail("A paid step must not reach the runner") }, () => false);
   assert.deepEqual(ledger.runner.start({ kind: "mcp-list" }), err("run_failed"));
-  assert.deepEqual(ledger.counts(), { run: 0, "mcp-list": 0, "mcp-enable": 0 });
+  assert.deepEqual(ledger.counts(), { run: 0, status: 0, "mcp-list": 0, "mcp-enable": 0 });
   assert.equal(ledger.capped(), true);
 });
 
@@ -196,9 +204,9 @@ for (const [text, expected] of [
 }
 
 it("records closed exit facts of each CLI process and no CLI text", async () => {
-  const secret = "token-like-value-0123456789";
+  const marker = randomUUID();
   const ledger = cappedStarts({ start: ({ kind }) => ok({ stdout: new PassThrough(), stdin: new PassThrough(),
-    stderr: Promise.resolve(ok(Buffer.from(kind === "run" ? `Authentication required ${secret}` : ""))),
+    stderr: Promise.resolve(ok(Buffer.from(kind === "run" ? `Authentication required ${marker}` : ""))),
     exited: Promise.resolve(kind === "run" ? ok({ code: 1, signal: null }) : err("timeout" as const)), killGroup: () => {} }) });
   const run = ledger.runner.start({ kind: "run", workspace, model: "composer-2.5" });
   assert.ok(run.ok);
@@ -209,7 +217,7 @@ it("records closed exit facts of each CLI process and no CLI text", async () => 
     { kind: "run", failure: null, code: 1, signal: null, stdout: "empty", stderr: "sign_in" },
     { kind: "mcp-list", failure: "timeout", code: null, signal: null, stdout: "not_metered", stderr: "empty" },
   ]);
-  assert.equal(JSON.stringify(ledger.exits()).includes(secret), false);
+  assert.equal(JSON.stringify(ledger.exits()).includes(marker), false);
 });
 
 it("never retries or continues after a failed step", async () => {
@@ -228,20 +236,20 @@ it("never retries or continues after a failed step", async () => {
   assert.deepEqual(report[0]?.diagnosis, diagnosis);
 });
 
-it("refuses a paid step that changes any CLI count", async () => {
-  const steps: Step[] = [];
-  let counts: StartCounts = { run: 0, "mcp-list": 0, "mcp-enable": 0 };
-  const report = await exercise(async (step) => {
-    steps.push(step);
-    if (step === "plain_stream") counts = { run: 1, "mcp-list": 1, "mcp-enable": 1 };
-    if (step === "tool_round_trip") counts = { run: 3, "mcp-list": 2, "mcp-enable": 2 };
-    if (step === "paid_refusal") counts = { ...counts, "mcp-list": 3 };
-    return { passed: true, claudeRequests: { messages: 0, countTokens: 0 }, client: null, refusals: { auth: 0, relay: 0, first: null, shape: null },
-      diagnosis: { cursorRequests: 1, legEvent: null, replyCheck: null, toolRefusal: null, streamRefusal: null, readInput: null, continuation: null, paidRequests: [] } };
-  }, { counts: () => counts, capped: () => false, exits: () => [] });
-  assert.deepEqual(steps, ["plain_stream", "tool_round_trip", "paid_refusal"]);
-  assert.equal(report[2]?.outcome, "paid_counts_changed");
-});
+for (const kind of ["run", "status", "mcp-list", "mcp-enable"] as const) {
+  it(`fails the refusal step if the ${kind} count changes`, async () => {
+    let counts = { run: 0, status: 0, "mcp-list": 0, "mcp-enable": 0 };
+    const report = await exercise(async (step) => {
+      if (step === "plain_stream") counts = { run: 1, status: 1, "mcp-list": 1, "mcp-enable": 1 };
+      if (step === "tool_round_trip") counts = { run: 3, status: 3, "mcp-list": 2, "mcp-enable": 2 };
+      if (step === "paid_refusal") counts = { ...counts, [kind]: counts[kind] + 1 };
+      return { passed: true, claudeRequests: { messages: 0, countTokens: 0 }, client: null, refusals: { auth: 0, relay: 0, first: null, shape: null },
+        diagnosis: { cursorRequests: 1, legEvent: null, replyCheck: null, toolRefusal: null, streamRefusal: null, readInput: null, continuation: null, paidRequests: [] } };
+    }, { counts: () => counts, capped: () => false, exits: () => [] });
+    assert.deepEqual(report.map(({ step }) => step), ["plain_stream", "tool_round_trip", "paid_refusal"]);
+    assert.equal(report[2]?.outcome, "paid_counts_changed");
+  });
+}
 
 const reminder = { role: "user", content: [{ type: "text", text: "<system-reminder>context</system-reminder>" }] };
 const prompt = { role: "user", content: "Use Read once." };
@@ -430,8 +438,8 @@ it("records only closed facts of a refused body", () => {
   assert.equal(bodyShape({ messages: Array.from({ length: 70 }, () => prompt) }).roles.length, 64);
 });
 
-const paidPhrase = "start the Cursor paid check: 1 admitted Claude request, 1 paid CLI run on grok-4.7-high, 1 mcp lists, " +
-  "1 mcp enables, 256 KiB and 90 s per run, local cutoffs only, no provider limit";
+const paidPhrase = "start the Cursor paid check: 5 admitted Claude requests, 1 CLI run on included model grok-4.7-high, " +
+  "1 status check, 1 mcp lists, 1 mcp enables, 256 KiB and 90 s per run, local cutoffs only, no provider limit";
 const paidGates = async (args: readonly string[], phrase: string) => {
   const seen: unknown[] = [];
   const code = await main(args, {
@@ -464,7 +472,7 @@ it("refuses the base phrase in paid mode and a repeated --paid-grok flag", async
 });
 
 it("permits one paid CLI run and refuses a second before it reaches the runner", () => {
-  assert.deepEqual(PAID_START_CAPS, { run: 1, "mcp-list": 1, "mcp-enable": 1 });
+  assert.deepEqual(PAID_START_CAPS, { run: 1, status: 1, "mcp-list": 1, "mcp-enable": 1 });
   const starts: string[] = [];
   const ledger = cappedStarts({ start: ({ kind }) => { starts.push(kind); return err("run_failed"); } }, () => true, PAID_START_CAPS);
   const run = { kind: "run", workspace, model: "grok-4.7-high" } as const;
@@ -484,15 +492,13 @@ it("allows paid models only in the paid config and keeps the base config refusal
   assert.equal(probeConfig(loaded.value.config).providers.cursor.allowPaidModels, false);
 });
 
-it("runs only the paid reply step in paid mode", async () => {
-  const steps: Step[] = [];
-  const report = await exercise(async (step) => {
-    steps.push(step);
-    return { passed: true, claudeRequests: { messages: 0, countTokens: 0 }, client: null, refusals: { auth: 0, relay: 0, first: null, shape: null },
-      diagnosis: { cursorRequests: 1, legEvent: null, replyCheck: null, toolRefusal: null, streamRefusal: null, readInput: null, continuation: null,
-        paidRequests: [] } };
-  }, { counts: () => ({ run: 1, "mcp-list": 1, "mcp-enable": 1 }), capped: () => false, exits: () => [] }, PAID_STEPS);
-  assert.deepEqual(steps, ["paid_reply"]);
-  assert.deepEqual(report.map(({ step, outcome, usageSource }) => ({ step, outcome, usageSource })),
-    [{ step: "paid_reply", outcome: "passed", usageSource: "result" }]);
+it("permits one status check in paid mode and refuses a second before it reaches the runner", () => {
+  const starts: string[] = [];
+  const ledger = cappedStarts({ start: ({ kind }) => { starts.push(kind); return err("run_failed"); } }, () => true, PAID_START_CAPS);
+  ledger.runner.start({ kind: "status" });
+  assert.equal(ledger.capped(), false);
+  ledger.runner.start({ kind: "status" });
+  assert.deepEqual(starts, ["status"]);
+  assert.equal(ledger.counts().status, 1);
+  assert.equal(ledger.capped(), true);
 });

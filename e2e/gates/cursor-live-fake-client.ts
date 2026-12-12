@@ -4,7 +4,6 @@ import { resolve } from "node:path";
 import assert from "node:assert/strict";
 import { z } from "zod";
 import { aggregateFrames } from "../../src/codex-response.js";
-import { CURSOR_ERRORS } from "../../src/cursor-errors.js";
 import { toAnthropicErrorBody } from "../../src/errors.js";
 import { claudeReadText } from "../../test/fixtures/cursor-events.js";
 import { readCapped } from "./live-check-shared.js";
@@ -17,12 +16,13 @@ const config = process.env["CLAUDE_CONFIG_DIR"];
 const args = process.argv.slice(2);
 const model = args[args.indexOf("--model") + 1];
 const read = args[args.indexOf("--tools") + 1] === "Read";
-const paid = model === "cursor:grok-4.7-high";
+const grok = model === "cursor:grok-4.7-high";
+const unknownModel = model === "cursor:subswitch-probe-unknown-model";
 const prompt = args.at(-1);
 const MAX_REPLY = 256 * 1024;
 const PAID_TRIES = 3;
 const scenarioPath = resolve("..", "cursor-test-scenario");
-const scenarioType = z.enum(["paid-cap", "auth", "endpoint", "loopback_cap", "claude_cap", "after_stop", "body"]);
+const scenarioType = z.enum(["paid-cap", "invalid-retry", "auth", "endpoint", "loopback_cap", "claude_cap", "after_stop", "body"]);
 const reply = (text: string, failed = false): void => {
   process.stdout.write(JSON.stringify({ result: text, is_error: failed }));
   process.exitCode = failed ? 1 : 0;
@@ -42,7 +42,7 @@ async function run(): Promise<void> {
   assert.deepEqual(await readdir(process.cwd()), ["package.json"]);
   assert.equal(process.env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1");
   assert.equal(process.env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "256");
-  assert.ok(paid || model === "cursor:composer", "Expected the Cursor short name or the paid Cursor model.");
+  assert.ok(grok || unknownModel || model === "cursor:composer", "Expected a Cursor gate model.");
   assert.deepEqual(args, ["--print", "--setting-sources", "", "--settings", '{"disableAllHooks":true}', "--disable-slash-commands",
     "--strict-mcp-config", "--no-session-persistence", "--tools", read ? "Read" : "", "--allowedTools", read ? "Read(./package.json)" : "",
     "--permission-mode", "dontAsk", "--model", model, "--effort", "low", "--output-format", "json", "--max-turns", read ? "2" : "1",
@@ -63,7 +63,7 @@ async function run(): Promise<void> {
     assert.equal(response.status, status);
     await readCapped(response, MAX_REPLY);
   };
-  if (!paid && !read) {
+  if (!grok && !unknownModel && !read) {
     if (scenario === "auth" || scenario === "endpoint" || scenario === "body") {
       await checked(await post(scenario === "endpoint" ? "/fixture" : "/v1/messages",
         { model, messages, max_tokens: 256, stream: scenario !== "body" }, { authorized: scenario !== "auth" }), scenario === "auth" ? 403 : 400);
@@ -102,23 +102,27 @@ async function run(): Promise<void> {
     return;
   }
   const first = await post("/v1/messages", body);
-  // In the `--paid-grok` mode the paid model gets a normal reply; in the base check it gets the refusal.
-  if (paid && first.status === CURSOR_ERRORS.not_in_pool.status) {
-    // Claude Code retries the refused request (run 12 sent it 3 times). Each try gets the same refusal.
-    const failure = CURSOR_ERRORS.not_in_pool;
+  if (unknownModel) {
+    // Claude Code can retry a refusal. Require the same fixed reply for each request.
+    const reason = "Subswitch has no verified billing for this Cursor model.";
     const refused = async (response: Response): Promise<void> => {
-      assert.equal(response.status, failure.status);
+      assert.equal(response.status, 400);
       assert.equal(response.headers.get("x-should-retry"), "false");
-      assert.equal(await readCapped(response, MAX_REPLY), toAnthropicErrorBody(failure.type, failure.text));
+      assert.equal(await readCapped(response, MAX_REPLY), toAnthropicErrorBody("invalid_request_error", reason));
     };
     await refused(first);
+    if (scenario === "invalid-retry") {
+      await checked(await post("/v1/messages", { ...body, max_tokens: 0 }), 400);
+      reply(reason, true);
+      return;
+    }
     const tries = scenario === "paid-cap" ? 5 : PAID_TRIES;
     for (let retry = 1; retry < tries; retry++) {
       const response = await post("/v1/messages", body);
       if (scenario === "paid-cap" && retry === 4) await checked(response, 400);
       else await refused(response);
     }
-    reply(failure.text, true);
+    reply(reason, true);
     return;
   }
   const decode = async (response: Response) => {

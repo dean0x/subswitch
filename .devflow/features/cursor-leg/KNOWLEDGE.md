@@ -26,7 +26,7 @@ updated: 2026-11-29
 - **KB-INV-13** A Cursor reply message id starts with `msg_cursor_`, in the stream and in the `stream:false` reply (`test/unit/message-reply-ids.test.ts`).
 - **KB-INV-14** The route is on only with a `providers.cursor` block in the user config or a `SUBSWITCH_CONFIG` file. Without it, `serve`, text `doctor` and `models` make no Cursor `exec`, `PATH` search or folder call. `doctor --json` is the only exception. For Cursor, it can query Keychain item attributes and make one `lstat` of the sign-in file without the block. It does not open that file, probe a host, run the Cursor CLI or change provider enablement.
 - **KB-INV-15** `refusingProviderDeps` in `test/helpers/server-deps.ts` gives a Cursor dep that records `cursor.prepare` and throws. A test that needs the leg injects its own deps. `buildTestDeps` uses the refusing set.
-- **KB-INV-16** The live check uses native Claude Code. The base check uses `START_CAPS`, and its `paid_refusal` step cannot start a Cursor CLI process. The separate `--paid-grok` mode uses `PAID_START_CAPS` for `paid_reply`.
+- **KB-INV-16** The live check uses native Claude Code. In both modes `paid_refusal` uses an unknown ID and permits no CLI start. The base check uses `START_CAPS`. The `--paid-grok` mode uses `PAID_START_CAPS` and permits one included Grok run.
 - **KB-AP-1** Do not build a runner outside `src/server.ts` and `src/cursor-runner.ts`, and do not load `node:child_process` in any `src/cursor-*.ts` file. The spawn function comes from `src/server.ts`. A guard in `test/unit/source-text-guards.test.ts` refuses both.
 - **KB-AP-2** Do not add `--force`, `--yolo` or `--approve-mcps` to any argv. The guard refuses these literals.
 - **KB-AP-3** Do not log or render CLI stdout or stderr text. Stderr is for local classification only. Replies and logs use `CURSOR_ERRORS` rows (fixed text, fixed event name).
@@ -188,8 +188,8 @@ Pool check first. Then: `stop_sequences` refused, `tool_choice` `tool` or `any` 
 
 `npm run probe:cursor` runs native Claude Code (`claudePrintArgs`) against a private loopback relay. See `e2e/gates/cursor-live-check.ts` and the shared code in `e2e/gates/live-check-shared.ts`.
 
-- The base check has three steps: `plain_stream`, `tool_round_trip`, and `paid_refusal`. `START_CAPS` permits at most three runs, three `mcp list` starts, and two `mcp enable` starts. In `paid_refusal`, `canStart` is false. No Cursor CLI process can start in that step. If any CLI start count changes in `paid_refusal`, `exercise` reports `paid_counts_changed`.
-- The separate `--paid-grok` mode has one step, `paid_reply`. It admits one request on `cursor:grok-4.7-high`. `PAID_START_CAPS` permits at most one run, one `mcp list` start, and one `mcp enable` start.
+- The base check has three steps: `plain_stream`, `tool_round_trip`, and `paid_refusal`. `START_CAPS` permits three runs, three status checks, three `mcp list` starts, and two `mcp enable` starts. In `paid_refusal`, `canStart` is false. No Cursor CLI process can start in that step. If any CLI start count changes in `paid_refusal`, `exercise` reports `paid_counts_changed`.
+- The `--paid-grok` mode runs `paid_refusal` first, with `allowPaidModels: true`. If it passes, `paid_reply` admits one request on the included model `cursor:grok-4.7-high`. `PAID_START_CAPS` permits one run, one status check, one `mcp list` start, and one `mcp enable` start.
 - Consent: `--live` needs a TTY, no CI, and the full cooldown. The base check requires `LIVE_PHRASE`; `--paid-grok` requires its own `PAID_LIVE_PHRASE`. See the [paid consent phrase](../../../e2e/gates/README.md#paid-mode---paid-grok). `--dry-run` skips the live requirements and uses the fake agent and fake client (`cursor-live-fake-client.ts`).
 - Preflight refuses a user config with a `cursor` block. It also refuses a missing built bridge entry.
 - `cappedStarts` checks the selected cap table before each Cursor CLI start. The wrapper refuses further starts after the first cap hit. `exercise` stops at the first failed step.
@@ -289,7 +289,7 @@ A "no exec, no folder call" test needs a positive control: run the same call wit
 
 ### KB-INV-16: native client in the live check
 
-The check runs native Claude Code. A Claude Code version change can break the request shapes. The base check uses `START_CAPS` across its three steps. No Cursor CLI process can start in `paid_refusal`. The separate `--paid-grok` mode uses `PAID_START_CAPS` for its single `paid_reply` step. Both modes cap Claude side requests, loopback requests, output tokens, and run time. The check fails on a cap breach and does not retry. The wrapper refuses CLI forms outside the keys of `START_CAPS`.
+The check runs native Claude Code. A Claude Code version change can break the request shapes. The base check uses `START_CAPS`. The `--paid-grok` mode uses `PAID_START_CAPS`. In both modes, no Cursor CLI process can start in `paid_refusal`. Both modes cap Claude side requests, loopback requests, output tokens, and run time. The check fails on a cap breach and does not retry. The wrapper refuses CLI forms outside the keys of `START_CAPS`.
 
 ### Other checks to remember
 

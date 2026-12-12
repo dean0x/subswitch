@@ -257,9 +257,9 @@ The base check has three steps:
    Each CLI run must get `composer-2.5`.
 2. `tool_round_trip`: Use the same model for one tool round trip. Stop the first run for the tool call.
    Resume once with the tool result and check the final text.
-3. `paid_refusal`: Request `cursor:grok-4.7-high` with paid models off.
-   Require the fixed local 400 that names `providers.cursor.allowPaidModels`.
-   This step permits no Cursor CLI start.
+3. `paid_refusal`: Request `cursor:subswitch-probe-unknown-model`, an ID outside the table.
+   Require the fixed local 400 for a model with no verified billing.
+   This step permits no Cursor CLI start in either mode.
 
 Each step in `report.json` also records `client` and `refusals`. `client` holds the closed
 exit facts of `claude`: the failure kind, the exit code, the signal, and the answer class
@@ -267,7 +267,7 @@ exit facts of `claude`: the failure kind, the exit code, the signal, and the ans
 loopback requests that the relay refused in the step. It names the first refusal reason and,
 for a refused body, its closed shape: stream class, message count, roles and block counts.
 `cliExits` lists the closed exit facts of each Cursor CLI process that ended in the step: the
-kind (`run`, `mcp-list` or `mcp-enable`), the runner failure code, the exit code, the signal, a
+kind (`run`, `status`, `mcp-list` or `mcp-enable`), the runner failure code, the exit code, the signal, a
 stdout size class (inference runs only), and a fixed stderr class (`empty`, `unknown_model`,
 `sign_in`, `usage_limit`, `other` or `unread`). It never holds CLI text.
 `diagnosis` counts the admitted Cursor requests. It names the fixed event of the first leg
@@ -292,14 +292,15 @@ and can end with one reminder block. Only name-like values (letters, digits,
 `_ . : -`, at most 64 characters) and closed classes enter these facts.
 `claudeRequests` counts only the requests for Claude models, which never go upstream.
 
-In the base check, `START_CAPS` permits at most three inference runs, three `mcp list` starts, and two
-`mcp enable` starts. The runner checks the cap for each form before each start. Each run has a
+In the base check, `START_CAPS` permits three inference runs and three `status` starts.
+It also permits three `mcp list` starts and two `mcp enable` starts.
+The runner checks the cap for each form before each start. Each run has a
 64 KiB prompt cap and a 90 s deadline. The gate counts raw Cursor CLI stdout bytes before the NDJSON parser.
 It cancels the run at the first byte over 256 KiB, even in the first chunk. These are local cutoffs, not provider limits.
 A built-in tool event stops the check. The check stops at the first failed step and does not retry.
 
 ```text
-start the Cursor live check: 7 admitted Claude requests, 3 CLI runs, 3 mcp lists, 2 mcp enables, 256 KiB and 90 s per run, no paid models
+start the Cursor live check: 7 admitted Claude requests, 3 CLI runs, 3 status checks, 3 mcp lists, 2 mcp enables, 256 KiB and 90 s per run, no paid models
 ```
 
 Claude model side requests do not start Cursor or reach Anthropic. The relay returns a
@@ -307,9 +308,9 @@ local token count or refuses a Messages request. The check permits at most eight
 side requests in total and at most 24 admitted loopback requests.
 
 In the base check, `plain_stream` admits one Cursor request and `tool_round_trip` admits two.
-In `paid_refusal`, Claude Code can retry the request even with `x-should-retry: false`.
+In both modes, Claude Code can retry `paid_refusal` even with `x-should-retry: false`.
 The step admits the first request and at most three retries, for at most four requests.
-Each must get the paid-model refusal, and the CLI counts must not change.
+Each must get the unverified-model refusal. The CLI counts, including `status`, must not change.
 `diagnosis.paidRequests` gives the closed shape of each admitted request in `paid_refusal`.
 A refused request also records its closed body shape.
 
@@ -324,20 +325,20 @@ It uses a fake Claude Code client and a fake Cursor CLI. It does not establish l
 npm run probe:cursor -- --live --paid-grok --evidence-root <absolute private folder>
 ```
 
-The default mode above refuses paid models. The separate `--paid-grok` mode (founder card
-D-477 A) runs one step, `paid_reply`: one plain turn on the full id `cursor:grok-4.7-high`.
-It allows paid models only in the check's own relay config, for this run. It admits one
-Cursor request. `PAID_START_CAPS` permits at most one inference run, one `mcp list` start,
-and one `mcp enable` start. The check refuses a second start of any form or a retried request. The run has the same 64 KiB
-prompt cap, 256 KiB stdout cutoff and 90 s deadline. These are local cutoffs of this check.
-They are not provider limits, and they do not limit paid Cursor requests of users. The
-mode requires its own phrase:
+The default mode refuses paid models. With `--paid-grok`, the check enables the paid option in its private config.
+It runs `paid_refusal` first to prove that the option does not permit the unknown ID.
+If refusal passes, `paid_reply` admits one plain turn on the included model `cursor:grok-4.7-high`.
+The mode stops if the table does not list this ID as verified and included.
+`PAID_START_CAPS` permits one inference run, one `status` start, one `mcp list` start, and one `mcp enable` start.
+The check refuses a second start of any form and a retry of `paid_reply`.
+The run has the same 64 KiB prompt cap, 256 KiB stdout cutoff, and 90 s deadline.
+These are local cutoffs of this check, not provider limits. The mode requires its own phrase:
 
 ```text
-start the Cursor paid check: 1 admitted Claude request, 1 paid CLI run on grok-4.7-high, 1 mcp lists, 1 mcp enables, 256 KiB and 90 s per run, local cutoffs only, no provider limit
+start the Cursor paid check: 5 admitted Claude requests, 1 CLI run on included model grok-4.7-high, 1 status check, 1 mcp lists, 1 mcp enables, 256 KiB and 90 s per run, local cutoffs only, no provider limit
 ```
 
-The flag is accepted once. `--dry-run --paid-grok` runs the same step with the fakes.
+The check accepts the flag once. `--dry-run --paid-grok` runs both steps with fakes.
 
 ## Direct backend checks
 

@@ -10,7 +10,7 @@ import { writeFakeCursorAgent } from "./cursor-fake-agent.js";
 
 export const answered = { failure: null, code: 0, signal: null, answer: "result" };
 export const refusalScenarios = ["auth", "endpoint", "loopback_cap", "claude_cap", "after_stop", "body"] as const;
-type ClientScenario = (typeof refusalScenarios)[number] | "paid-cap";
+type ClientScenario = (typeof refusalScenarios)[number] | "paid-cap" | "invalid-retry";
 type Variant = "builtin" | "builtin-self-exit" | "extra-read" | "read-input" | "read-type" | "read-path" | "read-extra" | "reply-bytes" |
   "live-usage" | "bad-usage" | ClientScenario;
 /** The plain run's result event: the live usage form of CLI 2026.11.22, or a usage count that the stream refuses. */
@@ -19,7 +19,7 @@ const PLAIN_RESULTS: Readonly<Partial<Record<Variant | "default", object>>> = {
   "bad-usage": { ...result, usage: { ...result.usage, outputTokens: -1 } },
 };
 const isClientScenario = (variant: Variant): variant is ClientScenario =>
-  variant === "paid-cap" || refusalScenarios.some((reason) => reason === variant);
+  variant === "paid-cap" || variant === "invalid-retry" || refusalScenarios.some((reason) => reason === variant);
 const READ_INPUTS: Readonly<Partial<Record<Variant, Record<string, unknown>>>> = {
   "read-input": { file_path: "./package.json", encoding: "utf8" },
   "read-type": { file_path: "./package.json", limit: "5" },
@@ -37,7 +37,7 @@ export const fixture = async (t: TestContext, variant?: Variant, extraArgs: read
   await mkdir(evidence, { mode: 0o700 });
   const sessionId = "00000000-0000-4000-8000-000000000002";
   const builtin = variant === "builtin" || variant === "builtin-self-exit";
-  const binary = await writeFakeCursorAgent(root, { runs: {
+  const binary = await writeFakeCursorAgent(root, { status: { stdout: "Logged in\n" }, runs: {
     [plain]: { events: builtin ? [init, tool("readToolCall", "fixture-read"),
       tool("readToolCall", "fixture-read", {}, { error: { errorMessage: "Permission denied" } }), assistant("ready"), result]
       : [init, assistant("ready"), PLAIN_RESULTS[variant ?? "default"] ?? result],
