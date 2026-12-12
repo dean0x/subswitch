@@ -24,7 +24,7 @@ updated: 2026-11-29
 - **KB-INV-11** `closeProviders` starts every provider `close()` before `server.close`. `CursorRegistry.closeAll` stops groups, waits for usage queues, removes workspaces, closes the chat map, then flushes usage, all under one deadline.
 - **KB-INV-12** Each started run queues one usage line with a new `runId` (UUID v4). `CursorUsageRecorder` writes through the shared `PrivateJsonlWriter` with `privateRoot` set to the state folder. No disk wait is on the reply path.
 - **KB-INV-13** A Cursor reply message id starts with `msg_cursor_`, in the stream and in the `stream:false` reply (`test/unit/message-reply-ids.test.ts`).
-- **KB-INV-14** An absent Cursor block selects auto mode. Set `enabled: false` for the fixed local off reply. Bind, reload, health, unrelated requests and token counts do not start Cursor. Text `doctor` and `models` probe Cursor only with a configured block. `doctor --json` can check Keychain item attributes and the sign-in file type without a block. It does not run the CLI.
+- **KB-INV-14** An absent Cursor block selects auto mode. An empty block configures Cursor. Only `enabled: false` turns it off. Both auto and configured Cursor start at the first Messages request that passes validation and the billing check. Bind, reload, health, other requests and token counts do not start Cursor. Text `doctor` and text `models` can probe configured Cursor. `doctor --json` does not run the CLI.
 - **KB-INV-15** `refusingProviderDeps` in `test/helpers/server-deps.ts` gives a Cursor dep that records `cursor.prepare` and throws. A test that needs the leg injects its own deps. `buildTestDeps` uses the refusing set.
 - **KB-INV-16** The live check uses native Claude Code. In both modes `paid_refusal` uses an unknown ID and permits no CLI start. The base check uses `START_CAPS`. The `--paid-grok` mode uses `PAID_START_CAPS` and permits one included Grok run.
 - **KB-AP-1** Do not build a runner outside `src/server.ts` and `src/cursor-runner.ts`, and do not load `node:child_process` in any `src/cursor-*.ts` file. The spawn function comes from `src/server.ts`. A guard in `test/unit/source-text-guards.test.ts` refuses both.
@@ -44,11 +44,11 @@ The CLI is not a plain model API. It has its own tools, its own chat store and i
 
 ## System Context
 
-Requests flow: resolver (`src/models.ts`) -> opt-in gate (`src/server.ts`) -> `createCursorLeg` (`src/cursor-leg.ts`) -> `CursorRunner` (`src/cursor-runner.ts`) -> CLI child -> `src/cursor-stream.ts` -> reply.
+Requests flow: resolver (`src/models.ts`) -> request gate (`src/server.ts`) -> `createCursorLeg` (`src/cursor-leg.ts`) -> `CursorRunner` (`src/cursor-runner.ts`) -> CLI child -> `src/cursor-stream.ts` -> reply.
 
 Routing. The `cursor:` qualifier uses only Cursor aliases and follows one alias. `composer` and `grok` also route bare. Registry names and legacy aliases keep priority. A family selects its newest verified included version. The request handler maps the version to a declared CLI ID by effort. An exact CLI ID does not use the effort map. A bad ID gets the fixed `bad_id` reply.
 
-Billing. `cursorBilling` checks the final CLI ID. Verified included IDs pass by default. Verified paid IDs need `providers.cursor.allowPaidModels: true`. Unknown or unverified IDs always get `not_in_pool`.
+Billing. `cursorBilling` checks the final CLI ID. Only Composer and Grok have included rows. The compiled Claude, GPT and Gemini rows are paid only. Verified paid IDs need `providers.cursor.allowPaidModels: true`. Unknown or unverified IDs always get `not_in_pool`.
 
 The final CLI ID goes into the history hash and the CLI arguments. An effort change that selects a different ID cannot resume the prior chat.
 
@@ -166,9 +166,9 @@ The chat map keeps adopted workspaces only. Idle chats go at the next `insert`, 
 
 ## Integration Patterns
 
-### Opt-in gate
+### Request gate
 
-`providerState` selects the Cursor route. The server uses `cursorNotOptedInHandler` for explicit off, also for an identified over-window request. Auto Cursor needs positive status before it sends a prompt.
+`providerState` selects the Cursor route. The server uses `cursorNotOptedInHandler` for explicit off, also for an identified over-window request. Every turn needs a positive status check in its workspace before the prompt. The next turn can use a new sign-in. Cursor never switches to Claude.
 
 ### Doctor, models and agent scan
 
@@ -279,9 +279,9 @@ The registry waits for group cleanup before it removes unadopted workspaces and 
 
 The writer drops a record over its byte cap or when its queue is full, and gives one warning for the writer, not one per code. The directory must have a private parent chain up to `privateRoot`. A state folder with loose modes makes the write fail and gives the unavailable warning. The reply is not affected.
 
-### KB-INV-14: opt-in tests
+### KB-INV-14: request and diagnostic tests
 
-A "no exec, no folder call" test needs a positive control: run the same call with the block and see the recorder log the call. The test child preload `SUBSWITCH_TEST_FS_WATCH` logs folder calls; `test/integration/cursor-cli.test.ts` and `test/integration/cursor-wiring.test.ts` show the pattern.
+A test that expects no relay start at bind or reload needs a valid Cursor request as a positive control. For text diagnostics, run the same command with a configured block and check for the expected call. The `SUBSWITCH_TEST_FS_WATCH` preload records file system calls. See `test/integration/cursor-cli.test.ts`, `test/integration/cursor-wiring.test.ts` and `test/integration/server-wiring.test.ts`.
 
 ### KB-INV-15: the refusing dep
 
