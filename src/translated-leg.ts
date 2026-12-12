@@ -79,6 +79,8 @@ export interface TranslatedLegOptions<C> {
   readonly abortOnResponseTimeout?: true;
   readonly logUpstreamErrorType?: true;
   readonly renderJsonResponse?: (detail: string) => RenderedError;
+  /** Extra headers for the 502 reply to an error event in a completed aggregate. */
+  readonly aggregateErrorHeaders?: (errorType: AnthropicErrorType) => Record<string, string> | undefined;
 }
 
 type Refusal = { readonly source: "inference" | "prepare" };
@@ -90,7 +92,7 @@ export type FrameSinkOptions = Pick<TranslatedLegOptions<unknown>, "name" | "log
   readonly events: Pick<TranslatedLegOptions<unknown>["events"], "streamInterrupted">;
 };
 type CollectFramesOptions = Pick<FrameSinkOptions, "name" | "maxAggregateBytes" | "renderRunnerError"> &
-  Pick<TranslatedLegOptions<unknown>, "aggregateFrames" | "abortOnResponseTimeout" | "countAggregateUtf8Bytes">;
+  Pick<TranslatedLegOptions<unknown>, "aggregateFrames" | "abortOnResponseTimeout" | "countAggregateUtf8Bytes" | "aggregateErrorHeaders">;
 type LegTimeouts = Pick<TranslatedLegOptions<unknown>, "requestTimeoutMs" | "streamIdleTimeoutMs">;
 
 const signInFailure = (reason: LegOutcome["reason"], error: ProxyError): LegOutcome =>
@@ -341,7 +343,8 @@ export const collectFrames = async (res: ServerResponse, options: CollectFramesO
   if (!aggregated.ok) {
     replyError(aggregated.error);
   } else if (aggregated.value.kind === "error") {
-    respondLegError(res, { status: 502, type: aggregated.value.errorType, message: aggregated.value.message });
+    const { errorType, message } = aggregated.value;
+    respondLegError(res, { status: 502, type: errorType, message, headers: options.aggregateErrorHeaders?.(errorType) });
   } else {
     respondJson(res, 200, JSON.stringify(aggregated.value.message));
   }

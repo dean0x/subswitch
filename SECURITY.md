@@ -27,7 +27,7 @@ update to the newest commit before reporting.
 
 subswitch is a **loopback-only development proxy**. Its intended clients are the developer's own tools on the same machine.
 It connects Claude Code to `api.anthropic.com` and the Codex backend.
-It uses the paid Together AI API for direct `together:` requests and active redirects to Together.
+It uses the paid Together AI API for requests that name a Together model and for active redirects to Together.
 The Kimi coding API requires a `providers.kimi` block. The relay's HTTP upstreams use TLS.
 The Cursor route requires a `providers.cursor` block and uses the signed-in Cursor CLI.
 
@@ -146,14 +146,23 @@ See [production acceptance](e2e/gates/production-parity.md).
 ## Together AI API key
 
 The Together AI route is the only paid API-key destination. Together bills each request per
-token to the user's own API key. A `together:<model-id>` request can use the key.
-A [model redirect](README.md#model-redirect) to Together can also use it and requires `metered: true`.
+token to the user's own API key. A request that names a Together model can use the key.
+A Together model name can use the `together:<model-id>` form. It can also be one of the
+six registered ids: `Qwen/Qwen3.8-Flash`, `deepseek-ai/DeepSeek-V4-Pro-0813`,
+`deepseek-ai/DeepSeek-V4.1-Flash-1017`, `zai-org/GLM-5.3`, `zai-org/GLM-5.3-Flash` and
+`moonshotai/Kimi-K3.1-Pro`. The README lists the five family names. A registered id
+or family name uses the user's Together balance, the same as `together:<id>`.
+A [model redirect](README.md#model-redirect) to Together can also use the key and requires `metered: true`.
 No other destination or fallback uses the key.
 Claude Code is the only supported client for this route. This section describes the
-configured behavior; a live check against the Together API is not done yet.
+configured behavior; a live check against the Together API is not done yet
+(`npm run probe:together`, see
+[Together live check (paid)](e2e/gates/README.md#together-live-check-paid)). Until it
+runs, the prices, the image support and the max output of the six registered models are
+UNCONFIRMED.
 
 **Local spend exposure.** SubSwitch listens on loopback and has no local token. Any
-local process on the machine can send a `together:` request to the proxy, and
+local process on the machine can send a Together request to the proxy, and
 SubSwitch sends it to Together with the key. The `Host`/`Origin` gate stops web
 pages, not local processes. Use a small prepaid Together balance with auto-recharge off.
 When you do not use Together, stop the relay. For the login service, use `subswitch service uninstall`.
@@ -196,8 +205,9 @@ request and does not retry.
 **Configuration trust.** The `providers.together` block and `modelRedirects` load only
 from the user configuration or an explicit `SUBSWITCH_CONFIG` file.
 A project `subswitch.config.json` that sets either key fails at load, even with `{}` or `null`.
-A workspace file can name a `together:` model in a project `.claude/agents/*.md` file
-or a project Claude Code settings file. When a key is available, those requests spend the
+A workspace file can name a Together model in a project `.claude/agents/*.md` file
+or a project Claude Code settings file. The name can be a `together:` name, or the id or
+family name of a registered Together model. When a key is available, those requests spend the
 user's Together balance and send the conversation to Together. Check a cloned repository
 for such names. `subswitch doctor` lists a Together agent pin only when no usable key is
 found. The startup host check accepts `https://api.together.ai/v1` by default. With

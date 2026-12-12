@@ -15,7 +15,7 @@ import type { AccessProfile, RoutePolicy } from "./routing/routing-types.js";
 import { objectMembers } from "./json-members.js";
 import { ownValue } from "./plain-object.js";
 import { TOGETHER_API_KEY_ENV, TOGETHER_KEYCHAIN_SERVICE } from "./together-auth.js";
-import { TOGETHER_DEFAULT_OUTPUT_CAP } from "./together-request.js";
+import { TOGETHER_DEFAULT_OUTPUT_CAP } from "./together-models.js";
 import { KIMI_CREDENTIALS_FOLDER, KIMI_DEFAULT_HOME, KIMI_REGION_TABLE, KIMI_REGIONS } from "./kimi-constants.js";
 import { GEMINI_DEFAULT_HOST, GEMINI_KEYCHAIN_ACCOUNT, GEMINI_KEYCHAIN_SERVICE, GEMINI_LOGIN_COMMAND } from "./gemini-constants.js";
 

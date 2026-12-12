@@ -12,7 +12,7 @@ updated: 2026-12-07
 
 ## Rules
 - **KB-INV-1** A new provider log event goes into the `ProviderEvents<P>` type and the `scopedEvents` table in `src/provider-events.ts`; the type pins the table, so do not quote a field count.
-- **KB-INV-2** `subswitch doctor` lists a Together agent pin only when no usable key is found; with a key, a workspace `together:` pin routes to Together and spends the user's balance.
+- **KB-INV-2** `subswitch doctor` lists a Together agent pin only when no usable key is found; with a key, a workspace Together pin (a `together:` name, or the id or family of a catalog row) routes to Together and spends the user's balance.
 - **KB-INV-3** `src/doctor.ts` writes each provider auth line through `redactCredentials` at the write site, so a credential in an inspector line never reaches the terminal.
 - **KB-INV-4** `detectConfiguredProviders` in `src/config.ts` is the one owner of "the provider block exists". `resolveConfig` sets each `optedIn` from its set, `LoadConfigResult.configuredProviders` returns the same set, and `buildDeps` and doctor both read these two. No other code decides this.
 - **KB-INV-5** `ProviderRuntimeConfig.active` is false for Kimi and Gemini without their provider block. Without the block, the serve banner, text `doctor`, `models` and health do not read or stat that credential or probe that host. `doctor --json` is the only exception. It can read the Kimi sign-in file and check Gemini Keychain item attributes without their blocks. See KB-AP-1 for all local checks. The report does not probe a host, run the Cursor CLI or change provider enablement.
@@ -60,10 +60,13 @@ subswitch [command] [flags]
   service uninstall — remove the macOS login service
   doctor    — preflight health checks; exits non-zero on any failure
   init      — interactive or non-interactive first-time setup
-  models    — show effective alias table (registry × aliases), then the
+  models    — show effective alias table (registry × aliases; the registry
+              holds the Codex models and the six Together rows), then the
               together:<model-id> pass-through line with the output cap
               --json  Output model registry as JSON (no color, no TTY check)
 ```
+
+**Together rows in `models`.** The registry holds six Together rows from `TOGETHER_MODELS`: `Qwen/Qwen3.8-Flash`, `deepseek-ai/DeepSeek-V4-Pro-0813`, `deepseek-ai/DeepSeek-V4.1-Flash-1017`, `zai-org/GLM-5.3`, `zai-org/GLM-5.3-Flash` and `moonshotai/Kimi-K3.1-Pro`. Each shows provider `together`. Kimi K3.1 Pro has no family name. With no config alias, it appears as a direct row. A registered id or family uses the user's Together balance, the same as `together:<id>`. The `together:<model-id>` line covers all other Together ids. The price, image and max output values of the rows are UNCONFIRMED until the live check (`npm run probe:together`) runs. `models --schema-version 3` route discovery lists only provider `codex` ids in `models.codex`, never a Together id.
 
 The CLI handles `--help` and `--version` before it selects a command. Both exit 0.
 `init` does not need an existing config file. `doctor`, foreground `serve` and `models` load config before they run.
@@ -253,7 +256,7 @@ Pure planning layer (no side effects): `resolveInitDispatch`, `resolveOptionsFro
 - Key found → `OK (env)` or `OK (keychain)`.
 - No usable key and no `providers.together` block → `unconfigured` (informational).
 - No usable key with a block → `UNAVAILABLE` (failure). A malformed key adds `(key is malformed)`.
-- An agent pin that resolves to Together with no key → `agent model: FAIL` (see agent-scan). With a usable key, doctor does not list the pin. A project `.claude/agents/*.md` file or a project Claude Code setting can name a `together:` model, so README and SECURITY.md tell users to check a cloned repository.
+- An agent pin that resolves to Together with no key → `agent model: FAIL` (see agent-scan). With a usable key, doctor does not list the pin. A project `.claude/agents/*.md` file or a project Claude Code setting can name a Together model (a `together:` name, or the id or family of a catalog row), so README and SECURITY.md tell users to check a cloned repository.
 - The hint comes from `togetherKeyHintFor(platform)`: on macOS it names the env var and the Keychain item; elsewhere it says "environment variable only on this platform".
 
 **Kimi (`oauth-file` kind, `inspectKimiAuth`).**

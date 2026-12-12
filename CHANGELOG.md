@@ -4,6 +4,41 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- Six registered Together models: Qwen3.8 Flash (`Qwen/Qwen3.8-Flash`), DeepSeek V4
+  Pro (`deepseek-ai/DeepSeek-V4-Pro-0813`), DeepSeek V4.1 Flash
+  (`deepseek-ai/DeepSeek-V4.1-Flash-1017`), GLM-5.3 (`zai-org/GLM-5.3`), GLM-5.3 Flash
+  (`zai-org/GLM-5.3-Flash`) and Kimi K3.1 Pro (`moonshotai/Kimi-K3.1-Pro`). The README
+  table gives the context, max output, image support and price of each model. It lists
+  five family names. Kimi K3.1 Pro has no Together family name. A full id or a family
+  from the table uses your Together balance, the same as `together:<id>`. To select an
+  unlisted model ID, use the `together:` prefix. The prices, image support and max output
+  (16,384 tokens, the default output cap) are UNCONFIRMED until the live check runs.
+- A request with an image to GLM-5.3 or DeepSeek V4 Pro gets a local 400. Nothing goes
+  upstream.
+- Subswitch sends the reasoning of a turn with tool calls back to Together on the next
+  request. Kimi K3.1 Pro also gets the reasoning of a text-only turn back, but only when
+  the turn text is an exact match of the stored answer. DeepSeek V4 Pro gets the
+  reasoning in the `reasoning` field; the other models get it in `reasoning_content`.
+- When a Together model uses the whole `max_tokens` limit for reasoning and returns no
+  answer, Subswitch returns an error that names the limit, not an empty answer. A
+  non-stream request gets a 502 with `x-should-retry: false`. A stream request gets an
+  SSE `error` event.
+- `npm run probe:together` runs a bounded, paid live check against the Together API.
+  It needs your spend ceiling in USD, and `npm test` and CI do not run it. See
+  `e2e/gates/README.md`, "Together live check (paid)". The live check has not run yet.
+
+### Changed
+
+- `subswitch models` shows the six Together models, then the `together:<model-id>`
+  pass-through line with the output cap.
+- A `providers.together.aliases` target must be one of the six registered Together
+  model ids. Any other target gets an `alias_rejected` warning.
+- Together ids no longer show in the Codex model lists.
+
 ## [0.14.0] - 2026-12-08
 
 ### Added
