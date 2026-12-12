@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { createColors } from "picocolors";
-import { type Config, type LoadConfigResult, aliasesByProvider, enumerateDestinations, loadConfig, providerConfigFor, resolveConfigCandidates, DEFAULT_PORT } from "./config.js";
+import { type Config, type LoadConfigResult, aliasesByProvider, enumerateDestinations, loadConfig, providerConfigFor, providerState, resolveConfigCandidates, DEFAULT_PORT } from "./config.js";
 import { prepareConfigReload, type ConfigReloadSource, type PreparedConfigReload } from "./config-reload.js";
 import { cursorPolicy, formatProviderBanner, formatRedirectBanner, modelProviderRows, modelRedirectRows } from "./cli-report.js";
 import { liveCursorCommandDeps, liveDoctorJsonDeps, liveGeminiDeps, liveKimiStoreDeps, liveTogetherKeyReaderDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
@@ -624,11 +624,13 @@ const modelsJson = (result: LoadConfigResult, client: Client): void => {
   out(JSON.stringify(catalogs[client]));
 };
 
-const cursorModelsLine = async (config: Config): Promise<string> => {
+const cursorModelsLine = async ({ providers: { cursor }, port }: Config): Promise<string> => {
   const prefix = `  ${CURSOR_MODEL_QUALIFIER}<model-id>`;
-  const ready = await prepareCursorCommand(config);
-  if (ready === undefined) return `${prefix}  →  not turned on (add providers.cursor)`;
-  const { allowPaidModels } = config.providers.cursor;
+  const state = providerState(cursor);
+  if (state.kind === "auto") return `${prefix}  →  auto (no block)`;
+  if (state.kind === "off") return `${prefix}  →  turned off (enabled: false)`;
+  const ready = await liveCursorCommandDeps({ binaryPath: cursor.binaryPath, port });
+  const { allowPaidModels } = cursor;
   const mode = allowPaidModels ? "paid models allowed" : "base pool only";
   const summary = `${prefix}  →  ${mode}`;
   if (!ready.ok) return `${summary}; ${CURSOR_ERRORS[ready.error].text}`;

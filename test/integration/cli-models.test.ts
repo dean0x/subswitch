@@ -12,6 +12,29 @@ import { cliChildFolders, readExecLog, runCliChild } from "../helpers/cli-child.
 import { writeFakeCursorAgent } from "../helpers/cursor-fake-agent.js";
 
 describe("CLI models", () => {
+  for (const [mode, label] of [["auto", "auto (no block)"], ["off", "turned off (enabled: false)"]] as const) {
+    it(`reports ${mode} Cursor without a provider file call, command or host probe`, async (t) => {
+      const folders = await cliChildFolders();
+      t.after(() => rm(folders.home, { recursive: true, force: true }));
+      const binaryPath = join(folders.configHome, "agent");
+      await mkdir(folders.configHome);
+      await writeFile(binaryPath, "", { mode: 0o700 });
+      if (mode === "off") {
+        await writeFile(folders.configFile, JSON.stringify({ providers: { cursor: { enabled: false, binaryPath } } }));
+      }
+
+      const result = await runCliChild(folders, ["models"], {
+        env: { NO_COLOR: "1", PATH: folders.configHome }, recordFsUnder: folders.configHome, offlineDarwin: true,
+      });
+
+      assert.equal(result.code, 0, result.stderr);
+      assert.deepEqual(await readExecLog(folders), ["preload"]);
+      assert.deepEqual(result.stdout.split("\n").filter(line => line.startsWith("  cursor:<model-id>")), [
+        `  cursor:<model-id>  →  ${label}`,
+      ]);
+    });
+  }
+
   it("ends the list with the Together pass-through line and the configured output cap", async () => {
     const folders = await cliChildFolders();
     try {
