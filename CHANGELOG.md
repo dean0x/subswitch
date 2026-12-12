@@ -37,6 +37,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Gemini `hydrogen`, `neon` and `carbon` accept `output_config.effort`. Each tier
   defaults to `high`. Exact effort IDs keep their wire behavior.
+- The model list marks `k3` and `k3-256k` retired. Exact pins still go to Kimi.
+  The `kimi` family selects `k3.1-pro`.
 
 - An empty `providers.cursor` block allows verified base-pool models, including Grok 4.7.
   Set `providers.cursor.allowPaidModels` to `true` to permit verified paid models.

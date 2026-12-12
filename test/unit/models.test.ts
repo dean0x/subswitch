@@ -275,16 +275,18 @@ describe("Kimi registry entries", () => {
     }
   });
 
-  it("resolves kimi to k3 when k3.1-pro retires", () => {
+  it("does not offer retired k3 as the kimi family default", () => {
     const registry = MODEL_REGISTRY.filter(({ provider }) => provider === "kimi")
       .map((entry) => entry.id === "k3.1-pro" ? { ...entry, retired: true } : entry);
     const { table } = buildRoutingTable(registry, emptyAliases());
-    assert.deepEqual(resolveModel(table, "kimi"), { kind: "resolved", target: { id: "k3", provider: "kimi", family: "kimi" } });
+    assert.deepEqual(resolveModel(table, "kimi"), { kind: "unresolved" });
   });
 
-  it("lists exactly the six Kimi Code models as routable", () => {
-    assert.deepEqual(MODEL_REGISTRY.filter((entry) => entry.provider === "kimi").map((entry) => entry.id), KIMI_IDS);
-    assert.equal(routableModelCount(MODEL_REGISTRY, "kimi"), 6);
+  it("lists the six Kimi Code models and retires k3 and k3-256k (TP-35)", () => {
+    const rows = buildModelRows(MODEL_REGISTRY, emptyAliases()).filter(row => row.provider === "kimi");
+    assert.deepEqual(rows.map(row => row.id), KIMI_IDS);
+    assert.deepEqual(rows.filter(row => row.retired && !row.routable).map(row => row.id), ["k3", "k3-256k"]);
+    assert.equal(routableModelCount(MODEL_REGISTRY, "kimi"), 4);
   });
 
   it("declares low, high and max efforts, and none for the fixed-thinking Highspeed coding model", () => {
@@ -457,7 +459,7 @@ describe("formatModelsReport", () => {
       return columns[2];
     });
     assert.equal(providers.filter((provider) => provider === "together").length, TOGETHER_CATALOG.length);
-    assert.equal(providers.filter((provider) => provider === "kimi").length, KIMI_IDS.length);
+    assert.equal(providers.filter((provider) => provider === "kimi").length, 4);
   });
 
   it("labels derived registry aliases as '(derived)'", () => {

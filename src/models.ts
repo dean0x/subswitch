@@ -255,9 +255,10 @@ export const MODEL_REGISTRY: readonly ModelEntry[] = [
     id, gen: [1], provider: "together",
     ...(family !== undefined ? { family } : {}),
   })),
-  ...KIMI_MODELS.map(({ id, family, gen, reasoningEfforts }): ModelEntry => ({
+  ...KIMI_MODELS.map(({ id, family, gen, reasoningEfforts, retired }): ModelEntry => ({
     id, gen: gen ?? [], provider: "kimi", reasoningEfforts,
     ...(family !== undefined ? { family } : {}),
+    ...(retired === true ? { retired } : {}),
   })),
   ...GEMINI_MODELS.map((id): ModelEntry => ({ id, gen: [], provider: "gemini" })),
   ...GEMINI_TIERS.map(({ id, family, efforts }): ModelEntry => ({

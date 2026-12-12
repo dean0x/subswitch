@@ -318,13 +318,22 @@ describe("Kimi leg: the block turns the route on", () => {
     const seen: string[] = [];
     const stop = recordFsPaths(rig.kimiFolder, (call, path) => seen.push(`${call} ${path}`));
     try {
-      for (const model of ["k3", "kimi:k3", ALIAS]) assert.equal((await rig.post(chatRequest(model, HELLO))).status, 200, model);
+      for (const model of ["k3", "kimi:k3", ALIAS, "k3-256k"]) assert.equal((await rig.post(chatRequest(model, HELLO))).status, 200, model);
     } finally {
       stop();
     }
     assert.deepEqual(rig.kimi.requests.map((request) => [request.url, bodyOf(request)["model"]]),
-      Array.from({ length: 3 }, () => ["/coding/v1/messages?beta=true", "k3"]));
+      ["k3", "k3", "k3", "k3-256k"].map(id => ["/coding/v1/messages?beta=true", id]));
     assert.ok(seen.some((line) => line.endsWith(` ${rig.authFile}`)), `the store reads the sign-in file: ${seen.join(", ")}`);
+    assert.equal(rig.anthropic.requests.length, 0);
+  });
+
+  it("returns a simulated upstream refusal for a retired k3 pin (TP-36)", async (t) => {
+    const rig = await startRig(t, { kimi: jsonReply(404, { error: { type: "not_found_error", message: "fixture model absent" } }) });
+    const reply = await rig.post(chatRequest("k3", HELLO, { stream: false }));
+    assert.equal(reply.status, 404);
+    assert.equal(errorOf(reply).type, "not_found_error");
+    assert.deepEqual(rig.kimi.requests.map(request => bodyOf(request)["model"]), ["k3"]);
     assert.equal(rig.anthropic.requests.length, 0);
   });
 

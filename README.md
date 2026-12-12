@@ -922,7 +922,7 @@ row shows the Kimi host.
 - The Kimi models are `k3.1-pro`, `k3.1-pro-highspeed`, `k3`, `k3-256k`,
   `kimi-for-coding` and `kimi-for-coding-highspeed`. Use the exact ID or `kimi:<id>` to pin a model.
   You can also set a `providers.kimi.aliases` entry.
-- The short name `kimi` selects `k3.1-pro`. If a future release marks `k3.1-pro` as retired, `kimi` selects `k3` instead.
+- The short name `kimi` selects `k3.1-pro`. The model list marks `k3` and `k3-256k` retired. Exact pins still go to Kimi.
 - The short name `kimi-highspeed` selects `k3.1-pro-highspeed`.
 - `kimi-highspeed` works only on a Kimi plan that includes `k3.1-pro-highspeed`. Other plans get the Kimi refusal.
 - These bare names send the full request to Kimi only with a `providers.kimi` block. Without it, Subswitch returns a local 400.

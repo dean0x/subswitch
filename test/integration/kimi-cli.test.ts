@@ -110,17 +110,20 @@ describe("CLI models: Kimi", () => {
     const { folders } = await kimiChild(t);
     const result = await runCliChild(folders, ["models", "--json"], { env: { NO_COLOR: "1" } });
     assert.equal(result.code, 0, result.stderr);
-    const payload = JSON.parse(result.stdout) as { models: ReadonlyArray<{ id: string; provider: string; reasoningEfforts?: string[] }> };
-    const rows = payload.models.filter((row) => row.provider === "kimi").map(({ id, reasoningEfforts }) => ({ id, reasoningEfforts }));
-    assert.deepEqual(rows, KIMI_MODELS.map(({ id, reasoningEfforts }) => ({ id, reasoningEfforts })));
+    const payload = JSON.parse(result.stdout) as { models: ReadonlyArray<{ id: string; provider: string; reasoningEfforts?: string[]; routable: boolean; retired: boolean; aliases: { name: string }[] }> };
+    const rows = payload.models.filter((row) => row.provider === "kimi");
+    assert.deepEqual(rows.map(({ id, reasoningEfforts }) => ({ id, reasoningEfforts })), KIMI_MODELS.map(({ id, reasoningEfforts }) => ({ id, reasoningEfforts })));
+    assert.deepEqual(rows.filter(row => row.retired && !row.routable).map(row => row.id), ["k3", "k3-256k"]);
+    assert.equal(rows.find(row => row.aliases.some(alias => alias.name === "kimi"))?.id, "k3.1-pro");
   });
 
-  it("models lists each Kimi id under the kimi provider", { timeout: 30_000 }, async (t) => {
+  it("models lists active Kimi ids and omits retired pins", { timeout: 30_000 }, async (t) => {
     const { folders } = await kimiChild(t);
     const result = await runCliChild(folders, ["models"], { env: { NO_COLOR: "1" } });
     assert.equal(result.code, 0, result.stderr);
-    for (const { id } of KIMI_MODELS) {
+    for (const id of ["k3.1-pro", "k3.1-pro-highspeed", "kimi-for-coding", "kimi-for-coding-highspeed"]) {
       assert.match(result.stdout, new RegExp(`\\s${id.replaceAll(".", "\\.")}\\s+kimi\\s`), id);
     }
+    assert.doesNotMatch(result.stdout, /\s(?:k3|k3-256k)\s+kimi\s/);
   });
 });
