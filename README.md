@@ -98,7 +98,7 @@ Check the file rules with `subswitch doctor`. Wait at least 1 s after the write.
   A `cursor:` model cannot be a target.
   Kimi needs a `providers.kimi` block. The relay refuses an invalid active rule at startup.
 - The health reply includes `modelRedirects` only if the relay has rules.
-  This list includes disabled rules. With no rules, the health reply remains compatible with the 0.9.1 CLI.
+  This list includes disabled rules.
 - **Paid use requires opt-in.** Name `together:<model-id>` in a request to authorize paid use, even if the model is not in the registry.
   If a rule to a paid target has `"metered": true`, requests for the rule's Claude source model can incur charges.
   See [Together spend](#together-spend).
@@ -424,6 +424,8 @@ Environment:
 
 Detach and stop check the PID and nonce in the relay's health response against its record.
 To verify a relay, they also require a live record PID.
+Health reports `inFlight`, the number of active requests outside `/__subswitch/`.
+Use a current CLI to verify a relay that reports this count.
 
 | Command | Condition | Code |
 |---------|-----------|------|

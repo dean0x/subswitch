@@ -8,6 +8,7 @@
  */
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { EventEmitter, once } from "node:events";
 import { join } from "node:path";
 import net from "node:net";
 import http from "node:http";
@@ -24,6 +25,52 @@ import { gzipSync } from "node:zlib";
 import { SERVER_TUNING } from "../../src/inbound-policy.js";
 import type { Logger, LogLevel, LogFields } from "../../src/logger.js";
 import { startFakeUpstream, startSubswitch } from "./fake-upstreams.js";
+
+for (const abort of [false, true]) {
+  it(`counts a held request until ${abort ? "client abort" : "completion"}`, async t => {
+    let finish = () => {};
+    const origin = await startFakeUpstream((_req, res) => {
+      finish = () => res.end(" done");
+      res.write("held");
+    });
+    t.after(origin.close);
+    const events = new EventEmitter();
+    const relay = await startSubswitch({ anthropic: { baseUrl: origin.url } }, {
+      logger: { log(_level, event, fields) {
+        if (fields?.path === "/v1/messages" && (event === "request_complete" || event === "client_disconnected")) events.emit("closed");
+      } },
+    });
+    t.after(relay.close);
+    const health = async (): Promise<unknown> => {
+      const reply = await fetch(`${relay.url}/__subswitch/health`, { signal: t.signal });
+      assert.equal(reply.status, 200);
+      return reply.json();
+    };
+    const idle = await health();
+    assert.ok(idle !== null && typeof idle === "object" && "inFlight" in idle);
+    assert.equal(idle.inFlight, 0);
+
+    const cancel = new AbortController();
+    const closed = once(events, "closed");
+    const response = await fetch(`${relay.url}/v1/messages`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "claude-sonnet-health-fixture", messages: [{ role: "user", content: "hi" }] }),
+      signal: AbortSignal.any([t.signal, cancel.signal]),
+    });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await health(), { ...idle, inFlight: 1 });
+
+    if (abort) {
+      cancel.abort();
+      await assert.rejects(response.text(), { name: "AbortError" });
+    } else {
+      finish();
+      assert.equal(await response.text(), "held done");
+    }
+    await closed;
+    assert.deepEqual(await health(), idle);
+  });
+}
 
 const geminiOrigin = `https://${GEMINI_DEFAULT_HOST}`;
 it("warns once about a legacy alias collision with bare Cursor routes active (TP-112)", t => {

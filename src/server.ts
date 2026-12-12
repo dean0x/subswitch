@@ -878,11 +878,12 @@ const PRIMARY_STATE: Readonly<Record<Readiness, PrimaryRedirectState>> = {
  */
 const buildHealthBody = (
   config: Config, destinations: readonly RoutingDestination[], env: Readonly<NodeJS.ProcessEnv>, identity: ServerDeps["identity"],
-  modelRedirects: RedirectTable, quota: QuotaStore | undefined,
+  modelRedirects: RedirectTable, quota: QuotaStore | undefined, inFlight: number,
 ): string =>
   JSON.stringify({
     name: SUBSWITCH_NAME,
     version: SUBSWITCH_VERSION,
+    inFlight,
     codexIngress: codexIngressHealth(config),
     modelRedirects: modelRedirects.rules.length > 0
       ? redirectSummary(modelRedirects, source => PRIMARY_STATE[quota?.readiness(passthroughScope(source)) ?? "unknown"])
@@ -1043,6 +1044,7 @@ class SubswitchServer extends http.Server {
 
 export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps): Server => {
   const { logger } = deps;
+  let inFlight = 0;
 
   const server = new SubswitchServer(() => { deps.sharedRouting?.close(); deps.forwardOpenai?.close(); deps.forwardAnthropic.close?.(); }, (req, res) => {
     const startedAt = Date.now();
@@ -1058,8 +1060,11 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
     let fallbackTo: string | undefined;
     let route = "anthropic";
     let bodyMode: "buffered" | "streamed" | undefined;
+    const counted = !pathname.startsWith("/__subswitch/");
+    if (counted) inFlight++;
 
-    res.on("close", () => {
+    res.once("close", () => {
+      if (counted) inFlight--;
       // One record per request, and only one of the two shapes.  When no response
       // ever reached the client there is no status to report: `res.statusCode` is
       // Node's 200 initialiser, so `request_complete status=200` would render a
@@ -1153,7 +1158,8 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
         if (req.method === "GET" && pathname === "/__subswitch/health") {
           if (deps.healthReady?.() === false) { res.destroy(); return; }
           res.writeHead(200, synthesizedHeaders());
-          res.end(buildHealthBody(config, snapshot.destinations, deps.togetherEnv ?? {}, deps.identity, snapshot.modelRedirects, deps.sharedRouting?.quota));
+          res.end(buildHealthBody(config, snapshot.destinations, deps.togetherEnv ?? {}, deps.identity,
+            snapshot.modelRedirects, deps.sharedRouting?.quota, inFlight));
           return;
         }
         res.writeHead(404, synthesizedHeaders());

@@ -54,6 +54,7 @@ const RecordSchema = z.strictObject({
 const HealthSchema = z.strictObject({
   name: z.literal(SUBSWITCH_NAME),
   version: Version,
+  inFlight: z.int().nonnegative().optional(),
   pid: Pid.optional(),
   nonce: Nonce.optional(),
   providers: z.array(z.strictObject({
