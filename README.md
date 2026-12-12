@@ -997,13 +997,16 @@ Use the `gemini:` prefix to select one of these IDs explicitly.
 
 | Short name | Model ID |
 | --- | --- |
-| `hydrogen` | `gemini-4-hydrogen-high` |
-| `neon` | `gemini-4-neon-high` |
-| `carbon` | `gemini-4-carbon-high` |
+| `hydrogen` | `gemini-4-hydrogen` |
+| `neon` | `gemini-4-neon` |
+| `carbon` | `gemini-4-carbon` |
 
 Each Gemini request sends the conversation to Google: the system prompt, the messages, the tool definitions and the tool results. Google's terms and data policies apply to this data.
 
-Each short name selects the fixed effort `high`. Pin the full ID for another effort.
+Each short name selects an effort-free tier ID. The relay sends the tier's `-high` ID by default.
+Use `output_config.effort` to select one of the efforts in the plan table.
+For an unsupported effort, the relay uses `high` and logs the dropped effort.
+An exact ID with an effort suffix still sends that ID and ignores the request effort.
 Neon and Carbon require a paid Google AI plan. The route does not map the Claude token budget.
 These short names do not name the vendor. They send the full request to Google only with a `providers.gemini` block.
 

@@ -185,7 +185,7 @@ describe("modelRedirects config sources", () => {
 
   for (const [source, target] of Object.entries({
     kimi: "kimi:k3.1-pro", "kimi-highspeed": "kimi:k3.1-pro-highspeed",
-    hydrogen: "gemini:gemini-4-hydrogen-high", neon: "gemini:gemini-4-neon-high", carbon: "gemini:gemini-4-carbon-high",
+    hydrogen: "gemini:gemini-4-hydrogen", neon: "gemini:gemini-4-neon", carbon: "gemini:gemini-4-carbon",
     grok: "cursor:grok-4.7", composer: "cursor:composer-2.5",
   })) {
     it(`refuses a named redirect source that claims the ${source} family`, () => {
@@ -719,7 +719,7 @@ describe("Gemini config block", () => {
         if (req.method === "GET") {
           assert.equal(res.statusCode, 200);
           const { providers } = JSON.parse(body) as { providers: { id: string; configured: boolean }[] };
-          assert.deepEqual(providers.find(({ id }) => id === "gemini"), { id: "gemini", configured: active, modelCount: 9 });
+          assert.deepEqual(providers.find(({ id }) => id === "gemini"), { id: "gemini", configured: active, modelCount: 12 });
         } else {
           assert.equal(res.statusCode, 400);
           assert.match(body, active ? /Invalid model id after the gemini: qualifier/ : /Gemini is not turned on/);

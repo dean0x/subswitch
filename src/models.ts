@@ -3,7 +3,7 @@ import { isTogetherModelId, TOGETHER_MODELS } from "./together-models.js";
 import { KIMI_MODELS } from "./kimi-models.js";
 import { CURSOR_FAMILIES, CURSOR_FAMILY_WINNERS, CURSOR_MODEL_QUALIFIER, isCursorModelId, resolveCursorModelId } from "./cursor-models.js";
 import { CURSOR_ERRORS } from "./cursor-errors.js";
-import { GEMINI_FAMILY_BY_ID, GEMINI_MODELS } from "./gemini-models.js";
+import { GEMINI_MODELS, GEMINI_TIERS } from "./gemini-models.js";
 import { DEFAULT_REASONING_EFFORTS } from "./effort.js";
 import { compareGen } from "./model-gen.js";
 
@@ -259,12 +259,10 @@ export const MODEL_REGISTRY: readonly ModelEntry[] = [
     id, gen: gen ?? [], provider: "kimi", reasoningEfforts,
     ...(family !== undefined ? { family } : {}),
   })),
-  ...GEMINI_MODELS.map((id): ModelEntry => {
-    const family = GEMINI_FAMILY_BY_ID.get(id);
-    return family === undefined
-      ? { id, gen: [], provider: "gemini" }
-      : { id, family, gen: [4], provider: "gemini" };
-  }),
+  ...GEMINI_MODELS.map((id): ModelEntry => ({ id, gen: [], provider: "gemini" })),
+  ...GEMINI_TIERS.map(({ id, family, efforts }): ModelEntry => ({
+    id, family, gen: [4], provider: "gemini", reasoningEfforts: Object.keys(efforts),
+  })),
 ];
 
 // ---------------------------------------------------------------------------

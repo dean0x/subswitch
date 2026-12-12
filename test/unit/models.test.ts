@@ -15,7 +15,6 @@ import {
   type ModelEntry,
   type ModelResolution,
 } from "../../src/models.js";
-import { GEMINI_FAMILY_BY_ID, GEMINI_MODELS } from "../../src/gemini-models.js";
 import { decideRoute } from "../../src/router.js";
 import { emptyAliases } from "../helpers/provider-aliases.js";
 
@@ -33,7 +32,12 @@ const TOGETHER_IDS: ReadonlySet<string> = new Set(TOGETHER_CATALOG.map(([id]) =>
 // model docs; the Highspeed coding model has fixed thinking and takes no effort.
 const KIMI_IDS = ["k3.1-pro", "k3.1-pro-highspeed", "k3", "k3-256k", "kimi-for-coding", "kimi-for-coding-highspeed"];
 const KIMI_ID_SET: ReadonlySet<string> = new Set(KIMI_IDS);
-const GEMINI_ID_SET: ReadonlySet<string> = new Set(GEMINI_MODELS);
+const GEMINI_WIRE_IDS = ["gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh",
+  "gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-4-carbon-low", "gemini-4-carbon-medium", "gemini-4-carbon-high"];
+const GEMINI_FAMILIES = new Map([
+  ["gemini-4-hydrogen", "hydrogen"], ["gemini-4-neon", "neon"], ["gemini-4-carbon", "carbon"],
+]);
+const GEMINI_ID_SET: ReadonlySet<string> = new Set([...GEMINI_WIRE_IDS, ...GEMINI_FAMILIES.keys()]);
 function expectedProvider(id: string): string {
   if (TOGETHER_IDS.has(id)) return "together";
   if (KIMI_ID_SET.has(id)) return "kimi";
@@ -292,10 +296,6 @@ describe("Kimi registry entries", () => {
 });
 
 describe("Gemini registry", () => {
-  const families = new Map([
-    ["gemini-4-hydrogen-high", "hydrogen"], ["gemini-4-neon-high", "neon"], ["gemini-4-carbon-high", "carbon"],
-  ]);
-
   it("adds gemini after codex, together and kimi", () => {
     assert.deepEqual(PROVIDER_IDS.slice(0, 4), ["codex", "together", "kimi", "gemini"]);
   });
@@ -305,34 +305,28 @@ describe("Gemini registry", () => {
     assert.deepEqual(resolveModel(table, "gemini:fixture"), { kind: "invalid_qualified", provider: "gemini" });
   });
 
-  it("lists and resolves only the nine allowed Gemini IDs", () => {
+  it("lists and resolves the nine Gemini wire IDs without a family (TP-33)", () => {
     const { table } = buildRoutingTable(MODEL_REGISTRY, emptyAliases());
-    const allowed = ["gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh",
-      "gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-4-carbon-low", "gemini-4-carbon-medium", "gemini-4-carbon-high"];
-    assert.deepEqual(MODEL_REGISTRY.filter(({ provider }) => provider === "gemini").map(({ id }) => id), allowed);
-    for (const id of allowed) {
-      const family = families.get(id);
-      const target = { id, provider: "gemini", ...(family === undefined ? {} : { family }) };
+    assert.deepEqual(new Set(MODEL_REGISTRY.filter(({ provider }) => provider === "gemini").map(({ id }) => id)), GEMINI_ID_SET);
+    for (const id of GEMINI_WIRE_IDS) {
+      const target = { id, provider: "gemini" };
       assert.deepEqual(resolveModel(table, id), { kind: "resolved", target });
       assert.deepEqual(resolveModel(table, `gemini:${id}`), { kind: "resolved", target });
     }
-    for (const id of ["fixture-unlisted", "claude-sonnet-4-6", "gpt-oss-120b-medium", "gemini-4-neon-disabled", "gemini-4-hydrogen-tiered-high"]) {
+    for (const id of ["fixture-unlisted", "claude-sonnet-4-6", "gpt-oss-120b-medium", "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-disabled", "gemini-4-hydrogen-tiered-high"]) {
       assert.deepEqual(resolveModel(table, `gemini:${id}`), { kind: "invalid_qualified", provider: "gemini" });
     }
   });
 
-  it("declares a Gemini short name only for a listed id", () => {
-    for (const id of GEMINI_FAMILY_BY_ID.keys()) assert.ok(GEMINI_MODELS.includes(id), id);
-  });
-
-  it("resolves the three Gemini families by bare and qualified name and reports generation 4", () => {
+  it("resolves the three Gemini families to effort-free generation 4 IDs (TP-33)", () => {
     const { table } = buildRoutingTable(MODEL_REGISTRY, emptyAliases());
     const rows = buildModelRows(MODEL_REGISTRY, emptyAliases());
-    for (const [id, family] of families) {
+    for (const [id, family] of GEMINI_FAMILIES) {
       assert.deepEqual(rows.find(row => row.id === id)?.gen, [4], id);
       const target = { id, provider: "gemini", family };
-      assert.deepEqual(resolveModel(table, family), { kind: "resolved", target });
-      assert.deepEqual(resolveModel(table, `gemini:${family}`), { kind: "resolved", target });
+      for (const name of [family, `gemini:${family}`, id, `gemini:${id}`]) {
+        assert.deepEqual(resolveModel(table, name), { kind: "resolved", target });
+      }
     }
   });
 });

@@ -35,6 +35,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Gemini `hydrogen`, `neon` and `carbon` accept `output_config.effort`. Each tier
+  defaults to `high`. Exact effort IDs keep their wire behavior.
+
 - An empty `providers.cursor` block allows verified base-pool models, including Grok 4.7.
   Set `providers.cursor.allowPaidModels` to `true` to permit verified paid models.
   Unknown models always get a local 400.
