@@ -413,6 +413,19 @@ describe("runDoctor", () => {
     assert.match(lines.join("\n"), /^\s*sol\s+→\s+gpt-6\.2-sol\s+codex\s+gen:6\.2\s+enabled\s+\(derived\)$/m);
   });
 
+  it("warns about shadowed and rejected aliases without showing them as active routes", async () => {
+    const loaded = loadConfig({ configPath: "/fixture/config.json", env: {}, readFile: () => JSON.stringify({ providers: {
+      codex: { "aliases": { "gpt-5.5": "gpt-6.1-sol" } }, together: { aliases: { invalid: "gpt-5.5" } },
+    } }) });
+    assert.ok(loaded.ok);
+    const lines: string[] = [];
+    assert.equal(await runDoctor(loaded.value.config, "/fixture/config.json", true, allPassIO(lines)), 0);
+    const output = lines.join("\n");
+    assert.match(output, /alias warning:.*gpt-5\.5.*shadowed/);
+    assert.match(output, /alias warning:.*invalid.*rejected/);
+    assert.doesNotMatch(output, /^\s*(?:gpt-5\.5|invalid)\s+→\s+.*\(config\)$/m);
+  });
+
   // PF-006: unconfigured provider (ENOENT auth file) must NOT increment failures.
   it("does NOT increment failures when provider auth file is absent (ENOENT = unconfigured = informational)", async () => {
     const lines: string[] = [];

@@ -95,6 +95,37 @@ const restart = "level=info event=config_restart_required";
 const rejected = (reason: string) => `level=warn event=config_reload_rejected reason=${reason}`;
 const cursorOff = (hint: string) => `Cursor is not turned on. ${hint}`;
 
+test("keeps user alias providers at start and after a project edit", async t => {
+  const files = await configFiles(t, true);
+  await files.write({ providers: { gemini: { aliases: { worker: "gemini-4-hydrogen-low" } },
+    codex: { aliases: { reviewer: "gpt-5.5" } } } });
+  await files.write({ providers: { codex: { aliases: { worker: "gpt-6.1-sol" } } } }, files.project);
+  const prepared = prepareConfigReload(files.source);
+  assert.ok(prepared.ok);
+  const logs: string[] = [], refusedStoreCalls: string[] = [];
+  const deps = buildTestDeps(prepared.value.initial.config, createConsoleLogger("info", line => logs.push(line)), { refusedStoreCalls });
+  assert.ok(deps.ok);
+  t.after(deps.value.shutdownProviders);
+  let now = 0;
+  const check = deps.value.watchConfig(prepared.value, { monotonic: () => now });
+  const route = (name: string) => {
+    const resolution = check().resolve(name);
+    return resolution.kind === "resolved" ? [resolution.target.provider, resolution.target.id] : [resolution.kind];
+  };
+  assert.deepEqual(route("worker"), ["gemini", "gemini-4-hydrogen-low"]);
+  assert.deepEqual(route("reviewer"), ["codex", "gpt-5.5"]);
+  await files.write({ providers: { codex: { aliases: {
+    worker: "gpt-6.1-sol", reviewer: "k3.1-pro", spare: "gpt-6.1-sol",
+  } } } }, files.project);
+  now += 1000;
+  assert.deepEqual(route("worker"), ["gemini", "gemini-4-hydrogen-low"]);
+  assert.deepEqual(route("reviewer"), ["codex", "gpt-5.5"]);
+  assert.deepEqual(route("spare"), ["codex", "gpt-6.1-sol"]);
+  assert.deepEqual(logs.filter(line => /event=(?:alias_rejected|config_reloaded)\b/.test(line)).map(line =>
+    line.match(/event=\w+/)?.[0]), ["event=alias_rejected", "event=alias_rejected", "event=alias_rejected", "event=config_reloaded"]);
+  assert.deepEqual(refusedStoreCalls, []);
+});
+
 test("warns about a Together host override only when the reload accepts it", async t => {
   const files = await configFiles(t);
   const base = { providers: { codex: { authFile: join(files.root, "codex.json") } },

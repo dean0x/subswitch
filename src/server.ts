@@ -63,6 +63,7 @@ import { createCodexHandler } from "./codex-handler.js";
 import { ModelPeekSchema } from "./anthropic-wire-types.js";
 import { drainRejectedUpload, respondJson } from "./provider-transport.js";
 import {
+  aliasShadowDetail,
   buildRoutingTable,
   invalidQualifiedModelError,
   resolveModel as resolveModelFromTable,
@@ -621,14 +622,17 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
   const destinations = enumerateDestinations(config, routingOptions.providerConfigFor);
   // Each snapshot closes over its own routing table.
   const {
-    table, rejectedAliases, danglingAliases, ambiguousFamilies, reservedNameEntries, unknownReasoningEfforts,
+    table, rejectedAliases, shadowedAliases, danglingAliases, ambiguousFamilies, reservedNameEntries, unknownReasoningEfforts,
   } = buildRoutingTable(MODEL_REGISTRY, aliasesByProvider(config));
 
-  // buildRoutingTable is total and reports problems as data rather than throwing —
-  // which only helps if someone reads them. Silence here would mean an alias the user
-  // wrote simply does not work, with nothing anywhere saying why.
+  for (const alias of config.rejectedProjectAliases ?? []) {
+    logger.log("warn", "alias_rejected", { model: `${alias} (project override changes provider)`, provider: "codex" });
+  }
   for (const { alias, target } of rejectedAliases) {
     logger.log("warn", "alias_rejected", { model: `${alias} -> ${target}` });
+  }
+  for (const { alias, target, provider, reason } of shadowedAliases) {
+    logger.log("warn", "alias_shadowed", { model: `${alias} -> ${target} (${aliasShadowDetail[reason]})`, provider });
   }
   for (const { alias, target } of danglingAliases) {
     logger.log("warn", "alias_dangling_target", { model: `${alias} -> ${target} (target not in registry; forward-compat routing active)` });

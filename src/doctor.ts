@@ -17,7 +17,8 @@ import { buildRedirectTable, redirectSummary, RedirectSummarySchema, redirectTar
 import { isPlainObject } from "./plain-object.js";
 import { readBoundedBody } from "./provider-transport.js";
 import { requestLoopbackHealth } from "./relay-record.js";
-import { MODEL_REGISTRY, buildRoutingTable, formatModelsReport, isReservedAnthropicName, PROVIDER_IDS, type ProviderId } from "./models.js";
+import { aliasShadowDetail, MODEL_REGISTRY, buildRoutingTable, formatModelsReport, isReservedAnthropicName, PROVIDER_IDS, type ProviderId } from "./models.js";
+import { CONTROL_CHARS } from "./logger.js";
 import { err, ok, type Result } from "./result.js";
 import { createTogetherKeyReader, togetherKeyHintFor, type TogetherKeyReaderDeps } from "./together-auth.js";
 import { checkAgentModels } from "./agent-scan.js";
@@ -453,7 +454,7 @@ export const runDoctor = async (
   // Build the routing table once for display and agent-scan. The displayed alias table
   // reads the same per-provider record, so the two cannot disagree about the input.
   const aliases = aliasesByProvider(config);
-  const { table, danglingAliases } = buildRoutingTable(MODEL_REGISTRY, aliases);
+  const { table, rejectedAliases, shadowedAliases, danglingAliases } = buildRoutingTable(MODEL_REGISTRY, aliases);
 
   // Alias table — shows effective alias → canonical mapping for the current config.
   const aliasLines = formatModelsReport({ registry: MODEL_REGISTRY, aliasesByProvider: aliases });
@@ -461,12 +462,24 @@ export const runDoctor = async (
     io.write(`    ${line}`);
   }
 
+  const aliasLabel = (name: string): string => JSON.stringify(name).replace(CONTROL_CHARS, "?");
+  const aliasWarning = (text: string): void => io.write(row("alias warning:", pc.yellow(text)));
+  for (const alias of config.rejectedProjectAliases ?? []) {
+    aliasWarning(`${aliasLabel(alias)} — project override rejected; the user provider stays`);
+  }
+  for (const { alias, target } of rejectedAliases) {
+    aliasWarning(`${aliasLabel(alias)} → ${aliasLabel(target)} — rejected`);
+  }
+  for (const { alias, target, reason } of shadowedAliases) {
+    aliasWarning(`${aliasLabel(alias)} → ${aliasLabel(target)} — ${aliasShadowDetail[reason]}`);
+  }
+
   // Dangling alias warnings: targets that are not in the registry.
   // The router still routes them (forward-compat), but the target won't appear in
   // model rows and is invisible to tools that enumerate the registry. This is an
   // explicit forward-compatible declaration, so warn without failing the check.
   for (const { alias, target } of danglingAliases) {
-    io.write(row("alias warning:", pc.yellow(`"${alias}" → "${target}" — target not in registry (explicit override; upstream support is not verified)`)));
+    aliasWarning(`${aliasLabel(alias)} → ${aliasLabel(target)} — target not in registry (explicit override; upstream support is not verified)`);
   }
 
   const redirects = buildRedirectTable(config, id => resolveProvider(config, id));

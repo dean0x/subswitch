@@ -26,6 +26,20 @@ import type { Logger, LogLevel, LogFields } from "../../src/logger.js";
 import { startFakeUpstream, startSubswitch } from "./fake-upstreams.js";
 
 const geminiOrigin = `https://${GEMINI_DEFAULT_HOST}`;
+it("warns once about a Cursor family collision and preserves both routes", t => {
+  const loaded = loadConfig({ configPath: "/fixture/config.json", env: {}, readFile: () => JSON.stringify({ providers: {
+    codex: { aliases: { grok: "gpt-5.5" } },
+  } }) });
+  assert.ok(loaded.ok);
+  const events: string[] = [];
+  const result = buildTestDeps(loaded.value.config, { log: (level, event) => { events.push(`${level}:${event}`); } });
+  assert.ok(result.ok);
+  t.after(result.value.shutdownProviders);
+  assert.deepEqual(result.value.resolve("grok"), { kind: "resolved", target: { id: "gpt-5.5", provider: "codex" } });
+  assert.deepEqual(result.value.resolve("cursor:grok"), { kind: "resolved", target: { id: "grok-4.7", provider: "cursor" } });
+  assert.deepEqual(events.filter(event => event.includes("alias_")), ["warn:alias_shadowed"]);
+});
+
 const geminiConfig = { providers: { gemini: { aliases: { "fixture-gemini": "fixture-target" } } } };
 const sendGemini = (url: string) => fetch(`${url}/v1/messages`, {
   method: "POST", headers: { "content-type": "application/json" },

@@ -655,12 +655,17 @@ describe("Gemini config block", () => {
     }
   });
 
-  it("refuses a Gemini alias that would dispatch to a different provider", () => {
-    for (const aliases of [{ "fixture-pin": "k3" }, { k3: "fixture-target" }]) {
-      const result = loadGemini({ aliases });
-      assert.ok(!result.ok);
-      assert.match(result.error.message, /providers\.gemini\.aliases/);
-    }
+  it("loads and reports Gemini aliases that collide with a Codex registry ID", t => {
+    const result = loadGemini({ aliases: { "gpt-6.2-astra": "gemini-4-hydrogen-low", worker: "gpt-6.2-astra" } });
+    assert.ok(result.ok, result.ok ? "" : result.error.message);
+    const warnings: string[] = [], refusedStoreCalls: string[] = [];
+    const deps = buildTestDeps(result.value.config, { log: (level, event) => {
+      if (level === "warn") warnings.push(event);
+    } }, { refusedStoreCalls });
+    assert.ok(deps.ok);
+    t.after(deps.value.shutdownProviders);
+    assert.deepEqual(warnings.filter(event => event.startsWith("alias_")), ["alias_shadowed", "alias_shadowed"]);
+    assert.deepEqual(refusedStoreCalls, []);
   });
 
   it("carries aliases, timeouts and signature cache bounds through config load", () => {
@@ -2043,6 +2048,36 @@ describe("isLoopbackHost — exact loopback forms only (ADR-009, PF-011)", () =>
     // The intent: allowInsecureBaseUrl opts out of the trusted-host NAME check only;
     // the SCHEME check via requireHttpsOrLoopback is a separate control.
     assert.ok(!result.ok, "http:// to a non-loopback host must still fail schema-level refinement even with allowInsecureBaseUrl");
+  });
+});
+
+describe("project alias overrides", () => {
+  const loadLayers = (user: unknown, aliases: Record<string, string>) => loadConfig({
+    cwd: "/fixture/project", globalConfigPath: "/fixture/user.json", env: {},
+    readFile: path => JSON.stringify(path === "/fixture/user.json" ? user : { providers: { codex: { aliases } } }),
+  });
+
+  it("keeps a user Gemini alias and retains other project aliases", () => {
+    const user = { providers: { gemini: { aliases: { work: "gemini-4-hydrogen-low" } } } };
+    const result = loadLayers(user, { work: "gpt-6.2-astra", spare: "gpt-5.5" });
+    assert.ok(result.ok);
+    assert.deepEqual(result.value.config.providers.gemini.aliases, user.providers.gemini.aliases);
+    assert.deepEqual(result.value.config.providers.codex.aliases, { spare: "gpt-5.5" });
+  });
+
+  it("keeps the user's Gemini-qualified route even when the project target is also Gemini", () => {
+    const user = { providers: { gemini: { aliases: { work: "gemini-4-hydrogen-low" } } } };
+    const result = loadLayers(user, { work: "gemini-4-carbon-low" });
+    assert.ok(result.ok);
+    assert.deepEqual(result.value.config.providers.codex.aliases, {});
+    assert.deepEqual(result.value.config.rejectedProjectAliases, ["work"]);
+  });
+
+  it("keeps the user Codex value when a project target would change its provider", () => {
+    const user = { providers: { codex: { aliases: { work: "gpt-6.2-astra", sol: "gpt-5.5" } } } };
+    const result = loadLayers(user, { work: "k3.1-pro", "codex:work": "k3.1-pro", sol: "gpt-6.1-sol" });
+    assert.ok(result.ok);
+    assert.deepEqual(result.value.config.providers.codex.aliases, { work: "gpt-6.2-astra", sol: "gpt-6.1-sol" });
   });
 });
 

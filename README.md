@@ -1387,6 +1387,7 @@ one of these keys fails with an error that names the key. Set the key in the use
 or select the file with `SUBSWITCH_CONFIG`.
 The example file lists these keys, so do not copy all of it into a project file.
 
+A project alias cannot change the provider of a user alias. The relay keeps the user route and reports the rejected override at start and at reload.
 Other project settings retain their merge behavior, except the `run-action` port.
 `run-action` uses the user or explicit file's port, then the built-in default.
 It does not use the project port to select an existing proxy.
@@ -1435,6 +1436,8 @@ the provider still determines model availability and account access. Run
 The proxy does not poll provider catalogs or guess future model IDs at startup.
 With default routing, each bare name selects its target in the table.
 A configured alias of the same name wins over a bare family. Exact model IDs stay pinned.
+The relay logs `alias_shadowed` when an exact ID takes precedence over an alias.
+If a Gemini alias targets an ID from another provider's registry, the alias stays on Gemini and the relay logs `alias_shadowed`.
 
 The Codex and Claude rows, except `terra`, match the
 [Codex catalog](https://learn.chatgpt.com/docs/models) and [Claude catalog](https://platform.claude.com/docs/en/models/overview) as of 2026-11-18.

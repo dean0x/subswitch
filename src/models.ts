@@ -1,7 +1,7 @@
 // Model registry and resolver for subswitch.
 import { isTogetherModelId, TOGETHER_MODELS } from "./together-models.js";
 import { KIMI_MODELS } from "./kimi-models.js";
-import { CURSOR_MODEL_QUALIFIER, isCursorModelId, resolveCursorModelId } from "./cursor-models.js";
+import { CURSOR_FAMILY_WINNERS, CURSOR_MODEL_QUALIFIER, isCursorModelId, resolveCursorModelId } from "./cursor-models.js";
 import { CURSOR_ERRORS } from "./cursor-errors.js";
 import { GEMINI_FAMILY_BY_ID, GEMINI_MODELS } from "./gemini-models.js";
 import { DEFAULT_REASONING_EFFORTS } from "./effort.js";
@@ -97,8 +97,9 @@ export interface RoutingTable {
 /** Result of buildRoutingTable — table plus diagnostic lists. */
 export interface RoutingTableBuild {
   readonly table: RoutingTable;
-  /** Aliases rejected because their key or target is a reserved Anthropic name (PF-007). */
+  /** Aliases with a reserved key or target, or a Together target outside its registry. */
   readonly rejectedAliases: readonly { readonly alias: string; readonly target: string }[];
+  readonly shadowedAliases: readonly AliasShadow[];
   /**
    * Aliases whose target is NOT in the registry (forward-compat: the router still routes them,
    * but the target won't appear in model rows and is invisible to diagnostics without this list).
@@ -450,15 +451,36 @@ const flattenUniqueFamilies = (
   return unique;
 };
 
-/** One effective alias declaration, with its declaring provider and PF-007 verdict. */
 interface AliasDeclaration {
   readonly alias: string;
   readonly target: string;
-  /** The provider whose config block declared it — the fallback when the target is unknown. */
   readonly provider: ProviderId;
-  /** True when the key or the target is a reserved Anthropic name (PF-007). */
-  readonly reserved: boolean;
+  readonly rejected: boolean;
+  readonly keyPinned: boolean;
+  readonly foreignTarget: boolean;
+  readonly targetEntry: ModelEntry | undefined;
 }
+
+interface AliasShadow {
+  readonly alias: string;
+  readonly target: string;
+  readonly provider: ProviderId;
+  readonly reason: "exact_id" | "registry_target" | "cursor_family";
+}
+
+export const aliasShadowDetail: Readonly<Record<AliasShadow["reason"], string>> = {
+  exact_id: "shadowed by an exact model ID",
+  registry_target: "target shadows an ID in another registry; alias stays on Gemini",
+  cursor_family: "alias takes precedence over the bare Cursor family",
+};
+
+const registryIds = (registry: readonly ModelEntry[]): ReadonlyMap<string, ModelEntry> => {
+  const ids = new Map<string, ModelEntry>();
+  for (const entry of registry) {
+    if (entry.provider !== "cursor" && !isReservedAnthropicName(entry.id) && !ids.has(entry.id)) ids.set(entry.id, entry);
+  }
+  return ids;
+};
 
 /**
  * Effective per-provider alias declarations, in PROVIDER_IDS order then key order.
@@ -467,13 +489,11 @@ interface AliasDeclaration {
  * returns inherited properties (e.g. `obj["constructor"]` returns Object) which would
  * silently misroute. First provider wins on a duplicate key.
  *
- * `reserved` marks PF-007 rejections so the router and the display layer classify
- * identically. Deduplication applies only to non-reserved keys: a reserved declaration
- * never binds the name, so a later provider's reserved declaration of the same name is
- * still a distinct rejection worth reporting.
+ * Share the verdict with both display builders. A reserved declaration does not
+ * claim its name. Other declarations retain the first-provider rule.
  */
 const collectAliasDeclarations = (
-  aliasesByProvider: AliasesByProvider,
+  ids: ReadonlyMap<string, ModelEntry>, aliasesByProvider: AliasesByProvider,
 ): readonly AliasDeclaration[] => {
   const declarations: AliasDeclaration[] = [];
   const bound = new Set<string>();
@@ -491,7 +511,12 @@ const collectAliasDeclarations = (
         if (bound.has(alias)) continue; // first provider wins on duplicate keys
         bound.add(alias);
       }
-      declarations.push({ alias, target, provider, reserved });
+      const entry = ids.get(target);
+      // A foreign ID was an unregistered Gemini target before that ID entered the registry.
+      const foreignTarget = provider === "gemini" && entry !== undefined && entry.provider !== provider;
+      declarations.push({ alias, target, provider, foreignTarget, keyPinned: ids.has(alias),
+        rejected: reserved || (provider === "together" && entry?.provider !== provider),
+        targetEntry: foreignTarget ? undefined : entry });
     }
   }
 
@@ -539,13 +564,8 @@ export const buildRoutingTable = (
   // --- 2. byId: unreserved registry ids (including retired and preview) ---
   // Retired entries stay in byId so a pin on a retired id keeps routing and gets the
   // upstream's own error naming the provider, rather than silently dropping through.
-  const byId = new Map<string, ProviderId>();
-  for (const entry of registry) {
-    if (isReservedAnthropicName(entry.id)) continue;
-    if (!byId.has(entry.id)) {
-      byId.set(entry.id, entry.provider);
-    }
-  }
+  const ids = registryIds(registry);
+  const byId = new Map([...ids].map(([id, entry]) => [id, entry.provider]));
 
   // --- 3. Family derivation (THE rule lives in selectFamilyWinners) ---
   // The per-provider partition makes a contested family detectable rather than
@@ -603,48 +623,41 @@ export const buildRoutingTable = (
   const byAlias = new Map<string, ResolvedModel>();
   const rejectedAliases: { readonly alias: string; readonly target: string }[] = [];
   const danglingAliases: { readonly alias: string; readonly target: string; readonly provider: ProviderId }[] = [];
-  const declarations = collectAliasDeclarations(aliasesByProvider);
+  const shadowedAliases: AliasShadow[] = [];
+  const targetOnly: AliasDeclaration[] = [];
+  const declarations = collectAliasDeclarations(ids, aliasesByProvider);
 
-  for (const { alias, target, provider, reserved } of declarations) {
-    // PF-007: a reserved key would route main-thread traffic to Codex; a reserved target
-    // becomes routable via the alias map, which decideRoute's exact-membership check
-    // would then match.
-    if (reserved || (provider === "together" && byId.get(target) !== provider)) {
+  for (const declaration of declarations) {
+    const { alias, target, provider, rejected, keyPinned, foreignTarget, targetEntry } = declaration;
+    if (rejected) {
       rejectedAliases.push({ alias, target });
       continue;
     }
+    // Report a prospective Cursor family collision without granting a bare claim.
+    if (keyPinned) shadowedAliases.push({ alias, target, provider, reason: "exact_id" });
+    else if (foreignTarget) shadowedAliases.push({ alias, target, provider, reason: "registry_target" });
+    else if (CURSOR_FAMILY_WINNERS.has(alias) && !byFamily.has(alias))
+      shadowedAliases.push({ alias, target, provider, reason: "cursor_family" });
 
-    // Build ResolvedModel from the target. If the target is a known registry entry,
-    // carry its family. Otherwise assume it belongs to the declaring provider
-    // (forward-compat: unknown ids may land when the registry catches up).
-    const targetEntry = registry.find((e) => e.id === target);
-    const targetProvider = byId.get(target) ?? provider;
-    const model: ResolvedModel =
-      targetEntry?.family !== undefined
-        ? { id: target, provider: targetProvider, family: targetEntry.family }
-        : { id: target, provider: targetProvider };
-    byAlias.set(alias, model);
-
-    // Track dangling aliases (target not in registry).
-    // The router still routes them (forward-compat), but they are invisible to
-    // buildModelRows and buildAliasRows disagrees with the router on enabled state.
-    if (!byId.has(target)) {
-      danglingAliases.push({ alias, target, provider });
+    byAlias.set(alias, targetEntry === undefined ? { id: target, provider } : toResolvedModel(targetEntry));
+    if (targetEntry === undefined) {
+      targetOnly.push(declaration);
+      if (!foreignTarget) danglingAliases.push({ alias, target, provider });
     }
   }
 
   // Qualifying an alias must preserve its explicit override, including a family
   // override such as sol. Exact registry IDs remain pinned in either spelling.
-  for (const { alias, provider, reserved } of declarations) {
-    if (!reserved && byAlias.has(alias) && !byId.has(alias))
-      byQualified.set(`${provider}:${alias}`, byAlias.get(alias)!);
+  for (const { alias, provider, rejected, keyPinned } of declarations) {
+    const model = byAlias.get(alias);
+    if (!rejected && !keyPinned && model !== undefined) byQualified.set(`${provider}:${alias}`, model);
   }
   // An explicit declaration authorizes this target ID, not every unknown model.
   // Keep registry pins, actual aliases (including qualified ones) and family
   // defaults ahead of target-only names. Aliases still resolve exactly one hop.
-  for (const { alias, target, provider } of danglingAliases) {
+  for (const { alias, target, provider } of targetOnly) {
     const model = byAlias.get(alias)!;
-    if (!byAlias.has(target) && !byFamily.has(target) && !byQualified.has(target))
+    if (!byId.has(target) && !byAlias.has(target) && !byFamily.has(target) && !byQualified.has(target))
       byAlias.set(target, model);
     const qualified = `${provider}:${target}`;
     if (!byQualified.has(qualified)) byQualified.set(qualified, model);
@@ -657,7 +670,7 @@ export const buildRoutingTable = (
     byAlias,
   };
 
-  return { table, rejectedAliases, danglingAliases, ambiguousFamilies, reservedNameEntries, unknownReasoningEfforts };
+  return { table, rejectedAliases, shadowedAliases, danglingAliases, ambiguousFamilies, reservedNameEntries, unknownReasoningEfforts };
 };
 
 // ---------------------------------------------------------------------------
@@ -852,25 +865,12 @@ export const buildAliasRows = (
   const coveredCanonicals = new Set<string>();
 
   // Config alias declarations first (they shadow derived aliases of the same name).
-  for (const declaration of collectAliasDeclarations(aliasesByProvider)) {
-    // PF-007 rejections are dropped by the router, so they must not appear here as
-    // routable rows — that is exactly the display↔routing divergence this module avoids.
-    if (declaration.reserved) continue;
-
-    const { alias, target, provider: declaringProvider } = declaration;
-    const entry = registry.find((e) => e.id === target);
-    // A dangling target has no registry entry, so its generation is genuinely unknown
-    // and its provider is the one that declared it — matching the router's own
-    // forward-compat rule (`byId.get(target) ?? provider`).
-    const genStr = entry !== undefined ? entry.gen.join(".") : "?";
-    const provider: ProviderId = entry?.provider ?? declaringProvider;
-    // Enabled: if the target is in the registry, use its retired flag. If not (dangling),
-    // enabled=true because the router still routes it via forward-compat (unknown target
-    // is assumed to belong to the declaring provider and is treated as routable).
-    const enabled = entry !== undefined ? entry.retired !== true : true;
-    rows.push({ alias, canonical: target, provider, gen: genStr, enabled, source: "config" });
+  for (const { alias, target, provider, rejected, keyPinned, targetEntry } of collectAliasDeclarations(registryIds(registry), aliasesByProvider)) {
+    if (rejected || keyPinned) continue;
+    rows.push({ alias, canonical: target, provider: targetEntry?.provider ?? provider,
+      gen: targetEntry?.gen.join(".") ?? "?", enabled: targetEntry?.retired !== true, source: "config" });
     coveredAliases.add(alias);
-    coveredCanonicals.add(target);
+    if (targetEntry !== undefined) coveredCanonicals.add(target);
   }
 
   // Derived family aliases (skip any alias already covered by a config declaration).
@@ -930,14 +930,11 @@ export const buildModelRows = (
     aliasesByModel.set(entry.id, []);
   }
 
-  // Config alias declarations first. PF-007 rejections are skipped for the same reason
-  // buildAliasRows skips them: the router does not bind them, so nothing may show them.
   const configAliases = new Set<string>();
-  for (const { alias, target, reserved } of collectAliasDeclarations(aliasesByProvider)) {
-    if (reserved) continue;
+  for (const { alias, targetEntry, rejected, keyPinned } of collectAliasDeclarations(registryIds(registry), aliasesByProvider)) {
+    if (rejected || keyPinned) continue;
     configAliases.add(alias);
-    const list = aliasesByModel.get(target);
-    if (list !== undefined) list.push({ name: alias, source: "config" });
+    if (targetEntry !== undefined) aliasesByModel.get(targetEntry.id)?.push({ name: alias, source: "config" });
   }
 
   // Derived family aliases (skip if shadowed by a config declaration with the same name)

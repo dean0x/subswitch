@@ -493,9 +493,7 @@ const CursorProviderSchema = z.strictObject({
 
 const GeminiProviderSchema = z.strictObject({
   baseUrl: CredentialUrlSchema.default(`https://${GEMINI_DEFAULT_HOST}`),
-  aliases: AliasesSchema.refine(aliases => Object.entries(aliases).every(([name, target]) =>
-    !MODEL_REGISTRY.some(entry => entry.provider !== "gemini" && (entry.id === name || entry.id === target))),
-  { message: "Gemini aliases cannot use another provider's model ID." }),
+  aliases: AliasesSchema,
   requestTimeoutMs: z.number().int().positive().max(2_147_483_647).default(600_000),
   streamIdleTimeoutMs: z.number().int().positive().max(2_147_483_647).default(300_000),
   signatureCache: z.strictObject({
@@ -716,6 +714,8 @@ export interface Config {
   readonly authFallbacks: Readonly<Record<string, AuthFallbackConfig>>;
   /** Decoded authFallbacks keys in source byte order. */
   readonly authFallbackOrder: readonly string[];
+  /** Project alias names that could not replace a user route. Not a file key. */
+  readonly rejectedProjectAliases?: readonly string[];
   readonly hints?: Readonly<NonNullable<FileConfig["hints"]>>;
   readonly port: number;
   readonly logLevel: LogLevel;
@@ -925,13 +925,16 @@ export const providerConfigFor = (config: Config, id: ProviderId): ProviderRunti
  * The routing table and the displayed alias table must agree on that answer, so they
  * read the same function rather than each assembling the record at their call site.
  */
-export const aliasesByProvider = (config: Config): AliasesByProvider => ({
-  codex: config.providers.codex.aliases,
-  together: config.providers.together.aliases,
-  kimi: config.providers.kimi.aliases,
-  gemini: config.providers.gemini.aliases,
+const collectProviderAliases = (read: (provider: Exclude<ProviderId, "cursor">) => Readonly<Record<string, string>>): AliasesByProvider => ({
+  codex: read("codex"),
+  together: read("together"),
+  kimi: read("kimi"),
+  gemini: read("gemini"),
   cursor: {},
 });
+
+export const aliasesByProvider = (config: Config): AliasesByProvider =>
+  collectProviderAliases(provider => config.providers[provider].aliases);
 
 // ---------------------------------------------------------------------------
 // Routing topology enumeration
@@ -1398,6 +1401,60 @@ const PROJECT_REFUSED_KEYS: readonly string[] = [
   "codexIngress.claude.allowInsecureBaseUrl",
 ];
 
+const ownObject = (record: Record<string, unknown> | undefined, key: string): Record<string, unknown> | undefined => {
+  const value = ownValue(record, key);
+  return isPlainObject(value) ? value : undefined;
+};
+
+function validUserAliases(raw: unknown): Readonly<Record<string, string>> {
+  const parsed = AliasesSchema.safeParse(raw);
+  if (parsed.success) return parsed.data;
+  if (!isPlainObject(raw)) return {};
+  // Keep each valid user declaration even if another entry fails the full schema.
+  return Object.fromEntries(Object.entries(raw).flatMap(([key, value]) => {
+    const entry = AliasesSchema.safeParse({ [key]: value });
+    return entry.success ? Object.entries(entry.data) : [];
+  }));
+}
+
+/** Remove only changes to the provider of a user alias before the config merge. */
+function filterProjectAliases(user: Record<string, unknown>, project: Record<string, unknown>) {
+  const providers = ownObject(project, "providers");
+  const codex = ownObject(providers, "codex");
+  // The project key policy already refuses every other Claude Code destination block.
+  const candidate = AliasesSchema.safeParse(ownValue(codex, "aliases"));
+  if (!candidate.success || Object.keys(candidate.data).length === 0) return { project, rejected: [] };
+
+  const userProviders = ownObject(user, "providers");
+  const trusted = collectProviderAliases(provider => validUserAliases(ownValue(ownObject(userProviders, provider), "aliases")));
+  const names = new Set<string>();
+  for (const provider of PROVIDER_IDS) {
+    for (const key of Object.keys(trusted[provider])) {
+      names.add(key);
+      names.add(`${provider}:${key}`);
+    }
+  }
+  if (names.size === 0) return { project, rejected: [] };
+
+  const before = buildRoutingTable(MODEL_REGISTRY, trusted).table;
+  const after = buildRoutingTable(MODEL_REGISTRY, { ...trusted, codex: { ...trusted.codex, ...candidate.data } }).table;
+  const rejected = Object.keys(candidate.data).filter(key => {
+    const affected = [key, ...PROVIDER_IDS.map(provider => `${provider}:${key}`)];
+    return affected.some(name => {
+      if (!names.has(name)) return false;
+      const previous = resolveModel(before, name);
+      if (previous.kind !== "resolved") return false;
+      const next = resolveModel(after, name);
+      return next.kind !== "resolved" || next.target.provider !== previous.target.provider;
+    });
+  });
+  if (rejected.length === 0) return { project, rejected };
+
+  const blocked = new Set(rejected);
+  const aliases = Object.fromEntries(Object.entries(candidate.data).filter(([key]) => !blocked.has(key)));
+  return { project: { ...project, providers: { ...providers, codex: { ...codex, aliases } } }, rejected };
+}
+
 function readConfigText(path: string, readFile: LoadConfigOptions["readFile"]): Result<string | undefined, BoundedFileReadError> {
   if (readFile === undefined) {
     const file = readBoundedRegularFile(path, MAX_CONFIG_BYTES);
@@ -1541,6 +1598,7 @@ export const loadConfigCandidate = (options: LoadConfigOptions = {}): Result<Loa
     raw = Object.fromEntries(Object.entries(raw).filter(([key]) => key !== "port"));
   }
   let loadedGlobal: string | undefined;
+  let rejectedProjectAliases: readonly string[] = [];
   let authFallbackText = isProject ? undefined : file.value;
   if (globalPath !== undefined) {
     const globalFile = readConfigText(globalPath, options.readFile);
@@ -1553,7 +1611,11 @@ export const loadConfigCandidate = (options: LoadConfigOptions = {}): Result<Loa
       catch { return err({ kind: "translate", reason: "parse", message: `malformed JSON in ${globalPath} — fix or delete the file` }); }
       if (!isPlainObject(global)) return err({ kind: "translate", reason: "parse", message: `configuration at ${globalPath} must be a JSON object` });
       sources.unshift({ path: globalPath, raw: global });
-      if (isPlainObject(raw)) raw = mergeConfigObjects(global, raw);
+      if (isPlainObject(raw)) {
+        const filtered = filterProjectAliases(global, raw);
+        rejectedProjectAliases = filtered.rejected;
+        raw = mergeConfigObjects(global, filtered.project);
+      }
       loadedGlobal = globalPath;
       authFallbackText = globalFile.value;
     }
@@ -1605,7 +1667,7 @@ export const loadConfigCandidate = (options: LoadConfigOptions = {}): Result<Loa
   const configuredProviders = detectConfiguredProviders(raw);
   const config = resolveConfig(parsed.data, configuredProviders, order.value);
   return ok({
-    config,
+    config: rejectedProjectAliases.length === 0 ? config : { ...config, rejectedProjectAliases },
     configPaths: sources.map(source => source.path),
     configPath: !fileFound && loadedGlobal ? loadedGlobal : resolvedPath,
     fileFound: fileFound || loadedGlobal !== undefined,

@@ -259,6 +259,40 @@ describe("Together qualified resolution", () => {
   });
 });
 
+describe("alias upgrade compatibility", () => {
+  it("keeps Codex aliases for a Kimi target, a qualifier-shaped key and a Cursor family", () => {
+    const { table, rejectedAliases } = buildRoutingTable(MODEL_REGISTRY, { ...emptyAliases(),
+      codex: { worker: "k3.1-pro", "kimi:x": "gpt-5.5", grok: "gpt-5.5" },
+    });
+    assert.deepEqual(rejectedAliases, []);
+    for (const [name, provider, id] of [
+      ["worker", "kimi", "k3.1-pro"], ["kimi:x", "codex", "gpt-5.5"],
+      ["grok", "codex", "gpt-5.5"], ["cursor:grok", "cursor", "grok-4.7"],
+    ] as const) {
+      const result = resolveModel(table, name);
+      assert.equal(result.kind, "resolved");
+      assert.deepEqual([result.target.provider, result.target.id], [provider, id], name);
+    }
+  });
+
+  it("keeps both exact pins and the Gemini route when a registry adds Astra", () => {
+    const astra = "gpt-6.3-astra";
+    const aliases = { ...emptyAliases(), gemini: { [astra]: "gemini-4-hydrogen-low", worker: astra, hydrogen: "gemini-4-hydrogen-low" } };
+    const original = buildRoutingTable(MODEL_REGISTRY, aliases);
+    const upgraded = buildRoutingTable([...MODEL_REGISTRY, entry(astra, { family: "astra", gen: [6, 3] })], aliases);
+    for (const name of ["worker", "gemini:worker"]) {
+      assert.deepEqual(resolveModel(original.table, name), { kind: "resolved", target: { id: astra, provider: "gemini" } });
+      assert.deepEqual(resolveModel(upgraded.table, name), resolveModel(original.table, name));
+    }
+    for (const name of [astra, `codex:${astra}`]) {
+      assert.deepEqual(resolveModel(upgraded.table, name), { kind: "resolved", target: { id: astra, provider: "codex", family: "astra" } });
+    }
+    for (const name of ["hydrogen", "gemini:hydrogen"]) {
+      assert.deepEqual(resolveModel(upgraded.table, name), { kind: "resolved", target: { id: "gemini-4-hydrogen-low", provider: "gemini" } });
+    }
+  });
+});
+
 describe("Cursor qualified routing", () => {
   it("excludes Cursor rows and aliases by provider without hiding a shared native ID", () => {
     const shared = "gpt-6.3-astra";

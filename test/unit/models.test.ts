@@ -586,6 +586,17 @@ describe("buildAliasRows and buildModelRows — parity", () => {
     );
   });
 
+  it("does not list rejected or exact-ID-shadowed declarations as effective model aliases", () => {
+    const aliases = { ...emptyAliases(),
+      together: { invalid: "gpt-5.5" },
+      gemini: { "gpt-6.2-astra": "gemini-4-hydrogen-low", worker: "gpt-6.2-astra" },
+    };
+    const configRows = buildAliasRows(MODEL_REGISTRY, aliases).filter(row => row.source === "config");
+    assert.deepEqual(configRows, [{ alias: "worker", provider: "gemini", canonical: "gpt-6.2-astra", gen: "?", enabled: true, source: "config" }]);
+    assert.deepEqual(buildModelRows(MODEL_REGISTRY, aliases).flatMap(row =>
+      row.aliases.filter(alias => alias.source === "config")), []);
+  });
+
   it("buildModelRows sets routable=true for non-retired entries", () => {
     const rows = buildModelRows(MODEL_REGISTRY, emptyAliases());
     for (const row of rows) {
