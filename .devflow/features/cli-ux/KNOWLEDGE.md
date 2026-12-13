@@ -340,7 +340,9 @@ Detach, stop and restart check the PID and nonce in the relay's health response 
 To verify a relay, they also require a live record PID.
 
 `subswitch restart [--port N] [--by label]` requires `handover: 1` in health. It does not signal a launchd relay.
-The old relay has up to 900 seconds to finish open requests. For a 0.14.0 relay, restart gives a hint only.
+The old relay lets open requests finish for up to 900 seconds. It cuts any stream still open at that limit.
+The old relay has up to 30 more seconds to close its resources before it exits.
+For a 0.14.0 relay, restart gives a hint only.
 
 | Command | Condition | Exit code |
 |---------|-----------|-----------|
@@ -406,7 +408,11 @@ The old relay has up to 900 seconds to finish open requests. For a 0.14.0 relay,
 
 **KB-INV-3 — The doctor auth line is filtered where it is written.** The loop over `PROVIDER_IDS` in `src/doctor.ts` calls `io.write(redactCredentials(line))` for every provider auth result line. The inspectors do not filter their own lines. The filter matches the same exact values and Bearer and JWT patterns as the error render site (see the scrub scope above).
 
-**KB-INV-4, KB-INV-5, KB-AP-1 — The serve banner marks a provider without its block.** In `src/cli.ts`, the banner row of an inactive provider ends with `(not turned on)` and names no host. An active provider shows its host from `BANNER_HOST`. Health reports `configured: false` for an inactive provider and does not stat its file. Codex and Together are always active, so their rows do not change. `buildDeps` builds the Kimi provider only when `optedIn` is true, so doctor, banner, health and the server agree on one answer.
+**KB-INV-4, KB-INV-5, KB-AP-1 — The serve banner separates auto, off and configured states.**
+For Kimi, Gemini and Cursor, auto shows `(auto)` and off shows `(not turned on)`. Neither state shows a host.
+A configured row shows its host or `Cursor CLI`. The Cursor count uses compiled versions that the policy permits.
+Health reports `configured: false` in auto and off mode and does not check the sign-in file.
+Codex and Together always show their hosts.
 
 **KB-INV-6, KB-INV-7 — One row, three read-only facts.** The Kimi doctor line goes through `redactCredentials` at the write site like every provider line (see KB-INV-3). A project config can not set the Kimi block, because the block turns on a sign-in route; see the config precedence section below.
 

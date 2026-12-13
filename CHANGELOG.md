@@ -9,7 +9,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - `subswitch restart [--port N] [--by label]` hands the port to this version of Subswitch.
-  The old relay finishes open requests for up to 900 seconds. New connections can continue.
+  The old relay lets open requests finish for up to 900 seconds, then has up to 30 more seconds to close its resources.
+  New connections can continue.
   If the handover fails before the new relay takes ownership, the old relay stays in service.
   The command uses fixed exit codes and prints one JSON line on success. Health reports `handover: 1`.
   A 0.14.0 relay gets a hint only. The command does not restart launchd relays or move open Cursor chats.
@@ -57,6 +58,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Gemini `hydrogen`, `neon` and `carbon` accept `output_config.effort`. Each tier
   defaults to `high`. Exact effort IDs keep their wire behavior.
+- The Kimi route sends `low`, `high`, and `max` from `output_config.effort` and omits unsupported values.
+  Schema 4 lists these values and reports `high` as the default.
 - The model list marks `k3` and `k3-256k` retired. Exact pins still go to Kimi.
   The `kimi` family selects `k3.1-pro`.
 - `astra` and `codex:astra` select `gpt-6.3-astra`. Older Astra IDs remain exact pins.
@@ -84,6 +87,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   alias, rename it, or move it to the user config.
 - The relay logs `alias_shadowed` for alias collisions with exact IDs or Cursor families.
 - Together ids no longer show in the Codex model lists.
+
+### Fixed
+
+- The serve banner shows auto mode for Kimi, Gemini and Cursor. The Cursor count shows the versions that the current policy permits.
+- A request for a paid-only Cursor family gets a local 400. The reply names the paid option or asks for a version or CLI ID.
+  The relay does not start the Cursor CLI.
 
 ### Removed
 

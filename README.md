@@ -574,7 +574,8 @@ To stop a login service relay, use `subswitch service uninstall` instead.
 Use `subswitch restart [--port N] [--by label]` to hand the port to the version of Subswitch you invoke.
 Without `--port`, restart follows the same port selection rules as stop.
 New connections can continue during the handover.
-The old relay finishes open requests for up to 900 seconds and exits. It cuts any stream still open at that limit.
+The old relay lets open requests finish for up to 900 seconds. It cuts any stream still open at that limit.
+The old relay has up to 30 more seconds to close its resources before it exits.
 An idle keep-alive connection can stay with the old relay for up to 300 seconds.
 
 The command waits up to 35 seconds for the new record and health to agree.
@@ -939,7 +940,11 @@ simulated Kimi servers. See [Kimi models](#kimi-models) for the live check resul
 3. Set a Claude Code subagent to a Kimi model. For example, use `model: kimi`.
 
 Text `subswitch doctor` checks the Kimi sign-in only with an enabled block.
-Health and the serve banner also report only the configured route.
+Health reports `configured: false` for Kimi, Gemini and Cursor in auto mode or when the route is off.
+For an enabled Kimi block, health checks if the sign-in file exists.
+The serve banner shows `(auto)` for Kimi, Gemini and Cursor without a provider block.
+It shows `(not turned on)` for `enabled: false`. With an enabled block, it shows the host or `Cursor CLI`.
+The Cursor count shows the compiled model versions that the current policy permits.
 If a Claude Code agent selects Gemini, Kimi or Cursor with no provider block, text `doctor` shows an `agent model:` info row.
 This row identifies the provider in auto mode. It does not check the sign-in or cause `doctor` to fail.
 
@@ -976,6 +981,9 @@ This row identifies the provider in auto mode. It does not check the sign-in or 
 - The short name `kimi` selects `k3.1-pro`. The registry marks `k3` and `k3-256k` retired. Exact pins still go to Kimi.
 - The short name `kimi-highspeed` selects `k3.1-pro-highspeed`.
 - `kimi-highspeed` works only on a Kimi plan that includes `k3.1-pro-highspeed`. Other plans get the Kimi refusal.
+- The Kimi route accepts `low`, `high`, and `max` in `output_config.effort`. The Kimi default is `high`.
+  If the effort is unsupported, the relay omits it and logs one `unsupported_effort_dropped` warning.
+  The relay keeps the other `output_config` fields.
 - On 2026-12-06, `k3.1-pro` passed the live check. The test account plan refused `k3.1-pro-highspeed` with a 403 `permission_error`.
   See [Known limitations](#known-limitations) for the earlier `kimi-for-coding` check.
 - SubSwitch sends the request to `<baseUrl>/messages?beta=true`. `count_tokens` gets a
@@ -1117,13 +1125,15 @@ for the scope of the check.
   Bare `opus`, `sonnet`, `haiku`, `fable`, `best`, `inherit` and `claude-*` go to Anthropic.
   These routes do not change when you turn a provider off.
 - Use `cursor:` before a Cursor version or exact CLI ID. Names are case-sensitive.
-  A family selects its newest verified included version. The paid setting does not change this choice.
+  If a family has a verified included version, it selects the newest such version.
+  The paid option does not change this choice.
 - Use `output_config.effort` to select `low`, `medium`, `high`, `xhigh`, or `max`, if the version supports it.
   For example, `cursor:grok-4.6` with `medium` sends `cursor-grok-4.6-medium` to the CLI.
   If a version does not support the requested effort, Subswitch uses the default.
   An exact effort ID, such as `cursor:grok-4.7-high`, ignores the request effort.
 - To use a verified paid model, set `providers.cursor.allowPaidModels` to `true` and select a specific version or CLI ID.
   For example, select `cursor:claude-opus-5-5-high` for a paid Opus pin.
+  A paid-only family name such as `cursor:opus` does not select a version.
   Subswitch refuses unknown and unverified IDs, even when the paid setting is `true`.
 - `subswitch models` shows verified base-pool and allowed paid CLI IDs in separate groups.
   The relay does not request the catalog for each turn.
@@ -1974,6 +1984,7 @@ It does not read sign-in data, start Cursor, or make network calls. Schemas 1 to
   `modelLine` is the name to put on a Claude Code `model:` line for a picker entry.
   It uses the bare name when that name selects the provider, or a qualified name otherwise.
   Use `picker` to select candidate rows. Not every row is a usable family alias.
+  Kimi rows list the effort values the route accepts and report `defaultEffort: "high"`.
 - `danglingAliases` lists configured aliases whose targets are not in the catalog. They do not add picker rows.
 
 The catalog does not report live access, billing per model, or verification status.
