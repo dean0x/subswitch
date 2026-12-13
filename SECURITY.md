@@ -207,9 +207,11 @@ A project `subswitch.config.json` that sets either key fails at load, even with 
 A workspace file can name a Together model in a project `.claude/agents/*.md` file
 or a project Claude Code settings file. The name can be a `together:` name, or the id or
 family name of a registered Together model. With the provider block and a usable key, those requests spend the user's Together balance.
-They also send the conversation to Together. Check a cloned repository
-for such names. `subswitch doctor` lists a Together agent pin only when no usable key is
-found. The startup host check accepts `https://api.together.ai/v1` by default. With
+They also send the conversation to Together. Check the agent files and settings in a
+cloned repository for Together, Gemini, Kimi, and Cursor model names. Text
+`subswitch doctor` lists agent pins that use your Gemini, Kimi, or Cursor sign-in in
+auto mode. It lists a Together agent pin only when it finds no usable key.
+The startup host check accepts `https://api.together.ai/v1` by default. With
 `providers.together.allowInsecureBaseUrl: true` it also accepts `api-inference.together.ai`
 and `us-api.together.ai`, and no other host; `api.together.xyz` is refused. Loopback
 is accepted for tests. A refused host prevents relay startup.

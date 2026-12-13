@@ -711,6 +711,19 @@ describe("runDoctor — model redirects", () => {
 });
 
 describe("runDoctor — agent model scan", () => {
+  it("reports a Gemini auto pin on one info row and exits zero", async () => {
+    const lines: string[] = [];
+    const code = await runDoctor(defaultConfig(), "/path/subswitch.config.json", true, {
+      ...allPassIO(lines),
+      listAgentFiles: async () => ["/project/.claude/agents/ne\u0085on\nworker.md"],
+      readTextFile: async () => "---\nmodel: neon\n---\n",
+    });
+    assert.deepEqual({ code, agentRows: lines.filter(line => line.startsWith("  agent model:")) }, {
+      code: 0,
+      agentRows: ['  agent model:        info "/project/.claude/agents/ne?on\\nworker.md": model "neon" uses your Gemini sign-in in auto mode. Set providers.gemini.enabled to false to turn it off.'],
+    });
+  });
+
   it("returns exit code 1 when an agent file has an unresolvable model", async () => {
     const lines: string[] = [];
     const exitCode = await runDoctor(defaultConfig(), "/path/subswitch.config.json", true, {

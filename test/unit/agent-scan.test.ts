@@ -178,17 +178,28 @@ describe("checkAgentModels", () => {
     ]);
   });
 
-  it("TP-128: skips only the credential finding for auto provider pins", () => {
+  it("reports auto provider pins as info and leaves a pin with a usable sign-in alone", () => {
+    const geminiPin = { path: "/gemini.md", text: "---\nmodel: gemini:carbon\n---\n" };
     const files = [
-      { path: "/gemini.md", text: "---\nmodel: gemini:carbon\n---\n" },
+      geminiPin,
       { path: "/cursor.md", text: "---\nmodel: cursor:composer\n---\n" },
+      { path: "/kimi.md", text: "---\nmodel: k3.1-pro\n---\n" },
       { path: "/together.md", text: "---\nmodel: together:fixture/unlisted\n---\n" },
     ];
     const keyRequired = new Set(["gemini", "together"]);
-    const findings = checkAgentModels(files, table, noConfiguredProviders, false, MODEL_REGISTRY, keyRequired,
-      new Set(), new Set(["gemini", "cursor"]));
-    assert.deepEqual(findings, [{ file: "/together.md", model: "together:fixture/unlisted", kind: "provider_unconfigured",
-      severity: "fail", canonical: "fixture/unlisted" }]);
+    const auto = checkAgentModels(files, table, noConfiguredProviders, false, MODEL_REGISTRY, keyRequired,
+      new Set(), new Set(["gemini", "cursor", "kimi"]));
+    const configured = checkAgentModels([geminiPin], table, new Set(["gemini"]), false, MODEL_REGISTRY, keyRequired);
+    assert.deepEqual({ auto, configured }, {
+      auto: [
+        { file: "/gemini.md", model: "gemini:carbon", kind: "provider_auto", severity: "info", provider: "gemini" },
+        { file: "/cursor.md", model: "cursor:composer", kind: "provider_auto", severity: "info", provider: "cursor" },
+        { file: "/kimi.md", model: "k3.1-pro", kind: "provider_auto", severity: "info", provider: "kimi" },
+        { file: "/together.md", model: "together:fixture/unlisted", kind: "provider_unconfigured",
+          severity: "fail", canonical: "fixture/unlisted" },
+      ],
+      configured: [],
+    });
   });
 
   it("fails a pin to a key provider with no key and keeps other unconfigured pins informational", () => {

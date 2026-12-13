@@ -452,16 +452,16 @@ export const runDoctor = async (
     io.write(`    ${line}`);
   }
 
-  const aliasLabel = (name: string): string => JSON.stringify(name).replace(CONTROL_CHARS, "?");
+  const quotedLabel = (name: string): string => JSON.stringify(name).replace(CONTROL_CHARS, "?");
   const aliasWarning = (text: string): void => io.write(row("alias warning:", pc.yellow(text)));
   for (const alias of config.rejectedProjectAliases ?? []) {
-    aliasWarning(`${aliasLabel(alias)} — project override rejected; the user provider stays`);
+    aliasWarning(`${quotedLabel(alias)} — project override rejected; the user provider stays`);
   }
   for (const { alias, target } of rejectedAliases) {
-    aliasWarning(`${aliasLabel(alias)} → ${aliasLabel(target)} — rejected`);
+    aliasWarning(`${quotedLabel(alias)} → ${quotedLabel(target)} — rejected`);
   }
   for (const { alias, target, reason } of shadowedAliases) {
-    aliasWarning(`${aliasLabel(alias)} → ${aliasLabel(target)} — ${aliasShadowDetail[reason]}`);
+    aliasWarning(`${quotedLabel(alias)} → ${quotedLabel(target)} — ${aliasShadowDetail[reason]}`);
   }
 
   // Dangling alias warnings: targets that are not in the registry.
@@ -469,7 +469,7 @@ export const runDoctor = async (
   // model rows and is invisible to tools that enumerate the registry. This is an
   // explicit forward-compatible declaration, so warn without failing the check.
   for (const { alias, target } of danglingAliases) {
-    aliasWarning(`${aliasLabel(alias)} → ${aliasLabel(target)} — target not in registry (explicit override; upstream support is not verified)`);
+    aliasWarning(`${quotedLabel(alias)} → ${quotedLabel(target)} — target not in registry (explicit override; upstream support is not verified)`);
   }
 
   const redirects = buildRedirectTable(config, id => resolveProvider(config, id));
@@ -759,6 +759,13 @@ export const runDoctor = async (
           row(label, `${tag} ${where} resolves to "${finding.canonical}" but its provider is not configured`),
         );
         break;
+
+      case "provider_auto": {
+        const { displayName } = providerConfigFor(config, finding.provider);
+        const pin = `${quotedLabel(finding.file)}: model ${quotedLabel(finding.model)}`;
+        io.write(row(label, `${tag} ${pin} uses your ${displayName} sign-in in auto mode. Set providers.${finding.provider}.enabled to false to turn it off.`));
+        break;
+      }
 
       case "cursor_paid_model": {
         const note = finding.billing === "paid-only" ? "is outside the Cursor base pool and can incur charges on your Cursor account"

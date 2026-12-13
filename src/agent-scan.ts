@@ -1,7 +1,7 @@
 // Agent frontmatter scanner for the doctor preflight check.
 // No external dependencies — a parser for one `model:` line does not warrant one.
 
-import { MODEL_REGISTRY, isReservedAnthropicName, type RoutingTable, type ModelEntry, resolveModel } from "./models.js";
+import { MODEL_REGISTRY, isReservedAnthropicName, type RoutingTable, type ModelEntry, type ProviderId, resolveModel } from "./models.js";
 import { cursorBilling, cursorBillingState, cursorDefaultId } from "./cursor-models.js";
 
 // ---------------------------------------------------------------------------
@@ -74,6 +74,11 @@ export type AgentFinding =
   | (AgentFindingBase & {
       readonly kind: "provider_unconfigured";
       readonly canonical: string;
+    })
+  | (AgentFindingBase & {
+      readonly kind: "provider_auto";
+      readonly severity: "info";
+      readonly provider: ProviderId;
     })
   | (AgentFindingBase & { readonly kind: "cursor_paid_model"; readonly severity: "info";
       readonly billing: "paid-only" | "unverified" })
@@ -174,6 +179,7 @@ export const parseFrontmatterModel = (text: string): string | undefined => {
  * @param registry           Model registry — injectable for testing retired/preview kinds.
  * @param keyRequiredProviders Providers whose pin fails without a credential.
  * @param namedSources      Configured named redirect sources, enabled or disabled.
+ * @param autoProviders     Providers whose routes use the user's sign-in in auto mode.
  *
  * Finding kinds (in resolution order):
  * - unresolvable  (fail): resolveModel returns "unresolved" or "invalid_qualified".
@@ -182,6 +188,7 @@ export const parseFrontmatterModel = (text: string): string | undefined => {
  *   subswitch forwards the request to Anthropic unchanged — the qualifier does not block
  *   the request; only `ambiguous` stays "fail" because that conflict is subswitch-derived.
  * - cursor_paid_model (info): a Cursor pin is outside the base pool and paid models are allowed.
+ * - provider_auto (info): resolves to a provider that uses the user's sign-in in auto mode.
  * - retired       (info): resolves to a registry entry marked retired.
  * - provider_unconfigured (info, or fail for a provider in keyRequiredProviders): resolves ok
  *   but the provider has no credential evidence and is not in auto mode.
@@ -233,14 +240,18 @@ export const checkAgentModels = (
             break;
           }
         }
-        const entry = registry.find((e) => e.id === target.id && e.provider === target.provider);
+        const auto = autoProviders.has(target.provider);
+        if (auto) {
+          findings.push({ file: path, model, kind: "provider_auto", severity: "info", provider: target.provider });
+        }
 
+        const entry = registry.find((e) => e.id === target.id && e.provider === target.provider);
         if (entry?.retired === true) {
           findings.push({ file: path, model, kind: "retired", severity: "info", canonical: target.id });
           break;
         }
 
-        if (!configuredProviders.has(target.provider) && !autoProviders.has(target.provider)) {
+        if (!auto && !configuredProviders.has(target.provider)) {
           const severity = keyRequiredProviders.has(target.provider) ? "fail" : "info";
           findings.push({ file: path, model, kind: "provider_unconfigured", severity, canonical: target.id });
           break;
@@ -251,7 +262,6 @@ export const checkAgentModels = (
           break;
         }
 
-        // No other finding for a resolved pin with credential evidence or auto mode.
         break;
       }
 
