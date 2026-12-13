@@ -5,11 +5,14 @@ import type { CursorProviderConfig } from "./config.js";
 import { CURSOR_MAX_PROMPT_ECHO_BYTES } from "./cursor-contract.js";
 import { CURSOR_ERRORS, CURSOR_UNVERIFIED_BILLING, type CursorReply } from "./cursor-errors.js";
 import type { CursorResumeTurn } from "./cursor-history.js";
-import { cursorBillingState, cursorModelLookups, type CursorModelLookups } from "./cursor-models.js";
+import { CURSOR_FAMILIES, CURSOR_FAMILY_WINNERS, cursorBillingState, cursorModelLookups, type CursorModelLookups } from "./cursor-models.js";
 import { selectEffortId, type Effort } from "./effort.js";
 import { err, ok, type Result } from "./result.js";
 
 const MAX_TOOL_RESULT_BYTES = 1 * 1024 * 1024;
+const paidOnlyFamilies = new Set(CURSOR_FAMILIES
+  .filter((version) => !CURSOR_FAMILY_WINNERS.has(version.family) && cursorBillingState(version) === "paid-only")
+  .map(({ family }) => family));
 
 // Project only fields used by Cursor. Effort selects a declared CLI ID.
 const cursorRequestSchema = AnthropicRequestSchema.pick({
@@ -69,8 +72,14 @@ export const prepareCursorRequest = (
   const version = catalog.version(canonicalModel);
   const selected = version === undefined ? { id: canonicalModel, dropped: undefined }
     : selectEffortId(version.efforts, version.defaultId, data.output_config?.effort);
-  const billing = cursorBillingState(catalog.billing(selected.id));
-  if (billing === "unverified") return err(CURSOR_UNVERIFIED_BILLING);
+  const record = catalog.billing(selected.id);
+  const billing = cursorBillingState(record);
+  if (billing === "unverified") {
+    if (record === undefined && version === undefined && paidOnlyFamilies.has(canonicalModel)) {
+      return err(limits.allowPaidModels ? CURSOR_ERRORS.paid_family_needs_pin : CURSOR_ERRORS.not_in_pool);
+    }
+    return err(CURSOR_UNVERIFIED_BILLING);
+  }
   if (billing === "paid-only" && limits.allowPaidModels !== true) return err(CURSOR_ERRORS.not_in_pool);
   if (data.stop_sequences !== undefined) return err(CURSOR_ERRORS.stop_sequences_unsupported);
   const choice = data.tool_choice?.type;

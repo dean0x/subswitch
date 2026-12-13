@@ -181,6 +181,8 @@ test("TP-123: auto Cursor refuses invalid and paid requests before two valid req
     "invalid_request_error", "The request is not a valid Cursor Messages request.");
   await issue(await relay.post({ ...request("paid"), model: "cursor:claude-opus-5-5-high" }), 400,
     "invalid_request_error", paidRefusal);
+  await issue(await relay.post({ ...request("paid family"), model: "cursor:opus" }), 400,
+    "invalid_request_error", paidRefusal);
   assert.deepEqual(relay.preparedPorts, []);
   assert.deepEqual(relay.forms, []);
   await assert.rejects(relay.workspaces(), { code: "ENOENT" });
@@ -746,10 +748,13 @@ test("logs a fixed label for unsupported effort and keeps the default Cursor wir
   assert.deepEqual(relay.forms.flatMap((form) => form.kind === "run" ? [form.model] : []), ["grok-4.7-high"]);
 });
 
-test("refuses unknown Cursor IDs with paid models allowed", async (t) => {
+test("requires a specific paid Cursor model and refuses unknown IDs even after opt-in", async (t) => {
   const relay = await fixture(t, { runs: { hello: success("reply") } }, { allowPaidModels: true });
   await issue(await relay.post({ ...request("hello"), model: "cursor:unknown-model" }), 400,
     "invalid_request_error", "Subswitch has no verified billing for this Cursor model.");
+  await issue(await relay.post({ ...request("hello"), model: "cursor:opus" }), 400,
+    "invalid_request_error", "To use this paid Cursor model, select a specific version or CLI ID.");
+  assert.deepEqual(relay.preparedPorts, []);
   assert.deepEqual(relay.forms, []);
 });
 

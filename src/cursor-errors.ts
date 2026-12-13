@@ -25,6 +25,10 @@ export const CURSOR_ERRORS = {
     status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.modelNotInPool, headers: NO_RETRY,
     text: "This model is not in the Cursor base pool. To use paid models, set providers.cursor.allowPaidModels to true.",
   },
+  paid_family_needs_pin: {
+    status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.modelNotInPool, headers: NO_RETRY,
+    text: "To use this paid Cursor model, select a specific version or CLI ID.",
+  },
   bad_id: {
     status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.badModelId, headers: NO_RETRY,
     text: "The cursor: qualifier must name a valid Cursor model ID.",
