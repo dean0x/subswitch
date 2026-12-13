@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { relayFolder, type RelayRecord } from "../../src/relay-record.js";
@@ -37,7 +37,7 @@ async function fixture(t: TestContext) {
     loadConfig: () => ({ ok: true, value: { config: { port } } }),
     out: (line) => stdout.push(line), errOut: (line) => stderr.push(line),
   };
-  return { path, record, signals, stdout, stderr, elapsed: () => elapsed,
+  return { home, path, record, signals, stdout, stderr, elapsed: () => elapsed,
     bootLog: (content: string) => writeFile(join(folder, "boot.log"), content, { mode: 0o600 }),
     run: (overrides: Partial<RestartRelayDeps> = {}) => restartRelay({ ...deps, ...overrides }) };
 }
@@ -98,6 +98,71 @@ for (const [name, record, reply] of [
     assert.match(f.stderr.join("\n"), /changed before restart/);
   });
 }
+
+for (const [name, fault, code] of [
+  ["returns false", () => false, 4],
+  ["throws ESRCH", () => { throw Object.assign(new Error("no such process"), { code: "ESRCH" }); }, 4],
+  ["throws EPERM", () => { throw Object.assign(new Error("operation not permitted"), { code: "EPERM" }); }, 1],
+] as const) {
+  test(`restart removes its request and exits ${code} when SIGUSR2 ${name}`, async (t) => {
+    const f = await fixture(t);
+    await f.record(old);
+    const tail = "subswitch: test boot failure";
+    await f.bootLog(`subswitch: earlier error\n${tail}\n`);
+    let requestAtSignal = false;
+    const kill: RestartRelayDeps["kill"] = (_pid, signal) => {
+      if (signal === 0) return true;
+      requestAtSignal = existsSync(f.path);
+      return fault();
+    };
+
+    assert.equal(await f.run({ kill }), code);
+    assert.equal(requestAtSignal, true);
+    assert.equal(existsSync(f.path), false);
+    assert.deepEqual(f.stdout, []);
+    if (code === 1) {
+      assert.equal(f.stderr.at(-1), tail);
+      assert.doesNotMatch(f.stderr.join("\n"), /earlier error/);
+    }
+  });
+}
+
+test("restart exits 1 without a request or signal when the entry is missing", async (t) => {
+  const f = await fixture(t);
+  await f.record(old);
+
+  assert.equal(await f.run({ entry: undefined }), 1);
+  assert.match(f.stderr.join("\n"), /could not prepare the restart request/);
+  assert.equal(existsSync(f.path), false);
+  assert.deepEqual(f.signals, []);
+  assert.deepEqual(f.stdout, []);
+});
+
+test("restart exits 1 without a request or signal when the entry is group-writable", async (t) => {
+  const f = await fixture(t);
+  await f.record(old);
+  const entry = join(f.home, "entry.js");
+  await writeFile(entry, "");
+  await chmod(entry, 0o620);
+
+  assert.equal(await f.run({ entry }), 1);
+  assert.match(f.stderr.join("\n"), /could not write the restart request/);
+  assert.equal(existsSync(f.path), false);
+  assert.deepEqual(f.signals, []);
+  assert.deepEqual(f.stdout, []);
+});
+
+test("restart exits 1 without a signal when a directory blocks the request write", async (t) => {
+  const f = await fixture(t);
+  await f.record(old);
+  await mkdir(f.path, { mode: 0o700 });
+
+  assert.equal(await f.run(), 1);
+  assert.match(f.stderr.join("\n"), /could not write the restart request/);
+  assert.equal((await stat(f.path)).isDirectory(), true);
+  assert.deepEqual(f.signals, []);
+  assert.deepEqual(f.stdout, []);
+});
 
 test("restart leaves a replacement request alone and sends no signal", async (t) => {
   const f = await fixture(t);
