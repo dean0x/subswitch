@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.15.0] - 2026-12-13
 
 ### Added
 
@@ -40,7 +40,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   SSE `error` event.
 - `npm run probe:together` runs a bounded, paid live check against the Together API.
   It needs your spend ceiling in USD, and `npm test` and CI do not run it. See
-  `e2e/gates/README.md`, "Together live check (paid)". The live check has not run yet.
+  `e2e/gates/README.md`, "Together live check (paid)".
+- The Together route had no paid live check for this release.
 
 ### Changed
 
