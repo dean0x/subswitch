@@ -591,8 +591,10 @@ const serve = async (
     if (signal === "SIGUSR2") {
       if (handover === undefined) deps.logger.log("warn", "handover_refused");
       else handover.start();
-    } else if (handover === undefined) shutdown(signal, at);
-    else handover.stop(() => shutdown(signal, at));
+    } else if (handover === undefined || stop !== undefined) {
+      // Once shutdown starts, later signals still consume their stop requests.
+      shutdown(signal, at);
+    } else handover.stop(() => shutdown(signal, at));
   });
   if (stop !== undefined) return;
   ready = true;
