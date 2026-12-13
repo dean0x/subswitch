@@ -1,5 +1,5 @@
 import { aliasesByProvider, enumerateDestinations, providerState, type Config } from "./config.js";
-import { CURSOR_FAMILIES, CURSOR_FAMILY_WINNERS, CURSOR_MODEL_QUALIFIER, cursorBilling,
+import { CURSOR_FAMILIES, CURSOR_FAMILY_WINNERS, CURSOR_MODEL_QUALIFIER, cursorBilling, cursorBillingState,
   resolveCursorModelId, type CursorVersion } from "./cursor-models.js";
 import { EFFORTS, type Effort } from "./effort.js";
 import { GEMINI_TIERS } from "./gemini-models.js";
@@ -23,7 +23,15 @@ interface PickerRow {
   readonly routable: boolean;
   readonly retired: boolean;
   readonly picker: boolean;
+  readonly billing: CatalogBilling;
 }
+
+type CatalogBilling = "included" | "paid" | "unknown";
+
+// Only Cursor versions carry a verified billing record. It is the same record that selects the pool winners.
+const CURSOR_CATALOG_BILLING = {
+  pool: "included", "paid-only": "paid", unverified: "unknown",
+} as const satisfies Record<ReturnType<typeof cursorBillingState>, CatalogBilling>;
 
 const { byProvider } = selectFamilyWinners(MODEL_REGISTRY);
 const registryRows = MODEL_REGISTRY.filter(({ provider, family, id }) =>
@@ -61,6 +69,7 @@ const registryRow = (entry: ModelEntry, table: RoutingTable, aliases: readonly A
     defaultEffort: provider === "kimi" ? KIMI_DEFAULT_EFFORT : defaultEffort,
     contextWindow: entry.contextWindow ?? togetherWindows.get(id) ?? null,
     aliases, routable: !retired, retired, picker: family !== undefined && !retired && entry.preview !== true,
+    billing: "unknown",
   };
 };
 
@@ -75,6 +84,7 @@ const cursorRow = (entry: CursorVersion, table: RoutingTable, configAliases: rea
     provider: "cursor", family, bareName, routedName, modelLine: bareName ?? routedName, resolvedId: id,
     efforts: EFFORTS.filter(effort => entry.efforts[effort] !== undefined), defaultEffort: entry.defaultEffort,
     contextWindow: entry.contextWindow, aliases, routable, retired: false, picker: routable,
+    billing: CURSOR_CATALOG_BILLING[cursorBillingState(entry)],
   };
 };
 

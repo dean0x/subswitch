@@ -12,7 +12,7 @@ const row = z.object({
   provider: z.string(), family: z.string().nullable(), bareName: z.string().nullable(),
   routedName: z.string(), modelLine: z.string().min(1), resolvedId: z.string(),
   efforts: z.array(z.string()), defaultEffort: z.string().nullable(), contextWindow: z.number().nullable(),
-  routable: z.boolean(), picker: z.boolean(),
+  routable: z.boolean(), picker: z.boolean(), billing: z.enum(["included", "paid", "unknown"]),
 }).passthrough();
 const schema = z.object({ families: z.array(row).nonempty(), danglingAliases: z.array(z.unknown()) }).passthrough();
 const catalog = async (folders?: CliChildFolders) => {
@@ -88,7 +88,7 @@ it("TP-52 exposes bare Cursor pool families", async () => {
   ]);
 });
 
-it("TP-54 lists all six Together models without billing or verification fields", async () => {
+it("TP-54 lists all six Together models with unknown billing and no verification field", async () => {
   const { families } = await catalog();
   const together = families.filter(entry => entry.provider === "together");
   assert.deepEqual(together.map(({ resolvedId, routedName, modelLine }) => [resolvedId, routedName, modelLine]), [
@@ -99,7 +99,20 @@ it("TP-54 lists all six Together models without billing or verification fields",
     ["zai-org/GLM-5.3-Flash", "together:glm-5.3-flash", "glm-5.3-flash"],
     ["moonshotai/Kimi-K3.1-Pro", "together:moonshotai/Kimi-K3.1-Pro", "moonshotai/Kimi-K3.1-Pro"],
   ]);
-  assert.ok(together.every(entry => !Object.hasOwn(entry, "billing") && !Object.hasOwn(entry, "verified")));
+  assert.ok(together.every(entry => entry.billing === "unknown" && !Object.hasOwn(entry, "verified")));
+});
+
+it("#169 reports Cursor billing from the verified record that selects picker rows", async () => {
+  const { families } = await catalog();
+  const cursor = families.filter(entry => entry.provider === "cursor");
+  assert.deepEqual(cursor.map(({ family, billing, picker }) => [family, billing, picker]), [
+    ["composer", "included", true], ["grok", "included", true], ["opus", "paid", false], ["sonnet", "paid", false],
+    ["fable", "paid", false], ["haiku", "paid", false], ["astra", "paid", false], ["carbon", "paid", false],
+    ["neon", "paid", false],
+  ]);
+  const others = families.filter(entry => entry.provider !== "cursor");
+  assert.ok(others.length > 0);
+  for (const entry of others) assert.equal(entry.billing, "unknown", `${entry.provider}:${entry.resolvedId}`);
 });
 
 it("TP-118 selects model lines without moving reserved or shared bare names", async () => {

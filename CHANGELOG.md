@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- Each row of `subswitch models --json --schema-version 4` has a `billing` value: `included`, `paid` or `unknown`.
+  Cursor plan pool families (composer and grok) say `included`, and Cursor paid-only families say `paid`.
+  All other rows, unverified Cursor versions included, say `unknown`. Schema 4 keeps all other fields.
+
 ## [0.15.0] - 2026-12-13
 
 ### Added
