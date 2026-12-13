@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
 import { createConsoleLogger } from "../../src/logger.js";
-import { createRelayLogger, truncateLaunchdStderr, writeFatalLineSync, writeStopLineSync } from "../../src/relay-log.js";
+import { createRelayLogger, truncateLaunchdStderr, writeDrainDeadlineLineSync, writeFatalLineSync, writeStopLineSync } from "../../src/relay-log.js";
 
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z /;
 
@@ -254,6 +254,14 @@ it("writes fixed fatal and stop lines in order without a signal on crash", async
   writeStopLineSync(directory, { pid: 42, exitCode: 1 });
 
   assert.deepEqual(await logLines(directory), ["level=error event=relay_fatal pid=42", "level=info event=relay_stopped pid=42 exitCode=1"]);
+});
+
+it("writes a counted drain deadline to a private relay log", async (t) => {
+  const directory = await privateDir(t);
+  writeDrainDeadlineLineSync(directory, 2);
+
+  assert.equal((await logLines(directory)).at(-1), "level=warn event=drain_deadline count=2");
+  assert.equal((await stat(join(directory, "relay.log"))).mode & 0o7777, 0o600);
 });
 
 it("writes the signal and exit code on a normal stop", async (t) => {
