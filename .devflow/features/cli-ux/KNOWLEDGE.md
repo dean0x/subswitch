@@ -128,7 +128,7 @@ Both walk with `Object.hasOwn` only, through the shared `isPlainObject` predicat
 
 **ADR candidate: Request-only provider activation.** A direct Gemini, global Kimi or Cursor request does not need a provider block. When the provider is off, the reply stays local. Auto mode does not grant access to diagnostics or make the provider a redirect target. Keep this decision separate from sign-in state.
 
-**ADR candidate: Project alias rule (C1).** `filterProjectAliases` compares the routing tables before and after each project alias set. Project aliases can select only Codex models. They cannot change the provider of an existing name or make it fail to resolve. Apply this rule at load and reload. An exact model ID keeps priority. An existing alias keeps priority over a bare Cursor family. Both collisions can report `alias_shadowed`.
+**ADR candidate: Project alias rule (C1).** `filterProjectAliases` compares the routing tables before and after each project alias set. Project aliases can select only Codex models. They cannot change the provider of an existing name or make it fail to resolve. Apply this rule at load and reload, also when no user file exists. An exact model ID keeps priority. An existing alias keeps priority over a bare Cursor family. Both collisions can report `alias_shadowed`.
 
 ### src/provider-events.ts — Compile-time-safe log event names
 
@@ -307,7 +307,7 @@ An older CLI can detect a newer relay but cannot verify live redirect rules with
 
 ### src/agent-scan.ts — Agent frontmatter scanner
 
-`parseFrontmatterModel(text)` has no YAML dependency. `checkAgentModels` gets credential evidence and auto providers as separate sets. An auto pin does not give `provider_unconfigured`. For other pins, this finding is informational unless the provider requires a key. A malformed `together:` pin fails as `unresolvable`.
+`parseFrontmatterModel(text)` has no YAML dependency. `checkAgentModels` gets credential evidence and auto providers as separate sets. An auto pin does not give `provider_unconfigured`. It gives a `provider_auto` info finding for an auto-mode Gemini, Kimi or Cursor provider. Text doctor shows one info row for it, reads no sign-in for it and does not change the exit code. For other pins, this finding is informational unless the provider requires a key. A malformed `together:` pin fails as `unresolvable`.
 
 **`unknown_provider` is now severity `"info"`, not `"fail"` (ADR-010).** An unknown qualifier does not make the request fail — subswitch forwards it to Anthropic unchanged. By contrast `ambiguous` stays `"fail"` because that conflict is subswitch-derived and WILL produce a routing error.
 
