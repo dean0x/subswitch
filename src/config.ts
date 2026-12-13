@@ -725,7 +725,7 @@ export interface Config {
   readonly authFallbacks: Readonly<Record<string, AuthFallbackConfig>>;
   /** Decoded authFallbacks keys in source byte order. */
   readonly authFallbackOrder: readonly string[];
-  /** Project alias names that could not replace a user route. Not a file key. */
+  /** Project alias names that did not pass the route checks. Not a file key. */
   readonly rejectedProjectAliases?: readonly string[];
   readonly hints?: Readonly<NonNullable<FileConfig["hints"]>>;
   readonly port: number;
@@ -1437,42 +1437,54 @@ function validUserAliases(raw: unknown): Readonly<Record<string, string>> {
   }));
 }
 
-/** Remove only changes to the provider of a user alias before the config merge. */
+/** Keep project aliases on Codex and preserve the providers of existing routes. */
 function filterProjectAliases(user: Record<string, unknown>, project: Record<string, unknown>) {
   const providers = ownObject(project, "providers");
   const codex = ownObject(providers, "codex");
   // The project key policy already refuses every other Claude Code destination block.
   const candidate = AliasesSchema.safeParse(ownValue(codex, "aliases"));
-  if (!candidate.success || Object.keys(candidate.data).length === 0) return { project, rejected: [] };
+  if (!candidate.success) return { project, rejected: [] };
+  const entries = Object.entries(candidate.data);
+  if (entries.length === 0) return { project, rejected: [] };
 
   const userProviders = ownObject(user, "providers");
   const trusted = collectProviderAliases(provider => validUserAliases(ownValue(ownObject(userProviders, provider), "aliases")));
-  const names = new Set<string>();
-  for (const provider of PROVIDER_IDS) {
-    for (const key of Object.keys(trusted[provider])) {
-      names.add(key);
-      names.add(`${provider}:${key}`);
-    }
-  }
-  if (names.size === 0) return { project, rejected: [] };
-
-  const before = buildRoutingTable(MODEL_REGISTRY, trusted).table;
-  const after = buildRoutingTable(MODEL_REGISTRY, { ...trusted, codex: { ...trusted.codex, ...candidate.data } }).table;
-  const rejected = Object.keys(candidate.data).filter(key => {
-    const affected = [key, ...PROVIDER_IDS.map(provider => `${provider}:${key}`)];
-    return affected.some(name => {
-      if (!names.has(name)) return false;
+  const tableWith = (aliases: Readonly<Record<string, string>>) =>
+    buildRoutingTable(MODEL_REGISTRY, { ...trusted, codex: { ...trusted.codex, ...aliases } }, { cursorFamilies: true }).table;
+  const before = tableWith({});
+  const after = tableWith(candidate.data);
+  const preservesRoutes = (table: typeof before, [alias, target]: [string, string]) => {
+    const previousTarget = ownValue(trusted.codex, alias);
+    // A declaration can also add or remove a route for its target ID.
+    const names = previousTarget === undefined ? [alias, target] : [alias, target, previousTarget];
+    const preservesProvider = (name: string) => {
       const previous = resolveModel(before, name);
-      if (previous.kind !== "resolved") return false;
-      const next = resolveModel(after, name);
-      return next.kind !== "resolved" || next.target.provider !== previous.target.provider;
-    });
-  });
+      if (previous.kind !== "resolved") return true;
+      const next = resolveModel(table, name);
+      return next.kind === "resolved" && next.target.provider === previous.target.provider;
+    };
+    return names.every(name => preservesProvider(name) && PROVIDER_IDS.every(id => preservesProvider(`${id}:${name}`)));
+  };
+  const rejected = entries.filter(entry => {
+    // Check the declared target even when an exact ID takes priority over the alias.
+    return after.byAlias.get(entry[0])?.provider !== "codex" || !preservesRoutes(after, entry);
+  }).map(([alias]) => alias);
   if (rejected.length === 0) return { project, rejected };
 
   const blocked = new Set(rejected);
-  const aliases = Object.fromEntries(Object.entries(candidate.data).filter(([key]) => !blocked.has(key)));
-  return { project: { ...project, providers: { ...providers, codex: { ...codex, aliases } } }, rejected };
+  const kept = entries.filter(([alias]) => !blocked.has(alias));
+  const aliases = Object.fromEntries(kept);
+  const withAliases = (accepted: Readonly<Record<string, string>>) =>
+    ({ ...project, providers: { ...providers, codex: { ...codex, aliases: accepted } } });
+  // A refused declaration might have kept another alias's prior target routable.
+  // Check the final table before accepting the remaining declarations.
+  if (kept.length > 0) {
+    const final = tableWith(aliases);
+    if (!kept.every(entry => preservesRoutes(final, entry))) {
+      return { project: withAliases({}), rejected: Object.keys(candidate.data) };
+    }
+  }
+  return { project: withAliases(aliases), rejected };
 }
 
 function readConfigText(path: string, readFile: LoadConfigOptions["readFile"]): Result<string | undefined, BoundedFileReadError> {
@@ -1618,6 +1630,7 @@ export const loadConfigCandidate = (options: LoadConfigOptions = {}): Result<Loa
     raw = Object.fromEntries(Object.entries(raw).filter(([key]) => key !== "port"));
   }
   let loadedGlobal: string | undefined;
+  let user: Record<string, unknown> = {};
   let rejectedProjectAliases: readonly string[] = [];
   let authFallbackText = isProject ? undefined : file.value;
   if (globalPath !== undefined) {
@@ -1631,14 +1644,15 @@ export const loadConfigCandidate = (options: LoadConfigOptions = {}): Result<Loa
       catch { return err({ kind: "translate", reason: "parse", message: `malformed JSON in ${globalPath} — fix or delete the file` }); }
       if (!isPlainObject(global)) return err({ kind: "translate", reason: "parse", message: `configuration at ${globalPath} must be a JSON object` });
       sources.unshift({ path: globalPath, raw: global });
-      if (isPlainObject(raw)) {
-        const filtered = filterProjectAliases(global, raw);
-        rejectedProjectAliases = filtered.rejected;
-        raw = mergeConfigObjects(global, filtered.project);
-      }
+      user = global;
       loadedGlobal = globalPath;
       authFallbackText = globalFile.value;
     }
+  }
+  if (isProject && isPlainObject(raw)) {
+    const filtered = filterProjectAliases(user, raw);
+    rejectedProjectAliases = filtered.rejected;
+    raw = loadedGlobal === undefined ? filtered.project : mergeConfigObjects(user, filtered.project);
   }
 
   for (const source of sources) {

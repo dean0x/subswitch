@@ -72,7 +72,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   pass-through line with the output cap.
 - A `providers.together.aliases` target must be one of the six registered Together
   model ids. Any other target gets an `alias_rejected` warning.
-- User aliases keep their provider at start and at reload. The relay reports project overrides that it does not apply.
+- Project aliases can select only Codex models. They cannot change the provider of an existing name.
+  The relay reports project aliases that it does not apply at load or reload.
 - The relay logs `alias_shadowed` for alias collisions with exact IDs or Cursor families.
 - Together ids no longer show in the Codex model lists.
 

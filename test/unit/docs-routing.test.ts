@@ -65,9 +65,8 @@ it("describes auto mode and the explicit off key for each auto provider", () => 
 
 it("describes project alias overrides and alias shadow warnings", () => {
   assertClaims("## Configuration", [
-    "A project alias cannot change the provider of a user alias.",
-    "At load and reload, the relay drops that override before the merge and reports `alias_rejected`.",
-    "A same-provider override still applies.",
+    "Project aliases can select only Codex models. They cannot change the provider of an existing name.",
+    "At load and reload, the relay drops aliases that do not meet these rules and reports `alias_rejected`.",
   ]);
   assertClaims("### Routable set and aliases", [
     "Exact model IDs stay pinned.",

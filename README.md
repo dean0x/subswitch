@@ -905,9 +905,10 @@ simulated Kimi servers. See [Kimi models](#kimi-models) for the live check resul
 
 3. Set a Claude Code subagent to a Kimi model. For example, use `model: kimi`.
 
-Text `subswitch doctor` checks Kimi only with an enabled block.
+Text `subswitch doctor` checks the Kimi sign-in only with an enabled block.
 Health and the serve banner also report only the configured route.
-An auto provider pin in a Claude Code agent does not fail the text doctor check.
+If a Claude Code agent selects Gemini, Kimi or Cursor with no provider block, text `doctor` shows an `agent model:` info row.
+This row identifies the provider in auto mode. It does not check the sign-in or cause `doctor` to fail.
 
 ### Kimi sign-in
 
@@ -1445,8 +1446,8 @@ one of these keys fails with an error that names the key. Set the key in the use
 or select the file with `SUBSWITCH_CONFIG`.
 The example file lists these keys, so do not copy all of it into a project file.
 
-A project alias cannot change the provider of a user alias. At load and reload, the relay drops that override before the merge and reports `alias_rejected`.
-A same-provider override still applies.
+Project aliases can select only Codex models. They cannot change the provider of an existing name.
+At load and reload, the relay drops aliases that do not meet these rules and reports `alias_rejected`.
 Other project settings retain their merge behavior, except the `run-action` port.
 `run-action` uses the user or explicit file's port, then the built-in default.
 It does not use the project port to select an existing proxy.

@@ -455,7 +455,7 @@ export const runDoctor = async (
   const quotedLabel = (name: string): string => JSON.stringify(name).replace(CONTROL_CHARS, "?");
   const aliasWarning = (text: string): void => io.write(row("alias warning:", pc.yellow(text)));
   for (const alias of config.rejectedProjectAliases ?? []) {
-    aliasWarning(`${quotedLabel(alias)} — project override rejected; the user provider stays`);
+    aliasWarning(`${quotedLabel(alias)} — project alias rejected`);
   }
   for (const { alias, target } of rejectedAliases) {
     aliasWarning(`${quotedLabel(alias)} → ${quotedLabel(target)} — rejected`);

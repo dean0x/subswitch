@@ -646,7 +646,7 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
   } = buildRoutingTable(MODEL_REGISTRY, aliasesByProvider(config), { cursorFamilies: true });
 
   for (const alias of config.rejectedProjectAliases ?? []) {
-    logger.log("warn", "alias_rejected", { model: `${alias} (project override changes provider)`, provider: "codex" });
+    logger.log("warn", "alias_rejected", { model: `${alias} (project alias)`, provider: "codex" });
   }
   for (const { alias, target } of rejectedAliases) {
     logger.log("warn", "alias_rejected", { model: `${alias} -> ${target}` });

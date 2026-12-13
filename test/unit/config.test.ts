@@ -27,7 +27,7 @@ import {
   type LoadConfigOptions,
   type RoutingDestination,
 } from "../../src/config.js";
-import { PROVIDER_IDS } from "../../src/models.js";
+import { buildRoutingTable, MODEL_REGISTRY, PROVIDER_IDS, resolveModel } from "../../src/models.js";
 import { keychainCredential } from "../fixtures/native-keychain.js";
 
 it("dispatches Keychain service, account, sign-in command and renewal mode to the native arm", () => {
@@ -2097,7 +2097,61 @@ describe("isLoopbackHost — exact loopback forms only (ADR-009, PF-011)", () =>
 describe("project alias overrides", () => {
   const loadLayers = (user: unknown, aliases: Record<string, string>) => loadConfig({
     cwd: "/fixture/project", globalConfigPath: "/fixture/user.json", env: {},
-    readFile: path => JSON.stringify(path === "/fixture/user.json" ? user : { providers: { codex: { aliases } } }),
+    readFile: path => path === "/fixture/user.json"
+      ? (user === undefined ? missingFile() : JSON.stringify(user))
+      : JSON.stringify({ providers: { codex: { aliases } } }),
+  });
+  const resolve = (config: Parameters<typeof aliasesByProvider>[0], name: string) =>
+    resolveModel(buildRoutingTable(MODEL_REGISTRY, aliasesByProvider(config), { cursorFamilies: true }).table, name);
+
+  for (const { label, user, id, target, family } of [
+    { label: "an empty user file", user: {}, id: "gpt-6.2-sol", target: "k3.1-pro", family: "sol" },
+    { label: "no user file", user: undefined, id: "gpt-6.2-sol", target: "k3.1-pro", family: "sol" },
+    { label: "a Gemini target", user: {}, id: "gpt-6.3-astra", target: "gemini-4-carbon-high", family: "astra" },
+  ]) {
+    it(`refuses a non-Codex target with ${label} even when the exact ID stays pinned`, () => {
+      const result = loadLayers(user, { [id]: target });
+      assert.ok(result.ok);
+      const { config } = result.value;
+      assert.deepEqual(config.rejectedProjectAliases, [id]);
+      assert.deepEqual(resolve(config, family), { kind: "resolved", target: { provider: "codex", id, family } });
+    });
+  }
+
+  it("preserves a bare Cursor family when a project declares the same name", () => {
+    const result = loadLayers({}, { composer: "fixture-codex-model" });
+    assert.ok(result.ok);
+    const { config } = result.value;
+    assert.deepEqual(config.rejectedProjectAliases, ["composer"]);
+    assert.deepEqual(resolve(config, "composer"), { kind: "resolved", target: { provider: "cursor", id: "composer-2.5" } });
+  });
+
+  it("preserves a Codex target name that a user alias adds", () => {
+    const user = { providers: { codex: { aliases: { worker: "fixture-preview" } } } };
+    const result = loadLayers(user, { worker: "gpt-5.5" });
+    assert.ok(result.ok);
+    const { config } = result.value;
+    assert.deepEqual(config.rejectedProjectAliases, ["worker"]);
+    for (const name of ["fixture-preview", "codex:fixture-preview"]) {
+      assert.deepEqual(resolve(config, name), { kind: "resolved", target: { provider: "codex", id: "fixture-preview" } });
+    }
+  });
+
+  it("preserves a target name when the relay also refuses its proposed replacement", () => {
+    const user = { providers: { codex: { aliases: { worker: "fixture-preview" } } } };
+    const result = loadLayers(user, { worker: "gpt-5.5", "fixture-preview": "composer" });
+    assert.ok(result.ok);
+    const { config } = result.value;
+    assert.deepEqual(config.rejectedProjectAliases, ["worker", "fixture-preview"]);
+    assert.deepEqual(config.providers.codex.aliases, user.providers.codex.aliases);
+  });
+
+  it("keeps a new project name for a Codex model", () => {
+    const result = loadLayers(undefined, { spare: "gpt-5.5" });
+    assert.ok(result.ok);
+    const { config } = result.value;
+    assert.equal(config.rejectedProjectAliases, undefined);
+    assert.deepEqual(resolve(config, "spare"), { kind: "resolved", target: { provider: "codex", id: "gpt-5.5" } });
   });
 
   it("keeps a user Gemini alias and retains other project aliases", () => {

@@ -132,6 +132,26 @@ test("keeps user alias providers at start and after a project edit", async t => 
   assert.deepEqual(refusedStoreCalls, []);
 });
 
+test("reports a refused project alias when the user file is absent at reload", async t => {
+  const files = await configFiles(t, true);
+  const prepared = prepareConfigReload(files.source);
+  assert.ok(prepared.ok);
+  const logs: string[] = [];
+  const deps = buildTestDeps(prepared.value.initial.config, createConsoleLogger("info", line => logs.push(line)));
+  assert.ok(deps.ok);
+  t.after(deps.value.shutdownProviders);
+  let now = 0;
+  const check = deps.value.watchConfig(prepared.value, { monotonic: () => now });
+
+  await files.write({ providers: { codex: { aliases: { "gpt-6.2-sol": "k3.1-pro" } } } }, files.project);
+  now += 1000;
+  assert.deepEqual(check().resolve("sol"), {
+    kind: "resolved", target: { provider: "codex", id: "gpt-6.2-sol", family: "sol" },
+  });
+  assert.ok(logs.some(line => /event=alias_rejected\b.*\bgpt-6\.2-sol\b/.test(line)));
+  assert.equal(logs.filter(line => line === reloaded).length, 1);
+});
+
 test("warns about a Together host override only when the reload accepts it", async t => {
   const files = await configFiles(t);
   const base = { providers: { codex: { authFile: join(files.root, "codex.json") } },
