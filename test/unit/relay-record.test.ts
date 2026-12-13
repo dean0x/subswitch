@@ -450,13 +450,13 @@ it("refuses a symlinked handover file or folder without following the link", asy
   assert.equal(await readFile(f.file, "utf8"), JSON.stringify(f.request));
 });
 
-function runFile(program: string, args: string[], input = ""): Promise<string> {
+function runFile(program: string, args: string[], input?: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const child = execFile(program, args, { timeout: 3000, killSignal: "SIGKILL" }, (error, stdout) => {
       if (error) reject(error);
       else resolve(stdout);
     });
-    child.stdin?.on("error", reject).end(input);
+    if (input !== undefined) child.stdin?.on("error", reject).end(input);
   });
 }
 
