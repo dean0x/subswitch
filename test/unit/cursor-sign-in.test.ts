@@ -1,15 +1,17 @@
 import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
+import { setImmediate } from "node:timers/promises";
 import type { CursorArgv, CursorProcess, WorkspaceDir } from "../../src/cursor-runner.js";
 import { createCursorSignIn } from "../../src/cursor-sign-in.js";
 import { ok } from "../../src/result.js";
 
 const workspace = (id: string): WorkspaceDir => ({ cwd: `/work/${id}`, configDir: `/config/${id}` }) as WorkspaceDir;
 
-const fixture = () => {
+const fixture = ({ holdExitOnStop = false } = {}) => {
   const starts: CursorArgv[] = [];
   const children: { readonly reply: (text: string) => void }[] = [];
+  let stopCalls = 0;
   const check = createCursorSignIn({ start: (form) => {
     starts.push(form);
     const stdout = new PassThrough();
@@ -18,9 +20,12 @@ const fixture = () => {
     const reply = (text: string) => { stdout.end(text); finish(ok({ code: 0, signal: null })); };
     children.push({ reply });
     return ok({ stdin: new PassThrough(), stdout, stderr: Promise.resolve(ok(Buffer.alloc(0))), exited,
-      killGroup: () => reply("") });
+      killGroup: () => {
+        stopCalls++;
+        if (!holdExitOnStop) reply("");
+      } });
   } });
-  return { check, starts, children };
+  return { check, starts, children, get stopCalls() { return stopCalls; } };
 };
 
 test("shares only concurrent checks for the same Cursor workspace and detects a later sign-out", async () => {
@@ -72,4 +77,41 @@ test("does not start a status check for a cancelled caller", async () => {
   const { check, starts } = fixture();
   assert.equal(await check(workspace("cancelled"), AbortSignal.abort()), "unknown");
   assert.deepEqual(starts, []);
+});
+
+test("keeps a shared status check when one caller cancels", async () => {
+  const { check, starts, children } = fixture({ holdExitOnStop: true });
+  const chat = workspace("chat");
+  const control = new AbortController();
+  const cancelled = check(chat, control.signal);
+  const remaining = check(chat);
+  await Promise.resolve();
+  const child = children[0];
+  assert.ok(child, "The status child must start before cancellation");
+
+  control.abort();
+  await setImmediate();
+  child.reply("Logged in\n");
+
+  assert.deepEqual(await Promise.all([cancelled, remaining]), ["unknown", "signed in"]);
+  assert.equal(starts.length, 1);
+});
+
+test("stops the status child and waits for its exit when the last caller cancels", async () => {
+  const rig = fixture({ holdExitOnStop: true });
+  const control = new AbortController();
+  const pending = rig.check(workspace("chat"), control.signal);
+  await Promise.resolve();
+  const child = rig.children[0];
+  assert.ok(child, "The status child must start before cancellation");
+
+  try {
+    control.abort();
+    const status = await Promise.race([pending, setImmediate("pending")]);
+    assert.equal(rig.stopCalls, 1, "Cancellation must stop the status child once");
+    assert.equal(status, "pending", "The check must wait for the status child to exit");
+  } finally {
+    child.reply("");
+  }
+  assert.equal(await pending, "unknown");
 });
