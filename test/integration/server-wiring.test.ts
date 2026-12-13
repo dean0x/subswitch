@@ -8,8 +8,11 @@
  */
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
 import { EventEmitter, once } from "node:events";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import net from "node:net";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
@@ -18,7 +21,8 @@ import { createProxyServer, liveCursorDeps, liveGeminiDeps } from "../../src/ser
 import { buildTestDeps, refusingProviderDeps } from "../helpers/server-deps.js";
 import { err, ok } from "../../src/result.js";
 import { homedir, tmpdir } from "node:os";
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { relayFolder } from "../../src/relay-record.js";
 import { prepareCursorWorkspaces } from "../../src/cursor-workspace.js";
 import { cliChildFolders, offlineDoctorConfig, readExecLog, runCliChild } from "../helpers/cli-child.js";
 import { writeFakeCursorAgent } from "../helpers/cursor-fake-agent.js";
@@ -35,7 +39,35 @@ import { PassThrough } from "node:stream";
 import { gzipSync } from "node:zlib";
 import { SERVER_TUNING } from "../../src/inbound-policy.js";
 import type { Logger, LogLevel, LogFields } from "../../src/logger.js";
+import { handoverFixture, scratchHome } from "../helpers/relay-handover-process.js";
 import { startFakeUpstream, startSubswitch } from "./fake-upstreams.js";
+
+it("TP-143: loopback HTTP requests cannot start relay handover", async t => {
+  const origin = await startFakeUpstream((_req, res) => res.end("upstream"));
+  t.after(origin.close);
+  const relay = await handoverFixture(t, { home: await scratchHome(t), config: { anthropic: { baseUrl: origin.url } } });
+  const owner = relay.record();
+  const folder = relayFolder(relay.port, relay.home);
+  const spawn = t.mock.method(childProcess, "spawn", () => { throw new Error("Unexpected child process"); });
+  syncBuiltinESMExports();
+  t.after(() => { spawn.mock.restore(); syncBuiltinESMExports(); });
+
+  const host = `127.0.0.1:${relay.port}`;
+  for (const path of ["/__subswitch/restart", "/__subswitch/handover", "/__subswitch/takeover", "/restart"]) {
+    for (const method of ["GET", "POST"]) {
+      const response = await fetch(`http://${host}${path}`, {
+        method, headers: { host }, redirect: "error", signal: t.signal,
+      });
+      await response.text();
+      assert.equal(response.status, path === "/restart" ? 200 : 404, `${method} ${path}`);
+      assert.deepEqual({
+        spawnCalls: spawn.mock.callCount(),
+        hasHandoverRequest: (await readdir(folder)).includes("handover-request.json"),
+        sameOwner: isDeepStrictEqual(relay.record(), owner),
+      }, { spawnCalls: 0, hasHandoverRequest: false, sameOwner: true }, `${method} ${path}`);
+    }
+  }
+});
 
 for (const abort of [false, true]) {
   it(`counts a held request until ${abort ? "client abort" : "completion"}`, async t => {
