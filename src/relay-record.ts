@@ -285,9 +285,21 @@ export function removeOwnStopRequest(port: number, home: string, request: StopRe
   return unlinkRecord(path);
 }
 
-function resolveLaunchPath(path: string, uid: number): string | undefined {
+/** An upgrade can remove the running binary; then no path gets the trust below. */
+function runningBinary(): string | undefined {
+  try {
+    return realpathSync(process.execPath);
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveLaunchPath(path: string, uid: number, running?: string): string | undefined {
   const resolved = realpathSync(path);
   if (!isLaunchPath(resolved)) return;
+  // This process already runs from that binary, so its owner and mode add no risk.
+  // Common Node installs (for example a CI tool cache) have a writable binary.
+  if (resolved === running) return resolved;
   const stat = lstatSync(resolved);
   if (stat.isFile() && (stat.uid === uid || stat.uid === 0) && (stat.mode & 0o022) === 0) return resolved;
 }
@@ -296,7 +308,7 @@ function resolveHandoverPaths(request: HandoverRequest): RelayPathResult<Handove
   const uid = process.getuid?.();
   if (uid === undefined) return err("unsafe_path");
   try {
-    const execPath = resolveLaunchPath(request.execPath, uid);
+    const execPath = resolveLaunchPath(request.execPath, uid, runningBinary());
     const entry = resolveLaunchPath(request.entry, uid);
     return execPath === undefined || entry === undefined ? err("unsafe_path") : ok({ ...request, execPath, entry });
   } catch {
