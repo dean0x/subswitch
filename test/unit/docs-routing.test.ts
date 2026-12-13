@@ -103,6 +103,21 @@ it("states that a missing or malformed Together key does not cause a switch", ()
   ]);
 });
 
+it("documents the restart command, drain bound, Cursor limit, and fixed exit codes", () => {
+  const knowledge = readFileSync(new URL("../../.devflow/features/cli-ux/KNOWLEDGE.md", import.meta.url), "utf8");
+  const exitCodes = knowledge.split("\n## Exit-code Contract\n")[1]?.split("\n## ")[0] ?? "";
+  assertClaims("### Restart a relay", [
+    "subswitch restart [--port N] [--by label]", "900 seconds", "launchd", "0.14.0",
+    "Restart when no session is busy.", "A restart does not move open Cursor chats.",
+    "A Cursor tool result for the old chat gets HTTP 400 from the new relay. Start a new chat, or use `/compact`.",
+  ]);
+  for (const text of [section("### CLI reference"), exitCodes]) {
+    for (const code of [0, 1, 3, 4]) assert.match(text, new RegExp(`\\| \`restart\` \\| [^|]+ \\| ${code} \\|`));
+  }
+  assert.match(exitCodes, /900 seconds/);
+  assert.match(exitCodes, /launchd/);
+});
+
 it("states when Cursor needs a fresh chat and which CLI can stop the relay", () => {
   assertClaims("### Cursor requests and recovery", ["If an effort change selects another CLI ID, start a fresh chat."]);
   assertClaims("### CLI reference", [

@@ -3,6 +3,7 @@ import { CURSOR_FAMILIES, CURSOR_FAMILY_WINNERS, CURSOR_MODEL_QUALIFIER, cursorB
   resolveCursorModelId, type CursorVersion } from "./cursor-models.js";
 import { EFFORTS, type Effort } from "./effort.js";
 import { GEMINI_TIERS } from "./gemini-models.js";
+import { KIMI_DEFAULT_EFFORT, KIMI_EFFORTS } from "./kimi-models.js";
 import { MODEL_REGISTRY, buildModelRows, buildRoutingTable, reasoningEffortsForModel, resolveModel,
   selectFamilyWinners, type AliasEntry, type ModelEntry, type ProviderId, type RoutingTable } from "./models.js";
 import { TOGETHER_MODELS } from "./together-models.js";
@@ -51,13 +52,13 @@ const registryRow = (entry: ModelEntry, table: RoutingTable, aliases: readonly A
   const route = resolveModel(table, qualified);
   const routedName = route.kind === "resolved" && route.target.provider === provider && route.target.id === id
     ? qualified : `${provider}:${id}`;
-  const geminiTier = geminiTiers.get(id);
+  const defaultEffort = geminiTiers.has(id) ? "high" : null;
   const accepted = provider === "codex" ? reasoningEffortsForModel(MODEL_REGISTRY, id) : (entry.reasoningEfforts ?? []);
   const retired = entry.retired === true;
   return {
     provider, family: family ?? null, bareName, routedName, modelLine: bareName ?? routedName, resolvedId: id,
-    efforts: provider === "kimi" ? [] : EFFORTS.filter(effort => accepted.includes(effort)),
-    defaultEffort: geminiTier === undefined ? null : "high",
+    efforts: provider === "kimi" ? KIMI_EFFORTS : EFFORTS.filter(effort => accepted.includes(effort)),
+    defaultEffort: provider === "kimi" ? KIMI_DEFAULT_EFFORT : defaultEffort,
     contextWindow: entry.contextWindow ?? togetherWindows.get(id) ?? null,
     aliases, routable: !retired, retired, picker: family !== undefined && !retired && entry.preview !== true,
   };

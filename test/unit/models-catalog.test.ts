@@ -69,12 +69,18 @@ it("TP-51 keeps an unknown project alias only in danglingAliases and preserves c
   assert.deepEqual(configured.families.map(capabilities), baseline.families.map(capabilities));
 });
 
-it("TP-52 gives Kimi no effort before capture and exposes bare Cursor pool families", async () => {
+it("TP-31 reports the Kimi wire efforts and default in schema 4", async () => {
   const { families } = await catalog();
   const kimi = families.filter(entry => entry.provider === "kimi");
   assert.deepEqual(kimi.map(entry => entry.resolvedId).sort(), ["k3-256k", "k3.1-pro", "k3.1-pro-highspeed",
     "kimi-for-coding", "kimi-for-coding-highspeed"]);
-  for (const entry of kimi) assert.deepEqual([entry.efforts, entry.defaultEffort], [[], null]);
+  for (const entry of kimi) {
+    assert.deepEqual([entry.efforts, entry.defaultEffort], [["low", "high", "max"], "high"], entry.resolvedId);
+  }
+});
+
+it("TP-52 exposes bare Cursor pool families", async () => {
+  const { families } = await catalog();
   const cursor = families.filter(entry => entry.provider === "cursor");
   assert.deepEqual(cursor.map(({ family, bareName }) => [family, bareName]), [
     ["composer", "composer"], ["grok", "grok"], ["opus", null], ["sonnet", null], ["fable", null], ["haiku", null],

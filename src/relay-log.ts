@@ -161,6 +161,12 @@ export function writeStopLineSync(directory: string | undefined, fields: RelaySt
   }
 }
 
+/** The hard drain deadline must not wait for the async log queue. */
+export function writeDrainDeadlineLineSync(directory: string, count: number): void {
+  const line = isoLine(`${renderLogLine("warn", "drain_deadline")} count=${count}`);
+  appendPrivateLineSync({ ...RELAY_LOG, directory }, line);
+}
+
 export function writeFatalLineSync(directory: string, pid: number): void {
   try {
     appendPrivateLineSync({ ...RELAY_LOG, directory }, isoLine(renderLogLine("error", "relay_fatal", { pid })));

@@ -1,0 +1,33 @@
+import assert from "node:assert/strict";
+import { it } from "node:test";
+import { startRelayChild } from "../helpers/relay-child.js";
+
+const cases = [
+  ["auto", {}, [
+    "  kimi      4 models  (auto)",
+    "  gemini    12 models  (auto)",
+    "  cursor    4 models  (auto)",
+  ]],
+  ["off", { providers: {
+    kimi: { enabled: false }, gemini: { enabled: false }, cursor: { enabled: false },
+  } }, [
+    "  kimi      4 models  (not turned on)",
+    "  gemini    12 models  (not turned on)",
+    "  cursor    0 models  (not turned on)",
+  ]],
+  ["configured", { providers: { kimi: {}, gemini: {}, cursor: { allowPaidModels: true } } }, [
+    "  kimi      4 models  → api.kimi.ai",
+    "  gemini    12 models  → daily-cloudcode-pa.googleapis.com",
+    "  cursor    12 models  → Cursor CLI",
+  ]],
+] as const;
+
+for (const [mode, config, expected] of cases) {
+  it(`shows the ${mode} provider rows in the serve banner`, async (t) => {
+    const relay = await startRelayChild({ config, env: { NO_COLOR: "1", SUBSWITCH_LIMIT_RECORDING: "0" } });
+    t.after(relay.cleanup);
+    await relay.waitFor("run `subswitch doctor`");
+    const rows = relay.stderr.split("\n");
+    assert.deepEqual(rows.filter((row) => /^  (kimi|gemini|cursor) +\d+ models?/.test(row)), expected);
+  });
+}

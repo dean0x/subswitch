@@ -86,14 +86,18 @@ const kimiBannerLine = async (t: TestContext, config: Readonly<Record<string, un
 };
 
 describe("CLI serve banner and health: Kimi", () => {
-  it("without the block, marks Kimi as not turned on and makes no file call", { timeout: 30_000 }, async (t) => {
-    const { line, folders } = await kimiBannerLine(t, await offlineDoctorConfig());
-    assert.match(line ?? "", /not turned on/);
-    assert.doesNotMatch(line ?? "", /kimi\.ai/);
-    const log = await readExecLog(folders);
-    assert.equal(log[0], "preload");
-    assert.deepEqual(log.filter((call) => call.startsWith("fs")), [], "no file call under the Kimi home");
-  });
+  for (const [mode, providers, suffix] of [
+    ["auto", {}, "(auto)"],
+    ["off", { kimi: { enabled: false } }, "(not turned on)"],
+  ] as const) {
+    it(`reports Kimi as ${mode} and makes no file call`, { timeout: 30_000 }, async (t) => {
+      const { line, folders } = await kimiBannerLine(t, await offlineDoctorConfig({ providers }));
+      assert.equal(line, `  kimi      4 models  ${suffix}`);
+      const log = await readExecLog(folders);
+      assert.equal(log[0], "preload");
+      assert.deepEqual(log.filter((call) => call.startsWith("fs")), [], "no file call under the Kimi home");
+    });
+  }
 
   it("with the block, names the Kimi host and checks for its file (positive control)", { timeout: 30_000 }, async (t) => {
     const { line, folders } = await kimiBannerLine(t, await offlineDoctorConfig({ providers: { kimi: {} } }));

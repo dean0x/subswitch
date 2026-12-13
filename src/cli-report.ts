@@ -1,10 +1,10 @@
-import { providerConfigFor, withCredential, type Config, type CredentialKindTable, type ProviderRuntimeConfig, type RoutingDestination } from "./config.js";
-import { CURSOR_MODEL_QUALIFIER, CURSOR_POOL_MODEL_IDS } from "./cursor-models.js";
+import { providerConfigFor, providerState, withCredential, type Config, type CredentialKindTable, type ProviderRuntimeConfig, type RoutingDestination } from "./config.js";
+import { CURSOR_FAMILIES, CURSOR_MODEL_QUALIFIER, CURSOR_POOL_MODEL_IDS, cursorBillingState } from "./cursor-models.js";
 import {
   createRedirectRuleResolver, nonDefaultTriggers, redirectTargets,
   type PrimaryRedirect, type RedirectTable, type redirectSummary,
 } from "./model-redirect.js";
-import type { ProviderId } from "./models.js";
+import { MODEL_REGISTRY, routableModelCount, type ProviderId } from "./models.js";
 
 const BANNER_HOST: CredentialKindTable<string> = {
   "api-key": ({ baseUrl }) => new URL(baseUrl).hostname,
@@ -19,13 +19,28 @@ const BANNER_HOST: CredentialKindTable<string> = {
   "cli-signin": () => "Cursor CLI",
 };
 
-export const formatProviderBanner = (id: ProviderId, modelCount: number, credential: ProviderRuntimeConfig): string => {
-  let suffix = "  (not turned on)";
+export const formatProviderBanner = (
+  id: ProviderId, modelCount: number, credential: ProviderRuntimeConfig, auto = false,
+): string => {
+  let suffix = auto ? "  (auto)" : "  (not turned on)";
   if (credential.active) {
     const host = withCredential(credential, BANNER_HOST);
     suffix = host !== "" ? `  → ${host}` : "";
   }
   return `  ${id.padEnd(8)}  ${modelCount} model${modelCount === 1 ? "" : "s"}${suffix}`;
+};
+
+const cursorBannerCount = (allowPaidModels: boolean): number => CURSOR_FAMILIES.filter((version) => {
+  const billing = cursorBillingState(version);
+  return billing === "pool" || (billing === "paid-only" && allowPaidModels);
+}).length;
+
+/** Use only config and compiled model versions, not sign-in or provider probes. */
+export const formatServeProviderBanner = (config: Config, id: ProviderId): string => {
+  const state = id === "codex" || id === "together" ? undefined : providerState(config.providers[id]);
+  const count = id === "cursor" ? cursorBannerCount(config.providers.cursor.allowPaidModels) : routableModelCount(MODEL_REGISTRY, id);
+  return formatProviderBanner(id, id === "cursor" && state?.kind === "off" ? 0 : count,
+    providerConfigFor(config, id), state?.kind === "auto");
 };
 
 type RedirectEntry = ReturnType<typeof redirectSummary>[number] | RedirectTable["rules"][number];

@@ -33,7 +33,8 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { accessSync, constants, existsSync, lstatSync, realpathSync } from "node:fs";
 import { lstat } from "node:fs/promises";
-import type { IncomingMessage, Server, ServerResponse } from "node:http";
+import type { IncomingMessage, OutgoingHttpHeader, OutgoingHttpHeaders, ServerResponse } from "node:http";
+import { Server as NetServer, type Socket } from "node:net";
 import { toAnthropicErrorBody, SYNTHESIZED_HEADER, SYNTHESIZED_MARKER } from "./errors.js";
 import { applyInboundPolicy, hostGateVerdict, SERVER_TUNING } from "./inbound-policy.js";
 import { type Result, ok, err } from "./result.js";
@@ -128,6 +129,7 @@ export interface ServerDeps extends ServerStaticDeps, HotDeps {
     candidate: LoadConfigResult, previousFile: LoadConfigResult, current: HotDeps,
   ) => Result<HotDeps, "host" | "schema" | "deferred">;
   readonly shutdownProviders: () => Promise<void>;
+  readonly disableCursorSweep: () => void;
 }
 
 /**
@@ -406,7 +408,8 @@ export const createCursorHandlerView = (state: CursorViewState, limits: CursorLe
   };
 };
 
-const createCursorProvider = (ownedPort: () => number | undefined, logger: Logger, deps?: ProviderDepsById["cursor"]) => {
+const createCursorProvider = (ownedPort: () => number | undefined, sweep: () => boolean,
+  logger: Logger, deps?: ProviderDepsById["cursor"]) => {
   let restartOnly: CursorRestartSettings | undefined;
   let stopPreparing: ((code: "startup_timeout" | "relay_shutting_down") => void) | undefined;
   let startup: Promise<CursorReady> | undefined;
@@ -422,6 +425,7 @@ const createCursorProvider = (ownedPort: () => number | undefined, logger: Logge
     const workspaces = await (deps?.prepareWorkspaces ?? prepareCursorWorkspaces)(stateDir, port, {
       ...(entryPath === undefined ? {} : { entryPath }),
       onCleanupFault: () => logger.log("warn", CURSOR_ERRORS.state_folder.event),
+      sweep,
     });
     if (!workspaces.ok) return workspaces;
     if (signal.aborted) return err("startup_timeout");
@@ -800,8 +804,8 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     maxUpstreamSockets: config.anthropic.maxUpstreamSockets,
     logger,
   });
-  const lifecycle = createProviderLifecycle(ownedPort =>
-    createCursorProvider(ownedPort, logger, routingOptions.providerDeps?.cursor));
+  const lifecycle = createProviderLifecycle((ownedPort, sweep) =>
+    createCursorProvider(ownedPort, sweep, logger, routingOptions.providerDeps?.cursor));
   const pins = new PinMap(quota.clock);
   const hotBuild = { logger, quota, pins, forwardAnthropic, routingOptions, keyReaderDeps, lifecycle,
     kimiDeps: routingOptions.providerDeps?.kimi ?? liveKimiStoreDeps(),
@@ -850,6 +854,7 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     }) : undefined,
     forwardAnthropic,
     recordBoundPort: lifecycle.recordBoundPort,
+    disableCursorSweep: lifecycle.disableSweep,
     shutdownProviders() {
       stopping = true;
       return lifecycle.shutdown();
@@ -867,13 +872,13 @@ export const closeProviders = (providers: ServerDeps["providers"]): Promise<void
  * Attaches the error listener before calling listen() so EADDRINUSE is captured cleanly.
  */
 export const listenServer = (
-  server: Server,
-  port: number,
-  host: string,
+  server: NetServer,
+  ...target: [port: number, host: string] | [handle: NetServer]
 ): Promise<Result<void, { code: string; message: string }>> =>
   new Promise((resolve) => {
     const onErr = (e: NodeJS.ErrnoException): void => {
       server.removeListener("listening", onListen);
+      server.removeListener("error", onErr);
       resolve(err({ code: e.code ?? "UNKNOWN", message: e.message }));
     };
     const onListen = (): void => {
@@ -882,7 +887,12 @@ export const listenServer = (
     };
     server.once("error", onErr);
     server.once("listening", onListen);
-    server.listen(port, host);
+    try {
+      if (target.length === 1) server.listen(target[0]);
+      else server.listen(...target);
+    } catch (error) {
+      onErr(error instanceof Error ? error : new Error("Cannot listen"));
+    }
   });
 
 const PRIMARY_STATE: Readonly<Record<Readiness, PrimaryRedirectState>> = {
@@ -909,6 +919,7 @@ const buildHealthBody = (
     name: SUBSWITCH_NAME,
     version: SUBSWITCH_VERSION,
     inFlight,
+    handover: 1,
     codexIngress: codexIngressHealth(config),
     modelRedirects: modelRedirects.rules.length > 0
       ? redirectSummary(modelRedirects, source => PRIMARY_STATE[quota?.readiness(passthroughScope(source)) ?? "unknown"])
@@ -1055,11 +1066,50 @@ const synthesizedHeaders = (): Record<string, string> => ({
   [SYNTHESIZED_HEADER]: SYNTHESIZED_MARKER,
 });
 
-/** Own upgraded-connection shutdown before Node waits for listener connections to drain. */
-class SubswitchServer extends http.Server {
-  constructor(private readonly closeUpstreamConnections: () => void, handler: http.RequestListener) {
-    super({ maxHeaderSize: SERVER_TUNING.maxHeaderSize }, handler);
+function closeHeaders(headers: OutgoingHttpHeaders | OutgoingHttpHeader[] | undefined): OutgoingHttpHeaders | OutgoingHttpHeader[] {
+  if (!Array.isArray(headers)) {
+    return { ...Object.fromEntries(Object.entries(headers ?? {}).filter(([key]) => key.toLowerCase() !== "connection")), connection: "close" };
   }
+  const result: OutgoingHttpHeader[] = [];
+  for (let i = 0; i + 1 < headers.length; i += 2) {
+    const key = headers[i];
+    const value = headers[i + 1];
+    if (key !== undefined && value !== undefined && String(key).toLowerCase() !== "connection") result.push(key, value);
+  }
+  return [...result, "connection", "close"];
+}
+
+class SubswitchServer extends http.Server {
+  private readonly sockets = new Set<Socket>();
+
+  constructor(readonly closeUpstreamConnections: () => void, handler: http.RequestListener,
+    private readonly admission = { draining: false }) {
+    super({ maxHeaderSize: SERVER_TUNING.maxHeaderSize, ServerResponse: class <Request extends IncomingMessage> extends http.ServerResponse<Request> {
+      override writeHead(status: number, reason?: string | OutgoingHttpHeaders | OutgoingHttpHeader[],
+        headers?: OutgoingHttpHeaders | OutgoingHttpHeader[]): this {
+        if (admission.draining) {
+          this.shouldKeepAlive = false;
+          this.removeHeader("connection");
+          return typeof reason === "string" ? super.writeHead(status, reason, closeHeaders(headers)) :
+            super.writeHead(status, closeHeaders(reason ?? headers));
+        }
+        return typeof reason === "string" ? super.writeHead(status, reason, headers) : super.writeHead(status, reason ?? headers);
+      }
+    } }, handler);
+    this.on("connection", (socket) => {
+      this.sockets.add(socket);
+      socket.once("close", () => { this.sockets.delete(socket); });
+    });
+  }
+
+  /** Close this process's listener, not its existing HTTP or upgraded connections. Call once. */
+  stopAccepting(drained: () => void): void {
+    this.admission.draining = true;
+    NetServer.prototype.close.call(this, drained);
+  }
+
+  connectionCount(): number { return this.sockets.size; }
+  destroyConnections(): void { for (const socket of this.sockets) socket.destroy(); }
 
   override close(callback?: (error?: Error) => void): this {
     this.closeUpstreamConnections();
@@ -1067,7 +1117,7 @@ class SubswitchServer extends http.Server {
   }
 }
 
-export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps): Server => {
+export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps): SubswitchServer => {
   const { logger } = deps;
   let inFlight = 0;
 

@@ -32,7 +32,7 @@ function fakeStop(pidAgeMs: number, current: ReturnType<DetachedStopDeps["readRe
   let now = 20_000;
   const deps: DetachedStopDeps = {
     readRecord: () => signals.length === 0 ? ok(record) : current,
-    classify: async () => ({ kind: "verified", record, version: record.version }),
+    classify: async () => ({ kind: "verified", record, version: record.version, capabilities: { handover: false } }),
     signal: (pid, signal) => {
       assert.equal(pid, record.pid);
       if (signal !== 0) signals.push(signal);

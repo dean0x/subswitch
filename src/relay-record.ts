@@ -1,22 +1,24 @@
-import { randomBytes, randomUUID } from "node:crypto";
-import { closeSync, constants, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readSync, unlinkSync, type Stats } from "node:fs";
-import { open, rename, unlink } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { closeSync, constants, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, unlinkSync, type Stats } from "node:fs";
 import { get } from "node:http";
 import { isAbsolute, join } from "node:path";
 import { Readable } from "node:stream";
+import { isDeepStrictEqual } from "node:util";
 import { redactCredentials } from "./errors.js";
 import { z } from "zod";
 import { CodexIngressHealthSchema } from "./codex-health.js";
 import { CONTROL_CHARS } from "./logger.js";
 import { RedirectSummarySchema } from "./model-redirect.js";
-import { isPrivateFile } from "./private-file.js";
+import { isPrivateFile, stagePrivateWrite, type StagedPrivateWrite } from "./private-file.js";
 import { err, ok, type Result } from "./result.js";
 import { isPrivateFolder } from "./routing/state-dir.js";
 import { SUBSWITCH_NAME, SUBSWITCH_VERSION } from "./version.js";
 
 const RECORD_NAME = "relay.json";
 const STOP_REQUEST_NAME = "stop-request.json";
+const HANDOVER_REQUEST_NAME = "handover-request.json";
 export const BOOT_LOG_NAME = "boot.log";
+export const STOP_REQUEST_MAX_AGE_MS = 40_000;
 const DIRECTORY_MODE = 0o700;
 const FILE_MODE = 0o600;
 const RECORD_BYTES = 4 * 1024;
@@ -24,39 +26,54 @@ const BOOT_TAIL_BYTES = 4 * 1024;
 const BOOT_LINE_CHARS = 200;
 const HEALTH_BYTES = 64 * 1024;
 const HEALTH_MS = 1_000;
+// A FIFO with no writer must not block open before fstat can refuse it.
 const NOFOLLOW = constants.O_NOFOLLOW | constants.O_NONBLOCK;
 
-const Pid = z.int().min(2);
+export const RelayPidSchema = z.int().min(2).max(0x7fff_ffff);
 const Port = z.int().min(1).max(65_535);
-const Version = z.string().max(64);
-const Nonce = z.string().regex(/^[a-f0-9]{32}$/);
-const IsoTime = z.iso.datetime({ offset: true }).refine((time) => Number.isFinite(Date.parse(time)));
+export const RelayVersionSchema = z.string().min(1).max(64);
+export const RelayNonceSchema = z.string().regex(/^[a-f0-9]{32}$/);
+export const RelayTimeSchema = z.iso.datetime({ offset: true }).refine((time) => Number.isFinite(Date.parse(time)));
+const unsafePath = (): "unsafe_path" => "unsafe_path";
 export const StopRequestLabelSchema = z.string().min(1).max(32).regex(/^[a-z0-9._-]+$/);
 const StopRequestSchema = z.strictObject({
-  targetPid: Pid,
-  nonce: Nonce,
-  requesterPid: Pid,
+  targetPid: RelayPidSchema,
+  nonce: RelayNonceSchema,
+  requesterPid: RelayPidSchema,
   requesterPpid: z.int().nonnegative(),
   uid: z.int().nonnegative(),
-  requestedAt: z.string().max(64).pipe(IsoTime),
+  requestedAt: z.string().max(64).pipe(RelayTimeSchema),
+  label: StopRequestLabelSchema.optional(),
+});
+const isLaunchPath = (path: string): boolean => isAbsolute(path) && path.replace(CONTROL_CHARS, "") === path;
+const LaunchPath = z.string().max(RECORD_BYTES).refine(isLaunchPath);
+const HandoverRequestSchema = z.strictObject({
+  targetPid: RelayPidSchema,
+  nonce: RelayNonceSchema,
+  requestedAt: z.string().max(64).pipe(RelayTimeSchema),
+  expectedVersion: RelayVersionSchema,
+  execPath: LaunchPath,
+  entry: LaunchPath,
+  requesterPid: RelayPidSchema,
   label: StopRequestLabelSchema.optional(),
 });
 const RecordSchema = z.strictObject({
   schemaVersion: z.literal(1),
-  pid: Pid,
+  pid: RelayPidSchema,
   port: Port,
-  version: Version,
-  startedAt: IsoTime,
+  version: RelayVersionSchema,
+  startedAt: RelayTimeSchema,
   managedBy: z.enum(["none", "launchd"]),
-  nonce: Nonce,
+  nonce: RelayNonceSchema,
 });
 
 const HealthSchema = z.strictObject({
   name: z.literal(SUBSWITCH_NAME),
-  version: Version,
+  version: RelayVersionSchema,
   inFlight: z.int().nonnegative().optional(),
-  pid: Pid.optional(),
-  nonce: Nonce.optional(),
+  handover: z.literal(1).optional(),
+  pid: RelayPidSchema.optional(),
+  nonce: RelayNonceSchema.optional(),
   providers: z.array(z.strictObject({
     id: z.string(), configured: z.boolean(), modelCount: z.int().nonnegative(),
     keySource: z.literal("env").nullable().optional(),
@@ -69,13 +86,15 @@ type RelayHealth = z.infer<typeof HealthSchema>;
 export type RelayRecord = Readonly<z.infer<typeof RecordSchema>>;
 export type StopRequest = Readonly<z.infer<typeof StopRequestSchema>>;
 export type StopRequester = Omit<StopRequest, "targetPid" | "nonce">;
+export type HandoverRequest = Readonly<z.infer<typeof HandoverRequestSchema>>;
 type RelayPathResult<T> = Result<T, "unsafe_path">;
 export type RelayClassification =
   | { readonly kind: "none" | "legacy" | "foreign" }
   | { readonly kind: "unverified"; readonly reason: "unsafe_path" }
   | { readonly kind: "unverified"; readonly reason: "identity_mismatch"; readonly record: RelayRecord }
   | { readonly kind: "unverified"; readonly reason: "no_answer"; readonly record: RelayRecord; readonly refused?: true }
-  | { readonly kind: "verified"; readonly record: RelayRecord; readonly version: string };
+  | { readonly kind: "verified"; readonly record: RelayRecord; readonly version: string;
+      readonly capabilities: { readonly handover: boolean } };
 export interface ClassifyRelayDeps {
   readonly home: string;
   /** A record from the strict reader that triggered a readiness probe. */
@@ -130,42 +149,51 @@ export function ensureRelayFolder(port: number, home: string): RelayPathResult<s
 
 export const createRelayNonce = (): string => randomBytes(16).toString("hex");
 
-async function writePrivateRecord<T extends RelayRecord | StopRequest>(path: string, record: T): Promise<RelayPathResult<T>> {
-  let temporary: string | undefined;
-  try {
-    const name = `${path}.${randomUUID()}.tmp`;
-    const file = await open(name, "wx", FILE_MODE);
-    temporary = name;
-    try {
-      await file.writeFile(JSON.stringify(record));
-      await file.sync();
-    } finally {
-      await file.close();
-    }
-    await rename(temporary, path);
-    temporary = undefined;
-    return ok(record);
-  } catch {
-    return err("unsafe_path");
-  } finally {
-    if (temporary !== undefined) await unlink(temporary).catch(() => undefined);
-  }
+async function writePrivateRecord<T extends StopRequest | HandoverRequest>(path: string, record: T): Promise<RelayPathResult<T>> {
+  const staged = await stagePrivateWrite(path, JSON.stringify(record), unsafePath);
+  if (!staged.ok) return staged;
+  const published = staged.value.publish();
+  await staged.value.discard();
+  return published.ok ? ok(record) : published;
+}
+
+export type RelayOwner = Omit<RelayRecord, "schemaVersion" | "port">;
+
+/** A restart must not replace a record that changed during a probe or a staged write. */
+export const sameRelayOwner = (current: RelayRecord | undefined, expected: RelayRecord): boolean =>
+  isDeepStrictEqual(current, expected);
+
+export async function stageRelayRecord(
+  port: number, home: string, owner: RelayOwner, expected?: RelayRecord,
+): Promise<RelayPathResult<StagedPrivateWrite>> {
+  const record = RecordSchema.safeParse({ ...owner, schemaVersion: 1, port });
+  if (!record.success) return err("unsafe_path");
+  const folder = ensureRelayFolder(port, home);
+  if (!folder.ok) return folder;
+  const path = join(folder.value, RECORD_NAME);
+  const staged = await stagePrivateWrite(path, JSON.stringify(record.data), unsafePath);
+  if (!staged.ok || expected === undefined) return staged;
+  return ok({
+    discard: staged.value.discard,
+    publish: (allowed = () => true) => staged.value.publish(() => {
+      const current = readRelayRecordForOwner(port, home);
+      return current.ok && sameRelayOwner(current.value, expected) && allowed();
+    }),
+  });
 }
 
 export async function publishRelayRecord(
-  port: number, home: string, nonce?: string, managedBy: RelayRecord["managedBy"] = "none",
+  port: number, home: string, nonceOrOwner?: string | RelayOwner, managedBy: RelayRecord["managedBy"] = "none",
 ): Promise<RelayPathResult<RelayRecord>> {
-  const folder = ensureRelayFolder(port, home);
-  if (!folder.ok) return folder;
-  try {
-    const record: RelayRecord = {
-      schemaVersion: 1, port, pid: process.pid, version: SUBSWITCH_VERSION, startedAt: new Date().toISOString(),
-      managedBy, nonce: nonce ?? createRelayNonce(),
-    };
-    return writePrivateRecord(join(folder.value, RECORD_NAME), record);
-  } catch {
-    return err("unsafe_path");
-  }
+  const owner: RelayOwner = typeof nonceOrOwner === "object" ? nonceOrOwner : {
+    pid: process.pid, version: SUBSWITCH_VERSION, startedAt: new Date().toISOString(),
+    managedBy, nonce: nonceOrOwner ?? createRelayNonce(),
+  };
+  const staged = await stageRelayRecord(port, home, owner);
+  if (!staged.ok) return staged;
+  const published = staged.value.publish();
+  await staged.value.discard();
+  return published.ok ? ok({ ...owner, schemaVersion: 1, port }) : published;
 }
 
 function withPrivateReader<T>(path: string, read: (fd: number, size: number) => RelayPathResult<T>): RelayPathResult<T | undefined> {
@@ -200,11 +228,15 @@ function readRecordAt(path: string, port: number): RelayPathResult<RelayRecord |
   });
 }
 
-export function readRelayRecord(port: number, home: string): RelayPathResult<RelayRecord | undefined> {
+/** Use from the relay itself. Unlike the external reader, this permits its own pid. */
+export function readRelayRecordForOwner(port: number, home: string): RelayPathResult<RelayRecord | undefined> {
   const folder = checkFolder(port, home, false);
   if (!folder.ok) return folder;
-  if (folder.value === undefined) return ok(undefined);
-  const result = readRecordAt(join(folder.value, RECORD_NAME), port);
+  return folder.value === undefined ? ok(undefined) : readRecordAt(join(folder.value, RECORD_NAME), port);
+}
+
+export function readRelayRecord(port: number, home: string): RelayPathResult<RelayRecord | undefined> {
+  const result = readRelayRecordForOwner(port, home);
   return result.ok && result.value?.pid === process.pid ? err("unsafe_path") : result;
 }
 
@@ -232,15 +264,8 @@ export function readStopRequest(
   const folder = checkFolder(port, home, false);
   if (!folder.ok || folder.value === undefined) return folder.ok ? ok(undefined) : folder;
   const path = join(folder.value, STOP_REQUEST_NAME);
-  const result = readStopRequestAt(path);
-  if (!result.ok) {
-    unlinkRecord(path);
-    return result;
-  }
-  if (result.value === undefined) return ok(undefined);
-  const removed = unlinkRecord(path);
-  if (!removed.ok) return removed;
-  if (!removed.value) return ok(undefined);
+  const result = consumeRequest(path, readStopRequestAt);
+  if (!result.ok || result.value === undefined) return result.ok ? ok(undefined) : result;
   const { targetPid: pid, nonce: savedNonce, ...requester } = result.value;
   return ok(pid === targetPid && savedNonce === nonce ? requester : undefined);
 }
@@ -258,6 +283,107 @@ export function removeOwnStopRequest(port: number, home: string, request: StopRe
       saved.requesterPid !== request.requesterPid || saved.requesterPpid !== request.requesterPpid ||
       saved.uid !== request.uid || saved.requestedAt !== request.requestedAt || saved.label !== request.label) return ok(false);
   return unlinkRecord(path);
+}
+
+/** An upgrade can remove the running file; then no path gets the trust below. */
+function runningPath(path: string | undefined): string | undefined {
+  if (path === undefined) return undefined;
+  try {
+    return realpathSync(path);
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveLaunchPath(path: string, uid: number, running: string | undefined): string | undefined {
+  const resolved = realpathSync(path);
+  if (!isLaunchPath(resolved)) return;
+  // A path equal to the real path of a file that this process started from skips
+  // the owner and mode check. This is a path match only, not a file identity check.
+  // Common Node installs (for example a CI tool cache) have writable files.
+  if (resolved === running) return resolved;
+  const stat = lstatSync(resolved);
+  if (stat.isFile() && (stat.uid === uid || stat.uid === 0) && (stat.mode & 0o022) === 0) return resolved;
+}
+
+function resolveHandoverPaths(request: HandoverRequest): RelayPathResult<HandoverRequest> {
+  const uid = process.getuid?.();
+  if (uid === undefined) return err("unsafe_path");
+  try {
+    const execPath = resolveLaunchPath(request.execPath, uid, runningPath(process.execPath));
+    const entry = resolveLaunchPath(request.entry, uid, runningPath(process.argv[1]));
+    return execPath === undefined || entry === undefined ? err("unsafe_path") : ok({ ...request, execPath, entry });
+  } catch {
+    return err("unsafe_path");
+  }
+}
+
+export async function writeHandoverRequest(
+  port: number, home: string, request: HandoverRequest,
+): Promise<Result<HandoverRequest, "invalid_request" | "unsafe_path">> {
+  const parsed = HandoverRequestSchema.safeParse(request);
+  if (!parsed.success || Buffer.byteLength(JSON.stringify(parsed.data)) > RECORD_BYTES) return err("invalid_request");
+  const paths = resolveHandoverPaths(parsed.data);
+  if (!paths.ok) return paths;
+  const folder = ensureRelayFolder(port, home);
+  if (!folder.ok) return folder;
+  return writePrivateRecord(join(folder.value, HANDOVER_REQUEST_NAME), parsed.data);
+}
+
+function readHandoverRequestAt(path: string): RelayPathResult<HandoverRequest | undefined> {
+  return readRecordJson(path, (data) => {
+    const parsed = HandoverRequestSchema.safeParse(data);
+    return parsed.success ? ok(parsed.data) : err("unsafe_path");
+  });
+}
+
+/** Consume once. Only return a fresh request for this relay with safe, resolved launch paths. */
+export function readHandoverRequest(
+  port: number, home: string, targetPid: number, nonce: string, nowMs = Date.now(),
+): RelayPathResult<HandoverRequest | undefined> {
+  const folder = checkFolder(port, home, false);
+  if (!folder.ok || folder.value === undefined) return folder.ok ? ok(undefined) : folder;
+  const result = consumeRequest(join(folder.value, HANDOVER_REQUEST_NAME), readHandoverRequestAt);
+  if (!result.ok || result.value === undefined) return result;
+  const request = result.value;
+  const age = nowMs - Date.parse(request.requestedAt);
+  if (request.targetPid !== targetPid || request.nonce !== nonce || !(age >= 0 && age <= STOP_REQUEST_MAX_AGE_MS)) {
+    return ok(undefined);
+  }
+  return resolveHandoverPaths(request);
+}
+
+function ownHandoverPath(port: number, home: string, request: HandoverRequest): RelayPathResult<string | undefined> {
+  const folder = checkFolder(port, home, false);
+  if (!folder.ok || folder.value === undefined) return folder;
+  const path = join(folder.value, HANDOVER_REQUEST_NAME);
+  const result = readHandoverRequestAt(path);
+  if (!result.ok) return result;
+  return ok(isDeepStrictEqual(result.value, request) ? path : undefined);
+}
+
+/** Another restart can replace the request while this caller waits for health. */
+export function ownsHandoverRequest(port: number, home: string, request: HandoverRequest): boolean {
+  const own = ownHandoverPath(port, home, request);
+  return own.ok && own.value !== undefined && resolveHandoverPaths(request).ok;
+}
+
+export function removeOwnHandoverRequest(port: number, home: string, request: HandoverRequest): RelayPathResult<boolean> {
+  const own = ownHandoverPath(port, home, request);
+  if (!own.ok) return own;
+  return own.value === undefined ? ok(false) : unlinkRecord(own.value);
+}
+
+function consumeRequest<T>(path: string, read: (path: string) => RelayPathResult<T | undefined>): RelayPathResult<T | undefined> {
+  const result = read(path);
+  if (!result.ok) {
+    unlinkRecord(path);
+    return result;
+  }
+  if (result.value === undefined) return result;
+  const removed = unlinkRecord(path);
+  if (!removed.ok) return removed;
+  return removed.value ? result : ok(undefined);
 }
 
 function unlinkRecord(path: string): RelayPathResult<boolean> {
@@ -361,7 +487,7 @@ export async function classifyRelay(port: number, deps: ClassifyRelayDeps): Prom
   if (health?.pid !== record.pid || health.nonce !== record.nonce || !(deps.isAlive ?? relayPidIsAlive)(record.pid)) {
     return { kind: "unverified", reason: "identity_mismatch", record };
   }
-  return { kind: "verified", record, version: health.version };
+  return { kind: "verified", record, version: health.version, capabilities: { handover: health.handover === 1 } };
 }
 
 /** The caller owns the returned descriptor. */

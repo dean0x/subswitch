@@ -113,9 +113,13 @@ const publish = async (
   }
 };
 
-/** Call once at startup, before this relay accepts requests on its port. */
+/** Prepare folders at Cursor startup. The sweep does not apply to per-workspace cleanup. */
 export const prepareCursorWorkspaces = async (
-  stateDir: string, port: number, options: { readonly entryPath?: string; readonly onCleanupFault?: () => void } = {},
+  stateDir: string, port: number, options: {
+    readonly entryPath?: string;
+    readonly onCleanupFault?: () => void;
+    readonly sweep?: () => boolean;
+  } = {},
 ) => {
   const folders = await prepareCursorFolders(stateDir, port);
   if (!folders.ok) return folders;
@@ -128,10 +132,19 @@ export const prepareCursorWorkspaces = async (
   const entryPath = options.entryPath ?? DEFAULT_ENTRY;
   try {
     if (!await ensureFolder(workspaceRoot) || !await ensureFolder(workspacePort)) return unsafe;
-    const stale = await sweepTargets(workspacePort, () => true);
-    const configs = await sweepTargets(configPort, (name) => UUID.test(name));
-    if (stale === undefined || configs === undefined) return unsafe;
-    for (const target of [...stale, ...configs]) await rm(target, { recursive: true, force: true });
+    const sweep = options.sweep ?? (() => true);
+    if (sweep()) {
+      const stale = await sweepTargets(workspacePort, () => true);
+      const configs = await sweepTargets(configPort, (name) => UUID.test(name));
+      // Handover can start during the scan or between removals.
+      if (sweep()) {
+        if (stale === undefined || configs === undefined) return unsafe;
+        for (const target of [...stale, ...configs]) {
+          if (!sweep()) break;
+          await rm(target, { recursive: true, force: true });
+        }
+      }
+    }
   } catch {
     return unsafe;
   }

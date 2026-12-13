@@ -6,9 +6,9 @@ import { homedir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { createColors } from "picocolors";
-import { type Config, type LoadConfigResult, aliasesByProvider, enumerateDestinations, loadConfig, providerConfigFor, providerState, resolveConfigCandidates, DEFAULT_PORT } from "./config.js";
+import { type Config, type LoadConfigResult, aliasesByProvider, enumerateDestinations, loadConfig, providerState, resolveConfigCandidates, DEFAULT_PORT } from "./config.js";
 import { prepareConfigReload, type ConfigReloadSource, type PreparedConfigReload } from "./config-reload.js";
-import { cursorPolicy, formatProviderBanner, formatRedirectBanner, modelProviderRows, modelRedirectRows } from "./cli-report.js";
+import { cursorPolicy, formatServeProviderBanner, formatRedirectBanner, modelProviderRows, modelRedirectRows } from "./cli-report.js";
 import { liveCursorCommandDeps, liveDoctorJsonDeps, liveGeminiDeps, liveKimiStoreDeps, liveTogetherKeyReaderDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
 import { CURSOR_ERRORS } from "./cursor-errors.js";
 import { CURSOR_MODEL_QUALIFIER, cursorBilling, cursorBillingState } from "./cursor-models.js";
@@ -26,26 +26,30 @@ import {
   PortSchema,
   type InitFlags,
 } from "./init.js";
-import { MODEL_REGISTRY, formatModelsReport, buildModelRows, routableModelCount, PROVIDER_IDS } from "./models.js";
+import { MODEL_REGISTRY, formatModelsReport, buildModelRows, PROVIDER_IDS } from "./models.js";
 import { buildPickerCatalog } from "./models-catalog.js";
 import { resolveColorEnabled } from "./tty.js";
 import { SUBSWITCH_NAME, SUBSWITCH_VERSION } from "./version.js";
 import { claudeModelRows } from "./claude-models.js";
 import { routingDiscovery } from "./routing/routing-discovery.js";
 import { runAction } from "./run-action.js";
-import { publishActionControl } from "./routing/action-control.js";
+import { publishActionControl, removeOwnActionControl } from "./routing/action-control.js";
 import { detachRelay } from "./relay-detach.js";
-import { runLaunchctl, spawnRelay } from "./relay-exec.js";
+import { runLaunchctl, spawnHandoverChild, spawnRelay } from "./relay-exec.js";
+import { createRelayHandover, handoverNow, recoverHandover, stageHandoverPublication, startRelayDrain,
+  takeOverRelay } from "./relay-handover.js";
 import { checkServiceParents, installService, loadServiceConfig, uninstallService, type ServiceDeps } from "./relay-service.js";
-import { createRelayLogger, truncateLaunchdStderr, writeFatalLineSync, writeStopLineSync, type RelayLogMode, type RelayStopFields } from "./relay-log.js";
-import { classifyRelay, createRelayNonce, ensureRelayFolder, publishRelayRecord, readRelayRecord, readStopRequest, relayFolder, removeOwnRelayRecord, requestLoopbackHealth } from "./relay-record.js";
+import { createRelayLogger, truncateLaunchdStderr, writeDrainDeadlineLineSync, writeFatalLineSync, writeStopLineSync, type RelayLogMode, type RelayStopFields } from "./relay-log.js";
+import { classifyRelay, createRelayNonce, ensureRelayFolder, publishRelayRecord, readHandoverRequest, readRelayRecord,
+  readRelayRecordForOwner, readStopRequest, relayFolder, removeOwnRelayRecord, requestLoopbackHealth, STOP_REQUEST_MAX_AGE_MS } from "./relay-record.js";
+import { restartRelay } from "./relay-restart.js";
+import { watchRelaySignals } from "./relay-signals.js";
 import { stopRelay } from "./relay-stop.js";
 import { appendRotatingPrivateFile } from "./private-file.js";
 import { LimitRecorder, limitDirectory, withLimitRecorder, readLimitObservations } from "./limit-recorder.js";
 import { settleNativeRefreshes } from "./native-auth-coordination.js";
 
 const SHUTDOWN_GRACE_MS = 5000;
-const STOP_REQUEST_MAX_AGE_MS = 40_000;
 // Allow at least the full Kimi renewal deadline (20 s), including write-back.
 const NATIVE_REFRESH_SHUTDOWN_MS = 25_000;
 
@@ -75,6 +79,7 @@ Usage: subswitch [command] [flags]
 Commands:
   serve     Start the proxy (default command)
   stop      Stop a verified local relay
+  restart   Hand over the port to this version of subswitch
   service install     Install the macOS login service
   service uninstall   Remove the macOS login service
   doctor    Check config, subscription auth, and network reachability
@@ -101,6 +106,11 @@ Flags (serve):
 Flags (stop):
       --port <n>   Select the relay port (default: user config port or ${DEFAULT_PORT})
       --by <label> Add a label to the stop request (1 to 32 lowercase letters,
+                   digits, dots, underscores or dashes)
+
+Flags (restart):
+      --port <n>   Select the relay port (default: user config port or ${DEFAULT_PORT})
+      --by <label> Add a label to the restart request (1 to 32 lowercase letters,
                    digits, dots, underscores or dashes)
 
 Flags (service install):
@@ -143,8 +153,9 @@ Environment:
 type CliCommand =
   | { readonly kind: "help" }
   | { readonly kind: "version" }
-  | { readonly kind: "serve"; readonly verbose: boolean; readonly quiet: boolean; readonly detach: boolean; readonly port?: string }
-  | { readonly kind: "stop"; readonly port?: string; readonly label?: string }
+  | { readonly kind: "serve"; readonly verbose: boolean; readonly quiet: boolean; readonly detach: boolean;
+      readonly takeover: boolean; readonly port?: string }
+  | { readonly kind: "stop" | "restart"; readonly port?: string; readonly label?: string }
   | { readonly kind: "service"; readonly action: "install"; readonly port?: string; readonly configPath?: string }
   | { readonly kind: "service"; readonly action: "uninstall" }
   | { readonly kind: "doctor"; readonly client: Client; readonly json: boolean }
@@ -155,8 +166,8 @@ type CliCommand =
 
 // Flag sets per command — used for per-command validation (A3.19)
 const GLOBAL_FLAGS = new Set(["help", "version"]);
-const SERVE_FLAGS = new Set(["verbose", "quiet", "port", "detach"]);
-const STOP_FLAGS = new Set(["by", "port"]);
+const SERVE_FLAGS = new Set(["verbose", "quiet", "port", "detach", "takeover"]);
+const RELAY_CONTROL_FLAGS = new Set(["by", "port"]);
 const SERVICE_INSTALL_FLAGS = new Set(["port", "config"]);
 const SERVICE_UNINSTALL_FLAGS = new Set<string>();
 const DOCTOR_FLAGS = new Set(["client", "json"]);
@@ -188,6 +199,7 @@ const parseCliArgs = (argv: string[]): { ok: true; value: CliCommand } | { ok: f
         verbose:           { type: "boolean" },
         quiet:             { type: "boolean" },
         detach:            { type: "boolean" },
+        takeover:          { type: "boolean" },
         // init flags
         yes:               { type: "boolean", short: "y" },
         "dry-run":         { type: "boolean" },
@@ -218,8 +230,9 @@ const parseCliArgs = (argv: string[]): { ok: true; value: CliCommand } | { ok: f
     const client = parseClientSelection(values.client ?? (command === "doctor" ? "all" : "claude-code"));
     if (!client) return { ok: false, error: { message: `client must be ${CLIENT_IDS.join(", ")}, or all` } };
 
+    const relayControl = command === "stop" || command === "restart";
     // Unknown command
-    if (command !== "serve" && command !== "stop" && command !== "service" && command !== "doctor" && command !== "init" && command !== "models" && command !== "limits") {
+    if (command !== "serve" && !relayControl && command !== "service" && command !== "doctor" && command !== "init" && command !== "models" && command !== "limits") {
       return {
         ok: false,
         error: { message: `unknown command "${command}" — run \`subswitch --help\` for usage` },
@@ -235,8 +248,8 @@ const parseCliArgs = (argv: string[]): { ok: true; value: CliCommand } | { ok: f
     let allowedFlags: Set<string>;
     if (command === "serve") {
       allowedFlags = SERVE_FLAGS;
-    } else if (command === "stop") {
-      allowedFlags = STOP_FLAGS;
+    } else if (relayControl) {
+      allowedFlags = RELAY_CONTROL_FLAGS;
     } else if (command === "service") {
       allowedFlags = serviceAction === "install" ? SERVICE_INSTALL_FLAGS : SERVICE_UNINSTALL_FLAGS;
     } else if (command === "doctor") {
@@ -250,7 +263,7 @@ const parseCliArgs = (argv: string[]): { ok: true; value: CliCommand } | { ok: f
     }
 
     if (tokens !== undefined) {
-      let sawStopLabel = false;
+      let sawRelayLabel = false;
       for (const token of tokens) {
         if (token.kind !== "option") continue;
         const flagName = token.name;
@@ -263,16 +276,16 @@ const parseCliArgs = (argv: string[]): { ok: true; value: CliCommand } | { ok: f
             },
           };
         }
-        if (command === "stop" && flagName === "by") {
-          if (sawStopLabel) return { ok: false, error: { message: "stop accepts --by only once" } };
-          sawStopLabel = true;
+        if (relayControl && flagName === "by") {
+          if (sawRelayLabel) return { ok: false, error: { message: `${command} accepts --by only once` } };
+          sawRelayLabel = true;
         }
       }
     }
 
-    if (command === "stop") {
-      if (positionals.length > 1) return { ok: false, error: { message: "stop does not take positional arguments" } };
-      return { ok: true, value: { kind: "stop",
+    if (relayControl) {
+      if (positionals.length > 1) return { ok: false, error: { message: `${command} does not take positional arguments` } };
+      return { ok: true, value: { kind: command,
         ...(values.port === undefined ? {} : { port: values.port }),
         ...(values.by === undefined ? {} : { label: values.by }),
       } };
@@ -312,6 +325,7 @@ const parseCliArgs = (argv: string[]): { ok: true; value: CliCommand } | { ok: f
           verbose: values.verbose === true,
           quiet: values.quiet === true,
           detach: values.detach === true,
+          takeover: values.takeover === true,
           ...(typeof values.port === "string" ? { port: values.port } : {}),
         },
       };
@@ -377,6 +391,7 @@ const serve = async (
   quiet: boolean,
   mode: RelayLogMode,
   portStr?: string,
+  takeover = false,
 ): Promise<void> => {
   const { config, configPath, fileFound } = reload.initial;
 
@@ -420,18 +435,71 @@ const serve = async (
     return;
   }
   const deps = depsResult.value;
+  if (takeover) deps.disableCursorSweep();
   let ready = false;
   const server = createProxyServer({ ...deps, identity: { pid, nonce }, healthReady: () => ready }, deps.watchConfig(reload));
-  const listenResult = await listenServer(server, effectiveConfig.port, "127.0.0.1");
-  if (!listenResult.ok) {
-    if (listenResult.error.code === "EADDRINUSE") {
-      fail(`port ${effectiveConfig.port} already in use — is another subswitch running?`);
-    } else {
-      fail(`failed to start: ${listenResult.error.message}`);
+  const clock = {
+    now: handoverNow,
+    after(ms: number, run: () => void) {
+      const timer = setTimeout(run, ms);
+      return () => clearTimeout(timer);
+    },
+  };
+  const drain = (): void => startRelayDrain({ clock, server,
+    finish: async () => {
+      const providersClosed = deps.shutdownProviders();
+      server.closeUpstreamConnections();
+      await Promise.all([providersClosed, recorder?.flush(), relayLog.flush(), settleNativeRefreshes(NATIVE_REFRESH_SHUTDOWN_MS)]);
+    },
+    logDeadline: (count) => {
+      const folder = ensureRelayFolder(effectivePort, home);
+      if (folder.ok) writeDrainDeadlineLineSync(folder.value, count);
+    },
+    exit: (code) => process.exit(code),
+  });
+  const capability = effectiveConfig.configVersion === 2 ? deps.sharedRouting?.actions.capability : undefined;
+  const watchSignals = () => watchRelaySignals((signal, run) => process.on(signal, run), process.platform, Date.now);
+  const earlySignals = takeover ? watchSignals() : undefined;
+  let published;
+  if (takeover) {
+    const owner = { schemaVersion: 1, port: effectivePort, pid, nonce, version: SUBSWITCH_VERSION,
+      startedAt: new Date().toISOString(), managedBy: "none" } as const;
+    const parentPid = process.ppid;
+    published = await takeOverRelay({ owner, parentPid, capability: capability ?? null, clock, drain,
+      observe(receive, lost) {
+        process.on("message", receive).once("disconnect", lost);
+        return () => { process.off("message", receive).off("disconnect", lost); };
+      },
+      send(message) { process.send?.(message, (error) => { if (error && process.connected) process.disconnect?.(); }); },
+      disconnect() { if (process.connected) process.disconnect?.(); },
+      async listen(handle) {
+        const listened = await listenServer(server, handle);
+        if (listened.ok) ready = true;
+        return listened;
+      },
+      readOwner: () => readRelayRecordForOwner(effectivePort, home),
+      parentDead: () => {
+        try { process.kill(parentPid, 0); return false; }
+        catch (cause) { return cause instanceof Error && "code" in cause && cause.code === "ESRCH"; }
+      },
+      recover: (parent, allowed) => recoverHandover(home, parent, owner, capability ?? null, allowed),
+    });
+    if (!published.ok) {
+      if (published.error === "refused") fail("relay takeover refused");
+      return;
     }
-    return;
+  } else {
+    const listenResult = await listenServer(server, effectiveConfig.port, "127.0.0.1");
+    if (!listenResult.ok) {
+      if (listenResult.error.code === "EADDRINUSE") {
+        fail(`port ${effectiveConfig.port} already in use — is another subswitch running?`);
+      } else {
+        fail(`failed to start: ${listenResult.error.message}`);
+      }
+      return;
+    }
+    published = await publishRelayRecord(effectivePort, home, nonce, mode === "launchd" ? "launchd" : "none");
   }
-  const published = await publishRelayRecord(effectivePort, home, nonce, mode === "launchd" ? "launchd" : "none");
   if (!published.ok) {
     if (mode !== "foreground") {
       await deps.shutdownProviders();
@@ -452,6 +520,7 @@ const serve = async (
   let stop: Omit<RelayStopFields, "pid" | "exitCode"> | undefined;
   process.once("exit", (exitCode) => {
     removeRelayRecordOnce();
+    if (takeover && capability !== undefined) removeOwnActionControl(effectivePort, { pid, capability });
     const folder = ensureRelayFolder(effectivePort, home);
     writeStopLineSync(folder.ok ? folder.value : undefined, { pid, exitCode, ...stop }, mode === "foreground");
   });
@@ -462,12 +531,21 @@ const serve = async (
   deps.logger.log("info", "relay_started", { pid, version: SUBSWITCH_VERSION });
 
   let removeActionControl: (() => Promise<void>) | undefined;
-  if (effectiveConfig.configVersion === 2 && deps.sharedRouting) {
-    try { removeActionControl = await publishActionControl(effectiveConfig.port, deps.sharedRouting.actions.capability); }
+  if (!takeover && capability !== undefined) {
+    try { removeActionControl = await publishActionControl(effectivePort, capability); }
     catch (error) { removeRelayRecordOnce(); await deps.shutdownProviders(); server.close(); throw error; }
   }
-  const shutdown = (signal: NonNullable<RelayStopFields["signal"]>): void => {
-    const signalAt = Date.now();
+  const owner = published.ok ? published.value : undefined;
+  const handover = owner !== undefined ? createRelayHandover({
+    owner, clock, listener: server, drain,
+    readRequest: () => readHandoverRequest(effectivePort, home, pid, nonce),
+    spawn: (request) => spawnHandoverChild(request, effectivePort, home, process),
+    disableCursorSweep: deps.disableCursorSweep,
+    log: (event) => deps.logger.log("warn", event),
+    stage: (next, childCapability) => stageHandoverPublication(home, owner, next,
+      capability === undefined ? undefined : { pid, capability }, childCapability),
+  }) : undefined;
+  const shutdown = (signal: NonNullable<RelayStopFields["signal"]>, signalAt: number): void => {
     const request = readStopRequest(effectivePort, home, pid, nonce);
     if (stop !== undefined) return;
     stop = { signal };
@@ -490,9 +568,17 @@ const serve = async (
     });
     setTimeout(() => { void exitAfterRenewals(1); }, SHUTDOWN_GRACE_MS).unref();
   };
-  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
-    process.on(signal, () => shutdown(signal));
-  }
+  const activateSignals = earlySignals ?? watchSignals();
+  activateSignals((signal, at) => {
+    if (signal === "SIGUSR2") {
+      if (handover === undefined) deps.logger.log("warn", "handover_refused");
+      else handover.start();
+    } else if (handover === undefined || stop !== undefined) {
+      // Once shutdown starts, later signals still consume their stop requests.
+      shutdown(signal, at);
+    } else handover.stop(() => shutdown(signal, at));
+  });
+  if (stop !== undefined) return;
   ready = true;
 
   deps.logger.log("info", "config_loaded", {
@@ -504,10 +590,7 @@ const serve = async (
 
   // Human-readable ready banner.
   errOut(`\nsubswitch ready — http://127.0.0.1:${effectiveConfig.port}`);
-  for (const id of PROVIDER_IDS) {
-    const modelCount = routableModelCount(MODEL_REGISTRY, id);
-    errOut(formatProviderBanner(id, modelCount, providerConfigFor(effectiveConfig, id)));
-  }
+  for (const id of PROVIDER_IDS) errOut(formatServeProviderBanner(effectiveConfig, id));
   for (const entry of deps.modelRedirects.rules) errOut(formatRedirectBanner(entry));
   if (effectiveConfig.codexIngress.enabled) {
     errOut(effectiveConfig.codexIngress.claude.enabled ? "  codex ingress  OpenAI passthrough + Claude model routing (HTTP/WebSocket)" :
@@ -779,6 +862,15 @@ const main = async (): Promise<void> => {
         fail("SUBSWITCH_MANAGED_BY must be unset, detach or launchd");
         return;
       }
+      if (command.takeover && (!process.connected || process.send === undefined)) {
+        fail("takeover requires an IPC channel");
+        return;
+      }
+      if (command.takeover && (command.detach || managedBy === "launchd" || command.port === undefined)) {
+        fail("takeover requires --port and cannot use detach or launchd");
+        process.disconnect?.();
+        return;
+      }
       if (command.detach) {
         process.exitCode = await detachRelay({
           platform: process.platform, home: homedir(),
@@ -799,12 +891,22 @@ const main = async (): Promise<void> => {
         fail(reload.error.message);
         return;
       }
-      await serve(reload.value, command.verbose, command.quiet, managedBy ?? "foreground", command.port);
+      await serve(reload.value, command.verbose, command.quiet, managedBy ?? "foreground", command.port, command.takeover);
       return;
     }
 
     case "stop":
       process.exitCode = await runStop(homedir(), process.getuid?.(), command.port, command.label);
+      return;
+
+    case "restart":
+      process.exitCode = await restartRelay({
+        home: homedir(), port: command.port, pid: process.pid, version: SUBSWITCH_VERSION,
+        execPath: process.execPath, entry: process.argv[1],
+        ...(command.label === undefined ? {} : { label: command.label }),
+        kill: (pid, signal) => process.kill(pid, signal), requestHealth: requestLoopbackHealth,
+        clock: { now: Date.now, monotonic: () => performance.now() }, sleep, loadConfig, out, errOut,
+      });
       return;
 
     case "service": {

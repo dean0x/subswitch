@@ -46,9 +46,16 @@ The CLI is not a plain model API. It has its own tools, its own chat store and i
 
 Requests flow: resolver (`src/models.ts`) -> request gate (`src/server.ts`) -> `createCursorLeg` (`src/cursor-leg.ts`) -> `CursorRunner` (`src/cursor-runner.ts`) -> CLI child -> `src/cursor-stream.ts` -> reply.
 
-Routing. The `cursor:` qualifier uses only Cursor aliases and follows one alias. `composer` and `grok` also route bare. Registry names and legacy aliases keep priority. A family selects its newest verified included version. The request handler maps the version to a declared CLI ID by effort. An exact CLI ID does not use the effort map. A bad ID gets the fixed `bad_id` reply.
+Routing. The `cursor:` qualifier uses only Cursor aliases and follows one alias. `composer` and `grok` also route bare.
+Registry names and legacy aliases keep priority. If a family has a verified included version, it selects the newest such version.
+The request handler maps the version to a declared CLI ID by effort. An exact CLI ID does not use the effort map.
+A bad ID gets the fixed `bad_id` reply.
 
-Billing. `cursorBilling` checks the final CLI ID. Only Composer and Grok have included rows. The compiled Claude, GPT and Gemini rows are paid only. Verified paid IDs need `providers.cursor.allowPaidModels: true`. Unknown or unverified IDs always get `not_in_pool`.
+Billing. `cursorBilling` checks the final CLI ID. Only Composer and Grok have included rows.
+The compiled Claude, GPT and Gemini rows are paid only. Verified paid IDs need `providers.cursor.allowPaidModels: true`.
+A paid-only family name gets a local 400 before the relay starts the CLI.
+If paid models are off, the reply names the paid setting. If paid models are on, the reply asks for a version or CLI ID.
+Unknown or unverified IDs get a local 400. The reply states that the model has no verified billing.
 
 The final CLI ID goes into the history hash and the CLI arguments. An effort change that selects a different ID cannot resume the prior chat.
 

@@ -1,6 +1,7 @@
 import {
-  closeSync, constants, fstatSync, lstatSync, openSync, writeSync, type Stats,
+  closeSync, constants, fstatSync, lstatSync, openSync, renameSync, writeSync, type Stats,
 } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { lstat, mkdir, open, rename, unlink } from "node:fs/promises";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { err, ok, type Result } from "./result.js";
@@ -39,6 +40,51 @@ function pathAt(target: PrivateFilePath, index: number): string {
 function assertPrivateFolder(stat: Stats): void {
   if (!isPrivateFolder(stat) || (stat.mode & 0o7777) !== DIRECTORY_MODE) {
     throw new Error("unsafe_private_directory");
+  }
+}
+
+export interface StagedPrivateWrite<E = "unsafe_path"> {
+  publish(allowed?: () => boolean): Result<void, E>;
+  discard(): Promise<void>;
+}
+
+/** Sync the contents before publish. Check the guard in the same turn as the rename. */
+export async function stagePrivateWrite<E>(path: string, contents: string, failure: (cause?: unknown) => E): Promise<Result<StagedPrivateWrite<E>, E>> {
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  let created = false;
+  const discard = async (): Promise<void> => {
+    if (created) await unlink(temporary).catch(() => undefined);
+  };
+  try {
+    const file = await open(temporary, "wx", FILE_MODE);
+    created = true;
+    let staged: Stats;
+    try {
+      await file.writeFile(contents);
+      await file.sync();
+      staged = await file.stat();
+    } finally {
+      await file.close();
+    }
+    return ok({
+      publish(allowed = () => true) {
+        try {
+          if (!created) return err(failure());
+          const current = lstatSync(temporary);
+          if (!isPrivateFile(current) || current.dev !== staged.dev || current.ino !== staged.ino ||
+              current.size !== staged.size || current.ctimeMs !== staged.ctimeMs || !allowed()) return err(failure());
+          renameSync(temporary, path);
+          created = false;
+          return ok(undefined);
+        } catch (cause) {
+          return err(failure(cause));
+        }
+      },
+      discard,
+    });
+  } catch (cause) {
+    await discard();
+    return err(failure(cause));
   }
 }
 

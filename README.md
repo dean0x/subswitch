@@ -284,7 +284,8 @@ Run the command for your provider in your own terminal:
 | Cursor | `agent login` |
 
 After you sign in again, retry the request. The next request can use the new sign-in without a relay restart.
-For Gemini, a persistent Keychain refusal or account block still requires a restart.
+For Gemini, a persistent Keychain refusal or account block still requires a new relay process.
+[Stop and start the relay](#stop-a-relay) if it already runs this version.
 An HTTP 401 from a setup call or a token service does not qualify.
 An HTTP 403 from the model call does not cause a switch. The relay never switches after it starts the client reply.
 Only complete Claude Code `/v1/messages` requests within `limits.maxBufferedBodyBytes` can switch.
@@ -371,6 +372,7 @@ Usage: subswitch [command] [flags]
 Commands:
   serve     Start the proxy (default command)
   stop      Stop a verified local relay
+  restart   Hand over the port to this version of subswitch
   service install     Install the macOS login service
   service uninstall   Remove the macOS login service
   doctor    Check config, subscription auth, and network reachability
@@ -397,6 +399,11 @@ Flags (serve):
 Flags (stop):
       --port <n>   Select the relay port (default: user config port or 4141)
       --by <label> Add a label to the stop request (1 to 32 lowercase letters,
+                   digits, dots, underscores or dashes)
+
+Flags (restart):
+      --port <n>   Select the relay port (default: user config port or 4141)
+      --by <label> Add a label to the restart request (1 to 32 lowercase letters,
                    digits, dots, underscores or dashes)
 
 Flags (service install):
@@ -435,7 +442,7 @@ Environment:
 
 **Exit codes:**
 
-Detach and stop check the PID and nonce in the relay's health response against its record.
+Detach, stop and restart check the PID and nonce in the relay's health response against its record.
 To verify a relay, they also require a live record PID.
 Health reports `inFlight`, the number of active requests outside `/__subswitch/`.
 A 0.14.0 CLI cannot verify a 0.15.0 relay and refuses to stop it. Use the 0.15.0 CLI to stop that relay.
@@ -458,6 +465,10 @@ A 0.14.0 CLI cannot verify a 0.15.0 relay and refuses to stop it. Use the 0.15.0
 | `stop` | The relay is legacy or uses launchd, a different listener uses the port, or the relay changes before the signal. | 1 |
 | `stop` | The record is unreadable, or an unanswered probe does not let the command confirm that the relay is absent. | 1 |
 | `stop` | Invalid arguments, unavailable requester data, a request, signal or PID check error, or a stop wait timeout. | 1 |
+| `restart` | The new relay is ready (`done`), or the selected relay already runs this version (`already_current`). | 0 |
+| `restart` | The command fails. Stderr includes the boot log tail if available for a handover failure. | 1 |
+| `restart` | The verified relay has no handover capability. | 3 |
+| `restart` | No relay, a legacy, foreign, unverified or launchd relay, or an identity change before the signal. | 4 |
 | `service install` | The command writes and loads the plist and finds a verified launchd relay. | 0 |
 | `service install` | The command cannot complete the install. | 1 |
 | `service uninstall` | No service exists, or the command unloads the service and removes its plist. | 0 |
@@ -534,6 +545,7 @@ On success with a verified relay, stdout contains only the PID and a newline.
 If another verified relay starts first, detach can print that relay's PID.
 If the version differs, stderr also shows a notice.
 For a legacy relay without the service plist, stderr asks you to restart it to get the PID.
+Stop that relay by its original method, then start it again. `subswitch restart` does not support a legacy relay.
 
 On failure, stderr shows one of the reason codes above or a CLI error message.
 After a child exit, stderr can also show a line from `boot.log`.
@@ -556,6 +568,29 @@ The command waits up to 35 seconds for the relay to exit. It does not send a sec
 `stop` reports an idle port only if the connection is refused.
 If the recorded PID is absent and the health probe times out, exit code 0 does not mean the port is idle.
 To stop a login service relay, use `subswitch service uninstall` instead.
+
+### Restart a relay
+
+Use `subswitch restart [--port N] [--by label]` to hand the port to the version of Subswitch you invoke.
+Without `--port`, restart follows the same port selection rules as stop.
+New connections can continue during the handover.
+The old relay lets open requests finish for up to 900 seconds. It cuts any stream still open at that limit.
+The old relay has up to 30 more seconds to close its resources before it exits.
+An idle keep-alive connection can stay with the old relay for up to 300 seconds.
+
+The command waits up to 35 seconds for the new record and health to agree.
+On success, stdout has one JSON line with `result`, `pid`, `version`, `previousPid` and `previousVersion`.
+If the relay already runs this version, the command reports `already_current` and does not replace it.
+
+The old relay keeps the port if the handover fails before the new relay takes ownership.
+A stop signal before the new relay takes ownership cancels the handover. The old relay stops after the new relay exits.
+After the new relay takes ownership, the old relay ignores stop signals. It exits when its drain ends.
+If the new relay exits after it takes ownership, start a relay again.
+For a 0.14.0 relay, the command gives a hint only. Restart when no session is busy.
+For a relay that launchd manages, use the [service restart command](#macos-login-service).
+
+A restart does not move open Cursor chats. A Cursor tool result for the old chat gets HTTP 400 from the new relay.
+Start a new chat, or use `/compact`.
 
 ### macOS login service
 
@@ -582,7 +617,7 @@ For Together requests, use the [Keychain item](#together-key), not `TOGETHER_API
 The service does not use your shell's `PATH`. For Cursor, set `providers.cursor.binaryPath`
 to the absolute path of the CLI if the service cannot find it.
 
-To restart the installed service, run:
+`subswitch restart` does not restart the installed service. To restart it, run:
 
 ```sh
 launchctl kickstart -k "gui/$(id -u)/com.subswitch.relay"
@@ -743,7 +778,8 @@ security add-generic-password -s "Subswitch Together API key" -a subswitch -w
 - For other relays, a set `TOGETHER_API_KEY` takes precedence, even if its value is malformed.
 - Each Together handler reads the key on its first request and keeps it in memory.
   If a reload changes the Together settings, the new handler reads the key on its first request.
-  To use a new key without a config change, restart the relay.
+  To use a new key without a config change, [stop the relay](#stop-a-relay) and start it again.
+  A handover keeps the old relay's environment.
   For the login service, use the [service restart command](#macos-login-service).
   The Keychain read has a 10 s limit. A failed read is not kept: the next Together
   request tries again, so macOS can ask again.
@@ -906,7 +942,11 @@ simulated Kimi servers. See [Kimi models](#kimi-models) for the live check resul
 3. Set a Claude Code subagent to a Kimi model. For example, use `model: kimi`.
 
 Text `subswitch doctor` checks the Kimi sign-in only with an enabled block.
-Health and the serve banner also report only the configured route.
+Health reports `configured: false` for Kimi, Gemini and Cursor in auto mode or when the route is off.
+For an enabled Kimi block, health checks if the sign-in file exists.
+The serve banner shows `(auto)` for Kimi, Gemini and Cursor without a provider block.
+It shows `(not turned on)` for `enabled: false`. With an enabled block, it shows the host or `Cursor CLI`.
+The Cursor count shows the compiled model versions that the current policy permits.
 If a Claude Code agent selects Gemini, Kimi or Cursor with no provider block, text `doctor` shows an `agent model:` info row.
 This row identifies the provider in auto mode. It does not check the sign-in or cause `doctor` to fail.
 
@@ -943,6 +983,9 @@ This row identifies the provider in auto mode. It does not check the sign-in or 
 - The short name `kimi` selects `k3.1-pro`. The registry marks `k3` and `k3-256k` retired. Exact pins still go to Kimi.
 - The short name `kimi-highspeed` selects `k3.1-pro-highspeed`.
 - `kimi-highspeed` works only on a Kimi plan that includes `k3.1-pro-highspeed`. Other plans get the Kimi refusal.
+- The Kimi route accepts `low`, `high`, and `max` in `output_config.effort`. The Kimi default is `high`.
+  If the effort is unsupported, the relay omits it and logs one `unsupported_effort_dropped` warning.
+  The relay keeps the other `output_config` fields.
 - On 2026-12-06, `k3.1-pro` passed the live check. The test account plan refused `k3.1-pro-highspeed` with a 403 `permission_error`.
   See [Known limitations](#known-limitations) for the earlier `kimi-for-coding` check.
 - SubSwitch sends the request to `<baseUrl>/messages?beta=true`. `count_tokens` gets a
@@ -1046,7 +1089,7 @@ Other programs that run `security` as your user can then also read the item.
 Run one `subswitch serve` process for many sessions. This lets the sessions share the sign-in reads.
 If the sign-in is absent or expired, run `agy`. The next Gemini request checks for the new sign-in without a restart.
 A config reload does not clear a Gemini account block, a persistent Keychain refusal, or the record of recent sign-in refusals.
-This also applies if you turn Gemini off and on again. An account block or persistent Keychain refusal stays until restart.
+This also applies if you turn Gemini off and on again. An account block or persistent Keychain refusal stays until the relay process exits.
 
 ## Cursor (CLI)
 
@@ -1084,13 +1127,15 @@ for the scope of the check.
   Bare `opus`, `sonnet`, `haiku`, `fable`, `best`, `inherit` and `claude-*` go to Anthropic.
   These routes do not change when you turn a provider off.
 - Use `cursor:` before a Cursor version or exact CLI ID. Names are case-sensitive.
-  A family selects its newest verified included version. The paid setting does not change this choice.
+  If a family has a verified included version, it selects the newest such version.
+  The paid option does not change this choice.
 - Use `output_config.effort` to select `low`, `medium`, `high`, `xhigh`, or `max`, if the version supports it.
   For example, `cursor:grok-4.6` with `medium` sends `cursor-grok-4.6-medium` to the CLI.
   If a version does not support the requested effort, Subswitch uses the default.
   An exact effort ID, such as `cursor:grok-4.7-high`, ignores the request effort.
 - To use a verified paid model, set `providers.cursor.allowPaidModels` to `true` and select a specific version or CLI ID.
   For example, select `cursor:claude-opus-5-5-high` for a paid Opus pin.
+  A paid-only family name such as `cursor:opus` does not select a version.
   Subswitch refuses unknown and unverified IDs, even when the paid setting is `true`.
 - `subswitch models` shows verified base-pool and allowed paid CLI IDs in separate groups.
   The relay does not request the catalog for each turn.
@@ -1125,9 +1170,9 @@ resume continues after the last assistant turn. The messages of a turn join in o
 one prompt, so later system text reaches the Cursor CLI as prompt text. A resume must match the stored history, system
 text, tool list, and any pending tool calls. A restart, eviction, cancel, rewind,
 `max_tokens` stop, or `/model` switch ends the Cursor chat. If an effort change selects
-another CLI ID, start a fresh chat. If a session cannot resume,
-start a new session, or use `/compact`. SubSwitch does not replay the full conversation
-into a new Cursor chat.
+another CLI ID, start a fresh chat. See [Restart a relay](#restart-a-relay) for tool results after a restart.
+If a session cannot resume, start a new session, or use `/compact`.
+SubSwitch does not replay the full conversation into a new Cursor chat.
 
 SubSwitch identifies a Cursor chat by this content only, not by a client session ID.
 Two sessions with the same model, history, system text, and tool list match the same
@@ -1578,6 +1623,8 @@ These keys need a relay restart: `port`, `logLevel`, `configVersion`, `accessPro
 The relay keeps the start values for these keys. After Cursor first starts, its other keys also need a restart.
 If the Codex client ingress is on, a change to `limits.maxBufferedBodyBytes` logs `config_restart_required`.
 The new limit applies to Claude Code requests, but the Codex client ingress keeps its start limit.
+To apply start values with the same Subswitch version, [stop the relay](#stop-a-relay) and start it again.
+A handover keeps the old port. To change ports, stop the old relay and start a relay on the new port.
 
 A rejected reload keeps the last accepted config. See [Log events](#log-events) for the reason codes.
 If the reload would leave more than 32 old provider instances in use or not yet closed, the relay defers it.
@@ -1939,6 +1986,7 @@ It does not read sign-in data, start Cursor, or make network calls. Schemas 1 to
   `modelLine` is the name to put on a Claude Code `model:` line for a picker entry.
   It uses the bare name when that name selects the provider, or a qualified name otherwise.
   Use `picker` to select candidate rows. Not every row is a usable family alias.
+  Kimi rows list the effort values the route accepts and report `defaultEffort: "high"`.
 - `danglingAliases` lists configured aliases whose targets are not in the catalog. They do not add picker rows.
 
 The catalog does not report live access, billing per model, or verification status.
@@ -2025,8 +2073,9 @@ Only the owner can have write access to the folders from the home folder to the 
 | `relay.json` | The relay record. The relay publishes it atomically after it binds the port. |
 | `relay.log` | The active relay log. Each line starts with an ISO 8601 time and has no color codes. |
 | `relay.1.log` to `relay.3.log` | Older logs, from newest to oldest. Normal writes limit each log to 4 MiB. |
-| `boot.log` | Stderr from detached and launchd relays, with the ready banner. |
+| `boot.log` | Stderr from detached, takeover and launchd relays, with the ready banner. |
 | `stop-request.json` | The target, requester, time and optional `--by` label from `subswitch stop`. |
+| `handover-request.json` | The target, requester, time, build paths and optional `--by` label from `subswitch restart`. |
 
 The record fields are `schemaVersion`, `pid`, `port`, `version`, `startedAt`, `managedBy` and `nonce`.
 `schemaVersion` is `1`. `managedBy` is `launchd` for a launchd relay and `none` otherwise.

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter, once } from "node:events";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it } from "node:test";
@@ -100,6 +100,51 @@ function parsed(input: object): LoadConfigResult {
   const result = loadConfig({ configPath: "fixture.json", globalConfigPath: false, env: {}, readFile: () => JSON.stringify(input) });
   assert.ok(result.ok);
   return result.value;
+}
+
+for (const pending of [false, true]) {
+  it(`preserves Cursor workspaces when the sweep stops before a ${pending ? "pending" : "late"} start`, async (t) => {
+    const stateDir = await mkdtemp(join(tmpdir(), "provider-sweep-"));
+    t.after(() => rm(stateDir, { recursive: true, force: true }));
+    const input = new EventEmitter();
+    const config = parsed({ providers: { cursor: pending ? {} : { enabled: false } } });
+    const deps = value(buildTestDeps(config.config, noopLogger, { providerDeps: { cursor: {
+      async prepare() {
+        const resume = pending ? once(input, "resume", { signal: AbortSignal.timeout(3000) }) : undefined;
+        input.emit("prepare");
+        await resume;
+        return ok({ stateDir, runnerFor: () => ({ start: () => err("binary_missing") }) });
+      },
+    } } }));
+    let snapshot = deps.initialSnapshot;
+    const server = createProxyServer(deps, () => snapshot);
+    t.after(async () => {
+      await deps.shutdownProviders();
+      server.close();
+      server.closeAllConnections();
+    });
+    assert.ok((await listenServer(server, 0, "127.0.0.1")).ok);
+    const address = server.address();
+    assert.ok(address && typeof address === "object");
+    assert.notEqual(address.port, 4141);
+    const pair = [join(stateDir, "cursor", String(address.port), "11111111-1111-4111-8111-111111111111"),
+      join(stateDir, "cursor-config", String(address.port), "11111111-1111-4111-8111-111111111111")];
+    for (const path of pair) await mkdir(path, { mode: 0o700, recursive: true });
+    const send = () => fetch(`http://127.0.0.1:${address.port}/v1/messages`, {
+      method: "POST", signal: AbortSignal.timeout(4000), headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "cursor:composer-2.5", max_tokens: 16, messages: [{ role: "user", content: "Fixture." }] }),
+    });
+    const prepared = pending ? once(input, "prepare", { signal: AbortSignal.timeout(3000) }) : undefined;
+    const reply = pending ? send() : undefined;
+    await prepared;
+    deps.disableCursorSweep();
+    if (pending) input.emit("resume");
+    else snapshot = value(deps.buildReloadSnapshot(parsed({ providers: { cursor: {} } }), config, snapshot));
+    const response = await (reply ?? send());
+    assert.equal(response.status, 503);
+    await response.text();
+    for (const path of pair) assert.equal((await lstat(path)).isDirectory(), true);
+  });
 }
 
 it("starts Cursor on the owned port at the first valid request and keeps its record when off", async (t) => {

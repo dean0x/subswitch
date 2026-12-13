@@ -336,8 +336,14 @@ The logger writes `level=<L> event=<E> key=value …` and uses only fields in `F
 
 ## Exit-code Contract
 
-Detach and stop check the PID and nonce in the relay's health response against its record.
+Detach, stop and restart check the PID and nonce in the relay's health response against its record.
 To verify a relay, they also require a live record PID.
+
+`subswitch restart [--port N] [--by label]` requires `handover: 1` in health. It does not signal a launchd relay.
+The old relay lets open requests finish for up to 900 seconds. It cuts any stream still open at that limit.
+The old relay has up to 30 more seconds to close its resources before it exits.
+For a 0.14.0 relay, restart gives a hint only.
+A stop signal before commit cancels the handover. The old relay stops after the new relay exits. After commit, the old relay ignores stop signals until its drain ends.
 
 | Command | Condition | Exit code |
 |---------|-----------|-----------|
@@ -357,6 +363,10 @@ To verify a relay, they also require a live record PID.
 | `stop` | The relay is legacy or uses launchd, a different listener uses the port, or the relay changes before the signal. | 1 |
 | `stop` | The record is unreadable, or an unanswered probe does not let the command confirm that the relay is absent. | 1 |
 | `stop` | Invalid arguments, unavailable requester data, a request, signal or PID check error, or a stop wait timeout. | 1 |
+| `restart` | The new relay is ready (`done`), or the selected relay already runs this version (`already_current`). | 0 |
+| `restart` | The command fails. Stderr includes the boot log tail if available for a handover failure. | 1 |
+| `restart` | The verified relay has no handover capability. | 3 |
+| `restart` | No relay, a legacy, foreign, unverified or launchd relay, or an identity change before the signal. | 4 |
 | `service install` | The command writes and loads the plist and finds a verified launchd relay. | 0 |
 | `service install` | The command cannot complete the install. | 1 |
 | `service uninstall` | No service exists, or the command unloads the service and removes its plist. | 0 |
@@ -399,7 +409,11 @@ To verify a relay, they also require a live record PID.
 
 **KB-INV-3 — The doctor auth line is filtered where it is written.** The loop over `PROVIDER_IDS` in `src/doctor.ts` calls `io.write(redactCredentials(line))` for every provider auth result line. The inspectors do not filter their own lines. The filter matches the same exact values and Bearer and JWT patterns as the error render site (see the scrub scope above).
 
-**KB-INV-4, KB-INV-5, KB-AP-1 — The serve banner marks a provider without its block.** In `src/cli.ts`, the banner row of an inactive provider ends with `(not turned on)` and names no host. An active provider shows its host from `BANNER_HOST`. Health reports `configured: false` for an inactive provider and does not stat its file. Codex and Together are always active, so their rows do not change. `buildDeps` builds the Kimi provider only when `optedIn` is true, so doctor, banner, health and the server agree on one answer.
+**KB-INV-4, KB-INV-5, KB-AP-1 — The serve banner separates auto, off and configured states.**
+For Kimi, Gemini and Cursor, auto shows `(auto)` and off shows `(not turned on)`. Neither state shows a host.
+A configured row shows its host or `Cursor CLI`. The Cursor count uses compiled versions that the policy permits.
+Health reports `configured: false` in auto and off mode and does not check the sign-in file.
+Codex and Together always show their hosts.
 
 **KB-INV-6, KB-INV-7 — One row, three read-only facts.** The Kimi doctor line goes through `redactCredentials` at the write site like every provider line (see KB-INV-3). A project config can not set the Kimi block, because the block turns on a sign-in route; see the config precedence section below.
 
@@ -456,6 +470,7 @@ To verify a relay, they also require a live record PID.
 
 - `src/tty.ts` — `resolveColorEnabled(env, isTTY)` — single color-enable source of truth
 - `src/cli.ts` — Binary entry point; `parseCliArgs` → `CliCommand` union; exhaustive switch with `never` guard
+- `src/relay-signals.ts` — `watchRelaySignals` with injected registration: a takeover child queues one signal until activation; a stop replaces a queued restart, never the reverse; SIGUSR2 with no handover logs `handover_refused`
 - `src/config.ts` — `detectConfiguredProviders` (raw block check), `providerState` (configured, auto or off), `optedIn`, `ProviderRuntimeConfig.active`, `kimiCredentialFor`; `FileConfig`/`Config` split; `z.strictObject` for all top-level sub-schemas; `isLoopbackHost` (exported, strict dotted-quad + localhost + ::1 only); https-or-loopback refinements; `LEGACY_KEY_ENTRIES` + `detectLegacyConfigKeys` — single hard-error mechanism; `resolveConfig` field-by-field; `enumerateDestinations` + `RoutingDestination`; totality anchors
 - `src/provider-events.ts` — `providerEvents<P extends ProviderId>`; template-literal `ProviderEvents<P>`; one event table that the type pins; compile-time log-injection control
 - `src/logger.ts` — `createConsoleLogger`; `FIELD_KEYS` bidirectional completeness check; `renderToken` strips all C0/DEL/C1 control characters then quotes — applied to values AND event token

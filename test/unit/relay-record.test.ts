@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
-import { closeSync, writeSync } from "node:fs";
-import { chmod, link, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import fs, { closeSync, writeSync } from "node:fs";
+import { chmod, link, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createServer, type RequestListener } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { performance } from "node:perf_hooks";
 import { it, type TestContext } from "node:test";
 import {
-  classifyRelay, ensureRelayFolder, openBootLog, publishRelayRecord, readBootTail, readRelayRecord, readStopRequest,
-  relayFolder, removeOwnRelayRecord, StopRequestLabelSchema, writeStopRequest,
+  classifyRelay, ensureRelayFolder, openBootLog, publishRelayRecord, readBootTail, readHandoverRequest, readRelayRecord,
+  readStopRequest, relayFolder, removeOwnHandoverRequest, removeOwnRelayRecord, StopRequestLabelSchema, writeHandoverRequest,
+  writeStopRequest,
 } from "../../src/relay-record.js";
 import { SUBSWITCH_VERSION } from "../../src/version.js";
 import type { Result } from "../../src/result.js";
@@ -99,8 +102,8 @@ it("accepts both record management values but refuses invalid schemas", async (t
   }
   for (const fields of [
     { schemaVersion: 2 }, { extra: true }, { port: PORT + 1 }, { pid: 0 }, { pid: 1 }, { pid: -2 }, { pid: 3.5 },
-    { pid: Number.MAX_SAFE_INTEGER + 1 }, { pid: process.pid }, { nonce: NONCE.toUpperCase() }, { nonce: undefined },
-    { startedAt: "not a date" }, { version: 1 }, { version: "x".repeat(65) }, { managedBy: "detach" },
+    { pid: 2_147_483_648 }, { pid: Number.MAX_SAFE_INTEGER + 1 }, { pid: process.pid }, { nonce: NONCE.toUpperCase() }, { nonce: undefined },
+    { startedAt: "not a date" }, { version: 1 }, { version: "" }, { version: "x".repeat(65) }, { managedBy: "detach" },
   ]) {
     await writeFile(path, JSON.stringify({ ...base, ...fields }));
     assert.deepEqual(readRelayRecord(PORT, home), unsafe, JSON.stringify(fields));
@@ -271,6 +274,220 @@ it("does not return requester fields from a link or a non-private file", async (
   assert.deepEqual(readStopRequest(PORT, home, PID, NONCE), unsafe);
 });
 
+const handoverNow = Date.parse("2026-11-21T18:47:00.000Z");
+
+async function handoverFixture(t: TestContext) {
+  const home = await testHome(t);
+  const directory = value(ensureRelayFolder(PORT, home));
+  const file = join(directory, "handover-request.json");
+  const execPath = join(home, "node");
+  const entry = join(home, "entry.js");
+  await writeFile(execPath, "", { mode: 0o700 });
+  await writeFile(entry, "", { mode: 0o600 });
+  const request = { targetPid: PID, nonce: NONCE, requestedAt: new Date(handoverNow).toISOString(),
+    expectedVersion: "0.15.0", execPath, entry, requesterPid: 47 };
+  const put = (change: object = {}) => writeFile(file, JSON.stringify({ ...request, ...change }), { mode: 0o600 });
+  const read = () => readHandoverRequest(PORT, home, PID, NONCE, handoverNow);
+  return { home, directory, file, request, put, read };
+}
+
+it("writes a private handover request and consumes it with resolved paths", async (t) => {
+  const f = await handoverFixture(t);
+  const alias = join(f.home, "bin");
+  await symlink(f.request.execPath, alias);
+  const request = { ...f.request, execPath: alias };
+  assert.deepEqual(value(await writeHandoverRequest(PORT, f.home, request)), request);
+  assert.deepEqual(JSON.parse(await readFile(f.file, "utf8")), request);
+  assert.equal((await stat(f.file)).mode & 0o777, 0o600);
+  assert.deepEqual(await readdir(f.directory), ["handover-request.json"]);
+  assert.deepEqual(value(f.read()), { ...request, execPath: await realpath(f.request.execPath), entry: await realpath(request.entry) });
+  assert.equal(value(f.read()), undefined);
+});
+
+it("does not replace a handover request with invalid data or an unsafe launch path", async (t) => {
+  const f = await handoverFixture(t);
+  await f.put();
+  for (const change of [{ entry: "entry.js" }, { entry: `/${"é".repeat(2500)}` }, { expectedVersion: "" }]) {
+    assert.deepEqual(await writeHandoverRequest(PORT, f.home, { ...f.request, ...change }), invalidRequest);
+  }
+  await chmod(f.request.entry, 0o620);
+  assert.deepEqual(await writeHandoverRequest(PORT, f.home, f.request), unsafe);
+  assert.equal(await readFile(f.file, "utf8"), JSON.stringify(f.request));
+  assert.deepEqual(await readdir(f.directory), ["handover-request.json"]);
+});
+
+it("does not let another requester remove a handover request", async (t) => {
+  const f = await handoverFixture(t);
+  await f.put();
+  const remove = (request: typeof f.request) => value(removeOwnHandoverRequest(PORT, f.home, request));
+  assert.equal(remove({ ...f.request, requesterPid: f.request.requesterPid + 1 }), false);
+  assert.equal(remove(f.request), true);
+  assert.equal(remove(f.request), false);
+});
+
+for (const [reason, change] of [
+  ["wrong pid", { targetPid: PID + 1 }], ["wrong nonce", { nonce: OTHER_NONCE }],
+  ["expired time", { requestedAt: new Date(handoverNow - 40_001).toISOString() }],
+  ["future time", { requestedAt: new Date(handoverNow + 1).toISOString() }],
+] as const) {
+  it(`consumes but refuses a handover request with ${reason}`, async (t) => {
+    const f = await handoverFixture(t);
+    await f.put(change);
+    assert.equal(value(f.read()), undefined);
+    assert.deepEqual(await readdir(f.directory), []);
+  });
+}
+
+it("accepts a handover request at the inclusive age limit", async (t) => {
+  const f = await handoverFixture(t);
+  await f.put({ requestedAt: new Date(handoverNow - 40_000).toISOString() });
+  assert.notEqual(value(f.read()), undefined);
+});
+
+it("refuses malformed handover data and relative paths in either field", async (t) => {
+  const f = await handoverFixture(t);
+  for (const change of [{ execPath: relative(process.cwd(), f.request.execPath) },
+    { entry: relative(process.cwd(), f.request.entry) }, { entry: "/file\nname" },
+    { expectedVersion: "" }, { requesterPid: 1 }, { requesterPid: 2_147_483_648 }, { args: [] }]) {
+    await f.put(change);
+    assert.deepEqual(f.read(), unsafe, JSON.stringify(change));
+  }
+  await writeFile(f.file, JSON.stringify(f.request).padEnd(4097, " "), { mode: 0o600 });
+  assert.deepEqual(f.read(), unsafe);
+});
+
+it("refuses group and world writable launch paths and non-file targets", async (t) => {
+  const f = await handoverFixture(t);
+  for (const [file, mode] of [[f.request.execPath, 0o720], [f.request.entry, 0o602]] as const) {
+    await chmod(file, mode);
+    await f.put();
+    assert.deepEqual(f.read(), unsafe, `mode ${mode.toString(8)}`);
+    await chmod(file, 0o700);
+  }
+  for (const entry of [f.directory, join(f.home, "absent")]) {
+    await f.put({ entry });
+    assert.deepEqual(f.read(), unsafe);
+  }
+});
+
+it("accepts a writable Node binary only when it is the running binary, and not in the entry field", async (t) => {
+  const f = await handoverFixture(t);
+  const running = process.execPath;
+  t.after(() => { process.execPath = running; });
+  await chmod(f.request.execPath, 0o777);
+  assert.deepEqual(await writeHandoverRequest(PORT, f.home, f.request), unsafe);
+  await f.put();
+  assert.deepEqual(f.read(), unsafe);
+  process.execPath = f.request.execPath;
+  assert.deepEqual(value(await writeHandoverRequest(PORT, f.home, f.request)), f.request);
+  assert.deepEqual(value(f.read()), { ...f.request, execPath: await realpath(f.request.execPath), entry: await realpath(f.request.entry) });
+  await f.put({ entry: f.request.execPath });
+  assert.deepEqual(f.read(), unsafe);
+});
+
+it("accepts a writable entry only when it is the running entry, and not in the binary field", async (t) => {
+  const f = await handoverFixture(t);
+  const argv = [...process.argv];
+  t.after(() => { process.argv.splice(0, process.argv.length, ...argv); });
+  await chmod(f.request.entry, 0o666);
+  assert.deepEqual(await writeHandoverRequest(PORT, f.home, f.request), unsafe);
+  await f.put();
+  assert.deepEqual(f.read(), unsafe);
+  const alias = join(f.home, "entry-link.js");
+  await symlink(f.request.entry, alias);
+  process.argv[1] = alias;
+  assert.deepEqual(value(await writeHandoverRequest(PORT, f.home, f.request)), f.request);
+  assert.deepEqual(value(f.read()), { ...f.request, execPath: await realpath(f.request.execPath), entry: await realpath(f.request.entry) });
+  await f.put({ execPath: f.request.entry });
+  assert.deepEqual(f.read(), unsafe);
+});
+
+it("keeps the launch path check when the running binary or entry was removed", async (t) => {
+  const f = await handoverFixture(t);
+  const binary = process.execPath;
+  const argv = [...process.argv];
+  t.after(() => { process.execPath = binary; process.argv.splice(0, process.argv.length, ...argv); });
+  process.execPath = join(f.home, "removed-node");
+  process.argv[1] = join(f.home, "removed-entry.js");
+  assert.deepEqual(value(await writeHandoverRequest(PORT, f.home, f.request)), f.request);
+  await chmod(f.request.entry, 0o666);
+  assert.deepEqual(await writeHandoverRequest(PORT, f.home, f.request), unsafe);
+  await chmod(f.request.entry, 0o600);
+  await chmod(f.request.execPath, 0o777);
+  assert.deepEqual(await writeHandoverRequest(PORT, f.home, f.request), unsafe);
+});
+
+it("refuses a handover launch file owned by neither the relay user nor root", async (t) => {
+  const f = await handoverFixture(t);
+  const resolvedEntry = await realpath(f.request.entry);
+  const lstat = fs.lstatSync;
+  const mocked = t.mock.method(fs, "lstatSync", (...args: Parameters<typeof fs.lstatSync>) => {
+    const stat = lstat(...args);
+    return stat !== undefined && args[0] === resolvedEntry
+      ? Object.assign(stat, { uid: (process.getuid?.() ?? 0) + 1 }) : stat;
+  });
+  syncBuiltinESMExports();
+  try {
+    await f.put();
+    assert.deepEqual(f.read(), unsafe);
+  } finally {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+it("refuses a symlinked handover file or folder without following the link", async (t) => {
+  const f = await handoverFixture(t);
+  const linkedHome = await testHome(t);
+  const target = join(linkedHome, "target");
+  await writeFile(target, JSON.stringify(f.request), { mode: 0o600 });
+  await symlink(target, f.file);
+  assert.deepEqual(f.read(), unsafe);
+  assert.equal(await readFile(target, "utf8"), JSON.stringify(f.request));
+  await symlink(join(f.home, ".cache"), join(linkedHome, ".cache"));
+  await f.put();
+  assert.deepEqual(readHandoverRequest(PORT, linkedHome, PID, NONCE, handoverNow), unsafe);
+  assert.equal(await readFile(f.file, "utf8"), JSON.stringify(f.request));
+});
+
+function runFile(program: string, args: string[], input?: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = execFile(program, args, { timeout: 3000, killSignal: "SIGKILL" }, (error, stdout) => {
+      if (error) reject(error);
+      else resolve(stdout);
+    });
+    if (input !== undefined) child.stdin?.on("error", reject).end(input);
+  });
+}
+
+it("refuses a handover request FIFO with no writer within the deadline", async (t) => {
+  const f = await handoverFixture(t);
+  await writeFile(await recordPath(f.home), JSON.stringify(fixture()), { mode: 0o600 });
+  await runFile("mkfifo", ["-m", "600", f.file]);
+  const script = `
+    import { readHandoverRequest } from ${JSON.stringify(new URL("../../src/relay-record.ts", import.meta.url).href)};
+    const [port, home, pid, nonce] = process.argv.slice(2);
+    console.log(JSON.stringify(readHandoverRequest(Number(port), home, Number(pid), nonce)));
+  `;
+  const result = await runFile(process.execPath,
+    ["--import", "tsx", "--input-type=module", "-", String(PORT), f.home, String(PID), NONCE], script);
+  assert.deepEqual(JSON.parse(result), unsafe);
+  assert.deepEqual(value(readRelayRecord(PORT, f.home)), fixture());
+});
+
+it("reports the validated health handover capability and refuses malformed values", async () => {
+  const record = { ...fixture(), schemaVersion: 1, managedBy: "none" } as const;
+  const health = { name: "subswitch", version: "new", pid: PID, nonce: NONCE };
+  for (const handover of [1, undefined, 0, 2, "1", true, null, {}]) {
+    const result = await classifyRelay(PORT, { home: "/unused", record, isAlive: () => true,
+      requestHealth: async () => Response.json({ ...health, handover }) });
+    const expected = handover === 1 || handover === undefined
+      ? { kind: "verified", record, version: "new", capabilities: { handover: handover === 1 } }
+      : { kind: "unverified", reason: "identity_mismatch", record };
+    assert.deepEqual(result, expected, `handover: ${JSON.stringify(handover)}`);
+  }
+});
+
 it("classifies legacy, foreign, mismatched and verified health answers", async (t) => {
   const home = await testHome(t);
   let body: object = { name: "subswitch", version: "old", providers: [{ id: "anthropic", configured: true, modelCount: 0 }] };
@@ -297,7 +514,7 @@ it("classifies legacy, foreign, mismatched and verified health answers", async (
   const rules = [{ kind: "on", source: "claude-opus-5-5", provider: "codex", id: "gpt-6.2-sol", metered: false }];
   for (const answer of [health, { ...health, modelRedirects: [] }, { ...health, modelRedirects: rules }, { ...health, inFlight: 2 }]) {
     body = answer;
-    assert.deepEqual(await classifyRelay(port, deps), { kind: "verified", record, version: "new" });
+    assert.deepEqual(await classifyRelay(port, deps), { kind: "verified", record, version: "new", capabilities: { handover: false } });
   }
   assert.deepEqual(requests, Array.from({ length: 14 }, () => `GET ${PATH}`));
 });
@@ -313,7 +530,7 @@ it("does not verify matching health from a listener when the record pid is dead"
   assert.deepEqual(await classifyRelay(port, { home, isAlive: () => false }),
     { kind: "unverified", reason: "identity_mismatch", record });
   assert.deepEqual(await classifyRelay(port, { home, isAlive: (pid: number) => pid === PID }),
-    { kind: "verified", record, version: "new" });
+    { kind: "verified", record, version: "new", capabilities: { handover: false } });
 });
 
 it("uses signal zero and treats only success and EPERM as live by default", async (t) => {

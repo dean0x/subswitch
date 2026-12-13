@@ -20,6 +20,8 @@ import { join } from "node:path";
 import { z } from "zod";
 import { runCli } from "../helpers/cached-cli-child.js";
 import { cliChildFolders, runCliChild } from "../helpers/cli-child.js";
+import { bounded, cli, deferred, get, launch, scratchHome } from "../helpers/relay-handover-process.js";
+import { reserveTestPort } from "../helpers/test-port.js";
 
 it("includes the Claude model for a named rule in the schema 1 contract", async (t) => {
   const folders = await cliChildFolders();
@@ -71,6 +73,25 @@ describe("CLI --help", () => {
     const result = await runCli(["--help"]);
     assert.equal(result.exitCode, 0);
     assert.ok(result.stdout.includes("models"), "help output must mention the models command");
+  });
+
+  it("lists restart and its two flags in the help output", async () => {
+    const result = await runCli(["restart", "--help"]);
+    assert.equal(result.exitCode, 0);
+    assert.match(result.stdout, /^  restart +\S/m);
+    assert.match(result.stdout, /^Flags \(restart\):\n      --port <n> +\S[^\n]*\n      --by <label> +\S/m);
+  });
+
+  it("refuses extra arguments, another command's flag, and duplicate labels for restart", async () => {
+    for (const [args, reason] of [
+      [["extra"], /does not take positional arguments/],
+      [["--detach"], /not valid for 'restart'/],
+      [["--by", "first", "--by", "second"], /accepts --by only once/],
+    ] as const) {
+      const result = await runCli(["restart", "--port", "0", ...args]);
+      assert.equal(result.exitCode, 1);
+      assert.match(result.stderr, reason);
+    }
   });
 
   // The README's CLI reference block is the published contract for these flags.
@@ -230,6 +251,30 @@ describe("CLI serve --port validation", () => {
     assert.equal(result.exitCode, 1);
     assert.ok(result.stderr.includes("subswitch:"), "stderr should have subswitch: prefix");
   });
+});
+
+describe("CLI serve --takeover with IPC", () => {
+  for (const testCase of ["no --port", "--detach", "launchd"] as const) {
+    it(`refuses ${testCase} before the relay can listen`, async (t) => {
+      const home = await scratchHome(t);
+      const { port, release } = await reserveTestPort();
+      t.after(release);
+      await writeFile(join(home, "subswitch.config.json"), JSON.stringify({ port,
+        anthropic: { baseUrl: "http://127.0.0.1:9" } }), { mode: 0o600 });
+      const args = ["serve", "--takeover"];
+      if (testCase !== "no --port") args.push("--port", String(port));
+      if (testCase === "--detach") args.push("--detach");
+      const relay = launch(t, home, cli, args, true, { mode: testCase === "launchd" ? "launchd" : "foreground" });
+      const ipc = deferred<"started takeover IPC">();
+      relay.child.once("message", () => ipc.resolve("started takeover IPC"));
+
+      const outcome = await bounded(Promise.race([relay.exited, ipc.promise]), "takeover did not refuse the arguments");
+      assert.deepEqual(outcome, { code: 1, signal: null });
+      assert.match(relay.stderr(), /subswitch: takeover requires --port and cannot use detach or launchd/);
+      assert.doesNotMatch(relay.stderr(), /subswitch ready/);
+      await assert.rejects(get(port), { code: "ECONNREFUSED" });
+    });
+  }
 });
 
 // ---------------------------------------------------------------------------
