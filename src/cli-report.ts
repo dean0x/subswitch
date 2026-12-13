@@ -39,8 +39,10 @@ const cursorBannerCount = (allowPaidModels: boolean): number => CURSOR_FAMILIES.
 export const formatServeProviderBanner = (config: Config, id: ProviderId): string => {
   const state = id === "codex" || id === "together" ? undefined : providerState(config.providers[id]);
   const count = id === "cursor" ? cursorBannerCount(config.providers.cursor.allowPaidModels) : routableModelCount(MODEL_REGISTRY, id);
-  return formatProviderBanner(id, id === "cursor" && state?.kind === "off" ? 0 : count,
-    providerConfigFor(config, id), state?.kind === "auto");
+  const credential = providerConfigFor(config, id);
+  // Direct Together requests need the block. A metered redirect rule has its own banner line.
+  const shown = id === "together" && !config.providers.together.optedIn ? { ...credential, active: false } : credential;
+  return formatProviderBanner(id, id === "cursor" && state?.kind === "off" ? 0 : count, shown, state?.kind === "auto");
 };
 
 type RedirectEntry = ReturnType<typeof redirectSummary>[number] | RedirectTable["rules"][number];

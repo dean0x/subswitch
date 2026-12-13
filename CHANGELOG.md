@@ -91,6 +91,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - The serve banner shows auto mode for Kimi, Gemini and Cursor. The Cursor count shows the versions that the current policy permits.
+- The serve banner shows Together as `(not turned on)` when the config has no `providers.together` block.
 - A request for a paid-only Cursor family gets a local 400. The reply names the paid option or asks for a version or CLI ID.
   The relay does not start the Cursor CLI.
 
