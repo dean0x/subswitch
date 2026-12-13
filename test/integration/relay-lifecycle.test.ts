@@ -99,14 +99,21 @@ it("answers health only after the action control file is ready", async (t) => {
   const relay = await launch(t, { config: { configVersion: 2 }, extraImport: `data:text/javascript,${encodeURIComponent(`
     import fs from "node:fs/promises";
     import { syncBuiltinESMExports } from "node:module";
-    const rename = fs.rename;
-    fs.rename = async (source, target) => {
-      if (target.endsWith("/control.json")) await new Promise(done => {
-        const timer = setTimeout(done, 5000);
-        process.once("SIGUSR2", () => { clearTimeout(timer); done(); });
-        process.stderr.write("wait for action control\\n");
-      });
-      return rename(source, target);
+    const open = fs.open;
+    fs.open = async (path, ...args) => {
+      const file = await open(path, ...args);
+      if (typeof path === "string" && /\\/control\\.json\\.[^/]+\\.tmp$/.test(path)) {
+        const close = file.close.bind(file);
+        file.close = async () => {
+          await close();
+          await new Promise(done => {
+            const timer = setTimeout(done, 5000);
+            process.once("SIGUSR2", () => { clearTimeout(timer); done(); });
+            process.stderr.write("wait for action control\\n");
+          });
+        };
+      }
+      return file;
     };
     syncBuiltinESMExports();
   `)}` });
