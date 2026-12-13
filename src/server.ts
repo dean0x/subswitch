@@ -128,6 +128,7 @@ export interface ServerDeps extends ServerStaticDeps, HotDeps {
     candidate: LoadConfigResult, previousFile: LoadConfigResult, current: HotDeps,
   ) => Result<HotDeps, "host" | "schema" | "deferred">;
   readonly shutdownProviders: () => Promise<void>;
+  readonly disableCursorSweep: () => void;
 }
 
 /**
@@ -406,7 +407,8 @@ export const createCursorHandlerView = (state: CursorViewState, limits: CursorLe
   };
 };
 
-const createCursorProvider = (ownedPort: () => number | undefined, logger: Logger, deps?: ProviderDepsById["cursor"]) => {
+const createCursorProvider = (ownedPort: () => number | undefined, sweep: () => boolean,
+  logger: Logger, deps?: ProviderDepsById["cursor"]) => {
   let restartOnly: CursorRestartSettings | undefined;
   let stopPreparing: ((code: "startup_timeout" | "relay_shutting_down") => void) | undefined;
   let startup: Promise<CursorReady> | undefined;
@@ -422,6 +424,7 @@ const createCursorProvider = (ownedPort: () => number | undefined, logger: Logge
     const workspaces = await (deps?.prepareWorkspaces ?? prepareCursorWorkspaces)(stateDir, port, {
       ...(entryPath === undefined ? {} : { entryPath }),
       onCleanupFault: () => logger.log("warn", CURSOR_ERRORS.state_folder.event),
+      sweep,
     });
     if (!workspaces.ok) return workspaces;
     if (signal.aborted) return err("startup_timeout");
@@ -800,8 +803,8 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     maxUpstreamSockets: config.anthropic.maxUpstreamSockets,
     logger,
   });
-  const lifecycle = createProviderLifecycle(ownedPort =>
-    createCursorProvider(ownedPort, logger, routingOptions.providerDeps?.cursor));
+  const lifecycle = createProviderLifecycle((ownedPort, sweep) =>
+    createCursorProvider(ownedPort, sweep, logger, routingOptions.providerDeps?.cursor));
   const pins = new PinMap(quota.clock);
   const hotBuild = { logger, quota, pins, forwardAnthropic, routingOptions, keyReaderDeps, lifecycle,
     kimiDeps: routingOptions.providerDeps?.kimi ?? liveKimiStoreDeps(),
@@ -850,6 +853,7 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     }) : undefined,
     forwardAnthropic,
     recordBoundPort: lifecycle.recordBoundPort,
+    disableCursorSweep: lifecycle.disableSweep,
     shutdownProviders() {
       stopping = true;
       return lifecycle.shutdown();
@@ -909,6 +913,7 @@ const buildHealthBody = (
     name: SUBSWITCH_NAME,
     version: SUBSWITCH_VERSION,
     inFlight,
+    handover: 1,
     codexIngress: codexIngressHealth(config),
     modelRedirects: modelRedirects.rules.length > 0
       ? redirectSummary(modelRedirects, source => PRIMARY_STATE[quota?.readiness(passthroughScope(source)) ?? "unknown"])

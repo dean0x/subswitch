@@ -18,7 +18,7 @@ const DOMAIN = `gui/${UID}`;
 const JOB = `${DOMAIN}/${LABEL}`;
 const noListener = { kind: "none" } as const;
 const verified = (managedBy: "none" | "launchd") => ({
-  kind: "verified", version: "0.8.0",
+  kind: "verified", version: "0.8.0", capabilities: { handover: false },
   record: { schemaVersion: 1, pid: 24680, port: PORT, version: "0.8.0", startedAt: "2026-11-22T00:00:00Z",
     nonce: "aa".repeat(16), managedBy },
 } as const);

@@ -82,6 +82,7 @@ const HealthWithoutRedirectsSchema = z.strictObject({
   name: z.literal("subswitch"),
   version: z.string().max(64),
   inFlight: z.int().nonnegative(),
+  handover: z.literal(1),
   pid: z.int().min(2).optional(),
   nonce: z.string().regex(/^[a-f0-9]{32}$/).optional(),
   providers: z.array(z.strictObject({
@@ -127,7 +128,7 @@ it("adds the relay pid and nonce without changing the other health bytes", async
   assert.equal(await identified.text(), `${body.slice(0, -1)},"pid":${identity.pid},"nonce":"${identity.nonce}"}`);
 });
 
-it("adds only inFlight to the previous health shape when no redirect rules exist", async (t) => {
+it("reports handover and inFlight without a redirect summary when no rules exist", async (t) => {
   const response = await fetch(await healthUrl(t, true));
   assert.equal(response.status, 200);
   const body: unknown = await response.json();

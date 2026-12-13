@@ -38,14 +38,14 @@ import { detachRelay } from "./relay-detach.js";
 import { runLaunchctl, spawnRelay } from "./relay-exec.js";
 import { checkServiceParents, installService, loadServiceConfig, uninstallService, type ServiceDeps } from "./relay-service.js";
 import { createRelayLogger, truncateLaunchdStderr, writeFatalLineSync, writeStopLineSync, type RelayLogMode, type RelayStopFields } from "./relay-log.js";
-import { classifyRelay, createRelayNonce, ensureRelayFolder, publishRelayRecord, readRelayRecord, readStopRequest, relayFolder, removeOwnRelayRecord, requestLoopbackHealth } from "./relay-record.js";
+import { classifyRelay, createRelayNonce, ensureRelayFolder, publishRelayRecord, readRelayRecord, readStopRequest,
+  relayFolder, removeOwnRelayRecord, requestLoopbackHealth, STOP_REQUEST_MAX_AGE_MS } from "./relay-record.js";
 import { stopRelay } from "./relay-stop.js";
 import { appendRotatingPrivateFile } from "./private-file.js";
 import { LimitRecorder, limitDirectory, withLimitRecorder, readLimitObservations } from "./limit-recorder.js";
 import { settleNativeRefreshes } from "./native-auth-coordination.js";
 
 const SHUTDOWN_GRACE_MS = 5000;
-const STOP_REQUEST_MAX_AGE_MS = 40_000;
 // Allow at least the full Kimi renewal deadline (20 s), including write-back.
 const NATIVE_REFRESH_SHUTDOWN_MS = 25_000;
 

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
+import fs, { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -152,6 +153,40 @@ it("sweeps only the current port without following links or removing the CLI con
   for (const path of stale) await missing(join(f.state, path));
   for (const path of kept) assert.equal((await lstat(join(f.state, path))).isDirectory(), true);
   assert.equal(await readFile(join(f.state, "cursor-config/3210/cli", "keep"), "utf8"), "persistent");
+});
+
+it("preserves the existing pair on takeover but still removes the pair it owns", async (t) => {
+  const f = await fixture(t);
+  const existing = await f.create();
+  const child = value(await prepareCursorWorkspaces(f.state, port, { entryPath: f.entryPath, sweep: () => false }));
+  const own = value(await child.create(makeRegistry(child.remove)));
+  await child.remove(own);
+  await missing(own.cwd);
+  await missing(own.configDir);
+  assert.equal((await lstat(existing.cwd)).isDirectory(), true);
+  assert.equal((await lstat(existing.configDir)).isDirectory(), true);
+});
+
+it("preserves the workspace and config if a pending sweep loses permission during its scan", async (t) => {
+  const f = await fixture(t);
+  const existing = await f.create();
+  let sweep = true;
+  const opendir = fs.opendir;
+  const scan = t.mock.method(fs, "opendir", async (...args: Parameters<typeof opendir>) => {
+    const dir = await opendir(...args);
+    sweep = false;
+    return dir;
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.ok((await prepareCursorWorkspaces(f.state, port, { entryPath: f.entryPath, sweep: () => sweep })).ok);
+  } finally {
+    scan.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(sweep, false);
+  assert.equal((await lstat(existing.cwd)).isDirectory(), true);
+  assert.equal((await lstat(existing.configDir)).isDirectory(), true);
 });
 
 for (const folder of ["", "cursor-cwd", "cursor/3210", "cursor-config/3210/cli"]) {

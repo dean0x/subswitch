@@ -17,7 +17,7 @@ const record: RelayRecord = {
 };
 const health = { name: "subswitch", version: SUBSWITCH_VERSION, pid: record.pid, nonce: record.nonce };
 const verified = (pid = record.pid, version: string = SUBSWITCH_VERSION): RelayClassification =>
-  ({ kind: "verified", record: { ...record, pid }, version });
+  ({ kind: "verified", record: { ...record, pid }, version, capabilities: { handover: false } });
 
 function fakeClock() {
   let now = 0;
@@ -74,7 +74,9 @@ it("waits for a verified launchd relay without a spawn (TP-21)", async t => {
   const f = fixture(t);
   f.spawn.mock.mockImplementation(() => err("child_exited"));
   f.plistExists.mock.mockImplementation(() => true);
-  f.answers.push({ kind: "none" }, { kind: "verified", record: { ...record, managedBy: "launchd" }, version: SUBSWITCH_VERSION });
+  f.answers.push({ kind: "none" }, {
+    kind: "verified", record: { ...record, managedBy: "launchd" }, version: SUBSWITCH_VERSION, capabilities: { handover: false },
+  });
 
   const settled = t.mock.fn();
   void detachRelay({ ...f.deps, platform: "darwin" }).then(settled);

@@ -42,12 +42,15 @@ export async function waitForProviderCloses(closes: readonly Promise<void>[]): P
   finally { clearTimeout(timer); }
 }
 
-export function createProviderLifecycle<Cursor extends CursorSlot>(createCursor: (ownedPort: () => number | undefined) => Cursor) {
+export function createProviderLifecycle<Cursor extends CursorSlot>(
+  createCursor: (ownedPort: () => number | undefined, sweep: () => boolean) => Cursor,
+) {
   const retired = new Set<Instance>();
   let current = new Map<HotProvider, Instance>();
   let cursor: Cursor | undefined;
   let ownedPort: number | undefined;
   let closing: Promise<void> | undefined;
+  let sweepEnabled = true;
 
   const close = (instance: Instance): Promise<void> => {
     if (instance.handler.close === undefined) {
@@ -90,7 +93,7 @@ export function createProviderLifecycle<Cursor extends CursorSlot>(createCursor:
       retired.add(instance);
       if (instance.users === 0) void close(instance);
     }
-    if (cursor === undefined && needsCursor) cursor = createCursor(() => ownedPort);
+    if (cursor === undefined && needsCursor) cursor = createCursor(() => ownedPort, () => sweepEnabled);
 
     const instances = [...next.values()];
     return ok({ providers, acquire: () => {
@@ -110,6 +113,7 @@ export function createProviderLifecycle<Cursor extends CursorSlot>(createCursor:
   return {
     get cursor(): Cursor | undefined { return cursor; },
     replace,
+    disableSweep(): void { sweepEnabled = false; },
     recordBoundPort(port: number): void {
       if (ownedPort !== undefined || closing !== undefined) return;
       ownedPort = port;
