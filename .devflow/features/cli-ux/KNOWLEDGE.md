@@ -336,8 +336,11 @@ The logger writes `level=<L> event=<E> key=value …` and uses only fields in `F
 
 ## Exit-code Contract
 
-Detach and stop check the PID and nonce in the relay's health response against its record.
+Detach, stop and restart check the PID and nonce in the relay's health response against its record.
 To verify a relay, they also require a live record PID.
+
+`subswitch restart [--port N] [--by label]` requires `handover: 1` in health. It does not signal a launchd relay.
+The old relay has up to 900 seconds to finish open requests. For a 0.14.0 relay, restart gives a hint only.
 
 | Command | Condition | Exit code |
 |---------|-----------|-----------|
@@ -357,6 +360,10 @@ To verify a relay, they also require a live record PID.
 | `stop` | The relay is legacy or uses launchd, a different listener uses the port, or the relay changes before the signal. | 1 |
 | `stop` | The record is unreadable, or an unanswered probe does not let the command confirm that the relay is absent. | 1 |
 | `stop` | Invalid arguments, unavailable requester data, a request, signal or PID check error, or a stop wait timeout. | 1 |
+| `restart` | The new relay is ready (`done`), or the selected relay already runs this version (`already_current`). | 0 |
+| `restart` | The command fails. Stderr includes the boot log tail if available for a handover failure. | 1 |
+| `restart` | The verified relay has no handover capability. | 3 |
+| `restart` | No relay, a legacy, foreign, unverified or launchd relay, or an identity change before the signal. | 4 |
 | `service install` | The command writes and loads the plist and finds a verified launchd relay. | 0 |
 | `service install` | The command cannot complete the install. | 1 |
 | `service uninstall` | No service exists, or the command unloads the service and removes its plist. | 0 |

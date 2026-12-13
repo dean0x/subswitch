@@ -8,6 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `subswitch restart [--port N] [--by label]` hands the port to this version of Subswitch.
+  The old relay finishes open requests for up to 900 seconds. New connections can continue.
+  If the handover fails before the new relay takes ownership, the old relay stays in service.
+  The command uses fixed exit codes and prints one JSON line on success. Health reports `handover: 1`.
+  A 0.14.0 relay gets a hint only. The command does not restart launchd relays or move open Cursor chats.
 - Set `providers.cursor.aliases` to add names under `cursor:`. Alias edits apply at reload.
 - `subswitch models --json --schema-version 4` emits a Claude Code picker catalog without provider checks.
 - Relay health reports `inFlight`, the count of active requests outside `/__subswitch/`.
