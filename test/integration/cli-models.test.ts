@@ -137,10 +137,10 @@ describe("CLI models --schema-version 4 (picker catalog)", () => {
       client: z.literal("claude-code"), families: z.array(z.record(z.string(), z.unknown())).nonempty(),
     }).parse(JSON.parse(result.stdout));
     assert.equal(result.stdout, `${JSON.stringify(JSON.parse(result.stdout))}\n`);
-    assert.doesNotMatch(result.stdout, /"(?:pins|billing|verified)":/);
+    assert.doesNotMatch(result.stdout, /"(?:pins|verified)":/);
     for (const row of parsed.families) {
-      assert.deepEqual(Object.keys(row).sort(), ["aliases", "bareName", "contextWindow", "defaultEffort", "efforts",
-        "family", "modelLine", "picker", "provider", "resolvedId", "retired", "routable", "routedName"]);
+      assert.deepEqual(Object.keys(row).sort(), ["aliases", "bareName", "billing", "contextWindow", "defaultEffort",
+        "efforts", "family", "modelLine", "picker", "provider", "resolvedId", "retired", "routable", "routedName"]);
     }
   });
 
