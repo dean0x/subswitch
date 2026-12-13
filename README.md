@@ -583,6 +583,8 @@ On success, stdout has one JSON line with `result`, `pid`, `version`, `previousP
 If the relay already runs this version, the command reports `already_current` and does not replace it.
 
 The old relay keeps the port if the handover fails before the new relay takes ownership.
+A stop signal before the new relay takes ownership cancels the handover. The old relay stops after the new relay exits.
+After the new relay takes ownership, the old relay ignores stop signals. It exits when its drain ends.
 If the new relay exits after it takes ownership, start a relay again.
 For a 0.14.0 relay, the command gives a hint only. Restart when no session is busy.
 For a relay that launchd manages, use the [service restart command](#macos-login-service).

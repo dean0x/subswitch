@@ -343,6 +343,7 @@ To verify a relay, they also require a live record PID.
 The old relay lets open requests finish for up to 900 seconds. It cuts any stream still open at that limit.
 The old relay has up to 30 more seconds to close its resources before it exits.
 For a 0.14.0 relay, restart gives a hint only.
+A stop signal before commit cancels the handover. The old relay stops after the new relay exits. After commit, the old relay ignores stop signals until its drain ends.
 
 | Command | Condition | Exit code |
 |---------|-----------|-----------|
@@ -469,6 +470,7 @@ Codex and Together always show their hosts.
 
 - `src/tty.ts` — `resolveColorEnabled(env, isTTY)` — single color-enable source of truth
 - `src/cli.ts` — Binary entry point; `parseCliArgs` → `CliCommand` union; exhaustive switch with `never` guard
+- `src/relay-signals.ts` — `watchRelaySignals` with injected registration: a takeover child queues one signal until activation; a stop replaces a queued restart, never the reverse; SIGUSR2 with no handover logs `handover_refused`
 - `src/config.ts` — `detectConfiguredProviders` (raw block check), `providerState` (configured, auto or off), `optedIn`, `ProviderRuntimeConfig.active`, `kimiCredentialFor`; `FileConfig`/`Config` split; `z.strictObject` for all top-level sub-schemas; `isLoopbackHost` (exported, strict dotted-quad + localhost + ::1 only); https-or-loopback refinements; `LEGACY_KEY_ENTRIES` + `detectLegacyConfigKeys` — single hard-error mechanism; `resolveConfig` field-by-field; `enumerateDestinations` + `RoutingDestination`; totality anchors
 - `src/provider-events.ts` — `providerEvents<P extends ProviderId>`; template-literal `ProviderEvents<P>`; one event table that the type pins; compile-time log-injection control
 - `src/logger.ts` — `createConsoleLogger`; `FIELD_KEYS` bidirectional completeness check; `renderToken` strips all C0/DEL/C1 control characters then quotes — applied to values AND event token
