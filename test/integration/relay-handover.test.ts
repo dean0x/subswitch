@@ -103,7 +103,7 @@ for (const reason of ["early exit", "invalid config", "not ready"] as const) {
     await writeFile(childEntry, "process.exit(23);", { mode: 0o600 });
     const relay = await handoverFixture(t, { home, config: fake.config,
       ...(reason === "early exit" ? { childEntry } : {}),
-      ...(reason === "invalid config" ? { childConfig: "not JSON" } : {}),
+      invalidChildConfig: reason === "invalid config",
       ...(reason === "not ready" ? { dropListening: true, listenMs: 1800 } : {}),
     });
     const owner = relay.record();
@@ -153,6 +153,8 @@ test("TP-153: a stream that the child admits before abort ends before the child 
   })();
   await bounded(refusal, "child did not stop admission after abort");
   assert.equal(next.child.exitCode, null);
+  // A stop must not use the default signal action while the child drains after abort.
+  assert.equal(next.child.kill("SIGTERM"), true);
   (await fake.stream).end(last);
   assert.equal(await fullBody, first + last);
   assert.deepEqual(await bounded(next.exited, "child did not exit after its last connection"), { code: 0, signal: null });

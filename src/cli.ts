@@ -384,6 +384,26 @@ function serveConfigSource(managedBy: "detach" | "launchd" | undefined): ConfigR
   return { paths: resolveConfigCandidates(options).paths, load: parse => parse(options) };
 }
 
+type RelaySignal = NonNullable<RelayStopFields["signal"]> | "SIGUSR2";
+type RelaySignalHandler = (signal: RelaySignal, at: number) => void;
+
+// A client can verify the child after the record rename but before the IPC ack.
+// Queue one signal until ownership is certain. A stop takes priority over a restart.
+function watchRelaySignals(): (run: RelaySignalHandler) => void {
+  let pending: { signal: RelaySignal; at: number } | undefined;
+  let handle: RelaySignalHandler = (signal, at) => {
+    if (pending === undefined || pending.signal === "SIGUSR2") pending = { signal, at };
+  };
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP", "SIGUSR2"] as const) {
+    if (signal === "SIGUSR2" && process.platform === "win32") continue;
+    process.on(signal, () => handle(signal, Date.now()));
+  }
+  return (run) => {
+    handle = run;
+    if (pending !== undefined) run(pending.signal, pending.at);
+  };
+}
+
 const serve = async (
   reload: PreparedConfigReload,
   verbose: boolean,
@@ -457,6 +477,7 @@ const serve = async (
     exit: (code) => process.exit(code),
   });
   const capability = effectiveConfig.configVersion === 2 ? deps.sharedRouting?.actions.capability : undefined;
+  const earlySignals = takeover ? watchRelaySignals() : undefined;
   let published;
   if (takeover) {
     const owner = { schemaVersion: 1, port: effectivePort, pid, nonce, version: SUBSWITCH_VERSION,
@@ -565,17 +586,15 @@ const serve = async (
     });
     setTimeout(() => { void exitAfterRenewals(1); }, SHUTDOWN_GRACE_MS).unref();
   };
-  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
-    process.on(signal, () => {
-      const at = Date.now();
-      if (handover === undefined) shutdown(signal, at);
-      else handover.stop(() => shutdown(signal, at));
-    });
-  }
-  if (process.platform !== "win32") process.on("SIGUSR2", () => {
-    if (handover === undefined) deps.logger.log("warn", "handover_refused");
-    else handover.start();
+  const activateSignals = earlySignals ?? watchRelaySignals();
+  activateSignals((signal, at) => {
+    if (signal === "SIGUSR2") {
+      if (handover === undefined) deps.logger.log("warn", "handover_refused");
+      else handover.start();
+    } else if (handover === undefined) shutdown(signal, at);
+    else handover.stop(() => shutdown(signal, at));
   });
+  if (stop !== undefined) return;
   ready = true;
 
   deps.logger.log("info", "config_loaded", {

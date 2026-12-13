@@ -6,7 +6,7 @@ import { setImmediate } from "node:timers/promises";
 import { it, type TestContext } from "node:test";
 import { createRelayHandover, recoverHandover, startRelayDrain, takeOverRelay, type HandoverChild,
   type HandoverParentMessage, type HandoverPublication } from "../../src/relay-handover.js";
-import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { noopLogger } from "../../src/logger.js";
@@ -16,12 +16,13 @@ import { err, ok } from "../../src/result.js";
 import { createProxyServer, listenServer } from "../../src/server.js";
 import { buildTestDeps } from "../helpers/server-deps.js";
 import { loadConfig } from "../../src/config.js";
-import { bounded, cli, freePort, get, launch, scratchHome } from "../helpers/relay-handover-process.js";
+import { bounded, cli, deferred, freePort, get, handoverFixture, launch, scratchHome } from "../helpers/relay-handover-process.js";
 
 const old: RelayRecord = { schemaVersion: 1, pid: 120, port: 1234, version: "1.0.0", nonce: "a".repeat(32),
   startedAt: "2026-12-13T00:00:00Z", managedBy: "none" };
 const hello = { type: "hello", pid: 121, version: "1.1.0", nonce: "b".repeat(32) };
 const listening = { ...hello, type: "listening", startedAt: "2026-12-13T00:00:01Z", capability: "c".repeat(64) };
+const offline = { anthropic: { baseUrl: "http://127.0.0.1:9" } };
 
 function fakeClock() {
   let time = 0;
@@ -121,6 +122,23 @@ it("TP-138: cuts an open stream at 900 seconds and records the connection count"
   await setImmediate();
   assert.deepEqual(rig.events.slice(-4), ["drain_deadline 1", "close connections", "close providers and upstream", "exit 0"]);
   assert.equal(rig.clock.pending(), 0);
+});
+
+it("exits at the drain deadline even if provider cleanup has not finished", async () => {
+  const clock = fakeClock();
+  const events: string[] = [];
+  const cleanup = deferred<void>();
+  startRelayDrain({ clock,
+    server: { stopAccepting: (done) => done(), connectionCount: () => 0, destroyConnections: () => assert.fail() },
+    finish: () => cleanup.promise, logDeadline: (count) => events.push(`deadline ${count}`),
+    exit: (code) => events.push(`exit ${code}`),
+  });
+  clock.advance(900_000);
+  assert.deepEqual(events, ["deadline 0", "exit 0"]);
+  cleanup.resolve();
+  await setImmediate();
+  assert.equal(events.length, 2);
+  assert.equal(clock.pending(), 0);
 });
 
 for (const bad of [{ version: "1.0.0" }, { pid: 122 }, { nonce: old.nonce }, { nonce: "bad" }]) {
@@ -262,6 +280,41 @@ it("stages a child record without publishing it and rejects a stale owner or lat
   await Promise.all([guard.discard(), stale.discard()]);
 });
 
+it("does not commit over a change to the old record with the same pid and nonce", async (t) => {
+  const home = await scratch(t);
+  const next = { ...old, pid: hello.pid, nonce: hello.nonce };
+  value(await publishRelayRecord(old.port, home, old));
+  const staged = value(await stageRelayRecord(old.port, home, next, old));
+  const current = value(await publishRelayRecord(old.port, home, { ...old, managedBy: "launchd" }));
+  assert.deepEqual(staged.publish(), err("unsafe_path"));
+  assert.deepEqual(readRelayRecordForOwner(old.port, home), ok(current));
+  await staged.discard();
+});
+
+it("refuses a link in place of the staged commit marker", async (t) => {
+  const home = await scratch(t);
+  value(await publishRelayRecord(old.port, home, old));
+  const staged = value(await stageRelayRecord(old.port, home, { ...old, pid: hello.pid, nonce: hello.nonce }, old));
+  const directory = relayFolder(old.port, home);
+  const temp = (await readdir(directory)).find((name) => name.endsWith(".tmp"));
+  assert.ok(temp);
+  await rm(join(directory, temp));
+  await symlink("relay.json", join(directory, temp));
+  assert.deepEqual(staged.publish(), err("unsafe_path"));
+  assert.deepEqual(readRelayRecordForOwner(old.port, home), ok(old));
+  await staged.discard();
+});
+
+it("refuses a control removal if the private port folder disappears", async (t) => {
+  const root = await scratch(t);
+  const parent = { pid: old.pid, capability: "e".repeat(64) };
+  await publishActionControl(old.port, parent.capability, root, parent.pid);
+  const staged = value(await stageActionControl(old.port, parent, undefined, root));
+  await rm(join(root, String(old.port)), { recursive: true });
+  assert.deepEqual(staged.publish(), err("unsafe_path"));
+  await staged.discard();
+});
+
 it("restores only a child-owned or absent action control file", async (t) => {
   const root = await scratch(t);
   const parent = { pid: old.pid, capability: "e".repeat(64) };
@@ -294,7 +347,7 @@ for (const pending of [false, true]) {
     const stateDir = await scratch(t);
     const prepared = new Server();
     const configPath = join(stateDir, "fixture.json");
-    const config = loadConfig({ configPath, globalConfigPath: false, env: {}, readFile: () => JSON.stringify({ providers: { cursor: {} } }) });
+    const config = loadConfig({ configPath, globalConfigPath: false, env: {}, readFile: () => JSON.stringify({ ...offline, providers: { cursor: {} } }) });
     assert.ok(config.ok);
     const deps = value(buildTestDeps(config.value.config, noopLogger, { providerDeps: { cursor: {
       async prepare() {
@@ -347,7 +400,7 @@ async function connected(t: TestContext, port: number) {
 }
 
 it("TP-136: marks each reply during drain and waits for the last admitted socket", async (t) => {
-  const config = loadConfig({ globalConfigPath: false, env: {} });
+  const config = loadConfig({ configPath: "fixture", globalConfigPath: false, env: {}, readFile: () => JSON.stringify(offline) });
   assert.ok(config.ok);
   const built = buildTestDeps(config.value.config);
   assert.ok(built.ok);
@@ -391,7 +444,7 @@ it("TP-136: marks each reply during drain and waits for the last admitted socket
 it("TP-144: serve --takeover requires IPC and does not open a listener", async (t) => {
   const home = await scratchHome(t);
   const port = await freePort();
-  await writeFile(join(home, "subswitch.config.json"), "{}", { mode: 0o600 });
+  await writeFile(join(home, "subswitch.config.json"), JSON.stringify(offline), { mode: 0o600 });
   const next = launch(t, home, cli, ["serve", "--port", String(port), "--takeover"], false);
   assert.deepEqual(await bounded(next.exited, "takeover without IPC did not exit"), { code: 1, signal: null });
   assert.match(next.stderr(), /takeover requires an IPC channel/);
@@ -403,6 +456,7 @@ function takeoverFixture() {
   const clock = fakeClock();
   let record: ReturnType<typeof readRelayRecordForOwner> = ok(old);
   let alive = true;
+  let onRead: (() => void) | undefined;
   let receiver: ((raw: unknown, handle?: unknown) => void) | undefined;
   let lost: (() => void) | undefined;
   const server = new Server();
@@ -416,7 +470,13 @@ function takeoverFixture() {
     disconnect: () => { events.push("disconnect"); },
     async listen() { events.push("listen"); return ok(undefined); },
     async drain() { events.push("drain"); },
-    readOwner: () => { events.push("read owner"); return record; },
+    readOwner: () => {
+      events.push("read owner");
+      const snapshot = record;
+      onRead?.();
+      onRead = undefined;
+      return snapshot;
+    },
     parentDead: () => !alive,
     async recover(_parent, allowed) {
       if (!allowed()) return err("unsafe_path");
@@ -425,6 +485,7 @@ function takeoverFixture() {
   });
   return { clock, events, result, owner,
     setOwner: (next: typeof record) => { record = next; },
+    duringRead: (run: () => void) => { onRead = run; },
     death: () => { alive = false; },
     send: (raw: unknown, handle?: unknown) => receiver?.(raw, handle),
     lose: () => lost?.(),
@@ -515,6 +576,21 @@ it("TP-155: IPC loss with no marker waits for the fence, then drains if the old 
   assert.equal(rig.clock.pending(), 0);
 });
 
+it("checks the marker again if the parent commits while the child reads the old file", async () => {
+  const rig = takeoverFixture();
+  await rig.listen();
+  rig.clock.advance(7998);
+  rig.duringRead(() => {
+    rig.setOwner(ok(rig.owner));
+    rig.clock.jump(2);
+  });
+  rig.lose();
+  rig.clock.advance(1);
+  assert.deepEqual(await rig.result, ok(rig.owner));
+  assert.ok(!rig.events.includes("drain"));
+  assert.equal(rig.clock.pending(), 0);
+});
+
 it("TP-155: a commit just before the IPC loss fence keeps the child in service", async () => {
   const rig = takeoverFixture();
   await rig.listen();
@@ -556,3 +632,11 @@ for (const state of ["parent control", "partial commit", "unrelated control", "e
     assert.ok(actual.value.capability === (expected ? listening.capability : control.capability));
   });
 }
+
+it("the handover fixture refuses remote and HTTPS upstreams before it writes a config or starts a relay", async (t) => {
+  // The absent folder prevents a start even if the URL check is missing.
+  const home = join(await scratchHome(t), "absent");
+  for (const baseUrl of ["https://outside.invalid", "http://outside.invalid", "https://127.0.0.1:9000"]) {
+    await assert.rejects(handoverFixture(t, { home, config: { anthropic: { baseUrl } } }), /HTTP loopback upstream/);
+  }
+});

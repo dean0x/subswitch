@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { rm, writeFile } from "node:fs/promises";
+import { readFile, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
-import { classifyRelay, readRelayRecord, RelayNonceSchema, RelayPidSchema, RelayVersionSchema, type RelayRecord } from "../../src/relay-record.js";
+import { classifyRelay, readRelayRecord, relayFolder, RelayNonceSchema, RelayPidSchema, RelayVersionSchema, type RelayRecord } from "../../src/relay-record.js";
+import { actionDirectory, readActionControlOwner } from "../../src/routing/action-control.js";
 import { SUBSWITCH_VERSION } from "../../src/version.js";
 import { CLI_ENTRY, cliChildCommand, cliChildFolders, runCliChild } from "../helpers/cli-child.js";
-import { bodyOf, bounded, deferred, get } from "../helpers/relay-handover-process.js";
+import { assertRelayUpstream, bodyOf, bounded, deferred, get } from "../helpers/relay-handover-process.js";
 import { reserveTestPort } from "../helpers/test-port.js";
 import { startFakeUpstream } from "./fake-upstreams.js";
 
@@ -50,9 +52,8 @@ async function fixture(t: TestContext) {
   t.after(async () => {
     try {
       await restart?.catch(() => {});
-      if (next.pid !== undefined && !next.reaped) {
-        try { process.kill(next.pid, "SIGKILL"); }
-        catch (error) { assert.ok(error instanceof Error && "code" in error && error.code === "ESRCH"); }
+      if (next.pid !== undefined && !next.reaped && relay?.connected) {
+        relay.send("kill-child", (error) => { if (error && relay?.connected) relay.disconnect(); });
         await bounded(reaped.promise, "the old relay did not reap the replacement");
       }
     } finally {
@@ -64,7 +65,8 @@ async function fixture(t: TestContext) {
       await rm(folders.home, { recursive: true, force: true });
     }
   });
-  await writeFile(folders.configFile, JSON.stringify({ port, anthropic: { baseUrl: fake.url, allowInsecureBaseUrl: true } }), { mode: 0o600 });
+  assertRelayUpstream(fake.url);
+  await writeFile(folders.configFile, JSON.stringify({ port, configVersion: 2, anthropic: { baseUrl: fake.url } }), { mode: 0o600 });
   const args = ["serve", "--port", String(port)];
   const env = { SUBSWITCH_LIMIT_RECORDING: "0" };
   const cli = cliChildCommand(folders, args);
@@ -100,6 +102,7 @@ async function fixture(t: TestContext) {
   assert.equal(old.version, oldVersion);
   return { port, folders, next, old, finishStream: finishStream.promise, finishGate: finishGate.promise,
     exited: exited.promise, reaped: reaped.promise,
+    stopNext: () => child.send("stop-child"),
     record() {
       const found = readRelayRecord(port, folders.home);
       assert.ok(found.ok && found.value !== undefined);
@@ -165,7 +168,13 @@ test("TP-160: the real restart hands over the listener without a refused connect
     assert.equal(second.code, 0, second.stderr);
     assert.deepEqual(JSON.parse(second.stdout), { result: "already_current", pid: current.pid, version: SUBSWITCH_VERSION,
       previousPid: current.pid, previousVersion: SUBSWITCH_VERSION });
-    process.kill(current.pid, "SIGTERM");
+    const control = readActionControlOwner(f.port, actionDirectory(f.folders.home));
+    assert.ok(control.ok && control.value?.pid === current.pid);
+    for (const name of ["relay.log", "boot.log"]) {
+      const log = await readFile(join(relayFolder(f.port, f.folders.home), name), "utf8");
+      assert.equal(log.includes(control.value.capability), false, `unexpected action value in ${name}`);
+    }
+    f.stopNext();
     assert.deepEqual(await bounded(f.reaped, "the old relay did not reap the replacement"), { code: 0, signal: null });
     (await bounded(f.finishGate, "upstream did not start the drain gate"))();
     assert.equal(await gateBody, first + last);

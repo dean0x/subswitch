@@ -1,7 +1,7 @@
 import { DEFAULT_PORT } from "./config.js";
 import { PortSchema } from "./init.js";
 import {
-  classifyRelay, readBootTail, removeOwnHandoverRequest, StopRequestLabelSchema, writeHandoverRequest,
+  classifyRelay, ownsHandoverRequest, readBootTail, removeOwnHandoverRequest, sameRelayOwner, StopRequestLabelSchema, writeHandoverRequest,
   type ClassifyRelayDeps, type HandoverRequest, type RelayRecord,
 } from "./relay-record.js";
 import type { StopRelayDeps } from "./relay-stop.js";
@@ -70,9 +70,8 @@ export async function restartRelay(d: RestartRelayDeps): Promise<ExitCode> {
   const removeRequest = () => removeOwnHandoverRequest(port, d.home, written.value);
   const changed = () => refuse(4, `the relay on port ${port} changed before restart`);
   const latest = await identify();
-  if (latest.kind !== "verified" || latest.record.pid !== previous.pid || latest.record.nonce !== previous.nonce ||
-    latest.record.managedBy !== previous.managedBy || latest.record.version !== previous.version ||
-    latest.version !== previous.version || !latest.capabilities.handover) {
+  if (latest.kind !== "verified" || !sameRelayOwner(latest.record, previous) ||
+    latest.version !== previous.version || !latest.capabilities.handover || !ownsHandoverRequest(port, d.home, written.value)) {
     removeRequest();
     return changed();
   }

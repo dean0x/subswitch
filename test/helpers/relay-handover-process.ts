@@ -6,13 +6,14 @@ import { Server } from "node:net";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { z } from "zod";
 import { loadConfig } from "../../src/config.js";
 import { createRelayHandover, HandoverChildMessageSchema, handoverNow, stageHandoverPublication, startRelayDrain,
   type HandoverChild } from "../../src/relay-handover.js";
 import { createRelayNonce, publishRelayRecord, readHandoverRequest, readRelayRecordForOwner,
   writeHandoverRequest } from "../../src/relay-record.js";
-import { actionControlPath, publishActionControl } from "../../src/routing/action-control.js";
-import { ok } from "../../src/result.js";
+import { actionControlPath, actionDirectory, publishActionControl } from "../../src/routing/action-control.js";
+import { err, ok } from "../../src/result.js";
 import { createProxyServer, listenServer, type ProviderDepsById } from "../../src/server.js";
 import { SUBSWITCH_VERSION } from "../../src/version.js";
 import { buildTestDeps } from "./server-deps.js";
@@ -21,6 +22,12 @@ import { CLI_ENTRY, cliChildCommand, cliChildFolders, cliChildFoldersAt } from "
 export { CLI_ENTRY as cli };
 export const WAIT_MS = 3500;
 export const loopback = "127.0.0.1";
+
+export function assertRelayUpstream(baseUrl: string): void {
+  const upstream = URL.parse(baseUrl);
+  assert.ok(upstream?.protocol === "http:" && upstream.hostname === loopback && Number(upstream.port) > 0 &&
+    upstream.origin === baseUrl, "Relay tests require an HTTP loopback upstream");
+}
 
 export function deferred<T>() {
   let resolve: (value: T) => void = () => {};
@@ -116,21 +123,31 @@ function asHandoverChild(child: ChildProcess, pid: number, onMessage: (raw: unkn
   };
 }
 
+// Only the fake Cursor binary and the loopback HTTP fixture can handle test traffic.
+const FixtureConfig = z.strictObject({
+  configVersion: z.literal(2).optional(),
+  anthropic: z.strictObject({ baseUrl: z.string() }),
+  providers: z.strictObject({ cursor: z.strictObject({ enabled: z.literal(true), binaryPath: z.string() }) }).optional(),
+});
+
 export async function handoverFixture(t: TestContext, options: {
   home: string;
   config: Record<string, unknown>;
   cursor?: ProviderDepsById["cursor"];
   childEntry?: string;
-  childConfig?: string;
+  invalidChildConfig?: boolean;
   dropListening?: boolean;
   listenMs?: number;
   holdCommit?: boolean;
 }) {
   const { home } = options;
   const configPath = join(home, "subswitch.config.json");
-  const parsed = loadConfig({ globalConfigPath: false, configPath, env: {}, readFile: () => JSON.stringify(options.config) });
+  const config = FixtureConfig.parse(options.config);
+  assertRelayUpstream(config.anthropic.baseUrl);
+  const text = JSON.stringify(config);
+  const parsed = loadConfig({ globalConfigPath: false, configPath, env: {}, readFile: () => text });
   assert.ok(parsed.ok);
-  await writeFile(configPath, options.childConfig ?? JSON.stringify(options.config), { mode: 0o600 });
+  await writeFile(configPath, options.invalidChildConfig ? "not JSON" : text, { mode: 0o600 });
   const deps = buildTestDeps(parsed.value.config, undefined,
     options.cursor === undefined ? {} : { providerDeps: { cursor: options.cursor } });
   assert.ok(deps.ok);
@@ -145,16 +162,15 @@ export async function handoverFixture(t: TestContext, options: {
   const port = boundPort(server);
   const published = await publishRelayRecord(port, home, nonce);
   assert.ok(published.ok);
-  const actionsDirectory = join(home, ".cache", "subswitch", "actions");
+  const actionsDirectory = actionDirectory(home);
   const capability = deps.value.sharedRouting?.actions.capability;
   if (capability !== undefined) await publishActionControl(port, capability, actionsDirectory);
 
   const exited = deferred<number>();
   const ready = deferred<void>();
   const restored = deferred<void>();
-  const commitGate = deferred<void>();
   const timers = new Set<NodeJS.Timeout>();
-  t.after(() => { for (const timer of timers) clearTimeout(timer); commitGate.resolve(); });
+  t.after(() => { for (const timer of timers) clearTimeout(timer); restored.resolve(); });
   const clock = {
     now: handoverNow,
     after(ms: number, run: () => void) {
@@ -178,7 +194,11 @@ export async function handoverFixture(t: TestContext, options: {
     },
     disableCursorSweep: deps.value.disableCursorSweep,
     stage: async (next, nextCapability) => {
-      if (options.holdCommit) await commitGate.promise;
+      if (options.holdCommit) {
+        // The stop test aborts before commit. Never stage a late write after the home is gone.
+        await bounded(restored.promise, "the held handover did not abort").catch(() => undefined);
+        return err("unsafe_path");
+      }
       return stageHandoverPublication(home, published.value, next,
         capability === undefined ? undefined : { pid: process.pid, capability }, nextCapability, actionsDirectory);
     },
@@ -193,7 +213,7 @@ export async function handoverFixture(t: TestContext, options: {
     return current.value;
   }
   return { home, port, old, exited: exited.promise, ready: ready.promise, restored: restored.promise, record, nonce,
-    control: actionControlPath(port, actionsDirectory), commitGate,
+    control: actionControlPath(port, actionsDirectory),
     stopOldAdmission: () => server.stopAccepting(() => {}),
     async start() {
       assert.ok((await writeHandoverRequest(port, home, { targetPid: process.pid, nonce, requesterPid: process.pid,

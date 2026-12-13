@@ -58,16 +58,21 @@ export async function stagePrivateWrite<E>(path: string, contents: string, failu
   try {
     const file = await open(temporary, "wx", FILE_MODE);
     created = true;
+    let staged: Stats;
     try {
       await file.writeFile(contents);
       await file.sync();
+      staged = await file.stat();
     } finally {
       await file.close();
     }
     return ok({
       publish(allowed = () => true) {
         try {
-          if (!created || !allowed()) return err(failure());
+          if (!created) return err(failure());
+          const current = lstatSync(temporary);
+          if (!isPrivateFile(current) || current.dev !== staged.dev || current.ino !== staged.ino ||
+              current.size !== staged.size || current.ctimeMs !== staged.ctimeMs || !allowed()) return err(failure());
           renameSync(temporary, path);
           created = false;
           return ok(undefined);

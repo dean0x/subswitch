@@ -79,6 +79,7 @@ for (const [name, owner, reply] of [
 for (const [name, record, reply] of [
   ["identity", next, health(next)],
   ["manager", { ...old, managedBy: "launchd" }, health(old)],
+  ["start time", { ...old, startedAt: "2026-12-12T00:00:01.000Z" }, health(old)],
   ["capability", old, { ...health(old), handover: undefined }],
 ] as const) {
   test(`restart removes its request and sends no signal after the relay changes ${name}`, async (t) => {
@@ -97,6 +98,20 @@ for (const [name, record, reply] of [
     assert.match(f.stderr.join("\n"), /changed before restart/);
   });
 }
+
+test("restart leaves a replacement request alone and sends no signal", async (t) => {
+  const f = await fixture(t);
+  await f.record(old);
+  assert.equal(await f.run({ label: "first", requestHealth: async () => {
+    if (existsSync(f.path)) {
+      const text = await readFile(f.path, "utf8");
+      await writeFile(f.path, text.replace('"first"', '"second"'));
+    }
+    return Response.json(health(old));
+  } }), 4);
+  assert.deepEqual(f.signals, []);
+  assert.match(await readFile(f.path, "utf8"), /"second"/);
+});
 
 test("restart prints one JSON result and a second call does not request another handover", async (t) => {
   const f = await fixture(t);

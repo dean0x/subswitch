@@ -102,8 +102,8 @@ it("accepts both record management values but refuses invalid schemas", async (t
   }
   for (const fields of [
     { schemaVersion: 2 }, { extra: true }, { port: PORT + 1 }, { pid: 0 }, { pid: 1 }, { pid: -2 }, { pid: 3.5 },
-    { pid: Number.MAX_SAFE_INTEGER + 1 }, { pid: process.pid }, { nonce: NONCE.toUpperCase() }, { nonce: undefined },
-    { startedAt: "not a date" }, { version: 1 }, { version: "x".repeat(65) }, { managedBy: "detach" },
+    { pid: 2_147_483_648 }, { pid: Number.MAX_SAFE_INTEGER + 1 }, { pid: process.pid }, { nonce: NONCE.toUpperCase() }, { nonce: undefined },
+    { startedAt: "not a date" }, { version: 1 }, { version: "" }, { version: "x".repeat(65) }, { managedBy: "detach" },
   ]) {
     await writeFile(path, JSON.stringify({ ...base, ...fields }));
     assert.deepEqual(readRelayRecord(PORT, home), unsafe, JSON.stringify(fields));
@@ -353,7 +353,7 @@ it("refuses malformed handover data and relative paths in either field", async (
   const f = await handoverFixture(t);
   for (const change of [{ execPath: relative(process.cwd(), f.request.execPath) },
     { entry: relative(process.cwd(), f.request.entry) }, { entry: "/file\nname" },
-    { expectedVersion: "" }, { requesterPid: 1 }, { args: [] }]) {
+    { expectedVersion: "" }, { requesterPid: 1 }, { requesterPid: 2_147_483_648 }, { args: [] }]) {
     await f.put(change);
     assert.deepEqual(f.read(), unsafe, JSON.stringify(change));
   }

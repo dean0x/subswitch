@@ -29,9 +29,9 @@ const HEALTH_MS = 1_000;
 // A FIFO with no writer must not block open before fstat can refuse it.
 const NOFOLLOW = constants.O_NOFOLLOW | constants.O_NONBLOCK;
 
-export const RelayPidSchema = z.int().min(2);
+export const RelayPidSchema = z.int().min(2).max(0x7fff_ffff);
 const Port = z.int().min(1).max(65_535);
-export const RelayVersionSchema = z.string().max(64);
+export const RelayVersionSchema = z.string().min(1).max(64);
 export const RelayNonceSchema = z.string().regex(/^[a-f0-9]{32}$/);
 export const RelayTimeSchema = z.iso.datetime({ offset: true }).refine((time) => Number.isFinite(Date.parse(time)));
 const unsafePath = (): "unsafe_path" => "unsafe_path";
@@ -51,7 +51,7 @@ const HandoverRequestSchema = z.strictObject({
   targetPid: RelayPidSchema,
   nonce: RelayNonceSchema,
   requestedAt: z.string().max(64).pipe(RelayTimeSchema),
-  expectedVersion: RelayVersionSchema.min(1),
+  expectedVersion: RelayVersionSchema,
   execPath: LaunchPath,
   entry: LaunchPath,
   requesterPid: RelayPidSchema,
@@ -159,8 +159,12 @@ async function writePrivateRecord<T extends StopRequest | HandoverRequest>(path:
 
 export type RelayOwner = Omit<RelayRecord, "schemaVersion" | "port">;
 
+/** A restart must not replace a record that changed during a probe or a staged write. */
+export const sameRelayOwner = (current: RelayRecord | undefined, expected: RelayRecord): boolean =>
+  isDeepStrictEqual(current, expected);
+
 export async function stageRelayRecord(
-  port: number, home: string, owner: RelayOwner, expected?: Pick<RelayOwner, "pid" | "nonce">,
+  port: number, home: string, owner: RelayOwner, expected?: RelayRecord,
 ): Promise<RelayPathResult<StagedPrivateWrite>> {
   const record = RecordSchema.safeParse({ ...owner, schemaVersion: 1, port });
   if (!record.success) return err("unsafe_path");
@@ -173,7 +177,7 @@ export async function stageRelayRecord(
     discard: staged.value.discard,
     publish: (allowed = () => true) => staged.value.publish(() => {
       const current = readRelayRecordForOwner(port, home);
-      return current.ok && current.value?.pid === expected.pid && current.value.nonce === expected.nonce && allowed();
+      return current.ok && sameRelayOwner(current.value, expected) && allowed();
     }),
   });
 }
@@ -335,14 +339,25 @@ export function readHandoverRequest(
   return resolveHandoverPaths(request);
 }
 
-export function removeOwnHandoverRequest(port: number, home: string, request: HandoverRequest): RelayPathResult<boolean> {
+function ownHandoverPath(port: number, home: string, request: HandoverRequest): RelayPathResult<string | undefined> {
   const folder = checkFolder(port, home, false);
-  if (!folder.ok) return folder;
-  if (folder.value === undefined) return ok(false);
+  if (!folder.ok || folder.value === undefined) return folder;
   const path = join(folder.value, HANDOVER_REQUEST_NAME);
   const result = readHandoverRequestAt(path);
   if (!result.ok) return result;
-  return isDeepStrictEqual(result.value, request) ? unlinkRecord(path) : ok(false);
+  return ok(isDeepStrictEqual(result.value, request) ? path : undefined);
+}
+
+/** Another restart can replace the request while this caller waits for health. */
+export function ownsHandoverRequest(port: number, home: string, request: HandoverRequest): boolean {
+  const own = ownHandoverPath(port, home, request);
+  return own.ok && own.value !== undefined && resolveHandoverPaths(request).ok;
+}
+
+export function removeOwnHandoverRequest(port: number, home: string, request: HandoverRequest): RelayPathResult<boolean> {
+  const own = ownHandoverPath(port, home, request);
+  if (!own.ok) return own;
+  return own.value === undefined ? ok(false) : unlinkRecord(own.value);
 }
 
 function consumeRequest<T>(path: string, read: (path: string) => RelayPathResult<T | undefined>): RelayPathResult<T | undefined> {

@@ -1,8 +1,8 @@
 import { Server, Socket } from "node:net";
 import { z } from "zod";
 import { RelayNonceSchema, RelayPidSchema, RelayTimeSchema, RelayVersionSchema, readRelayRecordForOwner,
-  stageRelayRecord, type HandoverRequest, type RelayRecord } from "./relay-record.js";
-import { ActionCapabilitySchema, readActionControlOwner, stageActionControl, type ActionControlOwner } from "./routing/action-control.js";
+  sameRelayOwner, stageRelayRecord, type HandoverRequest, type RelayRecord } from "./relay-record.js";
+import { ActionCapabilitySchema, actionDirectory, readActionControlOwner, stageActionControl, type ActionControlOwner } from "./routing/action-control.js";
 import { err, ok, type Result } from "./result.js";
 
 export const HANDOVER_ACK_MS = 8_000;
@@ -17,7 +17,7 @@ export const HandoverParentMessageSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("ack") }),
   z.strictObject({ type: z.literal("abort") }),
 ]);
-const identity = { pid: RelayPidSchema, nonce: RelayNonceSchema, version: RelayVersionSchema.min(1) };
+const identity = { pid: RelayPidSchema, nonce: RelayNonceSchema, version: RelayVersionSchema };
 export const HandoverChildMessageSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("hello"), ...identity }),
   z.strictObject({ type: z.literal("listening"), ...identity, startedAt: z.string().max(64).pipe(RelayTimeSchema),
@@ -42,8 +42,10 @@ export interface HandoverPublication {
 }
 export async function stageHandoverPublication(
   home: string, parent: RelayRecord, next: RelayRecord, oldControl: ActionControlOwner | undefined,
-  capability: string | null, actionsDirectory?: string,
+  capability: string | null, actionsDirectory = actionDirectory(home),
 ): Promise<Result<HandoverPublication, "unsafe_path">> {
+  const current = readRelayRecordForOwner(next.port, home);
+  if (!current.ok || !sameRelayOwner(current.value, parent)) return err("unsafe_path");
   const [record, control] = await Promise.all([
     stageRelayRecord(next.port, home, next, parent),
     stageActionControl(next.port, oldControl, capability === null ? undefined : { pid: next.pid, capability }, actionsDirectory),
@@ -58,7 +60,7 @@ export async function stageHandoverPublication(
 
 export async function recoverHandover(
   home: string, parent: RelayRecord, next: RelayRecord, capability: string | null, allowed: () => boolean,
-  actionsDirectory?: string,
+  actionsDirectory = actionDirectory(home),
 ): Promise<Result<void, "unsafe_path">> {
   const control = readActionControlOwner(next.port, actionsDirectory);
   if (!control.ok) return control;
@@ -69,7 +71,7 @@ export async function recoverHandover(
   const publication = staged.value;
   const canPublish = (): boolean => {
     const current = readRelayRecordForOwner(next.port, home);
-    return current.ok && current.value !== undefined && sameOwner(current.value, parent) && allowed();
+    return current.ok && sameRelayOwner(current.value, parent) && allowed();
   };
   try {
     const updated = publication.publishControl(canPublish);
@@ -118,10 +120,8 @@ export function startRelayDrain(d: DrainDeps): void {
   };
   const cancel = d.clock.after(RELAY_DRAIN_MS, () => {
     const count = d.server.connectionCount();
-    if (count > 0) {
-      d.logDeadline(count);
-      d.server.destroyConnections();
-    }
+    d.logDeadline(count);
+    if (count > 0) d.server.destroyConnections();
     void finish().then(exit, exit);
     exit();
   });
@@ -267,8 +267,6 @@ interface TakeoverDeps {
 }
 
 type TakeoverPhase = "waiting" | "adopting" | "listening" | "recovering" | "done";
-const sameOwner = (a: RelayRecord, b: RelayRecord): boolean => a.pid === b.pid && a.nonce === b.nonce &&
-  a.version === b.version && a.startedAt === b.startedAt && a.managedBy === b.managedBy;
 
 export function takeOverRelay(d: TakeoverDeps): Promise<Result<RelayRecord, "refused" | "aborted">> {
   return new Promise((resolve) => {
@@ -294,10 +292,12 @@ export function takeOverRelay(d: TakeoverDeps): Promise<Result<RelayRecord, "ref
     };
     const reconcile = (): void => {
       if (phase !== "listening") return;
+      // A read that starts before the fence can still see the old file after a rename.
+      const beforeFence = d.clock.now() < commitBy;
       const read = d.readOwner();
       const owner = read.ok ? read.value : undefined;
-      if (owner !== undefined && sameOwner(owner, d.owner)) { finish("owned"); return; }
-      if (owner !== undefined && parent !== undefined && sameOwner(owner, parent) && d.parentDead()) {
+      if (sameRelayOwner(owner, d.owner)) { finish("owned"); return; }
+      if (owner !== undefined && parent !== undefined && sameRelayOwner(owner, parent) && d.parentDead()) {
         phase = "recovering";
         const by = d.clock.now() + HANDOVER_ACK_MS;
         arm(HANDOVER_ACK_MS, () => finish("aborted"));
@@ -306,8 +306,7 @@ export function takeOverRelay(d: TakeoverDeps): Promise<Result<RelayRecord, "ref
         return;
       }
       // Loss can reach the child first. Give the parent until its guarded rename deadline.
-      const remaining = commitBy - d.clock.now();
-      if (remaining > 0) arm(remaining, reconcile);
+      if (beforeFence) arm(Math.max(0, commitBy - d.clock.now()), reconcile);
       else finish("aborted");
     };
     const lost = (): void => {
@@ -353,7 +352,7 @@ export function takeOverRelay(d: TakeoverDeps): Promise<Result<RelayRecord, "ref
         if (parsed.data.type === "abort") { finish("aborted"); return; }
         if (phase === "listening" && parsed.data.type === "ack") {
           const owner = d.readOwner();
-          if (owner.ok && owner.value !== undefined && sameOwner(owner.value, d.owner)) { finish("owned"); return; }
+          if (owner.ok && sameRelayOwner(owner.value, d.owner)) { finish("owned"); return; }
         }
       }
       lost();

@@ -9,8 +9,8 @@ import { RoutingError } from "./routing-types.js";
 import { isPrivateFolder } from "./state-dir.js";
 
 const MAX_BYTES = 4096;
-const defaultDirectory = (): string => join(homedir(), ".cache", "subswitch", "actions");
-export const actionControlPath = (port: number, directory = defaultDirectory()): string => join(directory, String(port), "control.json");
+export const actionDirectory = (home = homedir()): string => join(home, ".cache", "subswitch", "actions");
+export const actionControlPath = (port: number, directory = actionDirectory()): string => join(directory, String(port), "control.json");
 export const ActionCapabilitySchema = z.string().regex(/^[a-f0-9]{64}$/);
 const OwnerSchema = z.strictObject({ pid: z.int().positive(), capability: ActionCapabilitySchema });
 const ControlSchema = OwnerSchema.extend({ schemaVersion: z.literal(1), port: z.int().min(1).max(65_535) });
@@ -61,7 +61,7 @@ const unchanged = (port: number, directory: string, path: string, owner: ActionC
 };
 
 export async function publishActionControl(
-  port: number, capability: string, actionsDirectory = defaultDirectory(), pid = process.pid,
+  port: number, capability: string, actionsDirectory = actionDirectory(), pid = process.pid,
 ): Promise<() => Promise<void>> {
   const path = actionControlPath(port, actionsDirectory);
   await prepareDirectory(actionsDirectory, path);
@@ -75,7 +75,7 @@ export async function publishActionControl(
 }
 
 /** Exit cleanup does not remove an unreadable or replaced file. */
-export function removeOwnActionControl(port: number, owner: ActionControlOwner, actionsDirectory = defaultDirectory()): void {
+export function removeOwnActionControl(port: number, owner: ActionControlOwner, actionsDirectory = actionDirectory()): void {
   try {
     const path = actionControlPath(port, actionsDirectory);
     verifyDirectory(actionsDirectory, path);
@@ -91,7 +91,7 @@ export interface StagedActionControl extends StagedPrivateWrite {
 
 /** Stage the child value and, if present, the old relay's value before either is published. */
 export async function stageActionControl(
-  port: number, old: ActionControlOwner | undefined, next: ActionControlOwner | undefined, actionsDirectory = defaultDirectory(),
+  port: number, old: ActionControlOwner | undefined, next: ActionControlOwner | undefined, actionsDirectory = actionDirectory(),
 ): Promise<Result<StagedActionControl, "unsafe_path">> {
   const path = actionControlPath(port, actionsDirectory);
   const failure = (): "unsafe_path" => "unsafe_path";
@@ -103,13 +103,11 @@ export async function stageActionControl(
     if (owner === undefined) return ok({
       discard: async () => {},
       publish(allowed = () => true) {
-        try {
-          if (!allowed()) return err(failure());
-          unlinkSync(path);
-          return ok(undefined);
-        } catch (cause) {
-          return hasCode(cause, "ENOENT") ? ok(undefined) : err(failure());
-        }
+        // Only a missing file at unlink is harmless. A missing parent during the guard is not.
+        try { if (!allowed()) return err(failure()); }
+        catch { return err(failure()); }
+        try { unlinkSync(path); return ok(undefined); }
+        catch (cause) { return hasCode(cause, "ENOENT") ? ok(undefined) : err(failure()); }
       },
     });
     const record = ControlSchema.safeParse({ ...owner, schemaVersion: 1, port });
@@ -130,7 +128,7 @@ export async function stageActionControl(
 }
 
 export function readActionControlOwner(
-  port: number, directory = defaultDirectory(),
+  port: number, directory = actionDirectory(),
 ): Result<ActionControlOwner | undefined, "unsafe_path"> {
   try {
     const path = actionControlPath(port, directory);
