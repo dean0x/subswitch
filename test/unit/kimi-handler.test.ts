@@ -158,17 +158,28 @@ it("sends only the Kimi bearer, the fixed identity headers and the protocol head
   assert.equal(JSON.stringify(call).includes(CLIENT_SIGN_IN), false, "the client sign-in must not reach Kimi");
 });
 
-it("sends the client output_config to Kimi unchanged and logs no effort drop", async () => {
-  const output_config = { effort: "client-effort", format: { type: "json_schema" } };
-  const expected = JSON.stringify(output_config);
+it("sends a supported Kimi effort without an effort drop warning", async () => {
   const { send, sent, logs } = rig([() => sseResponse(textReply)]);
-  const res = await send(request({ output_config }));
+  const res = await send(request({ output_config: { effort: "high" } }));
 
   assert.equal(res.statusCode, 200);
-  assert.equal(sent.length, 1);
-  assert.ok(String(sent[0]?.init.body).includes(`"output_config":${expected}`));
+  assert.deepEqual(sent[0]?.body["output_config"], { effort: "high" });
   assert.deepEqual(logs.filter((line) => /\bevent=unsupported_effort_dropped\b/.test(line)), []);
 });
+
+for (const [effort, label] of [["medium", "medium"], ["xhigh", "xhigh"], ["client-effort", "other"]]) {
+  it(`drops Kimi effort ${effort} and logs one fixed warning`, async () => {
+    const { send, sent, logs } = rig([() => sseResponse(textReply)]);
+    const format = { type: "json_schema" };
+    const res = await send(request({ output_config: { effort, format } }));
+
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(logs.filter((line) => /\bevent=unsupported_effort_dropped\b/.test(line)), [
+      `level=warn event=unsupported_effort_dropped provider=kimi effort=${label}`,
+    ]);
+    assert.deepEqual(sent[0]?.body["output_config"], { format });
+  });
+}
 
 const tool = { name: "Read", input_schema: { type: "object" } };
 

@@ -7,6 +7,8 @@
  * server-side cache, keyed by the conversation key and the first tool_use id of its turn.
  */
 import type { AnthropicMessage, AnthropicRequest } from "./anthropic-wire-types.js";
+import { selectEffortId } from "./effort.js";
+import { KIMI_DEFAULT_EFFORT, KIMI_EFFORT_IDS } from "./kimi-models.js";
 import { isPlainObject } from "./plain-object.js";
 import { reasoningKey } from "./together-request.js";
 
@@ -57,13 +59,20 @@ const mapMessage = (message: AnthropicMessage, replay: (toolId: string) => reado
 };
 
 /** Build the Kimi body from a parsed client request. The client request does not change. */
-export const buildKimiRequest = (request: AnthropicRequest, options: KimiRequestOptions): KimiRequestBody => {
+export const buildKimiRequest = (request: AnthropicRequest, options: KimiRequestOptions) => {
   const { conversationKey, getThinking } = options;
   const replay = (toolId: string): readonly KimiThinkingBlock[] | undefined =>
     conversationKey === undefined ? undefined : getThinking(reasoningKey(conversationKey, toolId));
   // The client metadata names the client account, so it does not go to Kimi.
-  const { metadata: _metadata, ...fields } = request;
+  const { metadata: _metadata, output_config, ...fields } = request;
+  const { effort, ...outputFields } = output_config ?? {};
+  const wire = selectEffortId(KIMI_EFFORT_IDS, KIMI_DEFAULT_EFFORT, effort);
+  const outputConfig = effort === undefined || wire.dropped !== undefined ? outputFields : { ...outputFields, effort: wire.id };
   const messages = request.messages.flatMap((message) => mapMessage(message, replay) ?? []);
   // Both client modes use the same upstream stream. The runner folds it for a JSON reply.
-  return { ...fields, model: options.model, messages, stream: true };
+  const body: KimiRequestBody = {
+    ...fields, ...(output_config === undefined ? {} : { output_config: outputConfig }),
+    model: options.model, messages, stream: true,
+  };
+  return { body, droppedEffort: wire.dropped };
 };

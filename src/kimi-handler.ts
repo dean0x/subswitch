@@ -88,7 +88,12 @@ export const createKimiHandler = (deps: KimiHandlerDeps): ProviderHandler => {
       }
       const request = { ...parsed.data, model: canonicalModel };
       const conversationKey = deriveConversationKey(request);
-      const body = buildKimiRequest(request, { model: canonicalModel, getThinking, ...(conversationKey === undefined ? {} : { conversationKey }) });
+      const { body, droppedEffort } = buildKimiRequest(request, {
+        model: canonicalModel, getThinking, ...(conversationKey === undefined ? {} : { conversationKey }),
+      });
+      if (droppedEffort !== undefined) {
+        logger.log("warn", "unsupported_effort_dropped", { provider: "kimi", effort: droppedEffort });
+      }
 
       let diagnostics: ReturnType<typeof createKimiSseTranslator>["diagnostics"] | undefined;
       const outcome = await runTranslatedLeg(res, {

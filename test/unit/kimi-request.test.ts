@@ -17,7 +17,7 @@ const kimiThinking: readonly KimiThinkingBlock[] = [
 ];
 
 const build = (fields: Partial<AnthropicRequest>, options: Partial<KimiRequestOptions> = {}) =>
-  buildKimiRequest({ model: "kimi:kimi-for-coding", messages: [userTurn], ...fields }, { model, getThinking: () => undefined, ...options });
+  buildKimiRequest({ model: "kimi:kimi-for-coding", messages: [userTurn], ...fields }, { model, getThinking: () => undefined, ...options }).body;
 
 const blockTypes = (body: ReturnType<typeof build>): string[] => body.messages.flatMap((message) =>
   typeof message.content === "string" ? [] : message.content.map((block) => String(block["type"])));
@@ -36,11 +36,31 @@ it("sends the canonical model and always asks Kimi for a stream", () => {
   }
 });
 
-it("sends the complete client output_config to Kimi unchanged", () => {
-  const output_config = { effort: "client-effort", format: { type: "json_schema" } };
+for (const effort of ["low", "high", "max"]) {
+  it(`copies output_config and sends Kimi effort ${effort}`, () => {
+    const format = { type: "json_schema" };
+    const output_config = Object.freeze({ effort, format });
+    const body = build({ output_config });
+
+    assert.deepEqual(body["output_config"], { effort, format });
+    assert.notEqual(body["output_config"], output_config);
+  });
+}
+
+for (const effort of ["medium", "xhigh", "toString"]) {
+  it(`omits Kimi effort ${effort} but keeps other output_config fields`, () => {
+    const format = { type: "json_schema" };
+    const body = build({ output_config: Object.freeze({ effort, format }) });
+
+    assert.deepEqual(body["output_config"], { format });
+  });
+}
+
+it("keeps output_config without adding a default effort", () => {
+  const output_config = { format: { type: "json_schema" } };
   const body = build({ output_config });
 
-  assert.equal(JSON.stringify(body["output_config"]), JSON.stringify(output_config));
+  assert.deepEqual(body["output_config"], output_config);
 });
 
 it("does not send the client metadata to Kimi", () => {
