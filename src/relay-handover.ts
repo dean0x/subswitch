@@ -9,6 +9,7 @@ export const HANDOVER_ACK_MS = 8_000;
 const HELLO_MS = 8_000;
 const LISTENING_MS = 8_000;
 export const RELAY_DRAIN_MS = 900_000;
+const RELAY_DRAIN_GRACE_MS = 30_000;
 
 // Both processes use the same host monotonic clock. Do not use process uptime or wall time.
 export const handoverNow = (): number => Number(process.hrtime.bigint() / 1_000_000n);
@@ -110,22 +111,26 @@ interface HandoverDeps {
 }
 export function startRelayDrain(d: DrainDeps): void {
   let finished = false;
-  let cleanup: Promise<void> | undefined;
-  const finish = (): Promise<void> => cleanup ??= d.finish();
+  let cleanupStarted = false;
   const exit = (): void => {
     if (finished) return;
     finished = true;
     cancel();
     d.exit(0);
   };
-  const cancel = d.clock.after(RELAY_DRAIN_MS, () => {
+  const startCleanup = (): void => {
+    if (finished || cleanupStarted) return;
+    cleanupStarted = true;
+    void d.finish().then(exit, exit);
+  };
+  let cancel = d.clock.after(RELAY_DRAIN_MS, () => {
+    cancel = d.clock.after(RELAY_DRAIN_GRACE_MS, exit);
     const count = d.server.connectionCount();
     d.logDeadline(count);
     if (count > 0) d.server.destroyConnections();
-    void finish().then(exit, exit);
-    exit();
+    startCleanup();
   });
-  d.server.stopAccepting(() => { if (!finished) void finish().then(exit, exit); });
+  d.server.stopAccepting(startCleanup);
 }
 
 type ChildIdentity = Extract<HandoverChildMessage, { type: "hello" }>;
@@ -161,7 +166,9 @@ export function createRelayHandover(d: HandoverDeps) {
     a.phase = { kind: "aborting" };
     a.cancel();
     d.log("handover_aborted");
-    a.cancel = d.clock.after(hasHandle ? HANDOVER_ACK_MS + RELAY_DRAIN_MS : HELLO_MS, () => {
+    // Give a child that has the handle time to detect the abort, then drain and close its providers.
+    const abortMs = hasHandle ? HANDOVER_ACK_MS + RELAY_DRAIN_MS + RELAY_DRAIN_GRACE_MS : HELLO_MS;
+    a.cancel = d.clock.after(abortMs, () => {
       a.child.kill();
       release(a);
     });

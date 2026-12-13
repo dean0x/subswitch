@@ -10,9 +10,10 @@ import { lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { noopLogger } from "../../src/logger.js";
-import { publishRelayRecord, readRelayRecord, readRelayRecordForOwner, relayFolder, stageRelayRecord, type RelayRecord } from "../../src/relay-record.js";
+import { publishRelayRecord, readRelayRecord, readRelayRecordForOwner, relayFolder, stageRelayRecord,
+  type HandoverRequest, type RelayRecord } from "../../src/relay-record.js";
 import { actionControlPath, publishActionControl, readActionControlOwner, stageActionControl } from "../../src/routing/action-control.js";
-import { err, ok } from "../../src/result.js";
+import { err, ok, type Result } from "../../src/result.js";
 import { createProxyServer, listenServer } from "../../src/server.js";
 import { buildTestDeps } from "../helpers/server-deps.js";
 import { loadConfig } from "../../src/config.js";
@@ -39,7 +40,16 @@ function fakeClock() {
   };
 }
 
-function fixture(fault?: "action" | "record" | "disconnect" | "deadline", owner: RelayRecord = old, disableSweep = () => {}) {
+interface FixtureOptions {
+  readonly fault?: "action" | "record" | "disconnect" | "deadline";
+  readonly owner?: RelayRecord;
+  readonly disableSweep?: () => void;
+  readonly finishDrain?: () => Promise<void>;
+  readonly readRequest?: (valid: HandoverRequest) => Result<HandoverRequest | undefined, "unsafe_path">;
+  readonly spawn?: (child: HandoverChild) => Result<HandoverChild, "unsafe_path" | "child_exited">;
+}
+
+function fixture({ fault, owner = old, disableSweep, finishDrain, readRequest = ok, spawn = ok }: FixtureOptions = {}) {
   const clock = fakeClock();
   const events: string[] = [];
   let observer: Parameters<HandoverChild["observe"]>[0] | undefined;
@@ -63,15 +73,20 @@ function fixture(fault?: "action" | "record" | "disconnect" | "deadline", owner:
   const drain = () => startRelayDrain({ clock,
     server: { stopAccepting(done) { events.push("stop accepting"); drained = done; },
       connectionCount: () => connections, destroyConnections: () => { events.push("close connections"); } },
-    finish: async () => { events.push("close providers and upstream"); },
+    finish: async () => { events.push("close providers and upstream"); await finishDrain?.(); },
     logDeadline: (count) => { events.push(`drain_deadline ${count}`); },
     exit: () => { events.push("exit 0"); },
   });
   const parent = createRelayHandover({ owner, clock, listener,
-    readRequest: () => ok({ targetPid: owner.pid, nonce: owner.nonce, requestedAt: owner.startedAt,
+    readRequest: () => readRequest({ targetPid: owner.pid, nonce: owner.nonce, requestedAt: owner.startedAt,
       expectedVersion: hello.version, requesterPid: 122, execPath: "/node", entry: "/entry" }),
-    spawn: () => { events.push("spawn"); return ok(child); },
-    disableCursorSweep() { disableSweep(); events.push("disable sweep"); },
+    spawn: () => {
+      events.push("spawn");
+      const spawned = spawn(child);
+      if (spawned.ok) connected = true;
+      return spawned;
+    },
+    disableCursorSweep() { disableSweep?.(); events.push("disable sweep"); },
     stage: async (next): Promise<ReturnType<typeof ok<HandoverPublication>>> => {
       events.push("stage");
       return ok({
@@ -113,18 +128,25 @@ it("TP-137 and TP-136: commits in order and closes resources only after the last
   assert.equal(rig.clock.pending(), 0);
 });
 
-it("TP-138: cuts an open stream at 900 seconds and records the connection count", async () => {
-  const rig = fixture();
+it("TP-138: cuts an open stream at 900 seconds and exits when cleanup ends before the grace expires", async () => {
+  const cleanup = deferred<void>();
+  const rig = fixture({ finishDrain: () => cleanup.promise });
   await rig.commit();
   rig.clock.advance(899_999);
   assert.ok(!rig.events.includes("close connections"));
   rig.clock.advance(1);
+  assert.deepEqual(rig.events.slice(-3), ["drain_deadline 1", "close connections", "close providers and upstream"]);
+  rig.connectionEnds();
+  rig.clock.advance(10_000);
+  await setImmediate();
+  assert.ok(!rig.events.includes("exit 0"));
+  cleanup.resolve();
   await setImmediate();
   assert.deepEqual(rig.events.slice(-4), ["drain_deadline 1", "close connections", "close providers and upstream", "exit 0"]);
   assert.equal(rig.clock.pending(), 0);
 });
 
-it("exits at the drain deadline even if provider cleanup has not finished", async () => {
+it("exits once after the drain grace even if provider cleanup has not finished", async () => {
   const clock = fakeClock();
   const events: string[] = [];
   const cleanup = deferred<void>();
@@ -134,10 +156,14 @@ it("exits at the drain deadline even if provider cleanup has not finished", asyn
     exit: (code) => events.push(`exit ${code}`),
   });
   clock.advance(900_000);
+  clock.advance(29_999);
+  assert.deepEqual(events, ["deadline 0"]);
+  clock.advance(1);
   assert.deepEqual(events, ["deadline 0", "exit 0"]);
+  assert.equal(clock.pending(), 0);
   cleanup.resolve();
   await setImmediate();
-  assert.equal(events.length, 2);
+  assert.deepEqual(events, ["deadline 0", "exit 0"]);
   assert.equal(clock.pending(), 0);
 });
 
@@ -165,6 +191,26 @@ it("aborts a child that does not send hello by eight seconds", () => {
   assert.equal(rig.clock.pending(), 0);
 });
 
+it("kills before it sends the handle and accepts another restart eight seconds after abort without a child exit", () => {
+  const rig = fixture();
+  rig.parent.start();
+  rig.clock.advance(8_000);
+  assert.deepEqual(rig.events.slice(-3), ["handover_aborted", "abort", "kill"]);
+  assert.ok(!rig.events.includes("handle"));
+
+  rig.clock.advance(7_999);
+  rig.parent.start();
+  assert.equal(rig.events.at(-1), "handover_ignored");
+  rig.clock.advance(1);
+  assert.equal(rig.clock.pending(), 0);
+
+  rig.parent.start();
+  rig.message(hello);
+  assert.equal(rig.events.at(-1), "handle");
+  rig.childExit();
+  assert.equal(rig.clock.pending(), 0);
+});
+
 it("TP-150: ignores late listening and leaves both records with the old relay", async () => {
   const rig = fixture();
   rig.parent.start();
@@ -181,7 +227,7 @@ it("TP-150: ignores late listening and leaves both records with the old relay", 
 
 for (const fault of ["action", "record", "disconnect", "deadline"] as const) {
   it(`TP-151/155/156: does not commit on ${fault} and restores old ownership`, async () => {
-    const rig = fixture(fault);
+    const rig = fixture({ fault });
     await rig.commit();
     assert.deepEqual(rig.owners(), [120, 120]);
     assert.ok(!rig.events.includes("record publish"));
@@ -220,6 +266,21 @@ it("TP-157: aborts a precommit child and waits for it before normal shutdown", (
   assert.equal(rig.clock.pending(), 0);
 });
 
+it("TP-157: kills a stuck handle holder after the drain and grace, then runs the deferred stop", () => {
+  const rig = fixture();
+  rig.parent.start();
+  rig.message(hello);
+  rig.parent.stop(() => { rig.events.push("shutdown"); });
+  assert.deepEqual(rig.events.slice(-3), ["handle", "handover_aborted", "abort"]);
+
+  rig.clock.advance(937_999);
+  assert.equal(rig.events.includes("kill"), false);
+  assert.equal(rig.events.includes("shutdown"), false);
+  rig.clock.advance(1);
+  assert.deepEqual(rig.events.slice(-4), ["kill", "disconnect", "unref", "shutdown"]);
+  assert.equal(rig.clock.pending(), 0);
+});
+
 it("TP-158: a postcommit stop does not interrupt the existing drain", async () => {
   const rig = fixture();
   await rig.commit();
@@ -232,9 +293,41 @@ it("TP-158: a postcommit stop does not interrupt the existing drain", async () =
 });
 
 it("refuses a handover for a launchd relay", () => {
-  const rig = fixture(undefined, { ...old, managedBy: "launchd" });
+  const rig = fixture({ owner: { ...old, managedBy: "launchd" } });
   rig.parent.start();
   assert.ok(!rig.events.includes("spawn"));
+  assert.equal(rig.clock.pending(), 0);
+});
+
+for (const [label, refusal] of [["unsafe", err("unsafe_path" as const)], ["absent", ok(undefined)]] as const) {
+  it(`refuses an ${label} restart request without blocking the next restart`, () => {
+    let rejectRequest = true;
+    const rig = fixture({ readRequest: (valid) => rejectRequest ? refusal : ok(valid) });
+    rig.parent.start();
+    assert.deepEqual(rig.events, ["handover_refused"]);
+    assert.equal(rig.clock.pending(), 0);
+
+    rejectRequest = false;
+    rig.parent.start();
+    rig.message(hello);
+    assert.equal(rig.events.at(-1), "handle");
+    rig.childExit();
+    assert.equal(rig.clock.pending(), 0);
+  });
+}
+
+it("reports a replacement spawn failure without blocking the next restart", () => {
+  let failSpawn = true;
+  const rig = fixture({ spawn: (child) => failSpawn ? err("child_exited") : ok(child) });
+  rig.parent.start();
+  assert.deepEqual(rig.events, ["disable sweep", "spawn", "handover_spawn_failed"]);
+  assert.equal(rig.clock.pending(), 0);
+
+  failSpawn = false;
+  rig.parent.start();
+  rig.message(hello);
+  assert.equal(rig.events.at(-1), "handle");
+  rig.childExit();
   assert.equal(rig.clock.pending(), 0);
 });
 
@@ -370,7 +463,7 @@ for (const pending of [false, true]) {
     const reply = pending ? send() : undefined;
     void reply?.catch(() => undefined);
     await ready;
-    const rig = fixture(undefined, old, deps.disableCursorSweep);
+    const rig = fixture({ disableSweep: deps.disableCursorSweep });
     rig.parent.start();
     const workspace = join(stateDir, "cursor", String(address.port), "11111111-1111-4111-8111-111111111111");
     const configDir = join(stateDir, "cursor-config", String(address.port), "11111111-1111-4111-8111-111111111111");
@@ -421,7 +514,6 @@ it("TP-136: marks each reply during drain and waits for the last admitted socket
   const firstReply = response(address.port, "/fixture", first);
   void firstReply.catch(() => undefined);
   await started;
-  assert.equal(typeof server.stopAccepting, "function");
   let ended = false;
   const closed = once(server, "close", { signal: AbortSignal.timeout(3000) });
   void closed.catch(() => undefined);
