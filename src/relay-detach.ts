@@ -136,6 +136,15 @@ function detachedNodeOptions(input: string): Result<string, string> {
   return ok(removed ? retained.join(" ") : input);
 }
 
+export const detachedNodeArgs = (args: readonly string[]): string[] => args.filter((arg, i) => keepNodeArg(arg, args[i - 1]));
+
+export function detachedRelayEnv(env: Readonly<NodeJS.ProcessEnv>): Result<NodeJS.ProcessEnv, string> {
+  const nodeOptions = env["NODE_OPTIONS"];
+  const filtered = nodeOptions === undefined ? undefined : detachedNodeOptions(nodeOptions);
+  if (filtered !== undefined && !filtered.ok) return filtered;
+  return ok({ ...env, SUBSWITCH_MANAGED_BY: "detach", ...(filtered === undefined ? {} : { NODE_OPTIONS: filtered.value }) });
+}
+
 function readiness(check: RelayClassification, d: DetachDeps, port: number): Outcome | undefined {
   switch (check.kind) {
     case "verified": {
@@ -239,19 +248,18 @@ export async function detachRelay(d: DetachDeps): Promise<0 | 1> {
   const found = existing(check);
   if (found !== undefined) return report(d, found, port);
 
-  const nodeOptions = env["NODE_OPTIONS"];
-  const filtered = nodeOptions === undefined ? undefined : detachedNodeOptions(nodeOptions);
-  if (filtered !== undefined && !filtered.ok) { d.fail(filtered.error); return 1; }
+  const filtered = detachedRelayEnv(env);
+  if (!filtered.ok) { d.fail(filtered.error); return 1; }
   const boot = openBootLog(port, d.home);
   if (!boot.ok) return report(d, problem(boot.error), port);
-  const argv = execArgv.filter((arg, i) => keepNodeArg(arg, execArgv[i - 1]));
+  const argv = detachedNodeArgs(execArgv);
   argv.push(entry, "serve", "--port", String(port));
   if (d.verbose) argv.push("--verbose");
   if (d.quiet) argv.push("--quiet");
   const child = d.spawn(execPath, argv, {
     detached: true,
     stdio: ["ignore", "ignore", boot.value],
-    env: { ...env, SUBSWITCH_MANAGED_BY: "detach", ...(filtered === undefined ? {} : { NODE_OPTIONS: filtered.value }) },
+    env: filtered.value,
   });
   try {
     closeSync(boot.value);

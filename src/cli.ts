@@ -33,13 +33,15 @@ import { SUBSWITCH_NAME, SUBSWITCH_VERSION } from "./version.js";
 import { claudeModelRows } from "./claude-models.js";
 import { routingDiscovery } from "./routing/routing-discovery.js";
 import { runAction } from "./run-action.js";
-import { publishActionControl } from "./routing/action-control.js";
+import { publishActionControl, stageActionControl } from "./routing/action-control.js";
 import { detachRelay } from "./relay-detach.js";
-import { runLaunchctl, spawnRelay } from "./relay-exec.js";
+import { runLaunchctl, spawnHandoverChild, spawnRelay } from "./relay-exec.js";
+import { createRelayHandover, handoverNow, startRelayDrain } from "./relay-handover.js";
+import { err, ok } from "./result.js";
 import { checkServiceParents, installService, loadServiceConfig, uninstallService, type ServiceDeps } from "./relay-service.js";
-import { createRelayLogger, truncateLaunchdStderr, writeFatalLineSync, writeStopLineSync, type RelayLogMode, type RelayStopFields } from "./relay-log.js";
-import { classifyRelay, createRelayNonce, ensureRelayFolder, publishRelayRecord, readRelayRecord, readStopRequest,
-  relayFolder, removeOwnRelayRecord, requestLoopbackHealth, STOP_REQUEST_MAX_AGE_MS } from "./relay-record.js";
+import { createRelayLogger, truncateLaunchdStderr, writeDrainDeadlineLineSync, writeFatalLineSync, writeStopLineSync, type RelayLogMode, type RelayStopFields } from "./relay-log.js";
+import { classifyRelay, createRelayNonce, ensureRelayFolder, publishRelayRecord, readHandoverRequest, readRelayRecord, readStopRequest,
+  relayFolder, removeOwnRelayRecord, requestLoopbackHealth, stageRelayRecord, STOP_REQUEST_MAX_AGE_MS } from "./relay-record.js";
 import { stopRelay } from "./relay-stop.js";
 import { appendRotatingPrivateFile } from "./private-file.js";
 import { LimitRecorder, limitDirectory, withLimitRecorder, readLimitObservations } from "./limit-recorder.js";
@@ -462,12 +464,51 @@ const serve = async (
   deps.logger.log("info", "relay_started", { pid, version: SUBSWITCH_VERSION });
 
   let removeActionControl: (() => Promise<void>) | undefined;
-  if (effectiveConfig.configVersion === 2 && deps.sharedRouting) {
-    try { removeActionControl = await publishActionControl(effectiveConfig.port, deps.sharedRouting.actions.capability); }
+  const capability = effectiveConfig.configVersion === 2 ? deps.sharedRouting?.actions.capability : undefined;
+  if (capability !== undefined) {
+    try { removeActionControl = await publishActionControl(effectivePort, capability); }
     catch (error) { removeRelayRecordOnce(); await deps.shutdownProviders(); server.close(); throw error; }
   }
-  const shutdown = (signal: NonNullable<RelayStopFields["signal"]>): void => {
-    const signalAt = Date.now();
+  const clock = {
+    now: handoverNow,
+    after(ms: number, run: () => void) {
+      const timer = setTimeout(run, ms);
+      return () => clearTimeout(timer);
+    },
+  };
+  const handover = published.ok ? createRelayHandover({
+    owner: published.value, clock, listener: server,
+    readRequest: () => readHandoverRequest(effectivePort, home, pid, nonce),
+    spawn: (request) => spawnHandoverChild(request, effectivePort, home, process),
+    disableCursorSweep: deps.disableCursorSweep,
+    log: (event) => deps.logger.log("warn", event),
+    stage: async (next, childCapability) => {
+      const [record, control] = await Promise.all([
+        stageRelayRecord(effectivePort, home, next, published.value),
+        stageActionControl(effectivePort, capability === undefined ? undefined : { pid, capability },
+          childCapability === null ? undefined : { pid: next.pid, capability: childCapability }),
+      ]);
+      if (!record.ok || !control.ok) {
+        await Promise.all([record.ok && record.value.discard(), control.ok && control.value.discard()]);
+        return err("unsafe_path");
+      }
+      return ok({ publishRecord: record.value.publish, publishControl: control.value.publish, restoreControl: control.value.restore,
+        discard: async () => { await Promise.all([record.value.discard(), control.value.discard()]); } });
+    },
+    drain: () => startRelayDrain({ clock, server,
+      finish: async () => {
+        const providersClosed = deps.shutdownProviders();
+        server.closeUpstreamConnections();
+        await Promise.all([providersClosed, recorder?.flush(), relayLog.flush(), settleNativeRefreshes(NATIVE_REFRESH_SHUTDOWN_MS)]);
+      },
+      logDeadline: (count) => {
+        const folder = ensureRelayFolder(effectivePort, home);
+        if (folder.ok) writeDrainDeadlineLineSync(folder.value, count);
+      },
+      exit: (code) => process.exit(code),
+    }),
+  }) : undefined;
+  const shutdown = (signal: NonNullable<RelayStopFields["signal"]>, signalAt: number): void => {
     const request = readStopRequest(effectivePort, home, pid, nonce);
     if (stop !== undefined) return;
     stop = { signal };
@@ -491,8 +532,16 @@ const serve = async (
     setTimeout(() => { void exitAfterRenewals(1); }, SHUTDOWN_GRACE_MS).unref();
   };
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
-    process.on(signal, () => shutdown(signal));
+    process.on(signal, () => {
+      const at = Date.now();
+      if (handover === undefined) shutdown(signal, at);
+      else handover.stop(() => shutdown(signal, at));
+    });
   }
+  if (process.platform !== "win32") process.on("SIGUSR2", () => {
+    if (handover === undefined) deps.logger.log("warn", "handover_refused");
+    else handover.start();
+  });
   ready = true;
 
   deps.logger.log("info", "config_loaded", {

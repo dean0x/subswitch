@@ -1,90 +1,143 @@
-import { mkdir, lstat, readFile, open, rename, unlink } from "node:fs/promises";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, unlinkSync } from "node:fs";
+import { mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { randomUUID } from "node:crypto";
+import { z } from "zod";
+import { isPrivateFile, stagePrivateWrite, type StagedPrivateWrite } from "../private-file.js";
+import { err, ok, type Result } from "../result.js";
 import { RoutingError } from "./routing-types.js";
 import { isPrivateFolder } from "./state-dir.js";
 
-export const actionControlPath = (
-  port: number,
-  directory = join(homedir(), ".cache", "subswitch", "actions"),
-): string => join(directory, String(port), "control.json");
-export async function publishActionControl(
-  port: number,
-  capability: string,
-  actionsDirectory?: string,
-): Promise<() => Promise<void>> {
-  const path = actionControlPath(port, actionsDirectory),
-    directory = join(path, "..");
-  await mkdir(directory, { recursive: true, mode: 0o700 });
-  if (!isPrivateFolder(await lstat(directory)))
-    throw new RoutingError("action_control_directory_not_private", 503);
-  const temporary = `${path}.${randomUUID()}.tmp`;
+const MAX_BYTES = 4096;
+const defaultDirectory = (): string => join(homedir(), ".cache", "subswitch", "actions");
+export const actionControlPath = (port: number, directory = defaultDirectory()): string => join(directory, String(port), "control.json");
+export const ActionCapabilitySchema = z.string().regex(/^[a-f0-9]{64}$/);
+const OwnerSchema = z.strictObject({ pid: z.int().positive(), capability: ActionCapabilitySchema });
+const ControlSchema = OwnerSchema.extend({ schemaVersion: z.literal(1), port: z.int().min(1).max(65_535) });
+export type ActionControlOwner = Readonly<z.infer<typeof OwnerSchema>>;
+
+const hasCode = (error: unknown, code: string): boolean => error instanceof Error && "code" in error && error.code === code;
+const matches = (a: ActionControlOwner | undefined, b: ActionControlOwner | undefined): boolean =>
+  a?.pid === b?.pid && a?.capability === b?.capability;
+
+function readControlAt(port: number, path: string) {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (stat === undefined) return undefined;
+  const refused = () => new RoutingError("action_control_file_not_private", 503);
+  if (!isPrivateFile(stat) || stat.size > MAX_BYTES) throw refused();
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
   try {
-    const file = await open(temporary, "wx", 0o600);
-    try {
-      await file.writeFile(
-        JSON.stringify({
-          schemaVersion: 1,
-          pid: process.pid,
-          port,
-          capability,
-        }),
-      );
-      await file.sync();
-    } finally {
-      await file.close();
-    }
-    await rename(temporary, path);
+    const openStat = fstatSync(fd);
+    if (!isPrivateFile(openStat) || openStat.size > MAX_BYTES || openStat.ino !== stat.ino || openStat.dev !== stat.dev) throw refused();
+    const buffer = Buffer.alloc(MAX_BYTES + 1);
+    const bytes = readSync(fd, buffer, 0, buffer.length, 0);
+    if (bytes > MAX_BYTES || bytes !== fstatSync(fd).size) throw refused();
+    const value: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, bytes)));
+    const parsed = ControlSchema.safeParse(value);
+    if (!parsed.success || parsed.data.port !== port) throw new RoutingError("invalid_action_control_file", 503);
+    return parsed.data;
   } finally {
-    await unlink(temporary).catch(() => undefined);
+    closeSync(fd);
   }
-  return async () => {
-    const current = await readActionControl(port, actionsDirectory).catch(
-      () => undefined,
-    );
-    if (current?.capability === capability)
-      await unlink(path).catch(() => undefined);
-  };
 }
-export async function readActionControl(
-  port: number,
-  actionsDirectory?: string,
-): Promise<{ port: number; capability: string } | undefined> {
-  const path = actionControlPath(port, actionsDirectory);
-  let stat;
-  try {
-    stat = await lstat(path);
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw e;
+
+function verifyDirectory(directory: string, path: string): void {
+  for (const folder of [directory, join(path, "..")]) {
+    if (!isPrivateFolder(lstatSync(folder))) throw new RoutingError("action_control_directory_not_private", 503);
   }
-  if (
-    !stat.isFile() ||
-    stat.isSymbolicLink() ||
-    stat.size > 4096 ||
-    (stat.mode & 0o077) !== 0 ||
-    (process.getuid && stat.uid !== process.getuid())
-  )
-    throw new RoutingError("action_control_file_not_private", 503);
-  const value = JSON.parse(await readFile(path, "utf8")) as {
-    port?: unknown;
-    capability?: unknown;
-    pid?: unknown;
+}
+
+async function prepareDirectory(directory: string, path: string): Promise<void> {
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  if (!isPrivateFolder(lstatSync(directory))) throw new RoutingError("action_control_directory_not_private", 503);
+  await mkdir(join(path, ".."), { recursive: true, mode: 0o700 });
+  verifyDirectory(directory, path);
+}
+
+const unchanged = (port: number, directory: string, path: string, owner: ActionControlOwner | undefined): boolean => {
+  verifyDirectory(directory, path);
+  const current = readControlAt(port, path);
+  return current === undefined || matches(current, owner);
+};
+
+export async function publishActionControl(
+  port: number, capability: string, actionsDirectory = defaultDirectory(), pid = process.pid,
+): Promise<() => Promise<void>> {
+  const path = actionControlPath(port, actionsDirectory);
+  await prepareDirectory(actionsDirectory, path);
+  const record = ControlSchema.parse({ schemaVersion: 1, pid, port, capability });
+  const staged = await stagePrivateWrite(path, JSON.stringify(record), (cause) => cause);
+  if (!staged.ok) throw staged.error;
+  const published = staged.value.publish(() => { verifyDirectory(actionsDirectory, path); return true; });
+  await staged.value.discard();
+  if (!published.ok) throw published.error;
+  return async () => { removeOwnActionControl(port, record, actionsDirectory); };
+}
+
+/** Exit cleanup does not remove an unreadable or replaced file. */
+export function removeOwnActionControl(port: number, owner: ActionControlOwner, actionsDirectory = defaultDirectory()): void {
+  try {
+    const path = actionControlPath(port, actionsDirectory);
+    verifyDirectory(actionsDirectory, path);
+    if (matches(readControlAt(port, path), owner)) unlinkSync(path);
+  } catch {
+    // Exit cleanup is best effort.
+  }
+}
+
+export interface StagedActionControl extends StagedPrivateWrite {
+  restore(): Result<void, "unsafe_path">;
+}
+
+/** Stage the child value and, if present, the old relay's value before either is published. */
+export async function stageActionControl(
+  port: number, old: ActionControlOwner | undefined, next: ActionControlOwner | undefined, actionsDirectory = defaultDirectory(),
+): Promise<Result<StagedActionControl, "unsafe_path">> {
+  const path = actionControlPath(port, actionsDirectory);
+  const failure = (): "unsafe_path" => "unsafe_path";
+  if (old === undefined && next === undefined) {
+    // Version 1 does not use a control file. In particular, do not remove another owner's file.
+    return ok({ publish: () => ok(undefined), restore: () => ok(undefined), discard: async () => {} });
+  }
+  const stage = async (owner: ActionControlOwner | undefined): Promise<Result<StagedPrivateWrite, "unsafe_path">> => {
+    if (owner === undefined) return ok({
+      discard: async () => {},
+      publish(allowed = () => true) {
+        try {
+          if (!allowed()) return err(failure());
+          unlinkSync(path);
+          return ok(undefined);
+        } catch (cause) {
+          return hasCode(cause, "ENOENT") ? ok(undefined) : err(failure());
+        }
+      },
+    });
+    const record = ControlSchema.safeParse({ ...owner, schemaVersion: 1, port });
+    return record.success ? stagePrivateWrite(path, JSON.stringify(record.data), failure) : err(failure());
   };
-  if (
-    value.port !== port ||
-    typeof value.capability !== "string" ||
-    !/^[a-f0-9]{64}$/.test(value.capability) ||
-    typeof value.pid !== "number" ||
-    !Number.isSafeInteger(value.pid) ||
-    value.pid < 1
-  )
-    throw new RoutingError("invalid_action_control_file", 503);
+  try { await prepareDirectory(actionsDirectory, path); }
+  catch { return err(failure()); }
+  const [child, parent] = await Promise.all([stage(next), stage(old)]);
+  const discard = async (): Promise<void> => {
+    await Promise.all([child.ok && child.value.discard(), parent.ok && parent.value.discard()]);
+  };
+  if (!child.ok || !parent.ok) { await discard(); return err(failure()); }
+  return ok({
+    discard,
+    publish: (allowed = () => true) => child.value.publish(() => unchanged(port, actionsDirectory, path, old) && allowed()),
+    restore: () => parent.value.publish(() => unchanged(port, actionsDirectory, path, next)),
+  });
+}
+
+export async function readActionControl(
+  port: number, actionsDirectory?: string,
+): Promise<{ port: number; capability: string } | undefined> {
+  const value = readControlAt(port, actionControlPath(port, actionsDirectory));
+  if (value === undefined) return undefined;
   try {
     process.kill(value.pid, 0);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ESRCH") return undefined;
+  } catch (cause) {
+    if (hasCode(cause, "ESRCH")) return undefined;
     throw new RoutingError("action_control_owner_unavailable", 503);
   }
   return { port, capability: value.capability };
