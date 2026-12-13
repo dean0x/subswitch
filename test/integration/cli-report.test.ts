@@ -4,6 +4,7 @@ import { startRelayChild } from "../helpers/relay-child.js";
 
 const cases = [
   ["auto", {}, [
+    "  together  6 models  (not turned on)",
     "  kimi      4 models  (auto)",
     "  gemini    12 models  (auto)",
     "  cursor    4 models  (auto)",
@@ -11,11 +12,13 @@ const cases = [
   ["off", { providers: {
     kimi: { enabled: false }, gemini: { enabled: false }, cursor: { enabled: false },
   } }, [
+    "  together  6 models  (not turned on)",
     "  kimi      4 models  (not turned on)",
     "  gemini    12 models  (not turned on)",
     "  cursor    0 models  (not turned on)",
   ]],
-  ["configured", { providers: { kimi: {}, gemini: {}, cursor: { allowPaidModels: true } } }, [
+  ["configured", { providers: { kimi: {}, gemini: {}, cursor: { allowPaidModels: true }, together: {} } }, [
+    "  together  6 models  → api.together.ai",
     "  kimi      4 models  → api.kimi.ai",
     "  gemini    12 models  → daily-cloudcode-pa.googleapis.com",
     "  cursor    12 models  → Cursor CLI",
@@ -28,6 +31,6 @@ for (const [mode, config, expected] of cases) {
     t.after(relay.cleanup);
     await relay.waitFor("run `subswitch doctor`");
     const rows = relay.stderr.split("\n");
-    assert.deepEqual(rows.filter((row) => /^  (kimi|gemini|cursor) +\d+ models?/.test(row)), expected);
+    assert.deepEqual(rows.filter((row) => /^  (together|kimi|gemini|cursor) +\d+ models?/.test(row)), expected);
   });
 }
