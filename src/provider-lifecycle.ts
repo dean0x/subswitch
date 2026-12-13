@@ -7,7 +7,6 @@ const MAX_RETIRED = 32;
 export const PROVIDER_SHUTDOWN_MS = 3000;
 
 interface CursorSlot {
-  start(port: number): void;
   close(): Promise<void>;
 }
 
@@ -43,7 +42,7 @@ export async function waitForProviderCloses(closes: readonly Promise<void>[]): P
   finally { clearTimeout(timer); }
 }
 
-export function createProviderLifecycle<CursorConfig, Cursor extends CursorSlot>(createCursor: (config: CursorConfig) => Cursor) {
+export function createProviderLifecycle<Cursor extends CursorSlot>(createCursor: (ownedPort: () => number | undefined) => Cursor) {
   const retired = new Set<Instance>();
   let current = new Map<HotProvider, Instance>();
   let cursor: Cursor | undefined;
@@ -61,7 +60,7 @@ export function createProviderLifecycle<CursorConfig, Cursor extends CursorSlot>
     return instance.closing;
   };
 
-  const replace = (inputs: ProviderInputs, cursorConfig?: CursorConfig): Result<ProviderGeneration, "deferred"> => {
+  const replace = (inputs: ProviderInputs, needsCursor = false): Result<ProviderGeneration, "deferred"> => {
     if (closing !== undefined) return err("deferred");
     const next = new Map<HotProvider, Instance>();
     const outgoing: Instance[] = [];
@@ -91,10 +90,7 @@ export function createProviderLifecycle<CursorConfig, Cursor extends CursorSlot>
       retired.add(instance);
       if (instance.users === 0) void close(instance);
     }
-    if (cursor === undefined && cursorConfig !== undefined) {
-      cursor = createCursor(cursorConfig);
-      if (ownedPort !== undefined) cursor.start(ownedPort);
-    }
+    if (cursor === undefined && needsCursor) cursor = createCursor(() => ownedPort);
 
     const instances = [...next.values()];
     return ok({ providers, acquire: () => {
@@ -114,10 +110,9 @@ export function createProviderLifecycle<CursorConfig, Cursor extends CursorSlot>
   return {
     get cursor(): Cursor | undefined { return cursor; },
     replace,
-    listen(port: number): void {
+    recordBoundPort(port: number): void {
       if (ownedPort !== undefined || closing !== undefined) return;
       ownedPort = port;
-      cursor?.start(port);
     },
     shutdown(): Promise<void> {
       if (closing !== undefined) return closing;

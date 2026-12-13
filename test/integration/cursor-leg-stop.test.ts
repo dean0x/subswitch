@@ -4,10 +4,12 @@ import { Socket } from "node:net";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { loadConfig } from "../../src/config.js";
-import { createCursorLeg } from "../../src/cursor-leg.js";
+import { createCursorLegCore } from "../../src/cursor-leg.js";
 import { CursorRegistry, registeredRunner } from "../../src/cursor-registry.js";
 import type { CursorProcess, WorkspaceDir } from "../../src/cursor-runner.js";
 import { err, ok } from "../../src/result.js";
+import { createCursorHandlerView } from "../../src/server.js";
+import { signedInProcess } from "../helpers/cursor-fake-agent.js";
 
 const nextTurn = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 
@@ -35,9 +37,15 @@ test("waits for a late stopped process exit before it records usage or removes t
   const workspace = { cwd: "/state/workspace", configDir: "/state/config" } as WorkspaceDir;
   const registry = new CursorRegistry({ maxConcurrentRuns: 1, removeWorkspace: ({ cwd }) => { events.push(cwd); },
     conversations: { closeAll: () => {} }, usage: { flush: () => {} } });
-  const leg = createCursorLeg({
-    provider: config.value.config.providers.cursor, registry,
-    runner: registeredRunner({ start: () => ok(delayedProcess(events)) }, registry),
+  const provider = config.value.config.providers.cursor;
+  const logger = { log: () => {} };
+  const core = createCursorLegCore({
+    provider, registry,
+    runner: registeredRunner({ start: ({ kind }) => {
+      if (kind === "status") return ok(signedInProcess());
+      assert.equal(kind, "run");
+      return ok(delayedProcess(events));
+    } }, registry),
     workspaces: {
       create: async () => {
         assert.ok(registry.registerWorkspace(workspace).ok);
@@ -48,8 +56,10 @@ test("waits for a late stopped process exit before it records usage or removes t
     conversations: { acquire: () => err("history_mismatch"), insert: async () => false },
     preflight: { check: async () => ok(undefined) },
     usage: { record: ({ source, outcome }) => { events.push(`${source}:${outcome}`); } },
-    logger: { log: () => {} },
+    logger,
   });
+  const ready = Promise.resolve(ok(core));
+  const leg = createCursorHandlerView({ startup: () => ready, isClosing: () => false, close: async () => {} }, provider, logger);
   const req = new IncomingMessage(new Socket());
   const res = new ServerResponse(req);
   const input = { model: "cursor:composer-2.5", max_tokens: 1024, messages: [{ role: "user", content: "fixture" }] };

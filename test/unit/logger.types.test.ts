@@ -65,7 +65,7 @@ const authFallbackFieldTypes = (): void => {
     readonly provider?: "codex" | "together" | "kimi" | "gemini" | "cursor";
     readonly entry?: number;
     readonly reason?: "parse" | "schema" | "size" | "host" | "read" |
-      "credential_missing" | "credential_expired" | "upstream_auth" |
+      "upstream_auth" |
       "unknown_model" | "not_claude" | "provider_off" | "history_thinking";
   };
   type Matches = [Fields, Expected] extends [Expected, Fields] ? true : false;

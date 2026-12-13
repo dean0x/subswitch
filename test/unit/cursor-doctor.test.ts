@@ -10,7 +10,7 @@ import { err, ok } from "../../src/result.js";
 const binaryPath = "/fixture/canonical/fake-cursor-agent";
 const neutralCwd = "/fixture/state/cursor-cwd";
 const cliConfigDir = "/fixture/state/cursor-config/3000/cli";
-const catalog = "Available models\n\ncomposer-2.5 - ​Fixture label\ncursor-grok-4.7-high - Fixture label\n\nTip: fixture tip\n";
+const catalog = "Available models\n\ncomposer-2.5 - ​Fixture label\nclaude-opus-5-5-high - Fixture label\nunknown-model - Fixture label\n\nTip: fixture tip\n";
 const replies = { "--version": "2026.11.9-build Fixture account\n", status: "Logged in\n", models: catalog };
 
 type Replies = Readonly<Record<string, string | null>>;
@@ -43,13 +43,15 @@ const fixture = (output: Replies = replies) => {
 };
 
 const examine = async (cursorRunner: NonNullable<DoctorIO["cursorRunner"]>,
-  providers: { readonly cursor?: { readonly allowPaidModels?: boolean } } = { cursor: { allowPaidModels: false } },
+  providers: { readonly cursor?: { readonly enabled?: boolean; readonly allowPaidModels?: boolean };
+    readonly gemini?: { readonly enabled?: boolean } } = { cursor: { allowPaidModels: false } },
   pins: readonly string[] = []) => {
   const loaded = loadConfig({ configPath: "fixture.json", globalConfigPath: false, env: {}, homeDir: "/fixture/home",
     readFile: () => JSON.stringify({ providers }) });
   assert.ok(loaded.ok);
   const lines: string[] = [];
   const hosts: string[] = [];
+  let keychainCalls = 0;
   const files = new Map(pins.map((model, i) => [`agent-${i}.md`, `---\nmodel: ${model}\n---\n`]));
   const code = await runDoctor(loaded.value.config, "fixture.json", true, {
     write: (line) => lines.push(line),
@@ -58,8 +60,9 @@ const examine = async (cursorRunner: NonNullable<DoctorIO["cursorRunner"]>,
     tlsConnect: async (host) => { hosts.push(host); return { kind: "reachable" }; },
     color: false, listAgentFiles: async () => [...files.keys()], readTextFile: async (path) => files.get(path) ?? "",
     cursorRunner,
+    keychainReader: { probe: async () => { keychainCalls++; return err("missing"); } },
   }, loaded.value.configuredProviders);
-  return { code, report: lines.filter((line) => !line.startsWith("  codex.authFile:")).join("\n"), hosts };
+  return { code, report: lines.filter((line) => !line.startsWith("  codex.authFile:")).join("\n"), hosts, keychainCalls };
 };
 
 it("shows only checked Cursor values and uses the neutral runner forms", async () => {
@@ -77,23 +80,38 @@ it("shows only checked Cursor values and uses the neutral runner forms", async (
   assert.deepEqual(calls, ["--version", "status", "models"].map((arg) => [binaryPath, [arg], { cwd: neutralCwd, env }]));
 });
 
-it("fails a known signed-out status", async () => {
-  const { cursorRunner } = fixture({ ...replies, status: "Not logged in\n" });
+it("reports sign-in from a masked status capture without account or team text", async () => {
+  const status = "\r\n  \r\n✓ Logged in as [masked account]\r\nTeam: [masked team]\r\n";
+  const { cursorRunner } = fixture({ ...replies, status, "--version": "Fixture build 2026.11.9\n" });
   const { code, report } = await examine(cursorRunner);
-  assert.match(report, /cursor sign-in: +FAIL .*signed out/);
-  assert.equal(code, 1);
-});
-
-it("warns for unparsed status and discards account text and invalid version text", async () => {
-  const { cursorRunner } = fixture({ ...replies, status: "Logged in as Fixture account\n", "--version": "Fixture build 2026.11.9\n" });
-  const { code, report } = await examine(cursorRunner);
-  assert.match(report, /cursor sign-in: +WARN .*unknown/);
+  assert.match(report, /cursor sign-in: +signed in\n/);
   assert.match(report, /cursor version: +unknown\n/);
-  assert.doesNotMatch(report, /Fixture account|Fixture build/);
+  assert.doesNotMatch(report, /masked account|masked team|Fixture build|Team:/);
   assert.equal(code, 0);
 });
 
-for (const [name, response] of [["byte cap", `Logged in\n${"x".repeat(257 * 1024)}`], ["timeout", null]] as const) {
+for (const [label, status] of [["plain", "Not logged in\n"], ["marked", "✗ Not logged in\n"]] as const) {
+  it(`fails a ${label} signed-out status`, async () => {
+    const { cursorRunner } = fixture({ ...replies, status });
+    const { code, report } = await examine(cursorRunner);
+    assert.match(report, /cursor sign-in: +FAIL .*signed out/);
+    assert.equal(code, 1);
+  });
+}
+
+for (const [label, status] of [
+  ["empty", " \n\t\n"], ["garbled", "�@!\n"], ["later match", "Unexpected line\nLogged in\n"],
+  ["partial match", "Logged in as \n"], ["leading letters", "错误 Logged in\n"],
+] as const) {
+  it(`warns for ${label} status output`, async () => {
+    const { cursorRunner } = fixture({ ...replies, status });
+    const { code, report } = await examine(cursorRunner);
+    assert.match(report, /cursor sign-in: +WARN .*unknown/);
+    assert.equal(code, 0);
+  });
+}
+
+for (const [name, response] of [["byte cap", `Logged in\n${"x".repeat(4 * 1024)}`], ["timeout", null]] as const) {
   it(`stops a status command at the ${name} and warns`, { timeout: 9000 }, async () => {
     const { cursorRunner, signals } = fixture({ ...replies, status: response });
     const { code, report } = await examine(cursorRunner);
@@ -116,24 +134,43 @@ for (const [fault, text] of [["binary_missing", /providers\.cursor\.binaryPath/]
 
 it("reports a paid pin as info and leaves the three exact base pool pins alone (TP-93)", async () => {
   const { cursorRunner } = fixture();
-  const { code, report } = await examine(cursorRunner, { cursor: {} }, ["cursor:grok-4.7-high", "cursor:composer-2.5",
+  const { code, report } = await examine(cursorRunner, { cursor: { allowPaidModels: true } }, ["cursor:claude-opus-5-5-high", "cursor:composer-2.5",
     "cursor:cursor-grok-4.5-high", "cursor:cursor-grok-4.6-high"]);
-  assert.match(report, /agent model: +info .*cursor:grok-4\.7-high" is outside the Cursor base pool and can incur charges on your Cursor account\n/);
+  assert.match(report, /agent model: +info .*cursor:claude-opus-5-5-high" is outside the Cursor base pool and can incur charges on your Cursor account\n/);
   assert.doesNotMatch(report, /agent-[123]\.md/);
   assert.equal(code, 0);
 });
 
 it("does not report charges for a paid pin with explicit opt-out (TP-100)", async () => {
   const { cursorRunner } = fixture();
-  const { report } = await examine(cursorRunner, { cursor: { allowPaidModels: false } }, ["cursor:grok-4.7-high"]);
+  const { report } = await examine(cursorRunner, { cursor: { allowPaidModels: false } }, ["cursor:claude-opus-5-5-high"]);
   assert.doesNotMatch(report, /agent model:/);
 });
 
-it("does not report charges for a paid pin without a Cursor block (TP-100)", async () => {
-  const { cursorRunner } = fixture();
-  const { report } = await examine(cursorRunner, {}, ["cursor:grok-4.7-high"]);
-  assert.match(report, /agent model: +info .*provider is not configured/);
-  assert.doesNotMatch(report, /can incur charges/);
+it("TP-128: text doctor accepts auto provider pins without a sign-in check", async () => {
+  const { calls, cursorRunner } = fixture();
+  const pins = ["gemini:carbon", "cursor:composer", "kimi", "cursor:claude-opus-5-5-high"];
+  const { code, report, hosts, keychainCalls } = await examine(cursorRunner, {}, pins);
+  assert.equal(code, 0);
+  assert.doesNotMatch(report, /provider is not configured|can incur charges|cursor sign-in:/);
+  assert.equal(keychainCalls, 0);
+  assert.equal(calls.length, 0);
+  assert.ok(!hosts.includes("api.kimi.ai") && !hosts.includes("daily-cloudcode-pa.googleapis.com"));
+
+  const configured = await examine(cursorRunner, { cursor: {}, gemini: {} }, pins);
+  assert.match(configured.report, /cursor sign-in: +signed in/);
+  assert.equal(configured.keychainCalls, 1);
+  assert.deepEqual(calls.map(([, args]) => args[0]), ["--version", "status", "models"]);
+});
+
+it("TP-128: explicit off does not suppress an unconfigured agent finding", async () => {
+  const { calls, cursorRunner } = fixture();
+  const result = await examine(cursorRunner, { cursor: { enabled: false }, gemini: { enabled: false } },
+    ["gemini:carbon", "cursor:composer"]);
+  assert.equal(result.code, 1);
+  assert.equal(result.report.match(/provider is not configured/g)?.length, 2);
+  assert.equal(result.keychainCalls, 0);
+  assert.deepEqual(calls, []);
 });
 
 it("gives no paid-model finding for an agent pinned to cursor:composer (TP-48)", async () => {
@@ -143,9 +180,13 @@ it("gives no paid-model finding for an agent pinned to cursor:composer (TP-48)",
   assert.equal(code, 0);
 });
 
-it("reports the cursor:grok short name as a paid pin with an info finding (TP-53)", async () => {
+it("counts only verified paid CLI IDs and checks pins at their default wire ID", async () => {
   const { cursorRunner } = fixture();
-  const { code, report } = await examine(cursorRunner, { cursor: {} }, ["cursor:grok"]);
-  assert.match(report, /agent model: +info .*cursor:grok" is outside the Cursor base pool and can incur charges on your Cursor account\n/);
+  const { code, report } = await examine(cursorRunner, { cursor: { allowPaidModels: true } },
+    ["cursor:grok", "cursor:claude-opus-5-5", "cursor:unknown-model"]);
+  assert.match(report, /cursor paid models: +enabled \(1 paid available\)/);
+  assert.doesNotMatch(report, /agent-0\.md/);
+  assert.match(report, /"cursor:claude-opus-5-5" is outside the Cursor base pool and can incur charges/);
+  assert.match(report, /"cursor:unknown-model" has no verified Cursor billing and cannot run/);
   assert.equal(code, 0);
 });

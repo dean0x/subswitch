@@ -9,10 +9,10 @@ import { startRelayChild } from "../helpers/relay-child.js";
 const scenario = {
   "--version": { stdout: "2026.11.29 Fixture build\n" },
   status: { stdout: "Unparsed fixture status\n" },
-  models: { stdout: "Available models\n\ncomposer-2.5 - ​Fixture label\ncomposer-2.5-fast - Fixture paid label\ncursor-grok-4.5-high - Fixture label\ncursor-grok-4.7-high - Fixture paid label\n\nTip: Fixture tip\n" },
+  models: { stdout: "Available models\n\ncomposer-2.5 - ​Fixture label\nclaude-opus-5-5-max - Fixture paid label\ncursor-grok-4.5-high - Fixture label\nclaude-opus-5-5-high - Fixture paid label\nunknown-model - Fixture label\n\nTip: Fixture tip\n" },
 };
 
-const paidOnlyCatalog = "Available models\n\ncomposer-2.5-fast - Fixture paid label\ncursor-grok-4.7-high - Fixture paid label\n\nTip: Fixture tip\n";
+const paidOnlyCatalog = "Available models\n\nclaude-opus-5-5-max - Fixture paid label\nclaude-opus-5-5-high - Fixture paid label\nunknown-model - Fixture label\n\nTip: Fixture tip\n";
 
 const setup = async (t: TestContext, catalog = scenario.models.stdout) => {
   const folders = await cliChildFolders();
@@ -53,12 +53,12 @@ for (const command of ["doctor", "models"] as const) {
     assert.ok(optedIn.includes(`fs/promises.mkdir ${join(folders.cacheHome, "subswitch", "cursor-cwd")}`));
     assert.ok(optedIn.includes(`spawn ${candidate}`), "Record the refused start with the block");
     if (command === "models") {
-      assert.match(modelLine(absent.stdout), /cursor:<model-id>.*not turned on \(add providers\.cursor\)$/);
+      assert.match(modelLine(absent.stdout), /cursor:<model-id>.*auto \(no block\)$/);
     }
   });
 }
 
-it("serve does not look up the binary or prepare Cursor folders before opt-in", async () => {
+it("serve waits for a valid Cursor turn before lookup and folder setup", async () => {
   for (const active of [false, true]) {
     const relay = await startRelayChild({
       config: { providers: active ? { cursor: {} } : {} },
@@ -71,17 +71,34 @@ it("serve does not look up the binary or prepare Cursor folders before opt-in", 
     });
     try {
       await relay.waitFor("run `subswitch doctor`");
-      const count = await fetch(`http://127.0.0.1:${relay.port}/v1/messages/count_tokens`, {
+      const send = (path: string, model: string) => fetch(`http://127.0.0.1:${relay.port}${path}`, {
         method: "POST", headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(3000),
-        body: JSON.stringify({ model: "cursor:composer-2.5", messages: [{ role: "user", content: "Fixture" }] }),
+        body: JSON.stringify({ model, max_tokens: 16, messages: [{ role: "user", content: "Fixture" }] }),
       });
-      await count.text();
-      const log = await readExecLog(relay.folders);
-      assert.equal(log.includes(`fs.lstatSync ${join(relay.folders.cacheHome, "agent")}`), active);
-      assert.equal(log.includes(`fs/promises.mkdir ${join(relay.folders.cacheHome, "subswitch", "cursor-cwd")}`), active);
-      assert.ok(log.every((line) => !line.includes("spawn ")));
       const health = await fetch(`http://127.0.0.1:${relay.port}/__subswitch/health`, { signal: AbortSignal.timeout(3000) });
       assert.equal(health.status, 200);
+      await health.text();
+      const count = await send("/v1/messages/count_tokens", "cursor:composer-2.5");
+      assert.equal(count.status, 200);
+      assert.match(await count.text(), /^\{"input_tokens":[1-9][0-9]*\}$/);
+      const paid = await send("/v1/messages", "cursor:claude-opus-5-5-max");
+      assert.equal(paid.status, 400);
+      assert.match(await paid.text(), /not in the Cursor base pool/);
+
+      const discovery = `fs.lstatSync ${join(relay.folders.cacheHome, "agent")}`;
+      const workspace = `fs/promises.mkdir ${join(relay.folders.cacheHome, "subswitch", "cursor-cwd")}`;
+      const before = await readExecLog(relay.folders);
+      assert.ok(!before.includes(discovery));
+      assert.ok(!before.includes(workspace));
+      assert.ok(before.every((line) => !line.includes("spawn ")));
+
+      const firstTurn = await send("/v1/messages", "cursor:composer-2.5");
+      // The preload never starts the hard link. Only lookup and folder setup can succeed.
+      assert.equal(firstTurn.status, 503);
+      await firstTurn.text();
+      const after = await readExecLog(relay.folders);
+      assert.ok(after.includes(discovery));
+      assert.ok(after.includes(workspace));
       assert.doesNotMatch(relay.stderr + relay.stdout, /cursor[^\n]*https?:\/\//i);
     } finally {
       await relay.cleanup();
@@ -109,7 +126,7 @@ it("reads the fake catalog once per doctor or models invocation from the neutral
   const configure = async (cursor: { readonly allowPaidModels?: boolean }) => writeFile(folders.configFile,
     JSON.stringify(await offlineDoctorConfig({ providers: { cursor: { binaryPath: linkPath, ...cursor } } })));
 
-  await configure({ allowPaidModels: false });
+  await configure({});
   const doctor = await runCliChild(folders, ["doctor"], opts);
   assert.ok(doctor.stdout.includes(binaryPath));
   assert.ok(!doctor.stdout.includes(linkPath));
@@ -117,12 +134,12 @@ it("reads the fake catalog once per doctor or models invocation from the neutral
   const base = await runCliChild(folders, ["models"], opts);
   assert.equal(base.code, 0);
   assert.match(modelLine(base.stdout), /cursor:<model-id>.*base pool only.*base pool: cursor:composer-2\.5, cursor:cursor-grok-4\.5-high$/);
-  assert.doesNotMatch(base.stdout, /paid:|cursor:composer-2\.5-fast|cursor:cursor-grok-4\.7-high|Fixture/);
-  await configure({});
+  assert.doesNotMatch(base.stdout, /paid:|cursor:claude-opus-5-5-max|cursor:claude-opus-5-5-high|unknown-model|Fixture/);
+  await configure({ allowPaidModels: true });
   const paid = await runCliChild(folders, ["models"], opts);
   assert.equal(paid.code, 0);
   assert.match(modelLine(paid.stdout),
-    /paid models allowed.*base pool: cursor:composer-2\.5, cursor:cursor-grok-4\.5-high; paid: cursor:composer-2\.5-fast, cursor:cursor-grok-4\.7-high.*can incur charges/);
+    /paid models allowed.*base pool: cursor:composer-2\.5, cursor:cursor-grok-4\.5-high; paid: cursor:claude-opus-5-5-max, cursor:claude-opus-5-5-high.*can incur charges/);
   assert.doesNotMatch(base.stdout + paid.stdout, /providers\.cursor\.allowPaidModels/);
   assert.doesNotMatch(doctor.stdout + doctor.stderr + paid.stdout, /Fixture|Unparsed/);
 
@@ -132,13 +149,14 @@ it("reads the fake catalog once per doctor or models invocation from the neutral
     Array<string>(5).fill(join(state, "cursor-cwd")));
 });
 
-it("lists only the paid group when the catalog has only paid models and uses the default policy", async (t) => {
+it("lists only the paid group when the catalog has only paid models and the user opts in", async (t) => {
   const { folders, binaryPath, state } = await setup(t, paidOnlyCatalog);
-  await writeFile(folders.configFile, JSON.stringify(await offlineDoctorConfig({ providers: { cursor: { binaryPath } } })));
+  const cursor = { binaryPath, allowPaidModels: true };
+  await writeFile(folders.configFile, JSON.stringify(await offlineDoctorConfig({ providers: { cursor } })));
   const result = await runCliChild(folders, ["models"], options(folders.home, state));
   assert.equal(result.code, 0);
   assert.match(modelLine(result.stdout),
-    /paid models allowed; paid: cursor:composer-2\.5-fast, cursor:cursor-grok-4\.7-high \(can incur charges\)$/);
+    /paid models allowed; paid: cursor:claude-opus-5-5-max, cursor:claude-opus-5-5-high \(can incur charges\)$/);
   assert.doesNotMatch(result.stdout, /base pool:/);
 });
 
@@ -149,7 +167,7 @@ it("lists no eligible models when the catalog has only paid models and the polic
   const result = await runCliChild(folders, ["models"], options(folders.home, state));
   assert.equal(result.code, 0);
   assert.match(modelLine(result.stdout), /base pool only; no eligible models listed$/);
-  assert.doesNotMatch(result.stdout, /composer-2\.5-fast|cursor-grok-4\.7-high/);
+  assert.doesNotMatch(result.stdout, /claude-opus-5-5-max|claude-opus-5-5-high/);
 });
 
 it("fails doctor before a spawn when the Cursor neutral folder is not private", async (t) => {

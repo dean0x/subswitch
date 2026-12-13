@@ -113,7 +113,7 @@ it("reports off, on and invalid rules with strict row and target shapes", () => 
         { provider: "codex", id: "gpt-6.2-sol", metered: false },
       ], status: "off", reason: "disabled" },
     { source: "claude-haiku-5-5", kind: "target", claudeModel: null, enabled: true, triggers: [],
-      targets: [{ provider: "codex", id: "gpt-6.2-astra", metered: false }], status: "on", reason: "ok" },
+      targets: [{ provider: "codex", id: "gpt-6.3-astra", metered: false }], status: "on", reason: "ok" },
     { source: "claude-sonnet-5-5", kind: "target", claudeModel: null, enabled: false, triggers: [],
       targets: [], status: "invalid", reason: "target_unresolved" },
   ]);
@@ -156,7 +156,15 @@ it("keeps only public fields in the rule rows and Cursor policy", () => {
   assert.ok(z.array(redirectRow).safeParse(rows).success);
   assert.deepEqual(cursorPolicy(config), {
     qualifier: "cursor:", active: true, allowPaidModels: true,
-    basePool: ["composer-2.5", "cursor-grok-4.5-high", "cursor-grok-4.6-high"],
+    basePool: [
+      "composer-2.5", "composer-2.5-fast",
+      "grok-4.7-high", "grok-4.7-low", "grok-4.7-medium", "grok-4.7-xhigh",
+      "grok-4.7-low-fast", "grok-4.7-medium-fast", "grok-4.7-high-fast", "grok-4.7-xhigh-fast",
+      "cursor-grok-4.6-high", "cursor-grok-4.6-low", "cursor-grok-4.6-medium", "cursor-grok-4.6-xhigh",
+      "cursor-grok-4.6-low-fast", "cursor-grok-4.6-medium-fast", "cursor-grok-4.6-high-fast", "cursor-grok-4.6-xhigh-fast",
+      "cursor-grok-4.5-high", "cursor-grok-4.5-low", "cursor-grok-4.5-medium",
+      "cursor-grok-4.5-low-fast", "cursor-grok-4.5-medium-fast", "cursor-grok-4.5-high-fast",
+    ],
   });
 });
 

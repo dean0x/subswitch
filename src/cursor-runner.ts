@@ -143,7 +143,7 @@ export type CursorArgv =
   | { readonly kind: "mcp-enable"; readonly workspace: WorkspaceDir }
   | { readonly kind: "mcp-list" }
   | { readonly kind: "models" }
-  | { readonly kind: "status" }
+  | { readonly kind: "status"; readonly workspace?: WorkspaceDir }
   | { readonly kind: "version" };
 
 type Args = readonly string[];
@@ -312,8 +312,8 @@ export const createCursorRunner = (binary: string, folders: CursorFolders, io: {
     start: (form) => {
       const args = commandArgs(form);
       if (!args.ok) return args;
-      const paths = form.kind === "run" || form.kind === "mcp-enable" ? form.workspace
-        : { cwd: folders.neutralCwd, configDir: folders.cliConfigDir };
+      const workspace = form.kind === "run" || form.kind === "mcp-enable" || form.kind === "status" ? form.workspace : undefined;
+      const paths = workspace ?? { cwd: folders.neutralCwd, configDir: folders.cliConfigDir };
       if (!isAbsolute(binary)) return err("binary_missing");
       if (!isAbsolute(paths.cwd) || !isAbsolute(paths.configDir)) return err("state_folder");
       let child: CursorChild;
@@ -381,7 +381,10 @@ export const readCursorCommandOutput = async (
       if (exit.value.code !== 0 || exit.value.signal !== null) return err("run_failed" as const);
       return output;
     });
-    return await Promise.race([completed, interrupted]);
+    const result = await Promise.race([completed, interrupted]);
+    // Status checks run in sequence. Wait for the bounded process stop before the next one.
+    if (form.kind === "status" && control.signal.aborted) await child.exited;
+    return result;
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener("abort", callerAbort);

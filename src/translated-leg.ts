@@ -98,23 +98,8 @@ type LegTimeouts = Pick<TranslatedLegOptions<unknown>, "requestTimeoutMs" | "str
 const signInFailure = (reason: LegOutcome["reason"], error: ProxyError): LegOutcome =>
   ({ kind: "sign_in_failed", reason, error });
 
-const credentialFailureReason = (error: ProxyError, lastRefusal: Refusal | undefined): LegOutcome["reason"] | undefined => {
-  if (error.kind !== "auth") return;
-  switch (error.cause) {
-    case "credential_missing":
-    case "credential_expired":
-      return error.cause;
-    case "credential_refused":
-      return lastRefusal?.source === "inference" ? "upstream_auth" : undefined;
-    case undefined:
-      return;
-    default: {
-      const unhandled: never = error.cause;
-      void unhandled;
-      return;
-    }
-  }
-};
+const credentialFailureReason = (error: ProxyError, lastRefusal: Refusal | undefined): LegOutcome["reason"] | undefined =>
+  error.kind === "auth" && error.cause === "credential_refused" && lastRefusal?.source === "inference" ? "upstream_auth" : undefined;
 
 const respondLegError = (res: ServerResponse, error: RenderedError, handOff?: HandOff, mapped?: LegOutcome): LegOutcome | undefined => {
   if (res.headersSent || res.destroyed || res.writableEnded) return;

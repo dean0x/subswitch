@@ -35,7 +35,7 @@
       "baseUrl": "https://chatgpt.com/backend-api/codex",
       "oauthTokenUrl": "https://auth.openai.com/oauth/token",
       "authFile": "~/.codex/auth.json",
-      "userAgent": "codex_cli_rs/0.144.6",
+      "userAgent": "codex_cli_rs/0.177.3",
       "aliases": {},
       "reasoningCache": {
         "maxEntries": 4096,
@@ -63,7 +63,9 @@
       "allowInsecureBaseUrl": false
     },
     "cursor": {
-      "allowPaidModels": true,
+      "enabled": true,
+      "aliases": {},
+      "allowPaidModels": false,
       "requestTimeoutMs": 600000,
       "streamIdleTimeoutMs": 300000,
       "maxRunOutputTokens": 32000,

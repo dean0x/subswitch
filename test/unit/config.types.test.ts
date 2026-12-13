@@ -11,7 +11,7 @@
  * but the annotation is removed. That two-sidedness is what makes these lines a test
  * rather than a comment.
  */
-import { withCredential, type Config, type ProviderConfigs, type CodexProviderConfig, type CredentialKindTable, type Credential } from "../../src/config.js";
+import { DEFAULT_CODEX_USER_AGENT, withCredential, type Config, type ProviderConfigs, type CodexProviderConfig, type CredentialKindTable, type Credential } from "../../src/config.js";
 
 const credentialKindsRequireHandlers = (credential: Credential): string => {
   const existingKinds = {
@@ -41,7 +41,7 @@ const codexSlice: CodexProviderConfig = {
   baseUrl: "https://chatgpt.com/backend-api/codex",
   oauthTokenUrl: "https://auth.openai.com/oauth/token",
   authFile: "/home/user/.codex/auth.json",
-  userAgent: "codex_cli_rs/0.144.6",
+  userAgent: DEFAULT_CODEX_USER_AGENT,
   aliases: {},
   reasoningCache: { maxEntries: 4096, maxBytes: 64 * 1024 * 1024 },
   requestTimeoutMs: 600_000,

@@ -33,6 +33,7 @@ const EXPECTED: Readonly<Record<KimiErrorCode, Row>> = {
   timeout: ["timeout", 504, "kimi_credential_wait_ended"],
 };
 const CODES = Object.keys(EXPECTED) as KimiErrorCode[];
+const LOGIN = "kimi login";
 
 describe("Kimi error table", () => {
   it("holds exactly the closed set of Kimi codes", () => {
@@ -42,7 +43,7 @@ describe("Kimi error table", () => {
   it("gives each code its ProxyError kind, client status and log event", () => {
     for (const code of CODES) {
       const [kind, status, event] = EXPECTED[code];
-      const error = toKimiProxyError(code);
+      const error = toKimiProxyError(code, LOGIN);
       assert.equal(error.kind, kind, code);
       assert.equal(KIMI_ERRORS[code].status, status, code);
       assert.equal(proxyErrorToAnthropic(error).status, status, `${code} renders with its table status`);
@@ -52,7 +53,7 @@ describe("Kimi error table", () => {
 
   for (const code of CODES) {
     it(`maps only approved sources to a fallback cause for ${code}`, () => {
-      const error = toKimiProxyError(code);
+      const error = toKimiProxyError(code, LOGIN);
       if (code === "credential_missing") {
         assert.equal(error.kind === "auth" ? error.cause : undefined, "credential_missing");
       } else {
@@ -62,20 +63,21 @@ describe("Kimi error table", () => {
   }
 
   it("gives a cause for a refused renewal without a change to the client reply", () => {
-    const { kind, message } = toKimiProxyError("reauthorization_required");
-    assert.deepEqual(toKimiProxyError("reauthorization_required", "token_reply"), { kind, message, cause: "credential_expired" });
+    const { kind, message } = toKimiProxyError("reauthorization_required", LOGIN);
+    assert.deepEqual(toKimiProxyError("reauthorization_required", LOGIN, "token_reply"), { kind, message, cause: "credential_expired" });
   });
 
   it("gives no cause for the revoked record", () => {
-    const { kind, message } = toKimiProxyError("reauthorization_required");
-    assert.deepEqual(toKimiProxyError("reauthorization_required", "revoked_record"), { kind, message });
+    const { kind, message } = toKimiProxyError("reauthorization_required", LOGIN);
+    assert.deepEqual(toKimiProxyError("reauthorization_required", LOGIN, "revoked_record"), { kind, message });
   });
 
   it("renders fixed text and a hint with no path, braces or internal code", () => {
     for (const code of CODES) {
       const { text, hint } = KIMI_ERRORS[code];
-      assert.equal(toKimiProxyError(code).message, `${text} ${hint}`, code);
-      for (const part of [text, hint]) {
+      const renderedHint = typeof hint === "function" ? hint(LOGIN) : hint;
+      assert.equal(toKimiProxyError(code, LOGIN).message, `${text} ${renderedHint}`, code);
+      for (const part of [text, renderedHint]) {
         assert.match(part, /^[A-Z].*\.$/, `${code}: one or more full sentences`);
         assert.doesNotMatch(part, /[\\/~{}]|kimi_|https?:/, `${code}: no path, record text or code`);
       }
@@ -88,9 +90,10 @@ describe("Kimi error table", () => {
     }
   });
 
-  it("tells the user to sign in again with the Kimi CLI when the sign-in is gone or ended", () => {
-    for (const code of ["credential_missing", "invalid_record", "reauthorization_required", "refresh_rejected"] as const) {
-      assert.match(KIMI_ERRORS[code].hint, /`kimi login`/, code);
+  it("uses the regional sign-in command in every Kimi login hint", () => {
+    const login = "kimi login --region mainland-cn";
+    for (const code of ["credential_missing", "invalid_record", "layout_unsupported", "reauthorization_required", "refresh_rejected"] as const) {
+      assert.match(toKimiProxyError(code, login).message, /`kimi login --region mainland-cn`/, code);
     }
   });
 

@@ -19,18 +19,17 @@ permissions, and execution loop.
   For a named match on this path, SubSwitch replaces the model value with `claudeModel` and adjusts `content-length` as needed.
   It preserves all other body bytes. An off named rule still selects `claudeModel`, but it cannot use a fallback.
   A [model redirect](#model-redirect) can send a request to a different provider.
-- **Claude Code → Together AI (paid, opt-in per model):** `together:<model-id>` names,
-  registered Together ids, and registered Together family names go to Together Chat
-  Completions. Together charges your balance for each request.
+- **Claude Code → Together AI (paid):** Direct requests require a `providers.together` block.
+  With this block, `together:<model-id>` names, registered Together IDs and registered family names go to Together Chat Completions.
+  Together charges your balance for each request.
   Claude Code is the only supported client for this route; the Codex client integration
   does not route to Together. See [Together AI (paid API key)](#together-ai-paid-api-key).
-- **Claude Code → Kimi Code (opt-in):** with a `providers.kimi` block in your user
-  configuration, Kimi model names go to the Kimi coding Messages API with the sign-in of
-  your Kimi CLI. Claude Code is the only supported client for this route; the Codex
-  client integration does not route to Kimi. See [Kimi Code](#kimi-code-kimi-cli-sign-in).
-- **Claude Code → Cursor CLI (opt-in):** `cursor:<model-id>` uses your Cursor CLI
-  sign-in when your user config has a `providers.cursor` block. With that block, paid models
-  are allowed by default and can incur charges. See [Cursor (CLI)](#cursor-cli).
+- **Claude Code → Kimi Code:** A Kimi request uses your Kimi CLI sign-in.
+  The global region does not need a config block. See [Kimi Code](#kimi-code-kimi-cli-sign-in).
+- **Claude Code → Gemini:** A Gemini request uses your `agy` sign-in on macOS. No config block is required.
+  See [Gemini (agy sign-in)](#gemini-agy-sign-in).
+- **Claude Code → Cursor CLI:** A Cursor request uses your Cursor CLI sign-in. No config block is required.
+  Paid models need explicit opt-in and can incur charges. See [Cursor (CLI)](#cursor-cli).
 - **Codex → Claude:** registered Claude models and aliases are translated to
   Messages. OpenAI models continue to OpenAI. Reverse-enabled sessions adapt the
   collaboration namespace so cross-provider task messages are readable.
@@ -44,8 +43,9 @@ settings and client binaries are not patched or downgraded.
 ```
 Claude Code ──► SubSwitch ──► OpenAI for selected OpenAI models
                          ├─► Together for together: models (your paid key)
-                         ├─► Kimi for Kimi models (with the opt-in block)
-                         ├─► Cursor CLI for cursor: models (with the opt-in block)
+                         ├─► Kimi for Kimi models
+                         ├─► Gemini for Gemini models
+                         ├─► Cursor CLI for cursor: models
                          └─► Anthropic for other requests
 
 Codex ───────► SubSwitch ──► Anthropic for selected Claude models
@@ -98,8 +98,8 @@ Check the file rules with `subswitch doctor`. Wait at least 1 s after the write.
   A `cursor:` model cannot be a target.
   Kimi needs a `providers.kimi` block. The relay refuses an invalid active rule at startup.
 - The health reply includes `modelRedirects` only if the relay has rules.
-  This list includes disabled rules. With no rules, the health reply remains compatible with the 0.9.1 CLI.
-- **Paid use requires opt-in.** Name `together:<model-id>` in a request to authorize paid use, even if the model is not in the registry.
+  This list includes disabled rules.
+- **Paid use requires opt-in.** Direct requests require a `providers.together` block. Use `together:<model-id>` for an unregistered model.
   If a rule to a paid target has `"metered": true`, requests for the rule's Claude source model can incur charges.
   See [Together spend](#together-spend).
 - If a request matches a `target` rule, it never reaches Anthropic. This rule has no fallback list.
@@ -256,26 +256,37 @@ An older relay refuses a config file with this key.
 - Use the model name exactly as the client sends it. A short name and its full ID are two separate keys.
   In this example, `terra` resolves to `gpt-6.1-terra`. Each key selects only its own entry.
 - The key must resolve to a non-Claude provider target. The request must use that same target.
+  Without a matching entry, the relay does not switch.
   A catalog ID is not required. A redirect does not let a request use the entry for its destination name.
 - Use a Claude catalog ID or one of the Claude families `opus`, `sonnet` and `haiku` for `claudeModel`.
   The relay resolves the family when it switches. It does not apply user aliases or model redirects to that choice.
 - The relay checks up to 64 entries in file order. The one-based position counts all entries, even ignored entries.
   A repeated source key rejects the config, even if one spelling uses JSON escapes.
 - The relay ignores an entry if the source does not resolve, its provider is off, or the Claude model is not valid.
-  Kimi, Gemini and Cursor need their provider blocks. Together needs its block for this table even though direct routes do not.
+  A Gemini, Kimi or Cursor source does not need a provider block. An explicit off setting excludes the source.
+  Together needs its block for direct requests and for this table.
 
 | Provider | When the relay can switch to Claude |
 | --- | --- |
-| Codex | No sign-in file, a renewal that confirms the sign-in has ended, or a final model call that returns HTTP 401. |
-| Kimi | No sign-in file, a renewal reply that confirms the sign-in has ended, or a final model call that returns HTTP 401. |
-| Together | No key in the relay environment or Keychain, or a final model call that returns HTTP 401. A malformed key or a failed Keychain check does not qualify. |
-| Gemini | No sign-in in Keychain, or a model call that refuses the sign-in. The model call must return HTTP 401. A refusal at the initial setup call does not qualify. Local expiry alone does not qualify. |
-| Cursor | Cursor signed-out fallback not verified live. The signed-out test found no specific sign-out signal in the run output. The relay does not switch on a Cursor failure. |
+| Codex, Kimi, Together | A final model call returns HTTP 401. |
+| Gemini | A model call returns HTTP 401 and the same sign-in is refused, or the replacement also gets HTTP 401. |
+| Cursor | The relay does not switch on a Cursor failure. |
 
-A token service limit (HTTP 429) or timeout (HTTP 408) does not mean the sign-in has ended.
+A missing or expired sign-in returns the provider's sign-in instructions. It does not cause a switch.
+Run the command for your provider in your own terminal:
+
+| Provider | Sign-in command |
+| --- | --- |
+| Codex | `codex login` |
+| Kimi (global) | `kimi login` |
+| Kimi (mainland China) | `kimi login --region mainland-cn` |
+| Gemini | `agy` |
+| Cursor | `agent login` |
+
+After you sign in again, retry the request. The next request can use the new sign-in without a relay restart.
+For Gemini, a persistent Keychain refusal or account block still requires a restart.
+An HTTP 401 from a setup call or a token service does not qualify.
 An HTTP 403 from the model call does not cause a switch. The relay never switches after it starts the client reply.
-For Kimi and Gemini, only the request that sees the refusal switches. Later requests with the same sign-in get the normal provider reply until you sign in again.
-For Codex, the relay keeps a confirmed ended renewal for 60 seconds. Requests with the same sign-in in that time also switch.
 Only complete Claude Code `/v1/messages` requests within `limits.maxBufferedBodyBytes` can switch.
 The switch does not apply to `count_tokens`, a primary-rule hop, or the Codex client ingress.
 A duplicate key on the message path stops the switch. The client gets the normal provider reply.
@@ -287,7 +298,8 @@ If the switch would run without that block, the client gets the normal provider 
 > The switch to Claude did not run because the conversation holds thinking blocks.
 
 If the switch runs, the relay sends one request to Anthropic with the client's sign-in.
-It changes only the model value in the body. It keeps the history and does not retry if Anthropic refuses the request.
+It changes only the model value in the request body. It keeps the history and does not retry if Anthropic refuses the request.
+The relay leaves Claude's reply body unchanged. The switch appears in the `auth_fallback` warning and the `auth_fallback:{provider}` route label.
 With thinking on, Anthropic may refuse a tool turn that has no thinking block. This case has no live confirmation.
 See [Log events](#log-events) for the switch, ignored entries and the history stop.
 
@@ -367,6 +379,7 @@ Commands:
   models    Show effective alias table (registry × aliases)
             --json   Output model registry as JSON (no color, no TTY check)
             --schema-version 3 --client <client> --json   Common route discovery
+            --schema-version 4 --json   Claude Code picker catalog
   limits    Show recorded upstream limit/error formats (--json, --port <n>)
   run-action --client <client> [--conversation <id>] -- <native command>
             Scope one native invocation, including its tools and children
@@ -424,6 +437,8 @@ Environment:
 
 Detach and stop check the PID and nonce in the relay's health response against its record.
 To verify a relay, they also require a live record PID.
+Health reports `inFlight`, the number of active requests outside `/__subswitch/`.
+A 0.14.0 CLI cannot verify a 0.15.0 relay and refuses to stop it. Use the 0.15.0 CLI to stop that relay.
 
 | Command | Condition | Code |
 |---------|-----------|------|
@@ -468,7 +483,7 @@ The rows are in this order: Codex (`codex`), Together (`together`), Kimi (`kimi`
 | Row field | Meaning |
 |-----------|---------|
 | `id` | Provider ID. |
-| `enabled` | Always `true` for Codex. For other providers, `true` only if their block is in the config file. The relay accepts Together model names even without the block. |
+| `enabled` | Always `true` for Codex. For other providers, `true` only if their block is in the config file and not explicitly off. This field does not determine whether an auto provider can serve a direct request. |
 | `state` | Result of the local check. See the states below. |
 | `expiresAt` | Access-token expiry in UTC, or `null`. It can be in the past even when the state is `signed_in`. |
 | `renewable` | Whether the local sign-in record has data for a renewal. |
@@ -487,8 +502,9 @@ It takes no Kimi lock, writes no file, does not renew the sign-in and prints no 
 Gemini and Cursor get presence checks even without their blocks.
 On macOS, the command queries only Keychain item attributes for these two providers. It does not read their secrets.
 For Cursor, it can also use one `lstat` to check for a regular sign-in file. It does not open the file.
-This release did not qualify `cursor-agent status`, so `doctor --json` never runs the Cursor CLI.
-The Gemini and Cursor rows always have `expiresAt: null` and `renewable: false`.
+The text doctor uses `cursor-agent status` for a configured Cursor provider. The JSON doctor never runs the Cursor CLI.
+The two views use different evidence and can report different states.
+The Gemini and Cursor JSON rows always have `expiresAt: null` and `renewable: false`.
 Cursor `signed_out` can also mean that Cursor moved its sign-in store. Subswitch never turns a provider off because of a row state.
 
 In a test on macOS 27.2.1 with a locked keychain, the Gemini and Cursor checks showed no dialog and still gave a result.
@@ -646,9 +662,9 @@ npm run doctor     # same as `subswitch doctor`
 ## Together AI (paid API key)
 
 > **This route costs money.** Together AI bills each request per token to your own
-> Together API key. It is the only paid API-key destination in SubSwitch. A request that
-> names a Together model, or an active [model redirect](#model-redirect) to Together, can
-> use your balance. A Together model name is a `together:<model-id>` name, or the id or
+> Together API key. Direct requests require a `providers.together` block.
+> An active metered [model redirect](#model-redirect) to Together can use your balance without that block.
+> A Together model name is a `together:<model-id>` name, or the id or
 > family name of a [registered Together model](#together-models).
 
 Claude Code is the only supported client for this route. The Codex client integration
@@ -736,7 +752,7 @@ security add-generic-password -s "Subswitch Together API key" -a subswitch -w
   bodies, `doctor` output, `models --json` or `/__subswitch/health`.
 - A missing or malformed key gives a local 401 (`Together key is missing.` or
   `Together key is malformed.`, then the env var and Keychain item names).
-  No request goes to Together. Only a missing key can qualify for [a switch to Claude](#switch-to-claude-when-a-provider-sign-in-fails).
+  No request goes to Together. Neither case causes the relay to switch to Claude.
   A key is malformed if it has fewer than 16 or more than 512 characters, or has whitespace, control or non-ASCII characters.
   The relay removes one trailing newline.
 - `subswitch doctor` reads the key and shows only its source: `OK (env)` or
@@ -808,20 +824,22 @@ Together model used the whole max_tokens limit (N tokens) for reasoning and retu
 
 ### Together local access
 
-SubSwitch listens on `127.0.0.1` and has no local token. **Any local process on this
-machine can send a Together request to the proxy, and SubSwitch sends that request to
-Together with your key.** The [`Host`/`Origin` gate](#loopback-hostorigin-gate) stops web
+SubSwitch listens on `127.0.0.1` and has no local token. **Any local process can use the Together routes that you enable.** The [`Host`/`Origin` gate](#loopback-hostorigin-gate) stops web
 pages, not local processes. Keep the Together balance small.
 When you do not use Together, stop the relay. For the login service, use `subswitch service uninstall`.
 
 ### Together configuration
 
+To enable direct Together requests, add `"providers": { "together": {} }` to your user config.
+An explicit metered redirect permits Together only for that rule.
+
 The whole `providers.together` block loads only from the user configuration
 (`$XDG_CONFIG_HOME/subswitch/config.json`, default `~/.config/subswitch/config.json`) or
 from the file that `SUBSWITCH_CONFIG` names. A project `subswitch.config.json` that sets
 `providers.together`, even to `{}` or `null`, fails at load. Do not copy the
-`providers.together` block of the example config into a project file. The block is
-optional; without it the defaults apply.
+`providers.together` block of the example config into a project file.
+Without the block, the relay answers direct requests with a local 400 and reads no key.
+Metered redirects use the default settings.
 
 ```json
 {
@@ -862,10 +880,9 @@ output of the [registered Together models](#together-models) stay UNCONFIRMED.
 
 ## Kimi Code (Kimi CLI sign-in)
 
-> **The Kimi route is off by default.** Add a `providers.kimi` block to your user config to enable it.
-> Select a Kimi model directly or with a [model redirect](#model-redirect).
-> Without the block, a direct Kimi request gets a local 400 (`Kimi is not turned on.`).
-> Without the block, an active redirect to Kimi stops the relay at startup.
+> **Kimi uses auto mode without a config block.** Only a Kimi request reads the global sign-in.
+> Add a user config block for mainland China or for a [model redirect](#model-redirect) to Kimi.
+> Set `providers.kimi.enabled: false` to turn Kimi off.
 
 Claude Code is the only supported client for this route. The Codex client integration
 does not route to Kimi. The Kimi route works on macOS and Linux. The automated tests use
@@ -874,7 +891,7 @@ simulated Kimi servers. See [Kimi models](#kimi-models) for the live check resul
 1. Sign in with `kimi login` in your own Terminal. For the mainland China region, use
    `kimi login --region mainland-cn`. SubSwitch supports the files of Kimi CLI versions
    0.38.0 to 2.7.2.
-2. Add this block to your user configuration (`~/.config/subswitch/config.json`):
+2. For a custom setup, add a block to your user configuration (`~/.config/subswitch/config.json`):
 
    ```json
    {
@@ -888,9 +905,10 @@ simulated Kimi servers. See [Kimi models](#kimi-models) for the live check resul
 
 3. Set a Claude Code subagent to a Kimi model. For example, use `model: kimi`.
 
-Without the block, the `kimi` row of the serve banner ends in `(not turned on)`, and the
-`kimi auth:` row of `subswitch doctor` shows `not turned on`. With the block, the banner
-row shows the Kimi host.
+Text `subswitch doctor` checks the Kimi sign-in only with an enabled block.
+Health and the serve banner also report only the configured route.
+If a Claude Code agent selects Gemini, Kimi or Cursor with no provider block, text `doctor` shows an `agent model:` info row.
+This row identifies the provider in auto mode. It does not check the sign-in or cause `doctor` to fail.
 
 ### Kimi sign-in
 
@@ -902,8 +920,9 @@ row shows the Kimi host.
   `~/.kimi-code/oauth/`, and SubSwitch writes the new sign-in back to the same file, with
   every key of the file. So the Kimi CLI and SubSwitch can share one sign-in.
 - SubSwitch keeps a small renewal record beside the lock (a file that ends in
-  `.subswitch-renewal.json`). A renewal that may have reached Kimi is not sent again. When
-  the sign-in ends, SubSwitch returns a local 401 that tells you to run `kimi login`.
+  `.subswitch-renewal.json`). A renewal that may have reached Kimi is not sent again.
+  If the sign-in expires, the reply tells you to run `kimi login` for `global`.
+  For `mainland-cn`, it tells you to run `kimi login --region mainland-cn`.
 - The sign-in file and its folders must be private to your user: mode 0700 on the folders,
   mode 0600 on the file, owned by you, with no links. A folder above them must not be open
   to writes by other users. Otherwise SubSwitch refuses the file with a local 401.
@@ -918,13 +937,12 @@ row shows the Kimi host.
 
 ### Kimi models
 
-- The Kimi models are `k3.1-pro`, `k3.1-pro-highspeed`, `k3`, `k3-256k`,
-  `kimi-for-coding` and `kimi-for-coding-highspeed`. Use the exact ID or `kimi:<id>` to pin a model.
+- The active Kimi models are `k3.1-pro`, `k3.1-pro-highspeed`, `kimi-for-coding` and
+  `kimi-for-coding-highspeed`. Use the exact ID or `kimi:<id>` to pin a model.
   You can also set a `providers.kimi.aliases` entry.
-- The short name `kimi` selects `k3.1-pro`. If a future release marks `k3.1-pro` as retired, `kimi` selects `k3` instead.
+- The short name `kimi` selects `k3.1-pro`. The registry marks `k3` and `k3-256k` retired. Exact pins still go to Kimi.
 - The short name `kimi-highspeed` selects `k3.1-pro-highspeed`.
 - `kimi-highspeed` works only on a Kimi plan that includes `k3.1-pro-highspeed`. Other plans get the Kimi refusal.
-- These bare names send the full request to Kimi only with a `providers.kimi` block. Without it, Subswitch returns a local 400.
 - On 2026-12-06, `k3.1-pro` passed the live check. The test account plan refused `k3.1-pro-highspeed` with a 403 `permission_error`.
   See [Known limitations](#known-limitations) for the earlier `kimi-for-coding` check.
 - SubSwitch sends the request to `<baseUrl>/messages?beta=true`. `count_tokens` gets a
@@ -973,7 +991,7 @@ that `SUBSWITCH_CONFIG` names. A project `subswitch.config.json` that sets
 
 ## Gemini (agy sign-in)
 
-The opt-in Gemini route is for Claude Code on macOS only. It does not work with the Codex client.
+The Gemini route is for Claude Code on macOS only. It does not work with the Codex client.
 The agy 1.5.20 capture showed the bootstrap request, the project field, the User-Agent, and the generate request and stream fields.
 The capture showed live generation in agy only for `gemini-4-hydrogen-high`. It did not use Subswitch.
 
@@ -996,22 +1014,28 @@ Use the `gemini:` prefix to select one of these IDs explicitly.
 
 | Short name | Model ID |
 | --- | --- |
-| `hydrogen` | `gemini-4-hydrogen-high` |
-| `neon` | `gemini-4-neon-high` |
-| `carbon` | `gemini-4-carbon-high` |
+| `hydrogen` | `gemini-4-hydrogen` |
+| `neon` | `gemini-4-neon` |
+| `carbon` | `gemini-4-carbon` |
 
 Each Gemini request sends the conversation to Google: the system prompt, the messages, the tool definitions and the tool results. Google's terms and data policies apply to this data.
+Subswitch is a third-party client, not the `agy` CLI. Review the [Google Antigravity terms](https://antigravity.google/terms) before you use the sign-in this way.
 
-Each short name selects the fixed effort `high`. Pin the full ID for another effort.
+Each short name selects an effort-free tier ID. The relay sends the tier's `-high` ID by default.
+Use `output_config.effort` to select one of the efforts in the plan table.
+For an unsupported effort, the relay uses `high` and logs the dropped effort.
+An exact ID with an effort suffix still sends that ID and ignores the request effort.
 Neon and Carbon require a paid Google AI plan. The route does not map the Claude token budget.
-These short names do not name the vendor. They send the full request to Google only with a `providers.gemini` block.
+These short names do not name the vendor. They select Gemini even when Gemini is off.
 
 The live check for these short names did not pass on 2026-12-06.
 The first run stopped on a quota refusal for Hydrogen. In the second run, Neon got a 5xx reply, then the gate stopped at its cost limit.
 Neither run sent a Carbon request. The group did not complete.
 
 The `providers.gemini` block loads only from the user configuration or the file that `SUBSWITCH_CONFIG` names.
-Without the block, Subswitch does not read the Gemini Keychain item or send a Gemini request.
+Without a block, Gemini uses auto mode. A valid Gemini request checks for your `agy` sign-in before it goes to Google.
+Start, health, text `doctor`, `models` and other requests do not check the sign-in in auto mode.
+Set `providers.gemini.enabled: false` to turn Gemini off. An empty block or `enabled: true` sets up Gemini explicitly.
 
 Subswitch uses the macOS `security` command to read the `agy` sign-in from Keychain.
 Subswitch does not write to Keychain or run `agy`. It does not read a sign-in file.
@@ -1020,14 +1044,14 @@ If the Keychain dialog names `security` for this read, choose **Allow**. A dialo
 Other programs that run `security` as your user can then also read the item.
 
 Run one `subswitch serve` process for many sessions. This lets the sessions share the sign-in reads.
-When the token expires, run agy once.
+If the sign-in is absent or expired, run `agy`. The next Gemini request checks for the new sign-in without a restart.
 A config reload does not clear a Gemini account block, a persistent Keychain refusal, or the record of recent sign-in refusals.
 This also applies if you turn Gemini off and on again. An account block or persistent Keychain refusal stays until restart.
 
 ## Cursor (CLI)
 
-> **The Cursor route is off by default.** Without a `providers.cursor` block, a valid
-> `cursor:` name gets a local 400. SubSwitch does not start the CLI or fall back to Anthropic.
+> **Cursor uses auto mode without a config block.** Cursor requires a verified sign-in before it sends a prompt.
+> Set `providers.cursor.enabled: false` to turn Cursor off. Cursor never falls back to Anthropic.
 > If a body exceeds `limits.maxBufferedBodyBytes` and `model` is not its first field,
 > SubSwitch streams the body to Anthropic unmodified.
 
@@ -1038,7 +1062,7 @@ for the scope of the check.
 1. Install Cursor CLI. Sign in from your terminal with `agent login`.
 2. Use the installed SubSwitch package. If you use a source checkout, build it first
    with `npm run build`. The route needs `dist/cursor-mcp.js`.
-3. Add this block to your user config or the file that `SUBSWITCH_CONFIG` names.
+3. For explicit diagnostics, add this block to your user config or the file that `SUBSWITCH_CONFIG` names.
 
    ```json
    { "providers": { "cursor": {} } }
@@ -1052,37 +1076,44 @@ for the scope of the check.
 
 ### Cursor models
 
-- Only `cursor:<model-id>` routes to Cursor. Use a CLI model ID after `cursor:`.
-  SubSwitch has no Cursor model registry. The CLI decides if a model is available.
-- SubSwitch has a fixed map of Cursor short names. Use them only after `cursor:`:
-
-  | Short name | Cursor model ID |
-  |---|---|
-  | `cursor:composer` | `composer-2.5` (base pool) |
-  | `cursor:grok` | `grok-4.7-high` (paid model) |
-
-  `cursor:grok` is a paid model. It can incur charges on your Cursor account, and
-  `allowPaidModels: false` refuses it. The limits of the one paid live check are limits of
-  that check only, not limits on your requests.
-  A short name is exact and case-sensitive. Short names do not show in `subswitch models`.
-  The bare names `composer` and `grok` do not route to Cursor; they go to Anthropic as before.
-- The base pool contains exactly `composer-2.5`, `cursor-grok-4.5-high`, and
-  `cursor-grok-4.6-high`. The list is built in and can become out of date.
-- All other IDs are paid models. They are allowed by default and can incur charges on your
-  Cursor account. This includes `auto`, all Grok 4.7 IDs, `-fast` variants, and other effort IDs.
-  Grok 4.7 has no base pool ID. Use an explicit model variant to select effort.
-- `subswitch models` shows the base pool IDs and the paid IDs in separate groups.
+- Use `composer` or `grok` to select a Cursor family. `composer` selects Composer 2.5.
+  `grok` selects Grok 4.7 and defaults to `high`. Existing bare aliases keep priority.
+  Use `cursor:composer` or `cursor:grok` to select Cursor directly.
+- Bare `astra` goes to Codex. Bare `carbon` and `neon` go to Gemini.
+  To select those models through Cursor, use a qualified version such as `cursor:gpt-6.3-astra`.
+  Bare `opus`, `sonnet`, `haiku`, `fable`, `best`, `inherit` and `claude-*` go to Anthropic.
+  These routes do not change when you turn a provider off.
+- Use `cursor:` before a Cursor version or exact CLI ID. Names are case-sensitive.
+  A family selects its newest verified included version. The paid setting does not change this choice.
+- Use `output_config.effort` to select `low`, `medium`, `high`, `xhigh`, or `max`, if the version supports it.
+  For example, `cursor:grok-4.6` with `medium` sends `cursor-grok-4.6-medium` to the CLI.
+  If a version does not support the requested effort, Subswitch uses the default.
+  An exact effort ID, such as `cursor:grok-4.7-high`, ignores the request effort.
+- To use a verified paid model, set `providers.cursor.allowPaidModels` to `true` and select a specific version or CLI ID.
+  For example, select `cursor:claude-opus-5-5-high` for a paid Opus pin.
+  Subswitch refuses unknown and unverified IDs, even when the paid setting is `true`.
+- `subswitch models` shows verified base-pool and allowed paid CLI IDs in separate groups.
   The relay does not request the catalog for each turn.
-- When paid models are allowed, `subswitch doctor` shows an info row for each Cursor pin outside the base pool.
+
+| Cursor models in the compiled table | Billing |
+| --- | --- |
+| Composer 2.5 and Grok 4.5, 4.6, and 4.7 (including listed Fast variants) | Included |
+| Claude Opus 5 and 5.5, Sonnet 5.5, Fable 5.2, and Haiku 5.5 | Paid only |
+| GPT-6.3 Astra | Paid only |
+| Gemini 4 Carbon and Neon | Paid only |
+
+Only Composer and Grok are in the base pool. The relay checks the final CLI ID after effort selection.
+Included runs draw from your plan pool. Subswitch cannot see the balance or prevent on-demand charges after the pool runs out.
+Legacy Teams plans can have on-demand billing on by default.
 
 ### Cursor requests and recovery
 
 | Request | Cursor CLI starts |
 | --- | --- |
-| New chat | One inference run and one `mcp enable`, plus at most one `mcp list` |
-| Resume, including a tool result | One inference run, plus at most one `mcp list` |
+| New chat | One sign-in status check, one inference run and one `mcp enable`, plus at most one `mcp list` |
+| Resume, including a tool result | One sign-in status check and one inference run, plus at most one `mcp list` |
 | `count_tokens` | None. SubSwitch returns a local estimate. |
-| Paid model refusal on `messages` (only with `allowPaidModels: false`) | None. SubSwitch returns a local 400. |
+| Paid model refusal on `messages` (default unless `allowPaidModels` is `true`) | None. Subswitch returns a local 400. |
 
 A successful `mcp list` check is shared and stays valid for 30 s. For a tool round trip,
 SubSwitch stops the first run after the tool call window. Claude Code executes the tools.
@@ -1093,7 +1124,8 @@ A new chat holds user messages and later system text messages, with no assistant
 resume continues after the last assistant turn. The messages of a turn join in order into
 one prompt, so later system text reaches the Cursor CLI as prompt text. A resume must match the stored history, system
 text, tool list, and any pending tool calls. A restart, eviction, cancel, rewind,
-`max_tokens` stop, or `/model` switch ends the Cursor chat. If a session cannot resume,
+`max_tokens` stop, or `/model` switch ends the Cursor chat. If an effort change selects
+another CLI ID, start a fresh chat. If a session cannot resume,
 start a new session, or use `/compact`. SubSwitch does not replay the full conversation
 into a new Cursor chat.
 
@@ -1104,12 +1136,16 @@ session. The other session then gets the resume refusal and must start again.
 
 SubSwitch refuses image and document blocks, `stop_sequences`, and `tool_choice` types
 `"tool"` and `"any"`. The `"none"` type removes the tool list. The route ignores
-`temperature`, `top_p`, `top_k`, `thinking`, and `output_config.effort`. Each encoded
+`temperature`, `top_p`, `top_k`, and `thinking`. Each encoded
 tool result can use at most 1 MiB. The CLI echoes the prompt as a JSON string.
 If that string plus a 1 KiB event allowance exceeds 4 MiB, SubSwitch refuses the request
 before the CLI starts. A failure does not route to another model or provider.
-A usage-limit failure has no verified live classification;
-the generic response is 502 (`Cursor CLI run failed`).
+If Cursor returns a refusal as assistant text, the relay passes that text through unchanged.
+A general CLI run failure gives a fixed 502 error. It names Cursor and lists a usage limit as one possible cause.
+Before it sends a prompt, the relay checks the sign-in in the turn's workspace.
+If Cursor reports that you are signed out, the relay returns 401 with the `agent login` command.
+If the status is unknown, it returns a local 503. The relay also checks the sign-in source at run time.
+The relay does not include CLI diagnostics in these errors.
 
 ### Cursor usage and cost
 
@@ -1149,11 +1185,18 @@ Such requests can use your base pool or incur charges on your Cursor account.
 commands that do not use a chat. Chat workspaces use `<stateDir>/cursor/<port>/<uuid>`.
 They hold the system text and tool definitions.
 
-The private `cursor-config` folder holds the CLI config. The inference run and
-`agent mcp enable` use `<stateDir>/cursor-config/<port>/<uuid>`, which SubSwitch
-removes with the workspace. The other forms (`mcp list`, `models`, `status`, and
-`--version`) use `<stateDir>/cursor-config/<port>/cli`. Startup removes old workspace
-and UUID config folders for its port, but keeps `cli`.
+The private `cursor-config` folder holds the CLI config. The inference run,
+`agent mcp enable` and the status check for each turn use `<stateDir>/cursor-config/<port>/<uuid>`.
+SubSwitch removes that folder with the workspace. The text doctor's `status`, plus
+`mcp list`, `models` and `--version`, use `<stateDir>/cursor-config/<port>/cli`.
+The first valid Cursor Messages request starts Cursor after the model and billing checks.
+This applies in auto mode and with a Cursor block. Token counts do not start Cursor.
+This first start removes old workspace and UUID config folders for the relay port but keeps `cli`.
+
+Before each turn, SubSwitch checks `agent status` in the chat workspace without a prompt.
+If Cursor reports no sign-in, the relay returns 401 and tells you to run `agent login`.
+If the check cannot confirm the sign-in, the relay returns a local error.
+The relay checks again on the next request. It never sends a Cursor request to Claude.
 
 ### Cursor configuration
 
@@ -1162,31 +1205,38 @@ that `SUBSWITCH_CONFIG` names. A project file that sets the block fails at load.
 The [config reference](#config-reference) lists every key. Cursor does not use a
 `baseUrl` or `accessProfiles` route.
 
-Remove `providers.cursor` to turn Cursor off with no restart. After the reload, new Cursor
-requests get a local 400 (`Cursor is not turned on.`). The relay appends `hints.notEnabled`
+Set `providers.cursor.enabled: false` to turn Cursor off with no restart.
+After the off setting takes effect, new Cursor requests get a local 400 (`Cursor is not turned on.`). The relay appends `hints.notEnabled`
 if you set it. A run that already started can finish. The relay does not log a restart
-notice for the removal. Add the block again to turn Cursor on. The relay uses the same
-Cursor instance and does not repeat workspace setup.
+notice for this change. Set `enabled: true` to turn Cursor on. If Cursor already started,
+the relay uses the same Cursor instance. Remove the block to return to auto mode.
 
 The relay keeps Cursor conversations and their workspaces when you turn Cursor off.
 A chat can resume after you turn Cursor on again if it has not expired and the request matches.
 The relay removes an expired chat when a request tries to resume it. When the relay stores a new chat,
 it also removes idle chats. Shutdown removes retained chats and their workspaces.
 
-The relay does not retry a failed Cursor start when you add the block again. If the first
-start could not find a usable Cursor CLI binary, new Cursor requests get the same failure.
+If Cursor setup fails or times out, the relay waits at least 30 seconds before it tries again.
+The next valid Cursor Messages request starts the retry after the previous setup ends.
+An off-to-on change does not reset the wait.
 
-`allowPaidModels` and `maxRunOutputTokens` use the config in effect at the start of each request.
+Set `providers.cursor.aliases` to map a name under `cursor:` to a Cursor family, version or CLI ID.
+For example, `"aliases": { "quick": "grok" }` makes `cursor:quick` select the Grok family.
+The alias does not apply to bare `quick`. The relay follows one alias only.
+Alias keys and targets must be valid Cursor IDs and must not use reserved Claude names.
+The Cursor model and billing checks still apply to the final ID.
+
+`aliases`, `allowPaidModels` and `maxRunOutputTokens` use the config in effect at the start of each request.
 The relay keeps the first Cursor start values for `binaryPath`, `requestTimeoutMs`, `streamIdleTimeoutMs`,
 `maxConversationTokens`, `toolCallWindowMs`, `maxConversations`, `conversationIdleMs`, and `maxConcurrentRuns`.
-If you add the block again with a different value for one of these keys, the relay logs `config_restart_required`.
+If the new values differ from the first start values, the relay logs `config_restart_required`.
+This rule also applies when you remove the block to return to auto mode. It does not apply when you turn Cursor off.
 
-To refuse paid model runs, set `providers.cursor.allowPaidModels` to `false`. No restart is necessary.
-The relay refuses paid runs for requests that use the new config after the reload. A file write alone
-does not apply the change. A request with an older config can still start or finish a paid run and
-incur charges. The paid model limit does not apply to `count_tokens`.
-If the Cursor block stays on, remove `allowPaidModels` to use the config default.
-Without the block, Cursor stays off.
+Paid model runs need `providers.cursor.allowPaidModels: true`. No restart is necessary.
+To turn off paid runs, remove the key or set it to `false`. The change applies after the reload.
+A request with an older config can still start or finish a paid run and incur charges.
+The paid model limit does not apply to `count_tokens`.
+Without the block, Cursor uses auto mode and does not permit paid models.
 
 SubSwitch resolves `agent`, then `cursor-agent`, on the relay's `PATH`, unless you set
 `providers.cursor.binaryPath`. Set that key to the absolute binary path if the macOS
@@ -1343,8 +1393,8 @@ sends it as `output_config.effort`, and subswitch forwards it as Responses
 `reasoning.effort`. The GPT-5.6 models and `gpt-5.5` retain the backend set:
 `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max` (Claude Code itself
 emits only the last five). The GPT-6 entries register `low`, `medium`, `high`, `xhigh`, and `max`:
-`gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6-astra`, `gpt-6-sol`, and `gpt-6-luna`.
-The registry excludes `none` and `minimal` for these entries.
+`gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6-astra`, `gpt-6-sol`, and `gpt-6-luna`.
+Unregistered Codex IDs also use these five efforts.
 The Codex leg drops an unsupported value with an `unsupported_effort_dropped` warning.
 The backend default then applies.
 Explicit `routes` targets instead reject an unsupported value with `unsupported_effort` at config load.
@@ -1359,7 +1409,9 @@ These two effort sets are not live-verified.
 Optional configuration goes in the user config or in a project `subswitch.config.json`
 (gitignored). See [`subswitch.config.example.json`](subswitch.config.example.json) for
 examples and defaults. Some keys load only from the user config or an explicit file.
-Remove the `providers.cursor` block from the example if you want Cursor to stay off.
+Without a provider block, Gemini, Kimi (global), and Cursor use auto mode for direct requests.
+An empty block or `enabled: true` configures the provider explicitly. Remove the block to return to auto mode.
+Set `enabled: false` in the provider's block to turn it off. Older relays reject these new keys and `providers.cursor.aliases`.
 
 The config file is located by the following precedence (highest wins):
 
@@ -1394,6 +1446,10 @@ one of these keys fails with an error that names the key. Set the key in the use
 or select the file with `SUBSWITCH_CONFIG`.
 The example file lists these keys, so do not copy all of it into a project file.
 
+A project alias with a new name applies to a model of any provider.
+If the provider stays the same, a project alias can also override a user alias or a built-in name.
+If a project alias would change the provider of an existing name, the relay drops it at load and reload and reports `alias_rejected`.
+To keep the alias, rename it, or move it to the user config.
 Other project settings retain their merge behavior, except the `run-action` port.
 `run-action` uses the user or explicit file's port, then the built-in default.
 It does not use the project port to select an existing proxy.
@@ -1407,7 +1463,7 @@ offending key and exits 1 rather than starting:
    rejected with a message naming exactly where each key moved.
 2. **Unknown provider ids.** A `providers.<id>` block whose id this build does not ship —
    a typo like `providers.codexx`, or a provider from a future release — is rejected, and
-   the message lists the known ids: `codex`, `together`, `kimi` and `cursor`.
+   the message lists the known ids: `codex`, `together`, `kimi`, `gemini` and `cursor`.
    Set `providers.cursor` only in the user configuration or a file selected with `SUBSWITCH_CONFIG`.
 
 This is deliberate, and the reason is the same in both cases: the config schema **strips**
@@ -1420,14 +1476,14 @@ to run on the raw file first and why a refusal to start is the better failure.
 
 ### Routable set and aliases
 
-The **built-in model registry** includes eight active Codex IDs:
-`gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6-astra`, `gpt-6-sol`,
-`gpt-6-luna` and `gpt-5.6-luna`. It also includes the six [Kimi models](#kimi-models).
-Without a `providers.kimi` block, a Kimi model name gets a local 400.
-The request does not go to Anthropic. Routing follows
-the registry so a new model becomes available on upgrade with no config edit, and
-names outside it pass through to Anthropic unless another route, such as a model redirect, applies,
-or a provider reserves that qualifier. Cursor reserves `cursor:` and passes the ID to the CLI after its
+The **built-in model registry** includes nine active Codex IDs:
+`gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6-astra`, `gpt-6-sol`,
+`gpt-6-luna` and `gpt-5.6-luna`. It also includes the [Kimi models](#kimi-models),
+the [Gemini tiers and pins](#gemini-agy-sign-in), and the [Together models](#together-models).
+Routing follows the registry so a new model becomes available on upgrade with no config edit.
+An undeclared, non-reserved model ID that has no other route goes to Anthropic unchanged.
+The relay logs one `model_unresolved` warning for it.
+Cursor claims `composer`, `grok` and the `cursor:` qualifier. It sends the ID to the CLI after its
 [model checks](#cursor-models). The registry itself is not configurable. To reach a Codex model before SubSwitch registers it, point a
 `providers.codex.aliases` entry at its id (`"sol-next": "gpt-future-sol"`, replacing
 the illustrative target with a real model ID available to your account). The alias
@@ -1442,14 +1498,17 @@ the provider still determines model availability and account access. Run
 The proxy does not poll provider catalogs or guess future model IDs at startup.
 With default routing, each bare name selects its target in the table.
 A configured alias of the same name wins over a bare family. Exact model IDs stay pinned.
+The relay logs `alias_shadowed` when an exact ID takes precedence over an alias or an existing alias takes precedence over a bare Cursor family.
+If a Gemini alias targets an ID from another provider's registry, the alias stays on Gemini and the relay logs `alias_shadowed`.
+These collisions do not invalidate alias declarations. A bare Cursor family does not change an existing alias route.
 
-The Codex and Claude rows, except `terra`, match the
+The Codex rows other than `astra` and `terra`, and the Claude rows, match the
 [Codex catalog](https://learn.chatgpt.com/docs/models) and [Claude catalog](https://platform.claude.com/docs/en/models/overview) as of 2026-11-18.
 
 | Client | Agent model | Default upstream model |
 | --- | --- | --- |
 | Claude Code | `sol` | `gpt-6.2-sol` |
-| Claude Code | `astra` | `gpt-6.2-astra` |
+| Claude Code | `astra` | `gpt-6.3-astra` |
 | Claude Code | `luna` | `gpt-6-luna` |
 | Claude Code | `terra` | `gpt-6.1-terra` |
 | Claude Code | `kimi` | `k3.1-pro` |
@@ -1462,8 +1521,12 @@ The Codex and Claude rows, except `terra`, match the
 | Codex (Claude routing enabled) | `fable` | `claude-fable-5-2` |
 | Codex (Claude routing enabled) | `haiku` | `claude-haiku-5-5` |
 
+Both `astra` and `codex:astra` select `gpt-6.3-astra` by default.
+OpenAI documents Codex CLI 0.177.1 or later for Astra 6.3.
+Use the full ID to pin Astra 6.2 or GPT-6 Astra.
+
 Both `terra` and `codex:terra` select `gpt-6.1-terra` by default.
-On 2026-12-06, the relay sent its default user agent, `codex_cli_rs/0.144.6`.
+On 2026-12-06, the relay sent its then-default user agent, `codex_cli_rs/0.144.6`.
 Terra 6.1 returned a streamed tool call with the expected argument.
 The relay sent the linked tool result, and the model returned the exact final answer with a completed terminal event.
 This check applies to the relay. The Codex catalog lists Codex CLI 0.159.0 or later for Terra 6.1.
@@ -1505,9 +1568,9 @@ It does not replace the missing source with defaults.
 | --- | --- |
 | `modelRedirects`, `authFallbacks`, `hints.notEnabled` | Claude Code model rules, sign-in fallbacks and provider-off hints |
 | `providers.codex.aliases` | Codex model aliases on the Claude Code path |
-| `providers.together` | Together settings. Removal restores the defaults; it does not turn the provider off. |
-| `providers.kimi`, `providers.gemini` | Provider settings and opt-in blocks |
-| `providers.cursor` block off or on; `allowPaidModels` and `maxRunOutputTokens` | See [Cursor configuration](#cursor-configuration) |
+| `providers.together` | Removal turns off direct requests and Together sources in `authFallbacks`. An explicit metered redirect still applies. |
+| `providers.kimi`, `providers.gemini` | Provider settings for Kimi and Gemini |
+| `providers.cursor` mode, `aliases`, `allowPaidModels` and `maxRunOutputTokens` | See [Cursor configuration](#cursor-configuration) |
 | `limits.maxBufferedBodyBytes` | Claude Code requests |
 
 These keys need a relay restart: `port`, `logLevel`, `configVersion`, `accessProfiles`, `routes`,
@@ -1547,6 +1610,7 @@ All keys and their defaults:
 | `port` | `4141` | Port the proxy listens on |
 | `logLevel` | `"info"` | Log verbosity: `debug`, `info`, `warn`, or `error` |
 | `modelRedirects` | `{}` | Up to 16 exact Claude Code source names. Use `target` or `primary: "anthropic"` with `fallbacks`. A named source also needs `claudeModel`. The `enabled` field defaults to `true`. See [Model redirect](#model-redirect). |
+| `providers.gemini.enabled` | auto without a block | `false` turns Gemini off. `true` or an empty Gemini block sets up Gemini explicitly. |
 | `authFallbacks` | `{}` | Up to 64 exact request model names. Each entry specifies a `claudeModel`. Use the user config or `SUBSWITCH_CONFIG`. See [Switch to Claude when a provider sign-in fails](#switch-to-claude-when-a-provider-sign-in-fails). |
 | `hints.notEnabled` | not set | Text after the first sentence of a Kimi, Gemini or Cursor reply when that provider is off. |
 | `anthropic.baseUrl` | `"https://api.anthropic.com"` | Anthropic passthrough base URL |
@@ -1556,7 +1620,7 @@ All keys and their defaults:
 | `providers.codex.baseUrl` | `"https://chatgpt.com/backend-api/codex"` | Codex backend base URL — override to route subswitch through the wire recorder |
 | `providers.codex.oauthTokenUrl` | `"https://auth.openai.com/oauth/token"` | Token refresh endpoint for the Codex OAuth flow |
 | `providers.codex.authFile` | `"~/.codex/auth.json"` | Path to the Codex credential file written by `codex login` |
-| `providers.codex.userAgent` | `"codex_cli_rs/0.144.6"` | User-agent string sent on Codex leg requests |
+| `providers.codex.userAgent` | `"codex_cli_rs/0.177.3"` | User-agent string sent on Codex leg requests |
 | `providers.codex.aliases` | `{}` | Custom alias overrides — map a short name to a canonical model id. Wins over derived family aliases; loses to exact registry ids. |
 | `providers.codex.reasoningCache.maxEntries` | `4096` | Maximum LRU entries in the reasoning round-trip cache |
 | `providers.codex.reasoningCache.maxBytes` | `67108864` (64 MiB) | Maximum total byte footprint of the reasoning cache |
@@ -1576,7 +1640,8 @@ All keys and their defaults:
 | `providers.together.streamIdleTimeoutMs` | `300000` (5 min) | Together stream idle timeout — resets on each SSE chunk |
 | `providers.together.maxSseEventBytes` | `4194304` (4 MiB) | Maximum bytes per individual SSE event from Together |
 | `providers.together.maxAggregateBytes` | `67108864` (64 MiB) | Maximum total accumulated frame bytes for non-streaming response aggregation; exceeding this returns 502 |
-| `providers.kimi` | not set | **Opt-in block.** Without it, Kimi model names get a local 400 and SubSwitch reads no Kimi file. **User config or `SUBSWITCH_CONFIG` only** — a project file that sets any `providers.kimi` key fails at load. |
+| `providers.kimi` | not set | Auto mode without the block. Set only in the user config or a file that `SUBSWITCH_CONFIG` names. |
+| `providers.kimi.enabled` | not set | Set to `false` for a fixed local off reply. An empty block enables explicit diagnostics. |
 | `providers.kimi.region` | `"global"` | `global` (`api.kimi.ai`, `auth.kimi.ai`) or `mainland-cn` (`api.kimi.com`, `auth.kimi.com`). Selects the Kimi hosts and the Kimi CLI sign-in file. |
 | `providers.kimi.baseUrl` | `"https://api.kimi.ai/coding/v1"` (global), `"https://api.kimi.com/coding/v1"` (mainland-cn) | Kimi coding API base URL; requests go to `<baseUrl>/messages?beta=true`. Must use the HTTPS host of the region on the default port. |
 | `providers.kimi.oauthTokenUrl` | `"https://auth.kimi.ai/api/oauth/token"` (global), `"https://auth.kimi.com/api/oauth/token"` (mainland-cn) | Kimi sign-in renewal endpoint. Must use the HTTPS sign-in host of the region on the default port. |
@@ -1589,9 +1654,11 @@ All keys and their defaults:
 | `providers.kimi.streamIdleTimeoutMs` | `300000` (5 min) | Kimi stream idle timeout — resets on each SSE chunk |
 | `providers.kimi.maxSseEventBytes` | `4194304` (4 MiB) | Maximum bytes per individual SSE event from Kimi |
 | `providers.kimi.maxAggregateBytes` | `67108864` (64 MiB) | Maximum total accumulated frame bytes for non-streaming response aggregation; exceeding this returns 502 |
-| `providers.cursor` | not set | **Opt-in block.** User config or `SUBSWITCH_CONFIG` only. Without the block, valid `cursor:` names get a local 400. |
+| `providers.cursor` | not set | Auto mode without the block. Set only in the user config or a file that `SUBSWITCH_CONFIG` names. |
+| `providers.cursor.enabled` | not set | Set to `false` for a fixed local off reply. An empty block enables explicit diagnostics. |
+| `providers.cursor.aliases` | `{}` | Map a name under `cursor:` to a Cursor family, version or CLI ID. Changes apply at reload. |
 | `providers.cursor.binaryPath` | not set | Absolute path to the Cursor CLI. If unset, look for `agent`, then `cursor-agent`, on `PATH`. |
-| `providers.cursor.allowPaidModels` | `true` | Permit models outside the Cursor base pool. `false` refuses them with a local 400. |
+| `providers.cursor.allowPaidModels` | `false` | Set to `true` to permit verified paid Cursor models. Unknown or unverified models always get a local 400. |
 | `providers.cursor.requestTimeoutMs` | `600000` (10 min) | Wall-clock limit per Cursor Messages request. |
 | `providers.cursor.streamIdleTimeoutMs` | `300000` (5 min) | Idle limit for a Cursor run. |
 | `providers.cursor.maxRunOutputTokens` | `32000` | Maximum estimated output tokens per run. This is not a hard CLI cap. |
@@ -1710,7 +1777,7 @@ It makes no network calls, reads no credentials, and does not start the Cursor C
 subswitch models --json | jq .models[].id
 ```
 
-**Claude Code schema** (`schemaVersion: 1`, with an abbreviated `models` array):
+**Claude Code schema** (`schemaVersion: 1`, with abbreviated `models` and `basePool` arrays):
 
 ```json
 {
@@ -1768,8 +1835,8 @@ subswitch models --json | jq .models[].id
   "cursor": {
     "qualifier": "cursor:",
     "active": false,
-    "allowPaidModels": true,
-    "basePool": ["composer-2.5", "cursor-grok-4.5-high", "cursor-grok-4.6-high"]
+    "allowPaidModels": false,
+    "basePool": ["composer-2.5", "grok-4.7-high", "cursor-grok-4.6-high"]
   }
 }
 ```
@@ -1837,8 +1904,8 @@ Omit `triggers` to keep the default and support those releases.
 | Field | Value |
 | --- | --- |
 | `qualifier` | `"cursor:"`. |
-| `active` | `true` when the config has a `providers.cursor` block. It does not report sign-in or CLI availability. |
-| `allowPaidModels` | The boolean value of `providers.cursor.allowPaidModels`. The default is `true`. |
+| `active` | `true` when the config has a `providers.cursor` block that is not explicitly off. It does not report sign-in or CLI availability. |
+| `allowPaidModels` | The boolean value of `providers.cursor.allowPaidModels`. The default is `false`. |
 | `basePool` | The model IDs compiled into subswitch. This list is not a live Cursor catalog. |
 
 **Other JSON outputs**
@@ -1856,6 +1923,25 @@ Codex model rows use `provider: "claude"`. Only `clients["claude-code"]` has `mo
 
 Use `subswitch models --json --schema-version 3 --client <client>` to discover explicit routes.
 Only schema 3 reports `routes`. Its provider IDs are `codex` and `claude`, not the schema 1 list.
+
+**Claude Code picker catalog (schema 4)**
+
+```sh
+subswitch models --json --schema-version 4
+```
+
+Schema 4 accepts only the Claude Code client, which is the default. It returns one compact JSON line from the compiled catalog and local config.
+It does not read sign-in data, start Cursor, or make network calls. Schemas 1 to 3 keep their formats.
+
+- `providers` lists the qualifiers and config enablement. Gemini, Kimi, and Cursor show `enabled: true` in auto mode.
+  Cursor also reports `allowPaidModels`.
+- `families` includes family winners and models without a family, including all six Together models.
+  `modelLine` is the name to put on a Claude Code `model:` line for a picker entry.
+  It uses the bare name when that name selects the provider, or a qualified name otherwise.
+  Use `picker` to select candidate rows. Not every row is a usable family alias.
+- `danglingAliases` lists configured aliases whose targets are not in the catalog. They do not add picker rows.
+
+The catalog does not report live access, billing per model, or verification status.
 
 ## How the Codex leg works
 
@@ -1977,12 +2063,13 @@ how the request was dispatched. Valid values:
 | `anthropic` | The relay sends the body to Anthropic unchanged by default. For a named match, it replaces the model value with `claudeModel` and adjusts `content-length` as needed. It preserves all other body bytes. An off named rule still selects `claudeModel`, but it cannot use a fallback. |
 | `anthropic:streamed` | The body exceeds the buffer limit. The relay reads the model from the prefix and streams the body to Anthropic. |
 | `anthropic:streamed:unsniffed` | The body exceeds the buffer limit. The prefix does not identify a model, so the relay streams the body to Anthropic. |
+| `anthropic:unresolved` | The relay sends an undeclared model ID to Anthropic unchanged and logs `model_unresolved` once. Reserved Claude names do not cause this warning. |
 | `anthropic:ambiguous` | Fail-open forward: two providers claim the same family name; relay forwards to Anthropic and emits `ambiguous_model_name` warn |
 | `anthropic:fallback` | Fail-open forward: colon-qualified name whose prefix is not a registered provider; relay forwards to Anthropic and emits `unknown_provider_qualifier` warn |
 | `codex:{endpoint}:{model}` | The relay sends the request to Codex, for example `codex:messages:gpt-6.2-sol` or `codex:count_tokens:gpt-6.2-sol`. |
 | `together:{endpoint}:{model}` | Request routed to the paid Together AI leg; `{model}` is the full id of the registered row, or for an unlisted model the id after the `together:` prefix |
-| `kimi:{endpoint}:{model}` | Request routed to the Kimi leg (e.g. `kimi:messages:kimi-for-coding`). Without a `providers.kimi` block, the relay returned a synthesized 400 and sent nothing upstream |
-| `cursor:{endpoint}:{model}` | Cursor route, for example `cursor:messages:composer-2.5` or `cursor:count_tokens:composer-2.5`. `{model}` is the ID without `cursor:`. Without a `providers.cursor` block, the relay returns a local 400. |
+| `kimi:{endpoint}:{model}` | Kimi route, for example `kimi:messages:kimi-for-coding`. Direct requests can use auto mode. |
+| `cursor:{endpoint}:{model}` | Cursor route, for example `cursor:messages:composer-2.5`. Direct requests can use auto mode. |
 | `invalid_qualified` | Malformed model ID after `together:` or `cursor:`. The relay returns a local 400 and sends nothing upstream. |
 | `redirect_refused` | A rule matches, but the request cannot use its route or the relay cannot rewrite a named source. The relay returns a local 400 and sends nothing upstream. |
 | `auth_fallback:{provider}` | The relay switches from this provider to Claude. |
@@ -1992,8 +2079,7 @@ how the request was dispatched. Valid values:
 | `codex_ingress:unknown` | Reserved `/codex` path not belonging to either supported endpoint base. |
 | `internal_error` | Unhandled exception during request handling; relay returned a synthesized 500 |
 
-The `anthropic:ambiguous` and `anthropic:fallback` values both carry the `anthropic` prefix so
-leg-level filtering (`route starts with anthropic`) continues to work. Codex ingress
+All Anthropic route labels start with `anthropic`. Use that prefix to filter for the Anthropic leg. Codex ingress
 uses the separate `codex_ingress` prefix; its ingress route label is not a destination-provider label.
 When a redirect selects a provider, the relay uses that provider's usual `route` value.
 Check `redirect` to identify the match.
@@ -2013,9 +2099,10 @@ Check `redirect` to identify the match.
 | `model_redirect_unsniffed` | `warn` | path | A `target` rule is on or a named rule exists. The prefix of a body above the buffer limit does not identify a model. |
 | `model_fallback` | `warn` | route, redirect, attemptOrder, fallbackTo, fallbackReason, cooldownUntil | The primary hits a configured trigger or recovers, a recovery probe starts, or a fallback hits a limit. |
 | `auth_fallback_ignored` | `warn` | model or entry, reason | The relay skips an entry at startup or reload: `unknown_model`, `provider_off` or `not_claude`. It uses `model=<catalog id>` if the source resolves to a non-Claude catalog ID. Otherwise it uses `entry=<n>` for the one-based file position. |
-| `auth_fallback` | `warn` | provider, model or entry, target, reason | The relay sends one request to Claude. The reason is `credential_missing`, `credential_expired` or `upstream_auth`. The `target` field names the source: its non-Claude catalog ID or `entry=<n>`. |
+| `auth_fallback` | `warn` | provider, model or entry, target, reason | The relay sends one request to Claude. The reason is `upstream_auth`. The `target` field names the source: its non-Claude catalog ID or `entry=<n>`. |
 | `auth_fallback_declined` | `warn` | provider, model or entry, reason | A thinking block stops a switch that would run. The reason is `history_thinking`. |
 | `ambiguous_model_name` | `warn` | model | Two providers claim the same family name. `model` carries the ambiguous name annotated with the provider list: `"name (p1, p2)"`. Request is forwarded to Anthropic (route `anthropic:ambiguous`). |
+| `model_unresolved` | `warn` | model | The relay sends an undeclared model ID to Anthropic (route `anthropic:unresolved`). |
 | `unknown_provider_qualifier` | `warn` | model | Colon-qualified model name whose prefix is not a registered provider. `model` is the full as-requested name (e.g. `"kimee:k2"`). Request is forwarded to Anthropic (route `anthropic:fallback`). |
 | `host_rejected` | `warn` | path, errorCode, status | The [loopback `Host`/`Origin` gate](#loopback-hostorigin-gate) refused the request. `errorCode` is the reason (`missing_host`, `foreign_host`, `foreign_origin`) followed by the offending value, lower-cased, restricted to the authority charset and capped at 64 characters. The value appears here and nowhere else — it is never reflected into the response body. |
 
@@ -2125,11 +2212,11 @@ End-to-end verification against the real CLI and real upstreams:
 ### Cursor limits
 
 - The base owner live check has three steps: `plain_stream`, `tool_round_trip`, and `paid_refusal`.
-  With `allowPaidModels: false`, `paid_refusal` cannot start a Cursor CLI process.
-  `START_CAPS` permits at most three runs, three `mcp list` starts, and two `mcp enable` starts in the base check.
+  In both modes, `paid_refusal` tests an unknown model and permits no Cursor CLI start.
+  `START_CAPS` permits three runs, three status checks, three `mcp list` starts, and two `mcp enable` starts.
 - The separate [`--paid-grok` mode](e2e/gates/README.md#paid-mode---paid-grok) requires its own consent phrase.
-  Its only step, `paid_reply`, admits one request on `grok-4.7-high`.
-  `PAID_START_CAPS` permits at most one run, one `mcp list` start, and one `mcp enable` start.
+  After `paid_refusal` passes, `paid_reply` admits one request on the included model `grok-4.7-high`.
+  `PAID_START_CAPS` permits one run, one status check, one `mcp list` start, and one `mcp enable` start.
 - Neither mode rechecks the CLI's tool rules. Tests with a fake CLI cover parallel runs,
   cancel, shutdown, and orphan cleanup, not which calls the real CLI denies.
 - For built-in `read`, `shell`, `edit`, `webFetch`, `grep`, and `glob` calls, SubSwitch
@@ -2146,9 +2233,9 @@ End-to-end verification against the real CLI and real upstreams:
 - The CLI can keep chat data under its own home folder. SubSwitch does not remove that data.
   `agent mcp enable` saves its approval under your home, outside the per-workspace config.
   SubSwitch cannot remove that approval.
-- If the relay crashes, a CLI process can finish its current turn. The next startup
-  removes old workspaces for the same port. A chat that can no longer resume can retain
-  its workspace until eviction, idle cleanup, or shutdown.
+- If the relay crashes, a CLI process can finish its current turn. The next Cursor start
+  removes old workspaces for the same port. A chat that cannot resume can retain its
+  workspace until eviction, idle cleanup, or shutdown.
 
 ## Contributing
 
@@ -2159,12 +2246,10 @@ commit conventions. By participating you agree to the
 ## Security
 
 subswitch is a loopback-only proxy that handles subscription credentials and, for the
-Together AI route, a paid API key. It has no local token, so any local process can send
-requests that spend the Together key; keep the Together balance small (see
-[Together local access](#together-local-access)). With a `providers.kimi` block,
-SubSwitch also reads and renews the sign-in file of your Kimi CLI (see
-[Kimi sign-in](#kimi-sign-in)), and any local process can send Kimi requests that use
-your Kimi plan. The [Cursor data and local access](#cursor-data-and-local-access)
+Together AI route, a paid API key. It has no local token. Any local process can use the Together routes that you enable.
+Keep the Together balance small (see [Together local access](#together-local-access)).
+In auto mode, Kimi requests use your global Kimi plan. SubSwitch reads and renews the Kimi CLI sign-in file on request
+(see [Kimi sign-in](#kimi-sign-in)). The [Cursor data and local access](#cursor-data-and-local-access)
 section describes the same local access for the Cursor route. Report vulnerabilities
 privately. See [SECURITY.md](SECURITY.md). Do not open a public issue for security reports.
 

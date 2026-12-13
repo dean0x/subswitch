@@ -413,6 +413,27 @@ describe("runDoctor", () => {
     assert.match(lines.join("\n"), /^\s*sol\s+→\s+gpt-6\.2-sol\s+codex\s+gen:6\.2\s+enabled\s+\(derived\)$/m);
   });
 
+  it("warns about shadowed and rejected aliases without showing them as active routes", async () => {
+    const loaded = loadConfig({ configPath: "/fixture/config.json", env: {}, readFile: () => JSON.stringify({ providers: {
+      codex: { "aliases": { "gpt-5.5": "gpt-6.1-sol" } }, together: { aliases: { invalid: "gpt-5.5" } },
+    } }) });
+    assert.ok(loaded.ok);
+    const lines: string[] = [];
+    assert.equal(await runDoctor(loaded.value.config, "/fixture/config.json", true, allPassIO(lines)), 0);
+    const output = lines.join("\n");
+    assert.match(output, /alias warning:.*gpt-5\.5.*shadowed/);
+    assert.match(output, /alias warning:.*invalid.*rejected/);
+    assert.doesNotMatch(output, /^\s*(?:gpt-5\.5|invalid)\s+→\s+.*\(config\)$/m);
+  });
+
+  it("names the recovery step for a refused project alias", async () => {
+    const lines: string[] = [];
+    const config = { ...defaultConfig(), rejectedProjectAliases: ["composer"] };
+    assert.equal(await runDoctor(config, "/path/subswitch.config.json", true, allPassIO(lines)), 0);
+    assert.match(lines.join("\n"),
+      /alias warning:.*"composer".*would change the provider of an existing route\. Rename the alias, or move it to the user config/);
+  });
+
   // PF-006: unconfigured provider (ENOENT auth file) must NOT increment failures.
   it("does NOT increment failures when provider auth file is absent (ENOENT = unconfigured = informational)", async () => {
     const lines: string[] = [];
@@ -698,6 +719,19 @@ describe("runDoctor — model redirects", () => {
 });
 
 describe("runDoctor — agent model scan", () => {
+  it("reports a Gemini auto pin on one info row and exits zero", async () => {
+    const lines: string[] = [];
+    const code = await runDoctor(defaultConfig(), "/path/subswitch.config.json", true, {
+      ...allPassIO(lines),
+      listAgentFiles: async () => ["/project/.claude/agents/ne\u0085on\nworker.md"],
+      readTextFile: async () => "---\nmodel: neon\n---\n",
+    });
+    assert.deepEqual({ code, agentRows: lines.filter(line => line.startsWith("  agent model:")) }, {
+      code: 0,
+      agentRows: ['  agent model:        info "/project/.claude/agents/ne?on\\nworker.md": model "neon" uses your Gemini sign-in in auto mode. Set providers.gemini.enabled to false to turn it off.'],
+    });
+  });
+
   it("returns exit code 1 when an agent file has an unresolvable model", async () => {
     const lines: string[] = [];
     const exitCode = await runDoctor(defaultConfig(), "/path/subswitch.config.json", true, {
@@ -848,6 +882,7 @@ describe("runDoctor — agent model scan", () => {
       byFamily: new Map([["sol", { kind: "ambiguous", providers: ["codex", "codex"] as readonly ["codex", "codex"] }]]),
       byQualified: new Map(),
       byAlias: new Map(),
+      cursorAliases: new Map(),
     };
     const files = [{ path: "/agent.md", text: "---\nmodel: sol\n---\n" }];
     const findings = checkAgentModels(files, ambiguousTable, new Set(), false);

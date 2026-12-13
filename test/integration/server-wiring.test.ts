@@ -8,13 +8,25 @@
  */
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { EventEmitter, once } from "node:events";
 import { join } from "node:path";
 import net from "node:net";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { loadConfig, type Config } from "../../src/config.js";
-import { createProxyServer, liveGeminiDeps } from "../../src/server.js";
+import { createProxyServer, liveCursorDeps, liveGeminiDeps } from "../../src/server.js";
 import { buildTestDeps, refusingProviderDeps } from "../helpers/server-deps.js";
+import { err, ok } from "../../src/result.js";
+import { homedir, tmpdir } from "node:os";
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { prepareCursorWorkspaces } from "../../src/cursor-workspace.js";
+import { cliChildFolders, offlineDoctorConfig, readExecLog, runCliChild } from "../helpers/cli-child.js";
+import { writeFakeCursorAgent } from "../helpers/cursor-fake-agent.js";
+import { runDoctor } from "../../src/doctor.js";
+import { KIMI_REGION_TABLE } from "../../src/kimi-constants.js";
+import { createKimiNativeStore } from "../../src/kimi-native-store.js";
+import { KimiNativeError } from "../../src/kimi-errors.js";
+import type { KimiStoreDeps } from "../../src/kimi-native-auth.js";
 import { createKeychainReader } from "../../src/keychain-read.js";
 import { GEMINI_DEFAULT_HOST } from "../../src/gemini-constants.js";
 import { randomUUID } from "node:crypto";
@@ -25,11 +37,212 @@ import { SERVER_TUNING } from "../../src/inbound-policy.js";
 import type { Logger, LogLevel, LogFields } from "../../src/logger.js";
 import { startFakeUpstream, startSubswitch } from "./fake-upstreams.js";
 
-const geminiOrigin = `https://${GEMINI_DEFAULT_HOST}`;
-const geminiConfig = { providers: { gemini: { aliases: { "fixture-gemini": "fixture-target" } } } };
-const sendGemini = (url: string) => fetch(`${url}/v1/messages`, {
+for (const abort of [false, true]) {
+  it(`counts a held request until ${abort ? "client abort" : "completion"}`, async t => {
+    let finish = () => {};
+    const origin = await startFakeUpstream((_req, res) => {
+      finish = () => res.end(" done");
+      res.write("held");
+    });
+    t.after(origin.close);
+    const events = new EventEmitter();
+    const relay = await startSubswitch({ anthropic: { baseUrl: origin.url } }, {
+      logger: { log(_level, event, fields) {
+        if (fields?.path === "/v1/messages" && (event === "request_complete" || event === "client_disconnected")) events.emit("closed");
+      } },
+    });
+    t.after(relay.close);
+    const health = async (): Promise<unknown> => {
+      const reply = await fetch(`${relay.url}/__subswitch/health`, { signal: t.signal });
+      assert.equal(reply.status, 200);
+      return reply.json();
+    };
+    const idle = await health();
+    assert.ok(idle !== null && typeof idle === "object" && "inFlight" in idle);
+    assert.equal(idle.inFlight, 0);
+
+    const cancel = new AbortController();
+    const closed = once(events, "closed");
+    const response = await fetch(`${relay.url}/v1/messages`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "claude-sonnet-health-fixture", messages: [{ role: "user", content: "hi" }] }),
+      signal: AbortSignal.any([t.signal, cancel.signal]),
+    });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await health(), { ...idle, inFlight: 1 });
+
+    if (abort) {
+      cancel.abort();
+      await assert.rejects(response.text(), { name: "AbortError" });
+    } else {
+      finish();
+      assert.equal(await response.text(), "held done");
+    }
+    await closed;
+    assert.deepEqual(await health(), idle);
+  });
+}
+
+const sendModel = (url: string, model: string) => fetch(`${url}/v1/messages`, {
   method: "POST", headers: { "content-type": "application/json" },
-  body: JSON.stringify({ model: "gemini:fixture-gemini", messages: [{ role: "user", content: "hello" }] }),
+  body: JSON.stringify({ model, max_tokens: 16, messages: [{ role: "user", content: "hello" }] }),
+});
+
+it("TP-119: reads only the global Kimi slot and only for a Kimi request", async t => {
+  const opened: string[] = [], reads: string[] = [];
+  const now = Date.now();
+  const kimi: KimiStoreDeps = { now: () => now, openStore: (path: string) => {
+    opened.push(path);
+    return { ...createKimiNativeStore(path), read: async () => {
+      reads.push(path);
+      return { raw: "{}", record: { access_token: randomUUID(), refresh_token: randomUUID(), token_type: "Bearer",
+        scope: "fixture", expires_at: Math.floor(now / 1000) + 3600, expires_in: 3600 } };
+    } };
+  }, fetch: async input => {
+    assert.equal(String(input), "https://api.kimi.ai/coding/v1/messages?beta=true");
+    return new Response("{}", { status: 503 });
+  } };
+  const proxy = await startSubswitch({}, { providerDeps: { kimi } });
+  t.after(proxy.close);
+  assert.deepEqual(reads, []);
+  assert.match(await (await fetch(`${proxy.url}/__subswitch/health`)).text(), /"id":"kimi","configured":false/);
+  const loaded = loadConfig({ configPath: "/fixture/config.json", env: {}, readFile: () => "{}" });
+  assert.ok(loaded.ok);
+  await runDoctor(loaded.value.config, "/fixture/config.json", true, {
+    write: () => {}, readAuthFile: async () => "{}", httpGet: async () => ({ ok: false, connectionRefused: true }),
+    tlsConnect: async host => { assert.notEqual(host, "api.kimi.ai"); return { kind: "reachable" }; },
+    listAgentFiles: async () => [], readTextFile: async () => "", color: false, kimiStore: kimi,
+  });
+  const codex = await sendModel(proxy.url, "terra");
+  assert.equal(codex.status, 401);
+  await codex.arrayBuffer();
+  assert.deepEqual(reads, []);
+  const response = await sendModel(proxy.url, "kimi");
+  assert.equal(response.status, 503);
+  await response.arrayBuffer();
+  const globalSlot = join(homedir(), ".kimi-code", "credentials", KIMI_REGION_TABLE.global.credentialFile);
+  assert.deepEqual(opened, [globalSlot]);
+  assert.deepEqual(reads, [globalSlot]);
+});
+
+it("TP-129: unknown auto Kimi sign-in stops locally even with a fallback row", async t => {
+  const calls: string[] = [];
+  const origin = await startFakeUpstream((_req, res) => res.end("from Claude"));
+  t.after(origin.close);
+  const proxy = await startSubswitch({ anthropic: { baseUrl: origin.url }, authFallbacks: { kimi: { claudeModel: "opus" } } },
+    { providerDeps: { kimi: { now: Date.now, openStore: path => ({ ...createKimiNativeStore(path),
+      read: async () => { calls.push("read"); throw new KimiNativeError("unavailable"); },
+    }), fetch: async () => { calls.push("fetch"); return new Response("unexpected", { status: 500 }); } } } });
+  t.after(proxy.close);
+  const response = await sendModel(proxy.url, "kimi");
+  assert.equal(response.status, 401);
+  assert.match(await response.text(), /Subswitch could not read or write the Kimi sign-in files/);
+  assert.deepEqual(calls, ["read"]);
+  assert.equal(origin.requests.length, 0);
+});
+
+it("TP-122: auto Cursor stays idle at bind, on health, in diagnostics and on Claude traffic", async t => {
+  const origin = await startFakeUpstream((_req, res) => res.end("from Claude"));
+  t.after(origin.close);
+  const proxy = await startSubswitch({ anthropic: { baseUrl: origin.url } });
+  t.after(proxy.close);
+  const folders = await cliChildFolders();
+  t.after(() => rm(folders.home, { recursive: true, force: true }));
+  await writeFile(folders.configFile, JSON.stringify(await offlineDoctorConfig({ providers: { together: undefined } })));
+  const bin = join(folders.cacheHome, "bin");
+  await mkdir(bin, { recursive: true });
+  await writeFile(join(bin, "agent"), "", { mode: 0o600 });
+  const options = { env: { PATH: bin }, recordFsUnder: folders.cacheHome, offlineDarwin: true };
+
+  const health = await fetch(`${proxy.url}/__subswitch/health`, { signal: t.signal });
+  assert.equal(health.status, 200);
+  await health.arrayBuffer();
+  assert.equal(await (await sendModel(proxy.url, "claude-opus-5-5")).text(), "from Claude");
+  assert.deepEqual(proxy.refusedStoreCalls, []);
+
+  const doctor = await runCliChild(folders, ["doctor"], options);
+  assert.match(doctor.stdout, /subswitch doctor/);
+  const models = await runCliChild(folders, ["models"], options);
+  assert.equal(models.code, 0);
+  assert.match(models.stdout, /cursor:<model-id>/);
+  // The preload refuses the separate Together Keychain probe and stubs TLS.
+  const calls = await readExecLog(folders);
+  assert.deepEqual(calls.filter(line => line !== "tls.connect" && line !== "execFile /usr/bin/security"), ["preload", "preload"]);
+});
+
+it("TP-125: a configured Cursor sweeps its port once, at the first valid request", async t => {
+  const stateDir = await realpath(await mkdtemp(join(tmpdir(), "subswitch-cursor-sweep-")));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const entryPath = join(stateDir, "cursor-mcp.js");
+  await writeFile(entryPath, "// Fake Cursor MCP entry.");
+  const calls: string[] = [];
+  const proxy = await startSubswitch({ providers: { cursor: {} } }, { providerDeps: { cursor: {
+    prepare: async port => {
+      calls.push(`prepare ${port}`);
+      return ok({ stateDir, entryPath, runnerFor: () => ({ start: form => { calls.push(form.kind); return err("binary_missing"); } }) });
+    },
+    prepareWorkspaces: (root, port, options) => {
+      calls.push(`sweep ${port}`);
+      return prepareCursorWorkspaces(root, port, options);
+    },
+  } } });
+  t.after(proxy.close);
+  const port = new URL(proxy.url).port;
+  const stale = join(stateDir, "cursor", port, "00000000-0000-4000-8000-000000000099");
+  await mkdir(stale, { recursive: true, mode: 0o700 });
+  assert.deepEqual(calls, []);
+
+  for (const _ of [1, 2]) {
+    const reply = await sendModel(proxy.url, "cursor:grok");
+    assert.equal(reply.status, 503);
+    assert.match(await reply.text(), /Cursor CLI could not complete its MCP checks/);
+    await assert.rejects(stat(stale), { code: "ENOENT" });
+  }
+  assert.deepEqual(calls, [`prepare ${port}`, `sweep ${port}`, "mcp-list", "mcp-list"]);
+});
+
+it("TP-129: unverified auto Cursor sign-in stops locally even with a fallback row", async t => {
+  const origin = await startFakeUpstream((_req, res) => res.end("from Claude"));
+  t.after(origin.close);
+  const home = await mkdtemp(join(await realpath(tmpdir()), "subswitch-cursor-sign-in-"));
+  const entryPath = join(home, "cursor-mcp.js");
+  await writeFile(entryPath, "// Fake Cursor MCP entry.");
+  const binaryPath = await writeFakeCursorAgent(home, { status: { stdout: "Unknown status\n" } });
+  const proxy = await startSubswitch({ anthropic: { baseUrl: origin.url },
+    authFallbacks: { "cursor:grok": { claudeModel: "opus" } } }, { providerDeps: { cursor: { prepare: async port => {
+    const ready = await liveCursorDeps({ binaryPath, port }, { HOME: home, XDG_CACHE_HOME: join(home, "cache") }, home);
+    return ready.ok ? ok({ ...ready.value, entryPath, runnerFor: () => ready.value.runner }) : ready;
+  } } } });
+  t.after(async () => { await proxy.close(); await rm(home, { recursive: true, force: true }); });
+  const response = await sendModel(proxy.url, "cursor:grok");
+  assert.equal(response.status, 503);
+  assert.match(await response.text(), /Subswitch could not verify the Cursor sign-in/);
+  const trace = await readFile(join(home, "trace.jsonl"), "utf8");
+  assert.match(trace, /"kind":"status"/);
+  assert.doesNotMatch(trace, /"kind":"-p"/);
+  assert.equal(origin.requests.length, 0);
+});
+
+const geminiOrigin = `https://${GEMINI_DEFAULT_HOST}`;
+it("warns once about a legacy alias collision with bare Cursor routes active (TP-112)", t => {
+  const loaded = loadConfig({ configPath: "/fixture/config.json", env: {}, readFile: () => JSON.stringify({ providers: {
+    codex: { aliases: { grok: "gpt-5.5" } },
+  } }) });
+  assert.ok(loaded.ok);
+  const events: string[] = [];
+  const result = buildTestDeps(loaded.value.config, { log: (level, event) => { events.push(`${level}:${event}`); } });
+  assert.ok(result.ok);
+  t.after(result.value.shutdownProviders);
+  assert.deepEqual(result.value.resolve("grok"), { kind: "resolved", target: { id: "gpt-5.5", provider: "codex" } });
+  assert.deepEqual(result.value.resolve("cursor:grok"), { kind: "resolved", target: { id: "grok-4.7", provider: "cursor" } });
+  assert.deepEqual(result.value.resolve("composer"), { kind: "resolved", target: { id: "composer-2.5", provider: "cursor" } });
+  assert.deepEqual(events.filter(event => event.includes("alias_")), ["warn:alias_shadowed"]);
+});
+
+const geminiConfig = { providers: { gemini: { aliases: { "fixture-gemini": "fixture-target" } } } };
+const sendGemini = (url: string, model = "gemini:fixture-gemini", extra: object = {}) => fetch(`${url}/v1/messages`, {
+  method: "POST", headers: { "content-type": "application/json" },
+  body: JSON.stringify({ model, messages: [{ role: "user", content: "hello" }], ...extra }),
 });
 
 const geminiReader = (calls: string[]) => {
@@ -59,13 +272,64 @@ it("starts Gemini without I/O and stops after a bootstrap reply with no project 
   assert.deepEqual(calls, []);
   const health = await fetch(`${proxy.url}/__subswitch/health`);
   const report = await health.json() as { providers: { id: string; configured: boolean }[] };
-  assert.deepEqual(report.providers.find(({ id }) => id === "gemini"), { id: "gemini", configured: true, modelCount: 9 });
+  assert.deepEqual(report.providers.find(({ id }) => id === "gemini"), { id: "gemini", configured: true, modelCount: 12 });
   assert.deepEqual(calls, []);
   const reply = await sendGemini(proxy.url);
   assert.equal(reply.status, 500);
   assert.deepEqual(await reply.json(), { type: "error", error: { type: "api_error", message: "Gemini could not prepare the request. Check for a Subswitch update." } });
   assert.deepEqual(codes, ["bootstrap_project"]);
   assert.deepEqual(calls, ["probe", "readSecret", `${geminiOrigin}/v1internal:loadCodeAssist`]);
+});
+
+it("TP-96 and TP-100: reads auto Gemini only after a valid Gemini request", async t => {
+  const calls: string[] = [];
+  const anthropic = await startFakeUpstream((_req, res) => res.end("from Claude"));
+  t.after(anthropic.close);
+  const proxy = await startSubswitch({ anthropic: { baseUrl: anthropic.url } }, {
+    providerDeps: { gemini: { reader: geminiReader(calls), fetch: async () => {
+      calls.push("bootstrap");
+      return Response.json({ project: "fixture-invalid" });
+    } } },
+  });
+  t.after(proxy.close);
+  assert.deepEqual(calls, []);
+  const health = await fetch(`${proxy.url}/__subswitch/health`);
+  assert.match(await health.text(), /"id":"gemini","configured":false/);
+  assert.equal((await sendGemini(proxy.url, "terra")).status, 401);
+  assert.equal(await (await sendGemini(proxy.url, "claude-opus-5-5")).text(), "from Claude");
+  const invalid = await sendGemini(proxy.url, "gemini:no-such-model");
+  assert.equal(invalid.status, 400);
+  assert.match(await invalid.text(), /Invalid model id after the gemini: qualifier/);
+  assert.equal((await sendGemini(proxy.url, "carbon", { messages: "invalid" })).status, 400);
+  assert.deepEqual(calls, []);
+  assert.equal((await sendGemini(proxy.url, "carbon")).status, 500);
+  assert.deepEqual(calls, ["probe", "readSecret", "bootstrap"]);
+});
+
+it("TP-99: keeps a Gemini read error local in auto mode", async t => {
+  const proxy = await startSubswitch({}, { providerDeps: { gemini: {
+    reader: { probe: async () => err("denied"), readSecret: async () => assert.fail("Unexpected secret read") },
+    fetch: async () => assert.fail("Unexpected Google request"),
+  } } });
+  t.after(proxy.close);
+  const res = await sendGemini(proxy.url, "carbon");
+  assert.equal(res.status, 401);
+  assert.match(await res.text(), /Keychain did not permit access to the Gemini sign-in/);
+});
+
+it("TP-99: refuses an auto Gemini redirect or fallback target without I/O", t => {
+  const target = "gemini:carbon";
+  for (const rule of [{ target }, { primary: "anthropic", fallbacks: [{ target }] }]) {
+    const loaded = loadConfig({ configPath: "auto-gemini-fixture.json", env: {},
+      readFile: () => JSON.stringify({ modelRedirects: { "claude-opus-5-5": rule } }) });
+    assert.ok(loaded.ok);
+    const refusedStoreCalls: string[] = [];
+    const built = buildTestDeps(loaded.value.config, { log: () => {} }, { refusedStoreCalls });
+    if (built.ok) t.after(built.value.shutdownProviders);
+    assert.equal(built.ok, false);
+    assert.match(built.error, /target provider is inactive/);
+    assert.deepEqual(refusedStoreCalls, []);
+  }
 });
 
 it("keeps Gemini bootstrap response bytes raw and does not follow a redirect", async (t) => {

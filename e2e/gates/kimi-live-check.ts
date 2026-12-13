@@ -38,7 +38,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { AnthropicForwarder, ForwardedBody } from "../../src/anthropic-passthrough.js";
-import { DEFAULT_PORT, loadConfig, userConfigPath, type LoadConfigResult } from "../../src/config.js";
+import { DEFAULT_PORT, loadConfig, providerState, userConfigPath, type LoadConfigResult } from "../../src/config.js";
 import { toAnthropicErrorBody, type ProxyError } from "../../src/errors.js";
 import { KIMI_REGION_TABLE } from "../../src/kimi-constants.js";
 import { KIMI_ERRORS, type KimiErrorCode } from "../../src/kimi-errors.js";
@@ -458,7 +458,7 @@ const capInbound = (server: Server, ledger: CapLedger, session: Session): boolea
 export function checkUserConfig(loaded: Result<LoadConfigResult, ProxyError>):
   Result<{ readonly port: number; readonly configPath: string }, FailureCode> {
   if (!loaded.ok) return err("user_config_invalid");
-  if (loaded.value.configuredProviders.has("kimi")) return err("user_config_has_kimi_block");
+  if (providerState(loaded.value.config.providers.kimi).kind !== "auto") return err("user_config_has_kimi_block");
   return ok({ port: loaded.value.config.port, configPath: loaded.value.configPath });
 }
 

@@ -223,7 +223,7 @@ describe("translateRequest", () => {
   });
 
   it("forwards every effort inside each GPT-6 model's declared set", () => {
-    for (const model of ["gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra"]) {
+    for (const model of ["gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra", "gpt-6.1-terra"]) {
       for (const effort of ["low", "medium", "high", "xhigh", "max"]) {
         const request = AnthropicRequestSchema.parse({
           model,
@@ -242,7 +242,7 @@ describe("translateRequest", () => {
   it("drops none, minimal and ultra for each GPT-6 model, with a warning", () => {
     // The Codex effort set excludes these values.
     // Use the backend default for an unregistered effort.
-    for (const model of ["gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra"]) {
+    for (const model of ["gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra", "gpt-6.1-terra"]) {
       for (const effort of ["none", "minimal", "ultra"]) {
         const request = AnthropicRequestSchema.parse({
           model,

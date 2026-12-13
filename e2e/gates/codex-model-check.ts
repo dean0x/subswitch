@@ -15,7 +15,7 @@ import { err, ok, type Result } from "../../src/result.js";
 import { buildDeps, createProxyServer, listenServer, type ServerDeps } from "../../src/server.js";
 import type { ProviderHandler } from "../../src/provider-handler.js";
 import {
-  CODEX_RESPONSES_URL, CODEX_USER_AGENT_NAME, ERROR_TEXT_BYTES, MAX_REPLY_BYTES, MAX_STAGE_REQUESTS,
+  CODEX_CHECK_MODEL_IDS, CODEX_RESPONSES_URL, CODEX_USER_AGENT_NAME, ERROR_TEXT_BYTES, MAX_REPLY_BYTES, MAX_STAGE_REQUESTS,
   READ_FIXTURE_PATH, REPLY_FAILURE_CODES, REQUEST_MS, RUN_MS, VERSION_PATTERN,
   classifyError, createLedger, linkToolResult, stagePhrase, toolUseFact,
   type ModelId, type ReplyFailure, type RunFailure, type Slot, type StageResult, type StageVariant, type TurnObservation,
@@ -62,7 +62,7 @@ const knownMediaItem = (item: string): boolean => {
 const rawMediaSchema = z.string().refine(value => value.length <= MAX_RAW_CONTENT_TYPE && PRINTABLE_ASCII.test(value) &&
   (value === "" || value.split(",").every(knownMediaItem)));
 const resultSchema = z.strictObject({
-  model: z.enum(["gpt-6.1-terra", "gpt-6.2-sol", "gpt-5.6-sol", "gpt-5.6-terra"]), sent: count(2),
+  model: z.enum(CODEX_CHECK_MODEL_IDS), sent: count(2),
   status: count(599).nullable(), contentType: contentTypeSchema.nullable(),
   contentTypeRaw: z.union([rawMediaSchema, z.enum(["other", "missing", "unprintable", "over_limit"])]).nullable(),
   streamed: z.boolean(), terminal: terminalSchema.nullable(), toolCall: z.boolean().nullable(),

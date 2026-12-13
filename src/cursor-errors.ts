@@ -4,6 +4,12 @@ import { CURSOR_EVENTS } from "./provider-events.js";
 
 const NO_RETRY = { "x-should-retry": "false" } as const;
 const RESUME_HINT = "Start a new session, or use /compact.";
+const SIGN_IN_HINT = "Run `agent login` in your own Terminal.";
+export const CURSOR_START_RETRY_DELAY_MS = 30_000;
+const START_RETRY_HINT = `Subswitch tries the start again on the next valid request after ${CURSOR_START_RETRY_DELAY_MS / 1000} seconds.`;
+
+/** Classify known lines in bounded stderr locally. Never return the matched text. */
+export const SIGN_IN_TEXT = /^[ \t]*(?:Authentication required\.?|Authentication required\. Please run 'agent login' first\.|Error: Unauthorized\.?|You are not logged in\.?)[ \t]*\r?$/im;
 
 type CursorEventName = (typeof CURSOR_EVENTS)[keyof typeof CURSOR_EVENTS];
 
@@ -17,7 +23,7 @@ type CursorErrorEntry = AnthropicError & {
 export const CURSOR_ERRORS = {
   not_in_pool: {
     status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.modelNotInPool, headers: NO_RETRY,
-    text: "This model is not in the Cursor base pool, and this config turns paid models off (providers.cursor.allowPaidModels is false).",
+    text: "This model is not in the Cursor base pool. To use paid models, set providers.cursor.allowPaidModels to true.",
   },
   bad_id: {
     status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.badModelId, headers: NO_RETRY,
@@ -65,15 +71,31 @@ export const CURSOR_ERRORS = {
   },
   run_failed: {
     status: 502, type: "api_error", event: CURSOR_EVENTS.runFailed, headers: NO_RETRY,
-    text: "Cursor CLI run failed",
+    text: "Cursor CLI run failed. Cursor can refuse a run, for example at a usage limit. Check your Cursor account.",
   },
   timeout: {
     status: 504, type: "api_error", event: CURSOR_EVENTS.timeout, headers: NO_RETRY,
     text: "Cursor CLI timed out.",
   },
+  startup_timeout: {
+    status: 504, type: "api_error", event: CURSOR_EVENTS.startupTimeout, headers: NO_RETRY,
+    text: `Subswitch timed out while it prepared Cursor. ${START_RETRY_HINT}`,
+  },
+  signed_out: {
+    status: 401, type: "authentication_error", event: CURSOR_EVENTS.signedOut, headers: NO_RETRY,
+    text: `The Cursor sign-in is absent. ${SIGN_IN_HINT}`,
+  },
+  sign_in_unknown: {
+    status: 503, type: "api_error", event: CURSOR_EVENTS.signInUnknown, headers: NO_RETRY,
+    text: "Subswitch could not verify the Cursor sign-in.",
+  },
   sign_in_source: {
     status: 401, type: "authentication_error", event: CURSOR_EVENTS.signInSource, headers: NO_RETRY,
-    text: "Cursor CLI did not use a Cursor sign-in. Sign in to Cursor CLI and retry.",
+    text: `Cursor CLI did not use a Cursor sign-in. ${SIGN_IN_HINT}`,
+  },
+  sign_in_failed: {
+    status: 401, type: "authentication_error", event: CURSOR_EVENTS.signInFailed, headers: NO_RETRY,
+    text: `The Cursor sign-in is absent or expired. ${SIGN_IN_HINT}`,
   },
   tool_not_allowed: {
     status: 502, type: "api_error", event: CURSOR_EVENTS.toolNotAllowed, headers: NO_RETRY,
@@ -129,4 +151,23 @@ export const CURSOR_ERRORS = {
   },
 } as const satisfies Readonly<Record<string, CursorErrorEntry>>;
 
+export const CURSOR_UNVERIFIED_BILLING = {
+  ...CURSOR_ERRORS.not_in_pool,
+  text: "Subswitch has no verified billing for this Cursor model.",
+} as const;
+
+const RETRYABLE_START_ERRORS = {
+  binary_missing: { ...CURSOR_ERRORS.binary_missing, text: `${CURSOR_ERRORS.binary_missing.text} ${START_RETRY_HINT}` },
+  state_folder: { ...CURSOR_ERRORS.state_folder, text: `${CURSOR_ERRORS.state_folder.text} ${START_RETRY_HINT}` },
+  startup_timeout: CURSOR_ERRORS.startup_timeout,
+} as const;
+
 export type CursorErrorCode = keyof typeof CURSOR_ERRORS;
+export type CursorReply = (typeof CURSOR_ERRORS)[CursorErrorCode] | typeof CURSOR_UNVERIFIED_BILLING
+  | (typeof RETRYABLE_START_ERRORS)[keyof typeof RETRYABLE_START_ERRORS];
+
+export const isRetryableCursorStart = (code: CursorErrorCode): code is keyof typeof RETRYABLE_START_ERRORS =>
+  Object.hasOwn(RETRYABLE_START_ERRORS, code);
+
+export const cursorStartupReply = (code: CursorErrorCode): CursorReply =>
+  isRetryableCursorStart(code) ? RETRYABLE_START_ERRORS[code] : CURSOR_ERRORS[code];

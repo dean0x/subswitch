@@ -19,6 +19,12 @@ it("stops a verified relay, attributes the request and then reports an idle port
   await relay.waitFor("subswitch ready");
   const { pid } = relay.child;
   assert.ok(pid && pid !== 37926 && pid !== 98325);
+  const response = await fetch(`http://127.0.0.1:${relay.port}/__subswitch/health`, { signal: t.signal });
+  assert.equal(response.status, 200);
+  const health: unknown = await response.json();
+  assert.ok(isPlainObject(health));
+  assert.equal(health["inFlight"], 0);
+  assert.equal((await classifyRelay(relay.port, { home: relay.folders.home })).kind, "verified");
   const args = ["stop", "--port", String(relay.port)];
   const result = await runCliChild(relay.folders, [...args, "--by", "test-stop"]);
   assert.equal(result.code, 0, result.stderr);

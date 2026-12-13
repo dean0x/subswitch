@@ -138,6 +138,8 @@ for (const pid of [-10, 0, 1, 2_147_483_648, Number.MAX_SAFE_INTEGER + 1, CALLER
 for (const [name, health] of [
   ["no answer", false], ["wrong nonce", { ...identity, nonce: "cd".repeat(16) }],
   ["wrong pid", { ...identity, pid: PID + 1 }], ["wrong name", { ...identity, name: "other" }],
+  ["a negative inFlight count", { ...identity, inFlight: -1 }],
+  ["a text inFlight count", { ...identity, inFlight: "1" }],
 ] as const) {
   it(`refuses a live pid with ${name}`, async (t) => {
     const f = await fixture(t, { health });

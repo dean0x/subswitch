@@ -5,14 +5,14 @@ description: "Use when changing the Cursor route: the signed-in Cursor CLI runne
 category: architecture
 directories: [src/cursor-, src/server.ts, src/cli.ts, src/doctor.ts, e2e/gates/cursor-live-check.ts, e2e/gates/live-check-shared.ts, test/helpers/cursor-fake-agent.ts, test/fixtures/cursor-events.ts]
 created: 2026-11-29
-updated: 2026-11-29
+updated: 2026-12-13
 ---
 
 # Cursor CLI leg
 
 ## Rules
 - **KB-INV-1** `CursorArgv` in `src/cursor-runner.ts` is a closed union of six forms: `run`, `mcp-enable`, `mcp-list`, `models`, `status`, `version`. `commandArgs` builds each argv and ends in a `never` check. No other code builds an argv or starts the CLI.
-- **KB-INV-2** `run` and `mcp-enable` use the branded `WorkspaceDir` pair (workspace cwd and its own config folder). The other four forms use the neutral cwd and the shared `cli` config folder. Only the workspace owner makes a `WorkspaceDir`.
+- **KB-INV-2** `run`, `mcp-enable` and the turn's `status` use the branded `WorkspaceDir` pair. Doctor `status` and the other three forms use the neutral cwd and the shared `cli` config folder. Only the workspace owner makes a `WorkspaceDir`.
 - **KB-INV-3** The child env is built by copy, then `Object.keys` plus `Reflect.deleteProperty` for each name outside `ENV_NAME` (HOME, USER, LOGNAME, LANG, LC_*, TMPDIR). `PATH` and `CURSOR_CONFIG_DIR` are then set by the runner. Do not use `Object.entries` on an env object, and do not add a `shell:` key in `src/server.ts`: the source-text guards refuse both.
 - **KB-INV-4** A built-in CLI tool (read, shell, edit, webFetch, grep, glob) does not stop the run at `started`. The run goes on only if the `completed` result is an exact match of the closed denial shape of that kind. Each shape is a strict object, so one extra field stops the run.
 - **KB-INV-5** The run stops at the eighth denied built-in attempt (`CURSOR_MAX_DENIED_BUILTIN_ATTEMPTS`, test "continues after seven exact denials and stops on the eighth"). An unknown tool kind, or a `providerIdentifier` other than the bridge name, stops the run at `started`.
@@ -20,13 +20,13 @@ updated: 2026-11-29
 - **KB-INV-7** `src/cursor-mcp.ts` imports only `node:fs`, `node:fs/promises` and `node:path`. It answers `initialize` and `tools/list`, and it never answers `tools/call`: the CLI owns that pending request.
 - **KB-INV-8** A chat is identified by content only: the hash of the canonical model and the normalized message history. No header, session field or client id picks a chat. Two chats with the same hash both become unusable.
 - **KB-INV-9** The leg start order is fixed (see Component Interactions). Each refusal after a step releases the run slot, the chat lock, the leg ticket and a new workspace in `finally`.
-- **KB-INV-10** The workspace sweep runs only after the relay owns its TCP port. `startCursor` fires on the server `listening` event and starts the preparation once.
+- **KB-INV-10** The server records its TCP port when it binds. The first valid Cursor Messages request calls `startCursor` for that port. Concurrent requests share one start and one workspace sweep. A failed start (`binary_missing`, `state_folder` or `startup_timeout`) is kept only until a stored monotonic deadline (`CURSOR_START_RETRY_DELAY_MS` in `src/cursor-errors.ts`). After it, the next valid Messages request tries again. One attempt runs at a time, no attempt starts while an earlier prepare is unfinished, and none starts after close. No timer exists.
 - **KB-INV-11** `closeProviders` starts every provider `close()` before `server.close`. `CursorRegistry.closeAll` stops groups, waits for usage queues, removes workspaces, closes the chat map, then flushes usage, all under one deadline.
 - **KB-INV-12** Each started run queues one usage line with a new `runId` (UUID v4). `CursorUsageRecorder` writes through the shared `PrivateJsonlWriter` with `privateRoot` set to the state folder. No disk wait is on the reply path.
 - **KB-INV-13** A Cursor reply message id starts with `msg_cursor_`, in the stream and in the `stream:false` reply (`test/unit/message-reply-ids.test.ts`).
-- **KB-INV-14** The route is on only with a `providers.cursor` block in the user config or a `SUBSWITCH_CONFIG` file. Without it, `serve`, text `doctor` and `models` make no Cursor `exec`, `PATH` search or folder call. `doctor --json` is the only exception. For Cursor, it can query Keychain item attributes and make one `lstat` of the sign-in file without the block. It does not open that file, probe a host, run the Cursor CLI or change provider enablement.
+- **KB-INV-14** An absent Cursor block selects auto mode. An empty block configures Cursor. Only `enabled: false` turns it off. Both auto and configured Cursor start at the first Messages request that passes validation and the billing check (a failed start can try again at a later one, see KB-INV-10). Bind, reload, health, other requests and token counts do not start Cursor. Text `doctor` and text `models` can probe configured Cursor. `doctor --json` does not run the CLI.
 - **KB-INV-15** `refusingProviderDeps` in `test/helpers/server-deps.ts` gives a Cursor dep that records `cursor.prepare` and throws. A test that needs the leg injects its own deps. `buildTestDeps` uses the refusing set.
-- **KB-INV-16** The live check uses native Claude Code. The base check uses `START_CAPS`, and its `paid_refusal` step cannot start a Cursor CLI process. The separate `--paid-grok` mode uses `PAID_START_CAPS` for `paid_reply`.
+- **KB-INV-16** The live check uses native Claude Code. In both modes `paid_refusal` uses an unknown ID and permits no CLI start. The base check uses `START_CAPS`. The `--paid-grok` mode uses `PAID_START_CAPS` and permits one included Grok run.
 - **KB-AP-1** Do not build a runner outside `src/server.ts` and `src/cursor-runner.ts`, and do not load `node:child_process` in any `src/cursor-*.ts` file. The spawn function comes from `src/server.ts`. A guard in `test/unit/source-text-guards.test.ts` refuses both.
 - **KB-AP-2** Do not add `--force`, `--yolo` or `--approve-mcps` to any argv. The guard refuses these literals.
 - **KB-AP-3** Do not log or render CLI stdout or stderr text. Stderr is for local classification only. Replies and logs use `CURSOR_ERRORS` rows (fixed text, fixed event name).
@@ -38,19 +38,21 @@ updated: 2026-11-29
 
 ## Overview
 
-The Cursor leg gives Claude Code access to Cursor models through the user's signed-in Cursor CLI (`agent`). The route is `cursor:<model-id>`. Subswitch holds no Cursor credential. It starts the CLI as a child process, sends the prompt on stdin, reads `stream-json` on stdout, and turns it into an Anthropic Messages reply (SSE or one JSON message).
+The Cursor leg gives Claude Code access to Cursor models through the user's signed-in Cursor CLI (`agent`). Use `cursor:<model-id>` or a bare Cursor family. Subswitch holds no Cursor credential. It starts the CLI as a child process, sends the prompt on stdin, reads `stream-json` on stdout, and turns it into an Anthropic Messages reply (SSE or one JSON message).
 
 The CLI is not a plain model API. It has its own tools, its own chat store and its own permission rules. The leg therefore does four extra jobs: it denies all CLI built-in tools, it offers the client tools through a private MCP bridge, it maps each Anthropic conversation to one CLI chat, and it keeps each chat in its own private workspace folder. Most rules in this KB exist to keep those four jobs safe and bounded.
 
 ## System Context
 
-Requests flow: router (`cursor:` qualifier, `src/models.ts`) -> opt-in gate (`src/server.ts`) -> `createCursorLeg` (`src/cursor-leg.ts`) -> `CursorRunner` (`src/cursor-runner.ts`) -> CLI child -> `src/cursor-stream.ts` -> reply.
+Requests flow: resolver (`src/models.ts`) -> request gate (`src/server.ts`) -> `createCursorLeg` (`src/cursor-leg.ts`) -> `CursorRunner` (`src/cursor-runner.ts`) -> CLI child -> `src/cursor-stream.ts` -> reply.
 
-Routing. The `cursor:` qualifier owns its namespace and is tested before registry names and aliases. The canonical id is the target of a fixed short name in `CURSOR_SHORT_NAMES` (`src/cursor-models.ts`: exact, case-sensitive match), else the text after the qualifier. Short names do not show in `models` rows, and bare names do not route to Cursor. A bad id gets the fixed `bad_id` reply. The route uses exact membership, never a prefix: `CURSOR_POOL_MODEL_IDS` (in `src/cursor-models.ts`) is the exact base pool. Any other valid id is a paid model. Paid models are allowed by default and need no key. `cursor:auto` resolves but is not in the base pool. The wire schema in `src/anthropic-wire-types.ts` lets long `cursor:` names reach the resolver, so the local refusal stays.
+Routing. The `cursor:` qualifier uses only Cursor aliases and follows one alias. `composer` and `grok` also route bare. Registry names and legacy aliases keep priority. A family selects its newest verified included version. The request handler maps the version to a declared CLI ID by effort. An exact CLI ID does not use the effort map. A bad ID gets the fixed `bad_id` reply.
 
-The canonical ID goes into the history hash and the CLI arguments.
+Billing. `cursorBilling` checks the final CLI ID. Only Composer and Grok have included rows. The compiled Claude, GPT and Gemini rows are paid only. Verified paid IDs need `providers.cursor.allowPaidModels: true`. Unknown or unverified IDs always get `not_in_pool`.
 
-Sign-in. The relay checks the `system/init` event of every run: `apiKeySource` must be `login`, else the run fails with `sign_in_source`. Doctor shows the sign-in state from `status` output (`Logged in` or `Not logged in`; any other text is a warning).
+The final CLI ID goes into the history hash and the CLI arguments. An effort change that selects a different ID cannot resume the prior chat.
+
+Sign-in. The relay checks the `system/init` event of every run: `apiKeySource` must be `login`, else the run fails with `sign_in_source`. The text doctor checks the first non-empty `status` line. It reports `Logged in` and `Logged in as ...` as signed in, and `Not logged in` as signed out. Other output gives a warning. It prints no account or team text.
 
 Config. `CursorProviderSchema` in `src/config.ts` is a strict object with defaults for timeouts, token caps, the tool window (`toolCallWindowMs`, with a schema ceiling), chat count, idle time and `maxConcurrentRuns`. The whole `providers.cursor` block, `binaryPath` included, is refused in a project `subswitch.config.json` (`PROJECT_REFUSED_KEYS`). A project file must not choose the binary the relay starts.
 
@@ -83,7 +85,7 @@ Wiring is in `src/server.ts`: `resolveLiveCursor`, `liveCursorDeps`, `liveCursor
 | `mcp-enable` | `mcp enable <bridge name>` | workspace cwd | workspace config |
 | `mcp-list` | `mcp list` | neutral cwd (`cursor-cwd`) | `cursor-config/<port>/cli` |
 | `models` | `models` | neutral cwd | `cli` config |
-| `status` | `status` | neutral cwd | `cli` config |
+| `status` | `status` | chat workspace for a turn; neutral cwd for doctor | chat config for a turn; `cli` config for doctor |
 | `version` | `--version` | neutral cwd | `cli` config |
 
 `run` checks the model id against the id grammar (`bad_id`) and the resume id against the UUID shape. Only `run` gets a prompt, and it goes on stdin; the other forms close stdin at once. The CLI grows its config folder for each chat, so each workspace owns one config folder and the owner removes both together. The `cli` folder is shared and the startup sweep never removes it.
@@ -133,12 +135,12 @@ A workspace folder holds `.cursor/cli.json`, `.cursor/mcp.json`, `AGENTS.md` (th
 
 ### Start order in `runTurn` (`src/cursor-leg.ts`)
 
-1. `handleMessages` runs inside `withLegLifecycle`. It calls `prepareCursorRequest` (pool check, request rules), then checks `active` against `maxConcurrentRuns`, then increments `active` (released in `finally`).
+1. The handler view calls `prepareCursorRequest` before it waits for startup. The core receives the prepared request. Inside `withLegLifecycle`, it checks `active` against `maxConcurrentRuns`, then increments `active` (released in `finally`).
 2. `registry.closed` check. System digest, tool digest.
 3. A turn is user messages plus system text messages, at least one user message; its blocks join in order, so system text becomes prompt text. Claude Code 2.1.332 sends a later system message after the prompt. A new chat is one turn and no assistant message (`newCursorChatTurn`). Any request with an assistant turn is a resume: `splitCursorResume` splits after the last assistant message (the history hash accepts the `system` role), then `conversations.acquire` (it checks and locks in one synchronous turn), then the conversation token budget.
 4. Render the prompt (`renderCursorPrompt`, with the late sibling note when needed). The probe prompt check runs here in the live check.
 5. Abort check, then the MCP preflight, then the closed check again.
-6. New chat: `workspaces.create`. Both: `writeRunFiles`. New chat: `enable`.
+6. New chat: `workspaces.create`. Both: check `status` in the chat workspace with empty stdin. The check must confirm sign-in before `writeRunFiles`. New chat: `enable`. Concurrent checks share one result only for the same workspace. A later turn checks again.
 7. Usage estimate, `registry.registerLeg()`, then `runner.start({ kind: "run", ... })`.
 8. `observeRun` pipes the stream, writes text frames, waits for the exit, and classifies the run.
 9. A full reply on a new chat calls `conversations.insert`, then `registry.adoptWorkspace`. A full reply on a resume calls `lease.finish` with the new progress.
@@ -164,19 +166,21 @@ The chat map keeps adopted workspaces only. Idle chats go at the next `insert`, 
 
 ## Integration Patterns
 
-### Opt-in gate
+### Request gate
 
-`config.providers.cursor.optedIn` comes from `detectConfiguredProviders`. In `buildDeps`, the Cursor provider is built only when `optedIn` is true. Without it, the handler is `cursorNotOptedInHandler` (a fixed local 400). The over-window body path in `src/server.ts` uses the same reply before its 413. In `src/cli.ts`, `prepareCursorCommand` returns nothing without opt-in, and doctor gives `not-opted-in`. `resolveLiveCursor` (binary search, `realpath`, state folder) is called only on the opted-in paths.
+`providerState` selects the Cursor route. The server uses `cursorNotOptedInHandler` for explicit off, also for an identified over-window request. Every turn needs a positive status check in its workspace before the prompt. The next turn can use a new sign-in. Cursor never switches to Claude.
 
 ### Doctor, models and agent scan
 
-Doctor shows `cursor.binary`, `cursor version`, `cursor sign-in` and `cursor paid models`. A binary fault is a FAIL row with the fixed error text. `signed out` fails, `unknown` warns. `subswitch models` prints one Cursor line with separate base pool and paid groups. The paid group shows only when paid models are allowed. `checkAgentModels` in `src/agent-scan.ts` gives an info finding for a paid Cursor pin when paid models are allowed. These commands use `liveCursorCommandDeps`: one registered runner, no workspace sweep, no usage recorder.
+Doctor shows `cursor.binary`, `cursor version`, `cursor sign-in` and `cursor paid models`. A binary fault is a FAIL row with the fixed error text. `signed out` fails, `unknown` warns. `subswitch models` prints one Cursor line with separate base pool and paid groups. The paid group shows only when paid models are allowed. `checkAgentModels` in `src/agent-scan.ts` gives an info finding for a paid Cursor pin when paid models are allowed. It also gives a `provider_auto` info finding for an agent pin on an auto-mode Cursor (or Gemini or Kimi) route. Text doctor shows it as one info row. It reads no sign-in and does not change the exit code. These commands use `liveCursorCommandDeps`: one registered runner, no workspace sweep, no usage recorder.
 
 ### Errors
 
 Every failure is a `CURSOR_ERRORS` row. Rows carry status, Anthropic error type, text, event name and `x-should-retry: false`. `replyCursorFailure` logs the event name only and renders through `toAnthropicErrorBody` or `toAnthropicErrorSse`, so credential redaction stays at that one render site. After headers are sent, a failure ends the SSE stream with an error frame. A new row needs a `CURSOR_EVENTS` name in `src/provider-events.ts` and a pinned row in `test/unit/cursor-errors.test.ts`.
 
-One stderr check exists: a run with no stdout, exit code 1 and stderr that starts with the "Cannot use this model" text maps to `unknown_model`.
+Two stderr checks exist. A run with no stdout, exit code 1 and stderr that starts with the "Cannot use this model" text maps to `unknown_model`. The sign-in check (`SIGN_IN_TEXT` in `src/cursor-errors.ts`) matches only whole lines of known sign-in texts (for example "Authentication required" or "You are not logged in"). A usage refusal, or any other stderr, gives the general run error. Known limit: no live capture of a Cursor sign-in refusal or usage refusal exists, so the known texts are not proven against a real CLI run. Add a new text only with a real sample.
+
+A start failure has its own reply. `startup_timeout` (event `cursor_startup_timeout`, status 504) means Subswitch did not finish its own setup before `requestTimeoutMs`. It is not the CLI run timeout (`timeout`, "Cursor CLI timed out."). The start replies for `startup_timeout`, `binary_missing` and `state_folder` come from `cursorStartupReply` and add the retry hint.
 
 ### Request rules (`src/cursor-handler.ts`)
 
@@ -186,8 +190,8 @@ Pool check first. Then: `stop_sequences` refused, `tool_choice` `tool` or `any` 
 
 `npm run probe:cursor` runs native Claude Code (`claudePrintArgs`) against a private loopback relay. See `e2e/gates/cursor-live-check.ts` and the shared code in `e2e/gates/live-check-shared.ts`.
 
-- The base check has three steps: `plain_stream`, `tool_round_trip`, and `paid_refusal`. `START_CAPS` permits at most three runs, three `mcp list` starts, and two `mcp enable` starts. In `paid_refusal`, `canStart` is false. No Cursor CLI process can start in that step. If any CLI start count changes in `paid_refusal`, `exercise` reports `paid_counts_changed`.
-- The separate `--paid-grok` mode has one step, `paid_reply`. It admits one request on `cursor:grok-4.7-high`. `PAID_START_CAPS` permits at most one run, one `mcp list` start, and one `mcp enable` start.
+- The base check has three steps: `plain_stream`, `tool_round_trip`, and `paid_refusal`. `START_CAPS` permits three runs, three status checks, three `mcp list` starts, and two `mcp enable` starts. In `paid_refusal`, `canStart` is false. No Cursor CLI process can start in that step. If any CLI start count changes in `paid_refusal`, `exercise` reports `paid_counts_changed`.
+- The `--paid-grok` mode runs `paid_refusal` first, with `allowPaidModels: true`. If it passes, `paid_reply` admits one request on the included model `cursor:grok-4.7-high`. `PAID_START_CAPS` permits one run, one status check, one `mcp list` start, and one `mcp enable` start.
 - Consent: `--live` needs a TTY, no CI, and the full cooldown. The base check requires `LIVE_PHRASE`; `--paid-grok` requires its own `PAID_LIVE_PHRASE`. See the [paid consent phrase](../../../e2e/gates/README.md#paid-mode---paid-grok). `--dry-run` skips the live requirements and uses the fake agent and fake client (`cursor-live-fake-client.ts`).
 - Preflight refuses a user config with a `cursor` block. It also refuses a missing built bridge entry.
 - `cappedStarts` checks the selected cap table before each Cursor CLI start. The wrapper refuses further starts after the first cap hit. `exercise` stops at the first failed step.
@@ -207,7 +211,7 @@ No seed mode exists. A later change can act where `runTurn` gets `history_mismat
 
 - No Cursor credential is read, stored or sent by the relay. Sign-in belongs to the CLI.
 - The CLI can only reach the client tools through the bridge. The `--sandbox enabled` flag, the `cli.json` deny rules and the built-in watch are separate controls. Keep all of them.
-- The leg uses the user's subscription sign-in. Paid Cursor models are allowed by default. `allowPaidModels: false` is the opt-out. The base pool is the exact compiled set.
+- The leg uses the user's subscription sign-in. Paid Cursor models are off by default. To use them, set `allowPaidModels` to `true`. The base pool is the exact compiled set.
 - A project config file can not set `providers.cursor`, so a cloned repository can not pick the binary or turn the route on.
 - Resolve the model once, before routing. The canonical id keys the chat, and the typed name feeds logs only.
 - All client-visible errors go through the one render site. Build no error JSON by hand in the leg.
@@ -265,9 +269,15 @@ Two live chats with equal history hashes (for example two identical first turns)
 
 `registerLeg` happens before `runner.start` and its returned function runs in `finally`. The registry waits on open tickets at shutdown so the usage line is queued before the flush. If a refusal comes before the ticket, no usage line exists, because no process started.
 
-### KB-INV-10: sweep after bind
+### KB-INV-10: sweep after bind, and the retry of a failed start
 
-If two relays use one port by mistake, the second one must not sweep the first one's folders. The sweep is tied to the `listening` event for that reason. Requests that arrive before the preparation ends wait on `startup` in `dispatch`.
+If a relay cannot bind, it must not sweep the port's folders. The `listening` event supplies the port for the later `startCursor` call. A valid Messages request waits for the shared preparation or leaves on client close.
+
+A failed start is not kept until a restart. `createCursorProvider` in `src/server.ts` stores `retryAt` (the monotonic `now()` plus `CURSOR_START_RETRY_DELAY_MS`) only for a retryable code and only while the provider is not closing. `startCursor` returns the kept result while `now() < retryAt`, while `stopPreparing` is set (an earlier prepare is not finished), and after close. A start timeout ends the reply wait but the old workspace sweep can still run, so the next attempt waits for that sweep to end, and a late result from the old attempt is dropped (it loses the race with `stopped`, and `prepare` checks `signal.aborted`). Health, bind, reload and `count_tokens` never trigger a retry. Tests use `deps.now`, so no test waits for real time (`advanceCursorClock` in `test/integration/config-reload.test.ts`). While a fault stays, each request in the interval gets the kept failure reply, and only one new attempt runs for each interval.
+
+The tests in that file pin these cases: no retry one millisecond before the deadline, a retry at the deadline on a valid Messages request, a retry after a `state_folder` fault, a start timeout that does not overlap the old sweep or use its result, and no retry after provider close.
+
+The close test starts the relay as a child process and proves a clean exit (code 0, no signal) with a retry pending. Do not run it in-process. A hung test run that holds the shared test lock blocks every later run, so the child proves the exit under its own deadline. A child that the test can kill cannot hold the lock.
 
 ### KB-INV-11: shutdown order
 
@@ -277,9 +287,9 @@ The registry waits for group cleanup before it removes unadopted workspaces and 
 
 The writer drops a record over its byte cap or when its queue is full, and gives one warning for the writer, not one per code. The directory must have a private parent chain up to `privateRoot`. A state folder with loose modes makes the write fail and gives the unavailable warning. The reply is not affected.
 
-### KB-INV-14: opt-in tests
+### KB-INV-14: request and diagnostic tests
 
-A "no exec, no folder call" test needs a positive control: run the same call with the block and see the recorder log the call. The test child preload `SUBSWITCH_TEST_FS_WATCH` logs folder calls; `test/integration/cursor-cli.test.ts` and `test/integration/cursor-wiring.test.ts` show the pattern.
+A test that expects no relay start at bind or reload needs a valid Cursor request as a positive control. For text diagnostics, run the same command with a configured block and check for the expected call. The `SUBSWITCH_TEST_FS_WATCH` preload records file system calls. See `test/integration/cursor-cli.test.ts`, `test/integration/cursor-wiring.test.ts` and `test/integration/server-wiring.test.ts`.
 
 ### KB-INV-15: the refusing dep
 
@@ -287,7 +297,11 @@ A "no exec, no folder call" test needs a positive control: run the same call wit
 
 ### KB-INV-16: native client in the live check
 
-The check runs native Claude Code. A Claude Code version change can break the request shapes. The base check uses `START_CAPS` across its three steps. No Cursor CLI process can start in `paid_refusal`. The separate `--paid-grok` mode uses `PAID_START_CAPS` for its single `paid_reply` step. Both modes cap Claude side requests, loopback requests, output tokens, and run time. The check fails on a cap breach and does not retry. The wrapper refuses CLI forms outside the keys of `START_CAPS`.
+The check runs native Claude Code. A Claude Code version change can break the request shapes. The base check uses `START_CAPS`. The `--paid-grok` mode uses `PAID_START_CAPS`. In both modes, no Cursor CLI process can start in `paid_refusal`. Both modes cap Claude side requests, loopback requests, output tokens, and run time. The check fails on a cap breach and does not retry. The wrapper refuses CLI forms outside the keys of `START_CAPS`.
+
+### Sign-in check cancel (`test/unit/cursor-sign-in.test.ts`)
+
+Tests pin the cancel rules of the shared status check. One waiter that cancels gets `unknown`, and the shared check goes on for the other waiters. When the last waiter cancels, the check stops the child once and the run slot waits for the child exit before it frees. A cancelled caller never starts a check.
 
 ### Other checks to remember
 

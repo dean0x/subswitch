@@ -78,11 +78,12 @@ async function rig(rejectModel = false) {
   }
 }
 
-async function send(url: string, model: string, stream: boolean) {
+async function send(url: string, model: string, stream: boolean, effort?: string) {
   return fetch(`${url}/v1/messages`, {
     method: "POST",
     headers: { "content-type": "application/json", authorization: "Bearer fabricated-incoming-not-for-codex" },
-    body: JSON.stringify({ model, stream, max_tokens: 16, messages: [{ role: "user", content: "fabricated prompt" }] }),
+    body: JSON.stringify({ model, stream, max_tokens: 16, messages: [{ role: "user", content: "fabricated prompt" }],
+      ...(effort === undefined ? {} : { output_config: { effort } }) }),
   });
 }
 
@@ -114,6 +115,23 @@ describe("future-model overrides through production HTTP", () => {
       } finally { await fixture.close(); }
     });
   }
+
+  it("sends known efforts and omits none for a configured future model", async () => {
+    const fixture = await rig();
+    try {
+      for (const effort of ["max", "none"]) {
+        const response = await send(fixture.url, "codex:worker", false, effort);
+        assert.equal(response.status, 200);
+      }
+      const efforts = fixture.origin.requests.map(({ body }) => {
+        assert.ok(Buffer.isBuffer(body));
+        const parsed: unknown = JSON.parse(body.toString());
+        assert.ok(parsed !== null && typeof parsed === "object");
+        return "reasoning" in parsed ? parsed.reasoning : undefined;
+      });
+      assert.deepEqual(efforts, [{ effort: "max" }, undefined]);
+    } finally { await fixture.close(); }
+  });
 
   it("keeps provider rejection authoritative for a declared but unavailable model", async () => {
     const fixture = await rig(true);

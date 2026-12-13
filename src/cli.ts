@@ -6,12 +6,12 @@ import { homedir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { createColors } from "picocolors";
-import { type Config, type LoadConfigResult, aliasesByProvider, enumerateDestinations, loadConfig, providerConfigFor, resolveConfigCandidates, DEFAULT_PORT } from "./config.js";
+import { type Config, type LoadConfigResult, aliasesByProvider, enumerateDestinations, loadConfig, providerConfigFor, providerState, resolveConfigCandidates, DEFAULT_PORT } from "./config.js";
 import { prepareConfigReload, type ConfigReloadSource, type PreparedConfigReload } from "./config-reload.js";
 import { cursorPolicy, formatProviderBanner, formatRedirectBanner, modelProviderRows, modelRedirectRows } from "./cli-report.js";
 import { liveCursorCommandDeps, liveDoctorJsonDeps, liveGeminiDeps, liveKimiStoreDeps, liveTogetherKeyReaderDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
 import { CURSOR_ERRORS } from "./cursor-errors.js";
-import { CURSOR_MODEL_QUALIFIER, CURSOR_POOL_MODEL_IDS } from "./cursor-models.js";
+import { CURSOR_MODEL_QUALIFIER, cursorBilling, cursorBillingState } from "./cursor-models.js";
 import { readCursorModels } from "./cursor-runner.js";
 import { noopLogger } from "./logger.js";
 import { runDoctor, makeLiveHttpGet, makeLiveTlsConnect, makeLiveListAgentFiles, makeLiveReadTextFile } from "./doctor.js";
@@ -27,6 +27,7 @@ import {
   type InitFlags,
 } from "./init.js";
 import { MODEL_REGISTRY, formatModelsReport, buildModelRows, routableModelCount, PROVIDER_IDS } from "./models.js";
+import { buildPickerCatalog } from "./models-catalog.js";
 import { resolveColorEnabled } from "./tty.js";
 import { SUBSWITCH_NAME, SUBSWITCH_VERSION } from "./version.js";
 import { claudeModelRows } from "./claude-models.js";
@@ -82,6 +83,7 @@ Commands:
   models    Show effective alias table (registry × aliases)
             --json   Output model registry as JSON (no color, no TTY check)
             --schema-version 3 --client <client> --json   Common route discovery
+            --schema-version 4 --json   Claude Code picker catalog
   limits    Show recorded upstream limit/error formats (--json, --port <n>)
   run-action --client <client> [--conversation <id>] -- <native command>
             Scope one native invocation, including its tools and children
@@ -146,7 +148,7 @@ type CliCommand =
   | { readonly kind: "service"; readonly action: "install"; readonly port?: string; readonly configPath?: string }
   | { readonly kind: "service"; readonly action: "uninstall" }
   | { readonly kind: "doctor"; readonly client: Client; readonly json: boolean }
-  | { readonly kind: "models"; readonly json: boolean; readonly client: Client; readonly schemaVersion?: 3 }
+  | { readonly kind: "models"; readonly json: boolean; readonly client: Client; readonly schemaVersion?: 3 | 4 }
   | { readonly kind: "limits"; readonly json: boolean; readonly port?: string }
   | { readonly kind: "run-action"; readonly client: ClientId; readonly native: string[]; readonly conversation?: string }
   | { readonly kind: "init"; readonly yes: boolean; readonly dryRun: boolean; readonly flags: InitFlags; readonly client: Client };
@@ -322,10 +324,17 @@ const parseCliArgs = (argv: string[]): { ok: true; value: CliCommand } | { ok: f
       return { ok: true, value: { kind: "limits", json: values.json === true, ...(typeof values.port === "string" ? { port: values.port } : {}) } };
 
     // command === "models"
-    if (values["schema-version"] !== undefined && (values["schema-version"] !== "3" || values.json !== true || values.client === undefined))
-      throw new Error("schema-version requires models --schema-version 3 --client <client> --json");
-    return { ok: true, value: { kind: "models", json: values.json === true, client,
-      ...(values["schema-version"] === "3" ? { schemaVersion: 3 as const } : {}) } };
+    const version = values["schema-version"];
+    const json = values.json === true;
+    if (version === "4") {
+      if (!json || client !== "claude-code")
+        return { ok: false, error: { message: "schema-version 4 requires models --json --schema-version 4 with client claude-code" } };
+      return { ok: true, value: { kind: "models", json, client, schemaVersion: 4 } };
+    }
+    if (version !== undefined && (version !== "3" || !json || values.client === undefined))
+      return { ok: false, error: { message: "schema-version requires models --schema-version 3 --client <client> --json" } };
+    return { ok: true, value: { kind: "models", json, client,
+      ...(version === "3" ? { schemaVersion: 3 as const } : {}) } };
   } catch (e) {
     // Translate parseArgs throw to Result err (A3.21)
     if (e instanceof Error) {
@@ -615,11 +624,13 @@ const modelsJson = (result: LoadConfigResult, client: Client): void => {
   out(JSON.stringify(catalogs[client]));
 };
 
-const cursorModelsLine = async (config: Config): Promise<string> => {
+const cursorModelsLine = async ({ providers: { cursor }, port }: Config): Promise<string> => {
   const prefix = `  ${CURSOR_MODEL_QUALIFIER}<model-id>`;
-  const ready = await prepareCursorCommand(config);
-  if (ready === undefined) return `${prefix}  →  not turned on (add providers.cursor)`;
-  const { allowPaidModels } = config.providers.cursor;
+  const state = providerState(cursor);
+  if (state.kind === "auto") return `${prefix}  →  auto (no block)`;
+  if (state.kind === "off") return `${prefix}  →  turned off (enabled: false)`;
+  const ready = await liveCursorCommandDeps({ binaryPath: cursor.binaryPath, port });
+  const { allowPaidModels } = cursor;
   const mode = allowPaidModels ? "paid models allowed" : "base pool only";
   const summary = `${prefix}  →  ${mode}`;
   if (!ready.ok) return `${summary}; ${CURSOR_ERRORS[ready.error].text}`;
@@ -629,8 +640,9 @@ const cursorModelsLine = async (config: Config): Promise<string> => {
   const base: string[] = [];
   const paid: string[] = [];
   for (const id of catalog.value) {
-    if (CURSOR_POOL_MODEL_IDS.has(id)) base.push(`${CURSOR_MODEL_QUALIFIER}${id}`);
-    else if (allowPaidModels) paid.push(`${CURSOR_MODEL_QUALIFIER}${id}`);
+    const billing = cursorBillingState(cursorBilling(id));
+    if (billing === "pool") base.push(`${CURSOR_MODEL_QUALIFIER}${id}`);
+    else if (billing === "paid-only" && allowPaidModels) paid.push(`${CURSOR_MODEL_QUALIFIER}${id}`);
   }
   const groups: string[] = [];
   if (base.length > 0) groups.push(`base pool: ${base.join(", ")}`);
@@ -840,6 +852,7 @@ const main = async (): Promise<void> => {
       // JSON branch returns before resolveColorEnabled — FORCE_COLOR cannot bleed into JSON. [7b]
       if (command.json) {
         if (command.schemaVersion === 3) { out(JSON.stringify(routingDiscovery(configResult.value.config, command.client))); return; }
+        if (command.schemaVersion === 4) { out(JSON.stringify(buildPickerCatalog(configResult.value.config))); return; }
         modelsJson(configResult.value, command.client);
         return;
       }

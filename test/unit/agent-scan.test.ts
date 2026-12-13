@@ -159,11 +159,11 @@ describe("checkAgentModels", () => {
   });
 
   it("reports a paid Cursor pin as info only when the effective paid flag is true (TP-100)", () => {
-    const model = "cursor:grok-4.7-high";
+    const model = "cursor:claude-opus-5-5-high";
     const files = [{ path: "/agent.md", text: `---\nmodel: ${model}\n---\n` }];
     const providers = new Set(["cursor"]);
     assert.deepEqual(checkAgentModels(files, table, providers, true), [
-      { file: "/agent.md", model, kind: "cursor_paid_model", severity: "info" },
+      { file: "/agent.md", model, kind: "cursor_paid_model", severity: "info", billing: "paid-only" },
     ]);
     assert.deepEqual(checkAgentModels(files, table, providers, false), []);
   });
@@ -176,6 +176,30 @@ describe("checkAgentModels", () => {
     assert.deepEqual(checkAgentModels(files, table, new Set(["together"]), false), [
       { file: "/bad.md", model: "together:#bad", kind: "unresolvable", severity: "fail" },
     ]);
+  });
+
+  it("reports auto provider pins as info and leaves a pin with a usable sign-in alone", () => {
+    const geminiPin = { path: "/gemini.md", text: "---\nmodel: gemini:carbon\n---\n" };
+    const files = [
+      geminiPin,
+      { path: "/cursor.md", text: "---\nmodel: cursor:composer\n---\n" },
+      { path: "/kimi.md", text: "---\nmodel: k3.1-pro\n---\n" },
+      { path: "/together.md", text: "---\nmodel: together:fixture/unlisted\n---\n" },
+    ];
+    const keyRequired = new Set(["gemini", "together"]);
+    const auto = checkAgentModels(files, table, noConfiguredProviders, false, MODEL_REGISTRY, keyRequired,
+      new Set(), new Set(["gemini", "cursor", "kimi"]));
+    const configured = checkAgentModels([geminiPin], table, new Set(["gemini"]), false, MODEL_REGISTRY, keyRequired);
+    assert.deepEqual({ auto, configured }, {
+      auto: [
+        { file: "/gemini.md", model: "gemini:carbon", kind: "provider_auto", severity: "info", provider: "gemini" },
+        { file: "/cursor.md", model: "cursor:composer", kind: "provider_auto", severity: "info", provider: "cursor" },
+        { file: "/kimi.md", model: "k3.1-pro", kind: "provider_auto", severity: "info", provider: "kimi" },
+        { file: "/together.md", model: "together:fixture/unlisted", kind: "provider_unconfigured",
+          severity: "fail", canonical: "fixture/unlisted" },
+      ],
+      configured: [],
+    });
   });
 
   it("fails a pin to a key provider with no key and keeps other unconfigured pins informational", () => {
@@ -197,6 +221,7 @@ describe("checkAgentModels", () => {
       byFamily: new Map([["sol", { kind: "ambiguous", providers: ["codex", "codex"] as readonly ["codex", "codex"] }]]),
       byQualified: new Map(),
       byAlias: new Map(),
+      cursorAliases: new Map(),
     };
     const files = [{ path: "/agent.md", text: "---\nmodel: sol\n---\n" }];
     const findings = checkAgentModels(files, ambiguousTable, configuredProviders, false);

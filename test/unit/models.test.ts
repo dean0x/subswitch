@@ -15,7 +15,7 @@ import {
   type ModelEntry,
   type ModelResolution,
 } from "../../src/models.js";
-import { GEMINI_FAMILY_BY_ID, GEMINI_MODELS } from "../../src/gemini-models.js";
+import { decideRoute } from "../../src/router.js";
 import { emptyAliases } from "../helpers/provider-aliases.js";
 
 // The Together catalog as [id, family], spelled here so the tests do not read the catalog under test.
@@ -32,13 +32,45 @@ const TOGETHER_IDS: ReadonlySet<string> = new Set(TOGETHER_CATALOG.map(([id]) =>
 // model docs; the Highspeed coding model has fixed thinking and takes no effort.
 const KIMI_IDS = ["k3.1-pro", "k3.1-pro-highspeed", "k3", "k3-256k", "kimi-for-coding", "kimi-for-coding-highspeed"];
 const KIMI_ID_SET: ReadonlySet<string> = new Set(KIMI_IDS);
-const GEMINI_ID_SET: ReadonlySet<string> = new Set(GEMINI_MODELS);
+const GEMINI_WIRE_IDS = ["gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh",
+  "gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-4-carbon-low", "gemini-4-carbon-medium", "gemini-4-carbon-high"];
+const GEMINI_FAMILIES = new Map([
+  ["gemini-4-hydrogen", "hydrogen"], ["gemini-4-neon", "neon"], ["gemini-4-carbon", "carbon"],
+]);
+const GEMINI_ID_SET: ReadonlySet<string> = new Set([...GEMINI_WIRE_IDS, ...GEMINI_FAMILIES.keys()]);
 function expectedProvider(id: string): string {
   if (TOGETHER_IDS.has(id)) return "together";
   if (KIMI_ID_SET.has(id)) return "kimi";
   if (GEMINI_ID_SET.has(id)) return "gemini";
   return "codex";
 }
+
+describe("Cursor aliases", () => {
+  it("resolves only qualified aliases in one hop and omits them from legacy reports (TP-46)", () => {
+    const aliases = { ...emptyAliases(), cursor: {
+      quick: "grok", pinned: "grok-4.6", exact: "grok-4.7-medium", chained: "quick", sol: "composer",
+    } };
+    const { table } = buildRoutingTable(MODEL_REGISTRY, aliases);
+    for (const [name, id] of [["quick", "grok-4.7"], ["pinned", "grok-4.6"], ["exact", "grok-4.7-medium"], ["chained", "quick"], ["sol", "composer-2.5"]]) {
+      assert.deepEqual(resolveModel(table, `cursor:${name}`), { kind: "resolved", target: { id, provider: "cursor" } });
+    }
+    assert.deepEqual(resolveModel(table, "quick"), { kind: "unresolved" });
+    assert.deepEqual(resolveModel(table, "codex:quick"), { kind: "unresolved" });
+    assert.deepEqual(buildAliasRows(MODEL_REGISTRY, aliases), buildAliasRows(MODEL_REGISTRY, emptyAliases()));
+    assert.deepEqual(buildModelRows(MODEL_REGISTRY, aliases), buildModelRows(MODEL_REGISTRY, emptyAliases()));
+  });
+});
+
+describe("Cursor family boundaries", () => {
+  it("leaves bare Claude names on Anthropic with Cursor family claims active (TP-25)", () => {
+    const { table } = buildRoutingTable(MODEL_REGISTRY, emptyAliases(), { cursorFamilies: true });
+    for (const name of ["opus", "sonnet", "haiku", "fable", "best", "inherit", "claude-opus-5-5"]) {
+      assert.equal(decideRoute("POST", "/v1/messages", resolveModel(table, name)).kind, "anthropic", name);
+      assert.partialDeepStrictEqual(decideRoute("POST", "/v1/messages", resolveModel(table, `cursor:${name}`)),
+        { kind: "provider", provider: "cursor" });
+    }
+  });
+});
 
 describe("Together registry guards", () => {
   const vetted = { id: "fixture/vetted", provider: "together", family: "fixture-family", gen: [1] } satisfies ModelEntry;
@@ -243,16 +275,18 @@ describe("Kimi registry entries", () => {
     }
   });
 
-  it("resolves kimi to k3 when k3.1-pro retires", () => {
+  it("does not offer retired k3 as the kimi family default", () => {
     const registry = MODEL_REGISTRY.filter(({ provider }) => provider === "kimi")
       .map((entry) => entry.id === "k3.1-pro" ? { ...entry, retired: true } : entry);
     const { table } = buildRoutingTable(registry, emptyAliases());
-    assert.deepEqual(resolveModel(table, "kimi"), { kind: "resolved", target: { id: "k3", provider: "kimi", family: "kimi" } });
+    assert.deepEqual(resolveModel(table, "kimi"), { kind: "unresolved" });
   });
 
-  it("lists exactly the six Kimi Code models as routable", () => {
-    assert.deepEqual(MODEL_REGISTRY.filter((entry) => entry.provider === "kimi").map((entry) => entry.id), KIMI_IDS);
-    assert.equal(routableModelCount(MODEL_REGISTRY, "kimi"), 6);
+  it("lists the six Kimi Code models and retires k3 and k3-256k (TP-35)", () => {
+    const rows = buildModelRows(MODEL_REGISTRY, emptyAliases()).filter(row => row.provider === "kimi");
+    assert.deepEqual(rows.map(row => row.id), KIMI_IDS);
+    assert.deepEqual(rows.filter(row => row.retired && !row.routable).map(row => row.id), ["k3", "k3-256k"]);
+    assert.equal(routableModelCount(MODEL_REGISTRY, "kimi"), 4);
   });
 
   it("declares low, high and max efforts, and none for the fixed-thinking Highspeed coding model", () => {
@@ -263,11 +297,22 @@ describe("Kimi registry entries", () => {
   });
 });
 
-describe("Gemini registry", () => {
-  const families = new Map([
-    ["gemini-4-hydrogen-high", "hydrogen"], ["gemini-4-neon-high", "neon"], ["gemini-4-carbon-high", "carbon"],
-  ]);
+describe("Astra registry", () => {
+  it("keeps the newest Astra family unique and older Astra pins exact (TP-37, TP-38)", () => {
+    const { table, ambiguousFamilies, reservedNameEntries } = buildRoutingTable(MODEL_REGISTRY, emptyAliases(), { cursorFamilies: true });
+    assert.deepEqual(ambiguousFamilies, []);
+    assert.deepEqual(reservedNameEntries, []);
+    for (const [name, id] of [["astra", "gpt-6.3-astra"], ["gpt-6.3-astra", "gpt-6.3-astra"],
+      ["gpt-6.2-astra", "gpt-6.2-astra"], ["gpt-6-astra", "gpt-6-astra"]] as const) {
+      for (const key of [name, `codex:${name}`]) {
+        assert.deepEqual(resolveModel(table, key), { kind: "resolved", target: { id, provider: "codex", family: "astra" } });
+      }
+    }
+    assert.equal(MODEL_REGISTRY.find(entry => entry.id === "gpt-6.3-astra")?.contextWindow, 1_050_000);
+  });
+});
 
+describe("Gemini registry", () => {
   it("adds gemini after codex, together and kimi", () => {
     assert.deepEqual(PROVIDER_IDS.slice(0, 4), ["codex", "together", "kimi", "gemini"]);
   });
@@ -277,34 +322,28 @@ describe("Gemini registry", () => {
     assert.deepEqual(resolveModel(table, "gemini:fixture"), { kind: "invalid_qualified", provider: "gemini" });
   });
 
-  it("lists and resolves only the nine allowed Gemini IDs", () => {
+  it("lists and resolves the nine Gemini wire IDs without a family (TP-33)", () => {
     const { table } = buildRoutingTable(MODEL_REGISTRY, emptyAliases());
-    const allowed = ["gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh",
-      "gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-4-carbon-low", "gemini-4-carbon-medium", "gemini-4-carbon-high"];
-    assert.deepEqual(MODEL_REGISTRY.filter(({ provider }) => provider === "gemini").map(({ id }) => id), allowed);
-    for (const id of allowed) {
-      const family = families.get(id);
-      const target = { id, provider: "gemini", ...(family === undefined ? {} : { family }) };
+    assert.deepEqual(new Set(MODEL_REGISTRY.filter(({ provider }) => provider === "gemini").map(({ id }) => id)), GEMINI_ID_SET);
+    for (const id of GEMINI_WIRE_IDS) {
+      const target = { id, provider: "gemini" };
       assert.deepEqual(resolveModel(table, id), { kind: "resolved", target });
       assert.deepEqual(resolveModel(table, `gemini:${id}`), { kind: "resolved", target });
     }
-    for (const id of ["fixture-unlisted", "claude-sonnet-4-6", "gpt-oss-120b-medium", "gemini-4-neon-disabled", "gemini-4-hydrogen-tiered-high"]) {
+    for (const id of ["fixture-unlisted", "claude-sonnet-4-6", "gpt-oss-120b-medium", "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-disabled", "gemini-4-hydrogen-tiered-high"]) {
       assert.deepEqual(resolveModel(table, `gemini:${id}`), { kind: "invalid_qualified", provider: "gemini" });
     }
   });
 
-  it("declares a Gemini short name only for a listed id", () => {
-    for (const id of GEMINI_FAMILY_BY_ID.keys()) assert.ok(GEMINI_MODELS.includes(id), id);
-  });
-
-  it("resolves the three Gemini families by bare and qualified name and reports generation 4", () => {
+  it("resolves the three Gemini families to effort-free generation 4 IDs (TP-33)", () => {
     const { table } = buildRoutingTable(MODEL_REGISTRY, emptyAliases());
     const rows = buildModelRows(MODEL_REGISTRY, emptyAliases());
-    for (const [id, family] of families) {
+    for (const [id, family] of GEMINI_FAMILIES) {
       assert.deepEqual(rows.find(row => row.id === id)?.gen, [4], id);
       const target = { id, provider: "gemini", family };
-      assert.deepEqual(resolveModel(table, family), { kind: "resolved", target });
-      assert.deepEqual(resolveModel(table, `gemini:${family}`), { kind: "resolved", target });
+      for (const name of [family, `gemini:${family}`, id, `gemini:${id}`]) {
+        assert.deepEqual(resolveModel(table, name), { kind: "resolved", target });
+      }
     }
   });
 });
@@ -325,7 +364,7 @@ describe("routableModelCount", () => {
     // Update the literal — never the registry — when MODEL_REGISTRY changes.
     assert.equal(
       routableModelCount(MODEL_REGISTRY, "codex"),
-      8,
+       9,
       "update this literal when MODEL_REGISTRY changes",
     );
   });
@@ -435,7 +474,7 @@ describe("formatModelsReport", () => {
       return columns[2];
     });
     assert.equal(providers.filter((provider) => provider === "together").length, TOGETHER_CATALOG.length);
-    assert.equal(providers.filter((provider) => provider === "kimi").length, KIMI_IDS.length);
+    assert.equal(providers.filter((provider) => provider === "kimi").length, 4);
   });
 
   it("labels derived registry aliases as '(derived)'", () => {
@@ -586,6 +625,17 @@ describe("buildAliasRows and buildModelRows — parity", () => {
     );
   });
 
+  it("does not list rejected or exact-ID-shadowed declarations as effective model aliases", () => {
+    const aliases = { ...emptyAliases(),
+      together: { invalid: "gpt-5.5" },
+      gemini: { "gpt-6.2-astra": "gemini-4-hydrogen-low", worker: "gpt-6.2-astra" },
+    };
+    const configRows = buildAliasRows(MODEL_REGISTRY, aliases).filter(row => row.source === "config");
+    assert.deepEqual(configRows, [{ alias: "worker", provider: "gemini", canonical: "gpt-6.2-astra", gen: "?", enabled: true, source: "config" }]);
+    assert.deepEqual(buildModelRows(MODEL_REGISTRY, aliases).flatMap(row =>
+      row.aliases.filter(alias => alias.source === "config")), []);
+  });
+
   it("buildModelRows sets routable=true for non-retired entries", () => {
     const rows = buildModelRows(MODEL_REGISTRY, emptyAliases());
     for (const row of rows) {
@@ -715,7 +765,7 @@ describe("reasoningEffortsForModel", () => {
   });
 
   it("falls back to the default set for an id absent from the registry", () => {
-    assert.deepEqual(reasoningEffortsForModel(SYNTHETIC_REGISTRY, "gpt-9-nonexistent"), [...DEFAULT_REASONING_EFFORTS]);
+    assert.deepEqual(reasoningEffortsForModel(SYNTHETIC_REGISTRY, "gpt-9-nonexistent"), ["low", "medium", "high", "xhigh", "max"]);
   });
 
   it("declares the backend-wide effort set as the single vocabulary (avoids PF-014)", () => {

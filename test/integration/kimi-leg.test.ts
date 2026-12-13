@@ -14,7 +14,7 @@ import { join } from "node:path";
 import { loadConfig, type ModelRedirectConfig } from "../../src/config.js";
 import { runDoctorJson } from "../../src/doctor-json.js";
 import { KIMI_REGION_TABLE } from "../../src/kimi-constants.js";
-import { kimiErrorCodeOf, toKimiProxyError } from "../../src/kimi-errors.js";
+import { kimiErrorCodeOf } from "../../src/kimi-errors.js";
 import { kimiGrantOf, type KimiStoreDeps } from "../../src/kimi-native-auth.js";
 import { createKimiNativeStore, type KimiTokenRecord } from "../../src/kimi-native-store.js";
 import { KIMI_REPLY_ERRORS } from "../../src/kimi-stream.js";
@@ -161,7 +161,9 @@ interface RigOptions {
   /** The Kimi Messages fake, or "closed" for a host that refuses the connection. */
   readonly kimi?: UpstreamHandler | "closed";
   readonly anthropic?: UpstreamHandler;
-  readonly signInFile?: "missing" | "revoked" | "legacy-denied";
+  readonly signInFile?: "missing" | "expired" | "revoked" | "legacy-denied";
+  readonly region?: "mainland-cn";
+  readonly token?: UpstreamHandler;
   /** Turn on the Codex client ingress, with or without its Claude translation. */
   readonly codexIngress?: { readonly claude: boolean };
   /** Add an explicit route "work" to a first-party Claude profile. The route requests go to this list. */
@@ -174,13 +176,15 @@ const startRig = async (t: TestContext, options: RigOptions = {}) => {
   t.after(() => rm(root, { recursive: true, force: true }));
   const kimiFolder = join(root, ".kimi-code");
   await mkdir(join(kimiFolder, "credentials"), { recursive: true, mode: 0o700 });
-  const authFile = join(kimiFolder, "credentials", SLOT);
+  const slot = options.region === "mainland-cn" ? "kimi-code.json" : SLOT;
+  const authFile = join(kimiFolder, "credentials", slot);
   if (options.signInFile !== "missing") {
     const revoked = options.signInFile === "revoked";
     const legacyDenied = options.signInFile === "legacy-denied";
+    const expired = legacyDenied || options.signInFile === "expired";
     const record: KimiTokenRecord = {
       access_token: revoked ? "" : ACCESS, refresh_token: revoked ? "" : REFRESH,
-      expires_at: revoked ? 0 : Math.floor(Date.now() / 1000) + (legacyDenied ? -60 : 3600),
+      expires_at: revoked ? 0 : Math.floor(Date.now() / 1000) + (expired ? -60 : 3600),
       scope: "kimi-code", token_type: "Bearer", expires_in: revoked ? 0 : 3600,
     };
     await writeFile(authFile, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
@@ -195,7 +199,7 @@ const startRig = async (t: TestContext, options: RigOptions = {}) => {
 
   const kimiHandler = options.kimi ?? sseReply([{ type: "text", text: "Kimi answer" }]);
   const kimi = await startFakeUpstream(kimiHandler === "closed" ? sseReply([]) : kimiHandler);
-  const token = await startFakeUpstream(tokenReply);
+  const token = await startFakeUpstream(options.token ?? tokenReply);
   const anthropic = await startFakeUpstream(options.anthropic ?? sseReply([{ type: "text", text: "Claude answer" }]));
   const codex = await startFakeUpstream(sseHandler(readFileSync(new URL("../fixtures/response/text-only.sse", import.meta.url), "utf8")));
   const together = await startFakeUpstream(sseHandler(lateToolNames));
@@ -218,8 +222,8 @@ const startRig = async (t: TestContext, options: RigOptions = {}) => {
     providers: {
       codex: { baseUrl: codex.url, authFile: codexAuthFile },
       together: { baseUrl: `${together.url}/v1` },
-      ...(options.block === false ? {} : { kimi: {
-        authFile, baseUrl: `${kimi.url}/coding/v1`, oauthTokenUrl: `${token.url}/api/oauth/token`, aliases: { [ALIAS]: "k3" },
+      ...(options.block === false ? { kimi: { enabled: false } } : { kimi: {
+        region: options.region, authFile, baseUrl: `${kimi.url}/coding/v1`, oauthTokenUrl: `${token.url}/api/oauth/token`, aliases: { [ALIAS]: "k3" },
       } }),
     },
     ...(options.codexIngress === undefined ? {} : { codexIngress: {
@@ -261,12 +265,12 @@ const errorOf = (reply: Reply): { type: string; message: string } =>
   (JSON.parse(reply.text) as { error: { type: string; message: string } }).error;
 const counts = (fakes: readonly FakeUpstream[]): number[] => fakes.map((fake) => fake.requests.length);
 
-describe("Kimi leg: the block turns the route on", () => {
+describe("Kimi leg: explicit off stops the route", () => {
   for (const [model, path] of [
     ["k3", "/v1/messages"], ["kimi:k3", "/v1/messages"], ["k3", "/v1/messages/count_tokens"],
     ["kimi", "/v1/messages"], ["kimi-highspeed", "/v1/messages"],
   ] as const) {
-    it(`refuses ${model} at ${path} without the Kimi block or any file read`, async (t) => {
+    it(`refuses ${model} at ${path} with explicit off and no file read`, async (t) => {
       const rig = await startRig(t, { block: false });
       const seen: string[] = [];
       const stop = recordFsPaths(rig.kimiFolder, (call, file) => seen.push(`${call} ${file}`));
@@ -318,13 +322,22 @@ describe("Kimi leg: the block turns the route on", () => {
     const seen: string[] = [];
     const stop = recordFsPaths(rig.kimiFolder, (call, path) => seen.push(`${call} ${path}`));
     try {
-      for (const model of ["k3", "kimi:k3", ALIAS]) assert.equal((await rig.post(chatRequest(model, HELLO))).status, 200, model);
+      for (const model of ["k3", "kimi:k3", ALIAS, "k3-256k"]) assert.equal((await rig.post(chatRequest(model, HELLO))).status, 200, model);
     } finally {
       stop();
     }
     assert.deepEqual(rig.kimi.requests.map((request) => [request.url, bodyOf(request)["model"]]),
-      Array.from({ length: 3 }, () => ["/coding/v1/messages?beta=true", "k3"]));
+      ["k3", "k3", "k3", "k3-256k"].map(id => ["/coding/v1/messages?beta=true", id]));
     assert.ok(seen.some((line) => line.endsWith(` ${rig.authFile}`)), `the store reads the sign-in file: ${seen.join(", ")}`);
+    assert.equal(rig.anthropic.requests.length, 0);
+  });
+
+  it("returns a simulated upstream refusal for a retired k3 pin (TP-36)", async (t) => {
+    const rig = await startRig(t, { kimi: jsonReply(404, { error: { type: "not_found_error", message: "fixture model absent" } }) });
+    const reply = await rig.post(chatRequest("k3", HELLO, { stream: false }));
+    assert.equal(reply.status, 404);
+    assert.equal(errorOf(reply).type, "not_found_error");
+    assert.deepEqual(rig.kimi.requests.map(request => bodyOf(request)["model"]), ["k3"]);
     assert.equal(rig.anthropic.requests.length, 0);
   });
 
@@ -539,7 +552,7 @@ describe("Kimi leg: no fallback", () => {
     { name: "a Kimi host that refuses the connection", options: { kimi: "closed" }, status: 502, type: "api_error",
       message: "Kimi upstream unreachable" },
     { name: "a missing sign-in file", options: { signInFile: "missing" }, status: 401, type: "authentication_error",
-      message: toKimiProxyError("credential_missing").message },
+      message: "Subswitch did not find the Kimi sign-in file. Run `kimi login` in your own Terminal." },
   ];
   for (const row of rows) {
     it(`after ${row.name}, gives the fixed error and sends nothing to another route`, async (t) => {
@@ -559,13 +572,28 @@ describe("Kimi leg: no fallback", () => {
 });
 
 describe("Kimi leg: local sign-in stops", () => {
+  for (const [signInFile, text, renewals] of [
+    ["missing", "Subswitch did not find the Kimi sign-in file.", 0],
+    ["revoked", "The Kimi sign-in expired.", 0],
+    ["expired", "The Kimi sign-in expired.", 1],
+  ] as const) {
+    it(`uses the mainland-cn command when the sign-in is ${signInFile}`, async t => {
+      const rig = await startRig(t, { signInFile, region: "mainland-cn", token: jsonReply(400, { error: "invalid_grant" }) });
+      const reply = await rig.post(chatRequest("k3", HELLO, { stream: false }));
+      assert.equal(reply.status, 401);
+      assert.deepEqual(errorOf(reply), { type: "authentication_error",
+        message: `${text} Run \`kimi login --region mainland-cn\` in your own Terminal.` });
+      assert.deepEqual(counts([rig.kimi, rig.token, rig.anthropic]), [0, renewals, 0]);
+    });
+  }
+
   for (const signInFile of ["revoked", "legacy-denied"] as const) {
     it(`keeps the ended sign-in reply with no renewal or Anthropic call for ${signInFile}`, async (t) => {
       const rig = await startRig(t, { signInFile });
       const reply = await rig.post(chatRequest("k3", HELLO, { stream: false }), CLIENT_HEADERS);
       assert.equal(reply.status, 401);
       assert.equal(reply.text, JSON.stringify({ type: "error", error: { type: "authentication_error",
-        message: "The Kimi sign-in has ended. Run `kimi login` in your own Terminal." } }));
+        message: "The Kimi sign-in expired. Run `kimi login` in your own Terminal." } }));
       assert.deepEqual(counts([rig.kimi, rig.token, rig.anthropic]), [0, 0, 0]);
       assert.ok(rig.logs.includes('error kimi_token_refresh_failed {"errorCode":"reauthorization_required"}'));
     });

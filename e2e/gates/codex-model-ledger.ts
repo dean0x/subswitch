@@ -10,15 +10,16 @@ export const MAX_REPLY_BYTES = 256 * 1024;
 export const REQUEST_MS = 60_000;
 export const RUN_MS = 5 * 60_000;
 export const ERROR_TEXT_BYTES = 4 * 1024;
-export const RAISED_UA_FLOOR = "0.159.0";
+export const RAISED_UA_FLOOR = "0.177.1";
 export const READ_FIXTURE_PATH = "package.json";
 export const CODEX_USER_AGENT_NAME = "codex_cli_rs";
 
 const TERRA = "gpt-6.1-terra";
 const SOL = "gpt-6.2-sol";
-const OLD_SOL = "gpt-5.6-sol";
+const ASTRA = "gpt-6.3-astra";
 const OLD_TERRA = "gpt-5.6-terra";
-export type ModelId = typeof TERRA | typeof SOL | typeof OLD_SOL | typeof OLD_TERRA;
+export const CODEX_CHECK_MODEL_IDS = [TERRA, SOL, ASTRA, OLD_TERRA] as const;
+export type ModelId = (typeof CODEX_CHECK_MODEL_IDS)[number];
 export type Slot = { readonly model: ModelId; readonly turn: 1 | 2 };
 export interface StageVariant {
   readonly variant: "default" | "raised";
@@ -144,7 +145,7 @@ export const modelOutcome = (check: Check, first?: TurnObservation, second?: Tur
 };
 
 const PLANS = {
-  default: [{ model: TERRA, check: "round_trip" }, { model: OLD_SOL, check: "status" }, { model: OLD_TERRA, check: "status" }],
+  default: [{ model: TERRA, check: "round_trip" }, { model: ASTRA, check: "status" }, { model: OLD_TERRA, check: "status" }],
   raised: [{ model: TERRA, check: "round_trip" }, { model: SOL, check: "round_trip" }],
 } as const;
 interface Entry extends Slot { readonly observation?: TurnObservation }

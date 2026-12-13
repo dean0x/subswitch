@@ -10,6 +10,7 @@ import {
   type ProviderId, type AliasesByProvider,
 } from "./models.js";
 import { claudeModel, displayModelName, validClaudeAlias } from "./claude-models.js";
+import { isCursorModelId } from "./cursor-models.js";
 import { AccessProfilesSchema, RoutesSchema, validateExplicitConfig } from "./routing/routing-config.js";
 import type { AccessProfile, RoutePolicy } from "./routing/routing-types.js";
 import { objectMembers } from "./json-members.js";
@@ -27,6 +28,9 @@ export const DEFAULT_PORT = 4141 as const;
  * hardcoding join(homedir(), ".codex", "auth.json") independently.
  */
 export const DEFAULT_CODEX_AUTH_FILE = "~/.codex/auth.json";
+export const DEFAULT_CODEX_USER_AGENT = "codex_cli_rs/0.177.3";
+/** Recovery text for a refused project alias. */
+export const PROJECT_ALIAS_REJECTED = "project alias rejected: it would change the provider of an existing route. Rename the alias, or move it to the user config";
 
 // ---------------------------------------------------------------------------
 // Loopback helper — shared between schema refinements and buildDeps runtime checks
@@ -253,7 +257,7 @@ const AUTH_FALLBACK_KEY = /^[A-Za-z0-9][A-Za-z0-9._\[\]/:-]{0,127}$/;
 const AuthFallbackEntrySchema = z.strictObject({
   claudeModel: z.string().min(1).max(200),
 }).readonly();
-const AuthFallbackRecordSchema = z.record(z.string(), AuthFallbackEntrySchema).readonly();
+export const AuthFallbackRecordSchema = z.record(z.string(), AuthFallbackEntrySchema).readonly();
 
 const AuthFallbacksSchema = z.unknown().transform((raw, ctx) => {
   if (!isPlainObject(raw)) {
@@ -306,7 +310,7 @@ const CodexProviderSchema = z
     // default UA format verified from codex-cli 0.144.6 live capture 2026-07-22;
     // machine-telemetry (OS/arch/terminal) intentionally omitted — set providers.codex.userAgent
     // to override (vendor-drift pressure valve).
-    userAgent: z.string().min(1).default("codex_cli_rs/0.144.6"),
+    userAgent: z.string().min(1).default(DEFAULT_CODEX_USER_AGENT),
     // codex.aliases maps user-defined alias names to canonical model ids.
     // Both sides are checked against isReservedAnthropicName (PF-007).
     aliases: AliasesSchema,
@@ -443,6 +447,7 @@ const isKimiCredentialPath = (path: string, credentialFile: string): boolean =>
  */
 const KimiProviderSchema = z.strictObject({
   kind: z.literal("kimi"),
+  enabled: z.boolean().optional(),
   region: z.enum(KIMI_REGIONS).default("global"),
   authFile: z.string().min(1).optional(),
   baseUrl: CredentialUrlSchema.optional(),
@@ -476,11 +481,18 @@ const KimiProviderSchema = z.strictObject({
   return resolved;
 });
 
+const CursorAliasesSchema = AliasesSchema.refine(
+  aliases => Object.entries(aliases).every(([alias, target]) => isCursorModelId(alias) && isCursorModelId(target)),
+  { message: "use valid Cursor model IDs for alias keys and targets" },
+);
+
 const CursorProviderSchema = z.strictObject({
+  enabled: z.boolean().optional(),
+  aliases: CursorAliasesSchema,
   binaryPath: z.string().refine((path) => isAbsolute(path) && !path.includes("\0"), {
     message: "use an absolute binary path without a null byte",
   }).optional(),
-  allowPaidModels: z.boolean().default(true),
+  allowPaidModels: z.boolean().default(false),
   requestTimeoutMs: z.number().int().positive().max(2_147_483_647).default(600_000),
   streamIdleTimeoutMs: z.number().int().positive().max(2_147_483_647).default(300_000),
   maxRunOutputTokens: z.number().int().positive().default(32_000),
@@ -492,10 +504,9 @@ const CursorProviderSchema = z.strictObject({
 }).prefault({});
 
 const GeminiProviderSchema = z.strictObject({
+  enabled: z.boolean().optional(),
   baseUrl: CredentialUrlSchema.default(`https://${GEMINI_DEFAULT_HOST}`),
-  aliases: AliasesSchema.refine(aliases => Object.entries(aliases).every(([name, target]) =>
-    !MODEL_REGISTRY.some(entry => entry.provider !== "gemini" && (entry.id === name || entry.id === target))),
-  { message: "Gemini aliases cannot use another provider's model ID." }),
+  aliases: AliasesSchema,
   requestTimeoutMs: z.number().int().positive().max(2_147_483_647).default(600_000),
   streamIdleTimeoutMs: z.number().int().positive().max(2_147_483_647).default(300_000),
   signatureCache: z.strictObject({
@@ -595,7 +606,7 @@ const HintsSchema = z.strictObject({
     .optional(),
 }, { error: issue => issue.code === "unrecognized_keys" ? "unrecognized hint key" : undefined }).optional();
 
-const FileConfigSchema = z.strictObject({
+export const FileConfigSchema = z.strictObject({
   configVersion: z.literal(2).optional(),
   accessProfiles: AccessProfilesSchema,
   routes: RoutesSchema,
@@ -716,6 +727,8 @@ export interface Config {
   readonly authFallbacks: Readonly<Record<string, AuthFallbackConfig>>;
   /** Decoded authFallbacks keys in source byte order. */
   readonly authFallbackOrder: readonly string[];
+  /** Project alias names that would change the provider of an existing route. Not a file key. */
+  readonly rejectedProjectAliases?: readonly string[];
   readonly hints?: Readonly<NonNullable<FileConfig["hints"]>>;
   readonly port: number;
   readonly logLevel: LogLevel;
@@ -813,13 +826,25 @@ export const withCredential = <R>(credential: Credential, table: CredentialKindT
   }
 };
 
+const PROVIDER_STATES = {
+  configured: { kind: "configured", requestable: true },
+  auto: { kind: "auto", requestable: true },
+  off: { kind: "off", requestable: false },
+} as const;
+
+/** Request eligibility does not imply a sign-in or enable startup probes. */
+export const providerState = ({ optedIn, enabled }: { readonly optedIn: boolean; readonly enabled?: boolean | undefined }) => {
+  if (enabled === false) return PROVIDER_STATES.off;
+  return optedIn ? PROVIDER_STATES.configured : PROVIDER_STATES.auto;
+};
+
 /** The provider-neutral slice of config that doctor, health, and the CLI banner need. */
 export type ProviderRuntimeConfig = Credential & {
   /** Human-facing name for CLI and JSON output (e.g. "Codex"). */
   readonly displayName: string;
   /**
-   * False when the provider needs its block and the block is absent. Then doctor and
-   * health do not read or stat its credential and do not probe its host.
+   * False for auto or explicitly off providers. Then doctor and health do not read
+   * or stat the credential and do not probe the host.
    */
   readonly active: boolean;
 };
@@ -925,13 +950,16 @@ export const providerConfigFor = (config: Config, id: ProviderId): ProviderRunti
  * The routing table and the displayed alias table must agree on that answer, so they
  * read the same function rather than each assembling the record at their call site.
  */
-export const aliasesByProvider = (config: Config): AliasesByProvider => ({
-  codex: config.providers.codex.aliases,
-  together: config.providers.together.aliases,
-  kimi: config.providers.kimi.aliases,
-  gemini: config.providers.gemini.aliases,
-  cursor: {},
+const collectProviderAliases = (read: (provider: ProviderId) => Readonly<Record<string, string>>): AliasesByProvider => ({
+  codex: read("codex"),
+  together: read("together"),
+  kimi: read("kimi"),
+  gemini: read("gemini"),
+  cursor: read("cursor"),
 });
+
+export const aliasesByProvider = (config: Config): AliasesByProvider =>
+  collectProviderAliases(provider => config.providers[provider].aliases);
 
 // ---------------------------------------------------------------------------
 // Routing topology enumeration
@@ -1129,7 +1157,7 @@ export const detectUnknownProviderKeys = (raw: unknown): readonly string[] => {
  * added to the schema but not to the resolver fails to compile instead of silently
  * riding along untransformed.
  *
- * `optedIn` is true when the provider's block is in the file (detectConfiguredProviders).
+ * `optedIn` is true for a provider in the configured state.
  */
 const PROVIDER_RESOLVERS: {
   readonly [K in ProviderId]: (file: FileConfig["providers"][K], optedIn: boolean) => ProviderConfigShape[K];
@@ -1149,6 +1177,7 @@ const PROVIDER_RESOLVERS: {
   }),
   together: ({ kind: _kind, ...file }, optedIn) => ({ ...file, optedIn }),
   kimi: (file, optedIn) => ({
+    ...(file.enabled === undefined ? {} : { enabled: file.enabled }),
     region: file.region,
     authFile: file.authFile,
     baseUrl: file.baseUrl,
@@ -1175,8 +1204,8 @@ const PROVIDER_RESOLVERS: {
  * exactly the completeness check PROVIDER_RESOLVERS exists to provide.
  * Expands tilde in authFile.
  *
- * `configuredProviders` is the set from detectConfiguredProviders, the one owner of
- * "the block is in the file". A provider's `optedIn` comes only from this set.
+ * `configuredProviders` comes from detectConfiguredProviders. A provider's `optedIn`
+ * comes only from this set.
  */
 export const resolveConfig = (file: FileConfig, configuredProviders: ReadonlySet<ProviderId>,
   authFallbackOrder: readonly string[]): Config => ({
@@ -1327,7 +1356,7 @@ export interface LoadConfigResult {
   readonly configPath: string;
   readonly fileFound: boolean;
   /**
-   * Providers the user explicitly opted into by writing a `providers.<id>` block.
+   * Providers with an enabled `providers.<id>` block in the user config.
    *
    * Zod fills every provider's defaults, so the resolved `Config` cannot answer
    * "did the user ask for this provider?" — but doctor's severity rules depend on
@@ -1337,21 +1366,17 @@ export interface LoadConfigResult {
   readonly configuredProviders: ReadonlySet<ProviderId>;
 }
 
-/**
- * Which `providers.<id>` blocks are literally present in the raw config object.
- * Own-property checks only — a JSON-parsed object's inherited keys must never
- * count as user intent.
- *
- * The one owner of "the block exists": doctor reads this set from LoadConfigResult,
- * and resolveConfig sets each provider's `optedIn` from the same set.
- */
-const detectConfiguredProviders = (raw: unknown): ReadonlySet<ProviderId> => {
+/** Inspect raw own properties once. Defaults must not count as user intent. */
+const detectConfiguredProviders = (raw: unknown, file: FileConfig): ReadonlySet<ProviderId> => {
   const found = new Set<ProviderId>();
   if (!isPlainObject(raw)) return found;
   const providers = Object.hasOwn(raw, "providers") ? raw["providers"] : undefined;
   if (!isPlainObject(providers)) return found;
   for (const id of PROVIDER_IDS) {
-    if (Object.hasOwn(providers, id)) found.add(id);
+    if (!Object.hasOwn(providers, id)) continue;
+    const settings = file.providers[id];
+    const enabled = "enabled" in settings ? settings.enabled : undefined;
+    if (providerState({ optedIn: true, enabled }).kind === "configured") found.add(id);
   }
   return found;
 };
@@ -1360,8 +1385,8 @@ const detectConfiguredProviders = (raw: unknown): ReadonlySet<ProviderId> => {
  * Dotted keys that a project `subswitch.config.json` can not set: explicit profiles
  * and routes, model redirects, auth fallbacks, hints, the whole Together block (it selects a paid key and its host),
  * the whole Kimi block (its presence turns on a sign-in route, and it selects the region, the
- * credential file and the hosts), the whole Gemini and Cursor blocks (their presence turns on a sign-in
- * route), every sign-in address, every key that selects a credential file or folder, and every
+ * credential file and the hosts), the whole Gemini and Cursor blocks (they control sign-in routes),
+ * every sign-in address, every key that selects a credential file or folder, and every
  * `allowInsecureBaseUrl` opt-in. Only the user configuration or a
  * file selected with SUBSWITCH_CONFIG sets them, so a file in the current folder can
  * not redirect Claude Code traffic, change where subswitch sends a sign-in, or select a credential.
@@ -1397,6 +1422,79 @@ const PROJECT_REFUSED_KEYS: readonly string[] = [
   "codexIngress.claude.configDir",
   "codexIngress.claude.allowInsecureBaseUrl",
 ];
+
+const ownObject = (record: Record<string, unknown> | undefined, key: string): Record<string, unknown> | undefined => {
+  const value = ownValue(record, key);
+  return isPlainObject(value) ? value : undefined;
+};
+
+function validUserAliases(raw: unknown): Readonly<Record<string, string>> {
+  const parsed = AliasesSchema.safeParse(raw);
+  if (parsed.success) return parsed.data;
+  if (!isPlainObject(raw)) return {};
+  // Keep each valid user declaration even if another entry fails the full schema.
+  return Object.fromEntries(Object.entries(raw).flatMap(([key, value]) => {
+    const entry = AliasesSchema.safeParse({ [key]: value });
+    return entry.success ? Object.entries(entry.data) : [];
+  }));
+}
+
+/**
+ * Accept a project alias with a new name for any provider target, and a same-provider
+ * override of an existing route (user alias, built-in name or exact ID).
+ * Refuse a declaration that would change the provider of its name or its target name.
+ */
+function filterProjectAliases(user: Record<string, unknown>, project: Record<string, unknown>) {
+  const providers = ownObject(project, "providers");
+  const codex = ownObject(providers, "codex");
+  // The project key policy already refuses every other Claude Code destination block.
+  const candidate = AliasesSchema.safeParse(ownValue(codex, "aliases"));
+  if (!candidate.success) return { project, rejected: [] };
+  const entries = Object.entries(candidate.data);
+  if (entries.length === 0) return { project, rejected: [] };
+
+  const userProviders = ownObject(user, "providers");
+  const trusted = collectProviderAliases(provider => validUserAliases(ownValue(ownObject(userProviders, provider), "aliases")));
+  const tableWith = (aliases: Readonly<Record<string, string>>) =>
+    buildRoutingTable(MODEL_REGISTRY, { ...trusted, codex: { ...trusted.codex, ...aliases } }, { cursorFamilies: true }).table;
+  const before = tableWith({});
+  const after = tableWith(candidate.data);
+  const forms = (name: string) => [name, ...PROVIDER_IDS.map(id => `${id}:${name}`)];
+  // Compare the declared provider: an exact ID keeps priority over an alias of the same name.
+  const changesProvider = (alias: string) => {
+    const previous = resolveModel(before, alias);
+    if (previous.kind === "ambiguous") return true;
+    return previous.kind === "resolved" && after.byAlias.get(alias)?.provider !== previous.target.provider;
+  };
+  // A declaration can also add or remove a route for its target ID or for the target it replaces.
+  const preservesRoutes = (table: typeof before, [alias, target]: [string, string]) => {
+    const previousTarget = ownValue(trusted.codex, alias);
+    const names = typeof previousTarget === "string" ? [alias, target, previousTarget] : [alias, target];
+    return names.flatMap(forms).every(name => {
+      const previous = resolveModel(before, name);
+      if (previous.kind !== "resolved") return true;
+      const next = resolveModel(table, name);
+      return next.kind === "resolved" && next.target.provider === previous.target.provider;
+    });
+  };
+  const rejected = entries.filter(entry => changesProvider(entry[0]) || !preservesRoutes(after, entry)).map(([alias]) => alias);
+  if (rejected.length === 0) return { project, rejected };
+
+  const blocked = new Set(rejected);
+  const kept = entries.filter(([alias]) => !blocked.has(alias));
+  const aliases = Object.fromEntries(kept);
+  const withAliases = (accepted: Readonly<Record<string, string>>) =>
+    ({ ...project, providers: { ...providers, codex: { ...codex, aliases: accepted } } });
+  // A refused declaration might have kept another alias's prior target routable.
+  // Check the final table before accepting the remaining declarations.
+  if (kept.length > 0) {
+    const final = tableWith(aliases);
+    if (!kept.every(entry => preservesRoutes(final, entry))) {
+      return { project: withAliases({}), rejected: Object.keys(candidate.data) };
+    }
+  }
+  return { project: withAliases(aliases), rejected };
+}
 
 function readConfigText(path: string, readFile: LoadConfigOptions["readFile"]): Result<string | undefined, BoundedFileReadError> {
   if (readFile === undefined) {
@@ -1444,7 +1542,7 @@ export const routingNameCollisions = (config: Config): readonly string[] => {
   const errors = explicitAliasConflicts(config);
   const sources = Object.keys(config.modelRedirects);
   if (sources.length === 0) return errors;
-  const { table } = buildRoutingTable(MODEL_REGISTRY, aliasesByProvider(config));
+  const { table } = buildRoutingTable(MODEL_REGISTRY, aliasesByProvider(config), { cursorFamilies: true });
   for (const source of sources) {
     const path = `modelRedirects.${source}`;
     const resolution = resolveModel(table, source);
@@ -1541,6 +1639,8 @@ export const loadConfigCandidate = (options: LoadConfigOptions = {}): Result<Loa
     raw = Object.fromEntries(Object.entries(raw).filter(([key]) => key !== "port"));
   }
   let loadedGlobal: string | undefined;
+  let user: Record<string, unknown> = {};
+  let rejectedProjectAliases: readonly string[] = [];
   let authFallbackText = isProject ? undefined : file.value;
   if (globalPath !== undefined) {
     const globalFile = readConfigText(globalPath, options.readFile);
@@ -1553,10 +1653,15 @@ export const loadConfigCandidate = (options: LoadConfigOptions = {}): Result<Loa
       catch { return err({ kind: "translate", reason: "parse", message: `malformed JSON in ${globalPath} — fix or delete the file` }); }
       if (!isPlainObject(global)) return err({ kind: "translate", reason: "parse", message: `configuration at ${globalPath} must be a JSON object` });
       sources.unshift({ path: globalPath, raw: global });
-      if (isPlainObject(raw)) raw = mergeConfigObjects(global, raw);
+      user = global;
       loadedGlobal = globalPath;
       authFallbackText = globalFile.value;
     }
+  }
+  if (isProject && isPlainObject(raw)) {
+    const filtered = filterProjectAliases(user, raw);
+    rejectedProjectAliases = filtered.rejected;
+    raw = loadedGlobal === undefined ? filtered.project : mergeConfigObjects(user, filtered.project);
   }
 
   for (const source of sources) {
@@ -1602,10 +1707,10 @@ export const loadConfigCandidate = (options: LoadConfigOptions = {}): Result<Loa
   const order = readAuthFallbackOrder(hasAuthFallbacks ? authFallbackText : undefined, parsed.data.authFallbacks);
   if (!order.ok) return err({ kind: "translate", reason: "schema", message: order.error });
 
-  const configuredProviders = detectConfiguredProviders(raw);
+  const configuredProviders = detectConfiguredProviders(raw, parsed.data);
   const config = resolveConfig(parsed.data, configuredProviders, order.value);
   return ok({
-    config,
+    config: rejectedProjectAliases.length === 0 ? config : { ...config, rejectedProjectAliases },
     configPaths: sources.map(source => source.path),
     configPath: !fileFound && loadedGlobal ? loadedGlobal : resolvedPath,
     fileFound: fileFound || loadedGlobal !== undefined,

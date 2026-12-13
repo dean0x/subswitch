@@ -6,13 +6,13 @@
  */
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { toAnthropicErrorBody, type ProxyError } from "../../src/errors.js";
-import { KIMI_ERRORS, KimiNativeError, type KimiErrorCode } from "../../src/kimi-errors.js";
+import { KIMI_ERRORS, KimiNativeError, toKimiProxyError, type KimiErrorCode } from "../../src/kimi-errors.js";
 import { createKimiAuth, kimiGrantOf, type KimiAuthDeps } from "../../src/kimi-native-auth.js";
 import { createKimiNativeStore, type KimiNativeStore, type KimiStoreHooks, type KimiTokenRecord } from "../../src/kimi-native-store.js";
 import type { LogFields, LogLevel, Logger } from "../../src/logger.js";
@@ -87,7 +87,8 @@ function kimiAuth(home: Home, answer: Reply, extra: Partial<KimiAuthDeps> = {}) 
     calls.push(call);
     return answer(call, calls.length);
   }) as typeof globalThis.fetch;
-  const auth = createKimiAuth({ store: home.store, oauthTokenUrl: TOKEN_URL, fetch, now: () => clock.now, logger, ...extra });
+  const auth = createKimiAuth({ store: home.store, loginCommand: "kimi login", oauthTokenUrl: TOKEN_URL,
+    fetch, now: () => clock.now, logger, ...extra });
   return { auth, calls, logs, clock };
 }
 
@@ -100,9 +101,10 @@ const bearer = (result: CredentialResult): string => {
 const failsWith = (result: CredentialResult, code: KimiErrorCode, cause?: AuthCause): void => {
   assert.equal(result.ok, false, `the ${code} failure`);
   if (result.ok) return;
-  const { kind, status, text, hint } = KIMI_ERRORS[code];
+  const { kind, status } = KIMI_ERRORS[code];
   assert.deepEqual(result.error, {
-    kind, message: `${text} ${hint}`, ...(kind === "upstream" ? { status } : {}), ...(cause === undefined ? {} : { cause }),
+    kind, message: toKimiProxyError(code, "kimi login").message,
+    ...(kind === "upstream" ? { status } : {}), ...(cause === undefined ? {} : { cause }),
   });
 };
 const messageOf = (result: CredentialResult): string => (result.ok ? "" : result.error.message);
@@ -138,6 +140,18 @@ describe("Kimi sign-in: read", () => {
     assert.equal(auth.refreshable, true);
     assert.equal(calls.length, 0);
     assert.deepEqual(await readdir(home.root), ["credentials"]);
+  });
+
+  it("TP-120: reads a sign-in file created after an absent request without a restart", async t => {
+    const home = await kimiHome(t);
+    const original = await lstat(home.file);
+    await rm(home.file);
+    const { auth, calls } = kimiAuth(home, neverAnswer);
+    failsWith(await auth.getCredentials(signal()), "credential_missing", "credential_missing");
+    await writeFile(home.file, cliText(record()), { mode: 0o600 });
+    await utimes(home.file, original.atime, original.mtime);
+    assert.equal(bearer(await auth.getCredentials(signal())), `Bearer ${ACCESS}`);
+    assert.deepEqual(calls, []);
   });
 
   it("keeps the revoked record fault distinct from a refused renewal", async (t) => {

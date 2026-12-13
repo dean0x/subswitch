@@ -1,9 +1,13 @@
 // Model registry and resolver for subswitch.
 import { isTogetherModelId, TOGETHER_MODELS } from "./together-models.js";
 import { KIMI_MODELS } from "./kimi-models.js";
-import { CURSOR_MODEL_QUALIFIER, CURSOR_SHORT_NAMES, isCursorModelId } from "./cursor-models.js";
+import { CURSOR_FAMILIES, CURSOR_FAMILY_WINNERS, CURSOR_MODEL_QUALIFIER, isCursorModelId, resolveCursorModelId } from "./cursor-models.js";
 import { CURSOR_ERRORS } from "./cursor-errors.js";
-import { GEMINI_FAMILY_BY_ID, GEMINI_MODELS } from "./gemini-models.js";
+import { GEMINI_MODELS, GEMINI_TIERS } from "./gemini-models.js";
+import { DEFAULT_REASONING_EFFORTS, EFFORTS } from "./effort.js";
+import { compareGen } from "./model-gen.js";
+
+export { DEFAULT_REASONING_EFFORTS, compareGen };
 
 // ---------------------------------------------------------------------------
 // Types
@@ -46,6 +50,7 @@ export interface ModelEntry {
    */
   readonly family?: string;
   readonly gen: readonly number[];
+  readonly contextWindow?: number;
   /** Optional model-specific set of accepted Responses reasoning efforts. */
   readonly reasoningEfforts?: readonly string[];
   /** Preview models are excluded from alias derivation but still routable by exact id. */
@@ -88,13 +93,21 @@ export interface RoutingTable {
   readonly byQualified: ReadonlyMap<string, ResolvedModel>;
   /** Configured aliases and otherwise-unclaimed declared targets (own-property guarded). */
   readonly byAlias: ReadonlyMap<string, ResolvedModel>;
+  /** Unqualified alias keys local to the cursor: namespace. */
+  readonly cursorAliases: ReadonlyMap<string, string>;
+}
+
+interface FamilyProviders {
+  readonly family: string;
+  readonly providers: readonly ProviderId[];
 }
 
 /** Result of buildRoutingTable — table plus diagnostic lists. */
 export interface RoutingTableBuild {
   readonly table: RoutingTable;
-  /** Aliases rejected because their key or target is a reserved Anthropic name (PF-007). */
+  /** Aliases with a reserved key or target, or a Together target outside its registry. */
   readonly rejectedAliases: readonly { readonly alias: string; readonly target: string }[];
+  readonly shadowedAliases: readonly AliasShadow[];
   /**
    * Aliases whose target is NOT in the registry (forward-compat: the router still routes them,
    * but the target won't appear in model rows and is invisible to diagnostics without this list).
@@ -102,10 +115,9 @@ export interface RoutingTableBuild {
    */
   readonly danglingAliases: readonly { readonly alias: string; readonly target: string; readonly provider: ProviderId }[];
   /** Families claimed by more than one provider. */
-  readonly ambiguousFamilies: readonly {
-    readonly family: string;
-    readonly providers: readonly ProviderId[];
-  }[];
+  readonly ambiguousFamilies: readonly FamilyProviders[];
+  /** Cursor families with a native registry name claim. */
+  readonly shadowedCursorFamilies: readonly FamilyProviders[];
   /** Registry entries whose id or family is a reserved Anthropic name (self-check). */
   readonly reservedNameEntries: readonly string[];
   /**
@@ -149,6 +161,16 @@ export type ModelResolution =
  * The provider determines if the model still accepts requests.
  */
 export const MODEL_REGISTRY: readonly ModelEntry[] = [
+  // https://developers.openai.com/api/docs/models/gpt-6.3-astra (checked 2026-12-12).
+  // Astra has 1,050,000 context and 128,000 max output tokens. The Codex default context is 272,000.
+  {
+    id: "gpt-6.3-astra",
+    provider: "codex",
+    family: "astra",
+    gen: [6, 3],
+    contextWindow: 1_050_000,
+    reasoningEfforts: EFFORTS,
+  },
   // Checked 2026-11-18. Both models have 1,050,000 context and 128,000 max output tokens.
   // https://developers.openai.com/api/docs/models/gpt-6.2-sol
   // https://developers.openai.com/api/docs/models/gpt-6.2-astra
@@ -244,32 +266,20 @@ export const MODEL_REGISTRY: readonly ModelEntry[] = [
     id, gen: [1], provider: "together",
     ...(family !== undefined ? { family } : {}),
   })),
-  ...KIMI_MODELS.map(({ id, family, gen, reasoningEfforts }): ModelEntry => ({
+  ...KIMI_MODELS.map(({ id, family, gen, reasoningEfforts, retired }): ModelEntry => ({
     id, gen: gen ?? [], provider: "kimi", reasoningEfforts,
     ...(family !== undefined ? { family } : {}),
+    ...(retired === true ? { retired } : {}),
   })),
-  ...GEMINI_MODELS.map((id): ModelEntry => {
-    const family = GEMINI_FAMILY_BY_ID.get(id);
-    return family === undefined
-      ? { id, gen: [], provider: "gemini" }
-      : { id, family, gen: [4], provider: "gemini" };
-  }),
+  ...GEMINI_MODELS.map((id): ModelEntry => ({ id, gen: [], provider: "gemini" })),
+  ...GEMINI_TIERS.map(({ id, family, efforts }): ModelEntry => ({
+    id, family, gen: [4], provider: "gemini", reasoningEfforts: Object.keys(efforts),
+  })),
 ];
 
 // ---------------------------------------------------------------------------
 // Reasoning effort vocabulary
 // ---------------------------------------------------------------------------
-
-/**
- * Effort values the Codex backend accepts for `reasoning.effort` when a registry
- * entry declares no narrower set of its own. Its 400 error enumerates exactly this
- * set (verified live 2026-07-21).
- *
- * THE vocabulary — declared once, next to the registry it describes. A registry
- * entry's `reasoningEfforts` narrows this set; nothing else may re-spell it, because
- * a literal duplicated across files drifts the moment one copy is updated (PF-014).
- */
-export const DEFAULT_REASONING_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 /** Widened membership view of DEFAULT_REASONING_EFFORTS — derived, never re-spelled. */
 const DEFAULT_REASONING_EFFORT_SET: ReadonlySet<string> = new Set(DEFAULT_REASONING_EFFORTS);
@@ -277,22 +287,20 @@ const DEFAULT_REASONING_EFFORT_SET: ReadonlySet<string> = new Set(DEFAULT_REASON
 /**
  * The accepted effort vocabulary for one model.
  *
- * TOTAL: returns the entry's own `reasoningEfforts` when it declares one, otherwise
- * `DEFAULT_REASONING_EFFORTS`. Never returns undefined, so the caller makes a single
- * positive membership test rather than branching between two authorities.
+ * Use the entry's `reasoningEfforts` if it has one. Known entries without a list
+ * keep the backend defaults. An unregistered ID accepts only the shared effort axis.
  *
  * @param registry Model registry (pass MODEL_REGISTRY in production).
  * @param model    MUST be the CANONICAL registry id, never an alias or family name.
- *                 An alias misses the `find` and falls back to the default set, which
- *                 silently WIDENS validation for a model that declares a narrower one
- *                 (e.g. `astra` would accept `none`, which `gpt-6-astra` rejects).
- *                 `handleMessages` in codex-handler.ts substitutes the canonical id before
- *                 calling translateRequest, which guarantees this precondition. (applies ADR-007)
+ *                 `handleMessages` in codex-handler.ts passes the canonical ID to translateRequest.
  */
 export const reasoningEffortsForModel = (
   registry: readonly ModelEntry[],
   model: string,
-): readonly string[] => registry.find((entry) => entry.id === model)?.reasoningEfforts ?? DEFAULT_REASONING_EFFORTS;
+): readonly string[] => {
+  const entry = registry.find((row) => row.id === model);
+  return entry === undefined ? EFFORTS : entry.reasoningEfforts ?? DEFAULT_REASONING_EFFORTS;
+};
 
 // ---------------------------------------------------------------------------
 // Anthropic-leg model names
@@ -353,26 +361,6 @@ export const routableModelCount = (registry: readonly ModelEntry[], provider: Pr
 // ---------------------------------------------------------------------------
 
 /**
- * Compare two generation tuples element-wise.
- * Returns positive if a is newer, negative if b is newer, 0 on exact tie.
- *
- * Numeric element comparison — NOT string comparison.
- * [5,10] > [5,6] and [6,0] > [5,99]; longer tuple wins on equal prefix ([5,6,1] > [5,6]).
- * On exact tie the caller must keep the first-declared winner (do NOT update on 0).
- *
- * noUncheckedIndexedAccess: every element read uses ?? 0.
- */
-export const compareGen = (a: readonly number[], b: readonly number[]): number => {
-  const len = Math.max(a.length, b.length);
-  for (let i = 0; i < len; i++) {
-    const ai = a[i] ?? 0;
-    const bi = b[i] ?? 0;
-    if (ai !== bi) return ai - bi;
-  }
-  return 0;
-};
-
-/**
  * Registry entry → routing destination.
  *
  * `family` is spread conditionally rather than assigned: exactOptionalPropertyTypes is
@@ -422,7 +410,7 @@ interface FamilySelection {
  * The claims map omits reserved families. The router and display use it for bare names.
  * A claim from two providers is contested. The router does not resolve it by bare name.
  */
-const selectFamilyWinners = (registry: readonly ModelEntry[]): FamilySelection => {
+export const selectFamilyWinners = (registry: readonly ModelEntry[]): FamilySelection => {
   const byProvider = new Map<ProviderId, Map<string, ModelEntry>>();
 
   for (const entry of registry) {
@@ -477,15 +465,36 @@ const flattenUniqueFamilies = (
   return unique;
 };
 
-/** One effective alias declaration, with its declaring provider and PF-007 verdict. */
 interface AliasDeclaration {
   readonly alias: string;
   readonly target: string;
-  /** The provider whose config block declared it — the fallback when the target is unknown. */
   readonly provider: ProviderId;
-  /** True when the key or the target is a reserved Anthropic name (PF-007). */
-  readonly reserved: boolean;
+  readonly rejected: boolean;
+  readonly keyPinned: boolean;
+  readonly foreignTarget: boolean;
+  readonly targetEntry: ModelEntry | undefined;
 }
+
+interface AliasShadow {
+  readonly alias: string;
+  readonly target: string;
+  readonly provider: ProviderId;
+  readonly reason: "exact_id" | "registry_target" | "cursor_family";
+}
+
+export const aliasShadowDetail: Readonly<Record<AliasShadow["reason"], string>> = {
+  exact_id: "shadowed by an exact model ID",
+  registry_target: "target shadows an ID in another registry; alias stays on Gemini",
+  cursor_family: "alias takes precedence over the bare Cursor family",
+};
+
+const registryIds = (registry: readonly ModelEntry[]): ReadonlyMap<string, ModelEntry> => {
+  const ids = new Map<string, ModelEntry>();
+  for (const entry of registry) {
+    if (entry.provider !== "cursor" && !isReservedAnthropicName(entry.id) && !ids.has(entry.id)) ids.set(entry.id, entry);
+  }
+  return ids;
+};
 
 /**
  * Effective per-provider alias declarations, in PROVIDER_IDS order then key order.
@@ -494,18 +503,17 @@ interface AliasDeclaration {
  * returns inherited properties (e.g. `obj["constructor"]` returns Object) which would
  * silently misroute. First provider wins on a duplicate key.
  *
- * `reserved` marks PF-007 rejections so the router and the display layer classify
- * identically. Deduplication applies only to non-reserved keys: a reserved declaration
- * never binds the name, so a later provider's reserved declaration of the same name is
- * still a distinct rejection worth reporting.
+ * Share the verdict with both display builders. A reserved declaration does not
+ * claim its name. Other declarations retain the first-provider rule.
  */
 const collectAliasDeclarations = (
-  aliasesByProvider: AliasesByProvider,
+  ids: ReadonlyMap<string, ModelEntry>, aliasesByProvider: AliasesByProvider,
 ): readonly AliasDeclaration[] => {
   const declarations: AliasDeclaration[] = [];
   const bound = new Set<string>();
 
   for (const provider of PROVIDER_IDS) {
+    if (provider === "cursor") continue;
     const providerAliases = aliasesByProvider[provider];
     for (const alias of Object.keys(providerAliases)) {
       if (!Object.hasOwn(providerAliases, alias)) continue;
@@ -517,7 +525,12 @@ const collectAliasDeclarations = (
         if (bound.has(alias)) continue; // first provider wins on duplicate keys
         bound.add(alias);
       }
-      declarations.push({ alias, target, provider, reserved });
+      const entry = ids.get(target);
+      // A foreign ID was an unregistered Gemini target before that ID entered the registry.
+      const foreignTarget = provider === "gemini" && entry !== undefined && entry.provider !== provider;
+      declarations.push({ alias, target, provider, foreignTarget, keyPinned: ids.has(alias),
+        rejected: reserved || (provider === "together" && entry?.provider !== provider),
+        targetEntry: foreignTarget ? undefined : entry });
     }
   }
 
@@ -527,6 +540,8 @@ const collectAliasDeclarations = (
 // ---------------------------------------------------------------------------
 // Routing table builder (Phase B)
 // ---------------------------------------------------------------------------
+
+const CURSOR_FAMILY_NAMES = new Set(CURSOR_FAMILIES.map(({ family }) => family));
 
 /**
  * Build an immutable routing table from the registry and per-provider alias maps.
@@ -538,14 +553,16 @@ const collectAliasDeclarations = (
  * a provider is configured — gating on credentials would turn a 401 "run codex login"
  * into an opaque 404, collapsing two distinguishable failure modes into one.
  *
- * @param registry        Model registry (pass MODEL_REGISTRY in production).
+ * @param entries         Model registry (pass MODEL_REGISTRY in production).
  * @param aliasesByProvider Per-provider alias maps. Required key for every ProviderId
  *                          so the type system enforces completeness when providers are added.
  */
 export const buildRoutingTable = (
-  registry: readonly ModelEntry[],
+  entries: readonly ModelEntry[],
   aliasesByProvider: AliasesByProvider,
+  { cursorFamilies = false }: { readonly cursorFamilies?: boolean } = {},
 ): RoutingTableBuild => {
+  const registry = entries.filter(({ provider }) => provider !== "cursor");
   // --- 1. Registry self-check ---
   // Report reserved ids and families. Only qualified lookups expose those names.
   // Also report efforts outside DEFAULT_REASONING_EFFORTS. A model can only narrow that set.
@@ -564,13 +581,8 @@ export const buildRoutingTable = (
   // --- 2. byId: unreserved registry ids (including retired and preview) ---
   // Retired entries stay in byId so a pin on a retired id keeps routing and gets the
   // upstream's own error naming the provider, rather than silently dropping through.
-  const byId = new Map<string, ProviderId>();
-  for (const entry of registry) {
-    if (isReservedAnthropicName(entry.id)) continue;
-    if (!byId.has(entry.id)) {
-      byId.set(entry.id, entry.provider);
-    }
-  }
+  const ids = registryIds(registry);
+  const byId = new Map([...ids].map(([id, entry]) => [id, entry.provider]));
 
   // --- 3. Family derivation (THE rule lives in selectFamilyWinners) ---
   // The per-provider partition makes a contested family detectable rather than
@@ -579,7 +591,7 @@ export const buildRoutingTable = (
   const { byProvider: perProviderFamilyBest, claims } = selectFamilyWinners(registry);
 
   const byFamily = new Map<string, FamilyResolution>();
-  const ambiguousFamilies: { readonly family: string; readonly providers: readonly ProviderId[] }[] = [];
+  const ambiguousFamilies: FamilyProviders[] = [];
 
   for (const [family, claim] of claims) {
     if (claim.kind === "unique") {
@@ -628,61 +640,79 @@ export const buildRoutingTable = (
   const byAlias = new Map<string, ResolvedModel>();
   const rejectedAliases: { readonly alias: string; readonly target: string }[] = [];
   const danglingAliases: { readonly alias: string; readonly target: string; readonly provider: ProviderId }[] = [];
-  const declarations = collectAliasDeclarations(aliasesByProvider);
+  const shadowedAliases: AliasShadow[] = [];
+  const targetOnly: AliasDeclaration[] = [];
+  const declarations = collectAliasDeclarations(ids, aliasesByProvider);
 
-  for (const { alias, target, provider, reserved } of declarations) {
-    // PF-007: a reserved key would route main-thread traffic to Codex; a reserved target
-    // becomes routable via the alias map, which decideRoute's exact-membership check
-    // would then match.
-    if (reserved || (provider === "together" && byId.get(target) !== provider)) {
+  for (const declaration of declarations) {
+    const { alias, target, provider, rejected, keyPinned, foreignTarget, targetEntry } = declaration;
+    if (rejected) {
       rejectedAliases.push({ alias, target });
       continue;
     }
+    // A configured alias keeps priority over a Cursor family.
+    if (keyPinned) shadowedAliases.push({ alias, target, provider, reason: "exact_id" });
+    else if (foreignTarget) shadowedAliases.push({ alias, target, provider, reason: "registry_target" });
+    else if (CURSOR_FAMILY_WINNERS.has(alias) && !byFamily.has(alias))
+      shadowedAliases.push({ alias, target, provider, reason: "cursor_family" });
 
-    // Build ResolvedModel from the target. If the target is a known registry entry,
-    // carry its family. Otherwise assume it belongs to the declaring provider
-    // (forward-compat: unknown ids may land when the registry catches up).
-    const targetEntry = registry.find((e) => e.id === target);
-    const targetProvider = byId.get(target) ?? provider;
-    const model: ResolvedModel =
-      targetEntry?.family !== undefined
-        ? { id: target, provider: targetProvider, family: targetEntry.family }
-        : { id: target, provider: targetProvider };
-    byAlias.set(alias, model);
-
-    // Track dangling aliases (target not in registry).
-    // The router still routes them (forward-compat), but they are invisible to
-    // buildModelRows and buildAliasRows disagrees with the router on enabled state.
-    if (!byId.has(target)) {
-      danglingAliases.push({ alias, target, provider });
+    byAlias.set(alias, targetEntry === undefined ? { id: target, provider } : toResolvedModel(targetEntry));
+    if (targetEntry === undefined) {
+      targetOnly.push(declaration);
+      if (!foreignTarget) danglingAliases.push({ alias, target, provider });
     }
   }
 
   // Qualifying an alias must preserve its explicit override, including a family
   // override such as sol. Exact registry IDs remain pinned in either spelling.
-  for (const { alias, provider, reserved } of declarations) {
-    if (!reserved && byAlias.has(alias) && !byId.has(alias))
-      byQualified.set(`${provider}:${alias}`, byAlias.get(alias)!);
+  for (const { alias, provider, rejected, keyPinned } of declarations) {
+    const model = byAlias.get(alias);
+    if (!rejected && !keyPinned && model !== undefined) byQualified.set(`${provider}:${alias}`, model);
   }
   // An explicit declaration authorizes this target ID, not every unknown model.
   // Keep registry pins, actual aliases (including qualified ones) and family
   // defaults ahead of target-only names. Aliases still resolve exactly one hop.
-  for (const { alias, target, provider } of danglingAliases) {
+  for (const { alias, target, provider } of targetOnly) {
     const model = byAlias.get(alias)!;
-    if (!byAlias.has(target) && !byFamily.has(target) && !byQualified.has(target))
+    if (!byId.has(target) && !byAlias.has(target) && !byFamily.has(target) && !byQualified.has(target))
       byAlias.set(target, model);
     const qualified = `${provider}:${target}`;
     if (!byQualified.has(qualified)) byQualified.set(qualified, model);
   }
 
-  const table: RoutingTable = {
-    byId,
-    byFamily,
-    byQualified,
-    byAlias,
-  };
+  const cursorAliases = new Map<string, string>();
+  for (const [alias, target] of Object.entries(aliasesByProvider.cursor)) {
+    if (isReservedAnthropicName(alias) || isReservedAnthropicName(target) ||
+        !isCursorModelId(alias) || !isCursorModelId(target)) {
+      rejectedAliases.push({ alias, target });
+      continue;
+    }
+    cursorAliases.set(alias, target);
+  }
 
-  return { table, rejectedAliases, danglingAliases, ambiguousFamilies, reservedNameEntries, unknownReasoningEfforts };
+  // Register bare Cursor claims last. Native claims and legacy aliases keep priority.
+  const shadowedCursorFamilies: FamilyProviders[] = [];
+  if (cursorFamilies) {
+    for (const family of CURSOR_FAMILY_NAMES) {
+      if (isReservedAnthropicName(family)) continue;
+      const exact = byId.get(family);
+      const native = byFamily.get(family);
+      if (exact !== undefined) {
+        shadowedCursorFamilies.push({ family, providers: [exact] });
+      } else if (native !== undefined) {
+        const providers = native.kind === "unique" ? [native.model.provider] : native.providers;
+        shadowedCursorFamilies.push({ family, providers });
+      } else {
+        const winner = CURSOR_FAMILY_WINNERS.get(family);
+        if (winner !== undefined) byFamily.set(family, { kind: "unique", model: { id: winner.id, provider: "cursor" } });
+      }
+    }
+  }
+
+  const table: RoutingTable = { byId, byFamily, byQualified, byAlias, cursorAliases };
+
+  return { table, rejectedAliases, shadowedAliases, danglingAliases, ambiguousFamilies, shadowedCursorFamilies,
+    reservedNameEntries, unknownReasoningEfforts };
 };
 
 // ---------------------------------------------------------------------------
@@ -714,8 +744,8 @@ export const invalidQualifiedModelError = (name: string | undefined) => {
  * The server uses this resolver when no model redirect matches.
  * The router accepts the result and does not match model names.
  *
- * The Cursor qualifier owns its namespace. It does not use registry ids or aliases. A fixed Cursor short name
- * (CURSOR_SHORT_NAMES) maps to its target id before the Cursor id check.
+ * The Cursor qualifier owns its namespace. It uses only Cursor aliases, one hop.
+ * A Cursor family maps to its newest included version before the ID check.
  * For all other model names, resolution follows these rules:
  *
  * 1. Exact id in byId → resolved. Canonical ids ALWAYS win; no alias can hijack one.
@@ -732,8 +762,8 @@ export const invalidQualifiedModelError = (name: string | undefined) => {
 export const resolveModel = (table: RoutingTable, name: string): ModelResolution => {
   if (name.startsWith(CURSOR_MODEL_QUALIFIER)) {
     const typed = name.slice(CURSOR_MODEL_QUALIFIER.length);
-    const id = CURSOR_SHORT_NAMES.get(typed) ?? typed;
-    if (!isCursorModelId(id)) return { kind: "invalid_qualified" };
+    if (!isCursorModelId(typed)) return { kind: "invalid_qualified" };
+    const id = resolveCursorModelId(table.cursorAliases.get(typed) ?? typed);
     return { kind: "resolved", target: { id, provider: "cursor" } };
   }
 
@@ -877,25 +907,12 @@ export const buildAliasRows = (
   const coveredCanonicals = new Set<string>();
 
   // Config alias declarations first (they shadow derived aliases of the same name).
-  for (const declaration of collectAliasDeclarations(aliasesByProvider)) {
-    // PF-007 rejections are dropped by the router, so they must not appear here as
-    // routable rows — that is exactly the display↔routing divergence this module avoids.
-    if (declaration.reserved) continue;
-
-    const { alias, target, provider: declaringProvider } = declaration;
-    const entry = registry.find((e) => e.id === target);
-    // A dangling target has no registry entry, so its generation is genuinely unknown
-    // and its provider is the one that declared it — matching the router's own
-    // forward-compat rule (`byId.get(target) ?? provider`).
-    const genStr = entry !== undefined ? entry.gen.join(".") : "?";
-    const provider: ProviderId = entry?.provider ?? declaringProvider;
-    // Enabled: if the target is in the registry, use its retired flag. If not (dangling),
-    // enabled=true because the router still routes it via forward-compat (unknown target
-    // is assumed to belong to the declaring provider and is treated as routable).
-    const enabled = entry !== undefined ? entry.retired !== true : true;
-    rows.push({ alias, canonical: target, provider, gen: genStr, enabled, source: "config" });
+  for (const { alias, target, provider, rejected, keyPinned, targetEntry } of collectAliasDeclarations(registryIds(registry), aliasesByProvider)) {
+    if (rejected || keyPinned) continue;
+    rows.push({ alias, canonical: target, provider: targetEntry?.provider ?? provider,
+      gen: targetEntry?.gen.join(".") ?? "?", enabled: targetEntry?.retired !== true, source: "config" });
     coveredAliases.add(alias);
-    coveredCanonicals.add(target);
+    if (targetEntry !== undefined) coveredCanonicals.add(target);
   }
 
   // Derived family aliases (skip any alias already covered by a config declaration).
@@ -955,14 +972,11 @@ export const buildModelRows = (
     aliasesByModel.set(entry.id, []);
   }
 
-  // Config alias declarations first. PF-007 rejections are skipped for the same reason
-  // buildAliasRows skips them: the router does not bind them, so nothing may show them.
   const configAliases = new Set<string>();
-  for (const { alias, target, reserved } of collectAliasDeclarations(aliasesByProvider)) {
-    if (reserved) continue;
+  for (const { alias, targetEntry, rejected, keyPinned } of collectAliasDeclarations(registryIds(registry), aliasesByProvider)) {
+    if (rejected || keyPinned) continue;
     configAliases.add(alias);
-    const list = aliasesByModel.get(target);
-    if (list !== undefined) list.push({ name: alias, source: "config" });
+    if (targetEntry !== undefined) aliasesByModel.get(targetEntry.id)?.push({ name: alias, source: "config" });
   }
 
   // Derived family aliases (skip if shadowed by a config declaration with the same name)

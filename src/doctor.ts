@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { createColors } from "picocolors";
 import { formatRedirectRule } from "./cli-report.js";
 import {
-  aliasesByProvider, codexCredentialFor, geminiRuntimeConfigFor, kimiCredentialFor, providerConfigFor, withCredential,
+  aliasesByProvider, codexCredentialFor, geminiRuntimeConfigFor, kimiCredentialFor, providerConfigFor, providerState, withCredential, PROJECT_ALIAS_REJECTED,
   type CodexProviderConfig, type Config, type CredentialKindTable, type CursorProviderConfig, type KimiProviderConfig, type ProviderConfigs,
   type ProviderRuntimeConfig, type TogetherProviderConfig,
 } from "./config.js";
@@ -17,17 +17,19 @@ import { buildRedirectTable, redirectSummary, RedirectSummarySchema, redirectTar
 import { isPlainObject } from "./plain-object.js";
 import { readBoundedBody } from "./provider-transport.js";
 import { requestLoopbackHealth } from "./relay-record.js";
-import { MODEL_REGISTRY, buildRoutingTable, formatModelsReport, isReservedAnthropicName, PROVIDER_IDS, type ProviderId } from "./models.js";
+import { aliasShadowDetail, MODEL_REGISTRY, buildRoutingTable, formatModelsReport, isReservedAnthropicName, PROVIDER_IDS, type ProviderId } from "./models.js";
+import { CONTROL_CHARS } from "./logger.js";
 import { err, ok, type Result } from "./result.js";
 import { createTogetherKeyReader, togetherKeyHintFor, type TogetherKeyReaderDeps } from "./together-auth.js";
 import { checkAgentModels } from "./agent-scan.js";
 import { redactCredentials } from "./errors.js";
-import { KIMI_ERRORS, kimiErrorCodeOf, type KimiErrorCode } from "./kimi-errors.js";
+import { kimiErrorCodeOf, toKimiProxyError, type KimiErrorCode } from "./kimi-errors.js";
 import { kimiRenewalDue, type KimiStoreDeps } from "./kimi-native-auth.js";
 import type { KimiTokenRecord } from "./kimi-native-store.js";
 import { CURSOR_ERRORS, type CursorErrorCode } from "./cursor-errors.js";
-import { CURSOR_POOL_MODEL_IDS } from "./cursor-models.js";
+import { cursorBilling, cursorBillingState } from "./cursor-models.js";
 import { readCursorCommandOutput, readCursorModels, type CursorRunner } from "./cursor-runner.js";
+import { readCursorSignIn, type CursorSignIn } from "./cursor-sign-in.js";
 
 type KeychainProbe = Pick<ReturnType<typeof createKeychainReader>, "probe">;
 
@@ -90,7 +92,6 @@ const CURSOR_DOCTOR_FAILURE_TEXT = {
   state_folder: CURSOR_ERRORS.state_folder.text,
 } satisfies Readonly<Record<CursorStartupFault, string>>;
 
-type CursorSignIn = "signed in" | "signed out" | "unknown";
 interface CursorInspection {
   readonly binaryPath: string;
   readonly version: string;
@@ -136,7 +137,7 @@ const inspectTogetherKey = async (_slice: TogetherProviderConfig, io: DoctorIO):
 const KIMI_READ_MS = 5_000;
 /** Kimi store failures of a file that is there but can not be used. Other failures mean that doctor could not read it. */
 const KIMI_FILE_FAULTS: ReadonlySet<KimiErrorCode> = new Set<KimiErrorCode>([
-  "invalid_record", "unsafe_path", "layout_unsupported", "platform_unsupported",
+  "invalid_record", "unsafe_path", "layout_unsupported", "platform_unsupported", "reauthorization_required",
 ]);
 
 /** The Kimi record as a neutral row: only the expiry and whether a renewal is due. */
@@ -161,7 +162,7 @@ const inspectKimiAuth = async (slice: KimiProviderConfig, io: DoctorIO): Promise
     // The store fails only with a fixed code, so the row holds no path or record text.
     const code = kimiErrorCodeOf(error);
     const fault: OauthFileFault = KIMI_FILE_FAULTS.has(code)
-      ? { kind: "invalid", message: `${KIMI_ERRORS[code].text} ${KIMI_ERRORS[code].hint}` }
+      ? { kind: "invalid", message: toKimiProxyError(code, loginCommand).message }
       : { kind: "unreadable", missing: code === "credential_missing" };
     return { kind: "oauth-file", authFile, loginCommand, result: err(fault) };
   }
@@ -175,13 +176,9 @@ const inspectCursor = async (slice: CursorProviderConfig, io: DoctorIO): Promise
   if (!ready.ok) return { kind: "cli-signin", check: ready };
   const { binaryPath, runner } = ready.value;
   const version = await readCursorCommandOutput(runner, { kind: "version" }, CURSOR_DOCTOR_LIMIT);
-  const status = await readCursorCommandOutput(runner, { kind: "status" }, CURSOR_DOCTOR_LIMIT);
+  const signIn = await readCursorSignIn(runner);
   const catalog = await readCursorModels(runner);
   const versionText = version.ok ? version.value.toString("utf8") : "";
-  const statusText = status.ok ? status.value.toString("utf8").replace(/\r?\n$/, "") : "";
-  let signIn: CursorSignIn = "unknown";
-  if (statusText === "Logged in") signIn = "signed in";
-  if (statusText === "Not logged in") signIn = "signed out";
   return { kind: "cli-signin", check: ok({ binaryPath, version: /^\d{4}\.\d{1,2}\.\d{1,2}/.exec(versionText)?.[0] ?? "unknown",
     signIn, catalog }) };
 };
@@ -447,7 +444,7 @@ export const runDoctor = async (
   // Build the routing table once for display and agent-scan. The displayed alias table
   // reads the same per-provider record, so the two cannot disagree about the input.
   const aliases = aliasesByProvider(config);
-  const { table, danglingAliases } = buildRoutingTable(MODEL_REGISTRY, aliases);
+  const { table, rejectedAliases, shadowedAliases, danglingAliases } = buildRoutingTable(MODEL_REGISTRY, aliases, { cursorFamilies: true });
 
   // Alias table — shows effective alias → canonical mapping for the current config.
   const aliasLines = formatModelsReport({ registry: MODEL_REGISTRY, aliasesByProvider: aliases });
@@ -455,12 +452,24 @@ export const runDoctor = async (
     io.write(`    ${line}`);
   }
 
+  const quotedLabel = (name: string): string => JSON.stringify(name).replace(CONTROL_CHARS, "?");
+  const aliasWarning = (text: string): void => io.write(row("alias warning:", pc.yellow(text)));
+  for (const alias of config.rejectedProjectAliases ?? []) {
+    aliasWarning(`${quotedLabel(alias)} — ${PROJECT_ALIAS_REJECTED}`);
+  }
+  for (const { alias, target } of rejectedAliases) {
+    aliasWarning(`${quotedLabel(alias)} → ${quotedLabel(target)} — rejected`);
+  }
+  for (const { alias, target, reason } of shadowedAliases) {
+    aliasWarning(`${quotedLabel(alias)} → ${quotedLabel(target)} — ${aliasShadowDetail[reason]}`);
+  }
+
   // Dangling alias warnings: targets that are not in the registry.
   // The router still routes them (forward-compat), but the target won't appear in
   // model rows and is invisible to tools that enumerate the registry. This is an
   // explicit forward-compatible declaration, so warn without failing the check.
   for (const { alias, target } of danglingAliases) {
-    io.write(row("alias warning:", pc.yellow(`"${alias}" → "${target}" — target not in registry (explicit override; upstream support is not verified)`)));
+    aliasWarning(`${quotedLabel(alias)} → ${quotedLabel(target)} — target not in registry (explicit override; upstream support is not verified)`);
   }
 
   const redirects = buildRedirectTable(config, id => resolveProvider(config, id));
@@ -574,8 +583,9 @@ export const runDoctor = async (
         };
         const { binaryPath, version, signIn, catalog } = result.value;
         const paid = config.providers.cursor.allowPaidModels;
+        const billing = paid ? "paid-only" : "pool";
         const count = catalog.ok
-          ? catalog.value.filter((model) => CURSOR_POOL_MODEL_IDS.has(model) !== paid).length
+          ? catalog.value.filter((id) => cursorBillingState(cursorBilling(id)) === billing).length
           : undefined;
         const modes = paid ? "enabled" : "disabled";
         const availability = count === undefined ? "model list unknown" : `${count}${paid ? " paid" : " base pool"} available`;
@@ -704,8 +714,11 @@ export const runDoctor = async (
   const keyRequiredProviders = new Set(runtimeProviders.filter(({ credential }) => withCredential(credential, pinNeedsKey)).map(({ id }) => id));
   const cursor = config.providers.cursor;
   const namedSources = new Set(Object.keys(config.modelRedirects).filter(source => !isReservedAnthropicName(source)));
+  // Auto mode is not credential evidence. Text doctor leaves its sign-in check to the request path.
+  const autoProviders = new Set((["gemini", "kimi", "cursor"] as const)
+    .filter(id => providerState(config.providers[id]).kind === "auto"));
   const agentFindings = checkAgentModels(fileTexts, table, providersWithCredentials,
-    cursor.optedIn && cursor.allowPaidModels, MODEL_REGISTRY, keyRequiredProviders, namedSources);
+    cursor.optedIn && cursor.allowPaidModels, MODEL_REGISTRY, keyRequiredProviders, namedSources, autoProviders);
   const findingTags = { fail: failStr("FAIL"), info: pc.dim("info") };
 
   // Label the first finding row; blank-label subsequent rows to avoid N identical "agent model:"
@@ -747,9 +760,19 @@ export const runDoctor = async (
         );
         break;
 
-      case "cursor_paid_model":
-        io.write(row(label, `${tag} ${where} is outside the Cursor base pool and can incur charges on your Cursor account`));
+      case "provider_auto": {
+        const { displayName } = providerConfigFor(config, finding.provider);
+        const pin = `${quotedLabel(finding.file)}: model ${quotedLabel(finding.model)}`;
+        io.write(row(label, `${tag} ${pin} uses your ${displayName} sign-in in auto mode. Set providers.${finding.provider}.enabled to false to turn it off.`));
         break;
+      }
+
+      case "cursor_paid_model": {
+        const note = finding.billing === "paid-only" ? "is outside the Cursor base pool and can incur charges on your Cursor account"
+          : "has no verified Cursor billing and cannot run";
+        io.write(row(label, `${tag} ${where} ${note}`));
+        break;
+      }
 
       case "preview_only":
         io.write(

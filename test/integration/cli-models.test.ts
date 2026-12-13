@@ -6,10 +6,35 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
+import { CURSOR_POOL_MODEL_IDS } from "../../src/cursor-models.js";
 import { runCli } from "../helpers/cached-cli-child.js";
 import { cliChildFolders, readExecLog, runCliChild } from "../helpers/cli-child.js";
+import { writeFakeCursorAgent } from "../helpers/cursor-fake-agent.js";
 
 describe("CLI models", () => {
+  for (const [mode, label] of [["auto", "auto (no block)"], ["off", "turned off (enabled: false)"]] as const) {
+    it(`reports ${mode} Cursor without a provider file call, command or host probe`, async (t) => {
+      const folders = await cliChildFolders();
+      t.after(() => rm(folders.home, { recursive: true, force: true }));
+      const binaryPath = join(folders.configHome, "agent");
+      await mkdir(folders.configHome);
+      await writeFile(binaryPath, "", { mode: 0o700 });
+      if (mode === "off") {
+        await writeFile(folders.configFile, JSON.stringify({ providers: { cursor: { enabled: false, binaryPath } } }));
+      }
+
+      const result = await runCliChild(folders, ["models"], {
+        env: { NO_COLOR: "1", PATH: folders.configHome }, recordFsUnder: folders.configHome, offlineDarwin: true,
+      });
+
+      assert.equal(result.code, 0, result.stderr);
+      assert.deepEqual(await readExecLog(folders), ["preload"]);
+      assert.deepEqual(result.stdout.split("\n").filter(line => line.startsWith("  cursor:<model-id>")), [
+        `  cursor:<model-id>  →  ${label}`,
+      ]);
+    });
+  }
+
   it("ends the list with the Together pass-through line and the configured output cap", async () => {
     const folders = await cliChildFolders();
     try {
@@ -88,10 +113,13 @@ describe("CLI models", () => {
 });
 
 describe("CLI models --schema-version 3 (route discovery)", () => {
-  it("lists only Codex model ids in the codex model list, never a Together catalog id", async () => {
+  it("TP-50 keeps the route discovery format and lists only Codex ids under codex", async () => {
     const result = await runCli(["models", "--schema-version", "3", "--client", "claude-code", "--json"]);
     assert.equal(result.exitCode, 0, result.stderr);
-    const parsed = JSON.parse(result.stdout) as { models: { codex: string[] } };
+    const parsed = z.looseObject({ models: z.strictObject({ codex: z.array(z.string()), claude: z.array(z.string()) }) })
+      .parse(JSON.parse(result.stdout));
+    assert.deepEqual(Object.keys(parsed).sort(), ["client", "kind", "lifecycle", "models", "profiles", "providers", "routes", "schemaVersion"]);
+    assert.equal(parsed["schemaVersion"], 3);
     assert.ok(parsed.models.codex.includes("gpt-6.2-sol"), "the codex list must still hold the Codex models");
     const togetherIds = [
       "Qwen/Qwen3.8-Flash", "deepseek-ai/DeepSeek-V4-Pro-0813", "deepseek-ai/DeepSeek-V4.1-Flash-1017",
@@ -99,6 +127,31 @@ describe("CLI models --schema-version 3 (route discovery)", () => {
     ];
     assert.deepEqual(parsed.models.codex.filter((id) => togetherIds.includes(id)), []);
   });
+});
+
+describe("CLI models --schema-version 4 (picker catalog)", () => {
+  it("TP-48 prints one compact line with only the picker contract", async () => {
+    const result = await runCli(["models", "--json", "--schema-version", "4"]);
+    assert.equal(result.exitCode, 0, result.stderr);
+    const parsed = z.object({ kind: z.literal("models"), schemaVersion: z.literal(4),
+      client: z.literal("claude-code"), families: z.array(z.record(z.string(), z.unknown())).nonempty(),
+    }).parse(JSON.parse(result.stdout));
+    assert.equal(result.stdout, `${JSON.stringify(JSON.parse(result.stdout))}\n`);
+    assert.doesNotMatch(result.stdout, /"(?:pins|billing|verified)":/);
+    for (const row of parsed.families) {
+      assert.deepEqual(Object.keys(row).sort(), ["aliases", "bareName", "contextWindow", "defaultEffort", "efforts",
+        "family", "modelLine", "picker", "provider", "resolvedId", "retired", "routable", "routedName"]);
+    }
+  });
+
+  for (const args of [[], ["--json", "--client", "codex"], ["--json", "--client", "all"]]) {
+    it(`TP-53 rejects schema 4 with ${args.join(" ") || "no JSON flag"}`, async () => {
+      const result = await runCli(["models", "--schema-version", "4", ...args]);
+      assert.equal(result.exitCode, 1);
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, /schema-version 4 requires models --json --schema-version 4 with client claude-code/);
+    });
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -125,7 +178,7 @@ describe("CLI models --json", () => {
     assert.equal(parsed["kind"], "models");
   });
 
-  it("A17 — keeps schema 1 and adds only the redirect and Cursor keys", async () => {
+  it("TP-50 keeps the schema 1 top-level and model row keys", async () => {
     const result = await runCli(["models", "--json"]);
     const parsed = z.record(z.string(), z.unknown()).parse(JSON.parse(result.stdout));
     assert.equal(parsed["schemaVersion"], 1);
@@ -134,16 +187,26 @@ describe("CLI models --json", () => {
       "models", "name", "providers", "schemaVersion", "subswitchVersion",
     ]);
     assert.deepEqual(parsed["modelRedirects"], []);
+    const rows = z.array(z.record(z.string(), z.unknown())).nonempty().parse(parsed["models"]);
+    const required = ["aliases", "id", "preview", "provider", "retired", "routable", "source"];
+    const optional = ["family", "gen", "reasoningEfforts"];
+    for (const row of rows) {
+      assert.deepEqual(Object.keys(row).filter(key => !optional.includes(key)).sort(), required);
+    }
+    assert.deepEqual(Object.keys(rows.find(row => row["id"] === "gpt-6.3-astra") ?? {}).sort(),
+      [...required, ...optional].sort());
   });
 
-  it("puts the same Claude Code contract in the all-client wrapper only", async () => {
+  it("TP-50 keeps schema 2 and puts the same Claude Code contract in the all-client wrapper", async () => {
     const direct = await runCli(["models", "--json"]);
     const all = await runCli(["models", "--json", "--client", "all"]);
     const codex = await runCli(["models", "--json", "--client", "codex"]);
     assert.equal(all.exitCode, 0);
     const codexJson = z.record(z.string(), z.unknown()).parse(JSON.parse(codex.stdout));
     assert.equal(codexJson["schemaVersion"], 2);
-    assert.ok(!Object.hasOwn(codexJson, "modelRedirects") && !Object.hasOwn(codexJson, "cursor"));
+    assert.deepEqual(Object.keys(codexJson).sort(), ["client", "enabled", "fallbackProvider", "kind", "models", "schemaVersion", "subswitchVersion"]);
+    const rows = z.array(z.record(z.string(), z.unknown())).nonempty().parse(codexJson["models"]);
+    for (const row of rows) assert.deepEqual(Object.keys(row).sort(), ["aliases", "id", "provider", "registered"]);
     assert.deepEqual(JSON.parse(all.stdout), {
       kind: "models", schemaVersion: 2, client: "all", clients: { "claude-code": JSON.parse(direct.stdout), codex: codexJson },
     });
@@ -206,12 +269,15 @@ describe("CLI models --json", () => {
     };
     const astra = parsed.models.find((model) => model.id === "gpt-6-astra");
     assert.ok(astra !== undefined, "models must include gpt-6-astra");
-    const latestAstra = parsed.models.find((model) => model.id === "gpt-6.2-astra");
+    const latestAstra = parsed.models.find((model) => model.id === "gpt-6.3-astra");
     assert.ok(
       latestAstra?.aliases?.some((alias) => alias.name === "astra"),
-      "gpt-6.2-astra must carry its derived 'astra' family alias",
+      "gpt-6.3-astra must carry its derived 'astra' family alias",
     );
     assert.equal(astra.aliases?.some((alias) => alias.name === "astra"), false);
+    assert.ok(latestAstra);
+    assert.deepEqual(Object.keys(latestAstra).sort(), Object.keys(astra).sort());
+    assert.equal(Object.hasOwn(latestAstra, "contextWindow"), false);
     // Keep the single-element generation tuple covered for the older exact ID.
     assert.deepEqual(astra.gen, [6], "gen for gpt-6-astra must be [6]");
     // The registry's narrowed effort vocabulary must reach the machine-readable registry:
@@ -228,7 +294,7 @@ describe("CLI models --json", () => {
     const parsed = JSON.parse(result.stdout) as {
       models: Array<{ id: string; gen?: number[]; aliases?: Array<{ name: string }>; reasoningEfforts?: string[] }>;
     };
-    for (const [id, family, gen] of [["gpt-6.2-sol", "sol", [6, 2]], ["gpt-6.2-astra", "astra", [6, 2]], ["gpt-6-luna", "luna", [6]]] as const) {
+    for (const [id, family, gen] of [["gpt-6.2-sol", "sol", [6, 2]], ["gpt-6.3-astra", "astra", [6, 3]], ["gpt-6-luna", "luna", [6]]] as const) {
       const model = parsed.models.find((m) => m.id === id);
       assert.ok(model !== undefined, `models must include ${id}`);
       assert.ok(model.aliases?.some((alias) => alias.name === family), `${id} must carry the derived '${family}' alias`);
@@ -389,15 +455,29 @@ describe("CLI models --json", () => {
       { source: "claude-sonnet-5-5", kind: "primary", claudeModel: null, enabled: true, triggers: ["limit"],
         targets: [], status: "invalid", reason: "provider_inactive" },
       { source: "claude-haiku-5-5", kind: "target", claudeModel: null, enabled: true, triggers: [],
-        targets: [{ provider: "codex", id: "gpt-6.2-astra", metered: false }], status: "on", reason: "ok" },
+        targets: [{ provider: "codex", id: "gpt-6.3-astra", metered: false }], status: "on", reason: "ok" },
       { source: "claude-opus-5-5", kind: "primary", claudeModel: null, enabled: true, triggers: ["limit"],
         targets: [{ provider: "together", id: "fixture/model", metered: true }, { provider: "codex", id: "gpt-6.2-sol", metered: false }],
         status: "on", reason: "ok" },
     ]);
     assert.deepEqual(parsed["cursor"], {
-      qualifier: "cursor:", active: false, allowPaidModels: true,
-      basePool: ["composer-2.5", "cursor-grok-4.5-high", "cursor-grok-4.6-high"],
+      qualifier: "cursor:", active: false, allowPaidModels: false,
+      basePool: [...CURSOR_POOL_MODEL_IDS],
     });
+  });
+
+  it("displays only verified Cursor CLI IDs under the correct billing group", async (t) => {
+    const folders = await cliChildFolders();
+    t.after(() => rm(folders.home, { recursive: true, force: true }));
+    const binaryPath = await writeFakeCursorAgent(folders.home, { models: { stdout: [
+      "Available models", "", "grok-4.7-high - Included", "claude-opus-5-5-high - Paid", "grok-4.7 - Version", "unknown-id - Unknown",
+      "", "Tip: Fixture catalog", "",
+    ].join("\n") } });
+    await writeFile(folders.configFile, JSON.stringify({ providers: { cursor: { binaryPath, allowPaidModels: true } } }));
+    const run = await runCliChild(folders, ["models"], { env: { NO_COLOR: "1", SUBSWITCH_TEST_CURSOR_FAKE: "1" } });
+    assert.equal(run.code, 0);
+    assert.match(run.stdout, /base pool: cursor:grok-4\.7-high; paid: cursor:claude-opus-5-5-high \(can incur charges\)/);
+    assert.doesNotMatch(run.stdout, /cursor:(?:unknown-id|grok-4\.7\b(?!-high))/);
   });
 
   it("P5 — reports the static Cursor policy without a process, credential read or network probe", async (t) => {
@@ -462,8 +542,8 @@ describe("CLI models --json", () => {
       ],
     });
     assert.deepEqual(parsed["cursor"], {
-      qualifier: "cursor:", active: true, allowPaidModels: true,
-      basePool: ["composer-2.5", "cursor-grok-4.5-high", "cursor-grok-4.6-high"],
+      qualifier: "cursor:", active: true, allowPaidModels: false,
+      basePool: [...CURSOR_POOL_MODEL_IDS],
     });
 
     // Doctor uses the same config and exercises all three recorders.

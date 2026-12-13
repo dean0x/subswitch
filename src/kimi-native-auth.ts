@@ -66,6 +66,7 @@ const KEEP_VALID_BEARER: ReadonlySet<KimiErrorCode> = new Set<KimiErrorCode>([
 
 export interface KimiAuthDeps {
   readonly store: KimiNativeStore;
+  readonly loginCommand: string;
   /** The token URL of the Kimi config block, vetted at load and at startup. */
   readonly oauthTokenUrl: string;
   readonly fetch: typeof fetch;
@@ -191,7 +192,7 @@ export const createKimiAuth = (deps: KimiAuthDeps): KimiAuth => {
   /** Log the fixed event of `code` with the code only, and give the fixed reply of `code`. */
   const failure = (code: KimiErrorCode, origin?: KimiErrorOrigin): Result<never, ProxyError> => {
     logger.log(levelOf(code), KIMI_ERRORS[code].event, { errorCode: code });
-    return err(toKimiProxyError(code, origin));
+    return err(toKimiProxyError(code, deps.loginCommand, origin));
   };
 
   /** Save a busy marker, so that the grant waits before its next request. */

@@ -6,31 +6,38 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { loadConfig } from "../../src/config.js";
 import { createCursorLegCore } from "../../src/cursor-leg.js";
+import type { CursorModelLookups } from "../../src/cursor-models.js";
 import type { WorkspaceDir } from "../../src/cursor-runner.js";
 import { err, ok } from "../../src/result.js";
+import { createCursorHandlerView } from "../../src/server.js";
 import type { ProviderHandler } from "../../src/provider-handler.js";
 import { assistant, init, result } from "../fixtures/cursor-events.js";
+import { signedInProcess } from "../helpers/cursor-fake-agent.js";
 
 const pool = "composer-2.5";
-const paid = "cursor-grok-4.7-high";
+const paid = "claude-opus-5-5-high";
 const chunkA = "a".repeat(200);
 const chunkB = "b".repeat(200);
 const chunkC = "c".repeat(200);
 
-function fixture(check: (signal?: AbortSignal) => Promise<void> = async () => {}) {
+function fixture(check: (signal?: AbortSignal) => Promise<void> = async () => {},
+  modelLookups?: CursorModelLookups) {
   const config = loadConfig({ configPath: "fixture.json", globalConfigPath: false, env: {},
     readFile: () => JSON.stringify({ providers: { cursor: { allowPaidModels: true,
       maxRunOutputTokens: 100, maxConcurrentRuns: 1, requestTimeoutMs: 3000 } } }) });
   assert.ok(config.ok);
   const workspace = { cwd: "/state/workspace", configDir: "/state/config" } as WorkspaceDir;
   const calls = { preflights: 0, admissions: 0, runs: 0, stops: 0 };
+  const logger = { log: () => {} };
   const core = createCursorLegCore({
     provider: config.value.config.providers.cursor,
     registry: {
       closed: false, registerLeg: () => { calls.admissions++; return ok(() => {}); },
       registerWorkspace: () => ok(undefined), adoptWorkspace: () => {}, removeWorkspace: async () => {},
     },
-    runner: { start: () => {
+    runner: { start: ({ kind }) => {
+      if (kind === "status") return ok(signedInProcess());
+      assert.equal(kind, "run");
       calls.runs++;
       return ok({
         stdin: new Writable({ write(_data, _encoding, done) { done(); } }),
@@ -45,10 +52,12 @@ function fixture(check: (signal?: AbortSignal) => Promise<void> = async () => {}
     conversations: { acquire: () => err("history_mismatch"), insert: async () => false },
     preflight: { check: async (signal) => { calls.preflights++; await check(signal); return ok(undefined); } },
     usage: { record: () => {} },
-    logger: { log: () => {} },
+    logger,
   });
-  const a = core.handlerFor({ allowPaidModels: true, maxRunOutputTokens: 100 });
-  const b = core.handlerFor({ allowPaidModels: false, maxRunOutputTokens: 50 });
+  const ready = Promise.resolve(ok(core));
+  const state = { startup: () => ready, isClosing: () => false, close: async () => {} };
+  const a = createCursorHandlerView(state, { allowPaidModels: true, maxRunOutputTokens: 100 }, logger, modelLookups);
+  const b = createCursorHandlerView(state, { allowPaidModels: false, maxRunOutputTokens: 50 }, logger, modelLookups);
   return { a, b, calls };
 }
 
@@ -77,9 +86,23 @@ const capped = (text: string, output_tokens: number) => ({
 test("refuses a paid model only in the view with paid models off", async () => {
   const { a, b, calls } = fixture();
   assert.deepEqual(await post(b, paid), { status: 400, reply: refusal("invalid_request_error",
-    "This model is not in the Cursor base pool, and this config turns paid models off (providers.cursor.allowPaidModels is false).") });
+    "This model is not in the Cursor base pool. To use paid models, set providers.cursor.allowPaidModels to true.") });
   assert.equal(calls.runs, 0);
   assert.equal((await post(a, paid)).status, 200);
+  assert.equal(calls.runs, 1);
+});
+
+test("starts a run for verified included quota but never for an unverified or unknown ID", async () => {
+  const { a, b, calls } = fixture(undefined, {
+    version: () => undefined,
+    billing: (id) => {
+      if (id === "fixture-quota") return { billing: "included-quota", verified: true };
+      if (id === "fixture-unverified") return { billing: "paid-only", verified: false };
+      return undefined;
+    },
+  });
+  assert.equal((await post(b, "fixture-quota")).status, 200);
+  for (const id of ["fixture-unverified", "fixture-unknown"]) assert.equal((await post(a, id)).status, 400);
   assert.equal(calls.runs, 1);
 });
 

@@ -21,12 +21,13 @@ import {
   enumerateDestinations,
   isLoopbackHost,
   providerConfigFor,
+  providerState,
   userConfigPath,
   withCredential,
   type LoadConfigOptions,
   type RoutingDestination,
 } from "../../src/config.js";
-import { PROVIDER_IDS } from "../../src/models.js";
+import { buildRoutingTable, MODEL_REGISTRY, PROVIDER_IDS, resolveModel } from "../../src/models.js";
 import { keychainCredential } from "../fixtures/native-keychain.js";
 
 it("dispatches Keychain service, account, sign-in command and renewal mode to the native arm", () => {
@@ -46,6 +47,41 @@ const missingFile = (): never => {
   throw error;
 };
 
+for (const id of ["kimi", "cursor"] as const) {
+  it(`TP-126: ${id} uses an explicit off key, an empty block is on, and no block is auto`, () => {
+    for (const [block, state] of [[{ enabled: false }, "off"], [{}, "configured"], [undefined, "auto"]] as const) {
+      const loaded = loadConfig({ env: { SUBSWITCH_CONFIG: "/fixture/config.json" },
+        readFile: () => JSON.stringify({ providers: { [id]: block } }) });
+      assert.ok(loaded.ok, loaded.ok ? "" : loaded.error.message);
+      assert.equal(providerState(loaded.value.config.providers[id]).kind, state);
+      assert.equal(providerConfigFor(loaded.value.config, id).active, state === "configured");
+    }
+  });
+
+  it(`TP-127: refuses the ${id} off key from a project file`, () => {
+    const loaded = loadConfig({ cwd: "/project", globalConfigPath: "/user/config.json", env: {},
+      readFile: path => path === "/user/config.json" ? "{}" : JSON.stringify({ providers: { [id]: { enabled: false } } }) });
+    assert.ok(!loaded.ok);
+    assert.ok(loaded.error.message.includes(`providers.${id} not allowed in project configuration`));
+  });
+}
+
+it("TP-130: Together with no block stays off and reads no key on a direct route", async t => {
+  const loaded = loadConfig({ globalConfigPath: false, readFile: missingFile, env: {} });
+  assert.ok(loaded.ok);
+  const reads: string[] = [];
+  const result = buildTestDeps(loaded.value.config, { log: () => {} }, { refusedStoreCalls: reads });
+  assert.ok(result.ok);
+  t.after(result.value.shutdownProviders);
+  const req = new IncomingMessage(new Socket());
+  t.after(() => req.socket.destroy());
+  const res = new ServerResponse(req);
+  await result.value.providers.together.handleMessages(req, res, Buffer.alloc(0),
+    { model: "together:fixture/model", messages: [{ role: "user", content: "hello" }] }, "fixture/model");
+  assert.deepEqual(reads, []);
+  assert.equal(res.statusCode, 400);
+});
+
 describe("Cursor paid model default", () => {
   const loadCursor = (cursor: unknown) => loadConfig({
     configPath: "/fixture/selected/subswitch.json",
@@ -53,8 +89,14 @@ describe("Cursor paid model default", () => {
     readFile: () => JSON.stringify({ providers: { cursor } }),
   });
 
-  it("allows paid models for an empty Cursor block", () => {
+  it("accepts an empty Cursor block and defaults paid models to false", () => {
     const result = loadCursor({});
+    assert.ok(result.ok, result.ok ? "" : result.error.message);
+    assert.equal(result.value.config.providers.cursor.allowPaidModels, false);
+  });
+
+  it("keeps an explicit true", () => {
+    const result = loadCursor({ allowPaidModels: true });
     assert.ok(result.ok, result.ok ? "" : result.error.message);
     assert.equal(result.value.config.providers.cursor.allowPaidModels, true);
   });
@@ -179,7 +221,8 @@ describe("modelRedirects config sources", () => {
 
   for (const [source, target] of Object.entries({
     kimi: "kimi:k3.1-pro", "kimi-highspeed": "kimi:k3.1-pro-highspeed",
-    hydrogen: "gemini:gemini-4-hydrogen-high", neon: "gemini:gemini-4-neon-high", carbon: "gemini:gemini-4-carbon-high",
+    hydrogen: "gemini:gemini-4-hydrogen", neon: "gemini:gemini-4-neon", carbon: "gemini:gemini-4-carbon",
+    grok: "cursor:grok-4.7", composer: "cursor:composer-2.5",
   })) {
     it(`refuses a named redirect source that claims the ${source} family`, () => {
       const result = loadFiles({ [userPath]: { modelRedirects: {
@@ -445,7 +488,7 @@ describe("Kimi config block", () => {
   const loadUser = (user: unknown) => loadConfig({ cwd: "/fixture/project", globalConfigPath: "/fixture/user.json", env: {},
     readFile: (path) => path === "/fixture/user.json" ? JSON.stringify(user) : missingFile() });
 
-  it("defaults to the global region, its hosts and its Kimi CLI slot, turned off", () => {
+  it("TP-131: defaults to the global region, its hosts and its Kimi CLI slot in auto", () => {
     const result = loadConfig({ readFile: missingFile, env: {} });
     assert.ok(result.ok);
     const { kimi } = result.value.config.providers;
@@ -457,7 +500,7 @@ describe("Kimi config block", () => {
     assert.equal(result.value.configuredProviders.has("kimi"), false);
   });
 
-  it("takes the mainland-cn hosts and slot from the region table", () => {
+  it("TP-131: takes the mainland-cn hosts and slot from the region table", () => {
     const result = loadKimi({ region: "mainland-cn" });
     assert.ok(result.ok, !result.ok ? result.error.message : undefined);
     const { kimi } = result.value.config.providers;
@@ -485,7 +528,7 @@ describe("Kimi config block", () => {
     });
   }
 
-  it("turns the route on only when the block is in the user config or in SUBSWITCH_CONFIG", () => {
+  it("marks Kimi configured with a user or SUBSWITCH_CONFIG block", () => {
     const fromUser = loadUser({ providers: { kimi: {} } });
     assert.ok(fromUser.ok, !fromUser.ok ? fromUser.error.message : undefined);
     assert.equal(fromUser.value.config.providers.kimi.optedIn, true);
@@ -601,7 +644,7 @@ describe("Gemini config block", () => {
         ? JSON.stringify({ providers: { codex: { authFile: "/fixture/no-codex-auth" }, gemini } }) : missingFile() });
 
   it("refuses the whole project block even when empty or null", () => {
-    for (const gemini of [{}, null]) {
+    for (const gemini of [{}, null, { enabled: false }, { enabled: true }]) {
       const result = loadConfig({ cwd: "/fixture/project", globalConfigPath: false, env: {},
         readFile: () => JSON.stringify({ providers: { gemini } }) });
       assert.ok(!result.ok);
@@ -626,6 +669,8 @@ describe("Gemini config block", () => {
       [loadGemini(undefined, {}), false],
       [loadGemini({}, {}), true],
       [loadGemini({}), true],
+      [loadGemini({ enabled: true }), true],
+      [loadGemini({ enabled: false }), false],
     ] as const) {
       assert.ok(result.ok, !result.ok ? result.error.message : undefined);
       assert.equal(result.value.configuredProviders.has("gemini"), optedIn);
@@ -649,12 +694,17 @@ describe("Gemini config block", () => {
     }
   });
 
-  it("refuses a Gemini alias that would dispatch to a different provider", () => {
-    for (const aliases of [{ "fixture-pin": "k3" }, { k3: "fixture-target" }]) {
-      const result = loadGemini({ aliases });
-      assert.ok(!result.ok);
-      assert.match(result.error.message, /providers\.gemini\.aliases/);
-    }
+  it("loads and reports Gemini aliases that collide with a Codex registry ID (TP-117)", t => {
+    const result = loadGemini({ aliases: { "gpt-6.3-astra": "gemini-4-hydrogen-low", worker: "gpt-6.3-astra" } });
+    assert.ok(result.ok, result.ok ? "" : result.error.message);
+    const warnings: string[] = [], refusedStoreCalls: string[] = [];
+    const deps = buildTestDeps(result.value.config, { log: (level, event) => {
+      if (level === "warn") warnings.push(event);
+    } }, { refusedStoreCalls });
+    assert.ok(deps.ok);
+    t.after(deps.value.shutdownProviders);
+    assert.deepEqual(warnings.filter(event => event.startsWith("alias_")), ["alias_shadowed", "alias_shadowed"]);
+    assert.deepEqual(refusedStoreCalls, []);
   });
 
   it("carries aliases, timeouts and signature cache bounds through config load", () => {
@@ -682,8 +732,8 @@ describe("Gemini config block", () => {
   });
 
   it("reports the opt-in in health and refuses long Gemini qualifiers without a forward", async (t) => {
-    for (const active of [false, true]) {
-      const loaded = loadGemini(active ? {} : undefined);
+    for (const [settings, active, off] of [[undefined, false, false], [{}, true, false], [{ enabled: false }, false, true]] as const) {
+      const loaded = loadGemini(settings);
       assert.ok(loaded.ok);
       const deps = buildTestDeps(loaded.value.config, { log: () => {} });
       assert.ok(deps.ok);
@@ -707,18 +757,18 @@ describe("Gemini config block", () => {
         if (req.method === "GET") {
           assert.equal(res.statusCode, 200);
           const { providers } = JSON.parse(body) as { providers: { id: string; configured: boolean }[] };
-          assert.deepEqual(providers.find(({ id }) => id === "gemini"), { id: "gemini", configured: active, modelCount: 9 });
+          assert.deepEqual(providers.find(({ id }) => id === "gemini"), { id: "gemini", configured: active, modelCount: 12 });
         } else {
           assert.equal(res.statusCode, 400);
-          assert.match(body, active ? /Invalid model id after the gemini: qualifier/ : /Gemini is not turned on/);
+          assert.match(body, off ? /Gemini is not turned on/ : /Invalid model id after the gemini: qualifier/);
         }
       }
     }
   });
 
   it("gives a fixed local reply for both endpoints and agrees with doctor on opt-in", async (t) => {
-    for (const optedIn of [false, true]) {
-      const result = loadGemini(optedIn ? {} : undefined);
+    for (const [settings, optedIn, off] of [[undefined, false, false], [{}, true, false], [{ enabled: false }, false, true]] as const) {
+      const result = loadGemini(settings);
       assert.ok(result.ok, !result.ok ? result.error.message : undefined);
       const { config, configPath, fileFound, configuredProviders } = result.value;
       const refused: string[] = [];
@@ -732,10 +782,10 @@ describe("Gemini config block", () => {
         const end = t.mock.method(res, "end", () => res);
         if (endpoint === "messages") await handler.handleMessages(req, res, Buffer.alloc(0), {}, "fixture-target");
         else handler.handleCountTokens(req, res, Buffer.alloc(0));
-        assert.equal(res.statusCode, optedIn && endpoint === "count_tokens" ? 200 : 400);
+        assert.equal(res.statusCode, !off && endpoint === "count_tokens" ? 200 : 400);
         assert.equal(end.mock.callCount(), 1);
         const body = String(end.mock.calls[0]?.arguments[0]);
-        if (!optedIn) assert.match(body, /Gemini is not turned on/);
+        if (off) assert.match(body, /Gemini is not turned on/);
         else if (endpoint === "count_tokens") assert.deepEqual(JSON.parse(body), { input_tokens: 0 });
         else assert.doesNotMatch(body, /sign in/i);
       }
@@ -1602,10 +1652,14 @@ describe("detectUnknownProviderKeys", () => {
     assert.match(result.error.message, /codex/, "error must list the known provider ids");
   });
 
-  it("loadConfig still accepts a config whose only provider block is a known id", () => {
+  it("uses the user config value instead of the default Codex user agent (TP-41)", () => {
+    const homeDir = "/fixture/home";
+    const userPath = userConfigPath({}, homeDir);
     const result = loadConfig({
-      configPath: "x",
-      readFile: () => JSON.stringify({ providers: { codex: { userAgent: "ok/1.0" } } }),
+      cwd: "/fixture/project", homeDir, env: {},
+      readFile: (path) => path === userPath
+        ? JSON.stringify({ providers: { codex: { userAgent: "ok/1.0" } } })
+        : missingFile(),
     });
     assert.ok(result.ok, "the negative check must not reject a valid config");
     assert.equal(result.value.config.providers.codex.userAgent, "ok/1.0");
@@ -2037,6 +2091,128 @@ describe("isLoopbackHost — exact loopback forms only (ADR-009, PF-011)", () =>
     // The intent: allowInsecureBaseUrl opts out of the trusted-host NAME check only;
     // the SCHEME check via requireHttpsOrLoopback is a separate control.
     assert.ok(!result.ok, "http:// to a non-loopback host must still fail schema-level refinement even with allowInsecureBaseUrl");
+  });
+});
+
+describe("project alias overrides", () => {
+  const loadLayers = (user: unknown, aliases: Record<string, string>) => loadConfig({
+    cwd: "/fixture/project", globalConfigPath: "/fixture/user.json", env: {},
+    readFile: path => path === "/fixture/user.json"
+      ? (user === undefined ? missingFile() : JSON.stringify(user))
+      : JSON.stringify({ providers: { codex: { aliases } } }),
+  });
+  const resolve = (config: Parameters<typeof aliasesByProvider>[0], name: string) =>
+    resolveModel(buildRoutingTable(MODEL_REGISTRY, aliasesByProvider(config), { cursorFamilies: true }).table, name);
+
+  for (const { label, user } of [
+    { label: "an empty user file", user: {} },
+    { label: "no user file", user: undefined },
+  ]) {
+    it(`keeps a new project name for a Kimi model with ${label}`, () => {
+      const result = loadLayers(user, { fast: "k3.1-pro" });
+      assert.ok(result.ok);
+      const { config } = result.value;
+      assert.equal(config.rejectedProjectAliases, undefined);
+      assert.deepEqual(config.providers.codex.aliases, { fast: "k3.1-pro" });
+      assert.deepEqual(resolve(config, "fast"), resolve(config, "k3.1-pro"));
+      const route = resolve(config, "fast");
+      assert.equal(route.kind === "resolved" ? route.target.provider : route.kind, "kimi");
+    });
+
+    for (const name of ["composer", "grok", "sol", "astra", "gpt-6.2-sol", "codex:sol"]) {
+      it(`refuses a project alias named ${name} with ${label} and keeps its route`, () => {
+        const baseline = loadLayers(user, {});
+        assert.ok(baseline.ok);
+        const result = loadLayers(user, { [name]: "k3.1-pro", spare: "gpt-5.5" });
+        assert.ok(result.ok);
+        const { config } = result.value;
+        assert.deepEqual(config.rejectedProjectAliases, [name]);
+        assert.deepEqual(config.providers.codex.aliases, { spare: "gpt-5.5" });
+        assert.deepEqual(resolve(config, name), resolve(baseline.value.config, name));
+      });
+    }
+
+    for (const [name, target, provider] of [["sol", "gpt-6.1-sol", "codex"], ["kimi", "k3.1-pro-highspeed", "kimi"]] as const) {
+      it(`applies a same-provider override of the built-in name ${name} with ${label}`, () => {
+        const result = loadLayers(user, { [name]: target });
+        assert.ok(result.ok);
+        const { config } = result.value;
+        assert.equal(config.rejectedProjectAliases, undefined);
+        const route = resolve(config, name);
+        assert.deepEqual(route.kind === "resolved" ? [route.target.provider, route.target.id] : [route.kind], [provider, target]);
+      });
+    }
+  }
+
+  it("applies a same-provider override of a user alias", () => {
+    const user = { providers: { codex: { aliases: { work: "gpt-6.2-astra" } } } };
+    const result = loadLayers(user, { work: "gpt-5.5" });
+    assert.ok(result.ok);
+    const { config } = result.value;
+    assert.equal(config.rejectedProjectAliases, undefined);
+    assert.deepEqual(resolve(config, "work"), { kind: "resolved", target: { provider: "codex", id: "gpt-5.5" } });
+  });
+
+  it("refuses a project alias that changes the provider of a user alias", () => {
+    const user = { providers: { codex: { aliases: { work: "gpt-6.2-astra" } } } };
+    const result = loadLayers(user, { work: "k3.1-pro" });
+    assert.ok(result.ok);
+    const { config } = result.value;
+    assert.deepEqual(config.rejectedProjectAliases, ["work"]);
+    assert.deepEqual(config.providers.codex.aliases, user.providers.codex.aliases);
+    assert.deepEqual(resolve(config, "work"), { kind: "resolved", target: { provider: "codex", id: "gpt-6.2-astra", family: "astra" } });
+  });
+
+  it("preserves a Codex target name that a user alias adds", () => {
+    const user = { providers: { codex: { aliases: { worker: "fixture-preview" } } } };
+    const result = loadLayers(user, { worker: "gpt-5.5" });
+    assert.ok(result.ok);
+    const { config } = result.value;
+    assert.deepEqual(config.rejectedProjectAliases, ["worker"]);
+    for (const name of ["fixture-preview", "codex:fixture-preview"]) {
+      assert.deepEqual(resolve(config, name), { kind: "resolved", target: { provider: "codex", id: "fixture-preview" } });
+    }
+  });
+
+  it("preserves a target name when the relay also refuses its proposed replacement", () => {
+    const user = { providers: { codex: { aliases: { worker: "fixture-preview" } } } };
+    const result = loadLayers(user, { worker: "gpt-5.5", "fixture-preview": "composer" });
+    assert.ok(result.ok);
+    const { config } = result.value;
+    assert.deepEqual(config.rejectedProjectAliases, ["worker", "fixture-preview"]);
+    assert.deepEqual(config.providers.codex.aliases, user.providers.codex.aliases);
+  });
+
+  it("keeps a new project name for a Codex model", () => {
+    const result = loadLayers(undefined, { spare: "gpt-5.5" });
+    assert.ok(result.ok);
+    const { config } = result.value;
+    assert.equal(config.rejectedProjectAliases, undefined);
+    assert.deepEqual(resolve(config, "spare"), { kind: "resolved", target: { provider: "codex", id: "gpt-5.5" } });
+  });
+
+  it("keeps a user Gemini alias and retains other project aliases", () => {
+    const user = { providers: { gemini: { aliases: { work: "gemini-4-hydrogen-low" } } } };
+    const result = loadLayers(user, { work: "gpt-6.2-astra", spare: "gpt-5.5" });
+    assert.ok(result.ok);
+    assert.deepEqual(result.value.config.providers.gemini.aliases, user.providers.gemini.aliases);
+    assert.deepEqual(result.value.config.providers.codex.aliases, { spare: "gpt-5.5" });
+  });
+
+  it("keeps the user's Gemini-qualified route even when the project target is also Gemini", () => {
+    const user = { providers: { gemini: { aliases: { work: "gemini-4-hydrogen-low" } } } };
+    const result = loadLayers(user, { work: "gemini-4-carbon-low" });
+    assert.ok(result.ok);
+    assert.deepEqual(result.value.config.providers.codex.aliases, {});
+    assert.deepEqual(result.value.config.rejectedProjectAliases, ["work"]);
+  });
+
+  it("keeps the user Codex value when a project target would change its provider", () => {
+    const user = { providers: { codex: { aliases: { work: "gpt-6.2-astra", sol: "gpt-5.5" } } } };
+    const result = loadLayers(user, { work: "k3.1-pro", "codex:work": "k3.1-pro", sol: "gpt-6.1-sol" });
+    assert.ok(result.ok);
+    assert.deepEqual(result.value.config.providers.codex.aliases, { work: "gpt-6.2-astra", sol: "gpt-6.1-sol" });
+    assert.deepEqual(result.value.config.rejectedProjectAliases, ["work", "codex:work"]);
   });
 });
 

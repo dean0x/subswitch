@@ -3,6 +3,7 @@ export interface KimiModel {
   readonly id: string;
   readonly family?: string;
   readonly gen?: readonly number[];
+  readonly retired?: boolean;
   /** The effort values the model takes. Empty when the model has fixed thinking. */
   readonly reasoningEfforts: readonly string[];
 }
@@ -16,8 +17,9 @@ const ADJUSTABLE_EFFORTS = ["low", "high", "max"] as const;
 export const KIMI_MODELS: readonly KimiModel[] = [
   { id: "k3.1-pro", family: "kimi", gen: [3, 1], reasoningEfforts: ADJUSTABLE_EFFORTS },
   { id: "k3.1-pro-highspeed", family: "kimi-highspeed", gen: [3, 1], reasoningEfforts: ADJUSTABLE_EFFORTS },
-  { id: "k3", family: "kimi", gen: [3], reasoningEfforts: ADJUSTABLE_EFFORTS },
-  { id: "k3-256k", reasoningEfforts: ADJUSTABLE_EFFORTS },
+  // https://www.kimi.com/code/docs/en/kimi-code/models.html (checked 2026-12-12): both leave the plan on 2026-12-18.
+  { id: "k3", family: "kimi", gen: [3], reasoningEfforts: ADJUSTABLE_EFFORTS, retired: true },
+  { id: "k3-256k", reasoningEfforts: ADJUSTABLE_EFFORTS, retired: true },
   { id: "kimi-for-coding", reasoningEfforts: ADJUSTABLE_EFFORTS },
   // The Highspeed coding model has fixed thinking, not an adjustable effort.
   { id: "kimi-for-coding-highspeed", reasoningEfforts: [] },

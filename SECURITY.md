@@ -27,9 +27,9 @@ update to the newest commit before reporting.
 
 subswitch is a **loopback-only development proxy**. Its intended clients are the developer's own tools on the same machine.
 It connects Claude Code to `api.anthropic.com` and the Codex backend.
-It uses the paid Together AI API for requests that name a Together model and for active redirects to Together.
-The Kimi coding API requires a `providers.kimi` block. The relay's HTTP upstreams use TLS.
-The Cursor route requires a `providers.cursor` block and uses the signed-in Cursor CLI.
+Direct Together AI requests require a `providers.together` block. An active metered redirect permits Together only for that rule.
+Gemini, global Kimi, and Cursor can serve direct requests without provider blocks.
+The relay's HTTP upstreams use TLS. Cursor uses the signed-in Cursor CLI.
 
 Defense-in-depth controls built into the proxy:
 
@@ -146,7 +146,7 @@ See [production acceptance](e2e/gates/production-parity.md).
 ## Together AI API key
 
 The Together AI route is the only paid API-key destination. Together bills each request per
-token to the user's own API key. A request that names a Together model can use the key.
+token to the user's own API key. Direct requests need a `providers.together` block, even when the key is available.
 A Together model name can use the `together:<model-id>` form. It can also be one of the
 six registered ids: `Qwen/Qwen3.8-Flash`, `deepseek-ai/DeepSeek-V4-Pro-0813`,
 `deepseek-ai/DeepSeek-V4.1-Flash-1017`, `zai-org/GLM-5.3`, `zai-org/GLM-5.3-Flash` and
@@ -161,9 +161,8 @@ configured behavior; a live check against the Together API is not done yet
 runs, the prices, the image support and the max output of the six registered models are
 UNCONFIRMED.
 
-**Local spend exposure.** SubSwitch listens on loopback and has no local token. Any
-local process on the machine can send a Together request to the proxy, and
-SubSwitch sends it to Together with the key. The `Host`/`Origin` gate stops web
+**Local spend exposure.** SubSwitch listens on loopback and has no local token.
+With a usable key, any local process can use the Together routes that you enable. The `Host`/`Origin` gate stops web
 pages, not local processes. Use a small prepaid Together balance with auto-recharge off.
 When you do not use Together, stop the relay. For the login service, use `subswitch service uninstall`.
 
@@ -207,10 +206,12 @@ from the user configuration or an explicit `SUBSWITCH_CONFIG` file.
 A project `subswitch.config.json` that sets either key fails at load, even with `{}` or `null`.
 A workspace file can name a Together model in a project `.claude/agents/*.md` file
 or a project Claude Code settings file. The name can be a `together:` name, or the id or
-family name of a registered Together model. When a key is available, those requests spend the
-user's Together balance and send the conversation to Together. Check a cloned repository
-for such names. `subswitch doctor` lists a Together agent pin only when no usable key is
-found. The startup host check accepts `https://api.together.ai/v1` by default. With
+family name of a registered Together model. With the provider block and a usable key, those requests spend the user's Together balance.
+They also send the conversation to Together. Check the agent files and settings in a
+cloned repository for Together, Gemini, Kimi, and Cursor model names. Text
+`subswitch doctor` lists agent pins that use your Gemini, Kimi, or Cursor sign-in in
+auto mode. It lists a Together agent pin only when it finds no usable key.
+The startup host check accepts `https://api.together.ai/v1` by default. With
 `providers.together.allowInsecureBaseUrl: true` it also accepts `api-inference.together.ai`
 and `us-api.together.ai`, and no other host; `api.together.xyz` is refused. Loopback
 is accepted for tests. A refused host prevents relay startup.
@@ -222,10 +223,10 @@ reasoning stays in bounded process memory and is never sent to the client.
 
 ## Kimi sign-in
 
-The Kimi route is off by default. SubSwitch reads no Kimi file and sends nothing to Kimi
-unless the user configuration has a `providers.kimi` block. Claude Code is the only
-supported client for this route. This section describes the configured behavior; the
-tests use simulated Kimi servers. One capped live check against Kimi ran on 2026-11-29.
+Without a `providers.kimi` block, a Kimi request uses the global sign-in.
+Set `providers.kimi.enabled: false` to turn the route off. Mainland China requires the user config block.
+Claude Code is the only supported client for this route. The tests use simulated Kimi servers.
+The [Kimi model notes](README.md#kimi-models) describe the live checks.
 The README [Known limitations](README.md#known-limitations) section gives its result.
 
 **Sign-in file.** The user signs in with `kimi login` in their own Terminal. SubSwitch
@@ -257,8 +258,7 @@ hosts or select another sign-in file. The region selects the hosts from a fixed 
 A host, port or file name that does not match the region fails at load, and the block
 has no opt-in for other hosts. A loopback URL passes the config load but prevents relay startup.
 
-**No fallback.** A Kimi failure gives a fixed local error. The request does not go to
-Anthropic or to another provider.
+**Fallback.** A missing or expired Kimi sign-in gives a local error. Only a model call that returns HTTP 401 can qualify for a configured [`authFallbacks` switch](README.md#switch-to-claude-when-a-provider-sign-in-fails).
 
 **Local access and data.** Any local process can send Kimi requests through the proxy,
 and they use the user's Kimi plan. Each Kimi request sends the conversation to Kimi,
@@ -268,12 +268,13 @@ client.
 
 ## Cursor CLI sign-in
 
-The Cursor route is off by default. The whole `providers.cursor` block loads only from
-user config or a file that `SUBSWITCH_CONFIG` names. SubSwitch does not start the CLI
-without the block. The CLI uses your Cursor sign-in. SubSwitch does not read or renew it.
+Cursor uses auto mode without a block. The whole `providers.cursor` block loads only from
+user config or a file that `SUBSWITCH_CONFIG` names. Set `providers.cursor.enabled: false` to turn the route off.
+The relay starts Cursor only for a valid Cursor Messages request that passes the model and billing checks.
+Each turn checks sign-in status before the prompt. The CLI uses your sign-in. SubSwitch does not read or renew it.
 
 **Local access and data.** Any local process that can reach the relay can use the route.
-Models outside the base pool can incur charges. `providers.cursor.allowPaidModels` is `true` by default. Set it to `false` to refuse them locally.
+Paid models need `providers.cursor.allowPaidModels: true`. Subswitch always refuses unknown or unverified models.
 The CLI sends prompts, system text, tool definitions, and tool results to Cursor.
 The CLI controls which local files it sends to Cursor. SubSwitch cannot prevent the CLI
 from sending files that your account can read.

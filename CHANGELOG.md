@@ -8,6 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Set `providers.cursor.aliases` to add names under `cursor:`. Alias edits apply at reload.
+- `subswitch models --json --schema-version 4` emits a Claude Code picker catalog without provider checks.
+- Relay health reports `inFlight`, the count of active requests outside `/__subswitch/`.
+  A 0.14.0 CLI cannot verify or stop a 0.15.0 relay.
+- The relay logs `model_unresolved` when it sends an undeclared, non-reserved model ID to Anthropic.
 - Six registered Together models: Qwen3.8 Flash (`Qwen/Qwen3.8-Flash`), DeepSeek V4
   Pro (`deepseek-ai/DeepSeek-V4-Pro-0813`), DeepSeek V4.1 Flash
   (`deepseek-ai/DeepSeek-V4.1-Flash-1017`), GLM-5.3 (`zai-org/GLM-5.3`), GLM-5.3 Flash
@@ -33,11 +38,52 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `authFallbacks` can switch to Claude only after a model call returns HTTP 401. Cursor never switches.
+  A missing or expired sign-in gives local sign-in instructions.
+- Gemini, global Kimi, and Cursor accept direct requests without a provider block.
+  Set `enabled: false` in the provider block to turn off the route. An auto model can be an `authFallbacks` source.
+  Mainland China Kimi still requires a provider block.
+  Older relays reject the three new `enabled` keys and `providers.cursor.aliases`.
+- A `together:` request now needs the `providers.together` block. Without it, the relay answers 400 and reads no key.
+  Add `"providers": { "together": {} }` to your user config to enable direct Together requests.
+  The previous release accepted these requests without the block.
+- Sign in again to let the next request use the new sign-in without a relay restart.
+  Gemini account blocks and persistent Keychain refusals still require a restart.
+
+- Gemini `hydrogen`, `neon` and `carbon` accept `output_config.effort`. Each tier
+  defaults to `high`. Exact effort IDs keep their wire behavior.
+- The model list marks `k3` and `k3-256k` retired. Exact pins still go to Kimi.
+  The `kimi` family selects `k3.1-pro`.
+- `astra` and `codex:astra` select `gpt-6.3-astra`. Older Astra IDs remain exact pins.
+  Unregistered Codex IDs accept the five shared efforts.
+- The Codex leg sends `codex_cli_rs/0.177.3` by default. A `providers.codex.userAgent` value still takes precedence.
+
+- Cursor permits only verified base-pool models by default. The pool has Composer and Grok.
+  Set `providers.cursor.allowPaidModels` to `true` to permit verified paid models.
+  Unknown or unverified models always get a local 400.
+- Cursor starts on the first valid Cursor Messages request that passes the model and billing checks.
+  It checks sign-in status before each prompt. Token counts do not start Cursor.
+- Bare `grok` and `composer` route to Cursor unless a user alias takes priority.
+  Bare `astra` stays on Codex. Bare `carbon` and `neon` stay on Gemini.
+- `cursor:grok` selects the latest included Grok version. Set `output_config.effort`
+  to choose an effort. Exact effort IDs still use the same CLI IDs.
+  Start a fresh chat if an effort change selects a different CLI ID.
 - `subswitch models` shows the six Together models, then the `together:<model-id>`
   pass-through line with the output cap.
 - A `providers.together.aliases` target must be one of the six registered Together
   model ids. Any other target gets an `alias_rejected` warning.
+- A project alias with a new name still applies to a model of any provider. If the provider
+  stays the same, a project alias can also override a user alias or a built-in name. If a
+  project alias would change the provider of an existing name (for example `composer` or
+  `grok`), the relay drops it at load or reload and reports `alias_rejected`. To keep the
+  alias, rename it, or move it to the user config.
+- The relay logs `alias_shadowed` for alias collisions with exact IDs or Cursor families.
 - Together ids no longer show in the Codex model lists.
+
+### Removed
+
+- The `auth_fallback` log reasons `credential_missing` and `credential_expired` are removed.
+  The only reason is `upstream_auth`.
 
 ## [0.14.0] - 2026-12-08
 

@@ -8,7 +8,7 @@ import * as events from "../../src/provider-events.js";
 // Pin the client and log contract independently of the provider table.
 type ErrorRow = readonly [status: number, type: AnthropicErrorType, text: string, event: string];
 const EXPECTED = {
-  not_in_pool: [400, "invalid_request_error", "This model is not in the Cursor base pool, and this config turns paid models off (providers.cursor.allowPaidModels is false).", "cursor_model_not_in_pool"],
+  not_in_pool: [400, "invalid_request_error", "This model is not in the Cursor base pool. To use paid models, set providers.cursor.allowPaidModels to true.", "cursor_model_not_in_pool"],
   bad_id: [400, "invalid_request_error", "The cursor: qualifier must name a valid Cursor model ID.", "cursor_bad_model_id"],
   binary_missing: [503, "api_error", "Subswitch could not find a usable Cursor CLI binary.", "cursor_binary_missing"],
   history_mismatch: [400, "invalid_request_error", "The conversation history does not match an active Cursor session. Start a new session, or use /compact.", "cursor_history_mismatch"],
@@ -20,9 +20,13 @@ const EXPECTED = {
   concurrent_runs_exceeded: [429, "rate_limit_error", "Cursor CLI has reached the providers.cursor.maxConcurrentRuns limit.", "cursor_concurrent_runs_exceeded"],
   conversation_tokens_exceeded: [400, "invalid_request_error", "The Cursor session exceeds providers.cursor.maxConversationTokens. Start a new session, or use /compact.", "cursor_conversation_tokens_exceeded"],
   unknown_model: [400, "invalid_request_error", "Cursor CLI does not know this model.", "cursor_unknown_model"],
-  run_failed: [502, "api_error", "Cursor CLI run failed", "cursor_run_failed"],
+  run_failed: [502, "api_error", "Cursor CLI run failed. Cursor can refuse a run, for example at a usage limit. Check your Cursor account.", "cursor_run_failed"],
   timeout: [504, "api_error", "Cursor CLI timed out.", "cursor_timeout"],
-  sign_in_source: [401, "authentication_error", "Cursor CLI did not use a Cursor sign-in. Sign in to Cursor CLI and retry.", "cursor_sign_in_source"],
+  startup_timeout: [504, "api_error", "Subswitch timed out while it prepared Cursor. Subswitch tries the start again on the next valid request after 30 seconds.", "cursor_startup_timeout"],
+  signed_out: [401, "authentication_error", "The Cursor sign-in is absent. Run `agent login` in your own Terminal.", "cursor_signed_out"],
+  sign_in_unknown: [503, "api_error", "Subswitch could not verify the Cursor sign-in.", "cursor_sign_in_unknown"],
+  sign_in_source: [401, "authentication_error", "Cursor CLI did not use a Cursor sign-in. Run `agent login` in your own Terminal.", "cursor_sign_in_source"],
+  sign_in_failed: [401, "authentication_error", "The Cursor sign-in is absent or expired. Run `agent login` in your own Terminal.", "cursor_sign_in_failed"],
   tool_not_allowed: [502, "api_error", "Cursor CLI tried to use a tool outside the allowed set.", "cursor_tool_not_allowed"],
   builtin_result_not_denied: [502, "api_error", "Cursor CLI returned an unexpected built-in tool result.", "cursor_builtin_result_not_denied"],
   denied_builtin_limit: [502, "api_error", "Cursor CLI stopped after 8 denied built-in tool attempts.", "cursor_denied_builtin_limit"],

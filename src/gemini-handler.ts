@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { estimateTokens } from "./codex-request.js";
 import { aggregateFrames } from "./codex-response.js";
-import type { GeminiProviderConfig } from "./config.js";
+import { providerState, type GeminiProviderConfig } from "./config.js";
 import { deriveConversationKey } from "./conversation-key.js";
 import { createGeminiBootstrap, type GeminiBootstrapDeps, type GeminiProject } from "./gemini-bootstrap.js";
 import { GEMINI_USER_AGENT } from "./gemini-constants.js";
 import { GEMINI_ERRORS, geminiPrepareErrorCodes, readGeminiHttpReason, renderGeminiRunnerError, renderGeminiUpstreamError, toGeminiProxyError, type GeminiErrorCode } from "./gemini-errors.js";
+import { resolveGeminiEffort } from "./gemini-models.js";
 import { buildGeminiRequest, parseGeminiInput } from "./gemini-request.js";
 import { createGeminiSseTranslator } from "./gemini-response.js";
 import type { Logger } from "./logger.js";
@@ -60,7 +61,7 @@ const fixedRunnerLogger = (logger: Logger): Logger => ({
 
 export const createGeminiHandler = (deps: GeminiHandlerDeps): ProviderHandler => {
   const { provider, auth, logger, signatures, accountBlock, fetchImpl } = deps;
-  if (!provider.optedIn) return notOptedInHandler("Gemini", "gemini");
+  if (!providerState(provider).requestable) return notOptedInHandler("Gemini", "gemini");
   const bootstrap = createGeminiBootstrap(deps);
   const runnerLogger = fixedRunnerLogger(logger);
   const url = `${provider.baseUrl.replace(/\/+$/, "")}/v1internal:streamGenerateContent?alt=sse`;
@@ -79,7 +80,11 @@ export const createGeminiHandler = (deps: GeminiHandlerDeps): ProviderHandler =>
       };
       const parsed = parseGeminiInput(parsedBody);
       if (!parsed.ok) { refuse(parsed.error); return; }
-      const request = { ...parsed.value, model };
+      const wire = resolveGeminiEffort(model, parsed.value.output_config?.effort);
+      if (wire.dropped !== undefined) {
+        logger.log("warn", "unsupported_effort_dropped", { provider: "gemini", effort: wire.dropped });
+      }
+      const request = { ...parsed.value, model: wire.id };
       const conversationKey = deriveConversationKey(request);
       // A pure preflight must succeed before the runner loads credentials.
       const translated = buildGeminiRequest(request, { signatures, ...(conversationKey === undefined ? {} : { conversationKey }) });

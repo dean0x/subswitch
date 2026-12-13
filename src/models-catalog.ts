@@ -1,0 +1,113 @@
+import { aliasesByProvider, enumerateDestinations, providerState, type Config } from "./config.js";
+import { CURSOR_FAMILIES, CURSOR_FAMILY_WINNERS, CURSOR_MODEL_QUALIFIER, cursorBilling,
+  resolveCursorModelId, type CursorVersion } from "./cursor-models.js";
+import { EFFORTS, type Effort } from "./effort.js";
+import { GEMINI_TIERS } from "./gemini-models.js";
+import { MODEL_REGISTRY, buildModelRows, buildRoutingTable, reasoningEffortsForModel, resolveModel,
+  selectFamilyWinners, type AliasEntry, type ModelEntry, type ProviderId, type RoutingTable } from "./models.js";
+import { TOGETHER_MODELS } from "./together-models.js";
+import { SUBSWITCH_VERSION } from "./version.js";
+
+interface PickerRow {
+  readonly provider: ProviderId;
+  readonly family: string | null;
+  readonly bareName: string | null;
+  readonly routedName: string;
+  readonly modelLine: string;
+  readonly resolvedId: string;
+  readonly efforts: readonly Effort[];
+  readonly defaultEffort: Effort | null;
+  readonly contextWindow: number | null;
+  readonly aliases: readonly AliasEntry[];
+  readonly routable: boolean;
+  readonly retired: boolean;
+  readonly picker: boolean;
+}
+
+const { byProvider } = selectFamilyWinners(MODEL_REGISTRY);
+const registryRows = MODEL_REGISTRY.filter(({ provider, family, id }) =>
+  family === undefined || (byProvider.get(provider)?.get(family)?.id ?? id) === id,
+);
+const registryIds = new Set(MODEL_REGISTRY.map(({ provider, id }) => `${provider}:${id}`));
+const togetherWindows = new Map(TOGETHER_MODELS.map(({ id, contextWindow }) => [id, contextWindow]));
+const geminiTiers = new Map(GEMINI_TIERS.map(tier => [tier.id, tier]));
+const cursorIds = new Set(CURSOR_FAMILIES.map(({ id }) => id));
+
+const cursorRows = new Map<string, CursorVersion>();
+for (const row of CURSOR_FAMILIES) {
+  // A family with no pool winner stays visible, but it has no routable family alias.
+  if (!cursorRows.has(row.family)) cursorRows.set(row.family, CURSOR_FAMILY_WINNERS.get(row.family) ?? row);
+}
+
+const knownCursorId = (id: string): boolean => cursorIds.has(id) || cursorBilling(id) !== undefined;
+
+const registryRow = (entry: ModelEntry, table: RoutingTable, aliases: readonly AliasEntry[]): PickerRow => {
+  const { family, provider, id } = entry;
+  const name = family ?? id;
+  const qualified = `${provider}:${name}`;
+  const bare = resolveModel(table, name);
+  const bareName = bare.kind === "resolved" && bare.target.provider === provider &&
+    registryIds.has(`${provider}:${bare.target.id}`) ? name : null;
+  const route = resolveModel(table, qualified);
+  const routedName = route.kind === "resolved" && route.target.provider === provider && route.target.id === id
+    ? qualified : `${provider}:${id}`;
+  const geminiTier = geminiTiers.get(id);
+  const accepted = provider === "codex" ? reasoningEffortsForModel(MODEL_REGISTRY, id) : (entry.reasoningEfforts ?? []);
+  const retired = entry.retired === true;
+  return {
+    provider, family: family ?? null, bareName, routedName, modelLine: bareName ?? routedName, resolvedId: id,
+    efforts: provider === "kimi" ? [] : EFFORTS.filter(effort => accepted.includes(effort)),
+    defaultEffort: geminiTier === undefined ? null : "high",
+    contextWindow: entry.contextWindow ?? togetherWindows.get(id) ?? null,
+    aliases, routable: !retired, retired, picker: family !== undefined && !retired && entry.preview !== true,
+  };
+};
+
+const cursorRow = (entry: CursorVersion, table: RoutingTable, configAliases: readonly AliasEntry[]): PickerRow => {
+  const { family, id } = entry;
+  const bare = resolveModel(table, family);
+  const bareName = bare.kind === "resolved" && bare.target.provider === "cursor" ? family : null;
+  const routedName = `${CURSOR_MODEL_QUALIFIER}${family}`;
+  const routable = CURSOR_FAMILY_WINNERS.has(family);
+  const aliases: readonly AliasEntry[] = bareName === null ? configAliases : [...configAliases, { name: bareName, source: "derived" }];
+  return {
+    provider: "cursor", family, bareName, routedName, modelLine: bareName ?? routedName, resolvedId: id,
+    efforts: EFFORTS.filter(effort => entry.efforts[effort] !== undefined), defaultEffort: entry.defaultEffort,
+    contextWindow: entry.contextWindow, aliases, routable, retired: false, picker: routable,
+  };
+};
+
+/** Report compiled capabilities and config declarations without probes or credentials. */
+export const buildPickerCatalog = (config: Config) => {
+  const aliases = aliasesByProvider(config);
+  const { table, danglingAliases } = buildRoutingTable(MODEL_REGISTRY, aliases, { cursorFamilies: true });
+  const byId = new Map(buildModelRows(MODEL_REGISTRY, aliases).map(row => [`${row.provider}:${row.id}`, row.aliases]));
+  const cursorAliases = new Map<string, AliasEntry[]>();
+  const danglingCursorAliases: (typeof danglingAliases)[number][] = [];
+  for (const [alias, target] of table.cursorAliases) {
+    const id = resolveCursorModelId(target);
+    if (!knownCursorId(id)) {
+      danglingCursorAliases.push({ alias, target, provider: "cursor" });
+      continue;
+    }
+    const entry: AliasEntry = { name: alias, source: "config" };
+    const list = cursorAliases.get(id);
+    if (list === undefined) cursorAliases.set(id, [entry]);
+    else list.push(entry);
+  }
+  const providers = enumerateDestinations(config).filter(row => row.routing === "registry").map(({ id }) => {
+    const qualifier = `${id}:`;
+    if (id === "codex") return { id, qualifier, enabled: true };
+    if (id === "together") return { id, qualifier, enabled: config.providers.together.optedIn };
+    return { id, qualifier, enabled: providerState(config.providers[id]).requestable,
+      ...(id === "cursor" ? { allowPaidModels: config.providers.cursor.allowPaidModels } : {}) };
+  });
+  return {
+    kind: "models", schemaVersion: 4, subswitchVersion: SUBSWITCH_VERSION, client: "claude-code", providers,
+    families: [
+      ...registryRows.map(row => registryRow(row, table, byId.get(`${row.provider}:${row.id}`) ?? [])),
+      ...[...cursorRows.values()].map(row => cursorRow(row, table, cursorAliases.get(row.id) ?? [])),
+    ],
+    danglingAliases: [...danglingAliases, ...danglingCursorAliases],
+  } as const;
+};

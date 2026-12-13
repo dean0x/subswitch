@@ -1,0 +1,109 @@
+import assert from "node:assert/strict";
+import { mkdir, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { it } from "node:test";
+import { z } from "zod";
+import { runCli } from "../helpers/cached-cli-child.js";
+import { cliChildFolders, readExecLog, runCliChild, type CliChildFolders } from "../helpers/cli-child.js";
+import { writeFakeCursorAgent } from "../helpers/cursor-fake-agent.js";
+
+const args = ["models", "--json", "--schema-version", "4"];
+const row = z.object({
+  provider: z.string(), family: z.string().nullable(), bareName: z.string().nullable(),
+  routedName: z.string(), modelLine: z.string().min(1), resolvedId: z.string(),
+  efforts: z.array(z.string()), defaultEffort: z.string().nullable(), contextWindow: z.number().nullable(),
+  routable: z.boolean(), picker: z.boolean(),
+}).passthrough();
+const schema = z.object({ families: z.array(row).nonempty(), danglingAliases: z.array(z.unknown()) }).passthrough();
+const catalog = async (folders?: CliChildFolders) => {
+  const result = await runCli(args, folders === undefined ? {} : { folders });
+  assert.equal(result.exitCode, 0, result.stderr);
+  return schema.parse(JSON.parse(result.stdout));
+};
+
+it("TP-49 reads no credential, makes no network call and starts no Cursor process", async t => {
+  const folders = await cliChildFolders();
+  t.after(() => rm(folders.home, { recursive: true, force: true }));
+  const watch = folders.configHome;
+  await mkdir(join(watch, "credentials"), { recursive: true, mode: 0o700 });
+  const configPath = join(watch, "config.json");
+  const authFile = join(watch, "auth.json");
+  const kimiFile = join(watch, "credentials", "kimi-code.json");
+  await writeFile(authFile, "{}", { mode: 0o600 });
+  await writeFile(kimiFile, "{}", { mode: 0o600 });
+  const binaryPath = await writeFakeCursorAgent(folders.home, { models: { stdout: "grok-4.7-high - Fixture\n" } });
+  await writeFile(configPath, JSON.stringify({ providers: {
+    codex: { authFile }, kimi: { authFile: kimiFile, region: "mainland-cn" }, gemini: {}, cursor: { binaryPath },
+  } }));
+  const options = { env: { SUBSWITCH_CONFIG: configPath, SUBSWITCH_TEST_FS_SYNC_READS: "1",
+    SUBSWITCH_TEST_DOCTOR_JSON: "darwin", SUBSWITCH_TEST_CURSOR_FAKE: "1" }, recordFsUnder: watch, offlineDarwin: true };
+
+  const result = await runCliChild(folders, args, options);
+  assert.equal(result.code, 0, result.stderr);
+  const calls = await readExecLog(folders);
+  assert.ok(calls.includes(`fs.readSync ${configPath}`), "The same invocation must record the config read");
+  assert.deepEqual(calls.filter(call => !call.endsWith(` ${configPath}`)), ["preload"]);
+
+  await runCliChild(folders, ["doctor"], options);
+  const control = await readExecLog(folders);
+  assert.ok(control.includes(`fs/promises.readFile ${authFile}`));
+  assert.ok(control.includes(`fs/promises.open ${kimiFile}`));
+  assert.ok(control.some(call => call === "tls.connect" || call === "network connect"));
+  assert.ok(control.includes(`allowed spawn ${binaryPath}`));
+});
+
+it("TP-51 keeps an unknown project alias only in danglingAliases and preserves compiled capabilities", async t => {
+  const folders = await cliChildFolders();
+  t.after(() => rm(folders.home, { recursive: true, force: true }));
+  await writeFile(join(folders.home, "subswitch.config.json"), JSON.stringify({ providers: { codex: { aliases: {
+    astra: "fixture-future-id",
+  } } } }));
+  const baseline = await catalog();
+  const configured = await catalog(folders);
+
+  assert.deepEqual(configured.danglingAliases, [{ alias: "astra", target: "fixture-future-id", provider: "codex" }]);
+  assert.doesNotMatch(JSON.stringify(configured.families), /fixture-future-id/);
+  const astra = configured.families.find(entry => entry.provider === "codex" && entry.family === "astra");
+  assert.equal(astra?.modelLine, "codex:gpt-6.3-astra");
+  const capabilities = ({ resolvedId, routable, contextWindow }: z.infer<typeof row>) => ({ resolvedId, routable, contextWindow });
+  assert.deepEqual(configured.families.map(capabilities), baseline.families.map(capabilities));
+});
+
+it("TP-52 gives Kimi no effort before capture and exposes bare Cursor pool families", async () => {
+  const { families } = await catalog();
+  const kimi = families.filter(entry => entry.provider === "kimi");
+  assert.deepEqual(kimi.map(entry => entry.resolvedId).sort(), ["k3-256k", "k3.1-pro", "k3.1-pro-highspeed",
+    "kimi-for-coding", "kimi-for-coding-highspeed"]);
+  for (const entry of kimi) assert.deepEqual([entry.efforts, entry.defaultEffort], [[], null]);
+  const cursor = families.filter(entry => entry.provider === "cursor");
+  assert.deepEqual(cursor.map(({ family, bareName }) => [family, bareName]), [
+    ["composer", "composer"], ["grok", "grok"], ["opus", null], ["sonnet", null], ["fable", null], ["haiku", null],
+    ["astra", null], ["carbon", null], ["neon", null],
+  ]);
+});
+
+it("TP-54 lists all six Together models without billing or verification fields", async () => {
+  const { families } = await catalog();
+  const together = families.filter(entry => entry.provider === "together");
+  assert.deepEqual(together.map(({ resolvedId, routedName, modelLine }) => [resolvedId, routedName, modelLine]), [
+    ["Qwen/Qwen3.8-Flash", "together:qwen3.8-flash", "qwen3.8-flash"],
+    ["deepseek-ai/DeepSeek-V4-Pro-0813", "together:deepseek-v4-pro", "deepseek-v4-pro"],
+    ["deepseek-ai/DeepSeek-V4.1-Flash-1017", "together:deepseek-v4.1-flash", "deepseek-v4.1-flash"],
+    ["zai-org/GLM-5.3", "together:glm-5.3", "glm-5.3"],
+    ["zai-org/GLM-5.3-Flash", "together:glm-5.3-flash", "glm-5.3-flash"],
+    ["moonshotai/Kimi-K3.1-Pro", "together:moonshotai/Kimi-K3.1-Pro", "moonshotai/Kimi-K3.1-Pro"],
+  ]);
+  assert.ok(together.every(entry => !Object.hasOwn(entry, "billing") && !Object.hasOwn(entry, "verified")));
+});
+
+it("TP-118 selects model lines without moving reserved or shared bare names", async () => {
+  const { families } = await catalog();
+  const line = (provider: string, family: string) => families.find(entry => entry.provider === provider && entry.family === family)?.modelLine;
+  assert.deepEqual([
+    line("cursor", "opus"), line("cursor", "grok"), line("cursor", "astra"), line("codex", "astra"),
+    line("cursor", "carbon"), line("gemini", "carbon"), line("cursor", "neon"), line("gemini", "neon"),
+  ], ["cursor:opus", "grok", "cursor:astra", "astra", "cursor:carbon", "carbon", "cursor:neon", "neon"]);
+  for (const entry of families) assert.equal(entry.modelLine, entry.bareName ?? entry.routedName);
+  const opus = families.find(entry => entry.provider === "cursor" && entry.family === "opus");
+  assert.deepEqual([opus?.routable, opus?.picker], [false, false], "A paid-only version cannot win a family alias");
+});

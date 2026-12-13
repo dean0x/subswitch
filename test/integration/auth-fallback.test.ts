@@ -4,10 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
+import { err, ok } from "../../src/result.js";
 import { loadConfig } from "../../src/config.js";
-import { KimiNativeError } from "../../src/kimi-errors.js";
-import type { KimiStoreDeps } from "../../src/kimi-native-auth.js";
-import type { KimiNativeStore } from "../../src/kimi-native-store.js";
 import { createConsoleLogger } from "../../src/logger.js";
 import type { LegOutcome } from "../../src/provider-handler.js";
 import { createProxyServer, listenServer } from "../../src/server.js";
@@ -20,6 +18,7 @@ const opus = "claude-opus-5-5";
 const sonnet = "claude-sonnet-5";
 const alias = "fixture-model-ALPHA";
 const note = "The switch to Claude did not run because the conversation holds thinking blocks.";
+const refused = "codex upstream error (401) — run `codex login`";
 const missing = "Subswitch did not find the Codex sign-in. Run `codex login` in your own Terminal.";
 const success = '{"type":"message","role":"assistant","content":[{"type":"text","text":"from Claude"}]}';
 const user = [{ role: "user", content: "hello" }];
@@ -34,13 +33,6 @@ const post = (url: string, text: string, path = "/v1/messages", signal = AbortSi
   method: "POST", headers: callerHeaders, body: text, signal,
 });
 const replyClaude: UpstreamHandler = (_req, res) => res.writeHead(200, { "content-type": "application/json" }).end(success);
-const kimiDeps = (read: KimiNativeStore["read"]): KimiStoreDeps => ({
-  openStore: () => ({ coordinationKey: "fixture:kimi-missing", read,
-    readMarker: async () => undefined, withLease: async () => assert.fail("unexpected lease") }),
-  fetch: async () => assert.fail("unexpected Kimi request"), now: () => 0,
-});
-const missingKimiSignIn = (): never => { throw new KimiNativeError("credential_missing"); };
-
 function deferred<T>() {
   let resolve: (value: T) => void = () => assert.fail("missing promise resolver");
   const promise = new Promise<T>(done => { resolve = done; });
@@ -73,30 +65,43 @@ async function expectReply(res: Response, status: number, text: string) {
   assert.equal(actual, text);
 }
 
-test("forwards a missing Kimi sign-in to Claude once", async t => {
-  const rig = await relay(t, { providers: { kimi: {} }, authFallbacks: authRows("k3") },
-    { providerDeps: { kimi: kimiDeps(async () => missingKimiSignIn()) } });
-  await expectReply(await post(rig.url, body("k3")), 200, success);
-  expectBodies(rig.anthropic.requests, [body(opus)]);
-  assert.deepEqual(rig.events("auth_fallback"), ["level=warn event=auth_fallback model=k3 provider=kimi target=k3 reason=credential_missing"]);
-});
+for (const row of [false, true]) {
+  test(`keeps the missing Codex sign-in reply (entry: ${row})`, async t => {
+    const rig = await relay(t, { authFallbacks: row ? authRows("terra") : {} });
+    await expectReply(await post(rig.url, body("terra")), 401, error(missing));
+    assert.equal(rig.anthropic.requests.length, 0);
+    assert.deepEqual(rig.events("auth_fallback"), []);
+  });
+}
 
-async function disconnectRig(t: TestContext, read: KimiNativeStore["read"], closeAfterOutcome: boolean) {
+async function disconnectRig(t: TestContext, read: () => Promise<void>, closeAfterOutcome: boolean) {
   const anthropic = await fake(t, replyClaude);
   const config = loadConfig({ configPath: "inline-test-config.json", globalConfigPath: false, env: {},
-    readFile: () => JSON.stringify({ anthropic: { baseUrl: anthropic.url }, providers: { kimi: {}, codex: { authFile: "/dev/null" } },
-      authFallbacks: authRows("k3") }) });
+    readFile: () => JSON.stringify({ anthropic: { baseUrl: anthropic.url }, providers: { gemini: {}, codex: { authFile: "/dev/null" } },
+      authFallbacks: authRows("carbon") }) });
   assert.ok(config.ok);
   const logs: string[] = [];
   const built = buildTestDeps(config.value.config, createConsoleLogger("debug", line => logs.push(line)),
-    { providerDeps: { kimi: kimiDeps(read) } });
+    { providerDeps: { gemini: {
+      reader: {
+        probe: async () => ok({ modifiedAtMs: 1 }),
+        readSecret: async () => {
+          await read();
+          const token = { access_token: "fixture-gemini-access-disconnect", refresh_token: "fixture-gemini-refresh-disconnect",
+            expiry: "2099-01-01T00:00:00Z" };
+          return closeAfterOutcome ? ok(`go-keyring-base64:${Buffer.from(JSON.stringify({ token })).toString("base64")}`) : err("missing");
+        },
+      },
+      fetch: async input => String(input).endsWith(":loadCodeAssist")
+        ? Response.json({ cloudaicompanionProject: "fixture-project" }) : new Response(null, { status: 401 }),
+    } } });
   assert.ok(built.ok);
   const deps = built.value;
-  const kimi = deps.providers.kimi;
+  const gemini = deps.providers.gemini;
   const settled = deferred<{ reason: LegOutcome["reason"] | undefined; destroyed: boolean }>();
-  const server = createProxyServer({ ...deps, providers: { ...deps.providers, kimi: { ...kimi,
+  const server = createProxyServer({ ...deps, providers: { ...deps.providers, gemini: { ...gemini,
     async handleMessages(...args) {
-      const outcome = await kimi.handleMessages(...args);
+      const outcome = await gemini.handleMessages(...args);
       const [, res] = args;
       // Close after the real leg maps the failure, before the relay can dispatch it.
       if (closeAfterOutcome) res.destroy();
@@ -124,17 +129,16 @@ for (const closeDuringRead of [true, false]) {
     const rig = await disconnectRig(t, async () => {
       started.resolve();
       await release.promise;
-      return missingKimiSignIn();
     }, !closeDuringRead);
     const client = new AbortController();
     t.after(() => client.abort());
-    const reply = post(rig.url, body("k3", user, { stream: true }), "/v1/messages",
+    const reply = post(rig.url, body("carbon", user, { stream: true }), "/v1/messages",
       AbortSignal.any([client.signal, t.signal])).catch((cause: unknown) => cause);
 
     await started.promise;
     if (closeDuringRead) client.abort();
     else release.resolve();
-    assert.deepEqual(await rig.settled, { reason: closeDuringRead ? undefined : "credential_missing", destroyed: true });
+    assert.deepEqual(await rig.settled, { reason: closeDuringRead ? undefined : "upstream_auth", destroyed: true });
     release.resolve();
     const failure = await reply;
     assert.ok(failure instanceof Error);
@@ -146,8 +150,7 @@ for (const closeDuringRead of [true, false]) {
 }
 
 test("forwards original bytes and caller headers and does not match Claude redirects", async t => {
-  const external = await fake(t, (_req, res) => res.writeHead(500).end());
-  const rig = await relay(t, { providers: { codex: { aliases: { [alias]: terra }, baseUrl: external.url } },
+  const rig = await codexRefusal(t, {
     authFallbacks: { [alias]: entry(opus), terra: entry("opus") },
     modelRedirects: { [opus]: { target: `codex:${terra}` }, opus: { target: `codex:${terra}` } } });
   const slash = String.fromCharCode(92);
@@ -164,7 +167,7 @@ test("forwards original bytes and caller headers and does not match Claude redir
   assert.ok(req.rawHeaders.includes("Anthropic-Beta"));
   assert.equal(req.headers["anthropic-beta"], callerHeaders["Anthropic-Beta"]);
   assert.equal(req.headers["anthropic-version"], callerHeaders["Anthropic-Version"]);
-  assert.equal(external.requests.length, 0);
+  assert.equal(rig.codex.requests.length, 4);
   assert.equal(rig.events("auth_fallback").length, 2);
   assert.ok(rig.events("auth_fallback").every(line => line.includes(`model=${terra}`) && line.includes(`target=${terra}`)));
   assert.ok(rig.events("request_complete").some(line => line.includes(`model=${terra}`) && line.includes("route=auth_fallback:codex")));
@@ -177,10 +180,10 @@ test("uses only the exact request key for terra and its full ID", async t => {
     [authRows(terra, sonnet), [401, 200], [sonnet]],
     [{ ...authRows("terra"), ...authRows(terra, sonnet) }, [200, 200], [opus, sonnet]],
   ] as const) {
-    const rig = await relay(t, { authFallbacks: rows });
+    const rig = await codexRefusal(t, { authFallbacks: rows });
     for (const [index, model] of ["terra", terra].entries()) {
       const status = statuses[index];
-      await expectReply(await post(rig.url, body(model)), status ?? 0, status === 200 ? success : error(missing));
+      await expectReply(await post(rig.url, body(model)), status ?? 0, status === 200 ? success : error(refused));
     }
     expectBodies(rig.anthropic.requests, expected.map(model => body(model)));
   }
@@ -188,11 +191,10 @@ test("uses only the exact request key for terra and its full ID", async t => {
 
 test("does not borrow an entry through an alias or a redirect", async t => {
   const redirect = "claude-opus-5-5";
-  const rig = await relay(t, { providers: { codex: { aliases: { [alias]: terra } } },
-    authFallbacks: authRows(terra), modelRedirects: { [redirect]: { target: `codex:${terra}` } } });
+  const rig = await codexRefusal(t, { authFallbacks: authRows(terra), modelRedirects: { [redirect]: { target: `codex:${terra}` } } });
   for (const [name, model] of [["an alias", alias], ["a redirect", redirect]] as const) {
     await t.test(`does not borrow the keyed target through ${name}`, async () => {
-      await expectReply(await post(rig.url, body(model)), 401, error(missing));
+      await expectReply(await post(rig.url, body(model)), 401, error(refused));
       assert.equal(rig.anthropic.requests.length, 0);
       assert.deepEqual(rig.events("auth_fallback"), []);
     });
@@ -204,7 +206,7 @@ test("does not borrow an entry through an alias or a redirect", async t => {
 test("keeps unknown names, off providers and invalid qualified names on their normal routes", async t => {
   const unknown = "not-a-catalog-fixture";
   const invalid = "together:";
-  const rig = await relay(t, { authFallbacks: { ...authRows(unknown), ...authRows("k3"), ...authRows(invalid), ...authRows(terra) } });
+  const rig = await codexRefusal(t, { providers: { kimi: { enabled: false } }, authFallbacks: { ...authRows(unknown), ...authRows("k3"), ...authRows(invalid), ...authRows(terra) } });
   await expectReply(await post(rig.url, body(unknown)), 200, success);
   const off = await post(rig.url, body("k3"));
   assert.equal(off.status, 400);
@@ -220,9 +222,9 @@ test("keeps unknown names, off providers and invalid qualified names on their no
 
 for (const type of ["thinking", "redacted_thinking"]) {
   test(`reports ${type} history without a forward or raw alias in the logs`, async t => {
-    const rig = await relay(t, { providers: { codex: { aliases: { [alias]: terra } } }, authFallbacks: authRows(alias) });
+    const rig = await codexRefusal(t);
     const res = await post(rig.url, body(alias, history(type)));
-    const expected = error(`${missing} ${note}`);
+    const expected = error(`${refused} ${note}`);
     await expectReply(res, 401, expected);
     assert.equal(rig.anthropic.requests.length, 0);
     assert.deepEqual(rig.events("auth_fallback_declined"), [
@@ -234,7 +236,7 @@ for (const type of ["thinking", "redacted_thinking"]) {
 }
 
 test("declines duplicate keys on the message path and allows duplicates inside tool values", async t => {
-  const rig = await relay(t, { authFallbacks: authRows("terra") });
+  const rig = await codexRefusal(t, { authFallbacks: authRows("terra") });
   const slash = String.fromCharCode(92);
   const cases = [
     ["model", body("terra").replace('"model":"terra"', '"model":"terra","model":"terra"')],
@@ -246,7 +248,7 @@ test("declines duplicate keys on the message path and allows duplicates inside t
   for (const [key, text] of cases) {
     await t.test(`keeps the prior reply for a duplicate ${key} key`, async () => {
       const before = rig.anthropic.requests.length;
-      await expectReply(await post(rig.url, text), 401, error(missing));
+      await expectReply(await post(rig.url, text), 401, error(refused));
       assert.equal(rig.anthropic.requests.length, before);
     });
   }
@@ -258,16 +260,25 @@ test("declines duplicate keys on the message path and allows duplicates inside t
 });
 
 async function codexRig(t: TestContext, expiresInMs: number, oauthHandler: UpstreamHandler, inference: UpstreamHandler,
-  anthropic = replyClaude) {
+  anthropic = replyClaude, extra: Record<string, unknown> = {}) {
   const dir = await mkdtemp(join(tmpdir(), "subswitch-auth-fallback-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const authFile = join(dir, "codex.json");
   await writeFile(authFile, makeAuthFileContent(makeAccessToken(Date.now() + expiresInMs)), { mode: 0o600 });
   const oauth = await fake(t, oauthHandler);
   const codex = await fake(t, inference);
-  const rig = await relay(t, { providers: { codex: { authFile, baseUrl: codex.url, oauthTokenUrl: `${oauth.url}/token`,
-    aliases: { [alias]: terra } } }, authFallbacks: authRows(alias) }, {}, anthropic);
+  const { providers, ...overrides } = extra;
+  const rig = await relay(t, { providers: { ...(typeof providers === "object" && providers !== null ? providers : {}),
+    codex: { authFile, baseUrl: codex.url, oauthTokenUrl: `${oauth.url}/token`, aliases: { [alias]: terra } } },
+    authFallbacks: authRows(alias), ...overrides }, {}, anthropic);
   return { ...rig, oauth, codex, authFile };
+}
+
+function codexRefusal(t: TestContext, extra?: Record<string, unknown>, anthropic = replyClaude, inference?: UpstreamHandler) {
+  const fresh = makeAccessToken(Date.now() + 7_200_000);
+  return codexRig(t, 3_600_000,
+    (_req, res) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ access_token: fresh })),
+    inference ?? ((_req, res) => res.writeHead(401).end()), anthropic, extra);
 }
 
 for (const status of [200, 403]) {
@@ -293,7 +304,7 @@ for (const status of [200, 403]) {
   });
 }
 
-test("streams the Claude fallback on refused Codex renewal and uses Codex after a new sign-in", async t => {
+test("streams the Claude fallback after an inference refusal and uses Codex after a new sign-in", async t => {
   const fixture = await readFile(new URL("../fixtures/response/text-only.sse", import.meta.url), "utf8");
   const claudeSse = [
     `event: message_start\ndata: {"type":"message_start","message":{"id":"msg_claude","type":"message","role":"assistant","model":"${opus}","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":0}}}`,
@@ -303,25 +314,28 @@ test("streams the Claude fallback on refused Codex renewal and uses Codex after 
     'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":4}}',
     'event: message_stop\ndata: {"type":"message_stop"}',
   ].join("\n\n") + "\n\n";
-  const rig = await codexRig(t, -1000, (_req, res) => res.writeHead(403).end('{"error":"invalid_grant"}'),
-    sseHandler(fixture), sseHandler(claudeSse));
+  const sendSse = sseHandler(fixture);
+  const rig = await codexRefusal(t, undefined, sseHandler(claudeSse), (req, res, bytes, index) => {
+    if (index < 2) res.writeHead(401).end();
+    else sendSse(req, res, bytes, index);
+  });
   const stream = { stream: true };
   const first = await post(rig.url, body(alias, user, stream));
   assert.equal(first.status, 200);
   assert.equal(first.headers.get("content-type"), "text/event-stream");
   assert.deepEqual(Buffer.from(await first.arrayBuffer()), Buffer.from(claudeSse));
   assert.equal(rig.oauth.requests.length, 1);
-  assert.equal(rig.codex.requests.length, 0);
+  assert.equal(rig.codex.requests.length, 2);
   expectBodies(rig.anthropic.requests, [body(opus, user, stream)]);
   assert.deepEqual(rig.events("auth_fallback"), [
-    `level=warn event=auth_fallback model=${terra} provider=codex target=${terra} reason=credential_expired`,
+    `level=warn event=auth_fallback model=${terra} provider=codex target=${terra} reason=upstream_auth`,
   ]);
 
   await writeFile(rig.authFile, makeAuthFileContent(makeAccessToken(Date.now() + 3_600_000), "fixture-new-grant"));
   const next = await post(rig.url, body(alias));
   assert.equal(next.status, 200);
   assert.doesNotMatch(await next.text(), /from Claude/);
-  assert.equal(rig.codex.requests.length, 1);
+  assert.equal(rig.codex.requests.length, 3);
   assert.equal(rig.oauth.requests.length, 1);
   assert.equal(rig.anthropic.requests.length, 1);
   assert.equal(rig.events("auth_fallback").length, 1);
@@ -358,7 +372,7 @@ for (const report of [false, true]) {
 }
 
 test("does not switch on count_tokens or a body over the window", async t => {
-  const rig = await relay(t, { limits: { maxBufferedBodyBytes: 128 }, authFallbacks: authRows("terra") });
+  const rig = await codexRefusal(t, { limits: { maxBufferedBodyBytes: 128 }, authFallbacks: authRows("terra") });
   const counted = await post(rig.url, body("terra"), "/v1/messages/count_tokens");
   assert.equal(counted.status, 200);
   assert.match(await counted.text(), /^\{"input_tokens":\d+\}$/);
@@ -383,14 +397,11 @@ test("a primary-rule hop does not switch back to Claude on a missing key", async
   assert.match(await res.text(), /Together key is missing/);
   expectBodies(rig.anthropic.requests, [body(opus)]);
   assert.deepEqual(rig.events("auth_fallback"), []);
-  const afterPrimary = rig.logs.length;
-  await expectReply(await post(rig.url, body(target)), 429, '{"type":"error"}');
-  assert.equal(rig.anthropic.requests.length, 2);
-  assert.deepEqual(rig.events("auth_fallback"), [
-    'level=warn event=auth_fallback provider=together target="entry=1" entry=1 reason=credential_missing',
-  ]);
-  assert.ok(rig.events("request_complete").some(line => line.includes("route=auth_fallback:together") && line.includes("entry=1")));
-  assert.ok(!rig.logs.slice(afterPrimary).join("\n").includes(target));
+    const direct = await post(rig.url, body(target));
+    assert.equal(direct.status, 401);
+    assert.match(await direct.text(), /Together key is missing/);
+    assert.equal(rig.anthropic.requests.length, 1);
+    assert.deepEqual(rig.events("auth_fallback"), []);
 });
 
 test("Codex ingress sends a keyed request only to its configured upstream", async t => {
@@ -401,6 +412,6 @@ test("Codex ingress sends a keyed request only to its configured upstream", asyn
   expectBodies(api.requests, [text]);
   assert.equal(rig.anthropic.requests.length, 0);
   assert.deepEqual(rig.events("auth_fallback"), []);
-  await expectReply(await post(rig.url, text), 200, success);
-  assert.equal(rig.anthropic.requests.length, 1);
+  await expectReply(await post(rig.url, text), 401, error(missing));
+  assert.equal(rig.anthropic.requests.length, 0);
 });

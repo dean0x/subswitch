@@ -9,7 +9,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { z } from "zod";
 import type { AnthropicForwarder } from "../../src/anthropic-passthrough.js";
-import { DEFAULT_PORT, loadConfig, userConfigPath } from "../../src/config.js";
+import { DEFAULT_PORT, loadConfig, providerState, userConfigPath } from "../../src/config.js";
 import { toAnthropicErrorBody } from "../../src/errors.js";
 import { GEMINI_ERRORS, type GeminiErrorCode } from "../../src/gemini-errors.js";
 import { GEMINI_MODELS } from "../../src/gemini-models.js";
@@ -95,7 +95,7 @@ export function checkUserConfig(env: NodeJS.ProcessEnv, homeDir: string, load = 
     }
   } });
   if (!user.ok) return err("user_config_invalid");
-  if (user.value.configuredProviders.has("gemini")) return err("user_config_has_gemini_block");
+  if (providerState(user.value.config.providers.gemini).kind !== "auto") return err("user_config_has_gemini_block");
   const active = load({ env, homeDir, cwd: REPO_ROOT, allowProjectPort: false });
   return active.ok ? ok({ port: active.value.config.port }) : err("user_config_invalid");
 }

@@ -31,7 +31,7 @@ const notOptedIn = {
 it("refuses Cursor messages and token counts locally when not opted in", async (t) => {
   const upstream = await startFakeUpstream((_req, res) => res.end("upstream"));
   t.after(() => upstream.close());
-  const relay = await startSubswitch({ anthropic: { baseUrl: upstream.url } });
+  const relay = await startSubswitch({ anthropic: { baseUrl: upstream.url }, providers: { cursor: { enabled: false } } });
   t.after(() => relay.close());
 
   const control = await post(relay.url, "/v1/messages", "composer-2.5");
@@ -47,7 +47,7 @@ it("refuses Cursor messages and token counts locally when not opted in", async (
 
 for (const path of ["/v1/messages", "/v1/messages/count_tokens"]) {
   it(`refuses ${path} locally when the over-window prefix names Cursor`, async (t) => {
-    const relay = await startSubswitch({ limits: { maxBufferedBodyBytes: 64 } });
+    const relay = await startSubswitch({ limits: { maxBufferedBodyBytes: 64 }, providers: { cursor: { enabled: false } } });
     t.after(() => relay.close());
 
     const response = await post(relay.url, path, "cursor:composer-2.5");
@@ -58,7 +58,7 @@ for (const path of ["/v1/messages", "/v1/messages/count_tokens"]) {
 }
 
 it("does not let an alias send a Cursor request to a different provider", async (t) => {
-  const relay = await startSubswitch({ providers: { codex: { aliases: { "cursor:composer-2.5": "gpt-5.6-sol" } } } });
+  const relay = await startSubswitch({ providers: { cursor: { enabled: false }, codex: { aliases: { "cursor:composer-2.5": "gpt-5.6-sol" } } } });
   t.after(() => relay.close());
 
   const response = await post(relay.url, "/v1/messages/count_tokens", "cursor:composer-2.5");
@@ -77,7 +77,8 @@ it("refuses Cursor but forwards Claude requests when the Cursor binary is absent
   assert.equal(response.status, 503);
   assert.equal(response.headers.get("x-should-retry"), "false");
   assert.deepEqual(await response.json(), {
-    type: "error", error: { type: "api_error", message: "Subswitch could not find a usable Cursor CLI binary." },
+    type: "error", error: { type: "api_error",
+      message: "Subswitch could not find a usable Cursor CLI binary. Subswitch tries the start again on the next valid request after 30 seconds." },
   });
   assert.equal(upstream.requests.length, 0);
 

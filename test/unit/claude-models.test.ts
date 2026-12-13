@@ -28,6 +28,13 @@ const SYNTHETIC_REGISTRY: readonly ModelEntry[] = [
 // ---------------------------------------------------------------------------
 
 describe("isOpenaiModelName", () => {
+  it("leaves the default reverse route free of the new Cursor families (TP-107)", () => {
+    const resolve = claudeResolver({});
+    for (const name of ["grok", "composer"]) {
+      assert.equal(resolve(name), undefined);
+      assert.equal(resolve(`claude:${name}`), undefined);
+    }
+  });
   it("reserves the fixed OpenAI naming arms and nothing that merely looks like them", () => {
     for (const name of ["gpt-5.6-sol", "gpt-4o", "GPT-6-ASTRA", "o1", "o1-preview", "o3-mini", "o4", "codex:sol", "codex:anything"])
       assert.equal(isOpenaiModelName(name), true, `'${name}' must be reserved for OpenAI routing`);
@@ -76,7 +83,7 @@ describe("isOpenaiModelName", () => {
 
 describe("validClaudeAlias", () => {
   it("reserves Astra family names for OpenAI routing, including variants", () => {
-    for (const name of ["astra", "ASTRA", "astra[1m]"]) assert.equal(validClaudeAlias(name, "claude-sonnet-5"), false);
+    for (const name of ["astra", "ASTRA", "astra[1m]", "gpt-6.3-astra"]) assert.equal(validClaudeAlias(name, "claude-sonnet-5"), false);
   });
 
   it("rejects every registry id and family as an alias key and as an alias target", () => {

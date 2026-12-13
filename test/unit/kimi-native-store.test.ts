@@ -144,7 +144,7 @@ describe("Kimi native store: read", () => {
       await assert.rejects(read(), (error: unknown) => {
         assert.ok(error instanceof KimiNativeError);
         assert.equal(error.code, code);
-        const seen = [String(error), JSON.stringify(error), error.stack ?? "", toKimiProxyError(error.code).message].join("\n");
+        const seen = [String(error), JSON.stringify(error), error.stack ?? "", toKimiProxyError(error.code, "kimi login").message].join("\n");
         assert.doesNotMatch(seen, /FAKE-MARKER|\u0001/);
         return true;
       });

@@ -138,6 +138,10 @@ it("rewrites a disabled named rule without a resolve or a hop after a rejected 4
   const reply = await rig.post(turn(short));
   assert.deepEqual([reply.status, reply.body.toString(), wireBody(rig.origin.requests[0]), rig.resolved, rig.fallback.connectionCount],
     [429, "origin limit", expectedBody(turn(claude)), [], 0]);
+  assert.deepEqual({
+    unresolvedWarnings: rig.log.filter(entry => entry.event === "model_unresolved").length,
+    route: rig.log.find(entry => entry.event === "request_complete")?.fields?.route,
+  }, { unresolvedWarnings: 0, route: "anthropic" });
 });
 
 it("splices the leading model of an over-window body and does not hop after a rejected 429", async t => {

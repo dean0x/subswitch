@@ -6,6 +6,8 @@ import { it } from "node:test";
 import type { GeminiProviderConfig } from "../../src/config.js";
 import { createGeminiAuth, createGeminiProcessState } from "../../src/gemini-auth.js";
 import { createGeminiHandler, type GeminiHandlerDeps } from "../../src/gemini-handler.js";
+import { MODEL_REGISTRY, buildRoutingTable, resolveModel } from "../../src/models.js";
+import { emptyAliases } from "../helpers/provider-aliases.js";
 import { ReasoningCache } from "../../src/reasoning-cache.js";
 import { ok } from "../../src/result.js";
 
@@ -73,9 +75,9 @@ const rig = (generate: typeof fetch, overrides: Partial<GeminiHandlerDeps> = {},
     fetchImpl: async (url, init) => { calls.push({ url: String(url), init }); return generate(url, init); },
     clock: { schedule: () => () => undefined }, ...overrides,
   });
-  const send = async (body: Record<string, unknown> = request) => {
+  const send = async (body: Record<string, unknown> = request, model = request.model) => {
     const res = new ClientResponse();
-    await handler.handleMessages(client, res as unknown as ServerResponse, Buffer.from(JSON.stringify(body)), body, request.model);
+    await handler.handleMessages(client, res as unknown as ServerResponse, Buffer.from(JSON.stringify(body)), body, model);
     return res;
   };
   return { handler, send, calls, reads, accountBlock, logs, signIn };
@@ -100,6 +102,47 @@ it("posts the prepared frame with only the Gemini headers and aggregates the rep
     contents: [{ role: "user", parts: [{ text: "hello" }] }],
     generationConfig: { thinkingConfig: { includeThoughts: true } },
   } });
+});
+
+it("sends only declared Gemini wire IDs and keeps model names out of effort logs (TP-33, TP-34)", async () => {
+  const { table } = buildRoutingTable(MODEL_REGISTRY, emptyAliases(), { cursorFamilies: true });
+  assert.deepEqual(resolveModel(table, "argon"), { kind: "unresolved" });
+  assert.deepEqual(resolveModel(table, "gemini:gemini-4-argon"), { kind: "invalid_qualified", provider: "gemini" });
+  const { send, calls, logs } = rig(async () => reply());
+  const cases = [
+    ["carbon", undefined, "gemini-4-carbon-high"],
+    ["neon", undefined, "gemini-4-neon-high"],
+    ["hydrogen", undefined, "gemini-4-hydrogen-high"],
+    ["gemini-4-hydrogen", "medium", "gemini-4-hydrogen-medium"],
+    ["gemini:neon", "xhigh", "gemini-4-neon-xhigh"],
+    ["gemini:neon", "low", "gemini-4-neon-high"],
+    ["neon", "medium", "gemini-4-neon-high"],
+  ] as const;
+  for (const [name, effort] of cases) {
+    const resolution = resolveModel(table, name);
+    assert.ok(resolution.kind === "resolved" && resolution.target.provider === "gemini");
+    const body = { ...request, model: name, ...(effort === undefined ? {} : { output_config: { effort } }) };
+    assert.equal((await send(body, resolution.target.id)).status, 200, name);
+  }
+  assert.deepEqual(calls.filter(call => call.url === generateUrl).map(call => JSON.parse(String(call.init?.body)).model),
+    cases.map(([, , wireId]) => wireId));
+  assert.deepEqual(logs, [
+    { event: "unsupported_effort_dropped", fields: { provider: "gemini", effort: "low" } },
+    { event: "unsupported_effort_dropped", fields: { provider: "gemini", effort: "medium" } },
+  ]);
+});
+
+it("sends the same Gemini body for an old effort pin with or without request effort (TP-55)", async () => {
+  const { send, calls, logs } = rig(async () => reply());
+  const model = "gemini-4-carbon-medium";
+  assert.equal((await send({ ...request, model }, model)).status, 200);
+  assert.equal((await send({ ...request, model, output_config: { effort: "low" } }, model)).status, 200);
+  const frames = calls.filter(call => call.url === generateUrl).map(call => call.init?.body);
+  assert.deepEqual(frames, Array<string>(2).fill(JSON.stringify({ project, model, requestType: "agent", request: {
+    contents: [{ role: "user", parts: [{ text: "hello" }] }],
+    generationConfig: { thinkingConfig: { includeThoughts: true } },
+  } })));
+  assert.deepEqual(logs, []);
 });
 
 it("rejects an image or a missing signature before any Keychain read or HTTP call", async () => {
@@ -339,15 +382,15 @@ it("renders a transport interruption through the fixed Gemini error table in bot
   }
 });
 
-it("keeps count_tokens local and refuses requests when not opted in", async () => {
-  const active = rig(async () => reply());
+it("keeps auto count_tokens local and refuses explicitly off requests", async () => {
+  const active = rig(async () => reply(), { provider: { ...provider, optedIn: false } });
   const count = new ClientResponse();
   active.handler.handleCountTokens(client, count as unknown as ServerResponse, Buffer.from("a local request"));
   assert.equal(count.status, 200);
   assert.ok(JSON.parse(count.body).input_tokens > 0);
   assert.deepEqual(active.reads, []);
   assert.deepEqual(active.calls, []);
-  const disabled = rig(async () => reply(), { provider: { ...provider, optedIn: false } });
+  const disabled = rig(async () => reply(), { provider: { ...provider, optedIn: false, enabled: false } });
   assert.equal((await disabled.send()).status, 400);
   const offCount = new ClientResponse();
   disabled.handler.handleCountTokens(client, offCount as unknown as ServerResponse, Buffer.from("local"));

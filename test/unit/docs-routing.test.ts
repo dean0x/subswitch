@@ -1,0 +1,112 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { it } from "node:test";
+
+const readme = readFileSync(new URL("../../README.md", import.meta.url), "utf8");
+const section = (heading: string): string => {
+  const body = readme.split(`\n${heading}\n`)[1]?.split(/\n#{2,3} /, 1)[0];
+  assert.ok(body, `README: missing section ${heading}`);
+  return body.replace(/\s+/g, " ");
+};
+const assertClaims = (heading: string, claims: readonly string[]): void => {
+  const text = section(heading);
+  for (const claim of claims) assert.ok(text.includes(claim), `README ${heading}: missing ${claim}`);
+};
+
+const fallbackHeading = "### Switch to Claude when a provider sign-in fails";
+const geminiHeading = "## Gemini (agy sign-in)";
+
+it("states the Google terms and the next-request sign-in rule", () => {
+  assertClaims(geminiHeading, [
+    "Google's terms and data policies apply to this data.",
+    "Subswitch is a third-party client, not the `agy` CLI.",
+    "[Google Antigravity terms](https://antigravity.google/terms)",
+  ]);
+  assertClaims(fallbackHeading, ["The next request can use the new sign-in without a relay restart."]);
+  for (const heading of [fallbackHeading, geminiHeading]) {
+    assert.doesNotMatch(section(heading), /\b(?:5|60)[ -]?(?:s|seconds?)\b/i, `README ${heading}: old sign-in delay`);
+  }
+});
+
+it("lists each provider sign-in command", () => {
+  assertClaims(fallbackHeading, [
+    "| Codex | `codex login` |",
+    "| Kimi (global) | `kimi login` |",
+    "| Kimi (mainland China) | `kimi login --region mainland-cn` |",
+    "| Gemini | `agy` |",
+    "| Cursor | `agent login` |",
+  ]);
+});
+
+it("lists the Cursor billing groups and the rules for paid models", () => {
+  assertClaims("### Cursor models", [
+    "| Cursor models in the compiled table | Billing |",
+    "| Composer 2.5 and Grok 4.5, 4.6, and 4.7 (including listed Fast variants) | Included |",
+    "| Claude Opus 5 and 5.5, Sonnet 5.5, Fable 5.2, and Haiku 5.5 | Paid only |",
+    "| GPT-6.3 Astra | Paid only |",
+    "| Gemini 4 Carbon and Neon | Paid only |",
+    "To use a verified paid model, set `providers.cursor.allowPaidModels` to `true`",
+    "Subswitch refuses unknown and unverified IDs, even when the paid setting is `true`.",
+    "The relay checks the final CLI ID after effort selection.",
+  ]);
+  assertClaims("### Config reference", ["| `providers.cursor.allowPaidModels` | `false` |"]);
+});
+
+it("describes auto mode and the explicit off key for each auto provider", () => {
+  assertClaims("## Configuration", [
+    "Without a provider block, Gemini, Kimi (global), and Cursor use auto mode for direct requests.",
+    "An empty block or `enabled: true` configures the provider explicitly.",
+    "Remove the block to return to auto mode.",
+  ]);
+  assertClaims("## Kimi Code (Kimi CLI sign-in)", ["`providers.kimi.enabled: false` to turn Kimi off"]);
+  assertClaims(geminiHeading, ["`providers.gemini.enabled: false` to turn Gemini off"]);
+  assertClaims("## Cursor (CLI)", ["`providers.cursor.enabled: false` to turn Cursor off"]);
+});
+
+it("describes project alias overrides and alias shadow warnings", () => {
+  assertClaims("## Configuration", [
+    "A project alias with a new name applies to a model of any provider.",
+    "If the provider stays the same, a project alias can also override a user alias or a built-in name.",
+    "If a project alias would change the provider of an existing name, the relay drops it at load and reload and reports `alias_rejected`.",
+    "To keep the alias, rename it, or move it to the user config.",
+  ]);
+  assertClaims("### Routable set and aliases", [
+    "Exact model IDs stay pinned.",
+    "logs `alias_shadowed` when an exact ID takes precedence over an alias",
+    "an existing alias takes precedence over a bare Cursor family",
+    "A bare Cursor family does not change an existing alias route.",
+  ]);
+});
+
+it("states when the relay can switch to Claude and which sources qualify", () => {
+  assertClaims(fallbackHeading, [
+    "Without a matching entry, the relay does not switch.",
+    "A Gemini, Kimi or Cursor source does not need a provider block.",
+    "An explicit off setting excludes the source.",
+    "Together needs its block for direct requests and for this table.",
+    "| Codex, Kimi, Together | A final model call returns HTTP 401. |",
+    "| Gemini | A model call returns HTTP 401 and the same sign-in is refused, or the replacement also gets HTTP 401. |",
+    "| Cursor | The relay does not switch on a Cursor failure. |",
+    "A missing or expired sign-in returns the provider's sign-in instructions. It does not cause a switch.",
+    "An HTTP 401 from a setup call or a token service does not qualify.",
+    "An HTTP 403 from the model call does not cause a switch.",
+    "The relay never switches after it starts the client reply.",
+    "The switch does not apply to `count_tokens`, a primary-rule hop, or the Codex client ingress.",
+  ]);
+});
+
+it("states that a missing or malformed Together key does not cause a switch", () => {
+  assertClaims("### Together key", [
+    "A missing or malformed key gives a local 401 (`Together key is missing.` or " +
+      "`Together key is malformed.`, then the env var and Keychain item names). " +
+      "No request goes to Together. Neither case causes the relay to switch to Claude.",
+  ]);
+});
+
+it("states when Cursor needs a fresh chat and which CLI can stop the relay", () => {
+  assertClaims("### Cursor requests and recovery", ["If an effort change selects another CLI ID, start a fresh chat."]);
+  assertClaims("### CLI reference", [
+    "A 0.14.0 CLI cannot verify a 0.15.0 relay and refuses to stop it.",
+    "Use the 0.15.0 CLI to stop that relay.",
+  ]);
+});

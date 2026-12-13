@@ -7,19 +7,20 @@ import { aggregateFrames } from "./codex-response.js";
 import type { CursorProviderConfig } from "./config.js";
 import { CURSOR_KILL_GRACE_MS } from "./cursor-contract.js";
 import type { CursorConversations } from "./cursor-conversations.js";
-import { CURSOR_ERRORS, type CursorErrorCode } from "./cursor-errors.js";
-import { checkCursorConversationBudget, countCursorTokens, prepareCursorRequest, renderCursorPrompt } from "./cursor-handler.js";
+import { CURSOR_ERRORS, SIGN_IN_TEXT, type CursorErrorCode, type CursorReply } from "./cursor-errors.js";
+import { checkCursorConversationBudget, renderCursorPrompt, type CursorLegLimits, type PreparedCursorRequest } from "./cursor-handler.js";
 import { cursorSystemDigest, cursorToolDigest, hashCursorHistory, matchCursorToolResults, newCursorChatTurn,
   splitCursorResume } from "./cursor-history.js";
 import type { createCursorMcpPreflight } from "./cursor-mcp-list.js";
 import type { CursorRegistry } from "./cursor-registry.js";
 import { CLOSE_AFTER_KILL_MS, type CursorProcess, type CursorRunner, type WorkspaceDir } from "./cursor-runner.js";
+import { createCursorSignIn } from "./cursor-sign-in.js";
 import { createCursorStream, type CursorStreamRefusal, type CursorToolRefusal } from "./cursor-stream.js";
 import { estimateCursorUsage, sumCursorUsage, type CursorTokenCounts, type CursorUsageRecorder, type CursorUsageSample } from "./cursor-usage.js";
 import type { prepareCursorWorkspaces } from "./cursor-workspace.js";
 import { SYNTHESIZED_HEADER, SYNTHESIZED_MARKER, toAnthropicErrorBody, toAnthropicErrorSse } from "./errors.js";
 import type { Logger } from "./logger.js";
-import type { ProviderHandler } from "./provider-handler.js";
+import type { LegOutcome, ProviderMessageOptions } from "./provider-handler.js";
 import { createFrameWriter, respondJson } from "./provider-transport.js";
 import { err, ok, type Result } from "./result.js";
 import { collectFrames, withLegLifecycle } from "./translated-leg.js";
@@ -28,17 +29,13 @@ const MAX_REPLY_BYTES = 64 * 1024 * 1024;
 // Give the runner time to settle before the fallback timer fires.
 const MAX_STOP_WAIT_MS = CURSOR_KILL_GRACE_MS + CLOSE_AFTER_KILL_MS + 100;
 type Value<R> = R extends { readonly ok: true; readonly value: infer T } ? T : never;
-type PreparedRequest = Value<ReturnType<typeof prepareCursorRequest>>;
 type WorkspaceOwner = Value<Awaited<ReturnType<typeof prepareCursorWorkspaces>>>;
 type Lease = Value<ReturnType<CursorConversations["acquire"]>>;
 type Stream = ReturnType<typeof createCursorStream>;
 type Turn = Value<NonNullable<ReturnType<Stream["outcome"]>>>;
-type Failure = (typeof CURSOR_ERRORS)[CursorErrorCode];
-
-export type CursorLegLimits = Parameters<typeof prepareCursorRequest>[2];
 
 interface Options {
-  readonly provider: Omit<CursorProviderConfig, "optedIn" | keyof CursorLegLimits>;
+  readonly provider: Omit<CursorProviderConfig, "optedIn" | "aliases" | keyof CursorLegLimits>;
   readonly runner: CursorRunner;
   readonly registry: Pick<CursorRegistry, "closed" | "registerLeg" | "registerWorkspace" | "adoptWorkspace" | "removeWorkspace">;
   readonly workspaces: Pick<WorkspaceOwner, "create" | "writeRunFiles" | "enable">;
@@ -57,7 +54,7 @@ interface Options {
 
 const unavailable = (res: ServerResponse): boolean => res.destroyed || res.writableEnded;
 
-export const replyCursorFailure = (res: ServerResponse, logger: Pick<Logger, "log">, failure: Failure): void => {
+export const replyCursorFailure = (res: ServerResponse, logger: Pick<Logger, "log">, failure: CursorReply): void => {
   logger.log("warn", failure.event);
   if (unavailable(res)) return;
   if (res.headersSent) res.end(toAnthropicErrorSse(failure.type, failure.text));
@@ -125,7 +122,9 @@ const observeRun = async (child: CursorProcess, model: string, wantStream: boole
       if (io.signal.aborted) return err("timeout");
       const stderr = await Promise.race([child.stderr, interrupted]);
       if (!stderr.ok) return stderr;
-      if (stderr.value.toString("utf8").startsWith(`Cannot use this model: ${model}. Available models:`)) return err("unknown_model");
+      const text = stderr.value.toString("utf8");
+      if (text.startsWith(`Cannot use this model: ${model}. Available models:`)) return err("unknown_model");
+      if (SIGN_IN_TEXT.test(text)) return err("sign_in_failed");
     }
     if (outcome?.ok === false) return outcome;
     const replyBytes = finalFrames.reduce((total, frame) => total + Buffer.byteLength(frame), outputBytes);
@@ -175,8 +174,9 @@ const flushReply = async (io: RunIo, wantStream: boolean, run: RunResult, folded
     () => replyCursorFailure(io.res, logger, CURSOR_ERRORS.run_failed));
 };
 
-const runTurn = async (options: Options, request: PreparedRequest, io: RunIo): Promise<
-  Result<{ readonly run: RunResult; readonly folded: ReturnType<typeof aggregateFrames> }, Failure>> => {
+const runTurn = async (options: Options, request: PreparedCursorRequest, io: RunIo,
+  checkSignIn: ReturnType<typeof createCursorSignIn>): Promise<
+  Result<{ readonly run: RunResult; readonly folded: ReturnType<typeof aggregateFrames> }, CursorReply>> => {
   const { registry, conversations, provider, workspaces, runner } = options;
   const { signal } = io;
   const fail = (code: CursorErrorCode) => err(CURSOR_ERRORS[code]);
@@ -222,7 +222,12 @@ const runTurn = async (options: Options, request: PreparedRequest, io: RunIo): P
       if (!made.ok) return fail(made.error);
       workspace = fresh = made.value;
     }
+    if (registry.closed) return fail("relay_shutting_down");
     if (signal.aborted) return fail("timeout");
+    const signIn = await checkSignIn(workspace, signal);
+    if (registry.closed) return fail("relay_shutting_down");
+    if (signal.aborted || unavailable(io.res)) return fail("timeout");
+    if (signIn !== "signed in") return fail(signIn === "signed out" ? "signed_out" : "sign_in_unknown");
     const toolFileJson = JSON.stringify(tools);
     const written = await workspaces.writeRunFiles(workspace, registry, { systemText, toolFileJson });
     if (!written.ok) return fail(written.error);
@@ -291,32 +296,31 @@ const runTurn = async (options: Options, request: PreparedRequest, io: RunIo): P
   }
 };
 
-export const createCursorLegCore = (options: Options) => {
+interface CursorLegCore {
+  handlePrepared(res: ServerResponse, request: PreparedCursorRequest, messageOptions?: ProviderMessageOptions): Promise<LegOutcome | undefined>;
+}
+
+export const createCursorLegCore = (options: Options): CursorLegCore => {
   let active = 0;
-  const handlerFor = (limits: CursorLegLimits): ProviderHandler => ({
-    async handleMessages(_req, res, _rawBody, parsed, model) {
+  const checkSignIn = createCursorSignIn(options.runner);
+  return {
+    async handlePrepared(res, request) {
       await withLegLifecycle(res, options.provider, async (signal, resetIdle) => {
         if (unavailable(res)) return;
-        const request = prepareCursorRequest(parsed, model, limits);
-        if (!request.ok) { replyCursorFailure(res, options.logger, request.error); return; }
+        if (request.droppedEffort !== undefined) {
+          options.logger.log("warn", "unsupported_effort_dropped", { provider: "cursor", effort: request.droppedEffort });
+        }
         if (active >= options.provider.maxConcurrentRuns) {
           replyCursorFailure(res, options.logger, CURSOR_ERRORS.concurrent_runs_exceeded);
           return;
         }
         active++;
         const io = { res, signal, resetIdle, write: createFrameWriter(res, signal) };
-        const reply = await runTurn(options, request.value, io).finally(() => { active--; });
+        const reply = await runTurn(options, request, io, checkSignIn).finally(() => { active--; });
         if (!reply.ok) replyCursorFailure(res, options.logger, reply.error);
-        else await flushReply(io, request.value.wantStream, reply.value.run, reply.value.folded, options.logger);
+        else await flushReply(io, request.wantStream, reply.value.run, reply.value.folded, options.logger);
       });
       return undefined;
     },
-    handleCountTokens(_req, res, rawBody) {
-      respondJson(res, 200, JSON.stringify(countCursorTokens(rawBody)));
-    },
-  });
-  return { handlerFor };
+  };
 };
-
-export const createCursorLeg = (options: Options & { readonly provider: CursorProviderConfig }): ProviderHandler =>
-  createCursorLegCore(options).handlerFor(options.provider);

@@ -8,9 +8,10 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { z } from "zod";
 import { AnthropicMessageSchema } from "../../src/anthropic-wire-types.js";
-import { loadConfig, type Config, type LoadConfigResult } from "../../src/config.js";
+import { loadConfig, providerState, type Config, type LoadConfigResult } from "../../src/config.js";
 import { CURSOR_FOLDERS } from "../../src/cursor-contract.js";
-import { CURSOR_ERRORS, type CursorErrorCode } from "../../src/cursor-errors.js";
+import { CURSOR_ERRORS, CURSOR_UNVERIFIED_BILLING, SIGN_IN_TEXT, type CursorErrorCode } from "../../src/cursor-errors.js";
+import { cursorBilling, isCursorPoolBilling } from "../../src/cursor-models.js";
 import { cursorFieldTypes, type CursorFieldType, type CursorStreamRefusal, type CursorToolRefusal } from "../../src/cursor-stream.js";
 import { CURSOR_EVENTS } from "../../src/provider-events.js";
 import type { CursorProcess, CursorRunner } from "../../src/cursor-runner.js";
@@ -27,14 +28,14 @@ import { closeWithCompletion, nativeProcess, type NativeProcessResult } from "./
 export const COOLDOWN_MS = 75_000;
 export const RUN_TIMEOUT_MS = 90_000;
 export const RUN_REPLY_BYTES = 256 * 1024;
-export const START_CAPS = { run: 3, "mcp-list": 3, "mcp-enable": 2 } as const;
+export const START_CAPS = { run: 3, status: 3, "mcp-list": 3, "mcp-enable": 2 } as const;
 export type StartCounts = { readonly [K in keyof typeof START_CAPS]: number };
-/** `--paid-grok` mode (founder card D-477 A): one paid CLI run, with the one mcp list and one mcp enable of a plain step. */
-export const PAID_START_CAPS: StartCounts = { run: 1, "mcp-list": 1, "mcp-enable": 1 };
+/** `--paid-grok` mode: one included Grok run, one status check, one mcp list and one mcp enable. */
+export const PAID_START_CAPS: StartCounts = { run: 1, status: 1, "mcp-list": 1, "mcp-enable": 1 };
 export type StepOutcome = "passed" | "check_failed" | "start_cap" | "paid_counts_changed";
 type UsageSource = "none" | "result" | "estimate_then_result";
 const STEPS = ["plain_stream", "tool_round_trip", "paid_refusal"] as const;
-export const PAID_STEPS = ["paid_reply"] as const;
+const PAID_STEPS = ["paid_refusal", "paid_reply"] as const;
 export type Step = (typeof STEPS)[number] | (typeof PAID_STEPS)[number];
 type Steps = typeof STEPS | typeof PAID_STEPS;
 interface ClaudeRequests { readonly messages: number; readonly countTokens: number }
@@ -104,7 +105,7 @@ interface StepReport {
   readonly refusals: Refusals;
   readonly diagnosis: Diagnosis;
 }
-/** `paidGrok` selects the one-step paid mode of `--paid-grok`. */
+/** `paidGrok` selects the `--paid-grok` mode with one included Grok run. */
 export interface CursorArguments extends LiveArguments { readonly paidGrok: boolean }
 export type MainIO = Omit<GateMainIO, "run"> & {
   readonly run: (args: CursorArguments) => Promise<boolean>;
@@ -117,38 +118,39 @@ const MCP_ENTRY = join(ROOT, "dist/cursor-mcp.js");
 const FAKE_CLIENT = fileURLToPath(new URL("./cursor-live-fake-client.ts", import.meta.url));
 const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 const POOL_MODEL = "cursor:composer";
-const PAID_MODEL = "cursor:grok-4.7-high";
+const GROK_ID = "grok-4.7-high";
+const REFUSAL_MODEL = "cursor:subswitch-probe-unknown-model";
 const PLAIN_ASK = "Reply with the single word ready.";
 const TOOL_ASK = "Call the Read tool of the subswitch_cursor_bridge MCP server once. Set its file_path argument to the absolute path of package.json in Claude Code's working directory. Use no other argument. Use no built-in tool. Return only the name field.";
 const MAX_OUTPUT_TOKENS = 256;
 const MAX_CLAUDE_REQUESTS = 8;
 const MAX_LOOPBACK_REQUESTS = 24;
-const noStarts = (): StartCounts => ({ run: 0, "mcp-list": 0, "mcp-enable": 0 });
+const noStarts = (): StartCounts => ({ run: 0, status: 0, "mcp-list": 0, "mcp-enable": 0 });
 const noClaudeRequests = (): ClaudeRequests => ({ messages: 0, countTokens: 0 });
 const noRefusals = (): Refusals => ({ auth: 0, relay: 0, first: null, shape: null });
 const MAX_SHAPE_ITEMS = 64;
 const VERSION_TIMEOUT_MS = 10_000;
 const usage = { plain_stream: "result", tool_round_trip: "estimate_then_result", paid_refusal: "none", paid_reply: "result" } as const;
-const expectedRuns = { plain_stream: 1, tool_round_trip: 3, paid_refusal: 3, paid_reply: 1 } as const;
-/**
- * The Cursor requests each step admits. Claude Code retries a refused paid request even with `x-should-retry: false`
- * (run 12, 2026-11-30: 3 requests), so the paid step admits the refusal and at most 3 retries. Each must get the
- * same paid-model refusal and start no CLI. The paid reply admits one request: a retry is refused before the CLI.
- */
+const expectedRuns = { plain_stream: 1, tool_round_trip: 3, paid_reply: 1 } as const;
+/** Claude Code can retry a refused request. Admit at most three retries in the refusal step and none in the Grok reply. */
 const admittedRequests = { plain_stream: 1, tool_round_trip: 2, paid_refusal: 4, paid_reply: 1 } as const;
-const totalAdmittedRequests = STEPS.reduce((total, step) => total + admittedRequests[step], 0);
+const totalAdmittedRequests = (steps: Steps): number => steps.reduce((total, step) => total + admittedRequests[step], 0);
 const perRun = `${RUN_REPLY_BYTES / 1024} KiB and ${RUN_TIMEOUT_MS / 1000} s per run`;
-export const LIVE_PHRASE = `start the Cursor live check: ${totalAdmittedRequests} admitted Claude requests, ` +
-  `${START_CAPS.run} CLI runs, ${START_CAPS["mcp-list"]} mcp lists, ${START_CAPS["mcp-enable"]} mcp enables, ` +
-  `${perRun}, no paid models`;
-export const PAID_LIVE_PHRASE = `start the Cursor paid check: ${admittedRequests.paid_reply} admitted Claude request, ` +
-  `${PAID_START_CAPS.run} paid CLI run on grok-4.7-high, ${PAID_START_CAPS["mcp-list"]} mcp lists, ` +
-  `${PAID_START_CAPS["mcp-enable"]} mcp enables, ${perRun}, local cutoffs only, no provider limit`;
+export const LIVE_PHRASE = `start the Cursor live check: ${totalAdmittedRequests(STEPS)} admitted Claude requests, ` +
+  `${START_CAPS.run} CLI runs, ${START_CAPS.status} status checks, ${START_CAPS["mcp-list"]} mcp lists, ` +
+  `${START_CAPS["mcp-enable"]} mcp enables, ${perRun}, no paid models`;
+export const PAID_LIVE_PHRASE = `start the Cursor paid check: ${totalAdmittedRequests(PAID_STEPS)} admitted Claude requests, ` +
+  `${PAID_START_CAPS.run} CLI run on included model ${GROK_ID}, ${PAID_START_CAPS.status} status check, ` +
+  `${PAID_START_CAPS["mcp-list"]} mcp lists, ${PAID_START_CAPS["mcp-enable"]} mcp enables, ${perRun}, local cutoffs only, no provider limit`;
 const PAID_FLAG = "--paid-grok";
 const stepsOf = ({ paidGrok }: CursorArguments): Steps => paidGrok ? PAID_STEPS : STEPS;
-const modelFor = (step: Step): string => step === "paid_refusal" || step === "paid_reply" ? PAID_MODEL : POOL_MODEL;
+const modelFor = (step: Step): string => {
+  if (step === "paid_refusal") return REFUSAL_MODEL;
+  if (step === "paid_reply") return `cursor:${GROK_ID}`;
+  return POOL_MODEL;
+};
 
-/** Without `--paid-grok`, the check is the base check. With it once, the check is the one-step paid check. */
+/** Both modes verify refusal. Only `--paid-grok` selects the included Grok run. */
 export const main = (args: readonly string[], io: MainIO): Promise<number> => {
   const flags = args.filter((arg) => arg === PAID_FLAG).length;
   if (flags > 1) {
@@ -180,11 +182,14 @@ export function clientFacts(child: NativeProcessResult): ClientFacts {
   return { failure: child.failure ?? null, code: child.code, signal: child.signal, answer };
 }
 
-export function preflight(userConfig: Result<LoadConfigResult, ProxyError>, mcpEntry: boolean):
-  Result<void, "user_config_invalid" | "user_config_has_cursor_block" | "mcp_entry_missing"> {
+export function preflight(userConfig: Result<LoadConfigResult, ProxyError>, mcpEntry: boolean,
+  { paidGrok = false, billing = cursorBilling }: { readonly paidGrok?: boolean; readonly billing?: typeof cursorBilling } = {}):
+  Result<void, "user_config_invalid" | "user_config_has_cursor_block" | "mcp_entry_missing" | "grok_not_in_pool"> {
   if (!userConfig.ok) return err("user_config_invalid");
-  if (userConfig.value.configuredProviders.has("cursor")) return err("user_config_has_cursor_block");
-  return mcpEntry ? ok(undefined) : err("mcp_entry_missing");
+  if (providerState(userConfig.value.config.providers.cursor).kind !== "auto") return err("user_config_has_cursor_block");
+  if (!mcpEntry) return err("mcp_entry_missing");
+  if (paidGrok && !isCursorPoolBilling(billing(GROK_ID))) return err("grok_not_in_pool");
+  return ok(undefined);
 }
 
 export function probeConfig(config: Config): Config {
@@ -213,7 +218,6 @@ export interface CliExit {
   readonly stdout: SizeClass | "not_metered";
   readonly stderr: StderrClass | "unread";
 }
-const SIGN_IN_TEXT = /\b(?:log ?in|sign ?in|logged (?:in|out)|authenticat\w*|unauthori[sz]ed|api key)\b/i;
 const USAGE_TEXT = /\b(?:usage limit|rate limit|quota|too many requests|limit reached)\b/i;
 /** Map CLI stderr to a fixed class. The text itself is never kept. */
 export function stderrClass(stderr: Buffer): StderrClass {
@@ -296,10 +300,10 @@ export async function exercise(start: (step: Step) => Promise<StepResult>, ledge
     const { passed, claudeRequests, client, refusals, diagnosis } = await start(step);
     const after = ledger.counts();
     let outcome: StepOutcome = "passed";
-    if (step === "paid_refusal" && (before.run !== after.run || before["mcp-list"] !== after["mcp-list"] ||
-        before["mcp-enable"] !== after["mcp-enable"])) outcome = "paid_counts_changed";
-    else if (ledger.capped()) outcome = "start_cap";
-    else if (!passed || after.run !== expectedRuns[step]) outcome = "check_failed";
+    if (step === "paid_refusal" && Object.keys(START_CAPS).some((kind) => isCounted(kind) && before[kind] !== after[kind])) {
+      outcome = "paid_counts_changed";
+    } else if (ledger.capped()) outcome = "start_cap";
+    else if (!passed || (step !== "paid_refusal" && after.run !== expectedRuns[step])) outcome = "check_failed";
     report.push({ step, outcome, cliStarts: after, cliExits: ledger.exits().slice(exitsBefore), claudeRequests,
       usageSource: outcome === "passed" ? usage[step] : "none",
       client, refusals, diagnosis });
@@ -570,6 +574,7 @@ interface Session {
   claudeRequests: ClaudeRequests;
   refusals: Refusals;
   legEvent: string | null;
+  requestLegEvent: string | null;
   replyCheck: ReplyCheck | null;
   toolRefusal: CursorToolRefusal | null;
   streamRefusal: CursorStreamRefusal | null;
@@ -607,7 +612,6 @@ export function bodyShape(body: unknown): BodyShape {
   return { stream, messages: messages.length, roles, blocks };
 }
 
-const paidError = CURSOR_ERRORS.not_in_pool;
 const refuse = (res: ServerResponse): void => respondJson(res, 400,
   toAnthropicErrorBody("invalid_request_error", "The live check refused this request."), { "x-should-retry": "false" });
 const endpoint = (req: IncomingMessage): string | undefined => req.url?.split("?", 1)[0];
@@ -625,7 +629,8 @@ function controlClient(folder: string, pkg: string) {
   return {
     open(step: Step): Session {
       current = { step, key: randomUUID(), claimed: 0, replies: 0, failed: false, capped: false,
-        claudeRequests: noClaudeRequests(), refusals: noRefusals(), legEvent: null, replyCheck: null, toolRefusal: null, streamRefusal: null,
+        claudeRequests: noClaudeRequests(), refusals: noRefusals(), legEvent: null, requestLegEvent: null,
+        replyCheck: null, toolRefusal: null, streamRefusal: null,
         readSchema: {}, readInput: null, continuation: null, paidRequests: [] };
       return current;
     },
@@ -635,7 +640,9 @@ function controlClient(folder: string, pkg: string) {
       return current !== undefined && model === modelFor(current.step);
     },
     observe(level: string, event: string): void {
-      if (current !== undefined && current.legEvent === null && level === "warn" && LEG_EVENTS.has(event)) current.legEvent = event;
+      if (current === undefined || level !== "warn" || !LEG_EVENTS.has(event)) return;
+      current.legEvent ??= event;
+      current.requestLegEvent ??= event;
     },
     toolRefused(fact: CursorToolRefusal): void {
       if (current !== undefined) current.toolRefusal ??= fact;
@@ -718,8 +725,11 @@ function controlClient(folder: string, pkg: string) {
           if (!valid) { refused(session, "body", parsed); session.failed = true; refuse(res); return; }
         }
         session.claimed++;
+        session.requestLegEvent = null;
         res.once("finish", () => {
-          const valid = res.statusCode === (session.step === "paid_refusal" ? paidError.status : 200);
+          const valid = session.step === "paid_refusal" ?
+            res.statusCode === CURSOR_UNVERIFIED_BILLING.status && session.requestLegEvent === CURSOR_UNVERIFIED_BILLING.event :
+            res.statusCode === 200;
           if (valid) session.replies++;
           else { refused(session, "status"); session.failed = true; }
         });
@@ -734,7 +744,7 @@ async function dryFixture(scratch: string, folder: string, pkg: string): Promise
   const { writeFakeCursorAgent } = await import("../../test/helpers/cursor-fake-agent.js");
   const { assistant, claudeReadText, init, liveTool, mcp, result } = await import("../../test/fixtures/cursor-events.js");
   const sessionId = "00000000-0000-4000-8000-000000000002";
-  return writeFakeCursorAgent(scratch, { runs: {
+  return writeFakeCursorAgent(scratch, { status: { stdout: "Logged in\n" }, runs: {
     [PLAIN_ASK]: { events: [init, assistant("ready"), result] },
     // The fake agent picks a run by the last 128 characters of its prompt.
     [TOOL_ASK.slice(-128)]: { sessionId, events: [init, liveTool("mcpToolCall", "fixture-read", mcp("Read", { file_path: join(folder, "package.json") }))], hold: true },
@@ -748,7 +758,7 @@ function passedClient(child: NativeProcessResult, session: Session, expected: st
   if (child.failure !== undefined || session.failed || session.capped || !replied) return false;
   const reply = nativeAnswer.safeParse(parse(child.stdout));
   if (!reply.success) return false;
-  return session.step === "paid_refusal" ? child.code === 1 && reply.data.is_error && reply.data.result.includes(paidError.text) :
+  return session.step === "paid_refusal" ? child.code === 1 && reply.data.is_error && reply.data.result.includes(CURSOR_UNVERIFIED_BILLING.text) :
     child.code === 0 && !reply.data.is_error && reply.data.result.trim() === expected;
 }
 
@@ -842,7 +852,7 @@ export async function runCheck(args: CursorArguments, out: (line: string) => voi
   const user = args.mode === "live" ? loadConfig({ cwd: ROOT, allowProjectPort: false }) :
     loadConfig({ globalConfigPath: false, env: {}, configPath: "probe.json", readFile: () => "{}" });
   const entry = await lstat(MCP_ENTRY).then((stat) => stat.isFile(), () => false);
-  const ready = preflight(user, entry);
+  const ready = preflight(user, entry, { paidGrok: args.paidGrok });
   if (!ready.ok) {
     if (ready.error === "mcp_entry_missing") out(CURSOR_ERRORS.mcp_entry_missing.text);
     return fail(ready.error);

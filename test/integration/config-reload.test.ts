@@ -5,7 +5,7 @@ import { PassThrough, Readable, Writable } from "node:stream";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { cliChildFolders, offlineDoctorConfig, runCliChild } from "../helpers/cli-child.js";
 import { startRelayChild } from "../helpers/relay-child.js";
@@ -25,6 +25,7 @@ import { prepareCursorWorkspaces } from "../../src/cursor-workspace.js";
 import { CursorRegistry } from "../../src/cursor-registry.js";
 import type { CursorArgv, CursorRunner } from "../../src/cursor-runner.js";
 import { assistant, CHAT_ID, init, result } from "../fixtures/cursor-events.js";
+import { signedInProcess } from "../helpers/cursor-fake-agent.js";
 
 const healthPath = "/__subswitch/health";
 const cursorModel = "cursor:composer-2.5";
@@ -48,7 +49,7 @@ async function expectError(response: Response, status: number, message: string) 
 }
 
 test("serve reloads its explicit file after the gate and keeps the health identity", async t => {
-  const initial = { hints: { notEnabled: "First fixture hint." } };
+  const initial = { hints: { notEnabled: "First fixture hint." }, providers: { cursor: { enabled: false } } };
   const relay = await startRelayChild({ config: initial });
   t.after(relay.cleanup);
   await relay.waitFor("subswitch ready");
@@ -57,7 +58,7 @@ test("serve reloads its explicit file after the gate and keeps the health identi
   assert.equal(before.pid, relay.child.pid);
   await expectError(await post(url, cursorModel), 400, `Cursor is not turned on. ${initial.hints.notEnabled}`);
 
-  const next = { hints: { notEnabled: "Next fixture hint." } };
+  const next = { ...initial, hints: { notEnabled: "Next fixture hint." } };
   await writeFile(relay.folders.configFile, JSON.stringify({ ...next, port: relay.port }));
   await delay(1050, undefined, { signal: t.signal });
   await expectError(await post(url, cursorModel), 400, `Cursor is not turned on. ${next.hints.notEnabled}`);
@@ -93,7 +94,72 @@ async function watched(t: TestContext, source: ConfigReloadSource, options: NonN
 const reloaded = "level=info event=config_reloaded";
 const restart = "level=info event=config_restart_required";
 const rejected = (reason: string) => `level=warn event=config_reload_rejected reason=${reason}`;
+const cursorDisabled = { providers: { cursor: { enabled: false } } };
 const cursorOff = (hint: string) => `Cursor is not turned on. ${hint}`;
+const cursorRetry = "Subswitch tries the start again on the next valid request after 30 seconds.";
+const cursorBinaryMissing = `Subswitch could not find a usable Cursor CLI binary. ${cursorRetry}`;
+const cursorStateFolder = `Subswitch could not use a private Cursor state folder. ${cursorRetry}`;
+const cursorStartTimeout = `Subswitch timed out while it prepared Cursor. ${cursorRetry}`;
+
+test("keeps user alias providers at start and after a project edit", async t => {
+  const files = await configFiles(t, true);
+  await files.write({ providers: { gemini: { aliases: { worker: "gemini-4-hydrogen-low" } },
+    codex: { aliases: { reviewer: "gpt-5.5" } } } });
+  await files.write({ providers: { codex: { aliases: { worker: "gpt-6.1-sol" } } } }, files.project);
+  const prepared = prepareConfigReload(files.source);
+  assert.ok(prepared.ok);
+  const logs: string[] = [], refusedStoreCalls: string[] = [];
+  const deps = buildTestDeps(prepared.value.initial.config, createConsoleLogger("info", line => logs.push(line)), { refusedStoreCalls });
+  assert.ok(deps.ok);
+  t.after(deps.value.shutdownProviders);
+  let now = 0;
+  const check = deps.value.watchConfig(prepared.value, { monotonic: () => now });
+  const route = (name: string) => {
+    const resolution = check().resolve(name);
+    return resolution.kind === "resolved" ? [resolution.target.provider, resolution.target.id] : [resolution.kind];
+  };
+  assert.deepEqual(route("worker"), ["gemini", "gemini-4-hydrogen-low"]);
+  assert.deepEqual(route("reviewer"), ["codex", "gpt-5.5"]);
+  await files.write({ providers: { codex: { aliases: {
+    worker: "gpt-6.1-sol", reviewer: "k3.1-pro", spare: "gpt-6.1-sol",
+  } } } }, files.project);
+  now += 1000;
+  assert.deepEqual(route("worker"), ["gemini", "gemini-4-hydrogen-low"]);
+  assert.deepEqual(route("reviewer"), ["codex", "gpt-5.5"]);
+  assert.deepEqual(route("spare"), ["codex", "gpt-6.1-sol"]);
+  assert.deepEqual(logs.filter(line => /event=(?:alias_rejected|config_reloaded)\b/.test(line)).map(line =>
+    line.match(/event=\w+/)?.[0]), ["event=alias_rejected", "event=alias_rejected", "event=alias_rejected", "event=config_reloaded"]);
+  assert.deepEqual(refusedStoreCalls, []);
+});
+
+test("refuses taken project alias names and applies a new name when the user file is absent at reload", async t => {
+  const files = await configFiles(t, true);
+  const prepared = prepareConfigReload(files.source);
+  assert.ok(prepared.ok);
+  const logs: string[] = [];
+  const deps = buildTestDeps(prepared.value.initial.config, createConsoleLogger("info", line => logs.push(line)));
+  assert.ok(deps.ok);
+  t.after(deps.value.shutdownProviders);
+  let now = 0;
+  const check = deps.value.watchConfig(prepared.value, { monotonic: () => now });
+  const composer = check().resolve("composer");
+
+  await files.write({ providers: { codex: { aliases: {
+    "gpt-6.2-sol": "k3.1-pro", composer: "gpt-5.5", fast: "k3.1-pro",
+  } } } }, files.project);
+  now += 1000;
+  assert.deepEqual(check().resolve("sol"), {
+    kind: "resolved", target: { provider: "codex", id: "gpt-6.2-sol", family: "sol" },
+  });
+  assert.deepEqual(check().resolve("composer"), composer);
+  const fast = check().resolve("fast");
+  assert.equal(fast.kind === "resolved" ? fast.target.provider : fast.kind, "kimi");
+  for (const name of ["gpt-6\\.2-sol", "composer"]) {
+    assert.ok(logs.some(line => new RegExp(`event=alias_rejected\\b.*\\b${name}\\b.*move it to the user config`).test(line)), name);
+  }
+  assert.ok(!logs.some(line => /event=alias_rejected\b.*\bfast\b/.test(line)));
+  assert.equal(logs.filter(line => line === reloaded).length, 1);
+});
 
 test("warns about a Together host override only when the reload accepts it", async t => {
   const files = await configFiles(t);
@@ -168,7 +234,61 @@ test("adds and removes the Together fallback row with its block at reload", asyn
   assert.deepEqual(events(), [ignored, unknownAlias, reloaded, rejected("schema"), ignored, unknownAlias, reloaded]);
 });
 
-test("forwards a missing Together sign-in only while its provider block is active", async t => {
+test("TP-94 and TP-95: keeps auto source rows and drops an explicit off row without reads", async t => {
+  const files = await configFiles(t);
+  const base = { authFallbacks: { carbon: { claudeModel: "opus" }, "k3.1-pro": { claudeModel: "opus" },
+    "cursor:grok": { claudeModel: "opus" } } };
+  const off = { ...base, providers: { gemini: { enabled: false }, kimi: { enabled: false }, cursor: { enabled: false } } };
+  await files.write(off);
+  const prepared = prepareConfigReload(files.source);
+  assert.ok(prepared.ok);
+  const logs: string[] = [], refusedStoreCalls: string[] = [];
+  const deps = buildTestDeps(prepared.value.initial.config, createConsoleLogger("info", line => logs.push(line)), { refusedStoreCalls });
+  assert.ok(deps.ok);
+  t.after(deps.value.shutdownProviders);
+  let now = 0;
+  const check = deps.value.watchConfig(prepared.value, { monotonic: () => now });
+  const sources = () => [...check().authFallbacks.keys()];
+  assert.deepEqual(sources(), []);
+  await files.write(base);
+  now += 1000;
+  assert.deepEqual(sources(), ["carbon", "k3.1-pro", "cursor:grok"]);
+  await files.write(off);
+  now += 1000;
+  assert.deepEqual(sources(), []);
+  assert.deepEqual(logs.filter(line => line.includes("event=auth_fallback_ignored ")),
+    ["model=gemini-4-carbon", "model=k3.1-pro", "entry=3", "model=gemini-4-carbon", "model=k3.1-pro", "entry=3"]
+      .map(source => `level=warn event=auth_fallback_ignored ${source} reason=provider_off`));
+  assert.deepEqual(refusedStoreCalls, []);
+});
+
+test("TP-95 and TP-101: reloads the Gemini source without reads until a valid auto request", async t => {
+  const files = await configFiles(t);
+  const origin = await startFakeUpstream((_req, res) => res.end("from Claude"));
+  t.after(origin.close);
+  const base = { anthropic: { baseUrl: origin.url }, authFallbacks: { carbon: { claudeModel: "opus" } } };
+  await files.write(base);
+  const calls: string[] = [];
+  const relay = await watched(t, files.source, { providerDeps: { gemini: { reader: {
+    probe: async () => { calls.push("probe"); return ok({ modifiedAtMs: 1 }); },
+    readSecret: async () => { calls.push("read"); return err("missing"); },
+  }, fetch: async () => assert.fail("Unexpected Google request") } } });
+  assert.deepEqual(calls, []);
+  await files.write({ ...base, providers: { gemini: { enabled: false } } });
+  relay.nextGate();
+  await expectError(await post(relay.url, "carbon"), 400, "Gemini is not turned on.");
+  await files.write(base);
+  relay.nextGate();
+  assert.equal(await (await post(relay.url, "claude-opus-5-5")).text(), "from Claude");
+  assert.deepEqual(calls, []);
+  await expectError(await post(relay.url, "carbon"), 401,
+    "Subswitch did not find the Gemini sign-in in Keychain. Sign in again with `agy` in your own Terminal.");
+  assert.deepEqual(calls, ["probe", "read"]);
+  assert.equal(origin.requests.length, 1);
+  assert.deepEqual(relay.events(), [reloaded, reloaded]);
+});
+
+test("requires the Together block before it checks for a key", async t => {
   const files = await configFiles(t);
   const origin = await startFakeUpstream((_req, res) => res.end("from Claude"));
   t.after(origin.close);
@@ -179,21 +299,18 @@ test("forwards a missing Together sign-in only while its provider block is activ
     exec: async () => assert.fail("unexpected Keychain call") } } });
   const missing = 'Together key is missing. Set TOGETHER_API_KEY or add the macOS Keychain item "Subswitch Together API key".';
 
-  await expectError(await post(relay.url, model), 401, missing);
+  await expectError(await post(relay.url, model), 400, "Together is not turned on.");
   assert.equal(origin.requests.length, 0);
 
   await files.write({ ...base, providers: { together: {} } });
   relay.nextGate();
-  const switched = await post(relay.url, model);
-  assert.equal(switched.status, 200);
-  assert.equal(await switched.text(), "from Claude");
-  assert.equal(origin.requests.length, 1);
-  assert.equal(JSON.parse(origin.requests[0]?.body.toString() ?? "null")?.model, "claude-opus-5-5");
+  await expectError(await post(relay.url, model), 401, missing);
+  assert.equal(origin.requests.length, 0);
 
   await files.write(base);
   relay.nextGate();
-  await expectError(await post(relay.url, model), 401, missing);
-  assert.equal(origin.requests.length, 1);
+  await expectError(await post(relay.url, model), 400, "Together is not turned on.");
+  assert.equal(origin.requests.length, 0);
   assert.deepEqual(relay.events(), [reloaded, reloaded]);
 });
 
@@ -216,17 +333,16 @@ test("omits fallback keys from stderr and health and keeps the normal Together r
   const health = JSON.stringify(await readHealth(url));
   for (const marker of markers) assert.ok(!`${relay.stderr}\n${health}`.includes(marker), "A source key reached an output");
 
-  await expectError(await post(url, model), 401,
-    'Together key is missing. Set TOGETHER_API_KEY or add the macOS Keychain item "Subswitch Together API key".');
+  await expectError(await post(url, model), 400, "Together is not turned on.");
   assert.equal(origin.requests.length, 0);
 });
 
 test("accepts a new user file, refuses project hints, and keeps the last config after source loss", async t => {
   const files = await configFiles(t, true);
-  const relay = await watched(t, files.source);
+  const relay = await watched(t, files.source, { providerDeps: { cursor: { prepare: async () => err("binary_missing") } } });
   const hint = "User fixture hint.";
-  await files.write({ hints: { notEnabled: hint } });
-  await expectError(await post(relay.url, cursorModel), 400, "Cursor is not turned on.");
+  await files.write({ ...cursorDisabled, hints: { notEnabled: hint } });
+  await expectError(await post(relay.url, cursorModel), 503, cursorBinaryMissing);
   relay.nextGate();
   await expectError(await post(relay.url, cursorModel), 400, cursorOff(hint));
 
@@ -244,7 +360,7 @@ test("accepts a new user file, refuses project hints, and keeps the last config 
 
 test("keeps a loaded source that vanishes between stat and load", async t => {
   const files = await configFiles(t, true);
-  await files.write({ hints: { notEnabled: "Keep this hint." } });
+  await files.write({ ...cursorDisabled, hints: { notEnabled: "Keep this hint." } });
   let removeBeforeRead = false;
   const { unlinkSync } = await import("node:fs");
   const relay = await watched(t, { ...files.source, load: parse => {
@@ -260,7 +376,7 @@ test("keeps a loaded source that vanishes between stat and load", async t => {
 
 test("launchd refuses unsafe pinned files and accepts a mode-only repair", async t => {
   const relay = await startRelayChild({ env: { SUBSWITCH_MANAGED_BY: "launchd" },
-    config: { hints: { notEnabled: "Safe fixture hint." } } });
+    config: { ...cursorDisabled, hints: { notEnabled: "Safe fixture hint." } } });
   t.after(relay.cleanup);
   await relay.waitFor("subswitch ready");
   const { configFile, home } = relay.folders;
@@ -268,7 +384,7 @@ test("launchd refuses unsafe pinned files and accepts a mode-only repair", async
     await delay(1050, undefined, { signal: t.signal });
     await expectError(await post(`http://127.0.0.1:${relay.port}`, cursorModel), 400, cursorOff(hint));
   };
-  await writeFile(configFile, JSON.stringify({ port: relay.port, hints: { notEnabled: "Repaired fixture hint." } }));
+  await writeFile(configFile, JSON.stringify({ ...cursorDisabled, port: relay.port, hints: { notEnabled: "Repaired fixture hint." } }));
   await chmod(configFile, 0o620);
   await send("Safe fixture hint.");
   await chmod(configFile, 0o600);
@@ -367,7 +483,7 @@ for (const [label, status, message] of [
     await files.write(edited);
     relay.nextGate();
     await expectError(await post(relay.url, GEMINI_TEST_MODEL), status, message);
-    await files.write({ hints: { notEnabled: "Gemini off fixture." } });
+    await files.write({ hints: { notEnabled: "Gemini off fixture." }, providers: { gemini: { enabled: false } } });
     relay.nextGate();
     await expectError(await post(relay.url, GEMINI_TEST_MODEL), 400, "Gemini is not turned on. Gemini off fixture.");
     await files.write(on);
@@ -448,7 +564,7 @@ test("the next request after the gate can turn Kimi on without a restart", async
   const kimi = await startFakeUpstream(sseHandler(kimiReply));
   t.after(kimi.close);
   const files = await configFiles(t);
-  const base = { anthropic: { baseUrl: kimi.url } };
+  const base = { anthropic: { baseUrl: kimi.url }, providers: { kimi: { enabled: false } } };
   await files.write(base);
   const relay = await watched(t, files.source, { providerDeps: { kimi: kimiFixture(kimi.url) } });
   const model = "kimi:k3";
@@ -462,8 +578,8 @@ test("the next request after the gate can turn Kimi on without a restart", async
   assert.deepEqual(relay.events(), [reloaded]);
 });
 
-const paidModel = "cursor:cursor-grok-4.7-high";
-const paidRefusal = "This model is not in the Cursor base pool, and this config turns paid models off (providers.cursor.allowPaidModels is false).";
+const paidModel = "cursor:claude-opus-5-5-high";
+const paidRefusal = "This model is not in the Cursor base pool. To use paid models, set providers.cursor.allowPaidModels to true.";
 const concurrencyRefusal = "Cursor CLI has reached the providers.cursor.maxConcurrentRuns limit.";
 const chunkA = "a".repeat(200);
 const chunkB = "b".repeat(200);
@@ -492,8 +608,9 @@ const cursorReply = (text: string) => Readable.from(frames(init, assistant(text)
 
 async function cursorRig(t: TestContext, initial?: Record<string, unknown>, options: {
   readonly firstPrepare?: () => Promise<void>;
+  readonly firstWorkspace?: () => Promise<void>;
   readonly firstRun?: () => Readable;
-  readonly missing?: boolean;
+  readonly firstMissing?: boolean;
   readonly window?: number;
   readonly run?: (form: Extract<CursorArgv, { kind: "run" }>) => ReturnType<CursorRunner["start"]>;
 } = {}) {
@@ -502,10 +619,11 @@ async function cursorRig(t: TestContext, initial?: Record<string, unknown>, opti
   const stateDir = join(files.root, "state");
   await mkdir(stateDir, { mode: 0o700 });
   await writeFile(entryPath, "// Fixture entry.\n");
-  const calls = { starts: [] as number[], prepare: 0, workspaces: 0, closes: 0, stops: 0, runs: [] as CursorArgv[] };
+  const calls = { starts: [] as number[], prepare: 0, workspaces: 0, runners: 0, closes: 0, stops: 0, runs: [] as CursorArgv[] };
   let onSnapshot = () => {};
   let now = 0;
   const runner: CursorRunner = { start: form => {
+    if (form.kind === "status") return ok(signedInProcess());
     if (form.kind !== "run") return cursorProcess(Readable.from([]));
     calls.runs.push(form);
     if (options.run !== undefined) return options.run(form);
@@ -521,13 +639,22 @@ async function cursorRig(t: TestContext, initial?: Record<string, unknown>, opti
     onStart: port => calls.starts.push(port), onClose: () => { calls.closes++; },
     prepare: async () => {
       calls.prepare++;
-      await options.firstPrepare?.();
-      return options.missing ? err("binary_missing") : ok({ stateDir, entryPath, runnerFor: () => runner });
+      if (calls.prepare === 1) {
+        await options.firstPrepare?.();
+        if (options.firstMissing) return err("binary_missing");
+      }
+      return ok({ stateDir, entryPath, runnerFor: () => { calls.runners++; return runner; } });
     },
-    prepareWorkspaces: (...args) => { calls.workspaces++; return prepareCursorWorkspaces(...args); },
+    prepareWorkspaces: async (...args) => {
+      calls.workspaces++;
+      const result = await prepareCursorWorkspaces(...args);
+      if (calls.workspaces === 1) await options.firstWorkspace?.();
+      return result;
+    },
   } } }, () => onSnapshot());
   const apply = async (cursor?: Record<string, unknown>) => { await write(cursor); relay.nextGate(); await relay.ready(); };
-  return { ...relay, calls, apply, files, write, expired: () => { now += 2000; }, off: cursorOff("Ask about cursor."),
+  return { ...relay, calls, apply, files, write, advanceCursorClock: (ms: number) => { now += ms; },
+    expired: () => { now += 2000; }, off: cursorOff("Ask about cursor."),
     send: (model = cursorModel, path = "/v1/messages", extra?: Record<string, unknown>) => post(relay.url, model, path, extra),
     onCapture: (fn: () => void) => { onSnapshot = fn; } };
 }
@@ -552,13 +679,35 @@ function holdUpload(url: string, model: string) {
   return { reply, release, close: () => abort.abort() };
 }
 
+test("reloads Cursor aliases, but keeps the first Cursor restart settings (TP-47)", async t => {
+  const relay = await cursorRig(t, { aliases: { quick: "composer" }, maxConcurrentRuns: 1 });
+  await expectCursorText(await relay.send("cursor:quick"), "Full fixture reply.");
+
+  await relay.apply({ aliases: { quick: "grok-4.6", new: "composer" }, maxConcurrentRuns: 2 });
+
+  assert.deepEqual(relay.events(), [restart, reloaded]);
+  await expectCursorText(await relay.send("cursor:quick"), "Full fixture reply.");
+  await expectCursorText(await relay.send("cursor:new"), "Full fixture reply.");
+  assert.deepEqual(relay.calls.runs.flatMap(form => form.kind === "run" ? [form.model] : []),
+    ["composer-2.5", "cursor-grok-4.6-high", "composer-2.5"]);
+});
+
+test("reports a restart when a return to auto mode keeps the first Cursor binary path", async t => {
+  const relay = await cursorRig(t, { binaryPath: "/fixture/cursor-agent" });
+  await expectCursorText(await relay.send(), "Full fixture reply.");
+  await relay.apply();
+  assert.deepEqual(relay.events(), [restart, reloaded]);
+  await expectCursorText(await relay.send(), "Full fixture reply.");
+  assert.equal(relay.calls.prepare, 1);
+});
+
 const cursorLimits = { allowPaidModels: false, maxConcurrentRuns: 1 };
 
 test("the first Cursor reload owns one record through rejection, removal, re-add, and shutdown", async t => {
   const entered = barrier();
   const pipe = new PassThrough();
   t.after(() => { pipe.destroy(); });
-  const relay = await cursorRig(t, undefined, { window: 256, firstRun: () => { entered.release(); return pipe; } });
+  const relay = await cursorRig(t, { enabled: false }, { window: 256, firstRun: () => { entered.release(); return pipe; } });
   await expectError(await relay.send(), 400, relay.off);
   await relay.apply(cursorLimits);
   const old = relay.send();
@@ -572,7 +721,7 @@ test("the first Cursor reload owns one record through rejection, removal, re-add
     const count = await relay.send(cursorModel, countPath);
     assert.equal(count.status, 200);
     assert.ok(z.object({ input_tokens: z.number().positive() }).safeParse(await count.json()).success);
-    await relay.apply();
+    await relay.apply({ enabled: false });
     const long = { messages: [{ role: "user", content: "x".repeat(1024) }] };
     for (const path of ["/v1/messages", countPath]) {
       await expectError(await relay.send(cursorModel, path), 400, relay.off);
@@ -594,7 +743,7 @@ test("the first Cursor reload owns one record through rejection, removal, re-add
     assert.equal(relay.calls.starts.length, 1);
     assert.equal(relay.calls.prepare, 1);
     assert.equal(relay.calls.workspaces, 1);
-    await relay.apply();
+    await relay.apply({ enabled: false });
     await relay.shutdownProviders();
     await relay.shutdownProviders();
     assert.equal(relay.calls.closes, 1);
@@ -612,7 +761,7 @@ test("an empty Cursor block restores the same record after removal", async t => 
   assert.equal(relay.calls.starts.length, 1);
   assert.equal(relay.calls.workspaces, 1);
 
-  await relay.apply();
+  await relay.apply({ enabled: false });
   await expectError(await relay.send(cursorModel), 400, relay.off);
   await relay.apply({});
   const next = await relay.send(cursorModel, "/v1/messages", { messages: [
@@ -626,20 +775,33 @@ test("an empty Cursor block restores the same record after removal", async t => 
   assert.ok(resumed?.kind === "run" && resumed.resume === CHAT_ID);
 });
 
-test("a re-added Cursor block without the paid key runs paid models again", async t => {
-  const relay = await cursorRig(t, {});
-  await relay.apply();
-  await expectError(await relay.send(paidModel), 400, relay.off);
-  await relay.apply({ allowPaidModels: false });
-  await expectError(await relay.send(paidModel), 400, paidRefusal);
-  assert.equal(relay.calls.runs.length, 0);
-  await relay.apply({});
+test("removal of the paid key refuses the next paid request after a reload", async t => {
+  const relay = await cursorRig(t, { allowPaidModels: true });
   await expectCursorText(await relay.send(paidModel), "Full fixture reply.");
-  assert.deepEqual(relay.calls.runs.map(form => form.kind === "run" && form.model), ["cursor-grok-4.7-high"]);
-  assert.equal(relay.calls.starts.length, 1);
-  assert.equal(relay.calls.workspaces, 1);
-  assert.deepEqual(relay.events(), [reloaded, reloaded, reloaded]);
+  assert.equal(relay.calls.runs.length, 1);
+
+  await relay.apply({});
+
+  await expectError(await relay.send(paidModel), 400, paidRefusal);
+  assert.equal(relay.calls.runs.length, 1);
+  assert.deepEqual(relay.events(), [reloaded]);
 });
+
+for (const cursor of [{ allowPaidModels: false }, undefined]) {
+  test(`TP-124: paid refusal and token count do not start cold Cursor after reload to ${cursor ? "configured" : "auto"}`, async t => {
+    const relay = await cursorRig(t, { allowPaidModels: true });
+    await relay.apply(cursor);
+
+    await expectError(await relay.send(paidModel), 400, paidRefusal);
+    const count = await relay.send(paidModel, "/v1/messages/count_tokens");
+    assert.equal(count.status, 200);
+    assert.ok(z.object({ input_tokens: z.number().positive() }).safeParse(await count.json()).success);
+    assert.deepEqual(relay.calls.starts, []);
+    assert.equal(relay.calls.prepare, 0);
+    assert.equal(relay.calls.workspaces, 0);
+    assert.deepEqual(relay.calls.runs, []);
+  });
+}
 
 test("new paid requests stop at the new rule while an upload holds the old rule and output cap", async t => {
   const captured = barrier();
@@ -665,7 +827,7 @@ test("new paid requests stop at the new rule while an upload holds the old rule 
     assert.deepEqual(outputSchema.parse(await next.json()), {
       stop_reason: "max_tokens", content: [{ type: "text", text: chunkA }], usage: { output_tokens: 50 },
     });
-    assert.deepEqual(relay.calls.runs.map(form => form.kind === "run" && form.model), ["cursor-grok-4.7-high", "composer-2.5"]);
+    assert.deepEqual(relay.calls.runs.map(form => form.kind === "run" && form.model), ["claude-opus-5-5-high", "composer-2.5"]);
     assert.deepEqual(relay.events(), [reloaded]);
   } finally { old.close(); }
 });
@@ -674,48 +836,118 @@ test("a first Cursor start still serves each view after removal and re-add", asy
   const permit = barrier();
   const entered = barrier();
   const captured = barrier();
-  const relay = await cursorRig(t, undefined, { firstPrepare: async () => { entered.release(); await permit.wait(); } });
+  const relay = await cursorRig(t, { enabled: false }, { firstPrepare: async () => { entered.release(); await permit.wait(); } });
   await relay.apply({ allowPaidModels: true });
-  await entered.wait();
+  assert.deepEqual(relay.calls.starts, []);
   relay.onCapture(() => captured.release());
   const old = relay.send(paidModel);
   try {
     await captured.wait();
-    await relay.apply();
+    await entered.wait();
+    await relay.apply({ enabled: false });
     await expectError(await relay.send(paidModel), 400, relay.off);
     await relay.apply({ allowPaidModels: false });
-    const next = relay.send(paidModel);
+    await expectError(await relay.send(paidModel), 400, paidRefusal);
+    const count = await relay.send(paidModel, "/v1/messages/count_tokens");
+    assert.equal(count.status, 200);
+    assert.ok(z.object({ input_tokens: z.number().positive() }).safeParse(await count.json()).success);
     assert.equal(relay.calls.starts.length, 1);
     assert.equal(relay.calls.workspaces, 0);
+    assert.equal(relay.calls.runs.length, 0);
     permit.release();
     await expectCursorText(await old, "Full fixture reply.");
-    await expectError(await next, 400, paidRefusal);
     assert.equal(relay.calls.runs.length, 1);
     assert.equal(relay.calls.workspaces, 1);
     assert.deepEqual(relay.events(), [reloaded, reloaded, reloaded]);
   } finally { permit.release(); await old.catch(() => {}); }
 });
 
-test("re-add keeps the reply from the first failed Cursor start", async t => {
-  const relay = await cursorRig(t, undefined, { missing: true });
+test("Cursor re-add waits for the retry interval and retries only on a valid Messages request", async t => {
+  const relay = await cursorRig(t, { enabled: false }, { firstMissing: true });
   await relay.apply(cursorLimits);
-  const first = await relay.send();
-  assert.equal(first.status, 503);
-  const failure = await first.text();
-  await relay.apply();
+  await expectError(await relay.send(), 503, cursorBinaryMissing);
+  await relay.apply({ enabled: false });
   await expectError(await relay.send(), 400, relay.off);
   await relay.apply(cursorLimits);
-  const next = await relay.send();
-  assert.equal(next.status, first.status);
-  assert.equal(await next.text(), failure);
+  relay.advanceCursorClock(29_999);
+  await expectError(await relay.send(), 503, cursorBinaryMissing);
+  assert.equal(relay.calls.starts.length, 1);
+  assert.equal(relay.calls.workspaces, 0);
+  assert.equal(relay.calls.runs.length, 0);
+
+  relay.advanceCursorClock(1);
+  const count = await relay.send(cursorModel, "/v1/messages/count_tokens");
+  assert.equal(count.status, 200);
+  assert.ok(z.object({ input_tokens: z.number().positive() }).safeParse(await count.json()).success);
+  await expectError(await relay.send(cursorModel, "/v1/messages", { max_tokens: 0 }), 400,
+    "The request is not a valid Cursor Messages request.");
+  await expectError(await relay.send(paidModel), 400, paidRefusal);
+  assert.equal(relay.calls.starts.length, 1);
+
+  await expectCursorText(await relay.send(), "Full fixture reply.");
+  assert.equal(relay.calls.starts.length, 2);
+  assert.equal(relay.calls.workspaces, 1);
+  assert.equal(relay.calls.runs.length, 1);
+});
+
+test("Cursor retries after setup rejects with a state folder error", async t => {
+  const relay = await cursorRig(t, cursorLimits, { firstPrepare: async () => { throw new Error("Fixture setup failure"); } });
+  await expectError(await relay.send(), 503, cursorStateFolder);
+  relay.advanceCursorClock(30_000);
+  await expectCursorText(await relay.send(), "Full fixture reply.");
+  assert.equal(relay.calls.starts.length, 2);
+  assert.equal(relay.calls.workspaces, 1);
+});
+
+test("a Cursor start timeout does not overlap the old workspace sweep or use its result", async t => {
+  const release = barrier();
+  const relay = await cursorRig(t, { requestTimeoutMs: 500 }, { firstWorkspace: () => release.wait() });
+  try {
+    await expectError(await relay.send(), 504, cursorStartTimeout);
+    assert.equal(relay.calls.workspaces, 1);
+    relay.advanceCursorClock(30_000);
+    await expectError(await relay.send(), 504, cursorStartTimeout);
+    assert.equal(relay.calls.starts.length, 1);
+    assert.equal(relay.calls.runs.length, 0);
+  } finally { release.release(); }
+  await setImmediate();
+  assert.equal(relay.calls.runners, 0, "A timed-out sweep must not create a runner");
+
+  await expectCursorText(await relay.send(), "Full fixture reply.");
+  assert.equal(relay.calls.starts.length, 2);
+  assert.equal(relay.calls.workspaces, 2);
+  assert.equal(relay.calls.runs.length, 1);
+});
+
+test("Cursor does not retry an eligible failed start after provider close", async t => {
+  const relay = await cursorRig(t, cursorLimits, { firstMissing: true });
+  await expectError(await relay.send(), 503, cursorBinaryMissing);
+  relay.advanceCursorClock(30_000);
+  await relay.shutdownProviders();
+
+  await expectError(await relay.send(), 503, "The relay is shutting down.");
   assert.equal(relay.calls.starts.length, 1);
   assert.equal(relay.calls.workspaces, 0);
   assert.equal(relay.calls.runs.length, 0);
 });
 
+test("the relay child exits cleanly with a Cursor retry pending", async t => {
+  const relay = await startRelayChild({ env: { PATH: "", SUBSWITCH_LIMIT_RECORDING: "0" } });
+  t.after(relay.cleanup);
+  await relay.waitFor("subswitch ready");
+  await expectError(await post(`http://127.0.0.1:${relay.port}`, cursorModel), 503, cursorBinaryMissing);
+
+  const deadline = new AbortController();
+  try {
+    assert.ok(relay.child.kill("SIGTERM"));
+    const exit = await Promise.race([relay.exited, delay(3000, "relay still active", { signal: deadline.signal })]);
+    assert.deepEqual(exit, [0, null]);
+  } finally { deadline.abort(); }
+});
+
 test("shutdown stops publication and Cursor starts before provider close completes", async t => {
   const files = await configFiles(t);
-  await files.write({ hints: { notEnabled: "Keep this snapshot." } });
+  await files.write({ ...cursorDisabled, hints: { notEnabled: "Keep this snapshot." } });
   let stopBeforeBuild = () => {};
   let reads = 0;
   let starts = 0;
@@ -757,7 +989,7 @@ test("the Gemini Keychain refusal stays latched after edit and off/on reloads", 
   await files.write({ providers: { gemini: { ...geminiTestProvider, requestTimeoutMs: 4000 } } });
   relay.nextGate();
   await expectError(await send(), 401, blocked);
-  await files.write({ hints: { notEnabled: "Gemini off fixture." } });
+  await files.write({ hints: { notEnabled: "Gemini off fixture." }, providers: { gemini: { enabled: false } } });
   relay.nextGate();
   await expectError(await send(), 400, "Gemini is not turned on. Gemini off fixture.");
   await files.write(on);
@@ -812,7 +1044,7 @@ test("the Codex stream keeps the start ping interval after a file edit", async t
 test("requests cannot publish a reload while the Cursor registry close is open", async t => {
   const relay = await cursorRig(t, cursorLimits);
   await expectCursorText(await relay.send(), "Full fixture reply.");
-  await relay.apply();
+  await relay.apply({ enabled: false });
   const entered = barrier();
   const release = barrier();
   const closeAll = CursorRegistry.prototype.closeAll;
@@ -862,7 +1094,7 @@ test("Cursor resumes an idle chat after re-add but refuses it after expiry", asy
   const follow = (content: unknown, text: string) => ({ messages: [
     { role: "user", content: "fixture" }, { role: "assistant", content }, { role: "user", content: text },
   ] });
-  await relay.apply();
+  await relay.apply({ enabled: false });
   assert.deepEqual(fields(await relay.ready()), healthBefore);
   assert.deepEqual(await doctorFields(undefined), doctorBefore);
   await expectError(await relay.send(cursorModel, "/v1/messages", follow(assistantTurn.content, "next")), 400, relay.off);
