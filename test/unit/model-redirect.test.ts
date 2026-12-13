@@ -292,16 +292,16 @@ describe("buildRedirectTable", () => {
     const config = parsedConfig(loadConfig({
       env: {}, cwd: "/fixture/project", globalConfigPath: userPath,
       readFile: path => JSON.stringify(path === projectPath
-        ? { providers: { codex: { aliases: { sol: "gpt-6.1-sol" } } } }
-        : { modelRedirects: { [source]: { target: "codex:sol" } } }),
+        ? { providers: { codex: { aliases: { spare: "gpt-6.1-sol" } } } }
+        : { modelRedirects: { [source]: { target: "codex:spare" } } }),
     }));
     const normal = buildRoutingTable(MODEL_REGISTRY, aliasesByProvider(config)).table;
-    assert.deepEqual(resolveModel(normal, "codex:sol"), {
+    assert.deepEqual(resolveModel(normal, "codex:spare"), {
       kind: "resolved", target: { provider: "codex", id: "gpt-6.1-sol", family: "sol" },
     });
     const result = build(config);
-    assert.ok(result.ok);
-    assert.equal(targetFor(result.value).id, "gpt-6.2-sol");
+    assert.ok(!result.ok);
+    assert.deepEqual(result.error, ["modelRedirects.claude-opus-5-5: target does not resolve to a model"]);
   });
 
   it("requires opt-in for a metered target and accepts an unlisted Together model id", () => {

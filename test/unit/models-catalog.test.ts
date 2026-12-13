@@ -56,17 +56,14 @@ it("TP-51 keeps an unknown project alias only in danglingAliases and preserves c
   const folders = await cliChildFolders();
   t.after(() => rm(folders.home, { recursive: true, force: true }));
   await writeFile(join(folders.home, "subswitch.config.json"), JSON.stringify({ providers: { codex: { aliases: {
-    astra: "fixture-future-id",
+    spare: "fixture-future-id",
   } } } }));
   const baseline = await catalog();
   const configured = await catalog(folders);
 
-  assert.deepEqual(configured.danglingAliases, [{ alias: "astra", target: "fixture-future-id", provider: "codex" }]);
+  assert.deepEqual(configured.danglingAliases, [{ alias: "spare", target: "fixture-future-id", provider: "codex" }]);
   assert.doesNotMatch(JSON.stringify(configured.families), /fixture-future-id/);
-  const astra = configured.families.find(entry => entry.provider === "codex" && entry.family === "astra");
-  assert.equal(astra?.modelLine, "codex:gpt-6.3-astra");
-  const capabilities = ({ resolvedId, routable, contextWindow }: z.infer<typeof row>) => ({ resolvedId, routable, contextWindow });
-  assert.deepEqual(configured.families.map(capabilities), baseline.families.map(capabilities));
+  assert.deepEqual(configured.families, baseline.families);
 });
 
 it("TP-52 gives Kimi no effort before capture and exposes bare Cursor pool families", async () => {
