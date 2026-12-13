@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
-import { lstat, readFile, writeFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
+import { lstat, mkdir, readFile, writeFile } from "node:fs/promises";
 import type { ServerResponse } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { bodyOf, bounded, deferred, get, handoverFixture, scratchHome, until } from "../helpers/relay-handover-process.js";
+import { bodyOf, bounded, cli, deferred, get, handoverFixture, launch, liveRelayPair, scratchHome, until } from "../helpers/relay-handover-process.js";
+import { reserveTestPort } from "../helpers/test-port.js";
 import { startFakeUpstream } from "./fake-upstreams.js";
-import { readRelayRecordForOwner } from "../../src/relay-record.js";
+import { BOOT_LOG_NAME, readRelayRecordForOwner, relayFolder } from "../../src/relay-record.js";
 
 const first = 'event: message_start\ndata: {"type":"message_start"}\n\n';
 const last = 'event: message_stop\ndata: {"type":"message_stop"}\n\n';
@@ -160,4 +162,98 @@ test("TP-153: a stream that the child admits before abort ends before the child 
   assert.deepEqual(await bounded(next.exited, "child did not exit after its last connection"), { code: 0, signal: null });
   await bounded(stopped.promise, "old stop did not wait for the child");
   assert.equal(relay.record().pid, process.pid);
+});
+
+test("TP-157: SIGTERM waits for the real replacement to abort before the old relay stops", async (t) => {
+  const fake = await upstream(t);
+  const old = await liveRelayPair(t, fake.config, "before commit");
+  await old.restart();
+  await old.waitFor("replacement listening");
+
+  assert.equal(old.child.kill("SIGTERM"), true);
+  await until(() => old.events.has("old SIGTERM received") || /event=shutting_down\b/.test(old.stderr()),
+    "old relay did not receive SIGTERM");
+  assert.doesNotMatch(old.stderr(), /event=shutting_down\b/);
+  await old.waitFor("replacement abort held");
+  assert.deepEqual(readRelayRecordForOwner(old.port, old.home), { ok: true, value: old.owner });
+  await checkReply(old.port);
+
+  old.command("release");
+  assert.deepEqual(await bounded(old.replacementExited, "replacement did not abort"), { code: 0, signal: null });
+  assert.deepEqual(await bounded(old.exited, "old relay did not stop after abort"), { code: 0, signal: null });
+  assert.match(old.stderr(), /event=relay_stopped\b[^\n]*\bsignal=SIGTERM\b/);
+  assert.deepEqual(readRelayRecordForOwner(old.port, old.home), { ok: true, value: undefined });
+});
+
+test("TP-158: SIGTERM after commit leaves the old relay's open stream in the drain", async (t) => {
+  const fake = await upstream(t);
+  const old = await liveRelayPair(t, fake.config, "after commit");
+  const body = bodyOf(await get(old.port, "/held"));
+  void body.catch(() => {});
+  await old.restart();
+  await until(() => {
+    const record = readRelayRecordForOwner(old.port, old.home);
+    return record.ok && record.value !== undefined && record.value.pid !== old.owner.pid;
+  }, "replacement did not take ownership");
+  await checkReply(old.port);
+
+  assert.equal(old.child.kill("SIGTERM"), true);
+  await until(() => old.events.has("old SIGTERM received") || /event=shutting_down\b/.test(old.stderr()),
+    "old relay did not receive SIGTERM");
+  assert.doesNotMatch(old.stderr(), /event=shutting_down\b/);
+  old.command("stop replacement");
+  assert.deepEqual(await bounded(old.replacementExited, "replacement did not stop"), { code: 0, signal: null });
+  (await bounded(fake.stream, "upstream did not start the old stream")).end(last);
+
+  assert.equal(await body, first + last);
+  assert.deepEqual(await bounded(old.exited, "old relay did not exit after drain"), { code: 0, signal: null });
+  assert.doesNotMatch(old.stderr(), /event=relay_stopped\b[^\n]*\bsignal=SIGTERM\b/);
+});
+
+test("the real replacement delivers a SIGTERM from before commit at activation", async (t) => {
+  const fake = await upstream(t);
+  const old = await liveRelayPair(t, fake.config, "before commit");
+  const held = bodyOf(await get(old.port, "/held"));
+  void held.catch(() => {});
+  await old.restart();
+  await old.waitFor("replacement listening");
+
+  old.command("stop replacement");
+  const bootLog = join(relayFolder(old.port, old.home), BOOT_LOG_NAME);
+  let earlyExit: unknown;
+  void old.replacementExited.then((exit) => { earlyExit = exit; });
+  await until(() => earlyExit !== undefined || readFileSync(bootLog, "utf8").includes("fixture: SIGTERM received"),
+    "replacement did not receive SIGTERM");
+  assert.equal(earlyExit, undefined, "SIGTERM must not terminate the replacement before activation");
+  assert.deepEqual(readRelayRecordForOwner(old.port, old.home), { ok: true, value: old.owner });
+
+  old.command("release");
+  assert.deepEqual(await bounded(old.replacementExited, "replacement did not act on queued SIGTERM"), { code: 0, signal: null });
+  assert.doesNotMatch(await readFile(bootLog, "utf8"), /subswitch ready/);
+  const log = await readFile(join(relayFolder(old.port, old.home), "relay.log"), "utf8");
+  assert.match(log, /event=relay_stopped\b[^\n]*\bsignal=SIGTERM\b/);
+  assert.deepEqual(readRelayRecordForOwner(old.port, old.home), { ok: true, value: undefined });
+  (await bounded(fake.stream, "upstream did not start the old stream")).end(last);
+  assert.equal(await held, first + last);
+  assert.deepEqual(await bounded(old.exited, "old relay did not finish drain"), { code: 0, signal: null });
+});
+
+test("SIGUSR2 logs a refusal when the relay could not publish its record", async (t) => {
+  const fake = await upstream(t);
+  const home = await scratchHome(t);
+  const { port, release } = await reserveTestPort();
+  const folder = relayFolder(port, home);
+  await mkdir(join(folder, ".."), { recursive: true, mode: 0o700 });
+  await writeFile(folder, "", { mode: 0o600 });
+  await writeFile(join(home, "subswitch.config.json"), JSON.stringify(fake.config), { mode: 0o600 });
+  const relay = launch(t, home, cli, ["serve", "--port", String(port)], false, { mode: "foreground" });
+  t.after(release);
+  await until(() => relay.stderr().includes("subswitch ready"), "relay did not start without a record");
+  assert.match(relay.stderr(), /relay record unavailable/);
+
+  assert.equal(relay.child.kill("SIGUSR2"), true);
+  await until(() => /event=handover_refused\b/.test(relay.stderr()), "no handover refusal log");
+  await checkReply(port);
+  assert.equal(relay.child.kill("SIGTERM"), true);
+  assert.deepEqual(await bounded(relay.exited, "relay did not stop"), { code: 0, signal: null });
 });

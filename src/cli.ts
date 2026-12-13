@@ -43,6 +43,7 @@ import { createRelayLogger, truncateLaunchdStderr, writeDrainDeadlineLineSync, w
 import { classifyRelay, createRelayNonce, ensureRelayFolder, publishRelayRecord, readHandoverRequest, readRelayRecord,
   readRelayRecordForOwner, readStopRequest, relayFolder, removeOwnRelayRecord, requestLoopbackHealth, STOP_REQUEST_MAX_AGE_MS } from "./relay-record.js";
 import { restartRelay } from "./relay-restart.js";
+import { watchRelaySignals } from "./relay-signals.js";
 import { stopRelay } from "./relay-stop.js";
 import { appendRotatingPrivateFile } from "./private-file.js";
 import { LimitRecorder, limitDirectory, withLimitRecorder, readLimitObservations } from "./limit-recorder.js";
@@ -384,26 +385,6 @@ function serveConfigSource(managedBy: "detach" | "launchd" | undefined): ConfigR
   return { paths: resolveConfigCandidates(options).paths, load: parse => parse(options) };
 }
 
-type RelaySignal = NonNullable<RelayStopFields["signal"]> | "SIGUSR2";
-type RelaySignalHandler = (signal: RelaySignal, at: number) => void;
-
-// A client can verify the child after the record rename but before the IPC ack.
-// Queue one signal until ownership is certain. A stop takes priority over a restart.
-function watchRelaySignals(): (run: RelaySignalHandler) => void {
-  let pending: { signal: RelaySignal; at: number } | undefined;
-  let handle: RelaySignalHandler = (signal, at) => {
-    if (pending === undefined || pending.signal === "SIGUSR2") pending = { signal, at };
-  };
-  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP", "SIGUSR2"] as const) {
-    if (signal === "SIGUSR2" && process.platform === "win32") continue;
-    process.on(signal, () => handle(signal, Date.now()));
-  }
-  return (run) => {
-    handle = run;
-    if (pending !== undefined) run(pending.signal, pending.at);
-  };
-}
-
 const serve = async (
   reload: PreparedConfigReload,
   verbose: boolean,
@@ -477,7 +458,8 @@ const serve = async (
     exit: (code) => process.exit(code),
   });
   const capability = effectiveConfig.configVersion === 2 ? deps.sharedRouting?.actions.capability : undefined;
-  const earlySignals = takeover ? watchRelaySignals() : undefined;
+  const watchSignals = () => watchRelaySignals((signal, run) => process.on(signal, run), process.platform, Date.now);
+  const earlySignals = takeover ? watchSignals() : undefined;
   let published;
   if (takeover) {
     const owner = { schemaVersion: 1, port: effectivePort, pid, nonce, version: SUBSWITCH_VERSION,
@@ -586,7 +568,7 @@ const serve = async (
     });
     setTimeout(() => { void exitAfterRenewals(1); }, SHUTDOWN_GRACE_MS).unref();
   };
-  const activateSignals = earlySignals ?? watchRelaySignals();
+  const activateSignals = earlySignals ?? watchSignals();
   activateSignals((signal, at) => {
     if (signal === "SIGUSR2") {
       if (handover === undefined) deps.logger.log("warn", "handover_refused");
