@@ -9,10 +9,10 @@ import { join, relative } from "node:path";
 import { performance } from "node:perf_hooks";
 import { it, type TestContext } from "node:test";
 import {
-  classifyRelay, ensureRelayFolder, openBootLog, publishRelayRecord, readBootTail, readRelayRecord, readStopRequest,
-  relayFolder, removeOwnRelayRecord, StopRequestLabelSchema, writeStopRequest,
+  classifyRelay, ensureRelayFolder, openBootLog, publishRelayRecord, readBootTail, readHandoverRequest, readRelayRecord,
+  readStopRequest, relayFolder, removeOwnHandoverRequest, removeOwnRelayRecord, StopRequestLabelSchema, writeHandoverRequest,
+  writeStopRequest,
 } from "../../src/relay-record.js";
-import * as relayRecord from "../../src/relay-record.js";
 import { SUBSWITCH_VERSION } from "../../src/version.js";
 import type { Result } from "../../src/result.js";
 
@@ -287,10 +287,7 @@ async function handoverFixture(t: TestContext) {
   const request = { targetPid: PID, nonce: NONCE, requestedAt: new Date(handoverNow).toISOString(),
     expectedVersion: "0.15.0", execPath, entry, requesterPid: 47 };
   const put = (change: object = {}) => writeFile(file, JSON.stringify({ ...request, ...change }), { mode: 0o600 });
-  const read = () => {
-    assert.equal(typeof relayRecord.readHandoverRequest, "function");
-    return relayRecord.readHandoverRequest(PORT, home, PID, NONCE, handoverNow);
-  };
+  const read = () => readHandoverRequest(PORT, home, PID, NONCE, handoverNow);
   return { home, directory, file, request, put, read };
 }
 
@@ -299,8 +296,7 @@ it("writes a private handover request and consumes it with resolved paths", asyn
   const alias = join(f.home, "bin");
   await symlink(f.request.execPath, alias);
   const request = { ...f.request, execPath: alias };
-  assert.equal(typeof relayRecord.writeHandoverRequest, "function");
-  assert.deepEqual(value(await relayRecord.writeHandoverRequest(PORT, f.home, request)), request);
+  assert.deepEqual(value(await writeHandoverRequest(PORT, f.home, request)), request);
   assert.deepEqual(JSON.parse(await readFile(f.file, "utf8")), request);
   assert.equal((await stat(f.file)).mode & 0o777, 0o600);
   assert.deepEqual(await readdir(f.directory), ["handover-request.json"]);
@@ -312,10 +308,10 @@ it("does not replace a handover request with invalid data or an unsafe launch pa
   const f = await handoverFixture(t);
   await f.put();
   for (const change of [{ entry: "entry.js" }, { entry: `/${"é".repeat(2500)}` }, { expectedVersion: "" }]) {
-    assert.deepEqual(await relayRecord.writeHandoverRequest(PORT, f.home, { ...f.request, ...change }), invalidRequest);
+    assert.deepEqual(await writeHandoverRequest(PORT, f.home, { ...f.request, ...change }), invalidRequest);
   }
   await chmod(f.request.entry, 0o620);
-  assert.deepEqual(await relayRecord.writeHandoverRequest(PORT, f.home, f.request), unsafe);
+  assert.deepEqual(await writeHandoverRequest(PORT, f.home, f.request), unsafe);
   assert.equal(await readFile(f.file, "utf8"), JSON.stringify(f.request));
   assert.deepEqual(await readdir(f.directory), ["handover-request.json"]);
 });
@@ -323,8 +319,7 @@ it("does not replace a handover request with invalid data or an unsafe launch pa
 it("does not let another requester remove a handover request", async (t) => {
   const f = await handoverFixture(t);
   await f.put();
-  assert.equal(typeof relayRecord.removeOwnHandoverRequest, "function");
-  const remove = (request: typeof f.request) => value(relayRecord.removeOwnHandoverRequest(PORT, f.home, request));
+  const remove = (request: typeof f.request) => value(removeOwnHandoverRequest(PORT, f.home, request));
   assert.equal(remove({ ...f.request, requesterPid: f.request.requesterPid + 1 }), false);
   assert.equal(remove(f.request), true);
   assert.equal(remove(f.request), false);
@@ -380,11 +375,11 @@ it("accepts a writable Node binary only when it is the running binary, and not i
   const running = process.execPath;
   t.after(() => { process.execPath = running; });
   await chmod(f.request.execPath, 0o777);
-  assert.deepEqual(await relayRecord.writeHandoverRequest(PORT, f.home, f.request), unsafe);
+  assert.deepEqual(await writeHandoverRequest(PORT, f.home, f.request), unsafe);
   await f.put();
   assert.deepEqual(f.read(), unsafe);
   process.execPath = f.request.execPath;
-  assert.deepEqual(value(await relayRecord.writeHandoverRequest(PORT, f.home, f.request)), f.request);
+  assert.deepEqual(value(await writeHandoverRequest(PORT, f.home, f.request)), f.request);
   assert.deepEqual(value(f.read()), { ...f.request, execPath: await realpath(f.request.execPath), entry: await realpath(f.request.entry) });
   await f.put({ entry: f.request.execPath });
   assert.deepEqual(f.read(), unsafe);
@@ -395,13 +390,13 @@ it("accepts a writable entry only when it is the running entry, and not in the b
   const argv = [...process.argv];
   t.after(() => { process.argv.splice(0, process.argv.length, ...argv); });
   await chmod(f.request.entry, 0o666);
-  assert.deepEqual(await relayRecord.writeHandoverRequest(PORT, f.home, f.request), unsafe);
+  assert.deepEqual(await writeHandoverRequest(PORT, f.home, f.request), unsafe);
   await f.put();
   assert.deepEqual(f.read(), unsafe);
   const alias = join(f.home, "entry-link.js");
   await symlink(f.request.entry, alias);
   process.argv[1] = alias;
-  assert.deepEqual(value(await relayRecord.writeHandoverRequest(PORT, f.home, f.request)), f.request);
+  assert.deepEqual(value(await writeHandoverRequest(PORT, f.home, f.request)), f.request);
   assert.deepEqual(value(f.read()), { ...f.request, execPath: await realpath(f.request.execPath), entry: await realpath(f.request.entry) });
   await f.put({ execPath: f.request.entry });
   assert.deepEqual(f.read(), unsafe);
@@ -414,12 +409,12 @@ it("keeps the launch path check when the running binary or entry was removed", a
   t.after(() => { process.execPath = binary; process.argv.splice(0, process.argv.length, ...argv); });
   process.execPath = join(f.home, "removed-node");
   process.argv[1] = join(f.home, "removed-entry.js");
-  assert.deepEqual(value(await relayRecord.writeHandoverRequest(PORT, f.home, f.request)), f.request);
+  assert.deepEqual(value(await writeHandoverRequest(PORT, f.home, f.request)), f.request);
   await chmod(f.request.entry, 0o666);
-  assert.deepEqual(await relayRecord.writeHandoverRequest(PORT, f.home, f.request), unsafe);
+  assert.deepEqual(await writeHandoverRequest(PORT, f.home, f.request), unsafe);
   await chmod(f.request.entry, 0o600);
   await chmod(f.request.execPath, 0o777);
-  assert.deepEqual(await relayRecord.writeHandoverRequest(PORT, f.home, f.request), unsafe);
+  assert.deepEqual(await writeHandoverRequest(PORT, f.home, f.request), unsafe);
 });
 
 it("refuses a handover launch file owned by neither the relay user nor root", async (t) => {
@@ -451,7 +446,7 @@ it("refuses a symlinked handover file or folder without following the link", asy
   assert.equal(await readFile(target, "utf8"), JSON.stringify(f.request));
   await symlink(join(f.home, ".cache"), join(linkedHome, ".cache"));
   await f.put();
-  assert.deepEqual(relayRecord.readHandoverRequest(PORT, linkedHome, PID, NONCE, handoverNow), unsafe);
+  assert.deepEqual(readHandoverRequest(PORT, linkedHome, PID, NONCE, handoverNow), unsafe);
   assert.equal(await readFile(f.file, "utf8"), JSON.stringify(f.request));
 });
 
@@ -470,9 +465,9 @@ it("refuses a handover request FIFO with no writer within the deadline", async (
   await writeFile(await recordPath(f.home), JSON.stringify(fixture()), { mode: 0o600 });
   await runFile("mkfifo", ["-m", "600", f.file]);
   const script = `
-    import * as records from ${JSON.stringify(new URL("../../src/relay-record.ts", import.meta.url).href)};
+    import { readHandoverRequest } from ${JSON.stringify(new URL("../../src/relay-record.ts", import.meta.url).href)};
     const [port, home, pid, nonce] = process.argv.slice(2);
-    console.log(JSON.stringify(records.readHandoverRequest?.(Number(port), home, Number(pid), nonce) ?? null));
+    console.log(JSON.stringify(readHandoverRequest(Number(port), home, Number(pid), nonce)));
   `;
   const result = await runFile(process.execPath,
     ["--import", "tsx", "--input-type=module", "-", String(PORT), f.home, String(PID), NONCE], script);

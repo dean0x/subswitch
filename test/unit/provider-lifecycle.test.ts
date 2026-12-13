@@ -134,7 +134,6 @@ for (const pending of [false, true]) {
       method: "POST", signal: AbortSignal.timeout(4000), headers: { "content-type": "application/json" },
       body: JSON.stringify({ model: "cursor:composer-2.5", max_tokens: 16, messages: [{ role: "user", content: "Fixture." }] }),
     });
-    assert.equal(typeof deps.disableCursorSweep, "function");
     const prepared = pending ? once(input, "prepare", { signal: AbortSignal.timeout(3000) }) : undefined;
     const reply = pending ? send() : undefined;
     await prepared;
