@@ -298,7 +298,8 @@ function runningPath(path: string | undefined): string | undefined {
 function resolveLaunchPath(path: string, uid: number, running: string | undefined): string | undefined {
   const resolved = realpathSync(path);
   if (!isLaunchPath(resolved)) return;
-  // This process already runs that file, so its owner and mode add no risk.
+  // A path equal to the real path of a file that this process started from skips
+  // the owner and mode check. This is a path match only, not a file identity check.
   // Common Node installs (for example a CI tool cache) have writable files.
   if (resolved === running) return resolved;
   const stat = lstatSync(resolved);
