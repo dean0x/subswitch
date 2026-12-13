@@ -208,7 +208,7 @@ for (const [text, expected] of [
 it("records closed exit facts of each CLI process and no CLI text", async () => {
   const marker = randomUUID();
   const ledger = cappedStarts({ start: ({ kind }) => ok({ stdout: new PassThrough(), stdin: new PassThrough(),
-    stderr: Promise.resolve(ok(Buffer.from(kind === "run" ? `Authentication required ${marker}` : ""))),
+    stderr: Promise.resolve(ok(Buffer.from(kind === "run" ? `Authentication required.\n${marker}` : ""))),
     exited: Promise.resolve(kind === "run" ? ok({ code: 1, signal: null }) : err("timeout" as const)), killGroup: () => {} }) });
   const run = ledger.runner.start({ kind: "run", workspace, model: "composer-2.5" });
   assert.ok(run.ok);

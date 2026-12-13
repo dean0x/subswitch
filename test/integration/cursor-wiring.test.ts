@@ -77,7 +77,8 @@ it("refuses Cursor but forwards Claude requests when the Cursor binary is absent
   assert.equal(response.status, 503);
   assert.equal(response.headers.get("x-should-retry"), "false");
   assert.deepEqual(await response.json(), {
-    type: "error", error: { type: "api_error", message: "Subswitch could not find a usable Cursor CLI binary." },
+    type: "error", error: { type: "api_error",
+      message: "Subswitch could not find a usable Cursor CLI binary. Subswitch tries the start again on the next valid request after 30 seconds." },
   });
   assert.equal(upstream.requests.length, 0);
 

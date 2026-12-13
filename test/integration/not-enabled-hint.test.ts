@@ -110,7 +110,8 @@ it("uses the current Cursor choice for complete and over-window requests", async
   const firstTurn = await send("/v1/messages");
   assert.equal(firstTurn.status, 503);
   assert.deepEqual(await firstTurn.json(), { type: "error", error: {
-    type: "api_error", message: "Subswitch could not find a usable Cursor CLI binary.",
+    type: "api_error",
+    message: "Subswitch could not find a usable Cursor CLI binary. Subswitch tries the start again on the next valid request after 30 seconds.",
   } });
   assert.deepEqual(ports, [address.port]);
   assert.ok(!events.includes("config_restart_required"));

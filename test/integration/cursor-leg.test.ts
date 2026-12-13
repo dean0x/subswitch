@@ -406,7 +406,8 @@ test("bounds the wait for a Cursor record that does not start in time", async (t
   try {
     const reply = await Promise.race([relay.post(request("wait")),
       delay(1000, undefined, { ref: false }).then(() => assert.fail("Cursor startup did not time out"))]);
-    await issue(reply, 504, "api_error", "Cursor CLI timed out.");
+    await issue(reply, 504, "api_error",
+      "Subswitch timed out while it prepared Cursor. Subswitch tries the start again on the next valid request after 30 seconds.");
     assert.deepEqual(relay.forms, []);
   } finally {
     start.abort();
@@ -483,7 +484,7 @@ test("refuses an unknown model exit without sending stderr or falling back", asy
   assert.doesNotMatch(JSON.stringify(relay.logs), /FAKE-CURSOR-STDERR/);
 });
 
-const signInStderr = "You are not logged in. FAKE-CURSOR-STDERR";
+const signInStderr = "You are not logged in.\nFAKE-CURSOR-STDERR";
 const usageRefusal = "You have reached your usage limit. FAKE-CURSOR-USAGE";
 
 test("returns the fixed 502 for a Cursor usage refusal on stderr", async t => {
@@ -502,19 +503,39 @@ test("passes a Cursor refusal in assistant text to the client unchanged", async 
   assert.doesNotMatch(JSON.stringify(relay.logs), /FAKE-CURSOR-USAGE/);
 });
 
-test("returns a local sign-in error for stderr on exit 1 even with a fallback row", async t => {
-  const relay = await fixture(t, { runs: { refused: { exit: 1, stderr: signInStderr } } }, {}, {
-    authFallbacks: { [model]: { claudeModel: "opus" } },
+for (const [label, stderr] of [
+  ["signed out", signInStderr],
+  ["authentication required", "Authentication required. Please run 'agent login' first.\nFAKE-CURSOR-STDERR"],
+  ["unauthorized", "Error: Unauthorized\nFAKE-CURSOR-STDERR"],
+] as const) {
+  test(`returns a local sign-in error for ${label} on exit 1 even with a fallback row`, async t => {
+    const relay = await fixture(t, { runs: { refused: { exit: 1, stderr } } }, {}, {
+      authFallbacks: { [model]: { claudeModel: "opus" } },
+    });
+    await issue(await relay.post(request("refused")), 401, "authentication_error", signInFailedText);
+    const logs = JSON.stringify(relay.logs);
+    assert.match(logs, /"event":"cursor_sign_in_failed"/);
+    // The fallback route logs the catalog ID, not the qualified request name.
+    assert.match(logs, /"model":"composer-2\.5"/);
+    assert.doesNotMatch(logs, /FAKE-CURSOR-STDERR/);
+    assert.equal(relay.upstream.requests.length, 0);
+    assert.deepEqual(await relay.workspaces(), []);
   });
-  await issue(await relay.post(request("refused")), 401, "authentication_error", signInFailedText);
-  const logs = JSON.stringify(relay.logs);
-  assert.match(logs, /"event":"cursor_sign_in_failed"/);
-  // The fallback route logs the catalog ID, not the qualified request name.
-  assert.match(logs, /"model":"composer-2\.5"/);
-  assert.doesNotMatch(logs, /FAKE-CURSOR-STDERR/);
-  assert.equal(relay.upstream.requests.length, 0);
-  assert.deepEqual(await relay.workspaces(), []);
-});
+}
+
+for (const [label, stderr] of [
+  ["an upgrade prompt", "You have reached your usage limit. Log in to upgrade your plan."],
+  ["an API key mention", "Usage limit reached for your API key."],
+] as const) {
+  test(`returns the general Cursor run error for a usage refusal with ${label}`, async t => {
+    const relay = await fixture(t, { runs: { refused: { exit: 1, stderr: `${stderr}\nFAKE-CURSOR-STDERR` } } });
+    await runFailed(await relay.post(request("refused")));
+    const logs = JSON.stringify(relay.logs);
+    assert.match(logs, /"event":"cursor_run_failed"/);
+    assert.doesNotMatch(logs, /cursor_sign_in_failed|FAKE-CURSOR-STDERR/);
+    assert.equal(relay.upstream.requests.length, 0);
+  });
+}
 
 const signedOutText = "The Cursor sign-in is absent. Run `agent login` in your own Terminal.";
 const signInUnknownText = "Subswitch could not verify the Cursor sign-in.";
@@ -613,7 +634,8 @@ test("continues after a denied built-in result", async (t) => {
 
 test("refuses unsafe startup state before any CLI start", async (t) => {
   const relay = await fixture(t, {}, {}, { unsafeState: true });
-  await issue(await relay.post(request("state")), 503, "api_error", "Subswitch could not use a private Cursor state folder.");
+  await issue(await relay.post(request("state")), 503, "api_error",
+    "Subswitch could not use a private Cursor state folder. Subswitch tries the start again on the next valid request after 30 seconds.");
   assert.deepEqual(relay.forms, []);
 });
 
@@ -1033,13 +1055,13 @@ test("reports fixed errors before and after the SSE head and keeps diagnostics o
     [["estimate", "error"], ["estimate", "error"], ["estimate", "error"], ["estimate", "error"]]);
 });
 
-test("starts one Cursor run with grok-4.7-high for cursor:grok after explicit opt-in (TP-53)", async (t) => {
-  const relay = await fixture(t, { runs: { paid: success("paid reply") } }, { allowPaidModels: true });
+test("starts one Cursor run with grok-4.7-high for cursor:grok from the included pool (TP-53)", async (t) => {
+  const relay = await fixture(t, { runs: { grok: success("grok reply") } });
 
-  const response = await relay.post({ ...request("paid"), model: "cursor:grok" });
+  const response = await relay.post({ ...request("grok"), model: "cursor:grok" });
 
   assert.equal(response.status, 200);
-  assert.deepEqual((await messageOf(response)).content, [textBlock("paid reply")]);
+  assert.deepEqual((await messageOf(response)).content, [textBlock("grok reply")]);
   assert.deepEqual(relay.forms.flatMap((form) => form.kind === "run" ? [form.model] : []), ["grok-4.7-high"]);
 });
 

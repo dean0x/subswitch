@@ -1207,16 +1207,17 @@ The [config reference](#config-reference) lists every key. Cursor does not use a
 Set `providers.cursor.enabled: false` to turn Cursor off with no restart.
 After the off setting takes effect, new Cursor requests get a local 400 (`Cursor is not turned on.`). The relay appends `hints.notEnabled`
 if you set it. A run that already started can finish. The relay does not log a restart
-notice for this change. Set `enabled: true` to turn Cursor on. The relay uses the same
-Cursor instance and does not repeat workspace setup. Remove the block to return to auto mode.
+notice for this change. Set `enabled: true` to turn Cursor on. If Cursor already started,
+the relay uses the same Cursor instance. Remove the block to return to auto mode.
 
 The relay keeps Cursor conversations and their workspaces when you turn Cursor off.
 A chat can resume after you turn Cursor on again if it has not expired and the request matches.
 The relay removes an expired chat when a request tries to resume it. When the relay stores a new chat,
 it also removes idle chats. Shutdown removes retained chats and their workspaces.
 
-The relay does not retry a failed Cursor start when you add the block again. If the first
-start could not find a usable Cursor CLI binary, new Cursor requests get the same failure.
+If Cursor setup fails or times out, the relay waits at least 30 seconds before it tries again.
+The next valid Cursor Messages request starts the retry after the previous setup ends.
+An off-to-on change does not reset the wait.
 
 Set `providers.cursor.aliases` to map a name under `cursor:` to a Cursor family, version or CLI ID.
 For example, `"aliases": { "quick": "grok" }` makes `cursor:quick` select the Grok family.

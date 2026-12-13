@@ -5,7 +5,7 @@ import { execFile, spawn } from "node:child_process";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { homedir } from "node:os";
 import { CursorConversations } from "./cursor-conversations.js";
-import { CURSOR_ERRORS, type CursorErrorCode } from "./cursor-errors.js";
+import { CURSOR_ERRORS, CURSOR_START_RETRY_DELAY_MS, cursorStartupReply, isRetryableCursorStart, type CursorErrorCode } from "./cursor-errors.js";
 import { countCursorTokens, prepareCursorRequest, type CursorLegLimits } from "./cursor-handler.js";
 import { createCursorLegCore, replyCursorFailure } from "./cursor-leg.js";
 import type { CursorModelLookups } from "./cursor-models.js";
@@ -396,7 +396,7 @@ export const createCursorHandlerView = (state: CursorViewState, limits: CursorLe
       });
       const ready = await Promise.race([state.startup(), disconnected]).finally(() => res.off("close", onClose));
       if (ready === null || !canReply(res)) return;
-      if (!ready?.ok) { replyCursorFailure(res, logger, CURSOR_ERRORS[ready?.error ?? "state_folder"]); return; }
+      if (!ready?.ok) { replyCursorFailure(res, logger, cursorStartupReply(ready?.error ?? "state_folder")); return; }
       return ready.value.handlePrepared(res, request.value, options);
     },
     handleCountTokens(_req, res, raw) {
@@ -408,53 +408,63 @@ export const createCursorHandlerView = (state: CursorViewState, limits: CursorLe
 
 const createCursorProvider = (ownedPort: () => number | undefined, logger: Logger, deps?: ProviderDepsById["cursor"]) => {
   let restartOnly: CursorRestartSettings | undefined;
-  const startAbort = new AbortController();
+  let stopPreparing: ((code: "startup_timeout" | "relay_shutting_down") => void) | undefined;
   let startup: Promise<CursorReady> | undefined;
+  let retryAt: number | undefined;
   let closing: Promise<void> | undefined;
   let registry: CursorRegistry | undefined;
-  const prepare = async (port: number, restartOnly: CursorRestartSettings): Promise<CursorReady> => {
-    const inputs = await (deps?.prepare(port) ?? resolveLiveCursor(restartOnly.binaryPath, process.env, homedir()));
+  const now = deps?.now ?? systemClock.monotonic;
+  const prepare = async (port: number, settings: CursorRestartSettings, signal: AbortSignal): Promise<CursorReady> => {
+    const inputs = await (deps?.prepare(port) ?? resolveLiveCursor(settings.binaryPath, process.env, homedir()));
     if (!inputs.ok) return inputs;
-    if (startAbort.signal.aborted) return err("timeout");
+    if (signal.aborted) return err("startup_timeout");
     const { stateDir, runnerFor, entryPath, probe } = inputs.value;
     const workspaces = await (deps?.prepareWorkspaces ?? prepareCursorWorkspaces)(stateDir, port, {
       ...(entryPath === undefined ? {} : { entryPath }),
       onCleanupFault: () => logger.log("warn", CURSOR_ERRORS.state_folder.event),
     });
     if (!workspaces.ok) return workspaces;
-    if (startAbort.signal.aborted) return err("timeout");
+    if (signal.aborted) return err("startup_timeout");
     const usage = new CursorUsageRecorder(stateDir, port, logger);
-    const now = deps?.now ?? systemClock.monotonic;
-    const conversations = new CursorConversations({ maxConversations: restartOnly.maxConversations,
-      conversationIdleMs: restartOnly.conversationIdleMs, now, onEvict: workspaces.value.remove });
-    registry = new CursorRegistry({ maxConcurrentRuns: restartOnly.maxConcurrentRuns,
+    const conversations = new CursorConversations({ maxConversations: settings.maxConversations,
+      conversationIdleMs: settings.conversationIdleMs, now, onEvict: workspaces.value.remove });
+    const nextRegistry = new CursorRegistry({ maxConcurrentRuns: settings.maxConcurrentRuns,
       removeWorkspace: workspaces.value.remove, conversations, usage });
-    const runner = registeredRunner(runnerFor(workspaces.value.folders), registry);
-    return ok(createCursorLegCore({ provider: restartOnly, runner, registry, workspaces: workspaces.value, conversations,
-      preflight: createCursorMcpPreflight(runner, now), usage, logger, probe }));
+    const runner = registeredRunner(runnerFor(workspaces.value.folders), nextRegistry);
+    const core = createCursorLegCore({ provider: settings, runner, registry: nextRegistry, workspaces: workspaces.value, conversations,
+      preflight: createCursorMcpPreflight(runner, now), usage, logger, probe });
+    registry = nextRegistry;
+    return ok(core);
   };
   const startCursor = (settings: CursorProviderConfig): Promise<CursorReady> | undefined => {
-    if (startup !== undefined || closing !== undefined) return startup;
+    if (closing !== undefined || stopPreparing !== undefined ||
+        (startup !== undefined && (retryAt === undefined || now() < retryAt))) return startup;
     const port = ownedPort();
     if (port === undefined) return;
     deps?.onStart?.(port);
-    restartOnly = cursorRestartSettings(settings);
-    let onStop = (): void => {};
+    restartOnly ??= cursorRestartSettings(settings);
+    retryAt = undefined;
+    const abort = new AbortController();
+    let stop = (_code: "startup_timeout" | "relay_shutting_down"): void => {};
     const stopped = new Promise<CursorReady>((resolve) => {
-      onStop = () => resolve(err("timeout"));
-      startAbort.signal.addEventListener("abort", onStop, { once: true });
+      stop = (code) => { abort.abort(); resolve(err(code)); };
     });
-    const timer = setTimeout(() => startAbort.abort(), restartOnly.requestTimeoutMs).unref();
-    startup = Promise.race([prepare(port, restartOnly).catch((): CursorReady => err("state_folder")), stopped]).finally(() => {
-      clearTimeout(timer);
-      startAbort.signal.removeEventListener("abort", onStop);
-    });
+    stopPreparing = stop;
+    const timer = setTimeout(() => stop("startup_timeout"), restartOnly.requestTimeoutMs).unref();
+    // A deadline ends the reply wait. The workspace sweep can still have work to do.
+    const prepared = prepare(port, restartOnly, abort.signal)
+      .catch((): CursorReady => err("state_folder"))
+      .finally(() => { stopPreparing = undefined; });
+    startup = Promise.race([prepared, stopped]).then((ready) => {
+      if (!ready.ok && isRetryableCursorStart(ready.error) && closing === undefined) retryAt = now() + CURSOR_START_RETRY_DELAY_MS;
+      return ready;
+    }).finally(() => clearTimeout(timer));
     return startup;
   };
   const close = (): Promise<void> => {
     deps?.onClose?.();
     closing ??= registry?.closeAll(PROVIDER_SHUTDOWN_MS) ?? Promise.resolve();
-    startAbort.abort();
+    stopPreparing?.("relay_shutting_down");
     return closing;
   };
   const viewFor = (settings: CursorProviderConfig, limits: CursorLegLimits): ProviderHandler => createCursorHandlerView({

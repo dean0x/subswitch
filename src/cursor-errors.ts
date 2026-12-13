@@ -5,9 +5,11 @@ import { CURSOR_EVENTS } from "./provider-events.js";
 const NO_RETRY = { "x-should-retry": "false" } as const;
 const RESUME_HINT = "Start a new session, or use /compact.";
 const SIGN_IN_HINT = "Run `agent login` in your own Terminal.";
+export const CURSOR_START_RETRY_DELAY_MS = 30_000;
+const START_RETRY_HINT = `Subswitch tries the start again on the next valid request after ${CURSOR_START_RETRY_DELAY_MS / 1000} seconds.`;
 
-/** Classify bounded stderr locally. Never return the matched text. */
-export const SIGN_IN_TEXT = /\b(?:log ?in|sign ?in|logged (?:in|out)|authenticat\w*|unauthori[sz]ed|api key)\b/i;
+/** Classify known lines in bounded stderr locally. Never return the matched text. */
+export const SIGN_IN_TEXT = /^[ \t]*(?:Authentication required\.?|Authentication required\. Please run 'agent login' first\.|Error: Unauthorized\.?|You are not logged in\.?)[ \t]*\r?$/im;
 
 type CursorEventName = (typeof CURSOR_EVENTS)[keyof typeof CURSOR_EVENTS];
 
@@ -74,6 +76,10 @@ export const CURSOR_ERRORS = {
   timeout: {
     status: 504, type: "api_error", event: CURSOR_EVENTS.timeout, headers: NO_RETRY,
     text: "Cursor CLI timed out.",
+  },
+  startup_timeout: {
+    status: 504, type: "api_error", event: CURSOR_EVENTS.startupTimeout, headers: NO_RETRY,
+    text: `Subswitch timed out while it prepared Cursor. ${START_RETRY_HINT}`,
   },
   signed_out: {
     status: 401, type: "authentication_error", event: CURSOR_EVENTS.signedOut, headers: NO_RETRY,
@@ -150,5 +156,18 @@ export const CURSOR_UNVERIFIED_BILLING = {
   text: "Subswitch has no verified billing for this Cursor model.",
 } as const;
 
+const RETRYABLE_START_ERRORS = {
+  binary_missing: { ...CURSOR_ERRORS.binary_missing, text: `${CURSOR_ERRORS.binary_missing.text} ${START_RETRY_HINT}` },
+  state_folder: { ...CURSOR_ERRORS.state_folder, text: `${CURSOR_ERRORS.state_folder.text} ${START_RETRY_HINT}` },
+  startup_timeout: CURSOR_ERRORS.startup_timeout,
+} as const;
+
 export type CursorErrorCode = keyof typeof CURSOR_ERRORS;
-export type CursorReply = (typeof CURSOR_ERRORS)[CursorErrorCode] | typeof CURSOR_UNVERIFIED_BILLING;
+export type CursorReply = (typeof CURSOR_ERRORS)[CursorErrorCode] | typeof CURSOR_UNVERIFIED_BILLING
+  | (typeof RETRYABLE_START_ERRORS)[keyof typeof RETRYABLE_START_ERRORS];
+
+export const isRetryableCursorStart = (code: CursorErrorCode): code is keyof typeof RETRYABLE_START_ERRORS =>
+  Object.hasOwn(RETRYABLE_START_ERRORS, code);
+
+export const cursorStartupReply = (code: CursorErrorCode): CursorReply =>
+  isRetryableCursorStart(code) ? RETRYABLE_START_ERRORS[code] : CURSOR_ERRORS[code];

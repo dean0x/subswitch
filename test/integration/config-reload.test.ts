@@ -5,7 +5,7 @@ import { PassThrough, Readable, Writable } from "node:stream";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { cliChildFolders, offlineDoctorConfig, runCliChild } from "../helpers/cli-child.js";
 import { startRelayChild } from "../helpers/relay-child.js";
@@ -96,6 +96,10 @@ const restart = "level=info event=config_restart_required";
 const rejected = (reason: string) => `level=warn event=config_reload_rejected reason=${reason}`;
 const cursorDisabled = { providers: { cursor: { enabled: false } } };
 const cursorOff = (hint: string) => `Cursor is not turned on. ${hint}`;
+const cursorRetry = "Subswitch tries the start again on the next valid request after 30 seconds.";
+const cursorBinaryMissing = `Subswitch could not find a usable Cursor CLI binary. ${cursorRetry}`;
+const cursorStateFolder = `Subswitch could not use a private Cursor state folder. ${cursorRetry}`;
+const cursorStartTimeout = `Subswitch timed out while it prepared Cursor. ${cursorRetry}`;
 
 test("keeps user alias providers at start and after a project edit", async t => {
   const files = await configFiles(t, true);
@@ -309,7 +313,7 @@ test("accepts a new user file, refuses project hints, and keeps the last config 
   const relay = await watched(t, files.source, { providerDeps: { cursor: { prepare: async () => err("binary_missing") } } });
   const hint = "User fixture hint.";
   await files.write({ ...cursorDisabled, hints: { notEnabled: hint } });
-  await expectError(await post(relay.url, cursorModel), 503, "Subswitch could not find a usable Cursor CLI binary.");
+  await expectError(await post(relay.url, cursorModel), 503, cursorBinaryMissing);
   relay.nextGate();
   await expectError(await post(relay.url, cursorModel), 400, cursorOff(hint));
 
@@ -575,8 +579,9 @@ const cursorReply = (text: string) => Readable.from(frames(init, assistant(text)
 
 async function cursorRig(t: TestContext, initial?: Record<string, unknown>, options: {
   readonly firstPrepare?: () => Promise<void>;
+  readonly firstWorkspace?: () => Promise<void>;
   readonly firstRun?: () => Readable;
-  readonly missing?: boolean;
+  readonly firstMissing?: boolean;
   readonly window?: number;
   readonly run?: (form: Extract<CursorArgv, { kind: "run" }>) => ReturnType<CursorRunner["start"]>;
 } = {}) {
@@ -585,7 +590,7 @@ async function cursorRig(t: TestContext, initial?: Record<string, unknown>, opti
   const stateDir = join(files.root, "state");
   await mkdir(stateDir, { mode: 0o700 });
   await writeFile(entryPath, "// Fixture entry.\n");
-  const calls = { starts: [] as number[], prepare: 0, workspaces: 0, closes: 0, stops: 0, runs: [] as CursorArgv[] };
+  const calls = { starts: [] as number[], prepare: 0, workspaces: 0, runners: 0, closes: 0, stops: 0, runs: [] as CursorArgv[] };
   let onSnapshot = () => {};
   let now = 0;
   const runner: CursorRunner = { start: form => {
@@ -605,13 +610,22 @@ async function cursorRig(t: TestContext, initial?: Record<string, unknown>, opti
     onStart: port => calls.starts.push(port), onClose: () => { calls.closes++; },
     prepare: async () => {
       calls.prepare++;
-      await options.firstPrepare?.();
-      return options.missing ? err("binary_missing") : ok({ stateDir, entryPath, runnerFor: () => runner });
+      if (calls.prepare === 1) {
+        await options.firstPrepare?.();
+        if (options.firstMissing) return err("binary_missing");
+      }
+      return ok({ stateDir, entryPath, runnerFor: () => { calls.runners++; return runner; } });
     },
-    prepareWorkspaces: (...args) => { calls.workspaces++; return prepareCursorWorkspaces(...args); },
+    prepareWorkspaces: async (...args) => {
+      calls.workspaces++;
+      const result = await prepareCursorWorkspaces(...args);
+      if (calls.workspaces === 1) await options.firstWorkspace?.();
+      return result;
+    },
   } } }, () => onSnapshot());
   const apply = async (cursor?: Record<string, unknown>) => { await write(cursor); relay.nextGate(); await relay.ready(); };
-  return { ...relay, calls, apply, files, write, expired: () => { now += 2000; }, off: cursorOff("Ask about cursor."),
+  return { ...relay, calls, apply, files, write, advanceCursorClock: (ms: number) => { now += ms; },
+    expired: () => { now += 2000; }, off: cursorOff("Ask about cursor."),
     send: (model = cursorModel, path = "/v1/messages", extra?: Record<string, unknown>) => post(relay.url, model, path, extra),
     onCapture: (fn: () => void) => { onSnapshot = fn; } };
 }
@@ -819,21 +833,87 @@ test("a first Cursor start still serves each view after removal and re-add", asy
   } finally { permit.release(); await old.catch(() => {}); }
 });
 
-test("re-add keeps the reply from the first failed Cursor start", async t => {
-  const relay = await cursorRig(t, { enabled: false }, { missing: true });
+test("Cursor re-add waits for the retry interval and retries only on a valid Messages request", async t => {
+  const relay = await cursorRig(t, { enabled: false }, { firstMissing: true });
   await relay.apply(cursorLimits);
-  const first = await relay.send();
-  assert.equal(first.status, 503);
-  const failure = await first.text();
+  await expectError(await relay.send(), 503, cursorBinaryMissing);
   await relay.apply({ enabled: false });
   await expectError(await relay.send(), 400, relay.off);
   await relay.apply(cursorLimits);
-  const next = await relay.send();
-  assert.equal(next.status, first.status);
-  assert.equal(await next.text(), failure);
+  relay.advanceCursorClock(29_999);
+  await expectError(await relay.send(), 503, cursorBinaryMissing);
   assert.equal(relay.calls.starts.length, 1);
   assert.equal(relay.calls.workspaces, 0);
   assert.equal(relay.calls.runs.length, 0);
+
+  relay.advanceCursorClock(1);
+  const count = await relay.send(cursorModel, "/v1/messages/count_tokens");
+  assert.equal(count.status, 200);
+  assert.ok(z.object({ input_tokens: z.number().positive() }).safeParse(await count.json()).success);
+  await expectError(await relay.send(cursorModel, "/v1/messages", { max_tokens: 0 }), 400,
+    "The request is not a valid Cursor Messages request.");
+  await expectError(await relay.send(paidModel), 400, paidRefusal);
+  assert.equal(relay.calls.starts.length, 1);
+
+  await expectCursorText(await relay.send(), "Full fixture reply.");
+  assert.equal(relay.calls.starts.length, 2);
+  assert.equal(relay.calls.workspaces, 1);
+  assert.equal(relay.calls.runs.length, 1);
+});
+
+test("Cursor retries after setup rejects with a state folder error", async t => {
+  const relay = await cursorRig(t, cursorLimits, { firstPrepare: async () => { throw new Error("Fixture setup failure"); } });
+  await expectError(await relay.send(), 503, cursorStateFolder);
+  relay.advanceCursorClock(30_000);
+  await expectCursorText(await relay.send(), "Full fixture reply.");
+  assert.equal(relay.calls.starts.length, 2);
+  assert.equal(relay.calls.workspaces, 1);
+});
+
+test("a Cursor start timeout does not overlap the old workspace sweep or use its result", async t => {
+  const release = barrier();
+  const relay = await cursorRig(t, { requestTimeoutMs: 500 }, { firstWorkspace: () => release.wait() });
+  try {
+    await expectError(await relay.send(), 504, cursorStartTimeout);
+    assert.equal(relay.calls.workspaces, 1);
+    relay.advanceCursorClock(30_000);
+    await expectError(await relay.send(), 504, cursorStartTimeout);
+    assert.equal(relay.calls.starts.length, 1);
+    assert.equal(relay.calls.runs.length, 0);
+  } finally { release.release(); }
+  await setImmediate();
+  assert.equal(relay.calls.runners, 0, "A timed-out sweep must not create a runner");
+
+  await expectCursorText(await relay.send(), "Full fixture reply.");
+  assert.equal(relay.calls.starts.length, 2);
+  assert.equal(relay.calls.workspaces, 2);
+  assert.equal(relay.calls.runs.length, 1);
+});
+
+test("Cursor does not retry an eligible failed start after provider close", async t => {
+  const relay = await cursorRig(t, cursorLimits, { firstMissing: true });
+  await expectError(await relay.send(), 503, cursorBinaryMissing);
+  relay.advanceCursorClock(30_000);
+  await relay.shutdownProviders();
+
+  await expectError(await relay.send(), 503, "The relay is shutting down.");
+  assert.equal(relay.calls.starts.length, 1);
+  assert.equal(relay.calls.workspaces, 0);
+  assert.equal(relay.calls.runs.length, 0);
+});
+
+test("the relay child exits cleanly with a Cursor retry pending", async t => {
+  const relay = await startRelayChild({ env: { PATH: "", SUBSWITCH_LIMIT_RECORDING: "0" } });
+  t.after(relay.cleanup);
+  await relay.waitFor("subswitch ready");
+  await expectError(await post(`http://127.0.0.1:${relay.port}`, cursorModel), 503, cursorBinaryMissing);
+
+  const deadline = new AbortController();
+  try {
+    assert.ok(relay.child.kill("SIGTERM"));
+    const exit = await Promise.race([relay.exited, delay(3000, "relay still active", { signal: deadline.signal })]);
+    assert.deepEqual(exit, [0, null]);
+  } finally { deadline.abort(); }
 });
 
 test("shutdown stops publication and Cursor starts before provider close completes", async t => {
