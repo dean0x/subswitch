@@ -87,9 +87,9 @@ export async function freePort(): Promise<number> {
   return port;
 }
 
-export function get(port: number, path = "/__subswitch/health"): Promise<IncomingMessage> {
+export function get(port: number, path = "/__subswitch/health", signal = AbortSignal.timeout(WAIT_MS)): Promise<IncomingMessage> {
   return new Promise((resolve, reject) => {
-    request({ host: loopback, port, path, agent: false, signal: AbortSignal.timeout(WAIT_MS) }, resolve)
+    request({ host: loopback, port, path, agent: false, signal }, resolve)
       .on("error", reject).end();
   });
 }

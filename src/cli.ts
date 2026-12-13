@@ -42,6 +42,7 @@ import { checkServiceParents, installService, loadServiceConfig, uninstallServic
 import { createRelayLogger, truncateLaunchdStderr, writeDrainDeadlineLineSync, writeFatalLineSync, writeStopLineSync, type RelayLogMode, type RelayStopFields } from "./relay-log.js";
 import { classifyRelay, createRelayNonce, ensureRelayFolder, publishRelayRecord, readHandoverRequest, readRelayRecord,
   readRelayRecordForOwner, readStopRequest, relayFolder, removeOwnRelayRecord, requestLoopbackHealth, STOP_REQUEST_MAX_AGE_MS } from "./relay-record.js";
+import { restartRelay } from "./relay-restart.js";
 import { stopRelay } from "./relay-stop.js";
 import { appendRotatingPrivateFile } from "./private-file.js";
 import { LimitRecorder, limitDirectory, withLimitRecorder, readLimitObservations } from "./limit-recorder.js";
@@ -77,6 +78,7 @@ Usage: subswitch [command] [flags]
 Commands:
   serve     Start the proxy (default command)
   stop      Stop a verified local relay
+  restart   Hand over the port to this version of subswitch
   service install     Install the macOS login service
   service uninstall   Remove the macOS login service
   doctor    Check config, subscription auth, and network reachability
@@ -103,6 +105,11 @@ Flags (serve):
 Flags (stop):
       --port <n>   Select the relay port (default: user config port or ${DEFAULT_PORT})
       --by <label> Add a label to the stop request (1 to 32 lowercase letters,
+                   digits, dots, underscores or dashes)
+
+Flags (restart):
+      --port <n>   Select the relay port (default: user config port or ${DEFAULT_PORT})
+      --by <label> Add a label to the restart request (1 to 32 lowercase letters,
                    digits, dots, underscores or dashes)
 
 Flags (service install):
@@ -147,7 +154,7 @@ type CliCommand =
   | { readonly kind: "version" }
   | { readonly kind: "serve"; readonly verbose: boolean; readonly quiet: boolean; readonly detach: boolean;
       readonly takeover: boolean; readonly port?: string }
-  | { readonly kind: "stop"; readonly port?: string; readonly label?: string }
+  | { readonly kind: "stop" | "restart"; readonly port?: string; readonly label?: string }
   | { readonly kind: "service"; readonly action: "install"; readonly port?: string; readonly configPath?: string }
   | { readonly kind: "service"; readonly action: "uninstall" }
   | { readonly kind: "doctor"; readonly client: Client; readonly json: boolean }
@@ -159,7 +166,7 @@ type CliCommand =
 // Flag sets per command — used for per-command validation (A3.19)
 const GLOBAL_FLAGS = new Set(["help", "version"]);
 const SERVE_FLAGS = new Set(["verbose", "quiet", "port", "detach", "takeover"]);
-const STOP_FLAGS = new Set(["by", "port"]);
+const RELAY_CONTROL_FLAGS = new Set(["by", "port"]);
 const SERVICE_INSTALL_FLAGS = new Set(["port", "config"]);
 const SERVICE_UNINSTALL_FLAGS = new Set<string>();
 const DOCTOR_FLAGS = new Set(["client", "json"]);
@@ -222,8 +229,9 @@ const parseCliArgs = (argv: string[]): { ok: true; value: CliCommand } | { ok: f
     const client = parseClientSelection(values.client ?? (command === "doctor" ? "all" : "claude-code"));
     if (!client) return { ok: false, error: { message: `client must be ${CLIENT_IDS.join(", ")}, or all` } };
 
+    const relayControl = command === "stop" || command === "restart";
     // Unknown command
-    if (command !== "serve" && command !== "stop" && command !== "service" && command !== "doctor" && command !== "init" && command !== "models" && command !== "limits") {
+    if (command !== "serve" && !relayControl && command !== "service" && command !== "doctor" && command !== "init" && command !== "models" && command !== "limits") {
       return {
         ok: false,
         error: { message: `unknown command "${command}" — run \`subswitch --help\` for usage` },
@@ -239,8 +247,8 @@ const parseCliArgs = (argv: string[]): { ok: true; value: CliCommand } | { ok: f
     let allowedFlags: Set<string>;
     if (command === "serve") {
       allowedFlags = SERVE_FLAGS;
-    } else if (command === "stop") {
-      allowedFlags = STOP_FLAGS;
+    } else if (relayControl) {
+      allowedFlags = RELAY_CONTROL_FLAGS;
     } else if (command === "service") {
       allowedFlags = serviceAction === "install" ? SERVICE_INSTALL_FLAGS : SERVICE_UNINSTALL_FLAGS;
     } else if (command === "doctor") {
@@ -254,7 +262,7 @@ const parseCliArgs = (argv: string[]): { ok: true; value: CliCommand } | { ok: f
     }
 
     if (tokens !== undefined) {
-      let sawStopLabel = false;
+      let sawRelayLabel = false;
       for (const token of tokens) {
         if (token.kind !== "option") continue;
         const flagName = token.name;
@@ -267,16 +275,16 @@ const parseCliArgs = (argv: string[]): { ok: true; value: CliCommand } | { ok: f
             },
           };
         }
-        if (command === "stop" && flagName === "by") {
-          if (sawStopLabel) return { ok: false, error: { message: "stop accepts --by only once" } };
-          sawStopLabel = true;
+        if (relayControl && flagName === "by") {
+          if (sawRelayLabel) return { ok: false, error: { message: `${command} accepts --by only once` } };
+          sawRelayLabel = true;
         }
       }
     }
 
-    if (command === "stop") {
-      if (positionals.length > 1) return { ok: false, error: { message: "stop does not take positional arguments" } };
-      return { ok: true, value: { kind: "stop",
+    if (relayControl) {
+      if (positionals.length > 1) return { ok: false, error: { message: `${command} does not take positional arguments` } };
+      return { ok: true, value: { kind: command,
         ...(values.port === undefined ? {} : { port: values.port }),
         ...(values.by === undefined ? {} : { label: values.by }),
       } };
@@ -889,6 +897,16 @@ const main = async (): Promise<void> => {
 
     case "stop":
       process.exitCode = await runStop(homedir(), process.getuid?.(), command.port, command.label);
+      return;
+
+    case "restart":
+      process.exitCode = await restartRelay({
+        home: homedir(), port: command.port, pid: process.pid, version: SUBSWITCH_VERSION,
+        execPath: process.execPath, entry: process.argv[1],
+        ...(command.label === undefined ? {} : { label: command.label }),
+        kill: (pid, signal) => process.kill(pid, signal), requestHealth: requestLoopbackHealth,
+        clock: { now: Date.now, monotonic: () => performance.now() }, sleep, loadConfig, out, errOut,
+      });
       return;
 
     case "service": {

@@ -73,6 +73,25 @@ describe("CLI --help", () => {
     assert.ok(result.stdout.includes("models"), "help output must mention the models command");
   });
 
+  it("lists restart and its two flags in the help output", async () => {
+    const result = await runCli(["restart", "--help"]);
+    assert.equal(result.exitCode, 0);
+    assert.match(result.stdout, /^  restart +\S/m);
+    assert.match(result.stdout, /^Flags \(restart\):\n      --port <n> +\S[^\n]*\n      --by <label> +\S/m);
+  });
+
+  it("refuses extra arguments, another command's flag, and duplicate labels for restart", async () => {
+    for (const [args, reason] of [
+      [["extra"], /does not take positional arguments/],
+      [["--detach"], /not valid for 'restart'/],
+      [["--by", "first", "--by", "second"], /accepts --by only once/],
+    ] as const) {
+      const result = await runCli(["restart", "--port", "0", ...args]);
+      assert.equal(result.exitCode, 1);
+      assert.match(result.stderr, reason);
+    }
+  });
+
   // The README's CLI reference block is the published contract for these flags.
   // Substring checks let it drift silently once already — it documented
   // --codex-model/--codex-models for a release after both were deleted.

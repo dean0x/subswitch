@@ -55,6 +55,7 @@ const HandoverRequestSchema = z.strictObject({
   execPath: LaunchPath,
   entry: LaunchPath,
   requesterPid: RelayPidSchema,
+  label: StopRequestLabelSchema.optional(),
 });
 const RecordSchema = z.strictObject({
   schemaVersion: z.literal(1),

@@ -1,0 +1,31 @@
+import { createRequire, registerHooks, syncBuiltinESMExports } from "node:module";
+
+const require = createRequire(import.meta.url);
+// These relays need only the HTTP fixture. Refuse the default HTTPS upstream.
+require("node:https").request = () => { throw new Error("HTTPS is disabled in this test process"); };
+
+if (process.argv[2] === "restart") {
+  // Shorten the real CLI wait for the failed boot test, not the old relay's timers.
+  const now = performance.now.bind(performance);
+  Object.defineProperty(performance, "now", { value: () => now() * 10 });
+} else if (!process.argv.includes("--takeover")) {
+  const version = new URL("../../src/version.ts", import.meta.url).href;
+  registerHooks({
+    load(url, context, nextLoad) {
+      if (url !== version) return nextLoad(url, context);
+      return { format: "module", shortCircuit: true,
+        source: 'export const SUBSWITCH_NAME = "subswitch"; export const SUBSWITCH_VERSION = "0.0.0-test";' };
+    },
+  });
+
+  // Use the same exact exec allow list. Report the real child for teardown before commit or after abort.
+  const commands = require("node:child_process");
+  const spawn = commands.spawn;
+  commands.spawn = (file, args, options) => {
+    const child = spawn(file, args, options);
+    process.send?.({ type: "spawned", pid: child.pid });
+    child.once("exit", (code, signal) => process.send?.({ type: "reaped", code, signal }));
+    return child;
+  };
+  syncBuiltinESMExports();
+}
