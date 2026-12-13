@@ -1447,8 +1447,8 @@ or select the file with `SUBSWITCH_CONFIG`.
 The example file lists these keys, so do not copy all of it into a project file.
 
 A project alias with a new name applies to a model of any provider.
-A project alias cannot take a name that already has a route. This includes a user alias, a built-in name such as `composer` or `grok`, and an exact model ID.
-At load and reload, the relay drops such an alias and reports `alias_rejected`.
+If the provider stays the same, a project alias can also override a user alias or a built-in name.
+If a project alias would change the provider of an existing name, the relay drops it at load and reload and reports `alias_rejected`.
 To keep the alias, rename it, or move it to the user config.
 Other project settings retain their merge behavior, except the `run-action` port.
 `run-action` uses the user or explicit file's port, then the built-in default.

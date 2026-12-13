@@ -66,8 +66,8 @@ it("describes auto mode and the explicit off key for each auto provider", () => 
 it("describes project alias overrides and alias shadow warnings", () => {
   assertClaims("## Configuration", [
     "A project alias with a new name applies to a model of any provider.",
-    "A project alias cannot take a name that already has a route.",
-    "At load and reload, the relay drops such an alias and reports `alias_rejected`.",
+    "If the provider stays the same, a project alias can also override a user alias or a built-in name.",
+    "If a project alias would change the provider of an existing name, the relay drops it at load and reload and reports `alias_rejected`.",
     "To keep the alias, rename it, or move it to the user config.",
   ]);
   assertClaims("### Routable set and aliases", [

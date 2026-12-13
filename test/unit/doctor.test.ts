@@ -431,7 +431,7 @@ describe("runDoctor", () => {
     const config = { ...defaultConfig(), rejectedProjectAliases: ["composer"] };
     assert.equal(await runDoctor(config, "/path/subswitch.config.json", true, allPassIO(lines)), 0);
     assert.match(lines.join("\n"),
-      /alias warning:.*"composer".*would change an existing route\. Rename the alias, or move it to the user config/);
+      /alias warning:.*"composer".*would change the provider of an existing route\. Rename the alias, or move it to the user config/);
   });
 
   // PF-006: unconfigured provider (ENOENT auth file) must NOT increment failures.

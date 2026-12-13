@@ -2131,11 +2131,31 @@ describe("project alias overrides", () => {
         assert.deepEqual(resolve(config, name), resolve(baseline.value.config, name));
       });
     }
+
+    for (const [name, target, provider] of [["sol", "gpt-6.1-sol", "codex"], ["kimi", "k3.1-pro-highspeed", "kimi"]] as const) {
+      it(`applies a same-provider override of the built-in name ${name} with ${label}`, () => {
+        const result = loadLayers(user, { [name]: target });
+        assert.ok(result.ok);
+        const { config } = result.value;
+        assert.equal(config.rejectedProjectAliases, undefined);
+        const route = resolve(config, name);
+        assert.deepEqual(route.kind === "resolved" ? [route.target.provider, route.target.id] : [route.kind], [provider, target]);
+      });
+    }
   }
 
-  it("refuses a project alias that shadows a user alias, also for the same provider", () => {
+  it("applies a same-provider override of a user alias", () => {
     const user = { providers: { codex: { aliases: { work: "gpt-6.2-astra" } } } };
     const result = loadLayers(user, { work: "gpt-5.5" });
+    assert.ok(result.ok);
+    const { config } = result.value;
+    assert.equal(config.rejectedProjectAliases, undefined);
+    assert.deepEqual(resolve(config, "work"), { kind: "resolved", target: { provider: "codex", id: "gpt-5.5" } });
+  });
+
+  it("refuses a project alias that changes the provider of a user alias", () => {
+    const user = { providers: { codex: { aliases: { work: "gpt-6.2-astra" } } } };
+    const result = loadLayers(user, { work: "k3.1-pro" });
     assert.ok(result.ok);
     const { config } = result.value;
     assert.deepEqual(config.rejectedProjectAliases, ["work"]);
@@ -2187,12 +2207,12 @@ describe("project alias overrides", () => {
     assert.deepEqual(result.value.config.rejectedProjectAliases, ["work"]);
   });
 
-  it("keeps the user Codex values when project aliases take their names", () => {
+  it("keeps the user Codex value when a project target would change its provider", () => {
     const user = { providers: { codex: { aliases: { work: "gpt-6.2-astra", sol: "gpt-5.5" } } } };
     const result = loadLayers(user, { work: "k3.1-pro", "codex:work": "k3.1-pro", sol: "gpt-6.1-sol" });
     assert.ok(result.ok);
-    assert.deepEqual(result.value.config.providers.codex.aliases, user.providers.codex.aliases);
-    assert.deepEqual(result.value.config.rejectedProjectAliases, ["work", "codex:work", "sol"]);
+    assert.deepEqual(result.value.config.providers.codex.aliases, { work: "gpt-6.2-astra", sol: "gpt-6.1-sol" });
+    assert.deepEqual(result.value.config.rejectedProjectAliases, ["work", "codex:work"]);
   });
 });
 
