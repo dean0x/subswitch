@@ -33,7 +33,7 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { accessSync, constants, existsSync, lstatSync, realpathSync } from "node:fs";
 import { lstat } from "node:fs/promises";
-import type { IncomingMessage, OutgoingHttpHeader, OutgoingHttpHeaders, Server, ServerResponse } from "node:http";
+import type { IncomingMessage, OutgoingHttpHeader, OutgoingHttpHeaders, ServerResponse } from "node:http";
 import { Server as NetServer, type Socket } from "node:net";
 import { toAnthropicErrorBody, SYNTHESIZED_HEADER, SYNTHESIZED_MARKER } from "./errors.js";
 import { applyInboundPolicy, hostGateVerdict, SERVER_TUNING } from "./inbound-policy.js";
@@ -872,13 +872,13 @@ export const closeProviders = (providers: ServerDeps["providers"]): Promise<void
  * Attaches the error listener before calling listen() so EADDRINUSE is captured cleanly.
  */
 export const listenServer = (
-  server: Server,
-  port: number,
-  host: string,
+  server: NetServer,
+  ...target: [port: number, host: string] | [handle: NetServer]
 ): Promise<Result<void, { code: string; message: string }>> =>
   new Promise((resolve) => {
     const onErr = (e: NodeJS.ErrnoException): void => {
       server.removeListener("listening", onListen);
+      server.removeListener("error", onErr);
       resolve(err({ code: e.code ?? "UNKNOWN", message: e.message }));
     };
     const onListen = (): void => {
@@ -887,7 +887,12 @@ export const listenServer = (
     };
     server.once("error", onErr);
     server.once("listening", onListen);
-    server.listen(port, host);
+    try {
+      if (target.length === 1) server.listen(target[0]);
+      else server.listen(...target);
+    } catch (error) {
+      onErr(error instanceof Error ? error : new Error("Cannot listen"));
+    }
   });
 
 const PRIMARY_STATE: Readonly<Record<Readiness, PrimaryRedirectState>> = {

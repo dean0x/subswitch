@@ -1,8 +1,9 @@
-import type { Server } from "node:net";
+import { Server, Socket } from "node:net";
 import { z } from "zod";
-import { RelayNonceSchema, RelayPidSchema, RelayTimeSchema, RelayVersionSchema, type HandoverRequest, type RelayRecord } from "./relay-record.js";
-import { ActionCapabilitySchema } from "./routing/action-control.js";
-import type { Result } from "./result.js";
+import { RelayNonceSchema, RelayPidSchema, RelayTimeSchema, RelayVersionSchema, readRelayRecordForOwner,
+  stageRelayRecord, type HandoverRequest, type RelayRecord } from "./relay-record.js";
+import { ActionCapabilitySchema, readActionControlOwner, stageActionControl, type ActionControlOwner } from "./routing/action-control.js";
+import { err, ok, type Result } from "./result.js";
 
 export const HANDOVER_ACK_MS = 8_000;
 const HELLO_MS = 8_000;
@@ -39,6 +40,46 @@ export interface HandoverPublication {
   restoreControl(): Result<void, "unsafe_path">;
   discard(): Promise<void>;
 }
+export async function stageHandoverPublication(
+  home: string, parent: RelayRecord, next: RelayRecord, oldControl: ActionControlOwner | undefined,
+  capability: string | null, actionsDirectory?: string,
+): Promise<Result<HandoverPublication, "unsafe_path">> {
+  const [record, control] = await Promise.all([
+    stageRelayRecord(next.port, home, next, parent),
+    stageActionControl(next.port, oldControl, capability === null ? undefined : { pid: next.pid, capability }, actionsDirectory),
+  ]);
+  const discard = async (): Promise<void> => {
+    await Promise.all([record.ok && record.value.discard(), control.ok && control.value.discard()]);
+  };
+  if (!record.ok || !control.ok) { await discard(); return err("unsafe_path"); }
+  return ok({ publishRecord: record.value.publish, publishControl: control.value.publish,
+    restoreControl: control.value.restore, discard });
+}
+
+export async function recoverHandover(
+  home: string, parent: RelayRecord, next: RelayRecord, capability: string | null, allowed: () => boolean,
+  actionsDirectory?: string,
+): Promise<Result<void, "unsafe_path">> {
+  const control = readActionControlOwner(next.port, actionsDirectory);
+  if (!control.ok) return control;
+  if (control.value !== undefined && control.value.pid !== parent.pid &&
+      (control.value.pid !== next.pid || control.value.capability !== capability)) return err("unsafe_path");
+  const staged = await stageHandoverPublication(home, parent, next, control.value, capability, actionsDirectory);
+  if (!staged.ok) return staged;
+  const publication = staged.value;
+  const canPublish = (): boolean => {
+    const current = readRelayRecordForOwner(next.port, home);
+    return current.ok && current.value !== undefined && sameOwner(current.value, parent) && allowed();
+  };
+  try {
+    const updated = publication.publishControl(canPublish);
+    if (!updated.ok) return updated;
+    const committed = publication.publishRecord(canPublish);
+    if (!committed.ok) publication.restoreControl();
+    return committed;
+  } finally { void publication.discard(); }
+}
+
 interface Clock {
   now(): number;
   after(ms: number, run: () => void): () => void;
@@ -208,4 +249,116 @@ export function createRelayHandover(d: HandoverDeps) {
       }
     },
   };
+}
+
+interface TakeoverDeps {
+  readonly owner: RelayRecord;
+  readonly parentPid: number;
+  readonly capability: string | null;
+  readonly clock: Clock;
+  readonly observe: (receive: (raw: unknown, handle?: unknown) => void, lost: () => void) => () => void;
+  readonly send: (message: HandoverChildMessage) => void;
+  readonly disconnect: () => void;
+  readonly listen: (handle: Server) => Promise<Result<void, unknown>>;
+  readonly drain: () => void;
+  readonly readOwner: () => Result<RelayRecord | undefined, "unsafe_path">;
+  readonly parentDead: () => boolean;
+  readonly recover: (parent: RelayRecord, allowed: () => boolean) => Promise<Result<void, "unsafe_path">>;
+}
+
+type TakeoverPhase = "waiting" | "adopting" | "listening" | "recovering" | "done";
+const sameOwner = (a: RelayRecord, b: RelayRecord): boolean => a.pid === b.pid && a.nonce === b.nonce &&
+  a.version === b.version && a.startedAt === b.startedAt && a.managedBy === b.managedBy;
+
+export function takeOverRelay(d: TakeoverDeps): Promise<Result<RelayRecord, "refused" | "aborted">> {
+  return new Promise((resolve) => {
+    let phase: TakeoverPhase = "waiting";
+    let commitBy = 0;
+    let parent: RelayRecord | undefined;
+    let ipcLost = false;
+    let cancel = () => {};
+    let unobserve = () => {};
+    const finish = (outcome: "owned" | "refused" | "aborted"): void => {
+      if (phase === "done") return;
+      const drain = outcome === "aborted" && phase !== "waiting";
+      phase = "done";
+      cancel();
+      unobserve();
+      d.disconnect();
+      if (drain) d.drain();
+      resolve(outcome === "owned" ? ok(d.owner) : err(outcome));
+    };
+    const arm = (ms: number, run: () => void): void => {
+      cancel();
+      cancel = d.clock.after(ms, run);
+    };
+    const reconcile = (): void => {
+      if (phase !== "listening") return;
+      const read = d.readOwner();
+      const owner = read.ok ? read.value : undefined;
+      if (owner !== undefined && sameOwner(owner, d.owner)) { finish("owned"); return; }
+      if (owner !== undefined && parent !== undefined && sameOwner(owner, parent) && d.parentDead()) {
+        phase = "recovering";
+        const by = d.clock.now() + HANDOVER_ACK_MS;
+        arm(HANDOVER_ACK_MS, () => finish("aborted"));
+        const allowed = (): boolean => phase === "recovering" && d.clock.now() < by && d.parentDead();
+        void d.recover(owner, allowed).then((recovered) => finish(recovered.ok ? "owned" : "aborted"));
+        return;
+      }
+      // Loss can reach the child first. Give the parent until its guarded rename deadline.
+      const remaining = commitBy - d.clock.now();
+      if (remaining > 0) arm(remaining, reconcile);
+      else finish("aborted");
+    };
+    const lost = (): void => {
+      if (ipcLost || phase === "done") return;
+      ipcLost = true;
+      if (phase === "waiting") finish("refused");
+      else {
+        d.disconnect();
+        reconcile();
+      }
+    };
+    const { pid, nonce, version, startedAt, port } = d.owner;
+    const adopt = async (handle: Server): Promise<void> => {
+      const listened = await d.listen(handle);
+      if (phase !== "adopting") return;
+      if (!listened.ok) { handle.close(); finish("refused"); return; }
+      phase = "listening";
+      if (ipcLost) { reconcile(); return; }
+      arm(HANDOVER_ACK_MS, lost);
+      d.send({ type: "listening", pid, nonce, version, startedAt, capability: d.capability });
+    };
+    unobserve = d.observe((raw, handle) => {
+      const parsed = HandoverParentMessageSchema.safeParse(raw);
+      if (phase === "waiting" && parsed.success && parsed.data.type === "handle" && handle instanceof Server) {
+        const address = handle.address();
+        const now = d.clock.now();
+        const owner = d.readOwner();
+        if (address !== null && typeof address === "object" && address.address === "127.0.0.1" && address.port === port &&
+            parsed.data.commitBy > now && parsed.data.commitBy <= now + HANDOVER_ACK_MS && owner.ok &&
+            owner.value?.pid === d.parentPid && owner.value.managedBy === "none" && owner.value.nonce !== nonce) {
+          parent = owner.value;
+          commitBy = parsed.data.commitBy;
+          phase = "adopting";
+          arm(HANDOVER_ACK_MS, () => finish("aborted"));
+          void adopt(handle);
+          return;
+        }
+      }
+      if (handle instanceof Server) handle.close();
+      if (handle instanceof Socket) handle.destroy();
+      if (ipcLost || phase === "done") return;
+      if (handle === undefined && parsed.success) {
+        if (parsed.data.type === "abort") { finish("aborted"); return; }
+        if (phase === "listening" && parsed.data.type === "ack") {
+          const owner = d.readOwner();
+          if (owner.ok && owner.value !== undefined && sameOwner(owner.value, d.owner)) { finish("owned"); return; }
+        }
+      }
+      lost();
+    }, lost);
+    arm(HANDOVER_ACK_MS, lost);
+    d.send({ type: "hello", pid, nonce, version });
+  });
 }

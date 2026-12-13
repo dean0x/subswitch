@@ -1,21 +1,22 @@
 import assert from "node:assert/strict";
 import { request, type IncomingMessage, type ServerResponse } from "node:http";
-import { Server, connect } from "node:net";
+import { Server, Socket, connect } from "node:net";
 import { once } from "node:events";
 import { setImmediate } from "node:timers/promises";
 import { it, type TestContext } from "node:test";
-import { createRelayHandover, startRelayDrain, type HandoverChild, type HandoverParentMessage,
-  type HandoverPublication } from "../../src/relay-handover.js";
-import { lstat, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { createRelayHandover, recoverHandover, startRelayDrain, takeOverRelay, type HandoverChild,
+  type HandoverParentMessage, type HandoverPublication } from "../../src/relay-handover.js";
+import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { noopLogger } from "../../src/logger.js";
 import { publishRelayRecord, readRelayRecord, readRelayRecordForOwner, relayFolder, stageRelayRecord, type RelayRecord } from "../../src/relay-record.js";
-import { actionControlPath, publishActionControl, stageActionControl } from "../../src/routing/action-control.js";
+import { actionControlPath, publishActionControl, readActionControlOwner, stageActionControl } from "../../src/routing/action-control.js";
 import { err, ok } from "../../src/result.js";
 import { createProxyServer, listenServer } from "../../src/server.js";
 import { buildTestDeps } from "../helpers/server-deps.js";
 import { loadConfig } from "../../src/config.js";
+import { bounded, cli, freePort, get, launch, scratchHome } from "../helpers/relay-handover-process.js";
 
 const old: RelayRecord = { schemaVersion: 1, pid: 120, port: 1234, version: "1.0.0", nonce: "a".repeat(32),
   startedAt: "2026-12-13T00:00:00Z", managedBy: "none" };
@@ -386,3 +387,172 @@ it("TP-136: marks each reply during drain and waits for the last admitted socket
   await closed;
   assert.equal(ended, true);
 });
+
+it("TP-144: serve --takeover requires IPC and does not open a listener", async (t) => {
+  const home = await scratchHome(t);
+  const port = await freePort();
+  await writeFile(join(home, "subswitch.config.json"), "{}", { mode: 0o600 });
+  const next = launch(t, home, cli, ["serve", "--port", String(port), "--takeover"], false);
+  assert.deepEqual(await bounded(next.exited, "takeover without IPC did not exit"), { code: 1, signal: null });
+  assert.match(next.stderr(), /takeover requires an IPC channel/);
+  await assert.rejects(get(port), { code: "ECONNREFUSED" });
+  assert.deepEqual(readRelayRecordForOwner(port, home), ok(undefined));
+});
+
+function takeoverFixture() {
+  const clock = fakeClock();
+  let record: ReturnType<typeof readRelayRecordForOwner> = ok(old);
+  let alive = true;
+  let receiver: ((raw: unknown, handle?: unknown) => void) | undefined;
+  let lost: (() => void) | undefined;
+  const server = new Server();
+  server.address = () => ({ port: old.port, family: "IPv4", address: "127.0.0.1" });
+  const owner = { ...old, pid: process.pid, nonce: hello.nonce, version: hello.version, startedAt: listening.startedAt };
+  const events: string[] = [];
+  const result = takeOverRelay({
+    clock, owner, parentPid: old.pid, capability: listening.capability,
+    observe(receive, disconnect) { receiver = receive; lost = disconnect; return () => { receiver = lost = undefined; }; },
+    send: (message) => { events.push(message.type); },
+    disconnect: () => { events.push("disconnect"); },
+    async listen() { events.push("listen"); return ok(undefined); },
+    async drain() { events.push("drain"); },
+    readOwner: () => { events.push("read owner"); return record; },
+    parentDead: () => !alive,
+    async recover(_parent, allowed) {
+      if (!allowed()) return err("unsafe_path");
+      events.push("recover"); record = ok(owner); return ok(undefined);
+    },
+  });
+  return { clock, events, result, owner,
+    setOwner: (next: typeof record) => { record = next; },
+    death: () => { alive = false; },
+    send: (raw: unknown, handle?: unknown) => receiver?.(raw, handle),
+    lose: () => lost?.(),
+    async listen() { receiver?.({ type: "handle", commitBy: 8000 }, server); await setImmediate(); },
+  };
+}
+
+it("TP-149: an abort before the handle permits no listen or record publication", async () => {
+  const rig = takeoverFixture();
+  assert.deepEqual(rig.events, ["hello"]);
+  rig.send({ type: "abort" });
+  await rig.listen();
+  assert.deepEqual(await rig.result, err("aborted"));
+  assert.deepEqual(rig.events, ["hello", "disconnect"]);
+  assert.equal(rig.clock.pending(), 0);
+});
+
+for (const invalid of ["deadline", "extra field", "missing handle", "closed listener", "socket"] as const) {
+  it(`refuses an initial handle with ${invalid}`, async () => {
+    const rig = takeoverFixture();
+    const target = new Server();
+    if (invalid !== "closed listener") target.address = () => ({ port: old.port, family: "IPv4", address: "127.0.0.1" });
+    const handle = invalid === "socket" ? new Socket() : invalid === "missing handle" ? undefined : target;
+    rig.send({ type: "handle", commitBy: invalid === "deadline" ? 9000 : 8000,
+      ...(invalid === "extra field" ? { extra: true } : {}) }, handle);
+    if (handle instanceof Socket) handle.destroy();
+    assert.deepEqual(await rig.result, err("refused"));
+    assert.ok(!rig.events.includes("listen"));
+    assert.equal(rig.clock.pending(), 0);
+  });
+}
+
+it("refuses a takeover with no handle after eight seconds", async () => {
+  const rig = takeoverFixture();
+  rig.clock.advance(7999);
+  assert.deepEqual(rig.events, ["hello"]);
+  rig.clock.advance(1);
+  assert.deepEqual(await rig.result, err("refused"));
+  assert.equal(rig.clock.pending(), 0);
+});
+
+it("TP-150 and TP-156: stops and never serves after an abort even if a late marker names it", async () => {
+  const rig = takeoverFixture();
+  await rig.listen();
+  assert.ok(rig.events.includes("listening"));
+  rig.send({ type: "abort" });
+  rig.setOwner(ok(rig.owner));
+  rig.send({ type: "ack" });
+  rig.lose();
+  assert.deepEqual(await rig.result, err("aborted"));
+  assert.equal(rig.events.filter((event) => event === "drain").length, 1);
+  assert.equal(rig.clock.pending(), 0);
+});
+
+it("TP-152: missing ack uses the strict owner reader and keeps the child's own identity", async (t) => {
+  const home = await scratchHome(t);
+  const rig = takeoverFixture();
+  await rig.listen();
+  assert.ok((await publishRelayRecord(old.port, home, rig.owner)).ok);
+  assert.deepEqual(readRelayRecord(old.port, home), err("unsafe_path"));
+  rig.setOwner(readRelayRecordForOwner(old.port, home));
+  rig.clock.advance(8000);
+  assert.deepEqual(await rig.result, ok(rig.owner));
+  assert.ok(!rig.events.includes("drain"));
+  assert.equal(rig.clock.pending(), 0);
+});
+
+it("TP-152: recovers both records when the old owner is dead", async () => {
+  const rig = takeoverFixture();
+  await rig.listen();
+  rig.death();
+  rig.lose();
+  assert.deepEqual(await rig.result, ok(rig.owner));
+  assert.ok(rig.events.includes("recover"));
+  assert.ok(!rig.events.includes("drain"));
+  assert.equal(rig.clock.pending(), 0);
+});
+
+it("TP-155: IPC loss with no marker waits for the fence, then drains if the old owner is live", async () => {
+  const rig = takeoverFixture();
+  await rig.listen();
+  rig.lose();
+  rig.clock.advance(7999);
+  assert.ok(!rig.events.includes("drain"));
+  rig.clock.advance(1);
+  assert.deepEqual(await rig.result, err("aborted"));
+  assert.ok(rig.events.includes("drain"));
+  assert.equal(rig.clock.pending(), 0);
+});
+
+it("TP-155: a commit just before the IPC loss fence keeps the child in service", async () => {
+  const rig = takeoverFixture();
+  await rig.listen();
+  rig.lose();
+  rig.clock.advance(7999);
+  rig.setOwner(ok(rig.owner));
+  rig.clock.advance(1);
+  assert.deepEqual(await rig.result, ok(rig.owner));
+  assert.ok(!rig.events.includes("drain"));
+  assert.equal(rig.clock.pending(), 0);
+});
+
+it("TP-152: a malformed owner record after handle receipt cannot authorize recovery", async () => {
+  const rig = takeoverFixture();
+  await rig.listen();
+  rig.setOwner(err("unsafe_path"));
+  rig.death();
+  rig.clock.advance(8000);
+  assert.deepEqual(await rig.result, err("aborted"));
+  assert.ok(!rig.events.includes("recover"));
+  assert.equal(rig.clock.pending(), 0);
+});
+
+for (const state of ["parent control", "partial commit", "unrelated control", "expired fence"] as const) {
+  it(`TP-152: lost-ack recovery handles ${state} without replacing an unrelated owner`, async (t) => {
+    const home = await scratchHome(t);
+    const directory = join(home, "actions");
+    const next = { ...old, pid: hello.pid, nonce: hello.nonce, version: hello.version, startedAt: listening.startedAt };
+    const control = { pid: state === "partial commit" ? next.pid : state === "unrelated control" ? 122 : old.pid,
+      capability: state === "partial commit" ? listening.capability : "d".repeat(64) };
+    assert.ok((await publishRelayRecord(old.port, home, old)).ok);
+    await publishActionControl(old.port, control.capability, directory, control.pid);
+    const recovered = await recoverHandover(home, old, next, listening.capability, () => state !== "expired fence", directory);
+    const expected = state === "parent control" || state === "partial commit";
+    assert.equal(recovered.ok, expected);
+    assert.deepEqual(readRelayRecordForOwner(old.port, home), ok(expected ? next : old));
+    const actual = readActionControlOwner(old.port, directory);
+    assert.ok(actual.ok && actual.value?.pid === (expected ? next.pid : control.pid));
+    assert.ok(actual.value.capability === (expected ? listening.capability : control.capability));
+  });
+}

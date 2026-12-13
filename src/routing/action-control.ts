@@ -129,6 +129,17 @@ export async function stageActionControl(
   });
 }
 
+export function readActionControlOwner(
+  port: number, directory = defaultDirectory(),
+): Result<ActionControlOwner | undefined, "unsafe_path"> {
+  try {
+    const path = actionControlPath(port, directory);
+    const owner = readControlAt(port, path);
+    if (owner !== undefined) verifyDirectory(directory, path);
+    return ok(owner === undefined ? undefined : { pid: owner.pid, capability: owner.capability });
+  } catch { return err("unsafe_path"); }
+}
+
 export async function readActionControl(
   port: number, actionsDirectory?: string,
 ): Promise<{ port: number; capability: string } | undefined> {

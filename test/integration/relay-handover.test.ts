@@ -1,0 +1,161 @@
+import assert from "node:assert/strict";
+import { lstat, readFile, writeFile } from "node:fs/promises";
+import type { ServerResponse } from "node:http";
+import { join } from "node:path";
+import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { bodyOf, bounded, deferred, get, handoverFixture, scratchHome, until } from "../helpers/relay-handover-process.js";
+import { startFakeUpstream } from "./fake-upstreams.js";
+import { readRelayRecordForOwner } from "../../src/relay-record.js";
+
+const first = 'event: message_start\ndata: {"type":"message_start"}\n\n';
+const last = 'event: message_stop\ndata: {"type":"message_stop"}\n\n';
+
+async function upstream(t: Parameters<typeof scratchHome>[0]) {
+  const stream = deferred<ServerResponse>();
+  const late = deferred<ServerResponse>();
+  const server = await startFakeUpstream((req, res) => {
+    if (req.url === "/held") {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(first);
+      stream.resolve(res);
+    } else if (req.url === "/late") late.resolve(res);
+    else res.end("new reply");
+  });
+  t.after(() => server.close());
+  return { config: { configVersion: 2, anthropic: { baseUrl: server.url } }, stream: stream.promise, late: late.promise };
+}
+
+async function checkReply(port: number) {
+  const reply = await get(port, "/new");
+  assert.equal(reply.statusCode, 200);
+  assert.equal(await bodyOf(reply), "new reply");
+}
+
+test("TP-132 and TP-136: new requests work and the old relay drains every admitted connection", async (t) => {
+  const fake = await upstream(t);
+  const relay = await handoverFixture(t, { home: await scratchHome(t), config: fake.config });
+  let oldExited = false;
+  void relay.exited.then(() => { oldExited = true; });
+  const stream = await get(relay.port, "/held");
+  const oldBody = bodyOf(stream);
+  void oldBody.catch(() => {});
+  const lateReply = get(relay.port, "/late");
+  void lateReply.catch(() => {});
+  const late = await bounded(fake.late, "old relay did not admit the late reply");
+
+  const next = await relay.start();
+  await until(() => relay.record().pid === next.child.pid, "child did not own the relay record");
+  await checkReply(relay.port);
+  assert.notEqual(relay.record().nonce, relay.nonce);
+  const health = JSON.parse(await bodyOf(await get(relay.port)));
+  assert.equal(health.pid, next.child.pid);
+  assert.equal(health.nonce, relay.record().nonce);
+
+  late.writeHead(200, { connection: "keep-alive" }).end("old reply");
+  const reply = await lateReply;
+  assert.equal(reply.headers.connection, "close");
+  assert.equal(await bodyOf(reply), "old reply");
+  assert.equal(oldExited, false);
+  (await fake.stream).end(last);
+  assert.equal(await oldBody, first + last);
+  assert.equal(await bounded(relay.exited, "old relay did not exit after its last connection"), 0);
+  assert.equal(next.child.kill("SIGTERM"), true);
+  assert.deepEqual(await bounded(next.exited, "child did not stop"), { code: 0, signal: null });
+  assert.deepEqual(readRelayRecordForOwner(relay.port, relay.home), { ok: true, value: undefined });
+  await assert.rejects(lstat(relay.control), { code: "ENOENT" });
+});
+
+test("TP-133: fresh TCP connections succeed before, during, and after handle transfer", async (t) => {
+  const fake = await upstream(t);
+  const relay = await handoverFixture(t, { home: await scratchHome(t), config: fake.config });
+  const begun = deferred<void>();
+  const errors: unknown[] = [];
+  const owners = new Set<number>();
+  let childPid: number | undefined;
+  const attempts = (async () => {
+    for (let i = 0; i < 300; i++) {
+      try {
+        const reply = await get(relay.port);
+        const health = JSON.parse(await bodyOf(reply));
+        assert.equal(reply.statusCode, 200);
+        owners.add(health.pid);
+      } catch (error) { errors.push(error); }
+      if (i === 0) begun.resolve();
+      if (childPid !== undefined && owners.has(childPid) && relay.record().pid === childPid) return;
+      await delay(5);
+    }
+  })();
+  t.after(() => bounded(attempts, "connection loop did not finish"));
+  await bounded(begun.promise, "connection loop did not begin");
+  childPid = (await relay.start()).child.pid;
+  await bounded(attempts, "connection loop did not reach the child");
+  assert.deepEqual(errors, []);
+  assert.deepEqual([...owners], [process.pid, childPid]);
+  assert.equal(relay.record().pid, childPid);
+});
+
+for (const reason of ["early exit", "invalid config", "not ready"] as const) {
+  test(`TP-148: the old relay keeps both records after ${reason}`, async (t) => {
+    const fake = await upstream(t);
+    const home = await scratchHome(t);
+    const childEntry = join(home, "exit.mjs");
+    await writeFile(childEntry, "process.exit(23);", { mode: 0o600 });
+    const relay = await handoverFixture(t, { home, config: fake.config,
+      ...(reason === "early exit" ? { childEntry } : {}),
+      ...(reason === "invalid config" ? { childConfig: "not JSON" } : {}),
+      ...(reason === "not ready" ? { dropListening: true, listenMs: 1800 } : {}),
+    });
+    const owner = relay.record();
+    const control = await readFile(relay.control, "utf8");
+    const next = await relay.start();
+    if (reason === "not ready") await bounded(relay.ready, "child never offered readiness");
+    await bounded(relay.restored, "old relay did not abort");
+    const exit = await bounded(next.exited, "child did not exit");
+    if (reason === "invalid config") {
+      // The old relay can kill a child before its exit event if IPC closes first.
+      assert.ok(exit.code === 1 || exit.signal === "SIGKILL");
+      assert.match(next.stderr(), /config|JSON/);
+      assert.doesNotMatch(next.stderr(), /unknown flag/);
+    } else assert.deepEqual(exit, { code: reason === "early exit" ? 23 : 0, signal: null });
+    assert.deepEqual(relay.record(), owner);
+    assert.equal((await readFile(relay.control, "utf8")) === control, true);
+    await checkReply(relay.port);
+  });
+}
+
+test("TP-153: a stream that the child admits before abort ends before the child exits", async (t) => {
+  const fake = await upstream(t);
+  const relay = await handoverFixture(t, { home: await scratchHome(t), config: fake.config, holdCommit: true });
+  const next = await relay.start();
+  await bounded(relay.ready, "child never offered readiness");
+  // Close the old copy for this test. This selects the child without a load-balance assumption.
+  // The fixture still retains the old records and can abort the attempt.
+  relay.stopOldAdmission();
+  const stream = await get(relay.port, "/held");
+  const fullBody = bodyOf(stream);
+  void fullBody.catch(() => {});
+  const stopped = deferred<void>();
+  relay.old.stop(stopped.resolve);
+  await bounded(relay.restored, "old relay did not abort");
+  const refusal = (async () => {
+    for (let i = 0; i < 20; i++) {
+      try { await bodyOf(await get(relay.port)); }
+      catch (cause) {
+        assert.ok(cause instanceof Error && "code" in cause);
+        if (cause.code === "ECONNREFUSED") return;
+        // The kernel can reset a probe queued just before the listener closes.
+        assert.equal(cause.code, "ECONNRESET");
+      }
+      await delay(10);
+    }
+    assert.fail("child still accepts new connections after abort");
+  })();
+  await bounded(refusal, "child did not stop admission after abort");
+  assert.equal(next.child.exitCode, null);
+  (await fake.stream).end(last);
+  assert.equal(await fullBody, first + last);
+  assert.deepEqual(await bounded(next.exited, "child did not exit after its last connection"), { code: 0, signal: null });
+  await bounded(stopped.promise, "old stop did not wait for the child");
+  assert.equal(relay.record().pid, process.pid);
+});

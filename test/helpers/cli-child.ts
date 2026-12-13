@@ -22,7 +22,7 @@ import { fileURLToPath } from "node:url";
 import { isPlainObject } from "../../src/plain-object.js";
 import { reserveTestPort } from "./test-port.js";
 
-const CLI_ENTRY = fileURLToPath(new URL("../../src/cli.ts", import.meta.url));
+export const CLI_ENTRY = fileURLToPath(new URL("../../src/cli.ts", import.meta.url));
 const TSX = import.meta.resolve("tsx");
 const DENY_PRELOAD = new URL("./deny-exec-file.ts", import.meta.url).href;
 
@@ -90,13 +90,15 @@ export interface CliChildResult {
 export const cliChildFolders = async ({ resolveTemp = true }: { readonly resolveTemp?: boolean } = {}): Promise<CliChildFolders> => {
   const base = process.platform === "darwin" ? tmpdir() : homedir();
   const home = await mkdtemp(join(resolveTemp ? await realpath(base) : tmpdir(), "subswitch-cli-child-"));
-  const folders: CliChildFolders = {
-    home, configHome: join(home, "xdg-config"), cacheHome: join(home, "xdg-cache"),
-    configFile: join(home, "subswitch-test-config.json"), execLog: join(home, "exec.log"),
-  };
+  const folders = cliChildFoldersAt(home);
   await writeFile(folders.configFile, "{}", { mode: 0o600 });
   return folders;
 };
+
+export const cliChildFoldersAt = (home: string): CliChildFolders => ({
+  home, configHome: join(home, "xdg-config"), cacheHome: join(home, "xdg-cache"),
+  configFile: join(home, "subswitch-test-config.json"), execLog: join(home, "exec.log"),
+});
 
 const isAtOrInside = (folder: string, path: string): boolean => {
   const rel = relative(folder, path);

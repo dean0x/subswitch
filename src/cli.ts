@@ -33,15 +33,15 @@ import { SUBSWITCH_NAME, SUBSWITCH_VERSION } from "./version.js";
 import { claudeModelRows } from "./claude-models.js";
 import { routingDiscovery } from "./routing/routing-discovery.js";
 import { runAction } from "./run-action.js";
-import { publishActionControl, stageActionControl } from "./routing/action-control.js";
+import { publishActionControl, removeOwnActionControl } from "./routing/action-control.js";
 import { detachRelay } from "./relay-detach.js";
 import { runLaunchctl, spawnHandoverChild, spawnRelay } from "./relay-exec.js";
-import { createRelayHandover, handoverNow, startRelayDrain } from "./relay-handover.js";
-import { err, ok } from "./result.js";
+import { createRelayHandover, handoverNow, recoverHandover, stageHandoverPublication, startRelayDrain,
+  takeOverRelay } from "./relay-handover.js";
 import { checkServiceParents, installService, loadServiceConfig, uninstallService, type ServiceDeps } from "./relay-service.js";
 import { createRelayLogger, truncateLaunchdStderr, writeDrainDeadlineLineSync, writeFatalLineSync, writeStopLineSync, type RelayLogMode, type RelayStopFields } from "./relay-log.js";
-import { classifyRelay, createRelayNonce, ensureRelayFolder, publishRelayRecord, readHandoverRequest, readRelayRecord, readStopRequest,
-  relayFolder, removeOwnRelayRecord, requestLoopbackHealth, stageRelayRecord, STOP_REQUEST_MAX_AGE_MS } from "./relay-record.js";
+import { classifyRelay, createRelayNonce, ensureRelayFolder, publishRelayRecord, readHandoverRequest, readRelayRecord,
+  readRelayRecordForOwner, readStopRequest, relayFolder, removeOwnRelayRecord, requestLoopbackHealth, STOP_REQUEST_MAX_AGE_MS } from "./relay-record.js";
 import { stopRelay } from "./relay-stop.js";
 import { appendRotatingPrivateFile } from "./private-file.js";
 import { LimitRecorder, limitDirectory, withLimitRecorder, readLimitObservations } from "./limit-recorder.js";
@@ -145,7 +145,8 @@ Environment:
 type CliCommand =
   | { readonly kind: "help" }
   | { readonly kind: "version" }
-  | { readonly kind: "serve"; readonly verbose: boolean; readonly quiet: boolean; readonly detach: boolean; readonly port?: string }
+  | { readonly kind: "serve"; readonly verbose: boolean; readonly quiet: boolean; readonly detach: boolean;
+      readonly takeover: boolean; readonly port?: string }
   | { readonly kind: "stop"; readonly port?: string; readonly label?: string }
   | { readonly kind: "service"; readonly action: "install"; readonly port?: string; readonly configPath?: string }
   | { readonly kind: "service"; readonly action: "uninstall" }
@@ -157,7 +158,7 @@ type CliCommand =
 
 // Flag sets per command — used for per-command validation (A3.19)
 const GLOBAL_FLAGS = new Set(["help", "version"]);
-const SERVE_FLAGS = new Set(["verbose", "quiet", "port", "detach"]);
+const SERVE_FLAGS = new Set(["verbose", "quiet", "port", "detach", "takeover"]);
 const STOP_FLAGS = new Set(["by", "port"]);
 const SERVICE_INSTALL_FLAGS = new Set(["port", "config"]);
 const SERVICE_UNINSTALL_FLAGS = new Set<string>();
@@ -190,6 +191,7 @@ const parseCliArgs = (argv: string[]): { ok: true; value: CliCommand } | { ok: f
         verbose:           { type: "boolean" },
         quiet:             { type: "boolean" },
         detach:            { type: "boolean" },
+        takeover:          { type: "boolean" },
         // init flags
         yes:               { type: "boolean", short: "y" },
         "dry-run":         { type: "boolean" },
@@ -314,6 +316,7 @@ const parseCliArgs = (argv: string[]): { ok: true; value: CliCommand } | { ok: f
           verbose: values.verbose === true,
           quiet: values.quiet === true,
           detach: values.detach === true,
+          takeover: values.takeover === true,
           ...(typeof values.port === "string" ? { port: values.port } : {}),
         },
       };
@@ -379,6 +382,7 @@ const serve = async (
   quiet: boolean,
   mode: RelayLogMode,
   portStr?: string,
+  takeover = false,
 ): Promise<void> => {
   const { config, configPath, fileFound } = reload.initial;
 
@@ -422,18 +426,69 @@ const serve = async (
     return;
   }
   const deps = depsResult.value;
+  if (takeover) deps.disableCursorSweep();
   let ready = false;
   const server = createProxyServer({ ...deps, identity: { pid, nonce }, healthReady: () => ready }, deps.watchConfig(reload));
-  const listenResult = await listenServer(server, effectiveConfig.port, "127.0.0.1");
-  if (!listenResult.ok) {
-    if (listenResult.error.code === "EADDRINUSE") {
-      fail(`port ${effectiveConfig.port} already in use — is another subswitch running?`);
-    } else {
-      fail(`failed to start: ${listenResult.error.message}`);
+  const clock = {
+    now: handoverNow,
+    after(ms: number, run: () => void) {
+      const timer = setTimeout(run, ms);
+      return () => clearTimeout(timer);
+    },
+  };
+  const drain = (): void => startRelayDrain({ clock, server,
+    finish: async () => {
+      const providersClosed = deps.shutdownProviders();
+      server.closeUpstreamConnections();
+      await Promise.all([providersClosed, recorder?.flush(), relayLog.flush(), settleNativeRefreshes(NATIVE_REFRESH_SHUTDOWN_MS)]);
+    },
+    logDeadline: (count) => {
+      const folder = ensureRelayFolder(effectivePort, home);
+      if (folder.ok) writeDrainDeadlineLineSync(folder.value, count);
+    },
+    exit: (code) => process.exit(code),
+  });
+  const capability = effectiveConfig.configVersion === 2 ? deps.sharedRouting?.actions.capability : undefined;
+  let published;
+  if (takeover) {
+    const owner = { schemaVersion: 1, port: effectivePort, pid, nonce, version: SUBSWITCH_VERSION,
+      startedAt: new Date().toISOString(), managedBy: "none" } as const;
+    const parentPid = process.ppid;
+    published = await takeOverRelay({ owner, parentPid, capability: capability ?? null, clock, drain,
+      observe(receive, lost) {
+        process.on("message", receive).once("disconnect", lost);
+        return () => { process.off("message", receive).off("disconnect", lost); };
+      },
+      send(message) { process.send?.(message, (error) => { if (error && process.connected) process.disconnect?.(); }); },
+      disconnect() { if (process.connected) process.disconnect?.(); },
+      async listen(handle) {
+        const listened = await listenServer(server, handle);
+        if (listened.ok) ready = true;
+        return listened;
+      },
+      readOwner: () => readRelayRecordForOwner(effectivePort, home),
+      parentDead: () => {
+        try { process.kill(parentPid, 0); return false; }
+        catch (cause) { return cause instanceof Error && "code" in cause && cause.code === "ESRCH"; }
+      },
+      recover: (parent, allowed) => recoverHandover(home, parent, owner, capability ?? null, allowed),
+    });
+    if (!published.ok) {
+      if (published.error === "refused") fail("relay takeover refused");
+      return;
     }
-    return;
+  } else {
+    const listenResult = await listenServer(server, effectiveConfig.port, "127.0.0.1");
+    if (!listenResult.ok) {
+      if (listenResult.error.code === "EADDRINUSE") {
+        fail(`port ${effectiveConfig.port} already in use — is another subswitch running?`);
+      } else {
+        fail(`failed to start: ${listenResult.error.message}`);
+      }
+      return;
+    }
+    published = await publishRelayRecord(effectivePort, home, nonce, mode === "launchd" ? "launchd" : "none");
   }
-  const published = await publishRelayRecord(effectivePort, home, nonce, mode === "launchd" ? "launchd" : "none");
   if (!published.ok) {
     if (mode !== "foreground") {
       await deps.shutdownProviders();
@@ -454,6 +509,7 @@ const serve = async (
   let stop: Omit<RelayStopFields, "pid" | "exitCode"> | undefined;
   process.once("exit", (exitCode) => {
     removeRelayRecordOnce();
+    if (takeover && capability !== undefined) removeOwnActionControl(effectivePort, { pid, capability });
     const folder = ensureRelayFolder(effectivePort, home);
     writeStopLineSync(folder.ok ? folder.value : undefined, { pid, exitCode, ...stop }, mode === "foreground");
   });
@@ -464,49 +520,19 @@ const serve = async (
   deps.logger.log("info", "relay_started", { pid, version: SUBSWITCH_VERSION });
 
   let removeActionControl: (() => Promise<void>) | undefined;
-  const capability = effectiveConfig.configVersion === 2 ? deps.sharedRouting?.actions.capability : undefined;
-  if (capability !== undefined) {
+  if (!takeover && capability !== undefined) {
     try { removeActionControl = await publishActionControl(effectivePort, capability); }
     catch (error) { removeRelayRecordOnce(); await deps.shutdownProviders(); server.close(); throw error; }
   }
-  const clock = {
-    now: handoverNow,
-    after(ms: number, run: () => void) {
-      const timer = setTimeout(run, ms);
-      return () => clearTimeout(timer);
-    },
-  };
-  const handover = published.ok ? createRelayHandover({
-    owner: published.value, clock, listener: server,
+  const owner = published.ok ? published.value : undefined;
+  const handover = owner !== undefined ? createRelayHandover({
+    owner, clock, listener: server, drain,
     readRequest: () => readHandoverRequest(effectivePort, home, pid, nonce),
     spawn: (request) => spawnHandoverChild(request, effectivePort, home, process),
     disableCursorSweep: deps.disableCursorSweep,
     log: (event) => deps.logger.log("warn", event),
-    stage: async (next, childCapability) => {
-      const [record, control] = await Promise.all([
-        stageRelayRecord(effectivePort, home, next, published.value),
-        stageActionControl(effectivePort, capability === undefined ? undefined : { pid, capability },
-          childCapability === null ? undefined : { pid: next.pid, capability: childCapability }),
-      ]);
-      if (!record.ok || !control.ok) {
-        await Promise.all([record.ok && record.value.discard(), control.ok && control.value.discard()]);
-        return err("unsafe_path");
-      }
-      return ok({ publishRecord: record.value.publish, publishControl: control.value.publish, restoreControl: control.value.restore,
-        discard: async () => { await Promise.all([record.value.discard(), control.value.discard()]); } });
-    },
-    drain: () => startRelayDrain({ clock, server,
-      finish: async () => {
-        const providersClosed = deps.shutdownProviders();
-        server.closeUpstreamConnections();
-        await Promise.all([providersClosed, recorder?.flush(), relayLog.flush(), settleNativeRefreshes(NATIVE_REFRESH_SHUTDOWN_MS)]);
-      },
-      logDeadline: (count) => {
-        const folder = ensureRelayFolder(effectivePort, home);
-        if (folder.ok) writeDrainDeadlineLineSync(folder.value, count);
-      },
-      exit: (code) => process.exit(code),
-    }),
+    stage: (next, childCapability) => stageHandoverPublication(home, owner, next,
+      capability === undefined ? undefined : { pid, capability }, childCapability),
   }) : undefined;
   const shutdown = (signal: NonNullable<RelayStopFields["signal"]>, signalAt: number): void => {
     const request = readStopRequest(effectivePort, home, pid, nonce);
@@ -828,6 +854,15 @@ const main = async (): Promise<void> => {
         fail("SUBSWITCH_MANAGED_BY must be unset, detach or launchd");
         return;
       }
+      if (command.takeover && (!process.connected || process.send === undefined)) {
+        fail("takeover requires an IPC channel");
+        return;
+      }
+      if (command.takeover && (command.detach || managedBy === "launchd" || command.port === undefined)) {
+        fail("takeover requires --port and cannot use detach or launchd");
+        process.disconnect?.();
+        return;
+      }
       if (command.detach) {
         process.exitCode = await detachRelay({
           platform: process.platform, home: homedir(),
@@ -848,7 +883,7 @@ const main = async (): Promise<void> => {
         fail(reload.error.message);
         return;
       }
-      await serve(reload.value, command.verbose, command.quiet, managedBy ?? "foreground", command.port);
+      await serve(reload.value, command.verbose, command.quiet, managedBy ?? "foreground", command.port, command.takeover);
       return;
     }
 
