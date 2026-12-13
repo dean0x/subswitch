@@ -375,7 +375,7 @@ it("refuses group and world writable launch paths and non-file targets", async (
   }
 });
 
-it("accepts a writable Node binary only when it is the running binary, and never as the entry", async (t) => {
+it("accepts a writable Node binary only when it is the running binary, and not in the entry field", async (t) => {
   const f = await handoverFixture(t);
   const running = process.execPath;
   t.after(() => { process.execPath = running; });
@@ -390,12 +390,34 @@ it("accepts a writable Node binary only when it is the running binary, and never
   assert.deepEqual(f.read(), unsafe);
 });
 
-it("keeps the launch path check when the running binary was removed", async (t) => {
+it("accepts a writable entry only when it is the running entry, and not in the binary field", async (t) => {
   const f = await handoverFixture(t);
-  const running = process.execPath;
-  t.after(() => { process.execPath = running; });
-  process.execPath = join(f.home, "removed-node");
+  const argv = [...process.argv];
+  t.after(() => { process.argv.splice(0, process.argv.length, ...argv); });
+  await chmod(f.request.entry, 0o666);
+  assert.deepEqual(await relayRecord.writeHandoverRequest(PORT, f.home, f.request), unsafe);
+  await f.put();
+  assert.deepEqual(f.read(), unsafe);
+  const alias = join(f.home, "entry-link.js");
+  await symlink(f.request.entry, alias);
+  process.argv[1] = alias;
   assert.deepEqual(value(await relayRecord.writeHandoverRequest(PORT, f.home, f.request)), f.request);
+  assert.deepEqual(value(f.read()), { ...f.request, execPath: await realpath(f.request.execPath), entry: await realpath(f.request.entry) });
+  await f.put({ execPath: f.request.entry });
+  assert.deepEqual(f.read(), unsafe);
+});
+
+it("keeps the launch path check when the running binary or entry was removed", async (t) => {
+  const f = await handoverFixture(t);
+  const binary = process.execPath;
+  const argv = [...process.argv];
+  t.after(() => { process.execPath = binary; process.argv.splice(0, process.argv.length, ...argv); });
+  process.execPath = join(f.home, "removed-node");
+  process.argv[1] = join(f.home, "removed-entry.js");
+  assert.deepEqual(value(await relayRecord.writeHandoverRequest(PORT, f.home, f.request)), f.request);
+  await chmod(f.request.entry, 0o666);
+  assert.deepEqual(await relayRecord.writeHandoverRequest(PORT, f.home, f.request), unsafe);
+  await chmod(f.request.entry, 0o600);
   await chmod(f.request.execPath, 0o777);
   assert.deepEqual(await relayRecord.writeHandoverRequest(PORT, f.home, f.request), unsafe);
 });

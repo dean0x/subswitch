@@ -285,20 +285,21 @@ export function removeOwnStopRequest(port: number, home: string, request: StopRe
   return unlinkRecord(path);
 }
 
-/** An upgrade can remove the running binary; then no path gets the trust below. */
-function runningBinary(): string | undefined {
+/** An upgrade can remove the running file; then no path gets the trust below. */
+function runningPath(path: string | undefined): string | undefined {
+  if (path === undefined) return undefined;
   try {
-    return realpathSync(process.execPath);
+    return realpathSync(path);
   } catch {
     return undefined;
   }
 }
 
-function resolveLaunchPath(path: string, uid: number, running?: string): string | undefined {
+function resolveLaunchPath(path: string, uid: number, running: string | undefined): string | undefined {
   const resolved = realpathSync(path);
   if (!isLaunchPath(resolved)) return;
-  // This process already runs from that binary, so its owner and mode add no risk.
-  // Common Node installs (for example a CI tool cache) have a writable binary.
+  // This process already runs that file, so its owner and mode add no risk.
+  // Common Node installs (for example a CI tool cache) have writable files.
   if (resolved === running) return resolved;
   const stat = lstatSync(resolved);
   if (stat.isFile() && (stat.uid === uid || stat.uid === 0) && (stat.mode & 0o022) === 0) return resolved;
@@ -308,8 +309,8 @@ function resolveHandoverPaths(request: HandoverRequest): RelayPathResult<Handove
   const uid = process.getuid?.();
   if (uid === undefined) return err("unsafe_path");
   try {
-    const execPath = resolveLaunchPath(request.execPath, uid, runningBinary());
-    const entry = resolveLaunchPath(request.entry, uid);
+    const execPath = resolveLaunchPath(request.execPath, uid, runningPath(process.execPath));
+    const entry = resolveLaunchPath(request.entry, uid, runningPath(process.argv[1]));
     return execPath === undefined || entry === undefined ? err("unsafe_path") : ok({ ...request, execPath, entry });
   } catch {
     return err("unsafe_path");
