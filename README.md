@@ -1989,7 +1989,8 @@ It does not read sign-in data, start Cursor, or make network calls. Schemas 1 to
   Kimi rows list the effort values the route accepts and report `defaultEffort: "high"`.
   `billing` is `included`, `paid` or `unknown`. It comes from the compiled billing record that also sets `picker`.
   Only Cursor rows have this record: plan pool families say `included`, and paid-only families say `paid`.
-  All other rows say `unknown`. Do not read `unknown` as included.
+  All other rows, unverified Cursor versions included, say `unknown`. Do not read `unknown` as included.
+  Together rows say `unknown` because their list prices are not confirmed. Together requests use your Together balance.
 - `danglingAliases` lists configured aliases whose targets are not in the catalog. They do not add picker rows.
 
 The catalog does not report live access or verification status.
