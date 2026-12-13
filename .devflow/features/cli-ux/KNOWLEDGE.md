@@ -128,7 +128,7 @@ Both walk with `Object.hasOwn` only, through the shared `isPlainObject` predicat
 
 **ADR candidate: Request-only provider activation.** A direct Gemini, global Kimi or Cursor request does not need a provider block. When the provider is off, the reply stays local. Auto mode does not grant access to diagnostics or make the provider a redirect target. Keep this decision separate from sign-in state.
 
-**ADR candidate: Project alias rule (C1).** `filterProjectAliases` compares the routing tables before and after each project alias set. Project aliases can select only Codex models. They cannot change the provider of an existing name or make it fail to resolve. Apply this rule at load and reload, also when no user file exists. An exact model ID keeps priority. An existing alias keeps priority over a bare Cursor family. Both collisions can report `alias_shadowed`.
+**ADR candidate: Project alias rule (C1).** `filterProjectAliases` compares the routing tables before and after each project alias set. A project alias with a new name may select a model of any provider. A project alias must not take a bare name that already resolves (user alias, built-in family such as `composer`, exact ID), and must not change the provider of its target name. The warning (`PROJECT_ALIAS_REJECTED`) names the recovery step: rename the alias, or move it to the user config. Apply this rule at load and reload, also when no user file exists. An exact model ID keeps priority. An existing alias keeps priority over a bare Cursor family. Both collisions can report `alias_shadowed`.
 
 ### src/provider-events.ts — Compile-time-safe log event names
 

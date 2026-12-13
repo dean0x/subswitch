@@ -63,7 +63,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Unknown or unverified models always get a local 400.
 - Cursor starts on the first valid Cursor Messages request that passes the model and billing checks.
   It checks sign-in status before each prompt. Token counts do not start Cursor.
-- Bare `grok` and `composer` route to Cursor unless a configured alias takes priority.
+- Bare `grok` and `composer` route to Cursor unless a user alias takes priority.
   Bare `astra` stays on Codex. Bare `carbon` and `neon` stay on Gemini.
 - `cursor:grok` selects the latest included Grok version. Set `output_config.effort`
   to choose an effort. Exact effort IDs still use the same CLI IDs.
@@ -72,10 +72,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   pass-through line with the output cap.
 - A `providers.together.aliases` target must be one of the six registered Together
   model ids. Any other target gets an `alias_rejected` warning.
-- Project aliases can select only Codex models. They cannot change the provider of an existing name.
-  The relay reports project aliases that it does not apply at load or reload.
+- A project alias with a new name still applies to a model of any provider. A project alias
+  cannot take a name that already has a route: a user alias, a built-in name such as
+  `composer` or `grok`, or an exact model ID. The relay drops such an alias at load or
+  reload and reports `alias_rejected`. To keep the alias, rename it, or move it to the user config.
 - The relay logs `alias_shadowed` for alias collisions with exact IDs or Cursor families.
 - Together ids no longer show in the Codex model lists.
+
+### Removed
+
+- The `auth_fallback` log reasons `credential_missing` and `credential_expired` are removed.
+  The only reason is `upstream_auth`.
 
 ## [0.14.0] - 2026-12-08
 

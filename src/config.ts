@@ -29,6 +29,8 @@ export const DEFAULT_PORT = 4141 as const;
  */
 export const DEFAULT_CODEX_AUTH_FILE = "~/.codex/auth.json";
 export const DEFAULT_CODEX_USER_AGENT = "codex_cli_rs/0.177.3";
+/** Recovery text for a refused project alias. */
+export const PROJECT_ALIAS_REJECTED = "project alias rejected: it would change an existing route. Rename the alias, or move it to the user config";
 
 // ---------------------------------------------------------------------------
 // Loopback helper — shared between schema refinements and buildDeps runtime checks
@@ -725,7 +727,7 @@ export interface Config {
   readonly authFallbacks: Readonly<Record<string, AuthFallbackConfig>>;
   /** Decoded authFallbacks keys in source byte order. */
   readonly authFallbackOrder: readonly string[];
-  /** Project alias names that did not pass the route checks. Not a file key. */
+  /** Project alias names that would change an existing route. Not a file key. */
   readonly rejectedProjectAliases?: readonly string[];
   readonly hints?: Readonly<NonNullable<FileConfig["hints"]>>;
   readonly port: number;
@@ -1437,7 +1439,11 @@ function validUserAliases(raw: unknown): Readonly<Record<string, string>> {
   }));
 }
 
-/** Keep project aliases on Codex and preserve the providers of existing routes. */
+/**
+ * Accept only project aliases with a new name, for any provider target.
+ * Refuse a name that already has a route (user alias, built-in name or exact ID),
+ * and a declaration that would change the provider of its target name.
+ */
 function filterProjectAliases(user: Record<string, unknown>, project: Record<string, unknown>) {
   const providers = ownObject(project, "providers");
   const codex = ownObject(providers, "codex");
@@ -1453,22 +1459,18 @@ function filterProjectAliases(user: Record<string, unknown>, project: Record<str
     buildRoutingTable(MODEL_REGISTRY, { ...trusted, codex: { ...trusted.codex, ...aliases } }, { cursorFamilies: true }).table;
   const before = tableWith({});
   const after = tableWith(candidate.data);
-  const preservesRoutes = (table: typeof before, [alias, target]: [string, string]) => {
-    const previousTarget = ownValue(trusted.codex, alias);
-    // A declaration can also add or remove a route for its target ID.
-    const names = previousTarget === undefined ? [alias, target] : [alias, target, previousTarget];
-    const preservesProvider = (name: string) => {
+  const forms = (name: string) => [name, ...PROVIDER_IDS.map(id => `${id}:${name}`)];
+  // Check only the bare name: qualified pass-through names such as `cursor:<name>` always resolve.
+  const hasRoute = (name: string) => ["resolved", "ambiguous"].includes(resolveModel(before, name).kind);
+  // A declaration can also add or remove a route for its target ID.
+  const preservesRoutes = (table: typeof before, [alias, target]: [string, string]) =>
+    [alias, target].flatMap(forms).every(name => {
       const previous = resolveModel(before, name);
       if (previous.kind !== "resolved") return true;
       const next = resolveModel(table, name);
       return next.kind === "resolved" && next.target.provider === previous.target.provider;
-    };
-    return names.every(name => preservesProvider(name) && PROVIDER_IDS.every(id => preservesProvider(`${id}:${name}`)));
-  };
-  const rejected = entries.filter(entry => {
-    // Check the declared target even when an exact ID takes priority over the alias.
-    return after.byAlias.get(entry[0])?.provider !== "codex" || !preservesRoutes(after, entry);
-  }).map(([alias]) => alias);
+    });
+  const rejected = entries.filter(entry => hasRoute(entry[0]) || !preservesRoutes(after, entry)).map(([alias]) => alias);
   if (rejected.length === 0) return { project, rejected };
 
   const blocked = new Set(rejected);

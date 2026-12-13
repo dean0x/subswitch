@@ -2104,26 +2104,43 @@ describe("project alias overrides", () => {
   const resolve = (config: Parameters<typeof aliasesByProvider>[0], name: string) =>
     resolveModel(buildRoutingTable(MODEL_REGISTRY, aliasesByProvider(config), { cursorFamilies: true }).table, name);
 
-  for (const { label, user, id, target, family } of [
-    { label: "an empty user file", user: {}, id: "gpt-6.2-sol", target: "k3.1-pro", family: "sol" },
-    { label: "no user file", user: undefined, id: "gpt-6.2-sol", target: "k3.1-pro", family: "sol" },
-    { label: "a Gemini target", user: {}, id: "gpt-6.3-astra", target: "gemini-4-carbon-high", family: "astra" },
+  for (const { label, user } of [
+    { label: "an empty user file", user: {} },
+    { label: "no user file", user: undefined },
   ]) {
-    it(`refuses a non-Codex target with ${label} even when the exact ID stays pinned`, () => {
-      const result = loadLayers(user, { [id]: target });
+    it(`keeps a new project name for a Kimi model with ${label}`, () => {
+      const result = loadLayers(user, { fast: "k3.1-pro" });
       assert.ok(result.ok);
       const { config } = result.value;
-      assert.deepEqual(config.rejectedProjectAliases, [id]);
-      assert.deepEqual(resolve(config, family), { kind: "resolved", target: { provider: "codex", id, family } });
+      assert.equal(config.rejectedProjectAliases, undefined);
+      assert.deepEqual(config.providers.codex.aliases, { fast: "k3.1-pro" });
+      assert.deepEqual(resolve(config, "fast"), resolve(config, "k3.1-pro"));
+      const route = resolve(config, "fast");
+      assert.equal(route.kind === "resolved" ? route.target.provider : route.kind, "kimi");
     });
+
+    for (const name of ["composer", "grok", "sol", "astra", "gpt-6.2-sol", "codex:sol"]) {
+      it(`refuses a project alias named ${name} with ${label} and keeps its route`, () => {
+        const baseline = loadLayers(user, {});
+        assert.ok(baseline.ok);
+        const result = loadLayers(user, { [name]: "k3.1-pro", spare: "gpt-5.5" });
+        assert.ok(result.ok);
+        const { config } = result.value;
+        assert.deepEqual(config.rejectedProjectAliases, [name]);
+        assert.deepEqual(config.providers.codex.aliases, { spare: "gpt-5.5" });
+        assert.deepEqual(resolve(config, name), resolve(baseline.value.config, name));
+      });
+    }
   }
 
-  it("preserves a bare Cursor family when a project declares the same name", () => {
-    const result = loadLayers({}, { composer: "fixture-codex-model" });
+  it("refuses a project alias that shadows a user alias, also for the same provider", () => {
+    const user = { providers: { codex: { aliases: { work: "gpt-6.2-astra" } } } };
+    const result = loadLayers(user, { work: "gpt-5.5" });
     assert.ok(result.ok);
     const { config } = result.value;
-    assert.deepEqual(config.rejectedProjectAliases, ["composer"]);
-    assert.deepEqual(resolve(config, "composer"), { kind: "resolved", target: { provider: "cursor", id: "composer-2.5" } });
+    assert.deepEqual(config.rejectedProjectAliases, ["work"]);
+    assert.deepEqual(config.providers.codex.aliases, user.providers.codex.aliases);
+    assert.deepEqual(resolve(config, "work"), { kind: "resolved", target: { provider: "codex", id: "gpt-6.2-astra", family: "astra" } });
   });
 
   it("preserves a Codex target name that a user alias adds", () => {
@@ -2170,11 +2187,12 @@ describe("project alias overrides", () => {
     assert.deepEqual(result.value.config.rejectedProjectAliases, ["work"]);
   });
 
-  it("keeps the user Codex value when a project target would change its provider", () => {
+  it("keeps the user Codex values when project aliases take their names", () => {
     const user = { providers: { codex: { aliases: { work: "gpt-6.2-astra", sol: "gpt-5.5" } } } };
     const result = loadLayers(user, { work: "k3.1-pro", "codex:work": "k3.1-pro", sol: "gpt-6.1-sol" });
     assert.ok(result.ok);
-    assert.deepEqual(result.value.config.providers.codex.aliases, { work: "gpt-6.2-astra", sol: "gpt-6.1-sol" });
+    assert.deepEqual(result.value.config.providers.codex.aliases, user.providers.codex.aliases);
+    assert.deepEqual(result.value.config.rejectedProjectAliases, ["work", "codex:work", "sol"]);
   });
 });
 

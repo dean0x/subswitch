@@ -426,6 +426,14 @@ describe("runDoctor", () => {
     assert.doesNotMatch(output, /^\s*(?:gpt-5\.5|invalid)\s+→\s+.*\(config\)$/m);
   });
 
+  it("names the recovery step for a refused project alias", async () => {
+    const lines: string[] = [];
+    const config = { ...defaultConfig(), rejectedProjectAliases: ["composer"] };
+    assert.equal(await runDoctor(config, "/path/subswitch.config.json", true, allPassIO(lines)), 0);
+    assert.match(lines.join("\n"),
+      /alias warning:.*"composer".*would change an existing route\. Rename the alias, or move it to the user config/);
+  });
+
   // PF-006: unconfigured provider (ENOENT auth file) must NOT increment failures.
   it("does NOT increment failures when provider auth file is absent (ENOENT = unconfigured = informational)", async () => {
     const lines: string[] = [];

@@ -1446,8 +1446,10 @@ one of these keys fails with an error that names the key. Set the key in the use
 or select the file with `SUBSWITCH_CONFIG`.
 The example file lists these keys, so do not copy all of it into a project file.
 
-Project aliases can select only Codex models. They cannot change the provider of an existing name.
-At load and reload, the relay drops aliases that do not meet these rules and reports `alias_rejected`.
+A project alias with a new name applies to a model of any provider.
+A project alias cannot take a name that already has a route. This includes a user alias, a built-in name such as `composer` or `grok`, and an exact model ID.
+At load and reload, the relay drops such an alias and reports `alias_rejected`.
+To keep the alias, rename it, or move it to the user config.
 Other project settings retain their merge behavior, except the `run-action` port.
 `run-action` uses the user or explicit file's port, then the built-in default.
 It does not use the project port to select an existing proxy.

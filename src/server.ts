@@ -48,7 +48,7 @@ import { ParsedJsonBody } from "./json-members.js";
 import { PinMap } from "./fallback-plan.js";
 import {
   aliasesByProvider, enumerateDestinations, withCredential, codexCredentialFor, explicitAliasConflicts, isLoopbackHost, kimiCredentialFor,
-  routingNameCollisions, providerConfigFor, providerState,
+  routingNameCollisions, providerConfigFor, providerState, PROJECT_ALIAS_REJECTED,
   type Config, type CredentialKindTable, type CursorProviderConfig, type LoadConfigResult, type RoutingDestination,
 } from "./config.js";
 import { createConsoleLogger, isAuthFallbackLogTarget, noopLogger, type Logger } from "./logger.js";
@@ -646,7 +646,7 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
   } = buildRoutingTable(MODEL_REGISTRY, aliasesByProvider(config), { cursorFamilies: true });
 
   for (const alias of config.rejectedProjectAliases ?? []) {
-    logger.log("warn", "alias_rejected", { model: `${alias} (project alias)`, provider: "codex" });
+    logger.log("warn", "alias_rejected", { model: `${alias} (${PROJECT_ALIAS_REJECTED})`, provider: "codex" });
   }
   for (const { alias, target } of rejectedAliases) {
     logger.log("warn", "alias_rejected", { model: `${alias} -> ${target}` });

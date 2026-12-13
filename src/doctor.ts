@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { createColors } from "picocolors";
 import { formatRedirectRule } from "./cli-report.js";
 import {
-  aliasesByProvider, codexCredentialFor, geminiRuntimeConfigFor, kimiCredentialFor, providerConfigFor, providerState, withCredential,
+  aliasesByProvider, codexCredentialFor, geminiRuntimeConfigFor, kimiCredentialFor, providerConfigFor, providerState, withCredential, PROJECT_ALIAS_REJECTED,
   type CodexProviderConfig, type Config, type CredentialKindTable, type CursorProviderConfig, type KimiProviderConfig, type ProviderConfigs,
   type ProviderRuntimeConfig, type TogetherProviderConfig,
 } from "./config.js";
@@ -455,7 +455,7 @@ export const runDoctor = async (
   const quotedLabel = (name: string): string => JSON.stringify(name).replace(CONTROL_CHARS, "?");
   const aliasWarning = (text: string): void => io.write(row("alias warning:", pc.yellow(text)));
   for (const alias of config.rejectedProjectAliases ?? []) {
-    aliasWarning(`${quotedLabel(alias)} — project alias rejected`);
+    aliasWarning(`${quotedLabel(alias)} — ${PROJECT_ALIAS_REJECTED}`);
   }
   for (const { alias, target } of rejectedAliases) {
     aliasWarning(`${quotedLabel(alias)} → ${quotedLabel(target)} — rejected`);
