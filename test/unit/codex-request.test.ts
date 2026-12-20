@@ -115,6 +115,43 @@ describe("translateRequest", () => {
     assert.equal(input.filter((item) => item["type"] === "function_call_output").length, 2);
   });
 
+  it("marks a failed tool result in the function_call_output text and leaves a normal one as is", () => {
+    const request = AnthropicRequestSchema.parse({
+      model: "gpt-5.5",
+      max_tokens: 64,
+      messages: [
+        { role: "user", content: "Read both files." },
+        {
+          role: "assistant",
+          content: [
+            { type: "tool_use", id: "call_bad", name: "read_file", input: { path: "missing.txt" } },
+            { type: "tool_use", id: "call_good", name: "read_file", input: { path: "a.txt" } },
+            { type: "tool_use", id: "call_false", name: "read_file", input: { path: "b.txt" } },
+          ],
+        },
+        {
+          role: "user",
+          content: [
+            { type: "tool_result", tool_use_id: "call_bad", is_error: true, content: [{ type: "text", text: "file missing" }] },
+            { type: "tool_result", tool_use_id: "call_good", content: "A" },
+            { type: "tool_result", tool_use_id: "call_false", is_error: false, content: "B" },
+          ],
+        },
+      ],
+    });
+    const result = translateRequest(request, new ReasoningCache(4, LARGE_BYTES));
+    assert.ok(result.ok);
+    const input = result.value.body["input"] as Record<string, unknown>[];
+    assert.deepEqual(
+      input.filter((item) => item["type"] === "function_call_output"),
+      [
+        { type: "function_call_output", call_id: "call_bad", output: "[Tool error] file missing" },
+        { type: "function_call_output", call_id: "call_good", output: "A" },
+        { type: "function_call_output", call_id: "call_false", output: "B" },
+      ],
+    );
+  });
+
   it("maps tool_choice variants", () => {
     const base = {
       model: "gpt-5.5",

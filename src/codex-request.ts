@@ -2,7 +2,7 @@ import { type Result, ok, err } from "./result.js";
 import type { ProxyError } from "./errors.js";
 import type { ReasoningCache } from "./reasoning-cache.js";
 import type { AnthropicRequest, AnthropicMessage } from "./anthropic-wire-types.js";
-import { buildInstructions, textOfBlocks } from "./anthropic-parse.js";
+import { buildInstructions, textOfBlocks, toolResultText } from "./anthropic-parse.js";
 import { MODEL_REGISTRY, reasoningEffortsForModel } from "./models.js";
 
 /**
@@ -79,7 +79,7 @@ const translateUserMessage = (builder: InputBuilder, message: AnthropicMessage):
         builder.items.push({
           type: "function_call_output",
           call_id: asString(block["tool_use_id"]) ?? "",
-          output: flattenToolResultContent(block["content"], builder.warnings),
+          output: toolResultText(flattenToolResultContent(block["content"], builder.warnings), block["is_error"]),
         });
         break;
       }

@@ -76,6 +76,14 @@ export const textOfBlocks = (blocks: readonly Block[]): string =>
     .join("\n\n");
 
 /**
+ * Text of a translated `tool_result` for a destination that has no tool-error
+ * field (OpenAI Responses `function_call_output`, chat-completions `tool`
+ * messages). The marker keeps a failed tool result from reading as a success.
+ */
+export const toolResultText = (text: string, isError: unknown): string =>
+  isError === true ? `[Tool error] ${text}` : text;
+
+/**
  * Extract the plain-text instruction string from an Anthropic `system` field.
  *
  * Returns `undefined` when the system is absent or produces no text — callers
