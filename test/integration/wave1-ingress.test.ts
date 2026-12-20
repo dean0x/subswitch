@@ -635,13 +635,11 @@ describe("Wave 1 production ingress (synthetic)", () => {
         .length,
       1,
     );
-    assert.match(
-      String(
-        (calls[3]!.input as Item[]).find(
-          (i) => i.type === "function_call_output",
-        )?.output,
-      ),
-      /Tool execution failed/,
+    assert.equal(
+      (calls[3]!.input as Item[]).find(
+        (i) => i.type === "function_call_output",
+      )?.output,
+      "[Tool error] unpredictable-result",
     );
     assert.equal(router.actions.affinity(ac, "work").chainIndex, 1);
     router.close();
