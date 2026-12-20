@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { buildInstructions } from "./anthropic-parse.js";
+import { buildInstructions, toolResultText } from "./anthropic-parse.js";
 import type { AnthropicMessage, AnthropicRequest } from "./anthropic-wire-types.js";
 import type { ProxyError } from "./errors.js";
 import { err, ok, type Result } from "./result.js";
@@ -132,7 +132,7 @@ const mapUserTurn = (
       const id = block["tool_use_id"];
       if (!isString(id) || id === "") return err({ kind: "translate", message: "Together tool result needs a tool call ID" });
       const text = toolOutput(block["content"], warnings);
-      messages.push({ role: "tool", tool_call_id: id, content: block["is_error"] === true ? `[Tool error] ${text}` : text });
+      messages.push({ role: "tool", tool_call_id: id, content: toolResultText(text, block["is_error"]) });
     } else if (block["type"] === "text" && isString(block["text"])) {
       parts.push({ type: "text", text: block["text"] });
     } else if (block["type"] === "image") {

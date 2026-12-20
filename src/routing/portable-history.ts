@@ -7,7 +7,6 @@ export interface PortableTranscript {
   instructions: unknown;
   entries: readonly Item[];
   tools: readonly Item[];
-  toolErrors: ReadonlySet<string>;
   source: Item;
   hasOpaqueReasoning: boolean;
   hasThinking: boolean;
@@ -24,8 +23,7 @@ export function decodePortableHistory(
         ? body["messages"].map((v) => object(v) ?? fail())
         : fail();
   const calls = new Set<string>(),
-    results = new Set<string>(),
-    errors = new Set<string>();
+    results = new Set<string>();
   let hasOpaqueReasoning = false,
     hasThinking = false;
   const textContent = (
@@ -56,10 +54,9 @@ export function decodePortableHistory(
     if (typeof id !== "string" || !id || calls.has(id)) fail();
     calls.add(id);
   };
-  const result = (id: unknown, error: boolean) => {
+  const result = (id: unknown) => {
     if (typeof id !== "string" || !calls.has(id) || results.has(id)) fail();
     results.add(id);
-    if (error) errors.add(id);
   };
   for (const entry of entries) {
     if (protocol === "responses") {
@@ -107,7 +104,7 @@ export function decodePortableHistory(
         type === "function_call_output" ||
         type === "custom_tool_call_output"
       ) {
-        result(entry["call_id"], entry["is_error"] === true);
+        result(entry["call_id"]);
         textContent(entry["output"], ["input_text", "output_text", "text"]);
       }
       if (type === "additional_tools") {
@@ -139,7 +136,7 @@ export function decodePortableHistory(
           hasThinking = true;
         if (block["type"] === "tool_use") call(block["id"]);
         if (block["type"] === "tool_result")
-          result(block["tool_use_id"], block["is_error"] === true);
+          result(block["tool_use_id"]);
         if (block["type"] === "tool_result")
           textContent(block["content"] ?? "", ["text"]);
       }
@@ -178,7 +175,6 @@ export function decodePortableHistory(
       protocol === "messages" ? body["system"] : body["instructions"],
     entries,
     tools,
-    toolErrors: errors,
     source: body,
     hasOpaqueReasoning,
     hasThinking,

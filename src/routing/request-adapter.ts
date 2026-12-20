@@ -161,19 +161,6 @@ export function adaptRequest(request: RequestAdaptation): {
     )
       throw new RoutingError("continuity_unavailable", 409);
     outbound = translated.value.body;
-    if (transcript?.toolErrors.size && Array.isArray(outbound["input"])) {
-      outbound["input"] = outbound["input"].map((value) => {
-        const entry = object(value);
-        return entry &&
-          entry["type"] === "function_call_output" &&
-          transcript!.toolErrors.has(String(entry["call_id"]))
-          ? {
-              ...entry,
-              output: `[Tool execution failed]\n${String(entry["output"])}`,
-            }
-          : value;
-      });
-    }
   }
   outbound = { ...outbound, model: t.model, stream: true };
   const originProvider = ingress === "messages" ? "claude" : "codex";
