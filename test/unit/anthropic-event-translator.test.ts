@@ -5,7 +5,18 @@ import { it } from "node:test";
 import {
   createAnthropicEventTranslator, type AnthropicEvent, type AnthropicEventWarning, type HiddenBlockEvent,
 } from "../../src/anthropic-event-translator.js";
-import { ok } from "../../src/result.js";
+import { err, ok } from "../../src/result.js";
+
+it("ends without an error frame when the adapter handles a terminal verdict", async () => {
+  const frames: string[] = [];
+  const translator = createAnthropicEventTranslator({
+    model: "claude-fixture", seed: "fixture", decode: () => err(null),
+    renderProtocolError: (fault) => `fault: ${fault}`, warn: () => {},
+  });
+  await pipeline(Readable.from([{}]), translator,
+    async (source) => { for await (const frame of source) frames.push(String(frame)); });
+  assert.deepEqual(frames, []);
+});
 
 const start = { type: "message_start", message: { id: "msg_fixture" } };
 const stop = { type: "message_stop" };

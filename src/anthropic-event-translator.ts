@@ -25,8 +25,8 @@ type Block =
 interface AnthropicEventTranslatorOptions<Input> {
   readonly model: string;
   readonly seed: string;
-  /** A failed decode carries a fixed terminal SSE frame, not upstream text. */
-  readonly decode: (chunk: Input) => Result<AnthropicEvent, string>;
+  /** A failed decode carries a fixed terminal SSE frame, or null if the adapter owns the reply. */
+  readonly decode: (chunk: Input) => Result<AnthropicEvent, string | null>;
   readonly renderProtocolError: (fault: AnthropicEventFault) => string;
   readonly warn: (warning: AnthropicEventWarning) => void;
   /** Return true only for a supported block event that must not reach the client. */
@@ -189,7 +189,7 @@ export const createAnthropicEventTranslator = <Input>(options: AnthropicEventTra
           accept(decoded.value);
         } else {
           state = "terminal";
-          translator.push(decoded.error);
+          if (decoded.error !== null) translator.push(decoded.error);
         }
       }
       callback();
