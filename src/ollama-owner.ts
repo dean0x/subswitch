@@ -16,6 +16,8 @@ const PROOF_MS = 2_000;
 const ACCEPT_RETRIES = 10;
 const ACCEPT_WAIT_MS = 20;
 const NO_INODE = "0";
+const FIRST_READ_BYTES = 16 * 1024;
+const SERVER_NAME = "ollama";
 const LSOF_PATH = "/usr/sbin/lsof";
 const LITTLE_ENDIAN = endianness() === "LE";
 
@@ -280,11 +282,16 @@ export const linuxOwnerSource: LinuxOwnerSource = {
   async text(path, cap, signal) {
     const file = await open(path, "r");
     try {
-      // procfs does not report its length. Read to EOF with one byte for the cap check.
-      const bytes = Buffer.allocUnsafe(cap + 1);
+      // procfs does not report its length. Start small, grow to the cap, and keep one byte for the cap check.
+      let bytes = Buffer.allocUnsafe(Math.min(cap + 1, FIRST_READ_BYTES));
       let used = 0;
       for (let read = 0; read <= cap && used <= cap; read++) {
         signal.throwIfAborted();
+        if (used === bytes.length) {
+          const next = Buffer.allocUnsafe(Math.min(cap + 1, bytes.length * 2));
+          bytes.copy(next, 0, 0, used);
+          bytes = next;
+        }
         const { bytesRead } = await file.read(bytes, used, bytes.length - used, null);
         if (bytesRead === 0) return bytes.toString("latin1", 0, used);
         used += bytesRead;
@@ -302,19 +309,30 @@ export const linuxOwnerSource: LinuxOwnerSource = {
   link: readlink,
 };
 
+interface ProcStat {
+  readonly name: string;
+  readonly start: string;
+}
 interface ProcIdentity {
   readonly start: string;
   readonly uids: readonly number[];
 }
 
-async function readIdentity(source: LinuxOwnerSource, pid: string, signal: AbortSignal): Promise<OwnerResult<ProcIdentity>> {
+async function readStat(source: LinuxOwnerSource, pid: string, signal: AbortSignal): Promise<OwnerResult<ProcStat>> {
   if (signal.aborted) return unverified;
   const stat = await source.text(`/proc/${pid}/stat`, MAX_IDENTITY_BYTES, signal);
   if (signal.aborted || Buffer.byteLength(stat) > MAX_IDENTITY_BYTES || !stat.startsWith(`${pid} (`) || !stat.endsWith("\n")) return unverified;
+  const open = pid.length + 2;
   const close = stat.lastIndexOf(") ");
-  if (close < pid.length + 2) return unverified;
+  if (close < open) return unverified;
   const [, start] = /^[A-Za-z](?: -?\d{1,20}){18} ((?:0|[1-9]\d{0,19})) /.exec(stat.slice(close + 2)) ?? [];
-  if (start === undefined) return unverified;
+  return start === undefined ? unverified : ok({ name: stat.slice(open, close), start });
+}
+
+async function readIdentity(source: LinuxOwnerSource, pid: string, signal: AbortSignal): Promise<OwnerResult<ProcIdentity>> {
+  const stat = await readStat(source, pid, signal);
+  if (!stat.ok) return stat;
+  const { start } = stat.value;
   const status = await source.text(`/proc/${pid}/status`, MAX_IDENTITY_BYTES, signal);
   if (signal.aborted || Buffer.byteLength(status) > MAX_IDENTITY_BYTES || !status.endsWith("\n")) return unverified;
   const lines = status.split("\n").filter((line) => line.startsWith("Uid:"));
@@ -326,6 +344,10 @@ async function readIdentity(source: LinuxOwnerSource, pid: string, signal: Abort
 
 function sameIdentity(a: ProcIdentity, b: ProcIdentity): boolean {
   return a.start === b.start && a.uids.every((uid, i) => uid === b.uids[i]);
+}
+
+function hasOnlyUid({ uids }: ProcIdentity, uid: number): boolean {
+  return uids.every((id) => id === uid);
 }
 
 async function listPids(source: LinuxOwnerSource, signal: AbortSignal): Promise<OwnerResult<ReadonlySet<string>>> {
@@ -392,14 +414,53 @@ async function scanDescriptors(
   return ok({ count: seen.size, matches });
 }
 
-/** Find the readable processes that hold the wanted sockets. The result can miss a socket. */
-async function scanHolders(source: LinuxOwnerSource, wanted: ReadonlySet<string>, signal: AbortSignal): Promise<OwnerResult<ReadonlyMap<string, Holder>>> {
+/** The last process that passed a proof. It is a hint for the scan order, never evidence. */
+interface LastOwner {
+  readonly port: number;
+  readonly pid: string;
+  readonly start: string;
+}
+
+/** A failed read gives no hint. The scan reads the process again and decides. */
+async function readHint(source: LinuxOwnerSource, pid: string, signal: AbortSignal): Promise<ProcStat | undefined> {
+  try {
+    const stat = await readStat(source, pid, signal);
+    return stat.ok ? stat.value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Give the likely holders first: the last owner, then each process with the server name. Then give all others. */
+async function* scanOrder(source: LinuxOwnerSource, pids: ReadonlySet<string>, last: LastOwner | undefined, signal: AbortSignal): AsyncGenerator<string> {
+  const given = new Set<string>();
+  if (last !== undefined && pids.has(last.pid) && (await readHint(source, last.pid, signal))?.start === last.start) {
+    given.add(last.pid);
+    yield last.pid;
+  }
+  for (const pid of pids) {
+    if (signal.aborted) return;
+    if (given.has(pid) || (await readHint(source, pid, signal))?.name !== SERVER_NAME) continue;
+    given.add(pid);
+    yield pid;
+  }
+  for (const pid of pids) if (!given.has(pid)) yield pid;
+}
+
+/**
+ * Find the readable processes that hold the wanted sockets. The result can miss a socket.
+ * The scan stops at one process of the relay user that holds all of them. The socket tables
+ * already name the relay UID, so the other processes can only show one more process of that user.
+ */
+async function scanHolders(
+  source: LinuxOwnerSource, wanted: ReadonlySet<string>, uid: number, last: LastOwner | undefined, signal: AbortSignal,
+): Promise<OwnerResult<ReadonlyMap<string, Holder>>> {
   const pids = await listPids(source, signal);
   if (!pids.ok || wanted.size > MAX_DESCRIPTORS) return unverified;
   const holders = new Map<string, Holder>();
   // Reserve one recheck per inode inside the same descriptor budget.
   let remaining = MAX_DESCRIPTORS - wanted.size;
-  for (const pid of pids.value) {
+  for await (const pid of scanOrder(source, pids.value, last, signal)) {
     const before = await unlessEnded(readIdentity(source, pid, signal));
     if (before === undefined) continue;
     if (!before.ok) return before;
@@ -410,9 +471,13 @@ async function scanHolders(source: LinuxOwnerSource, wanted: ReadonlySet<string>
     const after = await unlessEnded(readIdentity(source, pid, signal));
     if (after === undefined) continue;
     if (!after.ok || !sameIdentity(before.value, after.value)) return unverified;
-    for (const [inode, path] of scanned.value.matches) {
+    const found = [...scanned.value.matches].map(([inode, path]) => [inode, { pid, identity: before.value, path }] as const);
+    if (found.length === wanted.size && hasOnlyUid(before.value, uid)) {
+      return [...holders.values()].every(({ identity }) => hasOnlyUid(identity, uid)) ? ok(new Map(found)) : refused;
+    }
+    for (const [inode, holder] of found) {
       if (holders.has(inode)) return unverified;
-      holders.set(inode, { pid, identity: before.value, path });
+      holders.set(inode, holder);
     }
   }
   return ok(holders);
@@ -458,14 +523,16 @@ async function acceptedEvidence(source: LinuxOwnerSource, connection: OllamaOwne
   return unverified;
 }
 
-async function proveLinux(connection: OllamaOwnerConnection, uid: number, source: LinuxOwnerSource, signal: AbortSignal): Promise<OwnerResult<{ readonly pid: number }>> {
+async function proveLinux(
+  connection: OllamaOwnerConnection, uid: number, source: LinuxOwnerSource, last: LastOwner | undefined, signal: AbortSignal,
+): Promise<OwnerResult<LastOwner>> {
   const before = await acceptedEvidence(source, connection, uid, signal);
   if (!before.ok) return before;
   const { peer, wanted, hasIpv6 } = before.value;
-  const holders = await scanHolders(source, new Set(wanted.keys()), signal);
+  const holders = await scanHolders(source, new Set(wanted.keys()), uid, last, signal);
   if (!holders.ok) return holders;
   const found = [...holders.value.values()];
-  if (found.some(({ identity }) => identity.uids.some((id) => id !== uid))) return refused;
+  if (!found.every(({ identity }) => hasOnlyUid(identity, uid))) return refused;
   const owner = holders.value.get(peer.inode);
   // The tables name the relay UID here, so a socket with no readable holder is unverified, not refused.
   if (owner === undefined || found.length !== wanted.size) return unverified;
@@ -481,24 +548,41 @@ async function proveLinux(connection: OllamaOwnerConnection, uid: number, source
       await source.link(holder.path) !== `socket:[${inode}]`) return unverified;
   }
   const identity = await readIdentity(source, owner.pid, signal);
-  return identity.ok && sameIdentity(owner.identity, identity.value) ? ok({ pid: Number(owner.pid) }) : unverified;
+  return identity.ok && sameIdentity(owner.identity, identity.value)
+    ? ok({ port: connection.server.port, pid: owner.pid, start: owner.identity.start }) : unverified;
 }
 
-/** Prove the owner of the live connection described by the client and server socket addresses. */
-export async function proveOllamaOwner(
-  connection: OllamaOwnerConnection,
-  budget: OllamaOwnerBudget,
+export type ProveOllamaOwner = (
+  connection: OllamaOwnerConnection, budget: OllamaOwnerBudget,
+) => Promise<OwnerResult<{ readonly pid: number }>>;
+
+/**
+ * Make a function that proves the owner of the live connection described by the client and server
+ * socket addresses. Each call is a full proof. On Linux, the last owner only sets the scan order.
+ */
+export function createOllamaOwnerProver(
   deps: OllamaOwnerDeps = { platform: process.platform, uid: process.getuid?.() },
-): Promise<OwnerResult<{ readonly pid: number }>> {
-  const { client, server } = connection;
-  if (deps.uid === undefined || client.family !== server.family || sameEndpoint(client, server) ||
-    !validPort(client.port) || !validPort(server.port) || !loopback(client) || !loopback(server)) return unverified;
-  switch (deps.platform) {
-    case "darwin": return deps.runLsof === undefined ? unverified : proveMac(connection, deps.uid, budget, deps.runLsof);
-    case "linux": {
-      const { uid, proc = linuxOwnerSource } = deps;
-      return runBounded(budget, (signal) => proveLinux(connection, uid, proc, signal));
+): ProveOllamaOwner {
+  let last: LastOwner | undefined;
+  return async (connection, budget) => {
+    const { client, server } = connection;
+    if (deps.uid === undefined || client.family !== server.family || sameEndpoint(client, server) ||
+      !validPort(client.port) || !validPort(server.port) || !loopback(client) || !loopback(server)) return unverified;
+    switch (deps.platform) {
+      case "darwin": return deps.runLsof === undefined ? unverified : proveMac(connection, deps.uid, budget, deps.runLsof);
+      case "linux": {
+        const { uid, proc = linuxOwnerSource } = deps;
+        const hint = last?.port === server.port ? last : undefined;
+        const proof = await runBounded(budget, (signal) => proveLinux(connection, uid, proc, hint, signal));
+        last = proof.ok ? proof.value : undefined;
+        return proof.ok ? ok({ pid: Number(proof.value.pid) }) : proof;
+      }
+      default: return unverified;
     }
-    default: return unverified;
-  }
+  };
+}
+
+/** Prove one connection with no remembered owner. */
+export function proveOllamaOwner(connection: OllamaOwnerConnection, budget: OllamaOwnerBudget, deps?: OllamaOwnerDeps): ReturnType<ProveOllamaOwner> {
+  return createOllamaOwnerProver(deps)(connection, budget);
 }

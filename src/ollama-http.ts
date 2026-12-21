@@ -12,7 +12,7 @@ import { OLLAMA_SHOW_REPLY_BYTES, OLLAMA_TAGS_REPLY_BYTES, OLLAMA_VERSION_REPLY_
 import { isOllamaCloudName, parseOllamaModelId } from "./ollama-models.js";
 import type { OllamaExplicitRunner } from "./ollama-models.js";
 import { proveOllamaOwner } from "./ollama-owner.js";
-import type { OllamaOwnerBudget, OllamaOwnerConnection } from "./ollama-owner.js";
+import type { OllamaOwnerBudget, OllamaOwnerConnection, ProveOllamaOwner } from "./ollama-owner.js";
 import { OLLAMA_LINE_BYTES, validateOllamaChunk } from "./ollama-stream.js";
 import type { OllamaStreamFailure } from "./ollama-stream.js";
 import { readBoundedBody } from "./provider-transport.js";
@@ -35,7 +35,7 @@ export interface OllamaHttpBudget extends OllamaOwnerBudget {
 }
 
 export interface OllamaHttpDeps {
-  readonly proveOwner?: typeof proveOllamaOwner;
+  readonly proveOwner?: ProveOllamaOwner;
   readonly connect?: (port: number, host: string) => Socket;
 }
 
@@ -144,7 +144,7 @@ interface Transport {
   readonly budget: OllamaHttpBudget;
   readonly agent: SingleSocketAgent;
   readonly scope: ConnectionScope;
-  readonly prove: typeof proveOllamaOwner;
+  readonly prove: ProveOllamaOwner;
 }
 
 async function proveSocket(transport: Transport, socket: Socket, signal: AbortSignal): Promise<HttpResult<void>> {
