@@ -226,6 +226,15 @@ it("returns only an error when a non-stream reply exceeds the aggregate cap", as
   assert.deepEqual(JSON.parse(responseBody()), { type: "error", error: { type: "api_error", message: "Example stream interrupted" } });
 });
 
+it("returns only an error when UTF-8 bytes exceed the aggregate cap", async (t) => {
+  const multibyteReply = textReply.replace("hello", "é".repeat(200));
+  const { send, res, responseBody } = rig(t, sseResponse(multibyteReply), { bounds: { maxAggregateBytes: 950 } });
+  await send(request({ stream: false }));
+
+  assert.equal(res.statusCode, 502);
+  assert.deepEqual(JSON.parse(responseBody()), { type: "error", error: { type: "api_error", message: "Example stream interrupted" } });
+});
+
 it("asks upstream for a stream and folds it to one JSON reply when the client sends stream false", async (t) => {
   const { send, res, responseBody, sentBody } = rig(t, sseResponse(textReply));
   await send(request({ stream: false }));

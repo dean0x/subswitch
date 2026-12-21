@@ -73,7 +73,7 @@ export const createMessagesLegHandler = <P extends ProviderId>(deps: MessagesLeg
         handOff: options?.handOff,
         url, name, model, body, wantStream: request.stream === true,
         requestTimeoutMs: bounds.requestTimeoutMs, streamIdleTimeoutMs: bounds.streamIdleTimeoutMs,
-        maxAggregateBytes: bounds.maxAggregateBytes, logger, events, auth, fetchImpl,
+        maxAggregateBytes: bounds.maxAggregateBytes, countAggregateUtf8Bytes: true, logger, events, auth, fetchImpl,
         redirect: "error", abortOnResponseTimeout: true, logUpstreamErrorType: true,
         buildHeaders, renderUpstreamError, renderJsonResponse: jsonReplyError,
         createTranslator: () => {
