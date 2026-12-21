@@ -45,7 +45,9 @@ it("lists each key provider once and excludes every no-key row", () => {
 it("gives each key provider the selected env without a key read", (t) => {
   assert.equal(typeof server.liveApiKeyReaderDeps, "function");
   const read = t.mock.fn(() => fixture);
-  const env = Object.defineProperty({ HOME: "/home/fixture" }, "TOGETHER_API_KEY", { get: read });
+  const env = Object.defineProperties({ HOME: "/home/fixture" }, Object.fromEntries(
+    KEY_PROVIDER_IDS.map(id => [PROVIDER_KEY_SPECS[id].envName, { get: read }]),
+  ));
 
   const selected = server.liveApiKeyReaderDeps(env);
   const defaults = server.liveApiKeyReaderDeps();
@@ -57,16 +59,28 @@ it("gives each key provider the selected env without a key read", (t) => {
     assert.equal(selected[id].exec, promisify(execFile));
   }
   assert.equal(read.mock.callCount(), 0);
+  for (const id of KEY_PROVIDER_IDS) assert.equal(selected[id].env[PROVIDER_KEY_SPECS[id].envName], fixture);
+  assert.equal(read.mock.callCount(), KEY_PROVIDER_IDS.length);
 });
 
-it("leaves unrelated vars in the child env and drops all case forms of the listed key names", () => {
+it("leaves unrelated vars in the child env and drops varied case forms of every key name", () => {
   const parent = { HOME: "/home/fixture", ANTHROPIC_API_KEY: "fixture" };
-  const keyEntries = KEY_PROVIDER_IDS.flatMap((id) => {
-    const { envName } = PROVIDER_KEY_SPECS[id];
-    return [[envName, fixture], [envName.toLowerCase(), fixture], [`${envName[0]}${envName.slice(1).toLowerCase()}`, fixture]];
-  });
-
-  assert.deepEqual(childEnvWithoutTogetherKey({ ...parent, ...Object.fromEntries(keyEntries) }), parent);
+  for (const id of KEY_PROVIDER_IDS) {
+    const upper = PROVIDER_KEY_SPECS[id].envName.toUpperCase();
+    const lower = upper.toLowerCase();
+    const letters = [...upper];
+    const variants = new Set([upper, lower,
+      ...[0, 1].map(offset => letters.map((letter, index) => index % 2 === offset ? letter : letter.toLowerCase()).join("")),
+    ]);
+    for (const [index, letter] of letters.entries()) {
+      if (letter === letter.toLowerCase()) continue;
+      variants.add(upper.slice(0, index) + letter.toLowerCase() + upper.slice(index + 1));
+      variants.add(lower.slice(0, index) + letter + lower.slice(index + 1));
+    }
+    for (const name of variants) {
+      assert.deepEqual(childEnvWithoutTogetherKey({ ...parent, [name]: fixture }), parent, name);
+    }
+  }
 });
 
 it("returns the canonical key provider and spec", () => {
