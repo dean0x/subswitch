@@ -33,8 +33,45 @@ import { buildRoutingTable, MODEL_REGISTRY, PROVIDER_IDS, resolveModel } from ".
 import { keychainCredential } from "../fixtures/native-keychain.js";
 import { PROVIDER_KEY_SPECS } from "../../src/api-key-specs.js";
 
-it("requires an explicit block for Together alone", () => {
-  assert.deepEqual(PROVIDER_ACTIVATION, { codex: "auto", together: "block", kimi: "auto", gemini: "auto", cursor: "auto" });
+const loadZai = (zai: Record<string, unknown>) => loadConfig({
+  configPath: "fixture", env: {}, readFile: () => JSON.stringify({ providers: { zai } }),
+});
+
+it("requires an explicit block for Together and Z.ai", () => {
+  assert.deepEqual(PROVIDER_ACTIVATION, { codex: "auto", together: "block", kimi: "auto", gemini: "auto", cursor: "auto", zai: "block" });
+  const loaded = loadZai({});
+  assert.ok(loaded.ok);
+  const { config } = loaded.value;
+  assert.equal(directRequestable(config, "zai"), true);
+  assert.deepEqual(providerConfigFor(config, "zai"), {
+    kind: "plan-key", active: true, displayName: "Z.ai", baseUrl: "https://api.z.ai/api/anthropic",
+    defaultHost: "api.z.ai", keySpec: PROVIDER_KEY_SPECS.zai,
+  });
+  assert.deepEqual(aliasesByProvider(config).zai, {});
+  const disabled = loadZai({ enabled: false });
+  assert.ok(disabled.ok);
+  assert.equal(directRequestable(disabled.value.config, "zai"), false);
+  assert.equal(providerConfigFor(disabled.value.config, "zai").active, false);
+});
+
+it("accepts only the region host over HTTPS on the default port or a fake loopback candidate", () => {
+  for (const baseUrl of ["https://api.z.ai:443/custom", "http://127.0.0.1:9999/api/anthropic"]) {
+    assert.equal(loadZai({ region: "international", baseUrl }).ok, true);
+  }
+  for (const baseUrl of ["https://api.z.ai.evil.test", "http://127.0.0.1.evil.test", "http://api.z.ai",
+    "https://api.z.ai:8443", "https://user@api.z.ai", "http://127.1"]) {
+    const loaded = loadZai({ baseUrl });
+    assert.ok(!loaded.ok);
+    assert.match(loaded.error.message, /providers.zai.baseUrl/);
+  }
+});
+
+it("refuses unsupported Z.ai region and settings", () => {
+  for (const zai of [{ region: "mainland-cn" }, { allowInsecureBaseUrl: false }, { aliases: {} }, { other: true }]) {
+    const loaded = loadZai(zai);
+    assert.ok(!loaded.ok);
+    assert.match(loaded.error.message, /providers.zai/);
+  }
 });
 
 it("separates direct request eligibility from the configured auth state", () => {
@@ -42,7 +79,7 @@ it("separates direct request eligibility from the configured auth state", () => 
   assert.ok(loaded.ok);
   const { config } = loaded.value;
 
-  assert.deepEqual(PROVIDER_IDS.map(id => directRequestable(config, id)), [true, false, false, true, true]);
+  assert.deepEqual(PROVIDER_IDS.map(id => directRequestable(config, id)), [true, false, false, true, true, false]);
   const together = providerConfigFor(config, "together");
   assert.ok(together.kind === "api-key" && together.active);
   assert.equal(together.keySpec, PROVIDER_KEY_SPECS.together);
@@ -52,6 +89,7 @@ it("dispatches Keychain service, account, sign-in command and renewal mode to th
   const fields = withCredential<readonly string[]>(keychainCredential, {
     "oauth-file": () => ["file"],
     "api-key": () => ["key"],
+    "plan-key": () => ["plan"],
     "cli-signin": () => ["cli"],
     "native-keychain": ({ keychainService, keychainAccount, loginCommand, renewal }) =>
       [keychainService, keychainAccount, loginCommand, renewal],
@@ -334,6 +372,15 @@ describe("authFallbacks config", () => {
     assert.ok(result.ok);
     assert.deepEqual(result.value.config.authFallbacks, {});
     assert.deepEqual(result.value.config.authFallbackOrder, []);
+  });
+
+  it("refuses known and unknown Z.ai fallback sources without echoing the source names", () => {
+    for (const name of ["zai:glm", "zai:private-fixture-name"]) {
+      const result = loadSelected({ terra: entry, [name]: entry });
+      assert.ok(!result.ok);
+      assert.match(result.error.message, /authFallbacks entry 2: this source can not be an auth fallback source/);
+      assert.ok(!result.error.message.includes(name));
+    }
   });
 
   it("keeps the exact keys from the file selected by SUBSWITCH_CONFIG", () => {

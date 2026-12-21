@@ -26,6 +26,10 @@ it("lists a key spec or an explicit no-key row for every provider", () => {
       assert.deepEqual(row, {
         label: "Together", envName: "TOGETHER_API_KEY", keychainService: "Subswitch Together API key", keychainAccount: "subswitch",
       });
+    } else if (provider === "zai") {
+      assert.deepEqual(row, {
+        label: "Z.ai", envName: "SUBSWITCH_ZAI_API_KEY", keychainService: "Subswitch Z.ai Coding Plan key", keychainAccount: "subswitch",
+      });
     } else {
       assert.equal(row, NO_KEY);
     }
@@ -65,10 +69,11 @@ it("leaves unrelated vars in the child env and drops all case forms of the liste
 });
 
 it("returns the canonical key provider and spec", () => {
-  const result = keyProviderFor("together", PROVIDER_KEY_SPECS.together);
-  assert.ok(result.ok);
-  assert.equal(result.value.id, "together");
-  assert.equal(result.value.spec, PROVIDER_KEY_SPECS.together);
+  for (const id of ["together", "zai"] as const) {
+    const spec = PROVIDER_KEY_SPECS[id];
+    assert.deepEqual(keyProviderFor(id, spec), { ok: true, value: { id, spec } });
+    assert.deepEqual(keyProviderFor(id, PROVIDER_KEY_SPECS[id === "zai" ? "together" : "zai"]), { ok: false, error: "spec_mismatch" });
+  }
 });
 
 it("refuses a key spec for a provider with no key", () => {

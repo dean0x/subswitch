@@ -30,7 +30,7 @@ const SRC_DIR = join(dirname(fileURLToPath(import.meta.url)), "../../src");
 const readSrc = (name: string): string =>
   readFileSync(join(SRC_DIR, name), "utf8");
 
-const KEY_READERS: ReadonlySet<string> = new Set(["api-key-reader.ts", "together-auth.ts"]);
+const KEY_READERS: ReadonlySet<string> = new Set(["api-key-reader.ts", "together-auth.ts", "zai-auth.ts"]);
 
 /** Include the selected live env and each provider env in health. */
 const KEY_ENV_ROW = String.raw`keyEnvs\s*(?:\??\.\s*[\w$]+|(?:\?\.\s*)?\[[^\]\n]+\])`;
@@ -50,7 +50,7 @@ const ENV_ACCESS_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
 /** Return each way a source file could read the Together key outside the key reader. */
 const keyAccessViolations = (source: string): string[] => {
   const violations: string[] = [];
-  if (/\bTOGETHER_API_KEY(?:_ENV)?\b/.test(source)) violations.push("names the key env var or its constant");
+  if (/\b(?:TOGETHER_API_KEY(?:_ENV)?|SUBSWITCH_ZAI_API_KEY)\b/.test(source)) violations.push("names the key env var or its constant");
   // An env index must be a quoted name, so a computed name cannot select the key.
   if (COMPUTED_ENV_ACCESS.test(source)) violations.push("indexes an env object with a computed name");
   for (const [pattern, violation] of ENV_ACCESS_PATTERNS) if (pattern.test(source)) violations.push(violation);
@@ -88,12 +88,14 @@ describe("source-text guards", () => {
     assert.ok(!FIRST_PROVIDER_ID_READ.test("for (const id of PROVIDER_IDS) {}"), "a loop over the ids is not a first-entry read");
   });
 
-  it("keeps direct Together key env access in the key reader, including for health", () => {
+  it("keeps direct API key env access in the key reader, including for health", () => {
     const files = globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: SRC_DIR });
     for (const reader of KEY_READERS) assert.ok(files.includes(reader), `The source list must include ${reader}`);
     for (const file of files) {
+      const text = readSrc(file);
+      assert.doesNotMatch(text, /\bZAI_API_KEY\b/, `src/${file} must not name the provider's default key env`);
       if (KEY_READERS.has(file)) continue;
-      assert.deepEqual(keyAccessViolations(readSrc(file)), [], `Use the API key reader for env access in src/${file}`);
+      assert.deepEqual(keyAccessViolations(text), [], `Use the API key reader for env access in src/${file}`);
     }
   });
 
@@ -306,6 +308,27 @@ describe("source-text guards: live deps factories", () => {
 // ---------------------------------------------------------------------------
 
 const KIMI_FIXTURE_MARKER = /FAKE-KIMI/i;
+const fakeZaiDeps = /\bzai\s*["']?\s*:\s*\{[^}]*?\btransport\s*["']?\s*:\s*["'`]fake["'`]/s;
+
+it("TP-32: reserves construction of fake Z.ai deps for tests", () => {
+  const srcFiles = globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: SRC_DIR });
+  const e2eDir = join(SRC_DIR, "../e2e");
+  const e2eFiles = globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: e2eDir });
+  assert.ok(srcFiles.includes("server.ts") && e2eFiles.includes("gates/native-reverse.ts"));
+  for (const file of srcFiles) assert.doesNotMatch(readSrc(file), fakeZaiDeps, `src/${file}`);
+  for (const file of e2eFiles) assert.doesNotMatch(readFileSync(join(e2eDir, file), "utf8"), fakeZaiDeps, `e2e/${file}`);
+  assert.deepEqual(readSrc("server.ts").split("\n").filter(line => /["'`]fake["'`]/.test(line)).map(line => line.trim()), [
+    '| { readonly transport: "fake"; readonly fetch: typeof fetch; readonly keyEnv: Readonly<Record<string, string>> };',
+    'const zaiTransport = (deps: ProviderDeps | undefined) => deps?.zai?.transport === "fake" ? deps.zai.transport : "live";',
+  ]);
+});
+
+it("TP-32: distinguishes fake Z.ai deps from native transport reports", () => {
+  assert.match('providerDeps: { zai: { transport: "fake", fetch, keyEnv } }', fakeZaiDeps);
+  assert.doesNotMatch('providerDeps: { zai: { transport: "live", reader } }', fakeZaiDeps);
+  assert.doesNotMatch('transport: "local"', fakeZaiDeps);
+});
+
 const KIMI_TEST_FILE = /(?:^|\/)kimi-[^/]*\.ts$/;
 const THIS_GUARD = "unit/source-text-guards.test.ts";
 const RELAY_CHILD_HELPER = "helpers/relay-child.ts";
@@ -408,6 +431,17 @@ describe("source-text guards: model redirects", () => {
 });
 
 describe("source-text guards: provider fixtures", () => {
+  it("keeps marked Z.ai fixtures in the Z.ai files and marks every fixture key", () => {
+    const files = globSync("**/*.{ts,mts,cts,js,mjs,cjs,json,sse}", { cwd: TEST_DIR });
+    const marked = files.filter(file => file !== THIS_GUARD && /FAKE-ZAI/i.test(readFileSync(join(TEST_DIR, file), "utf8")));
+    assert.ok(marked.includes("integration/zai-leg.test.ts") && marked.includes("fixtures/zai/keys.json"));
+    assert.deepEqual(marked.filter(file => !/^(?:fixtures\/zai\/|(?:unit|integration)\/zai-)/.test(file)), []);
+    const keys: unknown = JSON.parse(readFileSync(join(TEST_DIR, "fixtures/zai/keys.json"), "utf8"));
+    assert.ok(typeof keys === "object" && keys !== null && !Array.isArray(keys));
+    const values: unknown[] = Object.values(keys);
+    assert.ok(values.length > 0 && values.every(value => typeof value === "string" && value.startsWith("FAKE-ZAI-PLAN-KEY-")));
+  });
+
   it("G4: only Kimi-named test files hold a marked Kimi fixture", () => {
     const files = globSync("**/*.{ts,mts,cts,js,mjs,cjs,json,sse}", { cwd: TEST_DIR });
     const marked = files.filter((file) => file !== THIS_GUARD && KIMI_FIXTURE_MARKER.test(readFileSync(join(TEST_DIR, file), "utf8")));

@@ -5,6 +5,7 @@ import { it } from "node:test";
 import { isPlainObject } from "../../src/plain-object.js";
 import { classifyRelay, readRelayRecord } from "../../src/relay-record.js";
 import { SUBSWITCH_VERSION } from "../../src/version.js";
+import keys from "../fixtures/zai/keys.json" with { type: "json" };
 import type { RelayChild } from "../helpers/relay-child.js";
 import { iso, launch, lifecycleLines, log, state, stopped } from "../helpers/relay-lifecycle.js";
 
@@ -28,8 +29,8 @@ const redirectStderrFile = `data:text/javascript,${encodeURIComponent(`
 for (const mode of ["foreground", "detach", "launchd"] as const) {
   it(`${mode} publishes a private record, serves its identity and uses the correct log outputs`, async (t) => {
     const relay = await launch(t, {
-      env: { SUBSWITCH_MANAGED_BY: mode === "foreground" ? undefined : mode, TOGETHER_API_KEY: "test-only-fake-key" },
-      config: { providers: { together: {} } },
+      env: { SUBSWITCH_MANAGED_BY: mode === "foreground" ? undefined : mode, TOGETHER_API_KEY: "test-only-fake-key", SUBSWITCH_ZAI_API_KEY: keys.primary },
+      config: { providers: { together: {}, zai: {} } },
       extraImport: redirectStderrFile,
       prepare: async ({ home }) => {
         await writeFile(bootPath(home), "", { mode: 0o600 });
@@ -58,6 +59,9 @@ for (const mode of ["foreground", "detach", "launchd"] as const) {
     const together: unknown = body.providers.find((row: unknown) => isPlainObject(row) && row.id === "together");
     assert.ok(isPlainObject(together));
     assert.equal(together.keySource, mode === "launchd" ? null : "env");
+    const zai: unknown = body.providers.find((row: unknown) => isPlainObject(row) && row.id === "zai");
+    assert.ok(isPlainObject(zai));
+    assert.equal(zai.keySource, mode === "launchd" ? null : "env");
     const { name, pid, nonce: liveNonce } = body;
     assert.deepEqual({ name, pid, nonce: liveNonce }, { name: "subswitch", pid: relay.child.pid, nonce });
     assert.ok(relay.child.kill("SIGTERM"));
@@ -74,6 +78,13 @@ for (const mode of ["foreground", "detach", "launchd"] as const) {
     await assert.rejects(access(join(state(relay), "relay.json")), { code: "ENOENT" });
   });
 }
+
+it("refuses a launchd relay with a loopback Z.ai base URL", async t => {
+  const relay = await launch(t, { env: { SUBSWITCH_MANAGED_BY: "launchd" },
+    config: { providers: { zai: { baseUrl: "http://127.0.0.1:9999" } } } });
+  assert.deepEqual(await beforeReady(relay), [1, null]);
+  assert.match(relay.stderr, /providers\.zai\.baseUrl points at a loopback address/);
+});
 
 it("refuses a launchd start when the pinned config is writable by another user", async (t) => {
   const relay = await launch(t, {

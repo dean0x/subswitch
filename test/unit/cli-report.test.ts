@@ -1,3 +1,4 @@
+import { formatServeProviderBanner, serveTermsNotice } from "../../src/cli-report.js";
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { z } from "zod";
@@ -174,4 +175,18 @@ it("lists model provider metadata without any Keychain fields", () => {
   assert.deepEqual(modelProviderRows(destinations).find((row) => row.id === "codex"), {
     id: "codex", displayName: "Codex", routing: "registry",
   });
+});
+
+it("reports Z.ai as off or active and shows terms only with an active block", () => {
+  for (const [block, active] of [[undefined, false], [{ enabled: false }, false], [{}, true]] as const) {
+    const loaded = loadConfig({ configPath: "fixture", env: {}, readFile: () => JSON.stringify({ providers: { zai: block } }) });
+    assert.ok(loaded.ok);
+    const config = loaded.value.config;
+    const banner = formatServeProviderBanner(config, "zai");
+    assert.match(banner, active ? /zai\s+3 models\s+→ api\.z\.ai/ : /zai\s+3 models\s+\(not turned on\)/);
+    assert.doesNotMatch(banner, /auto/);
+    const terms = serveTermsNotice(config);
+    if (active) assert.match(terms ?? "", /^  zai terms: .*Coding Plan benefits.*https:\/\/docs\.z\.ai\//);
+    else assert.equal(terms, undefined);
+  }
 });

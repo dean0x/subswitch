@@ -6,6 +6,7 @@ import { CURSOR_ERRORS } from "./cursor-errors.js";
 import { GEMINI_MODELS, GEMINI_TIERS } from "./gemini-models.js";
 import { DEFAULT_REASONING_EFFORTS, EFFORTS } from "./effort.js";
 import { compareGen } from "./model-gen.js";
+import { ZAI_MODELS } from "./zai-models.js";
 
 export { DEFAULT_REASONING_EFFORTS, compareGen };
 
@@ -14,7 +15,7 @@ export { DEFAULT_REASONING_EFFORTS, compareGen };
 // ---------------------------------------------------------------------------
 
 /** Closed tuple of all supported provider identifiers. Codex stays first; a new id goes last. */
-export const PROVIDER_IDS = ["codex", "together", "kimi", "gemini", "cursor"] as const;
+export const PROVIDER_IDS = ["codex", "together", "kimi", "gemini", "cursor", "zai"] as const;
 /**
  * Discriminator for provider-specific handler dispatch. A closed union ensures
  * `Record<ProviderId, ProviderHandler>` is a compile-time completeness proof
@@ -279,6 +280,7 @@ export const MODEL_REGISTRY: readonly ModelEntry[] = [
   ...GEMINI_TIERS.map(({ id, family, efforts }): ModelEntry => ({
     id, family, gen: [4], provider: "gemini", reasoningEfforts: Object.keys(efforts),
   })),
+  ...ZAI_MODELS,
 ];
 
 // ---------------------------------------------------------------------------

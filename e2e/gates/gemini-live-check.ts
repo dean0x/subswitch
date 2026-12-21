@@ -310,7 +310,7 @@ function openProxy(site: Site, ledger: Ledger, rows: ModelRow[], readOutput: str
     },
   };
   const proxy = createProxyServer({ ...deps.value, providers: {
-    codex: refusalHandler, together: refusalHandler, kimi: refusalHandler, gemini, cursor: refusalHandler,
+    codex: refusalHandler, together: refusalHandler, kimi: refusalHandler, gemini, cursor: refusalHandler, zai: refusalHandler,
   }, forwardAnthropic: cappedClaude(deps.value.forwardAnthropic, site.mode, ledger, () => phase === "session") });
   return { proxy, capability: routing.actions.capability,
     startSession() { phase = "session"; end = performance.now() + SESSION_MS; } };

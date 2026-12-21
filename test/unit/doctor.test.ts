@@ -1243,3 +1243,46 @@ describe("doctor Together key severity matrix", () => {
     });
   }
 });
+
+it("checks Z.ai presence and TLS only when the plan is on", async () => {
+  for (const [zai, source] of [[undefined, "off"], [{ enabled: false }, "off"], [{}, "env"], [{}, "keychain"], [{}, "missing"]] as const) {
+    const loaded = loadConfig({ configPath: "fixture", env: {}, readFile: () => JSON.stringify({ providers: { zai } }) });
+    assert.ok(loaded.ok);
+    const lines: string[] = [];
+    const hosts: string[] = [];
+    const calls: string[][] = [];
+    let reads = 0;
+    const env = Object.defineProperty({}, "SUBSWITCH_ZAI_API_KEY", { get: () => {
+      reads++;
+      return source === "env" ? "X".repeat(16) : undefined;
+    } });
+    const result = await runDoctor(loaded.value.config, "fixture", true, {
+      ...allPassIO(lines),
+      tlsConnect: async host => { hosts.push(host); return { kind: "reachable" }; },
+      listAgentFiles: async dir => dir.startsWith("/") ? ["/user/home-agent.md"] : ["/project/workspace-agent.md"],
+      readTextFile: async () => "---\nmodel: zai:glm\n---\n",
+      zaiKeyReader: { env, platform: "darwin", setTimer: () => () => {}, exec: async (_file, args) => {
+        calls.push(args);
+        if (source !== "keychain") throw Object.assign(new Error("fixture"), { code: 44 });
+        return { stdout: "fixture attributes" };
+      } },
+    }, loaded.value.configuredProviders);
+    const output = lines.join("\n");
+    const active = source !== "off";
+    assert.equal(reads, active ? 1 : 0);
+    assert.equal(hosts.includes("api.z.ai"), active);
+    assert.equal(lines.filter(line => line.includes("zai terms:")).length, active ? 1 : 0);
+    const expected = source === "off" ? /zai auth:\s+not turned on .*subswitch login zai/ : source === "missing"
+      ? /zai auth:\s+UNAVAILABLE .*subswitch login zai/ : new RegExp(`zai auth:\\s+OK \\(${source}\\)`);
+    assert.match(output, expected);
+    const authText = (provider: string) => lines.find(line => line.includes(`${provider} auth:`))?.split("auth:")[1]?.trim();
+    assert.equal(authText("together"), 'unconfigured (Set TOGETHER_API_KEY or add the macOS Keychain item "Subswitch Together API key".)');
+    assert.equal(authText("kimi"), 'not turned on (add a "providers.kimi" block to the user configuration or to a file selected with SUBSWITCH_CONFIG)');
+    assert.deepEqual(calls, source === "keychain" || source === "missing" ?
+      [["find-generic-password", "-s", "Subswitch Z.ai Coding Plan key", "-a", "subswitch"]] : []);
+    assert.equal(lines.filter(line => /can send workspace content/.test(line)).length, 1);
+    assert.match(output, /workspace-agent\.md.*can send workspace content/);
+    assert.doesNotMatch(output, /home-agent\.md.*can send workspace content|X{16}/);
+    assert.equal(result, source === "missing" || source === "off" ? 1 : 0);
+  }
+});

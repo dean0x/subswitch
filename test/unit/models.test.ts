@@ -42,6 +42,7 @@ const GEMINI_FAMILIES = new Map([
 ]);
 const GEMINI_ID_SET: ReadonlySet<string> = new Set([...GEMINI_WIRE_IDS, ...GEMINI_FAMILIES.keys()]);
 function expectedProvider(id: string): string {
+  if (/^zai:glm-5\.(?:4|3(?:-flash)?)$/.test(id)) return "zai";
   if (TOGETHER_IDS.has(id)) return "together";
   if (KIMI_ID_SET.has(id)) return "kimi";
   if (GEMINI_ID_SET.has(id)) return "gemini";
@@ -224,6 +225,31 @@ describe("model family rules", () => {
     assert.deepEqual(violationsFor([codex, { ...together, family: codex.family, qualifiedOnly: true, preview: true }]), {
       ...noViolations, qualifiedFamiliesWithoutLiveWinner: ["together:fixture-family"],
     });
+  });
+});
+
+describe("Z.ai registry entries", () => {
+  const { table } = buildRoutingTable(MODEL_REGISTRY, emptyAliases());
+
+  it("routes the exact Z.ai names and families only with a qualifier", () => {
+    for (const [name, id] of new Map([
+      ["glm-5.4", "glm-5.4"], ["glm-5.3", "glm-5.3"], ["glm-5.3-flash", "glm-5.3-flash"],
+      ["glm", "glm-5.4"], ["glm-flash", "glm-5.3-flash"],
+    ])) {
+      assert.partialDeepStrictEqual(resolveModel(table, `zai:${name}`), { kind: "resolved", target: { provider: "zai", id } });
+      const bare = resolveModel(table, name);
+      if (name === "glm-5.3" || name === "glm-5.3-flash") {
+        assert.partialDeepStrictEqual(bare, { kind: "resolved", target: { provider: "together" } });
+      } else {
+        assert.deepEqual(bare, { kind: "unresolved" });
+      }
+    }
+  });
+
+  it("refuses unlisted Z.ai names without routing them to another provider", () => {
+    for (const name of ["unknown", "glm-5.4[1m]", "glm-5.2", "glm-5.1", "glm-4.7"]) {
+      assert.deepEqual(resolveModel(table, `zai:${name}`), { kind: "invalid_qualified", provider: "zai" });
+    }
   });
 });
 
@@ -585,6 +611,7 @@ describe("formatModelsReport", () => {
     });
     assert.equal(providers.filter((provider) => provider === "together").length, TOGETHER_CATALOG.length);
     assert.equal(providers.filter((provider) => provider === "kimi").length, 4);
+    assert.equal(providers.filter((provider) => provider === "zai").length, 3);
   });
 
   it("labels derived registry aliases as '(derived)'", () => {
@@ -655,44 +682,24 @@ describe("formatModelsReport", () => {
 
 describe("buildAliasRows and buildModelRows — parity", () => {
   it("every non-direct AliasTableRow has a matching ModelRow alias entry (and vice versa)", () => {
-    // Use a realistic scenario with both derived and config aliases.
-    const overrides = { "fast": "gpt-5.6-sol" };
-    const aliasRows = buildAliasRows(MODEL_REGISTRY, { ...emptyAliases(), codex: overrides });
-    const modelRows = buildModelRows(MODEL_REGISTRY, { ...emptyAliases(), codex: overrides });
+    const aliases = { ...emptyAliases(), codex: { fast: "gpt-5.6-sol" } };
+    const { table } = buildRoutingTable(MODEL_REGISTRY, aliases);
+    const aliasRows = buildAliasRows(MODEL_REGISTRY, aliases);
+    const modelRows = buildModelRows(MODEL_REGISTRY, aliases);
+    assert.ok(aliasRows.some(row => row.provider === "zai" && row.canonical === "zai:glm-5.3" && row.source === "direct"));
+    assert.ok(modelRows.some(row => row.provider === "zai" && row.id === "glm-5.3-flash" &&
+      row.aliases.some(alias => alias.name === "zai:glm-flash" && alias.source === "derived")));
 
-    // Forward check: every non-direct alias row corresponds to a ModelRow alias entry.
-    // (Parity invariant applies only to aliases with registry-present targets.)
-    for (const aliasRow of aliasRows) {
-      if (aliasRow.source === "direct") continue;
-      const modelRow = modelRows.find((m) => m.id === aliasRow.canonical);
-      assert.ok(
-        modelRow !== undefined,
-        `ModelRow for canonical "${aliasRow.canonical}" must exist`,
-      );
-      const hasAlias = modelRow.aliases.some(
-        (a) => a.name === aliasRow.alias && a.source === aliasRow.source,
-      );
-      assert.ok(
-        hasAlias,
-        `ModelRow for "${aliasRow.canonical}" must have alias "${aliasRow.alias}" (source: ${aliasRow.source})`,
-      );
-    }
-
-    // Reverse check: every ModelRow alias entry has a non-direct AliasTableRow.
-    for (const modelRow of modelRows) {
-      for (const aliasEntry of modelRow.aliases) {
-        const aliasRow = aliasRows.find(
-          (r) =>
-            r.alias === aliasEntry.name &&
-            r.canonical === modelRow.id &&
-            r.source === aliasEntry.source,
-        );
-        assert.ok(
-          aliasRow !== undefined,
-          `AliasTableRow for alias "${aliasEntry.name}" → "${modelRow.id}" (source: ${aliasEntry.source}) must exist`,
-        );
-      }
-    }
+    const textAliases = aliasRows.flatMap(row => {
+      const canonical = resolveModel(table, row.canonical);
+      if (row.source === "direct") return [];
+      assert.ok(canonical.kind === "resolved", row.canonical);
+      assert.equal(canonical.target.provider, row.provider);
+      assert.deepEqual(resolveModel(table, row.alias), canonical);
+      return [{ provider: row.provider, id: canonical.target.id, name: row.alias, source: row.source }];
+    });
+    const jsonAliases = modelRows.flatMap(({ provider, id, aliases: entries }) => entries.map(alias => ({ provider, id, ...alias })));
+    assert.deepEqual(new Set(textAliases), new Set(jsonAliases));
   });
 
   it("dangling alias target (not in registry) — buildAliasRows shows enabled=true, gen='?'", () => {
@@ -799,7 +806,7 @@ describe("buildAliasRows and buildModelRows — parity", () => {
   it("buildModelRows includes provider field for all entries", () => {
     const rows = buildModelRows(MODEL_REGISTRY, emptyAliases());
     for (const row of rows) {
-      assert.equal(row.provider, expectedProvider(row.id), row.id);
+      assert.equal(row.provider, expectedProvider(row.provider === "zai" ? `zai:${row.id}` : row.id), row.id);
       assert.equal(row.source, "registry");
     }
     assert.equal(rows.filter((row) => row.provider === "together").length, TOGETHER_CATALOG.length);

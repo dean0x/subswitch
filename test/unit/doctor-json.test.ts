@@ -43,11 +43,14 @@ const config = (providers: object = {}) => {
   assert.ok(result.ok);
   return result.value;
 };
+const emptyApiKey = { env: () => "absent", probe: async () => "absent" } satisfies DoctorJsonDeps["apiKeys"]["together"];
+const togetherProbe = (probe: DoctorJsonDeps["apiKeys"]["together"]["probe"]): DoctorJsonDeps["apiKeys"] =>
+  ({ together: { ...emptyApiKey, probe }, zai: emptyApiKey });
 const defaults = (overrides: Partial<DoctorJsonDeps> = {}): DoctorJsonDeps => ({
-  now: () => now, home, platform: "darwin", togetherEnv: "absent",
+  now: () => now, home, platform: "darwin", apiKeys: { together: emptyApiKey, zai: emptyApiKey },
   readBoundedFile: async () => ok(undefined), readKimi: async () => err("credential_missing"),
   lstat: async () => { throw fileError("ENOENT"); },
-  probeKeychain: async () => err("missing"), probeTogether: async () => "absent",
+  probeKeychain: async () => err("missing"),
   ...overrides,
 });
 const expected = (id: ProviderId, enabled: boolean, state: string, expiry: string | null = null, renewable = false) => ({
@@ -75,6 +78,22 @@ const fakeKeychain = (result: KeychainReaderDeps["exec"]) => {
   });
   return { probe, calls };
 };
+
+test("checks Z.ai key presence only when its block is active", async () => {
+  const calls: string[] = [];
+  const deps = defaults({ apiKeys: {
+    together: { env: () => "present", probe: async () => { calls.push("together probe"); return "absent"; } },
+    zai: { env: () => { calls.push("env"); return "absent"; }, probe: async () => { calls.push("probe"); return "present"; } },
+  } });
+  for (const providers of [{}, { zai: { enabled: false } }]) {
+    const result = await decode(deps, config(providers));
+    assert.deepEqual(result.providers.find(value => value.id === "zai"), expected("zai", false, "not_checked"));
+    assert.deepEqual(result.providers.find(value => value.id === "together"), expected("together", false, "signed_in"));
+  }
+  assert.deepEqual(calls, []);
+  assert.deepEqual(await row("zai", deps, config({ zai: {} })), expected("zai", true, "signed_in"));
+  assert.deepEqual(calls, ["env", "probe"]);
+});
 
 const checkedLookup = (service: string, accountName: string) => ({
   file: "/usr/bin/security", args: ["find-generic-password", "-s", service, "-a", accountName, keychain],
@@ -110,7 +129,7 @@ test("writes one schema 1 object with all five neutral states and no file or acc
   }
   assert.deepEqual(JSON.parse(result.value), { schema: 1, version: SUBSWITCH_VERSION, checkedAt: new Date(now).toISOString(), providers: [
     expected("codex", true, "signed_in", expiresAt, true), expected("together", false, "not_checked"),
-    expected("kimi", true, "expired"), expected("gemini", false, "signed_out"), expected("cursor", false, "unknown"),
+    expected("kimi", true, "expired"), expected("gemini", false, "signed_out"), expected("cursor", false, "unknown"), expected("zai", false, "not_checked"),
   ] });
 });
 
@@ -166,7 +185,7 @@ test("Together calls Keychain only when configured and the environment key is ab
   let calls = 0;
   for (const [enabled, togetherEnv, state] of [[false, "absent", "not_checked"], [false, "present", "signed_in"],
     [true, "present", "signed_in"], [true, "unknown", "unknown"], [true, "absent", "signed_out"]] as const) {
-    const deps = defaults({ togetherEnv, probeTogether: async () => { calls++; return "absent"; } });
+    const deps = defaults({ apiKeys: { together: { env: () => togetherEnv, probe: async () => { calls++; return "absent"; } }, zai: emptyApiKey } });
     assert.deepEqual(await row("together", deps, config(enabled ? { together: {} } : {})), expected("together", enabled, state));
     assert.equal(calls, enabled && togetherEnv === "absent" ? 1 : 0);
   }
@@ -181,7 +200,7 @@ test("Together uses attribute-only lookup and treats only exit 44 as absent", as
       return present;
     };
     const { keychainItemPresence } = createTogetherKeyReader({ platform: "darwin", env: {}, exec, setTimer });
-    assert.deepEqual(await row("together", defaults({ probeTogether: keychainItemPresence }), config({ together: {} })), expected("together", true, state));
+    assert.deepEqual(await row("together", defaults({ apiKeys: togetherProbe(keychainItemPresence) }), config({ together: {} })), expected("together", true, state));
     assert.deepEqual(calls, [{ file: "/usr/bin/security", args: ["find-generic-password", "-s", "Subswitch Together API key", "-a", "subswitch"] }]);
   }
 });
@@ -237,7 +256,7 @@ test("Gemini and Cursor make no Keychain calls off Darwin", async () => {
   const deps = defaults({ platform: "linux", probeKeychain: probe });
   const result = await decode(deps);
   assert.deepEqual(calls, []);
-  assert.deepEqual(result.providers.slice(-2), [expected("gemini", false, "unknown"), expected("cursor", false, "unknown")]);
+  assert.deepEqual(result.providers.filter(({ id }) => id === "gemini" || id === "cursor"), [expected("gemini", false, "unknown"), expected("cursor", false, "unknown")]);
   assert.deepEqual(await row("cursor", { ...deps, lstat: async () => ({ isFile: () => true }) }), expected("cursor", false, "signed_in"));
 });
 
@@ -247,7 +266,7 @@ test("deadlines cancel stalled credential probes in parallel and preserve Cursor
   const { keychainItemPresence } = createTogetherKeyReader({ platform: "darwin", env: {}, setTimer,
     exec: (_file, _args, options) => stalled.wait(options.signal),
   });
-  const deps = defaults({ probeKeychain: probe, probeTogether: keychainItemPresence, readBoundedFile: (_path, _cap, signal) => stalled.wait(signal),
+  const deps = defaults({ probeKeychain: probe, apiKeys: togetherProbe(keychainItemPresence), readBoundedFile: (_path, _cap, signal) => stalled.wait(signal),
     readKimi: (_path, signal) => stalled.wait(signal), lstat: async () => ({ isFile: () => true }),
   });
   const start = performance.now();
@@ -259,7 +278,7 @@ test("deadlines cancel stalled credential probes in parallel and preserve Cursor
   assert.equal(stalled.active(), 0, "No stalled read or Keychain child can remain active");
   assert.equal(calls.length, 2);
   assert.deepEqual(providers, [expected("codex", true, "unknown"), expected("together", true, "unknown"),
-    expected("kimi", false, "unknown"), expected("gemini", false, "unknown"), expected("cursor", false, "signed_in")]);
+    expected("kimi", false, "unknown"), expected("gemini", false, "unknown"), expected("cursor", false, "signed_in"), expected("zai", false, "not_checked")]);
 });
 
 test("Cursor returns unknown when lstat stalls and Keychain confirms absence", async () => {

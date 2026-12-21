@@ -81,7 +81,7 @@ export interface TranslatedLegOptions<C> {
   readonly proxyErrorHeaders?: (kind: ProxyError["kind"]) => Record<string, string> | undefined;
   readonly redirect: "follow" | "error";
   readonly abortOnResponseTimeout?: true;
-  readonly logUpstreamErrorType?: true;
+  readonly upstreamErrorLog?: "type" | "none";
   readonly renderJsonResponse?: (detail: string, body: ErrorBodyState) => RenderedError;
   /** HTTP reply for an error event in a completed aggregate. Defaults to 502. */
   readonly aggregateErrorReply?: (errorType: AnthropicErrorType) => {
@@ -280,9 +280,9 @@ const relayUpstreamError = async <C>(options: TranslatedLegOptions<C>, upstream:
       }
     }
   }
-  logger.log("warn", events.upstreamError, {
+  if (options.upstreamErrorLog !== "none") logger.log("warn", events.upstreamError, {
     model, status: upstream.status,
-    ...(options.logUpstreamErrorType ? { upstreamErrorType: classifyUpstreamErrorType(detail) } : {}),
+    ...(options.upstreamErrorLog === "type" ? { upstreamErrorType: classifyUpstreamErrorType(detail) } : {}),
   });
   const error = options.renderUpstreamError(upstream.status, detail,
     mapped ? handOffHeaders(upstream.headers) : upstream.headers, errorBodyState(body));

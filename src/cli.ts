@@ -6,9 +6,9 @@ import { homedir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { createColors } from "picocolors";
-import { type Config, type LoadConfigResult, aliasesByProvider, enumerateDestinations, loadConfig, providerState, resolveConfigCandidates, DEFAULT_PORT } from "./config.js";
+import { type Config, type LoadConfigResult, aliasesByProvider, directRequestable, enumerateDestinations, loadConfig, providerState, resolveConfigCandidates, DEFAULT_PORT } from "./config.js";
 import { prepareConfigReload, type ConfigReloadSource, type PreparedConfigReload } from "./config-reload.js";
-import { cursorPolicy, formatServeProviderBanner, formatRedirectBanner, modelProviderRows, modelRedirectRows } from "./cli-report.js";
+import { cursorPolicy, formatServeProviderBanner, formatRedirectBanner, modelProviderRows, modelRedirectRows, serveTermsNotice } from "./cli-report.js";
 import { liveApiKeyReaderDeps, liveCursorCommandDeps, liveDoctorJsonDeps, liveGeminiDeps, liveKimiStoreDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
 import { CURSOR_ERRORS } from "./cursor-errors.js";
 import { CURSOR_MODEL_QUALIFIER, cursorBilling, cursorBillingState } from "./cursor-models.js";
@@ -591,6 +591,8 @@ const serve = async (
   // Human-readable ready banner.
   errOut(`\nsubswitch ready — http://127.0.0.1:${effectiveConfig.port}`);
   for (const id of PROVIDER_IDS) errOut(formatServeProviderBanner(effectiveConfig, id));
+  const terms = serveTermsNotice(effectiveConfig);
+  if (terms !== undefined) errOut(terms);
   for (const entry of deps.modelRedirects.rules) errOut(formatRedirectBanner(entry));
   if (effectiveConfig.codexIngress.enabled) {
     errOut(effectiveConfig.codexIngress.claude.enabled ? "  codex ingress  OpenAI passthrough + Claude model routing (HTTP/WebSocket)" :
@@ -636,6 +638,7 @@ const doctor = async (result: LoadConfigResult, client: Client): Promise<void> =
 
   // Doctor gets the Kimi store maker and the clock, not the fetch, so it can not renew a sign-in.
   const { openStore, now } = liveKimiStoreDeps();
+  const keyReaders = liveApiKeyReaderDeps();
   process.exitCode = client === "codex" ? 0 : await runDoctor(
     result.config,
     result.configPaths.length ? result.configPaths.join(" + ") : result.configPath,
@@ -643,7 +646,8 @@ const doctor = async (result: LoadConfigResult, client: Client): Promise<void> =
     {
       write: out,
       readAuthFile: (path) => readFile(path, "utf8"),
-      togetherKeyReader: liveApiKeyReaderDeps().together,
+      togetherKeyReader: keyReaders.together,
+      ...(directRequestable(result.config, "zai") ? { zaiKeyReader: keyReaders.zai } : {}),
       kimiStore: { openStore, now },
       cursorRunner: await prepareCursorCommand(result.config),
       ...(result.config.providers.gemini.optedIn ? { keychainReader: liveGeminiDeps().reader } : {}),
@@ -676,7 +680,7 @@ const doctor = async (result: LoadConfigResult, client: Client): Promise<void> =
  */
 const modelsJson = (result: LoadConfigResult, client: Client): void => {
   const { config, configPath, fileFound } = result;
-  const rows = buildModelRows(MODEL_REGISTRY, aliasesByProvider(config));
+  const rows = buildModelRows(MODEL_REGISTRY, aliasesByProvider(config)).filter(({ provider }) => provider !== "zai");
 
   const payload = {
     kind: "models",
@@ -690,7 +694,7 @@ const modelsJson = (result: LoadConfigResult, client: Client): void => {
     configFileFound: fileFound,
     // enumerateDestinations provides the single topology source shared with the health
     // endpoint — Anthropic (passthrough) first, then registered providers.  (ARCH-04)
-    providers: modelProviderRows(enumerateDestinations(config)),
+    providers: modelProviderRows(enumerateDestinations(config)).filter(({ id }) => id !== "zai"),
     models: rows,
     modelRedirects: modelRedirectRows(config),
     cursor: cursorPolicy(config),

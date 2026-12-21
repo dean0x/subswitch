@@ -9,7 +9,7 @@ import {
   aliasesByProvider, codexCredentialFor, credentialKeyProvider, directProviderState, geminiRuntimeConfigFor, kimiCredentialFor,
   providerConfigFor, withCredential, PROJECT_ALIAS_REJECTED,
   type CodexProviderConfig, type Config, type CredentialKindTable, type CursorProviderConfig, type KimiProviderConfig, type ProviderConfigs,
-  type ProviderRuntimeConfig, type TogetherProviderConfig,
+  type ProviderRuntimeConfig, type TogetherProviderConfig, type ZaiProviderConfig,
 } from "./config.js";
 import { createKeychainReader, type KeychainReaderDeps, type KeychainReadError } from "./keychain-read.js";
 import { GEMINI_USER_AGENT } from "./gemini-constants.js";
@@ -21,9 +21,11 @@ import { requestLoopbackHealth } from "./relay-record.js";
 import { aliasShadowDetail, MODEL_REGISTRY, buildRoutingTable, formatModelsReport, isReservedAnthropicName, PROVIDER_IDS, type ProviderId } from "./models.js";
 import { CONTROL_CHARS } from "./logger.js";
 import { err, ok, type Result } from "./result.js";
-import { apiKeyHintFor, type ApiKeyReaderDeps } from "./api-key-reader.js";
+import { apiKeyEnvPresence, apiKeyHintFor, createApiKeyReader, type ApiKeyReaderDeps } from "./api-key-reader.js";
 import type { KeyProvider, KeyProviderId } from "./api-key-specs.js";
 import { createTogetherKeyReader } from "./together-auth.js";
+import { ZAI_KEY_HINT, ZAI_KEY_SPEC } from "./zai-auth.js";
+import { ZAI_OPT_IN_HINT, ZAI_TERMS_NOTICE } from "./zai-constants.js";
 import { checkAgentModels } from "./agent-scan.js";
 import { redactCredentials } from "./errors.js";
 import { kimiErrorCodeOf, toKimiProxyError, type KimiErrorCode } from "./kimi-errors.js";
@@ -132,6 +134,7 @@ const inspectCodexAuth = async (slice: CodexProviderConfig, io: DoctorIO): Promi
 
 const keyReaderIo = (io: DoctorIO): { readonly [K in KeyProviderId]: ApiKeyReaderDeps | undefined } => ({
   together: io.togetherKeyReader,
+  zai: io.zaiKeyReader,
 });
 
 const inspectTogetherKey = async (_slice: TogetherProviderConfig, io: DoctorIO): Promise<DoctorAuthInspection> => {
@@ -139,6 +142,18 @@ const inspectTogetherKey = async (_slice: TogetherProviderConfig, io: DoctorIO):
   if (deps === undefined) return { kind: "api-key", key: { kind: "missing" } };
   const result = await createTogetherKeyReader(deps).readKey(new AbortController().signal);
   return { kind: "api-key", key: result.ok ? { kind: "present", source: result.value.source } : { kind: result.error } };
+};
+
+const inspectZaiKey = async (slice: ZaiProviderConfig, io: DoctorIO): Promise<DoctorAuthInspection> => {
+  if (!slice.optedIn || slice.enabled === false) return { kind: "not-opted-in" };
+  const deps = keyReaderIo(io).zai;
+  if (deps === undefined) return { kind: "api-key", key: { kind: "missing" } };
+  const presence = apiKeyEnvPresence(deps.env, ZAI_KEY_SPEC);
+  if (presence === "present") return { kind: "api-key", key: { kind: "present", source: "env" } };
+  if (presence === "unknown") return { kind: "api-key", key: { kind: "malformed" } };
+  const reader = createApiKeyReader(ZAI_KEY_SPEC, deps);
+  const item = await reader.keychainItemPresence();
+  return { kind: "api-key", key: item === "present" ? { kind: "present", source: "keychain" } : { kind: "missing" } };
 };
 
 /** The longest wait of the doctor Kimi read. */
@@ -218,6 +233,7 @@ export const PROVIDER_AUTH_INSPECTORS: {
   kimi: inspectKimiAuth,
   gemini: (slice, io) => inspectNativeKeychain(geminiRuntimeConfigFor(slice), io.keychainReader),
   cursor: inspectCursor,
+  zai: inspectZaiKey,
 };
 
 // ---------------------------------------------------------------------------
@@ -368,6 +384,7 @@ export interface DoctorIO {
   readonly write: (line: string) => void;
   readonly readAuthFile: (path: string) => Promise<string>;
   readonly togetherKeyReader?: ApiKeyReaderDeps;
+  readonly zaiKeyReader?: ApiKeyReaderDeps;
   /** The Kimi store maker and the clock. Doctor gets no fetch, so it can not renew a sign-in. */
   readonly kimiStore?: Pick<KimiStoreDeps, "openStore" | "now">;
   /** One registered runner for the three neutral-folder commands. */
@@ -536,7 +553,7 @@ export const runDoctor = async (
     }
     const status = optedIn ? failStr("UNAVAILABLE") : pc.dim("unconfigured");
     const reason = key.kind === "malformed" ? " (key is malformed)" : "";
-    const hint = apiKeyHintFor(spec, keyReaderIo(io)[id]?.platform ?? process.platform);
+    const hint = id === "zai" ? ZAI_KEY_HINT : apiKeyHintFor(spec, keyReaderIo(io)[id]?.platform ?? process.platform);
     return { lines: [row(`${id} auth:`, `${status}${reason} (${hint})`)], failed: optedIn, credentialUsable: false };
   };
 
@@ -576,12 +593,13 @@ export const runDoctor = async (
     const inspection = credential.kind === "native-keychain"
       ? await inspectNativeKeychain(credential, io.keychainReader)
       : await inspectProvider(id);
-    const optedIn = configuredProviderIds.has(id) || (redirects.ok &&
+    const optedIn = (credential.kind === "plan-key" ? credential.active : configuredProviderIds.has(id)) || (redirects.ok &&
       redirects.value.rules.some(rule => redirectTargets(rule).some(target => target.provider === id)));
     switch (inspection.kind) {
       case "not-opted-in": return {
         lines: [row(`${id} auth:`, pc.dim(id === "gemini" ? "not configured" : "not turned on") +
-          ` (add a "providers.${id}" block to the user configuration or to a file selected with SUBSWITCH_CONFIG)`)],
+          (id === "zai" ? ` (${ZAI_OPT_IN_HINT})` :
+            ` (add a "providers.${id}" block to the user configuration or to a file selected with SUBSWITCH_CONFIG)`))],
         failed: false, credentialUsable: false,
       };
       case "oauth-file": return oauthFileCheck(id, inspection, optedIn);
@@ -655,6 +673,7 @@ export const runDoctor = async (
     const result = providerResults[i];
     if (result === undefined) continue;
     for (const line of result.lines) io.write(redactCredentials(line));
+    if (id === "zai" && directProviderState(config, id).requestable) io.write(row("zai terms:", ZAI_TERMS_NOTICE));
     if (result.failed) failures++;
     if (result.credentialUsable) providersWithCredentials.add(id);
   }
@@ -725,7 +744,7 @@ export const runDoctor = async (
 
   // A pin to a key or Keychain provider fails the check if its credential is absent.
   const pinNeedsKey: CredentialKindTable<boolean> = {
-    "oauth-file": () => false, "api-key": () => true, "native-keychain": () => true, "cli-signin": () => false,
+    "oauth-file": () => false, "api-key": () => true, "plan-key": () => true, "native-keychain": () => true, "cli-signin": () => false,
   };
   const keyRequiredProviders = new Set(runtimeProviders.filter(({ credential }) => withCredential(credential, pinNeedsKey)).map(({ id }) => id));
   const cursor = config.providers.cursor;
@@ -733,7 +752,8 @@ export const runDoctor = async (
   // Auto mode is not credential evidence. Text doctor leaves its sign-in check to the request path.
   const autoProviders = new Set(PROVIDER_IDS.filter(id => directProviderState(config, id).kind === "auto"));
   const agentFindings = checkAgentModels(fileTexts, table, providersWithCredentials,
-    cursor.optedIn && cursor.allowPaidModels, MODEL_REGISTRY, keyRequiredProviders, namedSources, autoProviders);
+    cursor.optedIn && cursor.allowPaidModels, MODEL_REGISTRY, keyRequiredProviders, namedSources, autoProviders,
+    new Set(projectFiles), new Set(runtimeProviders.filter(({ credential }) => credential.kind === "plan-key").map(({ id }) => id)));
   const findingTags = { fail: failStr("FAIL"), info: pc.dim("info") };
 
   // Label the first finding row; blank-label subsequent rows to avoid N identical "agent model:"
@@ -779,6 +799,13 @@ export const runDoctor = async (
         const { displayName } = providerConfigFor(config, finding.provider);
         const pin = `${quotedLabel(finding.file)}: model ${quotedLabel(finding.model)}`;
         io.write(row(label, `${tag} ${pin} uses your ${displayName} sign-in in auto mode. Set providers.${finding.provider}.enabled to false to turn it off.`));
+        break;
+      }
+
+      case "plan_pin_project": {
+        const { displayName } = providerConfigFor(config, finding.provider);
+        const pin = `${quotedLabel(finding.file)}: model ${quotedLabel(finding.model)}`;
+        io.write(redactCredentials(row(label, `${tag} ${pin} can send workspace content to your ${displayName} plan.`)));
         break;
       }
 

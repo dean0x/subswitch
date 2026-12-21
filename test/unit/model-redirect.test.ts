@@ -279,6 +279,13 @@ describe("buildRedirectTable", () => {
     assert.match(result.error.join("\n"), /^modelRedirects\.claude-opus-5-5: target provider does not accept redirects$/);
   });
 
+  it("refuses Z.ai as a redirect target with or without metered opt-in", () => {
+    for (const rule of [{ target: "zai:glm" }, { target: "zai:glm", metered: true }]) {
+      const config = parsedConfig(load({ [source]: rule }, { providers: { zai: {} } }));
+      assert.deepEqual(build(config), { ok: false, error: [`modelRedirects.${source}: target provider does not accept redirects`] });
+    }
+  });
+
   it("refuses an inactive provider from the injected accessor", () => {
     const config = parsedConfig(load({ [source]: { target: "codex:sol" } }));
     const result = buildRedirectTable(config, id => ({ ...providerConfigFor(config, id), active: false }));
@@ -421,6 +428,7 @@ describe("primary redirect rules", () => {
     }> = {
       "oauth-file": { capable: true, targets: [{ target: "codex:sol" }] },
       "api-key": { capable: true, targets: [{ target: "together:org/model" }] },
+      "plan-key": { capable: false, targets: [{ target: "zai:glm" }] },
       "native-keychain": { capable: false, targets: [
         { target: "codex:sol", runtime: keychainBackedCodex(true) }, { target: "gemini:gemini-4-hydrogen-low" },
       ] },
@@ -428,7 +436,7 @@ describe("primary redirect rules", () => {
     };
     for (const [kind, { capable, targets }] of Object.entries(cases)) {
       for (const { target, runtime = providerConfigFor } of targets) {
-        const config = parsedConfig(load(ruleFor({ target, metered: true }), { providers: { gemini: {}, cursor: {} } }));
+        const config = parsedConfig(load(ruleFor({ target, metered: true }), { providers: { gemini: {}, cursor: {}, zai: {} } }));
         const result = buildRedirectTable(config, id => {
           const profile = runtime(config, id);
           assert.equal(profile.kind, kind, target);

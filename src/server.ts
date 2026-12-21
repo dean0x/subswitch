@@ -15,10 +15,13 @@ import { createCursorRunner, prepareCursorFolders, resolveCursorBinary, type Cur
 import { CursorUsageRecorder } from "./cursor-usage.js";
 import { prepareCursorWorkspaces } from "./cursor-workspace.js";
 import { subswitchStateDir } from "./routing/state-dir.js";
-import { apiKeyEnvPresence, type ApiKeyReaderDeps } from "./api-key-reader.js";
-import { KEY_PROVIDER_IDS, type KeyProviderId } from "./api-key-specs.js";
-import { createTogetherAuth, createTogetherKeyReader, TOGETHER_KEY_SPEC, type TogetherKeyReaderDeps } from "./together-auth.js";
+import { apiKeyEnvPresence, createApiKeyReader, type ApiKeyReaderDeps } from "./api-key-reader.js";
+import { KEY_PROVIDER_IDS, PROVIDER_KEY_SPECS, type KeyProviderId } from "./api-key-specs.js";
+import { createTogetherAuth, createTogetherKeyReader, type TogetherKeyReaderDeps } from "./together-auth.js";
 import { createTogetherHandler } from "./together-handler.js";
+import { createZaiAuth, ZAI_KEY_SPEC } from "./zai-auth.js";
+import { ZAI_DISPLAY_NAME, ZAI_OPT_IN_HINT } from "./zai-constants.js";
+import { createZaiHandler } from "./zai-handler.js";
 import { createKimiAuth, type KimiStoreDeps } from "./kimi-native-auth.js";
 import { KimiNativeError } from "./kimi-errors.js";
 import { createKimiNativeStore } from "./kimi-native-store.js";
@@ -51,14 +54,15 @@ import { ParsedJsonBody } from "./json-members.js";
 import { PinMap } from "./fallback-plan.js";
 import {
   aliasesByProvider, enumerateDestinations, withCredential, codexCredentialFor, explicitAliasConflicts, isLoopbackHost, kimiCredentialFor,
-  credentialKeyProvider, directRequestable, routingNameCollisions, providerConfigFor, providerState, PROJECT_ALIAS_REJECTED, PROVIDER_ACTIVATION,
+  authFallbackSourceAllowed, authFallbackSourceErrors, credentialKeyProvider, directRequestable, parseCredentialUrl,
+  routingNameCollisions, providerConfigFor, providerState, PROJECT_ALIAS_REJECTED, PROVIDER_ACTIVATION,
   type Config, type CredentialKindTable, type CursorProviderConfig, type LoadConfigResult, type RoutingDestination,
 } from "./config.js";
 import { createConsoleLogger, isAuthFallbackLogTarget, noopLogger, type Logger } from "./logger.js";
 import { CLAUDE_EVENTS, OPENAI_EVENTS, ANTHROPIC_EVENTS, providerEvents } from "./provider-events.js";
 import { decideRoute } from "./router.js";
 import { createAnthropicForwarder, type AnthropicForwarder, type ForwardedBody } from "./anthropic-passthrough.js";
-import { sniffLeadingModel, MODEL_SNIFF_BYTES } from "./anthropic-parse.js";
+import { sniffLeadingModel, sniffLeadingModelHead, MODEL_SNIFF_BYTES } from "./anthropic-parse.js";
 import { createBufferedModelSelector, rewriteModel } from "./model-rewrite.js";
 import { CodexAuthManager, createFsAuthFileStore } from "./codex-auth.js";
 import type { ProviderAuth } from "./provider-auth.js";
@@ -69,6 +73,7 @@ import { drainRejectedUpload, respondJson } from "./provider-transport.js";
 import {
   aliasShadowDetail,
   buildRoutingTable,
+  closedQualifierOf,
   invalidQualifiedModelError,
   isReservedAnthropicName,
   resolveModel as resolveModelFromTable,
@@ -115,9 +120,11 @@ export interface HotDeps {
   readonly providers: Readonly<Record<ProviderId, ProviderHandler>>;
   readonly acquireProviders: () => () => void;
   readonly replyCursorNotOptedIn: (res: ServerResponse) => void;
+  readonly replyZaiNotOptedIn: (res: ServerResponse) => void;
   readonly togetherRedirect: ProviderHandler;
   /** The resolver closes over the routing table of this snapshot. */
   readonly resolve: (name: string) => ModelResolution;
+  readonly closedQualifier: (name: string) => ProviderId | undefined;
   readonly modelRedirects: RedirectTable;
   readonly authFallbacks: AuthFallbackTable;
   readonly selectBufferedModel: ReturnType<typeof createBufferedModelSelector>;
@@ -172,6 +179,10 @@ interface GeminiProviderDeps {
   readonly fetch: typeof fetch;
 }
 
+type ApiKeyLegDeps =
+  | { readonly transport: "live"; readonly reader: ApiKeyReaderDeps; readonly fetch?: typeof fetch }
+  | { readonly transport: "fake"; readonly fetch: typeof fetch; readonly keyEnv: Readonly<Record<string, string>> };
+
 export interface ProviderDepsById {
   readonly codex: { readonly fetch: typeof fetch } | undefined;
   readonly together: TogetherKeyReaderDeps;
@@ -184,10 +195,18 @@ export interface ProviderDepsById {
     readonly onStart?: (port: number) => void;
     readonly onClose?: () => void;
   };
+  readonly zai: ApiKeyLegDeps;
 }
 
 /** Injected provider deps, by provider id. buildDeps uses the live deps for a missing entry. */
 export type ProviderDeps = { readonly [K in ProviderId]?: ProviderDepsById[K] };
+
+const zaiTransport = (deps: ProviderDeps | undefined) => deps?.zai?.transport === "fake" ? deps.zai.transport : "live";
+
+const fakeZaiReader = (env: Readonly<Record<string, string>>): ApiKeyReaderDeps => ({
+  env, platform: "linux", setTimer: scheduleTimer,
+  exec: async () => Promise.reject(new Error("Z.ai fake transport can not use the Keychain")),
+});
 
 type KeyProviderTable<T> = { readonly [K in KeyProviderId]: T };
 
@@ -262,13 +281,18 @@ export const liveGeminiDeps = (): GeminiProviderDeps => ({
 
 /** Give JSON doctor only local reads and presence probes. */
 export const liveDoctorJsonDeps = (): DoctorJsonDeps => {
-  const together = liveApiKeyReaderDeps().together;
-  const { env, platform } = together;
-  const { keychainItemPresence } = createTogetherKeyReader(together);
+  const readers = liveApiKeyReaderDeps();
+  const { env, platform } = readers.together;
+  const apiKeys = mapKeyProviders(id => {
+    const spec = PROVIDER_KEY_SPECS[id];
+    const { env: keyEnv } = readers[id];
+    const reader = createApiKeyReader(spec, readers[id]);
+    return { env: () => apiKeyEnvPresence(keyEnv, spec), probe: reader.keychainItemPresence };
+  });
   const { openStore } = liveKimiStoreDeps();
   const { probe } = createKeychainReader(loginKeychainDeps());
   return {
-    now: Date.now, platform, home: env.HOME, togetherEnv: apiKeyEnvPresence(env, TOGETHER_KEY_SPEC),
+    now: Date.now, platform, home: env.HOME, apiKeys,
     readBoundedFile: readDoctorFile,
     readKimi: async (path, signal) => {
       try {
@@ -278,7 +302,6 @@ export const liveDoctorJsonDeps = (): DoctorJsonDeps => {
         return err(cause instanceof KimiNativeError ? cause.code : "unavailable");
       }
     },
-    probeTogether: keychainItemPresence,
     probeKeychain: probe,
     lstat: (path) => lstat(path),
   };
@@ -505,6 +528,14 @@ const createTogetherProvider = (provider: Config["providers"]["together"], logge
   });
 };
 
+const createZaiProvider = (provider: Config["providers"]["zai"], logger: Logger, auth: ReturnType<typeof createZaiAuth>,
+  fetchImpl: typeof fetch = fetch): ProviderHandler => {
+  const { maxEntries, maxBytes } = provider.reasoningCache;
+  return createZaiHandler({
+    provider, logger, fetchImpl, auth, cache: new ReasoningCache(maxEntries, maxBytes, true),
+  });
+};
+
 type CredentialUrl = Pick<Parameters<typeof vetCredentialUrl>[0],
   "url" | "expectedHost" | "allowOverride" | "refreshToken" | "requireHttps" | "together" | "requireDefaultHost"> & {
   readonly key: string;
@@ -522,6 +553,10 @@ const CREDENTIAL_URLS: CredentialKindTable<readonly CredentialUrl[]> = {
   ],
   "api-key": ({ baseUrl, defaultHost, allowInsecureBaseUrl }) => [
     { url: baseUrl, expectedHost: defaultHost, key: "baseUrl", allowOverride: allowInsecureBaseUrl, hostOptIn: true, together: true },
+  ],
+  "plan-key": ({ baseUrl, defaultHost }) => [
+    { url: baseUrl, expectedHost: defaultHost, key: "baseUrl", allowOverride: false, hostOptIn: false,
+      requireHttps: true, requireDefaultHost: true },
   ],
   "native-keychain": ({ baseUrl, defaultHost }) => [
     { url: baseUrl, expectedHost: defaultHost, key: "baseUrl", allowOverride: false, hostOptIn: false,
@@ -558,9 +593,25 @@ const vetCredentialHosts = (config: Config, logger: Logger, options: VetConfigOp
   for (const destination of urlsToVet) {
     if (destination.routing === "passthrough") continue;
     const { id, credential } = destination;
-    for (const { hostOptIn, ...url } of withCredential(credential, CREDENTIAL_URLS)) {
-      const result = vetCredentialUrl({ ...url, path: `providers.${id}.${url.key}`,
-        ...(hostOptIn ? { optInKey: `providers.${id}.allowInsecureBaseUrl` } : {}), logger, events: providerEvents(id) });
+    for (const { hostOptIn, requireDefaultHost, ...url } of withCredential(credential, CREDENTIAL_URLS)) {
+      const path = `providers.${id}.${url.key}`;
+      const events = providerEvents(id);
+      let fakeZai = false;
+      if (credential.kind === "plan-key") {
+        const parsed = parseCredentialUrl(url.url);
+        if (parsed === undefined) {
+          logger.log("error", events.baseUrlHostRejected, { path });
+          return err(`${path} must use the default host on port 443.`);
+        }
+        fakeZai = id === "zai" && zaiTransport(options.providerDeps) !== "live";
+        if (!fakeZai && isLoopbackHost(parsed.hostname)) {
+          logger.log("error", events.baseUrlHostRejected, { path });
+          return err(`${path} points at a loopback address, which only test deps can serve. Remove the key to use the region host.`);
+        }
+      }
+      const result = vetCredentialUrl({ ...url, path,
+        ...(requireDefaultHost === undefined || fakeZai ? {} : { requireDefaultHost }),
+        ...(hostOptIn ? { optInKey: `providers.${id}.allowInsecureBaseUrl` } : {}), logger, events });
       if (!result.ok) return result;
     }
   }
@@ -606,7 +657,8 @@ interface HotBuildDeps {
   readonly codex: ProviderHandler;
   readonly lifecycle: ReturnType<typeof createProviderLifecycle<ReturnType<typeof createCursorProvider>>>;
   readonly geminiProcessState: GeminiProcessState;
-  readonly keyReaderDeps: TogetherKeyReaderDeps;
+  readonly keyReaders: KeyProviderTable<ApiKeyReaderDeps>;
+  readonly zaiAuth: ReturnType<typeof createZaiAuth>;
   readonly kimiDeps: KimiStoreDeps;
   readonly geminiDeps: GeminiProviderDeps;
   readonly routingOptions: RoutingOptions;
@@ -618,6 +670,7 @@ const signInInput = (destinations: HotDeps["destinations"], id: ProviderId): str
     "oauth-file": ({ authFile }) => authFile,
     "native-keychain": () => false,
     "api-key": () => true,
+    "plan-key": () => true,
     "cli-signin": () => false,
   });
 };
@@ -635,14 +688,16 @@ function reuseFallback(current: HotDeps | undefined, rules: readonly PrimaryRedi
 }
 
 function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBuildDeps, current?: HotDeps): Result<HotDeps, "deferred"> {
-  const { logger, quota, pins, forwardAnthropic, codex, lifecycle, geminiProcessState, keyReaderDeps, kimiDeps, geminiDeps, routingOptions } = deps;
-  const { together, kimi, gemini, cursor: cursorConfig } = config.providers;
+  const { logger, quota, pins, forwardAnthropic, codex, lifecycle, geminiProcessState, keyReaders, zaiAuth, kimiDeps, geminiDeps, routingOptions } = deps;
+  const { together, kimi, gemini, cursor: cursorConfig, zai } = config.providers;
   // These factories read only their provider slices. Global limits act at ingress or on the static Codex leg.
   const generation = lifecycle.replace({
-    together: { config: together, deps: keyReaderDeps, create: () => createTogetherProvider(together, logger, keyReaderDeps, routingOptions.fetchImpl) },
+    together: { config: together, deps: keyReaders.together, create: () => createTogetherProvider(together, logger, keyReaders.together, routingOptions.fetchImpl) },
     ...(directRequestable(config, "kimi") ? { kimi: { config: kimi, deps: kimiDeps, create: () => createKimiProvider(kimi, logger, kimiDeps) } } : {}),
     ...(directRequestable(config, "gemini") ? { gemini: { config: gemini, deps: geminiDeps,
       create: () => createGeminiProvider(gemini, logger, geminiDeps, geminiProcessState) } } : {}),
+    ...(directRequestable(config, "zai") ? { zai: { config: zai, deps: zaiAuth,
+      create: () => createZaiProvider(zai, logger, zaiAuth, routingOptions.providerDeps?.zai?.fetch) } } : {}),
   }, directRequestable(config, "cursor"));
   if (!generation.ok) return generation;
 
@@ -700,6 +755,7 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
   }
   const hot = generation.value.providers;
   const togetherOff = notOptedInHandler("Together", "together", hint);
+  const zaiOff = notOptedInHandler(ZAI_DISPLAY_NAME, "zai", ZAI_OPT_IN_HINT);
   const providers = {
     codex,
     together: directRequestable(config, "together") ? hot.together : togetherOff,
@@ -707,6 +763,7 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
     kimi: hot.kimi ?? notOptedInHandler("Kimi", "kimi", hint),
     gemini: hot.gemini ?? notOptedInHandler("Gemini", "gemini", hint),
     cursor: cursorHandler,
+    zai: hot.zai ?? zaiOff,
   } satisfies HotDeps["providers"];
   const signedIn = (id: ProviderId): boolean => {
     const input = signInInput(destinations, id);
@@ -725,15 +782,17 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
     destinations,
     providers,
     authFallbacks: buildAuthFallbackTable(config, resolve, id => {
-      if (!directRequestable(config, id)) return false;
+      if (!directRequestable(config, id) || !authFallbackSourceAllowed(config, id)) return false;
       if (id !== "codex" && PROVIDER_ACTIVATION[id] === "auto") return true;
       return destinations.some(destination => destination.id === id && destination.active);
     }, logger),
     acquireProviders: generation.value.acquire,
     replyCursorNotOptedIn: cursorNotOptedInHandler.reply,
+    replyZaiNotOptedIn: zaiOff.reply,
     togetherRedirect: hot.together,
     ...(fallback === undefined ? {} : { fallback }),
     resolve,
+    closedQualifier: name => closedQualifierOf(table, name),
     modelRedirects,
     selectBufferedModel: createBufferedModelSelector(modelRedirects),
   });
@@ -798,7 +857,11 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
   if (resolveClaude.rejectedAliases.length) return err(`Invalid Claude aliases: ${resolveClaude.rejectedAliases.join(", ")}`);
 
   const live = liveApiKeyReaderDeps(routingOptions.liveKeyEnv);
-  const keyReaders = { ...live, together: routingOptions.providerDeps?.together ?? live.together };
+  const zai = routingOptions.providerDeps?.zai;
+  const keyReaders = {
+    together: routingOptions.providerDeps?.together ?? live.together,
+    zai: zai === undefined ? live.zai : zai.transport === "live" ? zai.reader : fakeZaiReader(zai.keyEnv),
+  } satisfies KeyProviderTable<ApiKeyReaderDeps>;
   const codexFetch = routingOptions.providerDeps?.codex?.fetch;
   const codexAuth = createCodexAuth(config, logger, codexFetch);
   const quota = new QuotaStore();
@@ -812,7 +875,11 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
   const lifecycle = createProviderLifecycle((ownedPort, sweep) =>
     createCursorProvider(ownedPort, sweep, logger, routingOptions.providerDeps?.cursor));
   const pins = new PinMap(quota.clock);
-  const hotBuild = { logger, quota, pins, forwardAnthropic, routingOptions, keyReaderDeps: keyReaders.together, lifecycle,
+  // Keep the static plan key for the process lifetime, not the lifetime of a route snapshot.
+  const zaiAuth = createZaiAuth(createApiKeyReader(ZAI_KEY_SPEC, {
+    ...keyReaders.zai, onKeyLoaded: key => registerExactCredential("zai", key),
+  }));
+  const hotBuild = { logger, quota, pins, forwardAnthropic, routingOptions, keyReaders, lifecycle, zaiAuth,
     kimiDeps: routingOptions.providerDeps?.kimi ?? liveKimiStoreDeps(),
     geminiDeps: routingOptions.providerDeps?.gemini ?? liveGeminiDeps(),
     geminiProcessState: createGeminiProcessState(),
@@ -828,7 +895,8 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     const startedCursor = lifecycle.cursor?.restartOnly;
     const effective = effectiveConfig(config, raw, startedCursor);
     // The overlay must neither hide a file conflict nor introduce a live one.
-    if (explicitAliasConflicts(raw).length > 0 || routingNameCollisions(effective).length > 0) return err("schema");
+    if (explicitAliasConflicts(raw).length > 0 || routingNameCollisions(effective).length > 0 ||
+        authFallbackSourceErrors(effective).length > 0) return err("schema");
     const table = vetRedirects(effective, routingOptions.providerConfigFor);
     if (!table.ok) return err("schema");
     const snapshot = buildHotDeps(effective, table.value, hotBuild, current);
@@ -939,15 +1007,17 @@ const buildHealthBody = (
       const keyProvider = credentialKeyProvider(id, credential);
       if (!keyProvider.ok) return { id, configured: false, keySource: null, modelCount };
       if (!d.active) return { id, configured: false, modelCount };
+      const apiKeyStatus = (): { configured: boolean; keySource: "env" | null } => {
+        const row = keyProvider.value;
+        const configured = row !== undefined && apiKeyEnvPresence(keyEnvs[row.id], row.spec) === "present";
+        return { configured, keySource: configured ? "env" : null };
+      };
       const status = withCredential<{ configured: boolean; keySource?: "env" | null }>(credential, {
         "oauth-file": ({ authFile }) => ({ configured: existsSync(authFile) }),
         "native-keychain": () => ({ configured: true }),
         "cli-signin": () => ({ configured: true }),
-        "api-key": () => {
-          const row = keyProvider.value;
-          const configured = row !== undefined && apiKeyEnvPresence(keyEnvs[row.id], row.spec) === "present";
-          return { configured, keySource: configured ? "env" : null };
-        },
+        "api-key": apiKeyStatus,
+        "plan-key": apiKeyStatus,
       });
       return { id, ...status, modelCount };
     }),
@@ -1325,7 +1395,14 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
       }
       let resolution: ModelResolution = { kind: "unresolved" };
       if (rule?.kind === "on") resolution = { kind: "resolved", target: { provider: rule.provider, id: rule.id } };
-      else if (rule === undefined && model !== undefined) resolution = snapshot.resolve(model);
+      else if (rule === undefined) {
+        if (model !== undefined) resolution = snapshot.resolve(model);
+        else {
+          const head = sniffLeadingModelHead(forwardBody.bytes);
+          const provider = head === undefined ? undefined : snapshot.closedQualifier(head);
+          if (provider !== undefined) resolution = { kind: "invalid_qualified", provider };
+        }
+      }
       const decision = decideRoute(req.method ?? "POST", path, resolution);
       // Rewrite only the Anthropic leg, after rule, route and alias selection.
       const rewrite = decision.kind === "anthropic" && rule && "claudeModel" in rule && rule.claudeModel !== undefined
@@ -1376,6 +1453,11 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
           if (ingest.value.kind === "over_window") {
             if (decision.provider === "cursor" && !providerState(config.providers.cursor).requestable) {
               snapshot.replyCursorNotOptedIn(res);
+              drainRejectedUpload(req);
+              return;
+            }
+            if (decision.provider === "zai" && !directRequestable(config, "zai")) {
+              snapshot.replyZaiNotOptedIn(res);
               drainRejectedUpload(req);
               return;
             }

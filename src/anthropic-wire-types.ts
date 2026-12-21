@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { CURSOR_MODEL_QUALIFIER } from "./cursor-models.js";
+import { ZAI_MODEL_QUALIFIER } from "./zai-models.js";
 
 // ---------------------------------------------------------------------------
 // Anthropic Messages API (inbound). Tolerant: passthrough everywhere so fields
@@ -44,5 +45,5 @@ export type AnthropicTool = z.infer<typeof AnthropicToolSchema>;
 // The resolver must distinguish a malformed qualified name from a missing model.
 export const ModelPeekSchema = z.object({
   model: z.string().max(200).or(z.string().startsWith("together:")).or(z.string().startsWith("gemini:"))
-    .or(z.string().startsWith(CURSOR_MODEL_QUALIFIER)),
+    .or(z.string().startsWith(CURSOR_MODEL_QUALIFIER)).or(z.string().startsWith(ZAI_MODEL_QUALIFIER)),
 });

@@ -49,6 +49,22 @@ describe("CLI models", () => {
     }
   });
 
+  it("lists qualified Z.ai names in text without adding rows to legacy JSON", async () => {
+    const text = await runCli(["models"]);
+    assert.equal(text.exitCode, 0, text.stderr);
+    const zaiLines = text.stdout.split("\n").filter(line => line.includes("zai:glm"));
+    assert.equal(zaiLines.length, 3);
+    const names = zaiLines.join("\n").match(/zai:glm(?:-5\.[34](?:-flash)?|-flash)?\b/g) ?? [];
+    assert.deepEqual([...new Set(names)].sort(), ["zai:glm", "zai:glm-5.3", "zai:glm-5.3-flash", "zai:glm-5.4", "zai:glm-flash"]);
+
+    const json = await runCli(["models", "--json"]);
+    assert.equal(json.exitCode, 0, json.stderr);
+    const report = z.object({ models: z.array(z.object({ provider: z.string() })),
+      providers: z.array(z.object({ id: z.string() })) }).parse(JSON.parse(json.stdout));
+    assert.equal(report.models.some(row => row.provider === "zai"), false);
+    assert.equal(report.providers.some(row => row.id === "zai"), false);
+  });
+
   it("exits 0 and prints sol with its canonical ID gpt-6.2-sol", async () => {
     const result = await runCli(["models"]);
     assert.equal(result.exitCode, 0);

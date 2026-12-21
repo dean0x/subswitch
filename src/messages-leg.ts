@@ -31,6 +31,7 @@ export interface MessagesLegOptions<P extends ProviderId> extends Pick<MessagesS
   readonly events: Pick<ProviderEvents<NoInfer<P>>, keyof RunnerOptions<P>["events"] | "translateWarning">;
   readonly buildHeaders: RunnerOptions<NoInfer<P>>["buildHeaders"];
   readonly renderUpstreamError: RunnerOptions<P>["renderUpstreamError"];
+  readonly upstreamErrorLog?: NonNullable<RunnerOptions<P>["upstreamErrorLog"]>;
   readonly jsonReplyError: NonNullable<RunnerOptions<P>["renderJsonResponse"]>;
   readonly replyErrors: MessagesStreamOptions["replyErrors"];
   readonly aggregateId: P;
@@ -79,7 +80,7 @@ export const createMessagesLegHandler = <P extends ProviderId>(deps: MessagesLeg
         maxAggregateBytes: bounds.maxAggregateBytes, logger, events, auth, fetchImpl,
         ...(countAggregateUtf8Bytes === undefined ? {} : { countAggregateUtf8Bytes }),
         ...(errorFrame === undefined ? {} : { aggregateErrorReply: () => decision ?? { status: 502 } }),
-        redirect: "error", abortOnResponseTimeout: true, logUpstreamErrorType: true,
+        redirect: "error", abortOnResponseTimeout: true, upstreamErrorLog: deps.upstreamErrorLog ?? "type",
         buildHeaders, renderUpstreamError, renderJsonResponse: jsonReplyError,
         createTranslator: () => {
           const stream = createMessagesSseTranslator({

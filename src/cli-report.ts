@@ -1,4 +1,4 @@
-import { directProviderState, providerConfigFor, withCredential, type Config, type CredentialKindTable, type ProviderRuntimeConfig, type RoutingDestination } from "./config.js";
+import { directRequestable, directProviderState, providerConfigFor, withCredential, type Config, type CredentialKindTable, type ProviderRuntimeConfig, type RoutingDestination } from "./config.js";
 import { CURSOR_FAMILIES, CURSOR_MODEL_QUALIFIER, CURSOR_POOL_MODEL_IDS, cursorBillingState } from "./cursor-models.js";
 import {
   createRedirectRuleResolver, nonDefaultTriggers, redirectTargets,
@@ -6,8 +6,11 @@ import {
 } from "./model-redirect.js";
 import { MODEL_REGISTRY, routableModelCount, type ProviderId } from "./models.js";
 
+import { ZAI_TERMS_NOTICE } from "./zai-constants.js";
+
 const BANNER_HOST: CredentialKindTable<string> = {
   "api-key": ({ baseUrl }) => new URL(baseUrl).hostname,
+  "plan-key": ({ baseUrl }) => new URL(baseUrl).hostname,
   "native-keychain": ({ baseUrl }) => new URL(baseUrl).hostname,
   "oauth-file": ({ baseUrl }) => {
     try {
@@ -44,6 +47,9 @@ export const formatServeProviderBanner = (config: Config, id: ProviderId): strin
   return formatProviderBanner(id, id === "cursor" && !state.requestable ? 0 : count,
     { ...credential, active: credential.active && state.requestable }, state.kind === "auto");
 };
+
+export const serveTermsNotice = (config: Config): string | undefined =>
+  directRequestable(config, "zai") ? `  zai terms: ${ZAI_TERMS_NOTICE}` : undefined;
 
 type RedirectEntry = ReturnType<typeof redirectSummary>[number] | RedirectTable["rules"][number];
 

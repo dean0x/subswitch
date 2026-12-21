@@ -162,9 +162,8 @@ export const apiKeyHintFor = (spec: ApiKeySpec, platform: NodeJS.Platform): stri
   platform === "darwin" ? keychainHint(spec) : `Set ${spec.envName} (environment variable only on this platform).`;
 
 export const createApiKeyAuth = <P extends ProviderId>(
-  provider: P, spec: ApiKeySpec, reader: ReturnType<typeof createApiKeyReader>,
+  provider: P, spec: ApiKeySpec, reader: ReturnType<typeof createApiKeyReader>, hint = keychainHint(spec),
 ): ProviderAuth<P> => {
-  const hint = keychainHint(spec);
   const { label } = spec;
   return {
     refreshable: false,

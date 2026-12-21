@@ -616,7 +616,11 @@ describe("Kimi leg: local sign-in stops", () => {
     process.env = { get [TOGETHER_API_KEY_ENV]() { return refuse("Together environment read"); } };
 
     const report = await runDoctorJson(loaded.value, {
-      now: () => 0, platform: "linux", home: undefined, togetherEnv: "absent",
+      now: () => 0, platform: "linux", home: undefined,
+      apiKeys: {
+        together: { env: () => "absent", probe: async () => refuse("Together probe") },
+        zai: { env: () => "absent", probe: async () => refuse("Z.ai probe") },
+      },
       readBoundedFile: async (path) => path === codexAuthFile ? ok(undefined) : refuse("unexpected file path"),
       readKimi: async (path, signal) => {
         if (path !== authFile) return refuse("unexpected Kimi path");
@@ -627,7 +631,6 @@ describe("Kimi leg: local sign-in stops", () => {
           return err(kimiErrorCodeOf(cause));
         }
       },
-      probeTogether: async () => refuse("Together probe"),
       probeKeychain: async () => refuse("Keychain probe"),
       lstat: async () => refuse("lstat"),
     });
