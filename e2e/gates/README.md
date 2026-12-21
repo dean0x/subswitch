@@ -184,8 +184,11 @@ Live mode refuses CI and requires a terminal and the exact typed consent phrase.
 Without the version grant, the complete plan exceeds the four-start cap and stops before any live work.
 The live caps are four ACP starts and five prompts, with one, one, two, and one prompt in the four runs.
 
-Each run uses a private scratch home and an isolated Claude Code folder with only its test files.
+Each run gives Claude Code a private scratch home and an isolated folder with only its test files.
+The native `agy` process uses its usual home and sign-in.
 The relay accepts only the run's prompt, issued tool calls and exact bounded fixture results.
+The text run requires a text delta, a ping, a usage record and an MCP session.
+The process must stay open until the check closes stdin. It must then exit cleanly within one second.
 The cancel run uses the Claude Code stream interrupt after its first text delta, then sends a follow-up on the same client.
 Only a refusal from `agy` for the observed `search_web` call can prove prevention for class B.
 

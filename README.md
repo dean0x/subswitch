@@ -274,6 +274,7 @@ An older relay refuses a config file with this key.
 | --- | --- |
 | Codex, Kimi, Together | A final model call returns HTTP 401. |
 | Cursor | The relay does not switch on a Cursor failure. |
+| `agy` | The relay does not switch on an `agy` failure. |
 
 A missing or expired sign-in returns the provider's sign-in instructions. It does not cause a switch.
 Run the command for your provider in your own terminal:
@@ -1058,6 +1059,10 @@ The route is off by default. The live check has not run. The release waits for D
 For scripts without a terminal, use `subswitch login agy --accept-terms`. The notice still appears.
 Login checks the installed executable and version, then updates the Subswitch config. It does not check your `agy` sign-in.
 Use a supported native install of `agy` 1.6.1 or later. Subswitch does not start unverified layouts.
+Run `subswitch doctor` with the same Node install as the relay.
+If it reports `hook_path_unsafe`, check the paths to Node, Subswitch and the private state folder.
+Spaces in these paths can prevent startup. Some Homebrew installs also fail the parent folder checks.
+Use a Node install that passes these checks.
 If `agy` reports the ACP sign-in error during a turn, the route returns `agy_not_signed_in`.
 If `agy` reports the failure in another form, the route can return `agy_error` instead.
 To turn the route off, remove `providers.agy` from your Subswitch config or set its `enabled` field to `false`.
@@ -1088,6 +1093,8 @@ If `schedule` or `manage_task` runs before a stop, it can leave state on your ac
 
 Use an `agy:` name in a Claude Code subagent `model:` field or as an explicit model name.
 Do not use it as a redirect target or fallback. Bare Gemini names still get the removal reply.
+For a tier name, the relay uses the requested effort if the tier supports it. Otherwise it uses `high`.
+A fixed-effort ID takes precedence over the request effort. Keep the same effort until all tool results return.
 
 | Tier | Qualified names | Fixed-effort IDs |
 | --- | --- | --- |
