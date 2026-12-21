@@ -2,11 +2,18 @@ import "../helpers/keychain-guard.js";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { request as post, type IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { it, type TestContext } from "node:test";
 import { loadConfig, loadConfigCandidate } from "../../src/config.js";
-import { buildDeps, createProxyServer, listenServer } from "../../src/server.js";
+import { buildDeps, createProxyServer, listenServer, type ProviderDeps } from "../../src/server.js";
 import { messageFrames, nativeEvents } from "../fixtures/native-messages.js";
+import { renderLogLine } from "../../src/logger.js";
+import { readExecLog } from "../helpers/cli-child.js";
+import { startRelayChild } from "../helpers/relay-child.js";
 import { refusingProviderDeps } from "../helpers/server-deps.js";
 import { startFakeUpstream, startSubswitch } from "./fake-upstreams.js";
 
@@ -25,20 +32,22 @@ const reply = () => new Response(REPLY, { headers: sseHeaders });
 const start = async (
   t: TestContext, block: Record<string, unknown> | undefined, keyEnv: Readonly<Record<string, string>> = { [KEY_ENV]: KEY },
   upstream: typeof fetch = async () => reply(),
-  config: Record<string, unknown> = {},
+  config: Record<string, unknown> & { providers?: Record<string, unknown> } = {},
+  options: { onAnthropicBytes?: () => void; providerDeps?: ProviderDeps; fetchImpl?: typeof fetch } = {},
 ) => {
-  const anthropic = await startFakeUpstream((_req, res) => res.end("Anthropic fixture"));
+  const anthropic = await startFakeUpstream((_req, res) => res.end("Anthropic fixture"), options.onAnthropicBytes);
   t.after(() => anthropic.close());
   const reads: string[] = [];
   const calls: { url: string; init: RequestInit | undefined }[] = [];
   const logs: { event: string; fields: unknown }[] = [];
   const ss = await startSubswitch({ ...config, anthropic: { baseUrl: anthropic.url }, limits: { maxBufferedBodyBytes: 16384 },
-    ...(block === undefined ? {} : { providers: { zai: { baseUrl: BASE_URL, ...block } } }),
+    ...(block === undefined ? {} : { providers: { ...config.providers, zai: { baseUrl: BASE_URL, ...block } } }),
   }, {
-    providerDeps: { zai: { transport: "fake", keyEnv: new Proxy(keyEnv, { get: (env, name, receiver) => {
+    providerDeps: { ...options.providerDeps, zai: options.providerDeps?.zai ?? { transport: "fake", keyEnv: new Proxy(keyEnv, { get: (env, name, receiver) => {
       reads.push(String(name));
       return Reflect.get(env, name, receiver);
     } }), fetch: async (url, init) => { calls.push({ url: String(url), init }); return upstream(url, init); } } },
+    ...(options.fetchImpl === undefined ? {} : { fetchImpl: options.fetchImpl }),
     logger: { log: (_level, event, fields) => { logs.push({ event, fields }); } },
   });
   t.after(() => ss.close());
@@ -53,8 +62,32 @@ const request = (model = MODEL, stream = true, extra: Record<string, unknown> = 
   ] }], ...extra,
 });
 
+const liveZai = (key?: string) => {
+  const reads: string[] = [];
+  const execs: string[][] = [];
+  const sends: { url: string; bearer: string | null }[] = [];
+  const env = Object.defineProperty({}, KEY_ENV, { get: () => { reads.push(KEY_ENV); return key; } });
+  const zai = {
+    transport: "live",
+    reader: { env, platform: "darwin", setTimer: () => () => {}, exec: async (_file, args) => {
+      execs.push(args);
+      return { stdout: `${KEY}\n` };
+    } },
+    fetch: async (url, init) => {
+      sends.push({ url: String(url), bearer: new Headers(init?.headers).get("authorization") });
+      return reply();
+    },
+  } satisfies NonNullable<ProviderDeps["zai"]>;
+  return { zai, reads, execs, sends, setKey: (replacement: string) => { key = replacement; } };
+};
+
 it("PROVIDER-ISOLATION: sends only the pinned Z.ai headers and the canonical request", async t => {
   const rig = await start(t, {});
+  const single = await start(t, { baseUrl: BASE_URL.replace(/\/+$/, "/") });
+  const singleReply = await single.send(request());
+  assert.equal(singleReply.status, 200);
+  await singleReply.text();
+  assert.deepEqual(single.calls.map(call => call.url), ["http://127.0.0.1:11001/api/anthropic/v1/messages"]);
   const response = await rig.send(request(), "/v1/messages", { ...jsonHeaders, ...{
     authorization: "Bearer FAKE-ZAI-CLIENT-BEARER", "x-api-key": "FAKE-ZAI-CLIENT-KEY", "anthropic-beta": "fixture-beta",
     "user-agent": "claude-cli/fixture", "x-app": "cli",
@@ -81,74 +114,203 @@ it("PROVIDER-ISOLATION: sends only the pinned Z.ai headers and the canonical req
 
 for (const block of [undefined, { enabled: false }]) {
   it(`refuses messages and count_tokens without a key read when Z.ai is ${block === undefined ? "absent" : "off"}`, async t => {
-    const rig = await start(t, block);
+    const recorded = liveZai();
+    const opts = { providerDeps: { zai: recorded.zai } };
+    const rig = await start(t, block === undefined ? undefined : { ...block, baseUrl: "https://api.z.ai/api/anthropic" }, {}, undefined, {}, opts);
     for (const path of ["/v1/messages", "/v1/messages/count_tokens"]) {
       const response = await rig.send(request(), path);
       assert.equal(response.status, 400);
       assert.match(await response.text(), /Z\.ai is not turned on\. Run `subswitch login zai`\./);
     }
-    assert.deepEqual(rig.reads, []);
-    assert.deepEqual(rig.calls, []);
+    assert.deepEqual(recorded.reads, []);
+    assert.deepEqual(recorded.execs, []);
+    assert.deepEqual(recorded.sends, []);
     assert.equal(rig.anthropic.requests.length, 0);
+    const control = await start(t, { baseUrl: "https://api.z.ai/api/anthropic" }, {}, undefined, {}, opts);
+    const response = await control.send(request());
+    assert.equal(response.status, 200);
+    await response.text();
+    assert.deepEqual(recorded.reads, [KEY_ENV]);
+    assert.deepEqual(recorded.execs, [["find-generic-password", "-s", "Subswitch Z.ai Coding Plan key", "-a", "subswitch", "-w"]]);
+    assert.equal(recorded.sends.length, 1);
+    const anthropic = await rig.send(request("claude-sonnet-4-6"));
+    assert.equal(await anthropic.text(), "Anthropic fixture");
+    assert.equal(rig.anthropic.requests.length, 1);
   });
 }
 
-it("refuses a live loopback candidate before any key or transport call", () => {
-  const loaded = loadConfig({ configPath: "fixture", env: {}, readFile: () => JSON.stringify({ providers: { zai: { baseUrl: BASE_URL } } }) });
+it("accepts loopback with fake transport and a fake key env but refuses live deps", async t => {
+  const loaded = loadConfig(configInput({ providers: { zai: { baseUrl: BASE_URL } } }));
   assert.ok(loaded.ok);
-  const calls: string[] = [];
-  for (const opts of [{}, { liveKeyEnv: {} }, { providerDeps: refusingProviderDeps(calls) }]) {
-    const deps = buildDeps(loaded.value.config, { log() {} }, opts);
+  for (const live of [{}, { liveKeyEnv: { [KEY_ENV]: KEY } }]) {
+    assert.deepEqual(buildDeps(loaded.value.config, { log() {} }, live), {
+      ok: false,
+      error: "providers.zai.baseUrl points at a loopback address, which only test deps can serve. Remove the key to use the region host.",
+    });
+  }
+  const enabled = await start(t, {});
+  const allowed = await enabled.send(request());
+  assert.equal(allowed.status, 200);
+  assert.match(await allowed.text(), /event: message_stop/);
+  assert.deepEqual(enabled.reads, [KEY_ENV]);
+  assert.equal(enabled.calls.length, 1);
+  const unkeyed = await start(t, {}, {});
+  const refused = await unkeyed.send(request());
+  assert.equal(refused.status, 401);
+  await refused.text();
+  assert.deepEqual(unkeyed.reads, [KEY_ENV]);
+  assert.deepEqual(unkeyed.calls, []);
+});
+
+it("refuses a live loopback candidate before any key or transport call", async t => {
+  const config = { providers: { zai: { baseUrl: BASE_URL } } };
+  const loaded = loadConfig(configInput(config));
+  assert.ok(loaded.ok);
+  const recorded = liveZai();
+  const log = { log() {} };
+  for (const opts of [{}, { liveKeyEnv: recorded.zai.reader.env }, { providerDeps: { zai: recorded.zai } }]) {
+    const deps = buildDeps(loaded.value.config, log, opts);
     assert.ok(!deps.ok);
     assert.match(deps.error, /providers\.zai\.baseUrl.*loopback/);
   }
-  assert.deepEqual(calls, []);
+  assert.deepEqual([recorded.reads, recorded.execs, recorded.sends], [[], [], []]);
+  const extraImport = new URL("../fixtures/zai/startup-preload.ts", import.meta.url).href;
+  const child = await startRelayChild({ config, extraImport, env: { SUBSWITCH_MANAGED_BY: "launchd", [KEY_ENV]: KEY } });
+  t.after(() => child.cleanup());
+  await child.waitFor("providers.zai.baseUrl points at a loopback address");
+  assert.deepEqual(await child.exited, [1, null]);
+  assert.deepEqual(await readExecLog(child.folders), ["preload", "zai env read", "zai env control done"]);
+  assert.equal(child.stdout, "");
 });
 
-it("refuses readable invalid Z.ai names but forwards an unreadable non-leading model", async t => {
+const upload = (url: string, signal = AbortSignal.timeout(3000)) => {
+  const req = post(url, { method: "POST", headers: jsonHeaders, signal });
+  const response = once(req, "response").then(async ([res]) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of res as IncomingMessage) chunks.push(chunk);
+    return { status: (res as IncomingMessage).statusCode, text: Buffer.concat(chunks).toString() };
+  });
+  const finished = once(req, "finish");
+  req.on("error", () => {});
+  void response.catch(() => {});
+  void finished.catch(() => {});
+  return { req, response, finished };
+};
+
+it("refuses readable invalid Z.ai names and drains over-window uploads", async t => {
   const rig = await start(t, {});
   const overlong = `zai:${"x".repeat(197)}`;
-  for (const body of [request("zai:missing"), request("zai:glm-5.4[1m]"), request(overlong),
-    JSON.stringify({ model: overlong, padding: "x".repeat(17000) }),
-    JSON.stringify({ model: `zai:${"x".repeat(17000)}` }),
-    '{"model":"za\\u0069:' + "x".repeat(17000) + '"}',
-  ]) {
-    for (const path of ["/v1/messages", "/v1/messages/count_tokens"]) {
+  const message = /Invalid model id after the zai: qualifier\./;
+  for (const path of ["/v1/messages", "/v1/messages/count_tokens"]) {
+    for (const body of [request("zai:missing"), request("zai:glm-5.4[1m]"), request(overlong)]) {
       const response = await rig.send(body, path);
       assert.equal(response.status, 400);
-      assert.match(await response.text(), /Invalid model id after the zai: qualifier\./);
+      assert.match(await response.text(), message);
+    }
+    for (const prefix of [`{"model":"${overlong}","padding":"`, '{"model":"zai:', '{"model":"za\\u0069:']) {
+      const { req, response, finished } = upload(rig.url + path);
+      req.write(prefix + "x".repeat(17000));
+      const rejected = await response;
+      assert.equal(rejected.status, 400);
+      assert.match(rejected.text, message);
+      assert.equal(req.writableFinished, false);
+      req.end("x".repeat(8 * 1024 * 1024) + '"}');
+      await assert.doesNotReject(finished, "the client must finish the full upload");
+      assert.equal(req.writableFinished, true);
     }
   }
+  assert.deepEqual(rig.reads, []);
+  assert.deepEqual(rig.calls, []);
   assert.equal(rig.anthropic.requests.length, 0);
-  const raw = JSON.stringify({ padding: "x".repeat(17000), model: MODEL });
-  const forwarded = await rig.send(raw);
-  assert.equal(await forwarded.text(), "Anthropic fixture");
-  assert.equal(rig.anthropic.requests[0]?.body.toString(), raw);
+  assert.doesNotMatch(JSON.stringify(rig.logs), /zai:|x{197}/);
+  const control = await rig.send(request());
+  assert.equal(control.status, 200);
+  await control.text();
+  assert.equal(rig.calls.length, 1);
+  assert.deepEqual(rig.reads, [KEY_ENV]);
+  const anthropic = await rig.send(request("claude-sonnet-4-6"));
+  assert.equal(await anthropic.text(), "Anthropic fixture");
+  assert.equal(rig.anthropic.requests.length, 1);
+});
+
+it("streams a non-leading over-window model to Anthropic before the upload ends", async t => {
+  const observed = new EventEmitter();
+  const rig = await start(t, {}, undefined, undefined, {}, { onAnthropicBytes: () => observed.emit("bytes") });
+  const signal = AbortSignal.timeout(3000);
+  const heard = once(observed, "bytes", { signal });
+  const { req, response, finished } = upload(rig.url + "/v1/messages", signal);
+  const prefix = '{"padding":"' + "x".repeat(17000);
+  const suffix = `","model":"${MODEL}"}`;
+  req.write(prefix);
+  await heard;
+  assert.equal(req.writableEnded, false);
+  assert.equal(rig.anthropic.requests.length, 0);
+  req.end(suffix);
+  await finished;
+  assert.deepEqual(await response, { status: 200, text: "Anthropic fixture" });
+  assert.equal(rig.anthropic.requests[0]?.body.toString(), prefix + suffix);
   assert.deepEqual(rig.calls, []);
   assert.deepEqual(rig.reads, []);
-  assert.doesNotMatch(JSON.stringify(rig.logs), /zai:|x{197}/);
+  assert.partialDeepStrictEqual(rig.logs.find(log => log.event === "request_complete"), {
+    fields: { route: "anthropic:streamed:unsniffed", bodyMode: "streamed", status: 200 },
+  });
+  assert.doesNotMatch(JSON.stringify(rig.logs), /zai:|glm-5\.4/);
+  const control = await rig.send(request());
+  assert.equal(control.status, 200);
+  await control.text();
+  assert.deepEqual(rig.reads, [KEY_ENV]);
+  assert.equal(rig.calls.length, 1);
+  assert.partialDeepStrictEqual(rig.logs.filter(log => log.event === "request_complete").at(-1), {
+    fields: { route: "zai:messages:glm-5.4", model: MODEL, status: 200 },
+  });
 });
 
 it("reports closed error decisions from HTTP, JSON and SSE without leaking upstream text", async t => {
   const envelope = { type: "error", error: { code: "1308", message: KEY, next_flush_time: "FAKE-ZAI-PRIVATE-TIME" } };
+  const togetherToken = "fixture_together_key_123";
+  const otherCalls: string[] = [];
   let path = 0;
   const rig = await start(t, {}, { [KEY_ENV]: KEY }, async () => {
     const number = path++;
     if (number < 2) return new Response(JSON.stringify(envelope), { status: number === 0 ? 429 : 200, headers: jsonHeaders });
     return new Response(messageFrames([nativeEvents()[0] ?? {}, envelope]).join(""), { headers: sseHeaders });
+  }, { providers: { together: {} } }, {
+    providerDeps: { together: { env: { TOGETHER_API_KEY: togetherToken }, platform: "linux", setTimer: () => () => {},
+      exec: async () => assert.fail("Unexpected Together exec") } },
+    fetchImpl: async url => { otherCalls.push(String(url)); return new Response("fixture", { status: 500 }); },
   });
+  const bearer = "Bearer FAKE-ZAI-CLIENT-BEARER";
   for (const stream of [true, true, false, true]) {
-    const response = await rig.send(request(MODEL, stream));
+    const response = await rig.send(request(MODEL, stream), "/v1/messages", { ...jsonHeaders, authorization: bearer });
     assert.equal(response.status, path === 4 ? 200 : 429);
     assert.equal(response.headers.get("x-should-retry"), path === 4 ? null : "false");
     const body = await response.text();
-    assert.match(body, /You reached a Z\.ai plan usage limit/);
+    const expected = { type: "error", error: { type: "rate_limit_error",
+      message: "You reached a Z.ai plan usage limit. Check your plan for the reset time." } };
+    if (path === 4) assert.ok(body.includes(`event: error\ndata: ${JSON.stringify(expected)}\n\n`));
+    else assert.deepEqual(JSON.parse(body), expected);
     assert.doesNotMatch(body, /FAKE-ZAI-/);
   }
   assert.deepEqual(rig.logs.filter(log => log.event.startsWith("zai_")).map(({ event, fields }) => [event, fields]),
     Array.from({ length: 4 }, () => ["zai_plan_limit", { errorCode: "1308" }]));
   assert.doesNotMatch(JSON.stringify(rig.logs), /FAKE-ZAI-/);
+  assert.deepEqual(otherCalls, []);
   assert.equal(rig.anthropic.requests.length, 0);
+  assert.deepEqual(rig.calls.map(call => new Headers(call.init?.headers).get("authorization")), Array(4).fill(`Bearer ${KEY}`));
+  assert.ok(rig.calls.every(call => !String(call.init?.body).includes(bearer)));
+  const anthropicBody = JSON.stringify({ model: "claude-sonnet-4-6", messages: [{ role: "user", content: "fixture control" }] });
+  const control = await rig.send(anthropicBody, "/v1/messages", { ...jsonHeaders, authorization: bearer });
+  assert.equal(await control.text(), "Anthropic fixture");
+  assert.equal(rig.anthropic.requests.length, 1);
+  const forwarded = rig.anthropic.requests[0];
+  assert.ok(forwarded);
+  assert.equal(forwarded.headers.authorization, bearer);
+  assert.equal(forwarded.body.toString(), anthropicBody);
+  assert.equal(JSON.stringify(forwarded.rawHeaders).includes(KEY), false);
+  assert.equal(forwarded.body.includes(KEY), false);
+  const together = await rig.send(request("together:fixture/explicit-route", false));
+  await together.text();
+  assert.equal(otherCalls.length, 1);
 });
 
 for (const [end, status, retry, type, message] of [
@@ -237,12 +399,16 @@ it("folds upstream SSE, maps family names to wire IDs and counts tokens locally"
     assert.partialDeepStrictEqual(await response.json(), { model: wire, content: [{ type: "text", text: "Z.ai fixture answer" }] });
     assert.partialDeepStrictEqual(JSON.parse(String(rig.calls.at(-1)?.init?.body)), { model: wire, stream: true });
   }
+  const control = await rig.send(request("claude-sonnet-4-6"), "/v1/messages/count_tokens");
+  assert.equal(await control.text(), "Anthropic fixture");
+  assert.equal(rig.anthropic.requests.length, 1);
   const count = await rig.send(request(), "/v1/messages/count_tokens");
   assert.equal(count.status, 200);
   const tokens: unknown = await count.json();
   assert.ok(tokens !== null && typeof tokens === "object" && "input_tokens" in tokens &&
     typeof tokens.input_tokens === "number" && tokens.input_tokens > 0);
   assert.equal(rig.calls.length, 3);
+  assert.equal(rig.anthropic.requests.length, 1);
 });
 
 it("replays the Z.ai tool turn with only its server-side thinking", async t => {
@@ -259,11 +425,18 @@ it("replays the Z.ai tool turn with only its server-side thinking", async t => {
   assert.match(text, /"index":0,"content_block":\{"type":"tool_use","id":"toolu_fixture"/);
   assert.doesNotMatch(text, /FAKE-ZAI-SERVER-THOUGHT|FAKE-ZAI-SIGNATURE/);
   const response = await rig.send(request("zai:glm", false, { messages: [ask, {
-    role: "assistant", content: [{ ...hidden, thinking: "FAKE-ZAI-CLIENT-THOUGHT" }, tool],
+    role: "assistant", content: [
+      { ...hidden, thinking: "FAKE-ZAI-CLIENT-THOUGHT-FIRST" },
+      { type: "text", text: "I will read the file" },
+      { type: "redacted_thinking", data: "FAKE-ZAI-CLIENT-REDACTED" },
+      tool,
+      { ...hidden, thinking: "FAKE-ZAI-CLIENT-THOUGHT-LAST" },
+    ],
   }, result] }));
   assert.equal(response.status, 200);
   await response.text();
-  assert.deepEqual(JSON.parse(String(rig.calls[1]?.init?.body)).messages, [ask, { role: "assistant", content: [hidden, tool] }, result]);
+  assert.deepEqual(JSON.parse(String(rig.calls[1]?.init?.body)).messages,
+    [ask, { role: "assistant", content: [hidden, { type: "text", text: "I will read the file" }, tool] }, result]);
 });
 
 it("does not replay Z.ai thinking when its cache entry exceeds the byte limit", async t => {
@@ -429,27 +602,84 @@ it("closes the upstream stream after the client cancels", async t => {
 
 const configInput = (data: Record<string, unknown>) => ({ configPath: "fixture", env: {}, readFile: () => JSON.stringify(data) });
 
+const useReload = async (t: TestContext, initial: object, providerDeps: ProviderDeps) => {
+  const home = await mkdtemp(join(tmpdir(), "zai-reload-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const path = join(home, "config.json");
+  let now = 0;
+  const lines: string[] = [];
+  const write = (data: object) => writeFile(path, JSON.stringify(data), { mode: 0o600 });
+  const start = () => startSubswitch({}, { providerDeps,
+    logger: { log: (level, event, fields) => lines.push(renderLogLine(level, event, fields)) },
+    reload: { clock: { monotonic: () => now }, source: { paths: [path], load: parse => parse({
+      configPath: path, globalConfigPath: false, env: {}, cwd: home, homeDir: home,
+    }) } },
+  });
+  const send = (relay: Awaited<ReturnType<typeof start>>, route = "/v1/messages") =>
+    fetch(relay.url + route, { method: "POST", headers: jsonHeaders, body: request(MODEL, false), signal: AbortSignal.timeout(3000) });
+  const reload = async (data: object) => { await write(data); now += 1000; };
+  await write(initial);
+  const relay = await start();
+  t.after(() => relay.close());
+  return { relay, send, start, reload, lines };
+};
+
+it("turns Z.ai on and off on reload but uses a new key only after restart", async t => {
+  const recorded = liveZai(KEY);
+  const rig = await useReload(t, {}, { zai: recorded.zai });
+  const on = { providers: { zai: {} } };
+  const verify = async (relay: typeof rig.relay, enabled: boolean) => {
+    const res = await rig.send(relay);
+    assert.equal(res.status, enabled ? 200 : 400);
+    assert.match(await res.text(), enabled ? /Z\.ai fixture answer/ : /Z\.ai is not turned on\./);
+  };
+  await verify(rig.relay, false);
+  assert.deepEqual(recorded.reads, []);
+  await rig.reload(on);
+  await verify(rig.relay, true);
+  recorded.setKey(keys.secondary);
+  await rig.reload({ providers: { zai: { requestTimeoutMs: 1000 } } });
+  await verify(rig.relay, true);
+  await rig.reload({});
+  await verify(rig.relay, false);
+  await rig.reload(on);
+  await verify(rig.relay, true);
+  assert.deepEqual(recorded.sends.map(call => call.bearer), Array(3).fill(`Bearer ${KEY}`));
+  assert.deepEqual(recorded.reads, [KEY_ENV]);
+  await rig.relay.close();
+  const restarted = await rig.start();
+  t.after(() => restarted.close());
+  await verify(restarted, true);
+  assert.equal(recorded.sends.at(-1)?.bearer, `Bearer ${keys.secondary}`);
+  assert.deepEqual(recorded.reads, [KEY_ENV, KEY_ENV]);
+  assert.deepEqual(recorded.execs, []);
+});
+
 it("refuses live loopback and Z.ai auth fallback reloads and preserves the active snapshot", async t => {
-  const initial = loadConfig(configInput({ providers: { zai: {} } }));
-  assert.ok(initial.ok);
-  const calls: string[] = [];
-  const built = buildDeps(initial.value.config, { log() {} }, { providerDeps: refusingProviderDeps(calls) });
-  assert.ok(built.ok);
-  t.after(() => built.value.shutdownProviders());
-  const previous = built.value.initialSnapshot;
+  const recorded = liveZai(KEY);
+  const start = { providers: { zai: {} } };
+  const rig = await useReload(t, start, { zai: recorded.zai });
+  const baseline = await rig.send(rig.relay, "/v1/messages/count_tokens");
+  assert.equal(baseline.status, 200);
+  const tokens: unknown = await baseline.json();
   for (const [data, reason] of [
     [{ providers: { zai: { baseUrl: BASE_URL } } }, "host"],
     [{ authFallbacks: { "zai:glm": { claudeModel: "sonnet" } } }, "schema"],
     [{ authFallbacks: { "zai:unknown-fixture": { claudeModel: "sonnet" } } }, "schema"],
   ] as const) {
-    const candidate = loadConfigCandidate(configInput(data));
-    assert.ok(candidate.ok);
-    assert.deepEqual(built.value.buildReloadSnapshot(candidate.value, initial.value, previous), { ok: false, error: reason });
+    await rig.reload(data);
+    const res = await rig.send(rig.relay, "/v1/messages/count_tokens");
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), tokens);
+    assert.equal(rig.lines.filter(line => line.includes("event=config_reload_rejected")).at(-1),
+      `level=warn event=config_reload_rejected reason=${reason}`);
   }
-  const unchanged = built.value.buildReloadSnapshot(initial.value, initial.value, previous);
-  assert.ok(unchanged.ok);
-  assert.equal(unchanged.value.providers.zai, previous.providers.zai);
-  assert.deepEqual(calls, []);
+  assert.deepEqual([recorded.reads, recorded.execs, recorded.sends], [[], [], []]);
+  const res = await rig.send(rig.relay);
+  assert.equal(res.status, 200);
+  assert.match(await res.text(), /Z\.ai fixture answer/);
+  assert.deepEqual(recorded.reads, [KEY_ENV]);
+  assert.deepEqual(recorded.sends, [{ url: "https://api.z.ai/api/anthropic/v1/messages", bearer: `Bearer ${KEY}` }]);
 });
 
 it("keeps transient and non-retry headers local to concurrent folded replies", async t => {
@@ -521,10 +751,16 @@ it("does not send a Codex client request to the Z.ai leg", async t => {
 });
 
 it("does not install an auth fallback for Z.ai even with an unvalidated in-memory entry", async t => {
-  const result = loadConfigCandidate(configInput({ providers: { zai: {} }, authFallbacks: { "zai:glm": { claudeModel: "sonnet" } } }));
+  const fallbacks = { "zai:glm": { claudeModel: "sonnet" },
+    "zai:unknown-fixture": { claudeModel: "sonnet" }, "together:fixture/model": { claudeModel: "sonnet" } };
+  const result = loadConfigCandidate(configInput({ providers: { zai: {}, together: {} }, authFallbacks: fallbacks }));
   assert.ok(result.ok);
+  assert.deepEqual(result.value.config.authFallbacks, fallbacks);
   const deps = buildDeps(result.value.config, { log() {} }, { providerDeps: refusingProviderDeps([]) });
   assert.ok(deps.ok);
   t.after(() => deps.value.shutdownProviders());
-  assert.equal(deps.value.initialSnapshot.authFallbacks.get("zai:glm"), undefined);
+  const table = deps.value.initialSnapshot.authFallbacks;
+  assert.equal(table.get("zai:glm"), undefined);
+  assert.equal(table.get("zai:unknown-fixture"), undefined);
+  assert.ok(table.get("together:fixture/model"));
 });

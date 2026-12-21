@@ -31,10 +31,13 @@ export interface FakeUpstream {
   close(): Promise<void>;
 }
 
-export const startFakeUpstream = async (handler: UpstreamHandler): Promise<FakeUpstream> => {
+export const startFakeUpstream = async (
+  handler: UpstreamHandler, onFirstBytes?: () => void,
+): Promise<FakeUpstream> => {
   const requests: RecordedRequest[] = [];
   let connectionCount = 0;
   const server = http.createServer((req, res) => {
+    if (onFirstBytes !== undefined) req.once("data", onFirstBytes);
     const chunks: Buffer[] = [];
     req.on("data", (chunk: Buffer) => chunks.push(chunk));
     req.on("end", () => {

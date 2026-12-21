@@ -66,8 +66,11 @@ it("keeps each shared instance open until the last generation releases it", asyn
 
 it("keeps a Z.ai instance until the last holder releases it after the route turns off", async () => {
   const { events, lifecycle, spec, together } = fixture();
+  const before = value(lifecycle.replace({ together }));
+  assert.equal(before.providers.zai, undefined);
   const first = value(lifecycle.replace({ together, zai: spec(1) }));
   assert.ok(first.providers.zai);
+  assert.equal(first.providers.together, before.providers.together);
   const release = first.acquire();
   const unchanged = value(lifecycle.replace({ together, zai: spec(1) }));
   assert.equal(unchanged.providers.zai, first.providers.zai);

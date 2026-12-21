@@ -376,9 +376,9 @@ describe("authFallbacks config", () => {
   it("refuses known and unknown Z.ai fallback sources without echoing the source names", () => {
     for (const name of ["zai:glm", "zai:private-fixture-name"]) {
       const result = loadSelected({ terra: entry, [name]: entry });
-      assert.ok(!result.ok);
-      assert.match(result.error.message, /authFallbacks entry 2: this source can not be an auth fallback source/);
-      assert.ok(!result.error.message.includes(name));
+      assert.deepEqual(result, { ok: false, error: { kind: "translate", reason: "schema",
+        message: `invalid config: authFallbacks entry 2: this source can not be an auth fallback source (sources: ${selectedPath})`,
+      } });
     }
   });
 
