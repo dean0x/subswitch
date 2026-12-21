@@ -236,15 +236,22 @@ const legFixture = async (t: TestContext, scenario: Parameters<typeof fakeAgy>[1
     limits?: Partial<import("../../src/config.js").Config["providers"]["agy"]>; failStart?: boolean } = {}) => {
   const dir = await mkdtemp(join(tmpdir(), "subswitch-agy-wire-"));
   const signals: NodeJS.Signals[] = [];
-  const fake = fakeAgy(dir, { ...scenario, observeStop: (signal) => signals.push(signal) });
+  const spawns = t.mock.fn(scenario?.observeSpawn);
+  const fake = fakeAgy(dir, { ...scenario, observeSpawn: spawns, observeStop: (signal) => signals.push(signal) });
   const loaded = loadConfig({ configPath: "/fixture/config.json", env: {}, readFile: () => "{}" });
   assert.ok(loaded.ok);
   const logs: string[] = [];
   const logger = { log: (_level: string, event: string) => { logs.push(event); } };
   const mcp = createAgyMcp();
   let handler: ProviderHandler | undefined;
+  const bridgePosts = new Set<ServerResponse>();
   const relay = createServer(async (req, res) => {
-    if (req.url === "/__subswitch/agy/mcp") { await mcp.handle(req, res); return; }
+    if (req.url === "/__subswitch/agy/mcp") {
+      if (req.method === "POST") bridgePosts.add(res);
+      try { await mcp.handle(req, res); }
+      finally { bridgePosts.delete(res); }
+      return;
+    }
     const chunks: Buffer[] = [];
     for await (const chunk of req) if (Buffer.isBuffer(chunk)) chunks.push(chunk);
     const bytes = Buffer.concat(chunks);
@@ -284,7 +291,7 @@ const legFixture = async (t: TestContext, scenario: Parameters<typeof fakeAgy>[1
     pingIntervalMs: 15, logger });
   const post = (body: object, suffix = "") => fetch(`http://127.0.0.1:${port}/v1/messages${suffix}`,
     { method: "POST", body: JSON.stringify(body), signal: AbortSignal.timeout(3000) });
-  return { post, logs, signals, close: () => handler?.close?.(), usagePath: join(dir, "agy-usage", String(port)), dir,
+  return { post, logs, signals, spawns, bridgePosts, close: () => handler?.close?.(), usagePath: join(dir, "agy-usage", String(port)), dir,
     trace: () => readFile(join(dir, "trace.jsonl"), "utf8"), files: () => readdir(dir) };
 };
 
@@ -323,11 +330,13 @@ it("returns a normal non-stream message with the estimated counts and a local to
   assert.partialDeepStrictEqual(JSON.parse(await readFile(join(fixture.usagePath, files[0] ?? ""), "utf8")), { source: "estimate" });
 });
 
-it("refuses an unsafe workspace before any version or ACP start", async (t) => {
+it("refuses a writable workspace before any version or ACP start", async (t) => {
   const fixture = await legFixture(t, {}, { breakWorkspace: true });
   const reply = await fixture.post(agyRequest());
   assert.equal(reply.status, 503);
   assert.equal(reply.headers.get("x-should-retry"), "false");
+  assert.match(await reply.text(), /could not set up the required agy tool controls/);
+  assert.equal(fixture.spawns.mock.callCount(), 0);
   assert.deepEqual(await readdir(fixture.dir), ["agy"]);
 });
 
@@ -350,6 +359,9 @@ it("refuses an unbound bridge before any version or ACP start", async (t) => {
   const fixture = await legFixture(t, {}, { breakBridge: true });
   const reply = await fixture.post(agyRequest());
   assert.equal(reply.status, 503);
+  assert.equal(reply.headers.get("x-should-retry"), "false");
+  assert.match(await reply.text(), /could not set up the required agy tool controls/);
+  assert.equal(fixture.spawns.mock.callCount(), 0);
   assert.deepEqual(await readdir(fixture.dir), ["agy"]);
 });
 
@@ -546,14 +558,16 @@ const until = async (predicate: () => boolean | Promise<boolean>) => {
   assert.fail("Expected fake relay state did not arrive");
 };
 
-for (const via of ["mcp", "prompt", "update"] as const) {
-  it(`stops a held call after agy cancels by ${via} and refuses its next result`, async (t) => {
+for (const via of ["mcp", "prompt", "cancelled", "failed"] as const) {
+  it(`stops a held call after the agy ${via} event and refuses its next result`, async (t) => {
     const ready = new AbortController();
     const fixture = await legFixture(t, { prompts: [[{ kind: "mcp", tools: ["Read"], cancelHeld: { ready: ready.signal, via } }]] },
       { limits: { toolCallWindowMs: 15 } });
     const opening = toolOpening();
     const call = await held(await fixture.post(opening));
     assert.deepEqual(fixture.signals, []);
+    assert.equal(fixture.bridgePosts.size, 1);
+    for (const post of fixture.bridgePosts) assert.equal(post.writableEnded || post.destroyed, false);
     ready.abort();
     await until(() => fixture.signals.length > 0);
     assert.deepEqual(fixture.signals, ["SIGTERM"]);

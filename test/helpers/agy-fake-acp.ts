@@ -20,7 +20,7 @@ type Action =
   | { readonly kind: "built-in"; readonly tool: string; readonly id: string; readonly outcome?: HookOutcome; readonly refusal?: boolean }
   | { readonly kind: "mcp"; readonly tools: readonly string[]; readonly duplicate?: "parallel" | "after";
       readonly keepSession?: boolean; readonly lost?: boolean; readonly sessions?: 1 | 2; readonly lateTools?: readonly string[]; readonly whileHeld?: ObjectBody;
-      readonly cancelHeld?: { readonly ready: AbortSignal; readonly via: "mcp" | "prompt" | "update" } }
+      readonly cancelHeld?: { readonly ready: AbortSignal; readonly via: "mcp" | "prompt" | "cancelled" | "failed" } }
   | { readonly kind: "cwd-write" }
   | { readonly kind: "stderr"; readonly text: string }
   | { readonly kind: "evidence"; readonly decision: "allow" | "deny"; readonly tool: string }
@@ -277,7 +277,7 @@ const acpPeer = async (child: FakeChild, cwd: string, scenario: FakeAgyScenario,
                   if (mcp.cancel === undefined) throw new Error(marker);
                   await mcp.cancel(0);
                 } else if (via === "prompt") child.send({ id, result: { stopReason: "cancelled" } });
-                else update({ sessionUpdate: "tool_call_update", toolCallId: "fake-bridge-call", status: "cancelled",
+                else update({ sessionUpdate: "tool_call_update", toolCallId: "fake-bridge-call", status: via,
                   rawInput: { toolName: `mcp_${object(servers[0])?.name}_${a.tools[0]}` } });
               };
               await Promise.all([calls, cancel()]);
