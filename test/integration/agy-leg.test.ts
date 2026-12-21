@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
-import { IncomingMessage, ServerResponse } from "node:http";
+import { chmod, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { createServer, IncomingMessage, ServerResponse } from "node:http";
 import { Socket, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { it } from "node:test";
+import { it, type TestContext } from "node:test";
 import { createAgyAcp } from "../../src/agy-acp.js";
-import type { AgyMcpTurn } from "../../src/agy-mcp.js";
+import { AGY_CONTROL_MATRIX } from "../../src/agy-controls.js";
+import { createAgyLeg } from "../../src/agy-leg.js";
+import { createAgyMcp, type AgyMcpTurn } from "../../src/agy-mcp.js";
+import { prepareAgyWorkspaces } from "../../src/agy-workspace.js";
 import { loadConfig } from "../../src/config.js";
-import { ok } from "../../src/result.js";
+import type { ProviderHandler } from "../../src/provider-handler.js";
+import { err, ok } from "../../src/result.js";
 import { createProxyServer, listenServer } from "../../src/server.js";
 import { fakeAgy } from "../helpers/agy-fake-acp.js";
 import { buildTestDeps } from "../helpers/server-deps.js";
@@ -107,4 +111,146 @@ it("exchanges a tool result over the relay bridge with the fake ACP peer", async
   const trace = await readFile(join(dir, "trace.jsonl"), "utf8");
   assert.ok(trace.includes('"value":"REDACTED"'));
   assert.ok(binding.value.server.headers.every(({ value }) => !trace.includes(value)));
+});
+
+const agyRequest = (text = "hello", stream = true) => ({ model: "agy:neon", max_tokens: 100, stream,
+  messages: [{ role: "user", content: text }] });
+
+const legFixture = async (t: TestContext, scenario: Parameters<typeof fakeAgy>[1],
+  options: { breakWorkspace?: boolean; breakBridge?: boolean; idleMs?: number } = {}) => {
+  const dir = await mkdtemp(join(tmpdir(), "subswitch-agy-wire-"));
+  const fake = fakeAgy(dir, scenario);
+  const loaded = loadConfig({ configPath: "/fixture/config.json", env: {}, readFile: () => "{}" });
+  assert.ok(loaded.ok);
+  const logs: string[] = [];
+  const logger = { log: (_level: string, event: string) => { logs.push(event); } };
+  const mcp = createAgyMcp();
+  let handler: ProviderHandler | undefined;
+  const relay = createServer(async (req, res) => {
+    if (req.url === "/__subswitch/agy/mcp") { await mcp.handle(req, res); return; }
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) if (Buffer.isBuffer(chunk)) chunks.push(chunk);
+    const bytes = Buffer.concat(chunks);
+    if (handler === undefined) { res.writeHead(501).end(); return; }
+    if (req.url === "/v1/messages/count_tokens") handler.handleCountTokens(req, res, bytes);
+    else await handler.handleMessages(req, res, bytes, JSON.parse(bytes.toString("utf8")), "neon");
+  });
+  t.after(async () => {
+    await handler?.close?.();
+    mcp.close();
+    fake.stop();
+    relay.closeAllConnections();
+    await new Promise<void>((resolve) => relay.close(() => resolve()));
+    await rm(dir, { recursive: true });
+  });
+  assert.ok((await listenServer(relay, 0, "127.0.0.1")).ok);
+  const { port } = relay.address() as AddressInfo;
+  const prepared = await prepareAgyWorkspaces(dir, port, { entryPath: "/mock/hook.js", nodePath: "/mock/node",
+    fileFs: { uid: 100, realpath: (path) => path, checkExecutable: () => {},
+      lstat: (path) => ({ uid: 100, mode: 0o755, isFile: () => path === "/mock/hook.js" || path === "/mock/node",
+        isDirectory: () => path === "/" || path === "/mock" }) } });
+  assert.ok(prepared.ok);
+  const workspaces = prepared.value;
+  const broken = { ...workspaces, create: async () => { const item = await workspaces.create();
+    if (item.ok) await chmod(item.value.cwd, 0o700);
+    return item;
+  } };
+  handler = createAgyLeg({ runner: fake.runner, workspaces: options.breakWorkspace ? broken : workspaces,
+    mcp: options.breakBridge ? { bind: () => err("controls_unavailable") } : mcp,
+    port, stateDir: dir, provider: { ...loaded.value.config.providers.agy, streamIdleTimeoutMs: options.idleMs ?? 300_000 },
+    pingIntervalMs: 15, logger });
+  const post = (body: object, suffix = "") => fetch(`http://127.0.0.1:${port}/v1/messages${suffix}`,
+    { method: "POST", body: JSON.stringify(body), signal: AbortSignal.timeout(3000) });
+  return { post, logs, close: () => handler?.close?.(), usagePath: join(dir, "agy-usage", String(port)), dir };
+};
+
+it("streams only text and pings, sends per-turn usage, and records one line per prompt", async (t) => {
+  const fixture = await legFixture(t, { prompts: [[{ kind: "update", update: { sessionUpdate: "usage_update", inputTokens: 12, outputTokens: 0 } },
+    { kind: "text", deltas: ["answer"], intervalMs: 80 }]], usage: { inputTokens: 12, outputTokens: 3, opaque: "FAKE-AGY" } });
+  const reply = await fixture.post(agyRequest());
+  assert.equal(reply.status, 200);
+  const wire = await reply.text();
+  assert.match(wire, /event: ping/);
+  assert.match(wire, /"id":"msg_agy_[a-f0-9-]+"/);
+  assert.match(wire, /"usage":\{"input_tokens":12,"output_tokens":0\}/);
+  assert.match(wire, /"text":"answer"/);
+  assert.match(wire, /"usage":\{"input_tokens":12,"output_tokens":3\}/);
+  assert.doesNotMatch(wire, /FAKE-AGY/);
+  await fixture.close();
+  const files = await readdir(fixture.usagePath);
+  assert.equal(files.length, 1);
+  const data = (await readFile(join(fixture.usagePath, files[0] ?? ""), "utf8")).trim();
+  assert.partialDeepStrictEqual(JSON.parse(data), { inputTokens: 12, outputTokens: 3, source: "acp", outcome: "end_turn" });
+  assert.doesNotMatch(data, /FAKE-AGY/);
+});
+
+it("returns a normal non-stream message with the estimated counts and a local token count", async (t) => {
+  const fixture = await legFixture(t, { prompts: [[{ kind: "text", deltas: ["12345678"] }]] });
+  const count = await fixture.post(agyRequest(), "/count_tokens");
+  assert.deepEqual(await count.json(), { input_tokens: Math.ceil(Buffer.byteLength(JSON.stringify(agyRequest())) / 4) });
+  assert.deepEqual(await readdir(fixture.dir), ["agy"]);
+  const reply = await fixture.post(agyRequest("hello", false));
+  assert.equal(reply.status, 200);
+  assert.partialDeepStrictEqual(await reply.json(), { content: [{ type: "text", text: "12345678" }], stop_reason: "end_turn",
+    usage: { output_tokens: 2 } });
+  await fixture.close();
+  const files = await readdir(fixture.usagePath);
+  assert.equal(files.length, 1);
+  assert.partialDeepStrictEqual(JSON.parse(await readFile(join(fixture.usagePath, files[0] ?? ""), "utf8")), { source: "estimate" });
+});
+
+it("refuses an unsafe workspace before any version or ACP start", async (t) => {
+  const fixture = await legFixture(t, {}, { breakWorkspace: true });
+  const reply = await fixture.post(agyRequest());
+  assert.equal(reply.status, 503);
+  assert.equal(reply.headers.get("x-should-retry"), "false");
+  assert.deepEqual(await readdir(fixture.dir), ["agy"]);
+});
+
+it("renders a fixed error once after pings without exposing tool metadata", async (t) => {
+  const fixture = await legFixture(t, { prompts: [[{ kind: "wait", ms: 80 }, { kind: "update", update: {
+    sessionUpdate: "tool_call", title: "FAKE-AGY", rawInput: { toolName: "search_web", marker: "FAKE-AGY" }, toolCallId: "FAKE-AGY",
+  } }]] });
+  const reply = await fixture.post(agyRequest());
+  const wire = await reply.text();
+  assert.equal(reply.status, 200);
+  assert.match(wire, /event: ping/);
+  assert.equal(wire.match(/event: error/g)?.length, 1);
+  assert.match(wire, /Subswitch stopped the turn because agy reported a tool call outside the allowed set/);
+  assert.doesNotMatch(wire, /FAKE-AGY|message_stop/);
+  await fixture.close();
+  assert.ok(fixture.logs.includes("agy_prevention_unknown"));
+});
+
+it("refuses an unbound bridge before any version or ACP start", async (t) => {
+  const fixture = await legFixture(t, {}, { breakBridge: true });
+  const reply = await fixture.post(agyRequest());
+  assert.equal(reply.status, 503);
+  assert.deepEqual(await readdir(fixture.dir), ["agy"]);
+});
+
+it("keeps all matrix status values unknown", () => {
+  assert.deepEqual(AGY_CONTROL_MATRIX.map(({ id, status }) => `${id}:${status}`),
+    ["A:unknown", "B:unknown", "C:unknown", "D:unknown", "E:unknown", "F:unknown", "G:unknown"]);
+});
+
+it("uses the fixed agy error before headers and never copies the untrusted error", async (t) => {
+  const fixture = await legFixture(t, { prompts: [[{ kind: "error" }]] });
+  const reply = await fixture.post(agyRequest("hello", false));
+  assert.equal(reply.status, 502);
+  assert.equal(reply.headers.get("x-should-retry"), "false");
+  assert.deepEqual(await reply.json(), { type: "error", error: { type: "api_error", message: "agy ended the turn with an error." } });
+});
+
+it("does not forward thought or plan content and ends an idle stream with one error", async (t) => {
+  const fixture = await legFixture(t, { prompts: [[{ kind: "update", update: { sessionUpdate: "agent_thought_chunk",
+    content: { type: "text", text: "FAKE-AGY" } } }, { kind: "update", update: { sessionUpdate: "plan", entries: ["FAKE-AGY"] } },
+  { kind: "wait", ms: 120 }]] }, { idleMs: 65 });
+  const reply = await fixture.post(agyRequest());
+  assert.equal(reply.status, 200);
+  const wire = await reply.text();
+  assert.match(wire, /event: ping/);
+  assert.equal(wire.match(/event: error/g)?.length, 1);
+  assert.match(wire, /agy did not send an update before the stream idle limit/);
+  assert.doesNotMatch(wire, /FAKE-AGY|message_stop/);
 });

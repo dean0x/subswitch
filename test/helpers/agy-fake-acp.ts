@@ -22,6 +22,7 @@ type Action =
       readonly lost?: boolean; readonly sessions?: 1 | 2; readonly lateTools?: readonly string[]; readonly whileHeld?: ObjectBody }
   | { readonly kind: "cwd-write" }
   | { readonly kind: "raw"; readonly line: string }
+  | { readonly kind: "error" }
   | { readonly kind: "wait"; readonly ms: number };
 
 export interface FakeAgyScenario {
@@ -177,6 +178,7 @@ const acpPeer = async (child: FakeChild, cwd: string, scenario: FakeAgyScenario,
         case "update": update(a.update); break;
         case "request": child.send({ id: `agy-${++seq}`, method: a.method, params: a.params }); break;
         case "raw": child.stdout.write(`${a.line}\n`); break;
+        case "error": child.send({ id, error: { code: -32603, message: marker } }); return;
         case "wait": await delay(a.ms, undefined, { signal: turnSignal }); break;
         case "cwd-write": {
           let result = "OK";

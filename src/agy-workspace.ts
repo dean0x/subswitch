@@ -4,6 +4,8 @@ import { lstat, mkdir, open, opendir, realpath, rm } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { AGY_HOOK_CONTRACT } from "./agy-contract.js";
+import type { AgyHookEvidence } from "./agy-controls.js";
+import { object } from "./plain-object.js";
 import { resolveTrustedCliFile, type CliBinaryFs } from "./cursor-runner.js";
 import { err, ok, type Result } from "./result.js";
 import { isPrivateFolder } from "./routing/state-dir.js";
@@ -38,6 +40,7 @@ const unsafe = refuse("workspace_unsafe");
 export interface AgyWorkspaces {
   readonly create: () => Promise<Result<AgyWorkspace, Fault>>;
   readonly check: (workspace: AgyWorkspace) => Promise<Result<void, Fault>>;
+  readonly readEvidence: (workspace: AgyWorkspace) => Promise<AgyHookEvidence>;
   readonly remove: (workspace: AgyWorkspace) => Promise<Result<void, Fault>>;
 }
 
@@ -237,6 +240,35 @@ export const prepareAgyWorkspaces = async (
           || !folderMode(await lstat(evidence), 0o700)) return unsafe;
         return await checkHookConfig(config, info.config);
       } catch { return unsafe; }
+    },
+    readEvidence: async (workspace) => {
+      const info = owned.get(workspace);
+      if (info === undefined) return "no_deny_record";
+      const { evidence, evidencePath } = pathsFor(info.root);
+      const limit = 64 * 1024;
+      try {
+        if (!await privateParents() || !folderMode(await lstat(info.root), 0o700)
+          || !folderMode(await lstat(evidence), 0o700)) return "no_deny_record";
+        const file = await open(evidencePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        try {
+          const stat = await file.stat();
+          if (!stat.isFile() || stat.uid !== process.getuid?.() || mode(stat) !== 0o600 || stat.nlink !== 1 || stat.size > limit) return "no_deny_record";
+          const buf = Buffer.alloc(limit + 1);
+          const { bytesRead } = await file.read(buf, 0, buf.length, 0);
+          if (bytesRead !== stat.size || !sameFile(stat, await file.stat())) return "no_deny_record";
+          const lines = buf.toString("utf8", 0, bytesRead).split("\n");
+          // The final piece may be a partial line. Only complete records count.
+          lines.pop();
+          for (const line of lines) {
+            try {
+              const row: unknown = JSON.parse(line);
+              const data = object(row);
+              if (data?.decision === "deny" && typeof data.tool === "string" && /^[A-Za-z0-9_.-]{0,64}$/u.test(data.tool)) return "deny_present";
+            } catch { /* Malformed local evidence cannot prove a refusal. */ }
+          }
+        } finally { await file.close(); }
+      } catch { /* Evidence is optional; it never changes the stop. */ }
+      return "no_deny_record";
     },
     remove: async (workspace) => {
       const info = owned.get(workspace);

@@ -1,0 +1,204 @@
+import { randomUUID } from "node:crypto";
+import type { ServerResponse } from "node:http";
+import { createAgyAcp } from "./agy-acp.js";
+import type { AgyHookEvidence, AgyPrevention } from "./agy-controls.js";
+import { createAgyConversations, type AgyConversationDeps, type AgyConversationReply, type AgySession } from "./agy-conversation.js";
+import { AGY_ERRORS, type AgyErrorCode } from "./agy-errors.js";
+import type { AgyToolUse } from "./agy-history.js";
+import { object } from "./plain-object.js";
+import type { AgyMcp } from "./agy-mcp.js";
+import { isAgyBridgeName } from "./agy-rpc.js";
+import type { AgyProcess, AgyRunner } from "./agy-runner.js";
+import { AgyUsageRecorder, type AgyUsage } from "./agy-usage.js";
+import type { AgyWorkspaces } from "./agy-workspace.js";
+import { estimateTokens } from "./codex-request.js";
+import type { Config } from "./config.js";
+import { SYNTHESIZED_HEADER, SYNTHESIZED_MARKER, toAnthropicErrorBody, toAnthropicErrorSse } from "./errors.js";
+import type { Logger } from "./logger.js";
+import { AGY_EVENTS } from "./provider-events.js";
+import type { ProviderHandler } from "./provider-handler.js";
+import { respondJson } from "./provider-transport.js";
+import { err, ok } from "./result.js";
+
+interface AgyLegOptions {
+  readonly runner: Pick<AgyRunner, "start">;
+  readonly workspaces: AgyWorkspaces;
+  readonly mcp: Pick<AgyMcp, "bind">;
+  readonly provider: Config["providers"]["agy"];
+  readonly port: number;
+  readonly stateDir: string;
+  readonly pingIntervalMs: number;
+  readonly logger: Pick<Logger, "log">;
+  readonly onPrevention?: (result: AgyPrevention, hook: AgyHookEvidence) => void;
+}
+
+const unavailable = (res: ServerResponse): boolean => res.destroyed || res.writableEnded;
+const replyFailure = (res: ServerResponse, error: AgyErrorCode): void => {
+  if (unavailable(res)) return;
+  const { status, type, text, headers } = AGY_ERRORS[error];
+  if (res.headersSent) res.end(toAnthropicErrorSse(type, text));
+  else respondJson(res, status, toAnthropicErrorBody(type, text), headers);
+};
+
+const frame = (event: string, fields: object = {}): string => `event: ${event}\ndata: ${JSON.stringify({ type: event, ...fields })}\n\n`;
+const PING = frame("ping");
+const wireUsage = ({ inputTokens, outputTokens }: AgyUsage) => ({ input_tokens: inputTokens, output_tokens: outputTokens });
+type StopReason = "end_turn" | "max_tokens" | "tool_use" | "refusal";
+
+const createReply = (res: ServerResponse, model: string, stream: boolean, pingIntervalMs: number) => {
+  const controller = new AbortController();
+  const id = `msg_agy_${randomUUID()}`;
+  const message = { id, type: "message", role: "assistant", model } as const;
+  let resolve = (): void => {};
+  const done = new Promise<void>((complete) => { resolve = complete; });
+  let ping: ReturnType<typeof setInterval> | undefined;
+  let finished = false;
+  let started = false;
+  let textOpen = false;
+  let usage: AgyUsage = { inputTokens: 0, outputTokens: 0, source: "estimate" };
+  const parts: string[] = [];
+  const openStream = (): void => {
+    if (res.headersSent) return;
+    res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache",
+      [SYNTHESIZED_HEADER]: SYNTHESIZED_MARKER });
+    res.socket?.setNoDelay(true);
+  };
+  const finish = (): void => {
+    finished = true;
+    clearInterval(ping);
+    res.off("close", disconnect);
+    resolve();
+  };
+  const disconnect = (): void => { finish(); controller.abort(); };
+  if (unavailable(res)) disconnect();
+  else res.once("close", disconnect);
+  const write = (data: string): void => { if (!unavailable(res)) { openStream(); res.write(data); } };
+  // The conversation bounds text and the bridge bounds tool inputs. Skip pings behind a slow reader.
+  const startMessage = (): void => {
+    if (started) return;
+    started = true;
+    write(frame("message_start", { message: { ...message, content: [], stop_reason: null, stop_sequence: null,
+      usage: wireUsage({ ...usage, outputTokens: 0 }) } }));
+  };
+  const send = (stop_reason: StopReason, calls: readonly AgyToolUse[] = []): void => {
+    if (finished) return;
+    finish();
+    if (unavailable(res)) return;
+    if (!stream) {
+      const content = parts.length === 0 ? calls : [{ type: "text", text: parts.join("") }, ...calls];
+      respondJson(res, 200, JSON.stringify({ ...message, content, stop_reason, stop_sequence: null, usage: wireUsage(usage) }));
+      return;
+    }
+    startMessage();
+    if (textOpen) write(frame("content_block_stop", { index: 0 }));
+    for (const [offset, { id: toolId, name, input }] of calls.entries()) {
+      const index = offset + (textOpen ? 1 : 0);
+      write(frame("content_block_start", { index, content_block: { type: "tool_use", id: toolId, name, input: {} } }));
+      write(frame("content_block_delta", { index, delta: { type: "input_json_delta", partial_json: JSON.stringify(input) } }));
+      write(frame("content_block_stop", { index }));
+    }
+    write(frame("message_delta", { delta: { stop_reason, stop_sequence: null }, usage: wireUsage(usage) }));
+    res.end(frame("message_stop"));
+  };
+  const reply: AgyConversationReply = {
+    signal: controller.signal,
+    begin: (initial) => {
+      usage = initial;
+      if (stream && !finished) ping = setInterval(() => { if (!res.writableNeedDrain) write(PING); }, pingIntervalMs).unref();
+    },
+    usage: (sample) => { usage = sample; },
+    text: (text) => {
+      if (finished) return;
+      if (!stream) { parts.push(text); return; }
+      startMessage();
+      if (!textOpen) {
+        textOpen = true;
+        write(frame("content_block_start", { index: 0, content_block: { type: "text", text: "" } }));
+      }
+      write(frame("content_block_delta", { index: 0, delta: { type: "text_delta", text } }));
+    },
+    tools: (calls) => { send("tool_use", calls); },
+    end: ({ stopReason }) => { send(stopReason === "max_turn_requests" || stopReason === "cancelled" ? "end_turn" : stopReason); },
+    fail: (error) => { if (!finished) { finish(); replyFailure(res, error); } },
+  };
+  return { reply, done };
+};
+
+const startSession = (options: AgyLegOptions): AgyConversationDeps["start"] => async (context) => {
+  const { workspaces, runner, mcp, provider, port } = options;
+  const { signal } = context;
+  const created = await workspaces.create();
+  if (!created.ok) return err(created.error.code);
+  const workspace = created.value;
+  const remove = async (): Promise<void> => {
+    const removed = await workspaces.remove(workspace);
+    if (!removed.ok) options.logger.log("warn", AGY_EVENTS.controlsUnavailable);
+  };
+  const checked = await workspaces.check(workspace);
+  if (!checked.ok || !isAgyBridgeName(workspace.bridgeName) || !Number.isInteger(port) || port < 1 || port > 65_535) {
+    await remove();
+    return err("controls_unavailable");
+  }
+  if (signal.aborted) { await remove(); return err("relay_shutting_down"); }
+  // Reserve this binding before any child starts. Its lifetime belongs to that one start.
+  let settleLifetime = (_exit: Awaited<AgyProcess["exited"]>): void => {};
+  const exited: AgyProcess["exited"] = new Promise((resolve) => { settleLifetime = resolve; });
+  const binding = mcp.bind({ port, bridgeName: workspace.bridgeName, process: { exited }, conversationId: context.conversationId,
+    maxHeldCalls: provider.maxHeldCalls, holdTimeoutMs: provider.holdTimeoutMs, currentTurn: context.currentTurn });
+  if (!binding.ok) { await remove(); return binding; }
+  // The runner checks the version and the verified executable layout before it starts ACP.
+  const process = await runner.start(workspace.cwd, signal);
+  if (!process.ok) {
+    settleLifetime(err("start_failed"));
+    binding.value.revoke();
+    await remove();
+    return process;
+  }
+  const child = process.value;
+  void child.exited.then(settleLifetime);
+  const abort = (): void => { child.killGroup(); };
+  if (signal.aborted) abort();
+  else signal.addEventListener("abort", abort, { once: true });
+  let hookEvidence: AgyHookEvidence = "no_deny_record";
+  const stop: AgySession["stop"] = async (inspectEvidence = false) => {
+    child.killGroup();
+    binding.value.revoke();
+    await child.exited;
+    if (inspectEvidence) hookEvidence = await workspaces.readEvidence(workspace);
+    await remove();
+  };
+  try {
+    if (signal.aborted) { await stop(); return err("relay_shutting_down"); }
+    const { server } = binding.value;
+    const acp = createAgyAcp(child, { ...context, bridgeName: workspace.bridgeName, tools: context.permissionTools });
+    const opened = await acp.open({ cwd: workspace.cwd, server, model: context.model, timeoutMs: provider.startTimeoutMs });
+    if (!opened.ok) { await stop(); return opened; }
+    return ok({ bridgeName: workspace.bridgeName,
+      prompt: (text, timeoutMs) => acp.prompt([{ type: "text", text }], timeoutMs),
+      cancel: acp.cancel, stop, hookEvidence: () => hookEvidence });
+  } finally { signal.removeEventListener("abort", abort); }
+};
+
+export const createAgyLeg = (options: AgyLegOptions): ProviderHandler => {
+  const { provider, pingIntervalMs, logger, port, stateDir } = options;
+  const recorder = new AgyUsageRecorder(stateDir, port, logger);
+  const report = (error: AgyErrorCode): void => { logger.log("warn", AGY_ERRORS[error].event); };
+  const conversations = createAgyConversations(provider, {
+    start: startSession(options), report, recordUsage: (sample) => { recorder.record(sample); },
+    reportPrevention: (result, hook) => {
+      logger.log("warn", result === "refused_by_agy" ? AGY_EVENTS.refusedByAgy : AGY_EVENTS.preventionUnknown);
+      options.onPrevention?.(result, hook);
+    },
+  });
+  return {
+    handleMessages: async (_req, res, _raw, parsed, model) => {
+      const { reply, done } = createReply(res, model, object(parsed)?.stream === true, pingIntervalMs);
+      const admitted = conversations.submit(model, parsed, reply);
+      if (!admitted.ok) { report(admitted.error); reply.fail(admitted.error); }
+      await done;
+      return undefined;
+    },
+    handleCountTokens: (_req, res, raw) => { respondJson(res, 200, JSON.stringify({ input_tokens: estimateTokens(raw) })); },
+    close: async () => { await conversations.close(); await recorder.flush(); },
+  };
+};

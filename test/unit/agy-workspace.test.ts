@@ -123,3 +123,32 @@ it("refuses symlinked or non-private workspace parents and does not follow a sta
   assert.deepEqual(await prepareAgyWorkspaces(root, port, deps()), refusal("workspace_unsafe"));
   assert.deepEqual(await readdir(outside), []);
 });
+
+it("reads only complete bounded records from an owned evidence file", async (t) => {
+  const prepared = await prepareAgyWorkspaces(await rootFor(t), port, deps());
+  assert.ok(prepared.ok);
+  const created = await prepared.value.create();
+  assert.ok(created.ok);
+  cleanupFirst(t, () => prepared.value.remove(created.value));
+  const path = created.value.evidencePath;
+  const deny = '{"decision":"deny","tool":"search_web"}';
+  await writeFile(path, `{"decision":"allow","tool":"search_web"}\n${deny}`, { mode: 0o600 });
+  assert.equal(await prepared.value.readEvidence(created.value), "no_deny_record");
+  await writeFile(path, `${deny}\n`);
+  assert.equal(await prepared.value.readEvidence(created.value), "deny_present");
+  await writeFile(path, `${deny}\n${"x".repeat(64 * 1024)}`);
+  assert.equal(await prepared.value.readEvidence(created.value), "no_deny_record");
+});
+
+it("does not follow a link to a denial record outside the evidence folder", async (t) => {
+  const root = await rootFor(t);
+  const prepared = await prepareAgyWorkspaces(root, port, deps());
+  assert.ok(prepared.ok);
+  const created = await prepared.value.create();
+  assert.ok(created.ok);
+  cleanupFirst(t, () => prepared.value.remove(created.value));
+  const outside = join(root, "outside.jsonl");
+  await writeFile(outside, '{"decision":"deny","tool":"search_web"}\n', { mode: 0o600 });
+  await symlink(outside, created.value.evidencePath);
+  assert.equal(await prepared.value.readEvidence(created.value), "no_deny_record");
+});

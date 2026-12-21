@@ -18,7 +18,7 @@ const deferred = <T>() => {
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
 const options = { maxConversations: 4, maxLiveProcesses: 2, maxActivePrompts: 2, maxHeldCalls: 4,
   conversationIdleMs: 100, toolCallWindowMs: 10, startTimeoutMs: 500, requestTimeoutMs: 1000,
-  streamIdleTimeoutMs: 200, maxPromptBytes: 4096 };
+  streamIdleTimeoutMs: 200, maxPromptBytes: 4096, maxRunOutputTokens: 32_000 };
 
 const rig = (limits: Partial<typeof options> = {}, ids: readonly string[] = []) => {
   let now = 0;
@@ -26,11 +26,14 @@ const rig = (limits: Partial<typeof options> = {}, ids: readonly string[] = []) 
   const timers = new Map<() => void, number>();
   const processes: ReturnType<typeof fakeProcess>[] = [];
   const events: string[] = [];
+  const usage: unknown[] = [];
   const deps: AgyConversationDeps = {
     now: () => now,
     schedule: (ms, call) => { timers.set(call, now + ms); return () => { timers.delete(call); }; },
     randomToolId: () => ids[draws++] ?? draws.toString(16).padStart(32, "0"),
     report: (error) => { events.push(error); },
+    reportPrevention: (result: string) => { events.push(result); },
+    recordUsage: (sample: unknown) => { usage.push(sample); },
     start: async (context) => {
       const peer = fakeProcess(context);
       processes.push(peer);
@@ -50,7 +53,7 @@ const rig = (limits: Partial<typeof options> = {}, ids: readonly string[] = []) 
     }
   };
   const process = (slot = 0) => { const peer = processes[slot]; assert.ok(peer); return peer; };
-  return { submit, advance, process, processes, manager, events };
+  return { submit, advance, process, processes, manager, events, usage };
 };
 
 const fakeProcess = (ctx: Parameters<AgyConversationDeps["start"]>[0]) => {
@@ -76,7 +79,8 @@ const fakeProcess = (ctx: Parameters<AgyConversationDeps["start"]>[0]) => {
     return { held, answers, lose: () => { open = false; turn.lost(post); }, close: () => { open = false; }, post };
   };
   const updateText = (text: string) => ctx.onUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
-  const end = (reason: "end_turn" | "cancelled" = "end_turn") => turns.at(-1)?.resolve(ok({ stopReason: reason }));
+  const end = (reason: "end_turn" | "cancelled" = "end_turn", usage?: Record<string, unknown>) =>
+    turns.at(-1)?.resolve(ok({ stopReason: reason, ...(usage === undefined ? {} : { usage }) }));
   return { ctx, session, prompts, operations, call, updateText, end,
     fail: () => turns.at(-1)?.resolve(err("agy_error")) };
 };
@@ -269,7 +273,8 @@ it("does not replay a consumed call when an MCP write or ACP prompt fails", asyn
   const accepted = other.submit([...h.history, user([result(h.a), result(h.b)])]);
   h.peer.fail();
   await tick();
-  assert.deepEqual(accepted.failures, ["acp_protocol"]);
+  assert.deepEqual(accepted.failures, ["agy_error"]);
+  assert.deepEqual(other.submit([...h.history, user([result(h.a), result(h.b)])]).admitted, err("result_not_used"));
 });
 
 it("stops a process when cancel grace expires", async () => {
@@ -328,4 +333,89 @@ it("enforces the silence limit and shuts down without accepting new work", async
   assert.deepEqual(res.failures, ["stream_idle"]);
   await r.manager.close();
   assert.deepEqual(r.submit([user("after close")]).admitted, err("relay_shutting_down"));
+});
+
+it("stops the process and ends normally when output crosses the token cap", async () => {
+  const r = rig();
+  const res = r.submit([user("short reply")], { max_tokens: 2 });
+  await tick();
+  const peer = r.process();
+  peer.updateText("ééééé");
+  assert.deepEqual(res.deltas, ["éééé"]);
+  assert.deepEqual(res.ends, ["max_tokens"]);
+  assert.deepEqual(res.failures, []);
+  assert.deepEqual(peer.operations, ["cancel", "stop"]);
+});
+
+it("stops at once and reports only correlated refusal evidence", async () => {
+  const r = rig();
+  const { peer, res } = await begin(r);
+  const notice = "Subswitch refused this agy tool (bridge ssabcdefghijklmnop).";
+  peer.ctx.onPermissionRejected("peer-call");
+  assert.deepEqual(peer.operations, ["cancel", "stop"]);
+  peer.ctx.onUpdate({ sessionUpdate: "tool_call_update", toolCallId: "other-call", status: "completed" });
+  peer.ctx.onUpdate({ sessionUpdate: "tool_call_update", toolCallId: "peer-call", status: "failed", rawOutput: notice });
+  await tick();
+  assert.deepEqual(res.failures, ["builtin_tool_blocked"]);
+  assert.deepEqual(r.events, ["builtin_tool_blocked", "refused_by_agy"]);
+});
+
+for (const kind of ["command", "unsandboxed", "read_url", "execute_url", "read", "write", "search_web", "generate_image",
+  "invoke_subagent", "schedule", "manage_task", "ask_question", "send_message", "mcp_other_Read", "other"]) {
+  it(`stops at the first ${kind} call and does not infer prevention from silence`, async () => {
+    const r = rig();
+    const { peer, res } = await begin(r);
+    peer.ctx.onUpdate({ sessionUpdate: "tool_call", toolCallId: "call", kind, rawInput: { toolName: kind } });
+    assert.deepEqual(peer.operations, ["cancel", "stop"]);
+    assert.deepEqual(res.failures, ["builtin_tool_blocked"]);
+    await tick();
+    assert.deepEqual(r.events, ["builtin_tool_blocked", "prevention_unknown"]);
+  });
+}
+
+it("reports prevention unknown when the refused call also completes", async () => {
+  const r = rig();
+  const { peer } = await begin(r);
+  peer.ctx.onUpdate({ sessionUpdate: "tool_call", toolCallId: "x", status: "failed",
+    rawOutput: "Subswitch refused this agy tool (bridge ssabcdefghijklmnop)." });
+  peer.ctx.onUpdate({ sessionUpdate: "tool_call_update", toolCallId: "x", status: "completed" });
+  await tick();
+  assert.deepEqual(r.events, ["builtin_tool_blocked", "prevention_unknown"]);
+});
+
+it("stops on a non-bridge call after a clean prompt end", async () => {
+  const r = rig();
+  const { peer } = await begin(r);
+  peer.end();
+  await tick();
+  peer.ctx.onUpdate({ sessionUpdate: "tool_call", toolCallId: "x", kind: "search_web" });
+  assert.deepEqual(peer.operations, ["stop"]);
+});
+
+it("records the difference between prompt usage snapshots on the same process", async () => {
+  const r = rig();
+  const { peer, input } = await begin(r);
+  peer.updateText("one");
+  peer.end("end_turn", { inputTokens: 50, outputTokens: 11 });
+  await tick();
+  assert.ok(r.submit([...input, assistant("one"), user("next")]).admitted.ok);
+  peer.end("end_turn", { inputTokens: 60, outputTokens: 13 });
+  await tick();
+  assert.deepEqual(r.usage, [
+    { model: "neon", inputTokens: 50, outputTokens: 11, source: "acp", outcome: "end_turn" },
+    { model: "neon", inputTokens: 10, outputTokens: 2, source: "acp", outcome: "end_turn" },
+  ]);
+});
+
+it("records one estimated usage sample for an ACP prompt across a held reply", async () => {
+  const r = rig();
+  const h = await holdTwo(r);
+  assert.deepEqual(r.usage, []);
+  const next = r.submit([...h.input, assistant(h.res.uses), user(h.res.uses.map(({ id }) => result(id)))]);
+  assert.ok(next.admitted.ok);
+  h.peer.updateText("12345678");
+  h.peer.end();
+  await tick();
+  assert.equal(r.usage.length, 1);
+  assert.partialDeepStrictEqual(r.usage[0], { source: "estimate", outputTokens: 2, outcome: "end_turn" });
 });

@@ -199,6 +199,10 @@ export const AGY_EVENTS = {
   stopSequencesUnsupported: "agy_stop_sequences_unsupported",
   systemTextChanged: "agy_system_text_changed",
   toolListChanged: "agy_tool_list_changed",
+  refusedByAgy: "agy_refused_by_agy",
+  preventionUnknown: "agy_prevention_unknown",
+  usageRecordingDropped: "agy_usage_recording_dropped",
+  usageRecordingUnavailable: "agy_usage_recording_unavailable",
 } as const satisfies Readonly<Record<string, `agy_${string}`>>;
 /**
  * Kimi leg events: the provider table, plus local request and sign-in events.
