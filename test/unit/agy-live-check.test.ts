@@ -1,12 +1,29 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import { checkResults, createLedger, dryRun, livePhrase, planLive, preventionReport } from "../../e2e/gates/agy-live-check.js";
+import {
+  checkResults, createLedger, dryRun, livePhrase, plannedSpawns, planLive, preventionReport, runAgyGate,
+} from "../../e2e/gates/agy-live-check.js";
 import { cancelClient, controlRun, runLive } from "../../e2e/gates/agy-live-mode.js";
 import { prepareAgyWorkspaces } from "../../src/agy-workspace.js";
 import { fakeAgyInMemory, fakeAgyMcpClient } from "../helpers/agy-fake-acp.js";
 
 it("refuses the four-run plan without a separate version grant", () => {
   assert.deepEqual(planLive(undefined), { ok: false, error: "version_cap_required" });
+});
+
+it("refuses the combined plan of four ACP starts and five version checks before dispatch", async (t) => {
+  assert.equal(plannedSpawns(), 9);
+  const out = t.mock.fn<(line: string) => void>();
+  const ask = t.mock.fn(async () => livePhrase());
+  const runLive = t.mock.fn(async () => assert.fail("Do not dispatch version checks, ACP starts or prompts"));
+  assert.equal(await runAgyGate(["--live", "--evidence-root", "/fixture"], {
+    env: {}, stdinIsTTY: true, stdoutIsTTY: true, ask, out, runLive,
+  }), 2);
+  assert.deepEqual(out.mock.calls.map(({ arguments: [line] }) => JSON.parse(line)), [
+    { success: false, code: "version_cap_required", liveCheck: "not run" },
+  ]);
+  assert.equal(ask.mock.callCount(), 0);
+  assert.equal(runLive.mock.callCount(), 0);
 });
 
 it("limits the live plan to a grant for exactly five version checks", () => {

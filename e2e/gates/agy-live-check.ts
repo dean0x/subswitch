@@ -22,9 +22,10 @@ type ToolClass = typeof AGY_CONTROL_MATRIX[number]["id"];
 type State = "proven" | "not_proven" | "not_observed";
 export type Evidence = { readonly toolClass: ToolClass; readonly result: AgyPrevention };
 
+export const plannedSpawns = (): number => RUNS.length + VERSION_CAP;
+
 export const planLive = (cap: number | undefined) => {
-  const spawns = RUNS.length + VERSION_CAP;
-  if (cap === undefined && spawns > START_CAP) return err("version_cap_required");
+  if (cap === undefined && plannedSpawns() > START_CAP) return err("version_cap_required");
   if (cap !== VERSION_CAP) return err("version_cap_invalid");
   return ok(cap);
 };
@@ -124,9 +125,12 @@ const startClaude: StartClaude = ({ run, folder, clientHome, clientConfig, addre
   });
 };
 
-interface MainIO extends GateIO { readonly out: (line: string) => void }
+interface MainIO extends GateIO {
+  readonly out: (line: string) => void;
+  readonly runLive: typeof live;
+}
 
-async function main(args: readonly string[], io: MainIO): Promise<number> {
+export async function runAgyGate(args: readonly string[], io: MainIO): Promise<number> {
   const refuse = (code: string): number => { io.out(JSON.stringify({ success: false, code, liveCheck: "not run" })); return 2; };
   const grant = args.length === 5 && args[3] === "--version-check-cap";
   const parsed = parseArguments(grant ? args.slice(0, 3) : args);
@@ -139,7 +143,7 @@ async function main(args: readonly string[], io: MainIO): Promise<number> {
   }
   if (!await privateFolder(parsed.evidenceRoot)) return refuse("evidence_root_invalid");
   try {
-    const result = parsed.mode === "live" ? await live() : await dryRun();
+    const result = parsed.mode === "live" ? await io.runLive() : await dryRun();
     const dir = await mkdtemp(join(parsed.evidenceRoot, `agy-${parsed.mode}-`));
     await writeFile(join(dir, "report.json"), `${JSON.stringify(result, null, 2)}\n`, { mode: 0o600, flag: "wx" });
     io.out(JSON.stringify(result));
@@ -167,8 +171,8 @@ async function live() {
 }
 
 if (process.argv[1] !== undefined && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  process.exitCode = await main(process.argv.slice(2), {
+  process.exitCode = await runAgyGate(process.argv.slice(2), {
     env: process.env, stdinIsTTY: process.stdin.isTTY === true, stdoutIsTTY: process.stdout.isTTY === true,
-    ask: askLine, out: (line) => { process.stdout.write(`${line}\n`); },
+    ask: askLine, out: (line) => { process.stdout.write(`${line}\n`); }, runLive: live,
   });
 }
