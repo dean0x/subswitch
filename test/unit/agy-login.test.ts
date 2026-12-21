@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { connect as netConnect, Socket } from "node:net";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
 import { createAgyLogin } from "../../src/agy-login.js";
@@ -101,6 +102,7 @@ it("starts only the version check and accesses no network, Keychain or agy files
   const fake = fakeAgy(f.home, {}, f.io.env);
   t.after(fake.stop);
   const network = t.mock.method(globalThis, "fetch", () => assert.fail("Login must not use the network"));
+  const connect = t.mock.method(Socket.prototype, "connect", () => assert.fail("Login must not open a socket"));
   const exec = t.mock.method(childProcess, "execFile", () => assert.fail("Login must not call Keychain"));
   syncBuiltinESMExports();
   t.after(() => { exec.mock.restore(); syncBuiltinESMExports(); });
@@ -116,6 +118,9 @@ it("starts only the version check and accesses no network, Keychain or agy files
   assert.match(trace[0] ?? "", /"argv":\["--version"\]/);
   assert.equal(f.steps.includes("ask"), false);
   assert.equal(network.mock.callCount(), 0);
+  assert.equal(connect.mock.callCount(), 0);
+  assert.throws(() => netConnect(1, "127.0.0.1"), /Login must not open a socket/);
+  assert.equal(connect.mock.callCount(), 1);
   assert.equal(exec.mock.callCount(), 0);
   assert.deepEqual(f.steps.filter(step => /^(read|write):/.test(step)), [
     `read:${f.configFile}`, `read:${f.configFile}`, `write:${f.configFile}`,
