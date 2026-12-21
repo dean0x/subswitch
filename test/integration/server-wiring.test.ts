@@ -17,8 +17,8 @@ import net from "node:net";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { loadConfig, type Config } from "../../src/config.js";
-import { createProxyServer, liveCursorDeps, liveGeminiDeps } from "../../src/server.js";
-import { buildTestDeps, refusingProviderDeps } from "../helpers/server-deps.js";
+import { createProxyServer, listenServer, liveCursorDeps } from "../../src/server.js";
+import { buildTestDeps } from "../helpers/server-deps.js";
 import { err, ok } from "../../src/result.js";
 import { homedir, tmpdir } from "node:os";
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
@@ -31,12 +31,7 @@ import { KIMI_REGION_TABLE } from "../../src/kimi-constants.js";
 import { createKimiNativeStore } from "../../src/kimi-native-store.js";
 import { KimiNativeError } from "../../src/kimi-errors.js";
 import type { KimiStoreDeps } from "../../src/kimi-native-auth.js";
-import { createKeychainReader } from "../../src/keychain-read.js";
-import { GEMINI_DEFAULT_HOST } from "../../src/gemini-constants.js";
 import { randomUUID } from "node:crypto";
-import https from "node:https";
-import { PassThrough } from "node:stream";
-import { gzipSync } from "node:zlib";
 import { SERVER_TUNING } from "../../src/inbound-policy.js";
 import type { Logger, LogLevel, LogFields } from "../../src/logger.js";
 import { handoverFixture, scratchHome } from "../helpers/relay-handover-process.js";
@@ -255,7 +250,6 @@ it("TP-129: unverified auto Cursor sign-in stops locally even with a fallback ro
   assert.equal(origin.requests.length, 0);
 });
 
-const geminiOrigin = `https://${GEMINI_DEFAULT_HOST}`;
 it("warns once about a legacy alias collision with bare Cursor routes active (TP-112)", t => {
   const loaded = loadConfig({ configPath: "/fixture/config.json", env: {}, readFile: () => JSON.stringify({ providers: {
     codex: { aliases: { grok: "gpt-5.5" } },
@@ -271,206 +265,76 @@ it("warns once about a legacy alias collision with bare Cursor routes active (TP
   assert.deepEqual(events.filter(event => event.includes("alias_")), ["warn:alias_shadowed"]);
 });
 
-const geminiConfig = { providers: { gemini: { aliases: { "fixture-gemini": "fixture-target" } } } };
-const sendGemini = (url: string, model = "gemini:fixture-gemini", extra: object = {}) => fetch(`${url}/v1/messages`, {
-  method: "POST", headers: { "content-type": "application/json" },
-  body: JSON.stringify({ model, messages: [{ role: "user", content: "hello" }], ...extra }),
-});
-
-const geminiReader = (calls: string[]) => {
-  const record = { token: { access_token: randomUUID(), refresh_token: randomUUID(), expiry: "2099-01-01T00:00:00Z" } };
-  return createKeychainReader({
-    platform: "darwin", env: {}, loginKeychainPath: "/fixture/login.keychain-db", setTimer: () => () => {},
-    exec: async (_file, args) => {
-      const secret = args.includes("-w");
-      calls.push(secret ? "readSecret" : "probe");
-      return { stdout: secret ? `go-keyring-base64:${Buffer.from(JSON.stringify(record)).toString("base64")}`
-        : '"mdat"<timedate>=0x32303234303232393132333435365A00  "20240229123456Z\\000"' };
-    },
-  });
-};
-
-it("starts Gemini without I/O and stops after a bootstrap reply with no project field", async (t) => {
-  const calls: string[] = [];
-  const codes: string[] = [];
-  const proxy = await startSubswitch(geminiConfig, {
-    logger: { log: (_level, _event, fields) => { if (fields?.errorCode !== undefined) codes.push(fields.errorCode); } },
-    providerDeps: { gemini: { reader: geminiReader(calls), fetch: async (url) => {
-      calls.push(String(url));
-      return Response.json({ project: "fixture-project" });
-    } } },
-  });
-  t.after(proxy.close);
-  assert.deepEqual(calls, []);
-  const health = await fetch(`${proxy.url}/__subswitch/health`);
-  const report = await health.json() as { providers: { id: string; configured: boolean }[] };
-  assert.deepEqual(report.providers.find(({ id }) => id === "gemini"), { id: "gemini", configured: true, modelCount: 12 });
-  assert.deepEqual(calls, []);
-  const reply = await sendGemini(proxy.url);
-  assert.equal(reply.status, 500);
-  assert.deepEqual(await reply.json(), { type: "error", error: { type: "api_error", message: "Gemini could not prepare the request. Check for a Subswitch update." } });
-  assert.deepEqual(codes, ["bootstrap_project"]);
-  assert.deepEqual(calls, ["probe", "readSecret", `${geminiOrigin}/v1internal:loadCodeAssist`]);
-});
-
-it("TP-96 and TP-100: reads auto Gemini only after a valid Gemini request", async t => {
-  const calls: string[] = [];
-  const anthropic = await startFakeUpstream((_req, res) => res.end("from Claude"));
-  t.after(anthropic.close);
-  const proxy = await startSubswitch({ anthropic: { baseUrl: anthropic.url } }, {
-    providerDeps: { gemini: { reader: geminiReader(calls), fetch: async () => {
-      calls.push("bootstrap");
-      return Response.json({ project: "fixture-invalid" });
-    } } },
-  });
-  t.after(proxy.close);
-  assert.deepEqual(calls, []);
-  const health = await fetch(`${proxy.url}/__subswitch/health`);
-  assert.match(await health.text(), /"id":"gemini","configured":false/);
-  assert.equal((await sendGemini(proxy.url, "terra")).status, 401);
-  assert.equal(await (await sendGemini(proxy.url, "claude-opus-5-5")).text(), "from Claude");
-  const invalid = await sendGemini(proxy.url, "gemini:no-such-model");
-  assert.equal(invalid.status, 400);
-  assert.match(await invalid.text(), /Invalid model id after the gemini: qualifier/);
-  assert.equal((await sendGemini(proxy.url, "carbon", { messages: "invalid" })).status, 400);
-  assert.deepEqual(calls, []);
-  assert.equal((await sendGemini(proxy.url, "carbon")).status, 500);
-  assert.deepEqual(calls, ["probe", "readSecret", "bootstrap"]);
-});
-
-it("TP-99: keeps a Gemini read error local in auto mode", async t => {
-  const proxy = await startSubswitch({}, { providerDeps: { gemini: {
-    reader: { probe: async () => err("denied"), readSecret: async () => assert.fail("Unexpected secret read") },
-    fetch: async () => assert.fail("Unexpected Google request"),
-  } } });
-  t.after(proxy.close);
-  const res = await sendGemini(proxy.url, "carbon");
-  assert.equal(res.status, 401);
-  assert.match(await res.text(), /Keychain did not permit access to the Gemini sign-in/);
-});
-
-it("TP-99: refuses an auto Gemini redirect or fallback target without I/O", t => {
+it("starts with a dead redirect and sends its turn to Claude without changes", async t => {
+  const source = "claude-opus-5-5";
   const target = "gemini:carbon";
-  for (const rule of [{ target }, { primary: "anthropic", fallbacks: [{ target }] }]) {
-    const loaded = loadConfig({ configPath: "auto-gemini-fixture.json", env: {},
-      readFile: () => JSON.stringify({ modelRedirects: { "claude-opus-5-5": rule } }) });
-    assert.ok(loaded.ok);
-    const refusedStoreCalls: string[] = [];
-    const built = buildTestDeps(loaded.value.config, { log: () => {} }, { refusedStoreCalls });
-    if (built.ok) t.after(built.value.shutdownProviders);
-    assert.equal(built.ok, false);
-    assert.match(built.error, /target provider is inactive/);
-    assert.deepEqual(refusedStoreCalls, []);
-  }
-});
+  const origin = await startFakeUpstream((_req, res) => res.end("from Claude"));
+  t.after(origin.close);
+  const loaded = loadConfig({ configPath: "auto-gemini-fixture.json", env: {}, globalConfigPath: false,
+    readFile: () => JSON.stringify({ anthropic: { baseUrl: origin.url }, modelRedirects: { [source]: { target } } }) });
+  assert.ok(loaded.ok);
+  const warnings: Array<{ level: LogLevel; model: string | undefined }> = [];
+  const events = new EventEmitter();
+  const refusedStoreCalls: string[] = [];
+  const built = buildTestDeps(loaded.value.config, { log(level, event, fields) {
+    if (event === "model_redirect_dead") warnings.push({ level, model: fields?.model });
+    if (event === "request_complete" && fields?.path === "/v1/messages") events.emit("complete", fields);
+  } }, { refusedStoreCalls });
+  assert.equal(built.ok, true);
+  t.after(built.value.shutdownProviders);
+  const server = createProxyServer(built.value);
+  const listen = await listenServer(server, 0, "127.0.0.1");
+  assert.ok(listen.ok);
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
-it("keeps Gemini bootstrap response bytes raw and does not follow a redirect", async (t) => {
-  const bytes = gzipSync('{"project":"fixture-project"}');
-  const url = `${geminiOrigin}/v1internal:loadCodeAssist`;
-  const network = t.mock.method(globalThis, "fetch", async () => { throw new Error("Unexpected default fetch"); });
-  const transport = t.mock.method(https, "request", (...args: unknown[]) => {
-    const cb = args[2];
-    assert.equal(String(args[0]), url);
-    assert.equal(typeof cb, "function");
-    if (typeof cb !== "function") throw new Error("Missing response callback");
-    const statusCode = transport.mock.callCount() === 0 ? 200 : 302;
-    const response = Object.assign(new PassThrough(), { statusCode, headers: { "content-encoding": "gzip" } });
-    queueMicrotask(() => { cb(response); response.end(bytes); });
-    return new PassThrough();
+  const closed = once(events, "complete", { signal: t.signal });
+  const body = `{ "model": "${source}", "messages": [{"role":"user","content":"hi"}] }`;
+  const response = await fetch(`${url}/v1/messages`, {
+    method: "POST", headers: { "content-type": "application/json" }, body, signal: t.signal,
   });
-  const { fetch: send } = liveGeminiDeps();
-  const init = { method: "POST", body: "{}", redirect: "error" as const };
-  const raw = await send(url, init);
-  assert.equal(raw.headers.get("content-encoding"), "gzip");
-  assert.deepEqual(Buffer.from(await raw.arrayBuffer()), bytes);
-  assert.equal((await send(url, init)).status, 302);
-  assert.equal((await send("https://other.example.test/v1internal:loadCodeAssist", init)).status, 502);
-  assert.equal(transport.mock.callCount(), 2);
-  assert.equal(network.mock.callCount(), 0);
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), "from Claude");
+  assert.deepEqual(origin.requests.map(request => request.body), [Buffer.from(body)]);
+  const [request]: unknown[] = await closed;
+  assert.ok(request !== null && typeof request === "object" && "route" in request);
+  assert.equal(request.route, "anthropic");
+  assert.ok(!Object.hasOwn(request, "redirect"));
+  assert.deepEqual(warnings, [{ level: "warn", model: source }]);
+  assert.deepEqual(refusedStoreCalls, []);
+
+  const health = await fetch(`${url}/__subswitch/health`, { signal: t.signal });
+  const report: unknown = await health.json();
+  assert.equal(health.status, 200);
+  assert.ok(report !== null && typeof report === "object" && "modelRedirects" in report);
+  assert.deepEqual(report.modelRedirects, [{ kind: "dead", source, target }]);
 });
 
-it("refuses invalid Gemini fetch inputs before either transport", async (t) => {
-  const network = t.mock.method(globalThis, "fetch", async () => new Response(null));
-  const transport = t.mock.method(https, "request", () => { throw new Error("Unexpected raw request"); });
-  const { fetch: send } = liveGeminiDeps();
-  const path = "/v1internal:streamGenerateContent?alt=sse";
-  const url = `${geminiOrigin}${path}`;
-  const init = { method: "POST", body: "{}" };
-  for (const [label, input, options] of [
-    ["URL with a username", `https://fixture@${GEMINI_DEFAULT_HOST}${path}`, init],
-    ["URL with a password", `https://:fixture@${GEMINI_DEFAULT_HOST}${path}`, init],
-    ["non-string URL", new URL(url), init],
-    ["non-string body", url, { ...init, body: new URLSearchParams() }],
-    ["non-POST method", url, { ...init, method: "PUT" }],
-  ] as const) {
-    await t.test(label, async () => {
-      network.mock.resetCalls();
-      transport.mock.resetCalls();
-      assert.equal((await send(input, options)).status, 502);
-      assert.equal(network.mock.callCount(), 0);
-      assert.equal(transport.mock.callCount(), 0);
-    });
-  }
+it("refuses an enabled primary rule with a removed fallback before provider I/O", t => {
+  const loaded = loadConfig({ configPath: "auto-gemini-fixture.json", env: {}, globalConfigPath: false,
+    readFile: () => JSON.stringify({ modelRedirects: { "claude-opus-5-5": {
+      primary: "anthropic", fallbacks: [{ target: "gemini:carbon" }],
+    } } }) });
+  assert.ok(loaded.ok);
+  const refusedStoreCalls: string[] = [];
+  const built = buildTestDeps(loaded.value.config, { log: () => {} }, { refusedStoreCalls });
+  if (built.ok) t.after(built.value.shutdownProviders);
+  assert.equal(built.ok, false);
+  assert.equal(built.error, "Invalid modelRedirects: modelRedirects.claude-opus-5-5.fallbacks.0: target route was removed");
+  assert.deepEqual(refusedStoreCalls, []);
 });
 
-it("forces redirect error on the Gemini generate transport", async (t) => {
-  const network = t.mock.method(globalThis, "fetch", async (..._args: Parameters<typeof fetch>) => new Response(null));
-  const transport = t.mock.method(https, "request", () => { throw new Error("Unexpected raw request"); });
-  const { fetch: send } = liveGeminiDeps();
-  const url = `${geminiOrigin}/v1internal:streamGenerateContent?alt=sse`;
-  assert.equal((await send(url, { method: "POST", body: "{}", redirect: "follow" })).status, 200);
-  assert.equal(network.mock.callCount(), 1);
-  const [input, init] = network.mock.calls[0]?.arguments ?? [];
-  assert.equal(String(input), url);
-  assert.equal(init?.redirect, "error");
-  assert.equal(transport.mock.callCount(), 0);
-});
-
-it("refuses Gemini loopback at startup even with injected deps", async () => {
-  await assert.rejects(startSubswitch({ providers: { gemini: { baseUrl: "https://127.0.0.1" } } }), {
-    message: "buildDeps rejected config: providers.gemini.baseUrl must use the default host on port 443.",
-  });
-});
-
-it("refuses Gemini reader and fetch calls unless the test injects them", async (t) => {
-  const proxy = await startSubswitch(geminiConfig);
-  t.after(proxy.close);
-  assert.deepEqual(proxy.refusedStoreCalls, []);
-  assert.equal((await sendGemini(proxy.url)).status, 503);
-  assert.deepEqual(proxy.refusedStoreCalls, ["gemini.probe"]);
-
-  const refused: string[] = [];
-  const { gemini } = refusingProviderDeps(refused);
-  assert.ok(gemini);
-  const item = { service: "fixture", account: "fixture" };
-  await assert.rejects(gemini.reader.readSecret(item), /Unexpected Gemini/);
-  await assert.rejects(gemini.fetch(geminiOrigin), /Unexpected Gemini/);
-  assert.deepEqual(refused, ["gemini.readSecret", "gemini.fetch"]);
-});
-
-it("maps only the vetted Gemini origin to the fake upstream through the injected fetch", async (t) => {
-  const project = "fixture-project";
-  const upstream = await startFakeUpstream((_req, res) => {
-    res.end(JSON.stringify({ cloudaicompanionProject: project }));
-  });
+it("starts with an old Gemini base URL and refuses a Gemini request locally", async t => {
+  const upstream = await startFakeUpstream((_req, res) => res.writeHead(500).end());
   t.after(upstream.close);
-  const urls: string[] = [];
-  const proxy = await startSubswitch(geminiConfig, { providerDeps: { gemini: {
-    reader: geminiReader([]),
-    fetch: async (input, init) => {
-      const url = new URL(String(input));
-      assert.equal(url.origin, geminiOrigin);
-      assert.equal(init?.redirect, "error");
-      urls.push(url.pathname + url.search);
-      return fetch(upstream.url + url.pathname + url.search, init);
-    },
-  } } });
+  const proxy = await startSubswitch({ anthropic: { baseUrl: upstream.url },
+    providers: { gemini: { baseUrl: "https://other.example.test", enabled: true } } });
   t.after(proxy.close);
-  const response = await sendGemini(proxy.url);
-  await response.body?.cancel();
-  assert.deepEqual(urls, ["/v1internal:loadCodeAssist", "/v1internal:streamGenerateContent?alt=sse"]);
-  assert.deepEqual(upstream.requests.map(({ url }) => url), urls);
-  assert.equal(JSON.parse(String(upstream.requests[1]?.body)).project, project);
+  const response = await sendModel(proxy.url, "carbon");
+  assert.equal(response.status, 400);
+  assert.match(await response.text(), /Gemini route was removed/);
+  assert.deepEqual(upstream.requests, []);
+  assert.deepEqual(proxy.refusedStoreCalls, []);
 });
 
 /** Run `fn` with stderr captured, returning every line it wrote. */

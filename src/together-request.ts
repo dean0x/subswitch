@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { buildInstructions, toolResultText } from "./anthropic-parse.js";
 import type { AnthropicMessage, AnthropicRequest } from "./anthropic-wire-types.js";
 import type { ProxyError } from "./errors.js";
+import { reasoningKey } from "./reasoning-key.js";
 import { err, ok, type Result } from "./result.js";
 import {
   TOGETHER_DEFAULT_CAPABILITIES, TOGETHER_DEFAULT_OUTPUT_CAP, type TogetherCapabilities, type TogetherReasoningField,
@@ -62,7 +63,7 @@ export interface TogetherRequestOutcome {
   readonly clamp?: { readonly requested: number; readonly applied: number };
 }
 
-export const reasoningKey = (conversationKey: string, toolId: string): string => `${conversationKey}|${toolId}`;
+export { reasoningKey } from "./reasoning-key.js";
 
 /**
  * Store key for the reasoning of a text-only turn, from the SHA-256 hex digest of its exact text.

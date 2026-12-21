@@ -3,6 +3,7 @@
 
 import { MODEL_REGISTRY, isReservedAnthropicName, type RoutingTable, type ModelEntry, type ProviderId, resolveModel } from "./models.js";
 import { cursorBilling, cursorBillingState, cursorDefaultId } from "./cursor-models.js";
+import { isRemovedProvider } from "./config.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -34,6 +35,8 @@ interface AgentFindingBase {
 export type AgentFinding =
   /** Not a known id, alias, or family in the routing table. */
   | (AgentFindingBase & { readonly kind: "unresolvable"; readonly severity: "fail" })
+  /** Names a removed route. The relay refuses the request locally. */
+  | (AgentFindingBase & { readonly kind: "provider_removed"; readonly severity: "fail" })
   /** Family name claimed by multiple providers — must qualify with provider:name. */
   | (AgentFindingBase & {
       readonly kind: "ambiguous";
@@ -182,7 +185,8 @@ export const parseFrontmatterModel = (text: string): string | undefined => {
  * @param autoProviders     Providers whose routes use the user's sign-in in auto mode.
  *
  * Finding kinds (in resolution order):
- * - unresolvable  (fail): resolveModel returns "unresolved" or "invalid_qualified".
+ * - provider_removed (fail): the pin names a removed provider, even if its qualified id is invalid.
+ * - unresolvable  (fail): resolveModel returns "unresolved" or another "invalid_qualified".
  * - ambiguous     (fail): resolveModel returns "ambiguous".
  * - unknown_provider (info): resolveModel returns "unknown_qualifier". Informational because
  *   subswitch forwards the request to Anthropic unchanged — the qualifier does not block
@@ -216,6 +220,13 @@ export const checkAgentModels = (
     if (namedSources.has(model)) continue;
 
     const resolution = resolveModel(table, model);
+    const removed = resolution.kind === "resolved"
+      ? isRemovedProvider(resolution.target.provider)
+      : resolution.kind === "invalid_qualified" && resolution.provider !== undefined && isRemovedProvider(resolution.provider);
+    if (removed) {
+      findings.push({ file: path, model, kind: "provider_removed", severity: "fail" });
+      continue;
+    }
 
     switch (resolution.kind) {
       case "invalid_qualified":

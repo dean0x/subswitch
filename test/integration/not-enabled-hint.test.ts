@@ -19,8 +19,6 @@ const errorBody = (message: string): string =>
 const cases = [
   { route: "bare Kimi", model: "k3", name: "Kimi", key: "kimi" },
   { route: "qualified Kimi", model: "kimi:kimi-for-coding", name: "Kimi", key: "kimi" },
-  { route: "bare Gemini", model: "gemini-4-hydrogen-high", name: "Gemini", key: "gemini" },
-  { route: "invalid qualified Gemini", model: "gemini:", name: "Gemini", key: "gemini" },
   { route: "buffered Cursor", model: "cursor:composer-2.5", name: "Cursor", key: "cursor" },
   { route: "over-window Cursor", model: "cursor:composer-2.5", name: "Cursor", key: "cursor", overWindow: true },
 ];
@@ -117,12 +115,34 @@ it("uses the current Cursor choice for complete and over-window requests", async
   assert.ok(!events.includes("config_restart_required"));
 });
 
-it("keeps the invalid qualified Gemini reply when the provider is on and the hint is set", async (t) => {
-  const relay = await startSubswitch({ providers: { gemini: {} }, hints: { notEnabled: "Ask about {id}." } });
-  t.after(relay.close);
+const removedCases = [
+  { model: "gemini:carbon", content: "Hello" },
+  { model: "gemini-4-hydrogen-high", content: "Hello" },
+  { model: "neon", content: "Hello" },
+  { model: "fixture-neon", content: "Hello" },
+  { model: "gemini:", content: "Hello" },
+  { model: "gemini:carbon", content: "x".repeat(400) },
+  { model: "gemini:unknown", content: "x".repeat(400) },
+];
 
-  const reply = await post(relay.url, "/v1/messages", "gemini:");
-  assert.equal(reply.status, 400);
-  assert.equal(await reply.text(), errorBody("Invalid model id after the gemini: qualifier."));
-  assert.deepEqual(relay.refusedStoreCalls, []);
-});
+for (const { model, content } of removedCases) {
+  it(`TP-11: omits the hint for removed model ${model} with ${content.length > 256 ? "an over-window" : "a buffered"} body`, async (t) => {
+    const upstream = await startFakeUpstream((_req, res) => res.end("unexpected forward"));
+    t.after(upstream.close);
+    const relay = await startSubswitch({
+      anthropic: { baseUrl: upstream.url },
+      providers: { gemini: { aliases: { "fixture-neon": "gemini-4-neon" } } },
+      hints: { notEnabled: "Ask about {id}." },
+      limits: { maxBufferedBodyBytes: 256 },
+    });
+    t.after(relay.close);
+
+    for (const path of ["/v1/messages", "/v1/messages/count_tokens"]) {
+      const reply = await post(relay.url, path, model, content);
+      assert.equal(reply.status, 400, path);
+      assert.equal(await reply.text(), errorBody("The Gemini route was removed. Subswitch no longer sends the agy sign-in."), path);
+    }
+    assert.equal(upstream.requests.length, 0);
+    assert.deepEqual(relay.refusedStoreCalls, []);
+  });
+}

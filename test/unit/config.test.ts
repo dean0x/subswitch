@@ -10,6 +10,7 @@ import { IncomingMessage, ServerResponse } from "node:http";
 import { Socket } from "node:net";
 import { runDoctor } from "../../src/doctor.js";
 import { createProxyServer } from "../../src/server.js";
+import { GEMINI_ROUTE_REMOVED_TEXT } from "../../src/provider-opt-in.js";
 import { buildTestDeps, refusingProviderDeps } from "../helpers/server-deps.js";
 import {
   loadConfig,
@@ -18,7 +19,9 @@ import {
   renderLegacyKeyEntry,
   detectUnknownProviderKeys,
   aliasesByProvider,
+  directRequestable,
   enumerateDestinations,
+  PROVIDER_ADMISSION,
   isLoopbackHost,
   providerConfigFor,
   providerState,
@@ -28,17 +31,31 @@ import {
   type RoutingDestination,
 } from "../../src/config.js";
 import { buildRoutingTable, MODEL_REGISTRY, PROVIDER_IDS, resolveModel } from "../../src/models.js";
-import { keychainCredential } from "../fixtures/native-keychain.js";
+import { PROVIDER_KEY_SPECS } from "../../src/api-key-specs.js";
 
-it("dispatches Keychain service, account, sign-in command and renewal mode to the native arm", () => {
-  const fields = withCredential<readonly string[]>(keychainCredential, {
-    "oauth-file": () => ["file"],
-    "api-key": () => ["key"],
-    "cli-signin": () => ["cli"],
-    "native-keychain": ({ keychainService, keychainAccount, loginCommand, renewal }) =>
-      [keychainService, keychainAccount, loginCommand, renewal],
+it("requires an explicit block for Together alone and marks Gemini removed", () => {
+  assert.deepEqual(PROVIDER_ADMISSION, { codex: "auto", together: "opt-in", kimi: "auto", gemini: "removed", cursor: "auto" });
+});
+
+it("separates direct request eligibility from the configured auth state", () => {
+  const loaded = loadConfig({ configPath: "fixture", env: {}, readFile: () => '{"providers":{"kimi":{"enabled":false}}}' });
+  assert.ok(loaded.ok);
+  const { config } = loaded.value;
+
+  assert.deepEqual(PROVIDER_IDS.map(id => directRequestable(config, id)), [true, false, false, false, true]);
+  const together = providerConfigFor(config, "together");
+  assert.ok(together.kind === "api-key" && together.active);
+  assert.equal(together.keySpec, PROVIDER_KEY_SPECS.together);
+});
+
+it("dispatches a removed credential to its own arm", () => {
+  const result = withCredential({ kind: "removed" }, {
+    "oauth-file": () => "file",
+    "api-key": () => "key",
+    "cli-signin": () => "cli",
+    removed: () => "removed",
   });
-  assert.deepEqual(fields, ["Fake Codex Sign-in", "fake-account", "fixture login", "none"]);
+  assert.equal(result, "removed");
 });
 
 const missingFile = (): never => {
@@ -53,7 +70,7 @@ for (const id of ["kimi", "cursor"] as const) {
       const loaded = loadConfig({ env: { SUBSWITCH_CONFIG: "/fixture/config.json" },
         readFile: () => JSON.stringify({ providers: { [id]: block } }) });
       assert.ok(loaded.ok, loaded.ok ? "" : loaded.error.message);
-      assert.equal(providerState(loaded.value.config.providers[id]).kind, state);
+      assert.deepEqual(providerState(id, loaded.value.config.providers[id]), { kind: state, requestable: state !== "off" });
       assert.equal(providerConfigFor(loaded.value.config, id).active, state === "configured");
     }
   });
@@ -664,34 +681,26 @@ describe("Gemini config block", () => {
     }
   });
 
-  it("opts in only for a literal block in the user config or SUBSWITCH_CONFIG", () => {
-    for (const [result, optedIn] of [
-      [loadGemini(undefined, {}), false],
-      [loadGemini({}, {}), true],
-      [loadGemini({}), true],
-      [loadGemini({ enabled: true }), true],
-      [loadGemini({ enabled: false }), false],
-    ] as const) {
-      assert.ok(result.ok, !result.ok ? result.error.message : undefined);
-      assert.equal(result.value.configuredProviders.has("gemini"), optedIn);
-      assert.equal(result.value.config.providers.gemini.optedIn, optedIn);
-      assert.equal(providerConfigFor(result.value.config, "gemini").active, optedIn);
+  it("keeps Gemini out of the configured providers for every block form", () => {
+    for (const result of [loadGemini(undefined), loadGemini({}, {}), loadGemini({}),
+      loadGemini({ enabled: true }), loadGemini({ enabled: false })]) {
+      assert.ok(result.ok, result.ok ? "" : result.error.message);
+      assert.equal(result.value.configuredProviders.has("gemini"), false);
+      assert.equal(result.value.config.providers.gemini.optedIn, false);
+      assert.deepEqual(providerState("gemini", result.value.config.providers.gemini), { kind: "removed", requestable: false });
     }
   });
 
-  it("uses fixed Keychain metadata and allows only the base URL to change", () => {
-    for (const [settings, baseUrl] of [
-      [{}, "https://daily-cloudcode-pa.googleapis.com"],
-      [{ baseUrl: "https://daily-cloudcode-pa.googleapis.com:443/" }, "https://daily-cloudcode-pa.googleapis.com:443/"],
-    ] as const) {
-      const result = loadGemini(settings);
-      assert.ok(result.ok, !result.ok ? result.error.message : undefined);
-      assert.deepEqual(providerConfigFor(result.value.config, "gemini"), {
-        displayName: "Gemini", active: true, kind: "native-keychain", baseUrl,
-        defaultHost: "daily-cloudcode-pa.googleapis.com", keychainService: "gemini", keychainAccount: "antigravity",
-        loginCommand: "agy", renewal: "none",
-      });
-    }
+  it("does not admit a removed route even if its settings opt in", () => {
+    assert.deepEqual(providerState("gemini", { optedIn: true, enabled: true }), { kind: "removed", requestable: false });
+  });
+
+  it("reports Gemini as removed with no credential data", () => {
+    const result = loadGemini({ enabled: true, baseUrl: "https://other.example.test" });
+    assert.ok(result.ok, result.ok ? "" : result.error.message);
+    assert.deepEqual(providerConfigFor(result.value.config, "gemini"), {
+      displayName: "Gemini", active: false, kind: "removed",
+    });
   });
 
   it("loads and reports Gemini aliases that collide with a Codex registry ID (TP-117)", t => {
@@ -707,36 +716,46 @@ describe("Gemini config block", () => {
     assert.deepEqual(refusedStoreCalls, []);
   });
 
-  it("carries aliases, timeouts and signature cache bounds through config load", () => {
+  it("records each old Gemini key from the user config and retains legacy aliases", () => {
     const settings = {
-      aliases: { "fixture-pin": "fixture-target" }, requestTimeoutMs: 111, streamIdleTimeoutMs: 222,
-      signatureCache: { maxEntries: 3, maxBytes: 444 },
+      enabled: false, baseUrl: "https://other.example.test", aliases: { "fixture-pin": "gemini-4-carbon" },
+      requestTimeoutMs: 111, streamIdleTimeoutMs: 222, signatureCache: { maxEntries: 3, maxBytes: 444 },
     };
-    const result = loadGemini(settings);
-    assert.ok(result.ok, !result.ok ? result.error.message : undefined);
+    const result = loadGemini(settings, {});
+    assert.ok(result.ok, result.ok ? "" : result.error.message);
     const { config } = result.value;
+    assert.deepEqual(config.ignoredGeminiKeys, [
+      "enabled", "baseUrl", "aliases", "requestTimeoutMs", "streamIdleTimeoutMs", "signatureCache",
+    ]);
     assert.deepEqual(aliasesByProvider(config).gemini, settings.aliases);
-    assert.equal(config.providers.gemini.requestTimeoutMs, settings.requestTimeoutMs);
-    assert.equal(config.providers.gemini.streamIdleTimeoutMs, settings.streamIdleTimeoutMs);
-    assert.deepEqual(config.providers.gemini.signatureCache, settings.signatureCache);
   });
 
-  it("refuses an unapproved Gemini host or port at startup without an opt-in hint", () => {
-    for (const host of ["127.0.0.1", "daily-cloudcode-pa.googleapis.com:8443", "other.example.test"]) {
-      const result = loadGemini({ baseUrl: `https://${host}` });
-      assert.ok(result.ok, !result.ok ? result.error.message : undefined);
-      assert.deepEqual(buildTestDeps(result.value.config, { log: () => {} }), {
-        ok: false, error: "providers.gemini.baseUrl must use the default host on port 443.",
-      });
+  it("records only present Gemini keys in an explicitly selected config", () => {
+    for (const [settings, keys] of [[undefined, undefined], [{}, undefined],
+      [{ enabled: false, signatureCache: {} }, ["enabled", "signatureCache"]]] as const) {
+      const result = loadGemini(settings);
+      assert.ok(result.ok, result.ok ? "" : result.error.message);
+      assert.deepEqual(result.value.config.ignoredGeminiKeys, keys);
     }
   });
 
-  it("reports the opt-in in health and refuses long Gemini qualifiers without a forward", async (t) => {
-    for (const [settings, active, off] of [[undefined, false, false], [{}, true, false], [{ enabled: false }, false, true]] as const) {
+  it("does not vet the Gemini base URL at startup", (t) => {
+    const result = loadGemini({ baseUrl: "https://other.example.test" });
+    assert.ok(result.ok, result.ok ? "" : result.error.message);
+    const deps = buildTestDeps(result.value.config, { log: () => {} });
+    assert.ok(deps.ok, deps.ok ? "" : deps.error);
+    t.after(deps.value.shutdownProviders);
+  });
+
+  const removedBody = JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: GEMINI_ROUTE_REMOVED_TEXT } });
+
+  it("reports Gemini as removed in health and refuses long qualifiers without a forward", async (t) => {
+    for (const settings of [undefined, {}, { enabled: true }, { enabled: false }]) {
       const loaded = loadGemini(settings);
       assert.ok(loaded.ok);
       const deps = buildTestDeps(loaded.value.config, { log: () => {} });
       assert.ok(deps.ok);
+      t.after(deps.value.shutdownProviders);
       const server = createProxyServer({ ...deps.value, forwardAnthropic: (_req, res) => res.end("unexpected forward") });
       t.after(() => { server.close(); });
       for (const path of ["/__subswitch/health", "/v1/messages", "/v1/messages/count_tokens"]) {
@@ -757,56 +776,51 @@ describe("Gemini config block", () => {
         if (req.method === "GET") {
           assert.equal(res.statusCode, 200);
           const { providers } = JSON.parse(body) as { providers: { id: string; configured: boolean }[] };
-          assert.deepEqual(providers.find(({ id }) => id === "gemini"), { id: "gemini", configured: active, modelCount: 12 });
+          assert.deepEqual(providers.find(({ id }) => id === "gemini"), {
+            id: "gemini", configured: false, modelCount: 0, state: "removed",
+          });
         } else {
           assert.equal(res.statusCode, 400);
-          assert.match(body, off ? /Gemini is not turned on/ : /Invalid model id after the gemini: qualifier/);
+          assert.equal(body, removedBody);
         }
       }
     }
   });
 
-  it("gives a fixed local reply for both endpoints and agrees with doctor on opt-in", async (t) => {
-    for (const [settings, optedIn, off] of [[undefined, false, false], [{}, true, false], [{ enabled: false }, false, true]] as const) {
+  it("does not read Gemini credentials for either endpoint or for text doctor", async (t) => {
+    for (const settings of [undefined, {}, { enabled: true }, { enabled: false }]) {
       const result = loadGemini(settings);
       assert.ok(result.ok, !result.ok ? result.error.message : undefined);
       const { config, configPath, fileFound, configuredProviders } = result.value;
       const refused: string[] = [];
       const deps = buildTestDeps(config, { log: () => {} }, { refusedStoreCalls: refused });
       assert.ok(deps.ok);
+      t.after(deps.value.shutdownProviders);
       const handler = deps.value.providers.gemini;
-      assert.ok(handler);
       const req = new IncomingMessage(new Socket());
+      t.after(() => req.destroy());
+      const model = "gemini-4-hydrogen-low";
+      const message = { model, messages: [{ role: "user", content: "hello" }], max_tokens: 32 };
+      const body = Buffer.from(JSON.stringify(message));
       for (const endpoint of ["messages", "count_tokens"]) {
         const res = new ServerResponse(req);
         const end = t.mock.method(res, "end", () => res);
-        if (endpoint === "messages") await handler.handleMessages(req, res, Buffer.alloc(0), {}, "fixture-target");
-        else handler.handleCountTokens(req, res, Buffer.alloc(0));
-        assert.equal(res.statusCode, !off && endpoint === "count_tokens" ? 200 : 400);
+        if (endpoint === "messages") await handler.handleMessages(req, res, body, message, model);
+        else handler.handleCountTokens(req, res, body);
+        assert.equal(res.statusCode, 400);
         assert.equal(end.mock.callCount(), 1);
-        const body = String(end.mock.calls[0]?.arguments[0]);
-        if (off) assert.match(body, /Gemini is not turned on/);
-        else if (endpoint === "count_tokens") assert.deepEqual(JSON.parse(body), { input_tokens: 0 });
-        else assert.doesNotMatch(body, /sign in/i);
+        assert.equal(String(end.mock.calls[0]?.arguments[0]), removedBody);
       }
-      req.destroy();
-      const lines: string[] = [];
-      const itemCalls: (readonly string[])[] = [];
+      assert.deepEqual(refused, []);
       const hosts: string[] = [];
       await runDoctor(config, configPath, fileFound, {
-        write: (line) => lines.push(line), color: false, readAuthFile: async () => "{}",
-        keychainReader: { platform: "darwin", env: {}, loginKeychainPath: "/fixture/keychain", setTimer: () => () => {},
-          exec: async (_file, args) => { itemCalls.push(args); throw { code: 44 }; } },
+        write: () => {}, color: false, readAuthFile: async () => "{}",
         togetherKeyReader: refusingProviderDeps(refused).together,
         httpGet: async () => ({ ok: false, connectionRefused: true }),
         tlsConnect: async (host) => { hosts.push(host); return { kind: "reachable" }; },
         listAgentFiles: async () => [], readTextFile: async () => "",
       }, configuredProviders);
-      assert.match(lines.join("\n"), optedIn ? /gemini auth:\s+UNAVAILABLE \(missing .*agy/ : /gemini auth:\s+not configured/);
-      assert.doesNotMatch(lines.join("\n"), /Google's terms\s+do not allow third-party tools/);
-      assert.equal(lines.some((line) => /Gemini user agent:\s+antigravity\/cli\/1\.5\.20 \(aidev_client; os_type=darwin; arch=arm64; cl=1031873201; auth_method=consumer\)$/.test(line)), optedIn);
-      assert.equal(hosts.includes("daily-cloudcode-pa.googleapis.com"), optedIn);
-      assert.deepEqual(itemCalls, optedIn ? [["find-generic-password", "-s", "gemini", "-a", "antigravity", "/fixture/keychain"]] : []);
+      assert.deepEqual(hosts.sort(), ["api.anthropic.com", "api.together.ai", "chatgpt.com"]);
       // Only the Together doctor row uses a refusing fake in these cases.
       assert.deepEqual(refused, ["together.exec"]);
     }

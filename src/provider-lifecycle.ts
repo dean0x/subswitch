@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { ProviderHandler } from "./provider-handler.js";
 import { err, ok, type Result } from "./result.js";
 
-type HotProvider = "kimi" | "gemini" | "together";
+type HotProvider = "kimi" | "together";
 const MAX_RETIRED = 32;
 export const PROVIDER_SHUTDOWN_MS = 3000;
 
@@ -19,7 +19,6 @@ interface ProviderInput {
 type ProviderInputs = Readonly<{
   together: ProviderInput;
   kimi?: ProviderInput;
-  gemini?: ProviderInput;
 }>;
 
 interface Instance {
@@ -31,7 +30,7 @@ interface Instance {
 }
 
 export interface ProviderGeneration {
-  readonly providers: Readonly<{ together: ProviderHandler; kimi?: ProviderHandler; gemini?: ProviderHandler }>;
+  readonly providers: Readonly<{ together: ProviderHandler; kimi?: ProviderHandler }>;
   acquire(): () => void;
 }
 
@@ -85,7 +84,6 @@ export function createProviderLifecycle<Cursor extends CursorSlot>(
     };
     const providers = {
       ...(inputs.kimi === undefined ? {} : { kimi: handlerFor("kimi", inputs.kimi) }),
-      ...(inputs.gemini === undefined ? {} : { gemini: handlerFor("gemini", inputs.gemini) }),
       together: handlerFor("together", inputs.together),
     };
     current = next;

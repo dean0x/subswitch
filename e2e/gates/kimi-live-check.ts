@@ -458,7 +458,7 @@ const capInbound = (server: Server, ledger: CapLedger, session: Session): boolea
 export function checkUserConfig(loaded: Result<LoadConfigResult, ProxyError>):
   Result<{ readonly port: number; readonly configPath: string }, FailureCode> {
   if (!loaded.ok) return err("user_config_invalid");
-  if (providerState(loaded.value.config.providers.kimi).kind !== "auto") return err("user_config_has_kimi_block");
+  if (providerState("kimi", loaded.value.config.providers.kimi).kind !== "auto") return err("user_config_has_kimi_block");
   return ok({ port: loaded.value.config.port, configPath: loaded.value.configPath });
 }
 

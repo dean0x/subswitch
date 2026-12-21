@@ -20,12 +20,11 @@ import {
 } from "../../src/doctor.js";
 import { err, ok } from "../../src/result.js";
 import { registerExactCredential } from "../../src/errors.js";
-import { loadConfig, type Config } from "../../src/config.js";
+import { loadConfig, providerConfigFor, type Config } from "../../src/config.js";
+import { PROVIDER_KEY_SPECS } from "../../src/api-key-specs.js";
 import { PROVIDER_IDS, type ProviderId, type RoutingTable } from "../../src/models.js";
 import { checkAgentModels } from "../../src/agent-scan.js";
 import { TOGETHER_API_KEY_ENV } from "../../src/together-auth.js";
-import { keychainBackedCodex, keychainCredential } from "../fixtures/native-keychain.js";
-import type { KeychainReaderDeps } from "../../src/keychain-read.js";
 import { buildTestDeps, refusingProviderDeps } from "../helpers/server-deps.js";
 
 const healthResponse = (modelRedirects?: unknown): DoctorIO["httpGet"] => async () => ({
@@ -220,6 +219,43 @@ const allPassIO = (lines: string[]) => ({
   readTextFile: async (): Promise<string> => "",
 });
 
+for (const mismatch of ["foreign spec", "wrong kind"] as const) {
+  it(`fails a key table mismatch without a read (${mismatch})`, async (t) => {
+    const lines: string[] = [];
+    const envRead = t.mock.fn(() => "x".repeat(16));
+    const env = Object.defineProperty({}, TOGETHER_API_KEY_ENV, { get: envRead });
+    const exec = t.mock.fn(async () => ({ stdout: "" }));
+    const exit = await runDoctor(defaultConfig(), "fixture", true, {
+      ...allPassIO(lines),
+      togetherKeyReader: { env, platform: "darwin", exec, setTimer: () => () => {} },
+      providerConfigFor: (config, id) => {
+        if (id !== "together") return providerConfigFor(config, id);
+        if (mismatch === "wrong kind") return providerConfigFor(config, "codex");
+        return { ...providerConfigFor(config, id), keySpec: { ...PROVIDER_KEY_SPECS.together } };
+      },
+    });
+
+    assert.equal(exit, 1);
+    assert.match(lines.join("\n"), /together auth:\s+UNAVAILABLE \(internal key table mismatch\)$/m);
+    assert.equal(envRead.mock.callCount(), 0);
+    assert.equal(exec.mock.callCount(), 0);
+  });
+}
+
+it("skips the file inspector when a provider without a key has a key credential", async (t) => {
+  const lines: string[] = [];
+  const io = allPassIO(lines);
+  const readAuthFile = t.mock.fn(io.readAuthFile);
+  const exit = await runDoctor(defaultConfig(), "fixture", true, {
+    ...io, readAuthFile,
+    providerConfigFor: (config, id) => providerConfigFor(config, id === "codex" ? "together" : id),
+  });
+
+  assert.equal(exit, 1);
+  assert.match(lines.join("\n"), /codex auth:\s+UNAVAILABLE \(internal key table mismatch\)$/m);
+  assert.equal(readAuthFile.mock.callCount(), 0);
+});
+
 it("reports Cursor as not turned on without an auth file, binary, URL or TLS row", async () => {
   const lines: string[] = [];
   const exit = await runDoctor(defaultConfig(), "inline-test.json", true, allPassIO(lines));
@@ -247,79 +283,45 @@ it("fails an opted-in Cursor check without a prepared runner and does not probe 
   assert.deepEqual(hosts.sort(), ["api.anthropic.com", "api.together.ai", "chatgpt.com"]);
 });
 
-const keychainDoctor = async (active: boolean, stdout: string | undefined, loginCommand: string = keychainCredential.loginCommand) => {
-  const loaded = loadConfig({ configPath: "fixture", readFile: () => active ? '{"providers":{"codex":{}}}' : "{}", env: {} });
+it("reports the Gemini route as removed with no provider URL or sign-in hint", async () => {
+  const cases = [
+    { gemini: undefined, ignored: [] },
+    { gemini: {}, ignored: [] },
+    { gemini: { enabled: true }, ignored: ["  gemini config:      ignored keys: providers.gemini.enabled"] },
+    { gemini: { enabled: false }, ignored: ["  gemini config:      ignored keys: providers.gemini.enabled"] },
+  ];
+  for (const { gemini, ignored } of cases) {
+    const loaded = loadConfig({ configPath: "fixture", env: {}, globalConfigPath: false,
+      readFile: () => JSON.stringify({ providers: { gemini } }) });
+    assert.ok(loaded.ok);
+    const lines: string[] = [];
+    const { config, configuredProviders } = loaded.value;
+    const code = await runDoctor(config, "fixture", true, allPassIO(lines), configuredProviders);
+    assert.equal(code, 0);
+    assert.deepEqual(lines.filter(line => /^  gemini\b|^  Gemini user agent:/.test(line)), ["  gemini auth:        removed", ...ignored]);
+  }
+});
+
+it("lists only the Gemini keys in the config file as ignored", async () => {
+  const gemini = { signatureCache: { maxEntries: 4 }, baseUrl: "https://example.invalid" };
+  const loaded = loadConfig({ configPath: "fixture", env: {}, globalConfigPath: false,
+    readFile: () => JSON.stringify({ providers: { gemini } }) });
   assert.ok(loaded.ok);
-  const { config, configuredProviders } = loaded.value;
-  const providerConfigFor = keychainBackedCodex(configuredProviders.has("codex"), { ...keychainCredential, loginCommand });
-  const server = buildTestDeps(config, { log: () => {} }, { providerConfigFor });
-  assert.ok(server.ok);
-  const destination = server.value.destinations.find((d) => d.id === "codex");
-  assert.ok(destination?.routing === "registry");
-  assert.equal(destination.active, active);
   const lines: string[] = [];
-  const calls: (readonly [string, readonly string[]])[] = [];
-  const hosts: string[] = [];
-  const authReads: string[] = [];
-  const keychainReader: KeychainReaderDeps = {
-    platform: "darwin", env: {}, loginKeychainPath: "/fixture/login.keychain-db", setTimer: () => () => {},
-    exec: async (file, args) => { calls.push([file, args]); return { stdout: stdout ?? "" }; },
-  };
-  const code = await runDoctor(config, "fixture", true, {
-    ...allPassIO(lines), providerConfigFor, ...(stdout === undefined ? {} : { keychainReader }),
-    readAuthFile: async (path) => { authReads.push(path); return ""; },
-    tlsConnect: async (host) => { hosts.push(host); return { kind: "reachable" }; },
-    listAgentFiles: async () => ["/fixture/agent.md"],
-    readTextFile: async () => "---\nmodel: gpt-6.2-sol\n---\n",
-  }, configuredProviders);
-  assert.deepEqual(authReads, []);
-  return { code, calls, hosts, output: lines.join("\n") };
-};
+  const { config, configuredProviders } = loaded.value;
+  await runDoctor(config, "fixture", true, allPassIO(lines), configuredProviders);
 
-it("probes only Keychain attributes and shows the modification time when the block exists", async () => {
-  const fake = "FAKE-KEYCHAIN-OUTPUT";
-  const { code, calls, hosts, output } = await keychainDoctor(true,
-    `attributes:\n    "mdat"<timedate>=0x32303234303232393132333435365A00  "20240229123456Z\\000"\n${fake}\n`);
-  assert.deepEqual(calls, [["/usr/bin/security", [
-    "find-generic-password", "-s", "Fake Codex Sign-in", "-a", "fake-account", "/fixture/login.keychain-db",
-  ]]]);
-  assert.equal(code, 0);
-  assert.ok(hosts.includes("upstream.example.test"));
-  assert.match(output, /codex auth:\s+Keychain item found/);
-  assert.match(output, /Keychain modified:\s+2024-02-29T12:34:56\.000Z/);
-  assert.equal(output.includes(fake), false);
-  assert.doesNotMatch(output, /agent model:/);
+  assert.deepEqual(lines.filter(line => line.startsWith("  gemini config:")), [
+    "  gemini config:      ignored keys: providers.gemini.signatureCache, providers.gemini.baseUrl",
+  ]);
+  assert.doesNotMatch(lines.join("\n"), /example\.invalid/);
 });
 
-it("does not probe an inactive Keychain provider and reports its workspace pin", async () => {
-  const { code, calls, hosts, output } = await keychainDoctor(false, "");
-  assert.deepEqual(calls, []);
-  assert.equal(hosts.includes("upstream.example.test"), false);
-  assert.match(output, /codex auth:\s+not turned on/);
-  assert.match(output, /agent model:\s+FAIL.*gpt-6\.2-sol.*provider is not configured/);
-  assert.equal(code, 1);
-});
+it("marks Gemini aliases as removed in the model table", async () => {
+  const lines: string[] = [];
+  await runDoctor(defaultConfig(), "fixture", true, allPassIO(lines));
 
-it("returns exit code 1 and reports probe_unavailable when the Keychain probe is absent", async () => {
-  const { code, output } = await keychainDoctor(true, undefined);
-  assert.equal(code, 1);
-  assert.match(output, /codex auth:\s+UNAVAILABLE \(probe_unavailable .*fixture login/);
-});
-
-it("prints only a fixed failure code for malformed Keychain output", async () => {
-  const fake = "FAKE-MALFORMED-KEYCHAIN-OUTPUT";
-  const { code, output } = await keychainDoctor(true, fake);
-  assert.match(output, /codex auth:\s+UNAVAILABLE \(malformed .*fixture login/);
-  assert.equal(output.includes(fake), false);
-  assert.equal(code, 1);
-});
-
-it("redacts the Keychain auth row at the doctor write site", async () => {
-  const fake = "FAKE-KEYCHAIN-REDACTION-CONTROL";
-  assert.equal(registerExactCredential("codex", fake), true);
-  const { output } = await keychainDoctor(true, "", `fixture login ${fake}`);
-  assert.match(output, /codex auth:\s+UNAVAILABLE .*fixture login /);
-  assert.equal(output.includes(fake), false);
+  assert.match(lines.join("\n"), /^\s*neon\s+→\s+gemini-4-neon\s+gemini\s+gen:\S*\s+removed\s+\(derived\)$/m);
 });
 
 const failingProbeIO = (lines: string[]) => ({
@@ -609,6 +611,20 @@ describe("runDoctor — model redirects", () => {
     assert.equal(tlsConnect.mock.calls.some(({ arguments: [host] }) => host.includes("kimi")), false);
   });
 
+  it("shows a dead rule without a failure or a restart hint when the live rule agrees", async () => {
+    const target = "gemini:carbon";
+    const { code, output } = await redirectDoctor({ [source]: { target } }, [{ kind: "dead", source, target }]);
+    assert.equal(code, 0);
+    assert.match(output, /^  redirect:\s+claude-opus-5-5 → gemini:carbon \(dead: route removed; turns stay on Claude\)$/m);
+    assert.doesNotMatch(output, /live redirect:|restart the relay/);
+  });
+
+  it("marks a dead rule in the live report when the file rule differs", async () => {
+    const { output } = await redirectDoctor(codexRule, [{ kind: "dead", source, target: "gemini:carbon" }]);
+    assert.match(output, /^  live redirect:\s+claude-opus-5-5 → gemini:carbon \(dead: route removed; turns stay on Claude\)$/m);
+    assert.match(output, /restart the relay/);
+  });
+
   it("shows an off rule without requiring its target to resolve", async () => {
     const { code, output } = await redirectDoctor({ [source]: { target: "retired:model", enabled: false } });
     assert.equal(code, 0);
@@ -719,16 +735,30 @@ describe("runDoctor — model redirects", () => {
 });
 
 describe("runDoctor — agent model scan", () => {
-  it("reports a Gemini auto pin on one info row and exits zero", async () => {
+  it("fails a Gemini pin with the removed notice", async () => {
+    const lines: string[] = [];
+    const code = await runDoctor(defaultConfig(), "fixture", true, {
+      ...allPassIO(lines),
+      listAgentFiles: async () => ["/project/.claude/agents/worker.md"],
+      readTextFile: async () => "---\nmodel: neon\n---\n",
+    });
+
+    assert.deepEqual({ code, agentRows: lines.filter(line => line.startsWith("  agent model:")) }, {
+      code: 1,
+      agentRows: ['  agent model:        FAIL "/project/.claude/agents/worker.md": model "neon". The Gemini route was removed. Subswitch no longer sends the agy sign-in.'],
+    });
+  });
+
+  it("reports a Kimi auto pin on one info row and exits zero", async () => {
     const lines: string[] = [];
     const code = await runDoctor(defaultConfig(), "/path/subswitch.config.json", true, {
       ...allPassIO(lines),
       listAgentFiles: async () => ["/project/.claude/agents/ne\u0085on\nworker.md"],
-      readTextFile: async () => "---\nmodel: neon\n---\n",
+      readTextFile: async () => "---\nmodel: k3\n---\n",
     });
     assert.deepEqual({ code, agentRows: lines.filter(line => line.startsWith("  agent model:")) }, {
       code: 0,
-      agentRows: ['  agent model:        info "/project/.claude/agents/ne?on\\nworker.md": model "neon" uses your Gemini sign-in in auto mode. Set providers.gemini.enabled to false to turn it off.'],
+      agentRows: ['  agent model:        info "/project/.claude/agents/ne?on\\nworker.md": model "k3" uses your Kimi sign-in in auto mode. Set providers.kimi.enabled to false to turn it off.'],
     });
   });
 
