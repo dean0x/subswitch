@@ -247,9 +247,9 @@ export class ClaudeAuthManager implements ClaudeAuth {
   }
   private refreshOnce(initial: RecordState): Promise<Result<ClaudeCredential, ProxyError>> {
     if (this.refresh) return this.refresh;
-    const owner = createHash("sha256").update(JSON.stringify([
+    const owner = JSON.stringify([
       this.options.oauthTokenUrl, initial.access, initial.refresh,
-    ])).digest("hex");
+    ]);
     this.refresh = coordinateNativeRefresh(
       "claude", this.options.store.coordinationKey, owner, () => this.performRefresh(initial),
     ).then(result => {
