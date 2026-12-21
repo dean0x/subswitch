@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
-import { addAbortListener } from "node:events";
-import { IncomingMessage, ServerResponse } from "node:http";
+import { addAbortListener, once } from "node:events";
+import { createServer, IncomingMessage, ServerResponse } from "node:http";
 import { Socket } from "node:net";
 import { it, type TestContext } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
+import { loadConfig } from "../../src/config.js";
+import { createKimiHandler } from "../../src/kimi-handler.js";
 import { renderLogLine } from "../../src/logger.js";
+import { createZaiHandler } from "../../src/zai-handler.js";
 import { createMessagesLegHandler, type MessagesLegOptions } from "../../src/messages-leg.js";
 import type { ProviderCredential } from "../../src/provider-auth.js";
 import { providerEvents } from "../../src/provider-events.js";
@@ -36,7 +39,7 @@ const client = (t: TestContext) => {
   return { req, res, end, writeHead, responseBody, responseHeader };
 };
 
-const rig = (t: TestContext, reply: Response | typeof fetch, options: RigOptions = {}) => {
+const rig = (t: TestContext, reply: Response | typeof fetch, options: RigOptions = {}, upstreamUrl = url) => {
   const first = client(t);
   const { errorFrame, countAggregateUtf8Bytes } = options;
   const fetchImpl = t.mock.fn<typeof fetch>(typeof reply === "function" ? reply : async () => reply);
@@ -44,7 +47,7 @@ const rig = (t: TestContext, reply: Response | typeof fetch, options: RigOptions
   const buildHeaders = t.mock.fn((value: ProviderCredential<"kimi">) => ({ ...value.authHeaders }));
   const logs: string[] = [];
   const handler = createMessagesLegHandler({
-    name: "Example", url, aggregateId: "kimi", events: providerEvents("kimi"),
+    name: "Example", url: upstreamUrl, aggregateId: "kimi", events: providerEvents("kimi"),
     bounds: {
       requestTimeoutMs: 5000, streamIdleTimeoutMs: 5000, maxSseEventBytes: 1024, maxAggregateBytes: 1024, maxTurnBytes: 128,
       ...options.bounds,
@@ -336,6 +339,45 @@ it("returns only an error when UTF-8 bytes exceed the selected aggregate cap", a
   assert.deepEqual(JSON.parse(responseBody()), { type: "error", error: { type: "api_error", message: "Example stream interrupted" } });
 });
 
+it("counts the aggregate in UTF-8 bytes on the real Z.ai and Kimi handlers", async t => {
+  const limits = { maxAggregateBytes: 950, maxSseEventBytes: 1024 };
+  const loaded = loadConfig({ configPath: "fixture", env: {}, readFile: () => JSON.stringify({ providers: {
+    kimi: limits, zai: { ...limits, baseUrl: "https://api.z.ai/api/anthropic/" },
+  } }) });
+  assert.ok(loaded.ok);
+  const { kimi, zai } = loaded.value.config.providers;
+  assert.ok(kimi && zai);
+  let text = "";
+  const paths: string[] = [];
+  const shared = {
+    logger: { log() {} }, cache: new ReasoningCache(4, 4096, true),
+    fetchImpl: (async url => { paths.push(String(url)); return sseResponse(textReply.replace("hello", text)); }) satisfies typeof fetch,
+  };
+  const auth = { refreshable: false, forceRefresh: async () => err(signInError) };
+  const handlers = [
+    ["Z.ai", createZaiHandler({ ...shared, provider: zai, auth: {
+      ...auth, getCredentials: async () => ok({ provider: "zai", authHeaders: {} }),
+    } })],
+    ["Kimi", createKimiHandler({ ...shared, provider: kimi, auth: {
+      ...auth, deviceId: "fixture-device", getCredentials: async () => ok(credential),
+    } })],
+  ] as const;
+  for (const [name, handler] of handlers) {
+    for (text of ["a".repeat(200), "é".repeat(200)]) {
+      const { req, res, responseBody } = client(t);
+      await handler.handleMessages(req, res, Buffer.from(JSON.stringify(body)), body, "wire-model");
+      if (text.startsWith("a")) {
+        assert.equal(res.statusCode, 200, name);
+        assert.deepEqual(JSON.parse(responseBody()).content, [{ type: "text", text }]);
+      } else {
+        assert.equal(res.statusCode, 502, name);
+        assert.deepEqual(JSON.parse(responseBody()), { type: "error", error: { type: "api_error", message: `${name} stream interrupted` } });
+      }
+    }
+  }
+  assert.deepEqual(paths.slice(0, 2), Array(2).fill("https://api.z.ai/api/anthropic/v1/messages"));
+});
+
 it("uses string length for the aggregate cap when the leg does not select UTF-8 bytes", async (t) => {
   const text = "é".repeat(200);
   const { send, res, responseBody } = rig(t, sseResponse(textReply.replace("hello", text)), {
@@ -416,4 +458,26 @@ it("ends a pending sign-in wait when the client closes, with no upstream request
 
   assert.equal(settled, true);
   assert.equal(fetchImpl.mock.callCount(), 0);
+});
+
+it("refuses an HTTP redirect without requesting its target", async t => {
+  const paths: (string | undefined)[] = [];
+  const server = createServer((req, res) => {
+    paths.push(req.url);
+    req.resume();
+    if (req.url === "/start") res.writeHead(307, { location: "/target" }).end();
+    else res.writeHead(204).end();
+  });
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const upstream = `http://127.0.0.1:${address.port}/start`;
+  const { send, res } = rig(t, fetch, {}, upstream);
+  await send(body);
+  assert.equal(res.statusCode, 502);
+  assert.deepEqual(paths, ["/start"]);
+  assert.equal((await fetch(upstream, { redirect: "follow" })).status, 204);
+  assert.deepEqual(paths, ["/start", "/start", "/target"]);
 });
