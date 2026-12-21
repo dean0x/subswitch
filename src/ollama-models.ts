@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { ollamaList } from "./ollama-list.js";
 import { isPlainObject } from "./plain-object.js";
 import { err, ok } from "./result.js";
 import type { Result } from "./result.js";
@@ -22,7 +23,8 @@ const DIGEST_REFERENCE = /^(?:(?:mlx|ggml|llamacpp):)?(?:sha256[:-])?[0-9a-f]{12
 
 const text = z.string();
 const optionalText = text.optional();
-const texts = z.array(text);
+const texts = ollamaList(text);
+const strictList = { checkUnknownKeys: true } as const;
 const integer = z.number().refine(Number.isInteger);
 const optionalInt = integer.optional();
 const timestamp = z.iso.datetime({ offset: true });
@@ -56,35 +58,36 @@ const showReply = z.strictObject({
   license: optionalText, licenses: texts.optional(), modelfile: optionalText, parameters: optionalText,
   template: optionalText, system: optionalText, renderer: optionalText, parser: optionalText,
   template_source: optionalText, details,
-  messages: z.array(z.strictObject({ role: text, content: text })).optional(), ...remoteKeys,
+  messages: ollamaList(z.strictObject({ role: text, content: text }), strictList).optional(), ...remoteKeys,
   model_info: jsonObject, projector_info: jsonObject.optional(),
-  tensors: z.array(z.strictObject({ name: text, type: text, shape: z.array(integer.refine((n) => n >= 0)) })).optional(),
+  tensors: ollamaList(z.strictObject({ name: text, type: text, shape: ollamaList(integer.refine((n) => n >= 0)) }),
+    { ...strictList, limit: 8192 }).optional(),
   capabilities: texts.optional(),
   // types/model/thinking.go:11-38. Default can be null, but its key is required.
   thinking: z.strictObject({
-    values: z.array(z.union([z.boolean(), text.min(1)])), default: z.unknown().refine((value) => value !== undefined),
+    values: ollamaList(z.union([z.boolean(), text.min(1)])), default: z.unknown().refine((value) => value !== undefined),
   }).optional(),
   voices: texts.optional(),
-  manifests: z.array(z.strictObject({ digest: optionalText, runner: optionalText, format: optionalText,
-    selected: z.boolean().optional() })).optional(),
+  manifests: ollamaList(z.strictObject({ digest: optionalText, runner: optionalText, format: optionalText,
+    selected: z.boolean().optional() }), strictList).optional(),
   modified_at: timestamp, requires: optionalText, serving_context_length: optionalInt,
 });
 export type OllamaShowReply = z.infer<typeof showReply>;
 
 // api/types.go:206-216,230-239,655-694,702-710; llm/server.go:284-293.
 const tokenCount = z.int().nonnegative().optional();
-const tokenLogprob = z.strictObject({ token: text, logprob: z.number(), bytes: z.array(integer).optional() });
+const tokenLogprob = z.strictObject({ token: text, logprob: z.number(), bytes: ollamaList(integer).optional() });
 const chatChunk = z.strictObject({
   model: text, ...remoteKeys, created_at: timestamp,
   message: z.strictObject({
     role: z.literal("assistant"), content: text, thinking: optionalText, images: texts.optional(),
-    tool_calls: z.array(z.strictObject({ id: z.unknown().optional(),
-      function: z.strictObject({ index: integer, name: text, arguments: jsonObject }) })).optional(),
+    tool_calls: ollamaList(z.strictObject({ id: z.unknown().optional(),
+      function: z.strictObject({ index: integer, name: text, arguments: jsonObject }) }), strictList).optional(),
     tool_name: optionalText, tool_call_id: optionalText,
   }),
   done: z.boolean(), done_reason: optionalText,
   _debug_info: z.strictObject({ rendered_template: text, image_count: optionalInt }).optional(),
-  logprobs: z.array(tokenLogprob.extend({ top_logprobs: z.array(tokenLogprob).optional() })).optional(),
+  logprobs: ollamaList(tokenLogprob.extend({ top_logprobs: ollamaList(tokenLogprob, strictList).optional() }), strictList).optional(),
   total_duration: optionalInt, load_duration: optionalInt, prompt_eval_count: tokenCount,
   prompt_eval_cached_count: tokenCount, prompt_eval_duration: optionalInt, eval_count: tokenCount,
   eval_duration: optionalInt,

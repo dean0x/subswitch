@@ -169,6 +169,44 @@ it("enforces the body caps in UTF-8 bytes and the tags row cap", () => {
     blocked("model_unverified"));
 });
 
+it("limits families and capabilities in each tags row without losing its verdict", () => {
+  const makeTag = [(list: unknown[]) => ({ ...row, details: { ...row.details, families: list } }),
+    (list: unknown[]) => ({ ...row, capabilities: list })];
+  for (const withList of makeTag) {
+    const atLimit: unknown[] = Array(1024).fill("llama");
+    assert.equal(valueOf(tags([withList(atLimit)])).rows[0]?.kind, "show");
+    const valid = withList([...atLimit, "llama"]);
+    const malformed = withList([...atLimit, null]);
+    for (const tag of [valid, malformed]) {
+      const body = json({ models: [tag] });
+      assert.ok(Buffer.byteLength(body) < 1_048_576);
+      const [candidate] = valueOf(parseOllamaTagsReply(body, address, version)).rows;
+      assert.equal(candidate?.kind, "checked");
+      assert.deepEqual(candidate.verdict, blocked("model_unverified"));
+    }
+  }
+});
+
+it("limits nested tensor dimensions before it validates the show list items", () => {
+  const work = showWork();
+  const atLimit: unknown[] = Array(1024).fill(1);
+  const withShape = (shape: unknown[]) => json({ ...show, tensors: [{ name: "tensor", type: "F32", shape }] });
+  assert.equal(projectOllamaShowEvidence(work, 200, withShape(atLimit)).verdict.routable, true);
+  for (const last of [1, null]) {
+    const body = withShape([...atLimit, last]);
+    assert.ok(Buffer.byteLength(body) < 1_048_576);
+    assert.deepEqual(projectOllamaShowEvidence(work, 200, body).verdict, blocked("model_unverified"));
+  }
+});
+
+it("keeps unknown show keys when a different array item is invalid", () => {
+  const work = showWork();
+  const body = json({ ...show, manifests: [{ digest: 1 }, { new_key: true }] });
+  const checked = projectOllamaShowEvidence(work, 200, body);
+  assert.deepEqual(checked.verdict, blocked("model_unverified"));
+  assert.equal(checked.evidence.hasUnverifiedKeys, true);
+});
+
 it("refuses remote, unknown, or malformed show replies without raw text", () => {
   const candidate = showWork();
   for (const body of [json({ ...show, remote_host: "" }), json({ ...show, remote_model: null })]) {

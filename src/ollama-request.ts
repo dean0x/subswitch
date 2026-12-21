@@ -8,6 +8,7 @@ import { MAX_CONTENT_BLOCKS } from "./codex-response.js";
 import { deriveConversationKey } from "./conversation-key.js";
 import type { OllamaShowCapabilities } from "./ollama-discovery.js";
 import type { OllamaErrorCode } from "./ollama-errors.js";
+import { ollamaList, ollamaListInput } from "./ollama-list.js";
 import { isOllamaCloudName, ollamaModelRoutability, parseOllamaModelId } from "./ollama-models.js";
 import type { OllamaExplicitRunner, OllamaModelEvidence } from "./ollama-models.js";
 import type { createOllamaThinkingCache, OllamaThinkingScope } from "./ollama-stream.js";
@@ -22,14 +23,14 @@ const RESULT_IMAGE = "[Image omitted]";
 const UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
 const jsonObject = z.custom<ObjectValue>((value) => object(value) !== undefined);
-const blockList = z.custom<unknown[]>((value) => Array.isArray(value) && value.length <= MAX_CONTENT_BLOCKS);
-const list = z.custom<unknown[]>(Array.isArray);
+const blockList = ollamaListInput(MAX_CONTENT_BLOCKS);
+const requestList = ollamaListInput(8192);
 const content = z.union([z.string(), blockList]);
 const optionalValue = z.unknown().optional();
 const requestShape = z.strictObject({
-  model: z.unknown(), messages: list, max_tokens: z.int().nonnegative().optional(), stream: z.boolean().optional(),
+  model: z.unknown(), messages: requestList, max_tokens: z.int().nonnegative().optional(), stream: z.boolean().optional(),
   temperature: z.number().optional(), top_p: z.number().optional(), top_k: z.number().optional(),
-  stop_sequences: z.array(z.string()).optional(), system: optionalValue, tools: list.optional(),
+  stop_sequences: ollamaList(z.string()).optional(), system: optionalValue, tools: requestList.optional(),
   tool_choice: optionalValue, metadata: optionalValue, cache_control: optionalValue, thinking: optionalValue,
   output_config: optionalValue, context_management: optionalValue,
 });

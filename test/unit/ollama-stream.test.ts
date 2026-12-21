@@ -112,6 +112,26 @@ it("rejects malformed chat fields before any content from the chunk goes out", a
   }
 });
 
+it("limits nested log probability bytes before it validates the list items", () => {
+  const atLimit: unknown[] = Array(1024).fill(97);
+  const withBytes = (bytes: unknown[]) => line(chunk("private", {
+    logprobs: [{ token: "a", logprob: -1, top_logprobs: [{ token: "b", logprob: -2, bytes }] }],
+  }));
+  assert.equal(validateOllamaChunk(withBytes(atLimit), version).ok, true);
+  for (const last of [97, null]) {
+    const body = withBytes([...atLimit, last]);
+    assert.ok(body.length < 4 * 1024 * 1024);
+    assert.deepEqual(validateOllamaChunk(body, version), { ok: false, error: { code: "bad_reply" } });
+  }
+});
+
+it("keeps unknown chat keys when a different array item is invalid", () => {
+  const body = line(chunk("private", { logprobs: [
+    { token: "a", logprob: -1, bytes: [null] }, { token: "b", logprob: -2, new_key: true },
+  ] }));
+  assert.deepEqual(validateOllamaChunk(body, version), { ok: false, error: { code: "bad_reply", unknownKey: true } });
+});
+
 it("rejects a chunk that exceeds the block count before it emits a block", async () => {
   for (const count of [1024, 1025]) {
     const message = tools(...Array.from({ length: count }, () => call(undefined)));

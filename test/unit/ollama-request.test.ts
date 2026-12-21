@@ -327,6 +327,21 @@ it("rejects a request above its body window before mapping a tool schema", () =>
   assert.deepEqual(parseOllamaRequest(raw, raw.length - 1), { ok: false, error: "request_invalid" });
 });
 
+for (const [field, item, max] of [
+  ["stop_sequences", "stop", 1024], ["messages", user("question"), 8192], ["tools", tool, 8192],
+] as const) {
+  it(`limits ${field} before it maps list items`, () => {
+    const atLimit: unknown[] = Array(max).fill(item);
+    assert.ok(parse({ [field]: atLimit }).ok);
+    const overLimit = bytes({ [field]: [...atLimit, item] });
+    assert.ok(overLimit.length < WINDOW);
+    const parsed = parseOllamaRequest(overLimit, WINDOW);
+    assert.equal(parsed.ok, false);
+    assert.equal(parsed.error, "request_invalid");
+    assert.deepEqual(parse({ [field]: [...atLimit, null] }), { ok: false, error: "request_invalid" });
+  });
+}
+
 it("refuses invalid UTF-8 and non-finite JSON values before mapping", () => {
   const invalidUtf8 = Buffer.concat([bytes().subarray(0, -1), Buffer.from(',"system":"'), Buffer.from([255]), Buffer.from('"}')]);
   for (const raw of [invalidUtf8,
