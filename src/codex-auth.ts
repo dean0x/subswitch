@@ -310,7 +310,6 @@ export class CodexAuthManager implements ProviderAuth<"codex"> {
     if (!raw.ok) return raw;
     const file = parseAuthFile(raw.value);
     if (!file.ok) return file;
-    // This value stays in memory and only until the renewal ends. Never log or store it.
     const owner = JSON.stringify([
       this.oauthTokenUrl,
       file.value.tokens.account_id,

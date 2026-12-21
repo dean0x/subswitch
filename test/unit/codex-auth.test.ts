@@ -391,17 +391,24 @@ describe("CodexAuthManager", () => {
           await released;
           return tokenResponse(accessToken(3_600_000), `renewed-${urls.length}`);
         }) as typeof fetch;
-        const renew = (oauthTokenUrl: string) => new CodexAuthManager({
-          store: createFsAuthFileStore(path), oauthTokenUrl, logger: noopLogger,
-          events: providerEvents("codex"), fetchImpl, now: () => NOW_MS,
-        }).forceRefresh();
+        const renew = (oauthTokenUrl: string, afterRead = () => {}) => {
+          const store = createFsAuthFileStore(path);
+          const observed: AuthFileStore = { ...store, read: () => store.read().finally(afterRead) };
+          return new CodexAuthManager({
+            store: observed, oauthTokenUrl, logger: noopLogger,
+            events: providerEvents("codex"), fetchImpl, now: () => NOW_MS,
+          }).forceRefresh();
+        };
 
         const first = renew(OAUTH_URL);
         await started;
         await writeFile(path, JSON.stringify(tokensFor(changes)));
-        const second = renew(url);
-        // The second renewal must join or queue before the first one can finish.
-        await new Promise((resolve) => setTimeout(resolve, 50));
+        let markRead = () => {};
+        const secondRead = new Promise<void>((resolve) => { markRead = resolve; });
+        const second = renew(url, markRead);
+        // After its first read, the second renewal joins or queues in the same turn.
+        await secondRead;
+        await new Promise((resolve) => setImmediate(resolve));
         assert.deepEqual(urls, [OAUTH_URL]);
         assert.deepEqual(await readdir(dir), ["auth.json"], "a renewal keeps its state in memory only");
         release();
