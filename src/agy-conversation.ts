@@ -36,6 +36,7 @@ export interface AgySession {
   readonly bridgeName: string;
   readonly prompt: (text: string, timeoutMs: number) => Promise<Outcome<PromptEnd>>;
   readonly cancel: () => Outcome;
+  readonly revoke: () => void;
   /** Revoke the MCP binding and stop the process group. Settle after cleanup. */
   readonly stop: (inspectEvidence?: boolean) => Promise<void>;
   readonly hookEvidence?: () => AgyHookEvidence;
@@ -58,6 +59,7 @@ export interface AgyConversationDeps {
   /** Return 16 bytes in lowercase hex. */
   readonly randomToolId?: () => string;
   readonly start: (context: StartContext) => Promise<Outcome<AgySession>>;
+  readonly onStart?: () => void;
   readonly report: (error: AgyErrorCode) => void;
   readonly reportPrevention?: (result: AgyPrevention, hook: AgyHookEvidence) => void;
   readonly recordUsage?: (sample: AgyUsageSample) => void;
@@ -211,6 +213,7 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
   const liveIds = new Map<string, Slot>();
   const recentIds = new Set<string>();
   let starting = false;
+  let startRetry: { readonly at: number; readonly error: AgyErrorCode } | undefined;
   let closed = false;
   let next = 0;
 
@@ -265,6 +268,7 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
     const turn = slot.turn;
     delete slot.turn;
     const session = slot.session;
+    if (error === "relay_shutting_down") session?.revoke();
     if (cancel && active(prior) && prior.type !== "closing") session?.cancel();
     slot.startup.abort();
     const stopped = session === undefined ? slot.launch : session.stop(slot.violation !== undefined);
@@ -284,6 +288,9 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
       phase(slot, { type: "dead" });
     }, () => { reportPrevention(); deps.report("process_exited"); });
     if (error !== undefined) {
+      if (prior.type === "starting" && error !== "relay_shutting_down") {
+        startRetry = { at: now() + AGY_FIXED_LIMITS.startRetryDelayMs, error };
+      }
       deps.report(error);
       if (replyError) replyOf(prior)?.fail(error);
     }
@@ -567,7 +574,9 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
 
   const start = (slot: Slot, body: AgyRequest, key: AgyHistoryKey, text: string, reply: AgyConversationReply, evict?: Slot): void => {
     starting = true;
+    startRetry = undefined;
     slots.add(slot);
+    deps.onStart?.();
     const turn = makeTurn(slot, body, key);
     const launch = async (): Promise<void> => {
       if (evict !== undefined) {
@@ -659,6 +668,7 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
       return dispatch(matched, { type: "request", body, reply, tail: newTail, key: key.value, base: priorKey.value });
     }
     if (!history.some(({ role }) => role === "user")) return err("invalid_request");
+    if (startRetry !== undefined && now() < startRetry.at) return err(startRetry.error);
     if (starting) return err("busy");
     const live = [...slots].filter(({ state }) => state.type !== "dead");
     let evict: Slot | undefined;

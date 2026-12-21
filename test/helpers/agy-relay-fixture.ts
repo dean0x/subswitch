@@ -1,0 +1,79 @@
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { TestContext } from "node:test";
+import { prepareAgyWorkspaces } from "../../src/agy-workspace.js";
+import { loadConfig } from "../../src/config.js";
+import { err, ok } from "../../src/result.js";
+import { createProxyServer, listenServer } from "../../src/server.js";
+import { fakeAgy } from "./agy-fake-acp.js";
+import { buildTestDeps } from "./server-deps.js";
+
+const readProfile = (agy: object | undefined) => {
+  const loaded = loadConfig({ configPath: "/fixture/config.json", env: {}, globalConfigPath: false,
+    readFile: () => JSON.stringify({ providers: { agy } }) });
+  assert.ok(loaded.ok);
+  return loaded.value;
+};
+
+export const agyRequest = (text = "hello", stream = true) => ({ model: "agy:neon", max_tokens: 100, stream,
+  messages: [{ role: "user", content: text }] });
+
+const workspaceOptions = {
+  entryPath: "/mock/hook.js", nodePath: "/mock/node",
+  fileFs: { uid: 100, realpath: (path: string) => path, checkExecutable: () => {},
+    lstat: (path: string) => ({ uid: 100, mode: 0o755, isFile: () => path === "/mock/hook.js" || path === "/mock/node",
+      isDirectory: () => path === "/" || path === "/mock" }) },
+};
+
+export const agyRelayFixture = async (t: TestContext, scenario: Parameters<typeof fakeAgy>[1],
+  { initial = {}, failFirstStart = false }: { initial?: object | false; failFirstStart?: boolean } = {}) => {
+  const dir = await mkdtemp(join(tmpdir(), "subswitch-agy-relay-"));
+  const fake = fakeAgy(dir, scenario);
+  let file = readProfile(initial === false ? undefined : initial);
+  let now = 0;
+  let starts = 0;
+  const prepares: string[] = [];
+  const events: string[] = [];
+  const built = buildTestDeps(file.config, { log: (_level, event) => events.push(event) }, { providerDeps: { agy: {
+    now: () => now,
+    prepare: async (port: number, binaryPath?: string, sweep?: () => boolean) => {
+      prepares.push(binaryPath ?? "default");
+      const ready = await prepareAgyWorkspaces(dir, port, { ...workspaceOptions, ...(sweep === undefined ? {} : { sweep }) });
+      if (!ready.ok) return err(ready.error.code);
+      return ok({ stateDir: dir, workspaces: ready.value, runner: { start: async (...args: Parameters<typeof fake.runner.start>) => {
+        if (++starts === 1 && failFirstStart) return err("start_failed" as const);
+        return fake.runner.start(...args);
+      } } });
+    },
+  } } });
+  assert.ok(built.ok);
+  const deps = built.value;
+  let current = deps.initialSnapshot;
+  const server = createProxyServer(deps, () => current);
+  t.after(async () => {
+    await deps.shutdownProviders();
+    fake.stop();
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(dir, { recursive: true });
+  });
+  const listen = await listenServer(server, 0, "127.0.0.1");
+  assert.ok(listen.ok);
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const { port } = address;
+  const url = `http://127.0.0.1:${port}`;
+  return { dir, port, events, prepares, get starts() { return starts; }, advance: (ms: number) => { now += ms; },
+    post: (body: object) => fetch(`${url}/v1/messages`, { method: "POST", body: JSON.stringify(body), signal: AbortSignal.timeout(5000) }),
+    reload: (agy: object | undefined) => {
+      const next = readProfile(agy);
+      const result = deps.buildReloadSnapshot(next, file, current);
+      assert.ok(result.ok);
+      current = result.value;
+      file = next;
+    },
+    shutdown: deps.shutdownProviders, trace: () => readFile(join(dir, "trace.jsonl"), "utf8"),
+  };
+};

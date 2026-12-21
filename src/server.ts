@@ -4,8 +4,10 @@ import { openaiErrorBody, registerExactCredential } from "./errors.js";
 import { execFile, spawn } from "node:child_process";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { homedir } from "node:os";
+import { createAgyLeg, replyAgyFailure, type AgyLegRuntime } from "./agy-leg.js";
 import { AGY_MCP_PATH, createAgyMcp, type AgyMcp } from "./agy-mcp.js";
-import { createAgyRunner, type AgyRunner } from "./agy-runner.js";
+import { createAgyRunner, type AgyRunner, type AgyStartError } from "./agy-runner.js";
+import { prepareAgyWorkspaces } from "./agy-workspace.js";
 import { CursorConversations } from "./cursor-conversations.js";
 import { CURSOR_ERRORS, CURSOR_START_RETRY_DELAY_MS, cursorStartupReply, isRetryableCursorStart, type CursorErrorCode } from "./cursor-errors.js";
 import { countCursorTokens, prepareCursorRequest, type CursorLegLimits } from "./cursor-handler.js";
@@ -180,7 +182,11 @@ export interface ProviderDepsById {
     readonly onStart?: (port: number) => void;
     readonly onClose?: () => void;
   };
-  readonly agy: { readonly prepare: () => Promise<Result<void, "not_checked">> };
+  readonly agy: {
+    readonly prepare: (port: number, binaryPath: string | undefined, sweep: () => boolean) =>
+      Promise<Result<Omit<AgyLegRuntime, "port">, AgyStartError>>;
+    readonly now?: () => number;
+  };
 }
 
 /** Injected provider deps, by provider id. buildDeps uses the live deps for a missing entry. */
@@ -448,6 +454,45 @@ const createCursorProvider = (ownedPort: () => number | undefined, sweep: () => 
   return { get restartOnly() { return restartOnly; }, close, viewFor };
 };
 
+const prepareLiveAgy: ProviderDepsById["agy"]["prepare"] = async (port, binaryPath, sweep) => {
+  const state = await subswitchStateDir(process.env, homedir());
+  if (!state.ok) return err("controls_unavailable");
+  const workspaces = await prepareAgyWorkspaces(state.value, port, { sweep });
+  if (!workspaces.ok) return err(workspaces.error.code);
+  return ok({ stateDir: state.value, workspaces: workspaces.value, runner: resolveLiveAgy(binaryPath) });
+};
+
+const createAgyProvider = (ownedPort: () => number | undefined, sweep: () => boolean,
+  logger: Logger, mcp: AgyMcp, deps?: ProviderDepsById["agy"]) => {
+  let started: { readonly settings: AgyRestartSettings; readonly leg: ReturnType<typeof createAgyLeg> } | undefined;
+  let closing: Promise<void> | undefined;
+  const close = (): Promise<void> => closing ??= started?.leg.close() ?? Promise.resolve();
+  const viewFor = (provider: Config["providers"]["agy"], pingIntervalMs: number): ProviderHandler => {
+    const { now } = deps ?? {};
+    const leg = createAgyLeg({ provider, logger, mcp, pingIntervalMs, ...(now === undefined ? {} : { now }),
+      onStart: () => { started ??= { settings: agyRestartSettings(provider), leg }; },
+      prepare: async () => {
+        const port = ownedPort();
+        if (port === undefined) return err("controls_unavailable");
+        const ready = await (deps?.prepare ?? prepareLiveAgy)(port, provider.binaryPath, sweep);
+        return ready.ok ? ok({ ...ready.value, port }) : ready;
+      },
+    });
+    return {
+      handleMessages: async (req, res, raw, parsed, model) => {
+        if (closing !== undefined) { replyAgyFailure(res, "relay_shutting_down"); return; }
+        return (started?.leg ?? leg).handleMessages(req, res, raw, parsed, model);
+      },
+      handleCountTokens: (req, res, raw) => {
+        if (closing !== undefined) { replyAgyFailure(res, "relay_shutting_down"); return; }
+        leg.handleCountTokens(req, res, raw);
+      },
+      close,
+    };
+  };
+  return { get restartOnly() { return started?.settings; }, close, viewFor };
+};
+
 /**
  * The first Kimi URL key on a loopback address. Only injected test deps can serve one:
  * the live store pairs only with the region hosts.
@@ -570,7 +615,7 @@ interface HotBuildDeps {
   readonly pins: PinMap;
   readonly forwardAnthropic: AnthropicForwarder;
   readonly codex: ProviderHandler;
-  readonly lifecycle: ReturnType<typeof createProviderLifecycle<ReturnType<typeof createCursorProvider>>>;
+  readonly lifecycle: ReturnType<typeof createProviderLifecycle<ReturnType<typeof createCursorProvider>, ReturnType<typeof createAgyProvider>>>;
   readonly keyReaderDeps: TogetherKeyReaderDeps;
   readonly kimiDeps: KimiStoreDeps;
   readonly routingOptions: RoutingOptions;
@@ -599,6 +644,8 @@ function reuseFallback(current: HotDeps | undefined, rules: readonly PrimaryRedi
   return unchanged ? current.fallback : undefined;
 }
 
+const agyNotOptedIn = notOptedInHandler("agy", "agy", "Run `subswitch login agy`.");
+
 function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBuildDeps, current?: HotDeps): Result<HotDeps, "deferred"> {
   const { logger, quota, pins, forwardAnthropic, codex, lifecycle, keyReaderDeps, kimiDeps, routingOptions } = deps;
   const { together, kimi, cursor: cursorConfig } = config.providers;
@@ -606,7 +653,7 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
   const generation = lifecycle.replace({
     together: { config: together, deps: keyReaderDeps, create: () => createTogetherProvider(together, logger, keyReaderDeps, routingOptions.fetchImpl) },
     ...(directRequestable(config, "kimi") ? { kimi: { config: kimi, deps: kimiDeps, create: () => createKimiProvider(kimi, logger, kimiDeps) } } : {}),
-  }, directRequestable(config, "cursor"));
+  }, directRequestable(config, "cursor"), directRequestable(config, "agy"));
   if (!generation.ok) return generation;
 
   const destinations = enumerateDestinations(config, routingOptions.providerConfigFor);
@@ -665,6 +712,12 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
     cursorHandler = current !== undefined && isDeepStrictEqual(current.config.providers.cursor, cursorConfig)
       ? current.providers.cursor : cursor.viewFor(cursorConfig, { allowPaidModels, maxRunOutputTokens });
   }
+  const agy = lifecycle.agy;
+  let agyHandler: ProviderHandler = agyNotOptedIn;
+  if (directRequestable(config, "agy") && agy !== undefined) {
+    agyHandler = current !== undefined && isDeepStrictEqual(current.config.providers.agy, config.providers.agy)
+      ? current.providers.agy : agy.viewFor(config.providers.agy, config.limits.pingIntervalMs);
+  }
   const hot = generation.value.providers;
   const togetherOff = notOptedInHandler("Together", "together", hint);
   const providers = {
@@ -674,7 +727,7 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
     kimi: hot.kimi ?? notOptedInHandler("Kimi", "kimi", hint),
     gemini: removedRouteHandler,
     cursor: cursorHandler,
-    agy: notOptedInHandler("agy", "agy"),
+    agy: agyHandler,
   } satisfies HotDeps["providers"];
   const signedIn = (id: ProviderId): boolean => {
     const input = signInInput(destinations, id);
@@ -725,8 +778,15 @@ function cursorRestartSettings(cursor: CursorProviderConfig) {
 }
 
 type CursorRestartSettings = ReturnType<typeof cursorRestartSettings>;
+type AgyRestartSettings = Omit<Config["providers"]["agy"], "optedIn" | "enabled">;
 
-function effectiveConfig(start: Config, candidate: Config, startedCursor: CursorRestartSettings | undefined): Config {
+function agyRestartSettings({ optedIn: _optedIn, enabled: _enabled, ...settings }: Config["providers"]["agy"]): AgyRestartSettings {
+  return settings;
+}
+
+type StartedSettings = { readonly cursor: CursorRestartSettings | undefined; readonly agy: AgyRestartSettings | undefined };
+
+function effectiveConfig(start: Config, candidate: Config, started: StartedSettings): Config {
   const { codex, pingIntervalMs, ...kept } = restartSettings(start);
   const { optedIn, enabled, aliases, allowPaidModels, maxRunOutputTokens } = candidate.providers.cursor;
   const { configVersion: _version, accessProfiles: _profiles, routes: _routes, ...hot } = candidate;
@@ -738,19 +798,25 @@ function effectiveConfig(start: Config, candidate: Config, startedCursor: Cursor
     providers: {
       ...candidate.providers,
       codex: { ...codex, aliases: candidate.providers.codex.aliases },
-      cursor: providerState("cursor", candidate.providers.cursor).requestable && startedCursor !== undefined
-        ? { ...startedCursor, optedIn, ...(enabled === undefined ? {} : { enabled }), aliases, allowPaidModels, maxRunOutputTokens }
+      cursor: providerState("cursor", candidate.providers.cursor).requestable && started.cursor !== undefined
+        ? { ...started.cursor, optedIn, ...(enabled === undefined ? {} : { enabled }), aliases, allowPaidModels, maxRunOutputTokens }
         : candidate.providers.cursor,
+      agy: providerState("agy", candidate.providers.agy).requestable && started.agy !== undefined
+        ? { ...started.agy, optedIn: candidate.providers.agy.optedIn,
+          ...(candidate.providers.agy.enabled === undefined ? {} : { enabled: candidate.providers.agy.enabled }) }
+        : candidate.providers.agy,
     },
   };
 }
 
-function restartRequired(start: Config, candidate: Config, previousFile: Config, startedCursor: CursorRestartSettings | undefined): boolean {
+function restartRequired(start: Config, candidate: Config, previousFile: Config, started: StartedSettings): boolean {
   return candidate.port !== previousFile.port ||
     !isDeepStrictEqual(restartSettings(candidate), restartSettings(start)) ||
     (start.codexIngress.enabled && candidate.limits.maxBufferedBodyBytes !== start.limits.maxBufferedBodyBytes) ||
-    (providerState("cursor", candidate.providers.cursor).requestable && startedCursor !== undefined &&
-      !isDeepStrictEqual(cursorRestartSettings(candidate.providers.cursor), startedCursor));
+    (providerState("cursor", candidate.providers.cursor).requestable && started.cursor !== undefined &&
+      !isDeepStrictEqual(cursorRestartSettings(candidate.providers.cursor), started.cursor)) ||
+    (providerState("agy", candidate.providers.agy).requestable && started.agy !== undefined &&
+      !isDeepStrictEqual(agyRestartSettings(candidate.providers.agy), started.agy));
 }
 
 /** Vet config before the server wires its production dependencies. */
@@ -777,9 +843,11 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     maxUpstreamSockets: config.anthropic.maxUpstreamSockets,
     logger,
   });
-  const lifecycle = createProviderLifecycle((ownedPort, sweep) =>
-    createCursorProvider(ownedPort, sweep, logger, routingOptions.providerDeps?.cursor));
   const agyMcp = createAgyMcp();
+  const lifecycle = createProviderLifecycle(
+    (ownedPort, sweep) => createCursorProvider(ownedPort, sweep, logger, routingOptions.providerDeps?.cursor),
+    (ownedPort, sweep) => createAgyProvider(ownedPort, sweep, logger, agyMcp, routingOptions.providerDeps?.agy),
+  );
   const pins = new PinMap(quota.clock);
   const hotBuild = { logger, quota, pins, forwardAnthropic, routingOptions, keyReaderDeps: keyReaders.together, lifecycle,
     kimiDeps: routingOptions.providerDeps?.kimi ?? liveKimiStoreDeps(),
@@ -792,8 +860,8 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
   const reloadBuilder = (startFile: Config): ServerDeps["buildReloadSnapshot"] => ({ config: raw }, previousFile, current) => {
     if (stopping) return err("deferred");
     if (!vetCredentialHosts(raw, noopLogger, vetOptions(raw)).ok) return err("host");
-    const startedCursor = lifecycle.cursor?.restartOnly;
-    const effective = effectiveConfig(config, raw, startedCursor);
+    const started = { cursor: lifecycle.cursor?.restartOnly, agy: lifecycle.agy?.restartOnly };
+    const effective = effectiveConfig(config, raw, started);
     // The overlay must neither hide a file conflict nor introduce a live one.
     if (explicitAliasConflicts(raw).length > 0 || routingNameCollisions(effective).length > 0) return err("schema");
     const table = vetRedirects(effective, routingOptions.providerConfigFor);
@@ -802,7 +870,7 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     if (!snapshot.ok) return snapshot;
     // Report host warnings for the settings that take effect, not for the file candidate.
     vetCredentialHosts(effective, logger, vetOptions(effective));
-    if (restartRequired(startFile, raw, previousFile.config, startedCursor)) logger.log("info", "config_restart_required");
+    if (restartRequired(startFile, raw, previousFile.config, started)) logger.log("info", "config_restart_required");
     // The reload gate publishes this snapshot in the same synchronous call.
     pins.publishBindings(snapshot.value.modelRedirects);
     return snapshot;
@@ -830,8 +898,9 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     disableCursorSweep: lifecycle.disableSweep,
     shutdownProviders() {
       stopping = true;
+      const drain = lifecycle.shutdown();
       agyMcp.close();
-      return lifecycle.shutdown();
+      return drain;
     },
     keyEnvs: mapKeyProviders(id => keyReaders[id].env),
   });
@@ -1101,6 +1170,7 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
   let inFlight = 0;
 
   const server = new SubswitchServer(() => {
+    void deps.shutdownProviders();
     agyMcp.close();
     deps.sharedRouting?.close();
     deps.forwardOpenai?.close();
@@ -1366,9 +1436,13 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
               removedRouteHandler.reply(res);
             } else if (decision.provider === "cursor" && !providerState("cursor", config.providers.cursor).requestable) {
               snapshot.replyCursorNotOptedIn(res);
+            } else if (decision.provider === "agy" && !directRequestable(config, "agy")) {
+              agyNotOptedIn.reply(res);
             } else {
               // The relay is the origin on the translated leg. It cannot translate a body it cannot hold.
-              res.writeHead(413, synthesizedHeaders());
+              const headers = synthesizedHeaders();
+              if (decision.provider === "agy") headers["x-should-retry"] = "false";
+              res.writeHead(413, headers);
               res.end(toAnthropicErrorBody("request_too_large", `request body exceeds ${config.limits.maxBufferedBodyBytes} bytes`));
             }
             drainRejectedUpload(req);

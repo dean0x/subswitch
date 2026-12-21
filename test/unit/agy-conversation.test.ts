@@ -66,6 +66,7 @@ const fakeProcess = (ctx: Parameters<AgyConversationDeps["start"]>[0]) => {
     bridgeName: "ssabcdefghijklmnop",
     prompt: (prompt) => { prompts.push(prompt); const run = deferred<Awaited<ReturnType<AgySession["prompt"]>>>(); turns.push(run); return run.promise; },
     cancel: () => { operations.push("cancel"); return ok(undefined); },
+    revoke: () => {},
     stop: async () => { operations.push("stop"); },
   };
   const call = (opts: { closeOnAnswer?: boolean } = {}) => {

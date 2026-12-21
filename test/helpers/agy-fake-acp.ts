@@ -113,8 +113,15 @@ const mcpClient = (value: unknown, signal: AbortSignal, baseId: number) => {
       await drain(await rpc("notifications/initialized"));
       await drain(await rpc("tools/list", baseId + 1));
     },
-    call: async (name: string, id: number, cancel?: AbortSignal) => drain(await rpc("tools/call", baseId + id + 2, { name, arguments: {} }, cancel)),
-    close: async () => drain(await send("DELETE")),
+    call: async (name: string, id: number, cancel?: AbortSignal) => {
+      const result: unknown = await (await rpc("tools/call", baseId + id + 2, { name, arguments: {} }, cancel)).json();
+      return object(object(result)?.result)?.isError === true;
+    },
+    close: async () => {
+      const reply = await send("DELETE");
+      await drain(reply);
+      return reply.status;
+    },
   };
 };
 
@@ -208,7 +215,7 @@ const acpPeer = async (child: FakeChild, cwd: string, scenario: FakeAgyScenario,
                 return;
               }
               const callBatch = (tools: readonly string[], start: number) => tools.slice(0, 32).map(async (tool, i) => {
-                const next = mcp.call(tool, start + i);
+                const next = mcp.call(tool, start + i).then((isError) => trace({ kind: "mcp_result", isError }));
                 if (a.duplicate === "parallel") await Promise.all([next, mcp.call(tool, start + i)]);
                 else await next;
                 if (a.duplicate === "after") await mcp.call(tool, start + i);
@@ -217,7 +224,9 @@ const acpPeer = async (child: FakeChild, cwd: string, scenario: FakeAgyScenario,
               if (a.whileHeld) update(a.whileHeld);
               await Promise.all(calls);
               if (a.lateTools) await Promise.all(callBatch(a.lateTools, 32));
-            } finally { if (!turnSignal.aborted) await mcp.close(); }
+            } finally {
+              if (!turnSignal.aborted) await trace({ kind: "mcp_close", status: await mcp.close() });
+            }
           }));
           break;
         }
@@ -248,6 +257,7 @@ const acpPeer = async (child: FakeChild, cwd: string, scenario: FakeAgyScenario,
           break;
         }
         case "session/cancel":
+          await trace({ kind: "session/cancel" });
           if (scenario.cancel !== "unclean" && active) {
             active.abort.abort();
             child.send({ id: active.id, result: { stopReason: "cancelled" } });

@@ -151,27 +151,32 @@ const hold = async (binding: Binding, id: AgyRpcId, params: unknown, res: Server
     return;
   }
   binding.reserved.add(id);
-  const { result, consumed } = await new Promise<{ result: AgyMcpToolResult; consumed: boolean }>((resolve) => {
-    const finish = (result: AgyMcpToolResult, consumed = false): boolean => {
+  const result = await new Promise<AgyMcpToolResult | undefined>((resolve) => {
+    const finish = (result?: AgyMcpToolResult): boolean => {
       if (binding.held.get(id) !== post) return false;
       binding.held.delete(id);
       clearTimeout(timer);
       res.off("close", reportLost);
-      resolve({ result, consumed });
+      resolve(result);
       return true;
     };
     const isOpen = () => binding.held.get(id) === post && !res.destroyed && !res.writableEnded;
     const call: AgyMcpCall = { name, input, session: binding.sessionOwner, requestId: id, isOpen,
-      answer: (result) => isOpen() && finish(result, true) };
-    const post: HeldPost = { settleLost: () => finish(notice), notifyLost: () => turn.lost(call) };
+      answer: (result) => isOpen() && finish(result) };
+    const post: HeldPost = { settleLost: () => {
+      if (!finish()) return false;
+      // Send the error before the owner can cancel the prompt or stop the process.
+      decline();
+      return true;
+    }, notifyLost: () => turn.lost(call) };
     const reportLost = (): void => { if (post.settleLost()) post.notifyLost(); };
     const timer = setTimeout(reportLost, binding.owner.holdTimeoutMs);
     binding.held.set(id, post);
     res.once("close", reportLost);
     const accepted = turn.hold(call);
-    if (!accepted.ok && finish(notice)) turn.fail(accepted.error);
+    if (!accepted.ok && post.settleLost()) turn.fail(accepted.error);
   });
-  if (!consumed) { answer(res, 200, rpcResult(id, result)); return; }
+  if (result === undefined) return;
   if (res.destroyed) { turn.fail("process_exited"); return; }
   const failed = (): void => {
     res.off("error", failed).off("close", failed);

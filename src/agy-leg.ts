@@ -18,22 +18,28 @@ import type { Logger } from "./logger.js";
 import { AGY_EVENTS } from "./provider-events.js";
 import type { ProviderHandler } from "./provider-handler.js";
 import { respondJson } from "./provider-transport.js";
-import { err, ok } from "./result.js";
+import { err, ok, type Result } from "./result.js";
 
-interface AgyLegOptions {
+export interface AgyLegRuntime {
   readonly runner: Pick<AgyRunner, "start">;
   readonly workspaces: AgyWorkspaces;
-  readonly mcp: Pick<AgyMcp, "bind">;
-  readonly provider: Config["providers"]["agy"];
   readonly port: number;
   readonly stateDir: string;
+}
+
+interface AgyLegOptions {
+  readonly prepare: () => Promise<Result<AgyLegRuntime, AgyErrorCode>>;
+  readonly mcp: Pick<AgyMcp, "bind">;
+  readonly provider: Config["providers"]["agy"];
   readonly pingIntervalMs: number;
   readonly logger: Pick<Logger, "log">;
+  readonly now?: () => number;
+  readonly onStart?: () => void;
   readonly onPrevention?: (result: AgyPrevention, hook: AgyHookEvidence) => void;
 }
 
 const unavailable = (res: ServerResponse): boolean => res.destroyed || res.writableEnded;
-const replyFailure = (res: ServerResponse, error: AgyErrorCode): void => {
+export const replyAgyFailure = (res: ServerResponse, error: AgyErrorCode): void => {
   if (unavailable(res)) return;
   const { status, type, text, headers } = AGY_ERRORS[error];
   if (res.headersSent) res.end(toAnthropicErrorSse(type, text));
@@ -119,14 +125,16 @@ const createReply = (res: ServerResponse, model: string, stream: boolean, pingIn
     },
     tools: (calls) => { send("tool_use", calls); },
     end: ({ stopReason }) => { send(stopReason === "max_turn_requests" || stopReason === "cancelled" ? "end_turn" : stopReason); },
-    fail: (error) => { if (!finished) { finish(); replyFailure(res, error); } },
+    fail: (error) => { if (!finished) { finish(); replyAgyFailure(res, error); } },
   };
   return { reply, done };
 };
 
-const startSession = (options: AgyLegOptions): AgyConversationDeps["start"] => async (context) => {
-  const { workspaces, runner, mcp, provider, port } = options;
+const startSession = (options: AgyLegOptions, ready: AgyLegRuntime): AgyConversationDeps["start"] => async (context) => {
+  const { workspaces, runner, port } = ready;
+  const { mcp, provider } = options;
   const { signal } = context;
+  if (signal.aborted) return err("relay_shutting_down");
   const created = await workspaces.create();
   if (!created.ok) return err(created.error.code);
   const workspace = created.value;
@@ -175,16 +183,27 @@ const startSession = (options: AgyLegOptions): AgyConversationDeps["start"] => a
     if (!opened.ok) { await stop(); return opened; }
     return ok({ bridgeName: workspace.bridgeName,
       prompt: (text, timeoutMs) => acp.prompt([{ type: "text", text }], timeoutMs),
-      cancel: acp.cancel, stop, hookEvidence: () => hookEvidence });
+      revoke: binding.value.revoke, cancel: acp.cancel, stop, hookEvidence: () => hookEvidence });
   } finally { signal.removeEventListener("abort", abort); }
 };
 
-export const createAgyLeg = (options: AgyLegOptions): ProviderHandler => {
-  const { provider, pingIntervalMs, logger, port, stateDir } = options;
-  const recorder = new AgyUsageRecorder(stateDir, port, logger);
+export const createAgyLeg = (options: AgyLegOptions): ProviderHandler & { close(): Promise<void> } => {
+  const { provider, pingIntervalMs, logger, now, onStart } = options;
+  let recorder: AgyUsageRecorder | undefined;
+  let start: AgyConversationDeps["start"] | undefined;
   const report = (error: AgyErrorCode): void => { logger.log("warn", AGY_ERRORS[error].event); };
   const conversations = createAgyConversations(provider, {
-    start: startSession(options), report, recordUsage: (sample) => { recorder.record(sample); },
+    ...(now === undefined ? {} : { now }), ...(onStart === undefined ? {} : { onStart }),
+    start: async (context) => {
+      if (start === undefined) {
+        const ready = await options.prepare();
+        if (!ready.ok) return ready;
+        recorder = new AgyUsageRecorder(ready.value.stateDir, ready.value.port, logger);
+        start = startSession(options, ready.value);
+      }
+      return start(context);
+    },
+    report, recordUsage: (sample) => { recorder?.record(sample); },
     reportPrevention: (result, hook) => {
       logger.log("warn", result === "refused_by_agy" ? AGY_EVENTS.refusedByAgy : AGY_EVENTS.preventionUnknown);
       options.onPrevention?.(result, hook);
@@ -199,6 +218,6 @@ export const createAgyLeg = (options: AgyLegOptions): ProviderHandler => {
       return undefined;
     },
     handleCountTokens: (_req, res, raw) => { respondJson(res, 200, JSON.stringify({ input_tokens: estimateTokens(raw) })); },
-    close: async () => { await conversations.close(); await recorder.flush(); },
+    close: async () => { await conversations.close(); await recorder?.flush(); },
   };
 };

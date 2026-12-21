@@ -15,6 +15,7 @@ import type { ProviderHandler } from "../../src/provider-handler.js";
 import { err, ok } from "../../src/result.js";
 import { createProxyServer, listenServer } from "../../src/server.js";
 import { fakeAgy } from "../helpers/agy-fake-acp.js";
+import { agyRelayFixture, agyRequest } from "../helpers/agy-relay-fixture.js";
 import { buildTestDeps } from "../helpers/server-deps.js";
 import { rawHttpRequest, startFakeUpstream, startSubswitch } from "./fake-upstreams.js";
 
@@ -113,8 +114,82 @@ it("exchanges a tool result over the relay bridge with the fake ACP peer", async
   assert.ok(binding.value.server.headers.every(({ value }) => !trace.includes(value)));
 });
 
-const agyRequest = (text = "hello", stream = true) => ({ model: "agy:neon", max_tokens: 100, stream,
-  messages: [{ role: "user", content: text }] });
+it("keeps a failed agy start local and permits a new start after the retry deadline", async (t) => {
+  const relay = await agyRelayFixture(t, { prompts: [[{ kind: "text", deltas: ["answer"] }]] }, { failFirstStart: true });
+  for (const elapsed of [0, 29_999]) {
+    relay.advance(elapsed);
+    const refusal = await relay.post(agyRequest());
+    assert.equal(refusal.status, 503, `Elapsed time: ${elapsed} ms`);
+    assert.equal(refusal.headers.get("x-should-retry"), "false");
+    assert.match(await refusal.text(), /Subswitch could not start agy/);
+    assert.equal(relay.starts, 1);
+  }
+  relay.advance(1);
+  const success = await relay.post(agyRequest());
+  assert.equal(success.status, 200);
+  assert.match(await success.text(), /"text":"answer"/);
+  assert.equal(relay.starts, 2);
+  assert.deepEqual(relay.prepares, ["default"]);
+});
+
+it("reloads agy opt-in without preparation and retains the started settings", async (t) => {
+  const relay = await agyRelayFixture(t, { prompts: [[{ kind: "text", deltas: ["before reload"] }],
+    [{ kind: "text", deltas: ["after reload"] }]] }, { initial: false });
+  const opening = agyRequest("original prompt", false);
+  assert.match(await (await relay.post(opening)).text(), /Run `subswitch login agy`/);
+  relay.reload({ binaryPath: "/fixture/before" });
+  assert.match(await (await relay.post({ ...opening, messages: [] })).text(), /invalid format for agy/);
+  assert.deepEqual(relay.prepares, []);
+  relay.reload({ binaryPath: "/fixture/active" });
+  const reply = await relay.post(opening);
+  assert.equal(reply.status, 200);
+  const assistant: unknown = await reply.json();
+  assert.deepEqual(relay.prepares, ["/fixture/active"]);
+  relay.reload({ enabled: false });
+  assert.match(await (await relay.post(opening)).text(), /Run `subswitch login agy`/);
+  relay.reload({ binaryPath: "/fixture/after" });
+  assert.ok(relay.events.includes("config_restart_required"));
+  const continuation = await relay.post({ ...opening, messages: [...opening.messages, assistant, { role: "user", content: "next" }] });
+  assert.equal(continuation.status, 200);
+  assert.match(await continuation.text(), /after reload/);
+  assert.equal(relay.starts, 1);
+  assert.deepEqual(relay.prepares, ["/fixture/active"]);
+});
+
+for (const agy of [undefined, { enabled: false }, {}]) {
+  it(`refuses an over-window agy request locally with config ${JSON.stringify(agy)}`, async (t) => {
+    const relay = await startSubswitch({ limits: { maxBufferedBodyBytes: 64 }, providers: { agy } });
+    t.after(relay.close);
+    const response = await fetch(`${relay.url}/v1/messages`, { method: "POST", body: JSON.stringify(agyRequest("x".repeat(200))),
+      signal: AbortSignal.timeout(3000) });
+    assert.equal(response.status, agy?.enabled === undefined && agy !== undefined ? 413 : 400);
+    if (agy === undefined || agy.enabled === false) {
+      assert.match(await response.text(), /agy is not turned on\. Run `subswitch login agy`\./);
+    } else {
+      assert.equal(response.headers.get("x-should-retry"), "false");
+      assert.match(await response.text(), /request_too_large/);
+    }
+    assert.deepEqual(relay.refusedStoreCalls, []);
+  });
+}
+
+it("does not prepare agy on bind, health, a token count, a bad ID or an invalid turn", async (t) => {
+  const relay = await startSubswitch({ providers: { agy: {} } });
+  t.after(relay.close);
+  const post = (path: string, body: object) => fetch(`${relay.url}${path}`, { method: "POST", body: JSON.stringify(body),
+    signal: AbortSignal.timeout(3000) });
+  const health = await fetch(`${relay.url}/__subswitch/health`, { signal: AbortSignal.timeout(3000) });
+  assert.equal(health.status, 200);
+  await health.text();
+  const count = await post("/v1/messages/count_tokens", agyRequest());
+  assert.equal(count.status, 200);
+  assert.match(await count.text(), /input_tokens/);
+  const badId = await post("/v1/messages", { ...agyRequest(), model: "agy:helium" });
+  assert.match(await badId.text(), /must name a listed agy model ID/);
+  const invalid = await post("/v1/messages", { ...agyRequest(), messages: [] });
+  assert.match(await invalid.text(), /invalid format for agy/);
+  assert.deepEqual(relay.refusedStoreCalls, []);
+});
 
 const legFixture = async (t: TestContext, scenario: Parameters<typeof fakeAgy>[1],
   options: { breakWorkspace?: boolean; breakBridge?: boolean; idleMs?: number } = {}) => {
@@ -155,9 +230,9 @@ const legFixture = async (t: TestContext, scenario: Parameters<typeof fakeAgy>[1
     if (item.ok) await chmod(item.value.cwd, 0o700);
     return item;
   } };
-  handler = createAgyLeg({ runner: fake.runner, workspaces: options.breakWorkspace ? broken : workspaces,
-    mcp: options.breakBridge ? { bind: () => err("controls_unavailable") } : mcp,
-    port, stateDir: dir, provider: { ...loaded.value.config.providers.agy, streamIdleTimeoutMs: options.idleMs ?? 300_000 },
+  handler = createAgyLeg({ prepare: async () => ok({ runner: fake.runner, workspaces: options.breakWorkspace ? broken : workspaces,
+    port, stateDir: dir }), mcp: options.breakBridge ? { bind: () => err("controls_unavailable") } : mcp,
+    provider: { ...loaded.value.config.providers.agy, streamIdleTimeoutMs: options.idleMs ?? 300_000 },
     pingIntervalMs: 15, logger });
   const post = (body: object, suffix = "") => fetch(`http://127.0.0.1:${port}/v1/messages${suffix}`,
     { method: "POST", body: JSON.stringify(body), signal: AbortSignal.timeout(3000) });
