@@ -21,7 +21,9 @@ const chunk = (content = "", extra: object = {}) => ({
 });
 const done = (reason = "stop", extra: object = {}) => chunk("", { done: true, done_reason: reason, ...extra });
 const line = (data: object) => Buffer.from(`${JSON.stringify(data)}\n`);
-const call = (id: unknown, args: unknown = { Name: "Paris" }) => ({ id, function: { index: 17, name: "weather", arguments: args } });
+const call = (id: unknown, args: unknown = { Name: "Paris" }, name = "weather") => ({
+  id, function: { index: 17, name, arguments: args },
+});
 const tools = (...toolCalls: ReturnType<typeof call>[]) => ({ role: "assistant", content: "Here.", tool_calls: toolCalls });
 const toolDone = () => done("stop", { message: tools(call("call_abc12345")) });
 const thought = (thinking: string) => chunk("", { message: { role: "assistant", content: "", thinking } });
@@ -98,10 +100,10 @@ it("maps split UTF-8 lines to ordered events and deltas with final usage", async
 });
 
 it("maps whole calls from early and done chunks in array order with unique valid ids", async () => {
-  const early = chunk("", { message: tools(call("call_abc12345", { First: true })) });
-  const terminal = done("stop", { message: tools(call(undefined, { Second: true }), call("!invalid"),
+  const early = chunk("", { message: tools(call("call_abc12345", { City: "Paris" })) });
+  const terminal = done("stop", { message: tools(call(undefined, { Zone: "UTC" }, "time"), call("!invalid"),
     call("call_abc12345"), call(42), call("a".repeat(65))) });
-  const { events } = await translate([line(early), line(terminal)]);
+  const { events, frames, aggregate } = await translate([line(early), line(terminal)]);
   const blocks = events.filter((event) => event["type"] === "content_block_start");
   const ids = blocks.flatMap((event) => {
     const block = event["content_block"];
@@ -113,12 +115,24 @@ it("maps whole calls from early and done chunks in array order with unique valid
   for (const id of ids) assert.match(String(id), /^[A-Za-z0-9_-]{1,64}$/);
   const deltas = events.filter((event) => event["type"] === "content_block_delta");
   assert.deepEqual(deltas.slice(0, 4).map((event) => event["delta"]), [
-    { type: "text_delta", text: "Here." }, { type: "input_json_delta", partial_json: '{"First":true}' },
-    { type: "text_delta", text: "Here." }, { type: "input_json_delta", partial_json: '{"Second":true}' },
+    { type: "text_delta", text: "Here." }, { type: "input_json_delta", partial_json: '{"City":"Paris"}' },
+    { type: "text_delta", text: "Here." }, { type: "input_json_delta", partial_json: '{"Zone":"UTC"}' },
   ]);
   assert.equal(deltas.length, 8);
   assert.equal(events.filter((event) => event["type"] === "content_block_stop").length, 8);
   assert.deepEqual(events.at(-2)?.["delta"], { stop_reason: "tool_use", stop_sequence: null });
+  const reply = aggregate(frames);
+  assert.ok(reply.ok && reply.value.kind === "message");
+  assert.deepEqual(reply.value.message["content"], [
+    { type: "text", text: "Here." },
+    { type: "tool_use", name: "weather", id: "call_abc12345", input: { City: "Paris" } },
+    { type: "text", text: "Here." },
+    { type: "tool_use", name: "time", id: "toolu_fixture_0", input: { Zone: "UTC" } },
+    { type: "tool_use", name: "weather", id: "toolu_fixture_1", input: { Name: "Paris" } },
+    { type: "tool_use", name: "weather", id: "toolu_fixture_2", input: { Name: "Paris" } },
+    { type: "tool_use", name: "weather", id: "toolu_fixture_3", input: { Name: "Paris" } },
+    { type: "tool_use", name: "weather", id: "toolu_fixture_4", input: { Name: "Paris" } },
+  ]);
 });
 
 it("keeps repeated upstream tool IDs distinct across replies so both results parse", async () => {
@@ -397,9 +411,20 @@ it("keeps unsigned thinking only for the same replay scope after a clean stop", 
   const cache = createOllamaThinkingCache();
   const replay = { cache, scope };
   const id = "call_abc12345";
-  const result = await translate([line(thought("private ")), line(thought("thought")), line(toolDone())], { replay });
+  const firstThought = "[private-a]";
+  const secondThought = "[private-b]";
+  const result = await translate([line(thought(firstThought)), line(thought(secondThought)), line(toolDone())], { replay });
   assert.ok(!result.frames.join("").includes("thinking"));
-  assert.deepEqual(cache.get(scope, id), [{ type: "thinking", thinking: "private thought" }]);
+  for (const marker of [firstThought, secondThought]) {
+    assert.ok(result.frames.every((frame) => !frame.includes(marker)), `Client frames contain ${marker}`);
+  }
+  const reply = result.aggregate(result.frames);
+  assert.ok(reply.ok && reply.value.kind === "message");
+  assert.deepEqual(reply.value.message["content"], [
+    { type: "text", text: "Here." },
+    { type: "tool_use", name: "weather", id: "call_abc12345", input: { Name: "Paris" } },
+  ]);
+  assert.deepEqual(cache.get(scope, id), [{ type: "thinking", thinking: "[private-a][private-b]" }]);
   for (const key of ["conversationKey", "canonicalName", "digest"] as const) {
     assert.equal(cache.get({ ...scope, [key]: "different" }, id), undefined);
   }
