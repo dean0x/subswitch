@@ -19,10 +19,10 @@ const deferred = <T>() => {
 
 const rig = async (t: TestContext) => {
   const mcp = createAgyMcp();
-  const uploads = new Map<string, () => void>();
+  const uploads: { path: string; received: () => void }[] = [];
   const server = http.createServer((req, res) => {
     void mcp.handle(req, res);
-    uploads.get(req.url ?? "")?.();
+    for (const { path, received } of uploads) if (path === req.url) received();
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => { mcp.close(); server.closeAllConnections(); return new Promise<void>((resolve) => server.close(() => resolve())); });
@@ -73,7 +73,7 @@ const rig = async (t: TestContext) => {
       assert.ok(session);
       const target = new URL(`?upload=${name}`, url);
       const received = deferred<void>();
-      uploads.set(`${target.pathname}${target.search}`, received.resolve);
+      uploads.push({ path: `${target.pathname}${target.search}`, received: received.resolve });
       const body = JSON.stringify({ jsonrpc: "2.0", ...frame });
       const request = http.request(target, { method: "POST", signal: AbortSignal.timeout(3000),
         headers: { [CAP]: capability, [SESSION]: session, "content-length": Buffer.byteLength(body) } });
@@ -92,7 +92,7 @@ const rig = async (t: TestContext) => {
       assert.ok(session);
       const target = new URL(`?upload=${name}`, url);
       const { promise, resolve } = deferred<void>();
-      uploads.set(`${target.pathname}${target.search}`, resolve);
+      uploads.push({ path: `${target.pathname}${target.search}`, received: resolve });
       const request = http.request(target, { method: "POST", headers: { [CAP]: capability, [SESSION]: session, "content-length": "20" } });
       request.on("error", () => {});
       t.after(() => { request.destroy(); });
