@@ -3,8 +3,10 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promi
 import { request, type IncomingMessage } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { pipeline } from "node:stream";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { createSseParser, type SseEvent } from "../../src/codex-response.js";
 import { loadConfig } from "../../src/config.js";
 import { isPlainObject } from "../../src/plain-object.js";
 import { buildDeps, createProxyServer, liveApiKeyReaderDeps } from "../../src/server.js";
@@ -13,7 +15,7 @@ import { ZAI_KEY_SPEC } from "../../src/zai-auth.js";
 import { messageFrames, nativeEvents } from "../../test/fixtures/native-messages.js";
 import {
   askLine, blocksOf, checkToolResults, close, createReadFixture, gatedMain, objectFromJson, prepareClientFolder,
-  privateFolder, readRequestBody, type LiveArguments, type Mode,
+  privateFolder, readRequestBody, textOf, type LiveArguments, type Mode,
 } from "./live-check-shared.js";
 
 const REPO_ROOT = dirname(fileURLToPath(new URL("../../package.json", import.meta.url)));
@@ -129,14 +131,15 @@ const TOOL_REQUEST = { ...MAIN_REQUEST, tools: [TOOL], messages: [TOOL_ASK], too
 const FIXTURE_USE = { type: "tool_use", id: "toolu_probe", name: TOOL.name, input: {} };
 const SSE = { "content-type": "text/event-stream" };
 
-const simulatedWire = async (name: ProbeName, _url: string, { headers, signal }: RequestInit): Promise<Response> => {
+const simulatedWire = async (fixtureName: string, name: ProbeName, { headers, signal }: RequestInit): Promise<Response> => {
   if (name === "bad_key") return Response.json({ error: { code: 1002 } }, { status: new Headers(headers).get("authorization") === BAD_BEARER ? 401 : 500 });
   if (name === "plan_limit" || name === "rate_limit") {
     return Response.json({ error: { code: SIMULATED_CODES[name] } }, { status: 429, headers: { "retry-after": "7" } });
   }
+  const text = name === "tool_replay" || name === "tool_cache_miss" ? fixtureName : "ready";
   const events = name === "tool_call_and_fold" ? nativeEvents([
     { type: "thinking", thinking: "fixture thought" }, FIXTURE_USE,
-  ]) : nativeEvents([{ type: "text", text: "ready" }]);
+  ]) : nativeEvents([{ type: "text", text }]);
   const frames = messageFrames(events);
   if (name !== "cancel") return new Response(frames.join(""), { headers: SSE });
   return new Response(new ReadableStream({ start(controller) {
@@ -181,12 +184,13 @@ function createCaseRunner(socket: string, cap: ReturnType<typeof capTransport>, 
 const text = async (reply: IncomingMessage) => (await readRequestBody(reply, MAX_REPLY_BYTES))?.toString("utf8") ?? "";
 const json = async (reply: IncomingMessage) => objectFromJson(await text(reply));
 
-async function runToolCases({ run, checks, source }: ReturnType<typeof createCaseRunner>, readOutput: string) {
-  const folded = async (reply: IncomingMessage) => {
-    const message = await json(reply);
-    return reply.statusCode === 200 && isMessage(message) && message?.["stop_reason"] === "end_turn" &&
-      blocksOf(message["content"])?.some(block => block["type"] === "text" && typeof block["text"] === "string" && block["text"].trim() !== "") === true;
-  };
+export function continuationMatches(message: Record<string, unknown> | undefined, fixtureName: string): boolean {
+  return isMessage(message) && message?.["stop_reason"] === "end_turn" &&
+    blocksOf(message["content"])?.some(block => textOf(block)?.match(/[\w-]+/g)?.includes(fixtureName)) === true;
+}
+
+async function runToolCases({ run, checks, source }: ReturnType<typeof createCaseRunner>, readOutput: string, fixtureName: string) {
+  const folded = async (reply: IncomingMessage) => reply.statusCode === 200 && continuationMatches(await json(reply), fixtureName);
   let id: string | undefined;
   await run("tool_call_and_fold", { ...TOOL_REQUEST, stream: false }, async reply => {
     const message = await json(reply);
@@ -216,15 +220,76 @@ async function runToolCases({ run, checks, source }: ReturnType<typeof createCas
   }
 }
 
-async function runCases(socket: string, cap: ReturnType<typeof capTransport>, mode: Mode, stop: AbortSignal, readOutput: string) {
+const isEventStream = (reply: IncomingMessage): boolean => reply.statusCode === 200 &&
+  reply.headers["content-type"]?.split(";", 1)[0]?.trim() === "text/event-stream";
+
+const isMessageStart = (frame: Record<string, unknown>): boolean => {
+  const message = frame["message"];
+  return frame["type"] === "message_start" && isPlainObject(message) && message["type"] === "message" &&
+    message["role"] === "assistant" && message["model"] === WIRE_MODEL &&
+    typeof message["id"] === "string" && message["id"] !== "" && Array.isArray(message["content"]) && message["content"].length === 0;
+};
+
+async function* streamFrames(reply: IncomingMessage): AsyncGenerator<Record<string, unknown> | undefined> {
+  const parser = createSseParser(MAX_REPLY_BYTES, false, "discard");
+  let bytes = 0;
+  pipeline(reply, async function* (chunks: AsyncIterable<Buffer>) {
+    for await (const chunk of chunks) {
+      bytes += chunk.byteLength;
+      if (bytes > MAX_REPLY_BYTES) return;
+      yield chunk;
+    }
+  }, parser, () => { /* The parser iterator reports stream errors. */ });
+  for await (const record of parser as AsyncIterable<SseEvent>) {
+    const frame = objectFromJson(record.data);
+    yield record.event !== undefined && frame?.["type"] === record.event ? frame : undefined;
+  }
+  if (bytes > MAX_REPLY_BYTES) yield undefined;
+}
+
+const hasText = (block: unknown, type: "text" | "text_delta"): boolean => isPlainObject(block) &&
+  block["type"] === type && typeof block["text"] === "string" && block["text"].trim() !== "";
+
+export async function hasCompleteTextStream(reply: IncomingMessage): Promise<boolean> {
+  if (!isEventStream(reply)) { reply.destroy(); return false; }
+  let stage: "start" | "content" | "stop" | "done" = "start";
+  let sawText = false;
+  for await (const frame of streamFrames(reply)) {
+    if (frame === undefined) return false;
+    const type = frame["type"];
+    if (type === "ping") continue;
+    if (stage === "start") {
+      if (!isMessageStart(frame)) return false;
+      stage = "content";
+    } else if (stage === "stop") {
+      if (type !== "message_stop") return false;
+      stage = "done";
+    } else if (stage === "done") return false;
+    else {
+      switch (type) {
+        case "content_block_start": sawText ||= hasText(frame["content_block"], "text"); break;
+        case "content_block_delta": sawText ||= hasText(frame["delta"], "text_delta"); break;
+        case "content_block_stop": break;
+        case "message_delta": {
+          const delta = frame["delta"];
+          if (!isPlainObject(delta)) return false;
+          if (delta["stop_reason"] === null) break;
+          if (!sawText || delta["stop_reason"] !== "end_turn") return false;
+          stage = "stop";
+          break;
+        }
+        default: return false;
+      }
+    }
+  }
+  return stage === "done";
+}
+
+async function runCases(socket: string, cap: ReturnType<typeof capTransport>, mode: Mode, stop: AbortSignal, readOutput: string, fixtureName: string) {
   const runner = createCaseRunner(socket, cap, mode, stop);
   const { run, checks } = runner;
-  await run("stream_and_effort", { ...MAIN_REQUEST, stream: true, output_config: { effort: "low" } }, async reply => {
-    const stream = await text(reply);
-    return reply.statusCode === 200 && reply.headers["content-type"]?.startsWith("text/event-stream") === true &&
-      /^event: message_start$/m.test(stream) && /^event: message_stop$/m.test(stream) && !/^event: error$/m.test(stream);
-  });
-  await runToolCases(runner, readOutput);
+  await run("stream_and_effort", { ...MAIN_REQUEST, stream: true, output_config: { effort: "low" } }, hasCompleteTextStream);
+  await runToolCases(runner, readOutput, fixtureName);
   await run("count_tokens", { model: MODEL, messages: [ASK] }, async reply =>
     reply.statusCode === 200 && typeof (await json(reply))?.["input_tokens"] === "number");
   await run("cancel", { ...MAIN_REQUEST, stream: true, messages: [{ role: "user", content: "Count from 1 to 200." }] },
@@ -247,11 +312,18 @@ async function runCases(socket: string, cap: ReturnType<typeof capTransport>, mo
   return { checks, attempts: cap.attempts, success: !stop.aborted && !cap.refused && checks.every(check => check.ok) };
 }
 
-async function cancelStream(reply: IncomingMessage, attempt: Case, stop: AbortSignal): Promise<boolean> {
-  // The first frame must precede cancellation. A fully received upstream reply cannot prove this check.
-  const first = await reply[Symbol.asyncIterator]().next();
-  reply.destroy();
-  if (reply.statusCode !== 200 || first.done === true || attempt.complete) return false;
+export async function cancelStream(reply: IncomingMessage, attempt: Case, stop: AbortSignal): Promise<boolean> {
+  // A fully received upstream reply cannot prove cancellation.
+  let started = false;
+  try {
+    if (!isEventStream(reply)) return false;
+    for await (const frame of streamFrames(reply)) {
+      if (frame?.["type"] === "ping") continue;
+      started = frame !== undefined && isMessageStart(frame) && !attempt.complete;
+      break;
+    }
+  } finally { reply.destroy(); }
+  if (!started) return false;
   for (let poll = 0; poll < 100 && !attempt.cancelled && !stop.aborted; poll++) await sleep(20);
   return attempt.cancelled && !attempt.complete;
 }
@@ -266,12 +338,15 @@ async function exercise(mode: Mode, scratch: string, stop: AbortSignal) {
   const fixture = createReadFixture();
   const folder = await prepareClientFolder(scratch, REPO_ROOT, fixture.packageJson);
   if (!folder.ok) return undefined;
-  const readOutput = `1\t${await readFile(join(folder.value, "package.json"), "utf8")}`;
-  if (readOutput !== fixture.readOutput) return undefined;
+  const packageJson = await readFile(join(folder.value, "package.json"), "utf8");
+  const readOutput = `1\t${packageJson}`;
+  const fixtureName = objectFromJson(packageJson)?.["name"];
+  if (readOutput !== fixture.readOutput || typeof fixtureName !== "string") return undefined;
   const reader = mode === "live" ? liveApiKeyReaderDeps().zai : {
     ...liveApiKeyReaderDeps({ [ZAI_KEY_SPEC.envName]: `fixture-${randomUUID()}` }).zai, platform: "linux" as const,
   };
-  const cap = capTransport(mode, mode === "live" ? (_name, url, init) => fetch(url, init) : simulatedWire, fixture.readOutput, stop);
+  const cap = capTransport(mode, mode === "live" ? (_name, url, init) => fetch(url, init) :
+    (name, _url, init) => simulatedWire(fixtureName, name, init), fixture.readOutput, stop);
   const refuse: typeof fetch = async () => new Response(null, { status: 502 });
   const built = buildDeps(config.value.config, { log() {} }, { liveKeyEnv: {}, fetchImpl: refuse, providerDeps: {
     codex: { fetch: refuse }, zai: { transport: "live", reader, fetch: cap.capped },
@@ -287,7 +362,7 @@ async function exercise(mode: Mode, scratch: string, stop: AbortSignal) {
       proxy.once("error", () => resolve(false));
       proxy.listen(socket, () => resolve(true));
     });
-    return listening ? await runCases(socket, cap, mode, stop, readOutput) : undefined;
+    return listening ? await runCases(socket, cap, mode, stop, readOutput, fixtureName) : undefined;
   } finally {
     if (proxy.listening) await close(proxy);
     await deps.shutdownProviders();

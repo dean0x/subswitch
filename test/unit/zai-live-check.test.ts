@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtemp, readFile, readdir, realpath, rm } from "node:fs/promises";
+import { IncomingMessage } from "node:http";
+import { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it } from "node:test";
 import pkg from "../../package.json" with { type: "json" };
-import { capTransport, LIVE_PHRASE, main } from "../../e2e/gates/zai-live-check.js";
+import { cancelStream, capTransport, continuationMatches, hasCompleteTextStream, LIVE_PHRASE, main } from "../../e2e/gates/zai-live-check.js";
+import { messageFrames, nativeEvents } from "../fixtures/native-messages.js";
 import { SUBSWITCH_VERSION } from "../../src/version.js";
 
 it("runs the registered probe offline in CI and records only simulated results", async t => {
@@ -32,6 +35,73 @@ it("runs the registered probe offline in CI and records only simulated results",
     { name: "plan_limit", source: "simulated", code: 1308, ok: true },
     { name: "rate_limit", source: "simulated", code: 1302, ok: true },
   ] });
+});
+
+const fixtureName = "probe-12345678-1234-1234-1234-123456789abc";
+
+for (const replyText of ["ready", `${fixtureName}-other`]) {
+  it(`rejects unrelated continuation text: ${replyText}`, () => {
+    const message = { type: "message", model: "glm-5.4", stop_reason: "end_turn", content: [{ type: "text", text: replyText }] };
+    assert.equal(continuationMatches(message, fixtureName), false);
+  });
+}
+
+const framesFor = (text: string) => messageFrames(nativeEvents([{ type: "text", text }]).map(event =>
+  event.type === "message_start" ? { ...event, message: {
+    id: "msg_probe", type: "message", model: "glm-5.4", role: "assistant", content: [],
+  } } : event));
+
+function streamReply(body: string): IncomingMessage {
+  const reply = new IncomingMessage(new Socket());
+  reply.statusCode = 200;
+  reply.headers["content-type"] = "text/event-stream";
+  reply.push(Buffer.from(body));
+  return reply;
+}
+
+const validFrames = framesFor("ready");
+const fullStream = validFrames.join("");
+for (const [name, body] of [
+  ["bare event labels", "event: message_start\n\nevent: message_stop\n\n"],
+  ["no text blocks", [validFrames[0], ...validFrames.slice(-2)].join("")],
+  ["only whitespace text", framesFor(" \t").join("")],
+  ["an incomplete stop frame", fullStream.slice(0, -1)],
+  ["a non-normal stop", fullStream.replace('"end_turn"', '"max_tokens"')],
+] as const) {
+  it(`rejects a stream with ${name}`, async () => {
+    const reply = streamReply(body);
+    reply.push(null);
+    assert.equal(await hasCompleteTextStream(reply), false);
+  });
+}
+
+function cancelFixture(firstChunk: string) {
+  const reply = streamReply(firstChunk);
+  const state = { name: "cancel" as const, sent: true, cancelled: false, complete: false };
+  reply.once("close", () => { state.cancelled = true; });
+  return { reply, state };
+}
+
+const firstFrame = validFrames[0] ?? "";
+for (const [name, firstChunk] of [
+  ["an incomplete frame", firstFrame.slice(0, -1)],
+  ["a mismatched event and payload", firstFrame.replace('"message_start"', '"message_stop"')],
+] as const) {
+  it(`does not count ${name} as a frame before cancellation`, { timeout: 3000 }, async () => {
+    const { reply, state } = cancelFixture(firstChunk);
+    reply.push(null);
+    assert.equal(await cancelStream(reply, state, new AbortController().signal), false);
+  });
+}
+
+it("waits for the end of a split frame before cancellation", { timeout: 3000 }, async () => {
+  const { reply, state } = cancelFixture(firstFrame.slice(0, -1));
+  const check = cancelStream(reply, state, new AbortController().signal);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(reply.destroyed, false);
+  reply.push(Buffer.from("\n"));
+  assert.equal(await check, true);
+  assert.equal(state.cancelled, true);
 });
 
 it("checks CI, both terminal handles, and the exact cap phrase before live setup", async () => {
