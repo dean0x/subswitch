@@ -5,7 +5,7 @@ import { z } from "zod";
 import { type Result, ok, err } from "./result.js";
 import { DEFAULT_PORT, DEFAULT_CODEX_AUTH_FILE, expandHome, detectLegacyConfigKeys, MAX_CONFIG_BYTES, readBoundedRegularFile, renderLegacyKeyEntry } from "./config.js";
 import { isPlainObject } from "./plain-object.js";
-import { stagePrivateWrite } from "./private-file.js";
+import { isOwnerControlledFile, stagePrivateWrite } from "./private-file.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -352,7 +352,7 @@ const checkSetupParents = (path: string, create: boolean): boolean => {
 const readPrivateSetup = (path: string): string | null => {
   if (!checkSetupParents(path, false)) throw new Error("unsafe config path");
   const file = readBoundedRegularFile(path, MAX_CONFIG_BYTES, {
-    noFollow: true, acceptStat: stat => stat.nlink === 1 && (process.getuid?.() ?? stat.uid) === stat.uid,
+    noFollow: true, acceptStat: stat => isOwnerControlledFile(stat, process.getuid?.()),
   });
   if (!file.ok) {
     if (file.error.reason === "size") throw new SetupConfigSizeError();

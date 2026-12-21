@@ -1,13 +1,17 @@
 import assert from "node:assert/strict";
-import { link, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import childProcess, { execFile } from "node:child_process";
+import { chmod, link, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
+import { promisify } from "node:util";
+import type { ApiKeyReaderDeps, ApiKeySpec } from "../../src/api-key-reader.js";
 import { loadConfig, MAX_CONFIG_BYTES } from "../../src/config.js";
 import { makeRealFsDeps } from "../../src/init.js";
 import { loginUsage, parseLogin, runLogin, type LoginDeps } from "../../src/login.js";
 import { err, ok } from "../../src/result.js";
-import { vetConfig } from "../../src/server.js";
+import { liveLoginKeychainDeps, vetConfig } from "../../src/server.js";
 
 const key = "fixture_key_value_123";
 const envName = "SUBSWITCH_ZAI_API_KEY";
@@ -20,9 +24,12 @@ const fixture = async (t: TestContext, content = "{}") => {
   const cwd = join(home, "project");
   const path = join(home, "config.json");
   await mkdir(cwd);
-  await writeFile(path, content);
+  await writeFile(path, content, { mode: 0o600 });
   const events: string[] = [];
   const lines: string[] = [];
+  const storeSpecs: ApiKeySpec[] = [];
+  const readBackSpecs: ApiKeySpec[] = [];
+  const recordReadBack = (spec: ApiKeySpec): void => { readBackSpecs.push(spec); events.push("read back"); };
   const fs = makeRealFsDeps({ privateTarget: true });
   let answer: Answer = "yes";
   let password: Answer = key;
@@ -41,8 +48,8 @@ const fixture = async (t: TestContext, content = "{}") => {
         return ok({ ...stage.value, commit: async () => { events.push("rename"); return stage.value.commit(); } });
       },
     },
-    store: async value => { assert.equal(value, key); events.push("store"); return ok(undefined); },
-    readBack: async () => { events.push("read back"); return key; },
+    store: async (value, spec) => { storeSpecs.push(spec); assert.equal(value, key); events.push("store"); return ok(undefined); },
+    readBack: async spec => { recordReadBack(spec); return key; },
     serviceConfigPath: () => undefined,
     validateConfig: config => vetConfig(config, { log() {} }).ok,
     write: line => { lines.push(line); events.push("output"); },
@@ -52,8 +59,9 @@ const fixture = async (t: TestContext, content = "{}") => {
     assert.ok(parsed.ok);
     return runLogin(parsed.value, { ...deps, ...changes });
   };
-  return { deps, run, home, cwd, path, events, lines, read: () => readFile(path, "utf8"),
-    setAnswer: (value: Answer) => { answer = value; }, setPassword: (value: Answer) => { password = value; } };
+  return { deps, run, home, cwd, path, events, lines, storeSpecs, readBackSpecs, recordReadBack,
+    read: () => readFile(path, "utf8"), setAnswer: (value: Answer) => { answer = value; },
+    setPassword: (value: Answer) => { password = value; } };
 };
 
 it("prints the terms first and changes nothing without yes", async t => {
@@ -63,7 +71,9 @@ it("prints the terms first and changes nothing without yes", async t => {
     f.lines.length = 0;
     f.setAnswer(answer);
     assert.equal(await f.run(), 1);
-    assert.match(f.lines[0] ?? "", /officially supported tools.*local relay.*restrict.*ban.*does not hide.*https:\/\/docs\.z\.ai\//);
+    const notice = f.lines[0] ?? "";
+    assert.match(notice, /officially supported tools.*local relay.*restrict.*ban.*does not hide.*https:\/\/docs\.z\.ai\//);
+    assert.match(notice, /A Standard key can charge your Z\.ai balance\. Subswitch cannot tell a Standard key from a Coding Plan key\./);
     assert.equal(f.lines[1], "Nothing changed.");
     assert.deepEqual(f.events, ["output", "question", "output"]);
     assert.equal(await f.read(), "{}");
@@ -72,13 +82,45 @@ it("prints the terms first and changes nothing without yes", async t => {
 
 it("accepts trimmed mixed-case yes once and stores before rename and after staging", async t => {
   const f = await fixture(t, '{"port":5533,"providers":{"zai":{"enabled":false,"requestTimeoutMs":20000}}}');
+  await chmod(f.path, 0o644);
   const before = await stat(f.path);
   f.setAnswer("  YeS \t");
-  assert.equal(await f.run({ env: { ...f.deps.env, [envName]: key }, readBack: async () => {
-    f.events.push("read back");
+  const shellKey = "fixture_shell_value_123";
+  const oldEnvValue = process.env[envName];
+  const platform = Object.getOwnPropertyDescriptor(process, "platform");
+  assert.ok(platform);
+  process.env[envName] = shellKey;
+  Object.defineProperty(process, "platform", { ...platform, value: "darwin" });
+  t.after(() => {
+    if (oldEnvValue === undefined) delete process.env[envName];
+    else process.env[envName] = oldEnvValue;
+    Object.defineProperty(process, "platform", platform);
+  });
+  const read = t.mock.fn(async (..._args: Parameters<ApiKeyReaderDeps["exec"]>) => ({ stdout: `${key}\n` }));
+  const original = Object.getOwnPropertyDescriptor(childProcess, "execFile");
+  assert.ok(original);
+  const fake = Object.assign(() => assert.fail("Unexpected process call"), { [promisify.custom]: read });
+  Object.defineProperty(childProcess, "execFile", { ...original, value: fake });
+  syncBuiltinESMExports();
+  t.after(() => { Object.defineProperty(childProcess, "execFile", original); syncBuiltinESMExports(); });
+  assert.equal(execFile, fake);
+  assert.equal(promisify(execFile), read);
+  const readBack = liveLoginKeychainDeps(f.home).readBack;
+  assert.equal(await f.run({ env: { ...f.deps.env, [envName]: shellKey }, readBack: async spec => {
+    f.recordReadBack(spec);
     assert.equal((await stat(f.path)).ino, before.ino);
-    return key;
+    return readBack(spec);
   } }), 0);
+  const destination = (spec: ApiKeySpec) => [spec.keychainService, spec.keychainAccount];
+  assert.deepEqual(f.storeSpecs.map(destination), [["Subswitch Z.ai Coding Plan key", "subswitch"]]);
+  assert.deepEqual(f.readBackSpecs.map(destination), [["Subswitch Z.ai Coding Plan key", "subswitch"]]);
+  assert.equal(read.mock.callCount(), 1);
+  const [call] = read.mock.calls;
+  assert.ok(call);
+  const [program, args, options] = call.arguments;
+  assert.equal(program, "/usr/bin/security");
+  assert.deepEqual(args, ["find-generic-password", "-s", "Subswitch Z.ai Coding Plan key", "-a", "subswitch", "-w"]);
+  assert.deepEqual(options.env, { HOME: f.home });
   assert.deepEqual(f.events.filter(event => event !== "output"), ["question", "masked", "stage", "store", "read back", "rename"]);
   assert.deepEqual(JSON.parse(await f.read()), { port: 5533, providers: { zai: { enabled: true, region: "international", requestTimeoutMs: 20000 } } });
   const after = await stat(f.path);
@@ -176,6 +218,34 @@ it("refuses bad config before any Keychain call, with no change", async t => {
     assert.ok(!f.events.includes("store"));
     assert.equal(await f.read(), content);
   }
+});
+
+for (const mode of [0o602, 0o660, 0o664]) {
+  it(`leaves a config with mode ${mode.toString(8)} intact before any Keychain call`, async t => {
+    const content = '{"port":5533}\n';
+    const f = await fixture(t, content);
+    await chmod(f.path, mode);
+    assert.equal(await f.run(), 1);
+    assert.match(f.lines.join("\n"), /Cannot read the Subswitch config file\./);
+    assert.deepEqual(f.storeSpecs, []);
+    assert.deepEqual(f.readBackSpecs, []);
+    assert.equal(await f.read(), content);
+    assert.equal((await stat(f.path)).mode & 0o777, mode);
+    assert.deepEqual((await readdir(f.home)).sort(), ["config.json", "project"]);
+  });
+}
+
+it("preserves a regular config file that changes after the write stage", async t => {
+  const f = await fixture(t);
+  const edited = '{  "port": 5533 }\n';
+  const readBack: LoginDeps["readBack"] = async spec => {
+    await writeFile(f.path, edited);
+    return f.deps.readBack(spec);
+  };
+  assert.equal(await f.run({ readBack }), 1);
+  assert.match(f.lines.join("\n"), /key is stored.*config did not change.*subswitch login zai/i);
+  assert.equal(await f.read(), edited);
+  assert.deepEqual((await readdir(f.home)).sort(), ["config.json", "project"]);
 });
 
 it("does not store before the staged write and explains a failed rename without a raw error", async t => {

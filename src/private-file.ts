@@ -88,6 +88,10 @@ export async function stagePrivateWrite<E>(path: string, contents: string, failu
   }
 }
 
+export function isOwnerControlledFile(stat: Stats, uid: number | undefined): boolean {
+  return stat.isFile() && stat.nlink === 1 && (stat.mode & 0o022) === 0 && (uid === undefined || stat.uid === uid);
+}
+
 export function isPrivateFile(stat: Stats): boolean {
   const uid = process.getuid?.();
   return stat.isFile() && stat.nlink === 1 && (stat.mode & 0o077) === 0 &&

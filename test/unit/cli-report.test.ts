@@ -222,7 +222,7 @@ it("reports Z.ai as off or active and shows terms only with an active block", ()
     assert.match(banner, active ? /zai\s+3 models\s+→ api\.z\.ai/ : /zai\s+3 models\s+\(not turned on\)/);
     assert.doesNotMatch(banner, /auto/);
     const terms = serveTermsNotice(config);
-    if (active) assert.match(terms ?? "", /^  zai terms: .*Coding Plan benefits.*https:\/\/docs\.z\.ai\//);
+    if (active) assert.match(terms ?? "", /^  zai terms: .*Coding Plan benefits.*A Standard key can charge your Z\.ai balance.*https:\/\/docs\.z\.ai\//);
     else assert.equal(terms, undefined);
   }
 });

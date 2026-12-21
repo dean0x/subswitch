@@ -6,6 +6,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { loadConfig, MAX_CONFIG_BYTES, readBoundedRegularFile, userConfigPath, type BoundedFileReadError } from "./config.js";
 import { PortSchema } from "./init.js";
 import type { Logger } from "./logger.js";
+import { isOwnerControlledFile } from "./private-file.js";
 import { BOOT_LOG_NAME, openBootLog, relayFolder, type classifyRelay } from "./relay-record.js";
 import { err, ok, type Result } from "./result.js";
 import type { vetConfig } from "./server.js";
@@ -107,7 +108,7 @@ function checkLaunchAgents(d: Pick<ServiceDeps, "home" | "uid">, create: boolean
 function readOwnedFile(path: string, uid: number, limit: number): Result<string | undefined, BoundedFileReadError> {
   const file = readBoundedRegularFile(path, limit, {
     noFollow: true,
-    acceptStat: (stat) => stat.nlink === 1 && stat.uid === uid && (stat.mode & 0o022) === 0,
+    acceptStat: stat => isOwnerControlledFile(stat, uid),
   });
   if (!file.ok) return file;
   if (file.value === undefined) return ok(undefined);

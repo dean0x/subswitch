@@ -1061,7 +1061,7 @@ Each Z.ai request sends the system prompt, messages, tool definitions, tool resu
 Tool results can contain file contents. Z.ai terms and data policies apply to this data.
 
 **Setup.** On macOS, run `subswitch login zai` in a terminal.
-Read the terms notice and type `yes` only if you agree. Enter your key at the masked prompt.
+Read the terms and the charge notice. Type `yes` only if you agree. Enter your key at the masked prompt.
 The command saves the key to the `Subswitch Z.ai Coding Plan key` item in macOS Keychain (account `subswitch`).
 
 For scripts or other systems:
