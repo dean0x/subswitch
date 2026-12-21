@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { join } from "node:path";
+import { mkdir, rm, writeFile } from "node:fs/promises";
+import { join, sep } from "node:path";
 import { it, type TestContext } from "node:test";
 import { z } from "zod";
 import { GEMINI_ROUTE_REMOVED_TEXT } from "../../src/provider-opt-in.js";
-import { readExecLog, runCliChild } from "../helpers/cli-child.js";
+import { cliChildFolders, offlineDoctorConfig, readExecLog, runCliChild, type CliChildFolders } from "../helpers/cli-child.js";
 import { startRelayChild, type RelayChild } from "../helpers/relay-child.js";
 
 // The serve child must listen on loopback. Refuse its outbound calls, not listen().
@@ -53,16 +54,42 @@ const assertRemoved = async (relay: RelayChild, model: string, content = "Hello"
   }
 };
 
-const diagnostics = async (relay: RelayChild, args: string[]) => {
-  const before = (await readExecLog(relay.folders)).length;
-  const result = await runCliChild(relay.folders, args, {
+const keychainsPath = ({ home }: CliChildFolders) => join(home, "Library", "Keychains");
+
+const diagnostics = async (folders: CliChildFolders, args: string[]) => {
+  const keychains = keychainsPath(folders);
+  const before = (await readExecLog(folders)).length;
+  const result = await runCliChild(folders, args, {
     offlineDarwin: true,
+    recordFsUnder: keychains,
     env: { NO_COLOR: "1", SUBSWITCH_TEST_DOCTOR_JSON: "darwin" },
   });
-  const calls = (await readExecLog(relay.folders)).slice(before);
+  const calls = (await readExecLog(folders)).slice(before);
   assert.ok(calls.includes("preload"), `Install the call recorder for ${args.join(" ")}`);
-  return { ...result, calls: calls.filter(line => /^(?:exec|spawn|fork|keychain|network|tls\.)/.test(line)) };
+  const fileCalls = calls.filter(line => {
+    if (!/^fs(?:\/promises)?\./.test(line)) return false;
+    const path = line.slice(line.indexOf(" ") + 1);
+    return path === keychains || path.startsWith(keychains + sep);
+  });
+  return { ...result, calls: calls.filter(line => /^(?:exec|spawn|fork|keychain|network|tls\.)/.test(line)), fileCalls };
 };
+
+it("records a doctor file call to the Codex fixture under Keychains", async (t) => {
+  const folders = await cliChildFolders();
+  t.after(() => rm(folders.home, { recursive: true, force: true }));
+  const keychains = keychainsPath(folders);
+  const fixture = join(keychains, "fixture-codex.json");
+  await mkdir(keychains, { recursive: true });
+  await writeFile(fixture, "{}", { mode: 0o600 });
+  const config = await offlineDoctorConfig({ providers: {
+    codex: { baseUrl: "http://127.0.0.1:9/backend-api/codex", authFile: fixture },
+  } });
+  await writeFile(folders.configFile, JSON.stringify(config));
+  await writeFile(folders.execLog, "", { mode: 0o600 });
+
+  const control = await diagnostics(folders, ["doctor"]);
+  assert.ok(control.fileCalls.some(line => line.endsWith(` ${fixture}`)), "Record the Codex fixture file call");
+});
 
 const doctorReport = z.object({ providers: z.array(z.strictObject({
   id: z.string(), enabled: z.boolean(), state: z.string(), expiresAt: z.string().nullable(), renewable: z.boolean(),
@@ -83,23 +110,25 @@ for (const [tp, label, block] of blockForms) {
     await assertRemoved(relay, "gemini:neon");
     assert.deepEqual(await readExecLog(relay.folders), ["preload"], "Gemini requests must not make an outbound call");
 
-    const doctor = await diagnostics(relay, ["doctor"]);
+    const doctor = await diagnostics(relay.folders, ["doctor"]);
     assert.match(doctor.stdout, /^  gemini auth:\s+removed$/m);
     // Text doctor checks the relay, default TLS hosts and the Together Keychain slot.
     assert.deepEqual(doctor.calls.sort(), ["execFile /usr/bin/security",
       'keychain ["find-generic-password","-s","Subswitch Together API key","-a","subswitch","-w"]',
       "network connect", "tls.connect", "tls.connect", "tls.connect"]);
 
-    const json = await diagnostics(relay, ["doctor", "--json"]);
+    const json = await diagnostics(relay.folders, ["doctor", "--json"]);
     assert.equal(json.code, 0, json.stderr);
     assert.deepEqual(doctorReport.parse(JSON.parse(json.stdout)).providers.find(row => row.id === "gemini"),
       { id: "gemini", enabled: false, state: "removed", expiresAt: null, renewable: false });
     // Cursor's presence probe proves that the darwin child records a real Keychain call attempt.
-    const login = join(relay.folders.home, "Library", "Keychains", "login.keychain-db");
+    const login = join(keychainsPath(relay.folders), "login.keychain-db");
     assert.deepEqual(json.calls, ["execFile /usr/bin/security",
       `keychain ${JSON.stringify(["find-generic-password", "-s", "cursor-access-token", "-a", "cursor-user", login])}`]);
+    assert.deepEqual({ text: doctor.fileCalls, json: json.fileCalls }, { text: [], json: [] },
+      "Doctor must not directly access Keychain files");
 
-    const models = await diagnostics(relay, ["models"]);
+    const models = await diagnostics(relay.folders, ["models"]);
     assert.equal(models.code, 0, models.stderr);
     assert.match(models.stdout, /^\s*neon\s+→\s+gemini-4-neon\s+gemini\s+gen:\S*\s+removed\s+\(derived\)$/m);
     assert.deepEqual(models.calls, []);
