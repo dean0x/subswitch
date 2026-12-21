@@ -105,6 +105,12 @@ describe("CLI models", () => {
     }
   });
 
+  it("marks legacy Gemini aliases as removed in text output", async () => {
+    const result = await runCli(["models"]);
+    assert.equal(result.exitCode, 0, result.stderr);
+    assert.match(result.stdout, /^\s*neon\s+→\s+gemini-4-neon\s+gemini\s+gen:\S*\s+removed\s+\(derived\)$/m);
+  });
+
   it("shows the provider column in human-readable output", async () => {
     const result = await runCli(["models"]);
     assert.equal(result.exitCode, 0);
@@ -243,6 +249,20 @@ describe("CLI models --json", () => {
       parsed.providers.some((p) => p.id === "codex"),
       "providers must include an entry with id 'codex'",
     );
+  });
+
+  it("marks Gemini as removed without listing its model IDs as routable", async () => {
+    const result = await runCli(["models", "--json"]);
+    assert.equal(result.exitCode, 0, result.stderr);
+    const report = z.object({ providers: z.array(z.looseObject({ id: z.string() })),
+      models: z.array(z.object({ id: z.string(), provider: z.string(), routable: z.boolean() })),
+    }).parse(JSON.parse(result.stdout));
+    const gemini = report.models.filter(({ provider }) => provider === "gemini");
+    assert.equal(gemini.length, 12);
+    assert.deepEqual(gemini.filter(({ routable }) => routable), []);
+    assert.deepEqual(report.providers.find(({ id }) => id === "gemini"), {
+      id: "gemini", routing: "registry", displayName: "Gemini", state: "removed",
+    });
   });
 
   // structural: fallbackProvider is "anthropic"

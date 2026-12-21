@@ -697,18 +697,27 @@ describe("Gemini config block", () => {
     assert.deepEqual(refusedStoreCalls, []);
   });
 
-  it("carries aliases, timeouts and signature cache bounds through config load", () => {
+  it("records each old Gemini key from the user config and retains legacy aliases", () => {
     const settings = {
-      aliases: { "fixture-pin": "fixture-target" }, requestTimeoutMs: 111, streamIdleTimeoutMs: 222,
-      signatureCache: { maxEntries: 3, maxBytes: 444 },
+      enabled: false, baseUrl: "https://other.example.test", aliases: { "fixture-pin": "gemini-4-carbon" },
+      requestTimeoutMs: 111, streamIdleTimeoutMs: 222, signatureCache: { maxEntries: 3, maxBytes: 444 },
     };
-    const result = loadGemini(settings);
-    assert.ok(result.ok, !result.ok ? result.error.message : undefined);
+    const result = loadGemini(settings, {});
+    assert.ok(result.ok, result.ok ? "" : result.error.message);
     const { config } = result.value;
+    assert.deepEqual(config.ignoredGeminiKeys, [
+      "enabled", "baseUrl", "aliases", "requestTimeoutMs", "streamIdleTimeoutMs", "signatureCache",
+    ]);
     assert.deepEqual(aliasesByProvider(config).gemini, settings.aliases);
-    assert.equal(config.providers.gemini.requestTimeoutMs, settings.requestTimeoutMs);
-    assert.equal(config.providers.gemini.streamIdleTimeoutMs, settings.streamIdleTimeoutMs);
-    assert.deepEqual(config.providers.gemini.signatureCache, settings.signatureCache);
+  });
+
+  it("records only present Gemini keys in an explicitly selected config", () => {
+    for (const [settings, keys] of [[undefined, undefined], [{}, undefined],
+      [{ enabled: false, signatureCache: {} }, ["enabled", "signatureCache"]]] as const) {
+      const result = loadGemini(settings);
+      assert.ok(result.ok, result.ok ? "" : result.error.message);
+      assert.deepEqual(result.value.config.ignoredGeminiKeys, keys);
+    }
   });
 
   it("does not vet the Gemini base URL at startup", (t) => {
@@ -719,7 +728,7 @@ describe("Gemini config block", () => {
     t.after(deps.value.shutdownProviders);
   });
 
-  it("keeps Gemini unconfigured in health and refuses long qualifiers without a forward", async (t) => {
+  it("reports Gemini as removed in health and refuses long qualifiers without a forward", async (t) => {
     for (const settings of [undefined, {}, { enabled: true }, { enabled: false }]) {
       const loaded = loadGemini(settings);
       assert.ok(loaded.ok);
@@ -746,7 +755,9 @@ describe("Gemini config block", () => {
         if (req.method === "GET") {
           assert.equal(res.statusCode, 200);
           const { providers } = JSON.parse(body) as { providers: { id: string; configured: boolean }[] };
-          assert.equal(providers.find(({ id }) => id === "gemini")?.configured, false);
+          assert.deepEqual(providers.find(({ id }) => id === "gemini"), {
+            id: "gemini", configured: false, modelCount: 0, state: "removed",
+          });
         } else {
           assert.equal(res.statusCode, 400);
         }

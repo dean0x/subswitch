@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { it } from "node:test";
 import { z } from "zod";
 import { loadConfig, enumerateDestinations, providerConfigFor } from "../../src/config.js";
-import { cursorPolicy, formatProviderBanner, formatRedirectBanner, modelProviderRows, modelRedirectRows } from "../../src/cli-report.js";
+import { cursorPolicy, formatProviderBanner, formatRedirectBanner, formatServeProviderBanner, modelProviderRows, modelRedirectRows } from "../../src/cli-report.js";
 import { buildRedirectTable } from "../../src/model-redirect.js";
 
 const config = loadConfig({ configPath: "/fixture/config.json", readFile: () => "{}", env: {} });
@@ -16,6 +16,15 @@ it("shows only the host for an active OAuth provider in the banner", () => {
 it("shows no host for an inactive provider in the banner", () => {
   const credential = providerConfigFor(config.value.config, "kimi");
   assert.equal(formatProviderBanner("kimi", 1, credential), "  kimi      1 model  (not turned on)");
+});
+
+it("shows no available Gemini models and lists only the supplied ignored keys", () => {
+  const loaded = loadConfig({ configPath: "fixture.json", env: {},
+    readFile: () => JSON.stringify({ providers: { gemini: { streamIdleTimeoutMs: 1000, enabled: true } } }) });
+  assert.ok(loaded.ok);
+  assert.equal(formatServeProviderBanner(config.value.config, "gemini"), "  gemini    0 models  (removed)");
+  assert.equal(formatServeProviderBanner(loaded.value.config, "gemini"),
+    "  gemini    0 models  (removed); ignored keys: providers.gemini.streamIdleTimeoutMs, providers.gemini.enabled");
 });
 
 it("formats one banner line per rule with its resolved target and applicable tag", () => {
@@ -169,7 +178,11 @@ it("keeps only public fields in the rule rows and Cursor policy", () => {
 
 it("lists model provider metadata without credential fields", () => {
   const destinations = enumerateDestinations(config.value.config);
-  assert.deepEqual(modelProviderRows(destinations).find((row) => row.id === "codex"), {
+  const rows = modelProviderRows(destinations);
+  assert.deepEqual(rows.find((row) => row.id === "codex"), {
     id: "codex", displayName: "Codex", routing: "registry",
+  });
+  assert.deepEqual(rows.find((row) => row.id === "gemini"), {
+    id: "gemini", displayName: "Gemini", routing: "registry", state: "removed",
   });
 });

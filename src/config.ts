@@ -728,6 +728,8 @@ export interface Config {
   readonly authFallbackOrder: readonly string[];
   /** Project alias names that would change the provider of an existing route. Not a file key. */
   readonly rejectedProjectAliases?: readonly string[];
+  /** Own keys of the raw Gemini block. Defaults do not count. Not a file key. */
+  readonly ignoredGeminiKeys?: readonly string[];
   readonly hints?: Readonly<NonNullable<FileConfig["hints"]>>;
   readonly port: number;
   readonly logLevel: LogLevel;
@@ -829,15 +831,16 @@ const PROVIDER_STATES = {
   removed: { kind: "removed", requestable: false },
 } as const;
 
+export const isRemovedProvider = (id: ProviderId): boolean => PROVIDER_ADMISSION[id] === "removed";
+
 /** Request eligibility does not imply a sign-in or enable startup probes. */
 export const providerState = (id: ProviderId,
   { optedIn, enabled }: { readonly optedIn: boolean; readonly enabled?: boolean | undefined },
 ) => {
-  const admission = PROVIDER_ADMISSION[id];
-  if (admission === "removed") return PROVIDER_STATES.removed;
+  if (isRemovedProvider(id)) return PROVIDER_STATES.removed;
   if (enabled === false) return PROVIDER_STATES.off;
   if (optedIn) return PROVIDER_STATES.configured;
-  return admission === "auto" ? PROVIDER_STATES.auto : PROVIDER_STATES.off;
+  return PROVIDER_ADMISSION[id] === "auto" ? PROVIDER_STATES.auto : PROVIDER_STATES.off;
 };
 
 /** The provider-neutral slice of config that doctor, health, and the CLI banner need. */
@@ -1683,6 +1686,9 @@ export const loadConfigCandidate = (options: LoadConfigOptions = {}): Result<Loa
     }
   }
 
+  const rawProviders = isPlainObject(raw) ? ownObject(raw, "providers") : undefined;
+  const rawGemini = ownObject(rawProviders, "gemini");
+  const ignoredGeminiKeys = rawGemini === undefined ? [] : Object.keys(rawGemini);
   // Validate against FileConfigSchema and resolve to runtime Config.
   const parsed = FileConfigSchema.safeParse(raw);
   if (!parsed.success) {
@@ -1700,7 +1706,11 @@ export const loadConfigCandidate = (options: LoadConfigOptions = {}): Result<Loa
   const configuredProviders = detectConfiguredProviders(raw, parsed.data);
   const config = resolveConfig(parsed.data, configuredProviders, order.value);
   return ok({
-    config: rejectedProjectAliases.length === 0 ? config : { ...config, rejectedProjectAliases },
+    config: {
+      ...config,
+      ...(rejectedProjectAliases.length === 0 ? {} : { rejectedProjectAliases }),
+      ...(ignoredGeminiKeys.length === 0 ? {} : { ignoredGeminiKeys }),
+    },
     configPaths: sources.map(source => source.path),
     configPath: !fileFound && loadedGlobal ? loadedGlobal : resolvedPath,
     fileFound: fileFound || loadedGlobal !== undefined,

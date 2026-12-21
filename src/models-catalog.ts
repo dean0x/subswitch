@@ -1,4 +1,4 @@
-import { aliasesByProvider, enumerateDestinations, providerState, type Config } from "./config.js";
+import { aliasesByProvider, enumerateDestinations, isRemovedProvider, providerState, type Config } from "./config.js";
 import { CURSOR_FAMILIES, CURSOR_FAMILY_WINNERS, CURSOR_MODEL_QUALIFIER, cursorBilling, cursorBillingState,
   resolveCursorModelId, type CursorVersion } from "./cursor-models.js";
 import { EFFORTS, type Effort } from "./effort.js";
@@ -63,12 +63,13 @@ const registryRow = (entry: ModelEntry, table: RoutingTable, aliases: readonly A
   const defaultEffort = geminiTiers.has(id) ? "high" : null;
   const accepted = provider === "codex" ? reasoningEffortsForModel(MODEL_REGISTRY, id) : (entry.reasoningEfforts ?? []);
   const retired = entry.retired === true;
+  const routable = !retired && !isRemovedProvider(provider);
   return {
     provider, family: family ?? null, bareName, routedName, modelLine: bareName ?? routedName, resolvedId: id,
     efforts: provider === "kimi" ? KIMI_EFFORTS : EFFORTS.filter(effort => accepted.includes(effort)),
     defaultEffort: provider === "kimi" ? KIMI_DEFAULT_EFFORT : defaultEffort,
     contextWindow: entry.contextWindow ?? togetherWindows.get(id) ?? null,
-    aliases, routable: !retired, retired, picker: family !== undefined && !retired && entry.preview !== true,
+    aliases, routable, retired, picker: family !== undefined && routable && entry.preview !== true,
     billing: "unknown",
   };
 };
@@ -109,7 +110,9 @@ export const buildPickerCatalog = (config: Config) => {
   const providers = enumerateDestinations(config).filter(row => row.routing === "registry").map(({ id }) => {
     const qualifier = `${id}:`;
     if (id === "codex") return { id, qualifier, enabled: true };
-    return { id, qualifier, enabled: providerState(id, config.providers[id]).requestable,
+    const state = providerState(id, config.providers[id]);
+    return { id, qualifier, enabled: state.requestable,
+      ...(state.kind === "removed" ? { state: state.kind } : {}),
       ...(id === "cursor" ? { allowPaidModels: config.providers.cursor.allowPaidModels } : {}) };
   });
   return {

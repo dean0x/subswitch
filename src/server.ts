@@ -44,7 +44,7 @@ import { ParsedJsonBody } from "./json-members.js";
 import { PinMap } from "./fallback-plan.js";
 import {
   aliasesByProvider, enumerateDestinations, withCredential, codexCredentialFor, explicitAliasConflicts, isLoopbackHost, kimiCredentialFor,
-  routingNameCollisions, providerConfigFor, providerState, PROJECT_ALIAS_REJECTED,
+  routingNameCollisions, isRemovedProvider, providerConfigFor, providerState, PROJECT_ALIAS_REJECTED,
   type Config, type CredentialKindTable, type CursorProviderConfig, type LoadConfigResult, type RoutingDestination,
 } from "./config.js";
 import { createConsoleLogger, isAuthFallbackLogTarget, noopLogger, type Logger } from "./logger.js";
@@ -857,6 +857,7 @@ const buildHealthBody = (
         // Anthropic is always reachable — no auth file, no model list. (applies ADR-002)
         return { id: d.id, configured: true, modelCount: 0 };
       }
+      if (isRemovedProvider(d.id)) return { id: d.id, configured: false, modelCount: 0, state: "removed" };
       const { credential } = d;
       return {
         id: d.id,

@@ -1,4 +1,4 @@
-import { providerConfigFor, providerState, withCredential, type Config, type CredentialKindTable, type ProviderRuntimeConfig, type RoutingDestination } from "./config.js";
+import { isRemovedProvider, providerConfigFor, providerState, withCredential, type Config, type CredentialKindTable, type ProviderRuntimeConfig, type RoutingDestination } from "./config.js";
 import { CURSOR_FAMILIES, CURSOR_MODEL_QUALIFIER, CURSOR_POOL_MODEL_IDS, cursorBillingState } from "./cursor-models.js";
 import {
   createRedirectRuleResolver, nonDefaultTriggers, redirectTargets,
@@ -20,10 +20,12 @@ const BANNER_HOST: CredentialKindTable<string> = {
 };
 
 export const formatProviderBanner = (
-  id: ProviderId, modelCount: number, credential: ProviderRuntimeConfig, auto = false,
+  id: ProviderId, modelCount: number, credential: ProviderRuntimeConfig, state?: ReturnType<typeof providerState>["kind"],
 ): string => {
-  let suffix = auto ? "  (auto)" : "  (not turned on)";
-  if (credential.active) {
+  let suffix = state === "auto" ? "  (auto)" : "  (not turned on)";
+  if (state === "removed") {
+    suffix = "  (removed)";
+  } else if (credential.active) {
     const host = withCredential(credential, BANNER_HOST);
     suffix = host !== "" ? `  → ${host}` : "";
   }
@@ -37,12 +39,17 @@ const cursorBannerCount = (allowPaidModels: boolean): number => CURSOR_FAMILIES.
 
 /** Use only config and compiled model versions, not sign-in or provider probes. */
 export const formatServeProviderBanner = (config: Config, id: ProviderId): string => {
-  const state = id === "codex" ? undefined : providerState(id, config.providers[id]);
-  const count = id === "cursor" ? cursorBannerCount(config.providers.cursor.allowPaidModels) : routableModelCount(MODEL_REGISTRY, id);
+  const state = id === "codex" ? undefined : providerState(id, config.providers[id]).kind;
   const credential = providerConfigFor(config, id);
+  if (state === "removed") {
+    const row = formatProviderBanner(id, 0, credential, state);
+    const keys = id === "gemini" ? config.ignoredGeminiKeys : undefined;
+    return keys === undefined ? row : `${row}; ignored keys: ${keys.map(key => `providers.gemini.${key}`).join(", ")}`;
+  }
+  const count = id === "cursor" ? cursorBannerCount(config.providers.cursor.allowPaidModels) : routableModelCount(MODEL_REGISTRY, id);
   // Direct Together requests need the block. A metered redirect rule has its own banner line.
   const shown = id === "together" && !config.providers.together.optedIn ? { ...credential, active: false } : credential;
-  return formatProviderBanner(id, id === "cursor" && state?.kind === "off" ? 0 : count, shown, state?.kind === "auto");
+  return formatProviderBanner(id, id === "cursor" && state === "off" ? 0 : count, shown, state);
 };
 
 type RedirectEntry = ReturnType<typeof redirectSummary>[number] | RedirectTable["rules"][number];
@@ -74,7 +81,10 @@ export const formatRedirectRule = (entry: RedirectEntry): string => {
 export const formatRedirectBanner = (entry: RedirectEntry): string => `  redirect  ${formatRedirectRule(entry)}`;
 
 export const modelProviderRows = (destinations: readonly RoutingDestination[]) =>
-  destinations.map(({ id, displayName, routing }) => ({ id, displayName, routing }));
+  destinations.map(({ id, displayName, routing }) => ({
+    id, displayName, routing,
+    ...(routing === "registry" && isRemovedProvider(id) ? { state: "removed" as const } : {}),
+  }));
 
 export const modelRedirectRows = (config: Config) => {
   const resolve = createRedirectRuleResolver(id => providerConfigFor(config, id));

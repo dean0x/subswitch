@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { createColors } from "picocolors";
-import { type Config, type LoadConfigResult, aliasesByProvider, enumerateDestinations, loadConfig, providerState, resolveConfigCandidates, DEFAULT_PORT } from "./config.js";
+import { type Config, type LoadConfigResult, aliasesByProvider, enumerateDestinations, isRemovedProvider, loadConfig, providerState, resolveConfigCandidates, DEFAULT_PORT } from "./config.js";
 import { prepareConfigReload, type ConfigReloadSource, type PreparedConfigReload } from "./config-reload.js";
 import { cursorPolicy, formatServeProviderBanner, formatRedirectBanner, modelProviderRows, modelRedirectRows } from "./cli-report.js";
 import { liveCursorCommandDeps, liveDoctorJsonDeps, liveKimiStoreDeps, liveTogetherKeyReaderDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
@@ -675,7 +675,8 @@ const doctor = async (result: LoadConfigResult, client: Client): Promise<void> =
  */
 const modelsJson = (result: LoadConfigResult, client: Client): void => {
   const { config, configPath, fileFound } = result;
-  const rows = buildModelRows(MODEL_REGISTRY, aliasesByProvider(config));
+  const rows = buildModelRows(MODEL_REGISTRY, aliasesByProvider(config))
+    .map(row => isRemovedProvider(row.provider) ? { ...row, routable: false } : row);
 
   const payload = {
     kind: "models",
@@ -756,6 +757,7 @@ const models = async (config: Config, client: Client): Promise<void> => {
   const lines = formatModelsReport({
     registry: MODEL_REGISTRY,
     aliasesByProvider: aliasesByProvider(config),
+    isRemoved: isRemovedProvider,
   });
 
   out("subswitch models");

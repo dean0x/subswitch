@@ -91,6 +91,7 @@ const HealthWithoutRedirectsSchema = z.strictObject({
   providers: z.array(z.strictObject({
     id: z.string(), configured: z.boolean(), modelCount: z.int().nonnegative(),
     keySource: z.literal("env").nullable().optional(),
+    state: z.literal("removed").optional(),
   })).optional(),
   codexIngress: z.strictObject({
     schemaVersion: z.literal(1),
