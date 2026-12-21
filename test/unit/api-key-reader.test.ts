@@ -7,6 +7,7 @@ import {
   apiKeyEnvPresence, createApiKeyReader, type ApiKeyReaderDeps, type ApiKeySpec,
 } from "../../src/api-key-reader.js";
 import { KEY_PROVIDER_IDS, NO_KEY, PROVIDER_KEY_SPECS, keyProviderFor } from "../../src/api-key-specs.js";
+import { loadConfig } from "../../src/config.js";
 import { PROVIDER_IDS } from "../../src/models.js";
 import { childEnvWithoutTogetherKey } from "../../src/run-action.js";
 import * as server from "../../src/server.js";
@@ -51,11 +52,16 @@ it("gives each key provider the selected env without a key read", (t) => {
 
   const selected = server.liveApiKeyReaderDeps(env);
   const defaults = server.liveApiKeyReaderDeps();
+  const config = loadConfig({ configPath: "fixture", env: {}, readFile: () => "{}" });
+  assert.ok(config.ok);
+  const launchd = server.buildDeps(config.value.config, { log() {} }, { liveKeyEnv: { HOME: env.HOME } });
+  assert.ok(launchd.ok);
 
   assert.deepEqual(Object.keys(selected).sort(), [...KEY_PROVIDER_IDS].sort());
   for (const id of KEY_PROVIDER_IDS) {
     assert.ok(selected[id].env === env);
     assert.ok(defaults[id].env === process.env);
+    assert.deepEqual(launchd.value.keyEnvs[id], { HOME: env.HOME }, id);
     assert.equal(selected[id].exec, promisify(execFile));
   }
   assert.equal(read.mock.callCount(), 0);

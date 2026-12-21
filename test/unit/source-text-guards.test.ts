@@ -253,6 +253,11 @@ describe("source-text guards: live deps factories", () => {
     }
   });
 
+  it("TP-22: launchd passes only HOME to the live key readers", () => {
+    const launchd = /buildDeps\(effectiveConfig, logger, mode === "launchd"\s*\? \{ liveKeyEnv: \{ HOME: home \} \} : \{\}\)/;
+    assert.ok(launchd.test(readSrc("cli.ts")), "Pass only HOME to the key readers in launchd mode");
+  });
+
   it("G2: the exec module runs the absolute launchctl path without a shell", () => {
     assert.match(readSrc("relay-service.ts"), /LAUNCHCTL_PATH = "\/bin\/launchctl"/);
     assert.match(readSrc("relay-exec.ts"), /execFile\(LAUNCHCTL_PATH, \[\.\.\.args\], \{[\s\S]*?shell: false/);
