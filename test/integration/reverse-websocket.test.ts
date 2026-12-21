@@ -1,3 +1,4 @@
+import "../helpers/keychain-guard.js";
 import { claudeResolver } from "../../src/claude-models.js";
 import { ClaudeAuthManager, createClaudeCredentialStore } from "../../src/claude-auth.js";
 import http from "node:http";

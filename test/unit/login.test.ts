@@ -1,19 +1,30 @@
+import "../helpers/keychain-guard.js";
 import assert from "node:assert/strict";
 import childProcess, { execFile } from "node:child_process";
 import { chmod, link, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { it, type TestContext } from "node:test";
+import { after, it, mock, type TestContext } from "node:test";
 import { promisify } from "node:util";
 import type { ApiKeyReaderDeps, ApiKeySpec } from "../../src/api-key-reader.js";
-import { loadConfig, MAX_CONFIG_BYTES } from "../../src/config.js";
-import { makeRealFsDeps } from "../../src/init.js";
-import { loginUsage, parseLogin, runLogin, type LoginDeps } from "../../src/login.js";
-import { err, ok } from "../../src/result.js";
-import { liveLoginKeychainDeps, vetConfig } from "../../src/server.js";
+import type { LoginDeps } from "../../src/login.js";
 
 const key = "fixture_key_value_123";
+const read = mock.fn(async (..._args: Parameters<ApiKeyReaderDeps["exec"]>) => ({ stdout: `${key}\n` }));
+const originalExecFile = Object.getOwnPropertyDescriptor(childProcess, "execFile");
+assert.ok(originalExecFile);
+const fake = Object.assign(() => assert.fail("Unexpected process call"), { [promisify.custom]: read });
+Object.defineProperty(childProcess, "execFile", { ...originalExecFile, value: fake });
+syncBuiltinESMExports();
+after(() => { Object.defineProperty(childProcess, "execFile", originalExecFile); syncBuiltinESMExports(); });
+// Load source modules only after the fake is in place.
+const { liveLoginKeychainDeps, vetConfig } = await import("../../src/server.js");
+const { loadConfig, MAX_CONFIG_BYTES } = await import("../../src/config.js");
+const { makeRealFsDeps } = await import("../../src/init.js");
+const { loginUsage, parseLogin, runLogin } = await import("../../src/login.js");
+const { err, ok } = await import("../../src/result.js");
+
 const envName = "SUBSWITCH_ZAI_API_KEY";
 const cancel = Symbol("cancel");
 
@@ -96,13 +107,6 @@ it("accepts trimmed mixed-case yes once and stores before rename and after stagi
     else process.env[envName] = oldEnvValue;
     Object.defineProperty(process, "platform", platform);
   });
-  const read = t.mock.fn(async (..._args: Parameters<ApiKeyReaderDeps["exec"]>) => ({ stdout: `${key}\n` }));
-  const original = Object.getOwnPropertyDescriptor(childProcess, "execFile");
-  assert.ok(original);
-  const fake = Object.assign(() => assert.fail("Unexpected process call"), { [promisify.custom]: read });
-  Object.defineProperty(childProcess, "execFile", { ...original, value: fake });
-  syncBuiltinESMExports();
-  t.after(() => { Object.defineProperty(childProcess, "execFile", original); syncBuiltinESMExports(); });
   assert.equal(execFile, fake);
   assert.equal(promisify(execFile), read);
   const readBack = liveLoginKeychainDeps(f.home).readBack;

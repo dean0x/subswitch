@@ -1,3 +1,4 @@
+import "../helpers/keychain-guard.js";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";

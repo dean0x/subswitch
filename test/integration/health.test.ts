@@ -1,3 +1,4 @@
+import "../helpers/keychain-guard.js";
 import { describe, it, before, after, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
