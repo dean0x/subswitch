@@ -23,6 +23,7 @@ import { fileURLToPath } from "node:url";
 import { join, dirname } from "node:path";
 import { homedir } from "node:os";
 import { providerState } from "../../src/config.js";
+import { upstreamStatusToAnthropicError } from "../../src/errors.js";
 
 import { PROVIDER_IDS } from "../../src/models.js";
 
@@ -528,25 +529,108 @@ it("uses execFile with no shell for the Together Keychain read", () => {
   }
 });
 
-it("TP-98: source files and current docs omit the Gemini terms sentence", () => {
-  const prefix = "Google's terms do not allow third-party tools";
-  const files = globSync([
-    "{src,e2e,scripts}/**/*.{ts,mts,cts,js,mjs,cjs,sh}",
-    "*.md", "{docs,e2e,.github,.devflow/features,.release,.claude}/**/*.md",
-  ], { cwd: REPO_DIR });
-  assert.ok(files.includes("src/gemini-models.ts") && files.includes("README.md"));
-  assert.deepEqual(files.filter((file) => {
-    const text = readRepo(file);
-    const currentText = file === "CHANGELOG.md" ? text.split(/^## \[\d/m, 1)[0] ?? "" : text;
-    return currentText.includes(prefix);
-  }), []);
-});
+const namesGemini = (text: string): boolean => /gemini/i.test(text);
+const namesCause = (text: string): boolean => /quota|rate[\s_-]*limit/i.test(text);
+const sourceNamesGeminiCause = (file: string, source: string): boolean => {
+  if (namesGemini(file)) return namesCause(source);
+  const namesBoth = (block: string): boolean => namesGemini(block) && namesCause(block);
+  return source.split("\n").some(namesBoth) ||
+    [...source.matchAll(/\/\*[\s\S]*?\*\//g)].some(([comment]) => namesBoth(comment)) ||
+    source.split(/\n\s*\n/).some(block => /^\s*\/\//.test(block) &&
+      block.split("\n").every(line => /^\s*\/\//.test(line)) && namesBoth(block));
+};
 
-it("TP-98: the README Gemini section states what data goes to Google", () => {
-  const section = readRepo("README.md").split("\n## Gemini (agy sign-in)\n")[1]?.split("\n## ")[0] ?? "";
-  assert.ok(section.split("\n").includes(
-    "Each Gemini request sends the conversation to Google: the system prompt, the messages, the tool definitions and the tool results. Google's terms and data policies apply to this data.",
-  ));
+const docsNameGeminiCause = (text: string): boolean => {
+  let geminiLevel: number | undefined;
+  for (const section of text.split(/(?=^#{1,6}[ \t]+)/m)) {
+    const heading = /^(#{1,6})[ \t]+([^\n]*)/.exec(section);
+    const level = heading?.[1]?.length;
+    if (level !== undefined) {
+      if (geminiLevel !== undefined && level <= geminiLevel) geminiLevel = undefined;
+      if (geminiLevel === undefined && namesGemini(heading?.[2] ?? "")) geminiLevel = level;
+    }
+    if (geminiLevel !== undefined && namesCause(section)) return true;
+    if (section.split(/\n\s*\n/).some(block => namesGemini(block) && namesCause(block))) return true;
+  }
+  return false;
+};
+
+const geminiErrorTable = (text: string): boolean => /\b(?:gemini-errors|GEMINI_ERRORS)\b/i.test(text);
+const removedGeminiPatterns: ReadonlyArray<readonly [RegExp, string]> = [
+  [/antigravity\/cli/i, 'const identity = "antigravity/cli/1.5";'],
+  [/\bGEMINI_USER_AGENT\b/, 'const GEMINI_USER_AGENT = "old-identity";'],
+  [/\bGEMINI_KEYCHAIN_/, 'const GEMINI_KEYCHAIN_SERVICE = "legacy-service";'],
+  [/(?:\b\w*service\s*[:=]|["'`]-s["'`]\s*,)\s*["'`]gemini["'`]/i, 'const item = { service: "gemini" };'],
+  [/["'`]antigravity["'`]/i, 'const account = "antigravity";'],
+];
+const removedGeminiIdentity = (text: string): string[] =>
+  removedGeminiPatterns.filter(([pattern]) => pattern.test(text)).map(([pattern]) => pattern.source);
+
+const geminiTermsSentence = (text: string): boolean => text.includes("Google's terms do not allow third-party tools");
+
+describe("source-text guards: removed Gemini route", () => {
+  const files = globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: SRC_DIR });
+
+  it("TP-15: source Gemini text does not name a quota or rate limit cause", () => {
+    assert.ok(files.includes("gemini-models.ts"));
+    assert.deepEqual(files.filter(file => sourceNamesGeminiCause(file, readSrc(file))), []);
+  });
+
+  it("TP-15: current Gemini docs do not name a quota or rate limit cause", () => {
+    const docs = ["README.md", "e2e/gates/README.md"];
+    assert.deepEqual(docs.filter(file => docsNameGeminiCause(readRepo(file))), []);
+  });
+
+  it("TP-15 control: catches cause words in source blocks and Gemini doc sections", () => {
+    for (const cause of ["quota", "rate limit", "rate_limit_error", "rate-limit"]) {
+      assert.equal(sourceNamesGeminiCause("gemini-old.ts", `const reason = "${cause}";`), true, cause);
+      assert.equal(sourceNamesGeminiCause("routing.ts", `/* Gemini\n * ${cause}\n */`), true, cause);
+      assert.equal(sourceNamesGeminiCause("routing.ts", `// Gemini\n// ${cause}`), true, cause);
+      assert.equal(sourceNamesGeminiCause("routing.ts", `const reason = "Gemini ${cause}";`), true, cause);
+      assert.equal(docsNameGeminiCause(`## Gemini\n\n### Details\n\nThis was a ${cause}.`), true, cause);
+      assert.equal(docsNameGeminiCause(`## Providers\n\nGemini\nreturned a ${cause}.`), true, cause);
+    }
+    assert.equal(sourceNamesGeminiCause("routing.ts", "const GEMINI_QUOTA_ERROR = 429;"), true);
+    assert.equal(docsNameGeminiCause("## Gemini\n\nRemoved.\n\n## Claude\n\nThis was a rate limit."), false);
+  });
+
+  it("TP-16: the generic 429 mapping stays and the Gemini error table is absent", () => {
+    assert.deepEqual(upstreamStatusToAnthropicError(429), { status: 429, type: "rate_limit_error" });
+    assert.equal(sourceNamesGeminiCause("errors.ts", readSrc("errors.ts")), false);
+    assert.deepEqual(files.filter(file => geminiErrorTable(file) || geminiErrorTable(readSrc(file))), []);
+  });
+
+  it("TP-16 control: catches the old Gemini error table name", () => {
+    assert.equal(geminiErrorTable("routing/gemini-errors.ts"), true);
+    assert.equal(geminiErrorTable("const GEMINI_ERRORS = {};"), true);
+  });
+
+  it("TP-17: source omits the old Gemini identity and Keychain names", () => {
+    for (const file of files) assert.deepEqual(removedGeminiIdentity(readSrc(file)), [], file);
+  });
+
+  it("TP-17 control: catches each old Gemini identity and Keychain name", () => {
+    for (const [pattern, sample] of removedGeminiPatterns) {
+      assert.deepEqual(removedGeminiIdentity(sample), [pattern.source], sample);
+    }
+  });
+
+  it("TP-98: source files and current docs omit the Gemini terms sentence", () => {
+    const currentFiles = globSync([
+      "{src,e2e,scripts}/**/*.{ts,mts,cts,js,mjs,cjs,sh}",
+      "*.md", "{docs,e2e,.github,.devflow/features,.release,.claude}/**/*.md",
+    ], { cwd: REPO_DIR });
+    assert.ok(currentFiles.includes("src/gemini-models.ts") && currentFiles.includes("README.md"));
+    assert.deepEqual(currentFiles.filter(file => {
+      const text = readRepo(file);
+      const currentText = file === "CHANGELOG.md" ? text.split(/^## \[\d/m, 1)[0] ?? "" : text;
+      return geminiTermsSentence(currentText);
+    }), []);
+  });
+
+  it("TP-98 control: catches the removed Gemini terms sentence", () => {
+    assert.equal(geminiTermsSentence("Note: Google's terms do not allow third-party tools to use this sign-in."), true);
+  });
 });
 
 // G5: only the Cursor native child receives the loopback URL and in-memory admission value.

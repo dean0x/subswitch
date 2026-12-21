@@ -167,16 +167,11 @@ The redirect check uses the same folder helper with a copy of the repository `pa
 
 On 2026-11-29, a live check through Subswitch verified the `loadCodeAssist` bootstrap and one streamed reply on `gemini-4-hydrogen-low`.
 Only a check with the real Claude Code client and a fake Google server verified a subagent turn with a `Read` tool round trip.
-A live subagent check stopped on the Google free-tier quota.
 
 The session-only live check for the three high IDs did not pass on 2026-12-06.
-The first run stopped on a quota refusal for `gemini-4-hydrogen-high`.
 In the second run, `gemini-4-neon-high` got a 5xx reply, then the gate stopped at `cost_cap`.
 Neither run sent a request for `gemini-4-carbon-high`.
 The group and all three IDs have the outcome `attempted_failed`.
-
-The code maps a Gemini quota reply with `RESOURCE_EXHAUSTED` from a generate request to HTTP 429 `rate_limit_error` for Claude Code.
-The fixed text is “Gemini has no quota for this request. Retry later.”
 
 Run the dry check from the repository root. Use an existing private folder with an absolute path.
 
@@ -208,7 +203,6 @@ The check waits up to 15 min. It permits two generate requests per model, one fo
 It permits at most 2048 output tokens per model and no retries. It accepts only the exact Read result from the run's small `package.json`.
 It caps Google requests at 10: one bootstrap, one stream probe, and eight session requests for the four models.
 It caps Claude requests at 32, loopback calls at 128, and each request at 60 s.
-It stops on quota or unusable sign-in and does not renew the sign-in.
 
 For a live session without the probe or pause, add `--session-only` and supply `--models`.
 The check counts one bootstrap on the first session request and at most two generate requests per model.

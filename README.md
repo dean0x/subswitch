@@ -1043,9 +1043,6 @@ The capture showed live generation in agy only for `gemini-4-hydrogen-high`. It 
 
 On 2026-11-29, a live check through Subswitch verified the `loadCodeAssist` bootstrap and one streamed reply on `gemini-4-hydrogen-low`.
 Only a check with the real Claude Code client and a fake Google server verified a subagent turn with a `Read` tool round trip.
-A live subagent check stopped on the Google free-tier quota.
-The code maps a Gemini quota reply with `RESOURCE_EXHAUSTED` from a generate request to HTTP 429 `rate_limit_error` for Claude Code.
-The fixed text is “Gemini has no quota for this request. Retry later.”
 
 See the [Gemini check guide](e2e/gates/README.md#gemini-live-check) for the dry run and the capped live check.
 The codec refuses images, unsupported system content and tool results marked as errors.
@@ -1075,7 +1072,7 @@ Neon and Carbon require a paid Google AI plan. The route does not map the Claude
 These short names do not name the vendor. They select Gemini even when Gemini is off.
 
 The live check for these short names did not pass on 2026-12-06.
-The first run stopped on a quota refusal for Hydrogen. In the second run, Neon got a 5xx reply, then the gate stopped at its cost limit.
+On the second run, Neon got a 5xx reply. Then the gate stopped at its cost limit.
 Neither run sent a Carbon request. The group did not complete.
 
 The `providers.gemini` block loads only from the user configuration or the file that `SUBSWITCH_CONFIG` names.

@@ -1,0 +1,123 @@
+import assert from "node:assert/strict";
+import { join } from "node:path";
+import { it, type TestContext } from "node:test";
+import { z } from "zod";
+import { GEMINI_ROUTE_REMOVED_TEXT } from "../../src/provider-opt-in.js";
+import { readExecLog, runCliChild } from "../helpers/cli-child.js";
+import { startRelayChild, type RelayChild } from "../helpers/relay-child.js";
+
+// The serve child must listen on loopback. Refuse its outbound calls, not listen().
+const refuseOutbound = `data:text/javascript,${encodeURIComponent(`
+  import { appendFileSync } from "node:fs";
+  import { Socket } from "node:net";
+  const deny = (call) => {
+    appendFileSync(process.env.SUBSWITCH_TEST_EXEC_LOG, "network " + call + "\\n");
+    throw new Error("Outbound calls are disabled in this test process");
+  };
+  Socket.prototype.connect = () => deny("connect");
+  globalThis.fetch = async () => deny("fetch");
+`)}`;
+
+const launch = async (t: TestContext, gemini?: Readonly<Record<string, unknown>>): Promise<RelayChild> => {
+  const relay = await startRelayChild({
+    config: {
+      ...(gemini === undefined ? {} : { providers: { gemini } }),
+      anthropic: { baseUrl: "http://127.0.0.1:9" },
+      limits: { maxBufferedBodyBytes: 256 },
+    },
+    env: { NO_COLOR: "1", SUBSWITCH_LIMIT_RECORDING: "0" },
+    extraImport: refuseOutbound,
+    offlineDarwin: true,
+  });
+  t.after(relay.cleanup);
+  await relay.waitFor("run `subswitch doctor`");
+  return relay;
+};
+
+const post = (relay: RelayChild, path: string, model: string, content: string) =>
+  fetch(`http://127.0.0.1:${relay.port}${path}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model, max_tokens: 16, messages: [{ role: "user", content }] }),
+    signal: AbortSignal.timeout(5_000),
+  });
+
+const assertRemoved = async (relay: RelayChild, model: string, content = "Hello") => {
+  const expected = JSON.stringify({
+    type: "error", error: { type: "invalid_request_error", message: GEMINI_ROUTE_REMOVED_TEXT },
+  });
+  for (const path of ["/v1/messages", "/v1/messages/count_tokens"]) {
+    const reply = await post(relay, path, model, content);
+    assert.equal(reply.status, 400, `${path}: ${model}`);
+    assert.equal(await reply.text(), expected, `${path}: ${model}`);
+  }
+};
+
+const diagnostics = async (relay: RelayChild, args: string[]) => {
+  const before = (await readExecLog(relay.folders)).length;
+  const result = await runCliChild(relay.folders, args, {
+    offlineDarwin: true,
+    env: { NO_COLOR: "1", SUBSWITCH_TEST_DOCTOR_JSON: "darwin" },
+  });
+  const calls = (await readExecLog(relay.folders)).slice(before);
+  assert.ok(calls.includes("preload"), `Install the call recorder for ${args.join(" ")}`);
+  return { ...result, calls: calls.filter(line => /^(?:exec|spawn|fork|keychain|network|tls\.)/.test(line)) };
+};
+
+const doctorReport = z.object({ providers: z.array(z.strictObject({
+  id: z.string(), enabled: z.boolean(), state: z.string(), expiresAt: z.string().nullable(), renewable: z.boolean(),
+})) });
+
+const blockForms = [
+  ["TP-2", "absent", undefined],
+  ["TP-3", "empty", {}],
+  ["TP-4", "enabled true", { enabled: true }],
+  ["TP-5", "enabled false", { enabled: false }],
+] as const;
+
+for (const [tp, label, block] of blockForms) {
+  it(`${tp}: no Gemini Keychain or network call when the block is ${label}`, async (t) => {
+    const relay = await launch(t, block);
+    assert.match(relay.stderr, /^  gemini\s+0 models\s+\(removed\)/m);
+    assert.deepEqual(await readExecLog(relay.folders), ["preload"], "serve must not make an outbound call");
+    await assertRemoved(relay, "gemini:neon");
+    assert.deepEqual(await readExecLog(relay.folders), ["preload"], "Gemini requests must not make an outbound call");
+
+    const doctor = await diagnostics(relay, ["doctor"]);
+    assert.match(doctor.stdout, /^  gemini auth:\s+removed$/m);
+    // Text doctor checks the relay, default TLS hosts and the Together Keychain slot.
+    assert.deepEqual(doctor.calls.sort(), ["execFile /usr/bin/security",
+      'keychain ["find-generic-password","-s","Subswitch Together API key","-a","subswitch","-w"]',
+      "network connect", "tls.connect", "tls.connect", "tls.connect"]);
+
+    const json = await diagnostics(relay, ["doctor", "--json"]);
+    assert.equal(json.code, 0, json.stderr);
+    assert.deepEqual(doctorReport.parse(JSON.parse(json.stdout)).providers.find(row => row.id === "gemini"),
+      { id: "gemini", enabled: false, state: "removed", expiresAt: null, renewable: false });
+    // Cursor's presence probe proves that the darwin child records a real Keychain call attempt.
+    const login = join(relay.folders.home, "Library", "Keychains", "login.keychain-db");
+    assert.deepEqual(json.calls, ["execFile /usr/bin/security",
+      `keychain ${JSON.stringify(["find-generic-password", "-s", "cursor-access-token", "-a", "cursor-user", login])}`]);
+
+    const models = await diagnostics(relay, ["models"]);
+    assert.equal(models.code, 0, models.stderr);
+    assert.match(models.stdout, /^\s*neon\s+→\s+gemini-4-neon\s+gemini\s+gen:\S*\s+removed\s+\(derived\)$/m);
+    assert.deepEqual(models.calls, []);
+  });
+}
+
+it("TP-9, TP-10, TP-12, TP-13, TP-14: legacy names and over-window requests get the same local reply", async (t) => {
+  const relay = await launch(t, { aliases: { "legacy-neon": "gemini-4-neon" } });
+  assert.equal(GEMINI_ROUTE_REMOVED_TEXT, "The Gemini route was removed. Subswitch no longer sends the agy sign-in.");
+  for (const model of ["gemini:carbon", "gemini-4-neon-high", "hydrogen", "neon", "carbon", "legacy-neon", "gemini:unlisted"]) {
+    await assertRemoved(relay, model);
+  }
+  for (const model of ["gemini:carbon", "gemini:unlisted"]) await assertRemoved(relay, model, "x".repeat(400));
+  assert.deepEqual(await readExecLog(relay.folders), ["preload"]);
+
+  // A Claude request proves that this relay records and refuses outbound network calls.
+  const control = await post(relay, "/v1/messages", "claude-opus-5-5", "Hello");
+  await control.arrayBuffer();
+  assert.equal(control.ok, false, "The network control must not reach its upstream");
+  assert.ok((await readExecLog(relay.folders)).includes("network connect"), "Record the refused Claude connection");
+});
