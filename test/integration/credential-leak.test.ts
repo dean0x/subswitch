@@ -11,7 +11,7 @@ import {
   TOGETHER_API_KEY_ENV, createTogetherAuth, createTogetherKeyReader, type TogetherKeyReaderDeps,
 } from "../../src/together-auth.js";
 import { lateToolNames } from "../fixtures/together/streams.js";
-import { BOOTSTRAP, GENERATE, GEMINI_TEST_MODEL, geminiCandidate, geminiData, geminiTestProvider, startGeminiFake } from "../fixtures/gemini.js";
+import { chatChunk, chatSse } from "../helpers/chat-sse.js";
 
 /**
  * Credential-leak matrix — the three rows gradable today.
@@ -205,36 +205,36 @@ describe("credential leak matrix", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Gemini rows: keep the client's sign-in and both Gemini values off other surfaces.
+// HTTP and stream errors must not return the credential sent to the upstream.
 // ---------------------------------------------------------------------------
 
-it("TP-36: sends only Gemini sign-in to Google and keeps both Gemini values out of replies and logs", async (t) => {
-  let echo = "";
-  const google = await startGeminiFake(t, (_req, res, _body, index) => {
-    if (index === 1) {
+it("keeps the upstream key out of HTTP and stream errors, replies, and logs", async (t) => {
+  const key = "FAKE-TOGETHER-KEY-error-echo";
+  const echo = `fixture echo: ${key}`;
+  const together = await startFakeUpstream((_req, res, _body, index) => {
+    if (index === 0) {
       res.writeHead(500, { "content-type": "application/json", "x-fixture-echo": echo });
       res.end(JSON.stringify({ error: { message: echo } }));
     } else {
       res.writeHead(200, { "content-type": "text/event-stream" });
-      res.end(geminiCandidate([{ text: "fixture partial reply" }]) + geminiData({ error: { code: 500, message: echo } }));
+      res.end(chatSse([chatChunk({ content: "fixture partial reply" }), { error: { code: "bad_chunk", message: echo } }]));
     }
   });
-  echo = `fixture echo: ${google.access} and ${google.refresh}`;
-  // Gemini discards unqualified error text. A sibling error path passes the bare values
-  // to the shared renderer, so this row also proves Gemini registered both values there.
+  t.after(together.close);
+  // The Codex error retains the echo text. The shared renderer must redact the key.
   const codex = await startFakeUpstream((_req, res) => {
     res.writeHead(400, { "content-type": "application/json" });
     res.end(JSON.stringify({ error: { message: echo } }));
   });
   t.after(codex.close);
-  const dir = await mkdtemp(join(tmpdir(), "subswitch-test-gemini-leak-"));
+  const dir = await mkdtemp(join(tmpdir(), "subswitch-test-error-echo-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const authFile = join(dir, "auth.json");
   await writeFile(authFile, makeAuthFileContent(makeAccessToken(FAR_FUTURE_MS)), { mode: 0o600 });
   const logs: string[] = [];
-  const proxy = await startSubswitch({ anthropic: { baseUrl: google.upstream.url },
-    providers: { gemini: geminiTestProvider, codex: { baseUrl: codex.url, authFile } },
-  }, { providerDeps: { gemini: google.deps },
+  const proxy = await startSubswitch({ anthropic: { baseUrl: together.url },
+    providers: { together: { baseUrl: `${together.url}/v1` }, codex: { baseUrl: codex.url, authFile } },
+  }, { providerDeps: { together: keyReader({ [TOGETHER_API_KEY_ENV]: key }) },
     logger: { log: (level, event, fields) => logs.push(`${level} ${event} ${JSON.stringify(fields ?? {})}`) },
   });
   t.after(proxy.close);
@@ -246,33 +246,31 @@ it("TP-36: sends only Gemini sign-in to Google and keeps both Gemini values out 
     });
     return { status: reply.status, headers: JSON.stringify([...reply.headers]), text: await reply.text() };
   };
-  const http = await post(GEMINI_TEST_MODEL, false);
-  const stream = await post(GEMINI_TEST_MODEL, true);
-  const sibling = await post("gpt-5.5", false);
-  assert.equal(http.status, 502);
-  assert.match(http.text, /Gemini did not complete the request/);
+  const http = await post("together:fixture/error-echo", false);
+  const stream = await post("together:fixture/error-echo", true);
+  assert.equal(http.status, 500);
+  assert.match(http.text, /Together upstream error/);
   assert.equal(stream.status, 200);
   assert.match(stream.text, /fixture partial reply/);
   assert.match(stream.text, /event: error/);
+  assert.equal(codex.requests.length, 0);
+  const sibling = await post("gpt-5.5", false);
   assert.equal(sibling.status, 400);
   assert.equal(codex.requests.length, 1);
 
-  assert.deepEqual(google.upstream.requests.map(({ url }) => url), [BOOTSTRAP, GENERATE, GENERATE]);
-  for (const request of google.upstream.requests) {
-    assert.equal(request.headers["authorization"] === `Bearer ${google.access}`, true, "Google gets the Gemini access value");
-    assert.equal(request.headers["x-api-key"] === undefined, true, "Google must not get the client key");
-    for (const value of [...Object.values(CLIENT_HEADERS), google.refresh]) {
-      assert.equal(requestText(request).includes(value), false, "Google must not get either client value or the Gemini refresh value");
-    }
+  assert.deepEqual(together.requests.map(({ url }) => url), ["/v1/chat/completions", "/v1/chat/completions"]);
+  for (const request of together.requests) {
+    assert.equal(request.headers.authorization, `Bearer ${key}`);
+    assert.equal(request.headers["x-api-key"], undefined);
+    for (const value of Object.values(CLIENT_HEADERS)) assert.equal(requestText(request).includes(value), false);
   }
-  assert.ok(logs.some(line => line.includes("gemini_upstream_error")), "the logger records the Gemini failure");
+  assert.ok(logs.some(line => line.includes("together_upstream_error")));
   for (const [name, surface] of [
     ["client replies", [http, stream, sibling].map(({ headers, text }) => headers + text).join("\n")], ["logs", logs.join("\n")],
   ] as const) {
-    assert.equal(surface.includes(google.access), false, `no Gemini access value in ${name}`);
-    assert.equal(surface.includes(google.refresh), false, `no Gemini refresh value in ${name}`);
+    assert.equal(surface.includes(key), false, `the upstream key must not appear in ${name}`);
   }
-  assert.match(sibling.text, /fixture echo: <redacted> and <redacted>/);
+  assert.match(sibling.text, /fixture echo: <redacted>/);
 });
 
 // ---------------------------------------------------------------------------

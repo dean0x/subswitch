@@ -4,13 +4,10 @@ import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { createKeychainReader } from "../../src/keychain-read.js";
 import { KIMI_REGION_TABLE } from "../../src/kimi-constants.js";
 import { kimiGrantOf } from "../../src/kimi-native-auth.js";
 import { createKimiNativeStore, type KimiTokenRecord } from "../../src/kimi-native-store.js";
 import { createConsoleLogger } from "../../src/logger.js";
-import { ok } from "../../src/result.js";
-import { BOOTSTRAP, GENERATE, GEMINI_TEST_MODEL, geminiTestProvider, startGeminiFake } from "../fixtures/gemini.js";
 import { makeAccessToken, makeAuthFileContent, rawHttpRequest, startFakeUpstream, startSubswitch,
   type UpstreamHandler } from "./fake-upstreams.js";
 
@@ -156,94 +153,6 @@ test("ends a committed Codex response with a stream error after the upstream clo
   rig.empty();
   assert.equal(rig.upstream.requests.length, 1);
   assert.equal(rig.oauth.requests.length, 0);
-});
-
-test("TP-94: switches from an auto Gemini source after inference refuses the sign-in", async t => {
-  const fixture = await startGeminiFake(t, reply(401));
-  const logs: string[] = [];
-  const rig = await relay(t, "carbon", {}, { providerDeps: { gemini: fixture.deps },
-    logger: createConsoleLogger("info", line => logs.push(line)) });
-  assert.deepEqual(fixture.execs, []);
-  await expectReply(await rig.send(), 200, success);
-  rig.forwarded();
-  assert.deepEqual(fixture.upstream.requests.map(req => req.url), [BOOTSTRAP, GENERATE]);
-  assert.ok(logs.some(line => line.startsWith("level=warn event=auth_fallback ") && line.endsWith("reason=upstream_auth")));
-  assert.ok(logs.some(line => line.includes("event=request_complete ") && line.includes("route=auth_fallback:gemini")));
-});
-
-const geminiSignIn = authError("The Gemini sign-in is not usable. Sign in again with `agy` in your own Terminal.");
-
-function gemini(t: TestContext, fixture: Awaited<ReturnType<typeof startGeminiFake>>, reader = fixture.deps.reader, row = true) {
-  return relay(t, GEMINI_TEST_MODEL, { ...(row ? {} : { authFallbacks: {} }), providers: { gemini: geminiTestProvider } },
-    { providerDeps: { gemini: { ...fixture.deps, reader } } });
-}
-
-function geminiRecord(access: string, refresh: string, expiry: string) {
-  return `go-keyring-base64:${Buffer.from(JSON.stringify({ token: { access_token: access, refresh_token: refresh, expiry } })).toString("base64")}`;
-}
-
-for (const scenario of ["same bearer", "replacement bearer", "inference refusal"] as const) {
-  test(`checks the Gemini refusal source with ${scenario}`, async t => {
-    const inference = scenario === "inference refusal";
-    const fixture = await startGeminiFake(t, reply(401), inference ? undefined : reply(401));
-    const { reader } = fixture.deps;
-    const readSecret = t.mock.fn<typeof reader.readSecret>((...args) => reader.readSecret(...args));
-    if (scenario === "replacement bearer") {
-      readSecret.mock.mockImplementationOnce(async () => ok(geminiRecord(`replacement-${fixture.access}`, fixture.refresh, "2099-01-01T00:00:00Z")), 1);
-    }
-    const rig = await gemini(t, fixture, { ...reader, readSecret });
-    await expectReply(await rig.send(), inference ? 200 : 401, inference ? success : geminiSignIn);
-    assert.equal(readSecret.mock.callCount(), 2);
-    const paths = inference ? [BOOTSTRAP, GENERATE] : scenario === "replacement bearer" ? [BOOTSTRAP, BOOTSTRAP] : [BOOTSTRAP];
-    assert.deepEqual(fixture.upstream.requests.map(req => req.url), paths);
-    if (inference) rig.forwarded();
-    else rig.empty();
-    if (scenario === "same bearer") {
-      await expectReply(await rig.send(), 401, geminiSignIn);
-      rig.empty();
-      assert.equal(readSecret.mock.callCount(), 3);
-      assert.deepEqual(fixture.upstream.requests.map(req => req.url), paths);
-    }
-  });
-}
-
-for (const [exitCode, row] of [[44, true], [44, false], [1, true]] as const) {
-  test(`uses the Gemini Keychain exit ${exitCode} result (entry: ${row})`, async t => {
-    const fixture = await startGeminiFake(t, unreachable);
-    const exec = t.mock.fn(async () => Promise.reject(Object.assign(new Error("fixture Keychain exit"), { code: exitCode })));
-    const reader = createKeychainReader({ platform: "darwin", env: {}, loginKeychainPath: "/fixture/login.keychain-db",
-      setTimer: () => () => {}, exec });
-    const rig = await gemini(t, fixture, reader, row);
-    if (exitCode === 44) {
-      await expectReply(await rig.send(), 401, authError("Subswitch did not find the Gemini sign-in in Keychain. Sign in again with `agy` in your own Terminal."));
-    } else {
-      await expectReply(await rig.send(), 503, apiError("Subswitch could not read from Keychain. Check Keychain access, then restart Subswitch."));
-    }
-    rig.empty();
-    assert.equal(exec.mock.callCount(), 1);
-    assert.equal(fixture.upstream.requests.length, 0);
-  });
-}
-
-test("keeps the local Gemini expiry reply without a Google call", async t => {
-  const fixture = await startGeminiFake(t, unreachable);
-  const rig = await gemini(t, fixture, { ...fixture.deps.reader,
-    readSecret: async () => ok(geminiRecord(fixture.access, fixture.refresh, "2000-01-01T00:00:00Z")) });
-  await expectReply(await rig.send(), 401, authError("The Gemini sign-in expired. Sign in again with `agy` in your own Terminal."));
-  rig.empty();
-  assert.equal(fixture.upstream.requests.length, 0);
-});
-
-test("keeps the Gemini 403 reply and the account stop on the next request", async t => {
-  const fixture = await startGeminiFake(t, reply(403, JSON.stringify({ error: { code: 403,
-    details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "TOS_VIOLATION" }],
-  } })));
-  const rig = await gemini(t, fixture);
-  for (const text of ["Gemini blocked access to the account.", "Gemini account access is blocked."]) {
-    await expectReply(await rig.send(), 403, error("permission_error", `${text} Check your account, then restart Subswitch.`));
-    rig.empty();
-  }
-  assert.deepEqual(fixture.upstream.requests.map(req => req.url), [BOOTSTRAP, GENERATE]);
 });
 
 async function together(t: TestContext, exitCode: number | undefined, handle?: UpstreamHandler, extra: Record<string, unknown> = {}) {

@@ -4,9 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
-import { err, ok } from "../../src/result.js";
 import { loadConfig } from "../../src/config.js";
 import { createConsoleLogger } from "../../src/logger.js";
+import { settleNativeRefreshes } from "../../src/native-auth-coordination.js";
 import type { LegOutcome } from "../../src/provider-handler.js";
 import { createProxyServer, listenServer } from "../../src/server.js";
 import { buildTestDeps } from "../helpers/server-deps.js";
@@ -76,32 +76,36 @@ for (const row of [false, true]) {
 
 async function disconnectRig(t: TestContext, read: () => Promise<void>, closeAfterOutcome: boolean) {
   const anthropic = await fake(t, replyClaude);
+  const dir = await mkdtemp(join(tmpdir(), "subswitch-auth-disconnect-"));
+  t.after(async () => {
+    // The shared refresh can still write after the client closes.
+    await settleNativeRefreshes(1000);
+    await rm(dir, { recursive: true, force: true });
+  });
+  const authFile = join(dir, "codex.json");
+  const expiresIn = closeAfterOutcome ? 3_600_000 : -60_000;
+  await writeFile(authFile, makeAuthFileContent(makeAccessToken(Date.now() + expiresIn)), { mode: 0o600 });
+  const oauth = await fake(t, async (_req, res) => {
+    await read();
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+      access_token: makeAccessToken(Date.now() + 7_200_000),
+    }));
+  });
+  const inference = await fake(t, (_req, res) => res.writeHead(401).end());
   const config = loadConfig({ configPath: "inline-test-config.json", globalConfigPath: false, env: {},
-    readFile: () => JSON.stringify({ anthropic: { baseUrl: anthropic.url }, providers: { gemini: {}, codex: { authFile: "/dev/null" } },
-      authFallbacks: authRows("carbon") }) });
+    readFile: () => JSON.stringify({ anthropic: { baseUrl: anthropic.url }, providers: {
+      codex: { authFile, baseUrl: inference.url, oauthTokenUrl: `${oauth.url}/token` },
+    }, authFallbacks: authRows("terra") }) });
   assert.ok(config.ok);
   const logs: string[] = [];
-  const built = buildTestDeps(config.value.config, createConsoleLogger("debug", line => logs.push(line)),
-    { providerDeps: { gemini: {
-      reader: {
-        probe: async () => ok({ modifiedAtMs: 1 }),
-        readSecret: async () => {
-          await read();
-          const token = { access_token: "fixture-gemini-access-disconnect", refresh_token: "fixture-gemini-refresh-disconnect",
-            expiry: "2099-01-01T00:00:00Z" };
-          return closeAfterOutcome ? ok(`go-keyring-base64:${Buffer.from(JSON.stringify({ token })).toString("base64")}`) : err("missing");
-        },
-      },
-      fetch: async input => String(input).endsWith(":loadCodeAssist")
-        ? Response.json({ cloudaicompanionProject: "fixture-project" }) : new Response(null, { status: 401 }),
-    } } });
+  const built = buildTestDeps(config.value.config, createConsoleLogger("debug", line => logs.push(line)));
   assert.ok(built.ok);
   const deps = built.value;
-  const gemini = deps.providers.gemini;
+  const codex = deps.providers.codex;
   const settled = deferred<{ reason: LegOutcome["reason"] | undefined; destroyed: boolean }>();
-  const server = createProxyServer({ ...deps, providers: { ...deps.providers, gemini: { ...gemini,
+  const server = createProxyServer({ ...deps, providers: { ...deps.providers, codex: { ...codex,
     async handleMessages(...args) {
-      const outcome = await gemini.handleMessages(...args);
+      const outcome = await codex.handleMessages(...args);
       const [, res] = args;
       // Close after the real leg maps the failure, before the relay can dispatch it.
       if (closeAfterOutcome) res.destroy();
@@ -117,7 +121,7 @@ async function disconnectRig(t: TestContext, read: () => Promise<void>, closeAft
   assert.ok(listen.ok);
   const address = server.address();
   assert.ok(address !== null && typeof address === "object");
-  return { url: `http://127.0.0.1:${address.port}`, anthropic, logs, settled: settled.promise };
+  return { url: `http://127.0.0.1:${address.port}`, anthropic, inference, logs, settled: settled.promise };
 }
 
 for (const closeDuringRead of [true, false]) {
@@ -132,7 +136,7 @@ for (const closeDuringRead of [true, false]) {
     }, !closeDuringRead);
     const client = new AbortController();
     t.after(() => client.abort());
-    const reply = post(rig.url, body("carbon", user, { stream: true }), "/v1/messages",
+    const reply = post(rig.url, body("terra", user, { stream: true }), "/v1/messages",
       AbortSignal.any([client.signal, t.signal])).catch((cause: unknown) => cause);
 
     await started.promise;
@@ -146,6 +150,7 @@ for (const closeDuringRead of [true, false]) {
     await nextTurn();
     assert.deepEqual(rig.logs.filter(line => line.includes("event=auth_fallback ")), []);
     assert.equal(rig.anthropic.requests.length, 0);
+    assert.equal(rig.inference.requests.length, closeDuringRead ? 0 : 2);
   });
 }
 

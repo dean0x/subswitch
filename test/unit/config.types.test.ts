@@ -12,6 +12,11 @@
  * rather than a comment.
  */
 import { DEFAULT_CODEX_USER_AGENT, withCredential, type Config, type ProviderConfigs, type CodexProviderConfig, type CredentialKindTable, type Credential } from "../../src/config.js";
+import type { ProviderDeps } from "../../src/server.js";
+
+// @ts-expect-error the removed Gemini route must not accept provider deps.
+const removedProviderKey: keyof ProviderDeps = "gemini";
+void removedProviderKey;
 
 const credentialKindsRequireHandlers = (credential: Credential): string => {
   const existingKinds = {
@@ -19,18 +24,18 @@ const credentialKindsRequireHandlers = (credential: Credential): string => {
     "api-key": (source: Extract<typeof credential, { kind: "api-key" }>) => source.keySpec.envName,
     "cli-signin": (source: Extract<typeof credential, { kind: "cli-signin" }>) => source.loginCommand,
   };
-  // @ts-expect-error a table without a native-keychain handler must not compile.
+  // @ts-expect-error a table without a removed handler must not compile.
   const missingKind: CredentialKindTable<string> = existingKinds;
   void missingKind;
 
   const complete: CredentialKindTable<string> = {
     ...existingKinds,
-    "native-keychain": (source) => {
-      // @ts-expect-error a native-keychain credential has no token URL.
-      void source.oauthTokenUrl;
-      // @ts-expect-error a native-keychain credential has no host override.
-      void source.allowInsecureBaseUrl;
-      return source.keychainService;
+    removed: (source) => {
+      // @ts-expect-error a removed route has no upstream URL.
+      void source.baseUrl;
+      // @ts-expect-error a removed route has no sign-in command.
+      void source.loginCommand;
+      return source.kind;
     },
   };
   return withCredential(credential, complete);

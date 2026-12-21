@@ -14,7 +14,9 @@ const row = z.object({
   efforts: z.array(z.string()), defaultEffort: z.string().nullable(), contextWindow: z.number().nullable(),
   routable: z.boolean(), picker: z.boolean(), billing: z.enum(["included", "paid", "unknown"]),
 }).passthrough();
-const schema = z.object({ families: z.array(row).nonempty(), danglingAliases: z.array(z.unknown()) }).passthrough();
+const schema = z.object({ families: z.array(row).nonempty(), danglingAliases: z.array(z.unknown()),
+  providers: z.array(z.looseObject({ id: z.string(), enabled: z.boolean() })),
+}).passthrough();
 const catalog = async (folders?: CliChildFolders) => {
   const result = await runCli(args, folders === undefined ? {} : { folders });
   assert.equal(result.exitCode, 0, result.stderr);
@@ -67,6 +69,16 @@ it("TP-51 keeps an unknown project alias only in danglingAliases and preserves c
   assert.equal(astra?.modelLine, "codex:gpt-6.3-astra");
   const capabilities = ({ resolvedId, routable, contextWindow }: z.infer<typeof row>) => ({ resolvedId, routable, contextWindow });
   assert.deepEqual(configured.families.map(capabilities), baseline.families.map(capabilities));
+});
+
+it("keeps legacy Gemini names but does not offer them in the picker", async () => {
+  const { families, providers } = await catalog();
+  assert.deepEqual(providers.find(({ id }) => id === "gemini"), {
+    id: "gemini", qualifier: "gemini:", enabled: false, state: "removed",
+  });
+  const gemini = families.filter(({ provider }) => provider === "gemini");
+  assert.equal(gemini.length, 12);
+  for (const { routable, picker } of gemini) assert.deepEqual([routable, picker], [false, false]);
 });
 
 it("TP-31 reports the Kimi wire efforts and default in schema 4", async () => {

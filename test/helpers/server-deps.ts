@@ -23,18 +23,7 @@ const refusingKimiDeps = (refused: string[]): KimiStoreDeps => {
   return { openStore: () => store, fetch: async () => refuse("fetch"), now: () => refuse("now") };
 };
 
-const refusingGeminiDeps = (refused: string[]): ProviderDepsById["gemini"] => {
-  const refuse = (call: string): never => {
-    refused.push(`gemini.${call}`);
-    throw new Error("Unexpected Gemini call: inject the Gemini deps");
-  };
-  return {
-    reader: { probe: async () => refuse("probe"), readSecret: async () => refuse("readSecret") },
-    fetch: async () => refuse("fetch"),
-  };
-};
-
-/** The default test deps record each store call, Gemini call or Cursor start in `refused` and throw. */
+/** The default test deps record each store call or Cursor start in `refused` and throw. */
 export const refusingProviderDeps = (refused: string[]) => ({
   codex: undefined,
   together: {
@@ -46,7 +35,6 @@ export const refusingProviderDeps = (refused: string[]) => ({
     },
   },
   kimi: refusingKimiDeps(refused),
-  gemini: refusingGeminiDeps(refused),
   cursor: {
     prepare: async (_port: number) => {
       refused.push("cursor.prepare");

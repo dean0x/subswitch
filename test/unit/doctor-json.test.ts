@@ -110,7 +110,7 @@ test("writes one schema 1 object with all five neutral states and no file or acc
   }
   assert.deepEqual(JSON.parse(result.value), { schema: 1, version: SUBSWITCH_VERSION, checkedAt: new Date(now).toISOString(), providers: [
     expected("codex", true, "signed_in", expiresAt, true), expected("together", false, "not_checked"),
-    expected("kimi", true, "expired"), expected("gemini", false, "signed_out"), expected("cursor", false, "unknown"),
+    expected("kimi", true, "expired"), expected("gemini", false, "removed"), expected("cursor", false, "unknown"),
   ] });
 });
 
@@ -186,17 +186,12 @@ test("Together uses attribute-only lookup and treats only exit 44 as absent", as
   }
 });
 
-test("Gemini off uses one exact attribute-only lookup and maps every fault to unknown", async () => {
-  for (const [code, state] of [[0, "signed_in"], [44, "signed_out"], [36, "unknown"], [128, "unknown"],
-    [1, "unknown"], ["malformed", "unknown"]] as const) {
-    const { probe, calls } = fakeKeychain(async () => {
-      if (code === "malformed") return { stdout: home };
-      if (code !== 0) throw { code };
-      return present;
-    });
-    const deps = defaults({ probeKeychain: (item, signal) => item.service === "cursor-access-token" ? Promise.resolve(err("missing")) : probe(item, signal) });
-    assert.deepEqual(await row("gemini", deps), expected("gemini", false, state));
-    assert.deepEqual(calls, [checkedLookup("gemini", "antigravity")]);
+test("reports Gemini as removed and probes only Cursor for every Gemini block form", async () => {
+  for (const gemini of [undefined, {}, { enabled: true }, { enabled: false }]) {
+    const { probe, calls } = fakeKeychain(async () => present);
+    const result = await decode(defaults({ probeKeychain: probe }), config({ gemini }));
+    assert.deepEqual(calls, [checkedLookup("cursor-access-token", "cursor-user")]);
+    assert.deepEqual(result.providers.find(({ id }) => id === "gemini"), expected("gemini", false, "removed"));
   }
 });
 
@@ -232,12 +227,12 @@ test("Cursor combines presence, absence and faults without following a file link
   }
 });
 
-test("Gemini and Cursor make no Keychain calls off Darwin", async () => {
+test("Cursor makes no Keychain calls off Darwin", async () => {
   const { probe, calls } = fakeKeychain(async () => present);
   const deps = defaults({ platform: "linux", probeKeychain: probe });
   const result = await decode(deps);
   assert.deepEqual(calls, []);
-  assert.deepEqual(result.providers.slice(-2), [expected("gemini", false, "unknown"), expected("cursor", false, "unknown")]);
+  assert.deepEqual(result.providers.slice(-2), [expected("gemini", false, "removed"), expected("cursor", false, "unknown")]);
   assert.deepEqual(await row("cursor", { ...deps, lstat: async () => ({ isFile: () => true }) }), expected("cursor", false, "signed_in"));
 });
 
@@ -253,13 +248,13 @@ test("deadlines cancel stalled credential probes in parallel and preserve Cursor
   const start = performance.now();
   const pending = decode(deps, config({ together: {} }));
   await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.equal(stalled.active(), 5);
+  assert.equal(stalled.active(), 4);
   const { providers } = await pending;
   assert.ok(performance.now() - start < 2_000, "All probes must end near the one-second deadline");
   assert.equal(stalled.active(), 0, "No stalled read or Keychain child can remain active");
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 1);
   assert.deepEqual(providers, [expected("codex", true, "unknown"), expected("together", true, "unknown"),
-    expected("kimi", false, "unknown"), expected("gemini", false, "unknown"), expected("cursor", false, "signed_in")]);
+    expected("kimi", false, "unknown"), expected("gemini", false, "removed"), expected("cursor", false, "signed_in")]);
 });
 
 test("Cursor returns unknown when lstat stalls and Keychain confirms absence", async () => {

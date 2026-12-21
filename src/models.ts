@@ -725,16 +725,11 @@ const INVALID_QUALIFIED_MODEL_ERRORS = {
     status: 400, type: "invalid_request_error", headers: {},
     text: "Invalid model id after the together: qualifier.",
   },
-  gemini: {
-    status: 400, type: "invalid_request_error", headers: {},
-    text: "Invalid model id after the gemini: qualifier.",
-  },
 } as const;
 
-/** Return a fixed reply for an invalid_qualified resolution without using the id. */
+/** Return a fixed reply for an invalid id in a supported provider namespace. */
 export const invalidQualifiedModelError = (name: string | undefined) => {
   if (name?.startsWith(CURSOR_MODEL_QUALIFIER)) return INVALID_QUALIFIED_MODEL_ERRORS.cursor;
-  if (name?.startsWith("gemini:")) return INVALID_QUALIFIED_MODEL_ERRORS.gemini;
   return INVALID_QUALIFIED_MODEL_ERRORS.together;
 };
 
@@ -1008,30 +1003,34 @@ export const buildModelRows = (
 export interface FormatModelsReportInput {
   readonly registry: readonly ModelEntry[];
   readonly aliasesByProvider: AliasesByProvider;
+  readonly isRemoved?: (id: ProviderId) => boolean;
 }
 
 /**
  * Format a human-readable, colorless alias table.
  * Callers wrap with their own display logic (picocolors, indentation, etc.).
  *
- * Columns: alias → canonical  provider  gen:X.Y  enabled|disabled  (derived)|(config)|(direct)
+ * Columns: alias → canonical  provider  gen:X.Y  enabled|disabled|removed  (derived)|(config)|(direct)
  */
 export const formatModelsReport = (input: FormatModelsReportInput): readonly string[] => {
-  const rows = buildAliasRows(input.registry, input.aliasesByProvider);
+  const rows = buildAliasRows(input.registry, input.aliasesByProvider).map(row => {
+    if (input.isRemoved?.(row.provider)) return { ...row, status: "removed" };
+    return { ...row, status: row.enabled ? "enabled" : "disabled" };
+  });
   if (rows.length === 0) return [];
 
   const aliasWidth = rows.reduce((acc, r) => Math.max(acc, r.alias.length), 0);
   const canonWidth = rows.reduce((acc, r) => Math.max(acc, r.canonical.length), 0);
   const providerWidth = rows.reduce((acc, r) => Math.max(acc, r.provider.length), 0);
   const genWidth = rows.reduce((acc, r) => Math.max(acc, `gen:${r.gen}`.length), 0);
-  const statusWidth = rows.reduce((acc, r) => Math.max(acc, (r.enabled ? "enabled" : "disabled").length), 0);
+  const statusWidth = rows.reduce((acc, r) => Math.max(acc, r.status.length), 0);
 
   return rows.map((r) => {
     const alias = r.alias.padEnd(aliasWidth);
     const canon = r.canonical.padEnd(canonWidth);
     const provider = r.provider.padEnd(providerWidth);
     const gen = `gen:${r.gen}`.padEnd(genWidth);
-    const status = (r.enabled ? "enabled" : "disabled").padEnd(statusWidth);
+    const status = r.status.padEnd(statusWidth);
     const source = r.source === "derived" ? "(derived)" : r.source === "config" ? "(config)" : "(direct)";
     return `${alias}  →  ${canon}  ${provider}  ${gen}  ${status}  ${source}`;
   });

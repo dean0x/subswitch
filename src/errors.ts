@@ -32,23 +32,18 @@ const JWT_PATTERN = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/g;
 const MIN_EXACT_CREDENTIAL_LENGTH = 16;
 const MAX_EXACT_CREDENTIAL_LENGTH = 8192;
 
-type CredentialValues = readonly [string] | readonly [string, string];
 interface ExactCredentialSlots {
-  readonly current: CredentialValues;
-  readonly previous?: CredentialValues;
+  readonly current: string;
+  readonly previous?: string;
 }
 
 const exactCredentials = new Map<ProviderId, ExactCredentialSlots>();
 
-/** Keep the current and previous credential per source. Register a Gemini pair as one unit. */
-export const registerExactCredential = (...args:
-  [source: Exclude<ProviderId, "gemini">, value: string] | [source: "gemini", access: string, refresh: string]
-): boolean => {
-  const [source, value, refresh] = args;
-  const current: CredentialValues = refresh === undefined ? [value] : [value, refresh];
-  if (current.some(token => token.length < MIN_EXACT_CREDENTIAL_LENGTH || token.length > MAX_EXACT_CREDENTIAL_LENGTH)) return false;
+/** Keep the current and previous credential per source. */
+export const registerExactCredential = (source: Exclude<ProviderId, "gemini">, current: string): boolean => {
+  if (current.length < MIN_EXACT_CREDENTIAL_LENGTH || current.length > MAX_EXACT_CREDENTIAL_LENGTH) return false;
   const slots = exactCredentials.get(source);
-  if (slots?.current[0] !== value || slots.current[1] !== refresh) {
+  if (slots?.current !== current) {
     exactCredentials.set(source, slots ? { current, previous: slots.current } : { current });
   }
   return true;
@@ -70,8 +65,8 @@ export const registerExactCredential = (...args:
  */
 export const redactCredentials = (text: string): string => {
   for (const { current, previous } of exactCredentials.values()) {
-    for (const token of current) text = text.replaceAll(token, "<redacted>");
-    if (previous) for (const token of previous) text = text.replaceAll(token, "<redacted>");
+    text = text.replaceAll(current, "<redacted>");
+    if (previous !== undefined) text = text.replaceAll(previous, "<redacted>");
   }
   return text.replace(BEARER_PATTERN, "Bearer <redacted>").replace(JWT_PATTERN, "<redacted-jwt>");
 };

@@ -1,4 +1,4 @@
-import { directProviderState, providerConfigFor, withCredential, type Config, type CredentialKindTable, type ProviderRuntimeConfig, type RoutingDestination } from "./config.js";
+import { directProviderState, isRemovedProvider, providerConfigFor, providerState, withCredential, type Config, type CredentialKindTable, type ProviderRuntimeConfig, type RoutingDestination } from "./config.js";
 import { CURSOR_FAMILIES, CURSOR_MODEL_QUALIFIER, CURSOR_POOL_MODEL_IDS, cursorBillingState } from "./cursor-models.js";
 import {
   createRedirectRuleResolver, nonDefaultTriggers, redirectTargets,
@@ -8,7 +8,7 @@ import { MODEL_REGISTRY, routableModelCount, type ProviderId } from "./models.js
 
 const BANNER_HOST: CredentialKindTable<string> = {
   "api-key": ({ baseUrl }) => new URL(baseUrl).hostname,
-  "native-keychain": ({ baseUrl }) => new URL(baseUrl).hostname,
+  removed: () => "",
   "oauth-file": ({ baseUrl }) => {
     try {
       return new URL(baseUrl).hostname;
@@ -20,10 +20,12 @@ const BANNER_HOST: CredentialKindTable<string> = {
 };
 
 export const formatProviderBanner = (
-  id: ProviderId, modelCount: number, credential: ProviderRuntimeConfig, auto = false,
+  id: ProviderId, modelCount: number, credential: ProviderRuntimeConfig, state?: ReturnType<typeof providerState>["kind"],
 ): string => {
-  let suffix = auto ? "  (auto)" : "  (not turned on)";
-  if (credential.active) {
+  let suffix = state === "auto" ? "  (auto)" : "  (not turned on)";
+  if (state === "removed") {
+    suffix = "  (removed)";
+  } else if (credential.active) {
     const host = withCredential(credential, BANNER_HOST);
     suffix = host !== "" ? `  → ${host}` : "";
   }
@@ -38,11 +40,16 @@ const cursorBannerCount = (allowPaidModels: boolean): number => CURSOR_FAMILIES.
 /** Use only config and compiled model versions, not sign-in or provider probes. */
 export const formatServeProviderBanner = (config: Config, id: ProviderId): string => {
   const state = directProviderState(config, id);
-  const count = id === "cursor" ? cursorBannerCount(config.providers.cursor.allowPaidModels) : routableModelCount(MODEL_REGISTRY, id);
   const credential = providerConfigFor(config, id);
+  if (state.kind === "removed") {
+    const row = formatProviderBanner(id, 0, credential, state.kind);
+    const keys = id === "gemini" ? config.ignoredGeminiKeys : undefined;
+    return keys === undefined ? row : `${row}; ignored keys: ${keys.map(key => `providers.gemini.${key}`).join(", ")}`;
+  }
+  const count = id === "cursor" ? cursorBannerCount(config.providers.cursor.allowPaidModels) : routableModelCount(MODEL_REGISTRY, id);
   // A metered redirect has its own line. This line reports the direct route.
   return formatProviderBanner(id, id === "cursor" && !state.requestable ? 0 : count,
-    { ...credential, active: credential.active && state.requestable }, state.kind === "auto");
+    { ...credential, active: credential.active && state.requestable }, state.kind);
 };
 
 type RedirectEntry = ReturnType<typeof redirectSummary>[number] | RedirectTable["rules"][number];
@@ -64,6 +71,7 @@ export const formatRedirectRule = (entry: RedirectEntry): string => {
     if ("enabled" in entry) return formatPrimary(entry.source, entry.fallbacks, entry.enabled) + triggers;
     return `${entry.source} → anthropic; fallbacks: ${entry.fallbacks.map(formatTarget).join(", ")}${triggers}`;
   }
+  if (entry.kind === "dead") return `${entry.source} → ${entry.target} (dead: route removed; turns stay on Claude)`;
   if (entry.kind === "off") {
     if ("target" in entry) return `${entry.source} → ${entry.target} (off)`;
     return formatPrimary(entry.source, entry.fallbackCount, false) + formatTriggers(entry.triggers);
@@ -74,7 +82,10 @@ export const formatRedirectRule = (entry: RedirectEntry): string => {
 export const formatRedirectBanner = (entry: RedirectEntry): string => `  redirect  ${formatRedirectRule(entry)}`;
 
 export const modelProviderRows = (destinations: readonly RoutingDestination[]) =>
-  destinations.map(({ id, displayName, routing }) => ({ id, displayName, routing }));
+  destinations.map(({ id, displayName, routing }) => ({
+    id, displayName, routing,
+    ...(routing === "registry" && isRemovedProvider(id) ? { state: "removed" as const } : {}),
+  }));
 
 export const modelRedirectRows = (config: Config) => {
   const resolve = createRedirectRuleResolver(id => providerConfigFor(config, id));
@@ -86,10 +97,14 @@ export const modelRedirectRows = (config: Config) => {
     const { enabled } = rule;
     const row = { source, kind, claudeModel, enabled, triggers } as const;
     const result = resolve(source, rule);
-    if (!result.ok) return { ...row, targets: [], status: "invalid", reason: result.error.code } as const;
+    if (!result.ok && (enabled || result.error.code !== "target_removed")) {
+      return { ...row, targets: [], status: "invalid", reason: result.error.code } as const;
+    }
 
-    const targets = redirectTargets(result.value).map(({ provider, id, metered }) => ({ provider, id, metered }));
-    return { ...row, targets, status: enabled ? "on" : "off", reason: enabled ? "ok" : "disabled" } as const;
+    const targets = result.ok ? redirectTargets(result.value).map(({ provider, id, metered }) => ({ provider, id, metered })) : [];
+    if (!enabled) return { ...row, targets, status: "off", reason: "disabled" } as const;
+    if (result.ok && result.value.kind === "dead") return { ...row, targets, status: "dead", reason: "route_removed" } as const;
+    return { ...row, targets, status: "on", reason: "ok" } as const;
   });
 };
 
