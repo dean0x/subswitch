@@ -227,6 +227,22 @@ it("reuses a clean cancel only with the exact prior history and streamed text", 
   assert.equal(r.processes.length, 1);
 });
 
+it("locks the resumed history without blocking another conversation after a clean cancel", async () => {
+  const r = rig();
+  const { res, input, peer } = await begin(r);
+  peer.updateText("partial");
+  res.disconnect();
+  peer.end("cancelled");
+  await tick();
+  assert.ok(r.submit([...input, user("next")]).admitted.ok);
+  assert.deepEqual(r.submit(input).admitted, err("conversation_busy"));
+  assert.deepEqual(r.submit([...input, assistant("partial"), user("retry")]).admitted, err("conversation_busy"));
+  assert.ok(r.submit([user("independent question")]).admitted.ok);
+  await tick();
+  assert.equal(peer.prompts[1], "next");
+  assert.equal(r.processes.length, 2);
+});
+
 it("starts a new process if a cancel follow-up contains more than user text", async () => {
   const r = rig();
   const { res, input, peer } = await begin(r);
@@ -321,6 +337,51 @@ it("keeps a held prompt in the active cap and enforces its total deadline", asyn
   assert.deepEqual(r.events, ["turn_timeout"]);
   assert.deepEqual(h.res.failures, []);
   assert.deepEqual(r.submit([...h.history, user([result(h.a), result(h.b)])]).admitted, err("result_not_used"));
+});
+
+it("refuses a start at its deadline before dispatch and bounds the retry delay", async () => {
+  const r = rig();
+  const input = [user("start")];
+  const res = r.submit(input);
+  r.advance(500);
+  await tick();
+  assert.deepEqual(res.failures, ["start_timeout"]);
+  assert.equal(r.processes.length, 0);
+  r.advance(29_999);
+  assert.deepEqual(r.submit(input).admitted, err("start_timeout"));
+  r.advance(1);
+  assert.ok(r.submit(input).admitted.ok);
+  await tick();
+  assert.equal(r.processes.length, 1);
+});
+
+it("reclaims a conversation slot after idle expiry without an error", async () => {
+  const r = rig({ maxConversations: 1 });
+  const { peer } = await begin(r);
+  peer.end();
+  await tick();
+  r.advance(99);
+  assert.deepEqual(r.submit([user("another prompt")]).admitted, err("conversation_cap"));
+  r.advance(1);
+  await tick();
+  assert.deepEqual(peer.operations, ["stop"]);
+  assert.deepEqual(r.events, []);
+  assert.ok(r.submit([user("another prompt")]).admitted.ok);
+  await tick();
+  assert.equal(r.processes.length, 2);
+});
+
+it("fails a full parallel call window before it sends any tools", async () => {
+  const r = rig({ maxHeldCalls: 1 });
+  const { peer, res } = await begin(r);
+  const first = peer.call();
+  assert.ok(first.held.ok);
+  assert.deepEqual(peer.call().held, err("too_many_tool_calls"));
+  r.advance(10);
+  assert.deepEqual(first.answers, []);
+  assert.deepEqual(res.uses, []);
+  assert.deepEqual(res.failures, ["too_many_tool_calls"]);
+  assert.deepEqual(peer.operations, ["cancel", "stop"]);
 });
 
 it("enforces the silence limit and shuts down without accepting new work", async () => {

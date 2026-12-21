@@ -514,7 +514,10 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
       if (text === undefined) return err("invalid_request");
       if (Buffer.byteLength(text) > limits.maxPromptBytes) return err("prompt_too_large");
       const turn = makeTurn(slot, body, key);
-      turn.keys.add(base);
+      // After a clean cancel the last assistant can predate this conversation's
+      // last user message. Its prefix can even be empty. Lock only the matched history.
+      turn.keys.add(state.key);
+      if (state.cancelled !== undefined) turn.keys.add(state.cancelled.assistant);
       prompt(slot, turn, reply, text);
       listen(slot, reply);
       return ok(undefined);
