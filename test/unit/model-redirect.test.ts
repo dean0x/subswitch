@@ -456,7 +456,7 @@ describe("primary redirect rules", () => {
       "api-key": { target: "together:org/model" },
       "cli-signin": { target: "cursor:composer-2.5", refusal: "target does not support fallback" },
       removed: { target: "gemini:gemini-4-hydrogen-low", refusal: "target route was removed" },
-      local: { target: localTarget, refusal: "target does not support fallback" },
+      local: { target: localTarget },
     };
     for (const [kind, { refusal, target }] of Object.entries(cases)) {
       const config = parsedConfig(load(ruleFor({ target, metered: true })));

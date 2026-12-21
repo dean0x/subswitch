@@ -90,7 +90,7 @@ const FALLBACK_CAPABLE: CredentialKindTable<boolean> = {
   "api-key": () => true,
   removed: () => false,
   "cli-signin": () => false,
-  local: () => false,
+  local: () => true,
 };
 
 type ProviderConfigAccessor = (id: ProviderId) => ProviderRuntimeConfig;
