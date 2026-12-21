@@ -4,7 +4,7 @@ import { openaiErrorBody, registerExactCredential } from "./errors.js";
 import { execFile, spawn } from "node:child_process";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { homedir } from "node:os";
-import { renderOllamaError } from "./ollama-errors.js";
+import { OLLAMA_ERRORS, renderOllamaError, type OllamaErrorCode } from "./ollama-errors.js";
 import { CursorConversations } from "./cursor-conversations.js";
 import { CURSOR_ERRORS, CURSOR_START_RETRY_DELAY_MS, cursorStartupReply, isRetryableCursorStart, type CursorErrorCode } from "./cursor-errors.js";
 import { countCursorTokens, prepareCursorRequest, type CursorLegLimits } from "./cursor-handler.js";
@@ -59,7 +59,7 @@ import { createConsoleLogger, isAuthFallbackLogTarget, noopLogger, type Logger }
 import { CLAUDE_EVENTS, OPENAI_EVENTS, ANTHROPIC_EVENTS, providerEvents } from "./provider-events.js";
 import { decideRoute } from "./router.js";
 import { createAnthropicForwarder, type AnthropicForwarder, type ForwardedBody } from "./anthropic-passthrough.js";
-import { sniffLeadingModel, sniffLeadingModelHead, MODEL_SNIFF_BYTES } from "./anthropic-parse.js";
+import { hasOllamaModelLiteral, sniffLeadingModel, sniffLeadingModelHead, MODEL_SNIFF_BYTES } from "./anthropic-parse.js";
 import { createBufferedModelSelector, rewriteModel } from "./model-rewrite.js";
 import { CodexAuthManager, createFsAuthFileStore } from "./codex-auth.js";
 import type { ProviderAuth } from "./provider-auth.js";
@@ -118,6 +118,7 @@ export interface HotDeps {
   readonly acquireProviders: () => () => void;
   readonly replyCursorNotOptedIn: (res: ServerResponse) => void;
   readonly replyZaiNotOptedIn: (res: ServerResponse) => void;
+  readonly replyOllamaNotOptedIn: (res: ServerResponse) => void;
   readonly togetherRedirect: ProviderHandler;
   /** The resolver closes over the routing table of this snapshot. */
   readonly resolve: (name: string) => ModelResolution;
@@ -639,6 +640,13 @@ function reuseFallback(current: HotDeps | undefined, rules: readonly PrimaryRedi
   return unchanged ? current.fallback : undefined;
 }
 
+function replyOllamaError(res: ServerResponse, code: OllamaErrorCode): void {
+  const failure = renderOllamaError(code, "before_headers");
+  if (failure.form === "http") {
+    respondJson(res, failure.status, toAnthropicErrorBody(failure.type, failure.message), failure.headers);
+  }
+}
+
 function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBuildDeps, current?: HotDeps): Result<HotDeps, "deferred"> {
   const { logger, quota, pins, forwardAnthropic, codex, lifecycle, keyReaders, zaiAuth, kimiDeps, routingOptions } = deps;
   const { together, kimi, cursor: cursorConfig, zai } = config.providers;
@@ -708,16 +716,11 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
       ? current.providers.cursor : cursor.viewFor(cursorConfig, { allowPaidModels, maxRunOutputTokens });
   }
   const hot = generation.value.providers;
-  const replyOllamaRefusal = (res: ServerResponse): void => {
-    const failure = renderOllamaError("owner_unverified", "before_headers");
-    if (failure.form === "http") {
-      respondJson(res, failure.status, toAnthropicErrorBody(failure.type, failure.message), failure.headers);
-    }
-  };
+  const ollamaOff = notOptedInHandler("Ollama", "ollama", hint);
   const ollamaHandler: ProviderHandler = directRequestable(config, "ollama") ? {
-    handleMessages: async (_req, res) => { replyOllamaRefusal(res); },
-    handleCountTokens: (_req, res) => { replyOllamaRefusal(res); },
-  } : notOptedInHandler("Ollama", "ollama", hint);
+    handleMessages: async (_req, res) => { replyOllamaError(res, "owner_unverified"); },
+    handleCountTokens: (_req, res) => { replyOllamaError(res, "owner_unverified"); },
+  } : ollamaOff;
   const togetherOff = notOptedInHandler("Together", "together", hint);
   const zaiOff = notOptedInHandler(ZAI_DISPLAY_NAME, "zai", ZAI_OPT_IN_HINT);
   const providers = {
@@ -754,6 +757,7 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
     acquireProviders: generation.value.acquire,
     replyCursorNotOptedIn: cursorNotOptedInHandler.reply,
     replyZaiNotOptedIn: zaiOff.reply,
+    replyOllamaNotOptedIn: ollamaOff.reply,
     togetherRedirect: hot.together,
     ...(fallback === undefined ? {} : { fallback }),
     resolve,
@@ -1010,44 +1014,26 @@ type IngestError = { readonly kind: "client_disconnected"; readonly message: str
  *
  * "over_window" — The body or Content-Length exceeds the window.
  * `prefix` holds the bytes read so far. The rest stays on `req`.
- * The caller scans the prefix for the model name before it selects the route.
- *
- * Invariant: peak buffered bytes per request ≤ window + one socket read.
+ * `routingPrefixBytes` marks the original sniff span for non-Ollama routes.
  */
 type IngestedBody =
   | { readonly kind: "complete"; readonly body: Buffer }
-  | { readonly kind: "over_window"; readonly prefix: Buffer };
+  | { readonly kind: "over_window"; readonly prefix: Buffer; readonly routingPrefixBytes: number };
 
 /**
- * Read request bytes up to `windowBytes` for the routing decision.
- *
- * Three paths:
- *   1. Content-Length declared and > window → read up to min(MODEL_SNIFF_BYTES, window)
- *      then settle as over_window.  No point buffering more: outcome is already decided.
- *   2. Body fits within window → settle as complete.
- *   3. Body crosses the window mid-stream → keep all accumulated bytes (they will be
- *      forwarded), pause the stream, detach listeners in the same tick, settle as
- *      over_window.  Buffered bytes are retained across pause and delivered by pipe().
- *
- * Invariant: peak buffered bytes per request ≤ window + one socket read.
+ * Keep an over-window body out of the JSON parser. Preserve each consumed chunk
+ * for passthrough. If the model is unread, keep up to `guardBytes` to classify it.
+ * Outside that guard, use the original routing limit and pause at its first crossing.
  */
-const readBodyForRouting = (req: IncomingMessage, windowBytes: number): Promise<Result<IngestedBody, IngestError>> =>
+const readBodyForRouting = (req: IncomingMessage, windowBytes: number, guardBytes: number): Promise<Result<IngestedBody, IngestError>> =>
   new Promise((resolve) => {
-    // A declared Content-Length over the cap fixes the routing path before a byte
-    // arrives.  Rather than reading the full window (wasted memory), read only enough
-    // to sniff the model field (MODEL_SNIFF_BYTES) — an amount that is already
-    // sufficient to decide between Anthropic streaming and a 413.
-    //
-    // Number.isInteger rejects both a missing header (NaN) and a malformed one; a
-    // chunked or undeclared body has no length to check and is handled below.
     const declared = Number(req.headers["content-length"]);
-    const limit =
-      Number.isInteger(declared) && declared > windowBytes
-        ? Math.min(MODEL_SNIFF_BYTES, windowBytes)
-        : windowBytes;
+    const declaredOverflow = Number.isInteger(declared) && declared > windowBytes;
+    const routingLimit = declaredOverflow ? Math.min(MODEL_SNIFF_BYTES, windowBytes) : windowBytes;
 
     const chunks: Buffer[] = [];
     let total = 0;
+    let routingPrefixBytes: number | undefined;
     let settled = false;
     const settle = (result: Result<IngestedBody, IngestError>): void => {
       if (settled) return;
@@ -1058,27 +1044,26 @@ const readBodyForRouting = (req: IncomingMessage, windowBytes: number): Promise<
       // Push the chunk FIRST — every byte must be kept for forwarding.
       chunks.push(chunk);
       total += chunk.length;
-      if (total > limit) {
-        // Detach all three listeners in the same tick before settling.  Leaving "data"
-        // attached continues to fire and would re-enter this branch for every subsequent
-        // chunk; leaving "end"/"error" attached leaves them active while drainRejectedUpload
-        // or pipe() owns the stream.  Pause first so in-flight data events already
-        // queued in the event loop run against the detached handlers (they are no-ops
-        // once removed, so the chunks are not re-processed).
+      if (total > routingLimit || (declaredOverflow && guardBytes > 0 && total >= guardBytes)) {
+        const firstCrossing = routingPrefixBytes === undefined;
+        routingPrefixBytes ??= total;
+        // A read model does not need the literal guard. Dispatch it without more input.
+        if (total < guardBytes && (!firstCrossing || sniffLeadingModel(Buffer.concat(chunks, total)) === undefined)) return;
+        // Pause and detach in the same tick. Drain or pipe owns the rest of the upload.
         req.pause();
         req.off("data", onData);
         req.off("end", onEnd);
         req.off("error", onError);
-        settle(ok({ kind: "over_window", prefix: Buffer.concat(chunks) }));
-        chunks.length = 0; // release chunk array; concatenated prefix is now the sole reference
-        return;
+        onEnd();
       }
     };
     const onEnd = (): void => {
       if (settled) return;
-      const result = Buffer.concat(chunks);
-      chunks.length = 0; // release chunk array while concatenated buffer is still in scope
-      settle(ok({ kind: "complete", body: result }));
+      const bytes = Buffer.concat(chunks, total);
+      chunks.length = 0;
+      settle(ok(routingPrefixBytes === undefined
+        ? { kind: "complete", body: bytes }
+        : { kind: "over_window", prefix: bytes, routingPrefixBytes }));
     };
     const onError = (): void =>
       settle(err({ kind: "client_disconnected", message: "client aborted while sending body" }));
@@ -1297,7 +1282,8 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
         return;
       }
 
-      const ingest = await readBodyForRouting(req, config.limits.maxBufferedBodyBytes);
+      const ollamaGuard = pathname === "/v1/messages" || pathname === "/v1/messages/count_tokens";
+      const ingest = await readBodyForRouting(req, config.limits.maxBufferedBodyBytes, ollamaGuard ? MODEL_SNIFF_BYTES : 0);
       if (!ingest.ok) {
         switch (ingest.error.kind) {
           case "client_disconnected":
@@ -1319,7 +1305,7 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
 
       // Parse the body JSON once (complete path only). The parsed value is passed to
       // the provider handler so it never needs to call JSON.parse again (P4 contract).
-      // On a parse failure, only a visible closed qualifier can force a local refusal.
+      // On a parse failure, the local literal guard and closed qualifiers can refuse.
       // Otherwise Anthropic returns its own error.
       const document = ingest.value.kind === "complete" ? ParsedJsonBody.parse(ingest.value.body) : undefined;
       const parsedBody = document?.value ?? null;
@@ -1334,11 +1320,21 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
         forwardBody = { kind: "complete", bytes: ingest.value.body };
         bodyMode = "buffered";
       } else {
-        // over_window: scan the prefix for the model key.
-        // JSON.parse is not available — the body is not fully buffered.
-        model = sniffLeadingModel(ingest.value.prefix)?.name;
+        const sniffed = sniffLeadingModel(ingest.value.prefix);
+        // The extra prefix bytes can identify Ollama, not change another route.
+        if (sniffed !== undefined && (sniffed.end <= ingest.value.routingPrefixBytes || sniffed.name.startsWith("ollama:"))) {
+          model = sniffed.name;
+        }
         forwardBody = { kind: "prefix", bytes: ingest.value.prefix };
         bodyMode = "streamed";
+      }
+
+      if (ollamaGuard && model === undefined && hasOllamaModelLiteral(forwardBody.bytes)) {
+        route = "ollama:unread_model";
+        logger.log("warn", OLLAMA_ERRORS.unread_model.event);
+        replyOllamaError(res, "unread_model");
+        if (!req.readableEnded) drainRejectedUpload(req);
+        return;
       }
 
       // A matched rule skips explicit routes and aliases. Target rules use the snapshot resolution.
@@ -1349,11 +1345,14 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
         logger.log("warn", "model_redirect_unsniffed", { path: logPath });
       }
       const routedBody = routingObject(parsedBody);
-      const explicit = rule === undefined && model && deps.sharedRouting?.match({ model }, "claude-code");
+      const explicit = rule === undefined && model && !(ollamaGuard && model.startsWith("ollama:")) &&
+        deps.sharedRouting?.match({ model }, "claude-code");
       if (explicit && deps.sharedRouting) {
         route = `explicit:${explicit}`;
         if (ingest.value.kind === "over_window") {
-          respondJson(res, 413, toAnthropicErrorBody("request_too_large", "routed_request_too_large")); drainRejectedUpload(req); return;
+          respondJson(res, 413, toAnthropicErrorBody("request_too_large", "routed_request_too_large"));
+          if (!req.readableEnded) drainRejectedUpload(req);
+          return;
         }
         if (pathname === "/v1/messages/count_tokens") {
           respondJson(res, 200, JSON.stringify({ input_tokens: Math.ceil(ingest.value.body.length / 4) }), { "x-subswitch-token-count": "estimated" }); return;
@@ -1365,7 +1364,9 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
       else if (rule === undefined) {
         if (model !== undefined) resolution = snapshot.resolve(model);
         else {
-          const head = sniffLeadingModelHead(forwardBody.bytes);
+          const prefix = ingest.value.kind === "over_window"
+            ? ingest.value.prefix.subarray(0, ingest.value.routingPrefixBytes) : forwardBody.bytes;
+          const head = sniffLeadingModelHead(prefix);
           const provider = head === undefined ? undefined : snapshot.closedQualifier(head);
           if (provider !== undefined) resolution = { kind: "invalid_qualified", provider };
         }
@@ -1378,7 +1379,7 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
       if (redirectVerdict(rule, decision) === "refuse" || rewrite?.ok === false) {
         route = "redirect_refused";
         respondJson(res, 400, toAnthropicErrorBody("invalid_request_error", "Model redirect is not available for this request."));
-        if (ingest.value.kind === "over_window") drainRejectedUpload(req);
+        if (ingest.value.kind === "over_window" && !req.readableEnded) drainRejectedUpload(req);
         return;
       }
 
@@ -1424,12 +1425,14 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
               snapshot.replyCursorNotOptedIn(res);
             } else if (decision.provider === "zai" && !directRequestable(config, "zai")) {
               snapshot.replyZaiNotOptedIn(res);
+            } else if (decision.provider === "ollama" && !directRequestable(config, "ollama")) {
+              snapshot.replyOllamaNotOptedIn(res);
             } else {
               // The relay is the origin on the translated leg. It cannot translate a body it cannot hold.
               res.writeHead(413, synthesizedHeaders());
               res.end(toAnthropicErrorBody("request_too_large", `request body exceeds ${config.limits.maxBufferedBodyBytes} bytes`));
             }
-            drainRejectedUpload(req);
+            if (!req.readableEnded) drainRejectedUpload(req);
             return;
           }
           const handler = decision.provider === "together" && rule?.kind === "on"
@@ -1487,7 +1490,7 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
             respondJson(res, status, toAnthropicErrorBody(type, text), headers);
           }
           model = undefined;
-          if (ingest.value.kind === "over_window") drainRejectedUpload(req);
+          if (ingest.value.kind === "over_window" && !req.readableEnded) drainRejectedUpload(req);
           return;
         }
 
