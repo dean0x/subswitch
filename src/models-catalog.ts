@@ -4,7 +4,7 @@ import { CURSOR_FAMILIES, CURSOR_FAMILY_WINNERS, CURSOR_MODEL_QUALIFIER, cursorB
 import { EFFORTS, type Effort } from "./effort.js";
 import { GEMINI_TIERS } from "./gemini-models.js";
 import { KIMI_DEFAULT_EFFORT, KIMI_EFFORTS } from "./kimi-models.js";
-import { MODEL_REGISTRY, buildModelRows, buildRoutingTable, reasoningEffortsForModel, resolveModel,
+import { agyRouteReport, MODEL_REGISTRY, buildModelRows, buildRoutingTable, reasoningEffortsForModel, resolveModel,
   selectFamilyWinners, type AliasEntry, type ModelEntry, type ProviderId, type RoutingTable } from "./models.js";
 import { TOGETHER_MODELS } from "./together-models.js";
 import { SUBSWITCH_VERSION } from "./version.js";
@@ -50,8 +50,9 @@ for (const row of CURSOR_FAMILIES) {
 
 const knownCursorId = (id: string): boolean => cursorIds.has(id) || cursorBilling(id) !== undefined;
 
-const registryRow = (entry: ModelEntry, table: RoutingTable, aliases: readonly AliasEntry[]): PickerRow => {
-  const { family, provider, id } = entry;
+const registryRow = (entry: ModelEntry, table: RoutingTable, aliases: readonly AliasEntry[], agyOn: boolean): PickerRow => {
+  const { provider, id } = entry;
+  const family = provider === "agy" ? geminiTiers.get(id)?.family : entry.family;
   const name = family ?? id;
   const qualified = `${provider}:${name}`;
   const bare = resolveModel(table, name);
@@ -63,7 +64,7 @@ const registryRow = (entry: ModelEntry, table: RoutingTable, aliases: readonly A
   const defaultEffort = geminiTiers.has(id) ? "high" : null;
   const accepted = provider === "codex" ? reasoningEffortsForModel(MODEL_REGISTRY, id) : (entry.reasoningEfforts ?? []);
   const retired = entry.retired === true;
-  const routable = !retired && !isRemovedProvider(provider);
+  const routable = !retired && !isRemovedProvider(provider) && (provider !== "agy" || agyOn);
   return {
     provider, family: family ?? null, bareName, routedName, modelLine: bareName ?? routedName, resolvedId: id,
     efforts: provider === "kimi" ? KIMI_EFFORTS : EFFORTS.filter(effort => accepted.includes(effort)),
@@ -107,16 +108,19 @@ export const buildPickerCatalog = (config: Config) => {
     if (list === undefined) cursorAliases.set(id, [entry]);
     else list.push(entry);
   }
+  const agyOn = directProviderState(config, "agy").requestable;
   const providers = enumerateDestinations(config).filter(row => row.routing === "registry").map(({ id }) => {
     const state = directProviderState(config, id);
-    return { id, qualifier: `${id}:`, enabled: state.requestable,
-      ...(state.kind === "removed" ? { state: state.kind } : {}),
-      ...(id === "cursor" ? { allowPaidModels: config.providers.cursor.allowPaidModels } : {}) };
+    const row = { id, qualifier: `${id}:`, enabled: state.requestable };
+    if (state.kind === "removed") return { ...row, state: state.kind };
+    if (id === "agy") return { ...row, ...agyRouteReport(agyOn) };
+    if (id === "cursor") return { ...row, allowPaidModels: config.providers.cursor.allowPaidModels };
+    return row;
   });
   return {
     kind: "models", schemaVersion: 4, subswitchVersion: SUBSWITCH_VERSION, client: "claude-code", providers,
     families: [
-      ...registryRows.map(row => registryRow(row, table, byId.get(`${row.provider}:${row.id}`) ?? [])),
+      ...registryRows.map(row => registryRow(row, table, byId.get(`${row.provider}:${row.id}`) ?? [], agyOn)),
       ...[...cursorRows.values()].map(row => cursorRow(row, table, cursorAliases.get(row.id) ?? [])),
     ],
     danglingAliases: [...danglingAliases, ...danglingCursorAliases],

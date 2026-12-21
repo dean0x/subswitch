@@ -366,6 +366,12 @@ export const isReservedAnthropicName = (name: string): boolean => ANTHROPIC_NAME
 export const routableModelCount = (registry: readonly ModelEntry[], provider: ProviderId): number =>
   registry.filter((e) => e.provider === provider && e.retired !== true).length;
 
+/** Report admission, not sign-in or readiness. Count only the compiled agy IDs. */
+export const agyRouteReport = (enabled: boolean) => ({
+  state: enabled ? "on" as const : "off" as const,
+  modelCount: enabled ? AGY_MODELS.length : 0,
+});
+
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
@@ -1027,6 +1033,7 @@ export interface FormatModelsReportInput {
   readonly registry: readonly ModelEntry[];
   readonly aliasesByProvider: AliasesByProvider;
   readonly isRemoved?: (id: ProviderId) => boolean;
+  readonly isDisabled?: (id: ProviderId) => boolean;
 }
 
 /**
@@ -1038,7 +1045,7 @@ export interface FormatModelsReportInput {
 export const formatModelsReport = (input: FormatModelsReportInput): readonly string[] => {
   const rows = buildAliasRows(input.registry, input.aliasesByProvider).map(row => {
     if (input.isRemoved?.(row.provider)) return { ...row, status: "removed" };
-    return { ...row, status: row.enabled ? "enabled" : "disabled" };
+    return { ...row, status: row.enabled && !input.isDisabled?.(row.provider) ? "enabled" : "disabled" };
   });
   if (rows.length === 0) return [];
 

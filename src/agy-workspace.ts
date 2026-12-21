@@ -34,14 +34,14 @@ export interface AgyWorkspace {
   readonly bridgeName: string;
 }
 type Cause = "hook_format_unknown" | "hook_path_unsafe" | "workspace_unsafe";
-type Fault = { readonly code: "controls_unavailable"; readonly cause: Cause };
+export type AgyWorkspaceFault = { readonly code: "controls_unavailable"; readonly cause: Cause };
 const refuse = (cause: Cause) => err({ code: "controls_unavailable", cause } as const);
 const unsafe = refuse("workspace_unsafe");
 export interface AgyWorkspaces {
-  readonly create: () => Promise<Result<AgyWorkspace, Fault>>;
-  readonly check: (workspace: AgyWorkspace) => Promise<Result<void, Fault>>;
+  readonly create: () => Promise<Result<AgyWorkspace, AgyWorkspaceFault>>;
+  readonly check: (workspace: AgyWorkspace) => Promise<Result<void, AgyWorkspaceFault>>;
   readonly readEvidence: (workspace: AgyWorkspace) => Promise<AgyHookEvidence>;
-  readonly remove: (workspace: AgyWorkspace) => Promise<Result<void, Fault>>;
+  readonly remove: (workspace: AgyWorkspace) => Promise<Result<void, AgyWorkspaceFault>>;
 }
 
 const safeArg = (arg: string): boolean => {
@@ -122,7 +122,7 @@ const hookConfig = (args: readonly string[]): Buffer => {
   return Buffer.from(JSON.stringify({ [name]: { [event]: [{ matcher, hooks: [{ command, timeout }] }] } }));
 };
 
-const checkHookConfig = async (path: string, expected: Buffer): Promise<Result<void, Fault>> => {
+const checkHookConfig = async (path: string, expected: Buffer): Promise<Result<void, AgyWorkspaceFault>> => {
   const stat = await lstat(path);
   if (!hookFile(stat)) return unsafe;
   if (stat.size !== expected.length) return refuse("hook_format_unknown");
@@ -139,7 +139,7 @@ const checkHookConfig = async (path: string, expected: Buffer): Promise<Result<v
 
 export const prepareAgyWorkspaces = async (
   stateDir: string, port: number, options: AgyWorkspaceOptions = {},
-): Promise<Result<AgyWorkspaces, Fault>> => {
+): Promise<Result<AgyWorkspaces, AgyWorkspaceFault>> => {
   if (!isAbsolute(stateDir) || !Number.isInteger(port) || port < 1 || port > 65535) return unsafe;
   const fs = options.fileFs ?? liveFileFs;
   const nodePath = options.nodePath ?? process.execPath;
@@ -164,7 +164,7 @@ export const prepareAgyWorkspaces = async (
   const portPath = join(providerPath, String(port));
   const privateParents = async (): Promise<boolean> => isPrivateFolder(await lstat(state))
     && folderMode(await lstat(providerPath), 0o700) && folderMode(await lstat(portPath), 0o700);
-  const removeRoot = async (root: string): Promise<Result<void, Fault>> => {
+  const removeRoot = async (root: string): Promise<Result<void, AgyWorkspaceFault>> => {
     try {
       if (!await privateParents()) return unsafe;
       if (!folderMode(await lstat(root), 0o700)) return unsafe;

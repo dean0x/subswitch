@@ -71,6 +71,7 @@ import { ModelPeekSchema } from "./anthropic-wire-types.js";
 import { drainRejectedUpload, respondJson } from "./provider-transport.js";
 import {
   aliasShadowDetail,
+  agyRouteReport,
   buildRoutingTable,
   invalidQualifiedModelError,
   isReservedAnthropicName,
@@ -454,12 +455,30 @@ const createCursorProvider = (ownedPort: () => number | undefined, sweep: () => 
   return { get restartOnly() { return restartOnly; }, close, viewFor };
 };
 
-const prepareLiveAgy: ProviderDepsById["agy"]["prepare"] = async (port, binaryPath, sweep) => {
+const prepareLiveAgyState = async (port: number, sweep: () => boolean) => {
   const state = await subswitchStateDir(process.env, homedir());
-  if (!state.ok) return err("controls_unavailable");
+  if (!state.ok) return err({ code: "controls_unavailable", cause: "workspace_unsafe" } as const);
   const workspaces = await prepareAgyWorkspaces(state.value, port, { sweep });
-  if (!workspaces.ok) return err(workspaces.error.code);
-  return ok({ stateDir: state.value, workspaces: workspaces.value, runner: resolveLiveAgy(binaryPath) });
+  if (!workspaces.ok) return workspaces;
+  return ok({ stateDir: state.value, workspaces: workspaces.value });
+};
+
+/** Doctor prepares a separate workspace without a sweep, and can only check the version. */
+export const liveAgyDoctorDeps = (config: Config) => {
+  const { checkLayout, checkVersion } = resolveLiveAgy(config.providers.agy.binaryPath);
+  return {
+    runner: { checkLayout, checkVersion },
+    prepareWorkspaces: async () => {
+      const ready = await prepareLiveAgyState(config.port, () => false);
+      return ready.ok ? ok(ready.value.workspaces) : ready;
+    },
+  };
+};
+
+const prepareLiveAgy: ProviderDepsById["agy"]["prepare"] = async (port, binaryPath, sweep) => {
+  const ready = await prepareLiveAgyState(port, sweep);
+  if (!ready.ok) return err(ready.error.code);
+  return ok({ ...ready.value, runner: resolveLiveAgy(binaryPath) });
 };
 
 const createAgyProvider = (ownedPort: () => number | undefined, sweep: () => boolean,
@@ -977,6 +996,7 @@ const buildHealthBody = (
       const modelCount = routableModelCount(MODEL_REGISTRY, id);
       const keyProvider = credentialKeyProvider(id, credential);
       if (!keyProvider.ok) return { id, configured: false, keySource: null, modelCount };
+      if (id === "agy") return { id, configured: d.active, ...agyRouteReport(d.active) };
       // A provider without its block is not configured, and health does not stat its file.
       if (!d.active) return { id, configured: false, modelCount };
       const status = withCredential<{ configured: boolean; keySource?: "env" | null }>(credential, {

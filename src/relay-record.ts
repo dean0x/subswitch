@@ -77,7 +77,7 @@ const HealthSchema = z.strictObject({
   providers: z.array(z.strictObject({
     id: z.string(), configured: z.boolean(), modelCount: z.int().nonnegative(),
     keySource: z.literal("env").nullable().optional(),
-    state: z.literal("removed").optional(),
+    state: z.enum(["removed", "on", "off"]).optional(),
   })).optional(),
   codexIngress: z.strictObject(CodexIngressHealthSchema.shape).optional(),
   modelRedirects: RedirectSummarySchema.optional(),

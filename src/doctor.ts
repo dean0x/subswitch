@@ -4,10 +4,14 @@ import { homedir } from "node:os";
 import { join, resolve as pathResolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { createColors } from "picocolors";
+import { AGY_CONTROL_MATRIX } from "./agy-controls.js";
+import { AGY_ERRORS } from "./agy-errors.js";
+import type { AgyRunner, AgyStartError } from "./agy-runner.js";
+import type { AgyWorkspaceFault, AgyWorkspaces } from "./agy-workspace.js";
 import { formatRedirectRule } from "./cli-report.js";
 import {
   aliasesByProvider, codexCredentialFor, credentialKeyProvider, directProviderState, isRemovedProvider, kimiCredentialFor,
-  providerConfigFor, withCredential, PROJECT_ALIAS_REJECTED,
+  providerConfigFor, providerState, withCredential, PROJECT_ALIAS_REJECTED,
   type CodexProviderConfig, type Config, type CredentialKindTable, type CursorProviderConfig, type KimiProviderConfig, type ProviderConfigs,
   type TogetherProviderConfig,
 } from "./config.js";
@@ -69,7 +73,8 @@ export type OauthFileFault =
 export type DoctorAuthInspection =
   /** The provider needs its block and the block is absent: the inspector read and stat nothing. */
   | { readonly kind: "not-opted-in" }
-  | { readonly kind: "not_checked" }
+  | { readonly kind: "acp-cli"; readonly check: AgyInspection }
+  | { readonly kind: "agy-off" }
   | { readonly kind: "removed" }
   | {
       readonly kind: "oauth-file";
@@ -185,6 +190,51 @@ const inspectCursor = async (slice: CursorProviderConfig, io: DoctorIO): Promise
     signIn, catalog }) };
 };
 
+type AgyLayout = ReturnType<AgyRunner["checkLayout"]>;
+type AgyVersion = Awaited<ReturnType<AgyRunner["checkVersion"]>>;
+type AgyCheckError = AgyStartError | AgyWorkspaceFault;
+
+interface AgyInspection {
+  readonly layout: AgyLayout;
+  readonly version?: string;
+  readonly selfCheck: Result<void, AgyCheckError>;
+}
+
+type AgyDoctorDeps = {
+  readonly runner: Pick<AgyRunner, "checkLayout" | "checkVersion">;
+  readonly prepareWorkspaces: () => Promise<Result<Pick<AgyWorkspaces, "create" | "check" | "remove">, AgyWorkspaceFault>>;
+};
+
+/** Verify local start requirements. Do not start an ACP session or inspect sign-in. */
+const checkAgyStart = async (deps: AgyDoctorDeps): Promise<AgyInspection> => {
+  const layout = deps.runner.checkLayout();
+  if (!layout.ok) return { layout, selfCheck: layout };
+  const workspaces = await deps.prepareWorkspaces();
+  if (!workspaces.ok) return { layout, selfCheck: workspaces };
+  const { create, check, remove } = workspaces.value;
+  const workspace = await create();
+  if (!workspace.ok) return { layout, selfCheck: workspace };
+  let removed: Awaited<ReturnType<typeof remove>>;
+  let result: Result<Extract<AgyVersion, { ok: true }>["value"], AgyCheckError>;
+  try {
+    const checked = await check(workspace.value);
+    result = checked.ok ? await deps.runner.checkVersion(workspace.value.cwd) : checked;
+  } finally {
+    removed = await remove(workspace.value);
+  }
+  if (!result.ok) return { layout, selfCheck: result };
+  return { layout: result, version: result.value.version, selfCheck: removed };
+};
+
+const inspectAgy = async (slice: ProviderConfigs["agy"], io: DoctorIO): Promise<DoctorAuthInspection> => {
+  if (!providerState("agy", slice).requestable) return { kind: "agy-off" };
+  if (io.agy === undefined) {
+    const missing = err("binary_missing" as const);
+    return { kind: "acp-cli", check: { layout: missing, selfCheck: missing } };
+  }
+  return { kind: "acp-cli", check: await checkAgyStart(io.agy) };
+};
+
 // ---------------------------------------------------------------------------
 // Per-provider auth inspector registry (totality anchor)
 //
@@ -202,7 +252,7 @@ export const PROVIDER_AUTH_INSPECTORS: {
   kimi: inspectKimiAuth,
   gemini: async () => ({ kind: "removed" }),
   cursor: inspectCursor,
-  agy: async () => ({ kind: "not_checked" }),
+  agy: inspectAgy,
 };
 
 // ---------------------------------------------------------------------------
@@ -357,6 +407,7 @@ export interface DoctorIO {
   readonly kimiStore?: Pick<KimiStoreDeps, "openStore" | "now">;
   /** One registered runner for the three neutral-folder commands. */
   readonly cursorRunner?: Result<{ readonly binaryPath: string; readonly runner: CursorRunner }, CursorStartupFault> | undefined;
+  readonly agy?: AgyDoctorDeps;
   readonly providerConfigFor?: typeof providerConfigFor;
   readonly httpGet: (url: string) => Promise<HttpGetResult>;
   readonly tlsConnect: (host: string, port: number) => Promise<TlsStatus>;
@@ -371,7 +422,7 @@ export interface DoctorIO {
 const LABEL_WIDTH = 22;
 
 /** Format one doctor output row with a consistent label column width. */
-const row = (label: string, value: string): string => `  ${label}`.padEnd(LABEL_WIDTH) + value;
+const row = (label: string, value: string): string => `  ${label} `.padEnd(LABEL_WIDTH) + value;
 export { row as doctorRow };
 
 const redirectDoctorRows = (table: RedirectTable, live: SubswitchStatus): readonly string[] => {
@@ -439,7 +490,9 @@ export const runDoctor = async (
   const { table, rejectedAliases, shadowedAliases, danglingAliases } = buildRoutingTable(MODEL_REGISTRY, aliases, { cursorFamilies: true });
 
   // Alias table — shows effective alias → canonical mapping for the current config.
-  const aliasLines = formatModelsReport({ registry: MODEL_REGISTRY, aliasesByProvider: aliases, isRemoved: isRemovedProvider });
+  const agyOn = directProviderState(config, "agy").requestable;
+  const aliasLines = formatModelsReport({ registry: MODEL_REGISTRY, aliasesByProvider: aliases, isRemoved: isRemovedProvider,
+    isDisabled: id => id === "agy" && !agyOn });
   for (const line of aliasLines) {
     io.write(`    ${line}`);
   }
@@ -550,10 +603,33 @@ export const runDoctor = async (
         }
         return { lines, failed: false, credentialUsable: false };
       }
-      case "not_checked": return {
-        lines: [row(`${id} auth:`, pc.dim("not checked"))],
+      case "agy-off": return {
+        lines: [row("agy auth:", pc.dim("not turned on") + " (run `subswitch login agy`)")],
         failed: false, credentialUsable: false,
       };
+      case "acp-cli": {
+        const { layout, version, selfCheck } = inspection.check;
+        let status = passStr("OK (local checks only)");
+        if (!selfCheck.ok) {
+          const fault = selfCheck.error;
+          const code = typeof fault === "string" ? fault : fault.code;
+          const detail = typeof fault === "string" ? code : `${code}: ${fault.cause}`;
+          status = failStr(`FAIL (${detail}: ${AGY_ERRORS[code].text})`);
+        }
+        return {
+          lines: [
+            row("agy.binary:", layout.ok ? quotedLabel(layout.value.binaryPath) : "unavailable"),
+            row("agy layout:", layout.ok ? layout.value.layout : layout.error),
+            row("agy version:", version ?? "unavailable"),
+            row("agy sign-in:", "not checked"),
+            row("agy start self-check:", status),
+            row("agy data flow:", "prompts go to Google through agy"),
+            row("agy tool prevention:", "live check not done"),
+            ...AGY_CONTROL_MATRIX.map(({ id, toolClass, status }) => row("", `${id}. ${toolClass}: ${status}`)),
+          ],
+          failed: !selfCheck.ok, credentialUsable: false,
+        };
+      }
       case "not-opted-in": return {
         lines: [row(`${id} auth:`, pc.dim("not turned on") +
           ` (add a "providers.${id}" block to the user configuration or to a file selected with SUBSWITCH_CONFIG)`)],
@@ -702,7 +778,10 @@ export const runDoctor = async (
   const namedSources = new Set(Object.keys(config.modelRedirects).filter(source => !isReservedAnthropicName(source)));
   // Auto mode is not credential evidence. Text doctor leaves its sign-in check to the request path.
   const autoProviders = new Set(PROVIDER_IDS.filter(id => directProviderState(config, id).kind === "auto"));
-  const agentFindings = checkAgentModels(fileTexts, table, providersWithCredentials,
+  // The agy pin depends on the opt-in, not on sign-in or a local start check.
+  const pinProviders = new Set(providersWithCredentials);
+  if (agyOn) pinProviders.add("agy");
+  const agentFindings = checkAgentModels(fileTexts, table, pinProviders,
     cursor.optedIn && cursor.allowPaidModels, MODEL_REGISTRY, keyRequiredProviders, namedSources, autoProviders);
   const findingTags = { fail: failStr("FAIL"), info: pc.dim("info") };
 
