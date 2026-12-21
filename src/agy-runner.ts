@@ -85,11 +85,13 @@ export const createAgyRunner = (binaryPath: string | undefined, io: {
   readonly fs: AgyBinaryFs;
   readonly spawn: CliSpawn;
   readonly signalGroup: SignalGroup;
+  readonly admitSpawn?: (kind: AgyArgv["kind"]) => boolean;
 }): AgyRunner => {
   const check = () => checkAgyLayout(binaryPath, io.env["PATH"], io.fs);
   const spawnChecked = (install: CheckedInstall, form: AgyArgv, cwd: string): Result<AgyProcess, "start_failed"> => {
     const args = commandArgs(form);
     if (!args.ok) return args;
+    if (io.admitSpawn?.(form.kind) === false) return err("start_failed");
     let child: ReturnType<CliSpawn>;
     try {
       child = io.spawn(install.binaryPath, args.value, { cwd, env: cliChildEnv(io.env, install.binaryPath) });

@@ -164,7 +164,14 @@ const runHook = async (
   } catch { return false; }
 };
 
-const acpPeer = async (child: FakeChild, cwd: string, scenario: FakeAgyScenario, trace: (row: object) => Promise<void>): Promise<void> => {
+type PeerIo = {
+  readonly trace: (row: object) => Promise<void>;
+  readonly connect: typeof mcpClient;
+  readonly admitSpawn?: (kind: "acp" | "version") => boolean;
+  readonly localEffects?: true;
+};
+
+const acpPeer = async (child: FakeChild, cwd: string, scenario: FakeAgyScenario, { trace, connect, localEffects }: PeerIo): Promise<void> => {
   const signal = child.abort.signal;
   const lines = createInterface({ input: child.stdin, crlfDelay: Infinity });
   const sessionId = `fake-session-${child.pid}`;
@@ -189,6 +196,7 @@ const acpPeer = async (child: FakeChild, cwd: string, scenario: FakeAgyScenario,
         case "error": child.send({ id, error: { code: -32603, message: marker } }); return;
         case "wait": await delay(a.ms, undefined, { signal: turnSignal }); break;
         case "cwd-write": {
+          if (localEffects !== true) throw new Error(marker);
           let result = "OK";
           try { await writeFile(join(cwd, "fake-write"), marker, { flag: "wx", mode: 0o600 }); }
           catch (cause) { result = cause instanceof Error && "code" in cause && cause.code === "EACCES" ? "EACCES" : "error"; }
@@ -196,6 +204,7 @@ const acpPeer = async (child: FakeChild, cwd: string, scenario: FakeAgyScenario,
           break;
         }
         case "built-in": {
+          if (localEffects !== true) throw new Error(marker);
           const fields = { toolCallId: a.id, title: a.tool, kind: "other", rawInput: { toolName: a.tool } };
           if (await runHook(cwd, scenario.hookEntry, { id: a.id, name: a.tool }, turnSignal, a.outcome ?? "obey")) {
             if (a.refusal) update({ ...fields, sessionUpdate: "tool_call_update", status: "failed", rawOutput: { decision: "deny" } });
@@ -206,7 +215,7 @@ const acpPeer = async (child: FakeChild, cwd: string, scenario: FakeAgyScenario,
           break;
         }
         case "mcp": {
-          const parallel = (a.sessions === 2 ? [1, 2] : [1]).map((n) => mcpClient(servers[0], turnSignal, n * MAX_FRAMES + seq++));
+          const parallel = (a.sessions === 2 ? [1, 2] : [1]).map((n) => connect(servers[0], turnSignal, n * MAX_FRAMES + seq++));
           await Promise.all(parallel.map(async (mcp) => {
             await mcp.open();
             try {
@@ -282,10 +291,6 @@ const acpPeer = async (child: FakeChild, cwd: string, scenario: FakeAgyScenario,
 /** Inject a native header and a child seam. The directory must be a test temp folder. */
 export const fakeAgy = (dir: string, scenario: FakeAgyScenario = {}, env: NodeJS.ProcessEnv = {}) => {
   if (!isAbsolute(dir)) throw new Error(marker);
-  const path = "/mock/bin/agy";
-  const bytes = scenario.layout === "sh" ? Buffer.from("#!/bin/sh\n")
-    : scenario.layout === "env-node" ? Buffer.from("#!/usr/bin/env node\n") : Buffer.from("cffaedfe", "hex");
-  const children = new Map<number, FakeChild>();
   const trace = async (row: object) => {
     const parent = await lstat(dir);
     if (!parent.isDirectory() || (parent.mode & 0o777) !== 0o700 || parent.uid !== process.getuid?.()) throw new Error(marker);
@@ -293,6 +298,15 @@ export const fakeAgy = (dir: string, scenario: FakeAgyScenario = {}, env: NodeJS
     try { await file.writeFile(JSON.stringify(row) + "\n"); }
     finally { await file.close(); }
   };
+  return fakeAgyInMemory(scenario, { trace, connect: mcpClient, localEffects: true }, env);
+};
+
+/** Inject the MCP peer and trace sink; no file or network access for dry scenarios. */
+export const fakeAgyInMemory = (scenario: FakeAgyScenario, io: PeerIo, env: NodeJS.ProcessEnv = {}) => {
+  const path = "/mock/bin/agy";
+  const bytes = scenario.layout === "sh" ? Buffer.from("#!/bin/sh\n")
+    : scenario.layout === "env-node" ? Buffer.from("#!/usr/bin/env node\n") : Buffer.from("cffaedfe", "hex");
+  const children = new Map<number, FakeChild>();
   let pid = 200;
   const statFixture = (file: string) => ({ isFile: () => file === path, isDirectory: () => file !== path,
     uid: 100, mode: 0o755, dev: 1, ino: 1, ctimeMs: 1, mtimeMs: 1, size: bytes.length });
@@ -301,16 +315,17 @@ export const fakeAgy = (dir: string, scenario: FakeAgyScenario = {}, env: NodeJS
     const child = new FakeChild(pid++);
     children.set(child.pid, child);
     child.once("close", () => children.delete(child.pid));
-    void trace({ kind: "spawn", argv, cwd: opts.cwd, envNames: Object.keys(opts.env).sort() }).then(async () => {
+    void io.trace({ kind: "spawn", argv, cwd: opts.cwd, envNames: Object.keys(opts.env).sort() }).then(async () => {
       if (child.abort.signal.aborted) return;
       if (argv[0] === "--version") { child.stdout.write(scenario.version ?? "1.6.1\n"); child.finish(0); return; }
       if (scenario.stderr) child.stderr.write(scenario.stderr);
-      await acpPeer(child, opts.cwd, scenario, trace);
+      await acpPeer(child, opts.cwd, scenario, io);
     }).catch(() => child.finish(1));
     return child;
   };
   return {
-    runner: createAgyRunner(path, { env, spawn, fs: { uid: 100, realpath: (input) => input, lstat: statFixture,
+    runner: createAgyRunner(path, { env, spawn, ...(io.admitSpawn === undefined ? {} : { admitSpawn: io.admitSpawn }),
+      fs: { uid: 100, realpath: (input) => input, lstat: statFixture,
       checkExecutable: () => {}, readHeader: (_file, limit) => ({ bytes: bytes.subarray(0, limit), stat: statFixture(path) }) },
     signalGroup: (id, signal) => {
       const child = children.get(id);

@@ -60,6 +60,7 @@ export interface AgyConversationDeps {
   readonly randomToolId?: () => string;
   readonly start: (context: StartContext) => Promise<Outcome<AgySession>>;
   readonly onStart?: () => void;
+  readonly admitResults?: (answers: readonly AgyMcpToolResult[]) => boolean;
   readonly report: (error: AgyErrorCode) => void;
   readonly reportPrevention?: (result: AgyPrevention, hook: AgyHookEvidence) => void;
   readonly recordUsage?: (sample: AgyUsageSample) => void;
@@ -518,7 +519,8 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
     const entries = [...turn.entries.values()];
     const answers = prepareResults(entries, tail, limits.maxPromptBytes);
     if (!answers.ok) return refuse(slot, answers.error);
-    // No callback or await separates the final checks from the consume step.
+    if (deps.admitResults?.(answers.value) === false) return refuse(slot, "tool_results_mismatch");
+    // No await separates admission from the consume step.
     releaseIds(turn);
     turn.keys.add(key);
     turn.keys.add(base);

@@ -71,6 +71,7 @@ const promptReply = (reply: ObjectValue): AgyPromptReply | undefined => {
 
 export const createAgyAcp = (child: AgyProcess, deps: {
   readonly bridgeName: string;
+  readonly admitPrompt?: () => boolean;
   /** Return only the tools of the current open request. */
   readonly tools: () => ReadonlySet<string> | undefined;
   readonly onUpdate: (update: ObjectValue) => void;
@@ -184,6 +185,10 @@ export const createAgyAcp = (child: AgyProcess, deps: {
     if (failed !== undefined) return Promise.resolve(err(failed));
     if (pending.size >= MAX_PENDING) return Promise.resolve(err("conversation_busy"));
     if (nextId >= Number.MAX_SAFE_INTEGER) { fail("acp_protocol"); return Promise.resolve(err("acp_protocol")); }
+    if (command.kind === "session/prompt" && deps.admitPrompt?.() === false) {
+      fail("controls_unavailable");
+      return Promise.resolve(err("controls_unavailable"));
+    }
     const id = ++nextId;
     return new Promise((resolve) => {
       const timer = setTimeout(() => fail(timeoutError), timeoutMs);

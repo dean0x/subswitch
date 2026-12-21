@@ -27,7 +27,13 @@ export interface AgyLegRuntime {
   readonly stateDir: string;
 }
 
+export interface AgyLegProbe {
+  readonly admitPrompt: () => boolean;
+  readonly admitResults: NonNullable<AgyConversationDeps["admitResults"]>;
+}
+
 interface AgyLegOptions {
+  readonly probe?: AgyLegProbe;
   readonly prepare: () => Promise<Result<AgyLegRuntime, AgyErrorCode>>;
   readonly mcp: Pick<AgyMcp, "bind">;
   readonly provider: Config["providers"]["agy"];
@@ -178,7 +184,8 @@ const startSession = (options: AgyLegOptions, ready: AgyLegRuntime): AgyConversa
   try {
     if (signal.aborted) { await stop(); return err("relay_shutting_down"); }
     const { server } = binding.value;
-    const acp = createAgyAcp(child, { ...context, bridgeName: workspace.bridgeName, tools: context.permissionTools });
+    const acp = createAgyAcp(child, { ...context, bridgeName: workspace.bridgeName, tools: context.permissionTools,
+      ...(options.probe === undefined ? {} : { admitPrompt: options.probe.admitPrompt }) });
     const opened = await acp.open({ cwd: workspace.cwd, server, model: context.model, timeoutMs: provider.startTimeoutMs });
     if (!opened.ok) { await stop(); return opened; }
     return ok({ bridgeName: workspace.bridgeName,
@@ -193,6 +200,7 @@ export const createAgyLeg = (options: AgyLegOptions): ProviderHandler & { close(
   let start: AgyConversationDeps["start"] | undefined;
   const report = (error: AgyErrorCode): void => { logger.log("warn", AGY_ERRORS[error].event); };
   const conversations = createAgyConversations(provider, {
+    ...(options.probe === undefined ? {} : { admitResults: options.probe.admitResults }),
     ...(now === undefined ? {} : { now }), ...(onStart === undefined ? {} : { onStart }),
     start: async (context) => {
       if (start === undefined) {

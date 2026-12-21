@@ -4,7 +4,7 @@ import { openaiErrorBody, registerExactCredential } from "./errors.js";
 import { execFile, spawn } from "node:child_process";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { homedir } from "node:os";
-import { createAgyLeg, replyAgyFailure, type AgyLegRuntime } from "./agy-leg.js";
+import { createAgyLeg, replyAgyFailure, type AgyLegProbe, type AgyLegRuntime } from "./agy-leg.js";
 import { AGY_MCP_PATH, createAgyMcp, type AgyMcp } from "./agy-mcp.js";
 import { createAgyRunner, type AgyRunner, type AgyStartError } from "./agy-runner.js";
 import { AGY_LOGIN_COMMAND } from "./agy-contract.js";
@@ -188,6 +188,7 @@ export interface ProviderDepsById {
     readonly prepare: (port: number, binaryPath: string | undefined, sweep: () => boolean) =>
       Promise<Result<Omit<AgyLegRuntime, "port">, AgyStartError>>;
     readonly now?: () => number;
+    readonly probe?: AgyLegProbe;
   };
 }
 
@@ -492,8 +493,9 @@ const createAgyProvider = (ownedPort: () => number | undefined, sweep: () => boo
   let closing: Promise<void> | undefined;
   const close = (): Promise<void> => closing ??= started?.leg.close() ?? Promise.resolve();
   const viewFor = (provider: Config["providers"]["agy"], pingIntervalMs: number): ProviderHandler => {
-    const { now } = deps ?? {};
+    const { now, probe } = deps ?? {};
     const leg = createAgyLeg({ provider, logger, mcp, pingIntervalMs, ...(now === undefined ? {} : { now }),
+      ...(probe === undefined ? {} : { probe }),
       onStart: () => { started ??= { settings: agyRestartSettings(provider), leg }; },
       prepare: async () => {
         const port = ownedPort();

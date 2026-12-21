@@ -163,6 +163,25 @@ request off the loopback host.
 `live-check-shared.ts` has the helpers that the Kimi, Cursor and redirect live checks share. Kimi uses a new Read fixture for each run.
 The redirect check uses the same folder helper with a copy of the repository `package.json`.
 
+## agy live-check gate (dry run only)
+
+Use an absolute path to a private, owner-only evidence folder that already exists.
+
+```sh
+npm run probe:agy -- --dry-run --evidence-root "$EVIDENCE_ROOT"
+```
+
+The dry run uses an in-memory ACP peer and MCP calls. It starts no child, reads no `agy` file or sign-in, and opens no socket.
+It writes a `report.json` with fixed outcomes in a new subfolder of the evidence folder.
+The four dry cases cover text, a Read and a simulated `search_web` refusal, cancel and follow-up, and two parallel Reads.
+A simulated refusal never becomes live proof.
+
+The live check has not run. The gate refuses live dispatch because the native Claude Code adapter is not available.
+Do not run the live check or release the route without Dean's separate approvals.
+A live run needs a grant for five version checks, a terminal, and the exact typed consent phrase.
+Without the version grant, the complete plan exceeds the four-start cap and stops before any live work.
+The planned caps are four ACP starts and five prompts, with one, one, two, and one prompt in the four runs.
+
 ## Cursor live check
 
 ```sh
