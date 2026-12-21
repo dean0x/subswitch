@@ -7,12 +7,14 @@ import childProcess, { execFile } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { z } from "zod";
 import { startSubswitch, startFakeUpstream } from "./fake-upstreams.js";
-import { loadConfig } from "../../src/config.js";
+import { loadConfig, providerConfigFor } from "../../src/config.js";
+import { PROVIDER_KEY_SPECS } from "../../src/api-key-specs.js";
 import { makeLiveHttpGet, probeSubswitch } from "../../src/doctor.js";
 import { classifyRelay } from "../../src/relay-record.js";
 import { systemClock } from "../../src/routing/clock.js";
-import { createProxyServer, listenServer } from "../../src/server.js";
-import { buildTestDeps } from "../helpers/server-deps.js";
+import { buildDeps, createProxyServer, listenServer } from "../../src/server.js";
+import { chatChunk, chatSse } from "../helpers/chat-sse.js";
+import { buildTestDeps, refusingProviderDeps } from "../helpers/server-deps.js";
 import { keychainBackedCodex } from "../fixtures/native-keychain.js";
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -76,6 +78,95 @@ for (const active of [true, false]) {
     assert.equal(exec.mock.callCount(), 1, "the mock must see calls through the named import");
   });
 }
+
+const keyHealthConfig = () => {
+  const loaded = loadConfig({ configPath: "fixture", env: {}, readFile: () => JSON.stringify({
+    providers: { codex: { authFile: join(authDir, "auth.json") }, together: {} },
+  }) });
+  assert.ok(loaded.ok);
+  return loaded.value.config;
+};
+
+for (const pairing of ["match", "foreign spec", "wrong kind", "no key provider"] as const) {
+  it(`reports a key as configured only with a matching spec (${pairing})`, async (t) => {
+    const target = pairing === "no key provider" ? "codex" : "together";
+    const specMatches = pairing === "match";
+    const refusedStoreCalls: string[] = [];
+    const fake = refusingProviderDeps(refusedStoreCalls);
+    const envRead = t.mock.fn(() => "x".repeat(16));
+    const env = Object.defineProperty({}, PROVIDER_KEY_SPECS.together.envName, { get: envRead });
+    const built = buildTestDeps(keyHealthConfig(), { log: () => {} }, {
+      refusedStoreCalls,
+      liveKeyEnv: { HOME: authDir },
+      providerDeps: { together: { ...fake.together, env } },
+      providerConfigFor: (config, id) => {
+        if (id !== target || specMatches) return providerConfigFor(config, id);
+        if (pairing === "no key provider") return providerConfigFor(config, "together");
+        if (pairing === "wrong kind") return providerConfigFor(config, "codex");
+        return { ...providerConfigFor(config, id), keySpec: { ...PROVIDER_KEY_SPECS.together } };
+      },
+    });
+    assert.ok(built.ok);
+    const server = createProxyServer(built.value);
+    assert.ok((await listenServer(server, 0, "127.0.0.1")).ok);
+    t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+
+    const response = await fetch(`http://127.0.0.1:${address.port}/__subswitch/health`, { signal: t.signal });
+
+    assert.equal(response.status, 200);
+    const body: unknown = await response.json();
+    const parsed = HealthWithoutRedirectsSchema.parse(body);
+    const row = parsed.providers?.find(({ id }) => id === target);
+    assert.ok(row);
+    assert.deepEqual(row, { id: target, configured: specMatches, keySource: specMatches ? "env" : null, modelCount: row.modelCount });
+    // The separate Together row still reads its own env when Codex has the mismatch.
+    assert.equal(envRead.mock.callCount(), specMatches || target === "codex" ? 1 : 0);
+    assert.deepEqual(refusedStoreCalls, []);
+  });
+}
+
+it("uses the selected live key env for health and Together requests", async (t) => {
+  const { envName } = PROVIDER_KEY_SPECS.together;
+  const hostEnv = process.env;
+  process.env = { HOME: authDir, [envName]: "y".repeat(16) };
+  t.after(() => { process.env = hostEnv; });
+  const selected = "x".repeat(16);
+  const read = t.mock.fn(() => selected);
+  const liveKeyEnv = Object.defineProperty({ HOME: authDir }, envName, { get: read });
+  const fetchImpl = t.mock.fn<typeof fetch>(async () => new Response(
+    chatSse([chatChunk({ content: "fixture reply" }, "stop"), "[DONE]"]),
+    { headers: { "content-type": "text/event-stream" } },
+  ));
+  const built = buildDeps(keyHealthConfig(), { log: () => {} }, { liveKeyEnv, fetchImpl });
+  assert.ok(built.ok);
+  const server = createProxyServer(built.value);
+  assert.ok((await listenServer(server, 0, "127.0.0.1")).ok);
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  assert.equal(read.mock.callCount(), 0);
+
+  const response = await fetch(`http://127.0.0.1:${address.port}/__subswitch/health`, { signal: t.signal });
+
+  assert.equal(response.status, 200);
+  const parsed = HealthWithoutRedirectsSchema.parse(await response.json());
+  const row = parsed.providers?.find(({ id }) => id === "together");
+  assert.equal(read.mock.callCount(), 1);
+  assert.ok(row);
+  assert.deepEqual(row, { id: "together", configured: true, keySource: "env", modelCount: row.modelCount });
+
+  const message = await fetch(`http://127.0.0.1:${address.port}/v1/messages`, {
+    method: "POST", headers: { "content-type": "application/json" }, signal: t.signal,
+    body: JSON.stringify({ model: "together:fixture/selected-env", messages: [{ role: "user", content: "fixture" }], max_tokens: 16 }),
+  });
+
+  assert.equal(message.status, 200);
+  assert.match(await message.text(), /fixture reply/);
+  assert.equal(fetchImpl.mock.callCount(), 1);
+  assert.equal(new Headers(fetchImpl.mock.calls[0]?.arguments[1]?.headers).get("authorization"), `Bearer ${selected}`);
+});
 
 // Pin the strict health shape with no redirect rules.
 const HealthWithoutRedirectsSchema = z.strictObject({

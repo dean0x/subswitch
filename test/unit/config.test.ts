@@ -18,7 +18,9 @@ import {
   renderLegacyKeyEntry,
   detectUnknownProviderKeys,
   aliasesByProvider,
+  directRequestable,
   enumerateDestinations,
+  PROVIDER_ACTIVATION,
   isLoopbackHost,
   providerConfigFor,
   providerState,
@@ -29,6 +31,22 @@ import {
 } from "../../src/config.js";
 import { buildRoutingTable, MODEL_REGISTRY, PROVIDER_IDS, resolveModel } from "../../src/models.js";
 import { keychainCredential } from "../fixtures/native-keychain.js";
+import { PROVIDER_KEY_SPECS } from "../../src/api-key-specs.js";
+
+it("requires an explicit block for Together alone", () => {
+  assert.deepEqual(PROVIDER_ACTIVATION, { codex: "auto", together: "block", kimi: "auto", gemini: "auto", cursor: "auto" });
+});
+
+it("separates direct request eligibility from the configured auth state", () => {
+  const loaded = loadConfig({ configPath: "fixture", env: {}, readFile: () => '{"providers":{"kimi":{"enabled":false}}}' });
+  assert.ok(loaded.ok);
+  const { config } = loaded.value;
+
+  assert.deepEqual(PROVIDER_IDS.map(id => directRequestable(config, id)), [true, false, false, true, true]);
+  const together = providerConfigFor(config, "together");
+  assert.ok(together.kind === "api-key" && together.active);
+  assert.equal(together.keySpec, PROVIDER_KEY_SPECS.together);
+});
 
 it("dispatches Keychain service, account, sign-in command and renewal mode to the native arm", () => {
   const fields = withCredential<readonly string[]>(keychainCredential, {

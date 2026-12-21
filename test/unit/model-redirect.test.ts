@@ -7,7 +7,7 @@ import {
 } from "../../src/model-redirect.js";
 import { buildRoutingTable, MODEL_REGISTRY, resolveModel, type ModelEntry } from "../../src/models.js";
 import { decideRoute } from "../../src/router.js";
-import { TOGETHER_API_KEY_ENV, TOGETHER_KEYCHAIN_SERVICE } from "../../src/together-auth.js";
+import { TOGETHER_KEY_SPEC } from "../../src/together-auth.js";
 import { keychainBackedCodex } from "../fixtures/native-keychain.js";
 
 const source = "claude-opus-5-5";
@@ -320,7 +320,7 @@ describe("buildRedirectTable", () => {
     const profile: ProviderRuntimeConfig = {
       displayName: "Codex", active: true, kind: "api-key", baseUrl: "https://codex.invalid",
       defaultHost: "codex.invalid", allowInsecureBaseUrl: false,
-      envName: TOGETHER_API_KEY_ENV, keychainService: TOGETHER_KEYCHAIN_SERVICE,
+      keySpec: TOGETHER_KEY_SPEC,
     };
     const buildFor = (metered?: true) => buildRedirectTable(
       parsedConfig(load({ [source]: { target: "codex:sol", metered } })),

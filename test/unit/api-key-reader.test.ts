@@ -1,0 +1,200 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { it } from "node:test";
+import { promisify } from "node:util";
+import {
+  apiKeyEnvPresence, createApiKeyReader, type ApiKeyReaderDeps, type ApiKeySpec,
+} from "../../src/api-key-reader.js";
+import { KEY_PROVIDER_IDS, NO_KEY, PROVIDER_KEY_SPECS, keyProviderFor } from "../../src/api-key-specs.js";
+import { PROVIDER_IDS } from "../../src/models.js";
+import { childEnvWithoutTogetherKey } from "../../src/run-action.js";
+import * as server from "../../src/server.js";
+
+const spec = {
+  label: "Example", envName: "EXAMPLE_AUTH_MARKER", keychainService: "Example item", keychainAccount: "example-account",
+} satisfies ApiKeySpec;
+const fixture = "x".repeat(16);
+const deps: ApiKeyReaderDeps = {
+  env: {}, platform: "darwin", exec: async () => ({ stdout: fixture }), setTimer: () => () => {},
+};
+
+it("lists a key spec or an explicit no-key row for every provider", () => {
+  assert.deepEqual(Object.keys(PROVIDER_KEY_SPECS).sort(), [...PROVIDER_IDS].sort());
+  for (const provider of PROVIDER_IDS) {
+    const row = PROVIDER_KEY_SPECS[provider];
+    if (provider === "together") {
+      assert.deepEqual(row, {
+        label: "Together", envName: "TOGETHER_API_KEY", keychainService: "Subswitch Together API key", keychainAccount: "subswitch",
+      });
+    } else {
+      assert.equal(row, NO_KEY);
+    }
+  }
+});
+
+it("lists each key provider once and excludes every no-key row", () => {
+  const withSpec = PROVIDER_IDS.filter((provider) => PROVIDER_KEY_SPECS[provider] !== NO_KEY);
+  assert.deepEqual([...KEY_PROVIDER_IDS].sort(), withSpec.sort());
+});
+
+it("gives each key provider the selected env without a key read", (t) => {
+  assert.equal(typeof server.liveApiKeyReaderDeps, "function");
+  const read = t.mock.fn(() => fixture);
+  const env = Object.defineProperty({ HOME: "/home/fixture" }, "TOGETHER_API_KEY", { get: read });
+
+  const selected = server.liveApiKeyReaderDeps(env);
+  const defaults = server.liveApiKeyReaderDeps();
+
+  assert.deepEqual(Object.keys(selected).sort(), [...KEY_PROVIDER_IDS].sort());
+  for (const id of KEY_PROVIDER_IDS) {
+    assert.ok(selected[id].env === env);
+    assert.ok(defaults[id].env === process.env);
+    assert.equal(selected[id].exec, promisify(execFile));
+  }
+  assert.equal(read.mock.callCount(), 0);
+});
+
+it("leaves unrelated vars in the child env and drops all case forms of the listed key names", () => {
+  const parent = { HOME: "/home/fixture", ANTHROPIC_API_KEY: "fixture" };
+  const keyEntries = KEY_PROVIDER_IDS.flatMap((id) => {
+    const { envName } = PROVIDER_KEY_SPECS[id];
+    return [[envName, fixture], [envName.toLowerCase(), fixture], [`${envName[0]}${envName.slice(1).toLowerCase()}`, fixture]];
+  });
+
+  assert.deepEqual(childEnvWithoutTogetherKey({ ...parent, ...Object.fromEntries(keyEntries) }), parent);
+});
+
+it("returns the canonical key provider and spec", () => {
+  const result = keyProviderFor("together", PROVIDER_KEY_SPECS.together);
+  assert.ok(result.ok);
+  assert.equal(result.value.id, "together");
+  assert.equal(result.value.spec, PROVIDER_KEY_SPECS.together);
+});
+
+it("refuses a key spec for a provider with no key", () => {
+  assert.deepEqual(keyProviderFor("codex", PROVIDER_KEY_SPECS.together), { ok: false, error: "no_key_spec" });
+});
+
+it("refuses a copy of the canonical key spec", () => {
+  assert.deepEqual(keyProviderFor("together", { ...PROVIDER_KEY_SPECS.together }), { ok: false, error: "spec_mismatch" });
+});
+
+it("reads the spec's env entry before it calls Keychain", async (t) => {
+  const env = { EXAMPLE_AUTH_MARKER: `${fixture}\n`, TOGETHER_API_KEY: "" };
+  const exec = t.mock.fn(deps.exec);
+  const reader = createApiKeyReader(spec, { ...deps, env, exec });
+
+  const key = await reader.readKey(new AbortController().signal);
+
+  assert.ok(key.ok && key.value.source === "env" && key.value.key === fixture);
+  assert.equal(exec.mock.callCount(), 0);
+});
+
+it("reports only the format state of the spec's env entry", () => {
+  assert.equal(apiKeyEnvPresence({ EXAMPLE_AUTH_MARKER: `${fixture}\n` }, spec), "present");
+  assert.equal(apiKeyEnvPresence({ EXAMPLE_AUTH_MARKER: "" }, spec), "unknown");
+  assert.equal(apiKeyEnvPresence({ UNRELATED_AUTH_MARKER: fixture }, spec), "absent");
+});
+
+it("uses the spec's Keychain service and account, and reads attributes for presence", async (t) => {
+  const exec = t.mock.fn(deps.exec);
+  const reader = createApiKeyReader(spec, { ...deps, exec });
+
+  assert.equal(await reader.keychainItemPresence(), "present");
+  const key = await reader.readKey(new AbortController().signal);
+
+  assert.ok(key.ok && key.value.source === "keychain" && key.value.key === fixture);
+  const attributes = ["find-generic-password", "-s", "Example item", "-a", "example-account"];
+  assert.deepEqual(exec.mock.calls.map(({ arguments: [file, args] }) => [file, args]), [
+    ["/usr/bin/security", attributes], ["/usr/bin/security", [...attributes, "-w"]],
+  ]);
+});
+
+const signal = () => new AbortController().signal;
+const keychainKey = { ok: true, value: { key: fixture, source: "keychain" } };
+const cancelled = { ok: false, error: "aborted" };
+const deferredKey = () => {
+  let resolve: ((output: { stdout: string }) => void) | undefined;
+  const promise = new Promise<{ stdout: string }>((done) => { resolve = done; });
+  assert.ok(resolve);
+  return { promise, resolve };
+};
+
+for (const source of ["env", "keychain"] as const) {
+  it(`does not cache a refused key from ${source}`, async (t) => {
+    const env = source === "env" ? { [spec.envName]: fixture } : {};
+    const exec = t.mock.fn(deps.exec);
+    const onKeyLoaded = t.mock.fn((_key: string) => false);
+    const reader = createApiKeyReader(spec, { ...deps, env, exec, onKeyLoaded });
+
+    assert.deepEqual(await reader.readKey(signal()), { ok: false, error: "malformed" });
+    assert.deepEqual(await reader.readKey(signal()), { ok: false, error: "malformed" });
+    assert.deepEqual(onKeyLoaded.mock.calls.map(({ arguments: args }) => args), [[fixture], [fixture]]);
+    assert.equal(exec.mock.callCount(), source === "env" ? 0 : 2);
+  });
+}
+
+it("shares one first read among ten waiters and caches the key", async (t) => {
+  const child = deferredKey();
+  const exec = t.mock.fn(() => child.promise);
+  const setTimer = t.mock.fn(deps.setTimer);
+  const { readKey } = createApiKeyReader(spec, { ...deps, exec, setTimer });
+
+  const waiters = Array.from({ length: 10 }, () => readKey(signal()));
+  assert.equal(exec.mock.callCount(), 1);
+  assert.equal(setTimer.mock.callCount(), 1);
+  child.resolve({ stdout: fixture });
+
+  assert.deepEqual(await Promise.all(waiters), Array(10).fill(keychainKey));
+  assert.deepEqual(await readKey(signal()), keychainKey);
+  assert.equal(exec.mock.callCount(), 1);
+});
+
+it("ends one wait without a stop of the shared read", async (t) => {
+  const child = deferredKey();
+  const exec = t.mock.fn<ApiKeyReaderDeps["exec"]>(() => child.promise);
+  const { readKey } = createApiKeyReader(spec, { ...deps, exec });
+  const first = new AbortController();
+  const a = readKey(first.signal);
+  const b = readKey(signal());
+
+  first.abort(new Error(fixture));
+  assert.deepEqual(await a, cancelled);
+  assert.equal(exec.mock.callCount(), 1);
+  assert.equal(exec.mock.calls[0]?.arguments[2].signal.aborted, false);
+  child.resolve({ stdout: fixture });
+  assert.deepEqual(await b, keychainKey);
+});
+
+it("stops the read after the last waiter cancels and keeps the replacement read", async (t) => {
+  const child = deferredKey();
+  const replacement = deferredKey();
+  const exec = t.mock.fn<ApiKeyReaderDeps["exec"]>(() => replacement.promise);
+  exec.mock.mockImplementationOnce(() => child.promise);
+  const cancelTimer = t.mock.fn();
+  const { readKey } = createApiKeyReader(spec, { ...deps, exec, setTimer: () => cancelTimer });
+  const first = new AbortController();
+  const second = new AbortController();
+  const a = readKey(first.signal);
+  const b = readKey(second.signal);
+
+  first.abort();
+  assert.deepEqual(await a, cancelled);
+  second.abort();
+  assert.deepEqual(await b, cancelled);
+  assert.equal(exec.mock.calls[0]?.arguments[2].signal.aborted, true);
+  assert.equal(cancelTimer.mock.callCount(), 1);
+
+  const freshFirst = new AbortController();
+  const freshSecond = new AbortController();
+  const fresh = readKey(freshFirst.signal);
+  child.resolve({ stdout: fixture });
+  // Let the abandoned read finish before the second waiter joins the replacement.
+  await new Promise<void>((done) => setImmediate(done));
+  const joined = readKey(freshSecond.signal);
+  assert.equal(exec.mock.callCount(), 2);
+  freshFirst.abort();
+  freshSecond.abort();
+  assert.deepEqual(await Promise.all([fresh, joined]), [cancelled, cancelled]);
+  assert.equal(exec.mock.calls[1]?.arguments[2].signal.aborted, true);
+});

@@ -16,7 +16,7 @@ import { DEFAULT_CODEX_USER_AGENT, withCredential, type Config, type ProviderCon
 const credentialKindsRequireHandlers = (credential: Credential): string => {
   const existingKinds = {
     "oauth-file": (source: Extract<typeof credential, { kind: "oauth-file" }>) => source.authFile,
-    "api-key": (source: Extract<typeof credential, { kind: "api-key" }>) => source.envName,
+    "api-key": (source: Extract<typeof credential, { kind: "api-key" }>) => source.keySpec.envName,
     "cli-signin": (source: Extract<typeof credential, { kind: "cli-signin" }>) => source.loginCommand,
   };
   // @ts-expect-error a table without a native-keychain handler must not compile.

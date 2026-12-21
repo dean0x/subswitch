@@ -1,4 +1,4 @@
-import { providerConfigFor, providerState, withCredential, type Config, type CredentialKindTable, type ProviderRuntimeConfig, type RoutingDestination } from "./config.js";
+import { directProviderState, providerConfigFor, withCredential, type Config, type CredentialKindTable, type ProviderRuntimeConfig, type RoutingDestination } from "./config.js";
 import { CURSOR_FAMILIES, CURSOR_MODEL_QUALIFIER, CURSOR_POOL_MODEL_IDS, cursorBillingState } from "./cursor-models.js";
 import {
   createRedirectRuleResolver, nonDefaultTriggers, redirectTargets,
@@ -37,12 +37,12 @@ const cursorBannerCount = (allowPaidModels: boolean): number => CURSOR_FAMILIES.
 
 /** Use only config and compiled model versions, not sign-in or provider probes. */
 export const formatServeProviderBanner = (config: Config, id: ProviderId): string => {
-  const state = id === "codex" || id === "together" ? undefined : providerState(config.providers[id]);
+  const state = directProviderState(config, id);
   const count = id === "cursor" ? cursorBannerCount(config.providers.cursor.allowPaidModels) : routableModelCount(MODEL_REGISTRY, id);
   const credential = providerConfigFor(config, id);
-  // Direct Together requests need the block. A metered redirect rule has its own banner line.
-  const shown = id === "together" && !config.providers.together.optedIn ? { ...credential, active: false } : credential;
-  return formatProviderBanner(id, id === "cursor" && state?.kind === "off" ? 0 : count, shown, state?.kind === "auto");
+  // A metered redirect has its own line. This line reports the direct route.
+  return formatProviderBanner(id, id === "cursor" && !state.requestable ? 0 : count,
+    { ...credential, active: credential.active && state.requestable }, state.kind === "auto");
 };
 
 type RedirectEntry = ReturnType<typeof redirectSummary>[number] | RedirectTable["rules"][number];

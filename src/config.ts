@@ -15,7 +15,8 @@ import { AccessProfilesSchema, RoutesSchema, validateExplicitConfig } from "./ro
 import type { AccessProfile, RoutePolicy } from "./routing/routing-types.js";
 import { objectMembers } from "./json-members.js";
 import { ownValue } from "./plain-object.js";
-import { TOGETHER_API_KEY_ENV, TOGETHER_KEYCHAIN_SERVICE } from "./together-auth.js";
+import type { ApiKeySpec } from "./api-key-reader.js";
+import { keyProviderFor, NO_KEY, PROVIDER_KEY_SPECS } from "./api-key-specs.js";
 import { TOGETHER_DEFAULT_OUTPUT_CAP } from "./together-models.js";
 import { KIMI_CREDENTIALS_FOLDER, KIMI_DEFAULT_HOME, KIMI_REGION_TABLE, KIMI_REGIONS } from "./kimi-constants.js";
 import { GEMINI_DEFAULT_HOST, GEMINI_KEYCHAIN_ACCOUNT, GEMINI_KEYCHAIN_SERVICE, GEMINI_LOGIN_COMMAND } from "./gemini-constants.js";
@@ -420,11 +421,10 @@ const TogetherProviderSchema = z.strictObject({
 });
 
 /**
- * True when a parsed Kimi URL is on the region's own host: HTTPS on the default port,
- * or a loopback address. Only injected test deps can serve a loopback address; the
- * startup check refuses one for the live store.
+ * Accept HTTPS on the region host and default port, or a loopback address.
+ * The startup check refuses loopback for live provider dependencies.
  */
-const isKimiRegionUrl = (raw: string, host: string): boolean => {
+const isRegionUrl = (raw: string, host: string): boolean => {
   const url = parseCredentialUrl(raw);
   return url !== undefined &&
     (isLoopbackHost(url.hostname) || (url.protocol === "https:" && url.hostname === host && url.port === ""));
@@ -472,7 +472,7 @@ const KimiProviderSchema = z.strictObject({
     oauthTokenUrl: oauthTokenUrl ?? profile.oauthTokenUrl,
   };
   for (const [key, host] of [["baseUrl", profile.apiHost], ["oauthTokenUrl", profile.oauthHost]] as const) {
-    if (!isKimiRegionUrl(resolved[key], host))
+    if (!isRegionUrl(resolved[key], host))
       ctx.addIssue({ code: "custom", path: [key], message: `use https://${host} (the ${region} region host) on the default port` });
   }
   if (!isKimiCredentialPath(resolved.authFile, profile.credentialFile))
@@ -786,8 +786,7 @@ export type Credential =
       readonly baseUrl: string;
       readonly defaultHost: string;
       readonly allowInsecureBaseUrl: boolean;
-      readonly envName: typeof TOGETHER_API_KEY_ENV;
-      readonly keychainService: typeof TOGETHER_KEYCHAIN_SERVICE;
+      readonly keySpec: ApiKeySpec;
     }
   | {
       readonly kind: "native-keychain";
@@ -809,6 +808,13 @@ type GeminiCredential = Extract<Credential, { kind: "native-keychain" }> & {
   readonly keychainService: typeof GEMINI_KEYCHAIN_SERVICE;
   readonly keychainAccount: typeof GEMINI_KEYCHAIN_ACCOUNT;
   readonly loginCommand: typeof GEMINI_LOGIN_COMMAND;
+};
+
+/** Check the provider and credential together before a status check selects a reader. */
+export const credentialKeyProvider = (id: ProviderId, credential: Credential) => {
+  if (credential.kind === "api-key") return keyProviderFor(id, credential.keySpec);
+  if (PROVIDER_KEY_SPECS[id] !== NO_KEY) return err("spec_mismatch" as const);
+  return ok(undefined);
 };
 
 type CredentialKind = Credential["kind"];
@@ -837,6 +843,24 @@ export const providerState = ({ optedIn, enabled }: { readonly optedIn: boolean;
   if (enabled === false) return PROVIDER_STATES.off;
   return optedIn ? PROVIDER_STATES.configured : PROVIDER_STATES.auto;
 };
+
+export const PROVIDER_ACTIVATION = {
+  codex: "auto",
+  together: "block",
+  kimi: "auto",
+  gemini: "auto",
+  cursor: "auto",
+} as const satisfies { readonly [K in ProviderId]: "block" | "auto" };
+
+/** Direct requests and credential probes have separate eligibility rules. */
+export const directProviderState = (config: Config, id: ProviderId) => {
+  if (id === "codex") return PROVIDER_STATES.configured;
+  const settings = config.providers[id];
+  if (PROVIDER_ACTIVATION[id] === "block" && !settings.optedIn) return PROVIDER_STATES.off;
+  return providerState(settings);
+};
+
+export const directRequestable = (config: Config, id: ProviderId): boolean => directProviderState(config, id).requestable;
 
 /** The provider-neutral slice of config that doctor, health, and the CLI banner need. */
 export type ProviderRuntimeConfig = Credential & {
@@ -914,8 +938,7 @@ const PROVIDER_CONFIG_ACCESSORS: Readonly<Record<ProviderId, (config: Config) =>
     baseUrl: together.baseUrl,
     defaultHost: TOGETHER_DEFAULT_HOST,
     allowInsecureBaseUrl: together.allowInsecureBaseUrl,
-    envName: TOGETHER_API_KEY_ENV,
-    keychainService: TOGETHER_KEYCHAIN_SERVICE,
+    keySpec: PROVIDER_KEY_SPECS.together,
   }),
   kimi: (config) => ({
     displayName: "Kimi",
@@ -1392,19 +1415,23 @@ const detectConfiguredProviders = (raw: unknown, file: FileConfig): ReadonlySet<
  * not redirect Claude Code traffic, change where subswitch sends a sign-in, or select a credential.
  *
  * Matched with `hasOwnPath`, so an inherited key can not forge or hide a match.
- * Provider keys come from PROVIDER_IDS: a new provider with these key names is
- * refused without an edit here.
+ * Each provider must declare whether a project can set any part of its block.
  */
+const PROJECT_WHOLE_BLOCK = {
+  codex: false,
+  together: true,
+  kimi: true,
+  gemini: true,
+  cursor: true,
+} as const satisfies { readonly [K in ProviderId]: boolean };
+
 const PROJECT_REFUSED_KEYS: readonly string[] = [
   "accessProfiles",
   "routes",
   "modelRedirects",
   "authFallbacks",
   "hints",
-  "providers.together",
-  "providers.kimi",
-  "providers.gemini",
-  "providers.cursor",
+  ...PROVIDER_IDS.filter(id => PROJECT_WHOLE_BLOCK[id]).map(id => `providers.${id}`),
   "anthropic.baseUrl",
   "anthropic.allowInsecureBaseUrl",
   ...PROVIDER_IDS.flatMap(id => [
