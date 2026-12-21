@@ -20,21 +20,22 @@ const SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin";
 const UUID = /^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i;
 const ENV_NAME = /^(?:HOME|USER|LOGNAME|LANG|LC_[A-Za-z0-9_]*|TMPDIR)$/;
 
-type BinaryStat = Pick<Stats, "isFile" | "isDirectory" | "uid" | "mode">;
+type FileStat = Pick<Stats, "isFile" | "uid" | "mode">;
+type BinaryStat = FileStat & Pick<Stats, "isDirectory">;
 
-export interface CursorBinaryFs {
+export interface CliBinaryFs {
   readonly realpath: (path: string) => string;
   readonly lstat: (path: string) => BinaryStat;
   readonly checkExecutable: (path: string) => void;
   readonly uid: number | undefined;
 }
 
-const ownedByUserOrRoot = (stat: BinaryStat, uid: number): boolean => stat.uid === uid || stat.uid === 0;
-const sharedWrite = (stat: BinaryStat): boolean => (stat.mode & 0o022) !== 0;
-const isTrustedBinaryFile = (stat: BinaryStat, uid: number): boolean =>
+const ownedByUserOrRoot = (stat: Pick<Stats, "uid">, uid: number): boolean => stat.uid === uid || stat.uid === 0;
+const sharedWrite = (stat: Pick<Stats, "mode">): boolean => (stat.mode & 0o022) !== 0;
+export const isTrustedBinaryFile = (stat: FileStat, uid: number): boolean =>
   stat.isFile() && ownedByUserOrRoot(stat, uid) && !sharedWrite(stat);
 
-const checkBinaryParents = (directory: string, fs: CursorBinaryFs, uid: number): boolean => {
+const checkBinaryParents = (directory: string, fs: CliBinaryFs, uid: number): boolean => {
   let parent = directory;
   for (let depth = 0; depth < MAX_BINARY_PARENT_DEPTH; depth++) {
     const stat = fs.lstat(parent);
@@ -47,7 +48,7 @@ const checkBinaryParents = (directory: string, fs: CursorBinaryFs, uid: number):
   return false;
 };
 
-const checkLauncherFiles = (launcher: string, directory: string, fs: CursorBinaryFs, uid: number): boolean => {
+const checkLauncherFiles = (launcher: string, directory: string, fs: CliBinaryFs, uid: number): boolean => {
   const versions = dirname(directory);
   // The standard versioned Cursor launcher uses its bundled Node and JS entry point.
   if (basename(launcher) !== "cursor-agent" || basename(versions) !== "versions"
@@ -60,35 +61,53 @@ const checkLauncherFiles = (launcher: string, directory: string, fs: CursorBinar
   return true;
 };
 
-export const resolveCursorBinary = (
-  binaryPath: string | undefined, path: string | undefined, fs: CursorBinaryFs,
-): Result<string, "binary_missing"> => {
-  const check = (candidate: string): string | undefined => {
+type BinaryError = "binary_missing" | "binary_untrusted";
+
+export const resolveCliBinary = (
+  binaryPath: string | undefined, path: string | undefined, fs: CliBinaryFs, names: readonly [string] | readonly [string, string],
+  checkLayout?: typeof checkLauncherFiles,
+): Result<string, BinaryError> => {
+  const check = (candidate: string): Result<string, BinaryError> => {
     const uid = fs.uid;
-    if (!isAbsolute(candidate) || uid === undefined) return;
+    if (!isAbsolute(candidate) || uid === undefined) return err("binary_untrusted");
+    let real: string;
     try {
-      const real = fs.realpath(candidate);
+      real = fs.realpath(candidate);
+    } catch (cause) {
+      const code = errorCode(cause);
+      return err(code === "ENOENT" || code === "ENOTDIR" ? "binary_missing" : "binary_untrusted");
+    }
+    try {
       const directory = dirname(real);
-      if (!isAbsolute(real) || directory.includes(delimiter) || !isTrustedBinaryFile(fs.lstat(real), uid)) return;
-      if (!checkBinaryParents(directory, fs, uid) || !checkLauncherFiles(real, directory, fs, uid)) return;
+      if (!isAbsolute(real) || directory.includes(delimiter) || !isTrustedBinaryFile(fs.lstat(real), uid)
+        || !checkBinaryParents(directory, fs, uid) || checkLayout?.(real, directory, fs, uid) === false) {
+        return err("binary_untrusted");
+      }
       fs.checkExecutable(real);
-      return real;
+      return ok(real);
     } catch {
-      return;
+      return err("binary_untrusted");
     }
   };
-  if (binaryPath !== undefined) {
-    const real = check(binaryPath);
-    return real === undefined ? err("binary_missing") : ok(real);
-  }
+  if (binaryPath !== undefined) return check(binaryPath);
   const directories = (path ?? "").split(delimiter, MAX_PATH_ENTRIES).filter(isAbsolute);
-  for (const name of ["agent", "cursor-agent"]) {
+  let failure: BinaryError = "binary_missing";
+  for (const name of names) {
     for (const directory of directories) {
-      const real = check(join(directory, name));
-      if (real !== undefined) return ok(real);
+      const result = check(join(directory, name));
+      if (result.ok) return result;
+      if (result.error === "binary_untrusted") failure = result.error;
     }
   }
-  return err("binary_missing");
+  return err(failure);
+};
+
+export const resolveCursorBinary = (
+  binaryPath: string | undefined, path: string | undefined, fs: CliBinaryFs,
+  names: readonly [string] | readonly [string, string] = ["agent", "cursor-agent"],
+): Result<string, "binary_missing"> => {
+  const result = resolveCliBinary(binaryPath, path, fs, names, checkLauncherFiles);
+  return result.ok ? result : err("binary_missing");
 };
 
 export interface CursorFolders {
@@ -188,25 +207,27 @@ interface CursorChild {
   once(event: "close", listener: (code: number | null, signal: NodeJS.Signals | null) => void): unknown;
 }
 
-export type CursorSpawn = (binary: string, args: Args, options: {
+export type CliSpawn = (binary: string, args: Args, options: {
   readonly cwd: string;
   readonly env: Readonly<NodeJS.ProcessEnv>;
 }) => CursorChild;
+export type CursorSpawn = CliSpawn;
 
-export interface CursorProcess {
+export interface CliProcess<E> {
   readonly stdin: Writable;
   readonly stdout: Readable;
   /** Bounded diagnostics for local classification only. Do not log or render them. */
-  readonly stderr: Promise<Result<Buffer, CursorErrorCode>>;
-  readonly exited: Promise<Result<CursorExit, CursorErrorCode>>;
+  readonly stderr: Promise<Result<Buffer, E>>;
+  readonly exited: Promise<Result<CursorExit, E>>;
   readonly killGroup: () => void;
 }
+export type CursorProcess = CliProcess<CursorErrorCode>;
 
 export interface CursorRunner {
   readonly start: (form: CursorArgv) => Result<CursorProcess, CursorErrorCode>;
 }
 
-const readCapped = (stream: Readable, cap: number, stop: () => void): Promise<Result<Buffer, CursorErrorCode>> =>
+const readCapped = <E>(stream: Readable, cap: number, stop: () => void, failure: E): Promise<Result<Buffer, E>> =>
   new Promise((resolve) => {
     const chunks: Buffer[] = [];
     let size = 0;
@@ -216,7 +237,7 @@ const readCapped = (stream: Readable, cap: number, stop: () => void): Promise<Re
       done = true;
       chunks.length = 0;
       stop();
-      resolve(err("run_failed"));
+      resolve(err(failure));
     };
     stream.on("data", (chunk: Buffer) => {
       if (done || chunk.length === 0) return;
@@ -234,9 +255,17 @@ const readCapped = (stream: Readable, cap: number, stop: () => void): Promise<Re
     });
   });
 
-type SignalGroup = (pid: number, signal: NodeJS.Signals | 0) => boolean;
+export type SignalGroup = (pid: number, signal: NodeJS.Signals | 0) => boolean;
 
-const trackCursorProcess = (child: CursorChild, signalGroup: SignalGroup): CursorProcess => {
+export const trackCursorProcess = <E>(child: ReturnType<CliSpawn>, {
+  signalGroup, maxStderrBytes, stderrError, closeError, spawnError,
+}: {
+  readonly signalGroup: SignalGroup;
+  readonly maxStderrBytes: number;
+  readonly stderrError: E;
+  readonly closeError: E;
+  readonly spawnError: (cause: unknown) => E;
+}): CliProcess<E> => {
   const pid = child.pid;
   const hasGroup = pid !== undefined && pid > 0;
   let closed = false;
@@ -244,19 +273,20 @@ const trackCursorProcess = (child: CursorChild, signalGroup: SignalGroup): Curso
   let escalation: ReturnType<typeof setTimeout> | undefined;
   let closeDeadline: ReturnType<typeof setTimeout> | undefined;
   let finishClose: (() => void) | undefined;
-  let settle = (_result: Result<CursorExit, CursorErrorCode>): void => {};
-  const exited = new Promise<Result<CursorExit, CursorErrorCode>>((resolve) => { settle = resolve; });
+  let settle = (_result: Result<CursorExit, E>): void => {};
+  const exited = new Promise<Result<CursorExit, E>>((resolve) => { settle = resolve; });
   const boundPipeClose = (): void => {
     closeDeadline = setTimeout(() => {
       closed = true;
       child.stdout.destroy();
       child.stderr.destroy();
-      settle(err("run_failed"));
+      settle(err(closeError));
     }, CLOSE_AFTER_KILL_MS);
   };
   const stop = (): void => {
     if (stopping) return;
     stopping = true;
+    if (!child.stdin.writableEnded) child.stdin.end();
     if (hasGroup && signalGroup(pid, "SIGTERM")) {
       escalation = setTimeout(() => {
         escalation = undefined;
@@ -269,7 +299,7 @@ const trackCursorProcess = (child: CursorChild, signalGroup: SignalGroup): Curso
     }
   };
   const killGroup = (): void => { if (!closed) stop(); };
-  const stderr = readCapped(child.stderr, CURSOR_MAX_STDERR_BYTES, killGroup);
+  const stderr = readCapped(child.stderr, maxStderrBytes, killGroup, stderrError);
   // The child can close stdin before the caller writes. Use its fixed exit result, not EPIPE.
   child.stdin.on("error", () => {});
   child.once("error", (cause) => {
@@ -298,16 +328,21 @@ const trackCursorProcess = (child: CursorChild, signalGroup: SignalGroup): Curso
   return { stdin: child.stdin, stdout: child.stdout, stderr, exited, killGroup };
 };
 
+export const cliChildEnv = (source: Readonly<NodeJS.ProcessEnv>, binary: string): NodeJS.ProcessEnv => {
+  const env: NodeJS.ProcessEnv = { ...source };
+  for (const name of Object.keys(env)) {
+    if (!ENV_NAME.test(name)) Reflect.deleteProperty(env, name);
+  }
+  env["PATH"] = `${dirname(binary)}:${SYSTEM_PATH}`;
+  return env;
+};
+
 export const createCursorRunner = (binary: string, folders: CursorFolders, io: {
   readonly env: Readonly<NodeJS.ProcessEnv>;
   readonly spawn: CursorSpawn;
   readonly signalGroup: SignalGroup;
 }): CursorRunner => {
-  // Copy, then drop each name outside the allow list (same form as childEnvWithoutTogetherKey).
-  const env: NodeJS.ProcessEnv = { ...io.env };
-  for (const name of Object.keys(env)) {
-    if (!ENV_NAME.test(name)) Reflect.deleteProperty(env, name);
-  }
+  const env = cliChildEnv(io.env, binary);
   return {
     start: (form) => {
       const args = commandArgs(form);
@@ -319,12 +354,15 @@ export const createCursorRunner = (binary: string, folders: CursorFolders, io: {
       let child: CursorChild;
       try {
         child = io.spawn(binary, args.value, { cwd: paths.cwd, env: {
-          ...env, PATH: `${dirname(binary)}:${SYSTEM_PATH}`, CURSOR_CONFIG_DIR: paths.configDir,
+          ...env, CURSOR_CONFIG_DIR: paths.configDir,
         } });
       } catch (cause) {
         return err(spawnError(cause));
       }
-      return ok(trackCursorProcess(child, io.signalGroup));
+      return ok(trackCursorProcess(child, {
+        signalGroup: io.signalGroup, maxStderrBytes: CURSOR_MAX_STDERR_BYTES,
+        stderrError: "run_failed", closeError: "run_failed", spawnError,
+      }));
     },
   };
 };
@@ -361,29 +399,47 @@ export const readCursorCommandOutput = async (
   }
   const started = runner.start(form);
   if (!started.ok) return started;
-  const child = started.value;
-  const control = new AbortController();
-  const callerAbort = (): void => control.abort("run_failed");
-  signal?.addEventListener("abort", callerAbort, { once: true });
-  const timer = setTimeout(() => control.abort("timeout"), timeoutMs);
+  return readCliCommandOutput<CursorErrorCode>(started.value, {
+    timeoutMs, maxBytes, signal, failed: "run_failed", aborted: "run_failed", timeout: "timeout",
+    waitForStop: form.kind === "status",
+  });
+};
+
+export const readCliCommandOutput = async <E>(child: CliProcess<E>, {
+  timeoutMs, maxBytes, signal, failed, aborted, timeout, waitForStop,
+}: {
+  readonly timeoutMs: number;
+  readonly maxBytes: number;
+  readonly signal?: AbortSignal | undefined;
+  readonly failed: E;
+  readonly aborted: E;
+  readonly timeout: E;
+  readonly waitForStop: boolean;
+}): Promise<Result<Buffer, E>> => {
+  let interrupt = (_failure: E): void => {};
+  let stopped = false;
+  const interrupted = new Promise<Result<never, E>>((resolve) => {
+    interrupt = (failure) => {
+      if (stopped) return;
+      stopped = true;
+      resolve(err(failure));
+      child.killGroup();
+    };
+  });
+  const callerAbort = (): void => interrupt(aborted);
+  if (signal?.aborted) callerAbort();
+  else signal?.addEventListener("abort", callerAbort, { once: true });
+  const timer = setTimeout(() => interrupt(timeout), timeoutMs);
   try {
-    const interrupted = new Promise<Result<never, CursorErrorCode>>((resolve) => {
-      control.signal.addEventListener("abort", () => {
-        child.killGroup();
-        resolve(err(control.signal.reason === "timeout" ? "timeout" : "run_failed"));
-      }, { once: true });
-    });
-    if (signal?.aborted) callerAbort();
-    const output = readCapped(child.stdout, maxBytes, callerAbort);
-    child.stdin.end();
+    const output = readCapped(child.stdout, maxBytes, () => interrupt(failed), failed);
+    if (!child.stdin.writableEnded) child.stdin.end();
     const completed = child.exited.then((exit) => {
       if (!exit.ok) return exit;
-      if (exit.value.code !== 0 || exit.value.signal !== null) return err("run_failed" as const);
+      if (exit.value.code !== 0 || exit.value.signal !== null) return err(failed);
       return output;
     });
     const result = await Promise.race([completed, interrupted]);
-    // Status checks run in sequence. Wait for the bounded process stop before the next one.
-    if (form.kind === "status" && control.signal.aborted) await child.exited;
+    if (waitForStop && stopped) await child.exited;
     return result;
   } finally {
     clearTimeout(timer);

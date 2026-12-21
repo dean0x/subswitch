@@ -170,6 +170,7 @@ export const AGY_EVENTS = {
   ...providerEvents("agy"),
   acpProtocol: "agy_acp_protocol",
   badModelId: "agy_bad_model_id",
+  binaryMissing: "agy_binary_missing",
   builtinToolBlocked: "agy_builtin_tool_blocked",
   busy: "agy_busy",
   controlsUnavailable: "agy_controls_unavailable",

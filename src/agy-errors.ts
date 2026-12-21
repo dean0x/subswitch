@@ -100,6 +100,10 @@ export const AGY_ERRORS = {
     status: 503, type: "api_error", event: AGY_EVENTS.controlsUnavailable, headers: NO_RETRY,
     text: "Subswitch could not set up the required agy tool controls.",
   },
+  binary_missing: {
+    status: 503, type: "api_error", event: AGY_EVENTS.binaryMissing, headers: NO_RETRY,
+    text: "Subswitch could not find agy. Install the Antigravity CLI first.",
+  },
   launcher_unverified: {
     status: 503, type: "api_error", event: AGY_EVENTS.launcherUnverified, headers: NO_RETRY,
     text: "Subswitch could not verify the agy installation.",

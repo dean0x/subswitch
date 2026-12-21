@@ -4,6 +4,7 @@ import { openaiErrorBody, registerExactCredential } from "./errors.js";
 import { execFile, spawn } from "node:child_process";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { homedir } from "node:os";
+import { createAgyRunner, type AgyRunner } from "./agy-runner.js";
 import { CursorConversations } from "./cursor-conversations.js";
 import { CURSOR_ERRORS, CURSOR_START_RETRY_DELAY_MS, cursorStartupReply, isRetryableCursorStart, type CursorErrorCode } from "./cursor-errors.js";
 import { countCursorTokens, prepareCursorRequest, type CursorLegLimits } from "./cursor-handler.js";
@@ -11,7 +12,10 @@ import { createCursorLegCore, replyCursorFailure } from "./cursor-leg.js";
 import type { CursorModelLookups } from "./cursor-models.js";
 import { createCursorMcpPreflight } from "./cursor-mcp-list.js";
 import { CursorRegistry, registeredRunner } from "./cursor-registry.js";
-import { createCursorRunner, prepareCursorFolders, resolveCursorBinary, type CursorFolders, type CursorRunner } from "./cursor-runner.js";
+import {
+  createCursorRunner, isTrustedBinaryFile, prepareCursorFolders, resolveCursorBinary, type CliBinaryFs, type CliSpawn,
+  type CursorFolders, type CursorRunner, type SignalGroup,
+} from "./cursor-runner.js";
 import { CursorUsageRecorder } from "./cursor-usage.js";
 import { prepareCursorWorkspaces } from "./cursor-workspace.js";
 import { subswitchStateDir } from "./routing/state-dir.js";
@@ -28,7 +32,7 @@ import { createKimiHandler } from "./kimi-handler.js";
 import { createKeychainReader } from "./keychain-read.js";
 import http from "node:http";
 import { join } from "node:path";
-import { accessSync, constants, existsSync, lstatSync, realpathSync } from "node:fs";
+import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { lstat } from "node:fs/promises";
 import type { IncomingMessage, OutgoingHttpHeader, OutgoingHttpHeaders, ServerResponse } from "node:http";
 import { Server as NetServer, type Socket } from "node:net";
@@ -250,32 +254,58 @@ export interface LiveCursorDeps extends CursorFolders {
   readonly runner: CursorRunner;
 }
 
+const liveCliBinaryFs = () => ({
+  realpath: realpathSync.native, lstat: (path) => lstatSync(path),
+  checkExecutable: (path) => accessSync(path, constants.X_OK), uid: process.getuid?.(),
+} satisfies CliBinaryFs);
+
+// Node copies the parent's coverage setting unless the child env owns the key.
+const spawnCli: CliSpawn = (path, args, { cwd, env }) => spawn(path, args, {
+  cwd, env: { ...env, NODE_V8_COVERAGE: undefined }, detached: true, stdio: "pipe",
+});
+
+const signalCliGroup: SignalGroup = (pid, signal) => {
+  try {
+    return process.kill(-pid, signal);
+  } catch {
+    // A group can exit before a signal reaches it.
+    return false;
+  }
+};
+
+/** Build a runner without file access or a child start. Each command checks the install first. */
+export const resolveLiveAgy = (
+  binaryPath: string | undefined, env: Readonly<NodeJS.ProcessEnv> = process.env,
+): AgyRunner => {
+  const fs = liveCliBinaryFs();
+  return createAgyRunner(binaryPath, { env, spawn: spawnCli, signalGroup: signalCliGroup, fs: {
+    ...fs,
+    readHeader: (path, maxBytes) => {
+      const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        const stat = fstatSync(fd);
+        if (fs.uid === undefined || !isTrustedBinaryFile(stat, fs.uid)) return { bytes: Buffer.alloc(0), stat };
+        const bytes = Buffer.alloc(maxBytes);
+        const count = readSync(fd, bytes, 0, maxBytes, 0);
+        return { bytes: bytes.subarray(0, count), stat };
+      } finally {
+        closeSync(fd);
+      }
+    },
+  } });
+};
+
 /** Resolve the executable before any CLI start. Call only from Cursor startup or explicit diagnostics. */
 const resolveLiveCursor = async (
   binaryPath: string | undefined, env: Readonly<NodeJS.ProcessEnv>, home: string,
 ): Promise<Result<CursorStartup & { readonly binaryPath: string }, "binary_missing" | "state_folder">> => {
-  const binary = resolveCursorBinary(binaryPath, env["PATH"], {
-    realpath: realpathSync.native, lstat: lstatSync,
-    checkExecutable: (path) => accessSync(path, constants.X_OK), uid: process.getuid?.(),
-  });
+  const binary = resolveCursorBinary(binaryPath, env["PATH"], liveCliBinaryFs());
   if (!binary.ok) return binary;
   const stateDir = await subswitchStateDir(env, home);
   if (!stateDir.ok) return err("state_folder");
-  return ok({ stateDir: stateDir.value, binaryPath: binary.value, runnerFor: (folders) => createCursorRunner(binary.value, folders, {
-    env,
-    // Node copies the parent's coverage setting unless the child env owns the key.
-    spawn: (path, args, { cwd, env: childEnv }) => spawn(path, args, {
-      cwd, env: { ...childEnv, NODE_V8_COVERAGE: undefined }, detached: true, stdio: "pipe",
-    }),
-    signalGroup: (pid, signal) => {
-      try {
-        return process.kill(-pid, signal);
-      } catch {
-        // A group can exit before a signal reaches it.
-        return false;
-      }
-    },
-  }) });
+  return ok({ stateDir: stateDir.value, binaryPath: binary.value, runnerFor: (folders) =>
+    createCursorRunner(binary.value, folders, { env, spawn: spawnCli, signalGroup: signalCliGroup }),
+  });
 };
 
 export const liveCursorDeps = async (
