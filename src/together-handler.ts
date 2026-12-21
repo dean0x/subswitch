@@ -86,7 +86,9 @@ export const createTogetherHandler = (deps: TogetherHandlerDeps): ProviderHandle
         }),
         proxyErrorHeaders: (kind) => kind === "timeout" ? NO_RETRY_HEADERS : undefined,
         // A request error repeats on a retry of the same request, and each retry spends again.
-        aggregateErrorHeaders: (errorType) => errorType === "invalid_request_error" ? NO_RETRY_HEADERS : undefined,
+        aggregateErrorReply: (errorType) => ({
+          status: 502, ...(errorType === "invalid_request_error" ? { headers: NO_RETRY_HEADERS } : {}),
+        }),
         renderUpstreamError,
         renderJsonResponse: (detail) => ({
           status: 502, type: "api_error", message: parseError(detail) ?? "Together returned an unexpected JSON response",

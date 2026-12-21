@@ -6,7 +6,7 @@ import { deriveConversationKey } from "./conversation-key.js";
 import type { ProxyError } from "./errors.js";
 import type { Logger } from "./logger.js";
 import { buildMessagesRequest, isMessagesThinkingBlock, type MessagesRequestOptions } from "./messages-leg-request.js";
-import { createMessagesSseTranslator, type MessagesStreamOptions } from "./messages-leg-stream.js";
+import { createMessagesSseTranslator, type MessagesErrorDecision, type MessagesStreamOptions } from "./messages-leg-stream.js";
 import type { ProviderId } from "./models.js";
 import type { ProviderCredential } from "./provider-auth.js";
 import type { ProviderEvents } from "./provider-events.js";
@@ -22,6 +22,7 @@ export interface MessagesLegOptions<P extends ProviderId> extends Pick<MessagesS
   readonly name: string;
   readonly url: string;
   readonly bounds: RunnerBounds & { readonly maxSseEventBytes: number; readonly maxTurnBytes: number };
+  readonly countAggregateUtf8Bytes?: true;
   readonly logger: Logger;
   readonly auth: RunnerOptions<NoInfer<P>>["auth"];
   /** Each leg owns its cache. It stores only the thinking from that leg. */
@@ -39,7 +40,7 @@ export interface MessagesLegOptions<P extends ProviderId> extends Pick<MessagesS
 
 export const createMessagesLegHandler = <P extends ProviderId>(deps: MessagesLegOptions<P>): ProviderHandler => {
   const { name, url, bounds, logger, auth, cache, fetchImpl, events, buildHeaders, renderUpstreamError,
-    jsonReplyError, replyErrors, aggregateId, rejectToolChoice, effort, unknownStopReason, errorFrame } = deps;
+    jsonReplyError, replyErrors, aggregateId, rejectToolChoice, effort, unknownStopReason, errorFrame, countAggregateUtf8Bytes } = deps;
   const getThinking: MessagesRequestOptions["getThinking"] = (key) => {
     const blocks = cache.get(key);
     return blocks?.every(isMessagesThinkingBlock) === true ? blocks : undefined;
@@ -70,16 +71,22 @@ export const createMessagesLegHandler = <P extends ProviderId>(deps: MessagesLeg
       }
 
       let diagnostics: ReturnType<typeof createMessagesSseTranslator>["diagnostics"] | undefined;
+      let decision: MessagesErrorDecision | undefined;
       const outcome = await runTranslatedLeg(res, {
         handOff: options?.handOff,
         url, name, model, body, wantStream: request.stream === true,
         requestTimeoutMs: bounds.requestTimeoutMs, streamIdleTimeoutMs: bounds.streamIdleTimeoutMs,
-        maxAggregateBytes: bounds.maxAggregateBytes, countAggregateUtf8Bytes: true, logger, events, auth, fetchImpl,
+        maxAggregateBytes: bounds.maxAggregateBytes, logger, events, auth, fetchImpl,
+        ...(countAggregateUtf8Bytes === undefined ? {} : { countAggregateUtf8Bytes }),
+        ...(errorFrame === undefined ? {} : { aggregateErrorReply: () => decision ?? { status: 502 } }),
         redirect: "error", abortOnResponseTimeout: true, logUpstreamErrorType: true,
         buildHeaders, renderUpstreamError, renderJsonResponse: jsonReplyError,
         createTranslator: () => {
           const stream = createMessagesSseTranslator({
-            name, replyErrors, unknownStopReason, ...(errorFrame === undefined ? {} : { errorFrame }),
+            name, replyErrors, unknownStopReason,
+            ...(errorFrame === undefined ? {} : {
+              errorFrame, onErrorDecision: (reply: MessagesErrorDecision) => { decision ??= reply; },
+            }),
             model: canonicalModel, seed: randomUUID(), maxEventBytes: bounds.maxSseEventBytes,
             maxTurnBytes: bounds.maxTurnBytes, conversationKey, putThinking: (key, blocks) => cache.put(key, blocks),
           });
