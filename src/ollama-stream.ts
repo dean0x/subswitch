@@ -339,7 +339,7 @@ export function createOllamaNdjsonTranslator(options: OllamaStreamOptions, newRe
   }
 
   const translator = createAnthropicEventTranslator({
-    model, seed, hiddenBlock,
+    model, seed, hiddenBlock, unknownStopReason: "end_turn",
     decode: (record: EventRecord) => record,
     renderProtocolError: () => errorFrame("bad_reply"),
     warn: (warning) => warnings.add(warning),

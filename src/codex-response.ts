@@ -120,7 +120,7 @@ const MIN_COMPACT_CHARS = 64 * 1024;
  * (The claim was exact for the naive single-string parser this replaced, where
  * `buffer.length` genuinely was the live allocation.)
  */
-export const createSseParser = (maxEventBytes: number, includeComments = false): Transform => {
+export const createSseParser = (maxEventBytes: number, includeComments = false, tailPolicy: "emit" | "discard" = "emit"): Transform => {
   const decoder = new StringDecoder("utf8");
   /** Undelivered text segments; `pending.join("")` is the naive form's `buffer`. */
   const pending: string[] = [];
@@ -187,8 +187,10 @@ export const createSseParser = (maxEventBytes: number, includeComments = false):
     flush(callback) {
       const tail = pending.join("") + decoder.end();
       if (includeComments && Buffer.byteLength(tail) > maxEventBytes) { callback(new Error("sse_event_too_large")); return; }
-      const event = parseSseRecord(tail, includeComments);
-      if (event !== undefined) this.push(event);
+      if (tailPolicy === "emit") {
+        const event = parseSseRecord(tail, includeComments);
+        if (event !== undefined) this.push(event);
+      }
       resetAccumulator("");
       callback();
     },

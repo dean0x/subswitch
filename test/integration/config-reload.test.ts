@@ -26,6 +26,7 @@ import { CursorRegistry } from "../../src/cursor-registry.js";
 import type { CursorArgv, CursorRunner } from "../../src/cursor-runner.js";
 import { assistant, CHAT_ID, init, result } from "../fixtures/cursor-events.js";
 import { signedInProcess } from "../helpers/cursor-fake-agent.js";
+import keys from "../fixtures/zai/keys.json" with { type: "json" };
 
 const healthPath = "/__subswitch/health";
 const cursorModel = "cursor:composer-2.5";
@@ -396,6 +397,57 @@ test("requires the Together block before it checks for a key", async t => {
   await expectError(await post(relay.url, model), 400, "Together is not turned on.");
   assert.equal(origin.requests.length, 0);
   assert.deepEqual(relay.events(), [reloaded, reloaded]);
+});
+
+test("reloads the Z.ai block but keeps the loaded key until restart", async t => {
+  const files = await configFiles(t);
+  const active = { providers: { zai: {} } };
+  await files.write({});
+  let storedKey = keys.primary;
+  let keyReads = 0;
+  const bearers: (string | null)[] = [];
+  const options = { providerDeps: { zai: {
+    transport: "live" as const,
+    reader: { env: {}, platform: "darwin" as const, setTimer: () => () => {}, exec: async () => {
+      keyReads++;
+      return { stdout: storedKey };
+    } },
+    fetch: (async (url, init) => {
+      assert.equal(String(url), "https://api.z.ai/api/anthropic/v1/messages");
+      bearers.push(new Headers(init?.headers).get("authorization"));
+      return new Response(messageFrames(nativeEvents([{ type: "text", text: "Z.ai fixture" }])).join(""),
+        { headers: { "content-type": "text/event-stream" } });
+    }) satisfies typeof fetch,
+  } } };
+  const relay = await watched(t, files.source, options);
+  const off = "Z.ai is not turned on. Run `subswitch login zai`.";
+  const model = "zai:glm-5.4";
+  await expectError(await post(relay.url, model), 400, off);
+  assert.equal(keyReads, 0);
+
+  await files.write(active);
+  relay.nextGate();
+  assert.match(await (await post(relay.url, model)).text(), /Z\.ai fixture/);
+  assert.equal(keyReads, 1);
+
+  storedKey = keys.secondary;
+  await files.write({ providers: { zai: { requestTimeoutMs: 5000 } } });
+  relay.nextGate();
+  assert.match(await (await post(relay.url, model)).text(), /Z\.ai fixture/);
+  assert.deepEqual(bearers, [keys.primary, keys.primary].map(key => `Bearer ${key}`));
+  assert.equal(keyReads, 1);
+
+  await files.write({});
+  relay.nextGate();
+  await expectError(await post(relay.url, model), 400, off);
+  assert.equal(keyReads, 1);
+  assert.deepEqual(relay.events(), [reloaded, reloaded, reloaded]);
+
+  await files.write(active);
+  const restarted = await watched(t, files.source, options);
+  assert.match(await (await post(restarted.url, model)).text(), /Z\.ai fixture/);
+  assert.equal(bearers.at(-1), `Bearer ${keys.secondary}`);
+  assert.equal(keyReads, 2);
 });
 
 test("omits fallback keys from stderr and health and keeps the normal Together reply", async t => {

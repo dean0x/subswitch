@@ -14,6 +14,42 @@ const assertClaims = (heading: string, claims: readonly string[]): void => {
 };
 
 const fallbackHeading = "### Switch to Claude when a provider sign-in fails";
+const zaiHeading = "## Z.ai (GLM Coding Plan)";
+
+it("states Z.ai plan terms before setup and names the key, workspace, and data rules", () => {
+  const text = section(zaiHeading);
+  const terms = text.indexOf("You understand and agree that the usage quota under GLM Coding Plan is only used within officially supported tools.");
+  const setup = text.indexOf("subswitch login zai");
+  assert.ok(terms >= 0 && setup > terms, "state the terms before the first setup command");
+  assertClaims(zaiHeading, [
+    "https://docs.z.ai/legal-agreement/subscription-terms",
+    "Use a GLM Coding Plan key. A Standard key can charge your Z.ai balance.",
+    "Remove the Z.ai `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` values from your Claude Code settings.",
+    "A workspace agent or settings file can select a `zai:` model after you turn on the route.",
+    "Each Z.ai request sends the system prompt, messages, tool definitions, tool results, and any images to Z.ai.",
+    "The live protocol check is still pending.",
+  ]);
+  const example = readFileSync(new URL("../../subswitch.config.example.json", import.meta.url), "utf8");
+  assert.doesNotMatch(example, /"zai"\s*:/);
+});
+
+it("directs Z.ai catalog users to schema 4, not the legacy model reports", () => {
+  assert.match(readme, /For Z\.ai, use `subswitch models --json --schema-version 4`\. Schemas 1 and 2 omit Z\.ai\./);
+  assert.doesNotMatch(readme, /Schema 1 `providers\[\]\.id`[^\n]*`zai`/);
+});
+
+it("documents login and both undo steps without a manual Z.ai setup", () => {
+  assertClaims(zaiHeading, [
+    "`subswitch login zai`",
+    "Export `SUBSWITCH_ZAI_API_KEY` from a secret store.",
+    "`subswitch login zai --accept-terms`",
+    "Remove the `providers.zai` block from the config file.",
+    "Delete the `Subswitch Z.ai Coding Plan key` item from macOS Keychain Access if you stored a key there.",
+  ]);
+  assert.doesNotMatch(section(zaiHeading), /security add-generic-password|SUBSWITCH_ZAI_API_KEY\s*=/);
+  assert.doesNotMatch(readme, /"(?:providers\.)?zai"\s*:\s*\{/);
+});
+
 it("describes the removed Gemini route and the names it still recognizes", () => {
   assertClaims("## Removed Gemini route", [
     "The Gemini sign-in route is removed.",

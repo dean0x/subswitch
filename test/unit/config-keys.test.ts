@@ -3,16 +3,19 @@ import { it } from "node:test";
 import { z } from "zod";
 import { AuthFallbackRecordSchema, FileConfigSchema, loadConfig } from "../../src/config.js";
 
-it("refuses only the five protected provider blocks as whole project keys", () => {
-  const result = loadConfig({
-    cwd: "/project", globalConfigPath: "/user/config.json", env: {},
-    readFile: path => path === "/user/config.json" ? "{}" : JSON.stringify({
-      providers: { codex: {}, together: null, kimi: {}, gemini: {}, cursor: {}, ollama: {} },
-    }),
-  });
+it("refuses protected provider blocks as whole project keys", () => {
+  for (const zai of [{}, null, { enabled: true }, { requestTimeoutMs: 10 }]) {
+    const result = loadConfig({
+      cwd: "/project", globalConfigPath: "/user/config.json", env: {},
+      readFile: path => path === "/user/config.json" ? "{}" : JSON.stringify({
+        providers: { codex: {}, together: null, kimi: {}, gemini: {}, cursor: {}, zai, ollama: {} },
+      }),
+    });
 
-  assert.ok(!result.ok);
-  assert.match(result.error.message, /^providers\.together, providers\.kimi, providers\.gemini, providers\.cursor, providers\.ollama not allowed in project configuration/);
+    assert.ok(!result.ok);
+    assert.match(result.error.message,
+      /^providers\.together, providers\.kimi, providers\.gemini, providers\.cursor, providers\.zai, providers\.ollama not allowed in project configuration/);
+  }
 });
 
 // Use * for record entries and [] for array items. Neither is a literal config key.
@@ -173,6 +176,18 @@ it("TP-59 pins every fixed key in the on-disk config schema", () => {
     "providers.together.reasoningCache.maxTurnBytes",
     "providers.together.requestTimeoutMs",
     "providers.together.streamIdleTimeoutMs",
+    "providers.zai",
+    "providers.zai.baseUrl",
+    "providers.zai.enabled",
+    "providers.zai.maxAggregateBytes",
+    "providers.zai.maxSseEventBytes",
+    "providers.zai.reasoningCache",
+    "providers.zai.reasoningCache.maxBytes",
+    "providers.zai.reasoningCache.maxEntries",
+    "providers.zai.reasoningCache.maxTurnBytes",
+    "providers.zai.region",
+    "providers.zai.requestTimeoutMs",
+    "providers.zai.streamIdleTimeoutMs",
     "routes",
     "routes.*.affinity",
     "routes.*.clients",

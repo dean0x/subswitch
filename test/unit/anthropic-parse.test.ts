@@ -1,6 +1,34 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { hasOllamaModelLiteral, sniffLeadingModel, MODEL_SNIFF_BYTES } from "../../src/anthropic-parse.js";
+import { hasOllamaModelLiteral, sniffLeadingModel, sniffLeadingModelHead, MODEL_SNIFF_BYTES } from "../../src/anthropic-parse.js";
+
+describe("sniffLeadingModelHead", () => {
+  it("returns at most 16 units from a first-key value that does not close in the byte window", () => {
+    const body = Buffer.from(`{"model":"kimi:${"x".repeat(MODEL_SNIFF_BYTES)}"}`);
+    assert.equal(sniffLeadingModelHead(body), "kimi:xxxxxxxxxxx");
+  });
+
+  it("decodes an escaped first key and the complete escapes in the value head", () => {
+    const prefix = Buffer.from(String.raw` {"mo\u0064el":"k\u0069mi\u003aé\u00`);
+    assert.equal(sniffLeadingModelHead(prefix), "kimi:é");
+  });
+
+  it("does not add a character when the byte window cuts a UTF-8 unit", () => {
+    const body = Buffer.from(`${" ".repeat(MODEL_SNIFF_BYTES - 16)}{"model":"kimi:é"}`);
+    assert.equal(sniffLeadingModelHead(body), "kimi:");
+  });
+
+  it("does not return a head for a later or nested model key", () => {
+    for (const body of ['{"pad":"x","model":"kimi:example', '{"pad":{"model":"kimi:example']) {
+      assert.equal(sniffLeadingModelHead(Buffer.from(body)), undefined);
+    }
+  });
+
+  it("does not read a value head beyond the byte window", () => {
+    const prefix = Buffer.from(`${" ".repeat(MODEL_SNIFF_BYTES)}{"model":"kimi:example"}`);
+    assert.equal(sniffLeadingModelHead(prefix), undefined);
+  });
+});
 
 // ---------------------------------------------------------------------------
 // sniffLeadingModel — behavioural table

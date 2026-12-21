@@ -192,8 +192,9 @@ for (const retryAfter of ["25", "PRIVATE-RETRY-MARKER"]) {
     const outcome = await runTranslatedLeg(res, options({ handOff: report, logger: { log },
       fetchImpl: async () => new Response("PRIVATE-BODY-MARKER", { status: 401,
         headers: { "retry-after": retryAfter, "x-private": "PRIVATE-HEADER-MARKER" } }),
-      renderUpstreamError: (status, detail, headers) => ({ status, type: "authentication_error",
-        message: detail || "fixed provider text", headers: Object.fromEntries(headers),
+      renderUpstreamError: (status, detail, headers, body) => ({ status, type: "authentication_error",
+        message: body?.complete === false && detail === "" ? "fixed provider text" : "unexpected body state",
+        headers: Object.fromEntries(headers),
       }),
     }));
 
@@ -219,6 +220,57 @@ for (const status of [400, 403, 408, 429, 500, 503, 529]) {
     assert.equal(res.statusCode, status);
     assert.equal(end.mock.calls[0]?.arguments[0], '{"type":"error","error":{"type":"api_error","message":"upstream rejected request"}}');
   });
+}
+
+// The whole JSON envelope fits exactly in the runner's 2 KiB error peek.
+const exactEnvelope = '{"error":{"code":1308}}'.padEnd(2048, " ");
+const interruptedEnvelope = () => {
+  let sent = false;
+  return new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (sent) controller.error(new Error("fixture read interrupted"));
+      else {
+        controller.enqueue(Buffer.from(exactEnvelope));
+        sent = true;
+      }
+    },
+  });
+};
+
+for (const status of [429, 200]) {
+  for (const [label, makeBody, expected] of [
+    ["a clean end at the peek limit", () => exactEnvelope, "Plan limit reached."],
+    ["an overflow after a valid JSON prefix", () => `${exactEnvelope}extra`, "Upstream refused the request."],
+    ["an interrupted read", interruptedEnvelope, "Upstream refused the request."],
+  ] as const) {
+    it(`uses the body completeness for ${label} on HTTP ${status}`, async (t) => {
+      const res = response();
+      const end = t.mock.method(res, "end");
+      const render = (detail: string, body?: { readonly complete: boolean }) => {
+        let message = "Missing body state.";
+        if (body?.complete === false) message = "Upstream refused the request.";
+        if (body?.complete === true) {
+          assert.deepEqual(JSON.parse(detail), { error: { code: 1308 } });
+          message = "Plan limit reached.";
+        }
+        return { status: 429, type: "rate_limit_error" as const, message };
+      };
+      await runTranslatedLeg(res, options({
+        abortOnResponseTimeout: true,
+        fetchImpl: async () => new Response(makeBody(), {
+          status, headers: { "content-type": "application/json", "retry-after": "25" },
+        }),
+        renderUpstreamError: (_status, detail, _headers, body) => render(detail, body),
+        renderJsonResponse: render,
+      }));
+
+      assert.equal(res.statusCode, 429);
+      assert.equal(end.mock.calls[0]?.arguments[0], JSON.stringify({
+        type: "error", error: { type: "rate_limit_error", message: expected },
+      }));
+      assert.equal(res.getHeader("retry-after"), undefined);
+    });
+  }
 }
 
 it("limits aggregate frames by UTF-8 bytes when selected", async () => {
@@ -639,20 +691,23 @@ it("returns a 502 with the error from a completed aggregate", async (t) => {
     '{"type":"error","error":{"type":"api_error","message":"fixture aggregate error"}}');
 });
 
-it("adds the caller's headers for the error type to the 502 from a completed aggregate", async () => {
-  const noRetry = (type: AnthropicErrorType) => type === "invalid_request_error" ? { "x-should-retry": "false" } : undefined;
-  const cases: readonly [AnthropicErrorType, Partial<TranslatedLegOptions<string>>, string | undefined][] = [
-    ["invalid_request_error", { aggregateErrorHeaders: noRetry }, "false"],
-    ["api_error", { aggregateErrorHeaders: noRetry }, undefined],
-    ["invalid_request_error", {}, undefined],
+it("uses the aggregate reply hook for both status and headers", async () => {
+  const togetherReply = (type: AnthropicErrorType) => ({
+    status: 502, ...(type === "invalid_request_error" ? { headers: { "x-should-retry": "false" } } : {}),
+  });
+  const cases: readonly [AnthropicErrorType, Partial<TranslatedLegOptions<string>>, number, string | undefined][] = [
+    ["invalid_request_error", { aggregateErrorReply: togetherReply }, 502, "false"],
+    ["api_error", { aggregateErrorReply: togetherReply }, 502, undefined],
+    ["invalid_request_error", {}, 502, undefined],
+    ["rate_limit_error", { aggregateErrorReply: () => ({ status: 429 }) }, 429, undefined],
   ];
-  for (const [errorType, extra, expected] of cases) {
+  for (const [errorType, extra, status, header] of cases) {
     const res = response();
     await runTranslatedLeg(res, options({
       ...extra, aggregateFrames: () => ok({ kind: "error", errorType, message: "fixture aggregate error" }),
     }));
-    assert.equal(res.statusCode, 502);
-    assert.equal(res.getHeader("x-should-retry"), expected, `${errorType} ${Object.keys(extra).join()}`);
+    assert.equal(res.statusCode, status, errorType);
+    assert.equal(res.getHeader("x-should-retry"), header, errorType);
   }
 });
 

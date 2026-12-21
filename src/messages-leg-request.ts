@@ -13,7 +13,7 @@ export interface MessagesRequestOptions {
   readonly model: string;
   readonly conversationKey?: string;
   readonly getThinking: (key: string) => readonly MessagesThinkingBlock[] | undefined;
-  readonly effort: { readonly ids: Readonly<Partial<Record<Effort, string>>>; readonly default: string };
+  readonly effort?: { readonly ids: Readonly<Partial<Record<Effort, string>>>; readonly default: string };
 }
 
 export type MessagesRequestBody = Readonly<Record<string, unknown>> & {
@@ -52,19 +52,24 @@ const mapMessage = (message: AnthropicMessage, replay: (toolId: string) => reado
 
 /** Build the upstream body from a parsed request without a change to the client request. */
 export const buildMessagesRequest = (request: AnthropicRequest, options: MessagesRequestOptions) => {
-  const { conversationKey, getThinking } = options;
+  const { conversationKey, getThinking, effort: effortPolicy } = options;
   const replay = (toolId: string): readonly MessagesThinkingBlock[] | undefined =>
     conversationKey === undefined ? undefined : getThinking(reasoningKey(conversationKey, toolId));
   // Client metadata can name the client account, so it stays local.
   const { metadata: _metadata, output_config, ...fields } = request;
-  const { effort, ...outputFields } = output_config ?? {};
-  const wire = selectEffortId(options.effort.ids, options.effort.default, effort);
-  const outputConfig = effort === undefined || wire.dropped !== undefined ? outputFields : { ...outputFields, effort: wire.id };
+  let outputConfig = output_config;
+  let droppedEffort: string | undefined;
+  if (effortPolicy !== undefined && output_config !== undefined) {
+    const { effort, ...outputFields } = output_config;
+    const wire = selectEffortId(effortPolicy.ids, effortPolicy.default, effort);
+    droppedEffort = wire.dropped;
+    outputConfig = effort === undefined || droppedEffort !== undefined ? outputFields : { ...outputFields, effort: wire.id };
+  }
   const messages = request.messages.flatMap((message) => mapMessage(message, replay) ?? []);
   // Both client modes use the same upstream stream. The runner folds it for a JSON reply.
   const body: MessagesRequestBody = {
-    ...fields, ...(output_config === undefined ? {} : { output_config: outputConfig }),
+    ...fields, ...(outputConfig === undefined ? {} : { output_config: outputConfig }),
     model: options.model, messages, stream: true,
   };
-  return { body, droppedEffort: wire.dropped };
+  return { body, droppedEffort };
 };

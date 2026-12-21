@@ -222,6 +222,20 @@ describe("checkAgentModels", () => {
     ]);
   });
 
+  it("resolves each qualified Z.ai pin once", (t) => {
+    const files = [
+      { path: "/project/agent.md", text: "---\nmodel: zai:glm\n---\n" },
+      { path: "/user/agent.md", text: "---\nmodel: zai:glm-flash\n---\n" },
+    ];
+    const byQualified = new Map(table.byQualified);
+    const lookup = t.mock.method(byQualified, "get");
+
+    checkAgentModels(files, { ...table, byQualified }, new Set(["zai"]), false, MODEL_REGISTRY,
+      new Set(["zai"]), new Set(), new Set(), new Set(["/project/agent.md"]), new Set(["zai"]));
+
+    assert.deepEqual(lookup.mock.calls.map(({ arguments: args }) => args), [["zai:glm"], ["zai:glm-flash"]]);
+  });
+
   it("returns 'ambiguous' finding when a family name is claimed by multiple providers", () => {
     // Construct a minimal RoutingTable manually to simulate an ambiguous family.
     const ambiguousTable: RoutingTable = {
@@ -230,6 +244,7 @@ describe("checkAgentModels", () => {
       byQualified: new Map(),
       byAlias: new Map(),
       cursorAliases: new Map(),
+      closedQualifiers: new Set(),
     };
     const files = [{ path: "/agent.md", text: "---\nmodel: sol\n---\n" }];
     const findings = checkAgentModels(files, ambiguousTable, configuredProviders, false);

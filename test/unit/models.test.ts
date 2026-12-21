@@ -13,10 +13,15 @@ import {
   reasoningEffortsForModel,
   resolveModel,
   routableModelCount,
+  selectFamilyWinners,
   type ModelEntry,
   type ModelResolution,
+  type RoutingTable,
 } from "../../src/models.js";
+import { loadConfig } from "../../src/config.js";
+import type { Logger } from "../../src/logger.js";
 import { decideRoute } from "../../src/router.js";
+import { buildDeps } from "../../src/server.js";
 import { emptyAliases } from "../helpers/provider-aliases.js";
 
 // The Together catalog as [id, family], spelled here so the tests do not read the catalog under test.
@@ -40,6 +45,7 @@ const GEMINI_FAMILIES = new Map([
 ]);
 const GEMINI_ID_SET: ReadonlySet<string> = new Set([...GEMINI_WIRE_IDS, ...GEMINI_FAMILIES.keys()]);
 function expectedProvider(id: string): string {
+  if (/^zai:glm-5\.(?:4|3(?:-flash)?)$/.test(id)) return "zai";
   if (TOGETHER_IDS.has(id)) return "together";
   if (KIMI_ID_SET.has(id)) return "kimi";
   if (GEMINI_ID_SET.has(id)) return "gemini";
@@ -60,12 +66,12 @@ describe("Ollama qualifier", () => {
   it("TP-39: classifies malformed Ollama ids as invalid qualified names", () => {
     const { table } = buildRoutingTable(MODEL_REGISTRY, emptyAliases());
     for (const name of ["ollama:", "ollama:../gemma4", "ollama:gemma4:", `ollama:${"x".repeat(201)}`]) {
-      assert.deepEqual(resolveModel(table, name), { kind: "invalid_qualified" }, name);
+      assert.deepEqual(resolveModel(table, name), { kind: "invalid_qualified", provider: "ollama" }, name);
     }
   });
 
   it("TP-39: uses the fixed Ollama text for invalid qualified names", () => {
-    assert.partialDeepStrictEqual(invalidQualifiedModelError("ollama:gemma4:"), {
+    assert.partialDeepStrictEqual(invalidQualifiedModelError("ollama:gemma4:", "ollama"), {
       status: 400, type: "invalid_request_error", headers: {}, text: "Invalid model id after the ollama: qualifier.",
     });
   });
@@ -148,11 +154,29 @@ describe("Together registry guards", () => {
 });
 
 describe("model family rules", () => {
+  const qualifiedViolationsFor = (registry: readonly ModelEntry[], table: RoutingTable) => {
+    const entriesByName = new Map(registry.map(entry => [`${entry.provider}:${entry.id}`, entry]));
+    const families = new Map<string, ModelEntry["provider"]>();
+    for (const { family, provider, qualifiedOnly } of registry) {
+      if (qualifiedOnly && family !== undefined) families.set(`${provider}:${family}`, provider);
+    }
+    return {
+      qualifiedFamiliesWithoutLiveWinner: [...families].filter(([name, provider]) => {
+        const target = table.byQualified.get(name);
+        if (target?.provider !== provider) return true;
+        const winner = entriesByName.get(`${target.provider}:${target.id}`);
+        return winner === undefined || winner.preview === true || winner.retired === true;
+      }).map(([name]) => name),
+      qualifiedFamiliesEqualToOwnIds: [...families.keys()].filter(name => entriesByName.has(name)),
+    };
+  };
+
   const violationsFor = (registry: readonly ModelEntry[]) => {
     const { table, ambiguousFamilies, reservedNameEntries } = buildRoutingTable(registry, emptyAliases());
+    const bare = registry.filter(entry => !entry.qualifiedOnly);
     const providersByFamily = new Map<string, Set<ModelEntry["provider"]>>();
-    const ids = new Set(registry.map(({ id }) => id));
-    for (const { family, provider } of registry) {
+    const ids = new Set(bare.map(({ id }) => id));
+    for (const { family, provider } of bare) {
       if (family === undefined) continue;
       const providers = providersByFamily.get(family) ?? new Set<ModelEntry["provider"]>();
       providers.add(provider);
@@ -172,11 +196,13 @@ describe("model family rules", () => {
         const winner = registry.find(({ id, provider }) => id === resolution.model.id && provider === resolution.model.provider);
         return winner === undefined || winner.preview === true || winner.retired === true;
       }),
+      ...qualifiedViolationsFor(registry, table),
     };
   };
   const noViolations = {
     sharedFamilies: [], ambiguousFamilies: [], familiesEqualToIds: [],
     reservedNames: [], reservedNameEntries: [], familiesWithoutLiveWinner: [],
+    qualifiedFamiliesWithoutLiveWinner: [], qualifiedFamiliesEqualToOwnIds: [],
   };
   const codex = { id: "fixture/codex", provider: "codex", family: "fixture-family", gen: [1] } satisfies ModelEntry;
   const together = { id: "fixture/together", provider: "together", gen: [1] } satisfies ModelEntry;
@@ -212,6 +238,159 @@ describe("model family rules", () => {
       ...noViolations, familiesWithoutLiveWinner: [codex.family],
     });
   });
+
+  it("does not count a qualified-only id as a collision with a bare family", () => {
+    assert.deepEqual(violationsFor([codex, { ...together, id: codex.family, qualifiedOnly: true }]), noViolations);
+  });
+
+  it("reports a qualified family equal to an id from its own provider", () => {
+    assert.deepEqual(violationsFor([{ ...together, family: together.id, qualifiedOnly: true }]), {
+      ...noViolations, qualifiedFamiliesEqualToOwnIds: ["together:fixture/together"],
+    });
+  });
+
+  it("reports a qualified family with only a preview even when a bare family has a winner", () => {
+    assert.deepEqual(violationsFor([codex, { ...together, family: codex.family, qualifiedOnly: true, preview: true }]), {
+      ...noViolations, qualifiedFamiliesWithoutLiveWinner: ["together:fixture-family"],
+    });
+  });
+});
+
+describe("Z.ai registry entries", () => {
+  const { table } = buildRoutingTable(MODEL_REGISTRY, emptyAliases());
+
+  it("routes the exact Z.ai names and families only with a qualifier", () => {
+    for (const [name, id] of new Map([
+      ["glm-5.4", "glm-5.4"], ["glm-5.3", "glm-5.3"], ["glm-5.3-flash", "glm-5.3-flash"],
+      ["glm", "glm-5.4"], ["glm-flash", "glm-5.3-flash"],
+    ])) {
+      assert.partialDeepStrictEqual(resolveModel(table, `zai:${name}`), { kind: "resolved", target: { provider: "zai", id } });
+      const bare = resolveModel(table, name);
+      if (name === "glm-5.3" || name === "glm-5.3-flash") {
+        assert.partialDeepStrictEqual(bare, { kind: "resolved", target: { provider: "together" } });
+      } else {
+        assert.deepEqual(bare, { kind: "unresolved" });
+      }
+    }
+  });
+
+  it("rejects and logs a foreign zai alias and omits it from both displays", () => {
+    const alias = "zai:foreign";
+    const target = "gpt-6.2-sol";
+    const aliases = { ...emptyAliases(), codex: { [alias]: target } };
+    const loaded = loadConfig({ configPath: "fixture", env: {}, readFile: () => JSON.stringify({
+      providers: { codex: { aliases: aliases.codex }, zai: {} },
+    }) });
+    assert.ok(loaded.ok);
+    const log = (...args: Parameters<Logger["log"]>): void => { logs.push(args); };
+    const logs: Parameters<Logger["log"]>[] = [];
+    assert.ok(buildDeps(loaded.value.config, { log }).ok);
+    assert.deepEqual(logs.filter(([, event]) => event === "alias_rejected"), [
+      ["warn", "alias_rejected", { model: "zai:foreign -> gpt-6.2-sol" }],
+    ]);
+
+    const { table } = buildRoutingTable(MODEL_REGISTRY, aliases);
+    assert.deepEqual(resolveModel(table, alias), { kind: "invalid_qualified", provider: "zai" });
+    assert.partialDeepStrictEqual(resolveModel(table, "zai:glm"), { kind: "resolved", target: { provider: "zai" } });
+    const aliasRows = buildAliasRows(MODEL_REGISTRY, emptyAliases());
+    const modelRows = buildModelRows(MODEL_REGISTRY, emptyAliases());
+    assert.ok(aliasRows.some(row => row.alias === "zai:glm"));
+    assert.ok(modelRows.some(row => row.aliases.some(entry => entry.name === "zai:glm")));
+    assert.deepEqual(buildAliasRows(MODEL_REGISTRY, aliases), aliasRows);
+    assert.deepEqual(buildModelRows(MODEL_REGISTRY, aliases), modelRows);
+  });
+
+  it("keeps the wire IDs of all Z.ai model rows in JSON", () => {
+    const rows = buildModelRows(MODEL_REGISTRY, emptyAliases()).filter(row => row.provider === "zai");
+    assert.deepEqual(rows.map(row => row.id).sort(), ["glm-5.3", "glm-5.3-flash", "glm-5.4"]);
+  });
+
+  it("refuses unlisted Z.ai names without routing them to another provider", () => {
+    for (const name of ["unknown", "glm-5.4[1m]", "glm-5.2", "glm-5.1", "glm-4.7"]) {
+      assert.deepEqual(resolveModel(table, `zai:${name}`), { kind: "invalid_qualified", provider: "zai" });
+    }
+  });
+});
+
+describe("qualified-only model names", () => {
+  const older = { id: "example-v1", provider: "kimi", family: "example", gen: [1], qualifiedOnly: true } satisfies ModelEntry;
+  const winner = { ...older, id: "example-v2", gen: [2] };
+  const bare = { id: "example-v2", provider: "codex", family: "example", gen: [3] } satisfies ModelEntry;
+  const standalone = { id: "standalone", provider: "kimi", gen: [1], qualifiedOnly: true } satisfies ModelEntry;
+  const registry = [older, winner, bare, standalone];
+
+  it("keeps qualified-only names out of bare lookups and keeps their own family winner", () => {
+    const { table } = buildRoutingTable(registry, emptyAliases());
+    assert.deepEqual([...table.closedQualifiers], ["kimi"]);
+    assert.equal(table.byId.has("example-v1"), false);
+    assert.deepEqual(resolveModel(table, "standalone"), { kind: "unresolved" });
+    assert.deepEqual(resolveModel(table, "example"), { kind: "resolved", target: {
+      id: "example-v2", provider: "codex", family: "example",
+    } });
+    assert.equal(selectFamilyWinners(registry).byProvider.get("kimi")?.get("example"), winner);
+    assert.deepEqual(resolveModel(table, "kimi:example-v1"), { kind: "resolved", target: {
+      id: "example-v1", provider: "kimi", family: "example",
+    } });
+    assert.deepEqual(resolveModel(table, "kimi:example"), { kind: "resolved", target: {
+      id: "example-v2", provider: "kimi", family: "example",
+    } });
+  });
+
+  it("rejects a foreign alias key in a closed namespace and omits it from both displays", () => {
+    const aliases = { ...emptyAliases(), codex: { "kimi:foreign": bare.id } };
+    const { table, rejectedAliases } = buildRoutingTable(registry, aliases);
+    assert.deepEqual(rejectedAliases, [{ alias: "kimi:foreign", target: "example-v2" }]);
+    assert.deepEqual(resolveModel(table, "kimi:foreign"), { kind: "invalid_qualified", provider: "kimi" });
+    assert.deepEqual(buildAliasRows(registry, aliases), buildAliasRows(registry, emptyAliases()));
+    assert.deepEqual(buildModelRows(registry, aliases), buildModelRows(registry, emptyAliases()));
+  });
+
+  it("keeps a foreign alias target from replacing a qualified-only direct row", () => {
+    const aliases = { ...emptyAliases(), codex: { other: "kimi:standalone" } };
+    const { table, rejectedAliases } = buildRoutingTable(registry, aliases);
+    assert.deepEqual(rejectedAliases, [{ alias: "other", target: "kimi:standalone" }]);
+    assert.deepEqual(resolveModel(table, "other"), { kind: "unresolved" });
+    assert.deepEqual(resolveModel(table, "kimi:standalone"), { kind: "resolved", target: { provider: "kimi", id: "standalone" } });
+    assert.deepEqual(buildAliasRows(registry, aliases), buildAliasRows(registry, emptyAliases()));
+    assert.deepEqual(buildModelRows(registry, aliases), buildModelRows(registry, emptyAliases()));
+  });
+
+  it("refuses a closed name that has no match or points to another provider", () => {
+    const aliases = { ...emptyAliases(), kimi: { foreign: bare.id } };
+    const { table } = buildRoutingTable(registry, aliases);
+    const invalid = { kind: "invalid_qualified", provider: "kimi" };
+    assert.deepEqual(resolveModel(table, "kimi:missing"), invalid);
+    assert.deepEqual(resolveModel(table, "kimi:foreign"), invalid);
+  });
+
+  it("uses the closed provider's fixed reply even without the requested name", () => {
+    const expected = { status: 400, type: "invalid_request_error", headers: {},
+      text: "Invalid model id after the kimi: qualifier." };
+    assert.deepEqual(invalidQualifiedModelError(undefined, "kimi"), expected);
+    assert.deepEqual(invalidQualifiedModelError("kimi:unlisted", "kimi"), expected);
+  });
+
+  it("shows routable qualified text names and keeps JSON aliases on each provider's wire row", () => {
+    const { table } = buildRoutingTable(registry, emptyAliases());
+    const textRows = buildAliasRows(registry, emptyAliases());
+    assert.deepEqual(textRows.map(({ alias, canonical, provider }) => [alias, canonical, provider]), [
+      ["example", "example-v2", "codex"],
+      ["kimi:example", "kimi:example-v2", "kimi"],
+      ["", "kimi:example-v1", "kimi"],
+      ["", "kimi:standalone", "kimi"],
+    ]);
+    for (const row of textRows) {
+      const canonical = resolveModel(table, row.canonical);
+      assert.partialDeepStrictEqual(canonical, { kind: "resolved", target: { provider: row.provider } });
+      if (row.alias !== "") assert.deepEqual(resolveModel(table, row.alias), canonical);
+    }
+    assert.deepEqual(buildModelRows(registry, emptyAliases()).map(({ id, provider, aliases }) => [id, provider, aliases]), [
+      ["example-v1", "kimi", []],
+      ["example-v2", "kimi", [{ name: "kimi:example", source: "derived" }]],
+      ["example-v2", "codex", [{ name: "example", source: "derived" }]],
+      ["standalone", "kimi", []],
+    ]);
+  });
 });
 
 it("requires a qualifier for a reserved id but not for its unreserved family", () => {
@@ -237,7 +416,7 @@ describe("Kimi registry entries", () => {
   };
 
   it("adds kimi after codex and together, so codex stays first", () => {
-    assert.deepEqual(PROVIDER_IDS, ["codex", "together", "kimi", "gemini", "cursor", "ollama"]);
+    assert.deepEqual(PROVIDER_IDS, ["codex", "together", "kimi", "gemini", "cursor", "zai", "ollama"]);
   });
 
   it("routes each Kimi id to the Kimi leg by bare id and by the kimi: qualifier", () => {
@@ -340,7 +519,7 @@ describe("Astra registry", () => {
 
 describe("Gemini registry", () => {
   it("adds gemini after codex, together and kimi", () => {
-    assert.deepEqual(PROVIDER_IDS.slice(-3), ["gemini", "cursor", "ollama"]);
+    assert.deepEqual(PROVIDER_IDS.slice(-4), ["gemini", "cursor", "zai", "ollama"]);
   });
 
   it("does not let another provider claim a Gemini-qualified alias", () => {
@@ -501,6 +680,7 @@ describe("formatModelsReport", () => {
     });
     assert.equal(providers.filter((provider) => provider === "together").length, TOGETHER_CATALOG.length);
     assert.equal(providers.filter((provider) => provider === "kimi").length, 4);
+    assert.equal(providers.filter((provider) => provider === "zai").length, 3);
   });
 
   it("labels derived registry aliases as '(derived)'", () => {
@@ -571,44 +751,24 @@ describe("formatModelsReport", () => {
 
 describe("buildAliasRows and buildModelRows — parity", () => {
   it("every non-direct AliasTableRow has a matching ModelRow alias entry (and vice versa)", () => {
-    // Use a realistic scenario with both derived and config aliases.
-    const overrides = { "fast": "gpt-5.6-sol" };
-    const aliasRows = buildAliasRows(MODEL_REGISTRY, { ...emptyAliases(), codex: overrides });
-    const modelRows = buildModelRows(MODEL_REGISTRY, { ...emptyAliases(), codex: overrides });
+    const aliases = { ...emptyAliases(), codex: { fast: "gpt-5.6-sol" } };
+    const { table } = buildRoutingTable(MODEL_REGISTRY, aliases);
+    const aliasRows = buildAliasRows(MODEL_REGISTRY, aliases);
+    const modelRows = buildModelRows(MODEL_REGISTRY, aliases);
+    assert.ok(aliasRows.some(row => row.provider === "zai" && row.canonical === "zai:glm-5.3" && row.source === "direct"));
+    assert.ok(modelRows.some(row => row.provider === "zai" && row.id === "glm-5.3-flash" &&
+      row.aliases.some(alias => alias.name === "zai:glm-flash" && alias.source === "derived")));
 
-    // Forward check: every non-direct alias row corresponds to a ModelRow alias entry.
-    // (Parity invariant applies only to aliases with registry-present targets.)
-    for (const aliasRow of aliasRows) {
-      if (aliasRow.source === "direct") continue;
-      const modelRow = modelRows.find((m) => m.id === aliasRow.canonical);
-      assert.ok(
-        modelRow !== undefined,
-        `ModelRow for canonical "${aliasRow.canonical}" must exist`,
-      );
-      const hasAlias = modelRow.aliases.some(
-        (a) => a.name === aliasRow.alias && a.source === aliasRow.source,
-      );
-      assert.ok(
-        hasAlias,
-        `ModelRow for "${aliasRow.canonical}" must have alias "${aliasRow.alias}" (source: ${aliasRow.source})`,
-      );
-    }
-
-    // Reverse check: every ModelRow alias entry has a non-direct AliasTableRow.
-    for (const modelRow of modelRows) {
-      for (const aliasEntry of modelRow.aliases) {
-        const aliasRow = aliasRows.find(
-          (r) =>
-            r.alias === aliasEntry.name &&
-            r.canonical === modelRow.id &&
-            r.source === aliasEntry.source,
-        );
-        assert.ok(
-          aliasRow !== undefined,
-          `AliasTableRow for alias "${aliasEntry.name}" → "${modelRow.id}" (source: ${aliasEntry.source}) must exist`,
-        );
-      }
-    }
+    const textAliases = aliasRows.flatMap(row => {
+      const canonical = resolveModel(table, row.canonical);
+      if (row.source === "direct") return [];
+      assert.ok(canonical.kind === "resolved", row.canonical);
+      assert.equal(canonical.target.provider, row.provider);
+      assert.deepEqual(resolveModel(table, row.alias), canonical);
+      return [{ provider: row.provider, id: canonical.target.id, name: row.alias, source: row.source }];
+    });
+    const jsonAliases = modelRows.flatMap(({ provider, id, aliases: entries }) => entries.map(alias => ({ provider, id, ...alias })));
+    assert.deepEqual(new Set(textAliases), new Set(jsonAliases));
   });
 
   it("dangling alias target (not in registry) — buildAliasRows shows enabled=true, gen='?'", () => {
@@ -715,7 +875,7 @@ describe("buildAliasRows and buildModelRows — parity", () => {
   it("buildModelRows includes provider field for all entries", () => {
     const rows = buildModelRows(MODEL_REGISTRY, emptyAliases());
     for (const row of rows) {
-      assert.equal(row.provider, expectedProvider(row.id), row.id);
+      assert.equal(row.provider, expectedProvider(row.provider === "zai" ? `zai:${row.id}` : row.id), row.id);
       assert.equal(row.source, "registry");
     }
     assert.equal(rows.filter((row) => row.provider === "together").length, TOGETHER_CATALOG.length);

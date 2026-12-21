@@ -1,3 +1,4 @@
+import "../helpers/keychain-guard.mjs";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { it } from "node:test";
@@ -6,6 +7,7 @@ import {
   apiKeyEnvPresence, createApiKeyReader, type ApiKeyReaderDeps, type ApiKeySpec,
 } from "../../src/api-key-reader.js";
 import { KEY_PROVIDER_IDS, NO_KEY, PROVIDER_KEY_SPECS, keyProviderFor } from "../../src/api-key-specs.js";
+import { loadConfig } from "../../src/config.js";
 import { PROVIDER_IDS } from "../../src/models.js";
 import { childEnvWithoutTogetherKey } from "../../src/run-action.js";
 import * as server from "../../src/server.js";
@@ -26,6 +28,10 @@ it("lists a key spec or an explicit no-key row for every provider", () => {
       assert.deepEqual(row, {
         label: "Together", envName: "TOGETHER_API_KEY", keychainService: "Subswitch Together API key", keychainAccount: "subswitch",
       });
+    } else if (provider === "zai") {
+      assert.deepEqual(row, {
+        label: "Z.ai", envName: "SUBSWITCH_ZAI_API_KEY", keychainService: "Subswitch Z.ai Coding Plan key", keychainAccount: "subswitch",
+      });
     } else {
       assert.equal(row, NO_KEY);
     }
@@ -40,35 +46,58 @@ it("lists each key provider once and excludes every no-key row", () => {
 it("gives each key provider the selected env without a key read", (t) => {
   assert.equal(typeof server.liveApiKeyReaderDeps, "function");
   const read = t.mock.fn(() => fixture);
-  const env = Object.defineProperty({ HOME: "/home/fixture" }, "TOGETHER_API_KEY", { get: read });
+  const env = Object.defineProperties({ HOME: "/home/fixture" }, Object.fromEntries(
+    KEY_PROVIDER_IDS.map(id => [PROVIDER_KEY_SPECS[id].envName, { get: read }]),
+  ));
 
   const selected = server.liveApiKeyReaderDeps(env);
   const defaults = server.liveApiKeyReaderDeps();
+  const config = loadConfig({ configPath: "fixture", env: {}, readFile: () => "{}" });
+  assert.ok(config.ok);
+  const launchd = server.buildDeps(config.value.config, { log() {} }, { liveKeyEnv: { HOME: env.HOME } });
+  assert.ok(launchd.ok);
 
   assert.deepEqual(Object.keys(selected).sort(), [...KEY_PROVIDER_IDS].sort());
   for (const id of KEY_PROVIDER_IDS) {
     assert.ok(selected[id].env === env);
     assert.ok(defaults[id].env === process.env);
+    assert.deepEqual(launchd.value.keyEnvs[id], { HOME: env.HOME }, id);
     assert.equal(selected[id].exec, promisify(execFile));
   }
   assert.equal(read.mock.callCount(), 0);
+  for (const id of KEY_PROVIDER_IDS) assert.equal(selected[id].env[PROVIDER_KEY_SPECS[id].envName], fixture);
+  assert.equal(read.mock.callCount(), KEY_PROVIDER_IDS.length);
 });
 
-it("leaves unrelated vars in the child env and drops all case forms of the listed key names", () => {
+it("leaves unrelated vars in the child env and drops varied case forms of every key name", () => {
   const parent = { HOME: "/home/fixture", ANTHROPIC_API_KEY: "fixture" };
-  const keyEntries = KEY_PROVIDER_IDS.flatMap((id) => {
-    const { envName } = PROVIDER_KEY_SPECS[id];
-    return [[envName, fixture], [envName.toLowerCase(), fixture], [`${envName[0]}${envName.slice(1).toLowerCase()}`, fixture]];
-  });
-
-  assert.deepEqual(childEnvWithoutTogetherKey({ ...parent, ...Object.fromEntries(keyEntries) }), parent);
+  for (const id of KEY_PROVIDER_IDS) {
+    const upper = PROVIDER_KEY_SPECS[id].envName.toUpperCase();
+    const lower = upper.toLowerCase();
+    const letters = [...upper];
+    const variants = new Set([upper, lower,
+      ...[0, 1].map(offset => letters.map((letter, index) => index % 2 === offset ? letter : letter.toLowerCase()).join("")),
+    ]);
+    for (const [index, letter] of letters.entries()) {
+      if (letter === letter.toLowerCase()) continue;
+      variants.add(upper.slice(0, index) + letter.toLowerCase() + upper.slice(index + 1));
+      variants.add(lower.slice(0, index) + letter + lower.slice(index + 1));
+    }
+    for (const name of variants) {
+      assert.deepEqual(childEnvWithoutTogetherKey({ ...parent, [name]: fixture }), parent, name);
+    }
+  }
 });
 
 it("returns the canonical key provider and spec", () => {
-  const result = keyProviderFor("together", PROVIDER_KEY_SPECS.together);
-  assert.ok(result.ok);
-  assert.equal(result.value.id, "together");
-  assert.equal(result.value.spec, PROVIDER_KEY_SPECS.together);
+  for (const id of ["together", "zai"] as const) {
+    const spec = PROVIDER_KEY_SPECS[id];
+    const result = keyProviderFor(id, spec);
+    assert.ok(result.ok);
+    assert.deepEqual(result.value, { id, spec });
+    assert.equal(result.value.spec, spec, "the result must contain the original spec");
+    assert.deepEqual(keyProviderFor(id, PROVIDER_KEY_SPECS[id === "zai" ? "together" : "zai"]), { ok: false, error: "spec_mismatch" });
+  }
 });
 
 it("refuses a key spec for a provider with no key", () => {

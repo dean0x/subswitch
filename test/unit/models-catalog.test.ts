@@ -138,3 +138,23 @@ it("TP-118 selects model lines without moving reserved or shared bare names", as
   const opus = families.find(entry => entry.provider === "cursor" && entry.family === "opus");
   assert.deepEqual([opus?.routable, opus?.picker], [false, false], "A paid-only version cannot win a family alias");
 });
+
+it("reports only qualified Z.ai picker rows and opt-in state in schema 4", async t => {
+  const folders = await cliChildFolders();
+  t.after(() => rm(folders.home, { recursive: true, force: true }));
+  const absent = await catalog();
+  await writeFile(folders.configFile, JSON.stringify({ providers: { zai: {} } }));
+  const result = await runCliChild(folders, args);
+  assert.equal(result.code, 0, result.stderr);
+  const active = schema.parse(JSON.parse(result.stdout));
+  const providers = z.array(z.object({ id: z.string(), qualifier: z.string(), enabled: z.boolean() }));
+  for (const [report, enabled] of [[absent, false], [active, true]] as const) {
+    assert.deepEqual(providers.parse(report.providers).find(entry => entry.id === "zai"), { id: "zai", qualifier: "zai:", enabled });
+    assert.deepEqual(report.families.filter(entry => entry.provider === "zai")
+      .map(({ routedName, bareName, resolvedId, billing, contextWindow, picker }) =>
+        [routedName, bareName, resolvedId, billing, contextWindow, picker]), [
+      ["zai:glm", null, "glm-5.4", "unknown", null, true],
+      ["zai:glm-flash", null, "glm-5.3-flash", "unknown", null, true],
+    ]);
+  }
+});

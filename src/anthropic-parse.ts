@@ -3,6 +3,7 @@
 // translator) and by codex-request.ts (which needs it for instruction extraction).
 // No imports from the rest of the repo except the Anthropic wire-type.
 
+import { StringDecoder } from "node:string_decoder";
 import { ModelPeekSchema, type AnthropicRequest } from "./anthropic-wire-types.js";
 
 // ---------------------------------------------------------------------------
@@ -36,8 +37,11 @@ export const hasOllamaModelLiteral = (prefix: Buffer): boolean =>
  * The scan sees only the first key. It cannot detect a duplicate in the rest of
  * an over-window body.
  */
-const JSON_STRING = String.raw`"(?:[^"\\\x00-\x1f]|\\["\\/bfnrt]|\\u[0-9a-fA-F]{4})*"`;
-const MODEL_SNIFF_REGEX = new RegExp(String.raw`^[ \t\r\n]*\{[ \t\r\n]*(${JSON_STRING})[ \t\r\n]*:[ \t\r\n]*(${JSON_STRING})`, "d");
+const JSON_STRING_UNIT = String.raw`(?:[^"\\\x00-\x1f]|\\["\\/bfnrt]|\\u[0-9a-fA-F]{4})`;
+const JSON_STRING = `"${JSON_STRING_UNIT}*"`;
+const FIRST_KEY = String.raw`^[ \t\r\n]*\{[ \t\r\n]*(${JSON_STRING})[ \t\r\n]*:[ \t\r\n]*`;
+const MODEL_SNIFF_REGEX = new RegExp(`${FIRST_KEY}(${JSON_STRING})`, "d");
+const MODEL_HEAD_REGEX = new RegExp(`${FIRST_KEY}"(${JSON_STRING_UNIT}{1,16})`, "u");
 
 /** The model name and the byte span of its quoted value, with an exclusive end. */
 export type LeadingModel = { readonly name: string; readonly start: number; readonly end: number };
@@ -55,6 +59,22 @@ export const sniffLeadingModel = (prefix: Buffer): LeadingModel | undefined => {
     const parsed: unknown = JSON.parse(prefix.toString("utf8", ...value));
     const name = ModelPeekSchema.safeParse({ model: parsed }).data?.model;
     return name === undefined ? undefined : { name, start: value[0], end: value[1] };
+  } catch {
+    return undefined;
+  }
+};
+
+/** Decode the leading model name units without requiring a closing quote. */
+export const sniffLeadingModelHead = (prefix: Buffer): string | undefined => {
+  // Leave out any UTF-8 unit cut by the byte window.
+  const text = new StringDecoder("utf8").write(prefix.subarray(0, MODEL_SNIFF_BYTES));
+  const [, key, head] = MODEL_HEAD_REGEX.exec(text) ?? [];
+  if (key === undefined || head === undefined) return undefined;
+  // The match admits only complete JSON string units. Do not route from this head.
+  try {
+    if (JSON.parse(key) !== "model") return undefined;
+    const parsed: unknown = JSON.parse(`"${head}"`);
+    return typeof parsed === "string" ? parsed : undefined;
   } catch {
     return undefined;
   }

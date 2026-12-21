@@ -168,6 +168,7 @@ export const OPENAI_EVENTS = {
   compatOverWindowPassthrough: "codex_compat_over_window_passthrough", upstreamTimeout: "openai_upstream_timeout",
 } as const;
 export const ANTHROPIC_EVENTS = scopedEvents("anthropic");
+export const ZAI_EVENTS = providerEvents("zai");
 /**
  * Kimi leg events: the provider table, plus local request and sign-in events.
  * The type pins each added name to the `kimi_` prefix.

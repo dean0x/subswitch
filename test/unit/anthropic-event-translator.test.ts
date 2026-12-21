@@ -10,7 +10,7 @@ import { err, ok } from "../../src/result.js";
 it("ends without an error frame when the adapter handles a terminal verdict", async () => {
   const frames: string[] = [];
   const translator = createAnthropicEventTranslator({
-    model: "claude-fixture", seed: "fixture", decode: () => err(null),
+    model: "claude-fixture", seed: "fixture", unknownStopReason: "end_turn", decode: () => err(null),
     renderProtocolError: (fault) => `fault: ${fault}`, warn: () => {},
   });
   await pipeline(Readable.from([{}]), translator,
@@ -27,7 +27,7 @@ const translate = async (events: readonly AnthropicEvent[], hiddenBlock?: (event
   const warnings: AnthropicEventWarning[] = [];
   const stops: (string | undefined)[] = [];
   const translator = createAnthropicEventTranslator({
-    model: "claude-fixture", seed: "fixture",
+    model: "claude-fixture", seed: "fixture", unknownStopReason: "end_turn",
     decode: (packet: { readonly frame: AnthropicEvent }) => ok(packet.frame),
     ...(hiddenBlock === undefined ? {} : { hiddenBlock }),
     onMessageStop: (id) => stops.push(id),

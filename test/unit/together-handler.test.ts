@@ -7,6 +7,31 @@ import { isAuthFallbackLogTarget, renderLogLine } from "../../src/logger.js";
 import { ok } from "../../src/result.js";
 import { createTogetherHandler } from "../../src/together-handler.js";
 
+it("checks the Messages entry limit before it sends to Together", async (t) => {
+  const config = loadConfig({ configPath: "inline-request.json", readFile: () => "{}" });
+  assert.ok(config.ok);
+  const getCredentials = t.mock.fn(async () => ok({ provider: "together" as const, authHeaders: {} }));
+  const fetchImpl = t.mock.fn(async () => new Response(null, { status: 502 }));
+  const handler = createTogetherHandler({
+    provider: config.value.config.providers.together, logger: { log() {} }, fetchImpl,
+    auth: { getCredentials, forceRefresh: getCredentials, refreshable: false },
+    getReasoning: () => undefined, putReasoning: () => {},
+  });
+  const req = new IncomingMessage(new Socket());
+  const res = new ServerResponse(req);
+  const end = t.mock.method(res, "end");
+  const body = { model: "together:fixture", messages: [{ role: "user", content: "hello" }],
+    system: Array.from({ length: 8193 }, () => ({ type: "text", text: "hello" })) };
+  await handler.handleMessages(req, res, Buffer.from(JSON.stringify(body)), body, "fixture");
+
+  assert.equal(res.statusCode, 400);
+  assert.deepEqual(JSON.parse(String(end.mock.calls[0]?.arguments[0])), { type: "error", error: {
+    type: "invalid_request_error", message: "request body is not a valid messages request",
+  } });
+  assert.equal(getCredentials.mock.callCount(), 0);
+  assert.equal(fetchImpl.mock.callCount(), 0);
+});
+
 it("uses the safe label in Together provider logs when set", async () => {
   const config = loadConfig({ configPath: "inline-log-label.json", readFile: () => "{}" });
   assert.ok(config.ok);

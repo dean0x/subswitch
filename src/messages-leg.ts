@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { AnthropicRequestSchema } from "./anthropic-wire-types.js";
+import { parseBoundedMessagesRequest } from "./anthropic-wire-types.js";
 import { estimateTokens } from "./codex-request.js";
 import { aggregateFrames } from "./codex-response.js";
 import { deriveConversationKey } from "./conversation-key.js";
 import type { ProxyError } from "./errors.js";
 import type { Logger } from "./logger.js";
 import { buildMessagesRequest, isMessagesThinkingBlock, type MessagesRequestOptions } from "./messages-leg-request.js";
-import { createMessagesSseTranslator, type MessagesStreamOptions } from "./messages-leg-stream.js";
+import { createMessagesSseTranslator, type MessagesErrorReply, type MessagesStreamOptions } from "./messages-leg-stream.js";
 import type { ProviderId } from "./models.js";
 import type { ProviderCredential } from "./provider-auth.js";
 import type { ProviderEvents } from "./provider-events.js";
@@ -18,10 +18,11 @@ import { runTranslatedLeg, type TranslatedLegOptions } from "./translated-leg.js
 type RunnerOptions<P extends ProviderId> = TranslatedLegOptions<ProviderCredential<P>>;
 type RunnerBounds = Pick<TranslatedLegOptions<unknown>, "requestTimeoutMs" | "streamIdleTimeoutMs" | "maxAggregateBytes">;
 
-export interface MessagesLegOptions<P extends ProviderId> {
+export interface MessagesLegOptions<P extends ProviderId> extends Pick<MessagesStreamOptions, "unknownStopReason" | "errorFrame"> {
   readonly name: string;
   readonly url: string;
   readonly bounds: RunnerBounds & { readonly maxSseEventBytes: number; readonly maxTurnBytes: number };
+  readonly countAggregateUtf8Bytes?: true;
   readonly logger: Logger;
   readonly auth: RunnerOptions<NoInfer<P>>["auth"];
   /** Each leg owns its cache. It stores only the thinking from that leg. */
@@ -30,16 +31,17 @@ export interface MessagesLegOptions<P extends ProviderId> {
   readonly events: Pick<ProviderEvents<NoInfer<P>>, keyof RunnerOptions<P>["events"] | "translateWarning">;
   readonly buildHeaders: RunnerOptions<NoInfer<P>>["buildHeaders"];
   readonly renderUpstreamError: RunnerOptions<P>["renderUpstreamError"];
+  readonly upstreamErrorLog?: NonNullable<RunnerOptions<P>["upstreamErrorLog"]>;
   readonly jsonReplyError: NonNullable<RunnerOptions<P>["renderJsonResponse"]>;
   readonly replyErrors: MessagesStreamOptions["replyErrors"];
   readonly aggregateId: P;
   readonly rejectToolChoice?: { readonly code: string; readonly event: `${NoInfer<P>}_${string}`; readonly error: ProxyError };
-  readonly effort: MessagesRequestOptions["effort"];
+  readonly effort?: NonNullable<MessagesRequestOptions["effort"]>;
 }
 
 export const createMessagesLegHandler = <P extends ProviderId>(deps: MessagesLegOptions<P>): ProviderHandler => {
   const { name, url, bounds, logger, auth, cache, fetchImpl, events, buildHeaders, renderUpstreamError,
-    jsonReplyError, replyErrors, aggregateId, rejectToolChoice, effort } = deps;
+    jsonReplyError, replyErrors, aggregateId, rejectToolChoice, effort, unknownStopReason, errorFrame, countAggregateUtf8Bytes } = deps;
   const getThinking: MessagesRequestOptions["getThinking"] = (key) => {
     const blocks = cache.get(key);
     return blocks?.every(isMessagesThinkingBlock) === true ? blocks : undefined;
@@ -47,38 +49,46 @@ export const createMessagesLegHandler = <P extends ProviderId>(deps: MessagesLeg
 
   return {
     async handleMessages(_req, res, _rawBody, parsedBody, canonicalModel, options) {
-      const parsed = AnthropicRequestSchema.safeParse(parsedBody);
-      if (!parsed.success) {
-        respondProxyError(res, { kind: "translate", message: "request body is not a valid messages request" });
+      const parsed = parseBoundedMessagesRequest(parsedBody);
+      if (!parsed.ok) {
+        respondProxyError(res, parsed.error);
         return;
       }
-      const model = options?.logLabel ?? parsed.data.model;
-      if (rejectToolChoice !== undefined && parsed.data.tool_choice?.["type"] === "tool") {
+      const model = options?.logLabel ?? parsed.value.model;
+      if (rejectToolChoice !== undefined && parsed.value.tool_choice?.["type"] === "tool") {
         const { code, event, error } = rejectToolChoice;
         logger.log("warn", event, { model, errorCode: code });
         respondProxyError(res, error);
         return;
       }
-      const request = { ...parsed.data, model: canonicalModel };
+      const request = { ...parsed.value, model: canonicalModel };
       const conversationKey = deriveConversationKey(request);
       const { body, droppedEffort } = buildMessagesRequest(request, {
-        model: canonicalModel, getThinking, effort, ...(conversationKey === undefined ? {} : { conversationKey }),
+        model: canonicalModel, getThinking,
+        ...(effort === undefined ? {} : { effort }), ...(conversationKey === undefined ? {} : { conversationKey }),
       });
       if (droppedEffort !== undefined) {
         logger.log("warn", "unsupported_effort_dropped", { provider: aggregateId, effort: droppedEffort });
       }
 
       let diagnostics: ReturnType<typeof createMessagesSseTranslator>["diagnostics"] | undefined;
+      let streamErrorReply: MessagesErrorReply | undefined;
       const outcome = await runTranslatedLeg(res, {
         handOff: options?.handOff,
         url, name, model, body, wantStream: request.stream === true,
         requestTimeoutMs: bounds.requestTimeoutMs, streamIdleTimeoutMs: bounds.streamIdleTimeoutMs,
-        maxAggregateBytes: bounds.maxAggregateBytes, countAggregateUtf8Bytes: true, logger, events, auth, fetchImpl,
-        redirect: "error", abortOnResponseTimeout: true, logUpstreamErrorType: true,
+        maxAggregateBytes: bounds.maxAggregateBytes, logger, events, auth, fetchImpl,
+        ...(countAggregateUtf8Bytes === undefined ? {} : { countAggregateUtf8Bytes }),
+        ...(errorFrame === undefined ? {} : { getStreamErrorReply: () => streamErrorReply }),
+        redirect: "error", abortOnResponseTimeout: true, upstreamErrorLog: deps.upstreamErrorLog ?? "type",
         buildHeaders, renderUpstreamError, renderJsonResponse: jsonReplyError,
         createTranslator: () => {
           const stream = createMessagesSseTranslator({
-            name, replyErrors, model: canonicalModel, seed: randomUUID(), maxEventBytes: bounds.maxSseEventBytes,
+            name, replyErrors, unknownStopReason,
+            ...(errorFrame === undefined ? {} : {
+              errorFrame, onErrorReply: (reply) => { streamErrorReply ??= reply; },
+            }),
+            model: canonicalModel, seed: randomUUID(), maxEventBytes: bounds.maxSseEventBytes,
             maxTurnBytes: bounds.maxTurnBytes, conversationKey, putThinking: (key, blocks) => cache.put(key, blocks),
           });
           diagnostics = stream.diagnostics;

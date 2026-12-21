@@ -70,6 +70,7 @@ const NO_ALIASES = Object.fromEntries(PROVIDER_IDS.map(id => [id, {}])) as Alias
 const METERED: CredentialKindTable<boolean> = {
   "oauth-file": () => false,
   "api-key": () => true,
+  "plan-key": () => true,
   removed: () => false,
   // REDIRECTABLE refuses a CLI sign-in target before this table; that sign-in is a subscription sign-in.
   "cli-signin": () => false,
@@ -80,6 +81,7 @@ const METERED: CredentialKindTable<boolean> = {
 const REDIRECTABLE: CredentialKindTable<boolean> = {
   "oauth-file": () => true,
   "api-key": () => true,
+  "plan-key": () => false,
   removed: () => false,
   "cli-signin": () => false,
   local: () => true,
@@ -88,6 +90,7 @@ const REDIRECTABLE: CredentialKindTable<boolean> = {
 const FALLBACK_CAPABLE: CredentialKindTable<boolean> = {
   "oauth-file": () => true,
   "api-key": () => true,
+  "plan-key": () => false,
   removed: () => false,
   "cli-signin": () => false,
   local: () => true,
