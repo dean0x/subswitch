@@ -78,23 +78,31 @@ for (const active of [true, false]) {
   });
 }
 
-for (const specMatches of [true, false]) {
-  it(`reports a key as configured only with a matching spec (match=${specMatches})`, async (t) => {
-    const loaded = loadConfig({ configPath: "fixture", env: {}, readFile: () => '{"providers":{"together":{}}}' });
-    assert.ok(loaded.ok);
+const keyHealthConfig = () => {
+  const loaded = loadConfig({ configPath: "fixture", env: {}, readFile: () => JSON.stringify({
+    providers: { codex: { authFile: join(authDir, "auth.json") }, together: {} },
+  }) });
+  assert.ok(loaded.ok);
+  return loaded.value.config;
+};
+
+for (const pairing of ["match", "foreign spec", "wrong kind", "no key provider"] as const) {
+  it(`reports a key as configured only with a matching spec (${pairing})`, async (t) => {
+    const target = pairing === "no key provider" ? "codex" : "together";
+    const specMatches = pairing === "match";
     const refusedStoreCalls: string[] = [];
     const fake = refusingProviderDeps(refusedStoreCalls);
     const envRead = t.mock.fn(() => "x".repeat(16));
     const env = Object.defineProperty({}, PROVIDER_KEY_SPECS.together.envName, { get: envRead });
-    const built = buildTestDeps(loaded.value.config, { log: () => {} }, {
+    const built = buildTestDeps(keyHealthConfig(), { log: () => {} }, {
       refusedStoreCalls,
       liveKeyEnv: { HOME: authDir },
       providerDeps: { together: { ...fake.together, env } },
       providerConfigFor: (config, id) => {
-        const credential = providerConfigFor(config, id);
-        if (id !== "together" || specMatches) return credential;
-        const mismatch = { ...credential, keySpec: { ...PROVIDER_KEY_SPECS.together } };
-        return mismatch;
+        if (id !== target || specMatches) return providerConfigFor(config, id);
+        if (pairing === "no key provider") return providerConfigFor(config, "together");
+        if (pairing === "wrong kind") return providerConfigFor(config, "codex");
+        return { ...providerConfigFor(config, id), keySpec: { ...PROVIDER_KEY_SPECS.together } };
       },
     });
     assert.ok(built.ok);
@@ -104,25 +112,24 @@ for (const specMatches of [true, false]) {
     const address = server.address();
     assert.ok(address && typeof address !== "string");
 
-    const response = await fetch(`http://127.0.0.1:${address.port}/__subswitch/health`);
+    const response = await fetch(`http://127.0.0.1:${address.port}/__subswitch/health`, { signal: t.signal });
 
     assert.equal(response.status, 200);
     const body: unknown = await response.json();
     const parsed = HealthWithoutRedirectsSchema.parse(body);
-    const row = parsed.providers?.find(({ id }) => id === "together");
+    const row = parsed.providers?.find(({ id }) => id === target);
     assert.ok(row);
-    assert.deepEqual(row, { id: "together", configured: specMatches, keySource: specMatches ? "env" : null, modelCount: row.modelCount });
-    assert.equal(envRead.mock.callCount(), specMatches ? 1 : 0);
+    assert.deepEqual(row, { id: target, configured: specMatches, keySource: specMatches ? "env" : null, modelCount: row.modelCount });
+    // The separate Together row still reads its own env when Codex has the mismatch.
+    assert.equal(envRead.mock.callCount(), specMatches || target === "codex" ? 1 : 0);
     assert.deepEqual(refusedStoreCalls, []);
   });
 }
 
 it("reports key presence from the selected live env", async (t) => {
-  const loaded = loadConfig({ configPath: "fixture", env: {}, readFile: () => '{"providers":{"together":{}}}' });
-  assert.ok(loaded.ok);
   const read = t.mock.fn(() => "x".repeat(16));
   const liveKeyEnv = Object.defineProperty({ HOME: authDir }, PROVIDER_KEY_SPECS.together.envName, { get: read });
-  const built = buildDeps(loaded.value.config, { log: () => {} }, { liveKeyEnv });
+  const built = buildDeps(keyHealthConfig(), { log: () => {} }, { liveKeyEnv });
   assert.ok(built.ok);
   const server = createProxyServer(built.value);
   assert.ok((await listenServer(server, 0, "127.0.0.1")).ok);

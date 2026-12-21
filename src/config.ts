@@ -16,7 +16,7 @@ import type { AccessProfile, RoutePolicy } from "./routing/routing-types.js";
 import { objectMembers } from "./json-members.js";
 import { ownValue } from "./plain-object.js";
 import type { ApiKeySpec } from "./api-key-reader.js";
-import { PROVIDER_KEY_SPECS } from "./api-key-specs.js";
+import { keyProviderFor, NO_KEY, PROVIDER_KEY_SPECS } from "./api-key-specs.js";
 import { TOGETHER_DEFAULT_OUTPUT_CAP } from "./together-models.js";
 import { KIMI_CREDENTIALS_FOLDER, KIMI_DEFAULT_HOME, KIMI_REGION_TABLE, KIMI_REGIONS } from "./kimi-constants.js";
 import { GEMINI_DEFAULT_HOST, GEMINI_KEYCHAIN_ACCOUNT, GEMINI_KEYCHAIN_SERVICE, GEMINI_LOGIN_COMMAND } from "./gemini-constants.js";
@@ -808,6 +808,13 @@ type GeminiCredential = Extract<Credential, { kind: "native-keychain" }> & {
   readonly keychainService: typeof GEMINI_KEYCHAIN_SERVICE;
   readonly keychainAccount: typeof GEMINI_KEYCHAIN_ACCOUNT;
   readonly loginCommand: typeof GEMINI_LOGIN_COMMAND;
+};
+
+/** Check the provider and credential together before a status check selects a reader. */
+export const credentialKeyProvider = (id: ProviderId, credential: Credential) => {
+  if (credential.kind === "api-key") return keyProviderFor(id, credential.keySpec);
+  if (PROVIDER_KEY_SPECS[id] !== NO_KEY) return err("spec_mismatch" as const);
+  return ok(undefined);
 };
 
 type CredentialKind = Credential["kind"];

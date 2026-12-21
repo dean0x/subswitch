@@ -6,7 +6,8 @@ import { isDeepStrictEqual } from "node:util";
 import { createColors } from "picocolors";
 import { formatRedirectRule } from "./cli-report.js";
 import {
-  aliasesByProvider, codexCredentialFor, directProviderState, geminiRuntimeConfigFor, kimiCredentialFor, providerConfigFor, withCredential, PROJECT_ALIAS_REJECTED,
+  aliasesByProvider, codexCredentialFor, credentialKeyProvider, directProviderState, geminiRuntimeConfigFor, kimiCredentialFor,
+  providerConfigFor, withCredential, PROJECT_ALIAS_REJECTED,
   type CodexProviderConfig, type Config, type CredentialKindTable, type CursorProviderConfig, type KimiProviderConfig, type ProviderConfigs,
   type ProviderRuntimeConfig, type TogetherProviderConfig,
 } from "./config.js";
@@ -21,7 +22,7 @@ import { aliasShadowDetail, MODEL_REGISTRY, buildRoutingTable, formatModelsRepor
 import { CONTROL_CHARS } from "./logger.js";
 import { err, ok, type Result } from "./result.js";
 import { apiKeyHintFor, type ApiKeyReaderDeps } from "./api-key-reader.js";
-import { keyProviderFor, type KeyProvider, type KeyProviderId } from "./api-key-specs.js";
+import type { KeyProvider, KeyProviderId } from "./api-key-specs.js";
 import { createTogetherKeyReader } from "./together-auth.js";
 import { checkAgentModels } from "./agent-scan.js";
 import { redactCredentials } from "./errors.js";
@@ -570,8 +571,8 @@ export const runDoctor = async (
   });
 
   const checkOneProvider = async ({ id, credential }: typeof runtimeProviders[number]): Promise<ProviderCheck> => {
-    const keyProvider = credential.kind === "api-key" ? keyProviderFor(id, credential.keySpec) : undefined;
-    if (keyProvider?.ok === false) return keyTableMismatch(id);
+    const keyProvider = credentialKeyProvider(id, credential);
+    if (!keyProvider.ok) return keyTableMismatch(id);
     const inspection = credential.kind === "native-keychain"
       ? await inspectNativeKeychain(credential, io.keychainReader)
       : await inspectProvider(id);
@@ -584,7 +585,7 @@ export const runDoctor = async (
         failed: false, credentialUsable: false,
       };
       case "oauth-file": return oauthFileCheck(id, inspection, optedIn);
-      case "api-key": return keyProvider === undefined ? keyTableMismatch(id) : apiKeyCheck(keyProvider.value, inspection, optedIn);
+      case "api-key": return keyProvider.value === undefined ? keyTableMismatch(id) : apiKeyCheck(keyProvider.value, inspection, optedIn);
       case "native-keychain": {
         const check = nativeKeychainCheck(id, inspection, optedIn);
         if (id !== "gemini" || !credential.active) return check;

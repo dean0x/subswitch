@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { it } from "node:test";
+import { promisify } from "node:util";
 import {
   apiKeyEnvPresence, createApiKeyReader, type ApiKeyReaderDeps, type ApiKeySpec,
 } from "../../src/api-key-reader.js";
@@ -47,6 +49,7 @@ it("gives each key provider the selected env without a key read", (t) => {
   for (const id of KEY_PROVIDER_IDS) {
     assert.ok(selected[id].env === env);
     assert.ok(defaults[id].env === process.env);
+    assert.equal(selected[id].exec, promisify(execFile));
   }
   assert.equal(read.mock.callCount(), 0);
 });

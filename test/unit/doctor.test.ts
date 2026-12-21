@@ -221,26 +221,41 @@ const allPassIO = (lines: string[]) => ({
   readTextFile: async (): Promise<string> => "",
 });
 
-it("fails a key spec mismatch without reading the env or Keychain", async (t) => {
+for (const mismatch of ["foreign spec", "wrong kind"] as const) {
+  it(`fails a key table mismatch without a read (${mismatch})`, async (t) => {
+    const lines: string[] = [];
+    const envRead = t.mock.fn(() => "x".repeat(16));
+    const env = Object.defineProperty({}, TOGETHER_API_KEY_ENV, { get: envRead });
+    const exec = t.mock.fn(async () => ({ stdout: "" }));
+    const exit = await runDoctor(defaultConfig(), "fixture", true, {
+      ...allPassIO(lines),
+      togetherKeyReader: { env, platform: "darwin", exec, setTimer: () => () => {} },
+      providerConfigFor: (config, id) => {
+        if (id !== "together") return providerConfigFor(config, id);
+        if (mismatch === "wrong kind") return providerConfigFor(config, "codex");
+        return { ...providerConfigFor(config, id), keySpec: { ...PROVIDER_KEY_SPECS.together } };
+      },
+    });
+
+    assert.equal(exit, 1);
+    assert.match(lines.join("\n"), /together auth:\s+UNAVAILABLE \(internal key table mismatch\)$/m);
+    assert.equal(envRead.mock.callCount(), 0);
+    assert.equal(exec.mock.callCount(), 0);
+  });
+}
+
+it("skips the file inspector when a provider without a key has a key credential", async (t) => {
   const lines: string[] = [];
-  const envRead = t.mock.fn(() => "x".repeat(16));
-  const env = Object.defineProperty({}, TOGETHER_API_KEY_ENV, { get: envRead });
-  const exec = t.mock.fn(async () => ({ stdout: "" }));
+  const io = allPassIO(lines);
+  const readAuthFile = t.mock.fn(io.readAuthFile);
   const exit = await runDoctor(defaultConfig(), "fixture", true, {
-    ...allPassIO(lines),
-    togetherKeyReader: { env, platform: "darwin", exec, setTimer: () => () => {} },
-    providerConfigFor: (config, id) => {
-      const credential = providerConfigFor(config, id);
-      if (id !== "together") return credential;
-      const mismatch = { ...credential, keySpec: { ...PROVIDER_KEY_SPECS.together } };
-      return mismatch;
-    },
+    ...io, readAuthFile,
+    providerConfigFor: (config, id) => providerConfigFor(config, id === "codex" ? "together" : id),
   });
 
   assert.equal(exit, 1);
-  assert.match(lines.join("\n"), /together auth:\s+UNAVAILABLE \(internal key table mismatch\)$/m);
-  assert.equal(envRead.mock.callCount(), 0);
-  assert.equal(exec.mock.callCount(), 0);
+  assert.match(lines.join("\n"), /codex auth:\s+UNAVAILABLE \(internal key table mismatch\)$/m);
+  assert.equal(readAuthFile.mock.callCount(), 0);
 });
 
 it("reports Cursor as not turned on without an auth file, binary, URL or TLS row", async () => {

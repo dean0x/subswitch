@@ -32,8 +32,10 @@ const readSrc = (name: string): string =>
 
 const KEY_READERS: ReadonlySet<string> = new Set(["api-key-reader.ts", "together-auth.ts"]);
 
-/** An env object reference such as `env`, `process.env` or `deps.env`. */
-const ENV_REF = String.raw`(?<![\w$])(?:[\w$]+\s*\??\.\s*)*env\b`;
+/** Include the selected live env and each provider env in health. */
+const KEY_ENV_ROW = String.raw`keyEnvs\s*(?:\??\.\s*[\w$]+|(?:\?\.\s*)?\[[^\]\n]+\])`;
+const ENV_REF = String.raw`(?<![\w$])(?:[\w$]+\s*\??\.\s*)*(?:env\b|liveKeyEnv\b|${KEY_ENV_ROW})`;
+const COMPUTED_ENV_ACCESS = new RegExp(String.raw`${ENV_REF}\s*(?:\?\.\s*)?\[\s*(?!["'][\w-]+["']\s*\])`);
 /** Other ways to select an env entry by a computed name, each with its violation text. */
 const ENV_ACCESS_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   // A copy under another name escapes the env index check, which keys on the name `env`.
@@ -50,7 +52,7 @@ const keyAccessViolations = (source: string): string[] => {
   const violations: string[] = [];
   if (/\bTOGETHER_API_KEY(?:_ENV)?\b/.test(source)) violations.push("names the key env var or its constant");
   // An env index must be a quoted name, so a computed name cannot select the key.
-  if (/\benv\s*(?:\?\.\s*)?\[\s*(?!["'][\w-]+["']\s*\])/.test(source)) violations.push("indexes an env object with a computed name");
+  if (COMPUTED_ENV_ACCESS.test(source)) violations.push("indexes an env object with a computed name");
   for (const [pattern, violation] of ENV_ACCESS_PATTERNS) if (pattern.test(source)) violations.push(violation);
   return violations;
 };
@@ -101,6 +103,10 @@ describe("source-text guards", () => {
       ["a name built from parts", 'const name = ["TOGETHER", "API", "KEY"].join("_");\nconst raw = process.env[name];'],
       ["a name in a template", "const raw = env[`TOGETHER_${part}`];"],
       ["the constant as a computed key", "const raw = deps.env[TOGETHER_API_KEY_ENV];"],
+      ["the selected live env", "const raw = options.liveKeyEnv?.[spec.envName];"],
+      ["a health env by id", "const raw = keyEnvs[row.id][row.spec.envName];"],
+      ["a named health env", "const raw = deps.keyEnvs.together[name];"],
+      ["an alias for a health env", "const vars = keyEnvs[id];\nconst raw = vars[name];"],
       ["the constant through Reflect", "const raw = Reflect.get(process.env, TOGETHER_API_KEY_ENV);"],
       ["an import of the name constant", 'import { TOGETHER_API_KEY_ENV } from "./together-auth.js";'],
       ["an env object alias", "const vars = process.env;\nconst raw = vars[name];"],
@@ -124,6 +130,7 @@ describe("source-text guards", () => {
       '    env["ANTHROPIC_BASE_URL"] = base;',
     ].join("\n");
     assert.deepEqual(keyAccessViolations(runAction), []);
+    assert.deepEqual(keyAccessViolations("apiKeyEnvPresence(keyEnvs[row.id], row.spec)"), []);
   });
 
   it("requires the fake marker on every Together key fixture", () => {

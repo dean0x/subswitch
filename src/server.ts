@@ -16,7 +16,7 @@ import { CursorUsageRecorder } from "./cursor-usage.js";
 import { prepareCursorWorkspaces } from "./cursor-workspace.js";
 import { subswitchStateDir } from "./routing/state-dir.js";
 import { apiKeyEnvPresence, type ApiKeyReaderDeps } from "./api-key-reader.js";
-import { KEY_PROVIDER_IDS, keyProviderFor, type KeyProviderId } from "./api-key-specs.js";
+import { KEY_PROVIDER_IDS, type KeyProviderId } from "./api-key-specs.js";
 import { createTogetherAuth, createTogetherKeyReader, TOGETHER_KEY_SPEC, type TogetherKeyReaderDeps } from "./together-auth.js";
 import { createTogetherHandler } from "./together-handler.js";
 import { createKimiAuth, type KimiStoreDeps } from "./kimi-native-auth.js";
@@ -51,7 +51,7 @@ import { ParsedJsonBody } from "./json-members.js";
 import { PinMap } from "./fallback-plan.js";
 import {
   aliasesByProvider, enumerateDestinations, withCredential, codexCredentialFor, explicitAliasConflicts, isLoopbackHost, kimiCredentialFor,
-  directRequestable, routingNameCollisions, providerConfigFor, providerState, PROJECT_ALIAS_REJECTED, PROVIDER_ACTIVATION,
+  credentialKeyProvider, directRequestable, routingNameCollisions, providerConfigFor, providerState, PROJECT_ALIAS_REJECTED, PROVIDER_ACTIVATION,
   type Config, type CredentialKindTable, type CursorProviderConfig, type LoadConfigResult, type RoutingDestination,
 } from "./config.js";
 import { createConsoleLogger, isAuthFallbackLogTarget, noopLogger, type Logger } from "./logger.js";
@@ -934,24 +934,22 @@ const buildHealthBody = (
         // Anthropic is always reachable — no auth file, no model list. (applies ADR-002)
         return { id: d.id, configured: true, modelCount: 0 };
       }
-      const { credential } = d;
-      return {
-        id: d.id,
-        // A provider without its block is not configured, and health does not stat its file.
-        ...(d.active ? withCredential<{ configured: boolean; keySource?: "env" | null }>(credential, {
-          "oauth-file": ({ authFile }) => ({ configured: existsSync(authFile) }),
-          "native-keychain": () => ({ configured: true }),
-          "cli-signin": () => ({ configured: true }),
-          "api-key": ({ keySpec }) => {
-            const keyProvider = keyProviderFor(d.id, keySpec);
-            if (!keyProvider.ok) return { configured: false, keySource: null };
-            const { id, spec } = keyProvider.value;
-            const configured = apiKeyEnvPresence(keyEnvs[id], spec) === "present";
-            return { configured, keySource: configured ? "env" : null };
-          },
-        }) : { configured: false }),
-        modelCount: routableModelCount(MODEL_REGISTRY, d.id),
-      };
+      const { id, credential } = d;
+      const modelCount = routableModelCount(MODEL_REGISTRY, id);
+      const keyProvider = credentialKeyProvider(id, credential);
+      if (!keyProvider.ok) return { id, configured: false, keySource: null, modelCount };
+      if (!d.active) return { id, configured: false, modelCount };
+      const status = withCredential<{ configured: boolean; keySource?: "env" | null }>(credential, {
+        "oauth-file": ({ authFile }) => ({ configured: existsSync(authFile) }),
+        "native-keychain": () => ({ configured: true }),
+        "cli-signin": () => ({ configured: true }),
+        "api-key": () => {
+          const row = keyProvider.value;
+          const configured = row !== undefined && apiKeyEnvPresence(keyEnvs[row.id], row.spec) === "present";
+          return { configured, keySource: configured ? "env" : null };
+        },
+      });
+      return { id, ...status, modelCount };
     }),
     ...(identity === undefined ? {} : { pid: identity.pid, nonce: identity.nonce }),
   });

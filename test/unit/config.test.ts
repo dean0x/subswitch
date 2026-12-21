@@ -20,6 +20,7 @@ import {
   aliasesByProvider,
   directRequestable,
   enumerateDestinations,
+  PROVIDER_ACTIVATION,
   isLoopbackHost,
   providerConfigFor,
   providerState,
@@ -31,6 +32,10 @@ import {
 import { buildRoutingTable, MODEL_REGISTRY, PROVIDER_IDS, resolveModel } from "../../src/models.js";
 import { keychainCredential } from "../fixtures/native-keychain.js";
 import { PROVIDER_KEY_SPECS } from "../../src/api-key-specs.js";
+
+it("requires an explicit block for Together alone", () => {
+  assert.deepEqual(PROVIDER_ACTIVATION, { codex: "auto", together: "block", kimi: "auto", gemini: "auto", cursor: "auto" });
+});
 
 it("separates direct request eligibility from the configured auth state", () => {
   const loaded = loadConfig({ configPath: "fixture", env: {}, readFile: () => '{"providers":{"kimi":{"enabled":false}}}' });
