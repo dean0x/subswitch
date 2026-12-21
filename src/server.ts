@@ -10,6 +10,7 @@ import { createAgyRunner, type AgyRunner, type AgyStartError } from "./agy-runne
 import { AGY_LOGIN_COMMAND } from "./agy-contract.js";
 import { prepareAgyWorkspaces } from "./agy-workspace.js";
 import { CursorConversations } from "./cursor-conversations.js";
+import { isTrustedBinaryFile, type BinaryTrustFs } from "./binary-trust.js";
 import { CURSOR_ERRORS, CURSOR_START_RETRY_DELAY_MS, cursorStartupReply, isRetryableCursorStart, type CursorErrorCode } from "./cursor-errors.js";
 import { countCursorTokens, prepareCursorRequest, type CursorLegLimits } from "./cursor-handler.js";
 import { createCursorLegCore, replyCursorFailure } from "./cursor-leg.js";
@@ -17,7 +18,7 @@ import type { CursorModelLookups } from "./cursor-models.js";
 import { createCursorMcpPreflight } from "./cursor-mcp-list.js";
 import { CursorRegistry, registeredRunner } from "./cursor-registry.js";
 import {
-  createCursorRunner, isTrustedBinaryFile, prepareCursorFolders, resolveCursorBinary, type CliBinaryFs, type CliSpawn,
+  createCursorRunner, prepareCursorFolders, resolveCursorBinary, type CliSpawn,
   type CursorFolders, type CursorRunner, type SignalGroup,
 } from "./cursor-runner.js";
 import { CursorUsageRecorder } from "./cursor-usage.js";
@@ -268,7 +269,7 @@ export interface LiveCursorDeps extends CursorFolders {
 const liveCliBinaryFs = () => ({
   realpath: realpathSync.native, lstat: (path) => lstatSync(path),
   checkExecutable: (path) => accessSync(path, constants.X_OK), uid: process.getuid?.(),
-} satisfies CliBinaryFs);
+} satisfies BinaryTrustFs);
 
 // Node copies the parent's coverage setting unless the child env owns the key.
 const spawnCli: CliSpawn = (path, args, { cwd, env }) => spawn(path, args, {

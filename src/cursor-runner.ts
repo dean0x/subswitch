@@ -3,6 +3,9 @@ import { lstat, mkdir } from "node:fs/promises";
 import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import {
+  isTrustedBinaryFile, resolveTrustedExecutable, type BinaryTrustError, type BinaryTrustFs,
+} from "./binary-trust.js";
+import {
   CURSOR_FOLDERS, CURSOR_KILL_GRACE_MS, CURSOR_MAX_STDERR_BYTES, CURSOR_MCP_SERVER_NAME,
 } from "./cursor-contract.js";
 import type { CursorErrorCode } from "./cursor-errors.js";
@@ -11,7 +14,6 @@ import { err, ok, type Result } from "./result.js";
 import { isPrivateFolder } from "./routing/state-dir.js";
 
 const MAX_PATH_ENTRIES = 1024;
-const MAX_BINARY_PARENT_DEPTH = 1024;
 export const CLOSE_AFTER_KILL_MS = 500;
 const MODELS_TIMEOUT_MS = 10_000;
 const MAX_MODELS_BYTES = 256 * 1024;
@@ -20,35 +22,7 @@ const SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin";
 const UUID = /^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i;
 const ENV_NAME = /^(?:HOME|USER|LOGNAME|LANG|LC_[A-Za-z0-9_]*|TMPDIR)$/;
 
-type FileStat = Pick<Stats, "isFile" | "uid" | "mode">;
-type BinaryStat = FileStat & Pick<Stats, "isDirectory">;
-
-export interface CliBinaryFs {
-  readonly realpath: (path: string) => string;
-  readonly lstat: (path: string) => BinaryStat;
-  readonly checkExecutable: (path: string) => void;
-  readonly uid: number | undefined;
-}
-
-const ownedByUserOrRoot = (stat: Pick<Stats, "uid">, uid: number): boolean => stat.uid === uid || stat.uid === 0;
-const sharedWrite = (stat: Pick<Stats, "mode">): boolean => (stat.mode & 0o022) !== 0;
-export const isTrustedBinaryFile = (stat: FileStat, uid: number): boolean =>
-  stat.isFile() && ownedByUserOrRoot(stat, uid) && !sharedWrite(stat);
-
-const checkBinaryParents = (directory: string, fs: CliBinaryFs, uid: number): boolean => {
-  let parent = directory;
-  for (let depth = 0; depth < MAX_BINARY_PARENT_DEPTH; depth++) {
-    const stat = fs.lstat(parent);
-    if (!stat.isDirectory() || !ownedByUserOrRoot(stat, uid)) return false;
-    if (sharedWrite(stat) && (stat.mode & 0o1000) === 0) return false;
-    const next = dirname(parent);
-    if (next === parent) return true;
-    parent = next;
-  }
-  return false;
-};
-
-const checkLauncherFiles = (launcher: string, directory: string, fs: CliBinaryFs, uid: number): boolean => {
+const checkLauncherFiles = (launcher: string, directory: string, fs: BinaryTrustFs, uid: number): boolean => {
   const versions = dirname(directory);
   // The standard versioned Cursor launcher uses its bundled Node and JS entry point.
   if (basename(launcher) !== "cursor-agent" || basename(versions) !== "versions"
@@ -61,53 +35,35 @@ const checkLauncherFiles = (launcher: string, directory: string, fs: CliBinaryFs
   return true;
 };
 
-type BinaryError = "binary_missing" | "binary_untrusted";
-
-export const resolveTrustedCliFile = (
-  candidate: string, fs: CliBinaryFs, executable: boolean, checkLayout?: typeof checkLauncherFiles,
-): Result<string, BinaryError> => {
-  const uid = fs.uid;
-  if (!isAbsolute(candidate) || uid === undefined) return err("binary_untrusted");
-  let real: string;
-  try {
-    real = fs.realpath(candidate);
-  } catch (cause) {
-    const code = errorCode(cause);
-    return err(code === "ENOENT" || code === "ENOTDIR" ? "binary_missing" : "binary_untrusted");
-  }
-  try {
-    const directory = dirname(real);
-    if (!isAbsolute(real) || directory.includes(delimiter) || !isTrustedBinaryFile(fs.lstat(real), uid)
-      || !checkBinaryParents(directory, fs, uid) || checkLayout?.(real, directory, fs, uid) === false) {
-      return err("binary_untrusted");
-    }
-    if (executable) fs.checkExecutable(real);
-    return ok(real);
-  } catch {
-    return err("binary_untrusted");
-  }
-};
-
 export const resolveCliBinary = (
-  binaryPath: string | undefined, path: string | undefined, fs: CliBinaryFs, names: readonly [string] | readonly [string, string],
+  binaryPath: string | undefined, path: string | undefined, fs: BinaryTrustFs, names: readonly [string] | readonly [string, string],
   checkLayout?: typeof checkLauncherFiles,
-): Result<string, BinaryError> => {
-  const check = (candidate: string) => resolveTrustedCliFile(candidate, fs, true, checkLayout);
+): Result<string, BinaryTrustError> => {
+  const check = (candidate: string): Result<string, BinaryTrustError> => {
+    const trusted = resolveTrustedExecutable(candidate, fs);
+    if (!trusted.ok || checkLayout === undefined) return trusted;
+    try {
+      const real = trusted.value;
+      return fs.uid !== undefined && checkLayout(real, dirname(real), fs, fs.uid) ? trusted : err("untrusted_path");
+    } catch {
+      return err("untrusted_path");
+    }
+  };
   if (binaryPath !== undefined) return check(binaryPath);
   const directories = (path ?? "").split(delimiter, MAX_PATH_ENTRIES).filter(isAbsolute);
-  let failure: BinaryError = "binary_missing";
+  let failure: BinaryTrustError = "missing_path";
   for (const name of names) {
     for (const directory of directories) {
       const result = check(join(directory, name));
       if (result.ok) return result;
-      if (result.error === "binary_untrusted") failure = result.error;
+      if (result.error === "untrusted_path") failure = result.error;
     }
   }
   return err(failure);
 };
 
 export const resolveCursorBinary = (
-  binaryPath: string | undefined, path: string | undefined, fs: CliBinaryFs,
+  binaryPath: string | undefined, path: string | undefined, fs: BinaryTrustFs,
   names: readonly [string] | readonly [string, string] = ["agent", "cursor-agent"],
 ): Result<string, "binary_missing"> => {
   const result = resolveCliBinary(binaryPath, path, fs, names, checkLauncherFiles);

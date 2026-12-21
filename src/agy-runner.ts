@@ -3,14 +3,15 @@ import { isAbsolute } from "node:path";
 import { AGY_HEADER_BYTES, AGY_LAYOUTS, AGY_MIN_VERSION, AGY_VERSION_MAX_BYTES, AGY_VERSION_TIMEOUT_MS } from "./agy-contract.js";
 import type { AgyErrorCode } from "./agy-errors.js";
 import { AGY_FIXED_LIMITS } from "./agy-limits.js";
+import { isTrustedBinaryFile, type BinaryTrustFs } from "./binary-trust.js";
 import {
-  cliChildEnv, isTrustedBinaryFile, readCliCommandOutput, resolveCliBinary, trackCursorProcess,
-  type CliBinaryFs, type CliProcess, type CliSpawn, type SignalGroup,
+  cliChildEnv, readCliCommandOutput, resolveCliBinary, trackCursorProcess,
+  type CliProcess, type CliSpawn, type SignalGroup,
 } from "./cursor-runner.js";
 import { err, ok, type Result } from "./result.js";
 
 export type AgyBinaryStat = Pick<Stats, "isFile" | "uid" | "mode" | "dev" | "ino" | "ctimeMs" | "mtimeMs" | "size">;
-export interface AgyBinaryFs extends CliBinaryFs {
+export interface AgyBinaryFs extends BinaryTrustFs {
   readonly lstat: (path: string) => AgyBinaryStat & Pick<Stats, "isDirectory">;
   readonly readHeader: (path: string, maxBytes: number) => { readonly bytes: Buffer; readonly stat: AgyBinaryStat };
 }
@@ -37,7 +38,7 @@ const checkAgyLayout = (
   binaryPath: string | undefined, path: string | undefined, fs: AgyBinaryFs,
 ): Result<CheckedInstall, AgyLayoutError> => {
   const binary = resolveCliBinary(binaryPath, path, fs, ["agy"]);
-  if (!binary.ok) return err(binary.error === "binary_missing" ? "binary_missing" : "launcher_unverified");
+  if (!binary.ok) return err(binary.error === "missing_path" ? "binary_missing" : "launcher_unverified");
   try {
     const { bytes, stat } = fs.readHeader(binary.value, AGY_HEADER_BYTES);
     if (fs.uid === undefined || !isTrustedBinaryFile(stat, fs.uid) || bytes.length < 4 || bytes.length > AGY_HEADER_BYTES) {

@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { AGY_HOOK_CONTRACT } from "./agy-contract.js";
 import type { AgyHookEvidence } from "./agy-controls.js";
 import { object } from "./plain-object.js";
-import { resolveTrustedCliFile, type CliBinaryFs } from "./cursor-runner.js";
+import { resolveTrustedExecutable, resolveTrustedFile, type BinaryTrustFs } from "./binary-trust.js";
 import { err, ok, type Result } from "./result.js";
 import { isPrivateFolder } from "./routing/state-dir.js";
 
@@ -16,7 +16,7 @@ const MODE = { mode: 0o700 };
 const MAX_SWEEP_ENTRIES = 8192;
 const BASE32 = "abcdefghijklmnopqrstuvwxyz234567";
 const ENTRY = fileURLToPath(new URL("./agy-deny-hook.js", import.meta.url));
-const liveFileFs: CliBinaryFs = {
+const liveFileFs: BinaryTrustFs = {
   uid: process.getuid?.(), realpath: realpathSync, lstat: lstatSync,
   checkExecutable: (path) => accessSync(path, constants.X_OK),
 };
@@ -24,7 +24,7 @@ const liveFileFs: CliBinaryFs = {
 export interface AgyWorkspaceOptions {
   readonly entryPath?: string;
   readonly nodePath?: string;
-  readonly fileFs?: CliBinaryFs;
+  readonly fileFs?: BinaryTrustFs;
   readonly sweep?: () => boolean;
 }
 
@@ -144,12 +144,12 @@ export const prepareAgyWorkspaces = async (
   const fs = options.fileFs ?? liveFileFs;
   const nodePath = options.nodePath ?? process.execPath;
   const entryPath = options.entryPath ?? ENTRY;
-  const node = resolveTrustedCliFile(nodePath, fs, true);
-  const entry = resolveTrustedCliFile(entryPath, fs, false);
+  const node = resolveTrustedExecutable(nodePath, fs);
+  const entry = resolveTrustedFile(entryPath, fs);
   if (!node.ok || !entry.ok || !safeArg(node.value) || !safeArg(entry.value)) return refuse("hook_path_unsafe");
   const hookFilesTrusted = (): boolean => {
-    const currentNode = resolveTrustedCliFile(nodePath, fs, true);
-    const currentEntry = resolveTrustedCliFile(entryPath, fs, false);
+    const currentNode = resolveTrustedExecutable(nodePath, fs);
+    const currentEntry = resolveTrustedFile(entryPath, fs);
     return currentNode.ok && currentNode.value === node.value && currentEntry.ok && currentEntry.value === entry.value;
   };
   let state: string;
