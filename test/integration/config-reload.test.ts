@@ -29,6 +29,7 @@ import { signedInProcess } from "../helpers/cursor-fake-agent.js";
 
 const healthPath = "/__subswitch/health";
 const cursorModel = "cursor:composer-2.5";
+const geminiBlockForms = [{}, { enabled: true }, { enabled: false }, undefined];
 const identitySchema = z.object({ pid: z.number().int().positive(), nonce: z.string().min(1) });
 const errorSchema = z.object({ error: z.object({ message: z.string() }) });
 
@@ -77,14 +78,32 @@ test("TP-6: a reload through every Gemini block form keeps the reply local witho
   t.after(relay.cleanup);
   await relay.waitFor("subswitch ready");
   const url = `http://127.0.0.1:${relay.port}`;
-  const forms = [{}, { enabled: true }, { enabled: false }, undefined];
-  for (const [index, gemini] of forms.entries()) {
+  const stderr = relay.child.stderr;
+  assert.ok(stderr);
+  const reloadCount = () => relay.stderr.match(/event=config_reloaded\b/g)?.length ?? 0;
+  const pollMs = 20;
+  const waitMs = 1000;
+  for (const [index, gemini] of geminiBlockForms.entries()) {
     const config = { ...base, port: relay.port, providers: { together, gemini }, hints: { notEnabled: `Hint ${index}.` } };
     await writeFile(relay.folders.configFile, JSON.stringify(config));
     await delay(1050, undefined, { signal: t.signal });
-    await expectError(await post(url, "carbon"), 400, "The Gemini route was removed. Subswitch no longer sends the agy sign-in.");
+    // Receive the HTTP reply before the parent reads the reload log.
+    stderr.pause();
+    try {
+      await expectError(await post(url, "carbon"), 400, "The Gemini route was removed. Subswitch no longer sends the agy sign-in.");
+    } finally {
+      globalThis.setImmediate(() => stderr.resume());
+    }
+    const expected = index + 1;
+    const deadline = performance.now() + waitMs;
+    for (let attempt = 0; attempt < waitMs / pollMs && reloadCount() < expected; attempt++) {
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) break;
+      await delay(Math.min(pollMs, remaining), undefined, { signal: t.signal });
+    }
+    assert.ok(reloadCount() >= expected, `Expected at least ${expected} reload events after edit ${expected}`);
   }
-  assert.equal(relay.stderr.match(/event=config_reloaded\b/g)?.length, forms.length);
+  assert.equal(reloadCount(), geminiBlockForms.length);
   assert.deepEqual(await readExecLog(relay.folders), ["preload"]);
 
   // The same child must record a Keychain attempt for a provider that still uses it.
@@ -257,9 +276,11 @@ test("adds and removes the Together fallback row with its block at reload", asyn
   assert.deepEqual(events(), [ignored, unknownAlias, reloaded, rejected("schema"), ignored, unknownAlias, reloaded]);
 });
 
-test("TP-94 and TP-95: keeps auto source rows and drops an explicit off row without reads", async t => {
+test("TP-94 and TP-95: keeps auto source rows and excludes off and removed sources without reads", async t => {
   const files = await configFiles(t);
-  const base = { authFallbacks: { "k3.1-pro": { claudeModel: "opus" }, "cursor:grok": { claudeModel: "opus" } } };
+  const base = { authFallbacks: {
+    "k3.1-pro": { claudeModel: "opus" }, "cursor:grok": { claudeModel: "opus" }, carbon: { claudeModel: "opus" },
+  } };
   const off = { ...base, providers: { kimi: { enabled: false }, cursor: { enabled: false } } };
   await files.write(off);
   const prepared = prepareConfigReload(files.source);
@@ -270,17 +291,29 @@ test("TP-94 and TP-95: keeps auto source rows and drops an explicit off row with
   t.after(deps.value.shutdownProviders);
   let now = 0;
   const check = deps.value.watchConfig(prepared.value, { monotonic: () => now });
-  const sources = () => [...check().authFallbacks.keys()];
-  assert.deepEqual(sources(), []);
-  await files.write(base);
-  now += 1000;
-  assert.deepEqual(sources(), ["k3.1-pro", "cursor:grok"]);
+  let logIndex = 0;
+  const snapshot = () => {
+    const sources = [...check().authFallbacks.keys()];
+    const warnings = logs.slice(logIndex).filter(line => line.includes("event=auth_fallback_ignored "));
+    logIndex = logs.length;
+    return { sources, warnings };
+  };
+  const initial = snapshot();
+  const edits = [];
+  for (const gemini of geminiBlockForms) {
+    await files.write(gemini === undefined ? base : { ...base, providers: { gemini } });
+    now += 1000;
+    edits.push(snapshot());
+  }
   await files.write(off);
   now += 1000;
-  assert.deepEqual(sources(), []);
-  assert.deepEqual(logs.filter(line => line.includes("event=auth_fallback_ignored ")),
-    ["model=k3.1-pro", "entry=2", "model=k3.1-pro", "entry=2"]
-      .map(source => `level=warn event=auth_fallback_ignored ${source} reason=provider_off`));
+  const restored = snapshot();
+
+  const ignored = (source: string) => `level=warn event=auth_fallback_ignored ${source} reason=provider_off`;
+  const geminiWarning = ignored("model=gemini-4-carbon");
+  const offSnapshot = { sources: [], warnings: [ignored("model=k3.1-pro"), ignored("entry=2"), geminiWarning] };
+  const autoSnapshot = { sources: ["k3.1-pro", "cursor:grok"], warnings: [geminiWarning] };
+  assert.deepEqual([initial, ...edits, restored], [offSnapshot, ...geminiBlockForms.map(() => autoSnapshot), offSnapshot]);
   assert.deepEqual(refusedStoreCalls, []);
 });
 
