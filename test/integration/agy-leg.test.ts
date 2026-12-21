@@ -114,6 +114,42 @@ it("exchanges a tool result over the relay bridge with the fake ACP peer", async
   assert.ok(binding.value.server.headers.every(({ value }) => !trace.includes(value)));
 });
 
+it("selects the wire effort before ACP start and reuses only an equivalent model", async (t) => {
+  const relay = await agyRelayFixture(t, { prompts: [[{ kind: "text", deltas: ["hello"] }], [{ kind: "text", deltas: ["again"] }]] });
+  const first = agyRequest("initial question", false);
+  const reply = await relay.post(first);
+  assert.equal(reply.status, 200);
+  const messages = [...first.messages, await reply.json(), { role: "user", content: "follow-up" }];
+  const pinned = await relay.post({ ...first, messages, model: "agy:gemini-4-neon-high", output_config: { effort: "xhigh" } });
+  assert.equal(pinned.status, 200);
+  assert.match(await pinned.text(), /"text":"again"/);
+  const switched = await relay.post({ ...first, messages, model: "agy:gemini-4-neon", output_config: { effort: "xhigh" } });
+  assert.equal(switched.status, 200);
+  assert.match(await switched.text(), /"text":"hello"/);
+  assert.deepEqual((await relay.trace()).split("\n").filter(line => line.includes("session/set_model")), [
+    '{"kind":"session/set_model","modelId":"gemini-4-neon-high"}',
+    '{"kind":"session/set_model","modelId":"gemini-4-neon-xhigh"}',
+  ]);
+});
+
+it("refuses long agy names locally for buffered and over-window requests", async (t) => {
+  const upstream = await startFakeUpstream((_req, res) => res.writeHead(200).end());
+  t.after(upstream.close);
+  const relay = await startSubswitch({ anthropic: { baseUrl: upstream.url }, providers: { agy: {} }, limits: { maxBufferedBodyBytes: 512 } });
+  t.after(relay.close);
+  for (const text of ["hello", "x".repeat(600)]) {
+    for (const endpoint of ["/v1/messages", "/v1/messages/count_tokens"]) {
+      const response = await fetch(`${relay.url}${endpoint}`, { method: "POST", signal: AbortSignal.timeout(3000),
+        body: JSON.stringify({ ...agyRequest(text), model: `agy:${"x".repeat(201)}` }) });
+      assert.equal(response.status, 400);
+      assert.equal(response.headers.get("x-should-retry"), "false");
+      assert.match(await response.text(), /must name a listed agy model ID/);
+    }
+  }
+  assert.deepEqual(upstream.requests, []);
+  assert.deepEqual(relay.refusedStoreCalls, []);
+});
+
 it("keeps a failed agy start local and permits a new start after the retry deadline", async (t) => {
   const relay = await agyRelayFixture(t, { prompts: [[{ kind: "text", deltas: ["answer"] }]] }, { failFirstStart: true });
   for (const elapsed of [0, 29_999]) {

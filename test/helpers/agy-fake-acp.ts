@@ -260,7 +260,10 @@ const acpPeer = async (child: FakeChild, cwd: string, scenario: FakeAgyScenario,
           servers = Array.isArray(msg.params?.mcpServers) ? msg.params.mcpServers : [];
           child.send({ id: msg.id, result: { sessionId } });
           break;
-        case "session/set_model": child.send({ id: msg.id, result: {} }); break;
+        case "session/set_model":
+          await trace({ kind: "session/set_model", modelId: msg.params?.modelId });
+          child.send({ id: msg.id, result: {} });
+          break;
         case "session/prompt": {
           const turn = { id: msg.id, abort: new AbortController() };
           active = turn;

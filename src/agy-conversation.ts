@@ -9,6 +9,7 @@ import {
 import { AGY_FIXED_LIMITS } from "./agy-limits.js";
 import type { AgyMcpCall, AgyMcpToolResult, AgyMcpTurn } from "./agy-mcp.js";
 import { AGY_TOKEN_BYTES, agyUsageDelta, estimateAgyUsage, readAgyCounts, type AgyCounts, type AgyUsage, type AgyUsageSample } from "./agy-usage.js";
+import { resolveGeminiEffort } from "./gemini-models.js";
 import { object, type ObjectValue } from "./plain-object.js";
 import { err, ok, type Result } from "./result.js";
 
@@ -608,11 +609,13 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
     listen(slot, reply);
   };
 
-  const submit = (model: string, input: unknown, reply: AgyConversationReply): Outcome => {
+  const submit = (canonicalModel: string, input: unknown, reply: AgyConversationReply): Outcome => {
     if (closed) return err("relay_shutting_down");
     if (reply.signal.aborted) return err("conversation_busy");
     const envelope = readAgyEnvelope(input);
     if (!envelope.ok) return envelope;
+    // A session keeps the wire model chosen at startup. Key it by that same ID.
+    const { id: model } = resolveGeminiEffort(canonicalModel, envelope.value.output_config?.effort);
     const { prefix, suffix, resultIds, hasResults } = splitAgyRequest(envelope.value.messages);
     const orphan = resultIds.some((id) => liveIds.get(id)?.state.type !== "held");
     const prior = readAgyHistory(prefix);

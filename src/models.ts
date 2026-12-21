@@ -3,6 +3,7 @@ import { isTogetherModelId, TOGETHER_MODELS } from "./together-models.js";
 import { KIMI_MODELS } from "./kimi-models.js";
 import { CURSOR_FAMILIES, CURSOR_FAMILY_WINNERS, CURSOR_MODEL_QUALIFIER, isCursorModelId, resolveCursorModelId } from "./cursor-models.js";
 import { CURSOR_ERRORS } from "./cursor-errors.js";
+import { AGY_MODEL_QUALIFIER } from "./agy-contract.js";
 import { AGY_ERRORS } from "./agy-errors.js";
 import { GEMINI_MODELS, GEMINI_TIERS } from "./gemini-models.js";
 import { DEFAULT_REASONING_EFFORTS, EFFORTS } from "./effort.js";
@@ -155,7 +156,6 @@ export type ModelResolution =
 // Registry
 // ---------------------------------------------------------------------------
 
-const AGY_MODEL_QUALIFIER = "agy:";
 const AGY_MODELS: readonly ModelEntry[] = [
   ...GEMINI_MODELS.map((id): ModelEntry => ({ id, gen: [], provider: "agy" })),
   ...GEMINI_TIERS.map(({ id, efforts }): ModelEntry => ({
