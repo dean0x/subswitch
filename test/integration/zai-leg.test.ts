@@ -163,6 +163,8 @@ const recordExecFile = (t: TestContext): string[] => {
 };
 
 it("accepts loopback with fake transport and a fake key env but refuses live deps", async t => {
+  // @ts-expect-error: Fake transport requires keyEnv, even when empty.
+  void ({ transport: "fake", fetch } satisfies NonNullable<ProviderDeps["zai"]>);
   const loaded = loadConfig(configInput({ providers: { zai: { baseUrl: BASE_URL } } }));
   assert.ok(loaded.ok);
   for (const live of [{}, { liveKeyEnv: { [KEY_ENV]: KEY } }]) {
@@ -661,12 +663,22 @@ it("turns Z.ai on and off on reload but uses a new key only after restart", asyn
   const rig = await useReload(t, {}, { zai: recorded.zai });
   const on = { providers: { zai: {} } };
   const verify = async (relay: typeof rig.relay, enabled: boolean) => {
-    const res = await rig.send(relay);
-    assert.equal(res.status, enabled ? 200 : 400);
-    assert.match(await res.text(), enabled ? /Z\.ai fixture answer/ : /Z\.ai is not turned on\./);
+    if (enabled) {
+      const res = await rig.send(relay);
+      assert.equal(res.status, 200);
+      assert.match(await res.text(), /Z\.ai fixture answer/);
+      return;
+    }
+    for (const path of ["/v1/messages", "/v1/messages/count_tokens"]) {
+      const res = await rig.send(relay, path);
+      assert.equal(res.status, 400, path);
+      assert.deepEqual(await res.json(), {
+        type: "error", error: { type: "invalid_request_error", message: "Z.ai is not turned on. Run `subswitch login zai`." },
+      }, path);
+    }
   };
   await verify(rig.relay, false);
-  assert.deepEqual(recorded.reads, []);
+  assert.deepEqual([recorded.reads, recorded.execs, recorded.sends], [[], [], []]);
   await rig.reload(on);
   await verify(rig.relay, true);
   recorded.setKey(keys.secondary);
