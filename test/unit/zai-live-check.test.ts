@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readFile, readdir, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat } from "node:fs/promises";
 import { IncomingMessage } from "node:http";
 import { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it } from "node:test";
+import { URL as NodeURL } from "node:url";
 import pkg from "../../package.json" with { type: "json" };
 import { cancelStream, capTransport, continuationMatches, hasCompleteTextStream, LIVE_PHRASE, main } from "../../e2e/gates/zai-live-check.js";
 import { messageFrames, nativeEvents } from "../fixtures/native-messages.js";
@@ -16,14 +17,28 @@ it("runs the registered probe offline in CI and records only simulated results",
   assert.equal(command, "tsx e2e/gates/zai-live-check.ts");
   const root = await mkdtemp(join(await realpath(tmpdir()), "zai-test-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const child = spawnSync(process.execPath, ["--import", "tsx", "e2e/gates/zai-live-check.ts", "--dry-run", "--evidence-root", root], {
-    env: { PATH: process.env["PATH"], TMPDIR: root, CI: "true", TSX_DISABLE_CACHE: "1", SUBSWITCH_CONFIG: join(root, "absent.json") },
+  const evidence = join(root, "evidence");
+  const log = join(root, "probe.log");
+  await mkdir(evidence, { mode: 0o700 });
+  const preload = new NodeURL("../fixtures/zai/probe-preload.ts", import.meta.url).href;
+  const child = spawnSync(process.execPath, ["--import", "tsx", "--import", preload,
+    "e2e/gates/zai-live-check.ts", "--dry-run", "--evidence-root", evidence], {
+    env: { PATH: process.env["PATH"], TMPDIR: process.env["TMPDIR"], HOME: root, CLAUDE_CONFIG_DIR: join(root, "client-absent"),
+      CI: "true", TSX_DISABLE_CACHE: "1", SUBSWITCH_CONFIG: join(root, "absent.json"), PROBE_TEST_LOG: log },
     encoding: "utf8", timeout: 10_000,
   });
   assert.equal(child.status, 0, child.stdout);
-  const dirs = await readdir(root);
-  assert.equal(dirs.length, 1, "remove the scratch config and client folder");
-  const report: unknown = JSON.parse(await readFile(join(root, dirs[0] ?? "", "report.json"), "utf8"));
+  const [boot, setup, ...connections] = (await readFile(log, "utf8")).trimEnd().split("\n");
+  assert.equal(boot, "preload");
+  assert.ok(setup !== undefined && setup.startsWith("scratch "));
+  const scratch = setup.slice("scratch ".length);
+  // Allow only the Unix socket for this run. TCP, TLS, DNS and fetch attempts fail.
+  assert.ok(connections.length > 0);
+  assert.deepEqual(connections, connections.map(() => `unix ${join(scratch, "relay.sock")}`));
+  await assert.rejects(stat(scratch), { code: "ENOENT" });
+  const dirs = await readdir(evidence);
+  assert.equal(dirs.length, 1);
+  const report: unknown = JSON.parse(await readFile(join(evidence, dirs[0] ?? "", "report.json"), "utf8"));
   assert.deepEqual(report, { mode: "dry-run", success: true, attempts: 8, checks: [
     { name: "stream_and_effort", source: "simulated", ok: true },
     { name: "tool_call_and_fold", source: "simulated", ok: true },
