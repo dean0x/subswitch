@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { EventEmitter, once } from "node:events";
+import type { AddressInfo } from "node:net";
 import { it, type TestContext } from "node:test";
 import { loadConfig, loadConfigCandidate } from "../../src/config.js";
-import { buildDeps } from "../../src/server.js";
+import { buildDeps, createProxyServer, listenServer } from "../../src/server.js";
 import { messageFrames, nativeEvents } from "../fixtures/native-messages.js";
 import { refusingProviderDeps } from "../helpers/server-deps.js";
 import { startFakeUpstream, startSubswitch } from "./fake-upstreams.js";
@@ -295,6 +297,46 @@ it("returns fixed local 401 replies for missing or malformed keys", async t => {
   }
 });
 
+it("does not read the key or call upstream if the client cancels before Z.ai loads the key", async t => {
+  const loaded = loadConfig({ configPath: "fixture", env: {}, readFile: () => JSON.stringify({ providers: { zai: { baseUrl: BASE_URL } } }) });
+  assert.ok(loaded.ok);
+  const reads: string[] = [];
+  const calls: string[] = [];
+  const built = buildDeps(loaded.value.config, { log() {} }, { providerDeps: {
+    ...refusingProviderDeps([]), zai: { transport: "fake", keyEnv: { get [KEY_ENV]() { reads.push(KEY_ENV); return KEY; } },
+      fetch: async url => { calls.push(String(url)); return reply(); } },
+  } });
+  assert.ok(built.ok);
+  const deps = built.value;
+  t.after(deps.shutdownProviders);
+  const route = deps.providers.zai;
+  const dispatch = new EventEmitter();
+  const server = createProxyServer({ ...deps, providers: { ...deps.providers, zai: {
+    ...route,
+    async handleMessages(req, res, ...args) {
+      // Wait for the real socket close at the dispatch boundary, without a timer race.
+      const closed = once(res, "close");
+      dispatch.emit("entered");
+      try {
+        await closed;
+        return await route.handleMessages(req, res, ...args);
+      } finally { dispatch.emit("finished"); }
+    },
+  } } });
+  t.after(() => new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); }));
+  assert.ok((await listenServer(server, 0, "127.0.0.1")).ok);
+  const { port } = server.address() as AddressInfo;
+  const controller = new AbortController();
+  const entered = once(dispatch, "entered");
+  const finished = once(dispatch, "finished");
+  const response = assert.rejects(fetch(`http://127.0.0.1:${port}/v1/messages`, {
+    method: "POST", headers: jsonHeaders, body: request(), signal: controller.signal,
+  }), { name: "AbortError" });
+  await Promise.all([entered.then(() => controller.abort()), response, finished]);
+  assert.deepEqual(reads, []);
+  assert.deepEqual(calls, []);
+});
+
 it("closes the upstream stream after the client cancels", async t => {
   let cancel = (): void => assert.fail("The upstream cancel recorder is not connected");
   const canceled = new Promise<void>(resolve => { cancel = resolve; });
@@ -356,6 +398,20 @@ it("keeps transient and non-retry headers local to concurrent folded replies", a
   assert.deepEqual(responses.map(r => [r.status, r.headers.get("x-should-retry"), r.headers.get("retry-after")]),
     [[429, "false", null], [429, null, null]]);
   for (const r of responses) assert.doesNotMatch(await r.text(), /FAKE-ZAI-/);
+});
+
+it("passes only a digits-only retry delay for a pre-stream Z.ai 1302 reply", async t => {
+  for (const [upstreamDelay, expectedDelay] of [["12", "12"], ["12s", null]] as const) {
+    const rig = await start(t, {}, { [KEY_ENV]: KEY }, async () => new Response(
+      JSON.stringify({ type: "error", error: { code: "1302" } }),
+      { status: 429, headers: { ...jsonHeaders, "retry-after": upstreamDelay, "x-should-retry": "false" } },
+    ));
+    const response = await rig.send(request());
+    assert.equal(response.status, 429);
+    assert.equal(response.headers.get("retry-after"), expectedDelay);
+    assert.equal(response.headers.get("x-should-retry"), null);
+    assert.match(await response.text(), /Z\.ai limited the request rate\. Retry later\./);
+  }
 });
 
 it("passes a digits-only retry delay only when the transient reply uses HTTP error status", async t => {
