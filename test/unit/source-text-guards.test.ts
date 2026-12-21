@@ -32,16 +32,6 @@ const readSrc = (name: string): string =>
 
 const KEY_READERS: ReadonlySet<string> = new Set(["api-key-reader.ts", "together-auth.ts"]);
 
-/**
- * The named uses of the exported key-name constant outside the key reader: one exact
- * trimmed line in one file each. Any other use could compute the key name and read it.
- */
-const KEY_NAME_CONSTANT_USES: ReadonlyArray<{ readonly file: string; readonly line: string }> = [
-  // run-action drops every letter case of the key name from its copy of the parent env.
-  { file: "run-action.ts", line: "if (name.toUpperCase() === TOGETHER_API_KEY_ENV)" },
-];
-const IMPORT_FROM_KEY_READER = /^import\s*\{[^}]*\}\s*from\s*["'](?:\.\.?\/)+together-auth\.js["'];$/;
-
 /** An env object reference such as `env`, `process.env` or `deps.env`. */
 const ENV_REF = String.raw`(?<![\w$])(?:[\w$]+\s*\??\.\s*)*env\b`;
 /** Other ways to select an env entry by a computed name, each with its violation text. */
@@ -56,18 +46,12 @@ const ENV_ACCESS_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
 ];
 
 /** Return each way a source file could read the Together key outside the key reader. */
-const keyAccessViolations = (file: string, source: string): string[] => {
+const keyAccessViolations = (source: string): string[] => {
   const violations: string[] = [];
-  if (/\bTOGETHER_API_KEY\b/.test(source)) violations.push("names the key env var");
+  if (/\bTOGETHER_API_KEY(?:_ENV)?\b/.test(source)) violations.push("names the key env var or its constant");
   // An env index must be a quoted name, so a computed name cannot select the key.
   if (/\benv\s*(?:\?\.\s*)?\[\s*(?!["'][\w-]+["']\s*\])/.test(source)) violations.push("indexes an env object with a computed name");
   for (const [pattern, violation] of ENV_ACCESS_PATTERNS) if (pattern.test(source)) violations.push(violation);
-  for (const line of source.split("\n").map((text) => text.trim())) {
-    if (!line.includes("TOGETHER_API_KEY_ENV") || IMPORT_FROM_KEY_READER.test(line)) continue;
-    if (!KEY_NAME_CONSTANT_USES.some((use) => use.file === file && use.line === line)) {
-      violations.push(`uses the key name constant: ${line}`);
-    }
-  }
   return violations;
 };
 
@@ -107,18 +91,18 @@ describe("source-text guards", () => {
     for (const reader of KEY_READERS) assert.ok(files.includes(reader), `The source list must include ${reader}`);
     for (const file of files) {
       if (KEY_READERS.has(file)) continue;
-      assert.deepEqual(keyAccessViolations(file, readSrc(file)), [], `Use the API key reader for env access in src/${file}`);
+      assert.deepEqual(keyAccessViolations(readSrc(file)), [], `Use the API key reader for env access in src/${file}`);
     }
   });
 
-  it("catches a computed Together key name and allows only the named uses of the name constant", () => {
+  it("catches a computed Together key name or a reference to its name constant", () => {
     const computed = [
       ["a name held in a variable", "const name = TOGETHER_API_KEY_ENV;\nconst raw = process.env[name];"],
       ["a name built from parts", 'const name = ["TOGETHER", "API", "KEY"].join("_");\nconst raw = process.env[name];'],
       ["a name in a template", "const raw = env[`TOGETHER_${part}`];"],
       ["the constant as a computed key", "const raw = deps.env[TOGETHER_API_KEY_ENV];"],
       ["the constant through Reflect", "const raw = Reflect.get(process.env, TOGETHER_API_KEY_ENV);"],
-      ["the run-action key name check in another file", "if (name.toUpperCase() === TOGETHER_API_KEY_ENV)"],
+      ["an import of the name constant", 'import { TOGETHER_API_KEY_ENV } from "./together-auth.js";'],
       ["an env object alias", "const vars = process.env;\nconst raw = vars[name];"],
       ["a typed env object alias", "const vars: NodeJS.ProcessEnv = deps.env;\nconst raw = vars[name];"],
       ["a spread copy of the env object", "const vars = { ...process.env };\nconst raw = vars[name];"],
@@ -128,20 +112,18 @@ describe("source-text guards", () => {
       ["iteration over the env object", "const raw = Object.entries(deps.env).find(([key]) => key.endsWith(suffix));"],
     ] as const;
     for (const [label, source] of computed) {
-      assert.notDeepEqual(keyAccessViolations("server.ts", source), [], `The guard must catch ${label}`);
+      assert.notDeepEqual(keyAccessViolations(source), [], `The guard must catch ${label}`);
     }
     const runAction = [
-      'import { TOGETHER_API_KEY_ENV } from "./together-auth.js";',
       "  const env = { ...parent };",
       "  for (const name of Object.keys(env)) {",
-      "    if (name.toUpperCase() === TOGETHER_API_KEY_ENV)",
-      "      Reflect.deleteProperty(env, name);",
+      "    if (providerKeyEnvNames.has(name.toUpperCase())) Reflect.deleteProperty(env, name);",
       "  }",
       "    const env = childEnvWithoutTogetherKey(process.env);",
       '    const home = process.env["HOME"] ?? process.env.HOME;',
       '    env["ANTHROPIC_BASE_URL"] = base;',
     ].join("\n");
-    assert.deepEqual(keyAccessViolations("run-action.ts", runAction), []);
+    assert.deepEqual(keyAccessViolations(runAction), []);
   });
 
   it("requires the fake marker on every Together key fixture", () => {
@@ -242,11 +224,21 @@ describe("source-text guards: live deps factories", () => {
     for (const file of [LIVE_FACTORY_HOME, ...LIVE_FACTORY_CALLERS, "claude-auth.ts", "relay-exec.ts", "relay-service.ts"]) {
       assert.ok(files.includes(file), `The source list must include ${file}`);
     }
-    assert.match(readSrc(LIVE_FACTORY_HOME), /export const liveTogetherKeyReaderDeps = /);
+    assert.ok(/export const liveApiKeyReaderDeps = /.test(readSrc(LIVE_FACTORY_HOME)),
+      "server.ts must define the live API key reader deps factory");
     assert.match(readSrc(LIVE_FACTORY_HOME), /export const liveKimiStoreDeps = /);
     assert.match(readSrc(LIVE_FACTORY_HOME), /export const liveDoctorJsonDeps = /);
     for (const file of files) {
       assert.deepEqual(liveFactoryViolations(file, readSrc(file)), [], `Move the live factory to src/${LIVE_FACTORY_HOME}`);
+    }
+  });
+
+  it("G2: the CLI and run action do not pass provider deps", () => {
+    const providerDeps = /\bproviderDeps\b/;
+    assert.match('buildDeps(config, logger, { "providerDeps": fakes })', providerDeps);
+    assert.doesNotMatch('buildDeps(config, logger, { liveKeyEnv: { HOME: home } })', providerDeps);
+    for (const file of LIVE_FACTORY_CALLERS) {
+      assert.ok(!providerDeps.test(readSrc(file)), `Do not pass provider deps in src/${file}`);
     }
   });
 
@@ -287,11 +279,11 @@ describe("source-text guards: live deps factories", () => {
       assert.deepEqual(liveFactoryViolations("relay-exec.ts", line), []);
       assert.notDeepEqual(liveFactoryViolations("gemini-renewal.ts", line), [], `The guard must catch: ${line}`);
     }
-    assert.notDeepEqual(liveFactoryViolations("doctor.ts", "togetherKeyReader: liveTogetherKeyReaderDeps(),"), [],
+    assert.notDeepEqual(liveFactoryViolations("doctor.ts", "togetherKeyReader: liveApiKeyReaderDeps().together,"), [],
       "a file that is not a named caller must not call a live factory");
     const calls = [
-      'import { liveTogetherKeyReaderDeps, buildDeps, createProxyServer, listenServer } from "./server.js";',
-      "togetherKeyReader: liveTogetherKeyReaderDeps(),",
+      'import { liveApiKeyReaderDeps, buildDeps, createProxyServer, listenServer } from "./server.js";',
+      "togetherKeyReader: liveApiKeyReaderDeps().together,",
       "const deps = cond === liveFooDeps() ? a : b;",
     ];
     for (const line of calls) assert.deepEqual(liveFactoryViolations("cli.ts", line), [], `A named caller may call: ${line}`);

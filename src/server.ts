@@ -15,9 +15,9 @@ import { createCursorRunner, prepareCursorFolders, resolveCursorBinary, type Cur
 import { CursorUsageRecorder } from "./cursor-usage.js";
 import { prepareCursorWorkspaces } from "./cursor-workspace.js";
 import { subswitchStateDir } from "./routing/state-dir.js";
-import { apiKeyEnvPresence } from "./api-key-reader.js";
-import { keyProviderFor } from "./api-key-specs.js";
-import { createTogetherAuth, createTogetherKeyReader, envKeyPresence, type TogetherKeyReaderDeps } from "./together-auth.js";
+import { apiKeyEnvPresence, type ApiKeyReaderDeps } from "./api-key-reader.js";
+import { KEY_PROVIDER_IDS, keyProviderFor, type KeyProviderId } from "./api-key-specs.js";
+import { createTogetherAuth, createTogetherKeyReader, TOGETHER_KEY_SPEC, type TogetherKeyReaderDeps } from "./together-auth.js";
 import { createTogetherHandler } from "./together-handler.js";
 import { createKimiAuth, type KimiStoreDeps } from "./kimi-native-auth.js";
 import { KimiNativeError } from "./kimi-errors.js";
@@ -98,7 +98,7 @@ import { object as routingObject } from "./plain-object.js";
 interface ServerStaticDeps {
   readonly sharedRouting?: SharedRouting;
   readonly logger: Logger;
-  readonly togetherEnv?: Readonly<NodeJS.ProcessEnv>;
+  readonly keyEnvs: KeyProviderTable<Readonly<NodeJS.ProcessEnv>>;
   readonly identity?: { readonly pid: number; readonly nonce: string };
   /** Do not acknowledge a relay until its startup files and signal handlers are ready. */
   readonly healthReady?: () => boolean;
@@ -189,16 +189,16 @@ export interface ProviderDepsById {
 /** Injected provider deps, by provider id. buildDeps uses the live deps for a missing entry. */
 export type ProviderDeps = { readonly [K in ProviderId]?: ProviderDepsById[K] };
 
+type KeyProviderTable<T> = { readonly [K in KeyProviderId]: T };
+
+const mapKeyProviders = <T>(valueFor: (id: KeyProviderId) => T): KeyProviderTable<T> =>
+  Object.fromEntries(KEY_PROVIDER_IDS.map(id => [id, valueFor(id)])) as KeyProviderTable<T>;
+
 /** Only this file defines live deps factories. The CLI and run-action may call them. */
-export const liveTogetherKeyReaderDeps = (env: Readonly<NodeJS.ProcessEnv> = process.env): TogetherKeyReaderDeps => ({
-  env,
-  platform: process.platform,
-  exec: promisify(execFile),
-  setTimer: (expire, delay) => {
-    const timer = setTimeout(expire, delay);
-    return () => clearTimeout(timer);
-  },
-});
+export const liveApiKeyReaderDeps = (env: Readonly<NodeJS.ProcessEnv> = process.env): KeyProviderTable<ApiKeyReaderDeps> => {
+  const exec = promisify(execFile);
+  return mapKeyProviders(() => ({ env, platform: process.platform, exec, setTimer: scheduleTimer }));
+};
 
 /** The Kimi CLI sign-in file store, the network and the clock. Calling it reads nothing. */
 export const liveKimiStoreDeps = (): KimiStoreDeps => ({
@@ -262,13 +262,13 @@ export const liveGeminiDeps = (): GeminiProviderDeps => ({
 
 /** Give JSON doctor only local reads and presence probes. */
 export const liveDoctorJsonDeps = (): DoctorJsonDeps => {
-  const together = liveTogetherKeyReaderDeps();
+  const together = liveApiKeyReaderDeps().together;
   const { env, platform } = together;
   const { keychainItemPresence } = createTogetherKeyReader(together);
   const { openStore } = liveKimiStoreDeps();
   const { probe } = createKeychainReader(loginKeychainDeps());
   return {
-    now: Date.now, platform, home: env.HOME, togetherEnv: envKeyPresence(env),
+    now: Date.now, platform, home: env.HOME, togetherEnv: apiKeyEnvPresence(env, TOGETHER_KEY_SPEC),
     readBoundedFile: readDoctorFile,
     readKimi: async (path, signal) => {
       try {
@@ -593,6 +593,7 @@ export const vetConfig = (config: Config, logger: Logger, options: VetConfigOpti
 
 interface RoutingOptions {
   readonly fetchImpl?: typeof fetch;
+  readonly liveKeyEnv?: Readonly<NodeJS.ProcessEnv>;
   readonly providerDeps?: ProviderDeps;
   readonly providerConfigFor?: typeof providerConfigFor;
 }
@@ -796,7 +797,8 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
   const resolveClaude = claudeResolver(config.codexIngress.claude.aliases);
   if (resolveClaude.rejectedAliases.length) return err(`Invalid Claude aliases: ${resolveClaude.rejectedAliases.join(", ")}`);
 
-  const keyReaderDeps = routingOptions.providerDeps?.together ?? liveTogetherKeyReaderDeps();
+  const live = liveApiKeyReaderDeps(routingOptions.liveKeyEnv);
+  const keyReaders = { ...live, together: routingOptions.providerDeps?.together ?? live.together };
   const codexFetch = routingOptions.providerDeps?.codex?.fetch;
   const codexAuth = createCodexAuth(config, logger, codexFetch);
   const quota = new QuotaStore();
@@ -810,7 +812,7 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
   const lifecycle = createProviderLifecycle((ownedPort, sweep) =>
     createCursorProvider(ownedPort, sweep, logger, routingOptions.providerDeps?.cursor));
   const pins = new PinMap(quota.clock);
-  const hotBuild = { logger, quota, pins, forwardAnthropic, routingOptions, keyReaderDeps, lifecycle,
+  const hotBuild = { logger, quota, pins, forwardAnthropic, routingOptions, keyReaderDeps: keyReaders.together, lifecycle,
     kimiDeps: routingOptions.providerDeps?.kimi ?? liveKimiStoreDeps(),
     geminiDeps: routingOptions.providerDeps?.gemini ?? liveGeminiDeps(),
     geminiProcessState: createGeminiProcessState(),
@@ -862,7 +864,7 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
       stopping = true;
       return lifecycle.shutdown();
     },
-    togetherEnv: keyReaderDeps.env,
+    keyEnvs: mapKeyProviders(id => keyReaders[id].env),
   });
 };
 
@@ -915,7 +917,7 @@ const PRIMARY_STATE: Readonly<Record<Readiness, PrimaryRedirectState>> = {
  * providers) is the single source of truth shared with models --json.  (ARCH-04)
  */
 const buildHealthBody = (
-  config: Config, destinations: readonly RoutingDestination[], env: Readonly<NodeJS.ProcessEnv>, identity: ServerDeps["identity"],
+  config: Config, destinations: readonly RoutingDestination[], keyEnvs: ServerDeps["keyEnvs"], identity: ServerDeps["identity"],
   modelRedirects: RedirectTable, quota: QuotaStore | undefined, inFlight: number,
 ): string =>
   JSON.stringify({
@@ -943,7 +945,8 @@ const buildHealthBody = (
           "api-key": ({ keySpec }) => {
             const keyProvider = keyProviderFor(d.id, keySpec);
             if (!keyProvider.ok) return { configured: false, keySource: null };
-            const configured = apiKeyEnvPresence(env, keyProvider.value.spec) === "present";
+            const { id, spec } = keyProvider.value;
+            const configured = apiKeyEnvPresence(keyEnvs[id], spec) === "present";
             return { configured, keySource: configured ? "env" : null };
           },
         }) : { configured: false }),
@@ -1238,7 +1241,7 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
         if (req.method === "GET" && pathname === "/__subswitch/health") {
           if (deps.healthReady?.() === false) { res.destroy(); return; }
           res.writeHead(200, synthesizedHeaders());
-          res.end(buildHealthBody(config, snapshot.destinations, deps.togetherEnv ?? {}, deps.identity,
+          res.end(buildHealthBody(config, snapshot.destinations, deps.keyEnvs, deps.identity,
             snapshot.modelRedirects, deps.sharedRouting?.quota, inFlight));
           return;
         }

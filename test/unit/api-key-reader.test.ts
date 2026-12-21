@@ -5,6 +5,8 @@ import {
 } from "../../src/api-key-reader.js";
 import { KEY_PROVIDER_IDS, NO_KEY, PROVIDER_KEY_SPECS, keyProviderFor } from "../../src/api-key-specs.js";
 import { PROVIDER_IDS } from "../../src/models.js";
+import { childEnvWithoutTogetherKey } from "../../src/run-action.js";
+import * as server from "../../src/server.js";
 
 const spec = {
   label: "Example", envName: "EXAMPLE_AUTH_MARKER", keychainService: "Example item", keychainAccount: "example-account",
@@ -31,6 +33,32 @@ it("lists a key spec or an explicit no-key row for every provider", () => {
 it("lists each key provider once and excludes every no-key row", () => {
   const withSpec = PROVIDER_IDS.filter((provider) => PROVIDER_KEY_SPECS[provider] !== NO_KEY);
   assert.deepEqual([...KEY_PROVIDER_IDS].sort(), withSpec.sort());
+});
+
+it("gives each key provider the selected env without a key read", (t) => {
+  assert.equal(typeof server.liveApiKeyReaderDeps, "function");
+  const read = t.mock.fn(() => fixture);
+  const env = Object.defineProperty({ HOME: "/home/fixture" }, "TOGETHER_API_KEY", { get: read });
+
+  const selected = server.liveApiKeyReaderDeps(env);
+  const defaults = server.liveApiKeyReaderDeps();
+
+  assert.deepEqual(Object.keys(selected).sort(), [...KEY_PROVIDER_IDS].sort());
+  for (const id of KEY_PROVIDER_IDS) {
+    assert.ok(selected[id].env === env);
+    assert.ok(defaults[id].env === process.env);
+  }
+  assert.equal(read.mock.callCount(), 0);
+});
+
+it("leaves unrelated vars in the child env and drops all case forms of the listed key names", () => {
+  const parent = { HOME: "/home/fixture", ANTHROPIC_API_KEY: "fixture" };
+  const keyEntries = KEY_PROVIDER_IDS.flatMap((id) => {
+    const { envName } = PROVIDER_KEY_SPECS[id];
+    return [[envName, fixture], [envName.toLowerCase(), fixture], [`${envName[0]}${envName.slice(1).toLowerCase()}`, fixture]];
+  });
+
+  assert.deepEqual(childEnvWithoutTogetherKey({ ...parent, ...Object.fromEntries(keyEntries) }), parent);
 });
 
 it("returns the canonical key provider and spec", () => {

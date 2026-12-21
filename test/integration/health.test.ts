@@ -12,8 +12,8 @@ import { PROVIDER_KEY_SPECS } from "../../src/api-key-specs.js";
 import { makeLiveHttpGet, probeSubswitch } from "../../src/doctor.js";
 import { classifyRelay } from "../../src/relay-record.js";
 import { systemClock } from "../../src/routing/clock.js";
-import { createProxyServer, listenServer } from "../../src/server.js";
-import { buildTestDeps } from "../helpers/server-deps.js";
+import { buildDeps, createProxyServer, listenServer } from "../../src/server.js";
+import { buildTestDeps, refusingProviderDeps } from "../helpers/server-deps.js";
 import { keychainBackedCodex } from "../fixtures/native-keychain.js";
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -83,8 +83,13 @@ for (const specMatches of [true, false]) {
     const loaded = loadConfig({ configPath: "fixture", env: {}, readFile: () => '{"providers":{"together":{}}}' });
     assert.ok(loaded.ok);
     const refusedStoreCalls: string[] = [];
+    const fake = refusingProviderDeps(refusedStoreCalls);
+    const envRead = t.mock.fn(() => "x".repeat(16));
+    const env = Object.defineProperty({}, PROVIDER_KEY_SPECS.together.envName, { get: envRead });
     const built = buildTestDeps(loaded.value.config, { log: () => {} }, {
       refusedStoreCalls,
+      liveKeyEnv: { HOME: authDir },
+      providerDeps: { together: { ...fake.together, env } },
       providerConfigFor: (config, id) => {
         const credential = providerConfigFor(config, id);
         if (id !== "together" || specMatches) return credential;
@@ -93,9 +98,7 @@ for (const specMatches of [true, false]) {
       },
     });
     assert.ok(built.ok);
-    const envRead = t.mock.fn(() => "x".repeat(16));
-    const env = Object.defineProperty({}, PROVIDER_KEY_SPECS.together.envName, { get: envRead });
-    const server = createProxyServer({ ...built.value, togetherEnv: env });
+    const server = createProxyServer(built.value);
     assert.ok((await listenServer(server, 0, "127.0.0.1")).ok);
     t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
     const address = server.address();
@@ -113,6 +116,30 @@ for (const specMatches of [true, false]) {
     assert.deepEqual(refusedStoreCalls, []);
   });
 }
+
+it("reports key presence from the selected live env", async (t) => {
+  const loaded = loadConfig({ configPath: "fixture", env: {}, readFile: () => '{"providers":{"together":{}}}' });
+  assert.ok(loaded.ok);
+  const read = t.mock.fn(() => "x".repeat(16));
+  const liveKeyEnv = Object.defineProperty({ HOME: authDir }, PROVIDER_KEY_SPECS.together.envName, { get: read });
+  const built = buildDeps(loaded.value.config, { log: () => {} }, { liveKeyEnv });
+  assert.ok(built.ok);
+  const server = createProxyServer(built.value);
+  assert.ok((await listenServer(server, 0, "127.0.0.1")).ok);
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  assert.equal(read.mock.callCount(), 0);
+
+  const response = await fetch(`http://127.0.0.1:${address.port}/__subswitch/health`, { signal: t.signal });
+
+  assert.equal(response.status, 200);
+  const parsed = HealthWithoutRedirectsSchema.parse(await response.json());
+  const row = parsed.providers?.find(({ id }) => id === "together");
+  assert.equal(read.mock.callCount(), 1);
+  assert.ok(row);
+  assert.deepEqual(row, { id: "together", configured: true, keySource: "env", modelCount: row.modelCount });
+});
 
 // Pin the strict health shape with no redirect rules.
 const HealthWithoutRedirectsSchema = z.strictObject({
