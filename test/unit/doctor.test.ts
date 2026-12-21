@@ -1253,6 +1253,9 @@ it("checks Z.ai presence and TLS only when the plan is on", async () => {
       tlsConnect: async host => { hosts.push(host); return { kind: "reachable" }; },
       listAgentFiles: async dir => dir.startsWith("/") ? ["/user/home-agent.md"] : ["/project/workspace-agent.md"],
       readTextFile: async () => "---\nmodel: zai:glm\n---\n",
+      togetherKeyReader: { env: {}, platform: "darwin", setTimer: () => () => {}, exec: async () => {
+        throw Object.assign(new Error("item not found"), { code: 44 });
+      } },
       zaiKeyReader: { env, platform: "darwin", setTimer: () => () => {}, exec: async (_file, args) => {
         calls.push(args);
         if (source !== "keychain") throw Object.assign(new Error("fixture"), { code: 44 });
