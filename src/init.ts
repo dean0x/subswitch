@@ -1,10 +1,11 @@
-import { mkdir, open, readFile as fsReadFile, rename as fsRename, unlink as fsUnlink } from "node:fs/promises";
-import { existsSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { mkdir, readFile as fsReadFile } from "node:fs/promises";
+import { existsSync, lstatSync, mkdirSync } from "node:fs";
+import { dirname, join, parse, sep } from "node:path";
 import { z } from "zod";
 import { type Result, ok, err } from "./result.js";
 import { DEFAULT_PORT, DEFAULT_CODEX_AUTH_FILE, expandHome, detectLegacyConfigKeys, MAX_CONFIG_BYTES, readBoundedRegularFile, renderLegacyKeyEntry } from "./config.js";
 import { isPlainObject } from "./plain-object.js";
+import { stagePrivateWrite } from "./private-file.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -108,7 +109,9 @@ export interface InitPrompts {
  * property types include `undefined` implicitly. We bridge with `as unknown` casts
  * at the call sites — this is intentional and locally contained to this factory.
  */
-export const makeClackPrompts = async (): Promise<InitPrompts> => {
+export const makeClackPrompts = async ({ cancelOnEof = false } = {}): Promise<InitPrompts & {
+  password(opts: { readonly message: string }): Promise<string | symbol>;
+}> => {
   const clack = await import("@clack/prompts");
 
   // Typed bridge: relax exactOptionalPropertyTypes at the clack boundary.
@@ -120,17 +123,30 @@ export const makeClackPrompts = async (): Promise<InitPrompts> => {
 
   const callText = clack.text as unknown as (o: unknown) => ReturnType<ClackText>;
   const callSelect = clack.select as unknown as (o: unknown) => ReturnType<ClackSelect>;
+  const withEof = async <T,>(prompt: (signal?: AbortSignal) => Promise<T>): Promise<T> => {
+    if (!cancelOnEof) return prompt();
+    const input = process.stdin;
+    const controller = new AbortController();
+    const end = () => controller.abort();
+    const key = (char: string | undefined) => { if (char === "\x04") end(); };
+    if (input.readableEnded || input.destroyed) end();
+    input.once("end", end);
+    input.on("keypress", key);
+    try { return await prompt(controller.signal); }
+    finally { input.off("end", end); input.off("keypress", key); }
+  };
 
   return {
     intro: (title) => clack.intro(title),
     warn: (message) => clack.log.warn(message),
-    text: (opts) =>
-      callText({
-        message: opts.message,
-        ...(opts.placeholder !== undefined ? { placeholder: opts.placeholder } : {}),
-        ...(opts.initialValue !== undefined ? { initialValue: opts.initialValue } : {}),
-        ...(opts.validate !== undefined ? { validate: opts.validate } : {}),
-      }) as Promise<string | symbol>,
+    text: (opts) => withEof(signal => callText({
+      message: opts.message,
+      ...(signal !== undefined ? { signal } : {}),
+      ...(opts.placeholder !== undefined ? { placeholder: opts.placeholder } : {}),
+      ...(opts.initialValue !== undefined ? { initialValue: opts.initialValue } : {}),
+      ...(opts.validate !== undefined ? { validate: opts.validate } : {}),
+    })),
+    password: (opts) => withEof(signal => clack.password({ ...opts, ...(signal !== undefined ? { signal } : {}) })),
     select: (opts) =>
       callSelect({
         message: opts.message,
@@ -180,7 +196,7 @@ export const settingsPathFor = (target: SettingsTarget, projectDir: string): str
  * Returns the parsed object on success, or a malformed_json error referencing `path`.
  * Shared by planSettingsWrite and planConfigWrite.
  */
-const parseExistingJson = (json: string, path: string): Result<Record<string, unknown>, InitError> => {
+export const parseExistingJson = (json: string, path: string): Result<Record<string, unknown>, InitError> => {
   let parsed: unknown;
   try {
     parsed = JSON.parse(json);
@@ -246,20 +262,8 @@ export const planConfigWrite = (
     existing = parseResult.value;
   }
 
-  // Reject legacy config keys before merging — init runs before loadConfig, so it is the
-  // only repair tool for a user blocked by the legacy-key gate. Writing { ...existing, port }
-  // over a legacy config would preserve the offending keys and leave the user in the same
-  // loop: init reports success, the next `serve` rejects the config identically. (avoids PF-010)
-  const legacyKeys = detectLegacyConfigKeys(existing);
-  if (legacyKeys.length > 0) {
-    return err({
-      kind: "legacy_config",
-      message:
-        `unsupported config keys in ${path} — ` +
-        legacyKeys.map(renderLegacyKeyEntry).join("; ") +
-        `. Edit the file to match subswitch.config.example.json, or delete it and run init again.`,
-    });
-  }
+  const supported = checkSetupConfigKeys(existing, path);
+  if (!supported.ok) return supported;
 
   const merged: Record<string, unknown> = {
     ...existing,
@@ -268,6 +272,16 @@ export const planConfigWrite = (
 
   const content = checkSetupConfigText(`${JSON.stringify(merged, null, 2)}\n`);
   return content.ok ? ok({ path, content: content.value }) : content;
+};
+
+export const checkSetupConfigKeys = (existing: Record<string, unknown>, path: string): Result<void, InitError> => {
+  const legacyKeys = detectLegacyConfigKeys(existing);
+  if (legacyKeys.length === 0) return ok(undefined);
+  return err({
+    kind: "legacy_config",
+    message: `unsupported config keys in ${path} — ` + legacyKeys.map(renderLegacyKeyEntry).join("; ") +
+      `. Edit the file to match subswitch.config.example.json, or delete it and run init again.`,
+  });
 };
 
 /** Refuse a setup input or output that the relay cannot load. */
@@ -288,18 +302,69 @@ export interface InitFsDeps {
   readonly exists: (path: string) => boolean;
 }
 
-export const readSetupConfig = async (deps: InitFsDeps, path: string): Promise<Result<string | null, InitError>> => {
+class SetupConfigSizeError extends Error {}
+
+export const readSetupConfig = async (deps: Pick<InitFsDeps, "readFile">, path: string, fixedErrors = false): Promise<Result<string | null, InitError>> => {
   try {
     const text = await deps.readFile(path, "subswitch-config");
     return text === null ? ok(null) : checkSetupConfigText(text);
   } catch (cause) {
-    return err({ kind: "write_error", message: `cannot read ${path}: ${String(cause)}` });
+    if (fixedErrors && cause instanceof SetupConfigSizeError) {
+      return err({ kind: "invalid_input", message: `Subswitch config exceeds ${MAX_CONFIG_BYTES} bytes` });
+    }
+    return err({ kind: "write_error", message: fixedErrors ? "Cannot read the Subswitch config file." : `cannot read ${path}: ${String(cause)}` });
   }
 };
 
-export const makeRealFsDeps = (): InitFsDeps => ({
+export interface SetupWriteStage {
+  commit(): Promise<Result<void, "write">>;
+  discard(): Promise<void>;
+}
+
+export interface SetupConfigFs extends Pick<InitFsDeps, "readFile"> {
+  stageWrite(path: string, content: string, original: string | null): Promise<Result<SetupWriteStage, "write">>;
+}
+
+// Check one directory at a time before the next lookup can follow a link.
+// In a root-owned sticky folder, another user cannot replace our child folder.
+const checkSetupParents = (path: string, create: boolean): boolean => {
+  const parent = dirname(path);
+  const { root } = parse(parent);
+  if (root === "" || path.length > 4096) return false;
+  const uid = process.getuid?.();
+  let folder = root;
+  for (const name of parent.slice(root.length).split(sep).filter(Boolean)) {
+    if (name === "..") return false;
+    folder = join(folder, name);
+    let stat = lstatSync(folder, { throwIfNoEntry: false });
+    if (stat === undefined) {
+      if (!create) return true;
+      mkdirSync(folder, { mode: 0o700 });
+      stat = lstatSync(folder);
+    }
+    if (!stat.isDirectory()) return false;
+    if (uid !== undefined && ((stat.uid !== 0 && stat.uid !== uid) ||
+      ((stat.mode & 0o022) !== 0 && !(stat.uid === 0 && (stat.mode & 0o1000) !== 0)))) return false;
+  }
+  return true;
+};
+
+const readPrivateSetup = (path: string): string | null => {
+  if (!checkSetupParents(path, false)) throw new Error("unsafe config path");
+  const file = readBoundedRegularFile(path, MAX_CONFIG_BYTES, {
+    noFollow: true, acceptStat: stat => stat.nlink === 1 && (process.getuid?.() ?? stat.uid) === stat.uid,
+  });
+  if (!file.ok) {
+    if (file.error.reason === "size") throw new SetupConfigSizeError();
+    throw new Error("unsafe config file");
+  }
+  return file.value === undefined ? null : new TextDecoder("utf-8", { fatal: true }).decode(file.value);
+};
+
+export const makeRealFsDeps = ({ privateTarget = false } = {}): InitFsDeps & SetupConfigFs => ({
   readFile: async (path, kind): Promise<string | null> => {
     if (kind === "subswitch-config") {
+      if (privateTarget) return readPrivateSetup(path);
       const file = readBoundedRegularFile(path, MAX_CONFIG_BYTES);
       if (!file.ok) throw new Error(file.error.message);
       return file.value?.toString("utf8") ?? null;
@@ -311,28 +376,24 @@ export const makeRealFsDeps = (): InitFsDeps => ({
       throw e;
     }
   },
-  writeFile: async (path: string, content: string): Promise<void> => {
+  writeFile: async (path, content) => {
     await mkdir(dirname(path), { recursive: true });
-    // Atomic write: open an exclusive temp file then rename over the target.
-    // O_EXCL ("wx") fails if the temp path already exists, preventing a
-    // pre-created symlink or file from receiving the config content before the
-    // rename. 0o600 restricts the file to the owner — consistent with the same
-    // fix in src/codex-auth.ts. A crash between open and rename leaves the temp;
-    // the catch block unlinks it. (fixes SEC-03) [F2]
-    const tmp = `${path}.tmp.${process.pid}`;
+    const stage = await stagePrivateWrite(path, content, cause => new Error("cannot stage setup file", { cause }));
+    if (!stage.ok) throw stage.error;
     try {
-      const handle = await open(tmp, "wx", 0o600);
-      try {
-        await handle.writeFile(content, "utf8");
-        await handle.sync();
-      } finally {
-        await handle.close();
-      }
-      await fsRename(tmp, path);
-    } catch (e) {
-      try { await fsUnlink(tmp); } catch { /* ignore cleanup error */ }
-      throw e;
-    }
+      const result = stage.value.publish();
+      if (!result.ok) throw result.error;
+    } finally { await stage.value.discard(); }
+  },
+  async stageWrite(path, content, original) {
+    const failure = () => "write" as const;
+    try {
+      if (!privateTarget || !checkSetupParents(path, true) || readPrivateSetup(path) !== original) return err(failure());
+      const stage = await stagePrivateWrite(path, content, failure);
+      if (!stage.ok) return stage;
+      // Run the last target check in the same turn as the rename.
+      return ok({ commit: async () => stage.value.publish(() => readPrivateSetup(path) === original), discard: stage.value.discard });
+    } catch { return err(failure()); }
   },
   exists: (path: string): boolean => existsSync(path),
 });

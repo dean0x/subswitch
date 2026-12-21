@@ -545,13 +545,19 @@ it("G5 Cursor control catches a Claude Code override", () => {
   assert.equal(liveCheckHasOverride("env.ANTHROPIC_BASE_URL = base;"), true);
 });
 
-it("does not use a shell for the API key Keychain read", () => {
-  const reader = readSrc("api-key-reader.ts");
-  const factory = readSrc("server.ts");
-  for (const source of [reader, factory]) {
+it("does not use a shell for the API key Keychain read or write", () => {
+  const store = readSrc("api-key-store.ts");
+  assert.doesNotMatch(store, CHILD_PROCESS_MODULE);
+  for (const source of [readSrc("api-key-reader.ts"), store, readSrc("server.ts")]) {
     assert.doesNotMatch(source, /import\s*\{[^}]*\bexec\b[^}]*\}\s*from\s*["']node:child_process["']/);
     assert.doesNotMatch(source, /\bshell\s*:/);
   }
+});
+
+it("uses the shared lazy masked prompt and does not name a key or network transport in login", () => {
+  assert.doesNotMatch(readSrc("login.ts"), /SUBSWITCH_ZAI_API_KEY|\bfetch\s*\(|node:(?:http|https|http2|net|tls)\b/);
+  assert.match(readSrc("init.ts"), /const clack = await import\("@clack\/prompts"\);[\s\S]*?password: \(opts\) => withEof\(signal => clack\.password\(/);
+  assert.match(readSrc("cli.ts"), /prompts: \(\) => makeClackPrompts\(\{ cancelOnEof: true \}\)/);
 });
 
 // G7: wire Gemini's live reader and transport only at the composition root.

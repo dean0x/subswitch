@@ -15,7 +15,8 @@ import { createCursorRunner, prepareCursorFolders, resolveCursorBinary, type Cur
 import { CursorUsageRecorder } from "./cursor-usage.js";
 import { prepareCursorWorkspaces } from "./cursor-workspace.js";
 import { subswitchStateDir } from "./routing/state-dir.js";
-import { apiKeyEnvPresence, createApiKeyReader, type ApiKeyReaderDeps } from "./api-key-reader.js";
+import { apiKeyEnvPresence, createApiKeyReader, type ApiKeyReaderDeps, type ApiKeySpec } from "./api-key-reader.js";
+import { storeKeychainKey, type KeychainWriteExec } from "./api-key-store.js";
 import { KEY_PROVIDER_IDS, PROVIDER_KEY_SPECS, type KeyProviderId } from "./api-key-specs.js";
 import { createTogetherAuth, createTogetherKeyReader, type TogetherKeyReaderDeps } from "./together-auth.js";
 import { createTogetherHandler } from "./together-handler.js";
@@ -218,6 +219,25 @@ export const liveApiKeyReaderDeps = (env: Readonly<NodeJS.ProcessEnv> = process.
   const exec = promisify(execFile);
   return mapKeyProviders(() => ({ env, platform: process.platform, exec, setTimer: scheduleTimer }));
 };
+
+const execKeychainWrite: KeychainWriteExec = (file, args, options, input) => new Promise((resolve, reject) => {
+  // execFile starts no shell. Drop the callback output, including error details.
+  const child = execFile(file, args, options, error => error === null ? resolve() : reject(new Error("Keychain write failed")));
+  if (child.stdin === null) { reject(new Error("Keychain stdin is unavailable")); return; }
+  child.stdin.once("error", () => reject(new Error("Keychain stdin write failed")));
+  child.stdin.end(input);
+});
+
+export const liveLoginKeychainDeps = (home: string) => ({
+  store: (key: string, spec: ApiKeySpec) => storeKeychainKey(spec, key, execKeychainWrite, home),
+  async readBack(spec: ApiKeySpec): Promise<string | undefined> {
+    // A fresh reader checks the stored item, even if the shell has an override.
+    const result = await createApiKeyReader(spec, {
+      env: { HOME: home }, platform: process.platform, setTimer: scheduleTimer, exec: promisify(execFile),
+    }).readKey(new AbortController().signal);
+    return result.ok ? result.value.key : undefined;
+  },
+});
 
 /** The Kimi CLI sign-in file store, the network and the clock. Calling it reads nothing. */
 export const liveKimiStoreDeps = (): KimiStoreDeps => ({

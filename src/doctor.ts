@@ -25,7 +25,7 @@ import { apiKeyEnvPresence, apiKeyHintFor, createApiKeyReader, type ApiKeyReader
 import type { KeyProvider, KeyProviderId } from "./api-key-specs.js";
 import { createTogetherKeyReader } from "./together-auth.js";
 import { ZAI_KEY_HINT, ZAI_KEY_SPEC } from "./zai-auth.js";
-import { ZAI_OPT_IN_HINT, ZAI_TERMS_NOTICE } from "./zai-constants.js";
+import { ZAI_LOGIN_COMMAND, ZAI_TERMS_NOTICE } from "./zai-constants.js";
 import { checkAgentModels } from "./agent-scan.js";
 import { redactCredentials } from "./errors.js";
 import { kimiErrorCodeOf, toKimiProxyError, type KimiErrorCode } from "./kimi-errors.js";
@@ -598,7 +598,7 @@ export const runDoctor = async (
     switch (inspection.kind) {
       case "not-opted-in": return {
         lines: [row(`${id} auth:`, pc.dim(id === "gemini" ? "not configured" : "not turned on") +
-          (id === "zai" ? ` (${ZAI_OPT_IN_HINT})` :
+          (id === "zai" ? ` (run ${ZAI_LOGIN_COMMAND})` :
             ` (add a "providers.${id}" block to the user configuration or to a file selected with SUBSWITCH_CONFIG)`))],
         failed: false, credentialUsable: false,
       };

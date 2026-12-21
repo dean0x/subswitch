@@ -1376,6 +1376,8 @@ export interface LoadConfigOptions {
   readonly cwd?: string;
   /** When false, use only the user or explicit config port, then the built-in default. */
   readonly allowProjectPort?: boolean;
+  /** Select only the user or explicit path, for commands that never write a project config. */
+  readonly userOnly?: boolean;
 }
 
 /**
@@ -1410,6 +1412,7 @@ export function resolveConfigCandidates(options: LoadConfigOptions = {}): Config
     return { kind: "explicit", paths: [expandHome(explicit)] };
   }
   const project = join(options.cwd ?? process.cwd(), "subswitch.config.json");
+  if (options.userOnly) return { kind: "user", paths: [userConfigPath(env, options.homeDir)] };
   if (options.globalConfigPath === false) return { kind: "project", paths: [project] };
   const user = options.globalConfigPath ?? userConfigPath(env, options.homeDir);
   if (user === project) return { kind: "user", paths: [user] };

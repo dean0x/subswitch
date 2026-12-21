@@ -378,6 +378,8 @@ Commands:
   doctor    Check config, subscription auth, and network reachability
             --json   Report local provider sign-in as JSON. Do not use with --client.
   init      Interactive setup — wires the selected client(s)
+  login zai [--accept-terms]
+            Turn on a provider and set up its sign-in
   models    Show effective alias table (registry × aliases)
             --json   Output model registry as JSON (no color, no TTY check)
             --schema-version 3 --client <client> --json   Common route discovery

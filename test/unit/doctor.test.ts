@@ -1276,6 +1276,7 @@ it("checks Z.ai presence and TLS only when the plan is on", async () => {
       ? /zai auth:\s+UNAVAILABLE .*subswitch login zai/ : new RegExp(`zai auth:\\s+OK \\(${source}\\)`);
     assert.match(output, expected);
     const authText = (provider: string) => lines.find(line => line.includes(`${provider} auth:`))?.split("auth:")[1]?.trim();
+    if (!active) assert.equal(authText("zai"), "not turned on (run `subswitch login zai`)");
     assert.equal(authText("together"), 'unconfigured (Set TOGETHER_API_KEY or add the macOS Keychain item "Subswitch Together API key".)');
     assert.equal(authText("kimi"), 'not turned on (add a "providers.kimi" block to the user configuration or to a file selected with SUBSWITCH_CONFIG)');
     assert.deepEqual(calls, source === "keychain" || source === "missing" ?

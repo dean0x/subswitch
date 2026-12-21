@@ -5,8 +5,8 @@ import type { ProviderId } from "./models.js";
 import type { ProviderAuth } from "./provider-auth.js";
 import { err, ok, type Result } from "./result.js";
 
-const SECURITY_PATH = "/usr/bin/security";
-const KEYCHAIN_TIMEOUT_MS = 10_000;
+export const API_KEYCHAIN_PATH = "/usr/bin/security";
+export const API_KEYCHAIN_TIMEOUT_MS = 10_000;
 const KEYCHAIN_MAX_BYTES = 8 * 1024;
 
 export interface ApiKeySpec {
@@ -16,7 +16,7 @@ export interface ApiKeySpec {
   readonly label: string;
 }
 
-interface KeychainExecOptions {
+export interface KeychainExecOptions {
   readonly env: { readonly HOME?: string };
   readonly timeout: number;
   readonly maxBuffer: number;
@@ -60,6 +60,14 @@ export const apiKeyEnvPresence = (env: Readonly<NodeJS.ProcessEnv>, spec: ApiKey
   return parseKey(raw, "env").ok ? "present" : "unknown";
 };
 
+export const isApiKeyFormat = (key: string): boolean => parseKey(key, "keychain").ok;
+
+export const apiKeychainExecOptions = (home: string | undefined, signal: AbortSignal): KeychainExecOptions => ({
+  env: home === undefined ? {} : { HOME: home },
+  timeout: API_KEYCHAIN_TIMEOUT_MS, maxBuffer: KEYCHAIN_MAX_BYTES,
+  encoding: "utf8", killSignal: "SIGKILL", signal,
+});
+
 const runKeychain = async (
   spec: ApiKeySpec, deps: ApiKeyReaderDeps, readValue: boolean, caller?: AbortSignal,
 ): Promise<Result<string, KeychainReadError>> => {
@@ -68,16 +76,9 @@ const runKeychain = async (
   if (readValue) args.push("-w");
   const deadline = new AbortController();
   const signal = caller === undefined ? deadline.signal : AbortSignal.any([deadline.signal, caller]);
-  const cancelTimer = deps.setTimer(() => deadline.abort(), KEYCHAIN_TIMEOUT_MS);
+  const cancelTimer = deps.setTimer(() => deadline.abort(), API_KEYCHAIN_TIMEOUT_MS);
   try {
-    const { stdout } = await abortable(deps.exec(SECURITY_PATH, args, {
-      env: deps.env.HOME === undefined ? {} : { HOME: deps.env.HOME },
-      timeout: KEYCHAIN_TIMEOUT_MS,
-      maxBuffer: KEYCHAIN_MAX_BYTES,
-      encoding: "utf8",
-      killSignal: "SIGKILL",
-      signal,
-    }), signal);
+    const { stdout } = await abortable(deps.exec(API_KEYCHAIN_PATH, args, apiKeychainExecOptions(deps.env.HOME, signal)), signal);
     if (signal.aborted) return err(deadline.signal.aborted ? "timeout" : "exec_failed");
     if (!readValue && Buffer.byteLength(stdout, "utf8") > KEYCHAIN_MAX_BYTES) return err("output_too_large");
     return ok(stdout);

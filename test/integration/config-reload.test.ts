@@ -336,7 +336,7 @@ test("reloads the Z.ai block but keeps the loaded key until restart", async t =>
     }) satisfies typeof fetch,
   } } };
   const relay = await watched(t, files.source, options);
-  const off = "Z.ai is not turned on. Run subswitch login zai to turn it on.";
+  const off = "Z.ai is not turned on. Run `subswitch login zai`.";
   const model = "zai:glm-5.4";
   await expectError(await post(relay.url, model), 400, off);
   assert.equal(keyReads, 0);

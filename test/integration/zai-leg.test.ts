@@ -84,7 +84,7 @@ for (const block of [undefined, { enabled: false }]) {
     for (const path of ["/v1/messages", "/v1/messages/count_tokens"]) {
       const response = await rig.send(request(), path);
       assert.equal(response.status, 400);
-      assert.match(await response.text(), /Z\.ai is not turned on\. Run subswitch login zai to turn it on\./);
+      assert.match(await response.text(), /Z\.ai is not turned on\. Run `subswitch login zai`\./);
     }
     assert.deepEqual(rig.reads, []);
     assert.deepEqual(rig.calls, []);

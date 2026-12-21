@@ -9,7 +9,8 @@ import { createColors } from "picocolors";
 import { type Config, type LoadConfigResult, aliasesByProvider, directRequestable, enumerateDestinations, loadConfig, providerState, resolveConfigCandidates, DEFAULT_PORT } from "./config.js";
 import { prepareConfigReload, type ConfigReloadSource, type PreparedConfigReload } from "./config-reload.js";
 import { cursorPolicy, formatServeProviderBanner, formatRedirectBanner, modelProviderRows, modelRedirectRows, serveTermsNotice } from "./cli-report.js";
-import { liveApiKeyReaderDeps, liveCursorCommandDeps, liveDoctorJsonDeps, liveGeminiDeps, liveKimiStoreDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
+import { liveApiKeyReaderDeps, liveCursorCommandDeps, liveDoctorJsonDeps, liveGeminiDeps, liveKimiStoreDeps, liveLoginKeychainDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
+import { loginUsage, parseLogin, runLogin } from "./login.js";
 import { CURSOR_ERRORS } from "./cursor-errors.js";
 import { CURSOR_MODEL_QUALIFIER, cursorBilling, cursorBillingState } from "./cursor-models.js";
 import { readCursorModels } from "./cursor-runner.js";
@@ -38,7 +39,7 @@ import { detachRelay } from "./relay-detach.js";
 import { runLaunchctl, spawnHandoverChild, spawnRelay } from "./relay-exec.js";
 import { createRelayHandover, handoverNow, recoverHandover, stageHandoverPublication, startRelayDrain,
   takeOverRelay } from "./relay-handover.js";
-import { checkServiceParents, installService, loadServiceConfig, uninstallService, type ServiceDeps } from "./relay-service.js";
+import { checkServiceParents, installedServiceConfigPath, installService, loadServiceConfig, uninstallService, type ServiceDeps } from "./relay-service.js";
 import { createRelayLogger, truncateLaunchdStderr, writeDrainDeadlineLineSync, writeFatalLineSync, writeStopLineSync, type RelayLogMode, type RelayStopFields } from "./relay-log.js";
 import { classifyRelay, createRelayNonce, ensureRelayFolder, publishRelayRecord, readHandoverRequest, readRelayRecord,
   readRelayRecordForOwner, readStopRequest, relayFolder, removeOwnRelayRecord, requestLoopbackHealth, STOP_REQUEST_MAX_AGE_MS } from "./relay-record.js";
@@ -85,6 +86,8 @@ Commands:
   doctor    Check config, subscription auth, and network reachability
             --json   Report local provider sign-in as JSON. Do not use with --client.
   init      Interactive setup — wires the selected client(s)
+${loginUsage().map(line => `  ${line.slice("subswitch ".length)}`).join("\n")}
+            Turn on a provider and set up its sign-in
   models    Show effective alias table (registry × aliases)
             --json   Output model registry as JSON (no color, no TTY check)
             --schema-version 3 --client <client> --json   Common route discovery
@@ -161,6 +164,7 @@ type CliCommand =
   | { readonly kind: "doctor"; readonly client: Client; readonly json: boolean }
   | { readonly kind: "models"; readonly json: boolean; readonly client: Client; readonly schemaVersion?: 3 | 4 }
   | { readonly kind: "limits"; readonly json: boolean; readonly port?: string }
+  | { readonly kind: "login"; readonly command: Parameters<typeof runLogin>[0] }
   | { readonly kind: "run-action"; readonly client: ClientId; readonly native: string[]; readonly conversation?: string }
   | { readonly kind: "init"; readonly yes: boolean; readonly dryRun: boolean; readonly flags: InitFlags; readonly client: Client };
 
@@ -181,6 +185,11 @@ const INIT_FLAGS = new Set(["yes", "dry-run", "port", "settings-target", "client
  * callers pass it to fail() which adds the prefix). [A3.18/A3.19/A3.21]
  */
 const parseCliArgs = (argv: string[]): { ok: true; value: CliCommand } | { ok: false; error: { message: string } } => {
+  if (argv[0] === "login") {
+    const parsed = parseLogin(argv.slice(1));
+    return parsed.ok ? { ok: true, value: { kind: "login", command: parsed.value } }
+      : { ok: false, error: { message: parsed.error } };
+  }
   try {
     if (argv[0] === "run-action") {
       const boundary = argv.indexOf("--");
@@ -859,6 +868,19 @@ const main = async (): Promise<void> => {
     case "init":
       await runInit(command);
       return;
+
+    case "login": {
+      const home = homedir();
+      const uid = process.getuid?.();
+      process.exitCode = await runLogin(command.command, {
+        ...liveLoginKeychainDeps(home), cwd: process.cwd(), platform: process.platform, env: process.env,
+        isTTY: process.stdin.isTTY === true && process.stdout.isTTY === true,
+        prompts: () => makeClackPrompts({ cancelOnEof: true }), fs: makeRealFsDeps({ privateTarget: true }), write: out,
+        validateConfig: config => vetConfig(config, noopLogger).ok,
+        serviceConfigPath: () => process.platform === "darwin" && uid !== undefined ? installedServiceConfigPath(home, uid) : undefined,
+      });
+      return;
+    }
 
     case "serve": {
       const managedBy = process.env["SUBSWITCH_MANAGED_BY"];

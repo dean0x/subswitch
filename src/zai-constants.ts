@@ -3,5 +3,8 @@ export const ZAI_REGION_TABLE = {
   international: { apiHost: "api.z.ai", baseUrl: "https://api.z.ai/api/anthropic" },
 } as const;
 export const ZAI_TERMS_URL = "https://docs.z.ai/legal-agreement/subscription-terms";
-export const ZAI_TERMS_NOTICE = `Z.ai can restrict your Coding Plan benefits if you use Subswitch. See ${ZAI_TERMS_URL}.`;
-export const ZAI_OPT_IN_HINT = "Run subswitch login zai to turn it on.";
+export const ZAI_TERMS_NOTICE = "GLM Coding Plan quota is for officially supported tools. " +
+  "Subswitch is a local relay that the terms do not name. Z.ai can restrict your Coding Plan benefits or ban your account. " +
+  `Subswitch does not hide itself. See section 4.2: ${ZAI_TERMS_URL}.`;
+export const ZAI_LOGIN_COMMAND = "`subswitch login zai`";
+export const ZAI_OPT_IN_HINT = `Run ${ZAI_LOGIN_COMMAND}.`;
