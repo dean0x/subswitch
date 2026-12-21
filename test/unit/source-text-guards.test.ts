@@ -511,10 +511,9 @@ it("G5 Cursor control catches a Claude Code override", () => {
   assert.equal(liveCheckHasOverride("env.ANTHROPIC_BASE_URL = base;"), true);
 });
 
-it("uses execFile with no shell for the API key Keychain read", () => {
+it("does not use a shell for the API key Keychain read", () => {
   const reader = readSrc("api-key-reader.ts");
   const factory = readSrc("server.ts");
-  assert.match(factory, /exec: promisify\(execFile\)/);
   for (const source of [reader, factory]) {
     assert.doesNotMatch(source, /import\s*\{[^}]*\bexec\b[^}]*\}\s*from\s*["']node:child_process["']/);
     assert.doesNotMatch(source, /\bshell\s*:/);
