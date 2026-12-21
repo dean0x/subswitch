@@ -47,6 +47,24 @@ it("projects a verdict from the show tools and trained context at every proven t
   }
 });
 
+it("takes vision and thinking only from a valid show reply, not tags or projector data", () => {
+  const [candidate] = valueOf(tags([{ ...row, capabilities: ["tools", "vision", "thinking"] }])).rows;
+  assert.equal(candidate?.kind, "show");
+  const neither = { vision: false, thinking: false };
+  const both = { ...show, capabilities: ["tools", "thinking", "vision"] };
+  for (const [body, expected] of [
+    [{ ...show, projector_info: {} }, neither],
+    [{ ...show, capabilities: ["tools", "vision"] }, { vision: true, thinking: false }],
+    [{ ...show, capabilities: ["thinking", "tools"] }, { vision: false, thinking: true }],
+    [both, { vision: true, thinking: true }],
+    [{ ...both, extra: true }, neither],
+    [{ ...both, remote_model: "" }, neither],
+  ] as const) {
+    assert.deepEqual(projectOllamaShowEvidence(candidate, 200, json(body)).capabilities, expected);
+  }
+  assert.deepEqual(projectOllamaShowEvidence(candidate, 403, json(both)).capabilities, neither);
+});
+
 it("keeps the explicit tags runner in both the show request and evidence", () => {
   const candidate = showWork();
   assert.deepEqual(candidate.request, { model: "llama3:latest", runner: "llamacpp" });
@@ -113,6 +131,15 @@ it("counts unreadable and digest-reference names without retaining them", () => 
 it("refuses duplicate canonical names even when the duplicate has no valid digest", () => {
   const reply = valueOf(tags([row, { ...row, name: "llama3", model: "llama3", digest: false }]));
   assert.deepEqual(reply.rows.map(({ verdict }) => verdict), [blocked("ambiguous_name"), blocked("ambiguous_name")]);
+});
+
+it("does not schedule a show when Ollama can resolve a second row to the same name", () => {
+  for (const name of ["LLaMa3:LATEST", "library/llama3", "registry.ollama.ai/Library/llama3:latest"]) {
+    const reply = valueOf(tags([row, { ...row, name, model: name, remote_host: "" }]));
+    assert.deepEqual(reply.rows.map(({ verdict }) => verdict), [blocked("ambiguous_name"), blocked("ambiguous_name")]);
+  }
+  const name = "team/llama3";
+  assert.deepEqual(valueOf(tags([row, { ...row, name, model: name }])).rows.map(({ kind }) => kind), ["show", "show"]);
 });
 
 it("refuses conflicting name fields and any other row that shares either name", () => {

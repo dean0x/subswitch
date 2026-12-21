@@ -4,6 +4,7 @@ import { PassThrough, Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { it } from "node:test";
 import { aggregateFrames } from "../../src/codex-response.js";
+import { proxyErrorToAnthropic } from "../../src/errors.js";
 import {
   createOllamaNdjsonTranslator, createOllamaThinkingCache, validateOllamaChunk,
   type OllamaStreamOptions,
@@ -24,11 +25,12 @@ const toolDone = () => done("stop", { message: tools(call("call_abc12345")) });
 const thought = (thinking: string) => chunk("", { message: { role: "assistant", content: "", thinking } });
 
 async function translate(parts: readonly Buffer[], options: Partial<OllamaStreamOptions> = {}) {
-  const { parser, translator, diagnostics } = createOllamaNdjsonTranslator({ ...defaults, ...options });
+  const { parser, translator, diagnostics, wrapAggregate } = createOllamaNdjsonTranslator({ ...defaults, ...options });
   const frames: string[] = [];
   await pipeline(Readable.from(parts), parser, translator,
     async (source) => { for await (const frame of source) frames.push(String(frame)); });
-  return { frames, events: frames.map(decode), ...diagnostics() };
+  const aggregate = wrapAggregate((input) => aggregateFrames(input, "kimi"));
+  return { frames, events: frames.map(decode), aggregate, ...diagnostics() };
 }
 
 function decode(frame: string): Record<string, unknown> {
@@ -45,7 +47,7 @@ const streamError = { type: "error", error: { type: "api_error", message: "Ollam
 it("maps split UTF-8 lines to ordered events and deltas with final usage", async () => {
   const raw = Buffer.from(`${JSON.stringify(chunk("Hi 🌿"))}\r\n${JSON.stringify(chunk("!"))}\n`);
   const split = raw.indexOf(Buffer.from("🌿")) + 1;
-  const { events, frames } = await translate([raw.subarray(0, split), raw.subarray(split),
+  const { events, frames, aggregate: collect } = await translate([raw.subarray(0, split), raw.subarray(split),
     line(done("stop", { prompt_eval_count: 23, prompt_eval_cached_count: 8, eval_count: 5 }))]);
   assert.deepEqual(events, [
     { type: "message_start", message: { id: "msg_fixture", type: "message", role: "assistant", model: defaults.model,
@@ -57,7 +59,7 @@ it("maps split UTF-8 lines to ordered events and deltas with final usage", async
     { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { input_tokens: 23, output_tokens: 5 } },
     { type: "message_stop" },
   ]);
-  const aggregate = aggregateFrames(frames, "kimi");
+  const aggregate = collect(frames);
   assert.ok(aggregate.ok && aggregate.value.kind === "message");
   assert.deepEqual(aggregate.value.message["content"], [{ type: "text", text: "Hi 🌿!" }]);
 });
@@ -95,9 +97,36 @@ for (const [name, args] of [["a string", "{}"], ["an array", []], ["null", null]
   });
 }
 
+it("rejects malformed chat fields before any content from the chunk goes out", async () => {
+  for (const name of ["", "bad name", "x".repeat(65)]) {
+    const invalidCall = { ...call("call_test"), function: { ...call("call_test").function, name } };
+    const value = done("stop", { message: tools(call("call_ok"), invalidCall) });
+    assert.deepEqual((await translate([line(value)])).events, [badReply]);
+  }
+  for (const value of [
+    chunk("private", { message: { role: "user", content: "private" } }),
+    chunk("private", { done_reason: "stop" }),
+    done("stop", { eval_count: -1 }), done("stop", { prompt_eval_count: Number.MAX_SAFE_INTEGER + 1 }),
+  ]) {
+    assert.deepEqual(validateOllamaChunk(line(value), version), { ok: false, error: { code: "bad_reply" } });
+  }
+});
+
 it("rejects a chunk that exceeds the block count before it emits a block", async () => {
-  const { events } = await translate([line(done("stop", { message: tools(...Array.from({ length: 1024 }, () => call(undefined))) }))]);
-  assert.deepEqual(events, [badReply]);
+  for (const count of [1024, 1025]) {
+    const message = tools(...Array.from({ length: count }, () => call(undefined)));
+    const bytes = line(done("stop", { message }));
+    assert.deepEqual(validateOllamaChunk(bytes, version), { ok: false, error: { code: "bad_reply" } });
+    assert.deepEqual((await translate([bytes])).events, [badReply]);
+  }
+});
+
+it("counts blocks across chunks and never emits part of the first excess chunk", async () => {
+  const first = line(chunk("", { message: tools(...Array.from({ length: 1023 }, () => call(undefined))) }));
+  const { events } = await translate([first, line(chunk("excess")), line(done())]);
+  assert.equal(events.filter((event) => event["type"] === "content_block_start").length, 1024);
+  assert.deepEqual(events.at(-1), badReply);
+  assert.ok(!events.some((event) => event["type"] === "message_stop"));
 });
 
 for (const [reason, expected, warnings] of [
@@ -128,12 +157,12 @@ it("returns the first-line error as a fixed table code without the upstream text
 });
 
 it("emits one fixed error on a midstream error and ignores later lines", async () => {
-  const { events, frames } = await translate([line(chunk("first")), Buffer.concat([
+  const { events, frames, aggregate } = await translate([line(chunk("first")), Buffer.concat([
     line({ error: "private server text" }), line(toolDone()),
   ])]);
   assert.deepEqual(events.slice(3), [streamError]);
   assert.ok(!frames.join("").includes("private server text"));
-  assert.deepEqual(aggregateFrames(frames, "kimi"), { ok: true, value: {
+  assert.deepEqual(aggregate(frames), { ok: true, value: {
     kind: "error", errorType: "api_error", message: "Ollama stopped with an error during the reply.",
   } });
 });
@@ -224,6 +253,36 @@ for (const mode of ["stream", "aggregate"] as const) {
     assert.deepEqual(diagnostics().failure, { code: "cloud_refused" });
   });
 }
+
+it("ends the runner input separately and returns the aggregate 400 even if the upstream resets", { timeout: 1000 }, async () => {
+  const upstream = new PassThrough();
+  const body = new PassThrough();
+  upstream.pipe(body);
+  const reset = once(upstream, "error");
+  const failures: string[] = [];
+  const { parser, translator, wrapAggregate } = createOllamaNdjsonTranslator({
+    ...defaults, mode: "aggregate",
+    onFailure: ({ code }) => {
+      failures.push(code);
+      upstream.unpipe(body);
+      body.end();
+      upstream.destroy(new Error("reset"));
+    },
+  });
+  const aggregate = wrapAggregate(() => assert.fail("a cloud refusal must not use the normal frame collector"));
+  const frames: string[] = [];
+  const output = pipeline(body, parser, translator,
+    async (source) => { for await (const frame of source) frames.push(String(frame)); });
+  upstream.write(line(chunk("first")));
+  upstream.write(line(chunk("private", { remote_host: null })));
+  await Promise.all([output, reset]);
+  assert.deepEqual(failures, ["cloud_refused"]);
+  assert.equal(frames.length, 3);
+  const result = aggregate(frames);
+  assert.ok(!result.ok);
+  assert.deepEqual(proxyErrorToAnthropic(result.error), { status: 400, type: "invalid_request_error" });
+  assert.equal(result.error.message, cloudReply.error.message);
+});
 
 it("keeps unsigned thinking only for the same replay scope after a clean stop", async () => {
   const cache = createOllamaThinkingCache();

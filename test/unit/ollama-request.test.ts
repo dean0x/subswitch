@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { it } from "node:test";
+import { parseOllamaTagsReply, projectOllamaShowEvidence } from "../../src/ollama-discovery.js";
 import { renderOllamaError } from "../../src/ollama-errors.js";
 import type { OllamaModelEvidence } from "../../src/ollama-models.js";
 import { buildOllamaChat, checkOllamaPrompt, parseOllamaRequest } from "../../src/ollama-request.js";
 import { createOllamaThinkingCache } from "../../src/ollama-stream.js";
 import type { Result } from "../../src/result.js";
+import { ollamaShowReply, ollamaTagsRow } from "../fixtures/ollama-replies.js";
 
 const WINDOW = 32 * 1024 * 1024;
 const MIB = 1024 * 1024;
@@ -116,6 +118,30 @@ it("does not build chat for the wrong model or an unproven runner", () => {
   for (const model of [{ ...evidence, runner: undefined }, { ...evidence, key: { ...evidence.key, canonicalName: "other:latest" } }]) {
     assert.deepEqual(buildOllamaChat(request, model, caps), { ok: false, error: "model_unverified" });
   }
+});
+
+it("keeps fresh model refusals distinct from an unsupported request", () => {
+  const request = value(parse());
+  for (const [facts, error] of [
+    [{ locality: "remote" }, "cloud_refused"], [{ hasUnverifiedKeys: true }, "model_unverified"],
+    [{ trainedContext: undefined }, "model_unverified"], [{ trainedContext: 8192 }, "model_unsupported"],
+    [{ hasTools: false }, "model_unsupported"],
+  ] as const) {
+    assert.deepEqual(buildOllamaChat(request, { ...evidence, ...facts }, caps), { ok: false, error });
+  }
+});
+
+it("maps the runner and capabilities from a checked show without a second parse", () => {
+  const tags = JSON.stringify({ models: [ollamaTagsRow] });
+  const [work] = value(parseOllamaTagsReply(tags, "127.0.0.1:11434", "0.40.23")).rows;
+  assert.equal(work?.kind, "show");
+  const reply = JSON.stringify({ ...ollamaShowReply, capabilities: ["tools", "vision", "thinking"] });
+  const checked = projectOllamaShowEvidence(work, 200, reply);
+  const request = value(parse({ model: "ollama:llama3", thinking: { type: "adaptive" }, messages: [user([image()])] }));
+  const { body } = value(buildOllamaChat(request, checked.evidence, checked.capabilities));
+  assert.equal(body.runner, work.request.runner);
+  assert.equal(body.think, true);
+  assert.deepEqual(body.messages, [{ role: "user", content: "", images: ["YWJjZA=="] }]);
 });
 
 it("maps user base64 data only after the verified model shows vision support", () => {
@@ -247,6 +273,9 @@ const refusalCases: ReadonlyArray<readonly [string, Record<string, unknown>, Par
   ["a document block", { messages: [user([{ type: "document" }])] }, "content_unsupported"],
   ["an unknown message block", { messages: [user([unsupportedBlock])] }, "content_unsupported"],
   ["a URL image", { messages: [user([urlImage])] }, "image_url"],
+  ["a URL image in a result", { messages: historyWith(result("call_a", [urlImage])) }, "image_url"],
+  ["bad image data in a result", { messages: historyWith(result("call_a", [image("x")])) }, "request_invalid"],
+  ["a result image with no source", { messages: historyWith(result("call_a", [{ type: "image" }])) }, "request_invalid"],
   ["invalid base64 padding", { messages: [user([image("abcde===")])] }, "request_invalid"],
   ["invalid base64 length", { messages: [user([image("x")])] }, "request_invalid"],
   ["empty base64 data", { messages: [user([image("")])] }, "request_invalid"],

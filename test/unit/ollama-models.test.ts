@@ -39,6 +39,16 @@ it("refuses malformed IDs and IDs that exceed the limit after canonicalization",
   }
 });
 
+it("applies the 80-byte part limit to the namespace, model and tag, not the host", () => {
+  const part = "m".repeat(80);
+  for (const input of [part, `${part}/x`, `x:${part}`, `${part}a/ns/x`]) {
+    assert.ok(parseOllamaModelId(input).ok, input);
+  }
+  for (const input of [`${part}a`, `${part}a/x`, `x:${part}a`]) {
+    assert.deepEqual(parseOllamaModelId(input), { ok: false, error: "invalid_id" }, input);
+  }
+});
+
 it("checks only the trimmed tag for cloud forms and the local selector", () => {
   for (const name of [...vectors.cloud.refuse, "ns/x: LoCaL \t", "x: CLOUD "]) {
     assert.equal(isOllamaCloudName(name), true, name);

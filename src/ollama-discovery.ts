@@ -2,7 +2,7 @@ import { Buffer } from "node:buffer";
 import { z } from "zod";
 import { parseOllamaAddress } from "./ollama-address.js";
 import {
-  isOllamaCloudName, ollamaModelRoutability, ollamaTagsDigestSchema, ollamaTagsReplySchema,
+  isOllamaCloudName, ollamaLookupName, ollamaModelRoutability, ollamaTagsDigestSchema, ollamaTagsReplySchema,
   ollamaVersionReplySchema, parseOllamaModelId, parseOllamaVersion, selectOllamaRuleSet,
 } from "./ollama-models.js";
 import type {
@@ -32,9 +32,16 @@ export interface OllamaShowWork {
   readonly verdict: Blocked<"model_pending">;
 }
 
+/** Chat needs these flags from the fresh show reply, not from tags or a snapshot. */
+export interface OllamaShowCapabilities {
+  readonly vision: boolean;
+  readonly thinking: boolean;
+}
+
 export interface OllamaCheckedModel {
   readonly kind: "checked";
   readonly evidence: OllamaModelEvidence;
+  readonly capabilities: OllamaShowCapabilities;
   readonly verdict: Routable | Blocked<OllamaNotRoutable>;
 }
 
@@ -70,10 +77,11 @@ function blocked<Reason>(reason: Reason): Blocked<Reason> {
   return { routable: false, reason };
 }
 
-function checked(evidence: OllamaModelEvidence): OllamaCheckedModel {
+function checked(evidence: OllamaModelEvidence, capabilities: readonly string[] = []): OllamaCheckedModel {
   const verdict = ollamaModelRoutability(evidence);
   return {
     kind: "checked", evidence,
+    capabilities: { vision: capabilities.includes("vision"), thinking: capabilities.includes("thinking") },
     verdict: verdict.ok ? { routable: true, numCtx: verdict.value.numCtx } : blocked(verdict.error),
   };
 }
@@ -108,7 +116,7 @@ function projectTag(
   address: string, serverVersion: string, rules: OllamaRuleSet | undefined,
 ): TagsRow {
   if (!name.ok || !model.ok) return { kind: "skipped", verdict: blocked("invalid_id") };
-  if (name.value !== model.value || ownValue(row, "name") !== ownValue(row, "model") || counts.get(name.value) !== 1) {
+  if (ownValue(row, "name") !== ownValue(row, "model") || counts.get(ollamaLookupName(name.value)) !== 1) {
     return { kind: "skipped", verdict: blocked("ambiguous_name") };
   }
   const digest = ollamaTagsDigestSchema.safeParse(ownValue(row, "digest"));
@@ -143,10 +151,10 @@ export function parseOllamaTagsReply(body: string, address: string, serverVersio
   const tagsWithNames = tags.data.models.map(readTagNames);
   const counts = new Map<string, number>();
   for (const { name, model } of tagsWithNames) {
-    if (name.ok) counts.set(name.value, (counts.get(name.value) ?? 0) + 1);
-    if (model.ok && (!name.ok || model.value !== name.value)) {
-      counts.set(model.value, (counts.get(model.value) ?? 0) + 1);
-    }
+    const keys = new Set<string>();
+    if (name.ok) keys.add(ollamaLookupName(name.value));
+    if (model.ok) keys.add(ollamaLookupName(model.value));
+    for (const key of keys) counts.set(key, (counts.get(key) ?? 0) + 1);
   }
   const rows = tagsWithNames.map((tag) => projectTag(tag, counts, address, version.value, rules));
   const skippedNames = rows.filter((row) => row.kind === "skipped" && row.verdict.reason === "invalid_id").length;
@@ -197,5 +205,5 @@ export function projectOllamaShowEvidence(work: OllamaShowWork, status: number, 
     key, runner, locality: "local", hasUnverifiedKeys: false,
     hasTools: show.data.capabilities?.includes("tools") ?? false, trainedContext: trained.data,
     runnerKind: showRunnerKind(show.data, runner, arch.data, vision.data !== undefined),
-  });
+  }, show.data.capabilities);
 }

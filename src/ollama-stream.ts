@@ -4,24 +4,24 @@ import { TextDecoder } from "node:util";
 import {
   createAnthropicEventTranslator, type AnthropicEvent, type AnthropicEventWarning, type HiddenBlockEvent,
 } from "./anthropic-event-translator.js";
-import { MAX_CONTENT_BLOCKS } from "./codex-response.js";
-import { toAnthropicErrorSse } from "./errors.js";
+import { MAX_CONTENT_BLOCKS, type AggregateOutcome } from "./codex-response.js";
+import { toAnthropicErrorSse, type ProxyError } from "./errors.js";
 import { hasOllamaRemoteMarker } from "./ollama-discovery.js";
 import { renderOllamaError } from "./ollama-errors.js";
 import { selectOllamaRuleSet } from "./ollama-models.js";
+import { ollamaToolId, ollamaToolName, serializeOllamaToolData } from "./ollama-tool-data.js";
 import { object, ownValue } from "./plain-object.js";
 import { ReasoningCache } from "./reasoning-cache.js";
 import { err, ok, type Result } from "./result.js";
+import { reasoningKey } from "./together-request.js";
 
 const MIB = 1024 * 1024;
 export const OLLAMA_LINE_BYTES = 4 * MIB;
 export const OLLAMA_REPLY_BYTES = 64 * MIB;
-const TOOL_ARGUMENT_BYTES = MIB;
 const THINKING_TURN_BYTES = MIB;
 const LF = 0x0a;
 const EMPTY_BUFFER = Buffer.alloc(0);
 const UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-const TOOL_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
 export type OllamaStreamFailure =
   | { readonly code: "cloud_refused" | "stream_error" }
@@ -50,20 +50,6 @@ interface ChatChunk {
 const badReply = () => err<OllamaStreamFailure>({ code: "bad_reply" });
 const unknownKey = () => err<OllamaStreamFailure>({ code: "bad_reply", unknownKey: true });
 
-function serializeArguments(input: Readonly<Record<string, unknown>>): string | undefined {
-  try {
-    let finite = true;
-    const json = JSON.stringify(input, (_key: string, value: unknown) => {
-      if (typeof value === "number" && !Number.isFinite(value)) finite = false;
-      return value;
-    });
-    return finite && Buffer.byteLength(json) <= TOOL_ARGUMENT_BYTES ? json : undefined;
-  } catch {
-    // A JSON object can be too deep for the serializer.
-    return undefined;
-  }
-}
-
 /** Check one UTF-8 line, with or without its LF. Use the send-time server version. */
 export function validateOllamaChunk(bytes: Uint8Array, serverVersion: string): Result<ChatChunk, OllamaStreamFailure> {
   const line = bytes.at(-1) === LF ? bytes.subarray(0, -1) : bytes;
@@ -80,20 +66,23 @@ export function validateOllamaChunk(bytes: Uint8Array, serverVersion: string): R
     return typeof ownValue(row, "error") === "string" ? err({ code: "stream_error" }) : badReply();
   }
   if (keys.some((key) => !Object.hasOwn(schema.shape, key))) return unknownKey();
+  // Refuse an oversized array before the schema parser allocates a result per item.
+  const rawCalls = ownValue(object(row["message"]), "tool_calls");
+  if (Array.isArray(rawCalls) && rawCalls.length > MAX_CONTENT_BLOCKS) return badReply();
   const parsed = schema.safeParse(row);
   if (!parsed.success) {
     return parsed.error.issues.some((issue) => issue.code === "unrecognized_keys") ? unknownKey() : badReply();
   }
   const { message, done, done_reason: reason, prompt_eval_count = 0, eval_count = 0 } = parsed.data;
-  if (reason === "load" || reason === "unload") return badReply();
+  if ((!done && reason !== undefined) || reason === "load" || reason === "unload") return badReply();
   const calls = message.tool_calls ?? [];
-  if (calls.length > MAX_CONTENT_BLOCKS) return badReply();
+  if (calls.length + Number(!!message.content) + Number(!!message.thinking) > MAX_CONTENT_BLOCKS) return badReply();
   const tools: ToolCall[] = [];
   for (const { id, function: { name, arguments: input } } of calls) {
-    if (name === "") return badReply();
-    const argumentsJson = serializeArguments(input);
-    if (argumentsJson === undefined) return badReply();
-    tools.push({ id: typeof id === "string" && TOOL_ID.test(id) ? id : undefined, name, argumentsJson });
+    if (!ollamaToolName.safeParse(name).success) return badReply();
+    const args = serializeOllamaToolData(input);
+    if (!args.ok) return badReply();
+    tools.push({ id: ollamaToolId.safeParse(id).data, name, argumentsJson: args.value });
   }
   return ok({ text: message.content, thinking: message.thinking, tools,
     end: done ? { reason, usage: { input_tokens: prompt_eval_count, output_tokens: eval_count } } : undefined });
@@ -113,7 +102,7 @@ interface OllamaThinkingCache {
 }
 
 const replayKey = ({ conversationKey, canonicalName, digest }: OllamaThinkingScope, id: string): string =>
-  JSON.stringify([conversationKey, canonicalName, digest, id]);
+  reasoningKey(JSON.stringify([conversationKey, canonicalName, digest]), id);
 
 /** Use a separate cache per Ollama runtime. A new model digest cannot read the old entry. */
 export function createOllamaThinkingCache(): OllamaThinkingCache {
@@ -132,7 +121,11 @@ export function createOllamaThinkingCache(): OllamaThinkingCache {
   };
 }
 
+type Aggregate = (frames: readonly string[]) => Result<AggregateOutcome, ProxyError>;
+
 export interface OllamaStreamOptions {
+  /** End the response body cleanly and cancel its upstream request separately. */
+  readonly onFailure?: (failure: OllamaStreamFailure) => void;
   readonly model: string;
   readonly seed: string;
   readonly serverVersion: string;
@@ -145,11 +138,7 @@ function errorFrame(code: OllamaStreamFailure["code"]): string {
   return toAnthropicErrorSse(reply.type, reply.message);
 }
 
-function createChunkMapper(seed: string, emit: (event: AnthropicEvent) => void, warn: (warning: OllamaStreamWarning) => void) {
-  let nextIndex = 0;
-  let started = false;
-  let textIndex: number | undefined;
-  let thinkingIndex: number | undefined;
+function createToolIdAllocator(seed: string) {
   let nextId = 0;
   const usedIds = new Set<string>();
   const relayPrefix = `toolu_${seed.slice(0, 32).replace(/[^A-Za-z0-9_-]/g, "_")}_`;
@@ -167,6 +156,15 @@ function createChunkMapper(seed: string, emit: (event: AnthropicEvent) => void, 
     usedIds.add(candidate);
     return candidate;
   }
+  return { toolId, hasCalls: () => usedIds.size > 0 };
+}
+
+function createChunkMapper(seed: string, emit: (event: AnthropicEvent) => void, warn: (warning: OllamaStreamWarning) => void) {
+  let nextIndex = 0;
+  let started = false;
+  let textIndex: number | undefined;
+  let thinkingIndex: number | undefined;
+  const { toolId, hasCalls } = createToolIdAllocator(seed);
 
   function openBlock(content_block: Readonly<Record<string, unknown>>): number {
     const index = nextIndex++;
@@ -212,26 +210,96 @@ function createChunkMapper(seed: string, emit: (event: AnthropicEvent) => void, 
       if (reason !== "stop" && reason !== "length") warn("unknown_stop_reason");
       let stopReason = "end_turn";
       if (reason === "length") stopReason = "max_tokens";
-      else if (usedIds.size > 0) stopReason = "tool_use";
+      else if (hasCalls()) stopReason = "tool_use";
       emit({ type: "message_delta", delta: { stop_reason: stopReason, stop_sequence: null }, usage });
       emit({ type: "message_stop" });
     },
   };
 }
 
-/**
- * Parse bytes to event records, then use the shared state machine to emit client frames.
- * Use the parser as the source of the output pipeline. Cancel the upstream apart.
- */
-export function createOllamaNdjsonTranslator({ model, seed, serverVersion, mode = "stream", replay }: OllamaStreamOptions) {
-  const warnings = new Set<OllamaStreamWarning>();
-  const thinking: string[] = [];
-  let thinkingBytes = 0;
+function createLineBuffer(mapLine: (line: Buffer) => void, fail: (verdict: OllamaStreamFailure) => void) {
+  let pending = EMPTY_BUFFER;
+  let pendingBytes = 0;
+  return {
+    append(fragment: Buffer, complete: boolean): void {
+      const size = pendingBytes + fragment.length;
+      if (size > OLLAMA_LINE_BYTES) { fail({ code: "bad_reply" }); return; }
+      if (pendingBytes === 0 && complete) { mapLine(fragment); return; }
+      if (size > pending.length) {
+        const grown = Buffer.alloc(Math.min(OLLAMA_LINE_BYTES, Math.max(1024, pending.length * 2, size)));
+        pending.copy(grown, 0, 0, pendingBytes);
+        pending = grown;
+      }
+      fragment.copy(pending, pendingBytes);
+      pendingBytes = complete ? 0 : size;
+      if (complete) mapLine(pending.subarray(0, size));
+    },
+    flush(): void {
+      if (pendingBytes > 0) mapLine(pending.subarray(0, pendingBytes));
+    },
+    clear(): void {
+      pending = EMPTY_BUFFER;
+      pendingBytes = 0;
+    },
+  };
+}
+
+function createChunkParser(
+  { seed, serverVersion, mode, onFailure }: OllamaStreamOptions, warn: (warning: OllamaStreamWarning) => void,
+) {
   let failure: OllamaStreamFailure | undefined;
   let done: ChatEnd | undefined;
   let replyBytes = 0;
-  let pending = EMPTY_BUFFER;
-  let pendingBytes = 0;
+  function fail(verdict: OllamaStreamFailure): void {
+    failure = verdict;
+    lines.clear();
+    parser.push(err(mode === "aggregate" && verdict.code === "cloud_refused" ? null : errorFrame(verdict.code)));
+    parser.push(null);
+    onFailure?.(verdict);
+  }
+  const lines = createLineBuffer((line) => {
+    const checked = validateOllamaChunk(line, serverVersion);
+    if (!checked.ok) fail(checked.error);
+    else if (!mapper.accept(checked.value)) fail({ code: "bad_reply" });
+    else done = checked.value.end;
+  }, fail);
+  const mapper = createChunkMapper(seed, (event) => parser.push(ok(event)), warn);
+  const parser = new Transform({
+    readableObjectMode: true,
+    transform(buffer: Buffer, _encoding, callback) {
+      const size = Math.min(buffer.length, OLLAMA_REPLY_BYTES - replyBytes);
+      replyBytes += size;
+      const bytes = buffer.subarray(0, size);
+      for (let start = 0; start < bytes.length && failure === undefined;) {
+        if (done !== undefined) { fail({ code: "bad_reply" }); break; }
+        const lf = bytes.indexOf(LF, start);
+        const end = lf === -1 ? bytes.length : lf;
+        lines.append(bytes.subarray(start, end), lf !== -1);
+        start = end + 1;
+      }
+      if (failure === undefined && size < buffer.length) fail({ code: "bad_reply" });
+      callback();
+    },
+    flush(callback) {
+      if (failure === undefined) lines.flush();
+      lines.clear();
+      if (failure === undefined) {
+        if (done === undefined) fail({ code: "bad_reply" });
+        else mapper.finish(done);
+      }
+      callback();
+    },
+  });
+  return { parser, failure: () => failure };
+}
+
+/** Convert NDJSON to client frames. Use wrapAggregate with the runner's normal frame collector. */
+export function createOllamaNdjsonTranslator(options: OllamaStreamOptions) {
+  const { model, seed, replay } = options;
+  const warnings = new Set<OllamaStreamWarning>();
+  const thinking: string[] = [];
+  let thinkingBytes = 0;
+  const { parser, failure } = createChunkParser(options, (warning) => warnings.add(warning));
 
   function hiddenBlock(event: HiddenBlockEvent): boolean {
     if (event.kind !== "delta") return true;
@@ -247,64 +315,6 @@ export function createOllamaNdjsonTranslator({ model, seed, serverVersion, mode 
     return true;
   }
 
-  function fail(verdict: OllamaStreamFailure): void {
-    failure = verdict;
-    pending = EMPTY_BUFFER;
-    pendingBytes = 0;
-    thinking.length = 0;
-    parser.push(err(mode === "aggregate" && verdict.code === "cloud_refused" ? null : errorFrame(verdict.code)));
-    // End the output without a pipeline error. The caller owns upstream cancellation.
-    parser.push(null);
-  }
-
-  function mapLine(line: Buffer): void {
-    const checked = validateOllamaChunk(line, serverVersion);
-    if (!checked.ok) fail(checked.error);
-    else if (!mapper.accept(checked.value)) fail({ code: "bad_reply" });
-    else done = checked.value.end;
-  }
-
-  function acceptBytes(fragment: Buffer, complete: boolean): void {
-    const size = pendingBytes + fragment.length;
-    if (size > OLLAMA_LINE_BYTES) { fail({ code: "bad_reply" }); return; }
-    if (pendingBytes === 0 && complete) { mapLine(fragment); return; }
-    if (size > pending.length) {
-      const grown = Buffer.alloc(Math.min(OLLAMA_LINE_BYTES, Math.max(1024, pending.length * 2, size)));
-      pending.copy(grown, 0, 0, pendingBytes);
-      pending = grown;
-    }
-    fragment.copy(pending, pendingBytes);
-    pendingBytes = complete ? 0 : size;
-    if (complete) mapLine(pending.subarray(0, size));
-  }
-
-  const mapper = createChunkMapper(seed, (event) => parser.push(ok(event)), (warning) => warnings.add(warning));
-  const parser = new Transform({
-    readableObjectMode: true,
-    transform(buffer: Buffer, _encoding, callback) {
-      const size = Math.min(buffer.length, OLLAMA_REPLY_BYTES - replyBytes);
-      replyBytes += size;
-      const bytes = buffer.subarray(0, size);
-      for (let start = 0; start < bytes.length && failure === undefined;) {
-        if (done !== undefined) { fail({ code: "bad_reply" }); break; }
-        const lf = bytes.indexOf(LF, start);
-        const end = lf === -1 ? bytes.length : lf;
-        acceptBytes(bytes.subarray(start, end), lf !== -1);
-        start = end + 1;
-      }
-      if (failure === undefined && size < buffer.length) fail({ code: "bad_reply" });
-      callback();
-    },
-    flush(callback) {
-      if (failure === undefined && pendingBytes > 0) mapLine(pending.subarray(0, pendingBytes));
-      if (failure === undefined) {
-        if (done === undefined) fail({ code: "bad_reply" });
-        else mapper.finish(done);
-      }
-      callback();
-    },
-  });
-
   const translator = createAnthropicEventTranslator({
     model, seed, hiddenBlock,
     decode: (record: EventRecord) => record,
@@ -317,5 +327,11 @@ export function createOllamaNdjsonTranslator({ model, seed, serverVersion, mode 
     },
   });
 
-  return { parser, translator, diagnostics: () => ({ failure, warnings: [...warnings] }) };
+  // A cloud refusal owns the aggregate. Do not collect partial frames as a message or an error-frame 502.
+  const wrapAggregate = (collect: Aggregate): Aggregate => (frames) => {
+    if (failure()?.code !== "cloud_refused") return collect(frames);
+    const { message } = renderOllamaError("cloud_refused", "aggregate");
+    return err({ kind: "translate", message });
+  };
+  return { parser, translator, wrapAggregate, diagnostics: () => ({ failure: failure(), warnings: [...warnings] }) };
 }

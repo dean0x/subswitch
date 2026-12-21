@@ -13,11 +13,12 @@ const MIN_CONTEXT = 32_768;
 const MAX_CONTEXT = 65_536;
 const CONTEXT_STEP = 256;
 
-// The host is optional before the namespace. Neither can have a port.
-const MODEL_ID = /^(?:(?:[A-Za-z0-9_][A-Za-z0-9_.-]*\/)?[A-Za-z0-9_][A-Za-z0-9_-]*\/)?[A-Za-z0-9_][A-Za-z0-9_.-]*(?::[A-Za-z0-9_][A-Za-z0-9_.-]*)?$/;
+// types/model/name.go:104-132. Namespace, model and tag each have an 80-byte limit.
+// The total bound also caps the optional host. No part may contain a port.
+const MODEL_ID = /^(?:(?:[A-Za-z0-9_][A-Za-z0-9_.-]*\/)?[A-Za-z0-9_][A-Za-z0-9_-]{0,79}\/)?[A-Za-z0-9_][A-Za-z0-9_.-]{0,79}(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,79})?$/;
 
 // Ollama v0.40.25 manifest/paths.go:19,323-342; server/model_resolver.go:102-153.
-const DIGEST_REFERENCE = /^(?:(?:mlx|ggml|llamacpp):)?(?:sha256[:-])?[0-9a-fA-F]{12,64}$/;
+const DIGEST_REFERENCE = /^(?:(?:mlx|ggml|llamacpp):)?(?:sha256[:-])?[0-9a-f]{12,64}$/i;
 
 const text = z.string();
 const optionalText = text.optional();
@@ -71,11 +72,12 @@ const showReply = z.strictObject({
 export type OllamaShowReply = z.infer<typeof showReply>;
 
 // api/types.go:206-216,230-239,655-694,702-710; llm/server.go:284-293.
+const tokenCount = z.int().nonnegative().optional();
 const tokenLogprob = z.strictObject({ token: text, logprob: z.number(), bytes: z.array(integer).optional() });
 const chatChunk = z.strictObject({
   model: text, ...remoteKeys, created_at: timestamp,
   message: z.strictObject({
-    role: text, content: text, thinking: optionalText, images: texts.optional(),
+    role: z.literal("assistant"), content: text, thinking: optionalText, images: texts.optional(),
     tool_calls: z.array(z.strictObject({ id: z.unknown().optional(),
       function: z.strictObject({ index: integer, name: text, arguments: jsonObject }) })).optional(),
     tool_name: optionalText, tool_call_id: optionalText,
@@ -83,8 +85,8 @@ const chatChunk = z.strictObject({
   done: z.boolean(), done_reason: optionalText,
   _debug_info: z.strictObject({ rendered_template: text, image_count: optionalInt }).optional(),
   logprobs: z.array(tokenLogprob.extend({ top_logprobs: z.array(tokenLogprob).optional() })).optional(),
-  total_duration: optionalInt, load_duration: optionalInt, prompt_eval_count: optionalInt,
-  prompt_eval_cached_count: optionalInt, prompt_eval_duration: optionalInt, eval_count: optionalInt,
+  total_duration: optionalInt, load_duration: optionalInt, prompt_eval_count: tokenCount,
+  prompt_eval_cached_count: tokenCount, prompt_eval_duration: optionalInt, eval_count: tokenCount,
   eval_duration: optionalInt,
 });
 
@@ -188,6 +190,14 @@ export function parseOllamaModelId(input: unknown): Result<string, "invalid_id">
   }
   const canonical = input.includes(":") ? input : `${input}:latest`;
   return canonical.length <= MAX_ID_LENGTH ? ok(canonical) : err("invalid_id");
+}
+
+/** For duplicate detection only. Ollama matches names without regard to case or omitted defaults. */
+export function ollamaLookupName(canonicalName: string): string {
+  const parts = canonicalName.toLowerCase().split("/");
+  if (parts.length === 3 && parts[0] === "registry.ollama.ai") parts.shift();
+  if (parts.length === 2 && parts[0] === "library") parts.shift();
+  return parts.join("/");
 }
 
 export function isOllamaCloudName(canonicalName: string): boolean {

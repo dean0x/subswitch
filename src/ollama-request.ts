@@ -6,22 +6,21 @@ import { buildInstructions, textOfBlocks, toolResultText } from "./anthropic-par
 import { estimateTokens } from "./codex-request.js";
 import { MAX_CONTENT_BLOCKS } from "./codex-response.js";
 import { deriveConversationKey } from "./conversation-key.js";
+import type { OllamaShowCapabilities } from "./ollama-discovery.js";
 import type { OllamaErrorCode } from "./ollama-errors.js";
 import { isOllamaCloudName, ollamaModelRoutability, parseOllamaModelId } from "./ollama-models.js";
 import type { OllamaExplicitRunner, OllamaModelEvidence } from "./ollama-models.js";
 import type { createOllamaThinkingCache, OllamaThinkingScope } from "./ollama-stream.js";
+import { ollamaToolId as toolId, ollamaToolName as toolName, serializeOllamaToolData } from "./ollama-tool-data.js";
 import { object, ownValue, type ObjectValue } from "./plain-object.js";
 import type { OllamaFieldDropCode } from "./provider-events.js";
 import { err, ok, type Result } from "./result.js";
 
 const QUALIFIER = "ollama:";
 const KEEP_ALIVE = "15m";
-const TOOL_ARGUMENT_BYTES = 1024 * 1024;
 const RESULT_IMAGE = "[Image omitted]";
 const UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
-const toolName = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
-const toolId = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
 const jsonObject = z.custom<ObjectValue>((value) => object(value) !== undefined);
 const blockList = z.custom<unknown[]>((value) => Array.isArray(value) && value.length <= MAX_CONTENT_BLOCKS);
 const list = z.custom<unknown[]>(Array.isArray);
@@ -99,28 +98,12 @@ interface NativeChat {
   readonly tools?: readonly NativeTool[];
   readonly think?: boolean;
 }
-type Capabilities = { readonly vision: boolean; readonly thinking: boolean };
 type ReplayReader = Pick<ReturnType<typeof createOllamaThinkingCache>, "get">;
 
 const invalid = () => err("request_invalid" as const);
 const unsupported = () => err("content_unsupported" as const);
 const fieldUnsupported = () => err("field_unsupported" as const);
 const hasExtraKeys = (value: ObjectValue, fields: object): boolean => Object.keys(value).some((key) => !Object.hasOwn(fields, key));
-
-// JSON.parse supplies detached data, but accepts numbers that overflow to Infinity.
-// Do not let JSON.stringify turn one of those into null. Refuse data too deep to send.
-function fitsJson(value: ObjectValue, byteLimit: number): boolean {
-  try {
-    let finite = true;
-    const json = JSON.stringify(value, (_key: string, item: unknown) => {
-      if (typeof item === "number" && !Number.isFinite(item)) finite = false;
-      return item;
-    });
-    return finite && Buffer.byteLength(json) <= byteLimit;
-  } catch {
-    return false;
-  }
-}
 
 function parseTools(values: readonly unknown[], byteLimit: number): Result<NativeTool[], RequestFailure> {
   const tools: NativeTool[] = [];
@@ -133,7 +116,7 @@ function parseTools(values: readonly unknown[], byteLimit: number): Result<Nativ
     const parsed = toolShape.safeParse(row);
     if (!parsed.success) return invalid();
     const { name, description, input_schema: parameters } = parsed.data;
-    if (!fitsJson(parameters, byteLimit)) return invalid();
+    if (!serializeOllamaToolData(parameters, byteLimit).ok) return invalid();
     tools.push({ type: "function", function: { name, parameters, ...(description === undefined ? {} : { description }) } });
   }
   return ok(tools);
@@ -208,7 +191,10 @@ function resultContent(value: z.infer<typeof content>): Result<string, RequestFa
   if (typeof value === "string") return ok(value);
   const blocks: z.infer<typeof textBlock>[] = [];
   for (const item of value) {
-    if (ownValue(object(item), "type") === "image") {
+    const block = object(item);
+    if (ownValue(block, "type") === "image") {
+      const image = parseImage(ownValue(block, "source"));
+      if (!image.ok) return image;
       blocks.push({ type: "text", text: RESULT_IMAGE });
     } else {
       const text = parseTextBlock(item);
@@ -237,6 +223,16 @@ interface History {
   readonly messages: NativeMessage[];
 }
 
+function parseCall(block: ObjectValue, history: History): Result<NativeCall, RequestFailure> {
+  const parsed = callShape.safeParse(block);
+  if (!parsed.success) return invalid();
+  const { id, name, input } = parsed.data;
+  if (history.seen.has(id) || !serializeOllamaToolData(input).ok) return invalid();
+  history.seen.add(id);
+  history.pending.set(id, name);
+  return ok({ id, function: { name, arguments: input } });
+}
+
 function mapTurn({ role, content }: z.infer<typeof messageShape>, history: History): Result<void, RequestFailure> {
   if (role === "assistant" && history.pending.size > 0) return invalid();
   if (typeof content === "string") {
@@ -250,45 +246,29 @@ function mapTurn({ role, content }: z.infer<typeof messageShape>, history: Histo
   for (const value of content) {
     const block = object(value);
     if (block === undefined) return invalid();
-    switch (ownValue(block, "type")) {
-      case "text": {
-        const parsed = parseTextBlock(block);
-        if (!parsed.ok) return parsed;
-        text.push(parsed.value);
-        break;
-      }
-      case "image": {
-        if (role !== "user") return unsupported();
-        const image = parseImage(ownValue(block, "source"));
-        if (!image.ok) return image;
-        images.push(image.value);
-        break;
-      }
-      case "tool_use": {
-        if (role !== "assistant") return invalid();
-        const parsed = callShape.safeParse(block);
-        if (!parsed.success) return invalid();
-        const { id, name, input } = parsed.data;
-        if (history.seen.has(id) || !fitsJson(input, TOOL_ARGUMENT_BYTES)) return invalid();
-        history.seen.add(id);
-        history.pending.set(id, name);
-        calls.push({ id, function: { name, arguments: input } });
-        break;
-      }
-      case "tool_result": {
-        if (role !== "user") return invalid();
-        if (text.length > 0 || images.length > 0) return unsupported();
-        const result = parseResult(block, history.pending);
-        if (!result.ok) return result;
-        history.messages.push(result.value);
-        break;
-      }
-      case "thinking":
-      case "redacted_thinking":
-        break;
-      default:
-        return unsupported();
-    }
+    const type = ownValue(block, "type");
+    if (type === "thinking" || type === "redacted_thinking") continue;
+    if (type === "text") {
+      const parsed = parseTextBlock(block);
+      if (!parsed.ok) return parsed;
+      text.push(parsed.value);
+    } else if (type === "image") {
+      if (role !== "user") return unsupported();
+      const image = parseImage(ownValue(block, "source"));
+      if (!image.ok) return image;
+      images.push(image.value);
+    } else if (type === "tool_use") {
+      if (role !== "assistant") return invalid();
+      const call = parseCall(block, history);
+      if (!call.ok) return call;
+      calls.push(call.value);
+    } else if (type === "tool_result") {
+      if (role !== "user") return invalid();
+      if (text.length > 0 || images.length > 0) return unsupported();
+      const result = parseResult(block, history.pending);
+      if (!result.ok) return result;
+      history.messages.push(result.value);
+    } else return unsupported();
   }
   const joined = textOfBlocks(text);
   if (role === "assistant" && (calls.length > 0 || text.length > 0)) {
@@ -389,7 +369,7 @@ export function checkOllamaPrompt(request: PreparedRequest, model: OllamaModelEv
 
 /** Stage 2. Use the send-time evidence and capabilities from the proven show read. */
 export function buildOllamaChat(
-  request: PreparedRequest, model: OllamaModelEvidence, capabilities: Capabilities, cache?: ReplayReader,
+  request: PreparedRequest, model: OllamaModelEvidence, capabilities: OllamaShowCapabilities, cache?: ReplayReader,
 ): Result<{ readonly body: NativeChat; readonly replayScope: OllamaThinkingScope | undefined }, ChatFailure> {
   // Every runner needs this check. On MLX, num_ctx does not limit the prompt.
   const context = checkedContext(request, model);
