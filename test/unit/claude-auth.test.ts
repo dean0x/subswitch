@@ -104,6 +104,7 @@ describe("Claude subscription credentials", () => {
 
         const results = await Promise.all([first, second]);
         assert.deepEqual(results.map((result) => result.ok), [false, requests === 2]);
+        assert.equal(results[0] === results[1], requests === 1, "only a shared renewal gives both callers one result");
         assert.deepEqual(urls, [OAUTH_URL, url].slice(0, requests));
         assert.deepEqual(await readdir(dir), ["credentials.json"]);
       });
