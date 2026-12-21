@@ -32,7 +32,8 @@ it("requires explicit terms consent on non-TTY input and saves only the opt-in",
   assert.deepEqual(await readExecLog(folders), networkControl);
   const refused = await runCliChild(folders, ["login", "zai"], options);
   assert.equal(refused.code, 1);
-  assert.match(refused.stdout + refused.stderr, /--accept-terms.*SUBSWITCH_ZAI_API_KEY/);
+  assert.equal(refused.stdout.split("\n").at(-2), "Use a terminal, or use --accept-terms with SUBSWITCH_ZAI_API_KEY.");
+  assert.equal(refused.stderr, "");
   assert.equal(await readFile(folders.configFile, "utf8"), "{}");
   const saved = await runCliChild(folders, ["login", "zai", "--accept-terms"], options);
   assert.equal(saved.code, 0);

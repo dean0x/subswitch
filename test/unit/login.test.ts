@@ -162,8 +162,8 @@ it("stores in Keychain after staging and before rename", async t => {
 it("refuses non-TTY consent without the flag and does not open prompts", async t => {
   const f = await fixture(t);
   assert.equal(await f.run({ isTTY: false }), 1);
-  assert.match(f.lines.join("\n"), /--accept-terms.*SUBSWITCH_ZAI_API_KEY/);
-  assert.ok(f.events.every(event => event === "output"));
+  assert.deepEqual(f.lines.slice(1), ["Use a terminal, or use --accept-terms with SUBSWITCH_ZAI_API_KEY."]);
+  assert.deepEqual(f.events, ["output", "output"]);
   assert.equal(await f.read(), "{}");
 });
 
@@ -285,12 +285,17 @@ it("leaves the original config on failed, timed-out, absent or different Keychai
     assert.equal(await f.read(), "{}");
     assert.deepEqual((await readdir(f.home)).sort(), ["config.json", "project"]);
   }
-  for (const change of [{ readBack: async () => undefined }, { readBack: async () => "fixture_wrong_value_123" }]) {
+  const successfulExec = t.mock.fn(async () => {});
+  const store: LoginDeps["store"] = (key, spec) => storeKeychainKey(spec, key, successfulExec, f.home);
+  for (const [label, value] of [["absent", undefined], ["different", "fixture_wrong_value_123"]] as const) {
     f.events.length = 0;
     f.lines.length = 0;
-    assert.equal(await f.run(change), 1);
-    assert.match(f.lines.join("\n"), /could not (store|verify) the Z\.ai key/i);
-    assert.ok(!f.events.includes("rename"));
+    successfulExec.mock.resetCalls();
+    const readBack: LoginDeps["readBack"] = async spec => { f.recordReadBack(spec); return value; };
+    assert.equal(await f.run({ store, readBack }), 1, label);
+    assert.equal(successfulExec.mock.callCount(), 1, label);
+    assert.deepEqual(f.lines.slice(1), ["Could not verify the Z.ai key in Keychain. The config did not change."], label);
+    assert.deepEqual(f.events.filter(event => event !== "output"), ["prompt adapter", "question", "masked", "stage", "read back"], label);
     assert.equal(await f.read(), "{}");
     assert.deepEqual((await readdir(f.home)).sort(), ["config.json", "project"]);
   }
@@ -302,21 +307,26 @@ it("refuses bad config before any Keychain call, with no change", async t => {
   const nearLimit = configWithAgent("x".repeat(MAX_CONFIG_BYTES - configWithAgent("").length));
   assert.equal(Buffer.byteLength(nearLimit), MAX_CONFIG_BYTES);
   assert.ok(loadConfig({ configPath: f.path, env: {}, readFile: () => nearLimit }).ok);
+  const invalidConfig = "The Subswitch config is not valid. Correct it before you run login.";
+  const overLimit = `Subswitch config exceeds ${MAX_CONFIG_BYTES} bytes`;
   for (const [content, diagnostic] of [
-    ["\uFEFF{}", /malformed JSON/], ["[]", /expected a JSON object/], ['{"codex":{}}', /unsupported config keys/],
-    ['{"providers":null}', /config/i], ['{"providers":{"zai":[]}}', /config/i],
-    ['{"providers":{"nonexistent":{}}}', /config/i],
-    ['{"providers":{"zai":{"baseUrl":"http://127.0.0.1:8080"}}}', /config/i],
-    ['{"authFallbacks":{"sol":{"claudeModel":"sonnet"},"sol":{"claudeModel":"opus"}}}', /config/i],
-    ["{}".padEnd(MAX_CONFIG_BYTES + 1), /config exceeds/],
-    [nearLimit, /config exceeds/],
+    ["\uFEFF{}", `${f.path}: malformed JSON — fix or delete this file and run init again`],
+    ["[]", `${f.path}: expected a JSON object — fix or delete this file and run init again`],
+    ['{"codex":{}}', `unsupported config keys in ${f.path} — move \`codex\` to \`providers.codex\`. `
+      + "Edit the file to match subswitch.config.example.json, or delete it and run init again."],
+    ['{"providers":null}', invalidConfig], ['{"providers":{"zai":[]}}', invalidConfig],
+    ['{"providers":{"nonexistent":{}}}', invalidConfig],
+    ['{"providers":{"zai":{"baseUrl":"http://127.0.0.1:8080"}}}', invalidConfig],
+    ['{"authFallbacks":{"sol":{"claudeModel":"sonnet"},"sol":{"claudeModel":"opus"}}}', invalidConfig],
+    ["{}".padEnd(MAX_CONFIG_BYTES + 1), overLimit],
+    [nearLimit, overLimit],
   ] as const) {
     f.events.length = 0;
     f.lines.length = 0;
     await writeFile(f.path, content);
     assert.equal(await f.run(), 1);
-    assert.match(f.lines.join("\n"), diagnostic);
-    assert.ok(!f.events.includes("store"));
+    assert.deepEqual(f.lines.slice(1), [diagnostic]);
+    assert.deepEqual(f.events, ["output", "prompt adapter", "question", "masked", "output"]);
     assert.equal(await f.read(), content);
   }
 });
