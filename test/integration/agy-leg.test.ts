@@ -317,6 +317,18 @@ it("uses the fixed agy error before headers and never copies the untrusted error
   assert.deepEqual(await reply.json(), { type: "error", error: { type: "api_error", message: "agy ended the turn with an error." } });
 });
 
+for (const signInErrorAt of ["initialize", "session/new", "session/prompt"] as const) {
+  it(`gives the fixed sign-in reply for the ACP auth-required code at ${signInErrorAt}`, async (t) => {
+    const fixture = await legFixture(t, { signInErrorAt });
+    const reply = await fixture.post(agyRequest("hello", false));
+    assert.equal(reply.status, 401);
+    assert.equal(reply.headers.get("x-should-retry"), "false");
+    assert.deepEqual(await reply.json(), { type: "error", error: {
+      type: "authentication_error", message: "agy is not signed in. Sign in to agy, then try again.",
+    } });
+  });
+}
+
 it("does not forward thought or plan content and ends an idle stream with one error", async (t) => {
   const fixture = await legFixture(t, { prompts: [[{ kind: "update", update: { sessionUpdate: "agent_thought_chunk",
     content: { type: "text", text: "FAKE-AGY" } } }, { kind: "update", update: { sessionUpdate: "plan", entries: ["FAKE-AGY"] } },

@@ -7,6 +7,7 @@ import { createColors } from "picocolors";
 import { AGY_CONTROL_MATRIX } from "./agy-controls.js";
 import { AGY_ERRORS } from "./agy-errors.js";
 import type { AgyRunner, AgyStartError } from "./agy-runner.js";
+import { AGY_LOGIN_COMMAND, AGY_TERMS_URL } from "./agy-contract.js";
 import type { AgyWorkspaceFault, AgyWorkspaces } from "./agy-workspace.js";
 import { formatRedirectRule } from "./cli-report.js";
 import {
@@ -604,7 +605,7 @@ export const runDoctor = async (
         return { lines, failed: false, credentialUsable: false };
       }
       case "agy-off": return {
-        lines: [row("agy auth:", pc.dim("not turned on") + " (run `subswitch login agy`)")],
+        lines: [row("agy auth:", pc.dim("not turned on") + ` (run \`${AGY_LOGIN_COMMAND}\`)`)],
         failed: false, credentialUsable: false,
       };
       case "acp-cli": {
@@ -624,6 +625,7 @@ export const runDoctor = async (
             row("agy sign-in:", "not checked"),
             row("agy start self-check:", status),
             row("agy data flow:", "prompts go to Google through agy"),
+            row("agy terms:", AGY_TERMS_URL),
             row("agy tool prevention:", "live check not done"),
             ...AGY_CONTROL_MATRIX.map(({ id, toolClass, status }) => row("", `${id}. ${toolClass}: ${status}`)),
           ],

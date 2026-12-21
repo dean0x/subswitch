@@ -7,6 +7,7 @@ import { homedir } from "node:os";
 import { createAgyLeg, replyAgyFailure, type AgyLegRuntime } from "./agy-leg.js";
 import { AGY_MCP_PATH, createAgyMcp, type AgyMcp } from "./agy-mcp.js";
 import { createAgyRunner, type AgyRunner, type AgyStartError } from "./agy-runner.js";
+import { AGY_LOGIN_COMMAND } from "./agy-contract.js";
 import { prepareAgyWorkspaces } from "./agy-workspace.js";
 import { CursorConversations } from "./cursor-conversations.js";
 import { CURSOR_ERRORS, CURSOR_START_RETRY_DELAY_MS, cursorStartupReply, isRetryableCursorStart, type CursorErrorCode } from "./cursor-errors.js";
@@ -303,6 +304,10 @@ export const resolveLiveAgy = (
     },
   } });
 };
+
+/** Login can run only the version command. The runner checks the real file before the start. */
+export const checkAgyLoginVersion = (binaryPath: string | undefined, home: string, env: Readonly<NodeJS.ProcessEnv>) =>
+  resolveLiveAgy(binaryPath, env).checkVersion(home);
 
 /** Resolve the executable before any CLI start. Call only from Cursor startup or explicit diagnostics. */
 const resolveLiveCursor = async (
@@ -663,7 +668,7 @@ function reuseFallback(current: HotDeps | undefined, rules: readonly PrimaryRedi
   return unchanged ? current.fallback : undefined;
 }
 
-const agyNotOptedIn = notOptedInHandler("agy", "agy", "Run `subswitch login agy`.");
+const agyNotOptedIn = notOptedInHandler("agy", "agy", `Run \`${AGY_LOGIN_COMMAND}\`.`);
 
 function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBuildDeps, current?: HotDeps): Result<HotDeps, "deferred"> {
   const { logger, quota, pins, forwardAnthropic, codex, lifecycle, keyReaderDeps, kimiDeps, routingOptions } = deps;

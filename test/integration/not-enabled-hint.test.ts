@@ -115,6 +115,23 @@ it("uses the current Cursor choice for complete and over-window requests", async
   assert.ok(!events.includes("config_restart_required"));
 });
 
+for (const block of [undefined, { enabled: false }]) {
+  it(`uses the exact agy login hint when the block is ${block === undefined ? "absent" : "off"}`, async (t) => {
+    const relay = await startSubswitch({
+      providers: { agy: block }, hints: { notEnabled: "Ask about {id}." }, limits: { maxBufferedBodyBytes: 256 },
+    });
+    t.after(relay.close);
+    for (const path of ["/v1/messages", "/v1/messages/count_tokens"]) {
+      for (const content of ["Hello", "x".repeat(400)]) {
+        const response = await post(relay.url, path, "agy:neon", content);
+        assert.equal(response.status, 400);
+        assert.equal(await response.text(), errorBody("agy is not turned on. Run `subswitch login agy`."));
+      }
+    }
+    assert.deepEqual(relay.refusedStoreCalls, []);
+  });
+}
+
 const removedCases = [
   { model: "gemini:carbon", content: "Hello" },
   { model: "gemini-4-hydrogen-high", content: "Hello" },

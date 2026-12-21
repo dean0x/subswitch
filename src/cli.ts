@@ -10,6 +10,7 @@ import { type Config, type LoadConfigResult, aliasesByProvider, enumerateDestina
 import { prepareConfigReload, type ConfigReloadSource, type PreparedConfigReload } from "./config-reload.js";
 import { cursorPolicy, formatServeProviderBanner, formatRedirectBanner, modelProviderRows, modelRedirectRows } from "./cli-report.js";
 import { liveAgyDoctorDeps, liveApiKeyReaderDeps, liveCursorCommandDeps, liveDoctorJsonDeps, liveKimiStoreDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
+import { askLogin, loginUsage, parseLoginArgs, runLogin, type LoginCommand } from "./login.js";
 import { CURSOR_ERRORS } from "./cursor-errors.js";
 import { CURSOR_MODEL_QUALIFIER, cursorBilling, cursorBillingState } from "./cursor-models.js";
 import { readCursorModels } from "./cursor-runner.js";
@@ -38,7 +39,7 @@ import { detachRelay } from "./relay-detach.js";
 import { runLaunchctl, spawnHandoverChild, spawnRelay } from "./relay-exec.js";
 import { createRelayHandover, handoverNow, recoverHandover, stageHandoverPublication, startRelayDrain,
   takeOverRelay } from "./relay-handover.js";
-import { checkServiceParents, installService, loadServiceConfig, uninstallService, type ServiceDeps } from "./relay-service.js";
+import { checkServiceParents, installService, loadServiceConfig, readServiceConfigPin, uninstallService, type ServiceDeps } from "./relay-service.js";
 import { createRelayLogger, truncateLaunchdStderr, writeDrainDeadlineLineSync, writeFatalLineSync, writeStopLineSync, type RelayLogMode, type RelayStopFields } from "./relay-log.js";
 import { classifyRelay, createRelayNonce, ensureRelayFolder, publishRelayRecord, readHandoverRequest, readRelayRecord,
   readRelayRecordForOwner, readStopRequest, relayFolder, removeOwnRelayRecord, requestLoopbackHealth, STOP_REQUEST_MAX_AGE_MS } from "./relay-record.js";
@@ -85,6 +86,7 @@ Commands:
   doctor    Check config, subscription auth, and network reachability
             --json   Report local provider sign-in as JSON. Do not use with --client.
   init      Interactive setup — wires the selected client(s)
+  login <provider> [flags]   Turn on a provider route (see subswitch login --help)
   models    Show effective alias table (registry × aliases)
             --json   Output model registry as JSON (no color, no TTY check)
             --schema-version 3 --client <client> --json   Common route discovery
@@ -153,6 +155,7 @@ Environment:
 type CliCommand =
   | { readonly kind: "help" }
   | { readonly kind: "version" }
+  | LoginCommand
   | { readonly kind: "serve"; readonly verbose: boolean; readonly quiet: boolean; readonly detach: boolean;
       readonly takeover: boolean; readonly port?: string }
   | { readonly kind: "stop" | "restart"; readonly port?: string; readonly label?: string }
@@ -181,6 +184,7 @@ const INIT_FLAGS = new Set(["yes", "dry-run", "port", "settings-target", "client
  * callers pass it to fail() which adds the prefix). [A3.18/A3.19/A3.21]
  */
 const parseCliArgs = (argv: string[]): { ok: true; value: CliCommand } | { ok: false; error: { message: string } } => {
+  if (argv[0] === "login") return parseLoginArgs(argv.slice(1));
   try {
     if (argv[0] === "run-action") {
       const boundary = argv.indexOf("--");
@@ -868,6 +872,23 @@ const main = async (): Promise<void> => {
     case "init":
       await runInit(command);
       return;
+
+    case "login-help":
+      out(loginUsage());
+      return;
+
+    case "login": {
+      const home = homedir();
+      const uid = process.getuid?.();
+      const env = { ...process.env };
+      process.exitCode = await runLogin(command, {
+        home, env, cwd: process.cwd(), fs: makeRealFsDeps(), out, errOut,
+        terminal: process.stdin.isTTY === true && process.stdout.isTTY === true,
+        ask: askLogin,
+        pinnedServiceConfig: () => process.platform === "darwin" && uid !== undefined ? readServiceConfigPin(home, uid) : undefined,
+      });
+      return;
+    }
 
     case "serve": {
       const managedBy = process.env["SUBSWITCH_MANAGED_BY"];

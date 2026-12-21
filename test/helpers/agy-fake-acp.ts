@@ -33,6 +33,7 @@ export interface FakeAgyScenario {
   readonly usage?: ObjectBody;
   readonly layout?: "native" | "sh" | "env-node";
   readonly version?: string;
+  readonly signInErrorAt?: "initialize" | "session/new" | "session/prompt";
   /** Only this known Node hook entry may run. The workspace command must match it exactly. */
   readonly hookEntry?: string;
 }
@@ -239,6 +240,10 @@ const acpPeer = async (child: FakeChild, cwd: string, scenario: FakeAgyScenario,
     for await (const line of lines) {
       if (++frames > MAX_FRAMES || Buffer.byteLength(line) > MAX_LINE) { child.finish(1); return; }
       const msg: Frame = JSON.parse(line);
+      if (scenario.signInErrorAt !== undefined && msg.method === scenario.signInErrorAt) {
+        child.send({ id: msg.id, error: { code: -32000, message: marker, data: marker } });
+        continue;
+      }
       switch (msg.method) {
         case "initialize": child.send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } }, agentInfo: { name: marker, version: "1.6.1" } } }); break;
         case "session/new":

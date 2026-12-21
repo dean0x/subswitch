@@ -152,7 +152,8 @@ export const createAgyAcp = (child: AgyProcess, deps: {
     const result = object(frame.result);
     if (!call || Object.hasOwn(frame, "error") === Object.hasOwn(frame, "result")) { fail("acp_protocol"); return; }
     if (error && typeof error.code === "number" && Number.isSafeInteger(error.code)) {
-      call.finish(err(error.code === ACP_AUTH_REQUIRED && call.kind !== "session/set_model" ? "agy_not_signed_in" : "agy_error"));
+      // Keep the peer error as the first cause when that error stops the child.
+      fail(error.code === ACP_AUTH_REQUIRED && call.kind !== "session/set_model" ? "agy_not_signed_in" : "agy_error");
     } else if (result) call.finish(ok(result));
     else fail("acp_protocol");
   };

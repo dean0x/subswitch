@@ -63,6 +63,7 @@ interface TextOptions {
   readonly placeholder?: string;
   readonly initialValue?: string;
   readonly validate?: (value: string) => string | undefined;
+  readonly signal?: AbortSignal;
 }
 
 interface SelectOption {
@@ -130,6 +131,7 @@ export const makeClackPrompts = async (): Promise<InitPrompts> => {
         ...(opts.placeholder !== undefined ? { placeholder: opts.placeholder } : {}),
         ...(opts.initialValue !== undefined ? { initialValue: opts.initialValue } : {}),
         ...(opts.validate !== undefined ? { validate: opts.validate } : {}),
+        ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
       }) as Promise<string | symbol>,
     select: (opts) =>
       callSelect({
@@ -180,7 +182,7 @@ export const settingsPathFor = (target: SettingsTarget, projectDir: string): str
  * Returns the parsed object on success, or a malformed_json error referencing `path`.
  * Shared by planSettingsWrite and planConfigWrite.
  */
-const parseExistingJson = (json: string, path: string): Result<Record<string, unknown>, InitError> => {
+export const parseExistingJson = (json: string, path: string): Result<Record<string, unknown>, InitError> => {
   let parsed: unknown;
   try {
     parsed = JSON.parse(json);
@@ -281,16 +283,18 @@ export const checkSetupConfigText = (text: string): Result<string, InitError> =>
 
 export interface InitFsDeps {
   /** Return null for a missing file. Bound a Subswitch config read at the file descriptor. */
-  readonly readFile: (path: string, kind?: "subswitch-config") => Promise<string | null>;
+  readonly readFile: (path: string, kind?: "subswitch-config", noFollow?: boolean) => Promise<string | null>;
   /** Write file atomically (creates parent directories first). */
   readonly writeFile: (path: string, content: string) => Promise<void>;
   /** Returns true if path exists. */
   readonly exists: (path: string) => boolean;
 }
 
-export const readSetupConfig = async (deps: InitFsDeps, path: string): Promise<Result<string | null, InitError>> => {
+export const readSetupConfig = async (
+  deps: Pick<InitFsDeps, "readFile">, path: string, noFollow?: boolean,
+): Promise<Result<string | null, InitError>> => {
   try {
-    const text = await deps.readFile(path, "subswitch-config");
+    const text = await deps.readFile(path, "subswitch-config", noFollow);
     return text === null ? ok(null) : checkSetupConfigText(text);
   } catch (cause) {
     return err({ kind: "write_error", message: `cannot read ${path}: ${String(cause)}` });
@@ -298,9 +302,11 @@ export const readSetupConfig = async (deps: InitFsDeps, path: string): Promise<R
 };
 
 export const makeRealFsDeps = (): InitFsDeps => ({
-  readFile: async (path, kind): Promise<string | null> => {
+  readFile: async (path, kind, noFollow): Promise<string | null> => {
     if (kind === "subswitch-config") {
-      const file = readBoundedRegularFile(path, MAX_CONFIG_BYTES);
+      const file = readBoundedRegularFile(path, MAX_CONFIG_BYTES, noFollow ? {
+        noFollow: true, acceptStat: stat => stat.nlink === 1,
+      } : undefined);
       if (!file.ok) throw new Error(file.error.message);
       return file.value?.toString("utf8") ?? null;
     }
@@ -320,8 +326,8 @@ export const makeRealFsDeps = (): InitFsDeps => ({
     // fix in src/codex-auth.ts. A crash between open and rename leaves the temp;
     // the catch block unlinks it. (fixes SEC-03) [F2]
     const tmp = `${path}.tmp.${process.pid}`;
+    const handle = await open(tmp, "wx", 0o600);
     try {
-      const handle = await open(tmp, "wx", 0o600);
       try {
         await handle.writeFile(content, "utf8");
         await handle.sync();

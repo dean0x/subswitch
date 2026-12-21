@@ -1,3 +1,4 @@
+import { AGY_MIN_VERSION } from "./agy-contract.js";
 import { AGY_FIXED_LIMITS } from "./agy-limits.js";
 import type { AnthropicError } from "./errors.js";
 import { AGY_EVENTS } from "./provider-events.js";
@@ -138,7 +139,7 @@ export const AGY_ERRORS = {
   },
   version_unsupported: {
     status: 503, type: "api_error", event: AGY_EVENTS.versionUnsupported, headers: NO_RETRY,
-    text: "This agy version is not supported.",
+    text: `This agy version is not supported. Install agy ${AGY_MIN_VERSION.join(".")} or later.`,
   },
   agy_not_signed_in: {
     status: 401, type: "authentication_error", event: AGY_EVENTS.signInFailed, headers: NO_RETRY,

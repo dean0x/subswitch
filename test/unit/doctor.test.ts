@@ -252,6 +252,7 @@ it("reports the agy start checks without checking sign-in or claiming live proof
   assert.match(report, /^  agy layout:\s+native$/m);
   assert.match(report, /^  agy version:\s+1\.6\.1$/m);
   assert.match(report, /^  agy sign-in:\s+not checked$/m);
+  assert.match(report, /^  agy terms:\s+https:\/\/antigravity\.google\/terms$/m);
   assert.match(report, /^  agy start self-check:\s+OK \(local checks only\)$/m);
   assert.match(report, /prompts go to Google through agy/);
   assert.deepEqual(lines.filter(line => /^\s*[A-G]\. /.test(line)).map(line => line.trim()), [
