@@ -20,7 +20,7 @@ const options = { maxConversations: 4, maxLiveProcesses: 2, maxActivePrompts: 2,
   conversationIdleMs: 100, toolCallWindowMs: 10, startTimeoutMs: 500, requestTimeoutMs: 1000,
   streamIdleTimeoutMs: 200, maxPromptBytes: 4096, maxRunOutputTokens: 32_000 };
 
-const rig = (limits: Partial<typeof options> = {}, ids: readonly string[] = []) => {
+const rig = (limits: Partial<typeof options> = {}, ids: readonly string[] = [], beforeStart?: () => Promise<void>) => {
   let now = 0;
   let draws = 0;
   const timers = new Map<() => void, number>();
@@ -37,6 +37,7 @@ const rig = (limits: Partial<typeof options> = {}, ids: readonly string[] = []) 
     start: async (context) => {
       const peer = fakeProcess(context);
       processes.push(peer);
+      if (beforeStart !== undefined) await beforeStart();
       return ok(peer.session);
     },
   };
@@ -139,7 +140,12 @@ it("answers a whole ordered batch once and resumes the same prompt", async () =>
   assert.deepEqual(res.ends, ["end_turn"]);
 });
 
-for (const scenario of ["reordered", "missing", "duplicate", "foreign", "shape", "media", "size", "closed", "tools", "system"] as const) {
+const changedInputs = [
+  ["tool list", { tools: [...tools, { name: "Grep", input_schema: { type: "object" } }] }, "tool_list_changed"],
+  ["system text", { system: "different" }, "system_text_changed"],
+] as const;
+
+for (const scenario of ["reordered", "missing", "duplicate", "extra", "foreign", "extra foreign", "shape", "media", "size", "closed", "tools", "tool list", "system"] as const) {
   it(`answers no POST when the batch has a ${scenario} failure`, async () => {
     const r = rig();
     const h = await holdTwo(r);
@@ -150,17 +156,36 @@ for (const scenario of ["reordered", "missing", "duplicate", "foreign", "shape",
       case "reordered": blocks.reverse(); break;
       case "missing": blocks.pop(); break;
       case "duplicate": blocks = [result(h.a), result(h.a)]; break;
+      case "extra": blocks.push(result(h.a)); break;
       case "foreign": blocks = [result(h.a), result("toolu_agy_foreign")]; code = "result_not_used"; break;
+      case "extra foreign": blocks.push(result("toolu_agy_foreign")); code = "result_not_used"; break;
       case "shape": blocks = [result(h.a), result(h.b, 19)]; break;
       case "media": blocks = [result(h.a), result(h.b, [{ type: "document" }])]; break;
       case "size": blocks = [result(h.a), result(h.b, "x".repeat(1_048_576))]; code = "tool_result_too_large"; break;
       case "closed": h.second.close(); code = "result_not_used"; break;
       case "tools": fields = { tool_choice: { type: "none" } }; code = "tool_list_changed"; break;
-      case "system": fields = { system: "different" }; code = "system_text_changed"; break;
+      case "tool list": [, fields, code] = changedInputs[0]; break;
+      case "system": [, fields, code] = changedInputs[1]; break;
     }
     assert.deepEqual(r.submit([...h.history, user(blocks), user("another message")], fields).admitted, err(code));
     assert.deepEqual([h.first.answers, h.second.answers, h.peer.operations], [[], [], ["cancel", "stop"]]);
     assert.deepEqual(r.submit([...h.history, user([result(h.a), result(h.b)])]).admitted, err("result_not_used"));
+  });
+}
+
+for (const [label, fields, code] of changedInputs) {
+  it(`refuses to reuse an idle session after a change to the ${label}`, async () => {
+    const r = rig();
+    const { peer, input, res } = await begin(r);
+    peer.updateText("first reply");
+    peer.end();
+    await tick();
+    assert.deepEqual(res.ends, ["end_turn"]);
+    const followUp = [...input, assistant("first reply"), user("next question")];
+    assert.deepEqual(r.submit(followUp, fields).admitted, err(code));
+    assert.equal(peer.prompts.length, 1);
+    assert.equal(r.processes.length, 1);
+    assert.deepEqual(peer.operations, ["stop"]);
   });
 }
 
@@ -337,6 +362,25 @@ it("keeps a held prompt in the active cap and enforces its total deadline", asyn
   assert.deepEqual(r.events, ["turn_timeout"]);
   assert.deepEqual(h.res.failures, []);
   assert.deepEqual(r.submit([...h.history, user([result(h.a), result(h.b)])]).admitted, err("result_not_used"));
+});
+
+it("refuses an overlapping process start and accepts a retry after the first start", async () => {
+  const firstStart = deferred<void>();
+  const r = rig({}, [], () => firstStart.promise);
+  const second = [user("second conversation")];
+  assert.ok(r.submit([user("first conversation")]).admitted.ok);
+  assert.deepEqual(r.submit(second).admitted, err("busy"));
+  await tick();
+  assert.equal(r.processes.length, 1);
+  assert.deepEqual(r.process().prompts, []);
+  assert.deepEqual(r.submit(second).admitted, err("busy"));
+  firstStart.resolve(undefined);
+  await tick();
+  assert.ok(r.submit(second).admitted.ok);
+  await tick();
+  assert.equal(r.processes.length, 2);
+  assert.equal(r.process().prompts.length, 1);
+  assert.equal(r.process(1).prompts.length, 1);
 });
 
 it("refuses a start at its deadline before dispatch and bounds the retry delay", async () => {
