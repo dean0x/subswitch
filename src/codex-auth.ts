@@ -310,12 +310,13 @@ export class CodexAuthManager implements ProviderAuth<"codex"> {
     if (!raw.ok) return raw;
     const file = parseAuthFile(raw.value);
     if (!file.ok) return file;
-    const owner = createHash("sha256").update(JSON.stringify([
+    // This value stays in memory and only until the renewal ends. Never log or store it.
+    const owner = JSON.stringify([
       this.oauthTokenUrl,
       file.value.tokens.account_id,
       file.value.tokens.access_token,
       file.value.tokens.refresh_token,
-    ])).digest("hex");
+    ]);
     const result = await coordinateNativeRefresh(
       "codex", this.store.coordinationKey, owner, () => this.doRefresh(),
     );

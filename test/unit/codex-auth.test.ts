@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, open, mkdir, stat, access, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, open, mkdir, readdir, stat, access, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { CodexAuthManager, codexRecordState, createFsAuthFileStore, inspectAuthFile, type AuthFileStore } from "../../src/codex-auth.js";
@@ -360,6 +360,58 @@ describe("CodexAuthManager", () => {
     const [a, b, c] = await Promise.all([auth.getCredentials(), auth.getCredentials(), auth.getCredentials()]);
     assert.ok(a!.ok && b!.ok && c!.ok);
     assert.equal(endpoint.calls.length, 1);
+  });
+
+  describe("shared renewal of one sign-in file", () => {
+    const OAUTH_URL = "http://oauth.test/token";
+    const tokensFor = (changes: Record<string, string> = {}) => authFile("", {
+      tokens: { access_token: accessToken(60_000), refresh_token: "refresh-1", account_id: "acct_1234567890", ...changes },
+    });
+
+    for (const { name, changes = {}, url = OAUTH_URL, requests } of [
+      { name: "shares one renewal for the same sign-in", requests: 1 },
+      { name: "keeps a renewal apart when the refresh token changes", changes: { refresh_token: "refresh-2" }, requests: 2 },
+      { name: "keeps a renewal apart when the access token changes", changes: { access_token: accessToken(50_000) }, requests: 2 },
+      { name: "keeps a renewal apart when the account changes", changes: { account_id: "acct_other" }, requests: 2 },
+      { name: "keeps a renewal apart when the token address changes", url: "http://oauth.test/other", requests: 2 },
+    ]) {
+      it(name, async (t) => {
+        const dir = await mkdtemp(join(tmpdir(), "subswitch-codex-renewal-"));
+        t.after(() => rm(dir, { recursive: true, force: true }));
+        const path = join(dir, "auth.json");
+        await writeFile(path, JSON.stringify(tokensFor()));
+        let markStarted = () => {};
+        const started = new Promise<void>((resolve) => { markStarted = resolve; });
+        let release = () => {};
+        const released = new Promise<void>((resolve) => { release = resolve; });
+        const urls: string[] = [];
+        const fetchImpl = (async (input: unknown) => {
+          urls.push(String(input));
+          markStarted();
+          await released;
+          return tokenResponse(accessToken(3_600_000), `renewed-${urls.length}`);
+        }) as typeof fetch;
+        const renew = (oauthTokenUrl: string) => new CodexAuthManager({
+          store: createFsAuthFileStore(path), oauthTokenUrl, logger: noopLogger,
+          events: providerEvents("codex"), fetchImpl, now: () => NOW_MS,
+        }).forceRefresh();
+
+        const first = renew(OAUTH_URL);
+        await started;
+        await writeFile(path, JSON.stringify(tokensFor(changes)));
+        const second = renew(url);
+        // The second renewal must join or queue before the first one can finish.
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        assert.deepEqual(urls, [OAUTH_URL]);
+        assert.deepEqual(await readdir(dir), ["auth.json"], "a renewal keeps its state in memory only");
+        release();
+
+        const results = await Promise.all([first, second]);
+        assert.ok(results.every((result) => result.ok));
+        assert.deepEqual(urls, [OAUTH_URL, url].slice(0, requests));
+        assert.deepEqual(await readdir(dir), ["auth.json"]);
+      });
+    }
   });
 
   it("lets a newer auth file win over its own refresh result", async () => {
