@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import * as owner from "../../src/ollama-owner.js";
 import type { LinuxOwnerSource, OllamaOwnerConnection, OllamaOwnerDeps } from "../../src/ollama-owner.js";
@@ -64,17 +67,28 @@ test("macOS refuses another owner, ambiguous peers, foreign listeners, and expos
   assert.deepEqual((await macProof(established, listen.replace("u501", "u502"))).result, denied("owner_refused"));
 });
 
-test("macOS refuses empty, truncated, malformed, mixed, and over-cap lsof data", async () => {
+test("macOS refuses empty, truncated, malformed, and mixed lsof data", async () => {
   for (const bad of ["", established.slice(0, -1), established.replace("u501\n", ""), established.replace("tIPv4\n", ""),
     established.replace(`n${accepted}\n`, ""), established.replace("TST=ESTABLISHED\n", ""),
     established.replace("f5\n", ""), established.replace("p100\n", ""), established + "p110\nu501\n",
     established.replace("f5\n", "f5\nf6\n"), established.replace("tIPv4", "tIPv6"),
-    established.replace("127.0.0.2", "127.2"), established.replace("127.0.0.1", "0177.0.0.1"), "x".repeat(65_537)]) {
+    established.replace("127.0.0.2", "127.2"), established.replace("127.0.0.1", "0177.0.0.1")]) {
     assert.deepEqual((await macProof(bad, listen)).result, denied());
   }
   assert.deepEqual((await macProof(established, "")).result, denied());
   assert.deepEqual((await macProof(established, listen.replace("LISTEN", "ESTABLISHED"))).result, denied());
   assert.deepEqual((await macProof(established, listen.replace(":11434", ":11435"))).result, denied());
+});
+
+test("macOS refuses valid lsof data above 64 KiB", async () => {
+  const cap = 64 * 1024;
+  const data = (count: number) => established + Array.from({ length: count }, (_, i) =>
+    lsofSocket(i + 10, "127.0.0.1:40000->127.0.0.1:2", "ESTABLISHED")).join("");
+  const under = data(10);
+  const over = data(2_000);
+  assert.ok(Buffer.byteLength(under) < cap && Buffer.byteLength(over) > cap);
+  assert.deepEqual((await macProof(under, listen)).result, proven);
+  assert.deepEqual((await macProof(over, listen)).result, denied());
 });
 
 const v6Peer: OllamaOwnerConnection = {
@@ -107,6 +121,27 @@ test("macOS returns a closed verdict when the helper fails; unsupported systems 
   }
   assert.deepEqual(await owner.proveOllamaOwner(peer, budget(), { platform: "win32", uid: ownerUid }), denied());
 });
+
+test("the lsof runner passes exact options and returns stdout", async () => {
+  const signal = new AbortController().signal;
+  const run = owner.createLsofRunner((file, args, options, done) => {
+    assert.deepEqual([file, args, options], ["/usr/sbin/lsof", ["-nP"], {
+      shell: false, env: {}, encoding: "utf8", maxBuffer: 65_536,
+      timeout: 500, signal, killSignal: "SIGKILL",
+    }]);
+    done(null, established, "");
+  });
+  assert.equal(await run("/usr/sbin/lsof", ["-nP"], 500, signal), established);
+});
+
+for (const [name, error, stderr] of [
+  ["a process error", new Error("helper failed"), ""], ["text on stderr", null, "helper warning"],
+] as const) {
+  test(`the lsof runner rejects ${name}`, async () => {
+    const run = owner.createLsofRunner((_file, _args, _options, done) => done(error, established, stderr));
+    await assert.rejects(run("/usr/sbin/lsof", ["-nP"], 500, new AbortController().signal), denied());
+  });
+}
 
 const procHeader = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
 const proc6Header = procHeader.replace("rem_address", "remote_address");
@@ -181,9 +216,33 @@ test("Linux refuses foreign, shared, unprovable, exposed and mixed evidence", as
   assert.deepEqual(await linuxProof(fakeProc({ procs: { "100": { "5": "socket:[612]" }, "101": { "4": "socket:[611]" } } })), denied("owner_refused"));
   assert.deepEqual(await linuxProof(fakeProc({ tcp6: proc6Header + row("0".repeat(32) + ":2CAA", "0".repeat(32) + ":0000", "0A", "614") })), denied("listener_exposed"));
   for (const bad of ["", procHeader, procHeader + listenRow + acceptedRow.trimEnd(),
-    procHeader + listenRow + acceptedRow.replace(" 0 612 ", " "), " ".repeat(8 * 1024 * 1024 + 1)]) {
+    procHeader + listenRow + acceptedRow.replace(" 0 612 ", " ")]) {
     assert.deepEqual(await linuxProof(fakeProc({ tcp: bad })), denied());
   }
+});
+
+test("Linux refuses a valid TCP table above 8 MiB", async () => {
+  const cap = 8 * 1024 * 1024;
+  const table = (count: number) => procHeader + listenRow + acceptedRow + Array.from({ length: count }, (_, i) =>
+    row("0100007F:0001", "00000000:0000", "0A", String(1_000 + i))).join("");
+  const under = table(10);
+  const over = table(100_000);
+  assert.ok(Buffer.byteLength(under) < cap && Buffer.byteLength(over) > cap);
+  assert.deepEqual(await linuxProof(fakeProc({ tcp: under })), proven);
+  assert.deepEqual(await linuxProof(fakeProc({ tcp: over })), denied());
+});
+
+test("the Linux source reads a file at the cap and refuses one byte more", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "subswitch-owner-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, "tcp");
+  const cap = 16;
+  const content = "x".repeat(cap);
+  const signal = new AbortController().signal;
+  await writeFile(path, content);
+  assert.equal(await owner.linuxOwnerSource.text(path, cap, signal), content);
+  await writeFile(path, content + "x");
+  assert.equal(await owner.linuxOwnerSource.text(path, cap, signal), "");
 });
 
 test("Linux skips the unreadable processes of a systemd user session and proves the owner", async () => {
@@ -293,6 +352,16 @@ test("Linux accounts for IPv6 and checks the process UID, start time and refresh
   }
   assert.deepEqual(await linuxProof(fakeProc({ text: (p) => p === "/proc/100/status" ? "Name:\tfixture\n" : undefined })), denied());
 });
+
+for (const [name, address, error] of [
+  ["loopback", "0300007F", "owner_unverified"], ["wildcard", "00000000", "listener_exposed"],
+] as const) {
+  test(`Linux refuses a ${name} listener added before the second table read`, async () => {
+    const tcp = procHeader + listenRow + acceptedRow + row(`${address}:2CAA`, "00000000:0000", "0A", "615");
+    const proc = fakeProc({ text: (path, count) => path === "/proc/net/tcp" && count === 2 ? tcp : undefined });
+    assert.deepEqual(await linuxProof(proc), denied(error));
+  });
+}
 
 test("Linux refuses excess process folders or descriptor entries before it can prove the owner", async () => {
   for (const [path, cap] of [["/proc", 4_096], ["/proc/100/fd", 65_536]] as const) {
