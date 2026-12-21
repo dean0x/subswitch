@@ -1,4 +1,3 @@
-import { execFile } from "node:child_process";
 import { open, opendir, readlink } from "node:fs/promises";
 import { isIPv4, SocketAddress } from "node:net";
 import { endianness } from "node:os";
@@ -38,7 +37,22 @@ export interface LinuxOwnerSource {
   link(path: string): Promise<string>;
 }
 
-type RunLsof = (file: string, args: readonly string[], timeout: number, signal: AbortSignal) => Promise<string>;
+type RunLsof = (file: typeof LSOF_PATH, args: readonly string[], timeout: number, signal: AbortSignal) => Promise<string>;
+
+type ExecLsof = (
+  file: typeof LSOF_PATH,
+  args: readonly string[],
+  options: {
+    readonly shell: false;
+    readonly env: Readonly<Record<string, never>>;
+    readonly encoding: "utf8";
+    readonly maxBuffer: number;
+    readonly timeout: number;
+    readonly signal: AbortSignal;
+    readonly killSignal: "SIGKILL";
+  },
+  callback: (error: Error | null, stdout: string, stderr: string) => void,
+) => void;
 
 export interface OllamaOwnerDeps {
   readonly platform: string;
@@ -206,15 +220,17 @@ function selectListeners<T extends SocketRow>(rows: readonly T[], server: Ollama
   return rows.some((row) => sameEndpoint(row.local, server)) ? ok(rows) : unverified;
 }
 
-const runLsof: RunLsof = (file, args, timeout, signal) => new Promise((resolve, reject) => {
-  execFile(file, [...args], {
-    shell: false, env: {}, encoding: "utf8", maxBuffer: MAX_LSOF_BYTES,
-    timeout, signal, killSignal: "SIGKILL",
-  }, (error, stdout, stderr) => {
-    if (error || stderr !== "") reject(unverified);
-    else resolve(stdout);
+export function createLsofRunner(execFile: ExecLsof): RunLsof {
+  return (file, args, timeout, signal) => new Promise((resolve, reject) => {
+    execFile(file, [...args], {
+      shell: false, env: {}, encoding: "utf8", maxBuffer: MAX_LSOF_BYTES,
+      timeout, signal, killSignal: "SIGKILL",
+    }, (error, stdout, stderr) => {
+      if (error || stderr !== "") reject(unverified);
+      else resolve(stdout);
+    });
   });
-});
+}
 
 async function runBounded<T>(budget: OllamaOwnerBudget, action: (signal: AbortSignal, timeout: number) => Promise<OwnerResult<T>>): Promise<OwnerResult<T>> {
   const timeout = Math.min(PROOF_MS, Math.floor(budget.deadline - Date.now()));
@@ -424,7 +440,7 @@ export async function proveOllamaOwner(
   if (deps.uid === undefined || client.family !== server.family || sameEndpoint(client, server) ||
     !validPort(client.port) || !validPort(server.port) || !loopback(client) || !loopback(server)) return unverified;
   switch (deps.platform) {
-    case "darwin": return proveMac(connection, deps.uid, budget, deps.runLsof ?? runLsof);
+    case "darwin": return deps.runLsof === undefined ? unverified : proveMac(connection, deps.uid, budget, deps.runLsof);
     case "linux": {
       const { uid, proc = linuxOwnerSource } = deps;
       return runBounded(budget, (signal) => proveLinux(connection, uid, proc, signal));

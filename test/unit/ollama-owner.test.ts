@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import { test } from "node:test";
 import * as owner from "../../src/ollama-owner.js";
 import type { LinuxOwnerSource, OllamaOwnerConnection, OllamaOwnerDeps } from "../../src/ollama-owner.js";
@@ -84,6 +86,17 @@ test("macOS proves IPv6 loopback and accounts for listeners in both families", a
   const samePid = listen + lsofSocket(6, "[::1]:11434", "LISTEN", 6);
   assert.deepEqual((await macProof(connection, samePid, v6Peer)).result, proven);
   assert.deepEqual((await macProof(connection, listen, v6Peer)).result, denied());
+});
+
+test("macOS returns unverified without a runner and does not start lsof", async (t) => {
+  const exec = t.mock.method(childProcess, "execFile", () => { throw new Error("Unexpected lsof execution"); });
+  syncBuiltinESMExports();
+  t.after(() => { exec.mock.restore(); syncBuiltinESMExports(); });
+
+  const result = await owner.proveOllamaOwner(peer, budget(), { platform: "darwin", uid: ownerUid });
+
+  assert.deepEqual(result, denied());
+  assert.equal(exec.mock.callCount(), 0);
 });
 
 test("macOS returns a closed verdict when the helper fails; unsupported systems do not start it", async () => {

@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { connect, createServer } from "node:net";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
-import { proveOllamaOwner } from "../../src/ollama-owner.js";
+import { createLsofRunner, proveOllamaOwner } from "../../src/ollama-owner.js";
 import type { OllamaOwnerConnection } from "../../src/ollama-owner.js";
 
 const supported = process.platform === "darwin" || process.platform === "linux";
@@ -50,8 +50,12 @@ async function stopChild(child: ChildProcess) {
   await closed;
 }
 
+const runLsof = createLsofRunner(execFile);
+
 function proveFixture(connection: OllamaOwnerConnection) {
-  return proveOllamaOwner(connection, { deadline: Date.now() + 1_800, signal: AbortSignal.timeout(1_800) });
+  return proveOllamaOwner(connection, { deadline: Date.now() + 1_800, signal: AbortSignal.timeout(1_800) }, {
+    platform: process.platform, uid: process.getuid?.(), runLsof,
+  });
 }
 
 test("real IPv4 and IPv6 connections prove the child pid, not the same-user client pid", { skip: !supported, timeout: 4_000 }, async (t) => {
