@@ -15,7 +15,7 @@ const paidOnlyFamilies = new Set(CURSOR_FAMILIES
   .map(({ family }) => family));
 
 // Project only fields used by Cursor. Effort selects a declared CLI ID.
-const cursorRequestSchema = AnthropicRequestSchema.pick({
+export const cursorRequestSchema = AnthropicRequestSchema.pick({
   model: true, messages: true, system: true, tools: true, stream: true,
 }).strip().extend({
   max_tokens: z.int().positive(),
@@ -45,7 +45,7 @@ const mediaKind = (block: unknown): "image" | "document" | undefined => {
   return block.type === "image" || block.type === "document" ? block.type : undefined;
 };
 
-const unsupportedMedia = (messages: PreparedCursorRequest["messages"]) => {
+export const unsupportedMedia = (messages: PreparedCursorRequest["messages"]) => {
   // The relay caps the buffered body before it passes parsed messages to this function.
   for (const { role, content } of messages) {
     if (typeof content === "string") continue;

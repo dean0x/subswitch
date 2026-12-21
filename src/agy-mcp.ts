@@ -33,7 +33,10 @@ export interface AgyMcpToolResult {
 export interface AgyMcpCall {
   readonly name: string;
   readonly input: ObjectValue;
-  readonly answer: (result: AgyMcpToolResult) => void;
+  readonly session: object;
+  readonly requestId: AgyRpcId;
+  readonly isOpen: () => boolean;
+  readonly answer: (result: AgyMcpToolResult) => boolean;
 }
 
 /** The owner returns the same turn object from setup to the end of one ACP prompt. */
@@ -63,6 +66,7 @@ interface HeldPost {
 interface Binding {
   readonly owner: Owner;
   readonly capability: Buffer;
+  readonly sessionOwner: object;
   readonly lifecycle: AbortController;
   readonly held: Map<AgyRpcId, HeldPost>;
   readonly reserved: Set<AgyRpcId>;
@@ -123,8 +127,9 @@ const hold = async (binding: Binding, id: AgyRpcId, params: unknown, res: Server
   const data = object(params);
   const name = data?.name;
   const input = object(data?.arguments);
+  const session = binding.session;
   const decline = () => answer(res, 200, rpcResult(id, notice));
-  if (turn === undefined || typeof name !== "string" || !isAgyToolName(name)
+  if (session === undefined || turn === undefined || typeof name !== "string" || !isAgyToolName(name)
     || !turn.tools.some((tool) => tool.name === name) || input === undefined || !withinToolInputLimit(input)) {
     decline();
     return;
@@ -146,16 +151,18 @@ const hold = async (binding: Binding, id: AgyRpcId, params: unknown, res: Server
     return;
   }
   binding.reserved.add(id);
-  const result = await new Promise<AgyMcpToolResult>((resolve) => {
-    const finish = (result: AgyMcpToolResult): boolean => {
+  const { result, consumed } = await new Promise<{ result: AgyMcpToolResult; consumed: boolean }>((resolve) => {
+    const finish = (result: AgyMcpToolResult, consumed = false): boolean => {
       if (binding.held.get(id) !== post) return false;
       binding.held.delete(id);
       clearTimeout(timer);
       res.off("close", reportLost);
-      resolve(result);
+      resolve({ result, consumed });
       return true;
     };
-    const call: AgyMcpCall = { name, input, answer: (result) => { finish(result); } };
+    const isOpen = () => binding.held.get(id) === post && !res.destroyed && !res.writableEnded;
+    const call: AgyMcpCall = { name, input, session: binding.sessionOwner, requestId: id, isOpen,
+      answer: (result) => isOpen() && finish(result, true) };
     const post: HeldPost = { settleLost: () => finish(notice), notifyLost: () => turn.lost(call) };
     const reportLost = (): void => { if (post.settleLost()) post.notifyLost(); };
     const timer = setTimeout(reportLost, binding.owner.holdTimeoutMs);
@@ -164,7 +171,16 @@ const hold = async (binding: Binding, id: AgyRpcId, params: unknown, res: Server
     const accepted = turn.hold(call);
     if (!accepted.ok && finish(notice)) turn.fail(accepted.error);
   });
-  answer(res, 200, rpcResult(id, result));
+  if (!consumed) { answer(res, 200, rpcResult(id, result)); return; }
+  if (res.destroyed) { turn.fail("process_exited"); return; }
+  const failed = (): void => {
+    res.off("error", failed).off("close", failed);
+    if (!res.writableFinished) turn.fail("process_exited");
+  };
+  res.once("error", failed).once("close", failed);
+  res.once("finish", () => { res.off("error", failed).off("close", failed); });
+  try { answer(res, 200, rpcResult(id, result)); }
+  catch { turn.fail("process_exited"); }
 };
 
 export const createAgyMcp = () => {
@@ -189,7 +205,7 @@ export const createAgyMcp = () => {
         return err("controls_unavailable");
       }
       const value = randomBytes(32).toString("base64url");
-      const binding: Binding = { owner, capability: Buffer.from(value, "ascii"), lifecycle: new AbortController(),
+      const binding: Binding = { owner, capability: Buffer.from(value, "ascii"), sessionOwner: {}, lifecycle: new AbortController(),
         held: new Map(), reserved: new Set(), open: 0 };
       const release = () => revoke(binding);
       bindings.add(binding);
@@ -222,7 +238,9 @@ export const createAgyMcp = () => {
         if (suppliedSession === undefined || !timingSafeEqual(suppliedSession, session)) { rejectUpload(404); return; }
       } else if (req.headers[SESSION] !== undefined || req.method === "DELETE") { rejectUpload(404); return; }
       if (req.method === "DELETE") {
+        const turn = binding.owner.currentTurn();
         revoke(binding);
+        turn?.fail("result_not_used");
         answer(res, 204);
         drainRejectedUpload(req);
         return;

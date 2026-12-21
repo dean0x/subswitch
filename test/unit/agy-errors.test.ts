@@ -6,9 +6,10 @@ import { AGY_FIXED_LIMITS } from "../../src/agy-limits.js";
 it("defines one non-retryable reply and distinct event for each agy failure", () => {
   assert.deepEqual(new Set(Object.keys(AGY_ERRORS)), new Set([
     "acp_protocol", "agy_error", "agy_not_signed_in", "bad_id", "binary_missing", "builtin_tool_blocked", "busy",
-    "controls_unavailable", "conversation_busy", "conversation_cap", "late_tool_call", "launcher_unverified",
-    "permission_unanswerable", "process_cap", "process_exited", "prompt_too_large", "relay_shutting_down",
-    "result_not_used", "start_failed", "start_timeout", "stream_idle", "tool_id_collision",
+    "controls_unavailable", "conversation_busy", "conversation_cap", "document_unsupported", "forced_tool_choice",
+    "image_unsupported", "invalid_request", "late_tool_call", "launcher_unverified", "permission_unanswerable", "process_cap",
+    "process_exited", "prompt_too_large", "relay_shutting_down", "result_not_used", "start_failed", "start_timeout",
+    "stop_sequences_unsupported", "stream_idle", "system_text_changed", "tool_id_collision", "tool_list_changed",
     "tool_result_too_large", "tool_results_mismatch", "too_many_tool_calls", "turn_timeout", "version_unsupported",
   ]));
   const entries = Object.values(AGY_ERRORS);

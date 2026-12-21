@@ -68,6 +68,34 @@ export const AGY_ERRORS = {
     status: 503, type: "api_error", event: AGY_EVENTS.relayShuttingDown, headers: NO_RETRY,
     text: "The relay will stop.",
   },
+  invalid_request: {
+    status: 400, type: "invalid_request_error", event: AGY_EVENTS.invalidRequest, headers: NO_RETRY,
+    text: "The request has an invalid format for agy.",
+  },
+  stop_sequences_unsupported: {
+    status: 400, type: "invalid_request_error", event: AGY_EVENTS.stopSequencesUnsupported, headers: NO_RETRY,
+    text: "The agy route does not support stop sequences.",
+  },
+  forced_tool_choice: {
+    status: 400, type: "invalid_request_error", event: AGY_EVENTS.forcedToolChoice, headers: NO_RETRY,
+    text: "The agy route does not support forced tool choice.",
+  },
+  image_unsupported: {
+    status: 400, type: "invalid_request_error", event: AGY_EVENTS.imageUnsupported, headers: NO_RETRY,
+    text: "The agy route does not support images.",
+  },
+  document_unsupported: {
+    status: 400, type: "invalid_request_error", event: AGY_EVENTS.documentUnsupported, headers: NO_RETRY,
+    text: "The agy route does not support documents.",
+  },
+  tool_list_changed: {
+    status: 400, type: "invalid_request_error", event: AGY_EVENTS.toolListChanged, headers: NO_RETRY,
+    text: "The tool list changed during the agy conversation. Send a new message.",
+  },
+  system_text_changed: {
+    status: 400, type: "invalid_request_error", event: AGY_EVENTS.systemTextChanged, headers: NO_RETRY,
+    text: "The system text changed during the agy conversation. Send a new message.",
+  },
   tool_results_mismatch: {
     status: 400, type: "invalid_request_error", event: AGY_EVENTS.toolResultsMismatch, headers: NO_RETRY,
     text: "The tool results do not match the held agy tool calls.",

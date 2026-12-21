@@ -46,6 +46,7 @@ const toolResult = z.object({ type: z.literal("tool_result"), tool_use_id: z.str
 const thinking = z.object({ type: z.enum(["thinking", "redacted_thinking"]) });
 const content = z.discriminatedUnion("type", [text, toolUse, toolResult, thinking]);
 const lastUserContent = z.discriminatedUnion("type", [text, toolResult]);
+export { content as cursorHistoryBlockSchema, text as cursorTextBlockSchema };
 
 const blocksOf = (message: AnthropicMessage): readonly Record<string, unknown>[] =>
   typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content;

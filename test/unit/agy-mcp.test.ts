@@ -152,6 +152,13 @@ for (const cause of ["delete", "exit", "conversation", "shutdown"] as const) {
   });
 }
 
+it("reports session loss when DELETE has no held POST", async (t) => {
+  const peer = (await rig(t)).bind();
+  await init(peer);
+  assert.equal((await peer.send("DELETE")).status, 204);
+  assert.deepEqual(peer.failures, ["result_not_used"]);
+});
+
 it("lists only the effective tools and refuses calls outside the prompt window", async (t) => {
   const { bind } = await rig(t);
   const live = bind();
@@ -223,8 +230,11 @@ it("reserves a request id before holding and keeps it until a new turn", async (
   assert.ok(call);
   await isError(await peer.call());
   const failedTool = { ...completed, isError: true };
-  call.answer(failedTool);
-  call.answer(completed);
+  assert.equal(call.requestId, 1);
+  assert.equal(call.isOpen(), true);
+  assert.equal(call.answer(failedTool), true);
+  assert.equal(call.isOpen(), false);
+  assert.equal(call.answer(completed), false);
   assert.deepEqual(await (await pending).json(), { jsonrpc: "2.0", id: 1, result: failedTool });
   await isError(await peer.call());
   assert.equal(peer.calls.length, 1);

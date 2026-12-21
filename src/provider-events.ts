@@ -192,6 +192,13 @@ export const AGY_EVENTS = {
   tooManyToolCalls: "agy_too_many_tool_calls",
   turnTimeout: "agy_turn_timeout",
   versionUnsupported: "agy_version_unsupported",
+  documentUnsupported: "agy_document_unsupported",
+  forcedToolChoice: "agy_forced_tool_choice",
+  imageUnsupported: "agy_image_unsupported",
+  invalidRequest: "agy_invalid_request",
+  stopSequencesUnsupported: "agy_stop_sequences_unsupported",
+  systemTextChanged: "agy_system_text_changed",
+  toolListChanged: "agy_tool_list_changed",
 } as const satisfies Readonly<Record<string, `agy_${string}`>>;
 /**
  * Kimi leg events: the provider table, plus local request and sign-in events.

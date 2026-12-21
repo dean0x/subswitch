@@ -1,0 +1,331 @@
+import assert from "node:assert/strict";
+import { it } from "node:test";
+import { createAgyConversations, type AgyConversationDeps, type AgyConversationReply, type AgySession } from "../../src/agy-conversation.js";
+import type { AgyToolUse } from "../../src/agy-history.js";
+import type { AgyMcpCall, AgyMcpToolResult } from "../../src/agy-mcp.js";
+import type { AnthropicMessage } from "../../src/anthropic-wire-types.js";
+import { err, ok } from "../../src/result.js";
+
+const tools = [{ name: "Read", input_schema: { type: "object" } }];
+const user = (content: AnthropicMessage["content"]): AnthropicMessage => ({ role: "user", content });
+const assistant = (content: AnthropicMessage["content"]): AnthropicMessage => ({ role: "assistant", content });
+const result = (id: string, content: unknown = "answer", is_error = false) => ({ type: "tool_result", tool_use_id: id, content, is_error });
+const deferred = <T>() => {
+  let resolve = (_value: T): void => {};
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+};
+const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+const options = { maxConversations: 4, maxLiveProcesses: 2, maxActivePrompts: 2, maxHeldCalls: 4,
+  conversationIdleMs: 100, toolCallWindowMs: 10, startTimeoutMs: 500, requestTimeoutMs: 1000,
+  streamIdleTimeoutMs: 200, maxPromptBytes: 4096 };
+
+const rig = (limits: Partial<typeof options> = {}, ids: readonly string[] = []) => {
+  let now = 0;
+  let draws = 0;
+  const timers = new Map<() => void, number>();
+  const processes: ReturnType<typeof fakeProcess>[] = [];
+  const events: string[] = [];
+  const deps: AgyConversationDeps = {
+    now: () => now,
+    schedule: (ms, call) => { timers.set(call, now + ms); return () => { timers.delete(call); }; },
+    randomToolId: () => ids[draws++] ?? draws.toString(16).padStart(32, "0"),
+    report: (error) => { events.push(error); },
+    start: async (context) => {
+      const peer = fakeProcess(context);
+      processes.push(peer);
+      return ok(peer.session);
+    },
+  };
+  const manager = createAgyConversations({ ...options, ...limits }, deps);
+  const submit = (messages: AnthropicMessage[], fields: object = {}) => {
+    const res = response();
+    const admitted = manager.submit("neon", { model: "agy:neon", max_tokens: 100, messages, tools, ...fields }, res.reply);
+    return { ...res, admitted };
+  };
+  const advance = (ms: number) => {
+    now += ms;
+    for (const [call, deadline] of [...timers.entries()].sort((a, b) => a[1] - b[1])) {
+      if (deadline <= now && timers.delete(call)) call();
+    }
+  };
+  const process = (slot = 0) => { const peer = processes[slot]; assert.ok(peer); return peer; };
+  return { submit, advance, process, processes, manager, events };
+};
+
+const fakeProcess = (ctx: Parameters<AgyConversationDeps["start"]>[0]) => {
+  const prompts: string[] = [];
+  const operations: string[] = [];
+  const sessionOwner = {};
+  const turns: ReturnType<typeof deferred<Awaited<ReturnType<AgySession["prompt"]>>>>[] = [];
+  let reqId = 0;
+  const session: AgySession = {
+    bridgeName: "ssabcdefghijklmnop",
+    prompt: (prompt) => { prompts.push(prompt); const run = deferred<Awaited<ReturnType<AgySession["prompt"]>>>(); turns.push(run); return run.promise; },
+    cancel: () => { operations.push("cancel"); return ok(undefined); },
+    stop: async () => { operations.push("stop"); },
+  };
+  const call = (opts: { closeOnAnswer?: boolean } = {}) => {
+    const answers: AgyMcpToolResult[] = [];
+    let open = true;
+    const post: AgyMcpCall = { name: "Read", input: {}, session: sessionOwner, requestId: ++reqId, isOpen: () => open,
+      answer: (item) => { if (!open || opts.closeOnAnswer === true) return false; open = false; answers.push(item); return true; } };
+    const turn = ctx.currentTurn();
+    assert.ok(turn);
+    const held = turn.hold(post);
+    return { held, answers, lose: () => { open = false; turn.lost(post); }, close: () => { open = false; }, post };
+  };
+  const updateText = (text: string) => ctx.onUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+  const end = (reason: "end_turn" | "cancelled" = "end_turn") => turns.at(-1)?.resolve(ok({ stopReason: reason }));
+  return { ctx, session, prompts, operations, call, updateText, end,
+    fail: () => turns.at(-1)?.resolve(err("agy_error")) };
+};
+
+const response = () => {
+  const future = new AbortController();
+  const deltas: string[] = [];
+  const uses: AgyToolUse[] = [];
+  const ends: string[] = [];
+  const failures: string[] = [];
+  const reply: AgyConversationReply = { signal: future.signal, text: (text) => { deltas.push(text); },
+    tools: (items) => { uses.push(...items); }, end: (reply) => { ends.push(reply.stopReason); },
+    fail: (error) => { failures.push(error); } };
+  return { reply, deltas, uses, ends, failures, disconnect: () => future.abort() };
+};
+
+const begin = async (r: ReturnType<typeof rig>) => {
+  const input = [user("read these files")];
+  const res = r.submit(input);
+  assert.ok(res.admitted.ok);
+  await tick();
+  return { input, res, peer: r.process() };
+};
+
+const holdTwo = async (r: ReturnType<typeof rig>) => {
+  const start = await begin(r);
+  const first = start.peer.call();
+  const second = start.peer.call();
+  r.advance(10);
+  const ids = start.res.uses.map(({ id }) => id);
+  assert.equal(ids.length, 2);
+  const [a, b] = ids;
+  assert.ok(a && b && a !== b);
+  return { ...start, first, second, a, b, history: [...start.input, assistant(start.res.uses)] };
+};
+
+it("answers a whole ordered batch once and resumes the same prompt", async () => {
+  const r = rig();
+  const h = await holdTwo(r);
+  assert.match(h.a, /^toolu_agy_[0-9a-f]{32}$/);
+  assert.deepEqual(r.submit(h.input).admitted, err("conversation_busy"));
+  h.peer.updateText("buffered");
+  const next = [...h.history, user([result(h.a), result(h.b, [{ type: "text", text: "failed" }], true)]), user("separate reminder")];
+  const res = r.submit(next);
+  assert.ok(res.admitted.ok);
+  assert.deepEqual(h.first.answers, [{ isError: false, content: [{ type: "text", text: "answer" }] }]);
+  assert.deepEqual(h.second.answers, [{ isError: true, content: [{ type: "text", text: "failed" },
+    { type: "text", text: "Additional user text follows:\nseparate reminder" }] }]);
+  assert.equal(h.peer.prompts.length, 1);
+  assert.deepEqual(r.submit(h.input).admitted, err("conversation_busy"));
+  assert.deepEqual(res.deltas, ["buffered"]);
+  assert.deepEqual(r.submit(next).admitted, err("result_not_used"));
+  h.peer.end();
+  await tick();
+  assert.deepEqual(res.ends, ["end_turn"]);
+});
+
+for (const scenario of ["reordered", "missing", "duplicate", "foreign", "shape", "media", "size", "closed", "tools", "system"] as const) {
+  it(`answers no POST when the batch has a ${scenario} failure`, async () => {
+    const r = rig();
+    const h = await holdTwo(r);
+    let blocks = [result(h.a), result(h.b)];
+    let fields: object = {};
+    let code = "tool_results_mismatch";
+    switch (scenario) {
+      case "reordered": blocks.reverse(); break;
+      case "missing": blocks.pop(); break;
+      case "duplicate": blocks = [result(h.a), result(h.a)]; break;
+      case "foreign": blocks = [result(h.a), result("toolu_agy_foreign")]; code = "result_not_used"; break;
+      case "shape": blocks = [result(h.a), result(h.b, 19)]; break;
+      case "media": blocks = [result(h.a), result(h.b, [{ type: "document" }])]; break;
+      case "size": blocks = [result(h.a), result(h.b, "x".repeat(1_048_576))]; code = "tool_result_too_large"; break;
+      case "closed": h.second.close(); code = "result_not_used"; break;
+      case "tools": fields = { tool_choice: { type: "none" } }; code = "tool_list_changed"; break;
+      case "system": fields = { system: "different" }; code = "system_text_changed"; break;
+    }
+    assert.deepEqual(r.submit([...h.history, user(blocks), user("another message")], fields).admitted, err(code));
+    assert.deepEqual([h.first.answers, h.second.answers, h.peer.operations], [[], [], ["cancel", "stop"]]);
+    assert.deepEqual(r.submit([...h.history, user([result(h.a), result(h.b)])]).admitted, err("result_not_used"));
+  });
+}
+
+it("refuses an orphan result anywhere in the new turn, even after a restart", async () => {
+  const r = rig();
+  const orphan = result("toolu_agy_missing");
+  assert.deepEqual(r.submit([user([orphan]), user("reminder")]).admitted, err("result_not_used"));
+  assert.deepEqual(r.submit([{ role: "system", content: [orphan] }, user("reminder")]).admitted, err("result_not_used"));
+  assert.equal(r.processes.length, 0);
+  assert.ok(r.submit([user([orphan]), assistant("old reply"), user("new request")]).admitted.ok);
+  await tick();
+  assert.equal(r.processes.length, 1);
+});
+
+it("does not answer a live call from a different history", async () => {
+  const r = rig();
+  const h = await holdTwo(r);
+  assert.deepEqual(r.submit([user("other history"), ...h.history.slice(1), user([result(h.a), result(h.b)])]).admitted, err("result_not_used"));
+  assert.deepEqual(h.first.answers, []);
+  assert.ok(r.submit([...h.history, user([result(h.a), result(h.b)])]).admitted.ok);
+});
+
+it("fails closed on the second outgoing id collision", async () => {
+  const r = rig({}, Array(3).fill("0".repeat(32)));
+  const { peer, res } = await begin(r);
+  peer.call();
+  assert.deepEqual(peer.call().held, err("tool_id_collision"));
+  assert.deepEqual(res.failures, ["tool_id_collision"]);
+  assert.deepEqual(res.uses, []);
+});
+
+it("stops a conversation on a lost POST or late parallel call", async () => {
+  const r = rig();
+  const h = await holdTwo(r);
+  h.first.lose();
+  assert.deepEqual(h.peer.operations, ["cancel", "stop"]);
+  assert.deepEqual(h.res.failures, []);
+  assert.deepEqual(r.submit([...h.history, user([result(h.a), result(h.b)])]).admitted, err("result_not_used"));
+  const second = rig();
+  const next = await holdTwo(second);
+  assert.deepEqual(next.peer.call().held, err("late_tool_call"));
+  assert.deepEqual(next.peer.operations, ["cancel", "stop"]);
+});
+
+it("logs an exit while held without another reply error", async () => {
+  const r = rig();
+  const h = await holdTwo(r);
+  h.peer.ctx.onFailure("process_exited");
+  assert.deepEqual(r.events, ["process_exited"]);
+  assert.deepEqual(h.res.failures, []);
+  assert.deepEqual(r.submit([...h.history, user([result(h.a), result(h.b)])]).admitted, err("result_not_used"));
+});
+
+it("reuses a clean cancel only with the exact prior history and streamed text", async () => {
+  const r = rig();
+  const { res, input, peer } = await begin(r);
+  peer.updateText("partial");
+  res.disconnect();
+  assert.deepEqual(peer.operations, ["cancel"]);
+  peer.end("cancelled");
+  await tick();
+  assert.ok(r.submit([...input, assistant("partial"), user("next"), user("reminder")]).admitted.ok);
+  assert.equal(peer.prompts[1], "next\nreminder");
+  assert.equal(r.processes.length, 1);
+});
+
+it("starts a new process if a cancel follow-up contains more than user text", async () => {
+  const r = rig();
+  const { res, input, peer } = await begin(r);
+  res.disconnect();
+  peer.end("cancelled");
+  await tick();
+  assert.ok(r.submit([...input, { role: "system", content: "new system message" }, user("next")]).admitted.ok);
+  await tick();
+  assert.equal(peer.prompts.length, 1);
+  assert.equal(r.processes.length, 2);
+});
+
+it("does not trust an old bridge ID when an update names a different tool", async () => {
+  const r = rig();
+  const { peer, res } = await begin(r);
+  const update = { toolCallId: "peer-id", status: "in_progress" };
+  peer.ctx.onUpdate({ ...update, sessionUpdate: "tool_call", rawInput: { toolName: "mcp_ssabcdefghijklmnop_Read" } });
+  peer.ctx.onUpdate({ ...update, sessionUpdate: "tool_call_update", rawInput: { toolName: "not-the-bridge" } });
+  assert.deepEqual(res.failures, ["builtin_tool_blocked"]);
+});
+
+it("stops when ACP reports a failed bridge call while its POST is open", async () => {
+  const r = rig();
+  const h = await holdTwo(r);
+  h.peer.ctx.onUpdate({ sessionUpdate: "tool_call", toolCallId: "peer-id", rawInput: { toolName: "mcp_ssabcdefghijklmnop_Read" } });
+  h.peer.ctx.onUpdate({ sessionUpdate: "tool_call_update", toolCallId: "peer-id", status: "failed" });
+  assert.deepEqual(h.peer.operations, ["cancel", "stop"]);
+  assert.deepEqual(h.first.answers, []);
+});
+
+it("does not replay a consumed call when an MCP write or ACP prompt fails", async () => {
+  const r = rig();
+  const { peer, res, input } = await begin(r);
+  peer.call({ closeOnAnswer: true });
+  r.advance(10);
+  const id = res.uses[0]?.id;
+  assert.ok(id);
+  const continuation = [...input, assistant(res.uses), user([result(id)])];
+  const next = r.submit(continuation);
+  assert.deepEqual(next.failures, ["process_exited"]);
+  assert.deepEqual(r.submit(continuation).admitted, err("result_not_used"));
+
+  const other = rig();
+  const h = await holdTwo(other);
+  const accepted = other.submit([...h.history, user([result(h.a), result(h.b)])]);
+  h.peer.fail();
+  await tick();
+  assert.deepEqual(accepted.failures, ["acp_protocol"]);
+});
+
+it("stops a process when cancel grace expires", async () => {
+  const r = rig();
+  const { res, peer } = await begin(r);
+  res.disconnect();
+  r.advance(4999);
+  assert.deepEqual(peer.operations, ["cancel"]);
+  r.advance(1);
+  assert.deepEqual(peer.operations, ["cancel", "stop"]);
+});
+
+it("evicts the least recently used idle process but never a held one", async () => {
+  const r = rig({ maxLiveProcesses: 1 });
+  const h = await holdTwo(r);
+  assert.deepEqual(r.submit([user("other conversation")]).admitted, err("process_cap"));
+  assert.ok(r.submit([...h.history, user([result(h.a), result(h.b)])]).admitted.ok);
+  h.peer.end();
+  await tick();
+  assert.ok(r.submit([user("other conversation")]).admitted.ok);
+  await tick();
+  assert.deepEqual(h.peer.operations, ["stop"]);
+  assert.equal(r.processes.length, 2);
+});
+
+it("checks new IDs against recently consumed IDs", async () => {
+  const first = "0".repeat(32);
+  const second = "1".repeat(32);
+  const r = rig({}, [first, second, first, second]);
+  const h = await holdTwo(r);
+  const res = r.submit([...h.history, user([result(h.a), result(h.b)])]);
+  assert.ok(res.admitted.ok);
+  assert.deepEqual(h.peer.call().held, err("tool_id_collision"));
+  assert.deepEqual(res.failures, ["tool_id_collision"]);
+  assert.deepEqual(res.uses, []);
+});
+
+it("keeps a held prompt in the active cap and enforces its total deadline", async () => {
+  const r = rig({ maxActivePrompts: 1, requestTimeoutMs: 50 });
+  const h = await holdTwo(r);
+  assert.deepEqual(r.submit([user("other conversation")]).admitted, err("busy"));
+  r.advance(40);
+  assert.deepEqual(r.events, ["turn_timeout"]);
+  assert.deepEqual(h.res.failures, []);
+  assert.deepEqual(r.submit([...h.history, user([result(h.a), result(h.b)])]).admitted, err("result_not_used"));
+});
+
+it("enforces the silence limit and shuts down without accepting new work", async () => {
+  const r = rig();
+  const { peer, res } = await begin(r);
+  r.advance(199);
+  peer.ctx.onUpdate({ sessionUpdate: "plan" });
+  r.advance(199);
+  assert.deepEqual(res.failures, []);
+  r.advance(1);
+  assert.deepEqual(res.failures, ["stream_idle"]);
+  await r.manager.close();
+  assert.deepEqual(r.submit([user("after close")]).admitted, err("relay_shutting_down"));
+});
