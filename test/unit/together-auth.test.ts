@@ -15,13 +15,6 @@ const missingCredential = { ok: false, error: { ...missingKeyError, cause: "cred
 const keychainFault = { ok: false, error: missingKeyError };
 const malformedCredential = { ok: false, error: { kind: "auth", message: `Together key is malformed. ${hint}` } };
 
-const deferredKey = () => {
-  let resolve: ((output: { stdout: string }) => void) | undefined;
-  const promise = new Promise<{ stdout: string }>((done) => { resolve = done; });
-  assert.ok(resolve);
-  return { promise, resolve };
-};
-
 const harness = (overrides: Partial<TogetherKeyReaderDeps> = {}) => {
   const calls: Parameters<TogetherKeyReaderDeps["exec"]>[] = [];
   const timers: { expire: () => void; delay: number; cleared: boolean }[] = [];
@@ -189,27 +182,9 @@ for (const [name, value] of [
   });
 }
 
-it("refuses and does not hold a loaded key that the error scrub can not hold", async () => {
-  const loaded: string[] = [];
-  const onKeyLoaded = (key: string) => { loaded.push(key); return false; };
-  const env = harness({ env: keyEnv(keys.primary), onKeyLoaded });
-  assert.deepEqual(await env.auth.getCredentials(), malformedCredential);
-  assert.deepEqual(await env.auth.getCredentials(), malformedCredential);
-  const keychain = harness({ onKeyLoaded });
-  assert.deepEqual(await keychain.auth.getCredentials(), malformedCredential);
-  assert.deepEqual(loaded, [keys.primary, keys.primary, keys.primary]);
-});
-
-it("shares one first read among ten waiters and holds the success", async () => {
-  const child = deferredKey();
-  const { readKey, calls, timers } = harness({ exec: () => child.promise });
-  const waiters = Array.from({ length: 10 }, () => readKey(signal()));
-  assert.equal(calls.length, 1);
-  assert.equal(timers.length, 1);
-  child.resolve({ stdout: keys.primary });
-  assert.deepEqual(await Promise.all(waiters), Array(10).fill(keyFrom(keys.primary, "keychain")));
-  assert.deepEqual(await readKey(signal()), keyFrom(keys.primary, "keychain"));
-  assert.equal(calls.length, 1);
+it("reports the Together malformed-key reply when the error scrub refuses the key", async () => {
+  const { auth } = harness({ env: keyEnv(keys.primary), onKeyLoaded: () => false });
+  assert.deepEqual(await auth.getCredentials(), malformedCredential);
 });
 
 it("starts a new read after a failed Keychain attempt", async () => {
@@ -221,50 +196,6 @@ it("starts a new read after a failed Keychain attempt", async () => {
   assert.deepEqual(await auth.getCredentials(), keychainFault);
   assert.deepEqual(await readKey(signal()), keyFrom(keys.primary, "keychain"));
   assert.equal(calls.length, 2);
-});
-
-it("ends the first client's wait without stopping the child for a second client", async () => {
-  const child = deferredKey();
-  const { readKey, calls } = harness({ exec: () => child.promise });
-  const first = new AbortController();
-  const a = readKey(first.signal);
-  const b = readKey(signal());
-  first.abort(new Error(keys.secondary));
-  assert.deepEqual(await a, cancelled);
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0]?.[2].signal.aborted, false);
-  child.resolve({ stdout: keys.primary });
-  assert.deepEqual(await b, keyFrom(keys.primary, "keychain"));
-});
-
-it("stops the child when the last waiter cancels and preserves a new shared read", async () => {
-  const child = deferredKey();
-  const replacement = deferredKey();
-  const { readKey, calls, timers } = harness({ exec: () => calls.length === 1
-    ? child.promise : replacement.promise });
-  const first = new AbortController();
-  const second = new AbortController();
-  const a = readKey(first.signal);
-  const b = readKey(second.signal);
-  first.abort();
-  assert.deepEqual(await a, cancelled);
-  second.abort();
-  assert.deepEqual(await b, cancelled);
-  assert.equal(calls[0]?.[2].signal.aborted, true);
-  assert.equal(timers[0]?.cleared, true);
-
-  const freshFirst = new AbortController();
-  const freshSecond = new AbortController();
-  const fresh = readKey(freshFirst.signal);
-  child.resolve({ stdout: keys.primary });
-  // Let the abandoned read finish before the second waiter joins the replacement.
-  await new Promise<void>((done) => setImmediate(done));
-  const joined = readKey(freshSecond.signal);
-  assert.equal(calls.length, 2);
-  freshFirst.abort();
-  freshSecond.abort();
-  assert.deepEqual(await Promise.all([fresh, joined]), [cancelled, cancelled]);
-  assert.equal(calls[1]?.[2].signal.aborted, true);
 });
 
 it("bounds the whole shared wait even when the exec seam does not settle on abort", async () => {

@@ -109,3 +109,92 @@ it("uses the spec's Keychain service and account, and reads attributes for prese
     ["/usr/bin/security", attributes], ["/usr/bin/security", [...attributes, "-w"]],
   ]);
 });
+
+const signal = () => new AbortController().signal;
+const keychainKey = { ok: true, value: { key: fixture, source: "keychain" } };
+const cancelled = { ok: false, error: "aborted" };
+const deferredKey = () => {
+  let resolve: ((output: { stdout: string }) => void) | undefined;
+  const promise = new Promise<{ stdout: string }>((done) => { resolve = done; });
+  assert.ok(resolve);
+  return { promise, resolve };
+};
+
+for (const source of ["env", "keychain"] as const) {
+  it(`does not cache a refused key from ${source}`, async (t) => {
+    const env = source === "env" ? { [spec.envName]: fixture } : {};
+    const exec = t.mock.fn(deps.exec);
+    const onKeyLoaded = t.mock.fn((_key: string) => false);
+    const reader = createApiKeyReader(spec, { ...deps, env, exec, onKeyLoaded });
+
+    assert.deepEqual(await reader.readKey(signal()), { ok: false, error: "malformed" });
+    assert.deepEqual(await reader.readKey(signal()), { ok: false, error: "malformed" });
+    assert.deepEqual(onKeyLoaded.mock.calls.map(({ arguments: args }) => args), [[fixture], [fixture]]);
+    assert.equal(exec.mock.callCount(), source === "env" ? 0 : 2);
+  });
+}
+
+it("shares one first read among ten waiters and caches the key", async (t) => {
+  const child = deferredKey();
+  const exec = t.mock.fn(() => child.promise);
+  const setTimer = t.mock.fn(deps.setTimer);
+  const { readKey } = createApiKeyReader(spec, { ...deps, exec, setTimer });
+
+  const waiters = Array.from({ length: 10 }, () => readKey(signal()));
+  assert.equal(exec.mock.callCount(), 1);
+  assert.equal(setTimer.mock.callCount(), 1);
+  child.resolve({ stdout: fixture });
+
+  assert.deepEqual(await Promise.all(waiters), Array(10).fill(keychainKey));
+  assert.deepEqual(await readKey(signal()), keychainKey);
+  assert.equal(exec.mock.callCount(), 1);
+});
+
+it("ends one wait without a stop of the shared read", async (t) => {
+  const child = deferredKey();
+  const exec = t.mock.fn<ApiKeyReaderDeps["exec"]>(() => child.promise);
+  const { readKey } = createApiKeyReader(spec, { ...deps, exec });
+  const first = new AbortController();
+  const a = readKey(first.signal);
+  const b = readKey(signal());
+
+  first.abort(new Error(fixture));
+  assert.deepEqual(await a, cancelled);
+  assert.equal(exec.mock.callCount(), 1);
+  assert.equal(exec.mock.calls[0]?.arguments[2].signal.aborted, false);
+  child.resolve({ stdout: fixture });
+  assert.deepEqual(await b, keychainKey);
+});
+
+it("stops the read after the last waiter cancels and keeps the replacement read", async (t) => {
+  const child = deferredKey();
+  const replacement = deferredKey();
+  const exec = t.mock.fn<ApiKeyReaderDeps["exec"]>(() => replacement.promise);
+  exec.mock.mockImplementationOnce(() => child.promise);
+  const cancelTimer = t.mock.fn();
+  const { readKey } = createApiKeyReader(spec, { ...deps, exec, setTimer: () => cancelTimer });
+  const first = new AbortController();
+  const second = new AbortController();
+  const a = readKey(first.signal);
+  const b = readKey(second.signal);
+
+  first.abort();
+  assert.deepEqual(await a, cancelled);
+  second.abort();
+  assert.deepEqual(await b, cancelled);
+  assert.equal(exec.mock.calls[0]?.arguments[2].signal.aborted, true);
+  assert.equal(cancelTimer.mock.callCount(), 1);
+
+  const freshFirst = new AbortController();
+  const freshSecond = new AbortController();
+  const fresh = readKey(freshFirst.signal);
+  child.resolve({ stdout: fixture });
+  // Let the abandoned read finish before the second waiter joins the replacement.
+  await new Promise<void>((done) => setImmediate(done));
+  const joined = readKey(freshSecond.signal);
+  assert.equal(exec.mock.callCount(), 2);
+  freshFirst.abort();
+  freshSecond.abort();
+  assert.deepEqual(await Promise.all([fresh, joined]), [cancelled, cancelled]);
+  assert.equal(exec.mock.calls[1]?.arguments[2].signal.aborted, true);
+});
