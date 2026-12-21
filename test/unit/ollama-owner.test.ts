@@ -5,6 +5,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import * as owner from "../../src/ollama-owner.js";
 import type { LinuxOwnerSource, OllamaOwnerConnection, OllamaOwnerDeps } from "../../src/ollama-owner.js";
 
@@ -328,6 +329,57 @@ test("Linux returns unverified for EACCES after the first link of a process was 
     yield* proc.entries(path);
     if (path === "/proc/101/fd") throw Object.assign(new Error("partial folder"), { code: "EACCES" });
   } }), denied());
+});
+
+test("Linux proves an IPv4 owner without an IPv6 table and treats a changed table set as unverified", async () => {
+  const missing = () => { throw Object.assign(new Error("no table"), { code: "ENOENT" }); };
+  assert.deepEqual(await linuxProof(fakeProc({ fails: { "/proc/net/tcp6": "ENOENT" } })), proven);
+  assert.deepEqual(await linuxProof(fakeProc({ fails: { "/proc/net/tcp6": "ENOENT" } }), v6Peer), denied());
+  for (const count of [1, 2]) {
+    const proc = fakeProc({ text: (path, n) => path === "/proc/net/tcp6" && n === count ? missing() : undefined });
+    assert.deepEqual(await linuxProof(proc), denied(), `no table in read ${count}`);
+  }
+  for (const [path, code] of [["/proc/net/tcp", "ENOENT"], ["/proc/net/tcp6", "ESRCH"], ["/proc/net/tcp6", "EACCES"], ["/proc/net/tcp6", "EIO"]] as const) {
+    assert.deepEqual(await linuxProof(fakeProc({ fails: { [path]: code } })), denied(), `${code} ${path}`);
+  }
+});
+
+const pendingRow = row("0200007F:2CAA", "0100007F:9C40", "01", "0", 0);
+
+test("Linux waits for the accept of this connection and then checks the new tables", async () => {
+  const until = (reads: number, tcp = procHeader + listenRow + acceptedRow) => fakeProc({ tcp,
+    text: (path, count) => path === "/proc/net/tcp" && count <= reads ? procHeader + listenRow + pendingRow : undefined });
+  assert.deepEqual(await linuxProof(until(1)), proven);
+  assert.deepEqual(await linuxProof(until(10)), proven);
+  assert.deepEqual(await linuxProof(until(11)), denied());
+  for (const tcp of [procHeader + listenRow + acceptedRow.replace(" 501 ", " 502 "), procHeader + listenRow.replace(" 501 ", " 502 ") + acceptedRow]) {
+    assert.deepEqual(await linuxProof(until(1, tcp)), denied("owner_refused"));
+  }
+  const after = fakeProc({ text: (path, count) => path === "/proc/net/tcp" && count === 2 ? procHeader + listenRow + pendingRow : undefined });
+  assert.deepEqual(await linuxProof(after), denied());
+});
+
+test("Linux ignores another connection that waits for its accept, but not a listener without an inode", async () => {
+  const other = row("0200007F:2CAA", "0100007F:9C41", "01", "0", 0);
+  assert.deepEqual(await linuxProof(fakeProc({ tcp: procHeader + listenRow + other + acceptedRow })), proven);
+  assert.deepEqual(await linuxProof(fakeProc({ tcp: procHeader + listenRow.replace(" 611 ", " 0 ") + acceptedRow })), denied());
+});
+
+test("Linux stops the wait for the accept on cancellation and at the deadline", async () => {
+  for (const cancel of [true, false]) {
+    const controller = new AbortController();
+    let reads = 0;
+    const proc = fakeProc({ tcp: procHeader + listenRow + pendingRow, text: (path) => {
+      if (path === "/proc/net/tcp" && ++reads === 2 && cancel) controller.abort();
+      return undefined;
+    } });
+    const limit = cancel ? { ...budget(), signal: controller.signal } : { ...budget(), deadline: Date.now() + 50 };
+    assert.deepEqual(await owner.proveOllamaOwner(peer, limit, { platform: "linux", uid: ownerUid, proc }), denied());
+    const stopped = reads;
+    await delay(60);
+    assert.equal(reads, stopped);
+    assert.ok(cancel ? reads === 2 : reads <= 4);
+  }
 });
 
 test("Linux refuses a descriptor replaced after the scan", async () => {

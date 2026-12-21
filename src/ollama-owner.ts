@@ -1,6 +1,7 @@
 import { open, opendir, readlink } from "node:fs/promises";
 import { isIPv4, SocketAddress } from "node:net";
 import { endianness } from "node:os";
+import { setTimeout as delay } from "node:timers/promises";
 import type { OllamaAddress } from "./ollama-address.js";
 import { err, ok } from "./result.js";
 import type { Result } from "./result.js";
@@ -12,6 +13,9 @@ const MAX_PROCESSES = 4_096;
 const MAX_PROC_ENTRIES = MAX_PROCESSES + 256;
 const MAX_DESCRIPTORS = 65_536;
 const PROOF_MS = 2_000;
+const ACCEPT_RETRIES = 10;
+const ACCEPT_WAIT_MS = 20;
+const NO_INODE = "0";
 const LSOF_PATH = "/usr/sbin/lsof";
 const LITTLE_ENDIAN = endianness() === "LE";
 
@@ -199,11 +203,10 @@ export function parseProcOwnerRows(text: string, family: Family, port: number): 
     if (ip?.length !== addressLength || peerIp?.length !== addressLength || !localPort || !peerPort ||
       !state || !inode || !INODE.test(inode) || uid === undefined) return unverified;
     if (Number.parseInt(localPort, 16) !== port || (state !== "01" && state !== "0A")) continue;
-    if (inode === "0") return unverified;
     const local = procEndpoint(ip, port, family);
     if (local === undefined) return unverified;
     if (state === "0A") {
-      if (peerPort !== "0000" || peerIp !== "0".repeat(addressLength)) return unverified;
+      if (inode === NO_INODE || peerPort !== "0000" || peerIp !== "0".repeat(addressLength)) return unverified;
       rows.push({ local, state: "listen", uid, inode });
     } else {
       const remote = procEndpoint(peerIp, Number.parseInt(peerPort, 16), family);
@@ -347,14 +350,18 @@ function hasCode(error: unknown, ...codes: readonly string[]): boolean {
   return error instanceof Error && "code" in error && typeof error.code === "string" && codes.includes(error.code);
 }
 
-/** A process or descriptor that ends during the scan holds no socket. Every other error still rejects. */
-async function unlessEnded<T>(read: Promise<T>): Promise<T | undefined> {
+async function unlessCode<T>(read: Promise<T>, ...codes: readonly string[]): Promise<T | undefined> {
   try {
     return await read;
   } catch (error) {
-    if (hasCode(error, "ENOENT", "ESRCH")) return undefined;
+    if (hasCode(error, ...codes)) return undefined;
     throw error;
   }
+}
+
+/** A process or descriptor that ends during the scan holds no socket. Every other error still rejects. */
+function unlessEnded<T>(read: Promise<T>): Promise<T | undefined> {
+  return unlessCode(read, "ENOENT", "ESRCH");
 }
 
 async function scanDescriptors(
@@ -411,29 +418,50 @@ async function scanHolders(source: LinuxOwnerSource, wanted: ReadonlySet<string>
   return ok(holders);
 }
 
-async function procEvidence(source: LinuxOwnerSource, connection: OllamaOwnerConnection, uid: number, signal: AbortSignal) {
+interface ProcEvidence {
+  readonly peer: ProcRow;
+  readonly wanted: ReadonlyMap<string, ProcRow>;
+  readonly hasIpv6: boolean;
+}
+
+/** Read the socket tables. The value is undefined while the server has not accepted this connection. */
+async function procEvidence(source: LinuxOwnerSource, connection: OllamaOwnerConnection, uid: number, signal: AbortSignal): Promise<OwnerResult<ProcEvidence | undefined>> {
   if (signal.aborted) return unverified;
   const { server } = connection;
   const v4 = parseProcOwnerRows(await source.text("/proc/net/tcp", MAX_TCP_BYTES, signal), 4, server.port);
   if (!v4.ok || signal.aborted) return unverified;
-  const v6 = parseProcOwnerRows(await source.text("/proc/net/tcp6", MAX_TCP_BYTES, signal), 6, server.port);
+  // Linux has no IPv6 table when IPv6 is off. Then no IPv6 socket can exist.
+  const text6 = await unlessCode(source.text("/proc/net/tcp6", MAX_TCP_BYTES, signal), "ENOENT");
+  const v6 = text6 === undefined ? ok([]) : parseProcOwnerRows(text6, 6, server.port);
   if (!v6.ok || signal.aborted) return unverified;
   const rows = [...v4.value, ...v6.value];
   const peers = rows.filter((row) => matchesPeer(row, connection));
   const [peer] = peers;
   if (peers.length !== 1 || peer === undefined) return unverified;
+  // Check the inode first: before the accept, the row can also show UID 0.
+  if (peer.inode === NO_INODE) return ok(undefined);
   if (peer.uid !== uid) return refused;
   const listeners = selectListeners(rows.filter((row) => row.state === "listen"), server);
   if (!listeners.ok) return listeners;
   if (listeners.value.some((row) => row.uid !== uid)) return refused;
   const wanted = new Map([peer, ...listeners.value].map((row) => [row.inode, row]));
-  return wanted.size === listeners.value.length + 1 ? ok({ peer, wanted }) : unverified;
+  return wanted.size === listeners.value.length + 1 ? ok({ peer, wanted, hasIpv6: text6 !== undefined }) : unverified;
+}
+
+async function acceptedEvidence(source: LinuxOwnerSource, connection: OllamaOwnerConnection, uid: number, signal: AbortSignal): Promise<OwnerResult<ProcEvidence>> {
+  for (let retries = 0; retries <= ACCEPT_RETRIES; retries++) {
+    if (retries > 0) await delay(ACCEPT_WAIT_MS, undefined, { signal });
+    const evidence = await procEvidence(source, connection, uid, signal);
+    if (!evidence.ok) return evidence;
+    if (evidence.value !== undefined) return ok(evidence.value);
+  }
+  return unverified;
 }
 
 async function proveLinux(connection: OllamaOwnerConnection, uid: number, source: LinuxOwnerSource, signal: AbortSignal): Promise<OwnerResult<{ readonly pid: number }>> {
-  const before = await procEvidence(source, connection, uid, signal);
+  const before = await acceptedEvidence(source, connection, uid, signal);
   if (!before.ok) return before;
-  const { peer, wanted } = before.value;
+  const { peer, wanted, hasIpv6 } = before.value;
   const holders = await scanHolders(source, new Set(wanted.keys()), signal);
   if (!holders.ok) return holders;
   const found = [...holders.value.values()];
@@ -444,7 +472,8 @@ async function proveLinux(connection: OllamaOwnerConnection, uid: number, source
   if (found.some(({ pid }) => pid !== owner.pid)) return refused;
   const after = await procEvidence(source, connection, uid, signal);
   if (!after.ok) return after;
-  if (peer.inode !== after.value.peer.inode || wanted.size !== after.value.wanted.size) return unverified;
+  if (after.value === undefined || peer.inode !== after.value.peer.inode || wanted.size !== after.value.wanted.size ||
+    hasIpv6 !== after.value.hasIpv6) return unverified;
   for (const [inode, row] of wanted) {
     const current = after.value.wanted.get(inode);
     const holder = holders.value.get(inode);
