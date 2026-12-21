@@ -31,6 +31,7 @@ interface AnthropicEventTranslatorOptions<Input> {
   readonly warn: (warning: AnthropicEventWarning) => void;
   /** Return true only for a supported block event that must not reach the client. */
   readonly hiddenBlock?: (event: HiddenBlockEvent) => boolean;
+  /** Runs once at a valid message_stop, never on a fault or a truncated stream. */
   readonly onMessageStop?: (firstToolId: string | undefined) => void;
 }
 
@@ -53,13 +54,16 @@ export const createAnthropicEventTranslator = <Input>(options: AnthropicEventTra
   let state: "waiting" | "started" | "terminal" = "waiting";
   let firstToolId: string | undefined;
 
-  const emit = (data: AnthropicEvent): void => {
-    translator.push(`event: ${data.type}\ndata: ${JSON.stringify(data)}\n\n`);
-  };
-
   const fail = (fault: AnthropicEventFault): void => {
     state = "terminal";
     translator.push(renderProtocolError(fault));
+  };
+
+  const emit = (data: AnthropicEvent): void => {
+    // Only tool input can contain arbitrary nested data. Even valid JSON can be too deep to serialize.
+    let payload: string;
+    try { payload = JSON.stringify(data); } catch { fail("unsupported_block"); return; }
+    translator.push(`event: ${data.type}\ndata: ${payload}\n\n`);
   };
 
   const startMessage = (data: AnthropicEvent): void => {
