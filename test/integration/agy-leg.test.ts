@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
-import { chmod, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { realpathSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { createServer, IncomingMessage, ServerResponse } from "node:http";
 import { Socket, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { it, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { createAgyAcp } from "../../src/agy-acp.js";
 import { AGY_CONTROL_MATRIX } from "../../src/agy-controls.js";
+import { AGY_ERRORS, type AgyErrorCode } from "../../src/agy-errors.js";
 import { createAgyLeg } from "../../src/agy-leg.js";
 import { createAgyMcp, type AgyMcpTurn } from "../../src/agy-mcp.js";
 import { prepareAgyWorkspaces } from "../../src/agy-workspace.js";
@@ -228,9 +232,11 @@ it("does not prepare agy on bind, health, a token count, a bad ID or an invalid 
 });
 
 const legFixture = async (t: TestContext, scenario: Parameters<typeof fakeAgy>[1],
-  options: { breakWorkspace?: boolean; breakBridge?: boolean; idleMs?: number } = {}) => {
+  options: { breakWorkspace?: boolean; breakBridge?: boolean; missingHook?: boolean; idleMs?: number;
+    limits?: Partial<import("../../src/config.js").Config["providers"]["agy"]>; failStart?: boolean } = {}) => {
   const dir = await mkdtemp(join(tmpdir(), "subswitch-agy-wire-"));
-  const fake = fakeAgy(dir, scenario);
+  const signals: NodeJS.Signals[] = [];
+  const fake = fakeAgy(dir, { ...scenario, observeStop: (signal) => signals.push(signal) });
   const loaded = loadConfig({ configPath: "/fixture/config.json", env: {}, readFile: () => "{}" });
   assert.ok(loaded.ok);
   const logs: string[] = [];
@@ -256,23 +262,30 @@ const legFixture = async (t: TestContext, scenario: Parameters<typeof fakeAgy>[1
   });
   assert.ok((await listenServer(relay, 0, "127.0.0.1")).ok);
   const { port } = relay.address() as AddressInfo;
-  const prepared = await prepareAgyWorkspaces(dir, port, { entryPath: "/mock/hook.js", nodePath: "/mock/node",
+  const entryPath = scenario?.hookEntry ?? "/mock/hook.js";
+  const nodePath = scenario?.hookEntry === undefined ? "/mock/node" : realpathSync(process.execPath);
+  const prepared = await prepareAgyWorkspaces(dir, port, { entryPath, nodePath,
     fileFs: { uid: 100, realpath: (path) => path, checkExecutable: () => {},
-      lstat: (path) => ({ uid: 100, mode: 0o755, isFile: () => path === "/mock/hook.js" || path === "/mock/node",
-        isDirectory: () => path === "/" || path === "/mock" }) } });
-  assert.ok(prepared.ok);
-  const workspaces = prepared.value;
-  const broken = { ...workspaces, create: async () => { const item = await workspaces.create();
-    if (item.ok) await chmod(item.value.cwd, 0o700);
-    return item;
-  } };
-  handler = createAgyLeg({ prepare: async () => ok({ runner: fake.runner, workspaces: options.breakWorkspace ? broken : workspaces,
-    port, stateDir: dir }), mcp: options.breakBridge ? { bind: () => err("controls_unavailable") } : mcp,
-    provider: { ...loaded.value.config.providers.agy, streamIdleTimeoutMs: options.idleMs ?? 300_000 },
+      lstat: (path) => ({ uid: 100, mode: 0o755, isFile: () => (path === entryPath && !options.missingHook) || path === nodePath,
+        isDirectory: () => path !== entryPath && path !== nodePath }) } });
+  const prepare = async () => {
+    if (!prepared.ok) return err(prepared.error.code);
+    const workspaces = prepared.value;
+    const create = async () => {
+      const item = await workspaces.create();
+      if (item.ok && options.breakWorkspace) await chmod(item.value.cwd, 0o700);
+      return item;
+    };
+    const runner = options.failStart ? { start: async () => err("start_failed" as const) } : fake.runner;
+    return ok({ runner, workspaces: { ...workspaces, create }, port, stateDir: dir });
+  };
+  handler = createAgyLeg({ prepare, mcp: options.breakBridge ? { bind: () => err("controls_unavailable") } : mcp,
+    provider: { ...loaded.value.config.providers.agy, ...options.limits, ...(options.idleMs === undefined ? {} : { streamIdleTimeoutMs: options.idleMs }) },
     pingIntervalMs: 15, logger });
   const post = (body: object, suffix = "") => fetch(`http://127.0.0.1:${port}/v1/messages${suffix}`,
     { method: "POST", body: JSON.stringify(body), signal: AbortSignal.timeout(3000) });
-  return { post, logs, close: () => handler?.close?.(), usagePath: join(dir, "agy-usage", String(port)), dir };
+  return { post, logs, signals, close: () => handler?.close?.(), usagePath: join(dir, "agy-usage", String(port)), dir,
+    trace: () => readFile(join(dir, "trace.jsonl"), "utf8"), files: () => readdir(dir) };
 };
 
 it("streams only text and pings, sends per-turn usage, and records one line per prompt", async (t) => {
@@ -376,4 +389,455 @@ it("does not forward thought or plan content and ends an idle stream with one er
   assert.equal(wire.match(/event: error/g)?.length, 1);
   assert.match(wire, /agy did not send an update before the stream idle limit/);
   assert.doesNotMatch(wire, /FAKE-AGY|message_stop/);
+});
+
+const readTools = [{ name: "Read", input_schema: { type: "object" } }];
+const toolOpening = (text = "read") => ({ ...agyRequest(text, false), tools: readTools });
+const held = async (reply: Response) => {
+  assert.equal(reply.status, 200);
+  const assistant = await reply.json() as { content: { type: string; id: string }[]; stop_reason: string };
+  assert.equal(assistant.stop_reason, "tool_use");
+  assert.deepEqual(assistant.content.map(({ type }) => type), ["tool_use"]);
+  const id = assistant.content[0]?.id;
+  assert.ok(id?.startsWith("toolu_agy_"));
+  return { assistant, id };
+};
+const resultRequest = (opening: ReturnType<typeof toolOpening>, call: Awaited<ReturnType<typeof held>>, content = "result") => ({
+  ...opening, messages: [...opening.messages, call.assistant, { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content }] }],
+});
+const traceRows = (trace: string): { kind: string; argv?: string[]; cwd?: string; params?: { mcpServers: { url: string }[] } }[] =>
+  trace.trim().split("\n").map(line => JSON.parse(line));
+const assertWorkspacePath = (relay: { dir: string; port: number }, cwd: string) => {
+  const root = `${realpathSync(relay.dir)}/agy/${relay.port}/`;
+  assert.ok(cwd.startsWith(root));
+  assert.match(cwd.slice(root.length), /^[a-f0-9-]{36}\/cwd$/);
+};
+
+it("keeps the ACP argv, env and workspace private and leaves HOME unchanged", async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "subswitch-agy-home-"));
+  t.after(() => rm(home, { recursive: true }));
+  await mkdir(join(home, "fixture"));
+  await writeFile(join(home, "fixture", "existing"), "fixture");
+  const before = (await readdir(home, { recursive: true })).sort();
+  const homes: boolean[] = [];
+  const relay = await agyRelayFixture(t, { observeSpawn: (_argv, env) => homes.push(env["HOME"] === home) },
+    { env: { HOME: home, USER: "fixture", LANG: "C", LC_ALL: "C", PRIVATE_FIXTURE: "fixture" } });
+  assert.equal((await relay.post(agyRequest("test", false))).status, 200);
+  await relay.shutdown();
+  const spawns = traceRows(await relay.trace()).filter(({ kind }) => kind === "spawn");
+  assert.deepEqual(spawns.map(({ argv }) => argv), [["--version"], ["acp"]]);
+  const [version, acp] = spawns;
+  assert.ok(acp?.cwd);
+  assertWorkspacePath(relay, acp.cwd);
+  assert.deepEqual(homes, [true, true]);
+  for (const row of [version, acp]) assert.deepEqual(row, {
+    kind: "spawn", argv: row?.argv, cwd: acp.cwd, envNames: ["HOME", "LANG", "LC_ALL", "PATH", "USER"],
+  });
+  assert.deepEqual((await readdir(home, { recursive: true })).sort(), before);
+});
+
+it("stops agy after its reported write to the read-only cwd fails with EACCES", async (t) => {
+  if (process.getuid?.() === 0) { t.skip("Root can write to a read-only directory"); return; }
+  const fixture = await legFixture(t, { prompts: [[{ kind: "cwd-write" }, { kind: "update", update: {
+    sessionUpdate: "tool_call_update", toolCallId: "write-attempt", rawInput: { toolName: "write_file" }, status: "failed",
+  } }]] });
+  const reply = await fixture.post(agyRequest("write", false));
+  assert.equal(reply.status, 502);
+  assert.match(await reply.text(), /outside the allowed set/);
+  assert.match(await fixture.trace(), /"kind":"cwd-write","result":"EACCES"/);
+  assert.deepEqual(fixture.signals, ["SIGTERM"]);
+});
+
+it("keeps injected agy stderr out of the reply and relay logs", async (t) => {
+  const marker = "FAKE-AGY-STDERR";
+  const relay = await agyRelayFixture(t, { stderr: `${marker}\n`, prompts: [[{ kind: "error" }]] });
+  const reply = await relay.post(agyRequest("bad turn", false));
+  assert.equal(reply.status, 502);
+  const body = await reply.text();
+  assert.match(body, /agy ended the turn with an error/);
+  assert.ok(relay.logs.some(line => line.includes("agy_upstream_error")));
+  assert.ok(!`${body}\n${relay.logs.join("\n")}`.includes(marker));
+});
+
+it("keeps two held conversations open and answers each call with its own result", async (t) => {
+  const received = new Map<number, unknown>();
+  const relay = await agyRelayFixture(t, { observeToolResult: (pid, result) => received.set(pid, result), prompts: [[
+    { kind: "mcp", tools: ["Read"], keepSession: true }, { kind: "text", deltas: ["done"] },
+  ]] }, { initial: { toolCallWindowMs: 15 } });
+  const first = toolOpening("first");
+  const second = toolOpening("second");
+  const a = await held(await relay.post(first));
+  const b = await held(await relay.post(second));
+  assert.notEqual(a.id, b.id);
+  assert.equal(received.size, 0);
+  for (const [opening, call, text] of [[second, b, "result B"], [first, a, "result A"]] as const) {
+    const reply = await relay.post(resultRequest(opening, call, text));
+    const body = await reply.text();
+    assert.equal(reply.status, 200, relay.events.join(", "));
+    assert.match(body, /"text":"done"/);
+    assert.equal(received.size, text === "result B" ? 1 : 2);
+  }
+  const [resultB, resultA] = [...received.entries()];
+  assert.ok(resultA && resultB && resultA[0] < resultB[0]);
+  for (const [entry, text] of [[resultA, "result A"], [resultB, "result B"]] as const) {
+    assert.partialDeepStrictEqual(entry[1], { content: [{ type: "text", text }] });
+  }
+  assert.equal(relay.starts, 2);
+});
+
+const secretSinks = async (relay: Awaited<ReturnType<typeof agyRelayFixture>>, replies: readonly string[]) => {
+  const health = await relay.health();
+  assert.equal(health.status, 200);
+  const body = await health.text();
+  return { reply: replies.join("\n"), log: relay.logs.join("\n"), health: body };
+};
+const assertAbsent = (markers: Readonly<Record<string, string>>, sinks: Readonly<Record<string, string>>) => {
+  for (const [source, marker] of Object.entries(markers)) {
+    assert.ok(marker.length > 0, `Missing ${source} probe`);
+    for (const [sink, text] of Object.entries(sinks)) assert.ok(!text.includes(marker), `${source} reached ${sink}`);
+  }
+};
+const readTree = async (dir: string): Promise<string> => {
+  const children = await readdir(dir, { recursive: true, withFileTypes: true });
+  const files = children.filter(it => it.isFile());
+  assert.ok(files.length > 0);
+  return (await Promise.all(files.map(it => readFile(join(it.parentPath, it.name), "utf8")))).join("\n");
+};
+
+it("keeps the MCP capability and session ID out of every forbidden sink", async (t) => {
+  let secrets = { capability: "", sessionId: "" };
+  const invocation: { argv: readonly string[]; env: NodeJS.ProcessEnv }[] = [];
+  const relay = await agyRelayFixture(t, {
+    observeSpawn: (argv, env) => invocation.push({ argv, env }),
+    observeMcpSession: (headers) => { secrets = { capability: headers.get("x-subswitch-capability") ?? "", sessionId: headers.get("mcp-session-id") ?? "" }; },
+    prompts: [[{ kind: "evidence", decision: "allow", tool: "fixture" }, { kind: "mcp", tools: ["Read"], keepSession: true }]],
+  }, { initial: { toolCallWindowMs: 15 } });
+  const opening = toolOpening();
+  const call = await held(await relay.post(opening));
+  const trace = await relay.trace();
+  const rows = traceRows(trace);
+  const cwd = rows.find(({ argv }) => argv?.[0] === "acp")?.cwd;
+  const url = rows.find(({ kind }) => kind === "session/new")?.params?.mcpServers[0]?.url;
+  assert.ok(cwd && url);
+  assertWorkspacePath(relay, cwd);
+  const workspace = await readTree(cwd);
+  const evidence = await readFile(join(dirname(cwd), "evidence", "hook.jsonl"), "utf8");
+  const reply = await relay.post(resultRequest(opening, call));
+  assert.equal(reply.status, 200, relay.events.join(", "));
+  const body = await reply.text();
+  await relay.shutdown();
+  assert.equal(invocation.length, 2);
+  assertAbsent(secrets, { ...await secretSinks(relay, [JSON.stringify(call.assistant), body]),
+    argv: JSON.stringify(invocation.map(({ argv }) => argv)), env: JSON.stringify(invocation.map(({ env }) => env)),
+    url, workspace, evidence, trace });
+});
+
+const resultNotUsed = async (reply: Response) => {
+  assert.equal(reply.status, 400);
+  assert.equal(reply.headers.get("x-should-retry"), "false");
+  assert.deepEqual(await reply.json(), { type: "error", error: { type: "invalid_request_error",
+    message: "The agy conversation can not use this tool result. Send a new message." } });
+};
+const until = async (predicate: () => boolean | Promise<boolean>) => {
+  for (let i = 0; i < 100; i++) {
+    if (await predicate()) return;
+    await delay(10);
+  }
+  assert.fail("Expected fake relay state did not arrive");
+};
+
+for (const via of ["mcp", "prompt", "update"] as const) {
+  it(`stops a held call after agy cancels by ${via} and refuses its next result`, async (t) => {
+    const ready = new AbortController();
+    const fixture = await legFixture(t, { prompts: [[{ kind: "mcp", tools: ["Read"], cancelHeld: { ready: ready.signal, via } }]] },
+      { limits: { toolCallWindowMs: 15 } });
+    const opening = toolOpening();
+    const call = await held(await fixture.post(opening));
+    assert.deepEqual(fixture.signals, []);
+    ready.abort();
+    await until(() => fixture.signals.length > 0);
+    assert.deepEqual(fixture.signals, ["SIGTERM"]);
+    await resultNotUsed(await fixture.post(resultRequest(opening, call)));
+  });
+}
+
+it("stops the process group on the held-call deadline and refuses the next result", async (t) => {
+  const fixture = await legFixture(t, { prompts: [[{ kind: "mcp", tools: ["Read"] }]] },
+    { limits: { toolCallWindowMs: 15, holdTimeoutMs: 160, requestTimeoutMs: 1200 } });
+  const opening = toolOpening();
+  const call = await held(await fixture.post(opening));
+  assert.deepEqual(fixture.signals, []);
+  await until(() => fixture.signals.length > 0);
+  assert.deepEqual(fixture.signals, ["SIGTERM"]);
+  await until(async () => (await fixture.trace()).includes('"kind":"session/cancel"'));
+  assert.ok(fixture.logs.includes("agy_result_not_used"));
+  assert.ok(!fixture.logs.includes("agy_turn_timeout"));
+  await resultNotUsed(await fixture.post(resultRequest(opening, call)));
+});
+
+it("refuses the same unmatched result after a new conversation evicts its dead entry", async (t) => {
+  const relay = await agyRelayFixture(t, { prompts: [[{ kind: "mcp", tools: ["Read"] }]] },
+    { initial: { maxConversations: 1, toolCallWindowMs: 15, holdTimeoutMs: 160 } });
+  const opening = toolOpening();
+  const request = resultRequest(opening, await held(await relay.post(opening)));
+  const workspaces = join(relay.dir, "agy", String(relay.port));
+  await until(async () => (await readdir(workspaces)).length === 0);
+  await resultNotUsed(await relay.post(request));
+  assert.equal(relay.starts, 1);
+  const fresh = await relay.post(toolOpening("new"));
+  assert.equal(fresh.status, 200, relay.events.join(", "));
+  await fresh.text();
+  assert.equal(relay.starts, 2);
+  await resultNotUsed(await relay.post(request));
+  assert.equal(relay.starts, 2);
+});
+
+it("renders a completed agy tool pair as history on a new process", async (t) => {
+  const prompts: unknown[] = [];
+  const relay = await agyRelayFixture(t, { observePrompt: prompt => prompts.push(prompt) });
+  const id = `toolu_agy_${"1".repeat(32)}`;
+  const reply = await relay.post({ ...toolOpening(), messages: [
+    { role: "user", content: "old prompt" },
+    { role: "assistant", content: [{ type: "tool_use", name: "Read", id, input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: "old result" }] },
+    { role: "assistant", content: "old answer" }, { role: "user", content: "new prompt" },
+  ] });
+  assert.equal(reply.status, 200);
+  assert.equal(relay.starts, 1);
+  assert.deepEqual(prompts, [[{ type: "text", text: [
+    "The following JSON lines contain the conversation history in order.",
+    '{"role":"user","type":"text","text":"old prompt"}',
+    `{"role":"assistant","type":"tool_use","id":"${id}","name":"Read","input":{}}`,
+    `{"role":"user","type":"tool_result","tool_use_id":"${id}","is_error":false,"content":"old result"}`,
+    '{"role":"assistant","type":"text","text":"old answer"}',
+    '{"role":"user","type":"text","text":"new prompt"}',
+  ].join("\n") }]]);
+});
+
+it("refuses an over-cap prompt without starting agy", async (t) => {
+  const relay = await agyRelayFixture(t, {}, { initial: { maxPromptBytes: 128 } });
+  const reply = await relay.post(agyRequest("x".repeat(129), false));
+  assert.equal(reply.status, 413);
+  assert.equal(reply.headers.get("x-should-retry"), "false");
+  assert.deepEqual(await reply.json(), { type: "error", error: { type: "request_too_large", message: "The prompt exceeds the agy prompt size limit." } });
+  assert.ok(relay.events.includes("agy_prompt_too_large"));
+  assert.equal(relay.starts, 0);
+  assert.deepEqual(relay.prepares, []);
+});
+
+it("refuses unsupported agy input without a Cursor billing check and counts tokens locally", async (t) => {
+  let billing = 0;
+  const relay = await agyRelayFixture(t, {}, { onCursorBilling: () => { billing++; } });
+  const base = toolOpening();
+  // Positive control: a routed Cursor request reaches the same billing spy.
+  await (await relay.post({ ...base, model: "cursor:composer-2-5" })).text();
+  assert.equal(billing, 1);
+  for (const [fields, unsupported] of [
+    [{ tool_choice: { type: "tool", name: "Read" } }, "forced tool choice"],
+    [{ messages: [{ role: "user", content: [{ type: "image" }] }] }, "images"],
+    [{ messages: [{ role: "user", content: [{ type: "document" }] }] }, "documents"],
+    [{ stop_sequences: ["stop"] }, "stop sequences"],
+  ] as const) {
+    const reply = await relay.post({ ...base, ...fields });
+    assert.equal(reply.status, 400);
+    assert.equal(reply.headers.get("x-should-retry"), "false");
+    assert.deepEqual(await reply.json(), { type: "error", error: { type: "invalid_request_error",
+      message: `The agy route does not support ${unsupported}.` } });
+  }
+  const count = await relay.post(base, "/count_tokens");
+  assert.equal(count.status, 200);
+  assert.deepEqual(await count.json(), { input_tokens: Math.ceil(Buffer.byteLength(JSON.stringify(base)) / 4) });
+  assert.equal(billing, 1);
+  assert.deepEqual(relay.refusedStoreCalls, []);
+  assert.equal(relay.starts, 0);
+});
+
+const usageLines = async (dir: string, port: number) => {
+  const path = join(dir, "agy-usage", String(port));
+  const files = await readdir(path);
+  assert.equal(files.length, 1);
+  assert.ok(files[0]);
+  return (await readFile(join(path, files[0]), "utf8")).trim().split("\n");
+};
+const wireData = (wire: string, event: string): unknown[] => wire.split("\n\n")
+  .filter(frame => frame.startsWith(`event: ${event}\ndata: `)).map(frame => JSON.parse(frame.slice(event.length + 14)));
+
+it("reports per-turn usage on both wire events and writes one usage line per ACP turn", async (t) => {
+  const cumulative = [{ inputTokens: 12, outputTokens: 3 }, { inputTokens: 19, outputTokens: 8 }];
+  const relay = await agyRelayFixture(t, { turnUsage: cumulative, prompts: cumulative.map((usage, index) => [
+    { kind: "update", update: { sessionUpdate: "usage_update", usage } }, { kind: "text", deltas: [`answer ${index}`] },
+  ]) });
+  const first = agyRequest("first");
+  const requests = [first, { ...first, messages: [...first.messages, { role: "assistant", content: "answer 0" }, { role: "user", content: "second" }] }];
+  const expected = [{ inputTokens: 12, outputTokens: 3 }, { inputTokens: 7, outputTokens: 5 }];
+  for (const [request, counts] of [[requests[0], expected[0]], [requests[1], expected[1]]] as const) {
+    assert.ok(request && counts);
+    const reply = await relay.post(request);
+    assert.equal(reply.status, 200);
+    const wire = await reply.text();
+    assert.partialDeepStrictEqual(wireData(wire, "message_start"), [{ message: { usage: { input_tokens: counts.inputTokens, output_tokens: 0 } } }]);
+    assert.partialDeepStrictEqual(wireData(wire, "message_delta"), [{ usage: { input_tokens: counts.inputTokens, output_tokens: counts.outputTokens } }]);
+    assert.equal(wireData(wire, "message_start").length, 1);
+    assert.equal(wireData(wire, "message_delta").length, 1);
+  }
+  assert.equal(relay.starts, 1);
+  await relay.shutdown();
+  const rows = (await usageLines(relay.dir, relay.port)).map(line => JSON.parse(line));
+  assert.equal(rows.length, 2);
+  assert.partialDeepStrictEqual(rows, expected.map(counts => ({ ...counts, source: "acp", outcome: "end_turn" })));
+});
+
+it("keeps each private ACP and workspace marker out of all public sinks", async (t) => {
+  const markers = { session: "FAKE-AGY-SESSION", id: "FAKE-AGY-CALL-ID", title: "FAKE-AGY-TITLE", input: "FAKE-AGY-RAW-INPUT",
+    error: "FAKE-AGY-RPC-ERROR", path: "FAKE-AGY-PRIVATE-PATH" };
+  const blocked = await agyRelayFixture(t, { sessionId: markers.session, prompts: [[{ kind: "evidence", decision: "allow", tool: "fixture" },
+    { kind: "update", update: { sessionUpdate: "tool_call", toolCallId: markers.id, title: markers.title,
+      rawInput: { toolName: "search_web", marker: markers.input } } }]] }, { prefix: `${markers.path}-` });
+  const failed = await agyRelayFixture(t, { sessionId: markers.session, prompts: [[{ kind: "error", message: markers.error }]] },
+    { prefix: `${markers.path}-` });
+  for (const [relay, message] of [[blocked, /outside the allowed set/], [failed, /agy ended the turn with an error/]] as const) {
+    const reply = await relay.post(agyRequest("marker probe", false));
+    assert.equal(reply.status, 502);
+    const body = await reply.text();
+    assert.match(body, message);
+    await relay.shutdown();
+    const rows = traceRows(await relay.trace());
+    assert.ok(rows.find(({ argv }) => argv?.[0] === "acp")?.cwd?.includes(markers.path));
+    if (relay === blocked) assert.ok(rows.some(({ kind }) => kind === "evidence"));
+    assertAbsent(markers, { ...await secretSinks(relay, [body]), usage: (await usageLines(relay.dir, relay.port)).join("\n") });
+  }
+});
+
+const builtinUpdate = { kind: "update", update: { sessionUpdate: "tool_call", toolCallId: "fixture-call", title: "search_web",
+  rawInput: { toolName: "search_web" } } } as const;
+const assertPreventionStop = async (fixture: Awaited<ReturnType<typeof legFixture>>) => {
+  const reply = await fixture.post(agyRequest("blocked", false));
+  assert.equal(reply.status, 502);
+  assert.deepEqual(await reply.json(), { type: "error", error: { type: "api_error",
+    message: "Subswitch stopped the turn because agy reported a tool call outside the allowed set." } });
+  assert.deepEqual(fixture.signals, ["SIGTERM"]);
+  await until(() => fixture.logs.includes("agy_prevention_unknown"));
+  assert.deepEqual(fixture.logs.filter(line => /agy_(?:prevention_unknown|refused_by_agy)/.test(line)), ["agy_prevention_unknown"]);
+};
+
+it("stops on each unproved prevention outcome", async (t) => {
+  const hookEntry = realpathSync(fileURLToPath(new URL("../../dist/agy-deny-hook.js", import.meta.url)));
+  for (const [name, prompts, hookResult] of [
+    ["deny line only", [{ kind: "evidence", decision: "deny", tool: "search_web" }]],
+    ["outgoing reject once", [{ kind: "request", method: "session/request_permission", params: { toolCall: { toolCallId: "fixture-call" },
+      options: [{ kind: "reject_once", optionId: "no" }] } }]],
+    ["missing completed update", [builtinUpdate]],
+    ...([["timeout", "failed"], ["ignore", "deny"], ["unloaded", "unloaded"]] as const).map(([outcome, result]) => [outcome,
+      [{ kind: "built-in", tool: "search_web", id: "fixture-call", outcome }], result] as const),
+  ] as const) {
+    await t.test(name, async t => {
+      const fixture = await legFixture(t, { hookEntry, prompts: [prompts] });
+      await assertPreventionStop(fixture);
+      if (hookResult !== undefined) {
+        assert.ok((await fixture.trace()).includes(JSON.stringify({ kind: "hook", result: hookResult })));
+      }
+    });
+  }
+});
+
+it("stops a non-bridge call even if evidence says allow", async (t) => {
+  const fixture = await legFixture(t, { prompts: [[{ kind: "evidence", decision: "allow", tool: "search_web" }, builtinUpdate]] });
+  await assertPreventionStop(fixture);
+  assert.match(await fixture.trace(), /"kind":"evidence","decision":"allow"/);
+});
+
+it("refuses a missing hook before any version or ACP start", async (t) => {
+  const fixture = await legFixture(t, {}, { missingHook: true });
+  const reply = await fixture.post(agyRequest("test", false));
+  assert.equal(reply.status, 503);
+  assert.equal(reply.headers.get("x-should-retry"), "false");
+  assert.match(await reply.text(), /could not set up the required agy tool controls/);
+  assert.ok(!(await fixture.files()).includes("trace.jsonl"));
+});
+
+it("gives one fixed wire error for each limit in its applicable phase", async (t) => {
+  const wait = { kind: "wait", ms: 1000 } as const;
+  const mcp = { kind: "mcp", tools: ["Read"] } as const;
+  const text = { kind: "text", deltas: ["start"] } as const;
+  // Each update is below the line cap. The full sequence exceeds the turn cap.
+  const largeUpdate = { kind: "raw", line: JSON.stringify({ jsonrpc: "2.0", method: "session/update",
+    params: { sessionId: "fake-session-201", update: { sessionUpdate: "plan", entries: ["x".repeat(1_040_000)] } } }) } as const;
+  const opening = toolOpening();
+  type Scenario = NonNullable<Parameters<typeof legFixture>[1]>;
+  type Options = NonNullable<Parameters<typeof legFixture>[2]>;
+  type Case = { code: AgyErrorCode; phase: "before" | "either"; scenario?: Scenario; options?: Options;
+    label?: string; setup?: "held" | "oversize-result" | "shutdown"; same?: boolean; request?: object };
+  const rows: readonly Case[] = [
+    { code: "start_timeout", phase: "before", scenario: { stallInitialize: true }, options: { limits: { startTimeoutMs: 100 } } },
+    { code: "turn_timeout", phase: "either", scenario: { prompts: [[text, wait]] }, options: { limits: { requestTimeoutMs: 100 } } },
+    { code: "stream_idle", phase: "either", scenario: { prompts: [[text, wait]] }, options: { idleMs: 100 } },
+    { code: "process_cap", phase: "before", setup: "held", options: { limits: { maxLiveProcesses: 1 } } },
+    { code: "busy", phase: "before", setup: "held", options: { limits: { maxActivePrompts: 1 } } },
+    { code: "conversation_busy", phase: "before", setup: "held", same: true },
+    { code: "conversation_cap", phase: "before", setup: "held", options: { limits: { maxConversations: 1 } } },
+    { code: "too_many_tool_calls", phase: "either", scenario: { prompts: [[text, { ...mcp, tools: ["Read", "Read"] }]] },
+      options: { limits: { maxHeldCalls: 1 } } },
+    { code: "prompt_too_large", phase: "before", options: { limits: { maxPromptBytes: 128 } }, request: toolOpening("x".repeat(129)) },
+    { code: "tool_result_too_large", phase: "before", setup: "oversize-result" },
+    { code: "acp_protocol", label: "ACP line", phase: "either", scenario: { prompts: [[text, { kind: "raw", line: "x".repeat(1_048_577) }]] } },
+    { code: "acp_protocol", label: "ACP turn", phase: "either", scenario: { prompts: [[text, ...Array.from({ length: 65 }, () => largeUpdate)]] } },
+    { code: "acp_protocol", label: "stderr", phase: "either", scenario: { prompts: [[text, { kind: "stderr", text: "x".repeat(65_537) }, wait]] } },
+    { code: "start_failed", phase: "before", options: { failStart: true } },
+    { code: "relay_shutting_down", phase: "either", setup: "shutdown", scenario: { prompts: [[text, wait]] } },
+  ];
+  for (const row of rows) {
+    for (const stream of row.phase === "either" ? [false, true] : [false]) {
+      await t.test(`${row.label ?? row.code} ${stream ? "after" : "before"} headers`, async t => {
+        let started = false;
+        const fixture = await legFixture(t, { prompts: [[mcp]], ...row.scenario, observePrompt: () => { started = true; } },
+          { ...row.options, limits: { toolCallWindowMs: 40, ...row.options?.limits } });
+        let request: object = row.request ?? (row.same ? opening : toolOpening("new"));
+        if (row.setup === "held" || row.setup === "oversize-result") {
+          const call = await held(await fixture.post(opening));
+          if (row.setup === "oversize-result") request = resultRequest(opening, call, "x".repeat(1_048_577));
+        }
+        const pending = fixture.post({ ...request, stream });
+        if (row.setup === "shutdown") {
+          if (stream) await pending;
+          else await until(() => started);
+          await fixture.close();
+        }
+        const reply = await pending;
+        const { status, type, text: message, event } = AGY_ERRORS[row.code];
+        const expected = { type: "error", error: { type, message } };
+        if (stream) {
+          assert.equal(reply.status, 200);
+          assert.equal(reply.headers.get("x-should-retry"), null);
+          const wire = await reply.text();
+          assert.deepEqual(wireData(wire, "error"), [expected]);
+          assert.doesNotMatch(wire, /event: message_stop/);
+        } else {
+          assert.equal(reply.status, status);
+          assert.equal(reply.headers.get("x-should-retry"), "false");
+          assert.deepEqual(await reply.json(), expected);
+        }
+        assert.ok(fixture.logs.includes(event));
+      });
+    }
+  }
+});
+
+it("returns no error for an idle process expiry or normal output and tool window limits", async (t) => {
+  const cases = [
+    { limits: { conversationIdleMs: 40 }, action: { kind: "text", deltas: ["answer"] }, reason: "end_turn", stops: true },
+    { limits: { maxRunOutputTokens: 1 }, action: { kind: "text", deltas: ["answer"] }, reason: "max_tokens", stops: true },
+    { limits: { toolCallWindowMs: 15 }, action: { kind: "mcp", tools: ["Read"] }, reason: "tool_use", stops: false },
+  ] as const;
+  for (const { limits, action, reason, stops } of cases) {
+    await t.test(reason, async t => {
+      const fixture = await legFixture(t, { prompts: [[action]] }, { limits });
+      const reply = await fixture.post({ ...toolOpening(), stream: true });
+      assert.equal(reply.status, 200);
+      const wire = await reply.text();
+      assert.match(wire, new RegExp(`"stop_reason":"${reason}"`));
+      assert.deepEqual(wireData(wire, "error"), []);
+      if (stops) await until(() => fixture.signals.length > 0);
+      assert.deepEqual(fixture.signals, stops ? ["SIGTERM"] : []);
+    });
+  }
 });

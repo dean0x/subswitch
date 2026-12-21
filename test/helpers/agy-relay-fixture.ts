@@ -6,8 +6,9 @@ import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { prepareAgyWorkspaces } from "../../src/agy-workspace.js";
 import { loadConfig } from "../../src/config.js";
+import { cursorModelLookups } from "../../src/cursor-models.js";
 import { err, ok } from "../../src/result.js";
-import { createProxyServer, listenServer } from "../../src/server.js";
+import { createCursorHandlerView, createProxyServer, listenServer } from "../../src/server.js";
 import { fakeAgy } from "./agy-fake-acp.js";
 import { buildTestDeps } from "./server-deps.js";
 
@@ -29,15 +30,22 @@ const workspaceOptions = (entryPath = "/mock/hook.js", nodePath = "/mock/node") 
 });
 
 export const agyRelayFixture = async (t: TestContext, scenario: Parameters<typeof fakeAgy>[1],
-  { initial = {}, failFirstStart = false }: { initial?: object | false; failFirstStart?: boolean } = {}) => {
-  const dir = await mkdtemp(join(tmpdir(), "subswitch-agy-relay-"));
-  const fake = fakeAgy(dir, scenario);
+  { initial = {}, failFirstStart = false, env, prefix = "subswitch-agy-relay-", onCursorBilling }: {
+    initial?: object | false; failFirstStart?: boolean; env?: NodeJS.ProcessEnv; prefix?: string; onCursorBilling?: () => void;
+  } = {}) => {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  const fake = fakeAgy(dir, scenario, env);
   let file = readProfile(initial === false ? undefined : initial);
   let now = 0;
   let starts = 0;
   const prepares: string[] = [];
   const events: string[] = [];
-  const built = buildTestDeps(file.config, { log: (_level, event) => events.push(event) }, { providerDeps: { agy: {
+  const logs: string[] = [];
+  const refusedStoreCalls: string[] = [];
+  const built = buildTestDeps(file.config, { log: (level, event, fields) => {
+    events.push(event);
+    logs.push(JSON.stringify({ level, event, fields }));
+  } }, { refusedStoreCalls, providerDeps: { agy: {
     now: () => now,
     prepare: async (port: number, binaryPath?: string, sweep?: () => boolean) => {
       prepares.push(binaryPath ?? "default");
@@ -53,6 +61,14 @@ export const agyRelayFixture = async (t: TestContext, scenario: Parameters<typeo
   assert.ok(built.ok);
   const deps = built.value;
   let current = deps.initialSnapshot;
+  if (onCursorBilling !== undefined) {
+    const cursor = createCursorHandlerView({ startup: () => undefined, isClosing: () => false, close: async () => {} },
+      file.config.providers.cursor, { log: () => {} }, { ...cursorModelLookups, billing: (id) => {
+        onCursorBilling();
+        return cursorModelLookups.billing(id);
+      } });
+    current = { ...current, providers: { ...current.providers, cursor } };
+  }
   const server = createProxyServer(deps, () => current);
   t.after(async () => {
     await deps.shutdownProviders();
@@ -67,8 +83,11 @@ export const agyRelayFixture = async (t: TestContext, scenario: Parameters<typeo
   assert.ok(address && typeof address === "object");
   const { port } = address;
   const url = `http://127.0.0.1:${port}`;
-  return { dir, port, events, prepares, get starts() { return starts; }, advance: (ms: number) => { now += ms; },
-    post: (body: object) => fetch(`${url}/v1/messages`, { method: "POST", body: JSON.stringify(body), signal: AbortSignal.timeout(5000) }),
+  return { dir, port, events, logs, prepares, refusedStoreCalls, get starts() { return starts; },
+    advance: (ms: number) => { now += ms; },
+    health: () => fetch(`${url}/__subswitch/health`, { signal: AbortSignal.timeout(3000) }),
+    post: (body: object, suffix = "") => fetch(`${url}/v1/messages${suffix}`,
+      { method: "POST", body: JSON.stringify(body), signal: AbortSignal.timeout(5000) }),
     reload: (agy: object | undefined) => {
       const next = readProfile(agy);
       const result = deps.buildReloadSnapshot(next, file, current);
