@@ -1,0 +1,40 @@
+{
+  "accept": [
+    { "input": "gemma4", "canonical": "gemma4:latest" },
+    { "input": "Gemma4:Latest", "canonical": "Gemma4:Latest" },
+    { "input": "ns_1/model.2:8b-q4", "canonical": "ns_1/model.2:8b-q4" },
+    { "input": "registry.ollama.ai/Library/_model", "canonical": "registry.ollama.ai/Library/_model:latest" },
+    { "input": "aaaaaaaaaabbbbbbbbbbccccccccccddddddddddeeeeeeeeeeffffffffff/aaaaaaaaaabbbbbbbbbbccccccccccddddddddddeeeeeeeeeeffffffffff", "canonical": "aaaaaaaaaabbbbbbbbbbccccccccccddddddddddeeeeeeeeeeffffffffff/aaaaaaaaaabbbbbbbbbbccccccccccddddddddddeeeeeeeeeeffffffffff:latest" }
+  ],
+  "refuse": [
+    "",
+    "/x",
+    "x/",
+    "ns//x",
+    "a/b/c/d",
+    "x:",
+    "x:y:z",
+    "..",
+    "ns/x..y",
+    "x:tag..2",
+    "host:5000/ns/x",
+    "host:5000/ns/x:8b",
+    "http://host/ns/x",
+    "ns.com/x",
+    "-x",
+    "x:!tag",
+    "x%2fy",
+    " x",
+    "x y",
+    "x\n",
+    "x:8b\u0000",
+    "é-model",
+    "x:８b",
+    "aaaaaaaaaabbbbbbbbbbccccccccccddddddddddeeeeeeeeeeffffffffff/aaaaaaaaaabbbbbbbbbbccccccccccddddddddddeeeeeeeeeeffffffffffg",
+    "aaaaaaaaaabbbbbbbbbbccccccccccddddddddddeeeeeeeeeeffffffffff/aaaaaaaaaabbbbbbbbbbccccccccccddddddddddeeeeeeeeeeffffffffffg:latest"
+  ],
+  "cloud": {
+    "accept": ["x:8b", "x:local-v2", "cloud-name:latest", "cloud-ns/x:8b"],
+    "refuse": ["x:cloud", "x:CLOUD", "x:8b-cloud", "x:8b-Cloud", "x:cloudy", "x:local", "x:LOCAL", "ns/x:8b-cloud"]
+  }
+}
