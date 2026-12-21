@@ -22,6 +22,7 @@ const evidence: OllamaModelEvidence = {
   locality: "local",
   hasTools: true,
   trainedContext: 40_001,
+  runner: "llamacpp",
   runnerKind: "llama-shift",
   hasUnverifiedKeys: false,
 };
@@ -134,7 +135,7 @@ it("bounds and rounds the fixed context without rounding up", () => {
 
 it("accepts checked canonical evidence for each proven runner", () => {
   for (const { kind, numCtxBoundsPrompt } of runnerReplies) {
-    const result = ollamaModelRoutability({ ...evidence, runnerKind: kind });
+    const result = ollamaModelRoutability({ ...evidence, runnerKind: kind, runner: kind === "mlx" ? "mlx" : "llamacpp" });
     assert.ok(result.ok, kind);
     assert.equal(result.value.numCtx, 39_936);
     assert.equal(result.value.runnerRules.numCtxBoundsPrompt, numCtxBoundsPrompt);
@@ -161,6 +162,12 @@ it("refuses evidence without a canonical ID, locality, verified keys, tools or c
 it("refuses an undecidable runner or a runner proven only at another tag", () => {
   for (const runnerKind of [undefined, "go"] as const) {
     assert.deepEqual(ollamaModelRoutability({ ...evidence, runnerKind }), { ok: false, error: "runner_unproven" });
+  }
+});
+
+it("refuses an absent explicit runner or one that disagrees with the runner kind", () => {
+  for (const runner of [undefined, "mlx"] as const) {
+    assert.deepEqual(ollamaModelRoutability({ ...evidence, runner }), { ok: false, error: "runner_unproven" });
   }
 });
 

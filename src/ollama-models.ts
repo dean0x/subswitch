@@ -1,3 +1,5 @@
+import { z } from "zod";
+import { isPlainObject } from "./plain-object.js";
 import { err, ok } from "./result.js";
 import type { Result } from "./result.js";
 
@@ -14,6 +16,83 @@ const CONTEXT_STEP = 256;
 // The host is optional before the namespace. Neither can have a port.
 const MODEL_ID = /^(?:(?:[A-Za-z0-9_][A-Za-z0-9_.-]*\/)?[A-Za-z0-9_][A-Za-z0-9_-]*\/)?[A-Za-z0-9_][A-Za-z0-9_.-]*(?::[A-Za-z0-9_][A-Za-z0-9_.-]*)?$/;
 
+// Ollama v0.40.25 manifest/paths.go:19,323-342; server/model_resolver.go:102-153.
+const DIGEST_REFERENCE = /^(?:(?:mlx|ggml|llamacpp):)?(?:sha256[:-])?[0-9a-fA-F]{12,64}$/;
+
+const text = z.string();
+const optionalText = text.optional();
+const texts = z.array(text);
+const integer = z.number().refine(Number.isInteger);
+const optionalInt = integer.optional();
+const timestamp = z.iso.datetime({ offset: true });
+const jsonObject = z.custom<Record<string, unknown>>(isPlainObject);
+
+// Ollama v0.40.25 server/routes.go:2453; read this shape before selecting a tag.
+export const ollamaVersionReplySchema = z.strictObject({ version: text });
+// api/types.go:1037-1039; read only the envelope before checking the row count.
+export const ollamaTagsReplySchema = z.strictObject({ models: z.custom<unknown[]>(Array.isArray) });
+// manifest/manifest.go:1479-1491; server/model_list.go:82-112,190.
+export const ollamaTagsDigestSchema = text.regex(/^[0-9a-f]{64}$/);
+
+// api/types.go:1190-1203. Go does not omit a value struct; a nil families slice is null.
+const details = z.strictObject({
+  parent_model: text, format: text, family: text, families: texts.nullable(), parameter_size: text,
+  quantization_level: text, context_length: optionalInt, embedding_length: optionalInt, runner: optionalText,
+});
+// server/routes.go:227-240. This set applies to tags, not to the show details.
+const tagsRunner = z.enum(["mlx", "ggml", "llamacpp"]);
+export type OllamaExplicitRunner = z.infer<typeof tagsRunner>;
+const remoteKeys = { remote_model: optionalText, remote_host: optionalText } as const;
+
+// api/types.go:1078-1088.
+const tagsRow = z.strictObject({
+  name: text, model: text, ...remoteKeys, modified_at: timestamp, size: integer,
+  digest: ollamaTagsDigestSchema, details, capabilities: texts.optional(),
+});
+
+// api/types.go:946-982; routes.go:1978 sets only role and content in saved messages.
+const showReply = z.strictObject({
+  license: optionalText, licenses: texts.optional(), modelfile: optionalText, parameters: optionalText,
+  template: optionalText, system: optionalText, renderer: optionalText, parser: optionalText,
+  template_source: optionalText, details,
+  messages: z.array(z.strictObject({ role: text, content: text })).optional(), ...remoteKeys,
+  model_info: jsonObject, projector_info: jsonObject.optional(),
+  tensors: z.array(z.strictObject({ name: text, type: text, shape: z.array(integer.refine((n) => n >= 0)) })).optional(),
+  capabilities: texts.optional(),
+  // types/model/thinking.go:11-38. Default can be null, but its key is required.
+  thinking: z.strictObject({
+    values: z.array(z.union([z.boolean(), text.min(1)])), default: z.unknown().refine((value) => value !== undefined),
+  }).optional(),
+  voices: texts.optional(),
+  manifests: z.array(z.strictObject({ digest: optionalText, runner: optionalText, format: optionalText,
+    selected: z.boolean().optional() })).optional(),
+  modified_at: timestamp, requires: optionalText, serving_context_length: optionalInt,
+});
+export type OllamaShowReply = z.infer<typeof showReply>;
+
+// api/types.go:206-216,230-239,655-694,702-710; llm/server.go:284-293.
+const tokenLogprob = z.strictObject({ token: text, logprob: z.number(), bytes: z.array(integer).optional() });
+const chatChunk = z.strictObject({
+  model: text, ...remoteKeys, created_at: timestamp,
+  message: z.strictObject({
+    role: text, content: text, thinking: optionalText, images: texts.optional(),
+    tool_calls: z.array(z.strictObject({ id: optionalText,
+      function: z.strictObject({ index: integer, name: text, arguments: jsonObject }) })).optional(),
+    tool_name: optionalText, tool_call_id: optionalText,
+  }),
+  done: z.boolean(), done_reason: optionalText,
+  _debug_info: z.strictObject({ rendered_template: text, image_count: optionalInt }).optional(),
+  logprobs: z.array(tokenLogprob.extend({ top_logprobs: z.array(tokenLogprob).optional() })).optional(),
+  total_duration: optionalInt, load_duration: optionalInt, prompt_eval_count: optionalInt,
+  prompt_eval_cached_count: optionalInt, prompt_eval_duration: optionalInt, eval_count: optionalInt,
+  eval_duration: optionalInt,
+});
+
+// The source record verifies identical shapes for v0.40.23, v0.40.24 and v0.40.25.
+const VERIFIED_REPLIES = {
+  version: ollamaVersionReplySchema, tags: ollamaTagsReplySchema, tagsRow, tagsRunner, show: showReply, chat: chatChunk,
+} as const;
+
 export type OllamaRunnerKind = "llama-shift" | "llama-no-shift" | "mlx" | "go";
 
 export interface OllamaRunnerRules {
@@ -25,6 +104,7 @@ export interface OllamaRunnerRules {
 export interface OllamaRuleSet {
   readonly version: string;
   readonly runners: ReadonlyMap<OllamaRunnerKind, OllamaRunnerRules>;
+  readonly replies: typeof VERIFIED_REPLIES;
 }
 
 export interface OllamaEvidenceKey {
@@ -39,6 +119,7 @@ export interface OllamaModelEvidence {
   readonly locality: "local" | "remote" | "unverified";
   readonly hasTools: boolean;
   readonly trainedContext: number | undefined;
+  readonly runner: OllamaExplicitRunner | undefined;
   readonly runnerKind: OllamaRunnerKind | undefined;
   readonly hasUnverifiedKeys: boolean;
 }
@@ -93,11 +174,14 @@ const VERIFIED_RUNNERS: OllamaRuleSet["runners"] = new Map<OllamaRunnerKind, Oll
 ]);
 
 const RULE_SETS: ReadonlyMap<string, OllamaRuleSet> = new Map(
-  [OLLAMA_VERSION_FLOOR, "0.40.24", "0.40.25"].map((version) => [version, { version, runners: VERIFIED_RUNNERS }]),
+  [OLLAMA_VERSION_FLOOR, "0.40.24", "0.40.25"].map((version) => [version, {
+    version, runners: VERIFIED_RUNNERS, replies: VERIFIED_REPLIES,
+  }]),
 );
 
 export function parseOllamaModelId(input: unknown): Result<string, "invalid_id"> {
-  if (typeof input !== "string" || input.length > MAX_ID_LENGTH || input.includes("..") || !MODEL_ID.test(input)) {
+  if (typeof input !== "string" || input.length > MAX_ID_LENGTH || input.includes("..") ||
+    !MODEL_ID.test(input) || DIGEST_REFERENCE.test(input)) {
     return err("invalid_id");
   }
   const canonical = input.includes(":") ? input : `${input}:latest`;
@@ -140,7 +224,8 @@ export function ollamaModelRoutability(evidence: OllamaModelEvidence): Result<Ol
   const rules = selectOllamaRuleSet(serverVersion);
   if (rules === undefined) return err("runner_unproven");
   if (evidence.locality !== "local" || evidence.hasUnverifiedKeys) return err("model_unverified");
-  if (evidence.runnerKind === undefined) return err("runner_unproven");
+  if (evidence.runnerKind === undefined || evidence.runner === undefined ||
+    (evidence.runner === "mlx") !== (evidence.runnerKind === "mlx")) return err("runner_unproven");
   const runnerRules = rules.runners.get(evidence.runnerKind);
   if (runnerRules === undefined) return err("runner_unproven");
 
