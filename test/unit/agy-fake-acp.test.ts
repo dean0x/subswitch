@@ -83,47 +83,48 @@ for (const duplicate of ["parallel", "after"] as const) {
   });
 }
 
-for (const hookFormat of ["argv", "shell"] as const) {
-  it(`uses the exact ${hookFormat} hook command before a built-in update`, async (t) => {
-    const dir = await realpath(await mkdtemp(join(tmpdir(), "agy-fake-hook-")));
-    let removeWorkspace = async () => {};
-    t.after(async () => { await removeWorkspace(); await rm(dir, { recursive: true, force: true }); });
-    const hookEntry = join(dir, "hook.cjs");
-    const entryText = `const fs = require('node:fs'); const args = process.argv.slice(2);
-      const input = JSON.parse(fs.readFileSync(0, 'utf8'));
-      if (input.tool_name === 'schedule') process.exit(2);
-      fs.appendFileSync(args[3], JSON.stringify({ bridge: args[1], tool: input.tool_name }) + '\\n');
-      process.stdout.write('{"decision":"deny"}');`;
-    await writeFile(hookEntry, entryText, { mode: 0o600 });
-    const manager = await prepareAgyWorkspaces(dir, 42501, {
-      hookFormat, entryPath: hookEntry,
-      fileFs: { uid: process.getuid?.(), realpath: realpathSync, checkExecutable: () => {}, lstat: (path) => {
-        const stat = lstatSync(path);
-        return { isFile: () => stat.isFile(), isDirectory: () => stat.isDirectory(), uid: 0, mode: stat.mode & ~0o022 };
-      } },
-    });
-    assert.ok(manager.ok, JSON.stringify(manager));
-    const ws = await manager.value.create();
-    assert.ok(ws.ok);
-    removeWorkspace = async () => { await manager.value.remove(ws.value); };
-    const { send, next, child } = await setup(t, { hookEntry, prompts: [[
-      { kind: "built-in", id: "denied", tool: "search_web", refusal: true },
-      { kind: "built-in", id: "ignored", tool: "read_file", outcome: "ignore" },
-      { kind: "built-in", id: "hook-error", tool: "schedule" },
-    ]] }, { dir, cwd: ws.value.cwd });
-    send("session/prompt", 1);
-    const denied = (await next()).params.update;
-    assert.deepEqual([denied.toolCallId, denied.status], ["denied", "failed"]);
-    const attempted = (await next()).params.update;
-    assert.deepEqual([attempted.toolCallId, attempted.status], ["ignored", "in_progress"]);
-    assert.equal((await next()).params.update.status, "completed");
-    const failure = (await next()).params.update;
-    assert.deepEqual([failure.toolCallId, failure.status], ["hook-error", "in_progress"]);
-    assert.equal((await next()).params.update.status, "completed");
-    assert.equal((await next()).result.stopReason, "end_turn");
-    child.stdin.end();
-    await child.exited;
-    const evidence = (await readFile(ws.value.evidencePath, "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line));
-    assert.deepEqual(evidence, ["search_web", "read_file"].map((tool) => ({ bridge: ws.value.bridgeName, tool })));
+it("runs the named shell hook with the documented stdin before a built-in update", async (t) => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "agy-fake-hook-")));
+  let removeWorkspace = async () => {};
+  t.after(async () => { await removeWorkspace(); await rm(dir, { recursive: true, force: true }); });
+  const hookEntry = join(dir, "hook.cjs");
+  const entryText = `const fs = require('node:fs'); const args = process.argv.slice(2);
+    const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+    if (input.hookEventName !== 'PreToolUse' || !input.toolCall.args || input.toolCall.name === 'schedule') process.exit(2);
+    fs.appendFileSync(args[3], JSON.stringify({ bridge: args[1], tool: input.toolCall.name, id: input.toolCall.id }) + '\\n');
+    process.stdout.write('{"decision":"deny"}');`;
+  await writeFile(hookEntry, entryText, { mode: 0o600 });
+  const manager = await prepareAgyWorkspaces(dir, 42501, {
+    entryPath: hookEntry,
+    fileFs: { uid: process.getuid?.(), realpath: realpathSync, checkExecutable: () => {}, lstat: (path) => {
+      const stat = lstatSync(path);
+      return { isFile: () => stat.isFile(), isDirectory: () => stat.isDirectory(), uid: 0, mode: stat.mode & ~0o022 };
+    } },
   });
-}
+  assert.ok(manager.ok, JSON.stringify(manager));
+  const ws = await manager.value.create();
+  assert.ok(ws.ok);
+  removeWorkspace = async () => { await manager.value.remove(ws.value); };
+  const { send, next, child } = await setup(t, { hookEntry, prompts: [[
+    { kind: "built-in", id: "denied", tool: "search_web", refusal: true },
+    { kind: "built-in", id: "ignored", tool: "read_file", outcome: "ignore" },
+    { kind: "built-in", id: "hook-error", tool: "schedule" },
+  ]] }, { dir, cwd: ws.value.cwd });
+  send("session/prompt", 1);
+  const denied = (await next()).params.update;
+  assert.deepEqual([denied.toolCallId, denied.status], ["denied", "failed"]);
+  const attempted = (await next()).params.update;
+  assert.deepEqual([attempted.toolCallId, attempted.status], ["ignored", "in_progress"]);
+  assert.equal((await next()).params.update.status, "completed");
+  const failure = (await next()).params.update;
+  assert.deepEqual([failure.toolCallId, failure.status], ["hook-error", "in_progress"]);
+  assert.equal((await next()).params.update.status, "completed");
+  assert.equal((await next()).result.stopReason, "end_turn");
+  child.stdin.end();
+  await child.exited;
+  const evidence = (await readFile(ws.value.evidencePath, "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line));
+  assert.deepEqual(evidence, [
+    { bridge: ws.value.bridgeName, tool: "search_web", id: "denied" },
+    { bridge: ws.value.bridgeName, tool: "read_file", id: "ignored" },
+  ]);
+});

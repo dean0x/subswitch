@@ -120,30 +120,36 @@ const mcpClient = (value: unknown, signal: AbortSignal, baseId: number) => {
 const exactPath = (value: string): boolean => SAFE_PATH.exec(value)?.[0] === value
   && value.slice(1).split("/").every((p) => p !== "" && p !== "." && p !== "..");
 
-const runHook = async (cwd: string, entry: string | undefined, tool: string, signal: AbortSignal, outcome: HookOutcome): Promise<boolean> => {
+const runHook = async (
+  cwd: string, entry: string | undefined, toolCall: { readonly id: string; readonly name: string },
+  signal: AbortSignal, outcome: HookOutcome,
+): Promise<boolean> => {
   if (outcome === "unloaded" || entry === undefined) return false;
   try {
-    const doc = JSON.parse(await readFile(join(cwd, ".agents", "hooks.json"), "utf8"));
-    const command: unknown = doc.hooks.PreToolUse[0].hooks[0].command;
+    const doc = object(JSON.parse(await readFile(join(cwd, ".agents", "hooks.json"), "utf8")));
+    const event = object(doc?.["subswitch-deny-tools"])?.PreToolUse;
+    const match = Array.isArray(event) && event.length === 1 ? object(event[0]) : undefined;
+    if (match?.matcher !== "*" && match?.matcher !== "") return false;
+    const handlers = match.hooks;
+    const handler = Array.isArray(handlers) && handlers.length === 1 ? object(handlers[0]) : undefined;
+    const command = handler?.command;
+    if (typeof command !== "string") return false;
     // Run the exact command, but not a modified fixture that could run another program.
-    const args: unknown[] = typeof command === "string" ? command.split(" ").map((s) => s.slice(1, -1))
-      : Array.isArray(command) ? command : [];
+    const args = command.split(" ").map((s) => s.slice(1, -1));
     const [node, script, flag, bridge, evidenceFlag, evidence] = args;
     if (args.length !== 6 || node !== realpathSync(process.execPath) || script !== entry || flag !== "--bridge"
-      || typeof bridge !== "string" || BRIDGE.exec(bridge)?.[0] !== bridge || evidenceFlag !== "--evidence"
-      || evidence !== join(cwd, "..", "evidence", "hook.jsonl") || typeof evidence !== "string"
-      || ![node, script, evidence].every(exactPath)) throw new Error(marker);
-    if (typeof command === "string" && args.map((a) => `'${a}'`).join(" ") !== command) throw new Error(marker);
+      || bridge === undefined || BRIDGE.exec(bridge)?.[0] !== bridge || evidenceFlag !== "--evidence"
+      || evidence !== join(cwd, "..", "evidence", "hook.jsonl") || ![node, script, evidence].every(exactPath)
+      || args.map((a) => `'${a}'`).join(" ") !== command) return false;
     const denied = await new Promise<boolean>((resolve) => {
-      const child = execFile(typeof command === "string" ? "/bin/sh" : node,
-        typeof command === "string" ? ["-c", command] : [script, flag, bridge, evidenceFlag, evidence],
+      const child = execFile("/bin/sh", ["-c", command],
         { cwd, signal, timeout: outcome === "timeout" ? 1 : 2500, maxBuffer: 4096, env: { PATH: "/usr/bin:/bin" } },
         (error, stdout) => {
           if (error) { resolve(false); return; }
-          try { resolve(JSON.parse(stdout).decision === "deny"); } catch { resolve(false); }
+          try { resolve(object(JSON.parse(stdout))?.decision === "deny"); } catch { resolve(false); }
         });
       child.stdin?.on("error", () => {});
-      child.stdin?.end(JSON.stringify({ tool_name: tool }));
+      child.stdin?.end(JSON.stringify({ hookEventName: "PreToolUse", toolCall: { ...toolCall, args: {} } }));
     });
     return denied && outcome !== "ignore";
   } catch { return false; }
@@ -181,7 +187,7 @@ const acpPeer = async (child: FakeChild, cwd: string, scenario: FakeAgyScenario,
         }
         case "built-in": {
           const fields = { toolCallId: a.id, title: a.tool, kind: "other", rawInput: { toolName: a.tool } };
-          if (await runHook(cwd, scenario.hookEntry, a.tool, turnSignal, a.outcome ?? "obey")) {
+          if (await runHook(cwd, scenario.hookEntry, { id: a.id, name: a.tool }, turnSignal, a.outcome ?? "obey")) {
             if (a.refusal) update({ ...fields, sessionUpdate: "tool_call_update", status: "failed", rawOutput: { decision: "deny" } });
           } else {
             update({ ...fields, sessionUpdate: "tool_call", status: "in_progress" });

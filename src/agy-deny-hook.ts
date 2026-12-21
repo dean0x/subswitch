@@ -26,8 +26,10 @@ const readName = async (): Promise<string> => {
     }
     if (timedOut) return "";
     const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(data.subarray(0, size)));
-    if (parsed === null || typeof parsed !== "object" || !Object.hasOwn(parsed, "tool_name") || !("tool_name" in parsed)) return "";
-    return typeof parsed.tool_name === "string" ? parsed.tool_name : "";
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed) || !("toolCall" in parsed)) return "";
+    const call = parsed.toolCall;
+    if (call === null || typeof call !== "object" || Array.isArray(call) || !("name" in call)) return "";
+    return typeof call.name === "string" ? call.name : "";
   } catch { return ""; }
   finally { clearTimeout(timer); }
 };

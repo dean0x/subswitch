@@ -3,7 +3,7 @@ import { accessSync, constants, lstatSync, realpathSync, type Stats } from "node
 import { lstat, mkdir, open, opendir, realpath, rm } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { AGY_HOOK_CONTRACT, type AgyHookFormat } from "./agy-contract.js";
+import { AGY_HOOK_CONTRACT } from "./agy-contract.js";
 import { resolveTrustedCliFile, type CliBinaryFs } from "./cursor-runner.js";
 import { err, ok, type Result } from "./result.js";
 import { isPrivateFolder } from "./routing/state-dir.js";
@@ -20,8 +20,6 @@ const liveFileFs: CliBinaryFs = {
 };
 
 export interface AgyWorkspaceOptions {
-  /** Use only in tests until the versioned hook format has verification. */
-  readonly hookFormat?: AgyHookFormat;
   readonly entryPath?: string;
   readonly nodePath?: string;
   readonly fileFs?: CliBinaryFs;
@@ -115,16 +113,30 @@ const sweepTargets = async (portPath: string): Promise<readonly string[] | undef
   return undefined;
 };
 
-const hookConfig = (format: AgyHookFormat, args: readonly string[]): string => {
-  const command = format === "argv" ? args : args.map((arg) => `'${arg}'`).join(" ");
-  return JSON.stringify({ hooks: { PreToolUse: [{ matcher: ".*", hooks: [{ type: "command", command }] }] } });
+const hookConfig = (args: readonly string[]): Buffer => {
+  const { name, event, matcher, timeoutSeconds: timeout } = AGY_HOOK_CONTRACT;
+  const command = args.map((arg) => `'${arg}'`).join(" ");
+  return Buffer.from(JSON.stringify({ [name]: { [event]: [{ matcher, hooks: [{ command, timeout }] }] } }));
+};
+
+const checkHookConfig = async (path: string, expected: Buffer): Promise<Result<void, Fault>> => {
+  const stat = await lstat(path);
+  if (!hookFile(stat)) return unsafe;
+  if (stat.size !== expected.length) return refuse("hook_format_unknown");
+  const config = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const opened = await config.stat();
+    if (!hookFile(opened) || !sameFile(stat, opened)) return unsafe;
+    const data = Buffer.alloc(expected.length + 1);
+    const { bytesRead } = await config.read(data, 0, data.length, 0);
+    return bytesRead === expected.length && expected.equals(data.subarray(0, bytesRead))
+      ? ok(undefined) : refuse("hook_format_unknown");
+  } finally { await config.close(); }
 };
 
 export const prepareAgyWorkspaces = async (
   stateDir: string, port: number, options: AgyWorkspaceOptions = {},
 ): Promise<Result<AgyWorkspaces, Fault>> => {
-  const format = options.hookFormat ?? AGY_HOOK_CONTRACT.format;
-  if (format !== "argv" && format !== "shell") return refuse("hook_format_unknown");
   if (!isAbsolute(stateDir) || !Number.isInteger(port) || port < 1 || port > 65535) return unsafe;
   const fs = options.fileFs ?? liveFileFs;
   const nodePath = options.nodePath ?? process.execPath;
@@ -173,7 +185,7 @@ export const prepareAgyWorkspaces = async (
     }
   } catch { return unsafe; }
 
-  const owned = new WeakMap<AgyWorkspace, { readonly root: string; readonly configStat: Stats }>();
+  const owned = new WeakMap<AgyWorkspace, { readonly root: string; readonly config: Buffer }>();
   return ok({
     create: async () => {
       let root: string | undefined;
@@ -192,9 +204,10 @@ export const prepareAgyWorkspaces = async (
         await mkdir(paths.cwd, MODE);
         await mkdir(paths.evidence, MODE);
         await mkdir(paths.agents, MODE);
-        const config = await open(paths.config, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o400);
-        try { await config.writeFile(hookConfig(format, args), "utf8"); }
-        finally { await config.close(); }
+        const config = hookConfig(args);
+        const file = await open(paths.config, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o400);
+        try { await file.writeFile(config); }
+        finally { await file.close(); }
         for (const path of [paths.agents, paths.cwd]) {
           const dir = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_DIRECTORY);
           try {
@@ -202,11 +215,12 @@ export const prepareAgyWorkspaces = async (
             await dir.chmod(0o500);
           } finally { await dir.close(); }
         }
-        const configStat = await lstat(paths.config);
         if (!folderMode(await lstat(paths.cwd), 0o500) || !folderMode(await lstat(paths.agents), 0o500)
-          || !folderMode(await lstat(paths.evidence), 0o700) || !hookFile(configStat)) return unsafe;
+          || !folderMode(await lstat(paths.evidence), 0o700)) return unsafe;
+        const verified = await checkHookConfig(paths.config, config);
+        if (!verified.ok) return verified;
         const workspace = Object.freeze({ cwd: paths.cwd, evidencePath: paths.evidencePath, bridgeName: bridge });
-        owned.set(workspace, { root, configStat });
+        owned.set(workspace, { root, config });
         ready = true;
         return ok(workspace);
       } catch { return unsafe; }
@@ -221,8 +235,7 @@ export const prepareAgyWorkspaces = async (
         if (!await privateParents() || !folderMode(await lstat(info.root), 0o700)
           || !folderMode(await lstat(cwd), 0o500) || !folderMode(await lstat(agents), 0o500)
           || !folderMode(await lstat(evidence), 0o700)) return unsafe;
-        const stat = await lstat(config);
-        return hookFile(stat) && sameFile(stat, info.configStat) ? ok(undefined) : unsafe;
+        return await checkHookConfig(config, info.config);
       } catch { return unsafe; }
     },
     remove: async (workspace) => {

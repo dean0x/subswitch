@@ -25,7 +25,6 @@ const rootFor = async (t: TestContext) => {
 };
 const cleanupFirst = (t: TestContext, clean: () => Promise<unknown>) => deferred.get(t)?.push(clean);
 const deps = (entryReal = entry, nodeReal = node, unsafeParent = false): AgyWorkspaceOptions => ({
-  hookFormat: "argv",
   entryPath: entry,
   nodePath: node,
   fileFs: {
@@ -37,12 +36,6 @@ const deps = (entryReal = entry, nodeReal = node, unsafeParent = false): AgyWork
     },
     checkExecutable: () => {},
   },
-});
-
-it("refuses startup before workspace writes when the production hook format is unknown", async (t) => {
-  const root = await rootFor(t);
-  assert.deepEqual(await prepareAgyWorkspaces(root, port), refusal("hook_format_unknown"));
-  assert.deepEqual(await readdir(root), []);
 });
 
 it("binds a distinct bridge and evidence path in an owner-only read-only workspace", async (t) => {
@@ -61,41 +54,28 @@ it("binds a distinct bridge and evidence path in an owner-only read-only workspa
   assert.equal(evidencePath, join(dirname(cwd), "evidence", "hook.jsonl"));
   const hook = join(cwd, ".agents", "hooks.json");
   assert.deepEqual(JSON.parse(await readFile(hook, "utf8")), {
-    hooks: { PreToolUse: [{ matcher: ".*", hooks: [{ type: "command", command: [node, entry, "--bridge", bridgeName, "--evidence", evidencePath] }] }] },
+    "subswitch-deny-tools": { PreToolUse: [{ matcher: "*", hooks: [{
+      command: `'${node}' '${entry}' '--bridge' '${bridgeName}' '--evidence' '${evidencePath}'`, timeout: 30,
+    }] }] },
   });
   const modes = [dirname(cwd), dirname(evidencePath), cwd, dirname(hook), hook].map((path) => lstatSync(path).mode & 0o7777);
   assert.deepEqual(modes, [0o700, 0o700, 0o500, 0o500, 0o400]);
   assert.equal((await prepared.value.check(first.value)).ok, true);
   if (process.getuid?.() !== 0) await assert.rejects(access(cwd, constants.W_OK), { code: "EACCES" });
+  const original = await readFile(hook, "utf8");
   await chmod(hook, 0o600);
-  await writeFile(hook, "{}");
+  await writeFile(hook, original.replace('"matcher":"*"', '"matcher":"?"'));
   await chmod(hook, 0o400);
-  assert.deepEqual(await prepared.value.check(first.value), refusal("workspace_unsafe"));
+  assert.deepEqual(await prepared.value.check(first.value), refusal("hook_format_unknown"));
   assert.equal((await prepared.value.remove(first.value)).ok, true);
   await assert.rejects(lstat(cwd), { code: "ENOENT" });
 });
 
-it("writes only single-quoted arguments for the shell test format", async (t) => {
-  const root = await rootFor(t);
-  const prepared = await prepareAgyWorkspaces(root, port, { ...deps(), hookFormat: "shell" });
-  assert.ok(prepared.ok);
-  const created = await prepared.value.create();
-  assert.ok(created.ok);
-  cleanupFirst(t, () => prepared.value.remove(created.value));
-  const { cwd, bridgeName, evidencePath } = created.value;
-  assert.match(await readFile(join(cwd, ".agents", "hooks.json"), "utf8"), /'\/test\/bin\/node' '\/test\/bin\/agy-deny-hook\.js' '--bridge' 'ss[a-z2-7]{16}' '--evidence' '/);
-  assert.deepEqual(JSON.parse(await readFile(join(cwd, ".agents", "hooks.json"), "utf8")), {
-    hooks: { PreToolUse: [{ matcher: ".*", hooks: [{ type: "command", command: `'${node}' '${entry}' '--bridge' '${bridgeName}' '--evidence' '${evidencePath}'` }] }] },
-  });
-});
-
 for (const value of ["space here", "quote'", "$dollar", "semi;colon", "new\nline", "..", "", "."]) {
-  it(`refuses unsafe hook argument segment ${JSON.stringify(value)} in both test formats`, async (t) => {
+  it(`refuses unsafe hook argument segment ${JSON.stringify(value)} before workspace writes`, async (t) => {
     const root = await rootFor(t);
-    for (const hookFormat of ["argv", "shell"] as const) {
-      assert.deepEqual(await prepareAgyWorkspaces(root, port, { ...deps(`/test/${value}/hook.js`), hookFormat }), refusal("hook_path_unsafe"));
-      assert.deepEqual(await prepareAgyWorkspaces(root, port, { ...deps(entry, `/test/${value}/node`), hookFormat }), refusal("hook_path_unsafe"));
-    }
+    assert.deepEqual(await prepareAgyWorkspaces(root, port, deps(`/test/${value}/hook.js`)), refusal("hook_path_unsafe"));
+    assert.deepEqual(await prepareAgyWorkspaces(root, port, deps(entry, `/test/${value}/node`)), refusal("hook_path_unsafe"));
     assert.deepEqual(await readdir(root), []);
   });
 }
