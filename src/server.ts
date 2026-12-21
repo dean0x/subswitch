@@ -15,7 +15,9 @@ import { createCursorRunner, prepareCursorFolders, resolveCursorBinary, type Cur
 import { CursorUsageRecorder } from "./cursor-usage.js";
 import { prepareCursorWorkspaces } from "./cursor-workspace.js";
 import { subswitchStateDir } from "./routing/state-dir.js";
-import { createTogetherAuth, createTogetherKeyReader, envKeyPresence, envKeyPresent, type TogetherKeyReaderDeps } from "./together-auth.js";
+import { apiKeyEnvPresence } from "./api-key-reader.js";
+import { keyProviderFor } from "./api-key-specs.js";
+import { createTogetherAuth, createTogetherKeyReader, envKeyPresence, type TogetherKeyReaderDeps } from "./together-auth.js";
 import { createTogetherHandler } from "./together-handler.js";
 import { createKimiAuth, type KimiStoreDeps } from "./kimi-native-auth.js";
 import { KimiNativeError } from "./kimi-errors.js";
@@ -49,7 +51,7 @@ import { ParsedJsonBody } from "./json-members.js";
 import { PinMap } from "./fallback-plan.js";
 import {
   aliasesByProvider, enumerateDestinations, withCredential, codexCredentialFor, explicitAliasConflicts, isLoopbackHost, kimiCredentialFor,
-  routingNameCollisions, providerConfigFor, providerState, PROJECT_ALIAS_REJECTED,
+  directRequestable, routingNameCollisions, providerConfigFor, providerState, PROJECT_ALIAS_REJECTED, PROVIDER_ACTIVATION,
   type Config, type CredentialKindTable, type CursorProviderConfig, type LoadConfigResult, type RoutingDestination,
 } from "./config.js";
 import { createConsoleLogger, isAuthFallbackLogTarget, noopLogger, type Logger } from "./logger.js";
@@ -637,10 +639,10 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
   // These factories read only their provider slices. Global limits act at ingress or on the static Codex leg.
   const generation = lifecycle.replace({
     together: { config: together, deps: keyReaderDeps, create: () => createTogetherProvider(together, logger, keyReaderDeps, routingOptions.fetchImpl) },
-    ...(providerState(kimi).requestable ? { kimi: { config: kimi, deps: kimiDeps, create: () => createKimiProvider(kimi, logger, kimiDeps) } } : {}),
-    ...(providerState(gemini).requestable ? { gemini: { config: gemini, deps: geminiDeps,
+    ...(directRequestable(config, "kimi") ? { kimi: { config: kimi, deps: kimiDeps, create: () => createKimiProvider(kimi, logger, kimiDeps) } } : {}),
+    ...(directRequestable(config, "gemini") ? { gemini: { config: gemini, deps: geminiDeps,
       create: () => createGeminiProvider(gemini, logger, geminiDeps, geminiProcessState) } } : {}),
-  }, providerState(cursorConfig).requestable);
+  }, directRequestable(config, "cursor"));
   if (!generation.ok) return generation;
 
   const destinations = enumerateDestinations(config, routingOptions.providerConfigFor);
@@ -691,7 +693,7 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
   const cursor = lifecycle.cursor;
   const { allowPaidModels, maxRunOutputTokens } = cursorConfig;
   let cursorHandler: ProviderHandler = cursorNotOptedInHandler;
-  if (providerState(cursorConfig).requestable && cursor !== undefined) {
+  if (directRequestable(config, "cursor") && cursor !== undefined) {
     cursorHandler = current !== undefined && isDeepStrictEqual(current.config.providers.cursor, cursorConfig)
       ? current.providers.cursor : cursor.viewFor(cursorConfig, { allowPaidModels, maxRunOutputTokens });
   }
@@ -699,7 +701,7 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
   const togetherOff = notOptedInHandler("Together", "together", hint);
   const providers = {
     codex,
-    together: together.optedIn ? hot.together : togetherOff,
+    together: directRequestable(config, "together") ? hot.together : togetherOff,
     // A local off reply makes no credential, file or network call.
     kimi: hot.kimi ?? notOptedInHandler("Kimi", "kimi", hint),
     gemini: hot.gemini ?? notOptedInHandler("Gemini", "gemini", hint),
@@ -722,8 +724,9 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
     destinations,
     providers,
     authFallbacks: buildAuthFallbackTable(config, resolve, id => {
-      if (id !== "codex" && id !== "together") return providerState(config.providers[id]).requestable;
-      return (id !== "together" || together.optedIn) && destinations.some(destination => destination.id === id && destination.active);
+      if (!directRequestable(config, id)) return false;
+      if (id !== "codex" && PROVIDER_ACTIVATION[id] === "auto") return true;
+      return destinations.some(destination => destination.id === id && destination.active);
     }, logger),
     acquireProviders: generation.value.acquire,
     replyCursorNotOptedIn: cursorNotOptedInHandler.reply,
@@ -937,8 +940,10 @@ const buildHealthBody = (
           "oauth-file": ({ authFile }) => ({ configured: existsSync(authFile) }),
           "native-keychain": () => ({ configured: true }),
           "cli-signin": () => ({ configured: true }),
-          "api-key": () => {
-            const configured = envKeyPresent(env);
+          "api-key": ({ keySpec }) => {
+            const keyProvider = keyProviderFor(d.id, keySpec);
+            if (!keyProvider.ok) return { configured: false, keySource: null };
+            const configured = apiKeyEnvPresence(env, keyProvider.value.spec) === "present";
             return { configured, keySource: configured ? "env" : null };
           },
         }) : { configured: false }),

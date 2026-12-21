@@ -39,9 +39,6 @@ const KEY_READERS: ReadonlySet<string> = new Set(["api-key-reader.ts", "together
 const KEY_NAME_CONSTANT_USES: ReadonlyArray<{ readonly file: string; readonly line: string }> = [
   // run-action drops every letter case of the key name from its copy of the parent env.
   { file: "run-action.ts", line: "if (name.toUpperCase() === TOGETHER_API_KEY_ENV)" },
-  // The provider accessor carries the name as data for the credential kind table.
-  { file: "config.ts", line: "readonly envName: typeof TOGETHER_API_KEY_ENV;" },
-  { file: "config.ts", line: "envName: TOGETHER_API_KEY_ENV," },
 ];
 const IMPORT_FROM_KEY_READER = /^import\s*\{[^}]*\}\s*from\s*["'](?:\.\.?\/)+together-auth\.js["'];$/;
 

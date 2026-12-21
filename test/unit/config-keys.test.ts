@@ -1,7 +1,19 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { z } from "zod";
-import { AuthFallbackRecordSchema, FileConfigSchema } from "../../src/config.js";
+import { AuthFallbackRecordSchema, FileConfigSchema, loadConfig } from "../../src/config.js";
+
+it("refuses only the four protected provider blocks as whole project keys", () => {
+  const result = loadConfig({
+    cwd: "/project", globalConfigPath: "/user/config.json", env: {},
+    readFile: path => path === "/user/config.json" ? "{}" : JSON.stringify({
+      providers: { codex: {}, together: null, kimi: {}, gemini: {}, cursor: {} },
+    }),
+  });
+
+  assert.ok(!result.ok);
+  assert.match(result.error.message, /^providers\.together, providers\.kimi, providers\.gemini, providers\.cursor not allowed in project configuration/);
+});
 
 // Use * for record entries and [] for array items. Neither is a literal config key.
 const keysOf = (schema: z.core.$ZodType, parent = "", depth = 0): string[] => {

@@ -20,7 +20,8 @@ import {
 } from "../../src/doctor.js";
 import { err, ok } from "../../src/result.js";
 import { registerExactCredential } from "../../src/errors.js";
-import { loadConfig, type Config } from "../../src/config.js";
+import { loadConfig, providerConfigFor, type Config } from "../../src/config.js";
+import { PROVIDER_KEY_SPECS } from "../../src/api-key-specs.js";
 import { PROVIDER_IDS, type ProviderId, type RoutingTable } from "../../src/models.js";
 import { checkAgentModels } from "../../src/agent-scan.js";
 import { TOGETHER_API_KEY_ENV } from "../../src/together-auth.js";
@@ -218,6 +219,28 @@ const allPassIO = (lines: string[]) => ({
   // No agent files by default — tests that need agent scan behaviour inject their own.
   listAgentFiles: async (): Promise<readonly string[]> => [],
   readTextFile: async (): Promise<string> => "",
+});
+
+it("fails a key spec mismatch without reading the env or Keychain", async (t) => {
+  const lines: string[] = [];
+  const envRead = t.mock.fn(() => "x".repeat(16));
+  const env = Object.defineProperty({}, TOGETHER_API_KEY_ENV, { get: envRead });
+  const exec = t.mock.fn(async () => ({ stdout: "" }));
+  const exit = await runDoctor(defaultConfig(), "fixture", true, {
+    ...allPassIO(lines),
+    togetherKeyReader: { env, platform: "darwin", exec, setTimer: () => () => {} },
+    providerConfigFor: (config, id) => {
+      const credential = providerConfigFor(config, id);
+      if (id !== "together") return credential;
+      const mismatch = { ...credential, keySpec: { ...PROVIDER_KEY_SPECS.together } };
+      return mismatch;
+    },
+  });
+
+  assert.equal(exit, 1);
+  assert.match(lines.join("\n"), /together auth:\s+UNAVAILABLE \(internal key table mismatch\)$/m);
+  assert.equal(envRead.mock.callCount(), 0);
+  assert.equal(exec.mock.callCount(), 0);
 });
 
 it("reports Cursor as not turned on without an auth file, binary, URL or TLS row", async () => {

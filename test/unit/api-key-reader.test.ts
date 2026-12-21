@@ -3,7 +3,7 @@ import { it } from "node:test";
 import {
   apiKeyEnvPresence, createApiKeyReader, type ApiKeyReaderDeps, type ApiKeySpec,
 } from "../../src/api-key-reader.js";
-import { KEY_PROVIDER_IDS, NO_KEY, PROVIDER_KEY_SPECS } from "../../src/api-key-specs.js";
+import { KEY_PROVIDER_IDS, NO_KEY, PROVIDER_KEY_SPECS, keyProviderFor } from "../../src/api-key-specs.js";
 import { PROVIDER_IDS } from "../../src/models.js";
 
 const spec = {
@@ -31,6 +31,21 @@ it("lists a key spec or an explicit no-key row for every provider", () => {
 it("lists each key provider once and excludes every no-key row", () => {
   const withSpec = PROVIDER_IDS.filter((provider) => PROVIDER_KEY_SPECS[provider] !== NO_KEY);
   assert.deepEqual([...KEY_PROVIDER_IDS].sort(), withSpec.sort());
+});
+
+it("returns the canonical key provider and spec", () => {
+  const result = keyProviderFor("together", PROVIDER_KEY_SPECS.together);
+  assert.ok(result.ok);
+  assert.equal(result.value.id, "together");
+  assert.equal(result.value.spec, PROVIDER_KEY_SPECS.together);
+});
+
+it("refuses a key spec for a provider with no key", () => {
+  assert.deepEqual(keyProviderFor("codex", PROVIDER_KEY_SPECS.together), { ok: false, error: "no_key_spec" });
+});
+
+it("refuses a copy of the canonical key spec", () => {
+  assert.deepEqual(keyProviderFor("together", { ...PROVIDER_KEY_SPECS.together }), { ok: false, error: "spec_mismatch" });
 });
 
 it("reads the spec's env entry before it calls Keychain", async (t) => {

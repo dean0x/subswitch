@@ -7,7 +7,8 @@ import childProcess, { execFile } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { z } from "zod";
 import { startSubswitch, startFakeUpstream } from "./fake-upstreams.js";
-import { loadConfig } from "../../src/config.js";
+import { loadConfig, providerConfigFor } from "../../src/config.js";
+import { PROVIDER_KEY_SPECS } from "../../src/api-key-specs.js";
 import { makeLiveHttpGet, probeSubswitch } from "../../src/doctor.js";
 import { classifyRelay } from "../../src/relay-record.js";
 import { systemClock } from "../../src/routing/clock.js";
@@ -74,6 +75,42 @@ for (const active of [true, false]) {
     // Check the same named import that the server uses.
     execFile("/usr/bin/true");
     assert.equal(exec.mock.callCount(), 1, "the mock must see calls through the named import");
+  });
+}
+
+for (const specMatches of [true, false]) {
+  it(`reports a key as configured only with a matching spec (match=${specMatches})`, async (t) => {
+    const loaded = loadConfig({ configPath: "fixture", env: {}, readFile: () => '{"providers":{"together":{}}}' });
+    assert.ok(loaded.ok);
+    const refusedStoreCalls: string[] = [];
+    const built = buildTestDeps(loaded.value.config, { log: () => {} }, {
+      refusedStoreCalls,
+      providerConfigFor: (config, id) => {
+        const credential = providerConfigFor(config, id);
+        if (id !== "together" || specMatches) return credential;
+        const mismatch = { ...credential, keySpec: { ...PROVIDER_KEY_SPECS.together } };
+        return mismatch;
+      },
+    });
+    assert.ok(built.ok);
+    const envRead = t.mock.fn(() => "x".repeat(16));
+    const env = Object.defineProperty({}, PROVIDER_KEY_SPECS.together.envName, { get: envRead });
+    const server = createProxyServer({ ...built.value, togetherEnv: env });
+    assert.ok((await listenServer(server, 0, "127.0.0.1")).ok);
+    t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+
+    const response = await fetch(`http://127.0.0.1:${address.port}/__subswitch/health`);
+
+    assert.equal(response.status, 200);
+    const body: unknown = await response.json();
+    const parsed = HealthWithoutRedirectsSchema.parse(body);
+    const row = parsed.providers?.find(({ id }) => id === "together");
+    assert.ok(row);
+    assert.deepEqual(row, { id: "together", configured: specMatches, keySource: specMatches ? "env" : null, modelCount: row.modelCount });
+    assert.equal(envRead.mock.callCount(), specMatches ? 1 : 0);
+    assert.deepEqual(refusedStoreCalls, []);
   });
 }
 
