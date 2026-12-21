@@ -31,6 +31,7 @@ it("TP-31 lists the Gemini removal and config effects in the Unreleased changelo
   assert.match(removed, /Gemini live check/);
   const changed = unreleased.split("\n### Changed\n")[1]?.split("\n### ", 1)[0] ?? "";
   assert.match(changed, /auto mode/);
+  assert.match(changed, /subagent.*`doctor`.*exits with code 1/);
   assert.match(changed, /dead rule/);
   assert.match(changed, /target route was removed/);
   assert.match(changed, /ignored/);

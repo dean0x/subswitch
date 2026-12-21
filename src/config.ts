@@ -1359,19 +1359,20 @@ export interface LoadConfigResult {
   readonly configuredProviders: ReadonlySet<ProviderId>;
 }
 
-/** Inspect raw own properties once. Defaults must not count as user intent. */
-const detectConfiguredProviders = (raw: unknown, file: FileConfig): ReadonlySet<ProviderId> => {
-  const found = new Set<ProviderId>();
-  if (!isPlainObject(raw)) return found;
-  const providers = Object.hasOwn(raw, "providers") ? raw["providers"] : undefined;
-  if (!isPlainObject(providers)) return found;
+/** Inspect raw own properties once. Defaults count neither as user intent nor as ignored keys. */
+const detectConfiguredProviders = (raw: unknown, file: FileConfig) => {
+  const providers = isPlainObject(raw) ? ownObject(raw, "providers") : undefined;
+  const configuredProviders = new Set<ProviderId>();
+  let ignoredGeminiKeys: readonly string[] = [];
   for (const id of PROVIDER_IDS) {
-    if (!Object.hasOwn(providers, id)) continue;
+    const block = ownObject(providers, id);
+    if (block === undefined) continue;
+    if (id === "gemini") ignoredGeminiKeys = Object.keys(block);
     const settings = file.providers[id];
     const enabled = "enabled" in settings ? settings.enabled : undefined;
-    if (providerState(id, { optedIn: true, enabled }).kind === "configured") found.add(id);
+    if (providerState(id, { optedIn: true, enabled }).kind === "configured") configuredProviders.add(id);
   }
-  return found;
+  return { configuredProviders, ignoredGeminiKeys };
 };
 
 /**
@@ -1686,9 +1687,6 @@ export const loadConfigCandidate = (options: LoadConfigOptions = {}): Result<Loa
     }
   }
 
-  const rawProviders = isPlainObject(raw) ? ownObject(raw, "providers") : undefined;
-  const rawGemini = ownObject(rawProviders, "gemini");
-  const ignoredGeminiKeys = rawGemini === undefined ? [] : Object.keys(rawGemini);
   // Validate against FileConfigSchema and resolve to runtime Config.
   const parsed = FileConfigSchema.safeParse(raw);
   if (!parsed.success) {
@@ -1703,7 +1701,7 @@ export const loadConfigCandidate = (options: LoadConfigOptions = {}): Result<Loa
   const order = readAuthFallbackOrder(hasAuthFallbacks ? authFallbackText : undefined, parsed.data.authFallbacks);
   if (!order.ok) return err({ kind: "translate", reason: "schema", message: order.error });
 
-  const configuredProviders = detectConfiguredProviders(raw, parsed.data);
+  const { configuredProviders, ignoredGeminiKeys } = detectConfiguredProviders(raw, parsed.data);
   const config = resolveConfig(parsed.data, configuredProviders, order.value);
   return ok({
     config: {

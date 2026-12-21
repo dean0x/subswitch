@@ -10,6 +10,7 @@ import { IncomingMessage, ServerResponse } from "node:http";
 import { Socket } from "node:net";
 import { runDoctor } from "../../src/doctor.js";
 import { createProxyServer } from "../../src/server.js";
+import { GEMINI_ROUTE_REMOVED_TEXT } from "../../src/provider-opt-in.js";
 import { buildTestDeps, refusingProviderDeps } from "../helpers/server-deps.js";
 import {
   loadConfig,
@@ -728,6 +729,8 @@ describe("Gemini config block", () => {
     t.after(deps.value.shutdownProviders);
   });
 
+  const removedBody = JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: GEMINI_ROUTE_REMOVED_TEXT } });
+
   it("reports Gemini as removed in health and refuses long qualifiers without a forward", async (t) => {
     for (const settings of [undefined, {}, { enabled: true }, { enabled: false }]) {
       const loaded = loadGemini(settings);
@@ -760,6 +763,7 @@ describe("Gemini config block", () => {
           });
         } else {
           assert.equal(res.statusCode, 400);
+          assert.equal(body, removedBody);
         }
       }
     }
@@ -785,7 +789,9 @@ describe("Gemini config block", () => {
         const end = t.mock.method(res, "end", () => res);
         if (endpoint === "messages") await handler.handleMessages(req, res, body, message, model);
         else handler.handleCountTokens(req, res, body);
+        assert.equal(res.statusCode, 400);
         assert.equal(end.mock.callCount(), 1);
+        assert.equal(String(end.mock.calls[0]?.arguments[0]), removedBody);
       }
       assert.deepEqual(refused, []);
       const hosts: string[] = [];

@@ -534,10 +534,10 @@ const namesCause = (text: string): boolean => /quota|rate[\s_-]*limit/i.test(tex
 const sourceNamesGeminiCause = (file: string, source: string): boolean => {
   if (namesGemini(file)) return namesCause(source);
   const namesBoth = (block: string): boolean => namesGemini(block) && namesCause(block);
-  return source.split("\n").some(namesBoth) ||
+  // A message can span lines. Keep separate statements apart from the generic HTTP status map.
+  return source.split(/;[ \t]*\r?\n|\n\s*\n/).some(namesBoth) ||
     [...source.matchAll(/\/\*[\s\S]*?\*\//g)].some(([comment]) => namesBoth(comment)) ||
-    source.split(/\n\s*\n/).some(block => /^\s*\/\//.test(block) &&
-      block.split("\n").every(line => /^\s*\/\//.test(line)) && namesBoth(block));
+    [...source.matchAll(/(?:^[ \t]*\/\/[^\n]*(?:\n|$))+/gm)].some(([comment]) => namesBoth(comment));
 };
 
 const docsNameGeminiCause = (text: string): boolean => {
@@ -587,6 +587,8 @@ describe("source-text guards: removed Gemini route", () => {
       assert.equal(sourceNamesGeminiCause("routing.ts", `/* Gemini\n * ${cause}\n */`), true, cause);
       assert.equal(sourceNamesGeminiCause("routing.ts", `// Gemini\n// ${cause}`), true, cause);
       assert.equal(sourceNamesGeminiCause("routing.ts", `const reason = "Gemini ${cause}";`), true, cause);
+      assert.equal(sourceNamesGeminiCause("routing.ts", `const GEMINI_REASON =\n  "${cause}";`), true, cause);
+      assert.equal(sourceNamesGeminiCause("routing.ts", `// Gemini;\n// ${cause}\nconst id = 1;`), true, cause);
       assert.equal(docsNameGeminiCause(`## Gemini\n\n### Details\n\nThis was a ${cause}.`), true, cause);
       assert.equal(docsNameGeminiCause(`## Providers\n\nGemini\nreturned a ${cause}.`), true, cause);
     }

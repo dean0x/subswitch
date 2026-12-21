@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
-import { cliChildFolders, offlineDoctorConfig, runCliChild } from "../helpers/cli-child.js";
+import { cliChildFolders, offlineDoctorConfig, readExecLog, runCliChild } from "../helpers/cli-child.js";
 import { startRelayChild } from "../helpers/relay-child.js";
 import { log as relayLog } from "../helpers/relay-lifecycle.js";
 import { resolveConfigCandidates, type LoadConfigOptions } from "../../src/config.js";
@@ -68,6 +68,29 @@ test("serve reloads its explicit file after the gate and keeps the health identi
   assert.equal(after.pid, before.pid);
   assert.equal(relay.stderr.match(/event=config_reloaded\b/g)?.length, 1);
   assert.doesNotMatch(relay.stderr, /event=config_restart_required\b/);
+});
+
+test("TP-6: a reload through every Gemini block form keeps the reply local without a Keychain call", async t => {
+  const together = { baseUrl: "http://127.0.0.1:9/v1" };
+  const base = { anthropic: { baseUrl: "http://127.0.0.1:9" }, authFallbacks: { carbon: { claudeModel: "opus" } } };
+  const relay = await startRelayChild({ config: { ...base, providers: { together } }, offlineDarwin: true });
+  t.after(relay.cleanup);
+  await relay.waitFor("subswitch ready");
+  const url = `http://127.0.0.1:${relay.port}`;
+  const forms = [{}, { enabled: true }, { enabled: false }, undefined];
+  for (const [index, gemini] of forms.entries()) {
+    const config = { ...base, port: relay.port, providers: { together, gemini }, hints: { notEnabled: `Hint ${index}.` } };
+    await writeFile(relay.folders.configFile, JSON.stringify(config));
+    await delay(1050, undefined, { signal: t.signal });
+    await expectError(await post(url, "carbon"), 400, "The Gemini route was removed. Subswitch no longer sends the agy sign-in.");
+  }
+  assert.equal(relay.stderr.match(/event=config_reloaded\b/g)?.length, forms.length);
+  assert.deepEqual(await readExecLog(relay.folders), ["preload"]);
+
+  // The same child must record a Keychain attempt for a provider that still uses it.
+  const control = await post(url, "together:fixture/control");
+  await control.arrayBuffer();
+  assert.ok((await readExecLog(relay.folders)).includes("execFile /usr/bin/security"));
 });
 
 async function configFiles(t: TestContext, implicit = false) {
