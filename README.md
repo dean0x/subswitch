@@ -30,6 +30,8 @@ permissions, and execution loop.
   See [Gemini (agy sign-in)](#gemini-agy-sign-in).
 - **Claude Code → Cursor CLI:** A Cursor request uses your Cursor CLI sign-in. No config block is required.
   Paid models need explicit opt-in and can incur charges. See [Cursor (CLI)](#cursor-cli).
+- **Claude Code → Z.ai:** Select a qualified `zai:` model after you opt in.
+  Read the [Z.ai terms and setup](#zai-glm-coding-plan) first. The live protocol check is still pending.
 - **Codex → Claude:** registered Claude models and aliases are translated to
   Messages. OpenAI models continue to OpenAI. Reverse-enabled sessions adapt the
   collaboration namespace so cross-provider task messages are readable.
@@ -46,6 +48,7 @@ Claude Code ──► SubSwitch ──► OpenAI for selected OpenAI models
                          ├─► Kimi for Kimi models
                          ├─► Gemini for Gemini models
                          ├─► Cursor CLI for cursor: models
+                         ├─► Z.ai for zai: models (opt-in)
                          └─► Anthropic for other requests
 
 Codex ───────► SubSwitch ──► Anthropic for selected Claude models
@@ -265,6 +268,7 @@ An older relay refuses a config file with this key.
 - The relay ignores an entry if the source does not resolve, its provider is off, or the Claude model is not valid.
   A Gemini, Kimi or Cursor source does not need a provider block. An explicit off setting excludes the source.
   Together needs its block for direct requests and for this table.
+  Z.ai cannot be a source. A `zai:` entry fails config load.
 
 | Provider | When the relay can switch to Claude |
 | --- | --- |
@@ -491,7 +495,8 @@ Use `subswitch doctor --json` for a local report. It uses the config file for th
 It does not search the shell's `PATH` for provider CLIs. It makes no network call, renews no token, writes no file and does not check the relay port.
 
 The JSON line has `schema` (always `1`), `version` (Subswitch version), `checkedAt` (UTC time) and a `providers` array.
-The rows are in this order: Codex (`codex`), Together (`together`), Kimi (`kimi`), Gemini (`gemini`) and Cursor (`cursor`).
+The rows are in this order: Codex (`codex`), Together (`together`), Kimi (`kimi`), Gemini (`gemini`), Cursor (`cursor`), and Z.ai (`zai`).
+The Z.ai row reports `not_checked` unless the route is on. It checks only the environment key or Keychain item presence.
 
 | Row field | Meaning |
 |-----------|---------|
@@ -1034,6 +1039,72 @@ that `SUBSWITCH_CONFIG` names. A project `subswitch.config.json` that sets
   A loopback URL passes the config load but prevents relay startup.
 - The [config reference](#config-reference) lists every `providers.kimi` key.
 
+## Z.ai (GLM Coding Plan)
+
+**Terms.** [Z.ai subscription terms, section 4.2](https://docs.z.ai/legal-agreement/subscription-terms):
+
+> You understand and agree that the usage quota under GLM Coding Plan is only used within officially supported tools. If the system detects usage through unauthorized or unsupported tools (such as SDK-based access or other third-party integrations), some subscription benefits may be restricted to ensure fairness and service stability.
+>
+> You shall not use the GLM Coding Plan quota for general-purpose API access or any scenarios outside such tools, including but not limited to directly invoking model APIs from your own applications, bots, websites, SaaS products or other systems, unless you have entered into a separate written agreement with Z.ai.
+
+The [Z.ai usage policy](https://docs.z.ai/devpack/usage-policy) says: “Accounts with more than three violations may be banned.”
+Claude Code is a supported tool, but the terms do not name Subswitch.
+Z.ai can restrict plan benefits or ban your account if it treats this relay as an unsupported tool.
+Subswitch identifies itself to Z.ai. Turn on this route only if you accept this risk.
+
+**Before setup.** Use a GLM Coding Plan key. A Standard key can charge your Z.ai balance.
+Subswitch checks the key format locally. It cannot tell the two key types apart.
+Remove the Z.ai `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` values from your Claude Code settings.
+Use the usual [Subswitch setup](#quick-start) for Claude Code.
+
+A workspace agent or settings file can select a `zai:` model after you turn on the route.
+Review the `.claude/agents/` files and Claude Code settings before you use a workspace you do not control.
+Each Z.ai request sends the system prompt, messages, tool definitions, tool results, and any images to Z.ai.
+Tool results can contain file contents. Z.ai terms and data policies apply to this data.
+
+**Setup.** On macOS, run `subswitch login zai` in a terminal.
+Read the terms notice and type `yes` only if you agree. Enter your key at the masked prompt.
+The command saves the key to the `Subswitch Z.ai Coding Plan key` item in macOS Keychain (account `subswitch`).
+
+For scripts or other systems:
+
+1. Export `SUBSWITCH_ZAI_API_KEY` from a secret store. Do not type the key on the command line.
+2. If you accept the terms, run `subswitch login zai --accept-terms`.
+3. Start the relay from an environment that supplies the same key.
+
+The environment key takes precedence over the Keychain item. The macOS login service uses the Keychain item, not the shell key.
+Both setup methods write the opt-in to your user config or the explicit `SUBSWITCH_CONFIG` file.
+An environment key alone does not turn on the route. Login makes no network call.
+Use `subswitch doctor` to see the route status and terms notice. Restart the relay after you replace the key.
+
+**Model names.** Use `zai:glm-5.4`, `zai:glm-5.3`, `zai:glm-5.3-flash`, `zai:glm`, or `zai:glm-flash` on a Claude Code subagent's `model:` line.
+Bare `glm-5.3` and `glm-5.3-flash` still select Together and use your Together balance if that route is on.
+This route uses the international endpoint only. It does not accept `[1m]` names or custom aliases.
+Do not use Z.ai as a redirect target, fallback target, or `authFallbacks` source. The Codex client cannot use this route.
+
+**Failures.**
+
+| What you see | What to do |
+| --- | --- |
+| Route not on | Run `subswitch login zai`. |
+| HTTP 401 | Replace the key, then restart the relay. |
+| Plan quota, balance, spend limit, expired plan, or model not in plan | Check your plan and balance. The relay tells Claude Code not to retry when it can still set reply headers. |
+| Rate limit or temporary overload | Retry later. The relay passes a numeric retry delay only if Z.ai supplies a valid `Retry-After` header on an HTTP error. |
+
+The relay does not send a failed request to another provider. After a stream starts, it can send only an error frame, not a new status or retry header.
+
+**Undo.**
+
+1. Remove the `providers.zai` block from the config file.
+2. Delete the `Subswitch Z.ai Coding Plan key` item from macOS Keychain Access if you stored a key there.
+
+**Verification.** The live protocol check is still pending. The automated tests use simulated replies.
+From a source checkout, run `npm run probe:zai -- --dry-run --evidence-root "$evidence_root"` with a private, absolute evidence folder.
+The dry run makes no provider calls. To check the protocol with your own plan key, use `--live` instead of `--dry-run`.
+Live mode refuses CI and requires a terminal and consent to the limits.
+It sends at most six requests with up to 256 output tokens each, with no retries.
+The check uses its own config and client folder. It tests the Messages protocol, not a native Claude Code session.
+
 ## Gemini (agy sign-in)
 
 The Gemini route is for Claude Code on macOS only. It does not work with the Codex client.
@@ -1473,7 +1544,7 @@ Explicit config paths passed by callers of `loadConfig` also bypass the merge.
 Without `--json`, `doctor` displays every loaded source, and errors identify source paths.
 
 `accessProfiles`, `routes`, `modelRedirects`, `hints`, and the whole `providers.together`,
-`providers.kimi`, `providers.gemini` and `providers.cursor` blocks load only from the user
+`providers.kimi`, `providers.gemini`, `providers.cursor`, and `providers.zai` blocks load only from the user
 configuration or an explicit file.
 This rule includes each profile's `allowInsecureBaseUrl` value.
 A project file that declares any of these keys fails with an error, even for an empty value.
@@ -1510,7 +1581,7 @@ offending key and exits 1 rather than starting:
    rejected with a message naming exactly where each key moved.
 2. **Unknown provider ids.** A `providers.<id>` block whose id this build does not ship —
    a typo like `providers.codexx`, or a provider from a future release — is rejected, and
-   the message lists the known ids: `codex`, `together`, `kimi`, `gemini` and `cursor`.
+   the message lists the known ids: `codex`, `together`, `kimi`, `gemini`, `cursor`, and `zai`.
    Set `providers.cursor` only in the user configuration or a file selected with `SUBSWITCH_CONFIG`.
 
 This is deliberate, and the reason is the same in both cases: the config schema **strips**
@@ -1526,7 +1597,8 @@ to run on the raw file first and why a refusal to start is the better failure.
 The **built-in model registry** includes nine active Codex IDs:
 `gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6-astra`, `gpt-6-sol`,
 `gpt-6-luna` and `gpt-5.6-luna`. It also includes the [Kimi models](#kimi-models),
-the [Gemini tiers and pins](#gemini-agy-sign-in), and the [Together models](#together-models).
+the [Gemini tiers and pins](#gemini-agy-sign-in), the [Together models](#together-models),
+and the qualified [Z.ai models](#zai-glm-coding-plan).
 Routing follows the registry so a new model becomes available on upgrade with no config edit.
 An undeclared, non-reserved model ID that has no other route goes to Anthropic unchanged.
 The relay logs one `model_unresolved` warning for it.
@@ -1907,7 +1979,7 @@ subswitch models --json | jq .models[].id
   narrows the accepted Responses effort vocabulary below the backend default
   (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). Absence means the
   full backend set applies. Every GPT-6 entry declares `low`, `medium`, `high`, `xhigh`, `max`.
-- Schema 1 `providers[].id` uses `anthropic`, `codex`, `together`, `kimi`, `gemini`, and `cursor`.
+- Schema 1 `providers[].id` uses `anthropic`, `codex`, `together`, `kimi`, `gemini`, `cursor`, and `zai`.
   `fallbackProvider: "anthropic"` names the default passthrough destination. It has no entries in `models`.
 - `aliases[].source` is `"derived"` for family aliases from the registry, or
   `"config"` for aliases from the provider config.
@@ -2126,7 +2198,8 @@ how the request was dispatched. Valid values:
 | `together:{endpoint}:{model}` | Request routed to the paid Together AI leg; `{model}` is the full id of the registered row, or for an unlisted model the id after the `together:` prefix |
 | `kimi:{endpoint}:{model}` | Kimi route, for example `kimi:messages:kimi-for-coding`. Direct requests can use auto mode. |
 | `cursor:{endpoint}:{model}` | Cursor route, for example `cursor:messages:composer-2.5`. Direct requests can use auto mode. |
-| `invalid_qualified` | Malformed model ID after `together:` or `cursor:`. The relay returns a local 400 and sends nothing upstream. |
+| `zai:{endpoint}:{model}` | Z.ai route, for example `zai:messages:glm-5.4`. Direct requests require opt-in. |
+| `invalid_qualified` | Malformed model ID after `together:` or `cursor:`, or an unsupported `zai:` name. The relay returns a local 400 and sends nothing upstream. |
 | `redirect_refused` | A rule matches, but the request cannot use its route or the relay cannot rewrite a named source. The relay returns a local 400 and sends nothing upstream. |
 | `auth_fallback:{provider}` | The relay switches from this provider to Claude. |
 | `host_rejected` | Request refused by the loopback `Host`/`Origin` gate before routing; relay returned a synthesized 403 |

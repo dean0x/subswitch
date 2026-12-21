@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- Add an opt-in Z.ai GLM Coding Plan route for Claude Code. `subswitch login zai` shows the plan terms and turns on the route.
+  Use `zai:` model names for Z.ai. Bare `glm-5.3` and `glm-5.3-flash` still select Together.
+  The live protocol check is still pending. The `probe:zai` dry run uses simulated replies.
+
 ## [0.15.1] - 2026-12-14
 
 ### Added
