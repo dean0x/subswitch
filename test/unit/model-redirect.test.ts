@@ -2,7 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { aliasesByProvider, loadConfig, providerConfigFor, type Config, type CredentialKindTable, type ProviderRuntimeConfig } from "../../src/config.js";
 import {
-  buildRedirectTable, createRedirectRuleResolver, fallbackVerdict, redirectSummary, RedirectSummarySchema, redirectVerdict,
+  buildRedirectTable, createRedirectRuleResolver, fallbackVerdict, isMeteredCredential, redirectSummary, RedirectSummarySchema, redirectVerdict,
   type RedirectTable,
 } from "../../src/model-redirect.js";
 import { buildRoutingTable, MODEL_REGISTRY, resolveModel, type ModelEntry } from "../../src/models.js";
@@ -276,6 +276,10 @@ describe("buildRedirectTable", () => {
     const result = buildRedirectTable(config, id => ({ ...providerConfigFor(config, id), active: true }));
     assert.ok(!result.ok);
     assert.match(result.error.join("\n"), /^modelRedirects\.claude-opus-5-5: target provider does not accept redirects$/);
+  });
+
+  it("classifies an ACP CLI credential as unmetered", () => {
+    assert.equal(isMeteredCredential({ kind: "acp-cli", active: true, displayName: "Fixture CLI" }), false);
   });
 
   it("refuses a redirect to an active ACP CLI credential with or without metered opt-in", () => {

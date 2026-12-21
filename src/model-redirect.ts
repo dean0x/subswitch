@@ -76,6 +76,8 @@ const METERED: CredentialKindTable<boolean> = {
   "acp-cli": () => false,
 };
 
+export const isMeteredCredential = (credential: ProviderRuntimeConfig): boolean => withCredential(credential, METERED);
+
 // A CLI sign-in route keeps its own model and paid-model checks. No redirect plan or live check covers it.
 const REDIRECTABLE: CredentialKindTable<boolean> = {
   "oauth-file": () => true,
@@ -133,7 +135,7 @@ const resolveTarget = (
   if (!runtime.active) return err("provider_inactive");
   if (fallback && !withCredential(runtime, FALLBACK_CAPABLE)) return err("fallback_unsupported");
   if (!fallback && !withCredential(runtime, REDIRECTABLE)) return err("redirect_unsupported");
-  const metered = withCredential(runtime, METERED);
+  const metered = isMeteredCredential(runtime);
   if (metered && meteredOptIn !== true) return err("metered_opt_in_required");
 
   return ok({ provider, id: resolution.target.id, metered });
