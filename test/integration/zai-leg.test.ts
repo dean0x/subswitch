@@ -1,15 +1,18 @@
 import "../helpers/keychain-guard.js";
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { request as post, type IncomingMessage } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
+import { promisify } from "node:util";
 import { loadConfig, loadConfigCandidate } from "../../src/config.js";
-import { buildDeps, createProxyServer, listenServer, type ProviderDeps } from "../../src/server.js";
+import { buildDeps, createProxyServer, listenServer, liveApiKeyReaderDeps, type ProviderDeps } from "../../src/server.js";
 import { messageFrames, nativeEvents } from "../fixtures/native-messages.js";
 import { renderLogLine } from "../../src/logger.js";
 import { readExecLog } from "../helpers/cli-child.js";
@@ -139,6 +142,26 @@ for (const block of [undefined, { enabled: false }]) {
   });
 }
 
+/** Replace execFile with a recorder on a macOS platform value, so a Keychain read can show. */
+const recordExecFile = (t: TestContext): string[] => {
+  const files: string[] = [];
+  const execFile = Object.getOwnPropertyDescriptor(childProcess, "execFile");
+  const platform = Object.getOwnPropertyDescriptor(process, "platform");
+  assert.ok(execFile);
+  assert.ok(platform);
+  const refuse = (file: string): never => { files.push(file); throw new Error("Fixture exec refusal"); };
+  const fake = Object.assign(refuse, { [promisify.custom]: async (file: string) => refuse(file) });
+  Object.defineProperty(childProcess, "execFile", { ...execFile, value: fake });
+  Object.defineProperty(process, "platform", { ...platform, value: "darwin" });
+  syncBuiltinESMExports();
+  t.after(() => {
+    Object.defineProperty(childProcess, "execFile", execFile);
+    Object.defineProperty(process, "platform", platform);
+    syncBuiltinESMExports();
+  });
+  return files;
+};
+
 it("accepts loopback with fake transport and a fake key env but refuses live deps", async t => {
   const loaded = loadConfig(configInput({ providers: { zai: { baseUrl: BASE_URL } } }));
   assert.ok(loaded.ok);
@@ -148,6 +171,7 @@ it("accepts loopback with fake transport and a fake key env but refuses live dep
       error: "providers.zai.baseUrl points at a loopback address, which only test deps can serve. Remove the key to use the region host.",
     });
   }
+  const execs = recordExecFile(t);
   const enabled = await start(t, {});
   const allowed = await enabled.send(request());
   assert.equal(allowed.status, 200);
@@ -160,6 +184,14 @@ it("accepts loopback with fake transport and a fake key env but refuses live dep
   await refused.text();
   assert.deepEqual(unkeyed.reads, [KEY_ENV]);
   assert.deepEqual(unkeyed.calls, []);
+  assert.deepEqual(execs, [], "fake mode must not run a Keychain exec, with or without a key");
+  const live = await start(t, { baseUrl: "https://api.z.ai/api/anthropic" }, {}, undefined, {}, { providerDeps: {
+    zai: { transport: "live", reader: liveApiKeyReaderDeps({}).zai, fetch: async () => assert.fail("Unexpected fetch") },
+  } });
+  const control = await live.send(request());
+  assert.equal(control.status, 401);
+  await control.text();
+  assert.deepEqual(execs, ["/usr/bin/security"]);
 });
 
 it("refuses a live loopback candidate before any key or transport call", async t => {
