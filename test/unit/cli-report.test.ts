@@ -33,6 +33,7 @@ it("formats one banner line per rule with its resolved target and applicable tag
       "claude-opus-5-5": { target: "codex:sol" },
       "claude-haiku-5-5": { target: "together:fixture/model", metered: true },
       "claude-sonnet-5-5": { target: "retired:model", enabled: false },
+      "claude-legacy": { target: "gemini:carbon" },
     } }) });
   assert.ok(loaded.ok);
   const { config } = loaded.value;
@@ -42,6 +43,7 @@ it("formats one banner line per rule with its resolved target and applicable tag
     "  redirect  claude-opus-5-5 → codex:gpt-6.2-sol",
     "  redirect  claude-haiku-5-5 → together:fixture/model (metered)",
     "  redirect  claude-sonnet-5-5 → retired:model (off)",
+    "  redirect  claude-legacy → gemini:carbon (dead: route removed; turns stay on Claude)",
   ]);
 });
 
@@ -87,9 +89,9 @@ const targetRow = z.strictObject({ provider: z.string(), id: z.string(), metered
 const redirectRow = z.strictObject({
   source: z.string(), kind: z.enum(["primary", "target"]), claudeModel: z.string().nullable(), enabled: z.boolean(),
   triggers: z.array(z.enum(["limit", "overload", "server_error"])).max(3), targets: z.array(targetRow),
-  status: z.enum(["on", "off", "invalid"]), reason: z.enum([
-    "ok", "disabled", "target_unqualified", "target_unresolved", "target_provider_mismatch", "provider_inactive",
-    "fallback_unsupported", "redirect_unsupported", "metered_opt_in_required", "duplicate_target",
+  status: z.enum(["on", "off", "invalid", "dead"]), reason: z.enum([
+    "ok", "disabled", "route_removed", "target_unqualified", "target_unresolved", "target_provider_mismatch", "provider_inactive",
+    "fallback_unsupported", "redirect_unsupported", "metered_opt_in_required", "duplicate_target", "target_removed",
   ]),
 });
 
@@ -124,6 +126,30 @@ it("reports off, on and invalid rules with strict row and target shapes", () => 
       targets: [{ provider: "codex", id: "gpt-6.3-astra", metered: false }], status: "on", reason: "ok" },
     { source: "claude-sonnet-5-5", kind: "target", claudeModel: null, enabled: false, triggers: [],
       targets: [], status: "invalid", reason: "target_unresolved" },
+  ]);
+});
+
+it("reports dead, invalid or off for rules that name the removed route", () => {
+  const target = "gemini:carbon";
+  const primary = { primary: "anthropic", fallbacks: [{ target }] };
+  const loaded = loadConfig({ configPath: "fixture.json", env: {}, globalConfigPath: false,
+    readFile: () => JSON.stringify({ modelRedirects: {
+      "claude-opus-5-5": { target },
+      "claude-haiku-5-5": { target, enabled: false },
+      "claude-sonnet-5-5": primary,
+      "claude-legacy": { ...primary, enabled: false },
+    } }) });
+  assert.ok(loaded.ok);
+  const rows = z.array(redirectRow).parse(modelRedirectRows(loaded.value.config));
+  assert.deepEqual(rows, [
+    { source: "claude-opus-5-5", kind: "target", claudeModel: null, enabled: true, triggers: [],
+      targets: [], status: "dead", reason: "route_removed" },
+    { source: "claude-haiku-5-5", kind: "target", claudeModel: null, enabled: false, triggers: [],
+      targets: [], status: "off", reason: "disabled" },
+    { source: "claude-sonnet-5-5", kind: "primary", claudeModel: null, enabled: true, triggers: ["limit"],
+      targets: [], status: "invalid", reason: "target_removed" },
+    { source: "claude-legacy", kind: "primary", claudeModel: null, enabled: false, triggers: ["limit"],
+      targets: [], status: "off", reason: "disabled" },
   ]);
 });
 

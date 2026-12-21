@@ -278,10 +278,20 @@ describe("buildRedirectTable", () => {
     assert.match(result.error.join("\n"), /^modelRedirects\.claude-opus-5-5: target provider does not accept redirects$/);
   });
 
-  it("refuses redirects for the removed credential kind even when the provider is active", () => {
-    const config = parsedConfig(load({ [source]: { target: "gemini:neon" } }));
+  it("lists a redirect to a removed route without a match even if its provider is active", () => {
+    const target = "gemini:neon";
+    const config = parsedConfig(load({ [source]: { target } }));
     const result = buildRedirectTable(config, id => ({ ...providerConfigFor(config, id), active: true }));
-    assert.deepEqual(result, { ok: false, error: [`modelRedirects.${source}: target provider does not accept redirects`] });
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.value.rules, [{ kind: "dead", source, target }]);
+    assert.equal(result.value.match(source), undefined);
+  });
+
+  it("keeps a disabled redirect to a removed route off", () => {
+    const target = "gemini:neon";
+    const table = tableFor({ [source]: { target, enabled: false } });
+    assert.deepEqual(table.rules, [{ kind: "off", source, target }]);
+    assert.equal(table.match(source), undefined);
   });
 
   it("refuses an inactive provider from the injected accessor", () => {
@@ -399,8 +409,15 @@ describe("primary redirect rules", () => {
     });
   });
 
+  for (const [label, gemini] of Object.entries({ absent: undefined, empty: {}, on: { enabled: true }, off: { enabled: false } })) {
+    it(`reports the fixed fallback error with the ${label} Gemini block`, () => {
+      const config = parsedConfig(load(ruleFor({ target: "gemini:carbon" }), { providers: { gemini } }));
+      assert.deepEqual(build(config), { ok: false, error: [`modelRedirects.${source}.fallbacks.0: target route was removed`] });
+    });
+  }
+
   it("keeps a disabled rule off without provider access", () => {
-    const config = parsedConfig(load({ [source]: { primary: "anthropic", enabled: false, fallbacks: [{ target: "cursor:x" }] } }));
+    const config = parsedConfig(load({ [source]: { primary: "anthropic", enabled: false, fallbacks: [{ target: "gemini:carbon" }] } }));
     const built = buildRedirectTable(config, () => assert.fail("disabled rule read provider config"));
     assert.ok(built.ok);
     assert.deepEqual(built.value.rules, [{ kind: "off", source, primary: "anthropic", fallbackCount: 1, triggers: ["limit"] }]);
@@ -421,23 +438,23 @@ describe("primary redirect rules", () => {
 
   it("covers every kind in the fallback-capable credential-kind table and names each refusal", () => {
     const cases: Record<keyof CredentialKindTable<boolean>, {
-      readonly capable: boolean;
       readonly target: string;
+      readonly refusal?: string;
     }> = {
-      "oauth-file": { capable: true, target: "codex:sol" },
-      "api-key": { capable: true, target: "together:org/model" },
-      "cli-signin": { capable: false, target: "cursor:composer-2.5" },
-      removed: { capable: false, target: "gemini:gemini-4-hydrogen-low" },
+      "oauth-file": { target: "codex:sol" },
+      "api-key": { target: "together:org/model" },
+      "cli-signin": { target: "cursor:composer-2.5", refusal: "target does not support fallback" },
+      removed: { target: "gemini:gemini-4-hydrogen-low", refusal: "target route was removed" },
     };
-    for (const [kind, { capable, target }] of Object.entries(cases)) {
+    for (const [kind, { refusal, target }] of Object.entries(cases)) {
       const config = parsedConfig(load(ruleFor({ target, metered: true })));
       const result = buildRedirectTable(config, id => {
         const profile = providerConfigFor(config, id);
         assert.equal(profile.kind, kind, target);
         return { ...profile, active: true };
       });
-      if (capable) assert.ok(result.ok, target);
-      else assert.deepEqual(result, { ok: false, error: [`modelRedirects.${source}.fallbacks.0: target does not support fallback`] }, target);
+      if (refusal === undefined) assert.ok(result.ok, target);
+      else assert.deepEqual(result, { ok: false, error: [`modelRedirects.${source}.fallbacks.0: ${refusal}`] }, target);
     }
   });
 
@@ -592,6 +609,12 @@ describe("redirectSummary", () => {
     ]);
     assert.deepEqual(RedirectSummarySchema.safeParse(summary), { success: true, data: summary });
     assert.deepEqual(redirectSummary(tableFor(undefined)), []);
+  });
+
+  it("accepts a dead rule summary without active target fields", () => {
+    const entry = { kind: "dead", source, target: "gemini:carbon" };
+    assert.equal(RedirectSummarySchema.safeParse([entry]).success, true);
+    assert.equal(RedirectSummarySchema.safeParse([{ ...entry, metered: true }]).success, false);
   });
 
   it("accepts the limit and rejects an overlong list or fields", () => {

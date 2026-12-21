@@ -44,9 +44,16 @@ type RewriteRedirect = {
   readonly claudeModel: string;
 };
 
+type DeadRedirect = {
+  readonly kind: "dead";
+  readonly source: string;
+  readonly target: string;
+};
+
 type ActiveRule = ActiveRedirect | PrimaryRedirect;
+type ResolvedRule = ActiveRule | DeadRedirect;
 type RedirectMatch = ActiveRule | RewriteRedirect;
-type RedirectRule = ActiveRule | ({ readonly kind: "off"; readonly source: string } & (
+type RedirectRule = ResolvedRule | ({ readonly kind: "off"; readonly source: string } & (
   | { readonly target: string }
   | { readonly primary: PrimaryConfig["primary"]; readonly fallbackCount: number; readonly triggers: Triggers; readonly claudeModel?: string }
 ));
@@ -89,6 +96,7 @@ const REDIRECT_ERROR_MESSAGES = {
   target_unqualified: "target must be qualified as provider:model",
   target_unresolved: "target does not resolve to a model",
   target_provider_mismatch: "target resolves to a different provider",
+  target_removed: "target route was removed",
   provider_inactive: "target provider is inactive",
   fallback_unsupported: "target does not support fallback",
   redirect_unsupported: "target provider does not accept redirects",
@@ -118,6 +126,7 @@ const resolveTarget = (
   if (resolution.target.provider !== provider) return err("target_provider_mismatch");
 
   const runtime = providerConfig(provider);
+  if (runtime.kind === "removed") return err("target_removed");
   if (!runtime.active) return err("provider_inactive");
   if (fallback && !withCredential(runtime, FALLBACK_CAPABLE)) return err("fallback_unsupported");
   if (!fallback && !withCredential(runtime, REDIRECTABLE)) return err("redirect_unsupported");
@@ -139,10 +148,12 @@ const resolveRule = (
   rule: ModelRedirectConfig,
   routing: RoutingTable,
   providerConfig: ProviderConfigAccessor,
-): Result<ActiveRule, RedirectError> => {
+): Result<ResolvedRule, RedirectError> => {
   if ("target" in rule) {
     const result = resolveTarget(rule.target, rule.metered, routing, providerConfig, false);
-    return result.ok ? ok({ kind: "on", source, ...withMarker(source, result.value) }) : err({ code: result.error });
+    if (result.ok) return ok({ kind: "on", source, ...withMarker(source, result.value) });
+    if (result.error === "target_removed") return ok({ kind: "dead", source, target: rule.target });
+    return err({ code: result.error });
   }
 
   const fallbacks: FallbackTarget[] = [];
@@ -166,7 +177,7 @@ export const createRedirectRuleResolver = (
   registry: readonly ModelEntry[] = MODEL_REGISTRY,
 ) => {
   let routing: RoutingTable | undefined;
-  return (source: string, rule: ModelRedirectConfig): Result<ActiveRule, RedirectError> => {
+  return (source: string, rule: ModelRedirectConfig): Result<ResolvedRule, RedirectError> => {
     routing ??= buildRoutingTable(registry, NO_ALIASES).table;
     return resolveRule(source, rule, routing, providerConfig);
   };
@@ -212,7 +223,7 @@ export const buildRedirectTable = (
       continue;
     }
     rules.push(result.value);
-    active.set(source, result.value);
+    if (result.value.kind !== "dead") active.set(source, result.value);
   }
 
   if (errors.length > 0) return err(errors);
@@ -245,6 +256,11 @@ export const RedirectSummarySchema = z.array(z.discriminatedUnion("kind", [
   }),
   z.strictObject({
     kind: z.literal("off"),
+    source: ModelRedirectSourceSchema,
+    target: ModelRedirectTargetSchema,
+  }),
+  z.strictObject({
+    kind: z.literal("dead"),
     source: ModelRedirectSourceSchema,
     target: ModelRedirectTargetSchema,
   }),
@@ -285,6 +301,7 @@ export const redirectSummary = (table: RedirectTable, readiness?: (source: strin
         ...claudeModelField(rule.claudeModel), ...summaryTriggers(rule.triggers),
       };
     }
+    if (rule.kind === "dead") return rule;
     const { kind, source, provider, id, metered } = rule;
     return { kind, source, provider, id, metered };
   });

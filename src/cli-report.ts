@@ -71,6 +71,7 @@ export const formatRedirectRule = (entry: RedirectEntry): string => {
     if ("enabled" in entry) return formatPrimary(entry.source, entry.fallbacks, entry.enabled) + triggers;
     return `${entry.source} → anthropic; fallbacks: ${entry.fallbacks.map(formatTarget).join(", ")}${triggers}`;
   }
+  if (entry.kind === "dead") return `${entry.source} → ${entry.target} (dead: route removed; turns stay on Claude)`;
   if (entry.kind === "off") {
     if ("target" in entry) return `${entry.source} → ${entry.target} (off)`;
     return formatPrimary(entry.source, entry.fallbackCount, false) + formatTriggers(entry.triggers);
@@ -96,10 +97,14 @@ export const modelRedirectRows = (config: Config) => {
     const { enabled } = rule;
     const row = { source, kind, claudeModel, enabled, triggers } as const;
     const result = resolve(source, rule);
-    if (!result.ok) return { ...row, targets: [], status: "invalid", reason: result.error.code } as const;
+    if (!result.ok && (enabled || result.error.code !== "target_removed")) {
+      return { ...row, targets: [], status: "invalid", reason: result.error.code } as const;
+    }
 
-    const targets = redirectTargets(result.value).map(({ provider, id, metered }) => ({ provider, id, metered }));
-    return { ...row, targets, status: enabled ? "on" : "off", reason: enabled ? "ok" : "disabled" } as const;
+    const targets = result.ok ? redirectTargets(result.value).map(({ provider, id, metered }) => ({ provider, id, metered })) : [];
+    if (!enabled) return { ...row, targets, status: "off", reason: "disabled" } as const;
+    if (result.ok && result.value.kind === "dead") return { ...row, targets, status: "dead", reason: "route_removed" } as const;
+    return { ...row, targets, status: "on", reason: "ok" } as const;
   });
 };
 

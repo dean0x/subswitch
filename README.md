@@ -97,8 +97,10 @@ Check the file rules with `subswitch doctor`. Wait at least 1 s after the write.
   Redirects ignore config aliases. An explicit route name or another Claude model cannot be a target.
   A `cursor:` model cannot be a target.
   Kimi needs a `providers.kimi` block. The relay refuses an invalid active rule at startup.
+- An enabled redirect to a removed Gemini model loads as a dead rule. It does not match requests.
+  The banner and `doctor` mark the rule as dead. A disabled rule stays off.
 - The health reply includes `modelRedirects` only if the relay has rules.
-  This list includes disabled rules.
+  This list includes disabled and dead rules.
 - **Paid use requires opt-in.** Direct requests require a `providers.together` block. Use `together:<model-id>` for an unregistered model.
   If a rule to a paid target has `"metered": true`, requests for the rule's Claude source model can incur charges.
   See [Together spend](#together-spend).
@@ -134,7 +136,8 @@ List one to three distinct `provider:model` entries in order. Use exact model ID
 For an enabled rule, the relay resolves each entry at startup and on reload. Two entries cannot resolve to the same target.
 Replace `ORG/MODEL` with the exact model ID from Together.
 For each paid entry, set its own `"metered": true`. Do not set `metered` on the rule.
-Kimi requires `providers.kimi`. The relay refuses Anthropic, Cursor, and Gemini as fallback targets.
+Kimi requires `providers.kimi`. The relay refuses Anthropic and Cursor as fallback targets.
+An enabled rule with a removed Gemini fallback stops load with `target route was removed`.
 Set `"enabled": false` to stop fallbacks for this rule.
 
 **Triggers.** The default is `["limit"]`. Set `triggers` on a `primary` rule to opt in to other Anthropic replies.
@@ -1921,14 +1924,15 @@ The array has one row per rule, in config key order. If there are no rules, it i
 | `claudeModel` | The Claude catalog ID for a named rule, even if the rule is off. Other rules report `null`. |
 | `enabled` | The rule's boolean flag. The default is `true`. |
 | `triggers` | The trigger list for a `primary` rule, in config order. The default is `["limit"]`. A `target` rule reports `[]`. |
-| `targets` | One resolved target for `target`, or resolved fallbacks in config order for `primary`. Each entry has only `provider`, `id` (the resolved model ID), and `metered` (a boolean). An invalid rule has `[]`. |
-| `status` and `reason` | A valid rule has `"on"` / `"ok"` if enabled, or `"off"` / `"disabled"` if disabled. An invalid rule has `"invalid"` and one of the codes below. |
+| `targets` | One resolved target for `target`, or resolved fallbacks in config order for `primary`. Each entry has only `provider`, `id` (the resolved model ID), and `metered` (a boolean). Dead and invalid rules have `[]`. A disabled rule with a removed target also has `[]`. |
+| `status` and `reason` | A valid rule has `"on"` / `"ok"` if enabled, or `"off"` / `"disabled"` if disabled. An enabled `target` rule to a removed route has `"dead"` / `"route_removed"`. An invalid rule has `"invalid"` and one of the codes below. |
 
 | Invalid `reason` | Meaning |
 | --- | --- |
 | `target_unqualified` | The target does not use a known `provider:model` qualifier. |
 | `target_unresolved` | The target does not resolve to a model. |
 | `target_provider_mismatch` | The target resolves to a different provider. |
+| `target_removed` | An enabled `primary` rule names a removed route as a fallback. |
 | `provider_inactive` | The target provider is inactive. |
 | `fallback_unsupported` | The target does not support fallback. |
 | `redirect_unsupported` | The target provider does not accept redirects. |

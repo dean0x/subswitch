@@ -573,6 +573,20 @@ describe("runDoctor — model redirects", () => {
     assert.equal(tlsConnect.mock.calls.some(({ arguments: [host] }) => host.includes("kimi")), false);
   });
 
+  it("shows a dead rule without a failure or a restart hint when the live rule agrees", async () => {
+    const target = "gemini:carbon";
+    const { code, output } = await redirectDoctor({ [source]: { target } }, [{ kind: "dead", source, target }]);
+    assert.equal(code, 0);
+    assert.match(output, /^  redirect:\s+claude-opus-5-5 → gemini:carbon \(dead: route removed; turns stay on Claude\)$/m);
+    assert.doesNotMatch(output, /live redirect:|restart the relay/);
+  });
+
+  it("marks a dead rule in the live report when the file rule differs", async () => {
+    const { output } = await redirectDoctor(codexRule, [{ kind: "dead", source, target: "gemini:carbon" }]);
+    assert.match(output, /^  live redirect:\s+claude-opus-5-5 → gemini:carbon \(dead: route removed; turns stay on Claude\)$/m);
+    assert.match(output, /restart the relay/);
+  });
+
   it("shows an off rule without requiring its target to resolve", async () => {
     const { code, output } = await redirectDoctor({ [source]: { target: "retired:model", enabled: false } });
     assert.equal(code, 0);

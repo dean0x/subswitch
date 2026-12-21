@@ -17,7 +17,7 @@ import net from "node:net";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { loadConfig, type Config } from "../../src/config.js";
-import { createProxyServer, liveCursorDeps } from "../../src/server.js";
+import { createProxyServer, listenServer, liveCursorDeps } from "../../src/server.js";
 import { buildTestDeps } from "../helpers/server-deps.js";
 import { err, ok } from "../../src/result.js";
 import { homedir, tmpdir } from "node:os";
@@ -265,19 +265,63 @@ it("warns once about a legacy alias collision with bare Cursor routes active (TP
   assert.deepEqual(events.filter(event => event.includes("alias_")), ["warn:alias_shadowed"]);
 });
 
-it("TP-99: refuses an auto Gemini redirect or fallback target without I/O", t => {
+it("starts with a dead redirect and sends its turn to Claude without changes", async t => {
+  const source = "claude-opus-5-5";
   const target = "gemini:carbon";
-  for (const rule of [{ target }, { primary: "anthropic", fallbacks: [{ target }] }]) {
-    const loaded = loadConfig({ configPath: "auto-gemini-fixture.json", env: {},
-      readFile: () => JSON.stringify({ modelRedirects: { "claude-opus-5-5": rule } }) });
-    assert.ok(loaded.ok);
-    const refusedStoreCalls: string[] = [];
-    const built = buildTestDeps(loaded.value.config, { log: () => {} }, { refusedStoreCalls });
-    if (built.ok) t.after(built.value.shutdownProviders);
-    assert.equal(built.ok, false);
-    assert.match(built.error, /target provider is inactive/);
-    assert.deepEqual(refusedStoreCalls, []);
-  }
+  const origin = await startFakeUpstream((_req, res) => res.end("from Claude"));
+  t.after(origin.close);
+  const loaded = loadConfig({ configPath: "auto-gemini-fixture.json", env: {}, globalConfigPath: false,
+    readFile: () => JSON.stringify({ anthropic: { baseUrl: origin.url }, modelRedirects: { [source]: { target } } }) });
+  assert.ok(loaded.ok);
+  const warnings: Array<{ level: LogLevel; model: string | undefined }> = [];
+  const events = new EventEmitter();
+  const refusedStoreCalls: string[] = [];
+  const built = buildTestDeps(loaded.value.config, { log(level, event, fields) {
+    if (event === "model_redirect_dead") warnings.push({ level, model: fields?.model });
+    if (event === "request_complete" && fields?.path === "/v1/messages") events.emit("complete", fields);
+  } }, { refusedStoreCalls });
+  assert.equal(built.ok, true);
+  t.after(built.value.shutdownProviders);
+  const server = createProxyServer(built.value);
+  const listen = await listenServer(server, 0, "127.0.0.1");
+  assert.ok(listen.ok);
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  const closed = once(events, "complete", { signal: t.signal });
+  const body = `{ "model": "${source}", "messages": [{"role":"user","content":"hi"}] }`;
+  const response = await fetch(`${url}/v1/messages`, {
+    method: "POST", headers: { "content-type": "application/json" }, body, signal: t.signal,
+  });
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), "from Claude");
+  assert.deepEqual(origin.requests.map(request => request.body), [Buffer.from(body)]);
+  const [request]: unknown[] = await closed;
+  assert.ok(request !== null && typeof request === "object" && "route" in request);
+  assert.equal(request.route, "anthropic");
+  assert.ok(!Object.hasOwn(request, "redirect"));
+  assert.deepEqual(warnings, [{ level: "warn", model: source }]);
+  assert.deepEqual(refusedStoreCalls, []);
+
+  const health = await fetch(`${url}/__subswitch/health`, { signal: t.signal });
+  const report: unknown = await health.json();
+  assert.equal(health.status, 200);
+  assert.ok(report !== null && typeof report === "object" && "modelRedirects" in report);
+  assert.deepEqual(report.modelRedirects, [{ kind: "dead", source, target }]);
+});
+
+it("refuses an enabled primary rule with a removed fallback before provider I/O", t => {
+  const loaded = loadConfig({ configPath: "auto-gemini-fixture.json", env: {}, globalConfigPath: false,
+    readFile: () => JSON.stringify({ modelRedirects: { "claude-opus-5-5": {
+      primary: "anthropic", fallbacks: [{ target: "gemini:carbon" }],
+    } } }) });
+  assert.ok(loaded.ok);
+  const refusedStoreCalls: string[] = [];
+  const built = buildTestDeps(loaded.value.config, { log: () => {} }, { refusedStoreCalls });
+  if (built.ok) t.after(built.value.shutdownProviders);
+  assert.equal(built.ok, false);
+  assert.equal(built.error, "Invalid modelRedirects: modelRedirects.claude-opus-5-5.fallbacks.0: target route was removed");
+  assert.deepEqual(refusedStoreCalls, []);
 });
 
 it("starts with an old Gemini base URL and refuses a Gemini request locally", async t => {

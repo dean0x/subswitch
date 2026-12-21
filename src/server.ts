@@ -602,6 +602,10 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
   }
 
   for (const rule of modelRedirects.rules) {
+    if (rule.kind === "dead") {
+      logger.log("warn", "model_redirect_dead", { model: rule.source });
+      continue;
+    }
     const triggers = nonDefaultTriggers(rule.kind === "primary" ? rule.triggers : undefined);
     for (const target of redirectTargets(rule)) {
       if (target.metered) {
