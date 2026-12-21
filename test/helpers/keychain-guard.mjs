@@ -1,26 +1,24 @@
+// Keep this preload in plain JavaScript. Node 22.15 loads it again in worker threads, without tsx.
 import { writeSync } from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { basename } from "node:path";
 import { promisify } from "node:util";
 
-const STARTERS = ["spawn", "spawnSync", "execFile", "execFileSync", "exec", "execSync", "fork"] as const;
-type Starter = (typeof STARTERS)[number];
-type Start = (file: unknown, ...args: unknown[]) => unknown;
-type ProcessFunction = Start & { readonly [promisify.custom]?: Start };
+const STARTERS = ["spawn", "spawnSync", "execFile", "execFileSync", "exec", "execSync", "fork"];
 
-const isKeychainProgram = (file: unknown): boolean =>
+const isKeychainProgram = (file) =>
   typeof file === "string" && basename(file).toLowerCase() === "security";
 
 // Check literal command words. This check does not interpret shell expansions or scripts.
 const SHELL_TOKEN = /(?:\\[^\n]|"(?:\\.|[^"\\])*"|'[^']*'|[^\s;&|()<>"'\\])+|[;\n&|()<>]/g;
 const COMMAND_PREFIX = new Set(["command", "exec", "env", "time", "!", "{", "if", "then", "elif", "else", "do", "while", "until"]);
-const shellRunsKeychain = (source: string): boolean => {
+const shellRunsKeychain = (source) => {
   let command = true;
   for (const [token] of source.replaceAll("\\\n", "").matchAll(SHELL_TOKEN)) {
     if (/^[;\n&|()]$/.test(token)) { command = true; continue; }
     if (!command) continue;
     const word = token.replace(/'([^']*)'|"((?:\\.|[^"\\])*)"|\\(.)/g,
-      (_match, single: string | undefined, double: string | undefined, escaped: string | undefined) =>
+      (_match, single, double, escaped) =>
         single ?? double?.replace(/\\(["\\$`])/g, "$1") ?? escaped ?? "");
     if (isKeychainProgram(word)) return true;
     if (!COMMAND_PREFIX.has(basename(word)) && !/^[\w]+\s*=|^-/.test(word)) command = false;
@@ -28,7 +26,7 @@ const shellRunsKeychain = (source: string): boolean => {
   return false;
 };
 
-const startsKeychain = (name: Starter, file: unknown, args: readonly unknown[]): boolean => {
+const startsKeychain = (name, file, args) => {
   const first = args[0];
   const options = Array.isArray(first) ? args[1] : first;
   const opts = typeof options === "object" && options !== null ? options : {};
@@ -43,10 +41,10 @@ const startsKeychain = (name: Starter, file: unknown, args: readonly unknown[]):
 
 const INSTALLED = Symbol.for("subswitch.test.keychainGuard");
 if (!Object.hasOwn(globalThis, INSTALLED)) {
-  const childProcess: Record<Starter, ProcessFunction> = createRequire(import.meta.url)("node:child_process");
+  const childProcess = createRequire(import.meta.url)("node:child_process");
   let refused = false;
   process.once("exit", () => { if (refused) process.exitCode = 1; });
-  const refuse = (name: Starter): Error => {
+  const refuse = (name) => {
     refused = true;
     process.exitCode = 1;
     const message = `Keychain call refused: ${name}`;
@@ -55,13 +53,13 @@ if (!Object.hasOwn(globalThis, INSTALLED)) {
   };
   for (const name of STARTERS) {
     const original = childProcess[name];
-    const wrapped: Start = function (this: unknown, file, ...args) {
+    const wrapped = function (file, ...args) {
       if (startsKeychain(name, file, args)) throw refuse(name);
       return Reflect.apply(original, this, [file, ...args]);
     };
     const asPromise = original[promisify.custom];
     if (asPromise !== undefined) {
-      const guardedPromise: Start = function (this: unknown, file, ...args) {
+      const guardedPromise = function (file, ...args) {
         if (startsKeychain(name, file, args)) return Promise.reject(refuse(name));
         return Reflect.apply(asPromise, this, [file, ...args]);
       };

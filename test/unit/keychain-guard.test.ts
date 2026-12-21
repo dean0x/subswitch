@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { it, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 
-const preload = new URL("../helpers/keychain-guard.ts", import.meta.url);
+const preload = new URL("../helpers/keychain-guard.mjs", import.meta.url);
 const child = fileURLToPath(new URL("../fixtures/keychain-guard-child.ts", import.meta.url));
 
 const run = async (t: TestContext, mode: string, program: "security" | "normal") => {

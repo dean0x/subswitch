@@ -1,4 +1,4 @@
-import "../helpers/keychain-guard.js";
+import "../helpers/keychain-guard.mjs";
 import assert from "node:assert/strict";
 import childProcess, { execFile } from "node:child_process";
 import fs from "node:fs";
