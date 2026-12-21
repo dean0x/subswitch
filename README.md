@@ -1828,6 +1828,10 @@ enough bytes to identify the model; a client that declares a large
 Content-Length and then dribbles data slowly will hold the connection open until
 `server.requestTimeout` (10 min) — this is inherent to needing the model name for routing.
 
+For Kimi, Together, and Z.ai, the relay accepts up to 8,192 array entries per Messages request.
+This total includes messages, tool definitions, system blocks, and message content blocks.
+The relay returns HTTP 400 if the request exceeds this limit.
+
 ### Token counting on the Codex leg
 
 `/v1/messages/count_tokens` requests that route to the Codex leg return an **estimate**

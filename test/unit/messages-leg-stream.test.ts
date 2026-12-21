@@ -26,7 +26,7 @@ const sse = <T extends { readonly type: string }>(data: T): string => `event: ${
 
 type Event = { readonly type: string; readonly [key: string]: unknown };
 
-type StreamPolicy = Pick<MessagesStreamOptions, "unknownStopReason" | "errorFrame" | "onErrorDecision">;
+type StreamPolicy = Pick<MessagesStreamOptions, "unknownStopReason" | "errorFrame" | "onErrorReply">;
 
 const translate = async (events: readonly Event[] | string, maxTurnBytes = 2, policy: StreamPolicy = { unknownStopReason: "end_turn" }) => {
   const entries: { key: string; blocks: readonly MessagesThinkingBlock[] }[] = [];
@@ -88,18 +88,18 @@ it("uses only the mapped error text and reports one decision for the terminal fr
     errorFrame: (data) => data["code"] === 1308
       ? { type: "rate_limit_error", text: "Plan limit reached.", decision }
       : { type: "rate_limit_error", text: "Rate limit reached.", decision: { status: 429 } },
-    onErrorDecision: (reply) => decisions.push(reply),
+    onErrorReply: (reply) => decisions.push(reply),
   });
 
   assert.deepEqual(frames.slice(1), [sse({ type: "error", error: { type: "rate_limit_error", message: "Plan limit reached." } })]);
-  assert.deepEqual(decisions, [decision]);
+  assert.deepEqual(decisions, [{ ...decision, type: "rate_limit_error", message: "Plan limit reached." }]);
 });
 
 it("uses the fixed fallback text when the error mapper finds no match", async () => {
   const decisions: unknown[] = [];
   const error = { type: "error", error: { type: "rate_limit_error", message: "private upstream detail" } };
   const { frames } = await translate([error], 2, {
-    unknownStopReason: "error", errorFrame: () => undefined, onErrorDecision: (decision) => decisions.push(decision),
+    unknownStopReason: "error", errorFrame: () => undefined, onErrorReply: (reply) => decisions.push(reply),
   });
 
   assert.deepEqual(frames, [sse({ type: "error", error: { type: "api_error", message: "Upstream failed." } })]);

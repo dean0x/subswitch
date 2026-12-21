@@ -83,6 +83,8 @@ export interface TranslatedLegOptions<C> {
   readonly abortOnResponseTimeout?: true;
   readonly upstreamErrorLog?: "type" | "none";
   readonly renderJsonResponse?: (detail: string, body: ErrorBodyState) => RenderedError;
+  /** A complete error event keeps its fixed reply if the upstream stream later fails. */
+  readonly getStreamErrorReply?: () => RenderedError | undefined;
   /** HTTP reply for an error event in a completed aggregate. Defaults to 502. */
   readonly aggregateErrorReply?: (errorType: AnthropicErrorType) => {
     readonly status: number;
@@ -99,7 +101,8 @@ export type FrameSinkOptions = Pick<TranslatedLegOptions<unknown>, "name" | "log
   readonly events: Pick<TranslatedLegOptions<unknown>["events"], "streamInterrupted">;
 };
 type CollectFramesOptions = Pick<FrameSinkOptions, "name" | "maxAggregateBytes" | "renderRunnerError"> &
-  Pick<TranslatedLegOptions<unknown>, "aggregateFrames" | "abortOnResponseTimeout" | "countAggregateUtf8Bytes" | "aggregateErrorReply">;
+  Pick<TranslatedLegOptions<unknown>, "aggregateFrames" | "abortOnResponseTimeout" | "countAggregateUtf8Bytes" |
+    "aggregateErrorReply" | "getStreamErrorReply">;
 type LegTimeouts = Pick<TranslatedLegOptions<unknown>, "requestTimeoutMs" | "streamIdleTimeoutMs">;
 
 const signInFailure = (reason: LegOutcome["reason"], error: ProxyError): LegOutcome =>
@@ -318,6 +321,7 @@ export const collectFrames = async (res: ServerResponse, options: CollectFramesO
   signal: AbortSignal, replyError: ReplyError): Promise<void> => {
   const frames: string[] = [];
   let aggregateSize = 0;
+  let interrupted = false;
   try {
     await pipeline(...streams, async (source) => {
       for await (const chunk of source) {
@@ -329,6 +333,14 @@ export const collectFrames = async (res: ServerResponse, options: CollectFramesO
       }
     });
   } catch {
+    interrupted = true;
+  }
+  const errorReply = aggregateSize <= options.maxAggregateBytes ? options.getStreamErrorReply?.() : undefined;
+  if (errorReply !== undefined) {
+    respondLegError(res, errorReply);
+    return;
+  }
+  if (interrupted) {
     replyError(signal.aborted && options.abortOnResponseTimeout
       ? timeoutError(options)
       : streamFailure(options, signal));

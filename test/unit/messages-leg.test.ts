@@ -151,6 +151,40 @@ it("returns a generic request error for a string tool_choice before sign-in or s
   assert.equal(fetchImpl.mock.callCount(), 0);
 });
 
+const textBlock = { type: "text", text: "hello" };
+const textMessage = { role: "user", content: "hello" };
+const arrayBudget = 8192;
+const fill = <T>(count: number, value: T) => Array.from({ length: count }, () => value);
+
+for (const [field, fields] of [
+  ["messages", () => ({ messages: fill(arrayBudget + 1, textMessage) })],
+  ["tools", () => ({ tools: fill(arrayBudget + 1, { name: "Read" }) })],
+  ["system", () => ({ system: fill(arrayBudget + 1, textBlock) })],
+  ["message content", () => ({ messages: [{ ...textMessage, content: fill(arrayBudget + 1, textBlock) }] })],
+  ["combined arrays", () => ({ messages: fill(2, { ...textMessage, content: fill(arrayBudget / 2, textBlock) }) })],
+] as const) {
+  it(`returns a local request error when ${field} exceed the entry limit`, async (t) => {
+    const { send, res, responseBody, getCredentials, fetchImpl } = rig(t, sseResponse(textReply));
+    await send(request(fields()));
+
+    assert.equal(res.statusCode, 400);
+    assert.deepEqual(JSON.parse(responseBody()), { type: "error", error: {
+      type: "invalid_request_error", message: "request body is not a valid messages request",
+    } });
+    assert.equal(getCredentials.mock.callCount(), 0);
+    assert.equal(fetchImpl.mock.callCount(), 0);
+  });
+}
+
+it("passes a request at the entry limit without a change to its content", async (t) => {
+  const { send, res, sentBody } = rig(t, sseResponse(textReply));
+  const messages = [{ ...textMessage, content: fill(arrayBudget - 1, textBlock) }];
+  await send(request({ messages }));
+
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(sentBody()["messages"], messages);
+});
+
 it("streams Anthropic frames that name the canonical model", async (t) => {
   const { send, res, responseBody, writeHead, sentBody } = rig(t, sseResponse(textReply));
   await send(request({ stream: true }));

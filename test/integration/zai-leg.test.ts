@@ -150,6 +150,28 @@ it("reports closed error decisions from HTTP, JSON and SSE without leaking upstr
   assert.equal(rig.anthropic.requests.length, 0);
 });
 
+for (const [end, status, retry, type, message] of [
+  ["idle after a complete event", 429, "false", "rate_limit_error", "You reached a Z.ai plan usage limit. Check your plan for the reset time."],
+  ["idle after a partial event", 504, null, "api_error", "Z.ai request timed out"],
+  ["EOF after a partial event", 502, null, "api_error", "Z.ai stream ended before the message was complete"],
+] as const) {
+  it(`returns one folded Z.ai reply at ${end}`, async t => {
+    const frames = messageFrames([{ type: "error", error: { code: "1308" } }]).join("");
+    const bytes = Buffer.from(end === "idle after a complete event" ? frames : frames.slice(0, -1));
+    const rig = await start(t, { streamIdleTimeoutMs: 30 }, { [KEY_ENV]: KEY }, async () =>
+      new Response(new ReadableStream<Uint8Array>({ start(sink) {
+        sink.enqueue(bytes);
+        if (end === "EOF after a partial event") sink.close();
+      } }), { headers: sseHeaders }));
+    const response = await rig.send(request(MODEL, false));
+
+    assert.equal(response.status, status);
+    assert.equal(response.headers.get("x-should-retry"), retry);
+    assert.deepEqual(await response.json(), { type: "error", error: { type, message } });
+    assert.equal(rig.calls.length, 1);
+  });
+}
+
 it("uses a Z.ai error code only at a clean end within the peek size", async t => {
   const prefix = JSON.stringify({ error: { code: "1308", message: "FAKE-ZAI-PRIVATE-ERROR" } }).padEnd(2048, " ");
   for (const status of [429, 200]) {
@@ -241,6 +263,24 @@ it("replays the Z.ai tool turn with only its server-side thinking", async t => {
   assert.equal(response.status, 200);
   await response.text();
   assert.deepEqual(JSON.parse(String(rig.calls[1]?.init?.body)).messages, [ask, { role: "assistant", content: [hidden, tool] }, result]);
+});
+
+it("does not replay Z.ai thinking when its cache entry exceeds the byte limit", async t => {
+  const hidden = { type: "thinking", thinking: "fixture thought" };
+  const tool = { type: "tool_use", id: "é".repeat(80), name: "Read", input: {} };
+  const ask = { role: "user", content: "Read the file" };
+  const assistant = { role: "assistant", content: [tool] };
+  const result = { role: "user", content: [{ type: "tool_result", tool_use_id: tool.id, content: "fixture result" }] };
+  const rig = await start(t, { reasoningCache: { maxEntries: 2, maxBytes: 192 } }, { [KEY_ENV]: KEY }, async (_url, init) =>
+    String(init?.body).includes("fixture result") ? reply()
+      : new Response(messageFrames(nativeEvents([hidden, tool])).join(""), { headers: sseHeaders }));
+
+  const first = await rig.send(request(MODEL, true, { messages: [ask] }));
+  assert.match(await first.text(), /event: message_stop/);
+  const second = await rig.send(request(MODEL, false, { messages: [ask, assistant, result] }));
+  assert.equal(second.status, 200);
+  await second.text();
+  assert.deepEqual(JSON.parse(String(rig.calls[1]?.init?.body)).messages, [ask, assistant, result]);
 });
 
 it("keeps Kimi and Z.ai tool reasoning separate even with the same wire model and tool ID", async t => {

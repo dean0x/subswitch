@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { AnthropicRequestSchema } from "./anthropic-wire-types.js";
+import { parseBoundedMessagesRequest } from "./anthropic-wire-types.js";
 import { estimateTokens } from "./codex-request.js";
 import { aggregateFrames } from "./codex-response.js";
 import { deriveConversationKey } from "./conversation-key.js";
 import type { ProxyError } from "./errors.js";
 import type { Logger } from "./logger.js";
 import { buildMessagesRequest, isMessagesThinkingBlock, type MessagesRequestOptions } from "./messages-leg-request.js";
-import { createMessagesSseTranslator, type MessagesErrorDecision, type MessagesStreamOptions } from "./messages-leg-stream.js";
+import { createMessagesSseTranslator, type MessagesErrorReply, type MessagesStreamOptions } from "./messages-leg-stream.js";
 import type { ProviderId } from "./models.js";
 import type { ProviderCredential } from "./provider-auth.js";
 import type { ProviderEvents } from "./provider-events.js";
@@ -49,19 +49,19 @@ export const createMessagesLegHandler = <P extends ProviderId>(deps: MessagesLeg
 
   return {
     async handleMessages(_req, res, _rawBody, parsedBody, canonicalModel, options) {
-      const parsed = AnthropicRequestSchema.safeParse(parsedBody);
-      if (!parsed.success) {
-        respondProxyError(res, { kind: "translate", message: "request body is not a valid messages request" });
+      const parsed = parseBoundedMessagesRequest(parsedBody);
+      if (!parsed.ok) {
+        respondProxyError(res, parsed.error);
         return;
       }
-      const model = options?.logLabel ?? parsed.data.model;
-      if (rejectToolChoice !== undefined && parsed.data.tool_choice?.["type"] === "tool") {
+      const model = options?.logLabel ?? parsed.value.model;
+      if (rejectToolChoice !== undefined && parsed.value.tool_choice?.["type"] === "tool") {
         const { code, event, error } = rejectToolChoice;
         logger.log("warn", event, { model, errorCode: code });
         respondProxyError(res, error);
         return;
       }
-      const request = { ...parsed.data, model: canonicalModel };
+      const request = { ...parsed.value, model: canonicalModel };
       const conversationKey = deriveConversationKey(request);
       const { body, droppedEffort } = buildMessagesRequest(request, {
         model: canonicalModel, getThinking,
@@ -72,21 +72,21 @@ export const createMessagesLegHandler = <P extends ProviderId>(deps: MessagesLeg
       }
 
       let diagnostics: ReturnType<typeof createMessagesSseTranslator>["diagnostics"] | undefined;
-      let decision: MessagesErrorDecision | undefined;
+      let streamErrorReply: MessagesErrorReply | undefined;
       const outcome = await runTranslatedLeg(res, {
         handOff: options?.handOff,
         url, name, model, body, wantStream: request.stream === true,
         requestTimeoutMs: bounds.requestTimeoutMs, streamIdleTimeoutMs: bounds.streamIdleTimeoutMs,
         maxAggregateBytes: bounds.maxAggregateBytes, logger, events, auth, fetchImpl,
         ...(countAggregateUtf8Bytes === undefined ? {} : { countAggregateUtf8Bytes }),
-        ...(errorFrame === undefined ? {} : { aggregateErrorReply: () => decision ?? { status: 502 } }),
+        ...(errorFrame === undefined ? {} : { getStreamErrorReply: () => streamErrorReply }),
         redirect: "error", abortOnResponseTimeout: true, upstreamErrorLog: deps.upstreamErrorLog ?? "type",
         buildHeaders, renderUpstreamError, renderJsonResponse: jsonReplyError,
         createTranslator: () => {
           const stream = createMessagesSseTranslator({
             name, replyErrors, unknownStopReason,
             ...(errorFrame === undefined ? {} : {
-              errorFrame, onErrorDecision: (reply: MessagesErrorDecision) => { decision ??= reply; },
+              errorFrame, onErrorReply: (reply) => { streamErrorReply ??= reply; },
             }),
             model: canonicalModel, seed: randomUUID(), maxEventBytes: bounds.maxSseEventBytes,
             maxTurnBytes: bounds.maxTurnBytes, conversationKey, putThinking: (key, blocks) => cache.put(key, blocks),

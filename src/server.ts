@@ -486,7 +486,7 @@ const createZaiProvider = (provider: Config["providers"]["zai"], logger: Logger,
   fetchImpl: typeof fetch = fetch): ProviderHandler => {
   const { maxEntries, maxBytes } = provider.reasoningCache;
   return createZaiHandler({
-    provider, logger, fetchImpl, auth, cache: new ReasoningCache(maxEntries, maxBytes, true),
+    provider, logger, fetchImpl, auth, cache: new ReasoningCache(maxEntries, maxBytes, "entry"),
   });
 };
 

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { AnthropicRequestSchema } from "./anthropic-wire-types.js";
+import { parseBoundedMessagesRequest } from "./anthropic-wire-types.js";
 import { aggregateFrames } from "./codex-response.js";
 import { estimateTokens } from "./codex-request.js";
 import type { TogetherProviderConfig } from "./config.js";
@@ -53,13 +53,13 @@ export const createTogetherHandler = (deps: TogetherHandlerDeps): ProviderHandle
 
   return {
     async handleMessages(_req, res, _rawBody, parsedBody, canonicalModel, options) {
-      const parsed = AnthropicRequestSchema.safeParse(parsedBody);
-      if (!parsed.success) {
-        respondProxyError(res, { kind: "translate", message: "request body is not a valid messages request" });
+      const parsed = parseBoundedMessagesRequest(parsedBody);
+      if (!parsed.ok) {
+        respondProxyError(res, parsed.error);
         return;
       }
-      const request = { ...parsed.data, model: canonicalModel };
-      const model = options?.logLabel ?? parsed.data.model;
+      const request = { ...parsed.value, model: canonicalModel };
+      const model = options?.logLabel ?? parsed.value.model;
       const conversationKey = deriveConversationKey(request);
       const capability = capabilities.get(canonicalModel);
       const translated = translateTogetherRequest(request, {

@@ -22,9 +22,14 @@ const PROTOCOL_ERRORS: Readonly<Record<AnthropicEventFault, string>> = {
   unknown_stop_reason: "contained an unknown stop reason",
 };
 
-export interface MessagesErrorDecision {
+interface MessagesErrorDecision {
   readonly status: number;
   readonly headers?: Readonly<Record<string, string>>;
+}
+
+export interface MessagesErrorReply extends MessagesErrorDecision {
+  readonly type: AnthropicErrorType;
+  readonly message: string;
 }
 
 export interface MessagesStreamOptions {
@@ -37,7 +42,7 @@ export interface MessagesStreamOptions {
     readonly text: string;
     readonly decision?: MessagesErrorDecision;
   } | undefined;
-  readonly onErrorDecision?: (decision: MessagesErrorDecision) => void;
+  readonly onErrorReply?: (reply: MessagesErrorReply) => void;
   /** The canonical model id that the client gets in message_start. */
   readonly model: string;
   /** Use a fresh UUID per response. Tests can supply a fixed seed. */
@@ -70,7 +75,7 @@ const finishDraft = (draft: ThinkingDraft): MessagesThinkingBlock => {
 
 export const createMessagesSseTranslator = (options: MessagesStreamOptions) => {
   const { name, replyErrors, model, seed, conversationKey, putThinking, maxEventBytes, maxTurnBytes,
-    unknownStopReason, errorFrame, onErrorDecision } = options;
+    unknownStopReason, errorFrame, onErrorReply } = options;
   const drafts = new Map<number, ThinkingDraft>();
   const thinking: MessagesThinkingBlock[] = [];
   const warnings = new Set<MessagesStreamWarning>();
@@ -88,7 +93,7 @@ export const createMessagesSseTranslator = (options: MessagesStreamOptions) => {
       if (errorFrame !== undefined) {
         const frame = errorFrame(data);
         if (frame === undefined) return err(toAnthropicErrorSse("api_error", replyErrors.api_error));
-        if (frame.decision !== undefined) onErrorDecision?.(frame.decision);
+        if (frame.decision !== undefined) onErrorReply?.({ ...frame.decision, type: frame.type, message: frame.text });
         return err(toAnthropicErrorSse(frame.type, frame.text));
       }
       const upstreamType = object(data["error"])?.["type"];
@@ -149,7 +154,7 @@ export const createMessagesSseTranslator = (options: MessagesStreamOptions) => {
   };
 
   return {
-    parser: createSseParser(maxEventBytes),
+    parser: createSseParser(maxEventBytes, false, errorFrame === undefined ? "emit" : "discard"),
     translator: createAnthropicEventTranslator({
       model, seed, unknownStopReason, hiddenBlock, decode,
       renderProtocolError: (fault) => streamError(PROTOCOL_ERRORS[fault]),
