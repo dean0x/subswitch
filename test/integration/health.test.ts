@@ -13,6 +13,7 @@ import { makeLiveHttpGet, probeSubswitch } from "../../src/doctor.js";
 import { classifyRelay } from "../../src/relay-record.js";
 import { systemClock } from "../../src/routing/clock.js";
 import { buildDeps, createProxyServer, listenServer } from "../../src/server.js";
+import { chatChunk, chatSse } from "../helpers/chat-sse.js";
 import { buildTestDeps, refusingProviderDeps } from "../helpers/server-deps.js";
 import { keychainBackedCodex } from "../fixtures/native-keychain.js";
 
@@ -126,10 +127,19 @@ for (const pairing of ["match", "foreign spec", "wrong kind", "no key provider"]
   });
 }
 
-it("reports key presence from the selected live env", async (t) => {
-  const read = t.mock.fn(() => "x".repeat(16));
-  const liveKeyEnv = Object.defineProperty({ HOME: authDir }, PROVIDER_KEY_SPECS.together.envName, { get: read });
-  const built = buildDeps(keyHealthConfig(), { log: () => {} }, { liveKeyEnv });
+it("uses the selected live key env for health and Together requests", async (t) => {
+  const { envName } = PROVIDER_KEY_SPECS.together;
+  const hostEnv = process.env;
+  process.env = { HOME: authDir, [envName]: "y".repeat(16) };
+  t.after(() => { process.env = hostEnv; });
+  const selected = "x".repeat(16);
+  const read = t.mock.fn(() => selected);
+  const liveKeyEnv = Object.defineProperty({ HOME: authDir }, envName, { get: read });
+  const fetchImpl = t.mock.fn<typeof fetch>(async () => new Response(
+    chatSse([chatChunk({ content: "fixture reply" }, "stop"), "[DONE]"]),
+    { headers: { "content-type": "text/event-stream" } },
+  ));
+  const built = buildDeps(keyHealthConfig(), { log: () => {} }, { liveKeyEnv, fetchImpl });
   assert.ok(built.ok);
   const server = createProxyServer(built.value);
   assert.ok((await listenServer(server, 0, "127.0.0.1")).ok);
@@ -146,6 +156,16 @@ it("reports key presence from the selected live env", async (t) => {
   assert.equal(read.mock.callCount(), 1);
   assert.ok(row);
   assert.deepEqual(row, { id: "together", configured: true, keySource: "env", modelCount: row.modelCount });
+
+  const message = await fetch(`http://127.0.0.1:${address.port}/v1/messages`, {
+    method: "POST", headers: { "content-type": "application/json" }, signal: t.signal,
+    body: JSON.stringify({ model: "together:fixture/selected-env", messages: [{ role: "user", content: "fixture" }], max_tokens: 16 }),
+  });
+
+  assert.equal(message.status, 200);
+  assert.match(await message.text(), /fixture reply/);
+  assert.equal(fetchImpl.mock.callCount(), 1);
+  assert.equal(new Headers(fetchImpl.mock.calls[0]?.arguments[1]?.headers).get("authorization"), `Bearer ${selected}`);
 });
 
 // Pin the strict health shape with no redirect rules.
