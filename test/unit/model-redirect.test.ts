@@ -278,10 +278,12 @@ describe("buildRedirectTable", () => {
     assert.match(result.error.join("\n"), /^modelRedirects\.claude-opus-5-5: target provider does not accept redirects$/);
   });
 
-  it("refuses a redirect to an active ACP CLI credential", () => {
-    const config = parsedConfig(load({ [source]: { target: "codex:sol", metered: true } }));
-    const result = buildRedirectTable(config, () => ({ kind: "acp-cli", active: true, displayName: "Fixture CLI" }));
-    assert.deepEqual(result, { ok: false, error: [`modelRedirects.${source}: target provider does not accept redirects`] });
+  it("refuses a redirect to an active ACP CLI credential with or without metered opt-in", () => {
+    for (const optIn of [{}, { metered: true }]) {
+      const config = parsedConfig(load({ [source]: { target: "codex:sol", ...optIn } }));
+      const result = buildRedirectTable(config, () => ({ kind: "acp-cli", active: true, displayName: "Fixture CLI" }));
+      assert.deepEqual(result, { ok: false, error: [`modelRedirects.${source}: target provider does not accept redirects`] });
+    }
   });
 
   it("lists a redirect to a removed route without a match even if its provider is active", () => {
