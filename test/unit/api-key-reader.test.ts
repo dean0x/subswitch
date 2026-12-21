@@ -71,7 +71,10 @@ it("leaves unrelated vars in the child env and drops all case forms of the liste
 it("returns the canonical key provider and spec", () => {
   for (const id of ["together", "zai"] as const) {
     const spec = PROVIDER_KEY_SPECS[id];
-    assert.deepEqual(keyProviderFor(id, spec), { ok: true, value: { id, spec } });
+    const result = keyProviderFor(id, spec);
+    assert.ok(result.ok);
+    assert.deepEqual(result.value, { id, spec });
+    assert.equal(result.value.spec, spec, "the result must contain the original spec");
     assert.deepEqual(keyProviderFor(id, PROVIDER_KEY_SPECS[id === "zai" ? "together" : "zai"]), { ok: false, error: "spec_mismatch" });
   }
 });
