@@ -81,7 +81,10 @@ const token = (value: string | string[] | undefined): Buffer | undefined =>
 const notice = { isError: true, content: [{ type: "text", text: "Subswitch refused this agy tool call." }] } as const;
 const answer = (res: ServerResponse, status: number, body?: object, headers: Record<string, string> = {}): void => {
   if (res.destroyed) return;
-  res.writeHead(status, body === undefined ? headers : { "content-type": "application/json", ...headers });
+  // Keep the response headers visible to local observers through the finish event.
+  for (const [name, value] of Object.entries(headers)) res.setHeader(name, value);
+  if (body !== undefined) res.setHeader("content-type", "application/json");
+  res.writeHead(status);
   res.end(body === undefined ? undefined : JSON.stringify(body));
 };
 const refuse = (res: ServerResponse, status: number, id: AgyRpcId | null = null): void =>
@@ -122,23 +125,25 @@ const withinToolInputLimit = (input: ObjectValue): boolean => {
   catch { return false; }
 };
 
-const hold = async (binding: Binding, id: AgyRpcId, params: unknown, res: ServerResponse): Promise<void> => {
+const hold = async (binding: Binding, id: AgyRpcId, params: unknown, res: ServerResponse,
+  atHeaders: { readonly turn: AgyMcpTurn | undefined; readonly window: ReturnType<AgyMcpTurn["callWindow"]> | undefined },
+): Promise<void> => {
   const turn = binding.owner.currentTurn();
   const data = object(params);
   const name = data?.name;
   const input = object(data?.arguments);
   const session = binding.session;
   const decline = () => answer(res, 200, rpcResult(id, notice));
-  if (session === undefined || turn === undefined || typeof name !== "string" || !isAgyToolName(name)
+  if (session === undefined || turn === undefined || turn !== atHeaders.turn || typeof name !== "string" || !isAgyToolName(name)
     || !turn.tools.some((tool) => tool.name === name) || input === undefined || !withinToolInputLimit(input)) {
     decline();
     return;
   }
   if (binding.held.has(id) || (binding.turn === turn && binding.reserved.has(id))) { decline(); return; }
   const window = turn.callWindow();
-  if (window !== "open") {
+  if (window !== "open" || atHeaders.window !== "open") {
     decline();
-    if (window === "closed") turn.fail("late_tool_call");
+    if (window === "closed" || atHeaders.window === "closed") turn.fail("late_tool_call");
     return;
   }
   if (binding.turn !== turn) {
@@ -253,6 +258,9 @@ export const createAgyMcp = () => {
       if (binding.open >= binding.owner.maxHeldCalls + AGY_FIXED_LIMITS.mcpOpenRequestReserve) { rejectUpload(429); return; }
       binding.open++;
       try {
+        // A body can finish after the next prompt has reused a request ID.
+        const turn = binding.owner.currentTurn();
+        const atHeaders = { turn, window: turn?.callWindow() };
         const body = await bodyBytes(req, binding.lifecycle.signal);
         if (!body.ok) {
           if (body.error !== "closed") rejectUpload(body.error === "large" ? 413 : body.error === "timeout" ? 408 : 404);
@@ -279,14 +287,14 @@ export const createAgyMcp = () => {
         if (method === "initialize") { refuse(res, 400, id); return; }
         if (id === undefined) {
           const cancelled = object(frame?.params)?.requestId;
-          if (method === "notifications/cancelled" && isAgyRpcId(cancelled)) {
+          if (method === "notifications/cancelled" && turn === binding.turn && isAgyRpcId(cancelled)) {
             const post = binding.held.get(cancelled);
             if (post?.settleLost()) post.notifyLost();
           }
           answer(res, 202);
           return;
         }
-        if (method === "tools/call") { await hold(binding, id, frame?.params, res); return; }
+        if (method === "tools/call") { await hold(binding, id, frame?.params, res, atHeaders); return; }
         if (method === "tools/list") {
           const tools = binding.owner.currentTurn()?.tools ?? [];
           if (tools.some(({ name }) => !isAgyToolName(name))) { refuse(res, 400, id); return; }
@@ -294,7 +302,15 @@ export const createAgyMcp = () => {
           return;
         }
         answer(res, 200, rpcError(id, -32601, "Method not found"));
-      } finally { binding.open--; }
+      } finally {
+        // end() can leave the response queued on a slow connection.
+        if (res.destroyed || res.writableFinished) binding.open--;
+        else {
+          const current = binding;
+          const timer = setTimeout(() => res.destroy(), BODY_TIMEOUT_MS).unref();
+          res.once("close", () => { clearTimeout(timer); current.open--; });
+        }
+      }
     },
   };
 };

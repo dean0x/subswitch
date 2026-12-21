@@ -69,6 +69,25 @@ const rig = async (t: TestContext) => {
     };
     const call = (id = 1, name = "Read", args: unknown = {}, options?: Parameters<typeof send>[2]) =>
       rpc("tools/call", id, { name, arguments: args }, options);
+    const delayedPost = async (name: string, frame: object) => {
+      assert.ok(session);
+      const target = new URL(`?upload=${name}`, url);
+      const received = deferred<void>();
+      uploads.set(`${target.pathname}${target.search}`, received.resolve);
+      const body = JSON.stringify({ jsonrpc: "2.0", ...frame });
+      const request = http.request(target, { method: "POST", signal: AbortSignal.timeout(3000),
+        headers: { [CAP]: capability, [SESSION]: session, "content-length": Buffer.byteLength(body) } });
+      const result = new Promise<string>((resolve, reject) => {
+        request.once("error", reject).once("response", response => {
+          const chunks: Buffer[] = [];
+          response.on("data", (chunk: Buffer) => chunks.push(chunk));
+          response.once("end", () => resolve(Buffer.concat(chunks).toString()));
+        });
+      });
+      request.flushHeaders();
+      await received.promise;
+      return () => { request.end(body); return result; };
+    };
     const stallUpload = (name: string) => {
       assert.ok(session);
       const target = new URL(`?upload=${name}`, url);
@@ -81,7 +100,7 @@ const rig = async (t: TestContext) => {
       return promise;
     };
     return { capability, binding: result.value, calls, entered: (i = 0) => arrivals[i]?.promise, lost, lostCount: () => lostCalls,
-      send, rpc, initialize, call, newTurn, stallUpload, session: () => session, failures,
+      send, rpc, initialize, call, newTurn, stallUpload, delayedPost, session: () => session, failures,
       stopAccepting: () => { window = "closed"; }, exit: () => exit(ok({ code: 0, signal: null })) };
   };
   return { bind, close: mcp.close };
@@ -247,6 +266,24 @@ it("reserves a request id before holding and keeps it until a new turn", async (
   nextCall.answer(completed);
   assert.deepEqual(await (await next).json(), { jsonrpc: "2.0", id: 1, result: completed });
   assert.equal(peer.calls.length, 2);
+});
+
+it("does not transfer a delayed call or cancellation to the next prompt", async (t) => {
+  const peer = (await rig(t)).bind();
+  await init(peer);
+  const call = await peer.delayedPost("call", { id: 2, method: "tools/call", params: { name: "Read", arguments: {} } });
+  const cancel = await peer.delayedPost("cancel", { method: "notifications/cancelled", params: { requestId: 1 } });
+  peer.newTurn();
+  const pending = peer.call(1);
+  const fresh = await peer.entered();
+  assert.ok(fresh);
+  assert.equal(await cancel(), "");
+  assert.equal(fresh.isOpen(), true);
+  assert.equal(JSON.parse(await call()).result.isError, true);
+  assert.equal(peer.calls.length, 1);
+  assert.deepEqual(peer.failures, []);
+  assert.equal(fresh.answer(completed), true);
+  assert.deepEqual(await (await pending).json(), { jsonrpc: "2.0", id: 1, result: completed });
 });
 
 it("fails the turn when its bounded request-id reserve is full", async (t) => {
