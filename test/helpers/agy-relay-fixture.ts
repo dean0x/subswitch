@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { realpathSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,12 +21,12 @@ const readProfile = (agy: object | undefined) => {
 export const agyRequest = (text = "hello", stream = true) => ({ model: "agy:neon", max_tokens: 100, stream,
   messages: [{ role: "user", content: text }] });
 
-const workspaceOptions = {
-  entryPath: "/mock/hook.js", nodePath: "/mock/node",
+const workspaceOptions = (entryPath = "/mock/hook.js", nodePath = "/mock/node") => ({
+  entryPath, nodePath,
   fileFs: { uid: 100, realpath: (path: string) => path, checkExecutable: () => {},
-    lstat: (path: string) => ({ uid: 100, mode: 0o755, isFile: () => path === "/mock/hook.js" || path === "/mock/node",
-      isDirectory: () => path === "/" || path === "/mock" }) },
-};
+    lstat: (path: string) => ({ uid: 100, mode: 0o755, isFile: () => path === entryPath || path === nodePath,
+      isDirectory: () => path !== entryPath && path !== nodePath }) },
+});
 
 export const agyRelayFixture = async (t: TestContext, scenario: Parameters<typeof fakeAgy>[1],
   { initial = {}, failFirstStart = false }: { initial?: object | false; failFirstStart?: boolean } = {}) => {
@@ -40,7 +41,8 @@ export const agyRelayFixture = async (t: TestContext, scenario: Parameters<typeo
     now: () => now,
     prepare: async (port: number, binaryPath?: string, sweep?: () => boolean) => {
       prepares.push(binaryPath ?? "default");
-      const ready = await prepareAgyWorkspaces(dir, port, { ...workspaceOptions, ...(sweep === undefined ? {} : { sweep }) });
+      const files = scenario?.hookEntry === undefined ? workspaceOptions() : workspaceOptions(scenario.hookEntry, realpathSync(process.execPath));
+      const ready = await prepareAgyWorkspaces(dir, port, { ...files, ...(sweep === undefined ? {} : { sweep }) });
       if (!ready.ok) return err(ready.error.code);
       return ok({ stateDir: dir, workspaces: ready.value, runner: { start: async (...args: Parameters<typeof fake.runner.start>) => {
         if (++starts === 1 && failFirstStart) return err("start_failed" as const);

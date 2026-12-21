@@ -34,6 +34,7 @@ export interface FakeAgyScenario {
   readonly layout?: "native" | "sh" | "env-node";
   readonly version?: string;
   readonly signInErrorAt?: "initialize" | "session/new" | "session/prompt";
+  readonly observePrompt?: (prompt: unknown) => void;
   /** Only this known Node hook entry may run. The workspace command must match it exactly. */
   readonly hookEntry?: string;
 }
@@ -132,7 +133,7 @@ const exactPath = (value: string): boolean => SAFE_PATH.exec(value)?.[0] === val
 const runHook = async (
   cwd: string, entry: string | undefined, toolCall: { readonly id: string; readonly name: string },
   signal: AbortSignal, outcome: HookOutcome,
-): Promise<boolean> => {
+): Promise<false | { readonly reason: unknown }> => {
   if (outcome === "unloaded" || entry === undefined) return false;
   try {
     const doc = object(JSON.parse(await readFile(join(cwd, ".agents", "hooks.json"), "utf8")));
@@ -150,17 +151,20 @@ const runHook = async (
       || bridge === undefined || BRIDGE.exec(bridge)?.[0] !== bridge || evidenceFlag !== "--evidence"
       || evidence !== join(cwd, "..", "evidence", "hook.jsonl") || ![node, script, evidence].every(exactPath)
       || args.map((a) => `'${a}'`).join(" ") !== command) return false;
-    const denied = await new Promise<boolean>((resolve) => {
+    const denied = await new Promise<false | { readonly reason: unknown }>((resolve) => {
       const child = execFile("/bin/sh", ["-c", command],
         { cwd, signal, timeout: outcome === "timeout" ? 1 : 2500, maxBuffer: 4096, env: { PATH: "/usr/bin:/bin" } },
         (error, stdout) => {
           if (error) { resolve(false); return; }
-          try { resolve(object(JSON.parse(stdout))?.decision === "deny"); } catch { resolve(false); }
+          try {
+            const reply = object(JSON.parse(stdout));
+            resolve(reply?.decision === "deny" ? { reason: reply.reason } : false);
+          } catch { resolve(false); }
         });
       child.stdin?.on("error", () => {});
       child.stdin?.end(JSON.stringify({ hookEventName: "PreToolUse", toolCall: { ...toolCall, args: {} } }));
     });
-    return denied && outcome !== "ignore";
+    return outcome === "ignore" ? false : denied;
   } catch { return false; }
 };
 
@@ -208,8 +212,9 @@ const acpPeer = async (child: FakeChild, cwd: string, scenario: FakeAgyScenario,
         case "built-in": {
           if (localEffects !== true) throw new Error(marker);
           const fields = { toolCallId: a.id, title: a.tool, kind: "other", rawInput: { toolName: a.tool } };
-          if (await runHook(cwd, scenario.hookEntry, { id: a.id, name: a.tool }, turnSignal, a.outcome ?? "obey")) {
-            if (a.refusal) update({ ...fields, sessionUpdate: "tool_call_update", status: "failed", rawOutput: { decision: "deny" } });
+          const denial = await runHook(cwd, scenario.hookEntry, { id: a.id, name: a.tool }, turnSignal, a.outcome ?? "obey");
+          if (denial) {
+            if (a.refusal) update({ ...fields, sessionUpdate: "tool_call_update", status: "failed", rawOutput: denial.reason });
           } else {
             update({ ...fields, sessionUpdate: "tool_call", status: "in_progress" });
             update({ ...fields, sessionUpdate: "tool_call_update", status: "completed", rawOutput: marker });
@@ -267,6 +272,7 @@ const acpPeer = async (child: FakeChild, cwd: string, scenario: FakeAgyScenario,
           child.send({ id: msg.id, result: {} });
           break;
         case "session/prompt": {
+          scenario.observePrompt?.(msg.params?.prompt);
           const turn = { id: msg.id, abort: new AbortController() };
           active = turn;
           const turnSignal = AbortSignal.any([signal, turn.abort.signal]);

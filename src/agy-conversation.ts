@@ -438,8 +438,9 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
   const endTurn = (slot: Slot, turn: Turn, result: Outcome<PromptEnd>): void => {
     if (slot.turn !== turn) return;
     if (!result.ok) {
-      const error = result.error;
-      stop(slot, error); return;
+      if (result.error === "builtin_tool_blocked") violate(slot, undefined);
+      else stop(slot, result.error);
+      return;
     }
     readUsage(turn, result.value.usage);
     const state = slot.state;

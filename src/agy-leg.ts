@@ -192,8 +192,14 @@ const startSession = (options: AgyLegOptions, ready: AgyLegRuntime): AgyConversa
       ...(options.probe === undefined ? {} : { admitPrompt: options.probe.admitPrompt }) });
     const opened = await acp.open({ cwd: workspace.cwd, server, model: context.model, timeoutMs: provider.startTimeoutMs });
     if (!opened.ok) { await stop(); return opened; }
-    return ok({ bridgeName: workspace.bridgeName,
-      prompt: (text, timeoutMs) => acp.prompt([{ type: "text", text }], timeoutMs),
+    const prompt: AgySession["prompt"] = async (text, timeoutMs) => {
+      const result = await acp.prompt([{ type: "text", text }], timeoutMs);
+      // A deny can reach the hook without an ACP tool update. It rules out a
+      // successful reply, but cannot prove that agy honored the refusal.
+      if (result.ok && await workspaces.readEvidence(workspace) === "deny_present") return err("builtin_tool_blocked");
+      return result;
+    };
+    return ok({ bridgeName: workspace.bridgeName, prompt,
       revoke: binding.value.revoke, cancel: acp.cancel, stop, hookEvidence: () => hookEvidence });
   } finally { signal.removeEventListener("abort", abort); }
 };
