@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Removed
+
+- The Gemini sign-in route and the Gemini live check.
+- Requests for `gemini:` names, registered bare Gemini IDs, `hydrogen`, `neon` or `carbon` get a fixed removal reply.
+
+### Changed
+
+- Gemini auto mode is not available. Existing `providers.gemini` blocks still load, but `doctor` and the serve banner list the keys you set as ignored.
+- An enabled redirect to a `gemini:` target is a dead rule. Its turns stay on Claude.
+  An enabled `primary` rule with a `gemini:` fallback stops config load with `target route was removed`. An off rule stays off.
+
 ## [0.15.1] - 2026-12-14
 
 ### Added

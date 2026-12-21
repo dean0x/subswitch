@@ -14,18 +14,31 @@ const assertClaims = (heading: string, claims: readonly string[]): void => {
 };
 
 const fallbackHeading = "### Switch to Claude when a provider sign-in fails";
-const geminiHeading = "## Gemini (agy sign-in)";
-
-it("states the Google terms and the next-request sign-in rule", () => {
-  assertClaims(geminiHeading, [
-    "Google's terms and data policies apply to this data.",
-    "Subswitch is a third-party client, not the `agy` CLI.",
-    "[Google Antigravity terms](https://antigravity.google/terms)",
+it("describes the removed Gemini route and the names it still recognizes", () => {
+  assertClaims("## Removed Gemini route", [
+    "The Gemini sign-in route is removed.",
+    "`gemini:` names, registered bare Gemini IDs, and the short names `hydrogen`, `neon` and `carbon`",
+    "`providers.gemini`",
+    "lists the keys you set as ignored",
   ]);
+});
+
+it("TP-31 lists the Gemini removal and config effects in the Unreleased changelog", () => {
+  const changelog = readFileSync(new URL("../../CHANGELOG.md", import.meta.url), "utf8");
+  const unreleased = changelog.split("\n## [Unreleased]\n")[1]?.split("\n## ", 1)[0] ?? "";
+  const removed = unreleased.split("\n### Removed\n")[1]?.split("\n### ", 1)[0] ?? "";
+  assert.match(removed, /Gemini sign-in route/);
+  assert.match(removed, /Gemini live check/);
+  const changed = unreleased.split("\n### Changed\n")[1]?.split("\n### ", 1)[0] ?? "";
+  assert.match(changed, /auto mode/);
+  assert.match(changed, /dead rule/);
+  assert.match(changed, /target route was removed/);
+  assert.match(changed, /ignored/);
+});
+
+it("states the next-request sign-in rule", () => {
   assertClaims(fallbackHeading, ["The next request can use the new sign-in without a relay restart."]);
-  for (const heading of [fallbackHeading, geminiHeading]) {
-    assert.doesNotMatch(section(heading), /\b(?:5|60)[ -]?(?:s|seconds?)\b/i, `README ${heading}: old sign-in delay`);
-  }
+  assert.doesNotMatch(section(fallbackHeading), /\b(?:5|60)[ -]?(?:s|seconds?)\b/i, "README: old sign-in delay");
 });
 
 it("lists each provider sign-in command", () => {
@@ -33,7 +46,6 @@ it("lists each provider sign-in command", () => {
     "| Codex | `codex login` |",
     "| Kimi (global) | `kimi login` |",
     "| Kimi (mainland China) | `kimi login --region mainland-cn` |",
-    "| Gemini | `agy` |",
     "| Cursor | `agent login` |",
   ]);
 });
@@ -54,12 +66,11 @@ it("lists the Cursor billing groups and the rules for paid models", () => {
 
 it("describes auto mode and the explicit off key for each auto provider", () => {
   assertClaims("## Configuration", [
-    "Without a provider block, Gemini, Kimi (global), and Cursor use auto mode for direct requests.",
+    "Without a provider block, Kimi (global) and Cursor use auto mode for direct requests.",
     "An empty block or `enabled: true` configures the provider explicitly.",
     "Remove the block to return to auto mode.",
   ]);
   assertClaims("## Kimi Code (Kimi CLI sign-in)", ["`providers.kimi.enabled: false` to turn Kimi off"]);
-  assertClaims(geminiHeading, ["`providers.gemini.enabled: false` to turn Gemini off"]);
   assertClaims("## Cursor (CLI)", ["`providers.cursor.enabled: false` to turn Cursor off"]);
 });
 
@@ -81,11 +92,10 @@ it("describes project alias overrides and alias shadow warnings", () => {
 it("states when the relay can switch to Claude and which sources qualify", () => {
   assertClaims(fallbackHeading, [
     "Without a matching entry, the relay does not switch.",
-    "A Gemini, Kimi or Cursor source does not need a provider block.",
+    "A Kimi or Cursor source does not need a provider block.",
     "An explicit off setting excludes the source.",
     "Together needs its block for direct requests and for this table.",
     "| Codex, Kimi, Together | A final model call returns HTTP 401. |",
-    "| Gemini | A model call returns HTTP 401 and the same sign-in is refused, or the replacement also gets HTTP 401. |",
     "| Cursor | The relay does not switch on a Cursor failure. |",
     "A missing or expired sign-in returns the provider's sign-in instructions. It does not cause a switch.",
     "An HTTP 401 from a setup call or a token service does not qualify.",

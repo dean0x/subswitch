@@ -179,7 +179,7 @@ The chat map keeps adopted workspaces only. Idle chats go at the next `insert`, 
 
 ### Doctor, models and agent scan
 
-Doctor shows `cursor.binary`, `cursor version`, `cursor sign-in` and `cursor paid models`. A binary fault is a FAIL row with the fixed error text. `signed out` fails, `unknown` warns. `subswitch models` prints one Cursor line with separate base pool and paid groups. The paid group shows only when paid models are allowed. `checkAgentModels` in `src/agent-scan.ts` gives an info finding for a paid Cursor pin when paid models are allowed. It also gives a `provider_auto` info finding for an agent pin on an auto-mode Cursor (or Gemini or Kimi) route. Text doctor shows it as one info row. It reads no sign-in and does not change the exit code. These commands use `liveCursorCommandDeps`: one registered runner, no workspace sweep, no usage recorder.
+Doctor shows `cursor.binary`, `cursor version`, `cursor sign-in` and `cursor paid models`. A binary fault is a FAIL row with the fixed error text. `signed out` fails, `unknown` warns. `subswitch models` prints one Cursor line with separate base pool and paid groups. The paid group shows only when paid models are allowed. `checkAgentModels` in `src/agent-scan.ts` gives an info finding for a paid Cursor pin when paid models are allowed. It also gives a `provider_auto` info finding for an agent pin on an auto-mode Cursor or Kimi route. Text doctor shows it as one info row. It reads no sign-in and does not change the exit code. These commands use `liveCursorCommandDeps`: one registered runner, no workspace sweep, no usage recorder.
 
 ### Errors
 
