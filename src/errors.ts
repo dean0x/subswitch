@@ -103,6 +103,8 @@ export const SYNTHESIZED_HEADER = "x-subswitch-synthesized" as const;
 /** The only value the relay ever sets for {@link SYNTHESIZED_HEADER}. */
 export const SYNTHESIZED_MARKER = "1" as const;
 
+export const NO_RETRY_HEADERS = { "x-should-retry": "false" } as const;
+
 export type ProxyError =
   | {
       readonly kind: "auth";
