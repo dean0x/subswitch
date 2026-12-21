@@ -18,7 +18,10 @@ import {
   type ModelResolution,
   type RoutingTable,
 } from "../../src/models.js";
+import { loadConfig } from "../../src/config.js";
+import type { Logger } from "../../src/logger.js";
 import { decideRoute } from "../../src/router.js";
+import { buildDeps } from "../../src/server.js";
 import { emptyAliases } from "../helpers/provider-aliases.js";
 
 // The Together catalog as [id, family], spelled here so the tests do not read the catalog under test.
@@ -244,6 +247,37 @@ describe("Z.ai registry entries", () => {
         assert.deepEqual(bare, { kind: "unresolved" });
       }
     }
+  });
+
+  it("rejects and logs a foreign zai alias and omits it from both displays", () => {
+    const alias = "zai:foreign";
+    const target = "gpt-6.2-sol";
+    const aliases = { ...emptyAliases(), codex: { [alias]: target } };
+    const loaded = loadConfig({ configPath: "fixture", env: {}, readFile: () => JSON.stringify({
+      providers: { codex: { aliases: aliases.codex }, zai: {} },
+    }) });
+    assert.ok(loaded.ok);
+    const log = (...args: Parameters<Logger["log"]>): void => { logs.push(args); };
+    const logs: Parameters<Logger["log"]>[] = [];
+    assert.ok(buildDeps(loaded.value.config, { log }).ok);
+    assert.deepEqual(logs.filter(([, event]) => event === "alias_rejected"), [
+      ["warn", "alias_rejected", { model: "zai:foreign -> gpt-6.2-sol" }],
+    ]);
+
+    const { table } = buildRoutingTable(MODEL_REGISTRY, aliases);
+    assert.deepEqual(resolveModel(table, alias), { kind: "invalid_qualified", provider: "zai" });
+    assert.partialDeepStrictEqual(resolveModel(table, "zai:glm"), { kind: "resolved", target: { provider: "zai" } });
+    const aliasRows = buildAliasRows(MODEL_REGISTRY, emptyAliases());
+    const modelRows = buildModelRows(MODEL_REGISTRY, emptyAliases());
+    assert.ok(aliasRows.some(row => row.alias === "zai:glm"));
+    assert.ok(modelRows.some(row => row.aliases.some(entry => entry.name === "zai:glm")));
+    assert.deepEqual(buildAliasRows(MODEL_REGISTRY, aliases), aliasRows);
+    assert.deepEqual(buildModelRows(MODEL_REGISTRY, aliases), modelRows);
+  });
+
+  it("keeps the wire IDs of all Z.ai model rows in JSON", () => {
+    const rows = buildModelRows(MODEL_REGISTRY, emptyAliases()).filter(row => row.provider === "zai");
+    assert.deepEqual(rows.map(row => row.id).sort(), ["glm-5.3", "glm-5.3-flash", "glm-5.4"]);
   });
 
   it("refuses unlisted Z.ai names without routing them to another provider", () => {

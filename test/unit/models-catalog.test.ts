@@ -151,9 +151,10 @@ it("reports only qualified Z.ai picker rows and opt-in state in schema 4", async
   for (const [report, enabled] of [[absent, false], [active, true]] as const) {
     assert.deepEqual(providers.parse(report.providers).find(entry => entry.id === "zai"), { id: "zai", qualifier: "zai:", enabled });
     assert.deepEqual(report.families.filter(entry => entry.provider === "zai")
-      .map(({ routedName, bareName, resolvedId, billing, contextWindow }) => [routedName, bareName, resolvedId, billing, contextWindow]), [
-      ["zai:glm", null, "glm-5.4", "unknown", null],
-      ["zai:glm-flash", null, "glm-5.3-flash", "unknown", null],
+      .map(({ routedName, bareName, resolvedId, billing, contextWindow, picker }) =>
+        [routedName, bareName, resolvedId, billing, contextWindow, picker]), [
+      ["zai:glm", null, "glm-5.4", "unknown", null, true],
+      ["zai:glm-flash", null, "glm-5.3-flash", "unknown", null, true],
     ]);
   }
 });
