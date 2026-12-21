@@ -12,7 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   For scripts without a terminal, use `subswitch login agy --accept-terms`.
   A Claude Code tool call or permission prompt that exceeds the default 150 s hold limit ends the conversation with an error.
 - The `agy` live check has not run. Prevention remains unknown for every class in the [control matrix](README.md#agy-tool-controls-and-live-status).
-  The release waits for Dean's separate go.
+  Treat the route as experimental until that check passes.
 
 ### Removed
 

@@ -1051,7 +1051,7 @@ See [Model redirect](#model-redirect) for the effects on existing rules.
 ## agy (per-turn route)
 
 The `agy:` route uses your own unmodified Antigravity CLI from Claude Code. It does not support the Codex client.
-The route is off by default. The live check has not run. The release waits for Dean's separate go.
+The route is off by default. The live check with a real `agy` sign-in has not run. Treat the route as experimental until that check passes.
 
 1. Sign in to `agy` with the Antigravity CLI.
 2. Run `subswitch login agy` and accept the terms notice.
@@ -1123,7 +1123,7 @@ A hook record, a local refusal or a fake test does not prove prevention.
 | G: Client-side ACP methods | No client capability; method refusal | No client method dispatch | A local refusal does not prove that `agy` refused a tool | `unknown` |
 
 Live check: **not run** (not live checked). The hook format comes from the [Antigravity hooks docs](https://antigravity.google/docs/hooks).
-The plan records 2026-12-21 as the fetch date. The format does not yet have verification on `agy` 1.6.1.
+Subswitch follows these docs as of 2026-12-21. The format is not yet verified on `agy` 1.6.1.
 The `call_mcp_tool` tool name, the `agy` sign-in error shape, and the usage and refusal field shapes still need live evidence.
 
 ## Cursor (CLI)

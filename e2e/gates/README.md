@@ -176,12 +176,12 @@ It writes a `report.json` with fixed outcomes in a new subfolder of the evidence
 The four dry cases cover text, a Read and a simulated `search_web` refusal, cancel and follow-up, and two parallel Reads.
 A simulated refusal never becomes live proof.
 
-The live check has not run. Do not run it or release the route without Dean's separate approvals.
+The live check has not run. It uses your real `agy` account and its quota.
 Build Subswitch first. Use a Node install that passes the route's local file checks.
-Use `--live` in place of `--dry-run` only after Dean gives the live go.
-Add `--version-check-cap 5` after the evidence folder only if Dean grants five version checks.
+To start it, use `--live` in place of `--dry-run`.
+The complete plan needs five version checks. To permit them, add `--version-check-cap 5` after the evidence folder.
 Live mode refuses CI and requires a terminal and the exact typed consent phrase.
-Without the version grant, the complete plan exceeds the four-start cap and stops before any live work.
+Without this option, the complete plan exceeds the four-start cap and stops before any live work.
 The live caps are four ACP starts and five prompts, with one, one, two, and one prompt in the four runs.
 
 Each run gives Claude Code a private scratch home and an isolated folder with only its test files.
