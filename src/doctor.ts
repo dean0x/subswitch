@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { createColors } from "picocolors";
 import { formatRedirectRule } from "./cli-report.js";
 import {
-  aliasesByProvider, codexCredentialFor, kimiCredentialFor, providerConfigFor, providerState, withCredential, PROJECT_ALIAS_REJECTED,
+  aliasesByProvider, codexCredentialFor, isRemovedProvider, kimiCredentialFor, providerConfigFor, providerState, withCredential, PROJECT_ALIAS_REJECTED,
   type CodexProviderConfig, type Config, type CredentialKindTable, type CursorProviderConfig, type KimiProviderConfig, type ProviderConfigs,
   type TogetherProviderConfig,
 } from "./config.js";
@@ -28,6 +28,7 @@ import { CURSOR_ERRORS, type CursorErrorCode } from "./cursor-errors.js";
 import { cursorBilling, cursorBillingState } from "./cursor-models.js";
 import { readCursorCommandOutput, readCursorModels, type CursorRunner } from "./cursor-runner.js";
 import { readCursorSignIn, type CursorSignIn } from "./cursor-sign-in.js";
+import { GEMINI_ROUTE_REMOVED_TEXT } from "./provider-opt-in.js";
 
 // ---------------------------------------------------------------------------
 // Per-provider auth inspection: neutral row types
@@ -428,7 +429,7 @@ export const runDoctor = async (
   const { table, rejectedAliases, shadowedAliases, danglingAliases } = buildRoutingTable(MODEL_REGISTRY, aliases, { cursorFamilies: true });
 
   // Alias table — shows effective alias → canonical mapping for the current config.
-  const aliasLines = formatModelsReport({ registry: MODEL_REGISTRY, aliasesByProvider: aliases });
+  const aliasLines = formatModelsReport({ registry: MODEL_REGISTRY, aliasesByProvider: aliases, isRemoved: isRemovedProvider });
   for (const line of aliasLines) {
     io.write(`    ${line}`);
   }
@@ -523,7 +524,14 @@ export const runDoctor = async (
     const optedIn = configuredProviderIds.has(id) || (redirects.ok &&
       redirects.value.rules.some(rule => redirectTargets(rule).some(target => target.provider === id)));
     switch (inspection.kind) {
-      case "removed": return { lines: [row(`${id} auth:`, pc.dim("removed"))], failed: false, credentialUsable: false };
+      case "removed": {
+        const lines = [row(`${id} auth:`, pc.dim("removed"))];
+        const keys = id === "gemini" ? config.ignoredGeminiKeys : undefined;
+        if (keys !== undefined) {
+          lines.push(row("gemini config:", `ignored keys: ${keys.map(key => `providers.gemini.${key}`).join(", ")}`));
+        }
+        return { lines, failed: false, credentialUsable: false };
+      }
       case "not-opted-in": return {
         lines: [row(`${id} auth:`, pc.dim("not turned on") +
           ` (add a "providers.${id}" block to the user configuration or to a file selected with SUBSWITCH_CONFIG)`)],
@@ -671,7 +679,7 @@ export const runDoctor = async (
   const cursor = config.providers.cursor;
   const namedSources = new Set(Object.keys(config.modelRedirects).filter(source => !isReservedAnthropicName(source)));
   // Auto mode is not credential evidence. Text doctor leaves its sign-in check to the request path.
-  const autoProviders = new Set((["gemini", "kimi", "cursor"] as const)
+  const autoProviders = new Set((["kimi", "cursor"] as const)
     .filter(id => providerState(id, config.providers[id]).kind === "auto"));
   const agentFindings = checkAgentModels(fileTexts, table, providersWithCredentials,
     cursor.optedIn && cursor.allowPaidModels, MODEL_REGISTRY, keyRequiredProviders, namedSources, autoProviders);
@@ -714,6 +722,10 @@ export const runDoctor = async (
         io.write(
           row(label, `${tag} ${where} resolves to "${finding.canonical}" but its provider is not configured`),
         );
+        break;
+
+      case "provider_removed":
+        io.write(row(label, `${tag} ${quotedLabel(finding.file)}: model ${quotedLabel(finding.model)}. ${GEMINI_ROUTE_REMOVED_TEXT}`));
         break;
 
       case "provider_auto": {

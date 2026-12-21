@@ -246,15 +246,44 @@ it("fails an opted-in Cursor check without a prepared runner and does not probe 
 });
 
 it("reports the Gemini route as removed with no provider URL or sign-in hint", async () => {
-  for (const gemini of [undefined, {}, { enabled: true }, { enabled: false }]) {
+  const cases = [
+    { gemini: undefined, ignored: [] },
+    { gemini: {}, ignored: [] },
+    { gemini: { enabled: true }, ignored: ["  gemini config:      ignored keys: providers.gemini.enabled"] },
+    { gemini: { enabled: false }, ignored: ["  gemini config:      ignored keys: providers.gemini.enabled"] },
+  ];
+  for (const { gemini, ignored } of cases) {
     const loaded = loadConfig({ configPath: "fixture", env: {}, globalConfigPath: false,
       readFile: () => JSON.stringify({ providers: { gemini } }) });
     assert.ok(loaded.ok);
     const lines: string[] = [];
     const { config, configuredProviders } = loaded.value;
-    await runDoctor(config, "fixture", true, allPassIO(lines), configuredProviders);
-    assert.deepEqual(lines.filter(line => /^  gemini\b|^  Gemini user agent:/.test(line)), ["  gemini auth:        removed"]);
+    const code = await runDoctor(config, "fixture", true, allPassIO(lines), configuredProviders);
+    assert.equal(code, 0);
+    assert.deepEqual(lines.filter(line => /^  gemini\b|^  Gemini user agent:/.test(line)), ["  gemini auth:        removed", ...ignored]);
   }
+});
+
+it("lists only the Gemini keys in the config file as ignored", async () => {
+  const gemini = { signatureCache: { maxEntries: 4 }, baseUrl: "https://example.invalid" };
+  const loaded = loadConfig({ configPath: "fixture", env: {}, globalConfigPath: false,
+    readFile: () => JSON.stringify({ providers: { gemini } }) });
+  assert.ok(loaded.ok);
+  const lines: string[] = [];
+  const { config, configuredProviders } = loaded.value;
+  await runDoctor(config, "fixture", true, allPassIO(lines), configuredProviders);
+
+  assert.deepEqual(lines.filter(line => line.startsWith("  gemini config:")), [
+    "  gemini config:      ignored keys: providers.gemini.signatureCache, providers.gemini.baseUrl",
+  ]);
+  assert.doesNotMatch(lines.join("\n"), /example\.invalid/);
+});
+
+it("marks Gemini aliases as removed in the model table", async () => {
+  const lines: string[] = [];
+  await runDoctor(defaultConfig(), "fixture", true, allPassIO(lines));
+
+  assert.match(lines.join("\n"), /^\s*neon\s+→\s+gemini-4-neon\s+gemini\s+gen:\S*\s+removed\s+\(derived\)$/m);
 });
 
 const failingProbeIO = (lines: string[]) => ({
@@ -654,6 +683,20 @@ describe("runDoctor — model redirects", () => {
 });
 
 describe("runDoctor — agent model scan", () => {
+  it("fails a Gemini pin with the removed notice", async () => {
+    const lines: string[] = [];
+    const code = await runDoctor(defaultConfig(), "fixture", true, {
+      ...allPassIO(lines),
+      listAgentFiles: async () => ["/project/.claude/agents/worker.md"],
+      readTextFile: async () => "---\nmodel: neon\n---\n",
+    });
+
+    assert.deepEqual({ code, agentRows: lines.filter(line => line.startsWith("  agent model:")) }, {
+      code: 1,
+      agentRows: ['  agent model:        FAIL "/project/.claude/agents/worker.md": model "neon". The Gemini route was removed. Subswitch no longer sends the agy sign-in.'],
+    });
+  });
+
   it("reports a Kimi auto pin on one info row and exits zero", async () => {
     const lines: string[] = [];
     const code = await runDoctor(defaultConfig(), "/path/subswitch.config.json", true, {
