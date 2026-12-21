@@ -109,6 +109,28 @@ it("keeps Kimi thinking on the server under the conversation key and the first t
   assert.deepEqual(warnings, []);
 });
 
+it("omits empty thought and signature fragments from the replay draft", async () => {
+  const thought = "replay thought fixture";
+  const signature = "replay signature fixture";
+  const fragmentCounts = new Map<string, number>();
+  const join = Array.prototype.join;
+  // The joined text cannot show whether the draft kept empty fragments.
+  Array.prototype.join = function (this: readonly unknown[], separator?: string) {
+    const text = join.call(this, separator);
+    if (separator === "" && (text === thought || text === signature)) fragmentCounts.set(text, this.length);
+    return text;
+  };
+
+  const { warnings } = await translate([messageStart, ...thinkingBlock(0, thought, signature).slice(0, -1),
+    { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "" } },
+    { type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: "" } },
+    { type: "content_block_stop", index: 0 }, ...toolBlock(1, "toolu_kimi_1"), ...finish("tool_use")])
+    .finally(() => { Array.prototype.join = join; });
+
+  assert.deepEqual(fragmentCounts, new Map([[thought, 1], [signature, 1]]));
+  assert.deepEqual(warnings, []);
+});
+
 it("keeps no thinking for a turn without a tool call or without a conversation key", async () => {
   const textTurn = [messageStart, ...thinkingBlock(0, "kimi thought fixture", "KIMI-SIGNATURE-FIXTURE"), ...textBlock(1, "done"), ...finish("end_turn")];
   assert.deepEqual((await translate(textTurn)).puts, []);

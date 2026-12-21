@@ -88,9 +88,9 @@ export const createKimiSseTranslator = (options: KimiStreamOptions) => {
   const warnings = new Set<KimiStreamWarning>();
   let thinkingBytes = 0;
 
-  /** Count a fragment. Drop the full replay if the turn exceeds its byte limit. */
+  /** Count a nonempty fragment. Drop the full replay if the turn exceeds its byte limit. */
   const countThinkingBytes = (fragment: string): boolean => {
-    if (thinkingBytes > maxTurnBytes) return false;
+    if (fragment === "" || thinkingBytes > maxTurnBytes) return false;
     thinkingBytes += Buffer.byteLength(fragment);
     if (thinkingBytes > maxTurnBytes) {
       thinking.length = 0;
