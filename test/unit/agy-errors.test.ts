@@ -45,3 +45,25 @@ it("defines hard limits for the ACP, MCP, tool, and retry boundaries", () => {
     startRetryDelayMs: 30_000,
   });
 });
+
+it("pins the fixed status, type and text for each limit error", () => {
+  const rows = [
+    ["start_timeout", 504, "api_error", "Subswitch timed out before agy was ready."],
+    ["turn_timeout", 504, "api_error", "The agy turn reached its time limit."],
+    ["stream_idle", 504, "api_error", "agy did not send an update before the stream idle limit."],
+    ["result_not_used", 400, "invalid_request_error", "The agy conversation can not use this tool result. Send a new message."],
+    ["process_cap", 429, "rate_limit_error", "Subswitch has reached the limit for live agy processes."],
+    ["busy", 429, "rate_limit_error", "Subswitch has reached the limit for active agy prompts."],
+    ["conversation_busy", 429, "rate_limit_error", "This agy conversation already has a request in progress."],
+    ["conversation_cap", 429, "rate_limit_error", "Subswitch has reached the limit for agy conversations."],
+    ["too_many_tool_calls", 502, "api_error", "The agy turn reached its limit for held tool calls."],
+    ["prompt_too_large", 413, "request_too_large", "The prompt exceeds the agy prompt size limit."],
+    ["tool_result_too_large", 413, "request_too_large", "A tool result exceeds the agy tool result size limit."],
+    ["acp_protocol", 502, "api_error", "agy did not send a valid ACP reply within the limits."],
+    ["start_failed", 503, "api_error", "Subswitch could not start agy. Subswitch can try again after 30 seconds."],
+    ["relay_shutting_down", 503, "api_error", "The relay will stop."],
+  ] as const;
+  for (const [code, status, type, text] of rows) {
+    assert.partialDeepStrictEqual(AGY_ERRORS[code], { status, type, text, headers: { "x-should-retry": "false" } }, code);
+  }
+});

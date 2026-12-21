@@ -5,6 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { mkdtemp, mkdir, writeFile, rm, realpath } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
+import { prepareAgyWorkspaces } from "../../src/agy-workspace.js";
 import { listenServer } from "../../src/server.js";
 import {
   probeSubswitch,
@@ -284,6 +285,20 @@ for (const [fault, expected] of [
     assert.deepEqual(calls, expected);
   });
 }
+
+it("reports the missing agy hook and does not check the version", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "subswitch-doctor-agy-"));
+  t.after(() => rm(dir, { recursive: true }));
+  const { deps, calls } = agyDoctor();
+  const loaded = loadConfig({ configPath: "fixture", env: {}, readFile: () => '{"providers":{"agy":{}}}' });
+  assert.ok(loaded.ok);
+  const { config, configuredProviders } = loaded.value;
+  const lines: string[] = [];
+  const agy = { ...deps, prepareWorkspaces: () => prepareAgyWorkspaces(dir, 12345, { entryPath: join(dir, "missing-hook.js") }) };
+  assert.equal(await runDoctor(config, "fixture", true, { ...allPassIO(lines), agy }, configuredProviders), 1);
+  assert.match(lines.join("\n"), /^  agy start self-check:\s+FAIL \([^\n]*hook_path_unsafe/m);
+  assert.deepEqual(calls, ["layout"]);
+});
 
 for (const [providers, enabled] of [[{}, false], [{ agy: { enabled: false } }, false], [{ agy: {} }, true]] as const) {
   it(`reports an agy pin against the declared route: ${JSON.stringify(providers)}`, async () => {

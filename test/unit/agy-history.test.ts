@@ -81,3 +81,16 @@ for (const [fields, expected] of [
     assert.deepEqual(parseAgyRequest(request([user("hi")], fields)), { ok: false, error: expected });
   });
 }
+
+it("renders a completed agy tool pair before the last assistant turn", () => {
+  const id = `toolu_agy_${"a".repeat(32)}`;
+  const history = value(readAgyHistory([
+    user("read"), { role: "assistant", content: [{ type: "tool_use", id, name: "Read", input: {} }] },
+    user([{ ...toolResult("file"), tool_use_id: id }]), { role: "assistant", content: "done" }, user("next"),
+  ]));
+  assert.deepEqual(value(renderAgyHistory(undefined, history, 4096)).split("\n").slice(2, 5), [
+    `{"role":"assistant","type":"tool_use","id":"${id}","name":"Read","input":{}}`,
+    `{"role":"user","type":"tool_result","tool_use_id":"${id}","is_error":false,"content":"file"}`,
+    '{"role":"assistant","type":"text","text":"done"}',
+  ]);
+});

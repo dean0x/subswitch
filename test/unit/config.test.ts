@@ -171,6 +171,12 @@ describe("agy opt-in", () => {
     });
   }
 
+  it("uses the configured agy hold deadline independently of the turn deadline", () => {
+    const loaded = loadAgy({ holdTimeoutMs: 160, requestTimeoutMs: 1200 });
+    assert.ok(loaded.ok);
+    assert.partialDeepStrictEqual(loaded.value.config.providers.agy, { holdTimeoutMs: 160, requestTimeoutMs: 1200 });
+  });
+
   it("refuses unknown keys in a trusted agy block", () => {
     const loaded = loadConfig({ configPath: "/fixture/config.json", env: {},
       readFile: () => JSON.stringify({ providers: { agy: { extra: true } } }) });
