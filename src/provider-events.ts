@@ -1,5 +1,7 @@
 import type { ProviderId } from "./models.js";
 
+type EventScope = ProviderId | "claude" | "openai" | "anthropic" | "ollama";
+
 /**
  * Log event names for one provider leg, derived from that provider's id.
  *
@@ -22,7 +24,7 @@ import type { ProviderId } from "./models.js";
  * `FIELD_KEYS` in `logger.ts` is a different axis and is deliberately untouched: it
  * bounds which *fields* may be logged. Nothing here adds or widens a field.
  */
-export interface ProviderEvents<P extends ProviderId | "claude" | "openai" | "anthropic"> {
+export interface ProviderEvents<P extends EventScope> {
   /** A request the translator could only partially represent. */
   readonly translateWarning: `${P}_translate_warning`;
   /** Reasoning effort was forwarded to the upstream. */
@@ -128,7 +130,7 @@ export interface ProviderEvents<P extends ProviderId | "claude" | "openai" | "an
  * Callers hold the returned record for the life of the handler or translator rather
  * than re-deriving per chunk, so the hot streaming path does no string work.
  */
-const scopedEvents = <P extends ProviderId | "claude" | "openai" | "anthropic">(providerId: P): ProviderEvents<P> => ({
+const scopedEvents = <P extends EventScope>(providerId: P): ProviderEvents<P> => ({
   translateWarning: `${providerId}_translate_warning`,
   effortApplied: `${providerId}_effort_applied`,
   upstream401Refreshing: `${providerId}_upstream_401_refreshing`,
@@ -218,3 +220,34 @@ export const CURSOR_EVENTS = {
   documentUnsupported: "cursor_document_unsupported",
   relayShuttingDown: "cursor_relay_shutting_down",
 } as const satisfies Readonly<Record<string, `cursor_${string}`>>;
+
+export const OLLAMA_EVENTS = {
+  ...scopedEvents("ollama"),
+  unreadModel: "ollama_unread_model",
+  requestRejected: "ollama_request_rejected",
+  notInstalled: "ollama_not_installed",
+  versionUnsupported: "ollama_version_unsupported",
+  serverUnrecognized: "ollama_server_unrecognized",
+  ownerRefused: "ollama_owner_refused",
+  listenerExposed: "ollama_listener_exposed",
+  ownerUnverified: "ollama_owner_unverified",
+  startFailed: "ollama_start_failed",
+  startTimeout: "ollama_start_timeout",
+  unreachable: "ollama_unreachable",
+  modelNotFound: "ollama_model_not_found",
+  modelPending: "ollama_model_pending",
+  modelChanged: "ollama_model_changed",
+  modelUnsupported: "ollama_model_unsupported",
+  modelUnverified: "ollama_model_unverified",
+  cloudRefused: "ollama_cloud_refused",
+  promptTooLong: "ollama_prompt_too_long",
+  modelTooLarge: "ollama_model_too_large",
+  requestRefused: "ollama_request_refused",
+  busy: "ollama_busy",
+  replyInvalid: "ollama_reply_invalid",
+  timeout: "ollama_timeout",
+  fieldDropped: "ollama_field_dropped",
+} as const satisfies Readonly<Record<string, `ollama_${string}`>>;
+
+export const OLLAMA_FIELD_DROP_CODES = ["tool_choice_none", "budget_tokens", "context_management"] as const;
+export type OllamaFieldDropCode = (typeof OLLAMA_FIELD_DROP_CODES)[number];

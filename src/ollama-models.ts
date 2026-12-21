@@ -91,6 +91,8 @@ const chatChunk = z.strictObject({
 // The source record verifies identical shapes for v0.40.23, v0.40.24 and v0.40.25.
 const VERIFIED_REPLIES = {
   version: ollamaVersionReplySchema, tags: ollamaTagsReplySchema, tagsRow, tagsRunner, show: showReply, chat: chatChunk,
+  // S0-D D6.3: compact JSON with one key. The forwarded error envelope is not a local error.
+  localError: /^\{"error":("(?:[^"\\]|\\.)*")\}$/,
 } as const;
 
 export type OllamaRunnerKind = "llama-shift" | "llama-no-shift" | "mlx" | "go";

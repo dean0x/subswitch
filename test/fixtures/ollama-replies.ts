@@ -33,3 +33,29 @@ export const ollamaShowReply = {
 
 // Ollama v0.40.25 server/routes.go:1934-1941; server/show_manifest.go:28-29.
 export const ollamaShowForbidden = '{"error":"ollama cloud is disabled: remote model details are unavailable"}';
+
+// S0 runner reply record. The three supported tags have the same body forms.
+const chatErrors = [
+  { kind: "llama-shift", status: 400, code: "prompt_too_long",
+    body: '{"error":"the prompt is longer than the context length currently available to the model; shorten the prompt, adjust the context length in settings, or use a model with a longer context length"}' },
+  { kind: "llama-no-shift", status: 400, code: "prompt_too_long",
+    body: '{"error":"request (65536 tokens) exceeds the available context size (65536 tokens), try increasing it"}' },
+  { kind: "mlx", status: 400, code: "prompt_too_long",
+    body: '{"error":"input length (65537 tokens) exceeds the model\'s maximum context length (65536 tokens)"}' },
+  { kind: "llama-shift", status: 500, code: "model_too_large",
+    body: '{"error":"llama-server reported out-of-memory during startup: sample stderr\\nmore stderr"}' },
+  { kind: "llama-no-shift", status: 500, code: "model_too_large",
+    body: '{"error":"llama-server process has terminated: exit status 1: sample stderr"}' },
+  { kind: "llama-no-shift", status: 500, code: "model_too_large",
+    body: '{"error":"llama-server startup failed after projector CPU offload retry: sample stderr"}' },
+  { kind: "llama-shift", status: 500, code: "model_too_large",
+    body: '{"error":"timed out waiting for llama-server to start - sample stderr"}' },
+  { kind: "mlx", status: 500, code: "model_too_large",
+    body: '{"error":"model requires 80.1 GiB but only 64 GiB are available (after 1 MiB overhead)"}' },
+] as const;
+
+export const ollamaChatErrorReplies = {
+  "0.40.23": chatErrors,
+  "0.40.24": chatErrors,
+  "0.40.25": chatErrors,
+} as const;
