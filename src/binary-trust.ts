@@ -5,12 +5,19 @@ import { err, ok, type Result } from "./result.js";
 const MAX_BINARY_PARENT_DEPTH = 1024;
 const MAX_SYMLINKS = 40;
 const APP_BUNDLE_SUFFIX = ".app";
+const MAC_ADMIN_GID = 80;
+const HOMEBREW_CELLARS: readonly string[] = ["/opt/homebrew/Cellar", "/usr/local/Cellar"];
 type BinaryStat = Pick<Stats, "isFile" | "isDirectory" | "uid" | "mode"> & Partial<Pick<Stats, "gid">>;
 
 export type BinaryTrustError = "missing_path" | "untrusted_path";
 
 export interface BinaryTrustOptions {
   readonly allowMacApplications?: boolean;
+}
+
+export interface ExecutableTrustOptions {
+  /** Accept the standard macOS Homebrew Cellar folder as a parent. Users in the admin group can write to it. */
+  readonly allowHomebrewCellar?: boolean;
 }
 
 export interface BinaryTrustFs {
@@ -41,8 +48,15 @@ export const isTrustedBinaryFile = (stat: Pick<BinaryStat, "isFile" | "uid" | "m
 const isMissingPath = (cause: unknown): boolean =>
   cause instanceof Error && "code" in cause && (cause.code === "ENOENT" || cause.code === "ENOTDIR");
 
-// Cursor permits sticky shared ancestors. App paths permit only the explicit macOS exception.
-type ParentPolicy = "cursor" | BinaryTrustOptions;
+// CLI paths permit sticky shared ancestors. Each macOS exception applies only to the policy that names it.
+type ParentPolicy = "cli" | "homebrew-cli" | BinaryTrustOptions;
+
+const allowsSharedParent = (parent: string, stat: BinaryStat, fs: BinaryTrustFs, policy: ParentPolicy): boolean => {
+  if (typeof policy === "string" && (stat.mode & 0o1000) !== 0) return true;
+  if (fs.platform !== "darwin" || stat.gid !== MAC_ADMIN_GID || (stat.mode & 0o7777) !== 0o775) return false;
+  if (typeof policy === "string") return policy === "homebrew-cli" && HOMEBREW_CELLARS.includes(parent);
+  return policy.allowMacApplications === true && parent === "/Applications" && stat.uid === 0;
+};
 
 const checkBinaryParents = (
   directory: string, fs: BinaryTrustFs, uid: number, policy: ParentPolicy,
@@ -51,12 +65,7 @@ const checkBinaryParents = (
   for (let depth = 0; depth < MAX_BINARY_PARENT_DEPTH; depth++) {
     const stat = fs.lstat(parent);
     if (!stat.isDirectory() || !ownedByUserOrRoot(stat, uid)) return false;
-    if (sharedWrite(stat)) {
-      const allowed = policy === "cursor" ? (stat.mode & 0o1000) !== 0 :
-        policy.allowMacApplications === true && fs.platform === "darwin" && parent === "/Applications" &&
-        stat.uid === 0 && stat.gid === 80 && (stat.mode & 0o7777) === 0o775;
-      if (!allowed) return false;
-    }
+    if (sharedWrite(stat) && !allowsSharedParent(parent, stat, fs, policy)) return false;
     const next = dirname(parent);
     if (next === parent) return true;
     parent = next;
@@ -95,12 +104,14 @@ const checkExecutable = (
   return result.ok ? result : err("untrusted_path");
 };
 
-export const resolveTrustedExecutable = (candidate: string, fs: BinaryTrustFs): Result<string, BinaryTrustError> =>
-  checkFile(candidate, fs, "cursor", true);
+export const resolveTrustedExecutable = (
+  candidate: string, fs: BinaryTrustFs, options: ExecutableTrustOptions = {},
+): Result<string, BinaryTrustError> =>
+  checkFile(candidate, fs, options.allowHomebrewCellar === true ? "homebrew-cli" : "cli", true);
 
 /** Check a file that another program reads. It does not have to be executable. */
 export const resolveTrustedFile = (candidate: string, fs: BinaryTrustFs): Result<string, BinaryTrustError> =>
-  checkFile(candidate, fs, "cursor", false);
+  checkFile(candidate, fs, "cli", false);
 
 // Check each launch path link and its parents, not just the final path.
 const checkAppLinks = (

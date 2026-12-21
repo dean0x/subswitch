@@ -94,6 +94,25 @@ it("refuses unsafe hook parents and a state path that cannot be a hook argument"
   assert.deepEqual(await readdir(spaced), []);
 });
 
+for (const [target, accepted] of [["node", true], ["entry", false]] as const) {
+  it(`${accepted ? "accepts" : "refuses"} a Homebrew Cellar path for the ${target} file`, async (t) => {
+    const root = await rootFor(t);
+    const real = "/opt/homebrew/Cellar/node/24.8.0/bin/node";
+    const options = accepted ? deps(entry, real) : deps(real);
+    const fs = options.fileFs;
+    assert.ok(fs);
+    const prepared = await prepareAgyWorkspaces(root, port, { ...options, fileFs: { ...fs, platform: "darwin",
+      lstat: (path) => path === "/opt/homebrew/Cellar" ? { ...fs.lstat(path), gid: 80, mode: 0o775 } : fs.lstat(path) } });
+    if (!accepted) return assert.deepEqual(prepared, refusal("hook_path_unsafe"));
+    assert.ok(prepared.ok);
+    const created = await prepared.value.create();
+    assert.ok(created.ok);
+    cleanupFirst(t, () => prepared.value.remove(created.value));
+    assert.match(await readFile(join(created.value.cwd, ".agents", "hooks.json"), "utf8"), new RegExp(`'${real}'`));
+    assert.ok((await prepared.value.check(created.value)).ok);
+  });
+}
+
 it("refuses each unsafe value in each argument of the documented hook command", async (t) => {
   const prepared = await prepareAgyWorkspaces(await rootFor(t), port, deps());
   assert.ok(prepared.ok);

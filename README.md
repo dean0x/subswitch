@@ -1061,8 +1061,8 @@ Login checks the installed executable and version, then updates the Subswitch co
 Use a supported native install of `agy` 1.6.1 or later. Subswitch does not start unverified layouts.
 Run `subswitch doctor` with the same Node install as the relay.
 If it reports `hook_path_unsafe`, check the paths to Node, Subswitch and the private state folder.
-Spaces in these paths can prevent startup. Some Homebrew installs also fail the parent folder checks.
-Use a Node install that passes these checks.
+Spaces in these paths can prevent startup. Node from Homebrew works.
+The route does not start if Subswitch itself is in the global npm folder of Homebrew, such as `/opt/homebrew/lib/node_modules`.
 If `agy` reports the ACP sign-in error during a turn, the route returns `agy_not_signed_in`.
 If `agy` reports the failure in another form, the route can return `agy_error` instead.
 To turn the route off, remove `providers.agy` from your Subswitch config or set its `enabled` field to `false`.

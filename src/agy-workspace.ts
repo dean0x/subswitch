@@ -17,9 +17,12 @@ const MAX_SWEEP_ENTRIES = 8192;
 const BASE32 = "abcdefghijklmnopqrstuvwxyz234567";
 const ENTRY = fileURLToPath(new URL("./agy-deny-hook.js", import.meta.url));
 const liveFileFs: BinaryTrustFs = {
-  uid: process.getuid?.(), realpath: realpathSync, lstat: lstatSync,
+  uid: process.getuid?.(), platform: process.platform, realpath: realpathSync, lstat: lstatSync,
   checkExecutable: (path) => accessSync(path, constants.X_OK),
 };
+
+const resolveTrustedNode = (nodePath: string, fs: BinaryTrustFs) =>
+  resolveTrustedExecutable(nodePath, fs, { allowHomebrewCellar: true });
 
 export interface AgyWorkspaceOptions {
   readonly entryPath?: string;
@@ -144,11 +147,11 @@ export const prepareAgyWorkspaces = async (
   const fs = options.fileFs ?? liveFileFs;
   const nodePath = options.nodePath ?? process.execPath;
   const entryPath = options.entryPath ?? ENTRY;
-  const node = resolveTrustedExecutable(nodePath, fs);
+  const node = resolveTrustedNode(nodePath, fs);
   const entry = resolveTrustedFile(entryPath, fs);
   if (!node.ok || !entry.ok || !safeArg(node.value) || !safeArg(entry.value)) return refuse("hook_path_unsafe");
   const hookFilesTrusted = (): boolean => {
-    const currentNode = resolveTrustedExecutable(nodePath, fs);
+    const currentNode = resolveTrustedNode(nodePath, fs);
     const currentEntry = resolveTrustedFile(entryPath, fs);
     return currentNode.ok && currentNode.value === node.value && currentEntry.ok && currentEntry.value === entry.value;
   };
