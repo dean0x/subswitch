@@ -30,6 +30,11 @@ it("does not apply a recorded error pattern to another runner, version or status
       if (commonLoad && (other === "llama-shift" || other === "llama-no-shift")) continue;
       assert.equal(classifyOllamaUpstreamError(status, body, version, other), fallback, `${other} ${body}`);
     }
+    if (status === 400) {
+      assert.equal(classifyOllamaUpstreamError(500, body, version, kind), "server_error", body);
+    } else {
+      assert.equal(classifyOllamaUpstreamError(400, body, version, kind), "request_refused", body);
+    }
     assert.equal(classifyOllamaUpstreamError(503, body, version, kind), "busy");
   }
   assert.equal(classifyOllamaUpstreamError(400, '{"error":"the input length exceeds the context length"}', version, "llama-shift"), "request_refused");
