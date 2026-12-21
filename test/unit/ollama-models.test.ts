@@ -182,10 +182,20 @@ it("refuses an absent explicit runner or one that disagrees with the runner kind
 });
 
 it("refuses otherwise identical evidence from a gap or a newer version", () => {
-  for (const serverVersion of ["0.40.25-rc1", "0.40.26"]) {
-    for (const { kind } of runnerReplies) {
-      const candidate = { ...evidence, runnerKind: kind, key: { ...evidence.key, serverVersion } };
-      assert.deepEqual(ollamaModelRoutability(candidate), { ok: false, error: "runner_unproven" }, serverVersion);
+  for (const { kind } of runnerReplies) {
+    const candidate: OllamaModelEvidence = {
+      ...evidence,
+      runner: kind === "mlx" ? "mlx" : "llamacpp",
+      runnerKind: kind,
+      key: { ...evidence.key, serverVersion: "0.40.25" },
+    };
+    assert.ok(ollamaModelRoutability(candidate).ok, `${kind} ${candidate.key.serverVersion}`);
+    for (const serverVersion of ["0.40.25-rc1", "0.40.26"]) {
+      assert.deepEqual(
+        ollamaModelRoutability({ ...candidate, key: { ...candidate.key, serverVersion } }),
+        { ok: false, error: "runner_unproven" },
+        `${kind} ${serverVersion}`,
+      );
     }
   }
 });
