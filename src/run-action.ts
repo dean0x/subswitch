@@ -3,26 +3,22 @@ import { basename } from "node:path";
 import { randomUUID } from "node:crypto";
 import { buildDeps, createProxyServer, listenServer } from "./server.js";
 import type { Config } from "./config.js";
-import { TOGETHER_API_KEY_ENV } from "./together-auth.js";
+import { KEY_PROVIDER_IDS, PROVIDER_KEY_SPECS } from "./api-key-specs.js";
 import { readActionControl } from "./routing/action-control.js";
 import {
   RoutingError,
   type OriginatingClient,
 } from "./routing/routing-types.js";
 
-/**
- * Copy the parent env for the native child without the Together key. Windows
- * matches env names in any letter case, so drop every case form of the name.
- *
- * @internal Exported for unit testing only.
- */
+const providerKeyEnvNames = new Set(KEY_PROVIDER_IDS.map(id => PROVIDER_KEY_SPECS[id].envName.toUpperCase()));
+
+/** Copy the parent env for the native child. Omit all forms of each provider key name. */
 export function childEnvWithoutTogetherKey(
   parent: Readonly<NodeJS.ProcessEnv>,
 ): NodeJS.ProcessEnv {
   const env = { ...parent };
   for (const name of Object.keys(env)) {
-    if (name.toUpperCase() === TOGETHER_API_KEY_ENV)
-      Reflect.deleteProperty(env, name);
+    if (providerKeyEnvNames.has(name.toUpperCase())) Reflect.deleteProperty(env, name);
   }
   return env;
 }

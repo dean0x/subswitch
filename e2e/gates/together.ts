@@ -18,7 +18,7 @@ import { fileURLToPath } from "node:url";
 import { loadConfig, TOGETHER_DEFAULT_HOST } from "../../src/config.js";
 import { err, ok, type Result } from "../../src/result.js";
 import { childEnvWithoutTogetherKey } from "../../src/run-action.js";
-import { buildDeps, createProxyServer, listenServer, liveTogetherKeyReaderDeps } from "../../src/server.js";
+import { buildDeps, createProxyServer, listenServer, liveApiKeyReaderDeps } from "../../src/server.js";
 import { createTogetherKeyReader, type TogetherKeyReaderDeps } from "../../src/together-auth.js";
 import { TOGETHER_MODELS, type TogetherModel } from "../../src/together-models.js";
 import { CredentialUnavailable, probeHeaders } from "./credentials.js";
@@ -766,7 +766,7 @@ export const runProbe = async (seams: ProbeSeams): Promise<number> => {
 };
 
 if (process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  process.exitCode = await runProbe({ env: process.env, keyReader: liveTogetherKeyReaderDeps(),
+  process.exitCode = await runProbe({ env: process.env, keyReader: liveApiKeyReaderDeps().together,
     upstream: `https://${TOGETHER_DEFAULT_HOST}`, print: (line) => { process.stdout.write(`${line}\n`); } })
     .catch(() => {
       process.stdout.write(`${refusal("probe_failed")}\n`);

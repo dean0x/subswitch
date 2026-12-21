@@ -6,7 +6,8 @@ import { isDeepStrictEqual } from "node:util";
 import { createColors } from "picocolors";
 import { formatRedirectRule } from "./cli-report.js";
 import {
-  aliasesByProvider, codexCredentialFor, isRemovedProvider, kimiCredentialFor, providerConfigFor, providerState, withCredential, PROJECT_ALIAS_REJECTED,
+  aliasesByProvider, codexCredentialFor, credentialKeyProvider, directProviderState, isRemovedProvider, kimiCredentialFor,
+  providerConfigFor, withCredential, PROJECT_ALIAS_REJECTED,
   type CodexProviderConfig, type Config, type CredentialKindTable, type CursorProviderConfig, type KimiProviderConfig, type ProviderConfigs,
   type TogetherProviderConfig,
 } from "./config.js";
@@ -18,7 +19,9 @@ import { requestLoopbackHealth } from "./relay-record.js";
 import { aliasShadowDetail, MODEL_REGISTRY, buildRoutingTable, formatModelsReport, isReservedAnthropicName, PROVIDER_IDS, type ProviderId } from "./models.js";
 import { CONTROL_CHARS } from "./logger.js";
 import { err, ok, type Result } from "./result.js";
-import { createTogetherKeyReader, togetherKeyHintFor, type TogetherKeyReaderDeps } from "./together-auth.js";
+import { apiKeyHintFor, type ApiKeyReaderDeps } from "./api-key-reader.js";
+import type { KeyProvider, KeyProviderId } from "./api-key-specs.js";
+import { createTogetherKeyReader } from "./together-auth.js";
 import { checkAgentModels } from "./agent-scan.js";
 import { redactCredentials } from "./errors.js";
 import { kimiErrorCodeOf, toKimiProxyError, type KimiErrorCode } from "./kimi-errors.js";
@@ -120,9 +123,14 @@ const inspectCodexAuth = async (slice: CodexProviderConfig, io: DoctorIO): Promi
   };
 };
 
+const keyReaderIo = (io: DoctorIO): { readonly [K in KeyProviderId]: ApiKeyReaderDeps | undefined } => ({
+  together: io.togetherKeyReader,
+});
+
 const inspectTogetherKey = async (_slice: TogetherProviderConfig, io: DoctorIO): Promise<DoctorAuthInspection> => {
-  if (io.togetherKeyReader === undefined) return { kind: "api-key", key: { kind: "missing" } };
-  const result = await createTogetherKeyReader(io.togetherKeyReader).readKey(new AbortController().signal);
+  const deps = keyReaderIo(io).together;
+  if (deps === undefined) return { kind: "api-key", key: { kind: "missing" } };
+  const result = await createTogetherKeyReader(deps).readKey(new AbortController().signal);
   return { kind: "api-key", key: result.ok ? { kind: "present", source: result.value.source } : { kind: result.error } };
 };
 
@@ -342,7 +350,7 @@ export const makeLiveReadTextFile = (): DoctorIO["readTextFile"] => async (path)
 export interface DoctorIO {
   readonly write: (line: string) => void;
   readonly readAuthFile: (path: string) => Promise<string>;
-  readonly togetherKeyReader?: TogetherKeyReaderDeps;
+  readonly togetherKeyReader?: ApiKeyReaderDeps;
   /** The Kimi store maker and the clock. Doctor gets no fetch, so it can not renew a sign-in. */
   readonly kimiStore?: Pick<KimiStoreDeps, "openStore" | "now">;
   /** One registered runner for the three neutral-folder commands. */
@@ -501,15 +509,16 @@ export const runDoctor = async (
   };
 
   const apiKeyCheck = (
-    id: ProviderId, { key }: Extract<DoctorAuthInspection, { kind: "api-key" }>, optedIn: boolean,
+    keyProvider: KeyProvider, { key }: Extract<DoctorAuthInspection, { kind: "api-key" }>, optedIn: boolean,
   ): ProviderCheck => {
+    const { id, spec } = keyProvider;
     // Name the key source only, never the value.
     if (key.kind === "present") {
       return { lines: [row(`${id} auth:`, passStr(`OK (${key.source})`))], failed: false, credentialUsable: true };
     }
     const status = optedIn ? failStr("UNAVAILABLE") : pc.dim("unconfigured");
     const reason = key.kind === "malformed" ? " (key is malformed)" : "";
-    const hint = togetherKeyHintFor(io.togetherKeyReader?.platform ?? process.platform);
+    const hint = apiKeyHintFor(spec, keyReaderIo(io)[id]?.platform ?? process.platform);
     return { lines: [row(`${id} auth:`, `${status}${reason} (${hint})`)], failed: optedIn, credentialUsable: false };
   };
 
@@ -519,7 +528,14 @@ export const runDoctor = async (
   const inspectProvider = <K extends ProviderId>(id: K): Promise<DoctorAuthInspection> =>
     PROVIDER_AUTH_INSPECTORS[id](config.providers[id], io);
 
-  const checkOneProvider = async ({ id }: typeof runtimeProviders[number]): Promise<ProviderCheck> => {
+  const keyTableMismatch = (id: ProviderId): ProviderCheck => ({
+    lines: [row(`${id} auth:`, failStr("UNAVAILABLE (internal key table mismatch)"))],
+    failed: true, credentialUsable: false,
+  });
+
+  const checkOneProvider = async ({ id, credential }: typeof runtimeProviders[number]): Promise<ProviderCheck> => {
+    const keyProvider = credentialKeyProvider(id, credential);
+    if (!keyProvider.ok) return keyTableMismatch(id);
     const inspection = await inspectProvider(id);
     const optedIn = configuredProviderIds.has(id) || (redirects.ok &&
       redirects.value.rules.some(rule => redirectTargets(rule).some(target => target.provider === id)));
@@ -538,7 +554,7 @@ export const runDoctor = async (
         failed: false, credentialUsable: false,
       };
       case "oauth-file": return oauthFileCheck(id, inspection, optedIn);
-      case "api-key": return apiKeyCheck(id, inspection, optedIn);
+      case "api-key": return keyProvider.value === undefined ? keyTableMismatch(id) : apiKeyCheck(keyProvider.value, inspection, optedIn);
       case "cli-signin": {
         const { check: result } = inspection;
         if (!result.ok) return {
@@ -679,8 +695,7 @@ export const runDoctor = async (
   const cursor = config.providers.cursor;
   const namedSources = new Set(Object.keys(config.modelRedirects).filter(source => !isReservedAnthropicName(source)));
   // Auto mode is not credential evidence. Text doctor leaves its sign-in check to the request path.
-  const autoProviders = new Set((["kimi", "cursor"] as const)
-    .filter(id => providerState(id, config.providers[id]).kind === "auto"));
+  const autoProviders = new Set(PROVIDER_IDS.filter(id => directProviderState(config, id).kind === "auto"));
   const agentFindings = checkAgentModels(fileTexts, table, providersWithCredentials,
     cursor.optedIn && cursor.allowPaidModels, MODEL_REGISTRY, keyRequiredProviders, namedSources, autoProviders);
   const findingTags = { fail: failStr("FAIL"), info: pc.dim("info") };

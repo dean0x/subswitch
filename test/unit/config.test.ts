@@ -19,7 +19,9 @@ import {
   renderLegacyKeyEntry,
   detectUnknownProviderKeys,
   aliasesByProvider,
+  directRequestable,
   enumerateDestinations,
+  PROVIDER_ADMISSION,
   isLoopbackHost,
   providerConfigFor,
   providerState,
@@ -29,6 +31,22 @@ import {
   type RoutingDestination,
 } from "../../src/config.js";
 import { buildRoutingTable, MODEL_REGISTRY, PROVIDER_IDS, resolveModel } from "../../src/models.js";
+import { PROVIDER_KEY_SPECS } from "../../src/api-key-specs.js";
+
+it("requires an explicit block for Together alone and marks Gemini removed", () => {
+  assert.deepEqual(PROVIDER_ADMISSION, { codex: "auto", together: "opt-in", kimi: "auto", gemini: "removed", cursor: "auto" });
+});
+
+it("separates direct request eligibility from the configured auth state", () => {
+  const loaded = loadConfig({ configPath: "fixture", env: {}, readFile: () => '{"providers":{"kimi":{"enabled":false}}}' });
+  assert.ok(loaded.ok);
+  const { config } = loaded.value;
+
+  assert.deepEqual(PROVIDER_IDS.map(id => directRequestable(config, id)), [true, false, false, false, true]);
+  const together = providerConfigFor(config, "together");
+  assert.ok(together.kind === "api-key" && together.active);
+  assert.equal(together.keySpec, PROVIDER_KEY_SPECS.together);
+});
 
 it("dispatches a removed credential to its own arm", () => {
   const result = withCredential({ kind: "removed" }, {

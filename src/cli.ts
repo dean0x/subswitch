@@ -9,7 +9,7 @@ import { createColors } from "picocolors";
 import { type Config, type LoadConfigResult, aliasesByProvider, enumerateDestinations, isRemovedProvider, loadConfig, providerState, resolveConfigCandidates, DEFAULT_PORT } from "./config.js";
 import { prepareConfigReload, type ConfigReloadSource, type PreparedConfigReload } from "./config-reload.js";
 import { cursorPolicy, formatServeProviderBanner, formatRedirectBanner, modelProviderRows, modelRedirectRows } from "./cli-report.js";
-import { liveCursorCommandDeps, liveDoctorJsonDeps, liveKimiStoreDeps, liveTogetherKeyReaderDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
+import { liveApiKeyReaderDeps, liveCursorCommandDeps, liveDoctorJsonDeps, liveKimiStoreDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
 import { CURSOR_ERRORS } from "./cursor-errors.js";
 import { CURSOR_MODEL_QUALIFIER, cursorBilling, cursorBillingState } from "./cursor-models.js";
 import { readCursorModels } from "./cursor-runner.js";
@@ -429,7 +429,7 @@ const serve = async (
   const recorder = process.env["SUBSWITCH_LIMIT_RECORDING"] === "0" ? undefined : new LimitRecorder(limitDirectory(effectivePort), relayLog.logger);
   const logger = recorder ? withLimitRecorder(relayLog.logger, recorder) : relayLog.logger;
   const depsResult = buildDeps(effectiveConfig, logger, mode === "launchd"
-    ? { providerDeps: { together: liveTogetherKeyReaderDeps({ HOME: home }) } } : {});
+    ? { liveKeyEnv: { HOME: home } } : {});
   if (!depsResult.ok) {
     fail(depsResult.error);
     return;
@@ -643,7 +643,7 @@ const doctor = async (result: LoadConfigResult, client: Client): Promise<void> =
     {
       write: out,
       readAuthFile: (path) => readFile(path, "utf8"),
-      togetherKeyReader: liveTogetherKeyReaderDeps(),
+      togetherKeyReader: liveApiKeyReaderDeps().together,
       kimiStore: { openStore, now },
       cursorRunner: await prepareCursorCommand(result.config),
       httpGet: makeLiveHttpGet(),

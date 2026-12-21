@@ -1,4 +1,4 @@
-import { aliasesByProvider, enumerateDestinations, isRemovedProvider, providerState, type Config } from "./config.js";
+import { aliasesByProvider, directProviderState, enumerateDestinations, isRemovedProvider, type Config } from "./config.js";
 import { CURSOR_FAMILIES, CURSOR_FAMILY_WINNERS, CURSOR_MODEL_QUALIFIER, cursorBilling, cursorBillingState,
   resolveCursorModelId, type CursorVersion } from "./cursor-models.js";
 import { EFFORTS, type Effort } from "./effort.js";
@@ -108,10 +108,8 @@ export const buildPickerCatalog = (config: Config) => {
     else list.push(entry);
   }
   const providers = enumerateDestinations(config).filter(row => row.routing === "registry").map(({ id }) => {
-    const qualifier = `${id}:`;
-    if (id === "codex") return { id, qualifier, enabled: true };
-    const state = providerState(id, config.providers[id]);
-    return { id, qualifier, enabled: state.requestable,
+    const state = directProviderState(config, id);
+    return { id, qualifier: `${id}:`, enabled: state.requestable,
       ...(state.kind === "removed" ? { state: state.kind } : {}),
       ...(id === "cursor" ? { allowPaidModels: config.providers.cursor.allowPaidModels } : {}) };
   });
