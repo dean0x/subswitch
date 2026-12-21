@@ -343,50 +343,72 @@ interface Holder {
   readonly path: string;
 }
 
+function hasCode(error: unknown, ...codes: readonly string[]): boolean {
+  return error instanceof Error && "code" in error && typeof error.code === "string" && codes.includes(error.code);
+}
+
+/** A process or descriptor that ends during the scan holds no socket. Every other error still rejects. */
+async function unlessEnded<T>(read: Promise<T>): Promise<T | undefined> {
+  try {
+    return await read;
+  } catch (error) {
+    if (hasCode(error, "ENOENT", "ESRCH")) return undefined;
+    throw error;
+  }
+}
+
 async function scanDescriptors(
-  source: LinuxOwnerSource, pid: string, otherUser: boolean, remaining: number, wanted: ReadonlySet<string>, signal: AbortSignal,
+  source: LinuxOwnerSource, pid: string, remaining: number, wanted: ReadonlySet<string>, signal: AbortSignal,
 ): Promise<OwnerResult<{ count: number; matches: ReadonlyMap<string, string> }>> {
   const seen = new Set<string>();
   const matches = new Map<string, string>();
+  let linkRead = false;
   try {
     for await (const fd of source.entries(`/proc/${pid}/fd`)) {
       if (signal.aborted || seen.size >= remaining || decimal(fd) === undefined || seen.has(fd)) return unverified;
       seen.add(fd);
       const path = `/proc/${pid}/fd/${fd}`;
-      const target = await source.link(path);
+      const target = await unlessEnded(source.link(path));
+      if (target === undefined) continue;
+      linkRead = true;
       const inode = /^socket:\[([1-9]\d{0,19})\]$/.exec(target)?.[1];
       if (inode === undefined && (target === "" || target.startsWith("socket:"))) return unverified;
       if (inode !== undefined && wanted.has(inode)) matches.set(inode, path);
     }
   } catch (error) {
-    // Only skip an inaccessible folder, never a failed link or a partial scan.
-    if (!otherUser || seen.size !== 0 || !(error instanceof Error) || !("code" in error) || error.code !== "EACCES") return unverified;
+    // Linux hides the descriptors of some processes, also of the same user (systemd --user, sudo).
+    // A skip can not pass another user's server: the socket tables must name the relay UID, and a readable process must hold each socket.
+    const unreadable = !linkRead && hasCode(error, "EACCES");
+    if (!unreadable && !hasCode(error, "ENOENT", "ESRCH")) return unverified;
+    return ok({ count: seen.size, matches: new Map() });
   }
   return ok({ count: seen.size, matches });
 }
 
-async function scanHolders(source: LinuxOwnerSource, wanted: ReadonlySet<string>, uid: number, signal: AbortSignal): Promise<OwnerResult<ReadonlyMap<string, Holder>>> {
+/** Find the readable processes that hold the wanted sockets. The result can miss a socket. */
+async function scanHolders(source: LinuxOwnerSource, wanted: ReadonlySet<string>, signal: AbortSignal): Promise<OwnerResult<ReadonlyMap<string, Holder>>> {
   const pids = await listPids(source, signal);
   if (!pids.ok || wanted.size > MAX_DESCRIPTORS) return unverified;
   const holders = new Map<string, Holder>();
   // Reserve one recheck per inode inside the same descriptor budget.
   let remaining = MAX_DESCRIPTORS - wanted.size;
   for (const pid of pids.value) {
-    const before = await readIdentity(source, pid, signal);
+    const before = await unlessEnded(readIdentity(source, pid, signal));
+    if (before === undefined) continue;
     if (!before.ok) return before;
-    const scanned = await scanDescriptors(source, pid, !before.value.uids.includes(uid), remaining, wanted, signal);
+    const scanned = await scanDescriptors(source, pid, remaining, wanted, signal);
     if (!scanned.ok) return scanned;
     remaining -= scanned.value.count;
-    const after = await readIdentity(source, pid, signal);
+    if (scanned.value.matches.size === 0) continue;
+    const after = await unlessEnded(readIdentity(source, pid, signal));
+    if (after === undefined) continue;
     if (!after.ok || !sameIdentity(before.value, after.value)) return unverified;
     for (const [inode, path] of scanned.value.matches) {
       if (holders.has(inode)) return unverified;
       holders.set(inode, { pid, identity: before.value, path });
     }
   }
-  const after = await listPids(source, signal);
-  if (!after.ok || pids.value.size !== after.value.size || [...pids.value].some((pid) => !after.value.has(pid))) return unverified;
-  return holders.size === wanted.size ? ok(holders) : refused;
+  return ok(holders);
 }
 
 async function procEvidence(source: LinuxOwnerSource, connection: OllamaOwnerConnection, uid: number, signal: AbortSignal) {
@@ -412,11 +434,14 @@ async function proveLinux(connection: OllamaOwnerConnection, uid: number, source
   const before = await procEvidence(source, connection, uid, signal);
   if (!before.ok) return before;
   const { peer, wanted } = before.value;
-  const holders = await scanHolders(source, new Set(wanted.keys()), uid, signal);
+  const holders = await scanHolders(source, new Set(wanted.keys()), signal);
   if (!holders.ok) return holders;
+  const found = [...holders.value.values()];
+  if (found.some(({ identity }) => identity.uids.some((id) => id !== uid))) return refused;
   const owner = holders.value.get(peer.inode);
-  if (owner === undefined) return unverified;
-  if ([...holders.value.values()].some(({ pid, identity }) => pid !== owner.pid || identity.uids.some((id) => id !== uid))) return refused;
+  // The tables name the relay UID here, so a socket with no readable holder is unverified, not refused.
+  if (owner === undefined || found.length !== wanted.size) return unverified;
+  if (found.some(({ pid }) => pid !== owner.pid)) return refused;
   const after = await procEvidence(source, connection, uid, signal);
   if (!after.ok) return after;
   if (peer.inode !== after.value.peer.inode || wanted.size !== after.value.wanted.size) return unverified;
