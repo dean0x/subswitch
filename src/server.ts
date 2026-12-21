@@ -4,6 +4,7 @@ import { openaiErrorBody, registerExactCredential } from "./errors.js";
 import { execFile, spawn } from "node:child_process";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { homedir } from "node:os";
+import { renderOllamaError } from "./ollama-errors.js";
 import { CursorConversations } from "./cursor-conversations.js";
 import { CURSOR_ERRORS, CURSOR_START_RETRY_DELAY_MS, cursorStartupReply, isRetryableCursorStart, type CursorErrorCode } from "./cursor-errors.js";
 import { countCursorTokens, prepareCursorRequest, type CursorLegLimits } from "./cursor-handler.js";
@@ -159,7 +160,7 @@ const createCodexProvider = (config: Config, logger: Logger, auth: ProviderAuth<
 
 /**
  * The deps of each provider that reads a store, starts a program or reads the environment.
- * A new provider must state its deps. A removed provider has no entry.
+ * A new provider must state its deps. Providers with no dependencies have no entry.
  * The integration test harness uses absent auth files for Codex and Claude by default.
  * The default test fakes refuse Together and Kimi store calls and Cursor starts.
  */
@@ -177,7 +178,7 @@ export interface ProviderDepsById {
 }
 
 /** Injected provider deps, by provider id. buildDeps uses the live deps for a missing entry. */
-export type ProviderDeps = { readonly [K in Exclude<ProviderId, "gemini">]?: ProviderDepsById[K] };
+export type ProviderDeps = { readonly [K in Exclude<ProviderId, "gemini" | "ollama">]?: ProviderDepsById[K] };
 
 type KeyProviderTable<T> = { readonly [K in KeyProviderId]: T };
 
@@ -459,6 +460,7 @@ const CREDENTIAL_URLS: CredentialKindTable<readonly CredentialUrl[]> = {
     { url: baseUrl, expectedHost: defaultHost, key: "baseUrl", allowOverride: allowInsecureBaseUrl, hostOptIn: true, together: true },
   ],
   removed: () => [],
+  local: () => [],
 };
 
 const configRefusal = (reason: "schema" | "host", message: string) => ({ ...err(message), reason });
@@ -549,6 +551,7 @@ const signInInput = (destinations: HotDeps["destinations"], id: ProviderId): str
     removed: () => false,
     "api-key": () => true,
     "cli-signin": () => false,
+    local: () => false,
   });
 };
 
@@ -631,6 +634,16 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
       ? current.providers.cursor : cursor.viewFor(cursorConfig, { allowPaidModels, maxRunOutputTokens });
   }
   const hot = generation.value.providers;
+  const replyOllamaRefusal = (res: ServerResponse): void => {
+    const failure = renderOllamaError("owner_unverified", "before_headers");
+    if (failure.form === "http") {
+      respondJson(res, failure.status, toAnthropicErrorBody(failure.type, failure.message), failure.headers);
+    }
+  };
+  const ollamaHandler: ProviderHandler = directRequestable(config, "ollama") ? {
+    handleMessages: async (_req, res) => { replyOllamaRefusal(res); },
+    handleCountTokens: (_req, res) => { replyOllamaRefusal(res); },
+  } : notOptedInHandler("Ollama", "ollama", hint);
   const togetherOff = notOptedInHandler("Together", "together", hint);
   const providers = {
     codex,
@@ -639,6 +652,7 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
     kimi: hot.kimi ?? notOptedInHandler("Kimi", "kimi", hint),
     gemini: removedRouteHandler,
     cursor: cursorHandler,
+    ollama: ollamaHandler,
   } satisfies HotDeps["providers"];
   const signedIn = (id: ProviderId): boolean => {
     const input = signInInput(destinations, id);
@@ -677,7 +691,7 @@ function restartSettings({ configVersion, accessProfiles, routes, logLevel, anth
     ...(configVersion === undefined ? {} : { configVersion }),
     ...(accessProfiles === undefined ? {} : { accessProfiles }),
     ...(routes === undefined ? {} : { routes }),
-    logLevel, anthropic, codexIngress, codex, pingIntervalMs: limits.pingIntervalMs,
+    logLevel, anthropic, codexIngress, codex, ollamaAddress: providers.ollama.address, pingIntervalMs: limits.pingIntervalMs,
   };
 }
 
@@ -691,7 +705,7 @@ function cursorRestartSettings(cursor: CursorProviderConfig) {
 type CursorRestartSettings = ReturnType<typeof cursorRestartSettings>;
 
 function effectiveConfig(start: Config, candidate: Config, startedCursor: CursorRestartSettings | undefined): Config {
-  const { codex, pingIntervalMs, ...kept } = restartSettings(start);
+  const { codex, ollamaAddress, pingIntervalMs, ...kept } = restartSettings(start);
   const { optedIn, enabled, aliases, allowPaidModels, maxRunOutputTokens } = candidate.providers.cursor;
   const { configVersion: _version, accessProfiles: _profiles, routes: _routes, ...hot } = candidate;
   return {
@@ -705,6 +719,7 @@ function effectiveConfig(start: Config, candidate: Config, startedCursor: Cursor
       cursor: providerState("cursor", candidate.providers.cursor).requestable && startedCursor !== undefined
         ? { ...startedCursor, optedIn, ...(enabled === undefined ? {} : { enabled }), aliases, allowPaidModels, maxRunOutputTokens }
         : candidate.providers.cursor,
+      ollama: { ...candidate.providers.ollama, address: ollamaAddress },
     },
   };
 }
@@ -875,6 +890,7 @@ const buildHealthBody = (
         "oauth-file": ({ authFile }) => ({ configured: existsSync(authFile) }),
         removed: () => ({ configured: false }),
         "cli-signin": () => ({ configured: true }),
+        local: () => ({ configured: false }),
         "api-key": () => {
           const row = keyProvider.value;
           const configured = row !== undefined && apiKeyEnvPresence(keyEnvs[row.id], row.spec) === "present";

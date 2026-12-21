@@ -56,6 +56,18 @@ describe("CLI routing configuration sources", () => {
     } finally { await rm(f.root, { recursive: true, force: true }); }
   });
 
+  it("TP-122: refuses a project Ollama address before the native command starts", { timeout: 15_000 }, async () => {
+    const f = await fixture();
+    try {
+      await writeFile(f.userPath, '{"providers":{"ollama":{"address":"[::1]:11435"}}}');
+      await writeFile(join(f.root, "subswitch.config.json"), '{"providers":{"ollama":{"address":"127.0.0.1:9"}}}');
+      const result = await run(f.folders, native);
+      assert.equal(result.code, 1);
+      assert.match(result.stderr, /providers\.ollama not allowed in project configuration/);
+      assert.equal(result.stdout, "");
+    } finally { await rm(f.root, { recursive: true, force: true }); }
+  });
+
   it("reports project routes before it starts a native command", { timeout: 15_000 }, async () => {
     const f = await fixture();
     try {

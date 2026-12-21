@@ -93,7 +93,7 @@ const pendingProbe = () => {
   return { wait, active: () => active };
 };
 
-test("writes one schema 1 object with all five neutral states and no file or account text", async () => {
+test("writes one schema 1 object with every provider and no file or account text", async () => {
   const deps = defaults({
     readBoundedFile: async (path, cap) => {
       assert.equal(path, codexPath);
@@ -111,6 +111,7 @@ test("writes one schema 1 object with all five neutral states and no file or acc
   assert.deepEqual(JSON.parse(result.value), { schema: 1, version: SUBSWITCH_VERSION, checkedAt: new Date(now).toISOString(), providers: [
     expected("codex", true, "signed_in", expiresAt, true), expected("together", false, "not_checked"),
     expected("kimi", true, "expired"), expected("gemini", false, "removed"), expected("cursor", false, "unknown"),
+    expected("ollama", true, "unknown"),
   ] });
 });
 
@@ -227,12 +228,18 @@ test("Cursor combines presence, absence and faults without following a file link
   }
 });
 
+test("reports an off Ollama provider without a sign-in claim", async () => {
+  assert.deepEqual(await row("ollama", defaults(), config({ ollama: { enabled: false } })),
+    expected("ollama", false, "unknown"));
+});
+
 test("Cursor makes no Keychain calls off Darwin", async () => {
   const { probe, calls } = fakeKeychain(async () => present);
   const deps = defaults({ platform: "linux", probeKeychain: probe });
   const result = await decode(deps);
   assert.deepEqual(calls, []);
-  assert.deepEqual(result.providers.slice(-2), [expected("gemini", false, "removed"), expected("cursor", false, "unknown")]);
+  assert.deepEqual(result.providers.slice(-3), [expected("gemini", false, "removed"), expected("cursor", false, "unknown"),
+    expected("ollama", true, "unknown")]);
   assert.deepEqual(await row("cursor", { ...deps, lstat: async () => ({ isFile: () => true }) }), expected("cursor", false, "signed_in"));
 });
 
@@ -254,7 +261,8 @@ test("deadlines cancel stalled credential probes in parallel and preserve Cursor
   assert.equal(stalled.active(), 0, "No stalled read or Keychain child can remain active");
   assert.equal(calls.length, 1);
   assert.deepEqual(providers, [expected("codex", true, "unknown"), expected("together", true, "unknown"),
-    expected("kimi", false, "unknown"), expected("gemini", false, "removed"), expected("cursor", false, "signed_in")]);
+    expected("kimi", false, "unknown"), expected("gemini", false, "removed"), expected("cursor", false, "signed_in"),
+    expected("ollama", true, "unknown")]);
 });
 
 test("Cursor returns unknown when lstat stalls and Keychain confirms absence", async () => {

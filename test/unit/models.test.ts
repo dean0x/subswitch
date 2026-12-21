@@ -211,7 +211,7 @@ describe("Kimi registry entries", () => {
   };
 
   it("adds kimi after codex and together, so codex stays first", () => {
-    assert.deepEqual(PROVIDER_IDS.slice(0, 3), ["codex", "together", "kimi"]);
+    assert.deepEqual(PROVIDER_IDS, ["codex", "together", "kimi", "gemini", "cursor", "ollama"]);
   });
 
   it("routes each Kimi id to the Kimi leg by bare id and by the kimi: qualifier", () => {
@@ -314,7 +314,7 @@ describe("Astra registry", () => {
 
 describe("Gemini registry", () => {
   it("adds gemini after codex, together and kimi", () => {
-    assert.deepEqual(PROVIDER_IDS.slice(0, 4), ["codex", "together", "kimi", "gemini"]);
+    assert.deepEqual(PROVIDER_IDS.slice(-3), ["gemini", "cursor", "ollama"]);
   });
 
   it("does not let another provider claim a Gemini-qualified alias", () => {

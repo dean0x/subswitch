@@ -3,16 +3,16 @@ import { it } from "node:test";
 import { z } from "zod";
 import { AuthFallbackRecordSchema, FileConfigSchema, loadConfig } from "../../src/config.js";
 
-it("refuses only the four protected provider blocks as whole project keys", () => {
+it("refuses only the five protected provider blocks as whole project keys", () => {
   const result = loadConfig({
     cwd: "/project", globalConfigPath: "/user/config.json", env: {},
     readFile: path => path === "/user/config.json" ? "{}" : JSON.stringify({
-      providers: { codex: {}, together: null, kimi: {}, gemini: {}, cursor: {} },
+      providers: { codex: {}, together: null, kimi: {}, gemini: {}, cursor: {}, ollama: {} },
     }),
   });
 
   assert.ok(!result.ok);
-  assert.match(result.error.message, /^providers\.together, providers\.kimi, providers\.gemini, providers\.cursor not allowed in project configuration/);
+  assert.match(result.error.message, /^providers\.together, providers\.kimi, providers\.gemini, providers\.cursor, providers\.ollama not allowed in project configuration/);
 });
 
 // Use * for record entries and [] for array items. Neither is a literal config key.
@@ -152,6 +152,13 @@ it("TP-59 pins every fixed key in the on-disk config schema", () => {
     "providers.kimi.region",
     "providers.kimi.requestTimeoutMs",
     "providers.kimi.streamIdleTimeoutMs",
+    "providers.ollama",
+    "providers.ollama.address",
+    "providers.ollama.connectTimeoutMs",
+    "providers.ollama.enabled",
+    "providers.ollama.requestTimeoutMs",
+    "providers.ollama.startTimeoutMs",
+    "providers.ollama.streamIdleTimeoutMs",
     "providers.together",
     "providers.together.aliases",
     "providers.together.allowInsecureBaseUrl",

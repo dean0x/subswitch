@@ -21,7 +21,7 @@ import {
 import { err, ok } from "../../src/result.js";
 import { registerExactCredential } from "../../src/errors.js";
 import { loadConfig, providerConfigFor, type Config } from "../../src/config.js";
-import { PROVIDER_KEY_SPECS } from "../../src/api-key-specs.js";
+import { NO_KEY, PROVIDER_KEY_SPECS } from "../../src/api-key-specs.js";
 import { PROVIDER_IDS, type ProviderId, type RoutingTable } from "../../src/models.js";
 import { checkAgentModels } from "../../src/agent-scan.js";
 import { TOGETHER_API_KEY_ENV } from "../../src/together-auth.js";
@@ -519,6 +519,23 @@ describe("runDoctor", () => {
     const together = lines.findIndex((line) => line.includes("together auth:"));
     assert.ok(codexFile >= 0 && codexMode > codexFile && together > codexMode);
   });
+});
+
+it("TP-62: reports local status without an auth check or TLS probe to Ollama", async () => {
+  const loaded = loadConfig({ configPath: "fixture", env: {},
+    readFile: () => '{"providers":{"ollama":{"address":"127.9.8.7:11435"}}}' });
+  assert.ok(loaded.ok);
+  const lines: string[] = [];
+  const hosts: string[] = [];
+  const io: DoctorIO = { ...allPassIO(lines), tlsConnect: async host => {
+    hosts.push(host);
+    return { kind: "reachable" };
+  } };
+  const { config, configuredProviders } = loaded.value;
+  assert.equal(await runDoctor(config, "fixture", true, io, configuredProviders), 0);
+  assert.ok(lines.some(line => /ollama status:\s+unknown/.test(line)));
+  assert.ok(!hosts.includes("127.9.8.7"));
+  assert.equal(PROVIDER_KEY_SPECS.ollama, NO_KEY);
 });
 
 describe("runDoctor — model redirects", () => {

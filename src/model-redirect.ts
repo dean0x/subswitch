@@ -73,6 +73,7 @@ const METERED: CredentialKindTable<boolean> = {
   removed: () => false,
   // REDIRECTABLE refuses a CLI sign-in target before this table; that sign-in is a subscription sign-in.
   "cli-signin": () => false,
+  local: () => false,
 };
 
 // A CLI sign-in route keeps its own model and paid-model checks. No redirect plan or live check covers it.
@@ -81,6 +82,7 @@ const REDIRECTABLE: CredentialKindTable<boolean> = {
   "api-key": () => true,
   removed: () => false,
   "cli-signin": () => false,
+  local: () => true,
 };
 
 const FALLBACK_CAPABLE: CredentialKindTable<boolean> = {
@@ -88,6 +90,7 @@ const FALLBACK_CAPABLE: CredentialKindTable<boolean> = {
   "api-key": () => true,
   removed: () => false,
   "cli-signin": () => false,
+  local: () => false,
 };
 
 type ProviderConfigAccessor = (id: ProviderId) => ProviderRuntimeConfig;

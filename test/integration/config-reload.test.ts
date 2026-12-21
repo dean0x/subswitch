@@ -231,6 +231,34 @@ test("warns about a Together host override only when the reload accepts it", asy
   assert.deepEqual(events(), [rejected("schema"), "level=warn event=together_base_url_override_detected", restart, reloaded]);
 });
 
+test("TP-85: an Ollama address change requires restart and preserves the effective address", async t => {
+  const files = await configFiles(t, true);
+  const base = { providers: { ollama: { address: "127.5.6.7:11435" } } };
+  await files.write(base);
+  const prepared = prepareConfigReload(files.source);
+  assert.ok(prepared.ok);
+  const logs: string[] = [];
+  const deps = buildTestDeps(prepared.value.initial.config, createConsoleLogger("info", line => logs.push(line)));
+  assert.ok(deps.ok);
+  t.after(deps.value.shutdownProviders);
+  let now = 0;
+  const check = deps.value.watchConfig(prepared.value, { monotonic: () => now });
+  const address = check().config.providers.ollama.address;
+  assert.deepEqual(address, { host: "127.5.6.7", port: 11435, family: 4 });
+
+  await files.write({ providers: { ollama: { address: "[::1]:11436", enabled: false } } });
+  now += 1000;
+  const snapshot = check();
+  assert.equal(snapshot.config.providers.ollama.address, address);
+  assert.equal(snapshot.config.providers.ollama.enabled, false);
+  assert.deepEqual(logs.filter(line => /event=config_(?:reload|restart)/.test(line)), [restart, reloaded]);
+
+  await files.write(base, files.project);
+  now += 1000;
+  assert.equal(check(), snapshot);
+  assert.ok(logs.includes(rejected("schema")));
+});
+
 test("adds and removes the Together fallback row with its block at reload", async t => {
   const files = await configFiles(t, true);
   const model = "together:fixture/reload";

@@ -2,7 +2,7 @@ import { isUtf8 } from "node:buffer";
 import { isAbsolute, join } from "node:path";
 import { abortable } from "./abortable.js";
 import { codexRecordState } from "./codex-auth.js";
-import { kimiCredentialFor, MAX_CONFIG_BYTES, type BoundedFileReadError, type LoadConfigResult } from "./config.js";
+import { directRequestable, kimiCredentialFor, MAX_CONFIG_BYTES, type BoundedFileReadError, type LoadConfigResult } from "./config.js";
 import type { KeychainItem, KeychainReadError } from "./keychain-read.js";
 import type { KimiErrorCode } from "./kimi-errors.js";
 import { PROVIDER_IDS, type ProviderId } from "./models.js";
@@ -123,6 +123,7 @@ const probes: Readonly<Record<ProviderId, Probe>> = {
     if (keychain === "absent" && file === "absent") return signIn("signed_out");
     return signIn("unknown");
   },
+  ollama: async () => signIn("unknown"),
 };
 
 const withDeadline = async <T>(ms: number, run: (signal: AbortSignal) => Promise<T>): Promise<T> => {
@@ -145,7 +146,7 @@ export const runDoctorJson = async (
   if (checkedAt === undefined) return err("invalid_clock");
   const providers = await withDeadline(TOTAL_MS, (total) => Promise.all(PROVIDER_IDS.map((id) =>
     withDeadline(PROBE_MS, async (probe) => {
-      const enabled = id === "codex" || configuredProviders.has(id);
+      const enabled = id === "ollama" ? directRequestable(config, id) : id === "codex" || configuredProviders.has(id);
       const state = await probes[id](config, deps, enabled, AbortSignal.any([total, probe]));
       return { id, enabled, ...state };
     }))));

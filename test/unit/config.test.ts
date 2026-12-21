@@ -34,7 +34,7 @@ import { buildRoutingTable, MODEL_REGISTRY, PROVIDER_IDS, resolveModel } from ".
 import { PROVIDER_KEY_SPECS } from "../../src/api-key-specs.js";
 
 it("requires an explicit block for Together alone and marks Gemini removed", () => {
-  assert.deepEqual(PROVIDER_ADMISSION, { codex: "auto", together: "opt-in", kimi: "auto", gemini: "removed", cursor: "auto" });
+  assert.deepEqual(PROVIDER_ADMISSION, { codex: "auto", together: "opt-in", kimi: "auto", gemini: "removed", cursor: "auto", ollama: "auto" });
 });
 
 it("separates direct request eligibility from the configured auth state", () => {
@@ -42,7 +42,7 @@ it("separates direct request eligibility from the configured auth state", () => 
   assert.ok(loaded.ok);
   const { config } = loaded.value;
 
-  assert.deepEqual(PROVIDER_IDS.map(id => directRequestable(config, id)), [true, false, false, false, true]);
+  assert.deepEqual(PROVIDER_IDS.map(id => directRequestable(config, id)), [true, false, false, false, true, true]);
   const together = providerConfigFor(config, "together");
   assert.ok(together.kind === "api-key" && together.active);
   assert.equal(together.keySpec, PROVIDER_KEY_SPECS.together);
@@ -54,6 +54,7 @@ it("dispatches a removed credential to its own arm", () => {
     "api-key": () => "key",
     "cli-signin": () => "cli",
     removed: () => "removed",
+    local: () => "local",
   });
   assert.equal(result, "removed");
 });
@@ -97,6 +98,36 @@ it("TP-130: Together with no block stays off and reads no key on a direct route"
     { model: "together:fixture/model", messages: [{ role: "user", content: "hello" }] }, "fixture/model");
   assert.deepEqual(reads, []);
   assert.equal(res.statusCode, 400);
+});
+
+it("the interim Ollama entry replies locally on both endpoints", async t => {
+  for (const [enabled, status, text] of [
+    [true, 503, /^Subswitch could not check who runs the Ollama server\./],
+    [false, 400, /^Ollama is not turned on\. Fixture hint for ollama\.$/],
+  ] as const) {
+    const loaded = loadConfig({ configPath: "fixture", env: {}, readFile: () => JSON.stringify({
+      hints: { notEnabled: "Fixture hint for {id}." }, providers: { ollama: { enabled } },
+    }) });
+    assert.ok(loaded.ok);
+    const calls: string[] = [];
+    const deps = buildTestDeps(loaded.value.config, { log: () => {} }, { refusedStoreCalls: calls });
+    assert.ok(deps.ok);
+    t.after(deps.value.shutdownProviders);
+    const req = new IncomingMessage(new Socket());
+    t.after(() => req.destroy());
+    const { ollama } = deps.value.providers;
+    const body = Buffer.alloc(0);
+    for (const endpoint of ["messages", "count_tokens"]) {
+      const res = new ServerResponse(req);
+      const end = t.mock.method(res, "end", () => res);
+      if (endpoint === "messages") await ollama.handleMessages(req, res, body, {}, "fixture");
+      else ollama.handleCountTokens(req, res, body);
+      assert.equal(res.statusCode, status);
+      assert.equal(end.mock.callCount(), 1);
+      assert.match(JSON.parse(String(end.mock.calls[0]?.arguments[0])).error.message, text);
+    }
+    assert.deepEqual(calls, []);
+  }
 });
 
 describe("Cursor paid model default", () => {
@@ -434,6 +465,63 @@ describe("authFallbacks config", () => {
     }, { SUBSWITCH_CONFIG: selectedPath }));
     assertSchemaError(result, /each source/);
   });
+});
+
+describe("Ollama configuration", () => {
+  const userPath = "/user/config.json";
+  const address = { host: "::1", port: 11435, family: 6 };
+  const loadSelected = (ollama: unknown) => loadConfig({
+    env: { SUBSWITCH_CONFIG: userPath },
+    readFile: () => JSON.stringify({ providers: { ollama } }),
+  });
+
+  it("defaults to an active local provider without an Ollama block", () => {
+    const result = loadSelected(undefined);
+    assert.ok(result.ok);
+    assert.deepEqual(result.value.config.providers.ollama, {
+      address: { host: "127.0.0.1", port: 11434, family: 4 }, optedIn: false,
+      requestTimeoutMs: 1_800_000, streamIdleTimeoutMs: 600_000, connectTimeoutMs: 1_000, startTimeoutMs: 30_000,
+    });
+    assert.deepEqual(providerConfigFor(result.value.config, "ollama"), { kind: "local", displayName: "Ollama", active: true });
+    assert.deepEqual(aliasesByProvider(result.value.config).ollama, {});
+  });
+
+  it("TP-123: accepts an off flag and address from SUBSWITCH_CONFIG", () => {
+    const result = loadSelected({ enabled: false, address: "[::1]:11435" });
+    assert.ok(result.ok);
+    const { config } = result.value;
+    assert.deepEqual(config.providers.ollama.address, address);
+    assert.equal(config.providers.ollama.enabled, false);
+    assert.equal(directRequestable(config, "ollama"), false);
+    assert.equal(providerConfigFor(config, "ollama").active, false);
+  });
+
+  it("accepts the upper start timeout and rejects invalid Ollama settings", () => {
+    const valid = loadSelected({ startTimeoutMs: 120_000 });
+    assert.ok(valid.ok);
+    assert.equal(valid.value.config.providers.ollama.startTimeoutMs, 120_000);
+    for (const ollama of [
+      { address: "localhost:11434" }, { aliases: {} }, { startTimeoutMs: 120_001 },
+      { requestTimeoutMs: 0 }, { streamIdleTimeoutMs: 1.5 }, { connectTimeoutMs: -1 },
+    ]) {
+      const result = loadSelected(ollama);
+      assert.ok(!result.ok);
+      assert.match(result.error.message, /providers\.ollama/);
+    }
+  });
+
+  for (const [label, ollama] of [
+    ["empty", {}], ["null", null], ["enabled", { enabled: true }],
+    ["address", { address: "127.0.0.1:11434" }], ["unknown key", { extra: true }],
+  ] as const) {
+    it(`TP-122: refuses a project Ollama block (${label}) by name`, () => {
+      const result = loadConfig({ cwd: "/project", globalConfigPath: userPath, env: {}, readFile: path =>
+        JSON.stringify({ providers: { ollama: path === userPath ? { address: "[::1]:11435" } : ollama } }),
+      });
+      assert.ok(!result.ok);
+      assert.match(result.error.message, /^providers\.ollama not allowed in project configuration/);
+    });
+  }
 });
 
 describe("Together config sources", () => {

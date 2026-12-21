@@ -371,6 +371,17 @@ describe("buildRedirectTable", () => {
   });
 });
 
+// Use an isolated registry to test kind policy independently of local model resolution.
+const localModels: readonly ModelEntry[] = [{ id: "fixture-local", provider: "ollama", gen: [] }];
+const localTarget = "ollama:fixture-local";
+
+it("TP-62: accepts a local redirect target without metered opt-in", () => {
+  const config = parsedConfig(load({ [source]: { target: localTarget } }));
+  const result = build(config, localModels);
+  assert.ok(result.ok);
+  assert.equal(targetFor(result.value).metered, false);
+});
+
 describe("primary redirect rules", () => {
   const ruleFor = (...fallbacks: { target: string; metered?: true }[]) => ({
     [source]: { primary: "anthropic", fallbacks },
@@ -445,6 +456,7 @@ describe("primary redirect rules", () => {
       "api-key": { target: "together:org/model" },
       "cli-signin": { target: "cursor:composer-2.5", refusal: "target does not support fallback" },
       removed: { target: "gemini:gemini-4-hydrogen-low", refusal: "target route was removed" },
+      local: { target: localTarget, refusal: "target does not support fallback" },
     };
     for (const [kind, { refusal, target }] of Object.entries(cases)) {
       const config = parsedConfig(load(ruleFor({ target, metered: true })));
@@ -452,7 +464,7 @@ describe("primary redirect rules", () => {
         const profile = providerConfigFor(config, id);
         assert.equal(profile.kind, kind, target);
         return { ...profile, active: true };
-      });
+      }, [...MODEL_REGISTRY, ...localModels]);
       if (refusal === undefined) assert.ok(result.ok, target);
       else assert.deepEqual(result, { ok: false, error: [`modelRedirects.${source}.fallbacks.0: ${refusal}`] }, target);
     }

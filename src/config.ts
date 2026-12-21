@@ -11,6 +11,7 @@ import {
 } from "./models.js";
 import { claudeModel, displayModelName, validClaudeAlias } from "./claude-models.js";
 import { isCursorModelId } from "./cursor-models.js";
+import { parseOllamaAddress } from "./ollama-address.js";
 import { AccessProfilesSchema, RoutesSchema, validateExplicitConfig } from "./routing/routing-config.js";
 import type { AccessProfile, RoutePolicy } from "./routing/routing-types.js";
 import { objectMembers } from "./json-members.js";
@@ -514,6 +515,20 @@ const GeminiProviderSchema = z.strictObject({
   }).prefault({}),
 });
 
+const OllamaProviderSchema = z.strictObject({
+  enabled: z.boolean().optional(),
+  address: z.string().transform((raw, ctx) => {
+    const parsed = parseOllamaAddress(raw);
+    if (parsed.ok) return parsed.value;
+    ctx.addIssue({ code: "custom", message: "expected a loopback IP literal and port" });
+    return z.NEVER;
+  }).prefault("127.0.0.1:11434"),
+  requestTimeoutMs: z.number().int().positive().max(2_147_483_647).default(1_800_000),
+  streamIdleTimeoutMs: z.number().int().positive().max(2_147_483_647).default(600_000),
+  connectTimeoutMs: z.number().int().positive().max(2_147_483_647).default(1_000),
+  startTimeoutMs: z.number().int().positive().max(120_000).default(30_000),
+}).prefault({});
+
 /**
  * Per-provider file schemas, keyed by ProviderId.
  *
@@ -528,6 +543,7 @@ const PROVIDER_SCHEMAS = {
   kimi: z.preprocess((raw) => injectKind(raw, "kimi"), KimiProviderSchema).prefault({ kind: "kimi" }),
   gemini: GeminiProviderSchema.prefault({}),
   cursor: CursorProviderSchema,
+  ollama: OllamaProviderSchema,
 } satisfies { readonly [K in ProviderId]: z.ZodType };
 
 const ProvidersSchema = z.object(PROVIDER_SCHEMAS).prefault({});
@@ -681,6 +697,7 @@ interface ProviderConfigShape {
   readonly kimi: KimiProviderConfig;
   readonly gemini: GeminiProviderConfig;
   readonly cursor: CursorProviderConfig;
+  readonly ollama: OllamaProviderConfig;
 }
 
 export type TogetherProviderConfig = Readonly<Omit<z.infer<typeof TogetherProviderSchema>, "kind">> & {
@@ -697,6 +714,10 @@ export type KimiProviderConfig = Readonly<Omit<z.infer<typeof KimiProviderSchema
 
 export type GeminiProviderConfig = Readonly<Omit<z.infer<typeof GeminiProviderSchema>, "signatureCache">> & {
   readonly signatureCache: Readonly<z.infer<typeof GeminiProviderSchema>["signatureCache"]>;
+  readonly optedIn: boolean;
+};
+
+export type OllamaProviderConfig = Readonly<z.infer<typeof OllamaProviderSchema>> & {
   readonly optedIn: boolean;
 };
 
@@ -794,7 +815,8 @@ export type Credential =
       readonly binaryPath?: string;
       readonly loginCommand: string;
     }
-  | { readonly kind: "removed" };
+  | { readonly kind: "removed" }
+  | { readonly kind: "local" };
 
 /** Check the provider and credential together before a status check selects a reader. */
 export const credentialKeyProvider = (id: ProviderId, credential: Credential) => {
@@ -815,6 +837,7 @@ export const withCredential = <R>(credential: Credential, table: CredentialKindT
     case "api-key": return table["api-key"](credential);
     case "cli-signin": return table["cli-signin"](credential);
     case "removed": return table.removed(credential);
+    case "local": return table.local(credential);
     default: {
       const exhaustive: never = credential;
       return exhaustive;
@@ -828,6 +851,7 @@ export const PROVIDER_ADMISSION = {
   kimi: "auto",
   gemini: "removed",
   cursor: "auto",
+  ollama: "auto",
 } as const satisfies Record<ProviderId, "auto" | "opt-in" | "removed">;
 
 const PROVIDER_STATES = {
@@ -860,7 +884,7 @@ export type ProviderRuntimeConfig = Credential & {
   /** Human-facing name for CLI and JSON output (e.g. "Codex"). */
   readonly displayName: string;
   /**
-   * False for auto or explicitly off providers. Then doctor and health do not read
+   * False when a provider opts out or defers credential checks. Then doctor and health do not read
    * or stat the credential and do not probe the host.
    */
   readonly active: boolean;
@@ -934,6 +958,7 @@ const PROVIDER_CONFIG_ACCESSORS: Readonly<Record<ProviderId, (config: Config) =>
     loginCommand: "agent login",
     ...(cursor.binaryPath === undefined ? {} : { binaryPath: cursor.binaryPath }),
   }),
+  ollama: ({ providers: { ollama } }) => ({ displayName: "Ollama", active: ollama.enabled !== false, kind: "local" }),
 };
 
 /**
@@ -954,12 +979,13 @@ export const providerConfigFor = (config: Config, id: ProviderId): ProviderRunti
  * The routing table and the displayed alias table must agree on that answer, so they
  * read the same function rather than each assembling the record at their call site.
  */
-const collectProviderAliases = (read: (provider: ProviderId) => Readonly<Record<string, string>>): AliasesByProvider => ({
+const collectProviderAliases = (read: (provider: Exclude<ProviderId, "ollama">) => Readonly<Record<string, string>>): AliasesByProvider => ({
   codex: read("codex"),
   together: read("together"),
   kimi: read("kimi"),
   gemini: read("gemini"),
   cursor: read("cursor"),
+  ollama: {},
 });
 
 export const aliasesByProvider = (config: Config): AliasesByProvider =>
@@ -1196,6 +1222,7 @@ const PROVIDER_RESOLVERS: {
   }),
   gemini: (file, optedIn) => ({ ...file, optedIn }),
   cursor: (file, optedIn) => ({ ...file, optedIn }),
+  ollama: (file, optedIn) => ({ ...file, optedIn }),
 };
 
 /**
@@ -1233,6 +1260,7 @@ export const resolveConfig = (file: FileConfig, configuredProviders: ReadonlySet
     kimi: PROVIDER_RESOLVERS.kimi(file.providers.kimi, configuredProviders.has("kimi")),
     gemini: PROVIDER_RESOLVERS.gemini(file.providers.gemini, configuredProviders.has("gemini")),
     cursor: PROVIDER_RESOLVERS.cursor(file.providers.cursor, configuredProviders.has("cursor")),
+    ollama: PROVIDER_RESOLVERS.ollama(file.providers.ollama, configuredProviders.has("ollama")),
   },
   limits: {
     maxBufferedBodyBytes: file.limits.maxBufferedBodyBytes,
@@ -1390,11 +1418,11 @@ const detectConfiguredProviders = (raw: unknown, file: FileConfig) => {
  * Dotted keys that a project `subswitch.config.json` can not set: explicit profiles
  * and routes, model redirects, auth fallbacks, hints, the whole Together block (it selects a paid key and its host),
  * the whole Kimi block (its presence turns on a sign-in route, and it selects the region, the
- * credential file and the hosts), the whole Cursor block and the legacy Gemini block,
+ * credential file and the hosts), the whole Cursor and Ollama blocks, the legacy Gemini block,
  * every sign-in address, every key that selects a credential file or folder, and every
  * `allowInsecureBaseUrl` opt-in. Only the user configuration or a
  * file selected with SUBSWITCH_CONFIG sets them, so a file in the current folder can
- * not redirect Claude Code traffic, change where subswitch sends a sign-in, or select a credential.
+ * not redirect Claude Code traffic, change a provider address, or select a credential.
  *
  * Matched with `hasOwnPath`, so an inherited key can not forge or hide a match.
  * Each provider must declare whether a project can set any part of its block.
@@ -1405,6 +1433,7 @@ const PROJECT_WHOLE_BLOCK = {
   kimi: true,
   gemini: true,
   cursor: true,
+  ollama: true,
 } as const satisfies { readonly [K in ProviderId]: boolean };
 
 const PROJECT_REFUSED_KEYS: readonly string[] = [
@@ -1577,9 +1606,8 @@ export const routingNameCollisions = (config: Config): readonly string[] => {
  *   2. `SUBSWITCH_CONFIG` env var (tilde-expanded)
  *   3. implicit user config merged under `<cwd>/subswitch.config.json` (permitted project fields win)
  *
- * Profiles, routes, model redirects, auth fallbacks, hints, the Together, Kimi, Gemini and Cursor blocks,
- * sign-in addresses, credential file and folder keys, and the `allowInsecureBaseUrl` opt-ins (PROJECT_REFUSED_KEYS) require a user
- * or explicit config. Project files that declare any of these keys fail before the
+ * Keys in PROJECT_REFUSED_KEYS require a user or explicit config.
+ * Project files that declare any of these keys fail before the
  * merge, even for empty values.
  * With allowProjectPort false, the project port does not participate in the merge.
  * Only implicit user/project files silently fall back to defaults on ENOENT.

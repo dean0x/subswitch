@@ -62,7 +62,7 @@ void fallbackFieldTypes;
 const authFallbackFieldTypes = (): void => {
   type Fields = Pick<LogFields, "provider" | "entry" | "reason">;
   type Expected = {
-    readonly provider?: "codex" | "together" | "kimi" | "gemini" | "cursor";
+    readonly provider?: "codex" | "together" | "kimi" | "gemini" | "cursor" | "ollama";
     readonly entry?: number;
     readonly reason?: "parse" | "schema" | "size" | "host" | "read" |
       "upstream_auth" |
