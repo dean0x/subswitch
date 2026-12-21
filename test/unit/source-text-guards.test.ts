@@ -623,8 +623,9 @@ it("TP-98: the README Gemini section states what data goes to Google", () => {
 // G5: only the Cursor native child receives the loopback URL and in-memory admission value.
 const REPO_DIR = join(SRC_DIR, "..");
 const LIVE_CHECKS = ["e2e/gates/kimi-live-check.ts", "e2e/gates/gemini-live-check.ts", "e2e/gates/cursor-live-check.ts",
-  "e2e/gates/live-check-shared.ts"];
-const LIVE_CHECK_FILES = ["e2e/gates/kimi-live-*", "e2e/gates/gemini-live-*", "e2e/gates/cursor-live-*", "e2e/gates/live-check-shared.ts"];
+  "e2e/gates/zai-live-check.ts", "e2e/gates/live-check-shared.ts"];
+const LIVE_CHECK_FILES = ["e2e/gates/kimi-live-*", "e2e/gates/gemini-live-*", "e2e/gates/cursor-live-*",
+  "e2e/gates/zai-live-*", "e2e/gates/live-check-shared.ts"];
 const CLIENT_VARIABLE = /\b(?:ANTHROPIC_BASE_URL|CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)\b/;
 /** An object key, a property or index assignment, or a shell prefix that sets one of these variables. */
 const CLIENT_VARIABLE_SET = /\b(?:ANTHROPIC_BASE_URL|CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)["'`]?\]?\s*(?::|=(?!=))/;

@@ -1,0 +1,290 @@
+import { randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { request, type IncomingMessage } from "node:http";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { loadConfig } from "../../src/config.js";
+import { isPlainObject } from "../../src/plain-object.js";
+import { buildDeps, createProxyServer, liveApiKeyReaderDeps } from "../../src/server.js";
+import { SUBSWITCH_VERSION } from "../../src/version.js";
+import { ZAI_KEY_SPEC } from "../../src/zai-auth.js";
+import { messageFrames, nativeEvents } from "../../test/fixtures/native-messages.js";
+import {
+  askLine, blocksOf, checkToolResults, close, createReadFixture, gatedMain, objectFromJson, prepareClientFolder,
+  privateFolder, readRequestBody, type LiveArguments, type Mode,
+} from "./live-check-shared.js";
+
+const REPO_ROOT = dirname(fileURLToPath(new URL("../../package.json", import.meta.url)));
+const WIRE_MODEL = "glm-5.4";
+const MODEL = `zai:${WIRE_MODEL}`;
+const MESSAGES = "/v1/messages";
+const COUNT_TOKENS = `${MESSAGES}/count_tokens`;
+const ZAI_URL = `https://api.z.ai/api/anthropic${MESSAGES}`;
+const LIVE_REQUESTS = 6;
+const DRY_REQUESTS = LIVE_REQUESTS + 2;
+const MAX_TOKENS = 256;
+const MAX_REQUEST_BYTES = 32 * 1024;
+const MAX_REPLY_BYTES = 1024 * 1024;
+const CASE_MS = 45_000;
+const RUN_MS = 5 * 60_000;
+const BAD_BEARER = "Bearer invalid-for-zai-probe";
+const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+export const LIVE_PHRASE = `start the Z.ai live check: ${LIVE_REQUESTS} requests, ${MAX_TOKENS} output tokens per request, no retry`;
+
+const SIMULATED_CODES = { plan_limit: 1308, rate_limit: 1302 } as const;
+type SimulatedName = keyof typeof SIMULATED_CODES;
+type ProbeName = "stream_and_effort" | "tool_call_and_fold" | "tool_replay" | "tool_cache_miss" | "count_tokens" |
+  "cancel" | "bad_key" | SimulatedName;
+type Check = { readonly name: ProbeName; readonly source: "live" | "simulated"; readonly ok: boolean; readonly code?: number };
+type Case = { readonly name: ProbeName; sent: boolean; cancelled: boolean; complete: boolean; status?: number };
+
+/** One permit per case. The transport consumes it before any network operation. */
+export function capTransport(mode: Mode, wire: (name: ProbeName, url: string, init: RequestInit) => Promise<Response>,
+  readOutput: string, stop: AbortSignal) {
+  let active: Case | undefined;
+  let attempts = 0;
+  let refused = false;
+  const cap = mode === "live" ? LIVE_REQUESTS : DRY_REQUESTS;
+  const capped: typeof fetch = async (input, init) => {
+    const deny = (): Response => { refused = true; return new Response(null, { status: 502 }); };
+    const permit = active;
+    if (permit === undefined || permit.sent || permit.name === "count_tokens" || attempts >= cap || refused || stop.aborted ||
+        init?.signal?.aborted || input !== ZAI_URL || init?.method !== "POST" || init.redirect !== "error") return deny();
+    permit.sent = true;
+    if (typeof init.body !== "string" || Buffer.byteLength(init.body) > MAX_REQUEST_BYTES) return deny();
+    const body = objectFromJson(init.body, MAX_REQUEST_BYTES);
+    if (body === undefined || body["model"] !== WIRE_MODEL || body["stream"] !== true || "metadata" in body) return deny();
+    const tokens = body["max_tokens"];
+    if (typeof tokens !== "number" || !Number.isInteger(tokens) || tokens < 1 || tokens > MAX_TOKENS) return deny();
+    const toolTurn = permit.name === "tool_replay" || permit.name === "tool_cache_miss";
+    const result = checkToolResults(body, toolTurn ? readOutput : undefined);
+    const messages = body["messages"];
+    const blocks = Array.isArray(messages) ? messages.flatMap(m => isPlainObject(m) ? blocksOf(m["content"]) ?? [] : []) : [];
+    const hasThinking = blocks.some(block => block["type"] === "thinking" || block["type"] === "redacted_thinking");
+    if (!result.ok || result.value !== toolTurn || hasThinking !== (permit.name === "tool_replay")) return deny();
+    const effort = body["output_config"];
+    if (permit.name === "stream_and_effort" && (!isPlainObject(effort) || effort["effort"] !== "low")) return deny();
+
+    const headers = new Headers(init.headers);
+    if ([...headers.keys()].join(" ") !== "accept anthropic-version authorization content-type user-agent" ||
+        !/^Bearer [!-~]{16,512}$/.test(headers.get("authorization") ?? "") ||
+        headers.get("anthropic-version") !== "2023-06-01" || headers.get("user-agent") !== `subswitch/${SUBSWITCH_VERSION}` ||
+        headers.get("accept") !== "text/event-stream" || headers.get("content-type") !== "application/json") return deny();
+    if (permit.name === "bad_key") headers.set("authorization", BAD_BEARER);
+    const refuseAbort = () => { permit.cancelled = true; };
+    init.signal?.addEventListener("abort", refuseAbort, { once: true });
+    const signal = AbortSignal.any([stop, AbortSignal.timeout(CASE_MS), ...(init.signal ? [init.signal] : [])]);
+    attempts++;
+    const response = await wire(permit.name, ZAI_URL, { ...init, headers, signal, redirect: "error" });
+    permit.status = response.status;
+    if (response.body === null) return response;
+    let bytes = 0;
+    const bounded = new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        bytes += chunk.byteLength;
+        if (bytes > MAX_REPLY_BYTES) {
+          refused = true;
+          controller.error(new Error("reply_cap"));
+        } else controller.enqueue(chunk);
+      },
+      flush() { permit.complete = true; },
+    });
+    return new Response(response.body.pipeThrough(bounded, { signal }), response);
+  };
+  return {
+    capped,
+    get attempts() { return attempts; },
+    get refused() { return refused; },
+    begin(name: ProbeName): Case { active = { name, sent: false, cancelled: false, complete: false }; return active; },
+  };
+}
+
+const TOOL = { name: "read_fixture", description: "Read the fixed package fixture.", input_schema: { type: "object", properties: {} } };
+const ASK = { role: "user", content: "Reply with the word ready." };
+const TOOL_ASK = { role: "user", content: "Call read_fixture with an empty object. Then report the name from the result." };
+const MAIN_REQUEST = { model: MODEL, max_tokens: MAX_TOKENS, messages: [ASK] };
+const TOOL_REQUEST = { ...MAIN_REQUEST, tools: [TOOL], messages: [TOOL_ASK], tool_choice: { type: "auto" } };
+const FIXTURE_USE = { type: "tool_use", id: "toolu_probe", name: TOOL.name, input: {} };
+const SSE = { "content-type": "text/event-stream" };
+
+const simulatedWire = async (name: ProbeName, _url: string, { headers, signal }: RequestInit): Promise<Response> => {
+  if (name === "bad_key") return Response.json({ error: { code: 1002 } }, { status: new Headers(headers).get("authorization") === BAD_BEARER ? 401 : 500 });
+  if (name === "plan_limit" || name === "rate_limit") {
+    return Response.json({ error: { code: SIMULATED_CODES[name] } }, { status: 429, headers: { "retry-after": "7" } });
+  }
+  const events = name === "tool_call_and_fold" ? nativeEvents([
+    { type: "thinking", thinking: "fixture thought" }, FIXTURE_USE,
+  ]) : nativeEvents([{ type: "text", text: "ready" }]);
+  const frames = messageFrames(events);
+  if (name !== "cancel") return new Response(frames.join(""), { headers: SSE });
+  return new Response(new ReadableStream({ start(controller) {
+    controller.enqueue(new TextEncoder().encode(frames[0] ?? ""));
+    signal?.addEventListener("abort", () => controller.error(new Error("cancelled")), { once: true });
+  } }), { headers: SSE });
+};
+
+// HTTP is local to this Unix socket in a private directory. No endpoint listens on TCP.
+const post = (socketPath: string, path: string, body: unknown, signal: AbortSignal): Promise<IncomingMessage> =>
+  new Promise((resolve, reject) => {
+    const data = JSON.stringify(body);
+    const req = request({ socketPath, path, method: "POST", agent: false, signal,
+      headers: { host: "localhost", "content-type": "application/json", "content-length": Buffer.byteLength(data) } }, resolve);
+    req.once("error", reject);
+    req.end(data);
+  });
+
+const isMessage = (body: Record<string, unknown> | undefined): boolean => body?.["type"] === "message" &&
+  body["model"] === WIRE_MODEL && Array.isArray(body["content"]) && body["content"].length > 0;
+
+async function runCases(socket: string, cap: ReturnType<typeof capTransport>, mode: Mode, stop: AbortSignal, readOutput: string) {
+  const checks: Check[] = [];
+  const source = mode === "live" ? "live" : "simulated";
+  const run = async (name: ProbeName, body: unknown, check: (reply: IncomingMessage, attempt: Case) => Promise<boolean>, code?: number) => {
+    const attempt = cap.begin(name);
+    const before = cap.attempts;
+    const path = name === "count_tokens" ? COUNT_TOKENS : MESSAGES;
+    let passed = false;
+    if (!cap.refused && !stop.aborted) {
+      try {
+        const response = await post(socket, path, body, AbortSignal.any([stop, AbortSignal.timeout(CASE_MS)]));
+        passed = await check(response, attempt);
+      } catch { /* The report contains a fixed check name, not a transport error. */ }
+    }
+    const once = cap.attempts - before === (name === "count_tokens" ? 0 : 1);
+    checks.push({ name, source, ok: passed && once && !cap.refused, ...(code === undefined ? {} : { code }) });
+  };
+  const text = async (reply: IncomingMessage) => (await readRequestBody(reply, MAX_REPLY_BYTES))?.toString("utf8") ?? "";
+  const json = async (reply: IncomingMessage) => objectFromJson(await text(reply));
+  const folded = async (reply: IncomingMessage) => reply.statusCode === 200 && isMessage(await json(reply));
+  await run("stream_and_effort", { ...MAIN_REQUEST, stream: true, output_config: { effort: "low" } }, async reply => {
+    const stream = await text(reply);
+    return reply.statusCode === 200 && reply.headers["content-type"]?.startsWith("text/event-stream") === true &&
+      /^event: message_start$/m.test(stream) && /^event: message_stop$/m.test(stream) && !/^event: error$/m.test(stream);
+  });
+  let id: string | undefined;
+  await run("tool_call_and_fold", { ...TOOL_REQUEST, stream: false }, async reply => {
+    const message = await json(reply);
+    const content = blocksOf(message?.["content"]);
+    const calls = content?.filter(block => block["type"] === "tool_use");
+    const call = calls?.[0];
+    if (reply.statusCode !== 200 || !isMessage(message) || message?.["stop_reason"] !== "tool_use" || calls?.length !== 1 ||
+        call?.["name"] !== TOOL.name || typeof call["id"] !== "string" || !/^[\w-]{1,128}$/.test(call["id"]) ||
+        !isPlainObject(call["input"]) || Object.keys(call["input"]).length !== 0) return false;
+    id = call["id"];
+    return true;
+  });
+  if (id !== undefined) {
+    const messages = [TOOL_ASK, { role: "assistant", content: [{ ...FIXTURE_USE, id }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: readOutput }] }];
+    const continuation = { ...TOOL_REQUEST, stream: false, messages };
+    await run("tool_replay", continuation, folded);
+    const miss = [{ role: "user", content: `${TOOL_ASK.content} This is a new conversation.` }, ...messages.slice(1)];
+    await run("tool_cache_miss", { ...continuation, messages: miss }, async (reply, attempt) => {
+      // A provider can accept or refuse a cache miss. The relay must not replay thinking on this turn.
+      if (reply.statusCode === 200) return folded(reply);
+      const result = await json(reply);
+      return attempt.status === 400 && reply.statusCode === 400 && result?.["type"] === "error";
+    });
+  } else {
+    for (const name of ["tool_replay", "tool_cache_miss"] as const) checks.push({ name, source, ok: false });
+  }
+  await run("count_tokens", { model: MODEL, messages: [ASK] }, async reply =>
+    reply.statusCode === 200 && typeof (await json(reply))?.["input_tokens"] === "number");
+  await run("cancel", { ...MAIN_REQUEST, stream: true, messages: [{ role: "user", content: "Count from 1 to 200." }] },
+    (reply, attempt) => cancelStream(reply, attempt, stop));
+  await run("bad_key", MAIN_REQUEST, async (reply, attempt) => {
+    const error = (await json(reply))?.["error"];
+    return attempt.status === 401 && reply.statusCode === 401 && isPlainObject(error) &&
+      error["message"] === "Replace the key, then restart subswitch serve.";
+  });
+  if (mode === "dry-run") {
+    await run("plan_limit", MAIN_REQUEST, async reply => {
+      await text(reply);
+      return reply.statusCode === 429 && reply.headers["x-should-retry"] === "false" && reply.headers["retry-after"] === undefined;
+    }, SIMULATED_CODES.plan_limit);
+    await run("rate_limit", MAIN_REQUEST, async reply => {
+      await text(reply);
+      return reply.statusCode === 429 && reply.headers["retry-after"] === "7";
+    }, SIMULATED_CODES.rate_limit);
+  }
+  return { checks, attempts: cap.attempts, success: !stop.aborted && !cap.refused && checks.every(check => check.ok) };
+}
+
+async function cancelStream(reply: IncomingMessage, attempt: Case, stop: AbortSignal): Promise<boolean> {
+  // The first frame must precede cancellation. A fully received upstream reply cannot prove this check.
+  const first = await reply[Symbol.asyncIterator]().next();
+  reply.destroy();
+  if (reply.statusCode !== 200 || first.done === true || attempt.complete) return false;
+  for (let poll = 0; poll < 100 && !attempt.cancelled && !stop.aborted; poll++) await sleep(20);
+  return attempt.cancelled && !attempt.complete;
+}
+
+async function exercise(mode: Mode, scratch: string, stop: AbortSignal) {
+  const configPath = join(scratch, "probe.json");
+  await writeFile(configPath, JSON.stringify({ providers: { zai: { enabled: true, region: "international" },
+    kimi: { enabled: false }, gemini: { enabled: false }, cursor: { enabled: false } }, codexIngress: { enabled: false } }),
+  { mode: 0o600, flag: "wx" });
+  const config = loadConfig({ configPath, env: {}, homeDir: scratch, cwd: scratch });
+  if (!config.ok || config.value.config.providers.zai.baseUrl + MESSAGES !== ZAI_URL) return undefined;
+  const fixture = createReadFixture();
+  const folder = await prepareClientFolder(scratch, REPO_ROOT, fixture.packageJson);
+  if (!folder.ok) return undefined;
+  const readOutput = `1\t${await readFile(join(folder.value, "package.json"), "utf8")}`;
+  if (readOutput !== fixture.readOutput) return undefined;
+  const reader = mode === "live" ? liveApiKeyReaderDeps().zai : {
+    ...liveApiKeyReaderDeps({ [ZAI_KEY_SPEC.envName]: `fixture-${randomUUID()}` }).zai, platform: "linux" as const,
+  };
+  const cap = capTransport(mode, mode === "live" ? (_name, url, init) => fetch(url, init) : simulatedWire, fixture.readOutput, stop);
+  const refuse: typeof fetch = async () => new Response(null, { status: 502 });
+  const built = buildDeps(config.value.config, { log() {} }, { liveKeyEnv: {}, fetchImpl: refuse, providerDeps: {
+    codex: { fetch: refuse }, zai: { transport: "live", reader, fetch: cap.capped },
+  } });
+  if (!built.ok) return undefined;
+  const deps = built.value;
+  deps.forwardAnthropic.close?.();
+  const proxy = createProxyServer({ ...deps, forwardAnthropic: (_req, res) => { res.writeHead(502).end(); } });
+  const socket = join(scratch, "relay.sock");
+  try {
+    // The socket is inside the owner-only scratch directory. This process starts no native child.
+    const listening = await new Promise<boolean>(resolve => {
+      proxy.once("error", () => resolve(false));
+      proxy.listen(socket, () => resolve(true));
+    });
+    return listening ? await runCases(socket, cap, mode, stop, readOutput) : undefined;
+  } finally {
+    if (proxy.listening) await close(proxy);
+    await deps.shutdownProviders();
+  }
+}
+
+async function runCheck({ mode, evidenceRoot }: LiveArguments, out: (line: string) => void): Promise<boolean> {
+  const refuse = (code: string) => { out(JSON.stringify({ success: false, code })); return false; };
+  if (!await privateFolder(evidenceRoot)) return refuse("evidence_root_invalid");
+  const interrupt = new AbortController();
+  const stop = AbortSignal.any([interrupt.signal, AbortSignal.timeout(RUN_MS)]);
+  const onSignal = () => interrupt.abort();
+  for (const signal of SIGNALS) process.on(signal, onSignal);
+  try {
+    const scratch = await mkdtemp(join(await realpath(tmpdir()), "zai-"));
+    const result = await exercise(mode, scratch, stop).finally(() => rm(scratch, { recursive: true, force: true }));
+    if (result === undefined) return refuse("setup_failed");
+    const evidence = join(evidenceRoot, `zai-${mode}-${randomUUID()}`);
+    await mkdir(evidence, { mode: 0o700 });
+    await writeFile(join(evidence, "report.json"), `${JSON.stringify({ mode, ...result }, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+    out(JSON.stringify({ success: result.success, evidence }));
+    return result.success;
+  } catch { return refuse("probe_failed"); }
+  finally { for (const signal of SIGNALS) process.off(signal, onSignal); }
+}
+
+export const main = (args: readonly string[], io: Parameters<typeof gatedMain>[1]): Promise<number> => gatedMain(args, io, LIVE_PHRASE);
+
+if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const out = (line: string) => process.stdout.write(`${line}\n`);
+  process.exitCode = await main(process.argv.slice(2), {
+    env: process.env, stdinIsTTY: process.stdin.isTTY === true, stdoutIsTTY: process.stdout.isTTY === true,
+    ask: askLine, out, run: args => runCheck(args, out),
+  });
+}
