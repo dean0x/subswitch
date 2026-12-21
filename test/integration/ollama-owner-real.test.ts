@@ -5,8 +5,8 @@ import { once } from "node:events";
 import { connect, createServer } from "node:net";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
-import { linuxOwnerSource, proveOllamaOwner } from "../../src/ollama-owner.js";
-import type { OllamaOwnerConnection, OllamaOwnerDeps } from "../../src/ollama-owner.js";
+import { proveOllamaOwner } from "../../src/ollama-owner.js";
+import type { OllamaOwnerConnection } from "../../src/ollama-owner.js";
 
 const supported = process.platform === "darwin" || process.platform === "linux";
 const CHILD = `
@@ -44,38 +44,25 @@ async function stopChild(child: ChildProcess) {
   await closed;
 }
 
-function fixtureProc(pid: number): OllamaOwnerDeps | undefined {
-  if (process.platform !== "linux") return undefined;
-  // Give the proof a complete view of the fixture's processes. The CI user cannot
-  // inspect unrelated privileged processes in the runner's global /proc view.
-  return { platform: "linux", uid: process.getuid?.(), proc: {
-    ...linuxOwnerSource,
-    async *entries(path) {
-      if (path === "/proc") yield* [String(process.pid), String(pid)];
-      else yield* linuxOwnerSource.entries(path);
-    },
-  } };
-}
-
-function proveFixture(connection: OllamaOwnerConnection, pid: number) {
-  return proveOllamaOwner(connection, { deadline: Date.now() + 1_800, signal: AbortSignal.timeout(1_800) }, fixtureProc(pid));
+function proveFixture(connection: OllamaOwnerConnection) {
+  return proveOllamaOwner(connection, { deadline: Date.now() + 1_800, signal: AbortSignal.timeout(1_800) });
 }
 
 test("real IPv4 and IPv6 connections prove the child pid, not the same-user client pid", { skip: !supported, timeout: 4_000 }, async (t) => {
   assert.equal(typeof proveOllamaOwner, "function");
   const [v4, v6] = await Promise.all([withFixture(t, "127.0.0.1", 4), withFixture(t, "::1", 6)]);
   for (const { connection, pid } of [v4, v6]) {
-    assert.deepEqual(await proveFixture(connection, pid), { ok: true, value: { pid } });
+    assert.deepEqual(await proveFixture(connection), { ok: true, value: { pid } });
   }
 });
 
 test("a real wildcard listener is exposed even if the connection uses loopback", { skip: !supported, timeout: 4_000 }, async (t) => {
-  const { connection, pid } = await withFixture(t, "0.0.0.0", 4);
-  assert.deepEqual(await proveFixture(connection, pid), { ok: false, error: "listener_exposed" });
+  const { connection } = await withFixture(t, "0.0.0.0", 4);
+  assert.deepEqual(await proveFixture(connection), { ok: false, error: "listener_exposed" });
 });
 
 test("a real listener replaced by a second same-user process does not prove the old connection", { skip: !supported, timeout: 4_000 }, async (t) => {
-  const { child, connection, pid } = await withFixture(t, "127.0.0.1", 4);
+  const { child, connection } = await withFixture(t, "127.0.0.1", 4);
   const wait = { signal: AbortSignal.timeout(800) };
   const released = once(child, "message", wait);
   child.send("release");
@@ -84,5 +71,5 @@ test("a real listener replaced by a second same-user process does not prove the 
   const replacement = createServer().listen(connection.server.port, connection.server.host);
   t.after(() => { replacement.close(); });
   await once(replacement, "listening", wait);
-  assert.deepEqual(await proveFixture(connection, pid), { ok: false, error: "owner_refused" });
+  assert.deepEqual(await proveFixture(connection), { ok: false, error: "owner_refused" });
 });

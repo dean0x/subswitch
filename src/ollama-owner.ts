@@ -325,7 +325,7 @@ interface Holder {
   readonly path: string;
 }
 
-async function scanHolders(source: LinuxOwnerSource, wanted: ReadonlySet<string>, signal: AbortSignal): Promise<OwnerResult<ReadonlyMap<string, Holder>>> {
+async function scanHolders(source: LinuxOwnerSource, wanted: ReadonlySet<string>, uid: number, signal: AbortSignal): Promise<OwnerResult<ReadonlyMap<string, Holder>>> {
   const pids = await listPids(source, signal);
   if (!pids.ok) return pids;
   const holders = new Map<string, Holder>();
@@ -335,24 +335,34 @@ async function scanHolders(source: LinuxOwnerSource, wanted: ReadonlySet<string>
     const before = await readIdentity(source, pid, signal);
     if (!before.ok) return before;
     const seen = new Set<string>();
-    for await (const fd of source.entries(`/proc/${pid}/fd`)) {
-      if (signal.aborted || ++descriptors > MAX_DESCRIPTORS || decimal(fd) === undefined || seen.has(fd)) return unverified;
-      seen.add(fd);
-      const path = `/proc/${pid}/fd/${fd}`;
-      const target = await source.link(path);
-      const inode = /^socket:\[([1-9]\d{0,19})\]$/.exec(target)?.[1];
-      if (inode === undefined && (target === "" || target.startsWith("socket:"))) return unverified;
-      if (inode === undefined || !wanted.has(inode)) continue;
-      const previous = holders.get(inode);
-      if (previous !== undefined && previous.pid !== pid) return unverified;
-      holders.set(inode, { pid, identity: before.value, path });
+    try {
+      for await (const fd of source.entries(`/proc/${pid}/fd`)) {
+        if (signal.aborted || ++descriptors > MAX_DESCRIPTORS || decimal(fd) === undefined || seen.has(fd)) return unverified;
+        seen.add(fd);
+        const path = `/proc/${pid}/fd/${fd}`;
+        // The EACCES exception applies to folder reads, not descriptor links.
+        let target: string;
+        try {
+          target = await source.link(path);
+        } catch {
+          return unverified;
+        }
+        const inode = /^socket:\[([1-9]\d{0,19})\]$/.exec(target)?.[1];
+        if (inode === undefined && (target === "" || target.startsWith("socket:"))) return unverified;
+        if (inode === undefined || !wanted.has(inode)) continue;
+        const previous = holders.get(inode);
+        if (previous !== undefined && previous.pid !== pid) return unverified;
+        holders.set(inode, { pid, identity: before.value, path });
+      }
+    } catch (error) {
+      if (!(error instanceof Error) || !("code" in error) || error.code !== "EACCES" || before.value.uids.includes(uid)) return unverified;
     }
     const after = await readIdentity(source, pid, signal);
     if (!after.ok || !sameIdentity(before.value, after.value)) return unverified;
   }
   const after = await listPids(source, signal);
   if (!after.ok || pids.value.size !== after.value.size || [...pids.value].some((pid) => !after.value.has(pid))) return unverified;
-  return holders.size === wanted.size ? ok(holders) : unverified;
+  return holders.size === wanted.size ? ok(holders) : refused;
 }
 
 async function procEvidence(source: LinuxOwnerSource, connection: OllamaOwnerConnection, uid: number, signal: AbortSignal) {
@@ -378,7 +388,7 @@ async function proveLinux(connection: OllamaOwnerConnection, uid: number, source
   const before = await procEvidence(source, connection, uid, signal);
   if (!before.ok) return before;
   const { peer, wanted } = before.value;
-  const holders = await scanHolders(source, new Set(wanted.keys()), signal);
+  const holders = await scanHolders(source, new Set(wanted.keys()), uid, signal);
   if (!holders.ok) return holders;
   const owner = holders.value.get(peer.inode);
   if (owner === undefined) return unverified;
