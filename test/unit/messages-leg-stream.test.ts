@@ -4,7 +4,7 @@ import { pipeline } from "node:stream/promises";
 import { it } from "node:test";
 import { aggregateFrames } from "../../src/codex-response.js";
 import type { MessagesThinkingBlock } from "../../src/messages-leg-request.js";
-import { createMessagesSseTranslator } from "../../src/messages-leg-stream.js";
+import { createMessagesSseTranslator, type MessagesStreamOptions } from "../../src/messages-leg-stream.js";
 
 const replyErrors = {
   invalid_request_error: "Invalid request.", authentication_error: "Sign-in refused.",
@@ -26,11 +26,14 @@ const sse = <T extends { readonly type: string }>(data: T): string => `event: ${
 
 type Event = { readonly type: string; readonly [key: string]: unknown };
 
-const translate = async (events: readonly Event[] | string, maxTurnBytes = 2) => {
+type StreamPolicy = Pick<MessagesStreamOptions, "unknownStopReason" | "errorFrame" | "onErrorDecision">;
+
+const translate = async (events: readonly Event[] | string, maxTurnBytes = 2, policy: StreamPolicy = { unknownStopReason: "end_turn" }) => {
   const entries: { key: string; blocks: readonly MessagesThinkingBlock[] }[] = [];
   const options = {
     name: "Example", replyErrors, model: "wire-model", seed: "fixture", maxEventBytes: 1024, maxTurnBytes,
     conversationKey: "conversation", putThinking: (key: string, blocks: readonly MessagesThinkingBlock[]) => entries.push({ key, blocks }),
+    ...policy,
   };
   const stream = createMessagesSseTranslator(options);
   const frames: string[] = [];
@@ -76,6 +79,33 @@ it("replaces upstream error text with the supplied reply text", async () => {
   assert.deepEqual(frames, [sse({ ...error, error: { type: "rate_limit_error", message: "Rate limit reached." } })]);
 });
 
+it("uses only the mapped error text and reports one decision for the terminal frame", async () => {
+  const decisions: unknown[] = [];
+  const decision = { status: 429, headers: { "x-should-retry": "false" } };
+  const error = { type: "error", error: { type: "api_error", message: "private upstream detail" }, code: 1308 };
+  const { frames } = await translate([start, error, { ...error, code: 1302 }, stop], 2, {
+    unknownStopReason: "error",
+    errorFrame: (data) => data["code"] === 1308
+      ? { type: "rate_limit_error", text: "Plan limit reached.", decision }
+      : { type: "rate_limit_error", text: "Rate limit reached.", decision: { status: 429 } },
+    onErrorDecision: (reply) => decisions.push(reply),
+  });
+
+  assert.deepEqual(frames.slice(1), [sse({ type: "error", error: { type: "rate_limit_error", message: "Plan limit reached." } })]);
+  assert.deepEqual(decisions, [decision]);
+});
+
+it("uses the fixed fallback text when the error mapper finds no match", async () => {
+  const decisions: unknown[] = [];
+  const error = { type: "error", error: { type: "rate_limit_error", message: "private upstream detail" } };
+  const { frames } = await translate([error], 2, {
+    unknownStopReason: "error", errorFrame: () => undefined, onErrorDecision: (decision) => decisions.push(decision),
+  });
+
+  assert.deepEqual(frames, [sse({ type: "error", error: { type: "api_error", message: "Upstream failed." } })]);
+  assert.deepEqual(decisions, []);
+});
+
 it("uses the supplied display name in a protocol error", async () => {
   const { frames } = await translate([start]);
   const error = { type: "error", error: { type: "api_error", message: "Example stream ended before the message was complete" } };
@@ -102,6 +132,18 @@ const finish = (stopReason = "end_turn"): Event[] => [
   { type: "message_delta", delta: { stop_reason: stopReason, stop_sequence: null }, usage: { output_tokens: 30 } },
   stop,
 ];
+it("refuses an unknown stop reason without its upstream text or a completion frame", async () => {
+  const { frames, entries, warnings } = await translate([...turn, ...finish("private stop reason")], 2, {
+    unknownStopReason: "error",
+  });
+
+  assert.deepEqual(frames.slice(3), [sse({ type: "error", error: {
+    type: "api_error", message: "Example stream contained an unknown stop reason",
+  } })]);
+  assert.deepEqual(entries, []);
+  assert.deepEqual(warnings, ["unknown_stop_reason"]);
+});
+
 const payloads = (frames: readonly string[]): Event[] =>
   frames.map((frame) => JSON.parse(frame.split("\ndata: ")[1] ?? "") as Event);
 const folded = (frames: readonly string[]) => {

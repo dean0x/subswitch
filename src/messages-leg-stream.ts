@@ -1,6 +1,7 @@
 /** Parse Messages SSE, retain thinking for replay, and map faults to fixed replies. */
 import {
-  createAnthropicEventTranslator, type AnthropicEvent, type AnthropicEventFault, type AnthropicEventWarning, type HiddenBlockEvent,
+  createAnthropicEventTranslator, type AnthropicEvent, type AnthropicEventFault, type AnthropicEventWarning,
+  type HiddenBlockEvent, type UnknownStopReasonPolicy,
 } from "./anthropic-event-translator.js";
 import { createSseParser, type SseEvent } from "./codex-response.js";
 import { toAnthropicErrorSse, type AnthropicErrorType } from "./errors.js";
@@ -18,11 +19,25 @@ const PROTOCOL_ERRORS: Readonly<Record<AnthropicEventFault, string>> = {
   open_block: "ended with an open content block",
   missing_message_start: "did not start with message_start",
   incomplete_message: "ended before the message was complete",
+  unknown_stop_reason: "contained an unknown stop reason",
 };
+
+export interface MessagesErrorDecision {
+  readonly status: number;
+  readonly headers?: Readonly<Record<string, string>>;
+}
 
 export interface MessagesStreamOptions {
   readonly name: string;
   readonly replyErrors: Readonly<Record<AnthropicErrorType, string>>;
+  readonly unknownStopReason: UnknownStopReasonPolicy;
+  /** Map a parsed error event to fixed text. Never return text from the event. */
+  readonly errorFrame?: (data: AnthropicEvent) => {
+    readonly type: AnthropicErrorType;
+    readonly text: string;
+    readonly decision?: MessagesErrorDecision;
+  } | undefined;
+  readonly onErrorDecision?: (decision: MessagesErrorDecision) => void;
   /** The canonical model id that the client gets in message_start. */
   readonly model: string;
   /** Use a fresh UUID per response. Tests can supply a fixed seed. */
@@ -54,7 +69,8 @@ const finishDraft = (draft: ThinkingDraft): MessagesThinkingBlock => {
 };
 
 export const createMessagesSseTranslator = (options: MessagesStreamOptions) => {
-  const { name, replyErrors, model, seed, conversationKey, putThinking, maxEventBytes, maxTurnBytes } = options;
+  const { name, replyErrors, model, seed, conversationKey, putThinking, maxEventBytes, maxTurnBytes,
+    unknownStopReason, errorFrame, onErrorDecision } = options;
   const drafts = new Map<number, ThinkingDraft>();
   const thinking: MessagesThinkingBlock[] = [];
   const warnings = new Set<MessagesStreamWarning>();
@@ -69,6 +85,12 @@ export const createMessagesSseTranslator = (options: MessagesStreamOptions) => {
     if (data === undefined) return err(streamError("contained data that is not JSON"));
     if (!isEvent(data)) return err(streamError("contained an event without a type"));
     if (data.type === "error") {
+      if (errorFrame !== undefined) {
+        const frame = errorFrame(data);
+        if (frame === undefined) return err(toAnthropicErrorSse("api_error", replyErrors.api_error));
+        if (frame.decision !== undefined) onErrorDecision?.(frame.decision);
+        return err(toAnthropicErrorSse(frame.type, frame.text));
+      }
       const upstreamType = object(data["error"])?.["type"];
       const clientType = isErrorType(upstreamType, replyErrors) ? upstreamType : "api_error";
       return err(toAnthropicErrorSse(clientType, replyErrors[clientType]));
@@ -129,7 +151,7 @@ export const createMessagesSseTranslator = (options: MessagesStreamOptions) => {
   return {
     parser: createSseParser(maxEventBytes),
     translator: createAnthropicEventTranslator({
-      model, seed, hiddenBlock, decode,
+      model, seed, unknownStopReason, hiddenBlock, decode,
       renderProtocolError: (fault) => streamError(PROTOCOL_ERRORS[fault]),
       warn: (warning) => warnings.add(warning),
       onMessageStop: (firstToolId) => {

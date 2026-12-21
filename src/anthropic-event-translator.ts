@@ -11,7 +11,8 @@ export type AnthropicEvent = Readonly<Record<string, unknown>> & { readonly type
 export type AnthropicEventWarning = "unknown_event" | "unknown_stop_reason";
 export type AnthropicEventFault =
   | "duplicate_message_start" | "invalid_block_index" | "unsupported_block" | "unsupported_delta"
-  | "block_not_open" | "open_block" | "missing_message_start" | "incomplete_message";
+  | "block_not_open" | "open_block" | "missing_message_start" | "incomplete_message" | "unknown_stop_reason";
+export type UnknownStopReasonPolicy = "end_turn" | "error";
 
 export type HiddenBlockEvent =
   | { readonly kind: "start"; readonly index: number; readonly block: Readonly<Record<string, unknown>> }
@@ -25,6 +26,7 @@ type Block =
 interface AnthropicEventTranslatorOptions<Input> {
   readonly model: string;
   readonly seed: string;
+  readonly unknownStopReason: UnknownStopReasonPolicy;
   /** A failed decode carries a fixed terminal SSE frame, not upstream text. */
   readonly decode: (chunk: Input) => Result<AnthropicEvent, string>;
   readonly renderProtocolError: (fault: AnthropicEventFault) => string;
@@ -48,7 +50,7 @@ const usageOf = (value: unknown): Record<string, number> => {
 
 /** Convert decoded events to client SSE frames. The adapter owns upstream input and fixed errors. */
 export const createAnthropicEventTranslator = <Input>(options: AnthropicEventTranslatorOptions<Input>): Transform => {
-  const { model, seed, decode, renderProtocolError, warn, hiddenBlock, onMessageStop } = options;
+  const { model, seed, unknownStopReason, decode, renderProtocolError, warn, hiddenBlock, onMessageStop } = options;
   const blocks = new Map<number, Block>();
   let nextIndex = 0;
   let state: "waiting" | "started" | "terminal" = "waiting";
@@ -147,6 +149,7 @@ export const createAnthropicEventTranslator = <Input>(options: AnthropicEventTra
       stopReason = reason;
     } else if (reason !== null && reason !== undefined) {
       warn("unknown_stop_reason");
+      if (unknownStopReason === "error") { fail("unknown_stop_reason"); return; }
       stopReason = "end_turn";
     }
     const sequence = delta["stop_sequence"];

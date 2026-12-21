@@ -49,6 +49,7 @@ const rig = (t: TestContext, reply: Response | typeof fetch, options: RigOptions
       rate_limit_error: "Rate limit reached.", api_error: "Upstream failed.",
     },
     effort: { ids: { high: "high" }, default: "high" },
+    unknownStopReason: "end_turn",
   });
   const send = (request: Record<string, unknown>) =>
     handler.handleMessages(req, res, Buffer.from(JSON.stringify(request)), request, "wire-model");

@@ -18,7 +18,7 @@ import { runTranslatedLeg, type TranslatedLegOptions } from "./translated-leg.js
 type RunnerOptions<P extends ProviderId> = TranslatedLegOptions<ProviderCredential<P>>;
 type RunnerBounds = Pick<TranslatedLegOptions<unknown>, "requestTimeoutMs" | "streamIdleTimeoutMs" | "maxAggregateBytes">;
 
-export interface MessagesLegOptions<P extends ProviderId> {
+export interface MessagesLegOptions<P extends ProviderId> extends Pick<MessagesStreamOptions, "unknownStopReason" | "errorFrame"> {
   readonly name: string;
   readonly url: string;
   readonly bounds: RunnerBounds & { readonly maxSseEventBytes: number; readonly maxTurnBytes: number };
@@ -34,12 +34,12 @@ export interface MessagesLegOptions<P extends ProviderId> {
   readonly replyErrors: MessagesStreamOptions["replyErrors"];
   readonly aggregateId: P;
   readonly rejectToolChoice?: { readonly code: string; readonly event: `${NoInfer<P>}_${string}`; readonly error: ProxyError };
-  readonly effort: MessagesRequestOptions["effort"];
+  readonly effort?: NonNullable<MessagesRequestOptions["effort"]>;
 }
 
 export const createMessagesLegHandler = <P extends ProviderId>(deps: MessagesLegOptions<P>): ProviderHandler => {
   const { name, url, bounds, logger, auth, cache, fetchImpl, events, buildHeaders, renderUpstreamError,
-    jsonReplyError, replyErrors, aggregateId, rejectToolChoice, effort } = deps;
+    jsonReplyError, replyErrors, aggregateId, rejectToolChoice, effort, unknownStopReason, errorFrame } = deps;
   const getThinking: MessagesRequestOptions["getThinking"] = (key) => {
     const blocks = cache.get(key);
     return blocks?.every(isMessagesThinkingBlock) === true ? blocks : undefined;
@@ -62,7 +62,8 @@ export const createMessagesLegHandler = <P extends ProviderId>(deps: MessagesLeg
       const request = { ...parsed.data, model: canonicalModel };
       const conversationKey = deriveConversationKey(request);
       const { body, droppedEffort } = buildMessagesRequest(request, {
-        model: canonicalModel, getThinking, effort, ...(conversationKey === undefined ? {} : { conversationKey }),
+        model: canonicalModel, getThinking,
+        ...(effort === undefined ? {} : { effort }), ...(conversationKey === undefined ? {} : { conversationKey }),
       });
       if (droppedEffort !== undefined) {
         logger.log("warn", "unsupported_effort_dropped", { provider: aggregateId, effort: droppedEffort });
@@ -78,7 +79,8 @@ export const createMessagesLegHandler = <P extends ProviderId>(deps: MessagesLeg
         buildHeaders, renderUpstreamError, renderJsonResponse: jsonReplyError,
         createTranslator: () => {
           const stream = createMessagesSseTranslator({
-            name, replyErrors, model: canonicalModel, seed: randomUUID(), maxEventBytes: bounds.maxSseEventBytes,
+            name, replyErrors, unknownStopReason, ...(errorFrame === undefined ? {} : { errorFrame }),
+            model: canonicalModel, seed: randomUUID(), maxEventBytes: bounds.maxSseEventBytes,
             maxTurnBytes: bounds.maxTurnBytes, conversationKey, putThinking: (key, blocks) => cache.put(key, blocks),
           });
           diagnostics = stream.diagnostics;

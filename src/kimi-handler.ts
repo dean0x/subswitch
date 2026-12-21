@@ -62,7 +62,7 @@ export const createKimiHandler = (deps: KimiHandlerDeps): ProviderHandler => {
     buildHeaders: (credential) => kimiHeaders(auth.deviceId, credential),
     renderUpstreamError,
     jsonReplyError: () => ({ status: 502, type: "api_error", message: "Kimi returned a JSON reply to a stream request." }),
-    replyErrors: KIMI_REPLY_ERRORS,
+    replyErrors: KIMI_REPLY_ERRORS, unknownStopReason: "end_turn",
     aggregateId: "kimi", rejectToolChoice: KIMI_FORCED_TOOL_CHOICE,
     effort: { ids: KIMI_EFFORT_IDS, default: KIMI_DEFAULT_EFFORT },
   });

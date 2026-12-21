@@ -16,7 +16,7 @@ const translate = async (events: readonly AnthropicEvent[], hiddenBlock?: (event
   const warnings: AnthropicEventWarning[] = [];
   const stops: (string | undefined)[] = [];
   const translator = createAnthropicEventTranslator({
-    model: "claude-fixture", seed: "fixture",
+    model: "claude-fixture", seed: "fixture", unknownStopReason: "end_turn",
     decode: (packet: { readonly frame: AnthropicEvent }) => ok(packet.frame),
     ...(hiddenBlock === undefined ? {} : { hiddenBlock }),
     onMessageStop: (id) => stops.push(id),
