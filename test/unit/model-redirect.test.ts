@@ -278,13 +278,6 @@ describe("buildRedirectTable", () => {
     assert.match(result.error.join("\n"), /^modelRedirects\.claude-opus-5-5: target provider does not accept redirects$/);
   });
 
-  it("refuses Z.ai as a redirect target with or without metered opt-in", () => {
-    for (const rule of [{ target: "zai:glm" }, { target: "zai:glm", metered: true }]) {
-      const config = parsedConfig(load({ [source]: rule }, { providers: { zai: {} } }));
-      assert.deepEqual(build(config), { ok: false, error: [`modelRedirects.${source}: target provider does not accept redirects`] });
-    }
-  });
-
   it("lists a redirect to a removed route without a match even if its provider is active", () => {
     const target = "gemini:neon";
     const config = parsedConfig(load({ [source]: { target } }));
@@ -455,6 +448,7 @@ describe("primary redirect rules", () => {
       removed: { target: "gemini:gemini-4-hydrogen-low", refusal: "target route was removed" },
     };
     for (const [kind, { refusal, target }] of Object.entries(cases)) {
+      if (kind === "plan-key") continue;
       const config = parsedConfig(load(ruleFor({ target, metered: true })));
       const result = buildRedirectTable(config, id => {
         const profile = providerConfigFor(config, id);
@@ -463,6 +457,23 @@ describe("primary redirect rules", () => {
       });
       if (refusal === undefined) assert.ok(result.ok, target);
       else assert.deepEqual(result, { ok: false, error: [`modelRedirects.${source}.fallbacks.0: ${refusal}`] }, target);
+    }
+
+    const { target, refusal } = cases["plan-key"];
+    for (const metered of [undefined, true] as const) {
+      const entry = metered === undefined ? { target } : { target, metered };
+      for (const [rules, code, path, text, index] of [
+        [{ [source]: entry }, "redirect_unsupported", `modelRedirects.${source}`, "target provider does not accept redirects", {}],
+        [ruleFor(entry), "fallback_unsupported", `modelRedirects.${source}.fallbacks.0`, refusal, { fallbackIndex: 0 }],
+      ] as const) {
+        const config = parsedConfig(load(rules, { providers: { zai: {} } }));
+        assert.partialDeepStrictEqual(providerConfigFor(config, "zai"), { active: true, kind: "plan-key" });
+        const rule = config.modelRedirects[source];
+        assert.ok(rule);
+        assert.deepEqual(createRedirectRuleResolver(id => providerConfigFor(config, id))(source, rule),
+          { ok: false, error: { code, ...index } }, target);
+        assert.deepEqual(build(config), { ok: false, error: [`${path}: ${text}`] }, target);
+      }
     }
   });
 
