@@ -17,6 +17,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - If a subagent names a removed Gemini model, text `doctor` reports the pin as a failure and exits with code 1.
 - An enabled redirect to a registered `gemini:` target is a dead rule. Its turns stay on Claude.
   An enabled `primary` rule with a `gemini:` fallback stops config load with `target route was removed`. An off rule stays off.
+- The 0.15.1 CLI cannot stop or restart a relay from this release.
+  Before you install an earlier CLI, stop the foreground or detached relay with this release's `subswitch stop`.
 
 ## [0.15.1] - 2026-12-14
 
