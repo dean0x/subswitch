@@ -4,7 +4,9 @@ import { pathToFileURL } from "node:url";
 import { AGY_CONTROL_MATRIX, type AgyPrevention } from "../../src/agy-controls.js";
 import type { AgyMcpToolResult } from "../../src/agy-mcp.js";
 import { err, ok } from "../../src/result.js";
-import { askLine, confirmLive, parseArguments, privateFolder, type GateIO, type Mode } from "./live-check-shared.js";
+import { askLine, claudeClientEnv, claudePrintArgs, confirmLive, parseArguments, privateFolder, type GateIO, type Mode } from "./live-check-shared.js";
+import { nativeProcess } from "./native-process.js";
+import type { StartClaude } from "./agy-live-mode.js";
 
 const RUNS = ["text", "read_search", "cancel", "parallel"] as const;
 export type Run = typeof RUNS[number];
@@ -105,6 +107,23 @@ export async function dryRun() {
     success: runs.length === RUNS.length && runs.every(({ passed }) => passed) } as const;
 }
 
+const MAX_OUTPUT_TOKENS = 256;
+const startClaude: StartClaude = ({ run, folder, clientHome, clientConfig, address, session, prompt, signal, streamInput, allowedTools }) => {
+  const args = claudePrintArgs({ model: "agy:neon", tools: "Read,Grep", allowedTools });
+  if (streamInput === undefined) args.push("--max-turns", run === "text" ? "1" : "2", prompt);
+  else {
+    args[args.indexOf("--output-format") + 1] = "stream-json";
+    args.push("--input-format", "stream-json", "--verbose", "--include-partial-messages");
+  }
+  return nativeProcess("claude", args, {
+    cwd: folder, signal, timeoutMs: RUN_TIMEOUT_MS, maxBytes: RUN_REPLY_BYTES,
+    ...(streamInput === undefined ? {} : { streamInput }),
+    env: { PATH: process.env["PATH"], HOME: clientHome, CLAUDE_CONFIG_DIR: clientConfig,
+      ...claudeClientEnv(MAX_OUTPUT_TOKENS), ANTHROPIC_BASE_URL: `http://127.0.0.1:${address.port}`,
+      ANTHROPIC_AUTH_TOKEN: session.key },
+  });
+};
+
 interface MainIO extends GateIO { readonly out: (line: string) => void }
 
 async function main(args: readonly string[], io: MainIO): Promise<number> {
@@ -117,18 +136,33 @@ async function main(args: readonly string[], io: MainIO): Promise<number> {
     if (!plan.ok) return refuse(plan.error);
     const consent = await confirmLive(io, livePhrase());
     if (!consent.ok) return refuse(consent.error);
-    // Do not substitute the fake for the native client or dispatch a partial live check.
-    return refuse("live_adapter_unavailable");
   }
   if (!await privateFolder(parsed.evidenceRoot)) return refuse("evidence_root_invalid");
   try {
-    const result = await dryRun();
-    const dir = await mkdtemp(join(parsed.evidenceRoot, "agy-dry-"));
+    const result = parsed.mode === "live" ? await live() : await dryRun();
+    const dir = await mkdtemp(join(parsed.evidenceRoot, `agy-${parsed.mode}-`));
     await writeFile(join(dir, "report.json"), `${JSON.stringify(result, null, 2)}\n`, { mode: 0o600, flag: "wx" });
     io.out(JSON.stringify(result));
     return result.success ? 0 : 1;
   } catch {
-    return refuse("dry_check_failed");
+    return refuse("check_report_failed");
+  }
+}
+
+async function live() {
+  const interrupt = new AbortController();
+  const stop = () => interrupt.abort();
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+  for (const name of signals) process.on(name, stop);
+  try {
+    const [{ runLive }, { resolveLiveAgy }] = await Promise.all([import("./agy-live-mode.js"), import("../../src/server.js")]);
+    const signal = AbortSignal.any([interrupt.signal, AbortSignal.timeout(RUNS.length * RUN_TIMEOUT_MS + 10_000)]);
+    const { evidence, ...result } = await runLive({ runs: RUNS, ledger: createLedger(), signal,
+      timeoutMs: RUN_TIMEOUT_MS, replyBytes: RUN_REPLY_BYTES, checkResults, startClaude,
+      makeRunner: (admitSpawn) => resolveLiveAgy(undefined, process.env, admitSpawn) });
+    return { ...result, mode: "live", prevention: preventionReport(evidence, "live") } as const;
+  } finally {
+    for (const name of signals) process.off(name, stop);
   }
 }
 

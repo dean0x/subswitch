@@ -61,8 +61,10 @@ export interface AgyConversationDeps {
   readonly start: (context: StartContext) => Promise<Outcome<AgySession>>;
   readonly onStart?: () => void;
   readonly admitResults?: (answers: readonly AgyMcpToolResult[]) => boolean;
+  readonly admitTools?: (calls: readonly AgyToolUse[]) => boolean;
+  readonly onCleanCancel?: () => void;
   readonly report: (error: AgyErrorCode) => void;
-  readonly reportPrevention?: (result: AgyPrevention, hook: AgyHookEvidence) => void;
+  readonly reportPrevention?: (result: AgyPrevention, hook: AgyHookEvidence, searchWeb: boolean) => void;
   readonly recordUsage?: (sample: AgyUsageSample) => void;
 }
 
@@ -280,7 +282,7 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
     }
     const reportPrevention = (): void => {
       if (slot.violation === undefined) return;
-      deps.reportPrevention?.(slot.violation.result(), session?.hookEvidence?.() ?? "no_deny_record");
+      deps.reportPrevention?.(slot.violation.result(), session?.hookEvidence?.() ?? "no_deny_record", slot.violation.searchWeb);
       delete slot.violation;
     };
     slot.cleanup = Promise.resolve(stopped).then(() => {
@@ -342,7 +344,7 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
   const violate = (slot: Slot, id: string | undefined, update?: ObjectValue): void => {
     if (slot.violation !== undefined || slot.state.type === "dead"
       || (slot.state.type === "closing" && slot.state.reason === "stop")) return;
-    const violation = trackAgyViolation(id, slot.session?.bridgeName);
+    const violation = trackAgyViolation(id, slot.session?.bridgeName, id !== undefined && object(update?.rawInput)?.toolName === "search_web");
     slot.violation = violation;
     if (update !== undefined) violation.observe(update);
     stop(slot, "builtin_tool_blocked");
@@ -422,6 +424,7 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
     const entries = [...turn.entries.values()];
     if (entries.length === 0 || entries.some((entry) => entry.sent || !entry.call.isOpen())) { stop(slot, "result_not_used"); return; }
     const uses = entries.map(({ use }) => use);
+    if (deps.admitTools?.(uses) === false) { stop(slot, "tool_results_mismatch"); return; }
     const key = assistantKey(turn, uses);
     if (!key.ok) { stop(slot, "acp_protocol"); return; }
     const reply = slot.state.reply;
@@ -445,6 +448,7 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
       if (result.value.stopReason !== "cancelled" || !assistant.ok) { stop(slot); return; }
       turn.segment.parts.length = 0;
       idle(slot, turn.segment.key, { count: turn.segment.count, assistant: assistant.value });
+      deps.onCleanCancel?.();
       return;
     }
     if (turn.entries.size > 0) { stop(slot, "result_not_used"); return; }

@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { checkResults, createLedger, dryRun, livePhrase, planLive, preventionReport } from "../../e2e/gates/agy-live-check.js";
+import { cancelClient, controlRun, runLive } from "../../e2e/gates/agy-live-mode.js";
+import { prepareAgyWorkspaces } from "../../src/agy-workspace.js";
+import { fakeAgyInMemory } from "../helpers/agy-fake-acp.js";
 
 it("refuses the four-run plan without a separate version grant", () => {
   assert.deepEqual(planLive(undefined), { ok: false, error: "version_cap_required" });
@@ -85,4 +88,67 @@ it("runs all four dry scenarios through the fake without live evidence", async (
   assert.deepEqual(result.counts, { acp: 4, version: 5, prompts: 5, refused: false });
   assert.equal(result.prevention.B, "not_proven");
   assert.equal(result.liveCheck, "not run");
+});
+
+it("keeps the cancel follow-up behind the native result and the relay cancellation", () => {
+  const sent: string[] = [];
+  let closed = false;
+  const scratchClient = cancelClient("first", () => assert.fail("bad client input"));
+  scratchClient.streamInput.attach((line) => { sent.push(line); return true; }, () => { closed = true; });
+  const output = (value: unknown) => scratchClient.streamInput.stdout(Buffer.from(JSON.stringify(value) + "\n"));
+  output({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "one" } } });
+  assert.equal(JSON.parse(sent[1] ?? "{}").request?.subtype, "interrupt");
+  output({ type: "result", is_error: true });
+  assert.equal(sent.length, 2);
+  scratchClient.clean();
+  assert.equal(JSON.parse(sent[2] ?? "{}").type, "user");
+  output({ type: "result", is_error: false, result: "subswitch-ready" });
+  assert.equal(closed, true);
+  assert.equal(scratchClient.passed(), true);
+});
+
+it("refuses a Read input outside the run's fixture set before Claude Code sees it", () => {
+  const fixture = { path: "/fixture/case.json", output: "expected" };
+  let stopped = false;
+  const probe = controlRun("read_search", [fixture], checkResults, () => { stopped = true; }).probe(() => true);
+  assert.equal(probe.admitTools?.([{ type: "tool_use", id: "tool-1", name: "Read", input: { file_path: "/fixture/other.json" } }]), false);
+  assert.equal(stopped, true);
+});
+
+it("refuses a different tool result at the in-memory egress check", () => {
+  const fixture = { path: "/fixture/case.json", output: "expected" };
+  let stopped = false;
+  const probe = controlRun("read_search", [fixture], checkResults, () => { stopped = true; }).probe(() => true);
+  assert.equal(probe.admitTools?.([{ type: "tool_use", id: "tool-1", name: "Read", input: { file_path: fixture.path } }]), true);
+  assert.equal(probe.admitResults([{ content: [{ type: "text", text: "other" }] }]), false);
+  assert.equal(stopped, true);
+});
+
+it("runs the native relay path with fake executables and no provider traffic", async () => {
+  let responseFact = "not_called";
+  const result = await runLive({ runs: ["text"], ledger: createLedger(), signal: AbortSignal.timeout(5_000), timeoutMs: 4_000,
+    replyBytes: 256 * 1024, checkResults,
+    prepareWorkspaces: (state, port) => prepareAgyWorkspaces(state, port, {
+      entryPath: "/mock/hook.js", nodePath: "/mock/node",
+      fileFs: { uid: 100, realpath: (path) => path, checkExecutable: () => {},
+        lstat: (path) => ({ uid: 100, mode: 0o755, isFile: () => path.startsWith("/mock/"),
+          isDirectory: () => path === "/" || path === "/mock" }) },
+    }),
+    makeRunner: (admitSpawn) => fakeAgyInMemory({ prompts: [[{ kind: "text", deltas: ["subswitch-ready"] }]] }, {
+      admitSpawn, trace: async () => {}, connect: () => ({ open: async () => {}, call: async () => true, close: async () => 200 }),
+    }).runner,
+    startClaude: async ({ address, session, prompt, signal }) => {
+      const response = await fetch(`http://127.0.0.1:${address.port}/v1/messages`, { method: "POST", signal, redirect: "error",
+        headers: { authorization: `Bearer ${session.key}`, "content-type": "application/json" },
+        body: JSON.stringify({ model: "agy:neon", stream: true, max_tokens: 128, messages: [{ role: "user", content: prompt }] }),
+      });
+      const text = await response.text();
+      responseFact = `${response.status}:${text}`;
+      return { code: response.ok && text.includes("subswitch-ready") ? 0 : 1, signal: null,
+        stdout: '{"is_error":false,"result":"subswitch-ready"}', stderr: "" };
+    },
+  });
+  assert.deepEqual(result.reports.map(({ run, passed, usage, requests }) => ({ run, passed, usage, requests })),
+    [{ run: "text", passed: true, usage: "estimate", requests: 1 }], responseFact);
+  assert.deepEqual(result.counts, { acp: 1, version: 2, prompts: 1, refused: false });
 });

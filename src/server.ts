@@ -287,9 +287,11 @@ const signalCliGroup: SignalGroup = (pid, signal) => {
 /** Build a runner without file access or a child start. Each command checks the install first. */
 export const resolveLiveAgy = (
   binaryPath: string | undefined, env: Readonly<NodeJS.ProcessEnv> = process.env,
+  admitSpawn?: (kind: "acp" | "version") => boolean,
 ): AgyRunner => {
   const fs = liveCliBinaryFs();
-  return createAgyRunner(binaryPath, { env, spawn: spawnCli, signalGroup: signalCliGroup, fs: {
+  return createAgyRunner(binaryPath, { env, spawn: spawnCli, signalGroup: signalCliGroup,
+    ...(admitSpawn === undefined ? {} : { admitSpawn }), fs: {
     ...fs,
     readHeader: (path, maxBytes) => {
       const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);

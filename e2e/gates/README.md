@@ -163,7 +163,7 @@ request off the loopback host.
 `live-check-shared.ts` has the helpers that the Kimi, Cursor and redirect live checks share. Kimi uses a new Read fixture for each run.
 The redirect check uses the same folder helper with a copy of the repository `package.json`.
 
-## agy live-check gate (dry run only)
+## agy live-check gate
 
 Use an absolute path to a private, owner-only evidence folder that already exists.
 
@@ -171,16 +171,23 @@ Use an absolute path to a private, owner-only evidence folder that already exist
 npm run probe:agy -- --dry-run --evidence-root "$EVIDENCE_ROOT"
 ```
 
-The dry run uses an in-memory ACP peer and MCP calls. It starts no child, reads no `agy` file or sign-in, and opens no socket.
+The dry run uses an in-memory ACP peer and MCP calls. It starts no provider or native client, reads no `agy` file or sign-in, and opens no socket.
 It writes a `report.json` with fixed outcomes in a new subfolder of the evidence folder.
 The four dry cases cover text, a Read and a simulated `search_web` refusal, cancel and follow-up, and two parallel Reads.
 A simulated refusal never becomes live proof.
 
-The live check has not run. The gate refuses live dispatch because the native Claude Code adapter is not available.
-Do not run the live check or release the route without Dean's separate approvals.
-A live run needs a grant for five version checks, a terminal, and the exact typed consent phrase.
+The live check has not run. Do not run it or release the route without Dean's separate approvals.
+Build Subswitch first. Use a Node install that passes the route's local file checks.
+Use `--live` in place of `--dry-run` only after Dean gives the live go.
+Add `--version-check-cap 5` after the evidence folder only if Dean grants five version checks.
+Live mode refuses CI and requires a terminal and the exact typed consent phrase.
 Without the version grant, the complete plan exceeds the four-start cap and stops before any live work.
-The planned caps are four ACP starts and five prompts, with one, one, two, and one prompt in the four runs.
+The live caps are four ACP starts and five prompts, with one, one, two, and one prompt in the four runs.
+
+Each run uses a private scratch home and an isolated Claude Code folder with only its test files.
+The relay accepts only the run's prompt, issued tool calls and exact bounded fixture results.
+The cancel run uses the Claude Code stream interrupt after its first text delta, then sends a follow-up on the same client.
+Only a refusal from `agy` for the observed `search_web` call can prove prevention for class B.
 
 ## Cursor live check
 

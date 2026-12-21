@@ -30,6 +30,10 @@ export interface AgyLegRuntime {
 export interface AgyLegProbe {
   readonly admitPrompt: () => boolean;
   readonly admitResults: NonNullable<AgyConversationDeps["admitResults"]>;
+  readonly admitTools?: AgyConversationDeps["admitTools"];
+  readonly onCleanCancel?: AgyConversationDeps["onCleanCancel"];
+  readonly onPrevention?: AgyConversationDeps["reportPrevention"];
+  readonly onUsage?: AgyConversationDeps["recordUsage"];
 }
 
 interface AgyLegOptions {
@@ -201,6 +205,8 @@ export const createAgyLeg = (options: AgyLegOptions): ProviderHandler & { close(
   const report = (error: AgyErrorCode): void => { logger.log("warn", AGY_ERRORS[error].event); };
   const conversations = createAgyConversations(provider, {
     ...(options.probe === undefined ? {} : { admitResults: options.probe.admitResults }),
+    ...(options.probe?.admitTools === undefined ? {} : { admitTools: options.probe.admitTools }),
+    ...(options.probe?.onCleanCancel === undefined ? {} : { onCleanCancel: options.probe.onCleanCancel }),
     ...(now === undefined ? {} : { now }), ...(onStart === undefined ? {} : { onStart }),
     start: async (context) => {
       if (start === undefined) {
@@ -211,10 +217,11 @@ export const createAgyLeg = (options: AgyLegOptions): ProviderHandler & { close(
       }
       return start(context);
     },
-    report, recordUsage: (sample) => { recorder?.record(sample); },
-    reportPrevention: (result, hook) => {
+    report, recordUsage: (sample) => { recorder?.record(sample); options.probe?.onUsage?.(sample); },
+    reportPrevention: (result, hook, searchWeb) => {
       logger.log("warn", result === "refused_by_agy" ? AGY_EVENTS.refusedByAgy : AGY_EVENTS.preventionUnknown);
       options.onPrevention?.(result, hook);
+      options.probe?.onPrevention?.(result, hook, searchWeb);
     },
   });
   return {

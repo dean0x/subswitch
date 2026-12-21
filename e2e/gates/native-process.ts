@@ -276,6 +276,10 @@ export async function runWithObservedTeardown<T>(operation: () => T | Promise<T>
 export function nativeProcess(command: string, args: string[], options: {
   cwd: string; env: NodeJS.ProcessEnv; timeoutMs?: number; maxBytes?: number; signal?: AbortSignal;
   readonly onDiagnostic?: NativeProcessDiagnosticSink;
+  readonly streamInput?: {
+    readonly attach: (send: (line: string) => boolean, finish: () => void) => void;
+    readonly stdout: (chunk: Buffer) => void;
+  };
 }): Promise<NativeProcessResult> {
   return new Promise((resolve, reject) => {
     let sink: NativeProcessDiagnosticSink | undefined;
@@ -339,7 +343,12 @@ export function nativeProcess(command: string, args: string[], options: {
         if (bytes > (options.maxBytes ?? 2 * 1024 * 1024)) { stop("output_limit"); return; }
         parts.push(chunk);
       };
-      child.stdout.on("data", (chunk: Buffer) => collect(stdout, chunk));
+      child.stdout.on("data", (chunk: Buffer) => {
+        collect(stdout, chunk);
+        if (failure === undefined) {
+          try { options.streamInput?.stdout(chunk); } catch { stop("cancelled"); }
+        }
+      });
       child.stderr.on("data", (chunk: Buffer) => collect(stderr, chunk));
       child.stdin.on("error", () => undefined);
       child.once("error", () => { if (!closed) { failure ??= "spawn_error"; notify(); } });
@@ -355,9 +364,21 @@ export function nativeProcess(command: string, args: string[], options: {
           stdout: Buffer.concat(stdout).toString("utf8"), stderr: Buffer.concat(stderr).toString("utf8") });
         notify();
       });
-      // Native CLIs may wait for stdin EOF even when the prompt is an argument.
-      child.stdin.end();
       if (options.signal?.aborted) abort();
+      if (options.streamInput === undefined || failure !== undefined) {
+        // Native CLIs may wait for stdin EOF even when the prompt is an argument.
+        child.stdin.end();
+      } else {
+        let inputBytes = 0;
+        try {
+          options.streamInput.attach((line) => {
+            inputBytes += Buffer.byteLength(line) + 1;
+            if (failure !== undefined || closed || !child.stdin.writable || inputBytes > 16 * 1024 || line.includes("\n")) return false;
+            child.stdin.write(`${line}\n`);
+            return true;
+          }, () => { if (child.stdin.writable) child.stdin.end(); });
+        } catch { stop("cancelled"); }
+      }
     } catch (error) {
       failure ??= "spawn_error"; notify();
       reject(error); // Preserve setup/spawn rejection; no absence or cleanup claim.

@@ -25,10 +25,11 @@ export const toolCallId = (value: unknown): string | undefined =>
   typeof value === "string" && value.length > 0 && value.length <= 256 ? value : undefined;
 
 /** Keep booleans for just the first call that caused the stop. Never retain raw evidence. */
-export const trackAgyViolation = (id: string | undefined, bridgeName: string | undefined) => {
+export const trackAgyViolation = (id: string | undefined, bridgeName: string | undefined, searchWeb = false) => {
   let refused = false;
   let completed = false;
   return {
+    searchWeb,
     observe: (update: ObjectValue): void => {
       if (id === undefined || update.toolCallId !== id
         || (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update")) return;

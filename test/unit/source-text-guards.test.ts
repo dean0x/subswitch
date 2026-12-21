@@ -747,10 +747,10 @@ describe("source-text guards: removed Gemini route", () => {
   });
 });
 
-// G5: only the Cursor native child receives the loopback URL and in-memory admission value.
+// G5: only the Cursor and agy native children receive a loopback URL and in-memory admission value.
 const REPO_DIR = join(SRC_DIR, "..");
 const LIVE_CHECKS = ["e2e/gates/kimi-live-check.ts", "e2e/gates/cursor-live-check.ts",
-  "e2e/gates/live-check-shared.ts", "e2e/gates/agy-live-check.ts", "e2e/gates/agy-live-dry.ts"];
+  "e2e/gates/live-check-shared.ts", "e2e/gates/agy-live-check.ts", "e2e/gates/agy-live-dry.ts", "e2e/gates/agy-live-mode.ts"];
 const LIVE_CHECK_FILES = ["e2e/gates/kimi-live-*", "e2e/gates/cursor-live-*", "e2e/gates/agy-live-*", "e2e/gates/live-check-shared.ts"];
 const CLIENT_VARIABLE = /\b(?:ANTHROPIC_BASE_URL|CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)\b/;
 /** An object key, a property or index assignment, or a shell prefix that sets one of these variables. */
@@ -770,19 +770,30 @@ it("the package smoke script isolates both serve calls and checks normal exit", 
   assert.match(script, /^kill "\$\{SERVE_PID\}"\nwait "\$\{SERVE_PID\}"$/m);
 });
 
+const CURSOR_LIVE_CHILD = "e2e/gates/cursor-live-check.ts";
+const AGY_LIVE_CHILD = "e2e/gates/agy-live-check.ts";
+const CLIENT_CHILD_ENV = /env: \{ PATH: process\.env\["PATH"\], HOME: clientHome, CLAUDE_CONFIG_DIR: clientConfig,\s+\.\.\.claudeClientEnv\(MAX_OUTPUT_TOKENS\), ANTHROPIC_BASE_URL: `http:\/\/127\.0\.0\.1:\$\{address\.port\}`,\s+ANTHROPIC_AUTH_TOKEN: session\.key \}/;
+const stripNativeChildEnv = (file: string, text: string): string =>
+  file === CURSOR_LIVE_CHILD || file === AGY_LIVE_CHILD ? text.replace(CLIENT_CHILD_ENV, "") : text;
+
 describe("source-text guards: live checks", () => {
-  it("G5: only the Cursor native child gets a loopback URL and its admission value", () => {
-    const cursor = "e2e/gates/cursor-live-check.ts";
+  it("G5: only the Cursor and agy native children get a loopback URL and admission value", () => {
     const files = globSync(LIVE_CHECK_FILES, { cwd: REPO_DIR });
     for (const file of [...LIVE_CHECKS, "e2e/gates/kimi-live-fake-client.mjs",
       "e2e/gates/cursor-live-fake-client.ts"]) {
       assert.ok(files.includes(file), `The search must find ${file}`);
     }
-    const childEnv = /env: \{ PATH: process\.env\["PATH"\], HOME: clientHome, CLAUDE_CONFIG_DIR: clientConfig,\s+\.\.\.claudeClientEnv\(MAX_OUTPUT_TOKENS\), ANTHROPIC_BASE_URL: `http:\/\/127\.0\.0\.1:\$\{address\.port\}`,\s+ANTHROPIC_AUTH_TOKEN: session\.key \}/;
-    assert.match(readRepo(cursor), childEnv);
-    const checked = (file: string): string => file === cursor ? readRepo(file).replace(childEnv, "") : readRepo(file);
+    assert.match(readRepo(CURSOR_LIVE_CHILD), CLIENT_CHILD_ENV);
+    assert.match(readRepo(AGY_LIVE_CHILD), CLIENT_CHILD_ENV);
+    const checked = (file: string): string => stripNativeChildEnv(file, readRepo(file));
     assert.deepEqual(LIVE_CHECKS.filter((file) => liveCheckHasOverride(checked(file))), []);
     assert.deepEqual(files.filter((file) => CLIENT_VARIABLE_SET.test(checked(file))), []);
+  });
+
+  it("G5 control: refuses the exact native child environment in a third gate file", () => {
+    const exact = CLIENT_CHILD_ENV.exec(readRepo(CURSOR_LIVE_CHILD))?.[0];
+    assert.ok(exact);
+    assert.match(stripNativeChildEnv("e2e/gates/agy-live-third.ts", exact), CLIENT_VARIABLE_SET);
   });
 
   it("G5 positive control: the pattern finds each way to set a variable, and not a read", () => {
