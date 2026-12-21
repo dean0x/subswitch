@@ -8,7 +8,7 @@ import { MODEL_REGISTRY, routableModelCount, type ProviderId } from "./models.js
 
 const BANNER_HOST: CredentialKindTable<string> = {
   "api-key": ({ baseUrl }) => new URL(baseUrl).hostname,
-  "native-keychain": ({ baseUrl }) => new URL(baseUrl).hostname,
+  removed: () => "",
   "oauth-file": ({ baseUrl }) => {
     try {
       return new URL(baseUrl).hostname;
@@ -37,7 +37,7 @@ const cursorBannerCount = (allowPaidModels: boolean): number => CURSOR_FAMILIES.
 
 /** Use only config and compiled model versions, not sign-in or provider probes. */
 export const formatServeProviderBanner = (config: Config, id: ProviderId): string => {
-  const state = id === "codex" || id === "together" ? undefined : providerState(config.providers[id]);
+  const state = id === "codex" ? undefined : providerState(id, config.providers[id]);
   const count = id === "cursor" ? cursorBannerCount(config.providers.cursor.allowPaidModels) : routableModelCount(MODEL_REGISTRY, id);
   const credential = providerConfigFor(config, id);
   // Direct Together requests need the block. A metered redirect rule has its own banner line.

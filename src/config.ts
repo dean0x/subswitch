@@ -18,7 +18,6 @@ import { ownValue } from "./plain-object.js";
 import { TOGETHER_API_KEY_ENV, TOGETHER_KEYCHAIN_SERVICE } from "./together-auth.js";
 import { TOGETHER_DEFAULT_OUTPUT_CAP } from "./together-models.js";
 import { KIMI_CREDENTIALS_FOLDER, KIMI_DEFAULT_HOME, KIMI_REGION_TABLE, KIMI_REGIONS } from "./kimi-constants.js";
-import { GEMINI_DEFAULT_HOST, GEMINI_KEYCHAIN_ACCOUNT, GEMINI_KEYCHAIN_SERVICE, GEMINI_LOGIN_COMMAND } from "./gemini-constants.js";
 
 export const DEFAULT_PORT = 4141 as const;
 
@@ -505,7 +504,7 @@ const CursorProviderSchema = z.strictObject({
 
 const GeminiProviderSchema = z.strictObject({
   enabled: z.boolean().optional(),
-  baseUrl: CredentialUrlSchema.default(`https://${GEMINI_DEFAULT_HOST}`),
+  baseUrl: CredentialUrlSchema.optional(),
   aliases: AliasesSchema,
   requestTimeoutMs: z.number().int().positive().max(2_147_483_647).default(600_000),
   streamIdleTimeoutMs: z.number().int().positive().max(2_147_483_647).default(300_000),
@@ -790,26 +789,11 @@ export type Credential =
       readonly keychainService: typeof TOGETHER_KEYCHAIN_SERVICE;
     }
   | {
-      readonly kind: "native-keychain";
-      readonly baseUrl: string;
-      readonly defaultHost: string;
-      readonly keychainService: string;
-      readonly keychainAccount: string;
-      readonly loginCommand: string;
-      readonly renewal: "none";
-    }
-  | {
       readonly kind: "cli-signin";
       readonly binaryPath?: string;
       readonly loginCommand: string;
-    };
-
-type GeminiCredential = Extract<Credential, { kind: "native-keychain" }> & {
-  readonly defaultHost: typeof GEMINI_DEFAULT_HOST;
-  readonly keychainService: typeof GEMINI_KEYCHAIN_SERVICE;
-  readonly keychainAccount: typeof GEMINI_KEYCHAIN_ACCOUNT;
-  readonly loginCommand: typeof GEMINI_LOGIN_COMMAND;
-};
+    }
+  | { readonly kind: "removed" };
 
 type CredentialKind = Credential["kind"];
 
@@ -821,21 +805,39 @@ export const withCredential = <R>(credential: Credential, table: CredentialKindT
   switch (credential.kind) {
     case "oauth-file": return table["oauth-file"](credential);
     case "api-key": return table["api-key"](credential);
-    case "native-keychain": return table["native-keychain"](credential);
     case "cli-signin": return table["cli-signin"](credential);
+    case "removed": return table.removed(credential);
+    default: {
+      const exhaustive: never = credential;
+      return exhaustive;
+    }
   }
 };
+
+const PROVIDER_ADMISSION = {
+  codex: "auto",
+  together: "opt-in",
+  kimi: "auto",
+  gemini: "removed",
+  cursor: "auto",
+} as const satisfies Record<ProviderId, "auto" | "opt-in" | "removed">;
 
 const PROVIDER_STATES = {
   configured: { kind: "configured", requestable: true },
   auto: { kind: "auto", requestable: true },
   off: { kind: "off", requestable: false },
+  removed: { kind: "removed", requestable: false },
 } as const;
 
 /** Request eligibility does not imply a sign-in or enable startup probes. */
-export const providerState = ({ optedIn, enabled }: { readonly optedIn: boolean; readonly enabled?: boolean | undefined }) => {
+export const providerState = (id: ProviderId,
+  { optedIn, enabled }: { readonly optedIn: boolean; readonly enabled?: boolean | undefined },
+) => {
+  const admission = PROVIDER_ADMISSION[id];
+  if (admission === "removed") return PROVIDER_STATES.removed;
   if (enabled === false) return PROVIDER_STATES.off;
-  return optedIn ? PROVIDER_STATES.configured : PROVIDER_STATES.auto;
+  if (optedIn) return PROVIDER_STATES.configured;
+  return admission === "auto" ? PROVIDER_STATES.auto : PROVIDER_STATES.off;
 };
 
 /** The provider-neutral slice of config that doctor, health, and the CLI banner need. */
@@ -881,18 +883,6 @@ export const kimiCredentialFor = (provider: KimiProviderConfig): Extract<Credent
   requireHttps: true,
 });
 
-export const geminiRuntimeConfigFor = (provider: GeminiProviderConfig): GeminiCredential & Pick<ProviderRuntimeConfig, "displayName" | "active"> => ({
-  displayName: "Gemini",
-  active: provider.optedIn,
-  kind: "native-keychain",
-  baseUrl: provider.baseUrl,
-  defaultHost: GEMINI_DEFAULT_HOST,
-  keychainService: GEMINI_KEYCHAIN_SERVICE,
-  keychainAccount: GEMINI_KEYCHAIN_ACCOUNT,
-  loginCommand: GEMINI_LOGIN_COMMAND,
-  renewal: "none",
-});
-
 /**
  * Total map from ProviderId to its config slice.
  *
@@ -922,7 +912,7 @@ const PROVIDER_CONFIG_ACCESSORS: Readonly<Record<ProviderId, (config: Config) =>
     active: config.providers.kimi.optedIn,
     ...kimiCredentialFor(config.providers.kimi),
   }),
-  gemini: ({ providers: { gemini } }) => geminiRuntimeConfigFor(gemini),
+  gemini: () => ({ displayName: "Gemini", active: false, kind: "removed" }),
   cursor: ({ providers: { cursor } }) => ({
     displayName: "Cursor CLI",
     active: cursor.optedIn,
@@ -1376,7 +1366,7 @@ const detectConfiguredProviders = (raw: unknown, file: FileConfig): ReadonlySet<
     if (!Object.hasOwn(providers, id)) continue;
     const settings = file.providers[id];
     const enabled = "enabled" in settings ? settings.enabled : undefined;
-    if (providerState({ optedIn: true, enabled }).kind === "configured") found.add(id);
+    if (providerState(id, { optedIn: true, enabled }).kind === "configured") found.add(id);
   }
   return found;
 };

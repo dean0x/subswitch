@@ -22,7 +22,8 @@ import { globSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join, dirname } from "node:path";
 import { homedir } from "node:os";
-import { GEMINI_USER_AGENT } from "../../src/gemini-constants.js";
+import { providerState } from "../../src/config.js";
+
 import { PROVIDER_IDS } from "../../src/models.js";
 
 const SRC_DIR = join(dirname(fileURLToPath(import.meta.url)), "../../src");
@@ -273,7 +274,7 @@ describe("source-text guards: live deps factories", () => {
   it("G2: the guard catches each way to define a live factory or a runner outside server.ts", () => {
     const definitions = [
       "export const liveKimiStoreDeps = () => ({",
-      "function liveGeminiDeps() {",
+      "function liveFooDeps() {",
       "export function* liveFooDeps() {",
       "let liveFooDeps;",
       "export { build as liveFooDeps };",
@@ -288,7 +289,7 @@ describe("source-text guards: live deps factories", () => {
     for (const line of runners) {
       assert.deepEqual(liveFactoryViolations("relay-service.ts", line), ["loads node:child_process"]);
       assert.deepEqual(liveFactoryViolations("relay-exec.ts", line), []);
-      assert.notDeepEqual(liveFactoryViolations("gemini-renewal.ts", line), [], `The guard must catch: ${line}`);
+      assert.notDeepEqual(liveFactoryViolations("fixture-renewal.ts", line), [], `The guard must catch: ${line}`);
     }
     assert.notDeepEqual(liveFactoryViolations("doctor.ts", "togetherKeyReader: liveTogetherKeyReaderDeps(),"), [],
       "a file that is not a named caller must not call a live factory");
@@ -391,6 +392,8 @@ describe("source-text guards: relay lifecycle", () => {
 describe("source-text guards: model redirects", () => {
   it("G10: each provider leg declares a PROVIDER-ISOLATION test", () => {
     for (const id of PROVIDER_IDS) {
+      if (!providerState(id, { optedIn: true }).requestable) continue;
+
       const file = `integration/${id}-leg.test.ts`;
       assert.match(readFileSync(join(TEST_DIR, file), "utf8"),
         /^\s*(?:it|test)\(\s*["'`]PROVIDER-ISOLATION\b/m,
@@ -525,52 +528,13 @@ it("uses execFile with no shell for the Together Keychain read", () => {
   }
 });
 
-// G7: wire Gemini's live reader and transport only at the composition root.
-const GEMINI_MODULE = /(?:^|\/)gemini-[^/]+\.ts$/;
-const GEMINI_LIVE_CALL = /\b(?:createKeychainReader\s*\(|(?:globalThis\s*\.\s*)?fetch\s*\(|node:(?:http|https|http2|net|tls)\b)/;
-const KEYCHAIN_MUTATION = /\b(?:add|delete|update)-(?:generic|internet)-password\b/;
-const GEMINI_GRANT = /\bclient[_-]?secret\b|\bgrant[_-]?type\b/i;
-
-it("G7: only server.ts wires the live Gemini reader and fetch", () => {
-  const source = readSrc(LIVE_FACTORY_HOME);
-  assert.match(source, /export const liveGeminiDeps = /);
-  assert.match(source, /reader: createKeychainReader\(/);
-  assert.match(source, /fetch: liveGeminiFetch/);
-  const files = globSync("**/*.ts", { cwd: SRC_DIR }).filter((file) => GEMINI_MODULE.test(file));
-  assert.ok(files.includes("gemini-auth.ts") && files.includes("gemini-handler.ts"));
-  for (const file of files) {
-    assert.doesNotMatch(readSrc(file), GEMINI_LIVE_CALL, `Inject the Gemini reader and transport in ${file}`);
-  }
-  for (const text of ['createKeychainReader(deps)', 'fetch(url)', 'globalThis.fetch(url)', 'import https from "node:https"']) {
-    assert.match(text, GEMINI_LIVE_CALL);
-  }
-});
-
-it("G7: Gemini source has no Keychain mutations, client secrets or refresh grants", () => {
-  const files = globSync("**/*.ts", { cwd: SRC_DIR }).filter((file) => GEMINI_MODULE.test(file));
-  assert.ok(files.includes("gemini-auth.ts"));
-  for (const file of [...files, "keychain-read.ts"]) {
-    assert.doesNotMatch(readSrc(file), KEYCHAIN_MUTATION, file);
-    assert.doesNotMatch(readSrc(file), GEMINI_GRANT, file);
-  }
-  for (const verb of ["add", "delete", "update"]) assert.match(`${verb}-generic-password`, KEYCHAIN_MUTATION);
-  assert.match('client_secret: "fixture"', GEMINI_GRANT);
-  assert.match('grant_type: "refresh_token"', GEMINI_GRANT);
-  assert.doesNotMatch("refresh_token: z.string()", GEMINI_GRANT);
-});
-
-it("uses the User-Agent from the agy 1.5.20 capture", () => {
-  assert.equal(GEMINI_USER_AGENT,
-    "antigravity/cli/1.5.20 (aidev_client; os_type=darwin; arch=arm64; cl=1031873201; auth_method=consumer)");
-});
-
 it("TP-98: source files and current docs omit the Gemini terms sentence", () => {
   const prefix = "Google's terms do not allow third-party tools";
   const files = globSync([
     "{src,e2e,scripts}/**/*.{ts,mts,cts,js,mjs,cjs,sh}",
     "*.md", "{docs,e2e,.github,.devflow/features,.release,.claude}/**/*.md",
   ], { cwd: REPO_DIR });
-  assert.ok(files.includes("src/gemini-constants.ts") && files.includes("README.md"));
+  assert.ok(files.includes("src/gemini-models.ts") && files.includes("README.md"));
   assert.deepEqual(files.filter((file) => {
     const text = readRepo(file);
     const currentText = file === "CHANGELOG.md" ? text.split(/^## \[\d/m, 1)[0] ?? "" : text;
@@ -587,9 +551,9 @@ it("TP-98: the README Gemini section states what data goes to Google", () => {
 
 // G5: only the Cursor native child receives the loopback URL and in-memory admission value.
 const REPO_DIR = join(SRC_DIR, "..");
-const LIVE_CHECKS = ["e2e/gates/kimi-live-check.ts", "e2e/gates/gemini-live-check.ts", "e2e/gates/cursor-live-check.ts",
+const LIVE_CHECKS = ["e2e/gates/kimi-live-check.ts", "e2e/gates/cursor-live-check.ts",
   "e2e/gates/live-check-shared.ts"];
-const LIVE_CHECK_FILES = ["e2e/gates/kimi-live-*", "e2e/gates/gemini-live-*", "e2e/gates/cursor-live-*", "e2e/gates/live-check-shared.ts"];
+const LIVE_CHECK_FILES = ["e2e/gates/kimi-live-*", "e2e/gates/cursor-live-*", "e2e/gates/live-check-shared.ts"];
 const CLIENT_VARIABLE = /\b(?:ANTHROPIC_BASE_URL|CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)\b/;
 /** An object key, a property or index assignment, or a shell prefix that sets one of these variables. */
 const CLIENT_VARIABLE_SET = /\b(?:ANTHROPIC_BASE_URL|CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)["'`]?\]?\s*(?::|=(?!=))/;
@@ -612,7 +576,7 @@ describe("source-text guards: live checks", () => {
   it("G5: only the Cursor native child gets a loopback URL and its admission value", () => {
     const cursor = "e2e/gates/cursor-live-check.ts";
     const files = globSync(LIVE_CHECK_FILES, { cwd: REPO_DIR });
-    for (const file of [...LIVE_CHECKS, "e2e/gates/kimi-live-fake-client.mjs", "e2e/gates/gemini-live-fake-client.ts",
+    for (const file of [...LIVE_CHECKS, "e2e/gates/kimi-live-fake-client.mjs",
       "e2e/gates/cursor-live-fake-client.ts"]) {
       assert.ok(files.includes(file), `The search must find ${file}`);
     }

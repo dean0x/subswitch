@@ -127,19 +127,20 @@ test("bare Cursor families send the mapped CLI ID and get the fixed reply when o
     assert.equal(response.status, 200);
     assert.deepEqual((await messageOf(response)).content, [textBlock(`${name} reply`)]);
   }
-  const expectGeminiOff = async () => {
+  const expectGeminiRemoved = async () => {
     const reply = await relay.post({ ...request("carbon"), model: "carbon" });
     assert.equal(reply.status, 400);
-    assert.deepEqual(await reply.json(), errorBody("invalid_request_error", "Gemini is not turned on."));
+    assert.deepEqual(await reply.json(), errorBody("invalid_request_error",
+      "The Gemini route was removed. Subswitch no longer sends the agy sign-in."));
   };
-  await expectGeminiOff();
+  await expectGeminiRemoved();
   relay.reload({ enabled: false });
   for (const name of ["grok", "cursor:grok"]) {
     const reply = await relay.post({ ...request(name), model: name });
     assert.equal(reply.status, 400);
     assert.deepEqual(await reply.json(), errorBody("invalid_request_error", "Cursor is not turned on."));
   }
-  await expectGeminiOff();
+  await expectGeminiRemoved();
   assert.deepEqual(relay.forms.flatMap(form => form.kind === "run" ? [form.model] : []), ["grok-4.7-medium", "composer-2.5"]);
   assert.equal(relay.upstream.requests.length, 0);
 });

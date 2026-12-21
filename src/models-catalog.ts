@@ -109,8 +109,7 @@ export const buildPickerCatalog = (config: Config) => {
   const providers = enumerateDestinations(config).filter(row => row.routing === "registry").map(({ id }) => {
     const qualifier = `${id}:`;
     if (id === "codex") return { id, qualifier, enabled: true };
-    if (id === "together") return { id, qualifier, enabled: config.providers.together.optedIn };
-    return { id, qualifier, enabled: providerState(config.providers[id]).requestable,
+    return { id, qualifier, enabled: providerState(id, config.providers[id]).requestable,
       ...(id === "cursor" ? { allowPaidModels: config.providers.cursor.allowPaidModels } : {}) };
   });
   return {

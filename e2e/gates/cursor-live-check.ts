@@ -186,7 +186,7 @@ export function preflight(userConfig: Result<LoadConfigResult, ProxyError>, mcpE
   { paidGrok = false, billing = cursorBilling }: { readonly paidGrok?: boolean; readonly billing?: typeof cursorBilling } = {}):
   Result<void, "user_config_invalid" | "user_config_has_cursor_block" | "mcp_entry_missing" | "grok_not_in_pool"> {
   if (!userConfig.ok) return err("user_config_invalid");
-  if (providerState(userConfig.value.config.providers.cursor).kind !== "auto") return err("user_config_has_cursor_block");
+  if (providerState("cursor", userConfig.value.config.providers.cursor).kind !== "auto") return err("user_config_has_cursor_block");
   if (!mcpEntry) return err("mcp_entry_missing");
   if (paidGrok && !isCursorPoolBilling(billing(GROK_ID))) return err("grok_not_in_pool");
   return ok(undefined);

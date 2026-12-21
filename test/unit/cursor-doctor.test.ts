@@ -43,15 +43,13 @@ const fixture = (output: Replies = replies) => {
 };
 
 const examine = async (cursorRunner: NonNullable<DoctorIO["cursorRunner"]>,
-  providers: { readonly cursor?: { readonly enabled?: boolean; readonly allowPaidModels?: boolean };
-    readonly gemini?: { readonly enabled?: boolean } } = { cursor: { allowPaidModels: false } },
+  providers: { readonly cursor?: { readonly enabled?: boolean; readonly allowPaidModels?: boolean } } = { cursor: { allowPaidModels: false } },
   pins: readonly string[] = []) => {
   const loaded = loadConfig({ configPath: "fixture.json", globalConfigPath: false, env: {}, homeDir: "/fixture/home",
     readFile: () => JSON.stringify({ providers }) });
   assert.ok(loaded.ok);
   const lines: string[] = [];
   const hosts: string[] = [];
-  let keychainCalls = 0;
   const files = new Map(pins.map((model, i) => [`agent-${i}.md`, `---\nmodel: ${model}\n---\n`]));
   const code = await runDoctor(loaded.value.config, "fixture.json", true, {
     write: (line) => lines.push(line),
@@ -60,9 +58,8 @@ const examine = async (cursorRunner: NonNullable<DoctorIO["cursorRunner"]>,
     tlsConnect: async (host) => { hosts.push(host); return { kind: "reachable" }; },
     color: false, listAgentFiles: async () => [...files.keys()], readTextFile: async (path) => files.get(path) ?? "",
     cursorRunner,
-    keychainReader: { probe: async () => { keychainCalls++; return err("missing"); } },
   }, loaded.value.configuredProviders);
-  return { code, report: lines.filter((line) => !line.startsWith("  codex.authFile:")).join("\n"), hosts, keychainCalls };
+  return { code, report: lines.filter((line) => !line.startsWith("  codex.authFile:")).join("\n"), hosts };
 };
 
 it("shows only checked Cursor values and uses the neutral runner forms", async () => {
@@ -149,27 +146,23 @@ it("does not report charges for a paid pin with explicit opt-out (TP-100)", asyn
 
 it("TP-128: text doctor accepts auto provider pins without a sign-in check", async () => {
   const { calls, cursorRunner } = fixture();
-  const pins = ["gemini:carbon", "cursor:composer", "kimi", "cursor:claude-opus-5-5-high"];
-  const { code, report, hosts, keychainCalls } = await examine(cursorRunner, {}, pins);
+  const pins = ["cursor:composer", "kimi", "cursor:claude-opus-5-5-high"];
+  const { code, report, hosts } = await examine(cursorRunner, {}, pins);
   assert.equal(code, 0);
   assert.doesNotMatch(report, /provider is not configured|can incur charges|cursor sign-in:/);
-  assert.equal(keychainCalls, 0);
   assert.equal(calls.length, 0);
-  assert.ok(!hosts.includes("api.kimi.ai") && !hosts.includes("daily-cloudcode-pa.googleapis.com"));
+  assert.deepEqual(hosts, ["api.anthropic.com", "chatgpt.com", "api.together.ai"]);
 
-  const configured = await examine(cursorRunner, { cursor: {}, gemini: {} }, pins);
+  const configured = await examine(cursorRunner, { cursor: {} }, pins);
   assert.match(configured.report, /cursor sign-in: +signed in/);
-  assert.equal(configured.keychainCalls, 1);
   assert.deepEqual(calls.map(([, args]) => args[0]), ["--version", "status", "models"]);
 });
 
-it("TP-128: explicit off does not suppress an unconfigured agent finding", async () => {
+it("TP-128: reports an unconfigured Cursor pin without a sign-in check", async () => {
   const { calls, cursorRunner } = fixture();
-  const result = await examine(cursorRunner, { cursor: { enabled: false }, gemini: { enabled: false } },
-    ["gemini:carbon", "cursor:composer"]);
-  assert.equal(result.code, 1);
-  assert.equal(result.report.match(/provider is not configured/g)?.length, 2);
-  assert.equal(result.keychainCalls, 0);
+  const result = await examine(cursorRunner, { cursor: { enabled: false } }, ["cursor:composer"]);
+  assert.equal(result.code, 0);
+  assert.match(result.report, /agent model: +info .*provider is not configured/);
   assert.deepEqual(calls, []);
 });
 

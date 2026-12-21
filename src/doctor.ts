@@ -6,12 +6,10 @@ import { isDeepStrictEqual } from "node:util";
 import { createColors } from "picocolors";
 import { formatRedirectRule } from "./cli-report.js";
 import {
-  aliasesByProvider, codexCredentialFor, geminiRuntimeConfigFor, kimiCredentialFor, providerConfigFor, providerState, withCredential, PROJECT_ALIAS_REJECTED,
+  aliasesByProvider, codexCredentialFor, kimiCredentialFor, providerConfigFor, providerState, withCredential, PROJECT_ALIAS_REJECTED,
   type CodexProviderConfig, type Config, type CredentialKindTable, type CursorProviderConfig, type KimiProviderConfig, type ProviderConfigs,
-  type ProviderRuntimeConfig, type TogetherProviderConfig,
+  type TogetherProviderConfig,
 } from "./config.js";
-import { createKeychainReader, type KeychainReaderDeps, type KeychainReadError } from "./keychain-read.js";
-import { GEMINI_USER_AGENT } from "./gemini-constants.js";
 import { inspectAuthFile, type AuthInspection } from "./codex-auth.js";
 import { buildRedirectTable, redirectSummary, RedirectSummarySchema, redirectTargets, type RedirectTable } from "./model-redirect.js";
 import { isPlainObject } from "./plain-object.js";
@@ -30,8 +28,6 @@ import { CURSOR_ERRORS, type CursorErrorCode } from "./cursor-errors.js";
 import { cursorBilling, cursorBillingState } from "./cursor-models.js";
 import { readCursorCommandOutput, readCursorModels, type CursorRunner } from "./cursor-runner.js";
 import { readCursorSignIn, type CursorSignIn } from "./cursor-sign-in.js";
-
-type KeychainProbe = Pick<ReturnType<typeof createKeychainReader>, "probe">;
 
 // ---------------------------------------------------------------------------
 // Per-provider auth inspection: neutral row types
@@ -69,6 +65,7 @@ export type OauthFileFault =
 export type DoctorAuthInspection =
   /** The provider needs its block and the block is absent: the inspector read and stat nothing. */
   | { readonly kind: "not-opted-in" }
+  | { readonly kind: "removed" }
   | {
       readonly kind: "oauth-file";
       readonly authFile: string;
@@ -78,11 +75,6 @@ export type DoctorAuthInspection =
   | {
       readonly kind: "api-key";
       readonly key: { readonly kind: "present"; readonly source: string } | { readonly kind: "missing" | "malformed" | "aborted" };
-    }
-  | {
-      readonly kind: "native-keychain";
-      readonly loginCommand: string;
-      readonly result: Result<{ readonly modifiedAtMs: number }, KeychainReadError | "probe_unavailable">;
     }
   | { readonly kind: "cli-signin"; readonly check: Result<CursorInspection, CursorStartupFault> };
 
@@ -183,23 +175,13 @@ const inspectCursor = async (slice: CursorProviderConfig, io: DoctorIO): Promise
     signIn, catalog }) };
 };
 
-const inspectNativeKeychain = async (
-  credential: Extract<ProviderRuntimeConfig, { kind: "native-keychain" }>, reader: KeychainProbe | KeychainReaderDeps | undefined,
-): Promise<DoctorAuthInspection> => {
-  if (!credential.active) return { kind: "not-opted-in" };
-  const { keychainService: service, keychainAccount: account, loginCommand } = credential;
-  const probe = reader === undefined || "probe" in reader ? reader : createKeychainReader(reader);
-  const result = probe === undefined ? err("probe_unavailable" as const) : await probe.probe({ service, account });
-  return { kind: "native-keychain", loginCommand, result };
-};
-
 // ---------------------------------------------------------------------------
 // Per-provider auth inspector registry (totality anchor)
 //
 // One inspector per ProviderId, keyed by id: a ProviderId without an entry is a
 // tsc error. Each inspector takes its own provider's config slice and the doctor
 // io, and does its own credential read, so each provider applies its own store
-// checks. The shared Keychain arm uses the credential kind; the other arms use this record.
+// checks.
 // ---------------------------------------------------------------------------
 
 export const PROVIDER_AUTH_INSPECTORS: {
@@ -208,7 +190,7 @@ export const PROVIDER_AUTH_INSPECTORS: {
   codex: inspectCodexAuth,
   together: inspectTogetherKey,
   kimi: inspectKimiAuth,
-  gemini: (slice, io) => inspectNativeKeychain(geminiRuntimeConfigFor(slice), io.keychainReader),
+  gemini: async () => ({ kind: "removed" }),
   cursor: inspectCursor,
 };
 
@@ -364,7 +346,6 @@ export interface DoctorIO {
   readonly kimiStore?: Pick<KimiStoreDeps, "openStore" | "now">;
   /** One registered runner for the three neutral-folder commands. */
   readonly cursorRunner?: Result<{ readonly binaryPath: string; readonly runner: CursorRunner }, CursorStartupFault> | undefined;
-  readonly keychainReader?: KeychainProbe | KeychainReaderDeps;
   readonly providerConfigFor?: typeof providerConfigFor;
   readonly httpGet: (url: string) => Promise<HttpGetResult>;
   readonly tlsConnect: (host: string, port: number) => Promise<TlsStatus>;
@@ -436,7 +417,7 @@ export const runDoctor = async (
   io.write(row("anthropic.baseUrl:", config.anthropic.baseUrl));
   for (const id of PROVIDER_IDS) {
     const credential = providerConfigFor(config, id);
-    if (credential.kind !== "cli-signin") io.write(row(`${id}.baseUrl:`, credential.baseUrl));
+    if (credential.kind !== "cli-signin" && credential.kind !== "removed") io.write(row(`${id}.baseUrl:`, credential.baseUrl));
   }
 
   const resolveProvider = io.providerConfigFor ?? providerConfigFor;
@@ -531,50 +512,25 @@ export const runDoctor = async (
     return { lines: [row(`${id} auth:`, `${status}${reason} (${hint})`)], failed: optedIn, credentialUsable: false };
   };
 
-  const nativeKeychainCheck = (
-    id: ProviderId, { result, loginCommand }: Extract<DoctorAuthInspection, { kind: "native-keychain" }>, optedIn: boolean,
-  ): ProviderCheck => {
-    if (result.ok) {
-      return {
-        lines: [
-          row(`${id} auth:`, passStr("Keychain item found")),
-          row("Keychain modified:", new Date(result.value.modifiedAtMs).toISOString()),
-        ],
-        failed: false, credentialUsable: true,
-      };
-    }
-    const status = optedIn ? failStr("UNAVAILABLE") : pc.dim("unconfigured");
-    return {
-      lines: [row(`${id} auth:`, `${status} (${result.error} — run \`${loginCommand}\`)`)],
-      failed: optedIn, credentialUsable: false,
-    };
-  };
-
   const runtimeProviders = PROVIDER_IDS.map((id) => ({ id, credential: resolveProvider(config, id) }));
 
   // Dispatch by id: the generic key keeps each inspector paired with its own config slice.
   const inspectProvider = <K extends ProviderId>(id: K): Promise<DoctorAuthInspection> =>
     PROVIDER_AUTH_INSPECTORS[id](config.providers[id], io);
 
-  const checkOneProvider = async ({ id, credential }: typeof runtimeProviders[number]): Promise<ProviderCheck> => {
-    const inspection = credential.kind === "native-keychain"
-      ? await inspectNativeKeychain(credential, io.keychainReader)
-      : await inspectProvider(id);
+  const checkOneProvider = async ({ id }: typeof runtimeProviders[number]): Promise<ProviderCheck> => {
+    const inspection = await inspectProvider(id);
     const optedIn = configuredProviderIds.has(id) || (redirects.ok &&
       redirects.value.rules.some(rule => redirectTargets(rule).some(target => target.provider === id)));
     switch (inspection.kind) {
+      case "removed": return { lines: [row(`${id} auth:`, pc.dim("removed"))], failed: false, credentialUsable: false };
       case "not-opted-in": return {
-        lines: [row(`${id} auth:`, pc.dim(id === "gemini" ? "not configured" : "not turned on") +
+        lines: [row(`${id} auth:`, pc.dim("not turned on") +
           ` (add a "providers.${id}" block to the user configuration or to a file selected with SUBSWITCH_CONFIG)`)],
         failed: false, credentialUsable: false,
       };
       case "oauth-file": return oauthFileCheck(id, inspection, optedIn);
       case "api-key": return apiKeyCheck(id, inspection, optedIn);
-      case "native-keychain": {
-        const check = nativeKeychainCheck(id, inspection, optedIn);
-        if (id !== "gemini" || !credential.active) return check;
-        return { ...check, lines: [...check.lines, row("Gemini user agent:", GEMINI_USER_AGENT)] };
-      }
       case "cli-signin": {
         const { check: result } = inspection;
         if (!result.ok) return {
@@ -613,7 +569,7 @@ export const runDoctor = async (
   // Only URL parsing is guarded here; a probe rejection must never be swallowed.
   const providerHosts = runtimeProviders.map(({ id, credential }) => {
     // A provider without its block or a network host gets no probe.
-    if (!credential.active || credential.kind === "cli-signin") return { id, host: "" };
+    if (!credential.active || credential.kind === "cli-signin" || credential.kind === "removed") return { id, host: "" };
     try {
       return { id, host: new URL(credential.baseUrl).hostname };
     } catch {
@@ -707,16 +663,16 @@ export const runDoctor = async (
     }),
   );
 
-  // A pin to a key or Keychain provider fails the check if its credential is absent.
+  // A pin to an API key provider fails the check if its key is absent.
   const pinNeedsKey: CredentialKindTable<boolean> = {
-    "oauth-file": () => false, "api-key": () => true, "native-keychain": () => true, "cli-signin": () => false,
+    "oauth-file": () => false, "api-key": () => true, "cli-signin": () => false, removed: () => false,
   };
   const keyRequiredProviders = new Set(runtimeProviders.filter(({ credential }) => withCredential(credential, pinNeedsKey)).map(({ id }) => id));
   const cursor = config.providers.cursor;
   const namedSources = new Set(Object.keys(config.modelRedirects).filter(source => !isReservedAnthropicName(source)));
   // Auto mode is not credential evidence. Text doctor leaves its sign-in check to the request path.
   const autoProviders = new Set((["gemini", "kimi", "cursor"] as const)
-    .filter(id => providerState(config.providers[id]).kind === "auto"));
+    .filter(id => providerState(id, config.providers[id]).kind === "auto"));
   const agentFindings = checkAgentModels(fileTexts, table, providersWithCredentials,
     cursor.optedIn && cursor.allowPaidModels, MODEL_REGISTRY, keyRequiredProviders, namedSources, autoProviders);
   const findingTags = { fail: failStr("FAIL"), info: pc.dim("info") };

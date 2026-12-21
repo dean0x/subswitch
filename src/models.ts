@@ -725,16 +725,11 @@ const INVALID_QUALIFIED_MODEL_ERRORS = {
     status: 400, type: "invalid_request_error", headers: {},
     text: "Invalid model id after the together: qualifier.",
   },
-  gemini: {
-    status: 400, type: "invalid_request_error", headers: {},
-    text: "Invalid model id after the gemini: qualifier.",
-  },
 } as const;
 
-/** Return a fixed reply for an invalid_qualified resolution without using the id. */
+/** Return a fixed reply for an invalid id in a supported provider namespace. */
 export const invalidQualifiedModelError = (name: string | undefined) => {
   if (name?.startsWith(CURSOR_MODEL_QUALIFIER)) return INVALID_QUALIFIED_MODEL_ERRORS.cursor;
-  if (name?.startsWith("gemini:")) return INVALID_QUALIFIED_MODEL_ERRORS.gemini;
   return INVALID_QUALIFIED_MODEL_ERRORS.together;
 };
 

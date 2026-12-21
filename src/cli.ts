@@ -9,7 +9,7 @@ import { createColors } from "picocolors";
 import { type Config, type LoadConfigResult, aliasesByProvider, enumerateDestinations, loadConfig, providerState, resolveConfigCandidates, DEFAULT_PORT } from "./config.js";
 import { prepareConfigReload, type ConfigReloadSource, type PreparedConfigReload } from "./config-reload.js";
 import { cursorPolicy, formatServeProviderBanner, formatRedirectBanner, modelProviderRows, modelRedirectRows } from "./cli-report.js";
-import { liveCursorCommandDeps, liveDoctorJsonDeps, liveGeminiDeps, liveKimiStoreDeps, liveTogetherKeyReaderDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
+import { liveCursorCommandDeps, liveDoctorJsonDeps, liveKimiStoreDeps, liveTogetherKeyReaderDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
 import { CURSOR_ERRORS } from "./cursor-errors.js";
 import { CURSOR_MODEL_QUALIFIER, cursorBilling, cursorBillingState } from "./cursor-models.js";
 import { readCursorModels } from "./cursor-runner.js";
@@ -646,7 +646,6 @@ const doctor = async (result: LoadConfigResult, client: Client): Promise<void> =
       togetherKeyReader: liveTogetherKeyReaderDeps(),
       kimiStore: { openStore, now },
       cursorRunner: await prepareCursorCommand(result.config),
-      ...(result.config.providers.gemini.optedIn ? { keychainReader: liveGeminiDeps().reader } : {}),
       httpGet: makeLiveHttpGet(),
       tlsConnect: makeLiveTlsConnect(),
       color,
@@ -709,9 +708,17 @@ const modelsJson = (result: LoadConfigResult, client: Client): void => {
 
 const cursorModelsLine = async ({ providers: { cursor }, port }: Config): Promise<string> => {
   const prefix = `  ${CURSOR_MODEL_QUALIFIER}<model-id>`;
-  const state = providerState(cursor);
-  if (state.kind === "auto") return `${prefix}  →  auto (no block)`;
-  if (state.kind === "off") return `${prefix}  →  turned off (enabled: false)`;
+  const state = providerState("cursor", cursor);
+  switch (state.kind) {
+    case "auto": return `${prefix}  →  auto (no block)`;
+    case "off": return `${prefix}  →  turned off (enabled: false)`;
+    case "removed": return `${prefix}  →  removed`;
+    case "configured": break;
+    default: {
+      const exhaustive: never = state;
+      return exhaustive;
+    }
+  }
   const ready = await liveCursorCommandDeps({ binaryPath: cursor.binaryPath, port });
   const { allowPaidModels } = cursor;
   const mode = allowPaidModels ? "paid models allowed" : "base pool only";

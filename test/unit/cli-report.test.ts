@@ -4,19 +4,18 @@ import { z } from "zod";
 import { loadConfig, enumerateDestinations, providerConfigFor } from "../../src/config.js";
 import { cursorPolicy, formatProviderBanner, formatRedirectBanner, modelProviderRows, modelRedirectRows } from "../../src/cli-report.js";
 import { buildRedirectTable } from "../../src/model-redirect.js";
-import { keychainBackedCodex } from "../fixtures/native-keychain.js";
 
 const config = loadConfig({ configPath: "/fixture/config.json", readFile: () => "{}", env: {} });
 assert.ok(config.ok);
 
-it("shows only the host for an active Keychain credential in the banner", () => {
-  const credential = keychainBackedCodex(true)(config.value.config, "codex");
-  assert.equal(formatProviderBanner("codex", 1, credential), "  codex     1 model  → upstream.example.test");
+it("shows only the host for an active OAuth provider in the banner", () => {
+  const credential = providerConfigFor(config.value.config, "codex");
+  assert.equal(formatProviderBanner("codex", 1, credential), "  codex     1 model  → chatgpt.com");
 });
 
-it("shows no host for an inactive Keychain credential in the banner", () => {
-  const credential = keychainBackedCodex(false)(config.value.config, "codex");
-  assert.equal(formatProviderBanner("codex", 1, credential), "  codex     1 model  (not turned on)");
+it("shows no host for an inactive provider in the banner", () => {
+  const credential = providerConfigFor(config.value.config, "kimi");
+  assert.equal(formatProviderBanner("kimi", 1, credential), "  kimi      1 model  (not turned on)");
 });
 
 it("formats one banner line per rule with its resolved target and applicable tag", () => {
@@ -168,9 +167,8 @@ it("keeps only public fields in the rule rows and Cursor policy", () => {
   });
 });
 
-it("lists model provider metadata without any Keychain fields", () => {
-  const destinations = enumerateDestinations(config.value.config, keychainBackedCodex(true));
-  assert.equal(destinations.some((d) => d.routing === "registry" && d.credential.kind === "native-keychain"), true);
+it("lists model provider metadata without credential fields", () => {
+  const destinations = enumerateDestinations(config.value.config);
   assert.deepEqual(modelProviderRows(destinations).find((row) => row.id === "codex"), {
     id: "codex", displayName: "Codex", routing: "registry",
   });

@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import childProcess, { execFile } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
+import { randomUUID } from "node:crypto";
+
 import { z } from "zod";
 import { startSubswitch, startFakeUpstream } from "./fake-upstreams.js";
 import { loadConfig } from "../../src/config.js";
@@ -12,8 +14,7 @@ import { makeLiveHttpGet, probeSubswitch } from "../../src/doctor.js";
 import { classifyRelay } from "../../src/relay-record.js";
 import { systemClock } from "../../src/routing/clock.js";
 import { createProxyServer, listenServer } from "../../src/server.js";
-import { buildTestDeps } from "../helpers/server-deps.js";
-import { keychainBackedCodex } from "../fixtures/native-keychain.js";
+import { buildTestDeps, refusingProviderDeps } from "../helpers/server-deps.js";
 
 const cleanups: (() => Promise<void>)[] = [];
 let authDir: string;
@@ -36,14 +37,14 @@ const startHealthProxy = (baseUrl: string, authFileName = "missing.json") =>
   });
 
 for (const active of [true, false]) {
-  it(`reports a Keychain provider configured=${active} without credential I/O`, async (t) => {
+  it(`reports Together configured=${active} without credential I/O`, async (t) => {
     const platform = Object.getOwnPropertyDescriptor(process, "platform");
     assert.ok(platform);
     Object.defineProperty(process, "platform", { ...platform, value: "darwin" });
     t.after(() => { Object.defineProperty(process, "platform", platform); });
 
     const loaded = loadConfig({ configPath: "fixture", env: {}, readFile: () => JSON.stringify({
-      providers: { codex: { authFile: join(authDir, "missing.json") } },
+      providers: { codex: { authFile: join(authDir, "missing.json") }, ...(active ? { together: {} } : {}) },
     }) });
     assert.ok(loaded.ok);
     const exec = t.mock.method(childProcess, "execFile", (...args: unknown[]) => {
@@ -54,7 +55,9 @@ for (const active of [true, false]) {
     t.after(() => { exec.mock.restore(); syncBuiltinESMExports(); });
     const refusedStoreCalls: string[] = [];
     const built = buildTestDeps(loaded.value.config, { log: () => {} }, {
-      refusedStoreCalls, providerConfigFor: keychainBackedCodex(active),
+      refusedStoreCalls,
+      providerDeps: { together: { ...refusingProviderDeps(refusedStoreCalls).together,
+        env: active ? { TOGETHER_API_KEY: randomUUID() } : {} } },
     });
     assert.ok(built.ok);
     const server = createProxyServer(built.value);
@@ -65,9 +68,9 @@ for (const active of [true, false]) {
     const response = await fetch(`http://127.0.0.1:${address.port}/__subswitch/health`);
     assert.equal(response.status, 200);
     const body = await response.json() as { providers: readonly { id: string; modelCount: number }[] };
-    const row = body.providers.find(({ id }) => id === "codex");
+    const row = body.providers.find(({ id }) => id === "together");
     assert.ok(row);
-    assert.deepEqual(row, { id: "codex", configured: active, modelCount: row.modelCount });
+    assert.deepEqual(row, { id: "together", configured: active, modelCount: row.modelCount, keySource: active ? "env" : null });
     assert.equal(exec.mock.callCount(), 0, "health must not call execFile");
     assert.deepEqual(refusedStoreCalls, []);
 
