@@ -1,43 +1,55 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import { resolveTrustedAppBundle, resolveTrustedExecutable, type AppBundleTrustFs } from "../../src/binary-trust.js";
+import {
+  resolveTrustedAppBundle, resolveTrustedAppCli, resolveTrustedExecutable, type AppBundleTrustFs,
+} from "../../src/binary-trust.js";
 import { err, ok } from "../../src/result.js";
 
-const bundle = "/install/Example.app";
-const contents = `${bundle}/Contents`;
-const plist = `${contents}/Info.plist`;
-const launcher = `${contents}/MacOS/Example`;
-const cli = `${contents}/Resources/agent`;
+const appPaths = (parent: string) => {
+  const bundle = `${parent}/Example.app`;
+  const contents = `${bundle}/Contents`;
+  return { bundle, contents, plist: `${contents}/Info.plist`, launcher: `${contents}/MacOS/Example`,
+    cli: `${contents}/Resources/agent` };
+};
+const { bundle, contents, plist, launcher, cli } = appPaths("/install");
 const alias = "/links/Example.app";
 const cliLink = "/tools/agent";
 const refused = err("untrusted_path");
 
-type Entry = Readonly<{ kind: "file" | "directory" | "link"; uid: number; mode: number }>;
+type Entry = Readonly<{ kind: "file" | "directory" | "link"; uid: number; gid?: number; mode: number }>;
 const directory: Entry = { kind: "directory", uid: 0, mode: 0o755 };
 const file: Entry = { kind: "file", uid: 100, mode: 0o755 };
 const link: Entry = { kind: "link", uid: 0, mode: 0o777 };
+const adminDirectory: Entry = { ...directory, gid: 80, mode: 0o40775 };
+const applicationFolder = "/Applications";
+const mac = appPaths(applicationFolder);
+const allowMacApplications = { allowMacApplications: true };
 
 const fsWith = (
   overrides: Readonly<Record<string, Entry>> = {},
   resolves: Readonly<Record<string, string>> = {},
   links: Readonly<Record<string, string>> = {},
+  parent = "/install",
 ): AppBundleTrustFs => {
+  const { bundle, contents, plist, launcher, cli } = appPaths(parent);
   const entries: Readonly<Record<string, Entry>> = {
-    "/": directory, "/install": directory, "/links": directory, "/tools": directory,
+    "/": directory, [parent]: directory, "/links": directory, "/tools": directory,
     [alias]: link, [cliLink]: link, [bundle]: { ...directory, uid: 100 },
     [contents]: directory, [`${contents}/MacOS`]: directory, [`${contents}/Resources`]: directory,
     [plist]: { ...file, mode: 0o644 }, [launcher]: file, [cli]: file, ...overrides,
   };
+  const targets: Readonly<Record<string, string>> = { [alias]: bundle, [cliLink]: cli };
   return {
     uid: 100,
-    realpath: (path) => resolves[path] ?? (path === alias ? bundle : path === cliLink ? cli : path),
+    platform: "darwin",
+    realpath: (path) => resolves[path] ?? targets[path] ?? path,
     lstat: (path) => {
       const entry = entries[path];
       assert.ok(entry, `Unexpected path: ${path}`);
       return { isFile: () => entry.kind === "file", isDirectory: () => entry.kind === "directory",
-        isSymbolicLink: () => entry.kind === "link", uid: entry.uid, mode: entry.mode };
+        isSymbolicLink: () => entry.kind === "link", uid: entry.uid, gid: entry.gid ?? 0, mode: entry.mode };
     },
-    readlink: (path) => links[path] ?? (path === alias ? bundle : assert.fail(`Unexpected link: ${path}`)),
+    readlink: (path) => links[path] ?? targets[path] ?? assert.fail(`Unexpected link: ${path}`),
     checkExecutable: (path) => assert.notEqual((entries[path]?.mode ?? 0) & 0o111, 0, "Not executable"),
     readBundleExecutable: (path) => {
       assert.equal(path, plist);
@@ -45,6 +57,65 @@ const fsWith = (
     },
   };
 };
+
+const macFsWith = (overrides: Readonly<Record<string, Entry>> = {}) =>
+  fsWith({ [applicationFolder]: adminDirectory, ...overrides }, {}, {}, applicationFolder);
+
+it("accepts the macOS Applications folder with the option on", () => {
+  assert.deepEqual(resolveTrustedAppBundle(mac.bundle, macFsWith(), allowMacApplications),
+    ok({ bundle: mac.bundle, executable: mac.launcher }));
+});
+
+it("refuses the macOS Applications folder by default", () => {
+  assert.deepEqual(resolveTrustedAppBundle(mac.bundle, macFsWith()), refused);
+  assert.deepEqual(resolveTrustedExecutable(cliLink, macFsWith()), refused);
+});
+
+for (const [name, parent] of Object.entries({
+  "world write": { ...adminDirectory, mode: 0o40777 },
+  "a setgid bit": { ...adminDirectory, mode: 0o42775 },
+  "another group": { ...adminDirectory, gid: 20 },
+  "the current user's UID": { ...adminDirectory, uid: 100 },
+  "a symlink instead of a directory": { ...adminDirectory, kind: "link" as const },
+})) {
+  it(`refuses the Applications folder with ${name}`, () => {
+    const fs = macFsWith({ [applicationFolder]: parent });
+    assert.deepEqual(resolveTrustedAppBundle(mac.bundle, fs, allowMacApplications), refused);
+  });
+}
+
+it("refuses the Applications folder on another platform", () => {
+  const fs = { ...macFsWith(), platform: "linux" as const };
+  assert.deepEqual(resolveTrustedAppBundle(mac.bundle, fs, allowMacApplications), refused);
+});
+
+it("refuses another group-writable parent with the same metadata", () => {
+  assert.deepEqual(resolveTrustedAppBundle(bundle, fsWith({ "/install": adminDirectory }), allowMacApplications), refused);
+});
+
+it("accepts the CLI link into a trusted app bundle", () => {
+  assert.deepEqual(resolveTrustedAppCli(cliLink, macFsWith(), allowMacApplications), ok(mac.cli));
+});
+
+it("refuses the CLI link into an app with writable metadata", () => {
+  const fs = macFsWith({ [mac.plist]: { ...file, mode: 0o664 } });
+  assert.deepEqual(resolveTrustedAppCli(cliLink, fs, allowMacApplications), refused);
+});
+
+it("refuses a foreign-owned CLI link even when the bundle is trusted", () => {
+  const fs = macFsWith({ [cliLink]: { ...link, uid: 101 } });
+  assert.deepEqual(resolveTrustedAppCli(cliLink, fs, allowMacApplications), refused);
+});
+
+it("refuses a CLI link under a writable directory even when the bundle is trusted", () => {
+  const fs = macFsWith({ "/tools": { ...directory, mode: 0o775 } });
+  assert.deepEqual(resolveTrustedAppCli(cliLink, fs, allowMacApplications), refused);
+});
+
+it("accepts a trusted standalone CLI without an app bundle", () => {
+  const standalone = "/tools/standalone";
+  assert.deepEqual(resolveTrustedAppCli(standalone, fsWith({ [standalone]: file }), allowMacApplications), ok(standalone));
+});
 
 it("returns the real bundle and the launcher that its metadata names", () => {
   const differentLauncher = `${contents}/MacOS/Example GUI`;

@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
 import { accessSync, closeSync, constants, lstatSync, openSync, readlinkSync, readSync, realpathSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { it } from "node:test";
-import { resolveTrustedAppBundle, resolveTrustedExecutable, type AppBundleTrustFs } from "../../src/binary-trust.js";
-import { err, ok } from "../../src/result.js";
+import { resolveTrustedAppBundle, resolveTrustedAppCli, type AppBundleTrustFs } from "../../src/binary-trust.js";
+import { ok } from "../../src/result.js";
 
 const bundle = "/Applications/Ollama.app";
 const launcher = join(bundle, "Contents/MacOS/Ollama");
 const bundledCli = join(bundle, "Contents/Resources/ollama");
-const cliCandidates = [bundledCli, "/usr/local/bin/ollama", "/opt/homebrew/bin/ollama"];
+const cliLink = "/usr/local/bin/ollama";
+const homebrewCli = "/opt/homebrew/bin/ollama";
+const options = { allowMacApplications: true };
 
 // Read only the XML form of the installed test app's metadata.
 const readBundleExecutable = (path: string): string | undefined => {
@@ -25,6 +27,7 @@ const readBundleExecutable = (path: string): string | undefined => {
 
 const fs: AppBundleTrustFs = {
   uid: process.getuid?.(),
+  platform: process.platform,
   lstat: lstatSync,
   realpath: realpathSync.native,
   readlink: readlinkSync,
@@ -32,26 +35,29 @@ const fs: AppBundleTrustFs = {
   readBundleExecutable,
 };
 
-it("checks the installed Ollama app and its CLI paths without a start", (t) => {
-  if (process.env["CI"]) return t.skip("Local install layout check; disabled on CI");
-  if (process.platform !== "darwin") return t.skip("The app layout requires macOS");
-  if (lstatSync(bundle, { throwIfNoEntry: false }) === undefined) return t.skip("No app at /Applications/Ollama.app");
+const layoutSkipReason = (): string | undefined => {
+  if (process.env["CI"]) return "Local install layout check; disabled on CI";
+  if (process.platform !== "darwin") return "The app layout requires macOS";
+  if (lstatSync(bundle, { throwIfNoEntry: false }) === undefined) return `No app at ${bundle}`;
+};
 
-  assert.equal(readBundleExecutable(join(bundle, "Contents/Info.plist")), "Ollama");
-  assert.ok(lstatSync(launcher).isFile());
-  const app = resolveTrustedAppBundle(bundle, fs);
-  const parentMode = lstatSync(dirname(bundle)).mode;
-  // A group- or world-writable Applications directory lacks the supported layout.
-  const unsupported = (parentMode & 0o022) !== 0 && (parentMode & 0o1000) === 0;
-  const rejected = err("untrusted_path");
+it("accepts the installed Ollama app without a start", (t) => {
+  const skip = layoutSkipReason();
+  if (skip !== undefined) return t.skip(skip);
 
-  assert.deepEqual(app, unsupported ? rejected : ok({ bundle, executable: launcher }));
-  assert.deepEqual(resolveTrustedExecutable(launcher, fs), unsupported ? rejected : ok(launcher));
-  for (const path of cliCandidates) {
-    if (path !== bundledCli && lstatSync(path, { throwIfNoEntry: false }) === undefined) continue;
-    const target = realpathSync.native(path);
-    const blocked = unsupported && target.startsWith(`${bundle}/`);
-    assert.deepEqual(resolveTrustedExecutable(path, fs), blocked ? rejected : ok(target), path);
+  assert.deepEqual(resolveTrustedAppBundle(bundle, fs, options), ok({ bundle, executable: launcher }));
+});
+
+it("accepts the installed Ollama CLI link without a start", (t) => {
+  const skip = layoutSkipReason();
+  if (skip !== undefined) return t.skip(skip);
+  const link = lstatSync(cliLink, { throwIfNoEntry: false });
+  if (link === undefined) return t.skip(`No CLI link at ${cliLink}`);
+
+  assert.ok(link.isSymbolicLink(), `Expected a CLI link at ${cliLink}`);
+  assert.deepEqual(resolveTrustedAppCli(cliLink, fs, options), ok(bundledCli));
+  assert.deepEqual(resolveTrustedAppCli(bundledCli, fs, options), ok(bundledCli));
+  if (lstatSync(homebrewCli, { throwIfNoEntry: false }) !== undefined) {
+    assert.deepEqual(resolveTrustedAppCli(homebrewCli, fs, options), ok(realpathSync.native(homebrewCli)));
   }
-  if (unsupported) t.skip(`No supported app layout: /Applications has mode ${(parentMode & 0o7777).toString(8)}`);
 });
