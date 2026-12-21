@@ -76,7 +76,7 @@ const chatChunk = z.strictObject({
   model: text, ...remoteKeys, created_at: timestamp,
   message: z.strictObject({
     role: text, content: text, thinking: optionalText, images: texts.optional(),
-    tool_calls: z.array(z.strictObject({ id: optionalText,
+    tool_calls: z.array(z.strictObject({ id: z.unknown().optional(),
       function: z.strictObject({ index: integer, name: text, arguments: jsonObject }) })).optional(),
     tool_name: optionalText, tool_call_id: optionalText,
   }),

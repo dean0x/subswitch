@@ -59,3 +59,21 @@ export const ollamaChatErrorReplies = {
   "0.40.24": chatErrors,
   "0.40.25": chatErrors,
 } as const;
+
+// Ollama v0.40.23-v0.40.25 api/types.go:206-245,655-710. Exercise the local keys.
+export const ollamaChatChunk = {
+  model: "llama3:latest", created_at: "2026-12-21T12:00:00.123456789Z",
+  message: { role: "assistant", content: "" }, done: false,
+} as const;
+
+export const ollamaChatChunkWithOptionalKeys = {
+  ...ollamaChatChunk,
+  message: {
+    ...ollamaChatChunk.message, thinking: "private", images: ["YQ=="], tool_name: "weather", tool_call_id: "call_example",
+    tool_calls: [{ id: "call_sample12", function: { name: "weather", index: 17, arguments: { City: "Paris" } } }],
+  },
+  done: true, done_reason: "stop", _debug_info: { rendered_template: "private", image_count: 1 },
+  logprobs: [{ token: "a", logprob: -1, bytes: [97], top_logprobs: [{ token: "b", logprob: -2, bytes: [98] }] }],
+  total_duration: 100, load_duration: 30, prompt_eval_count: 20, prompt_eval_cached_count: 0,
+  prompt_eval_duration: 10, eval_count: 2, eval_duration: 60,
+} as const;

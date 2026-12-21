@@ -1,0 +1,321 @@
+import { Buffer } from "node:buffer";
+import { Transform } from "node:stream";
+import { TextDecoder } from "node:util";
+import {
+  createAnthropicEventTranslator, type AnthropicEvent, type AnthropicEventWarning, type HiddenBlockEvent,
+} from "./anthropic-event-translator.js";
+import { MAX_CONTENT_BLOCKS } from "./codex-response.js";
+import { toAnthropicErrorSse } from "./errors.js";
+import { hasOllamaRemoteMarker } from "./ollama-discovery.js";
+import { renderOllamaError } from "./ollama-errors.js";
+import { selectOllamaRuleSet } from "./ollama-models.js";
+import { object, ownValue } from "./plain-object.js";
+import { ReasoningCache } from "./reasoning-cache.js";
+import { err, ok, type Result } from "./result.js";
+
+const MIB = 1024 * 1024;
+export const OLLAMA_LINE_BYTES = 4 * MIB;
+export const OLLAMA_REPLY_BYTES = 64 * MIB;
+const TOOL_ARGUMENT_BYTES = MIB;
+const THINKING_TURN_BYTES = MIB;
+const LF = 0x0a;
+const EMPTY_BUFFER = Buffer.alloc(0);
+const UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const TOOL_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
+export type OllamaStreamFailure =
+  | { readonly code: "cloud_refused" | "stream_error" }
+  | { readonly code: "bad_reply"; readonly unknownKey?: true };
+type OllamaStreamWarning = AnthropicEventWarning | "thinking_too_large";
+type EventRecord = Result<AnthropicEvent, string | null>;
+
+interface ToolCall {
+  readonly id: string | undefined;
+  readonly name: string;
+  readonly argumentsJson: string;
+}
+
+interface ChatEnd {
+  readonly reason: string | undefined;
+  readonly usage: { readonly input_tokens: number; readonly output_tokens: number };
+}
+
+interface ChatChunk {
+  readonly text: string;
+  readonly thinking: string | undefined;
+  readonly tools: readonly ToolCall[];
+  readonly end: ChatEnd | undefined;
+}
+
+const badReply = () => err<OllamaStreamFailure>({ code: "bad_reply" });
+const unknownKey = () => err<OllamaStreamFailure>({ code: "bad_reply", unknownKey: true });
+
+function serializeArguments(input: Readonly<Record<string, unknown>>): string | undefined {
+  try {
+    let finite = true;
+    const json = JSON.stringify(input, (_key: string, value: unknown) => {
+      if (typeof value === "number" && !Number.isFinite(value)) finite = false;
+      return value;
+    });
+    return finite && Buffer.byteLength(json) <= TOOL_ARGUMENT_BYTES ? json : undefined;
+  } catch {
+    // A JSON object can be too deep for the serializer.
+    return undefined;
+  }
+}
+
+/** Check one UTF-8 line, with or without its LF. Use the send-time server version. */
+export function validateOllamaChunk(bytes: Uint8Array, serverVersion: string): Result<ChatChunk, OllamaStreamFailure> {
+  const line = bytes.at(-1) === LF ? bytes.subarray(0, -1) : bytes;
+  if (line.length > OLLAMA_LINE_BYTES || line.includes(LF)) return badReply();
+  let value: unknown;
+  try { value = JSON.parse(UTF8.decode(line)); } catch { return badReply(); }
+  const row = object(value);
+  if (row === undefined) return badReply();
+  if (hasOllamaRemoteMarker(row)) return err({ code: "cloud_refused" });
+  const schema = selectOllamaRuleSet(serverVersion)?.replies.chat;
+  if (schema === undefined) return badReply();
+  const keys = Object.keys(row);
+  if (keys.length === 1 && keys[0] === "error") {
+    return typeof ownValue(row, "error") === "string" ? err({ code: "stream_error" }) : badReply();
+  }
+  if (keys.some((key) => !Object.hasOwn(schema.shape, key))) return unknownKey();
+  const parsed = schema.safeParse(row);
+  if (!parsed.success) {
+    return parsed.error.issues.some((issue) => issue.code === "unrecognized_keys") ? unknownKey() : badReply();
+  }
+  const { message, done, done_reason: reason, prompt_eval_count = 0, eval_count = 0 } = parsed.data;
+  if (reason === "load" || reason === "unload") return badReply();
+  const calls = message.tool_calls ?? [];
+  if (calls.length > MAX_CONTENT_BLOCKS) return badReply();
+  const tools: ToolCall[] = [];
+  for (const { id, function: { name, arguments: input } } of calls) {
+    if (name === "") return badReply();
+    const argumentsJson = serializeArguments(input);
+    if (argumentsJson === undefined) return badReply();
+    tools.push({ id: typeof id === "string" && TOOL_ID.test(id) ? id : undefined, name, argumentsJson });
+  }
+  return ok({ text: message.content, thinking: message.thinking, tools,
+    end: done ? { reason, usage: { input_tokens: prompt_eval_count, output_tokens: eval_count } } : undefined });
+}
+
+export interface OllamaThinkingScope {
+  readonly conversationKey: string;
+  readonly canonicalName: string;
+  readonly digest: string;
+}
+
+interface ThinkingBlock { readonly type: "thinking"; readonly thinking: string }
+
+interface OllamaThinkingCache {
+  readonly get: (scope: OllamaThinkingScope, firstToolId: string) => readonly ThinkingBlock[] | undefined;
+  readonly put: (scope: OllamaThinkingScope, firstToolId: string, block: ThinkingBlock) => void;
+}
+
+const replayKey = ({ conversationKey, canonicalName, digest }: OllamaThinkingScope, id: string): string =>
+  JSON.stringify([conversationKey, canonicalName, digest, id]);
+
+/** Use a separate cache per Ollama runtime. A new model digest cannot read the old entry. */
+export function createOllamaThinkingCache(): OllamaThinkingCache {
+  const cache = new ReasoningCache(1024, 16 * MIB, "entry");
+  return {
+    get(scope, id) {
+      const block = object(cache.get(replayKey(scope, id))?.[0]);
+      const thinking = block?.["thinking"];
+      return typeof thinking === "string" ? [{ type: "thinking", thinking }] : undefined;
+    },
+    put(scope, id, block) {
+      if (Buffer.byteLength(block.thinking) <= THINKING_TURN_BYTES) {
+        cache.put(replayKey(scope, id), [{ type: "thinking", thinking: block.thinking }]);
+      }
+    },
+  };
+}
+
+export interface OllamaStreamOptions {
+  readonly model: string;
+  readonly seed: string;
+  readonly serverVersion: string;
+  readonly mode?: "stream" | "aggregate";
+  readonly replay?: { readonly scope: OllamaThinkingScope; readonly cache: Pick<OllamaThinkingCache, "put"> };
+}
+
+function errorFrame(code: OllamaStreamFailure["code"]): string {
+  const reply = renderOllamaError(code, "after_headers");
+  return toAnthropicErrorSse(reply.type, reply.message);
+}
+
+function createChunkMapper(seed: string, emit: (event: AnthropicEvent) => void, warn: (warning: OllamaStreamWarning) => void) {
+  let nextIndex = 0;
+  let started = false;
+  let textIndex: number | undefined;
+  let thinkingIndex: number | undefined;
+  let nextId = 0;
+  const usedIds = new Set<string>();
+  const relayPrefix = `toolu_${seed.slice(0, 32).replace(/[^A-Za-z0-9_-]/g, "_")}_`;
+
+  function toolId(id: string | undefined): string {
+    if (id !== undefined && !usedIds.has(id)) {
+      usedIds.add(id);
+      return id;
+    }
+    // The block budget bounds this search. Each used ID can skip one candidate.
+    let candidate = `${relayPrefix}${nextId++}`;
+    for (let skipped = 0; skipped < MAX_CONTENT_BLOCKS && usedIds.has(candidate); skipped++) {
+      candidate = `${relayPrefix}${nextId++}`;
+    }
+    usedIds.add(candidate);
+    return candidate;
+  }
+
+  function openBlock(content_block: Readonly<Record<string, unknown>>): number {
+    const index = nextIndex++;
+    emit({ type: "content_block_start", index, content_block });
+    return index;
+  }
+
+  function closeText(): void {
+    if (textIndex === undefined) return;
+    emit({ type: "content_block_stop", index: textIndex });
+    textIndex = undefined;
+  }
+
+  return {
+    accept({ text, thinking, tools }: ChatChunk): boolean {
+      const hasThinking = thinking !== undefined && thinking !== "";
+      const newBlocks = Number(hasThinking && thinkingIndex === undefined) +
+        Number(text !== "" && textIndex === undefined) + tools.length;
+      if (nextIndex + newBlocks > MAX_CONTENT_BLOCKS) return false;
+      if (!started) {
+        started = true;
+        emit({ type: "message_start" });
+      }
+      if (hasThinking) {
+        thinkingIndex ??= openBlock({ type: "thinking", thinking: "" });
+        emit({ type: "content_block_delta", index: thinkingIndex, delta: { type: "thinking_delta", thinking } });
+      }
+      if (text !== "") {
+        textIndex ??= openBlock({ type: "text", text: "" });
+        emit({ type: "content_block_delta", index: textIndex, delta: { type: "text_delta", text } });
+      }
+      if (tools.length > 0) closeText();
+      for (const { id, name, argumentsJson } of tools) {
+        const index = openBlock({ type: "tool_use", id: toolId(id), name, input: {} });
+        emit({ type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: argumentsJson } });
+        emit({ type: "content_block_stop", index });
+      }
+      return true;
+    },
+    finish({ reason, usage }: ChatEnd): void {
+      closeText();
+      if (thinkingIndex !== undefined) emit({ type: "content_block_stop", index: thinkingIndex });
+      if (reason !== "stop" && reason !== "length") warn("unknown_stop_reason");
+      let stopReason = "end_turn";
+      if (reason === "length") stopReason = "max_tokens";
+      else if (usedIds.size > 0) stopReason = "tool_use";
+      emit({ type: "message_delta", delta: { stop_reason: stopReason, stop_sequence: null }, usage });
+      emit({ type: "message_stop" });
+    },
+  };
+}
+
+/**
+ * Parse bytes to event records, then use the shared state machine to emit client frames.
+ * Use the parser as the source of the output pipeline. Cancel the upstream apart.
+ */
+export function createOllamaNdjsonTranslator({ model, seed, serverVersion, mode = "stream", replay }: OllamaStreamOptions) {
+  const warnings = new Set<OllamaStreamWarning>();
+  const thinking: string[] = [];
+  let thinkingBytes = 0;
+  let failure: OllamaStreamFailure | undefined;
+  let done: ChatEnd | undefined;
+  let replyBytes = 0;
+  let pending = EMPTY_BUFFER;
+  let pendingBytes = 0;
+
+  function hiddenBlock(event: HiddenBlockEvent): boolean {
+    if (event.kind !== "delta") return true;
+    const part = event.delta["thinking"];
+    if (typeof part !== "string") return false;
+    if (replay === undefined || thinkingBytes > THINKING_TURN_BYTES) return true;
+    thinkingBytes += Buffer.byteLength(part);
+    if (thinkingBytes <= THINKING_TURN_BYTES) thinking.push(part);
+    else {
+      thinking.length = 0;
+      warnings.add("thinking_too_large");
+    }
+    return true;
+  }
+
+  function fail(verdict: OllamaStreamFailure): void {
+    failure = verdict;
+    pending = EMPTY_BUFFER;
+    pendingBytes = 0;
+    thinking.length = 0;
+    parser.push(err(mode === "aggregate" && verdict.code === "cloud_refused" ? null : errorFrame(verdict.code)));
+    // End the output without a pipeline error. The caller owns upstream cancellation.
+    parser.push(null);
+  }
+
+  function mapLine(line: Buffer): void {
+    const checked = validateOllamaChunk(line, serverVersion);
+    if (!checked.ok) fail(checked.error);
+    else if (!mapper.accept(checked.value)) fail({ code: "bad_reply" });
+    else done = checked.value.end;
+  }
+
+  function acceptBytes(fragment: Buffer, complete: boolean): void {
+    const size = pendingBytes + fragment.length;
+    if (size > OLLAMA_LINE_BYTES) { fail({ code: "bad_reply" }); return; }
+    if (pendingBytes === 0 && complete) { mapLine(fragment); return; }
+    if (size > pending.length) {
+      const grown = Buffer.alloc(Math.min(OLLAMA_LINE_BYTES, Math.max(1024, pending.length * 2, size)));
+      pending.copy(grown, 0, 0, pendingBytes);
+      pending = grown;
+    }
+    fragment.copy(pending, pendingBytes);
+    pendingBytes = complete ? 0 : size;
+    if (complete) mapLine(pending.subarray(0, size));
+  }
+
+  const mapper = createChunkMapper(seed, (event) => parser.push(ok(event)), (warning) => warnings.add(warning));
+  const parser = new Transform({
+    readableObjectMode: true,
+    transform(buffer: Buffer, _encoding, callback) {
+      const size = Math.min(buffer.length, OLLAMA_REPLY_BYTES - replyBytes);
+      replyBytes += size;
+      const bytes = buffer.subarray(0, size);
+      for (let start = 0; start < bytes.length && failure === undefined;) {
+        if (done !== undefined) { fail({ code: "bad_reply" }); break; }
+        const lf = bytes.indexOf(LF, start);
+        const end = lf === -1 ? bytes.length : lf;
+        acceptBytes(bytes.subarray(start, end), lf !== -1);
+        start = end + 1;
+      }
+      if (failure === undefined && size < buffer.length) fail({ code: "bad_reply" });
+      callback();
+    },
+    flush(callback) {
+      if (failure === undefined && pendingBytes > 0) mapLine(pending.subarray(0, pendingBytes));
+      if (failure === undefined) {
+        if (done === undefined) fail({ code: "bad_reply" });
+        else mapper.finish(done);
+      }
+      callback();
+    },
+  });
+
+  const translator = createAnthropicEventTranslator({
+    model, seed, hiddenBlock,
+    decode: (record: EventRecord) => record,
+    renderProtocolError: () => errorFrame("bad_reply"),
+    warn: (warning) => warnings.add(warning),
+    onMessageStop: (firstToolId) => {
+      if (replay !== undefined && firstToolId !== undefined && thinking.length > 0) {
+        replay.cache.put(replay.scope, firstToolId, { type: "thinking", thinking: thinking.join("") });
+      }
+    },
+  });
+
+  return { parser, translator, diagnostics: () => ({ failure, warnings: [...warnings] }) };
+}
