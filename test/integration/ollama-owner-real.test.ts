@@ -20,20 +20,26 @@ const CHILD = `
   server.listen(0, process.argv[1], () => process.send(server.address().port));
 `;
 
-async function withFixture(t: TestContext, host: string, family: 4 | 6) {
+async function withFixture(t: TestContext, host: string, family: 4 | 6, localAddress?: string) {
   const child = spawn(process.execPath, ["-e", CHILD, host], { stdio: ["ignore", "ignore", "ignore", "ipc"], env: {} });
   t.after(() => stopChild(child));
   const [port] = await once(child, "message", { signal: AbortSignal.timeout(1_200) });
   assert.ok(typeof port === "number");
-  const address = family === 4 ? { host: "127.0.0.1", family } as const : { host: "::1", family } as const;
-  const socket = connect({ host: address.host, port, family });
+  const socket = connect({ host: host === "0.0.0.0" ? "127.0.0.1" : host, port, family, localAddress });
   t.after(() => { socket.destroy(); });
   const wait = { signal: AbortSignal.timeout(1_200) };
   const [, [message]] = await Promise.all([once(socket, "connect", wait), once(child, "message", wait)]);
   assert.equal(message, "accepted");
-  assert.ok(socket.localPort);
+  const { localAddress: clientHost, localPort: clientPort, remoteAddress: serverHost } = socket;
+  assert.ok(clientHost && clientPort && serverHost);
   assert.ok(child.pid);
-  const connection: OllamaOwnerConnection = { client: { ...address, port: socket.localPort }, server: { ...address, port } };
+  let connection: OllamaOwnerConnection;
+  if (family === 6) {
+    assert.ok(clientHost === "::1" && serverHost === "::1");
+    connection = { client: { host: clientHost, port: clientPort, family }, server: { host: serverHost, port, family } };
+  } else {
+    connection = { client: { host: clientHost, port: clientPort, family }, server: { host: serverHost, port, family } };
+  }
   return { connection, pid: child.pid, child };
 }
 
@@ -54,6 +60,16 @@ test("real IPv4 and IPv6 connections prove the child pid, not the same-user clie
   for (const { connection, pid } of [v4, v6]) {
     assert.deepEqual(await proveFixture(connection), { ok: true, value: { pid } });
   }
+});
+
+test("a real connection between distinct IPv4 loopback addresses proves the child pid", {
+  skip: process.platform !== "linux" && "Only Linux has the full IPv4 loopback range by default",
+  timeout: 4_000,
+}, async (t) => {
+  const { connection, pid } = await withFixture(t, "127.0.0.2", 4, "127.0.0.3");
+  assert.equal(connection.server.host, "127.0.0.2");
+  assert.equal(connection.client.host, "127.0.0.3");
+  assert.deepEqual(await proveFixture(connection), { ok: true, value: { pid } });
 });
 
 test("a real wildcard listener is exposed even if the connection uses loopback", { skip: !supported, timeout: 4_000 }, async (t) => {
