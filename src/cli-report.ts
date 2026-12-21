@@ -17,6 +17,7 @@ const BANNER_HOST: CredentialKindTable<string> = {
     }
   },
   "cli-signin": () => "Cursor CLI",
+  "acp-cli": () => "agy CLI",
 };
 
 export const formatProviderBanner = (

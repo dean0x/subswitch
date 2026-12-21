@@ -161,7 +161,7 @@ const createCodexProvider = (config: Config, logger: Logger, auth: ProviderAuth<
  * The deps of each provider that reads a store, starts a program or reads the environment.
  * A new provider must state its deps. A removed provider has no entry.
  * The integration test harness uses absent auth files for Codex and Claude by default.
- * The default test fakes refuse Together and Kimi store calls and Cursor starts.
+ * The default test fakes refuse Together and Kimi store calls and Cursor and agy starts.
  */
 export interface ProviderDepsById {
   readonly codex: { readonly fetch: typeof fetch } | undefined;
@@ -174,6 +174,7 @@ export interface ProviderDepsById {
     readonly onStart?: (port: number) => void;
     readonly onClose?: () => void;
   };
+  readonly agy: { readonly prepare: () => Promise<Result<void, "not_checked">> };
 }
 
 /** Injected provider deps, by provider id. buildDeps uses the live deps for a missing entry. */
@@ -449,6 +450,7 @@ type CredentialUrl = Pick<Parameters<typeof vetCredentialUrl>[0],
 
 const CREDENTIAL_URLS: CredentialKindTable<readonly CredentialUrl[]> = {
   "cli-signin": () => [],
+  "acp-cli": () => [],
   "oauth-file": ({ baseUrl, defaultHost, oauthTokenUrl, defaultOauthHost, allowInsecureBaseUrl, hostOptIn, requireHttps }) => [
     { url: baseUrl, expectedHost: defaultHost, key: "baseUrl", allowOverride: allowInsecureBaseUrl, hostOptIn, refreshToken: false,
       requireHttps },
@@ -549,6 +551,7 @@ const signInInput = (destinations: HotDeps["destinations"], id: ProviderId): str
     removed: () => false,
     "api-key": () => true,
     "cli-signin": () => false,
+    "acp-cli": () => false,
   });
 };
 
@@ -639,6 +642,7 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
     kimi: hot.kimi ?? notOptedInHandler("Kimi", "kimi", hint),
     gemini: removedRouteHandler,
     cursor: cursorHandler,
+    agy: notOptedInHandler("agy", "agy"),
   } satisfies HotDeps["providers"];
   const signedIn = (id: ProviderId): boolean => {
     const input = signInInput(destinations, id);
@@ -875,6 +879,7 @@ const buildHealthBody = (
         "oauth-file": ({ authFile }) => ({ configured: existsSync(authFile) }),
         removed: () => ({ configured: false }),
         "cli-signin": () => ({ configured: true }),
+        "acp-cli": () => ({ configured: false }),
         "api-key": () => {
           const row = keyProvider.value;
           const configured = row !== undefined && apiKeyEnvPresence(keyEnvs[row.id], row.spec) === "present";

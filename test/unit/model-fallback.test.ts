@@ -53,7 +53,7 @@ const fixture = (activeRule = rule, jitter = 0.5) => {
     },
     providers: {
       codex: { handleMessages }, kimi: { handleMessages }, together: { handleMessages },
-      cursor: { handleMessages }, gemini: { handleMessages },
+      cursor: { handleMessages }, gemini: { handleMessages }, agy: { handleMessages },
     },
   });
   const start = async (text: unknown = "start", continuation?: unknown, url = "/v1/messages", body?: Buffer, options?: {

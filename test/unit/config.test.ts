@@ -33,8 +33,10 @@ import {
 import { buildRoutingTable, MODEL_REGISTRY, PROVIDER_IDS, resolveModel } from "../../src/models.js";
 import { PROVIDER_KEY_SPECS } from "../../src/api-key-specs.js";
 
-it("requires an explicit block for Together alone and marks Gemini removed", () => {
-  assert.deepEqual(PROVIDER_ADMISSION, { codex: "auto", together: "opt-in", kimi: "auto", gemini: "removed", cursor: "auto" });
+it("requires explicit blocks for Together and agy and marks Gemini removed", () => {
+  assert.deepEqual(PROVIDER_ADMISSION, {
+    codex: "auto", together: "opt-in", kimi: "auto", gemini: "removed", cursor: "auto", agy: "opt-in",
+  });
 });
 
 it("separates direct request eligibility from the configured auth state", () => {
@@ -42,7 +44,7 @@ it("separates direct request eligibility from the configured auth state", () => 
   assert.ok(loaded.ok);
   const { config } = loaded.value;
 
-  assert.deepEqual(PROVIDER_IDS.map(id => directRequestable(config, id)), [true, false, false, false, true]);
+  assert.deepEqual(PROVIDER_IDS.map(id => directRequestable(config, id)), [true, false, false, false, true, false]);
   const together = providerConfigFor(config, "together");
   assert.ok(together.kind === "api-key" && together.active);
   assert.equal(together.keySpec, PROVIDER_KEY_SPECS.together);
@@ -53,6 +55,7 @@ it("dispatches a removed credential to its own arm", () => {
     "oauth-file": () => "file",
     "api-key": () => "key",
     "cli-signin": () => "cli",
+    "acp-cli": () => "acp",
     removed: () => "removed",
   });
   assert.equal(result, "removed");
@@ -82,6 +85,38 @@ for (const id of ["kimi", "cursor"] as const) {
     assert.ok(loaded.error.message.includes(`providers.${id} not allowed in project configuration`));
   });
 }
+
+describe("agy opt-in", () => {
+  for (const [label, agy, state] of [
+    ["absent", undefined, "off"], ["empty", {}, "configured"],
+    ["enabled", { enabled: true }, "configured"], ["disabled", { enabled: false }, "off"],
+  ] as const) {
+    it(`sets admission to ${state} for an ${label} block`, () => {
+      const loaded = loadConfig({ configPath: "/fixture/config.json", env: {},
+        readFile: () => JSON.stringify({ providers: { agy } }) });
+      assert.ok(loaded.ok);
+      const { config } = loaded.value;
+      assert.deepEqual(providerState("agy", config.providers.agy), { kind: state, requestable: state === "configured" });
+      assert.deepEqual(providerConfigFor(config, "agy"), { kind: "acp-cli", displayName: "agy", active: state === "configured" });
+    });
+  }
+
+  for (const [label, agy] of [["empty", {}], ["null", null], ["disabled", { enabled: false }]] as const) {
+    it(`refuses the ${label} block in a project file`, () => {
+      const loaded = loadConfig({ cwd: "/project", globalConfigPath: "/user/config.json", env: {},
+        readFile: path => path === "/user/config.json" ? "{}" : JSON.stringify({ providers: { agy } }) });
+      assert.ok(!loaded.ok);
+      assert.match(loaded.error.message, /^providers\.agy not allowed in project configuration at /);
+    });
+  }
+
+  it("refuses unknown keys in a trusted agy block", () => {
+    const loaded = loadConfig({ configPath: "/fixture/config.json", env: {},
+      readFile: () => JSON.stringify({ providers: { agy: { extra: true } } }) });
+    assert.ok(!loaded.ok);
+    assert.match(loaded.error.message, /providers\.agy:.*Unrecognized key/);
+  });
+});
 
 it("TP-130: Together with no block stays off and reads no key on a direct route", async t => {
   const loaded = loadConfig({ globalConfigPath: false, readFile: missingFile, env: {} });

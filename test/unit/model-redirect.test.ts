@@ -278,6 +278,12 @@ describe("buildRedirectTable", () => {
     assert.match(result.error.join("\n"), /^modelRedirects\.claude-opus-5-5: target provider does not accept redirects$/);
   });
 
+  it("refuses a redirect to an active ACP CLI credential", () => {
+    const config = parsedConfig(load({ [source]: { target: "codex:sol", metered: true } }));
+    const result = buildRedirectTable(config, () => ({ kind: "acp-cli", active: true, displayName: "Fixture CLI" }));
+    assert.deepEqual(result, { ok: false, error: [`modelRedirects.${source}: target provider does not accept redirects`] });
+  });
+
   it("lists a redirect to a removed route without a match even if its provider is active", () => {
     const target = "gemini:neon";
     const config = parsedConfig(load({ [source]: { target } }));
@@ -440,16 +446,19 @@ describe("primary redirect rules", () => {
     const cases: Record<keyof CredentialKindTable<boolean>, {
       readonly target: string;
       readonly refusal?: string;
+      readonly credential?: ProviderRuntimeConfig;
     }> = {
       "oauth-file": { target: "codex:sol" },
       "api-key": { target: "together:org/model" },
       "cli-signin": { target: "cursor:composer-2.5", refusal: "target does not support fallback" },
+      "acp-cli": { target: "codex:sol", refusal: "target does not support fallback",
+        credential: { kind: "acp-cli", displayName: "Fixture CLI", active: true } },
       removed: { target: "gemini:gemini-4-hydrogen-low", refusal: "target route was removed" },
     };
-    for (const [kind, { refusal, target }] of Object.entries(cases)) {
+    for (const [kind, { refusal, target, credential }] of Object.entries(cases)) {
       const config = parsedConfig(load(ruleFor({ target, metered: true })));
       const result = buildRedirectTable(config, id => {
-        const profile = providerConfigFor(config, id);
+        const profile = credential ?? providerConfigFor(config, id);
         assert.equal(profile.kind, kind, target);
         return { ...profile, active: true };
       });

@@ -528,6 +528,7 @@ const PROVIDER_SCHEMAS = {
   kimi: z.preprocess((raw) => injectKind(raw, "kimi"), KimiProviderSchema).prefault({ kind: "kimi" }),
   gemini: GeminiProviderSchema.prefault({}),
   cursor: CursorProviderSchema,
+  agy: z.strictObject({ enabled: z.boolean().optional() }).prefault({}),
 } satisfies { readonly [K in ProviderId]: z.ZodType };
 
 const ProvidersSchema = z.object(PROVIDER_SCHEMAS).prefault({});
@@ -681,6 +682,7 @@ interface ProviderConfigShape {
   readonly kimi: KimiProviderConfig;
   readonly gemini: GeminiProviderConfig;
   readonly cursor: CursorProviderConfig;
+  readonly agy: Readonly<FileConfig["providers"]["agy"]> & { readonly optedIn: boolean };
 }
 
 export type TogetherProviderConfig = Readonly<Omit<z.infer<typeof TogetherProviderSchema>, "kind">> & {
@@ -794,6 +796,7 @@ export type Credential =
       readonly binaryPath?: string;
       readonly loginCommand: string;
     }
+  | { readonly kind: "acp-cli"; readonly binaryPath?: string }
   | { readonly kind: "removed" };
 
 /** Check the provider and credential together before a status check selects a reader. */
@@ -814,6 +817,7 @@ export const withCredential = <R>(credential: Credential, table: CredentialKindT
     case "oauth-file": return table["oauth-file"](credential);
     case "api-key": return table["api-key"](credential);
     case "cli-signin": return table["cli-signin"](credential);
+    case "acp-cli": return table["acp-cli"](credential);
     case "removed": return table.removed(credential);
     default: {
       const exhaustive: never = credential;
@@ -828,6 +832,7 @@ export const PROVIDER_ADMISSION = {
   kimi: "auto",
   gemini: "removed",
   cursor: "auto",
+  agy: "opt-in",
 } as const satisfies Record<ProviderId, "auto" | "opt-in" | "removed">;
 
 const PROVIDER_STATES = {
@@ -934,6 +939,11 @@ const PROVIDER_CONFIG_ACCESSORS: Readonly<Record<ProviderId, (config: Config) =>
     loginCommand: "agent login",
     ...(cursor.binaryPath === undefined ? {} : { binaryPath: cursor.binaryPath }),
   }),
+  agy: ({ providers: { agy } }) => ({
+    displayName: "agy",
+    active: providerState("agy", agy).kind === "configured",
+    kind: "acp-cli",
+  }),
 };
 
 /**
@@ -954,12 +964,15 @@ export const providerConfigFor = (config: Config, id: ProviderId): ProviderRunti
  * The routing table and the displayed alias table must agree on that answer, so they
  * read the same function rather than each assembling the record at their call site.
  */
-const collectProviderAliases = (read: (provider: ProviderId) => Readonly<Record<string, string>>): AliasesByProvider => ({
+const collectProviderAliases = (
+  read: (provider: Exclude<ProviderId, "agy">) => Readonly<Record<string, string>>,
+): AliasesByProvider => ({
   codex: read("codex"),
   together: read("together"),
   kimi: read("kimi"),
   gemini: read("gemini"),
   cursor: read("cursor"),
+  agy: {},
 });
 
 export const aliasesByProvider = (config: Config): AliasesByProvider =>
@@ -1196,6 +1209,7 @@ const PROVIDER_RESOLVERS: {
   }),
   gemini: (file, optedIn) => ({ ...file, optedIn }),
   cursor: (file, optedIn) => ({ ...file, optedIn }),
+  agy: (file, optedIn) => ({ ...file, optedIn }),
 };
 
 /**
@@ -1233,6 +1247,7 @@ export const resolveConfig = (file: FileConfig, configuredProviders: ReadonlySet
     kimi: PROVIDER_RESOLVERS.kimi(file.providers.kimi, configuredProviders.has("kimi")),
     gemini: PROVIDER_RESOLVERS.gemini(file.providers.gemini, configuredProviders.has("gemini")),
     cursor: PROVIDER_RESOLVERS.cursor(file.providers.cursor, configuredProviders.has("cursor")),
+    agy: PROVIDER_RESOLVERS.agy(file.providers.agy, configuredProviders.has("agy")),
   },
   limits: {
     maxBufferedBodyBytes: file.limits.maxBufferedBodyBytes,
@@ -1405,6 +1420,7 @@ const PROJECT_WHOLE_BLOCK = {
   kimi: true,
   gemini: true,
   cursor: true,
+  agy: true,
 } as const satisfies { readonly [K in ProviderId]: boolean };
 
 const PROJECT_REFUSED_KEYS: readonly string[] = [

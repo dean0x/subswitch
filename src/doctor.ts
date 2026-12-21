@@ -69,6 +69,7 @@ export type OauthFileFault =
 export type DoctorAuthInspection =
   /** The provider needs its block and the block is absent: the inspector read and stat nothing. */
   | { readonly kind: "not-opted-in" }
+  | { readonly kind: "not_checked" }
   | { readonly kind: "removed" }
   | {
       readonly kind: "oauth-file";
@@ -201,6 +202,7 @@ export const PROVIDER_AUTH_INSPECTORS: {
   kimi: inspectKimiAuth,
   gemini: async () => ({ kind: "removed" }),
   cursor: inspectCursor,
+  agy: async () => ({ kind: "not_checked" }),
 };
 
 // ---------------------------------------------------------------------------
@@ -426,7 +428,7 @@ export const runDoctor = async (
   io.write(row("anthropic.baseUrl:", config.anthropic.baseUrl));
   for (const id of PROVIDER_IDS) {
     const credential = providerConfigFor(config, id);
-    if (credential.kind !== "cli-signin" && credential.kind !== "removed") io.write(row(`${id}.baseUrl:`, credential.baseUrl));
+    if ("baseUrl" in credential) io.write(row(`${id}.baseUrl:`, credential.baseUrl));
   }
 
   const resolveProvider = io.providerConfigFor ?? providerConfigFor;
@@ -548,6 +550,10 @@ export const runDoctor = async (
         }
         return { lines, failed: false, credentialUsable: false };
       }
+      case "not_checked": return {
+        lines: [row(`${id} auth:`, pc.dim("not checked"))],
+        failed: false, credentialUsable: false,
+      };
       case "not-opted-in": return {
         lines: [row(`${id} auth:`, pc.dim("not turned on") +
           ` (add a "providers.${id}" block to the user configuration or to a file selected with SUBSWITCH_CONFIG)`)],
@@ -593,7 +599,7 @@ export const runDoctor = async (
   // Only URL parsing is guarded here; a probe rejection must never be swallowed.
   const providerHosts = runtimeProviders.map(({ id, credential }) => {
     // A provider without its block or a network host gets no probe.
-    if (!credential.active || credential.kind === "cli-signin" || credential.kind === "removed") return { id, host: "" };
+    if (!credential.active || !("baseUrl" in credential)) return { id, host: "" };
     try {
       return { id, host: new URL(credential.baseUrl).hostname };
     } catch {
@@ -689,7 +695,7 @@ export const runDoctor = async (
 
   // A pin to an API key provider fails the check if its key is absent.
   const pinNeedsKey: CredentialKindTable<boolean> = {
-    "oauth-file": () => false, "api-key": () => true, "cli-signin": () => false, removed: () => false,
+    "oauth-file": () => false, "api-key": () => true, "cli-signin": () => false, "acp-cli": () => false, removed: () => false,
   };
   const keyRequiredProviders = new Set(runtimeProviders.filter(({ credential }) => withCredential(credential, pinNeedsKey)).map(({ id }) => id));
   const cursor = config.providers.cursor;
