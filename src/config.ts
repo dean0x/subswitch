@@ -1664,7 +1664,7 @@ const AUTH_FALLBACK_SOURCE: CredentialKindTable<"allowed" | "refused" | "ignored
   local: () => "ignored",
 };
 
-const authFallbackSource = (config: Config, id: ProviderId) =>
+export const authFallbackSource = (config: Config, id: ProviderId) =>
   withCredential(providerConfigFor(config, id), AUTH_FALLBACK_SOURCE);
 
 export const authFallbackSourceAllowed = (config: Config, id: ProviderId): boolean =>
