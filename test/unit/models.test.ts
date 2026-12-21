@@ -5,6 +5,7 @@ import {
   MODEL_REGISTRY,
   PROVIDER_IDS,
   formatModelsReport,
+  invalidQualifiedModelError,
   isReservedAnthropicName,
   buildAliasRows,
   buildModelRows,
@@ -12,8 +13,10 @@ import {
   reasoningEffortsForModel,
   resolveModel,
   routableModelCount,
+  selectFamilyWinners,
   type ModelEntry,
   type ModelResolution,
+  type RoutingTable,
 } from "../../src/models.js";
 import { decideRoute } from "../../src/router.js";
 import { emptyAliases } from "../helpers/provider-aliases.js";
@@ -122,11 +125,29 @@ describe("Together registry guards", () => {
 });
 
 describe("model family rules", () => {
+  const qualifiedViolationsFor = (registry: readonly ModelEntry[], table: RoutingTable) => {
+    const entriesByName = new Map(registry.map(entry => [`${entry.provider}:${entry.id}`, entry]));
+    const families = new Map<string, ModelEntry["provider"]>();
+    for (const { family, provider, qualifiedOnly } of registry) {
+      if (qualifiedOnly && family !== undefined) families.set(`${provider}:${family}`, provider);
+    }
+    return {
+      qualifiedFamiliesWithoutLiveWinner: [...families].filter(([name, provider]) => {
+        const target = table.byQualified.get(name);
+        if (target?.provider !== provider) return true;
+        const winner = entriesByName.get(`${target.provider}:${target.id}`);
+        return winner === undefined || winner.preview === true || winner.retired === true;
+      }).map(([name]) => name),
+      qualifiedFamiliesEqualToOwnIds: [...families.keys()].filter(name => entriesByName.has(name)),
+    };
+  };
+
   const violationsFor = (registry: readonly ModelEntry[]) => {
     const { table, ambiguousFamilies, reservedNameEntries } = buildRoutingTable(registry, emptyAliases());
+    const bare = registry.filter(entry => !entry.qualifiedOnly);
     const providersByFamily = new Map<string, Set<ModelEntry["provider"]>>();
-    const ids = new Set(registry.map(({ id }) => id));
-    for (const { family, provider } of registry) {
+    const ids = new Set(bare.map(({ id }) => id));
+    for (const { family, provider } of bare) {
       if (family === undefined) continue;
       const providers = providersByFamily.get(family) ?? new Set<ModelEntry["provider"]>();
       providers.add(provider);
@@ -146,11 +167,13 @@ describe("model family rules", () => {
         const winner = registry.find(({ id, provider }) => id === resolution.model.id && provider === resolution.model.provider);
         return winner === undefined || winner.preview === true || winner.retired === true;
       }),
+      ...qualifiedViolationsFor(registry, table),
     };
   };
   const noViolations = {
     sharedFamilies: [], ambiguousFamilies: [], familiesEqualToIds: [],
     reservedNames: [], reservedNameEntries: [], familiesWithoutLiveWinner: [],
+    qualifiedFamiliesWithoutLiveWinner: [], qualifiedFamiliesEqualToOwnIds: [],
   };
   const codex = { id: "fixture/codex", provider: "codex", family: "fixture-family", gen: [1] } satisfies ModelEntry;
   const together = { id: "fixture/together", provider: "together", gen: [1] } satisfies ModelEntry;
@@ -185,6 +208,93 @@ describe("model family rules", () => {
     assert.deepEqual(violationsFor([{ ...codex, retired: true }, { ...codex, id: "fixture/preview", preview: true }, together]), {
       ...noViolations, familiesWithoutLiveWinner: [codex.family],
     });
+  });
+
+  it("does not count a qualified-only id as a collision with a bare family", () => {
+    assert.deepEqual(violationsFor([codex, { ...together, id: codex.family, qualifiedOnly: true }]), noViolations);
+  });
+
+  it("reports a qualified family equal to an id from its own provider", () => {
+    assert.deepEqual(violationsFor([{ ...together, family: together.id, qualifiedOnly: true }]), {
+      ...noViolations, qualifiedFamiliesEqualToOwnIds: ["together:fixture/together"],
+    });
+  });
+
+  it("reports a qualified family with only a preview even when a bare family has a winner", () => {
+    assert.deepEqual(violationsFor([codex, { ...together, family: codex.family, qualifiedOnly: true, preview: true }]), {
+      ...noViolations, qualifiedFamiliesWithoutLiveWinner: ["together:fixture-family"],
+    });
+  });
+});
+
+describe("qualified-only model names", () => {
+  const older = { id: "example-v1", provider: "kimi", family: "example", gen: [1], qualifiedOnly: true } satisfies ModelEntry;
+  const winner = { ...older, id: "example-v2", gen: [2] };
+  const bare = { id: "example-v2", provider: "codex", family: "example", gen: [3] } satisfies ModelEntry;
+  const standalone = { id: "standalone", provider: "kimi", gen: [1], qualifiedOnly: true } satisfies ModelEntry;
+  const registry = [older, winner, bare, standalone];
+
+  it("keeps qualified-only names out of bare lookups and keeps their own family winner", () => {
+    const { table } = buildRoutingTable(registry, emptyAliases());
+    assert.deepEqual([...table.closedQualifiers], ["kimi"]);
+    assert.equal(table.byId.has("example-v1"), false);
+    assert.deepEqual(resolveModel(table, "standalone"), { kind: "unresolved" });
+    assert.deepEqual(resolveModel(table, "example"), { kind: "resolved", target: {
+      id: "example-v2", provider: "codex", family: "example",
+    } });
+    assert.equal(selectFamilyWinners(registry).byProvider.get("kimi")?.get("example"), winner);
+    assert.deepEqual(resolveModel(table, "kimi:example-v1"), { kind: "resolved", target: {
+      id: "example-v1", provider: "kimi", family: "example",
+    } });
+    assert.deepEqual(resolveModel(table, "kimi:example"), { kind: "resolved", target: {
+      id: "example-v2", provider: "kimi", family: "example",
+    } });
+  });
+
+  it("rejects a foreign alias key in a closed namespace and omits it from both displays", () => {
+    const aliases = { ...emptyAliases(), codex: { "kimi:foreign": bare.id } };
+    const { table, rejectedAliases } = buildRoutingTable(registry, aliases);
+    assert.deepEqual(rejectedAliases, [{ alias: "kimi:foreign", target: "example-v2" }]);
+    assert.deepEqual(resolveModel(table, "kimi:foreign"), { kind: "invalid_qualified", provider: "kimi" });
+    assert.deepEqual(buildAliasRows(registry, aliases), buildAliasRows(registry, emptyAliases()));
+    assert.deepEqual(buildModelRows(registry, aliases), buildModelRows(registry, emptyAliases()));
+  });
+
+  it("refuses a closed name that has no match or points to another provider", () => {
+    const aliases = { ...emptyAliases(), kimi: { foreign: bare.id } };
+    const { table } = buildRoutingTable(registry, aliases);
+    const invalid = { kind: "invalid_qualified", provider: "kimi" };
+    assert.deepEqual(resolveModel(table, "kimi:missing"), invalid);
+    assert.deepEqual(resolveModel(table, "kimi:foreign"), invalid);
+  });
+
+  it("uses the closed provider's fixed reply even without the requested name", () => {
+    const expected = { status: 400, type: "invalid_request_error", headers: {},
+      text: "Invalid model id after the kimi: qualifier." };
+    assert.deepEqual(invalidQualifiedModelError(undefined, "kimi"), expected);
+    assert.deepEqual(invalidQualifiedModelError("kimi:unlisted", "kimi"), expected);
+  });
+
+  it("shows routable qualified text names and keeps JSON aliases on each provider's wire row", () => {
+    const { table } = buildRoutingTable(registry, emptyAliases());
+    const textRows = buildAliasRows(registry, emptyAliases());
+    assert.deepEqual(textRows.map(({ alias, canonical, provider }) => [alias, canonical, provider]), [
+      ["example", "example-v2", "codex"],
+      ["kimi:example", "kimi:example-v2", "kimi"],
+      ["", "kimi:example-v1", "kimi"],
+      ["", "kimi:standalone", "kimi"],
+    ]);
+    for (const row of textRows) {
+      const canonical = resolveModel(table, row.canonical);
+      assert.partialDeepStrictEqual(canonical, { kind: "resolved", target: { provider: row.provider } });
+      if (row.alias !== "") assert.deepEqual(resolveModel(table, row.alias), canonical);
+    }
+    assert.deepEqual(buildModelRows(registry, emptyAliases()).map(({ id, provider, aliases }) => [id, provider, aliases]), [
+      ["example-v1", "kimi", []],
+      ["example-v2", "kimi", [{ name: "kimi:example", source: "derived" }]],
+      ["example-v2", "codex", [{ name: "example", source: "derived" }]],
+      ["standalone", "kimi", []],
+    ]);
   });
 });
 

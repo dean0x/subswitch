@@ -53,6 +53,8 @@ export interface ModelEntry {
   readonly contextWindow?: number;
   /** Optional model-specific set of accepted Responses reasoning efforts. */
   readonly reasoningEfforts?: readonly string[];
+  /** Route only by a provider-qualified name. */
+  readonly qualifiedOnly?: true;
   /** Preview models are excluded from alias derivation but still routable by exact id. */
   readonly preview?: boolean;
   /** Retired models are excluded from alias derivation and from the default routable set. */
@@ -95,6 +97,8 @@ export interface RoutingTable {
   readonly byAlias: ReadonlyMap<string, ResolvedModel>;
   /** Unqualified alias keys local to the cursor: namespace. */
   readonly cursorAliases: ReadonlyMap<string, string>;
+  /** Providers whose qualifier accepts only entries in the qualified lookup. */
+  readonly closedQualifiers: ReadonlySet<ProviderId>;
 }
 
 interface FamilyProviders {
@@ -105,7 +109,7 @@ interface FamilyProviders {
 /** Result of buildRoutingTable — table plus diagnostic lists. */
 export interface RoutingTableBuild {
   readonly table: RoutingTable;
-  /** Aliases with a reserved key or target, or a Together target outside its registry. */
+  /** Aliases with a reserved key or target, a foreign closed prefix, or an unlisted Together target. */
   readonly rejectedAliases: readonly { readonly alias: string; readonly target: string }[];
   readonly shadowedAliases: readonly AliasShadow[];
   /**
@@ -139,7 +143,7 @@ export interface RoutingTableBuild {
  * - resolved: name mapped to a concrete destination.
  * - ambiguous: family name claimed by multiple providers; caller should error with provider list.
  * - unresolved: name not found.
- * - invalid_qualified: a malformed Together or Cursor id, or an unlisted Gemini-qualified name.
+ * - invalid_qualified: a malformed Together or Cursor id, or an unlisted name in a closed qualifier.
  * - unknown_qualifier: name looks like provider:id but the prefix is not in PROVIDER_IDS.
  *   Distinguishable from unresolved so Phase D can emit "unknown provider 'X'" vs "unknown model".
  */
@@ -147,7 +151,7 @@ export type ModelResolution =
   | { readonly kind: "resolved"; readonly target: ResolvedModel }
   | { readonly kind: "ambiguous"; readonly name: string; readonly providers: readonly ProviderId[] }
   | { readonly kind: "unresolved" }
-  | { readonly kind: "invalid_qualified"; readonly provider?: "gemini" }
+  | { readonly kind: "invalid_qualified"; readonly provider?: ProviderId }
   | { readonly kind: "unknown_qualifier"; readonly qualifier: string };
 
 // ---------------------------------------------------------------------------
@@ -407,7 +411,7 @@ interface FamilySelection {
  * `>= 0`, because `>= 0` silently makes the LAST-declared entry win.
  *
  * The per-provider map includes reserved families for qualified lookup.
- * The claims map omits reserved families. The router and display use it for bare names.
+ * The claims map omits reserved families and qualified-only winners.
  * A claim from two providers is contested. The router does not resolve it by bare name.
  */
 export const selectFamilyWinners = (registry: readonly ModelEntry[]): FamilySelection => {
@@ -432,7 +436,7 @@ export const selectFamilyWinners = (registry: readonly ModelEntry[]): FamilySele
   const claims = new Map<string, FamilyClaim>();
   for (const [provider, familyBest] of byProvider) {
     for (const [family, entry] of familyBest) {
-      if (isReservedAnthropicName(family)) continue;
+      if (entry.qualifiedOnly || isReservedAnthropicName(family)) continue;
       const existing = claims.get(family);
       if (existing === undefined) {
         claims.set(family, { kind: "unique", entry });
@@ -447,23 +451,22 @@ export const selectFamilyWinners = (registry: readonly ModelEntry[]): FamilySele
   return { byProvider, claims };
 };
 
-/**
- * Flat family → winning entry view, keeping ONLY uniquely-claimed families.
- *
- * Derived from the claims map rather than recomputed, so "which families are
- * routable by bare name" has exactly one answer. A contested family is dropped
- * here for the same reason resolveModel returns `ambiguous` for it: the bare name
- * does not route, so nothing may display it as though it did.
- */
-const flattenUniqueFamilies = (
-  claims: ReadonlyMap<string, FamilyClaim>,
-): ReadonlyMap<string, ModelEntry> => {
-  const unique = new Map<string, ModelEntry>();
+/** Use only unique bare claims and qualified-only winners in both displays. */
+const displayFamilyWinners = ({ claims, byProvider }: FamilySelection): ReadonlyMap<string, ModelEntry> => {
+  const winners = new Map<string, ModelEntry>();
   for (const [family, claim] of claims) {
-    if (claim.kind === "unique") unique.set(family, claim.entry);
+    if (claim.kind === "unique") winners.set(family, claim.entry);
   }
-  return unique;
+  for (const [provider, families] of byProvider) {
+    for (const [family, entry] of families) {
+      if (entry.qualifiedOnly) winners.set(`${provider}:${family}`, entry);
+    }
+  }
+  return winners;
 };
+
+const displayCanonical = (entry: ModelEntry): string =>
+  entry.qualifiedOnly ? `${entry.provider}:${entry.id}` : entry.id;
 
 interface AliasDeclaration {
   readonly alias: string;
@@ -491,10 +494,24 @@ export const aliasShadowDetail: Readonly<Record<AliasShadow["reason"], string>> 
 const registryIds = (registry: readonly ModelEntry[]): ReadonlyMap<string, ModelEntry> => {
   const ids = new Map<string, ModelEntry>();
   for (const entry of registry) {
-    if (entry.provider !== "cursor" && !isReservedAnthropicName(entry.id) && !ids.has(entry.id)) ids.set(entry.id, entry);
+    if (entry.provider !== "cursor" && !entry.qualifiedOnly && !isReservedAnthropicName(entry.id) && !ids.has(entry.id)) ids.set(entry.id, entry);
   }
   return ids;
 };
+
+const closedQualifiersFor = (registry: readonly ModelEntry[]): ReadonlySet<ProviderId> =>
+  new Set(registry.filter(entry => entry.qualifiedOnly).map(entry => entry.provider));
+
+const closedQualifierIn = (qualifiers: ReadonlySet<ProviderId>, name: string): ProviderId | undefined => {
+  for (const provider of qualifiers) {
+    if (name.startsWith(`${provider}:`)) return provider;
+  }
+  return undefined;
+};
+
+/** Return the closed provider whose qualifier starts this name or name head. */
+export const closedQualifierOf = (table: RoutingTable, name: string): ProviderId | undefined =>
+  closedQualifierIn(table.closedQualifiers, name);
 
 /**
  * Effective per-provider alias declarations, in PROVIDER_IDS order then key order.
@@ -507,7 +524,7 @@ const registryIds = (registry: readonly ModelEntry[]): ReadonlyMap<string, Model
  * claim its name. Other declarations retain the first-provider rule.
  */
 const collectAliasDeclarations = (
-  ids: ReadonlyMap<string, ModelEntry>, aliasesByProvider: AliasesByProvider,
+  ids: ReadonlyMap<string, ModelEntry>, aliasesByProvider: AliasesByProvider, closedQualifiers: ReadonlySet<ProviderId>,
 ): readonly AliasDeclaration[] => {
   const declarations: AliasDeclaration[] = [];
   const bound = new Set<string>();
@@ -520,7 +537,9 @@ const collectAliasDeclarations = (
       const target = providerAliases[alias];
       if (target === undefined) continue;
 
-      const reserved = isReservedAnthropicName(alias) || isReservedAnthropicName(target);
+      const qualifier = closedQualifierIn(closedQualifiers, alias);
+      const reserved = isReservedAnthropicName(alias) || isReservedAnthropicName(target) ||
+        (qualifier !== undefined && qualifier !== provider);
       if (!reserved) {
         if (bound.has(alias)) continue; // first provider wins on duplicate keys
         bound.add(alias);
@@ -563,6 +582,7 @@ export const buildRoutingTable = (
   { cursorFamilies = false }: { readonly cursorFamilies?: boolean } = {},
 ): RoutingTableBuild => {
   const registry = entries.filter(({ provider }) => provider !== "cursor");
+  const closedQualifiers = closedQualifiersFor(registry);
   // --- 1. Registry self-check ---
   // Report reserved ids and families. Only qualified lookups expose those names.
   // Also report efforts outside DEFAULT_REASONING_EFFORTS. A model can only narrow that set.
@@ -642,7 +662,7 @@ export const buildRoutingTable = (
   const danglingAliases: { readonly alias: string; readonly target: string; readonly provider: ProviderId }[] = [];
   const shadowedAliases: AliasShadow[] = [];
   const targetOnly: AliasDeclaration[] = [];
-  const declarations = collectAliasDeclarations(ids, aliasesByProvider);
+  const declarations = collectAliasDeclarations(ids, aliasesByProvider, closedQualifiers);
 
   for (const declaration of declarations) {
     const { alias, target, provider, rejected, keyPinned, foreignTarget, targetEntry } = declaration;
@@ -709,7 +729,7 @@ export const buildRoutingTable = (
     }
   }
 
-  const table: RoutingTable = { byId, byFamily, byQualified, byAlias, cursorAliases };
+  const table: RoutingTable = { byId, byFamily, byQualified, byAlias, cursorAliases, closedQualifiers };
 
   return { table, rejectedAliases, shadowedAliases, danglingAliases, ambiguousFamilies, shadowedCursorFamilies,
     reservedNameEntries, unknownReasoningEfforts };
@@ -732,10 +752,16 @@ const INVALID_QUALIFIED_MODEL_ERRORS = {
 } as const;
 
 /** Return a fixed reply for an invalid_qualified resolution without using the id. */
-export const invalidQualifiedModelError = (name: string | undefined) => {
-  if (name?.startsWith(CURSOR_MODEL_QUALIFIER)) return INVALID_QUALIFIED_MODEL_ERRORS.cursor;
-  if (name?.startsWith("gemini:")) return INVALID_QUALIFIED_MODEL_ERRORS.gemini;
-  return INVALID_QUALIFIED_MODEL_ERRORS.together;
+export const invalidQualifiedModelError = (name: string | undefined, provider?: ProviderId) => {
+  if (provider === undefined) {
+    if (name?.startsWith(CURSOR_MODEL_QUALIFIER)) return INVALID_QUALIFIED_MODEL_ERRORS.cursor;
+    if (name?.startsWith("gemini:")) return INVALID_QUALIFIED_MODEL_ERRORS.gemini;
+    return INVALID_QUALIFIED_MODEL_ERRORS.together;
+  }
+  if (provider === "cursor" || provider === "gemini" || provider === "together") {
+    return INVALID_QUALIFIED_MODEL_ERRORS[provider];
+  }
+  return { ...INVALID_QUALIFIED_MODEL_ERRORS.together, text: `Invalid model id after the ${provider}: qualifier.` };
 };
 
 /**
@@ -749,6 +775,7 @@ export const invalidQualifiedModelError = (name: string | undefined) => {
  * For all other model names, resolution follows these rules:
  *
  * 1. Exact id in byId → resolved. Canonical ids ALWAYS win; no alias can hijack one.
+ *    Gemini and closed qualifiers resolve only through their own qualified lookup.
  * 2. Configured alias or otherwise-unclaimed declared target → resolved (one hop).
  * 3. Qualified "provider:id" → look up the name for a known provider.
  *    For Together only, accept an unlisted id if it matches the grammar.
@@ -782,6 +809,14 @@ export const resolveModel = (table: RoutingTable, name: string): ModelResolution
   if (name.startsWith("gemini:")) {
     const target = table.byQualified.get(name);
     return target?.provider === "gemini" ? { kind: "resolved", target } : { kind: "invalid_qualified", provider: "gemini" };
+  }
+
+  const closedProvider = closedQualifierOf(table, name);
+  if (closedProvider !== undefined) {
+    const target = table.byQualified.get(name);
+    return target?.provider === closedProvider
+      ? { kind: "resolved", target }
+      : { kind: "invalid_qualified", provider: closedProvider };
   }
 
   // Rule 2: alias (Map built with Object.hasOwn — prototype-pollution safe at build time)
@@ -900,14 +935,15 @@ export const buildAliasRows = (
   aliasesByProvider: AliasesByProvider,
 ): readonly AliasTableRow[] => {
   // Same rule, same claims, same declaration list the router reads — see buildRoutingTable.
-  const familyWinners = flattenUniqueFamilies(selectFamilyWinners(registry).claims);
+  const familyWinners = displayFamilyWinners(selectFamilyWinners(registry));
+  const declarations = collectAliasDeclarations(registryIds(registry), aliasesByProvider, closedQualifiersFor(registry));
 
   const rows: AliasTableRow[] = [];
   const coveredAliases = new Set<string>();
   const coveredCanonicals = new Set<string>();
 
   // Config alias declarations first (they shadow derived aliases of the same name).
-  for (const { alias, target, provider, rejected, keyPinned, targetEntry } of collectAliasDeclarations(registryIds(registry), aliasesByProvider)) {
+  for (const { alias, target, provider, rejected, keyPinned, targetEntry } of declarations) {
     if (rejected || keyPinned) continue;
     rows.push({ alias, canonical: target, provider: targetEntry?.provider ?? provider,
       gen: targetEntry?.gen.join(".") ?? "?", enabled: targetEntry?.retired !== true, source: "config" });
@@ -920,25 +956,27 @@ export const buildAliasRows = (
   // there is no "target missing from the registry" case to fall back from.
   for (const [family, entry] of familyWinners) {
     if (coveredAliases.has(family)) continue;
+    const canonical = displayCanonical(entry);
     rows.push({
       alias: family,
-      canonical: entry.id,
+      canonical,
       provider: entry.provider,
       gen: entry.gen.join("."),
       enabled: true,
       source: "derived",
     });
     coveredAliases.add(family);
-    coveredCanonicals.add(entry.id);
+    coveredCanonicals.add(canonical);
   }
 
   // Direct rows for non-retired models with no alias coverage
   for (const entry of registry) {
-    if (entry.retired === true || coveredCanonicals.has(entry.id)) continue;
-    coveredCanonicals.add(entry.id);
+    const canonical = displayCanonical(entry);
+    if (entry.retired === true || coveredCanonicals.has(canonical)) continue;
+    coveredCanonicals.add(canonical);
     rows.push({
       alias: "",
-      canonical: entry.id,
+      canonical,
       provider: entry.provider,
       gen: entry.gen.join("."),
       enabled: true,
@@ -964,30 +1002,31 @@ export const buildModelRows = (
   aliasesByProvider: AliasesByProvider,
 ): readonly ModelRow[] => {
   // Same rule, same claims, same declaration list the router reads — see buildRoutingTable.
-  const familyWinners = flattenUniqueFamilies(selectFamilyWinners(registry).claims);
+  const familyWinners = displayFamilyWinners(selectFamilyWinners(registry));
+  const declarations = collectAliasDeclarations(registryIds(registry), aliasesByProvider, closedQualifiersFor(registry));
 
-  // Collect aliases per model id
-  const aliasesByModel = new Map<string, AliasEntry[]>();
+  // Key by registry row so providers with the same wire id do not share aliases.
+  const aliasesByModel = new Map<ModelEntry, AliasEntry[]>();
   for (const entry of registry) {
-    aliasesByModel.set(entry.id, []);
+    aliasesByModel.set(entry, []);
   }
 
   const configAliases = new Set<string>();
-  for (const { alias, targetEntry, rejected, keyPinned } of collectAliasDeclarations(registryIds(registry), aliasesByProvider)) {
+  for (const { alias, targetEntry, rejected, keyPinned } of declarations) {
     if (rejected || keyPinned) continue;
     configAliases.add(alias);
-    if (targetEntry !== undefined) aliasesByModel.get(targetEntry.id)?.push({ name: alias, source: "config" });
+    if (targetEntry !== undefined) aliasesByModel.get(targetEntry)?.push({ name: alias, source: "config" });
   }
 
   // Derived family aliases (skip if shadowed by a config declaration with the same name)
   for (const [family, entry] of familyWinners) {
     if (configAliases.has(family)) continue;
-    const list = aliasesByModel.get(entry.id);
+    const list = aliasesByModel.get(entry);
     if (list !== undefined) list.push({ name: family, source: "derived" });
   }
 
   return registry.map((entry) => {
-    const aliases = aliasesByModel.get(entry.id) ?? [];
+    const aliases = aliasesByModel.get(entry) ?? [];
     const row: ModelRow = {
       id: entry.id,
       provider: entry.provider,

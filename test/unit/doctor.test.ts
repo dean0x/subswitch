@@ -921,6 +921,7 @@ describe("runDoctor — agent model scan", () => {
       byQualified: new Map(),
       byAlias: new Map(),
       cursorAliases: new Map(),
+      closedQualifiers: new Set(),
     };
     const files = [{ path: "/agent.md", text: "---\nmodel: sol\n---\n" }];
     const findings = checkAgentModels(files, ambiguousTable, new Set(), false);

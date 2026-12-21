@@ -1435,7 +1435,7 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
 
         case "invalid_qualified": {
           route = "invalid_qualified";
-          const { status, type, text, headers } = invalidQualifiedModelError(model);
+          const { status, type, text, headers } = invalidQualifiedModelError(model, decision.provider);
           model = undefined;
           const body = decision.provider === "gemini" && !providerState(config.providers.gemini).requestable
             ? notOptedInBody("Gemini", "gemini", config.hints?.notEnabled)
