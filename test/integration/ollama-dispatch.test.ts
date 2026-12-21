@@ -190,3 +190,14 @@ test("refuses unread complete bodies with the literal and passes the others unch
   }
   assert.equal(rig.anthropic.requests.length, 3);
 });
+
+test("passes an unread body that ends inside the guard window unchanged", async t => {
+  const rig = await start(t, { limits: { maxBufferedBodyBytes: 128 } });
+  const body = JSON.stringify({ padding: "x".repeat(200), model: "claude-sonnet-4-6" });
+  await passed(rig, PATHS[0], body);
+  const { req, response } = upload(rig.url + PATHS[1]);
+  req.write(body.slice(0, 150));
+  req.end(body.slice(150));
+  assert.deepEqual(await response, { status: 200, text: "Anthropic fixture" });
+  assert.deepEqual(rig.anthropic.requests.map(({ body: sent }) => sent), [Buffer.from(body), Buffer.from(body)]);
+});
