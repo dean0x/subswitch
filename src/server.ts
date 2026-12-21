@@ -4,6 +4,7 @@ import { openaiErrorBody, registerExactCredential } from "./errors.js";
 import { execFile, spawn } from "node:child_process";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { homedir } from "node:os";
+import { AGY_MCP_PATH, createAgyMcp, type AgyMcp } from "./agy-mcp.js";
 import { createAgyRunner, type AgyRunner } from "./agy-runner.js";
 import { CursorConversations } from "./cursor-conversations.js";
 import { CURSOR_ERRORS, CURSOR_START_RETRY_DELAY_MS, cursorStartupReply, isRetryableCursorStart, type CursorErrorCode } from "./cursor-errors.js";
@@ -96,6 +97,7 @@ import { RoutingError } from "./routing/routing-types.js";
 import { object as routingObject } from "./plain-object.js";
 
 interface ServerStaticDeps {
+  readonly agyMcp?: AgyMcp;
   readonly sharedRouting?: SharedRouting;
   readonly logger: Logger;
   readonly keyEnvs: KeyProviderTable<Readonly<NodeJS.ProcessEnv>>;
@@ -777,6 +779,7 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
   });
   const lifecycle = createProviderLifecycle((ownedPort, sweep) =>
     createCursorProvider(ownedPort, sweep, logger, routingOptions.providerDeps?.cursor));
+  const agyMcp = createAgyMcp();
   const pins = new PinMap(quota.clock);
   const hotBuild = { logger, quota, pins, forwardAnthropic, routingOptions, keyReaderDeps: keyReaders.together, lifecycle,
     kimiDeps: routingOptions.providerDeps?.kimi ?? liveKimiStoreDeps(),
@@ -816,6 +819,7 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
       return () => stopping ? current : (current = check());
     },
     logger,
+    agyMcp,
     sharedRouting,
     forwardOpenai: config.codexIngress.enabled ? new CodexGateway({ config, logger, parentAuth: codexAuth, resolveClaude, sharedRouting,
       claudeAuth: new ClaudeAuthManager({ store: createClaudeCredentialStore(config.codexIngress.claude),
@@ -826,6 +830,7 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     disableCursorSweep: lifecycle.disableSweep,
     shutdownProviders() {
       stopping = true;
+      agyMcp.close();
       return lifecycle.shutdown();
     },
     keyEnvs: mapKeyProviders(id => keyReaders[id].env),
@@ -1092,15 +1097,25 @@ class SubswitchServer extends http.Server {
 
 export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps): SubswitchServer => {
   const { logger } = deps;
+  const agyMcp = deps.agyMcp ?? createAgyMcp();
   let inFlight = 0;
 
-  const server = new SubswitchServer(() => { deps.sharedRouting?.close(); deps.forwardOpenai?.close(); deps.forwardAnthropic.close?.(); }, (req, res) => {
+  const server = new SubswitchServer(() => {
+    agyMcp.close();
+    deps.sharedRouting?.close();
+    deps.forwardOpenai?.close();
+    deps.forwardAnthropic.close?.();
+  }, (req, res) => {
     const startedAt = Date.now();
     deps.sharedRouting?.stripPrefix(req);
     const path = req.url ?? "/";
     const pathname = path.split("?")[0] ?? path;
     const ingress = codexIngressRoute(path);
-    const logPath = pathname.startsWith("/__subswitch/actions") ? "/__subswitch/actions" : ingress.kind === "other" ? pathname : "/codex";
+    const isAgyMcp = pathname === AGY_MCP_PATH;
+    let logPath = pathname;
+    if (isAgyMcp) logPath = AGY_MCP_PATH;
+    else if (pathname.startsWith("/__subswitch/actions")) logPath = "/__subswitch/actions";
+    else if (ingress.kind !== "other") logPath = "/codex";
     let model: string | undefined;
     let entry: number | undefined;
     let redirect: string | undefined;
@@ -1163,7 +1178,7 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
         route = "host_rejected";
         // The rejected value is sanitised and capped by hostGateVerdict; the body
         // carries a fixed message and never echoes it back to the caller.
-        logger.log("warn", "host_rejected", { path: logPath, errorCode: `${gate.reason} ${gate.observed}`, status: 403 });
+        logger.log("warn", "host_rejected", { path: logPath, errorCode: isAgyMcp ? gate.reason : `${gate.reason} ${gate.observed}`, status: 403 });
         // 403/permission_error: a status and type the origin itself emits (applies
         // ADR-010 — a Host naming a domain this relay does not serve is a request the
         // origin would never have received), rendered through the error chokepoint
@@ -1178,8 +1193,14 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
         return;
       }
 
-      const snapshot: HotDeps = getSnapshot === undefined ? deps : getSnapshot();
       if (res.destroyed) return;
+      // This local bridge does not take a lease on a provider snapshot.
+      if (isAgyMcp) {
+        route = "agy_mcp";
+        await agyMcp.handle(req, res);
+        return;
+      }
+      const snapshot: HotDeps = getSnapshot === undefined ? deps : getSnapshot();
       res.once("close", snapshot.acquireProviders());
       const { config } = snapshot;
 
