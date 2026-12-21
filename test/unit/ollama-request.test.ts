@@ -237,7 +237,7 @@ it("counts relay thoughts against the fixed context", () => {
   const thinking = { type: "enabled" };
   const model = { ...evidence, runner: "mlx", runnerKind: "mlx" } as const;
   const request = value(parse({ thinking, messages: [user("question"), assistant([call()]), user([result()])] }));
-  const first = value(buildOllamaChat(request, model, caps));
+  const first = value(buildOllamaChat(value(parse({ thinking })), model, caps));
   assert.ok(first.replayScope);
   cache.put(first.replayScope, "call_a", { type: "thinking", thinking: "a".repeat(4 * 32_768) });
   assert.deepEqual(buildOllamaChat(request, model, caps, cache), { ok: false, error: "prompt_too_long" });

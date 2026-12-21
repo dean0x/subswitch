@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { randomUUID } from "node:crypto";
 import { Transform } from "node:stream";
 import { TextDecoder } from "node:util";
 import {
@@ -8,7 +9,7 @@ import { MAX_CONTENT_BLOCKS, type AggregateOutcome } from "./codex-response.js";
 import { toAnthropicErrorSse, type ProxyError } from "./errors.js";
 import { hasOllamaRemoteMarker } from "./ollama-discovery.js";
 import { renderOllamaError } from "./ollama-errors.js";
-import { selectOllamaRuleSet } from "./ollama-models.js";
+import { isOllamaCloudName, parseOllamaModelId, selectOllamaRuleSet } from "./ollama-models.js";
 import { ollamaToolId, ollamaToolName, serializeOllamaToolData } from "./ollama-tool-data.js";
 import { object, ownValue } from "./plain-object.js";
 import { ReasoningCache } from "./reasoning-cache.js";
@@ -19,6 +20,8 @@ const MIB = 1024 * 1024;
 export const OLLAMA_LINE_BYTES = 4 * MIB;
 export const OLLAMA_REPLY_BYTES = 64 * MIB;
 const THINKING_TURN_BYTES = MIB;
+const REPLAY_ID_PREFIX = "call_replay_";
+const replayToolId = () => `${REPLAY_ID_PREFIX}${randomUUID()}`;
 const LF = 0x0a;
 const EMPTY_BUFFER = Buffer.alloc(0);
 const UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -65,6 +68,8 @@ export function validateOllamaChunk(bytes: Uint8Array, serverVersion: string): R
   if (keys.length === 1 && keys[0] === "error") {
     return typeof ownValue(row, "error") === "string" ? err({ code: "stream_error" }) : badReply();
   }
+  const name = parseOllamaModelId(ownValue(row, "model"));
+  if (name.ok && isOllamaCloudName(name.value)) return err({ code: "cloud_refused" });
   if (keys.some((key) => !Object.hasOwn(schema.shape, key))) return unknownKey();
   // Refuse an oversized array before the schema parser allocates a result per item.
   const rawCalls = ownValue(object(row["message"]), "tool_calls");
@@ -73,6 +78,7 @@ export function validateOllamaChunk(bytes: Uint8Array, serverVersion: string): R
   if (!parsed.success) {
     return parsed.error.issues.some((issue) => issue.code === "unrecognized_keys") ? unknownKey() : badReply();
   }
+  if (!name.ok) return badReply();
   const { message, done, done_reason: reason, prompt_eval_count = 0, eval_count = 0 } = parsed.data;
   if ((!done && reason !== undefined) || reason === "load" || reason === "unload") return badReply();
   const calls = message.tool_calls ?? [];
@@ -129,6 +135,7 @@ export interface OllamaStreamOptions {
   readonly model: string;
   readonly seed: string;
   readonly serverVersion: string;
+  readonly priorToolIds: ReadonlySet<string>;
   readonly mode?: "stream" | "aggregate";
   readonly replay?: { readonly scope: OllamaThinkingScope; readonly cache: Pick<OllamaThinkingCache, "put"> };
 }
@@ -138,33 +145,47 @@ function errorFrame(code: OllamaStreamFailure["code"]): string {
   return toAnthropicErrorSse(reply.type, reply.message);
 }
 
-function createToolIdAllocator(seed: string) {
+function createToolIdAllocator(seed: string, priorToolIds: ReadonlySet<string>, newReplayId: (() => string) | undefined) {
   let nextId = 0;
-  const usedIds = new Set<string>();
+  const usedIds = new Set(priorToolIds);
+  const reservedCount = usedIds.size;
+  const hasCalls = () => usedIds.size > reservedCount;
   const relayPrefix = `toolu_${seed.slice(0, 32).replace(/[^A-Za-z0-9_-]/g, "_")}_`;
+  const nextRelayId = () => `${relayPrefix}${nextId++}`;
 
-  function toolId(id: string | undefined): string {
-    if (id !== undefined && !usedIds.has(id)) {
-      usedIds.add(id);
-      return id;
-    }
-    // The block budget bounds this search. Each used ID can skip one candidate.
-    let candidate = `${relayPrefix}${nextId++}`;
-    for (let skipped = 0; skipped < MAX_CONTENT_BLOCKS && usedIds.has(candidate); skipped++) {
-      candidate = `${relayPrefix}${nextId++}`;
-    }
+  function reserveFreeId(next: (index: number) => string): string {
+    // Each reserved or new ID can occupy only one candidate.
+    const limit = usedIds.size;
+    let candidate = next(0);
+    for (let skipped = 0; skipped < limit && usedIds.has(candidate); skipped++) candidate = next(skipped + 1);
     usedIds.add(candidate);
     return candidate;
   }
-  return { toolId, hasCalls: () => usedIds.size > 0 };
+
+  function toolId(id: string | undefined): string {
+    // Two replies to the same request need different replay keys.
+    if (!hasCalls() && newReplayId !== undefined) {
+      const base = newReplayId();
+      return reserveFreeId((index) => index === 0 ? base : `${base}_${index}`);
+    }
+    if (id !== undefined && !id.startsWith(REPLAY_ID_PREFIX) && !usedIds.has(id)) {
+      usedIds.add(id);
+      return id;
+    }
+    return reserveFreeId(nextRelayId);
+  }
+  return { toolId, hasCalls };
 }
 
-function createChunkMapper(seed: string, emit: (event: AnthropicEvent) => void, warn: (warning: OllamaStreamWarning) => void) {
+function createChunkMapper(
+  { seed, priorToolIds }: OllamaStreamOptions, newReplayId: (() => string) | undefined,
+  emit: (event: AnthropicEvent) => void, warn: (warning: OllamaStreamWarning) => void,
+) {
   let nextIndex = 0;
   let started = false;
   let textIndex: number | undefined;
   let thinkingIndex: number | undefined;
-  const { toolId, hasCalls } = createToolIdAllocator(seed);
+  const { toolId, hasCalls } = createToolIdAllocator(seed, priorToolIds, newReplayId);
 
   function openBlock(content_block: Readonly<Record<string, unknown>>): number {
     const index = nextIndex++;
@@ -245,8 +266,9 @@ function createLineBuffer(mapLine: (line: Buffer) => void, fail: (verdict: Ollam
 }
 
 function createChunkParser(
-  { seed, serverVersion, mode, onFailure }: OllamaStreamOptions, warn: (warning: OllamaStreamWarning) => void,
+  options: OllamaStreamOptions, warn: (warning: OllamaStreamWarning) => void, newReplayId: () => string,
 ) {
+  const { serverVersion, mode, onFailure, replay } = options;
   let failure: OllamaStreamFailure | undefined;
   let done: ChatEnd | undefined;
   let replyBytes = 0;
@@ -263,7 +285,8 @@ function createChunkParser(
     else if (!mapper.accept(checked.value)) fail({ code: "bad_reply" });
     else done = checked.value.end;
   }, fail);
-  const mapper = createChunkMapper(seed, (event) => parser.push(ok(event)), warn);
+  const mapper = createChunkMapper(options, replay === undefined ? undefined : newReplayId,
+    (event) => parser.push(ok(event)), warn);
   const parser = new Transform({
     readableObjectMode: true,
     transform(buffer: Buffer, _encoding, callback) {
@@ -294,12 +317,12 @@ function createChunkParser(
 }
 
 /** Convert NDJSON to client frames. Use wrapAggregate with the runner's normal frame collector. */
-export function createOllamaNdjsonTranslator(options: OllamaStreamOptions) {
+export function createOllamaNdjsonTranslator(options: OllamaStreamOptions, newReplayId = replayToolId) {
   const { model, seed, replay } = options;
   const warnings = new Set<OllamaStreamWarning>();
   const thinking: string[] = [];
   let thinkingBytes = 0;
-  const { parser, failure } = createChunkParser(options, (warning) => warnings.add(warning));
+  const { parser, failure } = createChunkParser(options, (warning) => warnings.add(warning), newReplayId);
 
   function hiddenBlock(event: HiddenBlockEvent): boolean {
     if (event.kind !== "delta") return true;

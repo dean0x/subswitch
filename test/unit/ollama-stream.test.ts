@@ -5,6 +5,8 @@ import { pipeline } from "node:stream/promises";
 import { it } from "node:test";
 import { aggregateFrames } from "../../src/codex-response.js";
 import { proxyErrorToAnthropic } from "../../src/errors.js";
+import type { OllamaModelEvidence } from "../../src/ollama-models.js";
+import { buildOllamaChat, parseOllamaRequest } from "../../src/ollama-request.js";
 import {
   createOllamaNdjsonTranslator, createOllamaThinkingCache, validateOllamaChunk,
   type OllamaStreamOptions,
@@ -12,7 +14,7 @@ import {
 import { ollamaChatChunk, ollamaChatChunkWithOptionalKeys } from "../fixtures/ollama-replies.js";
 
 const version = "0.40.25";
-const defaults = { model: "ollama:llama3:latest", seed: "fixture", serverVersion: version };
+const defaults = { model: "ollama:llama3:latest", seed: "fixture", serverVersion: version, priorToolIds: new Set<string>() };
 const scope = { conversationKey: "conversation", canonicalName: "llama3:latest", digest: "a".repeat(64) };
 const chunk = (content = "", extra: object = {}) => ({
   ...ollamaChatChunk, message: { ...ollamaChatChunk.message, content }, ...extra,
@@ -24,8 +26,13 @@ const tools = (...toolCalls: ReturnType<typeof call>[]) => ({ role: "assistant",
 const toolDone = () => done("stop", { message: tools(call("call_abc12345")) });
 const thought = (thinking: string) => chunk("", { message: { role: "assistant", content: "", thinking } });
 
-async function translate(parts: readonly Buffer[], options: Partial<OllamaStreamOptions> = {}) {
-  const { parser, translator, diagnostics, wrapAggregate } = createOllamaNdjsonTranslator({ ...defaults, ...options });
+const fixtureReplayId = () => "call_abc12345";
+
+async function translate(
+  parts: readonly Buffer[], options: Partial<OllamaStreamOptions> = {},
+  newReplayId = options.replay?.scope === scope ? fixtureReplayId : undefined,
+) {
+  const { parser, translator, diagnostics, wrapAggregate } = createOllamaNdjsonTranslator({ ...defaults, ...options }, newReplayId);
   const frames: string[] = [];
   await pipeline(Readable.from(parts), parser, translator,
     async (source) => { for await (const frame of source) frames.push(String(frame)); });
@@ -43,6 +50,32 @@ const badReply = { type: "error", error: { type: "api_error", message: "Ollama s
 const cloudReply = { type: "error", error: { type: "invalid_request_error",
   message: "This Ollama model runs off this machine, so Subswitch does not route to it. Pick a local model." } };
 const streamError = { type: "error", error: { type: "api_error", message: "Ollama stopped with an error during the reply." } };
+
+const evidence: OllamaModelEvidence = {
+  key: { canonicalName: scope.canonicalName, digest: scope.digest, address: "127.0.0.1:11434", serverVersion: version },
+  locality: "local", hasTools: true, trainedContext: 32_768, runner: "ggml", runnerKind: "llama-shift", hasUnverifiedKeys: false,
+};
+const canThink = { vision: false, thinking: true };
+const user = (content: unknown) => ({ role: "user", content });
+const assistant = (content: unknown) => ({ role: "assistant", content });
+const completed = (tool_use_id: string) => user([{ type: "tool_result", tool_use_id, content: "Clear skies" }]);
+
+function prepare(messages: readonly object[], think = false) {
+  return parseOllamaRequest(Buffer.from(JSON.stringify({ model: defaults.model, messages, stream: true,
+    ...(think ? { thinking: { type: "adaptive" } } : {}),
+  })), 32 * MiB);
+}
+
+function emittedCall(events: readonly Record<string, unknown>[]) {
+  for (const event of events) {
+    const block = event["content_block"];
+    if (typeof block !== "object" || block === null || !("type" in block) || block.type !== "tool_use") continue;
+    assert.ok("id" in block && typeof block.id === "string");
+    assert.ok("name" in block && typeof block.name === "string");
+    return { type: block.type, id: block.id, name: block.name, input: { Name: "Paris" } };
+  }
+  assert.fail("expected a tool call");
+}
 
 it("maps split UTF-8 lines to ordered events and deltas with final usage", async () => {
   const raw = Buffer.from(`${JSON.stringify(chunk("Hi 🌿"))}\r\n${JSON.stringify(chunk("!"))}\n`);
@@ -86,6 +119,39 @@ it("maps whole calls from early and done chunks in array order with unique valid
   assert.equal(deltas.length, 8);
   assert.equal(events.filter((event) => event["type"] === "content_block_stop").length, 8);
   assert.deepEqual(events.at(-2)?.["delta"], { stop_reason: "tool_use", stop_sequence: null });
+});
+
+it("keeps repeated upstream tool IDs distinct across replies so both results parse", async () => {
+  const history = [user("Check the weather")];
+  const first = emittedCall((await translate([line(toolDone())])).events);
+  const continued = [...history, assistant([first]), completed(first.id)];
+  const request = prepare(continued);
+  assert.ok(request.ok);
+  const second = emittedCall((await translate([line(toolDone())], request.value)).events);
+  assert.ok(prepare([...continued, assistant([second]), completed(second.id)]).ok);
+});
+
+it("finds a free relay ID when history reserves more IDs than the per-reply block limit", async () => {
+  const calls = Array.from({ length: 1025 }, (_, index) => ({
+    type: "tool_use", id: `toolu_fixture_${index}`, name: "weather", input: {},
+  }));
+  const turns = [calls.slice(0, 512), calls.slice(512)];
+  const history = [user("Check the weather"), ...turns.flatMap((turn) => [assistant(turn),
+    user(turn.map(({ id }) => ({ type: "tool_result", tool_use_id: id, content: "Clear skies" }))),
+  ])];
+  const request = prepare(history);
+  assert.ok(request.ok);
+  const reply = await translate([line(done("stop", { message: tools(call(undefined)) }))], request.value);
+  const tool = emittedCall(reply.events);
+  assert.ok(prepare([...history, assistant([tool]), completed(tool.id)]).ok);
+});
+
+it("does not use a tool stop reason when only the request history has tool calls", async () => {
+  const first = emittedCall((await translate([line(toolDone())])).events);
+  const request = prepare([user("Check the weather"), assistant([first]), completed(first.id)]);
+  assert.ok(request.ok);
+  const { events } = await translate([line(done())], request.value);
+  assert.deepEqual(events.at(-2)?.["delta"], { stop_reason: "end_turn", stop_sequence: null });
 });
 
 for (const [name, args] of [["a string", "{}"], ["an array", []], ["null", null],
@@ -274,6 +340,29 @@ for (const mode of ["stream", "aggregate"] as const) {
   });
 }
 
+for (const mode of ["stream", "aggregate"] as const) {
+  it(`refuses a cloud model name in ${mode} and does not save thoughts`, async () => {
+    const cache = createOllamaThinkingCache();
+    const terminal = { ...toolDone(), model: "sample:70b-CLOUD" };
+    const { events, failure, aggregate, frames } = await translate([line(thought("private")), line(terminal)],
+      { mode, replay: { cache, scope } });
+    assert.deepEqual(failure, { code: "cloud_refused" });
+    assert.deepEqual(events.map((event) => event["type"]), mode === "stream" ? ["message_start", "error"] : ["message_start"]);
+    if (mode === "stream") assert.deepEqual(events.at(-1), cloudReply);
+    else {
+      const result = aggregate(frames);
+      assert.ok(!result.ok);
+      assert.deepEqual(proxyErrorToAnthropic(result.error), { status: 400, type: "invalid_request_error" });
+    }
+    assert.equal(cache.get(scope, "call_abc12345"), undefined);
+  });
+}
+
+it("refuses a chat reply with an invalid model name", async () => {
+  const { events } = await translate([line({ ...toolDone(), model: "invalid model" })]);
+  assert.deepEqual(events, [badReply]);
+});
+
 it("ends the runner input separately and returns the aggregate 400 even if the upstream resets", { timeout: 1000 }, async () => {
   const upstream = new PassThrough();
   const body = new PassThrough();
@@ -317,6 +406,57 @@ it("keeps unsigned thinking only for the same replay scope after a clean stop", 
   const failedCache = createOllamaThinkingCache();
   await translate([line(thought("private")), line(toolDone()), line(chunk("late"))], { replay: { cache: failedCache, scope } });
   assert.equal(failedCache.get(scope, id), undefined);
+});
+
+for (const [kind, parts] of [["absent", []], ["over the turn limit", [line(thought("x".repeat(MiB + 1)))]]] as const) {
+  it(`isolates replay across different histories when later thoughts are ${kind}`, async () => {
+    const cache = createOllamaThinkingCache();
+    const shared = [user("Check the weather"), assistant("Which city?")];
+    const paris = [...shared, user("Paris")];
+    const rome = [...shared, user("Rome")];
+    const emit = async (history: readonly object[], thinking: readonly Buffer[]) => {
+      const request = prepare(history, true);
+      assert.ok(request.ok);
+      const built = buildOllamaChat(request.value, evidence, canThink, cache);
+      assert.ok(built.ok && built.value.replayScope !== undefined);
+      const reply = await translate([...thinking, line(toolDone())],
+        { replay: { cache, scope: built.value.replayScope } }, fixtureReplayId);
+      assert.equal(reply.events.at(-1)?.["type"], "message_stop");
+      return emittedCall(reply.events);
+    };
+    const first = await emit(paris, [line(thought("private thought"))]);
+    const second = await emit(rome, parts);
+    const replayed = (history: readonly object[], tool: typeof first) => {
+      const request = prepare([...history, assistant([tool]), completed(tool.id)], true);
+      assert.ok(request.ok);
+      const built = buildOllamaChat(request.value, evidence, canThink, cache);
+      assert.ok(built.ok);
+      const turn = built.value.body.messages.at(-2);
+      assert.ok(turn?.role === "assistant");
+      return turn.thinking;
+    };
+    assert.equal(replayed(rome, second), undefined);
+    assert.equal(replayed(paris, first), "private thought");
+  });
+}
+
+it("keeps replay separate when two replies to the same history reuse a tool ID", async () => {
+  const cache = createOllamaThinkingCache();
+  const request = prepare([user("Check the weather")], true);
+  assert.ok(request.ok);
+  const built = buildOllamaChat(request.value, evidence, canThink, cache);
+  assert.ok(built.ok && built.value.replayScope !== undefined);
+  const options = { replay: { cache, scope: built.value.replayScope } };
+  const first = emittedCall((await translate([line(thought("private thought")), line(toolDone())], options)).events);
+  const second = emittedCall((await translate([line(toolDone())], options)).events);
+  assert.equal(cache.get(options.replay.scope, second.id), undefined);
+  assert.deepEqual(cache.get(options.replay.scope, first.id), [{ type: "thinking", thinking: "private thought" }]);
+});
+
+it("does not pass a provider ID from the relay replay namespace", async () => {
+  const id = "call_replay_abc";
+  const { events } = await translate([line(done("stop", { message: tools(call(id)) }))]);
+  assert.notEqual(emittedCall(events).id, id);
 });
 
 it("drops the whole replay if the raw thinking exceeds 1 MiB", async () => {

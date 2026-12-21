@@ -1,11 +1,10 @@
 import { Buffer } from "node:buffer";
-import { hash } from "node:crypto";
+import { createHash } from "node:crypto";
 import { TextDecoder } from "node:util";
 import { z } from "zod";
 import { buildInstructions, textOfBlocks, toolResultText } from "./anthropic-parse.js";
 import { estimateTokens } from "./codex-request.js";
 import { MAX_CONTENT_BLOCKS } from "./codex-response.js";
-import { deriveConversationKey } from "./conversation-key.js";
 import type { OllamaShowCapabilities } from "./ollama-discovery.js";
 import type { OllamaErrorCode } from "./ollama-errors.js";
 import { ollamaList, ollamaListInput } from "./ollama-list.js";
@@ -77,7 +76,7 @@ interface SamplingOptions {
 }
 interface PreparedRequest {
   readonly canonicalName: string;
-  readonly conversationKey: string | undefined;
+  readonly priorToolIds: ReadonlySet<string>;
   readonly mode: "stream" | "aggregate";
   readonly events: readonly DropEvent[];
   readonly inputTokens: number;
@@ -284,7 +283,9 @@ function mapTurn({ role, content }: z.infer<typeof messageShape>, history: Histo
   return ok(undefined);
 }
 
-function parseHistory(values: readonly unknown[], system: string | undefined): Result<NativeMessage[], RequestFailure> {
+function parseHistory(
+  values: readonly unknown[], system: string | undefined,
+): Result<Pick<PreparedRequest, "messages" | "priorToolIds">, RequestFailure> {
   const messages: NativeMessage[] = system === undefined ? [] : [{ role: "system", content: system }];
   const history: History = { messages, seen: new Set(), pending: new Map() };
   for (const value of values) {
@@ -294,18 +295,7 @@ function parseHistory(values: readonly unknown[], system: string | undefined): R
     if (!mapped.ok) return mapped;
   }
   if (history.pending.size > 0 || messages.every((message) => message.role === "system")) return invalid();
-  return ok(messages);
-}
-
-// The shared key caps each component. Hash the whole first turn and system text
-// first, so that two long conversations which differ after that cap stay apart.
-function replayConversationKey(model: string, system: string | undefined, messages: readonly NativeMessage[]): string | undefined {
-  const firstUser = messages.find((message) => message.role === "user");
-  if (firstUser === undefined) return undefined;
-  return deriveConversationKey({
-    model, system: system === undefined ? undefined : hash("sha256", system),
-    messages: [{ role: "user", content: hash("sha256", JSON.stringify(firstUser)) }],
-  });
+  return ok({ messages, priorToolIds: history.seen });
 }
 
 /** Stage 1. Run before start, connect, or discovery. No provider data is necessary. */
@@ -329,14 +319,13 @@ export function parseOllamaRequest(body: Buffer, bodyWindow: number): Result<Pre
   if (!tools.ok) return tools;
   const system = parseSystem(request.data.system);
   if (!system.ok) return system;
-  const messages = parseHistory(request.data.messages, system.value);
-  if (!messages.ok) return messages;
+  const history = parseHistory(request.data.messages, system.value);
+  if (!history.ok) return history;
   const { stream, max_tokens, temperature, top_p, top_k, stop_sequences } = request.data;
   return ok({
-    canonicalName: name.value, conversationKey: replayConversationKey(name.value, system.value, messages.value),
-    mode: stream === true ? "stream" : "aggregate",
+    ...history.value, canonicalName: name.value, mode: stream === true ? "stream" : "aggregate",
     inputTokens: estimateTokens(body), maxTokens: max_tokens, wantsThinking: hints.value.wantsThinking,
-    events: hints.value.events, messages: messages.value, tools: hints.value.noTools ? [] : tools.value,
+    events: hints.value.events, tools: hints.value.noTools ? [] : tools.value,
     options: { ...(temperature === undefined ? {} : { temperature }), ...(top_p === undefined ? {} : { top_p }),
       ...(top_k === undefined ? {} : { top_k }), ...(stop_sequences === undefined ? {} : { stop: stop_sequences }) },
   });
@@ -377,15 +366,21 @@ export function buildOllamaChat(
   if (!context.ok) return context;
   const { numCtx, runner } = context.value;
   const think = capabilities.thinking ? request.wantsThinking : undefined;
-  const replayScope = think === true && request.conversationKey !== undefined ? {
-    conversationKey: request.conversationKey, canonicalName: request.canonicalName, digest: model.key.digest,
+  const history = think === true ? createHash("sha256") : undefined;
+  let hasUser = false;
+  const replayScope = (): OllamaThinkingScope | undefined => history !== undefined && hasUser ? {
+    conversationKey: history.copy().digest("hex"), canonicalName: request.canonicalName, digest: model.key.digest,
   } : undefined;
   const messages: NativeMessage[] = [];
   let remaining = numCtx - request.inputTokens;
   for (const message of request.messages) {
     if (message.role === "user" && message.images !== undefined && !capabilities.vision) return unsupported();
     const id = message.role === "assistant" ? message.tool_calls?.[0]?.id : undefined;
-    const thinking = id !== undefined && replayScope !== undefined ? cache?.get(replayScope, id)?.[0]?.thinking : undefined;
+    const scope = id !== undefined && cache !== undefined ? replayScope() : undefined;
+    const thinking = id !== undefined && scope !== undefined ? cache?.get(scope, id)?.[0]?.thinking : undefined;
+    // Use the same prefix as the original request, without the reply or any replayed text.
+    history?.update(`${JSON.stringify(message)}\n`);
+    if (message.role === "user") hasUser = true;
     if (message.role === "assistant" && thinking !== undefined) {
       remaining -= estimateTokens(Buffer.from(thinking, "utf8"));
       if (remaining <= 0) return err("prompt_too_long");
@@ -394,7 +389,7 @@ export function buildOllamaChat(
       messages.push(message);
     }
   }
-  return ok({ replayScope, body: {
+  return ok({ replayScope: replayScope(), body: {
     model: request.canonicalName, runner, stream: true, keep_alive: KEEP_ALIVE, truncate: false, shift: false,
     options: { num_ctx: numCtx, num_predict: Math.max(1, Math.min(request.maxTokens ?? remaining, remaining)), ...request.options },
     messages, ...(request.tools.length === 0 ? {} : { tools: request.tools }), ...(think === undefined ? {} : { think }),
