@@ -64,6 +64,26 @@ it("keeps each shared instance open until the last generation releases it", asyn
   assert.deepEqual(events, ["close 2", "close 1", "close 2", "close 3"]);
 });
 
+it("keeps a Z.ai instance until the last holder releases it after the route turns off", async () => {
+  const { events, lifecycle, spec, together } = fixture();
+  const before = value(lifecycle.replace({ together }));
+  assert.equal(before.providers.zai, undefined);
+  const first = value(lifecycle.replace({ together, zai: spec(1) }));
+  assert.ok(first.providers.zai);
+  assert.equal(first.providers.together, before.providers.together);
+  const release = first.acquire();
+  const unchanged = value(lifecycle.replace({ together, zai: spec(1) }));
+  assert.equal(unchanged.providers.zai, first.providers.zai);
+  const off = value(lifecycle.replace({ together }));
+  assert.equal(off.providers.zai, undefined);
+  await setImmediate();
+  assert.deepEqual(events, []);
+  release();
+  await setImmediate();
+  assert.deepEqual(events, ["close 1"]);
+  await lifecycle.shutdown();
+});
+
 it("keeps Cursor outside the cap and defers a replacement until a retired instance closes", async () => {
   const { events, lifecycle, spec, together } = fixture();
   const replace = (revision: number, cursor = false) => lifecycle.replace({ kimi: spec(revision), together }, cursor);

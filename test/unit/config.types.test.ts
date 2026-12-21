@@ -22,6 +22,7 @@ const credentialKindsRequireHandlers = (credential: Credential): string => {
   const existingKinds = {
     "oauth-file": (source: Extract<typeof credential, { kind: "oauth-file" }>) => source.authFile,
     "api-key": (source: Extract<typeof credential, { kind: "api-key" }>) => source.keySpec.envName,
+    "plan-key": (source: Extract<typeof credential, { kind: "plan-key" }>) => source.keySpec.envName,
     "cli-signin": (source: Extract<typeof credential, { kind: "cli-signin" }>) => source.loginCommand,
   };
   // @ts-expect-error a table without a removed handler must not compile.
@@ -58,10 +59,10 @@ const codexSlice: CodexProviderConfig = {
 
 const providerConfigsIsTotalOverProviderId = (
   together: ProviderConfigs["together"], kimi: ProviderConfigs["kimi"], gemini: ProviderConfigs["gemini"],
-  cursor: ProviderConfigs["cursor"],
+  cursor: ProviderConfigs["cursor"], zai: ProviderConfigs["zai"],
 ): void => {
   // A record covering every ProviderId is the only accepted shape.
-  const complete: ProviderConfigs = { codex: codexSlice, together, kimi, gemini, cursor };
+  const complete: ProviderConfigs = { codex: codexSlice, together, kimi, gemini, cursor, zai };
   void complete;
 
   // @ts-expect-error a ProviderId with no slice must not compile.

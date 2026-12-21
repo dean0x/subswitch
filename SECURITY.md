@@ -29,6 +29,7 @@ subswitch is a **loopback-only development proxy**. Its intended clients are the
 It connects Claude Code to `api.anthropic.com` and the Codex backend.
 Direct Together AI requests require a `providers.together` block. An active metered redirect permits Together only for that rule.
 Global Kimi and Cursor can serve direct requests without provider blocks.
+Direct Z.ai requests require [explicit opt-in](#zai-coding-plan-key).
 The relay's HTTP upstreams use TLS. Cursor uses the signed-in Cursor CLI.
 
 Defense-in-depth controls built into the proxy:
@@ -208,8 +209,9 @@ A workspace file can name a Together model in a project `.claude/agents/*.md` fi
 or a project Claude Code settings file. The name can be a `together:` name, or the id or
 family name of a registered Together model. With the provider block and a usable key, those requests spend the user's Together balance.
 They also send the conversation to Together. Check the agent files and settings in a
-cloned repository for Together, Kimi and Cursor model names. Text
-`subswitch doctor` lists agent pins that use your Kimi or Cursor sign-in in auto mode. It lists a Together agent pin only when it finds no usable key.
+cloned repository for Together, Kimi, Cursor and Z.ai model names. Text
+`subswitch doctor` lists agent pins that use your Kimi or Cursor sign-in in
+auto mode. It lists a Together agent pin only when it finds no usable key.
 The startup host check accepts `https://api.together.ai/v1` by default. With
 `providers.together.allowInsecureBaseUrl: true` it also accepts `api-inference.together.ai`
 and `us-api.together.ai`, and no other host; `api.together.xyz` is refused. Loopback
@@ -219,6 +221,14 @@ is accepted for tests. A refused host prevents relay startup.
 system prompt, the messages, the tool definitions, the tool results (which can hold
 file contents) and images. Together's terms and data policies apply. Together
 reasoning stays in bounded process memory and is never sent to the client.
+
+## Z.ai Coding Plan key
+
+The [Z.ai setup](README.md#zai-glm-coding-plan) turns on this route in the user or explicit config. A project config cannot turn it on.
+The key comes from `SUBSWITCH_ZAI_API_KEY` or the Subswitch macOS Keychain item. The key stays out of the config, native client environments, logs, and replies.
+The relay sends the key only to `api.z.ai` over HTTPS on port 443. Requests identify Subswitch, not Claude Code.
+Any local process that can use the relay can use this route after opt-in. The conversation goes to Z.ai, including tool results and images.
+The relay does not switch to another provider when Z.ai fails.
 
 ## Kimi sign-in
 

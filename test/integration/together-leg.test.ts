@@ -337,13 +337,20 @@ it("logs only the original fields for a Together upstream HTTP error", async (t)
   ]);
 });
 
-it("maps an upstream SSE error without copying its text", async (t) => {
+it("maps an upstream SSE error in both client modes without a retry header in the fold", async (t) => {
   const stream = chatSse([chatChunk({ content: "Partial text" }), { error: { code: "bad_chunk", message: KEY } }]);
   const { post, logs } = await fixture(t, sseHandler(stream));
   const response = await post({ ...REQUEST, stream: true });
   const text = await response.text();
   assert.match(text, /event: error.*\(bad_chunk\)/s);
-  assert.ok(!(text + JSON.stringify(logs)).includes(KEY));
+  const folded = await post();
+  assert.equal(folded.status, 502);
+  assert.equal(folded.headers.get("x-should-retry"), null);
+  const body = await folded.text();
+  assert.deepEqual(JSON.parse(body), {
+    type: "error", error: { type: "api_error", message: "Together upstream error (bad_chunk)" },
+  });
+  assert.ok(!(text + body + JSON.stringify(logs)).includes(KEY));
 });
 
 for (const [phase, timers] of [["total", { requestTimeoutMs: 500 }], ["idle", { streamIdleTimeoutMs: 50 }]] as const) {

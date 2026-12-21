@@ -19,6 +19,7 @@ import type { ApiKeySpec } from "./api-key-reader.js";
 import { keyProviderFor, NO_KEY, PROVIDER_KEY_SPECS } from "./api-key-specs.js";
 import { TOGETHER_DEFAULT_OUTPUT_CAP } from "./together-models.js";
 import { KIMI_CREDENTIALS_FOLDER, KIMI_DEFAULT_HOME, KIMI_REGION_TABLE, KIMI_REGIONS } from "./kimi-constants.js";
+import { ZAI_DISPLAY_NAME, ZAI_REGION_TABLE } from "./zai-constants.js";
 
 export const DEFAULT_PORT = 4141 as const;
 
@@ -178,9 +179,9 @@ const AnthropicSchema = z
 // Both sides are bounded to 200 chars: an alias target flows into the outbound request
 // body and the `route` log field, so an unbounded one would be a config-side hole in the
 // request-side limits. Those limits are: ModelPeekSchema caps a plain `model` at 200
-// chars; Together and Gemini qualifiers of any length reach the resolver for a local
-// decision. The server clears `model` for an invalid
-// qualified name before it logs; and the logger strips control characters from each value.
+// chars. Qualifiers that need local refusal reach the resolver at any length.
+// The server clears `model` for an invalid qualified name before it logs.
+// The logger strips control characters from each value.
 const AliasesSchema = z
   .record(z.string().min(1).max(200), z.string().min(1).max(200))
   .refine((aliases) => !Object.keys(aliases).some(isReservedAnthropicName), {
@@ -480,6 +481,31 @@ const KimiProviderSchema = z.strictObject({
   return resolved;
 });
 
+const ZaiProviderSchema = z.strictObject({
+  enabled: z.boolean().optional(),
+  region: z.enum(["international"]).default("international"),
+  baseUrl: CredentialUrlSchema.optional(),
+  requestTimeoutMs: z.number().int().positive().max(2_147_483_647).default(600_000),
+  streamIdleTimeoutMs: z.number().int().positive().max(2_147_483_647).default(300_000),
+  maxSseEventBytes: z.number().int().positive().default(4 * MIB),
+  maxAggregateBytes: z.number().int().positive().default(64 * MIB),
+  reasoningCache: z.strictObject({
+    maxEntries: z.number().int().positive().default(1024),
+    maxBytes: z.number().int().positive().default(16 * MIB),
+    maxTurnBytes: z.number().int().positive().max(MIB).default(MIB),
+  }).prefault({}),
+}).transform(({ region, baseUrl, ...rest }, ctx) => {
+  const profile = ZAI_REGION_TABLE[region];
+  const resolved = baseUrl ?? profile.baseUrl;
+  const host = /^https?:\/\/(\[[^\]]+\]|[^/:]+)(?::\d+)?(?:\/|$)/i.exec(resolved)?.[1];
+  const url = parseCredentialUrl(resolved);
+  if (!isRegionUrl(resolved, profile.apiHost) || (url !== undefined && isLoopbackHost(url.hostname) &&
+      (host === undefined || !isLoopbackHost(host.toLowerCase())))) {
+    ctx.addIssue({ code: "custom", path: ["baseUrl"], message: `use https://${profile.apiHost} (the ${region} region host) on the default port` });
+  }
+  return { ...rest, region, baseUrl: resolved };
+});
+
 const CursorAliasesSchema = AliasesSchema.refine(
   aliases => Object.entries(aliases).every(([alias, target]) => isCursorModelId(alias) && isCursorModelId(target)),
   { message: "use valid Cursor model IDs for alias keys and targets" },
@@ -528,6 +554,7 @@ const PROVIDER_SCHEMAS = {
   kimi: z.preprocess((raw) => injectKind(raw, "kimi"), KimiProviderSchema).prefault({ kind: "kimi" }),
   gemini: GeminiProviderSchema.prefault({}),
   cursor: CursorProviderSchema,
+  zai: ZaiProviderSchema.prefault({}),
 } satisfies { readonly [K in ProviderId]: z.ZodType };
 
 const ProvidersSchema = z.object(PROVIDER_SCHEMAS).prefault({});
@@ -681,6 +708,7 @@ interface ProviderConfigShape {
   readonly kimi: KimiProviderConfig;
   readonly gemini: GeminiProviderConfig;
   readonly cursor: CursorProviderConfig;
+  readonly zai: ZaiProviderConfig;
 }
 
 export type TogetherProviderConfig = Readonly<Omit<z.infer<typeof TogetherProviderSchema>, "kind">> & {
@@ -702,6 +730,11 @@ export type GeminiProviderConfig = Readonly<Omit<z.infer<typeof GeminiProviderSc
 
 export type CursorProviderConfig = Readonly<z.infer<typeof CursorProviderSchema>> & {
   readonly optedIn: boolean;
+};
+
+export type ZaiProviderConfig = Readonly<z.infer<typeof ZaiProviderSchema>> & {
+  readonly optedIn: boolean;
+  readonly aliases: Readonly<Record<string, never>>;
 };
 
 /**
@@ -790,6 +823,12 @@ export type Credential =
       readonly keySpec: ApiKeySpec;
     }
   | {
+      readonly kind: "plan-key";
+      readonly baseUrl: string;
+      readonly defaultHost: string;
+      readonly keySpec: ApiKeySpec;
+    }
+  | {
       readonly kind: "cli-signin";
       readonly binaryPath?: string;
       readonly loginCommand: string;
@@ -798,7 +837,7 @@ export type Credential =
 
 /** Check the provider and credential together before a status check selects a reader. */
 export const credentialKeyProvider = (id: ProviderId, credential: Credential) => {
-  if (credential.kind === "api-key") return keyProviderFor(id, credential.keySpec);
+  if (credential.kind === "api-key" || credential.kind === "plan-key") return keyProviderFor(id, credential.keySpec);
   if (PROVIDER_KEY_SPECS[id] !== NO_KEY) return err("spec_mismatch" as const);
   return ok(undefined);
 };
@@ -813,6 +852,7 @@ export const withCredential = <R>(credential: Credential, table: CredentialKindT
   switch (credential.kind) {
     case "oauth-file": return table["oauth-file"](credential);
     case "api-key": return table["api-key"](credential);
+    case "plan-key": return table["plan-key"](credential);
     case "cli-signin": return table["cli-signin"](credential);
     case "removed": return table.removed(credential);
     default: {
@@ -828,6 +868,7 @@ export const PROVIDER_ADMISSION = {
   kimi: "auto",
   gemini: "removed",
   cursor: "auto",
+  zai: "opt-in",
 } as const satisfies Record<ProviderId, "auto" | "opt-in" | "removed">;
 
 const PROVIDER_STATES = {
@@ -934,6 +975,14 @@ const PROVIDER_CONFIG_ACCESSORS: Readonly<Record<ProviderId, (config: Config) =>
     loginCommand: "agent login",
     ...(cursor.binaryPath === undefined ? {} : { binaryPath: cursor.binaryPath }),
   }),
+  zai: (config) => ({
+    displayName: ZAI_DISPLAY_NAME,
+    active: directRequestable(config, "zai"),
+    kind: "plan-key",
+    baseUrl: config.providers.zai.baseUrl,
+    defaultHost: ZAI_REGION_TABLE[config.providers.zai.region].apiHost,
+    keySpec: PROVIDER_KEY_SPECS.zai,
+  }),
 };
 
 /**
@@ -960,6 +1009,7 @@ const collectProviderAliases = (read: (provider: ProviderId) => Readonly<Record<
   kimi: read("kimi"),
   gemini: read("gemini"),
   cursor: read("cursor"),
+  zai: read("zai"),
 });
 
 export const aliasesByProvider = (config: Config): AliasesByProvider =>
@@ -1196,6 +1246,7 @@ const PROVIDER_RESOLVERS: {
   }),
   gemini: (file, optedIn) => ({ ...file, optedIn }),
   cursor: (file, optedIn) => ({ ...file, optedIn }),
+  zai: (file, optedIn) => ({ ...file, optedIn, aliases: {} }),
 };
 
 /**
@@ -1233,6 +1284,7 @@ export const resolveConfig = (file: FileConfig, configuredProviders: ReadonlySet
     kimi: PROVIDER_RESOLVERS.kimi(file.providers.kimi, configuredProviders.has("kimi")),
     gemini: PROVIDER_RESOLVERS.gemini(file.providers.gemini, configuredProviders.has("gemini")),
     cursor: PROVIDER_RESOLVERS.cursor(file.providers.cursor, configuredProviders.has("cursor")),
+    zai: PROVIDER_RESOLVERS.zai(file.providers.zai, configuredProviders.has("zai")),
   },
   limits: {
     maxBufferedBodyBytes: file.limits.maxBufferedBodyBytes,
@@ -1305,6 +1357,8 @@ export interface LoadConfigOptions {
   readonly cwd?: string;
   /** When false, use only the user or explicit config port, then the built-in default. */
   readonly allowProjectPort?: boolean;
+  /** Select only the user or explicit path, for commands that never write a project config. */
+  readonly userOnly?: boolean;
 }
 
 /**
@@ -1339,6 +1393,7 @@ export function resolveConfigCandidates(options: LoadConfigOptions = {}): Config
     return { kind: "explicit", paths: [expandHome(explicit)] };
   }
   const project = join(options.cwd ?? process.cwd(), "subswitch.config.json");
+  if (options.userOnly) return { kind: "user", paths: [userConfigPath(env, options.homeDir)] };
   if (options.globalConfigPath === false) return { kind: "project", paths: [project] };
   const user = options.globalConfigPath ?? userConfigPath(env, options.homeDir);
   if (user === project) return { kind: "user", paths: [user] };
@@ -1405,6 +1460,7 @@ const PROJECT_WHOLE_BLOCK = {
   kimi: true,
   gemini: true,
   cursor: true,
+  zai: true,
 } as const satisfies { readonly [K in ProviderId]: boolean };
 
 const PROJECT_REFUSED_KEYS: readonly string[] = [
@@ -1569,6 +1625,29 @@ export const routingNameCollisions = (config: Config): readonly string[] => {
   return errors;
 };
 
+const AUTH_FALLBACK_SOURCE = {
+  "oauth-file": () => true,
+  "api-key": () => true,
+  "plan-key": () => false,
+  removed: () => false,
+  "cli-signin": () => true,
+} satisfies CredentialKindTable<boolean>;
+
+export const authFallbackSourceAllowed = (config: Config, id: ProviderId): boolean =>
+  withCredential(providerConfigFor(config, id), AUTH_FALLBACK_SOURCE);
+
+export const authFallbackSourceErrors = (config: Config): readonly string[] => {
+  if (config.authFallbackOrder.length === 0) return [];
+  const { table } = buildRoutingTable(MODEL_REGISTRY, aliasesByProvider(config), { cursorFamilies: true });
+  return config.authFallbackOrder.flatMap((name, index) => {
+    const resolution = resolveModel(table, name);
+    const provider = resolution.kind === "resolved" ? resolution.target.provider
+      : resolution.kind === "invalid_qualified" ? resolution.provider : undefined;
+    return provider !== undefined && !isRemovedProvider(provider) && !authFallbackSourceAllowed(config, provider)
+      ? [`authFallbacks entry ${index + 1}: this source can not be an auth fallback source`] : [];
+  });
+};
+
 /**
  * Load subswitch.config.json (all fields optional) merged over defaults.
  *
@@ -1577,7 +1656,7 @@ export const routingNameCollisions = (config: Config): readonly string[] => {
  *   2. `SUBSWITCH_CONFIG` env var (tilde-expanded)
  *   3. implicit user config merged under `<cwd>/subswitch.config.json` (permitted project fields win)
  *
- * Profiles, routes, model redirects, auth fallbacks, hints, the Together, Kimi, Gemini and Cursor blocks,
+ * Profiles, routes, model redirects, auth fallbacks, hints, the Together, Kimi, Gemini, Cursor and Z.ai blocks,
  * sign-in addresses, credential file and folder keys, and the `allowInsecureBaseUrl` opt-ins (PROJECT_REFUSED_KEYS) require a user
  * or explicit config. Project files that declare any of these keys fail before the
  * merge, even for empty values.
@@ -1590,7 +1669,7 @@ export const loadConfig = (options: LoadConfigOptions = {}): Result<LoadConfigRe
   const loaded = loadConfigCandidate(options);
   if (!loaded.ok) return loaded;
   const { config, configPaths, configPath } = loaded.value;
-  const collisions = routingNameCollisions(config);
+  const collisions = [...routingNameCollisions(config), ...authFallbackSourceErrors(config)];
   return collisions.length === 0 ? loaded : err({
     kind: "translate",
     reason: "schema",

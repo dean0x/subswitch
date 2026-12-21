@@ -1,3 +1,4 @@
+import "../helpers/keychain-guard.mjs";
 import { describe, it, before, after, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -82,9 +83,9 @@ for (const active of [true, false]) {
   });
 }
 
-const keyHealthConfig = () => {
+const keyHealthConfig = (planEnabled = false) => {
   const loaded = loadConfig({ configPath: "fixture", env: {}, readFile: () => JSON.stringify({
-    providers: { codex: { authFile: join(authDir, "auth.json") }, together: {} },
+    providers: { codex: { authFile: join(authDir, "auth.json") }, together: {}, ...(planEnabled ? { zai: {} } : {}) },
   }) });
   assert.ok(loaded.ok);
   return loaded.value.config;
@@ -603,4 +604,34 @@ describe("__subswitch health namespace", () => {
       "providers[] must have more than one entry — Anthropic + at least one registry provider",
     );
   });
+});
+
+it("reports each key only from its own provider environment", async t => {
+  for (const [active, key] of [[false, "zai"], [true, "together"], [true, "zai"]] as const) {
+    const calls: string[] = [];
+    const deps = refusingProviderDeps(calls);
+    const env = (id: typeof key) => Object.defineProperty({}, PROVIDER_KEY_SPECS[id].envName, { get: () => {
+      calls.push(`${id}.env`);
+      return key === id ? "X".repeat(16) : undefined;
+    } });
+    const built = buildTestDeps(keyHealthConfig(active), { log() {} }, { providerDeps: {
+      together: { ...deps.together, env: env("together") },
+      zai: { ...deps.zai, reader: { ...deps.zai.reader, env: env("zai") } },
+    } });
+    assert.ok(built.ok);
+    const server = createProxyServer(built.value);
+    const listened = await listenServer(server, 0, "127.0.0.1");
+    assert.ok(listened.ok);
+    t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+    const address = server.address();
+    assert.ok(address && typeof address === "object");
+    const response = await fetch(`http://127.0.0.1:${address.port}/__subswitch/health`, { signal: t.signal });
+    const body = HealthWithoutRedirectsSchema.parse(await response.json());
+    const rows = body.providers?.filter(({ id }) => id === "zai" || id === "together");
+    assert.deepEqual(rows?.map(({ id, configured, keySource }) => [id, configured, keySource]), [
+      ["together", key === "together", key === "together" ? "env" : null],
+      ["zai", active && key === "zai", active ? key === "zai" ? "env" : null : undefined],
+    ]);
+    assert.deepEqual(calls, active ? ["together.env", "zai.env"] : ["together.env"]);
+  }
 });

@@ -14,12 +14,14 @@
  * `@ts-expect-error` fails in both directions: it errors if the line below it compiles
  * (the guarantee was lost) and the line itself errors if the annotation is removed.
  */
-import { KIMI_EVENTS, providerEvents } from "../../src/provider-events.js";
+import { KIMI_EVENTS, ZAI_EVENTS, providerEvents } from "../../src/provider-events.js";
 import type { ProviderId } from "../../src/models.js";
 
 const onlyProviderIdsCanBecomeEventNames = (): void => {
   // A literal from the closed ProviderId union retains its type in each event name.
   const events = providerEvents("codex");
+  const zaiUpstreamError: "zai_upstream_error" = ZAI_EVENTS.upstreamError;
+  void zaiUpstreamError;
   const name: "codex_upstream_error" = events.upstreamError;
   void name;
 

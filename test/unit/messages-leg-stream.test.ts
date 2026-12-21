@@ -3,8 +3,10 @@ import { Readable, Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { it } from "node:test";
 import { aggregateFrames } from "../../src/codex-response.js";
+import { loadConfig } from "../../src/config.js";
+import { KIMI_REPLY_ERRORS } from "../../src/kimi-stream.js";
 import type { MessagesThinkingBlock } from "../../src/messages-leg-request.js";
-import { createMessagesSseTranslator } from "../../src/messages-leg-stream.js";
+import { createMessagesSseTranslator, type MessagesStreamOptions } from "../../src/messages-leg-stream.js";
 
 const replyErrors = {
   invalid_request_error: "Invalid request.", authentication_error: "Sign-in refused.",
@@ -26,11 +28,21 @@ const sse = <T extends { readonly type: string }>(data: T): string => `event: ${
 
 type Event = { readonly type: string; readonly [key: string]: unknown };
 
-const translate = async (events: readonly Event[] | string, maxTurnBytes = 2) => {
+type StreamPolicy = Pick<MessagesStreamOptions, "unknownStopReason" | "errorFrame" | "onErrorReply"> &
+  Partial<Pick<MessagesStreamOptions, "name" | "replyErrors" | "maxEventBytes">>;
+
+const config = loadConfig({ configPath: "fixture", env: {}, readFile: () => '{"providers":{"kimi":{}}}' });
+assert.ok(config.ok && config.value.config.providers.kimi);
+const kimi = config.value.config.providers.kimi;
+const kimiPolicy = { name: "Kimi", replyErrors: KIMI_REPLY_ERRORS, unknownStopReason: "end_turn",
+  maxEventBytes: kimi.maxSseEventBytes } as const;
+
+const translate = async (events: readonly Event[] | string, maxTurnBytes = 2, policy: StreamPolicy = { unknownStopReason: "end_turn" }) => {
   const entries: { key: string; blocks: readonly MessagesThinkingBlock[] }[] = [];
   const options = {
     name: "Example", replyErrors, model: "wire-model", seed: "fixture", maxEventBytes: 1024, maxTurnBytes,
     conversationKey: "conversation", putThinking: (key: string, blocks: readonly MessagesThinkingBlock[]) => entries.push({ key, blocks }),
+    ...policy,
   };
   const stream = createMessagesSseTranslator(options);
   const frames: string[] = [];
@@ -76,6 +88,33 @@ it("replaces upstream error text with the supplied reply text", async () => {
   assert.deepEqual(frames, [sse({ ...error, error: { type: "rate_limit_error", message: "Rate limit reached." } })]);
 });
 
+it("uses only the mapped error text and reports one decision for the terminal frame", async () => {
+  const decisions: unknown[] = [];
+  const decision = { status: 429, headers: { "x-should-retry": "false" } };
+  const error = { type: "error", error: { type: "api_error", message: "private upstream detail" }, code: 1308 };
+  const { frames } = await translate([start, error, { ...error, code: 1302 }, stop], 2, {
+    unknownStopReason: "error",
+    errorFrame: (data) => data["code"] === 1308
+      ? { type: "rate_limit_error", text: "Plan limit reached.", decision }
+      : { type: "rate_limit_error", text: "Rate limit reached.", decision: { status: 429 } },
+    onErrorReply: (reply) => decisions.push(reply),
+  });
+
+  assert.deepEqual(frames.slice(1), [sse({ type: "error", error: { type: "rate_limit_error", message: "Plan limit reached." } })]);
+  assert.deepEqual(decisions, [{ ...decision, type: "rate_limit_error", message: "Plan limit reached." }]);
+});
+
+it("uses the fixed fallback text when the error mapper finds no match", async () => {
+  const decisions: unknown[] = [];
+  const error = { type: "error", error: { type: "rate_limit_error", message: "private upstream detail" } };
+  const { frames } = await translate([error], 2, {
+    unknownStopReason: "error", errorFrame: () => undefined, onErrorReply: (reply) => decisions.push(reply),
+  });
+
+  assert.deepEqual(frames, [sse({ type: "error", error: { type: "api_error", message: "Upstream failed." } })]);
+  assert.deepEqual(decisions, []);
+});
+
 it("uses the supplied display name in a protocol error", async () => {
   const { frames } = await translate([start]);
   const error = { type: "error", error: { type: "api_error", message: "Example stream ended before the message was complete" } };
@@ -102,6 +141,18 @@ const finish = (stopReason = "end_turn"): Event[] => [
   { type: "message_delta", delta: { stop_reason: stopReason, stop_sequence: null }, usage: { output_tokens: 30 } },
   stop,
 ];
+it("refuses an unknown stop reason without its upstream text or a completion frame", async () => {
+  const { frames, entries, warnings } = await translate([...turn, ...finish("private stop reason")], 2, {
+    unknownStopReason: "error",
+  });
+
+  assert.deepEqual(frames.slice(3), [sse({ type: "error", error: {
+    type: "api_error", message: "Example stream contained an unknown stop reason",
+  } })]);
+  assert.deepEqual(entries, []);
+  assert.deepEqual(warnings, ["unknown_stop_reason"]);
+});
+
 const payloads = (frames: readonly string[]): Event[] =>
   frames.map((frame) => JSON.parse(frame.split("\ndata: ")[1] ?? "") as Event);
 const folded = (frames: readonly string[]) => {
@@ -147,8 +198,10 @@ it("fails closed on a content block type that the client can not take", async ()
 });
 
 it("fails closed when the stream ends early or a block is still open", async () => {
-  const truncated = await translate([messageStart, ...textBlock(0, "partial")]);
-  assertFailure(truncated.frames, "Example stream ended before the message was complete");
+  const truncated = await translate([messageStart, ...textBlock(0, "partial")], kimi.reasoningCache.maxTurnBytes, kimiPolicy);
+  assertFailure(truncated.frames, "Kimi stream ended before the message was complete");
+  assert.equal(payloads(truncated.frames).filter(frame => frame.type === "error").length, 1);
+  assert.ok(Buffer.byteLength(truncated.frames.at(-1) ?? "") < kimi.maxSseEventBytes);
   const open = await translate([messageStart, ...textBlock(0, "partial").slice(0, 2), ...finish()]);
   assertFailure(open.frames, "Example stream ended with an open content block");
 });
@@ -179,10 +232,16 @@ for (const [name, events, message] of failureCases) {
 }
 
 it("fails closed on a complete event above the byte limit without sending its text", async () => {
-  const text = "é".repeat(600);
-  const { frames } = await translate([messageStart, ...textBlock(0, text), ...finish()].map(sse).join(""));
-  assertFailure(frames, "Example stream exceeded the event byte limit");
-  assert.equal(frames.join("").includes(text), false);
+  const chars = kimi.maxSseEventBytes / 2;
+  const text = "é".repeat(chars);
+  const control = await translate([messageStart, ...textBlock(0, "a".repeat(chars)), ...finish()],
+    kimi.reasoningCache.maxTurnBytes, kimiPolicy);
+  assert.equal(folded(control.frames).kind, "message");
+  const { frames } = await translate([messageStart, ...textBlock(0, text), ...finish()],
+    kimi.reasoningCache.maxTurnBytes, kimiPolicy);
+  assertFailure(frames, "Kimi stream exceeded the event byte limit");
+  assert.equal(payloads(frames).some(frame => frame.type === "content_block_delta" || frame.type === "message_stop"), false);
+  assert.ok(Buffer.byteLength(frames.at(-1) ?? "") < kimi.maxSseEventBytes);
 });
 
 it("fails closed on an event with no JSON type", async () => {

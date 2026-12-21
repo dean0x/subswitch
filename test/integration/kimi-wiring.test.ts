@@ -4,6 +4,7 @@
  * through realpath. No test reads a real home, sign-in file or store, and no test sends a
  * request to a Kimi host: every fetch is a fake.
  */
+import "../helpers/keychain-guard.mjs";
 import { describe, it, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";

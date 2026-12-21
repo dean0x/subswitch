@@ -2,9 +2,10 @@ import { isUtf8 } from "node:buffer";
 import { isAbsolute, join } from "node:path";
 import { abortable } from "./abortable.js";
 import { codexRecordState } from "./codex-auth.js";
-import { kimiCredentialFor, MAX_CONFIG_BYTES, type BoundedFileReadError, type LoadConfigResult } from "./config.js";
+import { credentialKeyProvider, providerConfigFor, kimiCredentialFor, MAX_CONFIG_BYTES, type BoundedFileReadError, type LoadConfigResult } from "./config.js";
 import type { KeychainItem, KeychainReadError } from "./keychain-read.js";
 import type { KimiErrorCode } from "./kimi-errors.js";
+import type { KeyProviderId } from "./api-key-specs.js";
 import { PROVIDER_IDS, type ProviderId } from "./models.js";
 import { err, ok, type Result } from "./result.js";
 import { SUBSWITCH_VERSION } from "./version.js";
@@ -29,12 +30,14 @@ export interface DoctorJsonDeps {
   readonly now: () => number;
   readonly platform: NodeJS.Platform;
   readonly home: string | undefined;
-  readonly togetherEnv: Presence;
+  readonly apiKeys: { readonly [K in KeyProviderId]: {
+    readonly env: () => Presence;
+    readonly probe: (signal: AbortSignal) => Promise<Presence>;
+  } };
   /** Perform the bounded read off the caller's event loop. Stop the reader on abort. */
   readonly readBoundedFile: (path: string, cap: number, signal: AbortSignal) => Promise<Result<Buffer | undefined, BoundedFileReadError>>;
   /** Read the validated store record only. Stop the read on abort. */
   readonly readKimi: (path: string, signal: AbortSignal) => Promise<Result<{ readonly expires_at: number }, KimiErrorCode>>;
-  readonly probeTogether: (signal: AbortSignal) => Promise<Presence>;
   /**
    * Query only attributes at the fixed login Keychain path. Omit `-w` and `-g`.
    * Apply a deadline and use `SIGKILL` on timeout or abort.
@@ -87,6 +90,19 @@ const cursorFilePresence = async (deps: DoctorJsonDeps, signal: AbortSignal): Pr
 
 type Probe = (config: LoadConfigResult["config"], deps: DoctorJsonDeps, enabled: boolean, signal: AbortSignal) => Promise<SignIn>;
 
+const apiKeyProbe = (id: KeyProviderId, envWhenOff: boolean): Probe => async (config, deps, enabled, signal) => {
+  const row = credentialKeyProvider(id, providerConfigFor(config, id));
+  if (!row.ok || row.value === undefined) return signIn("unknown");
+  if (!enabled && !envWhenOff) return signIn("not_checked");
+  const { env: checkEnv, probe } = deps.apiKeys[row.value.id];
+  const presence = checkEnv();
+  if (presence !== "absent") return signIn(presenceState[presence]);
+  if (!enabled) return signIn("not_checked");
+  if (deps.platform !== "darwin") return signIn("unknown");
+  const probed = await observe(() => probe(signal), signal);
+  return signIn(presenceState[probed ?? "unknown"]);
+};
+
 const probes: Readonly<Record<ProviderId, Probe>> = {
   codex: async (config, deps, _enabled, signal) => {
     const result = await observe(() => deps.readBoundedFile(config.providers.codex.authFile, MAX_CONFIG_BYTES, signal), signal);
@@ -108,14 +124,8 @@ const probes: Readonly<Record<ProviderId, Probe>> = {
     if (result?.error === "reauthorization_required") return signIn("expired");
     return signIn("unknown");
   },
-  together: async (_config, deps, enabled, signal) => {
-    if (deps.togetherEnv === "present") return signIn("signed_in");
-    if (deps.togetherEnv === "unknown") return signIn("unknown");
-    if (!enabled) return signIn("not_checked");
-    if (deps.platform !== "darwin") return signIn("unknown");
-    const presence = await observe(() => deps.probeTogether(signal), signal);
-    return signIn(presenceState[presence ?? "unknown"]);
-  },
+  together: apiKeyProbe("together", true),
+  zai: apiKeyProbe("zai", false),
   gemini: async () => signIn("removed"),
   cursor: async (_config, deps, _enabled, signal) => {
     const [keychain, file] = await Promise.all([keychainPresence(deps, CURSOR_ITEM, signal), cursorFilePresence(deps, signal)]);
