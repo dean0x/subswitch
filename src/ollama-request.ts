@@ -11,6 +11,7 @@ import { isOllamaCloudName, ollamaModelRoutability, parseOllamaModelId } from ".
 import type { OllamaExplicitRunner, OllamaModelEvidence } from "./ollama-models.js";
 import type { createOllamaThinkingCache, OllamaThinkingScope } from "./ollama-stream.js";
 import { object, ownValue, type ObjectValue } from "./plain-object.js";
+import type { OllamaFieldDropCode } from "./provider-events.js";
 import { err, ok, type Result } from "./result.js";
 
 const QUALIFIER = "ollama:";
@@ -49,7 +50,7 @@ const imageSource = z.object({ type: z.literal("base64"), media_type: z.enum(["i
 const callShape = z.object({ id: toolId, name: toolName, input: jsonObject });
 const resultShape = z.object({ tool_use_id: toolId, content, is_error: z.boolean().optional() });
 
-type DropEvent = "tool_choice_none" | "budget_tokens" | "unsupported_effort_dropped" | "context_management";
+type DropEvent = OllamaFieldDropCode | "unsupported_effort_dropped";
 type RequestFailure = Extract<OllamaErrorCode, "invalid_id" | "cloud_refused" | "request_invalid" | "content_unsupported" |
   "tool_unsupported" | "field_unsupported" | "forced_tool_choice" | "image_url">;
 type ChatFailure = Extract<OllamaErrorCode, "cloud_refused" | "model_unverified" | "model_unsupported" |
