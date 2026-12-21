@@ -6,6 +6,7 @@ import { test, type TestContext } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { loadConfig } from "../../src/config.js";
 import { createConsoleLogger } from "../../src/logger.js";
+import { settleNativeRefreshes } from "../../src/native-auth-coordination.js";
 import type { LegOutcome } from "../../src/provider-handler.js";
 import { createProxyServer, listenServer } from "../../src/server.js";
 import { buildTestDeps } from "../helpers/server-deps.js";
@@ -76,7 +77,11 @@ for (const row of [false, true]) {
 async function disconnectRig(t: TestContext, read: () => Promise<void>, closeAfterOutcome: boolean) {
   const anthropic = await fake(t, replyClaude);
   const dir = await mkdtemp(join(tmpdir(), "subswitch-auth-disconnect-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(async () => {
+    // The shared refresh can still write after the client closes.
+    await settleNativeRefreshes(1000);
+    await rm(dir, { recursive: true, force: true });
+  });
   const authFile = join(dir, "codex.json");
   const expiresIn = closeAfterOutcome ? 3_600_000 : -60_000;
   await writeFile(authFile, makeAuthFileContent(makeAccessToken(Date.now() + expiresIn)), { mode: 0o600 });
