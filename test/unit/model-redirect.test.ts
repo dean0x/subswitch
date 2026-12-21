@@ -371,15 +371,13 @@ describe("buildRedirectTable", () => {
   });
 });
 
-// Use an isolated registry to test kind policy independently of local model resolution.
-const localModels: readonly ModelEntry[] = [{ id: "fixture-local", provider: "ollama", gen: [] }];
-const localTarget = "ollama:fixture-local";
+const localTarget = "ollama:gemma4";
 
 it("TP-62: accepts a local redirect target without metered opt-in", () => {
   const config = parsedConfig(load({ [source]: { target: localTarget } }));
-  const result = build(config, localModels);
+  const result = build(config);
   assert.ok(result.ok);
-  assert.equal(targetFor(result.value).metered, false);
+  assert.partialDeepStrictEqual(targetFor(result.value), { id: "gemma4:latest", metered: false });
 });
 
 describe("primary redirect rules", () => {
@@ -464,7 +462,7 @@ describe("primary redirect rules", () => {
         const profile = providerConfigFor(config, id);
         assert.equal(profile.kind, kind, target);
         return { ...profile, active: true };
-      }, [...MODEL_REGISTRY, ...localModels]);
+      });
       if (refusal === undefined) assert.ok(result.ok, target);
       else assert.deepEqual(result, { ok: false, error: [`modelRedirects.${source}.fallbacks.0: ${refusal}`] }, target);
     }

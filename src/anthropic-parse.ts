@@ -10,13 +10,13 @@ import { ModelPeekSchema, type AnthropicRequest } from "./anthropic-wire-types.j
 // ---------------------------------------------------------------------------
 
 /**
- * How many bytes of a declared-oversize body to read before deciding a route.
- *
- * Fixed constant, NOT configurable: the sniff is a fallback for bodies the relay
- * cannot buffer in full, and its purpose is solely to peek the `"model"` key near
- * the start of the JSON object. 8 KiB is generous for any realistic model name.
+ * Fixed byte limit for the leading model sniff and the unread-model guard.
  */
 export const MODEL_SNIFF_BYTES = 8 * 1024;
+
+/** Check the raw prefix even if the model's quoted value is incomplete. */
+export const hasOllamaModelLiteral = (prefix: Buffer): boolean =>
+  prefix.subarray(0, MODEL_SNIFF_BYTES).includes('"ollama:');
 
 /**
  * Anchored regex over the leading bytes of a request body.
