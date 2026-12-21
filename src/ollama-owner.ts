@@ -98,6 +98,8 @@ function parseLsofEndpoint(input: string, family: Family): Endpoint | undefined 
     return port <= 65_535 ? { host: "*", port, family } : undefined;
   }
   if (!/^(?:[0-9.]+|\[[0-9a-fA-F:]+\]):[1-9]\d{0,4}$/.test(input)) return undefined;
+  // SocketAddress.parse can expand a short or octal IPv4 literal before the tuple check.
+  if (family === 4 && !isIPv4(input.slice(0, input.lastIndexOf(":")))) return undefined;
   const address = SocketAddress.parse(input);
   if (address?.family !== (family === 4 ? "ipv4" : "ipv6")) return undefined;
   return { host: address.address, port: address.port, family };
@@ -325,40 +327,46 @@ interface Holder {
   readonly path: string;
 }
 
+async function scanDescriptors(
+  source: LinuxOwnerSource, pid: string, otherUser: boolean, remaining: number, wanted: ReadonlySet<string>, signal: AbortSignal,
+): Promise<OwnerResult<{ count: number; matches: ReadonlyMap<string, string> }>> {
+  const seen = new Set<string>();
+  const matches = new Map<string, string>();
+  try {
+    for await (const fd of source.entries(`/proc/${pid}/fd`)) {
+      if (signal.aborted || seen.size >= remaining || decimal(fd) === undefined || seen.has(fd)) return unverified;
+      seen.add(fd);
+      const path = `/proc/${pid}/fd/${fd}`;
+      const target = await source.link(path);
+      const inode = /^socket:\[([1-9]\d{0,19})\]$/.exec(target)?.[1];
+      if (inode === undefined && (target === "" || target.startsWith("socket:"))) return unverified;
+      if (inode !== undefined && wanted.has(inode)) matches.set(inode, path);
+    }
+  } catch (error) {
+    // Only skip an inaccessible folder, never a failed link or a partial scan.
+    if (!otherUser || seen.size !== 0 || !(error instanceof Error) || !("code" in error) || error.code !== "EACCES") return unverified;
+  }
+  return ok({ count: seen.size, matches });
+}
+
 async function scanHolders(source: LinuxOwnerSource, wanted: ReadonlySet<string>, uid: number, signal: AbortSignal): Promise<OwnerResult<ReadonlyMap<string, Holder>>> {
   const pids = await listPids(source, signal);
-  if (!pids.ok) return pids;
+  if (!pids.ok || wanted.size > MAX_DESCRIPTORS) return unverified;
   const holders = new Map<string, Holder>();
   // Reserve one recheck per inode inside the same descriptor budget.
-  let descriptors = wanted.size;
+  let remaining = MAX_DESCRIPTORS - wanted.size;
   for (const pid of pids.value) {
     const before = await readIdentity(source, pid, signal);
     if (!before.ok) return before;
-    const seen = new Set<string>();
-    try {
-      for await (const fd of source.entries(`/proc/${pid}/fd`)) {
-        if (signal.aborted || ++descriptors > MAX_DESCRIPTORS || decimal(fd) === undefined || seen.has(fd)) return unverified;
-        seen.add(fd);
-        const path = `/proc/${pid}/fd/${fd}`;
-        // The EACCES exception applies to folder reads, not descriptor links.
-        let target: string;
-        try {
-          target = await source.link(path);
-        } catch {
-          return unverified;
-        }
-        const inode = /^socket:\[([1-9]\d{0,19})\]$/.exec(target)?.[1];
-        if (inode === undefined && (target === "" || target.startsWith("socket:"))) return unverified;
-        if (inode === undefined || !wanted.has(inode)) continue;
-        const previous = holders.get(inode);
-        if (previous !== undefined && previous.pid !== pid) return unverified;
-        holders.set(inode, { pid, identity: before.value, path });
-      }
-    } catch (error) {
-      if (!(error instanceof Error) || !("code" in error) || error.code !== "EACCES" || before.value.uids.includes(uid)) return unverified;
-    }
+    const scanned = await scanDescriptors(source, pid, !before.value.uids.includes(uid), remaining, wanted, signal);
+    if (!scanned.ok) return scanned;
+    remaining -= scanned.value.count;
     const after = await readIdentity(source, pid, signal);
     if (!after.ok || !sameIdentity(before.value, after.value)) return unverified;
+    for (const [inode, path] of scanned.value.matches) {
+      if (holders.has(inode)) return unverified;
+      holders.set(inode, { pid, identity: before.value, path });
+    }
   }
   const after = await listPids(source, signal);
   if (!after.ok || pids.value.size !== after.value.size || [...pids.value].some((pid) => !after.value.has(pid))) return unverified;

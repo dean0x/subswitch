@@ -74,6 +74,8 @@ it("refuses the macOS Applications folder by default", () => {
 for (const [name, parent] of Object.entries({
   "world write": { ...adminDirectory, mode: 0o40777 },
   "a setgid bit": { ...adminDirectory, mode: 0o42775 },
+  "a sticky bit": { ...adminDirectory, mode: 0o41775 },
+  "sticky world write": { ...adminDirectory, mode: 0o41777 },
   "another group": { ...adminDirectory, gid: 20 },
   "the current user's UID": { ...adminDirectory, uid: 100 },
   "a symlink instead of a directory": { ...adminDirectory, kind: "link" as const },
@@ -91,6 +93,13 @@ it("refuses the Applications folder on another platform", () => {
 
 it("refuses another group-writable parent with the same metadata", () => {
   assert.deepEqual(resolveTrustedAppBundle(bundle, fsWith({ "/install": adminDirectory }), allowMacApplications), refused);
+});
+
+it("keeps the sticky ancestor rule for Cursor only", () => {
+  const fs = fsWith({ "/install": { ...directory, mode: 0o1777 } });
+  assert.deepEqual(resolveTrustedExecutable(cliLink, fs), ok(cli));
+  assert.deepEqual(resolveTrustedAppCli(cliLink, fs), refused);
+  assert.deepEqual(resolveTrustedAppBundle(bundle, fs, allowMacApplications), refused);
 });
 
 it("accepts the CLI link into a trusted app bundle", () => {

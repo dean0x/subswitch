@@ -36,17 +36,21 @@ const sharedWrite = (stat: BinaryStat): boolean => (stat.mode & 0o022) !== 0;
 export const isTrustedBinaryFile = (stat: BinaryStat, uid: number): boolean =>
   stat.isFile() && ownedByUserOrRoot(stat, uid) && !sharedWrite(stat);
 
+// Cursor permits sticky shared ancestors. App paths permit only the explicit macOS exception.
+type ParentPolicy = "cursor" | BinaryTrustOptions;
+
 const checkBinaryParents = (
-  directory: string, fs: BinaryTrustFs, uid: number, options?: BinaryTrustOptions,
+  directory: string, fs: BinaryTrustFs, uid: number, policy: ParentPolicy,
 ): boolean => {
   let parent = directory;
   for (let depth = 0; depth < MAX_BINARY_PARENT_DEPTH; depth++) {
     const stat = fs.lstat(parent);
     if (!stat.isDirectory() || !ownedByUserOrRoot(stat, uid)) return false;
-    if (sharedWrite(stat) && (stat.mode & 0o1000) === 0) {
-      const standardApplications = options?.allowMacApplications === true && fs.platform === "darwin"
-        && parent === "/Applications" && stat.uid === 0 && stat.gid === 80 && (stat.mode & 0o7777) === 0o775;
-      if (!standardApplications) return false;
+    if (sharedWrite(stat)) {
+      const allowed = policy === "cursor" ? (stat.mode & 0o1000) !== 0 :
+        policy.allowMacApplications === true && fs.platform === "darwin" && parent === "/Applications" &&
+        stat.uid === 0 && stat.gid === 80 && (stat.mode & 0o7777) === 0o775;
+      if (!allowed) return false;
     }
     const next = dirname(parent);
     if (next === parent) return true;
@@ -56,7 +60,7 @@ const checkBinaryParents = (
 };
 
 const checkExecutable = (
-  candidate: string, fs: BinaryTrustFs, options?: BinaryTrustOptions,
+  candidate: string, fs: BinaryTrustFs, policy: ParentPolicy,
 ): Result<string, "untrusted_path"> => {
   const uid = fs.uid;
   if (!isAbsolute(candidate) || uid === undefined) return err("untrusted_path");
@@ -66,7 +70,7 @@ const checkExecutable = (
     if (!isAbsolute(real) || directory.includes(delimiter) || !isTrustedBinaryFile(fs.lstat(real), uid)) {
       return err("untrusted_path");
     }
-    if (!checkBinaryParents(directory, fs, uid, options)) return err("untrusted_path");
+    if (!checkBinaryParents(directory, fs, uid, policy)) return err("untrusted_path");
     fs.checkExecutable(real);
     return ok(real);
   } catch {
@@ -75,11 +79,11 @@ const checkExecutable = (
 };
 
 export const resolveTrustedExecutable = (candidate: string, fs: BinaryTrustFs): Result<string, "untrusted_path"> =>
-  checkExecutable(candidate, fs);
+  checkExecutable(candidate, fs, "cursor");
 
 // Check each launch path link and its parents, not just the final path.
 const checkAppLinks = (
-  candidate: string, real: string, fs: AppBundleTrustFs, uid: number, options?: BinaryTrustOptions,
+  candidate: string, real: string, fs: AppBundleTrustFs, uid: number, options: BinaryTrustOptions,
 ): boolean => {
   let entry = candidate;
   for (let hop = 0; hop <= MAX_SYMLINKS; hop++) {
@@ -99,7 +103,7 @@ const isExecutableName = (name: string): boolean => name.length > 0 && name !== 
   && basename(name) === name && !name.includes(delimiter) && !name.includes("\0");
 
 export const resolveTrustedAppBundle = (
-  candidate: string, fs: AppBundleTrustFs, options?: BinaryTrustOptions,
+  candidate: string, fs: AppBundleTrustFs, options: BinaryTrustOptions = {},
 ): Result<TrustedAppBundle, "untrusted_path"> => {
   const uid = fs.uid;
   if (!isAbsolute(candidate) || uid === undefined) return err("untrusted_path");
@@ -130,7 +134,7 @@ export const resolveTrustedAppBundle = (
 };
 
 export const resolveTrustedAppCli = (
-  candidate: string, fs: AppBundleTrustFs, options?: BinaryTrustOptions,
+  candidate: string, fs: AppBundleTrustFs, options: BinaryTrustOptions = {},
 ): Result<string, "untrusted_path"> => {
   const uid = fs.uid;
   if (uid === undefined) return err("untrusted_path");

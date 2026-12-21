@@ -137,6 +137,36 @@ test("uses fixed paths and headers and sends just one chat body on the proved so
   assert.equal(server.sockets.length, 1);
 });
 
+test("sends each explicit discovery runner and keeps a show refusal local to one row", async (t) => {
+  const bodies: string[] = [];
+  const server = await loopback(t, async (req, res) => {
+    let data = "";
+    for await (const chunk of req.setEncoding("utf8")) data += String(chunk);
+    bodies.push(data);
+    if (bodies.length === 1) res.writeHead(403).end("private");
+    else res.end("{}");
+  });
+  const result = await withOllamaConnection(server.address, options(), async (c) => {
+    assert.deepEqual(await c.readShow("llama3:latest", "ggml"), ok({ status: 403, text: "" }));
+    assert.deepEqual(await c.readShow("another:latest", "mlx"), ok({ status: 200, text: "{}" }));
+    return ok(undefined);
+  }, allow);
+  assert(result.ok);
+  assert.deepEqual(bodies, ['{"model":"llama3:latest","runner":"ggml"}', '{"model":"another:latest","runner":"mlx"}']);
+  assert.equal(server.sockets.length, 1);
+});
+
+test("refuses noncanonical and cloud show names before connection", async (t) => {
+  const server = await loopback(t, (_req, res) => res.end("unexpected"));
+  await withOllamaConnection(server.address, options(), async (c) => {
+    assert.deepEqual(await c.readShow("llama3", "ggml"), failure("request_invalid"));
+    assert.deepEqual(await c.readShow("llama3:Cloudy", "llamacpp"), failure("cloud_refused"));
+    assert.deepEqual(await c.readShow("llama3:LOCAL", "mlx"), failure("cloud_refused"));
+    return ok(undefined);
+  }, allow);
+  assert.equal(server.sockets.length, 0);
+});
+
 test("does not send chat on a new connection after the proved socket closes", async (t) => {
   const paths: (string | undefined)[] = [];
   const server = await loopback(t, (req, res) => {
@@ -208,6 +238,21 @@ test("keeps definite connection refusal distinct from other connect failures", a
   });
   assert.deepEqual(result, err({ code: "unreachable", connectCause: "refused" }));
 });
+
+for (const [code, connectCause] of [["ETIMEDOUT", "timeout"], ["EHOSTUNREACH", "other"]] as const) {
+  test(`reports ${code} from a socket on a fetch-blocked port as ${connectCause}`, async (t) => {
+    const socket = pendingSocket(t);
+    const result = await probeOllama("127.0.0.1:6000", options(), {
+      connect(port, host) {
+        assert.deepEqual([host, port], ["127.0.0.1", 6000]);
+        queueMicrotask(() => socket.destroy(Object.assign(new Error("internal"), { code })));
+        return socket;
+      },
+    });
+    assert.deepEqual(result, err({ code: "unreachable", connectCause }));
+    assert(socket.destroyed);
+  });
+}
 
 test("stops a stalled connect at the TCP phase limit", async (t) => {
   const server = await loopback(t, (_req, res) => res.end("unexpected"));
@@ -299,6 +344,36 @@ for (const stage of ["before connect", "proof", "show", "first line"]) {
   });
 }
 
+test("a pre-cancelled runner never opens a chat socket", async (t) => {
+  const server = await loopback(t, (_req, res) => res.end("unexpected"));
+  const result = await withOllamaConnection(server.address, options(), async (c) => {
+    const adapter = c.chat(version);
+    await assert.rejects(adapter.fetchImpl(c.chatUrl, { ...post, signal: AbortSignal.abort() }));
+    return err(adapter.failure());
+  }, allow);
+  assert.deepEqual(result, failure("cancelled"));
+  assert.equal(server.sockets.length, 0);
+});
+
+test("a runner abort also ends an in-flight owner check before chat", async (t) => {
+  const server = await loopback(t, (_req, res) => res.end("unexpected"));
+  const runner = new AbortController();
+  let helperSignal: AbortSignal | undefined;
+  const result = await withOllamaConnection(server.address, options(), async (c) => {
+    const adapter = c.chat(version);
+    await assert.rejects(adapter.fetchImpl(c.chatUrl, { ...post, signal: runner.signal }));
+    return err(adapter.failure());
+  }, { proveOwner: async (_tuple, { signal }) => {
+    helperSignal = signal;
+    runner.abort();
+    return err("owner_unverified");
+  } });
+  assert.deepEqual(result, failure("cancelled"));
+  assert.equal(helperSignal?.aborted, true);
+  await server.disconnected;
+  assert.equal(server.bytes(), 0);
+});
+
 test("does not inspect a JSON 200 reply before the runner reads it", async (t) => {
   const releaseBody = deferred<void>();
   const result = await chat(t, async (_req, res) => {
@@ -348,6 +423,12 @@ for (const [row, expected] of [
   });
 }
 
+test("checks a final first line without LF for remote markers before handoff", async (t) => {
+  const result = await chat(t, (_req, res) => res.end('{"remote_host":null}'),
+    async () => assert.fail("Unexpected body"));
+  assert.deepEqual(result, failure("cloud_refused"));
+});
+
 test("refuses an oversized first line before EOF", async (t) => {
   const result = await chat(t, (_req, res) => { res.write(Buffer.alloc(4 * 1024 * 1024 + 1, 0x61)); },
     async () => assert.fail("Unexpected body"));
@@ -358,6 +439,23 @@ test("refuses a version body above its byte cap", async (t) => {
   const server = await loopback(t, (_req, res) => { res.write(Buffer.alloc(1025, 0x61)); });
   assert.deepEqual(await withOllamaConnection(server.address, options(), (c) => c.readVersion(), allow), failure("bad_reply"));
   await server.disconnected;
+});
+
+test("a body cancel after the first line closes the upstream before the callback exits", async (t) => {
+  const server = await loopback(t, (_req, res) => { res.write(first); });
+  let clientSocket: Socket | undefined;
+  const result = await withOllamaConnection(server.address, options(), async (c) => {
+    const response = await c.chat(version).fetchImpl(c.chatUrl, post);
+    assert(response.body);
+    const reader = response.body.getReader();
+    assert.equal((await reader.read()).done, false);
+    assert.equal(clientSocket?.destroyed, false);
+    await reader.cancel();
+    assert.equal(clientSocket?.destroyed, true);
+    await server.disconnected;
+    return ok(undefined);
+  }, { ...allow, connect: (port, host) => clientSocket = createConnection(port, host) });
+  assert(result.ok);
 });
 
 test("ends a stalled upstream cleanly when the stream validator refuses a later line", async (t) => {

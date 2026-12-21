@@ -111,6 +111,21 @@ it("ends an early waiter at its own deadline and keeps the flight even without w
   assert.deepEqual(await later, success);
 });
 
+it("keeps a queued start until its bound when its only client cancels", async () => {
+  const f = fixture();
+  value(f.gate.activate());
+  const client = new AbortController();
+  const pending = f.accept().request.start({ ...waiting, signal: client.signal });
+  client.abort();
+  assert.deepEqual(await pending, err("aborted"));
+  await flush();
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0]?.signal.aborted, false);
+  f.time.advance(30_000);
+  assert.equal(f.calls[0]?.signal.aborted, true);
+  assert.equal(f.time.pending, 0);
+});
+
 it("bounds concurrent waiters and admits a new waiter after cancellation", async () => {
   const f = fixture();
   value(f.gate.activate());

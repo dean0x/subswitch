@@ -115,6 +115,29 @@ it("leaves the old snapshot intact if the stage cannot sync", async (t) => {
   assert.deepEqual(await readdir(folder), [basename(file)]);
 });
 
+it("keeps the last snapshot if another file replaces the staged candidate", async (t) => {
+  const { file, folder, stage, read } = await fixture(t);
+  value(await value(await stage(4)).publish(allow));
+  const staged = value(await stage(5));
+  const candidate = (await readdir(folder)).find((name) => name.endsWith(".tmp"));
+  assert.ok(candidate);
+  const replacement = join(folder, "other");
+  await writeFile(replacement, JSON.stringify(wire({ revision: 6 })), { mode: 0o600 });
+  fs.renameSync(replacement, join(folder, candidate));
+  assert.deepEqual(await staged.publish(allow), err("write_failed"));
+  assert.equal(value(read()).revision, 4);
+  assert.deepEqual(await readdir(folder), [basename(file)]);
+});
+
+it("discards the stage if the publish guard fails", async (t) => {
+  const { file, folder, stage, read } = await fixture(t);
+  value(await value(await stage(4)).publish(allow));
+  const staged = value(await stage(5));
+  assert.deepEqual(await staged.publish(() => { throw new Error("guard failed"); }), err("write_failed"));
+  assert.equal(value(read()).revision, 4);
+  assert.deepEqual(await readdir(folder), [basename(file)]);
+});
+
 it("does not publish over an unsafe or invalid existing snapshot", async (t) => {
   const { file, folder, stage } = await fixture(t);
   await writeFile(file, "{}", { mode: 0o600 });

@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 import { Agent, request } from "node:http";
-import type { ClientRequestArgs, IncomingMessage } from "node:http";
+import type { ClientRequest, ClientRequestArgs, IncomingMessage } from "node:http";
 import { createConnection } from "node:net";
 import type { Socket } from "node:net";
 import { Readable } from "node:stream";
@@ -29,6 +29,7 @@ export type OllamaHttpFailure = OllamaStreamFailure
       "owner_unverified" | "owner_refused" | "listener_exposed" }
   | { readonly code: "unreachable"; readonly connectCause?: "refused" | "timeout" | "other" };
 
+/** The absolute deadline uses epoch milliseconds. The connect limit is a duration. */
 export interface OllamaHttpBudget extends OllamaOwnerBudget {
   readonly connectTimeoutMs?: number;
 }
@@ -133,81 +134,85 @@ function connectionScope(budget: OllamaHttpBudget, agent: SingleSocketAgent) {
 type ConnectionScope = ReturnType<typeof connectionScope>;
 
 function connectFailure(cause: unknown): OllamaHttpFailure {
-  const refused = cause instanceof Error && "code" in cause && cause.code === "ECONNREFUSED";
-  return { code: "unreachable", connectCause: refused ? "refused" : "other" };
+  const code = cause instanceof Error && "code" in cause ? cause.code : undefined;
+  if (code === "ETIMEDOUT") return { code: "unreachable", connectCause: "timeout" };
+  return { code: "unreachable", connectCause: code === "ECONNREFUSED" ? "refused" : "other" };
 }
 
-function createHttpTransport(address: OllamaAddress, budget: OllamaHttpBudget, deps: OllamaHttpDeps) {
-  const agent = new SingleSocketAgent(() => (deps.connect ?? createConnection)(address.port, address.host));
-  const scope = connectionScope(budget, agent);
-  const prove = deps.proveOwner ?? proveOllamaOwner;
+interface Transport {
+  readonly address: OllamaAddress;
+  readonly budget: OllamaHttpBudget;
+  readonly agent: SingleSocketAgent;
+  readonly scope: ConnectionScope;
+  readonly prove: typeof proveOllamaOwner;
+}
 
-  async function proveSocket(socket: Socket): Promise<HttpResult<unknown>> {
-    const endpoints = socketEndpoints(socket, address);
-    if (!endpoints.ok) return endpoints;
+async function proveSocket(transport: Transport, socket: Socket, signal: AbortSignal): Promise<HttpResult<void>> {
+  const { address, budget, scope, prove } = transport;
+  const endpoints = socketEndpoints(socket, address);
+  if (!endpoints.ok) return endpoints;
+  try {
+    const proven = await abortable(prove(endpoints.value, { deadline: budget.deadline, signal }), scope.signal);
+    return proven.ok ? ok(undefined) : err({ code: proven.error });
+  } catch {
+    return err(scope.failure() ?? { code: "owner_unverified" });
+  }
+}
+
+function waitForConnect(outgoing: ClientRequest, budget: OllamaHttpBudget, connected: (socket: Socket) => void) {
+  boundTcpConnect(outgoing, Math.max(1, Math.min(budget.connectTimeoutMs ?? CONNECT_MS, budget.deadline - Date.now())));
+  outgoing.once("socket", (socket: Socket) => {
+    if (socket.connecting) socket.once("connect", () => connected(socket));
+    else if (!socket.destroyed) connected(socket);
+  });
+}
+
+function send(transport: Transport, call: HttpCall): Promise<HttpResult<IncomingMessage>> {
+  const { address, budget, agent, scope } = transport;
+  const before = scope.failure();
+  if (before !== undefined) return Promise.resolve(err(before));
+  if (scope.signal.aborted) return Promise.resolve(unreachable);
+  return new Promise((resolve) => {
+    let connecting = agent.socket === undefined;
+    let sent = false;
+    const fail = (failure: OllamaHttpFailure) => {
+      resolve(err(scope.failure() ?? failure));
+      scope.close();
+    };
+    const onError = (cause: unknown) => fail(connecting ? connectFailure(cause) : { code: "unreachable" });
+    const body = "body" in call ? call.body : undefined;
+    let outgoing: ClientRequest;
     try {
-      const proven = await abortable(prove(endpoints.value, { deadline: budget.deadline, signal: budget.signal }), scope.signal);
-      return proven.ok ? ok(undefined) : err({ code: proven.error });
-    } catch {
-      return err(scope.failure() ?? { code: "owner_unverified" });
-    }
-  }
-
-  function send(call: HttpCall): Promise<HttpResult<IncomingMessage>> {
-    const before = scope.failure();
-    if (before !== undefined) return Promise.resolve(err(before));
-    const first = agent.socket === undefined;
-    if (scope.signal.aborted) return Promise.resolve(unreachable);
-    return new Promise((resolve) => {
-      let connecting = first;
-      let sent = false;
-      const fail = (failure: OllamaHttpFailure) => {
-        resolve(err(scope.failure() ?? failure));
-        scope.close();
-      };
-      try {
-        const body = "body" in call ? call.body : undefined;
-        const outgoing = request({
-          agent, hostname: address.host, port: address.port, family: address.family, path: call.path,
-          method: body === undefined ? "GET" : "POST", signal: scope.signal,
-          ...(body === undefined ? {} : { headers: {
-            "content-type": "application/json", "content-length": Buffer.byteLength(body),
-          } }),
-        }, (incoming) => {
-          const status = incoming.statusCode ?? 0;
-          if (!sent || status < 200 || status >= 600 || (status >= 300 && status < 400)) {
-            fail({ code: "bad_reply" });
-          } else {
-            resolve(ok(incoming));
-          }
-        });
-        outgoing.once("error", (cause) => fail(connecting ? connectFailure(cause) : { code: "unreachable" }));
-        outgoing.once("upgrade", (_response, socket) => { socket.destroy(); fail({ code: "bad_reply" }); });
-        const write = () => {
-          const expired = scope.failure();
-          if (expired !== undefined) { fail(expired); return; }
-          if (scope.signal.aborted || agent.socket?.destroyed !== false) { fail({ code: "unreachable" }); return; }
-          sent = true;
-          outgoing.end(body);
-        };
-        if (!first) { write(); return; }
-        // Assign the socket to HTTP, but do not flush even the request headers until proof passes.
-        boundTcpConnect(outgoing, Math.max(1, Math.min(budget.connectTimeoutMs ?? CONNECT_MS, budget.deadline - Date.now())));
-        outgoing.once("timeout", () => fail({ code: "unreachable", connectCause: "timeout" }));
-        outgoing.once("socket", (socket: Socket) => {
-          const connected = () => {
-            connecting = false;
-            void proveSocket(socket).then((proof) => { if (proof.ok) write(); else fail(proof.error); });
-          };
-          if (socket.connecting) socket.once("connect", connected);
-          else if (!socket.destroyed) connected();
-        });
-      } catch (cause) {
-        fail(connecting ? connectFailure(cause) : { code: "unreachable" });
-      }
+      outgoing = request({
+        agent, hostname: address.host, port: address.port, family: address.family, path: call.path,
+        method: body === undefined ? "GET" : "POST", signal: scope.signal,
+        ...(body === undefined ? {} : { headers: {
+          "content-type": "application/json", "content-length": Buffer.byteLength(body),
+        } }),
+      }, (incoming) => {
+        const status = incoming.statusCode ?? 0;
+        if (!sent || status < 200 || status >= 600 || (status >= 300 && status < 400)) fail({ code: "bad_reply" });
+        else resolve(ok(incoming));
+      });
+    } catch (cause) { onError(cause); return; }
+    outgoing.once("error", onError);
+    outgoing.once("upgrade", (_response, socket) => { socket.destroy(); fail({ code: "bad_reply" }); });
+    const write = () => {
+      const expired = scope.failure();
+      if (expired !== undefined) return fail(expired);
+      if (scope.signal.aborted || agent.socket?.destroyed !== false) return fail({ code: "unreachable" });
+      sent = true;
+      try { outgoing.end(body); } catch (cause) { onError(cause); }
+    };
+    if (!connecting) return write();
+    // Do not flush headers until proof passes. The runner can also abort a chat-only connection.
+    outgoing.once("timeout", () => fail({ code: "unreachable", connectCause: "timeout" }));
+    waitForConnect(outgoing, budget, (socket) => {
+      connecting = false;
+      const signal = call.path === "/api/chat" ? scope.signal : budget.signal;
+      void proveSocket(transport, socket, signal).then((proof) => proof.ok ? write() : fail(proof.error));
     });
-  }
-  return { scope, send };
+  });
 }
 
 interface FirstLine { readonly reader: ReadableStreamDefaultReader<Uint8Array>; readonly prefix: Uint8Array }
@@ -218,16 +223,15 @@ async function readFirstLine(body: ReadableStream<Uint8Array>, version: string):
   let used = 0;
   // Each nonempty read contributes at least one byte, up to the line cap plus LF.
   for (let reads = 0; reads <= OLLAMA_LINE_BYTES; reads++) {
-    const { done, value } = await reader.read();
-    if (done) return badReply;
+    const { done, value = Buffer.alloc(0) } = await reader.read();
     const lf = value.indexOf(LF);
     const end = lf < 0 ? value.byteLength : lf;
     if (used + end > OLLAMA_LINE_BYTES) return badReply;
-    if (lf >= 0) {
-      const line = value.subarray(0, lf + 1);
-      const checked = validateOllamaChunk(prefix === undefined ? line : Buffer.concat([prefix.subarray(0, used), line]), version);
-      if (!checked.ok) return checked;
-      return ok({ reader, prefix: prefix === undefined ? value : Buffer.concat([prefix.subarray(0, used), value]) });
+    if (lf >= 0 || done) {
+      // As in the stream parser, EOF can terminate the last line without LF.
+      const bytes = prefix === undefined ? value : Buffer.concat([prefix.subarray(0, used), value]);
+      const checked = validateOllamaChunk(bytes.subarray(0, used + end), version);
+      return checked.ok ? ok({ reader, prefix: bytes }) : checked;
     }
     const needed = used + end;
     if (prefix === undefined || prefix.length < needed) {
@@ -281,8 +285,64 @@ function chatHeaders({ headers }: IncomingMessage): Headers {
   return out;
 }
 
+async function sendChat(
+  transport: Transport, body: string, version: string, onBody: (finish: () => void) => void,
+): Promise<HttpResult<Response>> {
+  const { scope } = transport;
+  try {
+    const reply = await send(transport, { path: "/api/chat", body });
+    if (!reply.ok) return reply;
+    const status = reply.value.statusCode ?? 0;
+    const headers = chatHeaders(reply.value);
+    const contentType = headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+    if (status !== 200 && status < 400) return badReply;
+    const stream = responseBody(reply.value);
+    if (status !== 200 || contentType === "application/json") return ok(new Response(stream, { status, headers }));
+    const firstLine = await abortable(readFirstLine(stream, version), scope.signal);
+    const expired = scope.failure();
+    if (expired !== undefined) return err(expired);
+    if (!firstLine.ok) return firstLine;
+    const output = replayFirstLine(firstLine.value, scope);
+    onBody(output.finish);
+    return ok(new Response(output.body, { status, headers }));
+  } catch {
+    return err(scope.failure() ?? { code: "unreachable" });
+  }
+}
+
+function chatAdapter(transport: Transport, chatUrl: string, version: string, claim: () => boolean): OllamaChatAdapter {
+  const { scope } = transport;
+  let failure: OllamaHttpFailure | undefined;
+  let finishBody: (() => void) | undefined;
+  function onFailure(cause: OllamaStreamFailure): void {
+    failure ??= cause;
+    finishBody?.();
+    scope.close();
+  }
+  async function fetchChat(input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> {
+    const url = input instanceof URL ? input.href : input;
+    if (url !== chatUrl || init?.method !== "POST" || typeof init.body !== "string" ||
+      (init.redirect !== undefined && init.redirect !== "error") || !claim()) {
+      failure ??= { code: "request_invalid" };
+      return Promise.reject(new Error(failure.code));
+    }
+    const cancel = () => { failure ??= { code: "cancelled" }; scope.close(); };
+    const signal = init.signal;
+    if (signal?.aborted) cancel();
+    else signal?.addEventListener("abort", cancel, { once: true, signal: scope.signal });
+    const result = await sendChat(transport, init.body, version, (finish) => { finishBody = finish; });
+    if (result.ok) return result.value;
+    failure ??= result.error;
+    scope.close();
+    return Promise.reject(new Error(failure.code));
+  }
+  return { fetchImpl: fetchChat, failure: () => failure, onFailure };
+}
+
 function createOllamaConnection(address: OllamaAddress, budget: OllamaHttpBudget, deps: OllamaHttpDeps) {
-  const { scope, send } = createHttpTransport(address, budget, deps);
+  const agent = new SingleSocketAgent(() => (deps.connect ?? createConnection)(address.port, address.host));
+  const scope = connectionScope(budget, agent);
+  const transport: Transport = { address, budget, agent, scope, prove: deps.proveOwner ?? proveOllamaOwner };
   const chatUrl = `http://${addressText(address.host, address.port, address.family === 6 ? "IPv6" : "IPv4")}/api/chat`;
   let active = false;
   let chatSent = false;
@@ -291,7 +351,7 @@ function createOllamaConnection(address: OllamaAddress, budget: OllamaHttpBudget
     if (active || chatSent) return invalidRequest;
     active = true;
     try {
-      const reply = await send(call);
+      const reply = await send(transport, call);
       if (!reply.ok) return reply;
       const status = reply.value.statusCode ?? 0;
       const payload = await abortable(readBoundedBody(responseBody(reply.value), READ_CAP[call.path], scope.signal), scope.signal);
@@ -307,64 +367,20 @@ function createOllamaConnection(address: OllamaAddress, budget: OllamaHttpBudget
     }
   }
 
-  function chat(version: string): OllamaChatAdapter {
-    let failure: OllamaHttpFailure | undefined;
-    let finishBody: (() => void) | undefined;
-    function onFailure(cause: OllamaStreamFailure): void {
-      failure ??= cause;
-      finishBody?.();
-      scope.close();
-    }
-    async function fetchChat(input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.href : undefined;
-      if (active || chatSent || url !== chatUrl || init?.method !== "POST" || typeof init.body !== "string" ||
-        (init.redirect !== undefined && init.redirect !== "error")) {
-        failure ??= { code: "request_invalid" };
-        return Promise.reject(new Error(failure.code));
-      }
-      chatSent = true;
-      const cancel = () => { failure ??= { code: "cancelled" }; scope.close(); };
-      const signal = init.signal;
-      if (signal?.aborted) cancel();
-      else signal?.addEventListener("abort", cancel, { once: true, signal: scope.signal });
-      const result = await sendChat(init.body, version, (finish) => { finishBody = finish; });
-      if (result.ok) return result.value;
-      failure ??= result.error;
-      scope.close();
-      return Promise.reject(new Error(failure.code));
-    }
-    return { fetchImpl: fetchChat, failure: () => failure, onFailure };
+  function claimChat(): boolean {
+    if (active || chatSent) return false;
+    chatSent = true;
+    return true;
   }
-
-  async function sendChat(body: string, version: string, onBody: (finish: () => void) => void): Promise<HttpResult<Response>> {
-    try {
-      const reply = await send({ path: "/api/chat", body });
-      if (!reply.ok) return reply;
-      const status = reply.value.statusCode ?? 0;
-      const headers = chatHeaders(reply.value);
-      const contentType = headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
-      if (status !== 200 && status < 400) return badReply;
-      const stream = responseBody(reply.value);
-      if (status !== 200 || contentType === "application/json") return ok(new Response(stream, { status, headers }));
-      const firstLine = await abortable(readFirstLine(stream, version), scope.signal);
-      const expired = scope.failure();
-      if (expired !== undefined) return err(expired);
-      if (!firstLine.ok) return firstLine;
-      const output = replayFirstLine(firstLine.value, scope);
-      onBody(output.finish);
-      return ok(new Response(output.body, { status, headers }));
-    } catch {
-      return err(scope.failure() ?? { code: "unreachable" });
-    }
-  }
-
   const connection: OllamaConnection = {
-    chatUrl, chat,
+    chatUrl, chat: (version) => chatAdapter(transport, chatUrl, version, claimChat),
     readVersion: () => read({ path: "/api/version" }),
     readTags: () => read({ path: "/api/tags" }),
     readShow(model, runner) {
       const parsed = parseOllamaModelId(model);
-      if (!parsed.ok || parsed.value !== model || (runner !== "llamacpp" && runner !== "mlx")) return Promise.resolve(invalidRequest);
+      if (!parsed.ok || parsed.value !== model || (runner !== "llamacpp" && runner !== "ggml" && runner !== "mlx")) {
+        return Promise.resolve(invalidRequest);
+      }
       if (isOllamaCloudName(parsed.value)) return Promise.resolve(err({ code: "cloud_refused" }));
       return read({ path: "/api/show", body: JSON.stringify({ model, runner }) });
     },

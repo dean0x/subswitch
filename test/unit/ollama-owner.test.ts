@@ -66,7 +66,8 @@ test("macOS refuses empty, truncated, malformed, mixed, and over-cap lsof data",
   for (const bad of ["", established.slice(0, -1), established.replace("u501\n", ""), established.replace("tIPv4\n", ""),
     established.replace(`n${accepted}\n`, ""), established.replace("TST=ESTABLISHED\n", ""),
     established.replace("f5\n", ""), established.replace("p100\n", ""), established + "p110\nu501\n",
-    established.replace("f5\n", "f5\nf6\n"), established.replace("tIPv4", "tIPv6"), "x".repeat(65_537)]) {
+    established.replace("f5\n", "f5\nf6\n"), established.replace("tIPv4", "tIPv6"),
+    established.replace("127.0.0.2", "127.2"), established.replace("127.0.0.1", "0177.0.0.1"), "x".repeat(65_537)]) {
     assert.deepEqual((await macProof(bad, listen)).result, denied());
   }
   assert.deepEqual((await macProof(established, "")).result, denied());
@@ -197,6 +198,29 @@ test("Linux returns unverified for a non-EACCES fd folder error even for another
 
 test("Linux returns unverified for EACCES on an fd link even for another user", async () => {
   assert.deepEqual(await linuxProof(fakeProc({ fail: "/proc/101/fd/5", failCode: "EACCES", text: otherIdentity })), denied());
+});
+
+test("Linux refuses EACCES after a partial folder scan, even for another user", async () => {
+  const proc = fakeProc({ text: otherIdentity });
+  assert.deepEqual(await linuxProof({ ...proc, async *entries(path) {
+    yield* proc.entries(path);
+    if (path === "/proc/101/fd") throw Object.assign(new Error("partial folder"), { code: "EACCES" });
+  } }), denied());
+});
+
+test("Linux rechecks the identity of a process with an unreadable fd folder", async () => {
+  const proc = fakeProc({ fail: "/proc/101/fd", text: (path, count) =>
+    path === "/proc/101/status" && count === 2 ? uidLine : otherIdentity(path) });
+  assert.deepEqual(await linuxProof(proc), denied());
+});
+
+test("Linux refuses a descriptor replaced after the scan", async () => {
+  const proc = fakeProc();
+  let reads = 0;
+  assert.deepEqual(await linuxProof({ ...proc, async link(path) {
+    if (path === "/proc/100/fd/5" && ++reads === 2) return "socket:[999]";
+    return proc.link(path);
+  } }), denied());
 });
 
 test("Linux accounts for IPv6 and checks the process UID, start time and refreshed socket table", async () => {
