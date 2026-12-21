@@ -2,7 +2,6 @@
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { readlinkSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { connect } from "node:net";
 import type { Socket } from "node:net";
@@ -30,7 +29,6 @@ const HOLDER = `
 
 const sources: Readonly<Record<string, LinuxOwnerSource>> = {
   current: linuxOwnerSource,
-  syncLink: { ...linuxOwnerSource, link: async (path) => readlinkSync(path) },
 };
 
 const children: ChildProcess[] = [];
@@ -98,7 +96,7 @@ async function main() {
           const outcomes = new Map<string, number>();
           const loop = monitorEventLoopDelay({ resolution: 1 });
           loop.enable();
-          for (let repeat = 0; repeat < REPEATS; repeat++) {
+          for (let repeat = 0; repeat < (mode === "cold-other" ? 3 : REPEATS); repeat++) {
             await Promise.all(server.connections.slice(0, parallel).map(async (connection) => {
               const prove = mode === "warm" ? warm : create();
               const began = performance.now();
