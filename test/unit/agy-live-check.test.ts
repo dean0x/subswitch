@@ -3,7 +3,7 @@ import { it } from "node:test";
 import { checkResults, createLedger, dryRun, livePhrase, planLive, preventionReport } from "../../e2e/gates/agy-live-check.js";
 import { cancelClient, controlRun, runLive } from "../../e2e/gates/agy-live-mode.js";
 import { prepareAgyWorkspaces } from "../../src/agy-workspace.js";
-import { fakeAgyInMemory } from "../helpers/agy-fake-acp.js";
+import { fakeAgyInMemory, fakeAgyMcpClient } from "../helpers/agy-fake-acp.js";
 
 it("refuses the four-run plan without a separate version grant", () => {
   assert.deepEqual(planLive(undefined), { ok: false, error: "version_cap_required" });
@@ -124,7 +124,7 @@ it("refuses a different tool result at the in-memory egress check", () => {
   assert.equal(stopped, true);
 });
 
-it("runs the native relay path with fake executables and no provider traffic", async () => {
+for (const bind of [true, false]) it(`checks the native relay path with a fake peer (MCP session: ${bind})`, async () => {
   let responseFact = "not_called";
   const result = await runLive({ runs: ["text"], ledger: createLedger(), signal: AbortSignal.timeout(5_000), timeoutMs: 4_000,
     replyBytes: 256 * 1024, checkResults,
@@ -134,8 +134,11 @@ it("runs the native relay path with fake executables and no provider traffic", a
         lstat: (path) => ({ uid: 100, mode: 0o755, isFile: () => path.startsWith("/mock/"),
           isDirectory: () => path === "/" || path === "/mock" }) },
     }),
-    makeRunner: (admitSpawn) => fakeAgyInMemory({ prompts: [[{ kind: "text", deltas: ["subswitch-ready"] }]] }, {
-      admitSpawn, trace: async () => {}, connect: () => ({ open: async () => {}, call: async () => true, close: async () => 200 }),
+    makeRunner: (admitSpawn) => fakeAgyInMemory({ prompts: [[
+      ...(bind ? [{ kind: "mcp", tools: [], keepSession: true } as const] : []),
+      { kind: "text", deltas: ["subswitch-ready"], intervalMs: 150 },
+    ]] }, {
+      admitSpawn, trace: async () => {}, connect: fakeAgyMcpClient,
     }).runner,
     startClaude: async ({ address, session, prompt, signal }) => {
       const response = await fetch(`http://127.0.0.1:${address.port}/v1/messages`, { method: "POST", signal, redirect: "error",
@@ -149,6 +152,9 @@ it("runs the native relay path with fake executables and no provider traffic", a
     },
   });
   assert.deepEqual(result.reports.map(({ run, passed, usage, requests }) => ({ run, passed, usage, requests })),
-    [{ run: "text", passed: true, usage: "estimate", requests: 1 }], responseFact);
+    [{ run: "text", passed: bind, usage: "estimate", requests: 1 }], responseFact);
+  assert.partialDeepStrictEqual(result.reports[0], {
+    mcpBound: bind, ping: true, textDelta: true, eofExit: true, processExit: "clean",
+  });
   assert.deepEqual(result.counts, { acp: 1, version: 2, prompts: 1, refused: false });
 });

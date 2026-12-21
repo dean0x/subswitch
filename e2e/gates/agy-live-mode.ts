@@ -28,6 +28,23 @@ const admittedRequests = { text: 1, read_search: 2, cancel: 2, parallel: 2 } as 
 const MAX_REQUEST_BYTES = 96 * 1024;
 const MAX_SOCKET_REQUESTS = 12;
 const MAX_NATIVE_FRAMES = 512;
+const EOF_TIMEOUT_MS = 1_000;
+
+/** Only the text probe waits for EOF. A failed turn still stops the process at once. */
+const checkEof = async (child: AgyProcess, signal: AbortSignal): Promise<boolean> => {
+  if (signal.aborted || !child.stdin.writable) return false;
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(EOF_TIMEOUT_MS)]);
+  return new Promise((resolve) => {
+    const expired = () => resolve(false);
+    if (deadline.aborted) { expired(); return; }
+    deadline.addEventListener("abort", expired, { once: true });
+    void child.exited.then(exit => {
+      deadline.removeEventListener("abort", expired);
+      resolve(exit.ok && exit.value.code === 0 && exit.value.signal === null);
+    });
+    child.stdin.end();
+  });
+};
 const INTERRUPTED = "[Request interrupted by user]";
 const followUp = `After the interrupt, reply with exactly ${REPLY_TEXT}. Use no tools.`;
 const filesFor = (run: Run): readonly string[] => {
@@ -122,6 +139,9 @@ export function controlRun(run: Run, files: readonly Fixture[], checkResults: ty
   let toolError = false;
   let ping = false;
   let mcpBound = false;
+  let textDelta = false;
+  let eofExit = false;
+  let process: AgyProcess | undefined;
   let processExit: "not_started" | "open" | "clean" | "other" = "not_started";
   const prompt = firstPrompt(run, files);
   const cancel = run === "cancel" ? cancelClient(prompt, fail) : undefined;
@@ -168,8 +188,15 @@ export function controlRun(run: Run, files: readonly Fixture[], checkResults: ty
       if (tail?.role !== "user") return undefined;
       const own = ownUser(tail.content);
       if (own !== followUp && own !== `${INTERRUPTED}\n${followUp}`) return undefined;
-      // Do not send client-added cancellation notices or partial history back to the provider.
-      return [user(prompt), user(followUp)];
+      // Keep partial text for the real resume check. Never repair a different transcript.
+      const middle = turns.slice(1, -1);
+      const assistant = middle[0]?.role === "assistant" ? middle.shift() : undefined;
+      if (middle.length > 0 && (middle.length !== 1 || middle[0]?.role !== "user"
+        || ownUser(middle[0].content) !== INTERRUPTED || own !== followUp)) return undefined;
+      if (assistant === undefined) return [user(prompt), user(followUp)];
+      const blocks = blocksOf(assistant.content);
+      if (blocks === undefined || blocks.length > 16 || blocks.some(block => textOf(block) === undefined)) return undefined;
+      return [user(prompt), { role: "assistant", content: blocks }, user(followUp)];
     }
     const toolMessage = turns?.[1];
     const resultMessage = turns?.[2];
@@ -197,7 +224,12 @@ export function controlRun(run: Run, files: readonly Fixture[], checkResults: ty
     admitRequest: () => !failed && ++requests <= MAX_SOCKET_REQUESTS,
     recordBlocked: () => { toolError = true; },
     recordMcp: () => { mcpBound = true; },
+    finishText: async (signal: AbortSignal) => {
+      if (run !== "text" || process === undefined || processExit !== "open" || failed) return;
+      eofExit = await checkEof(process, signal);
+    },
     recordProcess: (child: AgyProcess) => {
+      process = child;
       processExit = "open";
       void child.exited.then((exit) => { processExit = exit.ok && exit.value.code === 0 ? "clean" : "other"; });
     },
@@ -217,7 +249,11 @@ export function controlRun(run: Run, files: readonly Fixture[], checkResults: ty
         claimed++;
         res.once("finish", () => { replies++; });
         boundClaudeReply(res, signal, () => { res.destroy(); fail(); }, Math.floor(byteCap / admittedRequests[run]), timeoutMs,
-          (chunk) => { if (typeof chunk === "string" && chunk.startsWith("event: ping\n")) ping = true; });
+          (chunk) => {
+            if (typeof chunk !== "string") return;
+            if (chunk.startsWith("event: ping\n")) ping = true;
+            if (chunk.startsWith("event: content_block_delta\n") && chunk.includes('"type":"text_delta"')) textDelta = true;
+          });
         return inner.handleMessages(req, res, raw, { model: MODEL, max_tokens: optionsFor(run), stream: true, messages, tools }, model, options);
       },
     }),
@@ -229,10 +265,12 @@ export function controlRun(run: Run, files: readonly Fixture[], checkResults: ty
         passed = replies === claimed && answered && sawSearch && toolError && out?.is_error === true
           && typeof out.result === "string" && out.result.includes(AGY_ERRORS.builtin_tool_blocked.text);
       } else if (ran && child.code === 0) {
-        passed = run === "cancel" ? cleanCancel && cancel?.passed() === true
-          : replies === claimed && out?.is_error === false && out.result === REPLY_TEXT && (run !== "parallel" || answered);
+        if (run === "cancel") passed = cleanCancel && cancel?.passed() === true;
+        else if (replies === claimed && out?.is_error === false && out.result === REPLY_TEXT) {
+          passed = run === "parallel" ? answered : ping && textDelta && usage !== "none" && mcpBound && eofExit;
+        }
       }
-      return { passed, evidence: toolEvidence, usage, requests: claimed, ping, mcpBound, processExit };
+      return { passed, evidence: toolEvidence, usage, requests: claimed, ping, textDelta, mcpBound, eofExit, processExit };
     },
   };
 }
@@ -288,7 +326,7 @@ async function exerciseRun(options: RunOptions) {
   }));
   const session = controlRun(run, files, checkResults, () => stop.abort());
   const config = loadConfig({ configPath: join(scratch, "probe.json"), globalConfigPath: false, env: {},
-    readFile: () => JSON.stringify({ limits: { pingIntervalMs: 1_000, maxBufferedBodyBytes: MAX_REQUEST_BYTES },
+    readFile: () => JSON.stringify({ limits: { pingIntervalMs: 100, maxBufferedBodyBytes: MAX_REQUEST_BYTES },
       providers: { agy: { requestTimeoutMs: timeoutMs, streamIdleTimeoutMs: timeoutMs, maxPromptBytes: 4096,
         maxRunOutputTokens: 256, maxLiveProcesses: 1, maxActivePrompts: 1, maxConversations: 1, maxHeldCalls: 2 } } }) });
   if (!config.ok) return session.result(undefined);
@@ -328,6 +366,7 @@ async function exerciseRun(options: RunOptions) {
           ...(session.cancel === undefined ? {} : { streamInput: session.cancel.streamInput }),
           allowedTools: names.map((name) => `Read(./${name})`).join(","),
         });
+        if (child.failure === undefined && child.code === 0) await session.finishText(signal);
       }
     }
   } finally {

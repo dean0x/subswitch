@@ -19,7 +19,7 @@ type Action =
   | { readonly kind: "request"; readonly method: string; readonly params: ObjectBody }
   | { readonly kind: "built-in"; readonly tool: string; readonly id: string; readonly outcome?: HookOutcome; readonly refusal?: boolean }
   | { readonly kind: "mcp"; readonly tools: readonly string[]; readonly duplicate?: "parallel" | "after";
-      readonly lost?: boolean; readonly sessions?: 1 | 2; readonly lateTools?: readonly string[]; readonly whileHeld?: ObjectBody }
+      readonly keepSession?: boolean; readonly lost?: boolean; readonly sessions?: 1 | 2; readonly lateTools?: readonly string[]; readonly whileHeld?: ObjectBody }
   | { readonly kind: "cwd-write" }
   | { readonly kind: "raw"; readonly line: string }
   | { readonly kind: "error" }
@@ -164,6 +164,8 @@ const runHook = async (
   } catch { return false; }
 };
 
+export { mcpClient as fakeAgyMcpClient };
+
 type PeerIo = {
   readonly trace: (row: object) => Promise<void>;
   readonly connect: typeof mcpClient;
@@ -235,7 +237,7 @@ const acpPeer = async (child: FakeChild, cwd: string, scenario: FakeAgyScenario,
               await Promise.all(calls);
               if (a.lateTools) await Promise.all(callBatch(a.lateTools, 32));
             } finally {
-              if (!turnSignal.aborted) await trace({ kind: "mcp_close", status: await mcp.close() });
+              if (!turnSignal.aborted && !a.keepSession) await trace({ kind: "mcp_close", status: await mcp.close() });
             }
           }));
           break;
