@@ -1,8 +1,9 @@
 import "../helpers/keychain-guard.js";
 import assert from "node:assert/strict";
 import childProcess, { execFile } from "node:child_process";
-import { chmod, link, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
-import { syncBuiltinESMExports } from "node:module";
+import fs from "node:fs";
+import { chmod, link, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, it, mock, type TestContext } from "node:test";
@@ -19,9 +20,10 @@ Object.defineProperty(childProcess, "execFile", { ...originalExecFile, value: fa
 syncBuiltinESMExports();
 after(() => { Object.defineProperty(childProcess, "execFile", originalExecFile); syncBuiltinESMExports(); });
 // Load source modules only after the fake is in place.
+const { storeKeychainKey } = await import("../../src/api-key-store.js");
 const { liveLoginKeychainDeps, vetConfig } = await import("../../src/server.js");
 const { loadConfig, MAX_CONFIG_BYTES } = await import("../../src/config.js");
-const { makeRealFsDeps } = await import("../../src/init.js");
+const { makeClackPrompts, makeRealFsDeps } = await import("../../src/init.js");
 const { loginUsage, parseLogin, runLogin } = await import("../../src/login.js");
 const { err, ok } = await import("../../src/result.js");
 
@@ -46,10 +48,17 @@ const fixture = async (t: TestContext, content = "{}") => {
   let password: Answer = key;
   const deps: LoginDeps = {
     platform: "darwin", isTTY: true, env: { HOME: home, SUBSWITCH_CONFIG: path }, cwd,
-    prompts: async () => ({
-      text: async () => { events.push("question"); return answer; },
-      password: async () => { events.push("masked"); return password; },
-    }),
+    prompts: async () => {
+      events.push("prompt adapter");
+      return {
+        text: async () => { events.push("question"); return answer; },
+        password: async ({ message }) => {
+          assert.equal(message, "Z.ai Coding Plan key");
+          events.push("masked");
+          return password;
+        },
+      };
+    },
     fs: {
       readFile: fs.readFile,
       async stageWrite(...args) {
@@ -86,12 +95,22 @@ it("prints the terms first and changes nothing without yes", async t => {
     assert.match(notice, /officially supported tools.*local relay.*restrict.*ban.*does not hide.*https:\/\/docs\.z\.ai\//);
     assert.match(notice, /A Standard key can charge your Z\.ai balance\. Subswitch cannot tell a Standard key from a Coding Plan key\./);
     assert.equal(f.lines[1], "Nothing changed.");
-    assert.deepEqual(f.events, ["output", "question", "output"]);
+    assert.deepEqual(f.events, ["output", "prompt adapter", "question", "output"]);
     assert.equal(await f.read(), "{}");
   }
 });
 
-it("accepts trimmed mixed-case yes once and stores before rename and after staging", async t => {
+it("accepts each case form of yes with outer space and asks once", async t => {
+  const f = await fixture(t);
+  for (const yes of ["yes", "yeS", "yEs", "yES", "Yes", "YeS", "YEs", "YES"]) {
+    f.events.length = 0;
+    f.setAnswer(` \t${yes} \t`);
+    assert.equal(await f.run(), 0, yes);
+    assert.deepEqual(f.events.filter(event => event === "question"), ["question"], yes);
+  }
+});
+
+it("stores in Keychain after staging and before rename", async t => {
   const f = await fixture(t, '{"port":5533,"providers":{"zai":{"enabled":false,"requestTimeoutMs":20000}}}');
   await chmod(f.path, 0o644);
   const before = await stat(f.path);
@@ -125,16 +144,17 @@ it("accepts trimmed mixed-case yes once and stores before rename and after stagi
   assert.equal(program, "/usr/bin/security");
   assert.deepEqual(args, ["find-generic-password", "-s", "Subswitch Z.ai Coding Plan key", "-a", "subswitch", "-w"]);
   assert.deepEqual(options.env, { HOME: f.home });
-  assert.deepEqual(f.events.filter(event => event !== "output"), ["question", "masked", "stage", "store", "read back", "rename"]);
+  assert.deepEqual(f.events.filter(event => event !== "output"), ["prompt adapter", "question", "masked", "stage", "store", "read back", "rename"]);
   assert.deepEqual(JSON.parse(await f.read()), { port: 5533, providers: { zai: { enabled: true, region: "international", requestTimeoutMs: 20000 } } });
   const after = await stat(f.path);
   assert.notEqual(after.ino, before.ino);
   assert.equal(after.mode & 0o777, 0o600);
   assert.equal(f.lines.filter(line => /takes precedence/.test(line)).length, 1);
-  assert.match(f.lines.join("\n"), /Keychain.*\n[\s\S]*config.*\n[\s\S]*subswitch doctor/i);
-  assert.match(f.lines.join("\n"), /same file.*hot reload/);
-  assert.match(f.lines.join("\n"), /replaced.*subswitch restart/i);
-  assert.ok(f.lines.some(line => line.includes(f.path)));
+  assert.deepEqual(f.lines.slice(-5), [
+    "Z.ai key source: macOS Keychain.", `Subswitch config: ${f.path}`, "Run `subswitch doctor` to check the route.",
+    "A relay that loads the same file and can read the key turns Z.ai on at its next hot reload.",
+    "If you replaced a key, run `subswitch restart` to load the new key.",
+  ]);
   assert.equal(f.lines.join("\n").includes(key), false);
   assert.equal((await f.read()).includes(key), false);
 });
@@ -147,19 +167,66 @@ it("refuses non-TTY consent without the flag and does not open prompts", async t
   assert.equal(await f.read(), "{}");
 });
 
-it("uses the masked prompt at most three times and makes no change on cancel", async t => {
+it("uses the lazy prompt adapter and leaves the config intact when the masked prompt stops", async t => {
   const f = await fixture(t);
-  for (const [value, attempts] of [[cancel, 1], ["not a valid fixture key", 3], ["format_valid_fixture!", 3]] as const) {
+  const invalid = ["^~| ^~|", "<>? <>?", "@#$ @#$"];
+  for (const answers of [[cancel], invalid, Array(3).fill("format_valid_fixture!")] as const) {
     f.events.length = 0;
     f.lines.length = 0;
-    f.setPassword(value);
-    assert.equal(await f.run(), 1);
-    assert.equal(f.events.filter(event => event === "masked").length, attempts);
-    assert.ok(f.events.every(event => ["question", "masked", "output"].includes(event)));
-    if (typeof value === "string") assert.equal(f.lines.join("\n").includes(value), false);
-    if (value === "format_valid_fixture!") assert.match(f.lines.join("\n"), /SUBSWITCH_ZAI_API_KEY/);
+    let attempt = 0;
+    const prompts: LoginDeps["prompts"] = async () => {
+      const shared = await f.deps.prompts();
+      return { ...shared, password: opts => {
+        f.setPassword(answers[attempt++]);
+        return shared.password(opts);
+      } };
+    };
+    assert.equal(await f.run({ prompts }), 1);
+    assert.deepEqual(f.events.filter(event => event !== "output"),
+      ["prompt adapter", "question", ...Array(answers.length).fill("masked")]);
+    const refusal = answers === invalid ? "The Z.ai key format is not valid."
+      : "This key cannot go into Keychain. Use SUBSWITCH_ZAI_API_KEY.";
+    assert.deepEqual(f.lines.slice(1), [...Array(answers[0] === cancel ? 0 : 3).fill(refusal), "Nothing changed."]);
+    if (answers === invalid) {
+      for (const char of new Set(invalid.join("").replaceAll(" ", ""))) {
+        assert.equal(f.lines.join("\n").includes(char), false, char);
+      }
+    } else if (answers[0] !== cancel) assert.equal(f.lines.join("\n").includes("format_valid_fixture!"), false);
+    assert.deepEqual(f.storeSpecs, []);
+    assert.deepEqual(f.readBackSpecs, []);
     assert.equal(await f.read(), "{}");
   }
+});
+
+it("uses the shared Clack adapter only for the interactive key prompt", async t => {
+  const f = await fixture(t);
+  const calls: string[] = [];
+  const source = `
+    export const text = ({ message, signal }) => {
+      if (message !== "Do you accept this risk? Type yes to continue." || !(signal instanceof AbortSignal)) return "no";
+      return "yes";
+    };
+    export const password = ({ message, signal }) => {
+      if (message !== "Z.ai Coding Plan key" || !(signal instanceof AbortSignal)) return "invalid";
+      return Symbol("cancel");
+    };
+  `;
+  const hooks = registerHooks({ resolve(specifier, ctx, next) {
+    if (specifier !== "@clack/prompts") return next(specifier, ctx);
+    calls.push(specifier);
+    return { url: `data:text/javascript,${encodeURIComponent(source)}`, shortCircuit: true };
+  } });
+  t.after(() => hooks.deregister());
+  const prompts = () => makeClackPrompts({ cancelOnEof: true });
+  assert.equal(await f.run({ prompts }, true), 1);
+  assert.deepEqual(calls, []);
+  f.lines.length = 0;
+  assert.equal(await f.run({ prompts }), 1);
+  assert.deepEqual(calls, ["@clack/prompts"]);
+  assert.deepEqual(f.lines.slice(1), ["Nothing changed."]);
+  assert.equal(await f.read(), "{}");
+  assert.deepEqual(f.storeSpecs, []);
+  assert.deepEqual(f.readBackSpecs, []);
 });
 
 it("uses only env presence on other systems or with the flag", async t => {
@@ -172,10 +239,16 @@ it("uses only env presence on other systems or with the flag", async t => {
       await writeFile(f.path, "{}");
       assert.equal(await f.run({ platform, env: { ...f.deps.env, [envName]: value }, serviceConfigPath: () => pin }, accept), value?.endsWith("!") ? 0 : 1);
       assert.equal(f.events.includes("question"), !accept);
+      assert.equal(f.events.includes("prompt adapter"), !accept);
       assert.ok(!f.events.some(event => ["masked", "store", "read back"].includes(event)));
       if (value?.endsWith("!")) {
-        assert.match(f.lines.join("\n"), /before.*subswitch restart.*shell/i);
-        assert.ok(f.lines.some(line => line.includes(f.path) && line.includes(pin)));
+        assert.deepEqual(f.lines.slice(1), [
+          "Z.ai key source: SUBSWITCH_ZAI_API_KEY.", `Subswitch config: ${f.path}`, "Run `subswitch doctor` to check the route.",
+          "A relay that loads the same file and can read the key turns Z.ai on at its next hot reload.",
+          "If the relay started before you set the key, run `subswitch restart` from a shell that has the key.",
+          `The macOS service uses ${pin}. This command updated ${f.path}.`,
+        ]);
+        assert.deepEqual(JSON.parse(await f.read()), { providers: { zai: { enabled: true, region: "international" } } });
         assert.equal(f.lines.join("\n").includes(value), false);
       } else {
         assert.match(f.lines.join("\n"), /SUBSWITCH_ZAI_API_KEY/);
@@ -187,8 +260,32 @@ it("uses only env presence on other systems or with the flag", async t => {
 
 it("leaves the original config on failed, timed-out, absent or different Keychain results", async t => {
   const f = await fixture(t);
-  for (const change of [{ store: async () => err("write_failed" as const) }, { store: async () => err("timeout" as const) },
-    { readBack: async () => undefined }, { readBack: async () => "fixture_wrong_value_123" }]) {
+  for (const mode of ["write_failed", "timeout"] as const) {
+    const deadline = new AbortController();
+    const timeout = t.mock.method(AbortSignal, "timeout", () => deadline.signal);
+    const markers = ["fixture-program-error", "fixture-program-stdout", "fixture-program-stderr"] as const;
+    const processError = Object.assign(new Error(markers[0]), { stdout: markers[1], stderr: markers[2] });
+    const exec = t.mock.fn(async () => {
+      if (mode === "timeout") queueMicrotask(() => deadline.abort());
+      throw processError;
+    });
+    f.events.length = 0;
+    f.lines.length = 0;
+    try {
+      const store: LoginDeps["store"] = async (key, spec) => {
+        const result = await storeKeychainKey(spec, key, exec, f.home);
+        assert.deepEqual(result, { ok: false, error: mode });
+        return result;
+      };
+      assert.equal(await f.run({ store }), 1);
+    } finally { timeout.mock.restore(); }
+    assert.equal(exec.mock.callCount(), 1);
+    assert.deepEqual(f.lines.slice(1), ["Could not store the Z.ai key in Keychain. The config did not change."]);
+    assert.equal(markers.some(marker => f.lines.join("\n").includes(marker)), false);
+    assert.equal(await f.read(), "{}");
+    assert.deepEqual((await readdir(f.home)).sort(), ["config.json", "project"]);
+  }
+  for (const change of [{ readBack: async () => undefined }, { readBack: async () => "fixture_wrong_value_123" }]) {
     f.events.length = 0;
     f.lines.length = 0;
     assert.equal(await f.run(change), 1);
@@ -256,13 +353,23 @@ it("does not store before the staged write and explains a failed rename without 
   const f = await fixture(t);
   const blocked = { ...f.deps.fs, stageWrite: async () => err("write" as const) };
   assert.equal(await f.run({ fs: blocked }), 1);
-  assert.ok(!f.events.includes("store"));
-  const changed = join(f.home, "original.json");
-  const interrupted = { ...f.deps, readBack: async () => { await rename(f.path, changed); await mkdir(f.path); return key; } };
-  assert.equal(await f.run(interrupted), 1);
-  assert.match(f.lines.join("\n"), /key is stored.*config did not change.*subswitch login zai/i);
-  assert.equal(await readFile(changed, "utf8"), "{}");
-  assert.ok((await stat(f.path)).isDirectory());
+  assert.deepEqual(f.storeSpecs, []);
+  assert.deepEqual(f.readBackSpecs, []);
+  assert.deepEqual(f.lines.slice(1), ["Cannot prepare the Subswitch config file. Nothing changed."]);
+  f.lines.length = 0;
+  const marker = "fixture-raw-rename-error";
+  const failed = t.mock.method(fs, "renameSync", () => { throw new Error(marker); });
+  syncBuiltinESMExports();
+  try { assert.equal(await f.run(), 1); }
+  finally { failed.mock.restore(); syncBuiltinESMExports(); }
+  assert.equal(failed.mock.callCount(), 1);
+  assert.equal(f.storeSpecs.length, 1);
+  assert.equal(f.readBackSpecs.length, 1);
+  assert.deepEqual(f.lines.slice(1), [
+    "The Z.ai key is stored. The config did not change. You can safely run `subswitch login zai` again.",
+  ]);
+  assert.equal(f.lines.join("\n").includes(marker), false);
+  assert.equal(await f.read(), "{}");
 });
 
 it("selects the user file and refuses relative, project and linked targets", async t => {

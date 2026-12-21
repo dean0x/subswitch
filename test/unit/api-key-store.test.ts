@@ -33,7 +33,9 @@ it("refuses invalid spec strings or key text before exec", async () => {
 });
 
 it("returns a closed error for a failed exit or deadline and drops all process output", async t => {
-  const processError = Object.assign(new Error(key), { stdout: key, stderr: key });
+  const processError = Object.assign(new Error("fixture-program-error"), {
+    stdout: "fixture-program-stdout", stderr: "fixture-program-stderr",
+  });
   assert.deepEqual(await storeKeychainKey(ZAI_KEY_SPEC, key, async () => { throw processError; }), { ok: false, error: "write_failed" });
   const deadline = new AbortController();
   t.mock.method(AbortSignal, "timeout", () => deadline.signal);

@@ -24,6 +24,7 @@ import { appendFileSync } from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { dirname, join } from "node:path";
 import { isMainThread, Worker } from "node:worker_threads";
+import { recordNetwork } from "./network-recorder.js";
 import { recordFsPaths } from "./fs-path-recorder.js";
 
 const log = process.env["SUBSWITCH_TEST_EXEC_LOG"];
@@ -112,6 +113,20 @@ if (doctorJson !== undefined) {
   net.Socket.prototype.connect = () => denyNetwork("connect");
   net.Server.prototype.listen = () => denyNetwork("listen");
   globalThis.fetch = async () => denyNetwork("fetch");
+}
+const recordCalls = process.env["SUBSWITCH_TEST_RECORD_NETWORK"];
+if (recordCalls !== undefined) {
+  recordNetwork(event => appendFileSync(log, `${event}\n`));
+  if (recordCalls === "control") {
+    const require = createRequire(import.meta.url);
+    const net: typeof import("node:net") = require("node:net");
+    const tls: typeof import("node:tls") = require("node:tls");
+    const dns: typeof import("node:dns") = require("node:dns");
+    for (const attempt of [() => net.connect(1, "127.0.0.1"), () => tls.connect(1, "127.0.0.1"),
+      () => dns.lookup("localhost", () => {}), () => fetch("http://127.0.0.1:1/")]) {
+      try { await attempt(); } catch { /* The recorder refuses each call. */ }
+    }
+  }
 }
 // Copy the replacements into the ESM named exports, which src modules import.
 syncBuiltinESMExports();
