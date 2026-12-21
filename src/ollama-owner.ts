@@ -1,7 +1,8 @@
-import { open, opendir, readlink } from "node:fs/promises";
+import { closeSync, openSync, readlinkSync, readSync } from "node:fs";
+import { opendir } from "node:fs/promises";
 import { isIPv4, SocketAddress } from "node:net";
 import { endianness } from "node:os";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import type { OllamaAddress } from "./ollama-address.js";
 import { err, ok } from "./result.js";
 import type { Result } from "./result.js";
@@ -278,35 +279,41 @@ async function proveMac(connection: OllamaOwnerConnection, uid: number, budget: 
   return listeners.value.every((row) => row.pid === peer.pid && row.uid === uid) ? ok({ pid: peer.pid }) : refused;
 }
 
+/**
+ * The files and links of procfs come from kernel memory. A synchronous read is much faster than a
+ * trip through the thread pool. Each read stays small, and the event loop runs between the reads.
+ */
 export const linuxOwnerSource: LinuxOwnerSource = {
   async text(path, cap, signal) {
-    const file = await open(path, "r");
+    const file = openSync(path, "r");
     try {
       // procfs does not report its length. Start small, grow to the cap, and keep one byte for the cap check.
       let bytes = Buffer.allocUnsafe(Math.min(cap + 1, FIRST_READ_BYTES));
       let used = 0;
       for (let read = 0; read <= cap && used <= cap; read++) {
+        await nextTurn();
         signal.throwIfAborted();
         if (used === bytes.length) {
           const next = Buffer.allocUnsafe(Math.min(cap + 1, bytes.length * 2));
           bytes.copy(next, 0, 0, used);
           bytes = next;
         }
-        const { bytesRead } = await file.read(bytes, used, bytes.length - used, null);
+        const bytesRead = readSync(file, bytes, used, Math.min(bytes.length - used, FIRST_READ_BYTES), null);
         if (bytesRead === 0) return bytes.toString("latin1", 0, used);
         used += bytesRead;
       }
       return "";
     } finally {
-      await file.close();
+      closeSync(file);
     }
   },
   async *entries(path) {
     const dir = await opendir(path);
     // The consumer bounds iteration. The iterator closes the directory on early exit.
+    // Its reads are asynchronous, so the event loop also runs between groups of links.
     for await (const entry of dir) yield entry.name;
   },
-  link: readlink,
+  async link(path) { return readlinkSync(path); },
 };
 
 interface ProcStat {
