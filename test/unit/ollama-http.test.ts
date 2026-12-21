@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import type { RequestListener } from "node:http";
-import { createConnection, Socket } from "node:net";
+import { createConnection, createServer as createTcpServer, Socket } from "node:net";
+import type { Server } from "node:net";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
@@ -30,8 +31,11 @@ function deferred<T>() {
   return { promise, release };
 }
 
-async function loopback(t: TestContext, handle: RequestListener) {
-  const server = createServer(handle);
+function loopback(t: TestContext, handle: RequestListener) {
+  return listenLoopback(t, createServer(handle));
+}
+
+async function listenLoopback(t: TestContext, server: Server) {
   const sockets: Socket[] = [];
   const disconnected = deferred<void>();
   let bytes = 0;
@@ -84,6 +88,31 @@ test("proves the actual endpoints before it writes any HTTP bytes", async (t) =>
   assert.deepEqual(result, failure("listener_exposed"));
   await server.disconnected;
   assert.equal(server.bytes(), 0);
+});
+
+test("refuses a reply before owner proof and never sends a request", { timeout: 5_000 }, async (t) => {
+  const server = await listenLoopback(t, createTcpServer((socket) => {
+    socket.write('HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}');
+  }));
+  const proof = deferred<void>();
+  let proofStarted = false;
+  let clientSocket: Socket | undefined;
+  const result = await withOllamaConnection(server.address, budget(), async (c) => {
+    assert.deepEqual(await c.readVersion(), failure("bad_reply"));
+    assert(proofStarted);
+    assert.equal(clientSocket?.destroyed, true);
+    await server.disconnected;
+    assert.equal(server.bytes(), 0);
+
+    proof.release();
+    await setImmediate();
+    assert.equal(server.bytes(), 0);
+    return ok(undefined);
+  }, {
+    connect: (port, host) => clientSocket = createConnection(port, host),
+    proveOwner: async () => { proofStarted = true; await proof.promise; return ok({ pid: 123 }); },
+  });
+  assert(result.ok);
 });
 
 test("doctor reads only version and tags on one proved socket", async (t) => {
@@ -457,6 +486,39 @@ test("a body cancel after the first line closes the upstream before the callback
   }, { ...allow, connect: (port, host) => clientSocket = createConnection(port, host) });
   assert(result.ok);
 });
+
+for (const cause of ["reset", "deadline"] as const) {
+  test(`rejects the chat body after the first line on ${cause}`, { timeout: 5_000 }, async (t) => {
+    const server = await loopback(t, (_req, res) => { res.write(first); });
+    const limit = budget(2_500);
+    let clientSocket: Socket | undefined;
+    const result = await withOllamaConnection(server.address, limit, async (c) => {
+      const adapter = c.chat(version);
+      const response = await adapter.fetchImpl(c.chatUrl, post);
+      assert(response.body);
+      const reader = response.body.getReader();
+      assert.equal(new TextDecoder().decode((await reader.read()).value), first);
+      assert(Date.now() <= limit.deadline - 500, "The first line arrived too close to the deadline");
+      assert.equal(clientSocket?.destroyed, false);
+
+      if (cause === "reset") {
+        const [peer] = server.sockets;
+        assert(peer);
+        peer.resetAndDestroy();
+      }
+      await assert.rejects(reader.read());
+      assert.equal(adapter.failure(), undefined);
+      assert.equal(clientSocket?.destroyed, true);
+      await server.disconnected;
+      if (cause === "deadline") {
+        const lateness = Date.now() - limit.deadline;
+        assert(lateness >= -10 && lateness <= 1_000, "The socket did not close at the deadline");
+      }
+      return ok(undefined);
+    }, { ...allow, connect: (port, host) => clientSocket = createConnection(port, host) });
+    assert(result.ok);
+  });
+}
 
 test("ends a stalled upstream cleanly when the stream validator refuses a later line", async (t) => {
   const server = await loopback(t, (_req, res) => { res.write(first + line({ remote_host: "" })); });
