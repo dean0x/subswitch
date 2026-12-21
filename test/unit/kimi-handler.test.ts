@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
+import { addAbortListener, EventEmitter } from "node:events";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { it } from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import type { KimiProviderConfig } from "../../src/config.js";
 import { createKimiHandler } from "../../src/kimi-handler.js";
 import type { KimiAuth } from "../../src/kimi-native-auth.js";
@@ -87,7 +88,7 @@ const toolReply = sse([start,
   { type: "content_block_stop", index: 1 },
   { type: "message_delta", delta: { stop_reason: "tool_use", stop_sequence: null }, usage: { output_tokens: 9 } },
   { type: "message_stop" }]);
-const sseResponse = (body: string) =>
+const sseResponse = (body: string | ReadableStream<Uint8Array>) =>
   new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
 
 type Reply = (init: RequestInit) => Response | Promise<Response>;
@@ -143,6 +144,66 @@ it("sends only the Kimi bearer, the fixed identity headers and the protocol head
     "anthropic-version": "2023-06-01",
   });
   assert.equal(JSON.stringify(call).includes(CLIENT_SIGN_IN), false, "the client sign-in must not reach Kimi");
+});
+
+const adapterBounds = {
+  requestTimeoutMs: 100, streamIdleTimeoutMs: 20, maxSseEventBytes: 1024, maxAggregateBytes: 512,
+};
+
+it("uses the Kimi request timeout before upstream headers", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { send, sent } = rig([({ signal }) => new Promise<Response>((_resolve, reject) => {
+    assert.ok(signal);
+    addAbortListener(signal, () => reject(signal.reason));
+  })], { provider: adapterBounds });
+  const res = new StubResponse();
+  const pending = send(request({ stream: true }), res);
+  t.after(async () => { if (!res.writableEnded) res.emit("close"); await pending; });
+
+  await nextTurn();
+  const signal = sent[0]?.init.signal;
+  assert.ok(signal);
+  t.mock.timers.tick(99);
+  assert.equal(signal.aborted, false);
+  t.mock.timers.tick(1);
+  assert.equal(signal.aborted, true);
+  await pending;
+  assert.equal(res.statusCode, 504);
+});
+
+it("uses the Kimi idle timeout after the first event", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const stream = new ReadableStream<Uint8Array>({
+    start: (controller) => controller.enqueue(Buffer.from(sse([start]))),
+  });
+  const { send } = rig([() => sseResponse(stream)], { provider: adapterBounds });
+  const res = new StubResponse();
+  const pending = send(request({ stream: true }), res);
+  t.after(async () => { if (!res.writableEnded) res.emit("close"); await pending; });
+
+  await nextTurn();
+  assert.match(res.body, /^event: message_start\n/);
+  t.mock.timers.tick(19);
+  assert.equal(res.writableEnded, false);
+  t.mock.timers.tick(1);
+  await nextTurn();
+  assert.equal(res.writableEnded, true);
+  assert.match(res.body, /\nevent: error\n/);
+});
+
+it("uses the Kimi event cap for an SSE event above the aggregate cap", async () => {
+  const text = "x".repeat(600);
+  const { send } = rig([() => sseResponse(textReply.replace("hello", text))], { provider: adapterBounds });
+  const res = await send(request({ stream: true }));
+
+  assert.ok(res.body.includes(text));
+});
+
+it("uses the Kimi aggregate cap for a non-stream reply", async () => {
+  const { send } = rig([() => sseResponse(textReply)], { provider: adapterBounds });
+  const res = await send(request({ stream: false }));
+
+  assert.equal(res.statusCode, 502);
 });
 
 it("sends a supported Kimi effort without an effort drop warning", async () => {
