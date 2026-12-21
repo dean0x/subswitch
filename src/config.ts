@@ -485,12 +485,14 @@ const CursorAliasesSchema = AliasesSchema.refine(
   { message: "use valid Cursor model IDs for alias keys and targets" },
 );
 
+const AbsoluteBinaryPathSchema = z.string().refine((path) => isAbsolute(path) && !path.includes("\0"), {
+  message: "use an absolute binary path without a null byte",
+}).optional();
+
 const CursorProviderSchema = z.strictObject({
   enabled: z.boolean().optional(),
   aliases: CursorAliasesSchema,
-  binaryPath: z.string().refine((path) => isAbsolute(path) && !path.includes("\0"), {
-    message: "use an absolute binary path without a null byte",
-  }).optional(),
+  binaryPath: AbsoluteBinaryPathSchema,
   allowPaidModels: z.boolean().default(false),
   requestTimeoutMs: z.number().int().positive().max(2_147_483_647).default(600_000),
   streamIdleTimeoutMs: z.number().int().positive().max(2_147_483_647).default(300_000),
@@ -500,6 +502,23 @@ const CursorProviderSchema = z.strictObject({
   maxConversations: z.number().int().positive().default(32),
   conversationIdleMs: z.number().int().positive().max(2_147_483_647).default(14_400_000),
   maxConcurrentRuns: z.number().int().positive().default(4),
+}).prefault({});
+
+const AgyProviderSchema = z.strictObject({
+  enabled: z.boolean().optional(),
+  binaryPath: AbsoluteBinaryPathSchema,
+  startTimeoutMs: z.number().int().positive().max(120_000).default(30_000),
+  requestTimeoutMs: z.number().int().positive().max(3_600_000).default(600_000),
+  streamIdleTimeoutMs: z.number().int().positive().max(900_000).default(300_000),
+  holdTimeoutMs: z.number().int().positive().max(170_000).default(150_000),
+  conversationIdleMs: z.number().int().positive().max(3_600_000).default(900_000),
+  maxLiveProcesses: z.number().int().positive().max(16).default(4),
+  maxActivePrompts: z.number().int().positive().max(16).default(4),
+  maxConversations: z.number().int().positive().max(256).default(32),
+  maxHeldCalls: z.number().int().positive().max(64).default(16),
+  toolCallWindowMs: z.number().int().positive().max(2_000).default(150),
+  maxPromptBytes: z.number().int().positive().max(16 * MIB).default(4 * MIB),
+  maxRunOutputTokens: z.number().int().positive().max(128_000).default(32_000),
 }).prefault({});
 
 const GeminiProviderSchema = z.strictObject({
@@ -528,7 +547,7 @@ const PROVIDER_SCHEMAS = {
   kimi: z.preprocess((raw) => injectKind(raw, "kimi"), KimiProviderSchema).prefault({ kind: "kimi" }),
   gemini: GeminiProviderSchema.prefault({}),
   cursor: CursorProviderSchema,
-  agy: z.strictObject({ enabled: z.boolean().optional() }).prefault({}),
+  agy: AgyProviderSchema,
 } satisfies { readonly [K in ProviderId]: z.ZodType };
 
 const ProvidersSchema = z.object(PROVIDER_SCHEMAS).prefault({});
@@ -943,6 +962,7 @@ const PROVIDER_CONFIG_ACCESSORS: Readonly<Record<ProviderId, (config: Config) =>
     displayName: "agy",
     active: providerState("agy", agy).kind === "configured",
     kind: "acp-cli",
+    ...(agy.binaryPath === undefined ? {} : { binaryPath: agy.binaryPath }),
   }),
 };
 

@@ -166,7 +166,32 @@ export const OPENAI_EVENTS = {
   compatOverWindowPassthrough: "codex_compat_over_window_passthrough", upstreamTimeout: "openai_upstream_timeout",
 } as const;
 export const ANTHROPIC_EVENTS = scopedEvents("anthropic");
-export const AGY_EVENTS = providerEvents("agy");
+export const AGY_EVENTS = {
+  ...providerEvents("agy"),
+  acpProtocol: "agy_acp_protocol",
+  badModelId: "agy_bad_model_id",
+  builtinToolBlocked: "agy_builtin_tool_blocked",
+  busy: "agy_busy",
+  controlsUnavailable: "agy_controls_unavailable",
+  conversationBusy: "agy_conversation_busy",
+  conversationCap: "agy_conversation_cap",
+  lateToolCall: "agy_late_tool_call",
+  launcherUnverified: "agy_launcher_unverified",
+  permissionUnanswerable: "agy_permission_unanswerable",
+  processCap: "agy_process_cap",
+  processExited: "agy_process_exited",
+  promptTooLarge: "agy_prompt_too_large",
+  relayShuttingDown: "agy_relay_shutting_down",
+  resultNotUsed: "agy_result_not_used",
+  startFailed: "agy_start_failed",
+  streamIdle: "agy_stream_idle",
+  toolIdCollision: "agy_tool_id_collision",
+  toolResultTooLarge: "agy_tool_result_too_large",
+  toolResultsMismatch: "agy_tool_results_mismatch",
+  tooManyToolCalls: "agy_too_many_tool_calls",
+  turnTimeout: "agy_turn_timeout",
+  versionUnsupported: "agy_version_unsupported",
+} as const satisfies Readonly<Record<string, `agy_${string}`>>;
 /**
  * Kimi leg events: the provider table, plus local request and sign-in events.
  * The type pins each added name to the `kimi_` prefix.

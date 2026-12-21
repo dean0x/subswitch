@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { IncomingMessage, ServerResponse } from "node:http";
 import { Socket } from "node:net";
 import { runDoctor } from "../../src/doctor.js";
-import { createProxyServer } from "../../src/server.js";
+import { createProxyServer, vetConfig } from "../../src/server.js";
 import { GEMINI_ROUTE_REMOVED_TEXT } from "../../src/provider-opt-in.js";
 import { buildTestDeps, refusingProviderDeps } from "../helpers/server-deps.js";
 import {
@@ -87,6 +87,67 @@ for (const id of ["kimi", "cursor"] as const) {
 }
 
 describe("agy opt-in", () => {
+  const loadAgy = (agy: unknown) => loadConfig({ configPath: "/fixture/config.json", env: {},
+    readFile: () => JSON.stringify({ providers: { agy } }) });
+  const limits = [
+    ["startTimeoutMs", 30_000, 120_000],
+    ["requestTimeoutMs", 600_000, 3_600_000],
+    ["streamIdleTimeoutMs", 300_000, 900_000],
+    ["holdTimeoutMs", 150_000, 170_000],
+    ["conversationIdleMs", 900_000, 3_600_000],
+    ["maxLiveProcesses", 4, 16],
+    ["maxActivePrompts", 4, 16],
+    ["maxConversations", 32, 256],
+    ["maxHeldCalls", 16, 64],
+    ["toolCallWindowMs", 150, 2_000],
+    ["maxPromptBytes", 4_194_304, 16_777_216],
+    ["maxRunOutputTokens", 32_000, 128_000],
+  ] as const;
+
+  for (const [key, fallback, max] of limits) {
+    it(`defaults ${key} to ${fallback} and accepts at most ${max}`, () => {
+      const defaults = loadAgy({});
+      assert.ok(defaults.ok);
+      assert.equal(Reflect.get(defaults.value.config.providers.agy, key), fallback);
+      const upper = loadAgy({ [key]: max });
+      assert.ok(upper.ok);
+      assert.equal(Reflect.get(upper.value.config.providers.agy, key), max);
+      for (const value of [max + 1, 0, -1, 1.5, "1"]) {
+        const invalid = loadAgy({ [key]: value });
+        assert.ok(!invalid.ok, `${key} must refuse ${value}`);
+        assert.match(invalid.error.message, new RegExp(`providers\\.agy\\.${key}:`));
+      }
+    });
+  }
+
+  it("passes only an absolute binary path without NUL to the ACP runtime config", () => {
+    const binaryPath = "/fixture/agy";
+    const loaded = loadAgy({ binaryPath });
+    assert.ok(loaded.ok);
+    assert.deepEqual(providerConfigFor(loaded.value.config, "agy"), {
+      kind: "acp-cli", active: true, displayName: "agy", binaryPath,
+    });
+    for (const path of ["agy", "~/agy", "/fixture/agy\0", ""]) {
+      const invalid = loadAgy({ binaryPath: path });
+      assert.ok(!invalid.ok);
+      assert.match(invalid.error.message, /providers\.agy\.binaryPath:.*absolute binary path without a null byte/);
+    }
+  });
+
+  for (const [redirect, message] of [
+    [{ target: "agy:neon" }, "target provider does not accept redirects"],
+    [{ primary: "anthropic", fallbacks: [{ target: "agy:neon" }] }, "target does not support fallback"],
+  ] as const) {
+    it(`refuses an active agy target: ${message}`, () => {
+      const loaded = loadConfig({ configPath: "/fixture/config.json", env: {}, readFile: () => JSON.stringify({
+        providers: { agy: {} }, modelRedirects: { "claude-opus-5-5": redirect },
+      }) });
+      assert.ok(loaded.ok);
+      const vetted = vetConfig(loaded.value.config, { log: () => {} });
+      assert.ok(!vetted.ok);
+      assert.ok(vetted.error.includes(message), vetted.error);
+    });
+  }
   for (const [label, agy, state] of [
     ["absent", undefined, "off"], ["empty", {}, "configured"],
     ["enabled", { enabled: true }, "configured"], ["disabled", { enabled: false }, "off"],

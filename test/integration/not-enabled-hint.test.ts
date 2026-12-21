@@ -140,7 +140,7 @@ for (const { model, content } of removedCases) {
     for (const path of ["/v1/messages", "/v1/messages/count_tokens"]) {
       const reply = await post(relay.url, path, model, content);
       assert.equal(reply.status, 400, path);
-      assert.equal(await reply.text(), errorBody("The Gemini route was removed. Subswitch no longer sends the agy sign-in."), path);
+      assert.equal(await reply.text(), errorBody("The Gemini route was removed. Subswitch no longer sends the agy sign-in. Use an agy: model with the agy route."), path);
     }
     assert.equal(upstream.requests.length, 0);
     assert.deepEqual(relay.refusedStoreCalls, []);

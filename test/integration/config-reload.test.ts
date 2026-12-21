@@ -90,7 +90,7 @@ test("TP-6: a reload through every Gemini block form keeps the reply local witho
     // Receive the HTTP reply before the parent reads the reload log.
     stderr.pause();
     try {
-      await expectError(await post(url, "carbon"), 400, "The Gemini route was removed. Subswitch no longer sends the agy sign-in.");
+      await expectError(await post(url, "carbon"), 400, "The Gemini route was removed. Subswitch no longer sends the agy sign-in. Use an agy: model with the agy route.");
     } finally {
       globalThis.setImmediate(() => stderr.resume());
     }

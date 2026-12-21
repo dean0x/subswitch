@@ -1,0 +1,122 @@
+import { AGY_FIXED_LIMITS } from "./agy-limits.js";
+import type { AnthropicError } from "./errors.js";
+import { AGY_EVENTS } from "./provider-events.js";
+
+const NO_RETRY = { "x-should-retry": "false" } as const;
+
+type AgyErrorEntry = AnthropicError & {
+  readonly text: string;
+  readonly event: (typeof AGY_EVENTS)[keyof typeof AGY_EVENTS];
+  readonly headers: typeof NO_RETRY;
+};
+
+/** One fixed row per failure. Use the same type and text in JSON and SSE. */
+export const AGY_ERRORS = {
+  bad_id: {
+    status: 400, type: "invalid_request_error", event: AGY_EVENTS.badModelId, headers: NO_RETRY,
+    text: "The agy: qualifier must name a listed agy model ID.",
+  },
+  start_timeout: {
+    status: 504, type: "api_error", event: AGY_EVENTS.startupTimeout, headers: NO_RETRY,
+    text: "Subswitch timed out before agy was ready.",
+  },
+  turn_timeout: {
+    status: 504, type: "api_error", event: AGY_EVENTS.turnTimeout, headers: NO_RETRY,
+    text: "The agy turn reached its time limit.",
+  },
+  stream_idle: {
+    status: 504, type: "api_error", event: AGY_EVENTS.streamIdle, headers: NO_RETRY,
+    text: "agy did not send an update before the stream idle limit.",
+  },
+  process_cap: {
+    status: 429, type: "rate_limit_error", event: AGY_EVENTS.processCap, headers: NO_RETRY,
+    text: "Subswitch has reached the limit for live agy processes.",
+  },
+  busy: {
+    status: 429, type: "rate_limit_error", event: AGY_EVENTS.busy, headers: NO_RETRY,
+    text: "Subswitch has reached the limit for active agy prompts.",
+  },
+  conversation_busy: {
+    status: 429, type: "rate_limit_error", event: AGY_EVENTS.conversationBusy, headers: NO_RETRY,
+    text: "This agy conversation already has a request in progress.",
+  },
+  conversation_cap: {
+    status: 429, type: "rate_limit_error", event: AGY_EVENTS.conversationCap, headers: NO_RETRY,
+    text: "Subswitch has reached the limit for agy conversations.",
+  },
+  too_many_tool_calls: {
+    status: 502, type: "api_error", event: AGY_EVENTS.tooManyToolCalls, headers: NO_RETRY,
+    text: "The agy turn reached its limit for held tool calls.",
+  },
+  prompt_too_large: {
+    status: 413, type: "request_too_large", event: AGY_EVENTS.promptTooLarge, headers: NO_RETRY,
+    text: "The prompt exceeds the agy prompt size limit.",
+  },
+  tool_result_too_large: {
+    status: 413, type: "request_too_large", event: AGY_EVENTS.toolResultTooLarge, headers: NO_RETRY,
+    text: "A tool result exceeds the agy tool result size limit.",
+  },
+  acp_protocol: {
+    status: 502, type: "api_error", event: AGY_EVENTS.acpProtocol, headers: NO_RETRY,
+    text: "agy did not send a valid ACP reply within the limits.",
+  },
+  start_failed: {
+    status: 503, type: "api_error", event: AGY_EVENTS.startFailed, headers: NO_RETRY,
+    text: `Subswitch could not start agy. Subswitch can try again after ${AGY_FIXED_LIMITS.startRetryDelayMs / 1000} seconds.`,
+  },
+  relay_shutting_down: {
+    status: 503, type: "api_error", event: AGY_EVENTS.relayShuttingDown, headers: NO_RETRY,
+    text: "The relay will stop.",
+  },
+  tool_results_mismatch: {
+    status: 400, type: "invalid_request_error", event: AGY_EVENTS.toolResultsMismatch, headers: NO_RETRY,
+    text: "The tool results do not match the held agy tool calls.",
+  },
+  result_not_used: {
+    status: 400, type: "invalid_request_error", event: AGY_EVENTS.resultNotUsed, headers: NO_RETRY,
+    text: "The agy conversation can not use this tool result. Send a new message.",
+  },
+  late_tool_call: {
+    status: 502, type: "api_error", event: AGY_EVENTS.lateToolCall, headers: NO_RETRY,
+    text: "agy made a tool call after the tool call window closed.",
+  },
+  tool_id_collision: {
+    status: 502, type: "api_error", event: AGY_EVENTS.toolIdCollision, headers: NO_RETRY,
+    text: "Subswitch could not assign a unique ID to an agy tool call.",
+  },
+  process_exited: {
+    status: 502, type: "api_error", event: AGY_EVENTS.processExited, headers: NO_RETRY,
+    text: "The agy process stopped before the turn ended.",
+  },
+  permission_unanswerable: {
+    status: 502, type: "api_error", event: AGY_EVENTS.permissionUnanswerable, headers: NO_RETRY,
+    text: "Subswitch could not answer the agy permission request.",
+  },
+  builtin_tool_blocked: {
+    status: 502, type: "api_error", event: AGY_EVENTS.builtinToolBlocked, headers: NO_RETRY,
+    text: "Subswitch stopped the turn because agy reported a tool call outside the allowed set.",
+  },
+  controls_unavailable: {
+    status: 503, type: "api_error", event: AGY_EVENTS.controlsUnavailable, headers: NO_RETRY,
+    text: "Subswitch could not set up the required agy tool controls.",
+  },
+  launcher_unverified: {
+    status: 503, type: "api_error", event: AGY_EVENTS.launcherUnverified, headers: NO_RETRY,
+    text: "Subswitch could not verify the agy installation.",
+  },
+  version_unsupported: {
+    status: 503, type: "api_error", event: AGY_EVENTS.versionUnsupported, headers: NO_RETRY,
+    text: "This agy version is not supported.",
+  },
+  agy_not_signed_in: {
+    status: 401, type: "authentication_error", event: AGY_EVENTS.signInFailed, headers: NO_RETRY,
+    text: "agy is not signed in. Sign in to agy, then try again.",
+  },
+  agy_error: {
+    status: 502, type: "api_error", event: AGY_EVENTS.upstreamError, headers: NO_RETRY,
+    text: "agy ended the turn with an error.",
+  },
+} as const satisfies Readonly<Record<string, AgyErrorEntry>>;
+
+export type AgyErrorCode = keyof typeof AGY_ERRORS;
+export type AgyReply = (typeof AGY_ERRORS)[AgyErrorCode];

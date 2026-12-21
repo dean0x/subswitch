@@ -137,7 +137,7 @@ for (const [tp, label, block] of blockForms) {
 
 it("TP-9, TP-10, TP-12, TP-13, TP-14: legacy names and over-window requests get the same local reply", async (t) => {
   const relay = await launch(t, { aliases: { "legacy-neon": "gemini-4-neon" } });
-  assert.equal(GEMINI_ROUTE_REMOVED_TEXT, "The Gemini route was removed. Subswitch no longer sends the agy sign-in.");
+  assert.equal(GEMINI_ROUTE_REMOVED_TEXT, "The Gemini route was removed. Subswitch no longer sends the agy sign-in. Use an agy: model with the agy route.");
   for (const model of ["gemini:carbon", "gemini-4-neon-high", "hydrogen", "neon", "carbon", "legacy-neon", "gemini:unlisted"]) {
     await assertRemoved(relay, model);
   }

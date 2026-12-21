@@ -745,7 +745,7 @@ describe("runDoctor — agent model scan", () => {
 
     assert.deepEqual({ code, agentRows: lines.filter(line => line.startsWith("  agent model:")) }, {
       code: 1,
-      agentRows: ['  agent model:        FAIL "/project/.claude/agents/worker.md": model "neon". The Gemini route was removed. Subswitch no longer sends the agy sign-in.'],
+      agentRows: ['  agent model:        FAIL "/project/.claude/agents/worker.md": model "neon". The Gemini route was removed. Subswitch no longer sends the agy sign-in. Use an agy: model with the agy route.'],
     });
   });
 

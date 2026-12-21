@@ -3,6 +3,7 @@ import { isTogetherModelId, TOGETHER_MODELS } from "./together-models.js";
 import { KIMI_MODELS } from "./kimi-models.js";
 import { CURSOR_FAMILIES, CURSOR_FAMILY_WINNERS, CURSOR_MODEL_QUALIFIER, isCursorModelId, resolveCursorModelId } from "./cursor-models.js";
 import { CURSOR_ERRORS } from "./cursor-errors.js";
+import { AGY_ERRORS } from "./agy-errors.js";
 import { GEMINI_MODELS, GEMINI_TIERS } from "./gemini-models.js";
 import { DEFAULT_REASONING_EFFORTS, EFFORTS } from "./effort.js";
 import { compareGen } from "./model-gen.js";
@@ -139,7 +140,7 @@ export interface RoutingTableBuild {
  * - resolved: name mapped to a concrete destination.
  * - ambiguous: family name claimed by multiple providers; caller should error with provider list.
  * - unresolved: name not found.
- * - invalid_qualified: a malformed Together or Cursor id, or an unlisted Gemini-qualified name.
+ * - invalid_qualified: a malformed Together or Cursor id, or an unlisted Gemini or agy name.
  * - unknown_qualifier: name looks like provider:id but the prefix is not in PROVIDER_IDS.
  *   Distinguishable from unresolved so Phase D can emit "unknown provider 'X'" vs "unknown model".
  */
@@ -147,12 +148,20 @@ export type ModelResolution =
   | { readonly kind: "resolved"; readonly target: ResolvedModel }
   | { readonly kind: "ambiguous"; readonly name: string; readonly providers: readonly ProviderId[] }
   | { readonly kind: "unresolved" }
-  | { readonly kind: "invalid_qualified"; readonly provider?: "gemini" }
+  | { readonly kind: "invalid_qualified"; readonly provider?: "gemini" | "agy" }
   | { readonly kind: "unknown_qualifier"; readonly qualifier: string };
 
 // ---------------------------------------------------------------------------
 // Registry
 // ---------------------------------------------------------------------------
+
+const AGY_MODEL_QUALIFIER = "agy:";
+const AGY_MODELS: readonly ModelEntry[] = [
+  ...GEMINI_MODELS.map((id): ModelEntry => ({ id, gen: [], provider: "agy" })),
+  ...GEMINI_TIERS.map(({ id, efforts }): ModelEntry => ({
+    id, gen: [4], provider: "agy", reasoningEfforts: Object.keys(efforts),
+  })),
+];
 
 /**
  * The canonical model registry defines the exact IDs for routing.
@@ -275,6 +284,7 @@ export const MODEL_REGISTRY: readonly ModelEntry[] = [
   ...GEMINI_TIERS.map(({ id, family, efforts }): ModelEntry => ({
     id, family, gen: [4], provider: "gemini", reasoningEfforts: Object.keys(efforts),
   })),
+  ...AGY_MODELS,
 ];
 
 // ---------------------------------------------------------------------------
@@ -414,7 +424,7 @@ export const selectFamilyWinners = (registry: readonly ModelEntry[]): FamilySele
   const byProvider = new Map<ProviderId, Map<string, ModelEntry>>();
 
   for (const entry of registry) {
-    if (entry.family === undefined || entry.preview === true || entry.retired === true) continue;
+    if (entry.provider === "agy" || entry.family === undefined || entry.preview === true || entry.retired === true) continue;
 
     let familyBest = byProvider.get(entry.provider);
     if (familyBest === undefined) {
@@ -491,7 +501,8 @@ export const aliasShadowDetail: Readonly<Record<AliasShadow["reason"], string>> 
 const registryIds = (registry: readonly ModelEntry[]): ReadonlyMap<string, ModelEntry> => {
   const ids = new Map<string, ModelEntry>();
   for (const entry of registry) {
-    if (entry.provider !== "cursor" && !isReservedAnthropicName(entry.id) && !ids.has(entry.id)) ids.set(entry.id, entry);
+    if (entry.provider === "cursor" || entry.provider === "agy") continue;
+    if (!isReservedAnthropicName(entry.id) && !ids.has(entry.id)) ids.set(entry.id, entry);
   }
   return ids;
 };
@@ -513,7 +524,7 @@ const collectAliasDeclarations = (
   const bound = new Set<string>();
 
   for (const provider of PROVIDER_IDS) {
-    if (provider === "cursor") continue;
+    if (provider === "cursor" || provider === "agy") continue;
     const providerAliases = aliasesByProvider[provider];
     for (const alias of Object.keys(providerAliases)) {
       if (!Object.hasOwn(providerAliases, alias)) continue;
@@ -562,7 +573,7 @@ export const buildRoutingTable = (
   aliasesByProvider: AliasesByProvider,
   { cursorFamilies = false }: { readonly cursorFamilies?: boolean } = {},
 ): RoutingTableBuild => {
-  const registry = entries.filter(({ provider }) => provider !== "cursor");
+  const registry = entries.filter(({ provider }) => provider !== "cursor" && provider !== "agy");
   // --- 1. Registry self-check ---
   // Report reserved ids and families. Only qualified lookups expose those names.
   // Also report efforts outside DEFAULT_REASONING_EFFORTS. A model can only narrow that set.
@@ -604,9 +615,15 @@ export const buildRoutingTable = (
 
   // --- 4. byQualified: "provider:id" and "provider:family" lookups ---
   // Supports rule-3 qualified resolution at request time without re-splitting names.
-  const byQualified = new Map<string, ResolvedModel>();
+  // Only the compiled tier data can add to the agy namespace.
+  const byQualified = new Map<string, ResolvedModel>(AGY_MODELS.map(entry =>
+    [`${AGY_MODEL_QUALIFIER}${entry.id}`, toResolvedModel(entry)]));
+  for (const { family, id } of GEMINI_TIERS) {
+    const target = byQualified.get(`${AGY_MODEL_QUALIFIER}${id}`);
+    if (target !== undefined) byQualified.set(`${AGY_MODEL_QUALIFIER}${family}`, target);
+  }
 
-  // All registry ids as "provider:id"
+  // All other registry ids as "provider:id"
   for (const entry of registry) {
     const qualified = `${entry.provider}:${entry.id}`;
     if (!byQualified.has(qualified)) {
@@ -720,6 +737,7 @@ export const buildRoutingTable = (
 // ---------------------------------------------------------------------------
 
 const INVALID_QUALIFIED_MODEL_ERRORS = {
+  agy: AGY_ERRORS.bad_id,
   cursor: CURSOR_ERRORS.bad_id,
   together: {
     status: 400, type: "invalid_request_error", headers: {},
@@ -730,6 +748,7 @@ const INVALID_QUALIFIED_MODEL_ERRORS = {
 /** Return a fixed reply for an invalid id in a supported provider namespace. */
 export const invalidQualifiedModelError = (name: string | undefined) => {
   if (name?.startsWith(CURSOR_MODEL_QUALIFIER)) return INVALID_QUALIFIED_MODEL_ERRORS.cursor;
+  if (name?.startsWith(AGY_MODEL_QUALIFIER)) return INVALID_QUALIFIED_MODEL_ERRORS.agy;
   return INVALID_QUALIFIED_MODEL_ERRORS.together;
 };
 
@@ -741,6 +760,7 @@ export const invalidQualifiedModelError = (name: string | undefined) => {
  *
  * The Cursor qualifier owns its namespace. It uses only Cursor aliases, one hop.
  * A Cursor family maps to its newest included version before the ID check.
+ * The agy qualifier accepts only compiled tier IDs, family names and fixed-effort IDs.
  * For all other model names, resolution follows these rules:
  *
  * 1. Exact id in byId → resolved. Canonical ids ALWAYS win; no alias can hijack one.
@@ -760,6 +780,11 @@ export const resolveModel = (table: RoutingTable, name: string): ModelResolution
     if (!isCursorModelId(typed)) return { kind: "invalid_qualified" };
     const id = resolveCursorModelId(table.cursorAliases.get(typed) ?? typed);
     return { kind: "resolved", target: { id, provider: "cursor" } };
+  }
+
+  if (name.startsWith(AGY_MODEL_QUALIFIER)) {
+    const target = table.byQualified.get(name);
+    return target === undefined ? { kind: "invalid_qualified", provider: "agy" } : { kind: "resolved", target };
   }
 
   // Rule 1: exact id — ALWAYS wins (ADR-005)
@@ -907,7 +932,7 @@ export const buildAliasRows = (
     rows.push({ alias, canonical: target, provider: targetEntry?.provider ?? provider,
       gen: targetEntry?.gen.join(".") ?? "?", enabled: targetEntry?.retired !== true, source: "config" });
     coveredAliases.add(alias);
-    if (targetEntry !== undefined) coveredCanonicals.add(target);
+    if (targetEntry !== undefined) coveredCanonicals.add(`${targetEntry.provider}:${target}`);
   }
 
   // Derived family aliases (skip any alias already covered by a config declaration).
@@ -924,16 +949,17 @@ export const buildAliasRows = (
       source: "derived",
     });
     coveredAliases.add(family);
-    coveredCanonicals.add(entry.id);
+    coveredCanonicals.add(`${entry.provider}:${entry.id}`);
   }
 
   // Direct rows for non-retired models with no alias coverage
   for (const entry of registry) {
-    if (entry.retired === true || coveredCanonicals.has(entry.id)) continue;
-    coveredCanonicals.add(entry.id);
+    const key = `${entry.provider}:${entry.id}`;
+    if (entry.retired === true || coveredCanonicals.has(key)) continue;
+    coveredCanonicals.add(key);
     rows.push({
       alias: "",
-      canonical: entry.id,
+      canonical: entry.provider === "agy" ? key : entry.id,
       provider: entry.provider,
       gen: entry.gen.join("."),
       enabled: true,
@@ -961,28 +987,25 @@ export const buildModelRows = (
   // Same rule, same claims, same declaration list the router reads — see buildRoutingTable.
   const familyWinners = flattenUniqueFamilies(selectFamilyWinners(registry).claims);
 
-  // Collect aliases per model id
-  const aliasesByModel = new Map<string, AliasEntry[]>();
-  for (const entry of registry) {
-    aliasesByModel.set(entry.id, []);
-  }
+  // Key by provider as well as ID. Gemini and agy share IDs, not aliases.
+  const aliasesByModel = new Map<ModelEntry, AliasEntry[]>(registry.map(entry => [entry, []]));
 
   const configAliases = new Set<string>();
   for (const { alias, targetEntry, rejected, keyPinned } of collectAliasDeclarations(registryIds(registry), aliasesByProvider)) {
     if (rejected || keyPinned) continue;
     configAliases.add(alias);
-    if (targetEntry !== undefined) aliasesByModel.get(targetEntry.id)?.push({ name: alias, source: "config" });
+    if (targetEntry !== undefined) aliasesByModel.get(targetEntry)?.push({ name: alias, source: "config" });
   }
 
   // Derived family aliases (skip if shadowed by a config declaration with the same name)
   for (const [family, entry] of familyWinners) {
     if (configAliases.has(family)) continue;
-    const list = aliasesByModel.get(entry.id);
+    const list = aliasesByModel.get(entry);
     if (list !== undefined) list.push({ name: family, source: "derived" });
   }
 
   return registry.map((entry) => {
-    const aliases = aliasesByModel.get(entry.id) ?? [];
+    const aliases = aliasesByModel.get(entry) ?? [];
     const row: ModelRow = {
       id: entry.id,
       provider: entry.provider,
