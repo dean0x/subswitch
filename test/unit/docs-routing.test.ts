@@ -23,13 +23,43 @@ it("describes the removed Gemini route and the names it still recognizes", () =>
   ]);
 });
 
-it("TP-31 lists the Gemini removal and config effects in the Unreleased changelog", () => {
+const changelogCategory = (release: string, category: "Removed" | "Changed"): string =>
+  release.split(`\n### ${category}\n`)[1]?.split(/^### /m, 1)[0] ?? "";
+
+const releaseHeading = /^## (?:\[Unreleased\]|\[\d+\.\d+\.\d+\] - \d{4}-\d{2}-\d{2})\n/;
+const geminiRemovalRelease = (changelog: string): string | undefined =>
+  changelog.split(/^(?=## )/m).find((release) =>
+    releaseHeading.test(release) && changelogCategory(release, "Removed").includes("Gemini sign-in route"));
+
+it("finds the dated Gemini removal after unrelated Unreleased notes", () => {
+  const changelog = `# Changelog
+
+## [Unreleased]
+
+### Removed
+
+- An unrelated entry.
+
+## [0.16.0] - 2026-12-21
+
+### Removed
+
+- The Gemini sign-in route.
+`;
+  assert.match(geminiRemovalRelease(changelog) ?? "", /Gemini sign-in route/);
+});
+
+it("does not find a removal if only Changed names the Gemini sign-in route", () => {
+  const changelog = "# Changelog\n\n## [Unreleased]\n\n### Changed\n\n- The Gemini sign-in route.\n";
+  assert.equal(geminiRemovalRelease(changelog), undefined);
+});
+
+it("TP-31 lists the Gemini removal and config effects in the same changelog release", () => {
   const changelog = readFileSync(new URL("../../CHANGELOG.md", import.meta.url), "utf8");
-  const unreleased = changelog.split("\n## [Unreleased]\n")[1]?.split("\n## ", 1)[0] ?? "";
-  const removed = unreleased.split("\n### Removed\n")[1]?.split("\n### ", 1)[0] ?? "";
-  assert.match(removed, /Gemini sign-in route/);
-  assert.match(removed, /Gemini live check/);
-  const changed = unreleased.split("\n### Changed\n")[1]?.split("\n### ", 1)[0] ?? "";
+  const release = geminiRemovalRelease(changelog);
+  assert.ok(release, "CHANGELOG: missing Gemini sign-in route in Removed");
+  assert.match(changelogCategory(release, "Removed"), /Gemini live check/);
+  const changed = changelogCategory(release, "Changed");
   assert.match(changed, /auto mode/);
   assert.match(changed, /subagent.*`doctor`.*exits with code 1/);
   assert.match(changed, /dead rule/);
