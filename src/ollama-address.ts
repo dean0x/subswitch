@@ -7,7 +7,7 @@ export type OllamaAddress =
   | { readonly host: "::1"; readonly port: number; readonly family: 6 };
 
 // Require a literal before a URL or socket API can change its form.
-const ADDRESS = /^(127\.[0-9.]+|\[::1\]):([0-9]{1,5})$/;
+const ADDRESS = /^(127\.[0-9.]+|\[::1\]):([1-9][0-9]{0,4})$/;
 const MAX_ADDRESS_LENGTH = "127.255.255.255:65535".length;
 
 export function parseOllamaAddress(input: unknown): Result<OllamaAddress, "invalid_address"> {

@@ -27,6 +27,12 @@ it("refuses alternate host forms and octets outside the allowed range", () => {
   }
 });
 
+for (const input of ["127.0.0.1:0080", "127.0.0.1:00080", "[::1]:08080"]) {
+  it(`refuses a port with leading zeros in ${input}`, () => {
+    assert.deepEqual(parseOllamaAddress(input), { ok: false, error: "invalid_address" });
+  });
+}
+
 it("refuses non-decimal ports and anything outside host and port", () => {
   for (const input of [
     "127.0.0.1", "[::1]", "127.0.0.1:", "127.0.0.1:0", "127.0.0.1:65536", "127.0.0.1:-1",
