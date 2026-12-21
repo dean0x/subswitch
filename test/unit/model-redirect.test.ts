@@ -456,12 +456,14 @@ describe("primary redirect rules", () => {
     }> = {
       "oauth-file": { target: "codex:sol" },
       "api-key": { target: "together:org/model" },
+      "plan-key": { target: "zai:glm", refusal: "target does not support fallback" },
       "cli-signin": { target: "cursor:composer-2.5", refusal: "target does not support fallback" },
       "acp-cli": { target: "codex:sol", refusal: "target does not support fallback",
         credential: { kind: "acp-cli", displayName: "Fixture CLI", active: true } },
       removed: { target: "gemini:gemini-4-hydrogen-low", refusal: "target route was removed" },
     };
     for (const [kind, { refusal, target, credential }] of Object.entries(cases)) {
+      if (kind === "plan-key") continue;
       const config = parsedConfig(load(ruleFor({ target, metered: true })));
       const result = buildRedirectTable(config, id => {
         const profile = credential ?? providerConfigFor(config, id);
@@ -470,6 +472,23 @@ describe("primary redirect rules", () => {
       });
       if (refusal === undefined) assert.ok(result.ok, target);
       else assert.deepEqual(result, { ok: false, error: [`modelRedirects.${source}.fallbacks.0: ${refusal}`] }, target);
+    }
+
+    const { target, refusal } = cases["plan-key"];
+    for (const metered of [undefined, true] as const) {
+      const entry = metered === undefined ? { target } : { target, metered };
+      for (const [rules, code, path, text, index] of [
+        [{ [source]: entry }, "redirect_unsupported", `modelRedirects.${source}`, "target provider does not accept redirects", {}],
+        [ruleFor(entry), "fallback_unsupported", `modelRedirects.${source}.fallbacks.0`, refusal, { fallbackIndex: 0 }],
+      ] as const) {
+        const config = parsedConfig(load(rules, { providers: { zai: {} } }));
+        assert.partialDeepStrictEqual(providerConfigFor(config, "zai"), { active: true, kind: "plan-key" });
+        const rule = config.modelRedirects[source];
+        assert.ok(rule);
+        assert.deepEqual(createRedirectRuleResolver(id => providerConfigFor(config, id))(source, rule),
+          { ok: false, error: { code, ...index } }, target);
+        assert.deepEqual(build(config), { ok: false, error: [`${path}: ${text}`] }, target);
+      }
     }
   });
 

@@ -8,7 +8,7 @@ import { it, type TestContext } from "node:test";
 import { noopLogger } from "../../src/logger.js";
 import { err, ok } from "../../src/result.js";
 import { classifyRelay, relayFolder } from "../../src/relay-record.js";
-import { installService, loadServiceConfig, readServiceConfigPin, servicePlistPath, uninstallService, type ServiceDeps } from "../../src/relay-service.js";
+import { installedServiceConfigPath, installService, loadServiceConfig, servicePlistPath, uninstallService, type ServiceDeps } from "../../src/relay-service.js";
 import * as server from "../../src/server.js";
 
 const PORT = 23123;
@@ -123,13 +123,13 @@ it("reports a pin only from an owned Subswitch service plist with no process sta
   const f = fixture(t);
   const configPath = join(dirname(f.configPath), 'config & <"\'>.json');
   writeFileSync(configPath, JSON.stringify({ port: PORT }), { mode: 0o600 });
-  assert.equal(readServiceConfigPin(f.deps.home, UID), undefined);
+  assert.equal(installedServiceConfigPath(f.deps.home, UID), undefined);
   assert.equal(await f.install({ configPath }), 0);
   const calls = f.calls.length;
-  assert.equal(readServiceConfigPin(f.deps.home, UID), configPath);
+  assert.equal(installedServiceConfigPath(f.deps.home, UID), configPath);
   assert.equal(f.calls.length, calls);
   chmodSync(f.plist, 0o664);
-  assert.equal(readServiceConfigPin(f.deps.home, UID), undefined);
+  assert.equal(installedServiceConfigPath(f.deps.home, UID), undefined);
 });
 
 it("reports the CA path when install succeeds", async (t) => {

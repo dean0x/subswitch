@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Add an opt-in Z.ai GLM Coding Plan route for Claude Code. `subswitch login zai` shows the plan terms and turns on the route.
+  Use `zai:` model names for Z.ai. Bare `glm-5.3` and `glm-5.3-flash` still select Together.
+  The live protocol check is still pending. The `probe:zai` dry run uses simulated replies.
 - Opt-in `agy:` per-turn routes for Claude Code. Sign in to `agy`, then run `subswitch login agy`.
   For scripts without a terminal, use `subswitch login agy --accept-terms`.
   A Claude Code tool call or permission prompt that exceeds the default 150 s hold limit ends the conversation with an error.

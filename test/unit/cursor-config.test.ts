@@ -26,8 +26,8 @@ const defaults = {
   maxConcurrentRuns: 4,
 };
 
-it("ends the provider order with Cursor then agy", () => {
-  assert.deepEqual(PROVIDER_IDS.slice(-2), ["cursor", "agy"]);
+it("appends Z.ai and agy after the existing provider order", () => {
+  assert.deepEqual(PROVIDER_IDS, ["codex", "together", "kimi", "gemini", "cursor", "zai", "agy"]);
 });
 
 it("uses the Cursor defaults and opts in with an empty SUBSWITCH_CONFIG block", () => {

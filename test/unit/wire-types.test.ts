@@ -15,6 +15,11 @@ describe("ModelPeekSchema", () => {
     assert.ok(!result.success, "model string > 200 chars must be rejected");
   });
 
+  it("keeps an overlong zai name for local refusal by the resolver", () => {
+    const model = `zai:${"x".repeat(197)}`;
+    assert.deepEqual(ModelPeekSchema.safeParse({ model }).data, { model });
+  });
+
   it("accepts a model string exactly 200 characters long", () => {
     const maxModel = "x".repeat(200);
     const result = ModelPeekSchema.safeParse({ model: maxModel });

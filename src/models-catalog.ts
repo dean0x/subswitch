@@ -69,7 +69,7 @@ const registryRow = (entry: ModelEntry, table: RoutingTable, aliases: readonly A
     provider, family: family ?? null, bareName, routedName, modelLine: bareName ?? routedName, resolvedId: id,
     efforts: provider === "kimi" ? KIMI_EFFORTS : EFFORTS.filter(effort => accepted.includes(effort)),
     defaultEffort: provider === "kimi" ? KIMI_DEFAULT_EFFORT : defaultEffort,
-    contextWindow: entry.contextWindow ?? togetherWindows.get(id) ?? null,
+    contextWindow: entry.contextWindow ?? (provider === "together" ? togetherWindows.get(id) : undefined) ?? null,
     aliases, routable, retired, picker: family !== undefined && routable && entry.preview !== true,
     billing: "unknown",
   };

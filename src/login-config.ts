@@ -1,73 +1,97 @@
-import { realpath } from "node:fs/promises";
-import { basename, dirname, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { loadConfig, mergeConfigObjects, resolveConfigCandidates, type Config } from "./config.js";
-import { checkSetupConfigText, parseExistingJson, readSetupConfig, type InitFsDeps } from "./init.js";
+import { checkSetupConfigKeys, checkSetupConfigText, parseExistingJson, readSetupConfig, type SetupConfigFs } from "./init.js";
 import { err, ok, type Result } from "./result.js";
 
-export interface LoginConfigIo {
-  readonly cwd: string;
-  readonly env: Readonly<NodeJS.ProcessEnv>;
-  readonly fs: Pick<InitFsDeps, "readFile" | "writeFile">;
+export const ACCEPT_TERMS = "--accept-terms";
+export const NOTHING_CHANGED = "Nothing changed.";
+
+export interface LoginPrompts {
+  text(opts: { readonly message: string }): Promise<string | symbol | undefined>;
+  password(opts: { readonly message: string }): Promise<string | symbol | undefined>;
 }
 
-interface LoginConfig {
+export interface LoginConfigDeps {
+  readonly platform: NodeJS.Platform;
+  readonly cwd: string;
+  readonly env: Readonly<NodeJS.ProcessEnv>;
+  readonly fs: SetupConfigFs;
+  readonly serviceConfigPath: () => string | undefined;
+  readonly validateConfig: (config: Config) => boolean;
+}
+
+export interface LoginConfig {
   readonly path: string;
+  readonly original: string | null;
   readonly raw: Record<string, unknown>;
-  readonly source: string | null;
   readonly config: Config;
 }
 
-const invalid = "The Subswitch config is invalid. Fix the file before you run login again.";
-
-// Parse one snapshot. Do not read project settings or write schema defaults.
-const validate = (path: string, text: string, env: LoginConfigIo["env"]): Result<Config, string> => {
-  try {
-    const loaded = loadConfig({ configPath: path, env, readFile: () => text });
-    return loaded.ok ? ok(loaded.value.config) : err(invalid);
-  } catch {
-    return err(invalid);
-  }
+/** Ask for a typed yes. An empty line, end of input or a cancel is a no. */
+export const acceptsTerms = async (prompts: LoginPrompts, message: string): Promise<boolean> => {
+  const answer = await prompts.text({ message });
+  return typeof answer === "string" && answer.trim().toLowerCase() === "yes";
 };
 
-export async function loadLoginConfig(io: LoginConfigIo): Promise<Result<LoginConfig, string>> {
-  const target = resolveConfigCandidates({ env: io.env, cwd: io.cwd });
-  const selected = target.kind === "project" ? target.paths[1] : target.paths[0];
-  if (selected === undefined) return err("No user or explicit Subswitch config path is available.");
-  const path = resolve(io.cwd, selected);
-  const project = resolveConfigCandidates({ cwd: io.cwd, env: {}, globalConfigPath: false }).paths[0];
-  if (basename(path).toLowerCase() === basename(project)) {
-    try {
-      if (await realpath(dirname(path)) === await realpath(io.cwd)) return err("Login does not change the project config.");
-    } catch (cause) {
-      if (!(cause instanceof Error && "code" in cause && cause.code === "ENOENT")) {
-        return err("Subswitch could not verify the config folder.");
-      }
-    }
+/** Select the user file or the explicit file. Login never writes the project file. */
+export const selectLoginConfigPath = (deps: LoginConfigDeps): Result<string, string> => {
+  const { paths: [path] } = resolveConfigCandidates({ cwd: deps.cwd, env: deps.env, userOnly: true });
+  // Do not collapse a parent traversal across a link. The relay opens the selected path as written.
+  if (!isAbsolute(path) || path !== resolve(path) || /[\x00-\x1F\x7F-\x9F]/.test(path)) {
+    return err("Use an absolute Subswitch config file path without dot segments or extra separators.");
   }
+  const project = join(deps.cwd, "subswitch.config.json");
+  const comparable = (name: string) => deps.platform === "darwin" || deps.platform === "win32"
+    ? name.normalize("NFC").toLowerCase() : name;
+  return comparable(path) === comparable(project) ? err(`Cannot write the project config at ${path}.`) : ok(path);
+};
 
-  const existing = await readSetupConfig(io.fs, path, true);
-  if (!existing.ok) return err("Subswitch could not read a regular config file with one link within the size limit.");
-  const text = existing.value ?? "{}";
-  const raw = parseExistingJson(text, path);
-  if (!raw.ok) return err(invalid);
-  const parsed = validate(path, text, io.env);
-  if (!parsed.ok) return parsed;
-  return ok({ path, raw: raw.value, source: existing.value, config: parsed.value });
-}
+const checkConfigText = (path: string, text: string, deps: LoginConfigDeps): Config | undefined => {
+  const loaded = loadConfig({ configPath: path, env: {}, readFile: () => text });
+  return loaded.ok && deps.validateConfig(loaded.value.config) ? loaded.value.config : undefined;
+};
 
-export async function writeLoginConfig(
-  current: LoginConfig, overlay: Record<string, unknown>, io: LoginConfigIo,
-): Promise<Result<void, string>> {
-  const text = checkSetupConfigText(`${JSON.stringify(mergeConfigObjects(current.raw, overlay), null, 2)}\n`);
-  if (!text.ok) return err(text.error.message);
-  const parsed = validate(current.path, text.value, io.env);
-  if (!parsed.ok) return parsed;
-  const latest = await readSetupConfig(io.fs, current.path, true);
-  if (!latest.ok || latest.value !== current.source) return err("The config changed. Run login again.");
+export const readLoginConfig = async (path: string, deps: LoginConfigDeps): Promise<Result<LoginConfig, string>> => {
+  const original = await readSetupConfig(deps.fs, path, true);
+  if (!original.ok) return err(original.error.message);
+  const text = original.value ?? "{}";
+  const parsed = parseExistingJson(text, path);
+  if (!parsed.ok) return err(parsed.error.message);
+  const supported = checkSetupConfigKeys(parsed.value, path);
+  if (!supported.ok) return err(supported.error.message);
+  const config = checkConfigText(path, text, deps);
+  return config === undefined ? err("The Subswitch config is not valid. Correct it before you run login.")
+    : ok({ path, original: original.value, raw: parsed.value, config });
+};
+
+/** Merge one provider block. Check the complete text before a write. */
+export const planLoginConfig = (
+  current: LoginConfig, providers: Readonly<Record<string, Readonly<Record<string, unknown>>>>, label: string, deps: LoginConfigDeps,
+): Result<string, string> => {
+  const content = checkSetupConfigText(`${JSON.stringify(mergeConfigObjects(current.raw, { providers }), null, 2)}\n`);
+  if (!content.ok) return err(content.error.message);
+  return checkConfigText(current.path, content.value, deps) === undefined ? err(`Cannot prepare a valid ${label} config.`) : content;
+};
+
+/** Save the text only if the file did not change after the read. Run beforeCommit after the stage and before the rename. */
+export const saveLoginConfig = async (
+  current: LoginConfig, content: string, deps: LoginConfigDeps,
+  { beforeCommit = async () => ok(undefined), commitError = "Cannot save the Subswitch config file. Nothing changed." }: {
+    readonly beforeCommit?: () => Promise<Result<void, string>>;
+    readonly commitError?: string;
+  } = {},
+): Promise<Result<void, string>> => {
+  const stage = await deps.fs.stageWrite(current.path, content, current.original);
+  if (!stage.ok) return err("Cannot prepare the Subswitch config file. Nothing changed.");
   try {
-    await io.fs.writeFile(current.path, text.value);
-    return ok(undefined);
-  } catch {
-    return err("Subswitch could not write the config.");
-  }
-}
+    const ready = await beforeCommit();
+    if (!ready.ok) return ready;
+    return (await stage.value.commit()).ok ? ok(undefined) : err(commitError);
+  } finally { await stage.value.discard(); }
+};
+
+/** Return the installed macOS service config path if it is not the file that login changed. */
+export const otherServiceConfig = (path: string, deps: LoginConfigDeps): string | undefined => {
+  const pinned = deps.serviceConfigPath();
+  return pinned !== undefined && resolve(pinned) !== path ? pinned : undefined;
+};

@@ -83,6 +83,7 @@ export type AgentFinding =
       readonly severity: "info";
       readonly provider: ProviderId;
     })
+  | (AgentFindingBase & { readonly kind: "plan_pin_project"; readonly severity: "info"; readonly provider: ProviderId })
   | (AgentFindingBase & { readonly kind: "cursor_paid_model"; readonly severity: "info";
       readonly billing: "paid-only" | "unverified" })
   /** Resolves to a preview model — excluded from family alias derivation. */
@@ -207,6 +208,8 @@ export const checkAgentModels = (
   keyRequiredProviders: ReadonlySet<string> = new Set(),
   namedSources: ReadonlySet<string> = new Set(),
   autoProviders: ReadonlySet<string> = new Set(),
+  projectPaths: ReadonlySet<string> = new Set(),
+  planNoticeProviders: ReadonlySet<ProviderId> = new Set(),
 ): readonly AgentFinding[] => {
   const findings: AgentFinding[] = [];
 
@@ -244,6 +247,9 @@ export const checkAgentModels = (
 
       case "resolved": {
         const { target } = resolution;
+        if (projectPaths.has(path) && planNoticeProviders.has(target.provider)) {
+          findings.push({ file: path, model, kind: "plan_pin_project", severity: "info", provider: target.provider });
+        }
         if (target.provider === "cursor" && cursorPaidModels) {
           const billing = cursorBillingState(cursorBilling(cursorDefaultId(target.id)));
           if (billing !== "pool") {

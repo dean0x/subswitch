@@ -6,6 +6,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { loadConfig, MAX_CONFIG_BYTES, readBoundedRegularFile, userConfigPath, type BoundedFileReadError } from "./config.js";
 import { PortSchema } from "./init.js";
 import type { Logger } from "./logger.js";
+import { isOwnerControlledFile } from "./private-file.js";
 import { BOOT_LOG_NAME, openBootLog, relayFolder, type classifyRelay } from "./relay-record.js";
 import { err, ok, type Result } from "./result.js";
 import type { vetConfig } from "./server.js";
@@ -107,7 +108,7 @@ function checkLaunchAgents(d: Pick<ServiceDeps, "home" | "uid">, create: boolean
 function readOwnedFile(path: string, uid: number, limit: number): Result<string | undefined, BoundedFileReadError> {
   const file = readBoundedRegularFile(path, limit, {
     noFollow: true,
-    acceptStat: (stat) => stat.nlink === 1 && stat.uid === uid && (stat.mode & 0o022) === 0,
+    acceptStat: stat => isOwnerControlledFile(stat, uid),
   });
   if (!file.ok) return file;
   if (file.value === undefined) return ok(undefined);
@@ -166,9 +167,10 @@ function readServicePlist(d: Pick<ServiceDeps, "home" | "uid">, path: string): R
   if (!checkLaunchAgents(d, false)) return err("unsafe LaunchAgents folder");
   const file = readOwnedFile(path, d.uid, PLIST_BYTES);
   if (!file.ok) return err("unsafe service plist");
-  if (file.value === undefined) return file;
-  return file.value.startsWith(PLIST_HEAD) && OWN_PLIST_SHAPES.includes(plistShape(file.value))
-    ? file : err("service plist is not a subswitch plist");
+  if (file.value === undefined || (file.value.startsWith(PLIST_HEAD) && OWN_PLIST_SHAPES.includes(plistShape(file.value)))) {
+    return ok(file.value);
+  }
+  return err("service plist is not a subswitch plist");
 }
 
 function checkPlist(d: ServiceDeps, path: string): Result<boolean, string> {
@@ -176,15 +178,14 @@ function checkPlist(d: ServiceDeps, path: string): Result<boolean, string> {
   return file.ok ? ok(file.value !== undefined) : file;
 }
 
-const XML_TEXT: Readonly<Record<string, string>> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
-
-/** Read the installed service pin without a process start or a health request. */
-export function readServiceConfigPin(home: string, uid: number): string | undefined {
+/** Read the path that this install wrote. Do not query or change the service. */
+export function installedServiceConfigPath(home: string, uid: number): string | undefined {
   const file = readServicePlist({ home, uid }, servicePlistPath(home));
   if (!file.ok || file.value === undefined) return undefined;
-  const match = /<key>SUBSWITCH_CONFIG<\/key><string>([^<>]*)<\/string>/.exec(file.value);
-  const path = match?.[1]?.replace(/&(amp|lt|gt|quot|apos);/g, (text, key: string) => XML_TEXT[key] ?? text);
-  return path !== undefined && safePath(path) && xml(path) === match?.[1] ? path : undefined;
+  const encoded = /<key>SUBSWITCH_CONFIG<\/key><string>([^<>]*)<\/string>/.exec(file.value)?.[1];
+  const path = encoded?.replaceAll("&quot;", '"').replaceAll("&apos;", "'").replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">").replaceAll("&amp;", "&");
+  return path !== undefined && safePath(path) ? path : undefined;
 }
 
 const run = (d: ServiceDeps, args: readonly string[], ms = READY_MS) => d.runner(LAUNCHCTL_PATH, args, ms);

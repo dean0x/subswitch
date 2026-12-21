@@ -391,7 +391,7 @@ function probeServer(deps: ServerDeps, stage: StageIO, duplicate?: () => Promise
     handleCountTokens: (_req, res) => deny(res, "provider") };
   const codex = deps.providers.codex;
   return createProxyServer({ ...deps, forwardAnthropic: anthropicStub(() => { stage.anthropicCalls++; }, LOCAL_REFUSAL, LOCAL_REFUSAL),
-    providers: { together: blocked, kimi: blocked, gemini: deps.providers.gemini, cursor: blocked, agy: blocked, codex: {
+    providers: { together: blocked, kimi: blocked, gemini: deps.providers.gemini, cursor: blocked, zai: blocked, agy: blocked, codex: {
       ...codex, handleCountTokens: blocked.handleCountTokens,
       async handleMessages(req, res, raw, parsed, model, options) {
         if (req.headers.authorization !== stage.credential) return deny(res, "auth");

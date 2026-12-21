@@ -369,6 +369,37 @@ it("skips the file inspector when a provider without a key has a key credential"
   assert.equal(readAuthFile.mock.callCount(), 0);
 });
 
+it("rejects a Z.ai credential for Codex without a file, env or Keychain read", async (t) => {
+  const lines: string[] = [];
+  const io = allPassIO(lines);
+  const readAuthFile = t.mock.fn(io.readAuthFile);
+  const envRead = t.mock.fn(() => undefined);
+  const env = Object.defineProperty({}, "SUBSWITCH_ZAI_API_KEY", { get: envRead });
+  const exec = t.mock.fn(async () => ({ stdout: "fixture attributes" }));
+  const doctorIO: DoctorIO = {
+    ...io, readAuthFile,
+    zaiKeyReader: { env, platform: "darwin", exec, setTimer: () => () => {} },
+  };
+
+  const active = loadConfig({ configPath: "fixture", env: {}, readFile: () => '{"providers":{"zai":{}}}' });
+  assert.ok(active.ok);
+  await runDoctor(active.value.config, "fixture", true, doctorIO, active.value.configuredProviders);
+  assert.deepEqual([readAuthFile.mock.callCount(), envRead.mock.callCount(), exec.mock.callCount()], [1, 1, 1]);
+  readAuthFile.mock.resetCalls();
+  envRead.mock.resetCalls();
+  exec.mock.resetCalls();
+  lines.length = 0;
+
+  const exit = await runDoctor(defaultConfig(), "fixture", true, {
+    ...doctorIO,
+    providerConfigFor: (config, id) => providerConfigFor(config, id === "codex" ? "zai" : id),
+  });
+
+  assert.equal(exit, 1);
+  assert.match(lines.join("\n"), /codex auth:\s+UNAVAILABLE \(internal key table mismatch\)$/m);
+  assert.deepEqual([readAuthFile.mock.callCount(), envRead.mock.callCount(), exec.mock.callCount()], [0, 0, 0]);
+});
+
 it("reports Cursor as not turned on without an auth file, binary, URL or TLS row", async () => {
   const lines: string[] = [];
   const exit = await runDoctor(defaultConfig(), "inline-test.json", true, allPassIO(lines));
@@ -1026,6 +1057,7 @@ describe("runDoctor — agent model scan", () => {
       byQualified: new Map(),
       byAlias: new Map(),
       cursorAliases: new Map(),
+      closedQualifiers: new Set(),
     };
     const files = [{ path: "/agent.md", text: "---\nmodel: sol\n---\n" }];
     const findings = checkAgentModels(files, ambiguousTable, new Set(), false);
@@ -1124,6 +1156,22 @@ describe("doctor auth inspector dispatch", () => {
     assert.equal(line.includes(fakeJwt) || line.includes(fakeExact), false, "Doctor must scrub both auth field parts");
     assert.match(line, /^ {2}fixture account <redacted-jwt>:\s*<redacted>$/);
     assert.equal(exitCode, 0);
+  });
+
+  it("scrubs a credential marker in the Z.ai auth row", async (t) => {
+    const marker = `FIXTURE-ZAI-MARKER-${randomUUID()}`;
+    assert.equal(registerExactCredential("zai", marker), true);
+    const inspect = t.mock.method(PROVIDER_AUTH_INSPECTORS, "zai", async (): Promise<DoctorAuthInspection> => ({
+      ...neutralInspection,
+      result: err({ kind: "invalid", message: `fixture error for ${marker}` }),
+    }));
+    const lines: string[] = [];
+    await runDoctor(defaultConfig(), "fixture", true, allPassIO(lines));
+
+    assert.equal(inspect.mock.callCount(), 1);
+    const line = lines.find((text) => text.startsWith("  zai auth:")) ?? "";
+    assert.ok(/^ {2}zai auth:\s+INVALID \(fixture error for <redacted>\)$/.test(line),
+      "The Z.ai auth row must replace the marker with <redacted>");
   });
 
   it("scrubs the invalid auth message and keeps exit code 1", async (t) => {
@@ -1344,6 +1392,77 @@ describe("doctor Together key severity matrix", () => {
       if (row.pin && row.value === undefined) assert.match(output, agentRow);
       else assert.doesNotMatch(output, /agent model:/);
       assert.ok(!output.includes(key), "doctor must never print the key value");
+    });
+  }
+});
+
+describe("doctor Z.ai plan", () => {
+  const cases = [
+    ["without a block", undefined, "off"],
+    ["with the route off", { enabled: false }, "off"],
+    ["with an env key", {}, "env"],
+    ["with a Keychain item", {}, "keychain"],
+    ["without a key", {}, "missing"],
+  ] as const;
+  for (const [label, zai, source] of cases) {
+    it(`reports auth, TLS, terms and pins ${label}`, async () => {
+      const loaded = loadConfig({ configPath: "fixture", env: {}, readFile: () => JSON.stringify({ providers: { zai } }) });
+      assert.ok(loaded.ok);
+      const lines: string[] = [];
+      const hosts: string[] = [];
+      const calls: string[][] = [];
+      let reads = 0;
+      const env = Object.defineProperty({}, "SUBSWITCH_ZAI_API_KEY", { get: () => {
+        reads++;
+        return source === "env" ? "X".repeat(16) : undefined;
+      } });
+      const result = await runDoctor(loaded.value.config, "fixture", true, {
+        ...allPassIO(lines),
+        tlsConnect: async host => { hosts.push(host); return { kind: "reachable" }; },
+        listAgentFiles: async dir => dir.startsWith("/") ? ["/user/home-agent.md"] : ["/project/workspace-agent.md"],
+        readTextFile: async () => "---\nmodel: zai:glm\n---\n",
+        togetherKeyReader: { env: {}, platform: "darwin", setTimer: () => () => {}, exec: async () => {
+          throw Object.assign(new Error("item not found"), { code: 44 });
+        } },
+        zaiKeyReader: { env, platform: "darwin", setTimer: () => () => {}, exec: async (_file, args) => {
+          calls.push(args);
+          if (source !== "keychain") throw Object.assign(new Error("fixture"), { code: 44 });
+          return { stdout: "fixture attributes" };
+        } },
+      }, loaded.value.configuredProviders);
+      const output = lines.join("\n");
+      const active = source !== "off";
+      assert.equal(reads, active ? 1 : 0);
+      assert.equal(hosts.includes("api.z.ai"), active);
+      const terms = lines.filter(line => line.startsWith("  zai terms:"));
+      assert.equal(terms.length, active ? 1 : 0);
+      assert.equal(terms.some(line => /\bFAIL\b/.test(line)), false, "The Z.ai terms row must not show FAIL");
+      const authText = (provider: string) => {
+        const prefix = `  ${provider} auth:`;
+        return lines.find(line => line.startsWith(prefix))?.slice(prefix.length).trim();
+      };
+      const expectedAuth = {
+        off: "not turned on (run `subswitch login zai`)",
+        env: "OK (env)",
+        keychain: "OK (keychain)",
+        missing: "UNAVAILABLE (Run subswitch login zai, then restart subswitch serve.)",
+      };
+      assert.equal(authText("zai"), expectedAuth[source]);
+      assert.equal(authText("together"), 'unconfigured (Set TOGETHER_API_KEY or add the macOS Keychain item "Subswitch Together API key".)');
+      assert.equal(authText("kimi"), 'not turned on (add a "providers.kimi" block to the user configuration or to a file selected with SUBSWITCH_CONFIG)');
+      assert.deepEqual(calls, source === "keychain" || source === "missing" ?
+        [["find-generic-password", "-s", "Subswitch Z.ai Coding Plan key", "-a", "subswitch"]] : []);
+      assert.equal(lines.filter(line => /can send workspace content/.test(line)).length, 1);
+      assert.ok(/agent model:\s+info "\/project\/workspace-agent\.md".*can send workspace content/.test(output),
+        "The project pin must show an info row");
+      assert.ok(!/home-agent\.md.*can send workspace content|X{16}/.test(output),
+        "The output must not show a home pin notice or a key value");
+      const pinFailures = lines.filter(line => line.endsWith("but its provider is not configured")).map(line => line.trim());
+      assert.deepEqual(pinFailures, source === "missing" || source === "off" ? [
+        'FAIL /project/workspace-agent.md: model "zai:glm" resolves to "glm-5.4" but its provider is not configured',
+        'FAIL /user/home-agent.md: model "zai:glm" resolves to "glm-5.4" but its provider is not configured',
+      ] : []);
+      assert.equal(result, source === "missing" || source === "off" ? 1 : 0);
     });
   }
 });

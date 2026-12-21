@@ -1,4 +1,4 @@
-import { directProviderState, isRemovedProvider, providerConfigFor, providerState, withCredential, type Config, type CredentialKindTable, type ProviderRuntimeConfig, type RoutingDestination } from "./config.js";
+import { directRequestable, directProviderState, isRemovedProvider, providerConfigFor, providerState, withCredential, type Config, type CredentialKindTable, type ProviderRuntimeConfig, type RoutingDestination } from "./config.js";
 import { CURSOR_FAMILIES, CURSOR_MODEL_QUALIFIER, CURSOR_POOL_MODEL_IDS, cursorBillingState } from "./cursor-models.js";
 import {
   createRedirectRuleResolver, nonDefaultTriggers, redirectTargets,
@@ -6,8 +6,11 @@ import {
 } from "./model-redirect.js";
 import { agyRouteReport, MODEL_REGISTRY, routableModelCount, type ProviderId } from "./models.js";
 
+import { ZAI_TERMS_NOTICE } from "./zai-constants.js";
+
 const BANNER_HOST: CredentialKindTable<string> = {
   "api-key": ({ baseUrl }) => new URL(baseUrl).hostname,
+  "plan-key": ({ baseUrl }) => new URL(baseUrl).hostname,
   removed: () => "",
   "oauth-file": ({ baseUrl }) => {
     try {
@@ -56,6 +59,9 @@ export const formatServeProviderBanner = (config: Config, id: ProviderId): strin
   // A metered redirect has its own line. This line reports the direct route.
   return formatProviderBanner(id, count, { ...credential, active: credential.active && state.requestable }, state.kind);
 };
+
+export const serveTermsNotice = (config: Config): string | undefined =>
+  directRequestable(config, "zai") ? `  zai terms: ${ZAI_TERMS_NOTICE}` : undefined;
 
 type RedirectEntry = ReturnType<typeof redirectSummary>[number] | RedirectTable["rules"][number];
 

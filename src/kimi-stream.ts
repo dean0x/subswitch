@@ -12,7 +12,7 @@ export const KIMI_REPLY_ERRORS: { readonly [T in AnthropicErrorType]: string } =
   api_error: "Kimi returned an error. Retry the request.",
 };
 
-export type KimiStreamOptions = Omit<MessagesStreamOptions, "name" | "replyErrors">;
+export type KimiStreamOptions = Omit<MessagesStreamOptions, "name" | "replyErrors" | "unknownStopReason" | "errorFrame" | "onErrorDecision">;
 
 export const createKimiSseTranslator = (options: KimiStreamOptions) =>
-  createMessagesSseTranslator({ ...options, name: "Kimi", replyErrors: KIMI_REPLY_ERRORS });
+  createMessagesSseTranslator({ ...options, name: "Kimi", replyErrors: KIMI_REPLY_ERRORS, unknownStopReason: "end_turn" });

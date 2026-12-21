@@ -68,6 +68,7 @@ for (const enabled of [false, true]) {
     assert.deepEqual(report(result).providers, [
       row("codex", true, "signed_in", null, true), row("together", false, "not_checked"),
       row("kimi", true, "signed_in", new Date(expires_at * 1000).toISOString(), true), row("gemini", false, "removed"), row("cursor", enabled, "signed_in"),
+      row("zai", false, "not_checked"),
       row("agy", enabled, "not_checked"),
     ]);
     const calls = await readExecLog(folders);
@@ -105,7 +106,8 @@ it("reads the default Kimi record with no provider blocks and makes no Keychain 
   assert.deepEqual(await storeState(), before, "The report must leave the Kimi store unchanged");
   assert.deepEqual(report(result).providers, [row("codex", true, "signed_out"), row("together", false, "not_checked"),
     row("kimi", false, "signed_in", new Date(expires_at * 1000).toISOString(), true),
-    row("gemini", false, "removed"), row("cursor", false, "unknown"), row("agy", false, "not_checked")]);
+    row("gemini", false, "removed"), row("cursor", false, "unknown"), row("zai", false, "not_checked"),
+    row("agy", false, "not_checked")]);
   const calls = await readExecLog(folders);
   assert.ok(calls.includes(`fs/promises.open ${path}`), "Record the Kimi read");
   assert.ok(!calls.some(line => /^(network|execFile) /.test(line) || line.includes(".mkdir") || line.includes("/oauth/")));

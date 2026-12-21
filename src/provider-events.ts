@@ -168,6 +168,7 @@ export const OPENAI_EVENTS = {
   compatOverWindowPassthrough: "codex_compat_over_window_passthrough", upstreamTimeout: "openai_upstream_timeout",
 } as const;
 export const ANTHROPIC_EVENTS = scopedEvents("anthropic");
+export const ZAI_EVENTS = providerEvents("zai");
 export const AGY_EVENTS = {
   ...providerEvents("agy"),
   acpProtocol: "agy_acp_protocol",

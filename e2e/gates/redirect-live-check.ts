@@ -303,7 +303,7 @@ function probeServer(deps: ServerDeps, probe: Probe, counts: Counts): Server {
       }
       probe.observe(res, verdict.turn);
       return codex.handleMessages(req, res, raw, parsed, model, options);
-    } }, together: blocked, kimi: blocked, gemini: deps.providers.gemini, cursor: blocked, agy: blocked,
+    } }, together: blocked, kimi: blocked, gemini: deps.providers.gemini, cursor: blocked, zai: blocked, agy: blocked,
   } });
   server.prependListener("request", (req: IncomingMessage) => {
     const path = req.url?.split("?")[0];

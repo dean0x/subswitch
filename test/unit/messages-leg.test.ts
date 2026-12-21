@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
-import { addAbortListener } from "node:events";
-import { IncomingMessage, ServerResponse } from "node:http";
+import { addAbortListener, once } from "node:events";
+import { createServer, IncomingMessage, ServerResponse } from "node:http";
 import { Socket } from "node:net";
 import { it, type TestContext } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
+import { loadConfig } from "../../src/config.js";
+import { createKimiHandler } from "../../src/kimi-handler.js";
 import { renderLogLine } from "../../src/logger.js";
+import { createZaiHandler } from "../../src/zai-handler.js";
 import { createMessagesLegHandler, type MessagesLegOptions } from "../../src/messages-leg.js";
 import type { ProviderCredential } from "../../src/provider-auth.js";
 import { providerEvents } from "../../src/provider-events.js";
@@ -14,26 +17,37 @@ import { err, ok } from "../../src/result.js";
 const url = "https://upstream.invalid/messages?beta=true";
 const body = { model: "client-model", stream: false, messages: [{ role: "user", content: "hello" }] };
 const signInError = { kind: "auth", cause: "credential_refused", message: "Sign-in refused." } as const;
-const credential = { provider: "gemini", authHeaders: { "x-fixture-marker": "leg-only" } } as const;
+const credential = { provider: "kimi", authHeaders: { "x-fixture-marker": "leg-only" } } as const;
 
-type RigOptions = {
-  readonly bounds?: Partial<MessagesLegOptions<"gemini">["bounds"]>;
-  readonly getCredentials?: MessagesLegOptions<"gemini">["auth"]["getCredentials"];
+type RigOptions = Pick<MessagesLegOptions<"kimi">, "errorFrame" | "countAggregateUtf8Bytes"> & {
+  readonly bounds?: Partial<MessagesLegOptions<"kimi">["bounds"]>;
+  readonly getCredentials?: MessagesLegOptions<"kimi">["auth"]["getCredentials"];
 };
 
-const rig = (t: TestContext, reply: Response | typeof fetch, options: RigOptions = {}) => {
+const client = (t: TestContext) => {
   const req = new IncomingMessage(new Socket());
   req.headers = { "x-client-marker": "client-only" };
   const res = new ServerResponse(req);
   const end = t.mock.method(res, "end");
   const write = t.mock.method(res, "write", () => true);
   const writeHead = t.mock.method(res, "writeHead");
+  const responseBody = () => [...write.mock.calls, ...end.mock.calls].map((call) => String(call.arguments[0] ?? "")).join("");
+  const responseHeader = (name: string) => {
+    const headers = writeHead.mock.calls[0]?.arguments.at(-1);
+    return typeof headers === "object" && !Array.isArray(headers) ? headers[name] : undefined;
+  };
+  return { req, res, end, writeHead, responseBody, responseHeader };
+};
+
+const rig = (t: TestContext, reply: Response | typeof fetch, options: RigOptions = {}, upstreamUrl = url) => {
+  const first = client(t);
+  const { errorFrame, countAggregateUtf8Bytes } = options;
   const fetchImpl = t.mock.fn<typeof fetch>(typeof reply === "function" ? reply : async () => reply);
   const getCredentials = t.mock.fn(options.getCredentials ?? (async () => ok(credential)));
-  const buildHeaders = t.mock.fn((value: ProviderCredential<"gemini">) => ({ ...value.authHeaders }));
+  const buildHeaders = t.mock.fn((value: ProviderCredential<"kimi">) => ({ ...value.authHeaders }));
   const logs: string[] = [];
   const handler = createMessagesLegHandler({
-    name: "Example", url, aggregateId: "gemini", events: providerEvents("gemini"),
+    name: "Example", url: upstreamUrl, aggregateId: "kimi", events: providerEvents("kimi"),
     bounds: {
       requestTimeoutMs: 5000, streamIdleTimeoutMs: 5000, maxSseEventBytes: 1024, maxAggregateBytes: 1024, maxTurnBytes: 128,
       ...options.bounds,
@@ -49,13 +63,15 @@ const rig = (t: TestContext, reply: Response | typeof fetch, options: RigOptions
       rate_limit_error: "Rate limit reached.", api_error: "Upstream failed.",
     },
     effort: { ids: { high: "high" }, default: "high" },
+    unknownStopReason: "end_turn",
+    ...(errorFrame === undefined ? {} : { errorFrame }),
+    ...(countAggregateUtf8Bytes === undefined ? {} : { countAggregateUtf8Bytes }),
   });
-  const send = (request: Record<string, unknown>) =>
-    handler.handleMessages(req, res, Buffer.from(JSON.stringify(request)), request, "wire-model");
-  const responseBody = () => [...write.mock.calls, ...end.mock.calls].map((call) => String(call.arguments[0] ?? "")).join("");
+  const send = (request: Record<string, unknown>, target = first) =>
+    handler.handleMessages(target.req, target.res, Buffer.from(JSON.stringify(request)), request, "wire-model");
   const sentInit = () => fetchImpl.mock.calls[0]?.arguments[1];
   const sentBody = () => JSON.parse(String(sentInit()?.body)) as Record<string, unknown>;
-  return { req, res, end, writeHead, fetchImpl, getCredentials, buildHeaders, handler, send, responseBody, sentInit, sentBody, logs };
+  return { ...first, fetchImpl, getCredentials, buildHeaders, handler, send, sentInit, sentBody, logs };
 };
 
 it("sends a stream without client headers and refuses redirects", async (t) => {
@@ -138,6 +154,40 @@ it("returns a generic request error for a string tool_choice before sign-in or s
   assert.equal(fetchImpl.mock.callCount(), 0);
 });
 
+const textBlock = { type: "text", text: "hello" };
+const textMessage = { role: "user", content: "hello" };
+const arrayBudget = 8192;
+const fill = <T>(count: number, value: T) => Array.from({ length: count }, () => value);
+
+for (const [field, fields] of [
+  ["messages", () => ({ messages: fill(arrayBudget + 1, textMessage) })],
+  ["tools", () => ({ tools: fill(arrayBudget + 1, { name: "Read" }) })],
+  ["system", () => ({ system: fill(arrayBudget + 1, textBlock) })],
+  ["message content", () => ({ messages: [{ ...textMessage, content: fill(arrayBudget + 1, textBlock) }] })],
+  ["combined arrays", () => ({ messages: fill(2, { ...textMessage, content: fill(arrayBudget / 2, textBlock) }) })],
+] as const) {
+  it(`returns a local request error when ${field} exceed the entry limit`, async (t) => {
+    const { send, res, responseBody, getCredentials, fetchImpl } = rig(t, sseResponse(textReply));
+    await send(request(fields()));
+
+    assert.equal(res.statusCode, 400);
+    assert.deepEqual(JSON.parse(responseBody()), { type: "error", error: {
+      type: "invalid_request_error", message: "request body is not a valid messages request",
+    } });
+    assert.equal(getCredentials.mock.callCount(), 0);
+    assert.equal(fetchImpl.mock.callCount(), 0);
+  });
+}
+
+it("passes a request at the entry limit without a change to its content", async (t) => {
+  const { send, res, sentBody } = rig(t, sseResponse(textReply));
+  const messages = [{ ...textMessage, content: fill(arrayBudget - 1, textBlock) }];
+  await send(request({ messages }));
+
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(sentBody()["messages"], messages);
+});
+
 it("streams Anthropic frames that name the canonical model", async (t) => {
   const { send, res, responseBody, writeHead, sentBody } = rig(t, sseResponse(textReply));
   await send(request({ stream: true }));
@@ -150,6 +200,58 @@ it("streams Anthropic frames that name the canonical model", async (t) => {
   assert.match(responseBody(), /"text_delta","text":"hello"/);
   assert.equal(sentBody()["model"], "wire-model");
   assert.equal(sentBody()["stream"], true);
+});
+
+const mappedErrorReply = (code: number) => sseResponse(sse([start, {
+  type: "error", error: { type: "rate_limit_error", code, message: "private upstream detail" },
+}]));
+const errorFrame: NonNullable<MessagesLegOptions<"kimi">["errorFrame"]> = ({ error }) =>
+  error !== null && typeof error === "object" && "code" in error && error.code === 1308
+    ? { type: "rate_limit_error", text: "Plan limit reached.", decision: { status: 429, headers: { "x-should-retry": "false" } } }
+    : { type: "rate_limit_error", text: "Rate limit reached.", decision: { status: 429 } };
+
+for (const [code, message, header] of [
+  [1308, "Plan limit reached.", "false"],
+  [1302, "Rate limit reached.", undefined],
+] as const) {
+  it(`folds a mapped error frame for code ${code} to its HTTP reply`, async (t) => {
+    const { send, res, responseBody, responseHeader } = rig(t, mappedErrorReply(code), { errorFrame });
+    await send(request({ stream: false }));
+
+    assert.equal(res.statusCode, 429);
+    assert.equal(responseHeader("x-should-retry"), header);
+    assert.equal(responseHeader("retry-after"), undefined);
+    assert.deepEqual(JSON.parse(responseBody()), { type: "error", error: { type: "rate_limit_error", message } });
+  });
+}
+
+it("keeps the error decision local to each concurrent fold on one handler", async (t) => {
+  let resolveFirst: ((value: Response) => void) | undefined;
+  const firstReply = new Promise<Response>((resolve) => { resolveFirst = resolve; });
+  const first = rig(t, () => firstReply, { errorFrame });
+  first.fetchImpl.mock.mockImplementationOnce(async () => mappedErrorReply(1308), 1);
+  const second = client(t);
+
+  const firstRun = first.send(request({ stream: false }));
+  const secondRun = first.send(request({ stream: false }), second);
+  await secondRun;
+  assert.ok(resolveFirst);
+  resolveFirst(mappedErrorReply(1302));
+  await firstRun;
+
+  assert.equal(first.res.statusCode, 429);
+  assert.equal(first.responseHeader("x-should-retry"), undefined);
+  assert.equal(second.res.statusCode, 429);
+  assert.equal(second.responseHeader("x-should-retry"), "false");
+});
+
+it("does not send error status or retry headers on a committed stream", async (t) => {
+  const { send, responseBody, responseHeader, writeHead } = rig(t, mappedErrorReply(1308), { errorFrame });
+  await send(request({ stream: true }));
+
+  assert.deepEqual(writeHead.mock.calls.map(({ arguments: [status] }) => status), [200]);
+  assert.equal(responseHeader("x-should-retry"), undefined);
+  assert.match(responseBody(), /event: error\ndata: \{"type":"error","error":\{"type":"rate_limit_error","message":"Plan limit reached\."\}\}\n\n$/);
 });
 
 const shortTimeouts = { requestTimeoutMs: 100, streamIdleTimeoutMs: 20 };
@@ -226,13 +328,65 @@ it("returns only an error when a non-stream reply exceeds the aggregate cap", as
   assert.deepEqual(JSON.parse(responseBody()), { type: "error", error: { type: "api_error", message: "Example stream interrupted" } });
 });
 
-it("returns only an error when UTF-8 bytes exceed the aggregate cap", async (t) => {
+it("returns only an error when UTF-8 bytes exceed the selected aggregate cap", async (t) => {
   const multibyteReply = textReply.replace("hello", "é".repeat(200));
-  const { send, res, responseBody } = rig(t, sseResponse(multibyteReply), { bounds: { maxAggregateBytes: 950 } });
+  const { send, res, responseBody } = rig(t, sseResponse(multibyteReply), {
+    bounds: { maxAggregateBytes: 950 }, countAggregateUtf8Bytes: true,
+  });
   await send(request({ stream: false }));
 
   assert.equal(res.statusCode, 502);
   assert.deepEqual(JSON.parse(responseBody()), { type: "error", error: { type: "api_error", message: "Example stream interrupted" } });
+});
+
+it("counts the aggregate in UTF-8 bytes on the real Z.ai and Kimi handlers", async t => {
+  const limits = { maxAggregateBytes: 950, maxSseEventBytes: 1024 };
+  const loaded = loadConfig({ configPath: "fixture", env: {}, readFile: () => JSON.stringify({ providers: {
+    kimi: limits, zai: { ...limits, baseUrl: "https://api.z.ai/api/anthropic/" },
+  } }) });
+  assert.ok(loaded.ok);
+  const { kimi, zai } = loaded.value.config.providers;
+  assert.ok(kimi && zai);
+  let text = "";
+  const paths: string[] = [];
+  const shared = {
+    logger: { log() {} }, cache: new ReasoningCache(4, 4096, true),
+    fetchImpl: (async url => { paths.push(String(url)); return sseResponse(textReply.replace("hello", text)); }) satisfies typeof fetch,
+  };
+  const auth = { refreshable: false, forceRefresh: async () => err(signInError) };
+  const handlers = [
+    ["Z.ai", createZaiHandler({ ...shared, provider: zai, auth: {
+      ...auth, getCredentials: async () => ok({ provider: "zai", authHeaders: {} }),
+    } })],
+    ["Kimi", createKimiHandler({ ...shared, provider: kimi, auth: {
+      ...auth, deviceId: "fixture-device", getCredentials: async () => ok(credential),
+    } })],
+  ] as const;
+  for (const [name, handler] of handlers) {
+    for (text of ["a".repeat(200), "é".repeat(200)]) {
+      const { req, res, responseBody } = client(t);
+      await handler.handleMessages(req, res, Buffer.from(JSON.stringify(body)), body, "wire-model");
+      if (text.startsWith("a")) {
+        assert.equal(res.statusCode, 200, name);
+        assert.deepEqual(JSON.parse(responseBody()).content, [{ type: "text", text }]);
+      } else {
+        assert.equal(res.statusCode, 502, name);
+        assert.deepEqual(JSON.parse(responseBody()), { type: "error", error: { type: "api_error", message: `${name} stream interrupted` } });
+      }
+    }
+  }
+  assert.deepEqual(paths.slice(0, 2), Array(2).fill("https://api.z.ai/api/anthropic/v1/messages"));
+});
+
+it("uses string length for the aggregate cap when the leg does not select UTF-8 bytes", async (t) => {
+  const text = "é".repeat(200);
+  const { send, res, responseBody } = rig(t, sseResponse(textReply.replace("hello", text)), {
+    bounds: { maxAggregateBytes: 950 },
+  });
+  await send(request({ stream: false }));
+
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(JSON.parse(responseBody()).content, [{ type: "text", text }]);
 });
 
 it("asks upstream for a stream and folds it to one JSON reply when the client sends stream false", async (t) => {
@@ -278,7 +432,7 @@ for (const [name, body, expected] of [
     await send(request());
 
     assert.deepEqual(logs, [
-      `level=warn event=gemini_upstream_error model=client-model status=400 upstreamErrorType=${expected}`,
+      `level=warn event=kimi_upstream_error model=client-model status=400 upstreamErrorType=${expected}`,
     ]);
   });
 }
@@ -304,4 +458,26 @@ it("ends a pending sign-in wait when the client closes, with no upstream request
 
   assert.equal(settled, true);
   assert.equal(fetchImpl.mock.callCount(), 0);
+});
+
+it("refuses an HTTP redirect without requesting its target", async t => {
+  const paths: (string | undefined)[] = [];
+  const server = createServer((req, res) => {
+    paths.push(req.url);
+    req.resume();
+    if (req.url === "/start") res.writeHead(307, { location: "/target" }).end();
+    else res.writeHead(204).end();
+  });
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const upstream = `http://127.0.0.1:${address.port}/start`;
+  const { send, res } = rig(t, fetch, {}, upstream);
+  await send(body);
+  assert.equal(res.statusCode, 502);
+  assert.deepEqual(paths, ["/start"]);
+  assert.equal((await fetch(upstream, { redirect: "follow" })).status, 204);
+  assert.deepEqual(paths, ["/start", "/start", "/target"]);
 });

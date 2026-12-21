@@ -38,6 +38,16 @@ it("uses the leg's declared wire effort ID", () => {
   assert.deepEqual(body["output_config"], { format: { type: "json_schema" }, effort: "custom-high" });
 });
 
+it("passes output_config unchanged when the leg does not map effort", () => {
+  const output_config = { effort: "fixture-effort", format: { type: "json_schema" } };
+  const { body, droppedEffort } = buildMessagesRequest({ ...request, output_config }, {
+    model: "wire-model", getThinking: () => undefined,
+  });
+
+  assert.deepEqual(body["output_config"], output_config);
+  assert.equal(droppedEffort, undefined);
+});
+
 it("replays only the cached thinking for the first assistant tool call", () => {
   const keys: string[] = [];
   const { body } = buildMessagesRequest(request, {

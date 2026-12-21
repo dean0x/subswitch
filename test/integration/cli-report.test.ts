@@ -11,22 +11,25 @@ const cases = [
     "  kimi      4 models  (auto)",
     "  gemini    0 models  (removed)",
     "  cursor    4 models  (auto)",
+    "  zai       3 models  (not turned on)",
     "  agy       0 models  (not turned on)",
   ]],
   ["off", { providers: {
-    kimi: { enabled: false }, gemini: { enabled: false }, cursor: { enabled: false }, agy: { enabled: false },
+    kimi: { enabled: false }, gemini: { enabled: false }, cursor: { enabled: false }, zai: { enabled: false }, agy: { enabled: false },
   } }, [
     "  together  6 models  (not turned on)",
     "  kimi      4 models  (not turned on)",
     "  gemini    0 models  (removed); ignored keys: providers.gemini.enabled",
     "  cursor    0 models  (not turned on)",
+    "  zai       3 models  (not turned on)",
     "  agy       0 models  (not turned on)",
   ]],
-  ["configured", { providers: { kimi: {}, gemini: {}, cursor: { allowPaidModels: true }, together: {}, agy: {} } }, [
+  ["configured", { providers: { kimi: {}, gemini: {}, cursor: { allowPaidModels: true }, together: {}, zai: {}, agy: {} } }, [
     "  together  6 models  → api.together.ai",
     "  kimi      4 models  → api.kimi.ai",
     "  gemini    0 models  (removed)",
     "  cursor    12 models  → Cursor CLI",
+    "  zai       3 models  → api.z.ai",
     "  agy       12 models  → agy CLI",
   ]],
 ] as const;
@@ -45,7 +48,8 @@ for (const [mode, config, expected] of cases) {
       id: "agy", configured: enabled, modelCount: enabled ? 12 : 0, state: enabled ? "on" : "off",
     });
     assert.equal((await classifyRelay(relay.port, { home: relay.folders.home })).kind, "verified");
-    assert.deepEqual(rows.filter((row) => /^  (together|kimi|gemini|cursor|agy) +\d+ models?/.test(row)), expected);
+    assert.equal(rows.filter(row => /^  zai terms:/.test(row)).length, mode === "configured" ? 1 : 0);
+    assert.deepEqual(rows.filter((row) => /^  (together|kimi|gemini|cursor|zai|agy) +\d+ models?/.test(row)), expected);
     assert.deepEqual(await readExecLog(relay.folders), ["preload"], "Serve and health run no provider command");
   });
 

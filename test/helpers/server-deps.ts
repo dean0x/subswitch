@@ -35,6 +35,20 @@ export const refusingProviderDeps = (refused: string[]) => ({
     },
   },
   kimi: refusingKimiDeps(refused),
+  zai: {
+    transport: "live",
+    reader: {
+      env: {}, platform: "darwin", setTimer: () => () => {},
+      exec: async () => {
+        refused.push("zai.exec");
+        throw new Error("Unexpected Z.ai Keychain call: inject the Z.ai deps");
+      },
+    },
+    fetch: async () => {
+      refused.push("zai.fetch");
+      throw new Error("Unexpected Z.ai fetch: inject the Z.ai deps");
+    },
+  },
   cursor: {
     prepare: async (_port: number) => {
       refused.push("cursor.prepare");
