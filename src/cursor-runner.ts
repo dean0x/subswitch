@@ -63,32 +63,36 @@ const checkLauncherFiles = (launcher: string, directory: string, fs: CliBinaryFs
 
 type BinaryError = "binary_missing" | "binary_untrusted";
 
+export const resolveTrustedCliFile = (
+  candidate: string, fs: CliBinaryFs, executable: boolean, checkLayout?: typeof checkLauncherFiles,
+): Result<string, BinaryError> => {
+  const uid = fs.uid;
+  if (!isAbsolute(candidate) || uid === undefined) return err("binary_untrusted");
+  let real: string;
+  try {
+    real = fs.realpath(candidate);
+  } catch (cause) {
+    const code = errorCode(cause);
+    return err(code === "ENOENT" || code === "ENOTDIR" ? "binary_missing" : "binary_untrusted");
+  }
+  try {
+    const directory = dirname(real);
+    if (!isAbsolute(real) || directory.includes(delimiter) || !isTrustedBinaryFile(fs.lstat(real), uid)
+      || !checkBinaryParents(directory, fs, uid) || checkLayout?.(real, directory, fs, uid) === false) {
+      return err("binary_untrusted");
+    }
+    if (executable) fs.checkExecutable(real);
+    return ok(real);
+  } catch {
+    return err("binary_untrusted");
+  }
+};
+
 export const resolveCliBinary = (
   binaryPath: string | undefined, path: string | undefined, fs: CliBinaryFs, names: readonly [string] | readonly [string, string],
   checkLayout?: typeof checkLauncherFiles,
 ): Result<string, BinaryError> => {
-  const check = (candidate: string): Result<string, BinaryError> => {
-    const uid = fs.uid;
-    if (!isAbsolute(candidate) || uid === undefined) return err("binary_untrusted");
-    let real: string;
-    try {
-      real = fs.realpath(candidate);
-    } catch (cause) {
-      const code = errorCode(cause);
-      return err(code === "ENOENT" || code === "ENOTDIR" ? "binary_missing" : "binary_untrusted");
-    }
-    try {
-      const directory = dirname(real);
-      if (!isAbsolute(real) || directory.includes(delimiter) || !isTrustedBinaryFile(fs.lstat(real), uid)
-        || !checkBinaryParents(directory, fs, uid) || checkLayout?.(real, directory, fs, uid) === false) {
-        return err("binary_untrusted");
-      }
-      fs.checkExecutable(real);
-      return ok(real);
-    } catch {
-      return err("binary_untrusted");
-    }
-  };
+  const check = (candidate: string) => resolveTrustedCliFile(candidate, fs, true, checkLayout);
   if (binaryPath !== undefined) return check(binaryPath);
   const directories = (path ?? "").split(delimiter, MAX_PATH_ENTRIES).filter(isAbsolute);
   let failure: BinaryError = "binary_missing";

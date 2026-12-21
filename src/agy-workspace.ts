@@ -1,0 +1,235 @@
+import { randomBytes, randomUUID } from "node:crypto";
+import { accessSync, constants, lstatSync, realpathSync, type Stats } from "node:fs";
+import { lstat, mkdir, open, opendir, realpath, rm } from "node:fs/promises";
+import { isAbsolute, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { AGY_HOOK_CONTRACT, type AgyHookFormat } from "./agy-contract.js";
+import { resolveTrustedCliFile, type CliBinaryFs } from "./cursor-runner.js";
+import { err, ok, type Result } from "./result.js";
+import { isPrivateFolder } from "./routing/state-dir.js";
+
+const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const SAFE_ARG = /^[A-Za-z0-9._/-]+$/;
+const MODE = { mode: 0o700 };
+const MAX_SWEEP_ENTRIES = 8192;
+const BASE32 = "abcdefghijklmnopqrstuvwxyz234567";
+const ENTRY = fileURLToPath(new URL("./agy-deny-hook.js", import.meta.url));
+const liveFileFs: CliBinaryFs = {
+  uid: process.getuid?.(), realpath: realpathSync, lstat: lstatSync,
+  checkExecutable: (path) => accessSync(path, constants.X_OK),
+};
+
+export interface AgyWorkspaceOptions {
+  /** Use only in tests until the versioned hook format has verification. */
+  readonly hookFormat?: AgyHookFormat;
+  readonly entryPath?: string;
+  readonly nodePath?: string;
+  readonly fileFs?: CliBinaryFs;
+  readonly sweep?: () => boolean;
+}
+
+export interface AgyWorkspace {
+  readonly cwd: string;
+  readonly evidencePath: string;
+  readonly bridgeName: string;
+}
+type Cause = "hook_format_unknown" | "hook_path_unsafe" | "workspace_unsafe";
+type Fault = { readonly code: "controls_unavailable"; readonly cause: Cause };
+const refuse = (cause: Cause) => err({ code: "controls_unavailable", cause } as const);
+const unsafe = refuse("workspace_unsafe");
+export interface AgyWorkspaces {
+  readonly create: () => Promise<Result<AgyWorkspace, Fault>>;
+  readonly check: (workspace: AgyWorkspace) => Promise<Result<void, Fault>>;
+  readonly remove: (workspace: AgyWorkspace) => Promise<Result<void, Fault>>;
+}
+
+const safeArg = (arg: string): boolean => {
+  const body = arg.startsWith("/") ? arg.slice(1) : arg;
+  return SAFE_ARG.exec(arg)?.[0] === arg && body.split("/").every((part) => part !== "" && part !== "." && part !== "..");
+};
+
+const bridgeName = (): string => {
+  const entropy = randomBytes(10);
+  let name = "ss";
+  let buffer = 0;
+  let bits = 0;
+  for (const byte of entropy) {
+    buffer = (buffer << 8) | byte;
+    bits += 8;
+    if (bits >= 5) {
+      bits -= 5;
+      name += BASE32.charAt((buffer >> bits) & 31);
+    }
+    if (bits >= 5) {
+      bits -= 5;
+      name += BASE32.charAt((buffer >> bits) & 31);
+    }
+  }
+  return name;
+};
+
+const mode = (stat: Stats): number => stat.mode & 0o7777;
+const folderMode = (stat: Stats, expected: number): boolean => isPrivateFolder(stat) && mode(stat) === expected;
+const hookFile = (stat: Stats): boolean => stat.isFile() && stat.nlink === 1 && stat.uid === process.getuid?.() && mode(stat) === 0o400;
+const sameFile = (a: Stats, b: Stats): boolean =>
+  a.dev === b.dev && a.ino === b.ino && a.ctimeMs === b.ctimeMs && a.mtimeMs === b.mtimeMs && a.size === b.size;
+const hasCode = (cause: unknown, code: string): boolean => cause instanceof Error && "code" in cause && cause.code === code;
+
+const ensureFolder = async (path: string): Promise<boolean> => {
+  try { await mkdir(path, MODE); }
+  catch (cause) { if (!hasCode(cause, "EEXIST")) return false; }
+  return folderMode(await lstat(path), 0o700);
+};
+
+const pathsFor = (root: string) => {
+  const cwd = join(root, "cwd");
+  const agents = join(cwd, ".agents");
+  const evidence = join(root, "evidence");
+  return { cwd, agents, evidence, config: join(agents, "hooks.json"), evidencePath: join(evidence, "hook.jsonl") };
+};
+
+const restoreFolder = async (path: string): Promise<boolean> => {
+  try {
+    const dir = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_DIRECTORY);
+    try {
+      const stat = await dir.stat();
+      if (folderMode(stat, 0o700)) return true;
+      if (!folderMode(stat, 0o500)) return false;
+      await dir.chmod(0o700);
+      return true;
+    } finally { await dir.close(); }
+  } catch (cause) { return hasCode(cause, "ENOENT"); }
+};
+
+const sweepTargets = async (portPath: string): Promise<readonly string[] | undefined> => {
+  const dir = await opendir(portPath);
+  const targets: string[] = [];
+  try {
+    for (let i = 0; i <= MAX_SWEEP_ENTRIES; i++) {
+      const entry = await dir.read();
+      if (entry === null) return targets;
+      if (i === MAX_SWEEP_ENTRIES) return undefined;
+      if (UUID.test(entry.name)) targets.push(join(portPath, entry.name));
+    }
+  } finally { await dir.close(); }
+  return undefined;
+};
+
+const hookConfig = (format: AgyHookFormat, args: readonly string[]): string => {
+  const command = format === "argv" ? args : args.map((arg) => `'${arg}'`).join(" ");
+  return JSON.stringify({ hooks: { PreToolUse: [{ matcher: ".*", hooks: [{ type: "command", command }] }] } });
+};
+
+export const prepareAgyWorkspaces = async (
+  stateDir: string, port: number, options: AgyWorkspaceOptions = {},
+): Promise<Result<AgyWorkspaces, Fault>> => {
+  const format = options.hookFormat ?? AGY_HOOK_CONTRACT.format;
+  if (format !== "argv" && format !== "shell") return refuse("hook_format_unknown");
+  if (!isAbsolute(stateDir) || !Number.isInteger(port) || port < 1 || port > 65535) return unsafe;
+  const fs = options.fileFs ?? liveFileFs;
+  const nodePath = options.nodePath ?? process.execPath;
+  const entryPath = options.entryPath ?? ENTRY;
+  const node = resolveTrustedCliFile(nodePath, fs, true);
+  const entry = resolveTrustedCliFile(entryPath, fs, false);
+  if (!node.ok || !entry.ok || !safeArg(node.value) || !safeArg(entry.value)) return refuse("hook_path_unsafe");
+  const hookFilesTrusted = (): boolean => {
+    const currentNode = resolveTrustedCliFile(nodePath, fs, true);
+    const currentEntry = resolveTrustedCliFile(entryPath, fs, false);
+    return currentNode.ok && currentNode.value === node.value && currentEntry.ok && currentEntry.value === entry.value;
+  };
+  let state: string;
+  try {
+    const given = await lstat(stateDir);
+    if (!isPrivateFolder(given)) return unsafe;
+    state = await realpath(stateDir);
+    if (!sameFile(given, await lstat(state))) return unsafe;
+  } catch { return unsafe; }
+  if (!safeArg(state)) return refuse("hook_path_unsafe");
+  const providerPath = join(state, "agy");
+  const portPath = join(providerPath, String(port));
+  const privateParents = async (): Promise<boolean> => isPrivateFolder(await lstat(state))
+    && folderMode(await lstat(providerPath), 0o700) && folderMode(await lstat(portPath), 0o700);
+  const removeRoot = async (root: string): Promise<Result<void, Fault>> => {
+    try {
+      if (!await privateParents()) return unsafe;
+      if (!folderMode(await lstat(root), 0o700)) return unsafe;
+      const { cwd, agents, evidence } = pathsFor(root);
+      if (!await restoreFolder(cwd) || !await restoreFolder(agents) || !await restoreFolder(evidence)) return unsafe;
+      await rm(root, { recursive: true, force: true });
+      return ok(undefined);
+    } catch (cause) { return hasCode(cause, "ENOENT") ? ok(undefined) : unsafe; }
+  };
+  try {
+    if (!isPrivateFolder(await lstat(state)) || !await ensureFolder(providerPath) || !await ensureFolder(portPath)) return unsafe;
+    const sweep = options.sweep ?? (() => true);
+    if (sweep()) {
+      const stale = await sweepTargets(portPath);
+      if (stale === undefined) return unsafe;
+      for (const root of stale) {
+        if (!sweep()) break;
+        const removed = await removeRoot(root);
+        if (!removed.ok) return removed;
+      }
+    }
+  } catch { return unsafe; }
+
+  const owned = new WeakMap<AgyWorkspace, { readonly root: string; readonly configStat: Stats }>();
+  return ok({
+    create: async () => {
+      let root: string | undefined;
+      let created = false;
+      let ready = false;
+      try {
+        root = join(portPath, randomUUID());
+        const paths = pathsFor(root);
+        const bridge = bridgeName();
+        const args = [node.value, entry.value, "--bridge", bridge, "--evidence", paths.evidencePath];
+        if (!args.every(safeArg) || !hookFilesTrusted()) return refuse("hook_path_unsafe");
+        if (!await privateParents()) return unsafe;
+        await mkdir(root, MODE);
+        created = true;
+        if (!folderMode(await lstat(root), 0o700)) return unsafe;
+        await mkdir(paths.cwd, MODE);
+        await mkdir(paths.evidence, MODE);
+        await mkdir(paths.agents, MODE);
+        const config = await open(paths.config, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o400);
+        try { await config.writeFile(hookConfig(format, args), "utf8"); }
+        finally { await config.close(); }
+        for (const path of [paths.agents, paths.cwd]) {
+          const dir = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_DIRECTORY);
+          try {
+            if (!folderMode(await dir.stat(), 0o700)) return unsafe;
+            await dir.chmod(0o500);
+          } finally { await dir.close(); }
+        }
+        const configStat = await lstat(paths.config);
+        if (!folderMode(await lstat(paths.cwd), 0o500) || !folderMode(await lstat(paths.agents), 0o500)
+          || !folderMode(await lstat(paths.evidence), 0o700) || !hookFile(configStat)) return unsafe;
+        const workspace = Object.freeze({ cwd: paths.cwd, evidencePath: paths.evidencePath, bridgeName: bridge });
+        owned.set(workspace, { root, configStat });
+        ready = true;
+        return ok(workspace);
+      } catch { return unsafe; }
+      finally { if (root !== undefined && created && !ready) await removeRoot(root); }
+    },
+    check: async (workspace) => {
+      const info = owned.get(workspace);
+      if (info === undefined) return unsafe;
+      if (!hookFilesTrusted()) return refuse("hook_path_unsafe");
+      const { cwd, agents, evidence, config } = pathsFor(info.root);
+      try {
+        if (!await privateParents() || !folderMode(await lstat(info.root), 0o700)
+          || !folderMode(await lstat(cwd), 0o500) || !folderMode(await lstat(agents), 0o500)
+          || !folderMode(await lstat(evidence), 0o700)) return unsafe;
+        const stat = await lstat(config);
+        return hookFile(stat) && sameFile(stat, info.configStat) ? ok(undefined) : unsafe;
+      } catch { return unsafe; }
+    },
+    remove: async (workspace) => {
+      const info = owned.get(workspace);
+      if (info === undefined) return unsafe;
+      owned.delete(workspace);
+      return removeRoot(info.root);
+    },
+  });
+};
