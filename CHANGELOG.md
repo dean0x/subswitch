@@ -12,6 +12,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Use `zai:` model names for Z.ai. Bare `glm-5.3` and `glm-5.3-flash` still select Together.
   The live protocol check is still pending. The `probe:zai` dry run uses simulated replies.
 
+### Removed
+
+- The Gemini sign-in route and the Gemini live check.
+- Requests for `gemini:` names, registered bare Gemini IDs, `hydrogen`, `neon` or `carbon` get a fixed removal reply.
+
+### Changed
+
+- Gemini auto mode is not available. Existing `providers.gemini` blocks still load, but `doctor` and the serve banner list the keys you set as ignored.
+- If a subagent names a removed Gemini model, text `doctor` reports the pin as a failure and exits with code 1.
+- An enabled redirect to a registered `gemini:` target is a dead rule. Its turns stay on Claude.
+  An enabled `primary` rule with a `gemini:` fallback stops config load with `target route was removed`. An off rule stays off.
+- The 0.15.1 CLI cannot stop or restart a relay from this release.
+  Before you install an earlier CLI, stop the foreground or detached relay with this release's `subswitch stop`.
+
 ## [0.15.1] - 2026-12-14
 
 ### Added

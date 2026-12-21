@@ -55,7 +55,6 @@
     "probe:kimi": "tsx e2e/gates/kimi-live-check.ts",
     "probe:zai": "tsx e2e/gates/zai-live-check.ts",
     "probe:cursor": "npm run build && tsx e2e/gates/cursor-live-check.ts",
-    "probe:gemini": "tsx e2e/gates/gemini-live-check.ts",
     "probe:redirect": "tsx e2e/gates/redirect-live-check.ts",
     "probe:codex-models": "tsx e2e/gates/codex-model-check.ts",
     "probe:fallback": "tsx e2e/gates/fallback-live-check.ts",

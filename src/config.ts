@@ -19,7 +19,6 @@ import type { ApiKeySpec } from "./api-key-reader.js";
 import { keyProviderFor, NO_KEY, PROVIDER_KEY_SPECS } from "./api-key-specs.js";
 import { TOGETHER_DEFAULT_OUTPUT_CAP } from "./together-models.js";
 import { KIMI_CREDENTIALS_FOLDER, KIMI_DEFAULT_HOME, KIMI_REGION_TABLE, KIMI_REGIONS } from "./kimi-constants.js";
-import { GEMINI_DEFAULT_HOST, GEMINI_KEYCHAIN_ACCOUNT, GEMINI_KEYCHAIN_SERVICE, GEMINI_LOGIN_COMMAND } from "./gemini-constants.js";
 import { ZAI_DISPLAY_NAME, ZAI_REGION_TABLE } from "./zai-constants.js";
 
 export const DEFAULT_PORT = 4141 as const;
@@ -531,7 +530,7 @@ const CursorProviderSchema = z.strictObject({
 
 const GeminiProviderSchema = z.strictObject({
   enabled: z.boolean().optional(),
-  baseUrl: CredentialUrlSchema.default(`https://${GEMINI_DEFAULT_HOST}`),
+  baseUrl: CredentialUrlSchema.optional(),
   aliases: AliasesSchema,
   requestTimeoutMs: z.number().int().positive().max(2_147_483_647).default(600_000),
   streamIdleTimeoutMs: z.number().int().positive().max(2_147_483_647).default(300_000),
@@ -762,6 +761,8 @@ export interface Config {
   readonly authFallbackOrder: readonly string[];
   /** Project alias names that would change the provider of an existing route. Not a file key. */
   readonly rejectedProjectAliases?: readonly string[];
+  /** Own keys of the raw Gemini block. Defaults do not count. Not a file key. */
+  readonly ignoredGeminiKeys?: readonly string[];
   readonly hints?: Readonly<NonNullable<FileConfig["hints"]>>;
   readonly port: number;
   readonly logLevel: LogLevel;
@@ -828,26 +829,11 @@ export type Credential =
       readonly keySpec: ApiKeySpec;
     }
   | {
-      readonly kind: "native-keychain";
-      readonly baseUrl: string;
-      readonly defaultHost: string;
-      readonly keychainService: string;
-      readonly keychainAccount: string;
-      readonly loginCommand: string;
-      readonly renewal: "none";
-    }
-  | {
       readonly kind: "cli-signin";
       readonly binaryPath?: string;
       readonly loginCommand: string;
-    };
-
-type GeminiCredential = Extract<Credential, { kind: "native-keychain" }> & {
-  readonly defaultHost: typeof GEMINI_DEFAULT_HOST;
-  readonly keychainService: typeof GEMINI_KEYCHAIN_SERVICE;
-  readonly keychainAccount: typeof GEMINI_KEYCHAIN_ACCOUNT;
-  readonly loginCommand: typeof GEMINI_LOGIN_COMMAND;
-};
+    }
+  | { readonly kind: "removed" };
 
 /** Check the provider and credential together before a status check selects a reader. */
 export const credentialKeyProvider = (id: ProviderId, credential: Credential) => {
@@ -867,39 +853,46 @@ export const withCredential = <R>(credential: Credential, table: CredentialKindT
     case "oauth-file": return table["oauth-file"](credential);
     case "api-key": return table["api-key"](credential);
     case "plan-key": return table["plan-key"](credential);
-    case "native-keychain": return table["native-keychain"](credential);
     case "cli-signin": return table["cli-signin"](credential);
+    case "removed": return table.removed(credential);
+    default: {
+      const exhaustive: never = credential;
+      return exhaustive;
+    }
   }
 };
+
+export const PROVIDER_ADMISSION = {
+  codex: "auto",
+  together: "opt-in",
+  kimi: "auto",
+  gemini: "removed",
+  cursor: "auto",
+  zai: "opt-in",
+} as const satisfies Record<ProviderId, "auto" | "opt-in" | "removed">;
 
 const PROVIDER_STATES = {
   configured: { kind: "configured", requestable: true },
   auto: { kind: "auto", requestable: true },
   off: { kind: "off", requestable: false },
+  removed: { kind: "removed", requestable: false },
 } as const;
 
-/** Request eligibility does not imply a sign-in or enable startup probes. */
-export const providerState = ({ optedIn, enabled }: { readonly optedIn: boolean; readonly enabled?: boolean | undefined }) => {
-  if (enabled === false) return PROVIDER_STATES.off;
-  return optedIn ? PROVIDER_STATES.configured : PROVIDER_STATES.auto;
-};
+export const isRemovedProvider = (id: ProviderId): boolean => PROVIDER_ADMISSION[id] === "removed";
 
-export const PROVIDER_ACTIVATION = {
-  codex: "auto",
-  together: "block",
-  kimi: "auto",
-  gemini: "auto",
-  cursor: "auto",
-  zai: "block",
-} as const satisfies { readonly [K in ProviderId]: "block" | "auto" };
+/** Request eligibility does not imply a sign-in or enable startup probes. */
+export const providerState = (id: ProviderId,
+  { optedIn, enabled }: { readonly optedIn: boolean; readonly enabled?: boolean | undefined },
+) => {
+  if (isRemovedProvider(id)) return PROVIDER_STATES.removed;
+  if (enabled === false) return PROVIDER_STATES.off;
+  if (optedIn) return PROVIDER_STATES.configured;
+  return PROVIDER_ADMISSION[id] === "auto" ? PROVIDER_STATES.auto : PROVIDER_STATES.off;
+};
 
 /** Direct requests and credential probes have separate eligibility rules. */
-export const directProviderState = (config: Config, id: ProviderId) => {
-  if (id === "codex") return PROVIDER_STATES.configured;
-  const settings = config.providers[id];
-  if (PROVIDER_ACTIVATION[id] === "block" && !settings.optedIn) return PROVIDER_STATES.off;
-  return providerState(settings);
-};
+export const directProviderState = (config: Config, id: ProviderId) =>
+  id === "codex" ? PROVIDER_STATES.configured : providerState(id, config.providers[id]);
 
 export const directRequestable = (config: Config, id: ProviderId): boolean => directProviderState(config, id).requestable;
 
@@ -946,18 +939,6 @@ export const kimiCredentialFor = (provider: KimiProviderConfig): Extract<Credent
   requireHttps: true,
 });
 
-export const geminiRuntimeConfigFor = (provider: GeminiProviderConfig): GeminiCredential & Pick<ProviderRuntimeConfig, "displayName" | "active"> => ({
-  displayName: "Gemini",
-  active: provider.optedIn,
-  kind: "native-keychain",
-  baseUrl: provider.baseUrl,
-  defaultHost: GEMINI_DEFAULT_HOST,
-  keychainService: GEMINI_KEYCHAIN_SERVICE,
-  keychainAccount: GEMINI_KEYCHAIN_ACCOUNT,
-  loginCommand: GEMINI_LOGIN_COMMAND,
-  renewal: "none",
-});
-
 /**
  * Total map from ProviderId to its config slice.
  *
@@ -986,7 +967,7 @@ const PROVIDER_CONFIG_ACCESSORS: Readonly<Record<ProviderId, (config: Config) =>
     active: config.providers.kimi.optedIn,
     ...kimiCredentialFor(config.providers.kimi),
   }),
-  gemini: ({ providers: { gemini } }) => geminiRuntimeConfigFor(gemini),
+  gemini: () => ({ displayName: "Gemini", active: false, kind: "removed" }),
   cursor: ({ providers: { cursor } }) => ({
     displayName: "Cursor CLI",
     active: cursor.optedIn,
@@ -1444,26 +1425,27 @@ export interface LoadConfigResult {
   readonly configuredProviders: ReadonlySet<ProviderId>;
 }
 
-/** Inspect raw own properties once. Defaults must not count as user intent. */
-const detectConfiguredProviders = (raw: unknown, file: FileConfig): ReadonlySet<ProviderId> => {
-  const found = new Set<ProviderId>();
-  if (!isPlainObject(raw)) return found;
-  const providers = Object.hasOwn(raw, "providers") ? raw["providers"] : undefined;
-  if (!isPlainObject(providers)) return found;
+/** Inspect raw own properties once. Defaults count neither as user intent nor as ignored keys. */
+const detectConfiguredProviders = (raw: unknown, file: FileConfig) => {
+  const providers = isPlainObject(raw) ? ownObject(raw, "providers") : undefined;
+  const configuredProviders = new Set<ProviderId>();
+  let ignoredGeminiKeys: readonly string[] = [];
   for (const id of PROVIDER_IDS) {
-    if (!Object.hasOwn(providers, id)) continue;
+    const block = ownObject(providers, id);
+    if (block === undefined) continue;
+    if (id === "gemini") ignoredGeminiKeys = Object.keys(block);
     const settings = file.providers[id];
     const enabled = "enabled" in settings ? settings.enabled : undefined;
-    if (providerState({ optedIn: true, enabled }).kind === "configured") found.add(id);
+    if (providerState(id, { optedIn: true, enabled }).kind === "configured") configuredProviders.add(id);
   }
-  return found;
+  return { configuredProviders, ignoredGeminiKeys };
 };
 
 /**
  * Dotted keys that a project `subswitch.config.json` can not set: explicit profiles
  * and routes, model redirects, auth fallbacks, hints, the whole Together block (it selects a paid key and its host),
  * the whole Kimi block (its presence turns on a sign-in route, and it selects the region, the
- * credential file and the hosts), the whole Gemini and Cursor blocks (they control sign-in routes),
+ * credential file and the hosts), the whole Cursor block and the legacy Gemini block,
  * every sign-in address, every key that selects a credential file or folder, and every
  * `allowInsecureBaseUrl` opt-in. Only the user configuration or a
  * file selected with SUBSWITCH_CONFIG sets them, so a file in the current folder can
@@ -1647,7 +1629,7 @@ const AUTH_FALLBACK_SOURCE = {
   "oauth-file": () => true,
   "api-key": () => true,
   "plan-key": () => false,
-  "native-keychain": () => true,
+  removed: () => false,
   "cli-signin": () => true,
 } satisfies CredentialKindTable<boolean>;
 
@@ -1661,7 +1643,7 @@ export const authFallbackSourceErrors = (config: Config): readonly string[] => {
     const resolution = resolveModel(table, name);
     const provider = resolution.kind === "resolved" ? resolution.target.provider
       : resolution.kind === "invalid_qualified" ? resolution.provider : undefined;
-    return provider !== undefined && !authFallbackSourceAllowed(config, provider)
+    return provider !== undefined && !isRemovedProvider(provider) && !authFallbackSourceAllowed(config, provider)
       ? [`authFallbacks entry ${index + 1}: this source can not be an auth fallback source`] : [];
   });
 };
@@ -1813,10 +1795,14 @@ export const loadConfigCandidate = (options: LoadConfigOptions = {}): Result<Loa
   const order = readAuthFallbackOrder(hasAuthFallbacks ? authFallbackText : undefined, parsed.data.authFallbacks);
   if (!order.ok) return err({ kind: "translate", reason: "schema", message: order.error });
 
-  const configuredProviders = detectConfiguredProviders(raw, parsed.data);
+  const { configuredProviders, ignoredGeminiKeys } = detectConfiguredProviders(raw, parsed.data);
   const config = resolveConfig(parsed.data, configuredProviders, order.value);
   return ok({
-    config: rejectedProjectAliases.length === 0 ? config : { ...config, rejectedProjectAliases },
+    config: {
+      ...config,
+      ...(rejectedProjectAliases.length === 0 ? {} : { rejectedProjectAliases }),
+      ...(ignoredGeminiKeys.length === 0 ? {} : { ignoredGeminiKeys }),
+    },
     configPaths: sources.map(source => source.path),
     configPath: !fileFound && loadedGlobal ? loadedGlobal : resolvedPath,
     fileFound: fileFound || loadedGlobal !== undefined,

@@ -167,7 +167,6 @@ export const OPENAI_EVENTS = {
 } as const;
 export const ANTHROPIC_EVENTS = scopedEvents("anthropic");
 export const ZAI_EVENTS = providerEvents("zai");
-export const GEMINI_EVENTS = providerEvents("gemini");
 /**
  * Kimi leg events: the provider table, plus local request and sign-in events.
  * The type pins each added name to the `kimi_` prefix.

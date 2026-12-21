@@ -170,13 +170,14 @@ for (const kind of ["redirect", "fallback hop"] as const) {
     const { post, together, fallback } = await fixture(t, sseHandler(lateToolNames), KEY, {}, {
       modelRedirects: { [source]: hop ? { primary: "anthropic", fallbacks: [entry] } : entry },
     }, "linux", origin);
-    const response = await post({ ...REQUEST, model: source, messages: [
+    const response = await post({ ...REQUEST, model: source, system: "Base instruction", messages: [
       ...REQUEST.messages,
       { role: "assistant", content: [
         { type: "thinking", thinking: "isolation-private-thought", signature: "isolation-private-signature" },
         { type: "redacted_thinking", data: "isolation-private-redacted" },
         { type: "text", text: "isolation-visible-answer" },
       ] },
+      { role: "system", content: [{ type: "text", text: "Later instruction", cache_control: { type: "ephemeral" } }] },
       { role: "user", content: "Continue." },
     ] });
     await response.text();
@@ -194,8 +195,10 @@ for (const kind of ["redirect", "fallback hop"] as const) {
     assert.equal(call.headers.session_id, undefined);
     const wire = call.body.toString();
     const parsed: unknown = JSON.parse(wire);
-    assert.ok(typeof parsed === "object" && parsed !== null && "model" in parsed);
-    assert.equal(parsed.model, MODEL);
+    const body = z.object({ model: z.string(), messages: z.array(z.object({ role: z.string(), content: z.unknown() })) }).parse(parsed);
+    assert.equal(body.model, MODEL);
+    assert.deepEqual(body.messages.filter(({ role }) => role === "system").map(({ content }) => content),
+      ["Base instruction", "Later instruction"]);
     assert.match(wire, /isolation-visible-answer/);
     assert.doesNotMatch(wire, /"(?:thinking|redacted_thinking)"|isolation-private-/);
   });
@@ -283,16 +286,14 @@ it("scrubs the loaded exact key at the shared error renderer", async (t) => {
   assert.equal(JSON.parse(toAnthropicErrorBody("api_error", `A ${KEY} B`)).error.message, "A <redacted> B");
 });
 
-it("keeps the loaded key redacted when every other credential source rotates", async (t) => {
+it("keeps the loaded key redacted when the other active sources rotate", async (t) => {
   const key = "FAKE-TOGETHER-KEY-own-scrub-slot";
   const { post } = await fixture(t, sseHandler(lateToolNames), key);
   assert.equal((await post()).status, 200);
-  // Two new values fill the current and the previous slot of each other source. The key
-  // stays redacted only when the Together reader registers it under its own source.
-  for (const source of PROVIDER_IDS.filter((id) => id !== "together")) {
+  // Two new values fill both slots of each source other than Together.
+  for (const source of PROVIDER_IDS.filter((id) => id !== "together" && id !== "gemini")) {
     for (const rotation of [1, 2]) {
-      const value = `FAKE-OTHER-SOURCE-${source}-rotation-${rotation}`;
-      assert.ok(source === "gemini" ? registerExactCredential(source, value, `${value}-refresh`) : registerExactCredential(source, value));
+      assert.ok(registerExactCredential(source, `FAKE-OTHER-SOURCE-${source}-rotation-${rotation}`));
     }
   }
   assert.equal(JSON.parse(toAnthropicErrorBody("api_error", `A ${key} B`)).error.message, "A <redacted> B");

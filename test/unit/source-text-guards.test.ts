@@ -22,7 +22,9 @@ import { globSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join, dirname } from "node:path";
 import { homedir } from "node:os";
-import { GEMINI_USER_AGENT } from "../../src/gemini-constants.js";
+import { providerState } from "../../src/config.js";
+import { upstreamStatusToAnthropicError } from "../../src/errors.js";
+
 import { PROVIDER_IDS } from "../../src/models.js";
 
 const SRC_DIR = join(dirname(fileURLToPath(import.meta.url)), "../../src");
@@ -271,7 +273,7 @@ describe("source-text guards: live deps factories", () => {
   it("G2: the guard catches each way to define a live factory or a runner outside server.ts", () => {
     const definitions = [
       "export const liveKimiStoreDeps = () => ({",
-      "function liveGeminiDeps() {",
+      "function liveFooDeps() {",
       "export function* liveFooDeps() {",
       "let liveFooDeps;",
       "export { build as liveFooDeps };",
@@ -286,7 +288,7 @@ describe("source-text guards: live deps factories", () => {
     for (const line of runners) {
       assert.deepEqual(liveFactoryViolations("relay-service.ts", line), ["loads node:child_process"]);
       assert.deepEqual(liveFactoryViolations("relay-exec.ts", line), []);
-      assert.notDeepEqual(liveFactoryViolations("gemini-renewal.ts", line), [], `The guard must catch: ${line}`);
+      assert.notDeepEqual(liveFactoryViolations("fixture-renewal.ts", line), [], `The guard must catch: ${line}`);
     }
     assert.notDeepEqual(liveFactoryViolations("doctor.ts", "togetherKeyReader: liveApiKeyReaderDeps().together,"), [],
       "a file that is not a named caller must not call a live factory");
@@ -415,6 +417,8 @@ describe("source-text guards: relay lifecycle", () => {
 describe("source-text guards: model redirects", () => {
   it("G10: each provider leg declares a PROVIDER-ISOLATION test", () => {
     for (const id of PROVIDER_IDS) {
+      if (!providerState(id, { optedIn: true }).requestable) continue;
+
       const file = `integration/${id}-leg.test.ts`;
       assert.match(readFileSync(join(TEST_DIR, file), "utf8"),
         /^\s*(?:it|test)\(\s*["'`]PROVIDER-ISOLATION\b/m,
@@ -565,71 +569,117 @@ it("uses the shared lazy masked prompt and does not name a key or network transp
   assert.match(readSrc("cli.ts"), /prompts: \(\) => makeClackPrompts\(\{ cancelOnEof: true \}\)/);
 });
 
-// G7: wire Gemini's live reader and transport only at the composition root.
-const GEMINI_MODULE = /(?:^|\/)gemini-[^/]+\.ts$/;
-const GEMINI_LIVE_CALL = /\b(?:createKeychainReader\s*\(|(?:globalThis\s*\.\s*)?fetch\s*\(|node:(?:http|https|http2|net|tls)\b)/;
-const KEYCHAIN_MUTATION = /\b(?:add|delete|update)-(?:generic|internet)-password\b/;
-const GEMINI_GRANT = /\bclient[_-]?secret\b|\bgrant[_-]?type\b/i;
+const namesGemini = (text: string): boolean => /gemini/i.test(text);
+const namesCause = (text: string): boolean => /quota|rate[\s_-]*limit/i.test(text);
+const sourceNamesGeminiCause = (file: string, source: string): boolean => {
+  if (namesGemini(file)) return namesCause(source);
+  const namesBoth = (block: string): boolean => namesGemini(block) && namesCause(block);
+  // A message can span lines. Keep separate statements apart from the generic HTTP status map.
+  return source.split(/;[ \t]*\r?\n|\n\s*\n/).some(namesBoth) ||
+    [...source.matchAll(/\/\*[\s\S]*?\*\//g)].some(([comment]) => namesBoth(comment)) ||
+    [...source.matchAll(/(?:^[ \t]*\/\/[^\n]*(?:\n|$))+/gm)].some(([comment]) => namesBoth(comment));
+};
 
-it("G7: only server.ts wires the live Gemini reader and fetch", () => {
-  const source = readSrc(LIVE_FACTORY_HOME);
-  assert.match(source, /export const liveGeminiDeps = /);
-  assert.match(source, /reader: createKeychainReader\(/);
-  assert.match(source, /fetch: liveGeminiFetch/);
-  const files = globSync("**/*.ts", { cwd: SRC_DIR }).filter((file) => GEMINI_MODULE.test(file));
-  assert.ok(files.includes("gemini-auth.ts") && files.includes("gemini-handler.ts"));
-  for (const file of files) {
-    assert.doesNotMatch(readSrc(file), GEMINI_LIVE_CALL, `Inject the Gemini reader and transport in ${file}`);
+const docsNameGeminiCause = (text: string): boolean => {
+  let geminiLevel: number | undefined;
+  for (const section of text.split(/(?=^#{1,6}[ \t]+)/m)) {
+    const heading = /^(#{1,6})[ \t]+([^\n]*)/.exec(section);
+    const level = heading?.[1]?.length;
+    if (level !== undefined) {
+      if (geminiLevel !== undefined && level <= geminiLevel) geminiLevel = undefined;
+      if (geminiLevel === undefined && namesGemini(heading?.[2] ?? "")) geminiLevel = level;
+    }
+    if (geminiLevel !== undefined && namesCause(section)) return true;
+    if (section.split(/\n\s*\n/).some(block => namesGemini(block) && namesCause(block))) return true;
   }
-  for (const text of ['createKeychainReader(deps)', 'fetch(url)', 'globalThis.fetch(url)', 'import https from "node:https"']) {
-    assert.match(text, GEMINI_LIVE_CALL);
-  }
-});
+  return false;
+};
 
-it("G7: Gemini source has no Keychain mutations, client secrets or refresh grants", () => {
-  const files = globSync("**/*.ts", { cwd: SRC_DIR }).filter((file) => GEMINI_MODULE.test(file));
-  assert.ok(files.includes("gemini-auth.ts"));
-  for (const file of [...files, "keychain-read.ts"]) {
-    assert.doesNotMatch(readSrc(file), KEYCHAIN_MUTATION, file);
-    assert.doesNotMatch(readSrc(file), GEMINI_GRANT, file);
-  }
-  for (const verb of ["add", "delete", "update"]) assert.match(`${verb}-generic-password`, KEYCHAIN_MUTATION);
-  assert.match('client_secret: "fixture"', GEMINI_GRANT);
-  assert.match('grant_type: "refresh_token"', GEMINI_GRANT);
-  assert.doesNotMatch("refresh_token: z.string()", GEMINI_GRANT);
-});
+const geminiErrorTable = (text: string): boolean => /\b(?:gemini-errors|GEMINI_ERRORS)\b/i.test(text);
+const removedGeminiPatterns: ReadonlyArray<readonly [RegExp, string]> = [
+  [/antigravity\/cli/i, 'const identity = "antigravity/cli/1.5";'],
+  [/\bGEMINI_USER_AGENT\b/, 'const GEMINI_USER_AGENT = "old-identity";'],
+  [/\bGEMINI_KEYCHAIN_/, 'const GEMINI_KEYCHAIN_SERVICE = "legacy-service";'],
+  [/(?:\b\w*service\s*[:=]|["'`]-s["'`]\s*,)\s*["'`]gemini["'`]/i, 'const item = { service: "gemini" };'],
+  [/["'`]antigravity["'`]/i, 'const account = "antigravity";'],
+];
+const removedGeminiIdentity = (text: string): string[] =>
+  removedGeminiPatterns.filter(([pattern]) => pattern.test(text)).map(([pattern]) => pattern.source);
 
-it("uses the User-Agent from the agy 1.5.20 capture", () => {
-  assert.equal(GEMINI_USER_AGENT,
-    "antigravity/cli/1.5.20 (aidev_client; os_type=darwin; arch=arm64; cl=1031873201; auth_method=consumer)");
-});
+const geminiTermsSentence = (text: string): boolean => text.includes("Google's terms do not allow third-party tools");
 
-it("TP-98: source files and current docs omit the Gemini terms sentence", () => {
-  const prefix = "Google's terms do not allow third-party tools";
-  const files = globSync([
-    "{src,e2e,scripts}/**/*.{ts,mts,cts,js,mjs,cjs,sh}",
-    "*.md", "{docs,e2e,.github,.devflow/features,.release,.claude}/**/*.md",
-  ], { cwd: REPO_DIR });
-  assert.ok(files.includes("src/gemini-constants.ts") && files.includes("README.md"));
-  assert.deepEqual(files.filter((file) => {
-    const text = readRepo(file);
-    const currentText = file === "CHANGELOG.md" ? text.split(/^## \[\d/m, 1)[0] ?? "" : text;
-    return currentText.includes(prefix);
-  }), []);
-});
+describe("source-text guards: removed Gemini route", () => {
+  const files = globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: SRC_DIR });
 
-it("TP-98: the README Gemini section states what data goes to Google", () => {
-  const section = readRepo("README.md").split("\n## Gemini (agy sign-in)\n")[1]?.split("\n## ")[0] ?? "";
-  assert.ok(section.split("\n").includes(
-    "Each Gemini request sends the conversation to Google: the system prompt, the messages, the tool definitions and the tool results. Google's terms and data policies apply to this data.",
-  ));
+  it("TP-15: source Gemini text does not name a quota or rate limit cause", () => {
+    assert.ok(files.includes("gemini-models.ts"));
+    assert.deepEqual(files.filter(file => sourceNamesGeminiCause(file, readSrc(file))), []);
+  });
+
+  it("TP-15: current Gemini docs do not name a quota or rate limit cause", () => {
+    const docs = ["README.md", "e2e/gates/README.md"];
+    assert.deepEqual(docs.filter(file => docsNameGeminiCause(readRepo(file))), []);
+  });
+
+  it("TP-15 control: catches cause words in source blocks and Gemini doc sections", () => {
+    for (const cause of ["quota", "rate limit", "rate_limit_error", "rate-limit"]) {
+      assert.equal(sourceNamesGeminiCause("gemini-old.ts", `const reason = "${cause}";`), true, cause);
+      assert.equal(sourceNamesGeminiCause("routing.ts", `/* Gemini\n * ${cause}\n */`), true, cause);
+      assert.equal(sourceNamesGeminiCause("routing.ts", `// Gemini\n// ${cause}`), true, cause);
+      assert.equal(sourceNamesGeminiCause("routing.ts", `const reason = "Gemini ${cause}";`), true, cause);
+      assert.equal(sourceNamesGeminiCause("routing.ts", `const GEMINI_REASON =\n  "${cause}";`), true, cause);
+      assert.equal(sourceNamesGeminiCause("routing.ts", `// Gemini;\n// ${cause}\nconst id = 1;`), true, cause);
+      assert.equal(docsNameGeminiCause(`## Gemini\n\n### Details\n\nThis was a ${cause}.`), true, cause);
+      assert.equal(docsNameGeminiCause(`## Providers\n\nGemini\nreturned a ${cause}.`), true, cause);
+    }
+    assert.equal(sourceNamesGeminiCause("routing.ts", "const GEMINI_QUOTA_ERROR = 429;"), true);
+    assert.equal(docsNameGeminiCause("## Gemini\n\nRemoved.\n\n## Claude\n\nThis was a rate limit."), false);
+  });
+
+  it("TP-16: the generic 429 mapping stays and the Gemini error table is absent", () => {
+    assert.deepEqual(upstreamStatusToAnthropicError(429), { status: 429, type: "rate_limit_error" });
+    assert.equal(sourceNamesGeminiCause("errors.ts", readSrc("errors.ts")), false);
+    assert.deepEqual(files.filter(file => geminiErrorTable(file) || geminiErrorTable(readSrc(file))), []);
+  });
+
+  it("TP-16 control: catches the old Gemini error table name", () => {
+    assert.equal(geminiErrorTable("routing/gemini-errors.ts"), true);
+    assert.equal(geminiErrorTable("const GEMINI_ERRORS = {};"), true);
+  });
+
+  it("TP-17: source omits the old Gemini identity and Keychain names", () => {
+    for (const file of files) assert.deepEqual(removedGeminiIdentity(readSrc(file)), [], file);
+  });
+
+  it("TP-17 control: catches each old Gemini identity and Keychain name", () => {
+    for (const [pattern, sample] of removedGeminiPatterns) {
+      assert.deepEqual(removedGeminiIdentity(sample), [pattern.source], sample);
+    }
+  });
+
+  it("TP-98: source files and current docs omit the Gemini terms sentence", () => {
+    const currentFiles = globSync([
+      "{src,e2e,scripts}/**/*.{ts,mts,cts,js,mjs,cjs,sh}",
+      "*.md", "{docs,e2e,.github,.devflow/features,.release,.claude}/**/*.md",
+    ], { cwd: REPO_DIR });
+    assert.ok(currentFiles.includes("src/gemini-models.ts") && currentFiles.includes("README.md"));
+    assert.deepEqual(currentFiles.filter(file => {
+      const text = readRepo(file);
+      const currentText = file === "CHANGELOG.md" ? text.split(/^## \[\d/m, 1)[0] ?? "" : text;
+      return geminiTermsSentence(currentText);
+    }), []);
+  });
+
+  it("TP-98 control: catches the removed Gemini terms sentence", () => {
+    assert.equal(geminiTermsSentence("Note: Google's terms do not allow third-party tools to use this sign-in."), true);
+  });
 });
 
 // G5: only the Cursor native child receives the loopback URL and in-memory admission value.
 const REPO_DIR = join(SRC_DIR, "..");
-const LIVE_CHECKS = ["e2e/gates/kimi-live-check.ts", "e2e/gates/gemini-live-check.ts", "e2e/gates/cursor-live-check.ts",
+const LIVE_CHECKS = ["e2e/gates/kimi-live-check.ts", "e2e/gates/cursor-live-check.ts",
   "e2e/gates/zai-live-check.ts", "e2e/gates/live-check-shared.ts"];
-const LIVE_CHECK_FILES = ["e2e/gates/kimi-live-*", "e2e/gates/gemini-live-*", "e2e/gates/cursor-live-*",
+const LIVE_CHECK_FILES = ["e2e/gates/kimi-live-*", "e2e/gates/cursor-live-*",
   "e2e/gates/zai-live-*", "e2e/gates/live-check-shared.ts"];
 const CLIENT_VARIABLE = /\b(?:ANTHROPIC_BASE_URL|CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)\b/;
 /** An object key, a property or index assignment, or a shell prefix that sets one of these variables. */
@@ -653,7 +703,7 @@ describe("source-text guards: live checks", () => {
   it("G5: only the Cursor native child gets a loopback URL and its admission value", () => {
     const cursor = "e2e/gates/cursor-live-check.ts";
     const files = globSync(LIVE_CHECK_FILES, { cwd: REPO_DIR });
-    for (const file of [...LIVE_CHECKS, "e2e/gates/kimi-live-fake-client.mjs", "e2e/gates/gemini-live-fake-client.ts",
+    for (const file of [...LIVE_CHECKS, "e2e/gates/kimi-live-fake-client.mjs",
       "e2e/gates/cursor-live-fake-client.ts"]) {
       assert.ok(files.includes(file), `The search must find ${file}`);
     }

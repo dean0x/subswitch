@@ -12,7 +12,6 @@ import { ok } from "../../src/result.js";
 import type { ProviderDeps } from "../../src/server.js";
 import { TOGETHER_API_KEY_ENV } from "../../src/together-auth.js";
 import { assistant, init, result, thinking } from "../fixtures/cursor-events.js";
-import { geminiCandidate, startGeminiFake } from "../fixtures/gemini.js";
 import { messageFrames, nativeEvents } from "../fixtures/native-messages.js";
 import { chatChunk, chatSse } from "../helpers/chat-sse.js";
 import { signedInProcess } from "../helpers/cursor-fake-agent.js";
@@ -84,13 +83,6 @@ const together = async (t: TestContext): Promise<LegFixture> => {
   } };
 };
 
-const gemini = async (t: TestContext): Promise<LegFixture> => {
-  const fake = await startGeminiFake(t, sseHandler(geminiCandidate([
-    { text: THOUGHT, thought: true, thoughtSignature: SIGNATURE }, { text: TEXT },
-  ], "STOP")));
-  return { model: "gemini-4-hydrogen-high", providers: { gemini: {} }, providerDeps: { gemini: fake.deps } };
-};
-
 const cursor = async (t: TestContext): Promise<LegFixture> => {
   const root = await privateFolder(t);
   const stateDir = join(root, "state");
@@ -149,7 +141,7 @@ const assertAggregate = async (response: Response) => {
   for (const block of message.content) assertNoThinking(block.type);
 };
 
-for (const [leg, start] of Object.entries({ codex, kimi, together, gemini, cursor })) {
+for (const [leg, start] of Object.entries({ codex, kimi, together, cursor })) {
   for (const stream of [true, false]) {
     test(`${leg} keeps reasoning out of the ${stream ? "stream" : "aggregate"} Messages reply`, async t => {
       const { model, providers, providerDeps } = await start(t);

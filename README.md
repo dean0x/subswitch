@@ -26,8 +26,6 @@ permissions, and execution loop.
   does not route to Together. See [Together AI (paid API key)](#together-ai-paid-api-key).
 - **Claude Code → Kimi Code:** A Kimi request uses your Kimi CLI sign-in.
   The global region does not need a config block. See [Kimi Code](#kimi-code-kimi-cli-sign-in).
-- **Claude Code → Gemini:** A Gemini request uses your `agy` sign-in on macOS. No config block is required.
-  See [Gemini (agy sign-in)](#gemini-agy-sign-in).
 - **Claude Code → Cursor CLI:** A Cursor request uses your Cursor CLI sign-in. No config block is required.
   Paid models need explicit opt-in and can incur charges. See [Cursor (CLI)](#cursor-cli).
 - **Claude Code → Z.ai:** Select a qualified `zai:` model after you opt in.
@@ -46,7 +44,6 @@ settings and client binaries are not patched or downgraded.
 Claude Code ──► SubSwitch ──► OpenAI for selected OpenAI models
                          ├─► Together for together: models (your paid key)
                          ├─► Kimi for Kimi models
-                         ├─► Gemini for Gemini models
                          ├─► Cursor CLI for cursor: models
                          ├─► Z.ai for zai: models (opt-in)
                          └─► Anthropic for other requests
@@ -100,8 +97,10 @@ Check the file rules with `subswitch doctor`. Wait at least 1 s after the write.
   Redirects ignore config aliases. An explicit route name or another Claude model cannot be a target.
   A `cursor:` model cannot be a target.
   Kimi needs a `providers.kimi` block. The relay refuses an invalid active rule at startup.
+- An enabled redirect to a removed Gemini model loads as a dead rule. It does not match requests.
+  The banner and `doctor` mark the rule as dead. A disabled rule stays off.
 - The health reply includes `modelRedirects` only if the relay has rules.
-  This list includes disabled rules.
+  This list includes disabled and dead rules.
 - **Paid use requires opt-in.** Direct requests require a `providers.together` block. Use `together:<model-id>` for an unregistered model.
   If a rule to a paid target has `"metered": true`, requests for the rule's Claude source model can incur charges.
   See [Together spend](#together-spend).
@@ -137,7 +136,8 @@ List one to three distinct `provider:model` entries in order. Use exact model ID
 For an enabled rule, the relay resolves each entry at startup and on reload. Two entries cannot resolve to the same target.
 Replace `ORG/MODEL` with the exact model ID from Together.
 For each paid entry, set its own `"metered": true`. Do not set `metered` on the rule.
-Kimi requires `providers.kimi`. The relay refuses Anthropic, Cursor, and Gemini as fallback targets.
+Kimi requires `providers.kimi`. The relay refuses Anthropic and Cursor as fallback targets.
+An enabled rule with a removed Gemini fallback stops load with `target route was removed`.
 Set `"enabled": false` to stop fallbacks for this rule.
 
 **Triggers.** The default is `["limit"]`. Set `triggers` on a `primary` rule to opt in to other Anthropic replies.
@@ -266,14 +266,14 @@ An older relay refuses a config file with this key.
 - The relay checks up to 64 entries in file order. The one-based position counts all entries, even ignored entries.
   A repeated source key rejects the config, even if one spelling uses JSON escapes.
 - The relay ignores an entry if the source does not resolve, its provider is off, or the Claude model is not valid.
-  A Gemini, Kimi or Cursor source does not need a provider block. An explicit off setting excludes the source.
+  A Kimi or Cursor source does not need a provider block. An explicit off setting excludes the source.
   Together needs its block for direct requests and for this table.
   Z.ai cannot be a source. A `zai:` entry fails config load.
+  A request for a removed Gemini model gets the removal reply, not a switch to Claude.
 
 | Provider | When the relay can switch to Claude |
 | --- | --- |
 | Codex, Kimi, Together | A final model call returns HTTP 401. |
-| Gemini | A model call returns HTTP 401 and the same sign-in is refused, or the replacement also gets HTTP 401. |
 | Cursor | The relay does not switch on a Cursor failure. |
 
 A missing or expired sign-in returns the provider's sign-in instructions. It does not cause a switch.
@@ -284,12 +284,9 @@ Run the command for your provider in your own terminal:
 | Codex | `codex login` |
 | Kimi (global) | `kimi login` |
 | Kimi (mainland China) | `kimi login --region mainland-cn` |
-| Gemini | `agy` |
 | Cursor | `agent login` |
 
 After you sign in again, retry the request. The next request can use the new sign-in without a relay restart.
-For Gemini, a persistent Keychain refusal or account block still requires a new relay process.
-[Stop and start the relay](#stop-a-relay) if it already runs this version.
 An HTTP 401 from a setup call or a token service does not qualify.
 An HTTP 403 from the model call does not cause a switch. The relay never switches after it starts the client reply.
 Only complete Claude Code `/v1/messages` requests within `limits.maxBufferedBodyBytes` can switch.
@@ -501,7 +498,7 @@ The Z.ai row reports `not_checked` unless the route is on. It checks only the en
 | Row field | Meaning |
 |-----------|---------|
 | `id` | Provider ID. |
-| `enabled` | Always `true` for Codex. For other providers, `true` only if their block is in the config file and not explicitly off. This field does not determine whether an auto provider can serve a direct request. |
+| `enabled` | Always `true` for Codex and `false` for Gemini. For other providers, `true` only if their block is in the config file and not explicitly off. This field does not determine whether an auto provider can serve a direct request. |
 | `state` | Result of the local check. See the states below. |
 | `expiresAt` | Access-token expiry in UTC, or `null`. It can be in the past even when the state is `signed_in`. |
 | `renewable` | Whether the local sign-in record has data for a renewal. |
@@ -513,19 +510,20 @@ The Z.ai row reports `not_checked` unless the route is on. It checks only the en
 | `expired` | The Kimi sign-in file marks the sign-in as ended. |
 | `unknown` | The command could not determine the sign-in state. |
 | `not_checked` | The command did not check the provider's sign-in store. |
+| `removed` | The Gemini route is not available. The command makes no Gemini check. |
 
 `doctor --json` reads and parses the Kimi sign-in file through the Kimi store, even without a Kimi block.
 It takes no Kimi lock, writes no file, does not renew the sign-in and prints no tokens.
 
-Gemini and Cursor get presence checks even without their blocks.
-On macOS, the command queries only Keychain item attributes for these two providers. It does not read their secrets.
+The command checks for a Cursor sign-in even without a Cursor block.
+On macOS, the command queries only Keychain item attributes for Cursor. It does not read the item value.
 For Cursor, it can also use one `lstat` to check for a regular sign-in file. It does not open the file.
 The text doctor uses `cursor-agent status` for a configured Cursor provider. The JSON doctor never runs the Cursor CLI.
 The two views use different evidence and can report different states.
 The Gemini and Cursor JSON rows always have `expiresAt: null` and `renewable: false`.
 Cursor `signed_out` can also mean that Cursor moved its sign-in store. Subswitch never turns a provider off because of a row state.
 
-In a test on macOS 27.2.1 with a locked keychain, the Gemini and Cursor checks showed no dialog and still gave a result.
+In a test on macOS 27.2.1 with a locked keychain, the Cursor check showed no dialog and still gave a result.
 A locked keychain can still give `signed_in` because the lookup checks only if the item exists.
 This result is not a macOS guarantee.
 
@@ -949,12 +947,12 @@ simulated Kimi servers. See [Kimi models](#kimi-models) for the live check resul
 3. Set a Claude Code subagent to a Kimi model. For example, use `model: kimi`.
 
 Text `subswitch doctor` checks the Kimi sign-in only with an enabled block.
-Health reports `configured: false` for Kimi, Gemini and Cursor in auto mode or when the route is off.
+Health reports `configured: false` for Kimi and Cursor in auto mode or when the route is off.
 For an enabled Kimi block, health checks if the sign-in file exists.
-The serve banner shows `(auto)` for Kimi, Gemini and Cursor without a provider block.
+The serve banner shows `(auto)` for Kimi and Cursor without a provider block.
 It shows `(not turned on)` for `enabled: false`. With an enabled block, it shows the host or `Cursor CLI`.
 The Cursor count shows the compiled model versions that the current policy permits.
-If a Claude Code agent selects Gemini, Kimi or Cursor with no provider block, text `doctor` shows an `agent model:` info row.
+If a Claude Code agent selects Kimi or Cursor with no provider block, text `doctor` shows an `agent model:` info row.
 This row identifies the provider in auto mode. It does not check the sign-in or cause `doctor` to fail.
 
 ### Kimi sign-in
@@ -1105,64 +1103,17 @@ Live mode refuses CI and requires a terminal and consent to the limits.
 It sends at most six requests with up to 256 output tokens each, with no retries.
 The check uses its own config and client folder. It tests the Messages protocol, not a native Claude Code session.
 
-## Gemini (agy sign-in)
+## Removed Gemini route
 
-The Gemini route is for Claude Code on macOS only. It does not work with the Codex client.
-The agy 1.5.20 capture showed the bootstrap request, the project field, the User-Agent, and the generate request and stream fields.
-The capture showed live generation in agy only for `gemini-4-hydrogen-high`. It did not use Subswitch.
+The Gemini sign-in route is removed. It is not available in auto mode or with a provider block.
+The relay returns HTTP 400 with a removal message for these model names:
+`gemini:` names, registered bare Gemini IDs, and the short names `hydrogen`, `neon` and `carbon`.
+Legacy aliases that resolve to Gemini also get this reply. Select a supported model instead.
 
-On 2026-11-29, a live check through Subswitch verified the `loadCodeAssist` bootstrap and one streamed reply on `gemini-4-hydrogen-low`.
-Only a check with the real Claude Code client and a fake Google server verified a subagent turn with a `Read` tool round trip.
-A live subagent check stopped on the Google free-tier quota.
-The code maps a Gemini quota reply with `RESOURCE_EXHAUSTED` from a generate request to HTTP 429 `rate_limit_error` for Claude Code.
-The fixed text is “Gemini has no quota for this request. Retry later.”
-
-See the [Gemini check guide](e2e/gates/README.md#gemini-live-check) for the dry run and the capped live check.
-The codec refuses images, unsupported system content and tool results marked as errors.
-
-The [Antigravity models docs](https://antigravity.google/docs/models/) list model access by plan.
-Use the `gemini:` prefix to select one of these IDs explicitly.
-
-| Plan | Model IDs |
-| --- | --- |
-| Antigravity Free | `gemini-4-hydrogen-low`, `gemini-4-hydrogen-medium`, `gemini-4-hydrogen-high`, `gemini-4-hydrogen-xhigh` |
-| Paid Google AI plan | `gemini-4-neon-high`, `gemini-4-neon-xhigh`, `gemini-4-carbon-low`, `gemini-4-carbon-medium`, `gemini-4-carbon-high` |
-
-| Short name | Model ID |
-| --- | --- |
-| `hydrogen` | `gemini-4-hydrogen` |
-| `neon` | `gemini-4-neon` |
-| `carbon` | `gemini-4-carbon` |
-
-Each Gemini request sends the conversation to Google: the system prompt, the messages, the tool definitions and the tool results. Google's terms and data policies apply to this data.
-Subswitch is a third-party client, not the `agy` CLI. Review the [Google Antigravity terms](https://antigravity.google/terms) before you use the sign-in this way.
-
-Each short name selects an effort-free tier ID. The relay sends the tier's `-high` ID by default.
-Use `output_config.effort` to select one of the efforts in the plan table.
-For an unsupported effort, the relay uses `high` and logs the dropped effort.
-An exact ID with an effort suffix still sends that ID and ignores the request effort.
-Neon and Carbon require a paid Google AI plan. The route does not map the Claude token budget.
-These short names do not name the vendor. They select Gemini even when Gemini is off.
-
-The live check for these short names did not pass on 2026-12-06.
-The first run stopped on a quota refusal for Hydrogen. In the second run, Neon got a 5xx reply, then the gate stopped at its cost limit.
-Neither run sent a Carbon request. The group did not complete.
-
-The `providers.gemini` block loads only from the user configuration or the file that `SUBSWITCH_CONFIG` names.
-Without a block, Gemini uses auto mode. A valid Gemini request checks for your `agy` sign-in before it goes to Google.
-Start, health, text `doctor`, `models` and other requests do not check the sign-in in auto mode.
-Set `providers.gemini.enabled: false` to turn Gemini off. An empty block or `enabled: true` sets up Gemini explicitly.
-
-Subswitch uses the macOS `security` command to read the `agy` sign-in from Keychain.
-Subswitch does not write to Keychain or run `agy`. It does not read a sign-in file.
-If the Keychain dialog names `security` for this read, choose **Allow**. A dialog may not appear.
-**Always Allow** gives the `security` command future access to the item without a prompt.
-Other programs that run `security` as your user can then also read the item.
-
-Run one `subswitch serve` process for many sessions. This lets the sessions share the sign-in reads.
-If the sign-in is absent or expired, run `agy`. The next Gemini request checks for the new sign-in without a restart.
-A config reload does not clear a Gemini account block, a persistent Keychain refusal, or the record of recent sign-in refusals.
-This also applies if you turn Gemini off and on again. An account block or persistent Keychain refusal stays until the relay process exits.
+An existing `providers.gemini` block still loads. The serve banner and text `doctor` show the route as removed.
+Each also lists the keys you set as ignored. Health and the model reports mark Gemini as removed.
+If an agent names a removed Gemini model, text `doctor` reports that pin as a failure.
+See [Model redirect](#model-redirect) for the effects on existing rules.
 
 ## Cursor (CLI)
 
@@ -1195,8 +1146,7 @@ for the scope of the check.
 - Use `composer` or `grok` to select a Cursor family. `composer` selects Composer 2.5.
   `grok` selects Grok 4.7 and defaults to `high`. Existing bare aliases keep priority.
   Use `cursor:composer` or `cursor:grok` to select Cursor directly.
-- Bare `astra` goes to Codex. Bare `carbon` and `neon` go to Gemini.
-  To select those models through Cursor, use a qualified version such as `cursor:gpt-6.3-astra`.
+- Bare `astra` goes to Codex. To select a Cursor model, use a qualified name such as `cursor:gpt-6.3-astra`.
   Bare `opus`, `sonnet`, `haiku`, `fable`, `best`, `inherit` and `claude-*` go to Anthropic.
   These routes do not change when you turn a provider off.
 - Use `cursor:` before a Cursor version or exact CLI ID. Names are case-sensitive.
@@ -1527,8 +1477,9 @@ These two effort sets are not live-verified.
 Optional configuration goes in the user config or in a project `subswitch.config.json`
 (gitignored). See [`subswitch.config.example.json`](subswitch.config.example.json) for
 examples and defaults. Some keys load only from the user config or an explicit file.
-Without a provider block, Gemini, Kimi (global), and Cursor use auto mode for direct requests.
+Without a provider block, Kimi (global) and Cursor use auto mode for direct requests.
 An empty block or `enabled: true` configures the provider explicitly. Remove the block to return to auto mode.
+See [Removed Gemini route](#removed-gemini-route) for old `providers.gemini` blocks.
 Set `enabled: false` in the provider's block to turn it off. Older relays reject these new keys and `providers.cursor.aliases`.
 
 The config file is located by the following precedence (highest wins):
@@ -1597,7 +1548,7 @@ to run on the raw file first and why a refusal to start is the better failure.
 The **built-in model registry** includes nine active Codex IDs:
 `gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6-astra`, `gpt-6-sol`,
 `gpt-6-luna` and `gpt-5.6-luna`. It also includes the [Kimi models](#kimi-models),
-the [Gemini tiers and pins](#gemini-agy-sign-in), the [Together models](#together-models),
+the [Together models](#together-models),
 and the qualified [Z.ai models](#zai-glm-coding-plan).
 Routing follows the registry so a new model becomes available on upgrade with no config edit.
 An undeclared, non-reserved model ID that has no other route goes to Anthropic unchanged.
@@ -1618,7 +1569,6 @@ The proxy does not poll provider catalogs or guess future model IDs at startup.
 With default routing, each bare name selects its target in the table.
 A configured alias of the same name wins over a bare family. Exact model IDs stay pinned.
 The relay logs `alias_shadowed` when an exact ID takes precedence over an alias or an existing alias takes precedence over a bare Cursor family.
-If a Gemini alias targets an ID from another provider's registry, the alias stays on Gemini and the relay logs `alias_shadowed`.
 These collisions do not invalidate alias declarations. A bare Cursor family does not change an existing alias route.
 
 The Codex rows other than `astra` and `terra`, and the Claude rows, match the
@@ -1632,9 +1582,6 @@ The Codex rows other than `astra` and `terra`, and the Claude rows, match the
 | Claude Code | `terra` | `gpt-6.1-terra` |
 | Claude Code | `kimi` | `k3.1-pro` |
 | Claude Code | `kimi-highspeed` | `k3.1-pro-highspeed` |
-| Claude Code | `hydrogen` | `gemini-4-hydrogen-high` |
-| Claude Code | `neon` | `gemini-4-neon-high` |
-| Claude Code | `carbon` | `gemini-4-carbon-high` |
 | Codex (Claude routing enabled) | `sonnet` | `claude-sonnet-5-5` |
 | Codex (Claude routing enabled) | `opus` | `claude-opus-5-5` |
 | Codex (Claude routing enabled) | `fable` | `claude-fable-5-2` |
@@ -1688,7 +1635,7 @@ It does not replace the missing source with defaults.
 | `modelRedirects`, `authFallbacks`, `hints.notEnabled` | Claude Code model rules, sign-in fallbacks and provider-off hints |
 | `providers.codex.aliases` | Codex model aliases on the Claude Code path |
 | `providers.together` | Removal turns off direct requests and Together sources in `authFallbacks`. An explicit metered redirect still applies. |
-| `providers.kimi`, `providers.gemini` | Provider settings for Kimi and Gemini |
+| `providers.kimi` | Provider settings for Kimi |
 | `providers.cursor` mode, `aliases`, `allowPaidModels` and `maxRunOutputTokens` | See [Cursor configuration](#cursor-configuration) |
 | `limits.maxBufferedBodyBytes` | Claude Code requests |
 
@@ -1731,9 +1678,9 @@ All keys and their defaults:
 | `port` | `4141` | Port the proxy listens on |
 | `logLevel` | `"info"` | Log verbosity: `debug`, `info`, `warn`, or `error` |
 | `modelRedirects` | `{}` | Up to 16 exact Claude Code source names. Use `target` or `primary: "anthropic"` with `fallbacks`. A named source also needs `claudeModel`. The `enabled` field defaults to `true`. See [Model redirect](#model-redirect). |
-| `providers.gemini.enabled` | auto without a block | `false` turns Gemini off. `true` or an empty Gemini block sets up Gemini explicitly. |
+| `providers.gemini` | not set | Accepted for compatibility. No key can enable the route. |
 | `authFallbacks` | `{}` | Up to 64 exact request model names. Each entry specifies a `claudeModel`. Use the user config or `SUBSWITCH_CONFIG`. See [Switch to Claude when a provider sign-in fails](#switch-to-claude-when-a-provider-sign-in-fails). |
-| `hints.notEnabled` | not set | Text after the first sentence of a Kimi, Gemini or Cursor reply when that provider is off. |
+| `hints.notEnabled` | not set | Text after the first sentence of a Together, Kimi or Cursor reply when that provider is off. The removed Gemini route ignores this hint. |
 | `anthropic.baseUrl` | `"https://api.anthropic.com"` | Anthropic passthrough base URL |
 | `anthropic.connectTimeoutMs` | `10000` (10 s) | **Anthropic leg only** — DNS resolution and TCP connection establishment timeout (see note below) |
 | `anthropic.maxUpstreamSockets` | `256` | **Anthropic leg only** — max sockets in the keep-alive pool (see note below) |
@@ -1914,7 +1861,7 @@ subswitch models --json | jq .models[].id
     { "id": "codex", "displayName": "Codex", "routing": "registry" },
     { "id": "together", "displayName": "Together", "routing": "registry" },
     { "id": "kimi", "displayName": "Kimi", "routing": "registry" },
-    { "id": "gemini", "displayName": "Gemini", "routing": "registry" },
+    { "id": "gemini", "displayName": "Gemini", "routing": "registry", "state": "removed" },
     { "id": "cursor", "displayName": "Cursor CLI", "routing": "registry" }
   ],
   "models": [
@@ -1980,6 +1927,7 @@ subswitch models --json | jq .models[].id
   (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). Absence means the
   full backend set applies. Every GPT-6 entry declares `low`, `medium`, `high`, `xhigh`, `max`.
 - Schema 1 `providers[].id` uses `anthropic`, `codex`, `together`, `kimi`, `gemini`, and `cursor`.
+  The Gemini provider has `state: "removed"`. Its models have `routable: false`.
   `fallbackProvider: "anthropic"` names the default passthrough destination. It has no entries in `models`.
   For Z.ai, use `subswitch models --json --schema-version 4`. Schemas 1 and 2 omit Z.ai.
 - `aliases[].source` is `"derived"` for family aliases from the registry, or
@@ -1996,14 +1944,15 @@ The array has one row per rule, in config key order. If there are no rules, it i
 | `claudeModel` | The Claude catalog ID for a named rule, even if the rule is off. Other rules report `null`. |
 | `enabled` | The rule's boolean flag. The default is `true`. |
 | `triggers` | The trigger list for a `primary` rule, in config order. The default is `["limit"]`. A `target` rule reports `[]`. |
-| `targets` | One resolved target for `target`, or resolved fallbacks in config order for `primary`. Each entry has only `provider`, `id` (the resolved model ID), and `metered` (a boolean). An invalid rule has `[]`. |
-| `status` and `reason` | A valid rule has `"on"` / `"ok"` if enabled, or `"off"` / `"disabled"` if disabled. An invalid rule has `"invalid"` and one of the codes below. |
+| `targets` | One resolved target for `target`, or resolved fallbacks in config order for `primary`. Each entry has only `provider`, `id` (the resolved model ID), and `metered` (a boolean). Dead and invalid rules have `[]`. A disabled rule with a removed target also has `[]`. |
+| `status` and `reason` | A valid rule has `"on"` / `"ok"` if enabled, or `"off"` / `"disabled"` if disabled. An enabled `target` rule to a removed route has `"dead"` / `"route_removed"`. An invalid rule has `"invalid"` and one of the codes below. |
 
 | Invalid `reason` | Meaning |
 | --- | --- |
 | `target_unqualified` | The target does not use a known `provider:model` qualifier. |
 | `target_unresolved` | The target does not resolve to a model. |
 | `target_provider_mismatch` | The target resolves to a different provider. |
+| `target_removed` | An enabled `primary` rule names a removed route as a fallback. |
 | `provider_inactive` | The target provider is inactive. |
 | `fallback_unsupported` | The target does not support fallback. |
 | `redirect_unsupported` | The target provider does not accept redirects. |
@@ -2055,7 +2004,8 @@ subswitch models --json --schema-version 4
 Schema 4 accepts only the Claude Code client, which is the default. It returns one compact JSON line from the compiled catalog and local config.
 It does not read sign-in data, start Cursor, or make network calls. Schemas 1 to 3 keep their formats.
 
-- `providers` lists the qualifiers and config enablement. Gemini, Kimi, and Cursor show `enabled: true` in auto mode.
+- `providers` lists the qualifiers and config enablement. Kimi and Cursor show `enabled: true` in auto mode.
+  Gemini shows `enabled: false` and `state: "removed"`. Its rows have `picker: false`.
   Cursor also reports `allowPaidModels`.
 - `families` includes family winners and models without a family, including all six Together models.
   `modelLine` is the name to put on a Claude Code `model:` line for a picker entry.

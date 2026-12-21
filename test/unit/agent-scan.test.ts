@@ -178,21 +178,29 @@ describe("checkAgentModels", () => {
     ]);
   });
 
+  for (const model of ["gemini:carbon", "gemini:no-such-model", "gemini-4-neon", "neon", "legacy"]) {
+    it(`reports the removed route for a pin to ${model}`, () => {
+      const { table } = buildRoutingTable(MODEL_REGISTRY, { ...emptyAliases(), gemini: { legacy: "gemini-4-neon" } });
+      const files = [{ path: "/agent.md", text: `---\nmodel: ${model}\n---\n` }];
+      assert.deepEqual(checkAgentModels(files, table, noConfiguredProviders, false), [
+        { file: "/agent.md", model, kind: "provider_removed", severity: "fail" },
+      ]);
+    });
+  }
+
   it("reports auto provider pins as info and leaves a pin with a usable sign-in alone", () => {
-    const geminiPin = { path: "/gemini.md", text: "---\nmodel: gemini:carbon\n---\n" };
+    const kimiPin = { path: "/kimi.md", text: "---\nmodel: k3.1-pro\n---\n" };
     const files = [
-      geminiPin,
       { path: "/cursor.md", text: "---\nmodel: cursor:composer\n---\n" },
-      { path: "/kimi.md", text: "---\nmodel: k3.1-pro\n---\n" },
+      kimiPin,
       { path: "/together.md", text: "---\nmodel: together:fixture/unlisted\n---\n" },
     ];
-    const keyRequired = new Set(["gemini", "together"]);
+    const keyRequired = new Set(["together"]);
     const auto = checkAgentModels(files, table, noConfiguredProviders, false, MODEL_REGISTRY, keyRequired,
-      new Set(), new Set(["gemini", "cursor", "kimi"]));
-    const configured = checkAgentModels([geminiPin], table, new Set(["gemini"]), false, MODEL_REGISTRY, keyRequired);
+      new Set(), new Set(["cursor", "kimi"]));
+    const configured = checkAgentModels([kimiPin], table, new Set(["kimi"]), false, MODEL_REGISTRY, keyRequired);
     assert.deepEqual({ auto, configured }, {
       auto: [
-        { file: "/gemini.md", model: "gemini:carbon", kind: "provider_auto", severity: "info", provider: "gemini" },
         { file: "/cursor.md", model: "cursor:composer", kind: "provider_auto", severity: "info", provider: "cursor" },
         { file: "/kimi.md", model: "k3.1-pro", kind: "provider_auto", severity: "info", provider: "kimi" },
         { file: "/together.md", model: "together:fixture/unlisted", kind: "provider_unconfigured",

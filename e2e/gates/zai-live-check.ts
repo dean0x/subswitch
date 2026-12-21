@@ -259,7 +259,7 @@ async function cancelStream(reply: IncomingMessage, attempt: Case, stop: AbortSi
 async function exercise(mode: Mode, scratch: string, stop: AbortSignal) {
   const configPath = join(scratch, "probe.json");
   await writeFile(configPath, JSON.stringify({ providers: { zai: { enabled: true, region: "international" },
-    kimi: { enabled: false }, gemini: { enabled: false }, cursor: { enabled: false } }, codexIngress: { enabled: false } }),
+    kimi: { enabled: false }, cursor: { enabled: false } }, codexIngress: { enabled: false } }),
   { mode: 0o600, flag: "wx" });
   const config = loadConfig({ configPath, env: {}, homeDir: scratch, cwd: scratch });
   if (!config.ok || config.value.config.providers.zai.baseUrl + MESSAGES !== ZAI_URL) return undefined;

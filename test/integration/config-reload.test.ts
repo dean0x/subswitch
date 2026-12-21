@@ -7,14 +7,14 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
-import { cliChildFolders, offlineDoctorConfig, runCliChild } from "../helpers/cli-child.js";
+import { cliChildFolders, offlineDoctorConfig, readExecLog, runCliChild } from "../helpers/cli-child.js";
 import { startRelayChild } from "../helpers/relay-child.js";
 import { log as relayLog } from "../helpers/relay-lifecycle.js";
 import { resolveConfigCandidates, type LoadConfigOptions } from "../../src/config.js";
 import { prepareConfigReload, type ConfigReloadSource } from "../../src/config-reload.js";
 import type { KimiStoreDeps } from "../../src/kimi-native-auth.js";
 import { createConsoleLogger } from "../../src/logger.js";
-import { GENERATE, GEMINI_TEST_MODEL, geminiCandidate, geminiTestProvider, startGeminiFake } from "../fixtures/gemini.js";
+import { KimiNativeError } from "../../src/kimi-errors.js";
 import { buildTestDeps } from "../helpers/server-deps.js";
 import { messageFrames, nativeEvents } from "../fixtures/native-messages.js";
 import { TOGETHER_API_KEY_ENV } from "../../src/together-auth.js";
@@ -30,6 +30,7 @@ import keys from "../fixtures/zai/keys.json" with { type: "json" };
 
 const healthPath = "/__subswitch/health";
 const cursorModel = "cursor:composer-2.5";
+const geminiBlockForms = [{}, { enabled: true }, { enabled: false }, undefined];
 const identitySchema = z.object({ pid: z.number().int().positive(), nonce: z.string().min(1) });
 const errorSchema = z.object({ error: z.object({ message: z.string() }) });
 
@@ -71,6 +72,47 @@ test("serve reloads its explicit file after the gate and keeps the health identi
   assert.doesNotMatch(relay.stderr, /event=config_restart_required\b/);
 });
 
+test("TP-6: a reload through every Gemini block form keeps the reply local without a Keychain call", async t => {
+  const together = { baseUrl: "http://127.0.0.1:9/v1" };
+  const base = { anthropic: { baseUrl: "http://127.0.0.1:9" }, authFallbacks: { carbon: { claudeModel: "opus" } } };
+  const relay = await startRelayChild({ config: { ...base, providers: { together } }, offlineDarwin: true });
+  t.after(relay.cleanup);
+  await relay.waitFor("subswitch ready");
+  const url = `http://127.0.0.1:${relay.port}`;
+  const stderr = relay.child.stderr;
+  assert.ok(stderr);
+  const reloadCount = () => relay.stderr.match(/event=config_reloaded\b/g)?.length ?? 0;
+  const pollMs = 20;
+  const waitMs = 1000;
+  for (const [index, gemini] of geminiBlockForms.entries()) {
+    const config = { ...base, port: relay.port, providers: { together, gemini }, hints: { notEnabled: `Hint ${index}.` } };
+    await writeFile(relay.folders.configFile, JSON.stringify(config));
+    await delay(1050, undefined, { signal: t.signal });
+    // Receive the HTTP reply before the parent reads the reload log.
+    stderr.pause();
+    try {
+      await expectError(await post(url, "carbon"), 400, "The Gemini route was removed. Subswitch no longer sends the agy sign-in.");
+    } finally {
+      globalThis.setImmediate(() => stderr.resume());
+    }
+    const expected = index + 1;
+    const deadline = performance.now() + waitMs;
+    for (let attempt = 0; attempt < waitMs / pollMs && reloadCount() < expected; attempt++) {
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) break;
+      await delay(Math.min(pollMs, remaining), undefined, { signal: t.signal });
+    }
+    assert.ok(reloadCount() >= expected, `Expected at least ${expected} reload events after edit ${expected}`);
+  }
+  assert.equal(reloadCount(), geminiBlockForms.length);
+  assert.deepEqual(await readExecLog(relay.folders), ["preload"]);
+
+  // The same child must record a Keychain attempt for a provider that still uses it.
+  const control = await post(url, "together:fixture/control");
+  await control.arrayBuffer();
+  assert.ok((await readExecLog(relay.folders)).includes("execFile /usr/bin/security"));
+});
+
 async function configFiles(t: TestContext, implicit = false) {
   const root = await realpath(await mkdtemp(join(process.platform === "darwin" ? tmpdir() : homedir(), "reload-")));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -104,7 +146,7 @@ const cursorStartTimeout = `Subswitch timed out while it prepared Cursor. ${curs
 
 test("keeps user alias providers at start and after a project edit", async t => {
   const files = await configFiles(t, true);
-  await files.write({ providers: { gemini: { aliases: { worker: "gemini-4-hydrogen-low" } },
+  await files.write({ providers: { kimi: { aliases: { worker: "k3.1-pro" } },
     codex: { aliases: { reviewer: "gpt-5.5" } } } });
   await files.write({ providers: { codex: { aliases: { worker: "gpt-6.1-sol" } } } }, files.project);
   const prepared = prepareConfigReload(files.source);
@@ -119,13 +161,13 @@ test("keeps user alias providers at start and after a project edit", async t => 
     const resolution = check().resolve(name);
     return resolution.kind === "resolved" ? [resolution.target.provider, resolution.target.id] : [resolution.kind];
   };
-  assert.deepEqual(route("worker"), ["gemini", "gemini-4-hydrogen-low"]);
+  assert.deepEqual(route("worker"), ["kimi", "k3.1-pro"]);
   assert.deepEqual(route("reviewer"), ["codex", "gpt-5.5"]);
   await files.write({ providers: { codex: { aliases: {
     worker: "gpt-6.1-sol", reviewer: "k3.1-pro", spare: "gpt-6.1-sol",
   } } } }, files.project);
   now += 1000;
-  assert.deepEqual(route("worker"), ["gemini", "gemini-4-hydrogen-low"]);
+  assert.deepEqual(route("worker"), ["kimi", "k3.1-pro"]);
   assert.deepEqual(route("reviewer"), ["codex", "gpt-5.5"]);
   assert.deepEqual(route("spare"), ["codex", "gpt-6.1-sol"]);
   assert.deepEqual(logs.filter(line => /event=(?:alias_rejected|config_reloaded)\b/.test(line)).map(line =>
@@ -235,11 +277,12 @@ test("adds and removes the Together fallback row with its block at reload", asyn
   assert.deepEqual(events(), [ignored, unknownAlias, reloaded, rejected("schema"), ignored, unknownAlias, reloaded]);
 });
 
-test("TP-94 and TP-95: keeps auto source rows and drops an explicit off row without reads", async t => {
+test("TP-94 and TP-95: keeps auto source rows and excludes off and removed sources without reads", async t => {
   const files = await configFiles(t);
-  const base = { authFallbacks: { carbon: { claudeModel: "opus" }, "k3.1-pro": { claudeModel: "opus" },
-    "cursor:grok": { claudeModel: "opus" } } };
-  const off = { ...base, providers: { gemini: { enabled: false }, kimi: { enabled: false }, cursor: { enabled: false } } };
+  const base = { authFallbacks: {
+    "k3.1-pro": { claudeModel: "opus" }, "cursor:grok": { claudeModel: "opus" }, carbon: { claudeModel: "opus" },
+  } };
+  const off = { ...base, providers: { kimi: { enabled: false }, cursor: { enabled: false } } };
   await files.write(off);
   const prepared = prepareConfigReload(files.source);
   assert.ok(prepared.ok);
@@ -249,42 +292,55 @@ test("TP-94 and TP-95: keeps auto source rows and drops an explicit off row with
   t.after(deps.value.shutdownProviders);
   let now = 0;
   const check = deps.value.watchConfig(prepared.value, { monotonic: () => now });
-  const sources = () => [...check().authFallbacks.keys()];
-  assert.deepEqual(sources(), []);
-  await files.write(base);
-  now += 1000;
-  assert.deepEqual(sources(), ["carbon", "k3.1-pro", "cursor:grok"]);
+  let logIndex = 0;
+  const snapshot = () => {
+    const sources = [...check().authFallbacks.keys()];
+    const warnings = logs.slice(logIndex).filter(line => line.includes("event=auth_fallback_ignored "));
+    logIndex = logs.length;
+    return { sources, warnings };
+  };
+  const initial = snapshot();
+  const edits = [];
+  for (const gemini of geminiBlockForms) {
+    await files.write(gemini === undefined ? base : { ...base, providers: { gemini } });
+    now += 1000;
+    edits.push(snapshot());
+  }
   await files.write(off);
   now += 1000;
-  assert.deepEqual(sources(), []);
-  assert.deepEqual(logs.filter(line => line.includes("event=auth_fallback_ignored ")),
-    ["model=gemini-4-carbon", "model=k3.1-pro", "entry=3", "model=gemini-4-carbon", "model=k3.1-pro", "entry=3"]
-      .map(source => `level=warn event=auth_fallback_ignored ${source} reason=provider_off`));
+  const restored = snapshot();
+
+  const ignored = (source: string) => `level=warn event=auth_fallback_ignored ${source} reason=provider_off`;
+  const geminiWarning = ignored("model=gemini-4-carbon");
+  const offSnapshot = { sources: [], warnings: [ignored("model=k3.1-pro"), ignored("entry=2"), geminiWarning] };
+  const autoSnapshot = { sources: ["k3.1-pro", "cursor:grok"], warnings: [geminiWarning] };
+  assert.deepEqual([initial, ...edits, restored], [offSnapshot, ...geminiBlockForms.map(() => autoSnapshot), offSnapshot]);
   assert.deepEqual(refusedStoreCalls, []);
 });
 
-test("TP-95 and TP-101: reloads the Gemini source without reads until a valid auto request", async t => {
+test("TP-95 and TP-101: reloads an auto source without a sign-in read until a valid request", async t => {
   const files = await configFiles(t);
   const origin = await startFakeUpstream((_req, res) => res.end("from Claude"));
   t.after(origin.close);
-  const base = { anthropic: { baseUrl: origin.url }, authFallbacks: { carbon: { claudeModel: "opus" } } };
+  const model = "k3.1-pro";
+  const base = { anthropic: { baseUrl: origin.url }, authFallbacks: { [model]: { claudeModel: "opus" } } };
   await files.write(base);
-  const calls: string[] = [];
-  const relay = await watched(t, files.source, { providerDeps: { gemini: { reader: {
-    probe: async () => { calls.push("probe"); return ok({ modifiedAtMs: 1 }); },
-    readSecret: async () => { calls.push("read"); return err("missing"); },
-  }, fetch: async () => assert.fail("Unexpected Google request") } } });
-  assert.deepEqual(calls, []);
-  await files.write({ ...base, providers: { gemini: { enabled: false } } });
+  const fixture = kimiFixture();
+  const read = t.mock.fn(async () => { throw new KimiNativeError("credential_missing"); });
+  const relay = await watched(t, files.source, { providerDeps: { kimi: {
+    ...fixture, openStore: (file) => ({ ...fixture.openStore(file), read }),
+  } } });
+  assert.equal(read.mock.callCount(), 0);
+  await files.write({ ...base, providers: { kimi: { enabled: false } } });
   relay.nextGate();
-  await expectError(await post(relay.url, "carbon"), 400, "Gemini is not turned on.");
+  await expectError(await post(relay.url, model), 400, "Kimi is not turned on.");
   await files.write(base);
   relay.nextGate();
   assert.equal(await (await post(relay.url, "claude-opus-5-5")).text(), "from Claude");
-  assert.deepEqual(calls, []);
-  await expectError(await post(relay.url, "carbon"), 401,
-    "Subswitch did not find the Gemini sign-in in Keychain. Sign in again with `agy` in your own Terminal.");
-  assert.deepEqual(calls, ["probe", "read"]);
+  assert.equal(read.mock.callCount(), 0);
+  await expectError(await post(relay.url, model), 401,
+    "Subswitch did not find the Kimi sign-in file. Run `kimi login` in your own Terminal.");
+  assert.equal(read.mock.callCount(), 1);
   assert.equal(origin.requests.length, 1);
   assert.deepEqual(relay.events(), [reloaded, reloaded]);
 });
@@ -518,53 +574,28 @@ test("the next request uses the hot body limit and Codex ingress requires restar
   assert.deepEqual(relay.events(), [restart, reloaded]);
 });
 
-for (const [label, status, message] of [
-  ["account block", 403, "Gemini account access is blocked. Check your account, then restart Subswitch."],
-  ["refused digest", 401, "The Gemini sign-in is not usable. Sign in again with `agy` in your own Terminal."],
-] as const) {
-  test(`keeps the Gemini ${label} across an edit and an off/on pair`, async t => {
-    const fake = await startGeminiFake(t, (_req, res) => res.writeHead(status).end());
-    const files = await configFiles(t);
-    const on = { providers: { gemini: geminiTestProvider } };
-    await files.write(on);
-    const relay = await watched(t, files.source, { providerDeps: { gemini: fake.deps } });
-    await expectError(await post(relay.url, GEMINI_TEST_MODEL), status, message);
-    const count = fake.fetches.length;
-    assert.equal(count, 2);
-    const edited = { providers: { gemini: { ...geminiTestProvider, requestTimeoutMs: 4000 } } };
-    await files.write(edited);
-    relay.nextGate();
-    await expectError(await post(relay.url, GEMINI_TEST_MODEL), status, message);
-    await files.write({ hints: { notEnabled: "Gemini off fixture." }, providers: { gemini: { enabled: false } } });
-    relay.nextGate();
-    await expectError(await post(relay.url, GEMINI_TEST_MODEL), 400, "Gemini is not turned on. Gemini off fixture.");
-    await files.write(on);
-    relay.nextGate();
-    await expectError(await post(relay.url, GEMINI_TEST_MODEL), status, message);
-    assert.equal(fake.fetches.length, count);
-    if (label === "account block") assert.deepEqual(fake.execs, ["probe", "readSecret"]);
-    assert.deepEqual(relay.events(), [reloaded, reloaded, reloaded]);
-  });
-}
-
-test("the next Gemini request uses the edited request timeout", async t => {
-  const reply = sseHandler(geminiCandidate([{ text: "Gemini fixture output" }], "STOP"));
-  const fake = await startGeminiFake(t, (...args) => {
+test("the next translated request uses the edited request timeout", async t => {
+  const reply = sseHandler(textTurn("stop"));
+  const upstream = await startFakeUpstream((...args) => {
     const timer = setTimeout(() => reply(...args), 1500);
     args[1].once("close", () => clearTimeout(timer));
   });
+  t.after(upstream.close);
   const files = await configFiles(t);
-  const writeTimeout = (requestTimeoutMs: number) => files.write({ providers: { gemini: { ...geminiTestProvider, requestTimeoutMs } } });
+  const writeTimeout = (requestTimeoutMs: number) => files.write({
+    providers: { together: { baseUrl: `${upstream.url}/v1`, requestTimeoutMs } },
+  });
   await writeTimeout(4000);
-  const relay = await watched(t, files.source, { providerDeps: { gemini: fake.deps } });
-  const before = await post(relay.url, GEMINI_TEST_MODEL);
+  const relay = await watched(t, files.source, { providerDeps: { together: togetherFixture } });
+  const send = () => post(relay.url, "together:fixture/timeout");
+  const before = await send();
   assert.equal(before.status, 200);
-  assert.match(await before.text(), /Gemini fixture output/);
+  await before.text();
 
   await writeTimeout(1000);
   relay.nextGate();
-  await expectError(await post(relay.url, GEMINI_TEST_MODEL), 504, "The Gemini request timed out. Retry the request.");
-  assert.equal(fake.fetches.filter(({ url }) => url === GENERATE).length, 2);
+  await expectError(await send(), 504, "Together request timed out");
+  assert.equal(upstream.requests.length, 2);
   assert.deepEqual(relay.events(), [reloaded]);
 });
 
@@ -1022,33 +1053,6 @@ test("shutdown stops publication and Cursor starts before provider close complet
   assert.equal(reads, 2);
   assert.equal(starts, 0);
   assert.ok(!relay.events().includes(reloaded));
-});
-
-test("the Gemini Keychain refusal stays latched after edit and off/on reloads", async t => {
-  const files = await configFiles(t);
-  const on = { providers: { gemini: geminiTestProvider } };
-  await files.write(on);
-  let deny = true;
-  let calls = 0;
-  const relay = await watched(t, files.source, { providerDeps: { gemini: { reader: {
-    probe: async () => { calls++; return ok({ modifiedAtMs: 1 }); },
-    readSecret: async () => { calls++; assert.ok(deny, "No Keychain read after reload"); return err("denied"); },
-  }, fetch: async () => assert.fail("No Gemini traffic after Keychain refusal") } } });
-  const blocked = "Keychain did not permit access to the Gemini sign-in. Check Keychain access, then restart Subswitch.";
-  const send = () => post(relay.url, GEMINI_TEST_MODEL);
-  await expectError(await send(), 401, blocked);
-  deny = false;
-  await files.write({ providers: { gemini: { ...geminiTestProvider, requestTimeoutMs: 4000 } } });
-  relay.nextGate();
-  await expectError(await send(), 401, blocked);
-  await files.write({ hints: { notEnabled: "Gemini off fixture." }, providers: { gemini: { enabled: false } } });
-  relay.nextGate();
-  await expectError(await send(), 400, "Gemini is not turned on. Gemini off fixture.");
-  await files.write(on);
-  relay.nextGate();
-  await expectError(await send(), 401, blocked);
-  assert.equal(calls, 2);
-  assert.deepEqual(relay.events(), [reloaded, reloaded, reloaded]);
 });
 
 test("the Codex stream keeps the start ping interval after a file edit", async t => {

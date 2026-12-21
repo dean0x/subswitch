@@ -6,7 +6,6 @@ import { join } from "node:path";
 import { it, type TestContext } from "node:test";
 import { z } from "zod";
 import { MAX_CONFIG_BYTES } from "../../src/config.js";
-import { GEMINI_KEYCHAIN_ACCOUNT, GEMINI_KEYCHAIN_SERVICE } from "../../src/gemini-constants.js";
 import { KIMI_REGION_TABLE } from "../../src/kimi-constants.js";
 import { SUBSWITCH_VERSION } from "../../src/version.js";
 import {
@@ -17,7 +16,7 @@ const ISO = z.iso.datetime();
 const reportSchema = z.strictObject({
   schema: z.literal(1), version: z.literal(SUBSWITCH_VERSION), checkedAt: ISO,
   providers: z.array(z.strictObject({
-    id: z.string(), enabled: z.boolean(), state: z.enum(["signed_in", "signed_out", "expired", "unknown", "not_checked"]),
+    id: z.string(), enabled: z.boolean(), state: z.enum(["signed_in", "signed_out", "expired", "unknown", "not_checked", "removed"]),
     expiresAt: ISO.nullable(), renewable: z.boolean(),
   })),
 });
@@ -68,21 +67,20 @@ for (const enabled of [false, true]) {
     const result = await runCliChild(folders, args, { ...opts, recordFsUnder: marker, env: { ...opts.env, PATH: pathDir } });
     assert.deepEqual(report(result).providers, [
       row("codex", true, "signed_in", null, true), row("together", false, "not_checked"),
-      row("kimi", true, "signed_in", new Date(expires_at * 1000).toISOString(), true), row("gemini", false, "unknown"), row("cursor", enabled, "signed_in"),
+      row("kimi", true, "signed_in", new Date(expires_at * 1000).toISOString(), true), row("gemini", false, "removed"), row("cursor", enabled, "signed_in"),
       row("zai", false, "not_checked"),
     ]);
     const calls = await readExecLog(folders);
     const login = join(folders.home, "Library", "Keychains", "login.keychain-db");
     const probe = (service: string, account: string) => `keychain ${JSON.stringify(["find-generic-password", "-s", service, "-a", account, login])}`;
     assert.deepEqual(calls.filter(line => line.startsWith("keychain ")).sort(),
-      [probe(GEMINI_KEYCHAIN_SERVICE, GEMINI_KEYCHAIN_ACCOUNT), probe(cursorService, cursorAccount)].sort());
+      [probe(cursorService, cursorAccount)]);
     assert.deepEqual(calls.filter(line => /^(?:exec|spawn|fork)\w* |^(?:network |tls\.)/.test(line)),
-      ["execFile /usr/bin/security", "execFile /usr/bin/security"]);
+      ["execFile /usr/bin/security"]);
     assert.deepEqual(calls.filter(line => line.endsWith(` ${cursor}`)), [`fs/promises.lstat ${cursor}`]);
     assert.ok(calls.includes(`fs/promises.open ${kimi}`), "Record the Kimi read");
     assert.ok(!calls.some(line => line.includes(binaryPath) || line.endsWith(` ${join(pathDir, "agent")}`) || line.includes(".mkdir")));
-    for (const text of [folders.home, "fixture-path-marker", fakeAccess, fakeRefresh, fakeAccount, cursorService, cursorAccount,
-      GEMINI_KEYCHAIN_ACCOUNT]) assert.ok(!(result.stdout + result.stderr).includes(text), `Do not print ${text}`);
+    for (const text of [folders.home, "fixture-path-marker", fakeAccess, fakeRefresh, fakeAccount, cursorService, cursorAccount]) assert.ok(!(result.stdout + result.stderr).includes(text), `Do not print ${text}`);
   });
 }
 
@@ -107,7 +105,7 @@ it("reads the default Kimi record with no provider blocks and makes no Keychain 
   assert.deepEqual(await storeState(), before, "The report must leave the Kimi store unchanged");
   assert.deepEqual(report(result).providers, [row("codex", true, "signed_out"), row("together", false, "not_checked"),
     row("kimi", false, "signed_in", new Date(expires_at * 1000).toISOString(), true),
-    row("gemini", false, "unknown"), row("cursor", false, "unknown"), row("zai", false, "not_checked")]);
+    row("gemini", false, "removed"), row("cursor", false, "unknown"), row("zai", false, "not_checked")]);
   const calls = await readExecLog(folders);
   assert.ok(calls.includes(`fs/promises.open ${path}`), "Record the Kimi read");
   assert.ok(!calls.some(line => /^(network|execFile) /.test(line) || line.includes(".mkdir") || line.includes("/oauth/")));

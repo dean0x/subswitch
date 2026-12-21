@@ -3,7 +3,6 @@ import { isAbsolute, join } from "node:path";
 import { abortable } from "./abortable.js";
 import { codexRecordState } from "./codex-auth.js";
 import { credentialKeyProvider, providerConfigFor, kimiCredentialFor, MAX_CONFIG_BYTES, type BoundedFileReadError, type LoadConfigResult } from "./config.js";
-import { GEMINI_KEYCHAIN_ACCOUNT, GEMINI_KEYCHAIN_SERVICE } from "./gemini-constants.js";
 import type { KeychainItem, KeychainReadError } from "./keychain-read.js";
 import type { KimiErrorCode } from "./kimi-errors.js";
 import type { KeyProviderId } from "./api-key-specs.js";
@@ -15,11 +14,10 @@ const PROBE_MS = 1_000;
 const TOTAL_MS = 3_000;
 const MAX_PROVIDERS = 16;
 const MAX_OUTPUT_BYTES = 16 * 1024;
-const GEMINI_ITEM = { service: GEMINI_KEYCHAIN_SERVICE, account: GEMINI_KEYCHAIN_ACCOUNT } as const;
 const CURSOR_ITEM = { service: "cursor-access-token", account: "cursor-user" } as const;
 
 type Presence = "present" | "absent" | "unknown";
-type State = "signed_in" | "signed_out" | "expired" | "unknown" | "not_checked";
+type State = "signed_in" | "signed_out" | "expired" | "unknown" | "not_checked" | "removed";
 interface SignIn {
   readonly state: State;
   readonly expiresAt: string | null;
@@ -128,7 +126,7 @@ const probes: Readonly<Record<ProviderId, Probe>> = {
   },
   together: apiKeyProbe("together", true),
   zai: apiKeyProbe("zai", false),
-  gemini: async (_config, deps, _enabled, signal) => signIn(presenceState[await keychainPresence(deps, GEMINI_ITEM, signal)]),
+  gemini: async () => signIn("removed"),
   cursor: async (_config, deps, _enabled, signal) => {
     const [keychain, file] = await Promise.all([keychainPresence(deps, CURSOR_ITEM, signal), cursorFilePresence(deps, signal)]);
     if (keychain === "present" || file === "present") return signIn("signed_in");

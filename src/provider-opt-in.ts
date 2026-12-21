@@ -3,23 +3,11 @@ import { toAnthropicErrorBody } from "./errors.js";
 import type { ProviderHandler } from "./provider-handler.js";
 import { respondJson } from "./provider-transport.js";
 
-/**
- * The local reply for a provider whose `providers.<key>` block is not in the user
- * configuration or in a file selected with SUBSWITCH_CONFIG.
- *
- * Every request, count_tokens included, gets the same local 400. The reply uses
- * a neutral message and appends a user hint if set. The handler reads no
- * credential, file, network, request or request body.
- */
-export const notOptedInBody = (displayName: string, key: string, hint?: string): string => {
-  const detail = hint === undefined ? "" : ` ${hint.replaceAll("{id}", () => key)}`;
-  return toAnthropicErrorBody("invalid_request_error", `${displayName} is not turned on.${detail}`);
-};
+export const GEMINI_ROUTE_REMOVED_TEXT = "The Gemini route was removed. Subswitch no longer sends the agy sign-in.";
 
-export const notOptedInHandler = (
-  displayName: string, key: string, hint?: string,
-): ProviderHandler & { readonly reply: (res: ServerResponse) => void } => {
-  const body = notOptedInBody(displayName, key, hint);
+/** Send the same local 400 for both endpoints. Read no request data. */
+const localBadRequestHandler = (text: string): ProviderHandler & { readonly reply: (res: ServerResponse) => void } => {
+  const body = toAnthropicErrorBody("invalid_request_error", text);
   const reply = (res: ServerResponse): void => respondJson(res, 400, body);
   return {
     reply,
@@ -27,3 +15,11 @@ export const notOptedInHandler = (
     handleCountTokens: (_req, res) => { reply(res); },
   };
 };
+
+/** Append a user hint only to the off reply. */
+export const notOptedInHandler = (displayName: string, key: string, hint?: string) => {
+  const detail = hint === undefined ? "" : ` ${hint.replaceAll("{id}", () => key)}`;
+  return localBadRequestHandler(`${displayName} is not turned on.${detail}`);
+};
+
+export const removedRouteHandler = localBadRequestHandler(GEMINI_ROUTE_REMOVED_TEXT);

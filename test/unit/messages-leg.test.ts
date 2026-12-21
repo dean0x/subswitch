@@ -14,11 +14,11 @@ import { err, ok } from "../../src/result.js";
 const url = "https://upstream.invalid/messages?beta=true";
 const body = { model: "client-model", stream: false, messages: [{ role: "user", content: "hello" }] };
 const signInError = { kind: "auth", cause: "credential_refused", message: "Sign-in refused." } as const;
-const credential = { provider: "gemini", authHeaders: { "x-fixture-marker": "leg-only" } } as const;
+const credential = { provider: "kimi", authHeaders: { "x-fixture-marker": "leg-only" } } as const;
 
-type RigOptions = Pick<MessagesLegOptions<"gemini">, "errorFrame" | "countAggregateUtf8Bytes"> & {
-  readonly bounds?: Partial<MessagesLegOptions<"gemini">["bounds"]>;
-  readonly getCredentials?: MessagesLegOptions<"gemini">["auth"]["getCredentials"];
+type RigOptions = Pick<MessagesLegOptions<"kimi">, "errorFrame" | "countAggregateUtf8Bytes"> & {
+  readonly bounds?: Partial<MessagesLegOptions<"kimi">["bounds"]>;
+  readonly getCredentials?: MessagesLegOptions<"kimi">["auth"]["getCredentials"];
 };
 
 const client = (t: TestContext) => {
@@ -41,10 +41,10 @@ const rig = (t: TestContext, reply: Response | typeof fetch, options: RigOptions
   const { errorFrame, countAggregateUtf8Bytes } = options;
   const fetchImpl = t.mock.fn<typeof fetch>(typeof reply === "function" ? reply : async () => reply);
   const getCredentials = t.mock.fn(options.getCredentials ?? (async () => ok(credential)));
-  const buildHeaders = t.mock.fn((value: ProviderCredential<"gemini">) => ({ ...value.authHeaders }));
+  const buildHeaders = t.mock.fn((value: ProviderCredential<"kimi">) => ({ ...value.authHeaders }));
   const logs: string[] = [];
   const handler = createMessagesLegHandler({
-    name: "Example", url, aggregateId: "gemini", events: providerEvents("gemini"),
+    name: "Example", url, aggregateId: "kimi", events: providerEvents("kimi"),
     bounds: {
       requestTimeoutMs: 5000, streamIdleTimeoutMs: 5000, maxSseEventBytes: 1024, maxAggregateBytes: 1024, maxTurnBytes: 128,
       ...options.bounds,
@@ -168,7 +168,7 @@ it("streams Anthropic frames that name the canonical model", async (t) => {
 const mappedErrorReply = (code: number) => sseResponse(sse([start, {
   type: "error", error: { type: "rate_limit_error", code, message: "private upstream detail" },
 }]));
-const errorFrame: NonNullable<MessagesLegOptions<"gemini">["errorFrame"]> = ({ error }) =>
+const errorFrame: NonNullable<MessagesLegOptions<"kimi">["errorFrame"]> = ({ error }) =>
   error !== null && typeof error === "object" && "code" in error && error.code === 1308
     ? { type: "rate_limit_error", text: "Plan limit reached.", decision: { status: 429, headers: { "x-should-retry": "false" } } }
     : { type: "rate_limit_error", text: "Rate limit reached.", decision: { status: 429 } };
@@ -356,7 +356,7 @@ for (const [name, body, expected] of [
     await send(request());
 
     assert.deepEqual(logs, [
-      `level=warn event=gemini_upstream_error model=client-model status=400 upstreamErrorType=${expected}`,
+      `level=warn event=kimi_upstream_error model=client-model status=400 upstreamErrorType=${expected}`,
     ]);
   });
 }

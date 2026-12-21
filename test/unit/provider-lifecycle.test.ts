@@ -42,26 +42,26 @@ function fixture() {
 
 it("keeps each shared instance open until the last generation releases it", async () => {
   const { events, lifecycle, spec, together } = fixture();
-  const a = value(lifecycle.replace({ kimi: spec(1), gemini: spec(2), together: spec(3) }));
+  const a = value(lifecycle.replace({ kimi: spec(1), together: spec(2) }));
   const releaseA = a.acquire();
-  const b = value(lifecycle.replace({ kimi: spec(1), gemini: spec(2, {}), together: spec(4) }));
+  const b = value(lifecycle.replace({ kimi: spec(1), together: spec(2, {}) }));
   const releaseB = b.acquire();
   assert.equal(b.providers.kimi, a.providers.kimi);
-  assert.notEqual(b.providers.gemini, a.providers.gemini);
   assert.notEqual(b.providers.together, a.providers.together);
-  value(lifecycle.replace({ kimi: spec(5), together }));
+  const c = value(lifecycle.replace({ kimi: spec(3), together }));
+  assert.notEqual(c.providers.kimi, b.providers.kimi);
 
   await setImmediate();
   assert.deepEqual(events, []);
   releaseA();
   releaseA();
   await setImmediate();
-  assert.deepEqual(events, ["close 2", "close 3"]);
+  assert.deepEqual(events, ["close 2"]);
   releaseB();
   await setImmediate();
-  assert.deepEqual(events, ["close 2", "close 3", "close 1", "close 2", "close 4"]);
+  assert.deepEqual(events, ["close 2", "close 1", "close 2"]);
   await lifecycle.shutdown();
-  assert.deepEqual(events, ["close 2", "close 3", "close 1", "close 2", "close 4", "close 5"]);
+  assert.deepEqual(events, ["close 2", "close 1", "close 2", "close 3"]);
 });
 
 it("keeps a Z.ai instance until the last holder releases it after the route turns off", async () => {

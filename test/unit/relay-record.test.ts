@@ -488,6 +488,17 @@ it("reports the validated health handover capability and refuses malformed value
   }
 });
 
+it("verifies health with the removed provider state or without a state", async () => {
+  const record = { ...fixture(), schemaVersion: 1, managedBy: "none" } as const;
+  const health = { name: "subswitch", version: "new", pid: PID, nonce: NONCE };
+  for (const state of ["removed", undefined, "auto"] as const) {
+    const providers = [{ id: "gemini", configured: false, modelCount: 0, state }];
+    const result = await classifyRelay(PORT, { home: "/unused", record, isAlive: () => true,
+      requestHealth: async () => Response.json({ ...health, providers }) });
+    assert.equal(result.kind, state === "auto" ? "unverified" : "verified", `state: ${state}`);
+  }
+});
+
 it("classifies legacy, foreign, mismatched and verified health answers", async (t) => {
   const home = await testHome(t);
   let body: object = { name: "subswitch", version: "old", providers: [{ id: "anthropic", configured: true, modelCount: 0 }] };

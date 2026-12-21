@@ -24,7 +24,7 @@ export const GEMINI_TIERS: readonly GeminiTier[] = [
   } },
 ];
 
-/** The wire IDs also form the allowlist for the live check. */
+/** Fixed-effort IDs that the resolver recognizes for the removed route. */
 export const GEMINI_MODELS: readonly string[] = GEMINI_TIERS.flatMap(({ efforts }) => Object.values(efforts));
 
 const tiersById = new Map(GEMINI_TIERS.map(tier => [tier.id, tier]));

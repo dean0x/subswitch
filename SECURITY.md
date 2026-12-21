@@ -28,7 +28,7 @@ update to the newest commit before reporting.
 subswitch is a **loopback-only development proxy**. Its intended clients are the developer's own tools on the same machine.
 It connects Claude Code to `api.anthropic.com` and the Codex backend.
 Direct Together AI requests require a `providers.together` block. An active metered redirect permits Together only for that rule.
-Gemini, global Kimi, and Cursor can serve direct requests without provider blocks.
+Global Kimi and Cursor can serve direct requests without provider blocks.
 Direct Z.ai requests require [explicit opt-in](#zai-coding-plan-key).
 The relay's HTTP upstreams use TLS. Cursor uses the signed-in Cursor CLI.
 
@@ -209,8 +209,8 @@ A workspace file can name a Together model in a project `.claude/agents/*.md` fi
 or a project Claude Code settings file. The name can be a `together:` name, or the id or
 family name of a registered Together model. With the provider block and a usable key, those requests spend the user's Together balance.
 They also send the conversation to Together. Check the agent files and settings in a
-cloned repository for Together, Gemini, Kimi, Cursor, and Z.ai model names. Text
-`subswitch doctor` lists agent pins that use your Gemini, Kimi, or Cursor sign-in in
+cloned repository for Together, Kimi, Cursor and Z.ai model names. Text
+`subswitch doctor` lists agent pins that use your Kimi or Cursor sign-in in
 auto mode. It lists a Together agent pin only when it finds no usable key.
 The startup host check accepts `https://api.together.ai/v1` by default. With
 `providers.together.allowInsecureBaseUrl: true` it also accepts `api-inference.together.ai`
