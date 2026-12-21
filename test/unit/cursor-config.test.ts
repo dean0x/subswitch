@@ -26,8 +26,8 @@ const defaults = {
   maxConcurrentRuns: 4,
 };
 
-it("appends Cursor to the provider order", () => {
-  assert.equal(PROVIDER_IDS.at(-1), "cursor");
+it("ends the provider order with Cursor then agy", () => {
+  assert.deepEqual(PROVIDER_IDS.slice(-2), ["cursor", "agy"]);
 });
 
 it("uses the Cursor defaults and opts in with an empty SUBSWITCH_CONFIG block", () => {

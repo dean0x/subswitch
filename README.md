@@ -379,7 +379,7 @@ Commands:
   doctor    Check config, subscription auth, and network reachability
             --json   Report local provider sign-in as JSON. Do not use with --client.
   init      Interactive setup — wires the selected client(s)
-  login agy [--accept-terms]   Turn on the agy route in the Subswitch config
+  login <provider> [flags]   Turn on a provider route (see subswitch login --help)
   models    Show effective alias table (registry × aliases)
             --json   Output model registry as JSON (no color, no TTY check)
             --schema-version 3 --client <client> --json   Common route discovery
