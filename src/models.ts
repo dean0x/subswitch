@@ -539,9 +539,11 @@ const collectAliasDeclarations = (
       const target = providerAliases[alias];
       if (target === undefined) continue;
 
-      const qualifier = closedQualifierIn(closedQualifiers, alias);
-      const reserved = isReservedAnthropicName(alias) || isReservedAnthropicName(target) ||
-        (qualifier !== undefined && qualifier !== provider);
+      // A target also creates a routable name and can cover a direct row in the text report.
+      const reserved = [alias, target].some(name => {
+        const qualifier = closedQualifierIn(closedQualifiers, name);
+        return isReservedAnthropicName(name) || (qualifier !== undefined && qualifier !== provider);
+      });
       if (!reserved) {
         if (bound.has(alias)) continue; // first provider wins on duplicate keys
         bound.add(alias);

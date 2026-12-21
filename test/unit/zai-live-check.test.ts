@@ -55,6 +55,21 @@ const request = (body: Record<string, unknown> = base): RequestInit => ({ method
     authorization: "Bearer offline-fixture-value", "content-type": "application/json", "user-agent": `subswitch/${SUBSWITCH_VERSION}` },
 });
 
+it("checks the bad-key wire envelope, not just the relay's fixed 401 text", async () => {
+  const auth = JSON.stringify({ error: { code: "1002" } });
+  for (const [body, expected] of [[auth, true], [JSON.stringify({ type: "error", error: { type: "authentication_error" } }), true],
+    ["not JSON", false], [JSON.stringify({ error: { code: 1308 } }), false], [auth.padEnd(2049), false]] as const) {
+    const cap = capTransport("live", async (_name, _url, init) => {
+      assert.equal(new Headers(init.headers).get("authorization"), "Bearer invalid-for-zai-probe");
+      return new Response(body, { status: 401 });
+    }, "fixed", new AbortController().signal);
+    const attempt = cap.begin("bad_key");
+    const response = await cap.capped(URL, request());
+    assert.equal(await response.text(), body);
+    assert.equal(attempt.authEnvelope, expected);
+  }
+});
+
 it("makes one transport attempt per case, even after a transport fault", async () => {
   let calls = 0;
   const cap = capTransport("live", async () => { calls++; throw new Error("fixture fault"); }, "fixed", new AbortController().signal);

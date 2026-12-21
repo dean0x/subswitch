@@ -124,10 +124,15 @@ const runZaiLogin = async (flags: ReadonlySet<string>, deps: LoginDeps): Promise
   deps.write(ZAI_TERMS_NOTICE);
   const key = await readLoginKey(deps, flags.has(ACCEPT_TERMS));
   if (!key.ok) return refuse(key.error);
-  const { paths: [target] } = resolveConfigCandidates({ cwd: deps.cwd, env: deps.env, userOnly: true });
-  if (!isAbsolute(target) || /[\x00-\x1F\x7F-\x9F]/.test(target)) return refuse("Use an absolute Subswitch config path.");
-  const path = resolve(target);
-  if (path === join(deps.cwd, "subswitch.config.json")) return refuse(`Cannot write the project config at ${path}.`);
+  const { paths: [path] } = resolveConfigCandidates({ cwd: deps.cwd, env: deps.env, userOnly: true });
+  // Do not collapse a parent traversal across a link. The relay opens the selected path as written.
+  if (!isAbsolute(path) || path !== resolve(path) || /[\x00-\x1F\x7F-\x9F]/.test(path)) {
+    return refuse("Use an absolute Subswitch config file path without dot segments or extra separators.");
+  }
+  const project = join(deps.cwd, "subswitch.config.json");
+  const comparable = (name: string) => deps.platform === "darwin" || deps.platform === "win32"
+    ? name.normalize("NFC").toLowerCase() : name;
+  if (comparable(path) === comparable(project)) return refuse(`Cannot write the project config at ${path}.`);
   const saved = await saveZaiConfig(path, key.value, deps);
   if (!saved.ok) return refuse(saved.error);
   reportZaiLogin(path, key.value.source, deps);

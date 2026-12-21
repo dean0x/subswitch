@@ -1372,8 +1372,8 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
 
       // Parse the body JSON once (complete path only). The parsed value is passed to
       // the provider handler so it never needs to call JSON.parse again (P4 contract).
-      // On failure: parsedBody stays null, peekModel returns undefined, and the
-      // request routes to Anthropic where the upstream will return its own error.
+      // On a parse failure, only a visible closed qualifier can force a local refusal.
+      // Otherwise Anthropic returns its own error.
       const document = ingest.value.kind === "complete" ? ParsedJsonBody.parse(ingest.value.body) : undefined;
       const parsedBody = document?.value ?? null;
       let requestedModel: string | undefined;

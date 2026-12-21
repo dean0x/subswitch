@@ -38,7 +38,40 @@ type SimulatedName = keyof typeof SIMULATED_CODES;
 type ProbeName = "stream_and_effort" | "tool_call_and_fold" | "tool_replay" | "tool_cache_miss" | "count_tokens" |
   "cancel" | "bad_key" | SimulatedName;
 type Check = { readonly name: ProbeName; readonly source: "live" | "simulated"; readonly ok: boolean; readonly code?: number };
-type Case = { readonly name: ProbeName; sent: boolean; cancelled: boolean; complete: boolean; status?: number };
+type Case = { readonly name: ProbeName; sent: boolean; cancelled: boolean; complete: boolean; status?: number; authEnvelope?: boolean };
+
+// A bare 401 gets the same fixed relay reply. Check the wire envelope independently within the relay's peek limit.
+const ERROR_PEEK_BYTES = 2048;
+const isAuthEnvelope = (text: string): boolean => {
+  const body = objectFromJson(text, ERROR_PEEK_BYTES);
+  const error = body?.["error"];
+  if (!isPlainObject(error)) return false;
+  const code = error["code"];
+  if (code === undefined) return body?.["type"] === "error" && error["type"] === "authentication_error";
+  return (typeof code === "number" || typeof code === "string") && /^100[0-5]$/.test(String(code));
+};
+
+function boundedResponse(response: Response, permit: Case, signal: AbortSignal, refuse: () => void): Response {
+  permit.status = response.status;
+  if (response.body === null) return response;
+  const authBody = permit.name === "bad_key" ? Buffer.alloc(ERROR_PEEK_BYTES) : undefined;
+  let bytes = 0;
+  const bounded = new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      if (authBody && bytes + chunk.byteLength <= authBody.length) authBody.set(chunk, bytes);
+      bytes += chunk.byteLength;
+      if (bytes > MAX_REPLY_BYTES) {
+        refuse();
+        controller.error(new Error("reply_cap"));
+      } else controller.enqueue(chunk);
+    },
+    flush() {
+      permit.complete = true;
+      if (authBody) permit.authEnvelope = bytes <= authBody.length && isAuthEnvelope(authBody.toString("utf8", 0, bytes));
+    },
+  });
+  return new Response(response.body.pipeThrough(bounded, { signal }), response);
+}
 
 /** One permit per case. The transport consumes it before any network operation. */
 export function capTransport(mode: Mode, wire: (name: ProbeName, url: string, init: RequestInit) => Promise<Response>,
@@ -78,20 +111,7 @@ export function capTransport(mode: Mode, wire: (name: ProbeName, url: string, in
     const signal = AbortSignal.any([stop, AbortSignal.timeout(CASE_MS), ...(init.signal ? [init.signal] : [])]);
     attempts++;
     const response = await wire(permit.name, ZAI_URL, { ...init, headers, signal, redirect: "error" });
-    permit.status = response.status;
-    if (response.body === null) return response;
-    let bytes = 0;
-    const bounded = new TransformStream<Uint8Array, Uint8Array>({
-      transform(chunk, controller) {
-        bytes += chunk.byteLength;
-        if (bytes > MAX_REPLY_BYTES) {
-          refused = true;
-          controller.error(new Error("reply_cap"));
-        } else controller.enqueue(chunk);
-      },
-      flush() { permit.complete = true; },
-    });
-    return new Response(response.body.pipeThrough(bounded, { signal }), response);
+    return boundedResponse(response, permit, signal, () => { refused = true; });
   };
   return {
     capped,
@@ -138,7 +158,7 @@ const post = (socketPath: string, path: string, body: unknown, signal: AbortSign
 const isMessage = (body: Record<string, unknown> | undefined): boolean => body?.["type"] === "message" &&
   body["model"] === WIRE_MODEL && Array.isArray(body["content"]) && body["content"].length > 0;
 
-async function runCases(socket: string, cap: ReturnType<typeof capTransport>, mode: Mode, stop: AbortSignal, readOutput: string) {
+function createCaseRunner(socket: string, cap: ReturnType<typeof capTransport>, mode: Mode, stop: AbortSignal) {
   const checks: Check[] = [];
   const source = mode === "live" ? "live" : "simulated";
   const run = async (name: ProbeName, body: unknown, check: (reply: IncomingMessage, attempt: Case) => Promise<boolean>, code?: number) => {
@@ -155,14 +175,18 @@ async function runCases(socket: string, cap: ReturnType<typeof capTransport>, mo
     const once = cap.attempts - before === (name === "count_tokens" ? 0 : 1);
     checks.push({ name, source, ok: passed && once && !cap.refused, ...(code === undefined ? {} : { code }) });
   };
-  const text = async (reply: IncomingMessage) => (await readRequestBody(reply, MAX_REPLY_BYTES))?.toString("utf8") ?? "";
-  const json = async (reply: IncomingMessage) => objectFromJson(await text(reply));
-  const folded = async (reply: IncomingMessage) => reply.statusCode === 200 && isMessage(await json(reply));
-  await run("stream_and_effort", { ...MAIN_REQUEST, stream: true, output_config: { effort: "low" } }, async reply => {
-    const stream = await text(reply);
-    return reply.statusCode === 200 && reply.headers["content-type"]?.startsWith("text/event-stream") === true &&
-      /^event: message_start$/m.test(stream) && /^event: message_stop$/m.test(stream) && !/^event: error$/m.test(stream);
-  });
+  return { checks, source, run } as const;
+}
+
+const text = async (reply: IncomingMessage) => (await readRequestBody(reply, MAX_REPLY_BYTES))?.toString("utf8") ?? "";
+const json = async (reply: IncomingMessage) => objectFromJson(await text(reply));
+
+async function runToolCases({ run, checks, source }: ReturnType<typeof createCaseRunner>, readOutput: string) {
+  const folded = async (reply: IncomingMessage) => {
+    const message = await json(reply);
+    return reply.statusCode === 200 && isMessage(message) && message?.["stop_reason"] === "end_turn" &&
+      blocksOf(message["content"])?.some(block => block["type"] === "text" && typeof block["text"] === "string" && block["text"].trim() !== "") === true;
+  };
   let id: string | undefined;
   await run("tool_call_and_fold", { ...TOOL_REQUEST, stream: false }, async reply => {
     const message = await json(reply);
@@ -190,14 +214,25 @@ async function runCases(socket: string, cap: ReturnType<typeof capTransport>, mo
   } else {
     for (const name of ["tool_replay", "tool_cache_miss"] as const) checks.push({ name, source, ok: false });
   }
+}
+
+async function runCases(socket: string, cap: ReturnType<typeof capTransport>, mode: Mode, stop: AbortSignal, readOutput: string) {
+  const runner = createCaseRunner(socket, cap, mode, stop);
+  const { run, checks } = runner;
+  await run("stream_and_effort", { ...MAIN_REQUEST, stream: true, output_config: { effort: "low" } }, async reply => {
+    const stream = await text(reply);
+    return reply.statusCode === 200 && reply.headers["content-type"]?.startsWith("text/event-stream") === true &&
+      /^event: message_start$/m.test(stream) && /^event: message_stop$/m.test(stream) && !/^event: error$/m.test(stream);
+  });
+  await runToolCases(runner, readOutput);
   await run("count_tokens", { model: MODEL, messages: [ASK] }, async reply =>
     reply.statusCode === 200 && typeof (await json(reply))?.["input_tokens"] === "number");
   await run("cancel", { ...MAIN_REQUEST, stream: true, messages: [{ role: "user", content: "Count from 1 to 200." }] },
     (reply, attempt) => cancelStream(reply, attempt, stop));
   await run("bad_key", MAIN_REQUEST, async (reply, attempt) => {
     const error = (await json(reply))?.["error"];
-    return attempt.status === 401 && reply.statusCode === 401 && isPlainObject(error) &&
-      error["message"] === "Replace the key, then restart subswitch serve.";
+    return attempt.status === 401 && attempt.authEnvelope === true && reply.statusCode === 401 && isPlainObject(error) &&
+      error["type"] === "authentication_error" && error["message"] === "Replace the key, then restart subswitch serve.";
   });
   if (mode === "dry-run") {
     await run("plan_limit", MAIN_REQUEST, async reply => {

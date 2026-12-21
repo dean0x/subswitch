@@ -180,6 +180,32 @@ it("uses a Z.ai error code only at a clean end within the peek size", async t =>
   }
 });
 
+it("returns a fixed Z.ai error for an unknown stop reason, without a completion frame", async t => {
+  const events = nativeEvents([{ type: "text", text: "partial" }]).map(event => event.type === "message_delta"
+    ? { ...event, delta: { stop_reason: "FAKE-ZAI-UNKNOWN-STOP" } } : event);
+  const rig = await start(t, {}, { [KEY_ENV]: KEY }, async () => new Response(messageFrames(events).join(""), { headers: sseHeaders }));
+  const response = await rig.send(request());
+  assert.equal(response.status, 200);
+  const stream = await response.text();
+  assert.match(stream, /event: error\ndata: .*Z\.ai stream contained an unknown stop reason/);
+  assert.doesNotMatch(stream, /message_stop|end_turn|FAKE-ZAI-/);
+  assert.doesNotMatch(JSON.stringify(rig.logs), /FAKE-ZAI-/);
+});
+
+it("counts UTF-8 bytes in the Z.ai fold", async t => {
+  const rig = await start(t, { maxAggregateBytes: 3000 }, { [KEY_ENV]: KEY }, async (_url, init) => {
+    const text = String(init?.body).includes("multibyte") ? "é" : "a";
+    const events = nativeEvents([{ type: "text", text: text.repeat(1600) }]);
+    return new Response(messageFrames(events).join(""), { headers: sseHeaders });
+  });
+  const ascii = await rig.send(request(MODEL, false));
+  assert.equal(ascii.status, 200);
+  assert.partialDeepStrictEqual(await ascii.json(), { content: [{ type: "text", text: "a".repeat(1600) }] });
+  const over = await rig.send(request(MODEL, false, { messages: [{ role: "user", content: "multibyte" }] }));
+  assert.equal(over.status, 502);
+  assert.deepEqual(await over.json(), { type: "error", error: { type: "api_error", message: "Z.ai stream interrupted" } });
+});
+
 it("folds upstream SSE, maps family names to wire IDs and counts tokens locally", async t => {
   const rig = await start(t, {});
   for (const [model, wire] of [["zai:glm", "glm-5.4"], ["zai:glm-flash", "glm-5.3-flash"], ["zai:glm-5.3", "glm-5.3"]]) {

@@ -308,16 +308,20 @@ describe("source-text guards: live deps factories", () => {
 // ---------------------------------------------------------------------------
 
 const KIMI_FIXTURE_MARKER = /FAKE-KIMI/i;
-const fakeZaiDeps = /\bzai\s*["']?\s*:\s*\{[^}]*?\btransport\s*["']?\s*:\s*["'`]fake["'`]/s;
+// The transport can be a separate object or follow nested fields in the deps literal.
+const fakeZaiDeps = /\btransport["'`]?\s*:\s*["'`]fake["'`]/;
 
 it("TP-32: reserves construction of fake Z.ai deps for tests", () => {
   const srcFiles = globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: SRC_DIR });
   const e2eDir = join(SRC_DIR, "../e2e");
   const e2eFiles = globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: e2eDir });
   assert.ok(srcFiles.includes("server.ts") && e2eFiles.includes("gates/native-reverse.ts"));
-  for (const file of srcFiles) assert.doesNotMatch(readSrc(file), fakeZaiDeps, `src/${file}`);
+  const fakeLiteral = /["'`]fake["'`]/;
+  for (const file of srcFiles) {
+    if (file !== "server.ts") assert.doesNotMatch(readSrc(file), fakeLiteral, `src/${file}`);
+  }
   for (const file of e2eFiles) assert.doesNotMatch(readFileSync(join(e2eDir, file), "utf8"), fakeZaiDeps, `e2e/${file}`);
-  assert.deepEqual(readSrc("server.ts").split("\n").filter(line => /["'`]fake["'`]/.test(line)).map(line => line.trim()), [
+  assert.deepEqual(readSrc("server.ts").split("\n").filter(line => fakeLiteral.test(line)).map(line => line.trim()), [
     '| { readonly transport: "fake"; readonly fetch: typeof fetch; readonly keyEnv: Readonly<Record<string, string>> };',
     'const zaiTransport = (deps: ProviderDeps | undefined) => deps?.zai?.transport === "fake" ? deps.zai.transport : "live";',
   ]);
@@ -325,6 +329,7 @@ it("TP-32: reserves construction of fake Z.ai deps for tests", () => {
 
 it("TP-32: distinguishes fake Z.ai deps from native transport reports", () => {
   assert.match('providerDeps: { zai: { transport: "fake", fetch, keyEnv } }', fakeZaiDeps);
+  assert.match('const deps = { keyEnv: {}, fetch, "transport": "fake" }', fakeZaiDeps);
   assert.doesNotMatch('providerDeps: { zai: { transport: "live", reader } }', fakeZaiDeps);
   assert.doesNotMatch('transport: "local"', fakeZaiDeps);
 });

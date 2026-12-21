@@ -286,6 +286,16 @@ describe("qualified-only model names", () => {
     assert.deepEqual(buildModelRows(registry, aliases), buildModelRows(registry, emptyAliases()));
   });
 
+  it("keeps a foreign alias target from replacing a qualified-only direct row", () => {
+    const aliases = { ...emptyAliases(), codex: { other: "kimi:standalone" } };
+    const { table, rejectedAliases } = buildRoutingTable(registry, aliases);
+    assert.deepEqual(rejectedAliases, [{ alias: "other", target: "kimi:standalone" }]);
+    assert.deepEqual(resolveModel(table, "other"), { kind: "unresolved" });
+    assert.deepEqual(resolveModel(table, "kimi:standalone"), { kind: "resolved", target: { provider: "kimi", id: "standalone" } });
+    assert.deepEqual(buildAliasRows(registry, aliases), buildAliasRows(registry, emptyAliases()));
+    assert.deepEqual(buildModelRows(registry, aliases), buildModelRows(registry, emptyAliases()));
+  });
+
   it("refuses a closed name that has no match or points to another provider", () => {
     const aliases = { ...emptyAliases(), kimi: { foreign: bare.id } };
     const { table } = buildRoutingTable(registry, aliases);

@@ -34,6 +34,11 @@ it("states Z.ai plan terms before setup and names the key, workspace, and data r
   assert.doesNotMatch(example, /"zai"\s*:/);
 });
 
+it("directs Z.ai catalog users to schema 4, not the legacy model reports", () => {
+  assert.match(readme, /For Z\.ai, use `subswitch models --json --schema-version 4`\. Schemas 1 and 2 omit Z\.ai\./);
+  assert.doesNotMatch(readme, /Schema 1 `providers\[\]\.id`[^\n]*`zai`/);
+});
+
 it("documents login and both undo steps without a manual Z.ai setup", () => {
   assertClaims(zaiHeading, [
     "`subswitch login zai`",

@@ -225,7 +225,7 @@ reasoning stays in bounded process memory and is never sent to the client.
 ## Z.ai Coding Plan key
 
 The [Z.ai setup](README.md#zai-glm-coding-plan) turns on this route in the user or explicit config. A project config cannot turn it on.
-The key comes from `SUBSWITCH_ZAI_API_KEY` or the Subswitch macOS Keychain item. The key stays out of the config, child processes, logs, and replies.
+The key comes from `SUBSWITCH_ZAI_API_KEY` or the Subswitch macOS Keychain item. The key stays out of the config, native client environments, logs, and replies.
 The relay sends the key only to `api.z.ai` over HTTPS on port 443. Requests identify Subswitch, not Claude Code.
 Any local process that can use the relay can use this route after opt-in. The conversation goes to Z.ai, including tool results and images.
 The relay does not switch to another provider when Z.ai fails.

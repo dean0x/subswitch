@@ -1979,8 +1979,9 @@ subswitch models --json | jq .models[].id
   narrows the accepted Responses effort vocabulary below the backend default
   (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). Absence means the
   full backend set applies. Every GPT-6 entry declares `low`, `medium`, `high`, `xhigh`, `max`.
-- Schema 1 `providers[].id` uses `anthropic`, `codex`, `together`, `kimi`, `gemini`, `cursor`, and `zai`.
+- Schema 1 `providers[].id` uses `anthropic`, `codex`, `together`, `kimi`, `gemini`, and `cursor`.
   `fallbackProvider: "anthropic"` names the default passthrough destination. It has no entries in `models`.
+  For Z.ai, use `subswitch models --json --schema-version 4`. Schemas 1 and 2 omit Z.ai.
 - `aliases[].source` is `"derived"` for family aliases from the registry, or
   `"config"` for aliases from the provider config.
 

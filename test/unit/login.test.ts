@@ -160,7 +160,7 @@ it("refuses bad config before any Keychain call, with no change", async t => {
   assert.equal(Buffer.byteLength(nearLimit), MAX_CONFIG_BYTES);
   assert.ok(loadConfig({ configPath: f.path, env: {}, readFile: () => nearLimit }).ok);
   for (const [content, diagnostic] of [
-    ["[]", /expected a JSON object/], ['{"codex":{}}', /unsupported config keys/],
+    ["\uFEFF{}", /malformed JSON/], ["[]", /expected a JSON object/], ['{"codex":{}}', /unsupported config keys/],
     ['{"providers":null}', /config/i], ['{"providers":{"zai":[]}}', /config/i],
     ['{"providers":{"nonexistent":{}}}', /config/i],
     ['{"providers":{"zai":{"baseUrl":"http://127.0.0.1:8080"}}}', /config/i],
@@ -207,10 +207,12 @@ it("selects the user file and refuses relative, project and linked targets", asy
   await link(project, hard);
   await symlink(f.cwd, linkedFolder);
   f.events.length = 0;
-  for (const path of ["config.json", project, symbolic, hard, join(linkedFolder, "config.json")]) {
+  for (const path of ["config.json", project, join(f.cwd, "SUBSWITCH.CONFIG.JSON"), symbolic, hard,
+    join(linkedFolder, "config.json"), `${linkedFolder}/../config.json`, `${f.path}/`]) {
     assert.equal(await f.run({ env: { ...userEnv, SUBSWITCH_CONFIG: path } }), 1);
   }
   assert.ok(!f.events.includes("store"));
+  assert.equal(await f.read(), "{}");
   assert.equal(await readlink(symbolic), project);
   assert.equal(await readFile(hard, "utf8"), '{"port":5533}');
   assert.equal(await readFile(project, "utf8"), '{"port":5533}');

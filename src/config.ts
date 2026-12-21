@@ -180,9 +180,9 @@ const AnthropicSchema = z
 // Both sides are bounded to 200 chars: an alias target flows into the outbound request
 // body and the `route` log field, so an unbounded one would be a config-side hole in the
 // request-side limits. Those limits are: ModelPeekSchema caps a plain `model` at 200
-// chars; Together and Gemini qualifiers of any length reach the resolver for a local
-// decision. The server clears `model` for an invalid
-// qualified name before it logs; and the logger strips control characters from each value.
+// chars. Qualifiers that need local refusal reach the resolver at any length.
+// The server clears `model` for an invalid qualified name before it logs.
+// The logger strips control characters from each value.
 const AliasesSchema = z
   .record(z.string().min(1).max(200), z.string().min(1).max(200))
   .refine((aliases) => !Object.keys(aliases).some(isReservedAnthropicName), {

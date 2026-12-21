@@ -358,7 +358,8 @@ const readPrivateSetup = (path: string): string | null => {
     if (file.error.reason === "size") throw new SetupConfigSizeError();
     throw new Error("unsafe config file");
   }
-  return file.value === undefined ? null : new TextDecoder("utf-8", { fatal: true }).decode(file.value);
+  // Keep a leading byte order mark in the text. The relay's JSON parser rejects it.
+  return file.value === undefined ? null : new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(file.value);
 };
 
 export const makeRealFsDeps = ({ privateTarget = false } = {}): InitFsDeps & SetupConfigFs => ({
