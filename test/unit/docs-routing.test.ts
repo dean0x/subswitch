@@ -78,6 +78,24 @@ it("documents agy opt-in, data flow, local effects and current limits", () => {
   assertClaims("### agy config keys and limits", ["`providers.agy.holdTimeoutMs` | `150000` | `170000`", "`providers.agy.maxHeldCalls`"]);
 });
 
+const hasHandwrittenAgyBlock = (text: string): boolean =>
+  /["']agy["']\s*:\s*\{|^[ \t]*agy\s*:\s*(?:\{|$)|\bproviders\.agy(?:\.enabled)?\s*[:=]\s*(?:\{|true\b)/m.test(text);
+
+it("keeps agy setup and undo instructions without a hand-written block", () => {
+  assertClaims("## agy (per-turn route)", [
+    "Sign in to `agy` with the Antigravity CLI.",
+    "Run `subswitch login agy` and accept the terms notice.",
+    "`subswitch login agy --accept-terms`",
+    "remove `providers.agy` from your Subswitch config or set its `enabled` field to `false`.",
+  ]);
+  assert.equal(hasHandwrittenAgyBlock(readme), false);
+  for (const sample of [
+    '```json\n{ "providers": { "agy": { "enabled": true } } }\n```',
+    "providers:\n  agy:\n    enabled: true",
+    "`providers.agy.enabled = true`",
+  ]) assert.equal(hasHandwrittenAgyBlock(sample), true, sample);
+});
+
 it("keeps the agy control matrix and release notice explicit about the live check", () => {
   const matrix = section("### agy tool controls and live status");
   assert.match(matrix, /Live check: \*\*not run\*\*/);
