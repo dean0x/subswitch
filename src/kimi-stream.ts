@@ -12,7 +12,7 @@ import { createSseParser, MAX_CONTENT_BLOCKS, type SseEvent } from "./codex-resp
 import { toAnthropicErrorSse, type AnthropicErrorType } from "./errors.js";
 import type { KimiThinkingBlock } from "./kimi-request.js";
 import { isPlainObject, object } from "./plain-object.js";
-import { reasoningKey } from "./together-request.js";
+import { reasoningKey } from "./reasoning-key.js";
 
 /** The client text for each error type of a Kimi reply, for a status and for an error frame. */
 export const KIMI_REPLY_ERRORS: { readonly [T in AnthropicErrorType]: string } = {

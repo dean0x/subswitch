@@ -4,7 +4,8 @@ import { z } from "zod";
 import { createSseParser, MAX_CONTENT_BLOCKS, type SseEvent } from "./codex-response.js";
 import { toAnthropicErrorSse, type AnthropicErrorType } from "./errors.js";
 import { isPlainObject } from "./plain-object.js";
-import { reasoningKey, textReasoningKey } from "./together-request.js";
+import { reasoningKey } from "./reasoning-key.js";
+import { textReasoningKey } from "./together-request.js";
 
 const MAX_ARGUMENT_BYTES = 1024 * 1024; // Across all calls in one response.
 const MAX_REASONING_BYTES = 1024 * 1024;
