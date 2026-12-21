@@ -1,0 +1,65 @@
+import assert from "node:assert/strict";
+import { it } from "node:test";
+import {
+  apiKeyEnvPresence, createApiKeyReader, type ApiKeyReaderDeps, type ApiKeySpec,
+} from "../../src/api-key-reader.js";
+import { KEY_PROVIDER_IDS, NO_KEY, PROVIDER_KEY_SPECS } from "../../src/api-key-specs.js";
+import { PROVIDER_IDS } from "../../src/models.js";
+
+const spec = {
+  label: "Example", envName: "EXAMPLE_AUTH_MARKER", keychainService: "Example item", keychainAccount: "example-account",
+} satisfies ApiKeySpec;
+const fixture = "x".repeat(16);
+const deps: ApiKeyReaderDeps = {
+  env: {}, platform: "darwin", exec: async () => ({ stdout: fixture }), setTimer: () => () => {},
+};
+
+it("lists a key spec or an explicit no-key row for every provider", () => {
+  assert.deepEqual(Object.keys(PROVIDER_KEY_SPECS).sort(), [...PROVIDER_IDS].sort());
+  for (const provider of PROVIDER_IDS) {
+    const row = PROVIDER_KEY_SPECS[provider];
+    if (provider === "together") {
+      assert.deepEqual(row, {
+        label: "Together", envName: "TOGETHER_API_KEY", keychainService: "Subswitch Together API key", keychainAccount: "subswitch",
+      });
+    } else {
+      assert.equal(row, NO_KEY);
+    }
+  }
+});
+
+it("lists each key provider once and excludes every no-key row", () => {
+  const withSpec = PROVIDER_IDS.filter((provider) => PROVIDER_KEY_SPECS[provider] !== NO_KEY);
+  assert.deepEqual([...KEY_PROVIDER_IDS].sort(), withSpec.sort());
+});
+
+it("reads the spec's env entry before it calls Keychain", async (t) => {
+  const env = { EXAMPLE_AUTH_MARKER: `${fixture}\n`, TOGETHER_API_KEY: "" };
+  const exec = t.mock.fn(deps.exec);
+  const reader = createApiKeyReader(spec, { ...deps, env, exec });
+
+  const key = await reader.readKey(new AbortController().signal);
+
+  assert.ok(key.ok && key.value.source === "env" && key.value.key === fixture);
+  assert.equal(exec.mock.callCount(), 0);
+});
+
+it("reports only the format state of the spec's env entry", () => {
+  assert.equal(apiKeyEnvPresence({ EXAMPLE_AUTH_MARKER: `${fixture}\n` }, spec), "present");
+  assert.equal(apiKeyEnvPresence({ EXAMPLE_AUTH_MARKER: "" }, spec), "unknown");
+  assert.equal(apiKeyEnvPresence({ UNRELATED_AUTH_MARKER: fixture }, spec), "absent");
+});
+
+it("uses the spec's Keychain service and account, and reads attributes for presence", async (t) => {
+  const exec = t.mock.fn(deps.exec);
+  const reader = createApiKeyReader(spec, { ...deps, exec });
+
+  assert.equal(await reader.keychainItemPresence(), "present");
+  const key = await reader.readKey(new AbortController().signal);
+
+  assert.ok(key.ok && key.value.source === "keychain" && key.value.key === fixture);
+  const attributes = ["find-generic-password", "-s", "Example item", "-a", "example-account"];
+  assert.deepEqual(exec.mock.calls.map(({ arguments: [file, args] }) => [file, args]), [
+    ["/usr/bin/security", attributes], ["/usr/bin/security", [...attributes, "-w"]],
+  ]);
+});

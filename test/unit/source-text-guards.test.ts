@@ -30,7 +30,7 @@ const SRC_DIR = join(dirname(fileURLToPath(import.meta.url)), "../../src");
 const readSrc = (name: string): string =>
   readFileSync(join(SRC_DIR, name), "utf8");
 
-const KEY_READER = "together-auth.ts";
+const KEY_READERS: ReadonlySet<string> = new Set(["api-key-reader.ts", "together-auth.ts"]);
 
 /**
  * The named uses of the exported key-name constant outside the key reader: one exact
@@ -107,10 +107,10 @@ describe("source-text guards", () => {
 
   it("keeps direct Together key env access in the key reader, including for health", () => {
     const files = globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: SRC_DIR });
-    assert.ok(files.includes(KEY_READER), "The source list must include the Together key reader");
+    for (const reader of KEY_READERS) assert.ok(files.includes(reader), `The source list must include ${reader}`);
     for (const file of files) {
-      if (file === KEY_READER) continue;
-      assert.deepEqual(keyAccessViolations(file, readSrc(file)), [], `Use the Together key reader for env access in src/${file}`);
+      if (KEY_READERS.has(file)) continue;
+      assert.deepEqual(keyAccessViolations(file, readSrc(file)), [], `Use the API key reader for env access in src/${file}`);
     }
   });
 
@@ -515,8 +515,8 @@ it("G5 Cursor control catches a Claude Code override", () => {
   assert.equal(liveCheckHasOverride("env.ANTHROPIC_BASE_URL = base;"), true);
 });
 
-it("uses execFile with no shell for the Together Keychain read", () => {
-  const reader = readSrc("together-auth.ts");
+it("uses execFile with no shell for the API key Keychain read", () => {
+  const reader = readSrc("api-key-reader.ts");
   const factory = readSrc("server.ts");
   assert.match(factory, /exec: promisify\(execFile\)/);
   for (const source of [reader, factory]) {
