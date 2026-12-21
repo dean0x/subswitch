@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import { readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
@@ -94,10 +96,14 @@ for (const [label, scenario, refusal] of [
   });
 }
 
-it("uses an existing binary path and starts exactly one version process with the flag", async (t) => {
+it("starts only the version check and accesses no network, Keychain or agy files on login", async (t) => {
   const f = await fixture(t);
   const fake = fakeAgy(f.home, {}, f.io.env);
   t.after(fake.stop);
+  const network = t.mock.method(globalThis, "fetch", () => assert.fail("Login must not use the network"));
+  const exec = t.mock.method(childProcess, "execFile", () => assert.fail("Login must not call Keychain"));
+  syncBuiltinESMExports();
+  t.after(() => { exec.mock.restore(); syncBuiltinESMExports(); });
   await writeFile(f.configFile, JSON.stringify({ port: 4421,
     providers: { agy: { enabled: false, binaryPath: "/fixture/agy", holdTimeoutMs: 15_000 } } }));
   assert.equal(await f.run(true, { terminal: false }, (path, home) => {
@@ -109,6 +115,8 @@ it("uses an existing binary path and starts exactly one version process with the
   assert.equal(trace.length, 1);
   assert.match(trace[0] ?? "", /"argv":\["--version"\]/);
   assert.equal(f.steps.includes("ask"), false);
+  assert.equal(network.mock.callCount(), 0);
+  assert.equal(exec.mock.callCount(), 0);
   assert.deepEqual(f.steps.filter(step => /^(read|write):/.test(step)), [
     `read:${f.configFile}`, `read:${f.configFile}`, `write:${f.configFile}`,
   ]);
