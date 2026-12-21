@@ -48,17 +48,37 @@ it("refuses a prompt retry before dispatch and stops the gate", () => {
   assert.deepEqual(meter.counts(), { acp: 1, version: 2, prompts: 1, refused: true });
 });
 
-it("refuses a fifth run after the four runs exhaust the total caps", () => {
+const runs = [["text", 1], ["read_search", 1], ["cancel", 2], ["parallel", 1]] as const;
+const useRuns = (count: number) => {
   const meter = createLedger();
   assert.equal(meter.spawn("version"), true);
-  for (const [run, prompts] of [["text", 1], ["read_search", 1], ["cancel", 2], ["parallel", 1]] as const) {
+  for (const [run, prompts] of runs.slice(0, count)) {
     assert.equal(meter.begin(run), true);
     assert.equal(meter.spawn("version"), true);
     assert.equal(meter.spawn("acp"), true);
     for (let i = 0; i < prompts; i++) assert.equal(meter.prompt(), true);
   }
-  assert.equal(meter.begin("text"), false);
-  assert.deepEqual(meter.counts(), { acp: 4, version: 5, prompts: 5, refused: true });
+  return meter;
+};
+
+for (const [label, attempt] of [
+  ["fifth run", (meter) => meter.begin("text")],
+  ["fifth ACP start", (meter) => meter.spawn("acp")],
+  ["sixth version check", (meter) => meter.spawn("version")],
+  ["sixth prompt", (meter) => meter.prompt()],
+] satisfies readonly [string, (meter: ReturnType<typeof createLedger>) => boolean][]) {
+  it(`refuses a ${label} after the four runs exhaust the total caps`, () => {
+    const meter = useRuns(4);
+    assert.equal(attempt(meter), false);
+    assert.deepEqual(meter.counts(), { acp: 4, version: 5, prompts: 5, refused: true });
+  });
+}
+
+it("refuses a third prompt on the reused cancel process before the total cap", () => {
+  const meter = useRuns(3);
+  assert.deepEqual(meter.counts(), { acp: 3, version: 4, prompts: 4, refused: false });
+  assert.equal(meter.prompt(), false);
+  assert.deepEqual(meter.counts(), { acp: 3, version: 4, prompts: 4, refused: true });
 });
 
 it("accepts only the entire exact bounded result batch", () => {
