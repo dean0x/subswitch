@@ -48,3 +48,48 @@ it("replays only the cached thinking for the first assistant tool call", () => {
   assert.deepEqual(keys, ["conversation|tool-first"]);
   assert.deepEqual(body.messages[0]?.content, [...replay, firstTool, secondTool]);
 });
+
+const model = "wire-model";
+const userTurn = { role: "user", content: "read the file" };
+const clientThinking = { type: "thinking", thinking: "client thought", signature: "CLIENT-SIGNATURE-FIXTURE" };
+const build = (fields: Partial<AnthropicRequest>) =>
+  buildMessagesRequest({ model: "client-model", messages: [userTurn], ...fields }, { model, effort, getThinking: () => undefined }).body;
+
+it("sends the canonical model and always asks upstream for a stream", () => {
+  for (const stream of [true, false, undefined]) {
+    const body = build({
+      max_tokens: 512, system: "be brief", temperature: 0.2,
+      tools: [{ name: "Read", input_schema: { type: "object" } }],
+      ...(stream === undefined ? {} : { stream }),
+    });
+    assert.deepEqual(body, {
+      model, max_tokens: 512, system: "be brief", temperature: 0.2,
+      tools: [{ name: "Read", input_schema: { type: "object" } }], messages: [userTurn], stream: true,
+    });
+  }
+});
+
+it("keeps output_config without adding a default effort", () => {
+  const output_config = { format: { type: "json_schema" } };
+  const body = build({ output_config });
+
+  assert.deepEqual(body["output_config"], output_config);
+});
+
+it("drops an assistant turn that holds only thinking", () => {
+  const body = build({ messages: [userTurn, { role: "assistant", content: [clientThinking] }, { role: "user", content: "go on" }] });
+  assert.deepEqual(body.messages, [userTurn, { role: "user", content: "go on" }]);
+});
+
+it("does not change the client request", () => {
+  const request: AnthropicRequest = {
+    model: "client-model", stream: false, metadata: { user_id: "fixture" },
+    messages: [userTurn, { role: "assistant", content: [clientThinking, firstTool] }],
+  };
+  const before = structuredClone(request);
+  buildMessagesRequest(request, { model, effort, conversationKey: "fixture-conversation", getThinking: () => [
+    { type: "thinking", thinking: "upstream thought", signature: "UPSTREAM-SIGNATURE-FIXTURE" },
+    { type: "redacted_thinking", data: "UPSTREAM-REDACTED-FIXTURE" },
+  ] });
+  assert.deepEqual(request, before);
+});

@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
-import { addAbortListener, EventEmitter } from "node:events";
+import { EventEmitter } from "node:events";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { it } from "node:test";
-import { setImmediate as nextTurn } from "node:timers/promises";
 import type { KimiProviderConfig } from "../../src/config.js";
 import { createKimiHandler } from "../../src/kimi-handler.js";
 import type { KimiAuth } from "../../src/kimi-native-auth.js";
@@ -10,7 +9,7 @@ import { isAuthFallbackLogTarget, renderLogLine } from "../../src/logger.js";
 import type { ProviderMessageOptions } from "../../src/provider-handler.js";
 import type { ProviderCredential } from "../../src/provider-auth.js";
 import { ReasoningCache } from "../../src/reasoning-cache.js";
-import { err, ok } from "../../src/result.js";
+import { ok } from "../../src/result.js";
 import { SUBSWITCH_VERSION } from "../../src/version.js";
 
 const KIMI_URL = "https://api.kimi.ai/coding/v1/messages?beta=true";
@@ -56,11 +55,6 @@ class StubResponse extends EventEmitter {
     this.writableEnded = true;
     return this;
   }
-
-  close(): void {
-    this.destroyed = true;
-    this.emit("close");
-  }
 }
 
 /** A client request that carries the client's own Claude sign-in and beta values. */
@@ -93,15 +87,8 @@ const toolReply = sse([start,
   { type: "content_block_stop", index: 1 },
   { type: "message_delta", delta: { stop_reason: "tool_use", stop_sequence: null }, usage: { output_tokens: 9 } },
   { type: "message_stop" }]);
-const sseResponse = (body: string | ReadableStream<Uint8Array>) =>
+const sseResponse = (body: string) =>
   new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
-
-const openSseResponse = (signal: AbortSignal): Response => sseResponse(new ReadableStream<Uint8Array>({
-  start(controller) {
-    controller.enqueue(Buffer.from(sse([start])));
-    addAbortListener(signal, () => controller.error(signal.reason));
-  },
-}));
 
 type Reply = (init: RequestInit) => Response | Promise<Response>;
 type RigOverrides = { readonly auth?: Partial<KimiAuth>; readonly provider?: Partial<KimiProviderConfig> };
@@ -207,18 +194,6 @@ it("uses the safe label in Kimi provider logs when set", async () => {
   assert.deepEqual(logs, ["level=warn event=kimi_request_rejected model=kimi-for-coding errorCode=forced_tool_choice"]);
 });
 
-it("returns a generic request error for a string tool_choice before sign-in or send", async () => {
-  const { send, sent, credentialCalls } = rig([() => sseResponse(textReply)]);
-  const res = await send(request({ tools: [tool], tool_choice: "tool" }));
-
-  assert.equal(res.statusCode, 400);
-  assert.deepEqual(JSON.parse(res.body), { type: "error", error: {
-    type: "invalid_request_error", message: "request body is not a valid messages request",
-  } });
-  assert.equal(credentialCalls(), 0);
-  assert.equal(sent.length, 0);
-});
-
 it("passes a numeric tool choice type through unchanged", async () => {
   const { send, sent, credentialCalls } = rig([() => sseResponse(textReply)]);
   const res = await send(request({ tools: [tool], tool_choice: { type: 5 } }));
@@ -244,92 +219,6 @@ for (const type of ["auto", "any", "none", undefined] as const) {
   });
 }
 
-it("streams Anthropic frames that name the canonical model", async () => {
-  const { send, sent } = rig([() => sseResponse(textReply)]);
-  const res = await send(request({ stream: true }));
-
-  assert.equal(res.statusCode, 200);
-  assert.match(res.headers["content-type"] ?? "", /^text\/event-stream/);
-  assert.match(res.body, /^event: message_start\ndata: \{"type":"message_start","message":\{"id":"msg_kimi_1","type":"message","role":"assistant","model":"kimi-for-coding",/);
-  assert.match(res.body, /"text_delta","text":"hello"/);
-  assert.equal(sent[0]?.body["model"], "kimi-for-coding");
-  assert.equal(sent[0]?.body["stream"], true);
-});
-
-const shortTimeouts = { requestTimeoutMs: 100, streamIdleTimeoutMs: 20 };
-
-it("aborts the Kimi fetch when the client closes after the first frame", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  const res = new StubResponse();
-  const cleanup = new AbortController();
-  const { send, sent } = rig([({ signal }) => {
-    assert.ok(signal);
-    return openSseResponse(AbortSignal.any([signal, cleanup.signal]));
-  }], { provider: shortTimeouts });
-  const run = send(request({ stream: true }), res);
-  t.after(async () => { cleanup.abort(); await run; });
-
-  await nextTurn();
-  assert.match(res.body, /^event: message_start\n/);
-  const signal = sent[0]?.init.signal;
-  assert.ok(signal);
-  assert.equal(signal.aborted, false);
-  res.close();
-
-  assert.equal(signal.aborted, true, "client close must abort the Kimi fetch");
-  await run;
-});
-
-it("returns a 504 and aborts the Kimi fetch at the request timeout before headers", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  const { send, sent } = rig([({ signal }) => new Promise<Response>((_resolve, reject) => {
-    assert.ok(signal);
-    addAbortListener(signal, () => reject(signal.reason));
-  })], { provider: shortTimeouts });
-  const run = send(request({ stream: true }));
-
-  await nextTurn();
-  const signal = sent[0]?.init.signal;
-  assert.ok(signal);
-  t.mock.timers.tick(shortTimeouts.requestTimeoutMs - 1);
-  assert.equal(signal.aborted, false, "the request must wait for its full header deadline");
-  t.mock.timers.tick(1);
-  assert.equal(signal.aborted, true, "the request deadline must abort the Kimi fetch");
-  const res = await run;
-
-  assert.equal(res.statusCode, 504);
-  assert.deepEqual(JSON.parse(res.body), { type: "error", error: { type: "api_error", message: "Kimi request timed out" } });
-});
-
-it("ends a stalled Kimi stream with an SSE error at the idle timeout", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  const res = new StubResponse();
-  const cleanup = new AbortController();
-  // Keep the body open when the fetch signal aborts. The runner must stop the read.
-  const { send } = rig([() => openSseResponse(cleanup.signal)], { provider: shortTimeouts });
-  const run = send(request({ stream: true }), res);
-  t.after(async () => { cleanup.abort(); await run; });
-
-  await nextTurn();
-  assert.match(res.body, /^event: message_start\n/);
-  t.mock.timers.tick(shortTimeouts.streamIdleTimeoutMs - 1);
-  assert.equal(res.writableEnded, false);
-  t.mock.timers.tick(1);
-  await nextTurn();
-
-  assert.equal(res.writableEnded, true, "the idle timeout must end the client stream");
-  assert.ok(res.body.endsWith('event: error\ndata: {"type":"error","error":{"type":"api_error","message":"Kimi stream interrupted"}}\n\n'));
-  await run;
-});
-
-it("returns only an error when a non-stream Kimi reply exceeds the aggregate cap", async () => {
-  const { send } = rig([() => sseResponse(textReply)], { provider: { maxAggregateBytes: 512 } });
-  const res = await send(request({ stream: false }));
-
-  assert.equal(res.statusCode, 502);
-  assert.deepEqual(JSON.parse(res.body), { type: "error", error: { type: "api_error", message: "Kimi stream interrupted" } });
-});
-
 it("returns a fixed 502 when Kimi sends JSON to a stream request", async () => {
   const { send } = rig([() => Response.json({ content: "Unexpected Kimi JSON" })]);
   const res = await send(request({ stream: true }));
@@ -337,19 +226,6 @@ it("returns a fixed 502 when Kimi sends JSON to a stream request", async () => {
   assert.equal(res.statusCode, 502);
   assert.deepEqual(JSON.parse(res.body), {
     type: "error", error: { type: "api_error", message: "Kimi returned a JSON reply to a stream request." },
-  });
-});
-
-it("asks Kimi for a stream and folds it to one JSON reply when the client sends stream false", async () => {
-  const { send, sent } = rig([() => sseResponse(textReply)]);
-  const res = await send(request({ stream: false }));
-
-  assert.equal(sent[0]?.body["stream"], true);
-  assert.equal(res.statusCode, 200);
-  assert.deepEqual(JSON.parse(res.body), {
-    id: "msg_kimi_1", type: "message", role: "assistant", model: "kimi-for-coding",
-    content: [{ type: "text", text: "hello" }], stop_reason: "end_turn", stop_sequence: null,
-    usage: { input_tokens: 5, output_tokens: 2 },
   });
 });
 
@@ -375,18 +251,6 @@ it("keeps Kimi thinking from the client and replays it to Kimi on the tool resul
   ]);
 });
 
-it("answers count_tokens with the local estimate and no upstream call", () => {
-  const { handler, sent, credentialCalls } = rig([]);
-  const res = new StubResponse();
-  const body = Buffer.from(JSON.stringify(request()));
-  handler.handleCountTokens(clientRequest, res as unknown as ServerResponse, body);
-
-  assert.equal(res.statusCode, 200);
-  assert.deepEqual(JSON.parse(res.body), { input_tokens: Math.ceil(body.length / 4) });
-  assert.equal(sent.length, 0);
-  assert.equal(credentialCalls(), 0);
-});
-
 it("replies to a Kimi failure with fixed text and sends nothing to another route", async () => {
   const echo = JSON.stringify({ type: "error", error: { type: "api_error", message: `bad bearer ${ACCESS}` } });
   const { send, sent, logs } = rig([() => new Response(echo, { status: 500, headers: { "retry-after": "17, 18" } })]);
@@ -398,30 +262,6 @@ it("replies to a Kimi failure with fixed text and sends nothing to another route
   assert.deepEqual(sent.map((call) => call.url), [KIMI_URL]);
   assert.equal(JSON.stringify({ body: res.body, logs }).includes(ACCESS), false);
 });
-
-const errorSuffix = '"}}';
-const longErrorBody = '{"error":{"type":"invalid_request_error","message":"'
-  .padEnd(3 * 1024 - errorSuffix.length, "x") + errorSuffix;
-
-for (const [name, body, expected] of [
-  ["an allow-listed type", '{"error":{"type":"overloaded_error"}}', "overloaded_error"],
-  ["an unknown string type", '{"error":{"type":"unlisted_fixture_type"}}', "other"],
-  ["the constructor type", '{"error":{"type":"constructor"}}', "other"],
-  ["the __proto__ type", '{"error":{"type":"__proto__"}}', "other"],
-  ["a non-JSON body", "fixture text", "none"],
-  ["a missing type", '{"error":{}}', "none"],
-  ["a numeric type", '{"error":{"type":5}}', "none"],
-  ["a 3 KiB JSON body that exceeds the peek", longErrorBody, "none"],
-] as const) {
-  it(`logs ${expected} for ${name} in a Kimi HTTP error`, async () => {
-    const { send, logs } = rig([() => new Response(body, { status: 400 })]);
-    await send(request());
-
-    assert.deepEqual(logs, [
-      `level=warn event=kimi_upstream_error model=kimi:kimi-for-coding status=400 upstreamErrorType=${expected}`,
-    ]);
-  });
-}
 
 it("omits the Kimi HTTP error message from every log line and the client reply", async () => {
   const marker = "KIMI-HTTP-ERROR-MESSAGE-FIXTURE-032";
@@ -461,24 +301,4 @@ it("renews the sign-in once after a 401 and then replies with fixed text", async
   assert.deepEqual(JSON.parse(res.body).error, {
     type: "authentication_error", message: "Kimi refused the sign-in. Run `kimi login` in your own Terminal.",
   });
-});
-
-it("replies with the sign-in error and sends no request when the sign-in fails", async () => {
-  const { send, sent } = rig([], { auth: { getCredentials: async () => err({ kind: "auth", message: "fixed sign-in text" }) } });
-  const res = await send(request({ stream: true }));
-
-  assert.equal(res.statusCode, 401);
-  assert.equal(JSON.parse(res.body).error.message, "fixed sign-in text");
-  assert.equal(sent.length, 0);
-});
-
-it("ends a pending sign-in wait when the client closes, with no request to Kimi", async () => {
-  const { send, sent } = rig([], { auth: { getCredentials: () => new Promise(() => {}) } });
-  const res = new StubResponse();
-  const run = send(request({ stream: true }), res);
-  res.close();
-  const settled = await Promise.race([run.then(() => true), nextTurn(false)]);
-
-  assert.equal(settled, true);
-  assert.equal(sent.length, 0);
 });

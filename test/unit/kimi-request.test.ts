@@ -22,20 +22,6 @@ const build = (fields: Partial<AnthropicRequest>, options: Partial<KimiRequestOp
 const blockTypes = (body: ReturnType<typeof build>): string[] => body.messages.flatMap((message) =>
   typeof message.content === "string" ? [] : message.content.map((block) => String(block["type"])));
 
-it("sends the canonical model and always asks Kimi for a stream", () => {
-  for (const stream of [true, false, undefined]) {
-    const body = build({
-      max_tokens: 512, system: "be brief", temperature: 0.2,
-      tools: [{ name: "Read", input_schema: { type: "object" } }],
-      ...(stream === undefined ? {} : { stream }),
-    });
-    assert.deepEqual(body, {
-      model, max_tokens: 512, system: "be brief", temperature: 0.2,
-      tools: [{ name: "Read", input_schema: { type: "object" } }], messages: [userTurn], stream: true,
-    });
-  }
-});
-
 for (const effort of ["low", "high", "max"]) {
   it(`copies output_config and sends Kimi effort ${effort}`, () => {
     const format = { type: "json_schema" };
@@ -56,13 +42,6 @@ for (const effort of ["medium", "xhigh", "toString"]) {
   });
 }
 
-it("keeps output_config without adding a default effort", () => {
-  const output_config = { format: { type: "json_schema" } };
-  const body = build({ output_config });
-
-  assert.deepEqual(body["output_config"], output_config);
-});
-
 it("does not send the client metadata to Kimi", () => {
   const body = build({ metadata: { user_id: "client-account-fixture" } });
   assert.equal(Object.hasOwn(body, "metadata"), false);
@@ -80,11 +59,6 @@ it("removes every inbound thinking and redacted_thinking block", () => {
   for (const secret of ["CLAUDE-SIGNATURE-FIXTURE", "CLAUDE-REDACTED-FIXTURE", "claude thought fixture"]) {
     assert.equal(sent.includes(secret), false, `${secret} must not reach Kimi`);
   }
-});
-
-it("drops an assistant turn that holds only thinking", () => {
-  const body = build({ messages: [userTurn, { role: "assistant", content: [claudeThinking] }, { role: "user", content: "go on" }] });
-  assert.deepEqual(body.messages, [userTurn, { role: "user", content: "go on" }]);
 });
 
 it("replays Kimi thinking only from the server cache, before the content of its tool turn", () => {
@@ -113,14 +87,4 @@ it("replays no thinking without a conversation key or a cache entry", () => {
 
   assert.equal(lookups, 0);
   for (const body of [unkeyed, missed]) assert.deepEqual(blockTypes(body), ["tool_use", "tool_result"]);
-});
-
-it("does not change the client request", () => {
-  const request: AnthropicRequest = {
-    model: "kimi:kimi-for-coding", stream: false, metadata: { user_id: "fixture" },
-    messages: [userTurn, { role: "assistant", content: [claudeThinking, toolUse] }],
-  };
-  const before = structuredClone(request);
-  buildKimiRequest(request, { model, conversationKey, getThinking: () => kimiThinking });
-  assert.deepEqual(request, before);
 });

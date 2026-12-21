@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import { addAbortListener } from "node:events";
 import { IncomingMessage, ServerResponse } from "node:http";
 import { Socket } from "node:net";
 import { it, type TestContext } from "node:test";
-import { createMessagesLegHandler } from "../../src/messages-leg.js";
+import { setImmediate as nextTurn } from "node:timers/promises";
+import { renderLogLine } from "../../src/logger.js";
+import { createMessagesLegHandler, type MessagesLegOptions } from "../../src/messages-leg.js";
 import type { ProviderCredential } from "../../src/provider-auth.js";
 import { providerEvents } from "../../src/provider-events.js";
 import { ReasoningCache } from "../../src/reasoning-cache.js";
@@ -13,18 +16,30 @@ const body = { model: "client-model", stream: false, messages: [{ role: "user", 
 const signInError = { kind: "auth", cause: "credential_refused", message: "Sign-in refused." } as const;
 const credential = { provider: "gemini", authHeaders: { "x-fixture-marker": "leg-only" } } as const;
 
-const rig = (t: TestContext, response: Response) => {
+type RigOptions = {
+  readonly bounds?: Partial<MessagesLegOptions<"gemini">["bounds"]>;
+  readonly getCredentials?: MessagesLegOptions<"gemini">["auth"]["getCredentials"];
+};
+
+const rig = (t: TestContext, reply: Response | typeof fetch, options: RigOptions = {}) => {
   const req = new IncomingMessage(new Socket());
   req.headers = { "x-client-marker": "client-only" };
   const res = new ServerResponse(req);
   const end = t.mock.method(res, "end");
-  const fetchImpl = t.mock.fn<typeof fetch>(async () => response);
-  const getCredentials = t.mock.fn(async () => ok(credential));
+  const write = t.mock.method(res, "write", () => true);
+  const writeHead = t.mock.method(res, "writeHead");
+  const fetchImpl = t.mock.fn<typeof fetch>(typeof reply === "function" ? reply : async () => reply);
+  const getCredentials = t.mock.fn(options.getCredentials ?? (async () => ok(credential)));
   const buildHeaders = t.mock.fn((value: ProviderCredential<"gemini">) => ({ ...value.authHeaders }));
+  const logs: string[] = [];
   const handler = createMessagesLegHandler({
     name: "Example", url, aggregateId: "gemini", events: providerEvents("gemini"),
-    bounds: { requestTimeoutMs: 5000, streamIdleTimeoutMs: 5000, maxSseEventBytes: 1024, maxAggregateBytes: 1024, maxTurnBytes: 128 },
-    logger: { log() {} }, auth: { refreshable: true, getCredentials, forceRefresh: async () => err(signInError) },
+    bounds: {
+      requestTimeoutMs: 5000, streamIdleTimeoutMs: 5000, maxSseEventBytes: 1024, maxAggregateBytes: 1024, maxTurnBytes: 128,
+      ...options.bounds,
+    },
+    logger: { log: (level, event, fields) => logs.push(renderLogLine(level, event, fields)) },
+    auth: { refreshable: true, getCredentials, forceRefresh: async () => err(signInError) },
     cache: new ReasoningCache(4, 4096, true), fetchImpl, buildHeaders,
     renderUpstreamError: (status) => ({ status, type: "api_error", message: "Upstream failed." }),
     jsonReplyError: () => ({ status: 502, type: "api_error", message: "Expected an upstream stream." }),
@@ -35,7 +50,12 @@ const rig = (t: TestContext, response: Response) => {
     },
     effort: { ids: { high: "high" }, default: "high" },
   });
-  return { req, res, end, fetchImpl, getCredentials, buildHeaders, handler };
+  const send = (request: Record<string, unknown>) =>
+    handler.handleMessages(req, res, Buffer.from(JSON.stringify(request)), request, "wire-model");
+  const responseBody = () => [...write.mock.calls, ...end.mock.calls].map((call) => String(call.arguments[0] ?? "")).join("");
+  const sentInit = () => fetchImpl.mock.calls[0]?.arguments[1];
+  const sentBody = () => JSON.parse(String(sentInit()?.body)) as Record<string, unknown>;
+  return { req, res, end, writeHead, fetchImpl, getCredentials, buildHeaders, handler, send, responseBody, sentInit, sentBody, logs };
 };
 
 it("sends a stream without client headers and refuses redirects", async (t) => {
@@ -74,4 +94,205 @@ it("returns a sign-in hand-off without ending the client reply", async (t) => {
   assert.deepEqual(outcome, { kind: "sign_in_failed", reason: "upstream_auth", error: signInError });
   assert.equal(fetchImpl.mock.callCount(), 1);
   assert.equal(end.mock.callCount(), 0);
+});
+
+const request = (fields: Record<string, unknown> = {}) => ({
+  model: "client-model", max_tokens: 256, messages: [{ role: "user", content: "read the file" }], ...fields,
+});
+const sse = (events: readonly { readonly type: string; readonly [key: string]: unknown }[]) =>
+  events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
+const start = { type: "message_start", message: {
+  id: "msg_fixture", type: "message", role: "assistant", model: "upstream-model", content: [],
+  stop_reason: null, stop_sequence: null, usage: { input_tokens: 5, output_tokens: 1 },
+} };
+const textReply = sse([start,
+  { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+  { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "hello" } },
+  { type: "content_block_stop", index: 0 },
+  { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 2 } },
+  { type: "message_stop" },
+]);
+const sseResponse = (body: string | ReadableStream<Uint8Array>) =>
+  new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+const openSseResponse = (signal: AbortSignal) => sseResponse(new ReadableStream<Uint8Array>({
+  start(controller) {
+    controller.enqueue(Buffer.from(sse([start])));
+    addAbortListener(signal, () => controller.error(signal.reason));
+  },
+}));
+const closeClient = (res: ServerResponse) => {
+  res.destroy();
+  res.emit("close");
+};
+
+it("returns a generic request error for a string tool_choice before sign-in or send", async (t) => {
+  const { send, res, responseBody, fetchImpl, getCredentials } = rig(t, sseResponse(textReply));
+  const tool = { name: "Read", input_schema: { type: "object" } };
+  await send(request({ tools: [tool], tool_choice: "tool" }));
+
+  assert.equal(res.statusCode, 400);
+  assert.deepEqual(JSON.parse(responseBody()), { type: "error", error: {
+    type: "invalid_request_error", message: "request body is not a valid messages request",
+  } });
+  assert.equal(getCredentials.mock.callCount(), 0);
+  assert.equal(fetchImpl.mock.callCount(), 0);
+});
+
+it("streams Anthropic frames that name the canonical model", async (t) => {
+  const { send, res, responseBody, writeHead, sentBody } = rig(t, sseResponse(textReply));
+  await send(request({ stream: true }));
+
+  assert.equal(res.statusCode, 200);
+  const headers = writeHead.mock.calls[0]?.arguments.at(-1);
+  const contentType = typeof headers === "object" && "content-type" in headers ? headers["content-type"] : undefined;
+  assert.match(typeof contentType === "string" ? contentType : "", /^text\/event-stream/);
+  assert.match(responseBody(), /^event: message_start\ndata: \{"type":"message_start","message":\{"id":"msg_fixture","type":"message","role":"assistant","model":"wire-model",/);
+  assert.match(responseBody(), /"text_delta","text":"hello"/);
+  assert.equal(sentBody()["model"], "wire-model");
+  assert.equal(sentBody()["stream"], true);
+});
+
+const shortTimeouts = { requestTimeoutMs: 100, streamIdleTimeoutMs: 20 };
+
+it("aborts the upstream fetch when the client closes after the first frame", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const cleanup = new AbortController();
+  const { send, res, responseBody, sentInit } = rig(t, async (_url, init) => {
+    const signal = init?.signal;
+    assert.ok(signal);
+    return openSseResponse(AbortSignal.any([signal, cleanup.signal]));
+  }, { bounds: shortTimeouts });
+  const run = send(request({ stream: true }));
+  t.after(async () => { cleanup.abort(); await run; });
+
+  await nextTurn();
+  assert.match(responseBody(), /^event: message_start\n/);
+  const signal = sentInit()?.signal;
+  assert.ok(signal);
+  assert.equal(signal.aborted, false);
+  closeClient(res);
+
+  assert.equal(signal.aborted, true, "client close must abort the upstream fetch");
+  await run;
+});
+
+it("returns a 504 and aborts the upstream fetch at the request timeout before headers", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { send, res, responseBody, sentInit } = rig(t, (_url, init) => new Promise<Response>((_resolve, reject) => {
+    const signal = init?.signal;
+    assert.ok(signal);
+    addAbortListener(signal, () => reject(signal.reason));
+  }), { bounds: shortTimeouts });
+  const run = send(request({ stream: true }));
+
+  await nextTurn();
+  const signal = sentInit()?.signal;
+  assert.ok(signal);
+  t.mock.timers.tick(shortTimeouts.requestTimeoutMs - 1);
+  assert.equal(signal.aborted, false, "the request must wait for its full header deadline");
+  t.mock.timers.tick(1);
+  assert.equal(signal.aborted, true, "the request deadline must abort the upstream fetch");
+  await run;
+
+  assert.equal(res.statusCode, 504);
+  assert.deepEqual(JSON.parse(responseBody()), { type: "error", error: { type: "api_error", message: "Example request timed out" } });
+});
+
+it("ends a stalled upstream stream with an SSE error at the idle timeout", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const cleanup = new AbortController();
+  // Keep the body open when the fetch signal aborts. The runner must stop the read.
+  const { send, res, responseBody } = rig(t, openSseResponse(cleanup.signal), { bounds: shortTimeouts });
+  const run = send(request({ stream: true }));
+  t.after(async () => { cleanup.abort(); await run; });
+
+  await nextTurn();
+  assert.match(responseBody(), /^event: message_start\n/);
+  t.mock.timers.tick(shortTimeouts.streamIdleTimeoutMs - 1);
+  assert.equal(res.writableEnded, false);
+  t.mock.timers.tick(1);
+  await nextTurn();
+
+  assert.equal(res.writableEnded, true, "the idle timeout must end the client stream");
+  assert.ok(responseBody().endsWith('event: error\ndata: {"type":"error","error":{"type":"api_error","message":"Example stream interrupted"}}\n\n'));
+  await run;
+});
+
+it("returns only an error when a non-stream reply exceeds the aggregate cap", async (t) => {
+  const { send, res, responseBody } = rig(t, sseResponse(textReply), { bounds: { maxAggregateBytes: 512 } });
+  await send(request({ stream: false }));
+
+  assert.equal(res.statusCode, 502);
+  assert.deepEqual(JSON.parse(responseBody()), { type: "error", error: { type: "api_error", message: "Example stream interrupted" } });
+});
+
+it("asks upstream for a stream and folds it to one JSON reply when the client sends stream false", async (t) => {
+  const { send, res, responseBody, sentBody } = rig(t, sseResponse(textReply));
+  await send(request({ stream: false }));
+
+  assert.equal(sentBody()["stream"], true);
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(JSON.parse(responseBody()), {
+    id: "msg_fixture", type: "message", role: "assistant", model: "wire-model",
+    content: [{ type: "text", text: "hello" }], stop_reason: "end_turn", stop_sequence: null,
+    usage: { input_tokens: 5, output_tokens: 2 },
+  });
+});
+
+it("answers count_tokens with the local estimate and no upstream call", (t) => {
+  const { handler, req, res, responseBody, fetchImpl, getCredentials } = rig(t, new Response(null));
+  const body = Buffer.from(JSON.stringify(request()));
+  handler.handleCountTokens(req, res, body);
+
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(JSON.parse(responseBody()), { input_tokens: Math.ceil(body.length / 4) });
+  assert.equal(fetchImpl.mock.callCount(), 0);
+  assert.equal(getCredentials.mock.callCount(), 0);
+});
+
+const errorSuffix = '"}}';
+const longErrorBody = '{"error":{"type":"invalid_request_error","message":"'
+  .padEnd(3 * 1024 - errorSuffix.length, "x") + errorSuffix;
+
+for (const [name, body, expected] of [
+  ["an allow-listed type", '{"error":{"type":"overloaded_error"}}', "overloaded_error"],
+  ["an unknown string type", '{"error":{"type":"unlisted_fixture_type"}}', "other"],
+  ["the constructor type", '{"error":{"type":"constructor"}}', "other"],
+  ["the __proto__ type", '{"error":{"type":"__proto__"}}', "other"],
+  ["a non-JSON body", "fixture text", "none"],
+  ["a missing type", '{"error":{}}', "none"],
+  ["a numeric type", '{"error":{"type":5}}', "none"],
+  ["a 3 KiB JSON body that exceeds the peek", longErrorBody, "none"],
+] as const) {
+  it(`logs ${expected} for ${name} in an upstream HTTP error`, async (t) => {
+    const { send, logs } = rig(t, new Response(body, { status: 400 }));
+    await send(request());
+
+    assert.deepEqual(logs, [
+      `level=warn event=gemini_upstream_error model=client-model status=400 upstreamErrorType=${expected}`,
+    ]);
+  });
+}
+
+it("replies with the sign-in error and sends no request when the sign-in fails", async (t) => {
+  const { send, res, responseBody, fetchImpl } = rig(t, new Response(null), {
+    getCredentials: async () => err({ kind: "auth", message: "fixed sign-in text" }),
+  });
+  await send(request({ stream: true }));
+
+  assert.equal(res.statusCode, 401);
+  assert.equal(JSON.parse(responseBody()).error.message, "fixed sign-in text");
+  assert.equal(fetchImpl.mock.callCount(), 0);
+});
+
+it("ends a pending sign-in wait when the client closes, with no upstream request", async (t) => {
+  const { send, res, fetchImpl } = rig(t, new Response(null), {
+    getCredentials: () => new Promise(() => {}),
+  });
+  const run = send(request({ stream: true }));
+  closeClient(res);
+  const settled = await Promise.race([run.then(() => true), nextTurn(false)]);
+
+  assert.equal(settled, true);
+  assert.equal(fetchImpl.mock.callCount(), 0);
 });
