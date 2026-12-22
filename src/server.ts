@@ -68,9 +68,10 @@ import { PinMap } from "./fallback-plan.js";
 import {
   aliasesByProvider, enumerateDestinations, withCredential, codexCredentialFor, explicitAliasConflicts, isLoopbackHost, kimiCredentialFor,
   authFallbackSourceAllowed, authFallbackSourceErrors, credentialKeyProvider, directRequestable, parseCredentialUrl,
-  routingNameCollisions, isRemovedProvider, providerConfigFor, providerState, readBoundedRegularFile, PROJECT_ALIAS_REJECTED, PROVIDER_ADMISSION,
+  routingNameCollisions, isRemovedProvider, providerConfigFor, providerState, PROJECT_ALIAS_REJECTED, PROVIDER_ADMISSION,
   type Config, type CredentialKindTable, type CursorProviderConfig, type LoadConfigResult, type RoutingDestination,
 } from "./config.js";
+import { readBoundedRegularFile } from "./bounded-file.js";
 import { createConsoleLogger, isAuthFallbackLogTarget, noopLogger, type Logger } from "./logger.js";
 import { CLAUDE_EVENTS, OPENAI_EVENTS, ANTHROPIC_EVENTS, providerEvents } from "./provider-events.js";
 import { decideRoute } from "./router.js";

@@ -1,5 +1,5 @@
 import { parentPort, Worker, workerData } from "node:worker_threads";
-import { readBoundedRegularFile } from "./config.js";
+import { readBoundedRegularFile } from "./bounded-file.js";
 import type { DoctorJsonDeps } from "./doctor-json.js";
 import { err, ok } from "./result.js";
 

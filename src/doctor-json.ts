@@ -1,10 +1,11 @@
 import { isUtf8 } from "node:buffer";
 import { isAbsolute, join } from "node:path";
 import { abortable } from "./abortable.js";
+import type { BoundedFileReadError } from "./bounded-file.js";
 import { codexRecordState } from "./codex-auth.js";
 import type { AppBundleTrustFs } from "./binary-trust.js";
 import { credentialKeyProvider, directProviderState, providerConfigFor, kimiCredentialFor, MAX_CONFIG_BYTES,
-  type BoundedFileReadError, type LoadConfigResult, type OllamaProviderConfig } from "./config.js";
+  type LoadConfigResult, type OllamaProviderConfig } from "./config.js";
 import { formatOllamaAddress, parseOllamaAddress } from "./ollama-address.js";
 import { probeOllama, type OllamaHttpBudget, type OllamaHttpDeps } from "./ollama-http.js";
 import { connectRefused, detectOllamaInstall } from "./ollama-install.js";
