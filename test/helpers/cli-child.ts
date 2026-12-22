@@ -23,7 +23,9 @@ import { isPlainObject } from "../../src/plain-object.js";
 import { reserveTestPort } from "./test-port.js";
 
 export const CLI_ENTRY = fileURLToPath(new URL("../../src/cli.ts", import.meta.url));
+const BUILT_CLI_ENTRY = fileURLToPath(new URL("../../dist/cli.js", import.meta.url));
 const TSX = import.meta.resolve("tsx");
+const REGISTER_TSX = new URL("./register-tsx.mjs", import.meta.url).href;
 const DENY_PRELOAD = new URL("./deny-exec-file.ts", import.meta.url).href;
 
 /** The variables that only the helper sets. */
@@ -68,6 +70,11 @@ export interface CliChildOptions {
    * in it.
    */
   readonly recordFsUnder?: string;
+  /**
+   * Start the built program in dist, which `npm test` builds first. Use it for a test of a short
+   * deadline in the product: from source, the compile time of the child uses part of that deadline.
+   */
+  readonly built?: boolean;
   /** Select the macOS paths and stub TLS probes. The preload still refuses all exec calls. */
   readonly offlineDarwin?: boolean;
 }
@@ -139,9 +146,10 @@ export const cliChildCommand = (
   }
   const allow = options.allowNodeArgs === undefined ? {} : { SUBSWITCH_TEST_EXEC_ALLOW: JSON.stringify(options.allowNodeArgs) };
   const watch = options.recordFsUnder === undefined ? {} : { SUBSWITCH_TEST_FS_WATCH: recordedFolder(folders, options.recordFsUnder) };
+  const [loader, entry] = options.built === true ? [REGISTER_TSX, BUILT_CLI_ENTRY] : [TSX, CLI_ENTRY];
   return {
     file: process.execPath,
-    args: ["--import", TSX, "--import", DENY_PRELOAD, CLI_ENTRY, ...cliArgs],
+    args: ["--import", loader, "--import", DENY_PRELOAD, entry, ...cliArgs],
     cwd,
     env: {
       PATH: process.env["PATH"], TMPDIR: process.env["TMPDIR"], ...extra, SUBSWITCH_CONFIG: config,
