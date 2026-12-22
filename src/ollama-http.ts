@@ -8,7 +8,8 @@ import type { Duplex } from "node:stream";
 import { abortable } from "./abortable.js";
 import { parseOllamaAddress } from "./ollama-address.js";
 import type { OllamaAddress } from "./ollama-address.js";
-import { OLLAMA_SHOW_REPLY_BYTES, OLLAMA_TAGS_REPLY_BYTES, OLLAMA_VERSION_REPLY_BYTES } from "./ollama-discovery.js";
+import { OLLAMA_SHOW_REPLY_BYTES, OLLAMA_TAGS_REPLY_BYTES, OLLAMA_VERSION_REPLY_BYTES,
+  parseOllamaTagsReply, parseOllamaVersionReply } from "./ollama-discovery.js";
 import { isOllamaCloudName, parseOllamaModelId } from "./ollama-models.js";
 import type { OllamaExplicitRunner } from "./ollama-models.js";
 import { proveOllamaOwner } from "./ollama-owner.js";
@@ -126,7 +127,8 @@ function connectionScope(budget: OllamaHttpBudget, agent: SingleSocketAgent) {
     agent.socket?.destroy();
   }
   const timer = setTimeout(() => { timedOut = true; close(); }, budget.deadline - Date.now()).unref();
-  budget.signal.addEventListener("abort", close, { once: true });
+  if (budget.signal.aborted) close();
+  else budget.signal.addEventListener("abort", close, { once: true });
   const failure = (): OllamaHttpFailure | undefined => stopped(budget) ?? (timedOut ? { code: "timeout" } : undefined);
   return { signal, close, failure };
 }
@@ -412,7 +414,12 @@ export function probeOllama(address: string, budget: OllamaHttpBudget, deps?: Ol
     const version = await connection.readVersion();
     if (!version.ok) return version;
     if (version.value.status !== 200) return err<OllamaHttpFailure>({ code: "bad_reply" });
+    const parsed = parseOllamaVersionReply(version.value.text);
+    if (!parsed.ok) return parsed.error === "too_old" ? err<OllamaHttpFailure | { readonly code: "too_old" }>({ code: "too_old" }) : badReply;
     const tags = await connection.readTags();
-    return tags.ok ? ok({ version: version.value, tags: tags.value }) : tags;
+    if (!tags.ok) return tags;
+    if (tags.value.status !== 200) return badReply;
+    const discovered = parseOllamaTagsReply(tags.value.text, address, parsed.value);
+    return discovered.ok ? ok({ version: parsed.value, ...discovered.value }) : badReply;
   }, deps);
 }
