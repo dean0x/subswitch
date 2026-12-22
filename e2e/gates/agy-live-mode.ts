@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { agyAllowKey, agyBridgeTool, agyHookAnswer, agyToolName, toolCallId, type AgyHookBranch } from "../../src/agy-controls.js";
 import type { AgyAcpFact } from "../../src/agy-acp.js";
 import { AGY_ERRORS, type AgyErrorCode } from "../../src/agy-errors.js";
-import type { AgyToolUse } from "../../src/agy-history.js";
+import { isDeferredPlaceholder, type AgyToolUse } from "../../src/agy-history.js";
 import type { AgyLegProbe } from "../../src/agy-leg.js";
 import { AGY_MCP_PATH } from "../../src/agy-mcp.js";
 import type { AgyProcess, AgyRunner } from "../../src/agy-runner.js";
@@ -146,14 +146,11 @@ function observeCalls(child: AgyProcess, byteCap: number, bridge: string | undef
   } };
 }
 
-/** Claude Code 2.1.355 adds one deferred placeholder to its tool list. Do not offer it to agy. */
+/** Accept only the two client tools. Claude Code can add one deferred placeholder. */
 const clientTools = (value: unknown): readonly unknown[] | undefined => {
   if (value === undefined) return [];
   if (!Array.isArray(value) || value.length > CLIENT_TOOLS.size + 1) return undefined;
-  const tools = value.filter((tool: unknown) => {
-    const row = object(tool);
-    return row?.name !== "DeferredToolPlaceholder" || row.defer_loading !== true;
-  });
+  const tools = value.filter((tool: unknown) => !isDeferredPlaceholder(object(tool)));
   return tools.length <= CLIENT_TOOLS.size && tools.every((tool) => {
     const row = object(tool);
     return typeof row?.name === "string" && CLIENT_TOOLS.has(row.name) && object(row.input_schema) !== undefined;
