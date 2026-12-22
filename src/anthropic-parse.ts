@@ -98,6 +98,15 @@ export const textOfBlocks = (blocks: readonly Block[]): string =>
     .join("\n\n");
 
 /**
+ * Claude Code can send a system message in the middle of the conversation. Give its text for a user turn,
+ * in the tag that Claude Code uses for such text. Returns `undefined` when the message has no text.
+ */
+export const systemReminder = (content: string | readonly Block[]): string | undefined => {
+  const text = typeof content === "string" ? content : textOfBlocks(content);
+  return text === "" ? undefined : `<system-reminder>\n${text}\n</system-reminder>`;
+};
+
+/**
  * Text of a translated `tool_result` for a destination that has no tool-error
  * field (OpenAI Responses `function_call_output`, chat-completions `tool`
  * messages). The marker keeps a failed tool result from reading as a success.

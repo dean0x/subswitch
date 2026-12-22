@@ -1026,6 +1026,8 @@ This row identifies the provider in auto mode. It does not check the sign-in or 
 - Thinking blocks in the client history are not sent to Kimi, because their signatures
   belong to another service. Kimi thinking is not shown to the client. SubSwitch keeps the
   Kimi thinking of a tool turn in process memory and sends it back only to Kimi.
+- Claude Code loads some tools only when it needs them. Kimi gets such a tool after a tool search finds it.
+  A system message inside the conversation goes to Kimi as a reminder in the user message before it.
 
 ### Kimi failures
 
@@ -1108,6 +1110,9 @@ Bare `glm-5.3` and `glm-5.3-flash` still select Together and use your Together b
 This route uses the international endpoint only. It does not accept `[1m]` names or custom aliases.
 Do not use Z.ai as a redirect target, fallback target, or `authFallbacks` source. The Codex client cannot use this route.
 
+**Tools and system messages.** Claude Code loads some tools only when it needs them. Z.ai gets such a tool after a tool search finds it.
+A system message inside the conversation goes to Z.ai as a reminder in the user message before it.
+
 **Failures.**
 
 | What you see | What to do |
@@ -1128,7 +1133,8 @@ The relay does not send a failed request to another provider. After a stream sta
 From a source checkout, run `npm run probe:zai -- --dry-run --evidence-root "$evidence_root"` with a private, absolute evidence folder.
 The dry run makes no provider calls. To check the protocol with your own plan key, use `--live` instead of `--dry-run`.
 Live mode refuses CI and requires a terminal and consent to the limits.
-It sends at most six requests with up to 256 output tokens each, with no retries.
+It sends at most seven requests with up to 256 output tokens each, with no retries.
+The last request continues a conversation after a tool search of Claude Code. If Z.ai refuses it, the report shows the HTTP status and an error class.
 The check uses its own config and client folder. It tests the Messages protocol, not a native Claude Code session.
 
 ## Ollama (local models)
