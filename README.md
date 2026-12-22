@@ -1028,6 +1028,7 @@ This row identifies the provider in auto mode. It does not check the sign-in or 
   Kimi thinking of a tool turn in process memory and sends it back only to Kimi.
 - Claude Code loads some tools only when it needs them. Kimi gets such a tool after a tool search finds it.
   A system message inside the conversation goes to Kimi as a reminder in the user message before it.
+  The `context_management` field of Claude Code does not go to Kimi, because it needs a beta header that the relay does not send.
 
 ### Kimi failures
 
@@ -1112,6 +1113,7 @@ Do not use Z.ai as a redirect target, fallback target, or `authFallbacks` source
 
 **Tools and system messages.** Claude Code loads some tools only when it needs them. Z.ai gets such a tool after a tool search finds it.
 A system message inside the conversation goes to Z.ai as a reminder in the user message before it.
+The `context_management` field of Claude Code does not go to Z.ai, because it needs a beta header that the relay does not send.
 
 **Failures.**
 
@@ -1134,7 +1136,8 @@ From a source checkout, run `npm run probe:zai -- --dry-run --evidence-root "$ev
 The dry run makes no provider calls. To check the protocol with your own plan key, use `--live` instead of `--dry-run`.
 Live mode refuses CI and requires a terminal and consent to the limits.
 It sends at most seven requests with up to 256 output tokens each, with no retries.
-The last request continues a conversation after a tool search of Claude Code. If Z.ai refuses it, the report shows the HTTP status and an error class.
+The last request to the relay has the fields that Claude Code sends, and it continues a conversation after a tool search. The other requests are simple.
+If Z.ai refuses the last request, the report shows the HTTP status and an error class. The result `accepted_but_cut` means that Z.ai accepted the request, but the reply used all output tokens. This result is a pass.
 The check uses its own config and client folder. It tests the Messages protocol, not a native Claude Code session.
 
 ## Ollama (local models)
@@ -1723,6 +1726,8 @@ system entry to the top-level `system` field. A leading entry comes before the f
 user or assistant message. A later text-only `role: "system"` entry keeps its position,
 role and content in `messages[]`. This form is not live-verified.
 SubSwitch refuses a system entry with a non-text block before it sends the request.
+SubSwitch does not send `context_management` or the `thinking.display` values that need a beta header, for example `updates`.
+The values `summarized` and `omitted` go to the target. Without `context_management`, the target uses its own default for earlier thinking.
 The explicit Messages probe supports only [simulated dry runs](e2e/README.md#explicit-messages-route-probe).
 
 A custom endpoint can ignore the entry without an error. If it returns 400

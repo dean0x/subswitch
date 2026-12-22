@@ -1,5 +1,6 @@
 import { systemReminder } from "./anthropic-parse.js";
 import type { AnthropicMessage, AnthropicRequest } from "./anthropic-wire-types.js";
+import { withoutBetaFields } from "./beta-fields.js";
 import { selectEffortId, type Effort } from "./effort.js";
 import { isPlainObject } from "./plain-object.js";
 import { reasoningKey } from "./reasoning-key.js";
@@ -80,20 +81,14 @@ const addSystemText = (messages: AnthropicMessage[], { content }: AnthropicMessa
   messages[messages.length - 1] = { ...last, content: [...before, reminder] };
 };
 
-/** `display` tells Claude how to show its thinking. This leg never shows the thinking of the provider. */
-const mapThinking = (thinking: unknown): unknown => {
-  if (!isPlainObject(thinking)) return thinking;
-  const { display: _display, ...fields } = thinking;
-  return fields;
-};
-
 /** Build the upstream body from a parsed request without a change to the client request. */
 export const buildMessagesRequest = (request: AnthropicRequest, options: MessagesRequestOptions) => {
   const { conversationKey, getThinking, effort: effortPolicy } = options;
   const replay = (toolId: string): readonly MessagesThinkingBlock[] | undefined =>
     conversationKey === undefined ? undefined : getThinking(reasoningKey(conversationKey, toolId));
   // Client metadata can name the client account, so it stays local.
-  const { metadata: _metadata, output_config, tools: clientTools, tool_choice, thinking, ...fields } = request;
+  // This leg never shows the thinking of the provider, so the provider gets no display value.
+  const { metadata: _metadata, output_config, tools: clientTools, tool_choice, ...fields } = withoutBetaFields(request, []);
   let outputConfig = output_config;
   let droppedEffort: string | undefined;
   if (effortPolicy !== undefined && output_config !== undefined) {
@@ -115,7 +110,6 @@ export const buildMessagesRequest = (request: AnthropicRequest, options: Message
   // Both client modes use the same upstream stream. The runner folds it for a JSON reply.
   const body: MessagesRequestBody = {
     ...fields, ...(outputConfig === undefined ? {} : { output_config: outputConfig }),
-    ...(thinking === undefined ? {} : { thinking: mapThinking(thinking) }),
     ...(tools.length === 0 ? {} : { tools, ...(tool_choice === undefined ? {} : { tool_choice }) }),
     model: options.model, messages, stream: true,
   };

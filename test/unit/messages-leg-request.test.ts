@@ -163,6 +163,11 @@ it("sends thinking without the display field", () => {
   assert.equal(Object.hasOwn(build({}), "thinking"), false);
 });
 
+it("does not send context management, because its beta header stays local", () => {
+  const context_management = { edits: [{ type: "clear_thinking_20251015", keep: "all" }] };
+  assert.deepEqual(build({ context_management, temperature: 1 }), { model, messages: [userTurn], stream: true, temperature: 1 });
+});
+
 it("does not change a client request that holds the new forms", () => {
   const request: AnthropicRequest = { model: "client-model", tools: FOUND_TOOLS, thinking: { type: "adaptive", display: "updates" },
     messages: [{ role: "user", content: [searchResult("search", "WebFetch")] }, system("note")] };

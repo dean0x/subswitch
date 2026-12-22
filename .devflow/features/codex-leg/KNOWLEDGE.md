@@ -349,7 +349,7 @@ client /v1/messages (Kimi model, exact id, family or alias)
   → resolveModel → provider "kimi" → deps.providers.kimi.handleMessages
        enabled: false → notOptedInHandler: fixed local 400, no file or network read
   → createKimiHandler: parse request, refuse tool_choice type "tool", canonical model, deriveConversationKey
-  → buildKimiRequest: strip client thinking + metadata, replay cached Kimi thinking, stream: true
+  → buildKimiRequest: strip client thinking + metadata + context_management, replay cached Kimi thinking, stream: true
        buildMessagesRequest (shared with Z.ai) sends only plain forms: found tools without `defer_loading`,
        `tool_reference` as text, a system message as a reminder in the user turn before it, no `thinking.display`
   → runTranslatedLeg (auth = createKimiAuth, redirect "error", abortOnResponseTimeout, logUpstreamErrorType)
@@ -383,7 +383,7 @@ The manager has two deadlines: the renewal (`RENEWAL_DEADLINE_MS`, under the loc
 
 - The handler refuses `tool_choice` type `"tool"` with a local 400 before it reads the sign-in. It logs `kimi_request_rejected` with `errorCode=forced_tool_choice`. Other values pass through unchanged.
 - Only Kimi adds `upstreamErrorType` to the shared upstream HTTP error log. The field is a known Anthropic type, `other` for an unknown string, or `none` when the first 2 KiB of the body is not a JSON object with a string `error.type`.
-- The request omits `metadata`, replaces `model` with the canonical id, and sets `stream: true`. Both client modes use the upstream stream. The runner folds it with `aggregateFrames(frames, "kimi")` for a JSON reply. A JSON reply to a stream request is a fixed 502.
+- The request omits `metadata` and `context_management` (a beta field, and the route sends no beta header), replaces `model` with the canonical id, and sets `stream: true`. Both client modes use the upstream stream. The runner folds it with `aggregateFrames(frames, "kimi")` for a JSON reply. A JSON reply to a stream request is a fixed 502.
 - The request copies `output_config`. It sends only `low`, `high` or `max` as effort and keeps the other fields. For a dropped effort, the handler logs `unsupported_effort_dropped` once with `medium`, `xhigh` or `other`. Schema 4 reports the wire efforts and the Kimi default, `high`.
 - A client assistant turn that holds only thinking is dropped. The cached Kimi thinking comes first in the content of its tool turn, found by the first `tool_use` id of that turn. The cache entry must pass `isKimiThinkingBlock`, or nothing is replayed.
 - The translator accepts only `ping`, `message_start`, the block events, `message_delta`, `message_stop` and `error`; an unknown event is a warning and is dropped. A second `message_start`, a bad block index, an unsupported block or delta, an event over `maxSseEventBytes`, an open block at the end, or a stream that ends early gives one fixed `api_error` frame. The model name in `message_start` is the canonical id.

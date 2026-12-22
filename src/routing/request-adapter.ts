@@ -1,6 +1,7 @@
 import { reverseRequest } from "../claude-adapter.js";
 import { translateRequest } from "../codex-request.js";
 import { AnthropicRequestSchema } from "../anthropic-wire-types.js";
+import { STABLE_DISPLAYS, withoutBetaFields } from "../beta-fields.js";
 import { CLAUDE_SUBSCRIPTION_PREAMBLE } from "../claude-contract.js";
 import { ClaudeCache } from "../claude-cache.js";
 import { ReverseState } from "../claude-state.js";
@@ -107,7 +108,7 @@ export function adaptRequest(request: RequestAdaptation): {
     throw new RoutingError("continuity_unavailable", 409);
   // Check thinking and continuity before system instruction placement.
   if (protocol === "messages" && ingress === "messages")
-    body = normalizeToolSearch(normalizeMessagesInstructions(body));
+    body = withoutBetaFields(normalizeToolSearch(normalizeMessagesInstructions(body)), STABLE_DISPLAYS);
   if (
     protocol === "responses" &&
     ingress === "responses" &&

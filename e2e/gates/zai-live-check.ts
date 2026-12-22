@@ -42,9 +42,11 @@ type SimulatedName = keyof typeof SIMULATED_CODES;
 type ProbeName = "stream_and_effort" | "tool_call_and_fold" | "tool_replay" | "tool_cache_miss" | "count_tokens" |
   "cancel" | "bad_key" | "tool_search" | SimulatedName;
 /** `status` is the HTTP status of Z.ai. `errorClass` is a fixed name, never a text of the provider. */
-type Refusal = { readonly status?: number; readonly errorClass: keyof typeof ZAI_REPLY_ERRORS | "not_sent" | "max_tokens" | "no_normal_message" };
-type Check = { readonly name: ProbeName; readonly source: "live" | "simulated"; readonly ok: boolean; readonly code?: number } & Partial<Refusal>;
-type Case = { readonly name: ProbeName; sent: boolean; cancelled: boolean; complete: boolean; status?: number; authEnvelope?: boolean;
+type Refusal = { readonly status?: number; readonly errorClass: keyof typeof ZAI_REPLY_ERRORS | "not_sent" | "no_normal_message" };
+type Check = { readonly name: ProbeName; readonly source: "live" | "simulated"; readonly ok: boolean; readonly code?: number;
+  /** Z.ai accepted the request, but the reply used all output tokens. */
+  readonly result?: "accepted_but_cut" } & Partial<Refusal>;
+type Case = { readonly name: ProbeName; sent: boolean; cancelled: boolean; complete: boolean; cut?: boolean; status?: number; authEnvelope?: boolean;
   errorClass?: Refusal["errorClass"] };
 
 // A bare 401 gets the same fixed relay reply. Check the wire envelope independently within the relay's peek limit.
@@ -107,7 +109,7 @@ export function capTransport(mode: Mode, wire: (name: ProbeName, url: string, in
     if (body === undefined || body["model"] !== WIRE_MODEL || body["stream"] !== true || "metadata" in body) return deny();
     const tokens = body["max_tokens"];
     if (typeof tokens !== "number" || !Number.isInteger(tokens) || tokens < 1 || tokens > MAX_TOKENS) return deny();
-    if (permit.name === "tool_search" ? !hasPlainToolSearch(body) : !hasExpectedTurns(permit.name, body, readOutput)) return deny();
+    if (permit.name === "tool_search" ? !isToolSearchWire(body) : !hasExpectedTurns(permit.name, body, readOutput)) return deny();
     const effort = body["output_config"];
     if (permit.name === "stream_and_effort" && (!isPlainObject(effort) || effort["effort"] !== "low")) return deny();
 
@@ -140,26 +142,36 @@ const TOOL_REQUEST = { ...MAIN_REQUEST, tools: [TOOL], messages: [TOOL_ASK], too
 const FIXTURE_USE = { type: "tool_use", id: "toolu_probe", name: TOOL.name, input: {} };
 const SSE = { "content-type": "text/event-stream" };
 
-// The forms that Claude Code 2.1.355 sends after a tool search. All values are made by hand.
+// One full request with the fields and forms that Claude Code 2.1.355 sends after a tool search. All values are made by hand.
 const deferred = (name: string) => ({ name, description: "A deferred tool.", input_schema: { type: "object", properties: {} }, defer_loading: true });
 const SEARCH_TOOL = { name: "ToolSearch", description: "Load a deferred tool.",
   input_schema: { type: "object", properties: { query: { type: "string" } }, required: ["query"] } };
-const SEARCH_TURNS = [
-  { role: "user", content: `Find the tool ${TOOL.name}. Do not call it. Then reply with the word ready.` },
-  { role: "assistant", content: [{ type: "tool_use", id: "toolu_search", name: "ToolSearch", input: { query: `select:${TOOL.name}` } }] },
-];
+const textBlock = (text: string) => ({ type: "text", text });
+const SEARCH_ASK = [textBlock("This is the context of the session."),
+  textBlock(`Find the tool ${TOOL.name}. Do not call it. Then reply with the word ready.`)];
+const SEARCH_CALL = { role: "assistant", content: [{ type: "tool_use", id: "toolu_search", name: "ToolSearch", input: { query: `select:${TOOL.name}` } }] };
 const searchResult = (...content: readonly object[]) => ({ type: "tool_result", tool_use_id: "toolu_search", content });
-const TOOL_SEARCH_REQUEST = { ...MAIN_REQUEST, stream: false,
-  tools: [SEARCH_TOOL, deferred("other_fixture"), { ...TOOL, defer_loading: true }, deferred("DeferredToolPlaceholder")],
-  messages: [...SEARCH_TURNS, { role: "user", content: [searchResult({ type: "tool_reference", tool_name: TOOL.name })] },
-    { role: "system", content: "The search is complete." }] };
-/** The plain forms that Z.ai must get for this request. */
-const TOOL_SEARCH_WIRE = {
-  tools: [SEARCH_TOOL, TOOL],
-  messages: [...SEARCH_TURNS, { role: "user", content: [searchResult({ type: "text", text: `Tool found: ${TOOL.name}` }),
-    { type: "text", text: "<system-reminder>\nThe search is complete.\n</system-reminder>" }] }],
+/** The relay sends these fields without a change. */
+const CLIENT_FIELDS = {
+  system: [{ type: "text", text: "You are a coding agent.", cache_control: { type: "ephemeral" } }],
+  output_config: { effort: "high" },
 };
-const hasPlainToolSearch = ({ tools, messages }: Record<string, unknown>): boolean => isDeepStrictEqual({ tools, messages }, TOOL_SEARCH_WIRE);
+export const TOOL_SEARCH_REQUEST = { ...MAIN_REQUEST, ...CLIENT_FIELDS, stream: false,
+  thinking: { type: "adaptive", display: "updates" }, metadata: { user_id: "fixture-client" },
+  context_management: { edits: [{ type: "clear_thinking_20251015", keep: "all" }] },
+  tools: [SEARCH_TOOL, deferred("other_fixture"), { ...TOOL, defer_loading: true }, deferred("DeferredToolPlaceholder")],
+  messages: [{ role: "user", content: SEARCH_ASK }, { role: "system", content: [textBlock("This is a note.")] }, SEARCH_CALL,
+    { role: "user", content: [searchResult({ type: "tool_reference", tool_name: TOOL.name })] },
+    { role: "system", content: "The search is complete." }] };
+/** The body that Z.ai must get for this request. */
+const TOOL_SEARCH_WIRE = {
+  ...CLIENT_FIELDS, model: WIRE_MODEL, max_tokens: MAX_TOKENS, stream: true, thinking: { type: "adaptive" },
+  tools: [SEARCH_TOOL, TOOL],
+  messages: [{ role: "user", content: [...SEARCH_ASK, textBlock("<system-reminder>\nThis is a note.\n</system-reminder>")] }, SEARCH_CALL,
+    { role: "user", content: [searchResult(textBlock(`Tool found: ${TOOL.name}`)),
+      textBlock("<system-reminder>\nThe search is complete.\n</system-reminder>")] }],
+};
+const isToolSearchWire = (body: Record<string, unknown>): boolean => isDeepStrictEqual(body, TOOL_SEARCH_WIRE);
 
 export const simulatedWire = async (fixtureName: string, name: ProbeName, { headers, signal }: RequestInit): Promise<Response> => {
   if (name === "bad_key") return Response.json({ error: { code: 1002 } }, { status: new Headers(headers).get("authorization") === BAD_BEARER ? 401 : 500 });
@@ -210,7 +222,8 @@ function createCaseRunner(socket: string, cap: ReturnType<typeof capTransport>, 
     const refusal: Partial<Refusal> = ok || name !== "tool_search" ? {} :
       { ...(attempt.status === undefined ? {} : { status: attempt.status }),
         errorClass: sent === 0 ? "not_sent" : attempt.errorClass ?? "no_normal_message" };
-    checks.push({ name, source, ok, ...(code === undefined ? {} : { code }), ...refusal });
+    checks.push({ name, source, ok, ...(code === undefined ? {} : { code }),
+      ...(ok && attempt.cut ? { result: "accepted_but_cut" as const } : {}), ...refusal });
   };
   return { checks, source, run } as const;
 }
@@ -260,9 +273,11 @@ async function acceptsToolSearch(reply: IncomingMessage, attempt: Case): Promise
   const message = await json(reply);
   const error = message?.["error"];
   if (isPlainObject(error) && isReplyError(error["type"])) attempt.errorClass = error["type"];
-  // Z.ai accepted the request, but the reply is not complete.
-  if (message?.["type"] === "message" && message["stop_reason"] === "max_tokens") attempt.errorClass = "max_tokens";
-  return reply.statusCode === 200 && isMessage(message) &&
+  // A cut thought leaves no content, because the relay removes the thinking of the provider.
+  const usage = message?.["usage"];
+  attempt.cut = reply.statusCode === 200 && message?.["type"] === "message" && message["stop_reason"] === "max_tokens" &&
+    isPlainObject(usage) && typeof usage["output_tokens"] === "number" && usage["output_tokens"] > 0;
+  return attempt.cut || reply.statusCode === 200 && isMessage(message) &&
     (message?.["stop_reason"] === "end_turn" || message?.["stop_reason"] === "tool_use");
 }
 
