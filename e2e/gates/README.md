@@ -160,8 +160,34 @@ temporary home, a free port, a fabricated Kimi sign-in, and fake Kimi and Claude
 `run-action` starts a fake client in the same type of client folder. The dry run makes no
 request off the loopback host.
 
-`live-check-shared.ts` has the helpers that the Kimi, Cursor and redirect live checks share. Kimi uses a new Read fixture for each run.
-The redirect check uses the same folder helper with a copy of the repository `package.json`.
+Kimi uses a new Read fixture for each run. The redirect check uses the same folder helper from
+`live-check-shared.ts` with a copy of the repository `package.json`.
+
+## Ollama live check
+
+```sh
+npm run probe:ollama -- --dry-run --evidence-root "$evidence_root"
+npm run probe:ollama -- --live --evidence-root "$evidence_root" --model-store "$model_store"
+```
+
+Set `evidence_root` to an existing private directory that you own. Use an absolute path.
+The dry run uses simulated servers and does not start Ollama. `--dry-run` is the default.
+
+Live mode requires macOS, a trusted Ollama install, and Claude Code.
+Set `model_store` to an absolute path to a private model store with `gemma4:latest` already present.
+The check never pulls a model. It starts a scratch server on `127.0.0.1:11500`.
+It never binds or connects to port `11434`. It only checks the listener there before and after the run.
+
+Each case permits at most six relay requests, six chats, and six tool calls.
+Each request permits at most 1,024 output tokens, or 4,096 in a tool case.
+Each case has a 300 s limit. The whole run has a 45 min limit, with no retries and no requests to Anthropic.
+
+Live mode refuses CI. It requires a terminal on stdin and stdout. Type the exact phrase that the command shows:
+
+> start the Ollama live check: 6 requests, chats and tools per case, 1024 tokens or 4096 for tools, 300 seconds per case, 45 minutes total, zero retries, zero Anthropic sends
+
+The command writes `report.json` in a new folder under the evidence root.
+No live run with a real Ollama server has taken place yet.
 
 ## Cursor live check
 

@@ -11,6 +11,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Add an opt-in Z.ai GLM Coding Plan route for Claude Code. `subswitch login zai` shows the plan terms and turns on the route.
   Use `zai:` model names for Z.ai. Bare `glm-5.3` and `glm-5.3-flash` still select Together.
   The live protocol check is still pending. The `probe:zai` dry run uses simulated replies.
+- Add local Ollama models for Claude Code. Use an `ollama:` model name to select the route.
+  The route is on by default. Set `providers.ollama.enabled: false` to turn it off.
+  No live check has run yet. The `probe:ollama` dry run uses simulated replies.
 
 ### Removed
 
@@ -19,6 +22,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- On Claude Code's Messages and token count paths, `ollama:` names stay local, even when the route is off.
+  Schema 4 reports checked local models and the snapshot revision. Relay health adds an `ollama` status object.
 - Gemini auto mode is not available. Existing `providers.gemini` blocks still load, but `doctor` and the serve banner list the keys you set as ignored.
 - If a subagent names a removed Gemini model, text `doctor` reports the pin as a failure and exits with code 1.
 - An enabled redirect to a registered `gemini:` target is a dead rule. Its turns stay on Claude.
