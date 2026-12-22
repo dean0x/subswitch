@@ -146,6 +146,8 @@ export const renderHistoryLines = (blocks: Iterable<object>, maxBytes: number): 
   return lines.join("\n");
 };
 
+export const ACP_TRAILING_TEXT_PREFACE = "Additional user text follows:";
+
 const MAX_ITEMS = 8192;
 
 type AcpRequestError = "stop_sequences_unsupported" | "forced_tool_choice" | "image_unsupported" | "document_unsupported" | "invalid_request";

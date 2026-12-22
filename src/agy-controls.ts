@@ -94,8 +94,7 @@ export const agyHookAnswer = (update: ObjectValue, bridge: string | undefined):
   return HOOK_FAILURE.test(text) ? { branch: "hook_failed", proven: false } : undefined;
 };
 
-export const toolCallId = (value: unknown): string | undefined =>
-  typeof value === "string" && value.length > 0 && value.length <= 256 ? value : undefined;
+export { toolCallId } from "./acp-rpc.js";
 
 /** Keep booleans for just the first call that caused the stop. Never retain raw evidence. */
 export const trackAgyViolation = (id: string | undefined, bridgeName: string | undefined, searchWeb = false) => {

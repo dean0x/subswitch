@@ -40,3 +40,6 @@ export interface McpHttpServer {
   readonly url: string;
   readonly headers: readonly { readonly name: string; readonly value: string }[];
 }
+
+export const toolCallId = (value: unknown): string | undefined =>
+  typeof value === "string" && value.length > 0 && value.length <= 256 ? value : undefined;

@@ -7,7 +7,7 @@ export { acpListGrew as agyListGrew, extendAcpHistory as extendAgyHistory, hashA
 export type { AcpEnvelope as AgyEnvelope, AcpHistoryKey as AgyHistoryKey, AcpHistoryMessage as AgyHistoryMessage,
   AcpRequest as AgyRequest, AcpToolResult as AgyToolResult, AcpToolUse as AgyToolUse } from "./acp-history.js";
 
-export const AGY_TRAILING_TEXT_PREFACE = "Additional user text follows:";
+export { ACP_TRAILING_TEXT_PREFACE as AGY_TRAILING_TEXT_PREFACE } from "./acp-history.js";
 export const AGY_TOOL_ID_PREFIX = "toolu_agy_";
 
 export const splitAgyRequest = (messages: readonly AnthropicMessage[]) => splitAcpRequest(messages, AGY_TOOL_ID_PREFIX);
