@@ -303,12 +303,19 @@ export function parseOllamaRequest(body: Buffer, bodyWindow: number): Result<Pre
   if (!Number.isSafeInteger(bodyWindow) || bodyWindow <= 0 || body.length > bodyWindow) return invalid();
   let value: unknown;
   try { value = JSON.parse(UTF8.decode(body)); } catch { return invalid(); }
+  return prepareOllamaRequest(value, body, bodyWindow);
+}
+
+/** Use the dispatcher's parsed body and canonical model, including for redirects. */
+export function prepareOllamaRequest(value: unknown, body: Buffer, bodyWindow: number, canonicalModel?: string)
+: Result<PreparedRequest, RequestFailure> {
+  if (!Number.isSafeInteger(bodyWindow) || bodyWindow <= 0 || body.length > bodyWindow) return invalid();
   const row = object(value);
   if (row === undefined) return invalid();
   if (hasExtraKeys(row, requestShape.shape)) return fieldUnsupported();
   const model = ownValue(row, "model");
-  if (typeof model !== "string" || !model.startsWith(QUALIFIER)) return err("invalid_id");
-  const name = parseOllamaModelId(model.slice(QUALIFIER.length));
+  if (typeof model !== "string" || model.length === 0) return err("invalid_id");
+  const name = parseOllamaModelId(canonicalModel ?? (model.startsWith(QUALIFIER) ? model.slice(QUALIFIER.length) : undefined));
   if (!name.ok) return name;
   if (isOllamaCloudName(name.value)) return err("cloud_refused");
   const request = requestShape.safeParse(row);
