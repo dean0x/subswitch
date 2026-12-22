@@ -8,7 +8,7 @@ import { SUBSWITCH_VERSION } from "../../src/version.js";
 import { createAgyAcp } from "../../src/agy-acp.js";
 const bridge = { type: "http", name: "ssabcdefghijklmnop", url: "http://127.0.0.1:4020/__subswitch/agy/mcp", headers: [] } as const;
 const fixture = (t: TestContext, options: {
-  errorAt?: string; code?: number; tools?: ReadonlySet<string>; autoPrompt?: boolean;
+  errorAt?: string; code?: number; tools?: ReadonlySet<string>; autoPrompt?: boolean; initializeResult?: object;
 } = {}) => {
   const stdin = new PassThrough();
   const stdout = new PassThrough();
@@ -25,7 +25,7 @@ const fixture = (t: TestContext, options: {
     sent.push(frame);
     if (frame.method === undefined || frame.id === undefined) return;
     const reply = frame.method === options.errorAt ? { error: { code: options.code, message: "private peer detail" } } : {
-      result: frame.method === "initialize" ? { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } } :
+      result: frame.method === "initialize" ? (options.initializeResult ?? { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } }) :
         frame.method === "session/new" ? { sessionId: "private-peer-session" } :
         frame.method === "session/prompt" ? { stopReason: "end_turn" } : {},
     };
@@ -94,6 +94,19 @@ for (const [label, name, tools, sessionId, expected] of [
   });
 }
 
+it("refuses an offered tool after the prompt is cancelled", async (t) => {
+  const { acp, send, sent, notices } = fixture(t, { tools: new Set(["Read"]) });
+  assert.deepEqual(await open(acp), ok(undefined));
+  const turn = acp.prompt([], 1_000);
+  assert.deepEqual(acp.cancel(), ok(undefined));
+  permission(send, `mcp_${bridge.name}_Read`);
+  send({ id: sent.find((frame) => frame.method === "session/prompt")?.id, result: { stopReason: "cancelled" } });
+  assert.deepEqual(await turn, ok({ stopReason: "cancelled" }));
+  assert.deepEqual(sent.find((frame) => frame.id === "permission")?.result,
+    { outcome: { outcome: "selected", optionId: "no" } });
+  assert.deepEqual(notices, ["peer-call"]);
+});
+
 it("cancels and stops when the peer omits reject_once", async (t) => {
   const { acp, send, sent, stopped } = fixture(t);
   assert.deepEqual(await open(acp), ok(undefined));
@@ -117,6 +130,36 @@ for (const method of ["initialize", "session/new", "session/prompt", "session/se
       assert.ok(!sent.some((frame) => frame.method === "authenticate"));
     });
   }
+}
+
+for (const [label, frame] of [
+  ["bad JSON", "{"],
+  ["an unknown reply ID", '{"jsonrpc":"2.0","id":99,"result":{}}'],
+  ["an update for another session", '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"other","update":{"sessionUpdate":"plan"}}}'],
+  ["an unknown stop reason", (id: unknown) => JSON.stringify({ jsonrpc: "2.0", id, result: { stopReason: "other" } })],
+] as const) {
+  it(`stops the process on ${label}`, async (t) => {
+    const { acp, stdout, sent, updates, stopped } = fixture(t);
+    assert.deepEqual(await open(acp), ok(undefined));
+    const turn = acp.prompt([], 1_000);
+    const id = sent.find((request) => request.method === "session/prompt")?.id;
+    stdout.write(`${typeof frame === "string" ? frame : frame(id)}\n`);
+    assert.deepEqual(await turn, { ok: false, error: "acp_protocol" });
+    assert.deepEqual(updates, []);
+    assert.equal(stopped(), true);
+  });
+}
+
+for (const [label, initializeResult] of [
+  ["an unsupported protocol version", { protocolVersion: 2, agentCapabilities: { mcpCapabilities: { http: true } } }],
+  ["no HTTP MCP support", { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: false } } }],
+] as const) {
+  it(`stops the process at initialize with ${label}`, async (t) => {
+    const { acp, sent, stopped } = fixture(t, { initializeResult });
+    assert.deepEqual(await open(acp), { ok: false, error: "acp_protocol" });
+    assert.equal(stopped(), true);
+    assert.deepEqual(sent.map(({ method }) => method), ["initialize"]);
+  });
 }
 
 for (const excess of ["line", "total"] as const) {

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { it, type TestContext } from "node:test";
@@ -17,10 +18,11 @@ const deferred = <T>() => {
   return { promise, resolve };
 };
 
-const rig = async (t: TestContext) => {
+const rig = async (t: TestContext, onRequest?: (req: http.IncomingMessage, res: http.ServerResponse) => void) => {
   const mcp = createAgyMcp();
   const uploads: { path: string; received: () => void }[] = [];
   const server = http.createServer((req, res) => {
+    onRequest?.(req, res);
     void mcp.handle(req, res);
     for (const { path, received } of uploads) if (path === req.url) received();
   });
@@ -62,8 +64,8 @@ const rig = async (t: TestContext) => {
     };
     const rpc = (method: string, id?: number, params?: object, options?: Parameters<typeof send>[2]) =>
       send("POST", JSON.stringify({ jsonrpc: "2.0", method, id, params }), options);
-    const initialize = async () => {
-      const response = await rpc("initialize", 0, { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "fixture", version: "1" } });
+    const initialize = async (protocolVersion = "2025-03-26") => {
+      const response = await rpc("initialize", 0, { protocolVersion, capabilities: {}, clientInfo: { name: "fixture", version: "1" } });
       session = response.headers.get(SESSION);
       return response;
     };
@@ -91,13 +93,19 @@ const rig = async (t: TestContext) => {
     const stallUpload = (name: string) => {
       assert.ok(session);
       const target = new URL(`?upload=${name}`, url);
-      const { promise, resolve } = deferred<void>();
-      uploads.push({ path: `${target.pathname}${target.search}`, received: resolve });
-      const request = http.request(target, { method: "POST", headers: { [CAP]: capability, [SESSION]: session, "content-length": "20" } });
-      request.on("error", () => {});
+      const received = deferred<void>();
+      uploads.push({ path: `${target.pathname}${target.search}`, received: received.resolve });
+      const request = http.request(target, { method: "POST", signal: AbortSignal.timeout(3_000),
+        headers: { [CAP]: capability, [SESSION]: session, "content-length": "20" } });
+      const status = new Promise<number | undefined>((resolve) => {
+        request.once("error", () => resolve(undefined)).once("response", (response) => {
+          response.resume();
+          resolve(response.statusCode);
+        });
+      });
       t.after(() => { request.destroy(); });
       request.flushHeaders();
-      return promise;
+      return { received: received.promise, status };
     };
     return { capability, binding: result.value, calls, entered: (i = 0) => arrivals[i]?.promise, lost, lostCount: () => lostCalls,
       send, rpc, initialize, call, newTurn, stallUpload, delayedPost, session: () => session, failures,
@@ -126,6 +134,31 @@ it("issues one session after initialize and gives notifications no response body
   await init(peer);
   assert.equal((await peer.initialize()).status, 400);
   assert.equal((await peer.send("GET")).status, 405);
+});
+
+for (const [requested, expected] of [
+  ["2025-06-18", "2025-06-18"],
+  ["2025-11-25", "2025-11-25"],
+  ["2099-01-01", "2025-03-26"],
+] as const) {
+  it(`negotiates MCP ${expected} for ${requested}`, async (t) => {
+    const peer = (await rig(t)).bind();
+    const reply = await peer.initialize(requested);
+    assert.equal(reply.status, 200);
+    const body: unknown = await reply.json();
+    assert.partialDeepStrictEqual(body, { result: { protocolVersion: expected } });
+  });
+}
+
+it("refuses a seventeenth live binding", (t) => {
+  const mcp = createAgyMcp();
+  t.after(mcp.close);
+  const bind = (id: number) => mcp.bind({ port: 4020, bridgeName: "ssabcdefghijklmnop",
+    process: { exited: new Promise(() => {}) }, conversationId: `fixture-${id}`,
+    maxHeldCalls: 2, holdTimeoutMs: 2_500, currentTurn: () => undefined });
+  for (let id = 1; id <= 16; id++) assert.ok(bind(id).ok);
+  const result = bind(17);
+  assert.equal(result.ok ? "accepted" : result.error, "process_cap");
 });
 
 it("refuses a second initialize even without a session header", async (t) => {
@@ -215,13 +248,24 @@ it("refuses a body over the byte limit", async (t) => {
   assert.deepEqual(peer.calls, []);
 });
 
+it("returns 408 when the MCP body deadline expires", async (t) => {
+  const peer = (await rig(t)).bind();
+  await init(peer);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const upload = peer.stallUpload("deadline");
+  await upload.received;
+  t.mock.timers.tick(10_000);
+  assert.equal(await upload.status, 408);
+  assert.deepEqual(peer.calls, []);
+});
+
 it("bounds the number of open posts for one capability", async (t) => {
   const { bind } = await rig(t);
   const peer = bind({ maxHeldCalls: 1 });
   const other = bind();
   await init(peer);
   await init(other);
-  await Promise.all(["one", "two", "three"].map(peer.stallUpload));
+  await Promise.all(["one", "two", "three"].map((name) => peer.stallUpload(name).received));
   assert.equal((await peer.rpc("tools/list", 1)).status, 429);
   assert.equal((await other.rpc("tools/list", 1)).status, 200);
 });
@@ -238,6 +282,26 @@ it("marks every held call lost before it notifies the owner of revocation", asyn
   await isError(await first);
   await isError(await second);
   assert.equal(peer.lostCount(), 2);
+});
+
+it("fails the turn if the tool result write loses its socket", async (t) => {
+  const response = deferred<http.ServerResponse>();
+  const peer = (await rig(t, (req, res) => {
+    if (req.headers[SESSION] !== undefined) response.resolve(res);
+  })).bind();
+  await init(peer);
+  const disconnected = assert.rejects(peer.call());
+  const call = await peer.entered();
+  assert.ok(call);
+  const res = await response.promise;
+  const socket = res.socket;
+  assert.ok(socket);
+  const closed = once(res, "close");
+  t.mock.method(res, "end", () => { socket.destroy(); return res; });
+  assert.equal(call.answer(completed), true);
+  await Promise.all([closed, disconnected]);
+  assert.deepEqual(peer.failures, ["process_exited"]);
+  assert.equal(peer.lostCount(), 0);
 });
 
 it("reserves a request id before holding and keeps it until a new turn", async (t) => {
