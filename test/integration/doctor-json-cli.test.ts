@@ -44,7 +44,7 @@ const cursorService = "cursor-access-token";
 const cursorAccount = "cursor-user";
 
 for (const enabled of [false, true]) {
-  it(`reports local presence without Cursor lookup or socket calls (Cursor enabled: ${enabled})`, async (t) => {
+  it(`reports local presence without Cursor lookup and with only the Ollama probe (Cursor enabled: ${enabled})`, async (t) => {
     const { folders, configure, opts } = await fixture(t);
     const marker = join(folders.home, ".cursor");
     const pathDir = join(marker, "fixture-path-marker");
@@ -76,8 +76,8 @@ for (const enabled of [false, true]) {
     const probe = (service: string, account: string) => `keychain ${JSON.stringify(["find-generic-password", "-s", service, "-a", account, login])}`;
     assert.deepEqual(calls.filter(line => line.startsWith("keychain ")).sort(),
       [probe(cursorService, cursorAccount)]);
-    assert.deepEqual(calls.filter(line => /^(?:exec|spawn|fork)\w* |^(?:network |tls\.)/.test(line)),
-      ["execFile /usr/bin/security"]);
+    assert.deepEqual(calls.filter(line => /^(?:exec|spawn|fork)\w* |^(?:network |tls\.)/.test(line)).sort(),
+      ["execFile /usr/bin/security", "network Ollama refused"]);
     assert.deepEqual(calls.filter(line => line.endsWith(` ${cursor}`)), [`fs/promises.lstat ${cursor}`]);
     assert.ok(calls.includes(`fs/promises.open ${kimi}`), "Record the Kimi read");
     assert.ok(!calls.some(line => line.includes(binaryPath) || line.endsWith(` ${join(pathDir, "agent")}`) || line.includes(".mkdir")));
@@ -110,7 +110,8 @@ it("reads the default Kimi record with no provider blocks and makes no Keychain 
     row("agy", false, "not_checked"), row("ollama", true, "signed_out")]);
   const calls = await readExecLog(folders);
   assert.ok(calls.includes(`fs/promises.open ${path}`), "Record the Kimi read");
-  assert.ok(!calls.some(line => /^(network|execFile) /.test(line) || line.includes(".mkdir") || line.includes("/oauth/")));
+  assert.deepEqual(calls.filter(line => /^(network|execFile) /.test(line)), ["network Ollama refused"]);
+  assert.ok(!calls.some(line => line.includes(".mkdir") || line.includes("/oauth/")));
   for (const text of [home, fakeAccess, fakeRefresh]) assert.ok(!(result.stdout + result.stderr).includes(text));
   await writeFile(path, JSON.stringify({ ...credential, access_token: "", refresh_token: "" }));
   const revoked = await storeState();

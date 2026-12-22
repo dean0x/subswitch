@@ -113,10 +113,14 @@ if (process.argv[2] === "doctor" || process.argv[2] === "models" || installFixtu
 const net: typeof import("node:net") = createRequire(import.meta.url)("node:net");
 const connect = net.Socket.prototype.connect;
 const refusedPort = process.env["SUBSWITCH_TEST_OLLAMA_PORT_REFUSE"];
-net.Socket.prototype.connect = function (...args: unknown[]) {
+const targetPort = (args: readonly unknown[]): unknown => {
   const first = Array.isArray(args[0]) ? args[0][0] : args[0];
-  const port = typeof first === "object" && first !== null && "port" in first ? first.port : first;
-  if (port === 11434 || port === "11434") throw new Error("The default Ollama port is disabled in tests");
+  return typeof first === "object" && first !== null && "port" in first ? first.port : first;
+};
+const isDefaultOllamaPort = (port: unknown) => port === 11434 || port === "11434";
+net.Socket.prototype.connect = function (...args: unknown[]) {
+  const port = targetPort(args);
+  if (isDefaultOllamaPort(port)) throw new Error("The default Ollama port is disabled in tests");
   if (refusedPort !== undefined && (port === refusedPort || port === Number(refusedPort))) {
     appendFileSync(log, "network Ollama fixture\n");
     throw new Error("The fixture Ollama port is disabled in this test process");
@@ -154,7 +158,12 @@ if (doctorJson !== undefined) {
     appendFileSync(log, `network ${call}\n`);
     throw new Error("Network calls are disabled in this test process");
   };
-  net.Socket.prototype.connect = () => denyNetwork("connect");
+  // The default Ollama port acts like a stopped server.
+  net.Socket.prototype.connect = (...args: unknown[]) => {
+    if (!isDefaultOllamaPort(targetPort(args))) return denyNetwork("connect");
+    appendFileSync(log, "network Ollama refused\n");
+    throw Object.assign(new Error("No fixture Ollama server"), { code: "ECONNREFUSED" });
+  };
   net.Server.prototype.listen = () => denyNetwork("listen");
   globalThis.fetch = async () => denyNetwork("fetch");
 }
