@@ -101,7 +101,7 @@ import type { HandOff, ProviderHandler } from "./provider-handler.js";
 import { createProviderLifecycle, PROVIDER_SHUTDOWN_MS, waitForProviderCloses } from "./provider-lifecycle.js";
 import type { PreparedConfigReload } from "./config-reload.js";
 import { systemClock, type RoutingClock } from "./routing/clock.js";
-import { notOptedInHandler, removedRouteHandler } from "./provider-opt-in.js";
+import { notOptedInHandler, removedRouteHandler, replyOllamaRuleOff } from "./provider-opt-in.js";
 import { codexIngressRoute } from "./codex-ingress.js";
 import { rejectCodexUpgrade, type CodexIngressEntry } from "./openai-passthrough.js";
 import { CodexGateway } from "./codex-gateway.js";
@@ -889,7 +889,8 @@ interface HotBuildDeps {
 
 const signInInput = (destinations: HotDeps["destinations"], id: ProviderId): string | boolean => {
   const destination = destinations.find(entry => entry.id === id);
-  return destination?.routing === "registry" && destination.active && withCredential<string | boolean>(destination.credential, {
+  if (destination?.routing !== "registry" || (!destination.active && destination.credential.kind !== "local")) return false;
+  return withCredential<string | boolean>(destination.credential, {
     "oauth-file": ({ authFile }) => authFile,
     removed: () => false,
     "api-key": () => true,
@@ -972,6 +973,7 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
     }
     const triggers = nonDefaultTriggers(rule.kind === "primary" ? rule.triggers : undefined);
     for (const target of redirectTargets(rule)) {
+      if (target.ollamaOff) logger.log("warn", "model_redirect_ollama_off", { model: target.marker });
       if (target.metered) {
         logger.log("warn", "model_redirect_metered", {
           model: target.marker,
@@ -1724,6 +1726,13 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
         route = "redirect_refused";
         respondJson(res, 400, toAnthropicErrorBody("invalid_request_error", "Model redirect is not available for this request."));
         if (ingest.value.kind === "over_window" && !req.readableEnded) drainRejectedUpload(req);
+        return;
+      }
+
+      if (rule?.kind === "on" && rule.ollamaOff) {
+        route = "ollama:redirect_off";
+        replyOllamaRuleOff(res, rule.source);
+        if (!req.readableEnded) drainRejectedUpload(req);
         return;
       }
 

@@ -7,7 +7,8 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
 import { loadConfig } from "../../src/config.js";
-import { noopLogger } from "../../src/logger.js";
+import { createConsoleLogger, noopLogger, type Logger } from "../../src/logger.js";
+import { RedirectSummarySchema } from "../../src/model-redirect.js";
 import { parseOllamaAddress } from "../../src/ollama-address.js";
 import { renderOllamaError, type OllamaErrorCode } from "../../src/ollama-errors.js";
 import { probeOllama, withOllamaConnection } from "../../src/ollama-http.js";
@@ -310,6 +311,8 @@ async function startRig(t: TestContext, options: {
   readonly connect?: OllamaRuntimeDeps["withConnection"];
   readonly proveOwner?: OllamaRuntimeDeps["proveOwner"];
   readonly startTimeoutMs?: number;
+  readonly modelRedirects?: Readonly<Record<string, unknown>>;
+  readonly logger?: Logger;
 } = {}) {
   const home = await scratchHome(t);
   const { port, release } = await reserveTestPort();
@@ -326,11 +329,12 @@ async function startRig(t: TestContext, options: {
     return child;
   } });
   const parse = (provider: object = {}) => value(loadConfig({ globalConfigPath: false, env: {}, configPath: "ollama-start.json",
-    readFile: () => JSON.stringify({ providers: { ollama: { address, startTimeoutMs: options.startTimeoutMs, ...provider } } }),
+    readFile: () => JSON.stringify({ modelRedirects: options.modelRedirects,
+      providers: { ollama: { address, startTimeoutMs: options.startTimeoutMs, ...provider } } }),
   }));
   let file = parse();
   let runtime: OllamaRuntime | undefined;
-  const built = value(buildTestDeps(file.config, noopLogger, { providerDeps: { ollama: host => {
+  const built = value(buildTestDeps(file.config, options.logger ?? noopLogger, { providerDeps: { ollama: host => {
     factories++;
     assert.equal(host, address);
     const result = createOllamaRuntime(host, { ...live, binaryFs,
@@ -362,10 +366,11 @@ async function startRig(t: TestContext, options: {
       snapshot = value(built.buildReloadSnapshot(next, file, snapshot));
       file = next;
     },
-    health: async () => z.object({ ollama: z.object({ enabled: z.boolean(), endpointId: z.string(), snapshotRevision: z.number().nullable() }) })
-      .parse(await (await fetch(`${url}/__subswitch/health`, { signal: AbortSignal.timeout(8_000) })).json()).ollama,
-    send: (signal = AbortSignal.timeout(8_000)) => fetch(`${url}/v1/messages`, { method: "POST", signal,
-      headers: { "Content-Type": "application/json" }, body: JSON.stringify(request) }),
+    health: async () => z.object({ ollama: z.object({ enabled: z.boolean(), endpointId: z.string(), snapshotRevision: z.number().nullable() }),
+      modelRedirects: RedirectSummarySchema.optional() })
+      .parse(await (await fetch(`${url}/__subswitch/health`, { signal: AbortSignal.timeout(8_000) })).json()),
+    send: (signal = AbortSignal.timeout(8_000), model = request.model) => fetch(`${url}/v1/messages`, { method: "POST", signal,
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...request, model }) }),
   };
 }
 
@@ -408,20 +413,39 @@ test("shares one spawn across a reload and a cancelled waiter", async t => {
   assert.deepEqual(child.signals, []);
 });
 
-test("off ends the old wait and late work cannot start a child", async t => {
-  const rig = await startRig(t);
+test("off ends the old wait and late work cannot start a child even with local rules", async t => {
+  const source = "claude-sonnet-4-6";
+  const primary = "claude-opus-4-6";
+  const logs: string[] = [];
+  const rig = await startRig(t, {
+    modelRedirects: {
+      [source]: { target: request.model },
+      [primary]: { primary: "anthropic", fallbacks: [{ target: request.model }] },
+    },
+    logger: createConsoleLogger("warn", line => logs.push(line)),
+  });
   rig.activate();
-  const first = rig.send();
+  const first = rig.send(undefined, source);
   await until(() => rig.children.length === 1, "the first request did not start");
   const child = rig.children[0];
   assert.ok(child);
   rig.reload({ enabled: false });
   const seen = rig.counts();
-  assert.equal((await rig.health()).enabled, false);
+  const health = await rig.health();
+  assert.equal(health.ollama.enabled, false);
+  assert.deepEqual(health.modelRedirects, [
+    { kind: "on", source, provider: "ollama", id: "llama3:latest", metered: false },
+    { kind: "primary", source: primary, enabled: true, fallbacks: 1, state: "ready" },
+  ]);
   await expectError(await first, "owner_unverified");
-  const off = await rig.send();
+  const off = await rig.send(undefined, source);
   assert.equal(off.status, 400);
-  assert.match(await off.text(), /Ollama is not turned on/);
+  assert.equal(z.object({ error: z.object({ message: z.string() }) }).parse(await off.json()).error.message,
+    `Ollama is not turned on. Model redirect rule: ${source}.`);
+  assert.deepEqual(logs.filter(line => line.includes("event=model_redirect_ollama_off")), [
+    `level=warn event=model_redirect_ollama_off model=${source}->ollama:llama3:latest`,
+    `level=warn event=model_redirect_ollama_off model=${primary}->ollama:llama3:latest`,
+  ]);
   child.emit("spawn");
   rig.clock.advance(60_000);
   assert.deepEqual(rig.counts(), seen);
@@ -454,7 +478,7 @@ test("bootstraps once after activation and publishes without chat", async t => {
   assert.deepEqual(fake.paths, ["/api/version", "/api/version", "/api/tags", "/api/version", "/api/show"]);
   assert.equal(rig.children.length, 1);
   const seen = rig.counts();
-  assert.deepEqual(await rig.health(), { enabled: true, endpointId: snapshot.endpointId, snapshotRevision: 1 });
+  assert.deepEqual((await rig.health()).ollama, { enabled: true, endpointId: snapshot.endpointId, snapshotRevision: 1 });
   assert.deepEqual(rig.counts(), seen);
 });
 

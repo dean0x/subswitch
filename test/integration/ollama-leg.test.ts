@@ -554,10 +554,18 @@ for (const [label, code, proveOwner] of [
   test(`TP-49 keeps the prompt local when the ${label} of an Ollama fallback fails`, async t => {
     const rig = await startWithFallbacks(t, proveOwner === undefined ? {} : { proveOwner });
     rig.setChat(req => req.socket.resetAndDestroy());
-    await expectError(await rig.send(requestBody({ model: SOURCE })), code);
-    assert.equal(rig.anthropic.requests.length, 1);
+    const body = requestBody({ model: SOURCE });
+    await expectError(await rig.send(body), code);
     assert.equal(rig.chats().length, proveOwner === undefined ? 1 : 0);
-    assert.deepEqual(rig.codex.requests, []);
+    const { bytesReceived } = rig.anthropic;
+    assert.ok(bytesReceived > 0);
+    const second = await rig.send(body);
+    assert.equal(rig.codex.requests.length, 0);
+    assert.equal(rig.codex.bytesReceived, 0);
+    await expectError(second, code);
+    assert.equal(rig.anthropic.requests.length, 1);
+    assert.equal(rig.anthropic.bytesReceived, bytesReceived);
+    assert.equal(rig.chats().length, proveOwner === undefined ? 2 : 0);
   });
 }
 

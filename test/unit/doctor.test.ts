@@ -804,9 +804,10 @@ describe("runDoctor — model redirects", () => {
     modelRedirects: Readonly<Record<string, unknown>>,
     live?: unknown,
     overrides: Partial<DoctorIO> = {},
+    providers?: unknown,
   ) => {
     const loaded = loadConfig({ configPath: "fixture.json", env: {}, globalConfigPath: false,
-      readFile: () => JSON.stringify({ modelRedirects }) });
+      readFile: () => JSON.stringify({ modelRedirects, providers }) });
     assert.ok(loaded.ok);
     const lines: string[] = [];
     const { config, configuredProviders } = loaded.value;
@@ -819,6 +820,18 @@ describe("runDoctor — model redirects", () => {
   const primaryRule = { [source]: { primary: "anthropic", fallbacks: [
     { target: "codex:sol" }, { target: "together:fixture/fallback", metered: true },
   ] } };
+
+  it("lists enabled rules that name a local model when Ollama is off", async () => {
+    const { output } = await redirectDoctor({
+      [source]: { primary: "anthropic", fallbacks: [{ target: "ollama:gemma4" }] },
+      "claude-sonnet-5-5": { target: "ollama:gemma4" },
+      "claude-haiku-5-5": { target: "ollama:gemma4", enabled: false },
+    }, undefined, {}, { ollama: { enabled: false } });
+    assert.deepEqual(output.split("\n").filter(line => line.includes("Ollama is not turned on.")), [
+      `  redirect warning:   ${source}->ollama:gemma4:latest: Ollama is not turned on.`,
+      "  redirect warning:   claude-sonnet-5-5->ollama:gemma4:latest: Ollama is not turned on.",
+    ]);
+  });
 
   it("lists the file fallbacks in order but ignores live readiness for the restart hint", async () => {
     const { code, output } = await redirectDoctor(primaryRule, [

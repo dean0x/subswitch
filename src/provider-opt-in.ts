@@ -1,5 +1,6 @@
 import type { ServerResponse } from "node:http";
 import { toAnthropicErrorBody } from "./errors.js";
+import { OLLAMA_ERRORS } from "./ollama-errors.js";
 import type { ProviderHandler } from "./provider-handler.js";
 import { respondJson } from "./provider-transport.js";
 
@@ -20,6 +21,10 @@ const localBadRequestHandler = (text: string): ProviderHandler & { readonly repl
 export const notOptedInHandler = (displayName: string, key: string, hint?: string) => {
   const detail = hint === undefined ? "" : ` ${hint.replaceAll("{id}", () => key)}`;
   return localBadRequestHandler(`${displayName} is not turned on.${detail}`);
+};
+
+export const replyOllamaRuleOff = (res: ServerResponse, source: string): void => {
+  respondJson(res, 400, toAnthropicErrorBody("invalid_request_error", `${OLLAMA_ERRORS.off.text} Model redirect rule: ${source}.`));
 };
 
 export const removedRouteHandler = localBadRequestHandler(GEMINI_ROUTE_REMOVED_TEXT);

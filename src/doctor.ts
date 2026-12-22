@@ -484,6 +484,11 @@ function localRows(id: ProviderId, check: Awaited<ReturnType<typeof inspectOllam
 const redirectDoctorRows = (table: RedirectTable, live: SubswitchStatus): readonly string[] => {
   const file = redirectSummary(table);
   const lines = table.rules.map(entry => row("redirect:", formatRedirectRule(entry)));
+  for (const rule of table.rules) {
+    for (const target of redirectTargets(rule)) {
+      if (target.ollamaOff) lines.push(row("redirect warning:", `${target.marker}: ${OLLAMA_ERRORS.off.text}`));
+    }
+  }
   for (const source of table.uncatalogued) {
     lines.push(row("redirect info:", `${source} is not in the Claude catalog`));
   }
