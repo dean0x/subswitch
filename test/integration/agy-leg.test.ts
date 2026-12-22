@@ -173,6 +173,17 @@ it("keeps a failed agy start local and permits a new start after the retry deadl
   assert.deepEqual(relay.prepares, ["default"]);
 });
 
+it("returns 200 for two parallel first agy requests", async (t) => {
+  const prompts = t.mock.fn();
+  const relay = await agyRelayFixture(t, { observePrompt: prompts,
+    prompts: [[{ kind: "wait", ms: 250 }, { kind: "text", deltas: ["answer"] }]] });
+  const replies = await Promise.all([relay.post(agyRequest("first", false)), relay.post(agyRequest("second", false))]);
+  assert.deepEqual(replies.map(({ status }) => status), [200, 200]);
+  for (const reply of replies) assert.match(await reply.text(), /"text":"answer"/);
+  assert.equal(prompts.mock.callCount(), 2);
+  assert.equal(relay.starts, 2);
+});
+
 it("reloads agy opt-in without preparation and retains the started settings", async (t) => {
   const relay = await agyRelayFixture(t, { prompts: [[{ kind: "text", deltas: ["before reload"] }],
     [{ kind: "text", deltas: ["after reload"] }]] }, { initial: false });
@@ -247,7 +258,7 @@ const legFixture = async (t: TestContext, scenario: Parameters<typeof fakeAgy>[1
   options: { breakWorkspace?: boolean; breakBridge?: boolean; missingHook?: boolean; idleMs?: number;
     limits?: Partial<import("../../src/config.js").Config["providers"]["agy"]>; failStart?: boolean;
     beforePrepare?: (attempt: number) => Promise<boolean>; blockOwnerRecord?: "pending" | "started";
-    firstStartReadError?: "timeout" | "process_missing" | "query_failed" } = {}) => {
+    firstStartReadError?: "timeout" | "process_missing" | "query_failed"; onHeldCall?: () => void } = {}) => {
   const dir = await mkdtemp(join(tmpdir(), "subswitch-agy-wire-"));
   const signals: NodeJS.Signals[] = [];
   const spawns = t.mock.fn(scenario?.observeSpawn);
@@ -326,11 +337,33 @@ const legFixture = async (t: TestContext, scenario: Parameters<typeof fakeAgy>[1
       ...(options.blockOwnerRecord === "pending" ? { markPending: block } : {}),
       ...(options.blockOwnerRecord === "started" ? { markStarted: block } : {}) }, port, stateDir: dir });
   };
-  handler = createAgyLeg({ prepare, mcp: options.breakBridge ? { bind: () => err("controls_unavailable") } : mcp,
+  const bind: typeof mcp.bind = (args) => {
+    if (options.breakBridge) return err("controls_unavailable");
+    const onHeldCall = options.onHeldCall;
+    if (onHeldCall === undefined) return mcp.bind(args);
+    let observed: AgyMcpTurn | undefined;
+    let wrapped: AgyMcpTurn | undefined;
+    return mcp.bind({ ...args, currentTurn: () => {
+      const turn = args.currentTurn();
+      if (turn === undefined) return undefined;
+      if (turn === observed) return wrapped;
+      observed = turn;
+      wrapped = { ...turn, hold: (call) => {
+        const result = turn.hold(call);
+        if (result.ok) onHeldCall();
+        return result;
+      } };
+      return wrapped;
+    } });
+  };
+  handler = createAgyLeg({ prepare, mcp: { bind },
     provider: { ...loaded.value.config.providers.agy, ...options.limits, ...(options.idleMs === undefined ? {} : { streamIdleTimeoutMs: options.idleMs }) },
     pingIntervalMs: 15, logger, now: () => now });
-  const post = (body: object, suffix = "") => fetch(`http://127.0.0.1:${port}/v1/messages${suffix}`,
-    { method: "POST", body: JSON.stringify(body), signal: AbortSignal.timeout(3000) });
+  const post = (body: object, { suffix = "", signal }: { suffix?: string; signal?: AbortSignal } = {}) => {
+    const timeout = AbortSignal.timeout(3000);
+    return fetch(`http://127.0.0.1:${port}/v1/messages${suffix}`, { method: "POST", body: JSON.stringify(body),
+      signal: signal === undefined ? timeout : AbortSignal.any([timeout, signal]) });
+  };
   const usagePath = join(dir, "agy-usage", String(port));
   const readUsageFile = async () => {
     const files = await readdir(usagePath);
@@ -440,7 +473,7 @@ it("retries preparation after a failed first attempt", async (t) => {
 
 it("returns a normal non-stream message with the estimated counts and a local token count", async (t) => {
   const fixture = await legFixture(t, { prompts: [[{ kind: "text", deltas: ["12345678"] }]] });
-  const count = await fixture.post(agyRequest(), "/count_tokens");
+  const count = await fixture.post(agyRequest(), { suffix: "/count_tokens" });
   assert.deepEqual(await count.json(), { input_tokens: Math.ceil(Buffer.byteLength(JSON.stringify(agyRequest())) / 4) });
   assert.deepEqual(await readdir(fixture.dir), ["agy"]);
   const reply = await fixture.post(agyRequest("hello", false));
@@ -757,6 +790,30 @@ const until = async (predicate: () => boolean | Promise<boolean>) => {
   assert.fail("Expected fake relay state did not arrive");
 };
 
+it("stops the agy group and removes its workspace if the client leaves during startup", async (t) => {
+  const abort = new AbortController();
+  const prompts = t.mock.fn();
+  const fixture = await legFixture(t, { stallInitialize: true, observePrompt: prompts });
+  const pending = assert.rejects(fixture.post(agyRequest("fixture", false), { signal: abort.signal }), { name: "AbortError" });
+  await until(() => fixture.spawns.mock.callCount() === 2);
+  abort.abort();
+  await pending;
+  await until(async () => fixture.exits === 1 && (await readdir(join(fixture.dir, "agy", String(fixture.port)))).length === 0);
+  assert.deepEqual(fixture.signals, ["SIGTERM"]);
+  assert.equal(prompts.mock.callCount(), 0);
+});
+
+it("cancels and stops agy if the client leaves during the tool window", async (t) => {
+  const abort = new AbortController();
+  const fixture = await legFixture(t, { prompts: [[{ kind: "mcp", tools: ["Read"] }]] }, {
+    limits: { toolCallWindowMs: 2_000 }, onHeldCall: () => abort.abort(),
+  });
+  await assert.rejects(fixture.post(toolOpening(), { signal: abort.signal }), { name: "AbortError" });
+  await until(async () => fixture.exits === 1 && (await readdir(join(fixture.dir, "agy", String(fixture.port)))).length === 0);
+  assert.match(await fixture.trace(), /"kind":"session\/cancel"/);
+  assert.deepEqual(fixture.signals, ["SIGTERM"]);
+});
+
 for (const via of ["mcp", "prompt", "cancelled", "failed"] as const) {
   it(`stops a held call after the agy ${via} event and refuses its next result`, async (t) => {
     const ready = new AbortController();
@@ -1033,6 +1090,17 @@ it("gives one fixed wire error for each limit in its applicable phase", async (t
       });
     }
   }
+});
+
+for (const [stopReason, stop_reason] of [
+  ["refusal", "refusal"], ["max_turn_requests", "end_turn"], ["max_tokens", "max_tokens"],
+] as const) it(`maps ACP ${stopReason} to wire ${stop_reason}`, async (t) => {
+  // The first prompt follows three ACP setup requests. Hold back the fake's default reply.
+  const line = JSON.stringify({ jsonrpc: "2.0", id: 4, result: { stopReason } });
+  const fixture = await legFixture(t, { prompts: [[{ kind: "raw", line }, { kind: "wait", ms: 1000 }]] });
+  const reply = await fixture.post(agyRequest("fixture", false));
+  assert.equal(reply.status, 200);
+  assert.partialDeepStrictEqual(await reply.json(), { stop_reason });
 });
 
 it("returns no error for an idle process expiry or normal output and tool window limits", async (t) => {
