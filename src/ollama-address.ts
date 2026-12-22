@@ -6,6 +6,10 @@ export type OllamaAddress =
   | { readonly host: string; readonly port: number; readonly family: 4 }
   | { readonly host: "::1"; readonly port: number; readonly family: 6 };
 
+export function formatOllamaAddress({ host, port, family }: OllamaAddress): string {
+  return family === 6 ? `[${host}]:${port}` : `${host}:${port}`;
+}
+
 // Require a literal before a URL or socket API can change its form.
 const ADDRESS = /^(127\.[0-9.]+|\[::1\]):([1-9][0-9]{0,4})$/;
 const MAX_ADDRESS_LENGTH = "127.255.255.255:65535".length;

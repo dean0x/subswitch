@@ -9,7 +9,7 @@ import { connectRefused, createOllamaStart, detectOllamaInstall, type OllamaProb
 import { createOllamaEvidence, type OllamaEvidenceIdentity } from "./ollama-runtime-evidence.js";
 import { isOllamaCloudName, type OllamaEvidenceKey, type OllamaModelEvidence } from "./ollama-models.js";
 import type { ProveOllamaOwner } from "./ollama-owner.js";
-import { readOllamaSnapshot, stageOllamaSnapshot } from "./ollama-snapshot.js";
+import { ollamaSnapshotState, readOllamaSnapshot, stageOllamaSnapshot } from "./ollama-snapshot.js";
 import { createOllamaStartGate, type OllamaStartDeps, type OllamaWorkScope } from "./ollama-start-gate.js";
 import { err, ok, type Result } from "./result.js";
 
@@ -253,6 +253,8 @@ function setupRuntime(address: string, parsed: Extract<ReturnType<typeof parseOl
   return {
     get enabled() { return gate.enabled; },
     apply, readRows, readInstall, readSnapshot,
+    clock: { now, after },
+    snapshotState: () => ollamaSnapshotState(address, readSnapshot()),
     withConnection: <T, E>(budget: OllamaHttpBudget, use: (connection: OllamaConnection) => Promise<Result<T, E>>) =>
       withConnection(address, budget, use),
     readEvidence: (key: OllamaEvidenceIdentity) => cache.read(key),

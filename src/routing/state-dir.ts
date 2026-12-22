@@ -15,6 +15,9 @@ export const isPrivateFolder = (stat: Stats): boolean => {
   return stat.isDirectory() && !stat.isSymbolicLink() && (stat.mode & 0o077) === 0 && (uid === undefined || stat.uid === uid);
 };
 
+export const subswitchStatePath = (env: Readonly<NodeJS.ProcessEnv>, home: string): string =>
+  join(xdgBaseDir(env["XDG_CACHE_HOME"], join(home, ".cache")), "subswitch");
+
 /**
  * The private Subswitch state folder: `subswitch` under XDG_CACHE_HOME when that is an
  * absolute path, else under `<home>/.cache`, the root of the action control and limit
@@ -27,7 +30,7 @@ export const subswitchStateDir = async (
   home: string,
 ): Promise<Result<string, StateDirFault>> => {
   if (!isAbsolute(home)) return err("state_folder_unavailable");
-  const path = join(xdgBaseDir(env["XDG_CACHE_HOME"], join(home, ".cache")), "subswitch");
+  const path = subswitchStatePath(env, home);
   try {
     await mkdir(path, { recursive: true, mode: 0o700 });
     return isPrivateFolder(await lstat(path)) ? ok(path) : err("state_folder_not_private");

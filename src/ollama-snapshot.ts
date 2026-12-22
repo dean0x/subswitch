@@ -72,13 +72,27 @@ export interface StagedOllamaSnapshot {
   discard(): Promise<void>;
 }
 
+const endpointIdFor = (address: string): string => createHash("sha256").update(address).digest("hex");
+
 export function ollamaSnapshotLocation(directory: string, address: string): Result<SnapshotLocation, "unsafe" | "invalid"> {
   if (!parseOllamaAddress(address).ok) return err("invalid");
   if (!isAbsolute(directory) || process.getuid === undefined || !constants.O_NOFOLLOW || !constants.O_NONBLOCK) return err("unsafe");
   // Normalize the folder so a final slash cannot cause lstat to follow a link.
   const parent = resolve(directory);
-  const endpointId = createHash("sha256").update(address).digest("hex");
+  const endpointId = endpointIdFor(address);
   return ok({ directory: parent, path: join(parent, `ollama-${endpointId}.json`), address, endpointId });
+}
+
+export const OllamaSnapshotStateSchema = z.strictObject({
+  endpointId: z.string().regex(/^[a-f0-9]{64}$/),
+  snapshotRevision: z.int().positive().nullable(),
+});
+
+/** Use the same endpoint and revision in every report. An absent or refused snapshot has no revision. */
+export function ollamaSnapshotState(
+  address: string, snapshot: Result<OllamaSnapshot, ReadFault>,
+): z.infer<typeof OllamaSnapshotStateSchema> {
+  return { endpointId: endpointIdFor(address), snapshotRevision: snapshot.ok ? snapshot.value.revision : null };
 }
 
 function evaluateSnapshot(input: unknown, location: SnapshotLocation, expectedVersion?: string): Result<OllamaSnapshot, "invalid"> {
