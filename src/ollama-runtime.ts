@@ -21,7 +21,7 @@ export type { OllamaEvidenceIdentity } from "./ollama-runtime-evidence.js";
 const MAX_ROWS = 256;
 const SHOW_POOL = 4;
 const SHOWS_PER_PASS = 16;
-const PASS_MS = 10_000;
+export const OLLAMA_CHECKS_MS = 10_000;
 const badReply = err<OllamaProbeFault>({ code: "bad_reply" });
 const pending = err("model_pending" as const);
 const aborted = err("aborted" as const);
@@ -101,8 +101,8 @@ function setupRuntime(address: string, parsed: Extract<ReturnType<typeof parseOl
 
   async function withPass<T>(scope: OllamaWorkScope, run: (budget: OllamaHttpBudget) => Promise<T>): Promise<T> {
     const controller = new AbortController();
-    const stop = after(PASS_MS, () => controller.abort());
-    const budget = { deadline: now() + PASS_MS, signal: AbortSignal.any([scope.signal, controller.signal]) };
+    const stop = after(OLLAMA_CHECKS_MS, () => controller.abort());
+    const budget = { deadline: now() + OLLAMA_CHECKS_MS, signal: AbortSignal.any([scope.signal, controller.signal]) };
     try { return await run(budget); } finally { stop(); }
   }
 

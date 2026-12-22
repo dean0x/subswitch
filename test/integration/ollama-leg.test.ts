@@ -636,9 +636,11 @@ function manualClock() {
 }
 
 for (const phase of ["owner proof", VERSION, TAGS, SHOW, "first line", "idle", "absolute"] as const) {
-  test(`uses one absolute deadline and closes the socket at ${phase}`, async t => {
+  test(`uses the applicable deadline and closes the socket at ${phase}`, async t => {
     const total = 60_000;
     const idle = 10_000;
+    const check = phase === "owner proof" || phase === VERSION || phase === TAGS || phase === SHOW;
+    const failure = check ? "unreachable" : "timeout";
     const clock = manualClock();
     const seen = event();
     const closed = event();
@@ -689,15 +691,16 @@ for (const phase of ["owner proof", VERSION, TAGS, SHOW, "first line", "idle", "
       await waitFor(closed.promise);
       assert.equal(rig.chats().length, 1);
     } else {
-      clock.advance(idle);
-      assert.deepEqual(clock.pending(), [total - idle]);
-      clock.advance(total - idle);
-      await expectError(await response, "timeout");
+      assert.deepEqual(clock.pending(), check ? [10_000, total] : [total]);
+      clock.advance(check ? 10_000 : total);
+      await expectError(await response, failure);
       await waitFor(closed.promise);
       if (phase === "owner proof") await waitFor(proofPeer.promise);
       assert.equal(rig.chats().length, phase === "first line" ? 1 : 0);
+      assert.equal(rig.fake.connectionCount, 1);
+      assert.deepEqual(rig.startCalls, []);
     }
-    assert.deepEqual(rig.logs.filter(log => log.event !== "request_complete").map(log => log.fields), [{ errorCode: "timeout" }]);
+    assert.deepEqual(rig.logs.filter(log => log.event !== "request_complete").map(log => log.fields), [{ errorCode: failure }]);
   });
 }
 
@@ -734,16 +737,23 @@ test("does not dial a replacement socket when the proven connection ends after s
 test("waits for one start after a refused connect and sends only once", async t => {
   let attempts = 0;
   let starts = 0;
+  const clock = manualClock();
   const rig = await start(t, {
+    clock, limits: { requestTimeoutMs: 60_000, streamIdleTimeoutMs: 12_000 },
     withConnection: (address, budget, use, deps) => ++attempts === 1
       ? Promise.resolve(err({ code: "unreachable", connectCause: "refused" }))
       : withOllamaConnection(address, budget, use, deps),
     generation: owner => ({ ...owner, request: { ...owner.request, start: async ({ signal, deadline }) => {
       assert.equal(signal?.aborted, false);
-      assert.ok(deadline > Date.now());
+      assert.equal(deadline - clock.now(), 60_000);
+      clock.advance(15_000);
       starts++;
       return ok(undefined);
     } } }),
+    proveOwner: async () => {
+      assert.deepEqual(clock.pending(), [10_000, 45_000]);
+      return ok({ pid: 123 });
+    },
   });
   const response = await rig.send();
   assert.equal(response.status, 200, await response.text());

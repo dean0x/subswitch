@@ -11,7 +11,7 @@ import { classifyOllamaUpstreamError, OLLAMA_ERRORS, renderOllamaError, type Oll
 import type { OllamaConnection, OllamaHttpBudget, OllamaHttpFailure } from "./ollama-http.js";
 import { connectRefused } from "./ollama-install.js";
 import { buildOllamaChat, prepareOllamaRequest } from "./ollama-request.js";
-import type { OllamaRuntime, OllamaRuntimeGeneration } from "./ollama-runtime.js";
+import { OLLAMA_CHECKS_MS, type OllamaRuntime, type OllamaRuntimeGeneration } from "./ollama-runtime.js";
 import type { OllamaStartDeps } from "./ollama-start-gate.js";
 import { createOllamaNdjsonTranslator, createOllamaThinkingCache, OLLAMA_REPLY_BYTES, type OllamaStreamFailure } from "./ollama-stream.js";
 import { OLLAMA_EVENTS } from "./provider-events.js";
@@ -30,7 +30,7 @@ type CheckResult<T> = Result<T, Fault>;
 export interface OllamaHandlerRuntime {
   readonly runtime: Pick<OllamaRuntime, "withConnection" | "readEvidence" | "readInstall">;
   readonly generation: Pick<OllamaRuntimeGeneration, "request" | "finishDiscovery" | "dropEvidence" | "markUnverified">;
-  readonly clock?: Pick<OllamaStartDeps<never>, "now" | "after">;
+  readonly clock: Pick<OllamaStartDeps<never>, "now" | "after">;
 }
 
 interface OllamaHandlerDeps {
@@ -219,7 +219,7 @@ export function createOllamaHandler(deps: OllamaHandlerDeps): ProviderHandler {
       respondJson(res, 200, JSON.stringify({ input_tokens: estimateTokens(raw) }), { "x-subswitch-token-count": "estimated" });
     },
     async handleMessages(_req, res, raw, parsed, canonicalModel) {
-      const now = binding.clock?.now ?? Date.now;
+      const { now, after } = binding.clock;
       const deadline = now() + provider.requestTimeoutMs;
       const prepared = prepareOllamaRequest(parsed, raw, bodyWindow, canonicalModel);
       if (!prepared.ok) {
@@ -243,18 +243,34 @@ export function createOllamaHandler(deps: OllamaHandlerDeps): ProviderHandler {
           if (signal.aborted) return "cancelled";
           return undefined;
         };
-        const attempt = (): Promise<CheckResult<void>> => {
+        const attempt = async (): Promise<CheckResult<void>> => {
           const before = stopped();
-          if (before !== undefined) return Promise.resolve(fault(before));
-          return runtime.withConnection(budget, async (connection): Promise<CheckResult<void>> => {
-            const checked = await proveModel(connection, binding, address, prepared.value.canonicalName, budget);
-            if (!checked.ok) return checked;
-            const chat = buildOllamaChat(prepared.value, checked.value.evidence, checked.value.capabilities, cache);
-            if (!chat.ok) return fault(chat.error);
-            await runChat(res, { connection, checked: checked.value, chat: chat.value, prepared: prepared.value,
-              binding, deps, cache, signal, resetIdle, stopped });
-            return ok(undefined);
-          });
+          if (before !== undefined) return fault(before);
+          const at = now();
+          const checkDeadline = Math.min(deadline, at + OLLAMA_CHECKS_MS);
+          const controller = new AbortController();
+          const stopChecks = checkDeadline < deadline ? after(checkDeadline - at, () => controller.abort()) : undefined;
+          const connectionBudget = stopChecks === undefined ? budget : { ...budget, signal: AbortSignal.any([signal, controller.signal]) };
+          const checksExpired = () => stopChecks !== undefined && (controller.signal.aborted || now() >= checkDeadline);
+          let checking = true;
+          try {
+            const result = await runtime.withConnection(connectionBudget, async (connection): Promise<CheckResult<void>> => {
+              const checked = await proveModel(connection, binding, address, prepared.value.canonicalName,
+                { ...connectionBudget, deadline: checkDeadline });
+              if (!checked.ok) return checked;
+              if (checksExpired()) return fault("unreachable");
+              checking = false;
+              stopChecks?.();
+              const chat = buildOllamaChat(prepared.value, checked.value.evidence, checked.value.capabilities, cache);
+              if (!chat.ok) return fault(chat.error);
+              await runChat(res, { connection, checked: checked.value, chat: chat.value, prepared: prepared.value,
+                binding, deps, cache, signal, resetIdle, stopped });
+              return ok(undefined);
+            });
+            return checking && checksExpired() ? fault("unreachable") : result;
+          } finally {
+            stopChecks?.();
+          }
         };
         let result = await attempt();
         if (!result.ok && "connectCause" in result.error && connectRefused(result.error) && stopped() === undefined) {
