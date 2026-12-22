@@ -1366,18 +1366,20 @@ A hook record, a local refusal or a fake test does not show that the tool did no
 | Class | Controls that can prevent the call | Detection or stop | Evidence | Prevention |
 | --- | --- | --- | --- | --- |
 | A: Built-ins with a permission request | Reject once; private deny hook | Stop on the first tool outside the bridge or on a rejected request | No live refusal yet | `unknown` |
-| B: Built-ins without a permission request, such as web search, image generation and subagents | Private deny hook | Stop on the first tool outside the bridge | First planned live case: web search before any bridge call | `unknown` |
+| B: Built-ins without a permission request, such as web search, image generation and subagents | Private deny hook | Stop on the first tool outside the bridge | One live refusal of a web search (`agy` 1.6.2), in a check that failed | `unknown` |
 | C: Built-ins that user rules permit | Private deny hook | Stop on the first tool outside the bridge | No live case planned | `unknown` |
 | D: Workspace reads and writes | Read-only workspace for writes; private deny hook | Stop on the first tool outside the bridge | The planned start check does not test a read or write refusal | `unknown` |
 | E: Tools of user MCP servers | Reject once; private deny hook | Stop on the first tool outside the bridge or on a rejected request | No live case planned | `unknown` |
 | F: Relay bridge tools | Current tool set; bounded input; one-time approval for a verified call | A new hook record per call; one answer per held call | Planned live bridge round trip and hook record check | `unknown` |
 | G: Client-side ACP methods | No client capability; method refusal | No client method dispatch | A local refusal does not prove that `agy` refused a tool | `unknown` |
 
-Live check: **failed** before the first prompt (`agy` 1.6.2, 2026-12-22). The cause is fixed; the check has not passed yet.
-The message order in the tests follows recorded `agy` 1.5.21 sessions and that start.
+Live check: **failed** two times (`agy` 1.6.2, 2026-12-22). The check has not passed yet.
+The first check stopped before a prompt. In the second check, `agy` refused the web search, but the hook also refused each other tool.
+Both causes are fixed. No live tool call of Claude Code has passed through the bridge yet.
+The message order in the tests follows recorded `agy` 1.5.21 sessions and those checks.
 The hook format comes from the [Antigravity hooks docs](https://antigravity.google/docs/hooks).
-Subswitch follows these docs as of 2026-12-21. The format is not yet verified on `agy` 1.6.1 or later.
-The `call_mcp_tool` tool name, the `agy` sign-in error shape, and the usage and refusal field shapes still need live evidence.
+Subswitch follows these docs as of 2026-12-21. On `agy` 1.6.2 the hook ran and its refusal had effect. A permitted call is not yet verified.
+Subswitch accepts a bridge call by its own name or as `call_mcp_tool` with the bridge and the tool in its input. The form on `agy` 1.6.2, the `agy` sign-in error shape, and the usage and refusal field shapes still need live evidence.
 
 ## Cursor (CLI)
 

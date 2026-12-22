@@ -45,11 +45,13 @@ export const createLedger = () => {
   let refused = false;
   const refuse = (): false => { refused = true; return false; };
   const current = () => RUNS[runIndex];
+  // A failed run can leave a planned prompt unused. The next run does not get that prompt.
+  const mayBegin = (run: Run): boolean => !refused && RUNS[runIndex + 1] === run && acp === runIndex + 1
+    && version === acp + 1 && (current() === undefined || inRun > 0);
   return {
+    mayBegin,
     begin: (run: Run): boolean => {
-      const prior = current();
-      if (refused || RUNS[runIndex + 1] !== run || acp !== runIndex + 1 || version !== acp + 1
-        || (prior !== undefined && inRun !== ADMITTED_PROMPTS[prior])) return refuse();
+      if (!mayBegin(run)) return refuse();
       runIndex++;
       inRun = 0;
       return true;

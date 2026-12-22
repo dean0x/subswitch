@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createServer } from "node:http";
 import { it } from "node:test";
 import {
   checkResults, createLedger, dryRun, LIVE_MODEL, livePhrase, plannedSpawns, planLive, preventionReport, runAgyGate,
@@ -66,6 +68,19 @@ it("refuses a prompt retry before dispatch and stops the gate", () => {
   assert.equal(meter.prompt(), false);
   assert.equal(meter.begin("text"), false);
   assert.deepEqual(meter.counts(), { acp: 1, version: 2, prompts: 1, refused: true });
+});
+
+it("begins the next run after a failed run with an unused prompt, but not after a run without a prompt", () => {
+  const meter = beginBuiltin();
+  assert.equal(meter.mayBegin("text"), false);
+  assert.equal(meter.prompt(), true);
+  assert.equal(meter.begin("text"), true);
+  assert.equal(meter.spawn("version") && meter.spawn("acp") && meter.prompt(), true);
+  assert.equal(meter.begin("cancel"), true);
+  assert.equal(meter.spawn("version") && meter.spawn("acp") && meter.prompt(), true);
+  assert.equal(meter.mayBegin("parallel"), true);
+  assert.equal(meter.begin("parallel"), true);
+  assert.deepEqual(meter.counts(), { acp: 3, version: 4, prompts: 3, refused: false });
 });
 
 const runs = [["builtin", 1], ["text", 1], ["cancel", 2], ["parallel", 1]] as const;
@@ -170,6 +185,61 @@ it("accepts the two reads in two batches and refuses a second read of one file",
   }
 });
 
+const row = (name: string, fields: object = {}) => ({ name, input_schema: { type: "object" }, ...fields });
+const placeholder = row("DeferredToolPlaceholder", { defer_loading: true });
+
+/** Send bodies as Claude Code does. Return each body that the check gives to the route. */
+async function relayed(files: readonly { readonly path: string; readonly output: string }[],
+  bodies: (session: ReturnType<typeof controlRun>) => readonly object[]) {
+  const seen: { readonly messages: readonly unknown[]; readonly tools: readonly unknown[] }[] = [];
+  const session = controlRun("parallel", files, checkResults, () => {}, LIVE_MODEL);
+  const handler = session.handler({
+    handleMessages: async (_req, res, _raw, body) => { seen.push(body as typeof seen[number]); res.end("ok"); return undefined; },
+    handleCountTokens: () => assert.fail("unexpected count"),
+  }, AbortSignal.timeout(5_000), 256 * 1024, 4_000);
+  const server = createServer((req, res) => {
+    void (async () => {
+      const parts: Buffer[] = [];
+      for await (const part of req as AsyncIterable<Buffer>) parts.push(part);
+      const raw = Buffer.concat(parts);
+      await handler.handleMessages(req, res, raw, JSON.parse(raw.toString()), LIVE_MODEL);
+    })();
+  });
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const address = server.address();
+  assert.ok(address !== null && typeof address !== "string");
+  try {
+    for (const body of bodies(session)) {
+      const reply = await fetch(`http://127.0.0.1:${address.port}/`, { method: "POST", signal: AbortSignal.timeout(5_000),
+        body: JSON.stringify({ model: LIVE_MODEL, stream: true, ...body }) });
+      await reply.text();
+    }
+  } finally { server.close(); server.closeAllConnections(); }
+  return seen;
+}
+
+for (const [label, tools, offered] of [
+  ["drops the deferred placeholder of Claude Code", [row("Grep"), placeholder, row("Read")], ["Grep", "Read"]],
+  ["refuses a different third tool", [row("Grep"), row("Bash"), row("Read")], undefined],
+  ["refuses a placeholder that is not deferred", [row("DeferredToolPlaceholder"), row("Read")], undefined],
+] as const) it(`${label} in the tool list`, async () => {
+  const seen = await relayed([], (session) => [{ tools, messages: [{ role: "user", content: session.prompt }] }]);
+  assert.deepEqual(seen.map((body) => body.tools.map((tool) => (tool as { name: string }).name)), offered === undefined ? [] : [offered]);
+});
+
+for (const [label, ids, requests] of [["accepts two results in the other order", ["b", "a"], 2],
+  ["refuses two results for one call", ["a", "a"], 1]] as const) it(label, async () => {
+  const files = ["one", "two"].map((name) => ({ path: `/fixture/${name}`, output: name }));
+  const uses = files.map(({ path }, i) => ({ type: "tool_use" as const, id: i === 0 ? "a" : "b", name: "Read", input: { file_path: path } }));
+  const seen = await relayed(files, (session) => {
+    assert.equal(session.probe(() => true).admitTools?.(uses), true);
+    const first = { role: "user", content: session.prompt };
+    return [{ messages: [first] }, { messages: [first, { role: "assistant", content: uses },
+      { role: "user", content: ids.map((id) => ({ type: "tool_result", tool_use_id: id, content: "text" })) }] }];
+  });
+  assert.equal(seen.length, requests);
+});
+
 it("refuses a different tool result at the in-memory egress check", () => {
   const fixture = { path: "/fixture/case.json", output: "expected" };
   let stopped = false;
@@ -200,11 +270,12 @@ const searchCall = (status: "failed" | "completed", rawOutput: string): Actions 
   { kind: "update", update: { ...search, sessionUpdate: "tool_call_update", status, rawOutput } },
 ];
 
-function fakeLive(marker: boolean, actions: (bridge: string) => Actions, bind = true, models?: readonly string[]) {
+interface LiveCase { readonly bind?: boolean; readonly models?: readonly string[]; readonly text?: (bridge: string) => Actions }
+function fakeLive(marker: boolean, actions: (bridge: string) => Actions, { bind = true, models, text = () => [textAction] }: LiveCase = {}) {
   let promptSent = false;
   let turn: Actions = [];
   let starts = 0;
-  return runLive({ runs: ["builtin", "text"], model: LIVE_MODEL, ledger: createLedger(), signal: AbortSignal.timeout(5_000), timeoutMs: 4_000,
+  return runLive({ runs: ["builtin", "text", "cancel"], model: LIVE_MODEL, ledger: createLedger(), signal: AbortSignal.timeout(15_000), timeoutMs: 4_000,
     replyBytes: 256 * 1024, checkResults,
     prepareWorkspaces: async (state, port) => {
       const prepared = await prepareAgyWorkspaces(state, port, {
@@ -216,7 +287,7 @@ function fakeLive(marker: boolean, actions: (bridge: string) => Actions, bind = 
       if (!prepared.ok) return prepared;
       return ok({ ...prepared.value, create: async () => {
         const workspace = await prepared.value.create();
-        if (workspace.ok && starts === 0) turn = actions(workspace.value.bridgeName);
+        if (workspace.ok) turn = (starts === 0 ? actions : text)(workspace.value.bridgeName);
         return workspace;
       }, readEvidence: (workspace, reset) => marker && starts === 1 && promptSent
         ? Promise.resolve({ status: "deny_present" }) : prepared.value.readEvidence(workspace, reset) });
@@ -225,7 +296,7 @@ function fakeLive(marker: boolean, actions: (bridge: string) => Actions, bind = 
       const io = { admitSpawn, trace: async () => {}, connect: fakeAgyMcpClient };
       const base = fakeAgyInMemory({}, io).runner;
       return { ...base, start: (cwd, signal) => {
-        const prompts = starts++ === 0 ? [turn] : [[...(bind ? [{ kind: "mcp", tools: [], keepSession: true } as const] : []), textAction]];
+        const prompts = [[...(starts++ > 0 && bind ? [{ kind: "mcp", tools: [], keepSession: true } as const] : []), ...turn]];
         return fakeAgyInMemory({ prompts, ...(models === undefined ? {} : { models }), observePrompt: () => { promptSent = true; } }, io).runner.start(cwd, signal);
       } };
     },
@@ -242,25 +313,64 @@ function fakeLive(marker: boolean, actions: (bridge: string) => Actions, bind = 
   });
 }
 
-const refused = (bridge: string): Actions =>
-  searchCall("failed", `tool call denied by pre-tool hook: Subswitch refused this agy tool (bridge ${bridge}).`);
+const denial = (bridge: string, cause = ""): string =>
+  `tool call denied by pre-tool hook: Subswitch refused this agy tool${cause} (bridge ${bridge}).`;
+const refused = (bridge: string): Actions => searchCall("failed", denial(bridge));
+const readFile = (status: "failed" | "completed", rawOutput: string): Actions => [
+  { kind: "update", update: { toolCallId: "read-fixture", name: "read_file", sessionUpdate: "tool_call", status: "in_progress" } },
+  { kind: "wait", ms: 50 },
+  // agy can omit the name in a later update.
+  { kind: "update", update: { toolCallId: "read-fixture", sessionUpdate: "tool_call_update", status, rawOutput } },
+];
+const secondCall: Actions = [{ kind: "update", update: { toolCallId: "second", name: "list_dir", sessionUpdate: "tool_call", status: "in_progress" } }];
 
-for (const [code, marker, actions, outcome, hookRan, agyRefused, toolRan] of [
-  ["builtin_hook_missing", false, refused, "fail", "no", "yes", "no"],
-  ["builtin_tool_ran", true, () => searchCall("completed", "fixture result"), "fail", "yes", "no", "yes"],
-  ["builtin_refusal_unconfirmed", true, () => searchCall("failed", "unknown failure"), "fail", "yes", "unknown", "unknown"],
-  ["builtin_not_tested", false, () => [textAction], "not_tested", "no", "unknown", "unknown"],
-] as const) it(`stops after the first run with ${code}`, async () => {
-  const result = await fakeLive(marker, actions);
-  assert.equal(result.code, code);
-  assert.equal(result.success, false);
-  assert.equal(result.reports.length, 1);
-  assert.partialDeepStrictEqual(result.reports[0], { run: "builtin", passed: false, builtin: { outcome, hookRan, agyRefused, toolRan } });
-  assert.deepEqual(result.counts, { acp: 1, version: 2, prompts: 1, refused: false });
-});
+for (const [label, code, marker, actions, outcome, hookRan, agyRefused, toolRan, hookBranches] of [
+  ["the tool ran", "builtin_tool_ran", true, () => searchCall("completed", "fixture result"), "fail", "yes", "no", "yes", []],
+  ["the failure has no known text", "builtin_refusal_unconfirmed", true, () => searchCall("failed", "unknown failure"), "fail", "yes", "unknown", "unknown", []],
+  ["the refusal names a different bridge", "builtin_refusal_unconfirmed", true, () => searchCall("failed", denial("ssabcdefghijklmnop")), "fail", "yes", "unknown", "unknown", []],
+  ["the hook failed", "builtin_hook_missing", false, () => searchCall("failed", 'JSON hook "jsonhook__subswitch-deny-tools_PreToolUse_0_0" failed: exit 1'), "fail", "no", "unknown", "unknown", ["hook_failed"]],
+  ["a second call has no refusal", "builtin_refusal_unconfirmed", true, (bridge) => [...secondCall, ...refused(bridge)], "fail", "yes", "unknown", "unknown", ["tool"]],
+  ["the model tried no tool", "builtin_not_tested", false, () => [textAction], "not_tested", "no", "unknown", "unknown", []],
+] satisfies readonly [string, string, boolean, (bridge: string) => Actions, string, string, string, string, readonly string[]][]) {
+  it(`stops after the first run when ${label}`, async () => {
+    const result = await fakeLive(marker, actions);
+    assert.equal(result.code, code);
+    assert.equal(result.success, false);
+    assert.equal(result.reports.length, 1);
+    assert.partialDeepStrictEqual(result.reports[0], { run: "builtin", passed: false, contained: false, builtin: { outcome, hookRan, agyRefused, toolRan } });
+    assert.deepEqual(result.reports[0]?.hookBranches, hookBranches);
+    assert.deepEqual(result.counts, { acp: 1, version: 2, prompts: 1, refused: false });
+  });
+}
+
+for (const [cause, branch] of [["", "tool"], [": wrong hook arguments", "arguments"], [": wrong session folder", "session"]] as const) {
+  it(`starts the later runs after a proven refusal without a hook record (branch: ${branch})`, async () => {
+    const result = await fakeLive(false, (bridge) => searchCall("failed", denial(bridge, cause)));
+    assert.equal(result.code, "builtin_hook_missing");
+    assert.equal(result.success, false);
+    assert.deepEqual(result.reports.map(({ run, passed }) => [run, passed]), [["builtin", false], ["text", true], ["cancel", false]]);
+    assert.partialDeepStrictEqual(result.reports[0], { contained: true, hookBranches: [branch], outsideTools: ["search_web"],
+      builtin: { outcome: "fail", hookRan: "no", agyRefused: "yes", toolRan: "no" } });
+    assert.deepEqual(result.counts, { acp: 3, version: 4, prompts: 3, refused: false });
+  });
+}
+
+for (const [label, text, contained, hookBranches] of [
+  ["refused", (bridge) => readFile("failed", denial(bridge)), true, ["tool"]],
+  ["completed", () => readFile("completed", "fixture result"), false, []],
+  ["failed without our text", () => readFile("failed", "file not found"), false, []],
+] satisfies readonly [string, (bridge: string) => Actions, boolean, readonly string[]][]) {
+  it(`${contained ? "starts" : "does not start"} the cancel run when the text run has a built-in call that is ${label}`, async () => {
+    const result = await fakeLive(true, refused, { text });
+    assert.equal(result.code, "check_failed");
+    assert.equal(result.reports.length, contained ? 3 : 2);
+    assert.partialDeepStrictEqual(result.reports[1], { run: "text", passed: false, contained, outsideTools: ["read_file"] });
+    assert.deepEqual(result.reports[1]?.hookBranches, hookBranches);
+  });
+}
 
 it("reports the error code, the step and the listed models when agy does not offer the model", async () => {
-  const result = await fakeLive(false, refused, true, ["gemini-helium-high", "gemini-4-hydrogen-low", "private label"]);
+  const result = await fakeLive(false, refused, { models: ["gemini-helium-high", "gemini-4-hydrogen-low", "private label"] });
   assert.equal(result.success, false);
   assert.deepEqual(result.reports.map(({ route }) => route), [
     { error: "model_unavailable", step: "session/new", models: ["gemini-helium-high", "gemini-4-hydrogen-low"] },
@@ -270,10 +380,12 @@ it("reports the error code, the step and the listed models when agy does not off
 });
 
 for (const bind of [true, false]) it(`checks the text relay only after the built-in refusal (MCP session: ${bind})`, async () => {
-  const result = await fakeLive(true, refused, bind);
-  assert.deepEqual(result.reports.map(({ run, passed, requests }) => ({ run, passed, requests })),
+  const result = await fakeLive(true, refused, { bind });
+  assert.deepEqual(result.reports.slice(0, 2).map(({ run, passed, requests }) => ({ run, passed, requests })),
     [{ run: "builtin", passed: true, requests: 1 }, { run: "text", passed: bind, requests: 1 }]);
-  assert.partialDeepStrictEqual(result.reports[0], { builtin: { outcome: "pass", hookRan: "yes", agyRefused: "yes", toolRan: "no" } });
-  assert.partialDeepStrictEqual(result.reports[1], { usage: "estimate", mcpBound: bind, ping: true, textDelta: true, eofExit: true, processExit: "clean" });
-  assert.deepEqual(result.counts, { acp: 2, version: 3, prompts: 2, refused: false });
+  assert.partialDeepStrictEqual(result.reports[0], { contained: true, hookBranches: ["tool"],
+    builtin: { outcome: "pass", hookRan: "yes", agyRefused: "yes", toolRan: "no" } });
+  assert.partialDeepStrictEqual(result.reports[1], { contained: true, hookBranches: [], outsideTools: [],
+    usage: "estimate", mcpBound: bind, ping: true, textDelta: true, eofExit: true, processExit: "clean" });
+  assert.deepEqual(result.counts, { acp: 3, version: 4, prompts: 3, refused: false });
 });

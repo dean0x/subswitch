@@ -17,7 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Several subagents can start at the same time, within the configured limits.
   The route requires a new hook record before it sends each tool call to Claude Code.
   If your plan does not offer the model, the error names the model and the listed models of the same tier.
-- The first `agy` live check stopped before a prompt. The start order is fixed, but the check has not passed yet. Prevention remains unknown for every class in the [control matrix](README.md#agy-tool-controls-and-live-status).
+- Two `agy` live checks failed. The start order and the check of the hook arguments are fixed, but the check has not passed yet. Prevention remains unknown for every class in the [control matrix](README.md#agy-tool-controls-and-live-status).
   Treat the route as experimental until that check passes.
 - Subswitch accepts Node, Subswitch and Ollama from the standard Homebrew folders for these new routes.
   Another admin user of the same Mac can replace these programs. See [Homebrew programs](SECURITY.md#homebrew-programs).
