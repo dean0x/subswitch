@@ -58,6 +58,8 @@ interface RigOptions {
 async function start(t: TestContext, options: RigOptions = {}) {
   const logs: { event: string; fields: LogFields | undefined }[] = [];
   const anthropic = await startFakeUpstream(options.origin ?? ((_req, res) => res.end("unexpected Anthropic request")));
+  // Every test of this rig proves that no log event holds prompt or reply text.
+  t.after(() => assert.doesNotMatch(JSON.stringify(logs), /fixture prompt|local answer|private fixture/));
   let show: unknown = ollamaShowReply;
   let tags: readonly unknown[] = [ROW];
   let chat: UpstreamHandler = (_req, res) => res.writeHead(200, { "content-type": "application/x-ndjson" }).end(line(DONE));

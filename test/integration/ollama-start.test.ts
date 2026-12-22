@@ -11,6 +11,7 @@ import { noopLogger } from "../../src/logger.js";
 import { parseOllamaAddress } from "../../src/ollama-address.js";
 import { renderOllamaError, type OllamaErrorCode } from "../../src/ollama-errors.js";
 import { probeOllama, withOllamaConnection } from "../../src/ollama-http.js";
+import { createOllamaStart } from "../../src/ollama-install.js";
 import { createOllamaRuntime, detectOllamaInstall, type OllamaRuntime, type OllamaRuntimeDeps } from "../../src/ollama-runtime.js";
 import { readRelayRecordForOwner } from "../../src/relay-record.js";
 import { err, ok, type Result } from "../../src/result.js";
@@ -137,6 +138,37 @@ for (const mode of ["app", "server"] as const) {
       assert.deepEqual(child.signals, []);
     });
   }
+}
+
+for (const [exit, checked, expected, probes] of [
+  [0, ok(OLLAMA_DISCOVERY_VERSION), ok(undefined), 2],
+  [0, err({ code: "owner_refused" as const }), err("owner_refused"), 2],
+  [1, ok(OLLAMA_DISCOVERY_VERSION), err("start_failed"), 1],
+  [null, ok(OLLAMA_DISCOVERY_VERSION), err("start_failed"), 1],
+] as const) {
+  test(`TP-69 app launcher exit ${exit} gives ${expected.ok ? "ready" : expected.error} after ${probes} server checks`, async t => {
+    const home = await scratchHome(t);
+    const clock = clockFixture();
+    const child = new FakeChild();
+    const started = deferred<void>();
+    const deps = liveOllamaDeps({ home, env: { HOME: home }, clock, childSpawn: () => { started.resolve(); return child; } });
+    let calls = 0;
+    const start = createOllamaStart(clock, () => detectOllamaInstall(DEFAULT_ADDRESS, binaryFs), deps.spawn,
+      async () => ++calls === 1 ? err({ code: "unreachable", connectCause: "refused" }) : checked);
+    const result = start({ ...opts(), epoch: 1, allowed: () => true, address: value(parseOllamaAddress(DEFAULT_ADDRESS)) });
+    await bounded(started.promise, "the launcher did not start");
+    assert.equal(calls, 1);
+    child.emit("exit", exit);
+    if (exit === 0) {
+      await until(() => clock.has(250), "the start did not schedule a server check");
+      assert.equal(calls, 1);
+      clock.advance(250);
+    }
+    assert.deepEqual(await result, expected);
+    assert.equal(calls, probes);
+    assert.equal(clock.count(), 0);
+    assert.deepEqual(child.signals, []);
+  });
 }
 
 test("checks permission again in the turn that starts the child", async t => {
