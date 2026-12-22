@@ -1174,24 +1174,40 @@ A fixed-effort ID takes precedence over the request effort. Keep the same effort
 | Neon | `agy:neon`, `agy:gemini-4-neon` | `agy:gemini-4-neon-high`, `agy:gemini-4-neon-xhigh` |
 | Carbon | `agy:carbon`, `agy:gemini-4-carbon` | `agy:gemini-4-carbon-low`, `agy:gemini-4-carbon-medium`, `agy:gemini-4-carbon-high` |
 
-A Claude Code tool call or permission prompt that takes more than 150 s ends the `agy` conversation with an error by default.
+The turn limit (`requestTimeoutMs`) covers the whole agent turn. It includes all tool calls and permission prompts.
+The stream idle limit (`streamIdleTimeoutMs`) does not count the time while Claude Code runs a tool.
+By default, a Claude Code tool call or permission prompt that takes more than 150 s ends the `agy` conversation with an error.
+Several subagents can start at the same time, up to `maxActivePrompts` and `maxLiveProcesses`.
+
 After a relay restart, a result for a held call does not start a new turn. Send a new user message instead.
 `tool_choice: none` gives `agy` no relay tools. See the [agy config keys and limits](#agy-config-keys-and-limits).
 
 ### agy tool controls and live status
 
-A stop acts after `agy` reports a tool call. It does not prove that the call did not run.
-Only a live refusal from `agy` for that same call can prove prevention for its class.
-A hook record, a local refusal or a fake test does not prove prevention.
+If the hook does not run in `agy`, a built-in tool that `agy` tries before the first bridge call can run.
+Subswitch sees the call only when `agy` reports it. A stop does not prove that the tool did not run.
+
+Before Subswitch sends a tool call to Claude Code, it requires a new hook record for that call.
+Without the record, the turn stops with `controls_unavailable`: “Subswitch could not set up the required agy tool controls.”
+Subswitch checks the hook files again before each prompt and before it returns tool results.
+
+A stop reaches the process group of `agy`. A command that `agy` starts in its own process group can continue after the stop.
+It is not known if `agy` starts commands in separate process groups.
+
+After a Subswitch crash, the next start stops an old `agy` process only if its group ID and start time match the stored values.
+If the values do not match or cannot be verified, Subswitch does not stop the process and keeps the private folder.
+
+Only a live refusal from `agy` for the same call can show that `agy` refused it.
+A hook record, a local refusal or a fake test does not show that the tool did not run.
 
 | Class | Controls that can prevent the call | Detection or stop | Evidence | Prevention |
 | --- | --- | --- | --- | --- |
 | A: Built-ins with a permission request | Reject once; private deny hook | Stop on the first tool outside the bridge or on a rejected request | No live refusal yet | `unknown` |
-| B: Built-ins without a permission request, such as web search, image generation and subagents | Private deny hook | Stop on the first tool outside the bridge | Planned live case: web search only | `unknown` |
+| B: Built-ins without a permission request, such as web search, image generation and subagents | Private deny hook | Stop on the first tool outside the bridge | First planned live case: web search before any bridge call | `unknown` |
 | C: Built-ins that user rules permit | Private deny hook | Stop on the first tool outside the bridge | No live case planned | `unknown` |
 | D: Workspace reads and writes | Read-only workspace for writes; private deny hook | Stop on the first tool outside the bridge | The planned start check does not test a read or write refusal | `unknown` |
 | E: Tools of user MCP servers | Reject once; private deny hook | Stop on the first tool outside the bridge or on a rejected request | No live case planned | `unknown` |
-| F: Relay bridge tools | Current tool set; bounded input; one-time approval for a verified call | One answer per held call | Planned live bridge round trip | `unknown` |
+| F: Relay bridge tools | Current tool set; bounded input; one-time approval for a verified call | A new hook record per call; one answer per held call | Planned live bridge round trip and hook record check | `unknown` |
 | G: Client-side ACP methods | No client capability; method refusal | No client method dispatch | A local refusal does not prove that `agy` refused a tool | `unknown` |
 
 Live check: **not run** (not live checked). The hook format comes from the [Antigravity hooks docs](https://antigravity.google/docs/hooks).
@@ -1897,8 +1913,8 @@ An older relay refuses a config file with the new `hints` key.
 | `providers.agy.enabled` | unset | — | `false` turns the route off. |
 | `providers.agy.binaryPath` | `agy` on `PATH` | — | An absolute path to the native executable. An unverified install gets a fixed reply. |
 | `providers.agy.startTimeoutMs` | `30000` | `120000` | Stop the start if it exceeds the time limit. |
-| `providers.agy.requestTimeoutMs` | `600000` | `3600000` | End the turn if it exceeds the time limit. |
-| `providers.agy.streamIdleTimeoutMs` | `300000` | `900000` | End a turn that sends no update within the limit. |
+| `providers.agy.requestTimeoutMs` | `600000` | `3600000` | Limit the whole agent turn, with all tool calls and permission prompts. |
+| `providers.agy.streamIdleTimeoutMs` | `300000` | `900000` | End the turn if `agy` sends no update within the limit. Pause this limit while Claude Code runs a tool. |
 | `providers.agy.holdTimeoutMs` | `150000` | `170000` | End the conversation if a held tool result does not arrive in time. |
 | `providers.agy.conversationIdleMs` | `900000` | `3600000` | Expire a conversation after this much idle time. |
 | `providers.agy.maxLiveProcesses` | `4` | `16` | Close an idle process or refuse a new one at the limit. |

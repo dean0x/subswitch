@@ -13,7 +13,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   The live protocol check is still pending. The `probe:zai` dry run uses simulated replies.
 - Opt-in `agy:` per-turn routes for Claude Code. Sign in to `agy`, then run `subswitch login agy`.
   For scripts without a terminal, use `subswitch login agy --accept-terms`.
-  A Claude Code tool call or permission prompt that exceeds the default 150 s hold limit ends the conversation with an error.
+  The turn limit includes all tool calls and permission prompts. The default hold limit is 150 s per wait for a tool result.
+  Several subagents can start at the same time, within the configured limits.
+  The route requires a new hook record before it sends each tool call to Claude Code.
 - The `agy` live check has not run. Prevention remains unknown for every class in the [control matrix](README.md#agy-tool-controls-and-live-status).
   Treat the route as experimental until that check passes.
 
