@@ -102,6 +102,8 @@ Check the file rules with `subswitch doctor`. Wait at least 1 s after the write.
 - Use `provider:model` for the target. Use a registered ID or a built-in family such as `codex:sol`.
   Redirects ignore config aliases. An explicit route name or another Claude model cannot be a target.
   An `ollama:` target does not need a provider block. Its model must pass the local checks at request time.
+  If Ollama is off, the relay keeps the rule and `doctor` shows a `redirect warning:` row.
+  A request that the rule sends to Ollama then gets a local 400 that names the rule.
   A `cursor:` model cannot be a target.
   Kimi needs a `providers.kimi` block. The relay refuses an invalid active rule at startup.
 - An enabled redirect to a removed Gemini model loads as a dead rule. It does not match requests.
@@ -144,6 +146,7 @@ For an enabled rule, the relay resolves each entry at startup and on reload. Two
 Replace `ORG/MODEL` with the exact model ID from Together.
 For each paid entry, set its own `"metered": true`. Do not set `metered` on the rule.
 Kimi requires `providers.kimi`. An `ollama:` fallback must pass the same local checks as a direct Ollama request.
+If Ollama is off, a hop to that fallback gets a local 400 and the relay tries no later target.
 The relay refuses Anthropic and Cursor as fallback targets.
 An enabled rule with a removed Gemini fallback stops load with `target route was removed`.
 Set `"enabled": false` to stop fallbacks for this rule.
@@ -496,7 +499,8 @@ A 0.14.0 CLI cannot verify a 0.15.0 relay and refuses to stop it. Use the 0.15.0
 | unknown command or flag | always | 1 |
 
 Use `doctor` without `--json` as a preflight check. It exits 1 if any check fails.
-For Ollama, it reports the local install, server status, and model checks from live tags and the saved snapshot.
+For Ollama, it reports the server status and model checks from live tags and the saved snapshot.
+It looks for an install that Subswitch can start only if the server refuses the connection.
 It uses the same short loopback probe as `doctor --json`. It never starts Ollama.
 `init` without `--yes` refuses to write anything when stdin is not a TTY (e.g. in CI) and exits 1 immediately with no filesystem side effects.
 
@@ -531,8 +535,8 @@ The Z.ai row reports `not_checked` unless the route is on. It checks only the en
 | `removed` | The Gemini route is not available. The command makes no Gemini check. |
 
 For Ollama, `signed_in` means ready: the report has at least one checked local model.
-If the server is stopped, the saved snapshot can still give this result. It does not confirm the server is up.
-`signed_out` means not installed. `not_checked` means off. `unknown` covers every other state.
+If the server is stopped and Subswitch can start Ollama, the saved snapshot can still give this result. It does not confirm the server is up.
+`signed_out` means that the server is stopped and Subswitch found no Ollama that it can start. `not_checked` means off. `unknown` covers every other state.
 The Ollama row has `expiresAt: null` and `renewable: false`.
 
 `doctor --json` reads and parses the Kimi sign-in file through the Kimi store, even without a Kimi block.
@@ -1131,12 +1135,19 @@ The check uses its own config and client folder. It tests the Messages protocol,
 
 > The route is on by default. No config block is necessary.
 > Direct requests select it only with an `ollama:` model name.
-> If no saved model list exists, the relay can start your installed Ollama once to read its models.
+> If no saved model list exists, the relay can start your installed Ollama to read its models.
+
+**After an update.** Stop the old relay and start it again before you first use an `ollama:` name.
+A relay of version 0.15.1 or earlier does not know these names and sends the request to Anthropic.
+`subswitch doctor` and the `version` field of `/__subswitch/health` show the version of the relay that runs.
+Do not use `subswitch restart` for this step, because the old relay can still serve an open connection.
+For the login service, use the [service restart command](#macos-login-service).
 
 **Requirements.** Install [Ollama](https://ollama.com/download) yourself on macOS or Linux.
 Subswitch supports Ollama versions `0.40.23`, `0.40.24`, and `0.40.25`.
-Use a trusted `/Applications/Ollama.app` on macOS, or a trusted `ollama` executable at
-`/usr/local/bin/ollama` or `/opt/homebrew/bin/ollama`. Subswitch does not search `PATH`.
+To let Subswitch start Ollama, use a trusted `/Applications/Ollama.app` on macOS,
+or a trusted `ollama` executable at `/usr/local/bin/ollama`. Subswitch does not search `PATH`.
+Subswitch does not start an Ollama from Homebrew on Apple silicon; start it yourself, then the route works.
 Use a local model with tool support, a verified runner, and at least 32,768 tokens of context.
 Subswitch never installs or updates Ollama and never pulls a model.
 
@@ -1150,12 +1161,16 @@ Subswitch never installs or updates Ollama and never pulls a model.
    ```
 
 3. Use `subswitch models` to list checked local models from the relay's saved snapshot.
-   Use `subswitch doctor` to check the install, server, and model status.
+   Use `subswitch doctor` to check the server and model status.
    If a model is pending after a pull, wait a few seconds and retry.
 
-If no server answers because the connection is refused, the first chat can start a trusted install.
-After relay activation, the first background refresh can also start Ollama if no snapshot exists
-and the connection is refused. Later refreshes check on a 60 s cadence without a start.
+If the server refuses the connection, a chat can start a trusted install.
+The chat waits until Ollama is ready, up to `startTimeoutMs`.
+After a failed start, the relay waits 30 s before it can start Ollama again.
+
+The first background refresh can also start Ollama if the server refuses the connection and no saved list exists.
+The relay does this one time after it starts, and again after you turn the route off and on.
+Later refreshes run every 60 s and do not start Ollama.
 The relay updates the list when the server answers. Neither `models` nor `doctor` starts Ollama.
 
 **Turn it off.** Set `providers.ollama.enabled: false` to turn it off.
@@ -1165,26 +1180,45 @@ Put this block in the user config or in the file that `SUBSWITCH_CONFIG` names:
 { "providers": { "ollama": { "enabled": false } } }
 ```
 
-On the Messages and token count paths, a recognized `ollama:` name gets a local error when the route is off.
+When the route is off, an `ollama:` name gets a local error.
+A model redirect or fallback that selects an `ollama:` model also gets a local error. This error names the rule.
+If an alias targets an `ollama:` model, the config is invalid. A reload keeps the old config, so the route can stay on.
+Remove that alias to turn the route off.
 The off route does not contact Ollama or read its install or snapshot files.
 A server that already runs stays up. Subswitch never stops an Ollama server.
 
 **Before a chat.** The relay checks the server owner on each connection.
 The server must run as your user and listen only on this computer.
 The relay reads the version, model list, and model details again before it sends a chat.
-These checks add time to each chat.
+These checks add time to each chat. Together they have a limit of 10 s, with a new limit after a start.
+If they do not finish in that time, the chat gets a local error and the relay does not retry.
 The relay refuses a model that runs off this computer and a tag that contains `cloud` or equals `local`.
 The tag check ignores case.
 
+**Names and paths.** Write the name as `ollama:<name>`, with a lower-case prefix and no leading space.
+The relay refuses another spelling of the prefix, for example `Ollama:`.
+An alias cannot target an `ollama:` model. Use a `modelRedirects` rule or the `model:` line.
+
+The route serves `POST /v1/messages` and `POST /v1/messages/count_tokens`.
+On other `POST` paths that start with `/v1/messages`, the relay refuses a top-level `ollama:` model name.
+The relay does not check a name on any other path, for example `/v1/complete`, or a name inside a batch body.
+Those requests go to Anthropic.
+
 Local-only routing applies to requests whose model the relay reads. The unread-model guard checks only the first 8 KiB
-of a Messages or token count body. It refuses an unread model if it finds the complete `"ollama:` prefix there.
+of a Messages or token count body. It refuses an unread model if it finds a quoted `ollama:` name there.
 Other bodies with an unread model keep normal passthrough.
 
 **Failures.**
 
 | What you see | What to do |
 | --- | --- |
-| Ollama is not installed | Install Ollama in a trusted location. |
+| Subswitch found no Ollama that it can start | Start Ollama yourself, or install it in a trusted location. |
+| Ollama is still starting | Retry in a few seconds. |
+| Ollama did not start | Open Ollama once, then retry. |
+| Subswitch could not reach the server | Run `subswitch doctor`. |
+| The server did not answer as Ollama | Check `providers.ollama.address`, or stop the other program on that port. |
+| Subswitch could not save its relay record | The route stays off. Correct the state folder, then restart Subswitch. |
+| Ollama is not turned on, and the error names a rule | Turn the route on, or change that rule. |
 | Ollama is too old | Update to a supported version. |
 | Ollama runs as another user | Run Ollama as your own user. |
 | Ollama listens beyond this computer | Set Ollama to listen on this computer only. |
@@ -1202,7 +1236,7 @@ All timeout values are whole milliseconds.
 | `providers.ollama.requestTimeoutMs` | `1800000` (30 min) | `1` to `2147483647`. Total request time. |
 | `providers.ollama.streamIdleTimeoutMs` | `600000` (10 min) | `1` to `2147483647`. The idle limit applies after the first complete reply line. |
 | `providers.ollama.connectTimeoutMs` | `1000` (1 s) | `1` to `2147483647`. Time to connect for a chat. |
-| `providers.ollama.startTimeoutMs` | `30000` (30 s) | `1` to `120000`. Time to start Ollama. |
+| `providers.ollama.startTimeoutMs` | `30000` (30 s) | `1` to `120000`. Time for Ollama to start and become ready. |
 
 **Limits.**
 
@@ -1210,6 +1244,7 @@ All timeout values are whole milliseconds.
   The relay ends the reply if it detects remote use, but it cannot take back a prompt.
 - An unverified request field or reply field can stop the request or reply.
   Models on a newer Ollama version can stay unavailable until you update Subswitch.
+  After an update of Subswitch, the relay checks a blocked model again.
 - A difference in effective options between Subswitch and another client can cause a model reload.
   Subswitch sets a fixed context. Ollama can also reuse a loaded model.
   A projector change or a failed check can cause a reload even if the options match.
@@ -1964,7 +1999,7 @@ All keys and their defaults:
 | `providers.ollama.requestTimeoutMs` | `1800000` (30 min) | Total request time. Integer from `1` to `2147483647`. |
 | `providers.ollama.streamIdleTimeoutMs` | `600000` (10 min) | Stream idle limit after the first complete reply line. Integer from `1` to `2147483647`. |
 | `providers.ollama.connectTimeoutMs` | `1000` (1 s) | Time to connect for a chat. Integer from `1` to `2147483647`. |
-| `providers.ollama.startTimeoutMs` | `30000` (30 s) | Time to start Ollama. Integer from `1` to `120000`. |
+| `providers.ollama.startTimeoutMs` | `30000` (30 s) | Time for Ollama to start and become ready. Integer from `1` to `120000`. |
 | `limits.maxBufferedBodyBytes` | `33554432` (32 MiB) | Maximum request body bytes the relay buffers. For a larger body, the relay can identify the model only if `model` is the first field. On a supported path, a `target` match or a selected translated route can give `413 request_too_large`. For a `primary` match, the relay streams the body to Anthropic. See [Server connection tuning](#server-connection-tuning) and the [Ollama guard limit](#ollama-local-models). |
 | `limits.pingIntervalMs` | `15000` (15 s) | Interval between SSE ping frames sent to clients during long Codex streams |
 | `codexIngress.enabled` | `false` | Enable the reserved native Codex ingress endpoints. |
@@ -2420,8 +2455,10 @@ how the request was dispatched. Valid values:
 | `zai:{endpoint}:{model}` | Z.ai route, for example `zai:messages:glm-5.4`. Direct requests require opt-in. |
 | `agy:{endpoint}:{model}` | Antigravity route, for example `agy:messages:gemini-4-hydrogen`. Direct requests require opt-in. |
 | `ollama:{endpoint}:{model}` | Local Ollama route, for example `ollama:messages:gemma4:latest`. The label also applies if the route is off. |
-| `ollama:unread_model` | The model is unread, but the Ollama guard finds the prefix. The relay returns a local 400. |
-| `invalid_qualified` | Malformed ID after `together:`, `cursor:`, or `ollama:`, or an unsupported `zai:` or `agy:` name. The relay returns a local 400. |
+| `ollama:unread_model` | The model is unread, but the Ollama guard finds an `ollama:` name. The relay returns a local 400. |
+| `ollama:unsupported_path` | A `/v1/messages` path that the Ollama route does not serve names an `ollama:` model. The relay returns a local 400. |
+| `ollama:redirect_off` | A `target` rule selects an `ollama:` model, but the route is off. The relay returns a local 400. |
+| `invalid_qualified` | Malformed ID after `together:`, `cursor:`, or `ollama:`, an inexact `ollama:` prefix, or an unsupported `zai:` or `agy:` name. The relay returns a local 400. |
 | `redirect_refused` | A rule matches, but the request cannot use its route or the relay cannot rewrite a named source. The relay returns a local 400 and sends nothing upstream. |
 | `auth_fallback:{provider}` | The relay switches from this provider to Claude. |
 | `host_rejected` | Request refused by the loopback `Host`/`Origin` gate before routing; relay returned a synthesized 403 |
@@ -2442,10 +2479,11 @@ Check `redirect` to identify the match.
 | `request_complete` | `info` | path, route, model or entry, redirect, attemptOrder, fallbackTo, status, latencyMs | The relay logs this once per request that gets response headers. `attemptOrder` and `fallbackTo` apply to primary rules. |
 | `client_disconnected` | `info` | path, route, model or entry, redirect, latencyMs | The relay logs this instead of `request_complete` if the client disconnects before the relay sends response headers. It omits `status`. |
 | `config_reloaded` | `info` | — | The relay accepted a config reload. |
-| `config_reload_rejected` | `warn` | reason | The relay kept the active config. It logs once per observed file change. `parse`: invalid JSON or not an object; `schema`: invalid config or rule; `size`: file over 1 MiB; `host`: a configured address does not meet the provider rules; `read`: a file could not be read or a loaded source is missing. |
+| `config_reload_rejected` | `warn` | reason | The relay kept the active config. It logs once per observed file change. `parse`: invalid JSON or not an object; `schema`: invalid config or rule; `ollama_alias`: an alias targets an `ollama:` model or has an inexact `ollama:` prefix; `size`: file over 1 MiB; `host`: a configured address does not meet the provider rules; `read`: a file could not be read or a loaded source is missing. |
 | `config_restart_required` | `info` | — | A reload has a change that needs a restart. The relay keeps the value in use for that part. |
 | `config_reload_deferred` | `info` | — | The reload would exceed the limit of 32 retired provider instances. The relay logs once per observed file change and tries again at a later check. |
 | `model_redirect_metered` | `warn` | model, triggers (optional) | At startup and on an accepted reload, the relay logs one warning for each active metered target. `model` has the form `source->provider:id`. For a `primary` rule with non-default triggers, `triggers` lists them with commas, for example `limit,server_error`. |
+| `model_redirect_ollama_off` | `warn` | model | At startup and on an accepted reload, the relay logs each active `ollama:` target while the route is off. `model` has the form `source->ollama:id`. |
 | `model_redirect_source_not_catalog` | `warn` | model | At startup and on an accepted reload, the relay logs each reserved source that is not in the Claude catalog. |
 | `model_redirect_unsniffed` | `warn` | path | A `target` rule is on or a named rule exists. The prefix of a body above the buffer limit does not identify a model. |
 | `model_fallback` | `warn` | route, redirect, attemptOrder, fallbackTo, fallbackReason, cooldownUntil | The primary hits a configured trigger or recovers, a recovery probe starts, or a fallback hits a limit. |
@@ -2460,6 +2498,7 @@ Check `redirect` to identify the match.
 Ollama errors use `warn` events such as `ollama_not_installed`, `ollama_owner_refused`, `ollama_listener_exposed`,
 `ollama_owner_unverified`, `ollama_model_pending`, `ollama_model_too_large`, and `ollama_prompt_too_long`.
 These events include `errorCode`. The `ollama_unread_model` event identifies an unread request without an `errorCode` field.
+An off route, an unsupported path, and a missing relay record have no such event.
 
 For a rule match, `model` is the source name. The `redirect` field names `source->provider:id` on a target leg.
 On the primary leg of a `primary` rule, `redirect` names `source->anthropic`.
