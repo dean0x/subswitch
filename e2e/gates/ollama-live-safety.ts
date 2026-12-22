@@ -1,4 +1,4 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { connect, createServer, Socket } from "node:net";
 import { request } from "node:http";
 import { stat, realpath } from "node:fs/promises";
@@ -279,6 +279,14 @@ export async function permittedStore(path: string): Promise<boolean> {
   } catch { return false; }
 }
 
+/** The client can open only the relay port, and it can not read the sign-in files of the user. The profile accepts no numeric host. */
+export function clientProfile(relayPort: number, userHome: string): string {
+  const privatePaths = [".claude", ".claude.json", "Library/Keychains"].map(path => `(subpath ${JSON.stringify(join(userHome, path))})`).join(" ");
+  return `(version 1) (allow default) (deny network*) (allow network-outbound (remote ip "localhost:${relayPort}"))
+    (deny file-read* ${privatePaths} (subpath "/Library/Keychains"))
+    (deny mach-lookup (global-name "com.apple.securityd") (global-name "com.apple.SecurityServer"))`;
+}
+
 const runFile = promisify(execFile);
 export async function listenerPids(port: number): Promise<readonly number[] | undefined> {
   // This inspection never opens a listener or a connection.
@@ -307,6 +315,11 @@ export function startChild(plan: OllamaLaunchPlan, home: string, store: string) 
   let log = "";
   const collect = (chunk: Buffer) => { log = (log + chunk.toString()).slice(-128 * 1024); };
   child.stdout.on("data", collect); child.stderr.on("data", collect);
+  return { ...trackChild(child), log: () => log };
+}
+
+/** Hold the start evidence of a child that this script or the relay started. */
+export function trackChild(child: ChildProcess) {
   const exited = new Promise<true>(resolve => child.once("close", () => resolve(true)));
   const seen = new Promise<{ pid: number; startedMs: number } | undefined>(resolve => {
     child.once("error", () => resolve(undefined));
@@ -314,12 +327,14 @@ export function startChild(plan: OllamaLaunchPlan, home: string, store: string) 
   });
   const stop = async () => {
     const alive = () => child.exitCode === null && child.signalCode === null;
+    // The relay releases its child. Hold the event loop until the exit is known.
+    if (alive()) child.ref();
     if (alive()) child.kill("SIGTERM");
     if (await Promise.race([exited, sleep(2500, false, { ref: false })])) return true;
     if (alive()) child.kill("SIGKILL");
     const done = await Promise.race([exited, sleep(1000, false, { ref: false })]);
-    if (!done) { child.stdout.destroy(); child.stderr.destroy(); child.unref(); }
+    if (!done) { child.stdout?.destroy(); child.stderr?.destroy(); child.unref(); }
     return done;
   };
-  return { seen, stop, log: () => log };
+  return { seen, stop };
 }

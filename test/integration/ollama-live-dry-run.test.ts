@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
+import { execFile, spawn } from "node:child_process";
 import { request } from "node:http";
 import { mkdtemp, readFile, readdir, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { TestContext } from "node:test";
+import { promisify } from "node:util";
 import { ok } from "../../src/result.js";
 import { startFakeUpstream } from "./fake-upstreams.js";
 import { doctorTag, doctorOwner } from "../helpers/ollama-doctor.js";
@@ -188,4 +190,31 @@ it("records simulated reload, reuse, body keys, second model and fixed load with
   assert.ok(report.bodies.length >= 2);
   assert.ok(report.bodies.every((body: { firstModel: boolean }) => body.firstModel));
   assert.doesNotMatch(raw, /dry probe input|dry probe reply|probe-[\da-f]{8}|package\.json|toolu_|\/Users\//);
+});
+
+it("lets the sandboxed client open only the relay port", { skip: process.platform !== "darwin" }, async (t) => {
+  const { clientProfile } = await import(safetyPath);
+  const allowed = await startFakeUpstream((_req, res) => res.end());
+  const other = await startFakeUpstream((_req, res) => res.end());
+  t.after(() => Promise.all([allowed.close(), other.close()]));
+  const ports = [allowed, other].map(({ url }) => Number(new URL(url).port));
+  const script = `for (const port of [${ports.join()}]) {
+    const socket = require("node:net").connect(port, "127.0.0.1");
+    socket.once("connect", () => { console.log(port, "open"); socket.destroy(); });
+    socket.once("error", ({ code }) => console.log(port, code));
+  }`;
+  const { stdout } = await promisify(execFile)("/usr/bin/sandbox-exec",
+    ["-p", clientProfile(ports[0], "/Users/fixture"), process.execPath, "-e", script], { timeout: 10_000 });
+  assert.deepEqual(stdout.trim().split("\n").sort(), [`${ports[0]} open`, `${ports[1]} EPERM`].sort());
+});
+
+it("stops a recorded child that its launcher released", async () => {
+  const { trackChild } = await import(safetyPath);
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", detached: true });
+  const tracked = trackChild(child);
+  const started = await tracked.seen;
+  child.unref();
+  assert.equal(started.pid, child.pid);
+  assert.equal(await tracked.stop(), true);
+  assert.equal(child.signalCode, "SIGTERM");
 });

@@ -1,3 +1,4 @@
+import { spawn as spawnProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir, homedir } from "node:os";
@@ -23,9 +24,9 @@ import { answerAccepted, answerFit, anthropicStub, askLine, blocksOf, checkToolR
   close, createReadFixture, dryConfigEnv, freePort, gatedMain, objectFromJson, prepareClientFolder, privateFolder,
   parseArguments, readRequestBody, textOf, type LiveArguments, type MainIO } from "./live-check-shared.js";
 import { nativeProcess } from "./native-process.js";
-import { allowedAddress, BodyFacts, CALLS, captureBody, CASE_MS, COUNT, createLedger, directChat, FAILURES, gatedConnection,
+import { allowedAddress, BodyFacts, CALLS, captureBody, CASE_MS, clientProfile, COUNT, createLedger, directChat, FAILURES, gatedConnection,
   getLocal, HOST, listenerPids, MESSAGES, MODEL, ollamaErrorCode, permittedStore, portFree, readShow, readTags, REQUEST_BYTES,
-  RUN_MS, SCRATCH_PORT, startChild, stopOwned, TOKENS, TOOL_TOKENS, type Ledger } from "./ollama-live-safety.js";
+  RUN_MS, SCRATCH_PORT, startChild, stopOwned, TOKENS, TOOL_TOKENS, trackChild, type Ledger } from "./ollama-live-safety.js";
 
 const REPO = fileURLToPath(new URL("../../", import.meta.url));
 const SMALL = "claude-haiku-4-5-20251001";
@@ -252,20 +253,34 @@ async function exercise(args: Args, scratch: string, report: Report, ledger: Led
   if (!dry && !install().ok) { ledger.fail("setup_failed"); return; }
   const before = dry ? undefined : await listenerPids(11434);
   if (!dry && before === undefined) { ledger.fail("listener_unproven"); return; }
-  let child: z.infer<typeof Start> & NonNullable<ReturnType<typeof startChild>> | undefined;
+  type Tracked = ReturnType<typeof trackChild> & { readonly log?: () => string };
+  let child: z.infer<typeof Start> & Tracked | undefined;
   const fake = dry ? fakeOllama(fixtureName, fault) : undefined;
-  const log = () => fake?.log() ?? child?.log() ?? "";
-  const spawn: typeof real.spawn = async (plan, context) => {
+  const log = () => fake?.log() ?? child?.log?.() ?? "";
+  type Spawn = typeof real.spawn;
+  const guarded = (launch: (...args: Parameters<Spawn>) => Promise<Tracked | undefined>): Spawn => async (plan, context) => {
     if (dry || store === undefined || child !== undefined || context.signal.aborted || ledger.signal.aborted || !context.allowed() ||
         context.address.host !== HOST || context.address.port !== port || report.starts.length >= 2 || !await permittedStore(store) ||
         !await portFree(port) || context.signal.aborted || ledger.signal.aborted || !context.allowed()) return err("start_failed");
-    const launched = startChild(plan, home, store);
+    const launched = await launch(plan, context);
     const started = await launched?.seen;
     if (launched === undefined || started === undefined) return err("start_failed");
     child = { ...launched, ...started };
     report.starts.push(started);
     return ok(undefined);
   };
+  const spawn = guarded(async plan => store === undefined ? undefined : startChild(plan, home, store));
+  // The relay uses its own launcher. This script only records the child.
+  const relaySpawn = guarded(async (plan, context) => {
+    let tracked: Tracked | undefined;
+    const product = liveOllamaDeps({ env: { ...env, OLLAMA_MODELS: store }, home, childSpawn: (file, argv, options) => {
+      const started = spawnProcess(file, argv, options);
+      tracked = trackChild(started);
+      return started;
+    } });
+    await product.spawn(plan, context);
+    return tracked;
+  });
   const proveOwner: typeof real.proveOwner = dry ? doctorOwner : async (connection, budget) => {
     const proof = await real.proveOwner(connection, budget);
     if (proof.ok && child?.pid === proof.value.pid) return proof;
@@ -292,7 +307,7 @@ async function exercise(args: Args, scratch: string, report: Report, ledger: Led
   if (!config.ok) { ledger.fail("setup_failed"); return; }
   const auth = randomUUID();
   const built = buildDeps(config.value.config, { log() {} }, { liveKeyEnv: {}, fetchImpl: async () => new Response(null, { status: 502 }),
-    providerDeps: { ollama: endpoint => createOllamaRuntime(endpoint, { ...real, withConnection: wire, proveOwner, spawn }) } });
+    providerDeps: { ollama: endpoint => createOllamaRuntime(endpoint, { ...real, withConnection: wire, proveOwner, spawn: relaySpawn }) } });
   if (!built.ok) { ledger.fail("setup_failed"); return; }
   const deps = built.value;
   deps.forwardAnthropic.close?.();
@@ -396,15 +411,11 @@ async function exercise(args: Args, scratch: string, report: Report, ledger: Led
     }, true);
     const client = async (b: OllamaHttpBudget, overflow: boolean) => {
       if (dry) return undefined;
-      const privatePaths = [".claude", ".claude.json", "Library/Keychains"].map(path => `(subpath ${JSON.stringify(join(homedir(), path))})`).join(" ");
-      const profile = `(version 1) (allow default) (deny network*) (allow network-outbound (remote ip "${HOST}:${relayPort}"))
-        (deny file-read* ${privatePaths} (subpath "/Library/Keychains"))
-        (deny mach-lookup (global-name "com.apple.securityd") (global-name "com.apple.SecurityServer"))`;
       const argv = claudePrintArgs({ tools: overflow ? "" : "Read", allowedTools: overflow ? "" : "Read(./package.json)", model: SMALL });
       if (overflow) argv.splice(argv.length - 1, 1, "stream-json", "--verbose");
       argv.push("--session-id", randomUUID(), "--max-turns", overflow ? "4" : "3", "--", overflow ?
         `${" word".repeat(20_000)}\nSummarize the words.` : "Use Read on ./package.json. Return the name from the file.");
-      return nativeProcess("/usr/bin/sandbox-exec", ["-p", profile, "/usr/bin/env", "claude", ...argv], { cwd: folder.value,
+      return nativeProcess("/usr/bin/sandbox-exec", ["-p", clientProfile(relayPort, homedir()), "/usr/bin/env", "claude", ...argv], { cwd: folder.value,
         env: { PATH: env["PATH"], HOME: clientHome, CLAUDE_CONFIG_DIR: clientConfig, ...claudeClientEnv(overflow ? TOKENS : TOOL_TOKENS),
           ANTHROPIC_BASE_URL: `http://${HOST}:${relayPort}`, ANTHROPIC_AUTH_TOKEN: auth, ANTHROPIC_DEFAULT_HAIKU_MODEL: SMALL,
           CLAUDE_CODE_MAX_RETRIES: "0", ...(overflow ? { CLAUDE_CODE_AUTO_COMPACT_WINDOW: "8192" } : {}) },
