@@ -7,7 +7,7 @@ import { createColors } from "picocolors";
 import { formatRedirectRule } from "./cli-report.js";
 import {
   aliasesByProvider, codexCredentialFor, credentialKeyProvider, directProviderState, isRemovedProvider, kimiCredentialFor,
-  providerConfigFor, withCredential, PROJECT_ALIAS_REJECTED,
+  providerConfigFor, providerState, withCredential, PROJECT_ALIAS_REJECTED,
   type CodexProviderConfig, type Config, type CredentialKindTable, type CursorProviderConfig, type KimiProviderConfig, type ProviderConfigs,
   type TogetherProviderConfig, type ZaiProviderConfig,
 } from "./config.js";
@@ -34,6 +34,9 @@ import { cursorBilling, cursorBillingState } from "./cursor-models.js";
 import { readCursorCommandOutput, readCursorModels, type CursorRunner } from "./cursor-runner.js";
 import { readCursorSignIn, type CursorSignIn } from "./cursor-sign-in.js";
 import { GEMINI_ROUTE_REMOVED_TEXT } from "./provider-opt-in.js";
+import { inspectOllama, type OllamaDoctorDeps } from "./doctor-json.js";
+import { OLLAMA_ERRORS } from "./ollama-errors.js";
+import type { OllamaNotRoutable } from "./ollama-models.js";
 
 // ---------------------------------------------------------------------------
 // Per-provider auth inspection: neutral row types
@@ -72,7 +75,7 @@ export type DoctorAuthInspection =
   /** The provider needs its block and the block is absent: the inspector read and stat nothing. */
   | { readonly kind: "not-opted-in" }
   | { readonly kind: "removed" }
-  | { readonly kind: "local" }
+  | { readonly kind: "local"; readonly check: Awaited<ReturnType<typeof inspectOllama>> }
   | {
       readonly kind: "oauth-file";
       readonly authFile: string;
@@ -218,7 +221,7 @@ export const PROVIDER_AUTH_INSPECTORS: {
   gemini: async () => ({ kind: "removed" }),
   cursor: inspectCursor,
   zai: inspectZaiKey,
-  ollama: async () => ({ kind: "local" }),
+  ollama: async (slice, io) => ({ kind: "local", check: await inspectOllama(slice, io.ollama, providerState("ollama", slice).requestable) }),
 };
 
 // ---------------------------------------------------------------------------
@@ -374,6 +377,7 @@ export interface DoctorIO {
   readonly kimiStore?: Pick<KimiStoreDeps, "openStore" | "now">;
   /** One registered runner for the three neutral-folder commands. */
   readonly cursorRunner?: Result<{ readonly binaryPath: string; readonly runner: CursorRunner }, CursorStartupFault> | undefined;
+  readonly ollama?: OllamaDoctorDeps;
   readonly providerConfigFor?: typeof providerConfigFor;
   readonly httpGet: (url: string) => Promise<HttpGetResult>;
   readonly tlsConnect: (host: string, port: number) => Promise<TlsStatus>;
@@ -390,6 +394,38 @@ const LABEL_WIDTH = 22;
 /** Format one doctor output row with a consistent label column width. */
 const row = (label: string, value: string): string => `  ${label}`.padEnd(LABEL_WIDTH) + value;
 export { row as doctorRow };
+
+const ollamaReasons = {
+  model_pending: "pending", no_tools: "no tool support", context_too_short: "context too short",
+  context_unverified: "context not verified", cloud_refused: "runs off this machine", model_unverified: "cannot verify",
+  runner_unproven: "cannot verify", invalid_id: "cannot verify",
+} satisfies Record<OllamaNotRoutable | "model_pending", string>;
+
+function localRows(id: ProviderId, check: Awaited<ReturnType<typeof inspectOllama>>): readonly string[] {
+  const status = (value: string) => row(`${id} status:`, value);
+  if (check.kind === "off") return [status("not turned on")];
+  const server = row(`${id} server:`, check.address);
+  switch (check.kind) {
+    case "not_installed": return [server, status(`${OLLAMA_ERRORS.not_installed.text} ${OLLAMA_ERRORS.not_installed.hint}`)];
+    case "too_old": return [server, status(`${OLLAMA_ERRORS.too_old.text} ${OLLAMA_ERRORS.too_old.hint(check.install)}`)];
+    case "not_ollama": return [server, status(OLLAMA_ERRORS.not_ollama.text)];
+    case "unavailable": return [server, status("unknown")];
+    case "live": case "stopped": {
+      const ready = check.state === "signed_in";
+      const summary = ready ? "ready" : "unknown";
+      const stopped = ready ? ", server stopped, starts at first use" : ", server stopped";
+      const lines = [server, status(check.kind === "stopped" ? summary + stopped : summary)];
+      if (check.version !== undefined) lines.push(row(`${id} version:`, check.version));
+      for (const { name, verdict } of check.rows) {
+        lines.push(row(`${id} model:`, `${name} (${verdict.routable ? `context ${verdict.numCtx}` : ollamaReasons[verdict.reason]})`));
+      }
+      if (check.skippedNames > 0) lines.push(row(`${id} skipped:`, String(check.skippedNames)));
+      if (check.snapshot === "absent") lines.push(row(`${id} snapshot:`, "absent"));
+      if (check.snapshot === "unsafe") lines.push(row(`${id} snapshot:`, `unsafe (${check.snapshotPath})`));
+      return lines;
+    }
+  }
+}
 
 const redirectDoctorRows = (table: RedirectTable, live: SubswitchStatus): readonly string[] => {
   const file = redirectSummary(table);
@@ -574,8 +610,8 @@ export const runDoctor = async (
         failed: false, credentialUsable: false,
       };
       case "local": return {
-        lines: [row(`${id} status:`, pc.dim(credential.active ? "unknown" : "not turned on"))],
-        failed: false, credentialUsable: false,
+        lines: localRows(id, inspection.check),
+        failed: false, credentialUsable: inspection.check.state === "signed_in",
       };
       case "oauth-file": return oauthFileCheck(id, inspection, optedIn);
       case "api-key": return keyProvider.value === undefined ? keyTableMismatch(id) : apiKeyCheck(keyProvider.value, inspection, optedIn);

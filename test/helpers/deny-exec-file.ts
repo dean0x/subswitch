@@ -79,6 +79,16 @@ for (const name of DENIED) {
     throw new Error(`${name} is disabled in this test process`);
   };
 }
+// Do not inspect the host Ollama installation in doctor children.
+if (process.argv[2] === "doctor") {
+  const fs: typeof import("node:fs") = createRequire(import.meta.url)("node:fs");
+  const realpath = fs.realpathSync.native;
+  const candidates = new Set(["/Applications/Ollama.app", "/usr/local/bin/ollama", "/opt/homebrew/bin/ollama"]);
+  Object.defineProperty(fs.realpathSync, "native", { value: (path: string, ...options: unknown[]) => {
+    if (candidates.has(path)) throw Object.assign(new Error("No fixture Ollama install"), { code: "ENOENT" });
+    return Reflect.apply(realpath, fs, [path, ...options]);
+  } });
+}
 // CLI tests must never open the default Ollama port. Tests that need Ollama name a fixture port.
 const net: typeof import("node:net") = createRequire(import.meta.url)("node:net");
 const connect = net.Socket.prototype.connect;

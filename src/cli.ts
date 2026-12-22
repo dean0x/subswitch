@@ -9,7 +9,7 @@ import { createColors } from "picocolors";
 import { type Config, type LoadConfigResult, aliasesByProvider, directRequestable, enumerateDestinations, isRemovedProvider, loadConfig, providerState, resolveConfigCandidates, DEFAULT_PORT } from "./config.js";
 import { prepareConfigReload, type ConfigReloadSource, type PreparedConfigReload } from "./config-reload.js";
 import { cursorPolicy, formatServeProviderBanner, formatRedirectBanner, modelProviderRows, modelRedirectRows, serveTermsNotice } from "./cli-report.js";
-import { liveApiKeyReaderDeps, liveCursorCommandDeps, liveDoctorJsonDeps, liveKimiStoreDeps, liveLoginKeychainDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
+import { liveApiKeyReaderDeps, liveCursorCommandDeps, liveDoctorJsonDeps, liveKimiStoreDeps, liveLoginKeychainDeps, liveOllamaDoctorDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
 import { loginUsage, parseLogin, runLogin } from "./login.js";
 import { CURSOR_ERRORS } from "./cursor-errors.js";
 import { CURSOR_MODEL_QUALIFIER, cursorBilling, cursorBillingState } from "./cursor-models.js";
@@ -659,6 +659,7 @@ const doctor = async (result: LoadConfigResult, client: Client): Promise<void> =
       togetherKeyReader: keyReaders.together,
       ...(directRequestable(result.config, "zai") ? { zaiKeyReader: keyReaders.zai } : {}),
       kimiStore: { openStore, now },
+      ollama: liveOllamaDoctorDeps(),
       cursorRunner: await prepareCursorCommand(result.config),
       httpGet: makeLiveHttpGet(),
       tlsConnect: makeLiveTlsConnect(),

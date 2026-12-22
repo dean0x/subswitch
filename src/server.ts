@@ -372,6 +372,7 @@ export const liveDoctorJsonDeps = (): DoctorJsonDeps => {
   const { probe } = createKeychainReader(loginKeychainDeps());
   return {
     now: Date.now, platform, home: env.HOME, apiKeys,
+    ollama: liveOllamaDoctorDeps(),
     readBoundedFile: readDoctorFile,
     readKimi: async (path, signal) => {
       try {
