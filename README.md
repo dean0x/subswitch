@@ -277,6 +277,7 @@ An older relay refuses a config file with this key.
   A Kimi or Cursor source does not need a provider block. An explicit off setting excludes the source.
   Together needs its block for direct requests and for this table.
   Z.ai and `agy` cannot be sources. A `zai:` or `agy:` entry fails config load.
+  The relay ignores an `ollama:` source, because a local model has no sign-in.
   A request for a removed Gemini model gets the removal reply, not a switch to Claude.
 
 | Provider | When the relay can switch to Claude |
