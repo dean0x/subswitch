@@ -1,24 +1,20 @@
-import type { Stats } from "node:fs";
 import { isAbsolute } from "node:path";
 import { AGY_HEADER_BYTES, AGY_LAYOUTS, AGY_MIN_VERSION, AGY_VERSION_MAX_BYTES, AGY_VERSION_TIMEOUT_MS } from "./agy-contract.js";
 import type { AgyErrorCode } from "./agy-errors.js";
 import { AGY_FIXED_LIMITS } from "./agy-limits.js";
 import type { AgyStartTime } from "./agy-workspace.js";
-import { isTrustedBinaryFile, type BinaryTrustFs } from "./binary-trust.js";
+import { isSameBinaryFile, readNativeBinaryStat, resolveCliBinary, type CliBinaryFs, type CliBinaryStat } from "./cli-binary.js";
 import {
-  cliChildEnv, readCliCommandOutput, resolveCliBinary, trackCursorProcess,
-  type CliProcess, type CliSpawn, type SignalGroup,
-} from "./cursor-runner.js";
+  createCliGroupOwner, readCliCommandOutput, trackCliProcess, type CliProcess, type CliSpawn, type SignalGroup,
+} from "./cli-process.js";
+import { cliChildEnv } from "./cursor-runner.js";
 import { err, ok, type Result } from "./result.js";
 
-export type AgyBinaryStat = Pick<Stats, "isFile" | "uid" | "mode" | "dev" | "ino" | "ctimeMs" | "mtimeMs" | "size">;
-export interface AgyBinaryFs extends BinaryTrustFs {
-  readonly lstat: (path: string) => AgyBinaryStat & Pick<Stats, "isDirectory">;
-  readonly readHeader: (path: string, maxBytes: number) => { readonly bytes: Buffer; readonly stat: AgyBinaryStat };
-}
+export { createCliGroupOwner as createAgyGroupOwner } from "./cli-process.js";
+export type { CliBinaryFs as AgyBinaryFs, CliBinaryStat as AgyBinaryStat } from "./cli-binary.js";
 
 type AgyInstall = { readonly binaryPath: string; readonly layout: "native" };
-type CheckedInstall = AgyInstall & { readonly stat: AgyBinaryStat };
+type CheckedInstall = AgyInstall & { readonly stat: CliBinaryStat };
 type AgyVersion = AgyInstall & { readonly version: string };
 type AgyLayoutError = "binary_missing" | "launcher_unverified";
 export type AgyStartError = Extract<AgyErrorCode, AgyLayoutError | "controls_unavailable" | "version_unsupported"
@@ -27,51 +23,19 @@ export type AgyProcess = CliProcess<"process_exited" | "acp_protocol" | "start_f
   readonly identity?: { readonly pid: number; readonly startTime: ReturnType<AgyStartTime>; readonly gone: () => boolean };
 };
 
-export const createAgyGroupOwner = (signalGroup: SignalGroup) => {
-  const groups = new Set<number>();
-  const stop = (): void => { for (const pid of groups) signalGroup(pid, "SIGKILL"); };
-  return {
-    track(pid: number, exited: AgyProcess["exited"]): void {
-      if (pid <= 1 || pid === process.pid || groups.has(pid)) return;
-      if (groups.size === 0) process.once("exit", stop);
-      groups.add(pid);
-      void exited.then(() => {
-        groups.delete(pid);
-        if (groups.size === 0) process.off("exit", stop);
-      });
-    },
-    close(): void { process.off("exit", stop); groups.clear(); },
-  };
-};
-
 export interface AgyRunner {
   readonly checkLayout: () => Result<AgyInstall, AgyLayoutError>;
   readonly checkVersion: (cwd: string, signal?: AbortSignal) => Promise<Result<AgyVersion, AgyStartError>>;
   readonly start: (cwd: string, signal?: AbortSignal) => Promise<Result<AgyProcess, AgyStartError>>;
 }
 
-const sameFile = (stat: AgyBinaryStat, next: AgyBinaryStat): boolean =>
-  stat.dev === next.dev && stat.ino === next.ino && stat.ctimeMs === next.ctimeMs
-  && stat.mtimeMs === next.mtimeMs && stat.size === next.size;
-
 const checkAgyLayout = (
-  binaryPath: string | undefined, path: string | undefined, fs: AgyBinaryFs,
+  binaryPath: string | undefined, path: string | undefined, fs: CliBinaryFs,
 ): Result<CheckedInstall, AgyLayoutError> => {
   const binary = resolveCliBinary(binaryPath, path, fs, ["agy"]);
   if (!binary.ok) return err(binary.error === "missing_path" ? "binary_missing" : "launcher_unverified");
-  try {
-    const { bytes, stat } = fs.readHeader(binary.value, AGY_HEADER_BYTES);
-    if (fs.uid === undefined || !isTrustedBinaryFile(stat, fs.uid) || bytes.length < 4 || bytes.length > AGY_HEADER_BYTES) {
-      return err("launcher_unverified");
-    }
-    const magic = bytes.readUInt32BE(0);
-    if (!AGY_LAYOUTS.native.some((allowed) => magic === allowed)) return err("launcher_unverified");
-    // Compare the open file with the file at the path that the runner will start.
-    if (!sameFile(stat, fs.lstat(binary.value))) return err("launcher_unverified");
-    return ok({ binaryPath: binary.value, layout: "native", stat });
-  } catch {
-    return err("launcher_unverified");
-  }
+  const stat = readNativeBinaryStat(binary.value, fs, { headerBytes: AGY_HEADER_BYTES, magicNumbers: AGY_LAYOUTS.native });
+  return stat.ok ? ok({ binaryPath: binary.value, layout: "native", stat: stat.value }) : err("launcher_unverified");
 };
 
 // Accept one release number. Extra output and pre-release builds are unverified.
@@ -103,10 +67,10 @@ const commandArgs = (form: AgyArgv): Result<readonly string[], "start_failed"> =
 
 export const createAgyRunner = (binaryPath: string | undefined, io: {
   readonly env: Readonly<NodeJS.ProcessEnv>;
-  readonly fs: AgyBinaryFs;
+  readonly fs: CliBinaryFs;
   readonly spawn: CliSpawn;
   readonly signalGroup: SignalGroup;
-  readonly groups?: ReturnType<typeof createAgyGroupOwner>;
+  readonly groups?: ReturnType<typeof createCliGroupOwner>;
   readonly processIdentity?: { readonly startTime: AgyStartTime; readonly gone: (pid: number) => boolean };
   readonly admitSpawn?: (kind: AgyArgv["kind"]) => boolean;
 }): AgyRunner => {
@@ -121,7 +85,7 @@ export const createAgyRunner = (binaryPath: string | undefined, io: {
     } catch {
       return err("start_failed");
     }
-    const tracked = trackCursorProcess<"acp_protocol" | "process_exited", "start_failed">(child, {
+    const tracked = trackCliProcess<"acp_protocol" | "process_exited", "start_failed">(child, {
       signalGroup: io.signalGroup, maxStderrBytes: AGY_FIXED_LIMITS.maxStderrBytes,
       stderrError: "acp_protocol", closeError: "process_exited", spawnError: () => "start_failed",
     });
@@ -176,7 +140,8 @@ export const createAgyRunner = (binaryPath: string | undefined, io: {
       // Check the current install again; never reuse a version result for a different file.
       const install = check();
       if (!install.ok) return install;
-      if (ready.value.install.binaryPath !== install.value.binaryPath || !sameFile(ready.value.install.stat, install.value.stat)) {
+      if (ready.value.install.binaryPath !== install.value.binaryPath
+        || !isSameBinaryFile(ready.value.install.stat, install.value.stat)) {
         return err("launcher_unverified");
       }
       return spawnChecked(install.value, { kind: "acp" }, cwd);

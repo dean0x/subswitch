@@ -26,9 +26,9 @@ import type { CursorModelLookups } from "./cursor-models.js";
 import { createCursorMcpPreflight } from "./cursor-mcp-list.js";
 import { CursorRegistry, registeredRunner } from "./cursor-registry.js";
 import {
-  createCursorRunner, prepareCursorFolders, resolveCursorBinary, type CliSpawn,
-  type CursorFolders, type CursorRunner, type SignalGroup,
+  createCursorRunner, prepareCursorFolders, resolveCursorBinary, type CursorFolders, type CursorRunner,
 } from "./cursor-runner.js";
+import type { CliSpawn, SignalGroup } from "./cli-process.js";
 import { CursorUsageRecorder } from "./cursor-usage.js";
 import { prepareCursorWorkspaces } from "./cursor-workspace.js";
 import { isPrivateFolder, subswitchStateDir, subswitchStatePath } from "./routing/state-dir.js";

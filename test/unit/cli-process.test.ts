@@ -1,0 +1,138 @@
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
+import { it } from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
+import { createCliGroupOwner, readCliCommandOutput, trackCliProcess } from "../../src/cli-process.js";
+import { err, ok } from "../../src/result.js";
+
+class SampleChild extends EventEmitter {
+  readonly pid = process.pid + 1;
+  readonly stdin = new PassThrough();
+  readonly stdout = new PassThrough();
+  readonly stderr = new PassThrough();
+
+  finish(output: string): void {
+    this.stdout.end(output);
+    this.stderr.end();
+    this.emit("close", 0, null);
+  }
+}
+
+const track = (child: SampleChild, term: boolean) => {
+  const signals: (NodeJS.Signals | 0)[] = [];
+  const tracked = trackCliProcess(child, {
+    signalGroup: (_pid, signal) => { signals.push(signal); return term && signal === "SIGTERM"; },
+    maxStderrBytes: 4, stderrError: "stderr_limit", closeError: "pipe_timeout", spawnError: () => "spawn_failed",
+  });
+  assert.ok(tracked.ok);
+  return { child: tracked.value, signals };
+};
+
+const command = { timeoutMs: 100, maxBytes: 4, failed: "command_failed", aborted: "cancelled", timeout: "command_timeout",
+  waitForStop: false };
+
+it("handles a late EMFILE when the spawn has no pipes", async () => {
+  const child = Object.assign(new EventEmitter(), { stdin: null, stdout: undefined, stderr: null });
+  const tracked = trackCliProcess(child, {
+    signalGroup: () => false, maxStderrBytes: 4, stderrError: "stderr_limit", closeError: "pipe_timeout",
+    spawnError: () => "spawn_failed",
+  });
+  assert.deepEqual(tracked, err("spawn_failed"));
+  await nextTurn();
+  assert.doesNotThrow(() => child.emit("error", Object.assign(new Error("Sample spawn error"), { code: "EMFILE" })));
+});
+
+it("gives one TERM and one KILL with a two-second grace and a 500 ms pipe wait", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const process = new SampleChild();
+  const { child, signals } = track(process, true);
+  child.killGroup();
+  assert.equal(process.stdin.writableEnded, true);
+  child.killGroup();
+  t.mock.timers.tick(1_999);
+  assert.deepEqual(signals, ["SIGTERM"]);
+  t.mock.timers.tick(1);
+  assert.deepEqual(signals, ["SIGTERM", "SIGKILL"]);
+  t.mock.timers.tick(499);
+  assert.equal(process.stdout.destroyed, false);
+  t.mock.timers.tick(1);
+  assert.equal(process.stdout.destroyed, true);
+  assert.equal(process.stderr.destroyed, true);
+  assert.deepEqual(await child.exited, err("pipe_timeout"));
+});
+
+it("stops the child when stderr crosses the cap across chunks", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const process = new SampleChild();
+  const { child, signals } = track(process, false);
+  process.stderr.write("1234");
+  assert.deepEqual(signals, []);
+  process.stderr.write("5");
+  assert.deepEqual(signals, ["SIGTERM"]);
+  assert.deepEqual(await child.stderr, err("stderr_limit"));
+  process.finish("");
+  assert.deepEqual(await child.exited, err("stderr_limit"));
+});
+
+it("returns stdout when its size equals the cap", async () => {
+  const process = new SampleChild();
+  const { child, signals } = track(process, false);
+  const output = readCliCommandOutput(child, command);
+  process.finish("1234");
+  assert.deepEqual(await output, ok(Buffer.from("1234")));
+  assert.deepEqual(signals, [0]);
+});
+
+it("refuses excess stdout before the child closes", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const process = new SampleChild();
+  const { child, signals } = track(process, false);
+  const output = readCliCommandOutput(child, command);
+  process.stdout.write("1234");
+  process.stdout.write("5");
+  await nextTurn();
+  assert.deepEqual(signals, ["SIGTERM"]);
+  assert.deepEqual(await output, err("command_failed"));
+  process.finish("");
+  await child.exited;
+});
+
+it("stops for an already-aborted signal and waits for child exit when requested", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const process = new SampleChild();
+  const { child, signals } = track(process, false);
+  let settled = false;
+  const output = readCliCommandOutput(child, { ...command, signal: AbortSignal.abort(), waitForStop: true });
+  void output.then(() => { settled = true; });
+  await nextTurn();
+  assert.deepEqual(signals, ["SIGTERM"]);
+  assert.equal(settled, false);
+  process.finish("");
+  assert.deepEqual(await output, err("cancelled"));
+});
+
+it("kills only distinct live child groups on exit and detaches on close", async (t) => {
+  const child = new SampleChild();
+  const { child: tracked } = track(child, false);
+  const kills: [number, NodeJS.Signals | 0][] = [];
+  const owner = createCliGroupOwner((pid, signal) => { kills.push([pid, signal]); return true; });
+  t.after(owner.close);
+  const previous = process.listeners("exit");
+  const pendingExit = new Promise<never>(() => {});
+  owner.track(1, pendingExit);
+  owner.track(process.pid, pendingExit);
+  owner.track(child.pid, tracked.exited);
+  owner.track(child.pid, tracked.exited);
+  owner.track(child.pid + 1, pendingExit);
+  const added = process.listeners("exit").filter((listener) => !previous.includes(listener));
+  assert.equal(added.length, 1);
+  const [onExit] = added;
+  assert.ok(onExit);
+  child.finish("");
+  await tracked.exited;
+  onExit(0);
+  assert.deepEqual(kills, [[child.pid + 1, "SIGKILL"]]);
+  owner.close();
+  assert.deepEqual(process.listeners("exit"), previous);
+});
