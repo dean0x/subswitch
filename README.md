@@ -1363,6 +1363,9 @@ After a relay restart, a result for a held call does not start a new turn. Send 
 If the hook does not run in `agy`, a built-in tool that `agy` tries before the first bridge call can run.
 Subswitch sees the call only when `agy` reports it. A stop does not prove that the tool did not run.
 
+If `agy` tries a tool of its own, the turn stops with one error that gives this reason (HTTP 409 before the reply starts).
+Subswitch does not start `agy` again by itself. Send a new message to continue the session.
+
 Before Subswitch sends a tool call to Claude Code, it requires a new hook record for that call.
 Without the record, the turn stops with `controls_unavailable`: “Subswitch could not set up the required agy tool controls.”
 Subswitch checks the hook files again before each prompt and before it returns tool results.
@@ -1381,20 +1384,28 @@ A hook record, a local refusal or a fake test does not show that the tool did no
 | Class | Controls that can prevent the call | Detection or stop | Evidence | Prevention |
 | --- | --- | --- | --- | --- |
 | A: Built-ins with a permission request | Reject once; private deny hook | Stop on the first tool outside the bridge or on a rejected request | No live refusal yet | `unknown` |
-| B: Built-ins without a permission request, such as web search, image generation and subagents | Private deny hook | Stop on the first tool outside the bridge | One live refusal of a web search (`agy` 1.6.2), in a check that failed | `unknown` |
+| B: Built-ins without a permission request, such as web search, image generation and subagents | Private deny hook | Stop on the first tool outside the bridge | Two live refusals of a web search (`agy` 1.6.2). No live refusal of the other tools | `unknown` |
 | C: Built-ins that user rules permit | Private deny hook | Stop on the first tool outside the bridge | No live case planned | `unknown` |
 | D: Workspace reads and writes | Read-only workspace for writes; private deny hook | Stop on the first tool outside the bridge | The planned start check does not test a read or write refusal | `unknown` |
 | E: Tools of user MCP servers | Reject once; private deny hook | Stop on the first tool outside the bridge or on a rejected request | No live case planned | `unknown` |
-| F: Relay bridge tools | Current tool set; bounded input; one-time approval for a verified call | A new hook record per call; one answer per held call | Planned live bridge round trip and hook record check | `unknown` |
+| F: Relay bridge tools | Current tool set; bounded input; one-time approval for a verified call | A new hook record per call; one answer per held call | Two live Read calls, one after the other, each with its hook record (`agy` 1.6.2). No live calls at the same time | `unknown` |
 | G: Client-side ACP methods | No client capability; method refusal | No client method dispatch | A local refusal does not prove that `agy` refused a tool | `unknown` |
 
-Live check: **failed** two times (`agy` 1.6.2, 2026-12-22). The check has not passed yet.
+Live check: it ran three times (`agy` 1.6.2, 2026-12-22). It has not passed as a whole yet.
 The first check stopped before a prompt. In the second check, `agy` refused the web search, but the hook also refused each other tool.
-Both causes are fixed. No live tool call of Claude Code has passed through the bridge yet.
+Both causes are fixed. In the third check, three of the four runs passed:
+
+- **Passed:** a text reply, a cancel with a follow-up in the same session, and two Read calls of Claude Code with their results.
+- **Not confirmed:** the run with the blocked web search. `agy` refused the search, and `agy` reported that it did not run.
+  The check could not confirm that Claude Code showed the error. In a rehearsal with a simulated `agy`, Claude Code sent the failed request a second time, and the check did not permit that.
+  Subswitch now answers the second request itself. This fix has no live proof yet.
+- **Not shown:** two tool calls at the same time. `agy` sent the two Read calls one after the other. Only tests with a simulated `agy` cover calls at the same time.
+- **Not tested:** a tool search in Claude Code during an `agy` conversation.
+
 The message order in the tests follows recorded `agy` 1.5.21 sessions and those checks.
 The hook format comes from the [Antigravity hooks docs](https://antigravity.google/docs/hooks).
-Subswitch follows these docs as of 2026-12-21. On `agy` 1.6.2 the hook ran and its refusal had effect. A permitted call is not yet verified.
-Subswitch accepts a bridge call by its own name or as `call_mcp_tool` with the bridge and the tool in its input. The form on `agy` 1.6.2, the `agy` sign-in error shape, and the usage and refusal field shapes still need live evidence.
+Subswitch follows these docs as of 2026-12-21. On `agy` 1.6.2 the hook ran, its refusal had effect, and it permitted the Read calls.
+Subswitch accepts a bridge call by its own name or as `call_mcp_tool` with the bridge and the tool in its input. The live check read the refusal and the usage of `agy` 1.6.2. It does not record which of the two forms `agy` used. The `agy` sign-in error shape still needs live evidence.
 
 ## Cursor (CLI)
 
@@ -2127,11 +2138,13 @@ An older relay refuses a config file with the new `hints` key.
 | MCP session count | 1 per process binding | fixed | Refuse a second session. |
 | MCP open requests | `maxHeldCalls` plus 2 | fixed formula | Refuse excess open requests. |
 | Start retry delay | 30 s | fixed | A later request can try again after the delay. |
+| Failed stream requests | 60 s; `maxConversations` records | fixed | Answer a repeat with the first error. |
 | Version check | 5 s; 256 bytes | fixed | Refuse an over-limit version check. |
 | Cancel grace | 5 s | fixed | Stop the process if the turn does not end cleanly. |
 
 Before the reply starts, a route error returns an HTTP error with `x-should-retry: false`.
 After the headers, the stream sends one `error` event and ends.
+Claude Code can then send the same request again without a stream. For 60 s, the relay answers it with the same error and does not start `agy`.
 
 ### Server connection tuning
 
