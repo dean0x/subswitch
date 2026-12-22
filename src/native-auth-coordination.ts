@@ -17,6 +17,7 @@ export function nativeAuthFilePath(path: string): string {
 }
 
 interface RefreshFlight {
+  /** This value can hold tokens. Keep it in memory only, and never log or store it. */
   owner: string;
   promise: Promise<unknown>;
 }
