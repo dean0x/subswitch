@@ -50,10 +50,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- A session continues after a tool search of Claude Code 2.1.355 on the Cursor, `agy`, Together, Codex and Ollama routes, and on a configured routing group.
+- A session continues after a tool search of Claude Code 2.1.355 on the Cursor, `agy`, Together, Codex, Ollama, Kimi and Z.ai routes, and on a configured routing group.
   The model gets the name of each found tool as text. The route offers a tool on demand only after a search found it.
   If the tool list grows by a found tool, the Cursor and `agy` routes start a new chat with the full conversation. This uses input tokens again.
   Any other change of the tool list gives the same error as before.
+- The Kimi and Z.ai routes send a system message inside the conversation as a reminder in the user message before it.
+  They do not send the `display` value for thinking.
 - The Ollama route accepts the `summarized` display value for thinking.
 - A turn with parallel tools on the Cursor route continues when the tool results come in a different order than the calls.
   Before, the relay stopped the turn with HTTP 400. Cursor gets the results in the order of its calls.

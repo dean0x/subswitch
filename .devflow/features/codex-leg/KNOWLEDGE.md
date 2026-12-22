@@ -350,6 +350,8 @@ client /v1/messages (Kimi model, exact id, family or alias)
        enabled: false → notOptedInHandler: fixed local 400, no file or network read
   → createKimiHandler: parse request, refuse tool_choice type "tool", canonical model, deriveConversationKey
   → buildKimiRequest: strip client thinking + metadata, replay cached Kimi thinking, stream: true
+       buildMessagesRequest (shared with Z.ai) sends only plain forms: found tools without `defer_loading`,
+       `tool_reference` as text, a system message as a reminder in the user turn before it, no `thinking.display`
   → runTranslatedLeg (auth = createKimiAuth, redirect "error", abortOnResponseTimeout, logUpstreamErrorType)
        getCredentials → read file → renew if due → Bearer
        upstream 401 → forceRefresh(refused bearer) → one renewal per refused token → one resend

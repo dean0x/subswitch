@@ -14,6 +14,7 @@ import { promisify } from "node:util";
 import { loadConfig, loadConfigCandidate } from "../../src/config.js";
 import { buildDeps, createProxyServer, listenServer, liveApiKeyReaderDeps, type ProviderDeps } from "../../src/server.js";
 import { messageFrames, nativeEvents } from "../fixtures/native-messages.js";
+import { CLIENT_TOOLS, FOUND_TOOLS, searchResult, toolCall } from "../fixtures/tool-search.js";
 import { renderLogLine } from "../../src/logger.js";
 import { readExecLog } from "../helpers/cli-child.js";
 import { startRelayChild } from "../helpers/relay-child.js";
@@ -471,6 +472,30 @@ it("replays the Z.ai tool turn with only its server-side thinking", async t => {
   await response.text();
   assert.deepEqual(JSON.parse(String(rig.calls[1]?.init?.body)).messages,
     [ask, { role: "assistant", content: [hidden, { type: "text", text: "I will read the file" }, tool] }, result]);
+});
+
+it("replays each thought when a tool search comes between two tool calls", async t => {
+  const calls = [["toolu_read", "Read"], ["toolu_search", "ToolSearch"], ["toolu_fetch", "WebFetch"]] as const;
+  const thought = (id: string) => ({ type: "thinking", thinking: `FAKE-ZAI-THOUGHT-${id}`, signature: `FAKE-ZAI-SIGNATURE-${id}` });
+  const turns = calls.map(([id, name]) => messageFrames(nativeEvents([thought(id), toolCall(id, name)])).join(""));
+  const rig = await start(t, {}, { [KEY_ENV]: KEY }, async () => new Response(turns.shift() ?? REPLY, { headers: sseHeaders }));
+  const messages: { role: string; content: unknown }[] = [{ role: "user", content: "Read file.txt" }, { role: "system", content: "note" }];
+  const sendTurn = async (tools: readonly unknown[]) => {
+    const response = await rig.send(request(MODEL, true, { messages, tools, thinking: { type: "adaptive", display: "updates" } }));
+    assert.equal(response.status, 200);
+    await response.text();
+  };
+  for (const [index, [id, name]] of calls.entries()) {
+    await sendTurn(index < 2 ? CLIENT_TOOLS : FOUND_TOOLS);
+    messages.push({ role: "assistant", content: [toolCall(id, name)] }, { role: "user", content: [
+      name === "ToolSearch" ? searchResult(id, "WebFetch") : { type: "tool_result", tool_use_id: id, content: "fixture result" }] });
+  }
+  await sendTurn(FOUND_TOOLS);
+  const sent = JSON.parse(String(rig.calls[3]?.init?.body)) as { messages: { role: string; content: unknown }[]; tools: { name: string }[] };
+  assert.deepEqual(sent.messages.filter(({ role }) => role === "assistant").map(({ content }) => content),
+    calls.map(([id, name]) => [thought(id), toolCall(id, name)]));
+  assert.deepEqual(sent.tools.map(({ name }) => name), ["Read", "ToolSearch", "WebFetch"]);
+  assert.doesNotMatch(JSON.stringify(sent), /tool_reference|defer_loading|DeferredToolPlaceholder|"system"|display/);
 });
 
 it("does not replay Z.ai thinking when its cache entry exceeds the byte limit", async t => {
