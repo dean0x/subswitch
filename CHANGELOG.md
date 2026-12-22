@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   The live protocol check is still pending. The `probe:zai` dry run uses simulated replies.
 - Add local Ollama models for Claude Code. Use an `ollama:` model name to select the route.
   The route is on by default. Set `providers.ollama.enabled: false` to turn it off.
+  The relay can start an installed Ollama for a chat, or once to read its models. It never installs Ollama or pulls a model.
   No live check has run yet. The `probe:ollama` dry run uses simulated replies.
 
 ### Removed

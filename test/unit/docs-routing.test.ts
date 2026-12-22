@@ -55,6 +55,7 @@ it("states when Ollama runs and what the local route can check", () => {
   const keys = Object.keys(FileConfigSchema.shape.providers.unwrap().shape.ollama.unwrap().shape);
   assertClaims("## Ollama (local models)", [
     "The route is on by default. No config block is necessary.",
+    "If no saved model list exists, the relay can start your installed Ollama once to read its models.",
     "Set `providers.ollama.enabled: false` to turn it off.",
     "Subswitch never stops an Ollama server.",
     "No live check with a real Ollama server has run yet.",

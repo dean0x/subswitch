@@ -1125,6 +1125,7 @@ The check uses its own config and client folder. It tests the Messages protocol,
 
 > The route is on by default. No config block is necessary.
 > Direct requests select it only with an `ollama:` model name.
+> If no saved model list exists, the relay can start your installed Ollama once to read its models.
 
 **Requirements.** Install [Ollama](https://ollama.com/download) yourself on macOS or Linux.
 Subswitch supports Ollama versions `0.40.23`, `0.40.24`, and `0.40.25`.
