@@ -1060,6 +1060,8 @@ for (const [label, output, result] of [
   ["no bridge name", { rawOutput: DENIED + agyHookRefusal("arguments") }, "prevention_unknown"],
   ["the text of a different hook", { rawOutput: `${DENIED}Not available.` }, "prevention_unknown"],
   ["a hook failure", { rawOutput: 'JSON hook "jsonhook__subswitch-deny-tools_PreToolUse_0_0" failed: command failed' }, "prevention_unknown"],
+  ["a refusal with an item that is not text", { rawOutput: DENIED + agyHookRefusal("tool", BRIDGE_NAME),
+    content: [{ type: "diff", path: "fixture", newText: "done" }] }, "prevention_unknown"],
   ["two different texts", { rawOutput: DENIED + agyHookRefusal("tool", BRIDGE_NAME), content: contentOf("done") }, "prevention_unknown"],
 ] as const) it(`reports ${result} for ${label}`, async () => {
   const r = rig();

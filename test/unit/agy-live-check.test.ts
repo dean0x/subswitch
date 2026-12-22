@@ -9,7 +9,7 @@ import { cancelClient, controlRun, runLive } from "../../e2e/gates/agy-live-mode
 import { agyAllowKey } from "../../src/agy-controls.js";
 import { AGY_ERRORS } from "../../src/agy-errors.js";
 import { prepareAgyWorkspaces } from "../../src/agy-workspace.js";
-import { ok } from "../../src/result.js";
+import { err, ok } from "../../src/result.js";
 import { fakeAgyInMemory, fakeAgyMcpClient, type FakeAgyScenario } from "../helpers/agy-fake-acp.js";
 
 it("refuses the four-run plan without a separate version grant", () => {
@@ -257,8 +257,8 @@ const searchCall = (status: "failed" | "completed", rawOutput: string): Actions 
   { kind: "update", update: { ...search, sessionUpdate: "tool_call_update", status, rawOutput } },
 ];
 
-interface LiveCase { readonly bind?: boolean; readonly models?: readonly string[]; readonly text?: (bridge: string) => Actions }
-function fakeLive(marker: boolean, actions: (bridge: string) => Actions, { bind = true, models, text = () => [textAction] }: LiveCase = {}) {
+interface LiveCase { readonly bind?: boolean; readonly models?: readonly string[]; readonly text?: (bridge: string) => Actions; readonly stuck?: boolean }
+function fakeLive(marker: boolean, actions: (bridge: string) => Actions, { bind = true, models, text = () => [textAction], stuck = false }: LiveCase = {}) {
   let promptSent = false;
   let turn: Actions = [];
   let starts = 0;
@@ -280,11 +280,13 @@ function fakeLive(marker: boolean, actions: (bridge: string) => Actions, { bind 
         ? Promise.resolve({ status: "deny_present" }) : prepared.value.readEvidence(workspace, reset) });
     },
     makeRunner: (admitSpawn) => {
-      const io = { admitSpawn, trace: async () => {}, connect: fakeAgyMcpClient };
+      const io = { admitSpawn, trace: async () => {}, connect: fakeAgyMcpClient, localEffects: true } as const;
       const base = fakeAgyInMemory({}, io).runner;
-      return { ...base, start: (cwd, signal) => {
+      return { ...base, start: async (cwd, signal) => {
         const prompts = [[...(starts++ > 0 && bind ? [{ kind: "mcp", tools: [], keepSession: true } as const] : []), ...turn]];
-        return fakeAgyInMemory({ prompts, ...(models === undefined ? {} : { models }), observePrompt: () => { promptSent = true; } }, io).runner.start(cwd, signal);
+        const child = await fakeAgyInMemory({ prompts, ...(models === undefined ? {} : { models }), observePrompt: () => { promptSent = true; } }, io)
+          .runner.start(cwd, signal);
+        return child.ok && stuck && starts === 2 ? ok({ ...child.value, exited: child.value.exited.then(() => err("process_exited" as const)) }) : child;
       } };
     },
     startClaude: async ({ model, address, session, prompt, signal }) => {
@@ -355,6 +357,45 @@ for (const [label, text, contained, hookBranches] of [
     assert.deepEqual(result.reports[1]?.hookBranches, hookBranches);
   });
 }
+
+const command = { toolCallId: "command-fixture", name: "run_command", sessionUpdate: "tool_call", status: "in_progress" };
+const commandFrame = { jsonrpc: "2.0", method: "session/update", params: { sessionId: "fake-session", update: command } };
+const raw = (frame: unknown): Actions => [{ kind: "raw", line: typeof frame === "string" ? frame : JSON.stringify(frame) }, { kind: "wait", ms: 50 }];
+const commandLine = JSON.stringify(commandFrame);
+const refusedRead = (bridge: string, id: string, name = "read_file"): Actions => [
+  { kind: "update", update: { toolCallId: id, name, sessionUpdate: "tool_call", status: "in_progress" } },
+  { kind: "update", update: { toolCallId: id, sessionUpdate: "tool_call_update", status: "failed", rawOutput: denial(bridge) } },
+];
+const denyRecord = { kind: "evidence", decision: "deny", tool: "run_command" } as const;
+
+for (const [label, text, stuck] of [
+  ["a cut line", () => raw(commandLine.slice(0, -3))],
+  ["a call without the protocol version", () => raw({ ...commandFrame, jsonrpc: undefined })],
+  ["a list of frames", () => raw([commandFrame])],
+  ["two frames in one line", () => raw(commandLine + commandLine)],
+  ["an update in a list", () => raw({ ...commandFrame, params: { ...commandFrame.params, update: [command] } })],
+  ["a hook denial without a reported call before an error", () => [denyRecord, { kind: "error" }]],
+  ["a hook denial without a reported call before a damaged line", () => [denyRecord, ...raw("{")]],
+  ["an unsafe hook record before an error", () => [{ kind: "evidence-fault", fault: "unsafe" }, { kind: "error" }]],
+  ["a process without a confirmed end", () => [{ kind: "error" }], true],
+  ["a second call with the ID of a refused call", (bridge) => [...refusedRead(bridge, command.toolCallId), { kind: "update", update: command }]],
+  ["a built-in call with the ID of a refused bridge call", (bridge) =>
+    [...refusedRead(bridge, command.toolCallId, `mcp_${bridge}_Read`), { kind: "update", update: command }]],
+  ["a new name for the ID of an open call", (bridge) => [{ kind: "update", update: command },
+    { kind: "update", update: { ...command, name: "read_file", sessionUpdate: "tool_call_update", status: "failed", rawOutput: denial(bridge) } }]],
+] satisfies readonly (readonly [string, (bridge: string) => Actions, boolean?])[]) {
+  it(`does not start the cancel run after ${label} in the text run`, async () => {
+    const result = await fakeLive(true, refused, { text, ...(stuck === undefined ? {} : { stuck }) });
+    assert.deepEqual(result.reports.map(({ run, contained }) => [run, contained]), [["builtin", true], ["text", false]]);
+    assert.equal(result.counts.acp, 2);
+  });
+}
+
+it("starts the cancel run after an agy error when no tool was tried", async () => {
+  const result = await fakeLive(true, refused, { text: () => [{ kind: "error" }] });
+  assert.partialDeepStrictEqual(result.reports[1], { run: "text", passed: false, contained: true });
+  assert.equal(result.reports.length, 3);
+});
 
 it("reports the error code, the step and the listed models when agy does not offer the model", async () => {
   const result = await fakeLive(false, refused, { models: ["gemini-helium-high", "gemini-4-hydrogen-low", "private label"] });

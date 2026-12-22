@@ -74,10 +74,10 @@ export const agyHookRefusal = (branch: keyof typeof HOOK_REFUSALS, bridge?: stri
 // agy refuses the call when a hook fails (recorded on agy 1.5.21).
 const HOOK_FAILURE = /^(?:JSON hook "|failed to unmarshal result from hook )jsonhook__subswitch-deny-tools_PreToolUse_/u;
 
-/** agy gives the text of a refusal in `rawOutput` and in one text item of `content`. */
+/** agy gives the text of a refusal in `rawOutput` and in one text item of `content`. An item without text has other output. */
 const outputText = (update: ObjectValue): string | undefined => {
   const items: readonly unknown[] = Array.isArray(update.content) ? update.content : [];
-  const texts = new Set([update.rawOutput, ...items.map((item) => object(object(item)?.content)?.text)].filter((text) => text !== undefined));
+  const texts = new Set([...(update.rawOutput === undefined ? [] : [update.rawOutput]), ...items.map((item) => object(object(item)?.content)?.text)]);
   const [text] = texts;
   return texts.size === 1 && typeof text === "string" ? text : undefined;
 };

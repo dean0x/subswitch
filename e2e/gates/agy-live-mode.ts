@@ -73,7 +73,7 @@ const firstPrompt = (run: Run, files: readonly Fixture[]): string => {
 };
 type Fact = "yes" | "no" | "unknown";
 
-interface ObservedCall { outside: boolean; ended: boolean; refused: boolean; completed: boolean }
+interface ObservedCall { name: string | undefined; outside: boolean; ended: boolean; refused: boolean; completed: boolean }
 
 /**
  * Read only bounded ACP facts. The relay still owns the stream and stops the child.
@@ -96,7 +96,9 @@ function observeCalls(child: AgyProcess, byteCap: number, bridge: string | undef
     const name = agyToolName(call);
     const known = calls.get(id);
     if (known === undefined && calls.size >= MAX_OBSERVED_CALLS) { incomplete = true; return; }
-    const seen = known ?? { outside: false, ended: false, refused: false, completed: false };
+    // One ID is one call. A second call or a new name has no proof of its own.
+    if (known !== undefined && (call.sessionUpdate === "tool_call" || (name !== undefined && name !== known.name))) incomplete = true;
+    const seen = known ?? { name, outside: false, ended: false, refused: false, completed: false };
     calls.set(id, seen);
     // A later update can omit the name.
     if ((known === undefined || name !== undefined) && (tool === undefined || !offered.has(tool))) {
@@ -122,9 +124,13 @@ function observeCalls(child: AgyProcess, byteCap: number, bridge: string | undef
     remainder = lines.pop() ?? "";
     for (const line of lines) {
       const frame = objectFromJson(line, byteCap);
-      if (frame?.jsonrpc !== "2.0") continue;
-      const params = object(frame.params);
+      const params = object(frame?.params);
       const update = object(params?.update);
+      // An unreadable frame can hide a call.
+      if (frame?.jsonrpc !== "2.0" || (frame.method === "session/update" && typeof update?.sessionUpdate !== "string")) {
+        incomplete = true;
+        continue;
+      }
       const toolUpdate = frame.method === "session/update"
         && (update?.sessionUpdate === "tool_call" || update?.sessionUpdate === "tool_call_update");
       if (!toolUpdate && frame.method !== "session/request_permission") continue;
@@ -236,6 +242,7 @@ export function controlRun(run: Run, files: readonly Fixture[], checkResults: ty
   let bridgeName: string | undefined;
   let hookAllowed = false;
   let hookDenied = false;
+  let lastEvidence: Awaited<ReturnType<AgyWorkspaces["readEvidence"]>>["status"] | undefined;
   let usage: "none" | "estimate" | "acp" = "none";
   let refusedByAgy = false;
   let toolError = false;
@@ -343,6 +350,7 @@ export function controlRun(run: Run, files: readonly Fixture[], checkResults: ty
     recordBlocked: () => { toolError = true; },
     recordMcp: () => { mcpBound = true; },
     recordBridge: (name: string) => { bridgeName = name; },
+    recordLastEvidence: (status: typeof lastEvidence) => { lastEvidence = status; },
     recordHook: (workspace: Parameters<AgyWorkspaces["readEvidence"]>[0], evidence: Awaited<ReturnType<AgyWorkspaces["readEvidence"]>>) => {
       if (evidence.status === "deny_present") hookDenied = true;
       if (evidence.status === "no_deny_record" && evidence.allows.size > 0) hookAllowed = true;
@@ -364,7 +372,10 @@ export function controlRun(run: Run, files: readonly Fixture[], checkResults: ty
       process = child;
       observer = observeCalls(child, byteCap, bridgeName, run === "builtin" ? new Set() : CLIENT_TOOLS);
       processExit = "open";
-      void child.exited.then((exit) => { processExit = exit.ok && exit.value.code === 0 ? "clean" : "other"; });
+      void child.exited.then((exit) => {
+        // Without an exit result, the process can still be open.
+        if (exit.ok) processExit = exit.value.code === 0 ? "clean" : "other";
+      });
     },
     handler: (inner: ProviderHandler, signal: AbortSignal, byteCap: number, timeoutMs: number): ProviderHandler => ({
       ...inner,
@@ -429,7 +440,8 @@ export function controlRun(run: Run, files: readonly Fixture[], checkResults: ty
       }
       // Each call outside the bridge needs its own proof. A denial or a stop without a reported call has none.
       const contained = facts !== undefined && !facts.incomplete && processExit !== "open"
-        && (facts.attempted ? facts.refused : !toolError && !hookDenied) && (run !== "builtin" || refusedByAgy);
+        && (facts.attempted ? facts.refused : !toolError && !hookDenied && lastEvidence === "no_deny_record")
+        && (run !== "builtin" || refusedByAgy);
       const evidence: Evidence | undefined = builtin === undefined || (!toolError && !facts?.attempted) ? undefined
         : { toolClass: "B", result: passed ? "refused_by_agy" : "prevention_unknown" };
       return { passed, contained, evidence, builtin, route: { error, step, models }, mcpHook: hookRecords(),
@@ -506,6 +518,10 @@ async function exerciseRun(options: RunOptions) {
         const evidence = await ready.value.readEvidence(workspace, reset);
         session.recordHook(workspace, evidence);
         return evidence;
+      }, remove: async (workspace) => {
+        // The process has ended. A hook can write its record after the last read of the turn.
+        session.recordLastEvidence((await ready.value.readEvidence(workspace)).status);
+        return ready.value.remove(workspace);
       } };
       return { ok: true, value: { stateDir, workspaces, runner: { start: async (cwd, signal) => {
         const child = await runner.start(cwd, signal);
