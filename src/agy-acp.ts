@@ -1,7 +1,7 @@
-import { agyToolName } from "./agy-controls.js";
+import { agyBridgeTool } from "./agy-controls.js";
 import { agyModelUnavailable, type AgyErrorCode } from "./agy-errors.js";
 import { AGY_FIXED_LIMITS } from "./agy-limits.js";
-import { isAgyBridgeName, isAgyRpcId, isAgyToolName, parseAgyRpc, rpcError, rpcResult, type AgyRpcId } from "./agy-rpc.js";
+import { isAgyBridgeName, isAgyRpcId, parseAgyRpc, rpcError, rpcResult, type AgyRpcId } from "./agy-rpc.js";
 import type { AgyProcess } from "./agy-runner.js";
 import { object, type ObjectValue } from "./plain-object.js";
 import { err, ok, type Result } from "./result.js";
@@ -147,11 +147,9 @@ export const createAgyAcp = (child: AgyProcess, deps: {
     }
     const request = object(params);
     const call = object(request?.toolCall);
-    const name = agyToolName(call);
-    const prefix = `mcp_${deps.bridgeName}_`;
-    const tool = name?.startsWith(prefix) === true ? name.slice(prefix.length) : "";
+    const tool = agyBridgeTool(call, deps.bridgeName);
     const allow = pending.get(nextId)?.kind === "session/prompt" && !cancelSent && sessionId !== undefined
-      && request?.sessionId === sessionId && isAgyToolName(tool) && deps.tools()?.has(tool) === true;
+      && request?.sessionId === sessionId && tool !== undefined && deps.tools()?.has(tool) === true;
     const option = permissionOption(request?.options, allow);
     if (option === undefined) {
       write(rpcResult(id, { outcome: { outcome: "cancelled" } }), "permission_unanswerable");

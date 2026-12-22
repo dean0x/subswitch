@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
+import { agyHookRefusal } from "../../src/agy-controls.js";
 import { createAgyConversations, type AgyConversationDeps, type AgyConversationReply, type AgySession } from "../../src/agy-conversation.js";
 import type { AgyToolUse } from "../../src/agy-history.js";
 import type { AgyMcpCall, AgyMcpToolResult } from "../../src/agy-mcp.js";
@@ -1007,6 +1008,54 @@ for (const kind of ["command", "unsandboxed", "read_url", "execute_url", "read",
     assert.deepEqual(r.events, ["builtin_tool_blocked", "prevention_unknown"]);
   });
 }
+
+const WRAPPER = { ServerName: "ssabcdefghijklmnop", ToolName: "Read", Arguments: {}, toolSummary: "Read" };
+it("accepts the wrapper form of a bridge call and its later updates", async () => {
+  const r = rig();
+  const { peer, res } = await begin(r);
+  const call = { toolCallId: "call", name: "call_mcp_tool", args: WRAPPER, rawInput: WRAPPER };
+  for (const [sessionUpdate, status] of [["tool_call", "in_progress"], ["tool_call_update", "pending"], ["tool_call_update", "in_progress"]]) {
+    peer.ctx.onUpdate({ ...call, sessionUpdate, status });
+  }
+  peer.ctx.onUpdate({ sessionUpdate: "tool_call_update", toolCallId: "call", status: "in_progress" });
+  assert.deepEqual([peer.operations, res.failures], [[], []]);
+});
+
+for (const [label, args, rawInput] of [
+  ["a different server", { ...WRAPPER, ServerName: "other" }, undefined],
+  ["a tool that is not offered", { ...WRAPPER, ToolName: "Write" }, undefined],
+  ["an extra field", { ...WRAPPER, CommandLine: "true" }, undefined],
+  ["no input", undefined, undefined],
+  ["two different inputs", WRAPPER, { ...WRAPPER, ServerName: "other" }],
+] as const) it(`stops at the wrapper form with ${label}`, async () => {
+  const r = rig();
+  const { peer, res } = await begin(r);
+  peer.ctx.onUpdate({ sessionUpdate: "tool_call", toolCallId: "call", name: "call_mcp_tool",
+    ...(args === undefined ? {} : { args }), ...(rawInput === undefined ? {} : { rawInput }) });
+  assert.deepEqual(peer.operations, ["cancel", "stop"]);
+  assert.deepEqual(res.failures, ["builtin_tool_blocked"]);
+});
+
+const DENIED = "tool call denied by pre-tool hook: ";
+const BRIDGE_NAME = "ssabcdefghijklmnop";
+const contentOf = (text: string) => [{ type: "content", content: { type: "text", text } }];
+for (const [label, output, result] of [
+  ["a refusal in both recorded fields", { rawOutput: DENIED + agyHookRefusal("tool", BRIDGE_NAME), content: contentOf(DENIED + agyHookRefusal("tool", BRIDGE_NAME)) }, "refused_by_agy"],
+  ["a refusal in the content only", { content: contentOf(DENIED + agyHookRefusal("tool", BRIDGE_NAME)) }, "refused_by_agy"],
+  ["a refusal of a wrong session folder", { rawOutput: DENIED + agyHookRefusal("session", BRIDGE_NAME) }, "refused_by_agy"],
+  ["the bridge of a different session", { rawOutput: DENIED + agyHookRefusal("tool", "sszzzzzzzzzzzzzzzz") }, "prevention_unknown"],
+  ["no bridge name", { rawOutput: DENIED + agyHookRefusal("arguments") }, "prevention_unknown"],
+  ["the text of a different hook", { rawOutput: `${DENIED}Not available.` }, "prevention_unknown"],
+  ["a hook failure", { rawOutput: 'JSON hook "jsonhook__subswitch-deny-tools_PreToolUse_0_0" failed: command failed' }, "prevention_unknown"],
+  ["two different texts", { rawOutput: DENIED + agyHookRefusal("tool", BRIDGE_NAME), content: contentOf("done") }, "prevention_unknown"],
+] as const) it(`reports ${result} for ${label}`, async () => {
+  const r = rig();
+  const { peer } = await begin(r);
+  peer.ctx.onUpdate({ sessionUpdate: "tool_call", toolCallId: "x", name: "search_web", status: "in_progress" });
+  peer.ctx.onUpdate({ sessionUpdate: "tool_call_update", toolCallId: "x", name: "search_web", status: "failed", ...output });
+  await tick();
+  assert.deepEqual(r.events, ["builtin_tool_blocked", result]);
+});
 
 it("reports prevention unknown when the refused call also completes", async () => {
   const r = rig();

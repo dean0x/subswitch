@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { ServerResponse } from "node:http";
 import { createAgyAcp, type AgyAcpFact } from "./agy-acp.js";
-import { agyAllowKey, type AgyHookEvidence, type AgyPrevention } from "./agy-controls.js";
+import { agyBridgeKey, type AgyHookEvidence, type AgyPrevention } from "./agy-controls.js";
 import { createAgyConversations, type AgyConversationDeps, type AgyConversationReply, type AgySession } from "./agy-conversation.js";
 import { AGY_ERRORS, type AgyErrorCode } from "./agy-errors.js";
 import type { AgyToolUse } from "./agy-history.js";
@@ -154,7 +154,7 @@ AgyConversationDeps["start"] => async (context) => {
   const { mcp, provider } = options;
   const { signal } = context;
   if (signal.aborted) return err("relay_shutting_down");
-  const created = await workspaces.create();
+  const created = await workspaces.create(context.currentTurn()?.tools.map(({ name }) => name));
   if (!created.ok) return err(created.error.code);
   const workspace = created.value;
   const remove = async (): Promise<void> => {
@@ -238,7 +238,7 @@ AgyConversationDeps["start"] => async (context) => {
       if (typeof phase !== "string") {
         const needed = new Map<string, number>();
         for (const name of phase) {
-          const key = agyAllowKey(`mcp_${workspace.bridgeName}_${name}`);
+          const key = agyBridgeKey(workspace.bridgeName, name);
           const count = (needed.get(key) ?? 0) + 1;
           if ((evidence.allows.get(key) ?? 0) < count) return err("controls_unavailable");
           needed.set(key, count);

@@ -64,6 +64,20 @@ it("answers two held POSTs on one new reply and refuses concurrent retries", asy
   assert.equal(relay.starts, 1);
 });
 
+for (const form of ["direct", "wrapper"] as const) it(`completes a tool round trip through the real hook in the ${form} form`, async (t) => {
+  const relay = await agyRelayFixture(t, { hookEntry, prompts: [[
+    { kind: "mcp", tools: ["Read", "Read"], form, keepSession: true }, { kind: "text", deltas: ["continued"] },
+  ]] });
+  const reply = await relay.post(opening);
+  assert.equal(reply.status, 200);
+  const assistant = await reply.json() as { content: { id: string; type: string }[] };
+  assert.deepEqual(assistant.content.map(({ type }) => type), ["tool_use", "tool_use"]);
+  const next = await relay.post({ ...opening, messages: [...opening.messages, assistant,
+    { role: "user", content: assistant.content.map(({ id }) => resultOf(id)) }] });
+  assert.equal(next.status, 200);
+  assert.match(await next.text(), /"text":"continued"/);
+});
+
 for (const [outcome, refusal] of [["obey", true], ["obey", false], ["ignore", false], ["unloaded", false]] as const) {
   it(`rejects a built-in with hook outcome ${outcome} and refusal update ${refusal}`, async t => {
     const relay = await agyRelayFixture(t, { hookEntry, prompts: [[

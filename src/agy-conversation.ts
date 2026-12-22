@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { agyToolName, toolCallId, trackAgyViolation, type AgyHookEvidence, type AgyPrevention } from "./agy-controls.js";
+import { agyBridgeTool, agyToolName, toolCallId, trackAgyViolation, type AgyHookEvidence, type AgyPrevention } from "./agy-controls.js";
 import type { AgyErrorCode } from "./agy-errors.js";
 import {
   AGY_TOOL_ID_PREFIX, AGY_TRAILING_TEXT_PREFACE, extendAgyHistory, hashAgyHistory, onlyAgyText, prepareAgyRequest,
@@ -111,6 +111,7 @@ interface Turn {
   readonly permissionTools: ReadonlySet<string>;
   readonly entries: Map<string, Entry>;
   readonly requests: Set<AgyMcpCall["requestId"]>;
+  /** The tool of each reported bridge call. */
   readonly bridgeCalls: Map<string, string>;
   /** Reported bridge calls that have no final status yet. */
   readonly openCalls: Set<string>;
@@ -376,17 +377,15 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
     const id = toolCallId(update.toolCallId);
     const bridge = slot.session?.bridgeName;
     if (id === undefined || bridge === undefined || turn === undefined) { violate(slot, id, update); return; }
-    const name = agyToolName(update);
+    const tool = agyBridgeTool(update, bridge);
     const known = turn.bridgeCalls.get(id);
-    const prefix = `mcp_${bridge}_`;
     if (known !== undefined) {
       const omitted = update.sessionUpdate === "tool_call_update" && (update.name === undefined || update.name === null);
-      if (!omitted && name !== known) { violate(slot, id, update); return; }
+      if (!omitted && tool !== known) { violate(slot, id, update); return; }
     } else {
-      if (!active(slot.state) || name === undefined || !name.startsWith(prefix)
-        || !turn.permissionTools.has(name.slice(prefix.length))) { violate(slot, id, update); return; }
+      if (!active(slot.state) || tool === undefined || !turn.permissionTools.has(tool)) { violate(slot, id, update); return; }
       if (turn.bridgeCalls.size >= 4 * limits.maxHeldCalls) { stop(slot, "too_many_tool_calls"); return; }
-      turn.bridgeCalls.set(id, name);
+      turn.bridgeCalls.set(id, tool);
       turn.openCalls.add(id);
     }
     if (update.status === "completed" || update.status === "failed" || update.status === "cancelled") turn.openCalls.delete(id);

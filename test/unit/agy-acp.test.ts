@@ -87,6 +87,24 @@ const permission = (send: (frame: object) => unknown, toolName: string | undefin
       rawInput: { toolName: `mcp_${bridge.name}_Read`, toolSummary: "Read" } },
   } });
 
+for (const [label, change, expected] of [
+  ["allows the wrapper form of an offered tool", {}, "once"],
+  ["refuses the wrapper form of a different server", { ServerName: "sszzzzzzzzzzzzzzzz" }, "no"],
+  ["refuses the wrapper form of a tool that is not offered", { ToolName: "Write" }, "no"],
+  ["refuses the wrapper form with an extra field", { CommandLine: "true" }, "no"],
+] as const) it(label, async (t) => {
+  const { acp, send, sent, notices } = fixture(t, { tools: new Set(["Read"]) });
+  assert.deepEqual(await open(acp), ok(undefined));
+  const turn = acp.prompt([{ type: "text", text: "hello" }], 1_000);
+  const args = { ServerName: bridge.name, ToolName: "Read", Arguments: {}, ...change };
+  send({ id: "permission", method: "session/request_permission", params: { sessionId: SESSION, options,
+    toolCall: { toolCallId: "peer-call", name: "call_mcp_tool", status: "pending", args, rawInput: args } } });
+  send({ id: sent.find((frame) => frame.method === "session/prompt")?.id, result: { stopReason: "end_turn" } });
+  assert.ok((await turn).ok);
+  assert.deepEqual(sent.find((frame) => frame.id === "permission")?.result, { outcome: { outcome: "selected", optionId: expected } });
+  assert.deepEqual(notices, expected === "no" ? ["peer-call"] : []);
+});
+
 for (const [label, name, tools, sessionId, expected] of [
   ["allows the exact bridge and offered tool", `mcp_${bridge.name}_Read`, new Set(["Read"]), undefined, "once"],
   ["refuses a built-in", "read_file", new Set(["Read"]), undefined, "no"],

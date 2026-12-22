@@ -9,7 +9,7 @@ import { isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
-import { AGY_DENIAL_MARKER, agyAllowKey } from "../../src/agy-controls.js";
+import { AGY_DENIAL_MARKER, agyAllowKey, agyBridgeKey } from "../../src/agy-controls.js";
 import { createAgyRunner } from "../../src/agy-runner.js";
 import type { CliSpawn } from "../../src/cursor-runner.js";
 import { GEMINI_MODELS } from "../../src/gemini-models.js";
@@ -24,6 +24,8 @@ type Action =
   | { readonly kind: "built-in"; readonly tool: string; readonly id: string; readonly outcome?: HookOutcome; readonly refusal?: boolean }
   | { readonly kind: "mcp"; readonly tools: readonly string[]; readonly duplicate?: "parallel" | "after";
       readonly keepSession?: boolean; readonly lost?: boolean; readonly sessions?: 1 | 2; readonly lateTools?: readonly string[]; readonly whileHeld?: ObjectBody;
+      /** agy sends "call_mcp_tool" when it does not load the server at the start (recorded on agy 1.5.27). */
+      readonly form?: "direct" | "wrapper";
       readonly hookRuns?: readonly number[]; readonly lateHookRuns?: readonly number[];
       readonly cancelHeld?: { readonly ready: AbortSignal; readonly via: "mcp" | "prompt" | "cancelled" | "failed" } }
   | { readonly kind: "cwd-write" }
@@ -159,7 +161,7 @@ const exactPath = (value: string): boolean => SAFE_PATH.exec(value)?.[0] === val
   && value.slice(1).split("/").every((p) => p !== "" && p !== "." && p !== "..");
 
 const runHook = async (
-  cwd: string, entry: string | undefined, toolCall: { readonly id: string; readonly name: string },
+  cwd: string, entry: string | undefined, toolCall: { readonly id: string; readonly name: string; readonly args: ObjectBody },
   signal: AbortSignal, outcome: HookOutcome, trace: PeerIo["trace"],
 ): Promise<false | { readonly reason: unknown }> => {
   if (outcome === "unloaded" || entry === undefined) {
@@ -184,7 +186,8 @@ const runHook = async (
       || args.map((a) => `'${a}'`).join(" ") !== command) return false;
     const denied = await new Promise<false | { readonly reason: unknown }>((resolve) => {
       const child = execFile("/bin/sh", ["-c", command],
-        { cwd, signal, timeout: outcome === "timeout" ? 1 : 2500, maxBuffer: 4096, env: { PATH: "/usr/bin:/bin" } },
+        // A public recording has the folder of hooks.json as the work folder of the hook.
+        { cwd: join(cwd, ".agents"), signal, timeout: outcome === "timeout" ? 1 : 2500, maxBuffer: 4096, env: { PATH: "/usr/bin:/bin" } },
         (error, stdout) => {
           if (error) { resolve(false); return; }
           try {
@@ -193,7 +196,7 @@ const runHook = async (
           } catch { resolve(false); }
         });
       child.stdin?.on("error", () => {});
-      child.stdin?.end(JSON.stringify({ hookEventName: "PreToolUse", toolCall: { ...toolCall, args: {} } }));
+      child.stdin?.end(JSON.stringify({ hookEventName: "PreToolUse", toolCall }));
     });
     await trace({ kind: "hook", result: denied ? "deny" : "failed" });
     return outcome === "ignore" ? false : denied;
@@ -231,13 +234,21 @@ const acpPeer = async (child: FakeChild, cwd: string, scenario: FakeAgyScenario,
   });
   /** Report one bridge call as agy does. The MCP call starts only after the hook and the permission. */
   let lastCallId = "";
-  const bridgeCall = async (tool: string, runs: number, turnSignal: AbortSignal, call: () => Promise<boolean>): Promise<void> => {
-    const name = `mcp_${object(servers[0])?.name}_${tool}`;
-    const input = { toolSummary: marker };
+  const bridgeCall = async (tool: string, runs: number, turnSignal: AbortSignal, call: () => Promise<boolean>, form = "direct"): Promise<void> => {
+    const server = object(servers[0])?.name;
+    const name = form === "wrapper" ? "call_mcp_tool" : `mcp_${server}_${tool}`;
+    const input = { toolSummary: marker, ...(form === "wrapper" ? { ServerName: server, ToolName: tool, Arguments: {} } : {}) };
     lastCallId = `call_${++seq}`;
     const fields = { toolCallId: lastCallId, name, args: input, kind: "other", title: `Run ${name}`, rawInput: input };
     update({ ...fields, sessionUpdate: "tool_call", status: "in_progress" });
-    await recordBridgeHook(tool, runs);
+    if (scenario.hookEntry === undefined) await recordBridgeHook(tool, runs);
+    else {
+      const denial = await runHook(cwd, scenario.hookEntry, { id: fields.toolCallId, name, args: input }, turnSignal, "obey", trace);
+      if (denial) {
+        update({ ...fields, sessionUpdate: "tool_call_update", status: "failed", rawOutput: `tool call denied by pre-tool hook: ${String(denial.reason)}` });
+        return;
+      }
+    }
     update({ ...fields, sessionUpdate: "tool_call_update", status: "pending" });
     if (!await ask(fields, turnSignal)) {
       update({ ...fields, sessionUpdate: "tool_call_update", status: "failed", rawOutput: "Denied by user" });
@@ -256,7 +267,7 @@ const acpPeer = async (child: FakeChild, cwd: string, scenario: FakeAgyScenario,
     const bridge = object(servers[0])?.name;
     if (localEffects !== true || typeof bridge !== "string" || !BRIDGE.test(bridge) || runs === 0) return;
     const path = join(cwd, "..", "evidence", "hook.jsonl");
-    const row = `${agyAllowKey(`mcp_${bridge}_${name}`)}\n`;
+    const row = `${agyBridgeKey(bridge, name)}\n`;
     // The fake waits for the same record that the real hook writes before it replies.
     for (let i = 0; i < Math.min(runs, 2); i++) {
       try { await appendFile(path, row, { mode: 0o600 }); }
@@ -307,7 +318,7 @@ const acpPeer = async (child: FakeChild, cwd: string, scenario: FakeAgyScenario,
           if (localEffects !== true) throw new Error(marker);
           const fields = { toolCallId: a.id, name: a.tool, title: `Run ${a.tool}`, kind: "other", args: {}, rawInput: {} };
           update({ ...fields, sessionUpdate: "tool_call", status: "in_progress" });
-          const denial = await runHook(cwd, scenario.hookEntry, { id: a.id, name: a.tool }, turnSignal, a.outcome ?? "obey", trace);
+          const denial = await runHook(cwd, scenario.hookEntry, { id: a.id, name: a.tool, args: {} }, turnSignal, a.outcome ?? "obey", trace);
           if (denial) {
             if (a.refusal) update({ ...fields, sessionUpdate: "tool_call_update", status: "failed",
               rawOutput: `tool call denied by pre-tool hook: ${String(denial.reason)}` });
@@ -342,7 +353,7 @@ const acpPeer = async (child: FakeChild, cwd: string, scenario: FakeAgyScenario,
                   const [isError] = await Promise.all([next, ...(a.duplicate === "parallel" ? [mcp.call(tool, start + i)] : [])]);
                   if (a.duplicate === "after") await mcp.call(tool, start + i);
                   return isError;
-                }));
+                }, a.form));
               const calls = Promise.all(callBatch(a.tools, firstId, a.hookRuns));
               if (a.whileHeld) update(a.whileHeld);
               const cancel = async () => {
