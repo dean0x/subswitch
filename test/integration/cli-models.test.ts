@@ -11,7 +11,7 @@ import { runCli } from "../helpers/cached-cli-child.js";
 import { cliChildFolders, readExecLog, runCliChild } from "../helpers/cli-child.js";
 import { writeFakeCursorAgent } from "../helpers/cursor-fake-agent.js";
 
-describe("CLI models", () => {
+describe("CLI models", { concurrency: 3 }, () => {
   for (const [mode, label] of [["auto", "auto (no block)"], ["off", "turned off (enabled: false)"]] as const) {
     it(`reports ${mode} Cursor without a provider file call, command or host probe`, async (t) => {
       const folders = await cliChildFolders();
@@ -155,7 +155,7 @@ describe("CLI models --schema-version 3 (route discovery)", () => {
   });
 });
 
-describe("CLI models --schema-version 4 (picker catalog)", () => {
+describe("CLI models --schema-version 4 (picker catalog)", { concurrency: 3 }, () => {
   it("TP-48 prints one compact line with only the picker contract", async () => {
     const result = await runCli(["models", "--json", "--schema-version", "4"]);
     assert.equal(result.exitCode, 0, result.stderr);
@@ -184,7 +184,7 @@ describe("CLI models --schema-version 4 (picker catalog)", () => {
 // models --json (A14–A22, P5)
 // ---------------------------------------------------------------------------
 
-describe("CLI models --json", () => {
+describe("CLI models --json", { concurrency: 3 }, () => {
   // A14: exits 0
   it("A14 — exits 0", async () => {
     const result = await runCli(["models", "--json"]);
