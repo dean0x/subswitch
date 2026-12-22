@@ -136,6 +136,49 @@ it("does not send a prompt after the client leaves during its control check", as
   assert.ok(peer.operations.includes("stop"));
 });
 
+it("stops the process if the client leaves while the tool window is open", async () => {
+  const r = rig();
+  const { peer, res } = await begin(r);
+  assert.ok(peer.call().held.ok);
+
+  res.disconnect();
+  r.advance(10);
+  await tick();
+
+  assert.deepEqual(peer.operations, ["cancel", "stop"]);
+  assert.deepEqual(res.uses, []);
+});
+
+it("does not send tool calls after the client leaves during their control check", async () => {
+  const gate = deferred<ReturnType<typeof ok<void>>>();
+  const r = rig({}, [], undefined, (phase) => typeof phase === "string" ? Promise.resolve(ok(undefined)) : gate.promise);
+  const { peer, res } = await begin(r);
+  assert.ok(peer.call().held.ok);
+  r.advance(10);
+
+  res.disconnect();
+  gate.resolve(ok(undefined));
+  await tick();
+
+  assert.deepEqual(peer.operations, ["cancel", "stop"]);
+  assert.deepEqual(res.uses, []);
+});
+
+it("does not answer tool calls after the client leaves during the result control check", async () => {
+  const gate = deferred<ReturnType<typeof ok<void>>>();
+  const r = rig({}, [], undefined, (phase) => phase === "answer" ? gate.promise : Promise.resolve(ok(undefined)));
+  const h = await holdTwo(r);
+  const next = r.submit([...h.history, user([result(h.a), result(h.b)])]);
+  assert.ok(next.admitted.ok);
+
+  next.disconnect();
+  gate.resolve(ok(undefined));
+  await tick();
+
+  assert.deepEqual(h.peer.operations, ["cancel", "stop"]);
+  assert.deepEqual([h.first.answers, h.second.answers], [[], []]);
+});
+
 it("retains the text sent during a release check in the held history", async () => {
   const gate = deferred<ReturnType<typeof ok<void>>>();
   const r = rig({}, [], undefined, (phase) => typeof phase === "string" ? Promise.resolve(ok(undefined)) : gate.promise);
@@ -707,6 +750,110 @@ it("stops the process and ends normally when output crosses the token cap", asyn
   assert.deepEqual(res.ends, ["max_tokens"]);
   assert.deepEqual(res.failures, []);
   assert.deepEqual(peer.operations, ["cancel", "stop"]);
+});
+
+it("ends with max_tokens when reported output exceeds max_tokens", async () => {
+  const r = rig();
+  const res = r.submit([user("report usage")], { max_tokens: 100 });
+  assert.ok(res.admitted.ok);
+  await tick();
+  const peer = r.process();
+
+  peer.ctx.onUpdate({ sessionUpdate: "usage_update", usage: { inputTokens: 1, outputTokens: 100 } });
+  assert.deepEqual(res.ends, []);
+  peer.ctx.onUpdate({ sessionUpdate: "usage_update", usage: { inputTokens: 1, outputTokens: 101 } });
+
+  assert.deepEqual(res.ends, ["max_tokens"]);
+  assert.deepEqual(res.failures, []);
+  assert.deepEqual(peer.operations, ["cancel", "stop"]);
+});
+
+it("stops when the text buffer exceeds 64 KiB during a held call", async () => {
+  const r = rig();
+  const h = await holdTwo(r);
+
+  h.peer.updateText("é".repeat(32_768));
+  assert.deepEqual(h.peer.operations, []);
+  h.peer.updateText("x");
+
+  assert.deepEqual(r.events, ["acp_protocol"]);
+  assert.deepEqual(h.peer.operations, ["cancel", "stop"]);
+});
+
+it("stops a held call when buffered text exceeds the remaining run output cap", async () => {
+  const r = rig({ maxRunOutputTokens: 3 });
+  const { peer, res, input } = await begin(r);
+  peer.updateText("12345678");
+  assert.ok(peer.call().held.ok);
+  r.advance(10);
+  await tick();
+  const id = res.uses[0]?.id;
+  assert.ok(id);
+
+  peer.updateText("abcd");
+  assert.deepEqual(peer.operations, []);
+  peer.updateText("e");
+
+  assert.deepEqual(peer.operations, ["cancel", "stop"]);
+  assert.deepEqual(r.submit([...input, assistant([{ type: "text", text: "12345678" }, ...res.uses]),
+    user([result(id)])]).admitted, err("result_not_used"));
+});
+
+it("gives the reply after a tool result only the remaining run output", async () => {
+  const r = rig({ maxRunOutputTokens: 3 });
+  const { peer, res, input } = await begin(r);
+  peer.updateText("12345678");
+  assert.ok(peer.call().held.ok);
+  r.advance(10);
+  await tick();
+  const id = res.uses[0]?.id;
+  assert.ok(id);
+  const next = r.submit([...input, assistant([{ type: "text", text: "12345678" }, ...res.uses]), user([result(id)])]);
+  assert.ok(next.admitted.ok);
+  await tick();
+
+  peer.updateText("abcdefgh");
+
+  assert.deepEqual(res.deltas, ["12345678"]);
+  assert.deepEqual(next.deltas, ["abcd"]);
+  assert.deepEqual(next.ends, ["max_tokens"]);
+});
+
+it("stops at the fifth distinct bridge call ID when maxHeldCalls is one", async () => {
+  const r = rig({ maxHeldCalls: 1 });
+  const { peer, res } = await begin(r);
+  const reportCall = (toolCallId: string) => peer.ctx.onUpdate({ sessionUpdate: "tool_call", toolCallId,
+    rawInput: { toolName: "mcp_ssabcdefghijklmnop_Read" } });
+
+  for (const id of ["one", "two", "three", "four"]) reportCall(id);
+  assert.deepEqual(peer.operations, []);
+  reportCall("five");
+
+  assert.deepEqual(res.failures, ["too_many_tool_calls"]);
+  assert.deepEqual(peer.operations, ["cancel", "stop"]);
+});
+
+it("rejects an unexpected cancelled stop reason", async () => {
+  const r = rig();
+  const { peer, res } = await begin(r);
+
+  peer.end("cancelled");
+  await tick();
+
+  assert.deepEqual(res.failures, ["acp_protocol"]);
+  assert.deepEqual(res.ends, []);
+});
+
+it("does not offer tool permissions while a call is held", async () => {
+  const r = rig();
+  const { peer, res } = await begin(r);
+  assert.deepEqual(peer.ctx.permissionTools(), new Set(["Read"]));
+  assert.ok(peer.call().held.ok);
+  r.advance(10);
+  await tick();
+  assert.equal(res.uses.length, 1);
+
+  assert.equal(peer.ctx.permissionTools(), undefined);
 });
 
 it("stops at once and reports only correlated refusal evidence", async () => {
