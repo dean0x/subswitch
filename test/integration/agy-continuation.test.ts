@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { realpathSync } from "node:fs";
 import { it } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CLIENT_TOOLS, FOUND_TOOLS, searchResult } from "../fixtures/tool-search.js";
 import { agyRelayFixture, agyRequest } from "../helpers/agy-relay-fixture.js";
 
 const tools = [{ name: "Read", input_schema: { type: "object" } }];
@@ -105,4 +106,29 @@ it("does not report success after it rejects a permission request", async t => {
   assert.match(await response.text(), /Subswitch stopped the turn/);
   await relay.shutdown();
   assert.ok(relay.events.includes("agy_prevention_unknown"));
+});
+
+it("continues after a tool search in a new session, where the real hook accepts the found tool", async (t) => {
+  const prompts: string[] = [];
+  const call = (tool: string) => [[{ kind: "mcp" as const, tools: [tool], keepSession: true }, { kind: "text" as const, deltas: ["continued"] }]];
+  const scenario = { hookEntry, prompts: call("ToolSearch"), observePrompt: (prompt: unknown) => {
+    prompts.push(JSON.stringify(prompt));
+    if (prompts.length === 2) scenario.prompts = call("WebFetch");
+  } };
+  const relay = await agyRelayFixture(t, scenario);
+  type Reply = { content: { id: string; type: string; name: string }[] };
+  const first = { ...opening, tools: CLIENT_TOOLS };
+  const search = await (await relay.post(first)).json() as Reply;
+  assert.deepEqual(search.content.map(({ name }) => name), ["ToolSearch"]);
+  const found = { ...first, tools: FOUND_TOOLS, messages: [...first.messages, search,
+    { role: "user", content: [searchResult(search.content[0]?.id ?? "", "WebFetch")] }] };
+  const fetch = await (await relay.post(found)).json() as Reply;
+  assert.deepEqual(fetch.content.map(({ name }) => name), ["WebFetch"]);
+  const last = await relay.post({ ...found, messages: [...found.messages, fetch, { role: "user", content: [resultOf(fetch.content[0]?.id ?? "")] }] });
+  assert.equal(last.status, 200);
+  assert.match(await last.text(), /"text":"continued"/);
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[1] ?? "", /Tool found: WebFetch/);
+  assert.equal(relay.starts, 2);
+  assert.equal((await relay.trace()).match(/"kind":"mcp_result","isError":false/g)?.length, 1);
 });

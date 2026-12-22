@@ -1,12 +1,13 @@
 import { createHash } from "node:crypto";
 import { buildInstructions, toolResultText } from "./anthropic-parse.js";
-import type { AnthropicMessage, AnthropicRequest } from "./anthropic-wire-types.js";
+import type { AnthropicMessage, AnthropicRequest, AnthropicTool } from "./anthropic-wire-types.js";
 import type { ProxyError } from "./errors.js";
 import { reasoningKey } from "./reasoning-key.js";
 import { err, ok, type Result } from "./result.js";
 import {
   TOGETHER_DEFAULT_CAPABILITIES, TOGETHER_DEFAULT_OUTPUT_CAP, type TogetherCapabilities, type TogetherReasoningField,
 } from "./together-models.js";
+import { readToolSearch, toolReferenceName, toolReferenceText } from "./tool-search.js";
 
 export type TogetherRequestWarning =
   | "image_dropped"
@@ -102,13 +103,16 @@ const imageUrl = (source: unknown): string | undefined => {
   return `data:${mediaType};base64,${data}`;
 };
 
-const toolOutput = (content: unknown, warnings: TogetherRequestWarning[]): string => {
+const toolOutput = (content: unknown, listed: ReadonlySet<string>, warnings: TogetherRequestWarning[]): string => {
   if (isString(content)) return content;
   if (!Array.isArray(content)) return "";
   const texts: string[] = [];
   for (const block of content) {
+    const found = toolReferenceName(block);
     if (isBlock(block) && block["type"] === "text" && isString(block["text"])) {
       texts.push(block["text"]);
+    } else if (found !== undefined) {
+      texts.push(toolReferenceText(found, listed));
     } else {
       warnings.push(isBlock(block) && block["type"] === "image" ? "image_dropped" : "unsupported_block_dropped");
     }
@@ -119,6 +123,7 @@ const toolOutput = (content: unknown, warnings: TogetherRequestWarning[]): strin
 const mapUserTurn = (
   content: AnthropicMessage["content"],
   images: boolean,
+  listed: ReadonlySet<string>,
   messages: TogetherMessage[],
   warnings: TogetherRequestWarning[],
 ): Result<void, ProxyError> => {
@@ -132,7 +137,7 @@ const mapUserTurn = (
     if (block["type"] === "tool_result") {
       const id = block["tool_use_id"];
       if (!isString(id) || id === "") return err({ kind: "translate", message: "Together tool result needs a tool call ID" });
-      const text = toolOutput(block["content"], warnings);
+      const text = toolOutput(block["content"], listed, warnings);
       messages.push({ role: "tool", tool_call_id: id, content: toolResultText(text, block["is_error"]) });
     } else if (block["type"] === "text" && isString(block["text"])) {
       parts.push({ type: "text", text: block["text"] });
@@ -210,9 +215,9 @@ const mapAssistantTurn = (
   return ok(undefined);
 };
 
-const mapTools = (tools: AnthropicRequest["tools"], warnings: TogetherRequestWarning[]): Tool[] => {
+const mapTools = (tools: readonly AnthropicTool[], warnings: TogetherRequestWarning[]): Tool[] => {
   const mapped: Tool[] = [];
-  for (const tool of tools ?? []) {
+  for (const tool of tools) {
     if (tool.input_schema === undefined || (tool["type"] !== undefined && tool["type"] !== "custom")) {
       warnings.push("unsupported_tool_skipped");
       continue;
@@ -243,6 +248,7 @@ const mapMessages = (
   request: AnthropicRequest,
   options: TogetherRequestOptions,
   capabilities: TogetherCapabilities,
+  listed: ReadonlySet<string>,
   warnings: TogetherRequestWarning[],
 ): Result<TogetherMessage[], ProxyError> => {
   const messages: TogetherMessage[] = [];
@@ -267,7 +273,7 @@ const mapMessages = (
     } else if (role === "assistant" || role === "user") {
       const mapped = role === "assistant"
         ? mapAssistantTurn(content, replay, messages, warnings)
-        : mapUserTurn(content, capabilities.images, messages, warnings);
+        : mapUserTurn(content, capabilities.images, listed, messages, warnings);
       if (!mapped.ok) return mapped;
     } else {
       return err({ kind: "translate", message: "Together request has an unsupported message role" });
@@ -283,9 +289,10 @@ export const translateTogetherRequest = (
 ): Result<TogetherRequestOutcome, ProxyError> => {
   const { model, outputCap = TOGETHER_DEFAULT_OUTPUT_CAP, capabilities = TOGETHER_DEFAULT_CAPABILITIES } = options;
   const warnings: TogetherRequestWarning[] = [];
-  const messages = mapMessages(request, options, capabilities, warnings);
+  const { offered, listed } = readToolSearch(request.tools ?? [], request.messages);
+  const messages = mapMessages(request, options, capabilities, listed, warnings);
   if (!messages.ok) return messages;
-  const tools = mapTools(request.tools, warnings);
+  const tools = mapTools(offered, warnings);
   const toolChoice = mapToolChoice(request.tool_choice, warnings);
   if (Object.hasOwn(request, "thinking")) warnings.push("thinking_dropped");
 

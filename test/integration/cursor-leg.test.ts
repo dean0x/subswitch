@@ -17,6 +17,7 @@ import { assistant, CHAT_ID, init, mcp, result, thinking, tool } from "../fixtur
 import { errorBody, fixture, issue, messageOf, request, runFailed, runFailedText, signInStderr, success, system, textBlock,
   tools, user } from "../helpers/cursor-leg-fixture.js";
 import { emptyAliases } from "../helpers/provider-aliases.js";
+import { CLIENT_TOOLS, FOUND_TOOLS, searchResult } from "../fixtures/tool-search.js";
 
 const mcpStart = (name: string) => tool("mcpToolCall", name, mcp(name, { name }));
 const paidRefusal = "This model is not in the Cursor base pool. To use paid models, set providers.cursor.allowPaidModels to true.";
@@ -801,4 +802,83 @@ test("refuses a tool continuation at a changed Cursor effort and resumes it at t
   assert.deepEqual((await messageOf(await relay.post(follow))).content, [textBlock("resumed")]);
   const run = relay.forms.at(-1);
   assert.ok(run?.kind === "run" && run.model === "grok-4.7-high" && run.resume === CHAT_ID);
+});
+
+const SECOND_CHAT = "00000000-0000-4000-8000-000000000002";
+const FOUND_LINE = '{"role":"system","type":"text","text":"after search"}';
+const runCall = (name: string, sessionId = CHAT_ID) => ({ sessionId, events: [init, mcpStart(name)], hold: true });
+/** Start a chat that stops at a tool search. Return the next request without its tool list. */
+const searchTurn = async (relay: Awaited<ReturnType<typeof fixture>>, ...names: string[]) => {
+  const first = { ...request("find"), tools: CLIENT_TOOLS };
+  const call = await messageOf(await relay.post(first));
+  const [use] = call.content;
+  assert.ok(use?.id !== undefined);
+  assert.equal(use.name, "ToolSearch");
+  return { ...first, messages: [...first.messages, { role: "assistant", content: call.content },
+    user([searchResult(use.id, ...names)]), { role: "system", content: "after search" }] };
+};
+const runsOf = (relay: Awaited<ReturnType<typeof fixture>>) => relay.forms.flatMap((form) => form.kind === "run" ? [form.resume] : []);
+
+test("continues in a new chat with the full text after a tool search, and keeps that chat", async (t) => {
+  const relay = await fixture(t, { runs: { find: runCall("ToolSearch"), [FOUND_LINE]: runCall("WebFetch", SECOND_CHAT),
+    "after fetch": success("fetched", SECOND_CHAT), later: success("later reply", SECOND_CHAT) } }, { maxConversations: 1 });
+  const found = { ...await searchTurn(relay, "WebFetch"), tools: FOUND_TOOLS };
+  const reply = await relay.post(found);
+  assert.equal(reply.status, 200);
+  const call = await messageOf(reply);
+  assert.deepEqual(call.content.map(({ name }) => name), ["WebFetch"]);
+  const fetched = { ...found, messages: [...found.messages, { role: "assistant", content: call.content },
+    user([{ type: "tool_result", tool_use_id: call.content[0]?.id, content: "page" }, textBlock("after fetch")])] };
+  const answer = await messageOf(await relay.post(fetched));
+  assert.deepEqual(answer.content, [textBlock("fetched")]);
+  const later = await relay.post({ ...fetched, messages: [...fetched.messages, { role: "assistant", content: answer.content }, user("later")] });
+  assert.deepEqual((await messageOf(later)).content, [textBlock("later reply")]);
+
+  assert.deepEqual(runsOf(relay), [undefined, undefined, SECOND_CHAT, SECOND_CHAT]);
+  const runs = (await relay.trace()).filter(({ kind }) => kind === "-p");
+  const lines = runs[1]?.stdin.split("\n").slice(1).map((line) => JSON.parse(line));
+  const searchId = lines?.[1]?.id;
+  assert.deepEqual(lines, [{ role: "user", type: "text", text: "find" },
+    { role: "assistant", type: "tool_use", id: searchId, name: "ToolSearch", input: { name: "ToolSearch" } },
+    { role: "user", type: "tool_result", tool_use_id: searchId, content: [textBlock("Tool found: WebFetch")] }, JSON.parse(FOUND_LINE)]);
+  assert.deepEqual(new Set(runs.slice(1).map(({ cwd }) => cwd)).size, 1);
+  const offered = JSON.parse(await readFile(join(runs[1]?.cwd ?? "", "tools.json"), "utf8"));
+  assert.deepEqual(offered.map(({ name }: { name: string }) => name), ["Read", "ToolSearch", "WebFetch"]);
+  assert.equal((await relay.workspaces()).length, 1);
+});
+
+test("starts a new chat if the list grows only at a later prompt", async (t) => {
+  const relay = await fixture(t, { runs: { find: runCall("ToolSearch"), "after search": success("found it"),
+    '{"role":"user","type":"text","text":"later"}': success("later reply", SECOND_CHAT) } });
+  const search = await searchTurn(relay, "WebFetch");
+  const answer = await messageOf(await relay.post(search));
+  assert.deepEqual(answer.content, [textBlock("found it")]);
+  const runs = (await relay.trace()).filter(({ kind }) => kind === "-p");
+  assert.match(runs[1]?.stdin ?? "", /Tool not available: WebFetch\./);
+  const later = await relay.post({ ...search, tools: FOUND_TOOLS,
+    messages: [...search.messages, { role: "assistant", content: answer.content }, user("later")] });
+  assert.deepEqual((await messageOf(later)).content, [textBlock("later reply")]);
+  assert.deepEqual(runsOf(relay), [undefined, CHAT_ID, undefined]);
+});
+
+test("permits the same request again if the new chat after a tool search fails", async (t) => {
+  const relay = await fixture(t, { runs: { find: runCall("ToolSearch"), [FOUND_LINE]: { events: [init], exit: 1 } } });
+  const found = { ...await searchTurn(relay, "WebFetch"), tools: FOUND_TOOLS };
+  await runFailed(await relay.post(found));
+  await relay.setScenario({ runs: { [FOUND_LINE]: success("found it", SECOND_CHAT) } });
+  assert.deepEqual((await messageOf(await relay.post(found))).content, [textBlock("found it")]);
+  assert.equal((await relay.workspaces()).length, 1);
+});
+
+test("refuses a new tool that no search found, or a missing result, before any start", async (t) => {
+  const relay = await fixture(t, { runs: { find: runCall("ToolSearch") } });
+  const search = await searchTurn(relay, "WebFetch");
+  const starts = relay.forms.length;
+  const changed = await relay.post({ ...search, tools: [...FOUND_TOOLS, { name: "Other", input_schema: { type: "object" } }] });
+  await issue(changed, 400, "invalid_request_error", "The tool list changed since the last Cursor turn. Start a new session, or use /compact.");
+  const [prompt, call] = search.messages;
+  const missing = { ...search, tools: FOUND_TOOLS, messages: [prompt, call, user([searchResult("toolu_other", "WebFetch")])] };
+  await issue(await relay.post(missing), 400, "invalid_request_error",
+    "The tool results do not match the pending Cursor tool calls. Start a new session, or use /compact.");
+  assert.equal(relay.forms.length, starts);
 });
