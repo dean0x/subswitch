@@ -28,7 +28,7 @@ export const CALLS = 6;
 export const TOKENS = 1024;
 export const LONG_TOKENS = 4096;
 /**
- * The client needs 5 requests for a compaction, and up to 7 if the model does not complete the summary at first.
+ * The client sends 4 requests for a compaction, and up to 6 if the model does not complete the summary. The script sends one more.
  * In the worst case, 5 replies have the full length: 1024 s at 20 tokens per second, plus the prompts and two loads of the model.
  */
 export const OVERFLOW = { relay: 8, tokens: LONG_TOKENS, ms: 1_500_000 } as const;
@@ -273,13 +273,20 @@ export async function getLocal(port: number, path: "/api/ps", signal: AbortSigna
   return parsed.success ? parsed.data.models : undefined;
 }
 
-const SummaryCut = z.object({ type: z.literal("system"), subtype: z.literal("status"), compact_result: z.literal("failed"),
-  compact_error: z.string().regex(/exceeded the \d{1,9} output token maximum/) });
-/** Read the events of the client. A summary that did not end within the token limit proves nothing about the route. */
+const CutText = z.string().regex(/exceeded the \d{1,9} output token maximum/);
+const Compacted = z.object({ type: z.literal("system"), subtype: z.literal("status"), compact_result: z.string() });
+const SummaryCut = Compacted.extend({ compact_result: z.literal("failed"), compact_error: CutText });
+const CutResult = z.object({ type: z.literal("result"), result: CutText });
+/**
+ * Read the events of the client. "passed" shows only that the client compacts, not that the session continues.
+ * "unproven" needs a summary that did not end within the token limit as the last compaction and as the cause in the last result.
+ */
 export function compactionOf(stdout: string): "passed" | "failed" | "unproven" {
   const events = stdout.split("\n").map(line => objectFromJson(line));
   if (events.some(event => event?.["type"] === "system" && event["subtype"] === "compact_boundary")) return "passed";
-  return events.some(event => SummaryCut.safeParse(event).success) ? "unproven" : "failed";
+  const cut = SummaryCut.safeParse(events.findLast(event => Compacted.safeParse(event).success)).success &&
+    CutResult.safeParse(events.findLast(event => event?.["type"] === "result")).success;
+  return cut ? "unproven" : "failed";
 }
 
 export const ollamaErrorCode = (raw: string) => {

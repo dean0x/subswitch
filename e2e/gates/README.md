@@ -190,8 +190,10 @@ It never binds or connects to port `11434`. It only checks the listener there be
 
 Each case permits at most six relay requests, six chats, and six tool calls. The `overflow` case permits eight relay requests.
 In that case, Claude Code continues a short session with a prompt that is larger than the context. It must then compact the session.
+The case does not show that the session continues after that, because the prompt alone is larger than the context.
 Each request permits at most 1,024 output tokens, or 4,096 in a tool case and in `overflow`.
-If the model does not complete the summary within that limit, the run fails with `summary_incomplete`. That result shows no fault of the route.
+If the model does not complete the summary within that limit, the run fails with `summary_incomplete`.
+That result does not prove a fault of the route, and it does not prove the compaction.
 Each case has a 300 s limit, or 1,500 s for `overflow`. The whole run has a 45 min limit, with no retries and no requests to Anthropic.
 
 Live mode refuses CI. It requires a terminal on stdin and stdout. Type the exact phrase that the command shows:

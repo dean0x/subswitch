@@ -282,20 +282,86 @@ it("stops before the first over-cap request or call", async () => {
   }
 });
 
+// Claude Code 2.1.355 sends these events.
+const CUT = "API Error: Claude's response exceeded the 4096 output token maximum. To configure this behavior, set the CLAUDE_CODE_MAX_OUTPUT_TOKENS environment variable.";
+const status = (fields: object) => ({ type: "system", subtype: "status", status: null, ...fields });
+const cut = status({ compact_result: "failed", compact_error: CUT });
+const ended = (result: string) => ({ type: "result", subtype: "success", is_error: true, result });
+const cutEnd = ended(`Prompt is too long · automatic compaction failed: ${CUT}`);
+const boundary = { type: "system", subtype: "compact_boundary" };
+const lines = (events: readonly unknown[]) => events.map(event => JSON.stringify(event)).join("\n");
+
 it("separates a summary that did not end from a client that does not compact", async () => {
   const { compactionOf } = await import(safetyPath);
-  const status = (fields: object) => ({ type: "system", subtype: "status", status: null, ...fields });
-  // Claude Code 2.1.355 sends these events.
-  const cut = status({ compact_result: "failed", compact_error: "API Error: Claude's response exceeded the 4096 output token maximum. To configure this behavior, set the CLAUDE_CODE_MAX_OUTPUT_TOKENS environment variable." });
+  const serverFault = status({ compact_result: "failed", compact_error: "API Error: 500 server_error" });
   const rows: readonly (readonly [string, readonly unknown[]])[] = [
-    ["passed", [status({ status: "compacting" }), status({ compact_result: "success" }), { type: "system", subtype: "compact_boundary" }]],
-    ["unproven", [status({ status: "compacting" }), cut]],
+    ["passed", [status({ status: "compacting" }), status({ compact_result: "success" }), boundary]],
+    ["passed", [cut, status({ compact_result: "success" }), boundary]],
+    ["unproven", [status({ status: "compacting" }), cut, cutEnd]],
+    ["unproven", [serverFault, cut, cutEnd]],
+    ["failed", [cut, serverFault, ended("Prompt is too long · automatic compaction failed: API Error: 500 server_error")]],
+    ["failed", [cut, serverFault, cutEnd]],
+    ["failed", [cut, ended("API Error: 502")]],
+    ["failed", [cut, cutEnd, ended("API Error: 502")]],
+    ["failed", [cut]],
     ["failed", [status({ compact_result: "failed", compact_error: "too_few_groups" })]],
     ["failed", [{ type: "result", subtype: "success", result: "compact_boundary: exceeded the 4096 output token maximum" }]],
     ["failed", [status({ compact_result: "success" })]],
     ["failed", []],
   ];
-  for (const [expected, events] of rows) assert.equal(compactionOf(events.map(event => JSON.stringify(event)).join("\n")), expected);
+  for (const [expected, events] of rows) assert.equal(compactionOf(lines(events)), expected);
+});
+
+describe("overflow with a simulated client", () => {
+  interface Start { readonly argv: readonly string[]; readonly tokens: number; readonly timeoutMs: number; send(body: object): Promise<{ status: number }> }
+  const after = (argv: readonly string[], flag: string) => argv[argv.indexOf(flag) + 1];
+  const SHORT = { messages: [{ role: "user", content: "short" }] };
+  /** The first start sends one request. The second start sends `sends` requests, and then gives `events`. */
+  const check = async (t: TestContext, events: readonly unknown[], sends = 0) => {
+    const { runCheck } = await import(mainPath);
+    const starts: Start[] = [];
+    const replies: number[] = [];
+    const report = await runCheck({ mode: "dry-run", evidenceRoot: await evidenceRoot(t) }, { fakeClient: async (start: Start) => {
+      starts.push(start);
+      const resumed = start.argv.includes("--resume");
+      for (let sent = 0; sent < (resumed ? sends : 1); sent++) {
+        // The first request of the second start has the long prompt. The relay refuses it.
+        const body = resumed && sent < 2 ? { messages: [{ role: "user", content: start.argv.at(-1) }] } : SHORT;
+        replies.push((await start.send({ ...body, max_tokens: start.tokens })).status);
+      }
+      return { code: resumed ? 1 : 0, signal: null, stdout: resumed ? lines(events) : "", stderr: "" };
+    } });
+    return { report, starts, replies, row: report?.cases.find((item: { name: string }) => item.name === "overflow") };
+  };
+
+  it("continues one session with a prompt larger than the context, within the limits of the case", async (t) => {
+    const { report, starts, replies, row } = await check(t, [status({ compact_result: "success" }), boundary], 6);
+    assert.deepEqual({ success: report?.success, failure: report?.failure }, { success: true, failure: undefined });
+    assert.deepEqual({ result: row?.result, compaction: row?.compaction, relay: row?.relay, chats: row?.chats },
+      { result: "passed", compaction: "passed", relay: 8, chats: 6 });
+    assert.deepEqual(replies, [200, 400, 400, 200, 200, 200, 200]);
+    assert.deepEqual(starts.map(({ tokens, timeoutMs }) => ({ tokens, timeoutMs })), Array(2).fill({ tokens: 4096, timeoutMs: 1_500_000 }));
+    const [first, second] = starts;
+    assert.ok(first && second);
+    assert.equal(after(second.argv, "--resume"), after(first.argv, "--session-id"));
+    assert.ok(starts.every(({ argv }) => !argv.includes("--no-session-persistence") && after(argv, "--output-format") === "stream-json"));
+    assert.ok((second.argv.at(-1)?.length ?? 0) / 4 > 65_536);
+  });
+
+  it("stops at the ninth relay request", async (t) => {
+    const { report, row } = await check(t, [boundary], 7);
+    assert.deepEqual({ failure: report?.failure, relay: row?.relay, result: row?.result }, { failure: "case_cap", relay: 8, result: "failed" });
+  });
+
+  for (const [name, events, expected] of [
+    ["a summary that did not end", [cut, cutEnd], { failure: "summary_incomplete", result: "unproven", compaction: "unproven" }],
+    ["a client that does not compact", [status({ compact_result: "failed", compact_error: "too_few_groups" })], { failure: "case_failed", result: "failed", compaction: "failed" }],
+    ["a different error after a summary that did not end", [cut, ended("API Error: 502")], { failure: "case_failed", result: "failed", compaction: "failed" }],
+  ] as const) it(`gives ${expected.failure} for ${name}`, async (t) => {
+    const { report, row } = await check(t, events);
+    assert.equal(report?.success, false);
+    assert.deepEqual({ failure: report?.failure, result: row?.result, compaction: row?.compaction }, expected);
+  });
 });
 
 it("refuses an extra native path before it reaches the fake server", async (t) => {

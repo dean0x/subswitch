@@ -22,7 +22,7 @@ import { ollamaChatChunk, ollamaChatChunkWithOptionalKeys, ollamaShowReply } fro
 import { answerAccepted, answerFit, anthropicStub, askLine, blocksOf, checkToolResults, claudeClientEnv, claudePrintArgs,
   close, createReadFixture, dryConfigEnv, freePorts, gatedMain, objectFromJson, prepareClientFolder, privateFolder,
   plainAbsolute, readRequestBody, textOf, type LiveArguments, type MainIO } from "./live-check-shared.js";
-import { nativeProcess } from "./native-process.js";
+import { nativeProcess, type NativeProcessResult } from "./native-process.js";
 import { pinnedBinary, pinnedPlan, pinnedSpawn, type ChildSpawn, type PinnedBinary } from "./ollama-live-binary.js";
 import { allowedAddress, BodyFacts, CALLS, captureBody, CASE_MS, clientProfile, compactionOf, COUNT, createLedger, directChat, FAILURES, gatedConnection,
   getLocal, HOST, listenerPids, LONG_TOKENS, MESSAGES, MODEL, ollamaErrorCode, OVERFLOW, permittedStore, portFree, readShow, readTags, REQUEST_BYTES,
@@ -40,6 +40,10 @@ interface LiveInputs { readonly modelStore: string; readonly binary: PinnedBinar
 type Args = LiveArguments & { readonly live?: LiveInputs };
 interface Ports { readonly port: number; readonly relayPort: number }
 type FakeFault = "anthropic" | "unknown_key" | "tool_cap";
+/** Only a dry run can use a simulated client. Its requests go through the same caps as the requests of the real client. */
+type FakeClient = (start: { readonly argv: readonly string[]; readonly tokens: number; readonly timeoutMs: number;
+  send(body: object): Promise<{ readonly status: number }> }) => Promise<NativeProcessResult>;
+interface Fakes { readonly fakeFault?: FakeFault; readonly fakeClient?: FakeClient; readonly ports?: Ports }
 const Results = z.enum(["passed", "failed", "not_covered", "unproven"]);
 const number = z.number().nonnegative();
 const Case = z.strictObject({ name: z.enum(["tool", "stream", "client", "cancel", "overflow", "second_model", "reload", "reuse", "reports", "stop"]),
@@ -234,7 +238,8 @@ const toolUsed = (body: Record<string, unknown> | undefined, name: string) => (b
   .find(block => block["type"] === "tool_use" && block["name"] === name && typeof block["id"] === "string");
 const loadRow = (rows: Awaited<ReturnType<typeof getLocal>>, name: string, digest: string) => rows?.find(row => row.name === name && row.digest === digest);
 
-async function exercise(args: Args, scratch: string, report: Report, ledger: Ledger, fault?: FakeFault, fixedPorts?: Ports) {
+async function exercise(args: Args, scratch: string, report: Report, ledger: Ledger,
+  { fakeFault: fault, fakeClient, ports: fixedPorts }: Fakes) {
   const dry = args.mode === "dry-run";
   const free = fixedPorts ?? await freePorts("port", "relayPort");
   const port = dry ? free.port : SCRATCH_PORT;
@@ -418,7 +423,7 @@ async function exercise(args: Args, scratch: string, report: Report, ledger: Led
       return { result: verdict(textFit(next.body, fixtureName) && textFit(last.body, fixtureName)) };
     }, { tokens: LONG_TOKENS });
     const client = async (b: OllamaHttpBudget, argv: readonly string[], tokens: number, timeoutMs: number) => {
-      if (dry) return undefined;
+      if (dry) return fakeClient?.({ argv, tokens, timeoutMs, send: body => through(b, { model: SMALL, ...body }) });
       return nativeProcess("/usr/bin/sandbox-exec", ["-p", clientProfile(relayPort, homedir()), "/usr/bin/env", "claude", ...argv], { cwd: folder.value,
         env: { PATH: env["PATH"], HOME: clientHome, CLAUDE_CONFIG_DIR: clientConfig, ...claudeClientEnv(tokens),
           ANTHROPIC_BASE_URL: `http://${HOST}:${relayPort}`, ANTHROPIC_AUTH_TOKEN: auth, ANTHROPIC_DEFAULT_HAIKU_MODEL: SMALL,
@@ -485,7 +490,7 @@ async function exercise(args: Args, scratch: string, report: Report, ledger: Led
       const tooLong = "word".repeat(fixed + 4);
       const incoming = await through(b, message(tooLong, `ollama:${row.key.canonicalName}`));
       const checkedRelay = incoming.status === 400 && incoming.relayCode === "prompt_too_long";
-      const child = compact && !dry ? await compactClient(b, tooLong) : undefined;
+      const child = compact ? await compactClient(b, tooLong) : undefined;
       const compaction = child ? compactionOf(child.stdout) : "not_covered";
       const directResult = verdict(native.result === "failed" && native.code === "prompt_too_long");
       const failed = !checkedRelay || compaction === "failed" || directResult === "failed";
@@ -539,7 +544,7 @@ async function exercise(args: Args, scratch: string, report: Report, ledger: Led
   }
 }
 
-export async function runCheck(args: Args, options: { fakeFault?: FakeFault; ports?: Ports; out?: (line: string) => void } = {}): Promise<Report | undefined> {
+export async function runCheck(args: Args, options: Fakes & { out?: (line: string) => void } = {}): Promise<Report | undefined> {
   const out = options.out ?? (() => {});
   const refuse = (code: string) => { out(JSON.stringify({ success: false, code })); return undefined; };
   if (!await privateFolder(args.evidenceRoot)) return refuse("evidence_root_invalid");
@@ -551,7 +556,7 @@ export async function runCheck(args: Args, options: { fakeFault?: FakeFault; por
   const start = performance.now();
   try {
     const scratch = await mkdtemp(join(await realpath(tmpdir()), "ollama-"));
-    await exercise(args, scratch, report, ledger, options.fakeFault, options.ports).finally(() => rm(scratch, { recursive: true, force: true }));
+    await exercise(args, scratch, report, ledger, options).finally(() => rm(scratch, { recursive: true, force: true }));
   } catch { ledger.fail("setup_failed"); }
   finally { for (const signal of SIGNALS) process.off(signal, signalled); }
   if (!ledger.failure && ledger.signal.aborted) ledger.fail("interrupted");
