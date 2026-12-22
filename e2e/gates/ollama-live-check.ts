@@ -24,9 +24,9 @@ import { answerAccepted, answerFit, anthropicStub, askLine, blocksOf, checkToolR
   plainAbsolute, readRequestBody, textOf, type LiveArguments, type MainIO } from "./live-check-shared.js";
 import { nativeProcess } from "./native-process.js";
 import { pinnedBinary, pinnedPlan, pinnedSpawn, type ChildSpawn, type PinnedBinary } from "./ollama-live-binary.js";
-import { allowedAddress, BodyFacts, CALLS, captureBody, CASE_MS, clientProfile, COUNT, createLedger, directChat, FAILURES, gatedConnection,
-  getLocal, HOST, listenerPids, MESSAGES, MODEL, ollamaErrorCode, OVERFLOW_RELAY, permittedStore, portFree, readShow, readTags, REQUEST_BYTES,
-  RUN_MS, SCRATCH_PORT, startChild, stopOwned, TOKENS, TOOL_TOKENS, trackChild, type Ledger } from "./ollama-live-safety.js";
+import { allowedAddress, BodyFacts, CALLS, captureBody, CASE_MS, clientProfile, compactionOf, COUNT, createLedger, directChat, FAILURES, gatedConnection,
+  getLocal, HOST, listenerPids, LONG_TOKENS, MESSAGES, MODEL, ollamaErrorCode, OVERFLOW, permittedStore, portFree, readShow, readTags, REQUEST_BYTES,
+  RUN_MS, SCRATCH_PORT, startChild, stopOwned, TOKENS, trackChild, type CaseLimits, type Ledger } from "./ollama-live-safety.js";
 
 const REPO = fileURLToPath(new URL("../../", import.meta.url));
 const SMALL = "claude-haiku-4-5-20251001";
@@ -34,7 +34,7 @@ const QUALIFIED = `ollama:${MODEL}`;
 const MIN_CONTEXT = 32_768;
 const IO_LIMIT = 1024 * 1024;
 const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
-export const LIVE_PHRASE = "start the Ollama live check: 6 requests, chats and tools per case, 8 requests for overflow, 1024 tokens or 4096 for tools, 300 seconds per case, 45 minutes total, zero retries, zero Anthropic sends";
+export const LIVE_PHRASE = "start the Ollama live check: 6 requests, chats and tools per case, 8 requests for overflow, 1024 tokens or 4096 for tools and overflow, 300 seconds per case or 1500 for overflow, 45 minutes total, zero retries, zero Anthropic sends";
 /** Only the live mode has these values. */
 interface LiveInputs { readonly modelStore: string; readonly binary: PinnedBinary }
 type Args = LiveArguments & { readonly live?: LiveInputs };
@@ -309,7 +309,7 @@ async function exercise(args: Args, scratch: string, report: Report, ledger: Led
     return portFree(port);
   };
   const config = loadConfig({ env: {}, homeDir: home, cwd: scratch, globalConfigPath: false, configPath: join(scratch, "relay.json"),
-    readFile: () => JSON.stringify({ port: relayPort, providers: { ollama: { enabled: true, address, requestTimeoutMs: CASE_MS },
+    readFile: () => JSON.stringify({ port: relayPort, providers: { ollama: { enabled: true, address, requestTimeoutMs: OVERFLOW.ms },
       zai: { enabled: false }, cursor: { enabled: false }, kimi: { enabled: false } },
       codexIngress: { enabled: false }, modelRedirects: { [SMALL]: { target: QUALIFIED, enabled: true } } }) });
   if (!config.ok) { ledger.fail("setup_failed"); return; }
@@ -323,10 +323,10 @@ async function exercise(args: Args, scratch: string, report: Report, ledger: Led
   const socket = join(scratch, "relay.sock");
   const admission = startAdmission(socket, ledger, auth, fixture.readOutput, report);
   const through = (budget: OllamaHttpBudget, body: unknown, cancel = false) => relayPost(relayPort, auth, budget, body, cancel);
-  const run = async (name: z.infer<typeof Case>["name"], task: (budget: OllamaHttpBudget) => Promise<Facts>, tool = false, relay = CALLS) => {
+  const run = async (name: z.infer<typeof Case>["name"], task: (budget: OllamaHttpBudget) => Promise<Facts>, limits: CaseLimits = {}) => {
     if (ledger.signal.aborted) return;
     const start = performance.now();
-    const { budget, counts } = ledger.begin(tool, relay);
+    const { budget, counts } = ledger.begin(limits);
     const facts = await task(budget).catch((): Facts => ({ result: "failed" }));
     if (budget.signal.aborted && !ledger.signal.aborted) ledger.fail("case_cap");
     report.cases.push({ name, ms: elapsed(start), ...counts, ...facts, result: ledger.signal.aborted ? "failed" : facts.result });
@@ -416,25 +416,25 @@ async function exercise(args: Args, scratch: string, report: Report, ledger: Led
       const next = await through(b, { ...body, messages: history });
       const last = await through(b, { ...body, messages: [...history, { role: "assistant", content: next.body?.["content"] }, user("Repeat the name.")] });
       return { result: verdict(textFit(next.body, fixtureName) && textFit(last.body, fixtureName)) };
-    }, true);
-    const client = async (b: OllamaHttpBudget, argv: readonly string[], tokens: number) => {
+    }, { tokens: LONG_TOKENS });
+    const client = async (b: OllamaHttpBudget, argv: readonly string[], tokens: number, timeoutMs: number) => {
       if (dry) return undefined;
       return nativeProcess("/usr/bin/sandbox-exec", ["-p", clientProfile(relayPort, homedir()), "/usr/bin/env", "claude", ...argv], { cwd: folder.value,
         env: { PATH: env["PATH"], HOME: clientHome, CLAUDE_CONFIG_DIR: clientConfig, ...claudeClientEnv(tokens),
           ANTHROPIC_BASE_URL: `http://${HOST}:${relayPort}`, ANTHROPIC_AUTH_TOKEN: auth, ANTHROPIC_DEFAULT_HAIKU_MODEL: SMALL,
           CLAUDE_CODE_MAX_RETRIES: "0" },
-        signal: b.signal, timeoutMs: CASE_MS, maxBytes: IO_LIMIT });
+        signal: b.signal, timeoutMs, maxBytes: IO_LIMIT });
     };
     const readClient = (b: OllamaHttpBudget) => client(b, [...claudePrintArgs({ tools: "Read", allowedTools: "Read(./package.json)", model: SMALL }),
-      "--session-id", randomUUID(), "--max-turns", "3", "--", "Use Read on ./package.json. Return the name from the file."], TOOL_TOKENS);
+      "--session-id", randomUUID(), "--max-turns", "3", "--", "Use Read on ./package.json. Return the name from the file."], LONG_TOKENS, CASE_MS);
     /** One prompt alone never compacts. So the client continues a short session with a prompt that the relay refuses. */
     const compactClient = async (b: OllamaHttpBudget, tooLong: string) => {
       const session = randomUUID();
       // The session files stay in the scratch home.
       const args = claudePrintArgs({ tools: "", allowedTools: "", model: SMALL }).filter(arg => arg !== "--no-session-persistence");
       args.splice(args.length - 1, 1, "stream-json", "--verbose", "--max-turns", "4");
-      const first = await client(b, [...args, "--session-id", session, "--", ASK], TOKENS);
-      return first?.code !== 0 || first.failure ? first : client(b, [...args, "--resume", session, "--", tooLong], TOKENS);
+      const first = await client(b, [...args, "--session-id", session, "--", ASK], OVERFLOW.tokens, OVERFLOW.ms);
+      return first?.code !== 0 || first.failure ? first : client(b, [...args, "--resume", session, "--", tooLong], OVERFLOW.tokens, OVERFLOW.ms);
     };
     await run("client", async b => {
       admission.capture(true);
@@ -466,10 +466,10 @@ async function exercise(args: Args, scratch: string, report: Report, ledger: Led
         const result = body?.["result"];
         const { estimate, toolEstimate, readResult } = admission.facts();
         return { result: verdict((ledger.counts?.chats ?? 0) > beforeChats && child?.code === 0 && !child.failure && readResult && typeof result === "string" &&
-          answerAccepted(answerFit(result, fixtureName)) && promptTokens !== undefined && promptTokens + TOOL_TOKENS <= MIN_CONTEXT &&
-          estimate + TOOL_TOKENS <= MIN_CONTEXT), promptTokens, toolTokensEstimate: toolEstimate, byteTokenEstimate: estimate };
+          answerAccepted(answerFit(result, fixtureName)) && promptTokens !== undefined && promptTokens + LONG_TOKENS <= MIN_CONTEXT &&
+          estimate + LONG_TOKENS <= MIN_CONTEXT), promptTokens, toolTokensEstimate: toolEstimate, byteTokenEstimate: estimate };
       } finally { admission.capture(false); }
-    }, true);
+    }, { tokens: LONG_TOKENS });
     await run("cancel", async b => {
       if (dry) return { result: "unproven" };
       const beforeLog = log();
@@ -486,12 +486,14 @@ async function exercise(args: Args, scratch: string, report: Report, ledger: Led
       const incoming = await through(b, message(tooLong, `ollama:${row.key.canonicalName}`));
       const checkedRelay = incoming.status === 400 && incoming.relayCode === "prompt_too_long";
       const child = compact && !dry ? await compactClient(b, tooLong) : undefined;
-      const compaction = child ? verdict(child.stdout.split("\n").some(line => objectFromJson(line)?.["subtype"] === "compact_boundary")) : "not_covered";
+      const compaction = child ? compactionOf(child.stdout) : "not_covered";
       const directResult = verdict(native.result === "failed" && native.code === "prompt_too_long");
-      return { ...classify(incoming), result: !checkedRelay || compaction === "failed" ? "failed" : directResult,
+      const failed = !checkedRelay || compaction === "failed" || directResult === "failed";
+      const settled = compaction === "unproven" ? "unproven" : "passed";
+      return { ...classify(incoming), result: failed ? "failed" : settled,
         direct: directResult, relayOverflow: verdict(checkedRelay), compaction };
     };
-    await run("overflow", b => overflow(b, primary, checked.fixed, true), false, OVERFLOW_RELAY);
+    await run("overflow", b => overflow(b, primary, checked.fixed, true), OVERFLOW);
     await run("second_model", async b => {
       for (const row of rows) {
         if (b.signal.aborted || row.kind !== "show" || row.key.canonicalName === MODEL) continue;
@@ -520,7 +522,9 @@ async function exercise(args: Args, scratch: string, report: Report, ledger: Led
     });
     const required = dry ? ["tool", "stream", "client", "overflow", "reload", "second_model", "reuse"] :
       ["tool", "stream", "client", "cancel", "overflow", "reload", "reports", "stop"];
-    if (report.cases.some(row => row.result === "failed" || (required.includes(row.name) && row.result !== "passed"))) ledger.fail("case_failed");
+    const unmet = report.cases.filter(row => row.result === "failed" || (required.includes(row.name) && row.result !== "passed"));
+    const summaryOnly = unmet.every(row => row.result === "unproven" && row.compaction === "unproven");
+    if (unmet.length > 0) ledger.fail(summaryOnly ? "summary_incomplete" : "case_failed");
   } finally {
     if (admission.server.listening) await close(admission.server);
     if (relay.listening) await close(relay);

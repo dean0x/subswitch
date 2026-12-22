@@ -263,22 +263,39 @@ for (const busy of ["port", "relayPort"] as const) it(`stops the live check befo
 });
 
 it("stops before the first over-cap request or call", async () => {
-  const { createLedger, OVERFLOW_RELAY } = await import(safetyPath);
-  for (const [kind, relay, max] of [["relay", undefined, 6], ["chats", undefined, 6], ["tools", undefined, 6],
-    ["relay", OVERFLOW_RELAY, 8], ["chats", OVERFLOW_RELAY, 6], ["tools", OVERFLOW_RELAY, 6]] as const) {
+  const { createLedger, LONG_TOKENS, OVERFLOW } = await import(safetyPath);
+  for (const [kind, limits, max] of [["relay", {}, 6], ["chats", {}, 6], ["tools", {}, 6],
+    ["relay", OVERFLOW, 8], ["chats", OVERFLOW, 6], ["tools", OVERFLOW, 6]] as const) {
     const ledger = createLedger(budget().signal);
-    ledger.begin(false, relay);
+    ledger.begin(limits);
     const sent = Array.from({ length: 10 }, () => ledger.admit(kind, 1024)).filter(Boolean);
     assert.equal(sent.length, max);
     assert.equal(ledger.failure, "case_cap");
   }
-  for (const [tool, max] of [[false, 1024], [true, 4096]] as const) {
+  for (const [limits, max, ms] of [[{}, 1024, 300_000], [{ tokens: LONG_TOKENS }, 4096, 300_000], [OVERFLOW, 4096, 1_500_000]] as const) {
     const ledger = createLedger(budget().signal);
-    ledger.begin(tool);
+    const left = ledger.begin(limits).budget.deadline - Date.now();
+    assert.ok(left > ms - 5000 && left <= ms);
     assert.equal(ledger.admit("relay", max), true);
     assert.equal(ledger.admit("relay", max + 1), false);
     assert.equal(ledger.admit("relay", 1), false);
   }
+});
+
+it("separates a summary that did not end from a client that does not compact", async () => {
+  const { compactionOf } = await import(safetyPath);
+  const status = (fields: object) => ({ type: "system", subtype: "status", status: null, ...fields });
+  // Claude Code 2.1.355 sends these events.
+  const cut = status({ compact_result: "failed", compact_error: "API Error: Claude's response exceeded the 4096 output token maximum. To configure this behavior, set the CLAUDE_CODE_MAX_OUTPUT_TOKENS environment variable." });
+  const rows: readonly (readonly [string, readonly unknown[]])[] = [
+    ["passed", [status({ status: "compacting" }), status({ compact_result: "success" }), { type: "system", subtype: "compact_boundary" }]],
+    ["unproven", [status({ status: "compacting" }), cut]],
+    ["failed", [status({ compact_result: "failed", compact_error: "too_few_groups" })]],
+    ["failed", [{ type: "result", subtype: "success", result: "compact_boundary: exceeded the 4096 output token maximum" }]],
+    ["failed", [status({ compact_result: "success" })]],
+    ["failed", []],
+  ];
+  for (const [expected, events] of rows) assert.equal(compactionOf(events.map(event => JSON.stringify(event)).join("\n")), expected);
 });
 
 it("refuses an extra native path before it reaches the fake server", async (t) => {

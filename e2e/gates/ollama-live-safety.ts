@@ -25,15 +25,19 @@ export const HOST = "127.0.0.1";
 export const CASE_MS = 300_000;
 export const RUN_MS = 2_700_000;
 export const CALLS = 6;
-/** The client needs 5 requests for a compaction, and up to 7 if the model does not complete the summary. */
-export const OVERFLOW_RELAY = 8;
 export const TOKENS = 1024;
-export const TOOL_TOKENS = 4096;
+export const LONG_TOKENS = 4096;
+/**
+ * The client needs 5 requests for a compaction, and up to 7 if the model does not complete the summary at first.
+ * In the worst case, 5 replies have the full length: 1024 s at 20 tokens per second, plus the prompts and two loads of the model.
+ */
+export const OVERFLOW = { relay: 8, tokens: LONG_TOKENS, ms: 1_500_000 } as const;
+export interface CaseLimits { readonly relay?: number; readonly tokens?: number; readonly ms?: number }
 export const REQUEST_BYTES = 512 * 1024;
 export const MESSAGES = "/v1/messages";
 export const COUNT = `${MESSAGES}/count_tokens`;
 export const FAILURES = ["address_refused", "path_refused", "case_cap", "anthropic_send", "body_keys", "invalid_chunk",
-  "listener_unproven", "busy_port", "binary_refused", "setup_failed", "interrupted", "case_failed"] as const;
+  "listener_unproven", "busy_port", "binary_refused", "setup_failed", "interrupted", "summary_incomplete", "case_failed"] as const;
 type Failure = typeof FAILURES[number];
 type Call = "relay" | "chats" | "tools";
 
@@ -46,10 +50,10 @@ export function createLedger(stop: AbortSignal) {
   return {
     signal, fail, get failure() { return failure; }, get budget() { return active?.budget; }, get toolIds() { return active?.toolIds; },
     get counts() { return active?.counts; }, get tokens() { return active?.tokens ?? 0; },
-    begin(tool = false, relay = CALLS) {
-      const budget = { deadline: Date.now() + CASE_MS, signal: AbortSignal.any([signal, AbortSignal.timeout(CASE_MS)]) };
+    begin({ relay = CALLS, tokens = TOKENS, ms = CASE_MS }: CaseLimits = {}) {
+      const budget = { deadline: Date.now() + ms, signal: AbortSignal.any([signal, AbortSignal.timeout(ms)]) };
       const counts = { relay: 0, chats: 0, tools: 0 };
-      active = { budget, counts, relay, tokens: tool ? TOOL_TOKENS : TOKENS, toolIds: new Set() };
+      active = { budget, counts, relay, tokens, toolIds: new Set() };
       return { budget, counts };
     },
     admit(kind: Call, tokens = 0) {
@@ -267,6 +271,15 @@ export async function getLocal(port: number, path: "/api/ps", signal: AbortSigna
   });
   const parsed = Ps.safeParse(objectFromJson(text?.toString()));
   return parsed.success ? parsed.data.models : undefined;
+}
+
+const SummaryCut = z.object({ type: z.literal("system"), subtype: z.literal("status"), compact_result: z.literal("failed"),
+  compact_error: z.string().regex(/exceeded the \d{1,9} output token maximum/) });
+/** Read the events of the client. A summary that did not end within the token limit proves nothing about the route. */
+export function compactionOf(stdout: string): "passed" | "failed" | "unproven" {
+  const events = stdout.split("\n").map(line => objectFromJson(line));
+  if (events.some(event => event?.["type"] === "system" && event["subtype"] === "compact_boundary")) return "passed";
+  return events.some(event => SummaryCut.safeParse(event).success) ? "unproven" : "failed";
 }
 
 export const ollamaErrorCode = (raw: string) => {

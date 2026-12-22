@@ -190,12 +190,13 @@ It never binds or connects to port `11434`. It only checks the listener there be
 
 Each case permits at most six relay requests, six chats, and six tool calls. The `overflow` case permits eight relay requests.
 In that case, Claude Code continues a short session with a prompt that is larger than the context. It must then compact the session.
-Each request permits at most 1,024 output tokens, or 4,096 in a tool case.
-Each case has a 300 s limit. The whole run has a 45 min limit, with no retries and no requests to Anthropic.
+Each request permits at most 1,024 output tokens, or 4,096 in a tool case and in `overflow`.
+If the model does not complete the summary within that limit, the run fails with `summary_incomplete`. That result shows no fault of the route.
+Each case has a 300 s limit, or 1,500 s for `overflow`. The whole run has a 45 min limit, with no retries and no requests to Anthropic.
 
 Live mode refuses CI. It requires a terminal on stdin and stdout. Type the exact phrase that the command shows:
 
-> start the Ollama live check: 6 requests, chats and tools per case, 8 requests for overflow, 1024 tokens or 4096 for tools, 300 seconds per case, 45 minutes total, zero retries, zero Anthropic sends
+> start the Ollama live check: 6 requests, chats and tools per case, 8 requests for overflow, 1024 tokens or 4096 for tools and overflow, 300 seconds per case or 1500 for overflow, 45 minutes total, zero retries, zero Anthropic sends
 
 The command writes `report.json` in a new folder under the evidence root.
 No live run with a real Ollama server has taken place yet.
