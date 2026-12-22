@@ -22,7 +22,7 @@ const refuseOutbound = `data:text/javascript,${encodeURIComponent(`
 const launch = async (t: TestContext, gemini?: Readonly<Record<string, unknown>>): Promise<RelayChild> => {
   const relay = await startRelayChild({
     config: {
-      ...(gemini === undefined ? {} : { providers: { gemini } }),
+      providers: { ollama: { enabled: false }, ...(gemini === undefined ? {} : { gemini }) },
       anthropic: { baseUrl: "http://127.0.0.1:9" },
       limits: { maxBufferedBodyBytes: 256 },
     },
