@@ -366,14 +366,14 @@ const serveLaunches = (source: string): string[] => [...source.matchAll(CLI_CHIL
     /^\s*(?:$|["'`]-)|(?:^|,)\s*(["'`])serve\1\s*(?:,|$)/.test(args))
   .map(([call]) => call);
 
-// These exact calls in cli.test.ts fail port validation before bind. Each entry permits one call.
+// These exact calls in cli-serve.test.ts fail port validation before bind. Each entry permits one call.
 const CLI_PORT_VALIDATION_CALLS = [
   'runCli(["serve", "--port", "abc"])', // Reject a non-numeric port.
   'runCli(["serve", "--port", "abc"])', // Check that the rejection has no ready banner.
   'runCli(["serve", "--port", "99999"])', // Reject a port above 65535.
 ];
 const unexpectedServeLaunches = (file: string, source: string): string[] => {
-  const allowed = file === "integration/cli.test.ts" ? [...CLI_PORT_VALIDATION_CALLS] : [];
+  const allowed = file === "integration/cli-serve.test.ts" ? [...CLI_PORT_VALIDATION_CALLS] : [];
   return serveLaunches(source).filter((call) => {
     const index = allowed.indexOf(call);
     if (index < 0) return true;
@@ -406,7 +406,7 @@ describe("source-text guards: relay lifecycle", () => {
   for (const args of ['["serve"]', '[]', '["--verbose"]']) {
     it(`G7 positive control: detects runCli(${args})`, () => {
       const call = `runCli(${args})`;
-      assert.deepEqual(unexpectedServeLaunches("integration/cli.test.ts", call), [call]);
+      assert.deepEqual(unexpectedServeLaunches("integration/cli-serve.test.ts", call), [call]);
     });
   }
 
@@ -564,6 +564,37 @@ it("Cursor flag control catches all three forbidden flag literals", () => {
   for (const flag of ["--force", "--yolo", "--approve-mcps"]) {
     assert.equal(forbiddenCursorFlag(`args.push(${JSON.stringify(flag)})`), true, flag);
   }
+});
+
+/** Each src file that a program loads from its entry file. Type-only imports load nothing. */
+const loadedSourceFiles = (entry: string, read: (file: string) => string = readSrc): string[] => {
+  const loaded = new Set([entry]);
+  // A Set iterator also visits the files that this loop adds. Each file is added once.
+  for (const file of loaded) {
+    const source = read(file).replace(/^(?:import|export)\s+type\s[^;="']*\bfrom\s*(["'])[^"']+\1/gm, "");
+    for (const [, , name = ""] of source.matchAll(MODULE_LITERAL_IMPORT)) {
+      if (name.startsWith(".")) loaded.add(join(dirname(file), name).replace(/\.js$/, ".ts"));
+      else assert.ok(isBuiltin(name), `${file} loads the package ${name}`);
+    }
+  }
+  return [...loaded].sort();
+};
+
+// The probe deadline includes the start of the reader worker, so the worker must load few files.
+it("the doctor file reader worker loads only the bounded file read", () => {
+  assert.deepEqual(loadedSourceFiles("doctor-file-read.ts"), ["bounded-file.ts", "doctor-file-read.ts", "result.ts"]);
+});
+
+it("worker load control catches direct, indirect and package loads but not type imports", () => {
+  const files: Readonly<Record<string, string>> = { "leaf.ts": "", "config.ts": "", "middle.ts": 'export { x } from "./config.js";' };
+  const loads = (source: string) => loadedSourceFiles("entry.ts", (file) => file === "entry.ts" ? source : files[file] ?? assert.fail(file));
+  for (const sample of ['import { x } from "./config.js";', 'import {\n  x,\n} from "./config.js";', 'const x = await import("./config.js");',
+    'import { x } from "./middle.js";', 'import "./config.js";', 'import { type X, y } from "./config.js";',
+    'import type { X } from "./leaf.js"\nimport { y } from "./config.js"']) {
+    assert.ok(loads(sample).includes("config.ts"), sample);
+  }
+  assert.deepEqual(loads('import type {\n  X,\n} from "./config.js";\nimport { y } from "./leaf.js";'), ["entry.ts", "leaf.ts"]);
+  assert.throws(() => loads('import { z } from "zod";'), /entry\.ts loads the package zod/);
 });
 
 const AGY_RUNNER_FILE = "agy-runner.ts";

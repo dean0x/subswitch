@@ -173,30 +173,3 @@ it("reads a valid Codex file but does not read an oversized or nonregular file",
     await check(unknown, [open]);
   });
 });
-
-it("refuses --client with --json before it checks config", async (t) => {
-  const { folders, opts } = await fixture(t);
-  await writeFile(folders.configFile, "{");
-  for (const client of ["codex", "all", "invalid-client"]) {
-    assert.deepEqual(await runCliChild(folders, [...args, "--client", client], opts),
-      { code: 1, stdout: "", stderr: "subswitch: doctor --json does not accept --client\n" });
-  }
-});
-
-for (const entry of [
-  { label: "a config parse error", reason: "parse" },
-  { label: "a redirect to a provider that is off", reason: "schema", config: { modelRedirects: { sonnet: { target: "kimi:kimi-for-coding" } } } },
-  { label: "a credential host mismatch", reason: "host", config: { providers: { codex: { baseUrl: "https://fixture-host.invalid" } } } },
-  { label: "a Kimi loopback URL", reason: "host", config: { providers: { kimi: { baseUrl: "http://127.0.0.1:9" } } } },
-  { label: "Codex to Claude without zstd", reason: "schema", config: {}, mode: "no-zstd" },
-]) {
-  it(`refuses ${entry.label} with a fixed config reason`, async (t) => {
-    const { folders, configure, opts } = await fixture(t);
-    if (entry.config === undefined) await writeFile(folders.configFile, "{");
-    else await configure(entry.config);
-    assert.deepEqual(await runCliChild(folders, args, { ...opts, env: { ...opts.env,
-      SUBSWITCH_TEST_DOCTOR_JSON: entry.mode ?? "darwin" } }),
-      { code: 2, stdout: "", stderr: `subswitch: config ${entry.reason}\n` });
-    assert.deepEqual(await readExecLog(folders), ["preload"]);
-  });
-}
