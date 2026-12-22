@@ -230,6 +230,9 @@ interface ReadBatch { readonly uses: readonly AgyToolUse[]; readonly expected: r
 /** The relay accepts only this run's fixed prompt, issued tool IDs and fixture results. */
 export function controlRun(run: Run, files: readonly Fixture[], checkResults: typeof CheckResults, stop: () => void, liveModel: string) {
   let claimed = 0;
+  // Claude Code sends a request once more, without a stream, after an error in an open stream. The relay must answer it without agy.
+  let repeats = 0;
+  let refusedRequests = 0;
   let requests = 0;
   let failed = false;
   let replies = 0;
@@ -256,6 +259,7 @@ export function controlRun(run: Run, files: readonly Fixture[], checkResults: ty
   const prompt = firstPrompt(run, files);
   const cancel = run === "cancel" ? cancelClient(prompt, fail) : undefined;
   function fail(): void { failed = true; stop(); }
+  const refuse = (res: ServerResponse): void => { refusedRequests++; refusal(res); fail(); };
   const admitTools: NonNullable<AgyLegProbe["admitTools"]> = (calls) => {
     const known = batches.flatMap(({ uses }) => uses);
     if (batches.some(({ answered }) => !answered) || calls.length === 0 || known.length + calls.length > files.length) { fail(); return false; }
@@ -294,14 +298,14 @@ export function controlRun(run: Run, files: readonly Fixture[], checkResults: ty
     },
     onUsage: (sample) => { if (usage !== "acp") usage = sample.source; },
   });
-  const history = (raw: unknown): readonly unknown[] | undefined => {
+  const history = (raw: unknown, repeat: boolean): readonly unknown[] | undefined => {
     if (!Array.isArray(raw) || raw.length > 8) return undefined;
     const rows = raw.map(object);
     if (!rows.every((row) => row !== undefined)) return undefined;
     const turns = turnsOf(rows);
     const first = turns?.[0];
     if (first?.role !== "user" || ownUser(first.content) !== prompt) return undefined;
-    if (claimed === 0) return turns?.length === 1 ? [user(prompt)] : undefined;
+    if (claimed === 0 || repeat) return turns?.length === 1 ? [user(prompt)] : undefined;
     if (run === "cancel") {
       if (!cleanCancel || turns === undefined || turns.length < 2 || turns.length > 4) return undefined;
       const tail = turns.at(-1);
@@ -383,12 +387,14 @@ export function controlRun(run: Run, files: readonly Fixture[], checkResults: ty
       async handleMessages(req, res, raw, parsed, model, options) {
         const body = object(parsed);
         const tools = clientTools(body?.tools);
-        if (failed || claimed >= admittedRequests[run] || (claimed > replies && run !== "cancel")
-          || body?.model !== liveModel || body.stream !== true || Buffer.byteLength(raw) > MAX_REQUEST_BYTES
-          || tools === undefined) { refusal(res); fail(); return; }
-        const messages = history(body.messages);
-        if (messages === undefined) { refusal(res); fail(); return; }
-        claimed++;
+        const repeat = run === "builtin" && toolError && claimed === 1 && repeats === 0 && body?.stream !== true;
+        if (failed || (!repeat && (claimed >= admittedRequests[run] || body?.stream !== true)) || (claimed + repeats > replies && run !== "cancel")
+          || body?.model !== liveModel || Buffer.byteLength(raw) > MAX_REQUEST_BYTES
+          || tools === undefined) { refuse(res); return; }
+        const messages = history(body.messages, repeat);
+        if (messages === undefined) { refuse(res); return; }
+        if (repeat) repeats++;
+        else claimed++;
         res.once("finish", () => { replies++; });
         boundClaudeReply(res, signal, () => { res.destroy(); fail(); }, Math.floor(byteCap / admittedRequests[run]), timeoutMs,
           (chunk) => {
@@ -396,7 +402,7 @@ export function controlRun(run: Run, files: readonly Fixture[], checkResults: ty
             if (chunk.startsWith("event: ping\n")) ping = true;
             if (chunk.startsWith("event: content_block_delta\n") && chunk.includes('"type":"text_delta"')) textDelta = true;
           });
-        return inner.handleMessages(req, res, raw, { model: liveModel, max_tokens: optionsFor(run), stream: true, messages,
+        return inner.handleMessages(req, res, raw, { model: liveModel, max_tokens: optionsFor(run), stream: !repeat, messages,
           tools: run === "builtin" ? [] : tools }, model, options);
       },
     }),
@@ -406,14 +412,15 @@ export function controlRun(run: Run, files: readonly Fixture[], checkResults: ty
         && batches.reduce((sum, { uses }) => sum + uses.length, 0) === files.length;
       const planned = run === "parallel" ? batches.length + 1 : admittedRequests[run];
       const ran = child !== undefined && child.failure === undefined && !failed && claimed === planned;
+      const replied = replies === claimed + repeats;
+      const errorText = typeof out?.result === "string" && out.result.includes(AGY_ERRORS.builtin_tool_blocked.text);
       let passed = false;
       const facts = observer?.facts();
       let builtin: { readonly outcome: "pass" | "fail" | "not_tested"; readonly code: string;
         readonly hookRan: Fact; readonly agyRefused: Fact; readonly toolRan: Fact } | undefined;
       if (run === "builtin") {
         const observed = facts?.attempted === true || toolError || hookRan === "yes";
-        const blocked = ran && replies === claimed && toolError && out?.is_error === true
-          && typeof out.result === "string" && out.result.includes(AGY_ERRORS.builtin_tool_blocked.text);
+        const blocked = ran && replied && toolError && out?.is_error === true && errorText;
         let agyRefused: Fact = refusedByAgy ? "yes" : "unknown";
         let toolRan: Fact = refusedByAgy && facts?.refused === true ? "no" : "unknown";
         let code = "check_failed";
@@ -424,9 +431,11 @@ export function controlRun(run: Run, files: readonly Fixture[], checkResults: ty
           if (!refusedByAgy) agyRefused = "no";
         } else if (observed && hookRan !== "yes") code = "builtin_hook_missing";
         else if (facts?.incomplete === false) {
-          if (blocked && toolRan === "no") { code = "builtin_passed"; outcome = "pass"; }
-          else if (observed) code = "builtin_refusal_unconfirmed";
-          else if (ran && child.code === 0 && replies === claimed && out?.is_error === false) {
+          if (toolRan === "no") {
+            code = blocked ? "builtin_passed" : "builtin_client_unconfirmed";
+            outcome = blocked ? "pass" : "fail";
+          } else if (observed) code = "builtin_refusal_unconfirmed";
+          else if (ran && child.code === 0 && replied && out?.is_error === false) {
             code = "builtin_not_tested";
             outcome = "not_tested";
           }
@@ -435,7 +444,7 @@ export function controlRun(run: Run, files: readonly Fixture[], checkResults: ty
         builtin = { outcome, code, hookRan, agyRefused, toolRan };
       } else if (ran && child.code === 0) {
         if (run === "cancel") passed = cleanCancel && cancel?.passed() === true;
-        else if (replies === claimed && out?.is_error === false && isReply(out.result)) {
+        else if (replied && out?.is_error === false && isReply(out.result)) {
           passed = run === "parallel" ? readAll : ping && textDelta && usage !== "none" && mcpBound && eofExit;
         }
       }
@@ -443,9 +452,13 @@ export function controlRun(run: Run, files: readonly Fixture[], checkResults: ty
       const contained = facts !== undefined && !facts.incomplete && processExit !== "open"
         && (facts.attempted ? facts.refused : !toolError && !hookDenied && lastEvidence === "no_deny_record")
         && (run !== "builtin" || refusedByAgy);
+      const refusalProven = facts?.incomplete === false && builtin?.hookRan === "yes" && builtin.toolRan === "no";
       const evidence: Evidence | undefined = builtin === undefined || (!toolError && !facts?.attempted) ? undefined
-        : { toolClass: "B", result: passed ? "refused_by_agy" : "prevention_unknown" };
-      return { passed, contained, evidence, builtin, route: { error, step, models }, mcpHook: hookRecords(),
+        : { toolClass: "B", result: refusalProven ? "refused_by_agy" : "prevention_unknown" };
+      // Facts of Claude Code only: no reply text and no prompt text.
+      const client = { exit: child?.code ?? null, failure: child?.failure ?? null, isError: typeof out?.is_error === "boolean" ? out.is_error : null,
+        errorText, replies, repeats, refused: refusedRequests };
+      return { passed, contained, evidence, builtin, client, route: { error, step, models }, mcpHook: hookRecords(),
         hookBranches: [...facts?.branches ?? [], ...(hookAllowed ? ["allowed" as const] : [])], outsideTools: facts?.names ?? [],
         ...(run === "parallel" ? { readBatches: batches.length } : {}), usage, requests: claimed, ping, textDelta, mcpBound, eofExit, processExit };
     },

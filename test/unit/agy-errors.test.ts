@@ -60,7 +60,7 @@ it("defines hard limits for the ACP, MCP, tool, and retry boundaries", () => {
 
 it("pins the fixed status, type and text for each limit error", () => {
   const rows = [
-    ["builtin_tool_blocked", 400, "invalid_request_error",
+    ["builtin_tool_blocked", 409, "invalid_request_error",
       "agy tried to use a tool of its own, outside the allowed set. Subswitch stopped the turn. Send a new message to continue."],
     ["start_timeout", 504, "api_error", "Subswitch timed out before agy was ready."],
     ["turn_timeout", 504, "api_error", "The agy turn reached its time limit."],

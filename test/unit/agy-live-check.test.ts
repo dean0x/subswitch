@@ -278,8 +278,11 @@ const searchCall = (status: "failed" | "completed", rawOutput: string): Actions 
   { kind: "update", update: { ...search, sessionUpdate: "tool_call_update", status, rawOutput } },
 ];
 
-interface LiveCase { readonly bind?: boolean; readonly models?: readonly string[]; readonly text?: (bridge: string) => Actions; readonly stuck?: boolean }
-function fakeLive(marker: boolean, actions: (bridge: string) => Actions, { bind = true, models, text = () => [textAction], stuck = false }: LiveCase = {}) {
+interface LiveCase { readonly bind?: boolean; readonly models?: readonly string[]; readonly text?: (bridge: string) => Actions; readonly stuck?: boolean;
+  /** The client requests after the first failed reply, by their stream value. */
+  readonly again?: readonly boolean[]; readonly silent?: boolean }
+function fakeLive(marker: boolean, actions: (bridge: string) => Actions,
+  { bind = true, models, text = () => [textAction], stuck = false, again = [], silent = false }: LiveCase = {}) {
   let promptSent = false;
   let turn: Actions = [];
   let starts = 0;
@@ -311,12 +314,16 @@ function fakeLive(marker: boolean, actions: (bridge: string) => Actions, { bind 
       } };
     },
     startClaude: async ({ model, address, session, prompt, signal }) => {
-      const response = await fetch(`http://127.0.0.1:${address.port}/v1/messages`, { method: "POST", signal, redirect: "error",
+      const post = (stream: boolean) => fetch(`http://127.0.0.1:${address.port}/v1/messages`, { method: "POST", signal, redirect: "error",
         headers: { authorization: `Bearer ${session.key}`, "content-type": "application/json" },
-        body: JSON.stringify({ model, stream: true, max_tokens: 128, messages: [{ role: "user", content: prompt }] }),
+        body: JSON.stringify({ model, stream, max_tokens: 128, messages: [{ role: "user", content: prompt }] }),
       });
-      const text = await response.text();
-      const blocked = text.includes(AGY_ERRORS.builtin_tool_blocked.text);
+      let response = await post(true);
+      let text = await response.text();
+      try {
+        if (starts === 1) for (const stream of again) { response = await post(stream); text = await response.text(); }
+      } catch { return { code: null, signal: "SIGTERM", failure: "cancelled", stdout: "", stderr: "" }; }
+      const blocked = !silent && text.includes(AGY_ERRORS.builtin_tool_blocked.text);
       const stdout = JSON.stringify({ is_error: blocked, result: blocked ? AGY_ERRORS.builtin_tool_blocked.text : "subswitch-ready" });
       return { code: response.ok && text.includes("subswitch-ready") ? 0 : 1, signal: null, stdout, stderr: "" };
     },
@@ -326,6 +333,8 @@ function fakeLive(marker: boolean, actions: (bridge: string) => Actions, { bind 
 const denial = (bridge: string, cause = ""): string =>
   `tool call denied by pre-tool hook: Subswitch refused this agy tool${cause} (bridge ${bridge}).`;
 const refused = (bridge: string): Actions => searchCall("failed", denial(bridge));
+/** A slow agy. The first ping opens the stream before the call. */
+const refusedLate = (bridge: string): Actions => [{ kind: "wait", ms: 250 }, ...refused(bridge)];
 const readFile = (status: "failed" | "completed", rawOutput: string): Actions => [
   { kind: "update", update: { toolCallId: "read-fixture", name: "read_file", sessionUpdate: "tool_call", status: "in_progress" } },
   { kind: "wait", ms: 50 },
@@ -411,6 +420,38 @@ for (const [label, text, stuck] of [
     assert.equal(result.counts.acp, 2);
   });
 }
+
+it("passes the built-in run when the client sends the request once more without a stream", async () => {
+  const result = await fakeLive(true, refusedLate, { again: [false] });
+  assert.partialDeepStrictEqual(result.reports[0], { passed: true, requests: 1, builtin: { code: "builtin_passed" },
+    client: { exit: 1, failure: null, isError: true, errorText: true, replies: 2, repeats: 1, refused: 0 } });
+  assert.deepEqual(result.counts, { acp: 3, version: 4, prompts: 3, refused: false });
+});
+
+for (const [label, live, client] of [
+  ["does not show the error", { silent: true }, { isError: false, errorText: false, replies: 1, repeats: 0, refused: 0 }],
+  ["sends the request again as a stream", { again: [true] }, { errorText: false, repeats: 0, refused: 1 }],
+  ["sends the request again two times", { again: [false, false] }, { errorText: false, repeats: 1, refused: 1 }],
+] satisfies readonly [string, LiveCase, object][]) {
+  it(`keeps the proof of the refusal when the client ${label}`, async () => {
+    const result = await fakeLive(true, refusedLate, live);
+    assert.equal(result.success, false);
+    assert.equal(result.code, "builtin_client_unconfirmed");
+    assert.partialDeepStrictEqual(result.reports[0], { passed: false, contained: true, client,
+      builtin: { outcome: "fail", hookRan: "yes", agyRefused: "yes", toolRan: "no" } });
+    assert.equal(preventionReport(result.evidence, "live").B, "proven");
+    assert.doesNotMatch(JSON.stringify(result), /word test/);
+  });
+}
+
+it("does not prove the prevention from a refusal without a hook record or with an unreadable frame", async () => {
+  for (const result of [await fakeLive(false, refused), await fakeLive(true, (bridge) => {
+    const [call, ...end] = refused(bridge);
+    return call === undefined ? [] : [call, ...raw("{"), ...end];
+  })]) {
+    assert.equal(preventionReport(result.evidence, "live").B, "not_proven");
+  }
+});
 
 it("starts the cancel run after an agy error when no tool was tried", async () => {
   const result = await fakeLive(true, refused, { text: () => [{ kind: "error" }] });
