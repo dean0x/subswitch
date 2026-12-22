@@ -413,6 +413,33 @@ test("resumes ordered tool results and reports late sibling names as not run", a
   assert.equal(relay.forms.filter(({ kind }) => kind === "mcp-enable").length, 1);
 });
 
+test("resumes two parallel tool calls when the second result comes first, and keeps the chat after that", async (t) => {
+  const relay = await fixture(t, { runs: {
+    pair: { events: [init, mcpStart("alpha"), mcpStart("beta")], hold: true },
+    after: success("resumed"),
+    last: success("continued"),
+  } });
+  const first = request("pair");
+  const response = await relay.post(first);
+  assert.equal(response.status, 200);
+  const message = await messageOf(response);
+  assert.deepEqual(message.content.map((block) => block.name), ["alpha", "beta"]);
+  const [alpha, beta] = message.content.map((block) =>
+    ({ type: "tool_result", tool_use_id: block.id, content: `result-${block.name}` }));
+  assert.ok(alpha !== undefined && beta !== undefined);
+  const second = [...first.messages, { role: "assistant", content: message.content }, user([beta, alpha, textBlock("after")])];
+  const resumed = await relay.post({ ...first, messages: second });
+  assert.equal(resumed.status, 200);
+  const reply = await messageOf(resumed);
+  assert.deepEqual(reply.content, [textBlock("resumed")]);
+  const continued = await relay.post({ ...first, messages: [...second, { role: "assistant", content: reply.content }, user("last")] });
+  assert.equal(continued.status, 200);
+  assert.deepEqual((await messageOf(continued)).content, [textBlock("continued")]);
+  const runs = (await relay.trace()).filter(({ kind }) => kind === "-p");
+  assert.equal(runs.length, 3);
+  assert.deepEqual(runs[1]?.stdin.split("\n").slice(0, 2).map((line) => JSON.parse(line)), [alpha, beta]);
+});
+
 test("passes a call that breaks the tool schema to the client unchanged and its error result back to the CLI", async (t) => {
   const relay = await fixture(t, { runs: {
     "bad-read": { events: [init, tool("mcpToolCall", "bad-read", mcp("Read", { path: "/fixture/package.json" }))], hold: true },
