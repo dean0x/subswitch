@@ -23,6 +23,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   The relay can start an installed Ollama for a chat, or to read its models if no saved list exists. It never installs Ollama or pulls a model.
   Subswitch does not start an Ollama from Homebrew on Apple silicon; start it yourself, then the route works.
   After the update, stop the old relay and start it again before you use an `ollama:` name. An old relay sends the request to Anthropic.
+  The route accepts the system messages and the tools on demand that Claude Code 2.1.355 sends.
   No live check has run yet. The `probe:ollama` dry run uses simulated replies.
 
 ### Removed

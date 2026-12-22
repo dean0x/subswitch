@@ -1250,6 +1250,9 @@ All timeout values are whole milliseconds.
   A projector change or a failed check can cause a reload even if the options match.
 - If a model does not fit in memory, Subswitch does not retry with a smaller context.
 - The route refuses server tools such as web search, forced tool choice, and documents.
+- Claude Code loads some tools only when it needs them. The model gets such a tool after a tool search finds it.
+  After Claude Code compacts the conversation, the model must search for the tool again.
+- Claude Code can put a system message in the conversation. The model gets its text as a reminder in a user message, at the same place.
   The client does not see the model's thinking.
 - On Linux, the relay refuses a system service that runs as another user.
   If many first chats start at once, a server process with a name other than `ollama` can fail the owner check. Retry.
