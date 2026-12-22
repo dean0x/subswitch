@@ -3,7 +3,8 @@ import {
   closeSync, fchmodSync, lstatSync, mkdirSync, openSync, realpathSync, renameSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
-import { loadConfig, MAX_CONFIG_BYTES, readBoundedRegularFile, userConfigPath, type BoundedFileReadError } from "./config.js";
+import { readBoundedRegularFile, type BoundedFileReadError } from "./bounded-file.js";
+import { loadConfig, MAX_CONFIG_BYTES, userConfigPath } from "./config.js";
 import { PortSchema } from "./init.js";
 import type { Logger } from "./logger.js";
 import { isOwnerControlledFile } from "./private-file.js";

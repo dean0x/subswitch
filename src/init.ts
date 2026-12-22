@@ -3,7 +3,8 @@ import { existsSync, lstatSync, mkdirSync } from "node:fs";
 import { dirname, join, parse, sep } from "node:path";
 import { z } from "zod";
 import { type Result, ok, err } from "./result.js";
-import { DEFAULT_PORT, DEFAULT_CODEX_AUTH_FILE, expandHome, detectLegacyConfigKeys, MAX_CONFIG_BYTES, readBoundedRegularFile, renderLegacyKeyEntry } from "./config.js";
+import { DEFAULT_PORT, DEFAULT_CODEX_AUTH_FILE, expandHome, detectLegacyConfigKeys, MAX_CONFIG_BYTES, renderLegacyKeyEntry } from "./config.js";
+import { readBoundedRegularFile } from "./bounded-file.js";
 import { isPlainObject } from "./plain-object.js";
 import { isOwnerControlledFile, stagePrivateWrite } from "./private-file.js";
 

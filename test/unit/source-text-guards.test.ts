@@ -566,6 +566,36 @@ it("Cursor flag control catches all three forbidden flag literals", () => {
   }
 });
 
+/** Each src file that a program loads from its entry file. Type-only imports load nothing. */
+const loadedSourceFiles = (entry: string, read: (file: string) => string = readSrc): string[] => {
+  const loaded = new Set([entry]);
+  // A Set iterator also visits the files that this loop adds. Each file is added once.
+  for (const file of loaded) {
+    const source = read(file).replace(/^(?:import|export)\s+type\s[^;]*;/gm, "");
+    for (const [, , name = ""] of source.matchAll(MODULE_LITERAL_IMPORT)) {
+      if (name.startsWith(".")) loaded.add(join(dirname(file), name).replace(/\.js$/, ".ts"));
+      else assert.ok(isBuiltin(name), `${file} loads the package ${name}`);
+    }
+  }
+  return [...loaded].sort();
+};
+
+// The probe deadline includes the start of the reader worker, so the worker must load few files.
+it("the doctor file reader worker loads only the bounded file read", () => {
+  assert.deepEqual(loadedSourceFiles("doctor-file-read.ts"), ["bounded-file.ts", "doctor-file-read.ts", "result.ts"]);
+});
+
+it("worker load control catches direct, indirect and package loads but not type imports", () => {
+  const files: Readonly<Record<string, string>> = { "leaf.ts": "", "config.ts": "", "middle.ts": 'export { x } from "./config.js";' };
+  const loads = (source: string) => loadedSourceFiles("entry.ts", (file) => file === "entry.ts" ? source : files[file] ?? assert.fail(file));
+  for (const sample of ['import { x } from "./config.js";', 'import {\n  x,\n} from "./config.js";', 'const x = await import("./config.js");',
+    'import { x } from "./middle.js";']) {
+    assert.ok(loads(sample).includes("config.ts"), sample);
+  }
+  assert.deepEqual(loads('import type {\n  X,\n} from "./config.js";\nimport { y } from "./leaf.js";'), ["entry.ts", "leaf.ts"]);
+  assert.throws(() => loads('import { z } from "zod";'), /entry\.ts loads the package zod/);
+});
+
 const AGY_RUNNER_FILE = "agy-runner.ts";
 const AGY_RUNNER_MAKER = /\bcreateAgyRunner\b/;
 const AGY_HOOK_ENTRY = "agy-deny-hook.ts";
