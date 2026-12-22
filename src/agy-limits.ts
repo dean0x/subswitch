@@ -5,8 +5,6 @@ const MIB = 1024 * KIB;
 export const AGY_FIXED_LIMITS = {
   maxToolResultBytes: MIB,
   maxToolInputBytes: 256 * KIB,
-  // Allow for six bytes per input byte after JSON escapes, plus the event fields.
-  maxHookInputBytes: 2 * MIB,
   maxHookEvidenceBytes: 64 * KIB,
   maxAcpLineBytes: MIB,
   maxAcpTurnBytes: 64 * MIB,

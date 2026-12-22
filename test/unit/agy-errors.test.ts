@@ -44,7 +44,6 @@ it("defines hard limits for the ACP, MCP, tool, and retry boundaries", () => {
   assert.deepEqual(AGY_FIXED_LIMITS, {
     maxToolResultBytes: 1_048_576,
     maxToolInputBytes: 262_144,
-    maxHookInputBytes: 2_097_152,
     maxHookEvidenceBytes: 65_536,
     maxAcpLineBytes: 1_048_576,
     maxAcpTurnBytes: 67_108_864,
