@@ -9,19 +9,20 @@ import { loadConfig, type LoadConfigResult } from "../../src/config.js";
 import { prepareConfigReload } from "../../src/config-reload.js";
 import { prepareCursorWorkspaces } from "../../src/cursor-workspace.js";
 import { noopLogger } from "../../src/logger.js";
+import type { OllamaRuntime } from "../../src/ollama-runtime.js";
 import type { ProviderHandler } from "../../src/provider-handler.js";
 import { createProviderLifecycle } from "../../src/provider-lifecycle.js";
 import { err, ok, type Result } from "../../src/result.js";
 import { createProxyServer, listenServer, liveAgyDoctorDeps } from "../../src/server.js";
 import { hookFileFs } from "../helpers/agy-hook-files.js";
-import { buildTestDeps } from "../helpers/server-deps.js";
+import { buildTestDeps, refusingProviderDeps } from "../helpers/server-deps.js";
 
 function value<T, E>(result: Result<T, E>): T {
   assert.ok(result.ok);
   return result.value;
 }
 
-function fixture() {
+function fixture(ollama?: Pick<OllamaRuntime, "apply" | "activate" | "close">) {
   const events: string[] = [];
   const upstream = {};
   const spec = (revision: number, deps = upstream) => ({
@@ -34,7 +35,7 @@ function fixture() {
   const lifecycle = createProviderLifecycle(ownedPort => ({
     ownedPort,
     close: async () => { events.push("close Cursor"); },
-  }));
+  }), undefined, ollama);
   const together = { config: {}, deps: upstream, create: (): ProviderHandler => ({
     handleMessages: async () => undefined, handleCountTokens: () => {},
   }) };
@@ -115,6 +116,24 @@ it("keeps Cursor outside the cap and defers a replacement until a retired instan
   for (const release of releases) release();
   assert.deepEqual(events.sort(), ["close Cursor", ...Array.from({ length: 34 }, (_, i) => `close ${i}`)].sort());
   assert.deepEqual(replace(33, true), err("deferred"));
+});
+
+it("does not apply Ollama off on a deferred replacement", async () => {
+  const runtime = value(refusingProviderDeps([]).ollama("127.0.0.1:20449"));
+  const { lifecycle, spec, together } = fixture(runtime);
+  const replace = (revision: number, enabled: boolean) => lifecycle.replace({ kimi: spec(revision), together }, false, false,
+    { enabled, startTimeoutMs: 30_000 });
+  const releases = Array.from({ length: 33 }, (_, revision) => value(replace(revision, true)).acquire());
+  assert.equal(runtime.enabled, true);
+  assert.deepEqual(replace(33, false), err("deferred"));
+  assert.equal(runtime.enabled, true);
+  releases[0]?.();
+  await setImmediate();
+  value(replace(33, false));
+  assert.equal(runtime.enabled, false);
+  await lifecycle.shutdown();
+  assert.deepEqual(runtime.activate(), err("closed"));
+  for (const release of releases) release();
 });
 
 function parsed(input: object): LoadConfigResult {

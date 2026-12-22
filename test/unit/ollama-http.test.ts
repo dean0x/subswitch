@@ -80,7 +80,7 @@ test("proves the actual endpoints before it writes any HTTP bytes", async (t) =>
         client: { host: peer.remoteAddress, port: peer.remotePort, family: 4 },
         server: { host: peer.localAddress, port: peer.localPort, family: 4 },
       });
-      assert.equal(ownerBudget.signal, signal);
+      assert.equal(ownerBudget.signal.aborted, false);
       assert.equal(ownerBudget.deadline, deadline);
       return err("listener_exposed");
     },
@@ -256,6 +256,23 @@ function pendingSocket(t: TestContext): Socket {
   return socket;
 }
 
+test("refuses invalid address and timer bounds without a connection", async () => {
+  const noConnect = { connect: () => assert.fail("An invalid input must not open a socket") };
+  assert.deepEqual(await probeOllama("127.1:20850", options(), noConnect), failure("invalid_address"));
+  const address = "127.0.0.1:20850";
+  for (const invalid of [{ ...options(), deadline: Infinity }, { ...options(), connectTimeoutMs: 0 },
+    { ...options(), connectTimeoutMs: 2_147_483_648 }]) {
+    assert.deepEqual(await probeOllama(address, invalid, noConnect), failure("request_invalid"));
+  }
+  assert.deepEqual(await probeOllama(address, { ...options(), deadline: Date.now() - 1 }, noConnect), failure("timeout"));
+});
+
+test("refuses an upgrade instead of passing an upgraded socket to the caller", async t => {
+  const server = await loopback(t, (_req, res) => res.writeHead(101, { Connection: "Upgrade", Upgrade: "fixture" }).end());
+  assert.deepEqual(await probeOllama(server.address, options(), allow), failure("bad_reply"));
+  await server.disconnected;
+});
+
 test("keeps definite connection refusal distinct from other connect failures", async (t) => {
   const socket = pendingSocket(t);
   const result = await withOllamaConnection("127.0.0.1:1", options(), (c) => c.readVersion(), {
@@ -286,11 +303,32 @@ for (const [code, connectCause] of [["ETIMEDOUT", "timeout"], ["EHOSTUNREACH", "
 test("stops a stalled connect at the TCP phase limit", async (t) => {
   const server = await loopback(t, (_req, res) => res.end("unexpected"));
   const socket = pendingSocket(t);
-  const result = await withOllamaConnection(server.address, { ...budget(500), connectTimeoutMs: 30 },
+  const result = await withOllamaConnection(server.address, { ...budget(5_000), connectTimeoutMs: 30 },
     (c) => c.readVersion(), { connect: () => socket });
   assert.deepEqual(result, err({ code: "unreachable", connectCause: "timeout" }));
   assert(socket.destroyed);
   assert.equal(server.sockets.length, 0);
+});
+
+test("cancels owner proof if the server closes the connection before any HTTP bytes", async (t) => {
+  const listener = createServer((_req, res) => res.end("unexpected"));
+  const accepted = once(listener, "connection");
+  const server = await listenLoopback(t, listener);
+  const started = deferred<AbortSignal>();
+  const pending = probeOllama(server.address, budget(5_000), {
+    async proveOwner(_peer, { signal }) {
+      started.release(signal);
+      if (!signal.aborted) await once(signal, "abort");
+      return err("owner_unverified");
+    },
+  });
+  const [signal] = await Promise.all([started.promise, accepted]);
+  const [socket] = server.sockets;
+  assert.ok(socket);
+  socket.destroy();
+  assert.deepEqual(await pending, failure("unreachable"));
+  assert.equal(signal.aborted, true);
+  assert.equal(server.bytes(), 0);
 });
 
 test("ends a stalled owner check within the caller deadline", async (t) => {
@@ -311,7 +349,7 @@ for (const path of ["/api/version", "/api/tags", "/api/show", "/api/chat"]) {
       if (req.url === path) res.writeHead(200).write('{"partial"');
       else res.end("{}");
     });
-    const result = await withOllamaConnection(server.address, budget(200), async (c) => {
+    const result = await withOllamaConnection(server.address, budget(1_500), async (c) => {
       for (const result of [() => c.readVersion(), () => c.readTags(), () => c.readShow("llama3:latest", "llamacpp")]) {
         const read = await result();
         if (!read.ok) return read;

@@ -43,6 +43,7 @@ export interface OllamaCheckedModel {
   readonly evidence: OllamaModelEvidence;
   readonly capabilities: OllamaShowCapabilities;
   readonly verdict: Routable | Blocked<OllamaNotRoutable>;
+  readonly showDigestMismatch?: true;
 }
 
 interface SkippedRow {
@@ -135,7 +136,9 @@ function projectTag(
 }
 
 /** An empty list is a success. Only rows with kind "show" enter the show work list. */
-export function parseOllamaTagsReply(body: string, address: string, serverVersion: string): Result<TagsDiscovery, DiscoveryFailure> {
+export function parseOllamaTagsReply(
+  body: string, address: string, serverVersion: string, canonicalName?: string,
+): Result<TagsDiscovery, DiscoveryFailure> {
   const reply = parseJsonReply(body, OLLAMA_TAGS_REPLY_BYTES);
   if (!reply.ok) return reply;
   const endpoint = parseOllamaAddress(address);
@@ -156,7 +159,10 @@ export function parseOllamaTagsReply(body: string, address: string, serverVersio
     if (model.ok) keys.add(ollamaLookupName(model.value));
     for (const key of keys) counts.set(key, (counts.get(key) ?? 0) + 1);
   }
-  const rows = tagsWithNames.map((tag) => projectTag(tag, counts, address, version.value, rules));
+  const lookup = canonicalName === undefined ? undefined : ollamaLookupName(canonicalName);
+  const wanted = lookup === undefined ? tagsWithNames : tagsWithNames.filter(({ name, model }) =>
+    (name.ok && ollamaLookupName(name.value) === lookup) || (model.ok && ollamaLookupName(model.value) === lookup));
+  const rows = wanted.map((tag) => projectTag(tag, counts, address, version.value, rules));
   const skippedNames = rows.filter((row) => row.kind === "skipped" && row.verdict.reason === "invalid_id").length;
   return ok({ rows, skippedNames });
 }
@@ -201,9 +207,16 @@ export function projectOllamaShowEvidence(work: OllamaShowWork, status: number, 
   const trained = metadataCount.safeParse(arch.data ? ownValue(show.data.model_info, `${arch.data}.context_length`) : undefined);
   const vision = metadataCount.safeParse(arch.data ? ownValue(show.data.model_info, `${arch.data}.vision.block_count`) : undefined);
   if (!trained.success || !vision.success) return withoutShowFacts(key, "unverified", runner);
-  return checked({
+  const model = checked({
     key, runner, locality: "local", hasUnverifiedKeys: false,
     hasTools: show.data.capabilities?.includes("tools") ?? false, trainedContext: trained.data,
     runnerKind: showRunnerKind(show.data, runner, arch.data, vision.data !== undefined),
   }, show.data.capabilities);
+  // Compare the selected manifest, or a digest for this runner when no selection is stated.
+  const manifests = show.data.manifests ?? [];
+  const selected = manifests.filter((manifest) => manifest.selected === true);
+  const applicable = selected.length > 0 ? selected : manifests.filter((manifest) =>
+    manifest.selected !== false && (!manifest.runner || manifest.runner === runner));
+  return applicable.some(({ digest }) => digest !== undefined && digest !== "" && digest.replace(/^sha256:/, "") !== key.digest)
+    ? { ...model, showDigestMismatch: true } : model;
 }

@@ -8,11 +8,12 @@ import type { Duplex } from "node:stream";
 import { abortable } from "./abortable.js";
 import { parseOllamaAddress } from "./ollama-address.js";
 import type { OllamaAddress } from "./ollama-address.js";
-import { OLLAMA_SHOW_REPLY_BYTES, OLLAMA_TAGS_REPLY_BYTES, OLLAMA_VERSION_REPLY_BYTES } from "./ollama-discovery.js";
+import { OLLAMA_SHOW_REPLY_BYTES, OLLAMA_TAGS_REPLY_BYTES, OLLAMA_VERSION_REPLY_BYTES,
+  parseOllamaTagsReply, parseOllamaVersionReply } from "./ollama-discovery.js";
 import { isOllamaCloudName, parseOllamaModelId } from "./ollama-models.js";
 import type { OllamaExplicitRunner } from "./ollama-models.js";
 import { proveOllamaOwner } from "./ollama-owner.js";
-import type { OllamaOwnerBudget, OllamaOwnerConnection } from "./ollama-owner.js";
+import type { OllamaOwnerBudget, OllamaOwnerConnection, ProveOllamaOwner } from "./ollama-owner.js";
 import { OLLAMA_LINE_BYTES, validateOllamaChunk } from "./ollama-stream.js";
 import type { OllamaStreamFailure } from "./ollama-stream.js";
 import { readBoundedBody } from "./provider-transport.js";
@@ -35,7 +36,7 @@ export interface OllamaHttpBudget extends OllamaOwnerBudget {
 }
 
 export interface OllamaHttpDeps {
-  readonly proveOwner?: typeof proveOllamaOwner;
+  readonly proveOwner?: ProveOllamaOwner;
   readonly connect?: (port: number, host: string) => Socket;
 }
 
@@ -126,7 +127,8 @@ function connectionScope(budget: OllamaHttpBudget, agent: SingleSocketAgent) {
     agent.socket?.destroy();
   }
   const timer = setTimeout(() => { timedOut = true; close(); }, budget.deadline - Date.now()).unref();
-  budget.signal.addEventListener("abort", close, { once: true });
+  if (budget.signal.aborted) close();
+  else budget.signal.addEventListener("abort", close, { once: true });
   const failure = (): OllamaHttpFailure | undefined => stopped(budget) ?? (timedOut ? { code: "timeout" } : undefined);
   return { signal, close, failure };
 }
@@ -144,15 +146,15 @@ interface Transport {
   readonly budget: OllamaHttpBudget;
   readonly agent: SingleSocketAgent;
   readonly scope: ConnectionScope;
-  readonly prove: typeof proveOllamaOwner;
+  readonly prove: ProveOllamaOwner;
 }
 
-async function proveSocket(transport: Transport, socket: Socket, signal: AbortSignal): Promise<HttpResult<void>> {
+async function proveSocket(transport: Transport, socket: Socket): Promise<HttpResult<void>> {
   const { address, budget, scope, prove } = transport;
   const endpoints = socketEndpoints(socket, address);
   if (!endpoints.ok) return endpoints;
   try {
-    const proven = await abortable(prove(endpoints.value, { deadline: budget.deadline, signal }), scope.signal);
+    const proven = await abortable(prove(endpoints.value, { deadline: budget.deadline, signal: scope.signal }), scope.signal);
     return proven.ok ? ok(undefined) : err({ code: proven.error });
   } catch {
     return err(scope.failure() ?? { code: "owner_unverified" });
@@ -209,8 +211,7 @@ function send(transport: Transport, call: HttpCall): Promise<HttpResult<Incoming
     outgoing.once("timeout", () => fail({ code: "unreachable", connectCause: "timeout" }));
     waitForConnect(outgoing, budget, (socket) => {
       connecting = false;
-      const signal = call.path === "/api/chat" ? scope.signal : budget.signal;
-      void proveSocket(transport, socket, signal).then((proof) => proof.ok ? write() : fail(proof.error));
+      void proveSocket(transport, socket).then((proof) => proof.ok ? write() : fail(proof.error));
     });
   });
 }
@@ -413,7 +414,12 @@ export function probeOllama(address: string, budget: OllamaHttpBudget, deps?: Ol
     const version = await connection.readVersion();
     if (!version.ok) return version;
     if (version.value.status !== 200) return err<OllamaHttpFailure>({ code: "bad_reply" });
+    const parsed = parseOllamaVersionReply(version.value.text);
+    if (!parsed.ok) return parsed.error === "too_old" ? err<OllamaHttpFailure | { readonly code: "too_old" }>({ code: "too_old" }) : badReply;
     const tags = await connection.readTags();
-    return tags.ok ? ok({ version: version.value, tags: tags.value }) : tags;
+    if (!tags.ok) return tags;
+    if (tags.value.status !== 200) return badReply;
+    const discovered = parseOllamaTagsReply(tags.value.text, address, parsed.value);
+    return discovered.ok ? ok({ version: parsed.value, ...discovered.value }) : badReply;
   }, deps);
 }

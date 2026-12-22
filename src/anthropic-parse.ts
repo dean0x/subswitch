@@ -1,23 +1,25 @@
 // Anthropic-side parsing helpers.
 // Imported by conversation-key.ts (which must not depend on the Codex Responses
 // translator) and by codex-request.ts (which needs it for instruction extraction).
-// No imports from the rest of the repo except the Anthropic wire-type.
+// The model checks use the Anthropic wire type and the Ollama name rules.
 
 import { StringDecoder } from "node:string_decoder";
 import { ModelPeekSchema, type AnthropicRequest } from "./anthropic-wire-types.js";
+import { ollamaModelNameKind } from "./ollama-models.js";
 
 // ---------------------------------------------------------------------------
 // Over-window model sniff
 // ---------------------------------------------------------------------------
 
 /**
- * How many bytes of a declared-oversize body to read before deciding a route.
- *
- * Fixed constant, NOT configurable: the sniff is a fallback for bodies the relay
- * cannot buffer in full, and its purpose is solely to peek the `"model"` key near
- * the start of the JSON object. 8 KiB is generous for any realistic model name.
+ * Fixed byte limit for the leading model sniff and the unread-model guard.
  */
 export const MODEL_SNIFF_BYTES = 8 * 1024;
+
+/** Check the raw prefix even if the model's quoted value is incomplete. */
+export const hasOllamaModelLiteral = (prefix: Buffer): boolean =>
+  prefix.toString("utf8", 0, MODEL_SNIFF_BYTES).split('"').slice(1)
+    .some(text => ollamaModelNameKind(text) !== undefined);
 
 /**
  * Anchored regex over the leading bytes of a request body.

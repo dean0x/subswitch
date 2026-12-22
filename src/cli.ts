@@ -9,7 +9,7 @@ import { createColors } from "picocolors";
 import { type Config, type LoadConfigResult, aliasesByProvider, directRequestable, enumerateDestinations, isRemovedProvider, loadConfig, providerState, resolveConfigCandidates, DEFAULT_PORT } from "./config.js";
 import { prepareConfigReload, type ConfigReloadSource, type PreparedConfigReload } from "./config-reload.js";
 import { cursorPolicy, formatServeProviderBanner, formatRedirectBanner, modelProviderRows, modelRedirectRows, serveTermsNotice } from "./cli-report.js";
-import { checkAgyLoginVersion, liveAgyDoctorDeps, liveApiKeyReaderDeps, liveCursorCommandDeps, liveDoctorJsonDeps, liveKimiStoreDeps, liveLoginKeychainDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
+import { checkAgyLoginVersion, liveAgyDoctorDeps, liveApiKeyReaderDeps, liveCursorCommandDeps, liveDoctorJsonDeps, liveKimiStoreDeps, liveLoginKeychainDeps, liveOllamaDoctorDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
 import { loginUsage, parseLogin, runLogin } from "./login.js";
 import { CURSOR_ERRORS } from "./cursor-errors.js";
 import { CURSOR_MODEL_QUALIFIER, cursorBilling, cursorBillingState } from "./cursor-models.js";
@@ -28,7 +28,12 @@ import {
   type InitFlags,
 } from "./init.js";
 import { MODEL_REGISTRY, formatModelsReport, buildModelRows, PROVIDER_IDS } from "./models.js";
-import { buildPickerCatalog } from "./models-catalog.js";
+import { buildPickerCatalog, routableOllamaModels } from "./models-catalog.js";
+import { formatOllamaAddress } from "./ollama-address.js";
+import { OLLAMA_ERRORS } from "./ollama-errors.js";
+import { detectOllamaInstall } from "./ollama-install.js";
+import { readOllamaSnapshot } from "./ollama-snapshot.js";
+import { subswitchStatePath } from "./routing/state-dir.js";
 import { resolveColorEnabled } from "./tty.js";
 import { SUBSWITCH_NAME, SUBSWITCH_VERSION } from "./version.js";
 import { claudeModelRows } from "./claude-models.js";
@@ -83,12 +88,12 @@ Commands:
   restart   Hand over the port to this version of subswitch
   service install     Install the macOS login service
   service uninstall   Remove the macOS login service
-  doctor    Check config, subscription auth, and network reachability
-            --json   Report local provider sign-in as JSON. Do not use with --client.
+  doctor    Check config, sign-in, network reachability, and local Ollama status
+            --json   Report provider sign-in and local Ollama status as JSON. Do not use with --client.
   init      Interactive setup — wires the selected client(s)
 ${loginUsage().map(line => `  ${line.slice("subswitch ".length)}`).join("\n")}
             Turn on a provider and set up its sign-in
-  models    Show effective alias table (registry × aliases)
+  models    Show model aliases and checked local Ollama models
             --json   Output model registry as JSON (no color, no TTY check)
             --schema-version 3 --client <client> --json   Common route discovery
             --schema-version 4 --json   Claude Code picker catalog
@@ -138,8 +143,8 @@ Examples:
   subswitch init                       # interactive setup
   subswitch init --yes                 # non-interactive with defaults
   subswitch init --dry-run             # preview what would be written
-  subswitch doctor                     # check config + auth health
-  subswitch models                     # show alias table (registry × aliases)
+  subswitch doctor                     # check config, sign-in, and provider status
+  subswitch models                     # show aliases and checked local Ollama models
 
 Environment:
   NO_COLOR      Disable color output (also respected as standard)
@@ -588,6 +593,7 @@ const serve = async (
     } else handover.stop(() => shutdown(signal, at));
   });
   if (stop !== undefined) return;
+  deps.activateOllama(published.ok);
   ready = true;
 
   deps.logger.log("info", "config_loaded", {
@@ -598,8 +604,9 @@ const serve = async (
   deps.logger.log("info", "listening", { path: `http://127.0.0.1:${effectiveConfig.port}` });
 
   // Human-readable ready banner.
+  const ollamaCount = routableOllamaModels(readModelsSnapshot(effectiveConfig, home)?.snapshot).length;
   errOut(`\nsubswitch ready — http://127.0.0.1:${effectiveConfig.port}`);
-  for (const id of PROVIDER_IDS) errOut(formatServeProviderBanner(effectiveConfig, id));
+  for (const id of PROVIDER_IDS) errOut(formatServeProviderBanner(effectiveConfig, id, ollamaCount));
   const terms = serveTermsNotice(effectiveConfig);
   if (terms !== undefined) errOut(terms);
   for (const entry of deps.modelRedirects.rules) errOut(formatRedirectBanner(entry));
@@ -658,6 +665,7 @@ const doctor = async (result: LoadConfigResult, client: Client): Promise<void> =
       togetherKeyReader: keyReaders.together,
       ...(directRequestable(result.config, "zai") ? { zaiKeyReader: keyReaders.zai } : {}),
       kimiStore: { openStore, now },
+      ollama: liveOllamaDoctorDeps(),
       cursorRunner: await prepareCursorCommand(result.config),
       agy: liveAgyDoctorDeps(result.config),
       httpGet: makeLiveHttpGet(),
@@ -676,8 +684,14 @@ const doctor = async (result: LoadConfigResult, client: Client): Promise<void> =
 };
 
 // ---------------------------------------------------------------------------
-// models — print effective alias table or JSON output
+// Print model aliases and local models, or a JSON report.
 // ---------------------------------------------------------------------------
+
+function readModelsSnapshot(config: Config, home = homedir()) {
+  if (!directRequestable(config, "ollama")) return undefined;
+  const address = formatOllamaAddress(config.providers.ollama.address);
+  return { address, snapshot: readOllamaSnapshot(subswitchStatePath(process.env, home), address) };
+}
 
 /**
  * Output model registry as machine-readable JSON.
@@ -706,7 +720,7 @@ const modelsJson = (result: LoadConfigResult, client: Client): void => {
     configFileFound: fileFound,
     // enumerateDestinations provides the single topology source shared with the health
     // endpoint — Anthropic (passthrough) first, then registered providers.  (ARCH-04)
-    providers: modelProviderRows(enumerateDestinations(config)).filter(({ id }) => id !== "zai"),
+    providers: modelProviderRows(enumerateDestinations(config)).filter(({ id }) => id !== "zai" && id !== "ollama"),
     models: rows,
     modelRedirects: modelRedirectRows(config),
     cursor: cursorPolicy(config),
@@ -791,6 +805,20 @@ const models = async (config: Config, client: Client): Promise<void> => {
   }
   out(formatServeProviderBanner(config, "agy"));
   out(await cursorModelsLine(config));
+  const local = readModelsSnapshot(config);
+  if (local !== undefined) {
+    const models = routableOllamaModels(local.snapshot);
+    for (const { name, numCtx } of models) out(`  ollama:${name}  (context ${numCtx})`);
+    if (models.length === 0) {
+      const hasSavedModels = local.snapshot.ok && local.snapshot.value.rows.length > 0;
+      if (!hasSavedModels && !detectOllamaInstall(local.address, liveOllamaDoctorDeps().binaryFs).ok) {
+        const { text, hint } = OLLAMA_ERRORS.not_installed;
+        out(`  ${text} ${hint}`);
+      } else {
+        out("  No checked Ollama models. The relay fills this list after it reads the local server.");
+      }
+    }
+  }
   // Any id with the together: prefix routes, so the vetted rows above are not the whole set.
   out(`  together:<model-id>  →  any Together AI model (pass-through; output cap ${config.providers.together.outputCap} tokens)`);
 };
@@ -995,7 +1023,11 @@ const main = async (): Promise<void> => {
       // JSON branch returns before resolveColorEnabled — FORCE_COLOR cannot bleed into JSON. [7b]
       if (command.json) {
         if (command.schemaVersion === 3) { out(JSON.stringify(routingDiscovery(configResult.value.config, command.client))); return; }
-        if (command.schemaVersion === 4) { out(JSON.stringify(buildPickerCatalog(configResult.value.config))); return; }
+        if (command.schemaVersion === 4) {
+          const { config } = configResult.value;
+          out(JSON.stringify(buildPickerCatalog(config, readModelsSnapshot(config)?.snapshot)));
+          return;
+        }
         modelsJson(configResult.value, command.client);
         return;
       }

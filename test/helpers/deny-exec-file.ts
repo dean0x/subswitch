@@ -79,6 +79,54 @@ for (const name of DENIED) {
     throw new Error(`${name} is disabled in this test process`);
   };
 }
+// Report commands must not inspect the host Ollama installation.
+const installFixture = process.env["SUBSWITCH_TEST_OLLAMA_INSTALL"];
+if (process.argv[2] === "doctor" || process.argv[2] === "models" || installFixture !== undefined) {
+  const fs: typeof import("node:fs") = createRequire(import.meta.url)("node:fs");
+  const realpath = fs.realpathSync.native;
+  const binary = "/usr/local/bin/ollama";
+  const candidates = new Set(["/Applications/Ollama.app", binary, "/opt/homebrew/bin/ollama"]);
+  Object.defineProperty(fs.realpathSync, "native", { value: (path: string, ...options: unknown[]) => {
+    if (candidates.has(path)) {
+      if (installFixture !== undefined) appendFileSync(log, `Ollama install check ${path}\n`);
+      if (installFixture === "present" && path === binary) return path;
+      throw Object.assign(new Error("No fixture Ollama install"), { code: "ENOENT" });
+    }
+    return Reflect.apply(realpath, fs, [path, ...options]);
+  } });
+  if (installFixture === "present") {
+    const { lstatSync, accessSync } = fs;
+    const parents = new Set(["/usr/local/bin", "/usr/local", "/usr", "/"]);
+    Object.defineProperty(fs, "lstatSync", { value: (path: string, ...options: unknown[]) => {
+      if (path === binary || parents.has(path)) {
+        return { uid: 0, mode: 0o755, isFile: () => path === binary,
+          isDirectory: () => parents.has(path), isSymbolicLink: () => false };
+      }
+      return Reflect.apply(lstatSync, fs, [path, ...options]);
+    } });
+    Object.defineProperty(fs, "accessSync", { value: (path: string, ...options: unknown[]) => {
+      if (path !== binary) Reflect.apply(accessSync, fs, [path, ...options]);
+    } });
+  }
+}
+// CLI tests must never open the default Ollama port. Tests that need Ollama name a fixture port.
+const net: typeof import("node:net") = createRequire(import.meta.url)("node:net");
+const connect = net.Socket.prototype.connect;
+const refusedPort = process.env["SUBSWITCH_TEST_OLLAMA_PORT_REFUSE"];
+const targetPort = (args: readonly unknown[]): unknown => {
+  const first = Array.isArray(args[0]) ? args[0][0] : args[0];
+  return typeof first === "object" && first !== null && "port" in first ? first.port : first;
+};
+const isDefaultOllamaPort = (port: unknown) => port === 11434 || port === "11434";
+net.Socket.prototype.connect = function (...args: unknown[]) {
+  const port = targetPort(args);
+  if (isDefaultOllamaPort(port)) throw new Error("The default Ollama port is disabled in tests");
+  if (refusedPort !== undefined && (port === refusedPort || port === Number(refusedPort))) {
+    appendFileSync(log, "network Ollama fixture\n");
+    throw new Error("The fixture Ollama port is disabled in this test process");
+  }
+  return Reflect.apply(connect, this, args);
+};
 // Doctor tests can exercise the macOS branch without a real TLS or Keychain call.
 if (process.env["SUBSWITCH_TEST_OFFLINE_DARWIN"] === "1") {
   Object.defineProperty(process, "platform", { value: "darwin" });
@@ -110,7 +158,12 @@ if (doctorJson !== undefined) {
     appendFileSync(log, `network ${call}\n`);
     throw new Error("Network calls are disabled in this test process");
   };
-  net.Socket.prototype.connect = () => denyNetwork("connect");
+  // The default Ollama port acts like a stopped server.
+  net.Socket.prototype.connect = (...args: unknown[]) => {
+    if (!isDefaultOllamaPort(targetPort(args))) return denyNetwork("connect");
+    appendFileSync(log, "network Ollama refused\n");
+    throw Object.assign(new Error("No fixture Ollama server"), { code: "ECONNREFUSED" });
+  };
   net.Server.prototype.listen = () => denyNetwork("listen");
   globalThis.fetch = async () => denyNetwork("fetch");
 }

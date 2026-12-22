@@ -1,4 +1,5 @@
-import { sniffLeadingModel } from "./anthropic-parse.js";
+import { MODEL_SNIFF_BYTES, sniffLeadingModel } from "./anthropic-parse.js";
+import { ollamaModelNameKind } from "./ollama-models.js";
 import type { ForwardedBody } from "./anthropic-passthrough.js";
 import type { RedirectTable } from "./model-redirect.js";
 import { COLON, COMMA, OBJECT_CLOSE, OBJECT_OPEN, skipSpace, stringEnd, valueEnd, type Span } from "./json-members.js";
@@ -21,7 +22,7 @@ const stringValue = (bytes: Buffer, start: number, end: number, maxLength: numbe
   }
 };
 
-/** Select a top-level model field in JSON that the request parser has already validated. */
+/** Select a complete top-level model field. Skip the contents of other fields. */
 const selectModelField = <T>(bytes: Buffer, select: (span: Span) => T | undefined): Result<T | undefined, "missing"> => {
   const open = skipSpace(bytes, 0);
   if (bytes[open] !== OBJECT_OPEN) return err("missing");
@@ -43,6 +44,14 @@ const selectModelField = <T>(bytes: Buffer, select: (span: Span) => T | undefine
     key = skipSpace(bytes, separator + 1);
   }
   return ok(undefined);
+};
+
+export const hasOllamaModelField = (prefix: Buffer): boolean => {
+  const match = selectModelField(prefix.subarray(0, MODEL_SNIFF_BYTES), ({ start, end }) => {
+    const model = stringValue(prefix, start, end, MODEL_SNIFF_BYTES);
+    return ollamaModelNameKind(model) === undefined ? undefined : true;
+  });
+  return match.ok && match.value === true;
 };
 
 const completeModel = (bytes: Buffer, source: string): Result<Span, ModelError> => {

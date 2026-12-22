@@ -28,6 +28,14 @@ export const OLLAMA_ERRORS = {
     status: 400, type: "invalid_request_error", event: "invalid_qualified",
     text: "Invalid model id after the ollama: qualifier.",
   },
+  invalid_qualifier: {
+    status: 400, type: "invalid_request_error", event: "invalid_qualified",
+    text: "Use ollama:<name> with a lower-case prefix and no leading space.",
+  },
+  unsupported_path: {
+    status: 400, type: "invalid_request_error",
+    text: "This path does not support ollama: models.",
+  },
   unread_model: {
     status: 400, type: "invalid_request_error", event: OLLAMA_EVENTS.unreadModel,
     text: "Subswitch could not read the model of this request, and the request names an ollama: model.",
@@ -44,8 +52,8 @@ export const OLLAMA_ERRORS = {
   },
   not_installed: {
     status: 400, type: "invalid_request_error", event: OLLAMA_EVENTS.notInstalled,
-    text: "Ollama is not installed on this machine.",
-    hint: "Install it from https://ollama.com/download, then pull a model with tool support.",
+    text: "Subswitch found no Ollama that it can start.",
+    hint: "Subswitch does not start an Ollama from Homebrew on Apple silicon; start it yourself, then the route works. To install Ollama, go to https://ollama.com/download.",
   },
   too_old: {
     status: 400, type: "invalid_request_error", event: OLLAMA_EVENTS.versionUnsupported,
@@ -69,6 +77,10 @@ export const OLLAMA_ERRORS = {
   owner_unverified: {
     status: 503, type: "api_error", event: OLLAMA_EVENTS.ownerUnverified,
     text: "Subswitch could not check who runs the Ollama server.", hint: "Retry; if it repeats, run subswitch doctor.",
+  },
+  relay_record_unavailable: {
+    status: 503, type: "api_error",
+    text: "Subswitch could not save its relay record.", hint: "Correct the state folder and restart Subswitch.",
   },
   start_failed: {
     status: 503, type: "api_error", event: OLLAMA_EVENTS.startFailed, retryAfter: "30",

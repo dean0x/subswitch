@@ -6,6 +6,9 @@ import { GEMINI_TIERS } from "./gemini-models.js";
 import { KIMI_DEFAULT_EFFORT, KIMI_EFFORTS } from "./kimi-models.js";
 import { agyRouteReport, MODEL_REGISTRY, buildModelRows, buildRoutingTable, reasoningEffortsForModel, resolveModel,
   selectFamilyWinners, type AliasEntry, type ModelEntry, type ProviderId, type RoutingTable } from "./models.js";
+import { formatOllamaAddress } from "./ollama-address.js";
+import { ollamaSnapshotState, type readOllamaSnapshot } from "./ollama-snapshot.js";
+import { err } from "./result.js";
 import { TOGETHER_MODELS } from "./together-models.js";
 import { SUBSWITCH_VERSION } from "./version.js";
 
@@ -28,7 +31,10 @@ interface PickerRow {
 
 type CatalogBilling = "included" | "paid" | "unknown";
 
-// Only Cursor versions carry a verified billing record. It is the same record that selects the pool winners.
+const MAX_CATALOG_ROWS = 1_024;
+const MAX_CATALOG_BYTES = 256 * 1024;
+
+// The Cursor billing record also selects the pool winners.
 const CURSOR_CATALOG_BILLING = {
   pool: "included", "paid-only": "paid", unverified: "unknown",
 } as const satisfies Record<ReturnType<typeof cursorBillingState>, CatalogBilling>;
@@ -90,8 +96,12 @@ const cursorRow = (entry: CursorVersion, table: RoutingTable, configAliases: rea
   };
 };
 
-/** Report compiled capabilities and config declarations without probes or credentials. */
-export const buildPickerCatalog = (config: Config) => {
+export const routableOllamaModels = (snapshot?: ReturnType<typeof readOllamaSnapshot>) =>
+  snapshot?.ok === true ? snapshot.value.rows.flatMap(({ evidence, verdict }) =>
+    verdict.routable ? [{ name: evidence.key.canonicalName, numCtx: verdict.numCtx }] : []) : [];
+
+/** Report compiled and saved capabilities without probes or credentials. */
+export const buildPickerCatalog = (config: Config, snapshot?: ReturnType<typeof readOllamaSnapshot>) => {
   const aliases = aliasesByProvider(config);
   const { table, danglingAliases } = buildRoutingTable(MODEL_REGISTRY, aliases, { cursorFamilies: true });
   const byId = new Map(buildModelRows(MODEL_REGISTRY, aliases).map(row => [`${row.provider}:${row.id}`, row.aliases]));
@@ -109,20 +119,39 @@ export const buildPickerCatalog = (config: Config) => {
     else list.push(entry);
   }
   const agyOn = directProviderState(config, "agy").requestable;
+  const ollama = directProviderState(config, "ollama").requestable ? snapshot : undefined;
   const providers = enumerateDestinations(config).filter(row => row.routing === "registry").map(({ id }) => {
     const state = directProviderState(config, id);
     const row = { id, qualifier: `${id}:`, enabled: state.requestable };
     if (state.kind === "removed") return { ...row, state: state.kind };
     if (id === "agy") return { ...row, ...agyRouteReport(agyOn) };
     if (id === "cursor") return { ...row, allowPaidModels: config.providers.cursor.allowPaidModels };
+    if (id === "ollama") return { ...row, ...ollamaSnapshotState(formatOllamaAddress(config.providers.ollama.address), ollama ?? err("absent")) };
     return row;
   });
-  return {
+  const families = [
+    ...registryRows.map(row => registryRow(row, table, byId.get(`${row.provider}:${row.id}`) ?? [], agyOn)),
+    ...[...cursorRows.values()].map(row => cursorRow(row, table, cursorAliases.get(row.id) ?? [])),
+  ];
+  const catalog = {
     kind: "models", schemaVersion: 4, subswitchVersion: SUBSWITCH_VERSION, client: "claude-code", providers,
-    families: [
-      ...registryRows.map(row => registryRow(row, table, byId.get(`${row.provider}:${row.id}`) ?? [], agyOn)),
-      ...[...cursorRows.values()].map(row => cursorRow(row, table, cursorAliases.get(row.id) ?? [])),
-    ],
-    danglingAliases: [...danglingAliases, ...danglingCursorAliases],
+    families, danglingAliases: [...danglingAliases, ...danglingCursorAliases],
   } as const;
+  const local = routableOllamaModels(ollama);
+  if (local.length === 0) return catalog;
+  let bytes = Buffer.byteLength(JSON.stringify(catalog)) + 1;
+  // Keep the compiled rows. Count each appended row, its comma and the final newline.
+  for (const { name, numCtx } of local) {
+    const routedName = `ollama:${name}`;
+    const row: PickerRow = {
+      provider: "ollama", family: null, bareName: null, routedName, modelLine: routedName, resolvedId: name,
+      efforts: [], defaultEffort: null, contextWindow: numCtx, aliases: [],
+      routable: true, retired: false, picker: true, billing: "included",
+    };
+    const added = Buffer.byteLength(JSON.stringify(row)) + (families.length === 0 ? 0 : 1);
+    if (families.length >= MAX_CATALOG_ROWS || bytes + added > MAX_CATALOG_BYTES) break;
+    families.push(row);
+    bytes += added;
+  }
+  return catalog;
 };

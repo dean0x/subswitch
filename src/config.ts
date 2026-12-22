@@ -11,6 +11,9 @@ import {
 } from "./models.js";
 import { claudeModel, displayModelName, validClaudeAlias } from "./claude-models.js";
 import { isCursorModelId } from "./cursor-models.js";
+import { parseOllamaAddress } from "./ollama-address.js";
+import { OLLAMA_ERRORS } from "./ollama-errors.js";
+import { ollamaModelNameKind } from "./ollama-models.js";
 import { AccessProfilesSchema, RoutesSchema, validateExplicitConfig } from "./routing/routing-config.js";
 import type { AccessProfile, RoutePolicy } from "./routing/routing-types.js";
 import { objectMembers } from "./json-members.js";
@@ -176,14 +179,28 @@ const AnthropicSchema = z
   })
   .prefault({});
 
+const ollamaAliasIssue = (alias: string, target: unknown): string | undefined => {
+  const targetKind = typeof target === "string" ? ollamaModelNameKind(target) : undefined;
+  if (ollamaModelNameKind(alias) === "near_miss" || targetKind === "near_miss") return OLLAMA_ERRORS.invalid_qualifier.text;
+  if (targetKind === "exact") return "An alias cannot target an ollama: model. Use a modelRedirects rule or put the ollama: name on the model: line.";
+  return undefined;
+};
+
+const AliasRecordSchema = z.record(z.string().min(1).max(200), z.string().min(1).max(200))
+  .superRefine((aliases, ctx) => {
+    for (const [alias, target] of Object.entries(aliases)) {
+      const message = ollamaAliasIssue(alias, target);
+      if (message !== undefined) ctx.addIssue({ code: "custom", path: [alias], message });
+    }
+  });
+
 // Both sides are bounded to 200 chars: an alias target flows into the outbound request
 // body and the `route` log field, so an unbounded one would be a config-side hole in the
 // request-side limits. Those limits are: ModelPeekSchema caps a plain `model` at 200
 // chars. Qualifiers that need local refusal reach the resolver at any length.
 // The server clears `model` for an invalid qualified name before it logs.
 // The logger strips control characters from each value.
-const AliasesSchema = z
-  .record(z.string().min(1).max(200), z.string().min(1).max(200))
+const AliasesSchema = AliasRecordSchema
   .refine((aliases) => !Object.keys(aliases).some(isReservedAnthropicName), {
     message:
       "alias keys matching 'claude-*' or Claude Code model names (sonnet, opus, haiku, fable, best, inherit) are rejected — they would silently misroute Anthropic traffic to Codex",
@@ -197,7 +214,9 @@ const AliasesSchema = z
 export const MAX_MODEL_REDIRECTS = 16;
 export const ModelRedirectKeySchema = z.string().regex(/^[a-z0-9][a-z0-9._[\]-]{0,127}$/);
 export const ModelRedirectSourceSchema = ModelRedirectKeySchema.refine(isReservedAnthropicName);
-export const ModelRedirectTargetSchema = z.string().min(1).max(200).regex(/^[A-Za-z0-9][A-Za-z0-9._/:-]*$/);
+export const ModelRedirectTargetSchema = z.string().min(1).max(200)
+  .refine(name => ollamaModelNameKind(name) !== "near_miss", { message: OLLAMA_ERRORS.invalid_qualifier.text })
+  .regex(/^[A-Za-z0-9][A-Za-z0-9._/:-]*$/);
 export const ClaudeCatalogIdSchema = z.string().refine(id => claudeModel(id) !== undefined, { message: "must be a Claude catalog id" });
 
 export const MAX_MODEL_FALLBACKS = 3;
@@ -559,6 +578,20 @@ const GeminiProviderSchema = z.strictObject({
   }).prefault({}),
 });
 
+const OllamaProviderSchema = z.strictObject({
+  enabled: z.boolean().optional(),
+  address: z.string().transform((raw, ctx) => {
+    const parsed = parseOllamaAddress(raw);
+    if (parsed.ok) return parsed.value;
+    ctx.addIssue({ code: "custom", message: "expected a loopback IP literal and port" });
+    return z.NEVER;
+  }).prefault("127.0.0.1:11434"),
+  requestTimeoutMs: z.number().int().positive().max(2_147_483_647).default(1_800_000),
+  streamIdleTimeoutMs: z.number().int().positive().max(2_147_483_647).default(600_000),
+  connectTimeoutMs: z.number().int().positive().max(2_147_483_647).default(1_000),
+  startTimeoutMs: z.number().int().positive().max(120_000).default(30_000),
+}).prefault({});
+
 /**
  * Per-provider file schemas, keyed by ProviderId.
  *
@@ -575,6 +608,7 @@ const PROVIDER_SCHEMAS = {
   cursor: CursorProviderSchema,
   zai: ZaiProviderSchema.prefault({}),
   agy: AgyProviderSchema,
+  ollama: OllamaProviderSchema,
 } satisfies { readonly [K in ProviderId]: z.ZodType };
 
 const ProvidersSchema = z.object(PROVIDER_SCHEMAS).prefault({});
@@ -604,7 +638,7 @@ const ClaudeProviderSchema = z.strictObject({
   oauthTokenUrl: z.url().refine(requireHttpsOrLoopback, { message: HTTPS_REQUIRED_MESSAGE }).default("https://platform.claude.com/v1/oauth/token"),
   configDir: z.string().min(1).optional(),
   authFile: z.string().min(1).optional(),
-  aliases: z.record(z.string().min(1).max(200), z.string().min(1).max(200)).refine(value =>
+  aliases: AliasRecordSchema.refine(value =>
     Object.entries(value).every(([key, target]) => validClaudeAlias(key, target)),
   { message: "Claude aliases must target claude-* IDs and must not claim OpenAI model names" }).default({}),
   allowInsecureBaseUrl: z.boolean().default(false),
@@ -730,6 +764,7 @@ interface ProviderConfigShape {
   readonly cursor: CursorProviderConfig;
   readonly zai: ZaiProviderConfig;
   readonly agy: Readonly<FileConfig["providers"]["agy"]> & { readonly optedIn: boolean };
+  readonly ollama: OllamaProviderConfig;
 }
 
 export type TogetherProviderConfig = Readonly<Omit<z.infer<typeof TogetherProviderSchema>, "kind">> & {
@@ -746,6 +781,10 @@ export type KimiProviderConfig = Readonly<Omit<z.infer<typeof KimiProviderSchema
 
 export type GeminiProviderConfig = Readonly<Omit<z.infer<typeof GeminiProviderSchema>, "signatureCache">> & {
   readonly signatureCache: Readonly<z.infer<typeof GeminiProviderSchema>["signatureCache"]>;
+  readonly optedIn: boolean;
+};
+
+export type OllamaProviderConfig = Readonly<z.infer<typeof OllamaProviderSchema>> & {
   readonly optedIn: boolean;
 };
 
@@ -855,7 +894,8 @@ export type Credential =
       readonly loginCommand: string;
     }
   | { readonly kind: "acp-cli"; readonly binaryPath?: string }
-  | { readonly kind: "removed" };
+  | { readonly kind: "removed" }
+  | { readonly kind: "local" };
 
 /** Check the provider and credential together before a status check selects a reader. */
 export const credentialKeyProvider = (id: ProviderId, credential: Credential) => {
@@ -878,6 +918,7 @@ export const withCredential = <R>(credential: Credential, table: CredentialKindT
     case "cli-signin": return table["cli-signin"](credential);
     case "acp-cli": return table["acp-cli"](credential);
     case "removed": return table.removed(credential);
+    case "local": return table.local(credential);
     default: {
       const exhaustive: never = credential;
       return exhaustive;
@@ -893,6 +934,7 @@ export const PROVIDER_ADMISSION = {
   cursor: "auto",
   zai: "opt-in",
   agy: "opt-in",
+  ollama: "auto",
 } as const satisfies Record<ProviderId, "auto" | "opt-in" | "removed">;
 
 const PROVIDER_STATES = {
@@ -925,7 +967,7 @@ export type ProviderRuntimeConfig = Credential & {
   /** Human-facing name for CLI and JSON output (e.g. "Codex"). */
   readonly displayName: string;
   /**
-   * False for auto or explicitly off providers. Then doctor and health do not read
+   * False when a provider opts out or defers credential checks. Then doctor and health do not read
    * or stat the credential and do not probe the host.
    */
   readonly active: boolean;
@@ -1013,6 +1055,7 @@ const PROVIDER_CONFIG_ACCESSORS: Readonly<Record<ProviderId, (config: Config) =>
     kind: "acp-cli",
     ...(agy.binaryPath === undefined ? {} : { binaryPath: agy.binaryPath }),
   }),
+  ollama: ({ providers: { ollama } }) => ({ displayName: "Ollama", active: ollama.enabled !== false, kind: "local" }),
 };
 
 /**
@@ -1034,7 +1077,7 @@ export const providerConfigFor = (config: Config, id: ProviderId): ProviderRunti
  * read the same function rather than each assembling the record at their call site.
  */
 const collectProviderAliases = (
-  read: (provider: Exclude<ProviderId, "agy">) => Readonly<Record<string, string>>,
+  read: (provider: Exclude<ProviderId, "agy" | "ollama">) => Readonly<Record<string, string>>,
 ): AliasesByProvider => ({
   codex: read("codex"),
   together: read("together"),
@@ -1043,6 +1086,7 @@ const collectProviderAliases = (
   cursor: read("cursor"),
   zai: read("zai"),
   agy: {},
+  ollama: {},
 });
 
 export const aliasesByProvider = (config: Config): AliasesByProvider =>
@@ -1281,6 +1325,7 @@ const PROVIDER_RESOLVERS: {
   cursor: (file, optedIn) => ({ ...file, optedIn }),
   zai: (file, optedIn) => ({ ...file, optedIn, aliases: {} }),
   agy: (file, optedIn) => ({ ...file, optedIn }),
+  ollama: (file, optedIn) => ({ ...file, optedIn }),
 };
 
 /**
@@ -1320,6 +1365,7 @@ export const resolveConfig = (file: FileConfig, configuredProviders: ReadonlySet
     cursor: PROVIDER_RESOLVERS.cursor(file.providers.cursor, configuredProviders.has("cursor")),
     zai: PROVIDER_RESOLVERS.zai(file.providers.zai, configuredProviders.has("zai")),
     agy: PROVIDER_RESOLVERS.agy(file.providers.agy, configuredProviders.has("agy")),
+    ollama: PROVIDER_RESOLVERS.ollama(file.providers.ollama, configuredProviders.has("ollama")),
   },
   limits: {
     maxBufferedBodyBytes: file.limits.maxBufferedBodyBytes,
@@ -1377,7 +1423,7 @@ export function readBoundedRegularFile(
   }
 }
 
-export type LoadConfigReason = "parse" | "schema" | BoundedFileReadError["reason"];
+export type LoadConfigReason = "parse" | "schema" | "ollama_alias" | BoundedFileReadError["reason"];
 export type LoadConfigError = Extract<ProxyError, { kind: "translate" }> & { readonly reason: LoadConfigReason };
 
 export interface LoadConfigOptions {
@@ -1480,11 +1526,11 @@ const detectConfiguredProviders = (raw: unknown, file: FileConfig) => {
  * Dotted keys that a project `subswitch.config.json` can not set: explicit profiles
  * and routes, model redirects, auth fallbacks, hints, the whole Together block (it selects a paid key and its host),
  * the whole Kimi block (its presence turns on a sign-in route, and it selects the region, the
- * credential file and the hosts), the whole Cursor block and the legacy Gemini block,
+ * credential file and the hosts), the whole Cursor and Ollama blocks, the legacy Gemini block,
  * every sign-in address, every key that selects a credential file or folder, and every
  * `allowInsecureBaseUrl` opt-in. Only the user configuration or a
  * file selected with SUBSWITCH_CONFIG sets them, so a file in the current folder can
- * not redirect Claude Code traffic, change where subswitch sends a sign-in, or select a credential.
+ * not redirect Claude Code traffic, change a provider address, or select a credential.
  *
  * Matched with `hasOwnPath`, so an inherited key can not forge or hide a match.
  * Each provider must declare whether a project can set any part of its block.
@@ -1497,6 +1543,7 @@ const PROJECT_WHOLE_BLOCK = {
   cursor: true,
   zai: true,
   agy: true,
+  ollama: true,
 } as const satisfies { readonly [K in ProviderId]: boolean };
 
 const PROJECT_REFUSED_KEYS: readonly string[] = [
@@ -1528,6 +1575,26 @@ const ownObject = (record: Record<string, unknown> | undefined, key: string): Re
   const value = ownValue(record, key);
   return isPlainObject(value) ? value : undefined;
 };
+
+/** Check each source before project filtering or an overlay can hide an invalid alias. */
+function ollamaConfigAliasError(raw: unknown, path: string): LoadConfigError | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const providers = ownObject(raw, "providers");
+  const blocks = [
+    ...PROVIDER_IDS.map(id => ({ label: `providers.${id}`, value: ownObject(providers, id) })),
+    { label: "codexIngress.claude", value: ownObject(ownObject(raw, "codexIngress"), "claude") },
+  ];
+  for (const { label, value } of blocks) {
+    const aliases = ownObject(value, "aliases");
+    if (aliases === undefined) continue;
+    for (const [alias, target] of Object.entries(aliases)) {
+      const message = ollamaAliasIssue(alias, target);
+      if (message !== undefined) return { kind: "translate", reason: "ollama_alias",
+        message: `invalid config at ${path}: ${label}.aliases ${JSON.stringify(alias.slice(0, 200))}. ${message} If a relay is already running, its config did not change.` };
+    }
+  }
+  return undefined;
+}
 
 function validUserAliases(raw: unknown): Readonly<Record<string, string>> {
   const parsed = AliasesSchema.safeParse(raw);
@@ -1661,17 +1728,22 @@ export const routingNameCollisions = (config: Config): readonly string[] => {
   return errors;
 };
 
-const AUTH_FALLBACK_SOURCE = {
-  "oauth-file": () => true,
-  "api-key": () => true,
-  "plan-key": () => false,
-  removed: () => false,
-  "cli-signin": () => true,
-  "acp-cli": () => false,
-} satisfies CredentialKindTable<boolean>;
+/** A refused source is a configuration error. The relay ignores a row with an ignored source. */
+const AUTH_FALLBACK_SOURCE: CredentialKindTable<"allowed" | "refused" | "ignored"> = {
+  "oauth-file": () => "allowed",
+  "api-key": () => "allowed",
+  "plan-key": () => "refused",
+  removed: () => "refused",
+  "cli-signin": () => "allowed",
+  "acp-cli": () => "refused",
+  local: () => "ignored",
+};
+
+export const authFallbackSource = (config: Config, id: ProviderId) =>
+  withCredential(providerConfigFor(config, id), AUTH_FALLBACK_SOURCE);
 
 export const authFallbackSourceAllowed = (config: Config, id: ProviderId): boolean =>
-  withCredential(providerConfigFor(config, id), AUTH_FALLBACK_SOURCE);
+  authFallbackSource(config, id) === "allowed";
 
 export const authFallbackSourceErrors = (config: Config): readonly string[] => {
   if (config.authFallbackOrder.length === 0) return [];
@@ -1680,7 +1752,7 @@ export const authFallbackSourceErrors = (config: Config): readonly string[] => {
     const resolution = resolveModel(table, name);
     const provider = resolution.kind === "resolved" ? resolution.target.provider
       : resolution.kind === "invalid_qualified" ? resolution.provider : undefined;
-    return provider !== undefined && !isRemovedProvider(provider) && !authFallbackSourceAllowed(config, provider)
+    return provider !== undefined && !isRemovedProvider(provider) && authFallbackSource(config, provider) === "refused"
       ? [`authFallbacks entry ${index + 1}: this source can not be an auth fallback source`] : [];
   });
 };
@@ -1693,9 +1765,8 @@ export const authFallbackSourceErrors = (config: Config): readonly string[] => {
  *   2. `SUBSWITCH_CONFIG` env var (tilde-expanded)
  *   3. implicit user config merged under `<cwd>/subswitch.config.json` (permitted project fields win)
  *
- * Profiles, routes, model redirects, auth fallbacks, hints, the Together, Kimi, Gemini, Cursor, Z.ai and agy blocks,
- * sign-in addresses, credential file and folder keys, and the `allowInsecureBaseUrl` opt-ins (PROJECT_REFUSED_KEYS) require a user
- * or explicit config. Project files that declare any of these keys fail before the
+ * Keys in PROJECT_REFUSED_KEYS require a user or explicit config.
+ * Project files that declare any of these keys fail before the
  * merge, even for empty values.
  * With allowProjectPort false, the project port does not participate in the merge.
  * Only implicit user/project files silently fall back to defaults on ENOENT.
@@ -1743,6 +1814,9 @@ export const loadConfigCandidate = (options: LoadConfigOptions = {}): Result<Loa
     }
   }
 
+  const aliasError = ollamaConfigAliasError(raw, resolvedPath);
+  if (aliasError !== undefined) return err(aliasError);
+
   if (isProject && isPlainObject(raw)) {
     const project = raw;
     const matched = PROJECT_REFUSED_KEYS.filter(path => hasOwnPath(project, path));
@@ -1777,6 +1851,8 @@ export const loadConfigCandidate = (options: LoadConfigOptions = {}): Result<Loa
       try { global = JSON.parse(globalFile.value); }
       catch { return err({ kind: "translate", reason: "parse", message: `malformed JSON in ${globalPath} — fix or delete the file` }); }
       if (!isPlainObject(global)) return err({ kind: "translate", reason: "parse", message: `configuration at ${globalPath} must be a JSON object` });
+      const userAliasError = ollamaConfigAliasError(global, globalPath);
+      if (userAliasError !== undefined) return err(userAliasError);
       sources.unshift({ path: globalPath, raw: global });
       user = global;
       loadedGlobal = globalPath;

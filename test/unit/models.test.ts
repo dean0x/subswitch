@@ -53,6 +53,40 @@ function expectedProvider(id: string): string {
   return "codex";
 }
 
+describe("Ollama qualifier", () => {
+  it("TP-61: resolves both spellings to one id despite a conflicting alias", () => {
+    const aliases = { ...emptyAliases(), codex: { "ollama:gemma4": "gpt-5.6-sol" } };
+    const { table } = buildRoutingTable(MODEL_REGISTRY, aliases);
+    assert.equal(table.byAlias.get("ollama:gemma4")?.provider, "codex");
+    const expected = { kind: "resolved", target: { id: "gemma4:latest", provider: "ollama" } };
+    for (const name of ["ollama:gemma4", "ollama:gemma4:latest"]) {
+      assert.deepEqual(resolveModel(table, name), expected, name);
+    }
+  });
+
+  it("TP-39: classifies malformed Ollama ids as invalid qualified names", () => {
+    const { table } = buildRoutingTable(MODEL_REGISTRY, emptyAliases());
+    for (const name of ["ollama:", "ollama:../gemma4", "ollama:gemma4:", `ollama:${"x".repeat(201)}`]) {
+      assert.deepEqual(resolveModel(table, name), { kind: "invalid_qualified", provider: "ollama" }, name);
+    }
+  });
+
+  it("rejects inexact Ollama qualifiers before exact IDs and aliases", () => {
+    const aliases = { ...emptyAliases(), codex: { "OLLAMA:fixture": "gpt-5.6-sol", " ollama:fixture": "gpt-5.6-sol" } };
+    const registry: readonly ModelEntry[] = [...MODEL_REGISTRY, { id: "Ollama:fixture", provider: "codex", gen: [1] }];
+    const { table } = buildRoutingTable(registry, aliases);
+    for (const name of ["Ollama:fixture", "OLLAMA:fixture", " ollama:fixture"]) {
+      assert.deepEqual(resolveModel(table, name), { kind: "invalid_qualified", provider: "ollama" }, name);
+    }
+  });
+
+  it("TP-39: uses the fixed Ollama text for invalid qualified names", () => {
+    assert.partialDeepStrictEqual(invalidQualifiedModelError("ollama:gemma4:", "ollama"), {
+      status: 400, type: "invalid_request_error", headers: {}, text: "Invalid model id after the ollama: qualifier.",
+    });
+  });
+});
+
 describe("Cursor aliases", () => {
   it("resolves only qualified aliases in one hop and omits them from legacy reports (TP-46)", () => {
     const aliases = { ...emptyAliases(), cursor: {

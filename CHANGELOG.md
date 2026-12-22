@@ -18,6 +18,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   The route requires a new hook record before it sends each tool call to Claude Code.
 - The `agy` live check has not run. Prevention remains unknown for every class in the [control matrix](README.md#agy-tool-controls-and-live-status).
   Treat the route as experimental until that check passes.
+- Add local Ollama models for Claude Code. Use an `ollama:` model name to select the route.
+  The route is on by default. Set `providers.ollama.enabled: false` to turn it off.
+  The relay can start an installed Ollama for a chat, or to read its models if no saved list exists. It never installs Ollama or pulls a model.
+  Subswitch does not start an Ollama from Homebrew on Apple silicon; start it yourself, then the route works.
+  After the update, stop the old relay and start it again before you use an `ollama:` name. An old relay sends the request to Anthropic.
+  No live check has run yet. The `probe:ollama` dry run uses simulated replies.
 
 ### Removed
 
@@ -26,6 +32,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- If the relay reads an `ollama:` model on a `POST` path that starts with `/v1/messages`, the request stays on this computer.
+  This rule also applies when the route is off.
+  The relay does not check a name on another path or inside a batch body. An alias cannot target an `ollama:` model.
+  Schema 4 reports checked local models and the snapshot revision. Relay health adds an `ollama` status object.
 - Gemini auto mode is not available. Existing `providers.gemini` blocks still load, but `doctor` and the serve banner list the keys you set as ignored.
 - If a subagent names a removed Gemini model, text `doctor` reports the pin as a failure and exits with code 1.
 - An enabled redirect to a registered `gemini:` target is a dead rule. Its turns stay on Claude.

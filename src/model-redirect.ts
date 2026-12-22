@@ -16,6 +16,7 @@ type ResolvedTarget = {
   readonly provider: ProviderId;
   readonly id: string;
   readonly metered: boolean;
+  readonly ollamaOff?: true;
 };
 
 export type FallbackTarget = ResolvedTarget & { readonly marker: string };
@@ -75,6 +76,7 @@ const METERED: CredentialKindTable<boolean> = {
   // REDIRECTABLE refuses a CLI sign-in target before this table; that sign-in is a subscription sign-in.
   "cli-signin": () => false,
   "acp-cli": () => false,
+  local: () => false,
 };
 
 export const isMeteredCredential = (credential: ProviderRuntimeConfig): boolean => withCredential(credential, METERED);
@@ -87,6 +89,7 @@ const REDIRECTABLE: CredentialKindTable<boolean> = {
   removed: () => false,
   "cli-signin": () => false,
   "acp-cli": () => false,
+  local: () => true,
 };
 
 const FALLBACK_CAPABLE: CredentialKindTable<boolean> = {
@@ -96,6 +99,7 @@ const FALLBACK_CAPABLE: CredentialKindTable<boolean> = {
   removed: () => false,
   "cli-signin": () => false,
   "acp-cli": () => false,
+  local: () => true,
 };
 
 type ProviderConfigAccessor = (id: ProviderId) => ProviderRuntimeConfig;
@@ -135,13 +139,16 @@ const resolveTarget = (
 
   const runtime = providerConfig(provider);
   if (runtime.kind === "removed") return err("target_removed");
-  if (!runtime.active) return err("provider_inactive");
+  const localOff = !runtime.active && runtime.kind === "local";
+  if (!runtime.active && !localOff) return err("provider_inactive");
   if (fallback && !withCredential(runtime, FALLBACK_CAPABLE)) return err("fallback_unsupported");
   if (!fallback && !withCredential(runtime, REDIRECTABLE)) return err("redirect_unsupported");
   const metered = isMeteredCredential(runtime);
   if (metered && meteredOptIn !== true) return err("metered_opt_in_required");
 
-  return ok({ provider, id: resolution.target.id, metered });
+  return ok({ provider, id: resolution.target.id, metered,
+    ...(localOff ? { ollamaOff: true } : {}),
+  });
 };
 
 const withMarker = (source: string, target: ResolvedTarget): FallbackTarget => ({

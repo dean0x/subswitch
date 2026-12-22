@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { sniffLeadingModel, sniffLeadingModelHead, MODEL_SNIFF_BYTES } from "../../src/anthropic-parse.js";
+import { hasOllamaModelLiteral, sniffLeadingModel, sniffLeadingModelHead, MODEL_SNIFF_BYTES } from "../../src/anthropic-parse.js";
 
 describe("sniffLeadingModelHead", () => {
   it("returns at most 16 units from a first-key value that does not close in the byte window", () => {
@@ -36,15 +36,38 @@ describe("sniffLeadingModelHead", () => {
 //
 // The contract:
 //   - Returns the unescaped model name and its byte span when "model" is the first key.
-//   - Returns undefined when the model is not the first key, when the value
-//     exceeds 200 chars, when the prefix is truncated mid-value, or when the
-//     input is not parseable JSON.
+//   - Returns undefined when the model is not the first key, when an unqualified
+//     value exceeds 200 chars, or when the prefix is truncated mid-value.
 //   - Delegates escape handling to JSON.parse so escape sequences are resolved
 //     correctly rather than re-implemented.
 //
 // Non-vacuity: RED against code that always returns undefined — every "returns it"
 // assertion would fail.  RED against code that ignores the anchoring and matches a
 // nested "model" key — the "nested model" assertion would fail.
+
+describe("Ollama guard prefix", () => {
+  const valueStart = '{"model":"ollama:';
+  const bodyAtEdge = (bytesBeforeEdge: number): Buffer =>
+    Buffer.from(`${" ".repeat(8192 - valueStart.length + bytesBeforeEdge)}${valueStart}gemma4"}`);
+
+  it("TP-42: finds the complete literal at byte 8192 without a complete value", () => {
+    const body = bodyAtEdge(0);
+    assert.equal(sniffLeadingModel(body), undefined);
+    assert.equal(hasOllamaModelLiteral(body), true);
+  });
+
+  it("finds an inexact qualifier at the byte limit without a closing quote", () => {
+    const start = '{"model":"   OlLaMa:';
+    const body = Buffer.from(`${" ".repeat(8192 - start.length)}${start}fixture"}`);
+    assert.equal(hasOllamaModelLiteral(body), true);
+  });
+
+  it("TP-43: does not count a literal split at byte 8192", () => {
+    const body = bodyAtEdge(1);
+    assert.equal(sniffLeadingModel(body), undefined);
+    assert.equal(hasOllamaModelLiteral(body), false);
+  });
+});
 
 describe("sniffLeadingModel", () => {
   it("returns the byte span of the quoted model value", () => {
@@ -89,6 +112,16 @@ describe("sniffLeadingModel", () => {
     const longName = "a".repeat(201);
     const buf = Buffer.from(`{"model":"${longName}","messages":[]}`);
     assert.equal(sniffLeadingModel(buf), undefined);
+  });
+
+  it("TP-39: reads an overlong qualified Ollama name for local refusal", () => {
+    const name = `ollama:${"a".repeat(201)}`;
+    assert.equal(sniffLeadingModel(Buffer.from(`{"model":"${name}"}`))?.name, name);
+  });
+
+  it("TP-41: reads the leading Ollama model but not a second key", () => {
+    assert.equal(sniffLeadingModel(Buffer.from('{"model":"ollama:gemma4","messages":['))?.name, "ollama:gemma4");
+    assert.equal(sniffLeadingModel(Buffer.from('{"messages":[],"model":"ollama:gemma4",')), undefined);
   });
 
   it("returns undefined for a prefix truncated mid-value", () => {

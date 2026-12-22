@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import type { OllamaRuntime, OllamaRuntimeGeneration } from "./ollama-runtime.js";
 import type { ProviderHandler } from "./provider-handler.js";
 import { err, ok, type Result } from "./result.js";
 
@@ -33,6 +34,7 @@ interface Instance {
 
 export interface ProviderGeneration {
   readonly providers: Readonly<{ together: ProviderHandler; kimi?: ProviderHandler; zai?: ProviderHandler }>;
+  readonly ollama?: OllamaRuntimeGeneration;
   acquire(): () => void;
 }
 
@@ -45,6 +47,7 @@ export async function waitForProviderCloses(closes: readonly Promise<void>[]): P
 
 export function createProviderLifecycle<Cursor extends ProviderSlot, Agy extends ProviderSlot = ProviderSlot>(
   createCursor: SlotFactory<Cursor>, createAgy?: SlotFactory<Agy>,
+  ollama?: Pick<OllamaRuntime, "apply" | "activate" | "close">,
 ) {
   const retired = new Set<Instance>();
   let current = new Map<HotProvider, Instance>();
@@ -65,7 +68,9 @@ export function createProviderLifecycle<Cursor extends ProviderSlot, Agy extends
     return instance.closing;
   };
 
-  const replace = (inputs: ProviderInputs, needsCursor = false, needsAgy = false): Result<ProviderGeneration, "deferred"> => {
+  const replace = (inputs: ProviderInputs, needsCursor = false, needsAgy = false,
+    ollamaConfig?: { readonly enabled: boolean; readonly startTimeoutMs: number },
+  ): Result<ProviderGeneration, "deferred"> => {
     if (closing !== undefined) return err("deferred");
     const next = new Map<HotProvider, Instance>();
     const outgoing: Instance[] = [];
@@ -79,6 +84,10 @@ export function createProviderLifecycle<Cursor extends ProviderSlot, Agy extends
     }
     // Count each outgoing instance until its last user and its close operation finish.
     if (retired.size + outgoing.length > MAX_RETIRED) return err("deferred");
+
+    // Only an accepted replacement can change the process gate.
+    const accepted = ollamaConfig === undefined ? undefined : ollama?.apply(ollamaConfig.enabled, ollamaConfig.startTimeoutMs);
+    if (accepted?.ok === false) return err("deferred");
 
     const handlerFor = (id: HotProvider, input: ProviderInput): ProviderHandler => {
       const instance = next.get(id) ?? { config: input.config, deps: input.deps, handler: input.create(), users: 0 };
@@ -99,7 +108,7 @@ export function createProviderLifecycle<Cursor extends ProviderSlot, Agy extends
     if (agy === undefined && needsAgy) agy = createAgy?.(() => ownedPort, () => sweepEnabled);
 
     const instances = [...next.values()];
-    return ok({ providers, acquire: () => {
+    return ok({ providers, ...(accepted === undefined ? {} : { ollama: accepted.value }), acquire: () => {
       for (const instance of instances) instance.users++;
       let released = false;
       return () => {
@@ -117,6 +126,7 @@ export function createProviderLifecycle<Cursor extends ProviderSlot, Agy extends
     get cursor(): Cursor | undefined { return cursor; },
     get agy(): Agy | undefined { return agy; },
     replace,
+    activateOllama(recordAvailable = true): void { void ollama?.activate(recordAvailable); },
     disableSweep(): void { sweepEnabled = false; },
     recordBoundPort(port: number): void {
       if (ownedPort !== undefined || closing !== undefined) return;
@@ -124,6 +134,7 @@ export function createProviderLifecycle<Cursor extends ProviderSlot, Agy extends
     },
     shutdown(): Promise<void> {
       if (closing !== undefined) return closing;
+      ollama?.close();
       const closes = [...current.values(), ...retired].map(close);
       current.clear();
       const slot = cursor;

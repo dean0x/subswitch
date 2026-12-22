@@ -78,6 +78,22 @@ test("logs only catalog ids or file positions for ignored entries, in check orde
   ]);
 });
 
+test("ignores the longest local source key even when its provider is active", () => {
+  const longestKey = `ollama:${"a".repeat(80)}:${"b".repeat(40)}`;
+  const config = JSON.stringify({ authFallbacks: {
+    [longestKey]: { claudeModel: "sonnet" },
+    "ollama:../fixture": { claudeModel: "opus" },
+  } });
+  for (const active of [false, true]) {
+    const { entries, logs } = build(config, () => active);
+    assert.deepEqual(entries, []);
+    assert.deepEqual(logs, [
+      "level=warn event=auth_fallback_ignored entry=1 reason=local_provider",
+      "level=warn event=auth_fallback_ignored entry=2 reason=unknown_model",
+    ]);
+  }
+});
+
 test("resolves Claude families only from the built-in catalog at use", () => {
   const { entries } = build(`{
     "codexIngress":{"claude":{"aliases":{"opus":"claude-fixture-unlisted"}}},

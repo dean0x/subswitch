@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import childProcess, { execFile } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 import { z } from "zod";
 import { startSubswitch, startFakeUpstream } from "./fake-upstreams.js";
@@ -15,8 +15,10 @@ import { PROVIDER_KEY_SPECS } from "../../src/api-key-specs.js";
 import { makeLiveHttpGet, probeSubswitch } from "../../src/doctor.js";
 import { classifyRelay } from "../../src/relay-record.js";
 import { systemClock } from "../../src/routing/clock.js";
-import { buildDeps, createProxyServer, listenServer } from "../../src/server.js";
+import { createOllamaRuntime } from "../../src/ollama-runtime.js";
+import { buildDeps, createProxyServer, listenServer, liveOllamaDeps } from "../../src/server.js";
 import { chatChunk, chatSse } from "../helpers/chat-sse.js";
+import { cliChildFolders, runCliChild } from "../helpers/cli-child.js";
 import { buildTestDeps, refusingProviderDeps } from "../helpers/server-deps.js";
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -178,6 +180,8 @@ const HealthWithoutRedirectsSchema = z.strictObject({
   version: z.string().max(64),
   inFlight: z.int().nonnegative(),
   handover: z.literal(1),
+  ollama: z.strictObject({ enabled: z.boolean(), endpointId: z.string().regex(/^[a-f0-9]{64}$/),
+    snapshotRevision: z.int().positive().nullable() }),
   pid: z.int().min(2).optional(),
   nonce: z.string().regex(/^[a-f0-9]{32}$/).optional(),
   providers: z.array(z.strictObject({
@@ -196,6 +200,57 @@ const HealthWithoutRedirectsSchema = z.strictObject({
     claudeModelCount: z.number().int().nonnegative().optional(),
   }).optional(),
 }).refine(({ pid, nonce }) => (pid === undefined) === (nonce === undefined));
+
+it("reports the accepted Ollama gate and only the selected snapshot without a network call", async t => {
+  const selected = await startFakeUpstream((_req, res) => res.end());
+  const other = await startFakeUpstream((_req, res) => res.end());
+  t.after(() => Promise.all([selected.close(), other.close()]));
+  const address = new URL(selected.url).host;
+  const otherAddress = new URL(other.url).host;
+  const folders = await cliChildFolders();
+  t.after(() => rm(folders.home, { recursive: true, force: true }));
+  const deps = liveOllamaDeps({ home: folders.home, env: { XDG_CACHE_HOME: folders.cacheHome }, childSpawn: () => assert.fail("Unexpected spawn") });
+  for (const [host, revision] of [[address, 17], [otherAddress, 93]] as const) {
+    const staged = await deps.stageSnapshot?.(deps.snapshotDirectory, host, { serverVersion: "0.40.25", evidence: [], revision });
+    assert.ok(staged?.ok);
+    assert.ok((await staged.value.publish(() => true)).ok);
+  }
+  const parse = (enabled: boolean) => loadConfig({ configPath: "fixture", globalConfigPath: false, env: {},
+    readFile: () => JSON.stringify({ providers: { ollama: { address, enabled } } }) });
+  const start = parse(true);
+  const off = parse(false);
+  assert.ok(start.ok && off.ok);
+  const built = buildTestDeps(start.value.config, { log: () => {} }, { providerDeps: { ollama: host => createOllamaRuntime(host, {
+    ...deps, withConnection: async () => assert.fail("Health must not connect"),
+  }) } });
+  assert.ok(built.ok);
+  let snapshot = built.value.initialSnapshot;
+  const relay = createProxyServer(built.value, () => snapshot);
+  assert.ok((await listenServer(relay, 0, "127.0.0.1")).ok);
+  t.after(async () => { await built.value.shutdownProviders(); relay.close(); relay.closeAllConnections(); });
+  const bound = relay.address();
+  assert.ok(bound && typeof bound !== "string");
+  const health = async () => HealthWithoutRedirectsSchema.parse(await (await fetch(
+    `http://127.0.0.1:${bound.port}/__subswitch/health`, { signal: t.signal })).json()).ollama;
+  const endpointId = createHash("sha256").update(address).digest("hex");
+  const catalogProvider = async (enabled: boolean) => {
+    await writeFile(folders.configFile, JSON.stringify({ providers: { ollama: { address, enabled } } }));
+    const catalog = await runCliChild(folders, ["models", "--json", "--schema-version", "4"]);
+    assert.equal(catalog.code, 0, catalog.stderr);
+    const { providers } = z.object({ providers: z.array(z.looseObject({ id: z.string() })) }).parse(JSON.parse(catalog.stdout));
+    return providers.find(({ id }) => id === "ollama");
+  };
+  const live = await health();
+  assert.deepEqual(live, { enabled: true, endpointId, snapshotRevision: 17 });
+  assert.deepEqual(await catalogProvider(true), { id: "ollama", qualifier: "ollama:", ...live });
+  const accepted = built.value.buildReloadSnapshot(off.value, start.value, snapshot);
+  assert.ok(accepted.ok);
+  snapshot = accepted.value;
+  const inactive = await health();
+  assert.deepEqual(inactive, { enabled: false, endpointId, snapshotRevision: null });
+  assert.deepEqual(await catalogProvider(false), { id: "ollama", qualifier: "ollama:", ...inactive });
+  assert.equal(selected.connectionCount + other.connectionCount, 0);
+});
 
 const identity = { pid: process.pid, nonce: "ab".repeat(16) };
 

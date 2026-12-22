@@ -8,6 +8,7 @@ import type { LogFields, Logger } from "./logger.js";
 import { fallbackVerdict, type FallbackTarget, type PrimaryRedirect } from "./model-redirect.js";
 import type { ProviderId } from "./models.js";
 import type { ProviderHandler, UpstreamFailureObserver } from "./provider-handler.js";
+import { replyOllamaRuleOff } from "./provider-opt-in.js";
 import { decideRoute } from "./router.js";
 import type { RoutingClock } from "./routing/clock.js";
 import { anthropicLimitFailure, MAX_FALLBACK_COOLDOWN_MS, transientRetryAt } from "./routing/provider-failure.js";
@@ -191,7 +192,8 @@ export const createFallbackCoordinator = ({ quota, clock, logger, forwardAnthrop
             report(state);
             if (canDispatch(res)) {
               dispatched = true;
-              await providers[target.provider].handleMessages(req, res, body, parsed, target.id, { observe, replyMode: "fallback" });
+              if (target.ollamaOff) replyOllamaRuleOff(res, rule.source);
+              else await providers[target.provider].handleMessages(req, res, body, parsed, target.id, { observe, replyMode: "fallback" });
               return "served";
             }
           }

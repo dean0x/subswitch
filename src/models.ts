@@ -9,6 +9,8 @@ import { GEMINI_MODELS, GEMINI_TIERS } from "./gemini-models.js";
 import { DEFAULT_REASONING_EFFORTS, EFFORTS } from "./effort.js";
 import { compareGen } from "./model-gen.js";
 import { ZAI_MODELS } from "./zai-models.js";
+import { OLLAMA_ERRORS } from "./ollama-errors.js";
+import { OLLAMA_MODEL_QUALIFIER, ollamaModelNameKind, parseOllamaModelId } from "./ollama-models.js";
 
 export { DEFAULT_REASONING_EFFORTS, compareGen };
 
@@ -17,7 +19,7 @@ export { DEFAULT_REASONING_EFFORTS, compareGen };
 // ---------------------------------------------------------------------------
 
 /** Closed tuple of all supported provider identifiers. Codex stays first; a new id goes last. */
-export const PROVIDER_IDS = ["codex", "together", "kimi", "gemini", "cursor", "zai", "agy"] as const;
+export const PROVIDER_IDS = ["codex", "together", "kimi", "gemini", "cursor", "zai", "agy", "ollama"] as const;
 /**
  * Discriminator for provider-specific handler dispatch. A closed union ensures
  * `Record<ProviderId, ProviderHandler>` is a compile-time completeness proof
@@ -146,7 +148,7 @@ export interface RoutingTableBuild {
  * - resolved: name mapped to a concrete destination.
  * - ambiguous: family name claimed by multiple providers; caller should error with provider list.
  * - unresolved: name not found.
- * - invalid_qualified: a malformed Together or Cursor id, or an unlisted name in a closed qualifier.
+ * - invalid_qualified: a malformed Together, Cursor or Ollama id, or an unlisted name in a closed qualifier.
  * - unknown_qualifier: name looks like provider:id but the prefix is not in PROVIDER_IDS.
  *   Distinguishable from unresolved so Phase D can emit "unknown provider 'X'" vs "unknown model".
  */
@@ -768,6 +770,7 @@ export const buildRoutingTable = (
 const INVALID_QUALIFIED_MODEL_ERRORS = {
   agy: AGY_ERRORS.bad_id,
   cursor: CURSOR_ERRORS.bad_id,
+  ollama: { ...OLLAMA_ERRORS.invalid_id, headers: {} },
   together: {
     status: 400, type: "invalid_request_error", headers: {},
     text: "Invalid model id after the together: qualifier.",
@@ -776,11 +779,14 @@ const INVALID_QUALIFIED_MODEL_ERRORS = {
 
 /** Return a fixed reply for an invalid_qualified resolution without using the id. */
 export const invalidQualifiedModelError = (name: string | undefined, provider?: ProviderId) => {
+  if (provider === "ollama" && name !== undefined && ollamaModelNameKind(name) === "near_miss") {
+    return { ...OLLAMA_ERRORS.invalid_qualifier, headers: {} };
+  }
   if (provider === undefined) {
     if (name?.startsWith(CURSOR_MODEL_QUALIFIER)) return INVALID_QUALIFIED_MODEL_ERRORS.cursor;
     return INVALID_QUALIFIED_MODEL_ERRORS.together;
   }
-  if (provider === "agy" || provider === "cursor" || provider === "together") {
+  if (provider === "agy" || provider === "cursor" || provider === "together" || provider === "ollama") {
     return INVALID_QUALIFIED_MODEL_ERRORS[provider];
   }
   return { ...INVALID_QUALIFIED_MODEL_ERRORS.together, text: `Invalid model id after the ${provider}: qualifier.` };
@@ -795,6 +801,7 @@ export const invalidQualifiedModelError = (name: string | undefined, provider?: 
  * The Cursor qualifier owns its namespace. It uses only Cursor aliases, one hop.
  * A Cursor family maps to its newest included version before the ID check.
  * The agy qualifier accepts only compiled tier IDs, family names and fixed-effort IDs.
+ * The Ollama qualifier owns its namespace and does not consult the registry or aliases.
  * For all other model names, resolution follows these rules:
  *
  * 1. Exact id in byId → resolved. Canonical ids ALWAYS win; no alias can hijack one.
@@ -820,6 +827,15 @@ export const resolveModel = (table: RoutingTable, name: string): ModelResolution
   if (name.startsWith(AGY_MODEL_QUALIFIER)) {
     const target = table.byQualified.get(name);
     return target === undefined ? { kind: "invalid_qualified", provider: "agy" } : { kind: "resolved", target };
+  }
+
+  const ollamaName = ollamaModelNameKind(name);
+  if (ollamaName === "near_miss") return { kind: "invalid_qualified", provider: "ollama" };
+  if (ollamaName === "exact") {
+    const canonical = parseOllamaModelId(name.slice(OLLAMA_MODEL_QUALIFIER.length));
+    return canonical.ok
+      ? { kind: "resolved", target: { id: canonical.value, provider: "ollama" } }
+      : { kind: "invalid_qualified", provider: "ollama" };
   }
 
   // Rule 1: exact id — ALWAYS wins (ADR-005)

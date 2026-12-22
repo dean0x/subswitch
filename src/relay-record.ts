@@ -9,6 +9,7 @@ import { z } from "zod";
 import { CodexIngressHealthSchema } from "./codex-health.js";
 import { CONTROL_CHARS } from "./logger.js";
 import { RedirectSummarySchema } from "./model-redirect.js";
+import { OllamaSnapshotStateSchema } from "./ollama-snapshot.js";
 import { isPrivateFile, stagePrivateWrite, type StagedPrivateWrite } from "./private-file.js";
 import { err, ok, type Result } from "./result.js";
 import { isPrivateFolder } from "./routing/state-dir.js";
@@ -80,6 +81,7 @@ const HealthSchema = z.strictObject({
     state: z.enum(["removed", "on", "off"]).optional(),
   })).optional(),
   codexIngress: z.strictObject(CodexIngressHealthSchema.shape).optional(),
+  ollama: OllamaSnapshotStateSchema.extend({ enabled: z.boolean() }).optional(),
   modelRedirects: RedirectSummarySchema.optional(),
 }).refine(({ pid, nonce }) => (pid === undefined) === (nonce === undefined));
 

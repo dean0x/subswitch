@@ -8,13 +8,13 @@ it("refuses protected provider blocks as whole project keys", () => {
     const result = loadConfig({
       cwd: "/project", globalConfigPath: "/user/config.json", env: {},
       readFile: path => path === "/user/config.json" ? "{}" : JSON.stringify({
-        providers: { codex: {}, together: null, kimi: {}, gemini: {}, cursor: {}, zai },
+        providers: { codex: {}, together: null, kimi: {}, gemini: {}, cursor: {}, zai, agy: {}, ollama: {} },
       }),
     });
 
     assert.ok(!result.ok);
     assert.match(result.error.message,
-      /^providers\.together, providers\.kimi, providers\.gemini, providers\.cursor, providers\.zai not allowed in project configuration/);
+      /^providers\.together, providers\.kimi, providers\.gemini, providers\.cursor, providers\.zai, providers\.agy, providers\.ollama not allowed in project configuration/);
   }
 });
 
@@ -170,6 +170,13 @@ it("TP-59 pins every fixed key in the on-disk config schema", () => {
     "providers.kimi.region",
     "providers.kimi.requestTimeoutMs",
     "providers.kimi.streamIdleTimeoutMs",
+    "providers.ollama",
+    "providers.ollama.address",
+    "providers.ollama.connectTimeoutMs",
+    "providers.ollama.enabled",
+    "providers.ollama.requestTimeoutMs",
+    "providers.ollama.startTimeoutMs",
+    "providers.ollama.streamIdleTimeoutMs",
     "providers.together",
     "providers.together.aliases",
     "providers.together.allowInsecureBaseUrl",

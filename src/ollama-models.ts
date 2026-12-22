@@ -186,6 +186,15 @@ const RULE_SETS: ReadonlyMap<string, OllamaRuleSet> = new Map(
   }]),
 );
 
+export const OLLAMA_MODEL_QUALIFIER = "ollama:";
+
+/** Only the exact spelling can select the local route. */
+export function ollamaModelNameKind(name: string | undefined): "exact" | "near_miss" | undefined {
+  if (name === undefined) return undefined;
+  if (name.startsWith(OLLAMA_MODEL_QUALIFIER)) return "exact";
+  return /^\s*ollama:/i.test(name) ? "near_miss" : undefined;
+}
+
 export function parseOllamaModelId(input: unknown): Result<string, "invalid_id"> {
   if (typeof input !== "string" || input.length > MAX_ID_LENGTH || input.includes("..") ||
     !MODEL_ID.test(input) || DIGEST_REFERENCE.test(input)) {

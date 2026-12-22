@@ -85,15 +85,18 @@ const REJECTED = "ollama_request_rejected";
 const expected = {
   off: [400, INVALID, "Ollama is not turned on.", "", undefined],
   invalid_id: [400, INVALID, "Invalid model id after the ollama: qualifier.", "", "invalid_qualified"],
+  invalid_qualifier: [400, INVALID, "Use ollama:<name> with a lower-case prefix and no leading space.", "", "invalid_qualified"],
+  unsupported_path: [400, INVALID, "This path does not support ollama: models.", "", undefined],
   unread_model: [400, INVALID, "Subswitch could not read the model of this request, and the request names an ollama: model.", "Put the model field first in the request body.", "ollama_unread_model"],
   request_invalid: [400, INVALID, "The request has a malformed body or history for the Ollama route.", "", REJECTED],
   content_unsupported: [400, INVALID, "This Ollama model cannot take some content of this request without loss.", "Pick a model that supports this content, or remove it.", REJECTED],
-  not_installed: [400, INVALID, "Ollama is not installed on this machine.", "Install it from https://ollama.com/download, then pull a model with tool support.", "ollama_not_installed"],
+  not_installed: [400, INVALID, "Subswitch found no Ollama that it can start.", "Subswitch does not start an Ollama from Homebrew on Apple silicon; start it yourself, then the route works. To install Ollama, go to https://ollama.com/download.", "ollama_not_installed"],
   too_old: [400, INVALID, "This Ollama version is too old for Subswitch.", "Update Ollama to 0.40.23 or newer. Download it from https://ollama.com/download.", "ollama_version_unsupported"],
   not_ollama: [400, INVALID, "The server at the Ollama address did not answer as Ollama.", "Check providers.ollama.address or stop the other program on that port.", "ollama_server_unrecognized"],
   owner_refused: [400, INVALID, "The Ollama server is not run by your user.", "Run Ollama as your own user.", "ollama_owner_refused"],
   listener_exposed: [400, INVALID, "The Ollama server listens on every network interface, so Subswitch does not send prompts to it.", "Set Ollama to listen on this computer only.", "ollama_listener_exposed"],
   owner_unverified: [503, API, "Subswitch could not check who runs the Ollama server.", "Retry; if it repeats, run subswitch doctor.", "ollama_owner_unverified"],
+  relay_record_unavailable: [503, API, "Subswitch could not save its relay record.", "Correct the state folder and restart Subswitch.", undefined],
   start_failed: [503, API, "Ollama did not start.", "Open Ollama once, then retry.", "ollama_start_failed", "30"],
   start_timeout: [503, API, "Ollama is still starting.", "Retry in a few seconds.", "ollama_start_timeout", "5"],
   unreachable: [503, API, "Subswitch could not reach the Ollama server.", "Run subswitch doctor.", "ollama_unreachable"],
@@ -117,7 +120,7 @@ const expected = {
   timeout: [504, API, "Ollama request timed out.", "Raise providers.ollama.requestTimeoutMs or streamIdleTimeoutMs.", "ollama_timeout"],
 } as const satisfies Readonly<Record<OllamaErrorCode, readonly [number, string, string, string, string | undefined, string?]>>;
 
-it("renders each row with its fixed reply and one event, or leaves the event to the off route", () => {
+it("renders the reply and optional event for each error", () => {
   assert.deepEqual(Object.keys(OLLAMA_ERRORS).sort(), Object.keys(expected).sort());
   for (const code in expected) {
     const row = code as keyof typeof expected;

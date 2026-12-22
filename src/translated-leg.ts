@@ -104,6 +104,23 @@ type CollectFramesOptions = Pick<FrameSinkOptions, "name" | "maxAggregateBytes" 
   Pick<TranslatedLegOptions<unknown>, "aggregateFrames" | "abortOnResponseTimeout" | "countAggregateUtf8Bytes" |
     "aggregateErrorReply" | "getStreamErrorReply">;
 type LegTimeouts = Pick<TranslatedLegOptions<unknown>, "requestTimeoutMs" | "streamIdleTimeoutMs">;
+interface LegLifecycle {
+  readonly signal: AbortSignal;
+  readonly resetIdle: () => void;
+}
+interface LegDeadline {
+  readonly deadline: number;
+  readonly now: () => number;
+  readonly after?: (ms: number, run: () => void) => () => void;
+  readonly parentSignal: AbortSignal;
+}
+
+export const LEG_TIMEOUT = Symbol("leg timeout");
+
+function afterTimer(ms: number, run: () => void): () => void {
+  const timer = setTimeout(run, ms).unref();
+  return () => clearTimeout(timer);
+}
 
 const signInFailure = (reason: LegOutcome["reason"], error: ProxyError): LegOutcome =>
   ({ kind: "sign_in_failed", reason, error });
@@ -292,9 +309,9 @@ const relayUpstreamError = async <C>(options: TranslatedLegOptions<C>, upstream:
   replyRenderedError(error, mapped ? signInFailure("upstream_auth", { kind: "auth", message: error.message }) : undefined);
 };
 
-const streamFailure = (options: RunnerErrorOptions, signal: AbortSignal): ProxyError =>
+const streamFailure = (options: RunnerErrorOptions, signal: AbortSignal, diagnostic?: string): ProxyError =>
   signal.aborted && options.renderRunnerError !== undefined ? timeoutError(options)
-    : runnerError(options, { kind: "upstream", message: `${options.name} stream interrupted` });
+    : runnerError(options, { kind: "upstream", message: `${options.name} stream interrupted` }, diagnostic);
 
 export const streamFrames = async (res: ServerResponse, options: Omit<FrameSinkOptions, "maxAggregateBytes">, streams: FramePipeline,
   signal: AbortSignal): Promise<void> => {
@@ -343,7 +360,7 @@ export const collectFrames = async (res: ServerResponse, options: CollectFramesO
   if (interrupted) {
     replyError(signal.aborted && options.abortOnResponseTimeout
       ? timeoutError(options)
-      : streamFailure(options, signal));
+      : streamFailure(options, signal, aggregateSize > options.maxAggregateBytes ? "aggregate_limit" : undefined));
     return;
   }
   const aggregated = options.aggregateFrames(frames);
@@ -360,32 +377,42 @@ export const collectFrames = async (res: ServerResponse, options: CollectFramesO
 
 /** Share the request abort signal with the leg. Start the idle timer on the first reset. */
 export const withLegLifecycle = async <T>(res: ServerResponse, options: LegTimeouts,
-  body: (signal: AbortSignal, resetIdle: () => void) => Promise<T>): Promise<T> => {
+  body: (signal: AbortSignal, resetIdle: () => void) => Promise<T>, limit?: LegDeadline): Promise<T> => {
   const controller = new AbortController();
+  const signal = limit === undefined ? controller.signal : AbortSignal.any([controller.signal, limit.parentSignal]);
   const onClientClose = (): void => {
     if (!res.writableFinished) controller.abort();
   };
+  if (res.destroyed) onClientClose();
   res.on("close", onClientClose);
-  const totalTimer = setTimeout(() => controller.abort(), options.requestTimeoutMs);
-  totalTimer.unref();
-  let idleTimer: NodeJS.Timeout | undefined;
+  const after = limit?.after ?? afterTimer;
+  const remaining = () => limit === undefined ? Infinity : limit.deadline - limit.now();
+  const timeout = () => controller.abort(LEG_TIMEOUT);
+  const schedule = (ms: number) => {
+    const delay = Math.min(ms, remaining());
+    if (delay > 0) return after(delay, timeout);
+    timeout();
+    return undefined;
+  };
+  const stopTotal = schedule(options.requestTimeoutMs);
+  let stopIdle: (() => void) | undefined;
   const resetIdle = (): void => {
-    if (idleTimer !== undefined) clearTimeout(idleTimer);
-    idleTimer = setTimeout(() => controller.abort(), options.streamIdleTimeoutMs);
-    idleTimer.unref();
+    stopIdle?.();
+    if (!signal.aborted) stopIdle = schedule(options.streamIdleTimeoutMs);
   };
 
   try {
-    return await body(controller.signal, resetIdle);
+    return await body(signal, resetIdle);
   } finally {
-    clearTimeout(totalTimer);
-    if (idleTimer !== undefined) clearTimeout(idleTimer);
+    stopTotal?.();
+    stopIdle?.();
     res.off("close", onClientClose);
   }
 };
 
-export const runTranslatedLeg = async <C>(res: ServerResponse, options: TranslatedLegOptions<C>): Promise<LegOutcome | undefined> => {
-  return withLegLifecycle(res, options, async (signal, resetIdle) => {
+export const runTranslatedLeg = async <C>(res: ServerResponse, options: TranslatedLegOptions<C>, lifecycle?: LegLifecycle)
+: Promise<LegOutcome | undefined> => {
+  const run = async (signal: AbortSignal, resetIdle: () => void): Promise<LegOutcome | undefined> => {
     let outcome: LegOutcome | undefined;
     const replyRenderedError: ReplyRenderedError = (error, mapped) => {
       outcome = respondLegError(res, error, options.handOff, mapped);
@@ -423,5 +450,6 @@ export const runTranslatedLeg = async <C>(res: ServerResponse, options: Translat
     if (options.wantStream) await streamFrames(res, options, streams, signal);
     else await collectFrames(res, options, streams, signal, replyError);
     return undefined;
-  });
+  };
+  return lifecycle === undefined ? withLegLifecycle(res, options, run) : run(lifecycle.signal, lifecycle.resetIdle);
 };

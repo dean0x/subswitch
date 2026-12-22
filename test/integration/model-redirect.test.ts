@@ -35,8 +35,10 @@ const fixture = async (t: TestContext, options: {
   readonly logger?: Logger;
   readonly codexHandler?: UpstreamHandler;
   readonly withTogether?: boolean;
+  readonly ollamaOff?: true;
+  readonly origin?: UpstreamHandler;
 } = {}) => {
-  const anthropic = await startFakeUpstream((_req, res, data) => res.end(data));
+  const anthropic = await startFakeUpstream(options.origin ?? ((_req, res, data) => res.end(data)));
   t.after(anthropic.close);
   const sse = await readFile(new URL("../fixtures/response/text-only.sse", import.meta.url), "utf8");
   const codex = await startFakeUpstream((req, res, data, index) => {
@@ -58,6 +60,7 @@ const fixture = async (t: TestContext, options: {
     providers: {
       codex: { baseUrl: codex.url, oauthTokenUrl: `${codex.url}/token`, authFile, aliases: options.aliases },
       together: { baseUrl: `${together.url}/v1` },
+      ...(options.ollamaOff ? { ollama: { enabled: false } } : {}),
     },
     codexIngress: { enabled: true, apiBaseUrl: `${codex.url}/v1`, subscriptionBaseUrl: `${codex.url}/backend-api/codex` },
     limits: { maxBufferedBodyBytes: options.window },
@@ -136,6 +139,57 @@ it("logs one startup warning per enabled metered rule at warn level", async (t) 
     `level=warn event=model_redirect_metered model=${SOURCE}->${TOGETHER_TARGET}`,
     `level=warn event=model_redirect_metered model=${second}->${TOGETHER_TARGET}`,
   ]);
+});
+
+const LOCAL_TARGET = "ollama:gemma4";
+const offMessage = `Ollama is not turned on. Model redirect rule: ${SOURCE}.`;
+
+async function expectLocalOff(response: Response) {
+  assert.equal(response.status, 400);
+  assert.deepEqual(await response.json(), {
+    type: "error", error: { type: "invalid_request_error", message: offMessage },
+  });
+}
+
+it("names the target rule when Ollama is off without forwarding any bytes", async t => {
+  const { post, anthropic, codex, together, logs, proxy } = await fixture(t, {
+    ollamaOff: true, modelRedirects: { [SOURCE]: { target: LOCAL_TARGET } }, window: 4096,
+  });
+  for (const path of ["/v1/messages", "/v1/messages/count_tokens"]) {
+    await expectLocalOff(await post(body, path));
+    await expectLocalOff(await post(JSON.stringify({ ...message, padding: "x".repeat(5000) }), path));
+  }
+  for (const upstream of [anthropic, codex, together]) {
+    assert.equal(upstream.requests.length, 0);
+    assert.equal(upstream.bytesReceived, 0);
+  }
+  assert.deepEqual(proxy.refusedStoreCalls, []);
+  assert.deepEqual(logs.filter(line => line.includes("event=model_redirect_ollama_off")), [
+    `level=warn event=model_redirect_ollama_off model=${SOURCE}->ollama:gemma4:latest`,
+  ]);
+});
+
+it("names the fallback rule when Ollama is off and sends no bytes to later targets", async t => {
+  const { post, anthropic, codex, together, proxy } = await fixture(t, {
+    ollamaOff: true,
+    modelRedirects: { [SOURCE]: { primary: "anthropic", fallbacks: [{ target: LOCAL_TARGET }, { target: TARGET }] } },
+    origin: (_req, res) => res.writeHead(429, { "anthropic-ratelimit-unified-status": "rejected" }).end("fixture limit"),
+  });
+  const first = await post();
+  assert.equal(codex.requests.length, 0);
+  assert.equal(codex.bytesReceived, 0);
+  await expectLocalOff(first);
+  const { bytesReceived } = anthropic;
+  assert.ok(bytesReceived > 0);
+  const second = await post();
+  for (const upstream of [codex, together]) {
+    assert.equal(upstream.requests.length, 0);
+    assert.equal(upstream.bytesReceived, 0);
+  }
+  await expectLocalOff(second);
+  assert.deepEqual(anthropic.requests.map(req => req.body), [Buffer.from(body)]);
+  assert.equal(anthropic.bytesReceived, bytesReceived);
+  assert.deepEqual(proxy.refusedStoreCalls, []);
 });
 
 it("sends messages to the canonical target and logs the source and target leg once", async (t) => {

@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { once } from "node:events";
 import { syncBuiltinESMExports } from "node:module";
+import { createConnection } from "node:net";
+import { Worker } from "node:worker_threads";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -37,6 +40,31 @@ async function macProof(a: string, b: string, connection = peer) {
   });
   return { result, calls };
 }
+
+test("macOS proves a real listener after its late accept", { skip: process.platform !== "darwin" }, async t => {
+  const permit = new Int32Array(new SharedArrayBuffer(4));
+  const release = () => { Atomics.store(permit, 0, 1); Atomics.notify(permit, 0); };
+  const worker = new Worker(new URL("../helpers/late-accept-worker.mjs", import.meta.url), { workerData: permit.buffer });
+  t.after(async () => { release(); await worker.terminate(); });
+  const [port] = await once(worker, "message");
+  assert.ok(Number.isInteger(port) && port > 1024 && port !== 11434);
+  const socket = createConnection({ host: "127.0.0.1", port });
+  t.after(() => { socket.destroy(); });
+  await once(socket, "connect");
+  assert.ok(socket.localPort);
+  const tuple: OllamaOwnerConnection = { client: { host: "127.0.0.1", port: socket.localPort, family: 4 },
+    server: { host: "127.0.0.1", port, family: 4 } };
+  let scans = 0;
+  const run = owner.createLsofRunner(childProcess.execFile);
+  const result = await owner.proveOllamaOwner(tuple, { ...budget(), deadline: Date.now() + 5_000 }, {
+    platform: "darwin", uid: process.getuid?.(),
+    async runLsof(...args) {
+      try { return await run(...args); } finally { if (++scans === 1) release(); }
+    },
+  });
+  assert.deepEqual(result, { ok: true, value: { pid: process.pid } });
+  assert.ok(scans >= 3);
+});
 
 test("macOS uses both port filters, intersects LISTEN, and requests every parsed field", async () => {
   assert.equal(typeof owner.proveOllamaOwner, "function");
@@ -152,7 +180,7 @@ const acceptedRow = row("0200007F:2CAA", "0100007F:9C40", "01", "612");
 const listenRow = row("0200007F:2CAA", "00000000:0000", "0A", "611");
 const uidLine = `Name:\tfixture\nUid:\t${ownerUid}\t${ownerUid}\t${ownerUid}\t${ownerUid}\n`;
 const otherUids = [502, 503, 504, 505] as const;
-const otherIdentity = (path: string) => path === "/proc/101/status" ? `Uid:\t${otherUids.join("\t")}\n` : undefined;
+const otherIdentity = (path: string) => /^\/proc\/(?:90|101)\/status$/.test(path) ? `Uid:\t${otherUids.join("\t")}\n` : undefined;
 const stat = (pid: string, start = "321") => `${pid} (a name ) with parentheses) S ${"0 ".repeat(18)}${start} 0\n`;
 
 function fakeProc(opts: {
@@ -213,7 +241,8 @@ test("Linux proves the reversed established tuple and joins every listen inode t
 test("Linux refuses foreign, shared, unprovable, exposed and mixed evidence", async () => {
   assert.deepEqual(await linuxProof(fakeProc({ tcp: procHeader + listenRow + acceptedRow.replace(" 501 ", " 502 ") })), denied("owner_refused"));
   assert.deepEqual(await linuxProof(fakeProc({ tcp: procHeader + listenRow.replace(" 501 ", " 502 ") + acceptedRow })), denied("owner_refused"));
-  assert.deepEqual(await linuxProof(fakeProc({ procs: { "100": { "4": "socket:[611]", "5": "socket:[612]" }, "101": { "8": "socket:[612]" } } })), denied());
+  assert.deepEqual(await linuxProof(fakeProc({ procs: { "100": { "5": "socket:[612]" }, "101": { "4": "socket:[611]", "8": "socket:[612]" }, "99": { "8": "socket:[612]" } },
+    text: (path) => path === "/proc/99/status" ? uidLine.replaceAll("501", "502") : undefined })), denied());
   assert.deepEqual(await linuxProof(fakeProc({ procs: { "100": { "5": "socket:[612]" }, "101": { "4": "socket:[611]" } } })), denied("owner_refused"));
   assert.deepEqual(await linuxProof(fakeProc({ tcp6: proc6Header + row("0".repeat(32) + ":2CAA", "0".repeat(32) + ":0000", "0A", "614") })), denied("listener_exposed"));
   for (const bad of ["", procHeader, procHeader + listenRow + acceptedRow.trimEnd(),
@@ -237,13 +266,14 @@ test("the Linux source reads a file at the cap and refuses one byte more", async
   const dir = await mkdtemp(join(tmpdir(), "subswitch-owner-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const path = join(dir, "tcp");
-  const cap = 16;
-  const content = "x".repeat(cap);
   const signal = new AbortController().signal;
-  await writeFile(path, content);
-  assert.equal(await owner.linuxOwnerSource.text(path, cap, signal), content);
-  await writeFile(path, content + "x");
-  assert.equal(await owner.linuxOwnerSource.text(path, cap, signal), "");
+  for (const cap of [16, 100_000]) {
+    const content = "0123456789".repeat(cap / 2).slice(0, cap);
+    await writeFile(path, content);
+    assert.equal(await owner.linuxOwnerSource.text(path, cap, signal), content);
+    await writeFile(path, content + "x");
+    assert.equal(await owner.linuxOwnerSource.text(path, cap, signal), "");
+  }
 });
 
 test("Linux skips the unreadable processes of a systemd user session and proves the owner", async () => {
@@ -284,8 +314,8 @@ test("Linux refuses a holder when any of its four UIDs is not the relay UID", as
 
 test("Linux ignores a process or descriptor that ends during the scan", async () => {
   for (const code of ["ENOENT", "ESRCH"]) {
-    for (const path of ["/proc/101/stat", "/proc/101/status", "/proc/101/fd", "/proc/101/fd/5"]) {
-      assert.deepEqual(await linuxProof(fakeProc({ fails: { [path]: code } })), proven, `${code} ${path}`);
+    for (const path of ["/proc/90/stat", "/proc/90/status", "/proc/90/fd", "/proc/90/fd/5"]) {
+      assert.deepEqual(await linuxProof(fakeProc({ procs: beforeServer, fails: { [path]: code } })), proven, `${code} ${path}`);
     }
     for (const path of ["/proc/100/stat", "/proc/100/status", "/proc/100/fd", "/proc/100/fd/4", "/proc/100/fd/5"]) {
       assert.deepEqual(await linuxProof(fakeProc({ fails: { [path]: code } })), denied(), `${code} ${path}`);
@@ -303,7 +333,8 @@ test("Linux accepts a changed process list during the scan", async () => {
 });
 
 test("Linux returns unverified when the holder ends after its descriptors were read", async () => {
-  for (const count of [2, 3]) {
+  // Read 1 gives the name, read 2 comes before the descriptors.
+  for (const count of [3, 4]) {
     const proc = fakeProc({ text: (path, n) => {
       if (path === "/proc/100/stat" && n === count) throw Object.assign(new Error("ended"), { code: "ESRCH" });
       return undefined;
@@ -312,23 +343,90 @@ test("Linux returns unverified when the holder ends after its descriptors were r
   }
 });
 
+/** Process 90 comes before the server in the process list. */
+const beforeServer = { "90": { "5": "/dev/null", "6": "socket:[613]" }, "100": { "4": "socket:[611]", "5": "socket:[612]" } };
+
 test("Linux returns unverified for any other read error, even for another user", async () => {
   for (const code of ["EIO", "EPERM", "EMFILE"]) {
-    for (const path of ["/proc/101/fd", "/proc/101/fd/5"]) {
-      assert.deepEqual(await linuxProof(fakeProc({ fails: { [path]: code }, text: otherIdentity })), denied(), `${code} ${path}`);
+    for (const path of ["/proc/90/fd", "/proc/90/fd/5"]) {
+      assert.deepEqual(await linuxProof(fakeProc({ procs: beforeServer, fails: { [path]: code }, text: otherIdentity })), denied(), `${code} ${path}`);
     }
   }
-  assert.deepEqual(await linuxProof(fakeProc({ fails: { "/proc/101/stat": "EACCES" } })), denied());
+  assert.deepEqual(await linuxProof(fakeProc({ procs: beforeServer, fails: { "/proc/90/stat": "EACCES" } })), denied());
 });
 
 test("Linux returns unverified for EACCES after the first link of a process was read", async () => {
-  const procs = { "100": { "4": "socket:[611]", "5": "socket:[612]" }, "101": { "5": "/dev/null", "6": "socket:[613]" } };
-  assert.deepEqual(await linuxProof(fakeProc({ procs, fails: { "/proc/101/fd/6": "EACCES" }, text: otherIdentity })), denied());
-  const proc = fakeProc({ text: otherIdentity });
+  assert.deepEqual(await linuxProof(fakeProc({ procs: beforeServer, fails: { "/proc/90/fd/6": "EACCES" }, text: otherIdentity })), denied());
+  const proc = fakeProc({ procs: beforeServer, text: otherIdentity });
   assert.deepEqual(await linuxProof({ ...proc, async *entries(path) {
     yield* proc.entries(path);
-    if (path === "/proc/101/fd") throw Object.assign(new Error("partial folder"), { code: "EACCES" });
+    if (path === "/proc/90/fd") throw Object.assign(new Error("partial folder"), { code: "EACCES" });
   } }), denied());
+});
+
+/** Record the order in which the proof opens the descriptor folders. */
+function watchScan(source: LinuxOwnerSource) {
+  const scanned: string[] = [];
+  return { scanned, source: { ...source, entries(path: string) {
+    const [, pid] = /^\/proc\/(\d+)\/fd$/.exec(path) ?? [];
+    if (pid !== undefined) scanned.push(pid);
+    return source.entries(path);
+  } } };
+}
+const named = (pid: string, name: string, start = "321") => stat(pid, start).replace("a name ) with parentheses", name);
+
+test("Linux looks at processes with the server name first and stops at the one that holds every socket", async () => {
+  const names: Readonly<Record<string, string>> = { "/proc/95/stat": named("95", "ollama"), "/proc/100/stat": named("100", "ollama") };
+  const { scanned, source } = watchScan(fakeProc({
+    procs: { ...beforeServer, "95": { "3": "/dev/null" } }, text: (path) => names[path],
+    // A full scan refuses this error.
+    fails: { "/proc/90/fd": "EIO" },
+  }));
+  assert.deepEqual(await linuxProof(source), proven);
+  assert.deepEqual(scanned, ["95", "100"]);
+});
+
+test("Linux gives the server name no weight as evidence", async () => {
+  const { scanned, source } = watchScan(fakeProc({ procs: beforeServer, text: (path) => path === "/proc/90/stat" ? named("90", "ollama") : undefined }));
+  assert.deepEqual(await linuxProof(source), proven);
+  assert.deepEqual(scanned, ["90", "100"]);
+  const other = fakeProc({ text: (path) => path === "/proc/100/stat" ? named("100", "ollama") :
+    path === "/proc/100/status" ? uidLine.replaceAll("501", "502") : undefined });
+  assert.deepEqual(await linuxProof(other), denied("owner_refused"));
+});
+
+test("Linux proves one holder of every socket even if another process of the user shares one of them", async () => {
+  const procs = { ...beforeServer, "90": { "8": "socket:[612]" } };
+  assert.deepEqual(await linuxProof(fakeProc({ procs })), proven);
+  const foreign = (path: string) => path === "/proc/90/status" ? uidLine.replaceAll("501", "502") : undefined;
+  assert.deepEqual(await linuxProof(fakeProc({ procs, text: foreign })), denied("owner_refused"));
+});
+
+test("Linux looks at the last owner first, and only for the same port, process and start time", async () => {
+  const starts = ["321"];
+  const { scanned, source } = watchScan(fakeProc({ procs: beforeServer,
+    text: (path) => path === "/proc/100/stat" ? stat("100", starts.at(-1)) : undefined }));
+  const prove = owner.createOllamaOwnerProver({ platform: "linux", uid: ownerUid, proc: source });
+  const scan = async (connection = peer) => {
+    scanned.length = 0;
+    return { result: await prove(connection, budget()), order: scanned.join() };
+  };
+  assert.deepEqual(await scan(), { result: proven, order: "90,100" });
+  assert.deepEqual(await scan(), { result: proven, order: "100" });
+  starts.push("322");
+  assert.deepEqual(await scan(), { result: proven, order: "90,100" });
+  assert.deepEqual(await scan(), { result: proven, order: "100" });
+  assert.deepEqual((await scan({ ...peer, client: { ...peer.client, port: 40001 } })).result, denied());
+  assert.deepEqual(await scan(), { result: proven, order: "90,100" }, "a failed proof clears the last owner");
+});
+
+test("Linux scans every other process when the last owner does not hold this connection", async () => {
+  const procs: Record<string, Record<string, string>> = { "100": { "4": "socket:[611]", "5": "socket:[612]" }, "101": {} };
+  const prove = owner.createOllamaOwnerProver({ platform: "linux", uid: ownerUid, proc: fakeProc({ procs }) });
+  assert.deepEqual(await prove(peer, budget()), proven);
+  procs["101"] = { "5": "socket:[612]" };
+  procs["100"] = { "4": "socket:[611]" };
+  assert.deepEqual(await prove(peer, budget()), denied("owner_refused"));
 });
 
 test("Linux proves an IPv4 owner without an IPv6 table and treats a changed table set as unverified", async () => {
@@ -397,7 +495,7 @@ test("Linux accounts for IPv6 and checks the process UID, start time and refresh
     row(`${loop}:2CAA`, `${loop}:9C40`, "01", "612");
   assert.deepEqual(await linuxProof(fakeProc({ tcp: procHeader, tcp6 }), v6Peer), proven);
   assert.deepEqual(await linuxProof(fakeProc({ tcp: procHeader, tcp6 }), peer), denied());
-  for (const [path, count, value] of [["/proc/100/stat", 2, stat("100", "322")], ["/proc/100/stat", 3, stat("100", "322")],
+  for (const [path, count, value] of [["/proc/100/stat", 3, stat("100", "322")], ["/proc/100/stat", 4, stat("100", "322")],
     ["/proc/100/status", 2, uidLine.replaceAll("501", "502")], ["/proc/100/status", 3, uidLine.replaceAll("501", "502")],
     ["/proc/net/tcp", 2, procHeader + listenRow + acceptedRow.replace(" 612 ", " 622 ")]] as const) {
     assert.deepEqual(await linuxProof(fakeProc({ text: (p, n) => p === path && n === count ? value : undefined })), denied(), `${path} read ${count}`);

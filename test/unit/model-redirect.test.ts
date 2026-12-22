@@ -383,6 +383,15 @@ describe("buildRedirectTable", () => {
   });
 });
 
+const localTarget = "ollama:gemma4";
+
+it("TP-62: accepts a local redirect target without metered opt-in", () => {
+  const config = parsedConfig(load({ [source]: { target: localTarget } }));
+  const result = build(config);
+  assert.ok(result.ok);
+  assert.partialDeepStrictEqual(targetFor(result.value), { id: "gemma4:latest", metered: false });
+});
+
 describe("primary redirect rules", () => {
   const ruleFor = (...fallbacks: { target: string; metered?: true }[]) => ({
     [source]: { primary: "anthropic", fallbacks },
@@ -461,6 +470,7 @@ describe("primary redirect rules", () => {
       "acp-cli": { target: "codex:sol", refusal: "target does not support fallback",
         credential: { kind: "acp-cli", displayName: "Fixture CLI", active: true } },
       removed: { target: "gemini:gemini-4-hydrogen-low", refusal: "target route was removed" },
+      local: { target: localTarget },
     };
     for (const [kind, { refusal, target, credential }] of Object.entries(cases)) {
       if (kind === "plan-key") continue;

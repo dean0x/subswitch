@@ -39,7 +39,7 @@ for (const command of ["doctor", "models"] as const) {
     await mkdir(folders.cacheHome);
     await link(binaryPath, candidate);
     const opts = options(folders.cacheHome, folders.cacheHome);
-    await writeFile(folders.configFile, JSON.stringify(await offlineDoctorConfig()));
+    await writeFile(folders.configFile, JSON.stringify(await offlineDoctorConfig({ providers: { ollama: { enabled: false } } })));
     const absent = await runCliChild(folders, [command], opts);
     const calls = await readExecLog(folders);
     assert.deepEqual(calls.filter((line) => line !== "execFile /usr/bin/security"), ["preload"]);

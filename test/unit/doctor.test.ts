@@ -5,6 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { mkdtemp, mkdir, writeFile, rm, realpath } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
+import { createConnection } from "node:net";
 import type { AgyRunner } from "../../src/agy-runner.js";
 import { prepareAgyWorkspaces, type AgyWorkspaceFault } from "../../src/agy-workspace.js";
 import { listenServer } from "../../src/server.js";
@@ -23,11 +24,16 @@ import {
 import { err, ok } from "../../src/result.js";
 import { registerExactCredential } from "../../src/errors.js";
 import { loadConfig, providerConfigFor, type Config } from "../../src/config.js";
-import { PROVIDER_KEY_SPECS } from "../../src/api-key-specs.js";
+import { NO_KEY, PROVIDER_KEY_SPECS } from "../../src/api-key-specs.js";
 import { PROVIDER_IDS, type ProviderId, type RoutingTable } from "../../src/models.js";
 import { checkAgentModels } from "../../src/agent-scan.js";
 import { TOGETHER_API_KEY_ENV } from "../../src/together-auth.js";
 import { buildTestDeps, refusingProviderDeps } from "../helpers/server-deps.js";
+import { parseOllamaTagsReply, projectOllamaShowEvidence } from "../../src/ollama-discovery.js";
+import { ollamaSnapshotLocation, stageOllamaSnapshot } from "../../src/ollama-snapshot.js";
+import { parseOllamaAddress } from "../../src/ollama-address.js";
+import { ollamaShowForbidden, ollamaShowReply } from "../fixtures/ollama-replies.js";
+import { doctorEndpoint, doctorEvidence, doctorInstall, doctorOwner, doctorTag, doctorVersion, noOllama } from "../helpers/ollama-doctor.js";
 
 const healthResponse = (modelRedirects?: unknown): DoctorIO["httpGet"] => async () => ({
   ok: true,
@@ -198,6 +204,7 @@ const defaultConfig = (): Config => {
 };
 
 const allPassIO = (lines: string[]) => ({
+  ollama: noOllama,
   write: (line: string) => lines.push(line),
   readAuthFile: async (): Promise<string> =>
     // Minimal valid auth JSON that inspectAuthFile will parse successfully.
@@ -665,6 +672,142 @@ describe("runDoctor", () => {
   });
 });
 
+it("TP-62: reports local status without an auth check or TLS probe to Ollama", async () => {
+  const loaded = loadConfig({ configPath: "fixture", env: {},
+    readFile: () => '{"providers":{"ollama":{"address":"127.9.8.7:11435"}}}' });
+  assert.ok(loaded.ok);
+  const lines: string[] = [];
+  const hosts: string[] = [];
+  const io: DoctorIO = { ...allPassIO(lines), tlsConnect: async host => {
+    hosts.push(host);
+    return { kind: "reachable" };
+  } };
+  const { config, configuredProviders } = loaded.value;
+  assert.equal(await runDoctor(config, "fixture", true, io, configuredProviders), 0);
+  assert.match(lines.join("\n"), /Subswitch found no Ollama that it can start\..*Homebrew on Apple silicon; start it yourself, then the route works\..*https:\/\/ollama\.com\/download/);
+  assert.ok(!hosts.includes("127.9.8.7"));
+  assert.equal(PROVIDER_KEY_SPECS.ollama, NO_KEY);
+});
+
+async function textDoctor(ollama: NonNullable<DoctorIO["ollama"]>, address: string, enabled = true) {
+  const loaded = loadConfig({ configPath: "fixture", globalConfigPath: false, env: {}, readFile: () => "{}" });
+  assert.ok(loaded.ok);
+  const { config } = loaded.value;
+  const endpoint = parseOllamaAddress(address);
+  assert.ok(endpoint.ok);
+  const lines: string[] = [];
+  const code = await runDoctor({ ...config, providers: { ...config.providers,
+    ollama: { ...config.providers.ollama, address: endpoint.value, enabled } } },
+    "fixture", true, { ...allPassIO(lines), ollama });
+  assert.equal(code, 0);
+  return lines.join("\n");
+}
+
+it("shows checked facts and pending models under auto without show or chat", async (t) => {
+  const invalid = "bad\u0001\u202e\u200bname";
+  const names = ["ready", "no-tools", "no-capabilities", "short", "pending", "forbidden", "no-runner", "remote", "a:cloud", "new-key"];
+  const models = [...names.map(name => doctorTag(name.includes(":") ? name : `${name}:latest`)), doctorTag(invalid)];
+  const tags = JSON.stringify({ models: models.map(model => model.name === "remote:latest" ? { ...model, remote_host: "" } :
+    model.name === "new-key:latest" ? { ...model, surprise: true } : model) });
+  const paths: string[] = [];
+  const fake = await doctorEndpoint(t, (req, res) => {
+    paths.push(`${req.method} ${req.url}`);
+    res.end(req.url === "/api/version" ? JSON.stringify({ version: doctorVersion }) : tags);
+  });
+  const parsed = parseOllamaTagsReply(tags, fake.address, doctorVersion);
+  assert.ok(parsed.ok);
+  const evidence = parsed.value.rows.flatMap(row => {
+    if (row.kind !== "show" || row.key.canonicalName === "pending:latest") return [];
+    const name = row.key.canonicalName;
+    if (name === "forbidden:latest") return [projectOllamaShowEvidence(row, 403, ollamaShowForbidden).evidence];
+    if (name === "no-tools:latest" || name === "no-capabilities:latest") return [projectOllamaShowEvidence(row, 200,
+      JSON.stringify({ ...ollamaShowReply, capabilities: name === "no-tools:latest" ? [] : undefined })).evidence];
+    const facts = doctorEvidence(fake.address, name);
+    return [{ ...facts, trainedContext: name === "short:latest" ? 16_384 : facts.trainedContext,
+      runnerKind: name === "no-runner:latest" ? undefined : facts.runnerKind }];
+  });
+  const directory = await mkdtemp(join(await realpath(tmpdir()), "doctor-text-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const staged = await stageOllamaSnapshot(directory, fake.address, { serverVersion: doctorVersion, revision: 1, evidence });
+  assert.ok(staged.ok);
+  assert.ok((await staged.value.publish(() => true)).ok);
+  const calls: string[] = [];
+  const output = await textDoctor({ binaryFs: doctorInstall(false, calls), proveOwner: doctorOwner, snapshotDirectory: directory }, fake.address);
+  assert.deepEqual(calls, []);
+  assert.match(output, /ollama status:\s+ready/);
+  assert.ok(output.includes(fake.address));
+  assert.match(output, /ollama version:\s+0\.40\.23/);
+  for (const [name, reason] of [["ready:latest", "context 65536"], ["no-tools:latest", "no tool support"],
+    ["no-capabilities:latest", "no tool support"], ["short:latest", "context too short"], ["pending:latest", "pending"],
+    ["forbidden:latest", "cannot verify"], ["no-runner:latest", "cannot verify"], ["remote:latest", "runs off this machine"],
+    ["a:cloud", "runs off this machine"], ["new-key:latest", "cannot verify"]]) {
+    assert.ok(output.includes(`${name} (${reason})`), name);
+  }
+  assert.match(output, /ollama skipped:\s+1/);
+  assert.doesNotMatch(output, /bad.*name|[\u0001\u200b\u202e]/);
+  assert.deepEqual(paths, ["GET /api/version", "GET /api/tags"]);
+});
+
+it("reports a stopped server and absent or unsafe snapshot without a failed check", async (t) => {
+  const fake = await doctorEndpoint(t, (_req, res) => res.end());
+  await fake.stop();
+  const directory = await mkdtemp(join(await realpath(tmpdir()), "doctor-text-stop-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const ollama = { binaryFs: doctorInstall(true), proveOwner: doctorOwner, snapshotDirectory: directory };
+  assert.match(await textDoctor(ollama, fake.address), /ollama snapshot:\s+absent/);
+  const location = ollamaSnapshotLocation(directory, fake.address);
+  assert.ok(location.ok);
+  await writeFile(location.value.path, "unsafe fixture", { mode: 0o644 });
+  const unsafe = await textDoctor(ollama, fake.address);
+  assert.match(unsafe, /ollama snapshot:\s+unsafe/);
+  assert.ok(unsafe.includes(location.value.path));
+  await rm(location.value.path);
+  const staged = await stageOllamaSnapshot(directory, fake.address, { serverVersion: doctorVersion, revision: 1,
+    evidence: [doctorEvidence(fake.address)] });
+  assert.ok(staged.ok);
+  assert.ok((await staged.value.publish(() => true)).ok);
+  assert.match(await textDoctor(ollama, fake.address), /ready, server stopped, starts at first use/);
+});
+
+it("reports Ollama off without file or socket calls", async () => {
+  const calls: string[] = [];
+  const ollama = { ...noOllama, binaryFs: doctorInstall(false, calls), readSnapshot: () => assert.fail("No snapshot read") };
+  assert.match(await textDoctor(ollama, "127.0.0.1:1", false), /ollama status:\s+not turned on/);
+  assert.deepEqual(calls, []);
+});
+
+it("cannot verify the same runner at an unchecked server version", async (t) => {
+  for (const version of ["0.40.26", "0.41.0"]) {
+    const fake = await doctorEndpoint(t, (req, res) => res.end(req.url === "/api/version" ? JSON.stringify({ version }) :
+      JSON.stringify({ models: [doctorTag()] })));
+    const out = await textDoctor({ ...noOllama, connect: createConnection, proveOwner: doctorOwner,
+      readSnapshot: () => err("absent") }, fake.address);
+    assert.match(out, /llama3:latest \(cannot verify\)/);
+    assert.match(out, /ollama status:\s+unknown/);
+  }
+});
+
+for (const [reply, message] of [[{ version: "0.40.22" }, /Update Ollama to 0\.40\.23 or newer/],
+  [{ version: "0.40.23\u0001\u200b\u202e" }, /did not answer as Ollama/],
+  [{ error: "secret fixture\u0001\u200b\u202e" }, /did not answer as Ollama/]] as const) {
+  it(`rejects an unsupported version reply (${String(message)})`, async (t) => {
+    const fake = await doctorEndpoint(t, (_req, res) => res.end(JSON.stringify(reply)));
+    const out = await textDoctor({ ...noOllama, connect: createConnection, proveOwner: doctorOwner }, fake.address);
+    assert.match(out, message);
+    assert.doesNotMatch(out, /secret fixture|[\u0001\u200b\u202e]/);
+  });
+}
+
+it("does not show the error text of a failed model list", async (t) => {
+  const fake = await doctorEndpoint(t, (req, res) => {
+    if (req.url === "/api/version") return res.end(JSON.stringify({ version: doctorVersion }));
+    return res.writeHead(500).end(JSON.stringify({ error: "secret fixture\u0001\u200b\u202e" }));
+  });
+  const out = await textDoctor({ ...noOllama, connect: createConnection, proveOwner: doctorOwner }, fake.address);
+  assert.match(out, /did not answer as Ollama/);
+  assert.doesNotMatch(out, /secret fixture|[\u0001\u200b\u202e]/);
+});
+
 describe("runDoctor — model redirects", () => {
   const source = "claude-opus-5-5";
   const codexRule = { [source]: { target: "codex:sol" } };
@@ -674,9 +817,10 @@ describe("runDoctor — model redirects", () => {
     modelRedirects: Readonly<Record<string, unknown>>,
     live?: unknown,
     overrides: Partial<DoctorIO> = {},
+    providers?: unknown,
   ) => {
     const loaded = loadConfig({ configPath: "fixture.json", env: {}, globalConfigPath: false,
-      readFile: () => JSON.stringify({ modelRedirects }) });
+      readFile: () => JSON.stringify({ modelRedirects, providers }) });
     assert.ok(loaded.ok);
     const lines: string[] = [];
     const { config, configuredProviders } = loaded.value;
@@ -689,6 +833,18 @@ describe("runDoctor — model redirects", () => {
   const primaryRule = { [source]: { primary: "anthropic", fallbacks: [
     { target: "codex:sol" }, { target: "together:fixture/fallback", metered: true },
   ] } };
+
+  it("lists enabled rules that name a local model when Ollama is off", async () => {
+    const { output } = await redirectDoctor({
+      [source]: { primary: "anthropic", fallbacks: [{ target: "ollama:gemma4" }] },
+      "claude-sonnet-5-5": { target: "ollama:gemma4" },
+      "claude-haiku-5-5": { target: "ollama:gemma4", enabled: false },
+    }, undefined, {}, { ollama: { enabled: false } });
+    assert.deepEqual(output.split("\n").filter(line => line.includes("Ollama is not turned on.")), [
+      `  redirect warning:   ${source}->ollama:gemma4:latest: Ollama is not turned on.`,
+      "  redirect warning:   claude-sonnet-5-5->ollama:gemma4:latest: Ollama is not turned on.",
+    ]);
+  });
 
   it("lists the file fallbacks in order but ignores live readiness for the restart hint", async () => {
     const { code, output } = await redirectDoctor(primaryRule, [
@@ -879,6 +1035,17 @@ describe("runDoctor — model redirects", () => {
 });
 
 describe("runDoctor — agent model scan", () => {
+  it("fails an inexact Ollama pin with the correct form", async () => {
+    const lines: string[] = [];
+    const code = await runDoctor(defaultConfig(), "fixture", true, {
+      ...allPassIO(lines),
+      listAgentFiles: async () => ["/project/.claude/agents/worker.md"],
+      readTextFile: async () => '---\nmodel: " OlLaMa:fixture"\n---\n',
+    });
+    assert.match(lines.join("\n"), /agent model:\s+FAIL .*Use ollama:<name> with a lower-case prefix and no leading space\./);
+    assert.equal(code, 1);
+  });
+
   it("fails a Gemini pin with the removed notice", async () => {
     const lines: string[] = [];
     const code = await runDoctor(defaultConfig(), "fixture", true, {

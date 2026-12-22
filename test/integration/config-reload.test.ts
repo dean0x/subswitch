@@ -144,6 +144,39 @@ const cursorBinaryMissing = `Subswitch could not find a usable Cursor CLI binary
 const cursorStateFolder = `Subswitch could not use a private Cursor state folder. ${cursorRetry}`;
 const cursorStartTimeout = `Subswitch timed out while it prepared Cursor. ${cursorRetry}`;
 
+test("rejects a project alias to Ollama at reload and reports the correction in doctor", async t => {
+  const anthropic = await startFakeUpstream((_req, res) => res.end("Anthropic fixture"));
+  const codex = await startFakeUpstream((_req, res) => res.end("Codex fixture"));
+  t.after(() => Promise.all([anthropic.close(), codex.close()]));
+  const files = await configFiles(t, true);
+  const initial = { anthropic: { baseUrl: anthropic.url }, providers: {
+    ollama: { address: new URL(anthropic.url).host, enabled: true }, codex: { baseUrl: codex.url },
+  } };
+  await files.write(initial);
+  const relay = await watched(t, files.source);
+  const aliases = { codex: { aliases: { worker: "ollama:fixture" } } };
+  await files.write({ providers: aliases }, files.project);
+  await files.write({ ...initial, providers: { ...initial.providers, ollama: { ...initial.providers.ollama, enabled: false } } });
+  relay.nextGate();
+  await expectError(await post(relay.url, "ollama:fixture", "/v1/messages/count_tokens"), 503,
+    "Subswitch could not check who runs the Ollama server. Retry; if it repeats, run subswitch doctor.");
+  assert.deepEqual(relay.events(), [rejected("ollama_alias")]);
+  for (const upstream of [anthropic, codex]) {
+    assert.equal(upstream.requests.length, 0);
+    assert.equal(upstream.bytesReceived, 0);
+  }
+
+  const folders = await cliChildFolders();
+  t.after(() => rm(folders.home, { recursive: true, force: true }));
+  await writeFile(folders.configFile, JSON.stringify({ providers: { ...aliases, ollama: { enabled: false } } }));
+  for (const command of ["doctor", "serve"]) {
+    const result = await runCliChild(folders, [command], { offlineDarwin: true });
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /worker.*Use a modelRedirects rule or put the ollama: name on the model: line\./);
+    assert.match(result.stderr, /If a relay is already running, its config did not change\./);
+  }
+});
+
 test("keeps user alias providers at start and after a project edit", async t => {
   const files = await configFiles(t, true);
   await files.write({ providers: { kimi: { aliases: { worker: "k3.1-pro" } },
@@ -230,6 +263,34 @@ test("warns about a Together host override only when the reload accepts it", asy
   now += 1000;
   check();
   assert.deepEqual(events(), [rejected("schema"), "level=warn event=together_base_url_override_detected", restart, reloaded]);
+});
+
+test("TP-85: an Ollama address change requires restart and preserves the effective address", async t => {
+  const files = await configFiles(t, true);
+  const base = { providers: { ollama: { address: "127.5.6.7:11435" } } };
+  await files.write(base);
+  const prepared = prepareConfigReload(files.source);
+  assert.ok(prepared.ok);
+  const logs: string[] = [];
+  const deps = buildTestDeps(prepared.value.initial.config, createConsoleLogger("info", line => logs.push(line)));
+  assert.ok(deps.ok);
+  t.after(deps.value.shutdownProviders);
+  let now = 0;
+  const check = deps.value.watchConfig(prepared.value, { monotonic: () => now });
+  const address = check().config.providers.ollama.address;
+  assert.deepEqual(address, { host: "127.5.6.7", port: 11435, family: 4 });
+
+  await files.write({ providers: { ollama: { address: "[::1]:11436", enabled: false } } });
+  now += 1000;
+  const snapshot = check();
+  assert.equal(snapshot.config.providers.ollama.address, address);
+  assert.equal(snapshot.config.providers.ollama.enabled, false);
+  assert.deepEqual(logs.filter(line => /event=config_(?:reload|restart)/.test(line)), [restart, reloaded]);
+
+  await files.write(base, files.project);
+  now += 1000;
+  assert.equal(check(), snapshot);
+  assert.ok(logs.includes(rejected("schema")));
 });
 
 test("adds and removes the Together fallback row with its block at reload", async t => {

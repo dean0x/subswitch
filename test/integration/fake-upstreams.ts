@@ -28,6 +28,7 @@ export interface FakeUpstream {
   readonly url: string;
   readonly requests: RecordedRequest[];
   readonly connectionCount: number; // TCP connections made to this server
+  readonly bytesReceived: number;
   close(): Promise<void>;
 }
 
@@ -36,6 +37,7 @@ export const startFakeUpstream = async (
 ): Promise<FakeUpstream> => {
   const requests: RecordedRequest[] = [];
   let connectionCount = 0;
+  let bytesReceived = 0;
   const server = http.createServer((req, res) => {
     if (onFirstBytes !== undefined) req.once("data", onFirstBytes);
     const chunks: Buffer[] = [];
@@ -53,8 +55,9 @@ export const startFakeUpstream = async (
       handler(req, res, body, index);
     });
   });
-  server.on("connection", () => {
+  server.on("connection", socket => {
     connectionCount++;
+    socket.on("data", (chunk: Buffer) => { bytesReceived += chunk.length; });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address() as AddressInfo;
@@ -63,6 +66,9 @@ export const startFakeUpstream = async (
     requests,
     get connectionCount() {
       return connectionCount;
+    },
+    get bytesReceived() {
+      return bytesReceived;
     },
     close: () =>
       new Promise((resolve) => {
@@ -79,7 +85,7 @@ export const sseHandler = (sseText: string): UpstreamHandler => (_req, res) => {
 
 export interface SubswitchInstance {
   readonly url: string;
-  /** Each store call that a refusing default fake got, in order. */
+  /** Each call that a refusing default fake got, in order. */
   readonly refusedStoreCalls: readonly string[];
   shutdownProviders(): Promise<void>;
   close(): Promise<void>;
@@ -92,7 +98,8 @@ export interface SubswitchInstance {
  *   absent Codex and Claude auth files in a private folder.
  * @param options.logger - Send logs from the server and its handlers to this logger.
  * @param options.resolve - Use this resolver instead of the registry resolver.
- * @param options.providerDeps - Inject provider deps. Defaults refuse Together and Kimi store calls and Cursor starts.
+ * @param options.providerDeps - Inject provider deps. Defaults refuse store calls and local program starts.
+ * The Ollama fake also refuses all upstream calls unless the test injects a runtime.
  * @param options.fetchImpl - Send the explicit-route and Together requests through this fetch.
  * @param options.checkConfig - Check resolved config before the stores use it.
  * @param options.reload - Use a file source instead of inline overrides. Supply a controlled clock.

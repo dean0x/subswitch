@@ -1,7 +1,8 @@
 import { vetCredentialUrl } from "./upstream-policy.js";
 import { ClaudeAuthManager, createClaudeCredentialStore } from "./claude-auth.js";
 import { openaiErrorBody, registerExactCredential } from "./errors.js";
-import { execFile, spawn } from "node:child_process";
+import { execFile, spawn, type SpawnOptions } from "node:child_process";
+import { addAbortListener } from "node:events";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { homedir } from "node:os";
 import { createAgyLeg, replyAgyFailure, type AgyLegProbe, type AgyLegRuntime } from "./agy-leg.js";
@@ -9,8 +10,15 @@ import { AGY_MCP_PATH, createAgyMcp, type AgyMcp } from "./agy-mcp.js";
 import { createAgyGroupOwner, createAgyRunner, type AgyRunner, type AgyStartError } from "./agy-runner.js";
 import { AGY_LOGIN_COMMAND } from "./agy-contract.js";
 import { prepareAgyWorkspaces, type AgyProcessQueryError, type AgyStartTime, type AgyWorkspaceOptions } from "./agy-workspace.js";
+import { OLLAMA_ERRORS, renderOllamaError, type OllamaErrorCode } from "./ollama-errors.js";
+import { createOllamaHandler } from "./ollama-handler.js";
+import { formatOllamaAddress } from "./ollama-address.js";
+import { ollamaModelNameKind } from "./ollama-models.js";
+import { createLsofRunner, createOllamaOwnerProver } from "./ollama-owner.js";
+import { createOllamaRuntime, type OllamaRuntime, type OllamaRuntimeDeps, type OllamaSpawn } from "./ollama-runtime.js";
+import { stageOllamaSnapshot } from "./ollama-snapshot.js";
 import { CursorConversations } from "./cursor-conversations.js";
-import { isTrustedBinaryFile, type BinaryTrustFs } from "./binary-trust.js";
+import { isTrustedBinaryFile, type AppBundleTrustFs, type BinaryTrustFs } from "./binary-trust.js";
 import { CURSOR_ERRORS, CURSOR_START_RETRY_DELAY_MS, cursorStartupReply, isRetryableCursorStart, type CursorErrorCode } from "./cursor-errors.js";
 import { countCursorTokens, prepareCursorRequest, type CursorLegLimits } from "./cursor-handler.js";
 import { createCursorLegCore, replyCursorFailure } from "./cursor-leg.js";
@@ -23,7 +31,7 @@ import {
 } from "./cursor-runner.js";
 import { CursorUsageRecorder } from "./cursor-usage.js";
 import { prepareCursorWorkspaces } from "./cursor-workspace.js";
-import { subswitchStateDir } from "./routing/state-dir.js";
+import { isPrivateFolder, subswitchStateDir, subswitchStatePath } from "./routing/state-dir.js";
 import { apiKeyEnvPresence, createApiKeyReader, type ApiKeyReaderDeps, type ApiKeySpec } from "./api-key-reader.js";
 import { storeKeychainKey, type KeychainWriteExec } from "./api-key-store.js";
 import { KEY_PROVIDER_IDS, PROVIDER_KEY_SPECS, type KeyProviderId } from "./api-key-specs.js";
@@ -41,8 +49,8 @@ import { createKimiHandler } from "./kimi-handler.js";
 import { createKeychainReader } from "./keychain-read.js";
 import http from "node:http";
 import { join } from "node:path";
-import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
-import { lstat } from "node:fs/promises";
+import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readlinkSync, readSync, realpathSync } from "node:fs";
+import { lstat, mkdir } from "node:fs/promises";
 import type { IncomingMessage, OutgoingHttpHeader, OutgoingHttpHeaders, ServerResponse } from "node:http";
 import { Server as NetServer, type Socket } from "node:net";
 import { toAnthropicErrorBody, SYNTHESIZED_HEADER, SYNTHESIZED_MARKER } from "./errors.js";
@@ -60,15 +68,15 @@ import { PinMap } from "./fallback-plan.js";
 import {
   aliasesByProvider, enumerateDestinations, withCredential, codexCredentialFor, explicitAliasConflicts, isLoopbackHost, kimiCredentialFor,
   authFallbackSourceAllowed, authFallbackSourceErrors, credentialKeyProvider, directRequestable, parseCredentialUrl,
-  routingNameCollisions, isRemovedProvider, providerConfigFor, providerState, PROJECT_ALIAS_REJECTED, PROVIDER_ADMISSION,
+  routingNameCollisions, isRemovedProvider, providerConfigFor, providerState, readBoundedRegularFile, PROJECT_ALIAS_REJECTED, PROVIDER_ADMISSION,
   type Config, type CredentialKindTable, type CursorProviderConfig, type LoadConfigResult, type RoutingDestination,
 } from "./config.js";
 import { createConsoleLogger, isAuthFallbackLogTarget, noopLogger, type Logger } from "./logger.js";
 import { CLAUDE_EVENTS, OPENAI_EVENTS, ANTHROPIC_EVENTS, providerEvents } from "./provider-events.js";
 import { decideRoute } from "./router.js";
 import { createAnthropicForwarder, type AnthropicForwarder, type ForwardedBody } from "./anthropic-passthrough.js";
-import { sniffLeadingModel, sniffLeadingModelHead, MODEL_SNIFF_BYTES } from "./anthropic-parse.js";
-import { createBufferedModelSelector, rewriteModel } from "./model-rewrite.js";
+import { hasOllamaModelLiteral, sniffLeadingModel, sniffLeadingModelHead, MODEL_SNIFF_BYTES } from "./anthropic-parse.js";
+import { createBufferedModelSelector, hasOllamaModelField, rewriteModel } from "./model-rewrite.js";
 import { CodexAuthManager, createFsAuthFileStore } from "./codex-auth.js";
 import type { ProviderAuth } from "./provider-auth.js";
 import { ReasoningCache } from "./reasoning-cache.js";
@@ -93,7 +101,7 @@ import type { HandOff, ProviderHandler } from "./provider-handler.js";
 import { createProviderLifecycle, PROVIDER_SHUTDOWN_MS, waitForProviderCloses } from "./provider-lifecycle.js";
 import type { PreparedConfigReload } from "./config-reload.js";
 import { systemClock, type RoutingClock } from "./routing/clock.js";
-import { notOptedInHandler, removedRouteHandler } from "./provider-opt-in.js";
+import { notOptedInHandler, removedRouteHandler, replyOllamaRuleOff } from "./provider-opt-in.js";
 import { codexIngressRoute } from "./codex-ingress.js";
 import { rejectCodexUpgrade, type CodexIngressEntry } from "./openai-passthrough.js";
 import { CodexGateway } from "./codex-gateway.js";
@@ -128,7 +136,9 @@ export interface HotDeps {
   readonly acquireProviders: () => () => void;
   readonly replyCursorNotOptedIn: (res: ServerResponse) => void;
   readonly replyZaiNotOptedIn: (res: ServerResponse) => void;
+  readonly replyOllamaNotOptedIn: (res: ServerResponse) => void;
   readonly togetherRedirect: ProviderHandler;
+  readonly ollamaHealth: () => { readonly enabled: boolean } & ReturnType<OllamaRuntime["snapshotState"]>;
   /** The resolver closes over the routing table of this snapshot. */
   readonly resolve: (name: string) => ModelResolution;
   readonly closedQualifier: (name: string) => ProviderId | undefined;
@@ -145,6 +155,7 @@ export interface ServerDeps extends ServerStaticDeps, HotDeps {
     candidate: LoadConfigResult, previousFile: LoadConfigResult, current: HotDeps,
   ) => Result<HotDeps, "host" | "schema" | "deferred">;
   readonly shutdownProviders: () => Promise<void>;
+  readonly activateOllama: (recordAvailable?: boolean) => void;
   readonly disableCursorSweep: () => void;
 }
 
@@ -177,9 +188,10 @@ const createCodexProvider = (config: Config, logger: Logger, auth: ProviderAuth<
 
 /**
  * The deps of each provider that reads a store, starts a program or reads the environment.
- * A new provider must state its deps. A removed provider has no entry.
+ * A new provider must state its deps. Providers with no dependencies have no entry.
  * The integration test harness uses absent auth files for Codex and Claude by default.
- * The default test fakes refuse Together and Kimi store calls and Cursor and agy starts.
+ * The default test fakes refuse sign-in store calls and starts of local providers.
+ * They also refuse connections to Ollama.
  */
 type ApiKeyLegDeps =
   | { readonly transport: "live"; readonly reader: ApiKeyReaderDeps; readonly fetch?: typeof fetch }
@@ -203,6 +215,7 @@ export interface ProviderDepsById {
     readonly now?: () => number;
     readonly probe?: AgyLegProbe;
   };
+  readonly ollama: (address: string) => ReturnType<typeof createOllamaRuntime>;
 }
 
 /** Injected provider deps, by provider id. buildDeps uses the live deps for a missing entry. */
@@ -257,6 +270,111 @@ const scheduleTimer = (expire: () => void, delay: number): (() => void) => {
   return () => clearTimeout(timer);
 };
 
+const OLLAMA_LAUNCHER_MS = 5_000;
+const ollamaStartFailed = err("start_failed" as const);
+
+interface OllamaChild {
+  on(event: "error", run: () => void): unknown;
+  once(event: "spawn", run: () => void): unknown;
+  once(event: "exit", run: (code: number | null) => void): unknown;
+  kill(signal: "SIGKILL"): boolean;
+  unref(): void;
+}
+type OllamaChildSpawn = (file: string, args: string[], options: SpawnOptions) => OllamaChild;
+
+export function liveOllamaDoctorDeps(env: Readonly<NodeJS.ProcessEnv> = process.env, home = homedir()) {
+  const uid = process.getuid?.();
+  const binaryFs: AppBundleTrustFs = {
+    uid, platform: process.platform, lstat: lstatSync, realpath: realpathSync.native, readlink: readlinkSync,
+    checkExecutable: path => accessSync(path, constants.X_OK),
+    readBundleExecutable(path) {
+      if (uid === undefined) return undefined;
+      const read = readBoundedRegularFile(path, 64 * 1024, { noFollow: true, acceptStat: stat => isTrustedBinaryFile(stat, uid) });
+      if (!read.ok || read.value === undefined) return undefined;
+      // Accept the XML metadata of the supported app layout.
+      const matches = read.value.toString("utf8").matchAll(/<key>CFBundleExecutable<\/key>\s*<string>([^<&]+)<\/string>/g);
+      const first = matches.next().value;
+      return first !== undefined && matches.next().done ? first[1] : undefined;
+    },
+  };
+  return { binaryFs, proveOwner: createOllamaOwnerProver({ platform: process.platform, uid, runLsof: createLsofRunner(execFile) }),
+    snapshotDirectory: subswitchStatePath(env, home) };
+}
+
+async function prepareOllamaCwd(directory: string): Promise<Result<string, "start_failed">> {
+  const cwd = join(directory, "ollama");
+  try {
+    await mkdir(cwd, { recursive: true, mode: 0o700 });
+    return isPrivateFolder(await lstat(cwd)) ? ok(cwd) : ollamaStartFailed;
+  } catch {
+    return ollamaStartFailed;
+  }
+}
+
+function createOllamaSpawner(env: Readonly<NodeJS.ProcessEnv>, home: string, childSpawn: OllamaChildSpawn,
+  clock: Pick<OllamaRuntimeDeps, "now" | "after">,
+): OllamaSpawn {
+  return async (plan, context) => {
+    if (context.signal.aborted || !context.allowed()) return ollamaStartFailed;
+    const directory = await subswitchStateDir(env, home);
+    if (!directory.ok || context.signal.aborted || !context.allowed()) return ollamaStartFailed;
+    const cwd = await prepareOllamaCwd(directory.value);
+    if (!cwd.ok) return cwd;
+    const { HOME, USER, LOGNAME, TMPDIR, LANG, LC_ALL, OLLAMA_MODELS } = env;
+    const childEnv = { HOME, USER, LOGNAME, TMPDIR, LANG, LC_ALL, OLLAMA_MODELS,
+      OLLAMA_HOST: formatOllamaAddress(context.address) };
+    const app = plan.launcher === "app";
+    try {
+      if (context.signal.aborted || !context.allowed()) return ollamaStartFailed;
+      const child = childSpawn(plan.command, [...plan.args], { cwd: cwd.value, env: childEnv,
+        shell: false, stdio: "ignore", detached: !app });
+      return await new Promise(resolve => {
+        let settled = false;
+        let exited = false;
+        let cancel = () => {};
+        let abort: ReturnType<typeof addAbortListener> | undefined;
+        const finish = (result: Awaited<ReturnType<OllamaSpawn>>): void => {
+          if (settled) return;
+          settled = true;
+          cancel();
+          abort?.[Symbol.dispose]();
+          resolve(result);
+        };
+        const stop = (): void => {
+          if (settled) return;
+          finish(ollamaStartFailed);
+          if (app) { try { child.kill("SIGKILL"); } catch { /* The launcher can already be gone. */ } }
+        };
+        child.on("error", () => finish(ollamaStartFailed));
+        child.once("exit", (code: number | null) => {
+          exited = true;
+          if (app) finish(code === 0 ? ok(undefined) : ollamaStartFailed);
+        });
+        if (!app) child.once("spawn", () => { child.unref(); finish(ok({ exited: () => exited })); });
+        abort = addAbortListener(context.signal, stop);
+        if (app) cancel = clock.after(OLLAMA_LAUNCHER_MS, stop);
+        if (context.signal.aborted) stop();
+      });
+    } catch {
+      return ollamaStartFailed;
+    }
+  };
+}
+
+export function liveOllamaDeps({ env = process.env, home = homedir(), childSpawn = spawn,
+  clock = { now: Date.now, after: (ms, run) => { const timer = setTimeout(run, ms).unref(); return () => clearTimeout(timer); } },
+}: { readonly env?: Readonly<NodeJS.ProcessEnv>; readonly home?: string; readonly childSpawn?: OllamaChildSpawn;
+  readonly clock?: Pick<OllamaRuntimeDeps, "now" | "after"> } = {}): OllamaRuntimeDeps {
+  return {
+    ...clock, ...liveOllamaDoctorDeps(env, home), spawn: createOllamaSpawner(env, home, childSpawn, clock),
+    async stageSnapshot(directory, address, snapshot, allowed = () => true) {
+      if (!allowed()) return err("stale");
+      const ready = await subswitchStateDir(env, home);
+      return ready.ok && ready.value === directory ? stageOllamaSnapshot(directory, address, snapshot, allowed) : err("unsafe");
+    },
+  };
+}
+
 const loginKeychainDeps = () => ({
   env: process.env, platform: process.platform, loginKeychainPath: join(homedir(), "Library", "Keychains", "login.keychain-db"),
   exec: promisify(execFile), setTimer: scheduleTimer,
@@ -276,6 +394,7 @@ export const liveDoctorJsonDeps = (): DoctorJsonDeps => {
   const { probe } = createKeychainReader(loginKeychainDeps());
   return {
     now: Date.now, platform, home: env.HOME, apiKeys,
+    ollama: liveOllamaDoctorDeps(),
     readBoundedFile: readDoctorFile,
     readKimi: async (path, signal) => {
       try {
@@ -666,6 +785,7 @@ const CREDENTIAL_URLS: CredentialKindTable<readonly CredentialUrl[]> = {
       requireHttps: true, requireDefaultHost: true },
   ],
   removed: () => [],
+  local: () => [],
 };
 
 const configRefusal = (reason: "schema" | "host", message: string) => ({ ...err(message), reason });
@@ -763,18 +883,21 @@ interface HotBuildDeps {
   readonly keyReaders: KeyProviderTable<ApiKeyReaderDeps>;
   readonly zaiAuth: ReturnType<typeof createZaiAuth>;
   readonly kimiDeps: KimiStoreDeps;
+  readonly ollamaRuntime: OllamaRuntime;
   readonly routingOptions: RoutingOptions;
 }
 
 const signInInput = (destinations: HotDeps["destinations"], id: ProviderId): string | boolean => {
   const destination = destinations.find(entry => entry.id === id);
-  return destination?.routing === "registry" && destination.active && withCredential<string | boolean>(destination.credential, {
+  if (destination?.routing !== "registry" || (!destination.active && destination.credential.kind !== "local")) return false;
+  return withCredential<string | boolean>(destination.credential, {
     "oauth-file": ({ authFile }) => authFile,
     removed: () => false,
     "api-key": () => true,
     "plan-key": () => true,
     "cli-signin": () => false,
     "acp-cli": () => false,
+    local: () => true,
   });
 };
 
@@ -792,16 +915,24 @@ function reuseFallback(current: HotDeps | undefined, rules: readonly PrimaryRedi
 
 const agyNotOptedIn = notOptedInHandler("agy", "agy", `Run \`${AGY_LOGIN_COMMAND}\`.`);
 
+function replyOllamaError(res: ServerResponse, code: OllamaErrorCode): void {
+  const failure = renderOllamaError(code, "before_headers");
+  if (failure.form === "http") {
+    respondJson(res, failure.status, toAnthropicErrorBody(failure.type, failure.message), failure.headers);
+  }
+}
+
 function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBuildDeps, current?: HotDeps): Result<HotDeps, "deferred"> {
-  const { logger, quota, pins, forwardAnthropic, codex, lifecycle, keyReaders, zaiAuth, kimiDeps, routingOptions } = deps;
-  const { together, kimi, cursor: cursorConfig, zai } = config.providers;
+  const { logger, quota, pins, forwardAnthropic, codex, lifecycle, keyReaders, zaiAuth, kimiDeps, ollamaRuntime, routingOptions } = deps;
+  const { together, kimi, cursor: cursorConfig, zai, ollama } = config.providers;
+  const ollamaEnabled = directRequestable(config, "ollama");
   // These factories read only their provider slices. Global limits act at ingress or on the static Codex leg.
   const generation = lifecycle.replace({
     together: { config: together, deps: keyReaders.together, create: () => createTogetherProvider(together, logger, keyReaders.together, routingOptions.fetchImpl) },
     ...(directRequestable(config, "kimi") ? { kimi: { config: kimi, deps: kimiDeps, create: () => createKimiProvider(kimi, logger, kimiDeps) } } : {}),
     ...(directRequestable(config, "zai") ? { zai: { config: zai, deps: zaiAuth,
       create: () => createZaiProvider(zai, logger, zaiAuth, routingOptions.providerDeps?.zai?.fetch) } } : {}),
-  }, directRequestable(config, "cursor"), directRequestable(config, "agy"));
+  }, directRequestable(config, "cursor"), directRequestable(config, "agy"), { enabled: ollamaEnabled, startTimeoutMs: ollama.startTimeoutMs });
   if (!generation.ok) return generation;
 
   const destinations = enumerateDestinations(config, routingOptions.providerConfigFor);
@@ -842,6 +973,7 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
     }
     const triggers = nonDefaultTriggers(rule.kind === "primary" ? rule.triggers : undefined);
     for (const target of redirectTargets(rule)) {
+      if (target.ollamaOff) logger.log("warn", "model_redirect_ollama_off", { model: target.marker });
       if (target.metered) {
         logger.log("warn", "model_redirect_metered", {
           model: target.marker,
@@ -867,6 +999,12 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
       ? current.providers.agy : agy.viewFor(config.providers.agy, config.limits.pingIntervalMs);
   }
   const hot = generation.value.providers;
+  const ollamaOff = notOptedInHandler("Ollama", "ollama", hint);
+  const ollamaGeneration = generation.value.ollama;
+  const ollamaHandler = ollamaEnabled && ollamaGeneration !== undefined ? createOllamaHandler({
+    provider: ollama, bodyWindow: config.limits.maxBufferedBodyBytes, logger,
+    binding: { runtime: ollamaRuntime, generation: ollamaGeneration, clock: ollamaRuntime.clock },
+  }) : ollamaOff;
   const togetherOff = notOptedInHandler("Together", "together", hint);
   const zaiOff = notOptedInHandler(ZAI_DISPLAY_NAME, "zai", ZAI_OPT_IN_HINT);
   const providers = {
@@ -878,6 +1016,7 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
     cursor: cursorHandler,
     zai: hot.zai ?? zaiOff,
     agy: agyHandler,
+    ollama: ollamaHandler,
   } satisfies HotDeps["providers"];
   const signedIn = (id: ProviderId): boolean => {
     const input = signInInput(destinations, id);
@@ -903,7 +1042,9 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
     acquireProviders: generation.value.acquire,
     replyCursorNotOptedIn: cursorNotOptedInHandler.reply,
     replyZaiNotOptedIn: zaiOff.reply,
+    replyOllamaNotOptedIn: ollamaOff.reply,
     togetherRedirect: hot.together,
+    ollamaHealth: () => ({ enabled: ollamaRuntime.enabled, ...ollamaRuntime.snapshotState() }),
     ...(fallback === undefined ? {} : { fallback }),
     resolve,
     closedQualifier: name => closedQualifierOf(table, name),
@@ -918,7 +1059,7 @@ function restartSettings({ configVersion, accessProfiles, routes, logLevel, anth
     ...(configVersion === undefined ? {} : { configVersion }),
     ...(accessProfiles === undefined ? {} : { accessProfiles }),
     ...(routes === undefined ? {} : { routes }),
-    logLevel, anthropic, codexIngress, codex, pingIntervalMs: limits.pingIntervalMs,
+    logLevel, anthropic, codexIngress, codex, ollamaAddress: providers.ollama.address, pingIntervalMs: limits.pingIntervalMs,
   };
 }
 
@@ -939,7 +1080,7 @@ function agyRestartSettings({ optedIn: _optedIn, enabled: _enabled, ...settings 
 type StartedSettings = { readonly cursor: CursorRestartSettings | undefined; readonly agy: AgyRestartSettings | undefined };
 
 function effectiveConfig(start: Config, candidate: Config, started: StartedSettings): Config {
-  const { codex, pingIntervalMs, ...kept } = restartSettings(start);
+  const { codex, ollamaAddress, pingIntervalMs, ...kept } = restartSettings(start);
   const { optedIn, enabled, aliases, allowPaidModels, maxRunOutputTokens } = candidate.providers.cursor;
   const { configVersion: _version, accessProfiles: _profiles, routes: _routes, ...hot } = candidate;
   return {
@@ -957,6 +1098,7 @@ function effectiveConfig(start: Config, candidate: Config, started: StartedSetti
         ? { ...started.agy, optedIn: candidate.providers.agy.optedIn,
           ...(candidate.providers.agy.enabled === undefined ? {} : { enabled: candidate.providers.agy.enabled }) }
         : candidate.providers.agy,
+      ollama: { ...candidate.providers.ollama, address: ollamaAddress },
     },
   };
 }
@@ -999,10 +1141,16 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     maxUpstreamSockets: config.anthropic.maxUpstreamSockets,
     logger,
   });
+  const ollamaAddress = formatOllamaAddress(config.providers.ollama.address);
+  const ollamaFactory = routingOptions.providerDeps?.ollama;
+  const ollamaRuntime = ollamaFactory === undefined
+    ? createOllamaRuntime(ollamaAddress, liveOllamaDeps()) : ollamaFactory(ollamaAddress);
+  if (!ollamaRuntime.ok) return err("Invalid Ollama address");
   const agyMcp = createAgyMcp();
   const lifecycle = createProviderLifecycle(
     (ownedPort, sweep) => createCursorProvider(ownedPort, sweep, logger, routingOptions.providerDeps?.cursor),
     (ownedPort, sweep) => createAgyProvider(ownedPort, sweep, logger, agyMcp, routingOptions.providerDeps?.agy),
+    ollamaRuntime.value,
   );
   const pins = new PinMap(quota.clock);
   // Keep the static plan key for the process lifetime, not the lifetime of a route snapshot.
@@ -1010,7 +1158,7 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     ...keyReaders.zai, onKeyLoaded: key => registerExactCredential("zai", key),
   }));
   const hotBuild = { logger, quota, pins, forwardAnthropic, routingOptions, keyReaders, lifecycle, zaiAuth,
-    kimiDeps: routingOptions.providerDeps?.kimi ?? liveKimiStoreDeps(),
+    kimiDeps: routingOptions.providerDeps?.kimi ?? liveKimiStoreDeps(), ollamaRuntime: ollamaRuntime.value,
     codex: createCodexProvider(config, logger, codexAuth, codexFetch) };
   const initial = buildHotDeps(config, redirects.value, hotBuild);
   if (!initial.ok) return err("Cannot build initial providers");
@@ -1057,6 +1205,7 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     forwardAnthropic,
     recordBoundPort: lifecycle.recordBoundPort,
     disableCursorSweep: lifecycle.disableSweep,
+    activateOllama: lifecycle.activateOllama,
     shutdownProviders() {
       stopping = true;
       const drain = lifecycle.shutdown();
@@ -1117,7 +1266,7 @@ const PRIMARY_STATE: Readonly<Record<Readiness, PrimaryRedirectState>> = {
  */
 const buildHealthBody = (
   config: Config, destinations: readonly RoutingDestination[], keyEnvs: ServerDeps["keyEnvs"], identity: ServerDeps["identity"],
-  modelRedirects: RedirectTable, quota: QuotaStore | undefined, inFlight: number,
+  modelRedirects: RedirectTable, quota: QuotaStore | undefined, inFlight: number, ollama: ReturnType<HotDeps["ollamaHealth"]>,
 ): string =>
   JSON.stringify({
     name: SUBSWITCH_NAME,
@@ -1125,6 +1274,7 @@ const buildHealthBody = (
     inFlight,
     handover: 1,
     codexIngress: codexIngressHealth(config),
+    ollama,
     modelRedirects: modelRedirects.rules.length > 0
       ? redirectSummary(modelRedirects, source => PRIMARY_STATE[quota?.readiness(passthroughScope(source)) ?? "unknown"])
       : undefined,
@@ -1151,6 +1301,7 @@ const buildHealthBody = (
         removed: () => ({ configured: false }),
         "cli-signin": () => ({ configured: true }),
         "acp-cli": () => ({ configured: false }),
+        local: () => ({ configured: false }),
         "api-key": apiKeyStatus,
         "plan-key": apiKeyStatus,
       });
@@ -1178,44 +1329,26 @@ type IngestError = { readonly kind: "client_disconnected"; readonly message: str
  *
  * "over_window" — The body or Content-Length exceeds the window.
  * `prefix` holds the bytes read so far. The rest stays on `req`.
- * The caller scans the prefix for the model name before it selects the route.
- *
- * Invariant: peak buffered bytes per request ≤ window + one socket read.
+ * `routingPrefixBytes` marks the original sniff span for non-Ollama routes.
  */
 type IngestedBody =
   | { readonly kind: "complete"; readonly body: Buffer }
-  | { readonly kind: "over_window"; readonly prefix: Buffer };
+  | { readonly kind: "over_window"; readonly prefix: Buffer; readonly routingPrefixBytes: number };
 
 /**
- * Read request bytes up to `windowBytes` for the routing decision.
- *
- * Three paths:
- *   1. Content-Length declared and > window → read up to min(MODEL_SNIFF_BYTES, window)
- *      then settle as over_window.  No point buffering more: outcome is already decided.
- *   2. Body fits within window → settle as complete.
- *   3. Body crosses the window mid-stream → keep all accumulated bytes (they will be
- *      forwarded), pause the stream, detach listeners in the same tick, settle as
- *      over_window.  Buffered bytes are retained across pause and delivered by pipe().
- *
- * Invariant: peak buffered bytes per request ≤ window + one socket read.
+ * Keep an over-window body out of the JSON parser. Preserve each consumed chunk
+ * for passthrough. If the model is unread, keep up to `guardBytes` to classify it.
+ * Outside that guard, use the original routing limit and pause at its first crossing.
  */
-const readBodyForRouting = (req: IncomingMessage, windowBytes: number): Promise<Result<IngestedBody, IngestError>> =>
+const readBodyForRouting = (req: IncomingMessage, windowBytes: number, guardBytes: number): Promise<Result<IngestedBody, IngestError>> =>
   new Promise((resolve) => {
-    // A declared Content-Length over the cap fixes the routing path before a byte
-    // arrives.  Rather than reading the full window (wasted memory), read only enough
-    // to sniff the model field (MODEL_SNIFF_BYTES) — an amount that is already
-    // sufficient to decide between Anthropic streaming and a 413.
-    //
-    // Number.isInteger rejects both a missing header (NaN) and a malformed one; a
-    // chunked or undeclared body has no length to check and is handled below.
     const declared = Number(req.headers["content-length"]);
-    const limit =
-      Number.isInteger(declared) && declared > windowBytes
-        ? Math.min(MODEL_SNIFF_BYTES, windowBytes)
-        : windowBytes;
+    const declaredOverflow = Number.isInteger(declared) && declared > windowBytes;
+    const routingLimit = declaredOverflow ? Math.min(MODEL_SNIFF_BYTES, windowBytes) : windowBytes;
 
     const chunks: Buffer[] = [];
     let total = 0;
+    let routingPrefixBytes: number | undefined;
     let settled = false;
     const settle = (result: Result<IngestedBody, IngestError>): void => {
       if (settled) return;
@@ -1226,27 +1359,26 @@ const readBodyForRouting = (req: IncomingMessage, windowBytes: number): Promise<
       // Push the chunk FIRST — every byte must be kept for forwarding.
       chunks.push(chunk);
       total += chunk.length;
-      if (total > limit) {
-        // Detach all three listeners in the same tick before settling.  Leaving "data"
-        // attached continues to fire and would re-enter this branch for every subsequent
-        // chunk; leaving "end"/"error" attached leaves them active while drainRejectedUpload
-        // or pipe() owns the stream.  Pause first so in-flight data events already
-        // queued in the event loop run against the detached handlers (they are no-ops
-        // once removed, so the chunks are not re-processed).
+      if (total > routingLimit || (declaredOverflow && guardBytes > 0 && total >= guardBytes)) {
+        const firstCrossing = routingPrefixBytes === undefined;
+        routingPrefixBytes ??= total;
+        // A read model does not need the literal guard. Dispatch it without more input.
+        if (total < guardBytes && (!firstCrossing || sniffLeadingModel(Buffer.concat(chunks, total)) === undefined)) return;
+        // Pause and detach in the same tick. Drain or pipe owns the rest of the upload.
         req.pause();
         req.off("data", onData);
         req.off("end", onEnd);
         req.off("error", onError);
-        settle(ok({ kind: "over_window", prefix: Buffer.concat(chunks) }));
-        chunks.length = 0; // release chunk array; concatenated prefix is now the sole reference
-        return;
+        onEnd();
       }
     };
     const onEnd = (): void => {
       if (settled) return;
-      const result = Buffer.concat(chunks);
-      chunks.length = 0; // release chunk array while concatenated buffer is still in scope
-      settle(ok({ kind: "complete", body: result }));
+      const bytes = Buffer.concat(chunks, total);
+      chunks.length = 0;
+      settle(ok(routingPrefixBytes === undefined
+        ? { kind: "complete", body: bytes }
+        : { kind: "over_window", prefix: bytes, routingPrefixBytes }));
     };
     const onError = (): void =>
       settle(err({ kind: "client_disconnected", message: "client aborted while sending body" }));
@@ -1462,7 +1594,7 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
           if (deps.healthReady?.() === false) { res.destroy(); return; }
           res.writeHead(200, synthesizedHeaders());
           res.end(buildHealthBody(config, snapshot.destinations, deps.keyEnvs, deps.identity,
-            snapshot.modelRedirects, deps.sharedRouting?.quota, inFlight));
+            snapshot.modelRedirects, deps.sharedRouting?.quota, inFlight, snapshot.ollamaHealth()));
           return;
         }
         res.writeHead(404, synthesizedHeaders());
@@ -1482,7 +1614,8 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
         return;
       }
 
-      const ingest = await readBodyForRouting(req, config.limits.maxBufferedBodyBytes);
+      const supportsOllama = pathname === "/v1/messages" || pathname === "/v1/messages/count_tokens";
+      const ingest = await readBodyForRouting(req, config.limits.maxBufferedBodyBytes, MODEL_SNIFF_BYTES);
       if (!ingest.ok) {
         switch (ingest.error.kind) {
           case "client_disconnected":
@@ -1504,7 +1637,7 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
 
       // Parse the body JSON once (complete path only). The parsed value is passed to
       // the provider handler so it never needs to call JSON.parse again (P4 contract).
-      // On a parse failure, only a visible closed qualifier can force a local refusal.
+      // On a parse failure, the local literal guard and closed qualifiers can refuse.
       // Otherwise Anthropic returns its own error.
       const document = ingest.value.kind === "complete" ? ParsedJsonBody.parse(ingest.value.body) : undefined;
       const parsedBody = document?.value ?? null;
@@ -1512,33 +1645,60 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
       let forwardBody: ForwardedBody;
 
       if (ingest.value.kind === "complete") {
-        // Named redirects can select an earlier field to refuse a duplicate. Keep the
-        // request name separate from that selection for the auth fallback lookup.
         requestedModel = peekModel(parsedBody);
-        model = parsedBody === null ? undefined : snapshot.selectBufferedModel(ingest.value.body, requestedModel);
+        model = requestedModel;
         forwardBody = { kind: "complete", bytes: ingest.value.body };
         bodyMode = "buffered";
       } else {
-        // over_window: scan the prefix for the model key.
-        // JSON.parse is not available — the body is not fully buffered.
-        model = sniffLeadingModel(ingest.value.prefix)?.name;
+        const sniffed = sniffLeadingModel(ingest.value.prefix);
+        // The extra prefix bytes can identify Ollama, not change another route.
+        if (sniffed !== undefined && (sniffed.end <= ingest.value.routingPrefixBytes || ollamaModelNameKind(sniffed.name) !== undefined)) {
+          model = sniffed.name;
+        }
         forwardBody = { kind: "prefix", bytes: ingest.value.prefix };
         bodyMode = "streamed";
       }
 
+      if (!supportsOllama && (ollamaModelNameKind(model) !== undefined ||
+          (forwardBody.kind === "prefix" && hasOllamaModelField(forwardBody.bytes)))) {
+        model = undefined;
+        route = "ollama:unsupported_path";
+        replyOllamaError(res, "unsupported_path");
+        if (!req.readableEnded) drainRejectedUpload(req);
+        return;
+      }
+
+      // Named redirects can select an earlier field to refuse a duplicate. Keep the
+      // request name separate from that selection for the auth fallback lookup.
+      if (forwardBody.kind === "complete" && parsedBody !== null && ollamaModelNameKind(requestedModel) !== "near_miss") {
+        model = snapshot.selectBufferedModel(forwardBody.bytes, requestedModel);
+      }
+
+      if (supportsOllama && model === undefined && hasOllamaModelLiteral(forwardBody.bytes)) {
+        route = "ollama:unread_model";
+        logger.log("warn", OLLAMA_ERRORS.unread_model.event);
+        replyOllamaError(res, "unread_model");
+        if (!req.readableEnded) drainRejectedUpload(req);
+        return;
+      }
+
+      const ollamaName = ollamaModelNameKind(model);
       // A matched rule skips explicit routes and aliases. Target rules use the snapshot resolution.
-      const rule = model === undefined ? undefined : snapshot.modelRedirects.match(model);
+      const rule = model === undefined || ollamaName === "near_miss" ? undefined : snapshot.modelRedirects.match(model);
       redirect = rule?.marker;
       if (ingest.value.kind === "over_window" && model === undefined &&
           snapshot.modelRedirects.rules.some(entry => entry.kind === "on" || "claudeModel" in entry)) {
         logger.log("warn", "model_redirect_unsniffed", { path: logPath });
       }
       const routedBody = routingObject(parsedBody);
-      const explicit = rule === undefined && model && deps.sharedRouting?.match({ model }, "claude-code");
+      const explicit = rule === undefined && model && ollamaName === undefined &&
+        deps.sharedRouting?.match({ model }, "claude-code");
       if (explicit && deps.sharedRouting) {
         route = `explicit:${explicit}`;
         if (ingest.value.kind === "over_window") {
-          respondJson(res, 413, toAnthropicErrorBody("request_too_large", "routed_request_too_large")); drainRejectedUpload(req); return;
+          respondJson(res, 413, toAnthropicErrorBody("request_too_large", "routed_request_too_large"));
+          if (!req.readableEnded) drainRejectedUpload(req);
+          return;
         }
         if (pathname === "/v1/messages/count_tokens") {
           respondJson(res, 200, JSON.stringify({ input_tokens: Math.ceil(ingest.value.body.length / 4) }), { "x-subswitch-token-count": "estimated" }); return;
@@ -1550,7 +1710,9 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
       else if (rule === undefined) {
         if (model !== undefined) resolution = snapshot.resolve(model);
         else {
-          const head = sniffLeadingModelHead(forwardBody.bytes);
+          const prefix = ingest.value.kind === "over_window"
+            ? ingest.value.prefix.subarray(0, ingest.value.routingPrefixBytes) : forwardBody.bytes;
+          const head = sniffLeadingModelHead(prefix);
           const provider = head === undefined ? undefined : snapshot.closedQualifier(head);
           if (provider !== undefined) resolution = { kind: "invalid_qualified", provider };
         }
@@ -1563,7 +1725,14 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
       if (redirectVerdict(rule, decision) === "refuse" || rewrite?.ok === false) {
         route = "redirect_refused";
         respondJson(res, 400, toAnthropicErrorBody("invalid_request_error", "Model redirect is not available for this request."));
-        if (ingest.value.kind === "over_window") drainRejectedUpload(req);
+        if (ingest.value.kind === "over_window" && !req.readableEnded) drainRejectedUpload(req);
+        return;
+      }
+
+      if (rule?.kind === "on" && rule.ollamaOff) {
+        route = "ollama:redirect_off";
+        replyOllamaRuleOff(res, rule.source);
+        if (!req.readableEnded) drainRejectedUpload(req);
         return;
       }
 
@@ -1611,6 +1780,8 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
               snapshot.replyZaiNotOptedIn(res);
             } else if (decision.provider === "agy" && !directRequestable(config, "agy")) {
               agyNotOptedIn.reply(res);
+            } else if (decision.provider === "ollama" && !directRequestable(config, "ollama")) {
+              snapshot.replyOllamaNotOptedIn(res);
             } else {
               // The relay is the origin on the translated leg. It cannot translate a body it cannot hold.
               const headers = synthesizedHeaders();
@@ -1618,7 +1789,7 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
               res.writeHead(413, headers);
               res.end(toAnthropicErrorBody("request_too_large", `request body exceeds ${config.limits.maxBufferedBodyBytes} bytes`));
             }
-            drainRejectedUpload(req);
+            if (!req.readableEnded) drainRejectedUpload(req);
             return;
           }
           const handler = decision.provider === "together" && rule?.kind === "on"
@@ -1676,7 +1847,7 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
             respondJson(res, status, toAnthropicErrorBody(type, text), headers);
           }
           model = undefined;
-          if (ingest.value.kind === "over_window") drainRejectedUpload(req);
+          if (ingest.value.kind === "over_window" && !req.readableEnded) drainRejectedUpload(req);
           return;
         }
 

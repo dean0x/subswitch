@@ -12,6 +12,7 @@ import {
 import { isPrivateFile, stagePrivateWrite } from "./private-file.js";
 import { err, ok, type Result } from "./result.js";
 import { isPrivateFolder } from "./routing/state-dir.js";
+import { SUBSWITCH_VERSION } from "./version.js";
 
 const SCHEMA_VERSION = 1;
 const MAX_ROWS = 256;
@@ -34,6 +35,7 @@ const snapshotSchema = z.strictObject({
   address: z.string(),
   endpointId: z.string(),
   serverVersion: z.string(),
+  subswitchVersion: z.string().min(1).max(100).optional(),
   revision: z.int().positive(),
   evidence: ollamaList(evidenceSchema, { limit: MAX_ROWS }),
 });
@@ -61,6 +63,7 @@ interface SnapshotRow {
 export interface OllamaSnapshot {
   readonly endpointId: string;
   readonly serverVersion: string;
+  readonly subswitchVersion?: string | undefined;
   readonly revision: number;
   readonly rows: readonly SnapshotRow[];
 }
@@ -72,19 +75,33 @@ export interface StagedOllamaSnapshot {
   discard(): Promise<void>;
 }
 
+const endpointIdFor = (address: string): string => createHash("sha256").update(address).digest("hex");
+
 export function ollamaSnapshotLocation(directory: string, address: string): Result<SnapshotLocation, "unsafe" | "invalid"> {
   if (!parseOllamaAddress(address).ok) return err("invalid");
   if (!isAbsolute(directory) || process.getuid === undefined || !constants.O_NOFOLLOW || !constants.O_NONBLOCK) return err("unsafe");
   // Normalize the folder so a final slash cannot cause lstat to follow a link.
   const parent = resolve(directory);
-  const endpointId = createHash("sha256").update(address).digest("hex");
+  const endpointId = endpointIdFor(address);
   return ok({ directory: parent, path: join(parent, `ollama-${endpointId}.json`), address, endpointId });
+}
+
+export const OllamaSnapshotStateSchema = z.strictObject({
+  endpointId: z.string().regex(/^[a-f0-9]{64}$/),
+  snapshotRevision: z.int().positive().nullable(),
+});
+
+/** Use the same endpoint and revision in every report. An absent or refused snapshot has no revision. */
+export function ollamaSnapshotState(
+  address: string, snapshot: Result<OllamaSnapshot, ReadFault>,
+): z.infer<typeof OllamaSnapshotStateSchema> {
+  return { endpointId: endpointIdFor(address), snapshotRevision: snapshot.ok ? snapshot.value.revision : null };
 }
 
 function evaluateSnapshot(input: unknown, location: SnapshotLocation, expectedVersion?: string): Result<OllamaSnapshot, "invalid"> {
   const parsed = snapshotSchema.safeParse(input);
   if (!parsed.success) return err("invalid");
-  const { address, endpointId, serverVersion, revision, evidence } = parsed.data;
+  const { address, endpointId, serverVersion, subswitchVersion, revision, evidence } = parsed.data;
   if (address !== location.address || endpointId !== location.endpointId || !parseOllamaVersion(serverVersion).ok ||
       (expectedVersion !== undefined && serverVersion !== expectedVersion)) return err("invalid");
 
@@ -102,7 +119,7 @@ function evaluateSnapshot(input: unknown, location: SnapshotLocation, expectedVe
     rows.push({ evidence: facts, verdict: result.ok ? { routable: true, numCtx: result.value.numCtx }
       : { routable: false, reason: result.error } });
   }
-  return ok({ endpointId, serverVersion, revision, rows });
+  return ok({ endpointId, serverVersion, subswitchVersion, revision, rows });
 }
 
 function decodeSnapshot(bytes: Buffer, location: SnapshotLocation, expectedVersion?: string): Result<OllamaSnapshot, "invalid"> {
@@ -138,7 +155,6 @@ function readBytes(location: SnapshotLocation, requiredParent?: Stats): Result<B
     const before = lstatSync(path, { throwIfNoEntry: false });
     if (before === undefined) return err(parentStillPrivate(directory, parent) ? "absent" : "unsafe");
     if (!isPrivateFile(before) || (before.mode & 0o7777) !== PRIVATE_FILE_MODE) return err("unsafe");
-    if (before.size > MAX_BYTES) return err("invalid");
 
     const fd = openSync(path, READ_FLAGS);
     try {
@@ -152,12 +168,11 @@ function readBytes(location: SnapshotLocation, requiredParent?: Stats): Result<B
         if (count === 0) break;
         size += count;
       }
-      if (size > MAX_BYTES) return err("invalid");
       const after = fstatSync(fd);
       const current = lstatSync(path);
-      if (size !== opened.size || !sameFile(opened, after) || !sameFile(after, current) ||
+      if (size !== Math.min(opened.size, buffer.length) || !sameFile(opened, after) || !sameFile(after, current) ||
           !parentStillPrivate(directory, parent)) return err("unsafe");
-      return ok(buffer.subarray(0, size));
+      return size > MAX_BYTES ? err("invalid") : ok(buffer.subarray(0, size));
     } finally {
       closeSync(fd);
     }
@@ -182,7 +197,7 @@ function encodeSnapshot(snapshot: OllamaSnapshotInput, location: SnapshotLocatio
     locality, hasUnverifiedKeys, hasTools, runner, runnerKind, trainedContext,
   }));
   const record = { schemaVersion: SCHEMA_VERSION, address: location.address, endpointId: location.endpointId,
-    serverVersion: snapshot.serverVersion, revision: snapshot.revision, evidence };
+    serverVersion: snapshot.serverVersion, subswitchVersion: SUBSWITCH_VERSION, revision: snapshot.revision, evidence };
   if (!evaluateSnapshot(record, location).ok) return err("invalid");
   const text = JSON.stringify(record);
   return Buffer.byteLength(text, "utf8") <= MAX_BYTES ? ok(text) : err("invalid");
@@ -190,15 +205,16 @@ function encodeSnapshot(snapshot: OllamaSnapshotInput, location: SnapshotLocatio
 
 function checkCurrent(location: SnapshotLocation, parent: Stats, revision: number): Result<void, StageFault> {
   const bytes = readBytes(location, parent);
-  if (!bytes.ok) return bytes.error === "absent" ? ok(undefined) : err(bytes.error);
+  if (!bytes.ok) return bytes.error === "unsafe" ? err("unsafe") : ok(undefined);
   // A version change does not reset the revision for this address.
   const current = decodeSnapshot(bytes.value, location);
-  if (!current.ok) return current;
-  return current.value.revision < revision ? ok(undefined) : err("stale");
+  return current.ok && current.value.revision >= revision ? err("stale") : ok(undefined);
 }
 
 /** Stage in an existing private folder. The active relay owns publication for this address. */
-export async function stageOllamaSnapshot(directory: string, address: string, snapshot: OllamaSnapshotInput): Promise<Result<StagedOllamaSnapshot, StageFault>> {
+export async function stageOllamaSnapshot(
+  directory: string, address: string, snapshot: OllamaSnapshotInput, allowed: () => boolean = () => true,
+): Promise<Result<StagedOllamaSnapshot, StageFault>> {
   const target = ollamaSnapshotLocation(directory, address);
   if (!target.ok) return target;
   const location = target.value;
@@ -212,7 +228,7 @@ export async function stageOllamaSnapshot(directory: string, address: string, sn
   } catch {
     return err("unsafe");
   }
-  const staged = await stagePrivateWrite(location.path, contents.value, () => "write_failed" as const);
+  const staged = await stagePrivateWrite(location.path, contents.value, () => "write_failed" as const, allowed);
   if (!staged.ok) return staged;
   const { publish, discard } = staged.value;
   return ok({

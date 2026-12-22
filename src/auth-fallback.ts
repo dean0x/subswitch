@@ -1,5 +1,5 @@
 import { claudeModel, claudeResolver } from "./claude-models.js";
-import type { Config } from "./config.js";
+import { authFallbackSource, type Config } from "./config.js";
 import { authFallbackCatalogId, type Logger } from "./logger.js";
 import type { ModelResolution, ProviderId } from "./models.js";
 
@@ -32,7 +32,7 @@ export const resolveTarget = (target: ClaudeFallbackTarget): string | undefined 
   return id === undefined ? undefined : claudeModel(id)?.id;
 };
 
-export function buildAuthFallbackTable(config: Pick<Config, "authFallbacks" | "authFallbackOrder">,
+export function buildAuthFallbackTable(config: Config,
   resolve: (name: string) => ModelResolution, active: (provider: ProviderId) => boolean,
   logger: Logger): AuthFallbackTable {
   const entries = new Map<string, AuthFallbackEntry>();
@@ -49,6 +49,10 @@ export function buildAuthFallbackTable(config: Pick<Config, "authFallbacks" | "a
     const { id, provider } = resolution.target;
     const model = authFallbackCatalogId(id, provider);
     const identity: AuthFallbackIdentity = model === undefined ? { entry } : { model };
+    if (authFallbackSource(config, provider) === "ignored") {
+      logger.log("warn", "auth_fallback_ignored", { ...identity, reason: "local_provider" });
+      continue;
+    }
     if (!active(provider)) {
       logger.log("warn", "auth_fallback_ignored", { ...identity, reason: "provider_off" });
       continue;

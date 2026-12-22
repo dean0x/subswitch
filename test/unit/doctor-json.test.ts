@@ -18,6 +18,9 @@ import { PROVIDER_IDS, type ProviderId } from "../../src/models.js";
 import { err, ok } from "../../src/result.js";
 import { createTogetherKeyReader, type TogetherKeyReaderDeps } from "../../src/together-auth.js";
 import { SUBSWITCH_VERSION } from "../../src/version.js";
+import { parseOllamaAddress } from "../../src/ollama-address.js";
+import { stageOllamaSnapshot } from "../../src/ollama-snapshot.js";
+import { doctorEndpoint, doctorEvidence, doctorInstall, doctorOwner, doctorTag, doctorVersion, noOllama } from "../helpers/ollama-doctor.js";
 
 const now = Date.UTC(2026, 0, 1);
 const expiresAt = "2025-12-31T23:59:59.000Z";
@@ -51,6 +54,7 @@ const defaults = (overrides: Partial<DoctorJsonDeps> = {}): DoctorJsonDeps => ({
   readBoundedFile: async () => ok(undefined), readKimi: async () => err("credential_missing"),
   lstat: async () => { throw fileError("ENOENT"); },
   probeKeychain: async () => err("missing"),
+  ollama: noOllama,
   ...overrides,
 });
 const expected = (id: ProviderId, enabled: boolean, state: string, expiry: string | null = null, renewable = false) => ({
@@ -112,7 +116,7 @@ const pendingProbe = () => {
   return { wait, active: () => active };
 };
 
-test("writes one schema 1 object with neutral states and no file or account text", async () => {
+test("writes one schema 1 object with every provider and no file or account text", async () => {
   const deps = defaults({
     readBoundedFile: async (path, cap) => {
       assert.equal(path, codexPath);
@@ -131,6 +135,7 @@ test("writes one schema 1 object with neutral states and no file or account text
     expected("codex", true, "signed_in", expiresAt, true), expected("together", false, "not_checked"),
     expected("kimi", true, "expired"), expected("gemini", false, "removed"), expected("cursor", false, "unknown"), expected("zai", false, "not_checked"),
     expected("agy", false, "not_checked"),
+    expected("ollama", true, "signed_out"),
   ] });
 });
 
@@ -251,6 +256,142 @@ test("Cursor combines presence, absence and faults without following a file link
   }
 });
 
+test("does not check Ollama when off", async () => {
+  const calls: string[] = [];
+  const ollama = { ...noOllama, binaryFs: doctorInstall(true, calls),
+    readSnapshot: () => { calls.push("snapshot"); return err("absent" as const); },
+    connect: () => { calls.push("connect"); return new net.Socket(); } };
+  assert.deepEqual(await row("ollama", defaults({ ollama }), config({ ollama: { enabled: false } })),
+    expected("ollama", false, "not_checked"));
+  assert.deepEqual(calls, []);
+});
+
+test("does not start an Ollama check after cancel", async () => {
+  const calls: string[] = [];
+  const ollama = { ...noOllama, binaryFs: doctorInstall(false, calls) };
+  const result = await runDoctorJson(config(), defaults({ ollama }), AbortSignal.abort());
+  assert.ok(result.ok);
+  assert.deepEqual(JSON.parse(result.value).providers.at(-1), expected("ollama", true, "unknown"));
+  assert.deepEqual(calls, []);
+});
+
+test("reports no trusted Ollama binary under auto", async () => {
+  const calls: string[] = [];
+  const ollama = { ...noOllama, binaryFs: doctorInstall(false, calls) };
+  assert.deepEqual(await row("ollama", defaults({ ollama })), expected("ollama", true, "signed_out"));
+  assert.ok(calls.length > 0);
+});
+
+test("uses live tags and stored facts with one proof and no show or chat", async (t) => {
+  const paths: string[] = [];
+  const fake = await doctorEndpoint(t, (req, res) => {
+    paths.push(`${req.method} ${req.url}`);
+    res.end(req.url === "/api/version" ? JSON.stringify({ version: doctorVersion }) : JSON.stringify({ models: [doctorTag()] }));
+  });
+  const directory = await fsPromises.mkdtemp(join(tmpdir(), "doctor-snapshot-"));
+  t.after(() => fsPromises.rm(directory, { recursive: true, force: true }));
+  const staged = await stageOllamaSnapshot(directory, fake.address, { serverVersion: doctorVersion, revision: 1,
+    evidence: [doctorEvidence(fake.address)] });
+  assert.ok(staged.ok);
+  assert.ok((await staged.value.publish(() => true)).ok);
+  let proofs = 0;
+  const calls: string[] = [];
+  const ollama = { binaryFs: doctorInstall(false, calls), snapshotDirectory: directory,
+    proveOwner: async () => { proofs++; return doctorOwner(); } };
+  const loaded = config();
+  const address = parseOllamaAddress(fake.address);
+  assert.ok(address.ok);
+  const providers = { ...loaded.config.providers, ollama: { ...loaded.config.providers.ollama, address: address.value } };
+  assert.deepEqual(await row("ollama", defaults({ ollama }), { ...loaded, config: { ...loaded.config, providers } }),
+    expected("ollama", true, "signed_in"));
+  assert.deepEqual(paths, ["GET /api/version", "GET /api/tags"]);
+  assert.equal(proofs, 1);
+  assert.equal(fake.connections, 1);
+  assert.deepEqual(calls, []);
+});
+
+test("uses a stopped snapshot only after a connection refusal", async (t) => {
+  const fake = await doctorEndpoint(t, (_req, res) => res.end());
+  const directory = await fsPromises.mkdtemp(join(tmpdir(), "doctor-stopped-"));
+  t.after(() => fsPromises.rm(directory, { recursive: true, force: true }));
+  const staged = await stageOllamaSnapshot(directory, fake.address, { serverVersion: doctorVersion, revision: 1,
+    evidence: [doctorEvidence(fake.address)] });
+  assert.ok(staged.ok);
+  assert.ok((await staged.value.publish(() => true)).ok);
+  const loaded = config({ ollama: { address: fake.address } });
+  const ollama = { binaryFs: doctorInstall(true), snapshotDirectory: directory, proveOwner: async () => err("owner_refused" as const) };
+  assert.deepEqual(await row("ollama", defaults({ ollama }), loaded), expected("ollama", true, "unknown"));
+  await fake.stop();
+  assert.deepEqual(await row("ollama", defaults({ ollama }), loaded), expected("ollama", true, "signed_in"));
+  await fsPromises.rm(directory, { recursive: true, force: true });
+  assert.deepEqual(await row("ollama", defaults({ ollama }), loaded), expected("ollama", true, "unknown"));
+});
+
+for (const condition of ["empty", "pending", "digest mismatch", "no tools", "old version", "bad version", "bad tags", "missing proof"] as const) {
+  test(`reports unknown for Ollama with ${condition}`, async (t) => {
+    const version = condition === "old version" ? "0.40.22" : condition === "bad version" ? "0.40.23\u200b" : doctorVersion;
+    const models = condition === "empty" ? [] : [doctorTag()];
+    const fake = await doctorEndpoint(t, (req, res) => res.end(req.url === "/api/version" ? JSON.stringify({ version }) :
+      condition === "bad tags" ? "bad reply" : JSON.stringify({ models })));
+    const directory = await fsPromises.mkdtemp(join(tmpdir(), "doctor-unknown-"));
+    t.after(() => fsPromises.rm(directory, { recursive: true, force: true }));
+    const evidence = doctorEvidence(fake.address);
+    const checked = condition === "pending" ? [] : [{ ...evidence, hasTools: condition !== "no tools",
+      key: { ...evidence.key, digest: condition === "digest mismatch" ? "f".repeat(64) : evidence.key.digest } }];
+    const staged = await stageOllamaSnapshot(directory, fake.address, { serverVersion: doctorVersion, revision: 1, evidence: checked });
+    assert.ok(staged.ok);
+    assert.ok((await staged.value.publish(() => true)).ok);
+    const ollama = { binaryFs: doctorInstall(true), snapshotDirectory: directory,
+      proveOwner: condition === "missing proof" ? noOllama.proveOwner : doctorOwner };
+    assert.deepEqual(await row("ollama", defaults({ ollama }), config({ ollama: { address: fake.address } })),
+      expected("ollama", true, "unknown"));
+  });
+}
+
+test("does not give version and tags separate deadlines", async (t) => {
+  const paths: string[] = [];
+  const fake = await doctorEndpoint(t, (req, res) => {
+    paths.push(req.url ?? "");
+    const version = req.url === "/api/version";
+    const timer = setTimeout(() => res.end(version ? JSON.stringify({ version: doctorVersion }) :
+      JSON.stringify({ models: [doctorTag()] })), version ? 400 : 800);
+    res.once("close", () => clearTimeout(timer));
+  });
+  let snapshotReads = 0;
+  const ollama = { ...noOllama, connect: net.createConnection, binaryFs: doctorInstall(true), proveOwner: doctorOwner,
+    readSnapshot: () => { snapshotReads++; return err("absent" as const); } };
+  assert.deepEqual(await row("ollama", defaults({ ollama }), config({ ollama: { address: fake.address } })),
+    expected("ollama", true, "unknown"));
+  assert.deepEqual(paths, ["/api/version", "/api/tags"]);
+  assert.equal(snapshotReads, 0);
+});
+
+for (const end of ["cancel", "deadline"] as const) {
+  test(`closes the Ollama owner helper and socket on ${end}`, async (t) => {
+    const fake = await doctorEndpoint(t, (_req, res) => { assert.fail("No HTTP before proof"); res.end(); });
+    const cancel = new AbortController();
+    const stalled = pendingProbe();
+    let closed: Promise<unknown> | undefined;
+    const ollama = { ...noOllama, binaryFs: doctorInstall(true), readSnapshot: () => assert.fail("No snapshot after abort"),
+      connect: (port: number, host: string) => {
+        const socket = net.createConnection(port, host);
+        closed = new Promise(resolve => socket.once("close", resolve));
+        return socket;
+      },
+      proveOwner: async (_connection: unknown, { deadline, signal }: { deadline: number; signal: AbortSignal }) => {
+        assert.ok(deadline - Date.now() <= 1_000);
+        if (end === "cancel") setImmediate(() => cancel.abort());
+        return stalled.wait<Awaited<ReturnType<typeof doctorOwner>>>(signal);
+      } };
+    const result = await runDoctorJson(config({ ollama: { address: fake.address } }), defaults({ ollama }), cancel.signal);
+    assert.ok(result.ok);
+    assert.deepEqual(JSON.parse(result.value).providers.at(-1), expected("ollama", true, "unknown"));
+    assert.ok(closed);
+    await closed;
+    assert.equal(stalled.active(), 0);
+  });
+}
+
 test("Cursor makes no Keychain calls off Darwin", async () => {
   const { probe, calls } = fakeKeychain(async () => present);
   const deps = defaults({ platform: "linux", probeKeychain: probe });
@@ -279,7 +420,7 @@ test("deadlines cancel stalled credential probes in parallel and preserve Cursor
   assert.equal(calls.length, 1);
   assert.deepEqual(providers, [expected("codex", true, "unknown"), expected("together", true, "unknown"),
     expected("kimi", false, "unknown"), expected("gemini", false, "removed"), expected("cursor", false, "signed_in"), expected("zai", false, "not_checked"),
-    expected("agy", false, "not_checked")]);
+    expected("agy", false, "not_checked"), expected("ollama", true, "signed_out")]);
 });
 
 test("Cursor returns unknown when lstat stalls and Keychain confirms absence", async () => {
@@ -288,8 +429,9 @@ test("Cursor returns unknown when lstat stalls and Keychain confirms absence", a
   assert.equal(stalled.active(), 0);
 });
 
-test("JSON doctor does not spawn, write, use the network, or open, read or follow auth.json", async (t) => {
-  const loaded = [config(), config({ cursor: {} })];
+test("with Ollama off, JSON doctor does not spawn, write, use the network, or open, read or follow auth.json", async (t) => {
+  const ollama = { enabled: false };
+  const loaded = [config({ ollama }), config({ ollama, cursor: {} })];
   const deps = defaults({ home: join(home, "effect-guard") });
   const effects: string[] = [];
   const block = (name: string) => () => { effects.push(name); throw new Error(name); };
@@ -319,10 +461,11 @@ test("fails closed if the serialized report exceeds the byte cap", async (t) => 
 });
 
 test("fails closed if the provider list exceeds its cap", async () => {
+  const loaded = config();
   const length = PROVIDER_IDS.length;
   Object.defineProperty(PROVIDER_IDS, "length", { value: 17 });
   try {
-    assert.deepEqual(await report(defaults()), err("provider_limit"));
+    assert.deepEqual(await report(defaults(), loaded), err("provider_limit"));
   } finally {
     Object.defineProperty(PROVIDER_IDS, "length", { value: length });
   }

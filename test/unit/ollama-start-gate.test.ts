@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { parseOllamaAddress } from "../../src/ollama-address.js";
+import { createOllamaStart, type OllamaProbeFault } from "../../src/ollama-install.js";
 import { createOllamaStartGate } from "../../src/ollama-start-gate.js";
 import type { OllamaStartContext, OllamaStartDeps } from "../../src/ollama-start-gate.js";
 import { err, ok, type Result } from "../../src/result.js";
@@ -46,6 +47,64 @@ function fixture() {
   return { gate, address, time, calls, accept: (enabled = true, ms?: number) => value(gate.apply(enabled, ms)) };
 }
 
+const refused = { code: "unreachable", connectCause: "refused" } as const;
+
+function readiness(faults: readonly OllamaProbeFault[], startMs = 5_000) {
+  const time = clock();
+  const address = value(parseOllamaAddress("127.0.0.2:20675"));
+  const plan = { kind: "other", launcher: "server", command: "/fixture", args: ["serve"] } as const;
+  const deadlines: number[] = [];
+  let spawns = 0;
+  const start = createOllamaStart(time, () => ok(plan), async () => { spawns++; return success; }, async (context) => {
+    const fault = faults[deadlines.length];
+    deadlines.push(context.deadline);
+    return fault === undefined ? ok("0.40.25") : err(fault);
+  });
+  const gate = createOllamaStartGate(address, { ...time, start });
+  value(gate.activate());
+  return { time, deadlines, get spawns() { return spawns; }, result: value(gate.apply(true, startMs)).request.start(waiting) };
+}
+
+for (const fault of [refused, { code: "owner_unverified" }, { code: "bad_reply" }, { code: "timeout" },
+  { code: "unreachable", connectCause: "other" }] as const) {
+  it(`continues startup checks after ${JSON.stringify(fault)} and bounds each poll`, async () => {
+    const f = readiness([refused, fault], 3_400);
+    await flush();
+    f.time.advance(250);
+    await flush();
+    f.time.advance(250);
+    await flush();
+    f.time.advance(2_900);
+    assert.deepEqual(await f.result, success);
+    assert.deepEqual(f.deadlines, [3_400, 3_250, 3_400]);
+    assert.equal(f.spawns, 1);
+  });
+}
+
+for (const [fault, expected] of [[{ code: "bad_reply" }, "not_ollama"],
+  [{ code: "owner_unverified" }, "owner_unverified"], [refused, "start_timeout"]] as const) {
+  it(`keeps the last startup fault ${expected} until the deadline`, async () => {
+    const f = readiness([refused, { code: "bad_reply" }, fault]);
+    await flush();
+    f.time.advance(250);
+    await flush();
+    f.time.advance(250);
+    await flush();
+    assert.equal(f.deadlines.length, 3);
+    f.time.advance(4_500);
+    assert.deepEqual(await f.result, err(expected));
+    assert.equal(f.time.pending, 0);
+  });
+}
+
+it("ends startup checks at once for an unsupported server version", async () => {
+  const f = readiness([refused, { code: "too_old" }]);
+  await flush();
+  f.time.advance(250);
+  assert.deepEqual(await f.result, err("too_old"));
+  assert.equal(f.time.pending, 0);
+});
+
 it("allows work only after activation", async () => {
   const f = fixture();
   const { request, background } = f.accept();
@@ -55,6 +114,31 @@ it("allows work only after activation", async () => {
   assert.equal(f.calls.length, 0);
   value(f.gate.activate());
   assert.equal(request.allowed(), true);
+});
+
+it("keeps requests and refreshes inactive when the relay record is unavailable", async () => {
+  const f = fixture();
+  const { request, background } = f.accept();
+  value(f.gate.activate(false));
+  assert.equal(request.allowed(), false);
+  assert.deepEqual(await request.start(waiting), err("relay_record_unavailable"));
+  assert.deepEqual(background.scheduleRefresh(() => assert.fail("refresh without a relay record")), err("relay_record_unavailable"));
+  assert.equal(f.calls.length, 0);
+  assert.equal(f.time.pending, 0);
+});
+
+it("uses the default start limit when the supplied duration is invalid", async () => {
+  for (const invalid of [0, -1, Number.NaN, Infinity]) {
+    const f = fixture();
+    value(f.gate.activate());
+    const result = f.accept(true, invalid).request.start(waiting);
+    await flush();
+    assert.equal(f.calls[0]?.deadline, 30_000);
+    f.time.advance(30_000);
+    assert.deepEqual(await result, err("start_timeout"));
+    f.gate.close();
+    assert.equal(f.time.pending, 0);
+  }
 });
 
 it("keeps the relay address fixed across generations", async () => {

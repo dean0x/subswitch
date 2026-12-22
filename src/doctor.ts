@@ -39,6 +39,9 @@ import { cursorBilling, cursorBillingState } from "./cursor-models.js";
 import { readCursorCommandOutput, readCursorModels, type CursorRunner } from "./cursor-runner.js";
 import { readCursorSignIn, type CursorSignIn } from "./cursor-sign-in.js";
 import { GEMINI_ROUTE_REMOVED_TEXT } from "./provider-opt-in.js";
+import { inspectOllama, type OllamaDoctorDeps } from "./doctor-json.js";
+import { OLLAMA_ERRORS } from "./ollama-errors.js";
+import type { OllamaNotRoutable } from "./ollama-models.js";
 
 // ---------------------------------------------------------------------------
 // Per-provider auth inspection: neutral row types
@@ -79,6 +82,7 @@ export type DoctorAuthInspection =
   | { readonly kind: "acp-cli"; readonly check: AgyInspection }
   | { readonly kind: "agy-off" }
   | { readonly kind: "removed" }
+  | { readonly kind: "local"; readonly check: Awaited<ReturnType<typeof inspectOllama>> }
   | {
       readonly kind: "oauth-file";
       readonly authFile: string;
@@ -270,6 +274,7 @@ export const PROVIDER_AUTH_INSPECTORS: {
   cursor: inspectCursor,
   zai: inspectZaiKey,
   agy: inspectAgy,
+  ollama: async (slice, io) => ({ kind: "local", check: await inspectOllama(slice, io.ollama, providerState("ollama", slice).requestable) }),
 };
 
 // ---------------------------------------------------------------------------
@@ -426,6 +431,7 @@ export interface DoctorIO {
   /** One registered runner for the three neutral-folder commands. */
   readonly cursorRunner?: Result<{ readonly binaryPath: string; readonly runner: CursorRunner }, CursorStartupFault> | undefined;
   readonly agy?: AgyDoctorDeps;
+  readonly ollama?: OllamaDoctorDeps;
   readonly providerConfigFor?: typeof providerConfigFor;
   readonly httpGet: (url: string) => Promise<HttpGetResult>;
   readonly tlsConnect: (host: string, port: number) => Promise<TlsStatus>;
@@ -443,9 +449,46 @@ const LABEL_WIDTH = 22;
 const row = (label: string, value: string): string => `  ${label} `.padEnd(LABEL_WIDTH) + value;
 export { row as doctorRow };
 
+const ollamaReasons = {
+  model_pending: "pending", no_tools: "no tool support", context_too_short: "context too short",
+  context_unverified: "context not verified", cloud_refused: "runs off this machine", model_unverified: "cannot verify",
+  runner_unproven: "cannot verify", invalid_id: "cannot verify",
+} satisfies Record<OllamaNotRoutable | "model_pending", string>;
+
+function localRows(id: ProviderId, check: Awaited<ReturnType<typeof inspectOllama>>): readonly string[] {
+  const status = (value: string) => row(`${id} status:`, value);
+  if (check.kind === "off") return [status("not turned on")];
+  const server = row(`${id} server:`, check.address);
+  switch (check.kind) {
+    case "not_installed": return [server, status(`${OLLAMA_ERRORS.not_installed.text} ${OLLAMA_ERRORS.not_installed.hint}`)];
+    case "too_old": return [server, status(`${OLLAMA_ERRORS.too_old.text} ${OLLAMA_ERRORS.too_old.hint("other")}`)];
+    case "not_ollama": return [server, status(OLLAMA_ERRORS.not_ollama.text)];
+    case "unavailable": return [server, status("unknown")];
+    case "live": case "stopped": {
+      const ready = check.state === "signed_in";
+      const summary = ready ? "ready" : "unknown";
+      const stopped = ready ? ", server stopped, starts at first use" : ", server stopped";
+      const lines = [server, status(check.kind === "stopped" ? summary + stopped : summary)];
+      if (check.version !== undefined) lines.push(row(`${id} version:`, check.version));
+      for (const { name, verdict } of check.rows) {
+        lines.push(row(`${id} model:`, `${name} (${verdict.routable ? `context ${verdict.numCtx}` : ollamaReasons[verdict.reason]})`));
+      }
+      if (check.skippedNames > 0) lines.push(row(`${id} skipped:`, String(check.skippedNames)));
+      if (check.snapshot === "absent") lines.push(row(`${id} snapshot:`, "absent"));
+      if (check.snapshot === "unsafe") lines.push(row(`${id} snapshot:`, `unsafe (${check.snapshotPath})`));
+      return lines;
+    }
+  }
+}
+
 const redirectDoctorRows = (table: RedirectTable, live: SubswitchStatus): readonly string[] => {
   const file = redirectSummary(table);
   const lines = table.rules.map(entry => row("redirect:", formatRedirectRule(entry)));
+  for (const rule of table.rules) {
+    for (const target of redirectTargets(rule)) {
+      if (target.ollamaOff) lines.push(row("redirect warning:", `${target.marker}: ${OLLAMA_ERRORS.off.text}`));
+    }
+  }
   for (const source of table.uncatalogued) {
     lines.push(row("redirect info:", `${source} is not in the Claude catalog`));
   }
@@ -655,6 +698,10 @@ export const runDoctor = async (
             ` (add a "providers.${id}" block to the user configuration or to a file selected with SUBSWITCH_CONFIG)`))],
         failed: false, credentialUsable: false,
       };
+      case "local": return {
+        lines: localRows(id, inspection.check),
+        failed: false, credentialUsable: inspection.check.state === "signed_in",
+      };
       case "oauth-file": return oauthFileCheck(id, inspection, optedIn);
       case "api-key": return keyProvider.value === undefined ? keyTableMismatch(id) : apiKeyCheck(keyProvider.value, inspection, optedIn);
       case "cli-signin": {
@@ -793,7 +840,7 @@ export const runDoctor = async (
   // A pin to an API key provider fails the check if its key is absent.
   const pinNeedsKey: CredentialKindTable<boolean> = {
     "oauth-file": () => false, "api-key": () => true, "plan-key": () => true, "cli-signin": () => false, "acp-cli": () => false,
-    removed: () => false,
+    removed: () => false, local: () => false,
   };
   const keyRequiredProviders = new Set(runtimeProviders.filter(({ credential }) => withCredential(credential, pinNeedsKey)).map(({ id }) => id));
   const cursor = config.providers.cursor;
@@ -823,6 +870,10 @@ export const runDoctor = async (
     switch (finding.kind) {
       case "unresolvable":
         io.write(row(label, `${tag} ${where} is not a known id or alias`));
+        break;
+
+      case "invalid_ollama_qualifier":
+        io.write(row(label, `${tag} ${quotedLabel(finding.file)}: model ${quotedLabel(finding.model)}. ${OLLAMA_ERRORS.invalid_qualifier.text}`));
         break;
 
       case "ambiguous":
