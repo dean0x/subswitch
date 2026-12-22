@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { agyBridgeTool, agyToolName, toolCallId, trackAgyViolation, type AgyHookEvidence, type AgyPrevention } from "./agy-controls.js";
 import type { AgyErrorCode } from "./agy-errors.js";
 import {
-  AGY_TOOL_ID_PREFIX, AGY_TRAILING_TEXT_PREFACE, extendAgyHistory, hashAgyHistory, onlyAgyText, prepareAgyRequest,
+  AGY_TOOL_ID_PREFIX, AGY_TRAILING_TEXT_PREFACE, agyListGrew, extendAgyHistory, hashAgyHistory, onlyAgyText, prepareAgyRequest,
   readAgyEnvelope, readAgyHistory, renderAgyHistory, splitAgyRequest, type AgyHistoryKey, type AgyHistoryMessage,
   type AgyRequest, type AgyToolResult, type AgyToolUse,
 } from "./agy-history.js";
@@ -12,6 +12,7 @@ import { AGY_TOKEN_BYTES, agyUsageDelta, estimateAgyUsage, readAgyCounts, type A
 import { resolveGeminiEffort } from "./gemini-models.js";
 import { object, type ObjectValue } from "./plain-object.js";
 import { err, ok, type Result } from "./result.js";
+import { withReferenceText, type OfferedList } from "./tool-search.js";
 
 const CANCEL_GRACE_MS = 5000;
 /** The longest wait for the parallel calls that agy reported before the first one reached the bridge. */
@@ -145,7 +146,7 @@ type State =
 interface Slot {
   readonly id: string;
   readonly model: string;
-  readonly toolDigest: string;
+  readonly tools: OfferedList;
   readonly systemDigest: string;
   readonly startup: AbortController;
   state: State;
@@ -197,7 +198,8 @@ const userText = (tail: readonly AgyHistoryMessage[]): string | undefined => {
   return parts.join("\n");
 };
 
-const prepareResults = (entries: readonly Entry[], tail: readonly AgyHistoryMessage[], maxBytes: number): Outcome<readonly AgyMcpToolResult[]> => {
+const prepareResults = (entries: readonly Entry[], tail: readonly AgyHistoryMessage[], maxBytes: number,
+  listed: ReadonlySet<string>): Outcome<readonly AgyMcpToolResult[]> => {
   if (!tail.some(({ role }) => role === "user")) return err("tool_results_mismatch");
   const results = new Map<string, AgyToolResult>();
   const trailing: string[] = [];
@@ -217,7 +219,8 @@ const prepareResults = (entries: readonly Entry[], tail: readonly AgyHistoryMess
   const extra = trailing.length === 0 ? undefined : `${AGY_TRAILING_TEXT_PREFACE}\n${trailing.join("\n")}`;
   if (extra !== undefined && Buffer.byteLength(extra) > maxBytes) return err("prompt_too_large");
   const answers = ordered.map(({ is_error, content }, i): AgyMcpToolResult => {
-    const items = typeof content === "string" ? [{ type: "text" as const, text: content }] : content;
+    const text = withReferenceText(content, listed);
+    const items = typeof text === "string" ? [{ type: "text" as const, text }] : text;
     return { isError: is_error, content: extra !== undefined && i === ordered.length - 1 ? [...items, { type: "text", text: extra }] : items };
   });
   return answers.some((answer) => Buffer.byteLength(JSON.stringify(answer)) >= AGY_FIXED_LIMITS.maxToolResultBytes)
@@ -564,11 +567,25 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
       );
     });
   };
+  const checkResults = (slot: Slot, turn: Turn, body: AgyRequest, tail: readonly AgyHistoryMessage[]) => {
+    const answers = prepareResults([...turn.entries.values()], tail, limits.maxPromptBytes, body.listed);
+    const checked = answers.ok && deps.admitResults?.(answers.value) === false ? err("tool_results_mismatch" as const) : answers;
+    if (!checked.ok) stop(slot, checked.error, true, false);
+    return checked;
+  };
+  /** A session can not add a tool. Check the request as `admit` does, then the caller starts a new session with the full history. */
+  const admitReplacement = (slot: Slot, body: AgyRequest, tail: readonly AgyHistoryMessage[]): Outcome => {
+    if (slot.systemDigest !== body.systemDigest) return refuse(slot, "system_text_changed");
+    if (slot.state.type === "idle") return userText(tail) === undefined ? err("invalid_request") : ok(undefined);
+    if (slot.turn === undefined) return refuse(slot, "result_not_used");
+    const answers = checkResults(slot, slot.turn, body, tail);
+    return answers.ok ? ok(undefined) : answers;
+  };
   const admit = (slot: Slot, event: Extract<Event, { type: "request" }>): Outcome => {
     const { body, reply, tail, key, base } = event;
     const state = slot.state;
     if (state.type !== "held" && state.type !== "idle") return err("conversation_busy");
-    if (slot.toolDigest !== body.toolDigest) return refuse(slot, "tool_list_changed");
+    if (slot.tools.digest !== body.toolDigest) return refuse(slot, "tool_list_changed");
     if (slot.systemDigest !== body.systemDigest) return refuse(slot, "system_text_changed");
     if (state.type === "idle") {
       if ([...slots].filter(({ state }) => active(state)).length >= limits.maxActivePrompts) return err("busy");
@@ -587,9 +604,8 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
     const turn = slot.turn;
     if (turn === undefined) return refuse(slot, "result_not_used");
     const entries = [...turn.entries.values()];
-    const answers = prepareResults(entries, tail, limits.maxPromptBytes);
-    if (!answers.ok) return refuse(slot, answers.error);
-    if (deps.admitResults?.(answers.value) === false) return refuse(slot, "tool_results_mismatch");
+    const answers = checkResults(slot, turn, body, tail);
+    if (!answers.ok) return answers;
     // No await separates admission from the consume step.
     releaseIds(turn);
     turn.keys.add(key);
@@ -699,7 +715,8 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
     const orphan = resultIds.some((id) => liveIds.get(id)?.state.type !== "held");
     const prior = readAgyHistory(prefix);
     const priorKey = prior.ok ? hashAgyHistory(model, prior.value) : prior;
-    if (priorKey.ok && [...slots].some(({ state }) => state.type === "answering" && state.key === priorKey.value)) {
+    if (priorKey.ok && [...slots].some(({ state, turn }) => (state.type === "answering" && state.key === priorKey.value)
+      || (state.type === "starting" && turn?.keys.has(priorKey.value)))) {
       return err("conversation_busy");
     }
     const matches = [...slots].filter(({ state }) => (state.type === "held" || state.type === "idle") && priorKey.ok && state.key === priorKey.value);
@@ -755,17 +772,24 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
         newTail = rest;
       }
     }
+    let replaced: Slot | undefined;
     if (matched !== undefined && (matched.state.type === "held" || !hasResults)) {
-      return dispatch(matched, { type: "request", body, reply, tail: newTail, key: key.value, base: priorKey.value });
+      if (!agyListGrew(matched.tools, body)) {
+        return dispatch(matched, { type: "request", body, reply, tail: newTail, key: key.value, base: priorKey.value });
+      }
+      const admitted = admitReplacement(matched, body, newTail);
+      if (!admitted.ok) return admitted;
+      replaced = matched;
     }
     if (!history.some(({ role }) => role === "user")) return err("invalid_request");
     if (startRetry !== undefined && now() < startRetry.at) return err(startRetry.error);
-    const current = [...slots];
+    // The replaced session ends before the new one starts. It gives its place under each cap to the new one.
+    const current = [...slots].filter((slot) => slot !== replaced);
     // A replacement and its closing process share one process slot until cleanup ends.
     const live = current.filter(({ state, eviction }) => state.type !== "dead"
       && (eviction === undefined || eviction.state.type === "dead"));
-    let evict: Slot | undefined;
-    if (live.length >= limits.maxLiveProcesses) {
+    let evict = replaced;
+    if (evict === undefined && live.length >= limits.maxLiveProcesses) {
       for (const slot of live) {
         if (slot.state.type !== "idle") continue;
         if (evict?.state.type !== "idle" || slot.state.since < evict.state.since) evict = slot;
@@ -773,16 +797,16 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
       if (evict === undefined) return err("process_cap");
     }
     if (current.filter(({ state }) => active(state)).length >= limits.maxActivePrompts) return err("busy");
-    if (slots.size >= limits.maxConversations) {
-      const dead = current.find(({ state }) => state.type === "dead");
-      if (dead === undefined) return err("conversation_cap");
-      slots.delete(dead);
-    }
-    const text = renderAgyHistory(body.systemText, history, limits.maxPromptBytes);
+    const kept = current.filter(({ state }) => state.type !== "dead");
+    if (kept.length >= limits.maxConversations) return err("conversation_cap");
+    for (const slot of current) if (slot.state.type === "dead") slots.delete(slot);
+    const text = renderAgyHistory(body.systemText, history, limits.maxPromptBytes, body.listed);
     if (!text.ok) return text;
     if (next >= Number.MAX_SAFE_INTEGER) return err("conversation_cap");
-    start({ id: `agy-${++next}`, model, toolDigest: body.toolDigest, systemDigest: body.systemDigest,
-      startup: new AbortController(), state: { type: "starting", reply } }, body, key.value, text.value, reply, evict);
+    const slot: Slot = { id: `agy-${++next}`, model, tools: { names: new Set(body.tools.map(({ name }) => name)), digest: body.toolDigest },
+      systemDigest: body.systemDigest, startup: new AbortController(), state: { type: "starting", reply } };
+    start(slot, body, key.value, text.value, reply, evict);
+    if (replaced !== undefined) slot.turn?.keys.add(priorKey.value);
     return ok(undefined);
   };
   return { submit, close: async (): Promise<void> => {

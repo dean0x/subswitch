@@ -6,7 +6,8 @@ import type { AgyToolUse } from "../../src/agy-history.js";
 import type { AgyMcpCall, AgyMcpToolResult } from "../../src/agy-mcp.js";
 import type { AnthropicMessage } from "../../src/anthropic-wire-types.js";
 import { err, ok } from "../../src/result.js";
-import { CLIENT_TOOLS, FOUND_TOOLS, searchResult } from "../fixtures/tool-search.js";
+import { AGY_FIXED_LIMITS } from "../../src/agy-limits.js";
+import { CLIENT_TOOLS, clientTool, FOUND_TOOLS, searchResult } from "../fixtures/tool-search.js";
 
 const tools = [{ name: "Read", input_schema: { type: "object" } }];
 const user = (content: AnthropicMessage["content"]): AnthropicMessage => ({ role: "user", content });
@@ -1174,6 +1175,27 @@ it("moves a held tool search to a new process with the full text, and keeps that
   assert.deepEqual([peer.prompts.length, peer.prompts[1], r.processes.length], [2, "next", 2]);
 });
 
+it("ends the old process also if the new process after a tool search does not start", async () => {
+  const order: string[] = [];
+  const r = rig(SMALLEST, [], async (index) => {
+    order.push(`start ${index}`);
+    if (index === 1) throw new Error("no start");
+  }, undefined, async (index) => { order.push(`stop ${index}`); });
+  const h = await holdSearch(r);
+  const found = [...h.history, user([searchResult(h.id, "WebFetch")])];
+  const res = r.submit(found, { tools: FOUND_TOOLS });
+  assert.ok(res.admitted.ok);
+  await tick();
+  await tick();
+  assert.deepEqual(order, ["start 0", "stop 0", "start 1"]);
+  assert.deepEqual([res.failures, h.peer.operations, h.search.answers], [["start_failed"], ["stop"], []]);
+  assert.deepEqual(h.search.held, { ok: true, value: undefined });
+  assert.deepEqual(r.submit(found, { tools: FOUND_TOOLS }).admitted, err("result_not_used"));
+  r.advance(AGY_FIXED_LIMITS.startRetryDelayMs);
+  const fresh = r.submit([user("a new conversation")], { tools: FOUND_TOOLS });
+  assert.ok(fresh.admitted.ok);
+});
+
 it("moves an idle conversation to a new process if the list grows only at a later prompt", async () => {
   const r = rig(SMALLEST);
   const h = await holdSearch(r);
@@ -1195,7 +1217,7 @@ it("moves an idle conversation to a new process if the list grows only at a late
 });
 
 for (const [label, blocks, fields, code] of [
-  ["a new tool that no search found", (id: string) => [searchResult(id, "Missing")], {}, "tool_list_changed"],
+  ["a new tool that no search found", (id: string) => [searchResult(id, "WebFetch")], { tools: [...FOUND_TOOLS, clientTool("Other")] }, "tool_list_changed"],
   ["a removed tool", (id: string) => [searchResult(id, "WebFetch")], { tools: FOUND_TOOLS.slice(1) }, "tool_list_changed"],
   ["a changed system text", (id: string) => [searchResult(id, "WebFetch")], { system: "different" }, "system_text_changed"],
   ["a missing result", (id: string) => [searchResult(id, "WebFetch"), searchResult("toolu_other", "WebFetch")], {}, "tool_results_mismatch"],

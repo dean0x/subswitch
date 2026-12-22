@@ -868,6 +868,15 @@ test("permits the same request again if the new chat after a tool search fails",
   await relay.setScenario({ runs: { [FOUND_LINE]: success("found it", SECOND_CHAT) } });
   assert.deepEqual((await messageOf(await relay.post(found))).content, [textBlock("found it")]);
   assert.equal((await relay.workspaces()).length, 1);
+  assert.deepEqual(runsOf(relay), [undefined, undefined, undefined]);
+  const steps = (await relay.trace()).filter(({ kind }) => kind === "-p" || kind === "term");
+  assert.deepEqual(steps.map(({ kind }) => kind), ["-p", "term", "-p", "-p"]);
+  const [old, , ...restarts] = steps;
+  assert.throws(() => process.kill(old?.pid ?? 0, 0), { code: "ESRCH" });
+  for (const { stdin } of restarts) {
+    const blocks = stdin.split("\n").slice(1).map((line) => JSON.parse(line));
+    assert.deepEqual(["tool_use", "tool_result"].map((type) => blocks.filter((block) => block.type === type).length), [1, 1]);
+  }
 });
 
 test("refuses a new tool that no search found, or a missing result, before any start", async (t) => {

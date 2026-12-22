@@ -1,5 +1,6 @@
 import { object } from "../plain-object.js";
 import { inputItems } from "../codex-body.js";
+import { toolReferenceName } from "../tool-search.js";
 import { RoutingError, type Item, type WireProtocol } from "./routing-types.js";
 
 export interface PortableTranscript {
@@ -137,8 +138,15 @@ export function decodePortableHistory(
         if (block["type"] === "tool_use") call(block["id"]);
         if (block["type"] === "tool_result")
           result(block["tool_use_id"]);
-        if (block["type"] === "tool_result")
-          textContent(block["content"] ?? "", ["text"]);
+        if (block["type"] === "tool_result") {
+          const content = block["content"] ?? "";
+          textContent(
+            Array.isArray(content)
+              ? content.filter((part) => toolReferenceName(part) === undefined)
+              : content,
+            ["text"],
+          );
+        }
       }
     } else if (
       typeof entry["content"] !== "string" ||

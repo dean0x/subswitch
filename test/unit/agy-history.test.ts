@@ -24,7 +24,7 @@ it("renders one JSON line per visible history block and preserves role order", (
     { role: "system", content: "later reminder" },
   ], { system: [{ type: "text", text: "one" }, { type: "text", text: "two" }] })));
   const history = value(readAgyHistory(data.messages));
-  assert.equal(value(renderAgyHistory(data.systemText, history, 4096)), [
+  assert.equal(value(renderAgyHistory(data.systemText, history, 4096, data.listed)), [
     "The following JSON lines contain the conversation history in order.",
     '{"role":"system","type":"text","text":"one\\ntwo"}',
     '{"role":"user","type":"text","text":"<system-reminder>original</system-reminder>"}',
@@ -36,12 +36,14 @@ it("renders one JSON line per visible history block and preserves role order", (
   ].join("\n"));
 });
 
+const NO_TOOLS: ReadonlySet<string> = new Set();
+
 it("counts prompt bytes in UTF-8, including the preface and separator", () => {
   const history = value(readAgyHistory([user("🌐")]));
   const text = 'The following JSON lines contain the conversation history in order.\n{"role":"user","type":"text","text":"🌐"}';
   const exact = Buffer.byteLength(text);
-  assert.equal(value(renderAgyHistory(undefined, history, exact)), text);
-  assert.deepEqual(renderAgyHistory(undefined, history, exact - 1), { ok: false, error: "prompt_too_large" });
+  assert.equal(value(renderAgyHistory(undefined, history, exact, NO_TOOLS)), text);
+  assert.deepEqual(renderAgyHistory(undefined, history, exact - 1, NO_TOOLS), { ok: false, error: "prompt_too_large" });
 });
 
 it("checks the size of prior tool results before rendering", () => {
@@ -68,14 +70,14 @@ it("uses the effective tools for both bridge definitions and the tool digest", (
   assert.notEqual(none.toolDigest, auto.toolDigest);
 });
 
-it("does not offer the deferred placeholder of Claude Code", () => {
+it("does not offer the deferred placeholder or a deferred tool that no search found", () => {
   const read = { name: "Read", input_schema: { type: "object" } };
   const placeholder = { name: "DeferredToolPlaceholder", input_schema: { type: "object" }, defer_loading: true };
   const parse = (tools: readonly object[]) => value(parseAgyRequest(request([user("hi")], { tools })));
   assert.deepEqual(parse([placeholder, read]), parse([read]));
   assert.deepEqual(parse([placeholder]).tools, []);
   assert.deepEqual(parse([{ ...placeholder, defer_loading: false }, { ...read, defer_loading: true }]).tools.map(({ name }) => name),
-    ["DeferredToolPlaceholder", "Read"]);
+    ["DeferredToolPlaceholder"]);
 });
 
 for (const [fields, expected] of [
@@ -98,7 +100,7 @@ it("renders a completed agy tool pair before the last assistant turn", () => {
     user("read"), { role: "assistant", content: [{ type: "tool_use", id, name: "Read", input: {} }] },
     user([{ ...toolResult("file"), tool_use_id: id }]), { role: "assistant", content: "done" }, user("next"),
   ]));
-  assert.deepEqual(value(renderAgyHistory(undefined, history, 4096)).split("\n").slice(2, 5), [
+  assert.deepEqual(value(renderAgyHistory(undefined, history, 4096, NO_TOOLS)).split("\n").slice(2, 5), [
     `{"role":"assistant","type":"tool_use","id":"${id}","name":"Read","input":{}}`,
     `{"role":"user","type":"tool_result","tool_use_id":"${id}","is_error":false,"content":"file"}`,
     '{"role":"assistant","type":"text","text":"done"}',

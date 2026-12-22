@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
+import type { AnthropicTool } from "./anthropic-wire-types.js";
 import {
-  matchCursorToolResults, type CursorHistoryHash, type CursorResumeHistory, type CursorResumeTurn,
+  cursorToolDigest, matchCursorToolResults, type CursorHistoryHash, type CursorResumeHistory, type CursorResumeTurn,
   type CursorSystemDigest, type CursorToolDigest,
 } from "./cursor-history.js";
 import type { WorkspaceDir } from "./cursor-runner.js";
 import { err, ok, type Result } from "./result.js";
+import { onlyFoundToolsAdded } from "./tool-search.js";
 
 interface Progress {
   readonly history: CursorHistoryHash;
@@ -18,6 +20,7 @@ export interface CursorConversationData extends Progress {
   readonly workspace: WorkspaceDir;
   readonly systemDigest: CursorSystemDigest;
   readonly toolDigest: CursorToolDigest;
+  readonly toolNames: ReadonlySet<string>;
 }
 
 interface Entry extends CursorConversationData {
@@ -42,6 +45,10 @@ interface Options {
 interface ResumeRequest extends CursorResumeHistory {
   readonly systemDigest: CursorSystemDigest;
   readonly toolDigest: CursorToolDigest;
+  /** The offered tools of this request. */
+  readonly tools: readonly AnthropicTool[];
+  /** Each tool name that a search in the history found. */
+  readonly found: ReadonlySet<string>;
 }
 
 type Completion = ({ readonly type: "full" } & Progress) |
@@ -50,11 +57,20 @@ type Completion = ({ readonly type: "full" } & Progress) |
 interface Lease {
   readonly entry: Entry;
   readonly turn: CursorResumeTurn;
+  /** A search added a tool. A resumed chat does not show it to the model, so this request needs a new chat. */
+  readonly restart: boolean;
   readonly finish: (completion: Completion) => void;
+  /** Remove this chat after its new chat ends the turn. Settle after cleanup. */
+  readonly replace: () => Promise<void>;
 }
 
 type ResumeFault = "history_mismatch" | "history_unusable" | "system_text_changed" |
   "tool_list_changed" | "tool_results_mismatch" | "busy_chat" | "relay_shutting_down";
+
+const digestOf = (tools: readonly AnthropicTool[]): string | undefined => {
+  const digest = cursorToolDigest(tools);
+  return digest.ok ? digest.value : undefined;
+};
 
 const copyProgress = (data: Progress): Progress => ({ history: data.history, pendingIds: [...data.pendingIds],
   lateSiblingNames: [...data.lateSiblingNames], tokenSum: data.tokenSum });
@@ -106,15 +122,20 @@ export class CursorConversations {
     if (!entry.usable) return err("history_unusable");
     if (entry.inFlight) return err("busy_chat");
     if (entry.systemDigest !== request.systemDigest) return err("system_text_changed");
-    if (entry.toolDigest !== request.toolDigest) return err("tool_list_changed");
+    const restart = entry.toolDigest !== request.toolDigest;
+    if (restart && !onlyFoundToolsAdded({ names: entry.toolNames, digest: entry.toolDigest },
+      { offered: request.tools, found: request.found }, digestOf)) return err("tool_list_changed");
     const turn = matchCursorToolResults(request.turn, entry.pendingIds);
     if (!turn.ok) return turn;
     slot.entry = { ...entry, inFlight: true };
     let finished = false;
-    return ok({ entry: slot.entry, turn: turn.value, finish: (completion) => {
+    return ok({ entry: slot.entry, turn: turn.value, restart, finish: (completion) => {
       if (finished || this.closed) return;
       finished = true;
       this.finish(slot, completion);
+    }, replace: () => {
+      finished = true;
+      return this.retire(slot);
     } });
   }
 
