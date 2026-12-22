@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { once } from "node:events";
-import { createServer } from "node:http";
+import { IncomingMessage, ServerResponse } from "node:http";
+import { Socket } from "node:net";
 import { it } from "node:test";
 import {
   checkResults, createLedger, dryRun, LIVE_MODEL, livePhrase, plannedSpawns, planLive, preventionReport, runAgyGate,
@@ -194,27 +194,14 @@ async function relayed(files: readonly { readonly path: string; readonly output:
   const seen: { readonly messages: readonly unknown[]; readonly tools: readonly unknown[] }[] = [];
   const session = controlRun("parallel", files, checkResults, () => {}, LIVE_MODEL);
   const handler = session.handler({
-    handleMessages: async (_req, res, _raw, body) => { seen.push(body as typeof seen[number]); res.end("ok"); return undefined; },
+    handleMessages: async (_req, res, _raw, body) => { seen.push(body as typeof seen[number]); res.emit("finish"); return undefined; },
     handleCountTokens: () => assert.fail("unexpected count"),
   }, AbortSignal.timeout(5_000), 256 * 1024, 4_000);
-  const server = createServer((req, res) => {
-    void (async () => {
-      const parts: Buffer[] = [];
-      for await (const part of req as AsyncIterable<Buffer>) parts.push(part);
-      const raw = Buffer.concat(parts);
-      await handler.handleMessages(req, res, raw, JSON.parse(raw.toString()), LIVE_MODEL);
-    })();
-  });
-  await once(server.listen(0, "127.0.0.1"), "listening");
-  const address = server.address();
-  assert.ok(address !== null && typeof address !== "string");
-  try {
-    for (const body of bodies(session)) {
-      const reply = await fetch(`http://127.0.0.1:${address.port}/`, { method: "POST", signal: AbortSignal.timeout(5_000),
-        body: JSON.stringify({ model: LIVE_MODEL, stream: true, ...body }) });
-      await reply.text();
-    }
-  } finally { server.close(); server.closeAllConnections(); }
+  for (const body of bodies(session)) {
+    const raw = { model: LIVE_MODEL, stream: true, ...body };
+    const req = new IncomingMessage(new Socket());
+    await handler.handleMessages(req, new ServerResponse(req), Buffer.from(JSON.stringify(raw)), raw, LIVE_MODEL);
+  }
   return seen;
 }
 

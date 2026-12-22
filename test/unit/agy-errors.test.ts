@@ -45,6 +45,7 @@ it("defines hard limits for the ACP, MCP, tool, and retry boundaries", () => {
     maxToolResultBytes: 1_048_576,
     maxToolInputBytes: 262_144,
     maxHookEvidenceBytes: 65_536,
+    maxHookToolsBytes: 262_144,
     maxAcpLineBytes: 4_194_304,
     maxAcpTurnBytes: 67_108_864,
     maxStderrBytes: 65_536,
