@@ -1202,7 +1202,7 @@ An alias cannot target an `ollama:` model. Use a `modelRedirects` rule or the `m
 The route serves `POST /v1/messages` and `POST /v1/messages/count_tokens`.
 On other `POST` paths that start with `/v1/messages`, the relay refuses a top-level `ollama:` model name.
 The relay does not check a name on any other path, for example `/v1/complete`, or a name inside a batch body.
-Those requests go to Anthropic.
+Those requests go to Anthropic. A Codex client request goes to OpenAI, because the Codex client does not support `ollama:` models.
 
 Local-only routing applies to requests whose model the relay reads. The unread-model guard checks only the first 8 KiB
 of a Messages or token count body. It refuses an unread model if it finds a quoted `ollama:` name there.
