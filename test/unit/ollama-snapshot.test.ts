@@ -11,6 +11,7 @@ import { promisify } from "node:util";
 import { parseOllamaTagsReply, projectOllamaShowEvidence } from "../../src/ollama-discovery.js";
 import { readOllamaSnapshot, stageOllamaSnapshot } from "../../src/ollama-snapshot.js";
 import { err, type Result } from "../../src/result.js";
+import { SUBSWITCH_VERSION } from "../../src/version.js";
 import { ollamaShowReply, ollamaTagsRow } from "../fixtures/ollama-replies.js";
 
 const ADDRESS = "127.0.0.1:11434";
@@ -435,8 +436,9 @@ it("stores only the S5 evidence and computes positive and negative verdicts agai
   const staged = value(await stageOllamaSnapshot(folder, ADDRESS, { ...OLD, evidence: augmented }));
   value(await staged.publish(allow));
   const raw: unknown = JSON.parse(await readFile(file, "utf8"));
-  assert.deepEqual(raw, JSON.parse(JSON.stringify(wire({ evidence: facts }))));
+  assert.deepEqual(raw, JSON.parse(JSON.stringify(wire({ evidence: facts, subswitchVersion: SUBSWITCH_VERSION }))));
   const parsed = value(read());
+  assert.equal(parsed.subswitchVersion, SUBSWITCH_VERSION);
   assert.deepEqual(parsed.rows.map((row) => row.verdict), [
     { routable: true, numCtx: 39_936 }, errVerdict("no_tools"), errVerdict("context_too_short"),
     errVerdict("cloud_refused"), errVerdict("model_unverified"), errVerdict("cloud_refused"),

@@ -12,6 +12,7 @@ import type { ProveOllamaOwner } from "./ollama-owner.js";
 import { ollamaSnapshotState, readOllamaSnapshot, stageOllamaSnapshot } from "./ollama-snapshot.js";
 import { createOllamaStartGate, type OllamaStartDeps, type OllamaWorkScope } from "./ollama-start-gate.js";
 import { err, ok, type Result } from "./result.js";
+import { SUBSWITCH_VERSION } from "./version.js";
 
 export { detectOllamaInstall } from "./ollama-install.js";
 export type { OllamaLaunchPlan, OllamaSpawn } from "./ollama-install.js";
@@ -80,7 +81,7 @@ function setupRuntime(address: string, parsed: Extract<ReturnType<typeof parseOl
     if (seeded) return;
     seeded = true;
     const snapshot = readSnapshot();
-    if (!snapshot.ok) return;
+    if (!snapshot.ok || snapshot.value.subswitchVersion !== SUBSWITCH_VERSION) return;
     // Negative evidence can refuse a chat. Never seed permission from disk.
     for (const row of snapshot.value.rows) {
       if (row.evidence.hasUnverifiedKeys) cache.markUnverified(row.evidence);

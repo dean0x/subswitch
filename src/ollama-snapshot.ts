@@ -12,6 +12,7 @@ import {
 import { isPrivateFile, stagePrivateWrite } from "./private-file.js";
 import { err, ok, type Result } from "./result.js";
 import { isPrivateFolder } from "./routing/state-dir.js";
+import { SUBSWITCH_VERSION } from "./version.js";
 
 const SCHEMA_VERSION = 1;
 const MAX_ROWS = 256;
@@ -34,6 +35,7 @@ const snapshotSchema = z.strictObject({
   address: z.string(),
   endpointId: z.string(),
   serverVersion: z.string(),
+  subswitchVersion: z.string().min(1).max(100).optional(),
   revision: z.int().positive(),
   evidence: ollamaList(evidenceSchema, { limit: MAX_ROWS }),
 });
@@ -61,6 +63,7 @@ interface SnapshotRow {
 export interface OllamaSnapshot {
   readonly endpointId: string;
   readonly serverVersion: string;
+  readonly subswitchVersion?: string | undefined;
   readonly revision: number;
   readonly rows: readonly SnapshotRow[];
 }
@@ -98,7 +101,7 @@ export function ollamaSnapshotState(
 function evaluateSnapshot(input: unknown, location: SnapshotLocation, expectedVersion?: string): Result<OllamaSnapshot, "invalid"> {
   const parsed = snapshotSchema.safeParse(input);
   if (!parsed.success) return err("invalid");
-  const { address, endpointId, serverVersion, revision, evidence } = parsed.data;
+  const { address, endpointId, serverVersion, subswitchVersion, revision, evidence } = parsed.data;
   if (address !== location.address || endpointId !== location.endpointId || !parseOllamaVersion(serverVersion).ok ||
       (expectedVersion !== undefined && serverVersion !== expectedVersion)) return err("invalid");
 
@@ -116,7 +119,7 @@ function evaluateSnapshot(input: unknown, location: SnapshotLocation, expectedVe
     rows.push({ evidence: facts, verdict: result.ok ? { routable: true, numCtx: result.value.numCtx }
       : { routable: false, reason: result.error } });
   }
-  return ok({ endpointId, serverVersion, revision, rows });
+  return ok({ endpointId, serverVersion, subswitchVersion, revision, rows });
 }
 
 function decodeSnapshot(bytes: Buffer, location: SnapshotLocation, expectedVersion?: string): Result<OllamaSnapshot, "invalid"> {
@@ -194,7 +197,7 @@ function encodeSnapshot(snapshot: OllamaSnapshotInput, location: SnapshotLocatio
     locality, hasUnverifiedKeys, hasTools, runner, runnerKind, trainedContext,
   }));
   const record = { schemaVersion: SCHEMA_VERSION, address: location.address, endpointId: location.endpointId,
-    serverVersion: snapshot.serverVersion, revision: snapshot.revision, evidence };
+    serverVersion: snapshot.serverVersion, subswitchVersion: SUBSWITCH_VERSION, revision: snapshot.revision, evidence };
   if (!evaluateSnapshot(record, location).ok) return err("invalid");
   const text = JSON.stringify(record);
   return Buffer.byteLength(text, "utf8") <= MAX_BYTES ? ok(text) : err("invalid");

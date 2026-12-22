@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { it } from "node:test";
 import type { AppBundleTrustFs } from "../../src/binary-trust.js";
@@ -6,8 +9,9 @@ import { parseOllamaTagsReply } from "../../src/ollama-discovery.js";
 import type { OllamaConnection } from "../../src/ollama-http.js";
 import { ollamaModelRoutability } from "../../src/ollama-models.js";
 import { createOllamaRuntime, detectOllamaInstall, type OllamaRuntimeDeps } from "../../src/ollama-runtime.js";
-import type { OllamaSnapshot, OllamaSnapshotInput } from "../../src/ollama-snapshot.js";
+import { ollamaSnapshotLocation, readOllamaSnapshot, stageOllamaSnapshot, type OllamaSnapshot, type OllamaSnapshotInput } from "../../src/ollama-snapshot.js";
 import { err, ok, type Result } from "../../src/result.js";
+import { SUBSWITCH_VERSION } from "../../src/version.js";
 import { ollamaShowReply, ollamaTagsRow, OLLAMA_DISCOVERY_VERSION as VERSION } from "../fixtures/ollama-replies.js";
 
 const ADDRESS = "127.0.0.1:11434";
@@ -445,6 +449,33 @@ it("TP-199 keeps an unknown-key verdict through an unchanged refresh", async () 
   await f.advance(60_000);
   assert.equal(f.snapshot().rows[0]?.verdict.routable, true);
 });
+
+for (const [label, fields, blocked] of [
+  ["older version", { subswitchVersion: "0.0.1" }, false],
+  ["same version", { subswitchVersion: SUBSWITCH_VERSION }, true],
+  ["legacy file", {}, false],
+] as const) {
+  it(`uses a saved block only for the same Subswitch version: ${label}`, async (t) => {
+    const f = fixture();
+    const directory = await mkdtemp(join(tmpdir(), "subswitch-ollama-runtime-"));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const { path, endpointId } = value(ollamaSnapshotLocation(directory, ADDRESS));
+    const { key } = work(f);
+    await writeFile(path, JSON.stringify({ schemaVersion: 1, address: ADDRESS, endpointId, serverVersion: VERSION,
+      revision: 4, evidence: [{ key, locality: "unverified", hasUnverifiedKeys: true, hasTools: true }], ...fields }),
+    { mode: 0o600 });
+    const runtime = value(createOllamaRuntime(ADDRESS, { ...f.deps, snapshotDirectory: directory,
+      readSnapshot: readOllamaSnapshot, stageSnapshot: stageOllamaSnapshot }));
+    assert.deepEqual(value(runtime.readSnapshot()).rows.map(({ verdict }) => verdict), [{ routable: false, reason: "model_unverified" }]);
+    assert.equal(runtime.readEvidence(key), undefined);
+    const generation = value(runtime.apply(true));
+    value(runtime.activate());
+    value(await generation.refresh());
+    assert.deepEqual(f.calls.map(({ name }) => name), blocked ? [] : [key.canonicalName]);
+    assert.equal(runtime.readEvidence(key)?.locality, blocked ? "unverified" : "local");
+    runtime.close();
+  });
+}
 
 it("TP-79 aborts a start poll without a second spawn or a later read", async () => {
   const f = fixture();
