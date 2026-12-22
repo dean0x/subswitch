@@ -96,15 +96,18 @@ for (const [label, answer, expected] of [
   });
 }
 
-it("sends the tool search forms to Z.ai without a change", async t => {
+it("sends only plain forms to Z.ai in the tool search case", async t => {
   const { sent, last } = await runToolSearch(t, sse(textStream));
   assert.deepEqual(last, { name: "tool_search", source: "simulated", ok: true });
   assert.equal(sent.length, 1);
-  const { tools, messages, max_tokens } = sent[0] as { tools: { name: string; defer_loading?: boolean }[]; messages: { content: unknown }[]; max_tokens: number };
-  assert.deepEqual(tools.map(tool => [tool.name, tool.defer_loading === true]),
-    [["ToolSearch", false], ["other_fixture", true], ["read_fixture", true], ["DeferredToolPlaceholder", true]]);
-  assert.deepEqual(messages.at(-1)?.content, [{ type: "tool_result", tool_use_id: "toolu_search",
-    content: [{ type: "tool_reference", tool_name: "read_fixture" }] }]);
+  const { tools, messages, max_tokens } = sent[0] as { tools: { name: string }[]; messages: { role: string; content: unknown }[]; max_tokens: number };
+  assert.deepEqual(tools.map(tool => tool.name), ["ToolSearch", "read_fixture"]);
+  assert.deepEqual(messages.map(({ role }) => role), ["user", "assistant", "user"]);
+  assert.deepEqual(messages.at(-1)?.content, [
+    { type: "tool_result", tool_use_id: "toolu_search", content: [{ type: "text", text: "Tool found: read_fixture" }] },
+    { type: "text", text: "<system-reminder>\nThe search is complete.\n</system-reminder>" },
+  ]);
+  assert.doesNotMatch(JSON.stringify(sent), /tool_reference|defer_loading|DeferredToolPlaceholder|"system"/);
   assert.equal(max_tokens, 256);
 });
 

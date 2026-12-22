@@ -23,6 +23,8 @@ import {
   reserveDispatch, verdict, type Counts, type Evidence, type Exercise, type GateIO, type DispatchKind, type LiveArguments,
 } from "../../e2e/gates/kimi-live-check.js";
 import { nativeProcess } from "../../e2e/gates/native-process.js";
+import { buildKimiRequest } from "../../src/kimi-request.js";
+import { CLIENT_TOOLS, toolCall } from "../fixtures/tool-search.js";
 import { cliChildFolders } from "../helpers/cli-child.js";
 
 const ROOT = "/fabricated/evidence";
@@ -262,6 +264,24 @@ describe("Kimi live check: the capped Kimi fetch", () => {
       assert.deepEqual(ledger.counts, emptyCounts());
     });
   }
+
+  it("accepts the body that the Kimi route builds from the new forms of Claude Code", async () => {
+    const ledger = new CapLedger();
+    ledger.phase = "session";
+    const { calls, transport } = recorder();
+    const { body: sent } = buildKimiRequest({ model: PROBE_MODEL, max_tokens: 256, tools: CLIENT_TOOLS,
+      thinking: { type: "adaptive", display: "omitted" }, messages: [
+        { role: "user", content: "read the file" }, { role: "system", content: "note" },
+        { role: "assistant", content: [toolCall("toolu_read", "Read")] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_read", content: "fixture output" }] },
+        { role: "system", content: [{ type: "text", text: "late note" }] },
+      ] }, { model: PROBE_MODEL, getThinking: () => undefined });
+    assert.doesNotMatch(JSON.stringify(sent), /DeferredToolPlaceholder|"system"|display/);
+    const reply = await cappedKimiFetch(ledger, transport, "fixture output")(KIMI_MESSAGES_URL, post(JSON.stringify(sent)));
+    assert.equal(reply.status, 200);
+    assert.equal(calls.length, 1);
+    assert.deepEqual(ledger.refusals, []);
+  });
 
   it("refuses a GET to the Kimi URL", async () => {
     const ledger = new CapLedger();

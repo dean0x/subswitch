@@ -2,7 +2,7 @@ import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import { TextDecoder } from "node:util";
 import { z } from "zod";
-import { buildInstructions, textOfBlocks, toolResultText } from "./anthropic-parse.js";
+import { buildInstructions, systemReminder, textOfBlocks, toolResultText } from "./anthropic-parse.js";
 import { estimateTokens } from "./codex-request.js";
 import { MAX_CONTENT_BLOCKS } from "./codex-response.js";
 import type { OllamaShowCapabilities } from "./ollama-discovery.js";
@@ -254,15 +254,15 @@ function parseCall(block: ObjectValue, history: History): Result<NativeCall, Req
 }
 
 /**
- * Put system text at its place in the history as user text, in the tag that Claude Code uses for such text.
+ * Put system text at its place in the history as user text.
  * Some Ollama renderers use only the first system message and drop each later one.
  */
 function mapSystemTurn(content: z.infer<typeof messageShape>["content"], history: History): Result<void, RequestFailure> {
   if (history.pending.size > 0) return invalid();
   const blocks = typeof content === "string" ? ok([{ type: "text" as const, text: content }]) : parseTextBlocks(content);
   if (!blocks.ok) return blocks;
-  const text = textOfBlocks(blocks.value);
-  if (text !== "") history.messages.push({ role: "user", content: `<system-reminder>\n${text}\n</system-reminder>` });
+  const text = systemReminder(blocks.value);
+  if (text !== undefined) history.messages.push({ role: "user", content: text });
   return ok(undefined);
 }
 

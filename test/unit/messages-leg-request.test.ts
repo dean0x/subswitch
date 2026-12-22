@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { it } from "node:test";
 import type { AnthropicRequest } from "../../src/anthropic-wire-types.js";
 import { buildMessagesRequest } from "../../src/messages-leg-request.js";
+import { CLIENT_TOOLS, clientTool, FOUND_TOOLS, PLACEHOLDER, reference, searchResult, toolCall } from "../fixtures/tool-search.js";
 
 const effort = { ids: { high: "high" }, default: "high" };
 
@@ -101,5 +102,70 @@ it("does not change the client request", () => {
     { type: "thinking", thinking: "upstream thought", signature: "UPSTREAM-SIGNATURE-FIXTURE" },
     { type: "redacted_thinking", data: "UPSTREAM-REDACTED-FIXTURE" },
   ] });
+  assert.deepEqual(request, before);
+});
+
+// The request forms of Claude Code 2.1.355. A provider gets only plain forms.
+const system = (content: AnthropicRequest["messages"][number]["content"]) => ({ role: "system", content });
+const text = (value: string) => ({ type: "text", text: value });
+const reminder = (value: string) => text(`<system-reminder>\n${value}\n</system-reminder>`);
+const answer = { role: "assistant", content: "answer" };
+
+it("offers a deferred tool only after a search found it, without the deferred mark", () => {
+  const searched = [userTurn, { role: "assistant", content: [toolCall("search", "ToolSearch")] },
+    { role: "user", content: [searchResult("search", "WebFetch")] }];
+  assert.deepEqual(build({ tools: CLIENT_TOOLS })["tools"], [clientTool("Read"), clientTool("ToolSearch")]);
+  assert.deepEqual(build({ tools: FOUND_TOOLS })["tools"], [clientTool("Read"), clientTool("ToolSearch")]);
+  assert.deepEqual(build({ tools: FOUND_TOOLS, messages: searched })["tools"],
+    [clientTool("Read"), clientTool("ToolSearch"), clientTool("WebFetch")]);
+});
+
+it("omits tools and tool_choice if no tool stays", () => {
+  const body = build({ tools: [PLACEHOLDER], tool_choice: { type: "auto" } });
+  assert.deepEqual(body, { model, messages: [userTurn], stream: true });
+});
+
+it("sends each tool reference as text and keeps the other blocks of the result", () => {
+  const image = { type: "image", source: { type: "base64", media_type: "image/png", data: "AAAA" } };
+  const mark = { is_error: false, cache_control: { type: "ephemeral" } };
+  const result = { ...searchResult("search", "WebFetch"), ...mark };
+  const { messages } = build({ tools: FOUND_TOOLS, messages: [userTurn, { role: "user", content: [
+    { ...result, content: [image, reference("WebFetch"), text("page"), reference("Gone")] }, text("next")] }] });
+  assert.deepEqual(messages[1]?.content, [{ type: "tool_result", tool_use_id: "search", ...mark, content: [image,
+    text("Tool found: WebFetch"), text("page"), text("Tool not available: Gone. It is not in the tool list.")] }, text("next")]);
+});
+
+it("puts each system message at its place as user text in the reminder tag", () => {
+  const result = { type: "tool_result", tool_use_id: "tool-first", content: "file text" };
+  const { messages } = build({ messages: [userTurn, system([text("one"), text("two")]), { role: "assistant", content: [firstTool] },
+    { role: "user", content: [result] }, system("three"), system("four"), answer, system("five")] });
+  assert.deepEqual(messages, [
+    { role: "user", content: [text("read the file"), reminder("one\n\ntwo")] },
+    { role: "assistant", content: [firstTool] },
+    { role: "user", content: [result, reminder("three"), reminder("four")] },
+    answer, { role: "user", content: [reminder("five")] },
+  ]);
+});
+
+it("leaves out an empty system message and keeps the cache mark of a system message", () => {
+  for (const content of ["", [], [text("")]]) assert.deepEqual(build({ messages: [userTurn, system(content)] }).messages, [userTurn]);
+  const cache_control = { type: "ephemeral" };
+  assert.deepEqual(build({ messages: [userTurn, system([text("one"), { ...text("two"), cache_control }])] }).messages,
+    [{ role: "user", content: [text("read the file"), { ...reminder("one\n\ntwo"), cache_control }] }]);
+});
+
+it("sends thinking without the display field", () => {
+  for (const display of ["updates", "omitted", "summarized"]) {
+    assert.deepEqual(build({ thinking: { type: "adaptive", display } })["thinking"], { type: "adaptive" });
+  }
+  assert.deepEqual(build({ thinking: { type: "enabled", budget_tokens: 2048 } })["thinking"], { type: "enabled", budget_tokens: 2048 });
+  assert.equal(Object.hasOwn(build({}), "thinking"), false);
+});
+
+it("does not change a client request that holds the new forms", () => {
+  const request: AnthropicRequest = { model: "client-model", tools: FOUND_TOOLS, thinking: { type: "adaptive", display: "updates" },
+    messages: [{ role: "user", content: [searchResult("search", "WebFetch")] }, system("note")] };
+  const before = structuredClone(request);
+  buildMessagesRequest(request, { model, effort, getThinking: () => undefined });
   assert.deepEqual(request, before);
 });
