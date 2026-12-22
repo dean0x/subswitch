@@ -139,14 +139,15 @@ const resolveTarget = (
 
   const runtime = providerConfig(provider);
   if (runtime.kind === "removed") return err("target_removed");
-  if (!runtime.active && provider !== "ollama") return err("provider_inactive");
+  const localOff = !runtime.active && runtime.kind === "local";
+  if (!runtime.active && !localOff) return err("provider_inactive");
   if (fallback && !withCredential(runtime, FALLBACK_CAPABLE)) return err("fallback_unsupported");
   if (!fallback && !withCredential(runtime, REDIRECTABLE)) return err("redirect_unsupported");
   const metered = isMeteredCredential(runtime);
   if (metered && meteredOptIn !== true) return err("metered_opt_in_required");
 
   return ok({ provider, id: resolution.target.id, metered,
-    ...(provider === "ollama" && !runtime.active ? { ollamaOff: true } : {}),
+    ...(localOff ? { ollamaOff: true } : {}),
   });
 };
 
