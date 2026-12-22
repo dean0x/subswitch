@@ -52,8 +52,8 @@ export const OLLAMA_ERRORS = {
   },
   not_installed: {
     status: 400, type: "invalid_request_error", event: OLLAMA_EVENTS.notInstalled,
-    text: "Ollama is not installed on this machine.",
-    hint: "Install it from https://ollama.com/download, then pull a model with tool support.",
+    text: "Subswitch found no Ollama that it can start.",
+    hint: "Subswitch does not start an Ollama from Homebrew on Apple silicon; start it yourself, then the route works. To install Ollama, go to https://ollama.com/download.",
   },
   too_old: {
     status: 400, type: "invalid_request_error", event: OLLAMA_EVENTS.versionUnsupported,

@@ -5,6 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { mkdtemp, mkdir, writeFile, rm, realpath } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
+import { createConnection } from "node:net";
 import type { AgyRunner } from "../../src/agy-runner.js";
 import { prepareAgyWorkspaces, type AgyWorkspaceFault } from "../../src/agy-workspace.js";
 import { listenServer } from "../../src/server.js";
@@ -683,7 +684,7 @@ it("TP-62: reports local status without an auth check or TLS probe to Ollama", a
   } };
   const { config, configuredProviders } = loaded.value;
   assert.equal(await runDoctor(config, "fixture", true, io, configuredProviders), 0);
-  assert.match(lines.join("\n"), /Ollama is not installed on this machine\..*https:\/\/ollama\.com\/download/);
+  assert.match(lines.join("\n"), /Subswitch found no Ollama that it can start\..*Homebrew on Apple silicon; start it yourself, then the route works\..*https:\/\/ollama\.com\/download/);
   assert.ok(!hosts.includes("127.9.8.7"));
   assert.equal(PROVIDER_KEY_SPECS.ollama, NO_KEY);
 });
@@ -730,7 +731,9 @@ it("shows checked facts and pending models under auto without show or chat", asy
   const staged = await stageOllamaSnapshot(directory, fake.address, { serverVersion: doctorVersion, revision: 1, evidence });
   assert.ok(staged.ok);
   assert.ok((await staged.value.publish(() => true)).ok);
-  const output = await textDoctor({ binaryFs: doctorInstall(true), proveOwner: doctorOwner, snapshotDirectory: directory }, fake.address);
+  const calls: string[] = [];
+  const output = await textDoctor({ binaryFs: doctorInstall(false, calls), proveOwner: doctorOwner, snapshotDirectory: directory }, fake.address);
+  assert.deepEqual(calls, []);
   assert.match(output, /ollama status:\s+ready/);
   assert.ok(output.includes(fake.address));
   assert.match(output, /ollama version:\s+0\.40\.23/);
@@ -777,7 +780,7 @@ it("cannot verify the same runner at an unchecked server version", async (t) => 
   for (const version of ["0.40.26", "0.41.0"]) {
     const fake = await doctorEndpoint(t, (req, res) => res.end(req.url === "/api/version" ? JSON.stringify({ version }) :
       JSON.stringify({ models: [doctorTag()] })));
-    const out = await textDoctor({ ...noOllama, binaryFs: doctorInstall(true), proveOwner: doctorOwner,
+    const out = await textDoctor({ ...noOllama, connect: createConnection, proveOwner: doctorOwner,
       readSnapshot: () => err("absent") }, fake.address);
     assert.match(out, /llama3:latest \(cannot verify\)/);
     assert.match(out, /ollama status:\s+unknown/);
@@ -789,7 +792,7 @@ for (const [reply, message] of [[{ version: "0.40.22" }, /Update Ollama to 0\.40
   [{ error: "secret fixture\u0001\u200b\u202e" }, /did not answer as Ollama/]] as const) {
   it(`rejects an unsupported version reply (${String(message)})`, async (t) => {
     const fake = await doctorEndpoint(t, (_req, res) => res.end(JSON.stringify(reply)));
-    const out = await textDoctor({ ...noOllama, binaryFs: doctorInstall(true), proveOwner: doctorOwner }, fake.address);
+    const out = await textDoctor({ ...noOllama, connect: createConnection, proveOwner: doctorOwner }, fake.address);
     assert.match(out, message);
     assert.doesNotMatch(out, /secret fixture|[\u0001\u200b\u202e]/);
   });

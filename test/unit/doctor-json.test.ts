@@ -295,7 +295,8 @@ test("uses live tags and stored facts with one proof and no show or chat", async
   assert.ok(staged.ok);
   assert.ok((await staged.value.publish(() => true)).ok);
   let proofs = 0;
-  const ollama = { binaryFs: doctorInstall(true), snapshotDirectory: directory,
+  const calls: string[] = [];
+  const ollama = { binaryFs: doctorInstall(false, calls), snapshotDirectory: directory,
     proveOwner: async () => { proofs++; return doctorOwner(); } };
   const loaded = config();
   const address = parseOllamaAddress(fake.address);
@@ -306,6 +307,7 @@ test("uses live tags and stored facts with one proof and no show or chat", async
   assert.deepEqual(paths, ["GET /api/version", "GET /api/tags"]);
   assert.equal(proofs, 1);
   assert.equal(fake.connections, 1);
+  assert.deepEqual(calls, []);
 });
 
 test("uses a stopped snapshot only after a connection refusal", async (t) => {
@@ -356,7 +358,7 @@ test("does not give version and tags separate deadlines", async (t) => {
     res.once("close", () => clearTimeout(timer));
   });
   let snapshotReads = 0;
-  const ollama = { ...noOllama, binaryFs: doctorInstall(true), proveOwner: doctorOwner,
+  const ollama = { ...noOllama, connect: net.createConnection, binaryFs: doctorInstall(true), proveOwner: doctorOwner,
     readSnapshot: () => { snapshotReads++; return err("absent" as const); } };
   assert.deepEqual(await row("ollama", defaults({ ollama }), config({ ollama: { address: fake.address } })),
     expected("ollama", true, "unknown"));
@@ -427,8 +429,9 @@ test("Cursor returns unknown when lstat stalls and Keychain confirms absence", a
   assert.equal(stalled.active(), 0);
 });
 
-test("JSON doctor does not spawn, write, use the network, or open, read or follow auth.json", async (t) => {
-  const loaded = [config(), config({ cursor: {} })];
+test("with Ollama off, JSON doctor does not spawn, write, use the network, or open, read or follow auth.json", async (t) => {
+  const ollama = { enabled: false };
+  const loaded = [config({ ollama }), config({ ollama, cursor: {} })];
   const deps = defaults({ home: join(home, "effect-guard") });
   const effects: string[] = [];
   const block = (name: string) => () => { effects.push(name); throw new Error(name); };

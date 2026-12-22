@@ -13,9 +13,10 @@ import { ollamaSnapshotLocation, readOllamaSnapshot, stageOllamaSnapshot, type O
 import { err, ok, type Result } from "../../src/result.js";
 import { SUBSWITCH_VERSION } from "../../src/version.js";
 import { ollamaShowReply, ollamaTagsRow, OLLAMA_DISCOVERY_VERSION as VERSION } from "../fixtures/ollama-replies.js";
+import { homebrewOllama } from "../fixtures/ollama-homebrew.js";
 
 const ADDRESS = "127.0.0.1:11434";
-const BINARY = "/opt/homebrew/bin/ollama";
+const BINARY = "/usr/local/bin/ollama";
 const APP = "/Applications/Ollama.app";
 const LAUNCHER = `${APP}/Contents/MacOS/Ollama`;
 const CLI = `${APP}/Contents/Resources/ollama`;
@@ -35,7 +36,7 @@ function deferred<T>() {
 
 function filesystem(files = [BINARY], unsafe?: string) {
   const inspected: string[] = [];
-  const directories = ["/", "/opt", "/opt/homebrew", "/opt/homebrew/bin", "/usr", "/usr/local", "/usr/local/bin",
+  const directories = ["/", "/usr", "/usr/local", "/usr/local/bin",
     "/Applications", APP, `${APP}/Contents`, `${APP}/Contents/MacOS`, `${APP}/Contents/Resources`];
   const fs: AppBundleTrustFs = {
     platform: "darwin", uid: 501,
@@ -380,9 +381,9 @@ it("TP-66 detects only trusted app and bin candidates", () => {
   assert.deepEqual(value(detectOllamaInstall("[::1]:11500", app.fs)), {
     kind: "app_bundle", command: CLI, args: ["serve"], launcher: "server",
   });
-  assert.equal(value(detectOllamaInstall(ADDRESS, filesystem().fs)).kind, "homebrew");
-  assert.equal(value(detectOllamaInstall(ADDRESS, filesystem(["/usr/local/bin/ollama"]).fs)).kind, "other");
-  const unsafe = filesystem([CLI, LAUNCHER, `${APP}/Contents/Info.plist`, BINARY, "/workspace/bin/ollama"], "/opt/homebrew/bin");
+  assert.deepEqual(detectOllamaInstall(ADDRESS, homebrewOllama()), err("binary_missing"));
+  assert.equal(value(detectOllamaInstall(ADDRESS, filesystem().fs)).kind, "other");
+  const unsafe = filesystem([CLI, LAUNCHER, `${APP}/Contents/Info.plist`, BINARY, "/workspace/bin/ollama"], "/usr/local/bin");
   assert.deepEqual(detectOllamaInstall("[::1]:11500", { ...unsafe.fs, readBundleExecutable: () => "unknown" }), err("binary_missing"));
   assert.equal(unsafe.inspected.includes("/workspace/bin/ollama"), false);
 });

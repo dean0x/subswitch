@@ -6,7 +6,6 @@ import type { AppBundleTrustFs } from "./binary-trust.js";
 import { credentialKeyProvider, directProviderState, providerConfigFor, kimiCredentialFor, MAX_CONFIG_BYTES,
   type BoundedFileReadError, type LoadConfigResult, type OllamaProviderConfig } from "./config.js";
 import { formatOllamaAddress, parseOllamaAddress } from "./ollama-address.js";
-import type { OllamaInstallKind } from "./ollama-errors.js";
 import { probeOllama, type OllamaHttpBudget, type OllamaHttpDeps } from "./ollama-http.js";
 import { connectRefused, detectOllamaInstall } from "./ollama-install.js";
 import { ollamaSnapshotLocation, readOllamaSnapshot, type OllamaSnapshot } from "./ollama-snapshot.js";
@@ -70,7 +69,7 @@ type OllamaInspection =
   | { readonly kind: "off"; readonly state: "not_checked" }
   | { readonly kind: "not_installed"; readonly state: "signed_out"; readonly address: string }
   | { readonly kind: "unavailable" | "not_ollama"; readonly state: "unknown"; readonly address: string }
-  | { readonly kind: "too_old"; readonly state: "unknown"; readonly address: string; readonly install: OllamaInstallKind }
+  | { readonly kind: "too_old"; readonly state: "unknown"; readonly address: string }
   | { readonly kind: "live" | "stopped"; readonly state: "signed_in" | "unknown"; readonly address: string;
       readonly version: string | undefined; readonly rows: readonly OllamaRow[]; readonly skippedNames: number;
       readonly snapshot: "present" | "absent" | "unsafe"; readonly snapshotPath: string };
@@ -89,16 +88,18 @@ async function inspectEnabledOllama(input: string, deps: OllamaDoctorDeps | unde
   const unavailable = { kind: "unavailable", state: "unknown", address } as const;
   const expired = () => budget.signal.aborted || Date.now() >= budget.deadline;
   if (!parsed.ok || deps === undefined || expired()) return unavailable;
-  const install = detectOllamaInstall(address, deps.binaryFs);
-  if (expired()) return unavailable;
-  if (!install.ok) return { kind: "not_installed", state: "signed_out", address };
   const live = await probeOllama(address, budget, deps);
   if (expired()) return unavailable;
   // Only a refused connection permits the saved rows to replace live tags.
-  if (!live.ok && !connectRefused(live.error)) {
-    if (live.error.code === "too_old") return { kind: "too_old", state: "unknown", address, install: install.value.kind };
-    if (live.error.code === "bad_reply") return { kind: "not_ollama", state: "unknown", address };
-    return unavailable;
+  if (!live.ok) {
+    if (!connectRefused(live.error)) {
+      if (live.error.code === "too_old") return { kind: "too_old", state: "unknown", address };
+      if (live.error.code === "bad_reply") return { kind: "not_ollama", state: "unknown", address };
+      return unavailable;
+    }
+    const install = detectOllamaInstall(address, deps.binaryFs);
+    if (expired()) return unavailable;
+    if (!install.ok) return { kind: "not_installed", state: "signed_out", address };
   }
 
   const stored = (deps.readSnapshot ?? readOllamaSnapshot)(deps.snapshotDirectory, address);

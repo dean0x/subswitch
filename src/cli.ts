@@ -809,11 +809,14 @@ const models = async (config: Config, client: Client): Promise<void> => {
   if (local !== undefined) {
     const models = routableOllamaModels(local.snapshot);
     for (const { name, numCtx } of models) out(`  ollama:${name}  (context ${numCtx})`);
-    if (!detectOllamaInstall(local.address, liveOllamaDoctorDeps().binaryFs).ok) {
-      const { text, hint } = OLLAMA_ERRORS.not_installed;
-      out(`  ${text} ${hint}`);
-    } else if (models.length === 0) {
-      out("  No checked Ollama models. The relay fills this list after it reads the local server.");
+    if (models.length === 0) {
+      const hasSavedModels = local.snapshot.ok && local.snapshot.value.rows.length > 0;
+      if (!hasSavedModels && !detectOllamaInstall(local.address, liveOllamaDoctorDeps().binaryFs).ok) {
+        const { text, hint } = OLLAMA_ERRORS.not_installed;
+        out(`  ${text} ${hint}`);
+      } else {
+        out("  No checked Ollama models. The relay fills this list after it reads the local server.");
+      }
     }
   }
   // Any id with the together: prefix routes, so the vetted rows above are not the whole set.

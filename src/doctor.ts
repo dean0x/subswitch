@@ -461,7 +461,7 @@ function localRows(id: ProviderId, check: Awaited<ReturnType<typeof inspectOllam
   const server = row(`${id} server:`, check.address);
   switch (check.kind) {
     case "not_installed": return [server, status(`${OLLAMA_ERRORS.not_installed.text} ${OLLAMA_ERRORS.not_installed.hint}`)];
-    case "too_old": return [server, status(`${OLLAMA_ERRORS.too_old.text} ${OLLAMA_ERRORS.too_old.hint(check.install)}`)];
+    case "too_old": return [server, status(`${OLLAMA_ERRORS.too_old.text} ${OLLAMA_ERRORS.too_old.hint("other")}`)];
     case "not_ollama": return [server, status(OLLAMA_ERRORS.not_ollama.text)];
     case "unavailable": return [server, status("unknown")];
     case "live": case "stopped": {

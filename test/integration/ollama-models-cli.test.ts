@@ -72,10 +72,11 @@ it("reports only checked models from the configured address, without a probe or 
   assert.doesNotMatch(json.stdout, excluded);
   assert.ok(!json.calls.some(call => call.startsWith("Ollama install check")));
 
-  const text = await run(["models"], "present");
+  const text = await run(["models"]);
   assert.match(text.stdout, /ollama:fixture\/local:q4.*context 65536/);
   assert.doesNotMatch(text.stdout, excluded);
-  assert.doesNotMatch(text.stdout, /not installed/);
+  assert.doesNotMatch(text.stdout, /not installed|Subswitch found no Ollama/);
+  assert.ok(!text.calls.some(call => call.startsWith("Ollama install check")));
   for (const { calls } of [json, text]) {
     assert.ok(calls.includes(`fs.readSync ${selected.path}`));
     assert.ok(!calls.some(call => call.endsWith(` ${otherFile.path}`)));
@@ -101,13 +102,17 @@ it("reports no rows for unsafe or invalid snapshots", async t => {
 });
 
 it("shows the install page or explains how the relay fills an empty list", async t => {
-  const { run } = await fixture(t);
+  const { run, address, directory } = await fixture(t);
   const missing = await run(["models"]);
-  assert.match(missing.stdout, /Ollama is not installed on this machine\..*https:\/\/ollama\.com\/download/);
+  assert.match(missing.stdout, /Subswitch found no Ollama that it can start\..*Homebrew on Apple silicon; start it yourself, then the route works\..*https:\/\/ollama\.com\/download/);
   assert.ok(missing.calls.some(call => call.startsWith("Ollama install check")));
   const empty = await run(["models"], "present");
   assert.match(empty.stdout, /The relay fills this list after it reads the local server\./);
-  assert.doesNotMatch(empty.stdout, /not installed/);
+  assert.doesNotMatch(empty.stdout, /not installed|Subswitch found no Ollama/);
+  await save(directory, address, []);
+  const blocked = await run(["models"]);
+  assert.match(blocked.stdout, /No checked Ollama models\./);
+  assert.doesNotMatch(blocked.stdout, /Subswitch found no Ollama/);
 });
 
 it("does not access the snapshot or check for an install when Ollama is off", async t => {
@@ -119,7 +124,7 @@ it("does not access the snapshot or check for an install when Ollama is off", as
   assert.deepEqual(families.filter(row => row.provider === "ollama"), []);
   assert.deepEqual(json.calls, ["preload"]);
   const text = await run(["models"]);
-  assert.doesNotMatch(text.stdout, /ollama:|Ollama is not installed/);
+  assert.doesNotMatch(text.stdout, /ollama:|Ollama is not installed|Subswitch found no Ollama/);
   assert.deepEqual(text.calls, ["preload"]);
 });
 

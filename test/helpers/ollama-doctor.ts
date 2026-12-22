@@ -27,6 +27,7 @@ export function doctorInstall(present: boolean, paths: string[] = []): AppBundle
 }
 
 export const noOllama = {
+  connect: () => { throw Object.assign(new Error("No fixture listener"), { code: "ECONNREFUSED" }); },
   binaryFs: doctorInstall(false), snapshotDirectory: "/unused", proveOwner: async () => err("owner_unverified" as const),
 };
 
