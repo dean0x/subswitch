@@ -244,6 +244,17 @@ describe("source-text guards: live deps factories", () => {
     }
   });
 
+  it("keeps Ollama process calls in the live deps and limits the HTTP paths", () => {
+    const files = globSync("ollama-*.ts", { cwd: SRC_DIR });
+    assert.ok(files.includes("ollama-http.ts") && files.includes("ollama-runtime.ts"));
+    const forbidden = /\/api\/(?:pull|create|copy|push|delete|generate|embed(?:dings)?)\b/;
+    for (const file of files) {
+      const source = readSrc(file);
+      assert.doesNotMatch(source, forbidden, file);
+      assert.doesNotMatch(source, CHILD_PROCESS_MODULE, file);
+    }
+  });
+
   it("G2: the CLI and run action do not pass provider deps", () => {
     const providerDeps = /\bproviderDeps\b/;
     assert.match('buildDeps(config, logger, { "providerDeps": fakes })', providerDeps);
@@ -564,7 +575,7 @@ it("does not use a shell for the API key Keychain read or write", () => {
   assert.doesNotMatch(store, CHILD_PROCESS_MODULE);
   for (const source of [readSrc("api-key-reader.ts"), store, readSrc("server.ts")]) {
     assert.doesNotMatch(source, /import\s*\{[^}]*\bexec\b[^}]*\}\s*from\s*["']node:child_process["']/);
-    assert.doesNotMatch(source, /\bshell\s*:/);
+    assert.doesNotMatch(source, /\bshell\s*:(?!\s*false\s*[,}])/);
   }
 });
 

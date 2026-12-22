@@ -588,6 +588,7 @@ const serve = async (
     } else handover.stop(() => shutdown(signal, at));
   });
   if (stop !== undefined) return;
+  if (published.ok) deps.activateOllama();
   ready = true;
 
   deps.logger.log("info", "config_loaded", {

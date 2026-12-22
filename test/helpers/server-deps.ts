@@ -2,7 +2,7 @@ import { err } from "../../src/result.js";
 import { buildDeps, type ProviderDepsById } from "../../src/server.js";
 import type { KimiStoreDeps } from "../../src/kimi-native-auth.js";
 import type { KimiNativeStore } from "../../src/kimi-native-store.js";
-import type { OllamaHandlerRuntime } from "../../src/ollama-handler.js";
+import { createOllamaRuntime } from "../../src/ollama-runtime.js";
 
 /**
  * A Kimi fake whose store members, the queue key included, its fetch and its clock record
@@ -24,19 +24,18 @@ const refusingKimiDeps = (refused: string[]): KimiStoreDeps => {
   return { openStore: () => store, fetch: async () => refuse("fetch"), now: () => refuse("now") };
 };
 
-const refusingOllamaDeps = (refused: string[]): OllamaHandlerRuntime => {
+const refusingOllamaDeps = (refused: string[]): ProviderDepsById["ollama"] => address => {
   const refuse = (call: string): never => {
     refused.push(`ollama.${call}`);
     throw new Error("Unexpected Ollama call: inject the Ollama deps");
   };
-  return {
-    runtime: { withConnection: async () => refuse("connect"), readEvidence: () => refuse("evidence"), readInstall: () => refuse("install") },
-    generation: {
-      request: { epoch: 0, signal: AbortSignal.abort(), allowed: () => false, start: async () => refuse("start") },
-      finishDiscovery: async () => refuse("discover"), dropEvidence: () => refuse("drop"),
-      markUnverified: () => refuse("mark"),
-    },
-  };
+  return createOllamaRuntime(address, {
+    now: Date.now, after: () => refuse("timer"), snapshotDirectory: "unused-fixture",
+    binaryFs: { uid: undefined, lstat: () => refuse("install"), realpath: () => refuse("install"),
+      readlink: () => refuse("install"), readBundleExecutable: () => refuse("install"), checkExecutable: () => refuse("install") },
+    withConnection: async () => refuse("connect"), proveOwner: async () => refuse("owner"), spawn: async () => refuse("spawn"),
+    readSnapshot: () => err("absent"), stageSnapshot: async () => refuse("snapshot"),
+  });
 };
 
 /** The default test deps refuse store access and local provider starts. */
@@ -72,7 +71,7 @@ export const refusingProviderDeps = (refused: string[]) => ({
     },
   },
   ollama: refusingOllamaDeps(refused),
-} satisfies ProviderDepsById & { readonly ollama: OllamaHandlerRuntime });
+} satisfies ProviderDepsById);
 
 export const missingCursorBinaryDeps = {
   prepare: async () => err("binary_missing"),

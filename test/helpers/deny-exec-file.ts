@@ -79,6 +79,15 @@ for (const name of DENIED) {
     throw new Error(`${name} is disabled in this test process`);
   };
 }
+// CLI tests must never open the default Ollama port. Tests that need Ollama name a fixture port.
+const net: typeof import("node:net") = createRequire(import.meta.url)("node:net");
+const connect = net.Socket.prototype.connect;
+net.Socket.prototype.connect = function (...args: unknown[]) {
+  const first = Array.isArray(args[0]) ? args[0][0] : args[0];
+  const port = typeof first === "object" && first !== null && "port" in first ? first.port : first;
+  if (port === 11434 || port === "11434") throw new Error("The default Ollama port is disabled in tests");
+  return Reflect.apply(connect, this, args);
+};
 // Doctor tests can exercise the macOS branch without a real TLS or Keychain call.
 if (process.env["SUBSWITCH_TEST_OFFLINE_DARWIN"] === "1") {
   Object.defineProperty(process, "platform", { value: "darwin" });

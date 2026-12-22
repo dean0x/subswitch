@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { ServerResponse } from "node:http";
 import { estimateTokens } from "./codex-request.js";
+import { formatOllamaAddress } from "./ollama-address.js";
 import { aggregateFrames } from "./codex-response.js";
 import type { OllamaProviderConfig } from "./config.js";
 import { toAnthropicErrorBody } from "./errors.js";
@@ -36,7 +37,7 @@ interface OllamaHandlerDeps {
   readonly provider: OllamaProviderConfig;
   readonly bodyWindow: number;
   readonly logger: Logger;
-  readonly binding?: OllamaHandlerRuntime;
+  readonly binding: OllamaHandlerRuntime;
 }
 
 const fault = <C extends Fault["code"]>(code: C) => err({ code });
@@ -55,9 +56,9 @@ function render(logger: Logger, code: OllamaErrorCode, options?: Parameters<type
   return reply.form === "http" ? reply : { status: 502, type: reply.type, message: reply.message } as const;
 }
 
-function replyError(res: ServerResponse, logger: Logger, code: Fault["code"], binding?: OllamaHandlerRuntime): void {
+function replyError(res: ServerResponse, logger: Logger, code: Fault["code"], binding: OllamaHandlerRuntime): void {
   if (code === "cancelled" || res.destroyed || res.writableEnded) return;
-  const install = code === "too_old" ? binding?.runtime.readInstall() : undefined;
+  const install = code === "too_old" ? binding.runtime.readInstall() : undefined;
   const reply = render(logger, code === "invalid_address" ? "owner_unverified" : code,
     install?.ok === true ? { installKind: install.value.kind } : undefined);
   respondJson(res, reply.status, toAnthropicErrorBody(reply.type, reply.message), "headers" in reply ? reply.headers : undefined);
@@ -210,24 +211,27 @@ function runChat(res: ServerResponse, context: {
 
 export function createOllamaHandler(deps: OllamaHandlerDeps): ProviderHandler {
   const { provider, bodyWindow, binding, logger } = deps;
-  const { host, port, family } = provider.address;
-  const address = family === 6 ? `[${host}]:${port}` : `${host}:${port}`;
+  const address = formatOllamaAddress(provider.address);
   const cache = createOllamaThinkingCache();
   return {
     handleCountTokens(_req, res, raw) {
-      if (!binding?.generation.request.allowed()) return replyError(res, logger, "owner_unverified");
+      if (!binding.generation.request.allowed()) return replyError(res, logger, "owner_unverified", binding);
       respondJson(res, 200, JSON.stringify({ input_tokens: estimateTokens(raw) }), { "x-subswitch-token-count": "estimated" });
     },
     async handleMessages(_req, res, raw, parsed, canonicalModel) {
-      const now = binding?.clock?.now ?? Date.now;
+      const now = binding.clock?.now ?? Date.now;
       const deadline = now() + provider.requestTimeoutMs;
       const prepared = prepareOllamaRequest(parsed, raw, bodyWindow, canonicalModel);
-      if (!prepared.ok || binding === undefined) {
-        replyError(res, logger, prepared.ok ? "owner_unverified" : prepared.error);
+      if (!prepared.ok) {
+        replyError(res, logger, prepared.error, binding);
         return;
       }
       const { generation, runtime } = binding;
       const { request } = generation;
+      if (!request.allowed()) {
+        replyError(res, logger, "owner_unverified", binding);
+        return;
+      }
       for (const code of prepared.value.events) {
         logger.log("info", code === "unsupported_effort_dropped" ? code : OLLAMA_EVENTS.fieldDropped, { errorCode: code });
       }

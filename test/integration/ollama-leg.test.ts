@@ -32,8 +32,8 @@ const event = () => {
   const promise = new Promise<void>(done => { resolve = done; });
   return { promise, resolve };
 };
-const waitFor = (promise: Promise<void>) => Promise.race([
-  promise, delay(3_000, undefined, { ref: false }).then(() => assert.fail("The upstream did not close or receive data")),
+const waitFor = (promise: Promise<void>, ms = 3_000) => Promise.race([
+  promise, delay(ms, undefined, { ref: false }).then(() => assert.fail("The upstream did not close or receive data")),
 ]);
 const json = (res: Parameters<UpstreamHandler>[1], body: unknown, status = 200) =>
   res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
@@ -89,15 +89,17 @@ async function start(t: TestContext, options: RigOptions = {}) {
   });
   assert.ok(result.ok);
   const runtime = result.value;
-  const accepted = runtime.apply(true);
-  assert.ok(accepted.ok);
-  assert.ok(runtime.activate().ok);
-  t.after(() => runtime.close());
-  const generation = options.generation?.(accepted.value) ?? accepted.value;
   const ss = await startSubswitch({ anthropic: { baseUrl: anthropic.url }, ...options.config,
     providers: { ollama: { address, enabled: true, ...options.limits } } }, { logger: { log: (_level, event, fields) => logs.push({ event, fields }) },
-    providerDeps: { ollama: { runtime, generation, ...(options.clock === undefined ? {} : { clock: options.clock }) } } });
+    providerDeps: { ollama: () => ok({ ...runtime, clock: options.clock ?? runtime.clock,
+      apply(enabled, timeout) {
+        const accepted = runtime.apply(enabled, timeout);
+        return accepted.ok && options.generation !== undefined ? ok(options.generation(accepted.value)) : accepted;
+      },
+      get enabled() { return runtime.enabled; },
+    }) } });
   t.after(() => ss.close());
+  assert.ok(runtime.activate().ok);
   t.after(() => assert.deepEqual(anthropic.requests, []));
   const send = (body: unknown = requestBody(), path = "/v1/messages", headers?: Record<string, string>, signal?: AbortSignal) =>
     fetch(ss.url + path, { method: "POST", headers: { "content-type": "application/json", ...headers },
@@ -755,7 +757,7 @@ test("closes the Ollama socket when the client disconnects after an SSE frame", 
   assert.ok(reader);
   assert.match(Buffer.from((await reader.read()).value ?? []).toString(), /event: message_start/);
   client.abort();
-  await waitFor(closed.promise);
+  await waitFor(closed.promise, 1_000);
   assert.equal(rig.chats().length, 1);
 });
 
