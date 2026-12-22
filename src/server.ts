@@ -330,12 +330,14 @@ function createOllamaSpawner(env: Readonly<NodeJS.ProcessEnv>, home: string, chi
         shell: false, stdio: "ignore", detached: !app });
       return await new Promise(resolve => {
         let settled = false;
+        let exited = false;
         let cancel = () => {};
-        const finish = (result: Result<void, "start_failed">): void => {
+        let abort: ReturnType<typeof addAbortListener> | undefined;
+        const finish = (result: Awaited<ReturnType<OllamaSpawn>>): void => {
           if (settled) return;
           settled = true;
           cancel();
-          abort[Symbol.dispose]();
+          abort?.[Symbol.dispose]();
           resolve(result);
         };
         const stop = (): void => {
@@ -343,12 +345,14 @@ function createOllamaSpawner(env: Readonly<NodeJS.ProcessEnv>, home: string, chi
           finish(ollamaStartFailed);
           if (app) { try { child.kill("SIGKILL"); } catch { /* The launcher can already be gone. */ } }
         };
-        const abort = addAbortListener(context.signal, stop);
         child.on("error", () => finish(ollamaStartFailed));
-        if (app) {
-          child.once("exit", (code: number | null) => finish(code === 0 ? ok(undefined) : ollamaStartFailed));
-          cancel = clock.after(OLLAMA_LAUNCHER_MS, stop);
-        } else child.once("spawn", () => { child.unref(); finish(ok(undefined)); });
+        child.once("exit", (code: number | null) => {
+          exited = true;
+          if (app) finish(code === 0 ? ok(undefined) : ollamaStartFailed);
+        });
+        if (!app) child.once("spawn", () => { child.unref(); finish(ok({ exited: () => exited })); });
+        abort = addAbortListener(context.signal, stop);
+        if (app) cancel = clock.after(OLLAMA_LAUNCHER_MS, stop);
         if (context.signal.aborted) stop();
       });
     } catch {

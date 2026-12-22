@@ -112,7 +112,10 @@ for (const mode of ["app", "server"] as const) {
       assert.equal(clock.count(), 0);
       clock.advance(5_000);
       child.emit("spawn");
-      assert.deepEqual(await result, ok(undefined));
+      const server = value(await result);
+      assert.equal(server?.exited(), false);
+      child.emit("exit", 0);
+      assert.equal(server?.exited(), true);
       assert.equal(child.unrefs, 1);
       assert.deepEqual(child.signals, []);
     }
@@ -168,6 +171,44 @@ for (const [exit, checked, expected, probes] of [
     assert.equal(calls, probes);
     assert.equal(clock.count(), 0);
     assert.deepEqual(child.signals, []);
+  });
+}
+
+for (const mode of ["refused after exit", "ready after exit", "exit during probe"] as const) {
+  test(`checks the port after a server process exits: ${mode}`, async t => {
+    const home = await scratchHome(t);
+    const clock = clockFixture();
+    const child = new FakeChild();
+    const launched = deferred<void>();
+    const deps = liveOllamaDeps({ home, env: { HOME: home }, clock, childSpawn: () => { launched.resolve(); return child; } });
+    const address = `${HOST}:20675`;
+    const refused = err({ code: "unreachable", connectCause: "refused" } as const);
+    const inFlight = deferred<typeof refused>();
+    let calls = 0;
+    const start = createOllamaStart(clock, () => detectOllamaInstall(address, binaryFs), deps.spawn, async () => {
+      if (++calls === 1 || mode === "refused after exit") return refused;
+      if (calls === 2 && mode === "exit during probe") return inFlight.promise;
+      return ok(OLLAMA_DISCOVERY_VERSION);
+    });
+    const deadline = clock.now() + 1_000;
+    const result = start({ ...opts(), deadline, epoch: 1, allowed: () => true, address: value(parseOllamaAddress(address)) });
+    await bounded(launched.promise, "the server process did not start");
+    child.emit("spawn");
+    if (mode !== "exit during probe") child.emit("exit", 1);
+    await until(() => clock.has(250), "the start did not schedule a server check");
+    clock.advance(250);
+    await until(() => calls === 2, "the first check after launch did not run");
+    if (mode === "exit during probe") {
+      child.emit("exit", 1);
+      inFlight.resolve(refused);
+      await until(() => clock.has(250), "the start did not schedule a check after exit");
+      clock.advance(250);
+    }
+    const beforeDeadline = await Promise.race([result, new Promise<"pending">(resolve => setImmediate(resolve, "pending"))]);
+    clock.advance(750);
+    assert.deepEqual(beforeDeadline, mode === "refused after exit" ? err("start_failed") : ok(undefined));
+    assert.equal(calls, mode === "exit during probe" ? 3 : 2);
+    assert.equal(child.unrefs, 1);
   });
 }
 

@@ -37,7 +37,8 @@ export function detectOllamaInstall(address: string, fs: AppBundleTrustFs): Resu
   return err("binary_missing");
 }
 
-export type OllamaSpawn = (plan: OllamaLaunchPlan, context: OllamaStartContext) => Promise<Result<void, "start_failed">>;
+export type OllamaSpawn = (plan: OllamaLaunchPlan, context: OllamaStartContext) =>
+  Promise<Result<{ readonly exited: () => boolean } | undefined, "start_failed">>;
 export type OllamaStartFailure = "not_installed" | "too_old" | "not_ollama" | "owner_refused" | "owner_unverified" | "listener_exposed";
 export type OllamaProbeFault = OllamaHttpFailure | { readonly code: "too_old" };
 type StartClock = Pick<OllamaStartDeps<OllamaStartFailure>, "now" | "after">;
@@ -84,10 +85,12 @@ export function createOllamaStart(
       await waitForPoll(clock, context);
       if (clock.now() >= context.deadline) break;
       if (context.signal.aborted || !context.allowed()) return err("aborted");
+      const exitedBeforeProbe = launched.value?.exited() === true;
       const ready = await probe({ ...context, deadline: Math.min(context.deadline, clock.now() + POLL_PROBE_MS) });
       if (clock.now() >= context.deadline) break;
       if (context.signal.aborted || !context.allowed()) return err("aborted");
       if (ready.ok) return ok(undefined);
+      if (exitedBeforeProbe && connectRefused(ready.error)) return err("start_failed");
       switch (ready.error.code) {
         case "bad_reply": timeoutCause = "not_ollama"; break;
         case "owner_unverified": timeoutCause = "owner_unverified"; break;
