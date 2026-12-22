@@ -260,9 +260,9 @@ function setupRuntime(address: string, parsed: Extract<ReturnType<typeof parseOl
       withConnection(address, budget, use),
     readEvidence: (key: OllamaEvidenceIdentity) => cache.read(key),
     lastRefresh: () => lastRefresh,
-    activate() {
-      const activated = gate.activate();
-      if (activated.ok && gate.enabled) {
+    activate(recordAvailable = true) {
+      const activated = gate.activate(recordAvailable);
+      if (activated.ok && recordAvailable && gate.enabled) {
         restoreBlocks();
         queueRefresh();
       }

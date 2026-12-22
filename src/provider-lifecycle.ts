@@ -126,7 +126,7 @@ export function createProviderLifecycle<Cursor extends ProviderSlot, Agy extends
     get cursor(): Cursor | undefined { return cursor; },
     get agy(): Agy | undefined { return agy; },
     replace,
-    activateOllama(): void { void ollama?.activate(); },
+    activateOllama(recordAvailable = true): void { void ollama?.activate(recordAvailable); },
     disableSweep(): void { sweepEnabled = false; },
     recordBoundPort(port: number): void {
       if (ownedPort !== undefined || closing !== undefined) return;

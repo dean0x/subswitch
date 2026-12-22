@@ -78,6 +78,10 @@ export const OLLAMA_ERRORS = {
     status: 503, type: "api_error", event: OLLAMA_EVENTS.ownerUnverified,
     text: "Subswitch could not check who runs the Ollama server.", hint: "Retry; if it repeats, run subswitch doctor.",
   },
+  relay_record_unavailable: {
+    status: 503, type: "api_error",
+    text: "Subswitch could not save its relay record.", hint: "Correct the state folder and restart Subswitch.",
+  },
   start_failed: {
     status: 503, type: "api_error", event: OLLAMA_EVENTS.startFailed, retryAfter: "30",
     text: "Ollama did not start.", hint: "Open Ollama once, then retry.",

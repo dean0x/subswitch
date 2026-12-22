@@ -262,6 +262,15 @@ for (const canPublish of [true, false]) {
     } else {
       assert.match(relay.stderr, /relay record unavailable/);
       assert.equal(connections, 0);
+      for (const path of ["/v1/messages", "/v1/messages/count_tokens"]) {
+        const reply = await fetch(`http://${HOST}:${relay.port}${path}`, { method: "POST", signal: AbortSignal.timeout(3_000),
+          headers: { "content-type": "application/json" }, body: JSON.stringify(request) });
+        assert.equal(reply.status, 503);
+        assert.deepEqual(await reply.json(), { type: "error", error: { type: "api_error",
+          message: "Subswitch could not save its relay record. Correct the state folder and restart Subswitch." } });
+        assert.equal(reply.headers.get("retry-after"), null);
+      }
+      assert.equal(connections, 0);
       await assert.rejects(stat(join(relay.folders.cacheHome, "subswitch")), { code: "ENOENT" });
     }
   });

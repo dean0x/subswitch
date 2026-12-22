@@ -96,6 +96,7 @@ const expected = {
   owner_refused: [400, INVALID, "The Ollama server is not run by your user.", "Run Ollama as your own user.", "ollama_owner_refused"],
   listener_exposed: [400, INVALID, "The Ollama server listens on every network interface, so Subswitch does not send prompts to it.", "Set Ollama to listen on this computer only.", "ollama_listener_exposed"],
   owner_unverified: [503, API, "Subswitch could not check who runs the Ollama server.", "Retry; if it repeats, run subswitch doctor.", "ollama_owner_unverified"],
+  relay_record_unavailable: [503, API, "Subswitch could not save its relay record.", "Correct the state folder and restart Subswitch.", undefined],
   start_failed: [503, API, "Ollama did not start.", "Open Ollama once, then retry.", "ollama_start_failed", "30"],
   start_timeout: [503, API, "Ollama is still starting.", "Retry in a few seconds.", "ollama_start_timeout", "5"],
   unreachable: [503, API, "Subswitch could not reach the Ollama server.", "Run subswitch doctor.", "ollama_unreachable"],
@@ -119,7 +120,7 @@ const expected = {
   timeout: [504, API, "Ollama request timed out.", "Raise providers.ollama.requestTimeoutMs or streamIdleTimeoutMs.", "ollama_timeout"],
 } as const satisfies Readonly<Record<OllamaErrorCode, readonly [number, string, string, string, string | undefined, string?]>>;
 
-it("renders each row with its fixed reply and one event, or leaves the event to the off route", () => {
+it("renders the reply and optional event for each error", () => {
   assert.deepEqual(Object.keys(OLLAMA_ERRORS).sort(), Object.keys(expected).sort());
   for (const code in expected) {
     const row = code as keyof typeof expected;

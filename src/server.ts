@@ -155,7 +155,7 @@ export interface ServerDeps extends ServerStaticDeps, HotDeps {
     candidate: LoadConfigResult, previousFile: LoadConfigResult, current: HotDeps,
   ) => Result<HotDeps, "host" | "schema" | "deferred">;
   readonly shutdownProviders: () => Promise<void>;
-  readonly activateOllama: () => void;
+  readonly activateOllama: (recordAvailable?: boolean) => void;
   readonly disableCursorSweep: () => void;
 }
 

@@ -116,6 +116,17 @@ it("allows work only after activation", async () => {
   assert.equal(request.allowed(), true);
 });
 
+it("keeps requests and refreshes inactive when the relay record is unavailable", async () => {
+  const f = fixture();
+  const { request, background } = f.accept();
+  value(f.gate.activate(false));
+  assert.equal(request.allowed(), false);
+  assert.deepEqual(await request.start(waiting), err("relay_record_unavailable"));
+  assert.deepEqual(background.scheduleRefresh(() => assert.fail("refresh without a relay record")), err("relay_record_unavailable"));
+  assert.equal(f.calls.length, 0);
+  assert.equal(f.time.pending, 0);
+});
+
 it("uses the default start limit when the supplied duration is invalid", async () => {
   for (const invalid of [0, -1, Number.NaN, Infinity]) {
     const f = fixture();

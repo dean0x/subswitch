@@ -127,6 +127,12 @@ async function proveModel(
   return ok(checked);
 }
 
+function inactiveError(request: OllamaRuntimeGeneration["request"]) {
+  const unavailable = request.unavailable();
+  if (unavailable === undefined) return undefined;
+  return unavailable === "relay_record_unavailable" ? unavailable : "owner_unverified";
+}
+
 function startError(code: Extract<Awaited<ReturnType<OllamaRuntimeGeneration["request"]["start"]>>, { ok: false }>["error"])
 : OllamaErrorCode {
   switch (code) {
@@ -215,21 +221,26 @@ export function createOllamaHandler(deps: OllamaHandlerDeps): ProviderHandler {
   const cache = createOllamaThinkingCache();
   return {
     handleCountTokens(_req, res, raw) {
-      if (!binding.generation.request.allowed()) return replyError(res, logger, "owner_unverified", binding);
+      const unavailable = inactiveError(binding.generation.request);
+      if (unavailable !== undefined) return replyError(res, logger, unavailable, binding);
       respondJson(res, 200, JSON.stringify({ input_tokens: estimateTokens(raw) }), { "x-subswitch-token-count": "estimated" });
     },
     async handleMessages(_req, res, raw, parsed, canonicalModel) {
       const { now, after } = binding.clock;
       const deadline = now() + provider.requestTimeoutMs;
+      const { generation: { request }, runtime } = binding;
+      const unavailable = inactiveError(request);
+      if (unavailable === "relay_record_unavailable") {
+        replyError(res, logger, unavailable, binding);
+        return;
+      }
       const prepared = prepareOllamaRequest(parsed, raw, bodyWindow, canonicalModel);
       if (!prepared.ok) {
         replyError(res, logger, prepared.error, binding);
         return;
       }
-      const { generation, runtime } = binding;
-      const { request } = generation;
-      if (!request.allowed()) {
-        replyError(res, logger, "owner_unverified", binding);
+      if (unavailable !== undefined) {
+        replyError(res, logger, unavailable, binding);
         return;
       }
       for (const code of prepared.value.events) {

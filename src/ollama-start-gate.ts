@@ -9,7 +9,8 @@ const REFRESH_MS = 60_000;
 const MAX_WAITERS = 1_024;
 const revoked = AbortSignal.abort();
 
-type WorkFault = "off" | "inactive" | "aborted";
+type Inactive = "inactive" | "relay_record_unavailable";
+type WorkFault = "off" | Inactive | "aborted";
 type StartFault = WorkFault | "deadline" | "busy" | "start_failed" | "start_timeout";
 type Cancel = () => void;
 
@@ -36,7 +37,10 @@ export interface OllamaStartDeps<E extends string> {
 
 type StartResult<E> = Result<void, E | StartFault>;
 type Wait = { readonly deadline: number; readonly signal?: AbortSignal };
-type Work<E> = OllamaWorkScope & { start(wait: Wait): Promise<StartResult<E>> };
+type Work<E> = OllamaWorkScope & {
+  readonly unavailable: () => WorkFault | undefined;
+  start(wait: Wait): Promise<StartResult<E>>;
+};
 type Generation<E> = {
   readonly request: Work<E>;
   readonly background: Work<E> & { scheduleRefresh(run: () => void): Result<void, WorkFault | "timer_pending"> };
@@ -71,7 +75,7 @@ interface Gate<E extends string> {
   readonly address: OllamaAddress;
   readonly deps: OllamaStartDeps<E>;
   readonly state: State<E>;
-  readonly active: boolean;
+  readonly inactive: Inactive | undefined;
   setSlot(slot: Slot<E>): void;
 }
 
@@ -149,10 +153,11 @@ function makeWork<E extends string>(
   gate: Gate<E>, epoch: number, signal: AbortSignal, fault: (signal: AbortSignal) => WorkFault | undefined,
 ): Work<E> {
   const { deps } = gate;
-  const scope: OllamaWorkScope = { epoch, signal, allowed: () => fault(signal) === undefined };
-  return { ...scope, async start(wait) {
-    const unavailable = fault(signal);
-    if (unavailable !== undefined) return err(unavailable);
+  const unavailable = () => fault(signal);
+  const scope: OllamaWorkScope = { epoch, signal, allowed: () => unavailable() === undefined };
+  return { ...scope, unavailable, async start(wait) {
+    const issue = unavailable();
+    if (issue !== undefined) return err(issue);
     if (wait.signal?.aborted) return err("aborted");
     const now = deps.now();
     if (!Number.isFinite(wait.deadline) || wait.deadline <= now) return err("deadline");
@@ -170,7 +175,7 @@ function generation<E extends string>(gate: Gate<E>, accepted: On<E> | Off): Gen
   const fault = (signal: AbortSignal): WorkFault | undefined => {
     if (kind === "off") return "off";
     if (gate.state.kind !== "on" || gate.state.epoch !== epoch || signal.aborted) return "aborted";
-    return gate.active ? undefined : "inactive";
+    return gate.inactive;
   };
   const owner = accepted.kind === "on" ? accepted.owner : undefined;
   const request = makeWork(gate, epoch, accepted.kind === "on" ? accepted.controller.signal : revoked, fault);
@@ -197,18 +202,18 @@ function generation<E extends string>(gate: Gate<E>, accepted: On<E> | Off): Gen
 /** Keep one gate per relay process, outside the provider generations. */
 export function createOllamaStartGate<E extends string>(address: OllamaAddress, deps: OllamaStartDeps<E>) {
   let state: State<E> = { kind: "off", epoch: 0 };
-  let active = false;
+  let inactive: Inactive | undefined = "inactive";
   const gate: Gate<E> = {
     address: Object.freeze({ ...address }), deps,
     get state() { return state; },
-    get active() { return active; },
+    get inactive() { return inactive; },
     setSlot(slot) { if (state.kind === "on") state = { ...state, slot }; },
   };
   return {
     get enabled(): boolean { return state.kind === "on"; },
-    activate(): Result<void, "closed"> {
+    activate(recordAvailable = true): Result<void, "closed"> {
       if (state.kind === "closed") return err("closed");
-      active = true;
+      inactive = recordAvailable ? undefined : "relay_record_unavailable";
       return ok(undefined);
     },
     /** Call only after a generation is accepted, and bind its handler before any wait. */
