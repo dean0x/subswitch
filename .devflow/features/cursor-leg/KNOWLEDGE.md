@@ -159,7 +159,7 @@ A refusal at any step before 7 leaves the chat usable. After the child starts, `
 
 `hashCursorHistory(model, messages)` normalizes each message: text and `tool_use` blocks stay, `tool_result` keeps its id and content (not `is_error`), and thinking blocks are dropped. It sorts object keys, bounds depth, and returns a SHA-256 digest. A message shape outside the schema gives `history_mismatch`. The system text digest and the tool list digest are separate fields. A resume with a changed system text or tool list gets its own fixed 400, because a resumed CLI chat does not take a changed system text or tool list.
 
-On a full reply the leg hashes the request messages plus the folded assistant message and stores that hash. The next request must carry the same history. `matchCursorToolResults` checks that the last user turn holds the pending `tool_result` blocks in order, then text only.
+On a full reply the leg hashes the request messages plus the folded assistant message and stores that hash. The next request must carry the same history. `matchCursorToolResults` checks that the last user turn holds one `tool_result` block for each pending call, in any order, then text only. It matches them by ID and returns them in the order of the calls.
 
 The chat map keeps adopted workspaces only. Idle chats go at the next `insert`, `acquire` match or `sweepIdle()`. Capacity eviction skips a busy chat. A retiring chat keeps its slot until the workspace removal ends. The resumed init event must carry the stored chat id (`expectedChatId`), else the run fails.
 

@@ -12,6 +12,7 @@ import { test } from "node:test";
 import { Worker } from "node:worker_threads";
 import { readBoundedRegularFile } from "../../src/bounded-file.js";
 import { loadConfig, MAX_CONFIG_BYTES } from "../../src/config.js";
+import { readDoctorFile } from "../../src/doctor-file-read.js";
 import { runDoctorJson, type DoctorJsonDeps } from "../../src/doctor-json.js";
 import { createKeychainReader, type KeychainReaderDeps } from "../../src/keychain-read.js";
 import { KIMI_REGION_TABLE } from "../../src/kimi-constants.js";
@@ -157,6 +158,22 @@ test("an import from an unrelated worker does not start a doctor read", async (t
   });
   assert.equal(exit, 0);
   assert.equal(replies, 0);
+});
+
+// The CLI tests of the reader start the built program. This test covers the worker of the source program.
+test("the source reader returns the file bytes, a missing file and the size refusal from its worker", async (t) => {
+  const scratch = await fsPromises.mkdtemp(join(tmpdir(), "doctor-json-"));
+  t.after(() => fsPromises.rm(scratch, { recursive: true, force: true }));
+  const path = join(scratch, "auth.json");
+  const { signal } = new AbortController();
+  // Node 24 adds its test runner options here, and a worker refuses them.
+  const { execArgv } = process;
+  process.execArgv = [];
+  t.after(() => { process.execArgv = execArgv; });
+  assert.deepEqual(await readDoctorFile(path, codexRaw.length, signal), ok(undefined));
+  await fsPromises.writeFile(path, codexRaw);
+  assert.deepEqual(await readDoctorFile(path, codexRaw.length, signal), ok(Buffer.from(codexRaw)));
+  assert.deepEqual(await readDoctorFile(path, codexRaw.length - 1, signal), err({ reason: "size", message: "credential read failed" }));
 });
 
 test("Codex accepts a valid record within the file cap and refuses bad record bytes", async (t) => {

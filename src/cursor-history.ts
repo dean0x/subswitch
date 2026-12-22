@@ -132,9 +132,10 @@ interface CursorResumeTurn {
   readonly trailingText: readonly string[];
 }
 
+/** Match results to calls by ID. Return them in the order of the calls. */
 export const matchCursorToolResults = (turn: AnthropicMessage, pendingIds: readonly string[]): Result<CursorResumeTurn, "tool_results_mismatch"> => {
   if (turn.role !== "user") return err("tool_results_mismatch");
-  const results: z.infer<typeof toolResult>[] = [];
+  const byId = new Map<string, z.infer<typeof toolResult>>();
   const trailingText: string[] = [];
   for (const block of blocksOf(turn)) {
     const parsed = lastUserContent.safeParse(block);
@@ -143,11 +144,14 @@ export const matchCursorToolResults = (turn: AnthropicMessage, pendingIds: reado
     if (value.type === "text") {
       trailingText.push(value.text);
     } else {
-      if (trailingText.length > 0 || value.tool_use_id !== pendingIds[results.length]) return err("tool_results_mismatch");
-      results.push(value);
+      // Claude Code sends parallel results in the order in which the tools end.
+      if (trailingText.length > 0 || byId.has(value.tool_use_id)) return err("tool_results_mismatch");
+      byId.set(value.tool_use_id, value);
     }
   }
-  return results.length === pendingIds.length ? ok({ results, trailingText }) : err("tool_results_mismatch");
+  const results = pendingIds.flatMap((id) => byId.get(id) ?? []);
+  return results.length === pendingIds.length && byId.size === pendingIds.length
+    ? ok({ results, trailingText }) : err("tool_results_mismatch");
 };
 
 export type { CursorResumeTurn };
