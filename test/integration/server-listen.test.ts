@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import net from "node:net";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import { startRelayChild } from "../helpers/relay-child.js";
 import { listenServer } from "../../src/server.js";
 import { startFakeUpstream, startSubswitch } from "./fake-upstreams.js";
 
@@ -29,6 +30,20 @@ describe("listenServer", () => {
       await new Promise<void>((resolve) => occupier.close(() => resolve()));
     }
   });
+});
+
+it("does not probe Ollama after a failed relay bind", async t => {
+  const occupier = http.createServer();
+  t.after(() => new Promise<void>(resolve => occupier.close(() => resolve())));
+  const fake = await startFakeUpstream((_req, res) => res.end());
+  t.after(() => fake.close());
+  const relay = await startRelayChild({ config: { providers: { ollama: { address: new URL(fake.url).host } } },
+    async prepare(_folders, port) { assert.ok((await listenServer(occupier, port, "127.0.0.1")).ok); },
+  });
+  t.after(() => relay.cleanup());
+  assert.deepEqual(await relay.exited, [1, null]);
+  assert.match(relay.stderr, /already in use/);
+  assert.equal(fake.connectionCount, 0);
 });
 
 it("keeps the translated limit and byte-exact passthrough below the guard window", async t => {

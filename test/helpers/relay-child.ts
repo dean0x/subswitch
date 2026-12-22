@@ -20,7 +20,7 @@ export interface RelayChildOptions {
   /** Use the implicit user config and omit --port from the detach launcher. */
   readonly portFromConfig?: boolean;
   /** Set up fixtures in the isolated home before the child starts. */
-  readonly prepare?: (folders: CliChildFolders) => void | Promise<void>;
+  readonly prepare?: (folders: CliChildFolders, port: number) => void | Promise<void>;
 }
 
 export interface RelayChild {
@@ -147,7 +147,7 @@ export async function startRelayChild(options: RelayChildOptions = {}): Promise<
     const otherPort = options.detach && !portFromConfig ? await reserve() : undefined;
     assertIsolatedRelayTarget(folders.home, realHome, ...(otherPort === undefined ? [port] : [port, otherPort]));
     assert.notEqual(port, otherPort, "The option port must differ from the config port");
-    await options.prepare?.(folders);
+    await options.prepare?.(folders, port);
     const cliArgs = ["serve", "--port", String(port)];
     const extraEnv = typeof options.env === "function" ? options.env(folders) : options.env;
     const childOptions = {

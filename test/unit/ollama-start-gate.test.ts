@@ -57,6 +57,20 @@ it("allows work only after activation", async () => {
   assert.equal(request.allowed(), true);
 });
 
+it("uses the default start limit when the supplied duration is invalid", async () => {
+  for (const invalid of [0, -1, Number.NaN, Infinity]) {
+    const f = fixture();
+    value(f.gate.activate());
+    const result = f.accept(true, invalid).request.start(waiting);
+    await flush();
+    assert.equal(f.calls[0]?.deadline, 30_000);
+    f.time.advance(30_000);
+    assert.deepEqual(await result, err("start_timeout"));
+    f.gate.close();
+    assert.equal(f.time.pending, 0);
+  }
+});
+
 it("keeps the relay address fixed across generations", async () => {
   const f = fixture();
   Object.assign(f.address, { port: 1 });

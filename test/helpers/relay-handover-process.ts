@@ -251,7 +251,8 @@ function asHandoverChild(child: ChildProcess, pid: number, onMessage: (raw: unkn
 const FixtureConfig = z.strictObject({
   configVersion: z.literal(2).optional(),
   anthropic: z.strictObject({ baseUrl: z.string() }),
-  providers: z.strictObject({ cursor: z.strictObject({ enabled: z.literal(true), binaryPath: z.string() }) }).optional(),
+  providers: z.strictObject({ cursor: z.strictObject({ enabled: z.literal(true), binaryPath: z.string() }).optional(),
+    ollama: z.strictObject({ address: z.string() }).optional() }).optional(),
 });
 
 export async function handoverFixture(t: TestContext, options: {
