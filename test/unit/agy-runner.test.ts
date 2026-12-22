@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { it } from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { createAgyRunner, type AgyBinaryStat } from "../../src/agy-runner.js";
 import type { CursorSpawn } from "../../src/cursor-runner.js";
 import { err, ok } from "../../src/result.js";
@@ -30,7 +31,7 @@ class FakeAgy extends EventEmitter {
 }
 
 const fixture = ({ binaryPath = alias, header = macho, missing = false, notExecutable = false, unreadable = false,
-  replaceOnRead = false, binaryStat = {}, parentStat = {}, env = {}, term = false }: {
+  replaceOnRead = false, binaryStat = {}, parentStat = {}, env = {}, term = false, spawnOverride }: {
   readonly binaryPath?: string | null;
   readonly header?: Buffer;
   readonly missing?: boolean;
@@ -41,6 +42,7 @@ const fixture = ({ binaryPath = alias, header = macho, missing = false, notExecu
   readonly parentStat?: { readonly uid?: number; readonly mode?: number };
   readonly env?: NodeJS.ProcessEnv;
   readonly term?: boolean;
+  readonly spawnOverride?: (args: Parameters<CursorSpawn>[1]) => ReturnType<CursorSpawn> | undefined;
 } = {}) => {
   const calls: Parameters<CursorSpawn>[] = [];
   const reads: [string, number][] = [];
@@ -71,6 +73,8 @@ const fixture = ({ binaryPath = alias, header = macho, missing = false, notExecu
     },
     spawn: (...args) => {
       calls.push(args);
+      const failed = spawnOverride?.(args[1]);
+      if (failed !== undefined) return failed;
       const child = new FakeAgy();
       children.push(child);
       return child;
@@ -154,6 +158,30 @@ it("runs only the version form for diagnostics and returns the parsed release nu
   assert.deepEqual(await result, ok({ ...native, version: "1.6.1" }));
   assert.deepEqual(calls.map(([path, args]) => [path, args]), [[bin, ["--version"]]]);
   assert.equal(child().stdin.writableEnded, true);
+});
+
+it("returns start_failed on a deferred agy version spawn ENOENT", async () => {
+  const { runner, child, calls } = fixture();
+  const pending = runner.start(cwd);
+  await nextTurn();
+  child().emit("error", Object.assign(new Error("fake spawn"), { code: "ENOENT" }));
+  assert.deepEqual(await pending, err("start_failed"));
+  assert.equal(calls.length, 1);
+});
+
+it("returns start_failed on an ACP spawn with no pipes and a late EMFILE", async () => {
+  const failed = Object.assign(new EventEmitter(), { stdin: null, stdout: undefined, stderr: null });
+  const { runner, child, signals } = fixture({ spawnOverride: ([form]) => {
+    if (form !== "acp") return undefined;
+    setImmediate(() => failed.emit("error", Object.assign(new Error("fake spawn"), { code: "EMFILE" })));
+    return failed;
+  } });
+  const pending = runner.start(cwd);
+  child().finish("1.6.1\n");
+  assert.deepEqual(await pending, err("start_failed"));
+  // The test runner fails on an uncaught exception or unhandled rejection during this turn.
+  await nextTurn();
+  assert.deepEqual(signals, [0]);
 });
 
 it("checks the same file again before ACP and gives each child only fixed argv and allowed env names", async () => {

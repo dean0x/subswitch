@@ -160,10 +160,10 @@ interface CursorExit {
 
 interface CursorChild {
   readonly pid?: number | undefined;
-  readonly stdin: Writable;
-  readonly stdout: Readable;
-  readonly stderr: Readable;
-  once(event: "error", listener: (cause: Error) => void): unknown;
+  readonly stdin: Writable | null | undefined;
+  readonly stdout: Readable | null | undefined;
+  readonly stderr: Readable | null | undefined;
+  on(event: "error", listener: (cause: Error) => void): unknown;
   once(event: "close", listener: (code: number | null, signal: NodeJS.Signals | null) => void): unknown;
 }
 
@@ -217,58 +217,74 @@ const readCapped = <E>(stream: Readable, cap: number, stop: () => void, failure:
 
 export type SignalGroup = (pid: number, signal: NodeJS.Signals | 0) => boolean;
 
-export const trackCursorProcess = <E>(child: ReturnType<CliSpawn>, {
+export const trackCursorProcess = <E, SpawnError>(child: ReturnType<CliSpawn>, {
   signalGroup, maxStderrBytes, stderrError, closeError, spawnError,
 }: {
   readonly signalGroup: SignalGroup;
   readonly maxStderrBytes: number;
   readonly stderrError: E;
   readonly closeError: E;
-  readonly spawnError: (cause: unknown) => E;
-}): CliProcess<E> => {
-  const pid = child.pid;
+  readonly spawnError: (cause: unknown) => SpawnError;
+}): Result<CliProcess<E | SpawnError>, SpawnError> => {
+  // A failed spawn can emit an error after this function returns a failure.
+  let handleError: ((cause: Error) => void) | undefined;
+  child.on("error", (cause) => handleError?.(cause));
+  const { pid, stdin, stdout, stderr: diagnostics } = child;
   const hasGroup = pid !== undefined && pid > 0;
+  const terminateGroup = (afterKill?: () => void): ReturnType<typeof setTimeout> | undefined => {
+    if (!hasGroup || !signalGroup(pid, "SIGTERM")) return undefined;
+    return setTimeout(() => {
+      signalGroup(pid, "SIGKILL");
+      afterKill?.();
+    }, CURSOR_KILL_GRACE_MS);
+  };
+  if (!stdin || !stdout || !diagnostics) {
+    terminateGroup();
+    for (const pipe of [stdin, stdout, diagnostics]) {
+      pipe?.on("error", () => {});
+      pipe?.destroy();
+    }
+    // No errno is available until the child emits its error.
+    return err(spawnError(undefined));
+  }
+
   let closed = false;
   let stopping = false;
   let escalation: ReturnType<typeof setTimeout> | undefined;
   let closeDeadline: ReturnType<typeof setTimeout> | undefined;
   let finishClose: (() => void) | undefined;
-  let settle = (_result: Result<CursorExit, E>): void => {};
-  const exited = new Promise<Result<CursorExit, E>>((resolve) => { settle = resolve; });
+  let settle = (_result: Result<CursorExit, E | SpawnError>): void => {};
+  const exited = new Promise<Result<CursorExit, E | SpawnError>>((resolve) => { settle = resolve; });
+  handleError = (cause) => {
+    if (closed) return;
+    closed = true;
+    clearTimeout(escalation);
+    clearTimeout(closeDeadline);
+    settle(err(spawnError(cause)));
+  };
   const boundPipeClose = (): void => {
     closeDeadline = setTimeout(() => {
       closed = true;
-      child.stdout.destroy();
-      child.stderr.destroy();
+      stdout.destroy();
+      diagnostics.destroy();
       settle(err(closeError));
     }, CLOSE_AFTER_KILL_MS);
   };
   const stop = (): void => {
     if (stopping) return;
     stopping = true;
-    if (!child.stdin.writableEnded) child.stdin.end();
-    if (hasGroup && signalGroup(pid, "SIGTERM")) {
-      escalation = setTimeout(() => {
-        escalation = undefined;
-        signalGroup(pid, "SIGKILL");
-        if (closed) finishClose?.();
-        else boundPipeClose();
-      }, CURSOR_KILL_GRACE_MS);
-    } else if (!closed) {
-      boundPipeClose();
-    }
+    if (!stdin.writableEnded) stdin.end();
+    escalation = terminateGroup(() => {
+      escalation = undefined;
+      if (closed) finishClose?.();
+      else boundPipeClose();
+    });
+    if (escalation === undefined && !closed) boundPipeClose();
   };
   const killGroup = (): void => { if (!closed) stop(); };
-  const stderr = readCapped(child.stderr, maxStderrBytes, killGroup, stderrError);
+  const stderr = readCapped(diagnostics, maxStderrBytes, killGroup, stderrError);
   // The child can close stdin before the caller writes. Use its fixed exit result, not EPIPE.
-  child.stdin.on("error", () => {});
-  child.once("error", (cause) => {
-    if (closed) return;
-    closed = true;
-    clearTimeout(escalation);
-    clearTimeout(closeDeadline);
-    settle(err(spawnError(cause)));
-  });
+  stdin.on("error", () => {});
   child.once("close", (code, signal) => {
     if (closed) return;
     closed = true;
@@ -285,7 +301,7 @@ export const trackCursorProcess = <E>(child: ReturnType<CliSpawn>, {
     clearTimeout(escalation);
     finish();
   });
-  return { stdin: child.stdin, stdout: child.stdout, stderr, exited, killGroup };
+  return ok({ stdin, stdout, stderr, exited, killGroup });
 };
 
 export const cliChildEnv = (source: Readonly<NodeJS.ProcessEnv>, binary: string): NodeJS.ProcessEnv => {
@@ -319,10 +335,10 @@ export const createCursorRunner = (binary: string, folders: CursorFolders, io: {
       } catch (cause) {
         return err(spawnError(cause));
       }
-      return ok(trackCursorProcess(child, {
+      return trackCursorProcess(child, {
         signalGroup: io.signalGroup, maxStderrBytes: CURSOR_MAX_STDERR_BYTES,
         stderrError: "run_failed", closeError: "run_failed", spawnError,
-      }));
+      });
     },
   };
 };

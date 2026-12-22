@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { it, type TestContext } from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import {
   createCursorRunner, prepareCursorFolders, readCursorModels, resolveCursorBinary,
   type CursorArgv, type CursorSpawn, type WorkspaceDir,
@@ -157,6 +158,37 @@ it("refuses dash-prefixed model and resume arguments before any start", () => {
     { ok: false, error: "run_failed" });
   assert.deepEqual(calls, []);
 });
+
+it("reports a deferred Cursor spawn ENOENT as binary_missing", async () => {
+  const { runner, child } = fixture();
+  const pending = readCursorModels(runner);
+  await nextTurn();
+  child.emit("error", Object.assign(new Error("fake spawn"), { code: "ENOENT" }));
+  assert.deepEqual(await pending, { ok: false, error: "binary_missing" });
+});
+
+for (const pid of [undefined, 123]) {
+  it(`returns run_failed on EMFILE ${pid === undefined ? "without" : "with"} a process group`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const stdout = pid === undefined ? undefined : new PassThrough();
+    const child = Object.assign(new EventEmitter(), { pid, stdin: undefined, stdout, stderr: undefined });
+    const signals: [number, NodeJS.Signals | 0][] = [];
+    const runner = createCursorRunner("/canonical/agent", folders, {
+      env: {},
+      spawn: () => {
+        setImmediate(() => child.emit("error", Object.assign(new Error("fake spawn"), { code: "EMFILE" })));
+        return child;
+      },
+      signalGroup: (group, signal) => { signals.push([group, signal]); return signal === "SIGTERM"; },
+    });
+    assert.deepEqual(runner.start({ kind: "status" }), { ok: false, error: "run_failed" });
+    // The test runner fails on an uncaught exception or unhandled rejection during this turn.
+    await nextTurn();
+    t.mock.timers.tick(2000);
+    assert.deepEqual(signals, pid === undefined ? [] : [[pid, "SIGTERM"], [pid, "SIGKILL"]]);
+    if (stdout !== undefined) assert.equal(stdout.destroyed, true);
+  });
+}
 
 const state = async (t: TestContext) => {
   const path = await mkdtemp(join(tmpdir(), "cursor-folders-"));

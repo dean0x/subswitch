@@ -99,10 +99,10 @@ export const createAgyRunner = (binaryPath: string | undefined, io: {
     } catch {
       return err("start_failed");
     }
-    return ok(trackCursorProcess(child, {
+    return trackCursorProcess(child, {
       signalGroup: io.signalGroup, maxStderrBytes: AGY_FIXED_LIMITS.maxStderrBytes,
-      stderrError: "acp_protocol", closeError: "process_exited", spawnError: () => "start_failed",
-    }));
+      stderrError: "acp_protocol", closeError: "process_exited", spawnError: () => "start_failed" as const,
+    });
   };
 
   const versionCheck = async (cwd: string, signal?: AbortSignal):
