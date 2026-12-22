@@ -93,7 +93,8 @@ export const buildMessagesRequest = (request: AnthropicRequest, options: Message
   const replay = (toolId: string): readonly MessagesThinkingBlock[] | undefined =>
     conversationKey === undefined ? undefined : getThinking(reasoningKey(conversationKey, toolId));
   // Client metadata can name the client account, so it stays local.
-  const { metadata: _metadata, output_config, tools: clientTools, tool_choice, thinking, ...fields } = request;
+  // Context management is a beta field. This leg does not send the client's beta header, so the field stays local too.
+  const { metadata: _metadata, context_management: _contextManagement, output_config, tools: clientTools, tool_choice, thinking, ...fields } = request;
   let outputConfig = output_config;
   let droppedEffort: string | undefined;
   if (effortPolicy !== undefined && output_config !== undefined) {

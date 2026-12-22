@@ -1028,6 +1028,7 @@ This row identifies the provider in auto mode. It does not check the sign-in or 
   Kimi thinking of a tool turn in process memory and sends it back only to Kimi.
 - Claude Code loads some tools only when it needs them. Kimi gets such a tool after a tool search finds it.
   A system message inside the conversation goes to Kimi as a reminder in the user message before it.
+  The `context_management` field of Claude Code does not go to Kimi, because it needs a beta header that the relay does not send.
 
 ### Kimi failures
 
@@ -1112,6 +1113,7 @@ Do not use Z.ai as a redirect target, fallback target, or `authFallbacks` source
 
 **Tools and system messages.** Claude Code loads some tools only when it needs them. Z.ai gets such a tool after a tool search finds it.
 A system message inside the conversation goes to Z.ai as a reminder in the user message before it.
+The `context_management` field of Claude Code does not go to Z.ai, because it needs a beta header that the relay does not send.
 
 **Failures.**
 
@@ -1135,7 +1137,7 @@ The dry run makes no provider calls. To check the protocol with your own plan ke
 Live mode refuses CI and requires a terminal and consent to the limits.
 It sends at most seven requests with up to 256 output tokens each, with no retries.
 The last request to the relay has the fields that Claude Code sends, and it continues a conversation after a tool search. The other requests are simple.
-If Z.ai refuses the last request, the report shows the HTTP status and an error class. The class `max_tokens` means that Z.ai accepted the request, but the reply is not complete.
+If Z.ai refuses the last request, the report shows the HTTP status and an error class. The result `accepted_but_cut` means that Z.ai accepted the request, but the reply used all output tokens. This result is a pass.
 The check uses its own config and client folder. It tests the Messages protocol, not a native Claude Code session.
 
 ## Ollama (local models)

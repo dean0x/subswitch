@@ -79,9 +79,6 @@ for (const [label, answer, expected] of [
   ["an error type that is not known", errorReply(422, { type: PROVIDER_TEXT, message: PROVIDER_TEXT }), { status: 422, errorClass: "invalid_request_error" }],
   ["a rate limit", errorReply(429, { code: 1302, message: PROVIDER_TEXT }), { status: 429, errorClass: "rate_limit_error" }],
   ["an error in a reply with status 200", errorReply(200, { code: 1210, message: PROVIDER_TEXT }), { status: 200, errorClass: "api_error" }],
-  ["an incomplete text", sse(textStream.replace('"end_turn"', '"max_tokens"')), { status: 200, errorClass: "max_tokens" }],
-  ["an incomplete thought", sse(messageFrames(nativeEvents([{ type: "thinking", thinking: PROVIDER_TEXT }])).join("")
-    .replace('"end_turn"', '"max_tokens"')), { status: 200, errorClass: "max_tokens" }],
   ["a message without content", sse(messageFrames(nativeEvents([])).join("")), { status: 200, errorClass: "no_normal_message" }],
   ["a different stop reason", sse(textStream.replace('"end_turn"', '"stop_sequence"')), { status: 200, errorClass: "no_normal_message" }],
   ["a transport fault", () => { throw new Error(PROVIDER_TEXT); }, { errorClass: "api_error" }],
@@ -96,6 +93,39 @@ for (const [label, answer, expected] of [
     assert.doesNotMatch(JSON.stringify(result), /text of the provider/);
   });
 }
+
+const CUT_THOUGHT = messageFrames(nativeEvents([{ type: "thinking", thinking: PROVIDER_TEXT }])).join("").replace('"end_turn"', '"max_tokens"');
+for (const [label, body] of [
+  ["text", textStream.replace('"end_turn"', '"max_tokens"')],
+  ["thought", CUT_THOUGHT],
+] as const) {
+  it(`reports a ${label} that uses all output tokens as accepted in the tool search case`, async t => {
+    const { result, sent, last } = await runToolSearch(t, sse(body));
+    assert.deepEqual(last, { name: "tool_search", source: "simulated", ok: true, result: "accepted_but_cut" });
+    assert.equal(result.success, true);
+    assert.equal(sent.length, 1);
+    assert.doesNotMatch(JSON.stringify(result), /text of the provider/);
+  });
+}
+
+for (const [label, answer, errorClass] of [
+  ["an error status", () => new Response(CUT_THOUGHT, { status: 400, headers: { "content-type": "text/event-stream" } }), "invalid_request_error"],
+  ["no end of the stream", sse(CUT_THOUGHT.replace(/event: message_stop[^]*$/, "")), "api_error"],
+] as const) {
+  it(`does not accept a cut reply with ${label} in the tool search case`, async t => {
+    const { result, last } = await runToolSearch(t, answer);
+    assert.equal(last?.ok, false);
+    assert.equal(last.errorClass, errorClass);
+    assert.equal(last.result, undefined);
+    assert.equal(result.success, false);
+  });
+}
+
+it("reports a cut reply in another case as a failure", async t => {
+  const { result } = await runToolSearch(t, sse(textStream.replace('"end_turn"', '"max_tokens"')), "stream_and_effort");
+  assert.deepEqual(result.checks[0], { name: "stream_and_effort", source: "simulated", ok: false });
+  assert.equal(result.success, false);
+});
 
 it("sends only plain forms to Z.ai in the tool search case", async t => {
   const { sent, last } = await runToolSearch(t, sse(textStream));
@@ -118,7 +148,8 @@ it("sends only plain forms to Z.ai in the tool search case", async t => {
 });
 
 it("gives the relay the client forms that Z.ai does not get", () => {
-  const { metadata, thinking, tools, messages } = TOOL_SEARCH_REQUEST;
+  const { metadata, context_management, thinking, tools, messages } = TOOL_SEARCH_REQUEST;
+  assert.deepEqual(context_management, { edits: [{ type: "clear_thinking_20251015", keep: "all" }] });
   assert.deepEqual(metadata, { user_id: "fixture-client" });
   assert.deepEqual(thinking, { type: "adaptive", display: "updates" });
   assert.deepEqual(tools.filter(tool => "defer_loading" in tool).map(tool => tool.name), ["other_fixture", "read_fixture", "DeferredToolPlaceholder"]);
@@ -133,7 +164,6 @@ it("sends the other fields of a Claude Code request in the tool search case only
     model: "glm-5.4", max_tokens: 256, stream: true,
     system: [{ type: "text", text: "You are a coding agent.", cache_control: { type: "ephemeral" } }],
     thinking: { type: "adaptive" }, output_config: { effort: "high" },
-    context_management: { edits: [{ type: "clear_thinking_20251015", keep: "all" }] },
   });
   assert.equal(simple.length, 8);
   assert.deepEqual(simple.flatMap(body => body["output_config"] ?? []), [{ effort: "low" }]);
@@ -166,12 +196,13 @@ it("sends a tool search request only with the exact fields of the client request
     return cap.attempts;
   };
   assert.equal(await attemptsFor(body), 1);
-  for (const field of ["system", "thinking", "output_config", "context_management", "tools", "messages"]) {
+  for (const field of ["system", "thinking", "output_config", "tools", "messages"]) {
     const { [field]: removed, ...rest } = body;
     assert.notEqual(removed, undefined, field);
     assert.equal(await attemptsFor(rest), 0, field);
   }
   assert.equal(await attemptsFor({ ...body, thinking: { type: "adaptive", display: "updates" } }), 0);
+  assert.equal(await attemptsFor({ ...body, context_management: { edits: [] } }), 0);
   assert.equal(await attemptsFor({ ...body, other: true }), 0);
 });
 

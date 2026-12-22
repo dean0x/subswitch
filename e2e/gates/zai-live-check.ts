@@ -42,9 +42,11 @@ type SimulatedName = keyof typeof SIMULATED_CODES;
 type ProbeName = "stream_and_effort" | "tool_call_and_fold" | "tool_replay" | "tool_cache_miss" | "count_tokens" |
   "cancel" | "bad_key" | "tool_search" | SimulatedName;
 /** `status` is the HTTP status of Z.ai. `errorClass` is a fixed name, never a text of the provider. */
-type Refusal = { readonly status?: number; readonly errorClass: keyof typeof ZAI_REPLY_ERRORS | "not_sent" | "max_tokens" | "no_normal_message" };
-type Check = { readonly name: ProbeName; readonly source: "live" | "simulated"; readonly ok: boolean; readonly code?: number } & Partial<Refusal>;
-type Case = { readonly name: ProbeName; sent: boolean; cancelled: boolean; complete: boolean; status?: number; authEnvelope?: boolean;
+type Refusal = { readonly status?: number; readonly errorClass: keyof typeof ZAI_REPLY_ERRORS | "not_sent" | "no_normal_message" };
+type Check = { readonly name: ProbeName; readonly source: "live" | "simulated"; readonly ok: boolean; readonly code?: number;
+  /** Z.ai accepted the request, but the reply used all output tokens. */
+  readonly result?: "accepted_but_cut" } & Partial<Refusal>;
+type Case = { readonly name: ProbeName; sent: boolean; cancelled: boolean; complete: boolean; cut?: boolean; status?: number; authEnvelope?: boolean;
   errorClass?: Refusal["errorClass"] };
 
 // A bare 401 gets the same fixed relay reply. Check the wire envelope independently within the relay's peek limit.
@@ -153,10 +155,10 @@ const searchResult = (...content: readonly object[]) => ({ type: "tool_result", 
 const CLIENT_FIELDS = {
   system: [{ type: "text", text: "You are a coding agent.", cache_control: { type: "ephemeral" } }],
   output_config: { effort: "high" },
-  context_management: { edits: [{ type: "clear_thinking_20251015", keep: "all" }] },
 };
 export const TOOL_SEARCH_REQUEST = { ...MAIN_REQUEST, ...CLIENT_FIELDS, stream: false,
   thinking: { type: "adaptive", display: "updates" }, metadata: { user_id: "fixture-client" },
+  context_management: { edits: [{ type: "clear_thinking_20251015", keep: "all" }] },
   tools: [SEARCH_TOOL, deferred("other_fixture"), { ...TOOL, defer_loading: true }, deferred("DeferredToolPlaceholder")],
   messages: [{ role: "user", content: SEARCH_ASK }, { role: "system", content: [textBlock("This is a note.")] }, SEARCH_CALL,
     { role: "user", content: [searchResult({ type: "tool_reference", tool_name: TOOL.name })] },
@@ -220,7 +222,8 @@ function createCaseRunner(socket: string, cap: ReturnType<typeof capTransport>, 
     const refusal: Partial<Refusal> = ok || name !== "tool_search" ? {} :
       { ...(attempt.status === undefined ? {} : { status: attempt.status }),
         errorClass: sent === 0 ? "not_sent" : attempt.errorClass ?? "no_normal_message" };
-    checks.push({ name, source, ok, ...(code === undefined ? {} : { code }), ...refusal });
+    checks.push({ name, source, ok, ...(code === undefined ? {} : { code }),
+      ...(ok && attempt.cut ? { result: "accepted_but_cut" as const } : {}), ...refusal });
   };
   return { checks, source, run } as const;
 }
@@ -270,9 +273,10 @@ async function acceptsToolSearch(reply: IncomingMessage, attempt: Case): Promise
   const message = await json(reply);
   const error = message?.["error"];
   if (isPlainObject(error) && isReplyError(error["type"])) attempt.errorClass = error["type"];
-  // Z.ai accepted the request, but the reply is not complete.
-  if (message?.["type"] === "message" && message["stop_reason"] === "max_tokens") attempt.errorClass = "max_tokens";
-  return reply.statusCode === 200 && isMessage(message) &&
+  // A cut thought leaves no content, because the relay removes the thinking of the provider.
+  attempt.cut = attempt.status === 200 && reply.statusCode === 200 && message?.["type"] === "message" &&
+    message["model"] === WIRE_MODEL && message["stop_reason"] === "max_tokens";
+  return attempt.cut || reply.statusCode === 200 && isMessage(message) &&
     (message?.["stop_reason"] === "end_turn" || message?.["stop_reason"] === "tool_use");
 }
 
