@@ -109,7 +109,7 @@ for (const [label, body] of [
 }
 
 for (const [label, answer, errorClass] of [
-  ["an error status", () => new Response(CUT_THOUGHT, { status: 400, headers: { "content-type": "text/event-stream" } }), "invalid_request_error"],
+  ["no output tokens", sse(CUT_THOUGHT.replace(/"output_tokens":\d+/g, '"output_tokens":0')), "no_normal_message"],
   ["no end of the stream", sse(CUT_THOUGHT.replace(/event: message_stop[^]*$/, "")), "api_error"],
 ] as const) {
   it(`does not accept a cut reply with ${label} in the tool search case`, async t => {
@@ -154,6 +154,7 @@ it("gives the relay the client forms that Z.ai does not get", () => {
   assert.deepEqual(thinking, { type: "adaptive", display: "updates" });
   assert.deepEqual(tools.filter(tool => "defer_loading" in tool).map(tool => tool.name), ["other_fixture", "read_fixture", "DeferredToolPlaceholder"]);
   assert.deepEqual(messages.map(({ role }) => role), ["user", "system", "assistant", "user", "system"]);
+  assert.deepEqual(messages[1]?.content, [{ type: "text", text: "This is a note." }]);
   assert.match(JSON.stringify(messages), /"type":"tool_reference","tool_name":"read_fixture"/);
 });
 

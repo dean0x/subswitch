@@ -274,8 +274,9 @@ async function acceptsToolSearch(reply: IncomingMessage, attempt: Case): Promise
   const error = message?.["error"];
   if (isPlainObject(error) && isReplyError(error["type"])) attempt.errorClass = error["type"];
   // A cut thought leaves no content, because the relay removes the thinking of the provider.
-  attempt.cut = attempt.status === 200 && reply.statusCode === 200 && message?.["type"] === "message" &&
-    message["model"] === WIRE_MODEL && message["stop_reason"] === "max_tokens";
+  const usage = message?.["usage"];
+  attempt.cut = reply.statusCode === 200 && message?.["type"] === "message" && message["stop_reason"] === "max_tokens" &&
+    isPlainObject(usage) && typeof usage["output_tokens"] === "number" && usage["output_tokens"] > 0;
   return attempt.cut || reply.statusCode === 200 && isMessage(message) &&
     (message?.["stop_reason"] === "end_turn" || message?.["stop_reason"] === "tool_use");
 }
