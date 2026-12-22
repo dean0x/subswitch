@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import type { ServerResponse } from "node:http";
+import { Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -31,6 +32,20 @@ async function requestBoundReply(t: TestContext, send: (res: ServerResponse) => 
     .then((text) => ({ ok: true, text } as const), (error: unknown) => ({ ok: false, error } as const));
   return { reply, refusals };
 }
+
+it("holds each free port until all ports are known", async (t) => {
+  const listen = t.mock.method(Server.prototype, "listen");
+  const listensAtClose: number[] = [];
+  const original = Server.prototype.close;
+  t.mock.method(Server.prototype, "close", function (this: Server, callback?: (error?: Error) => void) {
+    listensAtClose.push(listen.mock.callCount());
+    return original.call(this, callback);
+  });
+  const ports = await shared.freePorts("a", "b", "c");
+  assert.deepEqual(Object.keys(ports), ["a", "b", "c"]);
+  assert.equal(new Set(Object.values(ports)).size, 3);
+  assert.deepEqual(listensAtClose, [3, 3, 3]);
+});
 
 it("allows a Claude reply at the byte limit", replyTestOptions, async (t) => {
   const { reply, refusals } = await requestBoundReply(t, (res) => {
