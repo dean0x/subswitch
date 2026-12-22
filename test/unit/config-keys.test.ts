@@ -8,13 +8,13 @@ it("refuses protected provider blocks as whole project keys", () => {
     const result = loadConfig({
       cwd: "/project", globalConfigPath: "/user/config.json", env: {},
       readFile: path => path === "/user/config.json" ? "{}" : JSON.stringify({
-        providers: { codex: {}, together: null, kimi: {}, gemini: {}, cursor: {}, zai, ollama: {} },
+        providers: { codex: {}, together: null, kimi: {}, gemini: {}, cursor: {}, zai, agy: {}, ollama: {} },
       }),
     });
 
     assert.ok(!result.ok);
     assert.match(result.error.message,
-      /^providers\.together, providers\.kimi, providers\.gemini, providers\.cursor, providers\.zai, providers\.ollama not allowed in project configuration/);
+      /^providers\.together, providers\.kimi, providers\.gemini, providers\.cursor, providers\.zai, providers\.agy, providers\.ollama not allowed in project configuration/);
   }
 });
 
@@ -102,6 +102,21 @@ it("TP-59 pins every fixed key in the on-disk config schema", () => {
     "modelRedirects.*.triggers",
     "port",
     "providers",
+    "providers.agy",
+    "providers.agy.binaryPath",
+    "providers.agy.conversationIdleMs",
+    "providers.agy.enabled",
+    "providers.agy.holdTimeoutMs",
+    "providers.agy.maxActivePrompts",
+    "providers.agy.maxConversations",
+    "providers.agy.maxHeldCalls",
+    "providers.agy.maxLiveProcesses",
+    "providers.agy.maxPromptBytes",
+    "providers.agy.maxRunOutputTokens",
+    "providers.agy.requestTimeoutMs",
+    "providers.agy.startTimeoutMs",
+    "providers.agy.streamIdleTimeoutMs",
+    "providers.agy.toolCallWindowMs",
     "providers.codex",
     "providers.codex.aliases",
     "providers.codex.allowInsecureBaseUrl",

@@ -1,0 +1,967 @@
+import assert from "node:assert/strict";
+import { it } from "node:test";
+import { createAgyConversations, type AgyConversationDeps, type AgyConversationReply, type AgySession } from "../../src/agy-conversation.js";
+import type { AgyToolUse } from "../../src/agy-history.js";
+import type { AgyMcpCall, AgyMcpToolResult } from "../../src/agy-mcp.js";
+import type { AnthropicMessage } from "../../src/anthropic-wire-types.js";
+import { err, ok } from "../../src/result.js";
+
+const tools = [{ name: "Read", input_schema: { type: "object" } }];
+const user = (content: AnthropicMessage["content"]): AnthropicMessage => ({ role: "user", content });
+const assistant = (content: AnthropicMessage["content"]): AnthropicMessage => ({ role: "assistant", content });
+const result = (id: string, content: unknown = "answer", is_error = false) => ({ type: "tool_result", tool_use_id: id, content, is_error });
+const deferred = <T>() => {
+  let resolve = (_value: T): void => {};
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+};
+const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+const options = { maxConversations: 4, maxLiveProcesses: 2, maxActivePrompts: 2, maxHeldCalls: 4,
+  conversationIdleMs: 100, toolCallWindowMs: 10, startTimeoutMs: 500, requestTimeoutMs: 1000,
+  streamIdleTimeoutMs: 200, maxPromptBytes: 4096, maxRunOutputTokens: 32_000 };
+
+type Check = (phase: "prompt" | "answer" | readonly string[]) => Promise<ReturnType<typeof ok<void>>>;
+const rig = (limits: Partial<typeof options> = {}, ids: readonly string[] = [], beforeStart?: (index: number) => Promise<void>,
+  check?: Check, afterStop?: (index: number, context: Parameters<AgyConversationDeps["start"]>[0]) => Promise<void>) => {
+  let now = 0;
+  let draws = 0;
+  const timers = new Map<() => void, number>();
+  const processes: ReturnType<typeof fakeProcess>[] = [];
+  const events: string[] = [];
+  const usage: unknown[] = [];
+  const deps: AgyConversationDeps = {
+    now: () => now,
+    schedule: (ms, call) => { timers.set(call, now + ms); return () => { timers.delete(call); }; },
+    randomToolId: () => ids[draws++] ?? draws.toString(16).padStart(32, "0"),
+    report: (error) => { events.push(error); },
+    reportPrevention: (result: string) => { events.push(result); },
+    recordUsage: (sample: unknown) => { usage.push(sample); },
+    start: async (context) => {
+      const index = processes.length;
+      const peer = fakeProcess(context, check, () => afterStop?.(index, context));
+      processes.push(peer);
+      if (beforeStart !== undefined) await beforeStart(index);
+      return ok(peer.session);
+    },
+  };
+  const manager = createAgyConversations({ ...options, ...limits }, deps);
+  const submit = (messages: AnthropicMessage[], fields: object = {}) => {
+    const res = response();
+    const admitted = manager.submit("neon", { model: "agy:neon", max_tokens: 100, messages, tools, ...fields }, res.reply);
+    return { ...res, admitted };
+  };
+  const advance = (ms: number) => {
+    now += ms;
+    for (const [call, deadline] of [...timers.entries()].sort((a, b) => a[1] - b[1])) {
+      if (deadline <= now && timers.delete(call)) call();
+    }
+  };
+  const process = (slot = 0) => { const peer = processes[slot]; assert.ok(peer); return peer; };
+  return { submit, advance, process, processes, manager, events, usage };
+};
+
+const fakeProcess = (ctx: Parameters<AgyConversationDeps["start"]>[0], checkControls: Check = async () => ok(undefined),
+  afterStop?: () => Promise<void> | undefined) => {
+  const prompts: string[] = [];
+  const operations: string[] = [];
+  const sessionOwner = {};
+  const turns: ReturnType<typeof deferred<Awaited<ReturnType<AgySession["prompt"]>>>>[] = [];
+  let reqId = 0;
+  const session: AgySession & { checkControls: Check } = {
+    checkControls,
+    bridgeName: "ssabcdefghijklmnop",
+    prompt: (prompt) => { prompts.push(prompt); const run = deferred<Awaited<ReturnType<AgySession["prompt"]>>>(); turns.push(run); return run.promise; },
+    cancel: () => { operations.push("cancel"); return ok(undefined); },
+    revoke: () => {},
+    stop: async () => { operations.push("stop"); await afterStop?.(); },
+  };
+  const call = (opts: { closeOnAnswer?: boolean } = {}) => {
+    const answers: AgyMcpToolResult[] = [];
+    let open = true;
+    const post: AgyMcpCall = { name: "Read", input: {}, session: sessionOwner, requestId: ++reqId, isOpen: () => open,
+      answer: (item) => { if (!open || opts.closeOnAnswer === true) return false; open = false; answers.push(item); return true; } };
+    const turn = ctx.currentTurn();
+    assert.ok(turn);
+    const held = turn.hold(post);
+    return { held, answers, lose: () => { open = false; turn.lost(post); }, close: () => { open = false; }, post };
+  };
+  const updateText = (text: string) => ctx.onUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+  const end = (reason: "end_turn" | "cancelled" = "end_turn", usage?: Record<string, unknown>) =>
+    turns.at(-1)?.resolve(ok({ stopReason: reason, ...(usage === undefined ? {} : { usage }) }));
+  return { ctx, session, prompts, operations, call, updateText, end,
+    fail: () => turns.at(-1)?.resolve(err("agy_error")) };
+};
+
+const response = () => {
+  const future = new AbortController();
+  const deltas: string[] = [];
+  const uses: AgyToolUse[] = [];
+  const ends: string[] = [];
+  const failures: string[] = [];
+  const reply: AgyConversationReply = { signal: future.signal, text: (text) => { deltas.push(text); },
+    tools: (items) => { uses.push(...items); }, end: (reply) => { ends.push(reply.stopReason); },
+    fail: (error) => { failures.push(error); } };
+  return { reply, deltas, uses, ends, failures, disconnect: () => future.abort() };
+};
+
+const begin = async (r: ReturnType<typeof rig>) => {
+  const input = [user("read these files")];
+  const res = r.submit(input);
+  assert.ok(res.admitted.ok);
+  await tick();
+  return { input, res, peer: r.process() };
+};
+
+const holdTwo = async (r: ReturnType<typeof rig>) => {
+  const start = await begin(r);
+  const first = start.peer.call();
+  const second = start.peer.call();
+  r.advance(10);
+  await tick();
+  const ids = start.res.uses.map(({ id }) => id);
+  assert.equal(ids.length, 2);
+  const [a, b] = ids;
+  assert.ok(a && b && a !== b);
+  return { ...start, first, second, a, b, history: [...start.input, assistant(start.res.uses)] };
+};
+
+it("does not send a prompt after the client leaves during its control check", async () => {
+  const gate = deferred<ReturnType<typeof ok<void>>>();
+  const r = rig({}, [], undefined, () => gate.promise);
+  const { peer, res } = await begin(r);
+  res.disconnect();
+  gate.resolve(ok(undefined));
+  await tick();
+  assert.deepEqual(peer.prompts, []);
+  assert.ok(peer.operations.includes("stop"));
+});
+
+it("stops the process if the client leaves while the tool window is open", async () => {
+  const r = rig();
+  const { peer, res } = await begin(r);
+  assert.ok(peer.call().held.ok);
+
+  res.disconnect();
+  r.advance(10);
+  await tick();
+
+  assert.deepEqual(peer.operations, ["cancel", "stop"]);
+  assert.deepEqual(res.uses, []);
+});
+
+it("does not send tool calls after the client leaves during their control check", async () => {
+  const gate = deferred<ReturnType<typeof ok<void>>>();
+  const r = rig({}, [], undefined, (phase) => typeof phase === "string" ? Promise.resolve(ok(undefined)) : gate.promise);
+  const { peer, res } = await begin(r);
+  assert.ok(peer.call().held.ok);
+  r.advance(10);
+
+  res.disconnect();
+  gate.resolve(ok(undefined));
+  await tick();
+
+  assert.deepEqual(peer.operations, ["cancel", "stop"]);
+  assert.deepEqual(res.uses, []);
+});
+
+it("does not answer tool calls after the client leaves during the result control check", async () => {
+  const gate = deferred<ReturnType<typeof ok<void>>>();
+  const r = rig({}, [], undefined, (phase) => phase === "answer" ? gate.promise : Promise.resolve(ok(undefined)));
+  const h = await holdTwo(r);
+  const next = r.submit([...h.history, user([result(h.a), result(h.b)])]);
+  assert.ok(next.admitted.ok);
+
+  next.disconnect();
+  gate.resolve(ok(undefined));
+  await tick();
+
+  assert.deepEqual(h.peer.operations, ["cancel", "stop"]);
+  assert.deepEqual([h.first.answers, h.second.answers], [[], []]);
+});
+
+it("retains the text sent during a release check in the held history", async () => {
+  const gate = deferred<ReturnType<typeof ok<void>>>();
+  const r = rig({}, [], undefined, (phase) => typeof phase === "string" ? Promise.resolve(ok(undefined)) : gate.promise);
+  const { peer, res, input } = await begin(r);
+  assert.ok(peer.call().held.ok);
+  r.advance(10);
+  peer.updateText("text between release and check");
+  assert.equal(res.uses.length, 0);
+  gate.resolve(ok(undefined));
+  await tick();
+  const id = res.uses[0]?.id;
+  assert.ok(id);
+  assert.deepEqual(res.deltas, ["text between release and check"]);
+  const next = r.submit([...input, assistant([{ type: "text", text: res.deltas.join("") }, ...res.uses]), user([result(id)])]);
+  assert.ok(next.admitted.ok);
+});
+
+it("consumes admitted results and refuses the same request while their check waits", async () => {
+  const gate = deferred<ReturnType<typeof ok<void>>>();
+  const r = rig({}, [], undefined, (phase) => phase === "answer" ? gate.promise : Promise.resolve(ok(undefined)));
+  const h = await holdTwo(r);
+  const messages = [...h.history, user([result(h.a), result(h.b)])];
+  const next = r.submit(messages);
+  assert.ok(next.admitted.ok);
+  assert.deepEqual(h.first.answers, []);
+  assert.deepEqual(r.submit(messages).admitted, err("conversation_busy"));
+  h.first.lose();
+  gate.resolve(ok(undefined));
+  await tick();
+  assert.deepEqual(h.second.answers, []);
+  assert.deepEqual(next.failures, ["result_not_used"]);
+});
+
+it("gives agy a full silence interval after Claude Code returns held results", async () => {
+  const r = rig({ streamIdleTimeoutMs: 300_000, requestTimeoutMs: 600_000 });
+  const h = await holdTwo(r);
+  r.advance(145_000);
+  const next = r.submit([...h.history, user([result(h.a), result(h.b)])]);
+  assert.ok(next.admitted.ok);
+  await tick();
+  r.advance(155_000);
+  assert.deepEqual(next.failures, []);
+  r.advance(144_999);
+  assert.deepEqual(next.failures, []);
+  r.advance(1);
+  assert.deepEqual(next.failures, ["stream_idle"]);
+});
+
+it("does not restart the silence timer on an update while held", async () => {
+  const r = rig();
+  const h = await holdTwo(r);
+  h.peer.updateText("held text");
+  r.advance(201);
+  const next = r.submit([...h.history, user([result(h.a), result(h.b)])]);
+  assert.ok(next.admitted.ok);
+  await tick();
+  h.peer.end();
+  await tick();
+  assert.deepEqual(next.deltas, ["held text"]);
+  assert.deepEqual(next.ends, ["end_turn"]);
+  assert.deepEqual(r.events, []);
+});
+
+for (const blocked of ["prompt", "release", "answer"] as const) {
+  it(`enforces the turn deadline while the ${blocked} control check waits`, async () => {
+    const gate = deferred<ReturnType<typeof ok<void>>>();
+    const check: Check = (phase) => (typeof phase === "string" ? phase : "release") === blocked
+      ? gate.promise : Promise.resolve(ok(undefined));
+    const r = rig({ requestTimeoutMs: 100, streamIdleTimeoutMs: 400 }, [], undefined, check);
+    const { peer, res, input } = await begin(r);
+    const call = blocked === "prompt" ? undefined : peer.call();
+    if (call !== undefined) { assert.ok(call.held.ok); r.advance(10); await tick(); }
+    let reply = res;
+    if (blocked === "answer") {
+      const id = res.uses[0]?.id;
+      assert.ok(id);
+      reply = r.submit([...input, assistant(res.uses), user([result(id)])]);
+    }
+    assert.ok(reply.admitted.ok);
+    r.advance(100);
+    assert.deepEqual(reply.failures, ["turn_timeout"]);
+    gate.resolve(ok(undefined));
+    await tick();
+    assert.deepEqual(reply.uses, []);
+    assert.deepEqual(call?.answers ?? [], []);
+    assert.equal(peer.prompts.length, blocked === "prompt" ? 0 : 1);
+    assert.deepEqual(peer.operations, ["cancel", "stop"]);
+  });
+}
+
+it("answers a whole ordered batch once and resumes the same prompt", async () => {
+  const r = rig();
+  const h = await holdTwo(r);
+  assert.match(h.a, /^toolu_agy_[0-9a-f]{32}$/);
+  assert.deepEqual(r.submit(h.input).admitted, err("conversation_busy"));
+  h.peer.updateText("buffered");
+  const next = [...h.history, user([result(h.a), result(h.b, [{ type: "text", text: "failed" }], true)]), user("separate reminder")];
+  const res = r.submit(next);
+  assert.ok(res.admitted.ok);
+  await tick();
+  assert.deepEqual(h.first.answers, [{ isError: false, content: [{ type: "text", text: "answer" }] }]);
+  assert.deepEqual(h.second.answers, [{ isError: true, content: [{ type: "text", text: "failed" },
+    { type: "text", text: "Additional user text follows:\nseparate reminder" }] }]);
+  assert.equal(h.peer.prompts.length, 1);
+  assert.deepEqual(r.submit(h.input).admitted, err("conversation_busy"));
+  assert.deepEqual(res.deltas, ["buffered"]);
+  assert.deepEqual(r.submit(next).admitted, err("result_not_used"));
+  h.peer.end();
+  await tick();
+  assert.deepEqual(res.ends, ["end_turn"]);
+});
+
+const changedInputs = [
+  ["tool list", { tools: [...tools, { name: "Grep", input_schema: { type: "object" } }] }, "tool_list_changed"],
+  ["system text", { system: "different" }, "system_text_changed"],
+] as const;
+
+for (const scenario of ["reordered", "missing", "duplicate", "extra", "foreign", "extra foreign", "shape", "media", "size", "closed", "tools", "tool list", "system"] as const) {
+  it(`answers no POST when the batch has a ${scenario} failure`, async () => {
+    const r = rig();
+    const h = await holdTwo(r);
+    let blocks = [result(h.a), result(h.b)];
+    let fields: object = {};
+    let code = "tool_results_mismatch";
+    switch (scenario) {
+      case "reordered": blocks.reverse(); break;
+      case "missing": blocks.pop(); break;
+      case "duplicate": blocks = [result(h.a), result(h.a)]; break;
+      case "extra": blocks.push(result(h.a)); break;
+      case "foreign": blocks = [result(h.a), result("toolu_agy_foreign")]; code = "result_not_used"; break;
+      case "extra foreign": blocks.push(result("toolu_agy_foreign")); code = "result_not_used"; break;
+      case "shape": blocks = [result(h.a), result(h.b, 19)]; break;
+      case "media": blocks = [result(h.a), result(h.b, [{ type: "document" }])]; break;
+      case "size": blocks = [result(h.a), result(h.b, "x".repeat(1_048_576))]; code = "tool_result_too_large"; break;
+      case "closed": h.second.close(); code = "result_not_used"; break;
+      case "tools": fields = { tool_choice: { type: "none" } }; code = "tool_list_changed"; break;
+      case "tool list": [, fields, code] = changedInputs[0]; break;
+      case "system": [, fields, code] = changedInputs[1]; break;
+    }
+    assert.deepEqual(r.submit([...h.history, user(blocks), user("another message")], fields).admitted, err(code));
+    assert.deepEqual([h.first.answers, h.second.answers, h.peer.operations], [[], [], ["cancel", "stop"]]);
+    assert.deepEqual(r.submit([...h.history, user([result(h.a), result(h.b)])]).admitted, err("result_not_used"));
+  });
+}
+
+for (const [label, fields, code] of changedInputs) {
+  it(`refuses to reuse an idle session after a change to the ${label}`, async () => {
+    const r = rig();
+    const { peer, input, res } = await begin(r);
+    peer.updateText("first reply");
+    peer.end();
+    await tick();
+    assert.deepEqual(res.ends, ["end_turn"]);
+    const followUp = [...input, assistant("first reply"), user("next question")];
+    assert.deepEqual(r.submit(followUp, fields).admitted, err(code));
+    assert.equal(peer.prompts.length, 1);
+    assert.equal(r.processes.length, 1);
+    assert.deepEqual(peer.operations, ["stop"]);
+  });
+}
+
+it("refuses an orphan result anywhere in the new turn, even after a restart", async () => {
+  const r = rig();
+  const orphan = result("toolu_agy_missing");
+  assert.deepEqual(r.submit([user([orphan]), user("reminder")]).admitted, err("result_not_used"));
+  assert.deepEqual(r.submit([{ role: "system", content: [orphan] }, user("reminder")]).admitted, err("result_not_used"));
+  assert.equal(r.processes.length, 0);
+  assert.ok(r.submit([user([orphan]), assistant("old reply"), user("new request")]).admitted.ok);
+  await tick();
+  assert.equal(r.processes.length, 1);
+});
+
+it("does not answer a live call from a different history", async () => {
+  const r = rig();
+  const h = await holdTwo(r);
+  assert.deepEqual(r.submit([user("other history"), ...h.history.slice(1), user([result(h.a), result(h.b)])]).admitted, err("result_not_used"));
+  assert.deepEqual(h.first.answers, []);
+  assert.ok(r.submit([...h.history, user([result(h.a), result(h.b)])]).admitted.ok);
+});
+
+it("fails closed on the second outgoing id collision", async () => {
+  const r = rig({}, Array(3).fill("0".repeat(32)));
+  const { peer, res } = await begin(r);
+  peer.call();
+  assert.deepEqual(peer.call().held, err("tool_id_collision"));
+  assert.deepEqual(res.failures, ["tool_id_collision"]);
+  assert.deepEqual(res.uses, []);
+});
+
+it("stops a conversation on a lost POST or late parallel call", async () => {
+  const r = rig();
+  const h = await holdTwo(r);
+  h.first.lose();
+  assert.deepEqual(h.peer.operations, ["cancel", "stop"]);
+  assert.deepEqual(h.res.failures, []);
+  assert.deepEqual(r.submit([...h.history, user([result(h.a), result(h.b)])]).admitted, err("result_not_used"));
+  const second = rig();
+  const next = await holdTwo(second);
+  assert.deepEqual(next.peer.call().held, err("late_tool_call"));
+  assert.deepEqual(next.peer.operations, ["cancel", "stop"]);
+});
+
+it("logs an exit while held without another reply error", async () => {
+  const r = rig();
+  const h = await holdTwo(r);
+  h.peer.ctx.onFailure("process_exited");
+  assert.deepEqual(r.events, ["process_exited"]);
+  assert.deepEqual(h.res.failures, []);
+  assert.deepEqual(r.submit([...h.history, user([result(h.a), result(h.b)])]).admitted, err("result_not_used"));
+});
+
+it("reuses a clean cancel only with the exact prior history and streamed text", async () => {
+  const r = rig();
+  const { res, input, peer } = await begin(r);
+  peer.updateText("partial");
+  res.disconnect();
+  assert.deepEqual(peer.operations, ["cancel"]);
+  peer.end("cancelled");
+  await tick();
+  assert.ok(r.submit([...input, assistant("partial"), user("next"), user("reminder")]).admitted.ok);
+  await tick();
+  assert.equal(peer.prompts[1], "next\nreminder");
+  assert.equal(r.processes.length, 1);
+});
+
+it("locks the resumed history without blocking another conversation after a clean cancel", async () => {
+  const r = rig();
+  const { res, input, peer } = await begin(r);
+  peer.updateText("partial");
+  res.disconnect();
+  peer.end("cancelled");
+  await tick();
+  assert.ok(r.submit([...input, user("next")]).admitted.ok);
+  assert.deepEqual(r.submit(input).admitted, err("conversation_busy"));
+  assert.deepEqual(r.submit([...input, assistant("partial"), user("retry")]).admitted, err("conversation_busy"));
+  assert.ok(r.submit([user("independent question")]).admitted.ok);
+  await tick();
+  assert.equal(peer.prompts[1], "next");
+  assert.equal(r.processes.length, 2);
+});
+
+it("starts a new process if a cancel follow-up contains more than user text", async () => {
+  const r = rig();
+  const { res, input, peer } = await begin(r);
+  res.disconnect();
+  peer.end("cancelled");
+  await tick();
+  assert.ok(r.submit([...input, { role: "system", content: "new system message" }, user("next")]).admitted.ok);
+  await tick();
+  assert.equal(peer.prompts.length, 1);
+  assert.equal(r.processes.length, 2);
+});
+
+it("does not trust an old bridge ID when an update names a different tool", async () => {
+  const r = rig();
+  const { peer, res } = await begin(r);
+  const update = { toolCallId: "peer-id", status: "in_progress" };
+  peer.ctx.onUpdate({ ...update, sessionUpdate: "tool_call", rawInput: { toolName: "mcp_ssabcdefghijklmnop_Read" } });
+  peer.ctx.onUpdate({ ...update, sessionUpdate: "tool_call_update", rawInput: { toolName: "not-the-bridge" } });
+  assert.deepEqual(res.failures, ["builtin_tool_blocked"]);
+});
+
+it("stops when ACP reports a failed bridge call while its POST is open", async () => {
+  const r = rig();
+  const h = await holdTwo(r);
+  h.peer.ctx.onUpdate({ sessionUpdate: "tool_call", toolCallId: "peer-id", rawInput: { toolName: "mcp_ssabcdefghijklmnop_Read" } });
+  h.peer.ctx.onUpdate({ sessionUpdate: "tool_call_update", toolCallId: "peer-id", status: "failed" });
+  assert.deepEqual(h.peer.operations, ["cancel", "stop"]);
+  assert.deepEqual(h.first.answers, []);
+});
+
+it("does not replay a consumed call when an MCP write or ACP prompt fails", async () => {
+  const r = rig();
+  const { peer, res, input } = await begin(r);
+  peer.call({ closeOnAnswer: true });
+  r.advance(10);
+  await tick();
+  const id = res.uses[0]?.id;
+  assert.ok(id);
+  const continuation = [...input, assistant(res.uses), user([result(id)])];
+  const next = r.submit(continuation);
+  await tick();
+  assert.deepEqual(next.failures, ["process_exited"]);
+  assert.deepEqual(r.submit(continuation).admitted, err("result_not_used"));
+
+  const other = rig();
+  const h = await holdTwo(other);
+  const accepted = other.submit([...h.history, user([result(h.a), result(h.b)])]);
+  h.peer.fail();
+  await tick();
+  assert.deepEqual(accepted.failures, ["agy_error"]);
+  assert.deepEqual(other.submit([...h.history, user([result(h.a), result(h.b)])]).admitted, err("result_not_used"));
+});
+
+it("stops a process when cancel grace expires", async () => {
+  const r = rig();
+  const { res, peer } = await begin(r);
+  res.disconnect();
+  r.advance(4999);
+  assert.deepEqual(peer.operations, ["cancel"]);
+  r.advance(1);
+  assert.deepEqual(peer.operations, ["cancel", "stop"]);
+});
+
+it("evicts the oldest of two idle processes", async () => {
+  const r = rig();
+  for (const [index, name] of ["one", "two"].entries()) {
+    assert.ok(r.submit([user(name)]).admitted.ok);
+    await tick();
+    r.process(index).end();
+    await tick();
+    r.advance(10);
+  }
+  assert.ok(r.submit([user("three")]).admitted.ok);
+  await tick();
+  assert.deepEqual([r.process(0).operations, r.process(1).operations], [["stop"], []]);
+});
+
+for (const cleanCancel of [false, true]) {
+  it(`refuses ambiguous history after two ${cleanCancel ? "clean cancels" : "completed turns"}`, async () => {
+    const r = rig();
+    const input = [user("start")];
+    for (const index of [0, 1]) {
+      const res = r.submit(input);
+      assert.ok(res.admitted.ok);
+      await tick();
+      const peer = r.process(index);
+      peer.updateText("same reply");
+      if (cleanCancel) res.disconnect();
+      peer.end(cleanCancel ? "cancelled" : "end_turn");
+      await tick();
+    }
+    const followUp = [...input, assistant("same reply"), user("next")];
+    assert.deepEqual(r.submit(followUp).admitted, err("conversation_busy"));
+    const operations = cleanCancel ? ["cancel", "stop"] : ["stop"];
+    assert.deepEqual(r.processes.map((peer) => peer.operations), [operations, operations]);
+    await tick();
+    assert.ok(r.submit(followUp).admitted.ok);
+    await tick();
+    assert.equal(r.processes.length, 3);
+    assert.match(r.process(2).prompts.join(""), /same reply/);
+  });
+}
+
+it("evicts an idle process but never a held one", async () => {
+  const r = rig({ maxLiveProcesses: 1 });
+  const h = await holdTwo(r);
+  assert.deepEqual(r.submit([user("other conversation")]).admitted, err("process_cap"));
+  assert.ok(r.submit([...h.history, user([result(h.a), result(h.b)])]).admitted.ok);
+  h.peer.end();
+  await tick();
+  assert.ok(r.submit([user("other conversation")]).admitted.ok);
+  await tick();
+  assert.deepEqual(h.peer.operations, ["stop"]);
+  assert.equal(r.processes.length, 2);
+});
+
+it("checks new IDs against recently consumed IDs", async () => {
+  const first = "0".repeat(32);
+  const second = "1".repeat(32);
+  const r = rig({}, [first, second, first, second]);
+  const h = await holdTwo(r);
+  const res = r.submit([...h.history, user([result(h.a), result(h.b)])]);
+  assert.ok(res.admitted.ok);
+  await tick();
+  assert.deepEqual(h.peer.call().held, err("tool_id_collision"));
+  assert.deepEqual(res.failures, ["tool_id_collision"]);
+  assert.deepEqual(res.uses, []);
+});
+
+it("keeps a held prompt in the active cap and enforces its total deadline", async () => {
+  const r = rig({ maxActivePrompts: 1, requestTimeoutMs: 50 });
+  const h = await holdTwo(r);
+  assert.deepEqual(r.submit([user("other conversation")]).admitted, err("busy"));
+  r.advance(40);
+  assert.deepEqual(r.events, ["turn_timeout"]);
+  assert.deepEqual(h.res.failures, []);
+  assert.deepEqual(r.submit([...h.history, user([result(h.a), result(h.b)])]).admitted, err("result_not_used"));
+});
+
+it("starts distinct conversations in parallel within the active prompt limit", async () => {
+  const gate = deferred<void>();
+  const r = rig({ maxLiveProcesses: 3 }, [], () => gate.promise);
+  assert.ok(r.submit([user("first conversation")]).admitted.ok);
+  assert.ok(r.submit([user("second conversation")]).admitted.ok);
+  assert.deepEqual(r.submit([user("third conversation")]).admitted, err("busy"));
+  await tick();
+  assert.deepEqual(r.processes.map((peer) => peer.prompts.length), [0, 0]);
+  gate.resolve(undefined);
+  await tick();
+  assert.deepEqual(r.processes.map((peer) => peer.prompts.length), [1, 1]);
+});
+
+it("refuses a parallel start with the same history", async () => {
+  const r = rig();
+  const input = [user("same conversation")];
+  assert.ok(r.submit(input).admitted.ok);
+  assert.deepEqual(r.submit(input).admitted, err("conversation_busy"));
+  await tick();
+  assert.equal(r.processes.length, 1);
+});
+
+it("reserves distinct idle processes before two same-tick starts wait for cleanup", async () => {
+  const cleanups = [deferred<void>(), deferred<void>()];
+  const r = rig({ maxActivePrompts: 3, maxConversations: 5 }, [], undefined, undefined, (index) =>
+    cleanups[index]?.promise ?? Promise.resolve());
+  const first = await begin(r);
+  assert.ok(r.submit([user("second conversation")]).admitted.ok);
+  await tick();
+  for (const peer of r.processes) { peer.updateText("done"); peer.end(); }
+  await tick();
+
+  assert.ok(r.submit([user("replace first")]).admitted.ok);
+  assert.ok(r.submit([user("replace second")]).admitted.ok);
+  assert.deepEqual(r.submit([...first.input, assistant("done"), user("next")]).admitted, err("process_cap"));
+  await tick();
+  assert.deepEqual(r.processes.map((peer) => peer.operations), [["stop"], ["stop"]]);
+  cleanups[1]?.resolve(undefined);
+  await tick();
+  assert.equal(r.processes.length, 3);
+  assert.match(r.process(2).prompts.join(""), /replace second/);
+  cleanups[0]?.resolve(undefined);
+  await tick();
+  assert.equal(r.processes.length, 4);
+  assert.match(r.process(3).prompts.join(""), /replace first/);
+});
+
+it("counts a stopped slot against the process cap until its group is gone", async () => {
+  const released = deferred<void>();
+  const r = rig({ maxLiveProcesses: 1 }, [], undefined, undefined, async (_index, context) => {
+    context.retainUntil(released.promise);
+  });
+  const { peer } = await begin(r);
+  peer.ctx.onFailure("turn_timeout");
+  await tick();
+  const input = [user("new conversation")];
+  assert.deepEqual(r.submit(input).admitted, err("process_cap"));
+  released.resolve(undefined);
+  await tick();
+  assert.ok(r.submit(input).admitted.ok);
+  await tick();
+  assert.equal(r.processes.length, 2);
+});
+
+it("refuses an eviction that retains its slot and closes without waiting for release", async () => {
+  const released = deferred<void>();
+  const r = rig({ maxLiveProcesses: 1 }, [], undefined, undefined, async (_index, context) => {
+    context.retainUntil(released.promise);
+  });
+  const { peer } = await begin(r);
+  peer.end();
+  await tick();
+  const replacement = r.submit([user("replacement")]);
+  assert.ok(replacement.admitted.ok);
+  await tick();
+  assert.deepEqual(replacement.failures, ["eviction_pending"]);
+  assert.equal(r.processes.length, 1);
+  let closed = false;
+  void r.manager.close().then(() => { closed = true; });
+  await tick();
+  assert.equal(closed, true);
+});
+
+it("does not start a replacement when eviction cleanup fails", async () => {
+  const r = rig({ maxLiveProcesses: 1 }, [], undefined, undefined, () => Promise.reject(new Error("cleanup failed")));
+  const { peer } = await begin(r);
+  peer.end();
+  await tick();
+  const replacement = r.submit([user("replacement")]);
+  assert.ok(replacement.admitted.ok);
+  await tick();
+  assert.equal(r.processes.length, 1);
+  assert.deepEqual(replacement.failures, ["eviction_pending"]);
+});
+
+it("ends an eviction wait at the start deadline and only retries after cleanup", async () => {
+  const cleanup = deferred<void>();
+  const r = rig({ maxLiveProcesses: 1 }, [], undefined, undefined, () => cleanup.promise);
+  const { peer } = await begin(r);
+  peer.end();
+  await tick();
+  const input = [user("replacement")];
+  const replacement = r.submit(input);
+  assert.ok(replacement.admitted.ok);
+  await tick();
+  r.advance(499);
+  assert.deepEqual(replacement.failures, []);
+  r.advance(1);
+  assert.deepEqual(replacement.failures, ["eviction_pending"]);
+  r.advance(30_000);
+  assert.deepEqual(r.submit(input).admitted, err("process_cap"));
+  cleanup.resolve(undefined);
+  await tick();
+  assert.equal(r.processes.length, 1);
+  assert.ok(r.submit(input).admitted.ok);
+  await tick();
+  assert.equal(r.processes.length, 2);
+});
+
+it("delays new starts after a failed start without stopping a concurrent start", async () => {
+  const fail = deferred<void>();
+  const ready = deferred<void>();
+  const r = rig({ maxLiveProcesses: 3, maxActivePrompts: 3 }, [], (index) => [fail.promise, ready.promise][index] ?? Promise.resolve());
+  const first = r.submit([user("fails")]);
+  const second = r.submit([user("works")]);
+  assert.ok(first.admitted.ok && second.admitted.ok);
+  await tick();
+  r.process(0).ctx.onFailure("start_failed");
+  assert.equal(r.process(0).ctx.signal.aborted, true);
+  assert.equal(r.process(1).ctx.signal.aborted, false);
+  fail.resolve(undefined);
+  ready.resolve(undefined);
+  await tick();
+  assert.deepEqual(r.process(0).operations, ["stop"]);
+  assert.deepEqual(first.failures, ["start_failed"]);
+  assert.deepEqual(second.failures, []);
+  assert.equal(r.process(1).prompts.length, 1);
+  assert.deepEqual(r.submit([user("waits")]).admitted, err("start_failed"));
+});
+
+for (const shutdown of [true, false]) {
+  it(`stops ${shutdown ? "both pending starts on shutdown" : "only the disconnected pending start"}`, async () => {
+    const gate = deferred<void>();
+    const r = rig({}, [], () => gate.promise);
+    const first = r.submit([user("first")]);
+    const second = r.submit([user("second")]);
+    assert.ok(first.admitted.ok && second.admitted.ok);
+    await tick();
+    const closed = shutdown ? r.manager.close() : undefined;
+    if (!shutdown) first.disconnect();
+    assert.deepEqual(r.processes.map((peer) => peer.ctx.signal.aborted), [true, shutdown]);
+    gate.resolve(undefined);
+    await tick();
+    assert.deepEqual(r.processes.map((peer) => peer.operations), [["stop"], shutdown ? ["stop"] : []]);
+    assert.deepEqual(r.processes.map((peer) => peer.prompts.length), [0, shutdown ? 0 : 1]);
+    await closed;
+  });
+}
+
+it("refuses a start at its deadline before dispatch and bounds the retry delay", async () => {
+  const r = rig();
+  const input = [user("start")];
+  const res = r.submit(input);
+  r.advance(500);
+  await tick();
+  assert.deepEqual(res.failures, ["start_timeout"]);
+  assert.equal(r.processes.length, 0);
+  r.advance(29_999);
+  assert.deepEqual(r.submit(input).admitted, err("start_timeout"));
+  r.advance(1);
+  assert.ok(r.submit(input).admitted.ok);
+  await tick();
+  assert.equal(r.processes.length, 1);
+});
+
+it("reclaims a conversation slot after idle expiry without an error", async () => {
+  const r = rig({ maxConversations: 1 });
+  const { peer } = await begin(r);
+  peer.end();
+  await tick();
+  r.advance(99);
+  assert.deepEqual(r.submit([user("another prompt")]).admitted, err("conversation_cap"));
+  r.advance(1);
+  await tick();
+  assert.deepEqual(peer.operations, ["stop"]);
+  assert.deepEqual(r.events, []);
+  assert.ok(r.submit([user("another prompt")]).admitted.ok);
+  await tick();
+  assert.equal(r.processes.length, 2);
+});
+
+it("fails a full parallel call window before it sends any tools", async () => {
+  const r = rig({ maxHeldCalls: 1 });
+  const { peer, res } = await begin(r);
+  const first = peer.call();
+  assert.ok(first.held.ok);
+  assert.deepEqual(peer.call().held, err("too_many_tool_calls"));
+  r.advance(10);
+  assert.deepEqual(first.answers, []);
+  assert.deepEqual(res.uses, []);
+  assert.deepEqual(res.failures, ["too_many_tool_calls"]);
+  assert.deepEqual(peer.operations, ["cancel", "stop"]);
+});
+
+it("enforces the silence limit and shuts down without accepting new work", async () => {
+  const r = rig();
+  const { peer, res } = await begin(r);
+  r.advance(199);
+  peer.ctx.onUpdate({ sessionUpdate: "plan" });
+  r.advance(199);
+  assert.deepEqual(res.failures, []);
+  r.advance(1);
+  assert.deepEqual(res.failures, ["stream_idle"]);
+  await r.manager.close();
+  assert.deepEqual(r.submit([user("after close")]).admitted, err("relay_shutting_down"));
+});
+
+it("stops the process and ends normally when output crosses the token cap", async () => {
+  const r = rig();
+  const res = r.submit([user("short reply")], { max_tokens: 2 });
+  await tick();
+  const peer = r.process();
+  peer.updateText("ééééé");
+  assert.deepEqual(res.deltas, ["éééé"]);
+  assert.deepEqual(res.ends, ["max_tokens"]);
+  assert.deepEqual(res.failures, []);
+  assert.deepEqual(peer.operations, ["cancel", "stop"]);
+});
+
+it("ends with max_tokens when reported output exceeds max_tokens", async () => {
+  const r = rig();
+  const res = r.submit([user("report usage")], { max_tokens: 100 });
+  assert.ok(res.admitted.ok);
+  await tick();
+  const peer = r.process();
+
+  peer.ctx.onUpdate({ sessionUpdate: "usage_update", usage: { inputTokens: 1, outputTokens: 100 } });
+  assert.deepEqual(res.ends, []);
+  peer.ctx.onUpdate({ sessionUpdate: "usage_update", usage: { inputTokens: 1, outputTokens: 101 } });
+
+  assert.deepEqual(res.ends, ["max_tokens"]);
+  assert.deepEqual(res.failures, []);
+  assert.deepEqual(peer.operations, ["cancel", "stop"]);
+});
+
+it("stops when the text buffer exceeds 64 KiB during a held call", async () => {
+  const r = rig();
+  const h = await holdTwo(r);
+
+  h.peer.updateText("é".repeat(32_768));
+  assert.deepEqual(h.peer.operations, []);
+  h.peer.updateText("x");
+
+  assert.deepEqual(r.events, ["acp_protocol"]);
+  assert.deepEqual(h.peer.operations, ["cancel", "stop"]);
+});
+
+it("stops a held call when buffered text exceeds the remaining run output cap", async () => {
+  const r = rig({ maxRunOutputTokens: 3 });
+  const { peer, res, input } = await begin(r);
+  peer.updateText("12345678");
+  assert.ok(peer.call().held.ok);
+  r.advance(10);
+  await tick();
+  const id = res.uses[0]?.id;
+  assert.ok(id);
+
+  peer.updateText("abcd");
+  assert.deepEqual(peer.operations, []);
+  peer.updateText("e");
+
+  assert.deepEqual(peer.operations, ["cancel", "stop"]);
+  assert.deepEqual(r.submit([...input, assistant([{ type: "text", text: "12345678" }, ...res.uses]),
+    user([result(id)])]).admitted, err("result_not_used"));
+});
+
+it("gives the reply after a tool result only the remaining run output", async () => {
+  const r = rig({ maxRunOutputTokens: 3 });
+  const { peer, res, input } = await begin(r);
+  peer.updateText("12345678");
+  assert.ok(peer.call().held.ok);
+  r.advance(10);
+  await tick();
+  const id = res.uses[0]?.id;
+  assert.ok(id);
+  const next = r.submit([...input, assistant([{ type: "text", text: "12345678" }, ...res.uses]), user([result(id)])]);
+  assert.ok(next.admitted.ok);
+  await tick();
+
+  peer.updateText("abcdefgh");
+
+  assert.deepEqual(res.deltas, ["12345678"]);
+  assert.deepEqual(next.deltas, ["abcd"]);
+  assert.deepEqual(next.ends, ["max_tokens"]);
+});
+
+it("stops at the fifth distinct bridge call ID when maxHeldCalls is one", async () => {
+  const r = rig({ maxHeldCalls: 1 });
+  const { peer, res } = await begin(r);
+  const reportCall = (toolCallId: string) => peer.ctx.onUpdate({ sessionUpdate: "tool_call", toolCallId,
+    rawInput: { toolName: "mcp_ssabcdefghijklmnop_Read" } });
+
+  for (const id of ["one", "two", "three", "four"]) reportCall(id);
+  assert.deepEqual(peer.operations, []);
+  reportCall("five");
+
+  assert.deepEqual(res.failures, ["too_many_tool_calls"]);
+  assert.deepEqual(peer.operations, ["cancel", "stop"]);
+});
+
+it("rejects an unexpected cancelled stop reason", async () => {
+  const r = rig();
+  const { peer, res } = await begin(r);
+
+  peer.end("cancelled");
+  await tick();
+
+  assert.deepEqual(res.failures, ["acp_protocol"]);
+  assert.deepEqual(res.ends, []);
+});
+
+it("does not offer tool permissions while a call is held", async () => {
+  const r = rig();
+  const { peer, res } = await begin(r);
+  assert.deepEqual(peer.ctx.permissionTools(), new Set(["Read"]));
+  assert.ok(peer.call().held.ok);
+  r.advance(10);
+  await tick();
+  assert.equal(res.uses.length, 1);
+
+  assert.equal(peer.ctx.permissionTools(), undefined);
+});
+
+it("stops at once and reports only correlated refusal evidence", async () => {
+  const r = rig();
+  const { peer, res } = await begin(r);
+  const notice = "Subswitch refused this agy tool (bridge ssabcdefghijklmnop).";
+  peer.ctx.onPermissionRejected("peer-call");
+  assert.deepEqual(peer.operations, ["cancel", "stop"]);
+  peer.ctx.onUpdate({ sessionUpdate: "tool_call_update", toolCallId: "other-call", status: "completed" });
+  peer.ctx.onUpdate({ sessionUpdate: "tool_call_update", toolCallId: "peer-call", status: "failed", rawOutput: notice });
+  await tick();
+  assert.deepEqual(res.failures, ["builtin_tool_blocked"]);
+  assert.deepEqual(r.events, ["builtin_tool_blocked", "refused_by_agy"]);
+});
+
+for (const kind of ["command", "unsandboxed", "read_url", "execute_url", "read", "write", "search_web", "generate_image",
+  "invoke_subagent", "schedule", "manage_task", "ask_question", "send_message", "mcp_other_Read", "other"]) {
+  it(`stops at the first ${kind} call and does not infer prevention from silence`, async () => {
+    const r = rig();
+    const { peer, res } = await begin(r);
+    peer.ctx.onUpdate({ sessionUpdate: "tool_call", toolCallId: "call", kind, rawInput: { toolName: kind } });
+    assert.deepEqual(peer.operations, ["cancel", "stop"]);
+    assert.deepEqual(res.failures, ["builtin_tool_blocked"]);
+    await tick();
+    assert.deepEqual(r.events, ["builtin_tool_blocked", "prevention_unknown"]);
+  });
+}
+
+it("reports prevention unknown when the refused call also completes", async () => {
+  const r = rig();
+  const { peer } = await begin(r);
+  peer.ctx.onUpdate({ sessionUpdate: "tool_call", toolCallId: "x", status: "failed",
+    rawOutput: "Subswitch refused this agy tool (bridge ssabcdefghijklmnop)." });
+  peer.ctx.onUpdate({ sessionUpdate: "tool_call_update", toolCallId: "x", status: "completed" });
+  await tick();
+  assert.deepEqual(r.events, ["builtin_tool_blocked", "prevention_unknown"]);
+});
+
+it("stops on a non-bridge call after a clean prompt end", async () => {
+  const r = rig();
+  const { peer } = await begin(r);
+  peer.end();
+  await tick();
+  peer.ctx.onUpdate({ sessionUpdate: "tool_call", toolCallId: "x", kind: "search_web" });
+  assert.deepEqual(peer.operations, ["stop"]);
+});
+
+it("records the difference between prompt usage snapshots on the same process", async () => {
+  const r = rig();
+  const { peer, input } = await begin(r);
+  peer.updateText("one");
+  peer.end("end_turn", { inputTokens: 50, outputTokens: 11 });
+  await tick();
+  assert.ok(r.submit([...input, assistant("one"), user("next")]).admitted.ok);
+  await tick();
+  peer.end("end_turn", { inputTokens: 60, outputTokens: 13 });
+  await tick();
+  assert.deepEqual(r.usage, [
+    { model: "neon", inputTokens: 50, outputTokens: 11, source: "acp", outcome: "end_turn" },
+    { model: "neon", inputTokens: 10, outputTokens: 2, source: "acp", outcome: "end_turn" },
+  ]);
+});
+
+it("records one estimated usage sample for an ACP prompt across a held reply", async () => {
+  const r = rig();
+  const h = await holdTwo(r);
+  assert.deepEqual(r.usage, []);
+  const next = r.submit([...h.input, assistant(h.res.uses), user(h.res.uses.map(({ id }) => result(id)))]);
+  assert.ok(next.admitted.ok);
+  h.peer.updateText("12345678");
+  h.peer.end();
+  await tick();
+  assert.equal(r.usage.length, 1);
+  assert.partialDeepStrictEqual(r.usage[0], { source: "estimate", outputTokens: 2, outcome: "end_turn" });
+});

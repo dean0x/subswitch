@@ -2,7 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { aliasesByProvider, loadConfig, providerConfigFor, type Config, type CredentialKindTable, type ProviderRuntimeConfig } from "../../src/config.js";
 import {
-  buildRedirectTable, createRedirectRuleResolver, fallbackVerdict, redirectSummary, RedirectSummarySchema, redirectVerdict,
+  buildRedirectTable, createRedirectRuleResolver, fallbackVerdict, isMeteredCredential, redirectSummary, RedirectSummarySchema, redirectVerdict,
   type RedirectTable,
 } from "../../src/model-redirect.js";
 import { buildRoutingTable, MODEL_REGISTRY, resolveModel, type ModelEntry } from "../../src/models.js";
@@ -278,6 +278,18 @@ describe("buildRedirectTable", () => {
     assert.match(result.error.join("\n"), /^modelRedirects\.claude-opus-5-5: target provider does not accept redirects$/);
   });
 
+  it("classifies an ACP CLI credential as unmetered", () => {
+    assert.equal(isMeteredCredential({ kind: "acp-cli", active: true, displayName: "Fixture CLI" }), false);
+  });
+
+  it("refuses a redirect to an active ACP CLI credential with or without metered opt-in", () => {
+    for (const optIn of [{}, { metered: true }]) {
+      const config = parsedConfig(load({ [source]: { target: "codex:sol", ...optIn } }));
+      const result = buildRedirectTable(config, () => ({ kind: "acp-cli", active: true, displayName: "Fixture CLI" }));
+      assert.deepEqual(result, { ok: false, error: [`modelRedirects.${source}: target provider does not accept redirects`] });
+    }
+  });
+
   it("lists a redirect to a removed route without a match even if its provider is active", () => {
     const target = "gemini:neon";
     const config = parsedConfig(load({ [source]: { target } }));
@@ -449,19 +461,22 @@ describe("primary redirect rules", () => {
     const cases: Record<keyof CredentialKindTable<boolean>, {
       readonly target: string;
       readonly refusal?: string;
+      readonly credential?: ProviderRuntimeConfig;
     }> = {
       "oauth-file": { target: "codex:sol" },
       "api-key": { target: "together:org/model" },
       "plan-key": { target: "zai:glm", refusal: "target does not support fallback" },
       "cli-signin": { target: "cursor:composer-2.5", refusal: "target does not support fallback" },
+      "acp-cli": { target: "codex:sol", refusal: "target does not support fallback",
+        credential: { kind: "acp-cli", displayName: "Fixture CLI", active: true } },
       removed: { target: "gemini:gemini-4-hydrogen-low", refusal: "target route was removed" },
       local: { target: localTarget },
     };
-    for (const [kind, { refusal, target }] of Object.entries(cases)) {
+    for (const [kind, { refusal, target, credential }] of Object.entries(cases)) {
       if (kind === "plan-key") continue;
       const config = parsedConfig(load(ruleFor({ target, metered: true })));
       const result = buildRedirectTable(config, id => {
-        const profile = providerConfigFor(config, id);
+        const profile = credential ?? providerConfigFor(config, id);
         assert.equal(profile.kind, kind, target);
         return { ...profile, active: true };
       });

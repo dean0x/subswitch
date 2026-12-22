@@ -72,6 +72,7 @@ const fixture = async (t: TestContext, content = "{}") => {
     readBack: async spec => { recordReadBack(spec); return key; },
     serviceConfigPath: () => undefined,
     validateConfig: config => vetConfig(config, { log() {} }).ok,
+    checkAgyVersion: async () => assert.fail("The Z.ai login must not check agy"),
     write: line => { lines.push(line); events.push("output"); },
   };
   const run = (changes: Partial<LoginDeps> = {}, accept = false) => {

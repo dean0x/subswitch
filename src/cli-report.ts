@@ -4,7 +4,7 @@ import {
   createRedirectRuleResolver, nonDefaultTriggers, redirectTargets,
   type PrimaryRedirect, type RedirectTable, type redirectSummary,
 } from "./model-redirect.js";
-import { MODEL_REGISTRY, routableModelCount, type ProviderId } from "./models.js";
+import { agyRouteReport, MODEL_REGISTRY, routableModelCount, type ProviderId } from "./models.js";
 
 import { ZAI_TERMS_NOTICE } from "./zai-constants.js";
 
@@ -20,6 +20,7 @@ const BANNER_HOST: CredentialKindTable<string> = {
     }
   },
   "cli-signin": () => "Cursor CLI",
+  "acp-cli": () => "agy CLI",
   local: () => "local",
 };
 
@@ -51,10 +52,14 @@ export const formatServeProviderBanner = (config: Config, id: ProviderId, ollama
     const keys = id === "gemini" ? config.ignoredGeminiKeys : undefined;
     return keys === undefined ? row : `${row}; ignored keys: ${keys.map(key => `providers.gemini.${key}`).join(", ")}`;
   }
-  const count = id === "cursor" ? cursorBannerCount(config.providers.cursor.allowPaidModels) : routableModelCount(MODEL_REGISTRY, id);
+  let count: number;
+  switch (id) {
+    case "agy": count = agyRouteReport(state.requestable).modelCount; break;
+    case "cursor": count = state.requestable ? cursorBannerCount(config.providers.cursor.allowPaidModels) : 0; break;
+    default: count = routableModelCount(MODEL_REGISTRY, id);
+  }
   // A metered redirect has its own line. This line reports the direct route.
-  return formatProviderBanner(id, id === "cursor" && !state.requestable ? 0 : count,
-    { ...credential, active: credential.active && state.requestable }, state.kind);
+  return formatProviderBanner(id, count, { ...credential, active: credential.active && state.requestable }, state.kind);
 };
 
 export const serveTermsNotice = (config: Config): string | undefined =>
@@ -90,10 +95,13 @@ export const formatRedirectRule = (entry: RedirectEntry): string => {
 export const formatRedirectBanner = (entry: RedirectEntry): string => `  redirect  ${formatRedirectRule(entry)}`;
 
 export const modelProviderRows = (destinations: readonly RoutingDestination[]) =>
-  destinations.map(({ id, displayName, routing }) => ({
-    id, displayName, routing,
-    ...(routing === "registry" && isRemovedProvider(id) ? { state: "removed" as const } : {}),
-  }));
+  destinations.map(destination => {
+    const { id, displayName, routing } = destination;
+    const row = { id, displayName, routing };
+    if (routing !== "registry") return row;
+    if (isRemovedProvider(id)) return { ...row, state: "removed" as const };
+    return id === "agy" ? { ...row, ...agyRouteReport(destination.active) } : row;
+  });
 
 export const modelRedirectRows = (config: Config) => {
   const resolve = createRedirectRuleResolver(id => providerConfigFor(config, id));

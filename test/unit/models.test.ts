@@ -46,6 +46,7 @@ const GEMINI_FAMILIES = new Map([
 const GEMINI_ID_SET: ReadonlySet<string> = new Set([...GEMINI_WIRE_IDS, ...GEMINI_FAMILIES.keys()]);
 function expectedProvider(id: string): string {
   if (/^zai:glm-5\.(?:4|3(?:-flash)?)$/.test(id)) return "zai";
+  if (id.startsWith("agy:") && GEMINI_ID_SET.has(id.slice(4))) return "agy";
   if (TOGETHER_IDS.has(id)) return "together";
   if (KIMI_ID_SET.has(id)) return "kimi";
   if (GEMINI_ID_SET.has(id)) return "gemini";
@@ -416,7 +417,7 @@ describe("Kimi registry entries", () => {
   };
 
   it("adds kimi after codex and together, so codex stays first", () => {
-    assert.deepEqual(PROVIDER_IDS, ["codex", "together", "kimi", "gemini", "cursor", "zai", "ollama"]);
+    assert.deepEqual(PROVIDER_IDS.slice(0, 3), ["codex", "together", "kimi"]);
   });
 
   it("routes each Kimi id to the Kimi leg by bare id and by the kimi: qualifier", () => {
@@ -519,7 +520,7 @@ describe("Astra registry", () => {
 
 describe("Gemini registry", () => {
   it("adds gemini after codex, together and kimi", () => {
-    assert.deepEqual(PROVIDER_IDS.slice(-4), ["gemini", "cursor", "zai", "ollama"]);
+    assert.deepEqual(PROVIDER_IDS.slice(0, 4), ["codex", "together", "kimi", "gemini"]);
   });
 
   it("does not let another provider claim a Gemini-qualified alias", () => {
@@ -550,6 +551,63 @@ describe("Gemini registry", () => {
         assert.deepEqual(resolveModel(table, name), { kind: "resolved", target });
       }
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// agy qualified model names
+// ---------------------------------------------------------------------------
+
+describe("agy qualified model names", () => {
+  it("selects the three tiers and the nine fixed-effort IDs only by qualifier", () => {
+    const { table } = buildRoutingTable(MODEL_REGISTRY, emptyAliases());
+    assert.equal(routableModelCount(MODEL_REGISTRY, "agy"), 12);
+    for (const id of GEMINI_ID_SET) {
+      assert.deepEqual(resolveModel(table, `agy:${id}`), { kind: "resolved", target: { provider: "agy", id } });
+      assert.partialDeepStrictEqual(resolveModel(table, id), { kind: "resolved", target: { provider: "gemini" } });
+    }
+    for (const [id, family] of GEMINI_FAMILIES) {
+      assert.deepEqual(resolveModel(table, `agy:${family}`), { kind: "resolved", target: { provider: "agy", id } });
+      assert.partialDeepStrictEqual(resolveModel(table, family), { kind: "resolved", target: { provider: "gemini" } });
+    }
+  });
+
+  it("refuses unlisted names even when they match another provider's exact ID or alias", () => {
+    const registry: readonly ModelEntry[] = [
+      ...MODEL_REGISTRY,
+      { id: "agy:helium", provider: "codex", gen: [1] },
+      { id: "fixture-only", family: "agy-bare", provider: "agy", gen: [1] },
+    ];
+    const { table } = buildRoutingTable(registry, { ...emptyAliases(),
+      codex: { "agy:fake": "gpt-6.2-sol", "agy:neon": "gpt-6.2-sol" },
+      agy: { custom: "gemini-4-neon" },
+    });
+    for (const name of ["agy:", "agy:helium", "agy:gemini-3.6-flash-medium", "agy:gemini-4-neon-low",
+      "agy:gpt-6.2-sol", "agy:fake", "agy:custom", "agy:fixture-only", "agy:constructor"]) {
+      assert.deepEqual(resolveModel(table, name), { kind: "invalid_qualified", provider: "agy" }, name);
+    }
+    assert.deepEqual(resolveModel(table, "agy:neon"), {
+      kind: "resolved", target: { provider: "agy", id: "gemini-4-neon" },
+    });
+    for (const name of ["custom", "fixture-only", "agy-bare"]) {
+      assert.deepEqual(resolveModel(table, name), { kind: "unresolved" }, name);
+    }
+  });
+
+  it("returns a fixed invalid qualifier reply with no retry", () => {
+    assert.partialDeepStrictEqual(invalidQualifiedModelError("agy:helium", "agy"), {
+      status: 400, type: "invalid_request_error", headers: { "x-should-retry": "false" },
+      text: "The agy: qualifier must name a listed agy model ID.",
+    });
+  });
+
+  it("keeps Gemini aliases off agy report rows with the same canonical ID", () => {
+    const aliases = { ...emptyAliases(), gemini: { legacy: "gemini-4-neon" } };
+    const rows = buildModelRows(MODEL_REGISTRY, aliases).filter(row => row.provider === "agy");
+    assert.equal(rows.length, 12);
+    assert.deepEqual(rows.flatMap(row => row.aliases), []);
+    const names = buildAliasRows(MODEL_REGISTRY, aliases).filter(row => row.provider === "agy").map(row => row.canonical);
+    assert.deepEqual(new Set(names), new Set([...GEMINI_ID_SET].map(id => `agy:${id}`)));
   });
 });
 
@@ -875,7 +933,8 @@ describe("buildAliasRows and buildModelRows — parity", () => {
   it("buildModelRows includes provider field for all entries", () => {
     const rows = buildModelRows(MODEL_REGISTRY, emptyAliases());
     for (const row of rows) {
-      assert.equal(row.provider, expectedProvider(row.provider === "zai" ? `zai:${row.id}` : row.id), row.id);
+      const name = row.provider === "zai" || row.provider === "agy" ? `${row.provider}:${row.id}` : row.id;
+      assert.equal(row.provider, expectedProvider(name), row.id);
       assert.equal(row.source, "registry");
     }
     assert.equal(rows.filter((row) => row.provider === "together").length, TOGETHER_CATALOG.length);

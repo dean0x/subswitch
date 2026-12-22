@@ -62,13 +62,14 @@ for (const enabled of [false, true]) {
     await writeFile(binaryPath, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
     await symlink(binaryPath, join(pathDir, "agent"));
     await configure({ providers: {
-      codex: { authFile: codex }, kimi: { authFile: kimi }, ...(enabled ? { cursor: { binaryPath } } : {}),
+      codex: { authFile: codex }, kimi: { authFile: kimi }, ...(enabled ? { cursor: { binaryPath }, agy: {} } : {}),
     } });
     const result = await runCliChild(folders, args, { ...opts, recordFsUnder: marker, env: { ...opts.env, PATH: pathDir } });
     assert.deepEqual(report(result).providers, [
       row("codex", true, "signed_in", null, true), row("together", false, "not_checked"),
       row("kimi", true, "signed_in", new Date(expires_at * 1000).toISOString(), true), row("gemini", false, "removed"), row("cursor", enabled, "signed_in"),
-      row("zai", false, "not_checked"), row("ollama", true, "signed_out"),
+      row("zai", false, "not_checked"),
+      row("agy", enabled, "not_checked"), row("ollama", true, "signed_out"),
     ]);
     const calls = await readExecLog(folders);
     const login = join(folders.home, "Library", "Keychains", "login.keychain-db");
@@ -105,7 +106,8 @@ it("reads the default Kimi record with no provider blocks and makes no Keychain 
   assert.deepEqual(await storeState(), before, "The report must leave the Kimi store unchanged");
   assert.deepEqual(report(result).providers, [row("codex", true, "signed_out"), row("together", false, "not_checked"),
     row("kimi", false, "signed_in", new Date(expires_at * 1000).toISOString(), true),
-    row("gemini", false, "removed"), row("cursor", false, "unknown"), row("zai", false, "not_checked"), row("ollama", true, "signed_out")]);
+    row("gemini", false, "removed"), row("cursor", false, "unknown"), row("zai", false, "not_checked"),
+    row("agy", false, "not_checked"), row("ollama", true, "signed_out")]);
   const calls = await readExecLog(folders);
   assert.ok(calls.includes(`fs/promises.open ${path}`), "Record the Kimi read");
   assert.ok(!calls.some(line => /^(network|execFile) /.test(line) || line.includes(".mkdir") || line.includes("/oauth/")));

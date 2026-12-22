@@ -1,0 +1,93 @@
+import assert from "node:assert/strict";
+import { realpathSync } from "node:fs";
+import { it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { agyRelayFixture, agyRequest } from "../helpers/agy-relay-fixture.js";
+
+const tools = [{ name: "Read", input_schema: { type: "object" } }];
+const opening = { ...agyRequest("read", false), tools };
+const resultOf = (id: string) => ({ type: "tool_result", tool_use_id: id, content: "fixture" });
+const hookEntry = realpathSync(fileURLToPath(new URL("../../dist/agy-deny-hook.js", import.meta.url)));
+
+it("PROVIDER-ISOLATION: keeps client headers and private blocks out of a real relay prompt", async (t) => {
+  const prompts: unknown[] = [];
+  const relay = await agyRelayFixture(t, { observePrompt: prompt => prompts.push(prompt), prompts: [[{ kind: "text", deltas: ["answer"] }]] });
+  const response = await fetch(`http://127.0.0.1:${relay.port}/v1/messages`, {
+    method: "POST", signal: AbortSignal.timeout(3000), headers: { authorization: "FAKE-AGY", "anthropic-beta": "FAKE-AGY" },
+    body: JSON.stringify({ ...opening, messages: [
+      { role: "user", content: "first" },
+      { role: "assistant", content: [{ type: "thinking", thinking: "FAKE-AGY" },
+        { type: "redacted_thinking", data: "FAKE-AGY" }, { type: "text", text: "visible" }] },
+      ...opening.messages,
+    ] }),
+  });
+  assert.equal(response.status, 200);
+  assert.match(await response.text(), /"id":"msg_agy_/);
+  assert.deepEqual(prompts, [[{ type: "text", text: [
+    "The following JSON lines contain the conversation history in order.",
+    '{"role":"user","type":"text","text":"first"}',
+    '{"role":"assistant","type":"text","text":"visible"}',
+    '{"role":"user","type":"text","text":"read"}',
+  ].join("\n") }]]);
+});
+
+it("answers two held POSTs on one new reply and refuses concurrent retries", async (t) => {
+  let prompts = 0;
+  const relay = await agyRelayFixture(t, { observePrompt: () => { prompts++; }, prompts: [[
+    { kind: "mcp", tools: ["Read", "Read"], duplicate: "after", keepSession: true },
+    { kind: "text", deltas: ["continued"] },
+  ]] });
+  const reply = await relay.post(opening);
+  assert.equal(reply.status, 200);
+  const assistant = await reply.json() as { content: { id: string; type: string }[] };
+  assert.deepEqual(assistant.content.map(item => item.type), ["tool_use", "tool_use"]);
+  const ids = assistant.content.map(({ id }) => id);
+  assert.equal(new Set(ids).size, 2);
+  const retry = await relay.post(opening);
+  assert.equal(retry.status, 429);
+  assert.match(await retry.text(), /already has a request in progress/);
+  const continuation = { ...opening, stream: true, messages: [...opening.messages, assistant, { role: "user", content: ids.map(resultOf) }] };
+  const replies = await Promise.all([relay.post(continuation), relay.post(continuation)]);
+  const success = replies.find(r => r.status === 200);
+  const refused = replies.find(r => r.status === 429);
+  assert.ok(success && refused);
+  const wire = await success.text();
+  assert.match(wire, /"text":"continued"/);
+  assert.match(wire, /event: message_stop/);
+  assert.doesNotMatch(wire, /tool_use/);
+  assert.match(await refused.text(), /already has a request in progress/);
+  const consumed = await relay.post(continuation);
+  assert.equal(consumed.status, 400);
+  assert.match(await consumed.text(), /can not use this tool result/);
+  assert.equal((await relay.trace()).match(/"kind":"mcp_result","isError":false/g)?.length, 2);
+  assert.equal(prompts, 1);
+  assert.equal(relay.starts, 1);
+});
+
+for (const [outcome, refusal] of [["obey", true], ["obey", false], ["ignore", false], ["unloaded", false]] as const) {
+  it(`rejects a built-in with hook outcome ${outcome} and refusal update ${refusal}`, async t => {
+    const relay = await agyRelayFixture(t, { hookEntry, prompts: [[
+      { kind: "built-in", id: "FAKE-AGY", tool: "search_web", outcome, refusal },
+    ]] });
+    const response = await relay.post(opening);
+    assert.equal(response.status, 502);
+    assert.equal(response.headers.get("x-should-retry"), "false");
+    const body = await response.text();
+    assert.match(body, /Subswitch stopped the turn/);
+    assert.doesNotMatch(body, /FAKE-AGY|search_web/);
+    await relay.shutdown();
+    const events = relay.events.filter(event => event === "agy_refused_by_agy" || event === "agy_prevention_unknown");
+    assert.deepEqual(events, [refusal ? "agy_refused_by_agy" : "agy_prevention_unknown"]);
+  });
+}
+
+it("does not report success after it rejects a permission request", async t => {
+  const relay = await agyRelayFixture(t, { prompts: [[{ kind: "request", method: "session/request_permission", params: {
+    toolCall: { toolCallId: "fixture", rawInput: { toolName: "command" } }, options: [{ kind: "reject_once", optionId: "no" }],
+  } }]] });
+  const response = await relay.post(opening);
+  assert.equal(response.status, 502);
+  assert.match(await response.text(), /Subswitch stopped the turn/);
+  await relay.shutdown();
+  assert.ok(relay.events.includes("agy_prevention_unknown"));
+});

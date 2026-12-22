@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { IncomingMessage, ServerResponse } from "node:http";
 import { Socket } from "node:net";
 import { runDoctor } from "../../src/doctor.js";
-import { createProxyServer } from "../../src/server.js";
+import { createProxyServer, vetConfig } from "../../src/server.js";
 import { GEMINI_ROUTE_REMOVED_TEXT } from "../../src/provider-opt-in.js";
 import { buildTestDeps, refusingProviderDeps } from "../helpers/server-deps.js";
 import {
@@ -37,8 +37,8 @@ const loadZai = (zai: Record<string, unknown>) => loadConfig({
   configPath: "fixture", env: {}, readFile: () => JSON.stringify({ providers: { zai } }),
 });
 
-it("requires an explicit block for Together and Z.ai", () => {
-  assert.deepEqual(PROVIDER_ADMISSION, { codex: "auto", together: "opt-in", kimi: "auto", gemini: "removed", cursor: "auto", zai: "opt-in", ollama: "auto" });
+it("requires an explicit block for Together, Z.ai and agy", () => {
+  assert.deepEqual(PROVIDER_ADMISSION, { codex: "auto", together: "opt-in", kimi: "auto", gemini: "removed", cursor: "auto", zai: "opt-in", agy: "opt-in", ollama: "auto" });
   const loaded = loadZai({});
   assert.ok(loaded.ok);
   const { config } = loaded.value;
@@ -79,7 +79,7 @@ it("separates direct request eligibility from the configured auth state", () => 
   assert.ok(loaded.ok);
   const { config } = loaded.value;
 
-  assert.deepEqual(PROVIDER_IDS.map(id => directRequestable(config, id)), [true, false, false, false, true, false, true]);
+  assert.deepEqual(PROVIDER_IDS.map(id => directRequestable(config, id)), [true, false, false, false, true, false, false, true]);
   const together = providerConfigFor(config, "together");
   assert.ok(together.kind === "api-key" && together.active);
   assert.equal(together.keySpec, PROVIDER_KEY_SPECS.together);
@@ -91,6 +91,7 @@ it("dispatches a removed credential to its own arm", () => {
     "api-key": () => "key",
     "plan-key": () => "plan",
     "cli-signin": () => "cli",
+    "acp-cli": () => "acp",
     removed: () => "removed",
     local: () => "local",
   });
@@ -121,6 +122,105 @@ for (const id of ["kimi", "cursor"] as const) {
     assert.ok(loaded.error.message.includes(`providers.${id} not allowed in project configuration`));
   });
 }
+
+describe("agy opt-in", () => {
+  const loadAgy = (agy: unknown) => loadConfig({ configPath: "/fixture/config.json", env: {},
+    readFile: () => JSON.stringify({ providers: { agy } }) });
+  const limits = [
+    ["startTimeoutMs", 30_000, 120_000],
+    ["requestTimeoutMs", 600_000, 3_600_000],
+    ["streamIdleTimeoutMs", 300_000, 900_000],
+    ["holdTimeoutMs", 150_000, 170_000],
+    ["conversationIdleMs", 900_000, 3_600_000],
+    ["maxLiveProcesses", 4, 16],
+    ["maxActivePrompts", 4, 16],
+    ["maxConversations", 32, 256],
+    ["maxHeldCalls", 16, 64],
+    ["toolCallWindowMs", 150, 2_000],
+    ["maxPromptBytes", 4_194_304, 16_777_216],
+    ["maxRunOutputTokens", 32_000, 128_000],
+  ] as const;
+
+  for (const [key, fallback, max] of limits) {
+    it(`defaults ${key} to ${fallback} and accepts at most ${max}`, () => {
+      const defaults = loadAgy({});
+      assert.ok(defaults.ok);
+      assert.equal(Reflect.get(defaults.value.config.providers.agy, key), fallback);
+      const upper = loadAgy({ [key]: max });
+      assert.ok(upper.ok);
+      assert.equal(Reflect.get(upper.value.config.providers.agy, key), max);
+      for (const value of [max + 1, 0, -1, 1.5, "1"]) {
+        const invalid = loadAgy({ [key]: value });
+        assert.ok(!invalid.ok, `${key} must refuse ${value}`);
+        assert.match(invalid.error.message, new RegExp(`providers\\.agy\\.${key}:`));
+      }
+    });
+  }
+
+  it("passes only an absolute binary path without NUL to the ACP runtime config", () => {
+    const binaryPath = "/fixture/agy";
+    const loaded = loadAgy({ binaryPath });
+    assert.ok(loaded.ok);
+    assert.deepEqual(providerConfigFor(loaded.value.config, "agy"), {
+      kind: "acp-cli", active: true, displayName: "agy", binaryPath,
+    });
+    for (const path of ["agy", "~/agy", "/fixture/agy\0", ""]) {
+      const invalid = loadAgy({ binaryPath: path });
+      assert.ok(!invalid.ok);
+      assert.match(invalid.error.message, /providers\.agy\.binaryPath:.*absolute binary path without a null byte/);
+    }
+  });
+
+  for (const [redirect, message] of [
+    [{ target: "agy:neon" }, "target provider does not accept redirects"],
+    [{ primary: "anthropic", fallbacks: [{ target: "agy:neon" }] }, "target does not support fallback"],
+  ] as const) {
+    it(`refuses an active agy target: ${message}`, () => {
+      const loaded = loadConfig({ configPath: "/fixture/config.json", env: {}, readFile: () => JSON.stringify({
+        providers: { agy: {} }, modelRedirects: { "claude-opus-5-5": redirect },
+      }) });
+      assert.ok(loaded.ok);
+      const vetted = vetConfig(loaded.value.config, { log: () => {} });
+      assert.ok(!vetted.ok);
+      assert.ok(vetted.error.includes(message), vetted.error);
+    });
+  }
+  for (const [label, agy, state] of [
+    ["absent", undefined, "off"], ["empty", {}, "configured"],
+    ["enabled", { enabled: true }, "configured"], ["disabled", { enabled: false }, "off"],
+  ] as const) {
+    it(`sets admission to ${state} for an ${label} block`, () => {
+      const loaded = loadConfig({ configPath: "/fixture/config.json", env: {},
+        readFile: () => JSON.stringify({ providers: { agy } }) });
+      assert.ok(loaded.ok);
+      const { config } = loaded.value;
+      assert.deepEqual(providerState("agy", config.providers.agy), { kind: state, requestable: state === "configured" });
+      assert.deepEqual(providerConfigFor(config, "agy"), { kind: "acp-cli", displayName: "agy", active: state === "configured" });
+    });
+  }
+
+  for (const [label, agy] of [["empty", {}], ["null", null], ["disabled", { enabled: false }]] as const) {
+    it(`refuses the ${label} block in a project file`, () => {
+      const loaded = loadConfig({ cwd: "/project", globalConfigPath: "/user/config.json", env: {},
+        readFile: path => path === "/user/config.json" ? "{}" : JSON.stringify({ providers: { agy } }) });
+      assert.ok(!loaded.ok);
+      assert.match(loaded.error.message, /^providers\.agy not allowed in project configuration at /);
+    });
+  }
+
+  it("uses the configured agy hold deadline independently of the turn deadline", () => {
+    const loaded = loadAgy({ holdTimeoutMs: 160, requestTimeoutMs: 1200 });
+    assert.ok(loaded.ok);
+    assert.partialDeepStrictEqual(loaded.value.config.providers.agy, { holdTimeoutMs: 160, requestTimeoutMs: 1200 });
+  });
+
+  it("refuses unknown keys in a trusted agy block", () => {
+    const loaded = loadConfig({ configPath: "/fixture/config.json", env: {},
+      readFile: () => JSON.stringify({ providers: { agy: { extra: true } } }) });
+    assert.ok(!loaded.ok);
+    assert.match(loaded.error.message, /providers\.agy:.*Unrecognized key/);
+  });
+});
 
 it("TP-130: Together with no block stays off and reads no key on a direct route", async t => {
   const loaded = loadConfig({ globalConfigPath: false, readFile: missingFile, env: {} });
@@ -405,8 +505,8 @@ describe("authFallbacks config", () => {
     assert.deepEqual(result.value.config.authFallbackOrder, []);
   });
 
-  it("refuses known and unknown Z.ai fallback sources without echoing the source names", () => {
-    for (const name of ["zai:glm", "zai:private-fixture-name"]) {
+  it("refuses known and unknown Z.ai and agy fallback sources without echoing the source names", () => {
+    for (const name of ["zai:glm", "zai:private-fixture-name", "agy:neon", "agy:private-fixture-name"]) {
       const result = loadSelected({ terra: entry, [name]: entry });
       assert.deepEqual(result, { ok: false, error: { kind: "translate", reason: "schema",
         message: `invalid config: authFallbacks entry 2: this source can not be an auth fallback source (sources: ${selectedPath})`,

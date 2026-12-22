@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import {
-  resolveTrustedAppBundle, resolveTrustedAppCli, resolveTrustedExecutable, type AppBundleTrustFs,
+  resolveTrustedAppBundle, resolveTrustedAppCli, resolveTrustedExecutable, resolveTrustedFile, type AppBundleTrustFs,
 } from "../../src/binary-trust.js";
+import { resolveCliBinary, resolveCursorBinary } from "../../src/cursor-runner.js";
 import { err, ok } from "../../src/result.js";
 
 const appPaths = (parent: string) => {
@@ -214,4 +215,78 @@ it("refuses a foreign-owned app launcher", () => {
 it("refuses an app when its metadata cannot be read", () => {
   const fs = { ...fsWith(), readBundleExecutable: () => assert.fail("Read failed") };
   assert.deepEqual(resolveTrustedAppBundle(bundle, fs), refused);
+});
+
+const allowHomebrewCellar = { allowHomebrewCellar: true };
+const userDirectory: Entry = { ...directory, uid: 100 };
+const cellarDirectory: Entry = { ...userDirectory, gid: 80, mode: 0o40775 };
+const homebrewNode = (prefix: string) => {
+  const cellar = `${prefix}/Cellar`;
+  const formula = `${cellar}/node`;
+  const version = `${formula}/24.8.0`;
+  return { cellar, formula, version, bin: `${version}/bin`, node: `${version}/bin/node` };
+};
+const brew = homebrewNode("/opt/homebrew");
+const cellarFs = (overrides: Readonly<Record<string, Entry>> = {}, prefix = "/opt/homebrew") => {
+  const paths = homebrewNode(prefix);
+  return fsWith({
+    "/opt": directory, "/usr": directory, [prefix]: userDirectory, [paths.cellar]: cellarDirectory,
+    [paths.formula]: userDirectory, [paths.version]: userDirectory, [paths.bin]: userDirectory,
+    [paths.node]: { ...file, mode: 0o555 }, ...overrides,
+  });
+};
+
+for (const prefix of ["/opt/homebrew", "/usr/local"]) {
+  for (const uid of [100, 0]) {
+    it(`accepts the ${prefix} Cellar of UID ${uid} with the option on`, () => {
+      const { cellar, node } = homebrewNode(prefix);
+      const fs = cellarFs({ [cellar]: { ...cellarDirectory, uid } }, prefix);
+      assert.deepEqual(resolveTrustedExecutable(node, fs, allowHomebrewCellar), ok(node));
+    });
+  }
+}
+
+for (const [name, overrides] of Object.entries<Readonly<Record<string, Entry>>>({
+  "a Cellar with world write": { [brew.cellar]: { ...cellarDirectory, mode: 0o40777 } },
+  "a Cellar with a setgid bit": { [brew.cellar]: { ...cellarDirectory, mode: 0o42775 } },
+  "a Cellar of another group": { [brew.cellar]: { ...cellarDirectory, gid: 20 } },
+  "a Cellar of another owner": { [brew.cellar]: { ...cellarDirectory, uid: 101 } },
+  "a Cellar that is a link": { [brew.cellar]: { ...cellarDirectory, kind: "link" } },
+  "a shared-write Homebrew folder": { "/opt/homebrew": cellarDirectory },
+  "a shared-write formula folder": { [brew.formula]: cellarDirectory },
+  "a shared-write version folder": { [brew.version]: cellarDirectory },
+  "a shared-write bin folder": { [brew.bin]: cellarDirectory },
+  "a bin folder of another owner": { [brew.bin]: { ...userDirectory, uid: 101 } },
+  "a group-writable Node file": { [brew.node]: { ...file, gid: 80, mode: 0o775 } },
+  "a Node file of another owner": { [brew.node]: { ...file, uid: 101 } },
+})) {
+  it(`refuses ${name} with the Homebrew option on`, () => {
+    assert.deepEqual(resolveTrustedExecutable(brew.node, cellarFs(overrides), allowHomebrewCellar), refused);
+  });
+}
+
+it("refuses the Homebrew Cellar on another platform", () => {
+  const fs = { ...cellarFs(), platform: "linux" as const };
+  assert.deepEqual(resolveTrustedExecutable(brew.node, fs, allowHomebrewCellar), refused);
+});
+
+it("refuses a Cellar folder outside the two standard Homebrew locations", () => {
+  const { node } = homebrewNode("/opt/other");
+  assert.deepEqual(resolveTrustedExecutable(node, cellarFs({}, "/opt/other"), allowHomebrewCellar), refused);
+});
+
+it("keeps the Homebrew option separate from the Applications option", () => {
+  assert.deepEqual(resolveTrustedExecutable(cliLink, macFsWith(), allowHomebrewCellar), refused);
+  // Extra data in the app options has no effect.
+  const mixed = { ...allowMacApplications, ...allowHomebrewCellar };
+  assert.deepEqual(resolveTrustedAppCli(brew.node, cellarFs(), mixed), refused);
+});
+
+it("does not give the Homebrew option to the Cursor, Ollama or agy executable checks", () => {
+  const fs = cellarFs();
+  assert.deepEqual(resolveTrustedExecutable(brew.node, fs), refused);
+  assert.deepEqual(resolveTrustedFile(brew.node, fs), refused);
+  assert.deepEqual(resolveCursorBinary(brew.node, undefined, fs), err("binary_missing"));
+  assert.deepEqual(resolveCliBinary(brew.node, undefined, fs, ["agy"]), refused);
+  assert.deepEqual(resolveTrustedAppCli(brew.node, fs, allowMacApplications), refused);
 });

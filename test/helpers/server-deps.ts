@@ -38,7 +38,7 @@ const refusingOllamaDeps = (refused: string[]): ProviderDepsById["ollama"] => ad
   });
 };
 
-/** The default test deps refuse store access and local provider starts. */
+/** The default test deps record each store call or local provider start in `refused` and throw. */
 export const refusingProviderDeps = (refused: string[]) => ({
   codex: undefined,
   together: {
@@ -68,6 +68,12 @@ export const refusingProviderDeps = (refused: string[]) => ({
     prepare: async (_port: number) => {
       refused.push("cursor.prepare");
       throw new Error("Unexpected Cursor start: inject the Cursor deps");
+    },
+  },
+  agy: {
+    prepare: async () => {
+      refused.push("agy.prepare");
+      throw new Error("Unexpected agy start: inject the agy deps");
     },
   },
   ollama: refusingOllamaDeps(refused),

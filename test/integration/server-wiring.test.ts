@@ -17,6 +17,8 @@ import net from "node:net";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { loadConfig, type Config } from "../../src/config.js";
+import { GEMINI_TIERS } from "../../src/gemini-models.js";
+import { object } from "../../src/plain-object.js";
 import { createProxyServer, listenServer, liveCursorDeps } from "../../src/server.js";
 import { buildTestDeps } from "../helpers/server-deps.js";
 import { err, ok } from "../../src/result.js";
@@ -195,6 +197,41 @@ it("TP-122: auto Cursor stays idle at bind, on health, in diagnostics and on Cla
   // The preload refuses the separate Together Keychain probe and stubs TLS.
   const calls = await readExecLog(folders);
   assert.deepEqual(calls.filter(line => line !== "tls.connect" && line !== "execFile /usr/bin/security"), ["preload", "preload"]);
+});
+
+it("reports agy opt-in and tier models in health and models JSON without provider activity", async t => {
+  const ids = GEMINI_TIERS.flatMap(({ id, efforts }) => [id, ...Object.values(efforts)]).sort();
+  const folders = await cliChildFolders();
+  t.after(() => rm(folders.home, { recursive: true, force: true }));
+  for (const enabled of [false, true]) {
+    const input = { providers: { agy: { enabled } } };
+    const state = enabled ? "on" : "off";
+    const modelCount = enabled ? ids.length : 0;
+    const proxy = await startSubswitch(input, { providerDeps: { agy: {
+      prepare: async () => assert.fail("Health must not prepare agy"),
+    } } });
+    try {
+      const response = await fetch(`${proxy.url}/__subswitch/health`, { signal: t.signal });
+      assert.equal(response.status, 200);
+      const health = object(await response.json());
+      assert.ok(Array.isArray(health?.providers));
+      assert.deepEqual(health.providers.find((row: unknown) => object(row)?.id === "agy"), {
+        id: "agy", configured: enabled, state, modelCount,
+      });
+    } finally { await proxy.close(); }
+    await writeFile(folders.configFile, JSON.stringify(input));
+    const result = await runCliChild(folders, ["models", "--json"], { env: { PATH: folders.home } });
+    assert.equal(result.code, 0, result.stderr);
+    const catalog = object(JSON.parse(result.stdout));
+    assert.ok(Array.isArray(catalog?.providers) && Array.isArray(catalog.models));
+    assert.deepEqual(catalog.providers.find((row: unknown) => object(row)?.id === "agy"), {
+      id: "agy", displayName: "agy", routing: "registry", state, modelCount,
+    });
+    const agyRows = (catalog.models as unknown[]).map(object).filter(row => row?.provider === "agy");
+    assert.deepEqual(agyRows.map(row => row?.id).sort(), ids);
+    assert.ok(agyRows.every(row => row?.routable === enabled));
+  }
+  assert.deepEqual(await readExecLog(folders), ["preload", "preload"]);
 });
 
 it("TP-125: a configured Cursor sweeps its port once, at the first valid request", async t => {

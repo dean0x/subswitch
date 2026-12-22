@@ -202,6 +202,7 @@ const probes: Readonly<Record<ProviderId, Probe>> = {
   together: apiKeyProbe("together", true),
   zai: apiKeyProbe("zai", false),
   gemini: async () => signIn("removed"),
+  agy: async () => signIn("not_checked"),
   cursor: async (_config, deps, _enabled, { signal }) => {
     const [keychain, file] = await Promise.all([keychainPresence(deps, CURSOR_ITEM, signal), cursorFilePresence(deps, signal)]);
     if (keychain === "present" || file === "present") return signIn("signed_in");

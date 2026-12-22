@@ -115,6 +115,23 @@ it("uses the current Cursor choice for complete and over-window requests", async
   assert.ok(!events.includes("config_restart_required"));
 });
 
+for (const block of [undefined, { enabled: false }]) {
+  it(`uses the exact agy login hint when the block is ${block === undefined ? "absent" : "off"}`, async (t) => {
+    const relay = await startSubswitch({
+      providers: { agy: block }, hints: { notEnabled: "Ask about {id}." }, limits: { maxBufferedBodyBytes: 256 },
+    });
+    t.after(relay.close);
+    for (const path of ["/v1/messages", "/v1/messages/count_tokens"]) {
+      for (const content of ["Hello", "x".repeat(400)]) {
+        const response = await post(relay.url, path, "agy:neon", content);
+        assert.equal(response.status, 400);
+        assert.equal(await response.text(), errorBody("agy is not turned on. Run `subswitch login agy`."));
+      }
+    }
+    assert.deepEqual(relay.refusedStoreCalls, []);
+  });
+}
+
 const removedCases = [
   { model: "gemini:carbon", content: "Hello" },
   { model: "gemini-4-hydrogen-high", content: "Hello" },
@@ -140,7 +157,7 @@ for (const { model, content } of removedCases) {
     for (const path of ["/v1/messages", "/v1/messages/count_tokens"]) {
       const reply = await post(relay.url, path, model, content);
       assert.equal(reply.status, 400, path);
-      assert.equal(await reply.text(), errorBody("The Gemini route was removed. Subswitch no longer sends the agy sign-in."), path);
+      assert.equal(await reply.text(), errorBody("The Gemini route was removed. Subswitch no longer sends the agy sign-in. Use an agy: model with the agy route."), path);
     }
     assert.equal(upstream.requests.length, 0);
     assert.deepEqual(relay.refusedStoreCalls, []);

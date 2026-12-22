@@ -14,7 +14,7 @@ import { err, ok, type Result } from "../../src/result.js";
 
 /** Meter the raw forwarder's pipe and direct end(body) writes. Closing res cancels its upstream request. */
 export function boundClaudeReply(res: ServerResponse, signal: AbortSignal, refuse: (code: "reply_timeout" | "cost_cap") => void,
-  maxBytes: number, timeoutMs: number): void {
+  maxBytes: number, timeoutMs: number, observe?: (chunk: string | Uint8Array) => void): void {
   const write = res.write.bind(res);
   const end = res.end.bind(res);
   const abort = () => res.destroy();
@@ -29,7 +29,7 @@ export function boundClaudeReply(res: ServerResponse, signal: AbortSignal, refus
   const admit = (chunk: string | Uint8Array, encoding?: BufferEncoding): boolean => {
     if (res.destroyed) return false;
     bytes += typeof chunk === "string" ? Buffer.byteLength(chunk, encoding) : chunk.byteLength;
-    if (bytes <= maxBytes) return true;
+    if (bytes <= maxBytes) { observe?.(chunk); return true; }
     refuse("cost_cap");
     return false;
   };

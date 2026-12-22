@@ -5,6 +5,8 @@ import { homedir, tmpdir } from "node:os";
 import { mkdtemp, mkdir, writeFile, rm, realpath } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
+import type { AgyRunner } from "../../src/agy-runner.js";
+import { prepareAgyWorkspaces, type AgyWorkspaceFault } from "../../src/agy-workspace.js";
 import { listenServer } from "../../src/server.js";
 import {
   probeSubswitch,
@@ -224,6 +226,117 @@ const allPassIO = (lines: string[]) => ({
   listAgentFiles: async (): Promise<readonly string[]> => [],
   readTextFile: async (): Promise<string> => "",
 });
+
+type AgyLayoutFault = Extract<ReturnType<AgyRunner["checkLayout"]>, { ok: false }>["error"];
+type AgyVersionFault = Extract<Awaited<ReturnType<AgyRunner["checkVersion"]>>, { ok: false }>["error"];
+type AgyDoctorFault = { readonly layout?: AgyLayoutFault; readonly version?: AgyVersionFault; readonly workspace?: AgyWorkspaceFault["cause"] };
+
+const agyDoctor = (fault: AgyDoctorFault = {}) => {
+  const calls: string[] = [];
+  const binaryPath = "/fixture/bin/agy";
+  const install = { binaryPath, layout: "native" as const };
+  const workspace = { cwd: "/fixture/workspace", bridgeName: "ssaaaaaaaaaaaaaaaa", evidencePath: "/fixture/evidence" };
+  return { calls, binaryPath, deps: {
+    runner: {
+      checkLayout: () => { calls.push("layout"); return fault.layout ? err(fault.layout) : ok(install); },
+      checkVersion: async (cwd: string) => { calls.push(`version ${cwd}`); return fault.version
+        ? err(fault.version) : ok({ ...install, version: "1.6.1" }); },
+    },
+    prepareWorkspaces: async () => ok({
+      create: async () => { calls.push("create"); return ok(workspace); },
+      check: async () => { calls.push("check"); return fault.workspace
+        ? err({ code: "controls_unavailable", cause: fault.workspace } as const) : ok(undefined); },
+      remove: async () => { calls.push("remove"); return ok(undefined); },
+    }),
+  } };
+};
+
+it("reports the agy start checks without checking sign-in or claiming live proof", async () => {
+  const lines: string[] = [];
+  const { binaryPath, deps, calls } = agyDoctor();
+  const loaded = loadConfig({ configPath: "fixture", env: {}, readFile: () => JSON.stringify({ providers: { agy: {} } }) });
+  assert.ok(loaded.ok);
+  const { config, configuredProviders } = loaded.value;
+  const exit = await runDoctor(config, "fixture", true, { ...allPassIO(lines), agy: deps }, configuredProviders);
+  assert.equal(exit, 0);
+  assert.ok(lines.some(line => line.startsWith("  agy.binary:") && line.endsWith(JSON.stringify(binaryPath))));
+  const report = lines.join("\n");
+  assert.match(report, /^  agy layout:\s+native$/m);
+  assert.match(report, /^  agy version:\s+1\.6\.1$/m);
+  assert.match(report, /^  agy sign-in:\s+not checked$/m);
+  assert.match(report, /^  agy terms:\s+https:\/\/antigravity\.google\/terms$/m);
+  assert.match(report, /^  agy start self-check:\s+OK \(local checks only\)$/m);
+  assert.match(report, /prompts go to Google through agy/);
+  assert.deepEqual(lines.filter(line => /^\s*[A-G]\. /.test(line)).map(line => line.trim()), [
+    "A. Built-ins with a permission request: unknown",
+    "B. Built-ins without a permission request: unknown",
+    "C. Built-ins approved by user rules: unknown",
+    "D. Reads and writes in the workspace: unknown",
+    "E. Tools of user MCP servers: unknown",
+    "F. Relay bridge tools: unknown",
+    "G. Client-side ACP methods: unknown",
+  ]);
+  assert.deepEqual(calls, ["layout", "create", "check", "version /fixture/workspace", "remove"]);
+});
+
+const agyLayoutFaults = ["binary_missing", "launcher_unverified"] as const satisfies readonly AgyLayoutFault[];
+const agyWorkspaceFaults = ["hook_path_unsafe", "hook_format_unknown", "workspace_unsafe"] as const satisfies readonly AgyWorkspaceFault["cause"][];
+const agyVersionFaults = ["binary_missing", "launcher_unverified", "controls_unavailable", "version_unsupported", "start_failed",
+  "start_timeout", "relay_shutting_down"] as const satisfies readonly AgyVersionFault[];
+
+for (const { fault, stage, calls: expected, detail } of [
+  ...agyLayoutFaults.map(fault => ({ fault, stage: "layout", calls: ["layout"], detail: fault } as const)),
+  ...agyWorkspaceFaults.map(fault => ({ fault, stage: "workspace", calls: ["layout", "create", "check", "remove"],
+    detail: `controls_unavailable: ${fault}` } as const)),
+  ...agyVersionFaults.map(fault => ({ fault, stage: "version", calls: ["layout", "create", "check", "version /fixture/workspace", "remove"],
+    detail: fault } as const)),
+]) {
+  it(`reports the fixed agy ${stage} failure and stops the check: ${fault}`, async () => {
+    const lines: string[] = [];
+    const { deps, calls } = agyDoctor({ [stage]: fault });
+    const loaded = loadConfig({ configPath: "fixture", env: {}, readFile: () => '{"providers":{"agy":{}}}' });
+    assert.ok(loaded.ok);
+    const { config, configuredProviders } = loaded.value;
+    const exit = await runDoctor(config, "fixture", true, { ...allPassIO(lines), agy: deps }, configuredProviders);
+    assert.equal(exit, 1);
+    assert.match(lines.join("\n"), new RegExp(`^  agy start self-check:\\s+FAIL \\(${detail}:`, "m"));
+    assert.deepEqual(calls, expected);
+  });
+}
+
+it("reports the missing agy hook and does not check the version", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "subswitch-doctor-agy-"));
+  t.after(() => rm(dir, { recursive: true }));
+  const { deps, calls } = agyDoctor();
+  const loaded = loadConfig({ configPath: "fixture", env: {}, readFile: () => '{"providers":{"agy":{}}}' });
+  assert.ok(loaded.ok);
+  const { config, configuredProviders } = loaded.value;
+  const lines: string[] = [];
+  const agy = { ...deps, prepareWorkspaces: () => prepareAgyWorkspaces(dir, 12345, { entryPath: join(dir, "missing-hook.js") }) };
+  assert.equal(await runDoctor(config, "fixture", true, { ...allPassIO(lines), agy }, configuredProviders), 1);
+  assert.match(lines.join("\n"), /^  agy start self-check:\s+FAIL \([^\n]*hook_path_unsafe/m);
+  assert.deepEqual(calls, ["layout"]);
+});
+
+for (const [providers, enabled] of [[{}, false], [{ agy: { enabled: false } }, false], [{ agy: {} }, true]] as const) {
+  it(`reports an agy pin against the declared route: ${JSON.stringify(providers)}`, async () => {
+    const lines: string[] = [];
+    const { deps, calls } = agyDoctor();
+    const loaded = loadConfig({ configPath: "fixture", env: {}, readFile: () => JSON.stringify({ providers }) });
+    assert.ok(loaded.ok);
+    const { config, configuredProviders } = loaded.value;
+    const exit = await runDoctor(config, "fixture", true, { ...allPassIO(lines), agy: deps,
+      listAgentFiles: async () => ["/fixture/agent.md"], readTextFile: async () => "---\nmodel: agy:neon\n---\n",
+    }, configuredProviders);
+    assert.equal(exit, 0);
+    const output = lines.join("\n");
+    assert.equal(output.includes('model "agy:neon" resolves to "gemini-4-neon" but its provider is not configured'), !enabled);
+    if (!enabled) {
+      assert.match(output, /^  agy auth:\s+not turned on \(run `subswitch login agy`\)$/m);
+      assert.deepEqual(calls, []);
+    }
+  });
+}
 
 for (const mismatch of ["foreign spec", "wrong kind"] as const) {
   it(`fails a key table mismatch without a read (${mismatch})`, async (t) => {
@@ -906,7 +1019,7 @@ describe("runDoctor — agent model scan", () => {
 
     assert.deepEqual({ code, agentRows: lines.filter(line => line.startsWith("  agent model:")) }, {
       code: 1,
-      agentRows: ['  agent model:        FAIL "/project/.claude/agents/worker.md": model "neon". The Gemini route was removed. Subswitch no longer sends the agy sign-in.'],
+      agentRows: ['  agent model:        FAIL "/project/.claude/agents/worker.md": model "neon". The Gemini route was removed. Subswitch no longer sends the agy sign-in. Use an agy: model with the agy route.'],
     });
   });
 

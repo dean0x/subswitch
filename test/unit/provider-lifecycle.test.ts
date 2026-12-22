@@ -13,7 +13,8 @@ import type { OllamaRuntime } from "../../src/ollama-runtime.js";
 import type { ProviderHandler } from "../../src/provider-handler.js";
 import { createProviderLifecycle } from "../../src/provider-lifecycle.js";
 import { err, ok, type Result } from "../../src/result.js";
-import { createProxyServer, listenServer } from "../../src/server.js";
+import { createProxyServer, listenServer, liveAgyDoctorDeps } from "../../src/server.js";
+import { hookFileFs } from "../helpers/agy-hook-files.js";
 import { buildTestDeps, refusingProviderDeps } from "../helpers/server-deps.js";
 
 function value<T, E>(result: Result<T, E>): T {
@@ -34,7 +35,7 @@ function fixture(ollama?: Pick<OllamaRuntime, "apply" | "activate" | "close">) {
   const lifecycle = createProviderLifecycle(ownedPort => ({
     ownedPort,
     close: async () => { events.push("close Cursor"); },
-  }), ollama);
+  }), undefined, ollama);
   const together = { config: {}, deps: upstream, create: (): ProviderHandler => ({
     handleMessages: async () => undefined, handleCountTokens: () => {},
   }) };
@@ -120,7 +121,7 @@ it("keeps Cursor outside the cap and defers a replacement until a retired instan
 it("does not apply Ollama off on a deferred replacement", async () => {
   const runtime = value(refusingProviderDeps([]).ollama("127.0.0.1:20449"));
   const { lifecycle, spec, together } = fixture(runtime);
-  const replace = (revision: number, enabled: boolean) => lifecycle.replace({ kimi: spec(revision), together }, false,
+  const replace = (revision: number, enabled: boolean) => lifecycle.replace({ kimi: spec(revision), together }, false, false,
     { enabled, startTimeoutMs: 30_000 });
   const releases = Array.from({ length: 33 }, (_, revision) => value(replace(revision, true)).acquire());
   assert.equal(runtime.enabled, true);
@@ -140,6 +141,25 @@ function parsed(input: object): LoadConfigResult {
   assert.ok(result.ok);
   return result.value;
 }
+
+it("keeps an active agy relay workspace when doctor prepares its own", async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "agy-doctor-sweep-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const port = 43216;
+  const entryPath = join(home, "hook.mjs");
+  await writeFile(entryPath, "", { mode: 0o600 });
+  const live = join(home, "subswitch", "agy", String(port), "11111111-1111-4111-8111-111111111111");
+  await mkdir(live, { recursive: true, mode: 0o700 });
+  await writeFile(join(live, "fixture"), "active");
+  const doctor = liveAgyDoctorDeps(parsed({ port, providers: { agy: {} } }).config,
+    { home, entryPath, fileFs: hookFileFs, env: { XDG_CACHE_HOME: home } });
+  const workspaces = value(await doctor.prepareWorkspaces());
+  const check = value(await workspaces.create());
+  try {
+    assert.ok((await lstat(join(live, "fixture"))).isFile());
+    assert.notEqual(check.cwd, join(live, "cwd"));
+  } finally { await workspaces.remove(check); }
+});
 
 for (const pending of [false, true]) {
   it(`preserves Cursor workspaces when the sweep stops before a ${pending ? "pending" : "late"} start`, async (t) => {

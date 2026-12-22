@@ -189,6 +189,46 @@ Live mode refuses CI. It requires a terminal on stdin and stdout. Type the exact
 The command writes `report.json` in a new folder under the evidence root.
 No live run with a real Ollama server has taken place yet.
 
+## agy live-check gate
+
+Use an absolute path to a private, owner-only evidence folder that already exists.
+
+```sh
+npm run probe:agy -- --dry-run --evidence-root "$EVIDENCE_ROOT"
+```
+
+The dry run uses an in-memory ACP peer and MCP calls. It starts no provider or native client, reads no `agy` file or sign-in, and opens no socket.
+It writes a `report.json` with fixed outcomes in a new subfolder of the evidence folder.
+The dry run tests a simulated `search_web` refusal first. It then tests text, cancel and follow-up, and two parallel Reads.
+A simulated refusal is not live evidence.
+
+The live check has not run. It uses your real `agy` account and its quota.
+Build Subswitch first. Use a Node install that passes the route's local file checks.
+To start it, use `--live` in place of `--dry-run`.
+The complete plan needs five version checks. To permit them, add `--version-check-cap 5` after the evidence folder.
+Live mode refuses CI and requires a terminal and the exact typed consent phrase.
+Without this option, the complete plan exceeds the four-start cap and stops before any live work.
+The live caps are four ACP starts and five prompts, with one, one, two, and one prompt in the four runs.
+Each run has a 90 s limit and a 256 KiB reply limit. Each tool result has a 4 KiB limit.
+
+Each run gives Claude Code a private scratch home and an isolated folder with only its test files.
+The native `agy` process uses its usual home and sign-in.
+The relay accepts only the run's prompt, issued tool calls and exact bounded fixture results.
+
+1. The first run asks for one built-in `search_web` call for the word `test`. It offers no bridge tools.
+   The report records whether the hook ran, whether `agy` refused the call, and whether `agy` reported that the tool ran.
+   The check fails and stops if the hook leaves no record for an observed attempt or the tool runs.
+   To pass, the check needs a hook record and a refusal from `agy` for the same call.
+   If `agy` replies without an observed attempt, the result is `not_tested`. No later run starts.
+   Keep that report. Get new typed consent before you run the check again.
+2. The text run requires a text delta, a ping, a usage record and an MCP session.
+   The process must stay open until the check closes stdin. It must then exit cleanly within one second.
+3. The cancel run sends a stream interrupt after the first text delta. It then sends a follow-up on the same client.
+4. The two parallel Reads test the bridge round trip. The report compares the hook record count with the call count.
+   A missing count means the check did not reach the call check. A `null` count means it could not read the records.
+
+Two concurrent `agy` starts remain untested live. This check does not add a concurrent start.
+
 ## Cursor live check
 
 ```sh

@@ -16,6 +16,7 @@ import { actionControlPath, publishActionControl, readActionControlOwner, stageA
 import { err, ok, type Result } from "../../src/result.js";
 import { createProxyServer, listenServer } from "../../src/server.js";
 import { buildTestDeps } from "../helpers/server-deps.js";
+import { agyRelayFixture, agyRequest } from "../helpers/agy-relay-fixture.js";
 import { loadConfig } from "../../src/config.js";
 import { bounded, cli, deferred, freePort, get, handoverFixture, launch, scratchHome } from "../helpers/relay-handover-process.js";
 
@@ -476,6 +477,20 @@ for (const pending of [false, true]) {
     rig.childExit();
   });
 }
+
+it("keeps the overlapping agy workspace when handover starts before the first request", async (t) => {
+  const relay = await agyRelayFixture(t, { prompts: [[{ kind: "text", deltas: ["answer"] }]] });
+  const rig = fixture({ disableSweep: relay.disableSweep });
+  const workspace = join(relay.dir, "agy", String(relay.port), "11111111-1111-4111-8111-111111111111");
+  await mkdir(workspace, { mode: 0o700, recursive: true });
+  rig.parent.start();
+  try {
+    const reply = await relay.post(agyRequest("fixture", false));
+    assert.equal(reply.status, 200);
+    assert.match(await reply.text(), /answer/);
+    assert.ok((await lstat(workspace)).isDirectory());
+  } finally { rig.childExit(); }
+});
 
 function response(port: number, path: string, socket: ReturnType<typeof connect>): Promise<IncomingMessage> {
   return new Promise((resolve, reject) => {
