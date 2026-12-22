@@ -798,6 +798,16 @@ for (const [reply, message] of [[{ version: "0.40.22" }, /Update Ollama to 0\.40
   });
 }
 
+it("does not show the error text of a failed model list", async (t) => {
+  const fake = await doctorEndpoint(t, (req, res) => {
+    if (req.url === "/api/version") return res.end(JSON.stringify({ version: doctorVersion }));
+    return res.writeHead(500).end(JSON.stringify({ error: "secret fixture\u0001\u200b\u202e" }));
+  });
+  const out = await textDoctor({ ...noOllama, connect: createConnection, proveOwner: doctorOwner }, fake.address);
+  assert.match(out, /did not answer as Ollama/);
+  assert.doesNotMatch(out, /secret fixture|[\u0001\u200b\u202e]/);
+});
+
 describe("runDoctor — model redirects", () => {
   const source = "claude-opus-5-5";
   const codexRule = { [source]: { target: "codex:sol" } };

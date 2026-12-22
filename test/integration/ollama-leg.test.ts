@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
 import { estimateTokens } from "../../src/codex-request.js";
+import { loadConfig } from "../../src/config.js";
+import { inspectOllama } from "../../src/doctor-json.js";
 import { renderOllamaError, type OllamaErrorCode } from "../../src/ollama-errors.js";
 import { withOllamaConnection } from "../../src/ollama-http.js";
 import { createLsofRunner, createOllamaOwnerProver } from "../../src/ollama-owner.js";
@@ -15,6 +17,7 @@ import { err, ok } from "../../src/result.js";
 import type { LogFields } from "../../src/logger.js";
 import { homebrewOllama } from "../fixtures/ollama-homebrew.js";
 import { OLLAMA_DISCOVERY_VERSION, ollamaChatChunk, ollamaChatErrorReplies, ollamaShowReply, ollamaTagsRow } from "../fixtures/ollama-replies.js";
+import { doctorOwner, noOllama } from "../helpers/ollama-doctor.js";
 import { makeAccessToken, makeAuthFileContent, startFakeUpstream, startSubswitch, type RecordedRequest, type UpstreamHandler } from "./fake-upstreams.js";
 
 const MODEL = "ollama:gemma4";
@@ -26,6 +29,8 @@ const VERSION = "/api/version";
 const TAGS = "/api/tags";
 const SHOW = "/api/show";
 const PROOF = [VERSION, TAGS, SHOW];
+/** One control, one bidi and one format character. */
+const SPECIAL = "\u001b\u202e\u200d";
 const ROW = { ...ollamaTagsRow, name: CANONICAL, model: CANONICAL };
 const DONE = { ...ollamaChatChunk, model: CANONICAL, done: true, done_reason: "stop", prompt_eval_count: 17, eval_count: 3,
   message: { role: "assistant", content: "local answer" } };
@@ -60,8 +65,8 @@ interface RigOptions {
 async function start(t: TestContext, options: RigOptions = {}) {
   const logs: { event: string; fields: LogFields | undefined }[] = [];
   const anthropic = await startFakeUpstream(options.origin ?? ((_req, res) => res.end("unexpected Anthropic request")));
-  // Every test of this rig proves that no log event holds prompt or reply text.
-  t.after(() => assert.doesNotMatch(JSON.stringify(logs), /fixture prompt|local answer|private fixture/));
+  // Every test of this rig proves that no log event holds prompt, reply or server error text.
+  t.after(() => assert.doesNotMatch(JSON.stringify(logs), /fixture prompt|local answer|private fixture|\\u001b|[\u202e\u200d]/));
   let show: unknown = ollamaShowReply;
   let tags: readonly unknown[] = [ROW];
   let chat: UpstreamHandler = (_req, res) => res.writeHead(200, { "content-type": "application/x-ndjson" }).end(line(DONE));
@@ -359,7 +364,7 @@ for (const [label, tags, show, code] of [
   });
 }
 
-for (const [version, code] of [["0.40.22", "too_old"], ["fixture\u001b\u202e\u200d", "not_ollama"],
+for (const [version, code] of [["0.40.22", "too_old"], [`fixture${SPECIAL}`, "not_ollama"],
   ["0.40.26", "model_unverified"], ["0.40.24-rc1", "model_unverified"]] as const) {
   test(`refuses a version with verdict ${code}: ${JSON.stringify(version)}`, async t => {
     const rig = await start(t, { handle: (req, res) => {
@@ -401,7 +406,7 @@ test("uses only the proven runner pair to classify overflow and memory replies",
 
 test("uses fixed status replies, never hands off 401 and drops a removed model", async t => {
   const rig = await start(t, { config: { authFallbacks: { [MODEL]: { claudeModel: "sonnet" } } } });
-  const marker = "upstream fixture \u001b\u202e\u200d";
+  const marker = `private fixture ${SPECIAL}`;
   for (const [status, code, retry] of [[401, "request_refused"], [403, "request_refused"], [422, "request_refused"],
     [429, "busy", "200"], [503, "busy", "Wed, 21 Oct 2015 07:28:00 GMT"], [599, "server_error"],
     [404, "model_not_found"]] as const) {
@@ -424,6 +429,17 @@ test("uses the JSON reply handler once for a JSON 200", async t => {
 const START = { ...DONE, done: false, done_reason: undefined };
 const ndjson = (...chunks: unknown[]): UpstreamHandler => (_req, res) =>
   res.writeHead(200, { "content-type": "application/x-ndjson" }).end(chunks.map(line).join(""));
+
+test("keeps special characters in model names out of replies and logs", async t => {
+  const rig = await start(t);
+  const name = CANONICAL + SPECIAL;
+  await expectError(await rig.send(requestBody({ model: `ollama:${name}` })), "invalid_id");
+  rig.setTags([{ ...ROW, name, model: name }]);
+  await expectError(await rig.send(), "model_not_found");
+  rig.setTags([ROW]);
+  rig.setChat(ndjson({ ...DONE, model: name }));
+  await expectError(await rig.send(), "bad_reply");
+});
 
 test("presents the first line once and reports final usage in both modes", async t => {
   const rig = await start(t);
@@ -449,7 +465,7 @@ for (const mode of ["first", "stream", "aggregate"] as const) {
     test(`returns one ${code} in ${mode} and sends once`, async t => {
       const rig = await start(t);
       const invalid = code === "cloud_refused" ? { ...DONE, remote_host: "" } : code === "bad_reply" ?
-        { ...DONE, extra: "private fixture" } : { error: "private fixture" };
+        { ...DONE, extra: "private fixture" } : { error: `private fixture ${SPECIAL}` };
       const closed = event();
       rig.setChat((req, res) => {
         req.socket.once("close", closed.resolve);
@@ -463,7 +479,7 @@ for (const mode of ["first", "stream", "aggregate"] as const) {
         const text = await response.text();
         assert.equal(text.match(/^event: error$/gm)?.length, 1);
         assert.match(text, new RegExp(renderOllamaError(code, "after_headers").message.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
-        assert.doesNotMatch(text, /message_stop|private fixture/);
+        assert.doesNotMatch(text, /message_stop|private fixture|\\u001b|[\u001b\u202e\u200d]/);
       } else await expectError(response, code);
       await waitFor(closed.promise);
       assert.equal(rig.chats().length, 1);
@@ -842,7 +858,7 @@ test("refuses a remote alias even if it has the same digest as a local model", a
   assert.equal(rig.chats().length, 1);
 });
 
-test("uses the configured handler address instead of OLLAMA_HOST", async t => {
+test("uses the configured address instead of OLLAMA_HOST for chat, discovery and doctor", async t => {
   const different = await startFakeUpstream((_req, res) => res.writeHead(500).end());
   t.after(() => different.close());
   const previous = process.env["OLLAMA_HOST"];
@@ -854,8 +870,22 @@ test("uses the configured handler address instead of OLLAMA_HOST", async t => {
   const rig = await start(t);
   const reply = await rig.send();
   assert.equal(reply.status, 200, await reply.text());
-  assert.equal(different.connectionCount, 0);
   assert.deepEqual(rig.paths(), [...PROOF, SHOW, CHAT]);
+
+  const discovery = rig.runtime.apply(true);
+  assert.ok(discovery.ok);
+  await discovery.value.refresh();
+  assert.deepEqual(rig.paths().slice(5), [VERSION, TAGS]);
+
+  const address = new URL(rig.fake.url).host;
+  const loaded = loadConfig({ configPath: "fixture", globalConfigPath: false,
+    readFile: () => JSON.stringify({ providers: { ollama: { address } } }) });
+  assert.ok(loaded.ok);
+  const report = await inspectOllama(loaded.value.config.providers.ollama,
+    { ...noOllama, connect: createConnection, proveOwner: doctorOwner }, true);
+  assert.equal(report.kind, "live");
+  assert.deepEqual(rig.paths().slice(7), [VERSION, TAGS]);
+  assert.equal(different.connectionCount, 0);
 });
 
 test("does not store thinking from an incomplete tool turn", async t => {
