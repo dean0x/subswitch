@@ -6,6 +6,8 @@ import type { AgyToolUse } from "../../src/agy-history.js";
 import type { AgyMcpCall, AgyMcpToolResult } from "../../src/agy-mcp.js";
 import type { AnthropicMessage } from "../../src/anthropic-wire-types.js";
 import { err, ok } from "../../src/result.js";
+import { AGY_FIXED_LIMITS } from "../../src/agy-limits.js";
+import { CLIENT_TOOLS, clientTool, FOUND_TOOLS, searchResult } from "../fixtures/tool-search.js";
 
 const tools = [{ name: "Read", input_schema: { type: "object" } }];
 const user = (content: AnthropicMessage["content"]): AnthropicMessage => ({ role: "user", content });
@@ -76,10 +78,10 @@ const fakeProcess = (ctx: Parameters<AgyConversationDeps["start"]>[0], checkCont
     revoke: () => {},
     stop: async () => { operations.push("stop"); await afterStop?.(); },
   };
-  const call = (opts: { closeOnAnswer?: boolean } = {}) => {
+  const call = (opts: { closeOnAnswer?: boolean; name?: string } = {}) => {
     const answers: AgyMcpToolResult[] = [];
     let open = true;
-    const post: AgyMcpCall = { name: "Read", input: {}, session: sessionOwner, requestId: ++reqId, isOpen: () => open,
+    const post: AgyMcpCall = { name: opts.name ?? "Read", input: {}, session: sessionOwner, requestId: ++reqId, isOpen: () => open,
       answer: (item) => { if (!open || opts.closeOnAnswer === true) return false; open = false; answers.push(item); return true; } };
     const turn = ctx.currentTurn();
     assert.ok(turn);
@@ -1120,3 +1122,157 @@ it("records one estimated usage sample for an ACP prompt across a held reply", a
   assert.equal(r.usage.length, 1);
   assert.partialDeepStrictEqual(r.usage[0], { source: "estimate", outputTokens: 2, outcome: "end_turn" });
 });
+
+/** Hold one tool search. The history then needs only its result. */
+const holdSearch = async (r: ReturnType<typeof rig>) => {
+  const input = [user("find a tool")];
+  const res = r.submit(input, { tools: CLIENT_TOOLS });
+  assert.ok(res.admitted.ok);
+  await tick();
+  const peer = r.process();
+  const search = peer.call({ name: "ToolSearch" });
+  assert.ok(search.held.ok);
+  r.advance(10);
+  await tick();
+  const id = res.uses[0]?.id;
+  assert.ok(id);
+  return { peer, search, id, history: [...input, assistant(res.uses)] };
+};
+const SMALLEST = { maxConversations: 1, maxLiveProcesses: 1, maxActivePrompts: 1 };
+
+it("moves a held tool search to a new process with the full text, and keeps that process", async () => {
+  const r = rig(SMALLEST);
+  const h = await holdSearch(r);
+  const found = [...h.history, user([searchResult(h.id, "WebFetch")])];
+  const res = r.submit(found, { tools: FOUND_TOOLS });
+  assert.ok(res.admitted.ok);
+  assert.deepEqual(r.submit(found, { tools: FOUND_TOOLS }).admitted, err("conversation_busy"));
+  await tick();
+  await tick();
+  assert.deepEqual([h.search.answers, h.peer.operations, r.processes.length], [[], ["stop"], 2]);
+  const peer = r.process(1);
+  assert.deepEqual(peer.prompts, [["The following JSON lines contain the conversation history in order.",
+    '{"role":"user","type":"text","text":"find a tool"}',
+    `{"role":"assistant","type":"tool_use","id":"${h.id}","name":"ToolSearch","input":{}}`,
+    `{"role":"user","type":"tool_result","tool_use_id":"${h.id}","is_error":false,"content":[{"type":"text","text":"Tool found: WebFetch"}]}`].join("\n")]);
+  assert.deepEqual(peer.ctx.permissionTools(), new Set(["Read", "ToolSearch", "WebFetch"]));
+
+  const fetch = peer.call({ name: "WebFetch" });
+  assert.ok(fetch.held.ok);
+  r.advance(10);
+  await tick();
+  const fetched = [...found, assistant(res.uses), user([result(res.uses[0]?.id ?? "", "page")])];
+  const last = r.submit(fetched, { tools: FOUND_TOOLS });
+  assert.ok(last.admitted.ok);
+  await tick();
+  assert.equal(fetch.answers.length, 1);
+  peer.updateText("done");
+  peer.end();
+  await tick();
+  assert.deepEqual(last.ends, ["end_turn"]);
+  assert.ok(r.submit([...fetched, assistant("done"), user("next")], { tools: FOUND_TOOLS }).admitted.ok);
+  await tick();
+  assert.deepEqual([peer.prompts.length, peer.prompts[1], r.processes.length], [2, "next", 2]);
+});
+
+it("ends the old process also if the new process after a tool search does not start", async () => {
+  const order: string[] = [];
+  const r = rig(SMALLEST, [], async (index) => {
+    order.push(`start ${index}`);
+    if (index === 1) throw new Error("no start");
+  }, undefined, async (index) => { order.push(`stop ${index}`); });
+  const h = await holdSearch(r);
+  const found = [...h.history, user([searchResult(h.id, "WebFetch")])];
+  const res = r.submit(found, { tools: FOUND_TOOLS });
+  assert.ok(res.admitted.ok);
+  await tick();
+  await tick();
+  assert.deepEqual(order, ["start 0", "stop 0", "start 1"]);
+  assert.deepEqual([res.failures, h.peer.operations, h.search.answers], [["start_failed"], ["stop"], []]);
+  assert.deepEqual(r.submit(found, { tools: FOUND_TOOLS }).admitted, err("result_not_used"));
+  r.advance(AGY_FIXED_LIMITS.startRetryDelayMs);
+  const fresh = r.submit([user("a new conversation")], { tools: FOUND_TOOLS });
+  assert.ok(fresh.admitted.ok);
+});
+
+it("moves two held tool searches at the same time within the conversation cap", async () => {
+  const release = deferred<void>();
+  const r = rig({ maxConversations: 2, maxLiveProcesses: 2, maxActivePrompts: 2 }, [], undefined, undefined, () => release.promise);
+  const hold = async (index: number) => {
+    const input = [user(`find tool ${index}`)];
+    const res = r.submit(input, { tools: CLIENT_TOOLS });
+    assert.ok(res.admitted.ok);
+    await tick();
+    assert.ok(r.process(index).call({ name: "ToolSearch" }).held.ok);
+    r.advance(10);
+    await tick();
+    return [...input, assistant(res.uses), user([searchResult(res.uses[0]?.id ?? "", "WebFetch")])];
+  };
+  const requests = [await hold(0), await hold(1)];
+  assert.deepEqual(requests.map((messages) => r.submit(messages, { tools: FOUND_TOOLS }).admitted.ok), [true, true]);
+  assert.equal(r.submit([user("one more")], { tools: FOUND_TOOLS }).admitted.ok, false);
+  release.resolve();
+  await tick();
+  await tick();
+  assert.deepEqual([r.processes.length, r.process(2).prompts.length, r.process(3).prompts.length], [4, 1, 1]);
+});
+
+it("stops the held process if the full text after a tool search is over the prompt cap", async () => {
+  const r = rig({ ...SMALLEST, maxPromptBytes: 200 });
+  const h = await holdSearch(r);
+  assert.deepEqual(r.submit([...h.history, user([searchResult(h.id, "WebFetch")])], { tools: FOUND_TOOLS }).admitted, err("prompt_too_large"));
+  await tick();
+  assert.deepEqual([h.peer.operations, r.processes.length], [["cancel", "stop"], 1]);
+  assert.ok(r.submit([user("next")], { tools: CLIENT_TOOLS }).admitted.ok);
+});
+
+for (const label of ["a client disconnect", "a shutdown"] as const) {
+  it(`starts no new process after ${label} during the restart for a tool search`, async () => {
+    const release = deferred<void>();
+    const r = rig(SMALLEST, [], undefined, undefined, () => release.promise);
+    const h = await holdSearch(r);
+    const res = r.submit([...h.history, user([searchResult(h.id, "WebFetch")])], { tools: FOUND_TOOLS });
+    assert.ok(res.admitted.ok);
+    const closed = label === "a shutdown" ? r.manager.close() : res.disconnect();
+    release.resolve();
+    await closed;
+    await tick();
+    assert.deepEqual([h.peer.operations, h.search.answers, r.processes.length], [["stop"], [], 1]);
+  });
+}
+
+it("moves an idle conversation to a new process if the list grows only at a later prompt", async () => {
+  const r = rig(SMALLEST);
+  const h = await holdSearch(r);
+  const found = [...h.history, user([searchResult(h.id, "WebFetch")])];
+  const res = r.submit(found, { tools: CLIENT_TOOLS });
+  assert.ok(res.admitted.ok);
+  await tick();
+  assert.deepEqual(h.search.answers, [{ isError: false,
+    content: [{ type: "text", text: "Tool not available: WebFetch. It is not in the tool list." }] }]);
+  h.peer.updateText("found it");
+  h.peer.end();
+  await tick();
+  const later = r.submit([...found, assistant("found it"), user("next")], { tools: FOUND_TOOLS });
+  assert.ok(later.admitted.ok);
+  await tick();
+  await tick();
+  assert.deepEqual([h.peer.prompts.length, h.peer.operations, r.processes.length], [1, ["stop"], 2]);
+  assert.match(r.process(1).prompts[0] ?? "", /Tool found: WebFetch.*\n.*found it.*\n.*next/);
+});
+
+for (const [label, blocks, fields, code] of [
+  ["a new tool that no search found", (id: string) => [searchResult(id, "WebFetch")], { tools: [...FOUND_TOOLS, clientTool("Other")] }, "tool_list_changed"],
+  ["a removed tool", (id: string) => [searchResult(id, "WebFetch")], { tools: FOUND_TOOLS.slice(1) }, "tool_list_changed"],
+  ["a changed system text", (id: string) => [searchResult(id, "WebFetch")], { system: "different" }, "system_text_changed"],
+  ["an extra result", (id: string) => [searchResult(id, "WebFetch"), searchResult("toolu_other", "WebFetch")], {}, "tool_results_mismatch"],
+  ["a missing result", () => [searchResult("toolu_other", "WebFetch")], {}, "tool_results_mismatch"],
+] as const) {
+  it(`starts no new process after a tool search with ${label}`, async () => {
+    const r = rig();
+    const h = await holdSearch(r);
+    assert.deepEqual(r.submit([...h.history, user(blocks(h.id))], { tools: FOUND_TOOLS, ...fields }).admitted, err(code));
+    await tick();
+    assert.deepEqual([h.search.answers, h.peer.operations, r.processes.length], [[], ["cancel", "stop"], 1]);
+  });
+}

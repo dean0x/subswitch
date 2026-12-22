@@ -15,6 +15,7 @@ import { ollamaToolId as toolId, ollamaToolName as toolName, serializeOllamaTool
 import { object, ownValue, type ObjectValue } from "./plain-object.js";
 import type { OllamaFieldDropCode } from "./provider-events.js";
 import { err, ok, type Result } from "./result.js";
+import { readToolSearch, toolReferenceText } from "./tool-search.js";
 
 const QUALIFIER = "ollama:";
 const KEEP_ALIVE = "15m";
@@ -42,8 +43,8 @@ const choiceShape = z.strictObject({
   type: z.enum(["auto", "any", "tool", "none"]), name: toolName.optional(), disable_parallel_tool_use: z.boolean().optional(),
 });
 const thinkingShape = z.strictObject({ type: z.enum(["enabled", "adaptive", "disabled"]), budget_tokens: optionalValue,
-  // The client never sees the thinking of the model on this route, so both values have the same result.
-  display: z.enum(["updates", "omitted"]).optional() });
+  // The client never sees the thinking of the model on this route, so all values have the same result.
+  display: z.enum(["updates", "omitted", "summarized"]).optional() });
 const outputShape = z.strictObject({ effort: optionalValue });
 const textBlock = z.object({ type: z.literal("text"), text: z.string() });
 const imageSource = z.object({ type: z.literal("base64"), media_type: z.enum(["image/jpeg", "image/png", "image/gif", "image/webp"]),
@@ -109,8 +110,9 @@ const fieldUnsupported = () => err("field_unsupported" as const);
 const hasExtraKeys = (value: ObjectValue, fields: object): boolean => Object.keys(value).some((key) => !Object.hasOwn(fields, key));
 
 interface ParsedTool {
+  readonly name: string;
   readonly native: NativeTool;
-  readonly deferred: boolean;
+  readonly defer_loading: boolean;
 }
 
 function parseTools(values: readonly unknown[], byteLimit: number): Result<ParsedTool[], RequestFailure> {
@@ -123,19 +125,12 @@ function parseTools(values: readonly unknown[], byteLimit: number): Result<Parse
     if (hasExtraKeys(row, toolShape.shape) || ownValue(row, "strict") === true) return fieldUnsupported();
     const parsed = toolShape.safeParse(row);
     if (!parsed.success) return invalid();
-    const { name, description, input_schema: parameters, defer_loading: deferred = false } = parsed.data;
+    const { name, description, input_schema: parameters, defer_loading = false } = parsed.data;
     if (!serializeOllamaToolData(parameters, byteLimit).ok) return invalid();
-    tools.push({ deferred, native: { type: "function", function: { name, parameters, ...(description === undefined ? {} : { description }) } } });
+    tools.push({ name, defer_loading, native: { type: "function", function: { name, parameters, ...(description === undefined ? {} : { description }) } } });
   }
   return ok(tools);
 }
-
-/**
- * Offer a deferred tool only if a tool search in the history found it. The model can find each other one with a search.
- * Claude Code 2.1.355 also sends the deferred entry `DeferredToolPlaceholder`, which is not a tool. No search finds it.
- */
-const offeredTools = (tools: readonly ParsedTool[], found: ReadonlySet<string>): NativeTool[] =>
-  tools.flatMap(({ native, deferred }) => !deferred || found.has(native.function.name) ? [native] : []);
 
 function parseChoice(value: unknown): Result<boolean, RequestFailure> {
   if (value === undefined) return ok(false);
@@ -207,7 +202,7 @@ function parseImage(source: unknown): Result<string, RequestFailure> {
   return ok(data);
 }
 
-function resultContent(value: z.infer<typeof content>, foundTools: Set<string>): Result<string, RequestFailure> {
+function resultContent(value: z.infer<typeof content>, listed: ReadonlySet<string>): Result<string, RequestFailure> {
   if (typeof value === "string") return ok(value);
   const blocks: z.infer<typeof textBlock>[] = [];
   for (const item of value) {
@@ -219,8 +214,7 @@ function resultContent(value: z.infer<typeof content>, foundTools: Set<string>):
     } else if (ownValue(block, "type") === "tool_reference") {
       const reference = referenceShape.safeParse(item);
       if (!reference.success) return invalid();
-      foundTools.add(reference.data.tool_name);
-      blocks.push({ type: "text", text: `Tool found: ${reference.data.tool_name}` });
+      blocks.push({ type: "text", text: toolReferenceText(reference.data.tool_name, listed) });
     } else {
       const text = parseTextBlock(item);
       if (!text.ok) return text;
@@ -230,13 +224,13 @@ function resultContent(value: z.infer<typeof content>, foundTools: Set<string>):
   return ok(textOfBlocks(blocks));
 }
 
-function parseResult(block: ObjectValue, { pending, foundTools }: History): Result<NativeMessage, RequestFailure> {
+function parseResult(block: ObjectValue, { pending, listed }: History): Result<NativeMessage, RequestFailure> {
   const parsed = resultShape.safeParse(block);
   if (!parsed.success) return invalid();
   const { tool_use_id: id, content, is_error } = parsed.data;
   const name = pending.get(id);
   if (name === undefined) return invalid();
-  const text = resultContent(content, foundTools);
+  const text = resultContent(content, listed);
   if (!text.ok) return text;
   pending.delete(id);
   return ok({ role: "tool", tool_name: name, tool_call_id: id, content: toolResultText(text.value, is_error) });
@@ -245,7 +239,7 @@ function parseResult(block: ObjectValue, { pending, foundTools }: History): Resu
 interface History {
   readonly seen: Set<string>;
   readonly pending: Map<string, string>;
-  readonly foundTools: Set<string>;
+  readonly listed: ReadonlySet<string>;
   readonly messages: NativeMessage[];
 }
 
@@ -324,10 +318,10 @@ function mapTurn({ role, content }: z.infer<typeof messageShape>, history: Histo
 }
 
 function parseHistory(
-  values: readonly unknown[], system: string | undefined,
+  values: readonly unknown[], system: string | undefined, listed: ReadonlySet<string>,
 ): Result<History, RequestFailure> {
   const messages: NativeMessage[] = system === undefined ? [] : [{ role: "system", content: system }];
-  const history: History = { messages, seen: new Set(), pending: new Map(), foundTools: new Set() };
+  const history: History = { messages, seen: new Set(), pending: new Map(), listed };
   let hasTurn = false;
   for (const value of values) {
     const turn = messageShape.safeParse(value);
@@ -368,13 +362,14 @@ export function prepareOllamaRequest(value: unknown, body: Buffer, bodyWindow: n
   if (!tools.ok) return tools;
   const system = parseSystem(request.data.system);
   if (!system.ok) return system;
-  const history = parseHistory(request.data.messages, system.value);
+  const { offered, listed } = readToolSearch(tools.value, request.data.messages);
+  const history = parseHistory(request.data.messages, system.value, listed);
   if (!history.ok) return history;
   const { stream, max_tokens, temperature, top_p, top_k, stop_sequences } = request.data;
   return ok({
     messages: history.value.messages, priorToolIds: history.value.seen, canonicalName: name.value, mode: stream === true ? "stream" : "aggregate",
     inputTokens: estimateTokens(body), maxTokens: max_tokens, wantsThinking: hints.value.wantsThinking,
-    events: hints.value.events, tools: hints.value.noTools ? [] : offeredTools(tools.value, history.value.foundTools),
+    events: hints.value.events, tools: hints.value.noTools ? [] : offered.map(({ native }) => native),
     options: { ...(temperature === undefined ? {} : { temperature }), ...(top_p === undefined ? {} : { top_p }),
       ...(top_k === undefined ? {} : { top_k }), ...(stop_sequences === undefined ? {} : { stop: stop_sequences }) },
   });

@@ -8,7 +8,7 @@ import type { CursorProviderConfig } from "./config.js";
 import { CURSOR_KILL_GRACE_MS } from "./cursor-contract.js";
 import type { CursorConversations } from "./cursor-conversations.js";
 import { CURSOR_ERRORS, SIGN_IN_TEXT, type CursorErrorCode, type CursorReply } from "./cursor-errors.js";
-import { checkCursorConversationBudget, renderCursorPrompt, type CursorLegLimits, type PreparedCursorRequest } from "./cursor-handler.js";
+import { checkCursorConversationBudget, renderCursorHistory, renderCursorPrompt, type CursorLegLimits, type PreparedCursorRequest } from "./cursor-handler.js";
 import { cursorSystemDigest, cursorToolDigest, hashCursorHistory, matchCursorToolResults, newCursorChatTurn,
   splitCursorResume } from "./cursor-history.js";
 import type { createCursorMcpPreflight } from "./cursor-mcp-list.js";
@@ -187,6 +187,8 @@ const runTurn = async (options: Options, request: PreparedCursorRequest, io: Run
   const toolDigest = cursorToolDigest(tools);
   if (!toolDigest.ok) return fail(toolDigest.error);
   let lease: Lease | undefined;
+  /** The lease of a chat that this run continues. A new chat after a tool search only reads its lease. */
+  let resumed: Lease | undefined;
   let completion: Parameters<Lease["finish"]>[0] = { type: "not_started" };
   let fresh: WorkspaceDir | undefined;
   let queued: (() => void) | undefined;
@@ -196,17 +198,20 @@ const runTurn = async (options: Options, request: PreparedCursorRequest, io: Run
     if (opening === undefined) {
       const history = splitCursorResume(request.model, request.messages);
       if (!history.ok) return fail(history.error);
-      const acquired = conversations.acquire({ ...history.value, systemDigest, toolDigest: toolDigest.value });
+      const acquired = conversations.acquire({ ...history.value, systemDigest, toolDigest: toolDigest.value,
+        tools, found: request.found });
       if (!acquired.ok) return fail(acquired.error);
       lease = acquired.value;
+      resumed = lease.restart ? undefined : lease;
       const budget = checkCursorConversationBudget(lease.entry.tokenSum, provider.maxConversationTokens);
       if (!budget.ok) return budget;
     }
     const turn = lease === undefined ? matchCursorToolResults(opening ?? { role: "user", content: "" }, []) : ok(lease.turn);
     if (!turn.ok) return fail(turn.error);
     const late = lease?.entry.lateSiblingNames ?? [];
-    const prompt = renderCursorPrompt(late.length === 0 ? turn.value : { ...turn.value,
-      trailingText: [`Cursor sibling tools ${JSON.stringify(late)} did not run.`, ...turn.value.trailingText] });
+    const prompt = lease?.restart === true ? renderCursorHistory(request.messages, request.listed)
+      : renderCursorPrompt(late.length === 0 ? turn.value : { ...turn.value,
+        trailingText: [`Cursor sibling tools ${JSON.stringify(late)} did not run.`, ...turn.value.trailingText] }, request.listed);
     if (!prompt.ok) return prompt;
     const probe = options.probe?.checkPrompt(prompt.value.byteLength);
     if (probe?.ok === false) return fail(probe.error);
@@ -216,7 +221,7 @@ const runTurn = async (options: Options, request: PreparedCursorRequest, io: Run
     if (registry.closed) return fail("relay_shutting_down");
     if (!preflight.ok) return fail(preflight.error);
     if (signal.aborted) return fail("timeout");
-    let workspace = lease?.entry.workspace;
+    let workspace = resumed?.entry.workspace;
     if (workspace === undefined) {
       const made = await workspaces.create(registry);
       if (!made.ok) return fail(made.error);
@@ -244,9 +249,10 @@ const runTurn = async (options: Options, request: PreparedCursorRequest, io: Run
     if (!ticket.ok) return fail(ticket.error);
     queued = ticket.value;
     const started = runner.start({ kind: "run", workspace, model: request.model,
-      ...(lease === undefined ? {} : { resume: lease.entry.chatId }) });
+      ...(resumed === undefined ? {} : { resume: resumed.entry.chatId }) });
     if (!started.ok) return fail(started.error);
-    completion = { type: "partial" };
+    // The old chat stays usable until the new chat ends the turn. The client can send the same request again.
+    if (lease?.restart !== true) completion = { type: "partial" };
     const child = started.value;
     const frames: string[] = [], finalFrames: string[] = [];
     const stream = createCursorStream({ model: request.model, maxOutputTokens: request.maxOutputTokens,
@@ -254,7 +260,7 @@ const runTurn = async (options: Options, request: PreparedCursorRequest, io: Run
       stopOnBuiltinTool: options.probe?.stopOnBuiltinTool ?? false,
       ...(options.probe?.onToolRefusal === undefined ? {} : { onToolRefusal: options.probe.onToolRefusal }),
       ...(options.probe?.onStreamRefusal === undefined ? {} : { onStreamRefusal: options.probe.onStreamRefusal }),
-      ...(lease === undefined ? {} : { expectedChatId: lease.entry.chatId }),
+      ...(resumed === undefined ? {} : { expectedChatId: resumed.entry.chatId }),
       stop: () => child.killGroup(), holdFinalFrame: (frame) => finalFrames.push(frame) });
     let sample: CursorUsageSample = { ...estimate, model: request.model, source: "estimate", outcome: "error" };
     try {
@@ -264,7 +270,7 @@ const runTurn = async (options: Options, request: PreparedCursorRequest, io: Run
       if (registry.closed) return fail("relay_shutting_down");
       if (!run.ok) return fail(run.error);
       const { turn: reply, chatId } = run.value;
-      if (lease !== undefined && chatId !== lease.entry.chatId) return fail("run_failed");
+      if (resumed !== undefined && chatId !== resumed.entry.chatId) return fail("run_failed");
       const reported = resultCounts(reply);
       sample = { ...sample, ...reported, source: reported === undefined ? "estimate" : "result", outcome: reply.stopReason };
       const folded = aggregateFrames(run.value.frames, "cursor");
@@ -279,10 +285,15 @@ const runTurn = async (options: Options, request: PreparedCursorRequest, io: Run
         if (!history.ok) return fail(history.error);
         const progress = { history: history.value, pendingIds: reply.tools.map(({ id }) => id),
           lateSiblingNames: reply.lateSiblingNames, tokenSum: (lease?.entry.tokenSum ?? 0) + sumCursorUsage(sample) };
-        if (lease !== undefined) completion = { type: "full", ...progress };
-        else if (await conversations.insert({ ...progress, chatId, workspace, systemDigest, toolDigest: toolDigest.value })) {
-          registry.adoptWorkspace(workspace);
-          fresh = undefined;
+        if (resumed !== undefined) completion = { type: "full", ...progress };
+        else {
+          // The old chat gives its place in the map to the new chat.
+          await lease?.replace();
+          if (await conversations.insert({ ...progress, chatId, workspace, systemDigest, toolDigest: toolDigest.value,
+            toolNames: new Set(tools.map(({ name }) => name)) })) {
+            registry.adoptWorkspace(workspace);
+            fresh = undefined;
+          }
         }
       }
       return ok({ run: run.value, folded });

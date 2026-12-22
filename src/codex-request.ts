@@ -1,9 +1,10 @@
 import { type Result, ok, err } from "./result.js";
 import type { ProxyError } from "./errors.js";
 import type { ReasoningCache } from "./reasoning-cache.js";
-import type { AnthropicRequest, AnthropicMessage } from "./anthropic-wire-types.js";
+import type { AnthropicRequest, AnthropicMessage, AnthropicTool } from "./anthropic-wire-types.js";
 import { buildInstructions, textOfBlocks, toolResultText } from "./anthropic-parse.js";
 import { MODEL_REGISTRY, reasoningEffortsForModel } from "./models.js";
+import { readToolSearch, toolReferenceName, toolReferenceText } from "./tool-search.js";
 
 /**
  * Warnings are closed codes (never request content) so they can be logged
@@ -30,15 +31,18 @@ type Block = Record<string, unknown>;
 
 const asString = (value: unknown): string | undefined => (typeof value === "string" ? value : undefined);
 
-const flattenToolResultContent = (content: unknown, warnings: TranslateWarning[]): string => {
+const flattenToolResultContent = (content: unknown, { listed, warnings }: InputBuilder): string => {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
   const parts: string[] = [];
   for (const entry of content) {
     if (typeof entry !== "object" || entry === null) continue;
     const block = entry as Block;
+    const found = toolReferenceName(block);
     if (block["type"] === "text") {
       parts.push(asString(block["text"]) ?? "");
+    } else if (found !== undefined) {
+      parts.push(toolReferenceText(found, listed));
     } else {
       warnings.push(block["type"] === "image" ? "image_dropped" : "unsupported_block_dropped");
     }
@@ -50,6 +54,8 @@ interface InputBuilder {
   readonly items: Record<string, unknown>[];
   readonly warnings: TranslateWarning[];
   readonly injectedReasoningIds: Set<string>;
+  /** The names in the tool list of the client. */
+  readonly listed: ReadonlySet<string>;
 }
 
 const pushMessageItem = (builder: InputBuilder, role: "user" | "assistant", texts: string[]): void => {
@@ -79,7 +85,7 @@ const translateUserMessage = (builder: InputBuilder, message: AnthropicMessage):
         builder.items.push({
           type: "function_call_output",
           call_id: asString(block["tool_use_id"]) ?? "",
-          output: toolResultText(flattenToolResultContent(block["content"], builder.warnings), block["is_error"]),
+          output: toolResultText(flattenToolResultContent(block["content"], builder), block["is_error"]),
         });
         break;
       }
@@ -165,10 +171,9 @@ const translateAssistantMessage = (builder: InputBuilder, cache: ReasoningCache,
 };
 
 const translateTools = (
-  tools: AnthropicRequest["tools"],
+  tools: readonly AnthropicTool[],
   warnings: TranslateWarning[],
 ): Record<string, unknown>[] | undefined => {
-  if (tools === undefined || tools.length === 0) return undefined;
   const translated: Record<string, unknown>[] = [];
   for (const tool of tools) {
     if (tool.input_schema === undefined) {
@@ -247,7 +252,8 @@ export const translateRequest = (
   cache: ReasoningCache,
   conversationKey?: string,
 ): Result<TranslateOutcome, ProxyError> => {
-  const builder: InputBuilder = { items: [], warnings: [], injectedReasoningIds: new Set() };
+  const { offered, listed } = readToolSearch(request.tools ?? [], request.messages);
+  const builder: InputBuilder = { items: [], warnings: [], injectedReasoningIds: new Set(), listed };
 
   for (const message of request.messages) {
     if (message.role === "user") {
@@ -262,7 +268,7 @@ export const translateRequest = (
   }
 
   const instructions = buildInstructions(request.system);
-  const tools = translateTools(request.tools, builder.warnings);
+  const tools = translateTools(offered, builder.warnings);
   const toolChoice = translateToolChoice(request.tool_choice, builder.warnings);
   const effort = translateEffort(request.model, request.output_config, builder.warnings);
 
