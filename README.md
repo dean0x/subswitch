@@ -2417,6 +2417,7 @@ how the request was dispatched. Valid values:
 | `kimi:{endpoint}:{model}` | Kimi route, for example `kimi:messages:kimi-for-coding`. Direct requests can use auto mode. |
 | `cursor:{endpoint}:{model}` | Cursor route, for example `cursor:messages:composer-2.5`. Direct requests can use auto mode. |
 | `zai:{endpoint}:{model}` | Z.ai route, for example `zai:messages:glm-5.4`. Direct requests require opt-in. |
+| `agy:{endpoint}:{model}` | Antigravity route, for example `agy:messages:gemini-4-hydrogen`. Direct requests require opt-in. |
 | `ollama:{endpoint}:{model}` | Local Ollama route, for example `ollama:messages:gemma4:latest`. The label also applies if the route is off. |
 | `ollama:unread_model` | The model is unread, but the Ollama guard finds the prefix. The relay returns a local 400. |
 | `invalid_qualified` | Malformed ID after `together:`, `cursor:`, or `ollama:`, or an unsupported `zai:` or `agy:` name. The relay returns a local 400. |
