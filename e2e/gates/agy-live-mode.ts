@@ -96,8 +96,8 @@ function observeCalls(child: AgyProcess, byteCap: number, bridge: string | undef
     const name = agyToolName(call);
     const known = calls.get(id);
     if (known === undefined && calls.size >= MAX_OBSERVED_CALLS) { incomplete = true; return; }
-    // One ID is one call. A second call or a new name has no proof of its own.
-    if (known !== undefined && (call.sessionUpdate === "tool_call" || (name !== undefined && name !== known.name))) incomplete = true;
+    // One ID is one call. A second call or a new name has no proof of its own. A permission request repeats the call.
+    if (known !== undefined && ((toolUpdate && call.sessionUpdate === "tool_call") || (name !== undefined && name !== known.name))) incomplete = true;
     const seen = known ?? { name, outside: false, ended: false, refused: false, completed: false };
     calls.set(id, seen);
     // A later update can omit the name.

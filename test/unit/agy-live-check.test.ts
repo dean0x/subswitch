@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { IncomingMessage, ServerResponse } from "node:http";
 import { Socket } from "node:net";
+import { PassThrough } from "node:stream";
+import { finished } from "node:stream/promises";
 import { it } from "node:test";
 import {
   checkResults, createLedger, dryRun, LIVE_MODEL, livePhrase, plannedSpawns, planLive, preventionReport, runAgyGate,
@@ -8,6 +10,7 @@ import {
 import { cancelClient, controlRun, runLive } from "../../e2e/gates/agy-live-mode.js";
 import { agyAllowKey } from "../../src/agy-controls.js";
 import { AGY_ERRORS } from "../../src/agy-errors.js";
+import type { AgyProcess } from "../../src/agy-runner.js";
 import { prepareAgyWorkspaces } from "../../src/agy-workspace.js";
 import { err, ok } from "../../src/result.js";
 import { fakeAgyInMemory, fakeAgyMcpClient, type FakeAgyScenario } from "../helpers/agy-fake-acp.js";
@@ -246,6 +249,24 @@ for (const count of [0, 1, 2]) it(`records ${count} matching hook records for tw
     [agyAllowKey(`mcp_${workspace.bridgeName}_Read`), count], [agyAllowKey("unrelated"), 2],
   ]) });
   assert.deepEqual(session.result(undefined).mcpHook, { expected: 2, recorded: count });
+});
+
+it("keeps the proof of a run when a permission request repeats a bridge call", async () => {
+  const session = controlRun("parallel", [], checkResults, () => assert.fail("unexpected stop"), LIVE_MODEL);
+  const stdout = new PassThrough();
+  const bridge = "ssabcdefghijklmnop";
+  const call = { toolCallId: "read-fixture", name: `mcp_${bridge}_Read`, sessionUpdate: "tool_call", status: "in_progress" };
+  session.recordBridge(bridge);
+  session.recordProcess({ stdout, exited: Promise.resolve(ok({ code: 0, signal: null })) } as unknown as AgyProcess, 4_096);
+  for (const frame of [
+    { method: "session/update", params: { update: call } },
+    { id: "ask", method: "session/request_permission", params: { toolCall: { ...call, status: "pending" } } },
+    { method: "session/update", params: { update: { ...call, sessionUpdate: "tool_call_update", status: "completed" } } },
+  ]) stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...frame })}\n`);
+  stdout.end();
+  await finished(stdout);
+  session.recordLastEvidence("no_deny_record");
+  assert.equal(session.result(undefined).contained, true);
 });
 
 type Actions = NonNullable<FakeAgyScenario["prompts"]>[number];
