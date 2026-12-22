@@ -1,6 +1,6 @@
 /**
  * Integration tests for the doctor --json commands that stop before the provider probes.
- * They have no probe deadline, so three can run at a time.
+ * They run one at a time, because the probe tests can run next to this file and have a short deadline.
  */
 import assert from "node:assert/strict";
 import { rm, writeFile } from "node:fs/promises";
@@ -15,7 +15,7 @@ const testFolders = async (t: TestContext) => {
   return folders;
 };
 
-describe("CLI doctor --json refusals", { concurrency: 3 }, () => {
+describe("CLI doctor --json refusals", () => {
   it("refuses --client with --json before it checks config", async (t) => {
     const folders = await testFolders(t);
     await writeFile(folders.configFile, "{");
