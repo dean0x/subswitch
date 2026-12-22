@@ -833,7 +833,7 @@ it("keeps the MCP capability and session ID out of every forbidden sink", async 
 });
 
 const resultNotUsed = async (reply: Response) => {
-  assert.equal(reply.status, 400);
+  assert.equal(reply.status, 409);
   assert.equal(reply.headers.get("x-should-retry"), "false");
   assert.deepEqual(await reply.json(), { type: "error", error: { type: "invalid_request_error",
     message: "The agy conversation can not use this tool result. Send a new message." } });

@@ -1079,6 +1079,21 @@ for (const [label, late, change, wait] of [
   });
 }
 
+it("gives no old error after a new stream request starts the same work", async () => {
+  const r = rig();
+  const { peer, input } = await begin(r);
+  blockLate(peer);
+  await tick();
+  assert.ok(r.submit(input, { stream: true }).admitted.ok);
+  await tick();
+  assert.deepEqual(r.submit(input, { stream: false }).admitted, err("conversation_busy"));
+  r.process(1).end();
+  await tick();
+  assert.ok(r.submit(input, { stream: false }).admitted.ok);
+  await tick();
+  assert.equal(r.processes.length, 3);
+});
+
 it("keeps at most one failed request for each permitted conversation", async () => {
   const r = rig({ maxConversations: 1 });
   for (const [i, text] of ["first", "second"].entries()) {

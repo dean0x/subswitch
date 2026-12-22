@@ -724,11 +724,15 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
 
   /** Give the first error to the repeat of a request. A new agy process would do the same work again. */
   const lateFailure = (data: AgyEnvelope, prior: Result<AgyHistoryKey, AgyErrorCode>, suffix: Parameters<typeof readAgyHistory>[0]): AgyErrorCode | undefined => {
-    if (data.stream === true || lateFailures.size === 0 || !prior.ok) return undefined;
+    if (lateFailures.size === 0 || !prior.ok) return undefined;
     const body = prepareAgyRequest(data);
     const tail = readAgyHistory(suffix);
     const key = tail.ok ? extendAgyHistory(prior.value, tail.value) : tail;
-    const late = body.ok && key.ok ? lateFailures.get(requestKey(key.value, body.value)) : undefined;
+    if (!body.ok || !key.ok) return undefined;
+    const id = requestKey(key.value, body.value);
+    // A new stream request asks for the work again, so the old error is not its answer.
+    if (data.stream === true) { lateFailures.delete(id); return undefined; }
+    const late = lateFailures.get(id);
     return late !== undefined && now() < late.until ? late.error : undefined;
   };
 

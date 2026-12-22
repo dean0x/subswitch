@@ -2144,7 +2144,7 @@ An older relay refuses a config file with the new `hints` key.
 
 Before the reply starts, a route error returns an HTTP error with `x-should-retry: false`.
 After the headers, the stream sends one `error` event and ends.
-Claude Code can then send the same request again without a stream. For 60 s, the relay answers it with the same error and does not start `agy`.
+Claude Code can then send the same request again without a stream. For 60 s, the relay answers it with the same error and does not start `agy`. A new stream request for the same work ends this period.
 
 ### Server connection tuning
 

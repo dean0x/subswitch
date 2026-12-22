@@ -65,7 +65,7 @@ it("pins the fixed status, type and text for each limit error", () => {
     ["start_timeout", 504, "api_error", "Subswitch timed out before agy was ready."],
     ["turn_timeout", 504, "api_error", "The agy turn reached its time limit."],
     ["stream_idle", 504, "api_error", "agy did not send an update before the stream idle limit."],
-    ["result_not_used", 400, "invalid_request_error", "The agy conversation can not use this tool result. Send a new message."],
+    ["result_not_used", 409, "invalid_request_error", "The agy conversation can not use this tool result. Send a new message."],
     ["process_cap", 429, "rate_limit_error", "Subswitch has reached the limit for live agy processes."],
     ["busy", 429, "rate_limit_error", "Subswitch has reached the limit for active agy prompts."],
     ["conversation_busy", 429, "rate_limit_error", "This agy conversation already has a request in progress."],
