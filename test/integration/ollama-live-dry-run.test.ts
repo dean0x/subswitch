@@ -106,10 +106,13 @@ describe("exact binary", () => {
   };
   const launchCounter = (before = () => {}, after = () => {}) => {
     const children: ChildProcess[] = [];
-    return { children, launch: (path: string) => {
+    const signals: unknown[] = [];
+    return { children, signals, launch: (path: string) => {
       before();
       const child = spawn(path, ["serve"], { stdio: "ignore" });
       children.push(child);
+      const kill = child.kill.bind(child);
+      child.kill = signal => { signals.push(signal); return kill(signal); };
       after();
       return child;
     } };
@@ -161,12 +164,13 @@ describe("exact binary", () => {
     await writeFile(join(files.root, "other"), "#!/bin/sh\nexec sleep 20\n", { mode: 0o700 });
     // Linux can move file times in steps of some milliseconds. The change must fall in a later step.
     await sleep(20);
-    const { children, launch } = launchCounter(...change(files));
+    const { children, signals, launch } = launchCounter(...change(files));
     assert.deepEqual(startPinned(files, binaryFs, launch), { ok: false, error: "binary_refused" });
     const [child] = children;
     assert.ok(child);
     if (child.exitCode === null && child.signalCode === null) await once(child, "exit", { signal: AbortSignal.timeout(5_000) });
-    assert.equal(child.signalCode, "SIGKILL");
+    // A shell can end by itself before the signal, because it opens its script again.
+    assert.deepEqual(signals, ["SIGKILL"]);
   });
 
   const context = () => ({ ...budget(), epoch: 0, address: { host: "127.0.0.1", family: 4, port: 11500 } as const, allowed: () => true });
