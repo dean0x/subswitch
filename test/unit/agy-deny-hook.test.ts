@@ -2,12 +2,14 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { copyFile, lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { agyAllowKey } from "../../src/agy-controls.js";
+import { prepareAgyWorkspaces } from "../../src/agy-workspace.js";
 
 const bridge = "ssabcdefghijklmnop";
 const reason = `Subswitch refused this agy tool (bridge ${bridge}).`;
@@ -30,6 +32,33 @@ const setup = async (t: TestContext) => {
   };
   return { evidence, root, run, start: () => spawn(process.execPath, argv(), { ...options, timeout: 2500 }) };
 };
+
+it("runs without sibling files and writes evidence that the workspace reads", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "agy-standalone-hook-")));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const isolatedEntry = join(root, "hook.mts");
+  await copyFile(entry, isolatedEntry);
+  const prepared = await prepareAgyWorkspaces(root, 43210, { entryPath: isolatedEntry });
+  assert.ok(prepared.ok);
+  const manager = prepared.value;
+  const created = await manager.create();
+  assert.ok(created.ok);
+  const workspace = created.value;
+  try {
+    const { cwd, bridgeName, evidencePath } = workspace;
+    const run = (tool: string) => {
+      const child = spawnSync(process.execPath, ["--import", tsx, isolatedEntry, "--bridge", bridgeName, "--evidence", evidencePath],
+        { cwd, input: inputFor(tool), encoding: "utf8", timeout: 2500, env: { PATH: "/usr/bin:/bin" } });
+      assert.equal(child.status, 0, child.stderr);
+      return JSON.parse(child.stdout);
+    };
+    const name = `mcp_${bridgeName}_${"readItem".repeat(10)}`;
+    assert.deepEqual(run(name), { decision: "allow" });
+    assert.deepEqual(await manager.readEvidence(workspace), { status: "no_deny_record", allows: new Map([[agyAllowKey(name), 1]]) });
+    assert.deepEqual(run("search_web"), { decision: "deny", reason: `Subswitch refused this agy tool (bridge ${bridgeName}).` });
+    assert.deepEqual(await manager.readEvidence(workspace), { status: "deny_present" });
+  } finally { assert.ok((await manager.remove(workspace)).ok); }
+});
 
 it("admits a near-limit input with worst-case JSON escapes", async (t) => {
   const { run } = await setup(t);
