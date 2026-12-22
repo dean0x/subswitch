@@ -20,6 +20,7 @@ import { err, ok } from "../../src/result.js";
 import { createProxyServer, listenServer } from "../../src/server.js";
 import { fakeAgy } from "../helpers/agy-fake-acp.js";
 import { agyRelayFixture, agyRequest } from "../helpers/agy-relay-fixture.js";
+import { deferred } from "../helpers/relay-handover-process.js";
 import { buildTestDeps } from "../helpers/server-deps.js";
 import { rawHttpRequest, startFakeUpstream, startSubswitch } from "./fake-upstreams.js";
 
@@ -184,6 +185,9 @@ it("reloads agy opt-in without preparation and retains the started settings", as
   const reply = await relay.post(opening);
   assert.equal(reply.status, 200);
   const assistant: unknown = await reply.json();
+  const workspaces = join(relay.dir, "agy", String(relay.port));
+  const initial = await readdir(workspaces);
+  assert.equal(initial.length, 1);
   assert.deepEqual(relay.prepares, ["/fixture/active"]);
   relay.reload({ enabled: false });
   assert.match(await (await relay.post(opening)).text(), /Run `subswitch login agy`/);
@@ -193,6 +197,14 @@ it("reloads agy opt-in without preparation and retains the started settings", as
   assert.equal(continuation.status, 200);
   assert.match(await continuation.text(), /after reload/);
   assert.equal(relay.starts, 1);
+  assert.deepEqual(await readdir(workspaces), initial);
+  const fresh = await relay.post(agyRequest("a new conversation", false));
+  assert.equal(fresh.status, 200);
+  await fresh.text();
+  assert.equal(relay.starts, 2);
+  const live = await readdir(workspaces);
+  assert.equal(live.length, 2);
+  assert.ok(live.includes(initial[0] ?? ""));
   assert.deepEqual(relay.prepares, ["/fixture/active"]);
 });
 
@@ -233,7 +245,8 @@ it("does not prepare agy on bind, health, a token count, a bad ID or an invalid 
 
 const legFixture = async (t: TestContext, scenario: Parameters<typeof fakeAgy>[1],
   options: { breakWorkspace?: boolean; breakBridge?: boolean; missingHook?: boolean; idleMs?: number;
-    limits?: Partial<import("../../src/config.js").Config["providers"]["agy"]>; failStart?: boolean } = {}) => {
+    limits?: Partial<import("../../src/config.js").Config["providers"]["agy"]>; failStart?: boolean;
+    beforePrepare?: (attempt: number) => Promise<boolean>; blockOwnerRecord?: "pending" | "started" } = {}) => {
   const dir = await mkdtemp(join(tmpdir(), "subswitch-agy-wire-"));
   const signals: NodeJS.Signals[] = [];
   const spawns = t.mock.fn(scenario?.observeSpawn);
@@ -245,6 +258,9 @@ const legFixture = async (t: TestContext, scenario: Parameters<typeof fakeAgy>[1
   const mcp = createAgyMcp();
   let handler: ProviderHandler | undefined;
   const bridgePosts = new Set<ServerResponse>();
+  const secondRequest = deferred<void>();
+  let requests = 0;
+  let now = 0;
   const relay = createServer(async (req, res) => {
     if (req.url === "/__subswitch/agy/mcp") {
       if (req.method === "POST") bridgePosts.add(res);
@@ -257,7 +273,10 @@ const legFixture = async (t: TestContext, scenario: Parameters<typeof fakeAgy>[1
     const bytes = Buffer.concat(chunks);
     if (handler === undefined) { res.writeHead(501).end(); return; }
     if (req.url === "/v1/messages/count_tokens") handler.handleCountTokens(req, res, bytes);
-    else await handler.handleMessages(req, res, bytes, JSON.parse(bytes.toString("utf8")), "neon");
+    else {
+      if (++requests === 2) secondRequest.resolve();
+      await handler.handleMessages(req, res, bytes, JSON.parse(bytes.toString("utf8")), "neon");
+    }
   });
   t.after(async () => {
     const closed = handler?.close?.();
@@ -277,7 +296,9 @@ const legFixture = async (t: TestContext, scenario: Parameters<typeof fakeAgy>[1
     fileFs: { uid: 100, realpath: (path) => path, checkExecutable: () => {},
       lstat: (path) => ({ uid: 100, mode: 0o755, isFile: () => (path === entryPath && !missingHook) || path === nodePath,
         isDirectory: () => path !== entryPath && path !== nodePath }) } });
+  let prepares = 0;
   const prepare = async () => {
+    if (await options.beforePrepare?.(++prepares) === false) return err("controls_unavailable" as const);
     if (!prepared.ok) return err(prepared.error.code);
     const workspaces = prepared.value;
     const create = async () => {
@@ -285,15 +306,34 @@ const legFixture = async (t: TestContext, scenario: Parameters<typeof fakeAgy>[1
       if (item.ok && options.breakWorkspace) await chmod(item.value.cwd, 0o700);
       return item;
     };
-    const runner = options.failStart ? { start: async () => err("start_failed" as const) } : fake.runner;
-    return ok({ runner, workspaces: { ...workspaces, create }, port, stateDir: dir });
+    const runner = { start: async (...args: Parameters<typeof fake.runner.start>) => {
+      if (options.failStart) return err("start_failed" as const);
+      const result = await fake.runner.start(...args);
+      if (!result.ok || options.blockOwnerRecord !== "started") return result;
+      let gone = false;
+      void result.value.exited.then(() => { gone = true; });
+      return ok({ ...result.value, identity: { pid: 50001, startTime: Promise.resolve("Thu Jan  1 00:00:00 2026"), gone: () => gone } });
+    } };
+    const block = async () => err({ code: "controls_unavailable", cause: "workspace_unsafe" } as const);
+    return ok({ runner, workspaces: { ...workspaces, create,
+      ...(options.blockOwnerRecord === "pending" ? { markPending: block } : {}),
+      ...(options.blockOwnerRecord === "started" ? { markStarted: block } : {}) }, port, stateDir: dir });
   };
   handler = createAgyLeg({ prepare, mcp: options.breakBridge ? { bind: () => err("controls_unavailable") } : mcp,
     provider: { ...loaded.value.config.providers.agy, ...options.limits, ...(options.idleMs === undefined ? {} : { streamIdleTimeoutMs: options.idleMs }) },
-    pingIntervalMs: 15, logger });
+    pingIntervalMs: 15, logger, now: () => now });
   const post = (body: object, suffix = "") => fetch(`http://127.0.0.1:${port}/v1/messages${suffix}`,
     { method: "POST", body: JSON.stringify(body), signal: AbortSignal.timeout(3000) });
-  return { post, logs, signals, spawns, bridgePosts, loseHook: () => { missingHook = true; }, close: () => handler?.close?.(), usagePath: join(dir, "agy-usage", String(port)), dir,
+  const usagePath = join(dir, "agy-usage", String(port));
+  const readUsageFile = async () => {
+    const files = await readdir(usagePath);
+    assert.equal(files.length, 1);
+    const [file] = files;
+    assert.ok(file);
+    return readFile(join(usagePath, file), "utf8");
+  };
+  return { post, logs, signals, spawns, bridgePosts, secondRequest: secondRequest.promise, advance: () => { now += 31_000; },
+    loseHook: () => { missingHook = true; }, close: () => handler?.close?.(), readUsageFile, dir,
     trace: () => readFile(join(dir, "trace.jsonl"), "utf8"), files: () => readdir(dir) };
 };
 
@@ -310,11 +350,46 @@ it("streams only text and pings, sends per-turn usage, and records one line per 
   assert.match(wire, /"usage":\{"input_tokens":12,"output_tokens":3\}/);
   assert.doesNotMatch(wire, /FAKE-AGY/);
   await fixture.close();
-  const files = await readdir(fixture.usagePath);
-  assert.equal(files.length, 1);
-  const data = (await readFile(join(fixture.usagePath, files[0] ?? ""), "utf8")).trim();
+  const data = (await fixture.readUsageFile()).trim();
   assert.partialDeepStrictEqual(JSON.parse(data), { inputTokens: 12, outputTokens: 3, source: "acp", outcome: "end_turn" });
   assert.doesNotMatch(data, /FAKE-AGY/);
+});
+
+for (const phase of ["pending", "started"] as const) it(`fails closed if it cannot write the ${phase} process record`, async (t) => {
+  const fixture = await legFixture(t, {}, { blockOwnerRecord: phase });
+  const response = await fixture.post(agyRequest("fixture", false));
+  assert.equal(response.status, 503);
+  assert.match(await response.text(), /could not set up the required agy tool controls/);
+  assert.equal(fixture.spawns.mock.callCount(), phase === "pending" ? 0 : 2);
+  assert.deepEqual(fixture.signals, phase === "pending" ? [] : ["SIGTERM"]);
+});
+
+it("shares a deferred first prepare between two starts and records both turns", async (t) => {
+  const entered = deferred<void>();
+  const resume = deferred<boolean>();
+  const beforePrepare = t.mock.fn(() => { entered.resolve(); return resume.promise; });
+  const fixture = await legFixture(t, { prompts: [[{ kind: "text", deltas: ["answer"] }]] }, { beforePrepare });
+  const first = fixture.post(agyRequest("one", false));
+  void first.catch(() => undefined);
+  await Promise.race([entered.promise, first]);
+  const second = fixture.post(agyRequest("two", false));
+  void second.catch(() => undefined);
+  // Wait until the second request enters the leg, not just the local TCP queue.
+  await Promise.race([fixture.secondRequest, second]);
+  resume.resolve(true);
+  for (const result of await Promise.all([first, second])) assert.equal(result.status, 200);
+  assert.equal(beforePrepare.mock.callCount(), 1);
+  await fixture.close();
+  assert.equal((await fixture.readUsageFile()).trim().split("\n").length, 2);
+});
+
+it("retries preparation after a failed first attempt", async (t) => {
+  const beforePrepare = t.mock.fn(async (attempt: number) => attempt > 1);
+  const fixture = await legFixture(t, { prompts: [[{ kind: "text", deltas: ["answer"] }]] }, { beforePrepare });
+  assert.equal((await fixture.post(agyRequest("one", false))).status, 503);
+  fixture.advance();
+  assert.equal((await fixture.post(agyRequest("two", false))).status, 200);
+  assert.equal(beforePrepare.mock.callCount(), 2);
 });
 
 it("returns a normal non-stream message with the estimated counts and a local token count", async (t) => {
@@ -327,9 +402,7 @@ it("returns a normal non-stream message with the estimated counts and a local to
   assert.partialDeepStrictEqual(await reply.json(), { content: [{ type: "text", text: "12345678" }], stop_reason: "end_turn",
     usage: { output_tokens: 2 } });
   await fixture.close();
-  const files = await readdir(fixture.usagePath);
-  assert.equal(files.length, 1);
-  assert.partialDeepStrictEqual(JSON.parse(await readFile(join(fixture.usagePath, files[0] ?? ""), "utf8")), { source: "estimate" });
+  assert.partialDeepStrictEqual(JSON.parse(await fixture.readUsageFile()), { source: "estimate" });
 });
 
 it("refuses a writable workspace before any version or ACP start", async (t) => {

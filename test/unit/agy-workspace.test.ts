@@ -224,6 +224,103 @@ it("sweeps only safe stale workspaces for its own port", async (t) => {
   assert.equal((await other.value.check(keep.value)).ok, true);
 });
 
+const recordName = "acp-owner";
+const group = 50001;
+const identity = "Thu Jan  1 00:00:00 2026";
+const record = `${group}\n${identity}\n`;
+
+it("does not remove a workspace or query a group when the sweep is off", async (t) => {
+  const { root, workspace, manager } = await evidenceWorkspace(t);
+  const signalGroup = t.mock.fn(() => "gone" as const);
+  await writeFile(join(dirname(workspace.cwd), recordName), record, { mode: 0o600 });
+  assert.ok((await prepareAgyWorkspaces(root, port, { ...deps(), sweep: () => false,
+    processes: { groupId: async () => 42, startTime: async () => identity, signalGroup } })).ok);
+  assert.ok((await manager.check(workspace)).ok);
+  assert.equal(signalGroup.mock.callCount(), 0);
+});
+
+for (const [label, saved, probe, start, own, permissions, expected, exists] of [
+  ["a gone group", record, "gone", identity, 42, 0o600, [0], false],
+  ["a reused group", record, "sent", "different", 42, 0o600, [0], true],
+  ["a group without a readable leader", record, "sent", undefined, 42, 0o600, [0], true],
+  ["an unreadable group", record, "unknown", identity, 42, 0o600, [0], true],
+  ["the relay group", record, "sent", identity, group, 0o600, [], true],
+  ["an unknown relay group", record, "sent", identity, undefined, 0o600, [], true],
+  ["group one", `1\n${identity}\n`, "sent", identity, 42, 0o600, [], true],
+  ["a pending start", "pending\n", "sent", identity, 42, 0o600, [], true],
+  ["a malformed record", "invalid", "sent", identity, 42, 0o600, [], true],
+  ["an unsafe record", record, "sent", identity, 42, 0o644, [], true],
+] as const) {
+  it(`checks the workspace and signal rules for ${label}`, async (t) => {
+    const { root, workspace, manager } = await evidenceWorkspace(t);
+    await writeFile(join(dirname(workspace.cwd), recordName), saved, { mode: permissions });
+    const signalGroup = t.mock.fn((_pid: number, _signal: NodeJS.Signals | 0) => probe);
+    const ready = await prepareAgyWorkspaces(root, port, { ...deps(),
+      processes: { groupId: async () => own, startTime: async () => start, signalGroup } });
+    assert.ok(ready.ok);
+    assert.equal((await manager.check(workspace)).ok, exists);
+    assert.deepEqual(signalGroup.mock.calls.map(({ arguments: [pid, signal] }) => [pid, signal]), expected.map(s => [group, s]));
+  });
+}
+
+it("writes the start record privately outside cwd and replaces the pending file", async (t) => {
+  const { workspace, manager } = await evidenceWorkspace(t);
+  const path = join(dirname(workspace.cwd), recordName);
+  assert.ok((await manager.markPending(workspace)).ok);
+  const old = await lstat(path);
+  assert.equal(old.mode & 0o7777, 0o600);
+  assert.equal(await readFile(path, "utf8"), "pending\n");
+  assert.ok(!(await manager.markPending(workspace)).ok);
+  assert.ok((await manager.markStarted(workspace, group, identity)).ok);
+  const next = await lstat(path);
+  assert.equal(next.mode & 0o7777, 0o600);
+  assert.notEqual(next.ino, old.ino);
+  assert.equal(await readFile(path, "utf8"), record);
+});
+
+it("keeps a workspace with a linked process record without probing the group", async (t) => {
+  const { root, workspace, manager } = await evidenceWorkspace(t);
+  const outside = join(root, "outside");
+  await writeFile(outside, record, { mode: 0o600 });
+  await symlink(outside, join(dirname(workspace.cwd), recordName));
+  const signalGroup = t.mock.fn(() => "gone" as const);
+  assert.ok((await prepareAgyWorkspaces(root, port, { ...deps(),
+    processes: { groupId: async () => 42, startTime: async () => identity, signalGroup } })).ok);
+  assert.ok((await manager.check(workspace)).ok);
+  assert.equal(signalGroup.mock.callCount(), 0);
+});
+
+for (const [label, aftermath, expected, exists] of [
+  ["term succeeds", "gone", ["SIGTERM"], false],
+  ["kill succeeds", "kill", ["SIGTERM", "SIGKILL"], false],
+  ["stop cannot be confirmed", "alive", ["SIGTERM", "SIGKILL"], true],
+  ["the leader identity changes before kill", "reused", ["SIGTERM"], true],
+] as const) {
+  it(`handles a matching process record when ${label}`, async (t) => {
+    const { root, workspace, manager } = await evidenceWorkspace(t);
+    await writeFile(join(dirname(workspace.cwd), recordName), record, { mode: 0o600 });
+    let time = 0;
+    let stopped = false;
+    const sent: NodeJS.Signals[] = [];
+    const ready = await prepareAgyWorkspaces(root, port, { ...deps(), processes: {
+      groupId: async () => 42,
+      startTime: async () => aftermath === "reused" && sent.length > 0 ? "different" : identity,
+      signalGroup: (pid, signal) => {
+        assert.equal(pid, group);
+        if (signal === 0) return stopped ? "gone" : "sent";
+        sent.push(signal);
+        stopped = signal === "SIGTERM" && aftermath === "gone" || signal === "SIGKILL" && aftermath === "kill";
+        return "sent";
+      },
+    }, clock: { now: () => time, wait: async ms => { time += ms; } } });
+    assert.ok(ready.ok);
+    assert.equal((await manager.check(workspace)).ok, exists);
+    assert.deepEqual(sent, expected);
+    assert.ok(time <= 3000);
+    if (aftermath !== "gone") assert.ok(time >= 2000);
+  });
+}
+
 it("refuses symlinked or non-private workspace parents and does not follow a stale symlink", async (t) => {
   const root = await rootFor(t);
   const outside = await rootFor(t);

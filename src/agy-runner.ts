@@ -3,6 +3,7 @@ import { isAbsolute } from "node:path";
 import { AGY_HEADER_BYTES, AGY_LAYOUTS, AGY_MIN_VERSION, AGY_VERSION_MAX_BYTES, AGY_VERSION_TIMEOUT_MS } from "./agy-contract.js";
 import type { AgyErrorCode } from "./agy-errors.js";
 import { AGY_FIXED_LIMITS } from "./agy-limits.js";
+import type { AgyStartTime } from "./agy-workspace.js";
 import { isTrustedBinaryFile, type BinaryTrustFs } from "./binary-trust.js";
 import {
   cliChildEnv, readCliCommandOutput, resolveCliBinary, trackCursorProcess,
@@ -22,7 +23,26 @@ type AgyVersion = AgyInstall & { readonly version: string };
 type AgyLayoutError = "binary_missing" | "launcher_unverified";
 export type AgyStartError = Extract<AgyErrorCode, AgyLayoutError | "controls_unavailable" | "version_unsupported"
   | "start_failed" | "start_timeout" | "relay_shutting_down">;
-export type AgyProcess = CliProcess<"process_exited" | "acp_protocol" | "start_failed">;
+export type AgyProcess = CliProcess<"process_exited" | "acp_protocol" | "start_failed"> & {
+  readonly identity?: { readonly pid: number; readonly startTime: Promise<string | undefined>; readonly gone: () => boolean };
+};
+
+export const createAgyGroupOwner = (signalGroup: SignalGroup) => {
+  const groups = new Set<number>();
+  const stop = (): void => { for (const pid of groups) signalGroup(pid, "SIGKILL"); };
+  return {
+    track(pid: number, exited: AgyProcess["exited"]): void {
+      if (pid <= 1 || pid === process.pid || groups.has(pid)) return;
+      if (groups.size === 0) process.once("exit", stop);
+      groups.add(pid);
+      void exited.then(() => {
+        groups.delete(pid);
+        if (groups.size === 0) process.off("exit", stop);
+      });
+    },
+    close(): void { process.off("exit", stop); groups.clear(); },
+  };
+};
 
 export interface AgyRunner {
   readonly checkLayout: () => Result<AgyInstall, AgyLayoutError>;
@@ -86,6 +106,8 @@ export const createAgyRunner = (binaryPath: string | undefined, io: {
   readonly fs: AgyBinaryFs;
   readonly spawn: CliSpawn;
   readonly signalGroup: SignalGroup;
+  readonly groups?: ReturnType<typeof createAgyGroupOwner>;
+  readonly processIdentity?: { readonly startTime: AgyStartTime; readonly gone: (pid: number) => boolean };
   readonly admitSpawn?: (kind: AgyArgv["kind"]) => boolean;
 }): AgyRunner => {
   const check = () => checkAgyLayout(binaryPath, io.env["PATH"], io.fs);
@@ -99,10 +121,21 @@ export const createAgyRunner = (binaryPath: string | undefined, io: {
     } catch {
       return err("start_failed");
     }
-    return trackCursorProcess(child, {
+    const tracked = trackCursorProcess<"acp_protocol" | "process_exited", "start_failed">(child, {
       signalGroup: io.signalGroup, maxStderrBytes: AGY_FIXED_LIMITS.maxStderrBytes,
-      stderrError: "acp_protocol", closeError: "process_exited", spawnError: () => "start_failed" as const,
+      stderrError: "acp_protocol", closeError: "process_exited", spawnError: () => "start_failed",
     });
+    if (!tracked.ok) return tracked;
+    const pid = child.pid;
+    if (pid !== undefined) io.groups?.track(pid, tracked.value.exited);
+    const processIdentity = io.processIdentity;
+    if (form.kind !== "acp" || processIdentity === undefined) return tracked;
+    if (pid === undefined || pid <= 1 || pid === process.pid) {
+      tracked.value.killGroup();
+      return err("start_failed");
+    }
+    return ok({ ...tracked.value, identity: { pid,
+      startTime: processIdentity.startTime(pid).catch(() => undefined), gone: () => processIdentity.gone(pid) } });
   };
 
   const versionCheck = async (cwd: string, signal?: AbortSignal):

@@ -6,9 +6,9 @@ import { isDeepStrictEqual, promisify } from "node:util";
 import { homedir } from "node:os";
 import { createAgyLeg, replyAgyFailure, type AgyLegProbe, type AgyLegRuntime } from "./agy-leg.js";
 import { AGY_MCP_PATH, createAgyMcp, type AgyMcp } from "./agy-mcp.js";
-import { createAgyRunner, type AgyRunner, type AgyStartError } from "./agy-runner.js";
+import { createAgyGroupOwner, createAgyRunner, type AgyRunner, type AgyStartError } from "./agy-runner.js";
 import { AGY_LOGIN_COMMAND } from "./agy-contract.js";
-import { prepareAgyWorkspaces } from "./agy-workspace.js";
+import { prepareAgyWorkspaces, type AgyWorkspaceOptions } from "./agy-workspace.js";
 import { CursorConversations } from "./cursor-conversations.js";
 import { isTrustedBinaryFile, type BinaryTrustFs } from "./binary-trust.js";
 import { CURSOR_ERRORS, CURSOR_START_RETRY_DELAY_MS, cursorStartupReply, isRetryableCursorStart, type CursorErrorCode } from "./cursor-errors.js";
@@ -318,6 +318,30 @@ const spawnCli: CliSpawn = (path, args, { cwd, env }) => spawn(path, args, {
   cwd, env: { ...env, NODE_V8_COVERAGE: undefined }, detached: true, stdio: "pipe",
 });
 
+const queryAgyProcess = (pid: number, fields: readonly string[]): Promise<string | undefined> => new Promise((resolve) => {
+  if (!Number.isInteger(pid) || pid <= 1 || pid > 0x7fffffff) { resolve(undefined); return; }
+  execFile("/bin/ps", ["-p", String(pid), ...fields], {
+    env: { LC_ALL: "C", TZ: "UTC" }, timeout: 200, killSignal: "SIGKILL", maxBuffer: 256,
+  }, (error, output) => resolve(error === null ? output.trim() : undefined));
+});
+
+export const readAgyProcessStartTime = async (pid: number): Promise<string | undefined> => {
+  const output = await queryAgyProcess(pid, ["-o", "pid=", "-o", "lstart="]);
+  return output === undefined ? undefined : new RegExp(`^${pid} +([^\\r\\n]+)$`).exec(output)?.[1];
+};
+
+// Read the group ID only for this relay. Never signal the relay's own group in a sweep.
+const readRelayGroup = async (): Promise<number | undefined> => {
+  const group = Number(await queryAgyProcess(process.pid, ["-o", "pgid="]));
+  return Number.isInteger(group) && group > 0 ? group : undefined;
+};
+
+const signalAgyGroup = (pid: number, signal: NodeJS.Signals | 0): "sent" | "gone" | "unknown" => {
+  if (!Number.isInteger(pid) || pid <= 1 || pid > 0x7fffffff || pid === process.pid) return "unknown";
+  try { return process.kill(-pid, signal) ? "sent" : "unknown"; }
+  catch (error) { return error instanceof Error && "code" in error && error.code === "ESRCH" ? "gone" : "unknown"; }
+};
+
 const signalCliGroup: SignalGroup = (pid, signal) => {
   try {
     return process.kill(-pid, signal);
@@ -330,11 +354,12 @@ const signalCliGroup: SignalGroup = (pid, signal) => {
 /** Build a runner without file access or a child start. Each command checks the install first. */
 export const resolveLiveAgy = (
   binaryPath: string | undefined, env: Readonly<NodeJS.ProcessEnv> = process.env,
-  admitSpawn?: (kind: "acp" | "version") => boolean,
+  admitSpawn?: (kind: "acp" | "version") => boolean, groups?: ReturnType<typeof createAgyGroupOwner>,
 ): AgyRunner => {
   const fs = liveCliBinaryFs();
-  return createAgyRunner(binaryPath, { env, spawn: spawnCli, signalGroup: signalCliGroup,
-    ...(admitSpawn === undefined ? {} : { admitSpawn }), fs: {
+  return createAgyRunner(binaryPath, { env, spawn: spawnCli, signalGroup: (pid, signal) => signalAgyGroup(pid, signal) === "sent",
+    processIdentity: { startTime: readAgyProcessStartTime, gone: (pid) => signalAgyGroup(pid, 0) === "gone" },
+    ...(groups === undefined ? {} : { groups }), ...(admitSpawn === undefined ? {} : { admitSpawn }), fs: {
     ...fs,
     readHeader: (path, maxBytes) => {
       const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -506,37 +531,47 @@ const createCursorProvider = (ownedPort: () => number | undefined, sweep: () => 
   return { get restartOnly() { return restartOnly; }, close, viewFor };
 };
 
-const prepareLiveAgyState = async (port: number, sweep: () => boolean) => {
-  const state = await subswitchStateDir(process.env, homedir());
+const agySweepProcesses = { groupId: readRelayGroup, startTime: readAgyProcessStartTime, signalGroup: signalAgyGroup };
+
+const prepareLiveAgyState = async (port: number, options: AgyWorkspaceOptions,
+  env: Readonly<NodeJS.ProcessEnv> = process.env, home = homedir()) => {
+  const state = await subswitchStateDir(env, home);
   if (!state.ok) return err({ code: "controls_unavailable", cause: "workspace_unsafe" } as const);
-  const workspaces = await prepareAgyWorkspaces(state.value, port, { sweep });
+  const workspaces = await prepareAgyWorkspaces(state.value, port, options);
   if (!workspaces.ok) return workspaces;
   return ok({ stateDir: state.value, workspaces: workspaces.value });
 };
 
 /** Doctor prepares a separate workspace without a sweep, and can only check the version. */
-export const liveAgyDoctorDeps = (config: Config) => {
-  const { checkLayout, checkVersion } = resolveLiveAgy(config.providers.agy.binaryPath);
+export const liveAgyDoctorDeps = (config: Config, options: {
+  readonly env?: Readonly<NodeJS.ProcessEnv>; readonly home?: string; readonly entryPath?: string;
+} = {}) => {
+  const { env, home, entryPath } = options;
+  const { checkLayout, checkVersion } = resolveLiveAgy(config.providers.agy.binaryPath, env);
   return {
     runner: { checkLayout, checkVersion },
     prepareWorkspaces: async () => {
-      const ready = await prepareLiveAgyState(config.port, () => false);
+      const ready = await prepareLiveAgyState(config.port, { sweep: () => false,
+        ...(entryPath === undefined ? {} : { entryPath }) }, env, home);
       return ready.ok ? ok(ready.value.workspaces) : ready;
     },
   };
 };
 
-const prepareLiveAgy: ProviderDepsById["agy"]["prepare"] = async (port, binaryPath, sweep) => {
-  const ready = await prepareLiveAgyState(port, sweep);
+const prepareLiveAgy = async (port: number, provider: Config["providers"]["agy"], sweep: () => boolean,
+  groups: ReturnType<typeof createAgyGroupOwner>) => {
+  const ready = await prepareLiveAgyState(port, { sweep, sweepBudgetMs: Math.floor(provider.startTimeoutMs / 3),
+    processes: agySweepProcesses });
   if (!ready.ok) return err(ready.error.code);
-  return ok({ ...ready.value, runner: resolveLiveAgy(binaryPath) });
+  return ok({ ...ready.value, runner: resolveLiveAgy(provider.binaryPath, process.env, undefined, groups) });
 };
 
 const createAgyProvider = (ownedPort: () => number | undefined, sweep: () => boolean,
   logger: Logger, mcp: AgyMcp, deps?: ProviderDepsById["agy"]) => {
+  const groups = createAgyGroupOwner((pid, signal) => signalAgyGroup(pid, signal) === "sent");
   let started: { readonly settings: AgyRestartSettings; readonly leg: ReturnType<typeof createAgyLeg> } | undefined;
   let closing: Promise<void> | undefined;
-  const close = (): Promise<void> => closing ??= started?.leg.close() ?? Promise.resolve();
+  const close = (): Promise<void> => closing ??= (started?.leg.close() ?? Promise.resolve()).finally(groups.close);
   const viewFor = (provider: Config["providers"]["agy"], pingIntervalMs: number): ProviderHandler => {
     const { now, probe } = deps ?? {};
     const leg = createAgyLeg({ provider, logger, mcp, pingIntervalMs, ...(now === undefined ? {} : { now }),
@@ -545,7 +580,7 @@ const createAgyProvider = (ownedPort: () => number | undefined, sweep: () => boo
       prepare: async () => {
         const port = ownedPort();
         if (port === undefined) return err("controls_unavailable");
-        const ready = await (deps?.prepare ?? prepareLiveAgy)(port, provider.binaryPath, sweep);
+        const ready = await (deps === undefined ? prepareLiveAgy(port, provider, sweep, groups) : deps.prepare(port, provider.binaryPath, sweep));
         return ready.ok ? ok({ ...ready.value, port }) : ready;
       },
     });

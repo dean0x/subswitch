@@ -1,12 +1,14 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { accessSync, constants, lstatSync, realpathSync, type Stats } from "node:fs";
-import { lstat, mkdir, open, opendir, realpath, rm } from "node:fs/promises";
+import { lstat, mkdir, open, opendir, realpath, rename, rm } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { AGY_HOOK_CONTRACT } from "./agy-contract.js";
 import { AGY_ALLOW_RECORD_BYTES, AGY_DENIAL_MARKER, type AgyHookEvidence } from "./agy-controls.js";
 import { AGY_FIXED_LIMITS } from "./agy-limits.js";
 import { resolveTrustedExecutable, resolveTrustedFile, type BinaryTrustFs } from "./binary-trust.js";
+import { CURSOR_KILL_GRACE_MS } from "./cursor-contract.js";
 import { err, ok, type Result } from "./result.js";
 import { isPrivateFolder } from "./routing/state-dir.js";
 
@@ -24,11 +26,33 @@ const liveFileFs: BinaryTrustFs = {
 const resolveTrustedNode = (nodePath: string, fs: BinaryTrustFs) =>
   resolveTrustedExecutable(nodePath, fs, { allowHomebrewCellar: true });
 
+const OWNER_RECORD = "acp-owner";
+const PENDING = "pending\n";
+const START_TIME = /^[A-Z][a-z]{2} [A-Z][a-z]{2} [ \d]\d \d{2}:\d{2}:\d{2} \d{4}$/;
+const MAX_SWEEP_MS = 3000;
+const POLL_MS = 50;
+const groupNumber = (pid: number): boolean => Number.isInteger(pid) && pid > 1 && pid <= 0x7fffffff;
+
+export type AgyStartTime = (pid: number) => Promise<string | undefined>;
+interface SweepProcesses {
+  readonly groupId: () => Promise<number | undefined>;
+  readonly startTime: AgyStartTime;
+  readonly signalGroup: (pid: number, signal: NodeJS.Signals | 0) => "sent" | "gone" | "unknown";
+}
+interface SweepClock {
+  readonly now: () => number;
+  readonly wait: (ms: number) => Promise<void>;
+}
+const sweepClock: SweepClock = { now: () => performance.now(), wait: delay };
+
 export interface AgyWorkspaceOptions {
   readonly entryPath?: string;
   readonly nodePath?: string;
   readonly fileFs?: BinaryTrustFs;
   readonly sweep?: () => boolean;
+  readonly sweepBudgetMs?: number;
+  readonly processes?: SweepProcesses;
+  readonly clock?: SweepClock;
 }
 
 export interface AgyWorkspace {
@@ -46,6 +70,8 @@ export interface AgyWorkspaces {
   readonly create: () => Promise<Result<AgyWorkspace, AgyWorkspaceFault>>;
   readonly check: (workspace: AgyWorkspace) => Promise<Result<void, AgyWorkspaceFault>>;
   readonly readEvidence: (workspace: AgyWorkspace, reset?: boolean) => Promise<Evidence>;
+  readonly markPending: (workspace: AgyWorkspace) => Promise<Result<void, AgyWorkspaceFault>>;
+  readonly markStarted: (workspace: AgyWorkspace, pid: number, time: string) => Promise<Result<void, AgyWorkspaceFault>>;
   readonly remove: (workspace: AgyWorkspace) => Promise<Result<void, AgyWorkspaceFault>>;
 }
 
@@ -140,24 +166,87 @@ const pathsFor = (root: string) => {
   return { cwd, agents, evidence, config: join(agents, "hooks.json"), evidencePath: join(evidence, "hook.jsonl") };
 };
 
-const restoreFolder = async (path: string): Promise<boolean> => {
+const restoreFolder = async (path: string, active: () => boolean): Promise<boolean> => {
   try {
     const dir = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_DIRECTORY);
     try {
       const stat = await dir.stat();
       if (folderMode(stat, 0o700)) return true;
       if (!folderMode(stat, 0o500)) return false;
-      await dir.chmod(0o700);
+      if (active()) await dir.chmod(0o700);
       return true;
     } finally { await dir.close(); }
   } catch (cause) { return hasCode(cause, "ENOENT"); }
 };
 
-const sweepTargets = async (portPath: string): Promise<readonly string[] | undefined> => {
+const readOwner = async (path: string) => {
+  const stat = await evidenceStat(path);
+  if (stat === undefined) return { kind: "absent" } as const;
+  if (!evidenceFile(stat) || stat.size > 64) return { kind: "unknown" } as const;
+  const file = await open(path, constants.O_RDONLY | NO_FOLLOW);
+  try {
+    if (!sameFile(stat, await file.stat())) return { kind: "unknown" } as const;
+    const data = Buffer.alloc(stat.size + 1);
+    const { bytesRead } = await file.read(data, 0, data.length, 0);
+    if (bytesRead !== stat.size || !sameFile(stat, await file.stat()) || !sameFile(stat, await lstat(path))) {
+      return { kind: "unknown" } as const;
+    }
+    const text = data.subarray(0, bytesRead).toString("utf8");
+    if (text === PENDING) return { kind: "pending" } as const;
+    const [group, time, end, extra] = text.split("\n");
+    const pid = Number(group);
+    return group === String(pid) && groupNumber(pid) && time !== undefined && START_TIME.test(time)
+      && end === "" && extra === undefined ? { kind: "started", pid, time } as const : { kind: "unknown" } as const;
+  } finally { await file.close(); }
+};
+
+const writeOwner = async (path: string, text: string): Promise<boolean> => {
+  const file = await open(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | NO_FOLLOW, 0o600);
+  try {
+    await file.chmod(0o600);
+    await file.writeFile(text);
+    const stat = await file.stat();
+    return evidenceFile(stat) && sameFile(stat, await lstat(path));
+  } finally { await file.close(); }
+};
+
+const staleOwnerGone = async (path: string, options: AgyWorkspaceOptions, active: () => boolean): Promise<boolean> => {
+  const record = await readOwner(path);
+  if (record.kind !== "started") return record.kind === "absent";
+  const processes = options.processes;
+  if (processes === undefined || !active()) return false;
+  const { pid, time } = record;
+  const self = await processes.groupId();
+  if (self === undefined || self === pid || pid === process.pid || !active()) return false;
+  const probe = () => processes.signalGroup(pid, 0);
+  const status = probe();
+  if (status !== "sent") return status === "gone";
+  const matches = async () => active() && await processes.startTime(pid) === time && active();
+  if (!await matches()) return false;
+  const clock = options.clock ?? sweepClock;
+  const term = processes.signalGroup(pid, "SIGTERM");
+  if (term !== "sent") return term === "gone";
+  const waitForGroup = async (ms: number): Promise<"sent" | "gone" | "unknown"> => {
+    const end = clock.now() + ms;
+    for (let i = 0; i <= Math.ceil(ms / POLL_MS) && active(); i++) {
+      const current = probe();
+      if (current === "gone" || clock.now() >= end) return current;
+      await clock.wait(Math.min(POLL_MS, end - clock.now()));
+    }
+    return "unknown";
+  };
+  const afterTerm = await waitForGroup(CURSOR_KILL_GRACE_MS);
+  if (afterTerm !== "sent") return afterTerm === "gone";
+  if (!await matches()) return false;
+  const kill = processes.signalGroup(pid, "SIGKILL");
+  return kill === "gone" || kill === "sent" && await waitForGroup(500) === "gone";
+};
+
+const sweepTargets = async (portPath: string, active: () => boolean): Promise<readonly string[] | undefined> => {
   const dir = await opendir(portPath);
   const targets: string[] = [];
   try {
-    for (let i = 0; i <= MAX_SWEEP_ENTRIES; i++) {
+    for (let i = 0; i <= MAX_SWEEP_ENTRIES && active(); i++) {
       const entry = await dir.read();
       if (entry === null) return targets;
       if (i === MAX_SWEEP_ENTRIES) return undefined;
@@ -215,27 +304,49 @@ export const prepareAgyWorkspaces = async (
   const portPath = join(providerPath, String(port));
   const privateParents = async (): Promise<boolean> => isPrivateFolder(await lstat(state))
     && folderMode(await lstat(providerPath), 0o700) && folderMode(await lstat(portPath), 0o700);
-  const removeRoot = async (root: string): Promise<Result<void, AgyWorkspaceFault>> => {
+  const removeRoot = async (root: string, active: () => boolean = () => true): Promise<Result<void, AgyWorkspaceFault>> => {
     try {
       if (!await privateParents()) return unsafe;
       if (!folderMode(await lstat(root), 0o700)) return unsafe;
       const { cwd, agents, evidence } = pathsFor(root);
-      if (!await restoreFolder(cwd) || !await restoreFolder(agents) || !await restoreFolder(evidence)) return unsafe;
-      await rm(root, { recursive: true, force: true });
+      for (const path of [cwd, agents, evidence]) {
+        if (!active()) return ok(undefined);
+        if (!await restoreFolder(path, active)) return unsafe;
+      }
+      if (active()) await rm(root, { recursive: true, force: true });
       return ok(undefined);
     } catch (cause) { return hasCode(cause, "ENOENT") ? ok(undefined) : unsafe; }
   };
   try {
     if (!isPrivateFolder(await lstat(state)) || !await ensureFolder(providerPath) || !await ensureFolder(portPath)) return unsafe;
     const sweep = options.sweep ?? (() => true);
-    if (sweep()) {
-      const stale = await sweepTargets(portPath);
-      if (stale === undefined) return unsafe;
-      for (const root of stale) {
-        if (!sweep()) break;
-        const removed = await removeRoot(root);
-        if (!removed.ok) return removed;
-      }
+    const budget = Math.min(MAX_SWEEP_MS, options.sweepBudgetMs ?? MAX_SWEEP_MS);
+    if (sweep() && budget > 0) {
+      const clock = options.clock ?? sweepClock;
+      const deadline = clock.now() + budget;
+      let finished = false;
+      let timer: NodeJS.Timeout | undefined;
+      const active = () => !finished && clock.now() < deadline && sweep();
+      const scan = async () => {
+        const stale = await sweepTargets(portPath, active);
+        if (stale === undefined) return active() ? unsafe : ok(undefined);
+        for (const root of stale) {
+          if (!active()) break;
+          if (!await privateParents() || !folderMode(await lstat(root), 0o700)) return unsafe;
+          const gone = await staleOwnerGone(join(root, OWNER_RECORD), options, active).catch(() => false);
+          if (!gone || !active()) continue;
+          const removed = await removeRoot(root, active);
+          if (!removed.ok) return removed;
+        }
+        return ok(undefined);
+      };
+      const bound = new Promise<Result<void, AgyWorkspaceFault>>((resolve) => {
+        timer = setTimeout(() => resolve(ok(undefined)), budget);
+      });
+      try {
+        const swept = await Promise.race([scan(), bound]);
+        if (!swept.ok) return swept;
+      } finally { finished = true; clearTimeout(timer); }
     }
   } catch { return unsafe; }
 
@@ -308,6 +419,26 @@ export const prepareAgyWorkspaces = async (
         if (!folderMode(current, 0o700) || folder.dev !== current.dev || folder.ino !== current.ino) return unavailable;
         return latest ?? status;
       } catch { return unavailable; }
+    },
+    markPending: async (workspace) => {
+      const info = owned.get(workspace);
+      if (info === undefined) return unsafe;
+      try {
+        if (!await privateParents() || !folderMode(await lstat(info.root), 0o700)) return unsafe;
+        return await writeOwner(join(info.root, OWNER_RECORD), PENDING) ? ok(undefined) : unsafe;
+      } catch { return unsafe; }
+    },
+    markStarted: async (workspace, pid, time) => {
+      const info = owned.get(workspace);
+      if (info === undefined || !groupNumber(pid) || !START_TIME.test(time)) return unsafe;
+      const path = join(info.root, OWNER_RECORD);
+      const staged = `${path}.${randomUUID()}`;
+      try {
+        if (!await privateParents() || !folderMode(await lstat(info.root), 0o700)) return unsafe;
+        if (!await writeOwner(staged, `${pid}\n${time}\n`) || (await readOwner(path)).kind !== "pending") return unsafe;
+        await rename(staged, path);
+        return ok(undefined);
+      } catch { return unsafe; }
     },
     remove: async (workspace) => {
       const info = owned.get(workspace);

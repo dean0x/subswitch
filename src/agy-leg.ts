@@ -164,6 +164,13 @@ const startSession = (options: AgyLegOptions, ready: AgyLegRuntime): AgyConversa
   const binding = mcp.bind({ port, bridgeName: workspace.bridgeName, process: { exited }, conversationId: context.conversationId,
     maxHeldCalls: provider.maxHeldCalls, holdTimeoutMs: provider.holdTimeoutMs, currentTurn: context.currentTurn });
   if (!binding.ok) { await remove(); return binding; }
+  const pending = await workspaces.markPending(workspace);
+  if (!pending.ok) {
+    settleLifetime(err("start_failed"));
+    binding.value.revoke();
+    await remove();
+    return err(pending.error.code);
+  }
   // The runner checks the version and the verified executable layout before it starts ACP.
   const process = await runner.start(workspace.cwd, signal);
   if (!process.ok) {
@@ -177,15 +184,23 @@ const startSession = (options: AgyLegOptions, ready: AgyLegRuntime): AgyConversa
   const abort = (): void => { child.killGroup(); };
   if (signal.aborted) abort();
   else signal.addEventListener("abort", abort, { once: true });
+  const identity = child.identity;
   let hookEvidence: AgyHookEvidence = "evidence_unavailable";
   const stop: AgySession["stop"] = async (inspectEvidence = false) => {
     child.killGroup();
     binding.value.revoke();
     await child.exited;
     if (inspectEvidence) hookEvidence = (await workspaces.readEvidence(workspace)).status;
-    await remove();
+    if (identity === undefined || identity.gone()) await remove();
   };
   try {
+    if (identity !== undefined) {
+      const time = await identity.startTime;
+      if (time === undefined || !(await workspaces.markStarted(workspace, identity.pid, time)).ok) {
+        await stop();
+        return err("controls_unavailable");
+      }
+    }
     if (signal.aborted) { await stop(); return err("relay_shutting_down"); }
     const { server } = binding.value;
     const acp = createAgyAcp(child, { ...context, bridgeName: workspace.bridgeName, tools: context.permissionTools,
@@ -224,7 +239,15 @@ const startSession = (options: AgyLegOptions, ready: AgyLegRuntime): AgyConversa
 export const createAgyLeg = (options: AgyLegOptions): ProviderHandler & { close(): Promise<void> } => {
   const { provider, pingIntervalMs, logger, now, onStart } = options;
   let recorder: AgyUsageRecorder | undefined;
-  let start: AgyConversationDeps["start"] | undefined;
+  let preparation: Promise<Result<AgyConversationDeps["start"], AgyErrorCode>> | undefined;
+  const prepare = () => preparation ??= Promise.resolve().then(options.prepare).then((ready) => {
+    if (!ready.ok) { preparation = undefined; return ready; }
+    recorder = new AgyUsageRecorder(ready.value.stateDir, ready.value.port, logger);
+    return ok(startSession(options, ready.value));
+  }, () => {
+    preparation = undefined;
+    return err("start_failed" as const);
+  });
   const report = (error: AgyErrorCode): void => { logger.log("warn", AGY_ERRORS[error].event); };
   const conversations = createAgyConversations(provider, {
     ...(options.probe === undefined ? {} : { admitResults: options.probe.admitResults }),
@@ -232,13 +255,8 @@ export const createAgyLeg = (options: AgyLegOptions): ProviderHandler & { close(
     ...(options.probe?.onCleanCancel === undefined ? {} : { onCleanCancel: options.probe.onCleanCancel }),
     ...(now === undefined ? {} : { now }), ...(onStart === undefined ? {} : { onStart }),
     start: async (context) => {
-      if (start === undefined) {
-        const ready = await options.prepare();
-        if (!ready.ok) return ready;
-        recorder = new AgyUsageRecorder(ready.value.stateDir, ready.value.port, logger);
-        start = startSession(options, ready.value);
-      }
-      return start(context);
+      const ready = await prepare();
+      return ready.ok ? ready.value(context) : ready;
     },
     report, recordUsage: (sample) => { recorder?.record(sample); options.probe?.onUsage?.(sample); },
     reportPrevention: (result, hook, searchWeb) => {

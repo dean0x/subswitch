@@ -95,6 +95,6 @@ export const agyRelayFixture = async (t: TestContext, scenario: Parameters<typeo
       current = result.value;
       file = next;
     },
-    shutdown: deps.shutdownProviders, trace: () => readFile(join(dir, "trace.jsonl"), "utf8"),
+    disableSweep: deps.disableCursorSweep, shutdown: deps.shutdownProviders, trace: () => readFile(join(dir, "trace.jsonl"), "utf8"),
   };
 };
