@@ -1,0 +1,292 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import http from "node:http";
+import { it, type TestContext } from "node:test";
+import { createAcpBridge, type AcpBridgeCall, type AcpBridgeTurn } from "../../src/acp-bridge.js";
+import { ok } from "../../src/result.js";
+
+const PRIMARY = { path: "/sample/mcp", capabilityHeader: "x-sample-capability", requestRefused: "Request refused.",
+  callRefused: "Call refused.", methodNotFound: "Sample method not found." };
+const OTHER = { path: "/other/mcp", capabilityHeader: "x-other-capability", requestRefused: "Other request refused.",
+  callRefused: "Other call refused.", methodNotFound: "Other method not found." };
+const SESSION = "mcp-session-id";
+const INITIALIZE = { protocolVersion: "2025-03-26" };
+const TOOL = { name: "Read", inputSchema: { type: "object" } };
+const TOOL_RESULT = { content: [{ type: "text", text: "Done." }] } as const;
+const BODY_CAP = 1024 * 1024;
+const INPUT_CAP = 256 * 1024;
+const frame = (method: string, id: number, params?: object) => JSON.stringify({ jsonrpc: "2.0", method, id, params });
+
+const listen = async (t: TestContext, configs = [PRIMARY]) => {
+  const entries = configs.map((config) => ({ config, bridge: createAcpBridge(config) }));
+  const first = entries[0];
+  assert.ok(first);
+  // Use loopback HTTP to match the local bridge transport.
+  const server = http.createServer((req, res) => {
+    const path = req.url?.split("?", 1)[0];
+    const entry = entries.find(({ config }) => config.path === path) ?? first;
+    void entry.bridge.handle(req, res);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    for (const { bridge } of entries) bridge.close();
+    server.closeAllConnections();
+    return new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  let next = 0;
+  return { bind: (options: { entry?: number; autoAnswer?: boolean; maxHeldCalls?: number; maxTurnCalls?: number } = {}) => {
+    const entry = entries[options.entry ?? 0];
+    assert.ok(entry);
+    const calls: AcpBridgeCall[] = [];
+    const lost: AcpBridgeCall[] = [];
+    const failures: string[] = [];
+    const events = new AbortController();
+    const turn: AcpBridgeTurn = { tools: [TOOL], callWindow: () => "open", hold: (call) => {
+      calls.push(call);
+      if (options.autoAnswer ?? true) call.answer(TOOL_RESULT);
+      events.abort();
+      return ok(undefined);
+    }, lost: (call) => lost.push(call), fail: (error) => failures.push(error) };
+    const joined = entry.bridge.bind({ port: address.port, bridgeName: "ssabcdefghijklmnop",
+      process: { exited: new Promise(() => {}) }, conversationId: `sample-${++next}`, maxHeldCalls: options.maxHeldCalls ?? 1,
+      maxTurnCalls: options.maxTurnCalls ?? 5, holdTimeoutMs: options.autoAnswer === false ? 100 : 2_500, currentTurn: () => turn });
+    if (!joined.ok) return joined;
+    const { server: descriptor, revoke } = joined.value;
+    assert.equal(new URL(descriptor.url).origin, `http://127.0.0.1:${address.port}`);
+    const capability = descriptor.headers[0]?.value;
+    assert.ok(capability);
+    let session = "";
+    const headers = () => ({ [entry.config.capabilityHeader]: capability, ...(session ? { [SESSION]: session } : {}) });
+    const post = (body: string, requestHeaders = headers(), url = descriptor.url) =>
+      fetch(url, { method: "POST", headers: requestHeaders, body, redirect: "error", signal: AbortSignal.timeout(3_000) });
+    const rpc = (method: string, id: number, params?: object) => post(frame(method, id, params));
+    const initialize = async () => {
+      const response = await rpc("initialize", 0, INITIALIZE);
+      assert.equal(response.status, 200);
+      session = response.headers.get(SESSION) ?? "";
+      assert.ok(/^[A-Za-z0-9_-]{43}$/u.test(session), "Expected a session handle.");
+      await response.text();
+    };
+    const send = (requestHeaders: Record<string, string>) => {
+      const request = http.request(descriptor.url, { method: "POST", headers: { ...headers(), ...requestHeaders },
+        signal: AbortSignal.timeout(3_000) });
+      const response = new Promise<number | undefined>((resolve) => {
+        request.once("error", () => resolve(undefined)).once("response", (reply) => {
+          reply.resume();
+          resolve(reply.statusCode);
+        });
+      });
+      t.after(() => { request.destroy(); });
+      return { request, response };
+    };
+    const stall = async () => {
+      const arrived = once(server, "request", { signal: AbortSignal.timeout(3_000) });
+      const upload = send({ "content-length": "20" });
+      upload.request.flushHeaders();
+      await arrived;
+      return upload;
+    };
+    const call = (id = 1, input: object = {}) => rpc("tools/call", id, { name: TOOL.name, arguments: input });
+    const firstHeld = async (pending: Promise<Response>) => {
+      if (!events.signal.aborted) await Promise.race([pending, once(events.signal, "abort", { signal: AbortSignal.timeout(3_000) })]);
+      const held = calls[0];
+      assert.ok(held, "Expected an admitted call.");
+      return held;
+    };
+    return ok({ descriptor, revoke, capability, headers, post, rpc, initialize, send, stall, call, firstHeld, calls, lost, failures });
+  } };
+};
+
+type Binding = Awaited<ReturnType<typeof listen>>["bind"];
+const peer = (result: ReturnType<Binding>) => {
+  assert.ok(result.ok);
+  return result.value;
+};
+
+const refused = async (response: Response, status = 404, message = PRIMARY.requestRefused) => {
+  assert.equal(response.status, status);
+  assert.deepEqual(await response.json(), { jsonrpc: "2.0", id: null, error: { code: -32600, message } });
+};
+const declined = async (response: Response, id: number) => {
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { jsonrpc: "2.0", id,
+    result: { isError: true, content: [{ type: "text", text: PRIMARY.callRefused }] } });
+};
+const answered = async (response: Response, id: number) => {
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { jsonrpc: "2.0", id, result: TOOL_RESULT });
+};
+
+it("refuses an unknown capability of the expected length", async (t) => {
+  const target = peer((await listen(t)).bind());
+  const wrong = (target.capability.startsWith("a") ? "b" : "a") + target.capability.slice(1);
+  await refused(await target.post(frame("initialize", 0, INITIALIZE), { [PRIMARY.capabilityHeader]: wrong }));
+  await target.initialize();
+});
+
+it("refuses a capability of a different length", async (t) => {
+  const target = peer((await listen(t)).bind());
+  const short = target.capability.slice(1);
+  await refused(await target.post(frame("initialize", 0, INITIALIZE), { [PRIMARY.capabilityHeader]: short }));
+  await target.initialize();
+});
+
+it("refuses a second session while the first session still works", async (t) => {
+  const target = peer((await listen(t)).bind());
+  await target.initialize();
+  await refused(await target.post(frame("initialize", 2, INITIALIZE), { [PRIMARY.capabilityHeader]: target.capability }));
+  assert.equal((await target.rpc("initialize", 3, INITIALIZE)).status, 400);
+  await answered(await target.call(), 1);
+});
+
+it("refuses a call from a different conversation", async (t) => {
+  const { bind } = await listen(t);
+  const first = peer(bind());
+  const second = peer(bind());
+  await first.initialize();
+  await second.initialize();
+  const body = frame("tools/call", 1, { name: TOOL.name, arguments: {} });
+  await refused(await first.post(body, { ...second.headers(), [PRIMARY.capabilityHeader]: first.capability }));
+  assert.equal(first.calls.length + second.calls.length, 0);
+  await answered(await first.call(), 1);
+  await answered(await second.call(), 1);
+});
+
+it("refuses a path with the correct prefix but accepts its own pathname with a query", async (t) => {
+  const target = peer((await listen(t)).bind());
+  const body = frame("initialize", 0, INITIALIZE);
+  await refused(await target.post(body, target.headers(), `${target.descriptor.url}/extra`));
+  assert.equal((await target.post(body, target.headers(), `${target.descriptor.url}?sample=1`)).status, 200);
+});
+
+it("keeps two bridge paths and capability headers separate on one server", async (t) => {
+  const { bind } = await listen(t, [PRIMARY, OTHER]);
+  const first = peer(bind());
+  const second = peer(bind({ entry: 1 }));
+  assert.equal(new URL(first.descriptor.url).pathname, PRIMARY.path);
+  assert.equal(new URL(second.descriptor.url).pathname, OTHER.path);
+  assert.equal(first.descriptor.headers[0]?.name, PRIMARY.capabilityHeader);
+  assert.equal(second.descriptor.headers[0]?.name, OTHER.capabilityHeader);
+  const body = frame("initialize", 0, INITIALIZE);
+  await refused(await second.post(body, { [PRIMARY.capabilityHeader]: second.capability }), 404, OTHER.requestRefused);
+  await refused(await second.post(body, { [OTHER.capabilityHeader]: first.capability }), 404, OTHER.requestRefused);
+  await first.initialize();
+  await second.initialize();
+  await answered(await first.call(), 1);
+  await answered(await second.call(), 1);
+  assert.deepEqual(await (await second.rpc("unknown", 2)).json(),
+    { jsonrpc: "2.0", id: 2, error: { code: -32601, message: OTHER.methodNotFound } });
+});
+
+it("caps live bindings at sixteen", async (t) => {
+  const { bind } = await listen(t);
+  for (let i = 0; i < 16; i++) assert.ok(bind().ok, `Expected to admit binding ${i + 1}.`);
+  assert.deepEqual(bind(), { ok: false, error: "process_cap" });
+});
+
+it("caps open POSTs per binding at maxHeldCalls plus two", async (t) => {
+  const { bind } = await listen(t);
+  const target = peer(bind());
+  const other = peer(bind());
+  await target.initialize();
+  await other.initialize();
+  const uploads = [await target.stall(), await target.stall(), await target.stall()];
+  await refused(await target.rpc("tools/list", 1), 429);
+  assert.equal((await other.rpc("tools/list", 1)).status, 200);
+  target.revoke();
+  assert.deepEqual(await Promise.all(uploads.map(({ response }) => response)), [404, 404, 404]);
+});
+
+it("caps a body with a content length at one MiB", async (t) => {
+  const target = peer((await listen(t)).bind());
+  await target.initialize();
+  const body = frame("tools/list", 1).padEnd(BODY_CAP);
+  assert.equal((await target.post(body)).status, 200);
+  await refused(await target.post(body + " "), 413);
+});
+
+it("caps a chunked body at one MiB", async (t) => {
+  const target = peer((await listen(t)).bind());
+  await target.initialize();
+  const body = frame("tools/list", 1).padEnd(BODY_CAP);
+  const chunked = (suffix: string) => {
+    const { request, response } = target.send({ "transfer-encoding": "chunked" });
+    request.write(body);
+    request.end(suffix);
+    return response;
+  };
+  assert.equal(await chunked(""), 200);
+  assert.equal(await chunked(" "), 413);
+});
+
+it("refuses a body that does not arrive by ten seconds", async (t) => {
+  const target = peer((await listen(t)).bind());
+  await target.initialize();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { response } = await target.stall();
+  t.mock.timers.tick(10_000);
+  assert.equal(await response, 408);
+});
+
+it("caps a tool input at 256 KiB", async (t) => {
+  const target = peer((await listen(t)).bind());
+  await target.initialize();
+  const text = "x".repeat(INPUT_CAP - '{"text":""}'.length);
+  await answered(await target.call(1, { text }), 1);
+  await declined(await target.call(2, { text: text + "x" }), 2);
+  assert.equal(target.calls.length, 1);
+});
+
+it("caps simultaneous held calls at the caller's limit", async (t) => {
+  const target = peer((await listen(t)).bind({ autoAnswer: false }));
+  await target.initialize();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const pending = target.call(1);
+  void pending.catch(() => {});
+  const held = await target.firstHeld(pending);
+  await declined(await target.call(2), 2);
+  assert.deepEqual(target.failures, ["too_many_tool_calls"]);
+  assert.equal(held.answer(TOOL_RESULT), true);
+  await answered(await pending, 1);
+});
+
+it("caps the IDs for one turn at the caller's limit", async (t) => {
+  const target = peer((await listen(t)).bind({ maxTurnCalls: 2 }));
+  await target.initialize();
+  await answered(await target.call(1), 1);
+  await answered(await target.call(2), 2);
+  await declined(await target.call(3), 3);
+  assert.deepEqual(target.failures, ["too_many_tool_calls"]);
+  assert.equal(target.calls.length, 2);
+});
+
+it("expires an unresolved call while the owner checks the result", async (t) => {
+  const target = peer((await listen(t)).bind({ autoAnswer: false }));
+  await target.initialize();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const pending = target.call();
+  void pending.catch(() => {});
+  const held = await target.firstHeld(pending);
+  t.mock.timers.tick(99);
+  assert.equal(held.isOpen(), true);
+  t.mock.timers.tick(1);
+  await declined(await pending, 1);
+  assert.equal(target.lost.length, 1);
+  assert.equal(held.answer(TOOL_RESULT), false);
+});
+
+it("sends the answer when the owner completes its check before the hold limit", async (t) => {
+  const target = peer((await listen(t)).bind({ autoAnswer: false }));
+  await target.initialize();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const pending = target.call();
+  void pending.catch(() => {});
+  const held = await target.firstHeld(pending);
+  t.mock.timers.tick(99);
+  assert.equal(held.answer(TOOL_RESULT), true);
+  await answered(await pending, 1);
+  t.mock.timers.tick(1);
+  assert.equal(target.lost.length, 0);
+});
