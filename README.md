@@ -1128,7 +1128,8 @@ The relay does not send a failed request to another provider. After a stream sta
 From a source checkout, run `npm run probe:zai -- --dry-run --evidence-root "$evidence_root"` with a private, absolute evidence folder.
 The dry run makes no provider calls. To check the protocol with your own plan key, use `--live` instead of `--dry-run`.
 Live mode refuses CI and requires a terminal and consent to the limits.
-It sends at most six requests with up to 256 output tokens each, with no retries.
+It sends at most seven requests with up to 256 output tokens each, with no retries.
+The last request has the tool search forms of Claude Code 2.1.355. If Z.ai refuses it, the report shows the HTTP status and an error class.
 The check uses its own config and client folder. It tests the Messages protocol, not a native Claude Code session.
 
 ## Ollama (local models)

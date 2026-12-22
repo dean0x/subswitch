@@ -6,12 +6,14 @@ import { dirname, join } from "node:path";
 import { pipeline } from "node:stream";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { createSseParser, type SseEvent } from "../../src/codex-response.js";
 import { loadConfig } from "../../src/config.js";
 import { isPlainObject } from "../../src/plain-object.js";
 import { buildDeps, createProxyServer, liveApiKeyReaderDeps } from "../../src/server.js";
 import { SUBSWITCH_VERSION } from "../../src/version.js";
 import { ZAI_KEY_SPEC } from "../../src/zai-auth.js";
+import { ZAI_REPLY_ERRORS } from "../../src/zai-errors.js";
 import { messageFrames, nativeEvents } from "../../test/fixtures/native-messages.js";
 import {
   askLine, blocksOf, checkToolResults, close, createReadFixture, gatedMain, objectFromJson, prepareClientFolder,
@@ -24,13 +26,13 @@ const MODEL = `zai:${WIRE_MODEL}`;
 const MESSAGES = "/v1/messages";
 const COUNT_TOKENS = `${MESSAGES}/count_tokens`;
 const ZAI_URL = `https://api.z.ai/api/anthropic${MESSAGES}`;
-const LIVE_REQUESTS = 6;
+const LIVE_REQUESTS = 7;
 const DRY_REQUESTS = LIVE_REQUESTS + 2;
 const MAX_TOKENS = 256;
 const MAX_REQUEST_BYTES = 32 * 1024;
 const MAX_REPLY_BYTES = 1024 * 1024;
 const CASE_MS = 45_000;
-const RUN_MS = 5 * 60_000;
+const RUN_MS = 6 * 60_000;
 const BAD_BEARER = "Bearer invalid-for-zai-probe";
 const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 export const LIVE_PHRASE = `start the Z.ai live check: ${LIVE_REQUESTS} requests, ${MAX_TOKENS} output tokens per request, no retry`;
@@ -38,9 +40,12 @@ export const LIVE_PHRASE = `start the Z.ai live check: ${LIVE_REQUESTS} requests
 const SIMULATED_CODES = { plan_limit: 1308, rate_limit: 1302 } as const;
 type SimulatedName = keyof typeof SIMULATED_CODES;
 type ProbeName = "stream_and_effort" | "tool_call_and_fold" | "tool_replay" | "tool_cache_miss" | "count_tokens" |
-  "cancel" | "bad_key" | SimulatedName;
-type Check = { readonly name: ProbeName; readonly source: "live" | "simulated"; readonly ok: boolean; readonly code?: number };
-type Case = { readonly name: ProbeName; sent: boolean; cancelled: boolean; complete: boolean; status?: number; authEnvelope?: boolean };
+  "cancel" | "bad_key" | "tool_search" | SimulatedName;
+/** `status` is the HTTP status of Z.ai. `errorClass` is a fixed name, never a text of the provider. */
+type Refusal = { readonly status?: number; readonly errorClass: keyof typeof ZAI_REPLY_ERRORS | "no_normal_message" };
+type Check = { readonly name: ProbeName; readonly source: "live" | "simulated"; readonly ok: boolean; readonly code?: number } & Partial<Refusal>;
+type Case = { readonly name: ProbeName; sent: boolean; cancelled: boolean; complete: boolean; status?: number; authEnvelope?: boolean;
+  errorClass?: Refusal["errorClass"] };
 
 // A bare 401 gets the same fixed relay reply. Check the wire envelope independently within the relay's peek limit.
 const ERROR_PEEK_BYTES = 2048;
@@ -75,6 +80,15 @@ function boundedResponse(response: Response, permit: Case, signal: AbortSignal, 
   return new Response(response.body.pipeThrough(bounded, { signal }), response);
 }
 
+function hasExpectedTurns(name: ProbeName, body: Record<string, unknown>, readOutput: string): boolean {
+  const toolTurn = name === "tool_replay" || name === "tool_cache_miss";
+  const result = checkToolResults(body, toolTurn ? readOutput : undefined);
+  const messages = body["messages"];
+  const blocks = Array.isArray(messages) ? messages.flatMap(m => isPlainObject(m) ? blocksOf(m["content"]) ?? [] : []) : [];
+  const hasThinking = blocks.some(block => block["type"] === "thinking" || block["type"] === "redacted_thinking");
+  return result.ok && result.value === toolTurn && hasThinking === (name === "tool_replay");
+}
+
 /** One permit per case. The transport consumes it before any network operation. */
 export function capTransport(mode: Mode, wire: (name: ProbeName, url: string, init: RequestInit) => Promise<Response>,
   readOutput: string, stop: AbortSignal) {
@@ -93,12 +107,7 @@ export function capTransport(mode: Mode, wire: (name: ProbeName, url: string, in
     if (body === undefined || body["model"] !== WIRE_MODEL || body["stream"] !== true || "metadata" in body) return deny();
     const tokens = body["max_tokens"];
     if (typeof tokens !== "number" || !Number.isInteger(tokens) || tokens < 1 || tokens > MAX_TOKENS) return deny();
-    const toolTurn = permit.name === "tool_replay" || permit.name === "tool_cache_miss";
-    const result = checkToolResults(body, toolTurn ? readOutput : undefined);
-    const messages = body["messages"];
-    const blocks = Array.isArray(messages) ? messages.flatMap(m => isPlainObject(m) ? blocksOf(m["content"]) ?? [] : []) : [];
-    const hasThinking = blocks.some(block => block["type"] === "thinking" || block["type"] === "redacted_thinking");
-    if (!result.ok || result.value !== toolTurn || hasThinking !== (permit.name === "tool_replay")) return deny();
+    if (permit.name === "tool_search" ? !hasToolSearchForms(body) : !hasExpectedTurns(permit.name, body, readOutput)) return deny();
     const effort = body["output_config"];
     if (permit.name === "stream_and_effort" && (!isPlainObject(effort) || effort["effort"] !== "low")) return deny();
 
@@ -131,7 +140,25 @@ const TOOL_REQUEST = { ...MAIN_REQUEST, tools: [TOOL], messages: [TOOL_ASK], too
 const FIXTURE_USE = { type: "tool_use", id: "toolu_probe", name: TOOL.name, input: {} };
 const SSE = { "content-type": "text/event-stream" };
 
-const simulatedWire = async (fixtureName: string, name: ProbeName, { headers, signal }: RequestInit): Promise<Response> => {
+// The forms that Claude Code 2.1.355 sends after a tool search. All values are made by hand.
+const deferred = (name: string) => ({ name, description: "A deferred tool.", input_schema: { type: "object", properties: {} }, defer_loading: true });
+const TOOL_SEARCH_REQUEST = { ...MAIN_REQUEST, stream: false,
+  tools: [
+    { name: "ToolSearch", description: "Load a deferred tool.",
+      input_schema: { type: "object", properties: { query: { type: "string" } }, required: ["query"] } },
+    deferred("other_fixture"), { ...TOOL, defer_loading: true }, deferred("DeferredToolPlaceholder"),
+  ],
+  messages: [
+    { role: "user", content: `Find the tool ${TOOL.name}. Do not call it. Then reply with the word ready.` },
+    { role: "assistant", content: [{ type: "tool_use", id: "toolu_search", name: "ToolSearch", input: { query: `select:${TOOL.name}` } }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_search", content: [{ type: "tool_reference", tool_name: TOOL.name }] }] },
+  ] };
+
+/** Z.ai must get the exact forms. A route that changes them can not make this case green. */
+const hasToolSearchForms = (body: Record<string, unknown>): boolean =>
+  isDeepStrictEqual(body["tools"], TOOL_SEARCH_REQUEST.tools) && isDeepStrictEqual(body["messages"], TOOL_SEARCH_REQUEST.messages);
+
+export const simulatedWire = async (fixtureName: string, name: ProbeName, { headers, signal }: RequestInit): Promise<Response> => {
   if (name === "bad_key") return Response.json({ error: { code: 1002 } }, { status: new Headers(headers).get("authorization") === BAD_BEARER ? 401 : 500 });
   if (name === "plan_limit" || name === "rate_limit") {
     return Response.json({ error: { code: SIMULATED_CODES[name] } }, { status: 429, headers: { "retry-after": "7" } });
@@ -176,7 +203,10 @@ function createCaseRunner(socket: string, cap: ReturnType<typeof capTransport>, 
       } catch { /* The report contains a fixed check name, not a transport error. */ }
     }
     const once = cap.attempts - before === (name === "count_tokens" ? 0 : 1);
-    checks.push({ name, source, ok: passed && once && !cap.refused, ...(code === undefined ? {} : { code }) });
+    const ok = passed && once && !cap.refused;
+    const refusal: Partial<Refusal> = ok || name !== "tool_search" ? {} :
+      { ...(attempt.status === undefined ? {} : { status: attempt.status }), errorClass: attempt.errorClass ?? "no_normal_message" };
+    checks.push({ name, source, ok, ...(code === undefined ? {} : { code }), ...refusal });
   };
   return { checks, source, run } as const;
 }
@@ -218,6 +248,16 @@ async function runToolCases({ run, checks, source }: ReturnType<typeof createCas
   } else {
     for (const name of ["tool_replay", "tool_cache_miss"] as const) checks.push({ name, source, ok: false });
   }
+}
+
+const isReplyError = (type: unknown): type is keyof typeof ZAI_REPLY_ERRORS => typeof type === "string" && Object.hasOwn(ZAI_REPLY_ERRORS, type);
+
+async function acceptsToolSearch(reply: IncomingMessage, attempt: Case): Promise<boolean> {
+  const message = await json(reply);
+  const error = message?.["error"];
+  if (isPlainObject(error) && isReplyError(error["type"])) attempt.errorClass = error["type"];
+  return reply.statusCode === 200 && isMessage(message) &&
+    (message?.["stop_reason"] === "end_turn" || message?.["stop_reason"] === "tool_use");
 }
 
 const isEventStream = (reply: IncomingMessage): boolean => reply.statusCode === 200 &&
@@ -309,6 +349,8 @@ async function runCases(socket: string, cap: ReturnType<typeof capTransport>, mo
       return reply.statusCode === 429 && reply.headers["retry-after"] === "7";
     }, SIMULATED_CODES.rate_limit);
   }
+  // The last case: a refusal of the new forms can not hide another result.
+  await run("tool_search", TOOL_SEARCH_REQUEST, acceptsToolSearch);
   return { checks, attempts: cap.attempts, success: !stop.aborted && !cap.refused && checks.every(check => check.ok) };
 }
 
@@ -328,7 +370,7 @@ export async function cancelStream(reply: IncomingMessage, attempt: Case, stop: 
   return attempt.cancelled && !attempt.complete;
 }
 
-async function exercise(mode: Mode, scratch: string, stop: AbortSignal) {
+async function exercise(mode: Mode, scratch: string, stop: AbortSignal, simulate = simulatedWire) {
   const configPath = join(scratch, "probe.json");
   await writeFile(configPath, JSON.stringify({ providers: { zai: { enabled: true, region: "international" },
     kimi: { enabled: false }, cursor: { enabled: false } }, codexIngress: { enabled: false } }),
@@ -346,7 +388,7 @@ async function exercise(mode: Mode, scratch: string, stop: AbortSignal) {
     ...liveApiKeyReaderDeps({ [ZAI_KEY_SPEC.envName]: `fixture-${randomUUID()}` }).zai, platform: "linux" as const,
   };
   const cap = capTransport(mode, mode === "live" ? (_name, url, init) => fetch(url, init) :
-    (name, _url, init) => simulatedWire(fixtureName, name, init), fixture.readOutput, stop);
+    (name, _url, init) => simulate(fixtureName, name, init), fixture.readOutput, stop);
   const refuse: typeof fetch = async () => new Response(null, { status: 502 });
   const built = buildDeps(config.value.config, { log() {} }, { liveKeyEnv: {}, fetchImpl: refuse, providerDeps: {
     codex: { fetch: refuse }, zai: { transport: "live", reader, fetch: cap.capped },
@@ -368,6 +410,9 @@ async function exercise(mode: Mode, scratch: string, stop: AbortSignal) {
     await deps.shutdownProviders();
   }
 }
+
+/** Only the dry run is open to tests. A live run starts only after the consent phrase. */
+export const exerciseDry = (scratch: string, stop: AbortSignal, simulate: typeof simulatedWire) => exercise("dry-run", scratch, stop, simulate);
 
 async function runCheck({ mode, evidenceRoot }: LiveArguments, out: (line: string) => void): Promise<boolean> {
   const refuse = (code: string) => { out(JSON.stringify({ success: false, code })); return false; };

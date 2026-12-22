@@ -5,10 +5,10 @@ import { IncomingMessage } from "node:http";
 import { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { it } from "node:test";
+import { it, type TestContext } from "node:test";
 import { URL as NodeURL } from "node:url";
 import pkg from "../../package.json" with { type: "json" };
-import { cancelStream, capTransport, continuationMatches, hasCompleteTextStream, LIVE_PHRASE, main } from "../../e2e/gates/zai-live-check.js";
+import { cancelStream, capTransport, continuationMatches, exerciseDry, hasCompleteTextStream, LIVE_PHRASE, main, simulatedWire } from "../../e2e/gates/zai-live-check.js";
 import { messageFrames, nativeEvents } from "../fixtures/native-messages.js";
 import { SUBSWITCH_VERSION } from "../../src/version.js";
 
@@ -39,7 +39,7 @@ it("runs the registered probe offline in CI and records only simulated results",
   const dirs = await readdir(evidence);
   assert.equal(dirs.length, 1);
   const report: unknown = JSON.parse(await readFile(join(evidence, dirs[0] ?? "", "report.json"), "utf8"));
-  assert.deepEqual(report, { mode: "dry-run", success: true, attempts: 8, checks: [
+  assert.deepEqual(report, { mode: "dry-run", success: true, attempts: 9, checks: [
     { name: "stream_and_effort", source: "simulated", ok: true },
     { name: "tool_call_and_fold", source: "simulated", ok: true },
     { name: "tool_replay", source: "simulated", ok: true },
@@ -49,7 +49,70 @@ it("runs the registered probe offline in CI and records only simulated results",
     { name: "bad_key", source: "simulated", ok: true },
     { name: "plan_limit", source: "simulated", code: 1308, ok: true },
     { name: "rate_limit", source: "simulated", code: 1302, ok: true },
+    { name: "tool_search", source: "simulated", ok: true },
   ] });
+});
+
+type Simulate = typeof simulatedWire;
+const SECRET_TEXT = "provider text with sk-fixture-secret";
+const errorReply = (status: number, error: object) => () => Response.json({ type: "error", error }, { status });
+const sse = (body: string) => () => new Response(body, { headers: { "content-type": "text/event-stream" } });
+
+/** Give each other case a normal reply. `answer` replies to the tool search case only. */
+async function runToolSearch(t: TestContext, answer: () => Response) {
+  const scratch = await mkdtemp(join(await realpath(tmpdir()), "zai-search-"));
+  t.after(() => rm(scratch, { recursive: true, force: true }));
+  const sent: Record<string, unknown>[] = [];
+  const simulate: Simulate = async (fixture, name, init) => {
+    if (name === "tool_search") { sent.push(JSON.parse(String(init.body)) as Record<string, unknown>); return answer(); }
+    return simulatedWire(fixture, name, init);
+  };
+  const result = await exerciseDry(scratch, new AbortController().signal, simulate);
+  assert.ok(result);
+  return { result, sent, last: result.checks.at(-1), others: result.checks.slice(0, -1) };
+}
+
+for (const [label, answer, expected] of [
+  ["a status 400 with a code that is not known", errorReply(400, { code: "1210", message: SECRET_TEXT }), { status: 400, errorClass: "invalid_request_error" }],
+  ["an error type that is not known", errorReply(422, { type: SECRET_TEXT, message: SECRET_TEXT }), { status: 422, errorClass: "invalid_request_error" }],
+  ["a rate limit", errorReply(429, { code: 1302, message: SECRET_TEXT }), { status: 429, errorClass: "rate_limit_error" }],
+  ["an error in a reply with status 200", errorReply(200, { code: 1210, message: SECRET_TEXT }), { status: 200, errorClass: "api_error" }],
+  ["a transport fault", () => { throw new Error(SECRET_TEXT); }, { errorClass: "api_error" }],
+] as const) {
+  it(`reports ${label} in the tool search case and keeps the other results`, async t => {
+    const { result, sent, last, others } = await runToolSearch(t, answer);
+    assert.deepEqual(last, { name: "tool_search", source: "simulated", ok: false, ...expected });
+    assert.equal(others.length, 9);
+    assert.ok(others.every(check => check.ok));
+    assert.equal(result.success, false);
+    assert.equal(sent.length, 1);
+    assert.doesNotMatch(JSON.stringify(result), /provider|secret/);
+  });
+}
+
+it("sends the tool search forms to Z.ai without a change", async t => {
+  const { sent, last } = await runToolSearch(t, sse(fullStream));
+  assert.deepEqual(last, { name: "tool_search", source: "simulated", ok: true });
+  assert.equal(sent.length, 1);
+  const { tools, messages, max_tokens } = sent[0] as { tools: { name: string; defer_loading?: boolean }[]; messages: { content: unknown }[]; max_tokens: number };
+  assert.deepEqual(tools.map(tool => [tool.name, tool.defer_loading === true]),
+    [["ToolSearch", false], ["other_fixture", true], ["read_fixture", true], ["DeferredToolPlaceholder", true]]);
+  assert.deepEqual(messages.at(-1)?.content, [{ type: "tool_result", tool_use_id: "toolu_search",
+    content: [{ type: "tool_reference", tool_name: "read_fixture" }] }]);
+  assert.equal(max_tokens, 256);
+});
+
+it("accepts a call of the found tool as a normal message", async t => {
+  const call = { type: "tool_use", id: "toolu_found", name: "read_fixture", input: {} };
+  const { last } = await runToolSearch(t, sse(messageFrames(nativeEvents([call])).join("")));
+  assert.equal(last?.ok, true);
+});
+
+it("does not send a tool search request with other content", async () => {
+  const cap = capTransport("live", async () => assert.fail("Must not send"), "fixed", new AbortController().signal);
+  cap.begin("tool_search");
+  assert.equal((await cap.capped(URL, request())).status, 502);
+  assert.equal(cap.attempts, 0);
 });
 
 const fixtureName = "probe-12345678-1234-1234-1234-123456789abc";
@@ -122,7 +185,7 @@ it("waits for the end of a split frame before cancellation", { timeout: 3000 }, 
 it("checks CI, both terminal handles, and the exact cap phrase before live setup", async () => {
   const args = ["--live", "--evidence-root", "/probe-evidence"];
   const io = { env: {}, stdinIsTTY: true, stdoutIsTTY: true, out() {},
-    ask: async (prompt: string) => { assert.match(prompt, /6 requests, 256 output tokens per request, no retry/); return LIVE_PHRASE; },
+    ask: async (prompt: string) => { assert.match(prompt, /7 requests, 256 output tokens per request, no retry/); return LIVE_PHRASE; },
     run: async () => { assert.fail("A refused run must not reach setup"); },
   };
   for (const change of [{ env: { CI: "false" } }, { env: { GITHUB_ACTIONS: "true" } },
@@ -167,11 +230,11 @@ it("makes one transport attempt per case, even after a transport fault", async (
 it("refuses requests over the run cap", async () => {
   let calls = 0;
   const cap = capTransport("live", async () => { calls++; return new Response(null, { status: 204 }); }, "fixed", new AbortController().signal);
-  for (let attempt = 0; attempt < 7; attempt++) {
+  for (let attempt = 0; attempt < 8; attempt++) {
     cap.begin("stream_and_effort");
-    assert.equal((await cap.capped(URL, request())).status, attempt < 6 ? 204 : 502);
+    assert.equal((await cap.capped(URL, request())).status, attempt < 7 ? 204 : 502);
   }
-  assert.equal(calls, 6);
+  assert.equal(calls, 7);
 });
 
 it("does not send an unexpected destination, model, or output cap", async () => {
