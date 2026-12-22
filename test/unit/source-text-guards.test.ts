@@ -571,7 +571,7 @@ const loadedSourceFiles = (entry: string, read: (file: string) => string = readS
   const loaded = new Set([entry]);
   // A Set iterator also visits the files that this loop adds. Each file is added once.
   for (const file of loaded) {
-    const source = read(file).replace(/^(?:import|export)\s+type\s[^;]*;/gm, "");
+    const source = read(file).replace(/^(?:import|export)\s+type\s[^;="']*\bfrom\s*(["'])[^"']+\1/gm, "");
     for (const [, , name = ""] of source.matchAll(MODULE_LITERAL_IMPORT)) {
       if (name.startsWith(".")) loaded.add(join(dirname(file), name).replace(/\.js$/, ".ts"));
       else assert.ok(isBuiltin(name), `${file} loads the package ${name}`);
@@ -589,7 +589,8 @@ it("worker load control catches direct, indirect and package loads but not type 
   const files: Readonly<Record<string, string>> = { "leaf.ts": "", "config.ts": "", "middle.ts": 'export { x } from "./config.js";' };
   const loads = (source: string) => loadedSourceFiles("entry.ts", (file) => file === "entry.ts" ? source : files[file] ?? assert.fail(file));
   for (const sample of ['import { x } from "./config.js";', 'import {\n  x,\n} from "./config.js";', 'const x = await import("./config.js");',
-    'import { x } from "./middle.js";']) {
+    'import { x } from "./middle.js";', 'import "./config.js";', 'import { type X, y } from "./config.js";',
+    'import type { X } from "./leaf.js"\nimport { y } from "./config.js"']) {
     assert.ok(loads(sample).includes("config.ts"), sample);
   }
   assert.deepEqual(loads('import type {\n  X,\n} from "./config.js";\nimport { y } from "./leaf.js";'), ["entry.ts", "leaf.ts"]);
