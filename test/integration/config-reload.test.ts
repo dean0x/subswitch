@@ -150,23 +150,31 @@ test("rejects a project alias to Ollama at reload and reports the correction in 
   t.after(() => Promise.all([anthropic.close(), codex.close()]));
   const files = await configFiles(t, true);
   const initial = { anthropic: { baseUrl: anthropic.url }, providers: {
-    ollama: { enabled: false }, codex: { baseUrl: codex.url },
+    ollama: { address: new URL(anthropic.url).host, enabled: true }, codex: { baseUrl: codex.url },
   } };
   await files.write(initial);
   const relay = await watched(t, files.source);
-  const aliases = { providers: { codex: { aliases: { worker: "ollama:fixture" } } } };
-  await files.write(aliases, files.project);
+  const aliases = { codex: { aliases: { worker: "ollama:fixture" } } };
+  await files.write({ providers: aliases }, files.project);
+  await files.write({ ...initial, providers: { ...initial.providers, ollama: { ...initial.providers.ollama, enabled: false } } });
   relay.nextGate();
-  await expectError(await post(relay.url, "ollama:fixture"), 400, "Ollama is not turned on.");
+  await expectError(await post(relay.url, "ollama:fixture", "/v1/messages/count_tokens"), 503,
+    "Subswitch could not check who runs the Ollama server. Retry; if it repeats, run subswitch doctor.");
   assert.deepEqual(relay.events(), [rejected("ollama_alias")]);
-  assert.deepEqual([anthropic.requests.length, codex.requests.length], [0, 0]);
+  for (const upstream of [anthropic, codex]) {
+    assert.equal(upstream.requests.length, 0);
+    assert.equal(upstream.bytesReceived, 0);
+  }
 
   const folders = await cliChildFolders();
   t.after(() => rm(folders.home, { recursive: true, force: true }));
-  await writeFile(folders.configFile, JSON.stringify(aliases));
-  const doctor = await runCliChild(folders, ["doctor"], { offlineDarwin: true });
-  assert.equal(doctor.code, 1);
-  assert.match(doctor.stderr, /worker.*Use a modelRedirects rule or put the ollama: name on the model: line\./);
+  await writeFile(folders.configFile, JSON.stringify({ providers: { ...aliases, ollama: { enabled: false } } }));
+  for (const command of ["doctor", "serve"]) {
+    const result = await runCliChild(folders, [command], { offlineDarwin: true });
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /worker.*Use a modelRedirects rule or put the ollama: name on the model: line\./);
+    assert.match(result.stderr, /If a relay is already running, its config did not change\./);
+  }
 });
 
 test("keeps user alias providers at start and after a project edit", async t => {

@@ -28,6 +28,7 @@ export interface FakeUpstream {
   readonly url: string;
   readonly requests: RecordedRequest[];
   readonly connectionCount: number; // TCP connections made to this server
+  readonly bytesReceived: number;
   close(): Promise<void>;
 }
 
@@ -36,6 +37,7 @@ export const startFakeUpstream = async (
 ): Promise<FakeUpstream> => {
   const requests: RecordedRequest[] = [];
   let connectionCount = 0;
+  let bytesReceived = 0;
   const server = http.createServer((req, res) => {
     if (onFirstBytes !== undefined) req.once("data", onFirstBytes);
     const chunks: Buffer[] = [];
@@ -53,8 +55,9 @@ export const startFakeUpstream = async (
       handler(req, res, body, index);
     });
   });
-  server.on("connection", () => {
+  server.on("connection", socket => {
     connectionCount++;
+    socket.on("data", (chunk: Buffer) => { bytesReceived += chunk.length; });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address() as AddressInfo;
@@ -63,6 +66,9 @@ export const startFakeUpstream = async (
     requests,
     get connectionCount() {
       return connectionCount;
+    },
+    get bytesReceived() {
+      return bytesReceived;
     },
     close: () =>
       new Promise((resolve) => {

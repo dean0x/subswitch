@@ -1590,7 +1590,7 @@ function ollamaConfigAliasError(raw: unknown, path: string): LoadConfigError | u
     for (const [alias, target] of Object.entries(aliases)) {
       const message = ollamaAliasIssue(alias, target);
       if (message !== undefined) return { kind: "translate", reason: "ollama_alias",
-        message: `invalid config at ${path}: ${label}.aliases ${JSON.stringify(alias.slice(0, 200))}. ${message}` };
+        message: `invalid config at ${path}: ${label}.aliases ${JSON.stringify(alias.slice(0, 200))}. ${message} If a relay is already running, its config did not change.` };
     }
   }
   return undefined;
