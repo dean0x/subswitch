@@ -102,7 +102,8 @@ const response = () => {
   const ends: string[] = [];
   const failures: string[] = [];
   const details: (string | undefined)[] = [];
-  const reply: AgyConversationReply = { signal: future.signal, text: (text) => { deltas.push(text); },
+  let open = false;
+  const reply: AgyConversationReply = { signal: future.signal, streamOpen: () => open, text: (text) => { open = true; deltas.push(text); },
     tools: (items) => { uses.push(...items); }, end: (reply) => { ends.push(reply.stopReason); },
     fail: (error, detail) => { failures.push(error); details.push(detail); } };
   return { reply, deltas, uses, ends, failures, details, disconnect: () => future.abort() };
@@ -1023,6 +1024,72 @@ for (const kind of ["command", "unsandboxed", "read_url", "execute_url", "read",
     assert.deepEqual(r.events, ["builtin_tool_blocked", "prevention_unknown"]);
   });
 }
+
+const blockLate = (peer: ReturnType<typeof fakeProcess>): void => {
+  peer.updateText("part");
+  peer.ctx.onUpdate({ sessionUpdate: "tool_call", toolCallId: "late", name: "search_web" });
+};
+it("answers the repeat of a request that failed in an open stream without a new process", async () => {
+  const r = rig();
+  const { peer, res, input } = await begin(r);
+  blockLate(peer);
+  assert.deepEqual(res.failures, ["builtin_tool_blocked"]);
+  for (const elapsed of [0, 59_999]) {
+    r.advance(elapsed);
+    assert.deepEqual(r.submit(input, { stream: false, max_tokens: 50 }).admitted, err("builtin_tool_blocked"));
+  }
+  assert.equal(r.processes.length, 1);
+  assert.ok(r.submit([...input, user("next")], { stream: true }).admitted.ok);
+  await tick();
+  assert.equal(r.processes.length, 2);
+});
+
+it("gives the first reason to the repeat of a failed tool result request", async () => {
+  const r = rig();
+  const { peer, history, a, b } = await holdTwo(r);
+  const messages = [...history, user([result(a), result(b)])];
+  const res = r.submit(messages);
+  assert.ok(res.admitted.ok);
+  await tick();
+  blockLate(peer);
+  assert.deepEqual(res.failures, ["builtin_tool_blocked"]);
+  assert.deepEqual(r.submit(messages, { stream: false }).admitted, err("builtin_tool_blocked"));
+  assert.equal(r.processes.length, 1);
+});
+
+for (const [label, late, change, wait] of [
+  ["a new stream request", true, { stream: true }, 0],
+  ["different system text", true, { system: "other" }, 0],
+  ["a different tool list", true, { tools: [] }, 0],
+  ["a different model", true, {}, 0],
+  ["a request after 60 s", true, {}, 60_000],
+  ["a request that failed before its stream opened", false, {}, 0],
+] as const) {
+  it(`starts a new process for ${label}`, async () => {
+    const r = rig();
+    const { peer, input } = await begin(r);
+    if (late) peer.updateText("part");
+    peer.ctx.onUpdate({ sessionUpdate: "tool_call", toolCallId: "late", name: "search_web" });
+    await tick();
+    r.advance(wait);
+    const repeat = { model: "agy:neon", max_tokens: 100, messages: input, tools, stream: false, ...change };
+    assert.ok(r.manager.submit(label === "a different model" ? "carbon" : "neon", repeat, response().reply).ok);
+    await tick();
+    assert.equal(r.processes.length, 2);
+  });
+}
+
+it("keeps at most one failed request for each permitted conversation", async () => {
+  const r = rig({ maxConversations: 1 });
+  for (const [i, text] of ["first", "second"].entries()) {
+    assert.ok(r.submit([user(text)]).admitted.ok);
+    await tick();
+    blockLate(r.process(i));
+    await tick();
+  }
+  assert.deepEqual(r.submit([user("second")], { stream: false }).admitted, err("builtin_tool_blocked"));
+  assert.ok(r.submit([user("first")], { stream: false }).admitted.ok);
+});
 
 const WRAPPER = { ServerName: "ssabcdefghijklmnop", ToolName: "Read", Arguments: {}, toolSummary: "Read" };
 it("accepts the wrapper form of a bridge call and its later updates", async () => {

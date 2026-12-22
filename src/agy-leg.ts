@@ -124,6 +124,7 @@ const createReply = (res: ServerResponse, model: string, stream: boolean, pingIn
   };
   const reply: AgyConversationReply = {
     signal: controller.signal,
+    streamOpen: () => res.headersSent,
     begin: (initial) => {
       usage = initial;
       if (stream && !finished) ping = setInterval(() => { if (!res.writableNeedDrain) write(PING); }, pingIntervalMs).unref();

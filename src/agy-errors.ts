@@ -133,8 +133,8 @@ export const AGY_ERRORS = {
     text: "Subswitch could not answer the agy permission request.",
   },
   builtin_tool_blocked: {
-    status: 502, type: "api_error", event: AGY_EVENTS.builtinToolBlocked, headers: NO_RETRY,
-    text: "Subswitch stopped the turn because agy reported a tool call outside the allowed set.",
+    status: 400, type: "invalid_request_error", event: AGY_EVENTS.builtinToolBlocked, headers: NO_RETRY,
+    text: "agy tried to use a tool of its own, outside the allowed set. Subswitch stopped the turn. Send a new message to continue.",
   },
   controls_unavailable: {
     status: 503, type: "api_error", event: AGY_EVENTS.controlsUnavailable, headers: NO_RETRY,

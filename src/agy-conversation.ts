@@ -4,7 +4,7 @@ import type { AgyErrorCode } from "./agy-errors.js";
 import {
   AGY_TOOL_ID_PREFIX, AGY_TRAILING_TEXT_PREFACE, agyListGrew, extendAgyHistory, hashAgyHistory, onlyAgyText, prepareAgyRequest,
   readAgyEnvelope, readAgyHistory, renderAgyHistory, splitAgyRequest, type AgyHistoryKey, type AgyHistoryMessage,
-  type AgyRequest, type AgyToolResult, type AgyToolUse,
+  type AgyEnvelope, type AgyRequest, type AgyToolResult, type AgyToolUse,
 } from "./agy-history.js";
 import { AGY_FIXED_LIMITS } from "./agy-limits.js";
 import type { AgyMcpCall, AgyMcpToolResult, AgyMcpTurn } from "./agy-mcp.js";
@@ -18,6 +18,8 @@ const CANCEL_GRACE_MS = 5000;
 /** The longest wait for the parallel calls that agy reported before the first one reached the bridge. */
 const REPORTED_CALL_WAIT_MS = 2000;
 const RECENT_IDS = 4096;
+/** Claude Code sends a request again, without a stream, after an error in an open stream. */
+const REPEAT_MS = 60_000;
 const BUFFER_BYTES = 64 * 1024;
 /** agy reports the tokens of each prompt apart. The counts of a turn start at zero. */
 const ZERO_COUNTS: AgyCounts = { inputTokens: 0, outputTokens: 0 };
@@ -28,6 +30,8 @@ type PromptEnd = { readonly stopReason: "end_turn" | "max_tokens" | "max_turn_re
 
 export interface AgyConversationReply {
   readonly signal: AbortSignal;
+  /** The reply headers are out, so an error can not carry a status or `x-should-retry`. */
+  readonly streamOpen?: () => boolean;
   readonly text: (delta: string) => void;
   /** This ends the HTTP reply. The ACP prompt remains open. */
   readonly tools: (calls: readonly AgyToolUse[]) => void;
@@ -234,10 +238,22 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
   const slots = new Set<Slot>();
   const liveIds = new Map<string, Slot>();
   const recentIds = new Set<string>();
+  /** The errors that went out in an open stream, by request. The oldest is first. */
+  const lateFailures = new Map<string, { readonly until: number; readonly error: AgyErrorCode }>();
   let startRetry: { readonly at: number; readonly error: AgyErrorCode } | undefined;
   let closed = false;
   let next = 0;
 
+  const requestKey = (key: AgyHistoryKey, { toolDigest, systemDigest }: Pick<AgyRequest, "toolDigest" | "systemDigest">): string =>
+    `${key} ${toolDigest} ${systemDigest}`;
+  const recordLate = (slot: Slot, turn: Turn, error: AgyErrorCode): void => {
+    const key = requestKey(turn.segment.key, { toolDigest: slot.tools.digest, systemDigest: slot.systemDigest });
+    lateFailures.delete(key);
+    lateFailures.set(key, { until: now() + REPEAT_MS, error });
+    if (lateFailures.size <= limits.maxConversations) return;
+    const oldest = lateFailures.keys().next().value;
+    if (oldest !== undefined) lateFailures.delete(oldest);
+  };
   const phase = (slot: Slot, state: State): void => {
     slot.timer?.();
     delete slot.timer;
@@ -323,7 +339,9 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
         startRetry = { at: now() + AGY_FIXED_LIMITS.startRetryDelayMs, error };
       }
       deps.report(error);
-      if (replyError) replyOf(prior)?.fail(error, detail);
+      const reply = replyError ? replyOf(prior) : undefined;
+      if (turn !== undefined && reply?.streamOpen?.() === true) recordLate(slot, turn, error);
+      reply?.fail(error, detail);
     }
   };
   const refuse = (slot: Slot, error: AgyErrorCode): Outcome => { stop(slot, error, true, false); return err(error); };
@@ -704,6 +722,16 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
     deps.onStart?.();
   };
 
+  /** Give the first error to the repeat of a request. A new agy process would do the same work again. */
+  const lateFailure = (data: AgyEnvelope, prior: Result<AgyHistoryKey, AgyErrorCode>, suffix: Parameters<typeof readAgyHistory>[0]): AgyErrorCode | undefined => {
+    if (data.stream === true || lateFailures.size === 0 || !prior.ok) return undefined;
+    const body = prepareAgyRequest(data);
+    const tail = readAgyHistory(suffix);
+    const key = tail.ok ? extendAgyHistory(prior.value, tail.value) : tail;
+    const late = body.ok && key.ok ? lateFailures.get(requestKey(key.value, body.value)) : undefined;
+    return late !== undefined && now() < late.until ? late.error : undefined;
+  };
+
   const submit = (canonicalModel: string, input: unknown, reply: AgyConversationReply): Outcome => {
     if (closed) return err("relay_shutting_down");
     if (reply.signal.aborted) return err("conversation_busy");
@@ -715,6 +743,8 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
     const orphan = resultIds.some((id) => liveIds.get(id)?.state.type !== "held");
     const prior = readAgyHistory(prefix);
     const priorKey = prior.ok ? hashAgyHistory(model, prior.value) : prior;
+    const late = lateFailure(envelope.value, priorKey, suffix);
+    if (late !== undefined) return err(late);
     if (priorKey.ok && [...slots].some(({ state, turn }) => (state.type === "answering" && state.key === priorKey.value)
       || (state.type === "starting" && turn?.keys.has(priorKey.value)))) {
       return err("conversation_busy");
