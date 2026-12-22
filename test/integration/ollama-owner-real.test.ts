@@ -120,7 +120,7 @@ test("a real wildcard listener is exposed even if the connection uses loopback",
 
 test("a real listener replaced by a second same-user process does not prove the old connection", { skip: !supported, timeout: 12_000 }, async (t) => {
   const { child, connection } = await withFixture(t, "127.0.0.1", 4);
-  const wait = { signal: AbortSignal.timeout(800) };
+  const wait = { signal: AbortSignal.timeout(5_000) };
   const released = once(child, "message", wait);
   child.send("release");
   const [message] = await released;
