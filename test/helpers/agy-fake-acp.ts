@@ -2,11 +2,12 @@
 import { execFile } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import { constants, realpathSync } from "node:fs";
-import { lstat, open, readFile, writeFile } from "node:fs/promises";
+import { appendFile, lstat, open, readFile, writeFile } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
+import { AGY_DENIAL_MARKER, agyAllowKey } from "../../src/agy-controls.js";
 import { createAgyRunner } from "../../src/agy-runner.js";
 import type { CliSpawn } from "../../src/cursor-runner.js";
 
@@ -20,10 +21,12 @@ type Action =
   | { readonly kind: "built-in"; readonly tool: string; readonly id: string; readonly outcome?: HookOutcome; readonly refusal?: boolean }
   | { readonly kind: "mcp"; readonly tools: readonly string[]; readonly duplicate?: "parallel" | "after";
       readonly keepSession?: boolean; readonly lost?: boolean; readonly sessions?: 1 | 2; readonly lateTools?: readonly string[]; readonly whileHeld?: ObjectBody;
+      readonly hookRuns?: readonly number[]; readonly lateHookRuns?: readonly number[];
       readonly cancelHeld?: { readonly ready: AbortSignal; readonly via: "mcp" | "prompt" | "cancelled" | "failed" } }
   | { readonly kind: "cwd-write" }
   | { readonly kind: "stderr"; readonly text: string }
   | { readonly kind: "evidence"; readonly decision: "allow" | "deny"; readonly tool: string }
+  | { readonly kind: "evidence-fault"; readonly fault: "unsafe" | "oversized" | "malformed" }
   | { readonly kind: "raw"; readonly line: string }
   | { readonly kind: "error"; readonly message?: string }
   | { readonly kind: "wait"; readonly ms: number };
@@ -203,9 +206,24 @@ const acpPeer = async (child: FakeChild, cwd: string, scenario: FakeAgyScenario,
   const sessionId = scenario.sessionId ?? `fake-session-${child.pid}`;
   const update = (fields: ObjectBody): void => child.send({ method: "session/update", params: { sessionId, update: fields } });
   let servers: readonly unknown[] = [];
+  let retainedMcp: ReturnType<PeerIo["connect"]> | undefined;
   let turns = 0;
   let seq = 0;
   let active: { readonly abort: AbortController; readonly id: Frame["id"] } | undefined;
+  const recordBridgeHook = async (name: string, runs: number): Promise<void> => {
+    const bridge = object(servers[0])?.name;
+    if (localEffects !== true || typeof bridge !== "string" || !BRIDGE.test(bridge) || runs === 0) return;
+    const path = join(cwd, "..", "evidence", "hook.jsonl");
+    const row = `${agyAllowKey(`mcp_${bridge}_${name}`)}\n`;
+    // The fake waits for the same record that the real hook writes before it replies.
+    for (let i = 0; i < Math.min(runs, 2); i++) {
+      try { await appendFile(path, row, { mode: 0o600 }); }
+      catch (cause) {
+        if (!(cause instanceof Error) || !("code" in cause) || cause.code !== "ENOENT") throw cause;
+        return;
+      }
+    }
+  };
   const runPrompt = async (id: Frame["id"], actions: readonly Action[], turnSignal: AbortSignal, usage?: ObjectBody): Promise<void> => {
     for (const a of actions.slice(0, MAX_FRAMES)) {
       if (turnSignal.aborted) return;
@@ -224,9 +242,15 @@ const acpPeer = async (child: FakeChild, cwd: string, scenario: FakeAgyScenario,
         case "wait": await delay(a.ms, undefined, { signal: turnSignal }); break;
         case "evidence": {
           if (localEffects !== true) throw new Error(marker);
-          await writeFile(join(cwd, "..", "evidence", "hook.jsonl"), JSON.stringify({ decision: a.decision, tool: a.tool }) + "\n",
-            { flag: "wx", mode: 0o600 });
+          const path = join(cwd, "..", "evidence", a.decision === "deny" ? AGY_DENIAL_MARKER : "hook.jsonl");
+          await writeFile(path, a.decision === "deny" ? "" : `${agyAllowKey(a.tool)}\n`, { flag: "wx", mode: 0o600 });
           await trace({ kind: "evidence", decision: a.decision });
+          break;
+        }
+        case "evidence-fault": {
+          if (localEffects !== true) throw new Error(marker);
+          await writeFile(join(cwd, "..", "evidence", "hook.jsonl"), a.fault === "oversized" ? "x".repeat(65537) : "{\n",
+            { flag: "wx", mode: a.fault === "unsafe" ? 0o644 : 0o600 });
           break;
         }
         case "cwd-write": {
@@ -251,23 +275,32 @@ const acpPeer = async (child: FakeChild, cwd: string, scenario: FakeAgyScenario,
         }
         case "mcp": {
           const parallel = (a.sessions === 2 ? [1, 2] : [1]).map((n) =>
-            connect(servers[0], turnSignal, n * MAX_FRAMES + seq++, scenario.observeMcpSession));
+            n === 1 && retainedMcp !== undefined ? retainedMcp
+              : connect(servers[0], a.keepSession ? signal : turnSignal, n * MAX_FRAMES + seq++, scenario.observeMcpSession));
           await Promise.all(parallel.map(async (mcp) => {
-            await mcp.open();
+            if (mcp !== retainedMcp) {
+              await mcp.open();
+              if (a.keepSession) retainedMcp = mcp;
+            }
             try {
+              const firstId = retainedMcp === mcp ? turns * 64 : 0;
               if (a.lost) {
                 const tool = a.tools[0];
-                if (tool !== undefined) await mcp.call(tool, 0, AbortSignal.timeout(100)).catch(() => {});
+                if (tool !== undefined) {
+                  await recordBridgeHook(tool, a.hookRuns?.[0] ?? 1);
+                  await mcp.call(tool, firstId, AbortSignal.timeout(100)).catch(() => {});
+                }
                 return;
               }
-              const callBatch = (tools: readonly string[], start: number) => tools.slice(0, 32).map(async (tool, i) => {
-                const next = mcp.call(tool, start + i, undefined, (result) => scenario.observeToolResult?.(child.pid, result))
+              const callBatch = (tools: readonly string[], start: number, runs?: readonly number[]) => tools.slice(0, 32).map(async (tool, i) => {
+                await recordBridgeHook(tool, runs?.[i] ?? 1);
+                const next = mcp.call(tool, start + i, turnSignal, (result) => scenario.observeToolResult?.(child.pid, result))
                   .then((isError) => trace({ kind: "mcp_result", isError }));
                 if (a.duplicate === "parallel") await Promise.all([next, mcp.call(tool, start + i)]);
                 else await next;
                 if (a.duplicate === "after") await mcp.call(tool, start + i);
               });
-              const calls = Promise.all(callBatch(a.tools, 0));
+              const calls = Promise.all(callBatch(a.tools, firstId, a.hookRuns));
               if (a.whileHeld) update(a.whileHeld);
               const cancel = async () => {
                 if (a.cancelHeld === undefined) return;
@@ -275,13 +308,13 @@ const acpPeer = async (child: FakeChild, cwd: string, scenario: FakeAgyScenario,
                 if (!ready.aborted) await once(ready, "abort", { signal: turnSignal });
                 if (via === "mcp") {
                   if (mcp.cancel === undefined) throw new Error(marker);
-                  await mcp.cancel(0);
+                  await mcp.cancel(firstId);
                 } else if (via === "prompt") child.send({ id, result: { stopReason: "cancelled" } });
                 else update({ sessionUpdate: "tool_call_update", toolCallId: "fake-bridge-call", status: via,
                   rawInput: { toolName: `mcp_${object(servers[0])?.name}_${a.tools[0]}` } });
               };
               await Promise.all([calls, cancel()]);
-              if (a.lateTools) await Promise.all(callBatch(a.lateTools, 32));
+              if (a.lateTools) await Promise.all(callBatch(a.lateTools, firstId + 32, a.lateHookRuns));
             } finally {
               if (!turnSignal.aborted && !a.keepSession) await trace({ kind: "mcp_close", status: await mcp.close() });
             }

@@ -49,13 +49,16 @@ it("answers two held POSTs on one new reply and refuses concurrent retries", asy
   const continuation = { ...opening, stream: true, messages: [...opening.messages, assistant, { role: "user", content: ids.map(resultOf) }] };
   const replies = await Promise.all([relay.post(continuation), relay.post(continuation)]);
   const success = replies.find(r => r.status === 200);
-  const refused = replies.find(r => r.status === 400);
+  const refused = replies.find(r => r.status === 429);
   assert.ok(success && refused);
   const wire = await success.text();
   assert.match(wire, /"text":"continued"/);
   assert.match(wire, /event: message_stop/);
   assert.doesNotMatch(wire, /tool_use/);
-  assert.match(await refused.text(), /can not use this tool result/);
+  assert.match(await refused.text(), /already has a request in progress/);
+  const consumed = await relay.post(continuation);
+  assert.equal(consumed.status, 400);
+  assert.match(await consumed.text(), /can not use this tool result/);
   assert.equal((await relay.trace()).match(/"kind":"mcp_result","isError":false/g)?.length, 2);
   assert.equal(prompts, 1);
   assert.equal(relay.starts, 1);

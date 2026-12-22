@@ -119,7 +119,7 @@ export async function fakeRun(run: Run, ledger: ReturnType<typeof createLedger>,
       const opened = await acp.open({ cwd: `/fixture/${run}`, model: ctx.model, timeoutMs: LIMITS.startTimeoutMs,
         server: { type: "http", name: BRIDGE, url: "http://127.0.0.1:1/fixture", headers: [] } });
       if (!opened.ok) { child.value.killGroup(); return opened; }
-      return ok({ bridgeName: BRIDGE, prompt: (text, ms) => acp.prompt([{ type: "text", text }], ms),
+      return ok({ bridgeName: BRIDGE, checkControls: async () => ok(undefined), prompt: (text, ms) => acp.prompt([{ type: "text", text }], ms),
         cancel: acp.cancel, revoke: () => {}, stop: async () => { child.value.stdin.end(); await child.value.exited; } });
     },
   });

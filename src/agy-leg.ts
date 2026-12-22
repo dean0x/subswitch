@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { ServerResponse } from "node:http";
 import { createAgyAcp } from "./agy-acp.js";
-import type { AgyHookEvidence, AgyPrevention } from "./agy-controls.js";
+import { agyAllowKey, type AgyHookEvidence, type AgyPrevention } from "./agy-controls.js";
 import { createAgyConversations, type AgyConversationDeps, type AgyConversationReply, type AgySession } from "./agy-conversation.js";
 import { AGY_ERRORS, type AgyErrorCode } from "./agy-errors.js";
 import type { AgyToolUse } from "./agy-history.js";
@@ -177,12 +177,12 @@ const startSession = (options: AgyLegOptions, ready: AgyLegRuntime): AgyConversa
   const abort = (): void => { child.killGroup(); };
   if (signal.aborted) abort();
   else signal.addEventListener("abort", abort, { once: true });
-  let hookEvidence: AgyHookEvidence = "no_deny_record";
+  let hookEvidence: AgyHookEvidence = "evidence_unavailable";
   const stop: AgySession["stop"] = async (inspectEvidence = false) => {
     child.killGroup();
     binding.value.revoke();
     await child.exited;
-    if (inspectEvidence) hookEvidence = await workspaces.readEvidence(workspace);
+    if (inspectEvidence) hookEvidence = (await workspaces.readEvidence(workspace)).status;
     await remove();
   };
   try {
@@ -192,14 +192,31 @@ const startSession = (options: AgyLegOptions, ready: AgyLegRuntime): AgyConversa
       ...(options.probe === undefined ? {} : { admitPrompt: options.probe.admitPrompt }) });
     const opened = await acp.open({ cwd: workspace.cwd, server, model: context.model, timeoutMs: provider.startTimeoutMs });
     if (!opened.ok) { await stop(); return opened; }
+    const checkControls: AgySession["checkControls"] = async (phase) => {
+      if (!(await workspaces.check(workspace)).ok) return err("controls_unavailable");
+      const evidence = await workspaces.readEvidence(workspace, phase !== "answer");
+      if (evidence.status === "deny_present") return err("builtin_tool_blocked");
+      if (evidence.status !== "no_deny_record") return err("controls_unavailable");
+      if (typeof phase !== "string") {
+        const needed = new Map<string, number>();
+        for (const name of phase) {
+          const key = agyAllowKey(`mcp_${workspace.bridgeName}_${name}`);
+          const count = (needed.get(key) ?? 0) + 1;
+          if ((evidence.allows.get(key) ?? 0) < count) return err("controls_unavailable");
+          needed.set(key, count);
+        }
+      }
+      return ok(undefined);
+    };
     const prompt: AgySession["prompt"] = async (text, timeoutMs) => {
       const result = await acp.prompt([{ type: "text", text }], timeoutMs);
-      // A deny can reach the hook without an ACP tool update. It rules out a
-      // successful reply, but cannot prove that agy honored the refusal.
-      if (result.ok && await workspaces.readEvidence(workspace) === "deny_present") return err("builtin_tool_blocked");
-      return result;
+      if (!result.ok) return result;
+      // A denial does not prove that agy stopped the tool.
+      const evidence = await workspaces.readEvidence(workspace);
+      if (evidence.status === "deny_present") return err("builtin_tool_blocked");
+      return evidence.status === "evidence_unavailable" ? err("controls_unavailable") : result;
     };
-    return ok({ bridgeName: workspace.bridgeName, prompt,
+    return ok({ bridgeName: workspace.bridgeName, checkControls, prompt,
       revoke: binding.value.revoke, cancel: acp.cancel, stop, hookEvidence: () => hookEvidence });
   } finally { signal.removeEventListener("abort", abort); }
 };

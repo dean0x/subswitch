@@ -260,20 +260,22 @@ const legFixture = async (t: TestContext, scenario: Parameters<typeof fakeAgy>[1
     else await handler.handleMessages(req, res, bytes, JSON.parse(bytes.toString("utf8")), "neon");
   });
   t.after(async () => {
-    await handler?.close?.();
+    const closed = handler?.close?.();
     mcp.close();
     fake.stop();
     relay.closeAllConnections();
     await new Promise<void>((resolve) => relay.close(() => resolve()));
+    await closed;
     await rm(dir, { recursive: true });
   });
   assert.ok((await listenServer(relay, 0, "127.0.0.1")).ok);
   const { port } = relay.address() as AddressInfo;
   const entryPath = scenario?.hookEntry ?? "/mock/hook.js";
   const nodePath = scenario?.hookEntry === undefined ? "/mock/node" : realpathSync(process.execPath);
+  let missingHook = options.missingHook;
   const prepared = await prepareAgyWorkspaces(dir, port, { entryPath, nodePath,
     fileFs: { uid: 100, realpath: (path) => path, checkExecutable: () => {},
-      lstat: (path) => ({ uid: 100, mode: 0o755, isFile: () => (path === entryPath && !options.missingHook) || path === nodePath,
+      lstat: (path) => ({ uid: 100, mode: 0o755, isFile: () => (path === entryPath && !missingHook) || path === nodePath,
         isDirectory: () => path !== entryPath && path !== nodePath }) } });
   const prepare = async () => {
     if (!prepared.ok) return err(prepared.error.code);
@@ -291,7 +293,7 @@ const legFixture = async (t: TestContext, scenario: Parameters<typeof fakeAgy>[1
     pingIntervalMs: 15, logger });
   const post = (body: object, suffix = "") => fetch(`http://127.0.0.1:${port}/v1/messages${suffix}`,
     { method: "POST", body: JSON.stringify(body), signal: AbortSignal.timeout(3000) });
-  return { post, logs, signals, spawns, bridgePosts, close: () => handler?.close?.(), usagePath: join(dir, "agy-usage", String(port)), dir,
+  return { post, logs, signals, spawns, bridgePosts, loseHook: () => { missingHook = true; }, close: () => handler?.close?.(), usagePath: join(dir, "agy-usage", String(port)), dir,
     trace: () => readFile(join(dir, "trace.jsonl"), "utf8"), files: () => readdir(dir) };
 };
 
@@ -419,6 +421,84 @@ const resultRequest = (opening: ReturnType<typeof toolOpening>, call: Awaited<Re
 });
 const traceRows = (trace: string): { kind: string; argv?: string[]; cwd?: string; params?: { mcpServers: { url: string }[] } }[] =>
   trace.trim().split("\n").map(line => JSON.parse(line));
+const assertControlsUnavailable = async (response: Response) => {
+  const body = await response.text();
+  assert.equal(response.status, 503, body);
+  assert.match(body, /could not set up the required agy tool controls/);
+  assert.doesNotMatch(body, /tool_use/);
+};
+
+for (const [label, tools, hookRuns] of [
+  ["has no hook run", ["Read"], [0]],
+  ["has only one record for two calls of the same tool", ["Read", "Read"], [1, 0]],
+] as const) it(`does not expose a bridge batch that ${label}`, async (t) => {
+  const fixture = await legFixture(t, { prompts: [[{ kind: "mcp", tools, hookRuns }]] });
+  await assertControlsUnavailable(await fixture.post(toolOpening()));
+});
+
+it("does not use a surplus record to prove a later call", async (t) => {
+  const fixture = await legFixture(t, { prompts: [[{ kind: "mcp", tools: ["Read"], hookRuns: [2],
+    lateTools: ["Read"], lateHookRuns: [0] }]] });
+  const opening = toolOpening();
+  const first = await held(await fixture.post(opening));
+  await assertControlsUnavailable(await fixture.post(resultRequest(opening, first)));
+});
+
+it("does not send a follow-up prompt after the hook entry disappears", async (t) => {
+  const prompts: unknown[] = [];
+  const fixture = await legFixture(t, { observePrompt: (prompt) => prompts.push(prompt),
+    prompts: [[{ kind: "text", deltas: ["first reply"] }]] });
+  const opening = toolOpening();
+  const first = await fixture.post(opening);
+  assert.equal(first.status, 200);
+  const assistant = await first.json();
+  fixture.loseHook();
+  await assertControlsUnavailable(await fixture.post({ ...opening,
+    messages: [...opening.messages, assistant, { role: "user", content: "second prompt" }] }));
+  assert.equal(prompts.length, 1);
+});
+
+it("does not answer a held call after the hook entry disappears", async (t) => {
+  const results: unknown[] = [];
+  const fixture = await legFixture(t, { observeToolResult: (_pid, result) => results.push(result),
+    prompts: [[{ kind: "mcp", tools: ["Read"], keepSession: true }]] });
+  const opening = toolOpening();
+  const first = await held(await fixture.post(opening));
+  fixture.loseHook();
+  await assertControlsUnavailable(await fixture.post(resultRequest(opening, first)));
+  assert.ok(results.every(result => (result as { isError?: boolean } | undefined)?.isError === true));
+});
+
+for (const fault of ["unsafe", "oversized", "malformed"] as const) it(`stops at prompt end with ${fault} evidence`, async (t) => {
+  const fixture = await legFixture(t, { prompts: [[{ kind: "evidence-fault", fault }]] });
+  await assertControlsUnavailable(await fixture.post(toolOpening()));
+});
+
+it("keeps the allow file within its limit across more than 1200 calls", async (t) => {
+  const calls = 32;
+  const rounds = 38;
+  const batch = { kind: "mcp", tools: Array<string>(calls).fill("Read"), keepSession: true } as const;
+  const fixture = await legFixture(t, { prompts: Array.from({ length: rounds }, () => [batch, { kind: "text", deltas: ["done"] }] as const) },
+    { limits: { maxHeldCalls: calls, toolCallWindowMs: 60 } });
+  const opening = toolOpening();
+  const messages: unknown[] = [...opening.messages];
+  let reply = await fixture.post(opening);
+  for (let i = 0; i < rounds; i++) {
+    assert.equal(reply.status, 200, `batch ${i + 1}`);
+    const assistant = await reply.json() as { stop_reason: string; content: { id: string }[] };
+    assert.equal(assistant.stop_reason, "tool_use");
+    assert.equal(assistant.content.length, calls);
+    messages.push(assistant, { role: "user", content: assistant.content.map(({ id }) =>
+      ({ type: "tool_result", tool_use_id: id, content: "ok" })) });
+    reply = await fixture.post({ ...opening, messages });
+    assert.equal(reply.status, 200, reply.ok ? `results ${i + 1}` : await reply.text());
+    const done = await reply.json() as { stop_reason: string };
+    assert.equal(done.stop_reason, "end_turn");
+    messages.push(done, { role: "user", content: "keep going" });
+    if (i < rounds - 1) reply = await fixture.post({ ...opening, messages });
+  }
+});
+
 const assertWorkspacePath = (relay: { dir: string; port: number }, cwd: string) => {
   const root = `${realpathSync(relay.dir)}/agy/${relay.port}/`;
   assert.ok(cwd.startsWith(root));
@@ -737,7 +817,7 @@ const assertPreventionStop = async (fixture: Awaited<ReturnType<typeof legFixtur
 it("stops on each unproved prevention outcome", async (t) => {
   const hookEntry = realpathSync(fileURLToPath(new URL("../../dist/agy-deny-hook.js", import.meta.url)));
   for (const [name, prompts, hookResult] of [
-    ["deny line only", [{ kind: "evidence", decision: "deny", tool: "search_web" }]],
+    ["denial evidence only", [{ kind: "evidence", decision: "deny", tool: "search_web" }]],
     ["outgoing reject once", [{ kind: "request", method: "session/request_permission", params: { toolCall: { toolCallId: "fixture-call" },
       options: [{ kind: "reject_once", optionId: "no" }] } }]],
     ["missing completed update", [builtinUpdate]],

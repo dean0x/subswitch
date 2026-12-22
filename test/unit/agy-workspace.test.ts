@@ -245,31 +245,40 @@ it("refuses symlinked or non-private workspace parents and does not follow a sta
   assert.deepEqual(await readdir(outside), []);
 });
 
-it("reads only complete bounded records from an owned evidence file", async (t) => {
-  const prepared = await prepareAgyWorkspaces(await rootFor(t), port, deps());
-  assert.ok(prepared.ok);
-  const created = await prepared.value.create();
-  assert.ok(created.ok);
-  cleanupFirst(t, () => prepared.value.remove(created.value));
-  const path = created.value.evidencePath;
-  const deny = '{"decision":"deny","tool":"search_web"}';
-  await writeFile(path, `{"decision":"allow","tool":"search_web"}\n${deny}`, { mode: 0o600 });
-  assert.equal(await prepared.value.readEvidence(created.value), "no_deny_record");
-  await writeFile(path, `${deny}\n`);
-  assert.equal(await prepared.value.readEvidence(created.value), "deny_present");
-  await writeFile(path, `${deny}\n${"x".repeat(64 * 1024)}`);
-  assert.equal(await prepared.value.readEvidence(created.value), "no_deny_record");
-});
-
-it("does not follow a link to a denial record outside the evidence folder", async (t) => {
+const evidenceWorkspace = async (t: TestContext) => {
   const root = await rootFor(t);
   const prepared = await prepareAgyWorkspaces(root, port, deps());
   assert.ok(prepared.ok);
   const created = await prepared.value.create();
   assert.ok(created.ok);
   cleanupFirst(t, () => prepared.value.remove(created.value));
+  return { root, workspace: created.value, manager: prepared.value };
+};
+
+it("counts complete allow records and clears them on request", async (t) => {
+  const { workspace, manager } = await evidenceWorkspace(t);
+  const key = "a".repeat(64);
+  await writeFile(workspace.evidencePath, `${key}\n`.repeat(2), { mode: 0o600 });
+  assert.deepEqual(await manager.readEvidence(workspace, true), { status: "no_deny_record", allows: new Map([[key, 2]]) });
+  assert.deepEqual(await manager.readEvidence(workspace), { status: "no_deny_record", allows: new Map() });
+  await writeFile(workspace.evidencePath, key);
+  assert.deepEqual(await manager.readEvidence(workspace), { status: "evidence_unavailable" });
+});
+
+for (const blockage of ["full allow file", "stale lock"]) it(`finds a denial with a ${blockage}`, async (t) => {
+  const { workspace, manager } = await evidenceWorkspace(t);
+  const { evidencePath } = workspace;
+  if (blockage === "full allow file") await writeFile(evidencePath, "x".repeat(64 * 1024), { mode: 0o600 });
+  else await writeFile(`${evidencePath}.lock`, "", { mode: 0o600 });
+  await writeFile(join(dirname(evidencePath), "denied"), "", { mode: 0o600 });
+  assert.deepEqual(await manager.readEvidence(workspace), { status: "deny_present" });
+});
+
+it("does not follow a link to evidence outside the evidence folder", async (t) => {
+  const { root, workspace, manager } = await evidenceWorkspace(t);
   const outside = join(root, "outside.jsonl");
-  await writeFile(outside, '{"decision":"deny","tool":"search_web"}\n', { mode: 0o600 });
-  await symlink(outside, created.value.evidencePath);
-  assert.equal(await prepared.value.readEvidence(created.value), "no_deny_record");
+  await writeFile(outside, `${"b".repeat(64)}\n`, { mode: 0o600 });
+  await symlink(outside, workspace.evidencePath);
+  assert.deepEqual(await manager.readEvidence(workspace, true), { status: "evidence_unavailable" });
+  assert.equal(await readFile(outside, "utf8"), `${"b".repeat(64)}\n`);
 });

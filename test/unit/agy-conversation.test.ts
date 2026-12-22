@@ -20,7 +20,8 @@ const options = { maxConversations: 4, maxLiveProcesses: 2, maxActivePrompts: 2,
   conversationIdleMs: 100, toolCallWindowMs: 10, startTimeoutMs: 500, requestTimeoutMs: 1000,
   streamIdleTimeoutMs: 200, maxPromptBytes: 4096, maxRunOutputTokens: 32_000 };
 
-const rig = (limits: Partial<typeof options> = {}, ids: readonly string[] = [], beforeStart?: () => Promise<void>) => {
+type Check = (phase: "prompt" | "answer" | readonly string[]) => Promise<ReturnType<typeof ok<void>>>;
+const rig = (limits: Partial<typeof options> = {}, ids: readonly string[] = [], beforeStart?: () => Promise<void>, check?: Check) => {
   let now = 0;
   let draws = 0;
   const timers = new Map<() => void, number>();
@@ -35,7 +36,7 @@ const rig = (limits: Partial<typeof options> = {}, ids: readonly string[] = [], 
     reportPrevention: (result: string) => { events.push(result); },
     recordUsage: (sample: unknown) => { usage.push(sample); },
     start: async (context) => {
-      const peer = fakeProcess(context);
+      const peer = fakeProcess(context, check);
       processes.push(peer);
       if (beforeStart !== undefined) await beforeStart();
       return ok(peer.session);
@@ -57,13 +58,14 @@ const rig = (limits: Partial<typeof options> = {}, ids: readonly string[] = [], 
   return { submit, advance, process, processes, manager, events, usage };
 };
 
-const fakeProcess = (ctx: Parameters<AgyConversationDeps["start"]>[0]) => {
+const fakeProcess = (ctx: Parameters<AgyConversationDeps["start"]>[0], checkControls: Check = async () => ok(undefined)) => {
   const prompts: string[] = [];
   const operations: string[] = [];
   const sessionOwner = {};
   const turns: ReturnType<typeof deferred<Awaited<ReturnType<AgySession["prompt"]>>>>[] = [];
   let reqId = 0;
-  const session: AgySession = {
+  const session: AgySession & { checkControls: Check } = {
+    checkControls,
     bridgeName: "ssabcdefghijklmnop",
     prompt: (prompt) => { prompts.push(prompt); const run = deferred<Awaited<ReturnType<AgySession["prompt"]>>>(); turns.push(run); return run.promise; },
     cancel: () => { operations.push("cancel"); return ok(undefined); },
@@ -112,12 +114,57 @@ const holdTwo = async (r: ReturnType<typeof rig>) => {
   const first = start.peer.call();
   const second = start.peer.call();
   r.advance(10);
+  await tick();
   const ids = start.res.uses.map(({ id }) => id);
   assert.equal(ids.length, 2);
   const [a, b] = ids;
   assert.ok(a && b && a !== b);
   return { ...start, first, second, a, b, history: [...start.input, assistant(start.res.uses)] };
 };
+
+it("does not send a prompt after the client leaves during its control check", async () => {
+  const gate = deferred<ReturnType<typeof ok<void>>>();
+  const r = rig({}, [], undefined, () => gate.promise);
+  const { peer, res } = await begin(r);
+  res.disconnect();
+  gate.resolve(ok(undefined));
+  await tick();
+  assert.deepEqual(peer.prompts, []);
+  assert.ok(peer.operations.includes("stop"));
+});
+
+it("retains the text sent during a release check in the held history", async () => {
+  const gate = deferred<ReturnType<typeof ok<void>>>();
+  const r = rig({}, [], undefined, (phase) => typeof phase === "string" ? Promise.resolve(ok(undefined)) : gate.promise);
+  const { peer, res, input } = await begin(r);
+  assert.ok(peer.call().held.ok);
+  r.advance(10);
+  peer.updateText("text between release and check");
+  assert.equal(res.uses.length, 0);
+  gate.resolve(ok(undefined));
+  await tick();
+  const id = res.uses[0]?.id;
+  assert.ok(id);
+  assert.deepEqual(res.deltas, ["text between release and check"]);
+  const next = r.submit([...input, assistant([{ type: "text", text: res.deltas.join("") }, ...res.uses]), user([result(id)])]);
+  assert.ok(next.admitted.ok);
+});
+
+it("consumes admitted results and refuses the same request while their check waits", async () => {
+  const gate = deferred<ReturnType<typeof ok<void>>>();
+  const r = rig({}, [], undefined, (phase) => phase === "answer" ? gate.promise : Promise.resolve(ok(undefined)));
+  const h = await holdTwo(r);
+  const messages = [...h.history, user([result(h.a), result(h.b)])];
+  const next = r.submit(messages);
+  assert.ok(next.admitted.ok);
+  assert.deepEqual(h.first.answers, []);
+  assert.deepEqual(r.submit(messages).admitted, err("conversation_busy"));
+  h.first.lose();
+  gate.resolve(ok(undefined));
+  await tick();
+  assert.deepEqual(h.second.answers, []);
+  assert.deepEqual(next.failures, ["result_not_used"]);
+});
 
 it("answers a whole ordered batch once and resumes the same prompt", async () => {
   const r = rig();
@@ -128,6 +175,7 @@ it("answers a whole ordered batch once and resumes the same prompt", async () =>
   const next = [...h.history, user([result(h.a), result(h.b, [{ type: "text", text: "failed" }], true)]), user("separate reminder")];
   const res = r.submit(next);
   assert.ok(res.admitted.ok);
+  await tick();
   assert.deepEqual(h.first.answers, [{ isError: false, content: [{ type: "text", text: "answer" }] }]);
   assert.deepEqual(h.second.answers, [{ isError: true, content: [{ type: "text", text: "failed" },
     { type: "text", text: "Additional user text follows:\nseparate reminder" }] }]);
@@ -248,6 +296,7 @@ it("reuses a clean cancel only with the exact prior history and streamed text", 
   peer.end("cancelled");
   await tick();
   assert.ok(r.submit([...input, assistant("partial"), user("next"), user("reminder")]).admitted.ok);
+  await tick();
   assert.equal(peer.prompts[1], "next\nreminder");
   assert.equal(r.processes.length, 1);
 });
@@ -303,10 +352,12 @@ it("does not replay a consumed call when an MCP write or ACP prompt fails", asyn
   const { peer, res, input } = await begin(r);
   peer.call({ closeOnAnswer: true });
   r.advance(10);
+  await tick();
   const id = res.uses[0]?.id;
   assert.ok(id);
   const continuation = [...input, assistant(res.uses), user([result(id)])];
   const next = r.submit(continuation);
+  await tick();
   assert.deepEqual(next.failures, ["process_exited"]);
   assert.deepEqual(r.submit(continuation).admitted, err("result_not_used"));
 
@@ -349,6 +400,7 @@ it("checks new IDs against recently consumed IDs", async () => {
   const h = await holdTwo(r);
   const res = r.submit([...h.history, user([result(h.a), result(h.b)])]);
   assert.ok(res.admitted.ok);
+  await tick();
   assert.deepEqual(h.peer.call().held, err("tool_id_collision"));
   assert.deepEqual(res.failures, ["tool_id_collision"]);
   assert.deepEqual(res.uses, []);
@@ -505,6 +557,7 @@ it("records the difference between prompt usage snapshots on the same process", 
   peer.end("end_turn", { inputTokens: 50, outputTokens: 11 });
   await tick();
   assert.ok(r.submit([...input, assistant("one"), user("next")]).admitted.ok);
+  await tick();
   peer.end("end_turn", { inputTokens: 60, outputTokens: 13 });
   await tick();
   assert.deepEqual(r.usage, [

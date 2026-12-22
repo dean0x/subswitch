@@ -35,6 +35,7 @@ export interface AgyConversationReply {
 
 export interface AgySession {
   readonly bridgeName: string;
+  readonly checkControls: (phase: "prompt" | "answer" | readonly string[]) => Promise<Outcome>;
   readonly prompt: (text: string, timeoutMs: number) => Promise<Outcome<PromptEnd>>;
   readonly cancel: () => Outcome;
   readonly revoke: () => void;
@@ -124,6 +125,8 @@ interface Turn {
 type State =
   | { readonly type: "starting"; readonly reply: AgyConversationReply }
   | { readonly type: "streaming" | "collecting"; readonly reply: AgyConversationReply }
+  | { readonly type: "preparing" | "releasing"; readonly reply: AgyConversationReply }
+  | { readonly type: "answering"; readonly reply: AgyConversationReply; readonly key: AgyHistoryKey; readonly entries: readonly Entry[] }
   | { readonly type: "held"; readonly key: AgyHistoryKey }
   | { readonly type: "idle"; readonly key: AgyHistoryKey; readonly since: number;
       readonly cancelled?: { readonly count: number; readonly assistant: AgyHistoryKey } }
@@ -158,9 +161,9 @@ type Event =
   | { readonly type: "failure"; readonly error: AgyErrorCode };
 
 const replyOf = (state: State): AgyConversationReply | undefined =>
-  state.type === "starting" || state.type === "streaming" || state.type === "collecting" ? state.reply : undefined;
+  "reply" in state ? state.reply : undefined;
 const open = (state: State): boolean => state.type === "streaming" || state.type === "collecting";
-const active = (state: State): boolean => open(state) || state.type === "starting" || state.type === "held"
+const active = (state: State): boolean => replyOf(state) !== undefined || state.type === "held"
   || (state.type === "closing" && state.reason === "cancel");
 const scheduleTimer = (ms: number, call: () => void): Disarm => {
   const timer = setTimeout(call, ms);
@@ -283,7 +286,7 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
     }
     const reportPrevention = (): void => {
       if (slot.violation === undefined) return;
-      deps.reportPrevention?.(slot.violation.result(), session?.hookEvidence?.() ?? "no_deny_record", slot.violation.searchWeb);
+      deps.reportPrevention?.(slot.violation.result(), session?.hookEvidence?.() ?? "evidence_unavailable", slot.violation.searchWeb);
       delete slot.violation;
     };
     slot.cleanup = Promise.resolve(stopped).then(() => {
@@ -321,12 +324,12 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
   const pushText = (slot: Slot, turn: Turn, text: string): void => {
     if (text === "") return;
     const state = slot.state;
-    if (state.type === "held") {
+    if (state.type === "held" || state.type === "answering") {
       turn.bufferedBytes += Buffer.byteLength(text);
       if (turn.bufferedBytes > BUFFER_BYTES) { stop(slot, "acp_protocol"); return; }
-      if (turn.outputBytes + turn.bufferedBytes > turn.maxBytes) { maxOutput(slot, turn); return; }
+      if (turn.outputBytes + turn.bufferedBytes > turn.maxBytes) { maxOutput(slot, turn, replyOf(state)); return; }
       turn.buffer.push(text);
-    } else if (state.type === "streaming" || state.type === "collecting") {
+    } else if (state.type === "streaming" || state.type === "collecting" || state.type === "releasing") {
       const raw = Buffer.from(text);
       const remaining = Math.min(turn.maxBytes - turn.outputBytes, turn.segment.maxBytes - turn.segment.bytes);
       let size = Math.min(raw.length, remaining);
@@ -371,12 +374,13 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
   };
   const handleUpdate = (slot: Slot, update: ObjectValue): void => {
     const turn = slot.turn;
-    if (turn !== undefined && (open(slot.state) || slot.state.type === "held")) silence(slot, turn);
+    const receiving = open(slot.state) || slot.state.type === "held" || slot.state.type === "releasing" || slot.state.type === "answering";
+    if (turn !== undefined && receiving) silence(slot, turn);
     if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
       handleTool(slot, turn, update);
       return;
     }
-    if (turn === undefined || !(open(slot.state) || slot.state.type === "held")) return;
+    if (turn === undefined || !receiving) return;
     switch (update.sessionUpdate) {
       case "agent_message_chunk": {
         const block = object(update.content);
@@ -397,7 +401,11 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
   };
   const hold = (slot: Slot, turn: Turn, call: AgyMcpCall): Outcome => {
     if (slot.turn !== turn) return err("late_tool_call");
-    if (!open(slot.state)) return slot.state.type === "starting" ? err("conversation_busy") : refuse(slot, "late_tool_call");
+    if (!open(slot.state)) {
+      if (slot.state.type === "starting" || slot.state.type === "preparing") return err("conversation_busy");
+      stop(slot, "late_tool_call");
+      return err("late_tool_call");
+    }
     if (!call.isOpen() || !turn.permissionTools.has(call.name) || turn.requests.has(call.requestId)
       || (turn.mcpSession !== undefined && turn.mcpSession !== call.session)) return err("tool_results_mismatch");
     if (turn.entries.size >= limits.maxHeldCalls || turn.requests.size >= 4 * limits.maxHeldCalls) {
@@ -420,20 +428,39 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
     }
     return ok(undefined);
   };
+  const attest = (slot: Slot, turn: Turn, check: Parameters<AgySession["checkControls"]>[0], next: () => void): void => {
+    const session = slot.session;
+    if (session === undefined) { stop(slot, "process_exited"); return; }
+    const state = slot.state;
+    const finish = (result: Outcome): void => {
+      if (slot.turn !== turn || slot.state !== state) return;
+      if (!result.ok) {
+        if (result.error === "builtin_tool_blocked") violate(slot, undefined);
+        else stop(slot, result.error);
+        return;
+      }
+      next();
+    };
+    void session.checkControls(check).then(finish, () => { finish(err("controls_unavailable")); });
+  };
   const closeWindow = (slot: Slot, turn: Turn): void => {
     if (slot.state.type !== "collecting") return;
     const entries = [...turn.entries.values()];
     if (entries.length === 0 || entries.some((entry) => entry.sent || !entry.call.isOpen())) { stop(slot, "result_not_used"); return; }
     const uses = entries.map(({ use }) => use);
     if (deps.admitTools?.(uses) === false) { stop(slot, "tool_results_mismatch"); return; }
-    const key = assistantKey(turn, uses);
-    if (!key.ok) { stop(slot, "acp_protocol"); return; }
     const reply = slot.state.reply;
-    for (const entry of entries) entry.sent = true;
-    phase(slot, { type: "held", key: key.value });
-    clearReply(slot);
-    reply.usage?.(segmentUsage(turn));
-    reply.tools(uses);
+    phase(slot, { type: "releasing", reply });
+    attest(slot, turn, uses.map(({ name }) => name), () => {
+      if (entries.some(({ call }) => !call.isOpen())) { stop(slot, "result_not_used"); return; }
+      const key = assistantKey(turn, uses);
+      if (!key.ok) { stop(slot, "acp_protocol"); return; }
+      for (const entry of entries) entry.sent = true;
+      phase(slot, { type: "held", key: key.value });
+      clearReply(slot);
+      reply.usage?.(segmentUsage(turn));
+      reply.tools(uses);
+    });
   };
   const endTurn = (slot: Slot, turn: Turn, result: Outcome<PromptEnd>): void => {
     if (slot.turn !== turn) return;
@@ -453,7 +480,7 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
       deps.onCleanCancel?.();
       return;
     }
-    if (turn.entries.size > 0) { stop(slot, "result_not_used"); return; }
+    if (turn.entries.size > 0 || state.type === "answering") { stop(slot, "result_not_used"); return; }
     const reply = replyOf(state);
     if (reply === undefined) return;
     const usage = segmentUsage(turn);
@@ -476,7 +503,8 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
     const baseline = slot.counters;
     const turn: Turn = { mcp: {
       tools: body.tools,
-      callWindow: () => slot.turn !== turn ? "closed" : slot.state.type === "starting" ? "not_started" : open(slot.state) ? "open" : "closed",
+      callWindow: () => slot.turn !== turn ? "closed" : (slot.state.type === "starting" || slot.state.type === "preparing")
+        ? "not_started" : open(slot.state) ? "open" : "closed",
       hold: (call) => dispatch(slot, { type: "call", turn, call }),
       lost: (call) => { dispatch(slot, { type: "lost", turn, call }); },
       fail: (error) => { dispatch(slot, { type: "failure", error }); },
@@ -491,17 +519,21 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
   const prompt = (slot: Slot, turn: Turn, reply: AgyConversationReply, text: string): void => {
     const session = slot.session;
     if (session === undefined) { stop(slot, "process_exited"); return; }
-    phase(slot, { type: "streaming", reply });
-    turn.inputBytes = Buffer.byteLength(text);
-    turn.segment.inputBytes = turn.inputBytes;
-    turn.started = true;
-    reply.begin?.(segmentUsage(turn));
-    silence(slot, turn);
+    phase(slot, { type: "preparing", reply });
     turn.deadline = schedule(limits.requestTimeoutMs, () => { dispatch(slot, { type: "failure", error: "turn_timeout" }); });
-    void session.prompt(text, limits.requestTimeoutMs).then(
-      (result) => dispatch(slot, { type: "end", turn, result }),
-      () => dispatch(slot, { type: "failure", error: "acp_protocol" }),
-    );
+    attest(slot, turn, "prompt", () => {
+      if (reply.signal.aborted) { stop(slot); return; }
+      phase(slot, { type: "streaming", reply });
+      turn.inputBytes = Buffer.byteLength(text);
+      turn.segment.inputBytes = turn.inputBytes;
+      turn.started = true;
+      reply.begin?.(segmentUsage(turn));
+      silence(slot, turn);
+      void session.prompt(text, limits.requestTimeoutMs).then(
+        (result) => dispatch(slot, { type: "end", turn, result }),
+        () => { if (slot.turn === turn) dispatch(slot, { type: "failure", error: "acp_protocol" }); },
+      );
+    });
   };
   const admit = (slot: Slot, event: Extract<Event, { type: "request" }>): Outcome => {
     const { body, reply, tail, key, base } = event;
@@ -537,17 +569,20 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
     turn.inputBytes += inputBytes;
     turn.segment = { key, count: body.messages.length, parts: [], bytes: 0, inputBytes,
       baseline: turn.latest ?? turn.baseline, maxBytes: Math.min(body.maxOutputTokens * AGY_TOKEN_BYTES, turn.maxBytes) };
-    phase(slot, { type: "streaming", reply });
+    phase(slot, { type: "answering", reply, key: base, entries });
     listen(slot, reply);
     reply.begin?.(segmentUsage(turn));
-    for (const [index, entry] of entries.entries()) {
-      const answer = answers.value[index];
-      if (answer === undefined || !entry.call.answer(answer)) { stop(slot, "process_exited"); return ok(undefined); }
-    }
-    const buffered = turn.buffer;
-    turn.buffer = [];
-    turn.bufferedBytes = 0;
-    for (const text of buffered) { if (slot.turn !== turn) break; pushText(slot, turn, text); }
+    attest(slot, turn, "answer", () => {
+      phase(slot, { type: "streaming", reply });
+      for (const [index, entry] of entries.entries()) {
+        const answer = answers.value[index];
+        if (answer === undefined || !entry.call.answer(answer)) { stop(slot, "process_exited"); return; }
+      }
+      const buffered = turn.buffer;
+      turn.buffer = [];
+      turn.bufferedBytes = 0;
+      for (const text of buffered) { if (slot.turn !== turn) break; pushText(slot, turn, text); }
+    });
     return ok(undefined);
   };
 
@@ -556,7 +591,8 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
     switch (event.type) {
       case "request": return admit(slot, event);
       case "disconnect":
-        if (slot.state.type === "starting") stop(slot);
+        if (slot.state.type === "starting" || slot.state.type === "preparing" || slot.state.type === "releasing"
+          || slot.state.type === "answering") stop(slot);
         else if (open(slot.state) && turn !== undefined) {
           if (turn.entries.size > 0) { stop(slot); break; }
           clearReply(slot);
@@ -568,7 +604,10 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
         break;
       case "call": return hold(slot, event.turn, event.call);
       case "lost":
-        if (turn === event.turn && [...turn.entries.values()].some(({ call }) => call === event.call)) stop(slot, "result_not_used");
+        if (turn === event.turn) {
+          const entries = slot.state.type === "answering" ? slot.state.entries : turn.entries.values();
+          for (const { call } of entries) if (call === event.call) { stop(slot, "result_not_used"); break; }
+        }
         break;
       case "update": handleUpdate(slot, event.update); break;
       case "end": endTurn(slot, event.turn, event.result); break;
@@ -624,6 +663,9 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
     const orphan = resultIds.some((id) => liveIds.get(id)?.state.type !== "held");
     const prior = readAgyHistory(prefix);
     const priorKey = prior.ok ? hashAgyHistory(model, prior.value) : prior;
+    if (priorKey.ok && [...slots].some(({ state }) => state.type === "answering" && state.key === priorKey.value)) {
+      return err("conversation_busy");
+    }
     const matches = [...slots].filter(({ state }) => (state.type === "held" || state.type === "idle") && priorKey.ok && state.key === priorKey.value);
     const held = matches.find(({ state }) => state.type === "held");
     if (matches.length > 1) {

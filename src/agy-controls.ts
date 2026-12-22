@@ -1,7 +1,13 @@
+import { createHash } from "node:crypto";
 import type { ObjectValue } from "./plain-object.js";
 
 export type AgyPrevention = "refused_by_agy" | "prevention_unknown";
-export type AgyHookEvidence = "deny_present" | "no_deny_record";
+export type AgyHookEvidence = "deny_present" | "no_deny_record" | "evidence_unavailable";
+
+export const AGY_DENIAL_MARKER = "denied";
+export const AGY_ALLOW_RECORD_BYTES = 65;
+// The route allows names up to its body limit. Identify the full name in a fixed-size record.
+export const agyAllowKey = (name: string): string => createHash("sha256").update(name).digest("hex");
 
 // This table does not change at run time. A fake result cannot change a class status.
 export const AGY_CONTROL_MATRIX = [
