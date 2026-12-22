@@ -30,6 +30,8 @@ permissions, and execution loop.
   Paid models need explicit opt-in and can incur charges. See [Cursor (CLI)](#cursor-cli).
 - **Claude Code → Z.ai:** Select a qualified `zai:` model after you opt in.
   Read the [Z.ai terms and setup](#zai-glm-coding-plan) first. The live protocol check is still pending.
+- **Claude Code → agy:** Opt in with `subswitch login agy` and use a listed `agy:` name.
+  See [agy (per-turn route)](#agy-per-turn-route).
 - **Codex → Claude:** registered Claude models and aliases are translated to
   Messages. OpenAI models continue to OpenAI. Reverse-enabled sessions adapt the
   collaboration namespace so cross-provider task messages are readable.
@@ -46,6 +48,7 @@ Claude Code ──► SubSwitch ──► OpenAI for selected OpenAI models
                          ├─► Kimi for Kimi models
                          ├─► Cursor CLI for cursor: models
                          ├─► Z.ai for zai: models (opt-in)
+                         ├─► agy for agy: models (opt-in)
                          └─► Anthropic for other requests
 
 Codex ───────► SubSwitch ──► Anthropic for selected Claude models
@@ -268,7 +271,7 @@ An older relay refuses a config file with this key.
 - The relay ignores an entry if the source does not resolve, its provider is off, or the Claude model is not valid.
   A Kimi or Cursor source does not need a provider block. An explicit off setting excludes the source.
   Together needs its block for direct requests and for this table.
-  Z.ai cannot be a source. A `zai:` entry fails config load.
+  Z.ai and `agy` cannot be sources. A `zai:` or `agy:` entry fails config load.
   A request for a removed Gemini model gets the removal reply, not a switch to Claude.
 
 | Provider | When the relay can switch to Claude |
@@ -380,6 +383,7 @@ Commands:
             --json   Report local provider sign-in as JSON. Do not use with --client.
   init      Interactive setup — wires the selected client(s)
   login zai [--accept-terms]
+  login agy [--accept-terms]
             Turn on a provider and set up its sign-in
   models    Show effective alias table (registry × aliases)
             --json   Output model registry as JSON (no color, no TTY check)
@@ -492,7 +496,7 @@ Use `subswitch doctor --json` for a local report. It uses the config file for th
 It does not search the shell's `PATH` for provider CLIs. It makes no network call, renews no token, writes no file and does not check the relay port.
 
 The JSON line has `schema` (always `1`), `version` (Subswitch version), `checkedAt` (UTC time) and a `providers` array.
-The rows are in this order: Codex (`codex`), Together (`together`), Kimi (`kimi`), Gemini (`gemini`), Cursor (`cursor`), and Z.ai (`zai`).
+The rows are in this order: Codex (`codex`), Together (`together`), Kimi (`kimi`), Gemini (`gemini`), Cursor (`cursor`), Z.ai (`zai`) and `agy`.
 The Z.ai row reports `not_checked` unless the route is on. It checks only the environment key or Keychain item presence.
 
 | Row field | Meaning |
@@ -520,7 +524,8 @@ On macOS, the command queries only Keychain item attributes for Cursor. It does 
 For Cursor, it can also use one `lstat` to check for a regular sign-in file. It does not open the file.
 The text doctor uses `cursor-agent status` for a configured Cursor provider. The JSON doctor never runs the Cursor CLI.
 The two views use different evidence and can report different states.
-The Gemini and Cursor JSON rows always have `expiresAt: null` and `renewable: false`.
+The Gemini, Cursor and `agy` JSON rows always have `expiresAt: null` and `renewable: false`.
+The `agy` row reports `not_checked`. It does not check the executable or sign-in.
 Cursor `signed_out` can also mean that Cursor moved its sign-in store. Subswitch never turns a provider off because of a row state.
 
 In a test on macOS 27.2.1 with a locked keychain, the Cursor check showed no dialog and still gave a result.
@@ -1108,12 +1113,108 @@ The check uses its own config and client folder. It tests the Messages protocol,
 The Gemini sign-in route is removed. It is not available in auto mode or with a provider block.
 The relay returns HTTP 400 with a removal message for these model names:
 `gemini:` names, registered bare Gemini IDs, and the short names `hydrogen`, `neon` and `carbon`.
-Legacy aliases that resolve to Gemini also get this reply. Select a supported model instead.
+Legacy aliases that resolve to Gemini also get this reply. For Antigravity, use the separate [agy route](#agy-per-turn-route).
 
 An existing `providers.gemini` block still loads. The serve banner and text `doctor` show the route as removed.
 Each also lists the keys you set as ignored. Health and the model reports mark Gemini as removed.
 If an agent names a removed Gemini model, text `doctor` reports that pin as a failure.
 See [Model redirect](#model-redirect) for the effects on existing rules.
+
+## agy (per-turn route)
+
+The `agy:` route uses your own unmodified Antigravity CLI from Claude Code. It does not support the Codex client.
+The route is off by default. The live check with a real `agy` sign-in has not run. Treat the route as experimental until that check passes.
+
+1. Sign in to `agy` with the Antigravity CLI.
+2. Run `subswitch login agy` and accept the terms notice.
+
+For scripts without a terminal, use `subswitch login agy --accept-terms`. The notice still appears.
+Login checks the installed executable and version, then updates the Subswitch config. It does not check your `agy` sign-in.
+Use a supported native install of `agy` 1.6.1 or later. Subswitch does not start unverified layouts.
+Run `subswitch doctor` with the same Node install as the relay.
+If it reports `hook_path_unsafe`, check the paths to Node, Subswitch and the private state folder.
+Spaces in these paths can prevent startup. Node from Homebrew works.
+The route does not start if Subswitch itself is in the global npm folder of Homebrew, such as `/opt/homebrew/lib/node_modules`.
+If `agy` reports the ACP sign-in error during a turn, the route returns `agy_not_signed_in`.
+If `agy` reports the failure in another form, the route can return `agy_error` instead.
+To turn the route off, remove `providers.agy` from your Subswitch config or set its `enabled` field to `false`.
+
+### agy terms and data
+
+[Section 6 of the Antigravity terms](https://antigravity.google/terms) states:
+
+> However, running the unmodified Antigravity harness through its supported interfaces—such as wrapping it with a third-party user interface (e.g., via agent client protocol), calling it as a tool or subagent from another harness, using the Antigravity CLI in headless mode, or configuring it through supported customization and extension mechanisms (such as custom agents, MCP servers, skills, rules, hooks, plugins, or supported prompt extensions)—is permitted.
+
+[The same terms](https://antigravity.google/terms) forbid:
+
+> (a) using entitlements or credentials (such as OAuth tokens) provided by the Antigravity service directly within third-party software, tools, or services outside the official Antigravity runtime; (b) modifying or bypassing the Antigravity runtime, or repurposing the Antigravity harness to act as a raw model proxy for an external agent loop or inference backend
+
+The route keeps the `agy` agent loop. Claude Code tools reach it through an internal MCP bridge.
+Google can still decide that this route is a proxy. The risk stays with your `agy` account.
+
+**Data flow.** The full Claude Code request text, `CLAUDE.md` files, tool descriptions and tool results go to Google through `agy`.
+Only `agy` sends data to Google. Subswitch does not read the `agy` sign-in.
+Claude Code runs its own tools with its own permissions and hooks. The result goes back to the same `agy` turn.
+
+**Local effects.** Your user-level `agy` hooks, MCP servers, rules, skills and tool permissions still load.
+`agy` keeps its own history, can retain sessions on disk, and rewrites its own settings file.
+Subswitch does not change those settings. It uses its own private state folder and a read-only turn workspace.
+If `schedule` or `manage_task` runs before a stop, it can leave state on your account.
+
+### agy models and turn limits
+
+Use an `agy:` name in a Claude Code subagent `model:` field or as an explicit model name.
+Do not use it as a redirect target or fallback. Bare Gemini names still get the removal reply.
+For a tier name, the relay uses the requested effort if the tier supports it. Otherwise it uses `high`.
+A fixed-effort ID takes precedence over the request effort. Keep the same effort until all tool results return.
+
+| Tier | Qualified names | Fixed-effort IDs |
+| --- | --- | --- |
+| Hydrogen | `agy:hydrogen`, `agy:gemini-4-hydrogen` | `agy:gemini-4-hydrogen-low`, `agy:gemini-4-hydrogen-medium`, `agy:gemini-4-hydrogen-high`, `agy:gemini-4-hydrogen-xhigh` |
+| Neon | `agy:neon`, `agy:gemini-4-neon` | `agy:gemini-4-neon-high`, `agy:gemini-4-neon-xhigh` |
+| Carbon | `agy:carbon`, `agy:gemini-4-carbon` | `agy:gemini-4-carbon-low`, `agy:gemini-4-carbon-medium`, `agy:gemini-4-carbon-high` |
+
+The turn limit (`requestTimeoutMs`) covers the whole agent turn. It includes all tool calls and permission prompts.
+The stream idle limit (`streamIdleTimeoutMs`) does not count the time while Claude Code runs a tool.
+By default, a Claude Code tool call or permission prompt that takes more than 150 s ends the `agy` conversation with an error.
+Several subagents can start at the same time, up to `maxActivePrompts` and `maxLiveProcesses`.
+
+After a relay restart, a result for a held call does not start a new turn. Send a new user message instead.
+`tool_choice: none` gives `agy` no relay tools. See the [agy config keys and limits](#agy-config-keys-and-limits).
+
+### agy tool controls and live status
+
+If the hook does not run in `agy`, a built-in tool that `agy` tries before the first bridge call can run.
+Subswitch sees the call only when `agy` reports it. A stop does not prove that the tool did not run.
+
+Before Subswitch sends a tool call to Claude Code, it requires a new hook record for that call.
+Without the record, the turn stops with `controls_unavailable`: “Subswitch could not set up the required agy tool controls.”
+Subswitch checks the hook files again before each prompt and before it returns tool results.
+If the check of the new `agy` process exceeds 2 s, Subswitch returns `process_check_timeout` (HTTP 503).
+The client can retry after 30 s.
+
+A stop reaches the process group of `agy`. A command that `agy` starts in its own process group can continue after the stop.
+It is not known if `agy` starts commands in separate process groups.
+
+After a Subswitch crash, the next start stops an old `agy` process only if its group ID and start time match the stored values.
+If the values do not match or cannot be verified, Subswitch does not stop the process and keeps the private folder.
+
+Only a live refusal from `agy` for the same call can show that `agy` refused it.
+A hook record, a local refusal or a fake test does not show that the tool did not run.
+
+| Class | Controls that can prevent the call | Detection or stop | Evidence | Prevention |
+| --- | --- | --- | --- | --- |
+| A: Built-ins with a permission request | Reject once; private deny hook | Stop on the first tool outside the bridge or on a rejected request | No live refusal yet | `unknown` |
+| B: Built-ins without a permission request, such as web search, image generation and subagents | Private deny hook | Stop on the first tool outside the bridge | First planned live case: web search before any bridge call | `unknown` |
+| C: Built-ins that user rules permit | Private deny hook | Stop on the first tool outside the bridge | No live case planned | `unknown` |
+| D: Workspace reads and writes | Read-only workspace for writes; private deny hook | Stop on the first tool outside the bridge | The planned start check does not test a read or write refusal | `unknown` |
+| E: Tools of user MCP servers | Reject once; private deny hook | Stop on the first tool outside the bridge or on a rejected request | No live case planned | `unknown` |
+| F: Relay bridge tools | Current tool set; bounded input; one-time approval for a verified call | A new hook record per call; one answer per held call | Planned live bridge round trip and hook record check | `unknown` |
+| G: Client-side ACP methods | No client capability; method refusal | No client method dispatch | A local refusal does not prove that `agy` refused a tool | `unknown` |
+
+Live check: **not run** (not live checked). The hook format comes from the [Antigravity hooks docs](https://antigravity.google/docs/hooks).
+Subswitch follows these docs as of 2026-12-21. The format is not yet verified on `agy` 1.6.1.
+The `call_mcp_tool` tool name, the `agy` sign-in error shape, and the usage and refusal field shapes still need live evidence.
 
 ## Cursor (CLI)
 
@@ -1495,7 +1596,7 @@ Explicit config paths passed by callers of `loadConfig` also bypass the merge.
 Without `--json`, `doctor` displays every loaded source, and errors identify source paths.
 
 `accessProfiles`, `routes`, `modelRedirects`, `hints`, and the whole `providers.together`,
-`providers.kimi`, `providers.gemini`, `providers.cursor`, and `providers.zai` blocks load only from the user
+`providers.kimi`, `providers.gemini`, `providers.cursor`, `providers.zai` and `providers.agy` blocks load only from the user
 configuration or an explicit file.
 This rule includes each profile's `allowInsecureBaseUrl` value.
 A project file that declares any of these keys fails with an error, even for an empty value.
@@ -1532,8 +1633,8 @@ offending key and exits 1 rather than starting:
    rejected with a message naming exactly where each key moved.
 2. **Unknown provider ids.** A `providers.<id>` block whose id this build does not ship —
    a typo like `providers.codexx`, or a provider from a future release — is rejected, and
-   the message lists the known ids: `codex`, `together`, `kimi`, `gemini`, `cursor`, and `zai`.
-   Set `providers.cursor` only in the user configuration or a file selected with `SUBSWITCH_CONFIG`.
+   the message lists the known ids: `codex`, `together`, `kimi`, `gemini`, `cursor`, `zai` and `agy`.
+   Set `providers.cursor`, `providers.zai` and `providers.agy` only in the user configuration or a file selected with `SUBSWITCH_CONFIG`.
 
 This is deliberate, and the reason is the same in both cases: the config schema **strips**
 keys it does not recognise instead of reporting them, so the only alternative to failing
@@ -1637,11 +1738,13 @@ It does not replace the missing source with defaults.
 | `providers.together` | Removal turns off direct requests and Together sources in `authFallbacks`. An explicit metered redirect still applies. |
 | `providers.kimi` | Provider settings for Kimi |
 | `providers.cursor` mode, `aliases`, `allowPaidModels` and `maxRunOutputTokens` | See [Cursor configuration](#cursor-configuration) |
+| `providers.agy` opt-in state | Removal or `enabled: false` turns off the `agy` route. |
 | `limits.maxBufferedBodyBytes` | Claude Code requests |
 
 These keys need a relay restart: `port`, `logLevel`, `configVersion`, `accessProfiles`, `routes`,
 `anthropic`, `codexIngress`, `limits.pingIntervalMs`, and all `providers.codex` keys except `aliases`.
 The relay keeps the start values for these keys. After Cursor first starts, its other keys also need a restart.
+After `agy` first starts, changes to its binary path and limits also need a restart.
 If the Codex client ingress is on, a change to `limits.maxBufferedBodyBytes` logs `config_restart_required`.
 The new limit applies to Claude Code requests, but the Codex client ingress keeps its start limit.
 To apply start values with the same Subswitch version, [stop the relay](#stop-a-relay) and start it again.
@@ -1680,7 +1783,7 @@ All keys and their defaults:
 | `modelRedirects` | `{}` | Up to 16 exact Claude Code source names. Use `target` or `primary: "anthropic"` with `fallbacks`. A named source also needs `claudeModel`. The `enabled` field defaults to `true`. See [Model redirect](#model-redirect). |
 | `providers.gemini` | not set | Accepted for compatibility. No key can enable the route. |
 | `authFallbacks` | `{}` | Up to 64 exact request model names. Each entry specifies a `claudeModel`. Use the user config or `SUBSWITCH_CONFIG`. See [Switch to Claude when a provider sign-in fails](#switch-to-claude-when-a-provider-sign-in-fails). |
-| `hints.notEnabled` | not set | Text after the first sentence of a Together, Kimi or Cursor reply when that provider is off. The removed Gemini route ignores this hint. |
+| `hints.notEnabled` | not set | Text after the first sentence of a Together, Kimi or Cursor reply when that provider is off. Gemini and `agy` ignore this hint. |
 | `anthropic.baseUrl` | `"https://api.anthropic.com"` | Anthropic passthrough base URL |
 | `anthropic.connectTimeoutMs` | `10000` (10 s) | **Anthropic leg only** — DNS resolution and TCP connection establishment timeout (see note below) |
 | `anthropic.maxUpstreamSockets` | `256` | **Anthropic leg only** — max sockets in the keep-alive pool (see note below) |
@@ -1803,6 +1906,39 @@ An older relay refuses a config file with the new `hints` key.
 > status the origin never emitted. A direct connection to api.anthropic.com would hang
 > the same way. `server.requestTimeout` (600 s, above) bounds only request _receipt_,
 > not the response, so nothing relay-side fires in this case.
+
+### agy config keys and limits
+
+| Key or fixed limit | Default | Maximum | Effect |
+| --- | --- | --- | --- |
+| `providers.agy` | absent | — | `subswitch login agy` sets this in the user or explicit config. Without it, the route is off. |
+| `providers.agy.enabled` | unset | — | `false` turns the route off. |
+| `providers.agy.binaryPath` | `agy` on `PATH` | — | An absolute path to the native executable. An unverified install gets a fixed reply. |
+| `providers.agy.startTimeoutMs` | `30000` | `120000` | Stop the start if it exceeds the time limit. |
+| `providers.agy.requestTimeoutMs` | `600000` | `3600000` | Limit the whole agent turn, with all tool calls and permission prompts. |
+| `providers.agy.streamIdleTimeoutMs` | `300000` | `900000` | End the turn if `agy` sends no update within the limit. Pause this limit while Claude Code runs a tool. |
+| `providers.agy.holdTimeoutMs` | `150000` | `170000` | End the conversation if a held tool result does not arrive in time. |
+| `providers.agy.conversationIdleMs` | `900000` | `3600000` | Expire a conversation after this much idle time. |
+| `providers.agy.maxLiveProcesses` | `4` | `16` | Close an idle process or refuse a new one at the limit. |
+| `providers.agy.maxActivePrompts` | `4` | `16` | Refuse a new prompt at the limit. |
+| `providers.agy.maxConversations` | `32` | `256` | Refuse a new conversation at the limit. |
+| `providers.agy.maxHeldCalls` | `16` | `64` | End a turn with too many held calls. |
+| `providers.agy.toolCallWindowMs` | `150` | `2000` | Collect related calls within the window. Refuse late calls. |
+| `providers.agy.maxPromptBytes` | 4 MiB | 16 MiB | Refuse a prompt over the byte limit. |
+| `providers.agy.maxRunOutputTokens` | `32000` | `128000` | Stop at the lower of the route limit and the request's `max_tokens`. |
+| Tool input | 256 KiB | fixed | Refuse an input over the limit. |
+| Tool result | 1 MiB | fixed | Refuse a result at or above the limit. |
+| ACP line and turn output | 1 MiB per line; 64 MiB per turn | fixed | Stop on excess output. |
+| ACP stderr | 64 KiB | fixed | Stop on excess output. |
+| MCP request body | 1 MiB | fixed | Refuse an over-limit request. |
+| MCP session count | 1 per process binding | fixed | Refuse a second session. |
+| MCP open requests | `maxHeldCalls` plus 2 | fixed formula | Refuse excess open requests. |
+| Start retry delay | 30 s | fixed | A later request can try again after the delay. |
+| Version check | 5 s; 256 bytes | fixed | Refuse an over-limit version check. |
+| Cancel grace | 5 s | fixed | Stop the process if the turn does not end cleanly. |
+
+Before the reply starts, a route error returns an HTTP error with `x-should-retry: false`.
+After the headers, the stream sends one `error` event and ends.
 
 ### Server connection tuning
 
@@ -1930,8 +2066,9 @@ subswitch models --json | jq .models[].id
   narrows the accepted Responses effort vocabulary below the backend default
   (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). Absence means the
   full backend set applies. Every GPT-6 entry declares `low`, `medium`, `high`, `xhigh`, `max`.
-- Schema 1 `providers[].id` uses `anthropic`, `codex`, `together`, `kimi`, `gemini`, and `cursor`.
+- Schema 1 `providers[].id` uses `anthropic`, `codex`, `together`, `kimi`, `gemini`, `cursor` and `agy`.
   The Gemini provider has `state: "removed"`. Its models have `routable: false`.
+  The `agy` provider reports opt-in state, not sign-in or readiness.
   `fallbackProvider: "anthropic"` names the default passthrough destination. It has no entries in `models`.
   For Z.ai, use `subswitch models --json --schema-version 4`. Schemas 1 and 2 omit Z.ai.
 - `aliases[].source` is `"derived"` for family aliases from the registry, or
@@ -2006,7 +2143,7 @@ subswitch models --json --schema-version 4
 ```
 
 Schema 4 accepts only the Claude Code client, which is the default. It returns one compact JSON line from the compiled catalog and local config.
-It does not read sign-in data, start Cursor, or make network calls. Schemas 1 to 3 keep their formats.
+It does not read sign-in data, start a provider CLI, or make network calls. Schemas 1 to 3 keep their formats.
 
 - `providers` lists the qualifiers and config enablement. Kimi and Cursor show `enabled: true` in auto mode.
   Gemini shows `enabled: false` and `state: "removed"`. Its rows have `picker: false`.

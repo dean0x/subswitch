@@ -9,7 +9,7 @@ import { createColors } from "picocolors";
 import { type Config, type LoadConfigResult, aliasesByProvider, directRequestable, enumerateDestinations, isRemovedProvider, loadConfig, providerState, resolveConfigCandidates, DEFAULT_PORT } from "./config.js";
 import { prepareConfigReload, type ConfigReloadSource, type PreparedConfigReload } from "./config-reload.js";
 import { cursorPolicy, formatServeProviderBanner, formatRedirectBanner, modelProviderRows, modelRedirectRows, serveTermsNotice } from "./cli-report.js";
-import { liveApiKeyReaderDeps, liveCursorCommandDeps, liveDoctorJsonDeps, liveKimiStoreDeps, liveLoginKeychainDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
+import { checkAgyLoginVersion, liveAgyDoctorDeps, liveApiKeyReaderDeps, liveCursorCommandDeps, liveDoctorJsonDeps, liveKimiStoreDeps, liveLoginKeychainDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
 import { loginUsage, parseLogin, runLogin } from "./login.js";
 import { CURSOR_ERRORS } from "./cursor-errors.js";
 import { CURSOR_MODEL_QUALIFIER, cursorBilling, cursorBillingState } from "./cursor-models.js";
@@ -659,6 +659,7 @@ const doctor = async (result: LoadConfigResult, client: Client): Promise<void> =
       ...(directRequestable(result.config, "zai") ? { zaiKeyReader: keyReaders.zai } : {}),
       kimiStore: { openStore, now },
       cursorRunner: await prepareCursorCommand(result.config),
+      agy: liveAgyDoctorDeps(result.config),
       httpGet: makeLiveHttpGet(),
       tlsConnect: makeLiveTlsConnect(),
       color,
@@ -688,9 +689,10 @@ const doctor = async (result: LoadConfigResult, client: Client): Promise<void> =
  */
 const modelsJson = (result: LoadConfigResult, client: Client): void => {
   const { config, configPath, fileFound } = result;
+  const agyOn = providerState("agy", config.providers.agy).requestable;
   const rows = buildModelRows(MODEL_REGISTRY, aliasesByProvider(config))
     .filter(({ provider }) => provider !== "zai")
-    .map(row => isRemovedProvider(row.provider) ? { ...row, routable: false } : row);
+    .map(row => isRemovedProvider(row.provider) || (row.provider === "agy" && !agyOn) ? { ...row, routable: false } : row);
 
   const payload = {
     kind: "models",
@@ -772,6 +774,7 @@ const models = async (config: Config, client: Client): Promise<void> => {
     registry: MODEL_REGISTRY,
     aliasesByProvider: aliasesByProvider(config),
     isRemoved: isRemovedProvider,
+    isDisabled: id => id === "agy" && !providerState("agy", config.providers.agy).requestable,
   });
 
   out("subswitch models");
@@ -786,6 +789,7 @@ const models = async (config: Config, client: Client): Promise<void> => {
       .replace("(direct)", pc.dim("(direct)"));
     out(`  ${colorized}`);
   }
+  out(formatServeProviderBanner(config, "agy"));
   out(await cursorModelsLine(config));
   // Any id with the together: prefix routes, so the vetted rows above are not the whole set.
   out(`  together:<model-id>  →  any Together AI model (pass-through; output cap ${config.providers.together.outputCap} tokens)`);
@@ -888,6 +892,7 @@ const main = async (): Promise<void> => {
         prompts: () => makeClackPrompts({ cancelOnEof: true }), fs: makeRealFsDeps({ privateTarget: true }), write: out,
         validateConfig: config => vetConfig(config, noopLogger).ok,
         serviceConfigPath: () => process.platform === "darwin" && uid !== undefined ? installedServiceConfigPath(home, uid) : undefined,
+        checkAgyVersion: binaryPath => checkAgyLoginVersion(binaryPath, home, process.env),
       });
       return;
     }

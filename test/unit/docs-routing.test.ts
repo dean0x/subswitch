@@ -59,7 +59,7 @@ it("describes the removed Gemini route and the names it still recognizes", () =>
   ]);
 });
 
-const changelogCategory = (release: string, category: "Removed" | "Changed"): string =>
+const changelogCategory = (release: string, category: "Added" | "Removed" | "Changed"): string =>
   release.split(`\n### ${category}\n`)[1]?.split(/^### /m, 1)[0] ?? "";
 
 const releaseHeading = /^## (?:\[Unreleased\]|\[\d+\.\d+\.\d+\] - \d{4}-\d{2}-\d{2})\n/;
@@ -101,6 +101,47 @@ it("TP-31 lists the Gemini removal and config effects in the same changelog rele
   assert.match(changed, /dead rule/);
   assert.match(changed, /target route was removed/);
   assert.match(changed, /ignored/);
+});
+
+it("documents agy opt-in, data flow, local effects and current limits", () => {
+  assertClaims("## agy (per-turn route)", ["Sign in to `agy`", "`subswitch login agy`", "`subswitch login agy --accept-terms`",
+    "does not check your `agy` sign-in", "remove `providers.agy`", "`enabled` field to `false`", "`hook_path_unsafe`"]);
+  assertClaims("### agy terms and data", ["https://antigravity.google/terms", "running the unmodified Antigravity harness",
+    "repurposing the Antigravity harness to act as a raw model proxy for an external agent loop or inference backend", "risk stays with your `agy` account",
+    "full Claude Code request text, `CLAUDE.md` files, tool descriptions and tool results go to Google through `agy`",
+    "user-level `agy` hooks, MCP servers", "retain sessions on disk", "rewrites its own settings file"]);
+  assertClaims("### agy models and turn limits", ["`agy:hydrogen`", "`agy:neon`", "`agy:carbon`", "more than 150 s ends"]);
+  assertClaims("### agy config keys and limits", ["`providers.agy.holdTimeoutMs` | `150000` | `170000`", "`providers.agy.maxHeldCalls`"]);
+});
+
+const hasHandwrittenAgyBlock = (text: string): boolean =>
+  /["']agy["']\s*:\s*\{|^[ \t]*agy\s*:\s*(?:\{|$)|\bproviders\.agy(?:\.enabled)?\s*[:=]\s*(?:\{|true\b)/m.test(text);
+
+it("keeps agy setup and undo instructions without a hand-written block", () => {
+  assertClaims("## agy (per-turn route)", [
+    "Sign in to `agy` with the Antigravity CLI.",
+    "Run `subswitch login agy` and accept the terms notice.",
+    "`subswitch login agy --accept-terms`",
+    "remove `providers.agy` from your Subswitch config or set its `enabled` field to `false`.",
+  ]);
+  assert.equal(hasHandwrittenAgyBlock(readme), false);
+  for (const sample of [
+    '```json\n{ "providers": { "agy": { "enabled": true } } }\n```',
+    "providers:\n  agy:\n    enabled: true",
+    "`providers.agy.enabled = true`",
+  ]) assert.equal(hasHandwrittenAgyBlock(sample), true, sample);
+});
+
+it("keeps the agy control matrix and release notice explicit about the live check", () => {
+  const matrix = section("### agy tool controls and live status");
+  assert.match(matrix, /Live check: \*\*not run\*\*/);
+  assert.deepEqual([...matrix.matchAll(/\| ([A-G]): [^|]+\|[^|]+\|[^|]+\|[^|]+\| `unknown` \|/g)].map(row => row[1]),
+    ["A", "B", "C", "D", "E", "F", "G"]);
+  const changelog = readFileSync(new URL("../../CHANGELOG.md", import.meta.url), "utf8");
+  const unreleased = changelog.split("\n## [Unreleased]\n")[1]?.split("\n## ")[0] ?? "";
+  const added = changelogCategory(unreleased, "Added");
+  assert.match(added, /`agy:` per-turn routes for Claude Code/);
+  assert.match(added, /`agy` live check has not run/);
 });
 
 it("states the next-request sign-in rule", () => {

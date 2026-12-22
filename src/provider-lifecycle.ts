@@ -6,9 +6,10 @@ type HotProvider = "kimi" | "together" | "zai";
 const MAX_RETIRED = 32;
 export const PROVIDER_SHUTDOWN_MS = 3000;
 
-interface CursorSlot {
+interface ProviderSlot {
   close(): Promise<void>;
 }
+type SlotFactory<T extends ProviderSlot> = (ownedPort: () => number | undefined, sweep: () => boolean) => T;
 
 interface ProviderInput {
   readonly config: object;
@@ -42,12 +43,13 @@ export async function waitForProviderCloses(closes: readonly Promise<void>[]): P
   finally { clearTimeout(timer); }
 }
 
-export function createProviderLifecycle<Cursor extends CursorSlot>(
-  createCursor: (ownedPort: () => number | undefined, sweep: () => boolean) => Cursor,
+export function createProviderLifecycle<Cursor extends ProviderSlot, Agy extends ProviderSlot = ProviderSlot>(
+  createCursor: SlotFactory<Cursor>, createAgy?: SlotFactory<Agy>,
 ) {
   const retired = new Set<Instance>();
   let current = new Map<HotProvider, Instance>();
   let cursor: Cursor | undefined;
+  let agy: Agy | undefined;
   let ownedPort: number | undefined;
   let closing: Promise<void> | undefined;
   let sweepEnabled = true;
@@ -63,7 +65,7 @@ export function createProviderLifecycle<Cursor extends CursorSlot>(
     return instance.closing;
   };
 
-  const replace = (inputs: ProviderInputs, needsCursor = false): Result<ProviderGeneration, "deferred"> => {
+  const replace = (inputs: ProviderInputs, needsCursor = false, needsAgy = false): Result<ProviderGeneration, "deferred"> => {
     if (closing !== undefined) return err("deferred");
     const next = new Map<HotProvider, Instance>();
     const outgoing: Instance[] = [];
@@ -94,6 +96,7 @@ export function createProviderLifecycle<Cursor extends CursorSlot>(
       if (instance.users === 0) void close(instance);
     }
     if (cursor === undefined && needsCursor) cursor = createCursor(() => ownedPort, () => sweepEnabled);
+    if (agy === undefined && needsAgy) agy = createAgy?.(() => ownedPort, () => sweepEnabled);
 
     const instances = [...next.values()];
     return ok({ providers, acquire: () => {
@@ -112,6 +115,7 @@ export function createProviderLifecycle<Cursor extends CursorSlot>(
 
   return {
     get cursor(): Cursor | undefined { return cursor; },
+    get agy(): Agy | undefined { return agy; },
     replace,
     disableSweep(): void { sweepEnabled = false; },
     recordBoundPort(port: number): void {
@@ -124,6 +128,8 @@ export function createProviderLifecycle<Cursor extends CursorSlot>(
       current.clear();
       const slot = cursor;
       if (slot !== undefined) closes.push(Promise.resolve().then(() => slot.close()));
+      const agySlot = agy;
+      if (agySlot !== undefined) closes.push((async () => agySlot.close())());
       closing = waitForProviderCloses(closes);
       return closing;
     },

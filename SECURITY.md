@@ -209,7 +209,7 @@ A workspace file can name a Together model in a project `.claude/agents/*.md` fi
 or a project Claude Code settings file. The name can be a `together:` name, or the id or
 family name of a registered Together model. With the provider block and a usable key, those requests spend the user's Together balance.
 They also send the conversation to Together. Check the agent files and settings in a
-cloned repository for Together, Kimi, Cursor and Z.ai model names. Text
+cloned repository for Together, Kimi, Cursor, Z.ai and `agy` model names. Text
 `subswitch doctor` lists agent pins that use your Kimi or Cursor sign-in in
 auto mode. It lists a Together agent pin only when it finds no usable key.
 The startup host check accepts `https://api.together.ai/v1` by default. With

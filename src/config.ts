@@ -511,12 +511,14 @@ const CursorAliasesSchema = AliasesSchema.refine(
   { message: "use valid Cursor model IDs for alias keys and targets" },
 );
 
+const AbsoluteBinaryPathSchema = z.string().refine((path) => isAbsolute(path) && !path.includes("\0"), {
+  message: "use an absolute binary path without a null byte",
+}).optional();
+
 const CursorProviderSchema = z.strictObject({
   enabled: z.boolean().optional(),
   aliases: CursorAliasesSchema,
-  binaryPath: z.string().refine((path) => isAbsolute(path) && !path.includes("\0"), {
-    message: "use an absolute binary path without a null byte",
-  }).optional(),
+  binaryPath: AbsoluteBinaryPathSchema,
   allowPaidModels: z.boolean().default(false),
   requestTimeoutMs: z.number().int().positive().max(2_147_483_647).default(600_000),
   streamIdleTimeoutMs: z.number().int().positive().max(2_147_483_647).default(300_000),
@@ -526,6 +528,23 @@ const CursorProviderSchema = z.strictObject({
   maxConversations: z.number().int().positive().default(32),
   conversationIdleMs: z.number().int().positive().max(2_147_483_647).default(14_400_000),
   maxConcurrentRuns: z.number().int().positive().default(4),
+}).prefault({});
+
+const AgyProviderSchema = z.strictObject({
+  enabled: z.boolean().optional(),
+  binaryPath: AbsoluteBinaryPathSchema,
+  startTimeoutMs: z.number().int().positive().max(120_000).default(30_000),
+  requestTimeoutMs: z.number().int().positive().max(3_600_000).default(600_000),
+  streamIdleTimeoutMs: z.number().int().positive().max(900_000).default(300_000),
+  holdTimeoutMs: z.number().int().positive().max(170_000).default(150_000),
+  conversationIdleMs: z.number().int().positive().max(3_600_000).default(900_000),
+  maxLiveProcesses: z.number().int().positive().max(16).default(4),
+  maxActivePrompts: z.number().int().positive().max(16).default(4),
+  maxConversations: z.number().int().positive().max(256).default(32),
+  maxHeldCalls: z.number().int().positive().max(64).default(16),
+  toolCallWindowMs: z.number().int().positive().max(2_000).default(150),
+  maxPromptBytes: z.number().int().positive().max(16 * MIB).default(4 * MIB),
+  maxRunOutputTokens: z.number().int().positive().max(128_000).default(32_000),
 }).prefault({});
 
 const GeminiProviderSchema = z.strictObject({
@@ -555,6 +574,7 @@ const PROVIDER_SCHEMAS = {
   gemini: GeminiProviderSchema.prefault({}),
   cursor: CursorProviderSchema,
   zai: ZaiProviderSchema.prefault({}),
+  agy: AgyProviderSchema,
 } satisfies { readonly [K in ProviderId]: z.ZodType };
 
 const ProvidersSchema = z.object(PROVIDER_SCHEMAS).prefault({});
@@ -709,6 +729,7 @@ interface ProviderConfigShape {
   readonly gemini: GeminiProviderConfig;
   readonly cursor: CursorProviderConfig;
   readonly zai: ZaiProviderConfig;
+  readonly agy: Readonly<FileConfig["providers"]["agy"]> & { readonly optedIn: boolean };
 }
 
 export type TogetherProviderConfig = Readonly<Omit<z.infer<typeof TogetherProviderSchema>, "kind">> & {
@@ -833,6 +854,7 @@ export type Credential =
       readonly binaryPath?: string;
       readonly loginCommand: string;
     }
+  | { readonly kind: "acp-cli"; readonly binaryPath?: string }
   | { readonly kind: "removed" };
 
 /** Check the provider and credential together before a status check selects a reader. */
@@ -854,6 +876,7 @@ export const withCredential = <R>(credential: Credential, table: CredentialKindT
     case "api-key": return table["api-key"](credential);
     case "plan-key": return table["plan-key"](credential);
     case "cli-signin": return table["cli-signin"](credential);
+    case "acp-cli": return table["acp-cli"](credential);
     case "removed": return table.removed(credential);
     default: {
       const exhaustive: never = credential;
@@ -869,6 +892,7 @@ export const PROVIDER_ADMISSION = {
   gemini: "removed",
   cursor: "auto",
   zai: "opt-in",
+  agy: "opt-in",
 } as const satisfies Record<ProviderId, "auto" | "opt-in" | "removed">;
 
 const PROVIDER_STATES = {
@@ -983,6 +1007,12 @@ const PROVIDER_CONFIG_ACCESSORS: Readonly<Record<ProviderId, (config: Config) =>
     defaultHost: ZAI_REGION_TABLE[config.providers.zai.region].apiHost,
     keySpec: PROVIDER_KEY_SPECS.zai,
   }),
+  agy: ({ providers: { agy } }) => ({
+    displayName: "agy",
+    active: providerState("agy", agy).kind === "configured",
+    kind: "acp-cli",
+    ...(agy.binaryPath === undefined ? {} : { binaryPath: agy.binaryPath }),
+  }),
 };
 
 /**
@@ -1003,13 +1033,16 @@ export const providerConfigFor = (config: Config, id: ProviderId): ProviderRunti
  * The routing table and the displayed alias table must agree on that answer, so they
  * read the same function rather than each assembling the record at their call site.
  */
-const collectProviderAliases = (read: (provider: ProviderId) => Readonly<Record<string, string>>): AliasesByProvider => ({
+const collectProviderAliases = (
+  read: (provider: Exclude<ProviderId, "agy">) => Readonly<Record<string, string>>,
+): AliasesByProvider => ({
   codex: read("codex"),
   together: read("together"),
   kimi: read("kimi"),
   gemini: read("gemini"),
   cursor: read("cursor"),
   zai: read("zai"),
+  agy: {},
 });
 
 export const aliasesByProvider = (config: Config): AliasesByProvider =>
@@ -1247,6 +1280,7 @@ const PROVIDER_RESOLVERS: {
   gemini: (file, optedIn) => ({ ...file, optedIn }),
   cursor: (file, optedIn) => ({ ...file, optedIn }),
   zai: (file, optedIn) => ({ ...file, optedIn, aliases: {} }),
+  agy: (file, optedIn) => ({ ...file, optedIn }),
 };
 
 /**
@@ -1285,6 +1319,7 @@ export const resolveConfig = (file: FileConfig, configuredProviders: ReadonlySet
     gemini: PROVIDER_RESOLVERS.gemini(file.providers.gemini, configuredProviders.has("gemini")),
     cursor: PROVIDER_RESOLVERS.cursor(file.providers.cursor, configuredProviders.has("cursor")),
     zai: PROVIDER_RESOLVERS.zai(file.providers.zai, configuredProviders.has("zai")),
+    agy: PROVIDER_RESOLVERS.agy(file.providers.agy, configuredProviders.has("agy")),
   },
   limits: {
     maxBufferedBodyBytes: file.limits.maxBufferedBodyBytes,
@@ -1461,6 +1496,7 @@ const PROJECT_WHOLE_BLOCK = {
   gemini: true,
   cursor: true,
   zai: true,
+  agy: true,
 } as const satisfies { readonly [K in ProviderId]: boolean };
 
 const PROJECT_REFUSED_KEYS: readonly string[] = [
@@ -1631,6 +1667,7 @@ const AUTH_FALLBACK_SOURCE = {
   "plan-key": () => false,
   removed: () => false,
   "cli-signin": () => true,
+  "acp-cli": () => false,
 } satisfies CredentialKindTable<boolean>;
 
 export const authFallbackSourceAllowed = (config: Config, id: ProviderId): boolean =>
@@ -1656,7 +1693,7 @@ export const authFallbackSourceErrors = (config: Config): readonly string[] => {
  *   2. `SUBSWITCH_CONFIG` env var (tilde-expanded)
  *   3. implicit user config merged under `<cwd>/subswitch.config.json` (permitted project fields win)
  *
- * Profiles, routes, model redirects, auth fallbacks, hints, the Together, Kimi, Gemini, Cursor and Z.ai blocks,
+ * Profiles, routes, model redirects, auth fallbacks, hints, the Together, Kimi, Gemini, Cursor, Z.ai and agy blocks,
  * sign-in addresses, credential file and folder keys, and the `allowInsecureBaseUrl` opt-ins (PROJECT_REFUSED_KEYS) require a user
  * or explicit config. Project files that declare any of these keys fail before the
  * merge, even for empty values.

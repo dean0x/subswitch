@@ -13,6 +13,7 @@ export const PROVIDER_KEY_SPECS = {
   gemini: NO_KEY,
   cursor: NO_KEY,
   zai: ZAI_KEY_SPEC,
+  agy: NO_KEY,
 } as const satisfies { readonly [K in ProviderId]: ApiKeySpec | typeof NO_KEY };
 
 export type KeyProviderId = {

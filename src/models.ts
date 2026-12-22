@@ -3,6 +3,8 @@ import { isTogetherModelId, TOGETHER_MODELS } from "./together-models.js";
 import { KIMI_MODELS } from "./kimi-models.js";
 import { CURSOR_FAMILIES, CURSOR_FAMILY_WINNERS, CURSOR_MODEL_QUALIFIER, isCursorModelId, resolveCursorModelId } from "./cursor-models.js";
 import { CURSOR_ERRORS } from "./cursor-errors.js";
+import { AGY_MODEL_QUALIFIER } from "./agy-contract.js";
+import { AGY_ERRORS } from "./agy-errors.js";
 import { GEMINI_MODELS, GEMINI_TIERS } from "./gemini-models.js";
 import { DEFAULT_REASONING_EFFORTS, EFFORTS } from "./effort.js";
 import { compareGen } from "./model-gen.js";
@@ -15,7 +17,7 @@ export { DEFAULT_REASONING_EFFORTS, compareGen };
 // ---------------------------------------------------------------------------
 
 /** Closed tuple of all supported provider identifiers. Codex stays first; a new id goes last. */
-export const PROVIDER_IDS = ["codex", "together", "kimi", "gemini", "cursor", "zai"] as const;
+export const PROVIDER_IDS = ["codex", "together", "kimi", "gemini", "cursor", "zai", "agy"] as const;
 /**
  * Discriminator for provider-specific handler dispatch. A closed union ensures
  * `Record<ProviderId, ProviderHandler>` is a compile-time completeness proof
@@ -159,6 +161,13 @@ export type ModelResolution =
 // Registry
 // ---------------------------------------------------------------------------
 
+const AGY_MODELS: readonly ModelEntry[] = [
+  ...GEMINI_MODELS.map((id): ModelEntry => ({ id, gen: [], provider: "agy", qualifiedOnly: true })),
+  ...GEMINI_TIERS.map(({ id, efforts }): ModelEntry => ({
+    id, gen: [4], provider: "agy", qualifiedOnly: true, reasoningEfforts: Object.keys(efforts),
+  })),
+];
+
 /**
  * The canonical model registry defines the exact IDs for routing.
  * Do not delete entries. Mark them `retired` to keep existing pins valid.
@@ -281,6 +290,7 @@ export const MODEL_REGISTRY: readonly ModelEntry[] = [
     id, family, gen: [4], provider: "gemini", reasoningEfforts: Object.keys(efforts),
   })),
   ...ZAI_MODELS,
+  ...AGY_MODELS,
 ];
 
 // ---------------------------------------------------------------------------
@@ -362,6 +372,12 @@ export const isReservedAnthropicName = (name: string): boolean => ANTHROPIC_NAME
 export const routableModelCount = (registry: readonly ModelEntry[], provider: ProviderId): number =>
   registry.filter((e) => e.provider === provider && e.retired !== true).length;
 
+/** Report admission, not sign-in or readiness. Count only the compiled agy IDs. */
+export const agyRouteReport = (enabled: boolean) => ({
+  state: enabled ? "on" as const : "off" as const,
+  modelCount: enabled ? AGY_MODELS.length : 0,
+});
+
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
@@ -420,7 +436,7 @@ export const selectFamilyWinners = (registry: readonly ModelEntry[]): FamilySele
   const byProvider = new Map<ProviderId, Map<string, ModelEntry>>();
 
   for (const entry of registry) {
-    if (entry.family === undefined || entry.preview === true || entry.retired === true) continue;
+    if (entry.provider === "agy" || entry.family === undefined || entry.preview === true || entry.retired === true) continue;
 
     let familyBest = byProvider.get(entry.provider);
     if (familyBest === undefined) {
@@ -532,7 +548,7 @@ const collectAliasDeclarations = (
   const bound = new Set<string>();
 
   for (const provider of PROVIDER_IDS) {
-    if (provider === "cursor") continue;
+    if (provider === "cursor" || provider === "agy") continue;
     const providerAliases = aliasesByProvider[provider];
     for (const alias of Object.keys(providerAliases)) {
       if (!Object.hasOwn(providerAliases, alias)) continue;
@@ -585,8 +601,8 @@ export const buildRoutingTable = (
   aliasesByProvider: AliasesByProvider,
   { cursorFamilies = false }: { readonly cursorFamilies?: boolean } = {},
 ): RoutingTableBuild => {
-  const registry = entries.filter(({ provider }) => provider !== "cursor");
-  const closedQualifiers = closedQualifiersFor(registry);
+  const registry = entries.filter(({ provider }) => provider !== "cursor" && provider !== "agy");
+  const closedQualifiers = closedQualifiersFor(entries);
   // --- 1. Registry self-check ---
   // Report reserved ids and families. Only qualified lookups expose those names.
   // Also report efforts outside DEFAULT_REASONING_EFFORTS. A model can only narrow that set.
@@ -628,9 +644,15 @@ export const buildRoutingTable = (
 
   // --- 4. byQualified: "provider:id" and "provider:family" lookups ---
   // Supports rule-3 qualified resolution at request time without re-splitting names.
-  const byQualified = new Map<string, ResolvedModel>();
+  // Only the compiled tier data can add to the agy namespace.
+  const byQualified = new Map<string, ResolvedModel>(AGY_MODELS.map(entry =>
+    [`${AGY_MODEL_QUALIFIER}${entry.id}`, toResolvedModel(entry)]));
+  for (const { family, id } of GEMINI_TIERS) {
+    const target = byQualified.get(`${AGY_MODEL_QUALIFIER}${id}`);
+    if (target !== undefined) byQualified.set(`${AGY_MODEL_QUALIFIER}${family}`, target);
+  }
 
-  // All registry ids as "provider:id"
+  // All other registry ids as "provider:id"
   for (const entry of registry) {
     const qualified = `${entry.provider}:${entry.id}`;
     if (!byQualified.has(qualified)) {
@@ -744,6 +766,7 @@ export const buildRoutingTable = (
 // ---------------------------------------------------------------------------
 
 const INVALID_QUALIFIED_MODEL_ERRORS = {
+  agy: AGY_ERRORS.bad_id,
   cursor: CURSOR_ERRORS.bad_id,
   together: {
     status: 400, type: "invalid_request_error", headers: {},
@@ -757,7 +780,7 @@ export const invalidQualifiedModelError = (name: string | undefined, provider?: 
     if (name?.startsWith(CURSOR_MODEL_QUALIFIER)) return INVALID_QUALIFIED_MODEL_ERRORS.cursor;
     return INVALID_QUALIFIED_MODEL_ERRORS.together;
   }
-  if (provider === "cursor" || provider === "together") {
+  if (provider === "agy" || provider === "cursor" || provider === "together") {
     return INVALID_QUALIFIED_MODEL_ERRORS[provider];
   }
   return { ...INVALID_QUALIFIED_MODEL_ERRORS.together, text: `Invalid model id after the ${provider}: qualifier.` };
@@ -771,6 +794,7 @@ export const invalidQualifiedModelError = (name: string | undefined, provider?: 
  *
  * The Cursor qualifier owns its namespace. It uses only Cursor aliases, one hop.
  * A Cursor family maps to its newest included version before the ID check.
+ * The agy qualifier accepts only compiled tier IDs, family names and fixed-effort IDs.
  * For all other model names, resolution follows these rules:
  *
  * 1. Exact id in byId → resolved. Canonical ids ALWAYS win; no alias can hijack one.
@@ -791,6 +815,11 @@ export const resolveModel = (table: RoutingTable, name: string): ModelResolution
     if (!isCursorModelId(typed)) return { kind: "invalid_qualified" };
     const id = resolveCursorModelId(table.cursorAliases.get(typed) ?? typed);
     return { kind: "resolved", target: { id, provider: "cursor" } };
+  }
+
+  if (name.startsWith(AGY_MODEL_QUALIFIER)) {
+    const target = table.byQualified.get(name);
+    return target === undefined ? { kind: "invalid_qualified", provider: "agy" } : { kind: "resolved", target };
   }
 
   // Rule 1: exact id — ALWAYS wins (ADR-005)
@@ -947,7 +976,7 @@ export const buildAliasRows = (
     rows.push({ alias, canonical: target, provider: targetEntry?.provider ?? provider,
       gen: targetEntry?.gen.join(".") ?? "?", enabled: targetEntry?.retired !== true, source: "config" });
     coveredAliases.add(alias);
-    if (targetEntry !== undefined) coveredCanonicals.add(target);
+    if (targetEntry !== undefined) coveredCanonicals.add(`${targetEntry.provider}:${target}`);
   }
 
   // Derived family aliases (skip any alias already covered by a config declaration).
@@ -1047,6 +1076,7 @@ export interface FormatModelsReportInput {
   readonly registry: readonly ModelEntry[];
   readonly aliasesByProvider: AliasesByProvider;
   readonly isRemoved?: (id: ProviderId) => boolean;
+  readonly isDisabled?: (id: ProviderId) => boolean;
 }
 
 /**
@@ -1058,7 +1088,7 @@ export interface FormatModelsReportInput {
 export const formatModelsReport = (input: FormatModelsReportInput): readonly string[] => {
   const rows = buildAliasRows(input.registry, input.aliasesByProvider).map(row => {
     if (input.isRemoved?.(row.provider)) return { ...row, status: "removed" };
-    return { ...row, status: row.enabled ? "enabled" : "disabled" };
+    return { ...row, status: row.enabled && !input.isDisabled?.(row.provider) ? "enabled" : "disabled" };
   });
   if (rows.length === 0) return [];
 

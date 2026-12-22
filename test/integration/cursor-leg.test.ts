@@ -131,7 +131,7 @@ test("bare Cursor families send the mapped CLI ID and get the fixed reply when o
     const reply = await relay.post({ ...request("carbon"), model: "carbon" });
     assert.equal(reply.status, 400);
     assert.deepEqual(await reply.json(), errorBody("invalid_request_error",
-      "The Gemini route was removed. Subswitch no longer sends the agy sign-in."));
+      "The Gemini route was removed. Subswitch no longer sends the agy sign-in. Use an agy: model with the agy route."));
   };
   await expectGeminiRemoved();
   relay.reload({ enabled: false });

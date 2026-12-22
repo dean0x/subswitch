@@ -74,7 +74,10 @@ const METERED: CredentialKindTable<boolean> = {
   removed: () => false,
   // REDIRECTABLE refuses a CLI sign-in target before this table; that sign-in is a subscription sign-in.
   "cli-signin": () => false,
+  "acp-cli": () => false,
 };
+
+export const isMeteredCredential = (credential: ProviderRuntimeConfig): boolean => withCredential(credential, METERED);
 
 // A CLI sign-in route keeps its own model and paid-model checks. No redirect plan or live check covers it.
 const REDIRECTABLE: CredentialKindTable<boolean> = {
@@ -83,6 +86,7 @@ const REDIRECTABLE: CredentialKindTable<boolean> = {
   "plan-key": () => false,
   removed: () => false,
   "cli-signin": () => false,
+  "acp-cli": () => false,
 };
 
 const FALLBACK_CAPABLE: CredentialKindTable<boolean> = {
@@ -91,6 +95,7 @@ const FALLBACK_CAPABLE: CredentialKindTable<boolean> = {
   "plan-key": () => false,
   removed: () => false,
   "cli-signin": () => false,
+  "acp-cli": () => false,
 };
 
 type ProviderConfigAccessor = (id: ProviderId) => ProviderRuntimeConfig;
@@ -133,7 +138,7 @@ const resolveTarget = (
   if (!runtime.active) return err("provider_inactive");
   if (fallback && !withCredential(runtime, FALLBACK_CAPABLE)) return err("fallback_unsupported");
   if (!fallback && !withCredential(runtime, REDIRECTABLE)) return err("redirect_unsupported");
-  const metered = withCredential(runtime, METERED);
+  const metered = isMeteredCredential(runtime);
   if (metered && meteredOptIn !== true) return err("metered_opt_in_required");
 
   return ok({ provider, id: resolution.target.id, metered });

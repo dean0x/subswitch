@@ -19,6 +19,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { globSync, readFileSync } from "node:fs";
+import { isBuiltin } from "node:module";
 import { fileURLToPath } from "node:url";
 import { join, dirname } from "node:path";
 import { homedir } from "node:os";
@@ -172,7 +173,7 @@ const CHILD_PROCESS_FILES: ReadonlyMap<string, string> = new Map([
   ["run-action.ts", "run-action starts the client command that the user names"],
   ["relay-exec.ts", "starts the detached relay and runs launchctl"],
 ]);
-const CHILD_PROCESS_MODULE = /["'](?:node:)?child_process["']/;
+const CHILD_PROCESS_MODULE = /(["'`])(?:node:)?child_process\1/;
 /** The Kimi file store module, and the name of its maker. Only the live Kimi factory may name it. */
 const KIMI_STORE_MODULE = "kimi-native-store.ts";
 const KIMI_STORE_MAKER = /\bcreateKimiNativeStore\b/;
@@ -232,7 +233,8 @@ describe("source-text guards: CLI child processes", () => {
 describe("source-text guards: live deps factories", () => {
   it("G2: only server.ts defines a live factory, and only cli.ts and run-action.ts call one", () => {
     const files = globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: SRC_DIR });
-    for (const file of [LIVE_FACTORY_HOME, ...LIVE_FACTORY_CALLERS, "claude-auth.ts", "relay-exec.ts", "relay-service.ts"]) {
+    for (const file of [LIVE_FACTORY_HOME, ...LIVE_FACTORY_CALLERS, "claude-auth.ts", "relay-exec.ts", "relay-service.ts",
+      "agy-runner.ts", "agy-login.ts", "login.ts"]) {
       assert.ok(files.includes(file), `The source list must include ${file}`);
     }
     assert.ok(/export const liveApiKeyReaderDeps = /.test(readSrc(LIVE_FACTORY_HOME)),
@@ -421,12 +423,10 @@ describe("source-text guards: relay lifecycle", () => {
 
 describe("source-text guards: model redirects", () => {
   it("G10: each provider leg declares a PROVIDER-ISOLATION test", () => {
-    for (const id of PROVIDER_IDS) {
-      if (!providerState(id, { optedIn: true }).requestable) continue;
-
+    const legs = new Set(["agy", ...PROVIDER_IDS.filter(id => providerState(id, { optedIn: true }).requestable)]);
+    for (const id of legs) {
       const file = `integration/${id}-leg.test.ts`;
-      assert.match(readFileSync(join(TEST_DIR, file), "utf8"),
-        /^\s*(?:it|test)\(\s*["'`]PROVIDER-ISOLATION\b/m,
+      assert.ok(/^\s*(?:it|test)\(\s*["'`]PROVIDER-ISOLATION\b/m.test(readFileSync(join(TEST_DIR, file), "utf8")),
         `test/${file} must declare a PROVIDER-ISOLATION test`);
     }
   });
@@ -484,7 +484,7 @@ const misplacedCursorFixture = (file: string, source: string): boolean =>
     file === "helpers/deny-exec-file.ts" ? source.replace('"fake-cursor-agent"', "") : source);
 
 const CURSOR_MCP_ENTRY = "cursor-mcp.ts";
-const CURSOR_MCP_IMPORT = /\b(?:from\s*|import\s*|(?:import|require|getBuiltinModule)\s*\(\s*)(["'`])([^"'`]+)\1/g;
+const MODULE_LITERAL_IMPORT = /\b(?:from\s*|import\s*|(?:import|require|getBuiltinModule)\s*\(\s*)(["'`])([^"'`]+)\1/g;
 const CURSOR_MCP_ALLOWED = new Set(["node:fs", "node:fs/promises", "node:path", "./cursor-mcp.js"]);
 const CURSOR_RUNNER_MAKER = /\bcreateCursorRunner\b/;
 const cursorSourceViolations = (file: string, source: string): string[] => {
@@ -493,7 +493,7 @@ const cursorSourceViolations = (file: string, source: string): string[] => {
     violations.push("loads node:child_process");
   }
   if (file === CURSOR_MCP_ENTRY) {
-    for (const [, , name] of source.matchAll(CURSOR_MCP_IMPORT)) {
+    for (const [, , name] of source.matchAll(MODULE_LITERAL_IMPORT)) {
       if (name === undefined || !CURSOR_MCP_ALLOWED.has(name)) violations.push("loads a module outside the MCP import list");
     }
   }
@@ -553,6 +553,123 @@ it("Cursor flag control catches all three forbidden flag literals", () => {
   for (const flag of ["--force", "--yolo", "--approve-mcps"]) {
     assert.equal(forbiddenCursorFlag(`args.push(${JSON.stringify(flag)})`), true, flag);
   }
+});
+
+const AGY_RUNNER_FILE = "agy-runner.ts";
+const AGY_RUNNER_MAKER = /\bcreateAgyRunner\b/;
+const AGY_HOOK_ENTRY = "agy-deny-hook.ts";
+const AGY_TEST_FILE = /(?:^|\/)agy-[^/]*\.ts$/;
+const AGY_FIXTURE_MARKER = /FAKE-AGY/i;
+const FORBIDDEN_AGY_FLAG = /(?<![\w-])--?(?:cloud[-_]code[-_]endpoint|override[-_]user[-_]agent[-_]name|dangerously[-_]skip[-_]permissions|use[-_]stubby[-_]auth)(?![\w-])/i;
+const FORBIDDEN_AGY_METHOD = /(["'`])(?:authenticate|session\/(?:set_mode|set_config_option))\1/;
+const AGY_LOGIN_PRIVATE_TEXT = /keychain|["'`](?:\/usr\/bin\/)?security(?=["'`\s])|(?:["'`/])\.(?:agy|antigravity|gemini)(?=["'`/])|\b(?:settings|auth|credentials)\.json\b/i;
+
+const nonBuiltinHookImports = (source: string): string[] => [...source.matchAll(MODULE_LITERAL_IMPORT)]
+  .map(([, , name]) => name ?? "")
+  .filter(name => !isBuiltin(name));
+
+const misplacedAgyFixture = (file: string, source: string): boolean =>
+  file !== THIS_GUARD && !AGY_TEST_FILE.test(file) && AGY_FIXTURE_MARKER.test(source);
+
+describe("source-text guards: agy route", () => {
+  const files = globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: SRC_DIR });
+
+  it("G2 control: catches child_process in agy source and shared login", () => {
+    for (const file of [AGY_RUNNER_FILE, "agy-login.ts", "login.ts"]) {
+      for (const sample of ['import { spawn } from "node:child_process";', "const child = await import('child_process');",
+        'const child = require("node:child_process");', 'export { spawn } from "node:child_process";',
+        'process.getBuiltinModule(`node:child_process`);']) {
+        assert.deepEqual(liveFactoryViolations(file, sample), ["loads node:child_process"], `${file}: ${sample}`);
+      }
+    }
+  });
+
+  it("only server.ts builds an agy runner", () => {
+    const runner = readSrc(AGY_RUNNER_FILE);
+    assert.ok(/export\s+const\s+createAgyRunner\s*=/.test(runner), "The runner module defines the factory");
+    assert.equal(runner.match(/\bcreateAgyRunner\b/g)?.length, 1, "The runner module does not call the factory");
+    assert.ok(/\bcreateAgyRunner\s*\(/.test(readSrc(LIVE_FACTORY_HOME)), "server.ts calls the runner factory");
+    for (const file of files) {
+      if (file === LIVE_FACTORY_HOME || file === AGY_RUNNER_FILE) continue;
+      assert.equal(AGY_RUNNER_MAKER.test(readSrc(file)), false, `Build the agy runner in server.ts, not ${file}`);
+    }
+  });
+
+  it("agy login names no Keychain call or agy settings and sign-in paths", () => {
+    for (const file of ["agy-login.ts", "login-config.ts"]) {
+      assert.equal(AGY_LOGIN_PRIVATE_TEXT.test(readSrc(file)), false, `Keep agy sign-in access out of ${file}`);
+    }
+  });
+
+  it("agy login control catches a Keychain name, command and private paths", () => {
+    for (const sample of ['const service = AGY_KEYCHAIN_SERVICE;', 'const command = "security";',
+      'const command = "/usr/bin/security";', 'join(home, ".antigravity", "settings.json");',
+      'join(home, ".agy", "auth.json");', 'const path = "credentials.json";']) {
+      assert.match(sample, AGY_LOGIN_PRIVATE_TEXT);
+    }
+    assert.doesNotMatch('const runner = "agy";', AGY_LOGIN_PRIVATE_TEXT);
+  });
+
+  it("source names no forbidden agy flag", () => {
+    for (const file of files) assert.equal(FORBIDDEN_AGY_FLAG.test(readSrc(file)), false, `Forbidden agy flag in ${file}`);
+  });
+
+  it("source names no forbidden ACP method literal", () => {
+    for (const file of files) assert.equal(FORBIDDEN_AGY_METHOD.test(readSrc(file)), false, `Forbidden ACP method in ${file}`);
+  });
+
+  it("agy flag control catches each dash, separator, case and value form", () => {
+    for (const name of ["cloud_code_endpoint", "override_user_agent_name", "dangerously_skip_permissions", "use_stubby_auth"]) {
+      const [first = "", ...parts] = name.split("_");
+      const spellings = parts.reduce((prefixes, part) => prefixes.flatMap(prefix => [`${prefix}_${part}`, `${prefix}-${part}`]), [first]);
+      for (const spelling of spellings) {
+        const mixedCase = spelling.replace(/(^|[_-])[a-z]/g, part => part.toUpperCase());
+        for (const variant of [spelling, spelling.toUpperCase(), mixedCase]) {
+          for (const dash of ["-", "--"]) {
+            for (const value of ["", "=fixture"]) {
+              assert.match(JSON.stringify(`${dash}${variant}${value}`), FORBIDDEN_AGY_FLAG);
+            }
+          }
+        }
+      }
+    }
+    assert.doesNotMatch('["acp", "--version", "--use-stubby-auth-example"]', FORBIDDEN_AGY_FLAG);
+  });
+
+  it("agy ACP control catches each prohibited method and accepts set_model", () => {
+    for (const name of ["authenticate", "session/set_mode", "session/set_config_option"]) {
+      for (const quote of ['"', "'", "`"]) assert.match(`${quote}${name}${quote}`, FORBIDDEN_AGY_METHOD);
+    }
+    assert.doesNotMatch('const method = "session/set_model";', FORBIDDEN_AGY_METHOD);
+  });
+
+  it("agy passes only the shared allow-listed env to its child", () => {
+    const allowList = readSrc("cursor-runner.ts").match(/^const ENV_NAME\s*=\s*(.+);$/m)?.[1];
+    assert.equal(allowList, "/^(?:HOME|USER|LOGNAME|LANG|LC_[A-Za-z0-9_]*|TMPDIR)$/");
+    assert.match(readSrc(AGY_RUNNER_FILE), /\bio\.spawn\([^\n]+,\s*\{\s*cwd\s*,\s*env:\s*cliChildEnv\(io\.env,\s*install\.binaryPath\)\s*\}\s*\)/);
+  });
+
+  it("G4: only agy-named test files hold marked agy fixtures", () => {
+    const tests = globSync("**/*.{ts,mts,cts,js,mjs,cjs,json,sse}", { cwd: TEST_DIR });
+    assert.match(readFileSync(join(TEST_DIR, "integration/agy-leg.test.ts"), "utf8"), AGY_FIXTURE_MARKER);
+    assert.deepEqual(tests.filter(file => misplacedAgyFixture(file, readFileSync(join(TEST_DIR, file), "utf8"))), []);
+    assert.equal(misplacedAgyFixture("fixtures/shared.ts", 'const marker = "FAKE-AGY";'), true);
+  });
+
+  it("the agy deny hook imports only Node built-in modules", () => {
+    const source = readSrc(AGY_HOOK_ENTRY);
+    assert.match(source, /from\s+["']node:fs["']/);
+    assert.deepEqual(nonBuiltinHookImports(source), []);
+  });
+
+  it("agy hook control catches relay imports and accepts built-ins", () => {
+    for (const sample of ['import { loadConfig } from "./config.js";', 'import "./config.js";',
+      'const config = await import(`./config.js`);', 'const config = require("./config.js");', 'export * from "./config.js";']) {
+      assert.deepEqual(nonBuiltinHookImports(sample), ["./config.js"], sample);
+    }
+    assert.deepEqual(nonBuiltinHookImports('import { resolve } from "node:path";'), []);
+    assert.deepEqual(nonBuiltinHookImports('import "node:unknown";'), ["node:unknown"]);
+  });
 });
 
 it("G5 Cursor control catches a Claude Code override", () => {
@@ -680,12 +797,13 @@ describe("source-text guards: removed Gemini route", () => {
   });
 });
 
-// G5: only the Cursor native child receives the loopback URL and in-memory admission value.
+// G5: only the Cursor and agy native children receive a loopback URL and in-memory admission value.
 const REPO_DIR = join(SRC_DIR, "..");
 const LIVE_CHECKS = ["e2e/gates/kimi-live-check.ts", "e2e/gates/cursor-live-check.ts",
-  "e2e/gates/zai-live-check.ts", "e2e/gates/live-check-shared.ts"];
-const LIVE_CHECK_FILES = ["e2e/gates/kimi-live-*", "e2e/gates/cursor-live-*",
-  "e2e/gates/zai-live-*", "e2e/gates/live-check-shared.ts"];
+  "e2e/gates/zai-live-check.ts", "e2e/gates/live-check-shared.ts", "e2e/gates/agy-live-check.ts", "e2e/gates/agy-live-dry.ts",
+  "e2e/gates/agy-live-mode.ts"];
+const LIVE_CHECK_FILES = ["e2e/gates/kimi-live-*", "e2e/gates/cursor-live-*", "e2e/gates/zai-live-*", "e2e/gates/agy-live-*",
+  "e2e/gates/live-check-shared.ts"];
 const CLIENT_VARIABLE = /\b(?:ANTHROPIC_BASE_URL|CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)\b/;
 /** An object key, a property or index assignment, or a shell prefix that sets one of these variables. */
 const CLIENT_VARIABLE_SET = /\b(?:ANTHROPIC_BASE_URL|CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)["'`]?\]?\s*(?::|=(?!=))/;
@@ -704,19 +822,30 @@ it("the package smoke script isolates both serve calls and checks normal exit", 
   assert.match(script, /^kill "\$\{SERVE_PID\}"\nwait "\$\{SERVE_PID\}"$/m);
 });
 
+const CURSOR_LIVE_CHILD = "e2e/gates/cursor-live-check.ts";
+const AGY_LIVE_CHILD = "e2e/gates/agy-live-check.ts";
+const CLIENT_CHILD_ENV = /env: \{ PATH: process\.env\["PATH"\], HOME: clientHome, CLAUDE_CONFIG_DIR: clientConfig,\s+\.\.\.claudeClientEnv\(MAX_OUTPUT_TOKENS\), ANTHROPIC_BASE_URL: `http:\/\/127\.0\.0\.1:\$\{address\.port\}`,\s+ANTHROPIC_AUTH_TOKEN: session\.key \}/;
+const stripNativeChildEnv = (file: string, text: string): string =>
+  file === CURSOR_LIVE_CHILD || file === AGY_LIVE_CHILD ? text.replace(CLIENT_CHILD_ENV, "") : text;
+
 describe("source-text guards: live checks", () => {
-  it("G5: only the Cursor native child gets a loopback URL and its admission value", () => {
-    const cursor = "e2e/gates/cursor-live-check.ts";
+  it("G5: only the Cursor and agy native children get a loopback URL and admission value", () => {
     const files = globSync(LIVE_CHECK_FILES, { cwd: REPO_DIR });
     for (const file of [...LIVE_CHECKS, "e2e/gates/kimi-live-fake-client.mjs",
       "e2e/gates/cursor-live-fake-client.ts"]) {
       assert.ok(files.includes(file), `The search must find ${file}`);
     }
-    const childEnv = /env: \{ PATH: process\.env\["PATH"\], HOME: clientHome, CLAUDE_CONFIG_DIR: clientConfig,\s+\.\.\.claudeClientEnv\(MAX_OUTPUT_TOKENS\), ANTHROPIC_BASE_URL: `http:\/\/127\.0\.0\.1:\$\{address\.port\}`,\s+ANTHROPIC_AUTH_TOKEN: session\.key \}/;
-    assert.match(readRepo(cursor), childEnv);
-    const checked = (file: string): string => file === cursor ? readRepo(file).replace(childEnv, "") : readRepo(file);
+    assert.match(readRepo(CURSOR_LIVE_CHILD), CLIENT_CHILD_ENV);
+    assert.match(readRepo(AGY_LIVE_CHILD), CLIENT_CHILD_ENV);
+    const checked = (file: string): string => stripNativeChildEnv(file, readRepo(file));
     assert.deepEqual(LIVE_CHECKS.filter((file) => liveCheckHasOverride(checked(file))), []);
     assert.deepEqual(files.filter((file) => CLIENT_VARIABLE_SET.test(checked(file))), []);
+  });
+
+  it("G5 control: refuses the exact native child environment in a third gate file", () => {
+    const exact = CLIENT_CHILD_ENV.exec(readRepo(CURSOR_LIVE_CHILD))?.[0];
+    assert.ok(exact);
+    assert.match(stripNativeChildEnv("e2e/gates/agy-live-third.ts", exact), CLIENT_VARIABLE_SET);
   });
 
   it("G5 positive control: the pattern finds each way to set a variable, and not a read", () => {

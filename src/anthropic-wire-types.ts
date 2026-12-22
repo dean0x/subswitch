@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { AGY_MODEL_QUALIFIER } from "./agy-contract.js";
 import { CURSOR_MODEL_QUALIFIER } from "./cursor-models.js";
 import type { ProxyError } from "./errors.js";
 import { object } from "./plain-object.js";
@@ -67,5 +68,6 @@ export const parseBoundedMessagesRequest = (body: unknown): Result<AnthropicRequ
 // The resolver must distinguish a malformed qualified name from a missing model.
 export const ModelPeekSchema = z.object({
   model: z.string().max(200).or(z.string().startsWith("together:")).or(z.string().startsWith("gemini:"))
-    .or(z.string().startsWith(CURSOR_MODEL_QUALIFIER)).or(z.string().startsWith(ZAI_MODEL_QUALIFIER)),
+    .or(z.string().startsWith(CURSOR_MODEL_QUALIFIER)).or(z.string().startsWith(ZAI_MODEL_QUALIFIER))
+    .or(z.string().startsWith(AGY_MODEL_QUALIFIER)),
 });

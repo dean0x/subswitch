@@ -112,7 +112,7 @@ const pendingProbe = () => {
   return { wait, active: () => active };
 };
 
-test("writes one schema 1 object with all five neutral states and no file or account text", async () => {
+test("writes one schema 1 object with neutral states and no file or account text", async () => {
   const deps = defaults({
     readBoundedFile: async (path, cap) => {
       assert.equal(path, codexPath);
@@ -130,7 +130,12 @@ test("writes one schema 1 object with all five neutral states and no file or acc
   assert.deepEqual(JSON.parse(result.value), { schema: 1, version: SUBSWITCH_VERSION, checkedAt: new Date(now).toISOString(), providers: [
     expected("codex", true, "signed_in", expiresAt, true), expected("together", false, "not_checked"),
     expected("kimi", true, "expired"), expected("gemini", false, "removed"), expected("cursor", false, "unknown"), expected("zai", false, "not_checked"),
+    expected("agy", false, "not_checked"),
   ] });
+});
+
+test("does not check agy sign-in even with a configured block", async () => {
+  assert.deepEqual(await row("agy", defaults(), config({ agy: {} })), expected("agy", true, "not_checked"));
 });
 
 test("an import from an unrelated worker does not start a doctor read", async (t) => {
@@ -273,7 +278,8 @@ test("deadlines cancel stalled credential probes in parallel and preserve Cursor
   assert.equal(stalled.active(), 0, "No stalled read or Keychain child can remain active");
   assert.equal(calls.length, 1);
   assert.deepEqual(providers, [expected("codex", true, "unknown"), expected("together", true, "unknown"),
-    expected("kimi", false, "unknown"), expected("gemini", false, "removed"), expected("cursor", false, "signed_in"), expected("zai", false, "not_checked")]);
+    expected("kimi", false, "unknown"), expected("gemini", false, "removed"), expected("cursor", false, "signed_in"), expected("zai", false, "not_checked"),
+    expected("agy", false, "not_checked")]);
 });
 
 test("Cursor returns unknown when lstat stalls and Keychain confirms absence", async () => {

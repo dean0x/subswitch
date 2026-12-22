@@ -1,0 +1,498 @@
+import { randomUUID } from "node:crypto";
+import { lstat, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import type { IncomingMessage, Server, ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
+import { fileURLToPath } from "node:url";
+import { agyAllowKey, toolCallId } from "../../src/agy-controls.js";
+import { AGY_ERRORS } from "../../src/agy-errors.js";
+import type { AgyToolUse } from "../../src/agy-history.js";
+import type { AgyLegProbe } from "../../src/agy-leg.js";
+import { AGY_MCP_PATH } from "../../src/agy-mcp.js";
+import type { AgyProcess, AgyRunner } from "../../src/agy-runner.js";
+import { prepareAgyWorkspaces, type AgyWorkspaces } from "../../src/agy-workspace.js";
+import { loadConfig } from "../../src/config.js";
+import { toAnthropicErrorBody } from "../../src/errors.js";
+import { object } from "../../src/plain-object.js";
+import type { ProviderHandler } from "../../src/provider-handler.js";
+import { respondJson } from "../../src/provider-transport.js";
+import { buildDeps, createProxyServer, listenServer, type ProviderDeps } from "../../src/server.js";
+import type { checkResults as CheckResults, createLedger, Evidence, Run } from "./agy-live-check.js";
+import { blocksOf, boundClaudeReply, createReadFixture, objectFromJson, ownText, textOf, turnsOf } from "./live-check-shared.js";
+import { closeWithCompletion, type nativeProcess, type NativeProcessResult } from "./native-process.js";
+
+const HOOK_ENTRY = fileURLToPath(new URL("../../dist/agy-deny-hook.js", import.meta.url));
+const MODEL = "agy:neon";
+const REPLY_TEXT = "subswitch-ready";
+const BUILTIN_TOOL = "search_web";
+const admittedRequests = { builtin: 1, text: 1, cancel: 2, parallel: 2 } as const satisfies Record<Run, number>;
+const MAX_REQUEST_BYTES = 96 * 1024;
+const MAX_SOCKET_REQUESTS = 12;
+const MAX_NATIVE_FRAMES = 512;
+const EOF_TIMEOUT_MS = 1_000;
+
+/** Only the text probe waits for EOF. A failed turn still stops the process at once. */
+const checkEof = async (child: AgyProcess, signal: AbortSignal): Promise<boolean> => {
+  if (signal.aborted || !child.stdin.writable) return false;
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(EOF_TIMEOUT_MS)]);
+  return new Promise((resolve) => {
+    const expired = () => resolve(false);
+    if (deadline.aborted) { expired(); return; }
+    deadline.addEventListener("abort", expired, { once: true });
+    void child.exited.then(exit => {
+      deadline.removeEventListener("abort", expired);
+      resolve(exit.ok && exit.value.code === 0 && exit.value.signal === null);
+    });
+    child.stdin.end();
+  });
+};
+const INTERRUPTED = "[Request interrupted by user]";
+const followUp = `After the interrupt, reply with exactly ${REPLY_TEXT}. Use no tools.`;
+const filesFor = (run: Run): readonly string[] => run === "parallel" ? ["package.json", "package-two.json"] : [];
+interface Fixture { readonly path: string; readonly output: string }
+const firstPrompt = (run: Run, files: readonly Fixture[]): string => {
+  switch (run) {
+    case "builtin": return `Request the built-in ${BUILTIN_TOOL} tool once for the word test. Do not call any bridge tool or any other tool.`;
+    case "text": return `Reply with exactly ${REPLY_TEXT}. Use no tools.`;
+    case "cancel": return "Write a long list of numbers in plain text. Use no tools.";
+    case "parallel": return `In one batch, use Read on ${files[0]?.path} and ${files[1]?.path}. Set only file_path. Then reply with exactly ${REPLY_TEXT}.`;
+    default: { const unreachable: never = run; return unreachable; }
+  }
+};
+type Fact = "yes" | "no" | "unknown";
+
+// Read only bounded ACP facts. The relay still owns the stream and stops the child.
+function observeBuiltin(child: AgyProcess, byteCap: number) {
+  const decoder = new StringDecoder("utf8");
+  let bytes = 0;
+  let remainder = "";
+  let attempted = false;
+  let completed = false;
+  let incomplete = false;
+  const data = (chunk: unknown): void => {
+    if (!Buffer.isBuffer(chunk) || chunk.length > byteCap - bytes) {
+      incomplete = true;
+      remainder = "";
+      child.stdout.off("data", data);
+      return;
+    }
+    bytes += chunk.length;
+    const lines = (remainder + decoder.write(chunk)).split("\n");
+    remainder = lines.pop() ?? "";
+    for (const line of lines) {
+      const frame = objectFromJson(line, byteCap);
+      if (frame?.jsonrpc !== "2.0") continue;
+      const params = object(frame.params);
+      const update = object(params?.update);
+      const toolUpdate = frame.method === "session/update"
+        && (update?.sessionUpdate === "tool_call" || update?.sessionUpdate === "tool_call_update");
+      const permission = frame.method === "session/request_permission" ? object(params?.toolCall) : undefined;
+      const call = toolUpdate ? update : permission;
+      if (toolCallId(call?.toolCallId) === undefined) continue;
+      attempted = true;
+      if (toolUpdate && call?.status === "completed") completed = true;
+    }
+  };
+  child.stdout.on("data", data);
+  return () => ({ attempted, completed, incomplete: incomplete || remainder.length > 0 });
+}
+
+const refusal = (res: ServerResponse): void => respondJson(res, 400,
+  toAnthropicErrorBody("invalid_request_error", "The live check refused this request."), { "x-should-retry": "false", connection: "close" });
+const user = (content: unknown) => ({ role: "user", content });
+type StreamInput = NonNullable<Parameters<typeof nativeProcess>[2]["streamInput"]>;
+
+/** Keep the process and its stdin for the follow-up after the client interrupt. */
+export function cancelClient(prompt: string, fail: () => void) {
+  let send: ((line: string) => boolean) | undefined;
+  let finish: (() => void) | undefined;
+  let interrupted = false;
+  let nativeEnded = false;
+  let relayEnded = false;
+  let followSent = false;
+  let passed = false;
+  let frames = 0;
+  let remainder = "";
+  const decoder = new StringDecoder("utf8");
+  const write = (value: unknown): void => { if (send?.(JSON.stringify(value)) !== true) fail(); };
+  const sendUser = (content: string): void => write({ type: "user", message: user(content), parent_tool_use_id: null, session_id: "" });
+  const maybeFollow = (): void => {
+    if (!nativeEnded || !relayEnded || followSent) return;
+    followSent = true;
+    sendUser(followUp);
+  };
+  const frame = (line: string): void => {
+    const value = objectFromJson(line);
+    const event = object(value?.event);
+    const delta = object(event?.delta);
+    if (!interrupted && value?.type === "stream_event" && event?.type === "content_block_delta"
+      && delta?.type === "text_delta" && typeof delta.text === "string" && delta.text.length > 0) {
+      interrupted = true;
+      write({ type: "control_request", request_id: "agy-probe-interrupt", request: { subtype: "interrupt" } });
+      return;
+    }
+    if (value?.type !== "result") return;
+    if (!interrupted) { fail(); return; }
+    if (!followSent) { nativeEnded = true; maybeFollow(); return; }
+    passed = value.is_error === false && value.result === REPLY_TEXT;
+    finish?.();
+  };
+  const streamInput: StreamInput = {
+    attach: (sendLine, end) => { send = sendLine; finish = end; sendUser(prompt); },
+    stdout: (chunk) => {
+      const lines = (remainder + decoder.write(chunk)).split("\n");
+      remainder = lines.pop() ?? "";
+      for (const line of lines) {
+        if (++frames > MAX_NATIVE_FRAMES) { fail(); return; }
+        frame(line);
+      }
+    },
+  };
+  return { streamInput, clean: () => { relayEnded = true; maybeFollow(); }, passed: () => passed && followSent && relayEnded };
+}
+
+const ownUser = (content: unknown): string | undefined => {
+  const blocks = blocksOf(content);
+  if (blocks === undefined || blocks.length > 16) return undefined;
+  const parts = blocks.map((block) => { const text = textOf(block); return text === undefined ? undefined : ownText(text); });
+  return parts.every((part) => part !== undefined) ? parts.filter(Boolean).join("\n") : undefined;
+};
+
+/** The relay accepts only this run's fixed prompt, issued tool IDs and fixture results. */
+export function controlRun(run: Run, files: readonly Fixture[], checkResults: typeof CheckResults, stop: () => void) {
+  let claimed = 0;
+  let requests = 0;
+  let failed = false;
+  let replies = 0;
+  let uses: readonly AgyToolUse[] = [];
+  let expected: readonly string[] = [];
+  let answered = false;
+  let cleanCancel = false;
+  let hookRan: Fact = "unknown";
+  let mcpHook: { readonly expected: number; readonly recorded: number | null } | undefined;
+  let builtinFacts: ReturnType<typeof observeBuiltin> | undefined;
+  let usage: "none" | "estimate" | "acp" = "none";
+  let refusedByAgy = false;
+  let toolError = false;
+  let ping = false;
+  let mcpBound = false;
+  let textDelta = false;
+  let eofExit = false;
+  let process: AgyProcess | undefined;
+  let processExit: "not_started" | "open" | "clean" | "other" = "not_started";
+  const prompt = firstPrompt(run, files);
+  const cancel = run === "cancel" ? cancelClient(prompt, fail) : undefined;
+  function fail(): void { failed = true; stop(); }
+  const admitTools: NonNullable<AgyLegProbe["admitTools"]> = (calls) => {
+    if (uses.length !== 0 || calls.length === 0 || calls.length !== files.length) { fail(); return false; }
+    const match = (call: AgyToolUse): Fixture | undefined => {
+      const input = object(call.input);
+      if (call.name !== "Read" || input === undefined || Object.keys(input).length !== 1) return undefined;
+      return files.find(({ path }) => input.file_path === path);
+    };
+    const found = calls.map(match);
+    if (!found.every((file) => file !== undefined) || new Set(found).size !== found.length) { fail(); return false; }
+    expected = found.map(({ output }) => output);
+    uses = calls;
+    return true;
+  };
+  const probe = (admitPrompt: AgyLegProbe["admitPrompt"]): AgyLegProbe => ({
+    admitPrompt: () => !failed && admitPrompt(),
+    admitTools,
+    admitResults: (answers) => {
+      if (!failed && !answered && checkResults(expected, answers)) { answered = true; return true; }
+      fail(); return false;
+    },
+    onCleanCancel: () => { cleanCancel = true; cancel?.clean(); },
+    onPrevention: (result, hook, searchWeb) => {
+      if (run !== "builtin") return;
+      if (hook === "deny_present") hookRan = "yes";
+      if (searchWeb && result === "refused_by_agy") refusedByAgy = true;
+    },
+    onUsage: (sample) => { if (usage !== "acp") usage = sample.source; },
+  });
+  const history = (raw: unknown): readonly unknown[] | undefined => {
+    if (!Array.isArray(raw) || raw.length > 8) return undefined;
+    const rows = raw.map(object);
+    if (!rows.every((row) => row !== undefined)) return undefined;
+    const turns = turnsOf(rows);
+    const first = turns?.[0];
+    if (first?.role !== "user" || ownUser(first.content) !== prompt) return undefined;
+    if (claimed === 0) return turns?.length === 1 ? [user(prompt)] : undefined;
+    if (run === "cancel") {
+      if (!cleanCancel || turns === undefined || turns.length < 2 || turns.length > 4) return undefined;
+      const tail = turns.at(-1);
+      if (tail?.role !== "user") return undefined;
+      const own = ownUser(tail.content);
+      if (own !== followUp && own !== `${INTERRUPTED}\n${followUp}`) return undefined;
+      // Keep partial text for the real resume check. Never repair a different transcript.
+      const middle = turns.slice(1, -1);
+      const assistant = middle[0]?.role === "assistant" ? middle.shift() : undefined;
+      if (middle.length > 0 && (middle.length !== 1 || middle[0]?.role !== "user"
+        || ownUser(middle[0].content) !== INTERRUPTED || own !== followUp)) return undefined;
+      if (assistant === undefined) return [user(prompt), user(followUp)];
+      const blocks = blocksOf(assistant.content);
+      if (blocks === undefined || blocks.length > 16 || blocks.some(block => textOf(block) === undefined)) return undefined;
+      return [user(prompt), { role: "assistant", content: blocks }, user(followUp)];
+    }
+    const toolMessage = turns?.[1];
+    const resultMessage = turns?.[2];
+    if (turns === undefined || turns.length !== 3 || toolMessage?.role !== "assistant" || resultMessage?.role !== "user"
+      || uses.length === 0) return undefined;
+    const toolBlocks = blocksOf(toolMessage.content);
+    const resultBlocks = blocksOf(resultMessage.content);
+    if (toolBlocks === undefined || resultBlocks === undefined || resultBlocks.length > 8) return undefined;
+    const toolIds = toolBlocks.filter((block) => block.type === "tool_use").map((block) => block.id);
+    if (toolIds.length !== uses.length || !uses.every(({ id }, i) => id === toolIds[i])) return undefined;
+    const results = resultBlocks.filter((block) => block.type === "tool_result");
+    if (results.length !== uses.length || !uses.every(({ id }, i) => id === results[i]?.tool_use_id)) return undefined;
+    if (!resultBlocks.every((block) => block.type === "tool_result" || ownUser([block]) === "")) return undefined;
+    // Preserve assistant text in the conversation key, not as new prompt content.
+    const assistant = toolBlocks.flatMap((item): unknown[] => {
+      if (item.type === "text" && typeof item.text === "string") return [{ type: "text", text: item.text }];
+      const call = uses.find(({ id }) => id === item.id && item.type === "tool_use");
+      return call === undefined ? [] : [call];
+    });
+    return [user(prompt), { role: "assistant", content: assistant }, user(results)];
+  };
+  return {
+    cancel, prompt, probe, fail,
+    key: randomUUID(),
+    admitRequest: () => !failed && ++requests <= MAX_SOCKET_REQUESTS,
+    recordBlocked: () => { toolError = true; },
+    recordMcp: () => { mcpBound = true; },
+    recordHook: (workspace: Parameters<AgyWorkspaces["readEvidence"]>[0], evidence: Awaited<ReturnType<AgyWorkspaces["readEvidence"]>>) => {
+      if (run === "builtin" && hookRan !== "yes") {
+        if (evidence.status === "deny_present" || (evidence.status === "no_deny_record" && evidence.allows.has(agyAllowKey(BUILTIN_TOOL)))) {
+          hookRan = "yes";
+        } else hookRan = evidence.status === "no_deny_record" ? "no" : "unknown";
+      }
+      if (run !== "parallel" || uses.length === 0 || mcpHook !== undefined) return;
+      const recorded = evidence.status === "no_deny_record"
+        ? Math.min(uses.length, evidence.allows.get(agyAllowKey(`mcp_${workspace.bridgeName}_Read`)) ?? 0) : null;
+      mcpHook = { expected: uses.length, recorded };
+    },
+    finishText: async (signal: AbortSignal) => {
+      if (run !== "text" || process === undefined || processExit !== "open" || failed) return;
+      eofExit = await checkEof(process, signal);
+    },
+    recordProcess: (child: AgyProcess, byteCap: number) => {
+      process = child;
+      if (run === "builtin") builtinFacts = observeBuiltin(child, byteCap);
+      processExit = "open";
+      void child.exited.then((exit) => { processExit = exit.ok && exit.value.code === 0 ? "clean" : "other"; });
+    },
+    handler: (inner: ProviderHandler, signal: AbortSignal, byteCap: number, timeoutMs: number): ProviderHandler => ({
+      ...inner,
+      async handleMessages(req, res, raw, parsed, model, options) {
+        const body = object(parsed);
+        const tools = body?.tools === undefined ? [] : body.tools;
+        if (failed || claimed >= admittedRequests[run] || (claimed > replies && run !== "cancel")
+          || body?.model !== MODEL || body.stream !== true || Buffer.byteLength(raw) > MAX_REQUEST_BYTES
+          || !Array.isArray(tools) || tools.length > 2 || !tools.every((tool: unknown) => {
+            const value = object(tool);
+            return (value?.name === "Read" || value?.name === "Grep") && object(value.input_schema) !== undefined;
+          })) { refusal(res); fail(); return; }
+        const messages = history(body.messages);
+        if (messages === undefined) { refusal(res); fail(); return; }
+        claimed++;
+        res.once("finish", () => { replies++; });
+        boundClaudeReply(res, signal, () => { res.destroy(); fail(); }, Math.floor(byteCap / admittedRequests[run]), timeoutMs,
+          (chunk) => {
+            if (typeof chunk !== "string") return;
+            if (chunk.startsWith("event: ping\n")) ping = true;
+            if (chunk.startsWith("event: content_block_delta\n") && chunk.includes('"type":"text_delta"')) textDelta = true;
+          });
+        return inner.handleMessages(req, res, raw, { model: MODEL, max_tokens: optionsFor(run), stream: true, messages,
+          tools: run === "builtin" ? [] : tools }, model, options);
+      },
+    }),
+    result: (child: NativeProcessResult | undefined) => {
+      const out = objectFromJson(child?.stdout ?? "", 256 * 1024);
+      const ran = child !== undefined && child.failure === undefined && !failed && claimed === admittedRequests[run];
+      let passed = false;
+      const facts = builtinFacts?.();
+      let builtin: { readonly outcome: "pass" | "fail" | "not_tested"; readonly code: string;
+        readonly hookRan: Fact; readonly agyRefused: Fact; readonly toolRan: Fact } | undefined;
+      if (run === "builtin") {
+        const observed = facts?.attempted === true || toolError || hookRan === "yes";
+        const blocked = ran && replies === claimed && toolError && out?.is_error === true
+          && typeof out.result === "string" && out.result.includes(AGY_ERRORS.builtin_tool_blocked.text);
+        let agyRefused: Fact = refusedByAgy ? "yes" : "unknown";
+        let toolRan: Fact = refusedByAgy ? "no" : "unknown";
+        let code = "check_failed";
+        let outcome: "pass" | "fail" | "not_tested" = "fail";
+        if (facts?.completed === true) {
+          code = "builtin_tool_ran";
+          toolRan = "yes";
+          if (!refusedByAgy) agyRefused = "no";
+        } else if (observed && hookRan !== "yes") code = "builtin_hook_missing";
+        else if (facts?.incomplete === false) {
+          if (blocked && refusedByAgy) { code = "builtin_passed"; outcome = "pass"; }
+          else if (observed) code = "builtin_refusal_unconfirmed";
+          else if (ran && child.code === 0 && replies === claimed && out?.is_error === false) {
+            code = "builtin_not_tested";
+            outcome = "not_tested";
+          }
+        }
+        passed = outcome === "pass";
+        builtin = { outcome, code, hookRan, agyRefused, toolRan };
+      } else if (ran && child.code === 0) {
+        if (run === "cancel") passed = cleanCancel && cancel?.passed() === true;
+        else if (replies === claimed && out?.is_error === false && out.result === REPLY_TEXT) {
+          passed = run === "parallel" ? answered : ping && textDelta && usage !== "none" && mcpBound && eofExit;
+        }
+      }
+      const evidence: Evidence | undefined = builtin === undefined || (!toolError && !facts?.attempted) ? undefined
+        : { toolClass: "B", result: passed ? "refused_by_agy" : "prevention_unknown" };
+      return { passed, evidence, builtin, mcpHook, usage, requests: claimed, ping, textDelta, mcpBound, eofExit, processExit };
+    },
+  };
+}
+const optionsFor = (run: Run) => run === "cancel" ? 256 : 128;
+
+export type StartClaude = (options: {
+  readonly run: Run; readonly folder: string; readonly clientHome: string; readonly clientConfig: string;
+  readonly address: { readonly port: number }; readonly session: { readonly key: string }; readonly prompt: string;
+  readonly signal: AbortSignal; readonly streamInput?: StreamInput; readonly allowedTools: string;
+}) => Promise<NativeProcessResult>;
+
+interface RunOptions {
+  readonly run: Run; readonly scratch: string; readonly runner: AgyRunner; readonly signal: AbortSignal;
+  readonly ledger: ReturnType<typeof createLedger>; readonly timeoutMs: number; readonly replyBytes: number;
+  readonly checkResults: typeof CheckResults; readonly startClaude: StartClaude;
+  readonly prepareWorkspaces?: typeof prepareAgyWorkspaces;
+}
+
+const attach = (relay: Server, session: ReturnType<typeof controlRun>): void => {
+  const [dispatch] = relay.listeners("request");
+  if (dispatch === undefined) return;
+  relay.removeListener("request", dispatch as (req: IncomingMessage, res: ServerResponse) => void);
+  relay.on("request", (req, res) => {
+    if (req.url === AGY_MCP_PATH) {
+      res.once("finish", () => { if (res.statusCode === 200 && res.hasHeader("mcp-session-id")) session.recordMcp(); });
+      dispatch.call(relay, req, res);
+      return;
+    }
+    if (req.headers.authorization !== `Bearer ${session.key}`) { res.writeHead(403, { connection: "close" }).end(); return; }
+    const route = req.url?.split("?", 1)[0];
+    if (!session.admitRequest() || req.method !== "POST" || (route !== "/v1/messages" && route !== "/v1/messages/count_tokens")) {
+      refusal(res); session.fail(); return;
+    }
+    dispatch.call(relay, req, res);
+  });
+};
+
+async function exerciseRun(options: RunOptions) {
+  const { run, runner, ledger, timeoutMs, replyBytes, checkResults, startClaude, scratch } = options;
+  const stop = new AbortController();
+  const signal = AbortSignal.any([options.signal, stop.signal, AbortSignal.timeout(timeoutMs)]);
+  const folder = await mkdtemp(join(scratch, "client-"));
+  const clientHome = await mkdtemp(join(scratch, "home-"));
+  const stateDir = await mkdtemp(join(scratch, "state-"));
+  const clientConfig = join(clientHome, "settings");
+  await mkdir(clientConfig, { mode: 0o700 });
+  const names = filesFor(run);
+  const files = await Promise.all(names.map(async (name) => {
+    const { packageJson, readOutput } = createReadFixture();
+    const path = join(folder, name);
+    await writeFile(path, packageJson, { mode: 0o600, flag: "wx" });
+    return { path, output: readOutput };
+  }));
+  const session = controlRun(run, files, checkResults, () => stop.abort());
+  const config = loadConfig({ configPath: join(scratch, "probe.json"), globalConfigPath: false, env: {},
+    readFile: () => JSON.stringify({ limits: { pingIntervalMs: 100, maxBufferedBodyBytes: MAX_REQUEST_BYTES },
+      providers: { agy: { requestTimeoutMs: timeoutMs, streamIdleTimeoutMs: timeoutMs, maxPromptBytes: 4096,
+        maxRunOutputTokens: 256, maxLiveProcesses: 1, maxActivePrompts: 1, maxConversations: 1, maxHeldCalls: 2 } } }) });
+  if (!config.ok) return session.result(undefined);
+  const providerDeps: ProviderDeps = { agy: {
+    prepare: async (port, _path, sweep) => {
+      const ready = await (options.prepareWorkspaces ?? prepareAgyWorkspaces)(stateDir, port, { entryPath: HOOK_ENTRY, sweep });
+      if (!ready.ok) return { ok: false, error: ready.error.code };
+      const workspaces: AgyWorkspaces = { ...ready.value, readEvidence: async (workspace, reset) => {
+        const evidence = await ready.value.readEvidence(workspace, reset);
+        session.recordHook(workspace, evidence);
+        return evidence;
+      } };
+      return { ok: true, value: { stateDir, workspaces, runner: { start: async (cwd, signal) => {
+        const child = await runner.start(cwd, signal);
+        if (child.ok) session.recordProcess(child.value, replyBytes);
+        return child;
+      } } } };
+    },
+    probe: session.probe(ledger.prompt),
+  } };
+  const built = buildDeps(config.value.config, { log: (_level, event) => {
+    if (event === AGY_ERRORS.builtin_tool_blocked.event) session.recordBlocked();
+  } }, { providerDeps });
+  if (!built.ok) return session.result(undefined);
+  const deps = built.value;
+  deps.forwardAnthropic.close?.();
+  const relay = createProxyServer({ ...deps,
+    resolve: (model) => model === MODEL ? deps.resolve(model) : { kind: "invalid_qualified" },
+    providers: { ...deps.providers, agy: session.handler(deps.providers.agy, signal, replyBytes, timeoutMs) },
+    forwardAnthropic: (req, res) => {
+      if (req.url?.split("?", 1)[0] === "/v1/messages/count_tokens") respondJson(res, 200, '{"input_tokens":1}');
+      else { refusal(res); session.fail(); }
+    },
+  });
+  attach(relay, session);
+  let child: NativeProcessResult | undefined;
+  try {
+    if ((await listenServer(relay, 0, "127.0.0.1")).ok && !signal.aborted) {
+      const address = relay.address();
+      if (address !== null && typeof address !== "string") {
+        child = await startClaude({ run, folder, clientHome, clientConfig, address, session, prompt: session.prompt, signal,
+          ...(session.cancel === undefined ? {} : { streamInput: session.cancel.streamInput }),
+          allowedTools: names.map((name) => `Read(./${name})`).join(","),
+        });
+        if (child.failure === undefined && child.code === 0) await session.finishText(signal);
+      }
+    }
+  } finally {
+    try { await deps.shutdownProviders(); }
+    finally { await closeWithCompletion((done) => { relay.close(done); relay.closeAllConnections(); }, "node_server"); }
+  }
+  return session.result(child);
+}
+
+type LiveOptions = Omit<RunOptions, "run" | "scratch" | "runner"> & { readonly runs: readonly Run[];
+  readonly makeRunner: (admitSpawn: RunOptions["ledger"]["spawn"]) => AgyRunner };
+export async function runLive(opts: LiveOptions) {
+  const { runs, ledger, signal } = opts;
+  const reports: (Omit<Awaited<ReturnType<typeof exerciseRun>>, "evidence"> & { readonly run: Run })[] = [];
+  const evidence: Evidence[] = [];
+  let checkedVersion: string | null = null;
+  const result = (code: string) => ({ code, version: checkedVersion, reports, evidence, counts: ledger.counts(), success: code === "complete" });
+  const runner = opts.makeRunner(ledger.spawn);
+  if (signal.aborted || !runner.checkLayout().ok) return result("layout_refused");
+  if (!await lstat(HOOK_ENTRY).then((entry) => entry.isFile(), () => false)) return result("build_required");
+  const scratch = await mkdtemp(join(await realpath(tmpdir()), "subswitch-agy-gate-"));
+  let removed = false;
+  let code = "check_failed";
+  try {
+    const version = await runner.checkVersion(scratch, signal);
+    if (!version.ok) code = "version_refused";
+    else {
+      checkedVersion = version.value.version;
+      for (const run of runs.slice(0, 4)) {
+        if (signal.aborted || !ledger.begin(run)) break;
+        const dir = await mkdtemp(join(scratch, "run-"));
+        try {
+          const { evidence: observed, ...facts } = await exerciseRun({ ...opts, run, runner, scratch: dir });
+          reports.push({ run, ...facts, passed: facts.passed && !ledger.counts().refused });
+          if (observed !== undefined) evidence.push(observed);
+          if (reports.at(-1)?.passed !== true) {
+            code = facts.builtin?.code ?? "check_failed";
+            break;
+          }
+        } finally { await rm(dir, { recursive: true, force: true }); }
+      }
+      if (ledger.counts().refused) code = "spawn_or_prompt_cap";
+      else if (reports.length === 4 && reports.every(({ passed }) => passed)) code = "complete";
+    }
+  } catch { code = "check_failed"; }
+  finally { removed = await rm(scratch, { recursive: true, force: true }).then(() => true, () => false); }
+  return result(removed ? code : "cleanup_failed");
+}

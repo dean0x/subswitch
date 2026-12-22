@@ -1,29 +1,22 @@
-import { isAbsolute, join, resolve } from "node:path";
+import { runAgyLogin } from "./agy-login.js";
+import type { AgyRunner } from "./agy-runner.js";
 import { apiKeyEnvPresence, isApiKeyFormat, type ApiKeySpec } from "./api-key-reader.js";
 import { isKeychainWriteKey, type KeychainWriteError } from "./api-key-store.js";
-import { loadConfig, mergeConfigObjects, resolveConfigCandidates, type Config } from "./config.js";
-import { checkSetupConfigKeys, checkSetupConfigText, parseExistingJson, readSetupConfig, type SetupConfigFs } from "./init.js";
+import {
+  ACCEPT_TERMS, NOTHING_CHANGED, acceptsTerms, otherServiceConfig, planLoginConfig, readLoginConfig, saveLoginConfig, selectLoginConfigPath,
+  type LoginConfigDeps, type LoginPrompts,
+} from "./login-config.js";
 import { isPlainObject } from "./plain-object.js";
 import { err, ok, type Result } from "./result.js";
 import { ZAI_KEY_SPEC } from "./zai-auth.js";
 import { ZAI_TERMS_NOTICE } from "./zai-constants.js";
 
-interface LoginPrompts {
-  text(opts: { readonly message: string }): Promise<string | symbol | undefined>;
-  password(opts: { readonly message: string }): Promise<string | symbol | undefined>;
-}
-
-export interface LoginDeps {
-  readonly platform: NodeJS.Platform;
+export interface LoginDeps extends LoginConfigDeps {
   readonly isTTY: boolean;
-  readonly cwd: string;
-  readonly env: Readonly<NodeJS.ProcessEnv>;
   readonly prompts: () => Promise<LoginPrompts>;
-  readonly fs: SetupConfigFs;
   readonly store: (key: string, spec: ApiKeySpec) => Promise<Result<void, KeychainWriteError>>;
   readonly readBack: (spec: ApiKeySpec) => Promise<string | undefined>;
-  readonly serviceConfigPath: () => string | undefined;
-  readonly validateConfig: (config: Config) => boolean;
+  readonly checkAgyVersion: (binaryPath: string | undefined) => ReturnType<AgyRunner["checkVersion"]>;
   readonly write: (line: string) => void;
 }
 
@@ -39,17 +32,12 @@ interface LoginCommand {
 }
 
 type LoginKey = { readonly source: "env" } | { readonly source: "keychain"; readonly key: string };
-const ACCEPT_TERMS = "--accept-terms";
-const NOTHING_CHANGED = "Nothing changed.";
 const ENV_NAME = ZAI_KEY_SPEC.envName;
 
 const readLoginKey = async (deps: LoginDeps, accept: boolean): Promise<Result<LoginKey, string>> => {
   if (!accept && !deps.isTTY) return err(`Use a terminal, or use ${ACCEPT_TERMS} with ${ENV_NAME}.`);
   const prompts = accept ? undefined : await deps.prompts();
-  if (prompts !== undefined) {
-    const answer = await prompts.text({ message: "Do you accept this risk? Type yes to continue." });
-    if (typeof answer !== "string" || answer.trim().toLowerCase() !== "yes") return err(NOTHING_CHANGED);
-  }
+  if (prompts !== undefined && !await acceptsTerms(prompts, "Do you accept this risk? Type yes to continue.")) return err(NOTHING_CHANGED);
   const presence = apiKeyEnvPresence(deps.env, ZAI_KEY_SPEC);
   if (deps.platform !== "darwin" || prompts === undefined) {
     return presence === "present" ? ok({ source: "env" }) : err(`Set a valid ${ENV_NAME} before you run this command.`);
@@ -65,45 +53,24 @@ const readLoginKey = async (deps: LoginDeps, accept: boolean): Promise<Result<Lo
   return err(NOTHING_CHANGED);
 };
 
-const planZaiConfig = (path: string, text: string | null, validate: LoginDeps["validateConfig"]): Result<string, string> => {
-  const original = text ?? "{}";
-  const parsed = parseExistingJson(original, path);
-  if (!parsed.ok) return err(parsed.error.message);
-  const existing = parsed.value;
-  const supported = checkSetupConfigKeys(existing, path);
-  if (!supported.ok) return err(supported.error.message);
-  const valid = (content: string): boolean => {
-    const loaded = loadConfig({ configPath: path, env: {}, readFile: () => content });
-    return loaded.ok && validate(loaded.value.config);
-  };
-  if (!valid(original)) return err("The Subswitch config is not valid. Correct it before you run login.");
-  const providers = existing["providers"];
+const saveZaiConfig = async (path: string, key: LoginKey, deps: LoginDeps): Promise<Result<void, string>> => {
+  const current = await readLoginConfig(path, deps);
+  if (!current.ok) return current;
+  const providers = current.value.raw["providers"];
   const zai = isPlainObject(providers) ? providers["zai"] : undefined;
   const region = isPlainObject(zai) ? (zai["region"] ?? "international") : "international";
-  const merged = mergeConfigObjects(existing, { providers: { zai: { enabled: true, region } } });
-  const content = checkSetupConfigText(`${JSON.stringify(merged, null, 2)}\n`);
-  if (!content.ok) return err(content.error.message);
-  return valid(content.value) ? content : err("Cannot prepare a valid Z.ai config.");
-};
-
-const saveZaiConfig = async (path: string, key: LoginKey, deps: LoginDeps): Promise<Result<void, string>> => {
-  const original = await readSetupConfig(deps.fs, path, true);
-  if (!original.ok) return err(original.error.message);
-  const content = planZaiConfig(path, original.value, deps.validateConfig);
+  const content = planLoginConfig(current.value, { zai: { enabled: true, region } }, "Z.ai", deps);
   if (!content.ok) return content;
-  const stage = await deps.fs.stageWrite(path, content.value, original.value);
-  if (!stage.ok) return err("Cannot prepare the Subswitch config file. Nothing changed.");
-  try {
-    if (key.source === "keychain") {
+  if (key.source === "env") return saveLoginConfig(current.value, content.value, deps);
+  return saveLoginConfig(current.value, content.value, deps, {
+    beforeCommit: async () => {
       const stored = await deps.store(key.key, ZAI_KEY_SPEC);
       if (!stored.ok) return err("Could not store the Z.ai key in Keychain. The config did not change.");
-      if (await deps.readBack(ZAI_KEY_SPEC) !== key.key) return err("Could not verify the Z.ai key in Keychain. The config did not change.");
-    }
-    if ((await stage.value.commit()).ok) return ok(undefined);
-    return err(key.source === "keychain"
-      ? "The Z.ai key is stored. The config did not change. You can safely run `subswitch login zai` again."
-      : "Cannot save the Subswitch config file. Nothing changed.");
-  } finally { await stage.value.discard(); }
+      return await deps.readBack(ZAI_KEY_SPEC) === key.key ? ok(undefined)
+        : err("Could not verify the Z.ai key in Keychain. The config did not change.");
+    },
+    commitError: "The Z.ai key is stored. The config did not change. You can safely run `subswitch login zai` again.",
+  });
 };
 
 const reportZaiLogin = (path: string, source: LoginKey["source"], deps: LoginDeps): void => {
@@ -113,10 +80,8 @@ const reportZaiLogin = (path: string, source: LoginKey["source"], deps: LoginDep
   deps.write("A relay that loads the same file and can read the key turns Z.ai on at its next hot reload.");
   if (source === "keychain") deps.write("If you replaced a key, run `subswitch restart` to load the new key.");
   else deps.write("If the relay started before you set the key, run `subswitch restart` from a shell that has the key.");
-  const pinned = deps.serviceConfigPath();
-  if (pinned !== undefined && resolve(pinned) !== path) {
-    deps.write(`The macOS service uses ${pinned}. This command updated ${path}.`);
-  }
+  const pinned = otherServiceConfig(path, deps);
+  if (pinned !== undefined) deps.write(`The macOS service uses ${pinned}. This command updated ${path}.`);
 };
 
 const runZaiLogin = async (flags: ReadonlySet<string>, deps: LoginDeps): Promise<number> => {
@@ -124,22 +89,18 @@ const runZaiLogin = async (flags: ReadonlySet<string>, deps: LoginDeps): Promise
   deps.write(ZAI_TERMS_NOTICE);
   const key = await readLoginKey(deps, flags.has(ACCEPT_TERMS));
   if (!key.ok) return refuse(key.error);
-  const { paths: [path] } = resolveConfigCandidates({ cwd: deps.cwd, env: deps.env, userOnly: true });
-  // Do not collapse a parent traversal across a link. The relay opens the selected path as written.
-  if (!isAbsolute(path) || path !== resolve(path) || /[\x00-\x1F\x7F-\x9F]/.test(path)) {
-    return refuse("Use an absolute Subswitch config file path without dot segments or extra separators.");
-  }
-  const project = join(deps.cwd, "subswitch.config.json");
-  const comparable = (name: string) => deps.platform === "darwin" || deps.platform === "win32"
-    ? name.normalize("NFC").toLowerCase() : name;
-  if (comparable(path) === comparable(project)) return refuse(`Cannot write the project config at ${path}.`);
-  const saved = await saveZaiConfig(path, key.value, deps);
+  const path = selectLoginConfigPath(deps);
+  if (!path.ok) return refuse(path.error);
+  const saved = await saveZaiConfig(path.value, key.value, deps);
   if (!saved.ok) return refuse(saved.error);
-  reportZaiLogin(path, key.value.source, deps);
+  reportZaiLogin(path.value, key.value.source, deps);
   return 0;
 };
 
-const LOGIN_PROVIDERS = [{ name: "zai", flags: [ACCEPT_TERMS], run: runZaiLogin }] as const satisfies readonly LoginProvider[];
+const LOGIN_PROVIDERS = [
+  { name: "zai", flags: [ACCEPT_TERMS], run: runZaiLogin },
+  { name: "agy", flags: [ACCEPT_TERMS], run: runAgyLogin },
+] as const satisfies readonly LoginProvider[];
 
 export const loginUsage = (table: readonly LoginProvider[] = LOGIN_PROVIDERS): readonly string[] =>
   table.map(row => [`subswitch login ${row.name}`, ...row.flags.map(flag => `[${flag}]`)].join(" "));

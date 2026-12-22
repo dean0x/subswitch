@@ -146,8 +146,8 @@ test("TP-153: a stream that the child admits before abort ends before the child 
       catch (cause) {
         assert.ok(cause instanceof Error && "code" in cause);
         if (cause.code === "ECONNREFUSED") return;
-        // The kernel can reset a probe queued just before the listener closes.
-        assert.equal(cause.code, "ECONNRESET");
+        // A probe accepted just before listener close can see ECONNRESET or EPIPE.
+        assert.ok(cause.code === "ECONNRESET" || cause.code === "EPIPE", `Unexpected probe error: ${cause.code}`);
       }
       await delay(10);
     }

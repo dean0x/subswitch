@@ -11,6 +11,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Add an opt-in Z.ai GLM Coding Plan route for Claude Code. `subswitch login zai` shows the plan terms and turns on the route.
   Use `zai:` model names for Z.ai. Bare `glm-5.3` and `glm-5.3-flash` still select Together.
   The live protocol check is still pending. The `probe:zai` dry run uses simulated replies.
+- Opt-in `agy:` per-turn routes for Claude Code. Sign in to `agy`, then run `subswitch login agy`.
+  For scripts without a terminal, use `subswitch login agy --accept-terms`.
+  The turn limit includes all tool calls and permission prompts. The default hold limit is 150 s per wait for a tool result.
+  Several subagents can start at the same time, within the configured limits.
+  The route requires a new hook record before it sends each tool call to Claude Code.
+- The `agy` live check has not run. Prevention remains unknown for every class in the [control matrix](README.md#agy-tool-controls-and-live-status).
+  Treat the route as experimental until that check passes.
 
 ### Removed
 

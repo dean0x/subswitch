@@ -83,15 +83,15 @@ describe("CLI --help", () => {
   });
 
   it("refuses extra arguments, another command's flag, and duplicate labels for restart", async () => {
-    for (const [args, reason] of [
+    await Promise.all(([
       [["extra"], /does not take positional arguments/],
       [["--detach"], /not valid for 'restart'/],
       [["--by", "first", "--by", "second"], /accepts --by only once/],
-    ] as const) {
+    ] as const).map(async ([args, reason]) => {
       const result = await runCli(["restart", "--port", "0", ...args]);
       assert.equal(result.exitCode, 1);
       assert.match(result.stderr, reason);
-    }
+    }));
   });
 
   // The README's CLI reference block is the published contract for these flags.
@@ -213,7 +213,7 @@ describe("CLI per-command flag validation", () => {
 // serve --port abc → clean error, no server started (A3.20)
 // ---------------------------------------------------------------------------
 
-describe("CLI stop argument validation", () => {
+describe("CLI stop argument validation", { concurrency: 3 }, () => {
   for (const [args, message] of [
     [["stop", "--port", "23123", "extra"], /stop does not take positional arguments/],
     [["stop", "--port", "23123", "--by=PRIVATE INPUT"], /invalid --by/],

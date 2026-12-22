@@ -4,14 +4,23 @@ import { openaiErrorBody, registerExactCredential } from "./errors.js";
 import { execFile, spawn } from "node:child_process";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { homedir } from "node:os";
+import { createAgyLeg, replyAgyFailure, type AgyLegProbe, type AgyLegRuntime } from "./agy-leg.js";
+import { AGY_MCP_PATH, createAgyMcp, type AgyMcp } from "./agy-mcp.js";
+import { createAgyGroupOwner, createAgyRunner, type AgyRunner, type AgyStartError } from "./agy-runner.js";
+import { AGY_LOGIN_COMMAND } from "./agy-contract.js";
+import { prepareAgyWorkspaces, type AgyProcessQueryError, type AgyStartTime, type AgyWorkspaceOptions } from "./agy-workspace.js";
 import { CursorConversations } from "./cursor-conversations.js";
+import { isTrustedBinaryFile, type BinaryTrustFs } from "./binary-trust.js";
 import { CURSOR_ERRORS, CURSOR_START_RETRY_DELAY_MS, cursorStartupReply, isRetryableCursorStart, type CursorErrorCode } from "./cursor-errors.js";
 import { countCursorTokens, prepareCursorRequest, type CursorLegLimits } from "./cursor-handler.js";
 import { createCursorLegCore, replyCursorFailure } from "./cursor-leg.js";
 import type { CursorModelLookups } from "./cursor-models.js";
 import { createCursorMcpPreflight } from "./cursor-mcp-list.js";
 import { CursorRegistry, registeredRunner } from "./cursor-registry.js";
-import { createCursorRunner, prepareCursorFolders, resolveCursorBinary, type CursorFolders, type CursorRunner } from "./cursor-runner.js";
+import {
+  createCursorRunner, prepareCursorFolders, resolveCursorBinary, type CliSpawn,
+  type CursorFolders, type CursorRunner, type SignalGroup,
+} from "./cursor-runner.js";
 import { CursorUsageRecorder } from "./cursor-usage.js";
 import { prepareCursorWorkspaces } from "./cursor-workspace.js";
 import { subswitchStateDir } from "./routing/state-dir.js";
@@ -32,7 +41,7 @@ import { createKimiHandler } from "./kimi-handler.js";
 import { createKeychainReader } from "./keychain-read.js";
 import http from "node:http";
 import { join } from "node:path";
-import { accessSync, constants, existsSync, lstatSync, realpathSync } from "node:fs";
+import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { lstat } from "node:fs/promises";
 import type { IncomingMessage, OutgoingHttpHeader, OutgoingHttpHeaders, ServerResponse } from "node:http";
 import { Server as NetServer, type Socket } from "node:net";
@@ -68,6 +77,7 @@ import { ModelPeekSchema } from "./anthropic-wire-types.js";
 import { drainRejectedUpload, respondJson } from "./provider-transport.js";
 import {
   aliasShadowDetail,
+  agyRouteReport,
   buildRoutingTable,
   closedQualifierOf,
   invalidQualifiedModelError,
@@ -97,6 +107,7 @@ import { RoutingError } from "./routing/routing-types.js";
 import { object as routingObject } from "./plain-object.js";
 
 interface ServerStaticDeps {
+  readonly agyMcp?: AgyMcp;
   readonly sharedRouting?: SharedRouting;
   readonly logger: Logger;
   readonly keyEnvs: KeyProviderTable<Readonly<NodeJS.ProcessEnv>>;
@@ -168,7 +179,7 @@ const createCodexProvider = (config: Config, logger: Logger, auth: ProviderAuth<
  * The deps of each provider that reads a store, starts a program or reads the environment.
  * A new provider must state its deps. A removed provider has no entry.
  * The integration test harness uses absent auth files for Codex and Claude by default.
- * The default test fakes refuse Together and Kimi store calls and Cursor starts.
+ * The default test fakes refuse Together and Kimi store calls and Cursor and agy starts.
  */
 type ApiKeyLegDeps =
   | { readonly transport: "live"; readonly reader: ApiKeyReaderDeps; readonly fetch?: typeof fetch }
@@ -186,6 +197,12 @@ export interface ProviderDepsById {
     readonly onClose?: () => void;
   };
   readonly zai: ApiKeyLegDeps;
+  readonly agy: {
+    readonly prepare: (port: number, binaryPath: string | undefined, sweep: () => boolean) =>
+      Promise<Result<Omit<AgyLegRuntime, "port">, AgyStartError>>;
+    readonly now?: () => number;
+    readonly probe?: AgyLegProbe;
+  };
 }
 
 /** Injected provider deps, by provider id. buildDeps uses the live deps for a missing entry. */
@@ -291,32 +308,100 @@ export interface LiveCursorDeps extends CursorFolders {
   readonly runner: CursorRunner;
 }
 
+const liveCliBinaryFs = () => ({
+  realpath: realpathSync.native, lstat: (path) => lstatSync(path),
+  checkExecutable: (path) => accessSync(path, constants.X_OK), uid: process.getuid?.(),
+} satisfies BinaryTrustFs);
+
+// Node copies the parent's coverage setting unless the child env owns the key.
+const spawnCli: CliSpawn = (path, args, { cwd, env }) => spawn(path, args, {
+  cwd, env: { ...env, NODE_V8_COVERAGE: undefined }, detached: true, stdio: "pipe",
+});
+
+const queryAgyProcess = (pid: number, fields: readonly string[], timeout = 200):
+Promise<Result<string, AgyProcessQueryError>> => new Promise((resolve) => {
+  if (!Number.isInteger(pid) || pid <= 1 || pid > 0x7fffffff) { resolve(err("query_failed")); return; }
+  execFile("/bin/ps", ["-p", String(pid), ...fields], {
+    env: { LC_ALL: "C", TZ: "UTC" }, timeout, killSignal: "SIGKILL", maxBuffer: 256,
+  }, (error, output, diagnostic) => {
+    if (error === null) resolve(ok(output.trim()));
+    else if (error.killed && error.signal === "SIGKILL" && error.code === null) resolve(err("timeout"));
+    // With no headings and no match, ps exits with status 1 and no output.
+    else if (error.code === 1 && output.trim() === "" && diagnostic.trim() === "") resolve(err("process_missing"));
+    else resolve(err("query_failed"));
+  });
+});
+
+export const readAgyProcessStartTime: AgyStartTime = async (pid, timeout) => {
+  const output = await queryAgyProcess(pid, ["-o", "pid=", "-o", "lstart="], timeout);
+  if (!output.ok) return output;
+  const time = new RegExp(`^${pid} +([^\\r\\n]+)$`).exec(output.value)?.[1];
+  return time === undefined ? err("query_failed") : ok(time);
+};
+
+// Read the group ID only for this relay. Never signal the relay's own group in a sweep.
+const readRelayGroup = async (): Promise<number | undefined> => {
+  const output = await queryAgyProcess(process.pid, ["-o", "pgid="]);
+  if (!output.ok) return undefined;
+  const group = Number(output.value);
+  return Number.isInteger(group) && group > 0 ? group : undefined;
+};
+
+const signalAgyGroup = (pid: number, signal: NodeJS.Signals | 0): "sent" | "gone" | "unknown" => {
+  if (!Number.isInteger(pid) || pid <= 1 || pid > 0x7fffffff || pid === process.pid) return "unknown";
+  try { return process.kill(-pid, signal) ? "sent" : "unknown"; }
+  catch (error) { return error instanceof Error && "code" in error && error.code === "ESRCH" ? "gone" : "unknown"; }
+};
+
+const signalCliGroup: SignalGroup = (pid, signal) => {
+  try {
+    return process.kill(-pid, signal);
+  } catch {
+    // A group can exit before a signal reaches it.
+    return false;
+  }
+};
+
+/** Build a runner without file access or a child start. Each command checks the install first. */
+export const resolveLiveAgy = (
+  binaryPath: string | undefined, env: Readonly<NodeJS.ProcessEnv> = process.env,
+  admitSpawn?: (kind: "acp" | "version") => boolean, groups?: ReturnType<typeof createAgyGroupOwner>,
+): AgyRunner => {
+  const fs = liveCliBinaryFs();
+  return createAgyRunner(binaryPath, { env, spawn: spawnCli, signalGroup: (pid, signal) => signalAgyGroup(pid, signal) === "sent",
+    processIdentity: { startTime: readAgyProcessStartTime, gone: (pid) => signalAgyGroup(pid, 0) === "gone" },
+    ...(groups === undefined ? {} : { groups }), ...(admitSpawn === undefined ? {} : { admitSpawn }), fs: {
+    ...fs,
+    readHeader: (path, maxBytes) => {
+      const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        const stat = fstatSync(fd);
+        if (fs.uid === undefined || !isTrustedBinaryFile(stat, fs.uid)) return { bytes: Buffer.alloc(0), stat };
+        const bytes = Buffer.alloc(maxBytes);
+        const count = readSync(fd, bytes, 0, maxBytes, 0);
+        return { bytes: bytes.subarray(0, count), stat };
+      } finally {
+        closeSync(fd);
+      }
+    },
+  } });
+};
+
+/** Login can run only the version command. The runner checks the real file before the start. */
+export const checkAgyLoginVersion = (binaryPath: string | undefined, home: string, env: Readonly<NodeJS.ProcessEnv>) =>
+  resolveLiveAgy(binaryPath, env).checkVersion(home);
+
 /** Resolve the executable before any CLI start. Call only from Cursor startup or explicit diagnostics. */
 const resolveLiveCursor = async (
   binaryPath: string | undefined, env: Readonly<NodeJS.ProcessEnv>, home: string,
 ): Promise<Result<CursorStartup & { readonly binaryPath: string }, "binary_missing" | "state_folder">> => {
-  const binary = resolveCursorBinary(binaryPath, env["PATH"], {
-    realpath: realpathSync.native, lstat: lstatSync,
-    checkExecutable: (path) => accessSync(path, constants.X_OK), uid: process.getuid?.(),
-  });
+  const binary = resolveCursorBinary(binaryPath, env["PATH"], liveCliBinaryFs());
   if (!binary.ok) return binary;
   const stateDir = await subswitchStateDir(env, home);
   if (!stateDir.ok) return err("state_folder");
-  return ok({ stateDir: stateDir.value, binaryPath: binary.value, runnerFor: (folders) => createCursorRunner(binary.value, folders, {
-    env,
-    // Node copies the parent's coverage setting unless the child env owns the key.
-    spawn: (path, args, { cwd, env: childEnv }) => spawn(path, args, {
-      cwd, env: { ...childEnv, NODE_V8_COVERAGE: undefined }, detached: true, stdio: "pipe",
-    }),
-    signalGroup: (pid, signal) => {
-      try {
-        return process.kill(-pid, signal);
-      } catch {
-        // A group can exit before a signal reaches it.
-        return false;
-      }
-    },
-  }) });
+  return ok({ stateDir: stateDir.value, binaryPath: binary.value, runnerFor: (folders) =>
+    createCursorRunner(binary.value, folders, { env, spawn: spawnCli, signalGroup: signalCliGroup }),
+  });
 };
 
 export const liveCursorDeps = async (
@@ -457,6 +542,73 @@ const createCursorProvider = (ownedPort: () => number | undefined, sweep: () => 
   return { get restartOnly() { return restartOnly; }, close, viewFor };
 };
 
+const agySweepProcesses = { groupId: readRelayGroup, startTime: readAgyProcessStartTime, signalGroup: signalAgyGroup };
+
+const prepareLiveAgyState = async (port: number, options: AgyWorkspaceOptions,
+  env: Readonly<NodeJS.ProcessEnv> = process.env, home = homedir()) => {
+  const state = await subswitchStateDir(env, home);
+  if (!state.ok) return err({ code: "controls_unavailable", cause: "workspace_unsafe" } as const);
+  const workspaces = await prepareAgyWorkspaces(state.value, port, options);
+  if (!workspaces.ok) return workspaces;
+  return ok({ stateDir: state.value, workspaces: workspaces.value });
+};
+
+/** Doctor prepares a separate workspace without a sweep, and can only check the version. */
+export const liveAgyDoctorDeps = (config: Config, options: {
+  readonly env?: Readonly<NodeJS.ProcessEnv>; readonly home?: string;
+} & Pick<AgyWorkspaceOptions, "entryPath" | "fileFs"> = {}) => {
+  const { env, home, ...files } = options;
+  const { checkLayout, checkVersion } = resolveLiveAgy(config.providers.agy.binaryPath, env);
+  return {
+    runner: { checkLayout, checkVersion },
+    prepareWorkspaces: async () => {
+      const ready = await prepareLiveAgyState(config.port, { ...files, sweep: () => false }, env, home);
+      return ready.ok ? ok(ready.value.workspaces) : ready;
+    },
+  };
+};
+
+const prepareLiveAgy = async (port: number, provider: Config["providers"]["agy"], sweep: () => boolean,
+  groups: ReturnType<typeof createAgyGroupOwner>) => {
+  const ready = await prepareLiveAgyState(port, { sweep, sweepBudgetMs: Math.floor(provider.startTimeoutMs / 3),
+    processes: agySweepProcesses });
+  if (!ready.ok) return err(ready.error.code);
+  return ok({ ...ready.value, runner: resolveLiveAgy(provider.binaryPath, process.env, undefined, groups) });
+};
+
+const createAgyProvider = (ownedPort: () => number | undefined, sweep: () => boolean,
+  logger: Logger, mcp: AgyMcp, deps?: ProviderDepsById["agy"]) => {
+  const groups = createAgyGroupOwner((pid, signal) => signalAgyGroup(pid, signal) === "sent");
+  let started: { readonly settings: AgyRestartSettings; readonly leg: ReturnType<typeof createAgyLeg> } | undefined;
+  let closing: Promise<void> | undefined;
+  const close = (): Promise<void> => closing ??= (started?.leg.close() ?? Promise.resolve()).finally(groups.close);
+  const viewFor = (provider: Config["providers"]["agy"], pingIntervalMs: number): ProviderHandler => {
+    const { now, probe } = deps ?? {};
+    const leg = createAgyLeg({ provider, logger, mcp, pingIntervalMs, ...(now === undefined ? {} : { now }),
+      ...(probe === undefined ? {} : { probe }),
+      onStart: () => { started ??= { settings: agyRestartSettings(provider), leg }; },
+      prepare: async () => {
+        const port = ownedPort();
+        if (port === undefined) return err("controls_unavailable");
+        const ready = await (deps === undefined ? prepareLiveAgy(port, provider, sweep, groups) : deps.prepare(port, provider.binaryPath, sweep));
+        return ready.ok ? ok({ ...ready.value, port }) : ready;
+      },
+    });
+    return {
+      handleMessages: async (req, res, raw, parsed, model) => {
+        if (closing !== undefined) { replyAgyFailure(res, "relay_shutting_down"); return; }
+        return (started?.leg ?? leg).handleMessages(req, res, raw, parsed, model);
+      },
+      handleCountTokens: (req, res, raw) => {
+        if (closing !== undefined) { replyAgyFailure(res, "relay_shutting_down"); return; }
+        leg.handleCountTokens(req, res, raw);
+      },
+      close,
+    };
+  };
+  return { get restartOnly() { return started?.settings; }, close, viewFor };
+};
+
 /**
  * The first Kimi URL key on a loopback address. Only injected test deps can serve one:
  * the live store pairs only with the region hosts.
@@ -499,6 +651,7 @@ type CredentialUrl = Pick<Parameters<typeof vetCredentialUrl>[0],
 
 const CREDENTIAL_URLS: CredentialKindTable<readonly CredentialUrl[]> = {
   "cli-signin": () => [],
+  "acp-cli": () => [],
   "oauth-file": ({ baseUrl, defaultHost, oauthTokenUrl, defaultOauthHost, allowInsecureBaseUrl, hostOptIn, requireHttps }) => [
     { url: baseUrl, expectedHost: defaultHost, key: "baseUrl", allowOverride: allowInsecureBaseUrl, hostOptIn, refreshToken: false,
       requireHttps },
@@ -606,7 +759,7 @@ interface HotBuildDeps {
   readonly pins: PinMap;
   readonly forwardAnthropic: AnthropicForwarder;
   readonly codex: ProviderHandler;
-  readonly lifecycle: ReturnType<typeof createProviderLifecycle<ReturnType<typeof createCursorProvider>>>;
+  readonly lifecycle: ReturnType<typeof createProviderLifecycle<ReturnType<typeof createCursorProvider>, ReturnType<typeof createAgyProvider>>>;
   readonly keyReaders: KeyProviderTable<ApiKeyReaderDeps>;
   readonly zaiAuth: ReturnType<typeof createZaiAuth>;
   readonly kimiDeps: KimiStoreDeps;
@@ -621,6 +774,7 @@ const signInInput = (destinations: HotDeps["destinations"], id: ProviderId): str
     "api-key": () => true,
     "plan-key": () => true,
     "cli-signin": () => false,
+    "acp-cli": () => false,
   });
 };
 
@@ -636,6 +790,8 @@ function reuseFallback(current: HotDeps | undefined, rules: readonly PrimaryRedi
   return unchanged ? current.fallback : undefined;
 }
 
+const agyNotOptedIn = notOptedInHandler("agy", "agy", `Run \`${AGY_LOGIN_COMMAND}\`.`);
+
 function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBuildDeps, current?: HotDeps): Result<HotDeps, "deferred"> {
   const { logger, quota, pins, forwardAnthropic, codex, lifecycle, keyReaders, zaiAuth, kimiDeps, routingOptions } = deps;
   const { together, kimi, cursor: cursorConfig, zai } = config.providers;
@@ -645,7 +801,7 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
     ...(directRequestable(config, "kimi") ? { kimi: { config: kimi, deps: kimiDeps, create: () => createKimiProvider(kimi, logger, kimiDeps) } } : {}),
     ...(directRequestable(config, "zai") ? { zai: { config: zai, deps: zaiAuth,
       create: () => createZaiProvider(zai, logger, zaiAuth, routingOptions.providerDeps?.zai?.fetch) } } : {}),
-  }, directRequestable(config, "cursor"));
+  }, directRequestable(config, "cursor"), directRequestable(config, "agy"));
   if (!generation.ok) return generation;
 
   const destinations = enumerateDestinations(config, routingOptions.providerConfigFor);
@@ -704,6 +860,12 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
     cursorHandler = current !== undefined && isDeepStrictEqual(current.config.providers.cursor, cursorConfig)
       ? current.providers.cursor : cursor.viewFor(cursorConfig, { allowPaidModels, maxRunOutputTokens });
   }
+  const agy = lifecycle.agy;
+  let agyHandler: ProviderHandler = agyNotOptedIn;
+  if (directRequestable(config, "agy") && agy !== undefined) {
+    agyHandler = current !== undefined && isDeepStrictEqual(current.config.providers.agy, config.providers.agy)
+      ? current.providers.agy : agy.viewFor(config.providers.agy, config.limits.pingIntervalMs);
+  }
   const hot = generation.value.providers;
   const togetherOff = notOptedInHandler("Together", "together", hint);
   const zaiOff = notOptedInHandler(ZAI_DISPLAY_NAME, "zai", ZAI_OPT_IN_HINT);
@@ -715,6 +877,7 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
     gemini: removedRouteHandler,
     cursor: cursorHandler,
     zai: hot.zai ?? zaiOff,
+    agy: agyHandler,
   } satisfies HotDeps["providers"];
   const signedIn = (id: ProviderId): boolean => {
     const input = signInInput(destinations, id);
@@ -767,8 +930,15 @@ function cursorRestartSettings(cursor: CursorProviderConfig) {
 }
 
 type CursorRestartSettings = ReturnType<typeof cursorRestartSettings>;
+type AgyRestartSettings = Omit<Config["providers"]["agy"], "optedIn" | "enabled">;
 
-function effectiveConfig(start: Config, candidate: Config, startedCursor: CursorRestartSettings | undefined): Config {
+function agyRestartSettings({ optedIn: _optedIn, enabled: _enabled, ...settings }: Config["providers"]["agy"]): AgyRestartSettings {
+  return settings;
+}
+
+type StartedSettings = { readonly cursor: CursorRestartSettings | undefined; readonly agy: AgyRestartSettings | undefined };
+
+function effectiveConfig(start: Config, candidate: Config, started: StartedSettings): Config {
   const { codex, pingIntervalMs, ...kept } = restartSettings(start);
   const { optedIn, enabled, aliases, allowPaidModels, maxRunOutputTokens } = candidate.providers.cursor;
   const { configVersion: _version, accessProfiles: _profiles, routes: _routes, ...hot } = candidate;
@@ -780,19 +950,25 @@ function effectiveConfig(start: Config, candidate: Config, startedCursor: Cursor
     providers: {
       ...candidate.providers,
       codex: { ...codex, aliases: candidate.providers.codex.aliases },
-      cursor: providerState("cursor", candidate.providers.cursor).requestable && startedCursor !== undefined
-        ? { ...startedCursor, optedIn, ...(enabled === undefined ? {} : { enabled }), aliases, allowPaidModels, maxRunOutputTokens }
+      cursor: providerState("cursor", candidate.providers.cursor).requestable && started.cursor !== undefined
+        ? { ...started.cursor, optedIn, ...(enabled === undefined ? {} : { enabled }), aliases, allowPaidModels, maxRunOutputTokens }
         : candidate.providers.cursor,
+      agy: providerState("agy", candidate.providers.agy).requestable && started.agy !== undefined
+        ? { ...started.agy, optedIn: candidate.providers.agy.optedIn,
+          ...(candidate.providers.agy.enabled === undefined ? {} : { enabled: candidate.providers.agy.enabled }) }
+        : candidate.providers.agy,
     },
   };
 }
 
-function restartRequired(start: Config, candidate: Config, previousFile: Config, startedCursor: CursorRestartSettings | undefined): boolean {
+function restartRequired(start: Config, candidate: Config, previousFile: Config, started: StartedSettings): boolean {
   return candidate.port !== previousFile.port ||
     !isDeepStrictEqual(restartSettings(candidate), restartSettings(start)) ||
     (start.codexIngress.enabled && candidate.limits.maxBufferedBodyBytes !== start.limits.maxBufferedBodyBytes) ||
-    (providerState("cursor", candidate.providers.cursor).requestable && startedCursor !== undefined &&
-      !isDeepStrictEqual(cursorRestartSettings(candidate.providers.cursor), startedCursor));
+    (providerState("cursor", candidate.providers.cursor).requestable && started.cursor !== undefined &&
+      !isDeepStrictEqual(cursorRestartSettings(candidate.providers.cursor), started.cursor)) ||
+    (providerState("agy", candidate.providers.agy).requestable && started.agy !== undefined &&
+      !isDeepStrictEqual(agyRestartSettings(candidate.providers.agy), started.agy));
 }
 
 /** Vet config before the server wires its production dependencies. */
@@ -823,8 +999,11 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     maxUpstreamSockets: config.anthropic.maxUpstreamSockets,
     logger,
   });
-  const lifecycle = createProviderLifecycle((ownedPort, sweep) =>
-    createCursorProvider(ownedPort, sweep, logger, routingOptions.providerDeps?.cursor));
+  const agyMcp = createAgyMcp();
+  const lifecycle = createProviderLifecycle(
+    (ownedPort, sweep) => createCursorProvider(ownedPort, sweep, logger, routingOptions.providerDeps?.cursor),
+    (ownedPort, sweep) => createAgyProvider(ownedPort, sweep, logger, agyMcp, routingOptions.providerDeps?.agy),
+  );
   const pins = new PinMap(quota.clock);
   // Keep the static plan key for the process lifetime, not the lifetime of a route snapshot.
   const zaiAuth = createZaiAuth(createApiKeyReader(ZAI_KEY_SPEC, {
@@ -841,8 +1020,8 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
   const reloadBuilder = (startFile: Config): ServerDeps["buildReloadSnapshot"] => ({ config: raw }, previousFile, current) => {
     if (stopping) return err("deferred");
     if (!vetCredentialHosts(raw, noopLogger, vetOptions(raw)).ok) return err("host");
-    const startedCursor = lifecycle.cursor?.restartOnly;
-    const effective = effectiveConfig(config, raw, startedCursor);
+    const started = { cursor: lifecycle.cursor?.restartOnly, agy: lifecycle.agy?.restartOnly };
+    const effective = effectiveConfig(config, raw, started);
     // The overlay must neither hide a file conflict nor introduce a live one.
     if (explicitAliasConflicts(raw).length > 0 || routingNameCollisions(effective).length > 0 ||
         authFallbackSourceErrors(effective).length > 0) return err("schema");
@@ -852,7 +1031,7 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     if (!snapshot.ok) return snapshot;
     // Report host warnings for the settings that take effect, not for the file candidate.
     vetCredentialHosts(effective, logger, vetOptions(effective));
-    if (restartRequired(startFile, raw, previousFile.config, startedCursor)) logger.log("info", "config_restart_required");
+    if (restartRequired(startFile, raw, previousFile.config, started)) logger.log("info", "config_restart_required");
     // The reload gate publishes this snapshot in the same synchronous call.
     pins.publishBindings(snapshot.value.modelRedirects);
     return snapshot;
@@ -869,6 +1048,7 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
       return () => stopping ? current : (current = check());
     },
     logger,
+    agyMcp,
     sharedRouting,
     forwardOpenai: config.codexIngress.enabled ? new CodexGateway({ config, logger, parentAuth: codexAuth, resolveClaude, sharedRouting,
       claudeAuth: new ClaudeAuthManager({ store: createClaudeCredentialStore(config.codexIngress.claude),
@@ -879,7 +1059,9 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     disableCursorSweep: lifecycle.disableSweep,
     shutdownProviders() {
       stopping = true;
-      return lifecycle.shutdown();
+      const drain = lifecycle.shutdown();
+      agyMcp.close();
+      return drain;
     },
     keyEnvs: mapKeyProviders(id => keyReaders[id].env),
   });
@@ -956,6 +1138,7 @@ const buildHealthBody = (
       const modelCount = routableModelCount(MODEL_REGISTRY, id);
       const keyProvider = credentialKeyProvider(id, credential);
       if (!keyProvider.ok) return { id, configured: false, keySource: null, modelCount };
+      if (id === "agy") return { id, configured: d.active, ...agyRouteReport(d.active) };
       // A provider without its block is not configured, and health does not stat its file.
       if (!d.active) return { id, configured: false, modelCount };
       const apiKeyStatus = (): { configured: boolean; keySource: "env" | null } => {
@@ -967,6 +1150,7 @@ const buildHealthBody = (
         "oauth-file": ({ authFile }) => ({ configured: existsSync(authFile) }),
         removed: () => ({ configured: false }),
         "cli-signin": () => ({ configured: true }),
+        "acp-cli": () => ({ configured: false }),
         "api-key": apiKeyStatus,
         "plan-key": apiKeyStatus,
       });
@@ -1146,15 +1330,26 @@ class SubswitchServer extends http.Server {
 
 export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps): SubswitchServer => {
   const { logger } = deps;
+  const agyMcp = deps.agyMcp ?? createAgyMcp();
   let inFlight = 0;
 
-  const server = new SubswitchServer(() => { deps.sharedRouting?.close(); deps.forwardOpenai?.close(); deps.forwardAnthropic.close?.(); }, (req, res) => {
+  const server = new SubswitchServer(() => {
+    void deps.shutdownProviders();
+    agyMcp.close();
+    deps.sharedRouting?.close();
+    deps.forwardOpenai?.close();
+    deps.forwardAnthropic.close?.();
+  }, (req, res) => {
     const startedAt = Date.now();
     deps.sharedRouting?.stripPrefix(req);
     const path = req.url ?? "/";
     const pathname = path.split("?")[0] ?? path;
     const ingress = codexIngressRoute(path);
-    const logPath = pathname.startsWith("/__subswitch/actions") ? "/__subswitch/actions" : ingress.kind === "other" ? pathname : "/codex";
+    const isAgyMcp = pathname === AGY_MCP_PATH;
+    let logPath = pathname;
+    if (isAgyMcp) logPath = AGY_MCP_PATH;
+    else if (pathname.startsWith("/__subswitch/actions")) logPath = "/__subswitch/actions";
+    else if (ingress.kind !== "other") logPath = "/codex";
     let model: string | undefined;
     let entry: number | undefined;
     let redirect: string | undefined;
@@ -1217,7 +1412,7 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
         route = "host_rejected";
         // The rejected value is sanitised and capped by hostGateVerdict; the body
         // carries a fixed message and never echoes it back to the caller.
-        logger.log("warn", "host_rejected", { path: logPath, errorCode: `${gate.reason} ${gate.observed}`, status: 403 });
+        logger.log("warn", "host_rejected", { path: logPath, errorCode: isAgyMcp ? gate.reason : `${gate.reason} ${gate.observed}`, status: 403 });
         // 403/permission_error: a status and type the origin itself emits (applies
         // ADR-010 — a Host naming a domain this relay does not serve is a request the
         // origin would never have received), rendered through the error chokepoint
@@ -1232,8 +1427,14 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
         return;
       }
 
-      const snapshot: HotDeps = getSnapshot === undefined ? deps : getSnapshot();
       if (res.destroyed) return;
+      // This local bridge does not take a lease on a provider snapshot.
+      if (isAgyMcp) {
+        route = "agy_mcp";
+        await agyMcp.handle(req, res);
+        return;
+      }
+      const snapshot: HotDeps = getSnapshot === undefined ? deps : getSnapshot();
       res.once("close", snapshot.acquireProviders());
       const { config } = snapshot;
 
@@ -1408,9 +1609,13 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
               snapshot.replyCursorNotOptedIn(res);
             } else if (decision.provider === "zai" && !directRequestable(config, "zai")) {
               snapshot.replyZaiNotOptedIn(res);
+            } else if (decision.provider === "agy" && !directRequestable(config, "agy")) {
+              agyNotOptedIn.reply(res);
             } else {
               // The relay is the origin on the translated leg. It cannot translate a body it cannot hold.
-              res.writeHead(413, synthesizedHeaders());
+              const headers = synthesizedHeaders();
+              if (decision.provider === "agy") headers["x-should-retry"] = "false";
+              res.writeHead(413, headers);
               res.end(toAnthropicErrorBody("request_too_large", `request body exceeds ${config.limits.maxBufferedBodyBytes} bytes`));
             }
             drainRejectedUpload(req);

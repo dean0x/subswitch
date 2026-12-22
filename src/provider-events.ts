@@ -169,6 +169,46 @@ export const OPENAI_EVENTS = {
 } as const;
 export const ANTHROPIC_EVENTS = scopedEvents("anthropic");
 export const ZAI_EVENTS = providerEvents("zai");
+export const AGY_EVENTS = {
+  ...providerEvents("agy"),
+  acpProtocol: "agy_acp_protocol",
+  badModelId: "agy_bad_model_id",
+  binaryMissing: "agy_binary_missing",
+  builtinToolBlocked: "agy_builtin_tool_blocked",
+  busy: "agy_busy",
+  controlsUnavailable: "agy_controls_unavailable",
+  conversationBusy: "agy_conversation_busy",
+  conversationCap: "agy_conversation_cap",
+  evictionPending: "agy_eviction_pending",
+  lateToolCall: "agy_late_tool_call",
+  launcherUnverified: "agy_launcher_unverified",
+  permissionUnanswerable: "agy_permission_unanswerable",
+  processCap: "agy_process_cap",
+  processCheckTimeout: "agy_process_check_timeout",
+  processExited: "agy_process_exited",
+  promptTooLarge: "agy_prompt_too_large",
+  relayShuttingDown: "agy_relay_shutting_down",
+  resultNotUsed: "agy_result_not_used",
+  startFailed: "agy_start_failed",
+  streamIdle: "agy_stream_idle",
+  toolIdCollision: "agy_tool_id_collision",
+  toolResultTooLarge: "agy_tool_result_too_large",
+  toolResultsMismatch: "agy_tool_results_mismatch",
+  tooManyToolCalls: "agy_too_many_tool_calls",
+  turnTimeout: "agy_turn_timeout",
+  versionUnsupported: "agy_version_unsupported",
+  documentUnsupported: "agy_document_unsupported",
+  forcedToolChoice: "agy_forced_tool_choice",
+  imageUnsupported: "agy_image_unsupported",
+  invalidRequest: "agy_invalid_request",
+  stopSequencesUnsupported: "agy_stop_sequences_unsupported",
+  systemTextChanged: "agy_system_text_changed",
+  toolListChanged: "agy_tool_list_changed",
+  refusedByAgy: "agy_refused_by_agy",
+  preventionUnknown: "agy_prevention_unknown",
+  usageRecordingDropped: "agy_usage_recording_dropped",
+  usageRecordingUnavailable: "agy_usage_recording_unavailable",
+} as const satisfies Readonly<Record<string, `agy_${string}`>>;
 /**
  * Kimi leg events: the provider table, plus local request and sign-in events.
  * The type pins each added name to the `kimi_` prefix.

@@ -4,6 +4,7 @@ import { z } from "zod";
 import { loadConfig, enumerateDestinations, providerConfigFor } from "../../src/config.js";
 import { cursorPolicy, formatProviderBanner, formatRedirectBanner, formatServeProviderBanner, modelProviderRows, modelRedirectRows, serveTermsNotice } from "../../src/cli-report.js";
 import { buildRedirectTable } from "../../src/model-redirect.js";
+import { GEMINI_TIERS } from "../../src/gemini-models.js";
 
 const config = loadConfig({ configPath: "/fixture/config.json", readFile: () => "{}", env: {} });
 assert.ok(config.ok);
@@ -25,6 +26,22 @@ it("shows no available Gemini models and lists only the supplied ignored keys", 
   assert.equal(formatServeProviderBanner(config.value.config, "gemini"), "  gemini    0 models  (removed)");
   assert.equal(formatServeProviderBanner(loaded.value.config, "gemini"),
     "  gemini    0 models  (removed); ignored keys: providers.gemini.streamIdleTimeoutMs, providers.gemini.enabled");
+});
+
+it("reports agy opt-in and counts only the compiled tier model IDs", () => {
+  const tierCount = GEMINI_TIERS.reduce((count, { efforts }) => count + 1 + Object.keys(efforts).length, 0);
+  for (const enabled of [false, true]) {
+    const loaded = loadConfig({ configPath: "fixture.json", env: {}, globalConfigPath: false,
+      readFile: () => JSON.stringify({ providers: { agy: { enabled } } }) });
+    assert.ok(loaded.ok);
+    const { config } = loaded.value;
+    const modelCount = enabled ? tierCount : 0;
+    assert.equal(formatServeProviderBanner(config, "agy"),
+      `  agy       ${modelCount} models  ${enabled ? "→ agy CLI" : "(not turned on)"}`);
+    assert.deepEqual(modelProviderRows(enumerateDestinations(config)).find(row => row.id === "agy"), {
+      id: "agy", displayName: "agy", routing: "registry", state: enabled ? "on" : "off", modelCount,
+    });
+  }
 });
 
 it("formats one banner line per rule with its resolved target and applicable tag", () => {
