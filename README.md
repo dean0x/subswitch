@@ -1333,7 +1333,7 @@ A fixed-effort ID takes precedence over the request effort. Keep the same effort
 
 Your Antigravity plan decides which models `agy` offers. The [Antigravity model list](https://antigravity.google/docs/models) gives Hydrogen to all plans.
 Neon and Carbon need a paid plan. To see your models, run `agy models`.
-If `agy` does not offer the model, the route returns `not_found_error` (HTTP 404). The text names the listed models of the same tier.
+If `agy` does not offer or accept the model, the route returns `not_found_error` (HTTP 404). The text names the listed models of the same tier.
 
 The turn limit (`requestTimeoutMs`) covers the whole agent turn. It includes all tool calls and permission prompts.
 The stream idle limit (`streamIdleTimeoutMs`) does not count the time while Claude Code runs a tool.

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
 import { it, type TestContext } from "node:test";
-import type { AgyErrorCode } from "../../src/agy-errors.js";
+import { agyModelUnavailable, type AgyErrorCode } from "../../src/agy-errors.js";
 import type { AgyProcess } from "../../src/agy-runner.js";
 import { ok } from "../../src/result.js";
 import { SUBSWITCH_VERSION } from "../../src/version.js";
@@ -193,7 +193,7 @@ it("does not send session/set_model for a model that agy does not list, and name
   assert.deepEqual(await openModel(acp, "gemini-4-hydrogen-high"), { ok: false, error: "model_unavailable" });
   assert.deepEqual(sent.map(({ method }) => method), ["initialize", "session/new"]);
   assert.equal(stopped(), true);
-  assert.deepEqual(failures, [{ error: "model_unavailable", detail: "agy does not offer the model gemini-4-hydrogen-high to this account. "
+  assert.deepEqual(failures, [{ error: "model_unavailable", detail: "agy did not accept the model gemini-4-hydrogen-high for this account. "
     + "Models of this family that agy lists: gemini-4-hydrogen-low, gemini-4-hydrogen-medium. Run `agy models` for the full list." }]);
   assert.deepEqual(facts, [{ kind: "step", step: "initialize" }, { kind: "step", step: "session/new" },
     { kind: "models", listed: ["gemini-helium-high", "gemini-4-hydrogen-low", "gemini-4-hydrogen-medium"] }]);
@@ -202,7 +202,12 @@ it("does not send session/set_model for a model that agy does not list, and name
 it("says when agy lists no model of the family", async (t) => {
   const { acp, failures } = fixture(t, { models: modelsReply("gemini-helium-high", "gemini-4-hydrogen-high") });
   assert.deepEqual(await openModel(acp, "gemini-4-neon-high"), { ok: false, error: "model_unavailable" });
-  assert.match(failures[0]?.detail ?? "", /Models of this family that agy lists: none\./);
+  assert.match(failures[0]?.detail ?? "", /agy listed no model of this family\./);
+});
+
+it("does not deny a model that agy lists but refuses", () => {
+  const detail = agyModelUnavailable("gemini-4-hydrogen-high", ["gemini-4-hydrogen-high"]);
+  assert.match(detail, /did not accept the model gemini-4-hydrogen-high .*agy lists: gemini-4-hydrogen-high\./);
 });
 
 for (const models of [undefined, modelsReply(), modelsReply(1, "bad name"), modelsReply("gemini-4-neon-high")]) {

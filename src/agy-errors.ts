@@ -158,7 +158,7 @@ export const AGY_ERRORS = {
   },
   model_unavailable: {
     status: 404, type: "not_found_error", event: AGY_EVENTS.modelUnavailable, headers: NO_RETRY,
-    text: "agy does not offer this model to this account. Run `agy models` for the full list.",
+    text: "agy did not accept this model for this account. Run `agy models` for the full list.",
   },
   agy_error: {
     status: 502, type: "api_error", event: AGY_EVENTS.upstreamError, headers: NO_RETRY,
@@ -170,8 +170,8 @@ export const AGY_ERRORS = {
 export const agyModelUnavailable = (model: string, listed: readonly string[]): string => {
   const tier = GEMINI_TIERS.find(({ efforts }) => Object.values(efforts).includes(model));
   const family = tier === undefined ? [] : listed.filter((id) => id === tier.id || id.startsWith(`${tier.id}-`)).slice(0, 16);
-  return `agy does not offer the model ${model} to this account. Models of this family that agy lists: ${
-    family.length === 0 ? "none" : family.join(", ")}. Run \`agy models\` for the full list.`;
+  const names = family.length === 0 ? "agy listed no model of this family" : `Models of this family that agy lists: ${family.join(", ")}`;
+  return `agy did not accept the model ${model} for this account. ${names}. Run \`agy models\` for the full list.`;
 };
 
 export type AgyErrorCode = keyof typeof AGY_ERRORS;

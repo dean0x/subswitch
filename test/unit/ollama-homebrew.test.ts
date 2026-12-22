@@ -67,6 +67,10 @@ for (const [name, overrides] of Object.entries<Parameters<typeof homebrewOllama>
   "a link that leaves Homebrew and comes back": {
     [paths.link]: link("/opt/hop"), "/opt/hop": link(paths.program) },
   "a version link that leaves Homebrew": { [paths.kegLink]: link("/opt/ollama"), "/opt/ollama": file },
+  ...Object.fromEntries(["cur/ollama", "cur//ollama", "cur/./ollama"].map((target) => [
+    `a link through a folder link that leaves Homebrew (${target})`, {
+      [paths.link]: link(`../Cellar/ollama/${target}`), [`${paths.formula}/cur`]: link("/opt/open/dir"),
+      "/opt/open": { ...sharedFolder, mode: 0o40777 }, "/opt/open/dir": folder, "/opt/open/dir/ollama": link(paths.program) }])),
   "a link that passes another folder with dot segments": {
     [paths.link]: link("../var/../Cellar/ollama/0.40.23/bin/ollama"), "/opt/homebrew/var": sharedFolder },
 })) {

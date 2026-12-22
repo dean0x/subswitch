@@ -347,6 +347,11 @@ it("refuses the lib folder on another platform, in another location and without 
   assert.deepEqual(resolveTrustedFile(brewLib.entry, libFs()), refused);
 });
 
+it("keeps the sticky ancestor rule for the lib folder", () => {
+  const fs = libFs({ [brewLib.lib]: { ...cellarDirectory, mode: 0o41775 } });
+  assert.deepEqual(resolveTrustedFile(brewLib.entry, fs, allowHomebrewLib), ok(brewLib.entry));
+});
+
 it("keeps the Cellar option and the lib option separate", () => {
   const program = { [brewLib.entry]: file };
   assert.deepEqual(resolveTrustedExecutable(brewLib.entry, libFs(program), allowHomebrewCellar), refused);

@@ -143,7 +143,8 @@ const checkAppLinks = (
     if (!ownedByUserOrRoot(stat, uid)) return false;
     const target = fs.readlink(entry);
     // Keep dot segments until the parent check sees the actual path to the link target.
-    entry = isAbsolute(target) ? target : `${parent}${sep}${target}`;
+    // Remove empty segments: lstat follows a link that has a slash at its end.
+    entry = (isAbsolute(target) ? target : `${parent}${sep}${target}`).replace(/\/{2,}/g, sep);
     if (within !== undefined && !normalize(entry).startsWith(`${within}${sep}`)) return false;
   }
   return false;

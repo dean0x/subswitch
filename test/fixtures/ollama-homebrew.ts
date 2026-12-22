@@ -1,4 +1,4 @@
-import { dirname, normalize } from "node:path";
+import { dirname } from "node:path";
 import type { AppBundleTrustFs } from "../../src/binary-trust.js";
 
 type Prefix = "/opt/homebrew" | "/usr/local";
@@ -31,24 +31,35 @@ export function homebrewOllama(
     [paths.kegBin]: folder, [paths.libexec]: folder, [paths.program]: file,
     [paths.link]: link(`../Cellar/ollama/${VERSION}/bin/ollama`), [paths.kegLink]: link("../libexec/ollama"),
   };
-  const find = (path: string): Entry => {
-    const key = normalize(path);
+  const read = (key: string): Entry => {
     const change = overrides[key];
     const base = standard[key] ?? (change === undefined ? undefined : file);
     if (base === undefined) throw Object.assign(new Error(`No fixture path: ${key}`), { code: "ENOENT" });
     return { ...base, ...change };
   };
+  /** Follow each link in the path, as the kernel does. A slash at the end also follows the last link. */
+  const locate = (path: string, followLast: boolean): string => {
+    const parts = path.split("/");
+    let at = "";
+    for (let step = 0; parts.length > 0; step++) {
+      if (step > 100) throw new Error("Too many fixture links");
+      const part = parts.shift() ?? "";
+      if (part === "" || part === ".") continue;
+      if (part === "..") { at = at.slice(0, Math.max(0, at.lastIndexOf("/"))); continue; }
+      const next = `${at}/${part}`;
+      const { kind, target } = read(next);
+      if (kind !== "link" || target === undefined || (parts.length === 0 && !followLast)) { at = next; continue; }
+      if (target.startsWith("/")) at = "";
+      parts.unshift(...target.split("/"));
+    }
+    return at === "" ? "/" : at;
+  };
+  const find = (path: string): Entry => read(locate(path, false));
   return {
     platform: "darwin", uid: 501,
     realpath(path) {
       lookups.push(path);
-      let entry = normalize(path);
-      for (let hop = 0; hop < 8; hop++) {
-        const { kind, target } = find(entry);
-        if (kind !== "link" || target === undefined) return entry;
-        entry = normalize(target.startsWith("/") ? target : `${dirname(entry)}/${target}`);
-      }
-      throw new Error("Too many fixture links");
+      return locate(path, true);
     },
     lstat(path) {
       const { kind, uid, gid, mode } = find(path);
