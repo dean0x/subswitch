@@ -77,13 +77,14 @@ for (const [outcome, refusal] of [["obey", true], ["obey", false], ["ignore", fa
     assert.doesNotMatch(body, /FAKE-AGY|search_web/);
     await relay.shutdown();
     const events = relay.events.filter(event => event === "agy_refused_by_agy" || event === "agy_prevention_unknown");
-    assert.deepEqual(events, [refusal ? "agy_refused_by_agy" : "agy_prevention_unknown"]);
+    // The stop comes at the first report, before agy can report the refusal.
+    assert.deepEqual(events, ["agy_prevention_unknown"]);
   });
 }
 
 it("does not report success after it rejects a permission request", async t => {
   const relay = await agyRelayFixture(t, { prompts: [[{ kind: "request", method: "session/request_permission", params: {
-    toolCall: { toolCallId: "fixture", rawInput: { toolName: "command" } }, options: [{ kind: "reject_once", optionId: "no" }],
+    toolCall: { toolCallId: "fixture", name: "run_command" }, options: [{ kind: "reject_once", optionId: "no" }],
   } }]] });
   const response = await relay.post(opening);
   assert.equal(response.status, 502);

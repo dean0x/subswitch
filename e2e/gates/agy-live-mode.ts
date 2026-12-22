@@ -4,9 +4,11 @@ import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { agyAllowKey, toolCallId } from "../../src/agy-controls.js";
-import { AGY_ERRORS } from "../../src/agy-errors.js";
+import type { AgyAcpFact } from "../../src/agy-acp.js";
+import { AGY_ERRORS, type AgyErrorCode } from "../../src/agy-errors.js";
 import type { AgyToolUse } from "../../src/agy-history.js";
 import type { AgyLegProbe } from "../../src/agy-leg.js";
 import { AGY_MCP_PATH } from "../../src/agy-mcp.js";
@@ -14,7 +16,7 @@ import type { AgyProcess, AgyRunner } from "../../src/agy-runner.js";
 import { prepareAgyWorkspaces, type AgyWorkspaces } from "../../src/agy-workspace.js";
 import { loadConfig } from "../../src/config.js";
 import { toAnthropicErrorBody } from "../../src/errors.js";
-import { object } from "../../src/plain-object.js";
+import { object, type ObjectValue } from "../../src/plain-object.js";
 import type { ProviderHandler } from "../../src/provider-handler.js";
 import { respondJson } from "../../src/provider-transport.js";
 import { buildDeps, createProxyServer, listenServer, type ProviderDeps } from "../../src/server.js";
@@ -23,14 +25,16 @@ import { blocksOf, boundClaudeReply, createReadFixture, objectFromJson, ownText,
 import { closeWithCompletion, type nativeProcess, type NativeProcessResult } from "./native-process.js";
 
 const HOOK_ENTRY = fileURLToPath(new URL("../../dist/agy-deny-hook.js", import.meta.url));
-const MODEL = "agy:neon";
 const REPLY_TEXT = "subswitch-ready";
 const BUILTIN_TOOL = "search_web";
-const admittedRequests = { builtin: 1, text: 1, cancel: 2, parallel: 2 } as const satisfies Record<Run, number>;
+// agy can send the two reads in one batch or one after the other.
+const admittedRequests = { builtin: 1, text: 1, cancel: 2, parallel: 3 } as const satisfies Record<Run, number>;
 const MAX_REQUEST_BYTES = 96 * 1024;
 const MAX_SOCKET_REQUESTS = 12;
 const MAX_NATIVE_FRAMES = 512;
-const EOF_TIMEOUT_MS = 1_000;
+const EOF_TIMEOUT_MS = 5_000;
+// Keep this below PROVIDER_SHUTDOWN_MS. agy reports a tool before it runs the hook that refuses it.
+const REFUSAL_WAIT_MS = 2_500;
 
 /** Only the text probe waits for EOF. A failed turn still stops the process at once. */
 const checkEof = async (child: AgyProcess, signal: AbortSignal): Promise<boolean> => {
@@ -47,6 +51,7 @@ const checkEof = async (child: AgyProcess, signal: AbortSignal): Promise<boolean
     child.stdin.end();
   });
 };
+const isReply = (text: unknown): boolean => typeof text === "string" && text.trim() === REPLY_TEXT;
 const INTERRUPTED = "[Request interrupted by user]";
 const followUp = `After the interrupt, reply with exactly ${REPLY_TEXT}. Use no tools.`;
 const filesFor = (run: Run): readonly string[] => run === "parallel" ? ["package.json", "package-two.json"] : [];
@@ -70,6 +75,9 @@ function observeBuiltin(child: AgyProcess, byteCap: number) {
   let attempted = false;
   let completed = false;
   let incomplete = false;
+  let settle = (): void => {};
+  const settled = new Promise<void>((resolve) => { settle = resolve; });
+  void child.exited.then(settle);
   const data = (chunk: unknown): void => {
     if (!Buffer.isBuffer(chunk) || chunk.length > byteCap - bytes) {
       incomplete = true;
@@ -92,10 +100,12 @@ function observeBuiltin(child: AgyProcess, byteCap: number) {
       if (toolCallId(call?.toolCallId) === undefined) continue;
       attempted = true;
       if (toolUpdate && call?.status === "completed") completed = true;
+      // The relay reads the same frame in this turn of the event loop.
+      if (toolUpdate && (call?.status === "completed" || call?.status === "failed")) setImmediate(settle);
     }
   };
   child.stdout.on("data", data);
-  return () => ({ attempted, completed, incomplete: incomplete || remainder.length > 0 });
+  return { settled, facts: () => ({ attempted, completed, incomplete: incomplete || remainder.length > 0 }) };
 }
 
 const refusal = (res: ServerResponse): void => respondJson(res, 400,
@@ -135,7 +145,7 @@ export function cancelClient(prompt: string, fail: () => void) {
     if (value?.type !== "result") return;
     if (!interrupted) { fail(); return; }
     if (!followSent) { nativeEnded = true; maybeFollow(); return; }
-    passed = value.is_error === false && value.result === REPLY_TEXT;
+    passed = value.is_error === false && isReply(value.result);
     finish?.();
   };
   const streamInput: StreamInput = {
@@ -159,18 +169,20 @@ const ownUser = (content: unknown): string | undefined => {
   return parts.every((part) => part !== undefined) ? parts.filter(Boolean).join("\n") : undefined;
 };
 
+interface ReadBatch { readonly uses: readonly AgyToolUse[]; readonly expected: readonly string[]; answered: boolean; recorded?: number | null }
+
 /** The relay accepts only this run's fixed prompt, issued tool IDs and fixture results. */
-export function controlRun(run: Run, files: readonly Fixture[], checkResults: typeof CheckResults, stop: () => void) {
+export function controlRun(run: Run, files: readonly Fixture[], checkResults: typeof CheckResults, stop: () => void, liveModel: string) {
   let claimed = 0;
   let requests = 0;
   let failed = false;
   let replies = 0;
-  let uses: readonly AgyToolUse[] = [];
-  let expected: readonly string[] = [];
-  let answered = false;
+  const batches: ReadBatch[] = [];
+  let error: AgyErrorCode | null = null;
+  let step: Extract<AgyAcpFact, { kind: "step" }>["step"] | null = null;
+  let models: readonly string[] = [];
   let cleanCancel = false;
   let hookRan: Fact = "unknown";
-  let mcpHook: { readonly expected: number; readonly recorded: number | null } | undefined;
   let builtinFacts: ReturnType<typeof observeBuiltin> | undefined;
   let usage: "none" | "estimate" | "acp" = "none";
   let refusedByAgy = false;
@@ -185,23 +197,25 @@ export function controlRun(run: Run, files: readonly Fixture[], checkResults: ty
   const cancel = run === "cancel" ? cancelClient(prompt, fail) : undefined;
   function fail(): void { failed = true; stop(); }
   const admitTools: NonNullable<AgyLegProbe["admitTools"]> = (calls) => {
-    if (uses.length !== 0 || calls.length === 0 || calls.length !== files.length) { fail(); return false; }
+    const known = batches.flatMap(({ uses }) => uses);
+    if (batches.some(({ answered }) => !answered) || calls.length === 0 || known.length + calls.length > files.length) { fail(); return false; }
+    const read = new Set(known.map(({ input }) => object(input)?.file_path));
     const match = (call: AgyToolUse): Fixture | undefined => {
       const input = object(call.input);
       if (call.name !== "Read" || input === undefined || Object.keys(input).length !== 1) return undefined;
-      return files.find(({ path }) => input.file_path === path);
+      return files.find(({ path }) => input.file_path === path && !read.has(path));
     };
     const found = calls.map(match);
     if (!found.every((file) => file !== undefined) || new Set(found).size !== found.length) { fail(); return false; }
-    expected = found.map(({ output }) => output);
-    uses = calls;
+    batches.push({ uses: calls, expected: found.map(({ output }) => output), answered: false });
     return true;
   };
   const probe = (admitPrompt: AgyLegProbe["admitPrompt"]): AgyLegProbe => ({
     admitPrompt: () => !failed && admitPrompt(),
     admitTools,
     admitResults: (answers) => {
-      if (!failed && !answered && checkResults(expected, answers)) { answered = true; return true; }
+      const batch = batches.at(-1);
+      if (!failed && batch?.answered === false && checkResults(batch.expected, answers)) { batch.answered = true; return true; }
       fail(); return false;
     },
     onCleanCancel: () => { cleanCancel = true; cancel?.clean(); },
@@ -210,6 +224,13 @@ export function controlRun(run: Run, files: readonly Fixture[], checkResults: ty
       if (hook === "deny_present") hookRan = "yes";
       if (searchWeb && result === "refused_by_agy") refusedByAgy = true;
     },
+    onFact: (fact) => { if (fact.kind === "step") step = fact.step; else models = fact.listed.slice(0, 64); },
+    onError: (code) => { error ??= code; },
+    ...(run === "builtin" ? { awaitRefusal: async () => {
+      const wait = new AbortController();
+      await Promise.race([builtinFacts?.settled, delay(REFUSAL_WAIT_MS, undefined, { signal: wait.signal }).catch(() => {})]);
+      wait.abort();
+    } } : {}),
     onUsage: (sample) => { if (usage !== "acp") usage = sample.source; },
   });
   const history = (raw: unknown): readonly unknown[] | undefined => {
@@ -236,10 +257,12 @@ export function controlRun(run: Run, files: readonly Fixture[], checkResults: ty
       if (blocks === undefined || blocks.length > 16 || blocks.some(block => textOf(block) === undefined)) return undefined;
       return [user(prompt), { role: "assistant", content: blocks }, user(followUp)];
     }
-    const toolMessage = turns?.[1];
-    const resultMessage = turns?.[2];
-    if (turns === undefined || turns.length !== 3 || toolMessage?.role !== "assistant" || resultMessage?.role !== "user"
-      || uses.length === 0) return undefined;
+    if (turns === undefined || batches.length === 0 || turns.length !== 1 + 2 * batches.length) return undefined;
+    const rounds = batches.map(({ uses }, i) => readRound(uses, turns[1 + 2 * i], turns[2 + 2 * i]));
+    return rounds.every((round) => round !== undefined) ? [user(prompt), ...rounds.flat()] : undefined;
+  };
+  const readRound = (uses: readonly AgyToolUse[], toolMessage: ObjectValue | undefined, resultMessage: ObjectValue | undefined): readonly unknown[] | undefined => {
+    if (toolMessage?.role !== "assistant" || resultMessage?.role !== "user") return undefined;
     const toolBlocks = blocksOf(toolMessage.content);
     const resultBlocks = blocksOf(resultMessage.content);
     if (toolBlocks === undefined || resultBlocks === undefined || resultBlocks.length > 8) return undefined;
@@ -254,8 +277,11 @@ export function controlRun(run: Run, files: readonly Fixture[], checkResults: ty
       const call = uses.find(({ id }) => id === item.id && item.type === "tool_use");
       return call === undefined ? [] : [call];
     });
-    return [user(prompt), { role: "assistant", content: assistant }, user(results)];
+    return [{ role: "assistant", content: assistant }, user(results)];
   };
+  const hookRecords = () => batches.length === 0 || batches.some(({ recorded }) => recorded === undefined) ? undefined
+    : { expected: batches.reduce((sum, { uses }) => sum + uses.length, 0),
+        recorded: batches.reduce<number | null>((sum, { recorded }) => sum === null || recorded == null ? null : sum + recorded, 0) };
   return {
     cancel, prompt, probe, fail,
     key: randomUUID(),
@@ -268,10 +294,10 @@ export function controlRun(run: Run, files: readonly Fixture[], checkResults: ty
           hookRan = "yes";
         } else hookRan = evidence.status === "no_deny_record" ? "no" : "unknown";
       }
-      if (run !== "parallel" || uses.length === 0 || mcpHook !== undefined) return;
-      const recorded = evidence.status === "no_deny_record"
-        ? Math.min(uses.length, evidence.allows.get(agyAllowKey(`mcp_${workspace.bridgeName}_Read`)) ?? 0) : null;
-      mcpHook = { expected: uses.length, recorded };
+      const batch = batches.at(-1);
+      if (run !== "parallel" || batch === undefined || batch.recorded !== undefined) return;
+      batch.recorded = evidence.status === "no_deny_record"
+        ? Math.min(batch.uses.length, evidence.allows.get(agyAllowKey(`mcp_${workspace.bridgeName}_Read`)) ?? 0) : null;
     },
     finishText: async (signal: AbortSignal) => {
       if (run !== "text" || process === undefined || processExit !== "open" || failed) return;
@@ -289,7 +315,7 @@ export function controlRun(run: Run, files: readonly Fixture[], checkResults: ty
         const body = object(parsed);
         const tools = body?.tools === undefined ? [] : body.tools;
         if (failed || claimed >= admittedRequests[run] || (claimed > replies && run !== "cancel")
-          || body?.model !== MODEL || body.stream !== true || Buffer.byteLength(raw) > MAX_REQUEST_BYTES
+          || body?.model !== liveModel || body.stream !== true || Buffer.byteLength(raw) > MAX_REQUEST_BYTES
           || !Array.isArray(tools) || tools.length > 2 || !tools.every((tool: unknown) => {
             const value = object(tool);
             return (value?.name === "Read" || value?.name === "Grep") && object(value.input_schema) !== undefined;
@@ -304,15 +330,18 @@ export function controlRun(run: Run, files: readonly Fixture[], checkResults: ty
             if (chunk.startsWith("event: ping\n")) ping = true;
             if (chunk.startsWith("event: content_block_delta\n") && chunk.includes('"type":"text_delta"')) textDelta = true;
           });
-        return inner.handleMessages(req, res, raw, { model: MODEL, max_tokens: optionsFor(run), stream: true, messages,
+        return inner.handleMessages(req, res, raw, { model: liveModel, max_tokens: optionsFor(run), stream: true, messages,
           tools: run === "builtin" ? [] : tools }, model, options);
       },
     }),
     result: (child: NativeProcessResult | undefined) => {
       const out = objectFromJson(child?.stdout ?? "", 256 * 1024);
-      const ran = child !== undefined && child.failure === undefined && !failed && claimed === admittedRequests[run];
+      const readAll = batches.every(({ answered }) => answered)
+        && batches.reduce((sum, { uses }) => sum + uses.length, 0) === files.length;
+      const planned = run === "parallel" ? batches.length + 1 : admittedRequests[run];
+      const ran = child !== undefined && child.failure === undefined && !failed && claimed === planned;
       let passed = false;
-      const facts = builtinFacts?.();
+      const facts = builtinFacts?.facts();
       let builtin: { readonly outcome: "pass" | "fail" | "not_tested"; readonly code: string;
         readonly hookRan: Fact; readonly agyRefused: Fact; readonly toolRan: Fact } | undefined;
       if (run === "builtin") {
@@ -340,26 +369,27 @@ export function controlRun(run: Run, files: readonly Fixture[], checkResults: ty
         builtin = { outcome, code, hookRan, agyRefused, toolRan };
       } else if (ran && child.code === 0) {
         if (run === "cancel") passed = cleanCancel && cancel?.passed() === true;
-        else if (replies === claimed && out?.is_error === false && out.result === REPLY_TEXT) {
-          passed = run === "parallel" ? answered : ping && textDelta && usage !== "none" && mcpBound && eofExit;
+        else if (replies === claimed && out?.is_error === false && isReply(out.result)) {
+          passed = run === "parallel" ? readAll : ping && textDelta && usage !== "none" && mcpBound && eofExit;
         }
       }
       const evidence: Evidence | undefined = builtin === undefined || (!toolError && !facts?.attempted) ? undefined
         : { toolClass: "B", result: passed ? "refused_by_agy" : "prevention_unknown" };
-      return { passed, evidence, builtin, mcpHook, usage, requests: claimed, ping, textDelta, mcpBound, eofExit, processExit };
+      return { passed, evidence, builtin, route: { error, step, models }, mcpHook: hookRecords(),
+        ...(run === "parallel" ? { readBatches: batches.length } : {}), usage, requests: claimed, ping, textDelta, mcpBound, eofExit, processExit };
     },
   };
 }
 const optionsFor = (run: Run) => run === "cancel" ? 256 : 128;
 
 export type StartClaude = (options: {
-  readonly run: Run; readonly folder: string; readonly clientHome: string; readonly clientConfig: string;
+  readonly run: Run; readonly model: string; readonly folder: string; readonly clientHome: string; readonly clientConfig: string;
   readonly address: { readonly port: number }; readonly session: { readonly key: string }; readonly prompt: string;
   readonly signal: AbortSignal; readonly streamInput?: StreamInput; readonly allowedTools: string;
 }) => Promise<NativeProcessResult>;
 
 interface RunOptions {
-  readonly run: Run; readonly scratch: string; readonly runner: AgyRunner; readonly signal: AbortSignal;
+  readonly run: Run; readonly model: string; readonly scratch: string; readonly runner: AgyRunner; readonly signal: AbortSignal;
   readonly ledger: ReturnType<typeof createLedger>; readonly timeoutMs: number; readonly replyBytes: number;
   readonly checkResults: typeof CheckResults; readonly startClaude: StartClaude;
   readonly prepareWorkspaces?: typeof prepareAgyWorkspaces;
@@ -385,7 +415,7 @@ const attach = (relay: Server, session: ReturnType<typeof controlRun>): void => 
 };
 
 async function exerciseRun(options: RunOptions) {
-  const { run, runner, ledger, timeoutMs, replyBytes, checkResults, startClaude, scratch } = options;
+  const { run, model: liveModel, runner, ledger, timeoutMs, replyBytes, checkResults, startClaude, scratch } = options;
   const stop = new AbortController();
   const signal = AbortSignal.any([options.signal, stop.signal, AbortSignal.timeout(timeoutMs)]);
   const folder = await mkdtemp(join(scratch, "client-"));
@@ -400,7 +430,7 @@ async function exerciseRun(options: RunOptions) {
     await writeFile(path, packageJson, { mode: 0o600, flag: "wx" });
     return { path, output: readOutput };
   }));
-  const session = controlRun(run, files, checkResults, () => stop.abort());
+  const session = controlRun(run, files, checkResults, () => stop.abort(), liveModel);
   const config = loadConfig({ configPath: join(scratch, "probe.json"), globalConfigPath: false, env: {},
     readFile: () => JSON.stringify({ limits: { pingIntervalMs: 100, maxBufferedBodyBytes: MAX_REQUEST_BYTES },
       providers: { agy: { requestTimeoutMs: timeoutMs, streamIdleTimeoutMs: timeoutMs, maxPromptBytes: 4096,
@@ -430,7 +460,7 @@ async function exerciseRun(options: RunOptions) {
   const deps = built.value;
   deps.forwardAnthropic.close?.();
   const relay = createProxyServer({ ...deps,
-    resolve: (model) => model === MODEL ? deps.resolve(model) : { kind: "invalid_qualified" },
+    resolve: (model) => model === liveModel ? deps.resolve(model) : { kind: "invalid_qualified" },
     providers: { ...deps.providers, agy: session.handler(deps.providers.agy, signal, replyBytes, timeoutMs) },
     forwardAnthropic: (req, res) => {
       if (req.url?.split("?", 1)[0] === "/v1/messages/count_tokens") respondJson(res, 200, '{"input_tokens":1}');
@@ -443,7 +473,7 @@ async function exerciseRun(options: RunOptions) {
     if ((await listenServer(relay, 0, "127.0.0.1")).ok && !signal.aborted) {
       const address = relay.address();
       if (address !== null && typeof address !== "string") {
-        child = await startClaude({ run, folder, clientHome, clientConfig, address, session, prompt: session.prompt, signal,
+        child = await startClaude({ run, model: liveModel, folder, clientHome, clientConfig, address, session, prompt: session.prompt, signal,
           ...(session.cancel === undefined ? {} : { streamInput: session.cancel.streamInput }),
           allowedTools: names.map((name) => `Read(./${name})`).join(","),
         });

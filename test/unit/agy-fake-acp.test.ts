@@ -17,7 +17,17 @@ const setup = async (t: TestContext, scenario: Parameters<typeof fakeAgy>[1], pa
   assert.ok(started.ok, "The fake native version probe must admit ACP");
   const child = started.value;
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
-  const next = async () => JSON.parse((await lines.next()).value ?? "null");
+  const QUIET = ["available_commands_update", "config_option_update", "session_info_update", "usage_update"];
+  /** Skip the quiet updates and the bridge call reports. Allow each permission request. */
+  const next = async () => {
+    for (let i = 0; i < 64; i++) {
+      const frame = JSON.parse((await lines.next()).value ?? "null");
+      if (frame?.method === "session/request_permission") {
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: frame.id, result: { outcome: { outcome: "selected", optionId: "allow" } } }) + "\n");
+      } else if (!QUIET.includes(frame?.params?.update?.sessionUpdate) && !frame?.params?.update?.name?.startsWith("mcp_")) return frame;
+    }
+    return assert.fail("The fake sent too many quiet updates");
+  };
   const send = (method: string, id?: number, params: unknown = {}) => {
     child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, id, params }) + "\n");
   };
@@ -72,10 +82,12 @@ for (const duplicate of ["parallel", "after"] as const) {
     send("session/new", 1, { cwd: dir, mcpServers: [{ name: "bridge", type: "http", url: `${server.url}/mcp` }] });
     const sessionId = (await next()).result.sessionId;
     send("session/prompt", 2, { sessionId });
+    // The peer calls the bridge only after the permission reply.
+    const continued = next();
     await posted;
     assert.equal(methods.includes("DELETE"), false);
     for (const answer of held) answer();
-    assert.equal((await next()).params.update.content.text, "continued");
+    assert.equal((await continued).params.update.content.text, "continued");
     assert.equal((await next()).result.stopReason, "end_turn");
     assert.deepEqual(methods, ["initialize", "notifications/initialized", "tools/list", "tools/call", "tools/call", "DELETE"]);
     assert.equal(ids.length, 2);
@@ -108,8 +120,9 @@ it("runs the named shell hook with the documented stdin before a built-in update
     { kind: "built-in", id: "hook-error", tool: "schedule" },
   ]] }, { dir, cwd: ws.value.cwd });
   send("session/prompt", 1);
+  assert.equal((await next()).params.update.status, "in_progress");
   const denied = (await next()).params.update;
-  assert.deepEqual([denied.toolCallId, denied.status], ["denied", "failed"]);
+  assert.deepEqual([denied.toolCallId, denied.name, denied.status], ["denied", "search_web", "failed"]);
   const attempted = (await next()).params.update;
   assert.deepEqual([attempted.toolCallId, attempted.status], ["ignored", "in_progress"]);
   assert.equal((await next()).params.update.status, "completed");

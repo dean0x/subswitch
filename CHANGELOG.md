@@ -16,7 +16,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   The turn limit includes all tool calls and permission prompts. The default hold limit is 150 s per wait for a tool result.
   Several subagents can start at the same time, within the configured limits.
   The route requires a new hook record before it sends each tool call to Claude Code.
-- The `agy` live check has not run. Prevention remains unknown for every class in the [control matrix](README.md#agy-tool-controls-and-live-status).
+  If your plan does not offer the model, the error names the model and the listed models of the same tier.
+- The first `agy` live check stopped before a prompt. The start order is fixed, but the check has not passed yet. Prevention remains unknown for every class in the [control matrix](README.md#agy-tool-controls-and-live-status).
   Treat the route as experimental until that check passes.
 - Add local Ollama models for Claude Code. Use an `ollama:` model name to select the route.
   The route is on by default. Set `providers.ollama.enabled: false` to turn it off.

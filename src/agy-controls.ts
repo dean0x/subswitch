@@ -27,6 +27,13 @@ export const AGY_CONTROL_MATRIX = [
     detective: "No client method dispatch", evidence: "Local method refusal; not proof that agy refused a tool", status: "unknown" },
 ] as const;
 
+/** agy puts the tool name in `name`. The raw input holds only the arguments of the model, so it is no proof of a tool. */
+export const agyToolName = (call: ObjectValue | undefined): string | undefined =>
+  typeof call?.name === "string" ? call.name : undefined;
+
+// The text that agy puts before the reason of a hook that denies a call (recorded on agy 1.5.21).
+const HOOK_DENIAL = "tool call denied by pre-tool hook: ";
+
 export const toolCallId = (value: unknown): string | undefined =>
   typeof value === "string" && value.length > 0 && value.length <= 256 ? value : undefined;
 
@@ -42,7 +49,7 @@ export const trackAgyViolation = (id: string | undefined, bridgeName: string | u
       if (update.status === "completed") completed = true;
       // No denied state has been verified. Do not infer a refusal from status or a local hook record alone.
       if (bridgeName !== undefined && update.status === "failed"
-        && update.rawOutput === `Subswitch refused this agy tool (bridge ${bridgeName}).`) refused = true;
+        && update.rawOutput === `${HOOK_DENIAL}Subswitch refused this agy tool (bridge ${bridgeName}).`) refused = true;
     },
     result: (): AgyPrevention => refused && !completed ? "refused_by_agy" : "prevention_unknown",
   };

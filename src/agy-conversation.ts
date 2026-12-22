@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { toolCallId, trackAgyViolation, type AgyHookEvidence, type AgyPrevention } from "./agy-controls.js";
+import { agyToolName, toolCallId, trackAgyViolation, type AgyHookEvidence, type AgyPrevention } from "./agy-controls.js";
 import type { AgyErrorCode } from "./agy-errors.js";
 import {
   AGY_TOOL_ID_PREFIX, AGY_TRAILING_TEXT_PREFACE, extendAgyHistory, hashAgyHistory, onlyAgyText, prepareAgyRequest,
@@ -14,8 +14,11 @@ import { object, type ObjectValue } from "./plain-object.js";
 import { err, ok, type Result } from "./result.js";
 
 const CANCEL_GRACE_MS = 5000;
+/** The longest wait for the parallel calls that agy reported before the first one reached the bridge. */
+const REPORTED_CALL_WAIT_MS = 2000;
 const RECENT_IDS = 4096;
 const BUFFER_BYTES = 64 * 1024;
+/** agy reports the tokens of each prompt apart. The counts of a turn start at zero. */
 const ZERO_COUNTS: AgyCounts = { inputTokens: 0, outputTokens: 0 };
 type Outcome<T = void> = Result<T, AgyErrorCode>;
 type Disarm = () => void;
@@ -30,7 +33,7 @@ export interface AgyConversationReply {
   readonly begin?: (usage: AgyUsage) => void;
   readonly usage?: (usage: AgyUsage) => void;
   readonly end: (result: PromptEnd) => void;
-  readonly fail: (error: AgyErrorCode) => void;
+  readonly fail: (error: AgyErrorCode, detail?: string) => void;
 }
 
 export interface AgySession {
@@ -52,7 +55,7 @@ interface StartContext {
   readonly currentTurn: () => AgyMcpTurn | undefined;
   readonly permissionTools: () => ReadonlySet<string> | undefined;
   readonly onUpdate: (update: ObjectValue) => void;
-  readonly onFailure: (error: AgyErrorCode) => void;
+  readonly onFailure: (error: AgyErrorCode, detail?: string) => void;
   readonly onPermissionRejected: (toolCallId?: string) => void;
 }
 
@@ -66,6 +69,8 @@ export interface AgyConversationDeps {
   readonly admitResults?: (answers: readonly AgyMcpToolResult[]) => boolean;
   readonly admitTools?: (calls: readonly AgyToolUse[]) => boolean;
   readonly onCleanCancel?: () => void;
+  /** The live check only: a bounded wait for the refusal of a blocked tool before the process stops. */
+  readonly awaitRefusal?: () => Promise<void>;
   readonly report: (error: AgyErrorCode) => void;
   readonly reportPrevention?: (result: AgyPrevention, hook: AgyHookEvidence, searchWeb: boolean) => void;
   readonly recordUsage?: (sample: AgyUsageSample) => void;
@@ -97,7 +102,7 @@ interface Segment {
   readonly parts: string[];
   bytes: number;
   inputBytes: number;
-  baseline: AgyCounts | undefined;
+  readonly baseline: AgyCounts;
   maxBytes: number;
 }
 
@@ -107,6 +112,8 @@ interface Turn {
   readonly entries: Map<string, Entry>;
   readonly requests: Set<AgyMcpCall["requestId"]>;
   readonly bridgeCalls: Map<string, string>;
+  /** Reported bridge calls that have no final status yet. */
+  readonly openCalls: Set<string>;
   readonly keys: Set<AgyHistoryKey>;
   segment: Segment;
   buffer: string[];
@@ -114,7 +121,6 @@ interface Turn {
   inputBytes: number;
   outputBytes: number;
   readonly maxBytes: number;
-  readonly baseline: AgyCounts | undefined;
   latest?: AgyCounts;
   started: boolean;
   recorded: boolean;
@@ -125,7 +131,8 @@ interface Turn {
 
 type State =
   | { readonly type: "starting"; readonly reply: AgyConversationReply }
-  | { readonly type: "streaming" | "collecting"; readonly reply: AgyConversationReply }
+  | { readonly type: "streaming"; readonly reply: AgyConversationReply }
+  | { readonly type: "collecting"; readonly reply: AgyConversationReply; readonly until: number }
   | { readonly type: "preparing" | "releasing"; readonly reply: AgyConversationReply }
   | { readonly type: "answering"; readonly reply: AgyConversationReply; readonly key: AgyHistoryKey; readonly entries: readonly Entry[] }
   | { readonly type: "held"; readonly key: AgyHistoryKey }
@@ -150,7 +157,6 @@ interface Slot {
   timer?: Disarm;
   unlisten?: Disarm;
   violation?: ReturnType<typeof trackAgyViolation>;
-  counters?: AgyCounts;
 }
 
 type Event =
@@ -161,7 +167,7 @@ type Event =
   | { readonly type: "call" | "lost"; readonly turn: Turn; readonly call: AgyMcpCall }
   | { readonly type: "update"; readonly update: ObjectValue }
   | { readonly type: "end"; readonly turn: Turn; readonly result: Outcome<PromptEnd> }
-  | { readonly type: "failure"; readonly error: AgyErrorCode };
+  | { readonly type: "failure"; readonly error: AgyErrorCode; readonly detail?: string | undefined };
 
 const replyOf = (state: State): AgyConversationReply | undefined =>
   "reply" in state ? state.reply : undefined;
@@ -255,22 +261,20 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
     const next = readAgyCounts(input);
     if (next !== undefined) turn.latest = next;
   };
-  const usageFrom = (baseline: AgyCounts | undefined, turn: Turn): AgyUsage | undefined =>
-    baseline === undefined || turn.latest === undefined ? undefined : agyUsageDelta(baseline, turn.latest);
+  const usageFrom = (baseline: AgyCounts, turn: Turn): AgyUsage | undefined =>
+    turn.latest === undefined ? undefined : agyUsageDelta(baseline, turn.latest);
   const segmentUsage = (turn: Turn): AgyUsage =>
     usageFrom(turn.segment.baseline, turn) ?? estimateAgyUsage(turn.segment.inputBytes, turn.segment.bytes);
   const overUsageCap = (turn: Turn, usage: AgyUsage): boolean =>
     usage.outputTokens > turn.segment.maxBytes / AGY_TOKEN_BYTES
-    || (usageFrom(turn.baseline, turn)?.outputTokens ?? 0) > turn.maxBytes / AGY_TOKEN_BYTES;
+    || (usageFrom(ZERO_COUNTS, turn)?.outputTokens ?? 0) > turn.maxBytes / AGY_TOKEN_BYTES;
   const record = (slot: Slot, turn: Turn, outcome: AgyUsageSample["outcome"]): void => {
     if (!turn.started || turn.recorded) return;
     turn.recorded = true;
-    const usage = usageFrom(turn.baseline, turn) ?? estimateAgyUsage(turn.inputBytes, turn.outputBytes);
-    if (turn.latest !== undefined) slot.counters = turn.latest;
-    else delete slot.counters;
+    const usage = usageFrom(ZERO_COUNTS, turn) ?? estimateAgyUsage(turn.inputBytes, turn.outputBytes);
     deps.recordUsage?.({ model: slot.model, ...usage, outcome });
   };
-  const stop = (slot: Slot, error?: AgyErrorCode, cancel = true, replyError = true): void => {
+  const stop = (slot: Slot, error?: AgyErrorCode, cancel = true, replyError = true, detail?: string): void => {
     if (slot.state.type === "dead" || (slot.state.type === "closing" && slot.state.reason === "stop")) return;
     const prior = slot.state;
     phase(slot, { type: "closing", reason: "stop" });
@@ -279,9 +283,12 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
     delete slot.turn;
     const session = slot.session;
     if (error === "relay_shutting_down") session?.revoke();
-    if (cancel && active(prior) && prior.type !== "closing") session?.cancel();
+    const refusal = slot.violation === undefined || session === undefined ? undefined : deps.awaitRefusal;
+    if (refusal !== undefined) session?.revoke();
+    else if (cancel && active(prior) && prior.type !== "closing") session?.cancel();
     slot.startup.abort();
-    const stopped = session === undefined ? slot.launch : session.stop(slot.violation !== undefined);
+    const stopSession = () => session === undefined ? slot.launch : session.stop(slot.violation !== undefined);
+    const stopped = refusal === undefined ? stopSession() : refusal().then(stopSession, stopSession);
     if (turn !== undefined) {
       stopTimers(turn);
       releaseIds(turn);
@@ -305,11 +312,12 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
       else void slot.retained.then(release, () => { deps.report("process_exited"); });
     }, () => { reportPrevention(); deps.report("process_exited"); });
     if (error !== undefined) {
-      if (prior.type === "starting" && error !== "relay_shutting_down") {
+      // A different model can still start at once.
+      if (prior.type === "starting" && error !== "relay_shutting_down" && error !== "model_unavailable") {
         startRetry = { at: now() + AGY_FIXED_LIMITS.startRetryDelayMs, error };
       }
       deps.report(error);
-      if (replyError) replyOf(prior)?.fail(error);
+      if (replyError) replyOf(prior)?.fail(error, detail);
     }
   };
   const refuse = (slot: Slot, error: AgyErrorCode): Outcome => { stop(slot, error, true, false); return err(error); };
@@ -358,7 +366,7 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
   const violate = (slot: Slot, id: string | undefined, update?: ObjectValue): void => {
     if (slot.violation !== undefined || slot.state.type === "dead"
       || (slot.state.type === "closing" && slot.state.reason === "stop")) return;
-    const violation = trackAgyViolation(id, slot.session?.bridgeName, id !== undefined && object(update?.rawInput)?.toolName === "search_web");
+    const violation = trackAgyViolation(id, slot.session?.bridgeName, id !== undefined && agyToolName(update) === "search_web");
     slot.violation = violation;
     if (update !== undefined) violation.observe(update);
     stop(slot, "builtin_tool_blocked");
@@ -368,19 +376,23 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
     const id = toolCallId(update.toolCallId);
     const bridge = slot.session?.bridgeName;
     if (id === undefined || bridge === undefined || turn === undefined) { violate(slot, id, update); return; }
-    const name = object(update.rawInput)?.toolName;
+    const name = agyToolName(update);
     const known = turn.bridgeCalls.get(id);
     const prefix = `mcp_${bridge}_`;
     if (known !== undefined) {
-      const omitted = update.sessionUpdate === "tool_call_update" && update.rawInput === undefined;
+      const omitted = update.sessionUpdate === "tool_call_update" && (update.name === undefined || update.name === null);
       if (!omitted && name !== known) { violate(slot, id, update); return; }
     } else {
-      if (!active(slot.state) || typeof name !== "string" || !name.startsWith(prefix)
+      if (!active(slot.state) || name === undefined || !name.startsWith(prefix)
         || !turn.permissionTools.has(name.slice(prefix.length))) { violate(slot, id, update); return; }
       if (turn.bridgeCalls.size >= 4 * limits.maxHeldCalls) { stop(slot, "too_many_tool_calls"); return; }
       turn.bridgeCalls.set(id, name);
+      turn.openCalls.add(id);
     }
-    if (active(slot.state) && (update.status === "failed" || update.status === "cancelled")) stop(slot, "result_not_used");
+    if (update.status === "completed" || update.status === "failed" || update.status === "cancelled") turn.openCalls.delete(id);
+    // agy also reports "failed" for a tool result with an error and for arguments that it refuses. The turn goes on then.
+    // Fewer open reports than held calls prove that a held call ended.
+    if (turn.openCalls.size < turn.entries.size && (update.status === "failed" || update.status === "cancelled")) stop(slot, "result_not_used");
   };
   const handleUpdate = (slot: Slot, update: ObjectValue): void => {
     const turn = slot.turn;
@@ -410,6 +422,10 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
       default: return;
     }
   };
+  const openWindow = (slot: Slot): void => {
+    slot.timer?.();
+    slot.timer = schedule(limits.toolCallWindowMs, () => { dispatch(slot, { type: "window" }); });
+  };
   const hold = (slot: Slot, turn: Turn, call: AgyMcpCall): Outcome => {
     if (slot.turn !== turn) return err("late_tool_call");
     if (!open(slot.state)) {
@@ -434,8 +450,8 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
     turn.entries.set(id, { call, use: { type: "tool_use", id, name: call.name, input: call.input }, sent: false });
     liveIds.set(id, slot);
     if (slot.state.type === "streaming") {
-      phase(slot, { type: "collecting", reply: slot.state.reply });
-      slot.timer = schedule(limits.toolCallWindowMs, () => { dispatch(slot, { type: "window" }); });
+      phase(slot, { type: "collecting", reply: slot.state.reply, until: now() + REPORTED_CALL_WAIT_MS });
+      openWindow(slot);
     }
     return ok(undefined);
   };
@@ -457,6 +473,8 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
   const closeWindow = (slot: Slot, turn: Turn): void => {
     if (slot.state.type !== "collecting") return;
     const entries = [...turn.entries.values()];
+    // Each reported call still needs its hook and its permission before it reaches the bridge.
+    if (turn.openCalls.size > entries.length && now() < slot.state.until) { openWindow(slot); return; }
     if (entries.length === 0 || entries.some((entry) => entry.sent || !entry.call.isOpen())) { stop(slot, "result_not_used"); return; }
     const uses = entries.map(({ use }) => use);
     if (deps.admitTools?.(uses) === false) { stop(slot, "tool_results_mismatch"); return; }
@@ -496,9 +514,8 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
     const reply = replyOf(state);
     if (reply === undefined) return;
     const usage = segmentUsage(turn);
-    if (overUsageCap(turn, usage) || result.value.stopReason === "max_tokens") {
-      maxOutput(slot, turn, reply); return;
-    }
+    // agy reports the counts of a turn at its end, with the thought tokens. They can not cut a complete reply.
+    if (result.value.stopReason === "max_tokens") { maxOutput(slot, turn, reply); return; }
     stopTimers(turn);
     clearReply(slot);
     const key = assistantKey(turn, []);
@@ -512,7 +529,6 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
   };
   const makeTurn = (slot: Slot, body: AgyRequest, key: AgyHistoryKey): Turn => {
     const maxBytes = limits.maxRunOutputTokens * AGY_TOKEN_BYTES;
-    const baseline = slot.counters;
     const turn: Turn = { mcp: {
       tools: body.tools,
       callWindow: () => slot.turn !== turn ? "closed" : (slot.state.type === "starting" || slot.state.type === "preparing")
@@ -520,11 +536,11 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
       hold: (call) => dispatch(slot, { type: "call", turn, call }),
       lost: (call) => { dispatch(slot, { type: "lost", turn, call }); },
       fail: (error) => { dispatch(slot, { type: "failure", error }); },
-    }, permissionTools: new Set(body.tools.map(({ name }) => name)), entries: new Map(), requests: new Set(), bridgeCalls: new Map(),
+    }, permissionTools: new Set(body.tools.map(({ name }) => name)), entries: new Map(), requests: new Set(), bridgeCalls: new Map(), openCalls: new Set(),
     keys: new Set([key]),
-    segment: { key, count: body.messages.length, parts: [], bytes: 0, inputBytes: 0, baseline,
+    segment: { key, count: body.messages.length, parts: [], bytes: 0, inputBytes: 0, baseline: ZERO_COUNTS,
       maxBytes: Math.min(body.maxOutputTokens * AGY_TOKEN_BYTES, maxBytes) },
-    buffer: [], bufferedBytes: 0, inputBytes: 0, outputBytes: 0, maxBytes, baseline, started: false, recorded: false };
+    buffer: [], bufferedBytes: 0, inputBytes: 0, outputBytes: 0, maxBytes, started: false, recorded: false };
     slot.turn = turn;
     return turn;
   };
@@ -580,7 +596,7 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
     const inputBytes = Buffer.byteLength(JSON.stringify(answers.value));
     turn.inputBytes += inputBytes;
     turn.segment = { key, count: body.messages.length, parts: [], bytes: 0, inputBytes,
-      baseline: turn.latest ?? turn.baseline, maxBytes: Math.min(body.maxOutputTokens * AGY_TOKEN_BYTES, turn.maxBytes) };
+      baseline: turn.latest ?? ZERO_COUNTS, maxBytes: Math.min(body.maxOutputTokens * AGY_TOKEN_BYTES, turn.maxBytes) };
     phase(slot, { type: "answering", reply, key: base, entries });
     listen(slot, reply);
     reply.begin?.(segmentUsage(turn));
@@ -628,7 +644,7 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
       case "idle_deadline": if (slot.state.type === "idle") stop(slot, undefined, false); break;
       case "cancel_deadline": if (slot.state.type === "closing" && slot.state.reason === "cancel") stop(slot); break;
       case "permission_rejected": violate(slot, event.id); break;
-      case "failure": stop(slot, event.error); break;
+      case "failure": stop(slot, event.error, true, true, event.detail); break;
       case "shutdown": stop(slot, "relay_shutting_down"); break;
       default: { const unreachable: never = event; return unreachable; }
     }
@@ -646,7 +662,7 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
         retainUntil: (released) => { slot.retained = released; },
         currentTurn: () => slot.turn?.mcp, permissionTools: () => open(slot.state) ? slot.turn?.permissionTools : undefined,
         onUpdate: (update) => { dispatch(slot, { type: "update", update }); },
-        onFailure: (error) => { dispatch(slot, { type: "failure", error }); },
+        onFailure: (error, detail) => { dispatch(slot, { type: "failure", error, detail }); },
         onPermissionRejected: (id) => { dispatch(slot, { type: "permission_rejected", id }); } };
       const result = await deps.start(context);
       if (!result.ok) { dispatch(slot, { type: "failure", error: result.error }); return; }
@@ -765,7 +781,7 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
     if (!text.ok) return text;
     if (next >= Number.MAX_SAFE_INTEGER) return err("conversation_cap");
     start({ id: `agy-${++next}`, model, toolDigest: body.toolDigest, systemDigest: body.systemDigest,
-      startup: new AbortController(), state: { type: "starting", reply }, counters: ZERO_COUNTS }, body, key.value, text.value, reply, evict);
+      startup: new AbortController(), state: { type: "starting", reply } }, body, key.value, text.value, reply, evict);
     return ok(undefined);
   };
   return { submit, close: async (): Promise<void> => {

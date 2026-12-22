@@ -7,7 +7,7 @@ it("defines one reply and distinct event for each agy failure", () => {
   assert.deepEqual(new Set(Object.keys(AGY_ERRORS)), new Set([
     "acp_protocol", "agy_error", "agy_not_signed_in", "bad_id", "binary_missing", "builtin_tool_blocked", "busy",
     "controls_unavailable", "conversation_busy", "conversation_cap", "document_unsupported", "eviction_pending", "forced_tool_choice",
-    "image_unsupported", "invalid_request", "late_tool_call", "launcher_unverified", "permission_unanswerable", "process_cap",
+    "image_unsupported", "invalid_request", "late_tool_call", "launcher_unverified", "model_unavailable", "permission_unanswerable", "process_cap",
     "process_check_timeout", "process_exited", "prompt_too_large", "relay_shutting_down", "result_not_used", "start_failed", "start_timeout",
     "stop_sequences_unsupported", "stream_idle", "system_text_changed", "tool_id_collision", "tool_list_changed",
     "tool_result_too_large", "tool_results_mismatch", "too_many_tool_calls", "turn_timeout", "version_unsupported",
@@ -45,7 +45,7 @@ it("defines hard limits for the ACP, MCP, tool, and retry boundaries", () => {
     maxToolResultBytes: 1_048_576,
     maxToolInputBytes: 262_144,
     maxHookEvidenceBytes: 65_536,
-    maxAcpLineBytes: 1_048_576,
+    maxAcpLineBytes: 4_194_304,
     maxAcpTurnBytes: 67_108_864,
     maxStderrBytes: 65_536,
     maxMcpBodyBytes: 1_048_576,

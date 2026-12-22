@@ -1327,6 +1327,10 @@ A fixed-effort ID takes precedence over the request effort. Keep the same effort
 | Neon | `agy:neon`, `agy:gemini-4-neon` | `agy:gemini-4-neon-high`, `agy:gemini-4-neon-xhigh` |
 | Carbon | `agy:carbon`, `agy:gemini-4-carbon` | `agy:gemini-4-carbon-low`, `agy:gemini-4-carbon-medium`, `agy:gemini-4-carbon-high` |
 
+Your Antigravity plan decides which models `agy` offers. The [Antigravity model list](https://antigravity.google/docs/models) gives Hydrogen to all plans.
+Neon and Carbon need a paid plan. To see your models, run `agy models`.
+If `agy` does not offer the model, the route returns `not_found_error` (HTTP 404). The text names the listed models of the same tier.
+
 The turn limit (`requestTimeoutMs`) covers the whole agent turn. It includes all tool calls and permission prompts.
 The stream idle limit (`streamIdleTimeoutMs`) does not count the time while Claude Code runs a tool.
 By default, a Claude Code tool call or permission prompt that takes more than 150 s ends the `agy` conversation with an error.
@@ -1365,8 +1369,10 @@ A hook record, a local refusal or a fake test does not show that the tool did no
 | F: Relay bridge tools | Current tool set; bounded input; one-time approval for a verified call | A new hook record per call; one answer per held call | Planned live bridge round trip and hook record check | `unknown` |
 | G: Client-side ACP methods | No client capability; method refusal | No client method dispatch | A local refusal does not prove that `agy` refused a tool | `unknown` |
 
-Live check: **not run** (not live checked). The hook format comes from the [Antigravity hooks docs](https://antigravity.google/docs/hooks).
-Subswitch follows these docs as of 2026-12-21. The format is not yet verified on `agy` 1.6.1.
+Live check: **failed** before the first prompt (`agy` 1.6.2, 2026-12-22). The cause is fixed; the check has not passed yet.
+The message order in the tests follows recorded `agy` 1.5.21 sessions and that start.
+The hook format comes from the [Antigravity hooks docs](https://antigravity.google/docs/hooks).
+Subswitch follows these docs as of 2026-12-21. The format is not yet verified on `agy` 1.6.1 or later.
 The `call_mcp_tool` tool name, the `agy` sign-in error shape, and the usage and refusal field shapes still need live evidence.
 
 ## Cursor (CLI)
@@ -2090,7 +2096,7 @@ An older relay refuses a config file with the new `hints` key.
 | `providers.agy.maxRunOutputTokens` | `32000` | `128000` | Stop at the lower of the route limit and the request's `max_tokens`. |
 | Tool input | 256 KiB | fixed | Refuse an input over the limit. |
 | Tool result | 1 MiB | fixed | Refuse a result at or above the limit. |
-| ACP line and turn output | 1 MiB per line; 64 MiB per turn | fixed | Stop on excess output. |
+| ACP line and turn output | 4 MiB per line; 64 MiB per turn | fixed | Stop on excess output. |
 | ACP stderr | 64 KiB | fixed | Stop on excess output. |
 | MCP request body | 1 MiB | fixed | Refuse an over-limit request. |
 | MCP session count | 1 per process binding | fixed | Refuse a second session. |

@@ -6,7 +6,8 @@ export const AGY_FIXED_LIMITS = {
   maxToolResultBytes: MIB,
   maxToolInputBytes: 256 * KIB,
   maxHookEvidenceBytes: 64 * KIB,
-  maxAcpLineBytes: MIB,
+  // One tool_call_update line repeats the input twice and the result twice.
+  maxAcpLineBytes: 4 * MIB,
   maxAcpTurnBytes: 64 * MIB,
   maxStderrBytes: 64 * KIB,
   maxMcpBodyBytes: MIB,

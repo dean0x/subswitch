@@ -98,10 +98,11 @@ const response = () => {
   const uses: AgyToolUse[] = [];
   const ends: string[] = [];
   const failures: string[] = [];
+  const details: (string | undefined)[] = [];
   const reply: AgyConversationReply = { signal: future.signal, text: (text) => { deltas.push(text); },
     tools: (items) => { uses.push(...items); }, end: (reply) => { ends.push(reply.stopReason); },
-    fail: (error) => { failures.push(error); } };
-  return { reply, deltas, uses, ends, failures, disconnect: () => future.abort() };
+    fail: (error, detail) => { failures.push(error); details.push(detail); } };
+  return { reply, deltas, uses, ends, failures, details, disconnect: () => future.abort() };
 };
 
 const begin = async (r: ReturnType<typeof rig>) => {
@@ -436,15 +437,15 @@ it("does not trust an old bridge ID when an update names a different tool", asyn
   const r = rig();
   const { peer, res } = await begin(r);
   const update = { toolCallId: "peer-id", status: "in_progress" };
-  peer.ctx.onUpdate({ ...update, sessionUpdate: "tool_call", rawInput: { toolName: "mcp_ssabcdefghijklmnop_Read" } });
-  peer.ctx.onUpdate({ ...update, sessionUpdate: "tool_call_update", rawInput: { toolName: "not-the-bridge" } });
+  peer.ctx.onUpdate({ ...update, sessionUpdate: "tool_call", name: "mcp_ssabcdefghijklmnop_Read" });
+  peer.ctx.onUpdate({ ...update, sessionUpdate: "tool_call_update", name: "not-the-bridge" });
   assert.deepEqual(res.failures, ["builtin_tool_blocked"]);
 });
 
 it("stops when ACP reports a failed bridge call while its POST is open", async () => {
   const r = rig();
   const h = await holdTwo(r);
-  h.peer.ctx.onUpdate({ sessionUpdate: "tool_call", toolCallId: "peer-id", rawInput: { toolName: "mcp_ssabcdefghijklmnop_Read" } });
+  h.peer.ctx.onUpdate({ sessionUpdate: "tool_call", toolCallId: "peer-id", name: "mcp_ssabcdefghijklmnop_Read" });
   h.peer.ctx.onUpdate({ sessionUpdate: "tool_call_update", toolCallId: "peer-id", status: "failed" });
   assert.deepEqual(h.peer.operations, ["cancel", "stop"]);
   assert.deepEqual(h.first.answers, []);
@@ -855,11 +856,100 @@ it("gives the reply after a tool result only the remaining run output", async ()
   assert.deepEqual(next.ends, ["max_tokens"]);
 });
 
+it("keeps a complete reply when the counts at its end exceed max_tokens", async () => {
+  const r = rig();
+  const res = r.submit([user("short reply")], { max_tokens: 100 });
+  await tick();
+  const peer = r.process();
+  peer.updateText("ready");
+  peer.end("end_turn", { inputTokens: 10_733, outputTokens: 272, thoughtTokens: 266 });
+  await tick();
+  assert.deepEqual([res.deltas, res.ends, res.failures, peer.operations], [["ready"], ["end_turn"], [], []]);
+});
+
+for (const status of ["failed", "completed"]) {
+  it(`continues the turn when agy reports a ${status} bridge call after its result`, async () => {
+    const r = rig();
+    const h = await holdTwo(r);
+    const next = r.submit([...h.history, user([result(h.a, "no such file", true), result(h.b)])]);
+    assert.ok(next.admitted.ok);
+    await tick();
+    h.peer.ctx.onUpdate({ sessionUpdate: "tool_call_update", toolCallId: "peer-id", name: "mcp_ssabcdefghijklmnop_Read", status });
+    h.peer.updateText("done");
+    h.peer.end();
+    await tick();
+    assert.deepEqual([next.ends, next.failures, h.peer.operations], [["end_turn"], [], []]);
+  });
+}
+
+it("continues the turn when agy itself refuses the arguments of a bridge call", async () => {
+  const r = rig();
+  const { peer, res } = await begin(r);
+  peer.ctx.onUpdate({ sessionUpdate: "tool_call", toolCallId: "peer-id", name: "mcp_ssabcdefghijklmnop_Read", status: "failed",
+    rawOutput: "invalid arguments" });
+  peer.updateText("done");
+  peer.end();
+  await tick();
+  assert.deepEqual([res.ends, res.failures, peer.operations], [["end_turn"], [], []]);
+});
+
+it("gives the model detail to the user and permits a different start at once", async () => {
+  const r = rig({}, [], async (index) => {
+    if (index === 0) r.process().ctx.onFailure("model_unavailable", "agy does not offer the model.");
+  });
+  const { res, input } = await begin(r);
+  assert.deepEqual(res.failures, ["model_unavailable"]);
+  assert.deepEqual(res.details, ["agy does not offer the model."]);
+  assert.ok(r.submit(input).admitted.ok);
+});
+
+it("keeps a held call when agy refuses the arguments of a parallel call", async () => {
+  const r = rig();
+  const { peer, res } = await begin(r);
+  const name = "mcp_ssabcdefghijklmnop_Read";
+  peer.ctx.onUpdate({ sessionUpdate: "tool_call", toolCallId: "good", name, status: "in_progress" });
+  assert.ok(peer.call().held.ok);
+  peer.ctx.onUpdate({ sessionUpdate: "tool_call", toolCallId: "bad", name, status: "failed" });
+  r.advance(10);
+  await tick();
+  assert.deepEqual([res.uses.length, res.failures, peer.operations], [1, [], []]);
+});
+
+it("waits a bounded time for a parallel call that agy reported before the window closed", async () => {
+  const report = (peer: ReturnType<ReturnType<typeof rig>["process"]>, toolCallId: string, status = "in_progress") =>
+    peer.ctx.onUpdate({ sessionUpdate: "tool_call_update", toolCallId, name: "mcp_ssabcdefghijklmnop_Read", status });
+  const r = rig();
+  const { peer, res } = await begin(r);
+  report(peer, "one");
+  report(peer, "two");
+  assert.ok(peer.call().held.ok);
+  r.advance(10);
+  await tick();
+  assert.equal(res.uses.length, 0);
+  assert.deepEqual(peer.ctx.permissionTools(), new Set(["Read"]));
+  assert.ok(peer.call().held.ok);
+  r.advance(10);
+  await tick();
+  assert.equal(res.uses.length, 2);
+
+  const late = rig({ streamIdleTimeoutMs: 5_000, requestTimeoutMs: 10_000 });
+  const start = await begin(late);
+  report(start.peer, "one");
+  report(start.peer, "two");
+  assert.ok(start.peer.call().held.ok);
+  late.advance(1_999);
+  await tick();
+  assert.equal(start.res.uses.length, 0);
+  late.advance(10);
+  await tick();
+  assert.equal(start.res.uses.length, 1);
+});
+
 it("stops at the fifth distinct bridge call ID when maxHeldCalls is one", async () => {
   const r = rig({ maxHeldCalls: 1 });
   const { peer, res } = await begin(r);
   const reportCall = (toolCallId: string) => peer.ctx.onUpdate({ sessionUpdate: "tool_call", toolCallId,
-    rawInput: { toolName: "mcp_ssabcdefghijklmnop_Read" } });
+    name: "mcp_ssabcdefghijklmnop_Read" });
 
   for (const id of ["one", "two", "three", "four"]) reportCall(id);
   assert.deepEqual(peer.operations, []);
@@ -895,7 +985,7 @@ it("does not offer tool permissions while a call is held", async () => {
 it("stops at once and reports only correlated refusal evidence", async () => {
   const r = rig();
   const { peer, res } = await begin(r);
-  const notice = "Subswitch refused this agy tool (bridge ssabcdefghijklmnop).";
+  const notice = "tool call denied by pre-tool hook: Subswitch refused this agy tool (bridge ssabcdefghijklmnop).";
   peer.ctx.onPermissionRejected("peer-call");
   assert.deepEqual(peer.operations, ["cancel", "stop"]);
   peer.ctx.onUpdate({ sessionUpdate: "tool_call_update", toolCallId: "other-call", status: "completed" });
@@ -910,7 +1000,7 @@ for (const kind of ["command", "unsandboxed", "read_url", "execute_url", "read",
   it(`stops at the first ${kind} call and does not infer prevention from silence`, async () => {
     const r = rig();
     const { peer, res } = await begin(r);
-    peer.ctx.onUpdate({ sessionUpdate: "tool_call", toolCallId: "call", kind, rawInput: { toolName: kind } });
+    peer.ctx.onUpdate({ sessionUpdate: "tool_call", toolCallId: "call", kind, name: kind, rawInput: { toolName: "mcp_ssabcdefghijklmnop_Read" } });
     assert.deepEqual(peer.operations, ["cancel", "stop"]);
     assert.deepEqual(res.failures, ["builtin_tool_blocked"]);
     await tick();
@@ -922,7 +1012,7 @@ it("reports prevention unknown when the refused call also completes", async () =
   const r = rig();
   const { peer } = await begin(r);
   peer.ctx.onUpdate({ sessionUpdate: "tool_call", toolCallId: "x", status: "failed",
-    rawOutput: "Subswitch refused this agy tool (bridge ssabcdefghijklmnop)." });
+    rawOutput: "tool call denied by pre-tool hook: Subswitch refused this agy tool (bridge ssabcdefghijklmnop)." });
   peer.ctx.onUpdate({ sessionUpdate: "tool_call_update", toolCallId: "x", status: "completed" });
   await tick();
   assert.deepEqual(r.events, ["builtin_tool_blocked", "prevention_unknown"]);
@@ -937,7 +1027,8 @@ it("stops on a non-bridge call after a clean prompt end", async () => {
   assert.deepEqual(peer.operations, ["stop"]);
 });
 
-it("records the difference between prompt usage snapshots on the same process", async () => {
+// Recorded on agy 1.5.21: 105, 200 and then 86 output tokens for the prompts of one process. The counts are per prompt.
+it("records the usage of each prompt apart on the same process", async () => {
   const r = rig();
   const { peer, input } = await begin(r);
   peer.updateText("one");
@@ -949,7 +1040,7 @@ it("records the difference between prompt usage snapshots on the same process", 
   await tick();
   assert.deepEqual(r.usage, [
     { model: "neon", inputTokens: 50, outputTokens: 11, source: "acp", outcome: "end_turn" },
-    { model: "neon", inputTokens: 10, outputTokens: 2, source: "acp", outcome: "end_turn" },
+    { model: "neon", inputTokens: 60, outputTokens: 13, source: "acp", outcome: "end_turn" },
   ]);
 });
 

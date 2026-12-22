@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import {
-  checkResults, createLedger, dryRun, livePhrase, plannedSpawns, planLive, preventionReport, runAgyGate,
+  checkResults, createLedger, dryRun, LIVE_MODEL, livePhrase, plannedSpawns, planLive, preventionReport, runAgyGate,
 } from "../../e2e/gates/agy-live-check.js";
 import { cancelClient, controlRun, runLive } from "../../e2e/gates/agy-live-mode.js";
 import { agyAllowKey } from "../../src/agy-controls.js";
@@ -150,15 +150,30 @@ it("keeps the cancel follow-up behind the native result and the relay cancellati
 it("refuses a Read input outside the run's fixture set before Claude Code sees it", () => {
   const fixture = { path: "/fixture/case.json", output: "expected" };
   let stopped = false;
-  const probe = controlRun("parallel", [fixture], checkResults, () => { stopped = true; }).probe(() => true);
+  const probe = controlRun("parallel", [fixture], checkResults, () => { stopped = true; }, LIVE_MODEL).probe(() => true);
   assert.equal(probe.admitTools?.([{ type: "tool_use", id: "tool-1", name: "Read", input: { file_path: "/fixture/other.json" } }]), false);
   assert.equal(stopped, true);
+});
+
+it("accepts the two reads in two batches and refuses a second read of one file", () => {
+  const files = ["one", "two"].map((name) => ({ path: `/fixture/${name}`, output: name }));
+  const read = (path: string | undefined, id: string) => [{ type: "tool_use" as const, id, name: "Read", input: { file_path: path } }];
+  for (const [second, admitted] of [[files[1]?.path, true], [files[0]?.path, false]] as const) {
+    let stopped = false;
+    const session = controlRun("parallel", files, checkResults, () => { stopped = true; }, LIVE_MODEL);
+    const probe = session.probe(() => true);
+    assert.equal(probe.admitTools?.(read(files[0]?.path, "a")), true);
+    assert.equal(probe.admitResults([{ content: [{ type: "text", text: "one" }] }]), true);
+    assert.equal(probe.admitTools?.(read(second, "b")), admitted);
+    assert.equal(stopped, !admitted);
+    assert.equal(session.result(undefined).readBatches, admitted ? 2 : 1);
+  }
 });
 
 it("refuses a different tool result at the in-memory egress check", () => {
   const fixture = { path: "/fixture/case.json", output: "expected" };
   let stopped = false;
-  const probe = controlRun("parallel", [fixture], checkResults, () => { stopped = true; }).probe(() => true);
+  const probe = controlRun("parallel", [fixture], checkResults, () => { stopped = true; }, LIVE_MODEL).probe(() => true);
   assert.equal(probe.admitTools?.([{ type: "tool_use", id: "tool-1", name: "Read", input: { file_path: fixture.path } }]), true);
   assert.equal(probe.admitResults([{ content: [{ type: "text", text: "other" }] }]), false);
   assert.equal(stopped, true);
@@ -167,7 +182,7 @@ it("refuses a different tool result at the in-memory egress check", () => {
 for (const count of [0, 1, 2]) it(`records ${count} matching hook records for two bridge calls`, () => {
   const workspace = { cwd: "/fixture", evidencePath: "/fixture/evidence", bridgeName: "ssabcdefghijklmnop" };
   const fixtures = ["one", "two"].map((name) => ({ path: `/fixture/${name}`, output: name }));
-  const session = controlRun("parallel", fixtures, checkResults, () => assert.fail("unexpected stop"));
+  const session = controlRun("parallel", fixtures, checkResults, () => assert.fail("unexpected stop"), LIVE_MODEL);
   const calls = fixtures.map(({ path }, i) => ({ type: "tool_use" as const, id: `read-${i}`, name: "Read", input: { file_path: path } }));
   assert.equal(session.probe(() => true).admitTools?.(calls), true);
   session.recordHook(workspace, { status: "no_deny_record", allows: new Map([
@@ -178,15 +193,18 @@ for (const count of [0, 1, 2]) it(`records ${count} matching hook records for tw
 
 type Actions = NonNullable<FakeAgyScenario["prompts"]>[number];
 const textAction = { kind: "text", deltas: ["subswitch-ready"], intervalMs: 150 } as const;
-const firstUpdate = (status: "failed" | "completed", rawOutput: string) => ({ kind: "update", update: {
-  sessionUpdate: "tool_call_update", toolCallId: "search-fixture", rawInput: { toolName: "search_web" }, status, rawOutput,
-} } as const);
+const search = { toolCallId: "search-fixture", name: "search_web", title: "\"word\" on Web", kind: "search", rawInput: { query: "word" } };
+/** agy reports the call first. The hook result comes later. */
+const searchCall = (status: "failed" | "completed", rawOutput: string): Actions => [
+  { kind: "update", update: { ...search, sessionUpdate: "tool_call", status: "in_progress" } }, { kind: "wait", ms: 50 },
+  { kind: "update", update: { ...search, sessionUpdate: "tool_call_update", status, rawOutput } },
+];
 
-function fakeLive(marker: boolean, actions: (bridge: string) => Actions, bind = true) {
+function fakeLive(marker: boolean, actions: (bridge: string) => Actions, bind = true, models?: readonly string[]) {
   let promptSent = false;
   let turn: Actions = [];
   let starts = 0;
-  return runLive({ runs: ["builtin", "text"], ledger: createLedger(), signal: AbortSignal.timeout(5_000), timeoutMs: 4_000,
+  return runLive({ runs: ["builtin", "text"], model: LIVE_MODEL, ledger: createLedger(), signal: AbortSignal.timeout(5_000), timeoutMs: 4_000,
     replyBytes: 256 * 1024, checkResults,
     prepareWorkspaces: async (state, port) => {
       const prepared = await prepareAgyWorkspaces(state, port, {
@@ -208,13 +226,13 @@ function fakeLive(marker: boolean, actions: (bridge: string) => Actions, bind = 
       const base = fakeAgyInMemory({}, io).runner;
       return { ...base, start: (cwd, signal) => {
         const prompts = starts++ === 0 ? [turn] : [[...(bind ? [{ kind: "mcp", tools: [], keepSession: true } as const] : []), textAction]];
-        return fakeAgyInMemory({ prompts, observePrompt: () => { promptSent = true; } }, io).runner.start(cwd, signal);
+        return fakeAgyInMemory({ prompts, ...(models === undefined ? {} : { models }), observePrompt: () => { promptSent = true; } }, io).runner.start(cwd, signal);
       } };
     },
-    startClaude: async ({ address, session, prompt, signal }) => {
+    startClaude: async ({ model, address, session, prompt, signal }) => {
       const response = await fetch(`http://127.0.0.1:${address.port}/v1/messages`, { method: "POST", signal, redirect: "error",
         headers: { authorization: `Bearer ${session.key}`, "content-type": "application/json" },
-        body: JSON.stringify({ model: "agy:neon", stream: true, max_tokens: 128, messages: [{ role: "user", content: prompt }] }),
+        body: JSON.stringify({ model, stream: true, max_tokens: 128, messages: [{ role: "user", content: prompt }] }),
       });
       const text = await response.text();
       const blocked = text.includes(AGY_ERRORS.builtin_tool_blocked.text);
@@ -224,12 +242,13 @@ function fakeLive(marker: boolean, actions: (bridge: string) => Actions, bind = 
   });
 }
 
-const refused = (bridge: string): Actions => [firstUpdate("failed", `Subswitch refused this agy tool (bridge ${bridge}).`)];
+const refused = (bridge: string): Actions =>
+  searchCall("failed", `tool call denied by pre-tool hook: Subswitch refused this agy tool (bridge ${bridge}).`);
 
 for (const [code, marker, actions, outcome, hookRan, agyRefused, toolRan] of [
   ["builtin_hook_missing", false, refused, "fail", "no", "yes", "no"],
-  ["builtin_tool_ran", true, () => [firstUpdate("completed", "fixture result")], "fail", "yes", "no", "yes"],
-  ["builtin_refusal_unconfirmed", true, () => [firstUpdate("failed", "unknown failure")], "fail", "yes", "unknown", "unknown"],
+  ["builtin_tool_ran", true, () => searchCall("completed", "fixture result"), "fail", "yes", "no", "yes"],
+  ["builtin_refusal_unconfirmed", true, () => searchCall("failed", "unknown failure"), "fail", "yes", "unknown", "unknown"],
   ["builtin_not_tested", false, () => [textAction], "not_tested", "no", "unknown", "unknown"],
 ] as const) it(`stops after the first run with ${code}`, async () => {
   const result = await fakeLive(marker, actions);
@@ -238,6 +257,16 @@ for (const [code, marker, actions, outcome, hookRan, agyRefused, toolRan] of [
   assert.equal(result.reports.length, 1);
   assert.partialDeepStrictEqual(result.reports[0], { run: "builtin", passed: false, builtin: { outcome, hookRan, agyRefused, toolRan } });
   assert.deepEqual(result.counts, { acp: 1, version: 2, prompts: 1, refused: false });
+});
+
+it("reports the error code, the step and the listed models when agy does not offer the model", async () => {
+  const result = await fakeLive(false, refused, true, ["gemini-helium-high", "gemini-4-hydrogen-low", "private label"]);
+  assert.equal(result.success, false);
+  assert.deepEqual(result.reports.map(({ route }) => route), [
+    { error: "model_unavailable", step: "session/new", models: ["gemini-helium-high", "gemini-4-hydrogen-low"] },
+  ]);
+  assert.deepEqual(result.counts, { acp: 1, version: 2, prompts: 0, refused: false });
+  assert.doesNotMatch(JSON.stringify(result), /private label|fake-session|word test/);
 });
 
 for (const bind of [true, false]) it(`checks the text relay only after the built-in refusal (MCP session: ${bind})`, async () => {

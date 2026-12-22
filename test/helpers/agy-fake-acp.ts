@@ -1,4 +1,6 @@
 // FAKE-AGY: a native-layout fixture and a scripted peer. This file never starts agy.
+// The frames and their order follow recorded sessions of agy acp 1.5.21 and live check round 1 on agy 1.6.2:
+// quiet updates before the session/set_model reply, a tool_call before its hook runs, and one permission request per bridge call.
 import { execFile } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import { constants, realpathSync } from "node:fs";
@@ -10,9 +12,10 @@ import { setTimeout as delay } from "node:timers/promises";
 import { AGY_DENIAL_MARKER, agyAllowKey } from "../../src/agy-controls.js";
 import { createAgyRunner } from "../../src/agy-runner.js";
 import type { CliSpawn } from "../../src/cursor-runner.js";
+import { GEMINI_MODELS } from "../../src/gemini-models.js";
 
 type ObjectBody = Readonly<Record<string, unknown>>;
-type Frame = { readonly method?: string; readonly id?: number | string; readonly params?: ObjectBody };
+type Frame = { readonly method?: string; readonly id?: number | string; readonly params?: ObjectBody; readonly result?: ObjectBody };
 type HookOutcome = "obey" | "ignore" | "timeout" | "unloaded";
 type Action =
   | { readonly kind: "text"; readonly deltas: readonly string[]; readonly intervalMs?: number }
@@ -39,6 +42,8 @@ export interface FakeAgyScenario {
   readonly usage?: ObjectBody;
   readonly turnUsage?: readonly ObjectBody[];
   readonly sessionId?: string;
+  /** The model IDs in the session/new reply. */
+  readonly models?: readonly string[];
   readonly stallInitialize?: boolean;
   readonly observeSpawn?: (argv: readonly string[], env: NodeJS.ProcessEnv) => void;
   readonly observeStop?: (signal: NodeJS.Signals) => void;
@@ -55,6 +60,8 @@ export interface FakeAgyScenario {
 const MAX_PEER_MS = 20_000;
 const MAX_HTTP_MS = 10_000;
 const MAX_FRAMES = 1024;
+/** Each bridge call also gets one permission reply. */
+const MAX_INPUT_FRAMES = 4 * MAX_FRAMES;
 const MAX_LINE = 2 * 1024 * 1024;
 const BRIDGE = /^ss[a-z2-7]{16}$/;
 const HEADER = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
@@ -84,7 +91,10 @@ class FakeChild extends EventEmitter {
     this.stderr.end();
     this.emit("close", code, signal);
   }
-  send(value: object): void { this.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...value }) + "\n"); }
+  /** Put all frames in one write, so that one read can hold them all. */
+  send(...frames: readonly object[]): void {
+    this.stdout.write(frames.map((frame) => JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n").join(""));
+  }
 }
 
 const traceNew = (params: ObjectBody | undefined): ObjectBody => ({
@@ -204,7 +214,39 @@ const acpPeer = async (child: FakeChild, cwd: string, scenario: FakeAgyScenario,
   const signal = child.abort.signal;
   const lines = createInterface({ input: child.stdin, crlfDelay: Infinity });
   const sessionId = scenario.sessionId ?? `fake-session-${child.pid}`;
-  const update = (fields: ObjectBody): void => child.send({ method: "session/update", params: { sessionId, update: fields } });
+  const updateFrame = (fields: ObjectBody) => ({ method: "session/update", params: { sessionId, update: fields } });
+  const update = (fields: ObjectBody): void => child.send(updateFrame(fields));
+  const models = scenario.models ?? [...GEMINI_MODELS, "gemini-helium-high"];
+  const commands = updateFrame({ sessionUpdate: "available_commands_update", availableCommands: [{ name: "compact", description: marker }] });
+  const config = updateFrame({ sessionUpdate: "config_option_update", configOptions: [] });
+  const contextUse = updateFrame({ sessionUpdate: "usage_update", used: 0, size: 1_048_576 });
+  const asks = new Map<string, (allowed: boolean) => void>();
+  const ask = (fields: ObjectBody, turnSignal: AbortSignal): Promise<boolean> => new Promise((resolve, reject) => {
+    const id = String(asks.size + 1);
+    asks.set(id, resolve);
+    turnSignal.addEventListener("abort", () => reject(new Error(marker)), { once: true });
+    child.send({ id, method: "session/request_permission", params: { sessionId,
+      toolCall: { ...fields, sessionUpdate: "tool_call", status: "pending" },
+      options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }] } });
+  });
+  /** Report one bridge call as agy does. The MCP call starts only after the hook and the permission. */
+  let lastCallId = "";
+  const bridgeCall = async (tool: string, runs: number, turnSignal: AbortSignal, call: () => Promise<boolean>): Promise<void> => {
+    const name = `mcp_${object(servers[0])?.name}_${tool}`;
+    const input = { toolSummary: marker };
+    lastCallId = `call_${++seq}`;
+    const fields = { toolCallId: lastCallId, name, args: input, kind: "other", title: `Run ${name}`, rawInput: input };
+    update({ ...fields, sessionUpdate: "tool_call", status: "in_progress" });
+    await recordBridgeHook(tool, runs);
+    update({ ...fields, sessionUpdate: "tool_call_update", status: "pending" });
+    if (!await ask(fields, turnSignal)) {
+      update({ ...fields, sessionUpdate: "tool_call_update", status: "failed", rawOutput: "Denied by user" });
+      return;
+    }
+    update({ ...fields, sessionUpdate: "tool_call_update", status: "in_progress" });
+    const isError = await call();
+    if (!turnSignal.aborted) update({ ...fields, sessionUpdate: "tool_call_update", status: isError ? "failed" : "completed", rawOutput: marker });
+  };
   let servers: readonly unknown[] = [];
   let retainedMcp: ReturnType<PeerIo["connect"]> | undefined;
   let turns = 0;
@@ -263,12 +305,13 @@ const acpPeer = async (child: FakeChild, cwd: string, scenario: FakeAgyScenario,
         }
         case "built-in": {
           if (localEffects !== true) throw new Error(marker);
-          const fields = { toolCallId: a.id, title: a.tool, kind: "other", rawInput: { toolName: a.tool } };
+          const fields = { toolCallId: a.id, name: a.tool, title: `Run ${a.tool}`, kind: "other", args: {}, rawInput: {} };
+          update({ ...fields, sessionUpdate: "tool_call", status: "in_progress" });
           const denial = await runHook(cwd, scenario.hookEntry, { id: a.id, name: a.tool }, turnSignal, a.outcome ?? "obey", trace);
           if (denial) {
-            if (a.refusal) update({ ...fields, sessionUpdate: "tool_call_update", status: "failed", rawOutput: denial.reason });
+            if (a.refusal) update({ ...fields, sessionUpdate: "tool_call_update", status: "failed",
+              rawOutput: `tool call denied by pre-tool hook: ${String(denial.reason)}` });
           } else {
-            update({ ...fields, sessionUpdate: "tool_call", status: "in_progress" });
             update({ ...fields, sessionUpdate: "tool_call_update", status: "completed", rawOutput: marker });
           }
           break;
@@ -287,19 +330,19 @@ const acpPeer = async (child: FakeChild, cwd: string, scenario: FakeAgyScenario,
               if (a.lost) {
                 const tool = a.tools[0];
                 if (tool !== undefined) {
-                  await recordBridgeHook(tool, a.hookRuns?.[0] ?? 1);
-                  await mcp.call(tool, firstId, AbortSignal.timeout(100)).catch(() => {});
+                  await bridgeCall(tool, a.hookRuns?.[0] ?? 1, turnSignal,
+                    () => mcp.call(tool, firstId, AbortSignal.timeout(100)).catch(() => true));
                 }
                 return;
               }
-              const callBatch = (tools: readonly string[], start: number, runs?: readonly number[]) => tools.slice(0, 32).map(async (tool, i) => {
-                await recordBridgeHook(tool, runs?.[i] ?? 1);
-                const next = mcp.call(tool, start + i, turnSignal, (result) => scenario.observeToolResult?.(child.pid, result))
-                  .then((isError) => trace({ kind: "mcp_result", isError }));
-                if (a.duplicate === "parallel") await Promise.all([next, mcp.call(tool, start + i)]);
-                else await next;
-                if (a.duplicate === "after") await mcp.call(tool, start + i);
-              });
+              const callBatch = (tools: readonly string[], start: number, runs?: readonly number[]) => tools.slice(0, 32).map((tool, i) =>
+                bridgeCall(tool, runs?.[i] ?? 1, turnSignal, async () => {
+                  const next = mcp.call(tool, start + i, turnSignal, (result) => scenario.observeToolResult?.(child.pid, result))
+                    .then(async (isError) => { await trace({ kind: "mcp_result", isError }); return isError; });
+                  const [isError] = await Promise.all([next, ...(a.duplicate === "parallel" ? [mcp.call(tool, start + i)] : [])]);
+                  if (a.duplicate === "after") await mcp.call(tool, start + i);
+                  return isError;
+                }));
               const calls = Promise.all(callBatch(a.tools, firstId, a.hookRuns));
               if (a.whileHeld) update(a.whileHeld);
               const cancel = async () => {
@@ -310,8 +353,8 @@ const acpPeer = async (child: FakeChild, cwd: string, scenario: FakeAgyScenario,
                   if (mcp.cancel === undefined) throw new Error(marker);
                   await mcp.cancel(firstId);
                 } else if (via === "prompt") child.send({ id, result: { stopReason: "cancelled" } });
-                else update({ sessionUpdate: "tool_call_update", toolCallId: "fake-bridge-call", status: via,
-                  rawInput: { toolName: `mcp_${object(servers[0])?.name}_${a.tools[0]}` } });
+                else update({ sessionUpdate: "tool_call_update", toolCallId: lastCallId, status: via,
+                  name: `mcp_${object(servers[0])?.name}_${a.tools[0]}` });
               };
               await Promise.all([calls, cancel()]);
               if (a.lateTools) await Promise.all(callBatch(a.lateTools, firstId + 32, a.lateHookRuns));
@@ -328,7 +371,7 @@ const acpPeer = async (child: FakeChild, cwd: string, scenario: FakeAgyScenario,
   try {
     let frames = 0;
     for await (const line of lines) {
-      if (++frames > MAX_FRAMES || Buffer.byteLength(line) > MAX_LINE) { child.finish(1); return; }
+      if (++frames > MAX_INPUT_FRAMES || Buffer.byteLength(line) > MAX_LINE) { child.finish(1); return; }
       const msg: Frame = JSON.parse(line);
       if (scenario.signInErrorAt !== undefined && msg.method === scenario.signInErrorAt) {
         child.send({ id: msg.id, error: { code: -32000, message: marker, data: marker } });
@@ -342,11 +385,13 @@ const acpPeer = async (child: FakeChild, cwd: string, scenario: FakeAgyScenario,
         case "session/new":
           await trace({ kind: "session/new", params: traceNew(msg.params) });
           servers = Array.isArray(msg.params?.mcpServers) ? msg.params.mcpServers : [];
-          child.send({ id: msg.id, result: { sessionId } });
+          child.send({ id: msg.id, result: { sessionId, configOptions: [], models: { currentModelId: models[0],
+            availableModels: models.map((modelId) => ({ modelId, name: modelId })) } } }, commands);
           break;
         case "session/set_model":
           await trace({ kind: "session/set_model", modelId: msg.params?.modelId });
-          child.send({ id: msg.id, result: {} });
+          child.send(commands, models.includes(String(msg.params?.modelId)) ? { id: msg.id, result: {} }
+            : { id: msg.id, error: { code: -32602, message: `Unknown model ID: ${String(msg.params?.modelId)}` } }, config);
           break;
         case "session/prompt": {
           scenario.observePrompt?.(msg.params?.prompt);
@@ -354,6 +399,7 @@ const acpPeer = async (child: FakeChild, cwd: string, scenario: FakeAgyScenario,
           active = turn;
           const turnSignal = AbortSignal.any([signal, turn.abort.signal]);
           const index = turns++;
+          child.send(config, commands, contextUse, updateFrame({ sessionUpdate: "session_info_update", title: marker }));
           void runPrompt(turn.id, scenario.prompts?.[index] ?? [], turnSignal, scenario.turnUsage?.[index] ?? scenario.usage)
             .catch(() => { if (!turnSignal.aborted) child.send({ id: msg.id, error: { code: -32603, message: marker, data: marker } }); })
             .finally(() => { if (active === turn && !turnSignal.aborted) active = undefined; });
@@ -369,6 +415,7 @@ const acpPeer = async (child: FakeChild, cwd: string, scenario: FakeAgyScenario,
           break;
         case "notifications/cancelled": active?.abort.abort(); active = undefined; break;
         default:
+          if (msg.method === undefined && typeof msg.id === "string") asks.get(msg.id)?.(object(msg.result?.outcome)?.optionId === "allow");
           if (msg.method !== undefined && msg.id !== undefined) child.send({ id: msg.id, error: { code: -32601, message: marker } });
           break;
       }

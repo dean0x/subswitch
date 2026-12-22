@@ -1,14 +1,21 @@
 import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
 import { it, type TestContext } from "node:test";
+import type { AgyErrorCode } from "../../src/agy-errors.js";
 import type { AgyProcess } from "../../src/agy-runner.js";
 import { ok } from "../../src/result.js";
 import { SUBSWITCH_VERSION } from "../../src/version.js";
 
-import { createAgyAcp } from "../../src/agy-acp.js";
+import { createAgyAcp, type AgyAcpFact } from "../../src/agy-acp.js";
+const SESSION = "private-peer-session";
+const update = (sessionUpdate: string, fields: object = {}, sessionId = SESSION) =>
+  ({ method: "session/update", params: { sessionId, update: { sessionUpdate, ...fields } } });
 const bridge = { type: "http", name: "ssabcdefghijklmnop", url: "http://127.0.0.1:4020/__subswitch/agy/mcp", headers: [] } as const;
 const fixture = (t: TestContext, options: {
   errorAt?: string; code?: number; tools?: ReadonlySet<string>; autoPrompt?: boolean; initializeResult?: object;
+  models?: unknown;
+  /** Frames that share one write with the reply to this method. */
+  around?: { readonly method: string; readonly before?: readonly object[]; readonly after?: readonly object[] };
 } = {}) => {
   const stdin = new PassThrough();
   const stdout = new PassThrough();
@@ -19,25 +26,31 @@ const fixture = (t: TestContext, options: {
     killGroup: () => { stopped = true; },
   };
   t.after(() => { stdin.destroy(); stdout.destroy(); });
-  const send = (frame: object) => stdout.write(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n");
+  const wire = (frame: object) => JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n";
+  const send = (frame: object) => stdout.write(wire(frame));
   stdin.on("data", (data: Buffer) => {
     const frame: Record<string, unknown> = JSON.parse(data.toString());
     sent.push(frame);
     if (frame.method === undefined || frame.id === undefined) return;
     const reply = frame.method === options.errorAt ? { error: { code: options.code, message: "private peer detail" } } : {
       result: frame.method === "initialize" ? (options.initializeResult ?? { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } }) :
-        frame.method === "session/new" ? { sessionId: "private-peer-session" } :
+        frame.method === "session/new" ? { sessionId: SESSION, ...(options.models === undefined ? {} : { models: options.models }) } :
         frame.method === "session/prompt" ? { stopReason: "end_turn" } : {},
     };
-    if (frame.method !== "session/prompt" || options.autoPrompt) send({ id: frame.id, ...reply });
+    const around = options.around?.method === frame.method ? options.around : undefined;
+    const frames = [...around?.before ?? [], { id: frame.id, ...reply }, ...around?.after ?? []];
+    if (frame.method !== "session/prompt" || options.autoPrompt) stdout.write(frames.map(wire).join(""));
   });
   const notices: (string | undefined)[] = [];
   const updates: unknown[] = [];
+  const failures: { readonly error: AgyErrorCode; readonly detail: string | undefined }[] = [];
+  const facts: AgyAcpFact[] = [];
   const acp = createAgyAcp(process, {
     bridgeName: bridge.name, tools: () => options.tools, onUpdate: (update) => updates.push(update),
-    onFailure: () => {}, onPermissionRejected: (id) => notices.push(id),
+    onFailure: (error, detail) => failures.push({ error, detail }), onPermissionRejected: (id) => notices.push(id),
+    onFact: (fact) => facts.push(fact),
   });
-  return { acp, stdout, send, sent, notices, updates, stopped: () => stopped };
+  return { acp, stdout, send, sent, notices, updates, failures, facts, stopped: () => stopped };
 };
 
 const open = (acp: NonNullable<Awaited<ReturnType<typeof fixture>>["acp"]>) =>
@@ -68,9 +81,10 @@ const options = [
   { kind: "allow_always", optionId: "always" }, { kind: "reject_always", optionId: "also-always" },
   { kind: "allow_once", optionId: "once" }, { kind: "reject_once", optionId: "no" },
 ];
-const permission = (send: (frame: object) => unknown, toolName: string | undefined, choices = options, sessionId = "private-peer-session") =>
+const permission = (send: (frame: object) => unknown, toolName: string | undefined, choices = options, sessionId = SESSION) =>
   send({ id: "permission", method: "session/request_permission", params: {
-    sessionId, options: choices, toolCall: { toolCallId: "peer-call", title: `mcp_${bridge.name}_Read`, rawInput: { toolName } },
+    sessionId, options: choices, toolCall: { toolCallId: "peer-call", name: toolName, title: `Run mcp_${bridge.name}_Read`, status: "pending", kind: "other",
+      rawInput: { toolName: `mcp_${bridge.name}_Read`, toolSummary: "Read" } },
   } });
 
 for (const [label, name, tools, sessionId, expected] of [
@@ -78,7 +92,7 @@ for (const [label, name, tools, sessionId, expected] of [
   ["refuses a built-in", "read_file", new Set(["Read"]), undefined, "no"],
   ["refuses a user server with the same tool", "mcp_user_Read", new Set(["Read"]), undefined, "no"],
   ["refuses an empty tool set", `mcp_${bridge.name}_Read`, new Set<string>(), undefined, "no"],
-  ["refuses a missing raw tool name", undefined, new Set(["Read"]), undefined, "no"],
+  ["refuses a missing tool name", undefined, new Set(["Read"]), undefined, "no"],
   ["refuses a different ACP session", `mcp_${bridge.name}_Read`, new Set(["Read"]), "wrong", "no"],
 ] as const) {
   it(label, async (t) => {
@@ -132,6 +146,80 @@ for (const method of ["initialize", "session/new", "session/prompt", "session/se
   }
 }
 
+const QUIET_UPDATES = ["available_commands_update", "current_mode_update", "config_option_update", "session_info_update", "usage_update"];
+const ACTIVE_UPDATES = [["tool_call", "builtin_tool_blocked"], ["tool_call_update", "builtin_tool_blocked"],
+  ["agent_message_chunk", "acp_protocol"], ["agent_thought_chunk", "acp_protocol"], ["user_message_chunk", "acp_protocol"],
+  ["plan", "acp_protocol"], ["unknown_update", "acp_protocol"]] as const;
+
+// agy 1.6.2 sent available_commands_update between the session/set_model request and its reply (live check round 1, 2026-12-22).
+for (const method of ["session/new", "session/set_model"]) {
+  for (const place of ["before", "after"] as const) {
+    it(`accepts quiet updates in one read ${place} the ${method} reply`, async (t) => {
+      const { acp, stopped, updates, failures } = fixture(t, { autoPrompt: true,
+        around: { method, [place]: QUIET_UPDATES.map((kind) => update(kind, { private: "peer content" })) } });
+      assert.deepEqual(await open(acp), ok(undefined));
+      assert.ok((await acp.prompt([], 1_000)).ok);
+      assert.deepEqual([stopped(), updates, failures], [false, [], []]);
+    });
+    for (const [kind, error] of ACTIVE_UPDATES) {
+      it(`stops agy on ${kind} ${place} the ${method} reply`, async (t) => {
+        const { acp, stopped, failures } = fixture(t, { around: { method, [place]: [update(kind)] } });
+        await open(acp);
+        assert.deepEqual(await acp.prompt([], 1_000), { ok: false, error });
+        assert.deepEqual([stopped(), failures.map((row) => row.error)], [true, [error]]);
+      });
+    }
+    it(`stops agy on an update of a different session ${place} the ${method} reply`, async (t) => {
+      const { acp, stopped } = fixture(t, { around: { method, [place]: [update("available_commands_update", {}, "other")] } });
+      await open(acp);
+      assert.deepEqual(await acp.prompt([], 1_000), { ok: false, error: "acp_protocol" });
+      assert.equal(stopped(), true);
+    });
+  }
+}
+
+it("stops agy on a quiet update before session/new", async (t) => {
+  const { acp, stopped } = fixture(t, { around: { method: "initialize", before: [update("available_commands_update")] } });
+  assert.deepEqual(await open(acp), { ok: false, error: "acp_protocol" });
+  assert.equal(stopped(), true);
+});
+
+const modelsReply = (...ids: readonly unknown[]) => ({ currentModelId: ids[0], availableModels: ids.map((modelId) => ({ modelId, name: "private label" })) });
+const openModel = (acp: Parameters<typeof open>[0], model: string) => acp.open({ cwd: "/fixture", server: bridge, model, timeoutMs: 1_000 });
+
+it("does not send session/set_model for a model that agy does not list, and names the family", async (t) => {
+  const { acp, sent, stopped, failures, facts } = fixture(t, {
+    models: modelsReply("gemini-helium-high", "gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "PRIVATE LABEL \n") });
+  assert.deepEqual(await openModel(acp, "gemini-4-hydrogen-high"), { ok: false, error: "model_unavailable" });
+  assert.deepEqual(sent.map(({ method }) => method), ["initialize", "session/new"]);
+  assert.equal(stopped(), true);
+  assert.deepEqual(failures, [{ error: "model_unavailable", detail: "agy does not offer the model gemini-4-hydrogen-high to this account. "
+    + "Models of this family that agy lists: gemini-4-hydrogen-low, gemini-4-hydrogen-medium. Run `agy models` for the full list." }]);
+  assert.deepEqual(facts, [{ kind: "step", step: "initialize" }, { kind: "step", step: "session/new" },
+    { kind: "models", listed: ["gemini-helium-high", "gemini-4-hydrogen-low", "gemini-4-hydrogen-medium"] }]);
+});
+
+it("says when agy lists no model of the family", async (t) => {
+  const { acp, failures } = fixture(t, { models: modelsReply("gemini-helium-high", "gemini-4-hydrogen-high") });
+  assert.deepEqual(await openModel(acp, "gemini-4-neon-high"), { ok: false, error: "model_unavailable" });
+  assert.match(failures[0]?.detail ?? "", /Models of this family that agy lists: none\./);
+});
+
+for (const models of [undefined, modelsReply(), modelsReply(1, "bad name"), modelsReply("gemini-4-neon-high")]) {
+  it(`lets agy decide on the model when the list is ${JSON.stringify(models)}`, async (t) => {
+    const { acp, sent } = fixture(t, { models });
+    assert.deepEqual(await openModel(acp, "gemini-4-neon-high"), ok(undefined));
+    assert.deepEqual(sent.find(({ method }) => method === "session/set_model")?.params, { sessionId: SESSION, modelId: "gemini-4-neon-high" });
+  });
+}
+
+it("names the model when agy itself refuses it", async (t) => {
+  const { acp, failures } = fixture(t, { errorAt: "session/set_model", code: -32602 });
+  assert.deepEqual(await openModel(acp, "gemini-4-neon-high"), { ok: false, error: "model_unavailable" });
+  assert.match(failures[0]?.detail ?? "", /gemini-4-neon-high/);
+  assert.doesNotMatch(failures[0]?.detail ?? "", /private peer detail/);
+});
+
 for (const [label, frame] of [
   ["bad JSON", "{"],
   ["an unknown reply ID", '{"jsonrpc":"2.0","id":99,"result":{}}'],
@@ -167,11 +255,11 @@ for (const excess of ["line", "total"] as const) {
     const { acp, stdout, send, stopped } = fixture(t);
     assert.deepEqual(await open(acp), ok(undefined));
     const prompt = acp.prompt([], 5_000);
-    if (excess === "line") stdout.write(Buffer.alloc(1024 * 1024 + 1, 0x20));
+    if (excess === "line") stdout.write(Buffer.alloc(4 * 1024 * 1024 + 1, 0x20));
     else {
       const text = "a".repeat(1024 * 1024 - 256);
       for (let i = 0; i < 65; i++) send({ method: "session/update", params: {
-        sessionId: "private-peer-session", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+        sessionId: SESSION, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
       } });
     }
     assert.deepEqual(await prompt, { ok: false, error: "acp_protocol" });
