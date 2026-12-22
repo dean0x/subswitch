@@ -293,12 +293,26 @@ it("answers a whole ordered batch once and resumes the same prompt", async () =>
   assert.deepEqual(res.ends, ["end_turn"]);
 });
 
+it("gives each result to its own call when Claude Code sends the results in the order in which the tools end", async () => {
+  const r = rig();
+  const h = await holdTwo(r);
+  const res = r.submit([...h.history, user([result(h.b, "second"), result(h.a, "first")]), user("separate reminder")]);
+  assert.ok(res.admitted.ok);
+  await tick();
+  assert.deepEqual(h.first.answers, [{ isError: false, content: [{ type: "text", text: "first" }] }]);
+  assert.deepEqual(h.second.answers, [{ isError: false, content: [{ type: "text", text: "second" },
+    { type: "text", text: "Additional user text follows:\nseparate reminder" }] }]);
+  h.peer.end();
+  await tick();
+  assert.deepEqual(res.ends, ["end_turn"]);
+});
+
 const changedInputs = [
   ["tool list", { tools: [...tools, { name: "Grep", input_schema: { type: "object" } }] }, "tool_list_changed"],
   ["system text", { system: "different" }, "system_text_changed"],
 ] as const;
 
-for (const scenario of ["reordered", "missing", "duplicate", "extra", "foreign", "extra foreign", "shape", "media", "size", "closed", "tools", "tool list", "system"] as const) {
+for (const scenario of ["missing", "duplicate", "extra", "foreign", "extra foreign", "shape", "media", "size", "closed", "tools", "tool list", "system"] as const) {
   it(`answers no POST when the batch has a ${scenario} failure`, async () => {
     const r = rig();
     const h = await holdTwo(r);
@@ -306,7 +320,6 @@ for (const scenario of ["reordered", "missing", "duplicate", "extra", "foreign",
     let fields: object = {};
     let code = "tool_results_mismatch";
     switch (scenario) {
-      case "reordered": blocks.reverse(); break;
       case "missing": blocks.pop(); break;
       case "duplicate": blocks = [result(h.a), result(h.a)]; break;
       case "extra": blocks.push(result(h.a)); break;

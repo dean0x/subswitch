@@ -199,24 +199,26 @@ const userText = (tail: readonly AgyHistoryMessage[]): string | undefined => {
 
 const prepareResults = (entries: readonly Entry[], tail: readonly AgyHistoryMessage[], maxBytes: number): Outcome<readonly AgyMcpToolResult[]> => {
   if (!tail.some(({ role }) => role === "user")) return err("tool_results_mismatch");
-  const results: AgyToolResult[] = [];
+  const results = new Map<string, AgyToolResult>();
   const trailing: string[] = [];
   for (const { blocks } of tail) {
     for (const item of blocks) {
       if (item.type === "text") trailing.push(item.text);
       else if (item.type === "tool_result") {
-        if (trailing.length > 0 || entries[results.length]?.use.id !== item.tool_use_id) return err("tool_results_mismatch");
-        results.push(item);
+        // Claude Code sends parallel results in the order in which the tools end.
+        if (trailing.length > 0 || results.has(item.tool_use_id)) return err("tool_results_mismatch");
+        results.set(item.tool_use_id, item);
       } else return err("tool_results_mismatch");
     }
   }
-  if (results.length !== entries.length) return err("tool_results_mismatch");
+  const ordered = entries.flatMap(({ use }) => results.get(use.id) ?? []);
+  if (ordered.length !== entries.length || results.size !== entries.length) return err("tool_results_mismatch");
   if (entries.some(({ sent, call }) => !sent || !call.isOpen())) return err("result_not_used");
   const extra = trailing.length === 0 ? undefined : `${AGY_TRAILING_TEXT_PREFACE}\n${trailing.join("\n")}`;
   if (extra !== undefined && Buffer.byteLength(extra) > maxBytes) return err("prompt_too_large");
-  const answers = results.map(({ is_error, content }, i): AgyMcpToolResult => {
+  const answers = ordered.map(({ is_error, content }, i): AgyMcpToolResult => {
     const items = typeof content === "string" ? [{ type: "text" as const, text: content }] : content;
-    return { isError: is_error, content: extra !== undefined && i === results.length - 1 ? [...items, { type: "text", text: extra }] : items };
+    return { isError: is_error, content: extra !== undefined && i === ordered.length - 1 ? [...items, { type: "text", text: extra }] : items };
   });
   return answers.some((answer) => Buffer.byteLength(JSON.stringify(answer)) >= AGY_FIXED_LIMITS.maxToolResultBytes)
     ? err("tool_result_too_large") : ok(answers);
