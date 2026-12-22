@@ -311,7 +311,9 @@ export async function listenerPids(port: number): Promise<readonly number[] | un
     const { stdout, stderr } = await runFile("/usr/sbin/lsof", ["-nP", "-a", `-iTCP:${port}`, "-sTCP:LISTEN", "-Fp"],
       { env: {}, timeout: 2000, maxBuffer: 8192 });
     const rows = parse(stdout);
-    return stderr === "" && rows.every(row => /^p[1-9][0-9]{0,8}$/.test(row)) ? [...new Set(rows.map(row => Number(row.slice(1))))].sort() : undefined;
+    // `lsof` adds one line for each file descriptor of a process.
+    if (stderr !== "" || !rows.every(row => /^(?:p[1-9][0-9]{0,8}|f[0-9]{1,9})$/.test(row))) return undefined;
+    return [...new Set(rows.filter(row => row.startsWith("p")).map(row => Number(row.slice(1))))].sort();
   } catch (cause) {
     return z.object({ code: z.literal(1), stdout: z.literal(""), stderr: z.literal("") }).safeParse(cause).success ? [] : undefined;
   }

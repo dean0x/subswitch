@@ -340,6 +340,17 @@ it("fails on a new top-level client key", async (t) => {
   assert.ok(report?.bodies.some((body: { top: string[] }) => body.top.includes("new_field")));
 });
 
+it("finds the process of a real listener", { skip: process.platform !== "darwin" }, async (t) => {
+  const { listenerPids } = await import(safetyPath);
+  const holder = createServer();
+  holder.listen(0, "127.0.0.1");
+  await once(holder, "listening");
+  t.after(() => holder.close());
+  const address = holder.address();
+  assert.ok(typeof address === "object" && address !== null);
+  assert.deepEqual(await listenerPids(address.port), [process.pid]);
+});
+
 it("does not signal a listener without the recorded start", async () => {
   const { stopOwned } = await import(safetyPath);
   let stops = 0;
