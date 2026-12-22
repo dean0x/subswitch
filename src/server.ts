@@ -891,7 +891,7 @@ const signInInput = (destinations: HotDeps["destinations"], id: ProviderId): str
     "plan-key": () => true,
     "cli-signin": () => false,
     "acp-cli": () => false,
-    local: () => false,
+    local: () => true,
   });
 };
 

@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createConnection } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
 import { estimateTokens } from "../../src/codex-request.js";
@@ -11,7 +14,7 @@ import { createOllamaRuntime, type OllamaRuntimeDeps, type OllamaRuntimeGenerati
 import { err, ok } from "../../src/result.js";
 import type { LogFields } from "../../src/logger.js";
 import { OLLAMA_DISCOVERY_VERSION, ollamaChatChunk, ollamaChatErrorReplies, ollamaShowReply, ollamaTagsRow } from "../fixtures/ollama-replies.js";
-import { startFakeUpstream, startSubswitch, type RecordedRequest, type UpstreamHandler } from "./fake-upstreams.js";
+import { makeAccessToken, makeAuthFileContent, startFakeUpstream, startSubswitch, type RecordedRequest, type UpstreamHandler } from "./fake-upstreams.js";
 
 const MODEL = "ollama:gemma4";
 const CANONICAL = "gemma4:latest";
@@ -39,6 +42,9 @@ const json = (res: Parameters<UpstreamHandler>[1], body: unknown, status = 200) 
   res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
 
 interface RigOptions {
+  /** The Anthropic reply. Without it, the rig requires that Anthropic gets no request. */
+  readonly origin?: UpstreamHandler;
+  readonly providers?: Record<string, unknown>;
   readonly config?: Record<string, unknown>;
   readonly handle?: (req: Parameters<UpstreamHandler>[0], res: Parameters<UpstreamHandler>[1]) => boolean;
   readonly proveOwner?: OllamaRuntimeDeps["proveOwner"];
@@ -51,7 +57,7 @@ interface RigOptions {
 
 async function start(t: TestContext, options: RigOptions = {}) {
   const logs: { event: string; fields: LogFields | undefined }[] = [];
-  const anthropic = await startFakeUpstream((_req, res) => res.end("unexpected Anthropic request"));
+  const anthropic = await startFakeUpstream(options.origin ?? ((_req, res) => res.end("unexpected Anthropic request")));
   let show: unknown = ollamaShowReply;
   let tags: readonly unknown[] = [ROW];
   let chat: UpstreamHandler = (_req, res) => res.writeHead(200, { "content-type": "application/x-ndjson" }).end(line(DONE));
@@ -90,7 +96,7 @@ async function start(t: TestContext, options: RigOptions = {}) {
   assert.ok(result.ok);
   const runtime = result.value;
   const ss = await startSubswitch({ anthropic: { baseUrl: anthropic.url }, ...options.config,
-    providers: { ollama: { address, enabled: true, ...options.limits } } }, { logger: { log: (_level, event, fields) => logs.push({ event, fields }) },
+    providers: { ...options.providers, ollama: { address, enabled: true, ...options.limits } } }, { logger: { log: (_level, event, fields) => logs.push({ event, fields }) },
     providerDeps: { ollama: () => ok({ ...runtime, clock: options.clock ?? runtime.clock,
       apply(enabled, timeout) {
         const accepted = runtime.apply(enabled, timeout);
@@ -100,11 +106,11 @@ async function start(t: TestContext, options: RigOptions = {}) {
     }) } });
   t.after(() => ss.close());
   assert.ok(runtime.activate().ok);
-  t.after(() => assert.deepEqual(anthropic.requests, []));
+  if (options.origin === undefined) t.after(() => assert.deepEqual(anthropic.requests, []));
   const send = (body: unknown = requestBody(), path = "/v1/messages", headers?: Record<string, string>, signal?: AbortSignal) =>
     fetch(ss.url + path, { method: "POST", headers: { "content-type": "application/json", ...headers },
       body: typeof body === "string" ? body : JSON.stringify(body), signal: signal ?? AbortSignal.timeout(10_000) });
-  return { fake, logs, ss, runtime, ownerPorts, startCalls, send, paths: () => fake.requests.map(req => req.url),
+  return { fake, anthropic, logs, ss, runtime, ownerPorts, startCalls, send, paths: () => fake.requests.map(req => req.url),
     chats: () => fake.requests.filter(req => req.url === CHAT), setShow: (value: unknown) => { show = value; },
     setTags: (value: readonly unknown[]) => { tags = value; }, setChat: (value: UpstreamHandler) => { chat = value; } };
 }
@@ -507,6 +513,49 @@ for (const mode of ["first", "stream", "aggregate"] as const) {
     assert.deepEqual(rig.startCalls, []);
     assert.equal(evidence(rig), undefined);
     assert.deepEqual(rig.logs.filter(log => log.event !== "request_complete").map(log => log.fields), [{ errorCode: "cloud_refused" }]);
+  });
+}
+
+async function startWithFallbacks(t: TestContext, options: Pick<RigOptions, "proveOwner"> = {}) {
+  const codex = await startFakeUpstream((_req, res) => res.writeHead(500).end());
+  t.after(codex.close);
+  const authDir = await mkdtemp(join(tmpdir(), "subswitch-ollama-fallback-"));
+  t.after(() => rm(authDir, { recursive: true, force: true }));
+  const authFile = join(authDir, "auth.json");
+  await writeFile(authFile, makeAuthFileContent(makeAccessToken(Date.now() + 3_600_000)), { mode: 0o600 });
+  const rig = await start(t, {
+    ...options,
+    origin: (_req, res) => res.writeHead(429, {
+      "content-type": "application/json", "anthropic-ratelimit-unified-status": "rejected",
+    }).end('{"type":"error","error":{"type":"rate_limit_error","message":"origin limit"}}'),
+    config: { modelRedirects: { [SOURCE]: { primary: "anthropic", fallbacks: [{ target: MODEL }, { target: "codex:gpt-6.2-sol" }] } } },
+    providers: { codex: { baseUrl: codex.url, oauthTokenUrl: `${codex.url}/token`, authFile } },
+  });
+  return { ...rig, codex };
+}
+
+test("TP-49 serves a user Ollama fallback after one Anthropic limit and sends to no later provider", async t => {
+  const rig = await startWithFallbacks(t);
+  const response = await rig.send(requestBody({ model: SOURCE }));
+  const text = await response.text();
+  assert.equal(response.status, 200, text);
+  assert.match(text, /local answer/);
+  assert.equal(rig.anthropic.requests.length, 1);
+  assert.equal(rig.chats().length, 1);
+  assert.deepEqual(rig.codex.requests, []);
+});
+
+for (const [label, code, proveOwner] of [
+  ["owner check", "owner_unverified", async () => err("owner_unverified" as const)],
+  ["chat", "unreachable", undefined],
+] as const) {
+  test(`TP-49 keeps the prompt local when the ${label} of an Ollama fallback fails`, async t => {
+    const rig = await startWithFallbacks(t, proveOwner === undefined ? {} : { proveOwner });
+    rig.setChat(req => req.socket.resetAndDestroy());
+    await expectError(await rig.send(requestBody({ model: SOURCE })), code);
+    assert.equal(rig.anthropic.requests.length, 1);
+    assert.equal(rig.chats().length, proveOwner === undefined ? 1 : 0);
+    assert.deepEqual(rig.codex.requests, []);
   });
 }
 
