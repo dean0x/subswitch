@@ -496,6 +496,65 @@ const misplacedCursorFixture = (file: string, source: string): boolean =>
 
 const CURSOR_MCP_ENTRY = "cursor-mcp.ts";
 const MODULE_LITERAL_IMPORT = /\b(?:from\s*|import\s*|(?:import|require|getBuiltinModule)\s*\(\s*)(["'`])([^"'`]+)\1/g;
+const SHARED_CLI_FILES = ["cli-binary.ts", "cli-process.ts"];
+const PROVIDER_SOURCE = /(?:^|\/)(?:cursor|agy)-[^/]+$/;
+const MODULE_REEXPORT = /\bexport\s+(?:type\s+)?(?:\*(?:\s+as\s+\w+)?|\{[^}]*\})\s+from\s*(["'])([^"']+)\1/g;
+const LOCAL_EXPORT = /^\s*export\s+(?:type\s+)?\{[^}]*\}\s*;?\s*$/gm;
+const STATIC_IMPORT = /^\s*import\s+(?:[^;"'`]*?\s+from\s*)?(["'])[^"']+\1\s*;?\s*$/gm;
+
+const sharedSourceFiles = (files: readonly string[]): string[] => {
+  for (const file of SHARED_CLI_FILES) assert.ok(files.includes(file), `Check the shared file ${file}`);
+  return files.filter((file) => /^acp-[^/]+\.ts$/.test(file) || SHARED_CLI_FILES.includes(file));
+};
+
+const localModules = (file: string, source: string, pattern = MODULE_LITERAL_IMPORT): string[] =>
+  [...source.matchAll(pattern)].flatMap(([, , specifier = ""]) => specifier.startsWith(".")
+    ? [join(dirname(file), specifier.replace(/\.js$/, ".ts"))] : []);
+
+const sharedImportViolations = (file: string, read: (name: string) => string): string[] =>
+  localModules(file, read(file)).flatMap((dependency) => {
+    if (PROVIDER_SOURCE.test(dependency)) return [dependency];
+    const source = read(dependency);
+    const onlyImportsAndExports = source.replace(STATIC_IMPORT, "").replace(LOCAL_EXPORT, "").trim() === "";
+    const forwarded = localModules(dependency, source, onlyImportsAndExports ? MODULE_LITERAL_IMPORT : MODULE_REEXPORT);
+    return forwarded.filter((name) => PROVIDER_SOURCE.test(name)).map((name) => `${dependency} -> ${name}`);
+  });
+
+it("shared ACP and CLI source do not load provider modules", () => {
+  const files = globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: SRC_DIR });
+  const sources = new Set(files);
+  for (const file of sharedSourceFiles(files)) {
+    assert.deepEqual(sharedImportViolations(file, (name) => sources.has(name) ? readSrc(name) : ""), [], file);
+  }
+});
+
+it("shared source control catches static, dynamic, type and re-export loads", () => {
+  for (const sample of ['import { x } from "./agy-x.js";', 'import "./agy-x.js";', 'import type { X } from "./agy-x.js";',
+    'const x = await import(`./agy-x.js`);', 'type X = typeof import("./agy-x.js");', 'export * from "./agy-x.js";',
+    'export type { X } from "./agy-x.js";', 'export * as provider from "./agy-x.js";']) {
+    assert.deepEqual(sharedImportViolations("acp-sample.ts", () => sample), ["agy-x.ts"], sample);
+  }
+  assert.deepEqual(sharedImportViolations("cli-binary.ts", () => 'import { x } from "node:path";'), []);
+});
+
+it("shared source control catches a provider module behind a neutral export", () => {
+  for (const entry of ['import { X } from "./pass.js";', 'export { X } from "./pass.js";']) {
+    for (const pass of ['export * from "./nested/../cursor-x.js";', 'export type { X } from "./cursor-x.js";',
+      'import { X } from "./cursor-x.js";\nexport { X };']) {
+      assert.deepEqual(sharedImportViolations("acp-sample.ts", (name) => name === "pass.ts" ? pass : entry),
+        ["pass.ts -> cursor-x.ts"], pass);
+    }
+  }
+});
+
+it("shared source control requires both CLI files and leaves other CLI source out", () => {
+  assert.deepEqual(sharedSourceFiles(["cli-binary.ts", "cli-process.ts", "cli-report.ts", "acp-next.ts"]),
+    ["cli-binary.ts", "cli-process.ts", "acp-next.ts"]);
+  for (const missing of SHARED_CLI_FILES) {
+    assert.throws(() => sharedSourceFiles(SHARED_CLI_FILES.filter((file) => file !== missing)), { message: `Check the shared file ${missing}` });
+  }
+});
+
 const CURSOR_MCP_ALLOWED = new Set(["node:fs", "node:fs/promises", "node:path", "./cursor-mcp.js"]);
 const CURSOR_RUNNER_MAKER = /\bcreateCursorRunner\b/;
 const cursorSourceViolations = (file: string, source: string): string[] => {

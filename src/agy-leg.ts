@@ -8,7 +8,7 @@ import type { AgyToolUse } from "./agy-history.js";
 import { AGY_FIXED_LIMITS } from "./agy-limits.js";
 import { object } from "./plain-object.js";
 import type { AgyMcp } from "./agy-mcp.js";
-import { isAgyBridgeName } from "./agy-rpc.js";
+import { isBridgeName } from "./acp-rpc.js";
 import type { AgyProcess, AgyRunner } from "./agy-runner.js";
 import { AgyUsageRecorder, type AgyUsage } from "./agy-usage.js";
 import type { AgyWorkspaces } from "./agy-workspace.js";
@@ -163,7 +163,7 @@ AgyConversationDeps["start"] => async (context) => {
     if (!removed.ok) options.logger.log("warn", AGY_EVENTS.controlsUnavailable);
   };
   const checked = await workspaces.check(workspace);
-  if (!checked.ok || !isAgyBridgeName(workspace.bridgeName) || !Number.isInteger(port) || port < 1 || port > 65_535) {
+  if (!checked.ok || !isBridgeName(workspace.bridgeName) || !Number.isInteger(port) || port < 1 || port > 65_535) {
     await remove();
     return err("controls_unavailable");
   }

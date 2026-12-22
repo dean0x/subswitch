@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { isAgyToolName } from "./agy-rpc.js";
+import { isToolName } from "./acp-rpc.js";
 import { object, type ObjectValue } from "./plain-object.js";
 
 export type AgyPrevention = "refused_by_agy" | "prevention_unknown";
@@ -57,7 +57,7 @@ export const agyBridgeTool = (call: ObjectValue | undefined, bridge: string): st
     const found = new Set([call?.args, call?.rawInput].filter((input) => input !== undefined).map((input) => wrappedTool(input, bridge)));
     tool = found.size === 1 ? [...found][0] : undefined;
   } else if (name?.startsWith(prefix) === true) tool = name.slice(prefix.length);
-  return tool !== undefined && isAgyToolName(tool) ? tool : undefined;
+  return tool !== undefined && isToolName(tool) ? tool : undefined;
 };
 
 // The text that agy puts before the reason of a hook that denies a call (recorded on agy 1.5.21 and OBSERVED on 1.6.2).

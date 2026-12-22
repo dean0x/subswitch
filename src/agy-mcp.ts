@@ -1,14 +1,16 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import type { AgyMcpServer } from "./agy-acp.js";
+import { isBridgeName, isRpcId, isToolName, parseRpc, rpcError, rpcResult,
+  type McpHttpServer as AgyMcpServer, type McpTool as AgyMcpTool, type McpToolResult as AgyMcpToolResult, type RpcId } from "./acp-rpc.js";
 import type { AgyErrorCode } from "./agy-errors.js";
 import { AGY_FIXED_LIMITS } from "./agy-limits.js";
-import { isAgyBridgeName, isAgyRpcId, isAgyToolName, parseAgyRpc, rpcError, rpcResult, type AgyRpcId } from "./agy-rpc.js";
 import type { AgyProcess } from "./agy-runner.js";
 import { object, type ObjectValue } from "./plain-object.js";
 import { drainRejectedUpload } from "./provider-transport.js";
 import { err, ok, type Result } from "./result.js";
 import { SUBSWITCH_VERSION } from "./version.js";
+
+export type { McpTool as AgyMcpTool, McpToolResult as AgyMcpToolResult } from "./acp-rpc.js";
 
 export const AGY_MCP_PATH = "/__subswitch/agy/mcp";
 const CAPABILITY = "x-subswitch-capability";
@@ -19,22 +21,11 @@ const BODY_TIMEOUT_MS = 10_000;
 const RESERVED_IDS_PER_HELD_CALL = 4;
 const TOKEN = /^[a-zA-Z0-9_-]{43}$/u;
 
-export interface AgyMcpTool {
-  readonly name: string;
-  readonly description?: string;
-  readonly inputSchema: ObjectValue;
-}
-
-export interface AgyMcpToolResult {
-  readonly content: readonly { readonly type: "text"; readonly text: string }[];
-  readonly isError?: boolean;
-}
-
 export interface AgyMcpCall {
   readonly name: string;
   readonly input: ObjectValue;
   readonly session: object;
-  readonly requestId: AgyRpcId;
+  readonly requestId: RpcId;
   readonly isOpen: () => boolean;
   readonly answer: (result: AgyMcpToolResult) => boolean;
 }
@@ -68,8 +59,8 @@ interface Binding {
   readonly capability: Buffer;
   readonly sessionOwner: object;
   readonly lifecycle: AbortController;
-  readonly held: Map<AgyRpcId, HeldPost>;
-  readonly reserved: Set<AgyRpcId>;
+  readonly held: Map<RpcId, HeldPost>;
+  readonly reserved: Set<RpcId>;
   open: number;
   session?: Buffer;
   turn?: AgyMcpTurn;
@@ -87,7 +78,7 @@ const answer = (res: ServerResponse, status: number, body?: object, headers: Rec
   res.writeHead(status);
   res.end(body === undefined ? undefined : JSON.stringify(body));
 };
-const refuse = (res: ServerResponse, status: number, id: AgyRpcId | null = null): void =>
+const refuse = (res: ServerResponse, status: number, id: RpcId | null = null): void =>
   answer(res, status, rpcError(id, -32600, "Subswitch refused this agy MCP request."));
 
 type ReadFailure = "large" | "timeout" | "revoked" | "closed";
@@ -125,7 +116,7 @@ const withinToolInputLimit = (input: ObjectValue): boolean => {
   catch { return false; }
 };
 
-const hold = async (binding: Binding, id: AgyRpcId, params: unknown, res: ServerResponse,
+const hold = async (binding: Binding, id: RpcId, params: unknown, res: ServerResponse,
   atHeaders: { readonly turn: AgyMcpTurn | undefined; readonly window: ReturnType<AgyMcpTurn["callWindow"]> | undefined },
 ): Promise<void> => {
   const turn = binding.owner.currentTurn();
@@ -134,7 +125,7 @@ const hold = async (binding: Binding, id: AgyRpcId, params: unknown, res: Server
   const input = object(data?.arguments);
   const session = binding.session;
   const decline = () => answer(res, 200, rpcResult(id, notice));
-  if (session === undefined || turn === undefined || turn !== atHeaders.turn || typeof name !== "string" || !isAgyToolName(name)
+  if (session === undefined || turn === undefined || turn !== atHeaders.turn || typeof name !== "string" || !isToolName(name)
     || !turn.tools.some((tool) => tool.name === name) || input === undefined || !withinToolInputLimit(input)) {
     decline();
     return;
@@ -209,7 +200,7 @@ export const createAgyMcp = () => {
     bind: (owner: Owner): Result<{ readonly server: AgyMcpServer; readonly revoke: () => void }, "process_cap" | "controls_unavailable" | "relay_shutting_down"> => {
       if (closed) return err("relay_shutting_down");
       if (bindings.size >= MAX_BINDINGS) return err("process_cap");
-      if (!isAgyBridgeName(owner.bridgeName) || !Number.isInteger(owner.port) || owner.port < 1 || owner.port > 65535
+      if (!isBridgeName(owner.bridgeName) || !Number.isInteger(owner.port) || owner.port < 1 || owner.port > 65535
         || [...bindings].some((binding) => binding.owner.process.exited === owner.process.exited
           || binding.owner.conversationId === owner.conversationId)) {
         return err("controls_unavailable");
@@ -268,10 +259,10 @@ export const createAgyMcp = () => {
         }
         if (res.destroyed) return;
         if (binding.lifecycle.signal.aborted) { refuse(res, 404); return; }
-        const frame = parseAgyRpc(body.value);
+        const frame = parseRpc(body.value);
         const method = frame?.method;
         const id = frame?.id;
-        if (typeof method !== "string" || (id !== undefined && !isAgyRpcId(id))) { refuse(res, 400); return; }
+        if (typeof method !== "string" || (id !== undefined && !isRpcId(id))) { refuse(res, 400); return; }
         if (session === undefined) {
           if (method !== "initialize" || id === undefined || binding.session !== undefined) { refuse(res, 400, id); return; }
           const params = object(frame?.params);
@@ -287,7 +278,7 @@ export const createAgyMcp = () => {
         if (method === "initialize") { refuse(res, 400, id); return; }
         if (id === undefined) {
           const cancelled = object(frame?.params)?.requestId;
-          if (method === "notifications/cancelled" && turn === binding.turn && isAgyRpcId(cancelled)) {
+          if (method === "notifications/cancelled" && turn === binding.turn && isRpcId(cancelled)) {
             const post = binding.held.get(cancelled);
             if (post?.settleLost()) post.notifyLost();
           }
@@ -297,7 +288,7 @@ export const createAgyMcp = () => {
         if (method === "tools/call") { await hold(binding, id, frame?.params, res, atHeaders); return; }
         if (method === "tools/list") {
           const tools = binding.owner.currentTurn()?.tools ?? [];
-          if (tools.some(({ name }) => !isAgyToolName(name))) { refuse(res, 400, id); return; }
+          if (tools.some(({ name }) => !isToolName(name))) { refuse(res, 400, id); return; }
           answer(res, 200, rpcResult(id, { tools }));
           return;
         }

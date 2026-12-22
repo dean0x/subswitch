@@ -1,11 +1,13 @@
 import { agyBridgeTool } from "./agy-controls.js";
 import { agyModelUnavailable, type AgyErrorCode } from "./agy-errors.js";
 import { AGY_FIXED_LIMITS } from "./agy-limits.js";
-import { isAgyBridgeName, isAgyRpcId, parseAgyRpc, rpcError, rpcResult, type AgyRpcId } from "./agy-rpc.js";
+import { isBridgeName, isRpcId, parseRpc, rpcError, rpcResult, type McpHttpServer as AgyMcpServer, type RpcId } from "./acp-rpc.js";
 import type { AgyProcess } from "./agy-runner.js";
 import { object, type ObjectValue } from "./plain-object.js";
 import { err, ok, type Result } from "./result.js";
 import { SUBSWITCH_VERSION } from "./version.js";
+
+export type { McpHttpServer as AgyMcpServer } from "./acp-rpc.js";
 
 const PROTOCOL_VERSION = 1;
 // AuthRequired in the ACP protocol schema. Do not infer sign-in state from error text.
@@ -19,13 +21,6 @@ const MAX_PERMISSION_OPTIONS = 32;
 const MAX_PENDING = 1;
 const MAX_INPUT_QUEUE_BYTES = 32 * 1024 * 1024;
 const STOP_REASONS = ["end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"] as const;
-
-export interface AgyMcpServer {
-  readonly type: "http";
-  readonly name: string;
-  readonly url: string;
-  readonly headers: readonly { readonly name: string; readonly value: string }[];
-}
 
 type AgyPromptReply = { readonly stopReason: typeof STOP_REASONS[number]; readonly usage?: ObjectValue };
 type AcpResult<T> = Result<T, AgyErrorCode>;
@@ -140,7 +135,7 @@ export const createAgyAcp = (child: AgyProcess, deps: {
     child.stdin.write(wire, (error) => { if (error) fail(refusal ?? "process_exited"); });
     return true;
   };
-  const answerClient = (id: AgyRpcId, method: string, params: unknown): void => {
+  const answerClient = (id: RpcId, method: string, params: unknown): void => {
     if (method !== "session/request_permission") {
       write(rpcError(id, -32601, "Method not found"));
       return;
@@ -184,7 +179,7 @@ export const createAgyAcp = (child: AgyProcess, deps: {
   const receive = (frame: ObjectValue | undefined): void => {
     if (!frame) { fail("acp_protocol"); return; }
     if (typeof frame.method === "string") {
-      if (isAgyRpcId(frame.id)) answerClient(frame.id, frame.method, frame.params);
+      if (isRpcId(frame.id)) answerClient(frame.id, frame.method, frame.params);
       else if (Object.hasOwn(frame, "id")) fail("acp_protocol");
       else if (frame.method === "session/update") receiveUpdate(object(frame.params));
       return;
@@ -211,7 +206,7 @@ export const createAgyAcp = (child: AgyProcess, deps: {
       chunk.copy(line, lineLength, start, end);
       lineLength += end - start;
       if (newline === -1) return;
-      const frame = parseAgyRpc(line.subarray(0, lineLength));
+      const frame = parseRpc(line.subarray(0, lineLength));
       lineLength = 0;
       start = newline + 1;
       receive(frame);
@@ -251,7 +246,7 @@ export const createAgyAcp = (child: AgyProcess, deps: {
       readonly cwd: string; readonly server: AgyMcpServer; readonly model: string; readonly timeoutMs: number;
     }): Promise<AcpResult<void>> => {
       if (started) return err("conversation_busy");
-      if (server.name !== deps.bridgeName || !isAgyBridgeName(server.name)) return err("controls_unavailable");
+      if (server.name !== deps.bridgeName || !isBridgeName(server.name)) return err("controls_unavailable");
       started = true;
       model = wanted;
       const deadline = performance.now() + timeoutMs;

@@ -1,5 +1,5 @@
-import { z } from "zod";
-import { AnthropicRequestSchema, type AnthropicRequest, type AnthropicTool } from "./anthropic-wire-types.js";
+import { acpRequestSchema, unsupportedMedia } from "./acp-history.js";
+import type { AnthropicRequest, AnthropicTool } from "./anthropic-wire-types.js";
 import { estimateTokens } from "./codex-request.js";
 import type { CursorProviderConfig } from "./config.js";
 import { CURSOR_MAX_PROMPT_ECHO_BYTES } from "./cursor-contract.js";
@@ -15,15 +15,8 @@ const paidOnlyFamilies = new Set(CURSOR_FAMILIES
   .filter((version) => !CURSOR_FAMILY_WINNERS.has(version.family) && cursorBillingState(version) === "paid-only")
   .map(({ family }) => family));
 
-// Project only fields used by Cursor. Effort selects a declared CLI ID.
-export const cursorRequestSchema = AnthropicRequestSchema.pick({
-  model: true, messages: true, system: true, tools: true, stream: true,
-}).strip().extend({
-  max_tokens: z.int().positive(),
-  tool_choice: z.object({ type: z.enum(["tool", "any", "none", "auto"]) }).optional(),
-  stop_sequences: z.unknown().optional(),
-  output_config: z.object({ effort: z.unknown().optional() }).optional(),
-});
+export { acpRequestSchema as cursorRequestSchema, unsupportedMedia } from "./acp-history.js";
+
 export type CursorLegLimits = Pick<CursorProviderConfig, "allowPaidModels" | "maxRunOutputTokens">;
 
 export interface PreparedCursorRequest extends Pick<ToolSearch<AnthropicTool>, "found" | "listed"> {
@@ -41,33 +34,11 @@ interface CursorPrompt {
   readonly byteLength: number;
 }
 
-const mediaKind = (block: unknown): "image" | "document" | undefined => {
-  if (typeof block !== "object" || block === null || !("type" in block)) return undefined;
-  return block.type === "image" || block.type === "document" ? block.type : undefined;
-};
-
-export const unsupportedMedia = (messages: PreparedCursorRequest["messages"]) => {
-  // The relay caps the buffered body before it passes parsed messages to this function.
-  for (const { role, content } of messages) {
-    if (typeof content === "string") continue;
-    for (const block of content) {
-      const media = role === "user" ? mediaKind(block) : undefined;
-      if (media !== undefined) return media;
-      if (block["type"] !== "tool_result" || !Array.isArray(block["content"])) continue;
-      for (const child of block["content"]) {
-        const nestedMedia = mediaKind(child);
-        if (nestedMedia !== undefined) return nestedMedia;
-      }
-    }
-  }
-  return undefined;
-};
-
 /** Map a resolved version or exact pin to its final CLI ID before the billing check. */
 export const prepareCursorRequest = (
   parsedBody: unknown, canonicalModel: string, limits: CursorLegLimits, catalog: CursorModelLookups = cursorModelLookups,
 ): Result<PreparedCursorRequest, CursorReply> => {
-  const parsed = cursorRequestSchema.safeParse(parsedBody);
+  const parsed = acpRequestSchema.safeParse(parsedBody);
   if (!parsed.success) return err(CURSOR_ERRORS.invalid_request);
   const { data } = parsed;
   const version = catalog.version(canonicalModel);
