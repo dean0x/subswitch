@@ -25,6 +25,8 @@ const liveFileFs: BinaryTrustFs = {
 
 const resolveTrustedNode = (nodePath: string, fs: BinaryTrustFs) =>
   resolveTrustedExecutable(nodePath, fs, { allowHomebrewCellar: true });
+const resolveTrustedEntry = (entryPath: string, fs: BinaryTrustFs) =>
+  resolveTrustedFile(entryPath, fs, { allowHomebrewLib: true });
 
 const OWNER_RECORD = "acp-owner";
 const PENDING = "pending\n";
@@ -290,11 +292,11 @@ export const prepareAgyWorkspaces = async (
   const nodePath = options.nodePath ?? process.execPath;
   const entryPath = options.entryPath ?? ENTRY;
   const node = resolveTrustedNode(nodePath, fs);
-  const entry = resolveTrustedFile(entryPath, fs);
+  const entry = resolveTrustedEntry(entryPath, fs);
   if (!node.ok || !entry.ok || !safeArg(node.value) || !safeArg(entry.value)) return refuse("hook_path_unsafe");
   const hookFilesTrusted = (): boolean => {
     const currentNode = resolveTrustedNode(nodePath, fs);
-    const currentEntry = resolveTrustedFile(entryPath, fs);
+    const currentEntry = resolveTrustedEntry(entryPath, fs);
     return currentNode.ok && currentNode.value === node.value && currentEntry.ok && currentEntry.value === entry.value;
   };
   let state: string;

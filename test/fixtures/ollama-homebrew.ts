@@ -1,29 +1,60 @@
-import { normalize } from "node:path";
+import { dirname, normalize } from "node:path";
 import type { AppBundleTrustFs } from "../../src/binary-trust.js";
 
-const root = "/opt/homebrew";
-const link = `${root}/bin/ollama`;
-const target = "../Cellar/ollama/0.40.23/bin/ollama";
-const executable = normalize(`${root}/bin/${target}`);
-const shared = new Set([`${root}/bin`, `${root}/Cellar`]);
-const dirs = new Set(["/", "/opt", root, ...shared, `${root}/Cellar/ollama`,
-  `${root}/Cellar/ollama/0.40.23`, `${root}/Cellar/ollama/0.40.23/bin`]);
+type Prefix = "/opt/homebrew" | "/usr/local";
+type Entry = Readonly<{ kind: "file" | "directory" | "link"; uid: number; gid: number; mode: number; target?: string }>;
 
-export function homebrewOllama(lookups: string[] = []): AppBundleTrustFs {
+const VERSION = "0.40.23";
+const folder: Entry = { kind: "directory", uid: 501, gid: 80, mode: 0o40755 };
+const sharedFolder: Entry = { ...folder, mode: 0o40775 };
+const rootFolder: Entry = { ...folder, uid: 0, gid: 0 };
+const file: Entry = { ...folder, kind: "file", mode: 0o100555 };
+const link = (target: string): Entry => ({ ...folder, kind: "link", mode: 0o120755, target });
+
+/** The paths of the Homebrew formula: a link in `bin`, a link in the keg, and the program in `libexec`. */
+export const homebrewPaths = (prefix: Prefix = "/opt/homebrew") => {
+  const formula = `${prefix}/Cellar/ollama`;
+  const keg = `${formula}/${VERSION}`;
+  return { bin: `${prefix}/bin`, link: `${prefix}/bin/ollama`, cellar: `${prefix}/Cellar`, formula, keg,
+    kegBin: `${keg}/bin`, kegLink: `${keg}/bin/ollama`, libexec: `${keg}/libexec`, program: `${keg}/libexec/ollama` };
+};
+
+export const homebrewEntries = { folder, sharedFolder, file, link };
+
+export function homebrewOllama(
+  lookups: string[] = [], overrides: Readonly<Record<string, Partial<Entry>>> = {}, prefix: Prefix = "/opt/homebrew",
+): AppBundleTrustFs {
+  const paths = homebrewPaths(prefix);
+  const standard: Readonly<Record<string, Entry>> = {
+    "/": rootFolder, [dirname(prefix)]: rootFolder, [prefix]: folder,
+    [paths.bin]: sharedFolder, [paths.cellar]: sharedFolder, [paths.formula]: folder, [paths.keg]: folder,
+    [paths.kegBin]: folder, [paths.libexec]: folder, [paths.program]: file,
+    [paths.link]: link(`../Cellar/ollama/${VERSION}/bin/ollama`), [paths.kegLink]: link("../libexec/ollama"),
+  };
+  const find = (path: string): Entry => {
+    const key = normalize(path);
+    const change = overrides[key];
+    const base = standard[key] ?? (change === undefined ? undefined : file);
+    if (base === undefined) throw Object.assign(new Error(`No fixture path: ${key}`), { code: "ENOENT" });
+    return { ...base, ...change };
+  };
   return {
     platform: "darwin", uid: 501,
     realpath(path) {
       lookups.push(path);
-      if (path === link) return executable;
-      if (normalize(path) === executable) return executable;
-      throw Object.assign(new Error("No fixture path"), { code: "ENOENT" });
+      let entry = normalize(path);
+      for (let hop = 0; hop < 8; hop++) {
+        const { kind, target } = find(entry);
+        if (kind !== "link" || target === undefined) return entry;
+        entry = normalize(target.startsWith("/") ? target : `${dirname(entry)}/${target}`);
+      }
+      throw new Error("Too many fixture links");
     },
     lstat(path) {
-      const entry = normalize(path);
-      return { uid: entry === "/" || entry === "/opt" ? 0 : 501, gid: 80,
-        mode: shared.has(entry) ? 0o775 : 0o755,
-        isFile: () => entry === executable, isDirectory: () => dirs.has(entry), isSymbolicLink: () => entry === link };
+      const { kind, uid, gid, mode } = find(path);
+      return { uid, gid, mode, isFile: () => kind === "file", isDirectory: () => kind === "directory", isSymbolicLink: () => kind === "link" };
     },
-    checkExecutable: () => {}, readlink: () => target, readBundleExecutable: () => undefined,
+    checkExecutable: () => {}, readBundleExecutable: () => undefined,
+    readlink: (path) => find(path).target ?? (() => { throw new Error(`No fixture link: ${path}`); })(),
   };
 }

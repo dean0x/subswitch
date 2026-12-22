@@ -1146,8 +1146,10 @@ For the login service, use the [service restart command](#macos-login-service).
 **Requirements.** Install [Ollama](https://ollama.com/download) yourself on macOS or Linux.
 Subswitch supports Ollama versions `0.40.23`, `0.40.24`, and `0.40.25`.
 To let Subswitch start Ollama, use a trusted `/Applications/Ollama.app` on macOS,
-or a trusted `ollama` executable at `/usr/local/bin/ollama`. Subswitch does not search `PATH`.
-Subswitch does not start an Ollama from Homebrew on Apple silicon; start it yourself, then the route works.
+a trusted `ollama` executable at `/usr/local/bin/ollama`, or the Homebrew formula `ollama` on macOS.
+Homebrew must use its standard location, `/opt/homebrew` or `/usr/local`, with its standard folder permissions.
+Another admin user of the same Mac can replace a Homebrew program. See [Homebrew programs](SECURITY.md#homebrew-programs).
+Subswitch does not search `PATH`.
 Use a local model with tool support, a verified runner, and at least 32,768 tokens of context.
 Subswitch never installs or updates Ollama and never pulls a model.
 
@@ -1276,7 +1278,7 @@ See [Model redirect](#model-redirect) for the effects on existing rules.
 ## agy (per-turn route)
 
 The `agy:` route uses your own unmodified Antigravity CLI from Claude Code. It does not support the Codex client.
-The route is off by default. The live check with a real `agy` sign-in has not run. Treat the route as experimental until that check passes.
+The route is off by default. The live check with a real `agy` sign-in has not passed yet. Treat the route as experimental until that check passes.
 
 1. Sign in to `agy` with the Antigravity CLI.
 2. Run `subswitch login agy` and accept the terms notice.
@@ -1286,8 +1288,10 @@ Login checks the installed executable and version, then updates the Subswitch co
 Use a supported native install of `agy` 1.6.1 or later. Subswitch does not start unverified layouts.
 Run `subswitch doctor` with the same Node install as the relay.
 If it reports `hook_path_unsafe`, check the paths to Node, Subswitch and the private state folder.
-Spaces in these paths can prevent startup. Node from Homebrew works.
-The route does not start if Subswitch itself is in the global npm folder of Homebrew, such as `/opt/homebrew/lib/node_modules`.
+Spaces in these paths can prevent startup.
+Node from Homebrew works, and so does Subswitch in the global npm folder of Homebrew, such as `/opt/homebrew/lib/node_modules`.
+Homebrew must have its standard location and folder permissions.
+Another admin user of the same Mac can replace these programs. See [Homebrew programs](SECURITY.md#homebrew-programs).
 If `agy` reports the ACP sign-in error during a turn, the route returns `agy_not_signed_in`.
 If `agy` reports the failure in another form, the route can return `agy_error` instead.
 To turn the route off, remove `providers.agy` from your Subswitch config or set its `enabled` field to `false`.
