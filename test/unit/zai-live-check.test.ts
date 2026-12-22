@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { it, type TestContext } from "node:test";
 import { URL as NodeURL } from "node:url";
 import pkg from "../../package.json" with { type: "json" };
-import { cancelStream, capTransport, continuationMatches, exerciseDry, hasCompleteTextStream, LIVE_PHRASE, main, simulatedWire } from "../../e2e/gates/zai-live-check.js";
+import { cancelStream, capTransport, continuationMatches, exerciseDry, hasCompleteTextStream, LIVE_PHRASE, main, simulatedWire, TOOL_SEARCH_REQUEST } from "../../e2e/gates/zai-live-check.js";
 import { messageFrames, nativeEvents } from "../fixtures/native-messages.js";
 import { SUBSWITCH_VERSION } from "../../src/version.js";
 
@@ -104,12 +104,26 @@ it("sends only plain forms to Z.ai in the tool search case", async t => {
   const { tools, messages, max_tokens } = sent[0] as { tools: { name: string }[]; messages: { role: string; content: unknown }[]; max_tokens: number };
   assert.deepEqual(tools.map(tool => tool.name), ["ToolSearch", "read_fixture"]);
   assert.deepEqual(messages.map(({ role }) => role), ["user", "assistant", "user"]);
+  assert.deepEqual(messages[0]?.content, [
+    { type: "text", text: "This is the context of the session." },
+    { type: "text", text: "Find the tool read_fixture. Do not call it. Then reply with the word ready." },
+    { type: "text", text: "<system-reminder>\nThis is a note.\n</system-reminder>" },
+  ]);
   assert.deepEqual(messages.at(-1)?.content, [
     { type: "tool_result", tool_use_id: "toolu_search", content: [{ type: "text", text: "Tool found: read_fixture" }] },
     { type: "text", text: "<system-reminder>\nThe search is complete.\n</system-reminder>" },
   ]);
   assert.doesNotMatch(JSON.stringify(sent), /tool_reference|defer_loading|DeferredToolPlaceholder|"role":"system"/);
   assert.equal(max_tokens, 256);
+});
+
+it("gives the relay the client forms that Z.ai does not get", () => {
+  const { metadata, thinking, tools, messages } = TOOL_SEARCH_REQUEST;
+  assert.deepEqual(metadata, { user_id: "fixture-client" });
+  assert.deepEqual(thinking, { type: "adaptive", display: "updates" });
+  assert.deepEqual(tools.filter(tool => "defer_loading" in tool).map(tool => tool.name), ["other_fixture", "read_fixture", "DeferredToolPlaceholder"]);
+  assert.deepEqual(messages.map(({ role }) => role), ["user", "system", "assistant", "user", "system"]);
+  assert.match(JSON.stringify(messages), /"type":"tool_reference","tool_name":"read_fixture"/);
 });
 
 it("sends the other fields of a Claude Code request in the tool search case only", async t => {
@@ -122,6 +136,7 @@ it("sends the other fields of a Claude Code request in the tool search case only
     context_management: { edits: [{ type: "clear_thinking_20251015", keep: "all" }] },
   });
   assert.equal(simple.length, 8);
+  assert.deepEqual(simple.flatMap(body => body["output_config"] ?? []), [{ effort: "low" }]);
   for (const body of simple) {
     for (const field of ["system", "thinking", "context_management"]) assert.equal(Object.hasOwn(body, field), false);
   }

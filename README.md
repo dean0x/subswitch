@@ -1134,7 +1134,7 @@ From a source checkout, run `npm run probe:zai -- --dry-run --evidence-root "$ev
 The dry run makes no provider calls. To check the protocol with your own plan key, use `--live` instead of `--dry-run`.
 Live mode refuses CI and requires a terminal and consent to the limits.
 It sends at most seven requests with up to 256 output tokens each, with no retries.
-The last request has the fields that Claude Code sends, and it continues a conversation after a tool search. The other requests are simple.
+The last request to the relay has the fields that Claude Code sends, and it continues a conversation after a tool search. The other requests are simple.
 If Z.ai refuses the last request, the report shows the HTTP status and an error class. The class `max_tokens` means that Z.ai accepted the request, but the reply is not complete.
 The check uses its own config and client folder. It tests the Messages protocol, not a native Claude Code session.
 
