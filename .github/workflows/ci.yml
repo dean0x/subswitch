@@ -17,6 +17,7 @@ jobs:
   check:
     name: ${{ matrix.check_name }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 13
     strategy:
       fail-fast: false
       matrix:
