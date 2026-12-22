@@ -179,7 +179,8 @@ const createCodexProvider = (config: Config, logger: Logger, auth: ProviderAuth<
  * The deps of each provider that reads a store, starts a program or reads the environment.
  * A new provider must state its deps. Providers with no dependencies have no entry.
  * The integration test harness uses absent auth files for Codex and Claude by default.
- * The default test fakes refuse Together and Kimi store calls and Cursor starts.
+ * The default test fakes refuse sign-in store calls and starts of local providers.
+ * They also refuse connections to Ollama.
  */
 type ApiKeyLegDeps =
   | { readonly transport: "live"; readonly reader: ApiKeyReaderDeps; readonly fetch?: typeof fetch }
