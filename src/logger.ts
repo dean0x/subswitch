@@ -46,7 +46,7 @@ export interface LogFields {
   readonly target?: AuthFallbackLogTarget;
   /** One-based position in the config file. */
   readonly entry?: number;
-  readonly reason?: "parse" | "schema" | "size" | "host" | "read" |
+  readonly reason?: "parse" | "schema" | "size" | "host" | "read" | "ollama_alias" |
     "upstream_auth" |
     "unknown_model" | "not_claude" | "provider_off" | "local_provider" | "history_thinking";
   /** Trigger list from the built rule; never request content. */

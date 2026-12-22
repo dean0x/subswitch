@@ -4,6 +4,7 @@
 import { MODEL_REGISTRY, isReservedAnthropicName, type RoutingTable, type ModelEntry, type ProviderId, resolveModel } from "./models.js";
 import { cursorBilling, cursorBillingState, cursorDefaultId } from "./cursor-models.js";
 import { isRemovedProvider } from "./config.js";
+import { ollamaModelNameKind } from "./ollama-models.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -35,6 +36,7 @@ interface AgentFindingBase {
 export type AgentFinding =
   /** Not a known id, alias, or family in the routing table. */
   | (AgentFindingBase & { readonly kind: "unresolvable"; readonly severity: "fail" })
+  | (AgentFindingBase & { readonly kind: "invalid_ollama_qualifier"; readonly severity: "fail" })
   /** Names a removed route. The relay refuses the request locally. */
   | (AgentFindingBase & { readonly kind: "provider_removed"; readonly severity: "fail" })
   /** Family name claimed by multiple providers — must qualify with provider:name. */
@@ -216,6 +218,10 @@ export const checkAgentModels = (
   for (const { path, text } of files) {
     const model = parseFrontmatterModel(text);
     if (model === undefined) continue;
+    if (ollamaModelNameKind(model) === "near_miss") {
+      findings.push({ file: path, model, kind: "invalid_ollama_qualifier", severity: "fail" });
+      continue;
+    }
 
     // Skip Anthropic-leg names — they are valid and route to Anthropic, not Codex.
     // Without this skip doctor would fail on every repo that has Claude subagents.

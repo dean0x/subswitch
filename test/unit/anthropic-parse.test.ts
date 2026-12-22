@@ -56,6 +56,12 @@ describe("Ollama guard prefix", () => {
     assert.equal(hasOllamaModelLiteral(body), true);
   });
 
+  it("finds an inexact qualifier at the byte limit without a closing quote", () => {
+    const start = '{"model":"   OlLaMa:';
+    const body = Buffer.from(`${" ".repeat(8192 - start.length)}${start}fixture"}`);
+    assert.equal(hasOllamaModelLiteral(body), true);
+  });
+
   it("TP-43: does not count a literal split at byte 8192", () => {
     const body = bodyAtEdge(1);
     assert.equal(sniffLeadingModel(body), undefined);

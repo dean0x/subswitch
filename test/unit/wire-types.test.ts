@@ -20,6 +20,11 @@ describe("ModelPeekSchema", () => {
     assert.deepEqual(ModelPeekSchema.safeParse({ model }).data, { model });
   });
 
+  it("keeps a long inexact Ollama name for local refusal", () => {
+    const model = `  OlLaMa:${"x".repeat(200)}`;
+    assert.deepEqual(ModelPeekSchema.safeParse({ model }).data, { model });
+  });
+
   it("accepts a model string exactly 200 characters long", () => {
     const maxModel = "x".repeat(200);
     const result = ModelPeekSchema.safeParse({ model: maxModel });

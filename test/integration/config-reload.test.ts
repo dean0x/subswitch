@@ -144,6 +144,31 @@ const cursorBinaryMissing = `Subswitch could not find a usable Cursor CLI binary
 const cursorStateFolder = `Subswitch could not use a private Cursor state folder. ${cursorRetry}`;
 const cursorStartTimeout = `Subswitch timed out while it prepared Cursor. ${cursorRetry}`;
 
+test("rejects a project alias to Ollama at reload and reports the correction in doctor", async t => {
+  const anthropic = await startFakeUpstream((_req, res) => res.end("Anthropic fixture"));
+  const codex = await startFakeUpstream((_req, res) => res.end("Codex fixture"));
+  t.after(() => Promise.all([anthropic.close(), codex.close()]));
+  const files = await configFiles(t, true);
+  const initial = { anthropic: { baseUrl: anthropic.url }, providers: {
+    ollama: { enabled: false }, codex: { baseUrl: codex.url },
+  } };
+  await files.write(initial);
+  const relay = await watched(t, files.source);
+  const aliases = { providers: { codex: { aliases: { worker: "ollama:fixture" } } } };
+  await files.write(aliases, files.project);
+  relay.nextGate();
+  await expectError(await post(relay.url, "ollama:fixture"), 400, "Ollama is not turned on.");
+  assert.deepEqual(relay.events(), [rejected("ollama_alias")]);
+  assert.deepEqual([anthropic.requests.length, codex.requests.length], [0, 0]);
+
+  const folders = await cliChildFolders();
+  t.after(() => rm(folders.home, { recursive: true, force: true }));
+  await writeFile(folders.configFile, JSON.stringify(aliases));
+  const doctor = await runCliChild(folders, ["doctor"], { offlineDarwin: true });
+  assert.equal(doctor.code, 1);
+  assert.match(doctor.stderr, /worker.*Use a modelRedirects rule or put the ollama: name on the model: line\./);
+});
+
 test("keeps user alias providers at start and after a project edit", async t => {
   const files = await configFiles(t, true);
   await files.write({ providers: { kimi: { aliases: { worker: "k3.1-pro" } },

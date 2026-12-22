@@ -12,6 +12,8 @@ import {
 import { claudeModel, displayModelName, validClaudeAlias } from "./claude-models.js";
 import { isCursorModelId } from "./cursor-models.js";
 import { parseOllamaAddress } from "./ollama-address.js";
+import { OLLAMA_ERRORS } from "./ollama-errors.js";
+import { ollamaModelNameKind } from "./ollama-models.js";
 import { AccessProfilesSchema, RoutesSchema, validateExplicitConfig } from "./routing/routing-config.js";
 import type { AccessProfile, RoutePolicy } from "./routing/routing-types.js";
 import { objectMembers } from "./json-members.js";
@@ -177,14 +179,28 @@ const AnthropicSchema = z
   })
   .prefault({});
 
+const ollamaAliasIssue = (alias: string, target: unknown): string | undefined => {
+  const targetKind = typeof target === "string" ? ollamaModelNameKind(target) : undefined;
+  if (ollamaModelNameKind(alias) === "near_miss" || targetKind === "near_miss") return OLLAMA_ERRORS.invalid_qualifier.text;
+  if (targetKind === "exact") return "An alias cannot target an ollama: model. Use a modelRedirects rule or put the ollama: name on the model: line.";
+  return undefined;
+};
+
+const AliasRecordSchema = z.record(z.string().min(1).max(200), z.string().min(1).max(200))
+  .superRefine((aliases, ctx) => {
+    for (const [alias, target] of Object.entries(aliases)) {
+      const message = ollamaAliasIssue(alias, target);
+      if (message !== undefined) ctx.addIssue({ code: "custom", path: [alias], message });
+    }
+  });
+
 // Both sides are bounded to 200 chars: an alias target flows into the outbound request
 // body and the `route` log field, so an unbounded one would be a config-side hole in the
 // request-side limits. Those limits are: ModelPeekSchema caps a plain `model` at 200
 // chars. Qualifiers that need local refusal reach the resolver at any length.
 // The server clears `model` for an invalid qualified name before it logs.
 // The logger strips control characters from each value.
-const AliasesSchema = z
-  .record(z.string().min(1).max(200), z.string().min(1).max(200))
+const AliasesSchema = AliasRecordSchema
   .refine((aliases) => !Object.keys(aliases).some(isReservedAnthropicName), {
     message:
       "alias keys matching 'claude-*' or Claude Code model names (sonnet, opus, haiku, fable, best, inherit) are rejected — they would silently misroute Anthropic traffic to Codex",
@@ -198,7 +214,9 @@ const AliasesSchema = z
 export const MAX_MODEL_REDIRECTS = 16;
 export const ModelRedirectKeySchema = z.string().regex(/^[a-z0-9][a-z0-9._[\]-]{0,127}$/);
 export const ModelRedirectSourceSchema = ModelRedirectKeySchema.refine(isReservedAnthropicName);
-export const ModelRedirectTargetSchema = z.string().min(1).max(200).regex(/^[A-Za-z0-9][A-Za-z0-9._/:-]*$/);
+export const ModelRedirectTargetSchema = z.string().min(1).max(200)
+  .refine(name => ollamaModelNameKind(name) !== "near_miss", { message: OLLAMA_ERRORS.invalid_qualifier.text })
+  .regex(/^[A-Za-z0-9][A-Za-z0-9._/:-]*$/);
 export const ClaudeCatalogIdSchema = z.string().refine(id => claudeModel(id) !== undefined, { message: "must be a Claude catalog id" });
 
 export const MAX_MODEL_FALLBACKS = 3;
@@ -620,7 +638,7 @@ const ClaudeProviderSchema = z.strictObject({
   oauthTokenUrl: z.url().refine(requireHttpsOrLoopback, { message: HTTPS_REQUIRED_MESSAGE }).default("https://platform.claude.com/v1/oauth/token"),
   configDir: z.string().min(1).optional(),
   authFile: z.string().min(1).optional(),
-  aliases: z.record(z.string().min(1).max(200), z.string().min(1).max(200)).refine(value =>
+  aliases: AliasRecordSchema.refine(value =>
     Object.entries(value).every(([key, target]) => validClaudeAlias(key, target)),
   { message: "Claude aliases must target claude-* IDs and must not claim OpenAI model names" }).default({}),
   allowInsecureBaseUrl: z.boolean().default(false),
@@ -1405,7 +1423,7 @@ export function readBoundedRegularFile(
   }
 }
 
-export type LoadConfigReason = "parse" | "schema" | BoundedFileReadError["reason"];
+export type LoadConfigReason = "parse" | "schema" | "ollama_alias" | BoundedFileReadError["reason"];
 export type LoadConfigError = Extract<ProxyError, { kind: "translate" }> & { readonly reason: LoadConfigReason };
 
 export interface LoadConfigOptions {
@@ -1557,6 +1575,26 @@ const ownObject = (record: Record<string, unknown> | undefined, key: string): Re
   const value = ownValue(record, key);
   return isPlainObject(value) ? value : undefined;
 };
+
+/** Check each source before project filtering or an overlay can hide an invalid alias. */
+function ollamaConfigAliasError(raw: unknown, path: string): LoadConfigError | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const providers = ownObject(raw, "providers");
+  const blocks = [
+    ...PROVIDER_IDS.map(id => ({ label: `providers.${id}`, value: ownObject(providers, id) })),
+    { label: "codexIngress.claude", value: ownObject(ownObject(raw, "codexIngress"), "claude") },
+  ];
+  for (const { label, value } of blocks) {
+    const aliases = ownObject(value, "aliases");
+    if (aliases === undefined) continue;
+    for (const [alias, target] of Object.entries(aliases)) {
+      const message = ollamaAliasIssue(alias, target);
+      if (message !== undefined) return { kind: "translate", reason: "ollama_alias",
+        message: `invalid config at ${path}: ${label}.aliases ${JSON.stringify(alias.slice(0, 200))}. ${message}` };
+    }
+  }
+  return undefined;
+}
 
 function validUserAliases(raw: unknown): Readonly<Record<string, string>> {
   const parsed = AliasesSchema.safeParse(raw);
@@ -1776,6 +1814,9 @@ export const loadConfigCandidate = (options: LoadConfigOptions = {}): Result<Loa
     }
   }
 
+  const aliasError = ollamaConfigAliasError(raw, resolvedPath);
+  if (aliasError !== undefined) return err(aliasError);
+
   if (isProject && isPlainObject(raw)) {
     const project = raw;
     const matched = PROJECT_REFUSED_KEYS.filter(path => hasOwnPath(project, path));
@@ -1810,6 +1851,8 @@ export const loadConfigCandidate = (options: LoadConfigOptions = {}): Result<Loa
       try { global = JSON.parse(globalFile.value); }
       catch { return err({ kind: "translate", reason: "parse", message: `malformed JSON in ${globalPath} — fix or delete the file` }); }
       if (!isPlainObject(global)) return err({ kind: "translate", reason: "parse", message: `configuration at ${globalPath} must be a JSON object` });
+      const userAliasError = ollamaConfigAliasError(global, globalPath);
+      if (userAliasError !== undefined) return err(userAliasError);
       sources.unshift({ path: globalPath, raw: global });
       user = global;
       loadedGlobal = globalPath;

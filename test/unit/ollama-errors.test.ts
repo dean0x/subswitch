@@ -85,6 +85,8 @@ const REJECTED = "ollama_request_rejected";
 const expected = {
   off: [400, INVALID, "Ollama is not turned on.", "", undefined],
   invalid_id: [400, INVALID, "Invalid model id after the ollama: qualifier.", "", "invalid_qualified"],
+  invalid_qualifier: [400, INVALID, "Use ollama:<name> with a lower-case prefix and no leading space.", "", "invalid_qualified"],
+  unsupported_path: [400, INVALID, "This path does not support ollama: models.", "", undefined],
   unread_model: [400, INVALID, "Subswitch could not read the model of this request, and the request names an ollama: model.", "Put the model field first in the request body.", "ollama_unread_model"],
   request_invalid: [400, INVALID, "The request has a malformed body or history for the Ollama route.", "", REJECTED],
   content_unsupported: [400, INVALID, "This Ollama model cannot take some content of this request without loss.", "Pick a model that supports this content, or remove it.", REJECTED],

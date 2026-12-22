@@ -28,6 +28,14 @@ export const OLLAMA_ERRORS = {
     status: 400, type: "invalid_request_error", event: "invalid_qualified",
     text: "Invalid model id after the ollama: qualifier.",
   },
+  invalid_qualifier: {
+    status: 400, type: "invalid_request_error", event: "invalid_qualified",
+    text: "Use ollama:<name> with a lower-case prefix and no leading space.",
+  },
+  unsupported_path: {
+    status: 400, type: "invalid_request_error",
+    text: "This path does not support ollama: models.",
+  },
   unread_model: {
     status: 400, type: "invalid_request_error", event: OLLAMA_EVENTS.unreadModel,
     text: "Subswitch could not read the model of this request, and the request names an ollama: model.",

@@ -71,6 +71,15 @@ describe("Ollama qualifier", () => {
     }
   });
 
+  it("rejects inexact Ollama qualifiers before exact IDs and aliases", () => {
+    const aliases = { ...emptyAliases(), codex: { "OLLAMA:fixture": "gpt-5.6-sol", " ollama:fixture": "gpt-5.6-sol" } };
+    const registry: readonly ModelEntry[] = [...MODEL_REGISTRY, { id: "Ollama:fixture", provider: "codex", gen: [1] }];
+    const { table } = buildRoutingTable(registry, aliases);
+    for (const name of ["Ollama:fixture", "OLLAMA:fixture", " ollama:fixture"]) {
+      assert.deepEqual(resolveModel(table, name), { kind: "invalid_qualified", provider: "ollama" }, name);
+    }
+  });
+
   it("TP-39: uses the fixed Ollama text for invalid qualified names", () => {
     assert.partialDeepStrictEqual(invalidQualifiedModelError("ollama:gemma4:", "ollama"), {
       status: 400, type: "invalid_request_error", headers: {}, text: "Invalid model id after the ollama: qualifier.",

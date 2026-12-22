@@ -10,7 +10,7 @@ import { DEFAULT_REASONING_EFFORTS, EFFORTS } from "./effort.js";
 import { compareGen } from "./model-gen.js";
 import { ZAI_MODELS } from "./zai-models.js";
 import { OLLAMA_ERRORS } from "./ollama-errors.js";
-import { parseOllamaModelId } from "./ollama-models.js";
+import { OLLAMA_MODEL_QUALIFIER, ollamaModelNameKind, parseOllamaModelId } from "./ollama-models.js";
 
 export { DEFAULT_REASONING_EFFORTS, compareGen };
 
@@ -779,6 +779,9 @@ const INVALID_QUALIFIED_MODEL_ERRORS = {
 
 /** Return a fixed reply for an invalid_qualified resolution without using the id. */
 export const invalidQualifiedModelError = (name: string | undefined, provider?: ProviderId) => {
+  if (provider === "ollama" && name !== undefined && ollamaModelNameKind(name) === "near_miss") {
+    return { ...OLLAMA_ERRORS.invalid_qualifier, headers: {} };
+  }
   if (provider === undefined) {
     if (name?.startsWith(CURSOR_MODEL_QUALIFIER)) return INVALID_QUALIFIED_MODEL_ERRORS.cursor;
     return INVALID_QUALIFIED_MODEL_ERRORS.together;
@@ -826,8 +829,10 @@ export const resolveModel = (table: RoutingTable, name: string): ModelResolution
     return target === undefined ? { kind: "invalid_qualified", provider: "agy" } : { kind: "resolved", target };
   }
 
-  if (name.startsWith("ollama:")) {
-    const canonical = parseOllamaModelId(name.slice("ollama:".length));
+  const ollamaName = ollamaModelNameKind(name);
+  if (ollamaName === "near_miss") return { kind: "invalid_qualified", provider: "ollama" };
+  if (ollamaName === "exact") {
+    const canonical = parseOllamaModelId(name.slice(OLLAMA_MODEL_QUALIFIER.length));
     return canonical.ok
       ? { kind: "resolved", target: { id: canonical.value, provider: "ollama" } }
       : { kind: "invalid_qualified", provider: "ollama" };

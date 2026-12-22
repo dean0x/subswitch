@@ -33,6 +33,48 @@ import {
 import { buildRoutingTable, MODEL_REGISTRY, PROVIDER_IDS, resolveModel } from "../../src/models.js";
 import { PROVIDER_KEY_SPECS } from "../../src/api-key-specs.js";
 
+const inlineConfig = (input: unknown) => loadConfig({
+  configPath: "fixture", env: {}, readFile: () => JSON.stringify(input),
+});
+
+for (const provider of ["codex", "together", "kimi", "gemini", "cursor", "zai"] as const) {
+  it(`refuses an Ollama target in a ${provider} alias`, () => {
+    const loaded = inlineConfig({ providers: { [provider]: { aliases: { worker: "ollama:fixture" } } } });
+    assert.equal(loaded.ok, false);
+    if (!loaded.ok) assert.match(loaded.error.message, /worker.*Use a modelRedirects rule or put the ollama: name on the model: line\./);
+  });
+}
+
+it("rejects a user alias to Ollama even if the project replaces it", () => {
+  const result = loadConfig({ cwd: "/fixture", env: {}, globalConfigPath: "/fixture/user.json",
+    readFile: path => JSON.stringify({ providers: { codex: { aliases: {
+      worker: path === "/fixture/user.json" ? "ollama:fixture" : "gpt-5.6-sol",
+    } } } }) });
+  assert.equal(result.ok, false);
+  if (!result.ok) assert.equal(result.error.reason, "ollama_alias");
+});
+
+it("refuses an Ollama target in a Claude alias", () => {
+  const loaded = inlineConfig({ codexIngress: { claude: { aliases: { worker: "ollama:fixture" } } } });
+  assert.equal(loaded.ok, false);
+  if (!loaded.ok) assert.match(loaded.error.message, /worker.*Use a modelRedirects rule or put the ollama: name on the model: line\./);
+});
+
+for (const name of ["OlLaMa:fixture", " ollama:fixture"]) {
+  it(`gives the correct form for ${JSON.stringify(name)} in config`, () => {
+    for (const input of [
+      { modelRedirects: { sonnet: { target: name } } },
+      { modelRedirects: { sonnet: { primary: "anthropic", fallbacks: [{ target: name }] } } },
+      { providers: { codex: { aliases: { [name]: "gpt-5.6-sol" } } } },
+      { providers: { codex: { aliases: { worker: name } } } },
+    ]) {
+      const loaded = inlineConfig(input);
+      assert.equal(loaded.ok, false, JSON.stringify(input));
+      if (!loaded.ok) assert.match(loaded.error.message, /Use ollama:<name> with a lower-case prefix and no leading space\./);
+    }
+  });
+}
+
 const loadZai = (zai: Record<string, unknown>) => loadConfig({
   configPath: "fixture", env: {}, readFile: () => JSON.stringify({ providers: { zai } }),
 });

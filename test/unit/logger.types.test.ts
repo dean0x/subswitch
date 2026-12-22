@@ -64,7 +64,7 @@ const authFallbackFieldTypes = (): void => {
   type Expected = {
     readonly provider?: "codex" | "together" | "kimi" | "gemini" | "cursor" | "zai" | "agy" | "ollama";
     readonly entry?: number;
-    readonly reason?: "parse" | "schema" | "size" | "host" | "read" |
+    readonly reason?: "parse" | "schema" | "size" | "host" | "read" | "ollama_alias" |
       "upstream_auth" |
       "unknown_model" | "not_claude" | "provider_off" | "local_provider" | "history_thinking";
   };

@@ -1009,6 +1009,17 @@ describe("runDoctor — model redirects", () => {
 });
 
 describe("runDoctor — agent model scan", () => {
+  it("fails an inexact Ollama pin with the correct form", async () => {
+    const lines: string[] = [];
+    const code = await runDoctor(defaultConfig(), "fixture", true, {
+      ...allPassIO(lines),
+      listAgentFiles: async () => ["/project/.claude/agents/worker.md"],
+      readTextFile: async () => '---\nmodel: " OlLaMa:fixture"\n---\n',
+    });
+    assert.match(lines.join("\n"), /agent model:\s+FAIL .*Use ollama:<name> with a lower-case prefix and no leading space\./);
+    assert.equal(code, 1);
+  });
+
   it("fails a Gemini pin with the removed notice", async () => {
     const lines: string[] = [];
     const code = await runDoctor(defaultConfig(), "fixture", true, {

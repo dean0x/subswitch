@@ -867,6 +867,10 @@ export const runDoctor = async (
         io.write(row(label, `${tag} ${where} is not a known id or alias`));
         break;
 
+      case "invalid_ollama_qualifier":
+        io.write(row(label, `${tag} ${quotedLabel(finding.file)}: model ${quotedLabel(finding.model)}. ${OLLAMA_ERRORS.invalid_qualifier.text}`));
+        break;
+
       case "ambiguous":
         io.write(
           row(label, `${tag} ${where} is ambiguous — claimed by: ${finding.providers.join(", ")} — qualify with provider:name`),
