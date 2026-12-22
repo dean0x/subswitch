@@ -366,14 +366,14 @@ const serveLaunches = (source: string): string[] => [...source.matchAll(CLI_CHIL
     /^\s*(?:$|["'`]-)|(?:^|,)\s*(["'`])serve\1\s*(?:,|$)/.test(args))
   .map(([call]) => call);
 
-// These exact calls in cli.test.ts fail port validation before bind. Each entry permits one call.
+// These exact calls in cli-serve.test.ts fail port validation before bind. Each entry permits one call.
 const CLI_PORT_VALIDATION_CALLS = [
   'runCli(["serve", "--port", "abc"])', // Reject a non-numeric port.
   'runCli(["serve", "--port", "abc"])', // Check that the rejection has no ready banner.
   'runCli(["serve", "--port", "99999"])', // Reject a port above 65535.
 ];
 const unexpectedServeLaunches = (file: string, source: string): string[] => {
-  const allowed = file === "integration/cli.test.ts" ? [...CLI_PORT_VALIDATION_CALLS] : [];
+  const allowed = file === "integration/cli-serve.test.ts" ? [...CLI_PORT_VALIDATION_CALLS] : [];
   return serveLaunches(source).filter((call) => {
     const index = allowed.indexOf(call);
     if (index < 0) return true;
@@ -406,7 +406,7 @@ describe("source-text guards: relay lifecycle", () => {
   for (const args of ['["serve"]', '[]', '["--verbose"]']) {
     it(`G7 positive control: detects runCli(${args})`, () => {
       const call = `runCli(${args})`;
-      assert.deepEqual(unexpectedServeLaunches("integration/cli.test.ts", call), [call]);
+      assert.deepEqual(unexpectedServeLaunches("integration/cli-serve.test.ts", call), [call]);
     });
   }
 
