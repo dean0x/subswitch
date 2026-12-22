@@ -5,6 +5,7 @@ import { execFile, spawn } from "node:child_process";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { homedir } from "node:os";
 import { OLLAMA_ERRORS, renderOllamaError, type OllamaErrorCode } from "./ollama-errors.js";
+import { createOllamaHandler, type OllamaHandlerRuntime } from "./ollama-handler.js";
 import { CursorConversations } from "./cursor-conversations.js";
 import { CURSOR_ERRORS, CURSOR_START_RETRY_DELAY_MS, cursorStartupReply, isRetryableCursorStart, type CursorErrorCode } from "./cursor-errors.js";
 import { countCursorTokens, prepareCursorRequest, type CursorLegLimits } from "./cursor-handler.js";
@@ -191,7 +192,9 @@ export interface ProviderDepsById {
 }
 
 /** Injected provider deps, by provider id. buildDeps uses the live deps for a missing entry. */
-export type ProviderDeps = { readonly [K in Exclude<ProviderId, "gemini" | "ollama">]?: ProviderDepsById[K] };
+export type ProviderDeps = { readonly [K in Exclude<ProviderId, "gemini" | "ollama">]?: ProviderDepsById[K] } & {
+  readonly ollama?: OllamaHandlerRuntime;
+};
 
 const zaiTransport = (deps: ProviderDeps | undefined) => deps?.zai?.transport === "fake" ? deps.zai.transport : "live";
 
@@ -717,10 +720,11 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
   }
   const hot = generation.value.providers;
   const ollamaOff = notOptedInHandler("Ollama", "ollama", hint);
-  const ollamaHandler: ProviderHandler = directRequestable(config, "ollama") ? {
-    handleMessages: async (_req, res) => { replyOllamaError(res, "owner_unverified"); },
-    handleCountTokens: (_req, res) => { replyOllamaError(res, "owner_unverified"); },
-  } : ollamaOff;
+  const ollamaBinding = routingOptions.providerDeps?.ollama;
+  const ollamaHandler = directRequestable(config, "ollama") ? createOllamaHandler({
+    provider: config.providers.ollama, bodyWindow: config.limits.maxBufferedBodyBytes, logger,
+    ...(ollamaBinding === undefined ? {} : { binding: ollamaBinding }),
+  }) : ollamaOff;
   const togetherOff = notOptedInHandler("Together", "together", hint);
   const zaiOff = notOptedInHandler(ZAI_DISPLAY_NAME, "zai", ZAI_OPT_IN_HINT);
   const providers = {

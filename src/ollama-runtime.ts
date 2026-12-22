@@ -54,6 +54,7 @@ async function readShow(connection: OllamaConnection, work: OllamaShowWork) {
   const reply = await connection.readShow(work.key.canonicalName, work.request.runner);
   if (!reply.ok || (reply.value.status !== 200 && reply.value.status !== 403)) return pending;
   const checked = projectOllamaShowEvidence(work, reply.value.status, reply.value.text);
+  if (checked.showDigestMismatch) return err("model_changed" as const);
   return ok({ checked, retry: checked.evidence.locality === "unverified" });
 }
 
@@ -227,7 +228,7 @@ function setupRuntime(address: string, parsed: Extract<ReturnType<typeof parseOl
       request, refresh,
       retire: accepted.value.retire,
       async finishDiscovery(connection: OllamaConnection, work: OllamaShowWork, budget: OllamaHttpBudget)
-      : Promise<Result<OllamaModelEvidence, "model_pending" | "cloud_refused">> {
+      : Promise<Result<OllamaModelEvidence, "model_pending" | "model_changed" | "cloud_refused">> {
         if (!usable(request, budget, now) || !cache.valid(work.key)) return pending;
         const put = cache.begin(work.key);
         const result = await readShow(connection, work);
