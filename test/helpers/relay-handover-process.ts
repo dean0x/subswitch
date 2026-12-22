@@ -17,6 +17,7 @@ import { actionControlPath, actionDirectory, publishActionControl } from "../../
 import { err, ok } from "../../src/result.js";
 import { createProxyServer, listenServer, type ProviderDepsById } from "../../src/server.js";
 import { SUBSWITCH_VERSION } from "../../src/version.js";
+import { cleanUp } from "./clean-up.js";
 import { buildTestDeps } from "./server-deps.js";
 import { CLI_ENTRY, cliChildCommand, cliChildFolders, cliChildFoldersAt } from "./cli-child.js";
 import { reserveTestPort } from "./test-port.js";
@@ -85,7 +86,7 @@ export function launch(t: TestContext, home: string, entry: string, args: string
     if (typeof event === "string") events.add(event);
     else replacementExited.resolve(event);
   });
-  t.after(async () => {
+  cleanUp(t, async () => {
     try {
       if (options.pair !== undefined && child.connected) {
         child.send("kill replacement", () => {});
@@ -172,7 +173,7 @@ if (pairMode === "before commit" || pairMode === "after commit") controlPair(pai
 
 export async function scratchHome(t: TestContext) {
   const { home } = await cliChildFolders();
-  t.after(() => rm(home, { recursive: true, force: true, maxRetries: 3 }));
+  cleanUp(t, () => rm(home, { recursive: true, force: true, maxRetries: 3 }));
   return home;
 }
 
@@ -183,7 +184,7 @@ export async function liveRelayPair(t: TestContext, config: { anthropic: { baseU
   assertRelayUpstream(config.anthropic.baseUrl);
   await writeFile(join(home, "subswitch.config.json"), JSON.stringify(config), { mode: 0o600 });
   const old = launch(t, home, CLI_ENTRY, ["serve", "--port", String(port)], true, { mode: "foreground", pair });
-  t.after(release);
+  cleanUp(t, release);
   await until(() => old.stderr().includes("subswitch ready"), "old relay did not start");
   const current = readRelayRecordForOwner(port, home);
   assert.ok(current.ok && current.value !== undefined && current.value.pid === old.child.pid);
@@ -278,7 +279,7 @@ export async function handoverFixture(t: TestContext, options: {
   assert.ok(deps.ok);
   const nonce = createRelayNonce();
   const server = createProxyServer({ ...deps.value, identity: { pid: process.pid, nonce } });
-  t.after(async () => {
+  cleanUp(t, async () => {
     server.destroyConnections();
     server.close();
     await deps.value.shutdownProviders();
@@ -295,7 +296,7 @@ export async function handoverFixture(t: TestContext, options: {
   const ready = deferred<void>();
   const restored = deferred<void>();
   const timers = new Set<NodeJS.Timeout>();
-  t.after(() => { for (const timer of timers) clearTimeout(timer); restored.resolve(); });
+  cleanUp(t, () => { for (const timer of timers) clearTimeout(timer); restored.resolve(); });
   const clock = {
     now: handoverNow,
     after(ms: number, run: () => void) {

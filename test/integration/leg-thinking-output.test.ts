@@ -14,6 +14,7 @@ import { TOGETHER_API_KEY_ENV } from "../../src/together-auth.js";
 import { assistant, init, result, thinking } from "../fixtures/cursor-events.js";
 import { messageFrames, nativeEvents } from "../fixtures/native-messages.js";
 import { chatChunk, chatSse } from "../helpers/chat-sse.js";
+import { cleanUp } from "../helpers/clean-up.js";
 import { signedInProcess } from "../helpers/cursor-fake-agent.js";
 import { makeAccessToken, makeAuthFileContent, sseHandler, startFakeUpstream, startSubswitch } from "./fake-upstreams.js";
 
@@ -29,13 +30,13 @@ interface LegFixture {
 
 const privateFolder = async (t: TestContext) => {
   const dir = await mkdtemp(join(await realpath(tmpdir()), "leg-thinking-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  cleanUp(t, () => rm(dir, { recursive: true, force: true }));
   return dir;
 };
 
 const startSse = async (t: TestContext, body: string) => {
   const upstream = await startFakeUpstream(sseHandler(body));
-  t.after(upstream.close);
+  cleanUp(t, upstream.close);
   return upstream.url;
 };
 
@@ -146,10 +147,10 @@ for (const [leg, start] of Object.entries({ codex, kimi, together, cursor })) {
     test(`${leg} keeps reasoning out of the ${stream ? "stream" : "aggregate"} Messages reply`, async t => {
       const { model, providers, providerDeps } = await start(t);
       const anthropic = await startFakeUpstream((_req, res) => res.writeHead(418).end());
-      t.after(anthropic.close);
+      cleanUp(t, anthropic.close);
       const proxy = await startSubswitch({ anthropic: { baseUrl: anthropic.url }, providers },
         providerDeps === undefined ? {} : { providerDeps });
-      t.after(proxy.close);
+      cleanUp(t, proxy.close);
       const response = await fetch(`${proxy.url}/v1/messages`, { method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ model, stream, max_tokens: 128, messages: [{ role: "user", content: "Hello" }] }),
         signal: AbortSignal.timeout(5000),
