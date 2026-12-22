@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { Agent, request, type IncomingMessage } from "node:http";
 import { test, type TestContext } from "node:test";
 import { SharedRouting } from "../../src/routing/shared-routing.js";
+import { createConsoleLogger } from "../../src/logger.js";
 import { nativeCredential } from "../fixtures/native-profile.js";
 import { startFakeUpstream, startSubswitch } from "./fake-upstreams.js";
 
@@ -13,17 +14,20 @@ const TOO_LARGE = /request body exceeds/;
 const jsonHeaders = { "content-type": "application/json" };
 
 async function start(t: TestContext, overrides: Record<string, unknown> = {}) {
+  const logs: string[] = [];
   const anthropic = await startFakeUpstream((_req, res) => res.end("Anthropic fixture"));
-  t.after(() => anthropic.close());
+  const codex = await startFakeUpstream((_req, res) => res.end("Codex fixture"));
+  t.after(() => Promise.all([anthropic.close(), codex.close()]));
   const ss = await startSubswitch({ anthropic: { baseUrl: anthropic.url },
-    limits: { maxBufferedBodyBytes: GUARD_BYTES }, ...overrides }, {
-    fetchImpl: async () => new Response("Unexpected explicit route", { status: 500 }),
+    providers: { codex: { baseUrl: codex.url } }, limits: { maxBufferedBodyBytes: GUARD_BYTES }, ...overrides }, {
+    fetchImpl: (_url, init) => fetch(codex.url, init),
+    logger: createConsoleLogger("info", line => logs.push(line)),
   });
   t.after(() => ss.close());
   const send = (path: string, body: string) => fetch(ss.url + path, {
     method: "POST", headers: jsonHeaders, body, signal: AbortSignal.timeout(3000),
   });
-  return { anthropic, send, url: ss.url };
+  return { anthropic, codex, logs, send, url: ss.url };
 }
 
 type Rig = Awaited<ReturnType<typeof start>>;
@@ -52,8 +56,8 @@ async function refused(rig: Rig, path: string, body: string, status: number, mes
   const text = await response.text();
   assert.equal(response.status, status, text);
   if (message !== undefined) assert.match(text, message);
-  assert.equal(rig.anthropic.requests.length, 0);
-  assert.equal(rig.anthropic.connectionCount, 0);
+  assert.deepEqual([rig.anthropic.requests.length, rig.codex.requests.length], [0, 0]);
+  assert.deepEqual([rig.anthropic.connectionCount, rig.codex.connectionCount], [0, 0]);
 }
 
 async function passed(rig: Rig, path: string, body: string) {
@@ -79,13 +83,25 @@ test("refuses invalid and overlong Ollama ids locally", async t => {
   }
 });
 
+test("refuses inexact Ollama qualifiers on both supported paths", async t => {
+  const rig = await start(t, { limits: { maxBufferedBodyBytes: 128 }, providers: { ollama: { enabled: false } } });
+  const correction = /Use ollama:<name> with a lower-case prefix and no leading space\./;
+  for (const path of PATHS) {
+    for (const model of ["Ollama:fixture", " ollama:fixture", `  OLLAMA:${"x".repeat(200)}`]) {
+      await refused(rig, path, JSON.stringify({ model }), 400, correction);
+      await refused(rig, path, JSON.stringify({ model, padding: "x".repeat(GUARD_BYTES) }), 400, correction);
+    }
+    await refused(rig, path, '{"stream":false,"model":"  oLLaMa:fixture","padding":"' + "x".repeat(GUARD_BYTES), 400, UNREAD);
+  }
+});
+
 test("reserves Ollama ahead of explicit routes when on or off", async t => {
   // Config route labels cannot contain a colon. Give the real matcher an alias
   // for the qualified name so this guard can fail independently of that schema.
   const match = SharedRouting.prototype.match;
   const matcher = t.mock.method(SharedRouting.prototype, "match", function (this: SharedRouting,
     body: Parameters<SharedRouting["match"]>[0], client: Parameters<SharedRouting["match"]>[1]) {
-    return match.call(this, body.model === MODEL ? { model: "fixture" } : body, client);
+    return match.call(this, body.model === MODEL || body.model === " Ollama:fixture" ? { model: "fixture" } : body, client);
   });
   const ollama = await startFakeUpstream((_req, res) => res.end("Ollama fixture"));
   t.after(() => ollama.close());
@@ -102,6 +118,8 @@ test("reserves Ollama ahead of explicit routes when on or off", async t => {
       const body = JSON.stringify({ model: MODEL, messages: [{ role: "user", content: "fixture" }],
         ...(path === "/v1/messages" ? { max_tokens: 1 } : {}) });
       await refused(rig, path, body, enabled ? 503 : 400, enabled ? undefined : /Ollama is not turned on\./);
+      await refused(rig, path, JSON.stringify({ model: " Ollama:fixture", messages: [] }), 400,
+        /Use ollama:<name> with a lower-case prefix and no leading space\./);
     }
     assert.equal(matcher.mock.callCount(), before);
     const control = await rig.send("/v1/messages/count_tokens", '{"model":"fixture"}');
@@ -110,6 +128,40 @@ test("reserves Ollama ahead of explicit routes when on or off", async t => {
     await control.text();
     assert.equal(ollama.connectionCount, 0);
   }
+});
+
+test("refuses top-level Ollama names on other Messages paths without a provider request", async t => {
+  const rig = await start(t, { limits: { maxBufferedBodyBytes: 128 }, providers: { ollama: { enabled: false } } });
+  const paths = ["/v1/messages/", "/v1/messages/batches"];
+  const models = [MODEL, "  OlLaMa:fixture"];
+  const correction = /This path does not support ollama: models\./;
+  for (const path of paths) {
+    for (const model of models) {
+      await refused(rig, path, JSON.stringify({ model }), 400, correction);
+      await refused(rig, path, JSON.stringify({ stream: false, model, padding: "x".repeat(GUARD_BYTES) }), 400, correction);
+    }
+  }
+  const completed = rig.logs.filter(line => line.includes("event=request_complete"));
+  assert.equal(completed.length, paths.length * models.length * 2);
+  for (const line of completed) {
+    assert.match(line, /route=ollama:unsupported_path\b/);
+    assert.doesNotMatch(line, /\bmodel=|fixture/);
+  }
+});
+
+test("passes a Claude batch unchanged without a top-level Ollama name", async t => {
+  const rig = await start(t, { limits: { maxBufferedBodyBytes: 128 }, modelRedirects: {
+    sonnet: { primary: "anthropic", fallbacks: [{ target: "codex:gpt-5.6-sol" }] },
+  } });
+  await passed(rig, "/v1/messages/batches", '{"model":"sonnet"}');
+  const batch = { requests: [{ custom_id: "fixture", params: { model: "claude-sonnet-4-6",
+    messages: [{ role: "user", content: 'The text is "ollama:fixture".' }] } }] };
+  await passed(rig, "/v1/messages/batches", JSON.stringify(batch));
+  await passed(rig, "/v1/messages/batches", JSON.stringify({ ...batch, padding: "x".repeat(GUARD_BYTES) }));
+  const nested = { requests: [{ params: { model: MODEL } }] };
+  await passed(rig, "/v1/messages/batches", JSON.stringify(nested));
+  await passed(rig, "/v1/messages/batches", JSON.stringify({ ...nested, padding: "x".repeat(GUARD_BYTES) }));
+  await passed(rig, "/v1/other", JSON.stringify({ model: MODEL }));
 });
 
 test("refuses over-window Ollama on both endpoints, with off before 413", async t => {

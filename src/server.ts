@@ -13,6 +13,7 @@ import { prepareAgyWorkspaces, type AgyProcessQueryError, type AgyStartTime, typ
 import { OLLAMA_ERRORS, renderOllamaError, type OllamaErrorCode } from "./ollama-errors.js";
 import { createOllamaHandler } from "./ollama-handler.js";
 import { formatOllamaAddress } from "./ollama-address.js";
+import { ollamaModelNameKind } from "./ollama-models.js";
 import { createLsofRunner, createOllamaOwnerProver } from "./ollama-owner.js";
 import { createOllamaRuntime, type OllamaRuntime, type OllamaRuntimeDeps, type OllamaSpawn } from "./ollama-runtime.js";
 import { stageOllamaSnapshot } from "./ollama-snapshot.js";
@@ -75,7 +76,7 @@ import { CLAUDE_EVENTS, OPENAI_EVENTS, ANTHROPIC_EVENTS, providerEvents } from "
 import { decideRoute } from "./router.js";
 import { createAnthropicForwarder, type AnthropicForwarder, type ForwardedBody } from "./anthropic-passthrough.js";
 import { hasOllamaModelLiteral, sniffLeadingModel, sniffLeadingModelHead, MODEL_SNIFF_BYTES } from "./anthropic-parse.js";
-import { createBufferedModelSelector, rewriteModel } from "./model-rewrite.js";
+import { createBufferedModelSelector, hasOllamaModelField, rewriteModel } from "./model-rewrite.js";
 import { CodexAuthManager, createFsAuthFileStore } from "./codex-auth.js";
 import type { ProviderAuth } from "./provider-auth.js";
 import { ReasoningCache } from "./reasoning-cache.js";
@@ -1607,8 +1608,8 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
         return;
       }
 
-      const ollamaGuard = pathname === "/v1/messages" || pathname === "/v1/messages/count_tokens";
-      const ingest = await readBodyForRouting(req, config.limits.maxBufferedBodyBytes, ollamaGuard ? MODEL_SNIFF_BYTES : 0);
+      const supportsOllama = pathname === "/v1/messages" || pathname === "/v1/messages/count_tokens";
+      const ingest = await readBodyForRouting(req, config.limits.maxBufferedBodyBytes, MODEL_SNIFF_BYTES);
       if (!ingest.ok) {
         switch (ingest.error.kind) {
           case "client_disconnected":
@@ -1638,23 +1639,36 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
       let forwardBody: ForwardedBody;
 
       if (ingest.value.kind === "complete") {
-        // Named redirects can select an earlier field to refuse a duplicate. Keep the
-        // request name separate from that selection for the auth fallback lookup.
         requestedModel = peekModel(parsedBody);
-        model = parsedBody === null ? undefined : snapshot.selectBufferedModel(ingest.value.body, requestedModel);
+        model = requestedModel;
         forwardBody = { kind: "complete", bytes: ingest.value.body };
         bodyMode = "buffered";
       } else {
         const sniffed = sniffLeadingModel(ingest.value.prefix);
         // The extra prefix bytes can identify Ollama, not change another route.
-        if (sniffed !== undefined && (sniffed.end <= ingest.value.routingPrefixBytes || sniffed.name.startsWith("ollama:"))) {
+        if (sniffed !== undefined && (sniffed.end <= ingest.value.routingPrefixBytes || ollamaModelNameKind(sniffed.name) !== undefined)) {
           model = sniffed.name;
         }
         forwardBody = { kind: "prefix", bytes: ingest.value.prefix };
         bodyMode = "streamed";
       }
 
-      if (ollamaGuard && model === undefined && hasOllamaModelLiteral(forwardBody.bytes)) {
+      if (!supportsOllama && (ollamaModelNameKind(model) !== undefined ||
+          (forwardBody.kind === "prefix" && hasOllamaModelField(forwardBody.bytes)))) {
+        model = undefined;
+        route = "ollama:unsupported_path";
+        replyOllamaError(res, "unsupported_path");
+        if (!req.readableEnded) drainRejectedUpload(req);
+        return;
+      }
+
+      // Named redirects can select an earlier field to refuse a duplicate. Keep the
+      // request name separate from that selection for the auth fallback lookup.
+      if (forwardBody.kind === "complete" && parsedBody !== null && ollamaModelNameKind(requestedModel) !== "near_miss") {
+        model = snapshot.selectBufferedModel(forwardBody.bytes, requestedModel);
+      }
+
+      if (supportsOllama && model === undefined && hasOllamaModelLiteral(forwardBody.bytes)) {
         route = "ollama:unread_model";
         logger.log("warn", OLLAMA_ERRORS.unread_model.event);
         replyOllamaError(res, "unread_model");
@@ -1662,15 +1676,16 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
         return;
       }
 
+      const ollamaName = ollamaModelNameKind(model);
       // A matched rule skips explicit routes and aliases. Target rules use the snapshot resolution.
-      const rule = model === undefined ? undefined : snapshot.modelRedirects.match(model);
+      const rule = model === undefined || ollamaName === "near_miss" ? undefined : snapshot.modelRedirects.match(model);
       redirect = rule?.marker;
       if (ingest.value.kind === "over_window" && model === undefined &&
           snapshot.modelRedirects.rules.some(entry => entry.kind === "on" || "claudeModel" in entry)) {
         logger.log("warn", "model_redirect_unsniffed", { path: logPath });
       }
       const routedBody = routingObject(parsedBody);
-      const explicit = rule === undefined && model && !(ollamaGuard && model.startsWith("ollama:")) &&
+      const explicit = rule === undefined && model && ollamaName === undefined &&
         deps.sharedRouting?.match({ model }, "claude-code");
       if (explicit && deps.sharedRouting) {
         route = `explicit:${explicit}`;
