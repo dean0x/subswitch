@@ -684,7 +684,7 @@ it("TP-62: reports local status without an auth check or TLS probe to Ollama", a
   } };
   const { config, configuredProviders } = loaded.value;
   assert.equal(await runDoctor(config, "fixture", true, io, configuredProviders), 0);
-  assert.match(lines.join("\n"), /Subswitch found no Ollama that it can start\..*Homebrew on Apple silicon; start it yourself, then the route works\..*https:\/\/ollama\.com\/download/);
+  assert.match(lines.join("\n"), /Subswitch found no Ollama that it can start\. To install Ollama, go to https:\/\/ollama\.com\/download/);
   assert.ok(!hosts.includes("127.9.8.7"));
   assert.equal(PROVIDER_KEY_SPECS.ollama, NO_KEY);
 });

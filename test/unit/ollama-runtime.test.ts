@@ -13,7 +13,6 @@ import { ollamaSnapshotLocation, readOllamaSnapshot, stageOllamaSnapshot, type O
 import { err, ok, type Result } from "../../src/result.js";
 import { SUBSWITCH_VERSION } from "../../src/version.js";
 import { ollamaShowReply, ollamaTagsRow, OLLAMA_DISCOVERY_VERSION as VERSION } from "../fixtures/ollama-replies.js";
-import { homebrewOllama } from "../fixtures/ollama-homebrew.js";
 
 const ADDRESS = "127.0.0.1:11434";
 const BINARY = "/usr/local/bin/ollama";
@@ -381,7 +380,6 @@ it("TP-66 detects only trusted app and bin candidates", () => {
   assert.deepEqual(value(detectOllamaInstall("[::1]:11500", app.fs)), {
     kind: "app_bundle", command: CLI, args: ["serve"], launcher: "server",
   });
-  assert.deepEqual(detectOllamaInstall(ADDRESS, homebrewOllama()), err("binary_missing"));
   assert.equal(value(detectOllamaInstall(ADDRESS, filesystem().fs)).kind, "other");
   const unsafe = filesystem([CLI, LAUNCHER, `${APP}/Contents/Info.plist`, BINARY, "/workspace/bin/ollama"], "/usr/local/bin");
   assert.deepEqual(detectOllamaInstall("[::1]:11500", { ...unsafe.fs, readBundleExecutable: () => "unknown" }), err("binary_missing"));

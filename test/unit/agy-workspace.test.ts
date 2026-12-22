@@ -94,15 +94,19 @@ it("refuses unsafe hook parents and a state path that cannot be a hook argument"
   assert.deepEqual(await readdir(spaced), []);
 });
 
-for (const [target, accepted] of [["node", true], ["entry", false]] as const) {
-  it(`${accepted ? "accepts" : "refuses"} a Homebrew Cellar path for the ${target} file`, async (t) => {
+const cellarNode = "/opt/homebrew/Cellar/node/24.8.0/bin/node";
+const libEntry = "/opt/homebrew/lib/node_modules/subswitch/dist/agy-deny-hook.js";
+for (const [target, folder, real, accepted] of [
+  ["node", "Cellar", cellarNode, true], ["entry", "Cellar", cellarNode, false],
+  ["entry", "lib", libEntry, true], ["node", "lib", libEntry, false],
+] as const) {
+  it(`${accepted ? "accepts" : "refuses"} a Homebrew ${folder} path for the ${target} file`, async (t) => {
     const root = await rootFor(t);
-    const real = "/opt/homebrew/Cellar/node/24.8.0/bin/node";
-    const options = accepted ? deps(entry, real) : deps(real);
+    const options = target === "node" ? deps(entry, real) : deps(real);
     const fs = options.fileFs;
     assert.ok(fs);
     const prepared = await prepareAgyWorkspaces(root, port, { ...options, fileFs: { ...fs, platform: "darwin",
-      lstat: (path) => path === "/opt/homebrew/Cellar" ? { ...fs.lstat(path), gid: 80, mode: 0o775 } : fs.lstat(path) } });
+      lstat: (path) => path === `/opt/homebrew/${folder}` ? { ...fs.lstat(path), gid: 80, mode: 0o775 } : fs.lstat(path) } });
     if (!accepted) return assert.deepEqual(prepared, refusal("hook_path_unsafe"));
     assert.ok(prepared.ok);
     const created = await prepared.value.create();

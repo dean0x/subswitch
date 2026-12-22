@@ -1,6 +1,7 @@
 import { AGY_MIN_VERSION } from "./agy-contract.js";
 import { AGY_FIXED_LIMITS } from "./agy-limits.js";
 import type { AnthropicError } from "./errors.js";
+import { GEMINI_TIERS } from "./gemini-models.js";
 import { AGY_EVENTS } from "./provider-events.js";
 
 const NO_RETRY = { "x-should-retry": "false" } as const;
@@ -155,11 +156,23 @@ export const AGY_ERRORS = {
     status: 401, type: "authentication_error", event: AGY_EVENTS.signInFailed, headers: NO_RETRY,
     text: "agy is not signed in. Sign in to agy, then try again.",
   },
+  model_unavailable: {
+    status: 404, type: "not_found_error", event: AGY_EVENTS.modelUnavailable, headers: NO_RETRY,
+    text: "agy did not accept this model for this account. Run `agy models` for the full list.",
+  },
   agy_error: {
     status: 502, type: "api_error", event: AGY_EVENTS.upstreamError, headers: NO_RETRY,
     text: "agy ended the turn with an error.",
   },
 } as const satisfies Readonly<Record<string, AgyErrorEntry>>;
+
+/** The caller passes only names from the Subswitch registry and names that match the model ID form. */
+export const agyModelUnavailable = (model: string, listed: readonly string[]): string => {
+  const tier = GEMINI_TIERS.find(({ efforts }) => Object.values(efforts).includes(model));
+  const family = tier === undefined ? [] : listed.filter((id) => id === tier.id || id.startsWith(`${tier.id}-`)).slice(0, 16);
+  const names = family.length === 0 ? "agy listed no model of this family" : `Models of this family that agy lists: ${family.join(", ")}`;
+  return `agy did not accept the model ${model} for this account. ${names}. Run \`agy models\` for the full list.`;
+};
 
 export type AgyErrorCode = keyof typeof AGY_ERRORS;
 export type AgyReply = (typeof AGY_ERRORS)[AgyErrorCode];

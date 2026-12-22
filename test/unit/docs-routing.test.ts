@@ -157,14 +157,14 @@ it("keeps agy setup and undo instructions without a hand-written block", () => {
 
 it("keeps the agy control matrix and release notice explicit about the live check", () => {
   const matrix = section("### agy tool controls and live status");
-  assert.match(matrix, /Live check: \*\*not run\*\*/);
+  assert.match(matrix, /Live check: \*\*failed\*\* two times .* The check has not passed yet\./);
   assert.deepEqual([...matrix.matchAll(/\| ([A-G]): [^|]+\|[^|]+\|[^|]+\|[^|]+\| `unknown` \|/g)].map(row => row[1]),
     ["A", "B", "C", "D", "E", "F", "G"]);
   const changelog = readFileSync(new URL("../../CHANGELOG.md", import.meta.url), "utf8");
   const unreleased = changelog.split("\n## [Unreleased]\n")[1]?.split("\n## ")[0] ?? "";
   const added = changelogCategory(unreleased, "Added");
   assert.match(added, /`agy:` per-turn routes for Claude Code/);
-  assert.match(added, /`agy` live check has not run/);
+  assert.match(added, /Two `agy` live checks failed\. .* the check has not passed yet\./);
 });
 
 it("states the next-request sign-in rule", () => {

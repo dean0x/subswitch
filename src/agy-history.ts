@@ -60,6 +60,10 @@ const withinItemLimit = (body: ObjectValue): boolean => {
   return true;
 };
 
+/** Claude Code 2.1.355 adds this placeholder to its tool list. It is not a tool for the model. */
+export const isDeferredPlaceholder = (tool: ObjectValue | undefined): boolean =>
+  tool?.name === "DeferredToolPlaceholder" && tool.defer_loading === true;
+
 type AgyEnvelope = ReturnType<typeof cursorRequestSchema.parse>;
 
 export const readAgyEnvelope = (input: unknown): Result<AgyEnvelope, "invalid_request"> => {
@@ -81,7 +85,9 @@ export const prepareAgyRequest = (data: AgyEnvelope): Result<AgyRequest, AgyErro
   if (data.messages.length === 0) return err("invalid_request");
   const tools: AgyMcpTool[] = [];
   const names = new Set<string>();
-  for (const { name, description, input_schema } of choice === "none" ? [] : data.tools ?? []) {
+  for (const tool of choice === "none" ? [] : data.tools ?? []) {
+    if (isDeferredPlaceholder(tool)) continue;
+    const { name, description, input_schema } = tool;
     if (!isAgyToolName(name) || names.has(name)) return err("invalid_request");
     names.add(name);
     tools.push({ name, ...(description === undefined ? {} : { description }), inputSchema: input_schema ?? {} });

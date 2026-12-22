@@ -14,6 +14,8 @@ const START_CAP = 4;
 const VERSION_CAP = RUNS.length + 1;
 const PROMPT_CAP = 5;
 const ADMITTED_PROMPTS = { builtin: 1, text: 1, cancel: 2, parallel: 1 } as const satisfies Record<Run, number>;
+/** The free agy plan offers Hydrogen, not Neon (https://antigravity.google/docs/models, 2026-12-22). */
+export const LIVE_MODEL = "agy:hydrogen";
 export const RUN_TIMEOUT_MS = 90_000;
 export const RUN_REPLY_BYTES = 256 * 1024;
 const MAX_RESULT_BYTES = 4 * 1024;
@@ -43,11 +45,13 @@ export const createLedger = () => {
   let refused = false;
   const refuse = (): false => { refused = true; return false; };
   const current = () => RUNS[runIndex];
+  // A failed run can leave a planned prompt unused. The next run does not get that prompt.
+  const mayBegin = (run: Run): boolean => !refused && RUNS[runIndex + 1] === run && acp === runIndex + 1
+    && version === acp + 1 && (current() === undefined || inRun > 0);
   return {
+    mayBegin,
     begin: (run: Run): boolean => {
-      const prior = current();
-      if (refused || RUNS[runIndex + 1] !== run || acp !== runIndex + 1 || version !== acp + 1
-        || (prior !== undefined && inRun !== ADMITTED_PROMPTS[prior])) return refuse();
+      if (!mayBegin(run)) return refuse();
       runIndex++;
       inRun = 0;
       return true;
@@ -109,9 +113,9 @@ export async function dryRun() {
 }
 
 const MAX_OUTPUT_TOKENS = 256;
-const startClaude: StartClaude = ({ run, folder, clientHome, clientConfig, address, session, prompt, signal, streamInput, allowedTools }) => {
-  const args = claudePrintArgs({ model: "agy:neon", tools: run === "builtin" ? "" : "Read,Grep", allowedTools });
-  if (streamInput === undefined) args.push("--max-turns", run === "parallel" ? "2" : "1", prompt);
+const startClaude: StartClaude = ({ run, model, folder, clientHome, clientConfig, address, session, prompt, signal, streamInput, allowedTools }) => {
+  const args = claudePrintArgs({ model, tools: run === "builtin" ? "" : "Read,Grep", allowedTools });
+  if (streamInput === undefined) args.push("--max-turns", run === "parallel" ? "3" : "1", prompt);
   else {
     args[args.indexOf("--output-format") + 1] = "stream-json";
     args.push("--input-format", "stream-json", "--verbose", "--include-partial-messages");
@@ -161,7 +165,7 @@ async function live() {
   try {
     const [{ runLive }, { resolveLiveAgy }] = await Promise.all([import("./agy-live-mode.js"), import("../../src/server.js")]);
     const signal = AbortSignal.any([interrupt.signal, AbortSignal.timeout(RUNS.length * RUN_TIMEOUT_MS + 10_000)]);
-    const { evidence, ...result } = await runLive({ runs: RUNS, ledger: createLedger(), signal,
+    const { evidence, ...result } = await runLive({ runs: RUNS, model: LIVE_MODEL, ledger: createLedger(), signal,
       timeoutMs: RUN_TIMEOUT_MS, replyBytes: RUN_REPLY_BYTES, checkResults, startClaude,
       makeRunner: (admitSpawn) => resolveLiveAgy(undefined, process.env, admitSpawn) });
     return { ...result, mode: "live", prevention: preventionReport(evidence, "live") } as const;

@@ -68,6 +68,25 @@ Defense-in-depth controls built into the proxy:
   and every timeout are explicitly bounded (see `subswitch.config.example.json`).
 - **No telemetry.** subswitch makes no analytics or telemetry calls of its own.
 
+## Homebrew programs
+
+On macOS, Homebrew lets each admin user write to its shared folders.
+Subswitch accepts these folders in `/opt/homebrew` and `/usr/local`, only for these programs:
+
+| Program | Accepted Homebrew folder |
+| --- | --- |
+| Node, for the `agy` route | `Cellar` |
+| Subswitch itself, for the `agy` route | `lib` |
+| Ollama, when Subswitch starts it | `bin` for the link, and `Cellar` for the program |
+
+Another admin user of the same Mac can replace these programs. They run with your account.
+If you do not trust each admin user of the Mac, do not use these programs from Homebrew.
+
+These shared folders must belong to you or root, with the group `admin` and the mode `0775`.
+Subswitch refuses another shared folder, another group, and a folder that all users can write to.
+For Node and Subswitch, it also accepts a shared folder with the sticky bit. Other users cannot replace your files there.
+Subswitch refuses an Ollama link that leaves the Homebrew folder of the `ollama` formula.
+
 ## Accepted findings
 
 Static-analysis findings that are intentional given the loopback threat model

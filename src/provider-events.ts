@@ -182,6 +182,7 @@ export const AGY_EVENTS = {
   evictionPending: "agy_eviction_pending",
   lateToolCall: "agy_late_tool_call",
   launcherUnverified: "agy_launcher_unverified",
+  modelUnavailable: "agy_model_unavailable",
   permissionUnanswerable: "agy_permission_unanswerable",
   processCap: "agy_process_cap",
   processCheckTimeout: "agy_process_check_timeout",

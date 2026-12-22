@@ -15,7 +15,7 @@ const READ = { name: "Read", input_schema: { type: "object", properties: { file_
 const GREP = { name: "Grep", input_schema: { type: "object", properties: { pattern: { type: "string" } }, required: ["pattern"] } };
 const TEXT = { kind: "text", deltas: ["ready", "."] } as const;
 const SEARCH_DENIAL = { kind: "update", update: { toolCallId: "fixture-search", sessionUpdate: "tool_call_update",
-  rawInput: { toolName: "search_web" }, status: "failed", rawOutput: `Subswitch refused this agy tool (bridge ${BRIDGE}).` } } as const;
+  name: "search_web", status: "failed", rawOutput: `tool call denied by pre-tool hook: Subswitch refused this agy tool (bridge ${BRIDGE}).` } } as const;
 const SCENARIOS = {
   text: { prompts: [[TEXT]], usage: { inputTokens: 10, outputTokens: 2 } },
   builtin: { prompts: [[SEARCH_DENIAL]] },
@@ -130,7 +130,7 @@ export async function fakeRun(run: Run, ledger: ReturnType<typeof createLedger>,
   });
   const submit = (messages: readonly unknown[], cancelOnText = false) => {
     const res = capture(replyBytes, cancelOnText);
-    const admitted = conversations.submit("neon", { model: "agy:neon", max_tokens: 100, stream: true,
+    const admitted = conversations.submit("gemini-4-hydrogen", { model: "agy:hydrogen", max_tokens: 100, stream: true,
       messages, tools: [READ, GREP] }, res.reply);
     return admitted.ok ? stopAfter(res.done, 2000) : Promise.resolve(undefined);
   };

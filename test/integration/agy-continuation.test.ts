@@ -64,6 +64,20 @@ it("answers two held POSTs on one new reply and refuses concurrent retries", asy
   assert.equal(relay.starts, 1);
 });
 
+for (const form of ["direct", "wrapper"] as const) it(`completes a tool round trip through the real hook in the ${form} form`, async (t) => {
+  const relay = await agyRelayFixture(t, { hookEntry, prompts: [[
+    { kind: "mcp", tools: ["Read", "Read"], form, keepSession: true }, { kind: "text", deltas: ["continued"] },
+  ]] });
+  const reply = await relay.post(opening);
+  assert.equal(reply.status, 200);
+  const assistant = await reply.json() as { content: { id: string; type: string }[] };
+  assert.deepEqual(assistant.content.map(({ type }) => type), ["tool_use", "tool_use"]);
+  const next = await relay.post({ ...opening, messages: [...opening.messages, assistant,
+    { role: "user", content: assistant.content.map(({ id }) => resultOf(id)) }] });
+  assert.equal(next.status, 200);
+  assert.match(await next.text(), /"text":"continued"/);
+});
+
 for (const [outcome, refusal] of [["obey", true], ["obey", false], ["ignore", false], ["unloaded", false]] as const) {
   it(`rejects a built-in with hook outcome ${outcome} and refusal update ${refusal}`, async t => {
     const relay = await agyRelayFixture(t, { hookEntry, prompts: [[
@@ -77,13 +91,14 @@ for (const [outcome, refusal] of [["obey", true], ["obey", false], ["ignore", fa
     assert.doesNotMatch(body, /FAKE-AGY|search_web/);
     await relay.shutdown();
     const events = relay.events.filter(event => event === "agy_refused_by_agy" || event === "agy_prevention_unknown");
-    assert.deepEqual(events, [refusal ? "agy_refused_by_agy" : "agy_prevention_unknown"]);
+    // The stop comes at the first report, before agy can report the refusal.
+    assert.deepEqual(events, ["agy_prevention_unknown"]);
   });
 }
 
 it("does not report success after it rejects a permission request", async t => {
   const relay = await agyRelayFixture(t, { prompts: [[{ kind: "request", method: "session/request_permission", params: {
-    toolCall: { toolCallId: "fixture", rawInput: { toolName: "command" } }, options: [{ kind: "reject_once", optionId: "no" }],
+    toolCall: { toolCallId: "fixture", name: "run_command" }, options: [{ kind: "reject_once", optionId: "no" }],
   } }]] });
   const response = await relay.post(opening);
   assert.equal(response.status, 502);

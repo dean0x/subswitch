@@ -16,12 +16,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   The turn limit includes all tool calls and permission prompts. The default hold limit is 150 s per wait for a tool result.
   Several subagents can start at the same time, within the configured limits.
   The route requires a new hook record before it sends each tool call to Claude Code.
-- The `agy` live check has not run. Prevention remains unknown for every class in the [control matrix](README.md#agy-tool-controls-and-live-status).
+  The route does not offer the deferred tool placeholder of Claude Code to `agy`.
+  If your plan does not offer the model, the error names the model and the listed models of the same tier.
+- Two `agy` live checks failed. The start order and the check of the hook arguments are fixed, but the check has not passed yet. Prevention remains unknown for every class in the [control matrix](README.md#agy-tool-controls-and-live-status).
   Treat the route as experimental until that check passes.
+- Subswitch accepts Node, Subswitch and Ollama from the standard Homebrew folders for these new routes.
+  Another admin user of the same Mac can replace these programs. See [Homebrew programs](SECURITY.md#homebrew-programs).
 - Add local Ollama models for Claude Code. Use an `ollama:` model name to select the route.
   The route is on by default. Set `providers.ollama.enabled: false` to turn it off.
   The relay can start an installed Ollama for a chat, or to read its models if no saved list exists. It never installs Ollama or pulls a model.
-  Subswitch does not start an Ollama from Homebrew on Apple silicon; start it yourself, then the route works.
+  On macOS, this includes the Homebrew formula `ollama` in its standard location.
   After the update, stop the old relay and start it again before you use an `ollama:` name. An old relay sends the request to Anthropic.
   No live check has run yet. The `probe:ollama` dry run uses simulated replies.
 

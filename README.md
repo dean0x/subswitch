@@ -1146,8 +1146,10 @@ For the login service, use the [service restart command](#macos-login-service).
 **Requirements.** Install [Ollama](https://ollama.com/download) yourself on macOS or Linux.
 Subswitch supports Ollama versions `0.40.23`, `0.40.24`, and `0.40.25`.
 To let Subswitch start Ollama, use a trusted `/Applications/Ollama.app` on macOS,
-or a trusted `ollama` executable at `/usr/local/bin/ollama`. Subswitch does not search `PATH`.
-Subswitch does not start an Ollama from Homebrew on Apple silicon; start it yourself, then the route works.
+a trusted `ollama` executable at `/usr/local/bin/ollama`, or the Homebrew formula `ollama` on macOS.
+Homebrew must use its standard location, `/opt/homebrew` or `/usr/local`, with its standard folder permissions.
+Another admin user of the same Mac can replace a Homebrew program. See [Homebrew programs](SECURITY.md#homebrew-programs).
+Subswitch does not search `PATH`.
 Use a local model with tool support, a verified runner, and at least 32,768 tokens of context.
 Subswitch never installs or updates Ollama and never pulls a model.
 
@@ -1276,7 +1278,7 @@ See [Model redirect](#model-redirect) for the effects on existing rules.
 ## agy (per-turn route)
 
 The `agy:` route uses your own unmodified Antigravity CLI from Claude Code. It does not support the Codex client.
-The route is off by default. The live check with a real `agy` sign-in has not run. Treat the route as experimental until that check passes.
+The route is off by default. The live check with a real `agy` sign-in has not passed yet. Treat the route as experimental until that check passes.
 
 1. Sign in to `agy` with the Antigravity CLI.
 2. Run `subswitch login agy` and accept the terms notice.
@@ -1286,8 +1288,10 @@ Login checks the installed executable and version, then updates the Subswitch co
 Use a supported native install of `agy` 1.6.1 or later. Subswitch does not start unverified layouts.
 Run `subswitch doctor` with the same Node install as the relay.
 If it reports `hook_path_unsafe`, check the paths to Node, Subswitch and the private state folder.
-Spaces in these paths can prevent startup. Node from Homebrew works.
-The route does not start if Subswitch itself is in the global npm folder of Homebrew, such as `/opt/homebrew/lib/node_modules`.
+Spaces in these paths can prevent startup.
+Node from Homebrew works, and so does Subswitch in the global npm folder of Homebrew, such as `/opt/homebrew/lib/node_modules`.
+Homebrew must have its standard location and folder permissions.
+Another admin user of the same Mac can replace these programs. See [Homebrew programs](SECURITY.md#homebrew-programs).
 If `agy` reports the ACP sign-in error during a turn, the route returns `agy_not_signed_in`.
 If `agy` reports the failure in another form, the route can return `agy_error` instead.
 To turn the route off, remove `providers.agy` from your Subswitch config or set its `enabled` field to `false`.
@@ -1327,6 +1331,10 @@ A fixed-effort ID takes precedence over the request effort. Keep the same effort
 | Neon | `agy:neon`, `agy:gemini-4-neon` | `agy:gemini-4-neon-high`, `agy:gemini-4-neon-xhigh` |
 | Carbon | `agy:carbon`, `agy:gemini-4-carbon` | `agy:gemini-4-carbon-low`, `agy:gemini-4-carbon-medium`, `agy:gemini-4-carbon-high` |
 
+Your Antigravity plan decides which models `agy` offers. The [Antigravity model list](https://antigravity.google/docs/models) gives Hydrogen to all plans.
+Neon and Carbon need a paid plan. To see your models, run `agy models`.
+If `agy` does not offer or accept the model, the route returns `not_found_error` (HTTP 404). The text names the listed models of the same tier.
+
 The turn limit (`requestTimeoutMs`) covers the whole agent turn. It includes all tool calls and permission prompts.
 The stream idle limit (`streamIdleTimeoutMs`) does not count the time while Claude Code runs a tool.
 By default, a Claude Code tool call or permission prompt that takes more than 150 s ends the `agy` conversation with an error.
@@ -1358,16 +1366,20 @@ A hook record, a local refusal or a fake test does not show that the tool did no
 | Class | Controls that can prevent the call | Detection or stop | Evidence | Prevention |
 | --- | --- | --- | --- | --- |
 | A: Built-ins with a permission request | Reject once; private deny hook | Stop on the first tool outside the bridge or on a rejected request | No live refusal yet | `unknown` |
-| B: Built-ins without a permission request, such as web search, image generation and subagents | Private deny hook | Stop on the first tool outside the bridge | First planned live case: web search before any bridge call | `unknown` |
+| B: Built-ins without a permission request, such as web search, image generation and subagents | Private deny hook | Stop on the first tool outside the bridge | One live refusal of a web search (`agy` 1.6.2), in a check that failed | `unknown` |
 | C: Built-ins that user rules permit | Private deny hook | Stop on the first tool outside the bridge | No live case planned | `unknown` |
 | D: Workspace reads and writes | Read-only workspace for writes; private deny hook | Stop on the first tool outside the bridge | The planned start check does not test a read or write refusal | `unknown` |
 | E: Tools of user MCP servers | Reject once; private deny hook | Stop on the first tool outside the bridge or on a rejected request | No live case planned | `unknown` |
 | F: Relay bridge tools | Current tool set; bounded input; one-time approval for a verified call | A new hook record per call; one answer per held call | Planned live bridge round trip and hook record check | `unknown` |
 | G: Client-side ACP methods | No client capability; method refusal | No client method dispatch | A local refusal does not prove that `agy` refused a tool | `unknown` |
 
-Live check: **not run** (not live checked). The hook format comes from the [Antigravity hooks docs](https://antigravity.google/docs/hooks).
-Subswitch follows these docs as of 2026-12-21. The format is not yet verified on `agy` 1.6.1.
-The `call_mcp_tool` tool name, the `agy` sign-in error shape, and the usage and refusal field shapes still need live evidence.
+Live check: **failed** two times (`agy` 1.6.2, 2026-12-22). The check has not passed yet.
+The first check stopped before a prompt. In the second check, `agy` refused the web search, but the hook also refused each other tool.
+Both causes are fixed. No live tool call of Claude Code has passed through the bridge yet.
+The message order in the tests follows recorded `agy` 1.5.21 sessions and those checks.
+The hook format comes from the [Antigravity hooks docs](https://antigravity.google/docs/hooks).
+Subswitch follows these docs as of 2026-12-21. On `agy` 1.6.2 the hook ran and its refusal had effect. A permitted call is not yet verified.
+Subswitch accepts a bridge call by its own name or as `call_mcp_tool` with the bridge and the tool in its input. The form on `agy` 1.6.2, the `agy` sign-in error shape, and the usage and refusal field shapes still need live evidence.
 
 ## Cursor (CLI)
 
@@ -2090,7 +2102,7 @@ An older relay refuses a config file with the new `hints` key.
 | `providers.agy.maxRunOutputTokens` | `32000` | `128000` | Stop at the lower of the route limit and the request's `max_tokens`. |
 | Tool input | 256 KiB | fixed | Refuse an input over the limit. |
 | Tool result | 1 MiB | fixed | Refuse a result at or above the limit. |
-| ACP line and turn output | 1 MiB per line; 64 MiB per turn | fixed | Stop on excess output. |
+| ACP line and turn output | 4 MiB per line; 64 MiB per turn | fixed | Stop on excess output. |
 | ACP stderr | 64 KiB | fixed | Stop on excess output. |
 | MCP request body | 1 MiB | fixed | Refuse an over-limit request. |
 | MCP session count | 1 per process binding | fixed | Refuse a second session. |

@@ -15,7 +15,7 @@ import { object } from "../../src/plain-object.js";
 import { createOllamaRuntime, type OllamaRuntimeDeps, type OllamaRuntimeGeneration } from "../../src/ollama-runtime.js";
 import { err, ok } from "../../src/result.js";
 import type { LogFields } from "../../src/logger.js";
-import { homebrewOllama } from "../fixtures/ollama-homebrew.js";
+import { homebrewEntries, homebrewOllama, homebrewPaths } from "../fixtures/ollama-homebrew.js";
 import { OLLAMA_DISCOVERY_VERSION, ollamaChatChunk, ollamaChatErrorReplies, ollamaShowReply, ollamaTagsRow } from "../fixtures/ollama-replies.js";
 import { doctorOwner, noOllama } from "../helpers/ollama-doctor.js";
 import { makeAccessToken, makeAuthFileContent, startFakeUpstream, startSubswitch, type RecordedRequest, type UpstreamHandler } from "./fake-upstreams.js";
@@ -54,6 +54,8 @@ interface RigOptions {
   readonly config?: Record<string, unknown>;
   readonly handle?: (req: Parameters<UpstreamHandler>[0], res: Parameters<UpstreamHandler>[1]) => boolean;
   readonly binaryFs?: OllamaRuntimeDeps["binaryFs"];
+  readonly spawn?: OllamaRuntimeDeps["spawn"];
+  readonly after?: OllamaRuntimeDeps["after"];
   readonly proveOwner?: OllamaRuntimeDeps["proveOwner"];
   readonly generation?: (generation: OllamaRuntimeGeneration) => OllamaRuntimeGeneration;
   readonly withConnection?: OllamaRuntimeDeps["withConnection"];
@@ -86,11 +88,11 @@ async function start(t: TestContext, options: RigOptions = {}) {
   const ownerPorts: number[] = [];
   let first = true;
   const result = createOllamaRuntime(address, {
-    now: Date.now, after: () => () => {}, snapshotDirectory: "unused-fixture",
+    now: Date.now, after: options.after ?? (() => () => {}), snapshotDirectory: "unused-fixture",
     binaryFs: options.binaryFs ?? { realpath: () => { startCalls.push("install"); throw new Error("ENOENT"); },
       lstat: () => { throw new Error("ENOENT"); }, readlink: () => { throw new Error("ENOENT"); },
       checkExecutable: () => { throw new Error("ENOENT"); }, readBundleExecutable: () => undefined, uid: 501 },
-    spawn: async () => { startCalls.push("spawn"); return err("start_failed"); },
+    spawn: options.spawn ?? (async () => { startCalls.push("spawn"); return err("start_failed"); }),
     readSnapshot: options.readSnapshot ?? (() => err("unsafe")),
     proveOwner: (peer, budget) => {
       ownerPorts.push(peer.client.port);
@@ -788,20 +790,34 @@ test("waits for one start after a refused connect and sends only once", async t 
   assert.equal(rig.chats().length, 1);
 });
 
-test("does not start a stopped Homebrew Ollama on Apple silicon", async t => {
+test("starts a stopped Homebrew Ollama and serves the chat", async t => {
+  const plans: unknown[] = [];
+  const rig = await start(t, { binaryFs: homebrewOllama(),
+    after: (ms, run) => { const timer = setTimeout(run, ms).unref(); return () => clearTimeout(timer); },
+    spawn: async plan => { plans.push(plan); return ok({ exited: () => false }); },
+    withConnection: (address, budget, use, deps) => plans.length === 0
+      ? Promise.resolve(err({ code: "unreachable", connectCause: "refused" }))
+      : withOllamaConnection(address, budget, use, deps) });
+  const reply = await rig.send();
+  assert.equal(reply.status, 200, await reply.text());
+  assert.deepEqual(plans, [{ kind: "homebrew", launcher: "server", command: homebrewPaths().program, args: ["serve"] }]);
+  assert.equal(rig.chats().length, 1);
+});
+
+test("does not start a stopped Homebrew Ollama when all users can write to its folder", async t => {
   const lookups: string[] = [];
-  const rig = await start(t, { binaryFs: homebrewOllama(lookups),
+  const { bin, link } = homebrewPaths();
+  const rig = await start(t, { binaryFs: homebrewOllama(lookups, { [bin]: { ...homebrewEntries.folder, mode: 0o40777 } }),
     withConnection: async () => err({ code: "unreachable", connectCause: "refused" }) });
   const reply = await rig.send();
   assert.equal(reply.status, 400);
   const body = object(await reply.json());
   assert.match(String(object(body?.["error"])?.["message"]), /Subswitch found no Ollama that it can start\./);
-  assert.match(String(object(body?.["error"])?.["message"]), /Subswitch does not start an Ollama from Homebrew on Apple silicon; start it yourself, then the route works\./);
-  assert.ok(lookups.includes("/opt/homebrew/bin/ollama"));
+  assert.ok(lookups.includes(link));
   assert.deepEqual(rig.startCalls, []);
 });
 
-test("serves chat when a Homebrew Ollama on Apple silicon already runs", async t => {
+test("serves chat without an install check when a Homebrew Ollama already runs", async t => {
   const lookups: string[] = [];
   const rig = await start(t, { binaryFs: homebrewOllama(lookups) });
   const reply = await rig.send();
