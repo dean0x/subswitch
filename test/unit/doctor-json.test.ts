@@ -458,10 +458,11 @@ test("fails closed if the serialized report exceeds the byte cap", async (t) => 
 });
 
 test("fails closed if the provider list exceeds its cap", async () => {
+  const loaded = config();
   const length = PROVIDER_IDS.length;
   Object.defineProperty(PROVIDER_IDS, "length", { value: 17 });
   try {
-    assert.deepEqual(await report(defaults()), err("provider_limit"));
+    assert.deepEqual(await report(defaults(), loaded), err("provider_limit"));
   } finally {
     Object.defineProperty(PROVIDER_IDS, "length", { value: length });
   }
