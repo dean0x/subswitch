@@ -1933,7 +1933,7 @@ subswitch models --json | jq .models[].id
 - Schema 1 `providers[].id` uses `anthropic`, `codex`, `together`, `kimi`, `gemini`, and `cursor`.
   The Gemini provider has `state: "removed"`. Its models have `routable: false`.
   `fallbackProvider: "anthropic"` names the default passthrough destination. It has no entries in `models`.
-  For Z.ai, use `subswitch models --json --schema-version 4`. Schemas 1 and 2 omit Z.ai.
+  For Z.ai and Ollama, use `subswitch models --json --schema-version 4`. Schemas 1 and 2 omit these providers.
 - `aliases[].source` is `"derived"` for family aliases from the registry, or
   `"config"` for aliases from the provider config.
 
@@ -2005,25 +2005,27 @@ Only schema 3 reports `routes`. Its provider IDs are `codex` and `claude`, not t
 subswitch models --json --schema-version 4
 ```
 
-Schema 4 accepts only the Claude Code client, which is the default. It returns one compact JSON line from the compiled catalog and local config.
-It does not read sign-in data, start Cursor, or make network calls. Schemas 1 to 3 keep their formats.
+Schema 4 accepts only the Claude Code client, which is the default. It returns one compact JSON line.
+It uses the compiled catalog, local config, and the saved Ollama snapshot for the configured address.
+It does not read sign-in data, start a provider, or make network calls. Schemas 1 to 3 keep their formats.
 
 - `providers` lists the qualifiers and config enablement. Kimi and Cursor show `enabled: true` in auto mode.
   Gemini shows `enabled: false` and `state: "removed"`. Its rows have `picker: false`.
   Cursor also reports `allowPaidModels`.
+  Ollama reports an opaque `endpointId` and a `snapshotRevision`. The revision is `null` if Ollama is off or no valid snapshot exists.
 - `families` includes family winners and models without a family, including all six Together models.
   `modelLine` is the name to put on a Claude Code `model:` line for a picker entry.
   It uses the bare name when that name selects the provider, or a qualified name otherwise.
   Use `picker` to select candidate rows. Not every row is a usable family alias.
   Kimi rows list the effort values the route accepts and report `defaultEffort: "high"`.
-  `billing` is `included`, `paid` or `unknown`. It comes from the compiled billing record that also sets `picker`.
-  Only Cursor rows have this record: plan pool families say `included`, and paid-only families say `paid`.
-  All other rows, unverified Cursor versions included, say `unknown`. Do not read `unknown` as included.
-  Together rows say `unknown` because their list prices are not confirmed. Together requests use your Together balance.
+  Ollama lists only checked local models with their context limits and qualified names.
+  `billing` is `included`, `paid` or `unknown`.
+  Cursor plan pool families and local Ollama models say `included`. Cursor paid-only families say `paid`.
+  All other rows, including unverified Cursor versions, say `unknown`. Do not read `unknown` as included.
+  Together requests use your Together balance.
 - `danglingAliases` lists configured aliases whose targets are not in the catalog. They do not add picker rows.
 
-The catalog does not report live access or verification status.
-`billing` comes from the compiled record and not from your account, so your plan can differ.
+The catalog does not check live access or your account. Your plan can differ from the Cursor billing record.
 
 ## How the Codex leg works
 

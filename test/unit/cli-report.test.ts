@@ -27,6 +27,14 @@ it("shows no available Gemini models and lists only the supplied ignored keys", 
     "  gemini    0 models  (removed); ignored keys: providers.gemini.streamIdleTimeoutMs, providers.gemini.enabled");
 });
 
+it("shows the local model count only while the Ollama route is on", () => {
+  const off = loadConfig({ configPath: "fixture.json", globalConfigPath: false, env: {},
+    readFile: () => JSON.stringify({ providers: { ollama: { enabled: false } } }) });
+  assert.ok(off.ok);
+  assert.equal(formatServeProviderBanner(config.value.config, "ollama", 1), "  ollama    1 model  → local");
+  assert.equal(formatServeProviderBanner(off.value.config, "ollama", 1), "  ollama    0 models  (not turned on)");
+});
+
 it("formats one banner line per rule with its resolved target and applicable tag", () => {
   const loaded = loadConfig({ configPath: "fixture.json", env: {}, globalConfigPath: false,
     readFile: () => JSON.stringify({ modelRedirects: {

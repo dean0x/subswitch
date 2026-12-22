@@ -3,9 +3,64 @@ import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { it } from "node:test";
 import { z } from "zod";
+import { loadConfig } from "../../src/config.js";
+import { buildPickerCatalog } from "../../src/models-catalog.js";
+import { parseOllamaModelId } from "../../src/ollama-models.js";
+import type { OllamaSnapshot } from "../../src/ollama-snapshot.js";
+import { ok } from "../../src/result.js";
+import { doctorEvidence } from "../helpers/ollama-doctor.js";
 import { runCli } from "../helpers/cached-cli-child.js";
 import { cliChildFolders, readExecLog, runCliChild, type CliChildFolders } from "../helpers/cli-child.js";
 import { writeFakeCursorAgent } from "../helpers/cursor-fake-agent.js";
+
+const configResult = loadConfig({ configPath: "fixture.json", globalConfigPath: false, env: {}, readFile: () => "{}" });
+assert.ok(configResult.ok);
+const { config } = configResult.value;
+const local = (name: string): OllamaSnapshot["rows"][number] => ({
+  evidence: doctorEvidence("127.0.0.1:17654", name), verdict: { routable: true, numCtx: 32_768 },
+});
+const snapshot = (rows: OllamaSnapshot["rows"]) => ok({ endpointId: "a".repeat(64), serverVersion: "0.40.23", revision: 17, rows });
+const longName = (i: number) => `${"n".repeat(40)}/${String(i).padStart(3, "0")}${"a".repeat(77)}:latest`;
+
+it("offers only checked local rows and routes by qualified name", () => {
+  const rejected = (["cloud_refused", "model_unverified", "context_unverified"] as const).map(reason => ({
+    evidence: local(`${reason}:latest`).evidence, verdict: { routable: false, reason } as const,
+  }));
+  const { families } = buildPickerCatalog(config, snapshot([local("ns/model:q4"), ...rejected]));
+  assert.deepEqual(families.filter(row => row.provider === "ollama"), [{
+    provider: "ollama", family: null, bareName: null, routedName: "ollama:ns/model:q4", modelLine: "ollama:ns/model:q4",
+    resolvedId: "ns/model:q4", efforts: [], defaultEffort: null, contextWindow: 32_768,
+    aliases: [], routable: true, retired: false, picker: true, billing: "included",
+  }]);
+});
+
+it("fits every compiled row and 256 maximum-length local model names", () => {
+  const compiled = buildPickerCatalog(config).families;
+  const rows = Array.from({ length: 256 }, (_, i) => local(longName(i)));
+  for (const { evidence: { key: { canonicalName } } } of rows) {
+    assert.equal(canonicalName.length, 128);
+    assert.deepEqual(parseOllamaModelId(canonicalName), ok(canonicalName));
+  }
+  const report = buildPickerCatalog(config, snapshot(rows));
+  assert.deepEqual(report.families.slice(0, compiled.length), compiled);
+  assert.equal(report.families.length, compiled.length + 256);
+  assert.ok(report.families.length <= 1_024);
+  assert.ok(Buffer.byteLength(`${JSON.stringify(report)}\n`) <= 256 * 1024);
+});
+
+it("keeps compiled rows and drops excess local rows in snapshot order", () => {
+  const compiled = buildPickerCatalog(config).families;
+  const rows = Array.from({ length: 500 }, (_, i) => local(longName(i)));
+  const report = buildPickerCatalog(config, snapshot(rows));
+  const kept = report.families.slice(compiled.length);
+  assert.deepEqual(report.families.slice(0, compiled.length), compiled);
+  assert.deepEqual(kept.map(row => row.resolvedId), rows.slice(0, kept.length).map(row => row.evidence.key.canonicalName));
+  const size = Buffer.byteLength(`${JSON.stringify(report)}\n`);
+  assert.ok(size <= 256 * 1024);
+  assert.ok(report.families.length <= 1_024);
+  assert.ok(kept.length > 256 && kept.length < rows.length);
+  assert.ok(size + Buffer.byteLength(JSON.stringify(kept[0])) + 1 > 256 * 1024);
+});
 
 const args = ["models", "--json", "--schema-version", "4"];
 const row = z.object({
@@ -36,6 +91,7 @@ it("TP-49 reads no credential, makes no network call and starts no Cursor proces
   const binaryPath = await writeFakeCursorAgent(folders.home, { models: { stdout: "grok-4.7-high - Fixture\n" } });
   await writeFile(configPath, JSON.stringify({ providers: {
     codex: { authFile }, kimi: { authFile: kimiFile, region: "mainland-cn" }, gemini: {}, cursor: { binaryPath },
+    ollama: { enabled: false },
   } }));
   const options = { env: { SUBSWITCH_CONFIG: configPath, SUBSWITCH_TEST_FS_SYNC_READS: "1",
     SUBSWITCH_TEST_DOCTOR_JSON: "darwin", SUBSWITCH_TEST_CURSOR_FAKE: "1" }, recordFsUnder: watch, offlineDarwin: true };

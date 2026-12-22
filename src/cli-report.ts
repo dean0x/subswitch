@@ -41,10 +41,11 @@ const cursorBannerCount = (allowPaidModels: boolean): number => CURSOR_FAMILIES.
   return billing === "pool" || (billing === "paid-only" && allowPaidModels);
 }).length;
 
-/** Use only config and compiled model versions, not sign-in or provider probes. */
-export const formatServeProviderBanner = (config: Config, id: ProviderId): string => {
+/** Use only config, compiled versions and the saved local model count. */
+export const formatServeProviderBanner = (config: Config, id: ProviderId, ollamaCount = 0): string => {
   const state = directProviderState(config, id);
   const credential = providerConfigFor(config, id);
+  if (id === "ollama") return formatProviderBanner(id, state.requestable ? ollamaCount : 0, credential, state.kind);
   if (state.kind === "removed") {
     const row = formatProviderBanner(id, 0, credential, state.kind);
     const keys = id === "gemini" ? config.ignoredGeminiKeys : undefined;

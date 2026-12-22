@@ -18,6 +18,7 @@ import { systemClock } from "../../src/routing/clock.js";
 import { createOllamaRuntime } from "../../src/ollama-runtime.js";
 import { buildDeps, createProxyServer, listenServer, liveOllamaDeps } from "../../src/server.js";
 import { chatChunk, chatSse } from "../helpers/chat-sse.js";
+import { cliChildFolders, runCliChild } from "../helpers/cli-child.js";
 import { buildTestDeps, refusingProviderDeps } from "../helpers/server-deps.js";
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -206,7 +207,9 @@ it("reports the accepted Ollama gate and only the selected snapshot without a ne
   t.after(() => Promise.all([selected.close(), other.close()]));
   const address = new URL(selected.url).host;
   const otherAddress = new URL(other.url).host;
-  const deps = liveOllamaDeps({ home: authDir, env: { XDG_CACHE_HOME: authDir }, childSpawn: () => assert.fail("Unexpected spawn") });
+  const folders = await cliChildFolders();
+  t.after(() => rm(folders.home, { recursive: true, force: true }));
+  const deps = liveOllamaDeps({ home: folders.home, env: { XDG_CACHE_HOME: folders.cacheHome }, childSpawn: () => assert.fail("Unexpected spawn") });
   for (const [host, revision] of [[address, 17], [otherAddress, 93]] as const) {
     const staged = await deps.stageSnapshot?.(deps.snapshotDirectory, host, { serverVersion: "0.40.25", evidence: [], revision });
     assert.ok(staged?.ok);
@@ -230,11 +233,22 @@ it("reports the accepted Ollama gate and only the selected snapshot without a ne
   const health = async () => HealthWithoutRedirectsSchema.parse(await (await fetch(
     `http://127.0.0.1:${bound.port}/__subswitch/health`, { signal: t.signal })).json()).ollama;
   const endpointId = createHash("sha256").update(address).digest("hex");
-  assert.deepEqual(await health(), { enabled: true, endpointId, snapshotRevision: 17 });
+  const catalogProvider = async (enabled: boolean) => {
+    await writeFile(folders.configFile, JSON.stringify({ providers: { ollama: { address, enabled } } }));
+    const catalog = await runCliChild(folders, ["models", "--json", "--schema-version", "4"]);
+    assert.equal(catalog.code, 0, catalog.stderr);
+    const { providers } = z.object({ providers: z.array(z.looseObject({ id: z.string() })) }).parse(JSON.parse(catalog.stdout));
+    return providers.find(({ id }) => id === "ollama");
+  };
+  const live = await health();
+  assert.deepEqual(live, { enabled: true, endpointId, snapshotRevision: 17 });
+  assert.deepEqual(await catalogProvider(true), { id: "ollama", qualifier: "ollama:", ...live });
   const accepted = built.value.buildReloadSnapshot(off.value, start.value, snapshot);
   assert.ok(accepted.ok);
   snapshot = accepted.value;
-  assert.deepEqual(await health(), { enabled: false, endpointId, snapshotRevision: null });
+  const inactive = await health();
+  assert.deepEqual(inactive, { enabled: false, endpointId, snapshotRevision: null });
+  assert.deepEqual(await catalogProvider(false), { id: "ollama", qualifier: "ollama:", ...inactive });
   assert.equal(selected.connectionCount + other.connectionCount, 0);
 });
 

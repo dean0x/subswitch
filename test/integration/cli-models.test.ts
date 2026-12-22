@@ -65,6 +65,8 @@ describe("CLI models", () => {
       providers: z.array(z.object({ id: z.string() })) }).parse(JSON.parse(json.stdout));
     assert.equal(report.models.some(row => row.provider === "zai"), false);
     assert.equal(report.providers.some(row => row.id === "zai"), false);
+    assert.equal(report.models.some(row => row.provider === "ollama"), false);
+    assert.equal(report.providers.some(row => row.id === "ollama"), false);
   });
 
   it("exits 0 and prints sol with its canonical ID gpt-6.2-sol", async () => {
