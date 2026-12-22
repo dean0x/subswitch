@@ -266,7 +266,9 @@ test("refuses unsupported fields and invalid history before any provider work", 
     ["field_unsupported", { thinking: { type: "alternate" } }],
     ["tool_unsupported", { tools: [{ ...tool, type: "web_search_20250305" }] }],
     ["tool_unsupported", { tools: [{ ...tool, type: "other" }] }],
-    ["tool_unsupported", { tools: [{ ...tool, defer_loading: true }] }],
+    ["tool_unsupported", { tools: [{ ...tool, type: "web_search_20250305", defer_loading: true }] }],
+    ["field_unsupported", { thinking: { type: "adaptive", display: "summarized" } }],
+    ["request_invalid", { messages: toolHistory(resultBlock([{ type: "tool_reference", tool_name: "bad name" }])) }],
     ["image_url", { messages: userBlocks({ type: "image", source: { type: "url", url: "https://example.test" } }) }],
     ["request_invalid", { messages: userBlocks({ type: "image", source: { type: "base64", media_type: "image/png", data: "?" } }) }],
     ["request_invalid", { messages: toolHistory(resultBlock("ok"), resultBlock("duplicate")) }],
@@ -287,6 +289,53 @@ test("refuses unsupported fields and invalid history before any provider work", 
   assert.equal(rig.fake.connectionCount, 0);
   assert.deepEqual(rig.startCalls, []);
 });
+
+// The forms of Claude Code 2.1.355, recorded with the real client and a test server.
+const CLIENT = { stream: true, thinking: { type: "adaptive", display: "updates" }, output_config: { effort: "high" },
+  context_management: { edits: [{ type: "clear_thinking_20251015", keep: "all" }] } };
+const clientTool = (name: string, defer = false) => ({ name, description: name, input_schema: { type: "object" }, ...(defer ? { defer_loading: true } : {}) });
+const CLIENT_TOOLS = [clientTool("Agent"), clientTool("Read"), clientTool("ToolSearch"), clientTool("DeferredToolPlaceholder", true)];
+const FOUND_TOOLS = [...CLIENT_TOOLS.slice(0, 3), clientTool("WebFetch", true), clientTool("DeferredToolPlaceholder", true)];
+const clientCall = (id: string, name: string) => ({ role: "assistant", content: [{ type: "tool_use", id, name, input: {} }] });
+const clientResult = (id: string, content: unknown) => ({ role: "user", content: [{ type: "tool_result", tool_use_id: id, content }] });
+const note = (content: unknown) => ({ role: "system", content });
+const answer = { role: "assistant", content: [{ type: "text", text: "answer" }] };
+const OPENING = [...userBlocks({ type: "text", text: "context" }, { type: "text", text: "fixture prompt" }), note([{ type: "text", text: "note" }])];
+const SEARCHED = [...OPENING, clientCall("call_1", "ToolSearch"), clientResult("call_1", [{ type: "tool_reference", tool_name: "WebFetch" }])];
+
+for (const [label, steps] of [
+  ["from a tool search to the use of the found tool", [
+    [CLIENT_TOOLS, OPENING, ["Agent", "Read", "ToolSearch"]],
+    [FOUND_TOOLS, SEARCHED, ["Agent", "Read", "ToolSearch", "WebFetch"]],
+    [FOUND_TOOLS, [...SEARCHED, clientCall("call_2", "WebFetch"), clientResult("call_2", "page")], ["Agent", "Read", "ToolSearch", "WebFetch"]],
+  ]],
+  ["after a compact, with a new search for the same tool", [
+    [FOUND_TOOLS, [{ role: "user", content: "summary" }, answer, ...OPENING], ["Agent", "Read", "ToolSearch"]],
+    [FOUND_TOOLS, [{ role: "user", content: "summary" }, answer, ...SEARCHED], ["Agent", "Read", "ToolSearch", "WebFetch"]],
+  ]],
+  ["with a subagent", [
+    [CLIENT_TOOLS, OPENING, ["Agent", "Read", "ToolSearch"]],
+    [CLIENT_TOOLS.slice(1), OPENING, ["Read", "ToolSearch"], "omitted"],
+    [CLIENT_TOOLS.slice(1), [...OPENING, clientCall("call_3", "Read"), clientResult("call_3", "file"), note("late note")], ["Read", "ToolSearch"], "omitted"],
+    [CLIENT_TOOLS, [...OPENING, clientCall("call_4", "Agent"), clientResult("call_4", "done")], ["Agent", "Read", "ToolSearch"]],
+  ]],
+] as const) {
+  test(`takes each request of a Claude Code conversation ${label}`, async t => {
+    const rig = await start(t);
+    rig.setShow({ ...ollamaShowReply, capabilities: ["tools", "thinking"] });
+    for (const [tools, messages, , display = "updates"] of steps) {
+      const reply = await rig.send(requestBody({ ...CLIENT, thinking: { type: "adaptive", display }, tools, messages }));
+      assert.equal(reply.status, 200, await reply.text());
+    }
+    const bodies = rig.chats().map(bodyOf);
+    assert.deepEqual(bodies.map(({ tools }) => (tools as { function: { name: string } }[]).map(row => row.function.name)), steps.map(([, , names]) => names));
+    for (const body of bodies) {
+      assert.equal(body["think"], true);
+      assert.doesNotMatch(JSON.stringify(body), /display|defer|tool_reference/i);
+      assert.match(JSON.stringify(body["messages"]), /<system-reminder>\\nnote\\n<\/system-reminder>/);
+    }
+  });
+}
 
 test("maps allowed fields and logs only codes for drops", async t => {
   const rig = await start(t);
