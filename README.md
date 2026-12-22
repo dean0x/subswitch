@@ -1726,6 +1726,8 @@ system entry to the top-level `system` field. A leading entry comes before the f
 user or assistant message. A later text-only `role: "system"` entry keeps its position,
 role and content in `messages[]`. This form is not live-verified.
 SubSwitch refuses a system entry with a non-text block before it sends the request.
+SubSwitch does not send `context_management` or the `thinking.display` values that need a beta header, for example `updates`.
+The values `summarized` and `omitted` go to the target. Without `context_management`, the target uses its own default for earlier thinking.
 The explicit Messages probe supports only [simulated dry runs](e2e/README.md#explicit-messages-route-probe).
 
 A custom endpoint can ignore the entry without an error. If it returns 400
