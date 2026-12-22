@@ -5,7 +5,7 @@ import { once } from "node:events";
 import { copyFileSync, mkdirSync, renameSync, rmSync } from "node:fs";
 import { request } from "node:http";
 import { createServer } from "node:net";
-import { chmod, link, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, copyFile, link, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { describe, it } from "node:test";
@@ -92,15 +92,16 @@ it("gives the exact binary and its hash to the live run", async () => {
 
 describe("exact binary", () => {
   const { binaryFs } = liveOllamaDeps();
-  // The fake server records its path, its arguments and its environment. Then it waits.
-  const script = (out: string) => `#!/bin/sh\nprintf '%s\\n' "$0" "$*" "cloud=$OLLAMA_NO_CLOUD" "host=$OLLAMA_HOST" "models=$OLLAMA_MODELS" > '${out}.tmp'\nmv '${out}.tmp' '${out}'\nexec sleep 20\n`;
-  const setup = async (t: TestContext) => {
+  const FACT_LINES = 5;
+  // The fake server records its path, its arguments and its environment. Then it waits. It starts no other process.
+  const script = (out: string) => `#!/bin/sh\nprintf '%s\\n' "$0" "$*" "cloud=$OLLAMA_NO_CLOUD" "host=$OLLAMA_HOST" "models=$OLLAMA_MODELS" > '${out}'\nexec sleep 20\n`;
+  const setup = async (t: TestContext, content = script) => {
     const root = await evidenceRoot(t);
     const bin = join(root, "bin");
     await mkdir(bin, { mode: 0o700 });
     const path = join(bin, "ollama");
     const out = join(root, "out");
-    await writeFile(path, script(out), { mode: 0o700 });
+    await writeFile(path, content(out), { mode: 0o700 });
     const sha256 = createHash("sha256").update(await readFile(path)).digest("hex");
     return { root, bin, path, out, sha256 };
   };
@@ -119,8 +120,8 @@ describe("exact binary", () => {
   };
   const recorded = async (out: string) => {
     for (let poll = 0; poll < 100; poll++) {
-      const text = await readFile(out, "utf8").catch(() => undefined);
-      if (text !== undefined) return text.trim().split("\n");
+      const lines = (await readFile(out, "utf8").catch(() => "")).split("\n");
+      if (lines.length > FACT_LINES) return lines.slice(0, FACT_LINES);
       await sleep(50);
     }
     return assert.fail("The fake server did not start");
@@ -160,8 +161,8 @@ describe("exact binary", () => {
   ];
   for (const [name, change] of exchanges) it(`stops the child if the file ${name} after the hash`, async (t) => {
     const { startPinned } = await import(binaryPath);
-    const files = await setup(t);
-    await writeFile(join(files.root, "other"), "#!/bin/sh\nexec sleep 20\n", { mode: 0o700 });
+    const files = await setup(t, () => "#!/bin/sh\nexec sleep 20\n");
+    await copyFile(files.path, join(files.root, "other"));
     // Linux can move file times in steps of some milliseconds. The change must fall in a later step.
     await sleep(20);
     const { children, signals, launch } = launchCounter(...change(files));
