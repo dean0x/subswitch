@@ -3,10 +3,10 @@ import { it } from "node:test";
 import { AGY_ERRORS } from "../../src/agy-errors.js";
 import { AGY_FIXED_LIMITS } from "../../src/agy-limits.js";
 
-it("defines one non-retryable reply and distinct event for each agy failure", () => {
+it("defines one reply and distinct event for each agy failure", () => {
   assert.deepEqual(new Set(Object.keys(AGY_ERRORS)), new Set([
     "acp_protocol", "agy_error", "agy_not_signed_in", "bad_id", "binary_missing", "builtin_tool_blocked", "busy",
-    "controls_unavailable", "conversation_busy", "conversation_cap", "document_unsupported", "forced_tool_choice",
+    "controls_unavailable", "conversation_busy", "conversation_cap", "document_unsupported", "eviction_pending", "forced_tool_choice",
     "image_unsupported", "invalid_request", "late_tool_call", "launcher_unverified", "permission_unanswerable", "process_cap",
     "process_exited", "prompt_too_large", "relay_shutting_down", "result_not_used", "start_failed", "start_timeout",
     "stop_sequences_unsupported", "stream_idle", "system_text_changed", "tool_id_collision", "tool_list_changed",
@@ -14,11 +14,18 @@ it("defines one non-retryable reply and distinct event for each agy failure", ()
   ]));
   const entries = Object.values(AGY_ERRORS);
   assert.equal(new Set(entries.map(row => row.event)).size, entries.length);
-  for (const row of entries) {
+  for (const [code, row] of Object.entries(AGY_ERRORS)) {
     assert.match(row.event, /^agy_[a-z_]+$/);
-    assert.deepEqual(row.headers, { "x-should-retry": "false" });
+    if (code !== "eviction_pending") assert.deepEqual(row.headers, { "x-should-retry": "false" });
     assert.ok(row.text.length > 0);
   }
+});
+
+it("permits a retry after a start fails to complete eviction", () => {
+  assert.partialDeepStrictEqual(AGY_ERRORS, {
+    eviction_pending: { status: 429, type: "rate_limit_error", text: "Subswitch did not start agy because cleanup did not finish." },
+  });
+  assert.deepEqual(AGY_ERRORS.eviction_pending.headers, { "retry-after": "30" });
 });
 
 it("gives a fixed sign-in hint and no CLI detail in a turn failure", () => {
@@ -36,6 +43,8 @@ it("defines hard limits for the ACP, MCP, tool, and retry boundaries", () => {
   assert.deepEqual(AGY_FIXED_LIMITS, {
     maxToolResultBytes: 1_048_576,
     maxToolInputBytes: 262_144,
+    maxHookInputBytes: 2_097_152,
+    maxHookEvidenceBytes: 65_536,
     maxAcpLineBytes: 1_048_576,
     maxAcpTurnBytes: 67_108_864,
     maxStderrBytes: 65_536,

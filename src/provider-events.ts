@@ -179,6 +179,7 @@ export const AGY_EVENTS = {
   controlsUnavailable: "agy_controls_unavailable",
   conversationBusy: "agy_conversation_busy",
   conversationCap: "agy_conversation_cap",
+  evictionPending: "agy_eviction_pending",
   lateToolCall: "agy_late_tool_call",
   launcherUnverified: "agy_launcher_unverified",
   permissionUnanswerable: "agy_permission_unanswerable",

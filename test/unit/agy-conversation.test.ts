@@ -21,7 +21,8 @@ const options = { maxConversations: 4, maxLiveProcesses: 2, maxActivePrompts: 2,
   streamIdleTimeoutMs: 200, maxPromptBytes: 4096, maxRunOutputTokens: 32_000 };
 
 type Check = (phase: "prompt" | "answer" | readonly string[]) => Promise<ReturnType<typeof ok<void>>>;
-const rig = (limits: Partial<typeof options> = {}, ids: readonly string[] = [], beforeStart?: () => Promise<void>, check?: Check) => {
+const rig = (limits: Partial<typeof options> = {}, ids: readonly string[] = [], beforeStart?: (index: number) => Promise<void>,
+  check?: Check, afterStop?: (index: number) => Promise<void>) => {
   let now = 0;
   let draws = 0;
   const timers = new Map<() => void, number>();
@@ -36,9 +37,10 @@ const rig = (limits: Partial<typeof options> = {}, ids: readonly string[] = [], 
     reportPrevention: (result: string) => { events.push(result); },
     recordUsage: (sample: unknown) => { usage.push(sample); },
     start: async (context) => {
-      const peer = fakeProcess(context, check);
+      const index = processes.length;
+      const peer = fakeProcess(context, check, () => afterStop?.(index));
       processes.push(peer);
-      if (beforeStart !== undefined) await beforeStart();
+      if (beforeStart !== undefined) await beforeStart(index);
       return ok(peer.session);
     },
   };
@@ -58,7 +60,8 @@ const rig = (limits: Partial<typeof options> = {}, ids: readonly string[] = [], 
   return { submit, advance, process, processes, manager, events, usage };
 };
 
-const fakeProcess = (ctx: Parameters<AgyConversationDeps["start"]>[0], checkControls: Check = async () => ok(undefined)) => {
+const fakeProcess = (ctx: Parameters<AgyConversationDeps["start"]>[0], checkControls: Check = async () => ok(undefined),
+  afterStop?: () => Promise<void> | undefined) => {
   const prompts: string[] = [];
   const operations: string[] = [];
   const sessionOwner = {};
@@ -70,7 +73,7 @@ const fakeProcess = (ctx: Parameters<AgyConversationDeps["start"]>[0], checkCont
     prompt: (prompt) => { prompts.push(prompt); const run = deferred<Awaited<ReturnType<AgySession["prompt"]>>>(); turns.push(run); return run.promise; },
     cancel: () => { operations.push("cancel"); return ok(undefined); },
     revoke: () => {},
-    stop: async () => { operations.push("stop"); },
+    stop: async () => { operations.push("stop"); await afterStop?.(); },
   };
   const call = (opts: { closeOnAnswer?: boolean } = {}) => {
     const answers: AgyMcpToolResult[] = [];
@@ -165,6 +168,63 @@ it("consumes admitted results and refuses the same request while their check wai
   assert.deepEqual(h.second.answers, []);
   assert.deepEqual(next.failures, ["result_not_used"]);
 });
+
+it("gives agy a full silence interval after Claude Code returns held results", async () => {
+  const r = rig({ streamIdleTimeoutMs: 300_000, requestTimeoutMs: 600_000 });
+  const h = await holdTwo(r);
+  r.advance(145_000);
+  const next = r.submit([...h.history, user([result(h.a), result(h.b)])]);
+  assert.ok(next.admitted.ok);
+  await tick();
+  r.advance(155_000);
+  assert.deepEqual(next.failures, []);
+  r.advance(144_999);
+  assert.deepEqual(next.failures, []);
+  r.advance(1);
+  assert.deepEqual(next.failures, ["stream_idle"]);
+});
+
+it("does not restart the silence timer on an update while held", async () => {
+  const r = rig();
+  const h = await holdTwo(r);
+  h.peer.updateText("held text");
+  r.advance(201);
+  const next = r.submit([...h.history, user([result(h.a), result(h.b)])]);
+  assert.ok(next.admitted.ok);
+  await tick();
+  h.peer.end();
+  await tick();
+  assert.deepEqual(next.deltas, ["held text"]);
+  assert.deepEqual(next.ends, ["end_turn"]);
+  assert.deepEqual(r.events, []);
+});
+
+for (const blocked of ["prompt", "release", "answer"] as const) {
+  it(`enforces the turn deadline while the ${blocked} control check waits`, async () => {
+    const gate = deferred<ReturnType<typeof ok<void>>>();
+    const check: Check = (phase) => (typeof phase === "string" ? phase : "release") === blocked
+      ? gate.promise : Promise.resolve(ok(undefined));
+    const r = rig({ requestTimeoutMs: 100, streamIdleTimeoutMs: 400 }, [], undefined, check);
+    const { peer, res, input } = await begin(r);
+    const call = blocked === "prompt" ? undefined : peer.call();
+    if (call !== undefined) { assert.ok(call.held.ok); r.advance(10); await tick(); }
+    let reply = res;
+    if (blocked === "answer") {
+      const id = res.uses[0]?.id;
+      assert.ok(id);
+      reply = r.submit([...input, assistant(res.uses), user([result(id)])]);
+    }
+    assert.ok(reply.admitted.ok);
+    r.advance(100);
+    assert.deepEqual(reply.failures, ["turn_timeout"]);
+    gate.resolve(ok(undefined));
+    await tick();
+    assert.deepEqual(reply.uses, []);
+    assert.deepEqual(call?.answers ?? [], []);
+    assert.equal(peer.prompts.length, blocked === "prompt" ? 0 : 1);
+    assert.deepEqual(peer.operations, ["cancel", "stop"]);
+  });
+}
 
 it("answers a whole ordered batch once and resumes the same prompt", async () => {
   const r = rig();
@@ -380,7 +440,47 @@ it("stops a process when cancel grace expires", async () => {
   assert.deepEqual(peer.operations, ["cancel", "stop"]);
 });
 
-it("evicts the least recently used idle process but never a held one", async () => {
+it("evicts the oldest of two idle processes", async () => {
+  const r = rig();
+  for (const [index, name] of ["one", "two"].entries()) {
+    assert.ok(r.submit([user(name)]).admitted.ok);
+    await tick();
+    r.process(index).end();
+    await tick();
+    r.advance(10);
+  }
+  assert.ok(r.submit([user("three")]).admitted.ok);
+  await tick();
+  assert.deepEqual([r.process(0).operations, r.process(1).operations], [["stop"], []]);
+});
+
+for (const cleanCancel of [false, true]) {
+  it(`refuses ambiguous history after two ${cleanCancel ? "clean cancels" : "completed turns"}`, async () => {
+    const r = rig();
+    const input = [user("start")];
+    for (const index of [0, 1]) {
+      const res = r.submit(input);
+      assert.ok(res.admitted.ok);
+      await tick();
+      const peer = r.process(index);
+      peer.updateText("same reply");
+      if (cleanCancel) res.disconnect();
+      peer.end(cleanCancel ? "cancelled" : "end_turn");
+      await tick();
+    }
+    const followUp = [...input, assistant("same reply"), user("next")];
+    assert.deepEqual(r.submit(followUp).admitted, err("conversation_busy"));
+    const operations = cleanCancel ? ["cancel", "stop"] : ["stop"];
+    assert.deepEqual(r.processes.map((peer) => peer.operations), [operations, operations]);
+    await tick();
+    assert.ok(r.submit(followUp).admitted.ok);
+    await tick();
+    assert.equal(r.processes.length, 3);
+    assert.match(r.process(2).prompts.join(""), /same reply/);
+  });
+}
+
+it("evicts an idle process but never a held one", async () => {
   const r = rig({ maxLiveProcesses: 1 });
   const h = await holdTwo(r);
   assert.deepEqual(r.submit([user("other conversation")]).admitted, err("process_cap"));
@@ -416,24 +516,128 @@ it("keeps a held prompt in the active cap and enforces its total deadline", asyn
   assert.deepEqual(r.submit([...h.history, user([result(h.a), result(h.b)])]).admitted, err("result_not_used"));
 });
 
-it("refuses an overlapping process start and accepts a retry after the first start", async () => {
-  const firstStart = deferred<void>();
-  const r = rig({}, [], () => firstStart.promise);
-  const second = [user("second conversation")];
+it("starts distinct conversations in parallel within the active prompt limit", async () => {
+  const gate = deferred<void>();
+  const r = rig({ maxLiveProcesses: 3 }, [], () => gate.promise);
   assert.ok(r.submit([user("first conversation")]).admitted.ok);
-  assert.deepEqual(r.submit(second).admitted, err("busy"));
+  assert.ok(r.submit([user("second conversation")]).admitted.ok);
+  assert.deepEqual(r.submit([user("third conversation")]).admitted, err("busy"));
+  await tick();
+  assert.deepEqual(r.processes.map((peer) => peer.prompts.length), [0, 0]);
+  gate.resolve(undefined);
+  await tick();
+  assert.deepEqual(r.processes.map((peer) => peer.prompts.length), [1, 1]);
+});
+
+it("refuses a parallel start with the same history", async () => {
+  const r = rig();
+  const input = [user("same conversation")];
+  assert.ok(r.submit(input).admitted.ok);
+  assert.deepEqual(r.submit(input).admitted, err("conversation_busy"));
   await tick();
   assert.equal(r.processes.length, 1);
-  assert.deepEqual(r.process().prompts, []);
-  assert.deepEqual(r.submit(second).admitted, err("busy"));
-  firstStart.resolve(undefined);
+});
+
+it("reserves distinct idle processes before two same-tick starts wait for cleanup", async () => {
+  const cleanups = [deferred<void>(), deferred<void>()];
+  const r = rig({ maxActivePrompts: 3, maxConversations: 5 }, [], undefined, undefined, (index) =>
+    cleanups[index]?.promise ?? Promise.resolve());
+  const first = await begin(r);
+  assert.ok(r.submit([user("second conversation")]).admitted.ok);
   await tick();
-  assert.ok(r.submit(second).admitted.ok);
+  for (const peer of r.processes) { peer.updateText("done"); peer.end(); }
+  await tick();
+
+  assert.ok(r.submit([user("replace first")]).admitted.ok);
+  assert.ok(r.submit([user("replace second")]).admitted.ok);
+  assert.deepEqual(r.submit([...first.input, assistant("done"), user("next")]).admitted, err("process_cap"));
+  await tick();
+  assert.deepEqual(r.processes.map((peer) => peer.operations), [["stop"], ["stop"]]);
+  cleanups[1]?.resolve(undefined);
+  await tick();
+  assert.equal(r.processes.length, 3);
+  assert.match(r.process(2).prompts.join(""), /replace second/);
+  cleanups[0]?.resolve(undefined);
+  await tick();
+  assert.equal(r.processes.length, 4);
+  assert.match(r.process(3).prompts.join(""), /replace first/);
+});
+
+it("does not start a replacement when eviction cleanup fails", async () => {
+  const r = rig({ maxLiveProcesses: 1 }, [], undefined, undefined, () => Promise.reject(new Error("cleanup failed")));
+  const { peer } = await begin(r);
+  peer.end();
+  await tick();
+  const replacement = r.submit([user("replacement")]);
+  assert.ok(replacement.admitted.ok);
+  await tick();
+  assert.equal(r.processes.length, 1);
+  assert.deepEqual(replacement.failures, ["eviction_pending"]);
+});
+
+it("ends an eviction wait at the start deadline and only retries after cleanup", async () => {
+  const cleanup = deferred<void>();
+  const r = rig({ maxLiveProcesses: 1 }, [], undefined, undefined, () => cleanup.promise);
+  const { peer } = await begin(r);
+  peer.end();
+  await tick();
+  const input = [user("replacement")];
+  const replacement = r.submit(input);
+  assert.ok(replacement.admitted.ok);
+  await tick();
+  r.advance(499);
+  assert.deepEqual(replacement.failures, []);
+  r.advance(1);
+  assert.deepEqual(replacement.failures, ["eviction_pending"]);
+  r.advance(30_000);
+  assert.deepEqual(r.submit(input).admitted, err("process_cap"));
+  cleanup.resolve(undefined);
+  await tick();
+  assert.equal(r.processes.length, 1);
+  assert.ok(r.submit(input).admitted.ok);
   await tick();
   assert.equal(r.processes.length, 2);
-  assert.equal(r.process().prompts.length, 1);
-  assert.equal(r.process(1).prompts.length, 1);
 });
+
+it("delays new starts after a failed start without stopping a concurrent start", async () => {
+  const fail = deferred<void>();
+  const ready = deferred<void>();
+  const r = rig({ maxLiveProcesses: 3, maxActivePrompts: 3 }, [], (index) => [fail.promise, ready.promise][index] ?? Promise.resolve());
+  const first = r.submit([user("fails")]);
+  const second = r.submit([user("works")]);
+  assert.ok(first.admitted.ok && second.admitted.ok);
+  await tick();
+  r.process(0).ctx.onFailure("start_failed");
+  assert.equal(r.process(0).ctx.signal.aborted, true);
+  assert.equal(r.process(1).ctx.signal.aborted, false);
+  fail.resolve(undefined);
+  ready.resolve(undefined);
+  await tick();
+  assert.deepEqual(r.process(0).operations, ["stop"]);
+  assert.deepEqual(first.failures, ["start_failed"]);
+  assert.deepEqual(second.failures, []);
+  assert.equal(r.process(1).prompts.length, 1);
+  assert.deepEqual(r.submit([user("waits")]).admitted, err("start_failed"));
+});
+
+for (const shutdown of [true, false]) {
+  it(`stops ${shutdown ? "both pending starts on shutdown" : "only the disconnected pending start"}`, async () => {
+    const gate = deferred<void>();
+    const r = rig({}, [], () => gate.promise);
+    const first = r.submit([user("first")]);
+    const second = r.submit([user("second")]);
+    assert.ok(first.admitted.ok && second.admitted.ok);
+    await tick();
+    const closed = shutdown ? r.manager.close() : undefined;
+    if (!shutdown) first.disconnect();
+    assert.deepEqual(r.processes.map((peer) => peer.ctx.signal.aborted), [true, shutdown]);
+    gate.resolve(undefined);
+    await tick();
+    assert.deepEqual(r.processes.map((peer) => peer.operations), [["stop"], shutdown ? ["stop"] : []]);
+    assert.deepEqual(r.processes.map((peer) => peer.prompts.length), [0, shutdown ? 0 : 1]);
+    await closed;
+  });
+}
 
 it("refuses a start at its deadline before dispatch and bounds the retry delay", async () => {
   const r = rig();

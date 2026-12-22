@@ -142,6 +142,7 @@ interface Slot {
   state: State;
   turn?: Turn;
   session?: AgySession;
+  eviction?: Slot;
   launch?: Promise<void>;
   cleanup?: Promise<void>;
   timer?: Disarm;
@@ -219,7 +220,6 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
   const slots = new Set<Slot>();
   const liveIds = new Map<string, Slot>();
   const recentIds = new Set<string>();
-  let starting = false;
   let startRetry: { readonly at: number; readonly error: AgyErrorCode } | undefined;
   let closed = false;
   let next = 0;
@@ -236,7 +236,8 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
     reply.signal.addEventListener("abort", disconnect, { once: true });
     slot.unlisten = () => { reply.signal.removeEventListener("abort", disconnect); };
   };
-  const stopTimers = (turn: Turn): void => { turn.deadline?.(); turn.silence?.(); delete turn.deadline; delete turn.silence; };
+  const stopSilence = (turn: Turn): void => { turn.silence?.(); delete turn.silence; };
+  const stopTimers = (turn: Turn): void => { turn.deadline?.(); delete turn.deadline; stopSilence(turn); };
   const releaseIds = (turn: Turn): void => {
     for (const id of turn.entries.keys()) {
       liveIds.delete(id);
@@ -292,6 +293,7 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
     slot.cleanup = Promise.resolve(stopped).then(() => {
       reportPrevention();
       delete slot.session;
+      delete slot.eviction;
       phase(slot, { type: "dead" });
     }, () => { reportPrevention(); deps.report("process_exited"); });
     if (error !== undefined) {
@@ -374,8 +376,9 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
   };
   const handleUpdate = (slot: Slot, update: ObjectValue): void => {
     const turn = slot.turn;
-    const receiving = open(slot.state) || slot.state.type === "held" || slot.state.type === "releasing" || slot.state.type === "answering";
-    if (turn !== undefined && receiving) silence(slot, turn);
+    const streaming = open(slot.state) || slot.state.type === "releasing";
+    const receiving = streaming || slot.state.type === "held" || slot.state.type === "answering";
+    if (turn !== undefined && streaming) silence(slot, turn);
     if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
       handleTool(slot, turn, update);
       return;
@@ -457,6 +460,7 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
       if (!key.ok) { stop(slot, "acp_protocol"); return; }
       for (const entry of entries) entry.sent = true;
       phase(slot, { type: "held", key: key.value });
+      stopSilence(turn);
       clearReply(slot);
       reply.usage?.(segmentUsage(turn));
       reply.tools(uses);
@@ -574,6 +578,7 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
     reply.begin?.(segmentUsage(turn));
     attest(slot, turn, "answer", () => {
       phase(slot, { type: "streaming", reply });
+      silence(slot, turn);
       for (const [index, entry] of entries.entries()) {
         const answer = answers.value[index];
         if (answer === undefined || !entry.call.answer(answer)) { stop(slot, "process_exited"); return; }
@@ -623,17 +628,11 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
   }
 
   const start = (slot: Slot, body: AgyRequest, key: AgyHistoryKey, text: string, reply: AgyConversationReply, evict?: Slot): void => {
-    starting = true;
-    startRetry = undefined;
+    if (evict !== undefined) slot.eviction = evict;
     slots.add(slot);
-    deps.onStart?.();
     const turn = makeTurn(slot, body, key);
+    if (evict !== undefined) stop(evict, undefined, false);
     const launch = async (): Promise<void> => {
-      if (evict !== undefined) {
-        stop(evict, undefined, false);
-        await evict.cleanup;
-        if (evict.state.type !== "dead") { stop(slot, "process_cap"); return; }
-      }
       if (slot.state.type !== "starting") return;
       const context: StartContext = { model: slot.model, conversationId: slot.id, signal: slot.startup.signal,
         currentTurn: () => slot.turn?.mcp, permissionTools: () => open(slot.state) ? slot.turn?.permissionTools : undefined,
@@ -646,10 +645,21 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
       slot.session = result.value;
       prompt(slot, turn, reply, text);
     };
-    // Reserve the slot before the start adapter runs, even when it completes synchronously.
-    slot.launch = Promise.resolve().then(launch).catch(() => { stop(slot, "start_failed"); }).finally(() => { starting = false; });
-    slot.timer = schedule(limits.startTimeoutMs, () => { dispatch(slot, { type: "failure", error: "start_timeout" }); });
+    const run = (): void => {
+      slot.launch = Promise.resolve().then(launch).catch(() => { stop(slot, "start_failed"); });
+    };
+    slot.timer = schedule(limits.startTimeoutMs, () => {
+      stop(slot, slot.eviction === undefined ? "start_timeout" : "eviction_pending");
+    });
     listen(slot, reply);
+    if (evict === undefined) run();
+    else void evict.cleanup?.then(() => {
+      if (slot.state.type !== "starting") return;
+      if (evict.state.type !== "dead") { stop(slot, "eviction_pending"); return; }
+      delete slot.eviction;
+      run();
+    });
+    deps.onStart?.();
   };
 
   const submit = (canonicalModel: string, input: unknown, reply: AgyConversationReply): Outcome => {
@@ -724,8 +734,10 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
     }
     if (!history.some(({ role }) => role === "user")) return err("invalid_request");
     if (startRetry !== undefined && now() < startRetry.at) return err(startRetry.error);
-    if (starting) return err("busy");
-    const live = [...slots].filter(({ state }) => state.type !== "dead");
+    const current = [...slots];
+    // A replacement and its closing process share one process slot until cleanup ends.
+    const live = current.filter(({ state, eviction }) => state.type !== "dead"
+      && (eviction === undefined || eviction.state.type === "dead"));
     let evict: Slot | undefined;
     if (live.length >= limits.maxLiveProcesses) {
       for (const slot of live) {
@@ -734,9 +746,9 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
       }
       if (evict === undefined) return err("process_cap");
     }
-    if (live.filter(({ state }) => active(state)).length >= limits.maxActivePrompts) return err("busy");
+    if (current.filter(({ state }) => active(state)).length >= limits.maxActivePrompts) return err("busy");
     if (slots.size >= limits.maxConversations) {
-      const dead = [...slots].find(({ state }) => state.type === "dead");
+      const dead = current.find(({ state }) => state.type === "dead");
       if (dead === undefined) return err("conversation_cap");
       slots.delete(dead);
     }

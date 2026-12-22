@@ -8,7 +8,7 @@ const NO_RETRY = { "x-should-retry": "false" } as const;
 type AgyErrorEntry = AnthropicError & {
   readonly text: string;
   readonly event: (typeof AGY_EVENTS)[keyof typeof AGY_EVENTS];
-  readonly headers: typeof NO_RETRY;
+  readonly headers: typeof NO_RETRY | { readonly "retry-after": string };
 };
 
 /** One fixed row per failure. Use the same type and text in JSON and SSE. */
@@ -32,6 +32,11 @@ export const AGY_ERRORS = {
   process_cap: {
     status: 429, type: "rate_limit_error", event: AGY_EVENTS.processCap, headers: NO_RETRY,
     text: "Subswitch has reached the limit for live agy processes.",
+  },
+  eviction_pending: {
+    status: 429, type: "rate_limit_error", event: AGY_EVENTS.evictionPending,
+    headers: { "retry-after": String(AGY_FIXED_LIMITS.startRetryDelayMs / 1000) },
+    text: "Subswitch did not start agy because cleanup did not finish.",
   },
   busy: {
     status: 429, type: "rate_limit_error", event: AGY_EVENTS.busy, headers: NO_RETRY,
