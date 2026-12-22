@@ -175,7 +175,7 @@ it("TP-122: auto Cursor stays idle at bind, on health, in diagnostics and on Cla
   t.after(proxy.close);
   const folders = await cliChildFolders();
   t.after(() => rm(folders.home, { recursive: true, force: true }));
-  await writeFile(folders.configFile, JSON.stringify(await offlineDoctorConfig({ providers: { together: undefined } })));
+  await writeFile(folders.configFile, JSON.stringify(await offlineDoctorConfig({ providers: { together: undefined, ollama: { enabled: false } } })));
   const bin = join(folders.cacheHome, "bin");
   await mkdir(bin, { recursive: true });
   await writeFile(join(bin, "agent"), "", { mode: 0o600 });
