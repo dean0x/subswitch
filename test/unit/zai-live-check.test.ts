@@ -64,13 +64,14 @@ async function runToolSearch(t: TestContext, answer: () => Response, answered = 
   const scratch = await mkdtemp(join(await realpath(tmpdir()), "zai-search-"));
   t.after(() => rm(scratch, { recursive: true, force: true }));
   const sent: Record<string, unknown>[] = [];
+  const simple: Record<string, unknown>[] = [];
   const simulate: Simulate = async (fixture, name, init) => {
-    if (name === "tool_search") sent.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+    (name === "tool_search" ? sent : simple).push(JSON.parse(String(init.body)) as Record<string, unknown>);
     return name === answered ? answer() : simulatedWire(fixture, name, init);
   };
   const result = await exerciseDry(scratch, new AbortController().signal, simulate);
   assert.ok(result);
-  return { result, sent, last: result.checks.at(-1), others: result.checks.slice(0, -1) };
+  return { result, sent, simple, last: result.checks.at(-1), others: result.checks.slice(0, -1) };
 }
 
 for (const [label, answer, expected] of [
@@ -107,8 +108,23 @@ it("sends only plain forms to Z.ai in the tool search case", async t => {
     { type: "tool_result", tool_use_id: "toolu_search", content: [{ type: "text", text: "Tool found: read_fixture" }] },
     { type: "text", text: "<system-reminder>\nThe search is complete.\n</system-reminder>" },
   ]);
-  assert.doesNotMatch(JSON.stringify(sent), /tool_reference|defer_loading|DeferredToolPlaceholder|"system"/);
+  assert.doesNotMatch(JSON.stringify(sent), /tool_reference|defer_loading|DeferredToolPlaceholder|"role":"system"/);
   assert.equal(max_tokens, 256);
+});
+
+it("sends the other fields of a Claude Code request in the tool search case only", async t => {
+  const { sent, simple } = await runToolSearch(t, sse(textStream));
+  const { tools: _tools, messages: _messages, ...fields } = sent[0] ?? {};
+  assert.deepEqual(fields, {
+    model: "glm-5.4", max_tokens: 256, stream: true,
+    system: [{ type: "text", text: "You are a coding agent.", cache_control: { type: "ephemeral" } }],
+    thinking: { type: "adaptive" }, output_config: { effort: "high" },
+    context_management: { edits: [{ type: "clear_thinking_20251015", keep: "all" }] },
+  });
+  assert.equal(simple.length, 8);
+  for (const body of simple) {
+    for (const field of ["system", "thinking", "context_management"]) assert.equal(Object.hasOwn(body, field), false);
+  }
 });
 
 it("reports that the tool search case was not sent after an earlier local refusal", async t => {
@@ -125,15 +141,23 @@ it("accepts a call of the found tool as a normal message", async t => {
   assert.equal(last?.ok, true);
 });
 
-it("sends a tool search request only with the exact tools and messages", async t => {
+it("sends a tool search request only with the exact fields of the client request", async t => {
   const { sent } = await runToolSearch(t, sse(textStream));
-  const { tools, messages } = sent[0] ?? {};
-  for (const [change, attempts] of [[{ tools, messages }, 1], [{ messages }, 0], [{ tools }, 0]] as const) {
+  const body = sent[0] ?? {};
+  const attemptsFor = async (changed: Record<string, unknown>) => {
     const cap = capTransport("live", async () => new Response(null, { status: 204 }), "fixed", new AbortController().signal);
     cap.begin("tool_search");
-    await cap.capped(URL, request({ ...base, ...change }));
-    assert.equal(cap.attempts, attempts);
+    await cap.capped(URL, request(changed));
+    return cap.attempts;
+  };
+  assert.equal(await attemptsFor(body), 1);
+  for (const field of ["system", "thinking", "output_config", "context_management", "tools", "messages"]) {
+    const { [field]: removed, ...rest } = body;
+    assert.notEqual(removed, undefined, field);
+    assert.equal(await attemptsFor(rest), 0, field);
   }
+  assert.equal(await attemptsFor({ ...body, thinking: { type: "adaptive", display: "updates" } }), 0);
+  assert.equal(await attemptsFor({ ...body, other: true }), 0);
 });
 
 const fixtureName = "probe-12345678-1234-1234-1234-123456789abc";

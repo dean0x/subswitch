@@ -107,7 +107,7 @@ export function capTransport(mode: Mode, wire: (name: ProbeName, url: string, in
     if (body === undefined || body["model"] !== WIRE_MODEL || body["stream"] !== true || "metadata" in body) return deny();
     const tokens = body["max_tokens"];
     if (typeof tokens !== "number" || !Number.isInteger(tokens) || tokens < 1 || tokens > MAX_TOKENS) return deny();
-    if (permit.name === "tool_search" ? !hasPlainToolSearch(body) : !hasExpectedTurns(permit.name, body, readOutput)) return deny();
+    if (permit.name === "tool_search" ? !isToolSearchWire(body) : !hasExpectedTurns(permit.name, body, readOutput)) return deny();
     const effort = body["output_config"];
     if (permit.name === "stream_and_effort" && (!isPlainObject(effort) || effort["effort"] !== "low")) return deny();
 
@@ -140,7 +140,7 @@ const TOOL_REQUEST = { ...MAIN_REQUEST, tools: [TOOL], messages: [TOOL_ASK], too
 const FIXTURE_USE = { type: "tool_use", id: "toolu_probe", name: TOOL.name, input: {} };
 const SSE = { "content-type": "text/event-stream" };
 
-// The forms that Claude Code 2.1.355 sends after a tool search. All values are made by hand.
+// One full request with the fields and forms that Claude Code 2.1.355 sends after a tool search. All values are made by hand.
 const deferred = (name: string) => ({ name, description: "A deferred tool.", input_schema: { type: "object", properties: {} }, defer_loading: true });
 const SEARCH_TOOL = { name: "ToolSearch", description: "Load a deferred tool.",
   input_schema: { type: "object", properties: { query: { type: "string" } }, required: ["query"] } };
@@ -149,17 +149,25 @@ const SEARCH_TURNS = [
   { role: "assistant", content: [{ type: "tool_use", id: "toolu_search", name: "ToolSearch", input: { query: `select:${TOOL.name}` } }] },
 ];
 const searchResult = (...content: readonly object[]) => ({ type: "tool_result", tool_use_id: "toolu_search", content });
-const TOOL_SEARCH_REQUEST = { ...MAIN_REQUEST, stream: false,
+/** The relay sends these fields without a change. */
+const CLIENT_FIELDS = {
+  system: [{ type: "text", text: "You are a coding agent.", cache_control: { type: "ephemeral" } }],
+  output_config: { effort: "high" },
+  context_management: { edits: [{ type: "clear_thinking_20251015", keep: "all" }] },
+};
+const TOOL_SEARCH_REQUEST = { ...MAIN_REQUEST, ...CLIENT_FIELDS, stream: false,
+  thinking: { type: "adaptive", display: "updates" }, metadata: { user_id: "fixture-client" },
   tools: [SEARCH_TOOL, deferred("other_fixture"), { ...TOOL, defer_loading: true }, deferred("DeferredToolPlaceholder")],
   messages: [...SEARCH_TURNS, { role: "user", content: [searchResult({ type: "tool_reference", tool_name: TOOL.name })] },
     { role: "system", content: "The search is complete." }] };
-/** The plain forms that Z.ai must get for this request. */
+/** The body that Z.ai must get for this request. */
 const TOOL_SEARCH_WIRE = {
+  ...CLIENT_FIELDS, model: WIRE_MODEL, max_tokens: MAX_TOKENS, stream: true, thinking: { type: "adaptive" },
   tools: [SEARCH_TOOL, TOOL],
   messages: [...SEARCH_TURNS, { role: "user", content: [searchResult({ type: "text", text: `Tool found: ${TOOL.name}` }),
     { type: "text", text: "<system-reminder>\nThe search is complete.\n</system-reminder>" }] }],
 };
-const hasPlainToolSearch = ({ tools, messages }: Record<string, unknown>): boolean => isDeepStrictEqual({ tools, messages }, TOOL_SEARCH_WIRE);
+const isToolSearchWire = (body: Record<string, unknown>): boolean => isDeepStrictEqual(body, TOOL_SEARCH_WIRE);
 
 export const simulatedWire = async (fixtureName: string, name: ProbeName, { headers, signal }: RequestInit): Promise<Response> => {
   if (name === "bad_key") return Response.json({ error: { code: 1002 } }, { status: new Headers(headers).get("authorization") === BAD_BEARER ? 401 : 500 });
