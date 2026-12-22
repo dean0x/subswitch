@@ -42,7 +42,7 @@ type SimulatedName = keyof typeof SIMULATED_CODES;
 type ProbeName = "stream_and_effort" | "tool_call_and_fold" | "tool_replay" | "tool_cache_miss" | "count_tokens" |
   "cancel" | "bad_key" | "tool_search" | SimulatedName;
 /** `status` is the HTTP status of Z.ai. `errorClass` is a fixed name, never a text of the provider. */
-type Refusal = { readonly status?: number; readonly errorClass: keyof typeof ZAI_REPLY_ERRORS | "no_normal_message" };
+type Refusal = { readonly status?: number; readonly errorClass: keyof typeof ZAI_REPLY_ERRORS | "not_sent" | "max_tokens" | "no_normal_message" };
 type Check = { readonly name: ProbeName; readonly source: "live" | "simulated"; readonly ok: boolean; readonly code?: number } & Partial<Refusal>;
 type Case = { readonly name: ProbeName; sent: boolean; cancelled: boolean; complete: boolean; status?: number; authEnvelope?: boolean;
   errorClass?: Refusal["errorClass"] };
@@ -202,10 +202,11 @@ function createCaseRunner(socket: string, cap: ReturnType<typeof capTransport>, 
         passed = await check(response, attempt);
       } catch { /* The report contains a fixed check name, not a transport error. */ }
     }
-    const once = cap.attempts - before === (name === "count_tokens" ? 0 : 1);
-    const ok = passed && once && !cap.refused;
+    const sent = cap.attempts - before;
+    const ok = passed && sent === (name === "count_tokens" ? 0 : 1) && !cap.refused;
     const refusal: Partial<Refusal> = ok || name !== "tool_search" ? {} :
-      { ...(attempt.status === undefined ? {} : { status: attempt.status }), errorClass: attempt.errorClass ?? "no_normal_message" };
+      { ...(attempt.status === undefined ? {} : { status: attempt.status }),
+        errorClass: sent === 0 ? "not_sent" : attempt.errorClass ?? "no_normal_message" };
     checks.push({ name, source, ok, ...(code === undefined ? {} : { code }), ...refusal });
   };
   return { checks, source, run } as const;
@@ -256,6 +257,8 @@ async function acceptsToolSearch(reply: IncomingMessage, attempt: Case): Promise
   const message = await json(reply);
   const error = message?.["error"];
   if (isPlainObject(error) && isReplyError(error["type"])) attempt.errorClass = error["type"];
+  // Z.ai accepted the request, but the reply is not complete.
+  if (message?.["type"] === "message" && message["stop_reason"] === "max_tokens") attempt.errorClass = "max_tokens";
   return reply.statusCode === 200 && isMessage(message) &&
     (message?.["stop_reason"] === "end_turn" || message?.["stop_reason"] === "tool_use");
 }

@@ -54,18 +54,19 @@ it("runs the registered probe offline in CI and records only simulated results",
 });
 
 type Simulate = typeof simulatedWire;
-const SECRET_TEXT = "provider text with sk-fixture-secret";
+const PROVIDER_TEXT = "text of the provider";
+const textStream = messageFrames(nativeEvents([{ type: "text", text: "ready" }])).join("");
 const errorReply = (status: number, error: object) => () => Response.json({ type: "error", error }, { status });
 const sse = (body: string) => () => new Response(body, { headers: { "content-type": "text/event-stream" } });
 
-/** Give each other case a normal reply. `answer` replies to the tool search case only. */
-async function runToolSearch(t: TestContext, answer: () => Response) {
+/** Give each other case a normal reply. `answer` replies to one case only. */
+async function runToolSearch(t: TestContext, answer: () => Response, answered = "tool_search") {
   const scratch = await mkdtemp(join(await realpath(tmpdir()), "zai-search-"));
   t.after(() => rm(scratch, { recursive: true, force: true }));
   const sent: Record<string, unknown>[] = [];
   const simulate: Simulate = async (fixture, name, init) => {
-    if (name === "tool_search") { sent.push(JSON.parse(String(init.body)) as Record<string, unknown>); return answer(); }
-    return simulatedWire(fixture, name, init);
+    if (name === "tool_search") sent.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+    return name === answered ? answer() : simulatedWire(fixture, name, init);
   };
   const result = await exerciseDry(scratch, new AbortController().signal, simulate);
   assert.ok(result);
@@ -73,11 +74,16 @@ async function runToolSearch(t: TestContext, answer: () => Response) {
 }
 
 for (const [label, answer, expected] of [
-  ["a status 400 with a code that is not known", errorReply(400, { code: "1210", message: SECRET_TEXT }), { status: 400, errorClass: "invalid_request_error" }],
-  ["an error type that is not known", errorReply(422, { type: SECRET_TEXT, message: SECRET_TEXT }), { status: 422, errorClass: "invalid_request_error" }],
-  ["a rate limit", errorReply(429, { code: 1302, message: SECRET_TEXT }), { status: 429, errorClass: "rate_limit_error" }],
-  ["an error in a reply with status 200", errorReply(200, { code: 1210, message: SECRET_TEXT }), { status: 200, errorClass: "api_error" }],
-  ["a transport fault", () => { throw new Error(SECRET_TEXT); }, { errorClass: "api_error" }],
+  ["a status 400 with a code that is not known", errorReply(400, { code: "1210", message: PROVIDER_TEXT }), { status: 400, errorClass: "invalid_request_error" }],
+  ["an error type that is not known", errorReply(422, { type: PROVIDER_TEXT, message: PROVIDER_TEXT }), { status: 422, errorClass: "invalid_request_error" }],
+  ["a rate limit", errorReply(429, { code: 1302, message: PROVIDER_TEXT }), { status: 429, errorClass: "rate_limit_error" }],
+  ["an error in a reply with status 200", errorReply(200, { code: 1210, message: PROVIDER_TEXT }), { status: 200, errorClass: "api_error" }],
+  ["an incomplete text", sse(textStream.replace('"end_turn"', '"max_tokens"')), { status: 200, errorClass: "max_tokens" }],
+  ["an incomplete thought", sse(messageFrames(nativeEvents([{ type: "thinking", thinking: PROVIDER_TEXT }])).join("")
+    .replace('"end_turn"', '"max_tokens"')), { status: 200, errorClass: "max_tokens" }],
+  ["a message without content", sse(messageFrames(nativeEvents([])).join("")), { status: 200, errorClass: "no_normal_message" }],
+  ["a different stop reason", sse(textStream.replace('"end_turn"', '"stop_sequence"')), { status: 200, errorClass: "no_normal_message" }],
+  ["a transport fault", () => { throw new Error(PROVIDER_TEXT); }, { errorClass: "api_error" }],
 ] as const) {
   it(`reports ${label} in the tool search case and keeps the other results`, async t => {
     const { result, sent, last, others } = await runToolSearch(t, answer);
@@ -86,12 +92,12 @@ for (const [label, answer, expected] of [
     assert.ok(others.every(check => check.ok));
     assert.equal(result.success, false);
     assert.equal(sent.length, 1);
-    assert.doesNotMatch(JSON.stringify(result), /provider|secret/);
+    assert.doesNotMatch(JSON.stringify(result), /text of the provider/);
   });
 }
 
 it("sends the tool search forms to Z.ai without a change", async t => {
-  const { sent, last } = await runToolSearch(t, sse(fullStream));
+  const { sent, last } = await runToolSearch(t, sse(textStream));
   assert.deepEqual(last, { name: "tool_search", source: "simulated", ok: true });
   assert.equal(sent.length, 1);
   const { tools, messages, max_tokens } = sent[0] as { tools: { name: string; defer_loading?: boolean }[]; messages: { content: unknown }[]; max_tokens: number };
@@ -102,17 +108,29 @@ it("sends the tool search forms to Z.ai without a change", async t => {
   assert.equal(max_tokens, 256);
 });
 
+it("reports that the tool search case was not sent after an earlier local refusal", async t => {
+  // A tool call without a thought: the check refuses the replay, and the refusal stops the run.
+  const call = { type: "tool_use", id: "toolu_probe", name: "read_fixture", input: {} };
+  const { sent, last } = await runToolSearch(t, sse(messageFrames(nativeEvents([call])).join("")), "tool_call_and_fold");
+  assert.deepEqual(last, { name: "tool_search", source: "simulated", ok: false, errorClass: "not_sent" });
+  assert.equal(sent.length, 0);
+});
+
 it("accepts a call of the found tool as a normal message", async t => {
   const call = { type: "tool_use", id: "toolu_found", name: "read_fixture", input: {} };
   const { last } = await runToolSearch(t, sse(messageFrames(nativeEvents([call])).join("")));
   assert.equal(last?.ok, true);
 });
 
-it("does not send a tool search request with other content", async () => {
-  const cap = capTransport("live", async () => assert.fail("Must not send"), "fixed", new AbortController().signal);
-  cap.begin("tool_search");
-  assert.equal((await cap.capped(URL, request())).status, 502);
-  assert.equal(cap.attempts, 0);
+it("sends a tool search request only with the exact tools and messages", async t => {
+  const { sent } = await runToolSearch(t, sse(textStream));
+  const { tools, messages } = sent[0] ?? {};
+  for (const [change, attempts] of [[{ tools, messages }, 1], [{ messages }, 0], [{ tools }, 0]] as const) {
+    const cap = capTransport("live", async () => new Response(null, { status: 204 }), "fixed", new AbortController().signal);
+    cap.begin("tool_search");
+    await cap.capped(URL, request({ ...base, ...change }));
+    assert.equal(cap.attempts, attempts);
+  }
 });
 
 const fixtureName = "probe-12345678-1234-1234-1234-123456789abc";
