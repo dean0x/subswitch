@@ -138,7 +138,6 @@ function readBytes(location: SnapshotLocation, requiredParent?: Stats): Result<B
     const before = lstatSync(path, { throwIfNoEntry: false });
     if (before === undefined) return err(parentStillPrivate(directory, parent) ? "absent" : "unsafe");
     if (!isPrivateFile(before) || (before.mode & 0o7777) !== PRIVATE_FILE_MODE) return err("unsafe");
-    if (before.size > MAX_BYTES) return err("invalid");
 
     const fd = openSync(path, READ_FLAGS);
     try {
@@ -152,12 +151,11 @@ function readBytes(location: SnapshotLocation, requiredParent?: Stats): Result<B
         if (count === 0) break;
         size += count;
       }
-      if (size > MAX_BYTES) return err("invalid");
       const after = fstatSync(fd);
       const current = lstatSync(path);
-      if (size !== opened.size || !sameFile(opened, after) || !sameFile(after, current) ||
+      if (size !== Math.min(opened.size, buffer.length) || !sameFile(opened, after) || !sameFile(after, current) ||
           !parentStillPrivate(directory, parent)) return err("unsafe");
-      return ok(buffer.subarray(0, size));
+      return size > MAX_BYTES ? err("invalid") : ok(buffer.subarray(0, size));
     } finally {
       closeSync(fd);
     }
@@ -190,15 +188,16 @@ function encodeSnapshot(snapshot: OllamaSnapshotInput, location: SnapshotLocatio
 
 function checkCurrent(location: SnapshotLocation, parent: Stats, revision: number): Result<void, StageFault> {
   const bytes = readBytes(location, parent);
-  if (!bytes.ok) return bytes.error === "absent" ? ok(undefined) : err(bytes.error);
+  if (!bytes.ok) return bytes.error === "unsafe" ? err("unsafe") : ok(undefined);
   // A version change does not reset the revision for this address.
   const current = decodeSnapshot(bytes.value, location);
-  if (!current.ok) return current;
-  return current.value.revision < revision ? ok(undefined) : err("stale");
+  return current.ok && current.value.revision >= revision ? err("stale") : ok(undefined);
 }
 
 /** Stage in an existing private folder. The active relay owns publication for this address. */
-export async function stageOllamaSnapshot(directory: string, address: string, snapshot: OllamaSnapshotInput): Promise<Result<StagedOllamaSnapshot, StageFault>> {
+export async function stageOllamaSnapshot(
+  directory: string, address: string, snapshot: OllamaSnapshotInput, allowed: () => boolean = () => true,
+): Promise<Result<StagedOllamaSnapshot, StageFault>> {
   const target = ollamaSnapshotLocation(directory, address);
   if (!target.ok) return target;
   const location = target.value;
@@ -212,7 +211,7 @@ export async function stageOllamaSnapshot(directory: string, address: string, sn
   } catch {
     return err("unsafe");
   }
-  const staged = await stagePrivateWrite(location.path, contents.value, () => "write_failed" as const);
+  const staged = await stagePrivateWrite(location.path, contents.value, () => "write_failed" as const, allowed);
   if (!staged.ok) return staged;
   const { publish, discard } = staged.value;
   return ok({

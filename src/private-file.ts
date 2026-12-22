@@ -49,22 +49,31 @@ export interface StagedPrivateWrite<E = "unsafe_path"> {
 }
 
 /** Sync the contents before publish. Check the guard in the same turn as the rename. */
-export async function stagePrivateWrite<E>(path: string, contents: string, failure: (cause?: unknown) => E): Promise<Result<StagedPrivateWrite<E>, E>> {
+export async function stagePrivateWrite<E>(
+  path: string, contents: string, failure: (cause?: unknown) => E, mayWrite: () => boolean = () => true,
+): Promise<Result<StagedPrivateWrite<E>, E>> {
   const temporary = `${path}.${randomUUID()}.tmp`;
   let created = false;
   const discard = async (): Promise<void> => {
     if (created) await unlink(temporary).catch(() => undefined);
   };
   try {
+    if (!mayWrite()) return err(failure());
     const file = await open(temporary, "wx", FILE_MODE);
     created = true;
-    let staged: Stats;
+    let staged: Stats | undefined;
     try {
-      await file.writeFile(contents);
-      await file.sync();
-      staged = await file.stat();
+      if (mayWrite()) {
+        await file.writeFile(contents);
+        await file.sync();
+        staged = await file.stat();
+      }
     } finally {
       await file.close();
+    }
+    if (staged === undefined) {
+      await discard();
+      return err(failure());
     }
     return ok({
       publish(allowed = () => true) {

@@ -138,11 +138,9 @@ it("discards the stage if the publish guard fails", async (t) => {
   assert.deepEqual(await readdir(folder), [basename(file)]);
 });
 
-it("does not publish over an unsafe or invalid existing snapshot", async (t) => {
+it("does not publish over an unsafe existing snapshot", async (t) => {
   const { file, folder, stage } = await fixture(t);
   await writeFile(file, "{}", { mode: 0o600 });
-  const invalid = value(await stage(5));
-  assert.deepEqual(await invalid.publish(allow), err("invalid"));
   await chmod(file, 0o644);
   const unsafe = value(await stage(5));
   assert.deepEqual(await unsafe.publish(allow), err("unsafe"));
@@ -318,7 +316,7 @@ it("refuses a snapshot that grows past the byte cap after the descriptor check",
     return count;
   });
   refreshMocks(t, () => mocked.mock.restore());
-  assert.deepEqual(read(), err("invalid"));
+  assert.deepEqual(read(), err("unsafe"));
 });
 
 for (const [description, input] of [
@@ -368,6 +366,26 @@ it("refuses a snapshot for the wrong expected server version", async (t) => {
   const { file, read } = await fixture(t);
   await writeFile(file, JSON.stringify(wire()), { mode: 0o600 });
   assert.deepEqual(read("0.40.24"), err("invalid"));
+});
+
+it("replaces invalid private snapshots but not unsafe snapshots", async (t) => {
+  const { file, stage, read } = await fixture(t);
+  for (const invalid of ["{", " ".repeat(CAP + 1)]) {
+    await writeFile(file, invalid, { mode: 0o600 });
+    assert.deepEqual(read(), err("invalid"));
+    value(await value(await stage(5)).publish(allow));
+    assert.equal(value(read()).revision, 5);
+  }
+  await chmod(file, 0o644);
+  assert.deepEqual(await value(await stage(6)).publish(allow), err("unsafe"));
+});
+
+it("does not create a stage after permission to write is revoked", async (t) => {
+  const { folder } = await fixture(t);
+  assert.deepEqual(await stageOllamaSnapshot(folder, ADDRESS, OLD, () => false), err("write_failed"));
+  let checks = 0;
+  assert.deepEqual(await stageOllamaSnapshot(folder, ADDRESS, OLD, () => ++checks === 1), err("write_failed"));
+  assert.deepEqual(await readdir(folder), []);
 });
 
 it("keeps revisions monotonic when the server version changes", async (t) => {
