@@ -138,7 +138,7 @@ it("TP-130: Together with no block stays off and reads no key on a direct route"
   assert.equal(res.statusCode, 400);
 });
 
-it("the interim Ollama entry replies locally on both endpoints", async t => {
+it("refuses both Ollama endpoints when off or without an active runtime", async t => {
   for (const [enabled, status, text] of [
     [true, 503, /^Subswitch could not check who runs the Ollama server\./],
     [false, 400, /^Ollama is not turned on\. Fixture hint for ollama\.$/],
@@ -154,11 +154,12 @@ it("the interim Ollama entry replies locally on both endpoints", async t => {
     const req = new IncomingMessage(new Socket());
     t.after(() => req.destroy());
     const { ollama } = deps.value.providers;
-    const body = Buffer.alloc(0);
+    const request = { model: "ollama:fixture", messages: [{ role: "user", content: "hello" }] };
+    const body = Buffer.from(JSON.stringify(request));
     for (const endpoint of ["messages", "count_tokens"]) {
       const res = new ServerResponse(req);
       const end = t.mock.method(res, "end", () => res);
-      if (endpoint === "messages") await ollama.handleMessages(req, res, body, {}, "fixture");
+      if (endpoint === "messages") await ollama.handleMessages(req, res, body, request, "fixture:latest");
       else ollama.handleCountTokens(req, res, body);
       assert.equal(res.statusCode, status);
       assert.equal(end.mock.callCount(), 1);

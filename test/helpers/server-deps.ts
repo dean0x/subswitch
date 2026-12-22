@@ -2,6 +2,7 @@ import { err } from "../../src/result.js";
 import { buildDeps, type ProviderDepsById } from "../../src/server.js";
 import type { KimiStoreDeps } from "../../src/kimi-native-auth.js";
 import type { KimiNativeStore } from "../../src/kimi-native-store.js";
+import type { OllamaHandlerRuntime } from "../../src/ollama-handler.js";
 
 /**
  * A Kimi fake whose store members, the queue key included, its fetch and its clock record
@@ -23,7 +24,22 @@ const refusingKimiDeps = (refused: string[]): KimiStoreDeps => {
   return { openStore: () => store, fetch: async () => refuse("fetch"), now: () => refuse("now") };
 };
 
-/** The default test deps record each store call or Cursor start in `refused` and throw. */
+const refusingOllamaDeps = (refused: string[]): OllamaHandlerRuntime => {
+  const refuse = (call: string): never => {
+    refused.push(`ollama.${call}`);
+    throw new Error("Unexpected Ollama call: inject the Ollama deps");
+  };
+  return {
+    runtime: { withConnection: async () => refuse("connect"), readEvidence: () => refuse("evidence"), readInstall: () => refuse("install") },
+    generation: {
+      request: { epoch: 0, signal: AbortSignal.abort(), allowed: () => false, start: async () => refuse("start") },
+      finishDiscovery: async () => refuse("discover"), dropEvidence: () => refuse("drop"),
+      markUnverified: () => refuse("mark"),
+    },
+  };
+};
+
+/** The default test deps refuse store access and local provider starts. */
 export const refusingProviderDeps = (refused: string[]) => ({
   codex: undefined,
   together: {
@@ -55,7 +71,8 @@ export const refusingProviderDeps = (refused: string[]) => ({
       throw new Error("Unexpected Cursor start: inject the Cursor deps");
     },
   },
-} satisfies ProviderDepsById);
+  ollama: refusingOllamaDeps(refused),
+} satisfies ProviderDepsById & { readonly ollama: OllamaHandlerRuntime });
 
 export const missingCursorBinaryDeps = {
   prepare: async () => err("binary_missing"),
