@@ -13,15 +13,16 @@ const getValue = <T>(result: { readonly ok: true; readonly value: T } | { readon
   return result.value;
 };
 const systemDigest = () => cursorSystemDigest("fixture instructions");
-const toolDigest = () => getValue(cursorToolDigest([{ name: "fixture_tool", input_schema: { type: "object" } }]));
+const tools = [{ name: "fixture_tool", input_schema: { type: "object" } }];
+const digestOf = (list: Parameters<typeof cursorToolDigest>[0]) => getValue(cursorToolDigest(list));
 const location = (id: number): WorkspaceDir => ({ cwd: `/fixture/workspaces/${id}`, configDir: `/fixture/config/${id}` }) as WorkspaceDir;
 const entry = (id: number, reply = `reply ${id}`): CursorConversationData => ({
   history: getValue(hashCursorHistory(model, history(reply))), chatId: `00000000-0000-4000-8000-${String(id).padStart(12, "0")}`,
   workspace: location(id), pendingIds: [], lateSiblingNames: [], tokenSum: 17,
-  systemDigest: systemDigest(), toolDigest: toolDigest(),
+  systemDigest: systemDigest(), toolDigest: digestOf(tools), toolNames: new Set(["fixture_tool"]),
 });
 const request = (reply: string) => ({ ...getValue(splitCursorResume(model, [...history(reply), user("continue")])),
-  systemDigest: systemDigest(), toolDigest: toolDigest() });
+  systemDigest: systemDigest(), toolDigest: digestOf(tools), tools, found: new Set<string>() });
 const setup = (maxConversations = 3) => {
   let now = 0;
   const evicted: WorkspaceDir[] = [];
@@ -62,11 +63,33 @@ test("a changed system digest gives its own fixed 400 without taking the lock", 
 test("a changed tool list gives its own fixed 400 without taking the lock", async () => {
   const { chats } = setup();
   await chats.insert(entry(1));
-  const changed = chats.acquire({ ...request("reply 1"), toolDigest: getValue(cursorToolDigest([{ name: "other_tool" }])) });
+  const changed = chats.acquire({ ...request("reply 1"), toolDigest: digestOf([{ name: "other_tool" }]), tools: [{ name: "other_tool" }] });
   assert.deepEqual(changed, { ok: false, error: "tool_list_changed" });
   assert.equal(CURSOR_ERRORS[changed.error].status, 400);
   assert.match(CURSOR_ERRORS[changed.error].text, /Start a new session, or use \/compact\.$/);
   assert.equal(chats.acquire(request("reply 1")).ok, true);
+});
+
+const grown = (found: readonly string[]) => {
+  const list = [...tools, { name: "found_tool" }];
+  return { ...request("reply 1"), toolDigest: digestOf(list), tools: list, found: new Set(found) };
+};
+
+test("a tool that a search found needs a new chat, and the old chat stays usable until its replacement", async () => {
+  const { chats, evicted } = setup(1);
+  await chats.insert(entry(1));
+  assert.deepEqual(chats.acquire(grown([])), { ok: false, error: "tool_list_changed" });
+  const failed = getValue(chats.acquire(grown(["found_tool"])));
+  assert.equal(failed.restart, true);
+  assert.deepEqual(chats.acquire(grown(["found_tool"])), { ok: false, error: "busy_chat" });
+  failed.finish({ type: "not_started" });
+  const lease = getValue(chats.acquire(grown(["found_tool"])));
+  await lease.replace();
+  lease.finish({ type: "not_started" });
+  assert.deepEqual(evicted, [location(1)]);
+  assert.deepEqual(chats.acquire(grown(["found_tool"])), { ok: false, error: "history_mismatch" });
+  assert.equal(await chats.insert(entry(2)), true);
+  assert.equal(getValue(chats.acquire(request("reply 2"))).restart, false);
 });
 
 test("only the owner can release a busy chat, and another chat can start", async () => {

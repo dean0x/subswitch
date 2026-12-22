@@ -4,10 +4,11 @@ import { estimateTokens } from "./codex-request.js";
 import type { CursorProviderConfig } from "./config.js";
 import { CURSOR_MAX_PROMPT_ECHO_BYTES } from "./cursor-contract.js";
 import { CURSOR_ERRORS, CURSOR_UNVERIFIED_BILLING, type CursorReply } from "./cursor-errors.js";
-import type { CursorResumeTurn } from "./cursor-history.js";
+import { cursorHistoryBlockSchema, renderHistoryLines, type CursorResumeTurn } from "./cursor-history.js";
 import { CURSOR_FAMILIES, CURSOR_FAMILY_WINNERS, cursorBillingState, cursorModelLookups, type CursorModelLookups } from "./cursor-models.js";
 import { selectEffortId, type Effort } from "./effort.js";
 import { err, ok, type Result } from "./result.js";
+import { readToolSearch, withReferenceText, type ToolSearch } from "./tool-search.js";
 
 const MAX_TOOL_RESULT_BYTES = 1 * 1024 * 1024;
 const paidOnlyFamilies = new Set(CURSOR_FAMILIES
@@ -25,7 +26,7 @@ export const cursorRequestSchema = AnthropicRequestSchema.pick({
 });
 export type CursorLegLimits = Pick<CursorProviderConfig, "allowPaidModels" | "maxRunOutputTokens">;
 
-export interface PreparedCursorRequest {
+export interface PreparedCursorRequest extends Pick<ToolSearch<AnthropicTool>, "found" | "listed"> {
   readonly model: string;
   readonly droppedEffort?: Effort | "other";
   readonly messages: readonly AnthropicRequest["messages"][number][];
@@ -88,16 +89,25 @@ export const prepareCursorRequest = (
   if (media === "image") return err(CURSOR_ERRORS.image_unsupported);
   if (media === "document") return err(CURSOR_ERRORS.document_unsupported);
 
+  const { offered, found, listed } = readToolSearch(data.tools ?? [], data.messages);
   return ok({
     model: selected.id, ...(selected.dropped === undefined ? {} : { droppedEffort: selected.dropped }),
     messages: data.messages, system: data.system,
-    tools: choice === "none" ? [] : (data.tools ?? []), wantStream: data.stream === true,
+    tools: choice === "none" ? [] : offered, found, listed, wantStream: data.stream === true,
     maxOutputTokens: Math.min(data.max_tokens, limits.maxRunOutputTokens),
   });
 };
 
+type ToolResult = CursorResumeTurn["results"][number];
+const resultText = (result: ToolResult, listed: ReadonlySet<string>) =>
+  ({ ...result, ...(result.content === undefined ? {} : { content: withReferenceText(result.content, listed) }) });
+
+const promptOf = (text: string): Result<CursorPrompt, CursorReply> =>
+  Buffer.byteLength(JSON.stringify(text)) > CURSOR_MAX_PROMPT_ECHO_BYTES ? err(CURSOR_ERRORS.input_over_cap)
+    : ok({ text, byteLength: Buffer.byteLength(text) });
+
 /** Render a matched turn before any CLI call. Count the exact UTF-8 bytes sent to stdin. */
-export const renderCursorPrompt = (turn: CursorResumeTurn): Result<CursorPrompt, CursorReply> => {
+export const renderCursorPrompt = (turn: CursorResumeTurn, listed: ReadonlySet<string>): Result<CursorPrompt, CursorReply> => {
   const parts: string[] = [];
   let byteLength = 0;
   const append = (part: string, maxPartBytes?: number): boolean => {
@@ -109,14 +119,32 @@ export const renderCursorPrompt = (turn: CursorResumeTurn): Result<CursorPrompt,
     return true;
   };
   for (const result of turn.results) {
-    if (!append(JSON.stringify(result), MAX_TOOL_RESULT_BYTES)) return err(CURSOR_ERRORS.input_over_cap);
+    if (!append(JSON.stringify(resultText(result, listed)), MAX_TOOL_RESULT_BYTES)) return err(CURSOR_ERRORS.input_over_cap);
   }
   for (const text of turn.trailingText) {
     if (!append(text)) return err(CURSOR_ERRORS.input_over_cap);
   }
-  const text = parts.join("\n");
-  if (Buffer.byteLength(JSON.stringify(text)) > CURSOR_MAX_PROMPT_ECHO_BYTES) return err(CURSOR_ERRORS.input_over_cap);
-  return ok({ text, byteLength });
+  return promptOf(parts.join("\n"));
+};
+
+/** Render the full conversation for a new chat. The caller matched its last results to the calls of the old chat. */
+export const renderCursorHistory = (
+  messages: PreparedCursorRequest["messages"], listed: ReadonlySet<string>,
+): Result<CursorPrompt, CursorReply> => {
+  const lines: object[] = [];
+  for (const { role, content } of messages) {
+    for (const block of typeof content === "string" ? [{ type: "text", text: content }] : content) {
+      const parsed = cursorHistoryBlockSchema.safeParse(block);
+      if (!parsed.success) return err(CURSOR_ERRORS.history_mismatch);
+      const { data } = parsed;
+      if (data.type === "thinking" || data.type === "redacted_thinking") continue;
+      const line = data.type === "tool_result" ? resultText(data, listed) : data;
+      if (data.type === "tool_result" && Buffer.byteLength(JSON.stringify(line)) > MAX_TOOL_RESULT_BYTES) return err(CURSOR_ERRORS.input_over_cap);
+      lines.push({ role, ...line });
+    }
+  }
+  const text = renderHistoryLines(lines, CURSOR_MAX_PROMPT_ECHO_BYTES);
+  return text === undefined ? err(CURSOR_ERRORS.input_over_cap) : promptOf(text);
 };
 
 export const checkCursorConversationBudget = (tokenSum: number, maxConversationTokens: number): Result<void, CursorReply> =>

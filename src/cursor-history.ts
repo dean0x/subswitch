@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { AnthropicMessage, AnthropicTool } from "./anthropic-wire-types.js";
 import { err, ok, type Result } from "./result.js";
+import { toolReferenceSchema } from "./tool-search.js";
 
 declare const digestBrand: unique symbol;
 type Digest<Kind extends string> = string & { readonly [digestBrand]: Kind };
@@ -42,7 +43,7 @@ const text = z.object({ type: z.literal("text"), text: z.string() });
 const toolUse = z.object({ type: z.literal("tool_use"), id: z.string(), name: z.string(),
   input: z.custom<Record<string, unknown>>((value) => typeof value === "object" && value !== null && !Array.isArray(value)) });
 const toolResult = z.object({ type: z.literal("tool_result"), tool_use_id: z.string(),
-  content: z.union([z.string(), z.array(text)]).optional(), is_error: z.boolean().optional() });
+  content: z.union([z.string(), z.array(z.discriminatedUnion("type", [text, toolReferenceSchema]))]).optional(), is_error: z.boolean().optional() });
 const thinking = z.object({ type: z.enum(["thinking", "redacted_thinking"]) });
 const content = z.discriminatedUnion("type", [text, toolUse, toolResult, thinking]);
 const lastUserContent = z.discriminatedUnion("type", [text, toolResult]);
@@ -94,6 +95,22 @@ export const cursorToolDigest = (tools: readonly AnthropicTool[]): Result<Cursor
   const digest = digestJson(tools.map(({ name, description, input_schema }) => ({ name,
     ...(description === undefined ? {} : { description }), ...(input_schema === undefined ? {} : { input_schema }) })));
   return digest === undefined ? err("input_over_cap") : ok(digest as CursorToolDigest);
+};
+
+export const HISTORY_PREFACE = "The following JSON lines contain the conversation history in order.";
+
+/** Render one JSON line for each block. Return undefined above the byte cap. */
+export const renderHistoryLines = (blocks: Iterable<object>, maxBytes: number): string | undefined => {
+  const lines = [HISTORY_PREFACE];
+  let bytes = Buffer.byteLength(HISTORY_PREFACE);
+  if (bytes > maxBytes) return undefined;
+  for (const block of blocks) {
+    const line = JSON.stringify(block);
+    bytes += 1 + Buffer.byteLength(line);
+    if (bytes > maxBytes) return undefined;
+    lines.push(line);
+  }
+  return lines.join("\n");
 };
 
 const isTurnMessage = (message: AnthropicMessage): boolean => message.role === "user" ||

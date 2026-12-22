@@ -220,11 +220,11 @@ it("offers a deferred tool with its schema only after a tool search found it", (
 
 it("names each found tool in the tool result", () => {
   const content = [text("two tools"), reference("Fetch"), reference("Other")];
-  const { body } = chat({ messages: [user("question"), assistant([call()]), user([result("call_a", content)])] });
-  assert.equal(body.messages.at(-1)?.content, "two tools\n\nTool found: Fetch\n\nTool found: Other");
+  const { body } = chat({ tools: [deferred], messages: [user("question"), assistant([call()]), user([result("call_a", content)])] });
+  assert.equal(body.messages.at(-1)?.content, "two tools\n\nTool found: Fetch\n\nTool not available: Other. It is not in the tool list.");
 });
 
-for (const display of ["updates", "omitted"]) {
+for (const display of ["updates", "omitted", "summarized"]) {
   it(`accepts the thinking display ${display} and sends nothing of it to Ollama`, () => {
     for (const thinking of [{ type: "adaptive" }, { type: "enabled", budget_tokens: 20 }]) {
       const [plain, shown] = [thinking, { ...thinking, display }].map((row) => value(parse({ thinking: row })));
@@ -368,7 +368,7 @@ const refusalCases: ReadonlyArray<readonly [string, Record<string, unknown>, Par
   ["a parallel-tool constraint", { tool_choice: { type: "auto", disable_parallel_tool_use: true } }, "field_unsupported"],
   ["an unknown thinking type", { thinking: { type: "other" } }, "field_unsupported"],
   ["an unknown thinking key", { thinking: { type: "enabled", extra: true } }, "field_unsupported"],
-  ["an unknown thinking display", { thinking: { type: "adaptive", display: "summarized" } }, "field_unsupported"],
+  ["an unknown thinking display", { thinking: { type: "adaptive", display: "other" } }, "field_unsupported"],
   ["a non-string thinking display", { thinking: { type: "adaptive", display: true } }, "field_unsupported"],
   ["an unknown output config key", { output_config: { format: { type: "json_schema" } } }, "field_unsupported"],
   ["duplicate call ids", { messages: [assistant([call(), call()]), user([result()])] }, "request_invalid"],

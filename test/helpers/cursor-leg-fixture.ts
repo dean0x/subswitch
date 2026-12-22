@@ -113,7 +113,7 @@ export const fixture = async (t: TestContext, scenario: FakeCursorScenario, over
   const workspaces = () => readdir(join(stateDir, "cursor", String(port)));
   const siblingWorkspaces = () => readdir(join(stateDir, "cursor", port === 3131 ? "3132" : "3131"));
   const configs = () => readdir(join(stateDir, "cursor-config", String(port)));
-  const trace = async (): Promise<readonly { readonly kind: string; readonly cwd: string; readonly stdin: string;
+  const trace = async (): Promise<readonly { readonly kind: string; readonly pid: number; readonly cwd: string; readonly stdin: string;
     readonly configDir: string; readonly hasAgents: boolean }[]> =>
     (await readFile(join(home, "trace.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
   const setScenario = (next: FakeCursorScenario) => writeFile(join(home, "scenario.json"), JSON.stringify(next));

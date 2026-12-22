@@ -1344,6 +1344,9 @@ The stream idle limit (`streamIdleTimeoutMs`) does not count the time while Clau
 By default, a Claude Code tool call or permission prompt that takes more than 150 s ends the `agy` conversation with an error.
 Several subagents can start at the same time, up to `maxActivePrompts` and `maxLiveProcesses`.
 
+If a tool search in Claude Code adds a tool, the relay ends the `agy` session and starts a new one with the full conversation.
+The new session offers the found tool. No tool call runs again, but the conversation goes to the model again and uses quota.
+Any other change of the tool list ends the `agy` conversation with an error.
 After a relay restart, a result for a held call does not start a new turn. Send a new user message instead.
 `tool_choice: none` gives `agy` no relay tools. See the [agy config keys and limits](#agy-config-keys-and-limits).
 
@@ -1465,7 +1468,9 @@ text, tool list, and any pending tool calls. A restart, eviction, cancel, rewind
 `max_tokens` stop, or `/model` switch ends the Cursor chat. If an effort change selects
 another CLI ID, start a fresh chat. See [Restart a relay](#restart-a-relay) for tool results after a restart.
 If a session cannot resume, start a new session, or use `/compact`.
-SubSwitch does not replay the full conversation into a new Cursor chat.
+SubSwitch sends the full conversation to a new Cursor chat only after a tool search in Claude Code adds a tool.
+The new chat replaces the old one and offers the found tool. No tool call runs again, but the conversation
+uses input tokens again. In every other case, SubSwitch does not replay the conversation.
 
 SubSwitch identifies a Cursor chat by this content only, not by a client session ID.
 Two sessions with the same model, history, system text, and tool list match the same

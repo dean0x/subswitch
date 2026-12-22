@@ -6,6 +6,7 @@ import { ClaudeCache } from "../claude-cache.js";
 import { ReverseState } from "../claude-state.js";
 import { ReasoningCache } from "../reasoning-cache.js";
 import { object } from "../plain-object.js";
+import { readToolSearch, withReferenceText, type ToolResultContent } from "../tool-search.js";
 import { validateTargetCapabilities } from "./target-capabilities.js";
 import { validatesNativeThinking } from "./destination-catalog.js";
 import { foreignThinking, recordedThinking, rememberThinking, sameThinking, thinkingSignature } from "./signed-thinking.js";
@@ -106,7 +107,7 @@ export function adaptRequest(request: RequestAdaptation): {
     throw new RoutingError("continuity_unavailable", 409);
   // Check thinking and continuity before system instruction placement.
   if (protocol === "messages" && ingress === "messages")
-    body = normalizeMessagesInstructions(body);
+    body = normalizeToolSearch(normalizeMessagesInstructions(body));
   if (
     protocol === "responses" &&
     ingress === "responses" &&
@@ -182,6 +183,28 @@ export function adaptRequest(request: RequestAdaptation): {
     };
   }
   return { outbound, reverse };
+}
+
+/** A routed target gets the found tools as plain tools, and the result of a tool search as text. */
+function normalizeToolSearch(body: Item): Item {
+  const messages = body["messages"] as Item[];
+  const tools = body["tools"] as (Item & { name: string })[] | undefined;
+  const { offered, listed } = readToolSearch(tools ?? [], messages);
+  const plain = (block: Item): Item =>
+    block["type"] === "tool_result" && Array.isArray(block["content"])
+      ? { ...block, content: withReferenceText(block["content"] as ToolResultContent, listed) }
+      : block;
+  return {
+    ...body,
+    ...(tools === undefined
+      ? {}
+      : { tools: offered.map(({ defer_loading: _, ...tool }) => tool) }),
+    messages: messages.map((message) =>
+      Array.isArray(message["content"])
+        ? { ...message, content: (message["content"] as Item[]).map(plain) }
+        : message,
+    ),
+  };
 }
 
 /** Move leading system entries to `system`. Keep later entries in place unchanged. The target decides whether to accept them. */

@@ -5,6 +5,7 @@ import { ReverseState } from "../../src/claude-state.js";
 import { decodePortableHistory } from "../../src/routing/portable-history.js";
 import { adaptRequest } from "../../src/routing/request-adapter.js";
 import type { AccessProfile, Item, WireProtocol } from "../../src/routing/routing-types.js";
+import { FOUND_TOOLS, PLACEHOLDER, clientTool, searchResult, toolCall as searchCall } from "../fixtures/tool-search.js";
 
 const profileFields = {
   billing: "subscription",
@@ -177,3 +178,36 @@ for (const effort of ["low", "medium", "high", "xhigh", "max"]) {
     assert.deepEqual(body, before);
   });
 }
+
+const searchBody = () => ({ model: "work", max_tokens: 256, tools: [...FOUND_TOOLS, clientTool("Hidden", true)],
+  messages: [userTurn("find"), { role: "assistant", content: [searchCall("toolu_search", "ToolSearch")] },
+    { role: "user", content: [searchResult("toolu_search", "WebFetch", "Gone"), { type: "text", text: "next" }] }] });
+const FOUND_TEXT = "Tool found: WebFetch";
+const GONE_TEXT = "Tool not available: Gone. It is not in the tool list.";
+
+it("gives a routed Messages target the found tools and the result of a tool search as text", () => {
+  const body = searchBody();
+  const { outbound } = adaptRequest(nativeRequest(body, "messages"));
+  assert.deepEqual(outbound["tools"], ["Read", "ToolSearch", "WebFetch"].map((name) => clientTool(name)));
+  assert.deepEqual(outbound["messages"], [...body.messages.slice(0, 2), { role: "user", content: [
+    { type: "tool_result", tool_use_id: "toolu_search", content: [{ type: "text", text: FOUND_TEXT }, { type: "text", text: GONE_TEXT }] },
+    { type: "text", text: "next" }] }]);
+  assert.deepEqual(body, searchBody());
+});
+
+it("gives a routed Responses target the found tools and the result of a tool search as text", () => {
+  const request = nativeRequest(searchBody(), "messages");
+  request.stage.put("snapshot", "reasoning:owner:conversation:toolu_search", { request: {}, input: [] });
+  const { outbound } = adaptRequest({ ...request, protocol: "responses",
+    profile: destinations.responses.profile, target: { profile: "fixture", model: destinations.responses.model, effort: "high" } });
+  assert.deepEqual((outbound["tools"] as { name: string }[]).map(({ name }) => name), ["Read", "ToolSearch", "WebFetch"]);
+  const output = JSON.stringify(outbound["input"]);
+  assert.ok(output.includes(FOUND_TEXT) && output.includes(GONE_TEXT));
+  assert.ok(!JSON.stringify(outbound).includes(PLACEHOLDER.name));
+});
+
+it("rejects a tool reference without a name in routed history", () => {
+  const body = { messages: [userTurn("find"), { role: "assistant", content: [searchCall("toolu_search", "ToolSearch")] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_search", content: [{ type: "tool_reference" }] }] }] };
+  assert.throws(() => decodePortableHistory(body, "messages"), unsupportedContent);
+});

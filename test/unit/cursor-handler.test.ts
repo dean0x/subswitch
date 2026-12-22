@@ -27,7 +27,8 @@ const refused = (result: { ok: true } | { ok: false; error: { status: number; ty
 };
 
 const toolResult = (content: string, tool_use_id = "toolu_one") => ({ type: "tool_result" as const, tool_use_id, content });
-const renderText = (...trailingText: string[]) => renderCursorPrompt({ results: [], trailingText });
+const render = (turn: Parameters<typeof renderCursorPrompt>[0]) => renderCursorPrompt(turn, new Set());
+const renderText = (...trailingText: string[]) => render({ results: [], trailingText });
 const sizedResult = (bytes: number): CursorResumeTurn => {
   const emptyFrameBytes = Buffer.byteLength(JSON.stringify(toolResult("")));
   return { results: [toolResult("x".repeat(bytes - emptyFrameBytes))], trailingText: [] };
@@ -123,7 +124,7 @@ describe("Cursor request rules", () => {
   for (const [field, value] of Object.entries(ignored)) {
     it(`does not put ${field} in the prepared request (TP-70)`, () => {
       assert.deepEqual(accepted(prepare({ [field]: value })), {
-        model: BASE_MODEL, messages: BODY.messages, system: undefined, tools: [], wantStream: false, maxOutputTokens: 16,
+        model: BASE_MODEL, messages: BODY.messages, system: undefined, tools: [], found: new Set(), listed: new Set(), wantStream: false, maxOutputTokens: 16,
       });
     });
   }
@@ -155,7 +156,7 @@ describe("Cursor request rules", () => {
 describe("Cursor stdin and conversation bounds", () => {
   it("puts each result in one JSON frame before trailing text", () => {
     const result = toolResult("first\n\"line\"");
-    assert.deepEqual(accepted(renderCursorPrompt({ results: [result, toolResult("second", "toolu_two")], trailingText: ["Next"] })), {
+    assert.deepEqual(accepted(render({ results: [result, toolResult("second", "toolu_two")], trailingText: ["Next"] })), {
       text: '{"type":"tool_result","tool_use_id":"toolu_one","content":"first\\n\\\"line\\\""}\n' +
         '{"type":"tool_result","tool_use_id":"toolu_two","content":"second"}\nNext', byteLength: 149,
     });
@@ -163,13 +164,13 @@ describe("Cursor stdin and conversation bounds", () => {
 
   it("refuses a result frame over 1 MiB, with its encoded bytes (TP-61)", () => {
     const turn = { results: [toolResult("\n".repeat(MIB / 2))], trailingText: [] };
-    refused(renderCursorPrompt(turn), OVER_CAP);
+    refused(render(turn), OVER_CAP);
   });
 
   it("refuses tool results that exceed the stdout line cap after the echo escape (TP-61)", () => {
     const content = "\\".repeat(MIB / 4);
     const results = Array.from({ length: 4 }, (_, index) => toolResult(content, `toolu_${index}`));
-    refused(renderCursorPrompt({ results, trailingText: [] }), OVER_CAP);
+    refused(render({ results, trailingText: [] }), OVER_CAP);
   });
 
   const echoBound = 4 * MIB - 1024;
@@ -195,7 +196,7 @@ describe("Cursor stdin and conversation bounds", () => {
   });
 
   it("counts a stopped run with an exact 1 MiB tool result frame (TP-88)", () => {
-    const { byteLength: promptBytes } = accepted(renderCursorPrompt(sizedResult(MIB)));
+    const { byteLength: promptBytes } = accepted(render(sizedResult(MIB)));
     const counts = estimateCursorUsage({ promptBytes, outputTokens: 3 });
     assert.equal(counts.inputTokens, 262_144);
     const tokenSum = 1 + sumCursorUsage(counts);

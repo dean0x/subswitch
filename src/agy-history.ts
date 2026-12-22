@@ -5,11 +5,11 @@ import type { AgyMcpTool } from "./agy-mcp.js";
 import { isAgyToolName } from "./agy-rpc.js";
 import type { AnthropicMessage } from "./anthropic-wire-types.js";
 import { cursorRequestSchema, unsupportedMedia } from "./cursor-handler.js";
-import { cursorHistoryBlockSchema, cursorSystemDigest, cursorTextBlockSchema, cursorToolDigest } from "./cursor-history.js";
+import { cursorHistoryBlockSchema, cursorSystemDigest, cursorTextBlockSchema, cursorToolDigest, renderHistoryLines } from "./cursor-history.js";
 import { object, type ObjectValue } from "./plain-object.js";
 import { err, ok, type Result } from "./result.js";
+import { onlyFoundToolsAdded, readToolSearch, withReferenceText, type OfferedList, type ToolResultContent, type ToolSearch } from "./tool-search.js";
 
-export const AGY_HISTORY_PREFACE = "The following JSON lines contain the conversation history in order.";
 export const AGY_TRAILING_TEXT_PREFACE = "Additional user text follows:";
 export const AGY_TOOL_ID_PREFIX = "toolu_agy_";
 const MAX_ITEMS = 8192;
@@ -18,12 +18,12 @@ const MAX_JSON_DEPTH = 128;
 type Text = { readonly type: "text"; readonly text: string };
 export type AgyToolUse = { readonly type: "tool_use"; readonly id: string; readonly name: string; readonly input: ObjectValue };
 export type AgyToolResult = { readonly type: "tool_result"; readonly tool_use_id: string; readonly is_error: boolean;
-  readonly content: string | readonly Text[] };
+  readonly content: ToolResultContent };
 type HistoryBlock = Text | AgyToolUse | AgyToolResult;
 export type AgyHistoryMessage = { readonly role: "user" | "assistant" | "system"; readonly blocks: readonly HistoryBlock[] };
 export type AgyHistoryKey = string & { readonly agyHistoryKey: unique symbol };
 
-export interface AgyRequest {
+export interface AgyRequest extends Pick<ToolSearch<AgyMcpTool>, "found" | "listed"> {
   readonly messages: readonly AnthropicMessage[];
   readonly systemText: string | undefined;
   readonly systemDigest: string;
@@ -60,9 +60,14 @@ const withinItemLimit = (body: ObjectValue): boolean => {
   return true;
 };
 
-/** Claude Code 2.1.355 adds this placeholder to its tool list. It is not a tool for the model. */
-export const isDeferredPlaceholder = (tool: ObjectValue | undefined): boolean =>
-  tool?.name === "DeferredToolPlaceholder" && tool.defer_loading === true;
+const digestTools = (tools: readonly AgyMcpTool[]): string | undefined => {
+  const result = cursorToolDigest(tools.map(({ name, description, inputSchema }) => ({ name, description, input_schema: inputSchema })));
+  return result.ok ? result.value : undefined;
+};
+
+/** True if the request only adds tools that a search found to the offered list of a session. */
+export const agyListGrew = (old: OfferedList, { tools, found }: AgyRequest): boolean =>
+  onlyFoundToolsAdded(old, { offered: tools, found }, digestTools);
 
 type AgyEnvelope = ReturnType<typeof cursorRequestSchema.parse>;
 
@@ -85,15 +90,15 @@ export const prepareAgyRequest = (data: AgyEnvelope): Result<AgyRequest, AgyErro
   if (data.messages.length === 0) return err("invalid_request");
   const tools: AgyMcpTool[] = [];
   const names = new Set<string>();
-  for (const tool of choice === "none" ? [] : data.tools ?? []) {
-    if (isDeferredPlaceholder(tool)) continue;
+  const { offered, found, listed } = readToolSearch(data.tools ?? [], data.messages);
+  for (const tool of choice === "none" ? [] : offered) {
     const { name, description, input_schema } = tool;
     if (!isAgyToolName(name) || names.has(name)) return err("invalid_request");
     names.add(name);
     tools.push({ name, ...(description === undefined ? {} : { description }), inputSchema: input_schema ?? {} });
   }
-  const toolDigest = cursorToolDigest(tools.map(({ name, description, inputSchema }) => ({ name, description, input_schema: inputSchema })));
-  if (!toolDigest.ok) return err("invalid_request");
+  const toolDigest = digestTools(tools);
+  if (toolDigest === undefined) return err("invalid_request");
   let systemText = data.system;
   if (Array.isArray(systemText)) {
     const parts: string[] = [];
@@ -105,7 +110,7 @@ export const prepareAgyRequest = (data: AgyEnvelope): Result<AgyRequest, AgyErro
     systemText = parts.join("\n");
   }
   return ok({ messages: data.messages, systemText, systemDigest: cursorSystemDigest(systemText ?? ""),
-    tools, toolDigest: toolDigest.value, wantStream: data.stream === true, maxOutputTokens: data.max_tokens });
+    tools, toolDigest, found, listed, wantStream: data.stream === true, maxOutputTokens: data.max_tokens });
 };
 
 export const parseAgyRequest = (input: unknown): Result<AgyRequest, AgyErrorCode> => {
@@ -188,23 +193,12 @@ export const extendAgyHistory = (base: AgyHistoryKey, messages: readonly AgyHist
 
 export const hashAgyHistory = (model: string, messages: readonly AgyHistoryMessage[]) => extendAgyHistory(digest(JSON.stringify(model)), messages);
 
-export const renderAgyHistory = (system: string | undefined, messages: readonly AgyHistoryMessage[], maxBytes: number): Result<string, AgyErrorCode> => {
-  const lines = [AGY_HISTORY_PREFACE];
-  let bytes = Buffer.byteLength(AGY_HISTORY_PREFACE);
-  const append = (value: object): boolean => {
-    const line = JSON.stringify(value);
-    bytes += 1 + Buffer.byteLength(line);
-    if (bytes > maxBytes) return false;
-    lines.push(line);
-    return true;
-  };
+export const renderAgyHistory = (system: string | undefined, messages: readonly AgyHistoryMessage[], maxBytes: number,
+  listed: ReadonlySet<string>): Result<string, AgyErrorCode> => {
+  const lines = messages.flatMap(({ role, blocks }) => blocks.map((block) => ({ role, ...block,
+    ...(block.type === "tool_result" ? { content: withReferenceText(block.content, listed) } : {}) })));
   try {
-    if (bytes > maxBytes || (system !== undefined && !append({ role: "system", type: "text", text: system }))) return err("prompt_too_large");
-    for (const { role, blocks } of messages) {
-      for (const block of blocks) {
-        if (!append({ role, ...block })) return err("prompt_too_large");
-      }
-    }
-    return ok(lines.join("\n"));
+    const text = renderHistoryLines(system === undefined ? lines : [{ role: "system", type: "text", text: system }, ...lines], maxBytes);
+    return text === undefined ? err("prompt_too_large") : ok(text);
   } catch { return err("invalid_request"); }
 };

@@ -5,7 +5,7 @@ description: "Use when changing the Cursor route: the signed-in Cursor CLI runne
 category: architecture
 directories: [src/cursor-, src/server.ts, src/cli.ts, src/doctor.ts, e2e/gates/cursor-live-check.ts, e2e/gates/live-check-shared.ts, test/helpers/cursor-fake-agent.ts, test/fixtures/cursor-events.ts]
 created: 2026-11-29
-updated: 2026-12-13
+updated: 2026-12-22
 ---
 
 # Cursor CLI leg
@@ -144,20 +144,22 @@ A workspace folder holds `.cursor/cli.json`, `.cursor/mcp.json`, `AGENTS.md` (th
 
 1. The handler view calls `prepareCursorRequest` before it waits for startup. The core receives the prepared request. Inside `withLegLifecycle`, it checks `active` against `maxConcurrentRuns`, then increments `active` (released in `finally`).
 2. `registry.closed` check. System digest, tool digest.
-3. A turn is user messages plus system text messages, at least one user message; its blocks join in order, so system text becomes prompt text. Claude Code 2.1.332 sends a later system message after the prompt. A new chat is one turn and no assistant message (`newCursorChatTurn`). Any request with an assistant turn is a resume: `splitCursorResume` splits after the last assistant message (the history hash accepts the `system` role), then `conversations.acquire` (it checks and locks in one synchronous turn), then the conversation token budget.
-4. Render the prompt (`renderCursorPrompt`, with the late sibling note when needed). The probe prompt check runs here in the live check.
+3. A turn is user messages plus system text messages, at least one user message; its blocks join in order, so system text becomes prompt text. Claude Code 2.1.332 sends a later system message after the prompt. A new chat is one turn and no assistant message (`newCursorChatTurn`). Any request with an assistant turn is a resume: `splitCursorResume` splits after the last assistant message (the history hash accepts the `system` role), then `conversations.acquire` (it checks and locks in one synchronous turn), then the conversation token budget. A lease with `restart: true` (a tool search added a tool) makes this run a new chat; steps 6 and 7 then act as for a new chat.
+4. Render the prompt: `renderCursorPrompt`, with the late sibling note when needed, or `renderCursorHistory` with the full conversation for a restart. The probe prompt check runs here in the live check.
 5. Abort check, then the MCP preflight, then the closed check again.
 6. New chat: `workspaces.create`. Both: check `status` in the chat workspace with empty stdin. The check must confirm sign-in before `writeRunFiles`. New chat: `enable`. Concurrent checks share one result only for the same workspace. A later turn checks again.
 7. Usage estimate, `registry.registerLeg()`, then `runner.start({ kind: "run", ... })`.
 8. `observeRun` pipes the stream, writes text frames, waits for the exit, and classifies the run.
-9. A full reply on a new chat calls `conversations.insert`, then `registry.adoptWorkspace`. A full reply on a resume calls `lease.finish` with the new progress.
+9. A full reply on a new chat calls `conversations.insert`, then `registry.adoptWorkspace`. A full reply on a resume calls `lease.finish` with the new progress. A full reply on a restart first calls `lease.replace()`, which removes the old chat, so `insert` works also at `maxConversations: 1`.
 10. `finally`: `options.usage.record(sample)` (only when the child started), `queued()`, `lease.finish(completion)` (default `not_started`, so the chat stays usable), and `registry.removeWorkspace(fresh)` for a workspace the map did not adopt.
 
-A refusal at any step before 7 leaves the chat usable. After the child starts, `completion` is `partial`, so an unfinished turn makes the chat unusable (`history_unusable` on the next request) unless a full reply sets progress.
+A refusal at any step before 7 leaves the chat usable. After the child starts, `completion` is `partial`, so an unfinished turn makes the chat unusable (`history_unusable` on the next request) unless a full reply sets progress. A failed restart is the exception: the old chat did not run, so `completion` stays `not_started` and the client can send the same request again.
 
 ### Chat identity
 
-`hashCursorHistory(model, messages)` normalizes each message: text and `tool_use` blocks stay, `tool_result` keeps its id and content (not `is_error`), and thinking blocks are dropped. It sorts object keys, bounds depth, and returns a SHA-256 digest. A message shape outside the schema gives `history_mismatch`. The system text digest and the tool list digest are separate fields. A resume with a changed system text or tool list gets its own fixed 400, because a resumed CLI chat does not take a changed system text or tool list.
+`hashCursorHistory(model, messages)` normalizes each message: text and `tool_use` blocks stay, `tool_result` keeps its id and content (not `is_error`), and thinking blocks are dropped. It sorts object keys, bounds depth, and returns a SHA-256 digest. A message shape outside the schema gives `history_mismatch`. The system text digest and the tool list digest are separate fields. A resume with a changed system text or tool list gets its own fixed 400, because a resumed CLI chat does not take a changed system text or tool list. One change is permitted: the old tools keep content and order, and a search in the history found each new tool (`onlyFoundToolsAdded` in `src/tool-search.ts`). `acquire` then gives a lease with `restart: true`.
+
+The tool search forms of Claude Code (`DeferredToolPlaceholder`, `defer_loading`, `tool_reference`) have one owner for all routes: `src/tool-search.ts`. The history hash keeps the raw `tool_reference`, because its text depends on the current tool list. Only the prompt gets the text.
 
 On a full reply the leg hashes the request messages plus the folded assistant message and stores that hash. The next request must carry the same history. `matchCursorToolResults` checks that the last user turn holds one `tool_result` block for each pending call, in any order, then text only. It matches them by ID and returns them in the order of the calls.
 
@@ -212,7 +214,7 @@ Pool check first. Then: `stop_sequences` refused, `tool_choice` `tool` or `any` 
 
 ### Seed mode hook (for a later PR)
 
-No seed mode exists. A later change can act where `runTurn` gets `history_mismatch` from `conversations.acquire` (or from `splitCursorResume`). Keep every other resume fault unchanged. A new chat renders its prompt before the preflight and passes it to `observeRun`, so a seeded prompt can use the same path.
+The only new chat with a full history is the restart after a tool search (`renderCursorHistory`). No seed mode exists for a lost chat. A later change can act where `runTurn` gets `history_mismatch` from `conversations.acquire` (or from `splitCursorResume`). Keep every other resume fault unchanged. A new chat renders its prompt before the preflight and passes it to `observeRun`, so a seeded prompt can use the same path.
 
 ## Constraints
 
