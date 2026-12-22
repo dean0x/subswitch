@@ -30,6 +30,8 @@ permissions, and execution loop.
   Paid models need explicit opt-in and can incur charges. See [Cursor (CLI)](#cursor-cli).
 - **Claude Code → Z.ai:** Select a qualified `zai:` model after you opt in.
   Read the [Z.ai terms and setup](#zai-glm-coding-plan) first. The live protocol check is still pending.
+- **Claude Code → Ollama:** Use an `ollama:` model name for [local models](#ollama-local-models).
+  This route is on by default. A live check is still pending.
 - **Codex → Claude:** registered Claude models and aliases are translated to
   Messages. OpenAI models continue to OpenAI. Reverse-enabled sessions adapt the
   collaboration namespace so cross-provider task messages are readable.
@@ -46,6 +48,7 @@ Claude Code ──► SubSwitch ──► OpenAI for selected OpenAI models
                          ├─► Kimi for Kimi models
                          ├─► Cursor CLI for cursor: models
                          ├─► Z.ai for zai: models (opt-in)
+                         ├─► Ollama for ollama: models (local)
                          └─► Anthropic for other requests
 
 Codex ───────► SubSwitch ──► Anthropic for selected Claude models
@@ -95,6 +98,7 @@ Check the file rules with `subswitch doctor`. Wait at least 1 s after the write.
   A source cannot also be a `routes` key.
 - Use `provider:model` for the target. Use a registered ID or a built-in family such as `codex:sol`.
   Redirects ignore config aliases. An explicit route name or another Claude model cannot be a target.
+  An `ollama:` target does not need a provider block. Its model must pass the local checks at request time.
   A `cursor:` model cannot be a target.
   Kimi needs a `providers.kimi` block. The relay refuses an invalid active rule at startup.
 - An enabled redirect to a removed Gemini model loads as a dead rule. It does not match requests.
@@ -136,7 +140,8 @@ List one to three distinct `provider:model` entries in order. Use exact model ID
 For an enabled rule, the relay resolves each entry at startup and on reload. Two entries cannot resolve to the same target.
 Replace `ORG/MODEL` with the exact model ID from Together.
 For each paid entry, set its own `"metered": true`. Do not set `metered` on the rule.
-Kimi requires `providers.kimi`. The relay refuses Anthropic and Cursor as fallback targets.
+Kimi requires `providers.kimi`. An `ollama:` fallback must pass the same local checks as a direct Ollama request.
+The relay refuses Anthropic and Cursor as fallback targets.
 An enabled rule with a removed Gemini fallback stops load with `target route was removed`.
 Set `"enabled": false` to stop fallbacks for this rule.
 
@@ -311,6 +316,7 @@ See [Log events](#log-events) for the switch, ignored entries and the history st
 - A claude.ai subscription login in Claude Code (no `ANTHROPIC_API_KEY` set)
 - Codex CLI logged in (`codex login` → `~/.codex/auth.json`)
 - Optional, for the paid Together AI route only: your own Together API key
+- Optional, for `ollama:` models: a supported [local Ollama install](#ollama-local-models)
 
 ## Quick start
 
@@ -376,12 +382,12 @@ Commands:
   restart   Hand over the port to this version of subswitch
   service install     Install the macOS login service
   service uninstall   Remove the macOS login service
-  doctor    Check config, subscription auth, and network reachability
-            --json   Report local provider sign-in as JSON. Do not use with --client.
+  doctor    Check config, sign-in, network reachability, and local Ollama status
+            --json   Report provider sign-in and local Ollama status as JSON. Do not use with --client.
   init      Interactive setup — wires the selected client(s)
   login zai [--accept-terms]
             Turn on a provider and set up its sign-in
-  models    Show effective alias table (registry × aliases)
+  models    Show model aliases and checked local Ollama models
             --json   Output model registry as JSON (no color, no TTY check)
             --schema-version 3 --client <client> --json   Common route discovery
             --schema-version 4 --json   Claude Code picker catalog
@@ -431,8 +437,8 @@ Examples:
   subswitch init                       # interactive setup
   subswitch init --yes                 # non-interactive with defaults
   subswitch init --dry-run             # preview what would be written
-  subswitch doctor                     # check config + auth health
-  subswitch models                     # show alias table (registry × aliases)
+  subswitch doctor                     # check config, sign-in, and provider status
+  subswitch models                     # show aliases and checked local Ollama models
 
 Environment:
   NO_COLOR      Disable color output (also respected as standard)
@@ -448,6 +454,7 @@ Environment:
 Detach, stop and restart check the PID and nonce in the relay's health response against its record.
 To verify a relay, they also require a live record PID.
 Health reports `inFlight`, the number of active requests outside `/__subswitch/`.
+The `ollama` object reports `enabled`, `endpointId`, and `snapshotRevision` for the relay's local catalog.
 A 0.14.0 CLI cannot verify a 0.15.0 relay and refuses to stop it. Use the 0.15.0 CLI to stop that relay.
 
 | Command | Condition | Code |
@@ -484,21 +491,27 @@ A 0.14.0 CLI cannot verify a 0.15.0 relay and refuses to stop it. Use the 0.15.0
 | unknown command or flag | always | 1 |
 
 Use `doctor` without `--json` as a preflight check. It exits 1 if any check fails.
+For Ollama, it reports the local install, server status, and model checks from live tags and the saved snapshot.
+It uses the same short loopback probe as `doctor --json`. It never starts Ollama.
 `init` without `--yes` refuses to write anything when stdin is not a TTY (e.g. in CI) and exits 1 immediately with no filesystem side effects.
 
 ### `subswitch doctor --json`
 
 Use `subswitch doctor --json` for a local report. It uses the config file for this shell, not the config of the active relay.
-It does not search the shell's `PATH` for provider CLIs. It makes no network call, renews no token, writes no file and does not check the relay port.
+It does not search the shell's `PATH` for provider CLIs, renew tokens, write files, or check the relay port.
+It makes no network call except to check the local Ollama server when the route is on.
+The Ollama check reads version and tags over one loopback connection, with a one-second deadline that includes the owner check.
+On macOS, the owner check uses bounded `lsof` calls. On Linux, it reads local process and socket data.
+The probe never starts Ollama or sends a model details or chat request.
 
 The JSON line has `schema` (always `1`), `version` (Subswitch version), `checkedAt` (UTC time) and a `providers` array.
-The rows are in this order: Codex (`codex`), Together (`together`), Kimi (`kimi`), Gemini (`gemini`), Cursor (`cursor`), and Z.ai (`zai`).
+The rows are in this order: `codex`, `together`, `kimi`, `gemini`, `cursor`, `zai`, and `ollama`.
 The Z.ai row reports `not_checked` unless the route is on. It checks only the environment key or Keychain item presence.
 
 | Row field | Meaning |
 |-----------|---------|
 | `id` | Provider ID. |
-| `enabled` | Always `true` for Codex and `false` for Gemini. For other providers, `true` only if their block is in the config file and not explicitly off. This field does not determine whether an auto provider can serve a direct request. |
+| `enabled` | Always `true` for Codex and `false` for Gemini. For Ollama, `true` unless explicitly off. For other providers, `true` only if their block is in the config file and not explicitly off. Kimi and Cursor can serve direct requests in auto mode even when this field is `false`. |
 | `state` | Result of the local check. See the states below. |
 | `expiresAt` | Access-token expiry in UTC, or `null`. It can be in the past even when the state is `signed_in`. |
 | `renewable` | Whether the local sign-in record has data for a renewal. |
@@ -511,6 +524,11 @@ The Z.ai row reports `not_checked` unless the route is on. It checks only the en
 | `unknown` | The command could not determine the sign-in state. |
 | `not_checked` | The command did not check the provider's sign-in store. |
 | `removed` | The Gemini route is not available. The command makes no Gemini check. |
+
+For Ollama, `signed_in` means ready: the report has at least one checked local model.
+If the server is stopped, the saved snapshot can still give this result. It does not confirm the server is up.
+`signed_out` means not installed. `not_checked` means off. `unknown` covers every other state.
+The Ollama row has `expiresAt: null` and `renewable: false`.
 
 `doctor --json` reads and parses the Kimi sign-in file through the Kimi store, even without a Kimi block.
 It takes no Kimi lock, writes no file, does not renew the sign-in and prints no tokens.
@@ -1103,6 +1121,104 @@ Live mode refuses CI and requires a terminal and consent to the limits.
 It sends at most six requests with up to 256 output tokens each, with no retries.
 The check uses its own config and client folder. It tests the Messages protocol, not a native Claude Code session.
 
+## Ollama (local models)
+
+> The route is on by default. No config block is necessary.
+> Direct requests select it only with an `ollama:` model name.
+
+**Requirements.** Install [Ollama](https://ollama.com/download) yourself on macOS or Linux.
+Subswitch supports Ollama versions `0.40.23`, `0.40.24`, and `0.40.25`.
+Use a trusted `/Applications/Ollama.app` on macOS, or a trusted `ollama` executable at
+`/usr/local/bin/ollama` or `/opt/homebrew/bin/ollama`. Subswitch does not search `PATH`.
+Use a local model with tool support, a verified runner, and at least 32,768 tokens of context.
+Subswitch never installs or updates Ollama and never pulls a model.
+
+**Use a model.**
+
+1. Pull the model in Ollama yourself.
+2. Put `ollama:<name>` on a Claude Code agent's `model:` line. For example:
+
+   ```yaml
+   model: ollama:gemma4:latest
+   ```
+
+3. Use `subswitch models` to list checked local models from the relay's saved snapshot.
+   Use `subswitch doctor` to check the install, server, and model status.
+   If a model is pending after a pull, wait a few seconds and retry.
+
+If no server answers because the connection is refused, the first chat can start a trusted install.
+After relay activation, the first background refresh can also start Ollama if no snapshot exists
+and the connection is refused. Later refreshes check on a 60 s cadence without a start.
+The relay updates the list when the server answers. Neither `models` nor `doctor` starts Ollama.
+
+**Turn it off.** Set `providers.ollama.enabled: false` to turn it off.
+Put this block in the user config or in the file that `SUBSWITCH_CONFIG` names:
+
+```json
+{ "providers": { "ollama": { "enabled": false } } }
+```
+
+On the Messages and token count paths, a recognized `ollama:` name gets a local error when the route is off.
+The off route does not contact Ollama or read its install or snapshot files.
+A server that already runs stays up. Subswitch never stops an Ollama server.
+
+**Before a chat.** The relay checks the server owner on each connection.
+The server must run as your user and listen only on this computer.
+The relay reads the version, model list, and model details again before it sends a chat.
+These checks add time to each chat.
+The relay refuses a model that runs off this computer and a tag that contains `cloud` or equals `local`.
+The tag check ignores case.
+
+Local-only routing applies to requests whose model the relay reads. The unread-model guard checks only the first 8 KiB
+of a Messages or token count body. It refuses an unread model if it finds the complete `"ollama:` prefix there.
+Other bodies with an unread model keep normal passthrough.
+
+**Failures.**
+
+| What you see | What to do |
+| --- | --- |
+| Ollama is not installed | Install Ollama in a trusted location. |
+| Ollama is too old | Update to a supported version. |
+| Ollama runs as another user | Run Ollama as your own user. |
+| Ollama listens beyond this computer | Set Ollama to listen on this computer only. |
+| The relay cannot check the owner | Retry. If the error repeats, run `subswitch doctor`. |
+| The model does not fit in memory | Close other models in Ollama, or select a smaller model. |
+| The prompt is too long | Shorten the prompt or start a new chat. |
+
+**Configuration.** Only an address change needs a relay restart. The other keys apply on reload.
+All timeout values are whole milliseconds.
+
+| Key | Default | Limits and effect |
+| --- | --- | --- |
+| `providers.ollama.enabled` | on | Boolean. Set to `false` for a local off reply. |
+| `providers.ollama.address` | `127.0.0.1:11434` | A literal `127.x.x.x` or `[::1]` with a port from `1` to `65535`. |
+| `providers.ollama.requestTimeoutMs` | `1800000` (30 min) | `1` to `2147483647`. Total request time. |
+| `providers.ollama.streamIdleTimeoutMs` | `600000` (10 min) | `1` to `2147483647`. The idle limit applies after the first complete reply line. |
+| `providers.ollama.connectTimeoutMs` | `1000` (1 s) | `1` to `2147483647`. Time to connect for a chat. |
+| `providers.ollama.startTimeoutMs` | `30000` (30 s) | `1` to `120000`. Time to start Ollama. |
+
+**Limits.**
+
+- A model can change between the last check and the chat. The two operations are separate.
+  The relay ends the reply if it detects remote use, but it cannot take back a prompt.
+- An unverified request field or reply field can stop the request or reply.
+  Models on a newer Ollama version can stay unavailable until you update Subswitch.
+- A difference in effective options between Subswitch and another client can cause a model reload.
+  Subswitch sets a fixed context. Ollama can also reuse a loaded model.
+  A projector change or a failed check can cause a reload even if the options match.
+- If a model does not fit in memory, Subswitch does not retry with a smaller context.
+- The route refuses server tools such as web search, forced tool choice, and documents.
+  The client does not see the model's thinking.
+- On Linux, the relay refuses a system service that runs as another user.
+  If many first chats start at once, a server process with a name other than `ollama` can fail the owner check. Retry.
+- A server that Subswitch starts has no output log. This route is for Claude Code only.
+
+**Verification.** No live check with a real Ollama server has run yet. The tests use simulated servers.
+The macOS app start has only a simulated process test.
+The request timeout, stream idle timeout, and 15 min `keep_alive` are initial estimates.
+Use `npm run probe:ollama` in a source checkout for the [dry run](e2e/gates/README.md#ollama-live-check).
+Pass an absolute private evidence folder with `-- --evidence-root`.
+
 ## Removed Gemini route
 
 The Gemini sign-in route is removed. It is not available in auto mode or with a provider block.
@@ -1479,6 +1595,7 @@ Optional configuration goes in the user config or in a project `subswitch.config
 examples and defaults. Some keys load only from the user config or an explicit file.
 Without a provider block, Kimi (global) and Cursor use auto mode for direct requests.
 An empty block or `enabled: true` configures the provider explicitly. Remove the block to return to auto mode.
+Ollama is also on without a provider block. See [Ollama configuration](#ollama-local-models).
 See [Removed Gemini route](#removed-gemini-route) for old `providers.gemini` blocks.
 Set `enabled: false` in the provider's block to turn it off. Older relays reject these new keys and `providers.cursor.aliases`.
 
@@ -1495,8 +1612,8 @@ Explicit config paths passed by callers of `loadConfig` also bypass the merge.
 Without `--json`, `doctor` displays every loaded source, and errors identify source paths.
 
 `accessProfiles`, `routes`, `modelRedirects`, `hints`, and the whole `providers.together`,
-`providers.kimi`, `providers.gemini`, `providers.cursor`, and `providers.zai` blocks load only from the user
-configuration or an explicit file.
+`providers.kimi`, `providers.gemini`, `providers.cursor`, `providers.zai`, and `providers.ollama` blocks
+load only from the user configuration or an explicit file.
 This rule includes each profile's `allowInsecureBaseUrl` value.
 A project file that declares any of these keys fails with an error, even for an empty value.
 Move those keys to the user file, or select the file with `SUBSWITCH_CONFIG`.
@@ -1532,7 +1649,7 @@ offending key and exits 1 rather than starting:
    rejected with a message naming exactly where each key moved.
 2. **Unknown provider ids.** A `providers.<id>` block whose id this build does not ship —
    a typo like `providers.codexx`, or a provider from a future release — is rejected, and
-   the message lists the known ids: `codex`, `together`, `kimi`, `gemini`, `cursor`, and `zai`.
+   the message lists the known IDs: `codex`, `together`, `kimi`, `gemini`, `cursor`, `zai`, and `ollama`.
    Set `providers.cursor` only in the user configuration or a file selected with `SUBSWITCH_CONFIG`.
 
 This is deliberate, and the reason is the same in both cases: the config schema **strips**
@@ -1637,10 +1754,11 @@ It does not replace the missing source with defaults.
 | `providers.together` | Removal turns off direct requests and Together sources in `authFallbacks`. An explicit metered redirect still applies. |
 | `providers.kimi` | Provider settings for Kimi |
 | `providers.cursor` mode, `aliases`, `allowPaidModels` and `maxRunOutputTokens` | See [Cursor configuration](#cursor-configuration) |
+| `providers.ollama` except `address` | On or off and time limits for the local route |
 | `limits.maxBufferedBodyBytes` | Claude Code requests |
 
 These keys need a relay restart: `port`, `logLevel`, `configVersion`, `accessProfiles`, `routes`,
-`anthropic`, `codexIngress`, `limits.pingIntervalMs`, and all `providers.codex` keys except `aliases`.
+`anthropic`, `codexIngress`, `limits.pingIntervalMs`, `providers.ollama.address`, and all `providers.codex` keys except `aliases`.
 The relay keeps the start values for these keys. After Cursor first starts, its other keys also need a restart.
 If the Codex client ingress is on, a change to `limits.maxBufferedBodyBytes` logs `config_restart_required`.
 The new limit applies to Claude Code requests, but the Codex client ingress keeps its start limit.
@@ -1680,7 +1798,7 @@ All keys and their defaults:
 | `modelRedirects` | `{}` | Up to 16 exact Claude Code source names. Use `target` or `primary: "anthropic"` with `fallbacks`. A named source also needs `claudeModel`. The `enabled` field defaults to `true`. See [Model redirect](#model-redirect). |
 | `providers.gemini` | not set | Accepted for compatibility. No key can enable the route. |
 | `authFallbacks` | `{}` | Up to 64 exact request model names. Each entry specifies a `claudeModel`. Use the user config or `SUBSWITCH_CONFIG`. See [Switch to Claude when a provider sign-in fails](#switch-to-claude-when-a-provider-sign-in-fails). |
-| `hints.notEnabled` | not set | Text after the first sentence of a Together, Kimi or Cursor reply when that provider is off. The removed Gemini route ignores this hint. |
+| `hints.notEnabled` | not set | Text after the first sentence of a Together, Kimi, Cursor, or Ollama reply when that provider is off. The removed Gemini route ignores this hint. |
 | `anthropic.baseUrl` | `"https://api.anthropic.com"` | Anthropic passthrough base URL |
 | `anthropic.connectTimeoutMs` | `10000` (10 s) | **Anthropic leg only** — DNS resolution and TCP connection establishment timeout (see note below) |
 | `anthropic.maxUpstreamSockets` | `256` | **Anthropic leg only** — max sockets in the keep-alive pool (see note below) |
@@ -1735,7 +1853,14 @@ All keys and their defaults:
 | `providers.cursor.maxConversations` | `32` | Maximum retained Cursor conversations per relay. |
 | `providers.cursor.conversationIdleMs` | `14400000` (4 h) | Idle age after which a Cursor conversation cannot resume. |
 | `providers.cursor.maxConcurrentRuns` | `4` | Maximum concurrent Cursor inference requests per relay. |
-| `limits.maxBufferedBodyBytes` | `33554432` (32 MiB) | Maximum request body bytes the relay buffers. For a larger body, the relay can identify the model only if `model` is the first field. On a supported path, a `target` match gets `413 request_too_large`. For a `primary` match, the relay streams the body to Anthropic. The relay also returns `413 request_too_large` for an enabled translated route (Codex, Together, Kimi, or Cursor). The relay streams other large Anthropic-bound bodies without changes. |
+| `providers.ollama` | not set | On without the block. Set only in the user config or a file that `SUBSWITCH_CONFIG` names. See [Ollama](#ollama-local-models). |
+| `providers.ollama.enabled` | on | Boolean. Set to `false` to turn the route off. |
+| `providers.ollama.address` | `127.0.0.1:11434` | Loopback IP literal and port from `1` to `65535`. An address change needs a relay restart. |
+| `providers.ollama.requestTimeoutMs` | `1800000` (30 min) | Total request time. Integer from `1` to `2147483647`. |
+| `providers.ollama.streamIdleTimeoutMs` | `600000` (10 min) | Stream idle limit after the first complete reply line. Integer from `1` to `2147483647`. |
+| `providers.ollama.connectTimeoutMs` | `1000` (1 s) | Time to connect for a chat. Integer from `1` to `2147483647`. |
+| `providers.ollama.startTimeoutMs` | `30000` (30 s) | Time to start Ollama. Integer from `1` to `120000`. |
+| `limits.maxBufferedBodyBytes` | `33554432` (32 MiB) | Maximum request body bytes the relay buffers. For a larger body, the relay can identify the model only if `model` is the first field. On a supported path, a `target` match or a selected translated route can give `413 request_too_large`. For a `primary` match, the relay streams the body to Anthropic. See [Server connection tuning](#server-connection-tuning) and the [Ollama guard limit](#ollama-local-models). |
 | `limits.pingIntervalMs` | `15000` (15 s) | Interval between SSE ping frames sent to clients during long Codex streams |
 | `codexIngress.enabled` | `false` | Enable the reserved native Codex ingress endpoints. |
 | `codexIngress.subscriptionBaseUrl` | `"https://chatgpt.com/backend-api/codex"` | Native Codex subscription upstream. |
@@ -1816,10 +1941,8 @@ subswitch configures its inbound `http.Server` with the following fixed values:
 | `maxRequestsPerSocket` | `0` (unlimited) | Prevents connection cycling on long-lived agents |
 | `maxHeaderSize` | `65 536` bytes (64 KiB) | Anthropic's own limit; subswitch returns a `431 Request Header Fields Too Large` (Anthropic-shaped) when exceeded |
 
-When a client sends a body larger than `limits.maxBufferedBodyBytes` to a translated
-(Codex, Together, Kimi, or Cursor) route that is on, subswitch returns 413 and then **drains the remaining upload bytes** before
-closing the connection. This lets the client read the 413 response; without the drain, the
-TCP write-buffer fills and the client's `recv()` never sees the 413 body.
+If the relay selects an enabled translated route for a body above `limits.maxBufferedBodyBytes`, it returns HTTP 413.
+The relay drains the remaining upload bytes before it closes the connection. This lets the client read the reply.
 For Anthropic-bound bodies above the window, subswitch streams the body unchanged except
 for the first top-level `model` value of a named match.
 See [Use a named source for a subagent](#use-a-named-source-for-a-subagent).
@@ -2156,7 +2279,9 @@ how the request was dispatched. Valid values:
 | `kimi:{endpoint}:{model}` | Kimi route, for example `kimi:messages:kimi-for-coding`. Direct requests can use auto mode. |
 | `cursor:{endpoint}:{model}` | Cursor route, for example `cursor:messages:composer-2.5`. Direct requests can use auto mode. |
 | `zai:{endpoint}:{model}` | Z.ai route, for example `zai:messages:glm-5.4`. Direct requests require opt-in. |
-| `invalid_qualified` | Malformed model ID after `together:` or `cursor:`, or an unsupported `zai:` name. The relay returns a local 400 and sends nothing upstream. |
+| `ollama:{endpoint}:{model}` | Local Ollama route, for example `ollama:messages:gemma4:latest`. The label also applies if the route is off. |
+| `ollama:unread_model` | The model is unread, but the Ollama guard finds the prefix. The relay returns a local 400. |
+| `invalid_qualified` | Malformed ID after `together:`, `cursor:`, or `ollama:`, or an unsupported `zai:` name. The relay returns a local 400. |
 | `redirect_refused` | A rule matches, but the request cannot use its route or the relay cannot rewrite a named source. The relay returns a local 400 and sends nothing upstream. |
 | `auth_fallback:{provider}` | The relay switches from this provider to Claude. |
 | `host_rejected` | Request refused by the loopback `Host`/`Origin` gate before routing; relay returned a synthesized 403 |
@@ -2191,6 +2316,10 @@ Check `redirect` to identify the match.
 | `model_unresolved` | `warn` | model | The relay sends an undeclared model ID to Anthropic (route `anthropic:unresolved`). |
 | `unknown_provider_qualifier` | `warn` | model | Colon-qualified model name whose prefix is not a registered provider. `model` is the full as-requested name (e.g. `"kimee:k2"`). Request is forwarded to Anthropic (route `anthropic:fallback`). |
 | `host_rejected` | `warn` | path, errorCode, status | The [loopback `Host`/`Origin` gate](#loopback-hostorigin-gate) refused the request. `errorCode` is the reason (`missing_host`, `foreign_host`, `foreign_origin`) followed by the offending value, lower-cased, restricted to the authority charset and capped at 64 characters. The value appears here and nowhere else — it is never reflected into the response body. |
+
+Ollama errors use `warn` events such as `ollama_not_installed`, `ollama_owner_refused`, `ollama_listener_exposed`,
+`ollama_owner_unverified`, `ollama_model_pending`, `ollama_model_too_large`, and `ollama_prompt_too_long`.
+These events include `errorCode`. The `ollama_unread_model` event identifies an unread request without an `errorCode` field.
 
 For a rule match, `model` is the source name. The `redirect` field names `source->provider:id` on a target leg.
 On the primary leg of a `primary` rule, `redirect` names `source->anthropic`.
@@ -2294,6 +2423,7 @@ End-to-end verification against the real CLI and real upstreams:
   failure goes back to the client.
 - Kimi gets no `anthropic-beta` value. A value is added only after a live check shows that Kimi
   accepts that value.
+- The [local Ollama route](#ollama-local-models) has no live verification yet. It is for Claude Code only.
 
 ### Cursor limits
 

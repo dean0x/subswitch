@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { it } from "node:test";
+import { FileConfigSchema } from "../../src/config.js";
 
 const readme = readFileSync(new URL("../../README.md", import.meta.url), "utf8");
 const section = (heading: string): string => {
@@ -48,6 +49,25 @@ it("documents login and both undo steps without a manual Z.ai setup", () => {
   ]);
   assert.doesNotMatch(section(zaiHeading), /security add-generic-password|SUBSWITCH_ZAI_API_KEY\s*=/);
   assert.doesNotMatch(readme, /"(?:providers\.)?zai"\s*:\s*\{/);
+});
+
+it("states when Ollama runs and what the local route can check", () => {
+  const keys = Object.keys(FileConfigSchema.shape.providers.unwrap().shape.ollama.unwrap().shape);
+  assertClaims("## Ollama (local models)", [
+    "The route is on by default. No config block is necessary.",
+    "Set `providers.ollama.enabled: false` to turn it off.",
+    "Subswitch never stops an Ollama server.",
+    "No live check with a real Ollama server has run yet.",
+    "Local-only routing applies to requests whose model the relay reads. The unread-model guard checks only the first 8 KiB",
+    "The relay checks the server owner on each connection.",
+    "On Linux, the relay refuses a system service that runs as another user.",
+    "A model can change between the last check and the chat.",
+    "A difference in effective options between Subswitch and another client can cause a model reload.",
+    "Ollama can also reuse a loaded model.",
+    "Subswitch does not retry with a smaller context.",
+    "The route refuses server tools such as web search",
+    ...keys.map(key => `| \`providers.ollama.${key}\` |`),
+  ]);
 });
 
 it("describes the removed Gemini route and the names it still recognizes", () => {

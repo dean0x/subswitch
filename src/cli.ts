@@ -88,12 +88,12 @@ Commands:
   restart   Hand over the port to this version of subswitch
   service install     Install the macOS login service
   service uninstall   Remove the macOS login service
-  doctor    Check config, subscription auth, and network reachability
-            --json   Report local provider sign-in as JSON. Do not use with --client.
+  doctor    Check config, sign-in, network reachability, and local Ollama status
+            --json   Report provider sign-in and local Ollama status as JSON. Do not use with --client.
   init      Interactive setup — wires the selected client(s)
 ${loginUsage().map(line => `  ${line.slice("subswitch ".length)}`).join("\n")}
             Turn on a provider and set up its sign-in
-  models    Show effective alias table (registry × aliases)
+  models    Show model aliases and checked local Ollama models
             --json   Output model registry as JSON (no color, no TTY check)
             --schema-version 3 --client <client> --json   Common route discovery
             --schema-version 4 --json   Claude Code picker catalog
@@ -143,8 +143,8 @@ Examples:
   subswitch init                       # interactive setup
   subswitch init --yes                 # non-interactive with defaults
   subswitch init --dry-run             # preview what would be written
-  subswitch doctor                     # check config + auth health
-  subswitch models                     # show alias table (registry × aliases)
+  subswitch doctor                     # check config, sign-in, and provider status
+  subswitch models                     # show aliases and checked local Ollama models
 
 Environment:
   NO_COLOR      Disable color output (also respected as standard)
@@ -683,7 +683,7 @@ const doctor = async (result: LoadConfigResult, client: Client): Promise<void> =
 };
 
 // ---------------------------------------------------------------------------
-// models — print effective alias table or JSON output
+// Print model aliases and local models, or a JSON report.
 // ---------------------------------------------------------------------------
 
 function readModelsSnapshot(config: Config, home = homedir()) {
