@@ -34,7 +34,9 @@ it("sends only a display value that needs no beta header", () => {
     ["summarized", { display: "summarized" }], ["omitted", { display: "omitted" }]] as const) {
     assert.deepEqual(adapt(body({ thinking: { type: "adaptive", display } }))["thinking"], { type: "adaptive", ...expected });
   }
-  assert.deepEqual(adapt(body({ thinking: { type: "enabled", budget_tokens: 1024 } }))["thinking"], { type: "enabled", budget_tokens: 1024 });
+  for (const thinking of [{ type: "enabled", budget_tokens: 1024 }, null, "adaptive", ["updates"]]) {
+    assert.deepEqual(adapt(body({ thinking }))["thinking"], thinking);
+  }
 });
 
 it("keeps the replayed thinking and its signature the same with and without the beta fields", () => {

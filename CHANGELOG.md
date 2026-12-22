@@ -56,8 +56,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Any other change of the tool list gives the same error as before.
 - The Kimi and Z.ai routes send a system message inside the conversation as a reminder in the user message before it.
   They do not send the `display` value for thinking.
-- A configured routing group with a Claude target does not send the request fields that need a beta header, because it does not send the header of the client.
-  These are `context_management` and the thinking display values `updates` and `titles`. Without the header, Claude can refuse the request.
+- A configured routing group with a Claude target does not send `context_management` or the thinking display values `updates` and `titles`.
+  These need a beta header, and the group does not send the header of the client. Without the header, Claude can refuse the request.
   The Kimi and Z.ai routes do not send `context_management` either.
 - The Ollama route accepts the `summarized` display value for thinking.
 - A turn with parallel tools on the Cursor route continues when the tool results come in a different order than the calls.
