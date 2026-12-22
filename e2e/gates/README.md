@@ -167,7 +167,8 @@ Kimi uses a new Read fixture for each run. The redirect check uses the same fold
 
 ```sh
 npm run probe:ollama -- --dry-run --evidence-root "$evidence_root"
-npm run probe:ollama -- --live --evidence-root "$evidence_root" --model-store "$model_store"
+npm run probe:ollama -- --live --evidence-root "$evidence_root" --model-store "$model_store" \
+  --ollama-binary "$ollama_binary" --ollama-sha256 "$ollama_sha256"
 ```
 
 Set `evidence_root` to an existing private directory that you own. Use an absolute path.
@@ -175,6 +176,14 @@ The dry run uses simulated servers and does not start Ollama. `--dry-run` is the
 
 Live mode requires macOS, a trusted Ollama install, and Claude Code.
 Set `model_store` to an absolute path to a private model store with `gemma4:latest` already present.
+Set `ollama_binary` to the absolute path of the `ollama` file to start. Set `ollama_sha256` to its SHA-256, in lower-case hex.
+The script and the relay both start this exact file. Only the live check can select it; Subswitch has no such setting.
+
+Before each start, the check calculates the hash of the file. It refuses a link, a relative path, and a file or folder that other users can write.
+If the file changes before the start is complete, the check stops the new process and fails with `binary_refused`.
+The hash covers only the `ollama` file, not the other files in its folder. The run does not prove how Subswitch selects an installed Ollama.
+The check starts both servers with `OLLAMA_NO_CLOUD=1`.
+
 The check never pulls a model. It starts a scratch server on `127.0.0.1:11500`.
 It never binds or connects to port `11434`. It only checks the listener there before and after the run.
 

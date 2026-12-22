@@ -1,18 +1,26 @@
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { copyFileSync, mkdirSync, renameSync, rmSync } from "node:fs";
 import { request } from "node:http";
-import { mkdtemp, readFile, readdir, realpath, rm } from "node:fs/promises";
+import { createServer } from "node:net";
+import { chmod, link, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { describe, it } from "node:test";
 import type { TestContext } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
+import { freePorts } from "../../e2e/gates/live-check-shared.js";
 import { ok } from "../../src/result.js";
+import { liveOllamaDeps } from "../../src/server.js";
 import { startFakeUpstream } from "./fake-upstreams.js";
 import { doctorTag, doctorOwner } from "../helpers/ollama-doctor.js";
 import { ollamaShowReply } from "../fixtures/ollama-replies.js";
 
 const mainPath = "../../e2e/gates/ollama-live-check.js";
+const binaryPath = "../../e2e/gates/ollama-live-binary.js";
 const safetyPath = "../../e2e/gates/ollama-live-safety.js";
 const budget = () => ({ signal: AbortSignal.timeout(2_000), deadline: Date.now() + 2_000 });
 const model = "gemma4:latest";
@@ -27,6 +35,11 @@ it("publishes the dry run as a package command", async () => {
   assert.equal(pkg.scripts["probe:ollama"], "tsx e2e/gates/ollama-live-check.ts");
 });
 
+const HASH = "a".repeat(64);
+const liveArgs = ["--live", "--evidence-root", "/scratch", "--model-store", "/models", "--ollama-binary", "/ollama/bin/ollama", "--ollama-sha256", HASH];
+const without = (name: string) => liveArgs.filter((_, i) => i !== liveArgs.indexOf(name) && i !== liveArgs.indexOf(name) + 1);
+const withValue = (name: string, value: string) => liveArgs.map((arg, i) => i === liveArgs.indexOf(name) + 1 ? value : arg);
+
 const refusals = [
   { code: "ci", env: { CI: "" }, tty: true, answer: "correct", asks: 0 },
   { code: "no_tty", env: {}, tty: false, answer: "correct", asks: 0 },
@@ -38,13 +51,167 @@ for (const row of refusals) it(`refuses live mode with ${row.code} before setup`
   const output: string[] = [];
   let asks = 0;
   let runs = 0;
-  const exit = await main(["--live", "--evidence-root", "/scratch", "--model-store", "/models"], {
+  const exit = await main(liveArgs, {
     env: row.env, stdinIsTTY: row.tty, stdoutIsTTY: row.tty,
     ask: async () => { asks++; return row.answer === "correct" ? LIVE_PHRASE : row.answer; },
     out: (line: string) => output.push(line), run: async () => { runs++; return true; },
   });
   assert.deepEqual({ exit, asks, runs, output }, {
     exit: 2, asks: row.asks, runs: 0, output: [JSON.stringify({ success: false, code: row.code })],
+  });
+});
+
+const invalid: readonly (readonly [string, readonly string[]])[] = [
+  ["no model store", without("--model-store")],
+  ["no binary", without("--ollama-binary")],
+  ["no hash", without("--ollama-sha256")],
+  ["a relative binary path", withValue("--ollama-binary", "bin/ollama")],
+  ["a binary path with a parent step", withValue("--ollama-binary", "/ollama/../ollama")],
+  ["a short hash", withValue("--ollama-sha256", HASH.slice(1))],
+  ["a hash that is not hex", withValue("--ollama-sha256", "z".repeat(64))],
+  ["a second binary", [...liveArgs, "--ollama-binary", "/other/ollama"]],
+  ["a binary in a dry run", ["--dry-run", ...liveArgs.slice(1)]],
+];
+for (const [name, args] of invalid) it(`refuses ${name} before the prompt`, async () => {
+  const { main } = await import(mainPath);
+  const output: string[] = [];
+  const exit = await main(args, { env: {}, stdinIsTTY: true, stdoutIsTTY: true, ask: async () => assert.fail("No prompt is permitted"),
+    out: (line: string) => output.push(line), run: async () => assert.fail("No run is permitted") });
+  assert.deepEqual({ exit, output }, { exit: 2, output: [JSON.stringify({ success: false, code: "invalid_input" })] });
+});
+
+it("gives the exact binary and its hash to the live run", async () => {
+  const { main, LIVE_PHRASE } = await import(mainPath);
+  const runs: unknown[] = [];
+  const exit = await main(liveArgs, { env: {}, stdinIsTTY: true, stdoutIsTTY: true, ask: async () => LIVE_PHRASE, out: () => {},
+    run: async (args: unknown) => { runs.push(args); return true; } });
+  assert.equal(exit, 0);
+  assert.deepEqual(runs, [{ mode: "live", evidenceRoot: "/scratch",
+    live: { modelStore: "/models", binary: { path: "/ollama/bin/ollama", sha256: HASH } } }]);
+});
+
+describe("exact binary", () => {
+  const { binaryFs } = liveOllamaDeps();
+  // The fake server records its path, its arguments and its environment. Then it waits.
+  const script = (out: string) => `#!/bin/sh\nprintf '%s\\n' "$0" "$*" "cloud=$OLLAMA_NO_CLOUD" "host=$OLLAMA_HOST" "models=$OLLAMA_MODELS" > '${out}.tmp'\nmv '${out}.tmp' '${out}'\nexec sleep 20\n`;
+  const setup = async (t: TestContext) => {
+    const root = await evidenceRoot(t);
+    const bin = join(root, "bin");
+    await mkdir(bin, { mode: 0o700 });
+    const path = join(bin, "ollama");
+    const out = join(root, "out");
+    await writeFile(path, script(out), { mode: 0o700 });
+    const sha256 = createHash("sha256").update(await readFile(path)).digest("hex");
+    return { root, bin, path, out, sha256 };
+  };
+  const launchCounter = (before = () => {}, after = () => {}) => {
+    const children: ChildProcess[] = [];
+    return { children, launch: (path: string) => {
+      before();
+      const child = spawn(path, ["serve"], { stdio: "ignore" });
+      children.push(child);
+      after();
+      return child;
+    } };
+  };
+  const recorded = async (out: string) => {
+    for (let poll = 0; poll < 100; poll++) {
+      const text = await readFile(out, "utf8").catch(() => undefined);
+      if (text !== undefined) return text.trim().split("\n");
+      await sleep(50);
+    }
+    return assert.fail("The fake server did not start");
+  };
+
+  const refused: readonly (readonly [string, (files: Awaited<ReturnType<typeof setup>>) => Promise<{ path?: string; sha256?: string }>])[] = [
+    ["a wrong hash", async () => ({ sha256: HASH })],
+    ["a missing file", async ({ root }) => ({ path: join(root, "none") })],
+    ["a relative path", async ({ path }) => ({ path: relative(process.cwd(), path) })],
+    ["a link to the file", async ({ root, path }) => { await symlink(path, join(root, "link")); return { path: join(root, "link") }; }],
+    ["a link to its folder", async ({ root, bin }) => { await symlink(bin, join(root, "dir")); return { path: join(root, "dir", "ollama") }; }],
+    ["a second hard link", async ({ root, path }) => { await link(path, join(root, "hard")); return {}; }],
+    ["a file that the group can write", async ({ path }) => { await chmod(path, 0o720); return {}; }],
+    ["a file that all users can write", async ({ path }) => { await chmod(path, 0o702); return {}; }],
+    ["a folder that the group can write", async ({ bin }) => { await chmod(bin, 0o770); return {}; }],
+    ["a file that is not executable", async ({ path }) => { await chmod(path, 0o600); return {}; }],
+  ];
+  for (const [name, change] of refused) it(`does not start ${name}`, async (t) => {
+    const { startPinned } = await import(binaryPath);
+    const files = await setup(t);
+    const binary = { path: files.path, sha256: files.sha256, ...await change(files) };
+    const { children, launch } = launchCounter();
+    assert.deepEqual(startPinned(binary, binaryFs, launch), { ok: false, error: "binary_refused" });
+    assert.equal(children.length, 0);
+  });
+
+  const exchanges: readonly (readonly [string, (files: Awaited<ReturnType<typeof setup>>) => readonly [() => void, (() => void)?]])[] = [
+    ["is replaced", ({ root, path }) => [() => renameSync(join(root, "other"), path)]],
+    ["is replaced and put back", ({ root, path }) => [
+      () => { renameSync(path, join(root, "saved")); renameSync(join(root, "other"), path); },
+      () => { renameSync(path, join(root, "other")); renameSync(join(root, "saved"), path); }]],
+    ["is in a folder that is replaced and put back", ({ root, bin }) => [
+      () => { renameSync(bin, join(root, "saved")); mkdirSync(bin); renameSync(join(root, "other"), join(bin, "ollama")); },
+      () => { renameSync(bin, join(root, "swap")); renameSync(join(root, "saved"), bin); }]],
+    ["gets new content", ({ root, path }) => [() => copyFileSync(join(root, "other"), path)]],
+    ["is removed", ({ path }) => [() => {}, () => rmSync(path)]],
+  ];
+  for (const [name, change] of exchanges) it(`stops the child if the file ${name} after the hash`, async (t) => {
+    const { startPinned } = await import(binaryPath);
+    const files = await setup(t);
+    await writeFile(join(files.root, "other"), "#!/bin/sh\nexec sleep 20\n", { mode: 0o700 });
+    const { children, launch } = launchCounter(...change(files));
+    assert.deepEqual(startPinned(files, binaryFs, launch), { ok: false, error: "binary_refused" });
+    const [child] = children;
+    assert.ok(child);
+    if (child.exitCode === null && child.signalCode === null) await once(child, "exit", { signal: AbortSignal.timeout(5_000) });
+    assert.equal(child.signalCode, "SIGKILL");
+  });
+
+  const context = () => ({ ...budget(), epoch: 0, address: { host: "127.0.0.1", family: 4, port: 11500 } as const, allowed: () => true });
+  it("starts the exact binary with no cloud access from the relay launcher", async (t) => {
+    const { pinnedPlan, pinnedSpawn } = await import(binaryPath);
+    const { trackChild } = await import(safetyPath);
+    const files = await setup(t);
+    const home = join(files.root, "home");
+    await mkdir(home, { mode: 0o700 });
+    let tracked: { stop(): Promise<boolean> } | undefined;
+    const pinned = pinnedSpawn(files, binaryFs, () => assert.fail("The binary is correct"));
+    const product = liveOllamaDeps({ env: { HOME: home, XDG_CONFIG_HOME: join(home, ".config"), XDG_CACHE_HOME: join(home, ".cache"),
+      PATH: "/usr/bin:/bin", OLLAMA_MODELS: "/models" }, home, childSpawn: (file, args, options) => {
+      const child = pinned(file, args, options);
+      tracked = trackChild(child);
+      return child;
+    } });
+    const started = await product.spawn(pinnedPlan(files), context());
+    t.after(() => tracked?.stop());
+    assert.equal(started.ok, true);
+    assert.deepEqual(await recorded(files.out), [files.path, "serve", "cloud=1", "host=127.0.0.1:11500", "models=/models"]);
+  });
+
+  it("starts the exact binary with no cloud access from the script", async (t) => {
+    const { pinnedPlan, pinnedSpawn } = await import(binaryPath);
+    const { startChild } = await import(safetyPath);
+    const files = await setup(t);
+    const child = startChild(pinnedPlan(files), files.root, "/models", pinnedSpawn(files, binaryFs, () => assert.fail("The binary is correct")));
+    t.after(() => child.stop());
+    assert.deepEqual(await recorded(files.out), [files.path, "serve", "cloud=1", "host=127.0.0.1:11500", "models=/models"]);
+  });
+
+  it("reports a refusal to the check and starts nothing from the relay launcher", async (t) => {
+    const { pinnedPlan, pinnedSpawn } = await import(binaryPath);
+    const files = await setup(t);
+    let refusals = 0;
+    let launches = 0;
+    const launch = () => { launches++; return assert.fail("No start is permitted"); };
+    const start = async (command: string, sha256: string) => {
+      const binary = { path: files.path, sha256 };
+      const product = liveOllamaDeps({ env: { HOME: files.root, PATH: "/usr/bin:/bin" }, home: files.root,
+        childSpawn: pinnedSpawn(binary, binaryFs, () => { refusals++; }, launch) });
+      return product.spawn({ ...pinnedPlan(binary), command }, context());
+    };
+    assert.deepEqual(await start(files.path, HASH), { ok: false, error: "start_failed" });
+    assert.deepEqual(await start("/usr/local/bin/ollama", files.sha256), { ok: false, error: "start_failed" });
+    assert.deepEqual({ refusals, launches }, { refusals: 2, launches: 0 });
   });
 });
 
@@ -68,6 +235,24 @@ it("refuses a busy scratch port", async (t) => {
   t.after(fake.close);
   assert.equal(await portFree(Number(new URL(fake.url).port)), false);
   assert.equal(fake.connectionCount, 0);
+});
+
+for (const busy of ["port", "relayPort"] as const) it(`stops the live check before setup with a busy ${busy}`, async (t) => {
+  const { runCheck } = await import(mainPath);
+  const { SCRATCH_PORT } = await import(safetyPath);
+  const { relayPort } = await freePorts("relayPort");
+  let connections = 0;
+  const holder = createServer(socket => { connections++; socket.destroy(); });
+  holder.listen(busy === "port" ? SCRATCH_PORT : relayPort, "127.0.0.1");
+  await once(holder, "listening");
+  t.after(() => holder.close());
+  const root = await evidenceRoot(t);
+  // The store does not exist. Without the port check, the run stops with a different code and starts nothing.
+  const report = await runCheck({ mode: "live", evidenceRoot: root, live: { modelStore: join(root, "none"),
+    binary: { path: join(root, "none"), sha256: HASH } } }, { ports: { port: SCRATCH_PORT, relayPort } });
+  assert.deepEqual({ success: report?.success, failure: report?.failure, cases: report?.cases, starts: report?.starts },
+    { success: false, failure: "busy_port", cases: [], starts: [] });
+  assert.equal(connections, 0);
 });
 
 it("stops before the first over-cap request or call", async () => {

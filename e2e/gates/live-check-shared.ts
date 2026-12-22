@@ -49,7 +49,7 @@ export type Mode = "dry-run" | "live";
 export interface LiveArguments { readonly mode: Mode; readonly evidenceRoot: string }
 
 const PRIVATE_SEGMENTS: ReadonlySet<string> = new Set([".claude", ".codex", ".cursor", ".kimi-code", ".kimi", ".ssh", ".gnupg"]);
-const plainAbsolute = (path: string): boolean => isAbsolute(path) && normalize(path) === path &&
+export const plainAbsolute = (path: string): boolean => isAbsolute(path) && normalize(path) === path &&
   !/[\x00-\x1f\x7f]/.test(path) && !path.split("/").some((part) => PRIVATE_SEGMENTS.has(part));
 const MODE_FLAGS: ReadonlyMap<string, Mode> = new Map([["--dry-run", "dry-run"], ["--live", "live"]]);
 
@@ -174,14 +174,26 @@ export const setDryConfigPort = async (scratch: string, port: number): Promise<b
 
 export const actionsDirectory = (home: string): string => join(home, ".cache", "subswitch", "actions");
 
-export const freePort = (): Promise<number> => new Promise((resolve, reject) => {
+const holdPort = () => new Promise<{ readonly port: number; release(): Promise<void> }>((resolve, reject) => {
   const probe = createServer();
   probe.once("error", reject);
   probe.listen(0, "127.0.0.1", () => {
     const address = probe.address();
-    probe.close(() => (typeof address === "object" && address !== null ? resolve(address.port) : reject(new Error("no_port"))));
+    const release = () => new Promise<void>(done => probe.close(() => done()));
+    if (typeof address === "object" && address !== null) resolve({ port: address.port, release });
+    else void release().then(() => reject(new Error("no_port")));
   });
 });
+
+/** Hold all ports before the first release, so that the system can not give one port two times. */
+export const freePorts = async <const Names extends readonly string[]>(...names: Names): Promise<Record<Names[number], number>> => {
+  const held = await Promise.allSettled(names.map(async name => ({ name, ...await holdPort() })));
+  const ports = held.flatMap(row => row.status === "fulfilled" ? [row.value] : []);
+  await Promise.all(ports.map(({ release }) => release()));
+  if (ports.length !== names.length) throw new Error("no_port");
+  return Object.fromEntries(ports.map(({ name, port }) => [name, port])) as Record<Names[number], number>;
+};
+export const freePort = async (): Promise<number> => (await freePorts("port")).port;
 
 /** Native Claude Code controls shared by the live checks. */
 export const claudeClientEnv = (maxOutputTokens: number): Readonly<Record<string, string>> => ({
