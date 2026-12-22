@@ -48,6 +48,7 @@ interface StartContext {
   readonly model: string;
   readonly conversationId: string;
   readonly signal: AbortSignal;
+  readonly retainUntil: (released: Promise<void>) => void;
   readonly currentTurn: () => AgyMcpTurn | undefined;
   readonly permissionTools: () => ReadonlySet<string> | undefined;
   readonly onUpdate: (update: ObjectValue) => void;
@@ -145,6 +146,7 @@ interface Slot {
   eviction?: Slot;
   launch?: Promise<void>;
   cleanup?: Promise<void>;
+  retained?: Promise<void>;
   timer?: Disarm;
   unlisten?: Disarm;
   violation?: ReturnType<typeof trackAgyViolation>;
@@ -294,7 +296,13 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
       reportPrevention();
       delete slot.session;
       delete slot.eviction;
-      phase(slot, { type: "dead" });
+      const release = () => {
+        delete slot.retained;
+        phase(slot, { type: "dead" });
+      };
+      // A group can outlive the child exit and its bounded cleanup.
+      if (slot.retained === undefined) release();
+      else void slot.retained.then(release, () => { deps.report("process_exited"); });
     }, () => { reportPrevention(); deps.report("process_exited"); });
     if (error !== undefined) {
       if (prior.type === "starting" && error !== "relay_shutting_down") {
@@ -635,6 +643,7 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
     const launch = async (): Promise<void> => {
       if (slot.state.type !== "starting") return;
       const context: StartContext = { model: slot.model, conversationId: slot.id, signal: slot.startup.signal,
+        retainUntil: (released) => { slot.retained = released; },
         currentTurn: () => slot.turn?.mcp, permissionTools: () => open(slot.state) ? slot.turn?.permissionTools : undefined,
         onUpdate: (update) => { dispatch(slot, { type: "update", update }); },
         onFailure: (error) => { dispatch(slot, { type: "failure", error }); },

@@ -258,9 +258,11 @@ const legFixture = async (t: TestContext, scenario: Parameters<typeof fakeAgy>[1
   options: { breakWorkspace?: boolean; breakBridge?: boolean; missingHook?: boolean; idleMs?: number;
     limits?: Partial<import("../../src/config.js").Config["providers"]["agy"]>; failStart?: boolean;
     beforePrepare?: (attempt: number) => Promise<boolean>; blockOwnerRecord?: "pending" | "started";
-    firstStartReadError?: "timeout" | "process_missing" | "query_failed"; onHeldCall?: () => void } = {}) => {
+    firstStartReadError?: "timeout" | "process_missing" | "query_failed"; onHeldCall?: () => void;
+    firstGroupGone?: () => boolean; scheduleGroupCheck?: (ms: number, check: () => void) => () => void } = {}) => {
   const dir = await mkdtemp(join(tmpdir(), "subswitch-agy-wire-"));
   const signals: NodeJS.Signals[] = [];
+  const cleanups: (() => Promise<unknown>)[] = [];
   const spawns = t.mock.fn(scenario?.observeSpawn);
   const fake = fakeAgy(dir, { ...scenario, observeSpawn: spawns, observeStop: (signal) => signals.push(signal) });
   const loaded = loadConfig({ configPath: "/fixture/config.json", env: {}, readFile: () => "{}" });
@@ -297,6 +299,7 @@ const legFixture = async (t: TestContext, scenario: Parameters<typeof fakeAgy>[1
     relay.closeAllConnections();
     await new Promise<void>((resolve) => relay.close(() => resolve()));
     await closed;
+    for (const cleanup of cleanups) await cleanup();
     await rm(dir, { recursive: true });
   });
   assert.ok((await listenServer(relay, 0, "127.0.0.1")).ok);
@@ -317,20 +320,25 @@ const legFixture = async (t: TestContext, scenario: Parameters<typeof fakeAgy>[1
     const workspaces = prepared.value;
     const create = async () => {
       const item = await workspaces.create();
-      if (item.ok && options.breakWorkspace) await chmod(item.value.cwd, 0o700);
+      if (item.ok) {
+        cleanups.push(() => workspaces.remove(item.value));
+        if (options.breakWorkspace) await chmod(item.value.cwd, 0o700);
+      }
       return item;
     };
     const runner = { start: async (...args: Parameters<typeof fake.runner.start>) => {
       if (options.failStart) return err("start_failed" as const);
       const result = await fake.runner.start(...args);
       if (!result.ok) return result;
-      const fault = ++starts === 1 ? options.firstStartReadError : undefined;
+      const first = ++starts === 1;
+      const fault = first ? options.firstStartReadError : undefined;
       let gone = false;
       void result.value.exited.then(() => { gone = true; exits++; });
       if (options.blockOwnerRecord !== "started" && options.firstStartReadError === undefined) return result;
       const time = "Thu Jan  1 00:00:00 2026";
       const startTime = fault === undefined ? ok(time) : err(fault);
-      return ok({ ...result.value, identity: { pid: 50000 + starts, startTime: Promise.resolve(startTime), gone: () => gone } });
+      const groupGone = first ? options.firstGroupGone : undefined;
+      return ok({ ...result.value, identity: { pid: 50000 + starts, startTime: Promise.resolve(startTime), gone: groupGone ?? (() => gone) } });
     } };
     const block = async () => err({ code: "controls_unavailable", cause: "workspace_unsafe" } as const);
     return ok({ runner, workspaces: { ...workspaces, create,
@@ -358,7 +366,8 @@ const legFixture = async (t: TestContext, scenario: Parameters<typeof fakeAgy>[1
   };
   handler = createAgyLeg({ prepare, mcp: { bind },
     provider: { ...loaded.value.config.providers.agy, ...options.limits, ...(options.idleMs === undefined ? {} : { streamIdleTimeoutMs: options.idleMs }) },
-    pingIntervalMs: 15, logger, now: () => now });
+    pingIntervalMs: 15, logger, now: () => now,
+    ...(options.scheduleGroupCheck === undefined ? {} : { scheduleGroupCheck: options.scheduleGroupCheck }) });
   const post = (body: object, { suffix = "", signal }: { suffix?: string; signal?: AbortSignal } = {}) => {
     const timeout = AbortSignal.timeout(3000);
     return fetch(`http://127.0.0.1:${port}/v1/messages${suffix}`, { method: "POST", body: JSON.stringify(body),
@@ -420,6 +429,46 @@ it("permits a retry after a start-time read times out and cleans up before it re
   assert.equal(retry.status, 200);
   await retry.text();
   assert.equal(fixture.spawns.mock.callCount(), 4);
+});
+
+for (const closing of [false, true]) it(`retains the workspace after a start check timeout until ${closing ? "leg close" : "the group leaves"}`, async (t) => {
+  let gone = false;
+  const checks = new Set<() => void>();
+  const fixture = await legFixture(t, {}, {
+    firstStartReadError: "timeout", firstGroupGone: () => gone, limits: { maxLiveProcesses: 1 },
+    scheduleGroupCheck: (ms, check) => { assert.equal(ms, 1_000); checks.add(check); return () => { checks.delete(check); }; },
+  });
+  const workspaces = join(fixture.dir, "agy", String(fixture.port));
+  const request = agyRequest("start", false);
+  const refusal = await fixture.post(request);
+  assert.equal(refusal.status, 503);
+  assert.equal(refusal.headers.get("retry-after"), "30");
+  assert.match(await refusal.text(), /The check of the new agy process did not finish in time/);
+  assert.equal(fixture.exits, 1);
+  assert.equal((await readdir(workspaces)).length, 1);
+
+  if (closing) {
+    assert.equal(checks.size, 1);
+    await fixture.close();
+    assert.equal(checks.size, 0);
+    assert.equal((await readdir(workspaces)).length, 1);
+    return;
+  }
+  fixture.advance();
+  const capped = await fixture.post(request);
+  assert.equal(capped.status, 429);
+  assert.match(await capped.text(), /limit for live agy processes/);
+  const [check] = checks;
+  assert.ok(check);
+  check();
+  assert.equal(checks.size, 1);
+  gone = true;
+  check();
+  await until(async () => (await readdir(workspaces)).length === 0);
+  assert.equal(checks.size, 0);
+  const retry = await fixture.post(request);
+  assert.equal(retry.status, 200);
+  await retry.text();
 });
 
 for (const [fault, status, code] of [

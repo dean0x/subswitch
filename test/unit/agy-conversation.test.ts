@@ -22,7 +22,7 @@ const options = { maxConversations: 4, maxLiveProcesses: 2, maxActivePrompts: 2,
 
 type Check = (phase: "prompt" | "answer" | readonly string[]) => Promise<ReturnType<typeof ok<void>>>;
 const rig = (limits: Partial<typeof options> = {}, ids: readonly string[] = [], beforeStart?: (index: number) => Promise<void>,
-  check?: Check, afterStop?: (index: number) => Promise<void>) => {
+  check?: Check, afterStop?: (index: number, context: Parameters<AgyConversationDeps["start"]>[0]) => Promise<void>) => {
   let now = 0;
   let draws = 0;
   const timers = new Map<() => void, number>();
@@ -38,7 +38,7 @@ const rig = (limits: Partial<typeof options> = {}, ids: readonly string[] = [], 
     recordUsage: (sample: unknown) => { usage.push(sample); },
     start: async (context) => {
       const index = processes.length;
-      const peer = fakeProcess(context, check, () => afterStop?.(index));
+      const peer = fakeProcess(context, check, () => afterStop?.(index, context));
       processes.push(peer);
       if (beforeStart !== undefined) await beforeStart(index);
       return ok(peer.session);
@@ -604,6 +604,42 @@ it("reserves distinct idle processes before two same-tick starts wait for cleanu
   await tick();
   assert.equal(r.processes.length, 4);
   assert.match(r.process(3).prompts.join(""), /replace first/);
+});
+
+it("counts a stopped slot against the process cap until its group is gone", async () => {
+  const released = deferred<void>();
+  const r = rig({ maxLiveProcesses: 1 }, [], undefined, undefined, async (_index, context) => {
+    context.retainUntil(released.promise);
+  });
+  const { peer } = await begin(r);
+  peer.ctx.onFailure("turn_timeout");
+  await tick();
+  const input = [user("new conversation")];
+  assert.deepEqual(r.submit(input).admitted, err("process_cap"));
+  released.resolve(undefined);
+  await tick();
+  assert.ok(r.submit(input).admitted.ok);
+  await tick();
+  assert.equal(r.processes.length, 2);
+});
+
+it("refuses an eviction that retains its slot and closes without waiting for release", async () => {
+  const released = deferred<void>();
+  const r = rig({ maxLiveProcesses: 1 }, [], undefined, undefined, async (_index, context) => {
+    context.retainUntil(released.promise);
+  });
+  const { peer } = await begin(r);
+  peer.end();
+  await tick();
+  const replacement = r.submit([user("replacement")]);
+  assert.ok(replacement.admitted.ok);
+  await tick();
+  assert.deepEqual(replacement.failures, ["eviction_pending"]);
+  assert.equal(r.processes.length, 1);
+  let closed = false;
+  void r.manager.close().then(() => { closed = true; });
+  await tick();
+  assert.equal(closed, true);
 });
 
 it("does not start a replacement when eviction cleanup fails", async () => {

@@ -5,6 +5,7 @@ import { agyAllowKey, type AgyHookEvidence, type AgyPrevention } from "./agy-con
 import { createAgyConversations, type AgyConversationDeps, type AgyConversationReply, type AgySession } from "./agy-conversation.js";
 import { AGY_ERRORS, type AgyErrorCode } from "./agy-errors.js";
 import type { AgyToolUse } from "./agy-history.js";
+import { AGY_FIXED_LIMITS } from "./agy-limits.js";
 import { object } from "./plain-object.js";
 import type { AgyMcp } from "./agy-mcp.js";
 import { isAgyBridgeName } from "./agy-rpc.js";
@@ -44,6 +45,7 @@ interface AgyLegOptions {
   readonly pingIntervalMs: number;
   readonly logger: Pick<Logger, "log">;
   readonly now?: () => number;
+  readonly scheduleGroupCheck?: (ms: number, check: () => void) => () => void;
   readonly onStart?: () => void;
   readonly onPrevention?: (result: AgyPrevention, hook: AgyHookEvidence) => void;
 }
@@ -140,7 +142,10 @@ const createReply = (res: ServerResponse, model: string, stream: boolean, pingIn
   return { reply, done };
 };
 
-const startSession = (options: AgyLegOptions, ready: AgyLegRuntime): AgyConversationDeps["start"] => async (context) => {
+type WaitForGroup = (gone: () => boolean, remove: () => Promise<void>) => Promise<void> | undefined;
+
+const startSession = (options: AgyLegOptions, ready: AgyLegRuntime, waitForGroup: WaitForGroup):
+AgyConversationDeps["start"] => async (context) => {
   const { workspaces, runner, port } = ready;
   const { mcp, provider } = options;
   const { signal } = context;
@@ -186,13 +191,18 @@ const startSession = (options: AgyLegOptions, ready: AgyLegRuntime): AgyConversa
   else signal.addEventListener("abort", abort, { once: true });
   const identity = child.identity;
   let hookEvidence: AgyHookEvidence = "evidence_unavailable";
-  const stop: AgySession["stop"] = async (inspectEvidence = false) => {
+  let stopped: Promise<void> | undefined;
+  const stop: AgySession["stop"] = (inspectEvidence = false) => stopped ??= (async () => {
     child.killGroup();
     binding.value.revoke();
     await child.exited;
     if (inspectEvidence) hookEvidence = (await workspaces.readEvidence(workspace)).status;
     if (identity === undefined || identity.gone()) await remove();
-  };
+    else {
+      const released = waitForGroup(identity.gone, remove);
+      if (released !== undefined) context.retainUntil(released);
+    }
+  })();
   try {
     if (identity !== undefined) {
       const time = await identity.startTime;
@@ -246,12 +256,30 @@ const startSession = (options: AgyLegOptions, ready: AgyLegRuntime): AgyConversa
 
 export const createAgyLeg = (options: AgyLegOptions): ProviderHandler & { close(): Promise<void> } => {
   const { provider, pingIntervalMs, logger, now, onStart } = options;
+  const scheduleGroupCheck = options.scheduleGroupCheck ?? ((ms, check) => {
+    const timer = setInterval(check, ms).unref();
+    return () => { clearInterval(timer); };
+  });
+  const groupChecks = new Set<() => void>();
+  let closing = false;
+  const waitForGroup: WaitForGroup = (gone, remove) => {
+    if (closing) return undefined;
+    return new Promise<void>((resolve) => {
+      const cancel = scheduleGroupCheck(AGY_FIXED_LIMITS.processGroupCheckIntervalMs, () => {
+        if (!gone()) return;
+        cancel();
+        groupChecks.delete(cancel);
+        void remove().then(resolve, () => { logger.log("warn", AGY_EVENTS.controlsUnavailable); resolve(); });
+      });
+      groupChecks.add(cancel);
+    });
+  };
   let recorder: AgyUsageRecorder | undefined;
   let preparation: Promise<Result<AgyConversationDeps["start"], AgyErrorCode>> | undefined;
   const prepare = () => preparation ??= Promise.resolve().then(options.prepare).then((ready) => {
     if (!ready.ok) { preparation = undefined; return ready; }
     recorder = new AgyUsageRecorder(ready.value.stateDir, ready.value.port, logger);
-    return ok(startSession(options, ready.value));
+    return ok(startSession(options, ready.value, waitForGroup));
   }, () => {
     preparation = undefined;
     return err("start_failed" as const);
@@ -282,6 +310,12 @@ export const createAgyLeg = (options: AgyLegOptions): ProviderHandler & { close(
       return undefined;
     },
     handleCountTokens: (_req, res, raw) => { respondJson(res, 200, JSON.stringify({ input_tokens: estimateTokens(raw) })); },
-    close: async () => { await conversations.close(); await recorder?.flush(); },
+    close: async () => {
+      closing = true;
+      for (const cancel of groupChecks) cancel();
+      groupChecks.clear();
+      await conversations.close();
+      await recorder?.flush();
+    },
   };
 };

@@ -14,5 +14,6 @@ export const AGY_FIXED_LIMITS = {
   mcpOpenRequestReserve: 2,
   maxMcpSessionsPerCapability: 1,
   processStartCheckMs: 2_000,
+  processGroupCheckIntervalMs: 1_000,
   startRetryDelayMs: 30_000,
 } as const;
