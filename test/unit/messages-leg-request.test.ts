@@ -147,10 +147,11 @@ it("puts each system message at its place as user text in the reminder tag", () 
   ]);
 });
 
-it("leaves out an empty system message and keeps the cache mark of a system message", () => {
+it("leaves out an empty system message and keeps the last cache mark of a system message", () => {
   for (const content of ["", [], [text("")]]) assert.deepEqual(build({ messages: [userTurn, system(content)] }).messages, [userTurn]);
-  const cache_control = { type: "ephemeral" };
-  assert.deepEqual(build({ messages: [userTurn, system([text("one"), { ...text("two"), cache_control }])] }).messages,
+  const cache_control = { type: "ephemeral", ttl: "1h" };
+  const first = { ...text("one"), cache_control: { type: "ephemeral" } };
+  assert.deepEqual(build({ messages: [userTurn, system([first, { ...text("two"), cache_control }])] }).messages,
     [{ role: "user", content: [text("read the file"), { ...reminder("one\n\ntwo"), cache_control }] }]);
 });
 
