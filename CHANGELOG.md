@@ -43,6 +43,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The 0.15.1 CLI cannot stop or restart a relay from this release.
   Before you install an earlier CLI, stop the foreground or detached relay with this release's `subswitch stop`.
 
+### Fixed
+
+- A turn with parallel tools on the Cursor route continues when the tool results come in a different order than the calls.
+  Before, the relay stopped the turn with HTTP 400. Cursor gets the results in the order of its calls.
+
 ## [0.15.1] - 2026-12-14
 
 ### Added

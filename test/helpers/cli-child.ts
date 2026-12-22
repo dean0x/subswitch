@@ -1,6 +1,6 @@
 /**
- * The one way a test starts a src/cli.ts child process. A source-text guard checks that no
- * other test file names the CLI entry file.
+ * The one way a test starts a src/cli.ts child process, or its built form in dist. A source-text
+ * guard checks that no other test file names the CLI entry file.
  *
  * The child gets a fresh HOME, distinct XDG folders and a default SUBSWITCH_CONFIG file
  * with "{}". PATH and TMPDIR are the only defaults from the parent env. A test can add
@@ -20,9 +20,11 @@ import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isPlainObject } from "../../src/plain-object.js";
+import { plainPreload } from "./plain-preload.js";
 import { reserveTestPort } from "./test-port.js";
 
 export const CLI_ENTRY = fileURLToPath(new URL("../../src/cli.ts", import.meta.url));
+const BUILT_CLI_ENTRY = fileURLToPath(new URL("../../dist/cli.js", import.meta.url));
 const TSX = import.meta.resolve("tsx");
 const DENY_PRELOAD = new URL("./deny-exec-file.ts", import.meta.url).href;
 
@@ -68,6 +70,12 @@ export interface CliChildOptions {
    * in it.
    */
   readonly recordFsUnder?: string;
+  /**
+   * Start the built program in dist, which `npm test` builds first, with a preload in plain JavaScript.
+   * Use it for a test of a short product deadline: from source, compile time uses part of that deadline.
+   * Before you run one test file directly, run `npm run build`. An old dist hides a change in src.
+   */
+  readonly built?: boolean;
   /** Select the macOS paths and stub TLS probes. The preload still refuses all exec calls. */
   readonly offlineDarwin?: boolean;
 }
@@ -139,9 +147,11 @@ export const cliChildCommand = (
   }
   const allow = options.allowNodeArgs === undefined ? {} : { SUBSWITCH_TEST_EXEC_ALLOW: JSON.stringify(options.allowNodeArgs) };
   const watch = options.recordFsUnder === undefined ? {} : { SUBSWITCH_TEST_FS_WATCH: recordedFolder(folders, options.recordFsUnder) };
+  const program = options.built === true
+    ? ["--import", plainPreload(), BUILT_CLI_ENTRY] : ["--import", TSX, "--import", DENY_PRELOAD, CLI_ENTRY];
   return {
     file: process.execPath,
-    args: ["--import", TSX, "--import", DENY_PRELOAD, CLI_ENTRY, ...cliArgs],
+    args: [...program, ...cliArgs],
     cwd,
     env: {
       PATH: process.env["PATH"], TMPDIR: process.env["TMPDIR"], ...extra, SUBSWITCH_CONFIG: config,

@@ -87,8 +87,14 @@ test("ordered results retain their content and come before trailing user text", 
     { ok: true, value: { results: [], trailingText: ["next"] } });
 });
 
-test("wrong, missing, repeated, out-of-order, or extra result IDs give the fixed 400", () => {
-  for (const ids of [["a", "c"], ["a"], ["a", "a"], ["b", "a"], ["a", "b", "c"]]) {
+test("results in the order in which the tools end go to Cursor in the order of its calls", () => {
+  const sent = [result("c", "third"), { ...result("a", "first"), is_error: true }, result("b", "second")];
+  assert.deepEqual(matchCursorToolResults(user([...sent, text("next")]), ["a", "b", "c"]),
+    { ok: true, value: { results: [sent[1], sent[2], sent[0]], trailingText: ["next"] } });
+});
+
+test("wrong, missing, repeated, or extra result IDs give the fixed 400 in each order", () => {
+  for (const ids of [[], ["a", "c"], ["c", "a"], ["a"], ["b"], ["a", "a"], ["b", "b"], ["a", "b", "c"], ["c", "b", "a"], ["b", "a", "b"]]) {
     const match = matchCursorToolResults(user(ids.map((id) => result(id))), ["a", "b"]);
     assert.deepEqual(match, { ok: false, error: "tool_results_mismatch" });
     assert.equal(CURSOR_ERRORS[match.error].status, 400);
@@ -98,6 +104,8 @@ test("wrong, missing, repeated, out-of-order, or extra result IDs give the fixed
 
 test("interleaved text and a result without a pending call cannot resume", () => {
   assert.deepEqual(matchCursorToolResults(user([text("next"), result("a")]), ["a"]),
+    { ok: false, error: "tool_results_mismatch" });
+  assert.deepEqual(matchCursorToolResults(user([result("b"), text("next"), result("a")]), ["a", "b"]),
     { ok: false, error: "tool_results_mismatch" });
   assert.deepEqual(matchCursorToolResults(user([result("a")]), []), { ok: false, error: "tool_results_mismatch" });
 });
