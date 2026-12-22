@@ -473,6 +473,43 @@ for (const mode of ["first", "stream", "aggregate"] as const) {
   }
 }
 
+for (const mode of ["first", "stream", "aggregate"] as const) {
+  test(`keeps cloud_refused in ${mode} when the socket resets after the remote marker`, async t => {
+    let reset: (() => void) | undefined;
+    const rig = await start(t, { withConnection: (host, budget, use, deps) => withOllamaConnection(host, budget, use, {
+      ...deps, connect: (port, address) => {
+        const socket = createConnection(port, address);
+        // This listener runs before the relay reads the marker, so the peer is always reset first.
+        socket.on("data", bytes => { if (bytes.includes('"remote_model"')) reset?.(); });
+        return socket;
+      },
+    }) });
+    const closed = event();
+    let resets = 0;
+    rig.setChat((req, res) => {
+      req.socket.once("close", closed.resolve);
+      reset = () => { resets++; req.socket.resetAndDestroy(); };
+      res.writeHead(200, { "content-type": "application/x-ndjson" });
+      if (mode !== "first") res.write(line(START));
+      res.write(line({ ...DONE, done: false, message: { role: "assistant", content: "" }, remote_model: "" }));
+    });
+    const response = await rig.send(requestBody({ stream: mode !== "aggregate" }));
+    if (mode === "stream") {
+      assert.equal(response.status, 200);
+      const text = await response.text();
+      assert.deepEqual(text.match(/^event: (?:error|message_stop)$/gm), ["event: error"]);
+      assert.ok(text.includes(renderOllamaError("cloud_refused", "after_headers").message));
+    } else await expectError(response, "cloud_refused");
+    await waitFor(closed.promise);
+    assert.equal(resets, 1);
+    assert.equal(rig.chats().length, 1);
+    assert.equal(rig.fake.connectionCount, 1);
+    assert.deepEqual(rig.startCalls, []);
+    assert.equal(evidence(rig), undefined);
+    assert.deepEqual(rig.logs.filter(log => log.event !== "request_complete").map(log => log.fields), [{ errorCode: "cloud_refused" }]);
+  });
+}
+
 test("rejects broken NDJSON without a terminal event", async t => {
   const rig = await start(t);
   for (const chunks of [["{"], ["x".repeat(4 * 1024 * 1024 + 1)]] as const) {
