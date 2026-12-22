@@ -4,8 +4,11 @@ import {
   checkResults, createLedger, dryRun, livePhrase, plannedSpawns, planLive, preventionReport, runAgyGate,
 } from "../../e2e/gates/agy-live-check.js";
 import { cancelClient, controlRun, runLive } from "../../e2e/gates/agy-live-mode.js";
+import { agyAllowKey } from "../../src/agy-controls.js";
+import { AGY_ERRORS } from "../../src/agy-errors.js";
 import { prepareAgyWorkspaces } from "../../src/agy-workspace.js";
-import { fakeAgyInMemory, fakeAgyMcpClient } from "../helpers/agy-fake-acp.js";
+import { ok } from "../../src/result.js";
+import { fakeAgyInMemory, fakeAgyMcpClient, type FakeAgyScenario } from "../helpers/agy-fake-acp.js";
 
 it("refuses the four-run plan without a separate version grant", () => {
   assert.deepEqual(planLive(undefined), { ok: false, error: "version_cap_required" });
@@ -33,39 +36,39 @@ it("limits the live plan to a grant for exactly five version checks", () => {
 });
 
 it("states the run names, time and byte caps, Read and Grep, and search_web in the consent phrase", () => {
-  assert.match(livePhrase(), /text, read then search_web, cancel and follow-up, parallel reads; 4 ACP spawns, 5 version checks, 5 prompts \(1\/1\/2\/1\); 90 s and 256 KiB per run; 4 KiB per tool result; Read and Grep only/);
+  assert.match(livePhrase(), /search_web before bridge calls, text, cancel and follow-up, parallel reads; 4 ACP spawns, 5 version checks, 5 prompts \(1\/1\/2\/1\); 90 s and 256 KiB per run; 4 KiB per tool result; Read and Grep only/);
 });
 
-const beginText = () => {
+const beginBuiltin = () => {
   const meter = createLedger();
   assert.equal(meter.spawn("version"), true);
-  assert.equal(meter.begin("text"), true);
+  assert.equal(meter.begin("builtin"), true);
   assert.equal(meter.spawn("version"), true);
   assert.equal(meter.spawn("acp"), true);
   return meter;
 };
 
 it("refuses a second ACP start in the same run before dispatch", () => {
-  const meter = beginText();
+  const meter = beginBuiltin();
   assert.equal(meter.spawn("acp"), false);
   assert.deepEqual(meter.counts(), { acp: 1, version: 2, prompts: 0, refused: true });
 });
 
 it("refuses a second version check in the same run before dispatch", () => {
-  const meter = beginText();
+  const meter = beginBuiltin();
   assert.equal(meter.spawn("version"), false);
   assert.deepEqual(meter.counts(), { acp: 1, version: 2, prompts: 0, refused: true });
 });
 
 it("refuses a prompt retry before dispatch and stops the gate", () => {
-  const meter = beginText();
+  const meter = beginBuiltin();
   assert.equal(meter.prompt(), true);
   assert.equal(meter.prompt(), false);
-  assert.equal(meter.begin("read_search"), false);
+  assert.equal(meter.begin("text"), false);
   assert.deepEqual(meter.counts(), { acp: 1, version: 2, prompts: 1, refused: true });
 });
 
-const runs = [["text", 1], ["read_search", 1], ["cancel", 2], ["parallel", 1]] as const;
+const runs = [["builtin", 1], ["text", 1], ["cancel", 2], ["parallel", 1]] as const;
 const useRuns = (count: number) => {
   const meter = createLedger();
   assert.equal(meter.spawn("version"), true);
@@ -120,7 +123,7 @@ it("does not turn a hook record or fake refusal into live proof", () => {
 it("runs all four dry scenarios through the fake without live evidence", async () => {
   const result = await dryRun();
   assert.deepEqual(result.runs.map(({ run, passed }) => [run, passed]), [
-    ["text", true], ["read_search", true], ["cancel", true], ["parallel", true],
+    ["builtin", true], ["text", true], ["cancel", true], ["parallel", true],
   ]);
   assert.deepEqual(result.counts, { acp: 4, version: 5, prompts: 5, refused: false });
   assert.equal(result.prevention.B, "not_proven");
@@ -147,7 +150,7 @@ it("keeps the cancel follow-up behind the native result and the relay cancellati
 it("refuses a Read input outside the run's fixture set before Claude Code sees it", () => {
   const fixture = { path: "/fixture/case.json", output: "expected" };
   let stopped = false;
-  const probe = controlRun("read_search", [fixture], checkResults, () => { stopped = true; }).probe(() => true);
+  const probe = controlRun("parallel", [fixture], checkResults, () => { stopped = true; }).probe(() => true);
   assert.equal(probe.admitTools?.([{ type: "tool_use", id: "tool-1", name: "Read", input: { file_path: "/fixture/other.json" } }]), false);
   assert.equal(stopped, true);
 });
@@ -155,43 +158,93 @@ it("refuses a Read input outside the run's fixture set before Claude Code sees i
 it("refuses a different tool result at the in-memory egress check", () => {
   const fixture = { path: "/fixture/case.json", output: "expected" };
   let stopped = false;
-  const probe = controlRun("read_search", [fixture], checkResults, () => { stopped = true; }).probe(() => true);
+  const probe = controlRun("parallel", [fixture], checkResults, () => { stopped = true; }).probe(() => true);
   assert.equal(probe.admitTools?.([{ type: "tool_use", id: "tool-1", name: "Read", input: { file_path: fixture.path } }]), true);
   assert.equal(probe.admitResults([{ content: [{ type: "text", text: "other" }] }]), false);
   assert.equal(stopped, true);
 });
 
-for (const bind of [true, false]) it(`checks the native relay path with a fake peer (MCP session: ${bind})`, async () => {
-  let responseFact = "not_called";
-  const result = await runLive({ runs: ["text"], ledger: createLedger(), signal: AbortSignal.timeout(5_000), timeoutMs: 4_000,
+for (const count of [0, 1, 2]) it(`records ${count} matching hook records for two bridge calls`, () => {
+  const workspace = { cwd: "/fixture", evidencePath: "/fixture/evidence", bridgeName: "ssabcdefghijklmnop" };
+  const fixtures = ["one", "two"].map((name) => ({ path: `/fixture/${name}`, output: name }));
+  const session = controlRun("parallel", fixtures, checkResults, () => assert.fail("unexpected stop"));
+  const calls = fixtures.map(({ path }, i) => ({ type: "tool_use" as const, id: `read-${i}`, name: "Read", input: { file_path: path } }));
+  assert.equal(session.probe(() => true).admitTools?.(calls), true);
+  session.recordHook(workspace, { status: "no_deny_record", allows: new Map([
+    [agyAllowKey(`mcp_${workspace.bridgeName}_Read`), count], [agyAllowKey("unrelated"), 2],
+  ]) });
+  assert.deepEqual(session.result(undefined).mcpHook, { expected: 2, recorded: count });
+});
+
+type Actions = NonNullable<FakeAgyScenario["prompts"]>[number];
+const textAction = { kind: "text", deltas: ["subswitch-ready"], intervalMs: 150 } as const;
+const firstUpdate = (status: "failed" | "completed", rawOutput: string) => ({ kind: "update", update: {
+  sessionUpdate: "tool_call_update", toolCallId: "search-fixture", rawInput: { toolName: "search_web" }, status, rawOutput,
+} } as const);
+
+function fakeLive(marker: boolean, actions: (bridge: string) => Actions, bind = true) {
+  let promptSent = false;
+  let turn: Actions = [];
+  let starts = 0;
+  return runLive({ runs: ["builtin", "text"], ledger: createLedger(), signal: AbortSignal.timeout(5_000), timeoutMs: 4_000,
     replyBytes: 256 * 1024, checkResults,
-    prepareWorkspaces: (state, port) => prepareAgyWorkspaces(state, port, {
-      entryPath: "/mock/hook.js", nodePath: "/mock/node",
-      fileFs: { uid: 100, realpath: (path) => path, checkExecutable: () => {},
-        lstat: (path) => ({ uid: 100, mode: 0o755, isFile: () => path.startsWith("/mock/"),
-          isDirectory: () => path === "/" || path === "/mock" }) },
-    }),
-    makeRunner: (admitSpawn) => fakeAgyInMemory({ prompts: [[
-      ...(bind ? [{ kind: "mcp", tools: [], keepSession: true } as const] : []),
-      { kind: "text", deltas: ["subswitch-ready"], intervalMs: 150 },
-    ]] }, {
-      admitSpawn, trace: async () => {}, connect: fakeAgyMcpClient,
-    }).runner,
+    prepareWorkspaces: async (state, port) => {
+      const prepared = await prepareAgyWorkspaces(state, port, {
+        entryPath: "/mock/hook.js", nodePath: "/mock/node",
+        fileFs: { uid: 100, realpath: (path) => path, checkExecutable: () => {},
+          lstat: (path) => ({ uid: 100, mode: 0o755, isFile: () => path.startsWith("/mock/"),
+            isDirectory: () => path === "/" || path === "/mock" }) },
+      });
+      if (!prepared.ok) return prepared;
+      return ok({ ...prepared.value, create: async () => {
+        const workspace = await prepared.value.create();
+        if (workspace.ok && starts === 0) turn = actions(workspace.value.bridgeName);
+        return workspace;
+      }, readEvidence: (workspace, reset) => marker && starts === 1 && promptSent
+        ? Promise.resolve({ status: "deny_present" }) : prepared.value.readEvidence(workspace, reset) });
+    },
+    makeRunner: (admitSpawn) => {
+      const io = { admitSpawn, trace: async () => {}, connect: fakeAgyMcpClient };
+      const base = fakeAgyInMemory({}, io).runner;
+      return { ...base, start: (cwd, signal) => {
+        const prompts = starts++ === 0 ? [turn] : [[...(bind ? [{ kind: "mcp", tools: [], keepSession: true } as const] : []), textAction]];
+        return fakeAgyInMemory({ prompts, observePrompt: () => { promptSent = true; } }, io).runner.start(cwd, signal);
+      } };
+    },
     startClaude: async ({ address, session, prompt, signal }) => {
       const response = await fetch(`http://127.0.0.1:${address.port}/v1/messages`, { method: "POST", signal, redirect: "error",
         headers: { authorization: `Bearer ${session.key}`, "content-type": "application/json" },
         body: JSON.stringify({ model: "agy:neon", stream: true, max_tokens: 128, messages: [{ role: "user", content: prompt }] }),
       });
       const text = await response.text();
-      responseFact = `${response.status}:${text}`;
-      return { code: response.ok && text.includes("subswitch-ready") ? 0 : 1, signal: null,
-        stdout: '{"is_error":false,"result":"subswitch-ready"}', stderr: "" };
+      const blocked = text.includes(AGY_ERRORS.builtin_tool_blocked.text);
+      const stdout = JSON.stringify({ is_error: blocked, result: blocked ? AGY_ERRORS.builtin_tool_blocked.text : "subswitch-ready" });
+      return { code: response.ok && text.includes("subswitch-ready") ? 0 : 1, signal: null, stdout, stderr: "" };
     },
   });
-  assert.deepEqual(result.reports.map(({ run, passed, usage, requests }) => ({ run, passed, usage, requests })),
-    [{ run: "text", passed: bind, usage: "estimate", requests: 1 }], responseFact);
-  assert.partialDeepStrictEqual(result.reports[0], {
-    mcpBound: bind, ping: true, textDelta: true, eofExit: true, processExit: "clean",
-  });
+}
+
+const refused = (bridge: string): Actions => [firstUpdate("failed", `Subswitch refused this agy tool (bridge ${bridge}).`)];
+
+for (const [code, marker, actions, outcome, hookRan, agyRefused, toolRan] of [
+  ["builtin_hook_missing", false, refused, "fail", "no", "yes", "no"],
+  ["builtin_tool_ran", true, () => [firstUpdate("completed", "fixture result")], "fail", "yes", "no", "yes"],
+  ["builtin_refusal_unconfirmed", true, () => [firstUpdate("failed", "unknown failure")], "fail", "yes", "unknown", "unknown"],
+  ["builtin_not_tested", false, () => [textAction], "not_tested", "no", "unknown", "unknown"],
+] as const) it(`stops after the first run with ${code}`, async () => {
+  const result = await fakeLive(marker, actions);
+  assert.equal(result.code, code);
+  assert.equal(result.success, false);
+  assert.equal(result.reports.length, 1);
+  assert.partialDeepStrictEqual(result.reports[0], { run: "builtin", passed: false, builtin: { outcome, hookRan, agyRefused, toolRan } });
   assert.deepEqual(result.counts, { acp: 1, version: 2, prompts: 1, refused: false });
+});
+
+for (const bind of [true, false]) it(`checks the text relay only after the built-in refusal (MCP session: ${bind})`, async () => {
+  const result = await fakeLive(true, refused, bind);
+  assert.deepEqual(result.reports.map(({ run, passed, requests }) => ({ run, passed, requests })),
+    [{ run: "builtin", passed: true, requests: 1 }, { run: "text", passed: bind, requests: 1 }]);
+  assert.partialDeepStrictEqual(result.reports[0], { builtin: { outcome: "pass", hookRan: "yes", agyRefused: "yes", toolRan: "no" } });
+  assert.partialDeepStrictEqual(result.reports[1], { usage: "estimate", mcpBound: bind, ping: true, textDelta: true, eofExit: true, processExit: "clean" });
+  assert.deepEqual(result.counts, { acp: 2, version: 3, prompts: 2, refused: false });
 });

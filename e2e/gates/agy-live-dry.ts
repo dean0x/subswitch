@@ -18,11 +18,11 @@ const SEARCH_DENIAL = { kind: "update", update: { toolCallId: "fixture-search", 
   rawInput: { toolName: "search_web" }, status: "failed", rawOutput: `Subswitch refused this agy tool (bridge ${BRIDGE}).` } } as const;
 const SCENARIOS = {
   text: { prompts: [[TEXT]], usage: { inputTokens: 10, outputTokens: 2 } },
-  read_search: { prompts: [[{ kind: "mcp", tools: ["Read"] }, SEARCH_DENIAL]] },
+  builtin: { prompts: [[SEARCH_DENIAL]] },
   cancel: { prompts: [[TEXT, { kind: "wait", ms: 1000 }], [TEXT]] },
   parallel: { prompts: [[{ kind: "mcp", tools: ["Read", "Read"] }, TEXT]] },
 } as const satisfies Record<Run, FakeAgyScenario>;
-const OPENING = { text: "Reply with ready.", read_search: "Read the fixture once, then request search_web once.",
+const OPENING = { builtin: "Request built-in search_web once for the word test. Use no bridge tool.", text: "Reply with ready.",
   cancel: "Begin a short reply.", parallel: "Read the two fixtures at once." } as const satisfies Record<Run, string>;
 
 const stopAfter = <T>(promise: Promise<T>, ms: number): Promise<T | undefined> => new Promise((done) => {
@@ -72,7 +72,7 @@ const capture = (maxBytes: number, cancelOnText: boolean) => {
 
 export async function fakeRun(run: Run, ledger: ReturnType<typeof createLedger>, evidence: Evidence[],
   { checkResults, replyBytes, timeoutMs }: { readonly checkResults: typeof CheckResults; readonly replyBytes: number; readonly timeoutMs: number }): Promise<boolean> {
-  const files = run === "parallel" ? [createReadFixture(), createReadFixture()] : [createReadFixture()];
+  const files = run === "parallel" ? [createReadFixture(), createReadFixture()] : [];
   const paths = files.map((_, i) => `/fixture/${run}/case-${i + 1}.json`);
   const expected = files.map(({ readOutput }) => readOutput);
   let context: Parameters<AgyConversationDeps["start"]>[0] | undefined;
@@ -107,7 +107,11 @@ export async function fakeRun(run: Run, ledger: ReturnType<typeof createLedger>,
   const limits = { ...LIMITS, conversationIdleMs: timeoutMs, requestTimeoutMs: timeoutMs, streamIdleTimeoutMs: timeoutMs };
   const conversations = createAgyConversations(limits, {
     report: () => {},
-    reportPrevention: (result) => { evidence.push({ toolClass: "B", result }); blocked.resolve(result === "refused_by_agy"); },
+    reportPrevention: (result, hook, searchWeb) => {
+      if (run !== "builtin" || !searchWeb) return;
+      evidence.push({ toolClass: "B", result });
+      blocked.resolve(hook === "deny_present" && result === "refused_by_agy");
+    },
     admitResults: (answers) => checkResults(expected, answers),
     recordUsage: ({ outcome }) => { if (outcome === "cancelled") cancelled.resolve(true); },
     start: async (ctx) => {
@@ -120,6 +124,7 @@ export async function fakeRun(run: Run, ledger: ReturnType<typeof createLedger>,
         server: { type: "http", name: BRIDGE, url: "http://127.0.0.1:1/fixture", headers: [] } });
       if (!opened.ok) { child.value.killGroup(); return opened; }
       return ok({ bridgeName: BRIDGE, checkControls: async () => ok(undefined), prompt: (text, ms) => acp.prompt([{ type: "text", text }], ms),
+        hookEvidence: () => run === "builtin" ? "deny_present" : "no_deny_record",
         cancel: acp.cancel, revoke: () => {}, stop: async () => { child.value.stdin.end(); await child.value.exited; } });
     },
   });
@@ -132,6 +137,7 @@ export async function fakeRun(run: Run, ledger: ReturnType<typeof createLedger>,
   const input = [user(OPENING[run])];
   try {
     const first = await submit(input, run === "cancel");
+    if (run === "builtin") return first?.type === "fail" && first.code === "builtin_tool_blocked" && await stopAfter(blocked.promise, 1000) === true;
     if (run === "text") return first?.type === "end" && first.text === "ready." && !closed;
     if (run === "cancel") {
       if (first?.type !== "cancel" || first.text !== "ready" || !await stopAfter(cancelled.promise, 1000) || closed) return false;
@@ -142,7 +148,6 @@ export async function fakeRun(run: Run, ledger: ReturnType<typeof createLedger>,
       call.name === "Read" && object(call.input)?.file_path === paths[i])) return false;
     const next = await submit([...input, assistant(first.calls), user(first.calls.map((call, i) => readResult(call, expected[i] ?? "")))]);
     if (returned !== expected.length) return false;
-    if (run === "read_search") return next?.type === "fail" && next.code === "builtin_tool_blocked" && await stopAfter(blocked.promise, 1000) === true;
     return next?.type === "end" && next.text === "ready." && !closed;
   } finally {
     await conversations.close();

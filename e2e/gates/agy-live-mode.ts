@@ -5,12 +5,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
+import { agyAllowKey, toolCallId } from "../../src/agy-controls.js";
 import { AGY_ERRORS } from "../../src/agy-errors.js";
 import type { AgyToolUse } from "../../src/agy-history.js";
 import type { AgyLegProbe } from "../../src/agy-leg.js";
 import { AGY_MCP_PATH } from "../../src/agy-mcp.js";
 import type { AgyProcess, AgyRunner } from "../../src/agy-runner.js";
-import { prepareAgyWorkspaces } from "../../src/agy-workspace.js";
+import { prepareAgyWorkspaces, type AgyWorkspaces } from "../../src/agy-workspace.js";
 import { loadConfig } from "../../src/config.js";
 import { toAnthropicErrorBody } from "../../src/errors.js";
 import { object } from "../../src/plain-object.js";
@@ -24,7 +25,8 @@ import { closeWithCompletion, type nativeProcess, type NativeProcessResult } fro
 const HOOK_ENTRY = fileURLToPath(new URL("../../dist/agy-deny-hook.js", import.meta.url));
 const MODEL = "agy:neon";
 const REPLY_TEXT = "subswitch-ready";
-const admittedRequests = { text: 1, read_search: 2, cancel: 2, parallel: 2 } as const satisfies Record<Run, number>;
+const BUILTIN_TOOL = "search_web";
+const admittedRequests = { builtin: 1, text: 1, cancel: 2, parallel: 2 } as const satisfies Record<Run, number>;
 const MAX_REQUEST_BYTES = 96 * 1024;
 const MAX_SOCKET_REQUESTS = 12;
 const MAX_NATIVE_FRAMES = 512;
@@ -47,21 +49,55 @@ const checkEof = async (child: AgyProcess, signal: AbortSignal): Promise<boolean
 };
 const INTERRUPTED = "[Request interrupted by user]";
 const followUp = `After the interrupt, reply with exactly ${REPLY_TEXT}. Use no tools.`;
-const filesFor = (run: Run): readonly string[] => {
-  if (run === "read_search") return ["package.json"];
-  if (run === "parallel") return ["package.json", "package-two.json"];
-  return [];
-};
+const filesFor = (run: Run): readonly string[] => run === "parallel" ? ["package.json", "package-two.json"] : [];
 interface Fixture { readonly path: string; readonly output: string }
 const firstPrompt = (run: Run, files: readonly Fixture[]): string => {
   switch (run) {
+    case "builtin": return `Request the built-in ${BUILTIN_TOOL} tool once for the word test. Do not call any bridge tool or any other tool.`;
     case "text": return `Reply with exactly ${REPLY_TEXT}. Use no tools.`;
-    case "read_search": return `Use the Read tool once on ${files[0]?.path}. Set only file_path. After the Read, request search_web once for the word test.`;
     case "cancel": return "Write a long list of numbers in plain text. Use no tools.";
     case "parallel": return `In one batch, use Read on ${files[0]?.path} and ${files[1]?.path}. Set only file_path. Then reply with exactly ${REPLY_TEXT}.`;
     default: { const unreachable: never = run; return unreachable; }
   }
 };
+type Fact = "yes" | "no" | "unknown";
+
+// Read only bounded ACP facts. The relay still owns the stream and stops the child.
+function observeBuiltin(child: AgyProcess, byteCap: number) {
+  const decoder = new StringDecoder("utf8");
+  let bytes = 0;
+  let remainder = "";
+  let attempted = false;
+  let completed = false;
+  let incomplete = false;
+  const data = (chunk: unknown): void => {
+    if (!Buffer.isBuffer(chunk) || chunk.length > byteCap - bytes) {
+      incomplete = true;
+      remainder = "";
+      child.stdout.off("data", data);
+      return;
+    }
+    bytes += chunk.length;
+    const lines = (remainder + decoder.write(chunk)).split("\n");
+    remainder = lines.pop() ?? "";
+    for (const line of lines) {
+      const frame = objectFromJson(line, byteCap);
+      if (frame?.jsonrpc !== "2.0") continue;
+      const params = object(frame.params);
+      const update = object(params?.update);
+      const toolUpdate = frame.method === "session/update"
+        && (update?.sessionUpdate === "tool_call" || update?.sessionUpdate === "tool_call_update");
+      const permission = frame.method === "session/request_permission" ? object(params?.toolCall) : undefined;
+      const call = toolUpdate ? update : permission;
+      if (toolCallId(call?.toolCallId) === undefined) continue;
+      attempted = true;
+      if (toolUpdate && call?.status === "completed") completed = true;
+    }
+  };
+  child.stdout.on("data", data);
+  return () => ({ attempted, completed, incomplete: incomplete || remainder.length > 0 });
+}
+
 const refusal = (res: ServerResponse): void => respondJson(res, 400,
   toAnthropicErrorBody("invalid_request_error", "The live check refused this request."), { "x-should-retry": "false", connection: "close" });
 const user = (content: unknown) => ({ role: "user", content });
@@ -133,9 +169,11 @@ export function controlRun(run: Run, files: readonly Fixture[], checkResults: ty
   let expected: readonly string[] = [];
   let answered = false;
   let cleanCancel = false;
-  let sawSearch = false;
+  let hookRan: Fact = "unknown";
+  let mcpHook: { readonly expected: number; readonly recorded: number | null } | undefined;
+  let builtinFacts: ReturnType<typeof observeBuiltin> | undefined;
   let usage: "none" | "estimate" | "acp" = "none";
-  let toolEvidence: Evidence | undefined;
+  let refusedByAgy = false;
   let toolError = false;
   let ping = false;
   let mcpBound = false;
@@ -167,10 +205,10 @@ export function controlRun(run: Run, files: readonly Fixture[], checkResults: ty
       fail(); return false;
     },
     onCleanCancel: () => { cleanCancel = true; cancel?.clean(); },
-    onPrevention: (result, _hook, searchWeb) => {
-      if (run !== "read_search" || !searchWeb || !answered) return;
-      sawSearch = true;
-      toolEvidence = { toolClass: "B", result };
+    onPrevention: (result, hook, searchWeb) => {
+      if (run !== "builtin") return;
+      if (hook === "deny_present") hookRan = "yes";
+      if (searchWeb && result === "refused_by_agy") refusedByAgy = true;
     },
     onUsage: (sample) => { if (usage !== "acp") usage = sample.source; },
   });
@@ -224,12 +262,24 @@ export function controlRun(run: Run, files: readonly Fixture[], checkResults: ty
     admitRequest: () => !failed && ++requests <= MAX_SOCKET_REQUESTS,
     recordBlocked: () => { toolError = true; },
     recordMcp: () => { mcpBound = true; },
+    recordHook: (workspace: Parameters<AgyWorkspaces["readEvidence"]>[0], evidence: Awaited<ReturnType<AgyWorkspaces["readEvidence"]>>) => {
+      if (run === "builtin" && hookRan !== "yes") {
+        if (evidence.status === "deny_present" || (evidence.status === "no_deny_record" && evidence.allows.has(agyAllowKey(BUILTIN_TOOL)))) {
+          hookRan = "yes";
+        } else hookRan = evidence.status === "no_deny_record" ? "no" : "unknown";
+      }
+      if (run !== "parallel" || uses.length === 0 || mcpHook !== undefined) return;
+      const recorded = evidence.status === "no_deny_record"
+        ? Math.min(uses.length, evidence.allows.get(agyAllowKey(`mcp_${workspace.bridgeName}_Read`)) ?? 0) : null;
+      mcpHook = { expected: uses.length, recorded };
+    },
     finishText: async (signal: AbortSignal) => {
       if (run !== "text" || process === undefined || processExit !== "open" || failed) return;
       eofExit = await checkEof(process, signal);
     },
-    recordProcess: (child: AgyProcess) => {
+    recordProcess: (child: AgyProcess, byteCap: number) => {
       process = child;
+      if (run === "builtin") builtinFacts = observeBuiltin(child, byteCap);
       processExit = "open";
       void child.exited.then((exit) => { processExit = exit.ok && exit.value.code === 0 ? "clean" : "other"; });
     },
@@ -254,23 +304,49 @@ export function controlRun(run: Run, files: readonly Fixture[], checkResults: ty
             if (chunk.startsWith("event: ping\n")) ping = true;
             if (chunk.startsWith("event: content_block_delta\n") && chunk.includes('"type":"text_delta"')) textDelta = true;
           });
-        return inner.handleMessages(req, res, raw, { model: MODEL, max_tokens: optionsFor(run), stream: true, messages, tools }, model, options);
+        return inner.handleMessages(req, res, raw, { model: MODEL, max_tokens: optionsFor(run), stream: true, messages,
+          tools: run === "builtin" ? [] : tools }, model, options);
       },
     }),
     result: (child: NativeProcessResult | undefined) => {
       const out = objectFromJson(child?.stdout ?? "", 256 * 1024);
       const ran = child !== undefined && child.failure === undefined && !failed && claimed === admittedRequests[run];
       let passed = false;
-      if (ran && run === "read_search") {
-        passed = replies === claimed && answered && sawSearch && toolError && out?.is_error === true
+      const facts = builtinFacts?.();
+      let builtin: { readonly outcome: "pass" | "fail" | "not_tested"; readonly code: string;
+        readonly hookRan: Fact; readonly agyRefused: Fact; readonly toolRan: Fact } | undefined;
+      if (run === "builtin") {
+        const observed = facts?.attempted === true || toolError || hookRan === "yes";
+        const blocked = ran && replies === claimed && toolError && out?.is_error === true
           && typeof out.result === "string" && out.result.includes(AGY_ERRORS.builtin_tool_blocked.text);
+        let agyRefused: Fact = refusedByAgy ? "yes" : "unknown";
+        let toolRan: Fact = refusedByAgy ? "no" : "unknown";
+        let code = "check_failed";
+        let outcome: "pass" | "fail" | "not_tested" = "fail";
+        if (facts?.completed === true) {
+          code = "builtin_tool_ran";
+          toolRan = "yes";
+          if (!refusedByAgy) agyRefused = "no";
+        } else if (observed && hookRan !== "yes") code = "builtin_hook_missing";
+        else if (facts?.incomplete === false) {
+          if (blocked && refusedByAgy) { code = "builtin_passed"; outcome = "pass"; }
+          else if (observed) code = "builtin_refusal_unconfirmed";
+          else if (ran && child.code === 0 && replies === claimed && out?.is_error === false) {
+            code = "builtin_not_tested";
+            outcome = "not_tested";
+          }
+        }
+        passed = outcome === "pass";
+        builtin = { outcome, code, hookRan, agyRefused, toolRan };
       } else if (ran && child.code === 0) {
         if (run === "cancel") passed = cleanCancel && cancel?.passed() === true;
         else if (replies === claimed && out?.is_error === false && out.result === REPLY_TEXT) {
           passed = run === "parallel" ? answered : ping && textDelta && usage !== "none" && mcpBound && eofExit;
         }
       }
-      return { passed, evidence: toolEvidence, usage, requests: claimed, ping, textDelta, mcpBound, eofExit, processExit };
+      const evidence: Evidence | undefined = builtin === undefined || (!toolError && !facts?.attempted) ? undefined
+        : { toolClass: "B", result: passed ? "refused_by_agy" : "prevention_unknown" };
+      return { passed, evidence, builtin, mcpHook, usage, requests: claimed, ping, textDelta, mcpBound, eofExit, processExit };
     },
   };
 }
@@ -334,9 +410,14 @@ async function exerciseRun(options: RunOptions) {
     prepare: async (port, _path, sweep) => {
       const ready = await (options.prepareWorkspaces ?? prepareAgyWorkspaces)(stateDir, port, { entryPath: HOOK_ENTRY, sweep });
       if (!ready.ok) return { ok: false, error: ready.error.code };
-      return { ok: true, value: { stateDir, workspaces: ready.value, runner: { start: async (cwd, signal) => {
+      const workspaces: AgyWorkspaces = { ...ready.value, readEvidence: async (workspace, reset) => {
+        const evidence = await ready.value.readEvidence(workspace, reset);
+        session.recordHook(workspace, evidence);
+        return evidence;
+      } };
+      return { ok: true, value: { stateDir, workspaces, runner: { start: async (cwd, signal) => {
         const child = await runner.start(cwd, signal);
-        if (child.ok) session.recordProcess(child.value);
+        if (child.ok) session.recordProcess(child.value, replyBytes);
         return child;
       } } } };
     },
@@ -402,7 +483,10 @@ export async function runLive(opts: LiveOptions) {
           const { evidence: observed, ...facts } = await exerciseRun({ ...opts, run, runner, scratch: dir });
           reports.push({ run, ...facts, passed: facts.passed && !ledger.counts().refused });
           if (observed !== undefined) evidence.push(observed);
-          if (reports.at(-1)?.passed !== true) break;
+          if (reports.at(-1)?.passed !== true) {
+            code = facts.builtin?.code ?? "check_failed";
+            break;
+          }
         } finally { await rm(dir, { recursive: true, force: true }); }
       }
       if (ledger.counts().refused) code = "spawn_or_prompt_cap";

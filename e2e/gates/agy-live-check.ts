@@ -8,12 +8,12 @@ import { askLine, claudeClientEnv, claudePrintArgs, confirmLive, parseArguments,
 import { nativeProcess } from "./native-process.js";
 import type { StartClaude } from "./agy-live-mode.js";
 
-const RUNS = ["text", "read_search", "cancel", "parallel"] as const;
+const RUNS = ["builtin", "text", "cancel", "parallel"] as const;
 export type Run = typeof RUNS[number];
 const START_CAP = 4;
 const VERSION_CAP = RUNS.length + 1;
 const PROMPT_CAP = 5;
-const ADMITTED_PROMPTS = { text: 1, read_search: 1, cancel: 2, parallel: 1 } as const satisfies Record<Run, number>;
+const ADMITTED_PROMPTS = { builtin: 1, text: 1, cancel: 2, parallel: 1 } as const satisfies Record<Run, number>;
 export const RUN_TIMEOUT_MS = 90_000;
 export const RUN_REPLY_BYTES = 256 * 1024;
 const MAX_RESULT_BYTES = 4 * 1024;
@@ -30,7 +30,7 @@ export const planLive = (cap: number | undefined) => {
   return ok(cap);
 };
 
-export const livePhrase = () => `start the agy live check: text, read then search_web, cancel and follow-up, parallel reads; ` +
+export const livePhrase = () => `start the agy live check: search_web before bridge calls, text, cancel and follow-up, parallel reads; ` +
   `${START_CAP} ACP spawns, ${VERSION_CAP} version checks, ${PROMPT_CAP} prompts (${RUNS.map(run => ADMITTED_PROMPTS[run]).join("/")}); ` +
   `${RUN_TIMEOUT_MS / 1000} s and ${RUN_REPLY_BYTES / 1024} KiB per run; ${MAX_RESULT_BYTES / 1024} KiB per tool result; Read and Grep only`;
 
@@ -110,8 +110,8 @@ export async function dryRun() {
 
 const MAX_OUTPUT_TOKENS = 256;
 const startClaude: StartClaude = ({ run, folder, clientHome, clientConfig, address, session, prompt, signal, streamInput, allowedTools }) => {
-  const args = claudePrintArgs({ model: "agy:neon", tools: "Read,Grep", allowedTools });
-  if (streamInput === undefined) args.push("--max-turns", run === "text" ? "1" : "2", prompt);
+  const args = claudePrintArgs({ model: "agy:neon", tools: run === "builtin" ? "" : "Read,Grep", allowedTools });
+  if (streamInput === undefined) args.push("--max-turns", run === "parallel" ? "2" : "1", prompt);
   else {
     args[args.indexOf("--output-format") + 1] = "stream-json";
     args.push("--input-format", "stream-json", "--verbose", "--include-partial-messages");
