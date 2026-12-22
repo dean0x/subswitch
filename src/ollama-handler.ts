@@ -201,7 +201,8 @@ function runChat(res: ServerResponse, context: {
       const fallback = diagnostic === "aggregate_limit" ? "bad_reply" : pipelineStarted ? "stream_error" : "bad_reply";
       const code = observed?.code ?? beforeChat ?? stopped() ?? failure?.code ?? (error.kind === "timeout" ? "timeout" : fallback);
       const key = code === "cancelled" || code === "invalid_address" ? "owner_unverified" : code;
-      const reply = render(observed === undefined ? logger : noopLogger, key);
+      // A client cancel is not a provider fault.
+      const reply = render(observed === undefined && code !== "cancelled" ? logger : noopLogger, key);
       return { kind: "upstream", status: reply.status, message: reply.message };
     },
   }, { signal, resetIdle });

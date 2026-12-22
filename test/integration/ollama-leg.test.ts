@@ -759,6 +759,26 @@ test("closes the Ollama socket when the client disconnects after an SSE frame", 
   assert.equal(rig.chats().length, 1);
 });
 
+test("logs no provider fault if a client disconnects from an aggregate reply", async t => {
+  const rig = await start(t);
+  const client = new AbortController();
+  const seen = event();
+  const closed = event();
+  rig.setChat((req, res) => {
+    req.socket.once("close", closed.resolve);
+    res.writeHead(200, { "content-type": "application/x-ndjson" }).write(line(START), () => { setImmediate(seen.resolve); });
+  });
+  const response = assert.rejects(rig.send(requestBody({ stream: false }), "/v1/messages", {}, client.signal), { name: "AbortError" });
+  await waitFor(seen.promise);
+  await delay(100);
+  client.abort();
+  await response;
+  await waitFor(closed.promise);
+  await delay(50);
+  assert.equal(rig.chats().length, 1);
+  assert.deepEqual(rig.logs.filter(log => log.fields?.errorCode !== undefined), []);
+});
+
 for (const failure of ["ETIMEDOUT", "ENOENT", "nonzero exit", "unsupported platform"] as const) {
   test(`does not send a request when the owner helper reports ${failure}`, async t => {
     let calls = 0;
