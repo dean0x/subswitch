@@ -213,6 +213,39 @@ for (const mode of ["refused after exit", "ready after exit", "exit during probe
   });
 }
 
+test("waits for a real listener that opens late and answers later, with one spawn", async t => {
+  const home = await scratchHome(t);
+  const { port, release } = await reserveTestPort();
+  t.after(release);
+  const steps: string[] = [];
+  let fake: Awaited<ReturnType<typeof listenFake>>;
+  const clock = { now: Date.now, after: (ms: number, run: () => void) => { const timer = setTimeout(run, ms); return () => clearTimeout(timer); } };
+  const live = liveOllamaDeps({ home, env: { HOME: home }, clock, childSpawn: () => {
+    steps.push("spawn");
+    const child = new FakeChild();
+    queueMicrotask(() => child.emit("spawn"));
+    return child;
+  } });
+  const runtime = value(createOllamaRuntime(`${HOST}:${port}`, { ...live, binaryFs, proveOwner: owner, readSnapshot: () => err("unsafe"),
+    async withConnection(...args) {
+      const result = await withOllamaConnection(...args);
+      if (!result.ok && steps.at(-1) === "spawn") {
+        steps.push("refused");
+        fake = await listenFake(t, [port], HOST, 100);
+      }
+      return result;
+    } }));
+  t.after(() => runtime.close());
+  const generation = value(runtime.apply(true));
+  value(runtime.activate());
+  // The background check must end before the start.
+  assert.equal((await generation.refresh()).ok, false);
+  assert.deepEqual(await generation.request.start(opts()), ok(undefined));
+  assert.deepEqual(steps, ["spawn", "refused"]);
+  // One check waits for the late answer.
+  assert.deepEqual(fake?.paths, ["/api/version"]);
+});
+
 test("checks permission again in the turn that starts the child", async t => {
   const home = await scratchHome(t);
   const address = `${HOST}:20675`;
@@ -277,14 +310,15 @@ for (const canPublish of [true, false]) {
   });
 }
 
-async function listenFake(t: TestContext, ports: readonly number[], host = HOST) {
+async function listenFake(t: TestContext, ports: readonly number[], host = HOST, answerDelayMs = 0) {
   const paths: (string | undefined)[] = [];
   const server = createServer((req, res) => {
     paths.push(req.url);
     req.resume();
     const answer = req.url === "/api/version" ? VERSION : req.url === "/api/tags" ? tags :
       req.url === "/api/show" ? ollamaShowReply : undefined;
-    if (answer !== undefined) res.setHeader("Content-Type", "application/json").end(JSON.stringify(answer));
+    if (answer !== undefined && answerDelayMs > 0) setTimeout(() => res.end(JSON.stringify(answer)), answerDelayMs);
+    else if (answer !== undefined) res.setHeader("Content-Type", "application/json").end(JSON.stringify(answer));
     else if (req.url === "/api/chat") res.setHeader("Content-Type", "application/x-ndjson")
       .end(`${JSON.stringify({ ...ollamaChatChunk, done: true, done_reason: "stop" })}\n`);
     else res.writeHead(400).end();
