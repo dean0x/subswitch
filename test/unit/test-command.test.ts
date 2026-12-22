@@ -9,15 +9,17 @@ const root = fileURLToPath(new URL("../..", import.meta.url));
 const { scripts } = z.object({ scripts: z.object({ test: z.string() }) })
   .parse(JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")));
 
-test("the test command ends after a failed clean-up leaves a handle open", () => {
-  const flags = scripts.test.split(" ").filter(part => part.startsWith("--test"));
-  assert.ok(flags.includes("--test"));
+test("the test command fails and ends after a failed clean-up leaves a handle open", () => {
+  const [program, ...args] = scripts.test.split(" ").filter(part => !part.startsWith('"'));
+  assert.equal(program, "node");
+  assert.ok(args.includes("--test"));
   const env = { ...process.env };
   // This variable makes a nested test run report to the outer run.
   delete env["NODE_TEST_CONTEXT"];
-  const run = spawnSync(process.execPath, ["--import", "tsx", ...flags, "test/fixtures/failed-cleanup.ts"],
-    { cwd: root, env, encoding: "utf8", timeout: 25_000, killSignal: "SIGKILL" });
+  const run = spawnSync(process.execPath, [...args, "test/fixtures/failed-cleanup.ts"],
+    { cwd: root, env, encoding: "utf8", timeout: 28_000, killSignal: "SIGKILL" });
   assert.equal(run.status, 1);
   assert.match(run.stdout, /Fixture clean-up fault/);
+  assert.match(run.stdout + run.stderr, /The test file stayed alive after its last test\. Open: .*Timeout/);
   assert.doesNotMatch(run.stdout, /The open handle kept the program alive/);
 });

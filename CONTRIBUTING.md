@@ -41,7 +41,8 @@ introduce new warnings.
 `npm test` runs:
 
 ```bash
-node --import tsx --test --test-timeout=30000 "test/unit/*.test.ts" "test/integration/*.test.ts"
+node --import tsx --import ./test/helpers/keychain-guard.mjs --import ./test/helpers/exit-guard.mjs \
+  --test --test-timeout=30000 "test/unit/*.test.ts" "test/integration/*.test.ts"
 ```
 
 - **Globs are flat and non-recursive.** A file placed in a subdirectory of
@@ -49,6 +50,8 @@ node --import tsx --test --test-timeout=30000 "test/unit/*.test.ts" "test/integr
   directly inside those two directories.
 - **30 s hard timeout per test.** Some integration tests assert on real elapsed
   time (keepalive socket eviction, drain bounds). Fake timers are not used.
+- **A test file must end by itself.** If it stays alive for 10 s after its last test,
+  the run stops it and fails. Close each server and timer in a clean-up step.
 - **Run the suite alone.** Several tests assert on wall-clock behavior.
   Running `npm test` concurrently with other resource-intensive processes causes
   spurious failures. There is no `--parallel` flag; run the suite by itself.
