@@ -115,7 +115,8 @@ function startAdmission(socket: string, ledger: Ledger, auth: string, fixture: s
   let toolEstimate = 0;
   let readResult = false;
   const handler = async (req: IncomingMessage, res: ServerResponse) => {
-    if (req.method !== "POST" || req.headers.authorization !== `Bearer ${auth}` || (req.url !== MESSAGES && req.url !== COUNT)) {
+    const path = req.url?.split("?", 1)[0];
+    if (req.method !== "POST" || req.headers.authorization !== `Bearer ${auth}` || (path !== MESSAGES && path !== COUNT)) {
       routingFailure(res); return;
     }
     const retry = req.headers["x-stainless-retry-count"];
@@ -126,7 +127,7 @@ function startAdmission(socket: string, ledger: Ledger, auth: string, fixture: s
     const bytes = await readRequestBody(req, REQUEST_BYTES).finally(() => clearTimeout(timer));
     const body = json(bytes);
     if (bytes === undefined || body === undefined) { ledger.fail("case_cap"); routingFailure(res); return; }
-    const tokens = req.url === COUNT ? 0 : body["max_tokens"];
+    const tokens = path === COUNT ? 0 : body["max_tokens"];
     if (typeof tokens !== "number" || !Number.isSafeInteger(tokens) || tokens < 0 || tokens > ledger.tokens) {
       ledger.fail("case_cap"); routingFailure(res); return;
     }
@@ -146,7 +147,7 @@ function startAdmission(socket: string, ledger: Ledger, auth: string, fixture: s
         ledger.fail("case_failed"); routingFailure(res); return;
       }
     }
-    const upstream = await post(socket, req.url === COUNT ? COUNT : MESSAGES, bytes, budget.signal, auth);
+    const upstream = await post(socket, path, bytes, budget.signal, auth);
     res.once("close", () => upstream.destroy());
     upstream.once("error", () => res.destroy());
     if (res.destroyed) { upstream.destroy(); return; }
@@ -159,7 +160,8 @@ function startAdmission(socket: string, ledger: Ledger, auth: string, fixture: s
 async function relayPost(port: number, auth: string, budget: OllamaHttpBudget, body: unknown, cancel = false) {
   const start = performance.now();
   const cancelSend = new AbortController();
-  const reply = await post(port, MESSAGES, Buffer.from(JSON.stringify(body)), AbortSignal.any([budget.signal, cancelSend.signal]), auth);
+  // Claude Code sends this query.
+  const reply = await post(port, `${MESSAGES}?beta=true`, Buffer.from(JSON.stringify(body)), AbortSignal.any([budget.signal, cancelSend.signal]), auth);
   let first: number | undefined;
   const status = reply.statusCode ?? 0;
   const bytes = await new Promise<Buffer | undefined>(resolve => {
@@ -433,7 +435,12 @@ async function exercise(args: Args, scratch: string, report: Report, ledger: Led
         const beforeChats = ledger.counts?.chats ?? 0;
         if (dry) {
           const model = fault === "anthropic" ? "claude-opus-4-6" : SMALL;
-          const sent = { ...message("dry probe input", model), tools: [{ type: "custom", name: "Read", input_schema: { type: "object" } }],
+          const input = message("dry probe input", model);
+          // Claude Code 2.1.355 can send each of these forms.
+          const sent = { ...input, messages: [...input.messages, { role: "system", content: "dry probe note" }],
+            thinking: { type: "enabled", budget_tokens: 1024, display: "updates" },
+            tools: [{ type: "custom", name: "Read", input_schema: { type: "object" } },
+              { name: "DeferredToolPlaceholder", input_schema: { type: "object" }, defer_loading: true }],
             ...(fault === "unknown_key" ? { new_field: true } : {}) };
           const first = await through(b, sent);
           const call = toolUsed(first.body, "Read");

@@ -218,8 +218,8 @@ export async function directChat(wire: typeof withOllamaConnection, address: str
 
 const Fields = {
   top: "model messages max_tokens stream temperature top_p top_k stop_sequences system tools tool_choice metadata cache_control thinking output_config context_management",
-  blocks: "text image tool_use tool_result thinking redacted_thinking", toolTypes: "custom", tool: "type name description input_schema cache_control defer_loading strict",
-  choice: "type name disable_parallel_tool_use", thinking: "type budget_tokens",
+  blocks: "text image tool_use tool_result tool_reference thinking redacted_thinking", toolTypes: "custom", tool: "type name description input_schema cache_control defer_loading strict",
+  choice: "type name disable_parallel_tool_use", thinking: "type budget_tokens display",
 };
 const KeyName = z.string().regex(/^[a-zA-Z_][a-zA-Z_0-9-]{0,63}$|^\?$/);
 const Keys = z.array(KeyName).max(128);

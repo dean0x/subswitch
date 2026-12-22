@@ -381,6 +381,8 @@ it("records simulated reload, reuse, body keys, second model and fixed load with
   assert.ok(cases["stream"].vramBytes > 0);
   assert.ok(report.bodies.length >= 2);
   assert.ok(report.bodies.every((body: { firstModel: boolean }) => body.firstModel));
+  assert.ok(report.bodies.every((body: { thinking: string[]; tool: string[] }) =>
+    body.thinking.includes("display") && body.tool.includes("defer_loading")));
   assert.doesNotMatch(raw, /dry probe input|dry probe reply|probe-[\da-f]{8}|package\.json|toolu_|\/Users\//);
 });
 
