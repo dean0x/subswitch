@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { once } from "node:events";
 import { syncBuiltinESMExports } from "node:module";
+import { createConnection } from "node:net";
+import { Worker } from "node:worker_threads";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -37,6 +40,31 @@ async function macProof(a: string, b: string, connection = peer) {
   });
   return { result, calls };
 }
+
+test("macOS proves a real listener after its late accept", { skip: process.platform !== "darwin" }, async t => {
+  const permit = new Int32Array(new SharedArrayBuffer(4));
+  const release = () => { Atomics.store(permit, 0, 1); Atomics.notify(permit, 0); };
+  const worker = new Worker(new URL("../helpers/late-accept-worker.mjs", import.meta.url), { workerData: permit.buffer });
+  t.after(async () => { release(); await worker.terminate(); });
+  const [port] = await once(worker, "message");
+  assert.ok(Number.isInteger(port) && port > 1024 && port !== 11434);
+  const socket = createConnection({ host: "127.0.0.1", port });
+  t.after(() => { socket.destroy(); });
+  await once(socket, "connect");
+  assert.ok(socket.localPort);
+  const tuple: OllamaOwnerConnection = { client: { host: "127.0.0.1", port: socket.localPort, family: 4 },
+    server: { host: "127.0.0.1", port, family: 4 } };
+  let scans = 0;
+  const run = owner.createLsofRunner(childProcess.execFile);
+  const result = await owner.proveOllamaOwner(tuple, { ...budget(), deadline: Date.now() + 5_000 }, {
+    platform: "darwin", uid: process.getuid?.(),
+    async runLsof(...args) {
+      try { return await run(...args); } finally { if (++scans === 1) release(); }
+    },
+  });
+  assert.deepEqual(result, { ok: true, value: { pid: process.pid } });
+  assert.ok(scans >= 3);
+});
 
 test("macOS uses both port filters, intersects LISTEN, and requests every parsed field", async () => {
   assert.equal(typeof owner.proveOllamaOwner, "function");

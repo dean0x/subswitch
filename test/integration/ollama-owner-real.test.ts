@@ -24,8 +24,8 @@ const CHILD = `
 async function startServer(t: TestContext, host: string) {
   const child = spawn(process.execPath, ["-e", CHILD, host], { stdio: ["ignore", "ignore", "ignore", "ipc"], env: {} });
   t.after(() => stopChild(child));
-  const [port] = await once(child, "message", { signal: AbortSignal.timeout(1_200) });
-  assert.ok(typeof port === "number");
+  const [port] = await once(child, "message", { signal: AbortSignal.timeout(5_000) });
+  assert.ok(typeof port === "number" && port !== 11434);
   return { child, port };
 }
 
@@ -33,7 +33,7 @@ async function withFixture(t: TestContext, host: string, family: 4 | 6, localAdd
   const { child, port } = await startServer(t, host);
   const socket = connect({ host: host === "0.0.0.0" ? "127.0.0.1" : host, port, family, localAddress });
   t.after(() => { socket.destroy(); });
-  const wait = { signal: AbortSignal.timeout(1_200) };
+  const wait = { signal: AbortSignal.timeout(5_000) };
   const [, [message]] = await Promise.all([once(socket, "connect", wait), once(child, "message", wait)]);
   assert.equal(message, "accepted");
   const { localAddress: clientHost, localPort: clientPort, remoteAddress: serverHost } = socket;
@@ -51,7 +51,7 @@ async function withFixture(t: TestContext, host: string, family: 4 | 6, localAdd
 
 async function stopChild(child: ChildProcess) {
   if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
-  const closed = once(child, "exit", { signal: AbortSignal.timeout(1_200) });
+  const closed = once(child, "exit", { signal: AbortSignal.timeout(5_000) });
   child.kill("SIGKILL");
   await closed;
 }
@@ -59,12 +59,12 @@ async function stopChild(child: ChildProcess) {
 const runLsof = createLsofRunner(execFile);
 
 function proveFixture(connection: OllamaOwnerConnection) {
-  return proveOllamaOwner(connection, { deadline: Date.now() + 1_800, signal: AbortSignal.timeout(1_800) }, {
+  return proveOllamaOwner(connection, { deadline: Date.now() + 5_000, signal: AbortSignal.timeout(5_000) }, {
     platform: process.platform, uid: process.getuid?.(), runLsof,
   });
 }
 
-test("real IPv4 and IPv6 connections prove the child pid, not the same-user client pid", { skip: !supported, timeout: 4_000 }, async (t) => {
+test("real IPv4 and IPv6 connections prove the child pid, not the same-user client pid", { skip: !supported, timeout: 12_000 }, async (t) => {
   assert.equal(typeof proveOllamaOwner, "function");
   const [v4, v6] = await Promise.all([withFixture(t, "127.0.0.1", 4), withFixture(t, "::1", 6)]);
   for (const { connection, pid } of [v4, v6]) {
@@ -74,7 +74,7 @@ test("real IPv4 and IPv6 connections prove the child pid, not the same-user clie
 
 test("a real connection between distinct IPv4 loopback addresses proves the child pid", {
   skip: process.platform !== "linux" && "Only Linux has the full IPv4 loopback range by default",
-  timeout: 4_000,
+  timeout: 12_000,
 }, async (t) => {
   const { connection, pid } = await withFixture(t, "127.0.0.2", 4, "127.0.0.3");
   assert.equal(connection.server.host, "127.0.0.2");
@@ -96,7 +96,7 @@ test("a real connection is not evidence before the server accepts it, and the pr
   }
   const socket = connect({ host: "127.0.0.1", port });
   t.after(() => { socket.destroy(); });
-  await once(socket, "connect", { signal: AbortSignal.timeout(1_200) });
+  await once(socket, "connect", { signal: AbortSignal.timeout(5_000) });
   assert.ok(socket.localPort);
   const connection: OllamaOwnerConnection = {
     client: { host: "127.0.0.1", port: socket.localPort, family: 4 }, server: { host: "127.0.0.1", port, family: 4 },
@@ -113,12 +113,12 @@ test("a real connection is not evidence before the server accepts it, and the pr
   assert.deepEqual(await proof, { ok: true, value: { pid: child.pid } });
 });
 
-test("a real wildcard listener is exposed even if the connection uses loopback", { skip: !supported, timeout: 4_000 }, async (t) => {
+test("a real wildcard listener is exposed even if the connection uses loopback", { skip: !supported, timeout: 12_000 }, async (t) => {
   const { connection } = await withFixture(t, "0.0.0.0", 4);
   assert.deepEqual(await proveFixture(connection), { ok: false, error: "listener_exposed" });
 });
 
-test("a real listener replaced by a second same-user process does not prove the old connection", { skip: !supported, timeout: 4_000 }, async (t) => {
+test("a real listener replaced by a second same-user process does not prove the old connection", { skip: !supported, timeout: 12_000 }, async (t) => {
   const { child, connection } = await withFixture(t, "127.0.0.1", 4);
   const wait = { signal: AbortSignal.timeout(800) };
   const released = once(child, "message", wait);

@@ -147,12 +147,12 @@ interface Transport {
   readonly prove: ProveOllamaOwner;
 }
 
-async function proveSocket(transport: Transport, socket: Socket, signal: AbortSignal): Promise<HttpResult<void>> {
+async function proveSocket(transport: Transport, socket: Socket): Promise<HttpResult<void>> {
   const { address, budget, scope, prove } = transport;
   const endpoints = socketEndpoints(socket, address);
   if (!endpoints.ok) return endpoints;
   try {
-    const proven = await abortable(prove(endpoints.value, { deadline: budget.deadline, signal }), scope.signal);
+    const proven = await abortable(prove(endpoints.value, { deadline: budget.deadline, signal: scope.signal }), scope.signal);
     return proven.ok ? ok(undefined) : err({ code: proven.error });
   } catch {
     return err(scope.failure() ?? { code: "owner_unverified" });
@@ -209,8 +209,7 @@ function send(transport: Transport, call: HttpCall): Promise<HttpResult<Incoming
     outgoing.once("timeout", () => fail({ code: "unreachable", connectCause: "timeout" }));
     waitForConnect(outgoing, budget, (socket) => {
       connecting = false;
-      const signal = call.path === "/api/chat" ? scope.signal : budget.signal;
-      void proveSocket(transport, socket, signal).then((proof) => proof.ok ? write() : fail(proof.error));
+      void proveSocket(transport, socket).then((proof) => proof.ok ? write() : fail(proof.error));
     });
   });
 }

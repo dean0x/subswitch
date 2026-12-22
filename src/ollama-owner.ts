@@ -262,17 +262,31 @@ async function runBounded<T>(budget: OllamaOwnerBudget, action: (signal: AbortSi
 }
 
 async function proveMac(connection: OllamaOwnerConnection, uid: number, budget: OllamaOwnerBudget, run: RunLsof): Promise<OwnerResult<{ readonly pid: number }>> {
-  const inspect = (port: number, filters: readonly string[]) => runBounded(budget, async (signal, timeout) => {
+  const inspect = async (port: number, filters: readonly string[], signal: AbortSignal, timeout: number) => {
     const text = await run(LSOF_PATH, ["-nP", "-a", `-iTCP:${port}`, ...filters, "-Ts", "-FpuftnT"], timeout, signal);
     return parseLsofOwnerRows(text);
+  };
+  const established = await runBounded<LsofRow>(budget, async (signal, timeout) => {
+    const expires = performance.now() + timeout;
+    for (let tries = 0; tries <= ACCEPT_RETRIES; tries++) {
+      if (tries > 0) await delay(ACCEPT_WAIT_MS, undefined, { signal });
+      const left = Math.floor(expires - performance.now());
+      if (signal.aborted || left < 1) return unverified;
+      const rows = await inspect(connection.client.port, [], signal, left);
+      if (!rows.ok) return rows;
+      const peers = rows.value.filter((row) => matchesPeer(row, connection));
+      const [peer] = peers;
+      if (peers.length === 1 && peer !== undefined) return ok(peer);
+      // Only the exact client end can indicate an accept that has not occurred yet.
+      const reversed = { client: connection.server, server: connection.client };
+      if (peers.length !== 0 || !rows.value.some(row => row.uid === uid && matchesPeer(row, reversed))) return unverified;
+    }
+    return unverified;
   });
-  const established = await inspect(connection.client.port, []);
   if (!established.ok) return established;
-  const peers = established.value.filter((row) => matchesPeer(row, connection));
-  const [peer] = peers;
-  if (peers.length !== 1 || peer === undefined) return unverified;
+  const peer = established.value;
   if (peer.uid !== uid) return refused;
-  const rows = await inspect(connection.server.port, ["-sTCP:LISTEN"]);
+  const rows = await runBounded(budget, (signal, timeout) => inspect(connection.server.port, ["-sTCP:LISTEN"], signal, timeout));
   if (!rows.ok) return rows;
   const listeners = selectListeners(rows.value, connection.server);
   if (!listeners.ok) return listeners;
