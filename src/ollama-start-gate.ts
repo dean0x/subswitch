@@ -31,7 +31,7 @@ export interface OllamaStartDeps<E extends string> {
   /** Invoke the callback on a later turn. Return a function that cancels it. */
   readonly after: (ms: number, run: () => void) => Cancel;
   /** Honor the signal for polls and check allowed() in the same turn as the actual spawn. */
-  readonly start: (context: OllamaStartContext) => Promise<Result<void, E>>;
+  readonly start: (context: OllamaStartContext, reportTimeout?: (cause: E | "start_timeout") => void) => Promise<Result<void, E>>;
 }
 
 type StartResult<E> = Result<void, E | StartFault>;
@@ -97,12 +97,13 @@ function begin<E extends string>(gate: Gate<E>, on: On<E>, now: number): Flight<
   const flight: Flight<E> = { kind: "starting", deadline, waiters, cancel: () => finish(err("aborted")) };
   const current = () => gate.state.kind === "on" && gate.state.slot === flight;
   const allowed = () => current() && deps.now() < deadline;
-  const cancelTimer = deps.after(on.startMs, () => finish(err("start_timeout")));
+  let timeoutCause: E | "start_timeout" = "start_timeout";
+  const cancelTimer = deps.after(on.startMs, () => finish(err(timeoutCause)));
   function finish(result: StartResult<E>): void {
     if (controller.signal.aborted) return;
     if (current()) {
       const at = deps.now();
-      if (at >= deadline) result = err("start_timeout");
+      if (at >= deadline) result = err(timeoutCause);
       gate.setSlot(result.ok ? { kind: "idle" } : { kind: "backoff", until: at + BACKOFF_MS });
     }
     cancelTimer();
@@ -114,7 +115,8 @@ function begin<E extends string>(gate: Gate<E>, on: On<E>, now: number): Flight<
   void Promise.resolve().then(async () => {
     if (!allowed()) return finish(err("start_timeout"));
     try {
-      finish(await deps.start({ address, epoch: on.epoch, signal: controller.signal, deadline, allowed }));
+      finish(await deps.start({ address, epoch: on.epoch, signal: controller.signal, deadline, allowed },
+        (cause) => { if (allowed()) timeoutCause = cause; }));
     } catch {
       finish(err("start_failed"));
     }

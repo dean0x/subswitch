@@ -8,6 +8,7 @@ import { err, ok, type Result } from "./result.js";
 const APP = "/Applications/Ollama.app";
 const DEFAULT_ADDRESS = "127.0.0.1:11434";
 const POLL_MS = 250;
+const POLL_PROBE_MS = 3_000;
 const MAX_POLLS = 120_000 / POLL_MS;
 
 export type OllamaLaunchPlan =
@@ -66,7 +67,7 @@ export function createOllamaStart(
   clock: StartClock, install: () => ReturnType<typeof detectOllamaInstall>, spawn: OllamaSpawn,
   probe: (context: OllamaStartContext) => Promise<Result<string, OllamaProbeFault>>,
 ): OllamaStartDeps<OllamaStartFailure | "start_failed" | "aborted" | "start_timeout">["start"] {
-  return async (context) => {
+  return async (context, reportTimeout) => {
     // A request can wait before it enters the gate. Prove the port still needs a start.
     const before = await probe(context);
     if (before.ok) return ok(undefined);
@@ -77,14 +78,24 @@ export function createOllamaStart(
     // The injected implementation must repeat this check if it waits before spawn.
     const launched = await spawn(plan.value, context);
     if (!launched.ok) return launched;
-    for (let poll = 0; poll < MAX_POLLS; poll++) {
+    let timeoutCause: "start_timeout" | "not_ollama" | "owner_unverified" = "start_timeout";
+    for (let poll = 0; poll < MAX_POLLS && clock.now() < context.deadline; poll++) {
       if (context.signal.aborted || !context.allowed()) return err("aborted");
       await waitForPoll(clock, context);
+      if (clock.now() >= context.deadline) break;
       if (context.signal.aborted || !context.allowed()) return err("aborted");
-      const ready = await probe(context);
+      const ready = await probe({ ...context, deadline: Math.min(context.deadline, clock.now() + POLL_PROBE_MS) });
+      if (clock.now() >= context.deadline) break;
+      if (context.signal.aborted || !context.allowed()) return err("aborted");
       if (ready.ok) return ok(undefined);
-      if (!connectRefused(ready.error)) return err(startFault(ready.error));
+      switch (ready.error.code) {
+        case "bad_reply": timeoutCause = "not_ollama"; break;
+        case "owner_unverified": timeoutCause = "owner_unverified"; break;
+        case "unreachable": case "timeout": timeoutCause = "start_timeout"; break;
+        default: return err(startFault(ready.error));
+      }
+      reportTimeout?.(timeoutCause);
     }
-    return err("start_timeout");
+    return err(timeoutCause);
   };
 }
