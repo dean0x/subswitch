@@ -69,7 +69,7 @@ const digestTools = (tools: readonly AgyMcpTool[]): string | undefined => {
 export const agyListGrew = (old: OfferedList, { tools, found }: AgyRequest): boolean =>
   onlyFoundToolsAdded(old, { offered: tools, found }, digestTools);
 
-type AgyEnvelope = ReturnType<typeof cursorRequestSchema.parse>;
+export type AgyEnvelope = ReturnType<typeof cursorRequestSchema.parse>;
 
 export const readAgyEnvelope = (input: unknown): Result<AgyEnvelope, "invalid_request"> => {
   const body = object(input);

@@ -112,8 +112,9 @@ export const AGY_ERRORS = {
     status: 400, type: "invalid_request_error", event: AGY_EVENTS.toolResultsMismatch, headers: NO_RETRY,
     text: "The tool results do not match the held agy tool calls.",
   },
+  // Claude Code 2.1.356 sends a request again in other forms after a 400 or 422, and a form can start agy.
   result_not_used: {
-    status: 400, type: "invalid_request_error", event: AGY_EVENTS.resultNotUsed, headers: NO_RETRY,
+    status: 409, type: "invalid_request_error", event: AGY_EVENTS.resultNotUsed, headers: NO_RETRY,
     text: "The agy conversation can not use this tool result. Send a new message.",
   },
   late_tool_call: {
@@ -132,9 +133,10 @@ export const AGY_ERRORS = {
     status: 502, type: "api_error", event: AGY_EVENTS.permissionUnanswerable, headers: NO_RETRY,
     text: "Subswitch could not answer the agy permission request.",
   },
+  // The status is 409 for the same reason as in `result_not_used`.
   builtin_tool_blocked: {
-    status: 502, type: "api_error", event: AGY_EVENTS.builtinToolBlocked, headers: NO_RETRY,
-    text: "Subswitch stopped the turn because agy reported a tool call outside the allowed set.",
+    status: 409, type: "invalid_request_error", event: AGY_EVENTS.builtinToolBlocked, headers: NO_RETRY,
+    text: "agy tried to use a tool of its own, outside the allowed set. Subswitch stopped the turn. Send a new message to continue.",
   },
   controls_unavailable: {
     status: 503, type: "api_error", event: AGY_EVENTS.controlsUnavailable, headers: NO_RETRY,

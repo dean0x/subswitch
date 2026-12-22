@@ -552,8 +552,15 @@ it("renders a fixed error once after pings without exposing tool metadata", asyn
   assert.equal(reply.status, 200);
   assert.match(wire, /event: ping/);
   assert.equal(wire.match(/event: error/g)?.length, 1);
-  assert.match(wire, /Subswitch stopped the turn because agy reported a tool call outside the allowed set/);
+  assert.match(wire, /agy tried to use a tool of its own, outside the allowed set/);
   assert.doesNotMatch(wire, /FAKE-AGY|message_stop/);
+  // Claude Code 2.1.356 sends the request again without a stream after an error in an open stream.
+  const spawns = fixture.spawns.mock.callCount();
+  const repeat = await fixture.post(agyRequest("hello", false));
+  assert.equal(repeat.status, 409);
+  assert.equal(repeat.headers.get("x-should-retry"), "false");
+  assert.match(await repeat.text(), /agy tried to use a tool of its own/);
+  assert.equal(fixture.spawns.mock.callCount(), spawns);
   await fixture.close();
   assert.ok(fixture.logs.includes("agy_prevention_unknown"));
 });
@@ -735,7 +742,7 @@ it("stops agy after its reported write to the read-only cwd fails with EACCES", 
     sessionUpdate: "tool_call_update", toolCallId: "write-attempt", name: "write_file", status: "failed",
   } }]] });
   const reply = await fixture.post(agyRequest("write", false));
-  assert.equal(reply.status, 502);
+  assert.equal(reply.status, 409);
   assert.match(await reply.text(), /outside the allowed set/);
   assert.match(await fixture.trace(), /"kind":"cwd-write","result":"EACCES"/);
   assert.deepEqual(fixture.signals, ["SIGTERM"]);
@@ -826,7 +833,7 @@ it("keeps the MCP capability and session ID out of every forbidden sink", async 
 });
 
 const resultNotUsed = async (reply: Response) => {
-  assert.equal(reply.status, 400);
+  assert.equal(reply.status, 409);
   assert.equal(reply.headers.get("x-should-retry"), "false");
   assert.deepEqual(await reply.json(), { type: "error", error: { type: "invalid_request_error",
     message: "The agy conversation can not use this tool result. Send a new message." } });
@@ -1014,9 +1021,9 @@ it("keeps each private ACP and workspace marker out of all public sinks", async 
       name: "search_web", rawInput: { marker: markers.input } } }]] }, { prefix: `${markers.path}-` });
   const failed = await agyRelayFixture(t, { sessionId: markers.session, prompts: [[{ kind: "error", message: markers.error }]] },
     { prefix: `${markers.path}-` });
-  for (const [relay, message] of [[blocked, /outside the allowed set/], [failed, /agy ended the turn with an error/]] as const) {
+  for (const [relay, status, message] of [[blocked, 409, /outside the allowed set/], [failed, 502, /agy ended the turn with an error/]] as const) {
     const reply = await relay.post(agyRequest("marker probe", false));
-    assert.equal(reply.status, 502);
+    assert.equal(reply.status, status);
     const body = await reply.text();
     assert.match(body, message);
     await relay.shutdown();
@@ -1031,9 +1038,9 @@ const builtinUpdate = { kind: "update", update: { sessionUpdate: "tool_call", to
   name: "search_web", rawInput: {} } } as const;
 const assertPreventionStop = async (fixture: Awaited<ReturnType<typeof legFixture>>) => {
   const reply = await fixture.post(agyRequest("blocked", false));
-  assert.equal(reply.status, 502);
-  assert.deepEqual(await reply.json(), { type: "error", error: { type: "api_error",
-    message: "Subswitch stopped the turn because agy reported a tool call outside the allowed set." } });
+  assert.equal(reply.status, 409);
+  assert.deepEqual(await reply.json(), { type: "error", error: { type: "invalid_request_error",
+    message: "agy tried to use a tool of its own, outside the allowed set. Subswitch stopped the turn. Send a new message to continue." } });
   assert.deepEqual(fixture.signals, ["SIGTERM"]);
   await until(() => fixture.logs.includes("agy_prevention_unknown"));
   assert.deepEqual(fixture.logs.filter(line => /agy_(?:prevention_unknown|refused_by_agy)/.test(line)), ["agy_prevention_unknown"]);

@@ -58,7 +58,7 @@ it("answers two held POSTs on one new reply and refuses concurrent retries", asy
   assert.doesNotMatch(wire, /tool_use/);
   assert.match(await refused.text(), /already has a request in progress/);
   const consumed = await relay.post(continuation);
-  assert.equal(consumed.status, 400);
+  assert.equal(consumed.status, 409);
   assert.match(await consumed.text(), /can not use this tool result/);
   assert.equal((await relay.trace()).match(/"kind":"mcp_result","isError":false/g)?.length, 2);
   assert.equal(prompts, 1);
@@ -85,7 +85,7 @@ for (const [outcome, refusal] of [["obey", true], ["obey", false], ["ignore", fa
       { kind: "built-in", id: "FAKE-AGY", tool: "search_web", outcome, refusal },
     ]] });
     const response = await relay.post(opening);
-    assert.equal(response.status, 502);
+    assert.equal(response.status, 409);
     assert.equal(response.headers.get("x-should-retry"), "false");
     const body = await response.text();
     assert.match(body, /Subswitch stopped the turn/);
@@ -102,7 +102,7 @@ it("does not report success after it rejects a permission request", async t => {
     toolCall: { toolCallId: "fixture", name: "run_command" }, options: [{ kind: "reject_once", optionId: "no" }],
   } }]] });
   const response = await relay.post(opening);
-  assert.equal(response.status, 502);
+  assert.equal(response.status, 409);
   assert.match(await response.text(), /Subswitch stopped the turn/);
   await relay.shutdown();
   assert.ok(relay.events.includes("agy_prevention_unknown"));

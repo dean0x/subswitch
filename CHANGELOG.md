@@ -18,7 +18,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   The route requires a new hook record before it sends each tool call to Claude Code.
   The route does not offer the deferred tool placeholder of Claude Code to `agy`.
   If your plan does not offer the model, the error names the model and the listed models of the same tier.
-- Two `agy` live checks failed. The start order and the check of the hook arguments are fixed, but the check has not passed yet. Prevention remains unknown for every class in the [control matrix](README.md#agy-tool-controls-and-live-status).
+- If `agy` tries a tool of its own, the turn stops with one error that gives the reason. Subswitch does not start `agy` again for the repeat that Claude Code sends after an error in an open stream.
+- The `agy` live check ran three times and has not passed as a whole yet. In the third check, text, cancel and Read calls passed.
+  The run with a blocked web search was not confirmed on the Claude Code side. Two tool calls at the same time have no live proof. Prevention remains unknown for every class in the [control matrix](README.md#agy-tool-controls-and-live-status).
   Treat the route as experimental until that check passes.
 - Subswitch accepts Node, Subswitch and Ollama from the standard Homebrew folders for these new routes.
   Another admin user of the same Mac can replace these programs. See [Homebrew programs](SECURITY.md#homebrew-programs).
