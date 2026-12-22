@@ -13,6 +13,7 @@ import type { ProviderHandler } from "../../src/provider-handler.js";
 import { createProviderLifecycle } from "../../src/provider-lifecycle.js";
 import { err, ok, type Result } from "../../src/result.js";
 import { createProxyServer, listenServer, liveAgyDoctorDeps } from "../../src/server.js";
+import { hookFileFs } from "../helpers/agy-hook-files.js";
 import { buildTestDeps } from "../helpers/server-deps.js";
 
 function value<T, E>(result: Result<T, E>): T {
@@ -132,7 +133,7 @@ it("keeps an active agy relay workspace when doctor prepares its own", async (t)
   await mkdir(live, { recursive: true, mode: 0o700 });
   await writeFile(join(live, "fixture"), "active");
   const doctor = liveAgyDoctorDeps(parsed({ port, providers: { agy: {} } }).config,
-    { home, entryPath, env: { XDG_CACHE_HOME: home } });
+    { home, entryPath, fileFs: hookFileFs, env: { XDG_CACHE_HOME: home } });
   const workspaces = value(await doctor.prepareWorkspaces());
   const check = value(await workspaces.create());
   try {

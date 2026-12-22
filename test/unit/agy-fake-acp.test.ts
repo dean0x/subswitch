@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { lstatSync, realpathSync } from "node:fs";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +6,7 @@ import { createInterface } from "node:readline";
 import { it, type TestContext } from "node:test";
 import { prepareAgyWorkspaces } from "../../src/agy-workspace.js";
 import { fakeAgy } from "../helpers/agy-fake-acp.js";
+import { hookFileFs } from "../helpers/agy-hook-files.js";
 import { startFakeUpstream } from "../integration/fake-upstreams.js";
 
 const setup = async (t: TestContext, scenario: Parameters<typeof fakeAgy>[1], paths?: { dir: string; cwd: string }) => {
@@ -96,10 +96,7 @@ it("runs the named shell hook with the documented stdin before a built-in update
   await writeFile(hookEntry, entryText, { mode: 0o600 });
   const manager = await prepareAgyWorkspaces(dir, 42501, {
     entryPath: hookEntry,
-    fileFs: { uid: process.getuid?.(), realpath: realpathSync, checkExecutable: () => {}, lstat: (path) => {
-      const stat = lstatSync(path);
-      return { isFile: () => stat.isFile(), isDirectory: () => stat.isDirectory(), uid: 0, mode: stat.mode & ~0o022 };
-    } },
+    fileFs: hookFileFs,
   });
   assert.ok(manager.ok, JSON.stringify(manager));
   const ws = await manager.value.create();

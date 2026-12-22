@@ -555,15 +555,14 @@ const prepareLiveAgyState = async (port: number, options: AgyWorkspaceOptions,
 
 /** Doctor prepares a separate workspace without a sweep, and can only check the version. */
 export const liveAgyDoctorDeps = (config: Config, options: {
-  readonly env?: Readonly<NodeJS.ProcessEnv>; readonly home?: string; readonly entryPath?: string;
-} = {}) => {
-  const { env, home, entryPath } = options;
+  readonly env?: Readonly<NodeJS.ProcessEnv>; readonly home?: string;
+} & Pick<AgyWorkspaceOptions, "entryPath" | "fileFs"> = {}) => {
+  const { env, home, ...files } = options;
   const { checkLayout, checkVersion } = resolveLiveAgy(config.providers.agy.binaryPath, env);
   return {
     runner: { checkLayout, checkVersion },
     prepareWorkspaces: async () => {
-      const ready = await prepareLiveAgyState(config.port, { sweep: () => false,
-        ...(entryPath === undefined ? {} : { entryPath }) }, env, home);
+      const ready = await prepareLiveAgyState(config.port, { ...files, sweep: () => false }, env, home);
       return ready.ok ? ok(ready.value.workspaces) : ready;
     },
   };

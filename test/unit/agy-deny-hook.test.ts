@@ -10,6 +10,7 @@ import { it, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { agyAllowKey } from "../../src/agy-controls.js";
 import { prepareAgyWorkspaces } from "../../src/agy-workspace.js";
+import { hookFileFs } from "../helpers/agy-hook-files.js";
 
 const bridge = "ssabcdefghijklmnop";
 const reason = `Subswitch refused this agy tool (bridge ${bridge}).`;
@@ -38,7 +39,7 @@ it("runs without sibling files and writes evidence that the workspace reads", as
   t.after(() => rm(root, { force: true, recursive: true }));
   const isolatedEntry = join(root, "hook.mts");
   await copyFile(entry, isolatedEntry);
-  const prepared = await prepareAgyWorkspaces(root, 43210, { entryPath: isolatedEntry });
+  const prepared = await prepareAgyWorkspaces(root, 43210, { entryPath: isolatedEntry, fileFs: hookFileFs });
   assert.ok(prepared.ok);
   const manager = prepared.value;
   const created = await manager.create();

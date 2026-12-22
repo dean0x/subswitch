@@ -8,6 +8,7 @@ import { it, type TestContext } from "node:test";
 import { prepareAgyWorkspaces } from "../../src/agy-workspace.js";
 import { err } from "../../src/result.js";
 import { readAgyProcessStartTime } from "../../src/server.js";
+import { hookFileFs } from "../helpers/agy-hook-files.js";
 import { agyRelayFixture, agyRequest } from "../helpers/agy-relay-fixture.js";
 
 it("drains held agy calls, revokes the session, cancels and cleans up before shutdown completes", async (t) => {
@@ -60,7 +61,7 @@ it("stops a stale child that ignores stdin EOF before it removes the workspace",
   const entryPath = join(dir, "hook.mjs");
   await writeFile(entryPath, "", { mode: 0o600 });
   const port = 43226;
-  const prepared = await prepareAgyWorkspaces(dir, port, { entryPath, sweep: () => false });
+  const prepared = await prepareAgyWorkspaces(dir, port, { entryPath, fileFs: hookFileFs, sweep: () => false });
   assert.ok(prepared.ok);
   const workspace = await prepared.value.create();
   assert.ok(workspace.ok);
@@ -70,7 +71,7 @@ it("stops a stale child that ignores stdin EOF before it removes the workspace",
     assert.ok((await prepared.value.markPending(workspace.value)).ok);
     assert.ok((await prepared.value.markStarted(workspace.value, child.pid, startTime.value)).ok);
     const signals: (NodeJS.Signals | 0)[] = [];
-    const swept = await prepareAgyWorkspaces(dir, port, { entryPath, processes: {
+    const swept = await prepareAgyWorkspaces(dir, port, { entryPath, fileFs: hookFileFs, processes: {
       groupId: async () => 1,
       startTime: readAgyProcessStartTime,
       signalGroup: (pid, signal) => {
