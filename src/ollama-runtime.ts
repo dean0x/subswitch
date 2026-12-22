@@ -254,7 +254,7 @@ function setupRuntime(address: string, parsed: Extract<ReturnType<typeof parseOl
     get enabled() { return gate.enabled; },
     apply, readRows, readInstall, readSnapshot,
     clock: { now, after },
-    snapshotState: () => ollamaSnapshotState(address, readSnapshot()),
+    snapshotState: () => ollamaSnapshotState(address, gate.enabled ? readSnapshot() : err("absent")),
     withConnection: <T, E>(budget: OllamaHttpBudget, use: (connection: OllamaConnection) => Promise<Result<T, E>>) =>
       withConnection(address, budget, use),
     readEvidence: (key: OllamaEvidenceIdentity) => cache.read(key),

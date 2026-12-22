@@ -234,7 +234,7 @@ it("reports the accepted Ollama gate and only the selected snapshot without a ne
   const accepted = built.value.buildReloadSnapshot(off.value, start.value, snapshot);
   assert.ok(accepted.ok);
   snapshot = accepted.value;
-  assert.deepEqual(await health(), { enabled: false, endpointId, snapshotRevision: 17 });
+  assert.deepEqual(await health(), { enabled: false, endpointId, snapshotRevision: null });
   assert.equal(selected.connectionCount + other.connectionCount, 0);
 });
 
