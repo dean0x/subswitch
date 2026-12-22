@@ -1,4 +1,3 @@
-import { spawn as spawnProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir, homedir } from "node:os";
@@ -12,7 +11,7 @@ import { z } from "zod";
 import { estimateTokens } from "../../src/codex-request.js";
 import { createSseParser, type SseEvent } from "../../src/codex-response.js";
 import { loadConfig } from "../../src/config.js";
-import { detectOllamaInstall, createOllamaStart } from "../../src/ollama-install.js";
+import { detectOllamaInstall, createOllamaStart, type OllamaLaunchPlan } from "../../src/ollama-install.js";
 import type { OllamaHttpBudget } from "../../src/ollama-http.js";
 import { createOllamaRuntime } from "../../src/ollama-runtime.js";
 import { isPlainObject } from "../../src/plain-object.js";
@@ -21,9 +20,10 @@ import { err, ok } from "../../src/result.js";
 import { doctorTag, doctorOwner } from "../../test/helpers/ollama-doctor.js";
 import { ollamaChatChunk, ollamaChatChunkWithOptionalKeys, ollamaShowReply } from "../../test/fixtures/ollama-replies.js";
 import { answerAccepted, answerFit, anthropicStub, askLine, blocksOf, checkToolResults, claudeClientEnv, claudePrintArgs,
-  close, createReadFixture, dryConfigEnv, freePort, gatedMain, objectFromJson, prepareClientFolder, privateFolder,
-  parseArguments, readRequestBody, textOf, type LiveArguments, type MainIO } from "./live-check-shared.js";
+  close, createReadFixture, dryConfigEnv, freePorts, gatedMain, objectFromJson, prepareClientFolder, privateFolder,
+  plainAbsolute, readRequestBody, textOf, type LiveArguments, type MainIO } from "./live-check-shared.js";
 import { nativeProcess } from "./native-process.js";
+import { pinnedBinary, pinnedPlan, pinnedSpawn, type ChildSpawn, type PinnedBinary } from "./ollama-live-binary.js";
 import { allowedAddress, BodyFacts, CALLS, captureBody, CASE_MS, clientProfile, COUNT, createLedger, directChat, FAILURES, gatedConnection,
   getLocal, HOST, listenerPids, MESSAGES, MODEL, ollamaErrorCode, permittedStore, portFree, readShow, readTags, REQUEST_BYTES,
   RUN_MS, SCRATCH_PORT, startChild, stopOwned, TOKENS, TOOL_TOKENS, trackChild, type Ledger } from "./ollama-live-safety.js";
@@ -35,7 +35,10 @@ const MIN_CONTEXT = 32_768;
 const IO_LIMIT = 1024 * 1024;
 const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 export const LIVE_PHRASE = "start the Ollama live check: 6 requests, chats and tools per case, 1024 tokens or 4096 for tools, 300 seconds per case, 45 minutes total, zero retries, zero Anthropic sends";
-type Args = LiveArguments & { readonly modelStore?: string };
+/** Only the live mode has these values. */
+interface LiveInputs { readonly modelStore: string; readonly binary: PinnedBinary }
+type Args = LiveArguments & { readonly live?: LiveInputs };
+interface Ports { readonly port: number; readonly relayPort: number }
 type FakeFault = "anthropic" | "unknown_key" | "tool_cap";
 const Results = z.enum(["passed", "failed", "not_covered", "unproven"]);
 const number = z.number().nonnegative();
@@ -229,15 +232,16 @@ const toolUsed = (body: Record<string, unknown> | undefined, name: string) => (b
   .find(block => block["type"] === "tool_use" && block["name"] === name && typeof block["id"] === "string");
 const loadRow = (rows: Awaited<ReturnType<typeof getLocal>>, name: string, digest: string) => rows?.find(row => row.name === name && row.digest === digest);
 
-async function exercise(args: Args, scratch: string, report: Report, ledger: Ledger, fault?: FakeFault) {
+async function exercise(args: Args, scratch: string, report: Report, ledger: Ledger, fault?: FakeFault, fixedPorts?: Ports) {
   const dry = args.mode === "dry-run";
-  const port = dry ? await freePort() : SCRATCH_PORT;
-  const relayPort = await freePort();
+  const free = fixedPorts ?? await freePorts("port", "relayPort");
+  const port = dry ? free.port : SCRATCH_PORT;
+  const { relayPort } = free;
   if (port === relayPort || relayPort === SCRATCH_PORT || (dry && port === SCRATCH_PORT) ||
       !await portFree(port) || !await portFree(relayPort)) { ledger.fail("busy_port"); return; }
   const address = `${HOST}:${port}`;
-  const store = args.modelStore;
-  if (!dry && (process.platform !== "darwin" || store === undefined || !await permittedStore(store))) { ledger.fail("setup_failed"); return; }
+  const { modelStore: store, binary } = args.live ?? {};
+  if (!dry && (process.platform !== "darwin" || store === undefined || binary === undefined || !await permittedStore(store))) { ledger.fail("setup_failed"); return; }
   const home = join(scratch, "home");
   const clientHome = join(scratch, "client-home");
   const clientConfig = join(clientHome, "config");
@@ -249,8 +253,8 @@ async function exercise(args: Args, scratch: string, report: Report, ledger: Led
   const env = await dryConfigEnv(scratch, home, scratch);
   delete env["TMPDIR"];
   const real = liveOllamaDeps({ env, home });
-  const install = () => detectOllamaInstall(address, real.binaryFs);
-  if (!dry && !install().ok) { ledger.fail("setup_failed"); return; }
+  // The relay looks for an installed app before its start. Its launcher then gets the exact binary.
+  if (!dry && !detectOllamaInstall(address, real.binaryFs).ok) { ledger.fail("setup_failed"); return; }
   const before = dry ? undefined : await listenerPids(11434);
   if (!dry && before === undefined) { ledger.fail("listener_unproven"); return; }
   type Tracked = ReturnType<typeof trackChild> & { readonly log?: () => string };
@@ -258,23 +262,25 @@ async function exercise(args: Args, scratch: string, report: Report, ledger: Led
   const fake = dry ? fakeOllama(fixtureName, fault) : undefined;
   const log = () => fake?.log() ?? child?.log?.() ?? "";
   type Spawn = typeof real.spawn;
-  const guarded = (launch: (...args: Parameters<Spawn>) => Promise<Tracked | undefined>): Spawn => async (plan, context) => {
-    if (dry || store === undefined || child !== undefined || context.signal.aborted || ledger.signal.aborted || !context.allowed() ||
+  type Launch = (plan: OllamaLaunchPlan, context: Parameters<Spawn>[1], spawnPinned: ChildSpawn, store: string) => Promise<Tracked | undefined>;
+  const guarded = (launch: Launch): Spawn => async (_plan, context) => {
+    if (dry || store === undefined || binary === undefined || child !== undefined || context.signal.aborted || ledger.signal.aborted || !context.allowed() ||
         context.address.host !== HOST || context.address.port !== port || report.starts.length >= 2 || !await permittedStore(store) ||
         !await portFree(port) || context.signal.aborted || ledger.signal.aborted || !context.allowed()) return err("start_failed");
-    const launched = await launch(plan, context);
+    const spawnPinned = pinnedSpawn(binary, real.binaryFs, () => ledger.fail("binary_refused"));
+    const launched = await launch(pinnedPlan(binary), context, spawnPinned, store).catch(() => undefined);
     const started = await launched?.seen;
     if (launched === undefined || started === undefined) return err("start_failed");
     child = { ...launched, ...started };
     report.starts.push(started);
     return ok(undefined);
   };
-  const spawn = guarded(async plan => store === undefined ? undefined : startChild(plan, home, store));
-  // The relay uses its own launcher. This script only records the child.
-  const relaySpawn = guarded(async (plan, context) => {
+  const spawn = guarded(async (plan, _context, spawnPinned, models) => startChild(plan, home, models, spawnPinned));
+  // The relay uses its own launcher. This script gives it the exact binary and records the child.
+  const relaySpawn = guarded(async (plan, context, spawnPinned, models) => {
     let tracked: Tracked | undefined;
-    const product = liveOllamaDeps({ env: { ...env, OLLAMA_MODELS: store }, home, childSpawn: (file, argv, options) => {
-      const started = spawnProcess(file, argv, options);
+    const product = liveOllamaDeps({ env: { ...env, OLLAMA_MODELS: models }, home, childSpawn: (file, argv, options) => {
+      const started = spawnPinned(file, argv, options);
       tracked = trackChild(started);
       return started;
     } });
@@ -327,8 +333,8 @@ async function exercise(args: Args, scratch: string, report: Report, ledger: Led
     const { budget } = ledger.begin();
     if (fake) {
       if (!(await listenServer(fake.server, port, HOST)).ok) { ledger.fail("busy_port"); return; }
-    } else {
-      const start = createOllamaStart(real, install, spawn, context => wire(address, context, async conn => {
+    } else if (binary === undefined) { ledger.fail("setup_failed"); return; } else {
+      const start = createOllamaStart(real, () => ok(pinnedPlan(binary)), spawn, context => wire(address, context, async conn => {
         const version = await conn.readVersion();
         return version.ok && version.value.status === 200 ? ok(version.value.text) : version.ok ? err({ code: "bad_reply" as const }) : version;
       }));
@@ -514,7 +520,7 @@ async function exercise(args: Args, scratch: string, report: Report, ledger: Led
   }
 }
 
-export async function runCheck(args: Args, options: { fakeFault?: FakeFault; out?: (line: string) => void } = {}): Promise<Report | undefined> {
+export async function runCheck(args: Args, options: { fakeFault?: FakeFault; ports?: Ports; out?: (line: string) => void } = {}): Promise<Report | undefined> {
   const out = options.out ?? (() => {});
   const refuse = (code: string) => { out(JSON.stringify({ success: false, code })); return undefined; };
   if (!await privateFolder(args.evidenceRoot)) return refuse("evidence_root_invalid");
@@ -526,7 +532,7 @@ export async function runCheck(args: Args, options: { fakeFault?: FakeFault; out
   const start = performance.now();
   try {
     const scratch = await mkdtemp(join(await realpath(tmpdir()), "ollama-"));
-    await exercise(args, scratch, report, ledger, options.fakeFault).finally(() => rm(scratch, { recursive: true, force: true }));
+    await exercise(args, scratch, report, ledger, options.fakeFault, options.ports).finally(() => rm(scratch, { recursive: true, force: true }));
   } catch { ledger.fail("setup_failed"); }
   finally { for (const signal of SIGNALS) process.off(signal, signalled); }
   if (!ledger.failure && ledger.signal.aborted) ledger.fail("interrupted");
@@ -544,15 +550,18 @@ export async function runCheck(args: Args, options: { fakeFault?: FakeFault; out
   } catch { return refuse("evidence_write_failed"); }
 }
 
+const LIVE_OPTIONS = ["--model-store", "--ollama-binary", "--ollama-sha256"] as const;
+
 export const main = (args: readonly string[], io: Omit<MainIO, "run"> & { run(args: Args): Promise<boolean> }): Promise<number> => {
-  const at = args.indexOf("--model-store");
-  const modelStore = at < 0 ? undefined : args[at + 1];
-  const flags = args.filter((_, i) => at < 0 || (i !== at && i !== at + 1));
+  const at = LIVE_OPTIONS.map(name => args.indexOf(name));
+  const [modelStore, path, sha256] = at.map(index => index < 0 ? undefined : args[index + 1]);
+  const flags = args.filter((_, i) => !at.some(index => index >= 0 && (i === index || i === index + 1)));
   const live = flags.includes("--live");
-  if ((live && (modelStore === undefined || !parseArguments(["--live", "--evidence-root", modelStore]))) ||
-      (!live && at >= 0)) return gatedMain([], io, LIVE_PHRASE);
+  const binary = pinnedBinary(path, sha256);
+  const inputs = modelStore !== undefined && plainAbsolute(modelStore) && binary !== undefined ? { modelStore, binary } : undefined;
+  if (live ? inputs === undefined : at.some(index => index >= 0)) return gatedMain([], io, LIVE_PHRASE);
   const normalized = !live && !flags.includes("--dry-run") ? ["--dry-run", ...flags] : flags;
-  return gatedMain(normalized, { ...io, run: parsed => io.run({ ...parsed, ...(modelStore === undefined ? {} : { modelStore }) }) }, LIVE_PHRASE);
+  return gatedMain(normalized, { ...io, run: parsed => io.run({ ...parsed, ...(inputs === undefined ? {} : { live: inputs }) }) }, LIVE_PHRASE);
 };
 
 if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {

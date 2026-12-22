@@ -1,4 +1,4 @@
-import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { execFile, type ChildProcess } from "node:child_process";
 import { connect, createServer, Socket } from "node:net";
 import { request } from "node:http";
 import { stat, realpath } from "node:fs/promises";
@@ -17,6 +17,7 @@ import { OLLAMA_LINE_BYTES, OLLAMA_REPLY_BYTES, validateOllamaChunk } from "../.
 import type { OllamaLaunchPlan } from "../../src/ollama-install.js";
 import { err, ok } from "../../src/result.js";
 import { blocksOf, objectFromJson, privateFolder, readCapped, readRequestBody } from "./live-check-shared.js";
+import type { ChildSpawn } from "./ollama-live-binary.js";
 
 export const MODEL = "gemma4:latest";
 export const SCRATCH_PORT = 11500;
@@ -30,7 +31,7 @@ export const REQUEST_BYTES = 512 * 1024;
 export const MESSAGES = "/v1/messages";
 export const COUNT = `${MESSAGES}/count_tokens`;
 export const FAILURES = ["address_refused", "path_refused", "case_cap", "anthropic_send", "body_keys", "invalid_chunk",
-  "listener_unproven", "busy_port", "setup_failed", "interrupted", "case_failed"] as const;
+  "listener_unproven", "busy_port", "binary_refused", "setup_failed", "interrupted", "case_failed"] as const;
 type Failure = typeof FAILURES[number];
 type Call = "relay" | "chats" | "tools";
 
@@ -307,14 +308,14 @@ export async function stopOwned(child: OwnedStart | undefined, listeners: readon
   return child === undefined || await child.stop();
 }
 
-export function startChild(plan: OllamaLaunchPlan, home: string, store: string) {
+export function startChild(plan: OllamaLaunchPlan, home: string, store: string, spawn: ChildSpawn) {
   if (plan.launcher !== "server") return undefined;
   const child = spawn(plan.command, [...plan.args], { cwd: home, env: { HOME: home, LANG: "C", OLLAMA_MODELS: store,
-    OLLAMA_HOST: `${HOST}:${SCRATCH_PORT}`, OLLAMA_NUM_PARALLEL: "1", OLLAMA_NO_CLOUD: "1", OLLAMA_DEBUG: "1" },
+    OLLAMA_HOST: `${HOST}:${SCRATCH_PORT}`, OLLAMA_NUM_PARALLEL: "1", OLLAMA_DEBUG: "1" },
     shell: false, stdio: ["ignore", "pipe", "pipe"] });
   let log = "";
   const collect = (chunk: Buffer) => { log = (log + chunk.toString()).slice(-128 * 1024); };
-  child.stdout.on("data", collect); child.stderr.on("data", collect);
+  child.stdout?.on("data", collect); child.stderr?.on("data", collect);
   return { ...trackChild(child), log: () => log };
 }
 

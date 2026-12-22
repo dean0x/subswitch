@@ -16,7 +16,7 @@ import { probeHeaders } from "./credentials.js";
 import { captureLimit } from "./fallback-limit-capture.js";
 import { limitInjector, upstreamBudget, UPSTREAM_CAP, type SyntheticStatus } from "./fallback-limit-injector.js";
 import { AGENT_NAME, clientArgs, clientEnv, namedAgents, NAMED_SOURCE, HAIKU } from "./fallback-client.js";
-import { anthropicStub, askLine, close, confirmLive, freePort, objectFromJson, ownText, parseArguments, prepareClientFolder,
+import { anthropicStub, askLine, close, confirmLive, freePorts, objectFromJson, ownText, parseArguments, prepareClientFolder,
   privateFolder, readRequestBody, turnsOf, userTextWithinLimit, type GateIO, type LiveArguments } from "./live-check-shared.js";
 import { nativeProcess } from "./native-process.js";
 
@@ -403,9 +403,7 @@ async function exercise(args: LiveArguments, scratch: string, plan: CasePlan, fa
   const transcript = new Transcript(folder, plan, facts);
   const take = upstreamBudget();
   const proof = randomUUID();
-  const injectorPort = await freePort();
-  const port = await freePort();
-  const relayPort = await freePort();
+  const { injectorPort, port, relayPort } = await freePorts("injectorPort", "port", "relayPort");
   if (new Set([injectorPort, relayPort, port, DEFAULT_PORT]).size !== 4) return stop("ports");
   const configPath = join(scratch, "relay.json");
   await writeFile(configPath, JSON.stringify({ port: relayPort, anthropic: { baseUrl: loopback(injectorPort) },
