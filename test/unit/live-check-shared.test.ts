@@ -133,6 +133,13 @@ it("accepts only the exact result as a string or a text block", () => {
   assert.deepEqual(shared.checkToolResults(body(), expected), { ok: true, value: false });
   assert.deepEqual(shared.checkToolResults(body(result(expected)), expected), { ok: true, value: true });
   assert.deepEqual(shared.checkToolResults(body(result([{ type: "text", text: expected }])), expected), { ok: true, value: true });
+  const note = (text: string) => `\n\n<system-reminder>\n${text}\n</system-reminder>`;
+  const left = note("<total_tokens>14999978 tokens left</total_tokens>");
+  assert.deepEqual(shared.checkToolResults(body(result(expected + left)), expected), { ok: true, value: true });
+  for (const text of [left, left + expected, `changed${expected}${left}`, expected + left + left, `${expected}${left}more`, expected + note("other text"),
+    expected + note("<total_tokens>many tokens left</total_tokens>")]) {
+    assert.deepEqual(shared.checkToolResults(body(result(text)), expected), { ok: false, error: "broken_cap" }, text);
+  }
 });
 
 for (const [name, input] of [

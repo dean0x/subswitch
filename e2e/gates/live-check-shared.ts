@@ -131,6 +131,9 @@ const TextResult = z.strictObject({ type: z.literal("text"), text: z.string(), c
 const ToolResult = z.strictObject({ type: z.literal("tool_result"), tool_use_id: z.string().regex(/^[\w-]+$/),
   content: z.union([z.string(), z.tuple([TextResult])]), is_error: z.literal(false).optional(), cache_control: CacheControl.optional() });
 
+/** Claude Code 2.1.355 can add this one note at the end of a tool result. */
+const TOKENS_LEFT = /\n\n<system-reminder>\n<total_tokens>\d{1,12} tokens left<\/total_tokens>\n<\/system-reminder>$/;
+
 /** Check all tool results, not just the first result or the most recent turn. */
 export function checkToolResults(body: Record<string, unknown>, expected: string | undefined): Result<boolean, "broken_cap"> {
   const messages = body["messages"];
@@ -148,7 +151,7 @@ export function checkToolResults(body: Record<string, unknown>, expected: string
       const parsed = ToolResult.safeParse(block);
       if (!parsed.success) return err("broken_cap");
       const value = parsed.data.content;
-      if ((typeof value === "string" ? value : value[0].text) !== expected) return err("broken_cap");
+      if ((typeof value === "string" ? value : value[0].text).replace(TOKENS_LEFT, "") !== expected) return err("broken_cap");
       found = true;
     }
   }

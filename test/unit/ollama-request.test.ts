@@ -169,6 +169,73 @@ it("keeps default tools for absent and auto choices, strict false and parallel f
   }
 });
 
+const system = (content: unknown) => ({ role: "system", content });
+const placeholder = { name: "DeferredToolPlaceholder", description: "deferred", input_schema: { type: "object" }, defer_loading: true };
+const reminder = (value: string) => ({ role: "user", content: `<system-reminder>\n${value}\n</system-reminder>` });
+
+it("keeps each system message at its place in the history as a reminder", () => {
+  const { messages } = chat({ system: "first", messages: [user("question"), system([text("one"), text("two")]), assistant([call()]),
+    user([result()]), system("three"), assistant("answer"), user("next")] }).body;
+  assert.deepEqual(messages, [
+    { role: "system", content: "first" }, { role: "user", content: "question" }, reminder("one\n\ntwo"),
+    { role: "assistant", content: "", tool_calls: [{ id: "call_a", function: { name: "Lookup", arguments: {} } }] },
+    { role: "tool", tool_name: "Lookup", tool_call_id: "call_a", content: "result" }, reminder("three"),
+    { role: "assistant", content: "answer" }, { role: "user", content: "next" },
+  ]);
+});
+
+it("gives the same history for a system message with a string or one text block, and leaves out an empty one", () => {
+  const history = (...middle: unknown[]) => chat({ messages: [user("question"), ...middle] }).body.messages;
+  assert.deepEqual(history(system("one")), history(system([text("one")])));
+  for (const content of ["", [], [text("")]]) assert.deepEqual(history(system(content)), history());
+});
+
+it("does not offer the deferred placeholder of Claude Code", () => {
+  assert.deepEqual(chat({ tools: [placeholder, tool], max_tokens: 50 }).body, chat({ tools: [tool], max_tokens: 50 }).body);
+  assert.deepEqual(chat({ tools: [placeholder], max_tokens: 50 }).body, chat({ max_tokens: 50 }).body);
+  assert.deepEqual(chat({ tools: [{ ...placeholder, defer_loading: false }] }).body.tools?.map((row) => row.function.name), [placeholder.name]);
+});
+
+const reference = (tool_name: string) => ({ type: "tool_reference", tool_name });
+const search = { name: "ToolSearch", input_schema: { type: "object" } };
+const deferred = { name: "Fetch", description: "fetch", input_schema: { type: "object", properties: { url: { type: "string" } } }, defer_loading: true };
+const names = (overrides: Record<string, unknown>) => chat(overrides).body.tools?.map((row) => row.function.name);
+
+it("offers a deferred tool with its schema only after a tool search found it", () => {
+  const tools = [search, deferred, { ...deferred, name: "Other" }, placeholder];
+  const before = [user("question"), assistant([call("call_s", "ToolSearch", { query: "select:Fetch" })])];
+  const found = [...before, user([result("call_s", [reference("Fetch")])])];
+  assert.deepEqual(names({ tools }), ["ToolSearch"]);
+  const { body } = chat({ tools, messages: found });
+  assert.deepEqual(body.tools, [{ type: "function", function: { name: "ToolSearch", parameters: search.input_schema } },
+    { type: "function", function: { name: "Fetch", description: "fetch", parameters: deferred.input_schema } }]);
+  assert.deepEqual(body.messages.at(-1), { role: "tool", tool_name: "ToolSearch", tool_call_id: "call_s", content: "Tool found: Fetch" });
+  const used = [...found, assistant([call("call_f", "Fetch", { url: "x" })]), user([result("call_f", "page")]), assistant("answer"), user("next")];
+  assert.deepEqual(names({ tools, messages: used }), ["ToolSearch", "Fetch"]);
+  // A text that names the tool is not a search result.
+  assert.deepEqual(names({ tools, messages: [...before, user([result("call_s", "Tool found: Fetch")])] }), ["ToolSearch"]);
+  // A compact removes the search result from the history. The model can search again.
+  assert.deepEqual(names({ tools, messages: [user("summary"), assistant("ok"), user("next")] }), ["ToolSearch"]);
+});
+
+it("names each found tool in the tool result", () => {
+  const content = [text("two tools"), reference("Fetch"), reference("Other")];
+  const { body } = chat({ messages: [user("question"), assistant([call()]), user([result("call_a", content)])] });
+  assert.equal(body.messages.at(-1)?.content, "two tools\n\nTool found: Fetch\n\nTool found: Other");
+});
+
+for (const display of ["updates", "omitted"]) {
+  it(`accepts the thinking display ${display} and sends nothing of it to Ollama`, () => {
+    for (const thinking of [{ type: "adaptive" }, { type: "enabled", budget_tokens: 20 }]) {
+      const [plain, shown] = [thinking, { ...thinking, display }].map((row) => value(parse({ thinking: row })));
+      assert.ok(plain && shown);
+      assert.deepEqual(shown.events, plain.events);
+      const body = (request: typeof plain) => value(buildOllamaChat({ ...request, inputTokens: 10 }, evidence, { vision: false, thinking: true })).body;
+      assert.deepEqual(body(shown), body(plain));
+    }
+  });
+}
+
 it("adds only the fixed event codes for ignored budget, effort and context fields", () => {
   const request = value(parse({ max_tokens: 50, thinking: { type: "enabled", budget_tokens: 20 },
     output_config: { effort: "high" }, context_management: { edits: [] }, metadata: { user_id: "private" } }));
@@ -257,7 +324,13 @@ const refusalCases: ReadonlyArray<readonly [string, Record<string, unknown>, Par
   ["a differently cased top-level key", { Model: "other" }, "field_unsupported"],
   ["an unknown top-level field", { service_tier: "auto" }, "field_unsupported"],
   ["a client header in the body", { "anthropic-beta": "flag" }, "field_unsupported"],
-  ["a system role in history", { messages: [{ role: "system", content: "text" }] }, "request_invalid"],
+  ["only system messages", { messages: [system("text")] }, "request_invalid"],
+  ["a non-text block in a system message", { messages: [user("question"), system([image()])] }, "content_unsupported"],
+  ["a tool result in a system message", { messages: [user("question"), assistant([call()]), system([result()])] }, "request_invalid"],
+  ["a system message between a call and its result", { messages: [assistant([call()]), system("text"), user([result()])] }, "request_invalid"],
+  ["another message role", { messages: [user("question"), { role: "developer", content: "text" }] }, "request_invalid"],
+  ["an unknown key on the deferred placeholder", { tools: [{ ...placeholder, extra: true }] }, "field_unsupported"],
+  ["a deferred placeholder with no schema object", { tools: [{ ...placeholder, input_schema: [] }] }, "request_invalid"],
   ["non-array messages", { messages: "text" }, "request_invalid"],
   ["non-string and non-array message content", { messages: [user({ type: "text" })] }, "request_invalid"],
   ["a non-boolean client stream mode", { stream: 1 }, "request_invalid"],
@@ -283,7 +356,7 @@ const refusalCases: ReadonlyArray<readonly [string, Record<string, unknown>, Par
   ["an assistant image with no native carrier", { messages: [assistant([image()])] }, "content_unsupported"],
   ["a server tool", { tools: [{ type: "web_search_20250305", name: "web_search", max_uses: 1 }] }, "tool_unsupported"],
   ["another typed tool", { tools: [{ ...tool, type: "other" }] }, "tool_unsupported"],
-  ["a deferred tool", { tools: [{ ...tool, defer_loading: true }] }, "tool_unsupported"],
+  ["a deferred server tool", { tools: [{ ...tool, type: "web_search_20250305", defer_loading: true }] }, "tool_unsupported"],
   ["a strict tool", { tools: [{ ...tool, strict: true }] }, "field_unsupported"],
   ["an unknown tool key", { tools: [{ ...tool, Name: "other" }] }, "field_unsupported"],
   ["an array schema", { tools: [{ ...tool, input_schema: [] }] }, "request_invalid"],
@@ -295,6 +368,8 @@ const refusalCases: ReadonlyArray<readonly [string, Record<string, unknown>, Par
   ["a parallel-tool constraint", { tool_choice: { type: "auto", disable_parallel_tool_use: true } }, "field_unsupported"],
   ["an unknown thinking type", { thinking: { type: "other" } }, "field_unsupported"],
   ["an unknown thinking key", { thinking: { type: "enabled", extra: true } }, "field_unsupported"],
+  ["an unknown thinking display", { thinking: { type: "adaptive", display: "summarized" } }, "field_unsupported"],
+  ["a non-string thinking display", { thinking: { type: "adaptive", display: true } }, "field_unsupported"],
   ["an unknown output config key", { output_config: { format: { type: "json_schema" } } }, "field_unsupported"],
   ["duplicate call ids", { messages: [assistant([call(), call()]), user([result()])] }, "request_invalid"],
   ["an invalid call id", { messages: [assistant([call("bad id")]), user([result("bad id")])] }, "request_invalid"],
@@ -306,6 +381,9 @@ const refusalCases: ReadonlyArray<readonly [string, Record<string, unknown>, Par
   ["a tool argument above 1 MiB", { messages: [assistant([call("call_a", "Lookup", { value: "é".repeat(MIB / 2) })]), user([result()])] }, "request_invalid"],
   ["a non-string and non-array result", { messages: historyWith(result("call_a", 1)) }, "request_invalid"],
   ["an unknown result content item", { messages: historyWith(result("call_a", [unsupportedBlock])) }, "content_unsupported"],
+  ["a tool reference with an invalid name", { messages: historyWith(result("call_a", [reference("bad name")])) }, "request_invalid"],
+  ["a tool reference with no name", { messages: historyWith(result("call_a", [{ type: "tool_reference" }])) }, "request_invalid"],
+  ["a tool reference outside a result", { messages: [user([reference("Lookup")])] }, "content_unsupported"],
   ["a non-string result text", { messages: historyWith(result("call_a", [{ type: "text", text: 1 }])) }, "request_invalid"],
   ["a malformed result error flag", { messages: historyWith({ ...result(), is_error: "true" }) }, "request_invalid"],
   ["tool results after user text", { messages: [assistant([call()]), user([text("before"), result()])] }, "content_unsupported"],

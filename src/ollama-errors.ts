@@ -134,7 +134,7 @@ export const OLLAMA_ERRORS = {
   },
   tool_unsupported: {
     status: 400, type: "invalid_request_error", event: OLLAMA_EVENTS.requestRejected,
-    text: "The Ollama route does not run server tools or deferred tools.",
+    text: "The Ollama route does not run server tools.",
     hint: "Turn off the server tool, or route this agent to another provider.",
   },
   field_unsupported: {

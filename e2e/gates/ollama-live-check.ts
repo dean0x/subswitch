@@ -22,11 +22,11 @@ import { ollamaChatChunk, ollamaChatChunkWithOptionalKeys, ollamaShowReply } fro
 import { answerAccepted, answerFit, anthropicStub, askLine, blocksOf, checkToolResults, claudeClientEnv, claudePrintArgs,
   close, createReadFixture, dryConfigEnv, freePorts, gatedMain, objectFromJson, prepareClientFolder, privateFolder,
   plainAbsolute, readRequestBody, textOf, type LiveArguments, type MainIO } from "./live-check-shared.js";
-import { nativeProcess } from "./native-process.js";
+import { nativeProcess, type NativeProcessResult } from "./native-process.js";
 import { pinnedBinary, pinnedPlan, pinnedSpawn, type ChildSpawn, type PinnedBinary } from "./ollama-live-binary.js";
-import { allowedAddress, BodyFacts, CALLS, captureBody, CASE_MS, clientProfile, COUNT, createLedger, directChat, FAILURES, gatedConnection,
-  getLocal, HOST, listenerPids, MESSAGES, MODEL, ollamaErrorCode, permittedStore, portFree, readShow, readTags, REQUEST_BYTES,
-  RUN_MS, SCRATCH_PORT, startChild, stopOwned, TOKENS, TOOL_TOKENS, trackChild, type Ledger } from "./ollama-live-safety.js";
+import { allowedAddress, BodyFacts, CALLS, captureBody, CASE_MS, clientProfile, compactionOf, COUNT, createLedger, directChat, FAILURES, gatedConnection,
+  getLocal, HOST, listenerPids, LONG_TOKENS, MESSAGES, MODEL, ollamaErrorCode, OVERFLOW, permittedStore, portFree, readShow, readTags, REQUEST_BYTES,
+  RUN_MS, SCRATCH_PORT, startChild, stopOwned, TOKENS, trackChild, type CaseLimits, type Ledger } from "./ollama-live-safety.js";
 
 const REPO = fileURLToPath(new URL("../../", import.meta.url));
 const SMALL = "claude-haiku-4-5-20251001";
@@ -34,12 +34,16 @@ const QUALIFIED = `ollama:${MODEL}`;
 const MIN_CONTEXT = 32_768;
 const IO_LIMIT = 1024 * 1024;
 const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
-export const LIVE_PHRASE = "start the Ollama live check: 6 requests, chats and tools per case, 1024 tokens or 4096 for tools, 300 seconds per case, 45 minutes total, zero retries, zero Anthropic sends";
+export const LIVE_PHRASE = "start the Ollama live check: 6 requests, chats and tools per case, 8 requests for overflow, 1024 tokens or 4096 for tools and overflow, 300 seconds per case or 1500 for overflow, 45 minutes total, zero retries, zero Anthropic sends";
 /** Only the live mode has these values. */
 interface LiveInputs { readonly modelStore: string; readonly binary: PinnedBinary }
 type Args = LiveArguments & { readonly live?: LiveInputs };
 interface Ports { readonly port: number; readonly relayPort: number }
 type FakeFault = "anthropic" | "unknown_key" | "tool_cap";
+/** Only a dry run can use a simulated client. Its requests go through the same caps as the requests of the real client. */
+type FakeClient = (start: { readonly argv: readonly string[]; readonly tokens: number; readonly timeoutMs: number;
+  send(body: object): Promise<{ readonly status: number }> }) => Promise<NativeProcessResult>;
+interface Fakes { readonly fakeFault?: FakeFault; readonly fakeClient?: FakeClient; readonly ports?: Ports }
 const Results = z.enum(["passed", "failed", "not_covered", "unproven"]);
 const number = z.number().nonnegative();
 const Case = z.strictObject({ name: z.enum(["tool", "stream", "client", "cancel", "overflow", "second_model", "reload", "reuse", "reports", "stop"]),
@@ -115,7 +119,8 @@ function startAdmission(socket: string, ledger: Ledger, auth: string, fixture: s
   let toolEstimate = 0;
   let readResult = false;
   const handler = async (req: IncomingMessage, res: ServerResponse) => {
-    if (req.method !== "POST" || req.headers.authorization !== `Bearer ${auth}` || (req.url !== MESSAGES && req.url !== COUNT)) {
+    const path = req.url?.split("?", 1)[0];
+    if (req.method !== "POST" || req.headers.authorization !== `Bearer ${auth}` || (path !== MESSAGES && path !== COUNT)) {
       routingFailure(res); return;
     }
     const retry = req.headers["x-stainless-retry-count"];
@@ -126,7 +131,7 @@ function startAdmission(socket: string, ledger: Ledger, auth: string, fixture: s
     const bytes = await readRequestBody(req, REQUEST_BYTES).finally(() => clearTimeout(timer));
     const body = json(bytes);
     if (bytes === undefined || body === undefined) { ledger.fail("case_cap"); routingFailure(res); return; }
-    const tokens = req.url === COUNT ? 0 : body["max_tokens"];
+    const tokens = path === COUNT ? 0 : body["max_tokens"];
     if (typeof tokens !== "number" || !Number.isSafeInteger(tokens) || tokens < 0 || tokens > ledger.tokens) {
       ledger.fail("case_cap"); routingFailure(res); return;
     }
@@ -146,7 +151,7 @@ function startAdmission(socket: string, ledger: Ledger, auth: string, fixture: s
         ledger.fail("case_failed"); routingFailure(res); return;
       }
     }
-    const upstream = await post(socket, req.url === COUNT ? COUNT : MESSAGES, bytes, budget.signal, auth);
+    const upstream = await post(socket, path, bytes, budget.signal, auth);
     res.once("close", () => upstream.destroy());
     upstream.once("error", () => res.destroy());
     if (res.destroyed) { upstream.destroy(); return; }
@@ -159,7 +164,8 @@ function startAdmission(socket: string, ledger: Ledger, auth: string, fixture: s
 async function relayPost(port: number, auth: string, budget: OllamaHttpBudget, body: unknown, cancel = false) {
   const start = performance.now();
   const cancelSend = new AbortController();
-  const reply = await post(port, MESSAGES, Buffer.from(JSON.stringify(body)), AbortSignal.any([budget.signal, cancelSend.signal]), auth);
+  // Claude Code sends this query.
+  const reply = await post(port, `${MESSAGES}?beta=true`, Buffer.from(JSON.stringify(body)), AbortSignal.any([budget.signal, cancelSend.signal]), auth);
   let first: number | undefined;
   const status = reply.statusCode ?? 0;
   const bytes = await new Promise<Buffer | undefined>(resolve => {
@@ -232,7 +238,8 @@ const toolUsed = (body: Record<string, unknown> | undefined, name: string) => (b
   .find(block => block["type"] === "tool_use" && block["name"] === name && typeof block["id"] === "string");
 const loadRow = (rows: Awaited<ReturnType<typeof getLocal>>, name: string, digest: string) => rows?.find(row => row.name === name && row.digest === digest);
 
-async function exercise(args: Args, scratch: string, report: Report, ledger: Ledger, fault?: FakeFault, fixedPorts?: Ports) {
+async function exercise(args: Args, scratch: string, report: Report, ledger: Ledger,
+  { fakeFault: fault, fakeClient, ports: fixedPorts }: Fakes) {
   const dry = args.mode === "dry-run";
   const free = fixedPorts ?? await freePorts("port", "relayPort");
   const port = dry ? free.port : SCRATCH_PORT;
@@ -307,7 +314,7 @@ async function exercise(args: Args, scratch: string, report: Report, ledger: Led
     return portFree(port);
   };
   const config = loadConfig({ env: {}, homeDir: home, cwd: scratch, globalConfigPath: false, configPath: join(scratch, "relay.json"),
-    readFile: () => JSON.stringify({ port: relayPort, providers: { ollama: { enabled: true, address, requestTimeoutMs: CASE_MS },
+    readFile: () => JSON.stringify({ port: relayPort, providers: { ollama: { enabled: true, address, requestTimeoutMs: OVERFLOW.ms },
       zai: { enabled: false }, cursor: { enabled: false }, kimi: { enabled: false } },
       codexIngress: { enabled: false }, modelRedirects: { [SMALL]: { target: QUALIFIED, enabled: true } } }) });
   if (!config.ok) { ledger.fail("setup_failed"); return; }
@@ -321,10 +328,10 @@ async function exercise(args: Args, scratch: string, report: Report, ledger: Led
   const socket = join(scratch, "relay.sock");
   const admission = startAdmission(socket, ledger, auth, fixture.readOutput, report);
   const through = (budget: OllamaHttpBudget, body: unknown, cancel = false) => relayPost(relayPort, auth, budget, body, cancel);
-  const run = async (name: z.infer<typeof Case>["name"], task: (budget: OllamaHttpBudget) => Promise<Facts>, tool = false) => {
+  const run = async (name: z.infer<typeof Case>["name"], task: (budget: OllamaHttpBudget) => Promise<Facts>, limits: CaseLimits = {}) => {
     if (ledger.signal.aborted) return;
     const start = performance.now();
-    const { budget, counts } = ledger.begin(tool);
+    const { budget, counts } = ledger.begin(limits);
     const facts = await task(budget).catch((): Facts => ({ result: "failed" }));
     if (budget.signal.aborted && !ledger.signal.aborted) ledger.fail("case_cap");
     report.cases.push({ name, ms: elapsed(start), ...counts, ...facts, result: ledger.signal.aborted ? "failed" : facts.result });
@@ -414,18 +421,25 @@ async function exercise(args: Args, scratch: string, report: Report, ledger: Led
       const next = await through(b, { ...body, messages: history });
       const last = await through(b, { ...body, messages: [...history, { role: "assistant", content: next.body?.["content"] }, user("Repeat the name.")] });
       return { result: verdict(textFit(next.body, fixtureName) && textFit(last.body, fixtureName)) };
-    }, true);
-    const client = async (b: OllamaHttpBudget, overflow: boolean) => {
-      if (dry) return undefined;
-      const argv = claudePrintArgs({ tools: overflow ? "" : "Read", allowedTools: overflow ? "" : "Read(./package.json)", model: SMALL });
-      if (overflow) argv.splice(argv.length - 1, 1, "stream-json", "--verbose");
-      argv.push("--session-id", randomUUID(), "--max-turns", overflow ? "4" : "3", "--", overflow ?
-        `${" word".repeat(20_000)}\nSummarize the words.` : "Use Read on ./package.json. Return the name from the file.");
+    }, { tokens: LONG_TOKENS });
+    const client = async (b: OllamaHttpBudget, argv: readonly string[], tokens: number, timeoutMs: number) => {
+      if (dry) return fakeClient?.({ argv, tokens, timeoutMs, send: body => through(b, { model: SMALL, ...body }) });
       return nativeProcess("/usr/bin/sandbox-exec", ["-p", clientProfile(relayPort, homedir()), "/usr/bin/env", "claude", ...argv], { cwd: folder.value,
-        env: { PATH: env["PATH"], HOME: clientHome, CLAUDE_CONFIG_DIR: clientConfig, ...claudeClientEnv(overflow ? TOKENS : TOOL_TOKENS),
+        env: { PATH: env["PATH"], HOME: clientHome, CLAUDE_CONFIG_DIR: clientConfig, ...claudeClientEnv(tokens),
           ANTHROPIC_BASE_URL: `http://${HOST}:${relayPort}`, ANTHROPIC_AUTH_TOKEN: auth, ANTHROPIC_DEFAULT_HAIKU_MODEL: SMALL,
-          CLAUDE_CODE_MAX_RETRIES: "0", ...(overflow ? { CLAUDE_CODE_AUTO_COMPACT_WINDOW: "8192" } : {}) },
-        signal: b.signal, timeoutMs: CASE_MS, maxBytes: IO_LIMIT });
+          CLAUDE_CODE_MAX_RETRIES: "0" },
+        signal: b.signal, timeoutMs, maxBytes: IO_LIMIT });
+    };
+    const readClient = (b: OllamaHttpBudget) => client(b, [...claudePrintArgs({ tools: "Read", allowedTools: "Read(./package.json)", model: SMALL }),
+      "--session-id", randomUUID(), "--max-turns", "3", "--", "Use Read on ./package.json. Return the name from the file."], LONG_TOKENS, CASE_MS);
+    /** One prompt alone never compacts. So the client continues a short session with a prompt that the relay refuses. */
+    const compactClient = async (b: OllamaHttpBudget, tooLong: string) => {
+      const session = randomUUID();
+      // The session files stay in the scratch home.
+      const args = claudePrintArgs({ tools: "", allowedTools: "", model: SMALL }).filter(arg => arg !== "--no-session-persistence");
+      args.splice(args.length - 1, 1, "stream-json", "--verbose", "--max-turns", "4");
+      const first = await client(b, [...args, "--session-id", session, "--", ASK], OVERFLOW.tokens, OVERFLOW.ms);
+      return first?.code !== 0 || first.failure ? first : client(b, [...args, "--resume", session, "--", tooLong], OVERFLOW.tokens, OVERFLOW.ms);
     };
     await run("client", async b => {
       admission.capture(true);
@@ -433,7 +447,12 @@ async function exercise(args: Args, scratch: string, report: Report, ledger: Led
         const beforeChats = ledger.counts?.chats ?? 0;
         if (dry) {
           const model = fault === "anthropic" ? "claude-opus-4-6" : SMALL;
-          const sent = { ...message("dry probe input", model), tools: [{ type: "custom", name: "Read", input_schema: { type: "object" } }],
+          const input = message("dry probe input", model);
+          // Claude Code 2.1.355 can send each of these forms.
+          const sent = { ...input, messages: [...input.messages, { role: "system", content: "dry probe note" }],
+            thinking: { type: "enabled", budget_tokens: 1024, display: "updates" },
+            tools: [{ type: "custom", name: "Read", input_schema: { type: "object" } },
+              { name: "DeferredToolPlaceholder", input_schema: { type: "object" }, defer_loading: true }],
             ...(fault === "unknown_key" ? { new_field: true } : {}) };
           const first = await through(b, sent);
           const call = toolUsed(first.body, "Read");
@@ -445,17 +464,17 @@ async function exercise(args: Args, scratch: string, report: Report, ledger: Led
             promptTokens: typeof prompt === "number" ? prompt : undefined, toolTokensEstimate: admission.facts().toolEstimate,
             byteTokenEstimate: admission.facts().estimate };
         }
-        const child = await client(b, false);
+        const child = await readClient(b);
         const body = objectFromJson(child?.stdout);
         const usage = Object.values(object(body?.["modelUsage"])).map(value => object(value)["inputTokens"]);
         const promptTokens = usage.length > 0 && usage.every(v => typeof v === "number") ? usage.reduce<number>((sum, v) => sum + Number(v), 0) : undefined;
         const result = body?.["result"];
         const { estimate, toolEstimate, readResult } = admission.facts();
         return { result: verdict((ledger.counts?.chats ?? 0) > beforeChats && child?.code === 0 && !child.failure && readResult && typeof result === "string" &&
-          answerAccepted(answerFit(result, fixtureName)) && promptTokens !== undefined && promptTokens + TOOL_TOKENS <= MIN_CONTEXT &&
-          estimate + TOOL_TOKENS <= MIN_CONTEXT), promptTokens, toolTokensEstimate: toolEstimate, byteTokenEstimate: estimate };
+          answerAccepted(answerFit(result, fixtureName)) && promptTokens !== undefined && promptTokens + LONG_TOKENS <= MIN_CONTEXT &&
+          estimate + LONG_TOKENS <= MIN_CONTEXT), promptTokens, toolTokensEstimate: toolEstimate, byteTokenEstimate: estimate };
       } finally { admission.capture(false); }
-    }, true);
+    }, { tokens: LONG_TOKENS });
     await run("cancel", async b => {
       if (dry) return { result: "unproven" };
       const beforeLog = log();
@@ -468,15 +487,18 @@ async function exercise(args: Args, scratch: string, report: Report, ledger: Led
     const overflow = async (b: OllamaHttpBudget, row: typeof primary, fixed: number, compact: boolean): Promise<Facts> => {
       const native = await direct(b, row, { options: { num_predict: 16, num_ctx: 512 }, messages: [user(" word".repeat(2000))] });
       if (native.result === "not_covered") return { result: "not_covered", direct: "not_covered" };
-      const incoming = await through(b, message("word".repeat(fixed + 4), `ollama:${row.key.canonicalName}`));
+      const tooLong = "word".repeat(fixed + 4);
+      const incoming = await through(b, message(tooLong, `ollama:${row.key.canonicalName}`));
       const checkedRelay = incoming.status === 400 && incoming.relayCode === "prompt_too_long";
-      const child = compact && !dry ? await client(b, true) : undefined;
-      const compaction = child ? verdict(child.stdout.split("\n").some(line => objectFromJson(line)?.["subtype"] === "compact_boundary")) : "not_covered";
+      const child = compact ? await compactClient(b, tooLong) : undefined;
+      const compaction = child ? compactionOf(child.stdout) : "not_covered";
       const directResult = verdict(native.result === "failed" && native.code === "prompt_too_long");
-      return { ...classify(incoming), result: !checkedRelay || compaction === "failed" ? "failed" : directResult,
+      const failed = !checkedRelay || compaction === "failed" || directResult === "failed";
+      const settled = compaction === "unproven" ? "unproven" : "passed";
+      return { ...classify(incoming), result: failed ? "failed" : settled,
         direct: directResult, relayOverflow: verdict(checkedRelay), compaction };
     };
-    await run("overflow", b => overflow(b, primary, checked.fixed, true));
+    await run("overflow", b => overflow(b, primary, checked.fixed, true), OVERFLOW);
     await run("second_model", async b => {
       for (const row of rows) {
         if (b.signal.aborted || row.kind !== "show" || row.key.canonicalName === MODEL) continue;
@@ -505,7 +527,9 @@ async function exercise(args: Args, scratch: string, report: Report, ledger: Led
     });
     const required = dry ? ["tool", "stream", "client", "overflow", "reload", "second_model", "reuse"] :
       ["tool", "stream", "client", "cancel", "overflow", "reload", "reports", "stop"];
-    if (report.cases.some(row => row.result === "failed" || (required.includes(row.name) && row.result !== "passed"))) ledger.fail("case_failed");
+    const unmet = report.cases.filter(row => row.result === "failed" || (required.includes(row.name) && row.result !== "passed"));
+    const summaryOnly = unmet.every(row => row.result === "unproven" && row.compaction === "unproven");
+    if (unmet.length > 0) ledger.fail(summaryOnly ? "summary_incomplete" : "case_failed");
   } finally {
     if (admission.server.listening) await close(admission.server);
     if (relay.listening) await close(relay);
@@ -520,7 +544,7 @@ async function exercise(args: Args, scratch: string, report: Report, ledger: Led
   }
 }
 
-export async function runCheck(args: Args, options: { fakeFault?: FakeFault; ports?: Ports; out?: (line: string) => void } = {}): Promise<Report | undefined> {
+export async function runCheck(args: Args, options: Fakes & { out?: (line: string) => void } = {}): Promise<Report | undefined> {
   const out = options.out ?? (() => {});
   const refuse = (code: string) => { out(JSON.stringify({ success: false, code })); return undefined; };
   if (!await privateFolder(args.evidenceRoot)) return refuse("evidence_root_invalid");
@@ -532,7 +556,7 @@ export async function runCheck(args: Args, options: { fakeFault?: FakeFault; por
   const start = performance.now();
   try {
     const scratch = await mkdtemp(join(await realpath(tmpdir()), "ollama-"));
-    await exercise(args, scratch, report, ledger, options.fakeFault, options.ports).finally(() => rm(scratch, { recursive: true, force: true }));
+    await exercise(args, scratch, report, ledger, options).finally(() => rm(scratch, { recursive: true, force: true }));
   } catch { ledger.fail("setup_failed"); }
   finally { for (const signal of SIGNALS) process.off(signal, signalled); }
   if (!ledger.failure && ledger.signal.aborted) ledger.fail("interrupted");

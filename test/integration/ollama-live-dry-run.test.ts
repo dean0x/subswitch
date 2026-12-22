@@ -263,21 +263,105 @@ for (const busy of ["port", "relayPort"] as const) it(`stops the live check befo
 });
 
 it("stops before the first over-cap request or call", async () => {
-  const { createLedger } = await import(safetyPath);
-  for (const kind of ["relay", "chats", "tools"] as const) {
+  const { createLedger, LONG_TOKENS, OVERFLOW } = await import(safetyPath);
+  for (const [kind, limits, max] of [["relay", {}, 6], ["chats", {}, 6], ["tools", {}, 6],
+    ["relay", OVERFLOW, 8], ["chats", OVERFLOW, 6], ["tools", OVERFLOW, 6]] as const) {
     const ledger = createLedger(budget().signal);
-    ledger.begin();
-    const sent = Array.from({ length: 8 }, () => ledger.admit(kind, 1024)).filter(Boolean);
-    assert.equal(sent.length, 6);
+    ledger.begin(limits);
+    const sent = Array.from({ length: 10 }, () => ledger.admit(kind, 1024)).filter(Boolean);
+    assert.equal(sent.length, max);
     assert.equal(ledger.failure, "case_cap");
   }
-  for (const [tool, max] of [[false, 1024], [true, 4096]] as const) {
+  for (const [limits, max, ms] of [[{}, 1024, 300_000], [{ tokens: LONG_TOKENS }, 4096, 300_000], [OVERFLOW, 4096, 1_500_000]] as const) {
     const ledger = createLedger(budget().signal);
-    ledger.begin(tool);
+    const left = ledger.begin(limits).budget.deadline - Date.now();
+    assert.ok(left > ms - 5000 && left <= ms);
     assert.equal(ledger.admit("relay", max), true);
     assert.equal(ledger.admit("relay", max + 1), false);
     assert.equal(ledger.admit("relay", 1), false);
   }
+});
+
+// Claude Code 2.1.355 sends these events.
+const CUT = "API Error: Claude's response exceeded the 4096 output token maximum. To configure this behavior, set the CLAUDE_CODE_MAX_OUTPUT_TOKENS environment variable.";
+const status = (fields: object) => ({ type: "system", subtype: "status", status: null, ...fields });
+const cut = status({ compact_result: "failed", compact_error: CUT });
+const ended = (result: string) => ({ type: "result", subtype: "success", is_error: true, result });
+const cutEnd = ended(`Prompt is too long · automatic compaction failed: ${CUT}`);
+const boundary = { type: "system", subtype: "compact_boundary" };
+const lines = (events: readonly unknown[]) => events.map(event => JSON.stringify(event)).join("\n");
+
+it("separates a summary that did not end from a client that does not compact", async () => {
+  const { compactionOf } = await import(safetyPath);
+  const serverFault = status({ compact_result: "failed", compact_error: "API Error: 500 server_error" });
+  const rows: readonly (readonly [string, readonly unknown[]])[] = [
+    ["passed", [status({ status: "compacting" }), status({ compact_result: "success" }), boundary]],
+    ["passed", [cut, status({ compact_result: "success" }), boundary]],
+    ["unproven", [status({ status: "compacting" }), cut, cutEnd]],
+    ["unproven", [serverFault, cut, cutEnd]],
+    ["failed", [cut, serverFault, ended("Prompt is too long · automatic compaction failed: API Error: 500 server_error")]],
+    ["failed", [cut, serverFault, cutEnd]],
+    ["failed", [cut, ended("API Error: 502")]],
+    ["failed", [cut, cutEnd, ended("API Error: 502")]],
+    ["failed", [cut]],
+    ["failed", [status({ compact_result: "failed", compact_error: "too_few_groups" })]],
+    ["failed", [{ type: "result", subtype: "success", result: "compact_boundary: exceeded the 4096 output token maximum" }]],
+    ["failed", [status({ compact_result: "success" })]],
+    ["failed", []],
+  ];
+  for (const [expected, events] of rows) assert.equal(compactionOf(lines(events)), expected);
+});
+
+describe("overflow with a simulated client", () => {
+  interface Start { readonly argv: readonly string[]; readonly tokens: number; readonly timeoutMs: number; send(body: object): Promise<{ status: number }> }
+  const after = (argv: readonly string[], flag: string) => argv[argv.indexOf(flag) + 1];
+  const SHORT = { messages: [{ role: "user", content: "short" }] };
+  /** The first start sends one request. The second start sends `sends` requests, and then gives `events`. */
+  const check = async (t: TestContext, events: readonly unknown[], sends = 0) => {
+    const { runCheck } = await import(mainPath);
+    const starts: Start[] = [];
+    const replies: number[] = [];
+    const report = await runCheck({ mode: "dry-run", evidenceRoot: await evidenceRoot(t) }, { fakeClient: async (start: Start) => {
+      starts.push(start);
+      const resumed = start.argv.includes("--resume");
+      for (let sent = 0; sent < (resumed ? sends : 1); sent++) {
+        // The first request of the second start has the long prompt. The relay refuses it.
+        const body = resumed && sent < 2 ? { messages: [{ role: "user", content: start.argv.at(-1) }] } : SHORT;
+        replies.push((await start.send({ ...body, max_tokens: start.tokens })).status);
+      }
+      return { code: resumed ? 1 : 0, signal: null, stdout: resumed ? lines(events) : "", stderr: "" };
+    } });
+    return { report, starts, replies, row: report?.cases.find((item: { name: string }) => item.name === "overflow") };
+  };
+
+  it("continues one session with a prompt larger than the context, within the limits of the case", async (t) => {
+    const { report, starts, replies, row } = await check(t, [status({ compact_result: "success" }), boundary], 6);
+    assert.deepEqual({ success: report?.success, failure: report?.failure }, { success: true, failure: undefined });
+    assert.deepEqual({ result: row?.result, compaction: row?.compaction, relay: row?.relay, chats: row?.chats },
+      { result: "passed", compaction: "passed", relay: 8, chats: 6 });
+    assert.deepEqual(replies, [200, 400, 400, 200, 200, 200, 200]);
+    assert.deepEqual(starts.map(({ tokens, timeoutMs }) => ({ tokens, timeoutMs })), Array(2).fill({ tokens: 4096, timeoutMs: 1_500_000 }));
+    const [first, second] = starts;
+    assert.ok(first && second);
+    assert.equal(after(second.argv, "--resume"), after(first.argv, "--session-id"));
+    assert.ok(starts.every(({ argv }) => !argv.includes("--no-session-persistence") && after(argv, "--output-format") === "stream-json"));
+    assert.ok((second.argv.at(-1)?.length ?? 0) / 4 > 65_536);
+  });
+
+  it("stops at the ninth relay request", async (t) => {
+    const { report, row } = await check(t, [boundary], 7);
+    assert.deepEqual({ failure: report?.failure, relay: row?.relay, result: row?.result }, { failure: "case_cap", relay: 8, result: "failed" });
+  });
+
+  for (const [name, events, expected] of [
+    ["a summary that did not end", [cut, cutEnd], { failure: "summary_incomplete", result: "unproven", compaction: "unproven" }],
+    ["a client that does not compact", [status({ compact_result: "failed", compact_error: "too_few_groups" })], { failure: "case_failed", result: "failed", compaction: "failed" }],
+    ["a different error after a summary that did not end", [cut, ended("API Error: 502")], { failure: "case_failed", result: "failed", compaction: "failed" }],
+  ] as const) it(`gives ${expected.failure} for ${name}`, async (t) => {
+    const { report, row } = await check(t, events);
+    assert.equal(report?.success, false);
+    assert.deepEqual({ failure: report?.failure, result: row?.result, compaction: row?.compaction }, expected);
+  });
 });
 
 it("refuses an extra native path before it reaches the fake server", async (t) => {
@@ -320,6 +404,17 @@ it("fails on a new top-level client key", async (t) => {
   assert.equal(report?.failure, "body_keys");
   assert.equal(report?.success, false);
   assert.ok(report?.bodies.some((body: { top: string[] }) => body.top.includes("new_field")));
+});
+
+it("finds the process of a real listener", { skip: process.platform !== "darwin" }, async (t) => {
+  const { listenerPids } = await import(safetyPath);
+  const holder = createServer();
+  holder.listen(0, "127.0.0.1");
+  await once(holder, "listening");
+  t.after(() => holder.close());
+  const address = holder.address();
+  assert.ok(typeof address === "object" && address !== null);
+  assert.deepEqual(await listenerPids(address.port), [process.pid]);
 });
 
 it("does not signal a listener without the recorded start", async () => {
@@ -381,6 +476,8 @@ it("records simulated reload, reuse, body keys, second model and fixed load with
   assert.ok(cases["stream"].vramBytes > 0);
   assert.ok(report.bodies.length >= 2);
   assert.ok(report.bodies.every((body: { firstModel: boolean }) => body.firstModel));
+  assert.ok(report.bodies.every((body: { thinking: string[]; tool: string[] }) =>
+    body.thinking.includes("display") && body.tool.includes("defer_loading")));
   assert.doesNotMatch(raw, /dry probe input|dry probe reply|probe-[\da-f]{8}|package\.json|toolu_|\/Users\//);
 });
 

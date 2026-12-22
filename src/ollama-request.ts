@@ -33,7 +33,7 @@ const requestShape = z.strictObject({
   tool_choice: optionalValue, metadata: optionalValue, cache_control: optionalValue, thinking: optionalValue,
   output_config: optionalValue, context_management: optionalValue,
 });
-const messageShape = z.object({ role: z.enum(["user", "assistant"]), content });
+const messageShape = z.object({ role: z.enum(["user", "assistant", "system"]), content });
 const toolShape = z.strictObject({
   type: z.literal("custom").optional(), name: toolName, description: z.string().optional(), input_schema: jsonObject,
   cache_control: optionalValue, defer_loading: z.boolean().optional(), strict: z.boolean().optional(),
@@ -41,12 +41,15 @@ const toolShape = z.strictObject({
 const choiceShape = z.strictObject({
   type: z.enum(["auto", "any", "tool", "none"]), name: toolName.optional(), disable_parallel_tool_use: z.boolean().optional(),
 });
-const thinkingShape = z.strictObject({ type: z.enum(["enabled", "adaptive", "disabled"]), budget_tokens: optionalValue });
+const thinkingShape = z.strictObject({ type: z.enum(["enabled", "adaptive", "disabled"]), budget_tokens: optionalValue,
+  // The client never sees the thinking of the model on this route, so both values have the same result.
+  display: z.enum(["updates", "omitted"]).optional() });
 const outputShape = z.strictObject({ effort: optionalValue });
 const textBlock = z.object({ type: z.literal("text"), text: z.string() });
 const imageSource = z.object({ type: z.literal("base64"), media_type: z.enum(["image/jpeg", "image/png", "image/gif", "image/webp"]),
   data: z.string() });
 const callShape = z.object({ id: toolId, name: toolName, input: jsonObject });
+const referenceShape = z.object({ tool_name: toolName });
 const resultShape = z.object({ tool_use_id: toolId, content, is_error: z.boolean().optional() });
 
 type DropEvent = OllamaFieldDropCode | "unsupported_effort_dropped";
@@ -105,22 +108,34 @@ const unsupported = () => err("content_unsupported" as const);
 const fieldUnsupported = () => err("field_unsupported" as const);
 const hasExtraKeys = (value: ObjectValue, fields: object): boolean => Object.keys(value).some((key) => !Object.hasOwn(fields, key));
 
-function parseTools(values: readonly unknown[], byteLimit: number): Result<NativeTool[], RequestFailure> {
-  const tools: NativeTool[] = [];
+interface ParsedTool {
+  readonly native: NativeTool;
+  readonly deferred: boolean;
+}
+
+function parseTools(values: readonly unknown[], byteLimit: number): Result<ParsedTool[], RequestFailure> {
+  const tools: ParsedTool[] = [];
   for (const value of values) {
     const row = object(value);
     if (row === undefined) return invalid();
     const type = ownValue(row, "type");
-    if ((type !== undefined && type !== "custom") || ownValue(row, "defer_loading") === true) return err("tool_unsupported");
+    if (type !== undefined && type !== "custom") return err("tool_unsupported");
     if (hasExtraKeys(row, toolShape.shape) || ownValue(row, "strict") === true) return fieldUnsupported();
     const parsed = toolShape.safeParse(row);
     if (!parsed.success) return invalid();
-    const { name, description, input_schema: parameters } = parsed.data;
+    const { name, description, input_schema: parameters, defer_loading: deferred = false } = parsed.data;
     if (!serializeOllamaToolData(parameters, byteLimit).ok) return invalid();
-    tools.push({ type: "function", function: { name, parameters, ...(description === undefined ? {} : { description }) } });
+    tools.push({ deferred, native: { type: "function", function: { name, parameters, ...(description === undefined ? {} : { description }) } } });
   }
   return ok(tools);
 }
+
+/**
+ * Offer a deferred tool only if a tool search in the history found it. The model can find each other one with a search.
+ * Claude Code 2.1.355 also sends the deferred entry `DeferredToolPlaceholder`, which is not a tool. No search finds it.
+ */
+const offeredTools = (tools: readonly ParsedTool[], found: ReadonlySet<string>): NativeTool[] =>
+  tools.flatMap(({ native, deferred }) => !deferred || found.has(native.function.name) ? [native] : []);
 
 function parseChoice(value: unknown): Result<boolean, RequestFailure> {
   if (value === undefined) return ok(false);
@@ -165,17 +180,22 @@ function parseTextBlock(value: unknown): Result<z.infer<typeof textBlock>, Reque
   return parsed.success ? ok(parsed.data) : invalid();
 }
 
-function parseSystem(value: unknown): Result<string | undefined, RequestFailure> {
-  if (value === undefined || typeof value === "string") return ok(buildInstructions(value));
-  const parsed = blockList.safeParse(value);
-  if (!parsed.success) return invalid();
+function parseTextBlocks(values: readonly unknown[]): Result<z.infer<typeof textBlock>[], RequestFailure> {
   const blocks: z.infer<typeof textBlock>[] = [];
-  for (const block of parsed.data) {
+  for (const block of values) {
     const text = parseTextBlock(block);
     if (!text.ok) return text;
     blocks.push(text.value);
   }
-  return ok(buildInstructions(blocks));
+  return ok(blocks);
+}
+
+function parseSystem(value: unknown): Result<string | undefined, RequestFailure> {
+  if (value === undefined || typeof value === "string") return ok(buildInstructions(value));
+  const parsed = blockList.safeParse(value);
+  if (!parsed.success) return invalid();
+  const blocks = parseTextBlocks(parsed.data);
+  return blocks.ok ? ok(buildInstructions(blocks.value)) : blocks;
 }
 
 function parseImage(source: unknown): Result<string, RequestFailure> {
@@ -187,7 +207,7 @@ function parseImage(source: unknown): Result<string, RequestFailure> {
   return ok(data);
 }
 
-function resultContent(value: z.infer<typeof content>): Result<string, RequestFailure> {
+function resultContent(value: z.infer<typeof content>, foundTools: Set<string>): Result<string, RequestFailure> {
   if (typeof value === "string") return ok(value);
   const blocks: z.infer<typeof textBlock>[] = [];
   for (const item of value) {
@@ -196,6 +216,11 @@ function resultContent(value: z.infer<typeof content>): Result<string, RequestFa
       const image = parseImage(ownValue(block, "source"));
       if (!image.ok) return image;
       blocks.push({ type: "text", text: RESULT_IMAGE });
+    } else if (ownValue(block, "type") === "tool_reference") {
+      const reference = referenceShape.safeParse(item);
+      if (!reference.success) return invalid();
+      foundTools.add(reference.data.tool_name);
+      blocks.push({ type: "text", text: `Tool found: ${reference.data.tool_name}` });
     } else {
       const text = parseTextBlock(item);
       if (!text.ok) return text;
@@ -205,13 +230,13 @@ function resultContent(value: z.infer<typeof content>): Result<string, RequestFa
   return ok(textOfBlocks(blocks));
 }
 
-function parseResult(block: ObjectValue, pending: Map<string, string>): Result<NativeMessage, RequestFailure> {
+function parseResult(block: ObjectValue, { pending, foundTools }: History): Result<NativeMessage, RequestFailure> {
   const parsed = resultShape.safeParse(block);
   if (!parsed.success) return invalid();
   const { tool_use_id: id, content, is_error } = parsed.data;
   const name = pending.get(id);
   if (name === undefined) return invalid();
-  const text = resultContent(content);
+  const text = resultContent(content, foundTools);
   if (!text.ok) return text;
   pending.delete(id);
   return ok({ role: "tool", tool_name: name, tool_call_id: id, content: toolResultText(text.value, is_error) });
@@ -220,6 +245,7 @@ function parseResult(block: ObjectValue, pending: Map<string, string>): Result<N
 interface History {
   readonly seen: Set<string>;
   readonly pending: Map<string, string>;
+  readonly foundTools: Set<string>;
   readonly messages: NativeMessage[];
 }
 
@@ -233,7 +259,21 @@ function parseCall(block: ObjectValue, history: History): Result<NativeCall, Req
   return ok({ id, function: { name, arguments: input } });
 }
 
+/**
+ * Put system text at its place in the history as user text, in the tag that Claude Code uses for such text.
+ * Some Ollama renderers use only the first system message and drop each later one.
+ */
+function mapSystemTurn(content: z.infer<typeof messageShape>["content"], history: History): Result<void, RequestFailure> {
+  if (history.pending.size > 0) return invalid();
+  const blocks = typeof content === "string" ? ok([{ type: "text" as const, text: content }]) : parseTextBlocks(content);
+  if (!blocks.ok) return blocks;
+  const text = textOfBlocks(blocks.value);
+  if (text !== "") history.messages.push({ role: "user", content: `<system-reminder>\n${text}\n</system-reminder>` });
+  return ok(undefined);
+}
+
 function mapTurn({ role, content }: z.infer<typeof messageShape>, history: History): Result<void, RequestFailure> {
+  if (role === "system") return mapSystemTurn(content, history);
   if (role === "assistant" && history.pending.size > 0) return invalid();
   if (typeof content === "string") {
     if (history.pending.size > 0) return invalid();
@@ -265,7 +305,7 @@ function mapTurn({ role, content }: z.infer<typeof messageShape>, history: Histo
     } else if (type === "tool_result") {
       if (role !== "user") return invalid();
       if (text.length > 0 || images.length > 0) return unsupported();
-      const result = parseResult(block, history.pending);
+      const result = parseResult(block, history);
       if (!result.ok) return result;
       history.messages.push(result.value);
     } else return unsupported();
@@ -285,17 +325,19 @@ function mapTurn({ role, content }: z.infer<typeof messageShape>, history: Histo
 
 function parseHistory(
   values: readonly unknown[], system: string | undefined,
-): Result<Pick<PreparedRequest, "messages" | "priorToolIds">, RequestFailure> {
+): Result<History, RequestFailure> {
   const messages: NativeMessage[] = system === undefined ? [] : [{ role: "system", content: system }];
-  const history: History = { messages, seen: new Set(), pending: new Map() };
+  const history: History = { messages, seen: new Set(), pending: new Map(), foundTools: new Set() };
+  let hasTurn = false;
   for (const value of values) {
     const turn = messageShape.safeParse(value);
     if (!turn.success) return invalid();
+    const before = messages.length;
     const mapped = mapTurn(turn.data, history);
     if (!mapped.ok) return mapped;
+    if (turn.data.role !== "system" && messages.length > before) hasTurn = true;
   }
-  if (history.pending.size > 0 || messages.every((message) => message.role === "system")) return invalid();
-  return ok({ messages, priorToolIds: history.seen });
+  return history.pending.size > 0 || !hasTurn ? invalid() : ok(history);
 }
 
 /** Stage 1. Run before start, connect, or discovery. No provider data is necessary. */
@@ -330,9 +372,9 @@ export function prepareOllamaRequest(value: unknown, body: Buffer, bodyWindow: n
   if (!history.ok) return history;
   const { stream, max_tokens, temperature, top_p, top_k, stop_sequences } = request.data;
   return ok({
-    ...history.value, canonicalName: name.value, mode: stream === true ? "stream" : "aggregate",
+    messages: history.value.messages, priorToolIds: history.value.seen, canonicalName: name.value, mode: stream === true ? "stream" : "aggregate",
     inputTokens: estimateTokens(body), maxTokens: max_tokens, wantsThinking: hints.value.wantsThinking,
-    events: hints.value.events, tools: hints.value.noTools ? [] : tools.value,
+    events: hints.value.events, tools: hints.value.noTools ? [] : offeredTools(tools.value, history.value.foundTools),
     options: { ...(temperature === undefined ? {} : { temperature }), ...(top_p === undefined ? {} : { top_p }),
       ...(top_k === undefined ? {} : { top_k }), ...(stop_sequences === undefined ? {} : { stop: stop_sequences }) },
   });

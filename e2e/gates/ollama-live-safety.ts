@@ -26,12 +26,18 @@ export const CASE_MS = 300_000;
 export const RUN_MS = 2_700_000;
 export const CALLS = 6;
 export const TOKENS = 1024;
-export const TOOL_TOKENS = 4096;
+export const LONG_TOKENS = 4096;
+/**
+ * The client sends 4 requests for a compaction, and up to 6 if the model does not complete the summary. The script sends one more.
+ * In the worst case, 5 replies have the full length: 1024 s at 20 tokens per second, plus the prompts and two loads of the model.
+ */
+export const OVERFLOW = { relay: 8, tokens: LONG_TOKENS, ms: 1_500_000 } as const;
+export interface CaseLimits { readonly relay?: number; readonly tokens?: number; readonly ms?: number }
 export const REQUEST_BYTES = 512 * 1024;
 export const MESSAGES = "/v1/messages";
 export const COUNT = `${MESSAGES}/count_tokens`;
 export const FAILURES = ["address_refused", "path_refused", "case_cap", "anthropic_send", "body_keys", "invalid_chunk",
-  "listener_unproven", "busy_port", "binary_refused", "setup_failed", "interrupted", "case_failed"] as const;
+  "listener_unproven", "busy_port", "binary_refused", "setup_failed", "interrupted", "summary_incomplete", "case_failed"] as const;
 type Failure = typeof FAILURES[number];
 type Call = "relay" | "chats" | "tools";
 
@@ -39,21 +45,21 @@ export function createLedger(stop: AbortSignal) {
   const fatal = new AbortController();
   const signal = AbortSignal.any([stop, fatal.signal]);
   let failure: Failure | undefined;
-  let active: { counts: Record<Call, number>; tokens: number; budget: OllamaHttpBudget; toolIds: Set<string> } | undefined;
+  let active: { counts: Record<Call, number>; relay: number; tokens: number; budget: OllamaHttpBudget; toolIds: Set<string> } | undefined;
   const fail = (code: Failure) => { failure ??= code; fatal.abort(); };
   return {
     signal, fail, get failure() { return failure; }, get budget() { return active?.budget; }, get toolIds() { return active?.toolIds; },
     get counts() { return active?.counts; }, get tokens() { return active?.tokens ?? 0; },
-    begin(tool = false) {
-      const budget = { deadline: Date.now() + CASE_MS, signal: AbortSignal.any([signal, AbortSignal.timeout(CASE_MS)]) };
+    begin({ relay = CALLS, tokens = TOKENS, ms = CASE_MS }: CaseLimits = {}) {
+      const budget = { deadline: Date.now() + ms, signal: AbortSignal.any([signal, AbortSignal.timeout(ms)]) };
       const counts = { relay: 0, chats: 0, tools: 0 };
-      active = { budget, counts, tokens: tool ? TOOL_TOKENS : TOKENS, toolIds: new Set() };
+      active = { budget, counts, relay, tokens, toolIds: new Set() };
       return { budget, counts };
     },
     admit(kind: Call, tokens = 0) {
       if (signal.aborted) return false;
       if (active === undefined || active.budget.signal.aborted || Date.now() >= active.budget.deadline ||
-          active.counts[kind] >= CALLS || !Number.isSafeInteger(tokens) || tokens < 0 || tokens > active.tokens) {
+          active.counts[kind] >= (kind === "relay" ? active.relay : CALLS) || !Number.isSafeInteger(tokens) || tokens < 0 || tokens > active.tokens) {
         fail("case_cap"); return false;
       }
       active.counts[kind]++;
@@ -218,8 +224,8 @@ export async function directChat(wire: typeof withOllamaConnection, address: str
 
 const Fields = {
   top: "model messages max_tokens stream temperature top_p top_k stop_sequences system tools tool_choice metadata cache_control thinking output_config context_management",
-  blocks: "text image tool_use tool_result thinking redacted_thinking", toolTypes: "custom", tool: "type name description input_schema cache_control defer_loading strict",
-  choice: "type name disable_parallel_tool_use", thinking: "type budget_tokens",
+  blocks: "text image tool_use tool_result tool_reference thinking redacted_thinking", toolTypes: "custom", tool: "type name description input_schema cache_control defer_loading strict",
+  choice: "type name disable_parallel_tool_use", thinking: "type budget_tokens display",
 };
 const KeyName = z.string().regex(/^[a-zA-Z_][a-zA-Z_0-9-]{0,63}$|^\?$/);
 const Keys = z.array(KeyName).max(128);
@@ -267,6 +273,22 @@ export async function getLocal(port: number, path: "/api/ps", signal: AbortSigna
   return parsed.success ? parsed.data.models : undefined;
 }
 
+const CutText = z.string().regex(/exceeded the \d{1,9} output token maximum/);
+const Compacted = z.object({ type: z.literal("system"), subtype: z.literal("status"), compact_result: z.string() });
+const SummaryCut = Compacted.extend({ compact_result: z.literal("failed"), compact_error: CutText });
+const CutResult = z.object({ type: z.literal("result"), result: CutText });
+/**
+ * Read the events of the client. "passed" shows only that the client compacts, not that the session continues.
+ * "unproven" needs a summary that did not end within the token limit as the last compaction and as the cause in the last result.
+ */
+export function compactionOf(stdout: string): "passed" | "failed" | "unproven" {
+  const events = stdout.split("\n").map(line => objectFromJson(line));
+  if (events.some(event => event?.["type"] === "system" && event["subtype"] === "compact_boundary")) return "passed";
+  const cut = SummaryCut.safeParse(events.findLast(event => Compacted.safeParse(event).success)).success &&
+    CutResult.safeParse(events.findLast(event => event?.["type"] === "result")).success;
+  return cut ? "unproven" : "failed";
+}
+
 export const ollamaErrorCode = (raw: string) => {
   const message = property(objectFromJson(raw)?.["error"], "message");
   return Object.entries(OLLAMA_ERRORS).find(([, value]) => typeof message === "string" && message.startsWith(value.text))?.[0];
@@ -296,7 +318,9 @@ export async function listenerPids(port: number): Promise<readonly number[] | un
     const { stdout, stderr } = await runFile("/usr/sbin/lsof", ["-nP", "-a", `-iTCP:${port}`, "-sTCP:LISTEN", "-Fp"],
       { env: {}, timeout: 2000, maxBuffer: 8192 });
     const rows = parse(stdout);
-    return stderr === "" && rows.every(row => /^p[1-9][0-9]{0,8}$/.test(row)) ? [...new Set(rows.map(row => Number(row.slice(1))))].sort() : undefined;
+    // `lsof` adds one line for each file descriptor of a process.
+    if (stderr !== "" || !rows.every(row => /^(?:p[1-9][0-9]{0,8}|f[0-9]{1,9})$/.test(row))) return undefined;
+    return [...new Set(rows.filter(row => row.startsWith("p")).map(row => Number(row.slice(1))))].sort();
   } catch (cause) {
     return z.object({ code: z.literal(1), stdout: z.literal(""), stderr: z.literal("") }).safeParse(cause).success ? [] : undefined;
   }

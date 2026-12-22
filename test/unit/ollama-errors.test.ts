@@ -109,7 +109,7 @@ const expected = {
   prompt_too_long: [400, INVALID, "prompt is too long: the request does not fit the context of this local model.", "", "ollama_prompt_too_long"],
   forced_tool_choice: [400, INVALID, "The Ollama route does not accept a forced tool choice.", "", REJECTED],
   image_url: [400, INVALID, "The Ollama route accepts only base64 images.", "", REJECTED],
-  tool_unsupported: [400, INVALID, "The Ollama route does not run server tools or deferred tools.", "Turn off the server tool, or route this agent to another provider.", REJECTED],
+  tool_unsupported: [400, INVALID, "The Ollama route does not run server tools.", "Turn off the server tool, or route this agent to another provider.", REJECTED],
   field_unsupported: [400, INVALID, "The Ollama route cannot keep the meaning of a field in this request.", "Update Subswitch, or route this agent to another provider.", REJECTED],
   model_too_large: [400, INVALID, "This Ollama model does not fit in memory at the context that Subswitch needs.", "Close other models in Ollama, or pick a smaller model.", "ollama_model_too_large"],
   request_refused: [400, INVALID, "Ollama refused the request.", "", "ollama_request_refused"],
