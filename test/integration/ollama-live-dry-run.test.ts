@@ -159,6 +159,8 @@ describe("exact binary", () => {
     const { startPinned } = await import(binaryPath);
     const files = await setup(t);
     await writeFile(join(files.root, "other"), "#!/bin/sh\nexec sleep 20\n", { mode: 0o700 });
+    // Linux can move file times in steps of some milliseconds. The change must fall in a later step.
+    await sleep(20);
     const { children, launch } = launchCounter(...change(files));
     assert.deepEqual(startPinned(files, binaryFs, launch), { ok: false, error: "binary_refused" });
     const [child] = children;

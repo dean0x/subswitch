@@ -180,6 +180,7 @@ Set `ollama_binary` to the absolute path of the `ollama` file to start. Set `oll
 The script and the relay both start this exact file. Only the live check can select it; Subswitch has no such setting.
 
 Before each start, the check calculates the hash of the file. It refuses a link, a relative path, and a file or folder that other users can write.
+It also refuses a file in `/Applications`, because the macOS admin group can write to that folder.
 If the file changes before the start is complete, the check stops the new process and fails with `binary_refused`.
 The hash covers only the `ollama` file, not the other files in its folder. The run does not prove how Subswitch selects an installed Ollama.
 The check starts both servers with `OLLAMA_NO_CLOUD=1`.
