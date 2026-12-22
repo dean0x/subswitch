@@ -1189,12 +1189,57 @@ it("ends the old process also if the new process after a tool search does not st
   await tick();
   assert.deepEqual(order, ["start 0", "stop 0", "start 1"]);
   assert.deepEqual([res.failures, h.peer.operations, h.search.answers], [["start_failed"], ["stop"], []]);
-  assert.deepEqual(h.search.held, { ok: true, value: undefined });
   assert.deepEqual(r.submit(found, { tools: FOUND_TOOLS }).admitted, err("result_not_used"));
   r.advance(AGY_FIXED_LIMITS.startRetryDelayMs);
   const fresh = r.submit([user("a new conversation")], { tools: FOUND_TOOLS });
   assert.ok(fresh.admitted.ok);
 });
+
+it("moves two held tool searches at the same time within the conversation cap", async () => {
+  const release = deferred<void>();
+  const r = rig({ maxConversations: 2, maxLiveProcesses: 2, maxActivePrompts: 2 }, [], undefined, undefined, () => release.promise);
+  const hold = async (index: number) => {
+    const input = [user(`find tool ${index}`)];
+    const res = r.submit(input, { tools: CLIENT_TOOLS });
+    assert.ok(res.admitted.ok);
+    await tick();
+    assert.ok(r.process(index).call({ name: "ToolSearch" }).held.ok);
+    r.advance(10);
+    await tick();
+    return [...input, assistant(res.uses), user([searchResult(res.uses[0]?.id ?? "", "WebFetch")])];
+  };
+  const requests = [await hold(0), await hold(1)];
+  assert.deepEqual(requests.map((messages) => r.submit(messages, { tools: FOUND_TOOLS }).admitted.ok), [true, true]);
+  assert.equal(r.submit([user("one more")], { tools: FOUND_TOOLS }).admitted.ok, false);
+  release.resolve();
+  await tick();
+  await tick();
+  assert.deepEqual([r.processes.length, r.process(2).prompts.length, r.process(3).prompts.length], [4, 1, 1]);
+});
+
+it("stops the held process if the full text after a tool search is over the prompt cap", async () => {
+  const r = rig({ ...SMALLEST, maxPromptBytes: 200 });
+  const h = await holdSearch(r);
+  assert.deepEqual(r.submit([...h.history, user([searchResult(h.id, "WebFetch")])], { tools: FOUND_TOOLS }).admitted, err("prompt_too_large"));
+  await tick();
+  assert.deepEqual([h.peer.operations, r.processes.length], [["cancel", "stop"], 1]);
+  assert.ok(r.submit([user("next")], { tools: CLIENT_TOOLS }).admitted.ok);
+});
+
+for (const label of ["a client disconnect", "a shutdown"] as const) {
+  it(`starts no new process after ${label} during the restart for a tool search`, async () => {
+    const release = deferred<void>();
+    const r = rig(SMALLEST, [], undefined, undefined, () => release.promise);
+    const h = await holdSearch(r);
+    const res = r.submit([...h.history, user([searchResult(h.id, "WebFetch")])], { tools: FOUND_TOOLS });
+    assert.ok(res.admitted.ok);
+    const closed = label === "a shutdown" ? r.manager.close() : res.disconnect();
+    release.resolve();
+    await closed;
+    await tick();
+    assert.deepEqual([h.peer.operations, h.search.answers, r.processes.length], [["stop"], [], 1]);
+  });
+}
 
 it("moves an idle conversation to a new process if the list grows only at a later prompt", async () => {
   const r = rig(SMALLEST);
@@ -1220,7 +1265,8 @@ for (const [label, blocks, fields, code] of [
   ["a new tool that no search found", (id: string) => [searchResult(id, "WebFetch")], { tools: [...FOUND_TOOLS, clientTool("Other")] }, "tool_list_changed"],
   ["a removed tool", (id: string) => [searchResult(id, "WebFetch")], { tools: FOUND_TOOLS.slice(1) }, "tool_list_changed"],
   ["a changed system text", (id: string) => [searchResult(id, "WebFetch")], { system: "different" }, "system_text_changed"],
-  ["a missing result", (id: string) => [searchResult(id, "WebFetch"), searchResult("toolu_other", "WebFetch")], {}, "tool_results_mismatch"],
+  ["an extra result", (id: string) => [searchResult(id, "WebFetch"), searchResult("toolu_other", "WebFetch")], {}, "tool_results_mismatch"],
+  ["a missing result", () => [searchResult("toolu_other", "WebFetch")], {}, "tool_results_mismatch"],
 ] as const) {
   it(`starts no new process after a tool search with ${label}`, async () => {
     const r = rig();

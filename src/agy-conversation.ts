@@ -785,7 +785,7 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
     if (startRetry !== undefined && now() < startRetry.at) return err(startRetry.error);
     // The replaced session ends before the new one starts. It gives its place under each cap to the new one.
     const current = [...slots].filter((slot) => slot !== replaced);
-    // A replacement and its closing process share one process slot until cleanup ends.
+    // A replacement and its closing process share one process slot and one conversation slot until cleanup ends.
     const live = current.filter(({ state, eviction }) => state.type !== "dead"
       && (eviction === undefined || eviction.state.type === "dead"));
     let evict = replaced;
@@ -797,11 +797,11 @@ export const createAgyConversations = (limits: Limits, deps: AgyConversationDeps
       if (evict === undefined) return err("process_cap");
     }
     if (current.filter(({ state }) => active(state)).length >= limits.maxActivePrompts) return err("busy");
-    const kept = current.filter(({ state }) => state.type !== "dead");
-    if (kept.length >= limits.maxConversations) return err("conversation_cap");
+    if (live.length >= limits.maxConversations) return err("conversation_cap");
     for (const slot of current) if (slot.state.type === "dead") slots.delete(slot);
     const text = renderAgyHistory(body.systemText, history, limits.maxPromptBytes, body.listed);
-    if (!text.ok) return text;
+    // This request can never pass. A held process must not wait for its result.
+    if (!text.ok) return replaced?.state.type === "held" ? refuse(replaced, text.error) : text;
     if (next >= Number.MAX_SAFE_INTEGER) return err("conversation_cap");
     const slot: Slot = { id: `agy-${++next}`, model, tools: { names: new Set(body.tools.map(({ name }) => name)), digest: body.toolDigest },
       systemDigest: body.systemDigest, startup: new AbortController(), state: { type: "starting", reply } };
