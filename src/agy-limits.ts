@@ -1,6 +1,8 @@
 import { ACP_FIXED_LIMITS } from "./acp-limits.js";
 
 const KIB = 1024;
+
+export const agyMaxTurnCalls = (maxHeldCalls: number): number => 4 * maxHeldCalls;
 const { maxToolResultBytes, maxToolInputBytes, ...otherLimits } = ACP_FIXED_LIMITS;
 
 export const AGY_FIXED_LIMITS = {

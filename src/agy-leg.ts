@@ -172,7 +172,7 @@ AgyConversationDeps["start"] => async (context) => {
   let settleLifetime = (_exit: Awaited<AgyProcess["exited"]>): void => {};
   const exited: AgyProcess["exited"] = new Promise((resolve) => { settleLifetime = resolve; });
   const binding = mcp.bind({ port, bridgeName: workspace.bridgeName, process: { exited }, conversationId: context.conversationId,
-    maxHeldCalls: provider.maxHeldCalls, holdTimeoutMs: provider.holdTimeoutMs, currentTurn: context.currentTurn });
+    maxHeldCalls: provider.maxHeldCalls, maxTurnCalls: context.maxTurnCalls, holdTimeoutMs: provider.holdTimeoutMs, currentTurn: context.currentTurn });
   if (!binding.ok) { await remove(); return binding; }
   const pending = await workspaces.markPending(workspace);
   if (!pending.ok) {
@@ -226,7 +226,7 @@ AgyConversationDeps["start"] => async (context) => {
     }
     if (signal.aborted) { await stop(); return err("relay_shutting_down"); }
     const { server } = binding.value;
-    const acp = createAgyAcp(child, { ...context, bridgeName: workspace.bridgeName, tools: context.permissionTools,
+    const acp = createAgyAcp(child, { ...context, bridgeName: workspace.bridgeName,
       ...(options.probe === undefined ? {} : { admitPrompt: options.probe.admitPrompt }),
       ...(options.probe?.onFact === undefined ? {} : { onFact: options.probe.onFact }) });
     const opened = await acp.open({ cwd: workspace.cwd, server, model: context.model, timeoutMs: provider.startTimeoutMs });

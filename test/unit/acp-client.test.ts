@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
 import { it, type TestContext } from "node:test";
-import { createAcpClient, type AcpClock } from "../../src/acp-client.js";
+import { createAcpClient, type AcpClientDeps, type AcpClock } from "../../src/acp-client.js";
 import type { AcpProfile } from "../../src/acp-profile.js";
 import type { CliProcess } from "../../src/cli-process.js";
 import { object } from "../../src/plain-object.js";
@@ -54,11 +54,12 @@ const rejectAlways = { kind: "reject_always", optionId: "never" };
 const selected = (optionId: string) => ({ outcome: { outcome: "selected", optionId } });
 const cancelled = { outcome: { outcome: "cancelled" } };
 
-const fixture = (t: TestContext, { profile, beforeNew, afterNew, peerErrorAt }: {
+const fixture = (t: TestContext, { profile, beforeNew, afterNew, peerErrorAt, hooks }: {
   profile?: Partial<AcpProfile<"sample_error">>;
   beforeNew?: readonly object[];
   afterNew?: readonly object[];
   peerErrorAt?: string;
+  hooks?: Partial<Pick<AcpClientDeps<"sample_error">, "admitPermission" | "onPermissionRejected">>;
 } = {}) => {
   const stdin = new PassThrough();
   const stdout = new PassThrough();
@@ -89,7 +90,7 @@ const fixture = (t: TestContext, { profile, beforeNew, afterNew, peerErrorAt }: 
   });
   const acp = createAcpClient(child, { ...sample, ...profile }, {
     bridgeName: server.name, clock: time.clock, tools: () => tools, onUpdate: (value) => updates.push(value),
-    onFailure: (error, detail) => failures.push({ error, detail }), onPermissionRejected: () => {},
+    onFailure: (error, detail) => failures.push({ error, detail }), onPermissionRejected: () => {}, ...hooks,
   });
   const open = () => acp.open({ cwd: "/sample", server, model: "sample-model", timeoutMs: 1_000 });
   const prompt = () => acp.prompt([], 10_000);
@@ -391,7 +392,7 @@ it("stops on a duplicate id with a permission request still waiting", async (t) 
   assert.equal(f.stopped(), true);
 });
 
-for (const end of ["cancel", "process exit", "prompt end", "shutdown"] as const) {
+for (const end of ["cancel", "process exit", "prompt end"] as const) {
   it(`clears waiting permission requests and timers on ${end}`, async (t) => {
     const f = fixture(t);
     assert.ok((await f.open()).ok);
@@ -405,7 +406,6 @@ for (const end of ["cancel", "process exit", "prompt end", "shutdown"] as const)
       assert.deepEqual([f.replies("first"), f.replies("second")], [[cancelled], [cancelled]]);
     }
     if (end === "process exit") { f.exit(); await Promise.resolve(); }
-    if (end === "shutdown") f.acp.shutdown();
     if (end === "prompt end" || end === "cancel") f.finish();
     await turn;
     assert.equal(f.time.timers.size, 0);
@@ -416,3 +416,22 @@ for (const end of ["cancel", "process exit", "prompt end", "shutdown"] as const)
     assert.deepEqual(f.replies("second"), expected);
   });
 }
+
+it("rejects a late permission before it reports the reason to the conversation", async (t) => {
+  const reasons: { id?: string; reason?: string }[] = [];
+  const f = fixture(t, { hooks: {
+    admitPermission: (_tool, id) => id === "held" ? true : "late_tool_call",
+    onPermissionRejected: (id, reason) => {
+      assert.deepEqual(f.replies("late"), [selected("no")]);
+      reasons.push({ ...(id === undefined ? {} : { id }), ...(reason === undefined ? {} : { reason }) });
+    },
+  } });
+  assert.ok((await f.open()).ok);
+  const turn = f.prompt();
+  f.permission("held", [allowOnce, rejectOnce], named, "held");
+  f.permission("late", [allowOnce, rejectOnce], named, "late");
+  assert.deepEqual(f.replies("held"), [selected("yes")]);
+  assert.deepEqual(reasons, [{ id: "late", reason: "late_tool_call" }]);
+  f.finish();
+  assert.ok((await turn).ok);
+});

@@ -1,5 +1,5 @@
 import { ACP_FIXED_LIMITS } from "./acp-limits.js";
-import type { AcpClientError, AcpProfile, AcpRequestKind } from "./acp-profile.js";
+import type { AcpClientError, AcpPermissionDecision, AcpProfile, AcpRequestKind } from "./acp-profile.js";
 import { isBridgeName, isRpcId, parseRpc, rpcError, rpcResult, type McpHttpServer, type RpcId } from "./acp-rpc.js";
 import type { CliProcess } from "./cli-process.js";
 import { object, type ObjectValue } from "./plain-object.js";
@@ -53,10 +53,11 @@ export interface AcpClientDeps<E extends string = never> {
   readonly admitPrompt?: () => boolean;
   /** Return only the tools of the current open request. */
   readonly tools: () => ReadonlySet<string> | undefined;
+  readonly admitPermission?: (tool: string, callId: string | undefined) => AcpPermissionDecision;
   readonly onUpdate: (update: ObjectValue) => void;
   /** The detail is safe for the user. It replaces the fixed text of the error. */
   readonly onFailure: (error: E | AcpClientError, detail?: string) => void;
-  readonly onPermissionRejected: (toolCallId: string | undefined) => void;
+  readonly onPermissionRejected: (toolCallId: string | undefined, reason?: "late_tool_call") => void;
   readonly onFact?: (fact: AcpFact) => void;
 }
 
@@ -181,11 +182,12 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
   const acceptsPermission = (id: unknown): boolean => pending.get(nextId)?.kind === "session/prompt"
     && !cancelSent && sessionId !== undefined && id === sessionId;
   const answerPermission = (id: RpcId, options: unknown, callId: string | undefined, tool: string | undefined, session: unknown): void => {
-    const allow = acceptsPermission(session) && tool !== undefined && profile.admitPermission(tool, callId, deps.tools);
-    const option = permissionOption(options, allow, profile);
+    const admission = acceptsPermission(session) && tool !== undefined
+      && (deps.admitPermission === undefined ? profile.admitPermission(tool, callId, deps.tools) : deps.admitPermission(tool, callId));
+    const option = permissionOption(options, admission === true, profile);
     if (option === undefined) { refusePermission(id); return; }
     write(rpcResult(id, { outcome: { outcome: "selected", optionId: option.id } }));
-    if (!option.allowed) deps.onPermissionRejected(callId);
+    if (!option.allowed) deps.onPermissionRejected(callId, admission === "late_tool_call" ? admission : undefined);
   };
   const waitForIdentity = (id: RpcId, callId: string, options: unknown): void => {
     if (waiting.size >= MAX_WAITING_PERMISSIONS) { refusePermission(id); return; }
@@ -381,6 +383,5 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
       return write({ jsonrpc: "2.0", method: command.kind, params: commandParams(command, profile.newSessionMeta) })
         ? ok(undefined) : err(failed ?? "acp_protocol");
     },
-    shutdown: (): void => fail("relay_shutting_down"),
   };
 };

@@ -1,6 +1,7 @@
 import type { McpHttpServer } from "./acp-rpc.js";
 import type { ObjectValue } from "./plain-object.js";
 
+export type AcpPermissionDecision = boolean | "late_tool_call";
 export type AcpRequestKind = "initialize" | "session/new" | "session/set_model" | "session/prompt";
 export type AcpClientError = "acp_protocol" | "builtin_tool_blocked" | "controls_unavailable" | "conversation_busy"
   | "model_unavailable" | "permission_unanswerable" | "process_exited" | "relay_shutting_down" | "start_timeout" | "turn_timeout";
