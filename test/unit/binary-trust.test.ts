@@ -282,11 +282,78 @@ it("keeps the Homebrew option separate from the Applications option", () => {
   assert.deepEqual(resolveTrustedAppCli(brew.node, cellarFs(), mixed), refused);
 });
 
-it("does not give the Homebrew option to the Cursor, Ollama or agy executable checks", () => {
+it("does not give the Cellar option to the Cursor, app or agy executable checks", () => {
   const fs = cellarFs();
   assert.deepEqual(resolveTrustedExecutable(brew.node, fs), refused);
   assert.deepEqual(resolveTrustedFile(brew.node, fs), refused);
   assert.deepEqual(resolveCursorBinary(brew.node, undefined, fs), err("binary_missing"));
   assert.deepEqual(resolveCliBinary(brew.node, undefined, fs, ["agy"]), refused);
   assert.deepEqual(resolveTrustedAppCli(brew.node, fs, allowMacApplications), refused);
+});
+
+const allowHomebrewLib = { allowHomebrewLib: true };
+const homebrewEntry = (prefix: string) => {
+  const lib = `${prefix}/lib`;
+  const modules = `${lib}/node_modules`;
+  const pkg = `${modules}/subswitch`;
+  return { lib, modules, pkg, dist: `${pkg}/dist`, entry: `${pkg}/dist/agy-deny-hook.js` };
+};
+const brewLib = homebrewEntry("/opt/homebrew");
+const libFs = (overrides: Readonly<Record<string, Entry>> = {}, prefix = "/opt/homebrew") => {
+  const paths = homebrewEntry(prefix);
+  return fsWith({
+    "/opt": directory, "/usr": directory, [prefix]: userDirectory, [paths.lib]: cellarDirectory,
+    [paths.modules]: userDirectory, [paths.pkg]: userDirectory, [paths.dist]: userDirectory,
+    [paths.entry]: { ...file, mode: 0o644 }, ...overrides,
+  });
+};
+
+for (const prefix of ["/opt/homebrew", "/usr/local"]) {
+  for (const uid of [100, 0]) {
+    it(`accepts a file below the ${prefix} lib folder of UID ${uid} with the option on`, () => {
+      const { lib, entry } = homebrewEntry(prefix);
+      const fs = libFs({ [lib]: { ...cellarDirectory, uid } }, prefix);
+      assert.deepEqual(resolveTrustedFile(entry, fs, allowHomebrewLib), ok(entry));
+    });
+  }
+}
+
+for (const [name, overrides] of Object.entries<Readonly<Record<string, Entry>>>({
+  "a lib folder with world write": { [brewLib.lib]: { ...cellarDirectory, mode: 0o40777 } },
+  "a lib folder with a setgid bit": { [brewLib.lib]: { ...cellarDirectory, mode: 0o42775 } },
+  "a lib folder of another group": { [brewLib.lib]: { ...cellarDirectory, gid: 20 } },
+  "a lib folder of another owner": { [brewLib.lib]: { ...cellarDirectory, uid: 101 } },
+  "a lib folder that is a link": { [brewLib.lib]: { ...cellarDirectory, kind: "link" } },
+  "a shared-write Homebrew folder": { "/opt/homebrew": cellarDirectory },
+  "a shared-write npm folder": { [brewLib.modules]: cellarDirectory },
+  "a shared-write package folder": { [brewLib.pkg]: cellarDirectory },
+  "a shared-write dist folder": { [brewLib.dist]: cellarDirectory },
+  "a group-writable file": { [brewLib.entry]: { ...file, gid: 80, mode: 0o664 } },
+  "a file of another owner": { [brewLib.entry]: { ...file, uid: 101 } },
+})) {
+  it(`refuses ${name} with the lib option on`, () => {
+    assert.deepEqual(resolveTrustedFile(brewLib.entry, libFs(overrides), allowHomebrewLib), refused);
+  });
+}
+
+it("refuses a link from the lib folder to a file below another shared-write folder", () => {
+  const fs = libFs({ "/install": cellarDirectory, "/install/hook.js": file });
+  assert.deepEqual(resolveTrustedFile(brewLib.entry, { ...fs, realpath: () => "/install/hook.js" }, allowHomebrewLib), refused);
+});
+
+it("refuses the lib folder on another platform, in another location and without the option", () => {
+  assert.deepEqual(resolveTrustedFile(brewLib.entry, { ...libFs(), platform: "linux" }, allowHomebrewLib), refused);
+  assert.deepEqual(resolveTrustedFile(homebrewEntry("/opt/other").entry, libFs({}, "/opt/other"), allowHomebrewLib), refused);
+  assert.deepEqual(resolveTrustedFile(brewLib.entry, libFs()), refused);
+});
+
+it("keeps the sticky ancestor rule for the lib folder", () => {
+  const fs = libFs({ [brewLib.lib]: { ...cellarDirectory, mode: 0o41775 } });
+  assert.deepEqual(resolveTrustedFile(brewLib.entry, fs, allowHomebrewLib), ok(brewLib.entry));
+});
+
+it("keeps the Cellar option and the lib option separate", () => {
+  const program = { [brewLib.entry]: file };
+  assert.deepEqual(resolveTrustedExecutable(brewLib.entry, libFs(program), allowHomebrewCellar), refused);
+  assert.deepEqual(resolveTrustedFile(brew.node, cellarFs(), allowHomebrewLib), refused);
 });

@@ -68,6 +68,16 @@ it("uses the effective tools for both bridge definitions and the tool digest", (
   assert.notEqual(none.toolDigest, auto.toolDigest);
 });
 
+it("does not offer the deferred placeholder of Claude Code", () => {
+  const read = { name: "Read", input_schema: { type: "object" } };
+  const placeholder = { name: "DeferredToolPlaceholder", input_schema: { type: "object" }, defer_loading: true };
+  const parse = (tools: readonly object[]) => value(parseAgyRequest(request([user("hi")], { tools })));
+  assert.deepEqual(parse([placeholder, read]), parse([read]));
+  assert.deepEqual(parse([placeholder]).tools, []);
+  assert.deepEqual(parse([{ ...placeholder, defer_loading: false }, { ...read, defer_loading: true }]).tools.map(({ name }) => name),
+    ["DeferredToolPlaceholder", "Read"]);
+});
+
 for (const [fields, expected] of [
   [{ tool_choice: { type: "tool", name: "Read" } }, "forced_tool_choice"],
   [{ tool_choice: { type: "any" } }, "forced_tool_choice"],

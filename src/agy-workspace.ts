@@ -5,7 +5,7 @@ import { isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { AGY_HOOK_CONTRACT } from "./agy-contract.js";
-import { AGY_ALLOW_RECORD_BYTES, AGY_DENIAL_MARKER, type AgyHookEvidence } from "./agy-controls.js";
+import { AGY_ALLOW_RECORD_BYTES, AGY_DENIAL_MARKER, agyBridgeKey, type AgyHookEvidence } from "./agy-controls.js";
 import { AGY_FIXED_LIMITS } from "./agy-limits.js";
 import { resolveTrustedExecutable, resolveTrustedFile, type BinaryTrustFs } from "./binary-trust.js";
 import { CURSOR_KILL_GRACE_MS } from "./cursor-contract.js";
@@ -25,6 +25,8 @@ const liveFileFs: BinaryTrustFs = {
 
 const resolveTrustedNode = (nodePath: string, fs: BinaryTrustFs) =>
   resolveTrustedExecutable(nodePath, fs, { allowHomebrewCellar: true });
+const resolveTrustedEntry = (entryPath: string, fs: BinaryTrustFs) =>
+  resolveTrustedFile(entryPath, fs, { allowHomebrewLib: true });
 
 const OWNER_RECORD = "acp-owner";
 const PENDING = "pending\n";
@@ -68,7 +70,8 @@ const unsafe = refuse("workspace_unsafe");
 type Evidence = { readonly status: Exclude<AgyHookEvidence, "no_deny_record"> }
   | { readonly status: "no_deny_record"; readonly allows: ReadonlyMap<string, number> };
 export interface AgyWorkspaces {
-  readonly create: () => Promise<Result<AgyWorkspace, AgyWorkspaceFault>>;
+  /** The hook allows only these tools. */
+  readonly create: (tools?: readonly string[]) => Promise<Result<AgyWorkspace, AgyWorkspaceFault>>;
   readonly check: (workspace: AgyWorkspace) => Promise<Result<void, AgyWorkspaceFault>>;
   readonly readEvidence: (workspace: AgyWorkspace, reset?: boolean) => Promise<Evidence>;
   readonly markPending: (workspace: AgyWorkspace) => Promise<Result<void, AgyWorkspaceFault>>;
@@ -164,7 +167,7 @@ const pathsFor = (root: string) => {
   const cwd = join(root, "cwd");
   const agents = join(cwd, ".agents");
   const evidence = join(root, "evidence");
-  return { cwd, agents, evidence, config: join(agents, "hooks.json"), evidencePath: join(evidence, "hook.jsonl") };
+  return { cwd, agents, evidence, config: join(agents, "hooks.json"), tools: join(root, "bridge-tools"), evidencePath: join(evidence, "hook.jsonl") };
 };
 
 const restoreFolder = async (path: string, active: () => boolean): Promise<boolean> => {
@@ -267,7 +270,13 @@ const hookConfig = (args: readonly string[]): Buffer => {
   return Buffer.from(JSON.stringify({ [name]: { [event]: [{ matcher, hooks: [{ command, timeout }] }] } }));
 };
 
-const checkHookConfig = async (path: string, expected: Buffer): Promise<Result<void, AgyWorkspaceFault>> => {
+const writeHookFile = async (path: string, content: Buffer): Promise<void> => {
+  const file = await open(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o400);
+  try { await file.writeFile(content); }
+  finally { await file.close(); }
+};
+
+const checkHookFile = async (path: string, expected: Buffer): Promise<Result<void, AgyWorkspaceFault>> => {
   const stat = await lstat(path);
   if (!hookFile(stat)) return unsafe;
   if (stat.size !== expected.length) return refuse("hook_format_unknown");
@@ -290,11 +299,11 @@ export const prepareAgyWorkspaces = async (
   const nodePath = options.nodePath ?? process.execPath;
   const entryPath = options.entryPath ?? ENTRY;
   const node = resolveTrustedNode(nodePath, fs);
-  const entry = resolveTrustedFile(entryPath, fs);
+  const entry = resolveTrustedEntry(entryPath, fs);
   if (!node.ok || !entry.ok || !safeArg(node.value) || !safeArg(entry.value)) return refuse("hook_path_unsafe");
   const hookFilesTrusted = (): boolean => {
     const currentNode = resolveTrustedNode(nodePath, fs);
-    const currentEntry = resolveTrustedFile(entryPath, fs);
+    const currentEntry = resolveTrustedEntry(entryPath, fs);
     return currentNode.ok && currentNode.value === node.value && currentEntry.ok && currentEntry.value === entry.value;
   };
   let state: string;
@@ -355,9 +364,9 @@ export const prepareAgyWorkspaces = async (
     }
   } catch { return unsafe; }
 
-  const owned = new WeakMap<AgyWorkspace, { readonly root: string; readonly config: Buffer }>();
+  const owned = new WeakMap<AgyWorkspace, { readonly root: string; readonly config: Buffer; readonly tools: Buffer }>();
   return ok({
-    create: async () => {
+    create: async (offered = []) => {
       let root: string | undefined;
       let created = false;
       let ready = false;
@@ -375,9 +384,10 @@ export const prepareAgyWorkspaces = async (
         await mkdir(paths.evidence, MODE);
         await mkdir(paths.agents, MODE);
         const config = hookConfig(args);
-        const file = await open(paths.config, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o400);
-        try { await file.writeFile(config); }
-        finally { await file.close(); }
+        const tools = Buffer.from(offered.map((tool) => `${agyBridgeKey(bridge, tool)}\n`).join(""));
+        if (tools.length > AGY_FIXED_LIMITS.maxHookToolsBytes) return unsafe;
+        await writeHookFile(paths.config, config);
+        await writeHookFile(paths.tools, tools);
         for (const path of [paths.agents, paths.cwd]) {
           const dir = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_DIRECTORY);
           try {
@@ -387,10 +397,12 @@ export const prepareAgyWorkspaces = async (
         }
         if (!folderMode(await lstat(paths.cwd), 0o500) || !folderMode(await lstat(paths.agents), 0o500)
           || !folderMode(await lstat(paths.evidence), 0o700)) return unsafe;
-        const verified = await checkHookConfig(paths.config, config);
+        const verified = await checkHookFile(paths.config, config);
         if (!verified.ok) return verified;
+        const listed = await checkHookFile(paths.tools, tools);
+        if (!listed.ok) return listed;
         const workspace = Object.freeze({ cwd: paths.cwd, evidencePath: paths.evidencePath, bridgeName: bridge });
-        owned.set(workspace, { root, config });
+        owned.set(workspace, { root, config, tools });
         ready = true;
         return ok(workspace);
       } catch { return unsafe; }
@@ -400,12 +412,13 @@ export const prepareAgyWorkspaces = async (
       const info = owned.get(workspace);
       if (info === undefined) return unsafe;
       if (!hookFilesTrusted()) return refuse("hook_path_unsafe");
-      const { cwd, agents, evidence, config } = pathsFor(info.root);
+      const { cwd, agents, evidence, config, tools } = pathsFor(info.root);
       try {
         if (!await privateParents() || !folderMode(await lstat(info.root), 0o700)
           || !folderMode(await lstat(cwd), 0o500) || !folderMode(await lstat(agents), 0o500)
           || !folderMode(await lstat(evidence), 0o700)) return unsafe;
-        return await checkHookConfig(config, info.config);
+        const checked = await checkHookFile(config, info.config);
+        return checked.ok ? await checkHookFile(tools, info.tools) : checked;
       } catch { return unsafe; }
     },
     readEvidence: async (workspace, reset = false) => {

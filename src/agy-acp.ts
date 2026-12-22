@@ -1,6 +1,7 @@
-import type { AgyErrorCode } from "./agy-errors.js";
+import { agyBridgeTool } from "./agy-controls.js";
+import { agyModelUnavailable, type AgyErrorCode } from "./agy-errors.js";
 import { AGY_FIXED_LIMITS } from "./agy-limits.js";
-import { isAgyBridgeName, isAgyRpcId, isAgyToolName, parseAgyRpc, rpcError, rpcResult, type AgyRpcId } from "./agy-rpc.js";
+import { isAgyBridgeName, isAgyRpcId, parseAgyRpc, rpcError, rpcResult, type AgyRpcId } from "./agy-rpc.js";
 import type { AgyProcess } from "./agy-runner.js";
 import { object, type ObjectValue } from "./plain-object.js";
 import { err, ok, type Result } from "./result.js";
@@ -9,6 +10,11 @@ import { SUBSWITCH_VERSION } from "./version.js";
 const PROTOCOL_VERSION = 1;
 // AuthRequired in the ACP protocol schema. Do not infer sign-in state from error text.
 const ACP_AUTH_REQUIRED = -32000;
+const RPC_INVALID_PARAMS = -32602;
+const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
+// ACP does not order these updates against the session/new or session/set_model reply. They start no work.
+const QUIET_UPDATES: ReadonlySet<string> = new Set(["available_commands_update", "current_mode_update",
+  "config_option_update", "session_info_update", "usage_update"]);
 const MAX_PERMISSION_OPTIONS = 32;
 const MAX_PENDING = 1;
 const MAX_INPUT_QUEUE_BYTES = 32 * 1024 * 1024;
@@ -29,6 +35,22 @@ type AcpCommand =
   | { readonly kind: "session/set_model"; readonly sessionId: string; readonly modelId: string }
   | { readonly kind: "session/prompt"; readonly sessionId: string; readonly prompt: readonly ObjectValue[] }
   | { readonly kind: "session/cancel"; readonly sessionId: string };
+
+type AgyRequestKind = Exclude<AcpCommand["kind"], "session/cancel">;
+
+/** Safe facts for the live check. Model names have a fixed form. */
+export type AgyAcpFact =
+  | { readonly kind: "step"; readonly step: AgyRequestKind }
+  | { readonly kind: "models"; readonly listed: readonly string[] };
+
+const listedModels = (reply: ObjectValue): readonly string[] => {
+  const rows = object(reply.models)?.availableModels;
+  if (!Array.isArray(rows)) return [];
+  return (rows as readonly unknown[]).flatMap((row) => {
+    const id = object(row)?.modelId;
+    return typeof id === "string" && MODEL_ID.exec(id)?.[0] === id ? [id] : [];
+  });
+};
 
 const commandParams = (command: AcpCommand): object => {
   switch (command.kind) {
@@ -75,8 +97,10 @@ export const createAgyAcp = (child: AgyProcess, deps: {
   /** Return only the tools of the current open request. */
   readonly tools: () => ReadonlySet<string> | undefined;
   readonly onUpdate: (update: ObjectValue) => void;
-  readonly onFailure: (error: AgyErrorCode) => void;
+  /** The detail is safe for the user. It replaces the fixed text of the error. */
+  readonly onFailure: (error: AgyErrorCode, detail?: string) => void;
   readonly onPermissionRejected: (toolCallId: string | undefined) => void;
+  readonly onFact?: (fact: AgyAcpFact) => void;
 }) => {
   type Pending = {
     readonly kind: AcpCommand["kind"];
@@ -91,15 +115,22 @@ export const createAgyAcp = (child: AgyProcess, deps: {
   let prompting = false;
   let cancelSent = false;
   let sessionId: string | undefined;
+  /** The session of an update that came before the session/new reply. */
+  let earlySessionId: string | undefined;
+  let modelSelected = false;
+  let prompted = false;
+  let model = "";
+  let listed: readonly string[] = [];
   let failed: AgyErrorCode | undefined;
 
-  const fail = (error: AgyErrorCode, stop = true): void => {
+  const fail = (error: AgyErrorCode, stop = true, detail?: string): void => {
     if (failed !== undefined) return;
     failed = error;
     for (const call of pending.values()) call.finish(err(error));
     if (stop) child.killGroup();
-    deps.onFailure(error);
+    deps.onFailure(error, detail);
   };
+  const failModel = (): void => fail("model_unavailable", true, agyModelUnavailable(model, listed));
   const write = (frame: object, refusal?: "permission_unanswerable"): boolean => {
     const wire = JSON.stringify(frame) + "\n";
     if (child.stdin.destroyed || !child.stdin.writable || Buffer.byteLength(wire) + child.stdin.writableLength > MAX_INPUT_QUEUE_BYTES) {
@@ -116,11 +147,9 @@ export const createAgyAcp = (child: AgyProcess, deps: {
     }
     const request = object(params);
     const call = object(request?.toolCall);
-    const name = object(call?.rawInput)?.toolName;
-    const prefix = `mcp_${deps.bridgeName}_`;
-    const tool = typeof name === "string" && name.startsWith(prefix) ? name.slice(prefix.length) : "";
+    const tool = agyBridgeTool(call, deps.bridgeName);
     const allow = pending.get(nextId)?.kind === "session/prompt" && !cancelSent && sessionId !== undefined
-      && request?.sessionId === sessionId && isAgyToolName(tool) && deps.tools()?.has(tool) === true;
+      && request?.sessionId === sessionId && tool !== undefined && deps.tools()?.has(tool) === true;
     const option = permissionOption(request?.options, allow);
     if (option === undefined) {
       write(rpcResult(id, { outcome: { outcome: "cancelled" } }), "permission_unanswerable");
@@ -133,19 +162,31 @@ export const createAgyAcp = (child: AgyProcess, deps: {
       deps.onPermissionRejected(typeof toolCallId === "string" && toolCallId.length <= 256 ? toolCallId : undefined);
     }
   };
+  const receiveUpdate = (params: ObjectValue | undefined): void => {
+    const update = object(params?.update);
+    const id = params?.sessionId;
+    const kind = update?.sessionUpdate;
+    if (update === undefined || typeof kind !== "string" || typeof id !== "string") { fail("acp_protocol"); return; }
+    if (!prompted && !QUIET_UPDATES.has(kind)) {
+      fail(kind === "tool_call" || kind === "tool_call_update" ? "builtin_tool_blocked" : "acp_protocol");
+      return;
+    }
+    if (sessionId === undefined && pending.get(nextId)?.kind === "session/new") earlySessionId ??= id;
+    if (id !== (sessionId ?? earlySessionId)) { fail("acp_protocol"); return; }
+    if (prompted) deps.onUpdate(update);
+  };
+  /** Set the session in the same read as its reply. The next frame can be an update. */
+  const acceptSession = ({ sessionId: id }: ObjectValue): boolean => {
+    if (typeof id !== "string" || id.length === 0 || id.length > 256 || (earlySessionId ?? id) !== id) return false;
+    sessionId = id;
+    return true;
+  };
   const receive = (frame: ObjectValue | undefined): void => {
     if (!frame) { fail("acp_protocol"); return; }
     if (typeof frame.method === "string") {
       if (isAgyRpcId(frame.id)) answerClient(frame.id, frame.method, frame.params);
       else if (Object.hasOwn(frame, "id")) fail("acp_protocol");
-      else if (frame.method === "session/update") {
-        const params = object(frame.params);
-        const update = object(params?.update);
-        if (sessionId === undefined || params?.sessionId !== sessionId || typeof update?.sessionUpdate !== "string") {
-          fail("acp_protocol"); return;
-        }
-        deps.onUpdate(update);
-      }
+      else if (frame.method === "session/update") receiveUpdate(object(frame.params));
       return;
     }
     const call = typeof frame.id === "number" ? pending.get(frame.id) : undefined;
@@ -154,8 +195,9 @@ export const createAgyAcp = (child: AgyProcess, deps: {
     if (!call || Object.hasOwn(frame, "error") === Object.hasOwn(frame, "result")) { fail("acp_protocol"); return; }
     if (error && typeof error.code === "number" && Number.isSafeInteger(error.code)) {
       // Keep the peer error as the first cause when that error stops the child.
-      fail(error.code === ACP_AUTH_REQUIRED && call.kind !== "session/set_model" ? "agy_not_signed_in" : "agy_error");
-    } else if (result) call.finish(ok(result));
+      if (call.kind === "session/set_model" && error.code === RPC_INVALID_PARAMS) failModel();
+      else fail(error.code === ACP_AUTH_REQUIRED && call.kind !== "session/set_model" ? "agy_not_signed_in" : "agy_error");
+    } else if (result && (call.kind !== "session/new" || acceptSession(result))) call.finish(ok(result));
     else fail("acp_protocol");
   };
   child.stdout.on("data", (chunk: unknown) => {
@@ -190,6 +232,8 @@ export const createAgyAcp = (child: AgyProcess, deps: {
       return Promise.resolve(err("controls_unavailable"));
     }
     const id = ++nextId;
+    deps.onFact?.({ kind: "step", step: command.kind });
+    if (command.kind === "session/prompt") prompted = true;
     return new Promise((resolve) => {
       const timer = setTimeout(() => fail(timeoutError), timeoutMs);
       pending.set(id, { kind: command.kind, finish: (result) => {
@@ -203,12 +247,13 @@ export const createAgyAcp = (child: AgyProcess, deps: {
   const malformed = (): AcpResult<never> => { fail("acp_protocol"); return err("acp_protocol"); };
 
   return {
-    open: async ({ cwd, server, model, timeoutMs }: {
+    open: async ({ cwd, server, model: wanted, timeoutMs }: {
       readonly cwd: string; readonly server: AgyMcpServer; readonly model: string; readonly timeoutMs: number;
     }): Promise<AcpResult<void>> => {
       if (started) return err("conversation_busy");
       if (server.name !== deps.bridgeName || !isAgyBridgeName(server.name)) return err("controls_unavailable");
       started = true;
+      model = wanted;
       const deadline = performance.now() + timeoutMs;
       const startRequest = (command: Exclude<AcpCommand, { kind: "session/cancel" }>) => {
         const remaining = deadline - performance.now();
@@ -221,16 +266,19 @@ export const createAgyAcp = (child: AgyProcess, deps: {
         || object(object(initialized.value.agentCapabilities)?.mcpCapabilities)?.http !== true) return malformed();
       const created = await startRequest({ kind: "session/new", cwd, server });
       if (!created.ok) return created;
-      const id = created.value.sessionId;
-      if (typeof id !== "string" || id.length === 0 || id.length > 256) return malformed();
-      const selected = await startRequest({ kind: "session/set_model", sessionId: id, modelId: model });
+      if (sessionId === undefined) return malformed();
+      listed = listedModels(created.value);
+      deps.onFact?.({ kind: "models", listed });
+      // An empty list proves nothing. Let agy decide.
+      if (listed.length > 0 && !listed.includes(model)) { failModel(); return err("model_unavailable"); }
+      const selected = await startRequest({ kind: "session/set_model", sessionId, modelId: model });
       if (!selected.ok) return selected;
-      sessionId = id;
+      modelSelected = true;
       return ok(undefined);
     },
     prompt: async (prompt: readonly ObjectValue[], timeoutMs: number): Promise<AcpResult<AgyPromptReply>> => {
       if (failed !== undefined) return err(failed);
-      if (sessionId === undefined) return err("acp_protocol");
+      if (sessionId === undefined || !modelSelected) return err("acp_protocol");
       if (prompting) return err("conversation_busy");
       total = lineLength;
       prompting = true;

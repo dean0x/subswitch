@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { accessSync, closeSync, constants, lstatSync, openSync, readlinkSync, readSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { it } from "node:test";
-import { resolveTrustedAppBundle, resolveTrustedAppCli, type AppBundleTrustFs } from "../../src/binary-trust.js";
+import { resolveTrustedAppBundle, resolveTrustedAppCli, resolveTrustedHomebrewCli, type AppBundleTrustFs } from "../../src/binary-trust.js";
 import { ok } from "../../src/result.js";
 
 const bundle = "/Applications/Ollama.app";
@@ -57,7 +57,11 @@ it("accepts the installed Ollama CLI link without a start", (t) => {
   assert.ok(link.isSymbolicLink(), `Expected a CLI link at ${cliLink}`);
   assert.deepEqual(resolveTrustedAppCli(cliLink, fs, options), ok(bundledCli));
   assert.deepEqual(resolveTrustedAppCli(bundledCli, fs, options), ok(bundledCli));
-  if (lstatSync(homebrewCli, { throwIfNoEntry: false }) !== undefined) {
-    assert.deepEqual(resolveTrustedAppCli(homebrewCli, fs, options), ok(realpathSync.native(homebrewCli)));
-  }
+});
+
+it("accepts the installed Homebrew Ollama without a start", (t) => {
+  if (process.env["CI"]) return t.skip("Local install layout check; disabled on CI");
+  if (process.platform !== "darwin") return t.skip("The Homebrew layout requires macOS");
+  if (lstatSync(homebrewCli, { throwIfNoEntry: false }) === undefined) return t.skip(`No CLI link at ${homebrewCli}`);
+  assert.deepEqual(resolveTrustedHomebrewCli("/opt/homebrew", "ollama", fs), ok(realpathSync.native(homebrewCli)));
 });

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { ServerResponse } from "node:http";
-import { createAgyAcp } from "./agy-acp.js";
-import { agyAllowKey, type AgyHookEvidence, type AgyPrevention } from "./agy-controls.js";
+import { createAgyAcp, type AgyAcpFact } from "./agy-acp.js";
+import { agyBridgeKey, type AgyHookEvidence, type AgyPrevention } from "./agy-controls.js";
 import { createAgyConversations, type AgyConversationDeps, type AgyConversationReply, type AgySession } from "./agy-conversation.js";
 import { AGY_ERRORS, type AgyErrorCode } from "./agy-errors.js";
 import type { AgyToolUse } from "./agy-history.js";
@@ -35,6 +35,9 @@ export interface AgyLegProbe {
   readonly onCleanCancel?: AgyConversationDeps["onCleanCancel"];
   readonly onPrevention?: AgyConversationDeps["reportPrevention"];
   readonly onUsage?: AgyConversationDeps["recordUsage"];
+  readonly onFact?: (fact: AgyAcpFact) => void;
+  readonly onError?: (error: AgyErrorCode) => void;
+  readonly awaitRefusal?: AgyConversationDeps["awaitRefusal"];
 }
 
 interface AgyLegOptions {
@@ -51,9 +54,10 @@ interface AgyLegOptions {
 }
 
 const unavailable = (res: ServerResponse): boolean => res.destroyed || res.writableEnded;
-export const replyAgyFailure = (res: ServerResponse, error: AgyErrorCode): void => {
+export const replyAgyFailure = (res: ServerResponse, error: AgyErrorCode, detail?: string): void => {
   if (unavailable(res)) return;
-  const { status, type, text, headers } = AGY_ERRORS[error];
+  const { status, type, headers } = AGY_ERRORS[error];
+  const text = detail ?? AGY_ERRORS[error].text;
   if (res.headersSent) res.end(toAnthropicErrorSse(type, text));
   else respondJson(res, status, toAnthropicErrorBody(type, text), headers);
 };
@@ -137,7 +141,7 @@ const createReply = (res: ServerResponse, model: string, stream: boolean, pingIn
     },
     tools: (calls) => { send("tool_use", calls); },
     end: ({ stopReason }) => { send(stopReason === "max_turn_requests" || stopReason === "cancelled" ? "end_turn" : stopReason); },
-    fail: (error) => { if (!finished) { finish(); replyAgyFailure(res, error); } },
+    fail: (error, detail) => { if (!finished) { finish(); replyAgyFailure(res, error, detail); } },
   };
   return { reply, done };
 };
@@ -150,7 +154,7 @@ AgyConversationDeps["start"] => async (context) => {
   const { mcp, provider } = options;
   const { signal } = context;
   if (signal.aborted) return err("relay_shutting_down");
-  const created = await workspaces.create();
+  const created = await workspaces.create(context.currentTurn()?.tools.map(({ name }) => name));
   if (!created.ok) return err(created.error.code);
   const workspace = created.value;
   const remove = async (): Promise<void> => {
@@ -222,7 +226,8 @@ AgyConversationDeps["start"] => async (context) => {
     if (signal.aborted) { await stop(); return err("relay_shutting_down"); }
     const { server } = binding.value;
     const acp = createAgyAcp(child, { ...context, bridgeName: workspace.bridgeName, tools: context.permissionTools,
-      ...(options.probe === undefined ? {} : { admitPrompt: options.probe.admitPrompt }) });
+      ...(options.probe === undefined ? {} : { admitPrompt: options.probe.admitPrompt }),
+      ...(options.probe?.onFact === undefined ? {} : { onFact: options.probe.onFact }) });
     const opened = await acp.open({ cwd: workspace.cwd, server, model: context.model, timeoutMs: provider.startTimeoutMs });
     if (!opened.ok) { await stop(); return opened; }
     const checkControls: AgySession["checkControls"] = async (phase) => {
@@ -233,7 +238,7 @@ AgyConversationDeps["start"] => async (context) => {
       if (typeof phase !== "string") {
         const needed = new Map<string, number>();
         for (const name of phase) {
-          const key = agyAllowKey(`mcp_${workspace.bridgeName}_${name}`);
+          const key = agyBridgeKey(workspace.bridgeName, name);
           const count = (needed.get(key) ?? 0) + 1;
           if ((evidence.allows.get(key) ?? 0) < count) return err("controls_unavailable");
           needed.set(key, count);
@@ -284,11 +289,15 @@ export const createAgyLeg = (options: AgyLegOptions): ProviderHandler & { close(
     preparation = undefined;
     return err("start_failed" as const);
   });
-  const report = (error: AgyErrorCode): void => { logger.log("warn", AGY_ERRORS[error].event); };
+  const report = (error: AgyErrorCode): void => {
+    logger.log("warn", AGY_ERRORS[error].event);
+    options.probe?.onError?.(error);
+  };
   const conversations = createAgyConversations(provider, {
     ...(options.probe === undefined ? {} : { admitResults: options.probe.admitResults }),
     ...(options.probe?.admitTools === undefined ? {} : { admitTools: options.probe.admitTools }),
     ...(options.probe?.onCleanCancel === undefined ? {} : { onCleanCancel: options.probe.onCleanCancel }),
+    ...(options.probe?.awaitRefusal === undefined ? {} : { awaitRefusal: options.probe.awaitRefusal }),
     ...(now === undefined ? {} : { now }), ...(onStart === undefined ? {} : { onStart }),
     start: async (context) => {
       const ready = await prepare();

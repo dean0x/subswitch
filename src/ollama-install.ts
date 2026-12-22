@@ -1,5 +1,5 @@
 import { addAbortListener } from "node:events";
-import { resolveTrustedAppBundle, resolveTrustedAppCli, type AppBundleTrustFs } from "./binary-trust.js";
+import { resolveTrustedAppBundle, resolveTrustedAppCli, resolveTrustedHomebrewCli, type AppBundleTrustFs } from "./binary-trust.js";
 import type { OllamaInstallKind } from "./ollama-errors.js";
 import type { OllamaHttpFailure } from "./ollama-http.js";
 import type { OllamaStartContext, OllamaStartDeps } from "./ollama-start-gate.js";
@@ -26,12 +26,13 @@ export function detectOllamaInstall(address: string, fs: AppBundleTrustFs): Resu
     const cli = resolveTrustedAppCli(`${bundle}/Contents/Resources/ollama`, fs, options);
     if (cli.ok) return ok({ kind: "app_bundle", launcher: "server", command: cli.value, args: ["serve"] });
   }
-  for (const candidate of ["/usr/local/bin/ollama", "/opt/homebrew/bin/ollama"]) {
-    const cli = resolveTrustedAppCli(candidate, fs, options);
+  for (const prefix of ["/usr/local", "/opt/homebrew"] as const) {
+    const plain = resolveTrustedAppCli(`${prefix}/bin/ollama`, fs, options);
+    const cli = plain.ok ? plain : resolveTrustedHomebrewCli(prefix, "ollama", fs);
     if (!cli.ok) continue;
     let kind: OllamaInstallKind = "other";
     if (app?.ok === true && cli.value.startsWith(`${app.value.bundle}/`)) kind = "app_bundle";
-    else if (candidate.startsWith("/opt/homebrew/") || cli.value.startsWith("/usr/local/Cellar/")) kind = "homebrew";
+    else if (prefix === "/opt/homebrew" || cli.value.startsWith("/usr/local/Cellar/")) kind = "homebrew";
     return ok({ kind, launcher: "server", command: cli.value, args: ["serve"] });
   }
   return err("binary_missing");

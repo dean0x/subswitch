@@ -104,7 +104,7 @@ it("reports no rows for unsafe or invalid snapshots", async t => {
 it("shows the install page or explains how the relay fills an empty list", async t => {
   const { run, address, directory } = await fixture(t);
   const missing = await run(["models"]);
-  assert.match(missing.stdout, /Subswitch found no Ollama that it can start\..*Homebrew on Apple silicon; start it yourself, then the route works\..*https:\/\/ollama\.com\/download/);
+  assert.match(missing.stdout, /Subswitch found no Ollama that it can start\. To install Ollama, go to https:\/\/ollama\.com\/download/);
   assert.ok(missing.calls.some(call => call.startsWith("Ollama install check")));
   const empty = await run(["models"], "present");
   assert.match(empty.stdout, /The relay fills this list after it reads the local server\./);
