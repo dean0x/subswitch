@@ -8,7 +8,7 @@ it("defines one reply and distinct event for each agy failure", () => {
     "acp_protocol", "agy_error", "agy_not_signed_in", "bad_id", "binary_missing", "builtin_tool_blocked", "busy",
     "controls_unavailable", "conversation_busy", "conversation_cap", "document_unsupported", "eviction_pending", "forced_tool_choice",
     "image_unsupported", "invalid_request", "late_tool_call", "launcher_unverified", "permission_unanswerable", "process_cap",
-    "process_exited", "prompt_too_large", "relay_shutting_down", "result_not_used", "start_failed", "start_timeout",
+    "process_check_timeout", "process_exited", "prompt_too_large", "relay_shutting_down", "result_not_used", "start_failed", "start_timeout",
     "stop_sequences_unsupported", "stream_idle", "system_text_changed", "tool_id_collision", "tool_list_changed",
     "tool_result_too_large", "tool_results_mismatch", "too_many_tool_calls", "turn_timeout", "version_unsupported",
   ]));
@@ -16,16 +16,17 @@ it("defines one reply and distinct event for each agy failure", () => {
   assert.equal(new Set(entries.map(row => row.event)).size, entries.length);
   for (const [code, row] of Object.entries(AGY_ERRORS)) {
     assert.match(row.event, /^agy_[a-z_]+$/);
-    if (code !== "eviction_pending") assert.deepEqual(row.headers, { "x-should-retry": "false" });
+    assert.deepEqual(row.headers, code === "eviction_pending" || code === "process_check_timeout"
+      ? { "retry-after": "30" } : { "x-should-retry": "false" });
     assert.ok(row.text.length > 0);
   }
 });
 
-it("permits a retry after a start fails to complete eviction", () => {
+it("permits a retry after a start cannot complete eviction or the process check", () => {
   assert.partialDeepStrictEqual(AGY_ERRORS, {
     eviction_pending: { status: 429, type: "rate_limit_error", text: "Subswitch did not start agy because cleanup did not finish." },
+    process_check_timeout: { status: 503, type: "api_error", text: "The check of the new agy process did not finish in time." },
   });
-  assert.deepEqual(AGY_ERRORS.eviction_pending.headers, { "retry-after": "30" });
 });
 
 it("gives a fixed sign-in hint and no CLI detail in a turn failure", () => {
@@ -51,6 +52,7 @@ it("defines hard limits for the ACP, MCP, tool, and retry boundaries", () => {
     maxMcpBodyBytes: 1_048_576,
     mcpOpenRequestReserve: 2,
     maxMcpSessionsPerCapability: 1,
+    processStartCheckMs: 2_000,
     startRetryDelayMs: 30_000,
   });
 });

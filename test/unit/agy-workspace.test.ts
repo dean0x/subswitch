@@ -234,7 +234,7 @@ it("does not remove a workspace or query a group when the sweep is off", async (
   const signalGroup = t.mock.fn(() => "gone" as const);
   await writeFile(join(dirname(workspace.cwd), recordName), record, { mode: 0o600 });
   assert.ok((await prepareAgyWorkspaces(root, port, { ...deps(), sweep: () => false,
-    processes: { groupId: async () => 42, startTime: async () => identity, signalGroup } })).ok);
+    processes: { groupId: async () => 42, startTime: async () => ok(identity), signalGroup } })).ok);
   assert.ok((await manager.check(workspace)).ok);
   assert.equal(signalGroup.mock.callCount(), 0);
 });
@@ -242,7 +242,8 @@ it("does not remove a workspace or query a group when the sweep is off", async (
 for (const [label, saved, probe, start, own, permissions, expected, exists] of [
   ["a gone group", record, "gone", identity, 42, 0o600, [0], false],
   ["a reused group", record, "sent", "different", 42, 0o600, [0], true],
-  ["a group without a readable leader", record, "sent", undefined, 42, 0o600, [0], true],
+  ["a group without a readable leader", record, "sent", err("process_missing" as const), 42, 0o600, [0], true],
+  ["a start-time query that times out", record, "sent", err("timeout" as const), 42, 0o600, [0], true],
   ["an unreadable group", record, "unknown", identity, 42, 0o600, [0], true],
   ["the relay group", record, "sent", identity, group, 0o600, [], true],
   ["an unknown relay group", record, "sent", identity, undefined, 0o600, [], true],
@@ -256,7 +257,7 @@ for (const [label, saved, probe, start, own, permissions, expected, exists] of [
     await writeFile(join(dirname(workspace.cwd), recordName), saved, { mode: permissions });
     const signalGroup = t.mock.fn((_pid: number, _signal: NodeJS.Signals | 0) => probe);
     const ready = await prepareAgyWorkspaces(root, port, { ...deps(),
-      processes: { groupId: async () => own, startTime: async () => start, signalGroup } });
+      processes: { groupId: async () => own, startTime: async () => typeof start === "string" ? ok(start) : start, signalGroup } });
     assert.ok(ready.ok);
     assert.equal((await manager.check(workspace)).ok, exists);
     assert.deepEqual(signalGroup.mock.calls.map(({ arguments: [pid, signal] }) => [pid, signal]), expected.map(s => [group, s]));
@@ -285,7 +286,7 @@ it("keeps a workspace with a linked process record without probing the group", a
   await symlink(outside, join(dirname(workspace.cwd), recordName));
   const signalGroup = t.mock.fn(() => "gone" as const);
   assert.ok((await prepareAgyWorkspaces(root, port, { ...deps(),
-    processes: { groupId: async () => 42, startTime: async () => identity, signalGroup } })).ok);
+    processes: { groupId: async () => 42, startTime: async () => ok(identity), signalGroup } })).ok);
   assert.ok((await manager.check(workspace)).ok);
   assert.equal(signalGroup.mock.callCount(), 0);
 });
@@ -304,7 +305,7 @@ for (const [label, aftermath, expected, exists] of [
     const sent: NodeJS.Signals[] = [];
     const ready = await prepareAgyWorkspaces(root, port, { ...deps(), processes: {
       groupId: async () => 42,
-      startTime: async () => aftermath === "reused" && sent.length > 0 ? "different" : identity,
+      startTime: async () => ok(aftermath === "reused" && sent.length > 0 ? "different" : identity),
       signalGroup: (pid, signal) => {
         assert.equal(pid, group);
         if (signal === 0) return stopped ? "gone" : "sent";

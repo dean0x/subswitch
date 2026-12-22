@@ -31,7 +31,7 @@ class FakeAgy extends EventEmitter {
 }
 
 const fixture = ({ binaryPath = alias, header = macho, missing = false, notExecutable = false, unreadable = false,
-  replaceOnRead = false, binaryStat = {}, parentStat = {}, env = {}, term = false, spawnOverride }: {
+  replaceOnRead = false, binaryStat = {}, parentStat = {}, env = {}, term = false, spawnOverride, processIdentity }: {
   readonly binaryPath?: string | null;
   readonly header?: Buffer;
   readonly missing?: boolean;
@@ -43,6 +43,7 @@ const fixture = ({ binaryPath = alias, header = macho, missing = false, notExecu
   readonly env?: NodeJS.ProcessEnv;
   readonly term?: boolean;
   readonly spawnOverride?: (args: Parameters<CursorSpawn>[1]) => ReturnType<CursorSpawn> | undefined;
+  readonly processIdentity?: NonNullable<Parameters<typeof createAgyRunner>[1]["processIdentity"]>;
 } = {}) => {
   const calls: Parameters<CursorSpawn>[] = [];
   const reads: [string, number][] = [];
@@ -80,6 +81,7 @@ const fixture = ({ binaryPath = alias, header = macho, missing = false, notExecu
       return child;
     },
     signalGroup: (_pid, signal) => { signals.push(signal); return term && signal === "SIGTERM"; },
+    ...(processIdentity === undefined ? {} : { processIdentity }),
   });
   const child = (index = 0) => {
     const result = children[index];
@@ -221,6 +223,18 @@ for (const [name, next] of [["an unknown launcher", Buffer.from("#!/bin/sh\n")],
     assert.equal(calls.length, 1);
   });
 }
+
+it("accepts a slow start-time read within the two-second start budget", async () => {
+  const time = "Thu Jan  1 00:00:00 2026";
+  const startTime = async (_pid: number, timeoutMs = 200) => timeoutMs >= 1000 ? ok(time) : err("timeout" as const);
+  const { runner, child } = fixture({ processIdentity: { startTime, gone: () => true } });
+  const pending = runner.start(cwd);
+  child().finish("1.6.1\n");
+  const result = await pending;
+  assert.ok(result.ok && result.value.identity);
+  child(1).finish("");
+  assert.deepEqual(await result.value.identity.startTime, ok(time));
+});
 
 it("refuses an already aborted check without a child start", async () => {
   const { runner, calls } = fixture();

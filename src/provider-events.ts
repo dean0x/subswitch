@@ -184,6 +184,7 @@ export const AGY_EVENTS = {
   launcherUnverified: "agy_launcher_unverified",
   permissionUnanswerable: "agy_permission_unanswerable",
   processCap: "agy_process_cap",
+  processCheckTimeout: "agy_process_check_timeout",
   processExited: "agy_process_exited",
   promptTooLarge: "agy_prompt_too_large",
   relayShuttingDown: "agy_relay_shutting_down",

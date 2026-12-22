@@ -196,7 +196,15 @@ const startSession = (options: AgyLegOptions, ready: AgyLegRuntime): AgyConversa
   try {
     if (identity !== undefined) {
       const time = await identity.startTime;
-      if (time === undefined || !(await workspaces.markStarted(workspace, identity.pid, time)).ok) {
+      if (!time.ok) {
+        await stop();
+        switch (time.error) {
+          case "timeout": return err("process_check_timeout");
+          case "process_missing": return err("process_exited");
+          case "query_failed": return err("controls_unavailable");
+        }
+      }
+      if (!(await workspaces.markStarted(workspace, identity.pid, time.value)).ok) {
         await stop();
         return err("controls_unavailable");
       }

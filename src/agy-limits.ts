@@ -15,5 +15,6 @@ export const AGY_FIXED_LIMITS = {
   // Add this reserve to maxHeldCalls for the open MCP request cap.
   mcpOpenRequestReserve: 2,
   maxMcpSessionsPerCapability: 1,
+  processStartCheckMs: 2_000,
   startRetryDelayMs: 30_000,
 } as const;

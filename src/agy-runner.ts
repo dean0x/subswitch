@@ -24,7 +24,7 @@ type AgyLayoutError = "binary_missing" | "launcher_unverified";
 export type AgyStartError = Extract<AgyErrorCode, AgyLayoutError | "controls_unavailable" | "version_unsupported"
   | "start_failed" | "start_timeout" | "relay_shutting_down">;
 export type AgyProcess = CliProcess<"process_exited" | "acp_protocol" | "start_failed"> & {
-  readonly identity?: { readonly pid: number; readonly startTime: Promise<string | undefined>; readonly gone: () => boolean };
+  readonly identity?: { readonly pid: number; readonly startTime: ReturnType<AgyStartTime>; readonly gone: () => boolean };
 };
 
 export const createAgyGroupOwner = (signalGroup: SignalGroup) => {
@@ -135,7 +135,8 @@ export const createAgyRunner = (binaryPath: string | undefined, io: {
       return err("start_failed");
     }
     return ok({ ...tracked.value, identity: { pid,
-      startTime: processIdentity.startTime(pid).catch(() => undefined), gone: () => processIdentity.gone(pid) } });
+      startTime: processIdentity.startTime(pid, AGY_FIXED_LIMITS.processStartCheckMs).catch(() => err("query_failed" as const)),
+      gone: () => processIdentity.gone(pid) } });
   };
 
   const versionCheck = async (cwd: string, signal?: AbortSignal):

@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { it, type TestContext } from "node:test";
 import { prepareAgyWorkspaces } from "../../src/agy-workspace.js";
+import { err } from "../../src/result.js";
 import { readAgyProcessStartTime } from "../../src/server.js";
 import { agyRelayFixture, agyRequest } from "../helpers/agy-relay-fixture.js";
 
@@ -65,9 +66,9 @@ it("stops a stale child that ignores stdin EOF before it removes the workspace",
   assert.ok(workspace.ok);
   try {
     const startTime = await readAgyProcessStartTime(child.pid);
-    assert.ok(startTime);
+    assert.ok(startTime.ok);
     assert.ok((await prepared.value.markPending(workspace.value)).ok);
-    assert.ok((await prepared.value.markStarted(workspace.value, child.pid, startTime)).ok);
+    assert.ok((await prepared.value.markStarted(workspace.value, child.pid, startTime.value)).ok);
     const signals: (NodeJS.Signals | 0)[] = [];
     const swept = await prepareAgyWorkspaces(dir, port, { entryPath, processes: {
       groupId: async () => 1,
@@ -81,6 +82,8 @@ it("stops a stale child that ignores stdin EOF before it removes the workspace",
     } });
     assert.ok(swept.ok);
     assert.deepEqual(await child.exited, [null, "SIGTERM"]);
+    assert.deepEqual(await readAgyProcessStartTime(child.pid), err("process_missing"));
+    assert.deepEqual(await readAgyProcessStartTime(0), err("query_failed"));
     assert.deepEqual(await readdir(dirname(dirname(workspace.value.cwd))), [], JSON.stringify(signals));
   } finally { await prepared.value.remove(workspace.value); }
 });

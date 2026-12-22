@@ -33,7 +33,8 @@ const MAX_SWEEP_MS = 3000;
 const POLL_MS = 50;
 const groupNumber = (pid: number): boolean => Number.isInteger(pid) && pid > 1 && pid <= 0x7fffffff;
 
-export type AgyStartTime = (pid: number) => Promise<string | undefined>;
+export type AgyProcessQueryError = "timeout" | "process_missing" | "query_failed";
+export type AgyStartTime = (pid: number, timeoutMs?: number) => Promise<Result<string, AgyProcessQueryError>>;
 interface SweepProcesses {
   readonly groupId: () => Promise<number | undefined>;
   readonly startTime: AgyStartTime;
@@ -221,7 +222,11 @@ const staleOwnerGone = async (path: string, options: AgyWorkspaceOptions, active
   const probe = () => processes.signalGroup(pid, 0);
   const status = probe();
   if (status !== "sent") return status === "gone";
-  const matches = async () => active() && await processes.startTime(pid) === time && active();
+  const matches = async () => {
+    if (!active()) return false;
+    const result = await processes.startTime(pid);
+    return result.ok && result.value === time && active();
+  };
   if (!await matches()) return false;
   const clock = options.clock ?? sweepClock;
   const term = processes.signalGroup(pid, "SIGTERM");

@@ -1190,6 +1190,8 @@ Subswitch sees the call only when `agy` reports it. A stop does not prove that t
 Before Subswitch sends a tool call to Claude Code, it requires a new hook record for that call.
 Without the record, the turn stops with `controls_unavailable`: “Subswitch could not set up the required agy tool controls.”
 Subswitch checks the hook files again before each prompt and before it returns tool results.
+If the check of the new `agy` process exceeds 2 s, Subswitch returns `process_check_timeout` (HTTP 503).
+The client can retry after 30 s.
 
 A stop reaches the process group of `agy`. A command that `agy` starts in its own process group can continue after the stop.
 It is not known if `agy` starts commands in separate process groups.

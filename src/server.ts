@@ -8,7 +8,7 @@ import { createAgyLeg, replyAgyFailure, type AgyLegProbe, type AgyLegRuntime } f
 import { AGY_MCP_PATH, createAgyMcp, type AgyMcp } from "./agy-mcp.js";
 import { createAgyGroupOwner, createAgyRunner, type AgyRunner, type AgyStartError } from "./agy-runner.js";
 import { AGY_LOGIN_COMMAND } from "./agy-contract.js";
-import { prepareAgyWorkspaces, type AgyWorkspaceOptions } from "./agy-workspace.js";
+import { prepareAgyWorkspaces, type AgyProcessQueryError, type AgyStartTime, type AgyWorkspaceOptions } from "./agy-workspace.js";
 import { CursorConversations } from "./cursor-conversations.js";
 import { isTrustedBinaryFile, type BinaryTrustFs } from "./binary-trust.js";
 import { CURSOR_ERRORS, CURSOR_START_RETRY_DELAY_MS, cursorStartupReply, isRetryableCursorStart, type CursorErrorCode } from "./cursor-errors.js";
@@ -318,21 +318,32 @@ const spawnCli: CliSpawn = (path, args, { cwd, env }) => spawn(path, args, {
   cwd, env: { ...env, NODE_V8_COVERAGE: undefined }, detached: true, stdio: "pipe",
 });
 
-const queryAgyProcess = (pid: number, fields: readonly string[]): Promise<string | undefined> => new Promise((resolve) => {
-  if (!Number.isInteger(pid) || pid <= 1 || pid > 0x7fffffff) { resolve(undefined); return; }
+const queryAgyProcess = (pid: number, fields: readonly string[], timeout = 200):
+Promise<Result<string, AgyProcessQueryError>> => new Promise((resolve) => {
+  if (!Number.isInteger(pid) || pid <= 1 || pid > 0x7fffffff) { resolve(err("query_failed")); return; }
   execFile("/bin/ps", ["-p", String(pid), ...fields], {
-    env: { LC_ALL: "C", TZ: "UTC" }, timeout: 200, killSignal: "SIGKILL", maxBuffer: 256,
-  }, (error, output) => resolve(error === null ? output.trim() : undefined));
+    env: { LC_ALL: "C", TZ: "UTC" }, timeout, killSignal: "SIGKILL", maxBuffer: 256,
+  }, (error, output, diagnostic) => {
+    if (error === null) resolve(ok(output.trim()));
+    else if (error.killed && error.signal === "SIGKILL" && error.code === null) resolve(err("timeout"));
+    // With no headings and no match, ps exits with status 1 and no output.
+    else if (error.code === 1 && output.trim() === "" && diagnostic.trim() === "") resolve(err("process_missing"));
+    else resolve(err("query_failed"));
+  });
 });
 
-export const readAgyProcessStartTime = async (pid: number): Promise<string | undefined> => {
-  const output = await queryAgyProcess(pid, ["-o", "pid=", "-o", "lstart="]);
-  return output === undefined ? undefined : new RegExp(`^${pid} +([^\\r\\n]+)$`).exec(output)?.[1];
+export const readAgyProcessStartTime: AgyStartTime = async (pid, timeout) => {
+  const output = await queryAgyProcess(pid, ["-o", "pid=", "-o", "lstart="], timeout);
+  if (!output.ok) return output;
+  const time = new RegExp(`^${pid} +([^\\r\\n]+)$`).exec(output.value)?.[1];
+  return time === undefined ? err("query_failed") : ok(time);
 };
 
 // Read the group ID only for this relay. Never signal the relay's own group in a sweep.
 const readRelayGroup = async (): Promise<number | undefined> => {
-  const group = Number(await queryAgyProcess(process.pid, ["-o", "pgid="]));
+  const output = await queryAgyProcess(process.pid, ["-o", "pgid="]);
+  if (!output.ok) return undefined;
+  const group = Number(output.value);
   return Number.isInteger(group) && group > 0 ? group : undefined;
 };
 

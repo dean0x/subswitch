@@ -246,7 +246,8 @@ it("does not prepare agy on bind, health, a token count, a bad ID or an invalid 
 const legFixture = async (t: TestContext, scenario: Parameters<typeof fakeAgy>[1],
   options: { breakWorkspace?: boolean; breakBridge?: boolean; missingHook?: boolean; idleMs?: number;
     limits?: Partial<import("../../src/config.js").Config["providers"]["agy"]>; failStart?: boolean;
-    beforePrepare?: (attempt: number) => Promise<boolean>; blockOwnerRecord?: "pending" | "started" } = {}) => {
+    beforePrepare?: (attempt: number) => Promise<boolean>; blockOwnerRecord?: "pending" | "started";
+    firstStartReadError?: "timeout" | "process_missing" | "query_failed" } = {}) => {
   const dir = await mkdtemp(join(tmpdir(), "subswitch-agy-wire-"));
   const signals: NodeJS.Signals[] = [];
   const spawns = t.mock.fn(scenario?.observeSpawn);
@@ -297,6 +298,8 @@ const legFixture = async (t: TestContext, scenario: Parameters<typeof fakeAgy>[1
       lstat: (path) => ({ uid: 100, mode: 0o755, isFile: () => (path === entryPath && !missingHook) || path === nodePath,
         isDirectory: () => path !== entryPath && path !== nodePath }) } });
   let prepares = 0;
+  let starts = 0;
+  let exits = 0;
   const prepare = async () => {
     if (await options.beforePrepare?.(++prepares) === false) return err("controls_unavailable" as const);
     if (!prepared.ok) return err(prepared.error.code);
@@ -309,10 +312,14 @@ const legFixture = async (t: TestContext, scenario: Parameters<typeof fakeAgy>[1
     const runner = { start: async (...args: Parameters<typeof fake.runner.start>) => {
       if (options.failStart) return err("start_failed" as const);
       const result = await fake.runner.start(...args);
-      if (!result.ok || options.blockOwnerRecord !== "started") return result;
+      if (!result.ok) return result;
+      const fault = ++starts === 1 ? options.firstStartReadError : undefined;
       let gone = false;
-      void result.value.exited.then(() => { gone = true; });
-      return ok({ ...result.value, identity: { pid: 50001, startTime: Promise.resolve("Thu Jan  1 00:00:00 2026"), gone: () => gone } });
+      void result.value.exited.then(() => { gone = true; exits++; });
+      if (options.blockOwnerRecord !== "started" && options.firstStartReadError === undefined) return result;
+      const time = "Thu Jan  1 00:00:00 2026";
+      const startTime = fault === undefined ? ok(time) : err(fault);
+      return ok({ ...result.value, identity: { pid: 50000 + starts, startTime: Promise.resolve(startTime), gone: () => gone } });
     } };
     const block = async () => err({ code: "controls_unavailable", cause: "workspace_unsafe" } as const);
     return ok({ runner, workspaces: { ...workspaces, create,
@@ -332,8 +339,9 @@ const legFixture = async (t: TestContext, scenario: Parameters<typeof fakeAgy>[1
     assert.ok(file);
     return readFile(join(usagePath, file), "utf8");
   };
-  return { post, logs, signals, spawns, bridgePosts, secondRequest: secondRequest.promise, advance: () => { now += 31_000; },
-    loseHook: () => { missingHook = true; }, close: () => handler?.close?.(), readUsageFile, dir,
+  return { post, logs, signals, spawns, bridgePosts, get exits() { return exits; },
+    secondRequest: secondRequest.promise, advance: () => { now += 31_000; },
+    loseHook: () => { missingHook = true; }, close: () => handler?.close?.(), readUsageFile, dir, port,
     trace: () => readFile(join(dir, "trace.jsonl"), "utf8"), files: () => readdir(dir) };
 };
 
@@ -353,6 +361,44 @@ it("streams only text and pings, sends per-turn usage, and records one line per 
   const data = (await fixture.readUsageFile()).trim();
   assert.partialDeepStrictEqual(JSON.parse(data), { inputTokens: 12, outputTokens: 3, source: "acp", outcome: "end_turn" });
   assert.doesNotMatch(data, /FAKE-AGY/);
+});
+
+it("permits a retry after a start-time read times out and cleans up before it refuses", async (t) => {
+  const fixture = await legFixture(t, {}, { firstStartReadError: "timeout", limits: { maxLiveProcesses: 1 } });
+  const request = agyRequest("fixture", false);
+  const refusal = await fixture.post(request);
+  assert.equal(refusal.status, 503);
+  assert.equal(refusal.headers.get("retry-after"), "30");
+  assert.equal(refusal.headers.get("x-should-retry"), null);
+  assert.deepEqual(await refusal.json(), { type: "error", error: { type: "api_error",
+    message: "The check of the new agy process did not finish in time." } });
+  assert.deepEqual(fixture.logs, ["agy_process_check_timeout"]);
+  assert.deepEqual(fixture.signals, ["SIGTERM"]);
+  assert.equal(fixture.exits, 1);
+  assert.deepEqual(await readdir(join(fixture.dir, "agy", String(fixture.port))), []);
+
+  const beforeDeadline = await fixture.post(request);
+  assert.equal(beforeDeadline.status, 503);
+  assert.equal(beforeDeadline.headers.get("retry-after"), "30");
+  await beforeDeadline.text();
+  assert.equal(fixture.spawns.mock.callCount(), 2);
+  fixture.advance();
+  const retry = await fixture.post(request);
+  assert.equal(retry.status, 200);
+  await retry.text();
+  assert.equal(fixture.spawns.mock.callCount(), 4);
+});
+
+for (const [fault, status, code] of [
+  ["process_missing", 502, "process_exited"],
+  ["query_failed", 503, "controls_unavailable"],
+] as const) it(`reports ${code} when the start-time reader returns ${fault}`, async (t) => {
+  const fixture = await legFixture(t, {}, { firstStartReadError: fault });
+  const refusal = await fixture.post(agyRequest("fixture", false));
+  assert.equal(refusal.status, status);
+  assert.equal(refusal.headers.get("x-should-retry"), "false");
+  assert.deepEqual(await refusal.json(), { type: "error", error: { type: "api_error", message: AGY_ERRORS[code].text } });
+  assert.deepEqual(fixture.logs, [AGY_ERRORS[code].event]);
 });
 
 for (const phase of ["pending", "started"] as const) it(`fails closed if it cannot write the ${phase} process record`, async (t) => {

@@ -21,6 +21,11 @@ export const AGY_ERRORS = {
     status: 504, type: "api_error", event: AGY_EVENTS.startupTimeout, headers: NO_RETRY,
     text: "Subswitch timed out before agy was ready.",
   },
+  process_check_timeout: {
+    status: 503, type: "api_error", event: AGY_EVENTS.processCheckTimeout,
+    headers: { "retry-after": String(AGY_FIXED_LIMITS.startRetryDelayMs / 1000) },
+    text: "The check of the new agy process did not finish in time.",
+  },
   turn_timeout: {
     status: 504, type: "api_error", event: AGY_EVENTS.turnTimeout, headers: NO_RETRY,
     text: "The agy turn reached its time limit.",
