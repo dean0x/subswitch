@@ -25,7 +25,7 @@ import { answerAccepted, answerFit, anthropicStub, askLine, blocksOf, checkToolR
 import { nativeProcess } from "./native-process.js";
 import { pinnedBinary, pinnedPlan, pinnedSpawn, type ChildSpawn, type PinnedBinary } from "./ollama-live-binary.js";
 import { allowedAddress, BodyFacts, CALLS, captureBody, CASE_MS, clientProfile, COUNT, createLedger, directChat, FAILURES, gatedConnection,
-  getLocal, HOST, listenerPids, MESSAGES, MODEL, ollamaErrorCode, permittedStore, portFree, readShow, readTags, REQUEST_BYTES,
+  getLocal, HOST, listenerPids, MESSAGES, MODEL, ollamaErrorCode, OVERFLOW_RELAY, permittedStore, portFree, readShow, readTags, REQUEST_BYTES,
   RUN_MS, SCRATCH_PORT, startChild, stopOwned, TOKENS, TOOL_TOKENS, trackChild, type Ledger } from "./ollama-live-safety.js";
 
 const REPO = fileURLToPath(new URL("../../", import.meta.url));
@@ -34,7 +34,7 @@ const QUALIFIED = `ollama:${MODEL}`;
 const MIN_CONTEXT = 32_768;
 const IO_LIMIT = 1024 * 1024;
 const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
-export const LIVE_PHRASE = "start the Ollama live check: 6 requests, chats and tools per case, 1024 tokens or 4096 for tools, 300 seconds per case, 45 minutes total, zero retries, zero Anthropic sends";
+export const LIVE_PHRASE = "start the Ollama live check: 6 requests, chats and tools per case, 8 requests for overflow, 1024 tokens or 4096 for tools, 300 seconds per case, 45 minutes total, zero retries, zero Anthropic sends";
 /** Only the live mode has these values. */
 interface LiveInputs { readonly modelStore: string; readonly binary: PinnedBinary }
 type Args = LiveArguments & { readonly live?: LiveInputs };
@@ -323,10 +323,10 @@ async function exercise(args: Args, scratch: string, report: Report, ledger: Led
   const socket = join(scratch, "relay.sock");
   const admission = startAdmission(socket, ledger, auth, fixture.readOutput, report);
   const through = (budget: OllamaHttpBudget, body: unknown, cancel = false) => relayPost(relayPort, auth, budget, body, cancel);
-  const run = async (name: z.infer<typeof Case>["name"], task: (budget: OllamaHttpBudget) => Promise<Facts>, tool = false) => {
+  const run = async (name: z.infer<typeof Case>["name"], task: (budget: OllamaHttpBudget) => Promise<Facts>, tool = false, relay = CALLS) => {
     if (ledger.signal.aborted) return;
     const start = performance.now();
-    const { budget, counts } = ledger.begin(tool);
+    const { budget, counts } = ledger.begin(tool, relay);
     const facts = await task(budget).catch((): Facts => ({ result: "failed" }));
     if (budget.signal.aborted && !ledger.signal.aborted) ledger.fail("case_cap");
     report.cases.push({ name, ms: elapsed(start), ...counts, ...facts, result: ledger.signal.aborted ? "failed" : facts.result });
@@ -417,17 +417,24 @@ async function exercise(args: Args, scratch: string, report: Report, ledger: Led
       const last = await through(b, { ...body, messages: [...history, { role: "assistant", content: next.body?.["content"] }, user("Repeat the name.")] });
       return { result: verdict(textFit(next.body, fixtureName) && textFit(last.body, fixtureName)) };
     }, true);
-    const client = async (b: OllamaHttpBudget, overflow: boolean) => {
+    const client = async (b: OllamaHttpBudget, argv: readonly string[], tokens: number) => {
       if (dry) return undefined;
-      const argv = claudePrintArgs({ tools: overflow ? "" : "Read", allowedTools: overflow ? "" : "Read(./package.json)", model: SMALL });
-      if (overflow) argv.splice(argv.length - 1, 1, "stream-json", "--verbose");
-      argv.push("--session-id", randomUUID(), "--max-turns", overflow ? "4" : "3", "--", overflow ?
-        `${" word".repeat(20_000)}\nSummarize the words.` : "Use Read on ./package.json. Return the name from the file.");
       return nativeProcess("/usr/bin/sandbox-exec", ["-p", clientProfile(relayPort, homedir()), "/usr/bin/env", "claude", ...argv], { cwd: folder.value,
-        env: { PATH: env["PATH"], HOME: clientHome, CLAUDE_CONFIG_DIR: clientConfig, ...claudeClientEnv(overflow ? TOKENS : TOOL_TOKENS),
+        env: { PATH: env["PATH"], HOME: clientHome, CLAUDE_CONFIG_DIR: clientConfig, ...claudeClientEnv(tokens),
           ANTHROPIC_BASE_URL: `http://${HOST}:${relayPort}`, ANTHROPIC_AUTH_TOKEN: auth, ANTHROPIC_DEFAULT_HAIKU_MODEL: SMALL,
-          CLAUDE_CODE_MAX_RETRIES: "0", ...(overflow ? { CLAUDE_CODE_AUTO_COMPACT_WINDOW: "8192" } : {}) },
+          CLAUDE_CODE_MAX_RETRIES: "0" },
         signal: b.signal, timeoutMs: CASE_MS, maxBytes: IO_LIMIT });
+    };
+    const readClient = (b: OllamaHttpBudget) => client(b, [...claudePrintArgs({ tools: "Read", allowedTools: "Read(./package.json)", model: SMALL }),
+      "--session-id", randomUUID(), "--max-turns", "3", "--", "Use Read on ./package.json. Return the name from the file."], TOOL_TOKENS);
+    /** One prompt alone never compacts. So the client continues a short session with a prompt that the relay refuses. */
+    const compactClient = async (b: OllamaHttpBudget, tooLong: string) => {
+      const session = randomUUID();
+      // The session files stay in the scratch home.
+      const args = claudePrintArgs({ tools: "", allowedTools: "", model: SMALL }).filter(arg => arg !== "--no-session-persistence");
+      args.splice(args.length - 1, 1, "stream-json", "--verbose", "--max-turns", "4");
+      const first = await client(b, [...args, "--session-id", session, "--", ASK], TOKENS);
+      return first?.code !== 0 || first.failure ? first : client(b, [...args, "--resume", session, "--", tooLong], TOKENS);
     };
     await run("client", async b => {
       admission.capture(true);
@@ -452,7 +459,7 @@ async function exercise(args: Args, scratch: string, report: Report, ledger: Led
             promptTokens: typeof prompt === "number" ? prompt : undefined, toolTokensEstimate: admission.facts().toolEstimate,
             byteTokenEstimate: admission.facts().estimate };
         }
-        const child = await client(b, false);
+        const child = await readClient(b);
         const body = objectFromJson(child?.stdout);
         const usage = Object.values(object(body?.["modelUsage"])).map(value => object(value)["inputTokens"]);
         const promptTokens = usage.length > 0 && usage.every(v => typeof v === "number") ? usage.reduce<number>((sum, v) => sum + Number(v), 0) : undefined;
@@ -475,15 +482,16 @@ async function exercise(args: Args, scratch: string, report: Report, ledger: Led
     const overflow = async (b: OllamaHttpBudget, row: typeof primary, fixed: number, compact: boolean): Promise<Facts> => {
       const native = await direct(b, row, { options: { num_predict: 16, num_ctx: 512 }, messages: [user(" word".repeat(2000))] });
       if (native.result === "not_covered") return { result: "not_covered", direct: "not_covered" };
-      const incoming = await through(b, message("word".repeat(fixed + 4), `ollama:${row.key.canonicalName}`));
+      const tooLong = "word".repeat(fixed + 4);
+      const incoming = await through(b, message(tooLong, `ollama:${row.key.canonicalName}`));
       const checkedRelay = incoming.status === 400 && incoming.relayCode === "prompt_too_long";
-      const child = compact && !dry ? await client(b, true) : undefined;
+      const child = compact && !dry ? await compactClient(b, tooLong) : undefined;
       const compaction = child ? verdict(child.stdout.split("\n").some(line => objectFromJson(line)?.["subtype"] === "compact_boundary")) : "not_covered";
       const directResult = verdict(native.result === "failed" && native.code === "prompt_too_long");
       return { ...classify(incoming), result: !checkedRelay || compaction === "failed" ? "failed" : directResult,
         direct: directResult, relayOverflow: verdict(checkedRelay), compaction };
     };
-    await run("overflow", b => overflow(b, primary, checked.fixed, true));
+    await run("overflow", b => overflow(b, primary, checked.fixed, true), false, OVERFLOW_RELAY);
     await run("second_model", async b => {
       for (const row of rows) {
         if (b.signal.aborted || row.kind !== "show" || row.key.canonicalName === MODEL) continue;

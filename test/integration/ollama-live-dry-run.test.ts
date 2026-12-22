@@ -263,12 +263,13 @@ for (const busy of ["port", "relayPort"] as const) it(`stops the live check befo
 });
 
 it("stops before the first over-cap request or call", async () => {
-  const { createLedger } = await import(safetyPath);
-  for (const kind of ["relay", "chats", "tools"] as const) {
+  const { createLedger, OVERFLOW_RELAY } = await import(safetyPath);
+  for (const [kind, relay, max] of [["relay", undefined, 6], ["chats", undefined, 6], ["tools", undefined, 6],
+    ["relay", OVERFLOW_RELAY, 8], ["chats", OVERFLOW_RELAY, 6], ["tools", OVERFLOW_RELAY, 6]] as const) {
     const ledger = createLedger(budget().signal);
-    ledger.begin();
-    const sent = Array.from({ length: 8 }, () => ledger.admit(kind, 1024)).filter(Boolean);
-    assert.equal(sent.length, 6);
+    ledger.begin(false, relay);
+    const sent = Array.from({ length: 10 }, () => ledger.admit(kind, 1024)).filter(Boolean);
+    assert.equal(sent.length, max);
     assert.equal(ledger.failure, "case_cap");
   }
   for (const [tool, max] of [[false, 1024], [true, 4096]] as const) {

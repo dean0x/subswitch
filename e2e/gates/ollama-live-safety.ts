@@ -25,6 +25,8 @@ export const HOST = "127.0.0.1";
 export const CASE_MS = 300_000;
 export const RUN_MS = 2_700_000;
 export const CALLS = 6;
+/** The client needs 5 requests for a compaction, and up to 7 if the model does not complete the summary. */
+export const OVERFLOW_RELAY = 8;
 export const TOKENS = 1024;
 export const TOOL_TOKENS = 4096;
 export const REQUEST_BYTES = 512 * 1024;
@@ -39,21 +41,21 @@ export function createLedger(stop: AbortSignal) {
   const fatal = new AbortController();
   const signal = AbortSignal.any([stop, fatal.signal]);
   let failure: Failure | undefined;
-  let active: { counts: Record<Call, number>; tokens: number; budget: OllamaHttpBudget; toolIds: Set<string> } | undefined;
+  let active: { counts: Record<Call, number>; relay: number; tokens: number; budget: OllamaHttpBudget; toolIds: Set<string> } | undefined;
   const fail = (code: Failure) => { failure ??= code; fatal.abort(); };
   return {
     signal, fail, get failure() { return failure; }, get budget() { return active?.budget; }, get toolIds() { return active?.toolIds; },
     get counts() { return active?.counts; }, get tokens() { return active?.tokens ?? 0; },
-    begin(tool = false) {
+    begin(tool = false, relay = CALLS) {
       const budget = { deadline: Date.now() + CASE_MS, signal: AbortSignal.any([signal, AbortSignal.timeout(CASE_MS)]) };
       const counts = { relay: 0, chats: 0, tools: 0 };
-      active = { budget, counts, tokens: tool ? TOOL_TOKENS : TOKENS, toolIds: new Set() };
+      active = { budget, counts, relay, tokens: tool ? TOOL_TOKENS : TOKENS, toolIds: new Set() };
       return { budget, counts };
     },
     admit(kind: Call, tokens = 0) {
       if (signal.aborted) return false;
       if (active === undefined || active.budget.signal.aborted || Date.now() >= active.budget.deadline ||
-          active.counts[kind] >= CALLS || !Number.isSafeInteger(tokens) || tokens < 0 || tokens > active.tokens) {
+          active.counts[kind] >= (kind === "relay" ? active.relay : CALLS) || !Number.isSafeInteger(tokens) || tokens < 0 || tokens > active.tokens) {
         fail("case_cap"); return false;
       }
       active.counts[kind]++;
