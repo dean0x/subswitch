@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
+import { cleanUp } from "../helpers/clean-up.js";
 import { cliChildFolders, offlineDoctorConfig, readExecLog, runCliChild } from "../helpers/cli-child.js";
 import { startRelayChild } from "../helpers/relay-child.js";
 import { log as relayLog } from "../helpers/relay-lifecycle.js";
@@ -115,7 +116,7 @@ test("TP-6: a reload through every Gemini block form keeps the reply local witho
 
 async function configFiles(t: TestContext, implicit = false) {
   const root = await realpath(await mkdtemp(join(process.platform === "darwin" ? tmpdir() : homedir(), "reload-")));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  cleanUp(t, () => rm(root, { recursive: true, force: true }));
   const project = join(root, "subswitch.config.json");
   const user = join(root, "user.json");
   const options: LoadConfigOptions = { cwd: root, env: {}, ...(implicit ? { globalConfigPath: user } : { configPath: user }) };
@@ -129,7 +130,7 @@ async function watched(t: TestContext, source: ConfigReloadSource, options: NonN
   const logs: string[] = [];
   const relay = await startSubswitch({}, { ...options, logger: createConsoleLogger("info", line => logs.push(line)),
     reload: { source, clock: { monotonic: () => now }, ...(onSnapshot === undefined ? {} : { onSnapshot }) } });
-  t.after(relay.close);
+  cleanUp(t, relay.close);
   return { ...relay, nextGate: () => { now += 1000; }, ready: () => readHealth(relay.url),
     events: () => logs.filter(line => /event=config_(?:reload|restart)/.test(line)) };
 }
