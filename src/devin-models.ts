@@ -20,3 +20,8 @@ export const DEVIN_FAMILIES = [
   { id: "gpt", ...provenance },
   { id: "claude", ...provenance },
 ] as const;
+
+export const devinRouteReport = (enabled: boolean) => ({
+  state: enabled ? "on" as const : "off" as const,
+  modelCount: enabled ? DEVIN_FAMILIES.length : 0,
+});
