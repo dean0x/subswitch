@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -62,7 +62,8 @@ export async function prepareDevinFake(root: string, name: string) {
   const spawnFake = ((path, args, { cwd, env }) => {
     if (path !== join(bin, "devin")) throw new Error("fake_binary_required");
     return spawn(process.execPath, ["--experimental-strip-types", "--no-warnings", fileURLToPath(import.meta.url), side, name, ...args],
-      { cwd, env: { ...env, NODE_V8_COVERAGE: undefined }, detached: true, stdio: "pipe" });
+      { cwd, env: { ...env, NODE_V8_COVERAGE: undefined }, detached: true, stdio: "pipe",
+        ...(name.startsWith("leg:") ? { timeout: 5_000, killSignal: "SIGKILL" } : {}) });
   }) satisfies CliSpawn;
   return { path: bin, spawn: spawnFake, acpMs: name === "hang" ? 900 : 4_000 };
 }
@@ -73,7 +74,9 @@ async function runFake(name: string, args: string[]) {
   const diag = () => process.stderr.write(`${side}: ${account} ${privateText}\n`);
   const json = (value: unknown) => process.stdout.write(`${JSON.stringify(value)}\n`);
   const signedOut = basename(process.env["XDG_DATA_HOME"] ?? "") === "empty-data" || has("signOut");
-  if (args[0] === "--version") { diag(); process.stdout.write("devin 3000.17.27 (0a1b2c3d4e5f)\n"); return; }
+  if (args[0] === "--version") {
+    diag(); process.stdout.write(name === "leg:old-version" ? "devin 3000.17.26 (0a1b2c3d4e5f)\n" : "devin 3000.17.27 (0a1b2c3d4e5f)\n"); return;
+  }
   if (args[0] === "auth") {
     diag();
     process.stdout.write(signedOut ? "Not logged in.\n" : `Logged in as ${account} ${privateText}\n`);
@@ -89,7 +92,10 @@ async function runFake(name: string, args: string[]) {
     || args[acp + 3] !== undefined && args[acp + 3] !== "--model") { process.exitCode = 2; return; }
   if (has("rejectBoth") && args.includes("--sandbox") && args.includes("--config")) { diag(); process.exitCode = 2; return; }
   const input = createInterface({ input: process.stdin });
-  let frames = 0;
+  let frames = 0, prompts = 0;
+  const leg = name.startsWith("leg:") ? name.slice(4) : undefined;
+  let pendingPrompt: unknown, bridgeName: string | undefined, mcpSession: string | undefined;
+  let choose: ((option: unknown) => void) | undefined, permission = 0;
   let server: ((method: string, id: number | undefined, params: object, extra?: Record<string, string>) => Promise<Response>) | undefined;
   const connect = async (post: NonNullable<typeof server>) => {
     await (await post("server/discover", 1, {})).text();
@@ -97,6 +103,7 @@ async function runFake(name: string, args: string[]) {
     const session = first.headers.get("mcp-session-id");
     await first.text();
     if (session === null) return;
+    mcpSession = session;
     const headers = { "mcp-session-id": session };
     await (await post("notifications/initialized", undefined, {}, headers)).text();
     if (has("reconnect")) {
@@ -115,13 +122,125 @@ async function runFake(name: string, args: string[]) {
     const respond = (result: object) => json({ jsonrpc: "2.0", id: frame?.id, result });
     const update = (kind: string, data = {}) => json({ jsonrpc: "2.0", method: "session/update", params: {
       sessionId: account, update: { sessionUpdate: kind, ...data } } });
+    const peerFault = (code: number, kind?: string, retryAfterSeconds?: number) => json({ jsonrpc: "2.0", id: frame?.id,
+      error: { code, message: privateText, data: { "cognition.ai/errorKind": kind, "cognition.ai/retryAfterSeconds": retryAfterSeconds } } });
+    if (frame?.id === `permit-${permission}` && choose !== undefined) {
+      choose(object(object(frame.result)?.outcome)?.optionId);
+      return;
+    }
+    if (frame?.method === "session/cancel" && leg !== undefined) {
+      json({ jsonrpc: "2.0", id: pendingPrompt, result: { stopReason: "cancelled" } });
+      return;
+    }
     if (frame?.method === "session/prompt") {
+      if (leg !== undefined) {
+        pendingPrompt = frame.id;
+        prompts++;
+        const text = (value: string, kind = "agent_message_chunk") => update(kind, { content: { type: "text", text: value } });
+        const end = () => respond({ stopReason: "end_turn" });
+        switch (leg) {
+          case "wait": return;
+          case "empty": return end();
+          case "quota": return peerFault(-32_011);
+          case "empty-response": return peerFault(-32_001, "empty_response");
+          case "stream-quota": text("private thought", "agent_thought_chunk"); text("quota as text"); return peerFault(-32_011, undefined, 12);
+          case "prompt-auth": return peerFault(-32_000);
+          case "unknown": return peerFault(-32_001, "private_unknown_kind");
+          case "missing-session": return peerFault(-32_001, "session_not_found");
+          case "exit": process.exit(2);
+          case "stdout-end": process.stdout.end(); return;
+          case "usage":
+            update("usage_update", { inputTokens: 1, outputTokens: 1 });
+            update("usage_update", { inputTokens: prompts * 10, outputTokens: prompts * 200, cacheReadTokens: 3, cacheWriteTokens: 4, thoughtTokens: 5 });
+            text("quota as text"); return end();
+        }
+        if (bridgeName === undefined || server === undefined || mcpSession === undefined) throw Error("bridge_required");
+        const post = server, bridge = bridgeName, headers = { "mcp-session-id": mcpSession };
+        const list = (id: string) => update("tool_call", { toolCallId: id, rawInput: {}, _meta: { "cognition.ai/inferenceToolName": "mcp_list_servers" } });
+        const report = (tool: string, id: string) => update("tool_call", devinFakeCall(bridge, tool, id));
+        if (leg === "counter" || leg === "free-counter") {
+          const free = leg === "free-counter";
+          for (let i = 0; i <= (free ? 1024 : 256); i++) free ? list(`list-${i}`) : report("Read", `call-${i}`);
+          return;
+        }
+        const blocks = object(frame.params)?.prompt;
+        const promptText = Array.isArray(blocks) ? object(blocks[0])?.text : undefined;
+        const history = typeof promptText === "string" ? promptText : "";
+        if (leg === "one" && history.includes("fresh user text")) {
+          if (!history.includes("saved result") || !history.includes("hello")) throw Error("history_required");
+          text("full history"); return end();
+        }
+        if (leg === "builtin") return update("tool_call", { toolCallId: "builtin", name: "exec" });
+        if (leg === "unlisted") return report("Other", "unknown");
+        const call = async (tool: string, id: number) => {
+          const response = await post("tools/call", id, { name: tool, arguments: { id } }, headers);
+          return object(object(await response.json())?.result);
+        };
+        if (leg === "search") {
+          if (history.includes('"type":"tool_result"')) {
+            if (!history.includes("hello") || !history.includes("ToolSearch") || !history.includes("WebFetch")) throw Error("history_required");
+            report("WebFetch", "replacement");
+            text("limit missed"); return end();
+          }
+          for (let i = 0; i < 255; i++) update("tool_call", { ...devinFakeCall(bridge, "Read", `prior-${i}`), status: "completed" });
+          report("ToolSearch", "search");
+          await call("ToolSearch", 21);
+          return end();
+        }
+        const permit = (tool: string, id: string) => new Promise<unknown>(resolve => {
+          choose = resolve;
+          json({ jsonrpc: "2.0", method: "session/request_permission", id: `permit-${++permission}`, params: {
+            sessionId: account, toolCall: devinFakeCall(bridge, tool, id), options: [
+              { kind: "allow_once", optionId: "once" }, { kind: "reject_once", optionId: "no" },
+            ],
+          } });
+        });
+        if (leg === "late-permission") {
+          report("Read", "read");
+          const held = call("Read", 21);
+          for (let i = 0; i < 150; i++) {
+            if (await readFile(join(process.env["HOME"] ?? "/dev/null", "permit"), "utf8").catch(() => "") === "yes") break;
+            await new Promise(resolve => setTimeout(resolve, 5));
+          }
+          if (await permit("Read", "read") !== "once") throw Error("held_tool_refused");
+          await permit("Write", "late");
+          await held;
+          return end();
+        }
+        if (leg === "cycles" || leg === "one" || leg === "unnamed" || leg === "http-invalid") {
+          if (leg === "http-invalid") {
+            const response = await post("tools/call", 21, { name: "Read", arguments: [] }, headers);
+            if (object(object(await response.json())?.result)?.isError !== true) throw Error("invalid_input_accepted");
+            text("no tool"); return end();
+          }
+          if (leg === "cycles") list("list");
+          if (leg === "unnamed") {
+            update("tool_call", { toolCallId: "deferred" });
+            update("tool_call_update", { ...devinFakeCall(bridge, "Read", "deferred"), status: "in_progress" });
+          } else report("Read", "read");
+          if (leg === "cycles" && await permit("Read", "read") !== "once") throw Error("tool_refused");
+          const first = call("Read", 21);
+          if (leg === "cycles") {
+            update("tool_call_update", { toolCallId: "read", status: "failed" });
+            report("Write", "write");
+            const answers = await Promise.all([first, call("Write", 22)]);
+            if (!answers.every((answer, i) => JSON.stringify(answer).includes(i === 0 ? '"text":"Read"' : '"text":"Write"')))
+              throw Error("answers_out_of_order");
+            update("tool_call_update", { toolCallId: "write", status: "completed" });
+            report("Read", "again");
+            await call("Read", 23);
+          } else if ((await first)?.isError === true) return;
+          return end();
+        }
+        text(args[acp + 4] ?? "no model"); return end();
+      }
       if (has("connectOnPrompt") && server !== undefined) await connect(server);
       update("agent_message_chunk", { content: { type: "text", text: "Sample reply" } });
       respond({ stopReason: "end_turn" });
       return;
     }
     if (frame?.method === "initialize") {
+      if (leg === "init-auth") return peerFault(-32_000);
       if (acp === 0 && !positive && !signedOut && "agentRequest" in scenario) {
         json({ jsonrpc: "2.0", method: scenario.agentRequest, id: 101, params: { account } }); return;
       }
@@ -139,6 +258,7 @@ async function runFake(name: string, args: string[]) {
       return;
     }
     if (frame?.method !== "session/new") return;
+    if (leg === "new-auth") return peerFault(-32_000);
     if (has("signOut")) {
       json({ jsonrpc: "2.0", id: frame.id, error: { code: -32000, message: privateText } }); return;
     }
@@ -148,6 +268,7 @@ async function runFake(name: string, args: string[]) {
     if (typeof params?.cwd !== "string" || entry?.type !== "http" || typeof url !== "string" || !Array.isArray(entry.headers)) return;
     const header = object(entry.headers[0]);
     if (typeof header?.name !== "string" || typeof header.value !== "string" || new URL(url).hostname !== "127.0.0.1") return;
+    bridgeName = typeof entry.name === "string" ? entry.name : undefined;
     const headers = { [header.name]: header.value, "content-type": "application/json" };
     const current = args[acp + 4];
     const picked = offered.find(id => id === current) ?? offered[0];
@@ -174,6 +295,12 @@ async function runFake(name: string, args: string[]) {
     if (sessions !== undefined) await writeFile(join(sessions, "session.json"), privateText, { mode: 0o600 });
     if (process.env["SHELL"] !== undefined) throw Error("unexpected_shell");
     if (await readFile(join(home, shellFiles[0] ?? ""), "utf8").catch(() => "") !== "") await writeFile(join(root, ".zshrc-marker"), "");
+    if (leg === "changed-config") {
+      const file = join(process.cwd(), "..", "config", "devin", "config.json");
+      if (args[0] !== "--config" || args[1] !== file) throw Error("unexpected_config_path");
+      await chmod(file, 0o600);
+      await writeFile(file, "{}");
+    }
     respond({ sessionId: account, modes: { currentModeId: mode, availableModes: [mode, "smart", "ask", "plan", "bypass"]
       .map(id => ({ id, name: account })) }, configOptions, _meta: privateText });
     update("usage_update");

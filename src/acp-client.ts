@@ -57,7 +57,7 @@ export interface AcpClientDeps<E extends string = never> {
   readonly admitPermission?: (tool: string, callId: string | undefined) => AcpPermissionDecision;
   readonly onUpdate: (update: ObjectValue) => void;
   /** The detail is safe for the user. It replaces the fixed text of the error. */
-  readonly onFailure: (error: E | AcpClientError, detail?: string) => void;
+  readonly onFailure: (error: E | AcpClientError, detail?: string, retryAfterSeconds?: number) => void;
   readonly onPermissionRejected: (toolCallId: string | undefined, reason?: "late_tool_call") => void;
   readonly onFact?: (fact: AcpFact) => void;
 }
@@ -158,14 +158,16 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
     for (const { clearTimer } of waiting.values()) clearTimer();
     waiting.clear();
   };
-  const fail = (error: E | AcpClientError, stop = true, detail?: string): void => {
+  const fail = (error: E | AcpClientError, stop = true, detail?: string, retryAfterSeconds?: number): void => {
     if (failed !== undefined) return;
     failed = error;
     clearPermissions();
     identities?.clear();
     for (const call of pending.values()) call.finish(err(error));
     if (stop) child.killGroup();
-    deps.onFailure(error, detail ?? profile.failureDetail?.(error, model, listed));
+    const text = detail ?? profile.failureDetail?.(error, model, listed);
+    if (retryAfterSeconds === undefined) deps.onFailure(error, text);
+    else deps.onFailure(error, text, retryAfterSeconds);
   };
   const checkSession = (kind: "reply" | "update", frame: ObjectValue): boolean => {
     const fault = profile.checkSession?.(kind, frame, model);
@@ -283,7 +285,7 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
       // Keep the peer error as the first cause when that error stops the child.
       const fault = profile.peerError(error, call.kind);
       if (typeof fault === "string") fail(fault);
-      else fail(fault.error, true, fault.detail);
+      else fail(fault.error, true, fault.detail, fault.retryAfterSeconds);
     } else if (result && (call.kind !== "session/new" || acceptSession(result))) {
       if (call.kind !== "session/new" || checkSession("reply", result)) call.finish(ok(result));
     } else fail("acp_protocol");

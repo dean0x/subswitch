@@ -65,7 +65,7 @@ interface StartContext<E extends string> {
   readonly admitPermission: (tool: string, callId: string | undefined) => AcpPermissionDecision;
   readonly permissionTools: () => ReadonlySet<string> | undefined;
   readonly onUpdate: (update: ObjectValue) => void;
-  readonly onFailure: (error: E | AcpConversationError, detail?: string) => void;
+  readonly onFailure: (error: E | AcpConversationError, detail?: string, retryAfterSeconds?: number) => void;
   readonly onPermissionRejected: (toolCallId?: string, reason?: "late_tool_call") => void;
 }
 
@@ -113,6 +113,7 @@ export interface AcpConversationPolicy<H, E extends string = never> {
   /** Return true if the report proves a held call ended. */
   readonly finalStatus: (update: ObjectValue, open: number, held: number) => boolean;
   readonly usageScope: "prompt" | "record_only";
+  readonly usageFailure?: (error: E | AcpConversationError) => "quota" | "error";
   readonly finishedCalls: "prompt" | "conversation";
   readonly reuseAfterCancel: boolean;
   readonly repeat: "non_stream" | "any";
@@ -298,7 +299,7 @@ export const createAcpConversations = <E extends string, H = never>(
     | { readonly type: "call" | "lost"; readonly turn: Turn; readonly call: AcpBridgeCall }
     | { readonly type: "update"; readonly update: ObjectValue }
     | { readonly type: "end"; readonly turn: Turn; readonly result: TurnOutcome<PromptEnd> }
-    | { readonly type: "failure"; readonly error: Failure; readonly detail?: string | undefined };
+    | { readonly type: "failure"; readonly error: Failure; readonly detail?: string | undefined; readonly retryAfterSeconds?: number | undefined };
 
   const replyOf = (state: State): Reply | undefined =>
     "reply" in state ? state.reply : undefined;
@@ -347,7 +348,7 @@ export const createAcpConversations = <E extends string, H = never>(
     turn.entries.clear();
   };
   const readUsage = (turn: Turn, input: unknown): void => {
-    const next = readCounts(input);
+    const next = readCounts(input, policy.usageScope === "record_only");
     if (next !== undefined) turn.latest = next;
   };
   const usageFrom = (baseline: AcpCounts, turn: Turn): AcpUsage | undefined =>
@@ -358,13 +359,14 @@ export const createAcpConversations = <E extends string, H = never>(
   const overUsageCap = (turn: Turn, usage: AcpUsage): boolean =>
     usage.outputTokens > turn.segment.maxBytes / ACP_TOKEN_BYTES
     || (usageFrom(ZERO_COUNTS, turn)?.outputTokens ?? 0) > turn.maxBytes / ACP_TOKEN_BYTES;
-  const record = (slot: Slot, turn: Turn, outcome: AcpUsageSample["outcome"]): void => {
+  const record = (slot: Slot, turn: Turn, outcome: AcpUsageSample["outcome"], retryAfterSeconds?: number): void => {
     if (!turn.started || turn.recorded) return;
     turn.recorded = true;
     const usage = usageFrom(ZERO_COUNTS, turn) ?? estimateUsage(turn.inputBytes, turn.budget.outputBytes);
-    deps.recordUsage?.({ model: slot.model, ...usage, outcome });
+    deps.recordUsage?.({ model: slot.model, ...usage, outcome,
+      ...(outcome === "quota" && retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}) });
   };
-  const stop = (slot: Slot, cause?: Failure, cancel = true, replyError = true, detail?: string): void => {
+  const stop = (slot: Slot, cause?: Failure, cancel = true, replyError = true, detail?: string, retryAfterSeconds?: number): void => {
     if (slot.state.type === "dead" || (slot.state.type === "closing" && slot.state.reason === "stop")) return;
     const prior = slot.state;
     phase(slot, { type: "closing", reason: "stop" });
@@ -386,7 +388,7 @@ export const createAcpConversations = <E extends string, H = never>(
     if (turn !== undefined) {
       stopTimers(turn);
       releaseIds(turn);
-      record(slot, turn, error === undefined ? "cancelled" : "error");
+      record(slot, turn, error === undefined ? "cancelled" : policy.usageFailure?.(error) ?? "error", retryAfterSeconds);
     }
     const reportPrevention = (): void => {
       if (slot.violation === undefined) return;
@@ -814,7 +816,7 @@ export const createAcpConversations = <E extends string, H = never>(
         if (event.reason === undefined) violate(slot, event.id);
         else stop(slot, event.reason);
         break;
-      case "failure": stop(slot, event.error, true, true, event.detail); break;
+      case "failure": stop(slot, event.error, true, true, event.detail, event.retryAfterSeconds); break;
       case "shutdown": stop(slot, "relay_shutting_down"); break;
       default: { const unreachable: never = event; return unreachable; }
     }
@@ -855,7 +857,7 @@ export const createAcpConversations = <E extends string, H = never>(
           return active(slot.state) && current?.end !== undefined ? current : undefined;
         } } : {}),
         onUpdate: (update) => { dispatch(slot, { type: "update", update }); },
-        onFailure: (error, detail) => { dispatch(slot, { type: "failure", error, detail }); },
+        onFailure: (error, detail, retryAfterSeconds) => { dispatch(slot, { type: "failure", error, detail, retryAfterSeconds }); },
         onPermissionRejected: (id, reason) => { dispatch(slot, { type: "permission_rejected", id, reason }); } };
       const result = await deps.start(context);
       if (!result.ok) { dispatch(slot, { type: "failure", error: result.error, detail: result.detail }); return; }

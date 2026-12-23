@@ -27,7 +27,8 @@ type LegProcess = CliProcess<"process_exited" | "acp_protocol" | "start_failed">
 };
 
 export interface AcpLegRuntime<W extends Workspace, E extends string, H> {
-  readonly runner: { readonly start: (cwd: string, signal: AbortSignal) => Promise<Result<LegProcess, Code<E>>> };
+  readonly runner: { readonly start: (cwd: string, signal: AbortSignal,
+    context: { readonly model: string; readonly workspace: W }) => Promise<AcpSubmitResult<LegError<E>, LegProcess>> };
   readonly workspaces: Pick<AcpWorkspaces<W, string>, "create" | "check" | "markPending" | "markStarted" | "remove">;
   readonly controls: {
     readonly checkControls: (workspace: W, phase: Parameters<Session<E, H>["checkControls"]>[0]) => Promise<Result<void, Code<E>>>;
@@ -52,7 +53,9 @@ export interface AcpLegProfile<E extends string, H> {
   readonly limits: { readonly maxHeldCalls: number; readonly holdTimeoutMs: number; readonly startTimeoutMs: number };
   readonly bind: (owner: AcpBridgeOwner<Code<E>> & { readonly process: Pick<LegProcess, "exited"> }) =>
     Result<{ readonly server: McpHttpServer; readonly revoke: () => void }, Code<E>>;
-  readonly createClient: (child: LegProcess, deps: Omit<AcpClientDeps<LegError<E>>, "tools">) =>
+  readonly createClient: (child: LegProcess, deps: Omit<AcpClientDeps<LegError<E>>, "tools"> & {
+    readonly permissionTools: AcpClientDeps<LegError<E>>["tools"];
+  }) =>
     Pick<ReturnType<typeof createAcpClient<LegError<E>>>, "open" | "prompt" | "cancel">;
   readonly createConversations: (deps: LegDeps<E, H>) => {
     readonly submit: (model: string, body: unknown, reply: AcpConversationReply<LegError<E>>) => AcpSubmitResult<LegError<E>>;
@@ -209,7 +212,7 @@ const startSession = <W extends Workspace, E extends string, H>(
     return err(pending.error.code);
   }
   // The runner checks the version and the verified executable layout before it starts ACP.
-  const process = await runner.start(workspace.cwd, signal);
+  const process = await runner.start(workspace.cwd, signal, { model: context.model, workspace });
   if (!process.ok) {
     settleLifetime(err("start_failed"));
     binding.value.revoke();

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
+import type { AcpBridgeCall } from "../../src/acp-bridge.js";
 import { createAcpConversations, type AcpConversationDeps, type AcpConversationLimits,
   type AcpConversationPolicy, type AcpConversationReply, type AcpSession } from "../../src/acp-conversation.js";
 import type { AcpToolUse } from "../../src/acp-history.js";
@@ -36,14 +37,18 @@ const profile: AcpConversationPolicy<never, "sample_error"> = {
 
 type Deps = AcpConversationDeps<"sample_error">;
 type Peer = ReturnType<typeof peer>;
-const peer = (context: Parameters<Deps["start"]>[0], beforeStop: (() => Promise<void>) | undefined) => {
+const peer = (context: Parameters<Deps["start"]>[0], beforeStop: (() => Promise<void>) | undefined,
+  beforeAnswer?: () => Promise<void>) => {
   const operations: string[] = [];
   const prompts: { text: string; timeout: number }[] = [];
   const sessionId = {};
   let requestId = 0;
   let pending = deferred<Awaited<ReturnType<AcpSession<"sample_error">["prompt"]>>>();
   const session: AcpSession<"sample_error"> = {
-    bridgeName: "ssabcdefghijklmnop", checkControls: async () => ok(undefined),
+    bridgeName: "ssabcdefghijklmnop", checkControls: async phase => {
+      if (phase === "answer") await beforeAnswer?.();
+      return ok(undefined);
+    },
     prompt: (text, timeout) => { prompts.push({ text, timeout }); pending = deferred(); return pending.promise; },
     cancel: () => { operations.push("cancel"); return ok(undefined); }, revoke: () => { operations.push("revoke"); },
     stop: async () => { operations.push("stop"); await beforeStop?.(); },
@@ -51,14 +56,17 @@ const peer = (context: Parameters<Deps["start"]>[0], beforeStop: (() => Promise<
   const update = (id: string, name: string | undefined, status = "pending", kind = "tool_call") =>
     context.onUpdate({ sessionUpdate: kind, toolCallId: id, name, status });
   const answers: [number, string | undefined][] = [];
+  let lastCall: AcpBridgeCall | undefined;
   const call = (name = tool.name) => {
     const turn = context.currentTurn();
     assert.ok(turn);
     const id = ++requestId;
-    return turn.hold({ name, input: {}, session: sessionId, requestId: id, isOpen: () => true,
-      answer: ({ content }) => { answers.push([id, content[0]?.text]); return true; } });
+    lastCall = { name, input: {}, session: sessionId, requestId: id, isOpen: () => true,
+      answer: ({ content }) => { answers.push([id, content[0]?.text]); return true; } };
+    return turn.hold(lastCall);
   };
-  return { session, context, operations, prompts, update, call, answers,
+  const lose = () => { assert.ok(lastCall); context.currentTurn()?.lost(lastCall); };
+  return { session, context, operations, prompts, update, call, lose, answers,
     text: (text: string) => context.onUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } }),
     usage: (outputTokens: number) => context.onUpdate({ sessionUpdate: "usage_update", inputTokens: 2, outputTokens }),
     end: (stopReason: "end_turn" | "cancelled" = "end_turn") => pending.resolve(ok({ stopReason })),
@@ -67,6 +75,7 @@ const peer = (context: Parameters<Deps["start"]>[0], beforeStop: (() => Promise<
 const rig = (policy: Partial<typeof profile> = {}, options: Partial<AcpConversationLimits> = {}, deps: Partial<Deps> = {}, lifecycle: {
   readonly beforeStart?: (index: number) => Promise<void> | undefined;
   readonly beforeStop?: (index: number) => Promise<void> | undefined;
+  readonly beforeAnswer?: () => Promise<void>;
 } = {}) => {
   let time = 0;
   let ids = 0;
@@ -80,7 +89,8 @@ const rig = (policy: Partial<typeof profile> = {}, options: Partial<AcpConversat
     randomToolId: () => (++ids).toString(16).padStart(32, "0"),
     start: async (context) => {
       const index = peers.length;
-      const started = peer(context, lifecycle.beforeStop === undefined ? undefined : async () => lifecycle.beforeStop?.(index));
+      const started = peer(context, lifecycle.beforeStop === undefined ? undefined : async () => lifecycle.beforeStop?.(index),
+        lifecycle.beforeAnswer);
       peers.push(started);
       await lifecycle.beforeStart?.(index);
       return ok(started.session);
@@ -194,6 +204,19 @@ for (const exit of ["cancel", "end", "failure"] as const) {
     assert.deepEqual(h.reports, exit === "failure" ? ["process_exited"] : []);
   });
 }
+
+it("TP-165: cannot answer a held call that expires during a control check", async () => {
+  const check = deferred<void>();
+  const h = rig({}, {}, {}, { beforeAnswer: () => check.promise });
+  const round = await held(h);
+  const reply = h.submit([...round.history, user([result(round.id)])]);
+  assert.ok(reply.submitted.ok);
+  round.peer.lose();
+  check.resolve();
+  await tick();
+  assert.deepEqual(reply.errors, [["result_not_used", undefined]]);
+  assert.deepEqual(round.peer.answers, []);
+});
 
 it("restarts the idle timer on a hidden thought", async () => {
   const h = rig({}, { streamIdleTimeoutMs: 50 });

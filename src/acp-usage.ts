@@ -7,26 +7,33 @@ import { PrivateJsonlWriter } from "./private-jsonl-writer.js";
 const count = z.int().nonnegative();
 // ACP usage updates that only report context size or capacity are not token counters.
 const counters = z.object({ inputTokens: count, outputTokens: count });
-export type AcpCounts = Readonly<z.infer<typeof counters>>;
+const recordCounters = counters.extend({ cacheReadTokens: count.optional(), cacheWriteTokens: count.optional(),
+  thoughtTokens: count.optional() });
+export type AcpCounts = Readonly<z.infer<typeof recordCounters>>;
 export type AcpUsage = Readonly<AcpCounts & { source: "acp" | "estimate" }>;
 export type AcpUsageSample = Readonly<AcpUsage & {
   model: string;
-  outcome: "end_turn" | "max_tokens" | "refusal" | "cancelled" | "error";
+  outcome: "end_turn" | "max_tokens" | "refusal" | "cancelled" | "error" | "quota";
+  retryAfterSeconds?: number;
 }>;
 
 export const ACP_TOKEN_BYTES = 4;
 export const estimateUsage = (inputBytes: number, outputBytes = 0): AcpUsage => ({
   inputTokens: Math.ceil(inputBytes / ACP_TOKEN_BYTES), outputTokens: Math.ceil(outputBytes / ACP_TOKEN_BYTES), source: "estimate",
 });
-export const readCounts = (value: unknown): AcpCounts | undefined => {
-  const parsed = counters.safeParse(value);
+export const readCounts = (value: unknown, extended = false): AcpCounts | undefined => {
+  const parsed = (extended ? recordCounters : counters).safeParse(value);
   return parsed.success ? parsed.data : undefined;
 };
 export const usageDelta = (base: AcpCounts, latest: AcpCounts): AcpUsage | undefined => {
   const inputTokens = latest.inputTokens - base.inputTokens;
   const outputTokens = latest.outputTokens - base.outputTokens;
   if (inputTokens < 0 || outputTokens < 0) return undefined;
-  return { inputTokens, outputTokens, source: "acp" };
+  const { cacheReadTokens, cacheWriteTokens, thoughtTokens } = latest;
+  return { inputTokens, outputTokens, source: "acp",
+    ...(cacheReadTokens === undefined ? {} : { cacheReadTokens }),
+    ...(cacheWriteTokens === undefined ? {} : { cacheWriteTokens }),
+    ...(thoughtTokens === undefined ? {} : { thoughtTokens }) };
 };
 
 interface AcpUsageProfile {
@@ -47,9 +54,9 @@ export class AcpUsageRecorder {
     }, logger);
   }
 
-  record({ model, inputTokens, outputTokens, source, outcome }: AcpUsageSample): void {
+  record(sample: AcpUsageSample): void {
     const ts = new Date().toISOString();
-    this.writer.record({ v: 1, ts, day: ts.slice(0, 10), runId: randomUUID(), model, inputTokens, outputTokens, source, outcome });
+    this.writer.record({ v: 1, ts, day: ts.slice(0, 10), runId: randomUUID(), ...sample });
   }
 
   flush(): Promise<void> {

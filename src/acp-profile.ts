@@ -16,6 +16,7 @@ export type AcpPeerError = Readonly<ObjectValue> & { readonly code: number & { r
 export interface AcpProfileFault<E extends string> {
   readonly error: E | AcpClientError;
   readonly detail?: string;
+  readonly retryAfterSeconds?: number;
 }
 
 export interface AcpProfile<E extends string = never> {

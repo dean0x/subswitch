@@ -4,14 +4,14 @@ import { ACP_FIXED_LIMITS } from "./acp-limits.js";
 import type { AcpProfile, AcpProfileFault } from "./acp-profile.js";
 import { isToolName, toolCallId } from "./acp-rpc.js";
 import { DEVIN_START_MODE } from "./devin-contract.js";
-import { devinErrorReply, devinPeerError } from "./devin-errors.js";
+import { devinErrorReply, devinPeerError, type DEVIN_ERRORS } from "./devin-errors.js";
 import { isDevinModelId } from "./devin-models.js";
 import { object, ownValue, type ObjectValue } from "./plain-object.js";
 import { DEVIN_EVENTS } from "./provider-events.js";
 import { err, ok } from "./result.js";
 
 export type DevinProfileError = ReturnType<typeof devinPeerError>["code"] | "refusal";
-type Policy = AcpConversationPolicy<never, DevinProfileError>;
+type Policy = AcpConversationPolicy<undefined, keyof typeof DEVIN_ERRORS>;
 const maxTurnCalls = 256;
 const wrapperName = "mcp_call_tool";
 const inferenceName = (call: ObjectValue | undefined): unknown =>
@@ -107,7 +107,7 @@ const client = {
   peerError: error => {
     const failure = devinPeerError(error);
     return failure.code === "quota" && failure.retryAfterSeconds !== undefined
-      ? { error: failure.code, detail: devinErrorReply(failure).text } : failure.code;
+      ? { error: failure.code, detail: devinErrorReply(failure).text, retryAfterSeconds: failure.retryAfterSeconds } : failure.code;
   },
   checkSession: (kind, frame, model) => {
     if (kind === "reply") return checkModel(frame.configOptions, model) ?? checkMode(object(frame.modes)?.currentModeId);
@@ -117,22 +117,26 @@ const client = {
   },
 } satisfies AcpProfile<DevinProfileError>;
 
-const conversation: Policy = {
+const finalStatus: Policy["finalStatus"] = () => false;
+const classifyEnd: AcpConversationPolicy<undefined, DevinProfileError>["classifyEnd"] = (end, { textBytes, calls }) => {
+  if (end.stopReason === "refusal") return err("refusal");
+  if (end.stopReason === "end_turn" && textBytes === 0 && calls === 0) return err("quota");
+  return ok(end);
+};
+
+const conversation = {
   maxTurnCalls,
   freeCalls: { identify: freeCall, max: 1_024 },
   countsAsReportedCall: (_name, free) => !free,
-  finalStatus: () => false,
+  finalStatus,
   usageScope: "record_only",
+  usageFailure: error => error === "quota" ? "quota" : "error",
   finishedCalls: "conversation",
   reuseAfterCancel: false,
   repeat: "any",
   restartKeepsLimits: true,
   keepStartFault: error => error !== "model_unavailable" && error !== "relay_shutting_down",
-  classifyEnd: (end, { textBytes, calls }) => {
-    if (end.stopReason === "refusal") return err("refusal");
-    if (end.stopReason === "end_turn" && textBytes === 0 && calls === 0) return err("quota");
-    return ok(end);
-  },
+  classifyEnd,
   lostResults,
   admitPermission,
   toolIdPrefix: "toolu_devin_",
@@ -141,6 +145,6 @@ const conversation: Policy = {
   bridgeTool,
   hasToolIdentity,
   waitForToolIdentity: true,
-};
+} satisfies Policy;
 
 export const devinProfile = { client, conversation, messageIdPrefix: "msg_devin_", usageStem: "devin-usage", events: DEVIN_EVENTS } as const;
