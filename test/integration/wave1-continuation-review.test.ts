@@ -1,4 +1,5 @@
 import { nativeCredential } from "../fixtures/native-profile.js";
+import { messageFrames, nativeContent, nativeEvents } from "../fixtures/native-messages.js";
 /** Synthetic upstreams and credentials; review gates use the production HTTP/WS wiring. */
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
@@ -12,7 +13,7 @@ import {
 import { buildTestDeps } from "../helpers/server-deps.js";
 import { noopLogger } from "../../src/logger.js";
 import { SharedRouting } from "../../src/routing/shared-routing.js";
-import { RoutingError, type Item } from "../../src/routing/routing-types.js";
+import { RoutingError, type ActionContext, type Item } from "../../src/routing/routing-types.js";
 
 function config() {
   const loaded = loadConfig({
@@ -94,12 +95,12 @@ describe("reviewed local continuation isolation", () => {
         "hasOwnProperty",
         "__proto__",
       ]) {
-        assert.equal(router.match({ model }, "codex"), undefined);
+        assert.equal(router.match({ model }, "claude-code"), undefined);
         await assert.rejects(
           collect(
             router.events(
-              { model },
-              "codex",
+              { model, messages: [{ role: "user", content: "synthetic" }] },
+              "claude-code",
               model,
               new AbortController().signal,
             ),
@@ -117,7 +118,7 @@ describe("reviewed local continuation isolation", () => {
       async () => response());
     try {
       assert.equal(
-        declared.match({ model: "constructor" }, "codex"),
+        declared.match({ model: "constructor" }, "claude-code"),
         "constructor",
       );
     } finally {
@@ -382,6 +383,49 @@ describe("reviewed local continuation isolation", () => {
       );
       assert.equal(requests.length, 2);
       assert.equal((requests[1]!.input as Item[])[0]!.content, "first");
+    } finally {
+      router.close();
+    }
+  });
+
+  it("keeps scoped Messages history with its thread and branch across actions", async () => {
+    const base = config();
+    const profile = {
+      provider: "claude" as const, product: "claude-code" as const, billing: "subscription" as const,
+      account: "review", baseUrl: "http://127.0.0.1:1", credential: nativeCredential("claude", "synthetic-review"),
+    };
+    const requests: Item[] = [];
+    const thought = nativeContent.filter(block => block.type === "thinking");
+    const router = new SharedRouting({
+      ...base,
+      accessProfiles: { fixture: profile },
+      routes: { work: { ...base.routes!.work!, clients: ["claude-code"],
+        primary: { profile: "fixture", model: "claude-sonnet-5", effort: "high" },
+      } },
+    }, noopLogger, undefined, async (_url, init) => {
+      requests.push(JSON.parse(String(init?.body)));
+      return new Response(messageFrames(nativeEvents(thought)).join(""), {
+        headers: { "content-type": "text/event-stream" },
+      });
+    });
+    const action = (thread: string) => router.actions.context(router.actions.create("claude-code", thread).id, "claude-code");
+    const start = { model: "work", stream: true, messages: [{ role: "user", content: "first" }] };
+    const follow = { ...start, messages: [...start.messages,
+      { role: "assistant", content: thought }, { role: "user", content: "second" },
+    ] };
+    const send = (body: Item, context?: ActionContext) => collect(
+      router.events(body, "claude-code", "work", new AbortController().signal, context),
+    );
+    try {
+      const root = action("thread");
+      assert.equal((await send(start, root)).at(-1)?.type, "message_stop");
+      for (const foreign of [undefined, action("another-thread"), { ...root, agentId: "a".repeat(64) }]) {
+        await assert.rejects(send(follow, foreign), /foreign_opaque_state/);
+        assert.equal(requests.length, 1);
+      }
+      assert.equal((await send(follow, action("thread"))).at(-1)?.type, "message_stop");
+      assert.equal(requests.length, 2);
+      assert.deepEqual(requests[1]?.messages, follow.messages);
     } finally {
       router.close();
     }

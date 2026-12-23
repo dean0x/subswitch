@@ -359,7 +359,7 @@ describe("Later system entries on explicit Messages routes (synthetic)", () => {
   });
 });
 describe("Wave 1 production ingress (synthetic)", () => {
-  it("routes HTTP for both clients, strips the action prefix and isolates outbound credentials", async () => {
+  it("routes both Messages response modes, strips the action prefix and isolates outbound credentials", async () => {
     const calls: { url: string; headers: Headers; body: Item }[] = [];
     const deps = buildTestDeps(config(), noopLogger, {
       fetchImpl: async (url, init) => {
@@ -368,7 +368,7 @@ describe("Wave 1 production ingress (synthetic)", () => {
           headers: new Headers(init?.headers),
           body: JSON.parse(String(init?.body)),
         });
-        return sse(String(url).endsWith("/messages") ? message() : completed());
+        return sse(completed());
       },
     });
     if (!deps.ok) throw new Error(deps.error);
@@ -386,14 +386,9 @@ describe("Wave 1 production ingress (synthetic)", () => {
     if (!address || typeof address === "string") throw new Error();
     const base = `http://127.0.0.1:${address.port}`;
     try {
-      for (const client of ["claude-code", "codex"] as const) {
-        const action = deps.value.sharedRouting!.actions.create(
-          client,
-          "thread",
-        );
-        const path =
-          client === "codex" ? "/codex/v1/responses" : "/v1/messages";
-        const response = await fetch(`${base}${action.ingressPrefix}${path}`, {
+      for (const stream of [false, true]) {
+        const action = deps.value.sharedRouting!.actions.create("claude-code", "thread");
+        const response = await fetch(`${base}${action.ingressPrefix}/v1/messages`, {
           method: "POST",
           headers: {
             "content-type": "application/json",
@@ -401,14 +396,16 @@ describe("Wave 1 production ingress (synthetic)", () => {
           },
           body: JSON.stringify({
             model: "work",
-            stream: false,
-            ...(client === "codex"
-              ? { input: [{ role: "user", content: "ready" }] }
-              : { messages: [{ role: "user", content: "ready" }] }),
+            stream,
+            messages: [{ role: "user", content: "ready" }],
           }),
         });
         assert.equal(response.status, 200);
-        assert.ok(await response.json());
+        if (stream) {
+          assert.ok((await response.text()).endsWith('event: message_stop\ndata: {"type":"message_stop"}\n\n'));
+        } else {
+          assert.equal(object(await response.json())?.type, "message");
+        }
       }
       assert.equal(calls.length, 2);
       assert.ok(observedBytes > 0);
@@ -662,7 +659,7 @@ describe("Wave 1 production ingress (synthetic)", () => {
           "x-subswitch-capability":
             deps.value.sharedRouting!.actions.capability,
         },
-        body: JSON.stringify({ client: "codex", conversationId: "thread" }),
+        body: JSON.stringify({ client: "claude-code", conversationId: "thread" }),
       });
       assert.equal(created.status, 201);
       const action = (await created.json()) as { id: string };
@@ -676,7 +673,7 @@ describe("Wave 1 production ingress (synthetic)", () => {
       assert.equal(completed.status, 200);
       await completed.text();
       assert.throws(
-        () => deps.value.sharedRouting!.actions.context(action.id, "codex"),
+        () => deps.value.sharedRouting!.actions.context(action.id, "claude-code"),
         /action_state_lost/,
       );
     } finally {
