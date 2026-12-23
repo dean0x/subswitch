@@ -300,6 +300,24 @@ for (const choice of ["first row", "repeat row", "direct detail"] as const) {
   });
 }
 
+it("opens the stream at the first ping before any text or tool call", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const { req, res, head, write } = exchange(t);
+  const f = fixture({ submit: (reply) => {
+    reply.begin?.({ inputTokens: 0, outputTokens: 0, source: "estimate" });
+    t.mock.timers.tick(9);
+    assert.equal(head.mock.callCount(), 0);
+    t.mock.timers.tick(1);
+    assert.equal(head.mock.calls[0]?.arguments[0], 200);
+    assert.equal(write.mock.calls[0]?.arguments[0], 'event: ping\ndata: {"type":"ping"}\n\n');
+    reply.end({ stopReason: "end_turn" });
+    return ok(undefined);
+  } });
+  await f.leg.handleMessages(req, res, Buffer.alloc(0), { stream: true }, "sample");
+  assert.equal(head.mock.callCount(), 1);
+  assert.match(String(write.mock.calls[1]?.arguments[0]), /^event: message_start\n/u);
+});
+
 it("ends an open stream with an error and sends no text or end frame after it", async (t) => {
   const f = fixture({ submit: (reply) => {
     reply.text("first");

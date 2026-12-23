@@ -239,6 +239,15 @@ it("caps a tool input at 256 KiB", async (t) => {
   assert.equal(target.calls.length, 1);
 });
 
+it("declines a valid tool name outside the offered list without a call to the owner", async (t) => {
+  const target = peer((await listen(t)).bind());
+  await target.initialize();
+  await declined(await target.rpc("tools/call", 1, { name: "Write", arguments: {} }), 1);
+  assert.equal(target.calls.length, 0);
+  await answered(await target.call(2), 2);
+  assert.equal(target.calls.length, 1);
+});
+
 it("caps simultaneous held calls at the caller's limit", async (t) => {
   const target = peer((await listen(t)).bind({ autoAnswer: false }));
   await target.initialize();

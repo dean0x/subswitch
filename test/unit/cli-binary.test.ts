@@ -33,6 +33,19 @@ it("does not search after the first 1,024 PATH entries", () => {
   assert.deepEqual(resolveCliBinary(undefined, path, fixture(), ["sample"]), err("missing_path"));
 });
 
+it("applies the layout check to the resolved file on both lookup paths", () => {
+  for (const path of [alias, undefined]) {
+    const fs = fixture();
+    const seen: unknown[] = [];
+    const checked = resolveCliBinary(path, "/links", fs, ["sample"], (file, directory, _fs, uid) => {
+      seen.push([file, directory, uid]);
+      return false;
+    });
+    assert.deepEqual(seen, [[binary, "/install/bin", 100]]);
+    assert.deepEqual(checked, err("untrusted_path"));
+  }
+});
+
 it("checks only the header bytes for the supplied native layout", () => {
   const fs = fixture({ readHeader: (path, maxBytes) => {
     assert.equal(path, binary);
