@@ -72,7 +72,7 @@ export interface AcpConversationDeps<E extends string = never, H = never> {
   readonly schedule?: (ms: number, call: () => void) => Disarm;
   /** Return 16 bytes in lowercase hex. */
   readonly randomToolId?: () => string;
-  readonly start: (context: StartContext<E>) => Promise<AcpSubmitResult<E, AcpSession<E, H>>>;
+  readonly start: (context: StartContext<E>) => Promise<Outcome<E, AcpSession<E, H>>>;
   readonly onStart?: () => void;
   readonly admitResults?: (answers: readonly McpToolResult[]) => boolean;
   readonly admitTools?: (calls: readonly AcpToolUse[]) => boolean;
@@ -82,10 +82,6 @@ export interface AcpConversationDeps<E extends string = never, H = never> {
   readonly report: (error: E | AcpConversationError) => void;
   readonly recordUsage?: (sample: AcpUsageSample) => void;
 }
-
-type FailureDetail<E extends string> = { readonly error: E | AcpConversationError; readonly detail?: string };
-export type AcpSubmitResult<E extends string = never, T = void> = ReturnType<typeof ok<T>>
-  | (FailureDetail<E> & { readonly ok: false });
 
 type PermissionContext = {
   readonly tool: string;
@@ -744,7 +740,7 @@ export const createAcpConversations = <E extends string, H = never>(
         onFailure: (error, detail) => { dispatch(slot, { type: "failure", error, detail }); },
         onPermissionRejected: (id, reason) => { dispatch(slot, { type: "permission_rejected", id, reason }); } };
       const result = await deps.start(context);
-      if (!result.ok) { dispatch(slot, { type: "failure", error: result.error, detail: result.detail }); return; }
+      if (!result.ok) { dispatch(slot, { type: "failure", error: result.error }); return; }
       if (slot.state.type !== "starting") { await result.value.stop(); return; }
       slot.session = result.value;
       prompt(slot, turn, reply, text);
@@ -766,7 +762,7 @@ export const createAcpConversations = <E extends string, H = never>(
     deps.onStart?.();
   };
 
-  const submit = (canonicalModel: string, input: unknown, reply: Reply): AcpSubmitResult<E> => {
+  const submit = (canonicalModel: string, input: unknown, reply: Reply): Outcome<E> => {
     if (closed) return err("relay_shutting_down");
     if (reply.signal.aborted) return err("conversation_busy");
     const envelope = readAcpEnvelope(input);

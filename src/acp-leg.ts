@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { ServerResponse } from "node:http";
 import type { AcpBridgeOwner } from "./acp-bridge.js";
 import type { AcpClientDeps, AcpFact, createAcpClient } from "./acp-client.js";
-import type { AcpConversationDeps, AcpConversationError, AcpConversationReply, AcpSession, AcpSubmitResult } from "./acp-conversation.js";
+import type { AcpConversationDeps, AcpConversationError, AcpConversationReply, AcpSession } from "./acp-conversation.js";
 import type { AcpToolUse } from "./acp-history.js";
 import { ACP_FIXED_LIMITS } from "./acp-limits.js";
 import { isBridgeName, type McpHttpServer } from "./acp-rpc.js";
@@ -55,7 +55,7 @@ export interface AcpLegProfile<E extends string, H> {
   readonly createClient: (child: LegProcess, deps: Omit<AcpClientDeps<LegError<E>>, "tools">) =>
     Pick<ReturnType<typeof createAcpClient<LegError<E>>>, "open" | "prompt" | "cancel">;
   readonly createConversations: (deps: LegDeps<E, H>) => {
-    readonly submit: (model: string, body: unknown, reply: AcpConversationReply<LegError<E>>) => AcpSubmitResult<LegError<E>>;
+    readonly submit: (model: string, body: unknown, reply: AcpConversationReply<LegError<E>>) => Result<void, Code<E>>;
     readonly close: () => Promise<void>;
   };
   readonly createRecorder: (stateDir: string, port: number, logger: Pick<Logger, "log">) => Recorder;
@@ -322,7 +322,7 @@ ProviderHandler & { close(): Promise<void> } => {
       const admitted = conversations.submit(model, parsed, reply);
       if (!admitted.ok) {
         report(admitted.error);
-        reply.fail(admitted.error, admitted.detail);
+        reply.fail(admitted.error);
       }
       await done;
       return undefined;

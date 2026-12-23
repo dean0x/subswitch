@@ -4,8 +4,8 @@ import { Socket } from "node:net";
 import { PassThrough } from "node:stream";
 import { it, type TestContext } from "node:test";
 import { createAcpLeg, type AcpLegProfile, type AcpLegRuntime } from "../../src/acp-leg.js";
-import type { AcpConversationDeps, AcpConversationReply, AcpSession, AcpSubmitResult } from "../../src/acp-conversation.js";
-import { err, ok } from "../../src/result.js";
+import type { AcpConversationDeps, AcpConversationError, AcpConversationReply, AcpSession } from "../../src/acp-conversation.js";
+import { err, ok, type Result } from "../../src/result.js";
 
 const workspace = { cwd: "/sample/work", bridgeName: "ssabcdefghijklmnop" };
 const workspaceFault = err({ code: "controls_unavailable", cause: "workspace_unsafe" } as const);
@@ -40,8 +40,8 @@ const fixture = ({ fault, abortAt, refuse, submit, prepare, liveGroup = false,
   readonly fault?: Fault;
   readonly abortAt?: "check" | "started";
   readonly refuse?: Phase;
-  readonly submit?: (reply: AcpConversationReply<Extra>) => AcpSubmitResult<Extra>;
-  readonly prepare?: (attempt: number) => Promise<AcpSubmitResult<Extra>>;
+  readonly submit?: (reply: AcpConversationReply<Extra>) => Result<void, Extra | AcpConversationError>;
+  readonly prepare?: (attempt: number) => Promise<Result<void, Extra | AcpConversationError>>;
   readonly liveGroup?: boolean;
   readonly afterPromptFault?: boolean;
   readonly removeFault?: boolean;
@@ -279,19 +279,17 @@ const exchange = (t: TestContext, onHead?: () => void) => {
   return { req, res, end: t.mock.method(res, "end"), write: t.mock.method(res, "write"), head };
 };
 
-for (const detail of [undefined, "Sample detail."]) {
-  it(`renders the ${detail === undefined ? "fixed row" : "supplied detail"} for a refused submission`, async (t) => {
-    const f = fixture({ submit: () => ({ ...err("sample_failure"), ...(detail === undefined ? {} : { detail }) }) });
-    const { req, res, end, head } = exchange(t, () => { f.trace.push("headers"); });
-    await f.leg.handleMessages(req, res, Buffer.alloc(0), {}, "sample");
-    assert.equal(head.mock.calls[0]?.arguments[0], 503);
-    assert.deepEqual(head.mock.calls[0]?.arguments[1], { "content-type": "application/json", "x-should-retry": "false",
-      "x-subswitch-synthesized": "1" });
-    assert.deepEqual(JSON.parse(String(end.mock.calls[0]?.arguments[0])),
-      { type: "error", error: { type: "api_error", message: detail ?? "Sample failure." } });
-    assert.deepEqual(f.trace, ["sample.failed", "headers"]);
-  });
-}
+it("renders the fixed row for a refused submission", async (t) => {
+  const f = fixture({ submit: () => err("sample_failure") });
+  const { req, res, end, head } = exchange(t, () => { f.trace.push("headers"); });
+  await f.leg.handleMessages(req, res, Buffer.alloc(0), {}, "sample");
+  assert.equal(head.mock.calls[0]?.arguments[0], 503);
+  assert.deepEqual(head.mock.calls[0]?.arguments[1], { "content-type": "application/json", "x-should-retry": "false",
+    "x-subswitch-synthesized": "1" });
+  assert.deepEqual(JSON.parse(String(end.mock.calls[0]?.arguments[0])),
+    { type: "error", error: { type: "api_error", message: "Sample failure." } });
+  assert.deepEqual(f.trace, ["sample.failed", "headers"]);
+});
 
 it("opens the stream at the first ping before any text or tool call", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval"] });
