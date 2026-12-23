@@ -15,7 +15,7 @@
  */
 import { describe, it, after, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { claudeCredentialLocation } from "../../src/claude-auth.js";
@@ -146,10 +146,16 @@ describe("startSubswitch auth files", () => {
   it("defaults to absent files and returns local auth errors for both routes", async (t) => {
     const upstream = await startFakeUpstream((_req, res) => res.end());
     t.after(upstream.close);
+    const profileFolder = await mkdtemp(join(tmpdir(), "subswitch-test-profile-"));
+    t.after(() => rm(profileFolder, { recursive: true, force: true }));
     let dir = "";
     const proxy = await startSubswitch({
+      anthropic: { baseUrl: upstream.url },
       providers: { codex: { baseUrl: upstream.url } },
-      codexIngress: { enabled: true, claude: { enabled: true, baseUrl: upstream.url } },
+      configVersion: 2,
+      accessProfiles: { fixture: { provider: "claude", product: "claude-code", billing: "subscription", account: "fixture",
+        baseUrl: upstream.url, credential: { kind: "native-oauth", authFile: join(profileFolder, "absent-claude.json") } } },
+      routes: { fixture: { clients: ["claude-code"], primary: { profile: "fixture", model: "claude-sonnet-5", effort: "high" } } },
     }, { checkConfig: (config) => { dir = checkedAuthDir(config); } });
     try {
       assert.equal((await stat(dir)).mode & 0o077, 0);
@@ -164,10 +170,17 @@ describe("startSubswitch auth files", () => {
           message: "Subswitch did not find the Codex sign-in. Run `codex login` in your own Terminal.",
         },
       });
-      const claude = await post(proxy.url, "/codex/v1/responses", { model: "sonnet", input: "hi" });
+      const removed = await post(proxy.url, "/codex/v1/responses", { model: "sonnet", input: "hi" });
+      assert.equal(removed.status, 400);
+      assert.match(await removed.text(), /subswitch_codex_client_removed/);
+      const claude = await post(proxy.url, "/v1/messages", messages("fixture"));
       assert.equal(claude.status, 503);
-      assert.match(await claude.text(), /Cannot read Claude subscription credentials/);
-      assert.equal(upstream.requests.length, 0);
+      assert.match(await claude.text(), /profile_credentials_missing/);
+      assert.equal(upstream.connectionCount, 0);
+      const control = await fetch(`${proxy.url}/v1/models`);
+      assert.equal(control.status, 200);
+      await control.text();
+      assert.equal(upstream.requests.length, 1);
     } finally {
       await proxy.close();
     }

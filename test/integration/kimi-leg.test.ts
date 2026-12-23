@@ -643,18 +643,17 @@ describe("Kimi leg: local sign-in stops", () => {
   });
 });
 
-describe("Kimi leg: the Codex client ingress", () => {
+describe("Kimi leg: the removed path", () => {
   for (const claude of [false, true]) {
-    it(`never sends a Codex client request for a Kimi model to Kimi, with Claude translation ${claude ? "on" : "off"}`, async (t) => {
+    it(`refuses a Kimi model on the old path, with the legacy Claude setting ${claude ? "on" : "off"}`, async (t) => {
       const rig = await startRig(t, { codexIngress: { claude } });
       for (const model of ["k3", "kimi:k3", ALIAS]) {
         const body = { model, input: "hi", stream: false };
         const reply = await rig.post(body, { authorization: "Bearer FAKE-CODEX-CLIENT-SIGN-IN" }, "/codex/v1/responses");
-        assert.equal(reply.status, 400, "the OpenAI side gives its own refusal");
-        assert.equal(JSON.parse(reply.text).error.code, "model_not_found");
-        assert.deepEqual(bodyOf(rig.openai.requests.at(-1)), body);
+        assert.equal(reply.status, 400, "the relay refuses the old path");
+        assert.equal(JSON.parse(reply.text).error.code, "subswitch_codex_client_removed");
       }
-      assert.equal(rig.openai.requests.length, 3);
+      assert.equal(rig.openai.connectionCount, 0);
       assert.deepEqual(counts([rig.kimi, rig.token, rig.anthropic]), [0, 0, 0]);
       assert.deepEqual(rig.refused, []);
       // Positive control: a Claude Code request for the same model reaches Kimi in this instance.

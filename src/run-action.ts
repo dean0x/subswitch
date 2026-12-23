@@ -85,10 +85,7 @@ export async function runAction(
       port = remote.port;
       capability = remote.capability;
     } else {
-      const deps = buildDeps({
-        ...config,
-        codexIngress: { ...config.codexIngress, enabled: true },
-      });
+      const deps = buildDeps(config);
       if (!deps.ok) throw new Error(deps.error);
       router = deps.value.sharedRouting!;
       local = createProxyServer(deps.value);

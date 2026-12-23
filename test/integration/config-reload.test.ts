@@ -618,7 +618,7 @@ test("checks candidate hosts before redirect collisions and keeps traffic on the
   assert.deepEqual(relay.events(), [rejected("host")]);
 });
 
-test("the next request uses the hot body limit and Codex ingress requires restart", async t => {
+test("the next request uses the hot body limit without a restart", async t => {
   const files = await configFiles(t);
   const upstream = await startFakeUpstream(sseHandler(textTurn("stop")));
   t.after(upstream.close);
@@ -633,7 +633,7 @@ test("the next request uses the hot body limit and Codex ingress requires restar
   relay.nextGate();
   await expectError(await send(), 413, "request body exceeds 256 bytes");
   assert.equal(upstream.requests.length, 1);
-  assert.deepEqual(relay.events(), [restart, reloaded]);
+  assert.deepEqual(relay.events(), [reloaded]);
 });
 
 test("the next translated request uses the edited request timeout", async t => {

@@ -182,12 +182,3 @@ export const openaiFailureEvent = (
     status: "failed", output: [], error: openaiError(message, code),
   },
 });
-
-export const openaiWebSocketError = (
-  failure: { status: number; message: string; code: string; retryAfter?: string | undefined }, streamId?: string,
-) => ({
-  ...openaiError(failure.retryAfter ? `${failure.message} (Retry-After: ${failure.retryAfter})` : failure.message, failure.code),
-  type: "error", status: failure.status,
-  ...(failure.retryAfter ? { retry_after: redactCredentials(failure.retryAfter) } : {}),
-  ...(streamId ? { stream_id: streamId } : {}),
-});

@@ -83,18 +83,38 @@ const upgradeStatus = (port: string, path: string, headers: string[]): Promise<n
   });
 
 it("refuses a foreign Host or Origin before upgrade dispatch", async () => {
-  const { anthropic, port } = await setup();
+  const { anthropic, subswitch, port } = await setup();
   for (const path of ["/codex/v1/responses", "/unknown-upgrade"]) {
     assert.equal(await upgradeStatus(port, path, [`Host: foreign.test:${port}`]), 403, `Host on ${path}`);
     assert.equal(await upgradeStatus(port, path, [`Host: 127.0.0.1:${port}`, "Origin: http://foreign.test"]), 403, `Origin on ${path}`);
   }
-  assert.equal(anthropic.requests.length, 0);
+  assert.equal(anthropic.connectionCount, 0);
+  assert.equal((await rawHttpRequest(`${subswitch.url}/v1/models`, { method: "GET", rawHeaders: [] })).status, 200);
+  assert.equal(anthropic.requests.length, 1);
 });
 
-it("returns 404 for an unknown upgrade path on loopback", async () => {
-  const { anthropic, port } = await setup();
-  assert.equal(await upgradeStatus(port, "/unknown-upgrade", [`Host: 127.0.0.1:${port}`]), 404);
-  assert.equal(anthropic.requests.length, 0);
+it("checks Host and Origin before the local Codex HTTP refusal", async () => {
+  const { anthropic, subswitch, port } = await setup();
+  for (const rawHeaders of [["Host", `foreign.test:${port}`], ["Host", `127.0.0.1:${port}`, "Origin", "http://foreign.test"]]) {
+    const reply = await rawHttpRequest(`${subswitch.url}/codex/v1/responses`, { method: "POST", rawHeaders });
+    assert.equal(reply.status, 403);
+    assert.equal(JSON.parse(reply.body.toString()).error.code, "subswitch_host_rejected");
+  }
+  assert.equal(anthropic.connectionCount, 0);
+  const control = await rawHttpRequest(`${subswitch.url}/codexfoo`, { method: "GET", rawHeaders: [] });
+  assert.equal(control.status, 200);
+  assert.equal(anthropic.requests[0]?.url, "/codexfoo");
+  assert.equal(anthropic.requests.length, 1);
+});
+
+it("returns 404 for unknown upgrades, including paths next to the removed namespace", async () => {
+  const { anthropic, subswitch, port } = await setup();
+  for (const path of ["/unknown-upgrade", "/codexfoo"]) {
+    assert.equal(await upgradeStatus(port, path, [`Host: 127.0.0.1:${port}`]), 404);
+  }
+  assert.equal(anthropic.connectionCount, 0);
+  assert.equal((await rawHttpRequest(`${subswitch.url}/v1/models`, { method: "GET", rawHeaders: [] })).status, 200);
+  assert.equal(anthropic.requests.length, 1);
 });
 
 const parseErrorBody = (body: Buffer): { type: string; error: { type: string; message: string } } =>

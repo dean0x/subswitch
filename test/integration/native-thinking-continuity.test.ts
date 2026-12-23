@@ -169,7 +169,6 @@ describe("native Claude full-history continuity (offline)", () => {
       const deps = buildTestDeps(fixture, noopLogger, { fetchImpl: allowed });
       assert.ok(deps.ok);
       deps.value.sharedRouting?.close();
-      deps.value.forwardOpenai?.close();
       deps.value.forwardAnthropic.close?.();
     } finally { rmSync(root, { recursive: true, force: true }); }
   });

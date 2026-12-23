@@ -251,19 +251,22 @@ for (const enabled of [true, false]) {
   });
 }
 
-it("leaves Codex ingress bytes and logs unchanged for a redirect source", async (t) => {
+it("refuses the old path without dispatching a redirect", async (t) => {
   const { post, anthropic, codex, logs } = await fixture(t);
   const data = `{ "model": "${SOURCE}", "input": "untouched" }`;
   const response = await post(data, "/codex/v1/responses");
-  assert.equal(response.status, 200);
-  assert.equal(await response.text(), data);
-  assert.deepEqual(codex.requests.map(call => call.url), ["/v1/responses"]);
-  assert.equal(codex.requests[0]?.body.toString(), data);
+  assert.equal(response.status, 400);
+  assert.match(await response.text(), /subswitch_codex_client_removed/);
+  assert.equal(codex.connectionCount, 0);
   assert.equal(anthropic.requests.length, 0);
   const complete = logs.filter(line => line.includes("event=request_complete"));
   assert.equal(complete.length, 1);
-  assert.ok(complete[0]?.includes("route=codex_ingress:api:passthrough "));
+  assert.ok(complete[0]?.includes("route=codex_removed "));
   assert.ok(!complete[0]?.includes(" redirect="));
+  const control = await post();
+  assert.equal(control.status, 200);
+  await control.text();
+  assert.equal(codex.requests.length, 1);
 });
 
 it("sends a metered redirect with the target key and no client credentials", async (t) => {

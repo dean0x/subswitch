@@ -356,9 +356,10 @@ test("control: the fake of each other provider counts a request for that provide
   };
   for (const [id, fake] of PROVIDER_FAKES) await reaches(fake.kind === "removed" ? undefined : id, chat(fake.model)("fixture", false));
   await reaches("anthropic", chat(SOURCE)("fixture", false));
-  for (const [id, model] of [["openai", "gpt-6.2-sol"], ["claude", "claude-opus-5-5"]] as const) {
-    await reaches(id, JSON.stringify({ model, input: "fixture" }), "/codex/v1/responses");
-  }
+  const refusal = await rig.send(JSON.stringify({ model: "gpt-6.2-sol", input: "fixture" }), "/codex/v1/responses");
+  assert.equal(refusal.status, 400);
+  assert.match(refusal.text, /subswitch_codex_client_removed/);
+  assert.deepEqual(servedBy(rig).sort(), [...expected].sort());
 });
 
 test("control: the explicit route and each later fallback target can serve a request", async t => {

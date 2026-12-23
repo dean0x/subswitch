@@ -65,7 +65,7 @@ describe("explicit future Codex model overrides", () => {
         assert.deepEqual(resolution, { kind: "resolved", target: { id: future, provider: "codex" } });
         assert.equal(resolution.kind, "resolved");
         assert.deepEqual(reasoningEffortsForModel(MODEL_REGISTRY, resolution.target.id), ["low", "medium", "high", "xhigh", "max"]);
-      } finally { deps.value.forwardAnthropic.close?.(); deps.value.forwardOpenai?.close(); }
+      } finally { deps.value.forwardAnthropic.close?.(); }
     });
   }
 

@@ -609,10 +609,6 @@ const serve = async (
   const terms = serveTermsNotice(effectiveConfig);
   if (terms !== undefined) errOut(terms);
   for (const entry of deps.modelRedirects.rules) errOut(formatRedirectBanner(entry));
-  if (effectiveConfig.codexIngress.enabled) {
-    errOut(effectiveConfig.codexIngress.claude.enabled ? "  codex ingress  OpenAI passthrough + Claude model routing (HTTP/WebSocket)" :
-      "  codex ingress  native OpenAI passthrough (HTTP/WebSocket); Claude translation unavailable");
-  }
   errOut(`  run \`subswitch doctor\` to verify setup\n`);
 
   if (recorder) errOut("  limit observations: " + recorder.directory + " (view with subswitch limits --json)\n");

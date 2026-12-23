@@ -6,7 +6,6 @@ import { Readable } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
 import { redactCredentials } from "./errors.js";
 import { z } from "zod";
-import { CodexIngressHealthSchema } from "./codex-health.js";
 import { CONTROL_CHARS } from "./logger.js";
 import { RedirectSummarySchema } from "./model-redirect.js";
 import { OllamaSnapshotStateSchema } from "./ollama-snapshot.js";
@@ -80,7 +79,16 @@ const HealthSchema = z.strictObject({
     keySource: z.literal("env").nullable().optional(),
     state: z.enum(["removed", "on", "off"]).optional(),
   })).optional(),
-  codexIngress: z.strictObject(CodexIngressHealthSchema.shape).optional(),
+  codexIngress: z.strictObject({
+    schemaVersion: z.literal(1),
+    enabled: z.boolean(),
+    mode: z.enum(["model-routing", "passthrough"]),
+    translationAvailable: z.boolean(),
+    credentials: z.literal("client"),
+    transports: z.array(z.enum(["http", "websocket"])),
+    subscriptionAuth: z.literal("native-store").optional(),
+    claudeModelCount: z.number().int().nonnegative().optional(),
+  }).optional(),
   ollama: OllamaSnapshotStateSchema.extend({ enabled: z.boolean() }).optional(),
   modelRedirects: RedirectSummarySchema.optional(),
 }).refine(({ pid, nonce }) => (pid === undefined) === (nonce === undefined));

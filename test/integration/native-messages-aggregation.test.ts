@@ -73,7 +73,6 @@ async function fixture(
       server.closeAllConnections();
       await new Promise<void>(resolve => server.close(() => resolve()));
       deps.value.sharedRouting?.close();
-      deps.value.forwardOpenai?.close();
       deps.value.forwardAnthropic.close?.();
       rmSync(root, { recursive: true, force: true });
     },

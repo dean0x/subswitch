@@ -2,7 +2,6 @@ import { nativeCredential } from "../fixtures/native-profile.js";
 /** SYNTHETIC production wiring gates. Every upstream response and credential is fabricated. */
 import { describe, it, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { WebSocket } from "ws";
 import { loadConfig } from "../../src/config.js";
 import {
   createProxyServer,
@@ -420,104 +419,6 @@ describe("Wave 1 production ingress (synthetic)", () => {
         assert.doesNotMatch(call.url, /__subswitch/);
       }
     } finally {
-      server.closeAllConnections();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    }
-  });
-  it("bridges routed WS to HTTP without an OpenAI connection or incoming key", async () => {
-    let calls = 0;
-    const deps = buildTestDeps(config(), noopLogger, {
-      fetchImpl: async () => {
-        calls++;
-        return sse(completed());
-      },
-    });
-    if (!deps.ok) throw new Error(deps.error);
-    const server = createProxyServer(deps.value);
-    await listenServer(server, 0, "127.0.0.1");
-    const address = server.address();
-    if (!address || typeof address === "string") throw new Error();
-    const action = deps.value.sharedRouting!.actions.create("codex", "thread");
-    const ws = new WebSocket(
-      `ws://127.0.0.1:${address.port}${action.ingressPrefix}/codex/v1/responses`,
-    );
-    try {
-      await new Promise<void>((resolve, reject) => {
-        ws.once("open", resolve);
-        ws.once("error", reject);
-      });
-      const complete = new Promise<Item>((resolve, reject) => {
-        ws.on("message", (data) => {
-          const event = JSON.parse(data.toString());
-          if (event.type === "response.completed") resolve(event);
-          if (event.type === "error") reject(new Error("routed_ws_error"));
-        });
-      });
-      ws.send(
-        JSON.stringify({
-          type: "response.create",
-          model: "work",
-          input: [{ role: "user", content: "ready" }],
-          stream: true,
-        }),
-      );
-      const event = await complete;
-      assert.match(
-        String((event.response as Item).id),
-        /^resp_subswitch_route_/,
-      );
-      assert.equal(calls, 1);
-    } finally {
-      ws.terminate();
-      server.closeAllConnections();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    }
-  });
-  it("preserves the final classified failure over routed WebSocket", async () => {
-    let calls = 0;
-    const deps = buildTestDeps(config(), noopLogger, {
-      fetchImpl: async () => {
-        calls++;
-        return new Response(
-          JSON.stringify({ error: { type: "invalid_request_error" } }),
-          { status: 400 },
-        );
-      },
-    });
-    if (!deps.ok) throw new Error(deps.error);
-    const server = createProxyServer(deps.value);
-    await listenServer(server, 0, "127.0.0.1");
-    const address = server.address();
-    if (!address || typeof address === "string") throw new Error();
-    const action = deps.value.sharedRouting!.actions.create("codex", "thread");
-    const ws = new WebSocket(
-      `ws://127.0.0.1:${address.port}${action.ingressPrefix}/codex/v1/responses`,
-    );
-    try {
-      await new Promise<void>((resolve, reject) => {
-        ws.once("open", resolve);
-        ws.once("error", reject);
-      });
-      const failed = new Promise<Item>((resolve, reject) => {
-        ws.on("message", (data) => {
-          const event = JSON.parse(data.toString());
-          if (event.type === "error") resolve(event);
-        });
-        ws.once("error", reject);
-      });
-      ws.send(
-        JSON.stringify({
-          type: "response.create",
-          model: "work",
-          input: [{ role: "user", content: "ready" }],
-        }),
-      );
-      const event = await failed;
-      assert.equal(event.code, "route_invalid_request");
-      assert.equal(event.status, 400);
-      assert.equal(calls, 1);
-    } finally {
-      ws.terminate();
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
