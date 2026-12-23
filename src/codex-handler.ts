@@ -194,7 +194,7 @@ export const createCodexHandler = <P extends ProviderId>(deps: CodexHandlerDeps<
       respondProxyError(res, translated.error);
       return;
     }
-    for (const warning of translated.value.warnings) {
+    for (const warning of new Set(translated.value.warnings)) {
       logger.log("warn", events.translateWarning, { model, errorCode: warning });
     }
     if (translated.value.effort !== undefined) {
