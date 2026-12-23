@@ -584,6 +584,9 @@ it("shared ACP source control catches provider names in identifiers, comments an
 
 const FORBIDDEN_DEVIN_FLAG = /--(?:permission-mode|cloud|refusal-fallback|export|agent-type|respect-workspace-trust)(?![\w-])/;
 const FORBIDDEN_DEVIN_MODE = /(["'`])(?:dangerous|bypass|autonomous|accept-edits|yolo)\1/;
+const START_MODE_DECLARATION = /^export const DEVIN_START_MODE = "accept-edits";$/m;
+const START_MODE_IMPORT = /^import \{ DEVIN_START_MODE \} from "\.\/devin-contract\.js";$/m;
+const START_MODE_CHECK = /^const isStartMode = \(current: unknown\): boolean => current === DEVIN_START_MODE;$/m;
 const ALWAYS_PERMISSION = /(["'`])(?:allow_always|reject_always)\1/;
 const ALLOW_ONCE = /(["'`])allow_once\1/;
 const DEVIN_RUNNER_MAKER = /\bcreateDevinRunner\b/;
@@ -591,7 +594,10 @@ const DEVIN_FIXTURE_MARKER = new RegExp(["FAKE", "DEVIN"].join("-"), "i");
 
 const devinSourceViolations = (file: string, source: string): string[] => {
   const violations: string[] = [];
-  if (FORBIDDEN_DEVIN_FLAG.test(source) || FORBIDDEN_DEVIN_MODE.test(source)) violations.push("names an excluded Devin option");
+  const modes = file === "devin-contract.ts" ? source.replace(START_MODE_DECLARATION, "") : source;
+  const references = file === "devin-profile.ts" ? modes.replace(START_MODE_IMPORT, "").replace(START_MODE_CHECK, "") : modes;
+  if (FORBIDDEN_DEVIN_FLAG.test(source) || FORBIDDEN_DEVIN_MODE.test(modes)
+    || /accept-edits|\bDEVIN_START_MODE\b|session\/set_mode\b/.test(references)) violations.push("names an excluded Devin option");
   if (ALWAYS_PERMISSION.test(source) || (file !== "acp-client.ts" && ALLOW_ONCE.test(source))) {
     violations.push("names an excluded ACP permission");
   }
@@ -629,6 +635,23 @@ describe("source-text guards: Devin route", () => {
       }
     }
     assert.deepEqual(devinSourceViolations("devin-runner.ts", '["--config", "file", "--sandbox", "acp"]'), []);
+  });
+
+  it("permits one start mode declaration and only a read-side comparison", () => {
+    const declaration = 'export const DEVIN_START_MODE = "accept-edits";';
+    const profile = 'import { DEVIN_START_MODE } from "./devin-contract.js";\n'
+      + 'const isStartMode = (current: unknown): boolean => current === DEVIN_START_MODE;';
+    assert.deepEqual(devinSourceViolations("devin-contract.ts", declaration), []);
+    assert.deepEqual(devinSourceViolations("devin-profile.ts", profile), []);
+    for (const [file, source] of [
+      ["devin-profile.ts", declaration], ["other.ts", declaration], ["nested/devin-contract.ts", declaration],
+      ["devin-contract.ts", `${declaration}\n${declaration}`],
+      ["devin-contract.ts", declaration.replace("DEVIN_START_MODE", "OTHER_MODE")],
+      ["devin-contract.ts", declaration.replaceAll('"', "'")],
+      ["devin-contract.ts", `${declaration}\n// accept-edits`],
+      ["other.ts", profile], ["devin-profile.ts", `${profile}\nsend({ mode: DEVIN_START_MODE });`],
+      ["devin-profile.ts", 'send({ method: "session/set_mode" });'],
+    ] as const) assert.notDeepEqual(devinSourceViolations(file, source), [], `${file}: ${source}`);
   });
 
   it("limits source permissions to single-use options in the ACP client", () => {
