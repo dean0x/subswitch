@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { it } from "node:test";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import type { TestContext } from "node:test";
 import { directRequestable, loadConfig, type LoadConfigOptions } from "../../src/config.js";
 import { checkDevinConfigSource } from "../../src/devin-config-source.js";
@@ -157,3 +157,30 @@ for (const [id, warned] of [["2026-12-22", false], ["2026-12-21", true]] as cons
     assert.equal(events.filter(event => event === "devin_terms_notice_missing").length, Number(warned));
   });
 }
+
+it("TP-156 checks a relative config path from the start folder", t => {
+  const f = fixture(t);
+  const path = join(f.home, "selected.json");
+  write(path, enabled);
+  const load = () => loadConfig({ configPath: relative(process.cwd(), path), env: {}, checkDevinSource: f.checkDevinSource });
+  assert.ok(load().ok);
+  write(join(f.home, ".git"), {});
+  const result = load();
+  assert.ok(!result.ok);
+  assert.match(result.error.message, /providers\.devin.*repository/);
+});
+
+it("TP-156 checks the file the OS selects when a parent segment follows a link", t => {
+  const f = fixture(t);
+  const repo = join(f.home, "repo");
+  const nested = join(repo, "nested");
+  mkdirSync(nested, { recursive: true });
+  write(join(f.home, "config.json"), enabled);
+  write(join(repo, "config.json"), enabled);
+  write(join(repo, ".git"), {});
+  const link = join(f.home, "link");
+  symlinkSync(nested, link);
+  const result = loadConfig({ configPath: `${link}/../config.json`, env: {}, checkDevinSource: f.checkDevinSource });
+  assert.ok(!result.ok);
+  assert.match(result.error.message, /providers\.devin.*repository/);
+});

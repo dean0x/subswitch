@@ -40,14 +40,14 @@ export const checkDevinConfigSource = (path: string, project: boolean,
   const refuse = (reason: string) => err(devinConfigSourceRefusal(path, reason, userPath));
   const fault = "Subswitch could not check the config source";
   if (project) return refuse("this is a project configuration");
-  // A parent segment across a link can select a different file than its normalized path.
-  if (userPath === "" || path.includes("\0") || path.split(process.platform === "win32" ? /[\\/]/ : sep).includes("..")) return refuse(fault);
+  if (userPath === "" || path.includes("\0")) return refuse(fault);
   const given = resolve(path);
-  if (given === userPath) return ok(undefined);
+  // A parent segment across a link can select a different file than its normalized path.
+  if (given === userPath && !path.split(process.platform === "win32" ? /[\\/]/ : sep).includes("..")) return ok(undefined);
   const isProjectName = (name: string) => comparableConfigPath(basename(name), process.platform) === PROJECT_NAME;
   try {
     if (isProjectName(given)) return refuse(`the file name is ${PROJECT_NAME}`);
-    const real = realpath(given);
+    const real = realpath(path);
     if (isProjectName(real)) return refuse(`the file name is ${PROJECT_NAME}`);
     for (const selected of new Set([given, real])) {
       const checked = inRepository(selected);
