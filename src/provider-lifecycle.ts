@@ -11,6 +11,13 @@ interface ProviderSlot {
   close(): Promise<void>;
 }
 type SlotFactory<T extends ProviderSlot> = (ownedPort: () => number | undefined, sweep: () => boolean) => T;
+type StartSlotClose = (close: () => Promise<void>) => Promise<void>;
+
+function startNeededSlots<K extends string>(
+  slots: Record<K, { start(needed: boolean): void }>, needs: Readonly<Record<K, boolean>>,
+): void {
+  for (const key in slots) slots[key].start(needs[key]);
+}
 
 interface ProviderInput {
   readonly config: object;
@@ -51,11 +58,27 @@ export function createProviderLifecycle<Cursor extends ProviderSlot, Agy extends
 ) {
   const retired = new Set<Instance>();
   let current = new Map<HotProvider, Instance>();
-  let cursor: Cursor | undefined;
-  let agy: Agy | undefined;
   let ownedPort: number | undefined;
   let closing: Promise<void> | undefined;
   let sweepEnabled = true;
+
+  const makeSlot = <T extends ProviderSlot>(create: SlotFactory<T> | undefined, startClose: StartSlotClose) => {
+    let slot: T | undefined;
+    return {
+      get slot() { return slot; },
+      start(needed: boolean): void {
+        if (needed && closing === undefined) slot ??= create?.(() => ownedPort, () => sweepEnabled);
+      },
+      close(): Promise<void> | undefined {
+        const instance = slot;
+        return instance === undefined ? undefined : startClose(() => instance.close());
+      },
+    };
+  };
+  const slots = {
+    cursor: makeSlot(createCursor, (close) => Promise.resolve().then(close)),
+    agy: makeSlot(createAgy, async (close) => close()),
+  };
 
   const close = (instance: Instance): Promise<void> => {
     if (instance.handler.close === undefined) {
@@ -87,7 +110,7 @@ export function createProviderLifecycle<Cursor extends ProviderSlot, Agy extends
 
     // Only an accepted replacement can change the process gate.
     const accepted = ollamaConfig === undefined ? undefined : ollama?.apply(ollamaConfig.enabled, ollamaConfig.startTimeoutMs);
-    if (accepted?.ok === false) return err("deferred");
+    if (accepted?.ok === false || closing !== undefined) return err("deferred");
 
     const handlerFor = (id: HotProvider, input: ProviderInput): ProviderHandler => {
       const instance = next.get(id) ?? { config: input.config, deps: input.deps, handler: input.create(), users: 0 };
@@ -104,8 +127,7 @@ export function createProviderLifecycle<Cursor extends ProviderSlot, Agy extends
       retired.add(instance);
       if (instance.users === 0) void close(instance);
     }
-    if (cursor === undefined && needsCursor) cursor = createCursor(() => ownedPort, () => sweepEnabled);
-    if (agy === undefined && needsAgy) agy = createAgy?.(() => ownedPort, () => sweepEnabled);
+    startNeededSlots(slots, { cursor: needsCursor, agy: needsAgy });
 
     const instances = [...next.values()];
     return ok({ providers, ...(accepted === undefined ? {} : { ollama: accepted.value }), acquire: () => {
@@ -123,8 +145,8 @@ export function createProviderLifecycle<Cursor extends ProviderSlot, Agy extends
   };
 
   return {
-    get cursor(): Cursor | undefined { return cursor; },
-    get agy(): Agy | undefined { return agy; },
+    get cursor(): Cursor | undefined { return slots.cursor.slot; },
+    get agy(): Agy | undefined { return slots.agy.slot; },
     replace,
     activateOllama(recordAvailable = true): void { void ollama?.activate(recordAvailable); },
     disableSweep(): void { sweepEnabled = false; },
@@ -134,14 +156,17 @@ export function createProviderLifecycle<Cursor extends ProviderSlot, Agy extends
     },
     shutdown(): Promise<void> {
       if (closing !== undefined) return closing;
-      ollama?.close();
-      const closes = [...current.values(), ...retired].map(close);
+      // Set the gate before any close can call back into the lifecycle.
+      let finish: (pending: Promise<void>) => void = () => {};
+      closing = new Promise<void>((resolve) => { finish = resolve; });
+      const closes = ollama === undefined ? [] : [(async () => ollama.close())()];
+      closes.push(...[...current.values(), ...retired].map(close));
       current.clear();
-      const slot = cursor;
-      if (slot !== undefined) closes.push(Promise.resolve().then(() => slot.close()));
-      const agySlot = agy;
-      if (agySlot !== undefined) closes.push((async () => agySlot.close())());
-      closing = waitForProviderCloses(closes);
+      for (const slot of Object.values(slots)) {
+        const pending = slot.close();
+        if (pending !== undefined) closes.push(pending);
+      }
+      finish(waitForProviderCloses(closes));
       return closing;
     },
   };
