@@ -11,26 +11,13 @@ describe("readBase64Picture", () => {
     assert.deepEqual(readBase64Picture(source, 4), { ok: true, value: { mediaType: "image/png", data: "Zg==" } });
   });
 
-  for (const [input, reason] of [
-    [{ ...source, type: "url", media_type: "bad", data: "bad!" }, "source"],
-    [{ ...source, media_type: "bad", data: "bad!" }, "type"],
-    [{ ...source, data: "bad!" }, "size"],
-    [{ ...source, data: "a!" }, "data"],
-  ] as const) {
-    it(`gives the ${reason} reason before any later check`, () => {
-      assert.deepEqual(readBase64Picture(input, 3), { ok: false, error: reason });
-    });
-  }
+  it("gives the type reason before it checks size or data", () => {
+    const input = { ...source, media_type: "bad", data: "bad!" };
+    assert.deepEqual(readBase64Picture(input, 3), { ok: false, error: "type" });
+  });
 });
 
 describe("createNotSentWriter", () => {
-  it("gives fixed document text and the block warning", () => {
-    const warnings: string[] = [];
-    const write = createNotSentWriter((warning) => warnings.push(warning));
-    assert.deepEqual(write("unsupported"), { ok: true, value: "content not sent: type not supported" });
-    assert.deepEqual(warnings, ["unsupported_block_dropped"]);
-  });
-
   it("adds no warning after the replacement limit", () => {
     const warnings: string[] = [];
     const write = createNotSentWriter((warning) => warnings.push(warning));

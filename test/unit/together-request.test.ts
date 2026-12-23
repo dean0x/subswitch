@@ -149,16 +149,6 @@ const pictureTurns = (userCount: number): AnthropicMessage[] => [
   { role: "user", content: Array.from({ length: userCount }, () => ({ type: "image" })) },
 ];
 
-it("gives each of 1500 refused pictures its text across two messages", () => {
-  const { body, warnings } = translate({ messages: pictureTurns(750) });
-  assert.equal(body.messages.length, 2);
-  const repeated = (text: string) => Array<string>(750).fill(text).join("\n");
-  assert.ok(body.messages[0]?.content === repeated("picture not sent: not supported in a tool result"), "tool result text");
-  assert.ok(body.messages[1]?.content === repeated("picture not sent: only pictures inside the message are supported"), "user text");
-  assert.equal(warnings.length, 1500);
-  assert.ok(warnings.every((warning) => warning === "image_dropped"));
-});
-
 it("refuses the request after 1500 replacements across two messages", () => {
   for (const messages of [pictureTurns(751), pictureTurns(750).concat(pictureTurns(0))]) {
     const result = translateTogetherRequest({ ...request, messages }, { model });

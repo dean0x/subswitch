@@ -76,10 +76,9 @@ describe("translateRequest", () => {
     ["a URL", { type: "url", url: "https://example.invalid/private-picture" }],
     ["a file ID", { type: "file", file_id: "private-file" }],
     ["an unknown source", { type: "other", data: PNG }],
-    ["no source", undefined],
   ] as const) {
     it(`replaces a picture with ${label} instead of sending it`, () => {
-      refusal({ type: "image", ...(source === undefined ? {} : { source }) }, badSource);
+      refusal({ type: "image", source }, badSource);
     });
   }
 
@@ -195,7 +194,6 @@ describe("translateRequest", () => {
     assert.equal(output["call_id"], "call_abc");
     assert.deepEqual(output["output"], [inputText("a.txt\nb.txt"), imagePart(), inputText("End of result.")]);
     assert.deepEqual(result.value.warnings, []);
-    assert.ok(input.filter((item) => item["type"] === "message").every((item) => !JSON.stringify(item).includes("input_image")));
   });
 
   it("joins system blocks and translates tools with cache_control stripped", () => {

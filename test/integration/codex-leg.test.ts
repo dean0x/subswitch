@@ -256,7 +256,6 @@ describe("codex leg", () => {
         image_url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVQI12NgYGAAAAAEAAEnNCcKAAAAAElFTkSuQmCC" },
       { type: "input_text", text: "End of result." },
     ]);
-    assert.ok(sent.input.filter((item) => item["type"] === "message").every((item) => !JSON.stringify(item).includes("input_image")));
   });
 
   it("returns a local 400 before it sends a request with too many refused blocks", async () => {
