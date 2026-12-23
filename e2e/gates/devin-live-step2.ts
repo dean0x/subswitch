@@ -355,7 +355,7 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
       bridge: { bind: input => { const result = bridge.bind(input); if (result.ok) bridges.push(result.value.server); return result; } } });
     const send = async (messages: object[], isolated: boolean, cancel: boolean) => {
       const abort = new AbortController();
-      const deadline = AbortSignal.timeout(dry && scenario === "request-timeout" ? 1_000 : LIMITS.requestMs);
+      const deadline = AbortSignal.timeout(dry && scenario === "request-timeout" && phase === "slow" ? 1_000 : LIMITS.requestMs);
       try {
         const response = await fetch(`http://127.0.0.1:${address.port}/v1/messages`, { method: "POST", headers: { authorization: `Bearer ${key}` },
           body: JSON.stringify({ model: `devin:${model}`, stream: true, max_tokens: cancel ? 768 : 256,

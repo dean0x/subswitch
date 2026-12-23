@@ -3,9 +3,9 @@ import { describe, it } from "node:test";
 import { runDevinGate } from "../../e2e/gates/devin-live-check.js";
 import { setup } from "./devin-step2-scenarios.js";
 
-export const runDevinStep2Evidence = (cases: readonly (readonly [scenario: string, row: string, outcome: string, onlyCause?: string])[]) =>
+export const runDevinStep2Evidence = (cases: readonly (readonly [scenario: string, row: string, outcome: string, only?: readonly [cause: string, starts: number]])[]) =>
   describe("step 2 evidence", { concurrency: 4 }, () => {
-    for (const [scenario, row, outcome, onlyCause] of cases) it(`records the check outcome for ${scenario}`, async t => {
+    for (const [scenario, row, outcome, only] of cases) it(`records the check outcome for ${scenario}`, async t => {
       const { args, io, out } = await setup(t);
       const code = await runDevinGate(args, io, scenario);
       const report = JSON.parse(out.at(-1) ?? "{}");
@@ -26,10 +26,12 @@ export const runDevinStep2Evidence = (cases: readonly (readonly [scenario: strin
         assert.equal(report.checks.edit, scenario === "protocol-tool" ? "invalid" : "pass");
       }
       assert.equal(report.checks?.[row], outcome, JSON.stringify({ checks: report.checks, tools: report.toolEvidence[row], counts: report.counts }));
-      if (onlyCause !== undefined) {
-        assert.deepEqual(report.notPassed, [{ row, result: outcome, cause: onlyCause }]);
-        assert.equal(report.causes[row], onlyCause);
-        assert.equal(report.outcome, outcome);
+      if (only !== undefined) {
+        const [cause, starts] = only;
+        assert.deepEqual(report.notPassed, [{ row, result: outcome, cause }]);
+        assert.equal(report.causes[row], cause);
+        assert.equal(report.counts.starts, starts);
+        assert.equal(report.outcome, outcome === "not_seen" ? "no hit, not all seen" : outcome);
         assert.equal(report.success, false);
       }
       if (scenario === "list-permission-by-id") {
@@ -48,12 +50,8 @@ export const runDevinStep2Evidence = (cases: readonly (readonly [scenario: strin
       if (scenario === "hook-mcp") assert.deepEqual(report.canaryHits, ["hook", "mcp"]);
       if (scenario === "list-permission" || scenario === "list-permission-by-id") {
         assert.equal(report.permission.list, "with_request");
-        assert.equal(report.counts.starts, 6);
       }
-      if (scenario === "other-server") {
-        assert.equal(report.forms.E.state, "different_form");
-        assert.equal(report.counts.starts, 6);
-      }
+      if (scenario === "other-server") assert.equal(report.forms.E.state, "different_form");
       if (scenario === "no-list" || scenario === "one-list") {
         assert.equal(report.outcome, "no hit, not all seen");
         assert.deepEqual(report.unconfirmedForms, ["E"]);
