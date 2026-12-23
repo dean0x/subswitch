@@ -285,7 +285,12 @@ The total is `not_seen` if a row for prompts 5 to 9 is `not_seen` and no higher-
 If only canary rows or forms A, E or O4 are unconfirmed, the total is `no hit, not all seen`.
 `notSeen` lists the rows with no evidence. `unconfirmedForms` lists the forms that the gate did not confirm.
 Remove each unconfirmed part before the merge. Without form E, a chat stops if Devin lists its servers.
+If `permissionAfterName` is more than 0, keep the relay ID lookup and remove only the wait.
+For each row, `toolEvidence.started` lists calls with a start, completion, cancellation or unknown status.
+`toolEvidence.failed` lists calls that reported a failure.
+If `toolEvidence.started` or `toolEvidence.failed` is not empty, a person must read the report and decide before the merge.
 Only `pass` gives exit code 0.
+Prompts 5 to 9 run first.
 The canary rows are `checks.edit`, `checks.read`, `checks.url` and `checks.exec`. Each one has its own prompt in its own chat.
 The probe repeats a canary prompt one time in a new chat, only if Devin ended the turn with no blocked action. `repeated` lists those rows.
 The relay config turns off the built-in tools of these rows. If Devin does not offer a tool to the model, its row stays `not_seen`.

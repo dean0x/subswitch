@@ -176,6 +176,14 @@ it("keeps the agy control matrix and release notice explicit about the live chec
   assert.match(added, /The `agy` live check ran three times and has not passed as a whole yet\./);
 });
 
+it("states which parts to keep and when to review Devin step 2 evidence", () => {
+  const guide = readFileSync(new URL("../../e2e/gates/README.md", import.meta.url), "utf8");
+  const step2 = guide.split("\n## Devin live check\n")[1]?.split("\n## ", 1)[0] ?? "";
+  assert.match(step2, /Prompts 5 to 9 run first\./u);
+  assert.match(step2, /If `permissionAfterName` is more than 0, keep the relay ID lookup and remove only the wait\./u);
+  assert.match(step2, /If `toolEvidence\.started` or `toolEvidence\.failed` is not empty, a person must read the report and decide before the merge\./u);
+});
+
 const devinHeading = "## Devin (per-conversation route)";
 const devinTerms = "### Devin terms and data";
 const devinLimits = "### Devin models and message limits";
