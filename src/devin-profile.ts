@@ -1,6 +1,5 @@
 import type { AcpConversationPolicy } from "./acp-conversation.js";
 import { blocksOf } from "./acp-history.js";
-import { ACP_FIXED_LIMITS } from "./acp-limits.js";
 import { DEVIN_MAX_MESSAGE_CALLS } from "./devin-contract.js";
 import type { AcpProfile, AcpProfileFault } from "./acp-profile.js";
 import { isToolName, toolCallId } from "./acp-rpc.js";
@@ -70,12 +69,8 @@ const checkModel = (value: unknown, model: string): AcpProfileFault<DevinProfile
   if (current === "" && offered.length === 0) return { error: "devin_not_signed_in" };
   if (!isDevinModelId(current) || !isDevinModelId(model)) return { error: "acp_protocol" };
   if (modelMatches(model, current)) return undefined;
-  const listed = new Set<string>();
-  for (let i = 0; i < offered.length && i < ACP_FIXED_LIMITS.maxAcpLineBytes && listed.size < 20; i++) {
-    const id = object(offered[i])?.value;
-    if (isDevinModelId(id)) listed.add(id);
-  }
-  return { error: "model_unavailable", detail: devinErrorReply({ code: "model_unavailable", model, listed: [...listed] }).text };
+  return { error: "model_unavailable", detail: devinErrorReply({ code: "model_unavailable", model,
+    listed: offered, listedId: option => object(option)?.value }).text };
 };
 const isStartMode = (current: unknown): boolean => current === DEVIN_START_MODE;
 const checkMode = (current: unknown): AcpProfileFault<DevinProfileError> | undefined =>

@@ -223,7 +223,6 @@ export const DEVIN_EVENTS = {
   conversationBusy: "devin_conversation_busy",
   conversationCap: "devin_conversation_cap",
   deadlineExceeded: "devin_deadline_exceeded",
-  disabled: "devin_disabled",
   documentUnsupported: "devin_document_unsupported",
   evictionPending: "devin_eviction_pending",
   forcedToolChoice: "devin_forced_tool_choice",

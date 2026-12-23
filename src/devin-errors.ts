@@ -73,7 +73,6 @@ export const DEVIN_ERRORS = {
   launcher_unverified: row(503, event.launcherUnverified,
     "Subswitch could not verify the Devin installation. Install the Devin CLI with curl or Homebrew."),
   version_unsupported: row(503, event.versionUnsupported, versionText("curl")),
-  devin_disabled: row(503, event.disabled, "The Devin route is not turned on. Run `subswitch login devin`."),
   start_timeout: row(504, event.startupTimeout, "Subswitch timed out before Devin was ready."),
   turn_timeout: row(504, event.turnTimeout,
     "This message reached the time limit for one message. The Devin conversation ended. Send a new message."),
@@ -82,10 +81,11 @@ export const DEVIN_ERRORS = {
 } as const satisfies Readonly<Record<AcpConversationError, DevinErrorEntry> & Record<string, DevinErrorEntry>>;
 
 type ErrorCode = keyof typeof DEVIN_ERRORS;
-type FirstFailure =
+type ReplyFailure =
   | { readonly code: "quota"; readonly retryAfterSeconds?: number }
   | { readonly code: "version_unsupported"; readonly layout?: "curl" | "homebrew" }
-  | { readonly code: "model_unavailable"; readonly model?: string; readonly listed?: readonly unknown[] }
+  | { readonly code: "model_unavailable"; readonly model?: string; readonly listed?: readonly unknown[];
+      readonly listedId?: (row: unknown) => unknown }
   | { readonly code: Exclude<ErrorCode, "quota" | "version_unsupported" | "model_unavailable" | "request_already_failed"> };
 
 const kindCodes = {
@@ -113,17 +113,17 @@ export const devinPeerError = (error: { readonly code: number; readonly data?: u
   return boundedSeconds(seconds) ? { code, retryAfterSeconds: seconds } : { code };
 };
 
-const listedModels = (listed: readonly unknown[]): readonly string[] => {
+const listedModels = (listed: readonly unknown[], listedId?: (row: unknown) => unknown): readonly string[] => {
   const names = new Set<string>();
   const limit = Math.min(listed.length, ACP_FIXED_LIMITS.maxAcpLineBytes);
   for (let i = 0; i < limit && names.size < 20; i++) {
-    const id = listed[i];
+    const id = listedId === undefined ? listed[i] : listedId(listed[i]);
     if (isDevinModelId(id)) names.add(id);
   }
   return [...names];
 };
 
-const firstReply = (failure: FirstFailure): DevinErrorEntry => {
+export const devinErrorReply = (failure: ReplyFailure): DevinErrorEntry => {
   const entry = DEVIN_ERRORS[failure.code];
   if (failure.code === "quota" && boundedSeconds(failure.retryAfterSeconds)) {
     const seconds = failure.retryAfterSeconds;
@@ -133,14 +133,9 @@ const firstReply = (failure: FirstFailure): DevinErrorEntry => {
     return { ...entry, text: versionText(failure.layout) };
   }
   if (failure.code === "model_unavailable" && isDevinModelId(failure.model)) {
-    const names = listedModels(failure.listed ?? []);
+    const names = listedModels(failure.listed ?? [], failure.listedId);
     const offered = names.length === 0 ? "" : ` Listed models: ${names.join(", ")}.`;
     return { ...entry, text: `Devin did not list ${failure.model}.${offered} The \`subswitch models\` command does not show account offers.` };
   }
   return entry;
 };
-
-export const devinErrorReply = (failure: FirstFailure | { readonly code: "request_already_failed"; readonly first: FirstFailure }): DevinErrorEntry =>
-  failure.code === "request_already_failed"
-    ? { ...DEVIN_ERRORS.request_already_failed, text: firstReply(failure.first).text }
-    : firstReply(failure);

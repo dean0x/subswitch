@@ -14,7 +14,7 @@ const statusByCode = {
   tool_id_collision: 502, process_exited: 502, permission_unanswerable: 502,
   process_check_timeout: 503, unavailable: 503, server_stopping: 503, relay_shutting_down: 503, start_failed: 503,
   controls_unavailable: 503, state_in_repository: 503, binary_missing: 503, launcher_unverified: 503,
-  version_unsupported: 503, devin_disabled: 503,
+  version_unsupported: 503,
   start_timeout: 504, turn_timeout: 504, stream_idle: 504, deadline_exceeded: 504,
 } as const;
 
@@ -31,7 +31,6 @@ it("TP-189: only local request form errors use 400; no row uses 422", () => {
   for (const code of codes) assert.equal(errors.DEVIN_ERRORS[code].status, statusByCode[code], code);
   assert.match(errors.DEVIN_ERRORS.turn_timeout.text, /time limit for one message/);
   assert.match(errors.DEVIN_ERRORS.too_many_tool_calls.text, /limit of 256 tool calls/);
-  assert.match(errors.DEVIN_ERRORS.devin_disabled.text, /subswitch login devin/);
   assert.equal(errors.DEVIN_ERRORS.result_not_used.text, "The Devin conversation can not use this tool result. Send a new message.");
   assert.equal(errors.DEVIN_ERRORS.state_in_repository.text,
     "The Subswitch state folder is in a git repository. Set XDG_CACHE_HOME to a folder outside it.");
@@ -116,15 +115,4 @@ it("names the wanted model and at most 20 valid offered IDs", () => {
   assert.equal(reply.text, `Devin did not list Opus. Listed models: sonnet, ${listed.slice(0, 19).join(", ")}.`
     + " The `subswitch models` command does not show account offers.");
   assert.doesNotMatch(errors.devinErrorReply({ code: "model_unavailable", model: "unsafe value" }).text, /unsafe value/);
-});
-
-it("uses the first rendered table error as the text of the 409 repeat reply", () => {
-  assert.equal(typeof errors.devinErrorReply, "function");
-  for (const first of [{ code: "process_exited" }, peer("resource_exhausted", 12)] as const) {
-    const reply = errors.devinErrorReply({ code: "request_already_failed", first });
-    assert.equal(reply.text, errors.devinErrorReply(first).text);
-    assert.equal(reply.status, 409);
-    assert.equal(reply.event, "devin_request_already_failed");
-    assert.deepEqual(reply.headers, { "x-should-retry": "false" });
-  }
 });
