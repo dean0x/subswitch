@@ -554,6 +554,21 @@ describe("Wave 1 production ingress (synthetic)", () => {
       const denied = await fetch(base, { method: "POST", body: "{}" });
       assert.equal(denied.status, 403);
       await denied.text();
+      for (const client of [["claude-code"], "codex"]) {
+        const rejected = await fetch(base, {
+          method: "POST",
+          headers: {
+            "x-subswitch-capability":
+              deps.value.sharedRouting!.actions.capability,
+          },
+          body: JSON.stringify({ client, conversationId: "thread" }),
+        });
+        assert.equal(rejected.status, 400, JSON.stringify(client));
+        assert.deepEqual(await rejected.json(), {
+          type: "error",
+          error: { type: "invalid_request_error", message: "invalid_action_context" },
+        });
+      }
       const created = await fetch(base, {
         method: "POST",
         headers: {

@@ -1,8 +1,6 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import { PassThrough } from "node:stream";
 import { ActionStore } from "../../src/routing/action-store.js";
-import { ScopedSocket } from "../../src/routing/scoped-lifecycle.js";
 
 it("keeps affinity capacity exact when a finished request's release is reused", () => {
   const store = new ActionStore(),
@@ -84,14 +82,3 @@ for (const operation of ["abort", "cancel"] as const)
       assert.throws(() => store.validateContext(context, "claude-code", controller.signal), /action_state_lost/);
     } finally { release(); store.close(); }
   });
-
-it("uses a scoped socket request receipt rather than transport ownership to drain", () => {
-  const store = new ActionStore(), context = store.context(store.create("codex", "invocation").id, "codex"),
-    socket = new PassThrough(), scoped = new ScopedSocket(store, context, socket),
-    receipt = scoped.admit();
-  try {
-    store.complete(context.actionId);
-    assert.throws(() => store.validateContext(context, "codex", scoped.signal), /action_state_lost/);
-    assert.doesNotThrow(() => store.validateContext(context, "codex", receipt.signal));
-  } finally { receipt.release(); socket.destroy(); store.close(); }
-});

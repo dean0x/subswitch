@@ -1,7 +1,5 @@
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import type { Duplex } from "node:stream";
-import type { ScopedSocket } from "./scoped-lifecycle.js";
 import { deliverResponse } from "./response-delivery.js";
 import { writeRoutedHttp } from "./http-ingress.js";
 import { ActionIngress } from "./action-ingress.js";
@@ -119,13 +117,6 @@ export class SharedRouting {
   }
   admissionSignal(req: IncomingMessage): AbortSignal | undefined {
     return this.actionIngress.signal(req);
-  }
-  scopedSocket(
-    req: IncomingMessage,
-    socket: Duplex,
-    client: OriginatingClient,
-  ): ScopedSocket | undefined {
-    return this.actionIngress.socket(req, socket, client);
   }
   context(
     req: IncomingMessage,
