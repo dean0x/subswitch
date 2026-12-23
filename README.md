@@ -67,6 +67,7 @@ The Kimi and Together targets and longer sessions had no live check.
 
 **Pictures.** The provider of the target route also gets the pictures in the conversation.
 This includes pictures from earlier Claude turns. It also applies to a rule that you made in an earlier Subswitch version.
+Together and Ollama get a short text in place of each picture in a tool result.
 To stop this, turn the rule off. See [Pictures on the Codex route](#pictures-on-the-codex-route) and [Together data](#together-data).
 
 > **The Claude Code harness works best with Claude models.** The target can have a
@@ -212,6 +213,7 @@ A paid target can charge for that full input and its output. See [Together spend
 
 **Pictures.** The provider of each fallback target that the relay tries also gets the pictures in the conversation.
 This includes pictures from earlier Claude turns. It also applies to a rule that you made in an earlier Subswitch version.
+Together and Ollama get a short text in place of each picture in a tool result.
 To stop this, turn the rule off. See [Pictures on the Codex route](#pictures-on-the-codex-route) and [Together data](#together-data).
 
 **Reports.** The fallback reply names the target model.
@@ -2418,7 +2420,7 @@ Configured routing groups still refuse pictures.
   Public API rules give a cost of at most 3,000 tokens per high-detail picture. No public row confirms this for the newest models.
 - **Recovery:** A damaged picture or an animated GIF can fail on each turn. The error starts with `codex upstream error (400)`.
   In the main session, go back to a turn before the picture or use `/clear`.
-  You can also use a Claude model, if it is not at its limit and no rule sends it to Codex.
+  A Claude model can also work, if it is not at its limit and no rule sends it to Codex.
   In a subagent, these steps are not available and the run can end. Start a new subagent and tell it not to read that picture.
   After a fallback, the error does not give the reason. If the conversation has a picture, the picture can be the cause.
 
