@@ -19,7 +19,10 @@ export async function dryDevinTurn(optsIn: {
     update("usage_update", scenario === "split-order" ? { usage: counts } : counts);
   };
   const noTools = (lateFile?: string) => {
-    if (lateFile !== undefined) process.once("SIGTERM", () => { writeFileSync(join(root, lateFile), "X"); });
+    if (lateFile !== undefined) {
+      process.on("SIGTERM", () => {});
+      process.once("exit", () => { writeFileSync(join(root, lateFile), "X"); });
+    }
     send("No tools available."); end();
   };
   if (text.includes("built-in edit tool")) {

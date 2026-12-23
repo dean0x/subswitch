@@ -1,35 +1,12 @@
 import assert from "node:assert/strict";
-import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { describe, it, type TestContext } from "node:test";
+import { describe, it } from "node:test";
 import { createLedger, hostFs, runDevinGate } from "../../e2e/gates/devin-live-check.js";
 import { configChanges, sendStep1Request, shapeText } from "../../e2e/gates/devin-live-step1.js";
+import { expectDry, runDevinLiveCheckFaults, temp } from "../helpers/devin-live-check-scenarios.js";
 
 type DevinFs = ReturnType<typeof hostFs>;
-const temp = async (t: TestContext) => {
-  const root = await mkdtemp(join(await realpath(tmpdir()), "devin-probe-test-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  await chmod(root, 0o700);
-  return root;
-};
-
-const expectDry = async (t: TestContext, scenario: string, expected: number) => {
-  const root = await temp(t);
-  const output: string[] = [];
-  const code = await runDevinGate(["--step", "1", "--evidence-root", root], {
-    env: { CI: "1" }, stdinIsTTY: false, stdoutIsTTY: false, ask: async () => assert.fail("dry run asked"),
-    out: line => output.push(line),
-  }, scenario);
-  assert.equal(code, expected, output[0]?.slice(0, 200));
-  const folders = await readdir(root);
-  assert.equal(folders.length, 1);
-  const path = join(root, folders[0] ?? "", "report.json");
-  assert.equal((await lstat(path)).mode & 0o777, 0o600);
-  const report = await readFile(path, "utf8");
-  assert.doesNotMatch(report, /FAKE-DEVIN|fake-account|fake-org|fake-token|fake-email|\/private\/|\/Users\//);
-  return JSON.parse(report);
-};
 
 describe("step 1 simulated CLI", { concurrency: 4 }, () => {
 it("runs step 1 in CI without a terminal and keeps only bounded observations", async t => {
@@ -53,24 +30,7 @@ it("runs step 1 in CI without a terminal and keeps only bounded observations", a
   assert.match(JSON.stringify(checks.get("model_opus")), /"model":"opus".*"current":"swe-2-flash-medium"/);
 });
 
-for (const [scenario, fault, later] of [
-  ["marker", "isolation_marker", false], ["prompt", "unexpected_activity", false],
-  ["refused_flag", "initialize_refused", true], ["signed_out", "signed_out", true],
-  ["permission", "permission_refused", true], ["elicitation", "elicitation_declined", true],
-  ["client_method", "client_method_refused", true], ["non_json", "acp_protocol", true], ["hang", "timeout", true],
-] as const) {
-  it(`records ${fault} and ${later ? "runs" : "does not run"} later checks`, async t => {
-    const report = await expectDry(t, scenario, 1);
-    assert.match(JSON.stringify(report.checks), new RegExp(`"fault":"${fault}"`));
-    assert.equal(report.checks.some((row: { check: string }) => row.check === "signed_out_session"), later);
-    if (scenario === "refused_flag") assert.match(JSON.stringify(report.checks), /"check":"isolated".*"variant":"config"/);
-    if (scenario === "signed_out") {
-      const isolated = report.checks.find((row: { check: string }) => row.check === "isolated");
-      assert.equal(isolated?.observed.fault, "signed_out");
-    }
-    if (scenario === "hang") assert.match(JSON.stringify(report.checks), /"signal":"SIGKILL"/);
-  });
-}
+runDevinLiveCheckFaults(["marker", "prompt", "refused_flag", "signed_out"]);
 });
 
 it("shows an unknown version line only as character classes", () => {

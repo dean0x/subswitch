@@ -1,8 +1,9 @@
 import { spawn } from "node:child_process";
 import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import { stripTypeScriptTypes } from "node:module";
 import { basename, join } from "node:path";
 import { createInterface } from "node:readline";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import type { CliSpawn } from "../../src/cli-process.js";
 
 const object = (value: unknown): Record<string, unknown> | undefined =>
@@ -53,15 +54,23 @@ const scenarios = {
 const select = (name: string): (typeof scenarios)[keyof typeof scenarios] =>
   Object.hasOwn(scenarios, name) ? scenarios[name as keyof typeof scenarios] : scenarios.pass;
 
+const fakeModules = ["devin-fake-acp", "devin-live-dry-run"];
+let strippedModules: Promise<{ file: string; code: string }[]> | undefined;
+
 export async function prepareDevinFake(root: string, name: string) {
-  const bin = join(root, "simulated-install", "bin"), helper = join(root, "simulated-install", "libexec");
+  const install = join(root, "simulated-install"), bin = join(install, "bin"), helper = join(install, "libexec");
   for (const [folder, file] of [[bin, "devin"], [helper, "devin-telemetry"]] as const) {
     await mkdir(folder, { recursive: true, mode: 0o700 });
     await writeFile(join(folder, file), Buffer.from("feedfacf", "hex"), { mode: 0o700, flag: "wx" });
   }
+  strippedModules ??= Promise.all(fakeModules.map(async module => ({ file: `${module}.mjs`,
+    code: stripTypeScriptTypes(await readFile(new URL(`./${module}.ts`, import.meta.url), "utf8")) })));
+  for (const { file, code } of await strippedModules) {
+    await writeFile(join(install, file), code, { mode: 0o600, flag: "wx" });
+  }
   const spawnFake = ((path, args, { cwd, env }) => {
     if (path !== join(bin, "devin")) throw new Error("fake_binary_required");
-    return spawn(process.execPath, ["--experimental-strip-types", "--no-warnings", fileURLToPath(import.meta.url), side, name, ...args],
+    return spawn(process.execPath, [join(install, "devin-fake-acp.mjs"), side, name, ...args],
       { cwd, env: { ...env, NODE_V8_COVERAGE: undefined }, detached: true, stdio: "pipe",
         ...(name.startsWith("leg:") ? { timeout: ["leg:stuck", "leg:status-hang"].includes(name) ? 8_000 : 5_000, killSignal: "SIGKILL" } : {}) });
   }) satisfies CliSpawn;
@@ -102,7 +111,7 @@ async function runFake(name: string, args: string[]) {
   if (has("rejectBoth") && args.includes("--sandbox") && args.includes("--config")) { diag(); process.exitCode = 2; return; }
   let frames = 0, prompts = 0;
   const leg = name.startsWith("leg:") ? name.slice(4) : undefined;
-  const step2 = name.startsWith("step2:") ? await import(new URL("./devin-live-dry-run.ts", import.meta.url).href) as typeof import("./devin-live-dry-run.js") : undefined;
+  const step2 = name.startsWith("step2:") ? await import(new URL("./devin-live-dry-run.mjs", import.meta.url).href) as typeof import("./devin-live-dry-run.js") : undefined;
   let pendingPrompt: unknown, bridgeName: string | undefined, mcpSession: string | undefined;
   let choose: ((option: unknown) => void) | undefined, permission = 0;
   let server: ((method: string, id: number | undefined, params: object, extra?: Record<string, string>) => Promise<Response>) | undefined;
