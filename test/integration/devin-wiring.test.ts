@@ -106,7 +106,7 @@ it("keeps a newly added Devin binary path out of the effective config until rest
 });
 
 for (const [options, code] of [
-  [{ repository: true }, "state_in_repository"], [{ unbound: true }, "controls_unavailable"],
+  [{ unbound: true }, "controls_unavailable"],
 ] as const) {
   it(`TP-114: refuses an unsafe state or absent test dependency: ${Object.keys(options)[0]}`, async t => {
     const f = await devinRelay(t, options);

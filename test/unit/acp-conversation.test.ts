@@ -583,35 +583,33 @@ for (const kind of ["reported", "held"] as const) {
   });
 }
 
-for (const restartKeepsLimits of [true]) {
-  it(`starts one replacement with full history and the selected time budget: ${restartKeepsLimits}`, async () => {
-    const cleanup = deferred<void>();
-    const startup = deferred<void>();
-    const h = rig({ restartKeepsLimits }, {}, {}, { beforeStop: (i) => i === 0 ? cleanup.promise : undefined,
-      beforeStart: (i) => i === 1 ? startup.promise : undefined });
-    const { replace } = await search(h);
-    h.advance(390);
-    const next = replace();
-    assert.ok(next.submitted.ok);
-    await tick();
-    assert.equal(h.peers.length, 1);
-    h.advance(100);
-    cleanup.resolve();
-    await tick();
-    assert.equal(h.peers.length, 2);
-    h.advance(100);
-    startup.resolve();
-    await tick();
-    const p = h.getPeer(1);
-    assert.equal(p.prompts.length, 1);
-    assert.equal(p.prompts[0]?.timeout, restartKeepsLimits ? 300 : 900);
-    assert.match(p.prompts[0]?.text ?? "", /"role":"user","type":"text","text":"start"/u);
-    assert.match(p.prompts[0]?.text ?? "", /"type":"tool_use".*"name":"ToolSearch"/u);
-    assert.match(p.prompts[0]?.text ?? "", /"type":"tool_result".*WebFetch/u);
-    h.advance(300);
-    assert.deepEqual(next.errors, restartKeepsLimits ? [["turn_timeout", undefined]] : []);
-  });
-}
+it("starts one replacement with full history and the remaining time budget", async () => {
+  const cleanup = deferred<void>();
+  const startup = deferred<void>();
+  const h = rig({ restartKeepsLimits: true }, {}, {}, { beforeStop: (i) => i === 0 ? cleanup.promise : undefined,
+    beforeStart: (i) => i === 1 ? startup.promise : undefined });
+  const { replace } = await search(h);
+  h.advance(390);
+  const next = replace();
+  assert.ok(next.submitted.ok);
+  await tick();
+  assert.equal(h.peers.length, 1);
+  h.advance(100);
+  cleanup.resolve();
+  await tick();
+  assert.equal(h.peers.length, 2);
+  h.advance(100);
+  startup.resolve();
+  await tick();
+  const p = h.getPeer(1);
+  assert.equal(p.prompts.length, 1);
+  assert.equal(p.prompts[0]?.timeout, 300);
+  assert.match(p.prompts[0]?.text ?? "", /"role":"user","type":"text","text":"start"/u);
+  assert.match(p.prompts[0]?.text ?? "", /"type":"tool_use".*"name":"ToolSearch"/u);
+  assert.match(p.prompts[0]?.text ?? "", /"type":"tool_result".*WebFetch/u);
+  h.advance(300);
+  assert.deepEqual(next.errors, [["turn_timeout", undefined]]);
+});
 
 for (const phase of ["cleanup", "startup"] as const) {
   it(`times out during replacement ${phase} without a start fault`, async () => {
@@ -651,53 +649,49 @@ it("does not keep a start fault when the shorter turn timer loses a fraction of 
   assert.ok(h.submit([user("fresh request")]).submitted.ok);
 });
 
-for (const restartKeepsLimits of [true]) {
-  it(`carries the bridge, agent and text limits only when enabled: ${restartKeepsLimits}`, async () => {
-    const h = rig({ restartKeepsLimits, maxTurnCalls: 1 },
-      { maxRunOutputTokens: 3 });
+it("carries the bridge, agent and text limits when enabled", async () => {
+  const h = rig({ restartKeepsLimits: true, maxTurnCalls: 1 },
+    { maxRunOutputTokens: 3 });
+  const { replace } = await search(h, (p) => {
+    p.text("abcdefgh");
+    p.update("search", "ToolSearch");
+    const agent = p.context.agentBudget?.();
+    if (agent !== undefined) agent.agentBytes += 99;
+    const bridge = p.context.currentTurn()?.callBudget;
+    if (bridge !== undefined) bridge.bridgeCalls++;
+  });
+  const next = replace();
+  assert.ok(next.submitted.ok);
+  await tick();
+  const p = h.getPeer(1);
+  assert.equal(p.context.agentBudget?.()?.agentBytes, 99);
+  assert.equal(p.context.currentTurn()?.callBudget?.bridgeCalls, 1);
+  p.text("ijklmn");
+  assert.deepEqual(next.text, ["ijkl"]);
+  assert.deepEqual(next.ends, ["max_tokens"]);
+});
+
+for (const kind of ["reported", "held"] as const) {
+  it(`sets the replacement ${kind} count without retaining protocol IDs`, async () => {
+    const h = rig({ restartKeepsLimits: true, maxTurnCalls: 2 });
     const { replace } = await search(h, (p) => {
-      p.text("abcdefgh");
-      p.update("search", "ToolSearch");
-      const agent = p.context.agentBudget?.();
-      if (agent !== undefined) agent.agentBytes += 99;
-      const bridge = p.context.currentTurn()?.callBudget;
-      if (bridge !== undefined) bridge.bridgeCalls++;
+      if (kind === "reported") p.update("same-id", "ToolSearch");
     });
     const next = replace();
     assert.ok(next.submitted.ok);
     await tick();
     const p = h.getPeer(1);
-    assert.equal(p.context.agentBudget?.()?.agentBytes, restartKeepsLimits ? 99 : undefined);
-    assert.equal(p.context.currentTurn()?.callBudget?.bridgeCalls, restartKeepsLimits ? 1 : undefined);
-    p.text("ijklmn");
-    assert.deepEqual(next.text, [restartKeepsLimits ? "ijkl" : "ijklmn"]);
-    assert.deepEqual(next.ends, restartKeepsLimits ? ["max_tokens"] : []);
+    if (kind === "held") {
+      assert.ok(p.call().ok);
+      assert.deepEqual(p.call(), err("too_many_tool_calls"));
+    } else {
+      const name = tool.name;
+      p.update("same-id", name);
+      assert.deepEqual(next.errors, []);
+      p.update("another-id", name);
+    }
+    assert.deepEqual(next.errors, [["too_many_tool_calls", undefined]]);
   });
-}
-
-for (const kind of ["reported", "held"] as const) {
-  for (const restartKeepsLimits of [true]) {
-    it(`sets the replacement ${kind} count without retaining protocol IDs: ${restartKeepsLimits}`, async () => {
-      const h = rig({ restartKeepsLimits, maxTurnCalls: 2 });
-      const { replace } = await search(h, (p) => {
-        if (kind === "reported") p.update("same-id", "ToolSearch");
-      });
-      const next = replace();
-      assert.ok(next.submitted.ok);
-      await tick();
-      const p = h.getPeer(1);
-      if (kind === "held") {
-        assert.ok(p.call().ok);
-        assert.deepEqual(p.call(), restartKeepsLimits ? err("too_many_tool_calls") : ok(undefined));
-      } else {
-        const name = tool.name;
-        p.update("same-id", name);
-        assert.deepEqual(next.errors, []);
-        p.update("another-id", name);
-      }
-      assert.deepEqual(next.errors, restartKeepsLimits ? [["too_many_tool_calls", undefined]] : []);
-    });
-  }
 }
 
 for (const restartKeepsLimits of [true, false]) {

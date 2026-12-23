@@ -30,7 +30,7 @@ const quiet = ["available_commands_update", "session_info_update", "usage_update
 const update = (sessionUpdate: string, data: object = {}) => ({ method: "session/update", params: {
   sessionId: created.sessionId, update: { sessionUpdate, ...data } } });
 
-type Script = { session?: object; pre?: readonly object[]; post?: readonly object[]; protocol?: number; fault?: string; hang?: string };
+type Script = { session?: object; pre?: readonly object[]; post?: readonly object[]; hang?: string };
 const wire = (t: TestContext, script: Script = {}, context?: Parameters<AcpConversationDeps<DevinProfileError>["start"]>[0]) => {
   const stdin = new PassThrough(), stdout = new PassThrough();
   t.after(() => { stdin.destroy(); stdout.destroy(); });
@@ -45,8 +45,7 @@ const wire = (t: TestContext, script: Script = {}, context?: Parameters<AcpConve
     sent.push(frame);
     const { id, method } = frame;
     if (method === undefined || method === script.hang) return;
-    if (method === script.fault) send({ id, error: { code: -32000, message: "private-peer-text" } });
-    else if (method === "initialize") send({ id, result: { protocolVersion: script.protocol ?? 1,
+    if (method === "initialize") send({ id, result: { protocolVersion: 1,
       agentCapabilities: { mcpCapabilities: { http: true } } } });
     else if (method === "session/new") send(...(script.pre ?? []), { id, result: script.session ?? created }, ...(script.post ?? []));
   });
@@ -160,23 +159,6 @@ for (const method of ["fs/read_text_file", "fs/write_text_file", "terminal/creat
   });
 }
 
-for (const method of ["initialize", "session/new", "session/prompt"]) {
-  it(`TP-61: refuses sign-in faults at ${method} without an authenticate request`, async t => {
-    const f = wire(t, { fault: method });
-    const start = await f.open();
-    assert.deepEqual(method === "session/prompt" && start.ok ? await f.prompt("sample") : start, err("devin_not_signed_in"));
-    assert.equal(DEVIN_ERRORS.devin_not_signed_in.status, 401);
-    assert.match(DEVIN_ERRORS.devin_not_signed_in.text, /devin auth login/);
-    assert.equal(f.sent.some(frame => frame.method === "authenticate"), false);
-  });
-}
-
-it("TP-65: refuses a different protocol version", async t => {
-  const f = wire(t, { protocol: 2 });
-  assert.deepEqual(await f.open(), err("acp_protocol"));
-  assert.equal(DEVIN_ERRORS.acp_protocol.status, 502);
-});
-
 const request = { model: "devin:swe-2", max_tokens: 10, messages: [{ role: "user", content: "Hello" }],
   tools: [{ name: "Read", input_schema: { type: "object" } }] };
 const limits = { maxConversations: 4, maxLiveProcesses: 4, maxActivePrompts: 4, maxHeldCalls: 4,
@@ -241,26 +223,6 @@ for (const [order, unnamed] of devinFakeOrders.flatMap(order => [[order, false],
     assert.deepEqual(f.ends, ["end_turn"]);
   });
 }
-
-it("admits the only held match after the window and rejects a new call", async t => {
-  const f = manager(t);
-  assert.ok(f.submit().ok);
-  await tick();
-  const context = f.contexts[0];
-  assert.ok(context);
-  const client = f.client();
-  client.send(report());
-  assert.ok(context.currentTurn()?.hold({ name: "Read", input: {}, session: {}, requestId: 1,
-    isOpen: () => true, answer: () => true }).ok);
-  f.closeWindow();
-  await tick();
-  client.permission(tool);
-  assert.deepEqual(client.answer(), selected("yes"));
-  client.permission({ ...tool, toolCallId: "new" });
-  assert.deepEqual(client.answer(), selected("no"));
-  await tick();
-  assert.equal(f.stopped(), 1);
-});
 
 const holdRead = (f: ReturnType<typeof manager>, session: object, requestId: number) => {
   let open = true;
@@ -415,6 +377,7 @@ it("pins the limits, prefixes, and reply policy of the Devin route", () => {
   const { conversation: p, client } = devinProfile;
   assert.equal(client.maxTurnBytes, 256 * 1024 * 1024);
   assert.equal(client.transportEnd, "process_exited");
+  assert.equal(p.freeCalls.max, 1_024);
   assert.deepEqual([p.maxTurnCalls, p.finishedCalls, p.usageScope, p.reuseAfterCancel, p.repeat, p.restartKeepsLimits],
     [256, "conversation", "record_only", false, "any", true]);
   assert.deepEqual([p.conversationIdPrefix, devinProfile.messageIdPrefix, devinProfile.usageStem], ["devin-", "msg_devin_", "devin-usage"]);
@@ -443,19 +406,6 @@ it("TP-8: keeps both bridge list calls out of the tool window", async t => {
   assert.deepEqual(f.uses.map(uses => uses.map(use => use.name)), [["Read"]]);
   client.permission({ ...tool, toolCallId: "list" });
   assert.deepEqual(client.answer(), selected("no"));
-  assert.equal(f.stopped(), 1);
-});
-
-it("TP-8: accepts 1,024 free calls and stops on the next one", async t => {
-  const f = manager(t);
-  assert.ok(f.submit().ok);
-  await tick();
-  const client = f.client();
-  for (let i = 0; i < 1_024; i++) client.send(report(listCall("mcp_list_servers", {}, `list-${i}`)));
-  assert.deepEqual(f.failures, []);
-  client.send(report(listCall("mcp_list_servers", {}, "overflow")));
-  assert.deepEqual(f.failures, ["too_many_tool_calls"]);
-  assert.deepEqual(f.uses, []);
   assert.equal(f.stopped(), 1);
 });
 

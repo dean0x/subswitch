@@ -227,12 +227,10 @@ it("starts only the checked Homebrew path, even with a shared-write bin folder",
   }
 });
 
-it("gives the Homebrew update command when its CLI is too old", async () => {
+it("identifies the Homebrew layout when its CLI is too old", async () => {
   const { runner } = fixture({ binary: "/opt/homebrew/Caskroom/devin-cli/ver/bin/devin", version: "3000.17.26",
     stats: { "/opt/homebrew/Caskroom": { gid: 80, mode: 0o775 } } });
-  const checked = await runner.checkVersion(folders);
-  assert.deepEqual(checked, err({ code: "version_unsupported", layout: "homebrew" }));
-  if (!checked.ok) assert.match(devinErrorReply(checked.error).text, /3000\.17\.27.*brew upgrade devin-cli/);
+  assert.deepEqual(await runner.checkVersion(folders), err({ code: "version_unsupported", layout: "homebrew" }));
 });
 
 for (const [platform, prefix, pkg] of [

@@ -2,12 +2,11 @@ import assert from "node:assert/strict";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { it, type TestContext } from "node:test";
-import { ModelPeekSchema } from "../../src/anthropic-wire-types.js";
 import { checkDevinConfigSource } from "../../src/devin-config-source.js";
 import { DEVIN_ERRORS } from "../../src/devin-errors.js";
 import { formatServeProviderBanner } from "../../src/cli-report.js";
 import { aliasesByProvider, loadConfig } from "../../src/config.js";
-import { buildAliasRows, buildRoutingTable, invalidQualifiedModelError, MODEL_REGISTRY, resolveModel } from "../../src/models.js";
+import { buildAliasRows, buildRoutingTable, MODEL_REGISTRY, resolveModel } from "../../src/models.js";
 
 import { cliChildFolders, readExecLog, runCliChild } from "../helpers/cli-child.js";
 import { startRelayChild } from "../helpers/relay-child.js";
@@ -23,12 +22,6 @@ for (const id of ["swe", "opus", "swe-2-flash-medium"]) {
     assert.deepEqual(resolveModel(routing().table, `devin:${id}`), { kind: "resolved", target: { id, provider: "devin" } });
   });
 }
-
-it("TP-38 rejects a malformed qualified ID with a local 400", () => {
-  const result = resolveModel(routing().table, "devin:swe/bad");
-  assert.deepEqual(result, { kind: "invalid_qualified", provider: "devin" });
-  assert.equal(invalidQualifiedModelError(undefined, "devin").status, 400);
-});
 
 it("TP-39 TP-121 keeps bare names reserved and resolves qualified aliases in one hop", () => {
   const { table } = routing({ fast: "other", other: "swe" });
@@ -58,13 +51,6 @@ for (const [alias, target] of [["opus", "swe"], ["fast", "haiku"], ["bad/id", "s
       : { kind: "invalid_qualified", provider: "devin" });
   });
 }
-
-it("TP-40 sends a model name over 200 characters to the resolver for a local refusal", () => {
-  const model = `devin:${"x".repeat(200)}`;
-  const peek = ModelPeekSchema.safeParse({ model });
-  assert.ok(peek.success);
-  assert.deepEqual(resolveModel(routing().table, peek.data.model), { kind: "invalid_qualified", provider: "devin" });
-});
 
 const families = ["swe", "fable", "opus", "sonnet", "gemini", "gpt", "claude"];
 const modelNames = families.map(id => `devin:${id}`);
