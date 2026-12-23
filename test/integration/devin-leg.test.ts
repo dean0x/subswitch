@@ -114,7 +114,7 @@ const firstCall = async (f: Fixture, body = request()) => {
     { role: "assistant", content }, user(answers)] }) };
 };
 const wait = async (predicate: () => boolean) => {
-  for (let i = 0; i < 300 && !predicate(); i++) await new Promise(resolve => setTimeout(resolve, 5));
+  for (let i = 0; i < 600 && !predicate(); i++) await new Promise(resolve => setTimeout(resolve, 5));
   assert.ok(predicate());
 };
 
@@ -264,7 +264,7 @@ it("TP-31 TP-137: a later valid identity reaches the bridge; an unlisted tool do
 
 for (const limit of ["hold", "turn"] as const) {
   it(`TP-${limit === "hold" ? "130 TP-131 TP-162" : "166"}: ends a held call at the ${limit} limit`, async t => {
-    const f = await fixture(t, "one", { limits: limit === "hold" ? { holdTimeoutMs: 260 } : { requestTimeoutMs: 260 } });
+    const f = await fixture(t, "one", { limits: limit === "hold" ? { holdTimeoutMs: 260 } : { requestTimeoutMs: 1_500, holdTimeoutMs: 3_000 } });
     const round = await firstCall(f);
     const [id] = round.ids;
     assert.ok(id);

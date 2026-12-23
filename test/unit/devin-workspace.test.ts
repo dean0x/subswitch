@@ -174,6 +174,29 @@ for (const [label, data, expected] of [
   assert.deepEqual(await maker.checkControls(folders), expected);
 });
 
+it("refuses an MCP config file that other users can write", async (t) => {
+  const maker = await prepare(await stateFor(t));
+  const folders = await create(maker);
+  const path = join(dirname(configPath(folders)), "mcp_config.json");
+  await writeFile(path, "{}", { mode: 0o600 });
+  assert.deepEqual(await maker.checkControls(folders), ok(undefined));
+  await chmod(path, 0o666);
+  assert.deepEqual(await maker.checkControls(folders), changed);
+});
+
+it("refuses a project config folder that other users can write", async (t) => {
+  const maker = await prepare(await stateFor(t));
+  const folders = await create(maker);
+  const project = join(folders.cwd, ".devin");
+  await chmod(folders.cwd, 0o700);
+  await mkdir(project, { mode: 0o700 });
+  await chmod(folders.cwd, 0o500);
+  assert.deepEqual(await maker.checkControls(folders), ok(undefined));
+  await chmod(project, 0o777);
+  assert.deepEqual(await maker.checkControls(folders), changed);
+  await chmod(folders.cwd, 0o700);
+});
+
 for (const name of ["mcp_config.json", "mcp_config.local.json"]) {
   it(`refuses a server in the private cwd ${name}`, async (t) => {
     const maker = await prepare(await stateFor(t));

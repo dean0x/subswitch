@@ -321,6 +321,20 @@ for (const permissionFirst of [false, true]) {
   });
 }
 
+/** A conversation that waits for its next prompt, after one reported call. */
+const answered = async (t: TestContext) => {
+  const f = manager(t);
+  assert.ok(f.submit().ok);
+  await tick();
+  const client = f.client();
+  client.send(report(), update("agent_message_chunk", { content: { type: "text", text: "Reply" } }));
+  client.finish();
+  await tick();
+  assert.deepEqual([f.ends, f.stopped()], [["end_turn"], 0]);
+  return { f, client, next: () => f.submit({ ...request, messages: [...request.messages, { role: "assistant", content: "Reply" },
+    { role: "user", content: "Next" }] }) };
+};
+
 it("TP-138: keeps the known call ID across prompt boundaries", async t => {
   const f = manager(t);
   assert.ok(f.submit().ok);
@@ -497,6 +511,56 @@ it("TP-133: uses the verified name for an ID-only permission request", async t =
   client.permission({ toolCallId: "call" });
   assert.deepEqual(client.answer(), selected("yes"));
   assert.deepEqual(f.failures, []);
+});
+
+it("refuses a permission for a different offered tool than the report names", async t => {
+  const f = manager(t);
+  assert.ok(f.submit({ ...request, tools: ["Read", "Write"].map(name => ({ name, input_schema: { type: "object" } })) }).ok);
+  await tick();
+  f.client().send(report());
+  assert.equal(f.contexts[0]?.admitPermission("Write", "call"), false);
+  assert.equal(f.contexts[0]?.admitPermission("Write", "other"), true);
+});
+
+it("gives at most 256 permissions in one message", async t => {
+  const f = manager(t);
+  assert.ok(f.submit().ok);
+  await tick();
+  for (let i = 0; i < 256; i++) assert.equal(f.contexts[0]?.admitPermission("Read", `call-${i}`), true);
+  assert.equal(f.contexts[0]?.admitPermission("Read", "overflow"), false);
+});
+
+for (const [label, call] of [
+  ["the bridge call name", tool], ["a list name", listCall("mcp_list_servers", {})],
+] as const) {
+  it(`stops on a built-in name beside ${label}`, async t => {
+    const f = manager(t);
+    assert.ok(f.submit().ok);
+    await tick();
+    f.client().send(report({ ...call, name: "read" }));
+    assert.deepEqual(f.failures, ["builtin_tool_blocked"]);
+    assert.equal(f.stopped(), 1);
+  });
+}
+
+for (const [label, call] of [
+  ["a built-in tool", { toolCallId: "new", name: "read" }], ["a bridge tool", { ...tool, toolCallId: "new" }],
+] as const) {
+  it(`stops on a report of ${label} between two prompts`, async t => {
+    const { f, client } = await answered(t);
+    client.send(report(call));
+    await tick();
+    assert.equal(f.stopped(), 1);
+  });
+}
+
+it("stops on a new call with the ID of a finished call", async t => {
+  const { f, client, next } = await answered(t);
+  assert.ok(next().ok);
+  await tick();
+  client.send(report());
+  assert.deepEqual(f.failures, ["builtin_tool_blocked"]);
+  assert.equal(f.stopped(), 1);
 });
 
 for (const unreadable of [false, true]) {

@@ -1,10 +1,39 @@
 import assert from "node:assert/strict";
+import type { ChildProcess } from "node:child_process";
 import { access, readdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { it } from "node:test";
 import { object } from "../../src/plain-object.js";
 import { devinRelay, toolRequest } from "../helpers/devin-relay-fixture.js";
+
+const ended = (child: ChildProcess) => child.signalCode !== null || child.exitCode !== null;
+const promptStarted = async (f: Awaited<ReturnType<typeof devinRelay>>) => {
+  for (let attempt = 0; attempt < 200; attempt++) {
+    const command = f.commands.at(-1);
+    if (command?.sessions !== undefined && await access(join(command.sessions, "prompt.started")).then(() => true, () => false)) return command.child;
+    await delay(10);
+  }
+  return undefined;
+};
+
+for (const scenario of ["plain", "wait"] as const) {
+  it(`shutdown ends the Devin process of ${scenario === "plain" ? "an idle chat" : "an open prompt"}`, async t => {
+    const listeners = process.listenerCount("exit");
+    const f = await devinRelay(t, { scenario });
+    const reply = f.post();
+    if (scenario === "plain") assert.equal((await reply).status, 200);
+    const child = scenario === "plain" ? f.commands.at(-1)?.child : await promptStarted(f);
+    assert.ok(child);
+    assert.equal(ended(child), false);
+    // An exit of the relay also ends the process group.
+    assert.equal(process.listenerCount("exit"), listeners + 1);
+    await f.shutdown();
+    assert.ok(ended(child));
+    await reply;
+    assert.equal(process.listenerCount("exit"), listeners);
+  });
+}
 
 it("TP-15, TP-55, TP-114: shutdown closes Devin sessions and refuses a new request", async t => {
   const f = await devinRelay(t, { scenario: "one" });
@@ -21,7 +50,7 @@ it("TP-15, TP-55, TP-114: shutdown closes Devin sessions and refuses a new reque
   assert.match(await refused.text(), /The relay will stop/u);
   await drained;
   assert.ok(performance.now() - start < 3500);
-  assert.ok(command.child.signalCode !== null || command.child.exitCode !== null);
+  assert.ok(ended(command.child));
   assert.deepEqual(await readdir(join(f.state, "devin", String(f.port))), []);
 });
 
@@ -30,19 +59,14 @@ for (const scenario of ["wait", "stuck"] as const) {
     const f = await devinRelay(t, { scenario });
     const abort = new AbortController();
     const reply = assert.rejects(f.post({}, { signal: abort.signal }), { name: "AbortError" });
-    let child;
-    for (let attempt = 0; attempt < 200; attempt++) {
-      const command = f.commands.at(-1);
-      if (command?.sessions !== undefined && await access(join(command.sessions, "prompt.started")).then(() => true, () => false)) {
-        child = command.child;
-        break;
-      }
-      await delay(10);
-    }
+    const child = await promptStarted(f);
+    assert.ok(child);
+    const start = performance.now();
     abort.abort();
     await reply;
-    assert.ok(child);
-    for (let attempt = 0; child.signalCode === null && child.exitCode === null && attempt < 575; attempt++) await delay(10);
-    assert.ok(child.signalCode !== null || child.exitCode !== null);
+    for (let attempt = 0; !ended(child) && attempt < 575; attempt++) await delay(10);
+    assert.ok(ended(child));
+    // The simulated CLI ends itself later than this: after 5 s for "wait" and after 8 s for "stuck".
+    assert.ok(performance.now() - start < (scenario === "wait" ? 2_000 : 7_000));
   });
 }
