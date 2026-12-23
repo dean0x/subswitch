@@ -601,39 +601,56 @@ for (const [label, first, call, accepted] of [
   });
 }
 
-for (const [label, request, reports, accepted] of [
-  ["the full report", named("mcp_call_tool"), [report()], true],
-  ["a report of only the name, then the input", named("mcp_call_tool"),
-    [report(named("mcp_call_tool")), update("tool_call_update", { toolCallId: "call", rawInput: tool.rawInput })], true],
-  ["a report of another name than the request", named("mcp_list_tools"), [report()], false],
-  ["a report of a list call", named("mcp_call_tool"), [report(named("mcp_list_tools", { rawInput: {} }))], false],
-  ["no report in 2 seconds", named("mcp_call_tool"), [], false],
-] as const) {
-  it(`${accepted ? "gives" : "refuses"} a permission that has only a name after ${label}`, async t => {
+for (const [label, call] of [["a client tool", named("mcp_call_tool")], ["a list", named("mcp_list_tools")],
+  ["a client tool with a null input", named("mcp_call_tool", { rawInput: null })]] as const) {
+  it(`refuses a permission with only the name of ${label} before a report`, async t => {
     const { f, client } = await opened(t);
-    client.permission(request);
-    client.time.tick(1_999);
-    for (const frame of reports) { assert.equal(client.answer(), undefined); client.send(frame); }
-    if (reports.length === 0) { assert.equal(client.answer(), undefined); client.time.tick(1); }
-    assert.deepEqual(client.answer(), selected(accepted ? "yes" : "no"));
-    assert.deepEqual(f.failures, accepted ? [] : ["builtin_tool_blocked"]);
-    assert.deepEqual(f.uses, []);
+    client.permission(call);
+    assert.deepEqual(client.answer(), selected("no"));
+    assert.deepEqual(f.failures, ["builtin_tool_blocked"]);
   });
 }
 
-for (const [label, call] of [["only a name", named("mcp_call_tool")], ["only a list name", named("mcp_list_tools")],
-  ["a name and a null input", named("mcp_call_tool", { rawInput: null })]] as const) {
-  it(`stops a prompt that ends while a permission request with ${label} has no answer`, async t => {
-    const { f, client } = await opened(t);
-    client.permission(call);
-    client.send(update("agent_message_chunk", { content: { type: "text", text: "Reply" } }));
-    client.finish();
-    await tick();
-    assert.deepEqual(client.answer(), selected("no"));
-    assert.deepEqual([f.failures, f.ends], [["builtin_tool_blocked"], []]);
-    assert.equal(f.stopped(), 1);
-  });
+for (const [label, later, accepted] of [
+  ["the right input", { rawInput: tool.rawInput }, true],
+  ["an input for another server", { rawInput: { server_name: otherServer, tool_name: "Read" } }, false],
+  ["a list name", named("mcp_list_tools", { rawInput: {} }), false],
+  ["no input in 2 seconds", undefined, false],
+] as const) {
+  for (const [form, call] of [["the name", named("mcp_call_tool")], ["the ID", { toolCallId: "call" }]] as const) {
+    it(`${accepted ? "gives" : "refuses"} a permission with only ${form} if the reported call then gets ${label}`, async t => {
+      const { f, client } = await opened(t);
+      client.send(report(named("mcp_call_tool")));
+      client.permission(call);
+      client.time.tick(1_999);
+      assert.equal(client.answer(), undefined);
+      if (later === undefined) client.time.tick(1);
+      else client.send(update("tool_call_update", { toolCallId: "call", ...later }));
+      await tick();
+      assert.notDeepEqual(client.answer(), undefined);
+      assert.equal(JSON.stringify(client.answer()) === JSON.stringify(selected("yes")), accepted);
+      assert.deepEqual(f.failures, accepted ? [] : ["builtin_tool_blocked"]);
+      assert.deepEqual(f.uses, []);
+    });
+  }
 }
+
+it("does not use a permission of an earlier prompt for a call with no report", async t => {
+  const { f, client, next } = await opened(t);
+  client.permission(tool);
+  assert.deepEqual(client.answer(), selected("yes"));
+  client.send(update("agent_message_chunk", { content: { type: "text", text: "Reply" } }));
+  client.finish();
+  await tick();
+  assert.ok(next().ok);
+  await tick();
+  const sent = client.sent.length;
+  client.permission({ toolCallId: "call" });
+  assert.equal(client.sent.length, sent);
+  client.time.tick(2_000);
+  assert.deepEqual(client.answer(), selected("no"));
+  assert.deepEqual(f.failures, ["builtin_tool_blocked"]);
+});
 
 for (const [label, before] of [
   ["no earlier report", []], ["an earlier report of only the ID", [report({ toolCallId: "call" })]],
