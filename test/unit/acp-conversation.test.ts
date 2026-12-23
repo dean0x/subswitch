@@ -27,6 +27,7 @@ const profile: AcpConversationPolicy<never, "sample_error"> = {
   admitPermission: ({ tool, tools }) => tools?.has(tool) === true,
   finalStatus: ({ status }, open, held) => open < held && (status === "failed" || status === "cancelled"),
   usageScope: "prompt", maxTurnCalls: 8,
+  countsAsReportedCall: (_name, free) => !free,
   finishedCalls: "prompt",
   lostResults: () => "refuse",
   reuseAfterCancel: true, repeat: "non_stream", restartKeepsLimits: false,
@@ -182,6 +183,38 @@ it("refuses a second HTTP call over the turn call limit", async () => {
   assert.ok(p.call().ok);
   assert.deepEqual(p.call(), err("too_many_tool_calls"));
 });
+
+it("keeps free list calls out of the window and caps them separately", async () => {
+  const h = rig({ freeCalls: { identify: ({ name }) => name === "list" ? name : undefined, max: 2 }, maxTurnCalls: 1 });
+  const { peer: p, reply } = await held(h, (p) => {
+    p.update("read", tool.name);
+    p.update("list-1", "list");
+    p.update("list-2", "list");
+  });
+  assert.equal(reply.calls.length, 1);
+  p.update("list-3", "list");
+  assert.deepEqual(h.reports, ["too_many_tool_calls"]);
+});
+
+it("refuses a list call not offered or defined as free", async () => {
+  const h = rig();
+  const { peer: p, reply } = await begin(h);
+  p.update("list-1", "list");
+  assert.deepEqual(reply.errors, [["builtin_tool_blocked", undefined]]);
+});
+
+for (const count of [true, false]) {
+  it(`waits for another report only when the profile counts it: ${count}`, async () => {
+    const h = rig({ countsAsReportedCall: () => count });
+    const { peer: p, reply } = await begin(h);
+    p.update("first", tool.name);
+    p.update("second", tool.name);
+    assert.ok(p.call().ok);
+    h.advance(10);
+    await tick();
+    assert.equal(reply.calls.length, count ? 0 : 1);
+  });
+}
 
 for (const stop of [true, false]) {
   it(`uses the profile to decide whether a failed report ends a held call: ${stop}`, async () => {
@@ -530,6 +563,21 @@ for (const kind of ["reported", "held"] as const) {
       assert.deepEqual(next.errors, restartKeepsLimits ? [["too_many_tool_calls", undefined]] : []);
     });
   }
+}
+
+for (const restartKeepsLimits of [true, false]) {
+  it(`sets the replacement free count without retaining protocol IDs: ${restartKeepsLimits}`, async () => {
+    const h = rig({ restartKeepsLimits, maxTurnCalls: 2, freeCalls: { identify: ({ name }) => name === "list" ? name : undefined, max: 2 } });
+    const { replace } = await search(h, (p) => p.update("same-id", "list"));
+    const next = replace();
+    assert.ok(next.submitted.ok);
+    await tick();
+    const p = h.getPeer(1);
+    p.update("same-id", "list");
+    assert.deepEqual(next.errors, []);
+    p.update("another-id", "list");
+    assert.deepEqual(next.errors, restartKeepsLimits ? [["too_many_tool_calls", undefined]] : []);
+  });
 }
 
 it("starts a new time and call budget when an idle conversation adds a found tool", async () => {

@@ -405,6 +405,56 @@ it("pins the limits, prefixes, and reply policy of the Devin route", () => {
   assert.deepEqual(p.classifyEnd({ stopReason: "refusal" }, { textBytes: 1, calls: 0 }), err("refusal"));
 });
 
+const listCall = (name: string, rawInput: object, toolCallId = "list") => ({
+  toolCallId, rawInput, _meta: { "cognition.ai/inferenceToolName": name },
+});
+
+it("TP-8: keeps both bridge list calls out of the tool window", async t => {
+  const f = manager(t);
+  assert.ok(f.submit().ok);
+  await tick();
+  const client = f.client();
+  client.send(report(listCall("mcp_list_servers", {}, "servers")),
+    report(listCall("mcp_list_tools", { server_name: bridgeName })), report());
+  holdRead(f, {}, 1);
+  f.closeWindow();
+  await tick();
+  assert.deepEqual(f.failures, []);
+  assert.deepEqual(f.uses.map(uses => uses.map(use => use.name)), [["Read"]]);
+  client.permission({ ...tool, toolCallId: "list" });
+  assert.deepEqual(client.answer(), selected("no"));
+  assert.equal(f.stopped(), 1);
+});
+
+it("TP-8: accepts 1,024 free calls and stops on the next one", async t => {
+  const f = manager(t);
+  assert.ok(f.submit().ok);
+  await tick();
+  const client = f.client();
+  for (let i = 0; i < 1_024; i++) client.send(report(listCall("mcp_list_servers", {}, `list-${i}`)));
+  assert.deepEqual(f.failures, []);
+  client.send(report(listCall("mcp_list_servers", {}, "overflow")));
+  assert.deepEqual(f.failures, ["too_many_tool_calls"]);
+  assert.deepEqual(f.uses, []);
+  assert.equal(f.stopped(), 1);
+});
+
+for (const [name, rawInput] of [
+  ["mcp_list_tools", { server_name: "ssbcdefghijklmnop" }],
+  ["mcp_list_tools", { server_name: bridgeName, server: bridgeName }],
+  ["mcp_list_servers", { server_name: bridgeName }],
+] as const) {
+  it(`TP-8: stops on ${name} with input ${JSON.stringify(rawInput)}`, async t => {
+    const f = manager(t);
+    assert.ok(f.submit().ok);
+    await tick();
+    f.client().send(report(listCall(name, rawInput)));
+    assert.deepEqual(f.failures, ["builtin_tool_blocked"]);
+    assert.deepEqual(f.uses, []);
+    assert.equal(f.stopped(), 1);
+  });
+}
+
 for (const bad of [
   { toolCallId: "call", name: "Read" }, devinFakeCall("ssbcdefghijklmnop"),
   { ...tool, rawInput: { server_name: bridgeName, tool_name: "bad name" } },

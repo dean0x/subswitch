@@ -108,6 +108,8 @@ type LostResultsContext = {
 
 export interface AcpConversationPolicy<H, E extends string = never> {
   readonly maxTurnCalls: number;
+  readonly freeCalls?: { readonly identify: (update: ObjectValue, bridge: string) => string | undefined; readonly max: number };
+  readonly countsAsReportedCall: (name: string, free: boolean) => boolean;
   /** Return true if the report proves a held call ended. */
   readonly finalStatus: (update: ObjectValue, open: number, held: number) => boolean;
   readonly usageScope: "prompt" | "record_only";
@@ -144,6 +146,8 @@ export interface AcpConversationLimits {
   readonly maxRunOutputTokens: number;
 }
 
+type ReportedCall = { readonly name: string; readonly free: boolean };
+
 interface Entry {
   readonly call: AcpBridgeCall;
   readonly use: AcpToolUse;
@@ -156,6 +160,7 @@ interface MessageBudget extends AcpAgentBudget {
   reportedCalls: number;
   heldCalls: number;
   bridgeCalls: number;
+  freeCalls: number;
   outputBytes: number;
 }
 
@@ -233,8 +238,7 @@ export const createAcpConversations = <E extends string, H = never>(
     readonly permissionTools: ReadonlySet<string>;
     readonly entries: Map<string, Entry>;
     readonly requests: Set<AcpBridgeCall["requestId"]>;
-    /** The tool of each reported bridge call. */
-    readonly bridgeCalls: Map<string, string>;
+    readonly reportedCalls: Map<string, ReportedCall>;
     /** Reported bridge calls that have no final status yet. */
     readonly openCalls: Set<string>;
     readonly keys: Set<AcpHistoryKey>;
@@ -281,7 +285,7 @@ export const createAcpConversations = <E extends string, H = never>(
     timer?: Disarm;
     unlisten?: Disarm;
     violation?: { readonly record: ReturnType<NonNullable<AcpConversationPolicy<H, E>["trackViolation"]>> | undefined };
-    finishedCalls?: Map<string, string>;
+    finishedCalls?: Map<string, ReportedCall>;
   }
 
   type Event =
@@ -412,8 +416,8 @@ export const createAcpConversations = <E extends string, H = never>(
   const idle = (slot: Slot, key: AcpHistoryKey, cancelled?: Extract<State, { type: "idle" }>["cancelled"]): void => {
     if (policy.finishedCalls === "conversation" && slot.turn !== undefined) {
       const finished = slot.finishedCalls ??= new Map();
-      for (const [id, name] of slot.turn.bridgeCalls) {
-        finished.set(id, name);
+      for (const [id, call] of slot.turn.reportedCalls) {
+        finished.set(id, call);
         if (finished.size > FINISHED_CALLS) {
           const oldest = finished.keys().next().value;
           if (oldest !== undefined) finished.delete(oldest);
@@ -475,28 +479,37 @@ export const createAcpConversations = <E extends string, H = never>(
     const id = toolCallId(update.toolCallId);
     const bridge = slot.session?.bridgeName;
     if (id === undefined || bridge === undefined) { violate(slot, id, update); return; }
-    const tool = policy.bridgeTool(update, bridge);
+    const freeTool = policy.freeCalls?.identify(update, bridge);
+    const free = freeTool !== undefined;
+    const tool = freeTool ?? policy.bridgeTool(update, bridge);
     const updateOnly = update.sessionUpdate === "tool_call_update";
     const hasIdentity = policy.hasToolIdentity?.(update) ?? (update.name !== undefined && update.name !== null);
     const omitted = updateOnly && !hasIdentity;
+    const matches = (call: ReportedCall): boolean => tool === call.name && free === call.free;
     const finished = slot.finishedCalls?.get(id);
     if (finished !== undefined) {
-      if (!updateOnly || (!omitted && tool !== finished)) violate(slot, id, update);
+      if (!updateOnly || (!omitted && !matches(finished))) violate(slot, id, update);
       return;
     }
     if (turn === undefined) { violate(slot, id, update); return; }
-    const known = turn.bridgeCalls.get(id);
+    const known = turn.reportedCalls.get(id);
     if (known !== undefined) {
-      if (!omitted && tool !== known) { violate(slot, id, update); return; }
+      if (!omitted && !matches(known)) { violate(slot, id, update); return; }
     } else {
-      if (!active(slot.state) || tool === undefined || !turn.permissionTools.has(tool)) { violate(slot, id, update); return; }
-      if (turn.budget.reportedCalls >= policy.maxTurnCalls) { stop(slot, "too_many_tool_calls"); return; }
-      turn.budget.reportedCalls++;
-      turn.bridgeCalls.set(id, tool);
-      turn.openCalls.add(id);
+      if (!active(slot.state) || tool === undefined) { violate(slot, id, update); return; }
+      if (!free && !turn.permissionTools.has(tool)) { violate(slot, id, update); return; }
+      if (free) {
+        if (turn.budget.freeCalls >= (policy.freeCalls?.max ?? 0)) { stop(slot, "too_many_tool_calls"); return; }
+        turn.budget.freeCalls++;
+      } else {
+        if (turn.budget.reportedCalls >= policy.maxTurnCalls) { stop(slot, "too_many_tool_calls"); return; }
+        turn.budget.reportedCalls++;
+      }
+      turn.reportedCalls.set(id, { name: tool, free });
+      if (policy.countsAsReportedCall(tool, free)) turn.openCalls.add(id);
     }
     if (update.status === "completed" || update.status === "failed" || update.status === "cancelled") turn.openCalls.delete(id);
-    if (policy.finalStatus(update, turn.openCalls.size, turn.entries.size)) stop(slot, "result_not_used");
+    if (!(known?.free ?? free) && policy.finalStatus(update, turn.openCalls.size, turn.entries.size)) stop(slot, "result_not_used");
   };
   const handleUpdate = (slot: Slot, update: ObjectValue): void => {
     const turn = slot.turn;
@@ -635,7 +648,7 @@ export const createAcpConversations = <E extends string, H = never>(
     reply.end({ stopReason: reason });
   };
   const makeTurn = (slot: Slot, body: AcpRequest, key: AcpHistoryKey, budget: MessageBudget = {
-    reportedCalls: 0, heldCalls: 0, bridgeCalls: 0, outputBytes: 0, agentBytes: 0,
+    reportedCalls: 0, heldCalls: 0, bridgeCalls: 0, freeCalls: 0, outputBytes: 0, agentBytes: 0,
   }): Turn => {
     const maxBytes = limits.maxRunOutputTokens * ACP_TOKEN_BYTES;
     const turn: Turn = { mcp: {
@@ -646,7 +659,7 @@ export const createAcpConversations = <E extends string, H = never>(
       hold: (call) => dispatch(slot, { type: "call", turn, call }),
       lost: (call) => { dispatch(slot, { type: "lost", turn, call }); },
       fail: (error) => { dispatch(slot, { type: "failure", error }); },
-    }, permissionTools: new Set(body.tools.map(({ name }) => name)), entries: new Map(), requests: new Set(), bridgeCalls: new Map(), openCalls: new Set(),
+    }, permissionTools: new Set(body.tools.map(({ name }) => name)), entries: new Map(), requests: new Set(), reportedCalls: new Map(), openCalls: new Set(),
     keys: new Set([key]), budget, permissionRound: 0,
     segment: { key, count: body.messages.length, parts: [], bytes: 0, inputBytes: 0, baseline: ZERO_COUNTS,
       maxBytes: Math.min(body.maxOutputTokens * ACP_TOKEN_BYTES, maxBytes) },
@@ -792,7 +805,9 @@ export const createAcpConversations = <E extends string, H = never>(
     const held = [...entries].filter(({ call }) => call.isOpen()).map(({ use }) => use);
     const windowTools = state.type === "releasing" || state.type === "held" || state.type === "answering"
       ? turn?.permissionTools : undefined;
-    const reportedTool = callId === undefined ? undefined : turn?.bridgeCalls.get(callId);
+    const reported = callId === undefined ? undefined : turn?.reportedCalls.get(callId);
+    if (reported?.free || (callId !== undefined && slot.finishedCalls?.get(callId)?.free === true)) return false;
+    const reportedTool = reported?.name;
     return policy.admitPermission({ tool, callId, tools, windowTools, reportedTool, held, turn, round: turn?.permissionRound ?? 0 });
   };
 

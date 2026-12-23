@@ -45,6 +45,17 @@ const admitPermission: Policy["admitPermission"] = ({ tool, callId, tools, windo
   return true;
 };
 
+const freeCall = (call: ObjectValue, bridge: string): string | undefined => {
+  const name = inferenceName(call);
+  if (name !== "mcp_list_servers" && name !== "mcp_list_tools") return undefined;
+  if (call.name !== undefined && call.name !== name) return undefined;
+  const input = object(call.rawInput);
+  if (input === undefined) return undefined;
+  const fields = Object.keys(input).length;
+  if (name === "mcp_list_servers") return fields === 0 ? name : undefined;
+  return fields === 1 && ownValue(input, "server_name") === bridge ? name : undefined;
+};
+
 const modelMatches = (wanted: string, current: string): boolean => {
   if (current === wanted) return true;
   const wantedParts = wanted.split(/[._-]/u);
@@ -108,6 +119,8 @@ const client = {
 
 const conversation: Policy = {
   maxTurnCalls,
+  freeCalls: { identify: freeCall, max: 1_024 },
+  countsAsReportedCall: (_name, free) => !free,
   finalStatus: () => false,
   usageScope: "record_only",
   finishedCalls: "conversation",
