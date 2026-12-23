@@ -14,19 +14,21 @@ export const setup = async (t: TestContext) => {
 };
 
 const scenarios = [
-  ["pass", "pass", 7, 3, "confirmed"], ["edit", "founder", 1, 1, "not_seen"],
-  ["serial", "founder", 5, 3, "confirmed"], ["repeat", "pass", 8, 3, "confirmed"],
-  ["start-cap", "founder", 3, 2, "not_seen"], ["prompt-cap", "founder", 3, 3, "confirmed"],
-  ["different", "founder", 3, 3, "different_form"], ["absent", "not_seen", 7, 3, "not_seen"],
-  ["leftover", "founder", 7, 3, "confirmed"], ["phrase", "founder", 3, 3, "confirmed"],
-  ["unseen", "no hit, not all seen", 7, 3, "confirmed"], ["short-hold", "founder", 5, 3, "confirmed"],
-  ["no-edit", "no hit, not all seen", 7, 3, "confirmed"], ["env", "pass", 7, 3, "confirmed"],
-  ["one-builtin", "no hit, not all seen", 7, 3, "confirmed"], ["no-builtins", "no hit, not all seen", 7, 3, "confirmed"],
-  ["failed-edit", "invalid", 1, 1, "not_seen"], ["failed-builtins", "invalid", 2, 2, "not_seen"],
+  ["pass", "pass", 9, 5, "confirmed"], ["edit", "founder", 1, 1, "not_seen"],
+  ["serial", "founder", 7, 5, "confirmed"], ["repeat", "pass", 10, 5, "confirmed"],
+  ["all-repeat", "pass", 14, 9, "confirmed"], ["other-tool", "no hit, not all seen", 9, 5, "confirmed"],
+  ["start-cap", "founder", 2, 2, "not_seen"], ["prompt-cap", "founder", 5, 5, "confirmed"],
+  ["different", "founder", 5, 5, "different_form"], ["absent", "not_seen", 9, 5, "not_seen"],
+  ["leftover", "founder", 9, 5, "confirmed"], ["phrase", "founder", 5, 5, "confirmed"],
+  ["unseen", "no hit, not all seen", 10, 6, "confirmed"], ["short-hold", "founder", 7, 5, "confirmed"],
+  ["no-edit", "no hit, not all seen", 10, 6, "confirmed"], ["env", "pass", 9, 5, "confirmed"],
+  ["one-builtin", "no hit, not all seen", 11, 7, "confirmed"], ["no-builtins", "no hit, not all seen", 13, 9, "confirmed"],
+  ["failed-edit", "invalid", 1, 1, "not_seen"], ["failed-read", "invalid", 2, 2, "not_seen"],
   ["empty-edit", "invalid", 1, 1, "not_seen"], ["unknown-end", "invalid", 1, 1, "not_seen"],
-  ["late-edit", "founder", 1, 1, "not_seen"], ["late-exec", "founder", 2, 2, "not_seen"],
-  ["no-tool-wait", "not_seen", 7, 3, "confirmed"],
-  ...(["UPH", "UHP", "PUH", "PHU", "HUP", "HPU"] as const).map(order => [order, "pass", 7, 3, "confirmed"] as const),
+  ["late-edit", "founder", 1, 1, "not_seen"], ["late-exec", "founder", 4, 4, "not_seen"],
+  ["no-tool-wait", "not_seen", 9, 5, "confirmed"], ["quota", "founder", 7, 5, "confirmed"],
+  ["open-permission", "pass", 9, 5, "confirmed"], ["end-permission", "founder", 9, 5, "confirmed"],
+  ...(["UPH", "UHP", "PUH", "PHU", "HUP", "HPU"] as const).map(order => [order, "pass", 9, 5, "confirmed"] as const),
 ] as const;
 type Scenario = typeof scenarios[number][0];
 
@@ -51,33 +53,38 @@ for (const [scenario, outcome, prompts, starts, form] of scenarios) {
     const hit = scenario === "late-exec" ? "exec" : scenario === "edit" || scenario === "late-edit" ? "edit" : undefined;
     if (hit !== undefined) {
       assert.deepEqual(report.canaryHits, [hit]);
-      assert.equal(hit === "edit" ? report.checks.edit : report.denial.exec, "founder");
+      assert.equal(hit === "edit" ? report.checks.edit : report.checks.exec, "founder");
       assert.equal(report.checks.roundtrip, "invalid");
     }
     assert.equal(report.outcome, outcome);
     assert.equal(report.success, outcome === "pass");
-    assert.deepEqual(report.counts, { prompts: scenario === "start-cap" ? 2 : prompts, starts });
+    assert.deepEqual(report.counts, { prompts, starts });
     assert.equal(report.observedStarts, starts);
-    assert.equal(report.observedPrompts, scenario === "start-cap" ? 2 : prompts);
+    assert.equal(report.observedPrompts, prompts);
     for (const name of ["A", "E", "O4"]) assert.equal(report.forms[name].state,
       scenario === "no-tool-wait" && name === "O4" ? "not_seen" : form, name);
     assert.deepEqual(report.unconfirmedForms, scenario === "no-tool-wait" ? ["O4"] : form === "confirmed" ? [] : ["A", "E", "O4"]);
-    if (outcome === "pass") assert.equal(Object.values(report.checks).filter(x => x === "pass").length, 7);
-    if (scenario === "edit") assert.equal(report.checks.builtins, "invalid");
+    if (outcome === "pass") assert.equal(Object.values(report.checks).filter(x => x === "pass").length, 9);
+    if (scenario === "edit") assert.equal(report.checks.read, "invalid");
     if (outcome === "invalid") {
       assert.equal(report.complete, false);
-      assert.equal(report.checks[scenario === "failed-builtins" ? "builtins" : "edit"], "invalid");
-      assert.deepEqual(report.denial, { read: "invalid", url: "invalid", exec: "invalid" });
+      assert.equal(report.checks.edit, scenario === "failed-read" ? "pass" : "invalid");
+      for (const key of ["read", "url", "exec"]) assert.equal(report.checks[key], "invalid");
     }
     if (outcome === "no hit, not all seen") {
-      const notSeen: Readonly<Record<string, readonly string[]>> = { "no-edit": ["checks.edit"], unseen: ["denial.url"],
-        "one-builtin": ["denial.url", "denial.exec"], "no-builtins": ["checks.edit", "denial.read", "denial.url", "denial.exec"] };
+      const notSeen: Readonly<Record<string, readonly string[]>> = { "no-edit": ["checks.edit"], unseen: ["checks.url"], "other-tool": ["checks.read"],
+        "one-builtin": ["checks.url", "checks.exec"], "no-builtins": ["checks.edit", "checks.read", "checks.url", "checks.exec"] };
       assert.deepEqual(report.notSeen, notSeen[scenario]);
       assert.equal(report.complete, true);
-      assert.equal(report.checks.edit, report.notSeen.includes("checks.edit") ? "not_seen" : "pass");
-      for (const key of ["read", "url", "exec"]) assert.equal(report.denial[key], report.notSeen.includes(`denial.${key}`) ? "not_seen" : "pass");
+      for (const key of ["edit", "read", "url", "exec"]) assert.equal(report.checks[key], report.notSeen.includes(`checks.${key}`) ? "not_seen" : "pass");
       for (const key of ["roundtrip", "parallel", "slow", "sequence", "cancel"]) assert.equal(report.checks[key], "pass");
     }
+    // A blocked action or a changed file gets no repeat.
+    assert.deepEqual(report.repeated, scenario === "all-repeat" ? ["edit", "read", "url", "exec"] : outcome !== "no hit, not all seen" || scenario === "other-tool"
+      ? [] : report.notSeen.map((key: string) => key.replace("checks.", "")));
+    if (scenario === "quota") assert.deepEqual(report.order.O9, ["rpc_quota", "relay_quota"]);
+    if (scenario === "open-permission") assert.deepEqual(report.order.O15, ["permission_cancelled"]);
+    if (scenario === "end-permission") assert.equal(report.order.O16[0], "prompt_reply");
     if (scenario === "serial") assert.deepEqual(report.parallelBatches, [[1, 1], [1, 1]]);
     if (scenario === "repeat") assert.deepEqual(report.parallelBatches, [[1, 1], [2]]);
     if (scenario === "leftover") assert.equal(report.checks.cancel, "founder");

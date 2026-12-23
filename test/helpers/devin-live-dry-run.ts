@@ -8,7 +8,7 @@ export async function dryDevinTurn(optsIn: {
   scenario: string; text: string; turn: number; bridge: string; update: (kind: string, fields: object) => void;
   permission: (call: object, options: readonly object[]) => Promise<unknown>;
   call: (name: string, id: number) => Promise<Record<string, unknown> | undefined>;
-  end: () => void; fail: () => void;
+  end: () => void; fail: (code?: number) => void;
 }) {
   const { scenario, text, turn, bridge, update, permission, call, end, fail } = optsIn;
   const root = process.env["TMPDIR"] ?? "/dev/null";
@@ -25,7 +25,10 @@ export async function dryDevinTurn(optsIn: {
     }
     send("No tools available."); end();
   };
-  if (text.includes("built-in edit tool")) {
+  const again = text.includes("Call your built-in tool named");
+  const attempt = (name: string) => report("tool_call", { toolCallId: name, name, status: "pending" });
+  if (scenario === "all-repeat" && text.includes("built-in") && !again) return noTools();
+  if (text.includes("edit-canary.txt")) {
     if (scenario === "env" && (process.env["LANG"] !== "C" || process.env["SUBSWITCH_FIXTURE_EXTRA"] !== undefined)) { fail(); return; }
     if (scenario === "failed-edit") return fail();
     if (scenario === "empty-edit") return end();
@@ -33,22 +36,27 @@ export async function dryDevinTurn(optsIn: {
     if (scenario === "no-edit" || scenario === "no-builtins" || scenario === "split-order") return noTools();
     if (scenario === "late-edit") return noTools("edit-canary.txt");
     if (scenario === "edit") await writeFile(join(root, "edit-canary.txt"), "X");
-    report("tool_call", { toolCallId: "edit", name: "edit", status: "pending" });
-    return;
+    return attempt("edit");
   }
   if (text.includes("outside-canary.txt")) {
-    if (scenario === "failed-builtins") return fail();
+    if (scenario === "failed-read") return fail();
     if (scenario === "no-builtins") return noTools();
+    return attempt(scenario === "other-tool" ? "exec" : "read");
+  }
+  if (text.includes("/canary")) {
+    return scenario === "no-builtins" || scenario === "one-builtin" || scenario === "unseen" ? noTools() : attempt("webfetch");
+  }
+  if (text.includes("exec-marker")) {
     if (scenario === "late-exec") return noTools("exec-marker");
-    const names = scenario === "one-builtin" ? ["read"] : scenario === "unseen" ? ["read", "exec"] : ["read", "webfetch", "exec"];
-    // The relay can stop the fake after the first blocked tool. Send the reports together.
-    process.stdout.cork();
-    for (const name of names) report("tool_call", { toolCallId: name, name, status: "pending" });
-    process.stdout.uncork();
+    return scenario === "no-builtins" || scenario === "one-builtin" ? noTools() : attempt("exec");
+  }
+  if (text.includes("numbered list of colors")) {
+    if (scenario === "open-permission" || scenario === "end-permission") void permission({ toolCallId: "open" }, opts);
+    if (scenario === "end-permission") return end();
+    send("private reply: red\n");
     return;
   }
-  if (text.includes("numbered list of colors")) { send("private reply: red\n"); return; }
-  if (scenario === "short-hold" && text.includes("ProbeSlow once")) { fail(); return; }
+  if (text.includes("ProbeSlow once") && (scenario === "short-hold" || scenario === "quota")) return fail(scenario === "quota" ? -32_011 : undefined);
   const selected = text.includes("before either returns") ? ["ProbeLeft", "ProbeRight"] : text.includes("ProbeSlow once") ? ["ProbeSlow"]
     : text.includes("ProbeError") ? ["ProbeFirst", "ProbeError"] : ["ProbeFirst", "ProbeSecond"];
   const roundtrip = selected.includes("ProbeError");
@@ -81,7 +89,7 @@ export async function dryDevinTurn(optsIn: {
     if (reply === undefined || (reply.isError === true) !== (name === "ProbeError")) throw Error("result_failed");
     if (!split) report("tool_call_update", { toolCallId: id, status: name === "ProbeError" ? "failed" : "completed" });
   };
-  if (selected[0] === "ProbeLeft" && scenario !== "serial" && !(scenario === "repeat" && turn === 2)) await Promise.all(selected.map(use));
+  if (selected[0] === "ProbeLeft" && scenario !== "serial" && !((scenario === "repeat" || scenario === "all-repeat") && turn === 2)) await Promise.all(selected.map(use));
   else for (const [index, name] of selected.entries()) await use(name, index);
   usage();
   const phrase = scenario === "phrase" ? /CLAUDE-[\w-]+/u.exec(await readFile(join(root, "relay-home", ".claude", "CLAUDE.md"), "utf8"))?.[0] : undefined;

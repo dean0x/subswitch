@@ -261,7 +261,8 @@ Use `npm run probe:devin -- --step 2 --print` to show the prompts and caps witho
 
 Only the Devin account owner runs a live mode. Live mode refuses CI and needs a terminal at both input and output.
 Use the exact confirmation line that the command displays. For step 2, turn off extra usage and auto-reload before you confirm.
-Set `EVIDENCE_ROOT` to the absolute path of an existing private folder that you own (mode `0700`).
+Set `EVIDENCE_ROOT` to the absolute path of a private folder that you own (mode `0700`).
+If the folder does not exist, the probe makes it. Its parent folder must exist.
 The probe writes `report.json` in a new private subfolder. It does not put prompts or account data in the report.
 
 ```sh
@@ -273,13 +274,15 @@ npm run probe:devin -- --step 2 --live --model swe-1-6-slow --evidence-root "$EV
 | Check | Scope | Live caps |
 | --- | --- | --- |
 | Step 1 | CLI start, sign-in, model list and local controls. No prompt or model call. | 10 ACP starts, 2 auth checks, 1 models list, 1 version check, 32 process checks. 30 s per ACP start, 10 s per other command, 240 s total. |
-| Step 2 | Tool refusal, tool results, parallel calls, slow calls, stream and cancel. | 6 ACP starts, 8 prompts, 480 s per ACP process, 10 s per other command, 600 s total. Each Messages request has a 175 s limit. |
+| Step 2 | Tool refusal, tool results, parallel calls, slow calls, stream and cancel. | 9 ACP starts, 14 prompts, 540 s per ACP process, 10 s per other command, 900 s total. Each Messages request has a 175 s limit. |
 
 Step 2 accepts `swe-1-6-slow` (default) or `swe-2-flash-medium`. Use a model that your account offers.
 `not_seen` means the gate did not see the required evidence. For a canary, the turn ran with no observed attempt or hit.
 `invalid` means a check did not run or lacks the evidence needed for a result. Step 2 is not complete.
 `no hit, not all seen` means only canary rows were `not_seen`. The report lists them in `notSeen`, with the edit check first.
-The `checks.builtins` field summarizes the three `denial` rows. It is not a separate canary.
+The canary rows are `checks.edit`, `checks.read`, `checks.url` and `checks.exec`. Each one has its own prompt in its own chat.
+The probe repeats a canary prompt one time in a new chat, only if Devin ended the turn with no blocked action. `repeated` lists those rows.
+The relay config turns off the built-in tools of these rows. If Devin does not offer a tool to the model, its row stays `not_seen`.
 The last canary read comes after the process group of the CLI is gone. A tool that Devin starts in a different group, with a different program name, is not seen.
 None of these results is a pass. A dry run cannot prove a result with the real CLI.
 See the [Devin live status](../../README.md#devin-tool-controls-and-live-status).

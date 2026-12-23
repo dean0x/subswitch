@@ -460,6 +460,13 @@ async function runStep1(root: string, mode: Mode, caller: GateIO["env"], realHom
   return report();
 }
 
+// Make only the last folder of the path, and only below a real parent. checkedEvidence judges the result.
+const makeEvidence = async (path: string, forbidden: (path: string) => boolean) => {
+  try {
+    const parent = dirname(path);
+    if (join(parent, basename(path)) === path && !forbidden(path) && resolveChecked(parent, forbidden) === parent) await mkdir(path, { mode: 0o700 });
+  } catch { /* An existing folder or a missing parent goes to the same check. */ }
+};
 const checkedEvidence = async (path: string, forbidden: (path: string) => boolean) => {
   try { return resolveChecked(path, forbidden) === path && await privateFolder(path); }
   catch { return false; }
@@ -497,7 +504,10 @@ export async function runDevinGate(args: readonly string[], io: MainIO, scenario
     if (!isAbsolute(temporary) || forbidden(normalize(temporary))) return refuse("scratch_root_invalid");
     const scratch = resolveChecked(temporary, forbidden);
     const evidenceRoot = parsed.evidenceRoot ?? scratch;
-    if (parsed.evidenceRoot !== undefined && !await checkedEvidence(evidenceRoot, forbidden)) return refuse("evidence_root_invalid");
+    if (parsed.evidenceRoot !== undefined) {
+      await makeEvidence(evidenceRoot, forbidden);
+      if (!await checkedEvidence(evidenceRoot, forbidden)) return refuse("evidence_root_invalid");
+    }
     const root = await mkdtemp(join(scratch, "devin-probe-"));
     let result;
     try {

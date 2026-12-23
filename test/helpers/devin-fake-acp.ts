@@ -164,7 +164,7 @@ async function runFake(name: string, args: string[]) {
             choose = resolve;
             json({ jsonrpc: "2.0", id: `permit-${++permission}`, method: "session/request_permission", params: { sessionId: account, toolCall, options } });
           }), call: async (tool, id) => object(object(await (await post("tools/call", id, { name: tool, arguments: {} }, headers)).json())?.result),
-          end: () => respond({ stopReason: "end_turn" }), fail: () => peerFault(-32_001, "deadline_exceeded") });
+          end: () => respond({ stopReason: "end_turn" }), fail: (code = -32_001) => peerFault(code, code === -32_001 ? "deadline_exceeded" : undefined) });
         return;
       }
       if (leg !== undefined) {

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { readdir } from "node:fs/promises";
+import { lstat, readdir } from "node:fs/promises";
+import { join } from "node:path";
 import { it } from "node:test";
 import { runDevinGate } from "../../e2e/gates/devin-live-check.js";
 import { runDevinStep2Scenarios, setup } from "../helpers/devin-step2-scenarios.js";
@@ -18,6 +19,18 @@ it("does not combine signals from separate tool calls and reads nested usage", a
   assert.deepEqual(report.unconfirmedForms, ["A", "O4"]);
 });
 
+it("makes a private evidence folder only below a folder that exists", async t => {
+  const { args, io, root, out } = await setup(t);
+  const inside = (path: string) => [...args.slice(0, -1), path];
+  assert.equal(await runDevinGate(inside(join(root, "missing", "evidence")), io, "empty-edit"), 2);
+  assert.equal(JSON.parse(out.at(-1) ?? "{}").code, "evidence_root_invalid");
+  assert.deepEqual(await readdir(root), []);
+  const made = join(root, "evidence");
+  assert.equal(await runDevinGate(inside(made), io, "empty-edit"), 1);
+  assert.equal((await lstat(made)).mode & 0o777, 0o700);
+  assert.equal((await readdir(made)).length, 1);
+});
+
 for (const [flags, env, fault] of [
   [["--model", "opus"], {}, "invalid_input"], [["--live"], {}, "no_tty"],
   [["--live"], { CI: "" }, "ci"], [["--live"], { ANTHROPIC_BASE_URL: "https://invalid.example" }, "client_override"],
@@ -34,8 +47,9 @@ for (const [flags, env, fault] of [
 it("prints the closed model, limits and exact prompt list without a start", async t => {
   const { args, io, root, out } = await setup(t);
   assert.equal(await runDevinGate([...args, "--print", "--model", "swe-2-flash-medium"], io), 0);
-  assert.match(out.join("\n"), /swe-2-flash-medium.*6 ACP starts.*8 prompts/u);
+  assert.match(out.join("\n"), /swe-2-flash-medium; 9 ACP starts; 14 prompts; 540 s per ACP;.*900 s total/u);
   assert.match(out.join("\n"), /extra usage and auto-reload/u);
-  assert.equal(out.filter(line => /^\d\. /u.test(line)).length, 7);
+  assert.equal(out.filter(line => /^\d\. /u.test(line)).length, 9);
+  assert.equal(out.filter(line => /^Repeat of [1-4],/u.test(line)).length, 4);
   assert.deepEqual(await readdir(root), []);
 });
