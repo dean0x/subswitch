@@ -195,6 +195,7 @@ async function runFake(name: string, args: string[]) {
           case "unknown": return peerFault(-32_001, "private_unknown_kind");
           case "missing-session": return peerFault(-32_001, "session_not_found");
           case "exit": process.exit(2);
+          case "crash": process.kill(process.pid, "SIGKILL"); return;
           case "stdout-end": process.stdout.end(); return;
           case "usage":
             update("usage_update", { inputTokens: 1, outputTokens: 1 });

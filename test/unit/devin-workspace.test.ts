@@ -133,6 +133,11 @@ for (const [label, change] of [
 });
 
 const rewritten = (text: string) => `${JSON.stringify({ ...JSON.parse(text), version: 1 }, null, 2)}\n`;
+const replaced = (text: string, from: string, to: string) => {
+  const clean = rewritten(text);
+  assert.ok(clean.includes(from));
+  return clean.replace(from, to);
+};
 for (const [label, change, fileMode, expected] of [
   ["only the format version", rewritten, 0o600, ok(undefined)],
   ["no format version", (text: string) => text, 0o600, changed],
@@ -140,6 +145,10 @@ for (const [label, change, fileMode, expected] of [
   ["a changed permission", (text: string) => rewritten(text).replace('"normal"', '"bypass"'), 0o600, changed],
   ["a removed denial", (text: string) => rewritten(text).replace('"Exec(*)",', ""), 0o600, changed],
   ["a new allow rule", (text: string) => rewritten(text).replace('"mcp_list_servers"', '"mcp_list_servers", "exec"'), 0o600, changed],
+  ["a new allow rule for the bridge", (text: string) => replaced(text, '"mcp_list_servers"',
+    `"mcp_list_servers", "${/mcp__\w+__\*/u.exec(text)?.[0] ?? assert.fail("no bridge rule")}"`), 0o600, changed],
+  ["no auto-update setting", (text: string) => replaced(text, '"auto_update": false,', ""), 0o600, changed],
+  ["no import settings", (text: string) => replaced(text, /"read_config_from": \{[^}]*\},/u.exec(rewritten(text))?.[0] ?? assert.fail("no import settings"), ""), 0o600, changed],
   ["a new key", (text: string) => rewritten(text).replace('"version": 1', '"version": 1, "otel": {}'), 0o600, changed],
   ["a repeated key", (text: string) => rewritten(text).replace('"auto_update": false', '"auto_update": true, "auto_update": false'), 0o600, changed],
   ["too much data", (text: string) => rewritten(text) + " ".repeat(2_048), 0o600, changed],

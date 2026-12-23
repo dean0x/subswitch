@@ -117,6 +117,11 @@ const wait = async (predicate: () => boolean) => {
   for (let i = 0; i < 600 && !predicate(); i++) await new Promise(resolve => setTimeout(resolve, 5));
   assert.ok(predicate());
 };
+const lastProcess = (f: Fixture) => {
+  const pid = f.commands.at(-1)?.pid;
+  assert.ok(pid !== undefined);
+  return pid;
+};
 
 it("TP-145: forwards the selected model and preserves the names in a model error", async t => {
   const f = await fixture(t, "plain");
@@ -131,12 +136,12 @@ it("TP-145: forwards the selected model and preserves the names in a model error
 
 for (const [scenario, code] of [
   ["builtin", "builtin_tool_blocked"], ["quota", "quota"], ["empty-response", "quota"], ["empty", "quota"],
-  ["unknown", "devin_error"], ["missing-session", "session_not_found"], ["exit", "process_exited"], ["stdout-end", "process_exited"],
+  ["unknown", "devin_error"], ["missing-session", "session_not_found"], ["exit", "process_exited"], ["crash", "process_exited"], ["stdout-end", "process_exited"],
   ["init-auth", "devin_not_signed_in"], ["new-auth", "devin_not_signed_in"], ["prompt-auth", "devin_not_signed_in"],
   ["counter", "too_many_tool_calls"], ["free-counter", "too_many_tool_calls"], ["old-version", "version_unsupported"],
 ] as const) {
   const rows = { builtin: 8, quota: 58, "empty-response": 60, empty: 60, unknown: 62, "missing-session": 62,
-    exit: 112, "stdout-end": 112, "init-auth": 177, "new-auth": 177, "prompt-auth": 177,
+    exit: 112, crash: 112, "stdout-end": 112, "init-auth": 177, "new-auth": 177, "prompt-auth": 177,
     counter: 167, "free-counter": 167, "old-version": 64 };
   it(`TP-${rows[scenario]}: renders the fixed row for ${scenario}`, async t => {
     const f = await fixture(t, scenario);
@@ -231,8 +236,11 @@ for (const [field, code] of [["tools", "tool_list_changed"], ["system", "system_
     const round = await firstCall(f);
     const [id] = round.ids;
     assert.ok(id);
+    const pid = lastProcess(f);
+    assert.equal(f.gone(pid), false);
     const next = round.next([result(field === "result" ? "wrong" : id)]);
     await row(await f.post(field === "result" ? next : { ...next, [field]: field === "system" ? "changed" : [] }), code);
+    await wait(() => f.gone(pid));
     assert.equal(f.starts(), 1);
   });
 }
@@ -268,7 +276,10 @@ for (const limit of ["hold", "turn"] as const) {
     const round = await firstCall(f);
     const [id] = round.ids;
     assert.ok(id);
+    const pid = lastProcess(f);
+    assert.equal(f.gone(pid), false);
     await wait(() => f.errors.includes(limit === "hold" ? "result_not_used" : "turn_timeout"));
+    await wait(() => f.gone(pid));
     for (const text of [undefined, "<system-reminder>notice</system-reminder>", "[Request interrupted by user for tool use]"]) {
       await row(await f.post(round.next([result(id), ...(text === undefined ? [] : [{ type: "text", text }])])), "result_not_used");
       assert.equal(f.starts(), 1);
