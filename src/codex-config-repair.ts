@@ -3,6 +3,7 @@ import {
   closeSync, constants, fchmodSync, fchownSync, fstatSync, fsyncSync, lstatSync, openSync,
   readSync, renameSync, unlinkSync, writeSync, type Stats,
 } from "node:fs";
+import { homedir } from "node:os";
 import { isAbsolute, basename, dirname, join, normalize, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { AST } from "toml-eslint-parser";
@@ -17,6 +18,10 @@ export interface CodexRepairInput {
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly home: string;
 }
+
+export const codexRepairInput = (
+  port: number, env: CodexRepairInput["env"] = process.env, home = env["HOME"] ?? homedir(),
+): CodexRepairInput => ({ port, env, home });
 
 export type EarlierAddressKey = "apiBaseUrl" | "subscriptionBaseUrl";
 type None = { readonly kind: "none" };

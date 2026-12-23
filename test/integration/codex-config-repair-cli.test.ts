@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { createServer } from "node:net";
 import { dirname, join } from "node:path";
@@ -79,6 +79,19 @@ it("keeps a real read-only file, gives exact advice, and stops with code zero", 
   noPrivateContent(relay.stderr);
   await relay.cleanup();
   assert.deepEqual(await relay.exited, [0, null]);
+});
+
+it("repairs at a foreground start that can not write its relay record", posix, async t => {
+  const relay = await launch(t, { config: providerConfig, prepare: async (folders, port) => {
+    await seed(folders, port);
+    await mkdir(join(folders.home, "other-cache"), { mode: 0o700 });
+    await symlink(join(folders.home, "other-cache"), join(folders.home, ".cache"));
+  } });
+  await relay.waitFor("subswitch ready");
+  assert.match(relay.stderr, /relay record unavailable/);
+  const file = configFile(relay.folders);
+  assert.equal(await readFile(file, "utf8"), `openai_base_url = "${saved}"\n${untouched}`);
+  assert.equal(relay.stderr.split("\n").filter(line => line.includes(`Copy of the old file: ${copyOf(file)}`)).length, 1);
 });
 
 it("names both possible lines in the local reply if the config does not parse", posix, async t => {

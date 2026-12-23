@@ -1550,6 +1550,15 @@ describe("loadConfig", () => {
     assert.deepEqual(result.value.config.claudeAliases, { fast: "claude-sonnet-5" });
   });
 
+  it("checks codexIngress.claude.aliases after the project file replaces a user value", () => {
+    const load = (user: string, project: string) => loadConfig({ cwd: "/project", globalConfigPath: "/user/config.json", env: {},
+      readFile: path => path === "/user/config.json" ? claudeIngressAliases({ fast: user }) : claudeIngressAliases({ fast: project }) });
+    const replaced = load("sonnet", "claude-sonnet-5");
+    assert.ok(replaced.ok);
+    assert.deepEqual(replaced.value.config.claudeAliases, { fast: "claude-sonnet-5" });
+    assert.ok(!load("claude-sonnet-5", "sonnet").ok);
+  });
+
   it("rejects a codexIngress.claude.aliases KEY that claims an OpenAI model name", () => {
     for (const key of ["astra", "ASTRA", "astra[1m]", "sol", "gpt-6-astra", "codex:astra", "o3"]) {
       const result = loadConfig({ configPath: "x", readFile: () => claudeIngressAliases({ [key]: "claude-sonnet-5" }) });

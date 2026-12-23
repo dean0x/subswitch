@@ -1850,13 +1850,6 @@ export const loadConfigCandidate = (options: LoadConfigOptions = {}): Result<Loa
   }
 
   for (const source of sources) {
-    if (sources.length > 1 && isPlainObject(source.raw)) {
-      const legacyIngress = CodexIngressSchema.safeParse(ownValue(source.raw, "codexIngress"));
-      if (!legacyIngress.success) return err({
-        kind: "translate", reason: "schema",
-        message: `invalid config: ${legacyIngress.error.issues.map(i => `codexIngress.${i.path.join(".")}: ${i.message}`).join("; ")} (sources: ${source.path})`,
-      });
-    }
     // Reject legacy layouts before Zod can strip their keys and use defaults.
     const legacy = detectLegacyConfigKeys(source.raw);
     if (legacy.length > 0) {

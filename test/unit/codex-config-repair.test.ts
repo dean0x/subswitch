@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { TextDecoder } from "node:util";
@@ -33,6 +33,13 @@ function fixture(t: TestContext, contents: string | Buffer = original) {
   };
   return { home, folder, file, settings, env, input, backup, text, run };
 }
+
+test("uses the system home folder if the environment names none", async () => {
+  const { codexRepairInput } = await import("../../src/codex-config-repair.js");
+  // Compare names only. This test must not open a file in the real home folder.
+  assert.equal(codexRepairInput(PORT, {}).home, homedir());
+  assert.equal(codexRepairInput(PORT, { HOME: "/fixture-home" }).home, "/fixture-home");
+});
 
 test("removes only the old setup line and keeps the other bytes", async t => {
   const cases = [api, subscription].flatMap(endpoint => {

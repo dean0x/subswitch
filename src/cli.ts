@@ -36,7 +36,7 @@ import { subswitchStatePath } from "./routing/state-dir.js";
 import { resolveColorEnabled } from "./tty.js";
 import { SUBSWITCH_NAME, SUBSWITCH_VERSION } from "./version.js";
 import { clientArgumentError } from "./codex-client-removed.js";
-import { prepare as prepareCodexRepair, readDoctorState, type CodexRepairResult } from "./codex-config-repair.js";
+import { codexRepairInput, prepare as prepareCodexRepair, readDoctorState, type CodexRepairResult } from "./codex-config-repair.js";
 import { redactCredentials } from "./errors.js";
 import { routingDiscovery } from "./routing/routing-discovery.js";
 import { runAction } from "./run-action.js";
@@ -401,7 +401,6 @@ function serveConfigSource(managedBy: "detach" | "launchd" | undefined): ConfigR
   return { paths: resolveConfigCandidates(options).paths, load: parse => parse(options) };
 }
 
-const codexRepairInput = (port: number) => ({ port, env: process.env, home: process.env["HOME"] ?? "" });
 const repairUnavailable = [{ kind: "manual", lines: [], message: "Could not check the Codex configuration. Run subswitch doctor." }] as const;
 
 const serve = async (
@@ -602,10 +601,8 @@ const serve = async (
   });
   if (stop !== undefined) return;
   deps.activateOllama(published.ok);
-  if (published.ok) {
-    try { repairResults = runRepair(); }
-    catch { repairResults = repairUnavailable; }
-  }
+  try { repairResults = runRepair(); }
+  catch { repairResults = repairUnavailable; }
   ready = true;
 
   for (const result of repairResults) {
