@@ -164,6 +164,13 @@ for (const [scenario, expected] of [
   });
 }
 
+it("records a limit that stops the start before the first prompt", async t => {
+  const f = await fixture(t, "new-quota");
+  await row(await f.post(), "quota");
+  assert.equal(f.prompts(), 0);
+  assert.deepEqual(f.usage, [{ model, inputTokens: 0, outputTokens: 0, source: "estimate", outcome: "quota", limitBasis: "reported" }]);
+});
+
 it("records the requested model and the model that the session names", async t => {
   const f = await fixture(t, "plain");
   assert.equal((await f.post(request(), "swe-2")).status, 200);
