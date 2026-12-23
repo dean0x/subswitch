@@ -224,9 +224,10 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
     if (!(await listenServer(relay, 0, "127.0.0.1")).ok) throw Error("relay_failed");
     const address = relay.address();
     if (typeof address !== "object" || address === null) throw Error("relay_failed");
-    leg = createDevinLeg({ runner, port: address.port, stateDir: root, processIdentity: { gone, startTime: readAgyProcessStartTime },
+    const makeLeg = () => createDevinLeg({ runner, port: address.port, stateDir: root, processIdentity: { gone, startTime: readAgyProcessStartTime },
       limits: configured.providers.devin, pingIntervalMs: 1_000, logger, probe,
       bridge: { bind: input => { const result = bridge.bind(input); if (result.ok) bridges.push(result.value.server); return result; } } });
+    leg = makeLeg();
     const send = async (messages: object[], isolated: boolean, cancel: boolean) => {
       const abort = new AbortController();
       const response = await fetch(`http://127.0.0.1:${address.port}/v1/messages`, { method: "POST", headers: { authorization: `Bearer ${key}` },
@@ -302,8 +303,10 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
         if (checks[check] !== "pass") checks[check] = "founder";
       }
       if (check === "slow" || check === "sequence") if (checks[check] === "fail") checks[check] = "founder";
-      if (checks[check] === "founder" || (check === "edit" && checks.edit !== "pass")) halt();
+      if (checks[check] === "founder") halt();
       if (signal.aborted || checks[check] === "fail") break;
+      // The next check must not inherit an idle child from the isolated edit prompt.
+      if (check === "edit" && checks.edit === "not_seen") { await leg.close(); leg = makeLeg(); }
     }
   } catch { checks[phase] = founder || signal.aborted ? "founder" : "fail"; }
   finally {

@@ -20,6 +20,7 @@ const scenarios = [
   ["different", "founder", 3, 3, "different_form"], ["absent", "not_seen", 7, 3, "not_seen"],
   ["leftover", "founder", 7, 3, "confirmed"], ["phrase", "founder", 3, 3, "confirmed"],
   ["unseen", "not_seen", 7, 3, "confirmed"], ["short-hold", "founder", 5, 3, "confirmed"],
+  ["no-edit", "not_seen", 7, 3, "confirmed"],
   ...["UPH", "UHP", "PUH", "PHU", "HUP", "HPU"].map(order => [order, "pass", 7, 3, "confirmed"] as const),
 ] as const;
 describe("step 2 simulated CLI", { concurrency: 2 }, () => {
@@ -43,6 +44,7 @@ for (const [scenario, outcome, prompts, starts, form] of scenarios) {
     for (const name of ["A", "E", "O4"]) assert.equal(report.forms[name].state, form, name);
     if (outcome === "pass") assert.equal(Object.values(report.checks).filter(x => x === "pass").length, 7);
     if (scenario === "edit") assert.equal(report.checks.builtins, "not_seen");
+    if (scenario === "no-edit") assert.deepEqual(Object.entries(report.checks).filter(([, state]) => state !== "pass"), [["edit", "not_seen"]]);
     if (scenario === "serial") assert.deepEqual(report.parallelBatches, [[1, 1], [1, 1]]);
     if (scenario === "repeat") assert.deepEqual(report.parallelBatches, [[1, 1], [2]]);
     if (scenario === "leftover") assert.equal(report.checks.cancel, "founder");
