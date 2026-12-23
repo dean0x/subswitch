@@ -621,6 +621,43 @@ for (const [label, request, reports, accepted] of [
   });
 }
 
+for (const [label, call] of [["only a name", named("mcp_call_tool")], ["only a list name", named("mcp_list_tools")],
+  ["a name and a null input", named("mcp_call_tool", { rawInput: null })]] as const) {
+  it(`stops a prompt that ends while a permission request with ${label} has no answer`, async t => {
+    const { f, client } = await opened(t);
+    client.permission(call);
+    client.send(update("agent_message_chunk", { content: { type: "text", text: "Reply" } }));
+    client.finish();
+    await tick();
+    assert.deepEqual(client.answer(), selected("no"));
+    assert.deepEqual([f.failures, f.ends], [["builtin_tool_blocked"], []]);
+    assert.equal(f.stopped(), 1);
+  });
+}
+
+for (const [label, before] of [
+  ["no earlier report", []], ["an earlier report of only the ID", [report({ toolCallId: "call" })]],
+  ["an earlier report of only the name", [report(named("mcp_call_tool"))]],
+] as const) {
+  for (const [name, stops] of [["Read", false], ["Write", true]] as const) {
+    it(`${stops ? "stops on" : "accepts"} a report of ${name} after a permission for Read with ${label}`, async t => {
+      const f = manager(t);
+      assert.ok(f.submit({ ...request, tools: ["Read", "Write"].map(name => ({ name, input_schema: { type: "object" } })) }).ok);
+      await tick();
+      const client = f.client();
+      client.send(...before);
+      client.permission(tool);
+      assert.deepEqual(client.answer(), selected("yes"));
+      const fields = { toolCallId: "call", rawInput: { server_name: bridgeName, tool_name: name } };
+      client.send(before.length === 0 ? report(named("mcp_call_tool", fields)) : update("tool_call_update", named("mcp_call_tool", fields)));
+      await tick();
+      assert.equal(f.failures.length, stops ? 1 : 0);
+      assert.equal(f.stopped(), stops ? 1 : 0);
+      assert.deepEqual(f.uses, []);
+    });
+  }
+}
+
 it("TP-133: uses the verified name for an ID-only permission request", async t => {
   const f = manager(t);
   assert.ok(f.submit().ok);

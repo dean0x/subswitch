@@ -215,6 +215,17 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
     }, PERMISSION_IDENTITY_MS);
     waiting.set(id, { callId, parts, options, clearTimer });
   };
+  /** At the prompt end, drop the requests that have only an ID. A request with a name but no input stops the chat. */
+  const endWaiting = (): boolean => {
+    if (![...waiting.values()].some(({ parts }) => profile.partialCalls?.awaitsInput(parts) === true)) { clearPermissions(); return true; }
+    for (const [id, { callId, options, clearTimer }] of [...waiting]) {
+      if (!waiting.delete(id)) continue;
+      clearTimer();
+      answerPermission(id, options, callId, undefined, sessionId);
+    }
+    fail("builtin_tool_blocked");
+    return false;
+  };
   const answerClient = (id: RpcId, method: string, params: unknown): void => {
     if (waiting.has(id)) { fail("acp_protocol"); return; }
     if (method !== "session/request_permission") {
@@ -233,6 +244,11 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
     if (tool === undefined && parts !== undefined && callId && acceptsPermission(request?.sessionId) && isPending(parts)) {
       if (known?.tool === undefined) { waitForIdentity(id, callId, request?.options, parts); return; }
       tool = known.tool ?? undefined;
+    }
+    // A later report of this call must name the same tool.
+    if (tool !== undefined && parts !== undefined && callId && identities !== undefined && known?.tool === undefined) {
+      if (known === undefined && identities.size >= MAX_CALL_IDENTITIES) { fail("acp_protocol"); return; }
+      identities.set(callId, { tool, parts });
     }
     answerPermission(id, request?.options, callId, tool, request?.sessionId);
   };
@@ -346,7 +362,7 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
     return new Promise((resolve) => {
       const clearTimer = clock.schedule(() => fail(timeoutError), timeoutMs);
       pending.set(id, { kind: command.kind, finish: (result) => {
-        if (command.kind === "session/prompt" && result.ok) clearPermissions();
+        if (command.kind === "session/prompt" && result.ok && !endWaiting()) return;
         pending.delete(id);
         clearTimer();
         resolve(result);
