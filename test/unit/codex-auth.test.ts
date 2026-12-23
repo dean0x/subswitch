@@ -101,6 +101,20 @@ const replaceRefreshToken = (store: MemoryStore, refreshToken: string, access = 
 };
 
 describe("CodexAuthManager", () => {
+  it("The Codex sign-in renewal goes only to the sign-in address", async (t) => {
+    const store = memoryStore(authFile(accessToken(60_000)));
+    const initial = store.content;
+    const fetchImpl = t.mock.fn<typeof fetch>(async () => { throw new TypeError("fetch failed"); });
+    const result = await manager(store, { calls: [], fetchImpl }).getCredentials();
+
+    assert.equal(fetchImpl.mock.callCount(), 1);
+    assert.equal(fetchImpl.mock.calls[0]?.arguments[0], "http://oauth.test/token");
+    assert.equal(fetchImpl.mock.calls[0]?.arguments[1]?.redirect, "error");
+    assert.equal(store.content, initial);
+    assert.equal(store.writes.length, 0);
+    assert.deepEqual(result, err({ kind: "auth", message: "codex token refresh failed (token endpoint unreachable) — run `codex login`" }));
+  });
+
   it("serves a fresh token without touching the token endpoint", async () => {
     const store = memoryStore(authFile(accessToken(3_600_000)));
     const endpoint = fakeTokenEndpoint(() => tokenResponse(accessToken(3_600_000)));
