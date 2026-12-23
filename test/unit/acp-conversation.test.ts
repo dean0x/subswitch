@@ -210,18 +210,21 @@ for (const exit of ["cancel", "end", "failure"] as const) {
   });
 }
 
-for (const [label, name, status, blocked] of [
-  ["no name", undefined, undefined, false], ["no name and a failure", undefined, "failed", false],
-  ["no name but a start", undefined, "in_progress", true], ["no name but a completion", undefined, "completed", true],
-  ["a tool that is not offered", "Other", undefined, true],
+for (const [label, update, blocked] of [
+  ["no status", {}, false], ["pending status", { status: "pending" }, false],
+  ["failed status", { status: "failed" }, false], ["cancelled status", { status: "cancelled" }, false],
+  ["start status", { status: "in_progress" }, true], ["completed status", { status: "completed" }, true],
+  ["failed status and output", { status: "failed", rawOutput: {} }, true], ["content", { content: [] }, true],
+  ["null status", { status: null }, true], ["unknown status", { status: "other" }, true],
+  ["a tool that is not offered", { name: "Other" }, true],
 ] as const) {
   it(`a cancel before the name arrives records ${blocked ? "a blocked tool" : "a cancel"} after an update with ${label}`, async () => {
     const h = rig({ waitForToolIdentity: true, reuseAfterCancel: false });
     const { peer: p, reply } = await begin(h);
     p.update("one", undefined);
     reply.abort.abort();
-    p.context.onUpdate({ sessionUpdate: "tool_call_update", toolCallId: "one", ...(name === undefined ? {} : { name }),
-      ...(status === undefined ? {} : { status }) });
+    p.context.onUpdate({ sessionUpdate: "tool_call_update", toolCallId: "one", ...update });
+    assert.equal(p.operations.includes("stop"), blocked);
     p.end("cancelled");
     await tick();
     assert.deepEqual(h.reports, blocked ? ["builtin_tool_blocked"] : []);

@@ -509,8 +509,9 @@ export const createAcpConversations = <E extends string, H = never>(
     if (known !== undefined) {
       if (!omitted && !matches(known)) { violate(slot, id, update); return; }
     } else {
-      // A start or a completion shows that the call ran, so those still stop the conversation as a blocked tool.
-      if (omitted && turn.unnamedAtCancel?.has(id) && update.status !== "in_progress" && update.status !== "completed") return;
+      // After a cancel, accept only these status updates without content or output.
+      if (omitted && turn.unnamedAtCancel?.has(id) && update.content === undefined && update.rawOutput === undefined
+        && (update.status === undefined || update.status === "pending" || update.status === "failed" || update.status === "cancelled")) return;
       const pending = turn.pendingReports?.get(id);
       if (tool === undefined && policy.waitForToolIdentity === true && !hasIdentity
         && turn.started && active(slot.state) && slot.state.type !== "closing"
