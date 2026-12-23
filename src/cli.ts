@@ -36,6 +36,8 @@ import { subswitchStatePath } from "./routing/state-dir.js";
 import { resolveColorEnabled } from "./tty.js";
 import { SUBSWITCH_NAME, SUBSWITCH_VERSION } from "./version.js";
 import { clientArgumentError } from "./codex-client-removed.js";
+import { prepare as prepareCodexRepair, readDoctorState, type CodexRepairResult } from "./codex-config-repair.js";
+import { redactCredentials } from "./errors.js";
 import { routingDiscovery } from "./routing/routing-discovery.js";
 import { runAction } from "./run-action.js";
 import { publishActionControl, removeOwnActionControl } from "./routing/action-control.js";
@@ -44,7 +46,7 @@ import { runLaunchctl, spawnHandoverChild, spawnRelay } from "./relay-exec.js";
 import { createRelayHandover, handoverNow, recoverHandover, stageHandoverPublication, startRelayDrain,
   takeOverRelay } from "./relay-handover.js";
 import { checkServiceParents, installedServiceConfigPath, installService, loadServiceConfig, uninstallService, type ServiceDeps } from "./relay-service.js";
-import { createRelayLogger, truncateLaunchdStderr, writeDrainDeadlineLineSync, writeFatalLineSync, writeStopLineSync, type RelayLogMode, type RelayStopFields } from "./relay-log.js";
+import { createRelayLogger, truncateLaunchdStderr, writeCodexRepairLineSync, writeDrainDeadlineLineSync, writeFatalLineSync, writeStopLineSync, type RelayLogMode, type RelayStopFields } from "./relay-log.js";
 import { classifyRelay, createRelayNonce, ensureRelayFolder, publishRelayRecord, readHandoverRequest, readRelayRecord,
   readRelayRecordForOwner, readStopRequest, relayFolder, removeOwnRelayRecord, requestLoopbackHealth, STOP_REQUEST_MAX_AGE_MS } from "./relay-record.js";
 import { restartRelay } from "./relay-restart.js";
@@ -398,6 +400,9 @@ function serveConfigSource(managedBy: "detach" | "launchd" | undefined): ConfigR
   return { paths: resolveConfigCandidates(options).paths, load: parse => parse(options) };
 }
 
+const codexRepairInput = (port: number) => ({ port, env: process.env, home: process.env["HOME"] ?? "" });
+const repairUnavailable = [{ kind: "manual", lines: [], message: "Could not check the Codex configuration. Run subswitch doctor." }] as const;
+
 const serve = async (
   reload: PreparedConfigReload,
   verbose: boolean,
@@ -449,8 +454,11 @@ const serve = async (
   }
   const deps = depsResult.value;
   if (takeover) deps.disableCursorSweep();
+  const runRepair = await prepareCodexRepair(codexRepairInput(effectivePort)).catch(() => () => repairUnavailable);
+  let repairResults: readonly CodexRepairResult[] = [];
   let ready = false;
-  const server = createProxyServer({ ...deps, identity: { pid, nonce }, healthReady: () => ready }, deps.watchConfig(reload));
+  const server = createProxyServer({ ...deps, identity: { pid, nonce }, healthReady: () => ready,
+    codexRepairResults: () => repairResults }, deps.watchConfig(reload));
   const clock = {
     now: handoverNow,
     after(ms: number, run: () => void) {
@@ -593,7 +601,17 @@ const serve = async (
   });
   if (stop !== undefined) return;
   deps.activateOllama(published.ok);
+  if (published.ok) {
+    try { repairResults = runRepair(); }
+    catch { repairResults = repairUnavailable; }
+  }
   ready = true;
+
+  for (const result of repairResults) {
+    if (result.kind === "none") continue;
+    if (mode === "foreground") errOut(redactCredentials(`subswitch: ${result.message}`));
+    else writeCodexRepairLineSync(relayFolder(effectivePort, home), result);
+  }
 
   deps.logger.log("info", "config_loaded", {
     path: configPath,
@@ -672,6 +690,20 @@ const doctor = async (result: LoadConfigResult): Promise<void> => {
     // A provider with a block or an active redirect target can cause a nonzero exit code.
     result.configuredProviders,
   );
+  const state = await readDoctorState(codexRepairInput(result.config.port)).catch(() => undefined);
+  if (state === undefined) return;
+  const write = (text: string) => out(redactCredentials(`  Codex configuration: ${text}`));
+  if (state.invalidCodexHome) write("CODEX_HOME does not name an absolute folder without '..'.");
+  for (const entry of state.homes) {
+    switch (entry.kind) {
+      case "manual": write(entry.message); break;
+      case "other_port": write(`Line for another port in ${entry.file}: ${entry.line}`); break;
+      case "table": write(`Line in a table in ${entry.file}: ${entry.line}`); break;
+      case "copies": write(`Copy of the old file: ${entry.copies.join(", ")}`); break;
+      case "none": break;
+      default: entry satisfies never;
+    }
+  }
 };
 
 // ---------------------------------------------------------------------------

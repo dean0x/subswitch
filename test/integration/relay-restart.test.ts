@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -66,7 +66,7 @@ async function fixture(t: TestContext) {
     }
   });
   assertRelayUpstream(fake.url);
-  await writeFile(folders.configFile, JSON.stringify({ port, configVersion: 2, anthropic: { baseUrl: fake.url } }), { mode: 0o600 });
+  await writeFile(folders.configFile, JSON.stringify({ port, configVersion: 2, logLevel: "error", anthropic: { baseUrl: fake.url } }), { mode: 0o600 });
   const args = ["serve", "--port", String(port)];
   const env = { SUBSWITCH_LIMIT_RECORDING: "0" };
   const cli = cliChildCommand(folders, args);
@@ -118,6 +118,11 @@ async function fixture(t: TestContext) {
 
 test("TP-160: the real restart hands over the listener without a refused connection or a cut stream", async (t) => {
   const f = await fixture(t);
+  const codexHome = join(f.folders.home, ".codex");
+  const codexFile = join(codexHome, "config.toml");
+  const oldLine = `openai_base_url = "http://127.0.0.1:${f.port}/codex/backend-api/codex"\n`;
+  await mkdir(codexHome, { mode: 0o700 });
+  await writeFile(codexFile, oldLine, { mode: 0o600 });
   // Keep the old process alive until it reaps the replacement, also on test failure.
   const streamDeadline = AbortSignal.timeout(2 * budgetMs);
   const gate = await get(f.port, "/gate", streamDeadline);
@@ -173,7 +178,13 @@ test("TP-160: the real restart hands over the listener without a refused connect
     for (const name of ["relay.log", "boot.log"]) {
       const log = await readFile(join(relayFolder(f.port, f.folders.home), name), "utf8");
       assert.equal(log.includes(control.value.capability), false, `unexpected action value in ${name}`);
+      assert.doesNotMatch(log, /Copy of the old file:/);
+      const events = log.split("\n").filter(line => line.includes("event=codex_config_changed"));
+      assert.equal(events.length, name === "relay.log" ? 1 : 0);
     }
+    assert.equal(result.stderr, "");
+    assert.equal(await readFile(codexFile, "utf8"), "");
+    assert.equal(await readFile(`${codexFile}.subswitch-backup-1`, "utf8"), oldLine);
     f.stopNext();
     assert.deepEqual(await bounded(f.reaped, "the old relay did not reap the replacement"), { code: 0, signal: null });
     (await bounded(f.finishGate, "upstream did not start the drain gate"))();

@@ -104,6 +104,7 @@ import type { PreparedConfigReload } from "./config-reload.js";
 import { systemClock, type RoutingClock } from "./routing/clock.js";
 import { notOptedInHandler, removedRouteHandler, replyOllamaRuleOff } from "./provider-opt-in.js";
 import { codexRemovalBody, isRemovedCodexPath, rejectCodexUpgrade } from "./codex-client-removed.js";
+import type { CodexRepairResult } from "./codex-config-repair.js";
 import { claudeResolver } from "./claude-models.js";
 import { SharedRouting } from "./routing/shared-routing.js";
 import { QuotaStore, type Readiness } from "./routing/quota-store.js";
@@ -119,6 +120,7 @@ interface ServerStaticDeps {
   readonly identity?: { readonly pid: number; readonly nonce: string };
   /** Do not acknowledge a relay until its startup files and signal handlers are ready. */
   readonly healthReady?: () => boolean;
+  readonly codexRepairResults?: () => readonly CodexRepairResult[];
   /** Privileged default leg — handles everything that is not POST /v1/messages*. */
   readonly forwardAnthropic: AnthropicForwarder;
   /** Record the TCP port before any request can start Cursor workspace recovery. */
@@ -1575,7 +1577,7 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
       if (isRemovedCodex) {
         route = "codex_removed";
         res.writeHead(400, synthesizedHeaders());
-        res.end(codexRemovalBody());
+        res.end(codexRemovalBody(deps.codexRepairResults?.()));
         drainRejectedUpload(req);
         return;
       }
@@ -1948,7 +1950,7 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
       return;
     }
     if (isRemovedCodex) {
-      rejectCodexUpgrade(req, socket, 426, codexRemovalBody());
+      rejectCodexUpgrade(req, socket, 426, codexRemovalBody(deps.codexRepairResults?.()));
       return;
     }
     rejectCodexUpgrade(req, socket, 404, toAnthropicErrorBody("not_found_error", "unknown upgrade path"));

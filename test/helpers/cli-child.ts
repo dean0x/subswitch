@@ -154,7 +154,9 @@ export const cliChildCommand = (
     args: [...program, ...cliArgs],
     cwd,
     env: {
-      PATH: process.env["PATH"], TMPDIR: process.env["TMPDIR"], ...extra, SUBSWITCH_CONFIG: config,
+      PATH: process.env["PATH"], TMPDIR: process.env["TMPDIR"],
+      CODEX_HOME: join(folders.home, ".codex"), XDG_STATE_HOME: join(folders.home, "xdg-state"),
+      XDG_DATA_HOME: join(folders.home, "xdg-data"), ...extra, SUBSWITCH_CONFIG: config,
       HOME: folders.home, XDG_CONFIG_HOME: folders.configHome, XDG_CACHE_HOME: folders.cacheHome,
       SUBSWITCH_TEST_EXEC_LOG: folders.execLog, ...allow, ...watch,
       ...(options.offlineDarwin === true ? { SUBSWITCH_TEST_OFFLINE_DARWIN: "1" } : {}),

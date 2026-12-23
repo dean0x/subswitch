@@ -1,5 +1,6 @@
 import { ServerResponse, type IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
+import type { CodexRepairResult } from "./codex-config-repair.js";
 import { openaiErrorBody, SYNTHESIZED_HEADER, SYNTHESIZED_MARKER } from "./errors.js";
 
 export function isRemovedCodexPath(path: string): boolean {
@@ -7,9 +8,13 @@ export function isRemovedCodexPath(path: string): boolean {
   return pathname === "/codex" || (pathname?.startsWith("/codex/") ?? false);
 }
 
-export function codexRemovalBody(): string {
+export function codexRemovalBody(results: readonly CodexRepairResult[] = []): string {
+  const manual = results.find(result => result.kind === "manual");
+  const [line] = manual?.lines ?? [];
+  const advice = manual?.file && manual.lines.length === 1 && line
+    ? `remove this line from ${manual.file}: ${line}` : "run: subswitch doctor.";
   return openaiErrorBody(
-    "Subswitch no longer gives Claude models to the Codex CLI. Restart Codex. If this message comes again, run: subswitch doctor.",
+    `Subswitch no longer gives Claude models to the Codex CLI. Restart Codex. If this message comes again, ${advice}`,
     "subswitch_codex_client_removed",
   );
 }

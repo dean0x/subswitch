@@ -1,4 +1,6 @@
 import { fstatSync, ftruncateSync } from "node:fs";
+import type { CodexRepairResult } from "./codex-config-repair.js";
+import { redactCredentials } from "./errors.js";
 import { createConsoleLogger, renderLogLine, type LogFields, type Logger, type LogLevel } from "./logger.js";
 import { appendPrivateLineSync, appendRotatingPrivateFile, type PrivateFileRotation } from "./private-file.js";
 
@@ -165,6 +167,18 @@ export function writeStopLineSync(directory: string | undefined, fields: RelaySt
 export function writeDrainDeadlineLineSync(directory: string, count: number): void {
   const line = isoLine(`${renderLogLine("warn", "drain_deadline")} count=${count}`);
   appendPrivateLineSync({ ...RELAY_LOG, directory }, line);
+}
+
+export function writeCodexRepairLineSync(directory: string, result: Exclude<CodexRepairResult, { kind: "none" }>): void {
+  if (result.kind === "manual") {
+    const fields = result.file === undefined ? undefined : { path: redactCredentials(result.file) };
+    appendPrivateLineSync({ ...RELAY_LOG, directory }, isoLine(renderLogLine("warn", "codex_config_manual", fields)));
+    return;
+  }
+  const line = renderLogLine("info", "codex_config_changed", {
+    path: redactCredentials(result.file), ...(result.earlier === "refused" ? { eventType: result.key } : {}),
+  });
+  appendPrivateLineSync({ ...RELAY_LOG, directory }, isoLine(`${line} copyNumber=${result.copyNumber}`));
 }
 
 export function writeFatalLineSync(directory: string, pid: number): void {
