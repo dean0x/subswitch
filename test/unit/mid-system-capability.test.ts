@@ -162,7 +162,7 @@ test("refuses a change of owner for recorded thinking and keeps history for the 
 
 async function serialized(error: RoutingError, committed = false) {
   const server = createServer((req, res) => {
-    if (!committed) writeRoutingError(res, "messages", error, noopLogger, systemClock);
+    if (!committed) writeRoutingError(res, error, noopLogger, systemClock);
     else void writeRoutedHttp({
       context: () => undefined,
       async *events() { yield { type: "message_start", message: {} }; throw error; },

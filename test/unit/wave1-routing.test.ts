@@ -1041,39 +1041,6 @@ describe("quota recovery and action affinity (synthetic)", () => {
     assert.equal(fetchImpl.mock.callCount(), 0);
   });
 
-  it("requires action identity, while warmup consumes no credential or quota", async () => {
-    let calls = 0;
-    const router = new SharedRouting(
-      full(),
-      noopLogger,
-      undefined,
-      async () => {
-        calls++;
-        throw new Error();
-      });
-    const warmup = await collect(
-      router.events(
-        { model: "work", generate: false },
-        "codex",
-        "work",
-        new AbortController().signal,
-      ),
-    );
-    assert.equal(warmup.length, 2);
-    assert.equal(calls, 0);
-    await assert.rejects(
-      collect(
-        router.events(
-          { model: "work" },
-          "codex",
-          "work",
-          new AbortController().signal,
-        ),
-      ),
-      /profile_credentials_missing|action_identity_required/,
-    );
-    router.close();
-  });
   it("stops on a committed quota failure and never starts another attempt", async () => {
     let attempts = 0;
     const router = new SharedRouting(

@@ -166,19 +166,9 @@ export const toAnthropicErrorSse = (type: AnthropicErrorType, message: string): 
   `event: error\ndata: ${toAnthropicErrorBody(type, message)}\n\n`;
 
 /** OpenAI ingress shares the render-time redaction boundary with Anthropic ingress. */
-export const openaiError = (message: string, code = "subswitch_upstream_error") => ({
+const openaiError = (message: string, code = "subswitch_upstream_error") => ({
   type: "api_error", param: null, code: redactCredentials(code), message: redactCredentials(message),
 });
 
 export const openaiErrorBody = (message: string, code = "subswitch_upstream_error"): string =>
   JSON.stringify({ error: openaiError(message, code) });
-
-export const openaiFailureEvent = (
-  message: string, code: string, stream: { id: string; model: string; sequence: number },
-) => ({
-  type: "response.failed", sequence_number: stream.sequence + 1,
-  response: {
-    id: stream.id, object: "response", model: stream.model, created_at: Math.floor(Date.now() / 1000),
-    status: "failed", output: [], error: openaiError(message, code),
-  },
-});

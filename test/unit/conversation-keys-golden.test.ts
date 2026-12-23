@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { noopLogger } from "../../src/logger.js";
-import { ContinuationStore } from "../../src/routing/continuation-store.js";
 import { ProfileAuth, type BoundCredential } from "../../src/routing/profile-auth.js";
 import { RequestHistory } from "../../src/routing/request-history.js";
 import { RoutedAttempts } from "../../src/routing/routed-attempt.js";
@@ -16,7 +15,7 @@ const target = { profile: "fixture-profile", model: "gpt-5.6-sol", effort: "high
 const body = { model: "fixture-route", messages: [{ role: "user", content: "Fixture first turn." }] };
 
 it("G8 pins the conversation key, owner key and outgoing session ID for fixed inputs", async t => {
-  const history = new RequestHistory(new ContinuationStore());
+  const history = new RequestHistory();
   const { conversation, full } = history.resolve(body, "claude-code", body.model, "messages");
   const auth = new ProfileAuth({ [target.profile]: profile }, noopLogger);
   // Use a fixed credential generation without access to a sign-in file.

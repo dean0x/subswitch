@@ -5,19 +5,11 @@ import { describe, it } from "node:test";
 import { ClaudeCache } from "../../src/claude-cache.js";
 import { loadConfig } from "../../src/config.js";
 import { noopLogger } from "../../src/logger.js";
-import { ContinuationStore, type Continuation } from "../../src/routing/continuation-store.js";
 import { StagedCache } from "../../src/routing/replay-cache.js";
 import { SharedRouting } from "../../src/routing/shared-routing.js";
 import { RoutingError, type Item } from "../../src/routing/routing-types.js";
 
 const emptySnapshot = { request: {}, input: [] };
-
-const state: Continuation = {
-  conversation: "conversation", route: "work", request: { input: "question" },
-  output: [], owner: "owner", protocol: "responses", scope: "single-target",
-};
-const lost = (error: unknown) => error instanceof RoutingError &&
-  error.code === "continuation_state_lost" && error.status === 409;
 
 function router(fetchImpl: typeof fetch, nativeMessages = false): SharedRouting {
   const loaded = loadConfig({ configPath: "/synthetic/config.json", env: {}, readFile: () => JSON.stringify({
@@ -41,78 +33,7 @@ async function collect(events: AsyncIterable<Item>): Promise<Item[]> {
   return values;
 }
 
-describe("routed continuation lifetime", () => {
-  it("reclaims completed LRU entries and reports lost state for an evicted response", () => {
-    const store = new ContinuationStore({ maxEntries: 2, maxBytes: 4096 });
-    const oldest = store.put(state), recent = store.put(state);
-    assert.deepEqual(store.get(oldest, undefined, "work", "responses"), state);
-    const next = store.put(state);
-    assert.throws(() => store.get(recent, undefined, "work", "responses"), lost);
-    assert.throws(() => store.route(recent), lost);
-    assert.deepEqual(store.get(next, undefined, "work", "responses"), state);
-    assert.deepEqual(store.get(oldest, undefined, "work", "responses"), state);
-  });
-
-  it("reclaims byte capacity without altering an active history copy", () => {
-    const bytes = Buffer.byteLength(JSON.stringify(state));
-    const store = new ContinuationStore({ maxEntries: 10, maxBytes: bytes * 2 - 1 });
-    const prior = store.put(state);
-    const active = store.get(prior, undefined, "work", "responses");
-    const next = store.put({ ...state, output: [{ type: "message" }] });
-    assert.throws(() => store.get(prior, undefined, "work", "responses"), lost);
-    assert.deepEqual(active, state);
-    assert.equal(store.route(next), "work");
-  });
-
-  it("does not evict history for an abandoned publication or an oversized response", () => {
-    const store = new ContinuationStore({ maxEntries: 1, maxBytes: 512 });
-    const prior = store.put(state);
-    store.preparePut(state, "unpublished");
-    assert.throws(() => store.preparePut({ ...state, output: [{ text: "x".repeat(512) }] }, "large"),
-      (error: unknown) => error instanceof RoutingError && error.code === "continuation_too_large" && error.status === 413);
-    assert.deepEqual(store.get(prior, undefined, "work", "responses"), state);
-    assert.throws(() => store.get("unpublished", undefined, "work", "responses"), lost);
-  });
-
-  it("checks known continuation bytes before provider inference", async () => {
-    let calls = 0;
-    const routing = router(async () => { calls++; throw new Error("provider must not run"); });
-    try {
-      const body = { model: "work", input: "x".repeat(32 * 1024 * 1024 - 160), stream: false };
-      assert(Buffer.byteLength(JSON.stringify(body)) < 32 * 1024 * 1024);
-      await assert.rejects(collect(routing.events(body, "codex", "work", new AbortController().signal)),
-        (error: unknown) => error instanceof RoutingError && error.code === "continuation_too_large" && error.status === 413);
-      assert.equal(calls, 0);
-    } finally { routing.close(); }
-  });
-});
-
 describe("routed replay lifetime", () => {
-  it("finishes new inference after both process-wide stores reach their entry limits", async () => {
-    let calls = 0;
-    const routing = router(async () => {
-      const output = Array.from({ length: calls++ === 0 ? 2048 : 1 }, (_, index) => ({
-        type: "reasoning", encrypted_content: `${calls}:${index}`, summary: [],
-      }));
-      return new Response([
-        { type: "response.created", response: { id: "upstream", status: "in_progress", output: [] } },
-        { type: "response.completed", response: { id: "upstream", status: "completed", output } },
-      ].map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""),
-      { headers: { "content-type": "text/event-stream" } });
-    });
-    const oldest = routing.continuations.put(state);
-    for (let index = 1; index < 2048; index++) routing.continuations.put(state);
-    try {
-      for (let index = 0; index < 2; index++) {
-        const events = await collect(routing.events({ model: "work", input: "question", stream: false },
-          "codex", "work", new AbortController().signal));
-        assert.equal(events.at(-1)?.type, "response.completed");
-      }
-      assert.equal(calls, 2);
-      assert.throws(() => routing.continuations.route(oldest), lost);
-    } finally { routing.close(); }
-  });
-
   it("replays encrypted reasoning with a tool result at capacity and withholds the next tool if publication fails", async () => {
     const toolName = "read";
     const tool = (turn: number) => ({

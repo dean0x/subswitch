@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { claudeFailure, ReverseContractError } from "../../src/claude-errors.js";
 import { ClaudeCache } from "../../src/claude-cache.js";
 import { replayIdentity } from "../../src/claude-state.js";
-import { openaiErrorBody, openaiFailureEvent } from "../../src/errors.js";
+import { openaiErrorBody } from "../../src/errors.js";
 import { claudeResolver, augmentCodexModels } from "../../src/claude-models.js";
 
 describe("reverse ingress review controls", () => {
@@ -18,9 +18,8 @@ describe("reverse ingress review controls", () => {
 
   it("redacts error messages at every OpenAI render boundary", () => {
     const secret = "Bearer this-is-a-private-token";
-    for (const wire of [openaiErrorBody(secret), JSON.stringify(openaiFailureEvent(secret, "fixture", { id: "r", model: "m", sequence: 1 }))]) {
-      assert.ok(!wire.includes("this-is-a-private-token")); assert.match(wire, /redacted/);
-    }
+    const wire = openaiErrorBody(secret);
+    assert.ok(!wire.includes("this-is-a-private-token")); assert.match(wire, /redacted/);
   });
 
   it("shares one strict cache budget across Unicode snapshots, replay, and adaptation", () => {

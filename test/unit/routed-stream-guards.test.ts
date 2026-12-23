@@ -4,13 +4,12 @@ import { setTimeout as delay } from "node:timers/promises";
 import { ClaudeCache } from "../../src/claude-cache.js";
 import { loadConfig } from "../../src/config.js";
 import { noopLogger } from "../../src/logger.js";
-import { RoutingError, type AccessProfile, type Item, type OriginatingClient } from "../../src/routing/routing-types.js";
+import { type AccessProfile, type Item, type OriginatingClient } from "../../src/routing/routing-types.js";
 import { SharedRouting } from "../../src/routing/shared-routing.js";
 import { nativeCredential } from "../fixtures/native-profile.js";
 
 const codexModel = "gpt-6.2-sol";
 const claudeModel = "claude-sonnet-5";
-const responsesRequest = { model: "work", input: "synthetic", stream: true };
 const messagesRequest = {
   model: "work", max_tokens: 64, stream: true,
   messages: [{ role: "user", content: "synthetic" }],
@@ -109,34 +108,28 @@ const tool = {
   arguments: '{"path":"fixture.txt"}', status: "completed",
 };
 
-// src/routing/shared-routing.ts:398-414 — preflight continuation before the replay commit.
 for (const stream of [true, false]) {
-  it(`withholds tool events and replay state if continuation preflight fails (stream=${stream})`, async t => {
+  it(`withholds tool events and replay state if replay commit fails (stream=${stream})`, async t => {
     const router = routeFixture(t, async () => new Response(sseData([
       opening,
-      { type: "response.function_call_arguments.done", item_id: tool.id, output_index: 0, arguments: tool.arguments },
+      { type: "response.output_item.added", output_index: 0, item: tool },
+      { type: "response.function_call_arguments.delta", item_id: tool.id, output_index: 0, delta: tool.arguments },
       { type: "response.output_item.done", output_index: 0, item: tool },
       terminal([tool]),
     ]), { headers: sseHeaders }));
-    const cache = new ClaudeCache();
+    const cache = new ClaudeCache({ maxEntries: 1, maxBytes: 4096 }, true);
     const existing = { request: {}, input: [] };
     cache.put("snapshot", "existing", existing);
+    const bytes = cache.byteSize;
     Object.defineProperty(router.attempts, "replay", { value: cache });
-    const writes = t.mock.method(cache, "putBatch");
-    const prepare = router.continuations.preparePut.bind(router.continuations);
-    const preflight = t.mock.method(router.continuations, "preparePut", (...args: Parameters<typeof prepare>) => {
-      if (args[0].output.length > 0) throw new RoutingError("continuation_store_full", 503);
-      return prepare(...args);
-    });
     const seen: unknown[] = [];
 
-    await assert.rejects(recordTypes(routedEvents(router, "codex", { ...responsesRequest, stream }), seen),
+    await assert.rejects(recordTypes(routedEvents(router, "claude-code", { ...messagesRequest, stream }), seen),
       { code: "continuation_store_full", status: 503 });
 
-    assert.deepEqual(preflight.mock.calls.map(({ arguments: [state] }) => state.output), [[], [tool]]);
-    assert.deepEqual(seen, stream ? ["response.created"] : []);
-    assert.equal(writes.mock.callCount(), 0);
+    assert.deepEqual(seen, stream ? ["message_start", "content_block_start", "content_block_delta"] : []);
     assert.equal(cache.size, 1);
+    assert.equal(cache.byteSize, bytes);
     assert.deepEqual(cache.get("snapshot", "existing"), existing);
   });
 }
