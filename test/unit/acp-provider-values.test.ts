@@ -42,6 +42,8 @@ it("admits only an offered tool while the agy call window is open", async () => 
   await tick();
   assert.deepEqual(early, [false, false]);
   assert.deepEqual(admitted(), [true, false]);
+  assert.equal(context?.agentBudget?.(), undefined);
+  assert.equal(context?.currentTurn()?.callBudget, undefined);
   finish();
   await tick();
   assert.deepEqual(ends, ["end_turn"]);

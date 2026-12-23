@@ -34,7 +34,7 @@ export const fixture = (t: TestContext, { profile = sample, afterNew, peerErrorA
   profile?: AcpProfile<"sample_error">;
   afterNew?: readonly object[];
   peerErrorAt?: string;
-  hooks?: Partial<Pick<AcpClientDeps<"sample_error">, "admitPermission" | "onPermissionRejected" | "onFact">>;
+  hooks?: Partial<Pick<AcpClientDeps<"sample_error">, "admitPermission" | "onPermissionRejected" | "onFact" | "agentBudget">>;
   models?: readonly string[];
 } = {}) => {
   const stdin = new PassThrough();

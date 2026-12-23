@@ -27,6 +27,7 @@ export interface AcpBridgeCall {
 
 /** The owner returns the same turn object from setup to the end of one ACP prompt. */
 export interface AcpBridgeTurn<E extends string = never> {
+  readonly callBudget?: { bridgeCalls: number };
   readonly tools: readonly McpTool[];
   readonly callWindow: () => "not_started" | "open" | "closed";
   readonly hold: (call: AcpBridgeCall) => Result<void, E | AcpBridgeError>;
@@ -143,12 +144,14 @@ const hold = async <E extends string>(binding: Binding<E>, id: RpcId, params: un
     binding.turn = turn;
     binding.reserved.clear();
   }
-  if (binding.held.size >= binding.owner.maxHeldCalls || binding.reserved.size >= binding.owner.maxTurnCalls) {
+  const budget = turn.callBudget;
+  if (binding.held.size >= binding.owner.maxHeldCalls || (budget?.bridgeCalls ?? binding.reserved.size) >= binding.owner.maxTurnCalls) {
     decline();
     turn.fail("too_many_tool_calls");
     return;
   }
   binding.reserved.add(id);
+  if (budget !== undefined) budget.bridgeCalls++;
   const result = await new Promise<McpToolResult | undefined>((resolve) => {
     const finish = (result?: McpToolResult): boolean => {
       if (binding.held.get(id) !== post) return false;

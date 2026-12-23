@@ -1,5 +1,5 @@
 import { ACP_FIXED_LIMITS } from "./acp-limits.js";
-import type { AcpClientError, AcpPeerError, AcpPermissionDecision, AcpProfile, AcpRequestKind } from "./acp-profile.js";
+import type { AcpAgentBudget, AcpClientError, AcpPeerError, AcpPermissionDecision, AcpProfile, AcpRequestKind } from "./acp-profile.js";
 import { isBridgeName, isRpcId, parseRpc, rpcError, rpcResult, type McpHttpServer, type RpcId } from "./acp-rpc.js";
 import type { CliProcess } from "./cli-process.js";
 import { object, type ObjectValue } from "./plain-object.js";
@@ -35,6 +35,7 @@ export interface AcpClientDeps<E extends string = never> {
   readonly bridgeName: string;
   readonly admitPrompt?: () => boolean;
   /** Return only the tools of the current open request. */
+  readonly agentBudget?: () => AcpAgentBudget | undefined;
   readonly tools: () => ReadonlySet<string> | undefined;
   readonly admitPermission?: (tool: string, callId: string | undefined) => AcpPermissionDecision;
   readonly onUpdate: (update: ObjectValue) => void;
@@ -114,6 +115,7 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
   const line = Buffer.alloc(ACP_FIXED_LIMITS.maxAcpLineBytes);
   let lineLength = 0;
   let total = 0;
+  let charged: AcpAgentBudget | undefined;
   let nextId = 0;
   let started = false;
   let prompting = false;
@@ -214,8 +216,14 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
   };
   child.stdout.on("data", (chunk: unknown) => {
     if (failed !== undefined) return;
-    if (!Buffer.isBuffer(chunk) || chunk.length > profile.maxTurnBytes - total) { fail("acp_protocol"); return; }
+    const budget = deps.agentBudget?.();
+    const prefix = budget !== undefined && budget !== charged ? lineLength : 0;
+    if (!Buffer.isBuffer(chunk) || chunk.length > profile.maxTurnBytes - (budget?.agentBytes ?? total) - prefix) {
+      fail("acp_protocol"); return;
+    }
     total += chunk.length;
+    if (budget !== undefined) budget.agentBytes += chunk.length + prefix;
+    charged = budget;
     for (let start = 0; start < chunk.length && failed === undefined;) {
       const newline = chunk.indexOf(0x0a, start);
       const end = newline === -1 ? chunk.length : newline;
@@ -302,6 +310,9 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
       if (sessionId === undefined || !ready) return err("acp_protocol");
       if (prompting) return err("conversation_busy");
       total = lineLength;
+      const budget = deps.agentBudget?.();
+      if (budget !== undefined && budget !== charged) budget.agentBytes += lineLength;
+      charged = budget;
       prompting = true;
       cancelSent = false;
       try {

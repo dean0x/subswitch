@@ -152,3 +152,24 @@ it("rejects a late permission before it reports the reason to the conversation",
   f.finish();
   assert.ok((await turn).ok);
 });
+
+it("charges the inherited agent bytes during the replacement start", async (t) => {
+  const budget = { agentBytes: 980 };
+  const f = fixture(t, { profile: { ...sample, maxTurnBytes: 1_000 }, hooks: { agentBudget: () => budget } });
+  assert.deepEqual(await f.open(), err("acp_protocol"));
+  assert.equal(f.stopped(), true);
+});
+
+it("charges the inherited agent bytes on later prompt frames", async (t) => {
+  let budget: { agentBytes: number } | undefined;
+  const f = fixture(t, { profile: { ...sample, maxTurnBytes: 1_000 }, hooks: { agentBudget: () => budget } });
+  assert.ok((await f.open()).ok);
+  budget = { agentBytes: 100 };
+  const turn = f.prompt();
+  f.send(update("usage_update", { pad: "x".repeat(700) }));
+  assert.equal(f.updates.length, 1);
+  assert.ok(budget.agentBytes > 800);
+  f.send(update("usage_update"));
+  assert.equal(f.stopped(), true);
+  assert.deepEqual(await turn, err("acp_protocol"));
+});
