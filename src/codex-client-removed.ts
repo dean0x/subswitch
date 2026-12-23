@@ -10,9 +10,11 @@ export function isRemovedCodexPath(path: string): boolean {
 
 export function codexRemovalBody(results: readonly CodexRepairResult[] = []): string {
   const manual = results.find(result => result.kind === "manual");
-  const [line] = manual?.lines ?? [];
-  const advice = manual?.file && manual.lines.length === 1 && line
-    ? `remove this line from ${manual.file}: ${line}` : "run: subswitch doctor.";
+  let advice = "run: subswitch doctor.";
+  if (manual?.file && manual.lines.length === 1) advice = `remove this line from ${manual.file}: ${manual.lines[0]}`;
+  if (manual?.file && manual.lines.length === 2) {
+    advice = `check ${manual.file}. If either of these lines sets the top-level address, remove it: ${manual.lines.join(" or ")}`;
+  }
   return openaiErrorBody(
     `Subswitch no longer gives Claude models to the Codex CLI. Restart Codex. If this message comes again, ${advice}`,
     "subswitch_codex_client_removed",
@@ -34,9 +36,9 @@ export function rejectCodexUpgrade(req: IncomingMessage, socket: Duplex, status:
   response.end(body);
 }
 
-export function clientArgumentError(client: string | undefined): string | undefined {
-  if (client === "codex" || client === "all" || client === "both") {
+export function clientArgumentError(clients: readonly string[] = []): string | undefined {
+  if (clients.some(client => client === "codex" || client === "all" || client === "both")) {
     return "Subswitch no longer gives Claude models to the Codex CLI. Use --client claude-code, or omit --client.";
   }
-  if (client !== undefined && client !== "claude-code") return "client must be claude-code";
+  if (clients.some(client => client !== "claude-code")) return "client must be claude-code";
 }

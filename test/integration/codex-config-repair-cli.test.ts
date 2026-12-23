@@ -81,6 +81,29 @@ it("keeps a real read-only file, gives exact advice, and stops with code zero", 
   assert.deepEqual(await relay.exited, [0, null]);
 });
 
+it("names both possible lines in the local reply if the config does not parse", posix, async t => {
+  const relay = await startRelayChild({
+    env: { NO_COLOR: "1", SUBSWITCH_LIMIT_RECORDING: "0" },
+    prepare: async (folders, port) => {
+      const file = await seed(folders, port);
+      await writeFile(file, `${lineFor(port)}\n${untouched}[invalid\n`);
+    },
+  });
+  t.after(relay.cleanup);
+  await relay.waitFor("subswitch ready");
+  const file = configFile(relay.folders);
+  assert.equal(await readFile(file, "utf8"), `${lineFor(relay.port)}\n${untouched}[invalid\n`);
+  for (const upgrade of [false, true]) {
+    const [status, body] = await reply(relay.port, upgrade);
+    assert.equal(status, upgrade ? 426 : 400);
+    const message: string = JSON.parse(body).error.message;
+    assert.ok(message.includes(file));
+    assert.ok(message.includes(lineFor(relay.port)));
+    assert.ok(message.includes(`openai_base_url = "http://127.0.0.1:${relay.port}/codex/backend-api/codex"`));
+    noPrivateContent(body);
+  }
+});
+
 it("does not show a path with a control character in stderr or in the local reply", posix, async t => {
   const badName = "unprintable\nfixture";
   const relay = await startRelayChild({

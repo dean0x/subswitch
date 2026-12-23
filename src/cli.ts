@@ -197,7 +197,8 @@ const parseCliArgs = (argv: string[]): { ok: true; value: CliCommand } | { ok: f
   try {
     if (argv[0] === "run-action") {
       const boundary = argv.indexOf("--");
-      const { values } = parseArgs({ args: argv.slice(1, boundary < 0 ? argv.length : boundary), options: { client: { type: "string" }, conversation: { type: "string" } }, strict: true });
+      const { values } = parseArgs({ args: argv.slice(1, boundary < 0 ? argv.length : boundary),
+        options: { client: { type: "string", multiple: true }, conversation: { type: "string" } }, strict: true });
       const clientError = clientArgumentError(values.client);
       if (clientError) return { ok: false, error: { message: clientError } };
       if (boundary < 0 || !argv[boundary + 1]) return { ok: false, error: { message: "run-action requires -- <native command>" } };
@@ -221,7 +222,7 @@ const parseCliArgs = (argv: string[]): { ok: true; value: CliCommand } | { ok: f
         "settings-target": { type: "string" },
         // models flags
         json:              { type: "boolean" },
-        client:            { type: "string" },
+        client:            { type: "string", multiple: true },
         "schema-version":  { type: "string" },
         by:                { type: "string" },
         config:            { type: "string" },

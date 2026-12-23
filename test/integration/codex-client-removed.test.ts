@@ -49,14 +49,15 @@ for (const [command, ...flags] of commands) {
     await writeFile(folders.execLog, "");
     const before = await snapshot(folders.home, folders.execLog);
     const native = command === "run-action" ? ["--", process.execPath, "--version"] : [];
-    for (const value of ["codex", "all", "both", "invalid-client"]) {
-      const args = [command, ...flags, "--client", value, ...native];
+    const cases = [["codex"], ["all"], ["both"], ["invalid-client"], ["codex", "--client=claude-code"]] as const;
+    for (const [value, ...extra] of cases) {
+      const args = [command, ...flags, "--client", value, ...extra, ...native];
       const result = await runCliChild(folders, args, { env: { ...env, SUBSWITCH_TEST_RECORD_NETWORK: "deny" } });
       const stderr = value === "invalid-client" ? "subswitch: client must be claude-code\n" : removal;
       assert.deepEqual(result, { code: 1, stdout: "", stderr }, `client ${value}`);
       assert.deepEqual(await snapshot(folders.home, folders.execLog), before, `client ${value} changed the home`);
     }
-    assert.deepEqual(await readExecLog(folders), Array.from({ length: 4 }, () => "preload"));
+    assert.deepEqual(await readExecLog(folders), Array.from({ length: cases.length }, () => "preload"));
   });
 }
 
