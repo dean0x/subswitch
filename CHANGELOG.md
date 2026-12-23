@@ -65,7 +65,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A turn with parallel tools on the Cursor route continues when the tool results come in a different order than the calls.
   Before, the relay stopped the turn with HTTP 400. Cursor gets the results in the order of its calls.
 - The Codex route sends inline pictures from messages and tool results to OpenAI.
+  This includes pictures from earlier Claude turns, also after a redirect to Codex or a fallback to Codex.
   It gives a short reason for each picture or document it cannot send. Its token estimate excludes base64 data and adds a fixed cost per picture.
+  The default request body limit is 32 MiB. Each picture data URL can have at most 20,971,520 characters.
+  More than 1,500 replaced blocks in one request cause HTTP 400.
+  If the same picture fails on each turn, remove it from the request history or switch routes.
+  Go back to a turn before the picture, use `/clear`, or use a Claude model.
   See [Pictures on the Codex route](README.md#pictures-on-the-codex-route) for limits and recovery.
 - The Together route uses a short text for a picture in a tool result or a picture with an invalid source.
 

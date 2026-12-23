@@ -101,7 +101,9 @@ it("lists the picture changes and redirect result under Unreleased Fixed", () =>
   const unreleased = changelog.split("\n## [Unreleased]\n")[1]?.split("\n## ")[0] ?? "";
   const fixed = changelogCategory(unreleased, "Fixed");
   assert.match(fixed, /^The Codex route no longer follows a redirect answer\.$/m);
-  assert.match(fixed, /The Codex route sends inline pictures from messages and tool results to OpenAI\./);
+  const pictures = fixed.split(/^- /m).find(entry => entry.startsWith("The Codex route sends inline pictures from messages and tool results to OpenAI.")) ?? "";
+  assert.match(pictures, /pictures from earlier Claude turns.*a redirect to Codex.*a fallback to Codex/s);
+  assert.match(pictures, /32 MiB.*20,971,520 characters.*1,500 replaced blocks in one request cause HTTP 400.*turn before the picture.*`\/clear`.*use a Claude model/s);
   assert.match(fixed, /The Together route uses a short text for a picture in a tool result or a picture with an invalid source\./);
 });
 
