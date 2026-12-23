@@ -203,8 +203,10 @@ it("G6 pins the model-name request with text and tools", async t => {
   const { url, method, rawHeaders, body, headers } = upstream.requests[0]!;
   const authority = new URL(upstream.url).host;
   assert.equal(headers.host, authority);
-  check("G6-request", mask(JSON.stringify({ url, method, headers: rawHeaders, body: body.toString("utf8") }),
-    `"host","${authority}"`, '"host","<upstream>"', "loopback upstream authority"));
+  const nodeDefaults = new Set(["host", "connection", "accept-language", "sec-fetch-mode", "accept-encoding"]);
+  const goldenHeaders = rawHeaders.filter((_part, index) =>
+    !nodeDefaults.has(rawHeaders[index - index % 2]!.toLowerCase()));
+  check("G6-request", JSON.stringify({ url, method, headers: goldenHeaders, body: body.toString("utf8") }));
 });
 
 it("G7 pins accepted, refused and no-generation Messages forms", async t => {
