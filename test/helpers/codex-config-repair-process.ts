@@ -11,7 +11,7 @@ const childFile = fileURLToPath(new URL("./codex-config-repair-child.mjs", impor
 export const original = 'openai_base_url = "http://127.0.0.1:4321/codex/v1"\nmodel = "native"\n';
 export const repaired = 'model = "native"\n';
 export const backupName = (n: number) => `config.toml.subswitch-backup-${n}`;
-const limit = 96;
+const maxCasesPerSweep = 48;
 const base = fs.realpathSync(tmpdir());
 
 function scratch(t: TestContext): string {
@@ -167,7 +167,6 @@ export async function runCrashSweep(t: TestContext, part: "look" | "copy" | "pub
   const report = await normal(control);
   assertChanged(report, control, 1);
   const calls = report.recorded;
-  assert.ok(calls.length < limit, "Sweep did not fit its fixed bound");
   const firstCut = index(calls, "fchmodSync:copy") - 8;
   const secondCut = index(calls, "openSync:stage") + 7;
   const ranges = {
@@ -177,6 +176,9 @@ export async function runCrashSweep(t: TestContext, part: "look" | "copy" | "pub
   } as const;
   const [first, last, requiredRows] = ranges[part];
   assert.ok(first <= last);
+  // Folder depth affects the total call count. Bound each test file, with its extra partial write.
+  const cases = last - first + 1 + (part === "copy" ? 1 : 0);
+  assert.ok(cases <= maxCasesPerSweep, "Sweep did not fit its fixed bound");
   const stops: NonNullable<Awaited<ReturnType<typeof stopAt>>>[] = [];
   const rows = new Set<number>();
   for (let n = first; n <= last; n += 4) {

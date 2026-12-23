@@ -173,6 +173,36 @@ test("broken settings give manual advice only for the exact old line", async t =
   }
 });
 
+test("reads the selected settings file when a link precedes a parent step", async t => {
+  const f = fixture(t);
+  const selected = join(f.home, "selected");
+  const nested = join(selected, "nested");
+  fs.mkdirSync(nested, { recursive: true });
+  fs.symlinkSync(nested, join(f.home, "link"));
+  f.env["SUBSWITCH_CONFIG"] = `${f.home}/link/../settings.json`;
+  const expected = "https://api.openai.com/selected";
+  fs.writeFileSync(join(selected, "settings.json"), JSON.stringify({ codexIngress: { apiBaseUrl: expected } }));
+  fs.writeFileSync(f.settings, '{"codexIngress":{"apiBaseUrl":"https://api.openai.com/other"}}');
+  assert.equal((await f.run())[0]?.kind, "changed");
+  assert.equal(f.text(), `${line(expected)}\n${repaired}`);
+});
+
+test("keeps environment read errors out of the repair and doctor results", async t => {
+  const { readDoctorState } = await import("../../src/codex-config-repair.js");
+  const f = fixture(t);
+  for (const key of ["SUBSWITCH_CONFIG", "CODEX_HOME"]) {
+    Object.defineProperty(f.env, key, { get() { throw new Error("ENVIRONMENT_ERROR_MARKER"); } });
+  }
+  const results = await f.run();
+  const state = await readDoctorState(f.input);
+  assert.equal(results[0]?.kind, "manual");
+  assert.equal(state.homes[0]?.kind, "manual");
+  assert.ok(state.invalidCodexHome);
+  assert.ok(!JSON.stringify([results, state]).includes("ENVIRONMENT_ERROR_MARKER"));
+  assert.equal(f.text(), original);
+  assert.deepEqual(fs.readdirSync(f.folder), ["config.toml"]);
+});
+
 test("prepare reads only, and run refuses a change to its settings source", async t => {
   for (const remove of [false, true]) {
     const f = fixture(t);
@@ -244,6 +274,20 @@ test("ignores empty, relative and dot-dot home values and checks each equal home
   }
 });
 
+test("does not use the folder of an invalid credential file name", async t => {
+  const f = fixture(t, repaired);
+  const folder = join(f.home, "other");
+  const file = join(folder, "config.toml");
+  fs.mkdirSync(folder);
+  fs.writeFileSync(file, original);
+  for (const suffix of ["", ".", "..", "bad\0name"]) {
+    fs.writeFileSync(f.settings, JSON.stringify({ providers: { codex: { authFile: `${folder}/${suffix}` } } }));
+    assert.deepEqual(await f.run(), [{ kind: "none" }]);
+    assert.equal(fs.readFileSync(file, "utf8"), original);
+    assert.deepEqual(fs.readdirSync(folder), ["config.toml"]);
+  }
+});
+
 test("does not print a home with control characters or a system read error", async t => {
   const f = fixture(t);
   const unsafe = join(f.home, "bad\nPATH_MARKER");
@@ -261,6 +305,13 @@ test("does not print a home with control characters or a system read error", asy
   assert.ok(!JSON.stringify(results).includes("EISDIR"));
   assert.equal(fs.readFileSync(join(unsafe, "config.toml"), "utf8"), original);
   assert.equal(dirname(f.file), f.folder);
+  const { readDoctorState } = await import("../../src/codex-config-repair.js");
+  for (const separator of ["\u2028", "\u2029"]) {
+    f.env["CODEX_HOME"] = join(f.home, `bad${separator}PATH_MARKER`);
+    const state = await readDoctorState(f.input);
+    assert.equal(state.homes[0]?.kind, "manual");
+    assert.ok(!JSON.stringify(state).includes("PATH_MARKER"));
+  }
 });
 
 function atStageSync(t: TestContext, file: string, action: (path: string) => void) {
@@ -374,6 +425,39 @@ test("ignores a linked config without our line", async t => {
   assert.deepEqual(fs.readdirSync(f.folder), ["config.toml"]);
 });
 
+test("does not write through a folder link that replaces the sampled folder", async t => {
+  for (const when of ["before copy", "after copy open", "before stage"] as const) {
+    const f = fixture(t);
+    const old = join(f.home, "old");
+    const destination = join(f.home, "destination");
+    fs.mkdirSync(destination);
+    const swap = () => {
+      fs.renameSync(f.folder, old);
+      fs.symlinkSync(destination, f.folder);
+    };
+    const open = fs.openSync;
+    const sync = fs.fsyncSync;
+    const opens = t.mock.method(fs, "openSync", (...args: Parameters<typeof fs.openSync>) => {
+      if (when === "before copy" && args[0] === f.backup(5)) swap();
+      const fd = open(...args);
+      if (when === "after copy open" && args[0] === f.backup()) swap();
+      return fd;
+    });
+    const syncs = t.mock.method(fs, "fsyncSync", (fd: number) => {
+      sync(fd);
+      if (when === "before stage" && fs.fstatSync(fd).isDirectory()) swap();
+    });
+    syncBuiltinESMExports();
+    try { assert.equal((await f.run())[0]?.kind, "manual", when); }
+    finally { opens.mock.restore(); syncs.mock.restore(); syncBuiltinESMExports(); }
+    assert.equal(fs.readFileSync(join(old, "config.toml"), "utf8"), original);
+    assert.deepEqual(fs.readdirSync(destination), []);
+    const copy = join(old, "config.toml.subswitch-backup-1");
+    if (when === "before stage") assert.equal(fs.readFileSync(copy, "utf8"), original);
+    else if (fs.existsSync(copy)) assert.equal(fs.statSync(copy).size, 0);
+  }
+});
+
 test("refuses changes to the original file or folder at the last check", async t => {
   const cases: readonly [string, (f: ReturnType<typeof fixture>) => void, string][] = [
     ["same size content", f => fs.writeFileSync(f.file, original.replace("native", "edited")), original.replace("native", "edited")],
@@ -456,6 +540,20 @@ test("refuses a valid edit if its other declarations are different", async t => 
   assert.ok(altered);
   assert.equal(f.text(), original);
   assert.deepEqual(fs.readdirSync(f.folder), ["config.toml"]);
+});
+
+test("keeps a complete copy when the read after the write is short", async t => {
+  const f = fixture(t);
+  const read = fs.readSync;
+  const mock = t.mock.method(fs, "readSync", (fd: number, buf: Buffer, offset: number, length: number, position: number) => {
+    const copy = fs.statSync(f.backup(), { throwIfNoEntry: false });
+    return read(fd, buf, offset, copy?.ino === fs.fstatSync(fd).ino ? 1 : length, position);
+  });
+  syncBuiltinESMExports();
+  try { assert.equal((await f.run())[0]?.kind, "manual"); }
+  finally { mock.mock.restore(); syncBuiltinESMExports(); }
+  assert.equal(f.text(), original);
+  assert.equal(fs.readFileSync(f.backup(), "utf8"), original);
 });
 
 test("keeps complete copies and removes only this run's incomplete files on error", async t => {

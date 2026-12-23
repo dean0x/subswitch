@@ -3,7 +3,7 @@ import {
   closeSync, constants, fchmodSync, fchownSync, fstatSync, fsyncSync, lstatSync, openSync,
   readSync, renameSync, unlinkSync, writeSync, type Stats,
 } from "node:fs";
-import { isAbsolute, basename, dirname, join, normalize, resolve, sep } from "node:path";
+import { isAbsolute, basename, dirname, join, normalize, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { AST } from "toml-eslint-parser";
 import { isEnoent, readBoundedRegularFile } from "./bounded-file.js";
@@ -50,11 +50,11 @@ function endpoints(port: number): Endpoint[] {
 }
 
 function safePath(path: string): boolean {
-  return isAbsolute(path) && path.length <= 1000 && !/[\p{Cc}\p{Cf}\p{Cs}]/u.test(path);
+  return isAbsolute(path) && path.length <= 1000 && !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(path);
 }
 
 function expand(path: string, home: string): string {
-  return path.startsWith("~/") ? home + path.slice(1) : path;
+  return path.startsWith("~/") && absoluteName(home) ? home + path.slice(1) : path;
 }
 
 function absoluteName(path: string): boolean {
@@ -78,24 +78,31 @@ function readSettings(file: string): { readonly bytes: Buffer | undefined; reado
 
 function discover(input: CodexRepairInput) {
   const { home, env } = input;
-  const explicit = env["SUBSWITCH_CONFIG"];
-  const selection = explicit?.startsWith("~/") ? { ...env, SUBSWITCH_CONFIG: expand(explicit, home) } : env;
   let settingsFile = "";
   try {
-    const { paths: [path] } = resolveConfigCandidates({ userOnly: true, env: selection, homeDir: home });
-    settingsFile = resolve(path);
+    const explicit = env["SUBSWITCH_CONFIG"];
+    const selection = explicit === "~" || explicit?.startsWith("~/") ? { SUBSWITCH_CONFIG: join(home, explicit.slice(2)) } : env;
+    const { kind, paths: [path] } = resolveConfigCandidates({ userOnly: true, env: selection, homeDir: home });
+    // Keep the loader's path. A link before '..' can change which file the OS opens.
+    if (isAbsolute(path)) settingsFile = path;
+    else if (kind === "explicit" && selection === env) settingsFile = `${process.cwd()}${sep}${path}`;
   } catch { /* The user settings source is not available. */ }
   const settings = readSettings(settingsFile);
   const auth = own(own(own(settings?.raw, "providers"), "codex"), "authFile");
-  const envHome = expand(env["CODEX_HOME"] ?? "", home);
   const authFile = typeof auth === "string" ? expand(auth, home) : "";
-  const defaultHome = absoluteName(home) ? join(home, ".codex") : undefined;
+  let envHome: string | undefined;
+  let invalidCodexHome = false;
+  try {
+    const path = expand(env["CODEX_HOME"] ?? "", home);
+    if (absoluteName(path)) envHome = normalize(path).replace(/\/+$/, "");
+    else invalidCodexHome = path !== "";
+  } catch { invalidCodexHome = true; }
   const homes = [...new Set([
-    absoluteName(envHome) ? normalize(envHome).replace(/\/+$/, "") : undefined,
-    absoluteName(authFile) && !authFile.endsWith(sep) && basename(authFile) !== "." ? dirname(normalize(authFile)) : undefined,
-    defaultHome,
+    envHome,
+    absoluteName(authFile) && !authFile.includes("\0") && !authFile.endsWith(sep) && basename(authFile) !== "." ? dirname(normalize(authFile)) : undefined,
+    absoluteName(home) ? join(home, ".codex") : undefined,
   ].filter(path => path !== undefined))];
-  return { settingsFile, settings, homes, invalidCodexHome: envHome !== "" && !absoluteName(envHome) };
+  return { settingsFile, settings, homes, invalidCodexHome };
 }
 
 type Earlier = { readonly kind: "none" | "refused" } | { readonly kind: "restored"; readonly address: string };
@@ -229,7 +236,13 @@ function readBack(fd: number, bytes: Buffer): boolean {
   return readSync(fd, read, 0, read.length, 0) === bytes.length && bytes.equals(read.subarray(0, bytes.length));
 }
 
-function writeBytes(fd: number, bytes: Buffer): boolean {
+function safeFolder(file: string, directory: Stats): boolean {
+  return checkSetupParents(file, false) && sameFolder(dirname(file), directory);
+}
+
+function writeBytes(file: string, fd: number, directory: Stats, bytes: Buffer): boolean {
+  const opened = fstatSync(fd);
+  if (opened.nlink !== 1 || !sameInode(opened, lstatSync(file)) || !sameFolder(dirname(file), directory)) return false;
   return writeSync(fd, bytes, 0, bytes.length, 0) === bytes.length;
 }
 
@@ -238,14 +251,13 @@ function sameFolder(folder: string, directory: Stats): boolean {
   return current?.isDirectory() === true && sameInode(directory, current);
 }
 
-function discard(file: string, fd: number, directory: Stats, keepCopyOf?: Buffer): void {
+function discard(file: string, fd: number, directory: Stats, copySize?: number): void {
   try {
-    if (!checkSetupParents(file, false) || !sameFolder(dirname(file), directory)) return;
-    // Leave a complete copy even after a sync error.
-    if (keepCopyOf !== undefined && readBack(fd, keepCopyOf)) return;
+    if (!safeFolder(file, directory)) return;
     const opened = fstatSync(fd);
     const current = lstatSync(file, { throwIfNoEntry: false });
-    if (current && sameInode(opened, current)) unlinkSync(file);
+    // A short read does not prove that the copy is incomplete.
+    if (current && sameInode(opened, current) && (copySize === undefined || current.size < copySize)) unlinkSync(file);
   } catch { /* Leave the file if its identity or contents are not known. */ }
 }
 
@@ -270,6 +282,7 @@ function copyOriginal(file: string, sample: Sample, dirFd: number, directory: St
   }
   for (let number = 1; number <= copyCount; number++) {
     const path = copyPath(file, number);
+    if (!safeFolder(path, directory)) return;
     let fd: number;
     try { fd = openSync(path, createFlags, privateMode); } catch (cause) {
       if (cause instanceof Error && "code" in cause && cause.code === "EEXIST") continue;
@@ -278,7 +291,7 @@ function copyOriginal(file: string, sample: Sample, dirFd: number, directory: St
     let complete = false;
     try {
       fchmodSync(fd, privateMode);
-      if (!writeBytes(fd, sample.bytes) || !readBack(fd, sample.bytes)) return;
+      if (!writeBytes(path, fd, directory, sample.bytes) || !readBack(fd, sample.bytes)) return;
       complete = true;
       const stat = fstatSync(fd);
       if (!isCopy(stat) || !knownIdentity(stat)) return;
@@ -286,7 +299,7 @@ function copyOriginal(file: string, sample: Sample, dirFd: number, directory: St
       fsyncSync(dirFd);
       return { path, number, stat };
     } finally {
-      if (!complete) discard(path, fd, directory, sample.bytes);
+      if (!complete) discard(path, fd, directory, sample.bytes.length);
       closeSync(fd);
     }
   }
@@ -304,7 +317,7 @@ function mayReplace(file: string, source: ReturnType<typeof discover>, sample: S
   if (!sameSettings(source)) return false;
   const currentCopy = checkedSample(copy.path, isCopy);
   if (!currentCopy || !sameInode(currentCopy.stat, copy.stat) || !currentCopy.bytes.equals(sample.bytes)) return false;
-  if (!checkSetupParents(file, false) || !sameFolder(dirname(file), directory)) return false;
+  if (!safeFolder(file, directory)) return false;
   if (!readBack(fd, bytes)) return false;
   const currentTemp = lstatSync(temp, { throwIfNoEntry: false });
   if (!currentTemp || !unchangedRead(staged, currentTemp)) return false;
@@ -320,10 +333,11 @@ function replaceConfig(file: string, source: ReturnType<typeof discover>, sample
     const copy = copyOriginal(file, sample, dirFd, directory);
     if (!copy) return;
     const temp = `${file}.subswitch-${randomUUID()}.tmp`;
+    if (!safeFolder(temp, directory)) return;
     const fd = openSync(temp, createFlags, privateMode);
     let renamed = false;
     try {
-      if (!writeBytes(fd, bytes)) return;
+      if (!writeBytes(temp, fd, directory, bytes)) return;
       fchownSync(fd, -1, sample.stat.gid);
       fchmodSync(fd, mode(sample.stat));
       if (!readBack(fd, bytes)) return;
