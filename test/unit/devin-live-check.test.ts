@@ -37,16 +37,19 @@ it("runs step 1 in CI without a terminal and keeps only bounded observations", a
   assert.deepEqual(report.counts, { acp: 10, auth: 2, models: 1, version: 1, ps: 31 });
   const checks = new Map<string, Record<string, unknown>>(report.checks.map((row: { check: string }) => [row.check, row]));
   assert.match(JSON.stringify(checks.get("auth")), /logged in as <word>/);
-  assert.match(JSON.stringify(checks.get("models")), /"ids":\["opus"\].*"name":"models".*"ids":\["opus-4.6","<other>"\]/);
-  assert.match(JSON.stringify(checks.get("isolated")), /"currentMode":"normal".*"current":"opus-4.6","values":\["opus-4.6","<other>"\]/);
+  assert.match(JSON.stringify(checks.get("models")), /"ids":\["swe"\].*"name":"variants".*"ids":\["swe-2-flash-medium","swe-1-6-slow"\]/);
+  assert.match(JSON.stringify(checks.get("isolated")), /"currentMode":"accept-edits".*"current":"swe-2-flash-medium","values":\["swe-2-flash-medium","swe-1-6-slow"\]/);
   assert.match(JSON.stringify(checks.get("positive_control")), /"markers":\["hook","mcp"\]/);
   assert.match(JSON.stringify(checks.get("isolated")), /"files":\[.*sessions\/session.json/);
-  assert.match(JSON.stringify(checks.get("isolated")), /"methods":\[.*initialize.*tools\/list/);
-  assert.match(JSON.stringify(checks.get("isolated")), /"spawnToSessionMs":\d+.*"rssKiB":\d+/);
-  assert.match(JSON.stringify(checks.get("isolated")), /available_commands_update.*session\/new:reply.*usage_update/);
-  assert.match(JSON.stringify(checks.get("isolated")), /"event":"extension","observed":\{"method":"_fixture.dev\/state","keys":\["state"\]\}/);
-  assert.match(JSON.stringify(checks.get("isolated")), /"config":\{"parsed":true,"added":\[\],"removed":\[\],"changed":\[\]\}/);
-  assert.match(JSON.stringify(checks.get("signed_out_session")), /-32000.*reason/);
+  const isolated = JSON.stringify(checks.get("isolated"));
+  assert.match(isolated, /"methods":\[.*server\/discover.*initialize.*notifications\/initialized/);
+  assert.doesNotMatch(isolated, /tools\/list/);
+  assert.match(isolated, /"spawnToSessionMs":\d+.*"rssKiB":\d+/);
+  assert.match(isolated, /config_option_update.*current_mode_update.*session_info_update.*available_commands_update.*session\/new:reply.*usage_update/);
+  assert.match(isolated, /_cognition\.ai\/mcp\/serversChanged.*_cognition\.ai\/output.*initialize:reply/);
+  assert.match(isolated, /"config":\{"parsed":true,"added":\[\],"removed":\[\],"changed":\[\]\}/);
+  assert.match(JSON.stringify(checks.get("signed_out_session")), /"sessionAccepted":true.*"values":\[\]/);
+  assert.match(JSON.stringify(checks.get("model_opus")), /"model":"opus".*"current":"swe-2-flash-medium"/);
 });
 
 for (const [scenario, fault, later] of [

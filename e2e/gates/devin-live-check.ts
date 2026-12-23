@@ -161,7 +161,7 @@ const inventory = async (root: string) => {
   } catch { return { files, complete: false }; }
 };
 
-const loopback = async () => {
+export const loopback = async () => {
   let handle = (_req: IncomingMessage, res: ServerResponse) => { res.writeHead(404).end(); };
   const server = createServer({ maxHeaderSize: 8 * 1024, requestTimeout: 5_000, headersTimeout: 5_000 }, (req, res) => handle(req, res));
   server.maxConnections = 8;
