@@ -169,7 +169,6 @@ const LIVE_FACTORY_DEFINITION =
 /** The files that may load node:child_process, each with its reason. */
 const CHILD_PROCESS_FILES: ReadonlyMap<string, string> = new Map([
   ["server.ts", "the live deps factories build the program runners"],
-  ["claude-auth.ts", "the Claude client-ingress store runs the macOS Keychain tool"],
   ["run-action.ts", "run-action starts the client command that the user names"],
   ["relay-exec.ts", "starts the detached relay and runs launchctl"],
 ]);

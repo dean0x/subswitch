@@ -18,7 +18,6 @@ import assert from "node:assert/strict";
 import { mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { claudeCredentialLocation } from "../../src/claude-auth.js";
 import { loadConfig, type Config } from "../../src/config.js";
 import type { LogLevel, LogFields } from "../../src/logger.js";
 import { createProxyServer, listenServer } from "../../src/server.js";
@@ -118,9 +117,9 @@ const testAuthDir = (path: string, provider: string): string => {
 };
 
 const claudeFilePath = (config: Config): string => {
-  const claude = claudeCredentialLocation(config.codexIngress.claude, {}, "darwin");
-  assert.ok(claude.kind === "file", "Claude auth must use a file on darwin");
-  return claude.path;
+  const path = config.codexIngress.claude.authFile;
+  assert.ok(path, "Claude auth must use an explicit file");
+  return path;
 };
 
 const checkedAuthDir = (config: Config): string => {

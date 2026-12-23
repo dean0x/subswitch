@@ -3,19 +3,13 @@ import assert from "node:assert/strict";
 import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { ClaudeAuthManager, claudeCredentialLocation, createClaudeCredentialStore, type ClaudeCredentialStore } from "../../src/claude-auth.js";
+import { ClaudeAuthManager, createClaudeCredentialStore, type ClaudeCredentialStore } from "../../src/claude-auth.js";
 
 const logger = { log() {} };
 const record = (expiresAt: number, accessToken = "fixture-access", refreshToken = "fixture-refresh") => JSON.stringify({
   unrelated: { keep: true }, claudeAiOauth: { accessToken, refreshToken, expiresAt, scopes: ["user:inference"], extra: "preserve" },
 });
 describe("Claude subscription credentials", () => {
-  it("respects explicit files and native configuration-directory stores", () => {
-    assert.equal(claudeCredentialLocation({ authFile: "/tmp/fixture.json" }, {}, "darwin").kind, "file");
-    assert.deepEqual(claudeCredentialLocation({}, {}, "darwin"), { kind: "keychain", service: "Claude Code-credentials" });
-    assert.notDeepEqual(claudeCredentialLocation({ configDir: "/tmp/other" }, {}, "darwin"), claudeCredentialLocation({}, {}, "darwin"));
-    assert.deepEqual(claudeCredentialLocation({ configDir: "/tmp/config" }, {}, "linux"), { kind: "file", path: "/tmp/config/.credentials.json" });
-  });
   it("uses valid native credentials without refreshing or switching authentication modes", async () => {
     let requests = 0;
     const auth = new ClaudeAuthManager({ store: { read: async () => record(9999999), write: async () => assert.fail("unexpected write") },
