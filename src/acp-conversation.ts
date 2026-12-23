@@ -18,6 +18,7 @@ const CANCEL_GRACE_MS = 5000;
 /** The longest wait for the parallel calls that the agent reported before the first one reached the bridge. */
 const REPORTED_CALL_WAIT_MS = 2000;
 const RECENT_IDS = 4096;
+const FINISHED_CALLS = 4096;
 const BUFFER_BYTES = 64 * 1024;
 const ZERO_COUNTS: AcpCounts = { inputTokens: 0, outputTokens: 0 };
 export type AcpConversationError = AcpClientError | "busy" | "conversation_cap" | "document_unsupported" | "eviction_pending"
@@ -96,6 +97,7 @@ export interface AcpConversationPolicy<H, E extends string = never> {
   /** Return true if the report proves a held call ended. */
   readonly finalStatus: (update: ObjectValue, open: number, held: number) => boolean;
   readonly usageScope: "prompt" | "record_only";
+  readonly finishedCalls: "prompt" | "conversation";
   readonly reuseAfterCancel: boolean;
   readonly restartKeepsLimits: boolean;
   readonly keepStartFault: (error: E | AcpConversationError) => boolean;
@@ -261,6 +263,7 @@ export const createAcpConversations = <E extends string, H = never>(
     timer?: Disarm;
     unlisten?: Disarm;
     violation?: { readonly record: ReturnType<NonNullable<AcpConversationPolicy<H, E>["trackViolation"]>> | undefined };
+    finishedCalls?: Map<string, string>;
   }
 
   type Event =
@@ -388,6 +391,17 @@ export const createAcpConversations = <E extends string, H = never>(
   };
   const refuse = (slot: Slot, error: Failure): TurnOutcome => { stop(slot, error, true, false); return err(error); };
   const idle = (slot: Slot, key: AcpHistoryKey, cancelled?: Extract<State, { type: "idle" }>["cancelled"]): void => {
+    if (policy.finishedCalls === "conversation" && slot.turn !== undefined) {
+      const finished = slot.finishedCalls ??= new Map();
+      for (const [id, name] of slot.turn.bridgeCalls) {
+        finished.set(id, name);
+        if (finished.size > FINISHED_CALLS) {
+          const oldest = finished.keys().next().value;
+          if (oldest !== undefined) finished.delete(oldest);
+        }
+      }
+      delete slot.turn;
+    }
     phase(slot, { type: "idle", key, since: now(), ...(cancelled === undefined ? {} : { cancelled }) });
     slot.timer = schedule(limits.conversationIdleMs, () => { dispatch(slot, { type: "idle_deadline" }); });
   };
@@ -441,11 +455,18 @@ export const createAcpConversations = <E extends string, H = never>(
     if (slot.violation !== undefined) { slot.violation.record?.observe(update); return; }
     const id = toolCallId(update.toolCallId);
     const bridge = slot.session?.bridgeName;
-    if (id === undefined || bridge === undefined || turn === undefined) { violate(slot, id, update); return; }
+    if (id === undefined || bridge === undefined) { violate(slot, id, update); return; }
     const tool = policy.bridgeTool(update, bridge);
+    const updateOnly = update.sessionUpdate === "tool_call_update";
+    const omitted = updateOnly && (update.name === undefined || update.name === null);
+    const finished = slot.finishedCalls?.get(id);
+    if (finished !== undefined) {
+      if (!updateOnly || (!omitted && tool !== finished)) violate(slot, id, update);
+      return;
+    }
+    if (turn === undefined) { violate(slot, id, update); return; }
     const known = turn.bridgeCalls.get(id);
     if (known !== undefined) {
-      const omitted = update.sessionUpdate === "tool_call_update" && (update.name === undefined || update.name === null);
       if (!omitted && tool !== known) { violate(slot, id, update); return; }
     } else {
       if (!active(slot.state) || tool === undefined || !turn.permissionTools.has(tool)) { violate(slot, id, update); return; }

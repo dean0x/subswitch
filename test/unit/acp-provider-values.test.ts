@@ -35,19 +35,29 @@ it("admits only an offered tool while the agy call window is open", async () => 
     },
   });
   const ends: string[] = [];
-  const submitted = manager.submit("gemini-4-neon", { model: "agy:neon", max_tokens: 10, messages: [{ role: "user", content: "hello" }],
-    tools: [{ name: "Read", input_schema: { type: "object" } }] }, { signal: new AbortController().signal, text: () => {}, tools: () => {},
-    end: ({ stopReason }) => { ends.push(stopReason); }, fail: (error) => assert.fail(error) });
+  const input = { model: "agy:neon", max_tokens: 10, messages: [{ role: "user", content: "hello" }],
+    tools: [{ name: "Read", input_schema: { type: "object" } }] };
+  const reply = { signal: new AbortController().signal, text: () => {}, tools: () => {},
+    end: ({ stopReason }: { stopReason: string }) => { ends.push(stopReason); }, fail: (error: string) => assert.fail(error) };
+  const submitted = manager.submit("gemini-4-neon", input, reply);
   assert.ok(submitted.ok);
   await tick();
   assert.deepEqual(early, [false, false]);
   assert.deepEqual(admitted(), [true, false]);
   assert.equal(context?.agentBudget?.(), undefined);
   assert.equal(context?.currentTurn()?.callBudget, undefined);
+  context?.onUpdate({ sessionUpdate: "tool_call", toolCallId: "first", name: `mcp_${bridgeName}_Read`, status: "completed" });
+  context?.onUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "first reply" } });
   finish();
   await tick();
   assert.deepEqual(ends, ["end_turn"]);
   assert.deepEqual(admitted(), [false, false]);
+  const failures: string[] = [];
+  const messages = [...input.messages, { role: "assistant", content: "first reply" }, { role: "user", content: "next" }];
+  assert.ok(manager.submit("gemini-4-neon", { ...input, messages }, { ...reply, fail: (error) => { failures.push(error); } }).ok);
+  await tick();
+  context?.onUpdate({ sessionUpdate: "tool_call_update", toolCallId: "first", status: "completed" });
+  assert.deepEqual(failures, ["builtin_tool_blocked"]);
   await manager.close();
 });
 

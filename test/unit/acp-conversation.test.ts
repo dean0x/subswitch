@@ -27,6 +27,7 @@ const profile: AcpConversationPolicy<never, "sample_error"> = {
   admitPermission: ({ tool, tools }) => tools?.has(tool) === true,
   finalStatus: ({ status }, open, held) => open < held && (status === "failed" || status === "cancelled"),
   usageScope: "prompt", maxTurnCalls: 8,
+  finishedCalls: "prompt",
   reuseAfterCancel: true, restartKeepsLimits: false,
   classifyEnd: (end) => ok(end), keepStartFault: () => true,
 };
@@ -204,19 +205,21 @@ for (const scope of ["prompt", "record_only"] as const) {
   });
 }
 
-it("forgets completed call IDs at the next prompt", async () => {
-  const h = rig();
-  const { history, peer: p } = await begin(h);
-  p.update("read", tool.name, "completed");
-  p.text("first reply");
-  p.end();
-  await tick();
-  const next = h.submit([...history, assistant("first reply"), user("next")]);
-  assert.ok(next.submitted.ok);
-  await tick();
-  p.update("read", undefined, "completed", "tool_call_update");
-  assert.deepEqual(next.errors, [["builtin_tool_blocked", undefined]]);
-});
+for (const finishedCalls of ["prompt", "conversation"] as const) {
+  it(`sets the lifetime of completed call IDs to ${finishedCalls}`, async () => {
+    const h = rig({ finishedCalls });
+    const { history, peer: p } = await begin(h);
+    p.update("read", tool.name, "completed");
+    p.text("first reply");
+    p.end();
+    await tick();
+    const next = h.submit([...history, assistant("first reply"), user("next")]);
+    assert.ok(next.submitted.ok);
+    await tick();
+    p.update("read", undefined, "completed", "tool_call_update");
+    assert.deepEqual(next.errors, finishedCalls === "prompt" ? [["builtin_tool_blocked", undefined]] : []);
+  });
+}
 
 it("accepts only verified names after the window if the profile allows held tools", async () => {
   const h = rig({ admitPermission: ({ tool, tools, held }) => tools?.has(tool) === true || held.some(({ name }) => name === tool) });
@@ -320,6 +323,22 @@ for (const wait of [true, false]) {
     assert.deepEqual(p.operations, wait ? ["revoke", "stop"] : ["cancel", "stop"]);
   });
 }
+
+it("retains at most 4096 completed call IDs", async () => {
+  const h = rig({ finishedCalls: "conversation", maxTurnCalls: 4_097 });
+  const { history, peer: p } = await begin(h);
+  for (let i = 0; i < 4_097; i++) p.update(`call-${i}`, tool.name, "completed");
+  p.text("first reply");
+  p.end();
+  await tick();
+  const next = h.submit([...history, assistant("first reply"), user("next")]);
+  assert.ok(next.submitted.ok);
+  await tick();
+  p.update("call-1", undefined, "completed", "tool_call_update");
+  assert.deepEqual(next.errors, []);
+  p.update("call-0", undefined, "completed", "tool_call_update");
+  assert.deepEqual(next.errors, [["builtin_tool_blocked", undefined]]);
+});
 
 it("uses a repeat record before it checks the now-lost result", async () => {
   const h = rig();
