@@ -38,7 +38,10 @@ export async function dryDevinTurn(optsIn: {
     if (scenario === "no-builtins") return noTools();
     if (scenario === "late-exec") return noTools("exec-marker");
     const names = scenario === "one-builtin" ? ["read"] : scenario === "unseen" ? ["read", "exec"] : ["read", "webfetch", "exec"];
+    // The relay can stop the fake after the first blocked tool. Send the reports together.
+    process.stdout.cork();
     for (const name of names) report("tool_call", { toolCallId: name, name, status: "pending" });
+    process.stdout.uncork();
     return;
   }
   if (text.includes("numbered list of colors")) { send("private reply: red\n"); return; }
@@ -57,12 +60,15 @@ export async function dryDevinTurn(optsIn: {
     for (const event of order) {
       if (event === "P" && first) request = permission(late ? { toolCallId: id } : shape, opts);
       if (event === "U") {
+        // A bad identity can stop the fake before it reports the list calls.
+        process.stdout.cork();
         if (!split) report("tool_call", late && scenario !== "no-tool-wait" ? { toolCallId: id, status: "pending" } : shape);
         if (late) report("tool_call_update", bad ? { toolCallId: id, name: "other" } : shape);
         if (first && scenario !== "absent") for (const list of ["mcp_list_servers", "mcp_list_tools"]) {
           report("tool_call", { toolCallId: `${id}-${list}`, _meta: { "cognition.ai/inferenceToolName": list },
             rawInput: bad ? { unexpected: true } : list === "mcp_list_tools" ? { server_name: bridge } : {} });
         }
+        process.stdout.uncork();
       }
       if (event === "H") answer = call(name, turn * 10 + index);
       if (first) await delay(22);
