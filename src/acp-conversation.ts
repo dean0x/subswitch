@@ -126,6 +126,7 @@ export interface AcpConversationPolicy<H, E extends string = never> {
   readonly resolveModel: (model: string, effort: unknown) => string;
   readonly bridgeTool: (call: ObjectValue | undefined, bridge: string) => string | undefined;
   readonly hasToolIdentity?: (update: ObjectValue) => boolean;
+  readonly waitForToolIdentity?: boolean;
   readonly trackViolation?: (id: string | undefined, bridge: string | undefined, update: ObjectValue | undefined) => {
     readonly observe: (update: ObjectValue) => void;
     readonly report: (readHook: () => H | undefined) => void;
@@ -239,6 +240,7 @@ export const createAcpConversations = <E extends string, H = never>(
     readonly entries: Map<string, Entry>;
     readonly requests: Set<AcpBridgeCall["requestId"]>;
     readonly reportedCalls: Map<string, ReportedCall>;
+    pendingReports?: Map<string, Disarm>;
     /** Reported bridge calls that have no final status yet. */
     readonly openCalls: Set<string>;
     readonly keys: Set<AcpHistoryKey>;
@@ -328,7 +330,11 @@ export const createAcpConversations = <E extends string, H = never>(
     slot.unlisten = () => { reply.signal.removeEventListener("abort", disconnect); };
   };
   const stopSilence = (turn: Turn): void => { turn.silence?.(); delete turn.silence; };
-  const stopTimers = (turn: Turn): void => { turn.deadline?.(); delete turn.deadline; stopSilence(turn); };
+  const stopTimers = (turn: Turn): void => {
+    turn.deadline?.(); delete turn.deadline; stopSilence(turn);
+    for (const disarm of turn.pendingReports?.values() ?? []) disarm();
+    delete turn.pendingReports;
+  };
   const releaseIds = (turn: Turn): void => {
     for (const id of turn.entries.keys()) {
       liveIds.delete(id);
@@ -483,7 +489,8 @@ export const createAcpConversations = <E extends string, H = never>(
     const free = freeTool !== undefined;
     const tool = freeTool ?? policy.bridgeTool(update, bridge);
     const updateOnly = update.sessionUpdate === "tool_call_update";
-    const hasIdentity = policy.hasToolIdentity?.(update) ?? (update.name !== undefined && update.name !== null);
+    const hasIdentity = policy.hasToolIdentity?.(update) ??
+      (update.name !== undefined && (policy.waitForToolIdentity === true || update.name !== null));
     const omitted = updateOnly && !hasIdentity;
     const matches = (call: ReportedCall): boolean => tool === call.name && free === call.free;
     const finished = slot.finishedCalls?.get(id);
@@ -496,12 +503,27 @@ export const createAcpConversations = <E extends string, H = never>(
     if (known !== undefined) {
       if (!omitted && !matches(known)) { violate(slot, id, update); return; }
     } else {
-      if (!active(slot.state) || tool === undefined) { violate(slot, id, update); return; }
+      const pending = turn.pendingReports?.get(id);
+      if (tool === undefined && policy.waitForToolIdentity === true && !hasIdentity
+        && turn.started && active(slot.state) && slot.state.type !== "closing"
+        && (update.status === undefined || update.status === "pending")) {
+        if (updateOnly && pending !== undefined) return;
+        if (!updateOnly && pending === undefined) {
+          if (turn.budget.reportedCalls >= policy.maxTurnCalls) { stop(slot, "too_many_tool_calls"); return; }
+          turn.budget.reportedCalls++;
+          (turn.pendingReports ??= new Map()).set(id, schedule(REPORTED_CALL_WAIT_MS, () => violate(slot, id)));
+          return;
+        }
+      }
+      if (!active(slot.state) || tool === undefined || (pending !== undefined && !updateOnly)) { violate(slot, id, update); return; }
       if (!free && !turn.permissionTools.has(tool)) { violate(slot, id, update); return; }
+      pending?.();
+      turn.pendingReports?.delete(id);
+      if (pending !== undefined && slot.state.type === "collecting" && turn.pendingReports?.size === 0) openWindow(slot);
       if (free) {
         if (turn.budget.freeCalls >= (policy.freeCalls?.max ?? 0)) { stop(slot, "too_many_tool_calls"); return; }
         turn.budget.freeCalls++;
-      } else {
+      } else if (pending === undefined) {
         if (turn.budget.reportedCalls >= policy.maxTurnCalls) { stop(slot, "too_many_tool_calls"); return; }
         turn.budget.reportedCalls++;
       }
@@ -589,7 +611,8 @@ export const createAcpConversations = <E extends string, H = never>(
     void session.checkControls(check).then(finish, () => { finish(err("controls_unavailable")); });
   };
   const closeWindow = (slot: Slot, turn: Turn): void => {
-    if (slot.state.type !== "collecting") return;
+    if (slot.state.type !== "collecting" || (turn.pendingReports?.size ?? 0) > 0) return;
+    const collecting = slot.state;
     const entries = [...turn.entries.values()];
     // Each reported call still needs its hook and its permission before it reaches the bridge.
     if (turn.openCalls.size > entries.length && now() < slot.state.until) { openWindow(slot); return; }
@@ -599,6 +622,7 @@ export const createAcpConversations = <E extends string, H = never>(
     const reply = slot.state.reply;
     phase(slot, { type: "releasing", reply });
     attest(slot, turn, uses.map(({ name }) => name), () => {
+      if ((turn.pendingReports?.size ?? 0) > 0) { phase(slot, collecting); return; }
       if (entries.some(({ call }) => !call.isOpen())) { stop(slot, "result_not_used"); return; }
       const key = assistantKey(turn, uses);
       if (!key.ok) { stop(slot, "acp_protocol"); return; }

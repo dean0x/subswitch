@@ -140,6 +140,7 @@ const conversation: Policy = {
   resolveModel: model => model,
   bridgeTool,
   hasToolIdentity,
+  waitForToolIdentity: true,
 };
 
 export const devinProfile = { client, conversation, messageIdPrefix: "msg_devin_", usageStem: "devin-usage", events: DEVIN_EVENTS } as const;
