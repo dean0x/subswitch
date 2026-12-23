@@ -50,7 +50,6 @@
     "bench:sse": "node --import tsx test/tools/sse-parser.bench.ts",
     "bench:memory": "node --import tsx test/tools/memory-concurrent-uploads.bench.ts",
     "probe:compat": "tsx e2e/gates/run.ts",
-    "probe:native-codex": "tsx e2e/gates/native-codex.ts",
     "probe:native-claude": "tsx e2e/gates/native-claude.ts",
     "probe:kimi": "tsx e2e/gates/kimi-live-check.ts",
     "probe:zai": "tsx e2e/gates/zai-live-check.ts",
@@ -68,8 +67,6 @@
     "build": "tsc -p tsconfig.build.json",
     "prepack": "npm run build",
     "prepublishOnly": "npm run check",
-    "probe:native-reverse": "tsx e2e/gates/native-reverse.ts",
-    "probe:native-production": "tsx e2e/gates/native-production.ts",
     "probe:together": "tsx e2e/gates/together.ts"
   },
   "dependencies": {

@@ -3,7 +3,7 @@ import { CredentialUnavailable, probeHeaders } from "./credentials.js";
 import { reportExitCode, runProbe, type GateAuth, type GateProvider } from "./probe.js";
 
 export function parseArgs(args: readonly string[]): {
-  provider: GateProvider; auth: GateAuth; model: string; envName?: string; contract?: "native-history" | "native-arguments" | "schema-fields" | "namespace-control";
+  provider: GateProvider; auth: GateAuth; model: string; envName?: string; contract?: "native-history" | "native-arguments" | "schema-fields";
 } {
   const values = new Map<string, string>();
   for (let i = 0; i < args.length; i += 2) {
@@ -20,7 +20,7 @@ export function parseArgs(args: readonly string[]): {
   if ((provider !== "claude" && provider !== "openai") || (auth !== "api" && auth !== "subscription") ||
     !model || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(model) ||
     (envName !== undefined && (auth !== "api" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(envName))) ||
-    (contract !== undefined && (provider !== "openai" || (contract !== "native-history" && contract !== "native-arguments" && contract !== "schema-fields" && contract !== "namespace-control")))) {
+    (contract !== undefined && (provider !== "openai" || (contract !== "native-history" && contract !== "native-arguments" && contract !== "schema-fields")))) {
     throw new Error("invalid_arguments");
   }
   return { provider, auth, model, ...(envName === undefined ? {} : { envName }), ...(contract ? { contract } : {}) };
@@ -28,7 +28,7 @@ export function parseArgs(args: readonly string[]): {
 
 async function main() {
   if (process.argv.slice(2).join(" ") === "--help") {
-    process.stdout.write("Usage: npm run probe:compat -- --provider openai|claude --model <id> [--auth subscription|api] [--key-env NAME] [--contract native-history|native-arguments|schema-fields|namespace-control]\n" +
+    process.stdout.write("Usage: npm run probe:compat -- --provider openai|claude --model <id> [--auth subscription|api] [--key-env NAME] [--contract native-history|native-arguments|schema-fields]\n" +
       "Live, fixed-prompt checks. Subscription is the default. No tools are executed.\n" +
       "Exit 0: selected checks pass; 1: contract/arguments fail; 2: credentials, network, or upstream rejection block the check.\n");
     return;

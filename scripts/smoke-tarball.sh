@@ -106,6 +106,17 @@ wait_for_health() {
 
 wait_for_health
 
+# Check the reply from the installed relay without a provider request.
+node --input-type=module - "${SMOKE_PORT}" <<'NODE'
+import assert from "node:assert/strict";
+const reply = await fetch(`http://127.0.0.1:${process.argv[2]}/codex/v1/responses`, {
+  method: "POST", body: "{}", signal: AbortSignal.timeout(5_000),
+});
+assert.equal(reply.status, 400);
+assert.equal(reply.headers.get("x-subswitch-synthesized"), "1");
+assert.equal((await reply.json()).error.code, "subswitch_codex_client_removed");
+NODE
+
 kill "${SERVE_PID}"
 wait "${SERVE_PID}"
 SERVE_PID=""

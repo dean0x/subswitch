@@ -336,7 +336,7 @@ it("TP-32: reserves construction of fake Z.ai deps for tests", () => {
   const srcFiles = globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: SRC_DIR });
   const e2eDir = join(SRC_DIR, "../e2e");
   const e2eFiles = globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: e2eDir });
-  assert.ok(srcFiles.includes("server.ts") && e2eFiles.includes("gates/native-reverse.ts"));
+  assert.ok(srcFiles.includes("server.ts") && e2eFiles.includes("gates/zai-live-check.ts"));
   const fakeLiteral = /["'`]fake["'`]/;
   for (const file of srcFiles) {
     if (file !== "server.ts") assert.doesNotMatch(readSrc(file), fakeLiteral, `src/${file}`);
@@ -950,6 +950,7 @@ it("the package smoke script isolates both serve calls and checks normal exit", 
   }
   assert.match(script, /^set -euo pipefail$/m);
   assert.match(script, /^kill "\$\{SERVE_PID\}"\nwait "\$\{SERVE_PID\}"$/m);
+  assert.match(script, /wait_for_health\n[\s\S]*?\/codex\/v1\/responses[\s\S]*?subswitch_codex_client_removed[\s\S]*?\nkill/);
 });
 
 const CURSOR_LIVE_CHILD = "e2e/gates/cursor-live-check.ts";
