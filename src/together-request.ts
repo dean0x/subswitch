@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { buildInstructions, toolResultText } from "./anthropic-parse.js";
+import { buildInstructions, createNotSentWriter, readBase64Picture, toolResultText, type NotSentWriter } from "./anthropic-parse.js";
 import type { AnthropicMessage, AnthropicRequest, AnthropicTool } from "./anthropic-wire-types.js";
 import type { ProxyError } from "./errors.js";
 import { reasoningKey } from "./reasoning-key.js";
@@ -93,19 +93,11 @@ const isString = (value: unknown): value is string => typeof value === "string";
 const finiteNumber = (value: unknown): number | undefined =>
   typeof value === "number" && Number.isFinite(value) ? value : undefined;
 
-const IMAGE_MEDIA_TYPES: ReadonlySet<string> = new Set(["image/jpeg", "image/png", "image/gif", "image/webp"]);
-const BASE64_DATA = /^[A-Za-z0-9+/]+={0,2}$/;
-
-const imageUrl = (source: unknown): string | undefined => {
-  if (!isBlock(source) || source["type"] !== "base64") return undefined;
-  const { media_type: mediaType, data } = source;
-  if (!isString(mediaType) || !IMAGE_MEDIA_TYPES.has(mediaType) || !isString(data) || !BASE64_DATA.test(data)) return undefined;
-  return `data:${mediaType};base64,${data}`;
-};
-
-const toolOutput = (content: unknown, listed: ReadonlySet<string>, warnings: TogetherRequestWarning[]): string => {
-  if (isString(content)) return content;
-  if (!Array.isArray(content)) return "";
+const toolOutput = (
+  content: unknown, listed: ReadonlySet<string>, warnings: TogetherRequestWarning[], writeNotSent: NotSentWriter,
+): Result<string, ProxyError> => {
+  if (isString(content)) return ok(content);
+  if (!Array.isArray(content)) return ok("");
   const texts: string[] = [];
   for (const block of content) {
     const found = toolReferenceName(block);
@@ -113,11 +105,15 @@ const toolOutput = (content: unknown, listed: ReadonlySet<string>, warnings: Tog
       texts.push(block["text"]);
     } else if (found !== undefined) {
       texts.push(toolReferenceText(found, listed));
+    } else if (isBlock(block) && block["type"] === "image") {
+      const text = writeNotSent("toolImage");
+      if (!text.ok) return text;
+      texts.push(text.value);
     } else {
-      warnings.push(isBlock(block) && block["type"] === "image" ? "image_dropped" : "unsupported_block_dropped");
+      warnings.push("unsupported_block_dropped");
     }
   }
-  return texts.join("\n");
+  return ok(texts.join("\n"));
 };
 
 const mapUserTurn = (
@@ -126,6 +122,7 @@ const mapUserTurn = (
   listed: ReadonlySet<string>,
   messages: TogetherMessage[],
   warnings: TogetherRequestWarning[],
+  writeNotSent: NotSentWriter,
 ): Result<void, ProxyError> => {
   if (isString(content)) {
     messages.push({ role: "user", content });
@@ -137,17 +134,21 @@ const mapUserTurn = (
     if (block["type"] === "tool_result") {
       const id = block["tool_use_id"];
       if (!isString(id) || id === "") return err({ kind: "translate", message: "Together tool result needs a tool call ID" });
-      const text = toolOutput(block["content"], listed, warnings);
-      messages.push({ role: "tool", tool_call_id: id, content: toolResultText(text, block["is_error"]) });
+      const text = toolOutput(block["content"], listed, warnings, writeNotSent);
+      if (!text.ok) return text;
+      messages.push({ role: "tool", tool_call_id: id, content: toolResultText(text.value, block["is_error"]) });
     } else if (block["type"] === "text" && isString(block["text"])) {
       parts.push({ type: "text", text: block["text"] });
     } else if (block["type"] === "image") {
       if (!images) return err({ kind: "translate", message: "Together model does not support images" });
-      const url = imageUrl(block["source"]);
-      if (url === undefined) {
-        warnings.push("image_dropped");
+      const picture = readBase64Picture(block["source"]);
+      if (!picture.ok) {
+        const text = writeNotSent(picture.error);
+        if (!text.ok) return text;
+        parts.push({ type: "text", text: text.value });
       } else {
-        parts.push({ type: "image_url", image_url: { url } });
+        const { mediaType, data } = picture.value;
+        parts.push({ type: "image_url", image_url: { url: `data:${mediaType};base64,${data}` } });
         hasImage = true;
       }
     } else {
@@ -252,6 +253,7 @@ const mapMessages = (
   warnings: TogetherRequestWarning[],
 ): Result<TogetherMessage[], ProxyError> => {
   const messages: TogetherMessage[] = [];
+  const writeNotSent = createNotSentWriter((warning) => warnings.push(warning));
   const instructions = buildInstructions(request.system);
   if (instructions) messages.push({ role: "system", content: instructions });
   const { conversationKey, getReasoning } = options;
@@ -273,7 +275,7 @@ const mapMessages = (
     } else if (role === "assistant" || role === "user") {
       const mapped = role === "assistant"
         ? mapAssistantTurn(content, replay, messages, warnings)
-        : mapUserTurn(content, capabilities.images, listed, messages, warnings);
+        : mapUserTurn(content, capabilities.images, listed, messages, warnings, writeNotSent);
       if (!mapped.ok) return mapped;
     } else {
       return err({ kind: "translate", message: "Together request has an unsupported message role" });

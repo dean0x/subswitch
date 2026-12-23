@@ -75,12 +75,13 @@ it("sends tool results in block order before the rest of the user turn", () => {
     { type: "tool_result", tool_use_id: "call_1", is_error: true, content: [
       { type: "text", text: "file missing" },
       { type: "image", source: { type: "base64", media_type: "image/png", data: "Zg==" } },
+      { type: "text", text: "check path" },
     ] },
   ] }] });
 
   assert.deepEqual(body.messages, [
     { role: "tool", tool_call_id: "call_2", content: "second call finished" },
-    { role: "tool", tool_call_id: "call_1", content: "[Tool error] file missing" },
+    { role: "tool", tool_call_id: "call_1", content: "[Tool error] file missing\npicture not sent: not supported in a tool result\ncheck path" },
     { role: "user", content: "Reminder" },
   ]);
   assert.deepEqual(warnings, ["image_dropped"]);
@@ -113,10 +114,50 @@ it("does not send an image URL or an unsupported image media type", () => {
   const { body, warnings } = translate({ messages: [{ role: "user", content: [
     { type: "text", text: "hello" },
     { type: "image", source: { type: "url", url: "https://fixture.invalid/file.png" } },
+    { type: "text", text: "next" },
     { type: "image", source: { type: "base64", media_type: "text/html", data: "Zg==" } },
   ] }] });
-  assert.deepEqual(body.messages, [{ role: "user", content: "hello" }]);
+  assert.deepEqual(body.messages, [{ role: "user", content: [
+    "hello", "picture not sent: only pictures inside the message are supported", "next", "picture not sent: type not supported",
+  ].join("\n") }]);
   assert.deepEqual(warnings, ["image_dropped", "image_dropped"]);
+});
+
+it("keeps refusal text in order with a picture that goes", () => {
+  const { body, warnings } = translate({ messages: [{ role: "user", content: [
+    { type: "image", source: { type: "base64", media_type: "image/png", data: "not!base64" } },
+    { type: "image", source: { type: "base64", media_type: "image/png", data: "Zg==" } },
+    { type: "text", text: "Compare" },
+  ] }] });
+  assert.deepEqual(body.messages, [{ role: "user", content: [
+    { type: "text", text: "picture not sent: data not valid" },
+    { type: "image_url", image_url: { url: "data:image/png;base64,Zg==" } },
+    { type: "text", text: "Compare" },
+  ] }]);
+  assert.deepEqual(warnings, ["image_dropped"]);
+});
+
+const pictureTurns = (userCount: number): AnthropicMessage[] => [
+  { role: "user", content: [{ type: "tool_result", tool_use_id: "call_1", content: Array.from({ length: 750 }, () => ({ type: "image" })) }] },
+  { role: "user", content: Array.from({ length: userCount }, () => ({ type: "image" })) },
+];
+
+it("gives each of 1500 refused pictures its text across two messages", () => {
+  const { body, warnings } = translate({ messages: pictureTurns(750) });
+  assert.equal(body.messages.length, 2);
+  const repeated = (text: string) => Array<string>(750).fill(text).join("\n");
+  assert.ok(body.messages[0]?.content === repeated("picture not sent: not supported in a tool result"), "tool result text");
+  assert.ok(body.messages[1]?.content === repeated("picture not sent: only pictures inside the message are supported"), "user text");
+  assert.equal(warnings.length, 1500);
+  assert.ok(warnings.every((warning) => warning === "image_dropped"));
+});
+
+it("refuses the request after 1500 replacements across two messages", () => {
+  const result = translateTogetherRequest({ ...request, messages: pictureTurns(751) }, { model });
+  assert.equal(result.ok, false);
+  assert.deepEqual(result, { ok: false, error: {
+    kind: "translate", message: "more than 1500 pictures or documents can not be sent; start a new session",
+  } });
 });
 
 it("returns a local translation error when model capabilities exclude images", () => {
