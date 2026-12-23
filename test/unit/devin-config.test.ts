@@ -86,6 +86,9 @@ for (const [kind, marker] of [["explicit", ".git"], ["XDG", ".hg"], ["link", ".j
       for (const text of [path, "providers.devin", f.path,
         kind === "check fault" ? "could not check" : kind === "project name" ? "subswitch.config.json" : "repository"])
         assert.ok(result.error.message.includes(text), result.error.message);
+      if (kind === "explicit" || kind === "XDG") {
+        assert.match(result.error.message, /If SUBSWITCH_CONFIG or XDG_CONFIG_HOME changes the path, select an accepted user config or unset both variables\./);
+      }
     }
   });
 }

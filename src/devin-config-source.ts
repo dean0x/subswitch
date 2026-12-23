@@ -19,7 +19,8 @@ const defaultPath = (accountHome: () => string): string => {
 };
 
 export const devinConfigSourceRefusal = (path: string, reason: string, defaultUserPath = defaultPath(() => userInfo().homedir)) =>
-  `${DEVIN_CONFIG_KEY} not allowed at ${path}: ${reason}. Put this key in ${defaultUserPath || "<account home>/.config/subswitch/config.json"}.`;
+  `${DEVIN_CONFIG_KEY} not allowed at ${path}: ${reason}. Put this key in ${defaultUserPath || "<account home>/.config/subswitch/config.json"}. ` +
+  "If SUBSWITCH_CONFIG or XDG_CONFIG_HOME changes the path, select an accepted user config or unset both variables.";
 
 const inRepository = (path: string): Result<boolean, "depth"> => {
   let folder = dirname(path);
