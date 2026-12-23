@@ -1418,8 +1418,12 @@ Use this route from Claude Code, not from the Codex client. The route is off by 
 Read [Devin terms and data](#devin-terms-and-data) before you turn it on.
 
 1. Install the [native Devin CLI](https://docs.devin.ai/cli) with curl or Homebrew (`brew install --cask devin-cli`). Use Devin CLI 3000.17.27 or later.
-2. Sign in with `devin auth login`.
+2. Sign in with `devin auth login`. If you install the CLI or sign in after a failed start, wait 30 s before you retry.
 3. Use `subswitch login devin [--accept-terms]` and accept the notice. With `--accept-terms`, the command prints the notice but does not ask for a reply.
+
+After an update, stop the old relay and start it again before you turn on Devin.
+For the login service, use the [service restart command](#macos-login-service).
+An old relay can refuse the new config or send a `devin:` request to Anthropic.
 
 Subswitch checks the executable and version before it saves the config. The command does not check the Devin sign-in.
 Alternatively, set `providers.devin.enabled` to `true` in an [accepted config file](SECURITY.md#devin-cli-sign-in).
@@ -1452,7 +1456,8 @@ Use a qualified `devin:` name in Claude Code, for example in a subagent `model:`
 | `devin:swe`, `devin:fable`, `devin:opus`, `devin:sonnet`, `devin:gemini`, `devin:gpt`, `devin:claude` |
 
 You can also request an explicit ID such as `devin:swe-1-6-slow`. Bare Devin names do not select this route.
-`subswitch models` does not know which models the account offers.
+`subswitch models` does not know which models the account offers. No output format lists Devin aliases.
+The text output has no Devin line when the route is off.
 The relay checks the session's model before the first prompt and on later model updates. A mismatch gives an error with the requested ID and any listed models.
 The refusal fallback model is not known.
 
@@ -1461,17 +1466,21 @@ One message can run for at most 30 minutes and at most 256 tool calls. Then the 
 These two times are defaults. The hold timer applies to each pending call. The relay does not sum waits across successive tool results.
 The two host list tools do not count toward the message's tool call limit.
 By default, 15 minutes without a Devin update ends an active turn. This timer pauses while Claude Code runs tools.
+The route refuses images, documents, stop sequences and forced tool choices.
 
 If the reply is still open, Claude Code gets an error when the message time, call count, or silence reaches its limit.
 Tool changes that already occurred stay.
 A late result gets: “The Devin conversation can not use this tool result. Send a new message.”
 The next user message starts a new Devin process with the full conversation as text.
+
+If a tool search adds a tool, the relay also starts a new Devin process with the full conversation. This uses Devin quota again.
 The start checks took about 1.0 to 1.2 s to open a session, with [about 6 MB of downloads](SECURITY.md#devin-cli-sign-in) for each new private folder.
 
 ### Devin tool controls and live status
 
 Claude Code runs its own tools with its own permissions. The bridge can return results to the same Devin prompt.
-The relay stops the turn at the first Devin tool call outside the allowed set that it sees. See the [controls and their limits](SECURITY.md#devin-cli-sign-in).
+The relay stops the turn at the first Devin tool call outside the allowed set that it sees.
+A chat stops if its session mode changes. See the [controls and their limits](SECURITY.md#devin-cli-sign-in).
 A tool round trip with the real Devin CLI is not proved. Tests with a simulated CLI do not prove that the real CLI refuses a tool.
 
 **The live check has not run** for prompts. The start checks passed on CLI 3000.18.2. No real prompt ran, and no model call ran.
@@ -1904,7 +1913,7 @@ offending key and exits 1 rather than starting:
 2. **Unknown provider ids.** A `providers.<id>` block whose id this build does not ship —
    a typo like `providers.codexx`, or a provider from a future release — is rejected, and
    the message lists the known ids: `codex`, `together`, `kimi`, `gemini`, `cursor`, `zai`, `agy`, `ollama`, and `devin`.
-   Set `providers.cursor`, `providers.zai`, `providers.agy` and `providers.ollama` only in the user configuration or a file selected with `SUBSWITCH_CONFIG`.
+   Set `providers.cursor`, `providers.zai`, `providers.agy`, `providers.ollama` and `providers.devin` only in the user configuration or a file selected with `SUBSWITCH_CONFIG`.
 
 This is deliberate, and the reason is the same in both cases: the config schema **strips**
 keys it does not recognise instead of reporting them, so the only alternative to failing
@@ -1941,6 +1950,7 @@ With default routing, each bare name selects its target in the table.
 A configured alias of the same name wins over a bare family. Exact model IDs stay pinned.
 The relay logs `alias_shadowed` when an exact ID takes precedence over an alias or an existing alias takes precedence over a bare Cursor family.
 These collisions do not invalidate alias declarations. A bare Cursor family does not change an existing alias route.
+Text `subswitch doctor` warns if a user alias or its target starts with `devin:`.
 
 The Codex rows other than `astra` and `terra`, and the Claude rows, match the
 [Codex catalog](https://learn.chatgpt.com/docs/models) and [Claude catalog](https://platform.claude.com/docs/en/models/overview) as of 2026-11-18.
@@ -2056,7 +2066,7 @@ All keys and their defaults:
 | `modelRedirects` | `{}` | Up to 16 exact Claude Code source names. Use `target` or `primary: "anthropic"` with `fallbacks`. A named source also needs `claudeModel`. The `enabled` field defaults to `true`. See [Model redirect](#model-redirect). |
 | `providers.gemini` | not set | Accepted for compatibility. No key can enable the route. |
 | `authFallbacks` | `{}` | Up to 64 exact request model names. Each entry specifies a `claudeModel`. Use the user config or `SUBSWITCH_CONFIG`. See [Switch to Claude when a provider sign-in fails](#switch-to-claude-when-a-provider-sign-in-fails). |
-| `hints.notEnabled` | not set | Text after the first sentence of a Together, Kimi, Cursor or Ollama reply when that provider is off. Gemini and `agy` ignore this hint. |
+| `hints.notEnabled` | not set | Text after the first sentence of a Together, Kimi, Cursor or Ollama reply when that provider is off. Gemini, `agy` and Devin ignore this hint. |
 | `anthropic.baseUrl` | `"https://api.anthropic.com"` | Anthropic passthrough base URL |
 | `anthropic.connectTimeoutMs` | `10000` (10 s) | **Anthropic leg only** — DNS resolution and TCP connection establishment timeout (see note below) |
 | `anthropic.maxUpstreamSockets` | `256` | **Anthropic leg only** — max sockets in the keep-alive pool (see note below) |
@@ -2224,7 +2234,7 @@ Claude Code can then send the same request again without a stream. For 60 s, the
 
 ### Devin config keys and limits
 
-| Key | Default | Maximum | Effect |
+| Key or fixed limit | Default | Maximum | Effect |
 | --- | --- | --- | --- |
 | `providers.devin.enabled` | unset | — | Only `true` turns the route on. |
 | `providers.devin.binaryPath` | `devin` on `PATH` | — | Set an absolute path to the native CLI. |
@@ -2242,6 +2252,11 @@ Claude Code can then send the same request again without a stream. For 60 s, the
 | `providers.devin.toolCallWindowMs` | `150` | `2000` | Collect related tool calls within this time. |
 | `providers.devin.maxPromptBytes` | `4194304` | `16777216` | Refuse a prompt over the byte limit. |
 | `providers.devin.maxRunOutputTokens` | `128000` | `128000` | Limit reply text by byte count. The request's `max_tokens` can lower the limit. |
+| Tool input | 256 KiB | fixed | Refuse an input over the limit. |
+| Tool result | 1 MiB | fixed | Refuse a result at or above the limit. |
+| Start retry delay | 30 s | fixed | Return the start error again if a new start is due before the delay ends. |
+| Failed stream requests | 60 s; `maxConversations` records | fixed | Answer a repeat with HTTP 409 and the first error. Do not start Devin again. |
+| Version check | 5 s; 4 KiB | fixed | Refuse an over-limit version check. |
 
 ### Server connection tuning
 

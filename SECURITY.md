@@ -229,7 +229,7 @@ A workspace file can name a Together model in a project `.claude/agents/*.md` fi
 or a project Claude Code settings file. The name can be a `together:` name, or the id or
 family name of a registered Together model. With the provider block and a usable key, those requests spend the user's Together balance.
 They also send the conversation to Together. Check the agent files and settings in a
-cloned repository for Together, Kimi, Cursor, Z.ai, `agy` and `ollama:` model names.
+cloned repository for Together, Kimi, Cursor, Z.ai, `agy`, `ollama:` and `devin:` model names.
 An `ollama:` name keeps the conversation on this computer, but the request can start Ollama and load a model.
 Text `subswitch doctor` lists agent pins that use your Kimi or Cursor sign-in in
 auto mode. It lists a Together agent pin only when it finds no usable key.
@@ -328,17 +328,26 @@ The start checks accepted each flag alone and both flags together.
 The CLI adds a numeric `version` key when it rewrites the private config. The relay refuses any other change to the config values.
 The relay checks these values before prompts and tool answers. It also refuses an MCP config with a server.
 
-The private config disables Devin's built-in tools and permits only the two host list tools without a permission request.
+The private config disables Devin's built-in tools, which include `edit` and `write`.
+It permits only the two host list tools without a permission request.
 The relay grants one-time permission only for a verified tool from the current request. It refuses client file and terminal requests.
-The relay checks the session mode before the first prompt and on mode updates. It stops if the mode is not the expected mode.
+
+The private config sets `permission_mode` to `normal`. CLI 3000.18.2 reported `accept-edits` in the start checks.
+The relay requires `accept-edits` before the first prompt. A chat stops if its session mode changes.
+
 The watch can see a call after it runs. A stop does not prove that the tool did not run.
+The live check did not test whether the CLI can use `edit` or `write`.
 Live results apply only to what the live run saw. Tests with a simulated CLI are the only evidence for the other controls.
 A new Devin CLI version can change a control before Subswitch tests it.
 Another admin user of the same Mac can replace the Devin CLI from Homebrew.
 
 **Local files.** Devin puts its session store at `sessions/cli/` in the private folder.
-It downloads a search tool and model, feature, team, and user data into the private home for each new conversation folder.
+The private chat folder is `<stateDir>/devin/<port>/<uuid>`.
+The relay writes token records to `<stateDir>/devin-usage/<port>/devin-usage.jsonl`.
+See the [state folder location](README.md#cursor-data-and-local-access).
+The CLI downloads a search tool and model, feature, team, and user data into the private home for each new conversation folder.
 See [start time and download size](README.md#devin-models-and-message-limits).
+
 On a normal end, the relay removes the private folder after the process group stops.
 Files outside the private folder can stay on disk. The real Devin data folder was not checked for new files.
 After a crash, the folder with the conversation text can stay until the first Devin message on the same port.

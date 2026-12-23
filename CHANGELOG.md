@@ -32,6 +32,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   The route accepts the system messages and the tools on demand that Claude Code 2.1.355 sends.
   No live check has run yet. The `probe:ollama` dry run uses simulated replies.
 - Opt-in `devin:` routes for Claude Code. Run `subswitch login devin` to read the terms notice and turn on the route.
+  After the update, stop the old relay and start it again before you turn on Devin.
+  An old relay can refuse the new config or send a `devin:` request to Anthropic.
+  After a failed start, wait 30 s before you retry, even if you install the CLI or sign in.
+  For 60 s after a stream error, a repeat gets the first error without a new start.
+  The route refuses images, documents, stop sequences and forced tool choices. See [size limits](README.md#devin-config-keys-and-limits).
   See [Devin setup](README.md#devin-per-conversation-route) and the [live check status](README.md#devin-tool-controls-and-live-status).
 
 ### Removed
@@ -57,7 +62,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A session continues after a tool search of Claude Code 2.1.355 on the Cursor, `agy`, Together, Codex, Ollama, Kimi and Z.ai routes, and on a configured routing group.
   The model gets the name of each found tool as text. The route offers a tool on demand only after a search found it.
   If the tool list grows by a found tool, the Cursor and `agy` routes start a new chat with the full conversation. This uses input tokens again.
+  The Devin route also starts a new chat with the full conversation and uses Devin quota again.
   Any other change of the tool list gives the same error as before.
+- A Devin chat stops if its session mode changes.
+- Text `subswitch doctor` warns if a user alias or its target starts with `devin:`.
 - The Kimi and Z.ai routes send a system message inside the conversation as a reminder in the user message before it.
   They do not send the `display` value for thinking.
 - A configured routing group with a Claude target does not send `context_management` or the thinking display values `updates` and `titles`.
