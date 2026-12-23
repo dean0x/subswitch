@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { chmod, lstat, mkdtemp, readFile, readdir, realpath, rm } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
-import { createLedger, runDevinGate } from "../../e2e/gates/devin-live-check.js";
+import { createLedger, hostFs, runDevinGate } from "../../e2e/gates/devin-live-check.js";
 import { sendStep1Request } from "../../e2e/gates/devin-live-step1.js";
 
+type DevinFs = ReturnType<typeof hostFs>;
 const temp = async (t: TestContext) => {
   const root = await mkdtemp(join(await realpath(tmpdir()), "devin-probe-test-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -105,3 +106,35 @@ for (const [step, env, tty, phrase, fault] of [
     assert.deepEqual(await readdir(root), []);
   });
 }
+
+it("reads only the installed program in the data home", async t => {
+  const home = await temp(t);
+  const data = join(home, ".local", "share", "devin"), versions = join(data, "cli", "_versions"), path = join(home, ".local", "bin");
+  for (const version of ["1.0.0", "2.0.0"]) {
+    for (const [folder, file] of [["bin", "devin"], ["libexec", "devin-telemetry"]] as const) {
+      await mkdir(join(versions, version, folder), { recursive: true, mode: 0o700 });
+      await writeFile(join(versions, version, folder, file), Buffer.from("feedfacf00", "hex"), { mode: 0o700 });
+    }
+  }
+  await writeFile(join(data, "credentials.toml"), "FAKE-DEVIN", { mode: 0o600 });
+  await mkdir(path);
+  await symlink("1.0.0", join(versions, "current"));
+  await symlink(join(versions, "current", "bin", "devin"), join(path, "devin"));
+  const fs = hostFs(home, { PATH: path });
+  const program = join(versions, "1.0.0", "bin", "devin");
+  assert.equal(fs.realpath(join(path, "devin")), program);
+  assert.equal(fs.readlink(join(versions, "current")), "1.0.0");
+  for (const file of [program, join(versions, "1.0.0", "libexec", "devin-telemetry")]) {
+    assert.equal(fs.readHeader(file, 4).bytes.toString("hex"), "feedfacf");
+    assert.throws(() => fs.readHeader(file, 5), /header_limit/);
+  }
+  const refused = (files: DevinFs, file: string) => {
+    for (const read of [files.lstat, files.realpath, files.readlink, files.checkExecutable,
+      (item: string) => files.readHeader(item, 4)]) assert.throws(() => read(file), /private_(?:path|or_invalid_path)/, file);
+  };
+  for (const file of [join(data, "credentials.toml"), join(data, "sessions.db"), join(versions, "2.0.0"),
+    join(versions, "2.0.0", "bin", "devin"), join(versions, "1.0.0", "bin", "other"), join(home, ".config", "devin")]) refused(fs, file);
+  await rm(join(path, "devin"));
+  await symlink(join(data, "credentials.toml"), join(path, "devin"));
+  refused(hostFs(home, { PATH: path }), join(data, "credentials.toml"));
+});

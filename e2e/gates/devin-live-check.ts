@@ -3,7 +3,7 @@ import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, ope
 import { lstat, mkdir, mkdtemp, opendir, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, normalize, relative } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, normalize, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createAcpBridge } from "../../src/acp-bridge.js";
 import { isTrustedBinaryFile } from "../../src/binary-trust.js";
@@ -68,7 +68,28 @@ const resolveChecked = (input: string, forbidden: (path: string) => boolean): st
   }
   throw new Error("private_or_invalid_path");
 };
-const hostFs = (forbidden: (path: string) => boolean): DevinRunnerIo["fs"] => {
+// The program is below the data home. Permit only the paths from its link on PATH to the version folder in use.
+const installedProgram = (home: string, env: GateIO["env"]): ReadonlySet<string> => {
+  const install = join(home, ".local", "share", "devin", "cli");
+  const candidate = (env["PATH"] ?? "").split(delimiter, 1024).filter(isAbsolute).map(folder => join(folder, "devin"))
+    .find(path => !protectedPath(path, home, env) && lstatSync(path, { throwIfNoEntry: false }) !== undefined);
+  const seen = new Set<string>();
+  if (candidate === undefined) return seen;
+  try {
+    const real = resolveChecked(candidate, path => {
+      if (protectedPath(path, home, env) && !within(path, install) && !within(install, path)) return true;
+      seen.add(path);
+      return false;
+    });
+    const helper = join(dirname(real), DEVIN_TELEMETRY_PATH);
+    if (!within(real, install) || !within(helper, install)) return new Set();
+    return seen.add(dirname(helper)).add(helper);
+  } catch { return new Set(); }
+};
+const MAX_HEADER_BYTES = 4;
+export const hostFs = (home: string, env: GateIO["env"]): DevinRunnerIo["fs"] => {
+  const program = installedProgram(home, env);
+  const forbidden = (path: string) => protectedPath(path, home, env) && !program.has(path);
   const uid = process.getuid?.();
   const inspect = <T>(path: string, use: (path: string) => T): T => {
     if (forbidden(normalize(path))) throw new Error("private_path");
@@ -78,6 +99,7 @@ const hostFs = (forbidden: (path: string) => boolean): DevinRunnerIo["fs"] => {
     realpath: path => resolveChecked(path, forbidden), readlink: path => inspect(path, file => readlinkSync(file)),
     checkExecutable: path => inspect(path, file => accessSync(file, constants.X_OK)),
     readHeader: (path, maxBytes) => inspect(path, file => {
+      if (maxBytes > MAX_HEADER_BYTES) throw new Error("header_limit");
       const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       try {
         const stat = fstatSync(fd);
@@ -285,7 +307,7 @@ async function runStep1(root: string, mode: Mode, caller: GateIO["env"], realHom
     if (versionFolders === undefined) { record("setup", [8], false, { fault: "workspace_unavailable" }); return report(); }
     let versionText = () => "";
     const versionExit: { exit: number | null; signal: NodeJS.Signals | null } = { exit: null, signal: null };
-    const fs = hostFs(path => protectedPath(path, realHome, caller));
+    const fs = hostFs(realHome, { ...caller, PATH: lookup["PATH"] });
     const installFiles = (path: string) => [path, fs.realpath(join(dirname(path), DEVIN_TELEMETRY_PATH))];
     const identity = new Map<string, CliBinaryStat>();
     const runner = createDevinRunner(undefined, { env: lookup, home: scratch, groups, signalGroup, fs, spawn: (path, args, options) => {
