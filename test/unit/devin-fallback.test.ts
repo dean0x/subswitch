@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { loadConfig, providerConfigFor } from "../../src/config.js";
+import { checkDevinConfigSource } from "../../src/devin-config-source.js";
 import { buildRedirectTable } from "../../src/model-redirect.js";
 
-const load = (raw: object) => loadConfig({ configPath: "/fixture/user.json", env: {}, readFile: () => JSON.stringify(raw) });
+const load = (raw: object) => loadConfig({ configPath: "/fixture/.config/subswitch/config.json", env: {},
+  checkDevinSource: (path, project) => checkDevinConfigSource(path, project, () => "/fixture"), readFile: () => JSON.stringify(raw) });
 
 for (const source of ["devin:swe", "devin:bad/id"]) {
   it(`TP-80 refuses ${source} as an auth fallback source`, () => {

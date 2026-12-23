@@ -511,3 +511,14 @@ it("preserves a plist with a different label and reports a launchctl error or 45
   assert.equal(f.deps.monotonic(), 45_000);
   assert.equal(readFileSync(f.plist, "utf8"), xml);
 });
+
+for (const inRepo of [false, true]) {
+  it(`TP-183 checks a pinned Devin config: repository ${inRepo}`, t => {
+    const f = fixture(t);
+    writeFileSync(f.configPath, '{"providers":{"devin":{"enabled":true}}}');
+    if (inRepo) writeFileSync(join(f.deps.home, ".git"), "");
+    const result = loadServiceConfig(f.configPath, UID);
+    assert.equal(result.ok, !inRepo);
+    if (!result.ok) assert.match(result.error.message, /providers\.devin.*repository/);
+  });
+}

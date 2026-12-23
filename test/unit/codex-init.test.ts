@@ -1,9 +1,11 @@
 import { describe, it } from "node:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import assert from "node:assert/strict";
 import { planCodexEndpoint as planEndpointResult, planCodexSetup as planSetupResult } from "../../src/codex-init.js";
 import { loadConfig, MAX_CONFIG_BYTES, mergeConfigObjects } from "../../src/config.js";
 import { planConfigWrite, type InitFsDeps } from "../../src/init.js";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 
 const unwrap = <T>(result: import("../../src/result.js").Result<T, { message: string }>): T => {
   if (!result.ok) throw new Error(result.error.message);
@@ -133,3 +135,19 @@ describe("user configuration fallback", () => {
     assert.equal(({} as Record<string, unknown>)["injected"], undefined);
   });
 });
+
+for (const inRepo of [false, true]) {
+  it(`TP-183 checks a Devin config before Codex setup: repository ${inRepo}`, async t => {
+    const home = mkdtempSync(join(tmpdir(), "subswitch-codex-source-"));
+    t.after(() => rmSync(home, { recursive: true, force: true }));
+    const paths = { codexConfig: join(home, "config.toml"), subswitchConfig: join(home, "config.json"), project: home };
+    const text = '{"providers":{"devin":{"enabled":true}}}';
+    writeFileSync(paths.subswitchConfig, text);
+    if (inRepo) writeFileSync(join(home, ".git"), "");
+    const result = await planSetupResult({ client: "codex", port: 4141, settingsTarget: "local" }, paths,
+      { readFile: async path => path === paths.subswitchConfig ? text : null, exists: () => false,
+        writeFile: async () => assert.fail("unexpected write") });
+    assert.equal(result.ok, !inRepo);
+    if (!result.ok) assert.match(result.error.message, /providers\.devin.*repository/);
+  });
+}

@@ -1,3 +1,4 @@
+import { checkDevinConfigSource } from "./devin-config-source.js";
 import { ok, err, type Result } from "./result.js";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -145,7 +146,7 @@ export async function planCodexSetup(
         null,
         2,
       ) + "\n";
-    const checked = loadConfig({ configPath: paths.subswitchConfig, env: {}, readFile: () => configContent });
+    const checked = loadConfig({ configPath: paths.subswitchConfig, env: {}, checkDevinSource: checkDevinConfigSource, readFile: () => configContent });
     if (!checked.ok) return invalidSetup(checked.error.message);
     const writes: SetupWrite[] = [
       { path: paths.subswitchConfig, content: configContent, preview: configContent.trimEnd() },

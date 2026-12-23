@@ -212,6 +212,7 @@ export const AGY_EVENTS = {
 } as const satisfies Readonly<Record<string, `agy_${string}`>>;
 
 export const DEVIN_EVENTS = {
+  termsNoticeMissing: "devin_terms_notice_missing",
   ...scopedEvents("devin"),
   acpProtocol: "devin_acp_protocol",
   badModelId: "devin_bad_model_id",

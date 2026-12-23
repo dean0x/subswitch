@@ -74,7 +74,7 @@ import {
 } from "./config.js";
 import { readBoundedRegularFile } from "./bounded-file.js";
 import { createConsoleLogger, isAuthFallbackLogTarget, noopLogger, type Logger } from "./logger.js";
-import { CLAUDE_EVENTS, OPENAI_EVENTS, ANTHROPIC_EVENTS, providerEvents } from "./provider-events.js";
+import { CLAUDE_EVENTS, OPENAI_EVENTS, ANTHROPIC_EVENTS, DEVIN_EVENTS, providerEvents } from "./provider-events.js";
 import { decideRoute } from "./router.js";
 import { createAnthropicForwarder, type AnthropicForwarder, type ForwardedBody } from "./anthropic-passthrough.js";
 import { hasOllamaModelLiteral, sniffLeadingModel, sniffLeadingModelHead, MODEL_SNIFF_BYTES } from "./anthropic-parse.js";
@@ -104,6 +104,7 @@ import { createProviderLifecycle, PROVIDER_SHUTDOWN_MS, waitForProviderCloses } 
 import type { PreparedConfigReload } from "./config-reload.js";
 import { systemClock, type RoutingClock } from "./routing/clock.js";
 import { replyDevinFailure } from "./devin-leg.js";
+import { DEVIN_TERMS_NOTICE, DEVIN_TERMS_NOTICE_ID } from "./devin-contract.js";
 import { notOptedInHandler, removedRouteHandler, replyOllamaRuleOff } from "./provider-opt-in.js";
 import { codexIngressRoute } from "./codex-ingress.js";
 import { rejectCodexUpgrade, type CodexIngressEntry } from "./openai-passthrough.js";
@@ -980,6 +981,10 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
       create: () => createZaiProvider(zai, logger, zaiAuth, routingOptions.providerDeps?.zai?.fetch) } } : {}),
   }, directRequestable(config, "cursor"), directRequestable(config, "agy"), { enabled: ollamaEnabled, startTimeoutMs: ollama.startTimeoutMs });
   if (!generation.ok) return generation;
+  if (directRequestable(config, "devin") && config.providers.devin.termsNotice !== DEVIN_TERMS_NOTICE_ID &&
+      (current === undefined || !directRequestable(current.config, "devin"))) {
+    logger.log("warn", DEVIN_EVENTS.termsNoticeMissing, { notice: DEVIN_TERMS_NOTICE });
+  }
 
   const destinations = enumerateDestinations(config, routingOptions.providerConfigFor);
   // Each snapshot closes over its own routing table.

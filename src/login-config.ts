@@ -1,3 +1,4 @@
+import { checkDevinConfigSource, comparableConfigPath } from "./devin-config-source.js";
 import { isAbsolute, join, resolve } from "node:path";
 import { loadConfig, mergeConfigObjects, resolveConfigCandidates, type Config } from "./config.js";
 import { checkSetupConfigKeys, checkSetupConfigText, parseExistingJson, readSetupConfig, type SetupConfigFs } from "./init.js";
@@ -41,13 +42,12 @@ export const selectLoginConfigPath = (deps: LoginConfigDeps): Result<string, str
     return err("Use an absolute Subswitch config file path without dot segments or extra separators.");
   }
   const project = join(deps.cwd, "subswitch.config.json");
-  const comparable = (name: string) => deps.platform === "darwin" || deps.platform === "win32"
-    ? name.normalize("NFC").toLowerCase() : name;
+  const comparable = (name: string) => comparableConfigPath(name, deps.platform);
   return comparable(path) === comparable(project) ? err(`Cannot write the project config at ${path}.`) : ok(path);
 };
 
 const checkConfigText = (path: string, text: string, deps: LoginConfigDeps): Config | undefined => {
-  const loaded = loadConfig({ configPath: path, env: {}, readFile: () => text });
+  const loaded = loadConfig({ configPath: path, env: {}, checkDevinSource: checkDevinConfigSource, readFile: () => text });
   return loaded.ok && deps.validateConfig(loaded.value.config) ? loaded.value.config : undefined;
 };
 

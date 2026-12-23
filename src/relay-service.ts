@@ -1,3 +1,4 @@
+import { checkDevinConfigSource } from "./devin-config-source.js";
 import { randomUUID } from "node:crypto";
 import {
   closeSync, fchmodSync, lstatSync, mkdirSync, openSync, realpathSync, renameSync, unlinkSync, writeFileSync,
@@ -161,7 +162,7 @@ function readServiceFile(path: string, uid: number | undefined, limit: number, n
 export function loadServiceConfig(configPath: string, uid: number | undefined, parse = loadConfig): ReturnType<typeof loadConfig> {
   const file = readServiceFile(configPath, uid, MAX_CONFIG_BYTES, "config");
   if (!file.ok) return err({ kind: "translate", ...file.error });
-  return parse({ configPath, globalConfigPath: false, env: {}, readFile: () => file.value });
+  return parse({ configPath, globalConfigPath: false, env: {}, checkDevinSource: checkDevinConfigSource, readFile: () => file.value });
 }
 
 function readServicePlist(d: Pick<ServiceDeps, "home" | "uid">, path: string): Result<string | undefined, string> {

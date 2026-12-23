@@ -2,7 +2,7 @@ import type { Stats } from "node:fs";
 import { basename, delimiter, dirname, isAbsolute, join, normalize, sep } from "node:path";
 import { err, ok, type Result } from "./result.js";
 
-const MAX_BINARY_PARENT_DEPTH = 1024;
+export const MAX_BINARY_PARENT_DEPTH = 1024;
 const MAX_SYMLINKS = 40;
 const APP_BUNDLE_SUFFIX = ".app";
 const MAC_ADMIN_GID = 80;

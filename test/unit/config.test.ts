@@ -80,7 +80,7 @@ const loadZai = (zai: Record<string, unknown>) => loadConfig({
 });
 
 it("requires an explicit block for Together, Z.ai and agy", () => {
-  assert.deepEqual(PROVIDER_ADMISSION, { codex: "auto", together: "opt-in", kimi: "auto", gemini: "removed", cursor: "auto", zai: "opt-in", agy: "opt-in", ollama: "auto", devin: "opt-in" });
+  assert.deepEqual(PROVIDER_ADMISSION, { codex: "auto", together: "opt-in", kimi: "auto", gemini: "removed", cursor: "auto", zai: "opt-in", agy: "opt-in", ollama: "auto", devin: "explicit" });
   const loaded = loadZai({});
   assert.ok(loaded.ok);
   const { config } = loaded.value;
