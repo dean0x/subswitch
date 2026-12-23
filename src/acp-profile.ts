@@ -13,6 +13,11 @@ declare const safeInteger: unique symbol;
 /** Peer data is untrusted. Do not put it in a reply or a log. */
 export type AcpPeerError = Readonly<ObjectValue> & { readonly code: number & { readonly [safeInteger]: true } };
 
+export interface AcpProfileFault<E extends string> {
+  readonly error: E | AcpClientError;
+  readonly detail?: string;
+}
+
 export interface AcpProfile<E extends string = never> {
   readonly newSessionMeta?: (server: McpHttpServer) => ObjectValue;
   readonly selectModel: boolean;
@@ -23,7 +28,8 @@ export interface AcpProfile<E extends string = never> {
   /** Receives only eligible single-use allow IDs, in wire order. */
   readonly pickAllow: (candidates: readonly string[]) => string | undefined;
   readonly clientMethod: (method: string) => "continue" | "stop" | "decline";
-  readonly peerError: (error: AcpPeerError, command: AcpRequestKind) => E | AcpClientError;
+  readonly peerError: (error: AcpPeerError, command: AcpRequestKind) => E | AcpClientError | AcpProfileFault<E>;
+  readonly checkSession?: (kind: "reply" | "update", frame: Readonly<ObjectValue>, model: string) => AcpProfileFault<E> | undefined;
   readonly failureDetail?: (error: E | AcpClientError, model: string, listed: readonly string[]) => string | undefined;
   readonly transportEnd: "partial_line" | "process_exited";
 }

@@ -30,7 +30,8 @@ export const allowOnce = { kind: "allow_once", optionId: "yes" };
 export const rejectOnce = { kind: "reject_once", optionId: "no" };
 export const selected = (optionId: string) => ({ outcome: { outcome: "selected", optionId } });
 
-export const fixture = (t: TestContext, { profile = sample, afterNew, peerErrorAt, hooks, models }: {
+export const fixture = (t: TestContext, { profile = sample, beforeNew, afterNew, peerErrorAt, hooks, models }: {
+  beforeNew?: readonly object[];
   profile?: AcpProfile<"sample_error">;
   afterNew?: readonly object[];
   peerErrorAt?: string;
@@ -61,7 +62,7 @@ export const fixture = (t: TestContext, { profile = sample, afterNew, peerErrorA
       send({ id: frame.id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } } });
     } else if (frame.method === "session/new") {
       const result = { sessionId, models: models && { availableModels: models.map((modelId) => ({ modelId })) } };
-      stdout.write([{ id: frame.id, result }, ...(afterNew ?? [])].map(wire).join(""));
+      stdout.write([...(beforeNew ?? []), { id: frame.id, result }, ...(afterNew ?? [])].map(wire).join(""));
     } else if (frame.method === "session/set_model") send({ id: frame.id, result: {} });
   });
   const acp = createAcpClient(child, profile, {

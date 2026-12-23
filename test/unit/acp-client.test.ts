@@ -28,6 +28,29 @@ it("accepts a quiet update between two prompts", async (t) => {
   assert.equal(f.stopped(), false);
 });
 
+for (const when of ["reply", "same read", "during prompt"] as const) {
+  it(`stops on a session check fault at ${when} and keeps its detail`, async (t) => {
+    const notice = update("current_mode_update", { wrong: true });
+    const f = fixture(t, {
+      beforeNew: [notice], afterNew: when === "same read" ? [notice] : [],
+      profile: { ...sample, checkSession: (kind, frame) =>
+        (kind === "reply" ? when === "reply" : frame.wrong === true)
+          ? { error: "sample_error", detail: "Safe session detail." } : undefined },
+    });
+    const opened = await f.open();
+    if (when === "during prompt") {
+      assert.ok(opened.ok);
+      const prompt = f.prompt();
+      f.send(notice);
+      f.finish();
+      assert.deepEqual(await prompt, err("sample_error"));
+    } else assert.deepEqual(opened, err("sample_error"));
+    assert.deepEqual(f.failures, [{ error: "sample_error", detail: "Safe session detail." }]);
+    assert.deepEqual(f.updates, []);
+    assert.equal(f.stopped(), true);
+  });
+}
+
 it("answers an unknown method with -32601 and stops", async (t) => {
   const f = fixture(t);
   assert.ok((await f.open()).ok);

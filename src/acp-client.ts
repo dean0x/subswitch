@@ -129,12 +129,18 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
   let listed: readonly string[] = [];
   let failed: E | AcpClientError | undefined;
 
-  const fail = (error: E | AcpClientError, stop = true): void => {
+  const fail = (error: E | AcpClientError, stop = true, detail?: string): void => {
     if (failed !== undefined) return;
     failed = error;
     for (const call of pending.values()) call.finish(err(error));
     if (stop) child.killGroup();
-    deps.onFailure(error, profile.failureDetail?.(error, model, listed));
+    deps.onFailure(error, detail ?? profile.failureDetail?.(error, model, listed));
+  };
+  const checkSession = (kind: "reply" | "update", frame: ObjectValue): boolean => {
+    const fault = profile.checkSession?.(kind, frame, model);
+    if (fault === undefined) return true;
+    fail(fault.error, true, fault.detail);
+    return false;
   };
   const write = (frame: object, refusal?: "permission_unanswerable"): boolean => {
     const wire = JSON.stringify(frame) + "\n";
@@ -188,6 +194,7 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
     }
     if (sessionId === undefined && pending.get(nextId)?.kind === "session/new") earlySessionId ??= id;
     if (id !== (sessionId ?? earlySessionId)) { fail("acp_protocol"); return; }
+    if (sessionId !== undefined && !checkSession("update", update)) return;
     if (prompted) deps.onUpdate(update);
   };
   /** Set the session in the same read as its reply. The next frame can be an update. */
@@ -210,9 +217,12 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
     if (!call || Object.hasOwn(frame, "error") === Object.hasOwn(frame, "result")) { fail("acp_protocol"); return; }
     if (isPeerError(error)) {
       // Keep the peer error as the first cause when that error stops the child.
-      fail(profile.peerError(error, call.kind));
-    } else if (result && (call.kind !== "session/new" || acceptSession(result))) call.finish(ok(result));
-    else fail("acp_protocol");
+      const fault = profile.peerError(error, call.kind);
+      if (typeof fault === "string") fail(fault);
+      else fail(fault.error, true, fault.detail);
+    } else if (result && (call.kind !== "session/new" || acceptSession(result))) {
+      if (call.kind !== "session/new" || checkSession("reply", result)) call.finish(ok(result));
+    } else fail("acp_protocol");
   };
   child.stdout.on("data", (chunk: unknown) => {
     if (failed !== undefined) return;
