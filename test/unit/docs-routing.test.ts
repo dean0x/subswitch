@@ -82,8 +82,28 @@ it("describes the removed Gemini route and the names it still recognizes", () =>
   ]);
 });
 
-const changelogCategory = (release: string, category: "Added" | "Removed" | "Changed"): string =>
+it("states where Codex sends pictures, the limits, and how to recover", () => {
+  assertClaims("### Pictures on the Codex route", [
+    "The relay sends pictures to OpenAI on a direct request, a redirect to Codex, or a fallback to Codex.",
+    "This includes pictures from earlier Claude turns.", "32 MiB", "20,971,520 characters",
+    "1,500 pictures", "1,500 replaced blocks", "HTTP 400", "The limits of the Codex plan are not confirmed.",
+    "3,000 tokens", "Go back to a turn before the picture, use `/clear`, or use a Claude model.",
+  ]);
+  assertClaims("### Token counting on the Codex leg", ["one token per four request bytes", "3,000 tokens for each picture"]);
+  assert.doesNotMatch(readme, /chars\/4|Images in tool results are dropped on the Codex leg/);
+});
+
+const changelogCategory = (release: string, category: "Added" | "Removed" | "Changed" | "Fixed"): string =>
   release.split(`\n### ${category}\n`)[1]?.split(/^### /m, 1)[0] ?? "";
+
+it("lists the picture changes and redirect result under Unreleased Fixed", () => {
+  const changelog = readFileSync(new URL("../../CHANGELOG.md", import.meta.url), "utf8");
+  const unreleased = changelog.split("\n## [Unreleased]\n")[1]?.split("\n## ")[0] ?? "";
+  const fixed = changelogCategory(unreleased, "Fixed");
+  assert.match(fixed, /^The Codex route no longer follows a redirect answer\.$/m);
+  assert.match(fixed, /The Codex route sends inline pictures from messages and tool results to OpenAI\./);
+  assert.match(fixed, /The Together route uses a short text for a picture in a tool result or a picture with an invalid source\./);
+});
 
 const releaseHeading = /^## (?:\[Unreleased\]|\[\d+\.\d+\.\d+\] - \d{4}-\d{2}-\d{2})\n/;
 const geminiRemovalRelease = (changelog: string): string | undefined =>

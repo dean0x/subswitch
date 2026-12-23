@@ -859,7 +859,8 @@ Together has no budgets and no per-key spend caps, and SubSwitch has no spend co
 
 Each Together request sends the conversation to Together: the system prompt, the
 messages, the tool definitions, the tool results (which can hold the contents of files
-that tools read) and images. Together's terms and data policies apply to this data.
+that tools read) and supported user pictures. Together's terms and data policies apply to this data.
+Together gets a short text instead of a picture in a tool result or a user picture with an invalid source.
 Together thinking is not shown to the client. SubSwitch keeps the reasoning of a turn in
 process memory and sends it back to Together on the next request of the same
 conversation:
@@ -2174,10 +2175,9 @@ The relay returns HTTP 400 if the request exceeds this limit.
 
 ### Token counting on the Codex leg
 
-`/v1/messages/count_tokens` requests that route to the Codex leg return an **estimate**
-rather than forwarding to Anthropic. This is deliberate: forwarding to Anthropic would
-count tokens against a different model's vocabulary and return a misleading count.
-The estimate is the least-wrong option available.
+The Codex leg answers `/v1/messages/count_tokens` locally. It estimates one token per four request bytes, with the result rounded up.
+It excludes base64 data in picture and document blocks in messages and tool results.
+It adds 3,000 tokens for each picture, even if the relay cannot send it. Other routes do not use this rule.
 
 ### `subswitch models --json`
 
@@ -2394,6 +2394,23 @@ Codex sign-in errors include these messages:
 - “The Codex sign-in has ended. Run `codex login` in your own Terminal.”
 - “Subswitch cannot write the Codex sign-in.”
 
+### Pictures on the Codex route
+
+The relay sends pictures to OpenAI on a direct request, a redirect to Codex, or a fallback to Codex.
+This includes pictures from earlier Claude turns. The relay sends inline PNG, JPEG, GIF and WebP pictures in user messages and tool results.
+If it cannot send a picture or document in those positions, it gives the model a short reason instead.
+Configured routing groups still refuse pictures.
+
+- **Limits:** The default request body limit is 32 MiB. Each picture data URL can have at most 20,971,520 characters.
+  The public API limit is 1,500 pictures per request. The relay does not count pictures against that limit.
+  More than 1,500 replaced blocks in one request cause HTTP 400. The limits of the Codex plan are not confirmed.
+- **Cost:** Each turn sends the pictures again. The prompt cache can serve pictures from earlier turns.
+  Public API rules give a cost of at most 3,000 tokens per high-detail picture. No public row confirms this for the newest models.
+- **Recovery:** If the same picture fails on each turn, remove it from the request history or switch routes.
+  Go back to a turn before the picture, use `/clear`, or use a Claude model.
+
+The live check for pictures on the Codex route is still pending.
+
 ## How the Claude reverse leg works
 
 - **Auth:** reads native Claude subscription storage and refreshes a rejected token once.
@@ -2600,15 +2617,12 @@ End-to-end verification against the real CLI and real upstreams:
 
 ## Known limitations
 
-- `count_tokens` for Codex models is a chars/4 estimate — good enough for
-  Claude Code's context bookkeeping, but not exact.
+- [Token counts on the Codex leg](#token-counting-on-the-codex-leg) are estimates, not exact counts.
 - `max_tokens` is not forwarded: the Codex backend rejects `max_output_tokens`
   with a 400 (verified live). Server-side truncation still maps to
   `stop_reason: "max_tokens"`.
 - The Codex backend API is undocumented and can change without notice; unknown
   SSE event types are logged at debug level and ignored.
-- Images in tool results are dropped on the Codex leg (logged as
-  `image_dropped`).
 - One subswitch instance holds the reasoning cache in memory; restarting it
   mid-conversation degrades the next Codex turn to a cache miss.
 - The Together AI route is not live-verified. Some Together wire details, such as

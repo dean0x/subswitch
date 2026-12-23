@@ -64,6 +64,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The Ollama route accepts the `summarized` display value for thinking.
 - A turn with parallel tools on the Cursor route continues when the tool results come in a different order than the calls.
   Before, the relay stopped the turn with HTTP 400. Cursor gets the results in the order of its calls.
+- The Codex route sends inline pictures from messages and tool results to OpenAI.
+  It gives a short reason for each picture or document it cannot send. Its token estimate excludes base64 data and adds a fixed cost per picture.
+  See [Pictures on the Codex route](README.md#pictures-on-the-codex-route) for limits and recovery.
+- The Together route uses a short text for a picture in a tool result or a picture with an invalid source.
+
+The Codex route no longer follows a redirect answer.
 
 ## [0.15.1] - 2026-12-14
 
