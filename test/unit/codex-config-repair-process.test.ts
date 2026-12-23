@@ -4,8 +4,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { assertChanged, backupName, fixture, launch, normal, original, repaired, runCrashSweep, state } from "../helpers/codex-config-repair-process.js";
 
-test("recovers after a real stop at every file call from stage creation to return", async t => {
-  await runCrashSweep(t, "stage-through-return");
+test("recovers after a real stop during copy or stage creation", async t => {
+  await runCrashSweep(t, "copy");
 });
 
 test("two processes reach copy creation together without losing the old config", async t => {

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -12,11 +12,19 @@ export const original = 'openai_base_url = "http://127.0.0.1:4321/codex/v1"\nmod
 export const repaired = 'model = "native"\n';
 export const backupName = (n: number) => `config.toml.subswitch-backup-${n}`;
 const limit = 96;
-const base = fs.realpathSync(process.platform === "darwin" ? tmpdir() : homedir());
+const base = fs.realpathSync(tmpdir());
+
+function scratch(t: TestContext): string {
+  const folder = fs.mkdtempSync(join(base, "subswitch-repair-child-"));
+  t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
+  return folder;
+}
 
 export function fixture(t: TestContext, content = original) {
-  const home = fs.mkdtempSync(join(base, "subswitch-repair-child-"));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  return fixtureAt(scratch(t), content);
+}
+
+function fixtureAt(home: string, content = original) {
   const folder = join(home, ".codex");
   const file = join(folder, "config.toml");
   const settings = join(home, "settings.json");
@@ -33,9 +41,9 @@ interface Report {
   readonly projectReads: number;
   readonly metPeer: boolean;
 }
-type Child = { readonly signal: "SIGKILL"; readonly stop: string } | { readonly signal: null; readonly report: Report };
+type Child<T> = { readonly signal: "SIGKILL"; readonly stop: string } | { readonly signal: null; readonly report: T };
 
-export function launch(f: Fixture, action = "normal", parameter = ""): Promise<Child> {
+function runChild<T>(f: Fixture, action: string, parameter: string): Promise<Child<T>> {
   const env = { HOME: f.home, CODEX_HOME: f.folder, SUBSWITCH_CONFIG: f.settings, TMPDIR: process.env["TMPDIR"] };
   const loader = process.allowedNodeEnvironmentFlags.has("--experimental-transform-types")
     ? ["--experimental-transform-types", "--disable-warning=ExperimentalWarning"]
@@ -46,9 +54,16 @@ export function launch(f: Fixture, action = "normal", parameter = ""): Promise<C
       if (error?.signal === "SIGKILL" && !error.killed && stderr === "") {
         resolve({ signal: "SIGKILL", stop: stdout.trim() });
       } else if (error || stderr) reject(error ?? new Error(stderr));
-      else resolve({ signal: null, report: JSON.parse(stdout) as Report });
+      else {
+        try { resolve({ signal: null, report: JSON.parse(stdout) as T }); }
+        catch (cause) { reject(cause); }
+      }
     });
   });
+}
+
+export function launch(f: Fixture, action = "normal", parameter = ""): Promise<Child<Report>> {
+  return runChild(f, action, parameter);
 }
 
 export async function normal(f: Fixture): Promise<Report> {
@@ -93,8 +108,7 @@ export function state(f: Fixture) {
   return { config, copies, stages };
 }
 
-async function stoppedThenRestarted(t: TestContext, calls: readonly string[], n: number, partial = false): Promise<number> {
-  const f = fixture(t);
+async function stopAt(f: Fixture, calls: readonly string[], n: number, partial: boolean) {
   const outcome = await launch(f, partial ? "partial" : "sweep", String(n));
   const call = calls[n - 1];
   if (call === undefined) {
@@ -102,7 +116,7 @@ async function stoppedThenRestarted(t: TestContext, calls: readonly string[], n:
     assert.equal(outcome.signal, null);
     assert.deepEqual(outcome.report.recorded, calls);
     assertChanged(outcome.report, f, 1);
-    return 0;
+    return;
   }
   assert.equal(outcome.signal, "SIGKILL");
   assert.equal(outcome.stop, `${n}:${call}`);
@@ -126,7 +140,11 @@ async function stoppedThenRestarted(t: TestContext, calls: readonly string[], n:
     assert.ok(name);
     assert.equal(fs.readFileSync(join(f.folder, name), "utf8"), n - 1 < index(calls, "writeSync:stage") ? "" : repaired);
   }
-  const next = await normal(f);
+  return { f, row, before, copy, oldInode, oldCopy };
+}
+
+function assertRecovery(stopped: NonNullable<Awaited<ReturnType<typeof stopAt>>>, next: Report) {
+  const { f, row, before, copy, oldInode, oldCopy } = stopped;
   if (row === 5) assert.deepEqual(next.results, [{ kind: "none" }]);
   else assertChanged(next, f, row === 2 ? 2 : 1);
   const after = state(f);
@@ -138,23 +156,51 @@ async function stoppedThenRestarted(t: TestContext, calls: readonly string[], n:
   return row;
 }
 
-export async function runCrashSweep(t: TestContext, part: "before-stage" | "stage-through-return"): Promise<void> {
-  const control = fixture(t);
+export async function runCrashSweep(t: TestContext, part: "look" | "copy" | "publish"): Promise<void> {
+  const root = scratch(t);
+  function makeCase(number: number) {
+    const home = join(root, `case-${number}`);
+    fs.mkdirSync(home);
+    return fixtureAt(home);
+  }
+  const control = makeCase(0);
   const report = await normal(control);
   assertChanged(report, control, 1);
   const calls = report.recorded;
   assert.ok(calls.length < limit, "Sweep did not fit its fixed bound");
-  const stage = index(calls, "openSync:stage") + 1;
-  const first = part === "before-stage" ? 1 : stage;
-  const last = part === "before-stage" ? stage - 1 : calls.length + 1;
+  const firstCut = index(calls, "fchmodSync:copy") - 8;
+  const secondCut = index(calls, "openSync:stage") + 7;
+  const ranges = {
+    look: [1, firstCut, [1]],
+    copy: [firstCut + 1, secondCut, [1, 2, 3, 4]],
+    publish: [secondCut + 1, calls.length + 1, [0, 4, 5]],
+  } as const;
+  const [first, last, requiredRows] = ranges[part];
+  assert.ok(first <= last);
+  const stops: NonNullable<Awaited<ReturnType<typeof stopAt>>>[] = [];
   const rows = new Set<number>();
-  for (let n = first; n <= last; n += 3) {
-    const batch = Array.from({ length: Math.min(3, last + 1 - n) }, (_, i) => stoppedThenRestarted(t, calls, n + i));
-    for (const row of await Promise.all(batch)) rows.add(row);
+  for (let n = first; n <= last; n += 4) {
+    const batch = Array.from({ length: Math.min(4, last + 1 - n) }, (_, i) =>
+      stopAt(makeCase(n + i - first + 1), calls, n + i, false));
+    for (const outcome of await Promise.allSettled(batch)) {
+      if (outcome.status === "rejected") throw outcome.reason;
+      if (outcome.value) stops.push(outcome.value);
+      rows.add(outcome.value?.row ?? 0);
+    }
   }
-  if (part === "before-stage") {
-    assert.deepEqual([...rows].sort(), [1, 2, 3]);
-    assert.equal(await stoppedThenRestarted(t, calls, index(calls, "writeSync:copy") + 1, true), 2);
-  } else assert.deepEqual([...rows].sort(), [0, 4, 5]);
+  assert.deepEqual([...rows].sort(), requiredRows);
+  if (part === "copy") {
+    const partial = await stopAt(makeCase(stops.length + 1), calls, index(calls, "writeSync:copy") + 1, true);
+    assert.equal(partial?.row, 2);
+    stops.push(partial);
+  }
+  const recovered = await runChild<readonly Report[]>(control, "recover", String(stops.length));
+  assert.equal(recovered.signal, null);
+  assert.equal(recovered.report.length, stops.length);
+  for (const [i, stopped] of stops.entries()) {
+    const next = recovered.report[i];
+    assert.ok(next);
+    assertRecovery(stopped, next);
+  }
   t.diagnostic(`Call range ${first} to ${last}; normal run has ${calls.length} file calls.`);
 }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { TextDecoder } from "node:util";
@@ -15,7 +15,7 @@ const original = `${line()}\nmodel = "native"\n`;
 const repaired = 'model = "native"\n';
 
 function fixture(t: TestContext, contents: string | Buffer = original) {
-  const base = fs.realpathSync(process.platform === "darwin" ? tmpdir() : homedir());
+  const base = fs.realpathSync(tmpdir());
   const home = fs.mkdtempSync(join(base, "subswitch-repair-"));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const folder = join(home, ".codex");
@@ -35,17 +35,20 @@ function fixture(t: TestContext, contents: string | Buffer = original) {
 }
 
 test("removes only the old setup line and keeps the other bytes", async t => {
-  const cases = [
-    [original, repaired],
-    [`${line(subscription)}\r\nmodel = "native"\r\n`, 'model = "native"\r\n'],
-    [`a = 1\n\t${line()}\r\nb = 2\n`, "a = 1\nb = 2\n"],
-    [`a = 1\n${line()}`, "a = 1\n"],
-    [`\uFEFF${line()}\r\n`, "\uFEFF"],
-    [line(), ""],
-    [`\t${line()} \t # keep\r\n`, "\t \t # keep\r\n"],
-    [`title = "日本語🦉"\nnotes = '''\n${line()}\n'''\n"openai_base_url" = "${api}"\n`,
-      `title = "日本語🦉"\nnotes = '''\n${line()}\n'''\n`],
-  ] as const;
+  const cases = [api, subscription].flatMap(endpoint => {
+    const ownLine = line(endpoint);
+    const prefix = `title = "日本語🦉"\nnotes = '''\n${ownLine}\n'''\n`;
+    return [
+      [`${ownLine}\n${repaired}`, repaired],
+      [`${ownLine}\r\nmodel = "native"\r\n`, 'model = "native"\r\n'],
+      [`a = 1\n\t${ownLine}\r\nb = 2\n`, "a = 1\nb = 2\n"],
+      [`a = 1\n${ownLine}`, "a = 1\n"],
+      [`\uFEFF${ownLine}\r\n`, "\uFEFF"],
+      [ownLine, ""],
+      [`\t${ownLine} \t # keep\r\n`, "\t \t # keep\r\n"],
+      [`${prefix}"openai_base_url" = "${endpoint}"\n`, prefix],
+    ] as const;
+  });
   for (const [before, after] of cases) {
     const f = fixture(t, before);
     const [outcome] = await f.run();
@@ -79,9 +82,12 @@ test("uses the running port even when the current address is elsewhere in the fi
 });
 
 test("refuses invalid UTF-8 or invalid TOML with a hit", async t => {
-  for (const before of [Buffer.concat([Buffer.from(original), Buffer.from([0xff])]), `${original}[bad`]) {
+  const marker = "CODEX_FILE_TEXT_MARKER";
+  for (const before of [Buffer.concat([Buffer.from(`${original}# ${marker}`), Buffer.from([0xff])]), `${original}[${marker}`]) {
     const f = fixture(t, before);
-    assert.equal((await f.run())[0]?.kind, "manual");
+    const [result] = await f.run();
+    assert.equal(result?.kind, "manual");
+    assert.ok(!JSON.stringify(result).includes(marker));
     assert.deepEqual(fs.readFileSync(f.file), Buffer.from(before));
     assert.deepEqual(fs.readdirSync(f.folder), ["config.toml"]);
   }
@@ -205,8 +211,12 @@ test("finds at most three homes and continues when one home fails", async t => {
 });
 
 test("ignores empty, relative and dot-dot home values and checks each equal home only once", async t => {
-  for (const value of ["", ".codex", "~/ignored/../.codex", "~/.codex/."]) {
-    const f = fixture(t, 'model = "native"\n');
+  for (const value of ["", "relative-codex", "~/ignored/../other", "~/.codex/."]) {
+    const f = fixture(t, repaired);
+    const other = join(f.home, "other");
+    fs.mkdirSync(other);
+    fs.mkdirSync(join(f.home, "ignored"));
+    fs.writeFileSync(join(other, "config.toml"), original);
     f.env["CODEX_HOME"] = value;
     fs.writeFileSync(f.settings, '{"providers":{"codex":{"authFile":"~/.codex/auth.json"}}}');
     let reads = 0;
@@ -217,11 +227,16 @@ test("ignores empty, relative and dot-dot home values and checks each equal home
     });
     syncBuiltinESMExports();
     try {
-      const { prepare } = await import("../../src/codex-config-repair.js");
+      const { prepare, readDoctorState } = await import("../../src/codex-config-repair.js");
       const run = await prepare(f.input);
       assert.equal(reads, 1);
       assert.deepEqual(run(), [{ kind: "none" }]);
       assert.equal(reads, 2);
+      const doctor = await readDoctorState(f.input);
+      assert.equal(doctor.invalidCodexHome, value === "relative-codex" || value.includes(".."));
+      assert.equal(reads, 3);
+      assert.deepEqual(fs.readdirSync(other), ["config.toml"]);
+      assert.equal(fs.readFileSync(join(other, "config.toml"), "utf8"), original);
     } finally {
       spy.mock.restore();
       syncBuiltinESMExports();
@@ -239,6 +254,9 @@ test("does not print a home with control characters or a system read error", asy
   fs.mkdirSync(f.file);
   const results = await f.run();
   assert.deepEqual(results.map(result => result.kind), ["manual", "manual"]);
+  const [unsafeResult] = results;
+  assert.equal(unsafeResult?.kind, "manual");
+  assert.equal(unsafeResult.file, undefined);
   assert.ok(!JSON.stringify(results).includes("PATH_MARKER"));
   assert.ok(!JSON.stringify(results).includes("EISDIR"));
   assert.equal(fs.readFileSync(join(unsafe, "config.toml"), "utf8"), original);
@@ -363,11 +381,10 @@ test("refuses changes to the original file or folder at the last check", async t
     ["same bytes, new file", f => { fs.renameSync(f.file, join(f.home, "old")); fs.writeFileSync(f.file, original); }, original],
     ["parent mode", f => fs.chmodSync(f.folder, 0o770), original],
     ["new safe folder", f => {
-      fs.renameSync(f.folder, join(f.home, "old"));
-      fs.mkdirSync(f.folder);
-      fs.writeFileSync(f.file, original);
-      fs.linkSync(join(f.home, "old", "config.toml.subswitch-backup-1"), f.backup());
-      fs.unlinkSync(join(f.home, "old", "config.toml.subswitch-backup-1"));
+      const oldFolder = join(f.home, "old");
+      fs.renameSync(f.folder, oldFolder);
+      fs.mkdirSync(f.folder, { mode: 0o700 });
+      for (const name of fs.readdirSync(oldFolder)) fs.renameSync(join(oldFolder, name), join(f.folder, name));
     }, original],
   ];
   for (const [name, change, expected] of cases) {
@@ -385,17 +402,22 @@ test("refuses a changed copy or staged file without deleting a replacement", asy
   for (const target of ["copy", "stage"]) {
     for (const replace of [false, true]) {
       const f = fixture(t);
-      let replacement: string | undefined;
+      const old = join(f.home, "old");
+      const before = target === "copy" ? original : repaired;
+      const edited = before.replace("native", "edited");
+      let changed: string | undefined;
       const restore = atStageSync(t, f.file, path => {
-        const changed = target === "copy" ? f.backup() : path;
-        if (replace) fs.renameSync(changed, join(f.home, "old"));
-        fs.writeFileSync(changed, target === "copy" ? original.replace("native", "edited") : repaired.replace("native", "edited"), { mode: 0o600 });
-        if (replace) replacement = changed;
+        changed = target === "copy" ? f.backup() : path;
+        if (replace) fs.renameSync(changed, old);
+        fs.writeFileSync(changed, edited, { mode: 0o600 });
       });
       try {
         assert.equal((await f.run())[0]?.kind, "manual", `${target}, replacement: ${replace}`);
         assert.equal(f.text(), original);
-        if (replacement) assert.ok(fs.readFileSync(replacement, "utf8").includes("edited"));
+        assert.ok(changed);
+        if (replace || target === "copy") assert.equal(fs.readFileSync(changed, "utf8"), edited);
+        else assert.ok(!fs.existsSync(changed));
+        if (replace) assert.equal(fs.readFileSync(old, "utf8"), before);
       } finally { restore(); }
     }
   }
@@ -499,6 +521,6 @@ test("doctor reports our line, another port, a table and copy names without writ
   }
 });
 
-test("recovers after a real stop at every file call before stage creation", async t => {
-  await runCrashSweep(t, "before-stage");
+test("recovers after a real stop during the initial file checks", async t => {
+  await runCrashSweep(t, "look");
 });

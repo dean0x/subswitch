@@ -12,11 +12,11 @@ registerHooks({
   },
 });
 const { prepare } = await import(new URL("codex-config-repair.ts", src).href);
-const { HOME: home, CODEX_HOME: folder, SUBSWITCH_CONFIG: settings } = process.env;
+let { HOME: home, CODEX_HOME: folder, SUBSWITCH_CONFIG: settings } = process.env;
 const [action, parameter] = process.argv.slice(2);
 const stop = Number(parameter);
 const filesByFd = new Map();
-const recorded = [];
+let recorded = [];
 const real = { ...fs };
 let inRun = false;
 let projectReads = 0;
@@ -72,8 +72,26 @@ for (const name of ["openSync", "closeSync", "fstatSync", "lstatSync", "readSync
 }
 syncBuiltinESMExports();
 
-const run = await prepare({ port: 4321, env: process.env, home });
-inRun = true;
-const results = run();
-inRun = false;
-process.stdout.write(JSON.stringify({ results, recorded, parserLoads, projectReads, metPeer }));
+async function repair() {
+  const env = { ...process.env, HOME: home, CODEX_HOME: folder, SUBSWITCH_CONFIG: settings };
+  const run = await prepare({ port: 4321, env, home });
+  recorded = [];
+  inRun = true;
+  try {
+    const results = run();
+    return { results, recorded, parserLoads, projectReads, metPeer };
+  } finally { inRun = false; }
+}
+
+if (action === "recover") {
+  if (!Number.isInteger(stop) || stop < 1 || stop > 96) throw new Error("Invalid recovery case count.");
+  const root = dirname(home);
+  const reports = [];
+  for (let n = 1; n <= stop; n++) {
+    home = join(root, `case-${n}`);
+    folder = join(home, ".codex");
+    settings = join(home, "settings.json");
+    reports.push(await repair());
+  }
+  process.stdout.write(JSON.stringify(reports));
+} else process.stdout.write(JSON.stringify(await repair()));
