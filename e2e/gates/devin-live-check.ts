@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readlinkSync, readSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, opendir, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, opendir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, normalize, relative } from "node:path";
@@ -11,8 +11,9 @@ import { createCliGroupOwner, trackCliProcess, type CliSpawn } from "../../src/c
 import { isSameBinaryFile, type CliBinaryStat } from "../../src/cli-binary.js";
 import { DEVIN_CONFIG_PATH, DEVIN_TELEMETRY_PATH, DEVIN_VERSION_LINE, DEVIN_VERSION_MAX_BYTES } from "../../src/devin-contract.js";
 import { createDevinRunner, devinChildEnv, devinDataHome, type DevinRunnerIo } from "../../src/devin-runner.js";
+import { isDevinModelId } from "../../src/devin-models.js";
 import { prepareDevinWorkspaces, type DevinWorkspace } from "../../src/devin-workspace.js";
-import { createWire, inspectSession, maskText, MAX_WIRE, modelFacts, observeMcp, safeId, shapeText } from "./devin-live-step1.js";
+import { createWire, configChanges, inspectSession, maskText, MAX_MODEL_LIST, MAX_WIRE, modelFacts, observeMcp, safeId, shapeText } from "./devin-live-step1.js";
 import { askLine, close, confirmLive, parseArguments, privateFolder, type GateIO, type Mode } from "./live-check-shared.js";
 
 const CAPS = { acp: 10, auth: 2, models: 1, version: 1, ps: 32 } as const;
@@ -21,6 +22,7 @@ const TOTAL_MS = 240_000;
 const ACP_MS = 30_000;
 const COMMAND_MS = 10_000;
 const QUIET_MS = 8_000;
+const MODEL_FAMILIES = ["swe", "opus"] as const;
 const VARIANTS = ["none", "sandbox", "config", "both"] as const;
 type Variant = typeof VARIANTS[number];
 const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
@@ -229,14 +231,14 @@ async function runStep1(root: string, mode: Mode, caller: GateIO["env"], realHom
     const abortSignal = commandSignal(kind);
     abortSignal.addEventListener("abort", abort, { once: true });
     if (abortSignal.aborted) abort();
-    const text = kind === "acp" ? () => "" : collect(proc.stdout, MAX_WIRE, () => stopChild("output_limit"));
+    const text = kind === "acp" ? () => "" : collect(proc.stdout, kind === "models" ? MAX_MODEL_LIST : MAX_WIRE, () => stopChild("output_limit"));
     if (kind !== "acp") proc.stdin.end();
     const done = (async () => {
       const exit = await proc.exited;
       clearTimeout(timer);
       abortSignal.removeEventListener("abort", abort);
       const diagnostic = await proc.stderr;
-      return { fault: fault ?? (exit.ok ? null : exit.error), exit: exit.ok ? exit.value.code : null,
+      return { durationMs: Math.round(performance.now() - began), fault: fault ?? (exit.ok ? null : exit.error), exit: exit.ok ? exit.value.code : null,
         signal: exit.ok ? exit.value.signal : null, stdout: text(), stderr: maskText(diagnostic.ok ? diagnostic.value.toString("utf8") : "") };
     })();
     active.add(done);
@@ -358,20 +360,24 @@ async function runStep1(root: string, mode: Mode, caller: GateIO["env"], realHom
         const signedIn = !signedOut && result?.exit === 0 && /\b(?:logged in|signed in|authenticated)\b/u.test(text);
         const state = signedIn ? "signed_in" : signedOut ? "signed_out" : "unknown";
         record(check, [2, 22, 18], result?.fault === null && state === (form === "isolated" ? "signed_in" : "signed_out") && orphanFree(processes),
-          { state, exit: result?.exit, fault: result?.fault ?? (form === "isolated" && signedOut ? "signed_out" : null),
+          { state, durationMs: result?.durationMs, exit: result?.exit, fault: result?.fault ?? (form === "isolated" && signedOut ? "signed_out" : null),
             stdout: maskText(stdout), stderr: result?.stderr, ...processes });
       }
     }
-    const acp = async (check: string, variant: Variant, form: "isolated" | "positive" | "signed-out", session: boolean, shell: boolean) => {
+    let otherModel: string | undefined;
+    const acp = async (check: string, variant: Variant, form: "isolated" | "positive" | "signed-out", session: boolean, shell: boolean,
+      model?: string) => {
       const rules = session ? [4, 7, 8, 11, 13, 14, 17, 18, 19, 21, 22, 25, 35, 36, 37, "O1", "O2", "O10", "O11", "O12", "O13"]
         : [4, 18, 21, 27, 28, "O1", "O11", "O12", "O13"];
       const folder = await make();
-      const step = { variant, flagPosition: "before acp", flagArguments: folder === undefined ? [] :
+      const step = { variant, ...(model === undefined ? {} : { model }), flagPosition: "before acp", flagArguments: folder === undefined ? [] :
         flags(variant, folder).map(arg => arg.startsWith("--") ? arg : "<private-config>"), form };
       if (folder === undefined) { record(check, rules, false, { ...step, fault: "workspace_unavailable" }); return false; }
+      const configPath = join(folder.configHome, DEVIN_CONFIG_PATH), pinned = await readFile(configPath, "utf8");
       const shellHits = shell ? await parent.shell(folder.home) : () => [];
       if (!installUnchanged()) { record(check, [23], false, { fault: "install_changed" }); halt("install_changed"); return false; }
-      const proc = start("acp", binary, [...flags(variant, folder), "acp", "--process-model", "in-process"],
+      const proc = start("acp", binary, [...flags(variant, folder), "acp", "--process-model", "in-process",
+        ...(model === undefined ? [] : ["--model", model])],
         folder.cwd, commandEnv(binary, folder, form));
       if (proc === undefined) { record(check, rules, false, { ...step, fault: "start_refused", ...await after() }); return false; }
       const wire = createWire(proc.proc, proc.began, proc.proc.killGroup, () => halt("unexpected_activity"));
@@ -406,23 +412,26 @@ async function runStep1(root: string, mode: Mode, caller: GateIO["env"], realHom
       const { stdout: _, ...exit } = await proc.done;
       const processes = await after();
       const markers = (form === "positive" ? control : parent).hits();
-      const configPath = join(folder.configHome, DEVIN_CONFIG_PATH);
       const files = session ? await inventory(dirname(folder.cwd)) : undefined;
       const controls = session ? await workspaces.checkControls(folder) : undefined;
       const cwdMode = files?.files.find(row => row.path === "cwd")?.mode;
       const configMode = files?.files.find(row => row.path === `config/${DEVIN_CONFIG_PATH}`)?.mode;
       const signedOut = form === "signed-out";
+      const offered = facts.session.configOptions.find(option => option.id === "model");
+      // Without a sign-in, the CLI accepts a session and offers no model.
+      const signedOutSeen = facts.signInError || facts.sessionAccepted && offered?.values.length === 0;
       const fault = unsafe ?? wire.fault() ?? exit.fault ?? (signedOut && facts.signInError ? null
         : !facts.initAccepted ? "initialize_refused" : !facts.initialize.mcpCapabilities.http ? "http_mcp_unavailable"
           : session && !facts.sessionAccepted ? (facts.signInError ? "signed_out" : "session_refused")
           : session && !facts.quiet ? "quiet_incomplete" : null);
-      const passed = fault === null && orphanFree(processes) && (signedOut ? facts.signInError : facts.rssAtInitializeKiB !== null)
+      const passed = fault === null && orphanFree(processes) && (signedOut ? signedOutSeen : facts.rssAtInitializeKiB !== null)
         && (form === "positive" ? markers.length === 2 : markers.length === 0)
-        && (!session || (files?.complete === true && controls?.ok === true && cwdMode === "0500" && configMode === "0400"));
+        && (!session || (files?.complete === true && controls?.ok === true && cwdMode === "0500" && (configMode === "0400" || configMode === "0600")));
       record(check, rules, passed, { ...step, ...facts, ...exit, fault, markers, shellFiles: shellHits(),
-        ...processes, order: wire.order, ...(session ? { ...files, cwdMode, configMode, controls: controls?.ok,
+        ...processes, order: wire.order, ...(session ? { ...files, cwdMode, configMode, controls: controls?.ok, config: configChanges(pinned, await readFile(configPath, "utf8")),
           cwdAccepted: facts.sessionAccepted && cwdMode === "0500", configFile: `config/${basename(dirname(configPath))}/config.json`,
           mcp: { connected: mcp.length > 0, methods: mcp } } : {}) });
+      otherModel ??= offered?.values.find(value => value !== offered.current && isDevinModelId(value));
       return facts.initAccepted && fault === null;
     };
     let best: Variant | undefined;
@@ -432,7 +441,10 @@ async function runStep1(root: string, mode: Mode, caller: GateIO["env"], realHom
     }
     if (best !== undefined && !signal.aborted) await acp("isolated", best, "isolated", true, false);
     if (!signal.aborted) await acp("positive_control", "none", "positive", true, false);
-    if (best !== undefined && !signal.aborted) await acp("isolated_shell", best, "isolated", true, true);
+    if (best !== undefined && !signal.aborted) await acp("isolated_shell", best, "isolated", true, true, otherModel);
+    for (const family of MODEL_FAMILIES) {
+      if (best !== undefined && !signal.aborted) await acp(`model_${family}`, best, "isolated", true, false, family);
+    }
     if (!signal.aborted) await acp("signed_out_session", best ?? "none", "signed-out", true, false);
   } catch {
     record("run", [18], false, { fault: unsafe ?? "check_failed" });

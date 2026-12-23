@@ -39,6 +39,8 @@ export interface AcpWorkspaceOptions {
   readonly clock?: SweepClock;
 }
 
+const MAX_REWRITE_GROWTH = 1_024;
+
 export type AcpWorkspaceFault<Cause extends string = never> = {
   readonly code: "controls_unavailable";
   readonly cause: "workspace_unsafe" | Cause;
@@ -49,6 +51,8 @@ interface PinnedFile {
   /** Absolute path inside the workspace. */
   readonly path: string;
   readonly content: Buffer;
+  /** Checks a copy that the CLI wrote in place of this file with mode 0600. Without it, each rewrite is refused. */
+  readonly acceptRewrite?: (data: Buffer) => boolean;
 }
 
 interface WorkspaceControls<Workspace extends object, Cause extends string> {
@@ -217,20 +221,23 @@ const writePinnedFile = async (path: string, content: Buffer): Promise<void> => 
 };
 
 const checkPinnedFile = async <Cause extends string>(
-  path: string, expected: Buffer, cause: Cause,
+  { path, content, acceptRewrite }: PinnedFile, cause: Cause,
 ): Promise<Result<void, AcpWorkspaceFault<Cause>>> => {
   const mismatch = () => err({ code: "controls_unavailable", cause } as const);
   const stat = await lstat(path);
-  if (!privateFileMode(stat, 0o400)) return unsafe;
-  if (stat.size !== expected.length) return mismatch();
+  const rewritten = acceptRewrite !== undefined && privateFileMode(stat, 0o600);
+  const expectedMode = rewritten ? 0o600 : 0o400;
+  if (!privateFileMode(stat, expectedMode)) return unsafe;
+  if (rewritten ? stat.size > content.length + MAX_REWRITE_GROWTH : stat.size !== content.length) return mismatch();
   const config = await open(path, constants.O_RDONLY | NO_FOLLOW);
   try {
     const opened = await config.stat();
-    if (!privateFileMode(opened, 0o400) || !sameFile(stat, opened)) return unsafe;
-    const data = Buffer.alloc(expected.length + 1);
+    if (!privateFileMode(opened, expectedMode) || !sameFile(stat, opened)) return unsafe;
+    const data = Buffer.alloc(stat.size + 1);
     const { bytesRead } = await config.read(data, 0, data.length, 0);
-    return bytesRead === expected.length && expected.equals(data.subarray(0, bytesRead))
-      ? ok(undefined) : mismatch();
+    const found = data.subarray(0, bytesRead);
+    if (bytesRead !== stat.size) return mismatch();
+    return (rewritten ? acceptRewrite(found) : content.equals(found)) ? ok(undefined) : mismatch();
   } finally { await config.close(); }
 };
 
@@ -314,8 +321,8 @@ export const prepareAcpWorkspaces = async <Workspace extends object, Cause exten
 
   const owned = new WeakMap<Workspace, { readonly root: string; readonly files: readonly PinnedFile[] }>();
   const checkFiles = async (files: readonly PinnedFile[]): Promise<Result<void, AcpWorkspaceFault<Cause>>> => {
-    for (const { path, content } of files) {
-      const checked = await checkPinnedFile(path, content, profile.contentMismatch);
+    for (const file of files) {
+      const checked = await checkPinnedFile(file, profile.contentMismatch);
       if (!checked.ok) return checked;
     }
     return ok(undefined);

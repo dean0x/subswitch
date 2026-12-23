@@ -1,11 +1,13 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import {
   prepareAcpWorkspaces, type AcpWorkspaceFault, type AcpWorkspaceOptions, type AcpWorkspaceProfile, type AcpWorkspaces,
 } from "./acp-workspace.js";
 import { readBoundedRegularFile } from "./bounded-file.js";
 import { DEVIN_CONFIG_PATH } from "./devin-contract.js";
 import type { DevinCommandFolders } from "./devin-runner.js";
+import { object } from "./plain-object.js";
 import { err, ok, type Result } from "./result.js";
 import { isPrivateFolder } from "./routing/state-dir.js";
 
@@ -53,7 +55,7 @@ export const checkDevinState = (stateDir: string): Result<void, StateFault> => {
   } catch { return unsafe; }
 };
 
-const pinnedConfig = (bridge: string): Buffer => Buffer.from(JSON.stringify({
+const pinnedConfig = (bridge: string) => ({
   auto_update: false, subagents_enabled: false, process_model: "in-process", permission_mode: "normal",
   read_config_from: { agents_standard: false, cursor: false, windsurf: false, claude: false, copilot: false,
     codex: false, kiro: false, opencode: false, zed: false, cloud: false },
@@ -63,7 +65,20 @@ const pinnedConfig = (bridge: string): Buffer => Buffer.from(JSON.stringify({
     "todo", "sidekick", "update_goal", "scripted_tools", "mcp_read_resource", "skill", "read_page_content", "fetch"],
   permissions: { deny: ["read", "edit", "write", "grep", "glob", "exec", "Read(**)", "Write(**)", "Exec(*)", "Fetch(*)"],
     allow: ["mcp_list_servers", "mcp_list_tools"], ask: [`mcp__${bridge}__*`] },
-}));
+});
+
+// The CLI rewrites its config at session start and adds one format version. Refuse each other change.
+const acceptConfigRewrite = (pinned: object) => (data: Buffer): boolean => {
+  try {
+    const text = data.toString("utf8");
+    const parsed = object(JSON.parse(text));
+    if (parsed === undefined) return false;
+    const { version, ...controls } = parsed;
+    // The pinned values have no white space, so a different length shows a repeated key.
+    return typeof version === "number" && Number.isSafeInteger(version) && version >= 0
+      && JSON.stringify(parsed).length === text.replace(/[ \t\r\n]/gu, "").length && isDeepStrictEqual(controls, pinned);
+  } catch { return false; }
+};
 
 const emptyMcpConfig = (path: string): boolean => {
   const data = readBoundedRegularFile(path, MAX_MCP_CONFIG_BYTES, { noFollow: true,
@@ -99,9 +114,11 @@ const profile: AcpWorkspaceProfile<DevinWorkspace, Cause> = {
     },
     createWorkspace: (root, bridgeName) => ok({ bridgeName, cwd: join(root, "cwd"), home: join(root, "home"),
       configHome: join(root, "config"), sessions: join(root, "sessions") }),
-    pinnedFiles: (_root, workspace) => ok([
-      { path: join(workspace.configHome, DEVIN_CONFIG_PATH), content: pinnedConfig(workspace.bridgeName) },
-    ]),
+    pinnedFiles: (_root, workspace) => {
+      const config = pinnedConfig(workspace.bridgeName);
+      return ok([{ path: join(workspace.configHome, DEVIN_CONFIG_PATH), content: Buffer.from(JSON.stringify(config)),
+        acceptRewrite: acceptConfigRewrite(config) }]);
+    },
     check: () => pass,
   }),
 };

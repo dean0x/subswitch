@@ -50,11 +50,12 @@ async function runFake(name: string, args: string[]) {
   }
   if (args[0] === "models") {
     diag();
-    json({ models: [{ id: "opus-4.6", name: account, organization: privateText }, { id: privateText }], account });
+    json({ families: [{ id: "opus", name: account, models: [{ id: "opus-4.6", name: account, organization: privateText }, { id: privateText }] }], account });
     return;
   }
   const acp = args.indexOf("acp"), positive = process.env["XDG_CONFIG_HOME"] === undefined;
-  if (acp < 0 || args[acp + 1] !== "--process-model" || args[acp + 2] !== "in-process") { process.exitCode = 2; return; }
+  if (acp < 0 || args[acp + 1] !== "--process-model" || args[acp + 2] !== "in-process"
+    || args[acp + 3] !== undefined && args[acp + 3] !== "--model") { process.exitCode = 2; return; }
   if (has("rejectBoth") && args.includes("--sandbox") && args.includes("--config")) { diag(); process.exitCode = 2; return; }
   const input = createInterface({ input: process.stdin });
   let frames = 0;
@@ -90,6 +91,7 @@ async function runFake(name: string, args: string[]) {
     const headers = { [header.name]: header.value, "content-type": "application/json" };
     const signal = AbortSignal.timeout(2_000);
     update("available_commands_update");
+    json({ jsonrpc: "2.0", method: "_fixture.dev/state", params: { state: privateText } });
     if ("update" in scenario) { update(scenario.update); return; }
     const post = (method: string, id: number, params: object, extra = {}) => fetch(server.url as string, { method: "POST",
       headers: { ...headers, ...extra }, body: JSON.stringify({ jsonrpc: "2.0", method, id, params }), signal });
@@ -113,8 +115,9 @@ async function runFake(name: string, args: string[]) {
     if (sessions !== undefined) await writeFile(join(sessions, "session.json"), privateText, { mode: 0o600 });
     if (process.env["SHELL"] !== undefined) throw Error("unexpected_shell");
     if (await readFile(join(home, shellFiles[0] ?? ""), "utf8").catch(() => "") !== "") await writeFile(join(root, ".zshrc-marker"), "");
-    respond({ sessionId: account, modes: { availableModes: [{ id: "normal", name: account }] },
-      models: { availableModels: [{ modelId: "opus-4.6", name: account }] }, configOptions: [{ id: "mode", name: account }], _meta: privateText });
+    respond({ sessionId: account, modes: { currentModeId: "normal", availableModes: [{ id: "normal", name: account }] },
+      models: { availableModels: [{ modelId: "opus-4.6", name: account }] }, configOptions: [{ id: "model", name: account, currentValue: "opus-4.6",
+        options: [{ value: "opus-4.6", name: account }, { value: privateText }] }], _meta: privateText });
     update("usage_update");
   }
 }

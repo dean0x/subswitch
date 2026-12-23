@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
 import { createLedger, hostFs, runDevinGate } from "../../e2e/gates/devin-live-check.js";
-import { sendStep1Request, shapeText } from "../../e2e/gates/devin-live-step1.js";
+import { configChanges, sendStep1Request, shapeText } from "../../e2e/gates/devin-live-step1.js";
 
 type DevinFs = ReturnType<typeof hostFs>;
 const temp = async (t: TestContext) => {
@@ -34,15 +34,18 @@ const expectDry = async (t: TestContext, scenario: string, expected: number) => 
 it("runs step 1 in CI without a terminal and keeps only bounded observations", async t => {
   const report = await expectDry(t, "pass", 0);
   assert.equal(report.liveCheck, "not run");
-  assert.deepEqual(report.counts, { acp: 8, auth: 2, models: 1, version: 1, ps: 25 });
+  assert.deepEqual(report.counts, { acp: 10, auth: 2, models: 1, version: 1, ps: 31 });
   const checks = new Map<string, Record<string, unknown>>(report.checks.map((row: { check: string }) => [row.check, row]));
   assert.match(JSON.stringify(checks.get("auth")), /logged in as <word>/);
-  assert.match(JSON.stringify(checks.get("models")), /opus-4.6/);
+  assert.match(JSON.stringify(checks.get("models")), /"ids":\["opus"\].*"name":"models".*"ids":\["opus-4.6","<other>"\]/);
+  assert.match(JSON.stringify(checks.get("isolated")), /"currentMode":"normal".*"current":"opus-4.6","values":\["opus-4.6","<other>"\]/);
   assert.match(JSON.stringify(checks.get("positive_control")), /"markers":\["hook","mcp"\]/);
   assert.match(JSON.stringify(checks.get("isolated")), /"files":\[.*sessions\/session.json/);
   assert.match(JSON.stringify(checks.get("isolated")), /"methods":\[.*initialize.*tools\/list/);
   assert.match(JSON.stringify(checks.get("isolated")), /"spawnToSessionMs":\d+.*"rssKiB":\d+/);
   assert.match(JSON.stringify(checks.get("isolated")), /available_commands_update.*session\/new:reply.*usage_update/);
+  assert.match(JSON.stringify(checks.get("isolated")), /"event":"extension","observed":\{"method":"_fixture.dev\/state","keys":\["state"\]\}/);
+  assert.match(JSON.stringify(checks.get("isolated")), /"config":\{"parsed":true,"added":\[\],"removed":\[\],"changed":\[\]\}/);
   assert.match(JSON.stringify(checks.get("signed_out_session")), /-32000.*reason/);
 });
 
@@ -69,6 +72,12 @@ it("shows an unknown version line only as character classes", () => {
   assert.equal(shapeText("devin 3000.17.27 (Ab12-x)\n"), "aaaaa 9999.99.99 (Aa99-a)\n");
   assert.equal(shapeText("user@host/\u00e9"), "aaaa?aaaa??");
   assert.equal(shapeText("x".repeat(500)).length, 200);
+});
+
+it("names the config keys that the CLI changes and keeps no value", () => {
+  assert.deepEqual(configChanges('{"a":{"b":true,"c":["x"]},"d":1}', '{"a":{"b":false,"c":["x"]},"e":{"f":"private text"},"g h":1}'), {
+    parsed: true, added: [{ key: "e.f", type: "string" }, { key: "<other>", type: "number" }], removed: ["d"], changed: ["a.b"] });
+  assert.equal(configChanges("{}", "not json").parsed, false);
 });
 
 it("blocks every request method except initialize and session/new before a write", () => {

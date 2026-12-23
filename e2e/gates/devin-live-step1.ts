@@ -6,11 +6,14 @@ import { object, type ObjectValue } from "../../src/plain-object.js";
 import { SUBSWITCH_VERSION } from "../../src/version.js";
 
 export const MAX_WIRE = 256 * 1024;
+export const MAX_MODEL_LIST = 4 * 1024 * 1024;
+const MAX_MODELS = 1_024;
 const safeName = (value: unknown, pattern: RegExp): string =>
   typeof value === "string" && value.length <= 64 && pattern.exec(value)?.[0] === value ? value : "<other>";
 export const safeId = (value: unknown) => safeName(value, /^[A-Za-z0-9_.-]+$/u);
 const label = (value: unknown) => safeName(value, /^[A-Za-z_][A-Za-z0-9_-]*$/u);
-const methodName = (value: unknown) => safeName(value, /^[A-Za-z_][A-Za-z0-9_-]*(?:\/[A-Za-z_][A-Za-z0-9_-]*)*$/u);
+const methodName = (value: unknown) => safeName(value, /^[A-Za-z_][A-Za-z0-9_.-]*(?:\/[A-Za-z_][A-Za-z0-9_.-]*)*$/u);
+const metaKeys = (result: ObjectValue | undefined) => Object.keys(object(result?._meta) ?? {}).slice(0, 64).map(methodName);
 const list = (value: unknown): readonly unknown[] => Array.isArray(value) ? value.slice(0, 64) : [];
 const ids = (value: unknown, key: string) => list(value).map(row => safeId(object(row)?.[key]));
 const keys = (value: unknown) => Object.keys(object(value) ?? {}).slice(0, 64).map(label);
@@ -28,12 +31,37 @@ const json = (text: string): unknown => { try { return JSON.parse(text); } catch
 const type = (value: unknown) => value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
 const fields = (value: unknown) => Object.entries(object(value) ?? {}).slice(0, 64)
   .map(([key, field]) => ({ name: label(key), type: type(field) }));
+const ID_FIELDS = new Set(["id", "slug", "model_uid"]);
+const rowFacts = (rows: readonly unknown[], depth: number): object => {
+  const shapes = new Map(rows.flatMap(fields).map(field => [`${field.name}:${field.type}`, field]));
+  const nested = [...shapes.values()].filter(field => field.type === "array" && field.name !== "<other>").slice(0, 8);
+  return { count: rows.length, fields: [...shapes.values()].slice(0, 64),
+    ids: rows.map(row => typeof row === "string" ? safeId(row)
+      : Object.entries(object(row) ?? {}).filter(([key]) => ID_FIELDS.has(key)).map(([, value]) => safeId(value)).join(" ")),
+    ...(depth >= 3 ? {} : { nested: nested.map(({ name }) => ({ name, rows: rowFacts(rows.flatMap(row => {
+      const value = object(row)?.[name];
+      return Array.isArray(value) ? value : [];
+    }).slice(0, MAX_MODELS), depth + 1) })) }) };
+};
 export const modelFacts = (text: string) => {
   const body = json(text);
-  const models = Array.isArray(body) ? body : object(body)?.models;
-  if (!Array.isArray(models)) return { valid: false, fields: fields(body), masked: maskText(text) };
-  return { valid: models.length <= 64 && models.every(row => object(row) !== undefined), fields: fields(body),
-    models: list(models).map(row => ({ fields: fields(row), id: safeId(object(row)?.id ?? object(row)?.modelId) })) };
+  const families = object(body)?.families;
+  if (!Array.isArray(families)) return { valid: false, fields: fields(body), masked: maskText(text) };
+  return { valid: families.length <= MAX_MODELS && families.every(row => object(row) !== undefined), fields: fields(body),
+    families: rowFacts(families.slice(0, MAX_MODELS), 0) };
+};
+const flat = (value: unknown, path = "", depth = 0): readonly (readonly [string, unknown])[] => {
+  const fieldsOf = object(value);
+  return fieldsOf === undefined || depth >= 8 ? [[path, value]]
+    : Object.entries(fieldsOf).slice(0, 128).flatMap(([key, field]) => flat(field, path === "" ? label(key) : `${path}.${label(key)}`, depth + 1));
+};
+// Name each key that the CLI changes in the private config. Keep no value.
+export const configChanges = (before: string, after: string) => {
+  const old = new Map(flat(json(before))), now = new Map(flat(json(after)));
+  return { parsed: object(json(after)) !== undefined,
+    added: [...now].filter(([key]) => !old.has(key)).map(([key, value]) => ({ key, type: type(value) })),
+    removed: [...old.keys()].filter(key => !now.has(key)),
+    changed: [...old].filter(([key, value]) => now.has(key) && JSON.stringify(now.get(key)) !== JSON.stringify(value)).map(([key]) => key) };
 };
 
 // This gate does not use the normal ACP sender, which can start a model turn.
@@ -50,15 +78,22 @@ const replyFacts = (frame: ObjectValue) => {
 const initFacts = (result: ObjectValue | undefined) => {
   const capability = object(object(result?.agentCapabilities)?.mcpCapabilities);
   const version = object(result?.agentInfo)?.version;
-  return { protocolVersion: number(result?.protocolVersion), mcpCapabilities: { http: capability?.http === true,
+  return { metaKeys: metaKeys(result), protocolVersion: number(result?.protocolVersion), mcpCapabilities: { http: capability?.http === true,
     sse: capability?.sse === true, fields: fields(capability) }, authMethods: ids(result?.authMethods, "id"),
     agentVersion: typeof version === "string" && /^\d{1,9}(?:\.\d{1,9}){1,3}$/u.exec(version)?.[0] === version ? version : null };
 };
 const sessionFacts = (result: ObjectValue | undefined) => ({
+  metaKeys: metaKeys(result),
+  currentMode: safeId(object(result?.modes)?.currentModeId),
   modeIds: ids(object(result?.modes)?.availableModes, "id"),
   modelIds: ids(object(result?.models)?.availableModels, "modelId"),
   modelListPresent: Array.isArray(object(result?.models)?.availableModels),
   configOptionIds: ids(result?.configOptions, "id"),
+  configOptions: list(result?.configOptions).map(option => {
+    const row = object(option);
+    const values = list(row?.options).flatMap(entry => Array.isArray(object(entry)?.options) ? list(object(entry)?.options) : [entry]);
+    return { id: safeId(row?.id), current: safeId(row?.currentValue), values: values.map(value => safeId(object(value)?.value)) };
+  }),
 });
 
 export interface WireFacts {
@@ -106,8 +141,13 @@ export const createWire = (child: CliProcess<string>, started: number, stop: () 
     if (typeof frame.method === "string") {
       if (frame.method === "session/update" && frame.id === undefined) {
         const update = object(object(frame.params)?.update)?.sessionUpdate;
-        record("update", { kind: label(update) });
+        record("update", { kind: label(update), ...(update !== "current_mode_update" ? {}
+          : { mode: safeId(object(object(frame.params)?.update)?.currentModeId) }) });
         if (typeof update !== "string" || !quietUpdates.has(update)) { fail("unexpected_activity"); unsafe(); }
+      } else if (frame.id === undefined && frame.method.startsWith("_")) {
+        // ACP permits extension notifications, and a client can ignore them.
+        record("extension", { method: methodName(frame.method), keys: keys(frame.params),
+          ...(object(frame.params)?.channel === undefined ? {} : { channel: safeId(object(frame.params)?.channel), level: safeId(object(frame.params)?.level) }) });
       } else {
         record("agent_request", { method: methodName(frame.method) });
         reject(frame.method, frame.id);

@@ -132,6 +132,31 @@ for (const [label, change] of [
   assert.deepEqual(await maker.checkControls(folders), changed);
 });
 
+const rewritten = (text: string) => `${JSON.stringify({ ...JSON.parse(text), version: 1 }, null, 2)}\n`;
+for (const [label, change, fileMode, expected] of [
+  ["only the format version", rewritten, 0o600, ok(undefined)],
+  ["no format version", (text: string) => text, 0o600, changed],
+  ["a version that is not a number", (text: string) => rewritten(text).replace('"version": 1', '"version": "1"'), 0o600, changed],
+  ["a changed permission", (text: string) => rewritten(text).replace('"normal"', '"bypass"'), 0o600, changed],
+  ["a removed denial", (text: string) => rewritten(text).replace('"Exec(*)",', ""), 0o600, changed],
+  ["a new allow rule", (text: string) => rewritten(text).replace('"mcp_list_servers"', '"mcp_list_servers", "exec"'), 0o600, changed],
+  ["a new key", (text: string) => rewritten(text).replace('"version": 1', '"version": 1, "otel": {}'), 0o600, changed],
+  ["a repeated key", (text: string) => rewritten(text).replace('"auto_update": false', '"auto_update": true, "auto_update": false'), 0o600, changed],
+  ["too much data", (text: string) => rewritten(text) + " ".repeat(2_048), 0o600, changed],
+  ["invalid JSON", () => "{", 0o600, changed],
+  ["a mode for other users", rewritten, 0o644, unsafe],
+  ["the format version in the read-only file", rewritten, 0o400, changed],
+] as const) it(`checks a config that the CLI wrote again: ${label}`, async (t) => {
+  const maker = await prepare(await stateFor(t));
+  const folders = await create(maker);
+  const path = configPath(folders);
+  const text = await readFile(path, "utf8");
+  await rm(path);
+  await writeFile(path, change(text));
+  await chmod(path, fileMode);
+  assert.deepEqual(await maker.checkControls(folders), expected);
+});
+
 for (const [label, data, expected] of [
   ["empty document", "{}", ok(undefined)],
   ["empty server map", '{\n  "mcpServers": { }\n}\n', ok(undefined)],

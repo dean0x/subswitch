@@ -4,10 +4,10 @@ import * as models from "../../src/devin-models.js";
 
 it("lists the qualified Devin families with source, version and unknown billing", () => {
   assert.equal(models.DEVIN_MODEL_QUALIFIER, "devin:");
-  assert.deepEqual(models.DEVIN_FAMILIES.map(({ id }) => id), ["opus", "sonnet", "swe", "codex", "gemini"]);
+  assert.deepEqual(models.DEVIN_FAMILIES.map(({ id }) => id), ["swe", "fable", "opus", "sonnet", "gemini", "gpt", "claude"]);
   for (const { source, checkedOn, cliVersion, billing } of models.DEVIN_FAMILIES) {
     assert.deepEqual({ source, checkedOn, cliVersion, billing }, {
-      source: "https://docs.devin.ai/cli/models", checkedOn: "2026-12-22", cliVersion: "3000.17.27", billing: "unknown",
+      source: "devin models list", checkedOn: "2026-12-23", cliVersion: "3000.18.2", billing: "unknown",
     });
   }
 });
