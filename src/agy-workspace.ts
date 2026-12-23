@@ -6,7 +6,7 @@ import {
   folderMode, NO_FOLLOW, optionalStat, prepareAcpWorkspaces, privateFileMode, sameFile,
   type AcpWorkspaceFault, type AcpWorkspaceOptions, type AcpWorkspaceProfile,
 } from "./acp-workspace.js";
-export type { AcpProcessQueryError as AgyProcessQueryError, AcpStartTime as AgyStartTime } from "./acp-workspace.js";
+export type { AcpStartTime as AgyStartTime } from "./acp-workspace.js";
 import { AGY_HOOK_CONTRACT } from "./agy-contract.js";
 import { AGY_ALLOW_RECORD_BYTES, AGY_DENIAL_MARKER, agyBridgeKey, type AgyHookEvidence } from "./agy-controls.js";
 import { AGY_FIXED_LIMITS } from "./agy-limits.js";

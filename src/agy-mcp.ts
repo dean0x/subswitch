@@ -4,7 +4,7 @@ import type { AgyErrorCode } from "./agy-errors.js";
 import type { AgyProcess } from "./agy-runner.js";
 
 export type { AcpBridgeCall as AgyMcpCall } from "./acp-bridge.js";
-export type { McpTool as AgyMcpTool, McpToolResult as AgyMcpToolResult } from "./acp-rpc.js";
+export type { McpToolResult as AgyMcpToolResult } from "./acp-rpc.js";
 
 export const AGY_MCP_PATH = "/__subswitch/agy/mcp";
 export type AgyMcpTurn = AcpBridgeTurn<AgyErrorCode>;

@@ -11,7 +11,7 @@ import { cliChildEnv } from "./cursor-runner.js";
 import { err, ok, type Result } from "./result.js";
 
 export { createCliGroupOwner as createAgyGroupOwner } from "./cli-process.js";
-export type { CliBinaryFs as AgyBinaryFs, CliBinaryStat as AgyBinaryStat } from "./cli-binary.js";
+export type { CliBinaryStat as AgyBinaryStat } from "./cli-binary.js";
 
 type AgyInstall = { readonly binaryPath: string; readonly layout: "native" };
 type CheckedInstall = AgyInstall & { readonly stat: CliBinaryStat };
