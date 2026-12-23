@@ -7,9 +7,10 @@ import { isDeepStrictEqual, promisify } from "node:util";
 import { homedir } from "node:os";
 import { createAgyLeg, replyAgyFailure, type AgyLegProbe, type AgyLegRuntime } from "./agy-leg.js";
 import { AGY_MCP_PATH, createAgyMcp, type AgyMcp } from "./agy-mcp.js";
-import { createAgyGroupOwner, createAgyRunner, type AgyRunner, type AgyStartError } from "./agy-runner.js";
+import { createAgyRunner, type AgyRunner, type AgyStartError } from "./agy-runner.js";
 import { AGY_LOGIN_COMMAND } from "./agy-contract.js";
-import { prepareAgyWorkspaces, type AgyProcessQueryError, type AgyStartTime, type AgyWorkspaceOptions } from "./agy-workspace.js";
+import { prepareAgyWorkspaces, type AgyStartTime, type AgyWorkspaceOptions } from "./agy-workspace.js";
+import type { AcpProcessQueryError, AcpStartTime } from "./acp-workspace.js";
 import { OLLAMA_ERRORS, renderOllamaError, type OllamaErrorCode } from "./ollama-errors.js";
 import { createOllamaHandler } from "./ollama-handler.js";
 import { formatOllamaAddress } from "./ollama-address.js";
@@ -26,9 +27,9 @@ import type { CursorModelLookups } from "./cursor-models.js";
 import { createCursorMcpPreflight } from "./cursor-mcp-list.js";
 import { CursorRegistry, registeredRunner } from "./cursor-registry.js";
 import {
-  createCursorRunner, prepareCursorFolders, resolveCursorBinary, type CliSpawn,
-  type CursorFolders, type CursorRunner, type SignalGroup,
+  createCursorRunner, prepareCursorFolders, resolveCursorBinary, type CursorFolders, type CursorRunner,
 } from "./cursor-runner.js";
+import { createCliGroupOwner, type CliSpawn, type SignalGroup } from "./cli-process.js";
 import { CursorUsageRecorder } from "./cursor-usage.js";
 import { prepareCursorWorkspaces } from "./cursor-workspace.js";
 import { isPrivateFolder, subswitchStateDir, subswitchStatePath } from "./routing/state-dir.js";
@@ -438,8 +439,8 @@ const spawnCli: CliSpawn = (path, args, { cwd, env }) => spawn(path, args, {
   cwd, env: { ...env, NODE_V8_COVERAGE: undefined }, detached: true, stdio: "pipe",
 });
 
-const queryAgyProcess = (pid: number, fields: readonly string[], timeout = 200):
-Promise<Result<string, AgyProcessQueryError>> => new Promise((resolve) => {
+const queryAcpProcess = (pid: number, fields: readonly string[], timeout = 200):
+Promise<Result<string, AcpProcessQueryError>> => new Promise((resolve) => {
   if (!Number.isInteger(pid) || pid <= 1 || pid > 0x7fffffff) { resolve(err("query_failed")); return; }
   execFile("/bin/ps", ["-p", String(pid), ...fields], {
     env: { LC_ALL: "C", TZ: "UTC" }, timeout, killSignal: "SIGKILL", maxBuffer: 256,
@@ -452,22 +453,24 @@ Promise<Result<string, AgyProcessQueryError>> => new Promise((resolve) => {
   });
 });
 
-export const readAgyProcessStartTime: AgyStartTime = async (pid, timeout) => {
-  const output = await queryAgyProcess(pid, ["-o", "pid=", "-o", "lstart="], timeout);
+const readAcpProcessStartTime: AcpStartTime = async (pid, timeout) => {
+  const output = await queryAcpProcess(pid, ["-o", "pid=", "-o", "lstart="], timeout);
   if (!output.ok) return output;
   const time = new RegExp(`^${pid} +([^\\r\\n]+)$`).exec(output.value)?.[1];
   return time === undefined ? err("query_failed") : ok(time);
 };
 
+export const readAgyProcessStartTime: AgyStartTime = readAcpProcessStartTime;
+
 // Read the group ID only for this relay. Never signal the relay's own group in a sweep.
-const readRelayGroup = async (): Promise<number | undefined> => {
-  const output = await queryAgyProcess(process.pid, ["-o", "pgid="]);
+const readRelayGroupId = async (): Promise<number | undefined> => {
+  const output = await queryAcpProcess(process.pid, ["-o", "pgid="]);
   if (!output.ok) return undefined;
   const group = Number(output.value);
   return Number.isInteger(group) && group > 0 ? group : undefined;
 };
 
-const signalAgyGroup = (pid: number, signal: NodeJS.Signals | 0): "sent" | "gone" | "unknown" => {
+const signalAcpGroup = (pid: number, signal: NodeJS.Signals | 0): "sent" | "gone" | "unknown" => {
   if (!Number.isInteger(pid) || pid <= 1 || pid > 0x7fffffff || pid === process.pid) return "unknown";
   try { return process.kill(-pid, signal) ? "sent" : "unknown"; }
   catch (error) { return error instanceof Error && "code" in error && error.code === "ESRCH" ? "gone" : "unknown"; }
@@ -485,11 +488,11 @@ const signalCliGroup: SignalGroup = (pid, signal) => {
 /** Build a runner without file access or a child start. Each command checks the install first. */
 export const resolveLiveAgy = (
   binaryPath: string | undefined, env: Readonly<NodeJS.ProcessEnv> = process.env,
-  admitSpawn?: (kind: "acp" | "version") => boolean, groups?: ReturnType<typeof createAgyGroupOwner>,
+  admitSpawn?: (kind: "acp" | "version") => boolean, groups?: ReturnType<typeof createCliGroupOwner>,
 ): AgyRunner => {
   const fs = liveCliBinaryFs();
-  return createAgyRunner(binaryPath, { env, spawn: spawnCli, signalGroup: (pid, signal) => signalAgyGroup(pid, signal) === "sent",
-    processIdentity: { startTime: readAgyProcessStartTime, gone: (pid) => signalAgyGroup(pid, 0) === "gone" },
+  return createAgyRunner(binaryPath, { env, spawn: spawnCli, signalGroup: (pid, signal) => signalAcpGroup(pid, signal) === "sent",
+    processIdentity: { startTime: readAcpProcessStartTime, gone: (pid) => signalAcpGroup(pid, 0) === "gone" },
     ...(groups === undefined ? {} : { groups }), ...(admitSpawn === undefined ? {} : { admitSpawn }), fs: {
     ...fs,
     readHeader: (path, maxBytes) => {
@@ -662,16 +665,20 @@ const createCursorProvider = (ownedPort: () => number | undefined, sweep: () => 
   return { get restartOnly() { return restartOnly; }, close, viewFor };
 };
 
-const agySweepProcesses = { groupId: readRelayGroup, startTime: readAgyProcessStartTime, signalGroup: signalAgyGroup };
+const acpSweepProcesses = { groupId: readRelayGroupId, startTime: readAcpProcessStartTime, signalGroup: signalAcpGroup };
 
-const prepareLiveAgyState = async (port: number, options: AgyWorkspaceOptions,
+const prepareAcpState = async <Workspaces, Fault>(prepare: (stateDir: string) => Promise<Result<Workspaces, Fault>>,
   env: Readonly<NodeJS.ProcessEnv> = process.env, home = homedir()) => {
   const state = await subswitchStateDir(env, home);
   if (!state.ok) return err({ code: "controls_unavailable", cause: "workspace_unsafe" } as const);
-  const workspaces = await prepareAgyWorkspaces(state.value, port, options);
+  const workspaces = await prepare(state.value);
   if (!workspaces.ok) return workspaces;
   return ok({ stateDir: state.value, workspaces: workspaces.value });
 };
+
+const prepareLiveAgyState = (port: number, options: AgyWorkspaceOptions,
+  env?: Readonly<NodeJS.ProcessEnv>, home?: string) =>
+  prepareAcpState((stateDir) => prepareAgyWorkspaces(stateDir, port, options), env, home);
 
 /** Doctor prepares a separate workspace without a sweep, and can only check the version. */
 export const liveAgyDoctorDeps = (config: Config, options: {
@@ -689,38 +696,56 @@ export const liveAgyDoctorDeps = (config: Config, options: {
 };
 
 const prepareLiveAgy = async (port: number, provider: Config["providers"]["agy"], sweep: () => boolean,
-  groups: ReturnType<typeof createAgyGroupOwner>) => {
+  groups: ReturnType<typeof createCliGroupOwner>) => {
   const ready = await prepareLiveAgyState(port, { sweep, sweepBudgetMs: Math.floor(provider.startTimeoutMs / 3),
-    processes: agySweepProcesses });
+    processes: acpSweepProcesses });
   if (!ready.ok) return err(ready.error.code);
   return ok({ ...ready.value, runner: resolveLiveAgy(provider.binaryPath, process.env, undefined, groups) });
 };
 
-const createAgyProvider = (ownedPort: () => number | undefined, sweep: () => boolean,
-  logger: Logger, mcp: AgyMcp, deps?: ProviderDepsById["agy"]) => {
-  const groups = createAgyGroupOwner((pid, signal) => signalAgyGroup(pid, signal) === "sent");
-  let started: { readonly settings: AgyRestartSettings; readonly leg: ReturnType<typeof createAgyLeg> } | undefined;
+type AcpProviderLeg = ProviderHandler & { close(): Promise<void> };
+type AcpPrepareTest<Prepared, Fault> = {
+  readonly prepare: (port: number, binaryPath: string | undefined, sweep: () => boolean) => Promise<Result<Prepared, Fault>>;
+};
+
+interface AcpProviderOptions<Settings, Restart, Prepared, Fault, TestDeps> {
+  readonly createLeg: (settings: Settings, pingIntervalMs: number, hooks: {
+    readonly onStart: () => void;
+    readonly prepare: () => Promise<Result<Prepared & { readonly port: number }, Fault | "controls_unavailable">>;
+  }, testDeps?: TestDeps) => AcpProviderLeg;
+  readonly prepareLive: (port: number, settings: Settings, sweep: () => boolean,
+    groups: ReturnType<typeof createCliGroupOwner>) => Promise<Result<Prepared, Fault>>;
+  readonly restartSettings: (settings: Settings) => Restart;
+  readonly replyShuttingDown: (res: ServerResponse) => void;
+  readonly testDeps?: TestDeps;
+}
+
+export const createAcpProvider = <Settings extends { readonly binaryPath?: string | undefined }, Restart,
+  Prepared, Fault extends string, TestDeps extends AcpPrepareTest<Prepared, Fault>>(
+  ownedPort: () => number | undefined, sweep: () => boolean,
+  { createLeg, prepareLive, restartSettings, replyShuttingDown, testDeps }: AcpProviderOptions<Settings, Restart, Prepared, Fault, TestDeps>,
+) => {
+  const groups = createCliGroupOwner((pid, signal) => signalAcpGroup(pid, signal) === "sent");
+  let started: { readonly settings: Restart; readonly leg: AcpProviderLeg } | undefined;
   let closing: Promise<void> | undefined;
   const close = (): Promise<void> => closing ??= (started?.leg.close() ?? Promise.resolve()).finally(groups.close);
-  const viewFor = (provider: Config["providers"]["agy"], pingIntervalMs: number): ProviderHandler => {
-    const { now, probe } = deps ?? {};
-    const leg = createAgyLeg({ provider, logger, mcp, pingIntervalMs, ...(now === undefined ? {} : { now }),
-      ...(probe === undefined ? {} : { probe }),
-      onStart: () => { started ??= { settings: agyRestartSettings(provider), leg }; },
+  const viewFor = (settings: Settings, pingIntervalMs: number): ProviderHandler => {
+    const leg = createLeg(settings, pingIntervalMs, {
+      onStart: () => { started ??= { settings: restartSettings(settings), leg }; },
       prepare: async () => {
         const port = ownedPort();
         if (port === undefined) return err("controls_unavailable");
-        const ready = await (deps === undefined ? prepareLiveAgy(port, provider, sweep, groups) : deps.prepare(port, provider.binaryPath, sweep));
+        const ready = await (testDeps === undefined ? prepareLive(port, settings, sweep, groups) : testDeps.prepare(port, settings.binaryPath, sweep));
         return ready.ok ? ok({ ...ready.value, port }) : ready;
       },
-    });
+    }, testDeps);
     return {
       handleMessages: async (req, res, raw, parsed, model) => {
-        if (closing !== undefined) { replyAgyFailure(res, "relay_shutting_down"); return; }
+        if (closing !== undefined) { replyShuttingDown(res); return; }
         return (started?.leg ?? leg).handleMessages(req, res, raw, parsed, model);
       },
       handleCountTokens: (req, res, raw) => {
-        if (closing !== undefined) { replyAgyFailure(res, "relay_shutting_down"); return; }
+        if (closing !== undefined) { replyShuttingDown(res); return; }
         leg.handleCountTokens(req, res, raw);
       },
       close,
@@ -728,6 +753,20 @@ const createAgyProvider = (ownedPort: () => number | undefined, sweep: () => boo
   };
   return { get restartOnly() { return started?.settings; }, close, viewFor };
 };
+
+const bindAgyProvider = (ownedPort: () => number | undefined, sweep: () => boolean,
+  logger: Logger, mcp: AgyMcp, deps?: ProviderDepsById["agy"]) => createAcpProvider<Config["providers"]["agy"], AgyRestartSettings,
+    Omit<AgyLegRuntime, "port">, AgyStartError, ProviderDepsById["agy"]>(ownedPort, sweep, {
+  createLeg: (provider, pingIntervalMs, hooks, testDeps) => {
+    const { now, probe } = testDeps ?? {};
+    return createAgyLeg({ provider, logger, mcp, pingIntervalMs, ...hooks,
+      ...(now === undefined ? {} : { now }), ...(probe === undefined ? {} : { probe }) });
+  },
+  prepareLive: prepareLiveAgy,
+  restartSettings: agyRestartSettings,
+  replyShuttingDown: (res) => replyAgyFailure(res, "relay_shutting_down"),
+  ...(deps === undefined ? {} : { testDeps: deps }),
+});
 
 /**
  * The first Kimi URL key on a loopback address. Only injected test deps can serve one:
@@ -880,7 +919,7 @@ interface HotBuildDeps {
   readonly pins: PinMap;
   readonly forwardAnthropic: AnthropicForwarder;
   readonly codex: ProviderHandler;
-  readonly lifecycle: ReturnType<typeof createProviderLifecycle<ReturnType<typeof createCursorProvider>, ReturnType<typeof createAgyProvider>>>;
+  readonly lifecycle: ReturnType<typeof createProviderLifecycle<ReturnType<typeof createCursorProvider>, ReturnType<typeof bindAgyProvider>>>;
   readonly keyReaders: KeyProviderTable<ApiKeyReaderDeps>;
   readonly zaiAuth: ReturnType<typeof createZaiAuth>;
   readonly kimiDeps: KimiStoreDeps;
@@ -1150,7 +1189,7 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
   const agyMcp = createAgyMcp();
   const lifecycle = createProviderLifecycle(
     (ownedPort, sweep) => createCursorProvider(ownedPort, sweep, logger, routingOptions.providerDeps?.cursor),
-    (ownedPort, sweep) => createAgyProvider(ownedPort, sweep, logger, agyMcp, routingOptions.providerDeps?.agy),
+    (ownedPort, sweep) => bindAgyProvider(ownedPort, sweep, logger, agyMcp, routingOptions.providerDeps?.agy),
     ollamaRuntime.value,
   );
   const pins = new PinMap(quota.clock);

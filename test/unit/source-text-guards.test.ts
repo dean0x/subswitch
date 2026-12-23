@@ -234,6 +234,7 @@ describe("source-text guards: live deps factories", () => {
   it("G2: only server.ts defines a live factory, and only cli.ts and run-action.ts call one", () => {
     const files = globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: SRC_DIR });
     for (const file of [LIVE_FACTORY_HOME, ...LIVE_FACTORY_CALLERS, "claude-auth.ts", "relay-exec.ts", "relay-service.ts",
+      "acp-login.ts",
       "agy-runner.ts", "agy-login.ts", "login.ts"]) {
       assert.ok(files.includes(file), `The source list must include ${file}`);
     }
@@ -496,6 +497,86 @@ const misplacedCursorFixture = (file: string, source: string): boolean =>
 
 const CURSOR_MCP_ENTRY = "cursor-mcp.ts";
 const MODULE_LITERAL_IMPORT = /\b(?:from\s*|import\s*|(?:import|require|getBuiltinModule)\s*\(\s*)(["'`])([^"'`]+)\1/g;
+const SHARED_CLI_FILES = ["cli-binary.ts", "cli-process.ts"];
+const PROVIDER_SOURCE = /(?:^|\/)(?:cursor|agy)-[^/]+$/;
+const MODULE_REEXPORT = /\bexport\s+(?:type\s+)?(?:\*(?:\s+as\s+\w+)?|\{[^}]*\})\s+from\s*(["'])([^"']+)\1/g;
+const LOCAL_EXPORT = /^\s*export\s+(?:type\s+)?\{[^}]*\}\s*;?\s*$/gm;
+const STATIC_IMPORT = /^\s*import\s+(?:[^;"'`]*?\s+from\s*)?(["'])[^"']+\1\s*;?\s*$/gm;
+
+const sharedSourceFiles = (files: readonly string[]): string[] => {
+  for (const file of SHARED_CLI_FILES) assert.ok(files.includes(file), `Check the shared file ${file}`);
+  return files.filter((file) => /^acp-[^/]+\.ts$/.test(file) || SHARED_CLI_FILES.includes(file));
+};
+
+const localModules = (file: string, source: string, pattern = MODULE_LITERAL_IMPORT): string[] =>
+  [...source.matchAll(pattern)].flatMap(([, , specifier = ""]) => specifier.startsWith(".")
+    ? [join(dirname(file), specifier.replace(/\.js$/, ".ts"))] : []);
+
+const sharedImportViolations = (file: string, read: (name: string) => string): string[] =>
+  localModules(file, read(file)).flatMap((dependency) => {
+    if (PROVIDER_SOURCE.test(dependency)) return [dependency];
+    const source = read(dependency);
+    const onlyImportsAndExports = source.replace(STATIC_IMPORT, "").replace(LOCAL_EXPORT, "").trim() === "";
+    const forwarded = localModules(dependency, source, onlyImportsAndExports ? MODULE_LITERAL_IMPORT : MODULE_REEXPORT);
+    return forwarded.filter((name) => PROVIDER_SOURCE.test(name)).map((name) => `${dependency} -> ${name}`);
+  });
+
+it("shared ACP and CLI source do not load provider modules", () => {
+  const files = globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: SRC_DIR });
+  const sources = new Set(files);
+  for (const file of sharedSourceFiles(files)) {
+    assert.deepEqual(sharedImportViolations(file, (name) => sources.has(name) ? readSrc(name) : ""), [], file);
+  }
+});
+
+it("shared source control catches static, dynamic, type and re-export loads", () => {
+  for (const sample of ['import { x } from "./agy-x.js";', 'import "./agy-x.js";', 'import type { X } from "./agy-x.js";',
+    'const x = await import(`./agy-x.js`);', 'type X = typeof import("./agy-x.js");', 'export * from "./agy-x.js";',
+    'export type { X } from "./agy-x.js";', 'export * as provider from "./agy-x.js";']) {
+    assert.deepEqual(sharedImportViolations("acp-sample.ts", () => sample), ["agy-x.ts"], sample);
+  }
+  assert.deepEqual(sharedImportViolations("cli-binary.ts", () => 'import { x } from "node:path";'), []);
+});
+
+it("shared source control catches a provider module behind a neutral export", () => {
+  for (const entry of ['import { X } from "./pass.js";', 'export { X } from "./pass.js";']) {
+    for (const pass of ['export * from "./nested/../cursor-x.js";', 'export type { X } from "./cursor-x.js";',
+      'import { X } from "./cursor-x.js";\nexport { X };']) {
+      assert.deepEqual(sharedImportViolations("acp-sample.ts", (name) => name === "pass.ts" ? pass : entry),
+        ["pass.ts -> cursor-x.ts"], pass);
+    }
+  }
+});
+
+it("shared source control requires both CLI files and leaves other CLI source out", () => {
+  assert.deepEqual(sharedSourceFiles(["cli-binary.ts", "cli-process.ts", "cli-report.ts", "acp-next.ts"]),
+    ["cli-binary.ts", "cli-process.ts", "acp-next.ts"]);
+  for (const missing of SHARED_CLI_FILES) {
+    assert.throws(() => sharedSourceFiles(SHARED_CLI_FILES.filter((file) => file !== missing)), { message: `Check the shared file ${missing}` });
+  }
+});
+
+const ACP_PROVIDER_NAME = /devin|cursor|antigravity|agy|gemini|grok|ollama/i;
+
+it("shared ACP source names no provider", () => {
+  const files = globSync("acp-*.ts", { cwd: SRC_DIR });
+  assert.ok(files.includes("acp-profile.ts"), "The source list must include acp-profile.ts");
+  for (const file of files) {
+    assert.equal(ACP_PROVIDER_NAME.exec(readSrc(file))?.[0], undefined, `src/${file} must not name a provider`);
+  }
+});
+
+it("shared ACP source control catches provider names in identifiers, comments and strings", () => {
+  for (const name of ["devin", "cursor", "antigravity", "agy", "gemini", "grok", "ollama"]) {
+    for (const spelling of [name, name.toUpperCase()]) {
+      assert.match(`const build${spelling}Leg = sample;`, ACP_PROVIDER_NAME);
+      assert.match(`// ${spelling} profile`, ACP_PROVIDER_NAME);
+      assert.match(`const name = "${spelling}";`, ACP_PROVIDER_NAME);
+    }
+  }
+  assert.doesNotMatch('const name = "sample";', ACP_PROVIDER_NAME);
+});
+
 const CURSOR_MCP_ALLOWED = new Set(["node:fs", "node:fs/promises", "node:path", "./cursor-mcp.js"]);
 const CURSOR_RUNNER_MAKER = /\bcreateCursorRunner\b/;
 const cursorSourceViolations = (file: string, source: string): string[] => {
@@ -617,7 +698,10 @@ describe("source-text guards: agy route", () => {
   const files = globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: SRC_DIR });
 
   it("G2 control: catches child_process in agy source and shared login", () => {
-    for (const file of [AGY_RUNNER_FILE, "agy-login.ts", "login.ts"]) {
+    for (const file of [
+      ...sharedSourceFiles(files).filter((file) => file !== "acp-login.ts"),
+      "acp-login.ts",
+      AGY_RUNNER_FILE, "agy-login.ts", "login.ts"]) {
       for (const sample of ['import { spawn } from "node:child_process";', "const child = await import('child_process');",
         'const child = require("node:child_process");', 'export { spawn } from "node:child_process";',
         'process.getBuiltinModule(`node:child_process`);']) {
@@ -638,7 +722,9 @@ describe("source-text guards: agy route", () => {
   });
 
   it("agy login names no Keychain call or agy settings and sign-in paths", () => {
-    for (const file of ["agy-login.ts", "login-config.ts"]) {
+    for (const file of [
+      "acp-login.ts",
+      "agy-login.ts", "login-config.ts"]) {
       assert.equal(AGY_LOGIN_PRIVATE_TEXT.test(readSrc(file)), false, `Keep agy sign-in access out of ${file}`);
     }
   });

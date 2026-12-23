@@ -1,0 +1,154 @@
+import assert from "node:assert/strict";
+import { it } from "node:test";
+import { err } from "../../src/result.js";
+import { allowOnce, fixture, nameCall, named, rejectOnce, sample, selected, update } from "../helpers/acp-client.js";
+
+const allowAlways = { kind: "allow_always", optionId: "always" };
+const rejectAlways = { kind: "reject_always", optionId: "never" };
+
+it("refuses a second prompt while the first prompt runs", async (t) => {
+  const f = fixture(t);
+  assert.ok((await f.open()).ok);
+  const turn = f.prompt();
+  assert.deepEqual(await f.prompt(), err("conversation_busy"));
+  f.finish();
+  assert.ok((await turn).ok);
+});
+
+it("accepts a quiet update between two prompts", async (t) => {
+  const f = fixture(t);
+  assert.ok((await f.open()).ok);
+  for (let round = 0; round < 2; round++) {
+    const turn = f.prompt();
+    f.finish();
+    assert.ok((await turn).ok);
+    f.send(update("available_commands_update"));
+  }
+  assert.deepEqual(f.updates, Array.from({ length: 2 }, () => ({ sessionUpdate: "available_commands_update" })));
+  assert.equal(f.stopped(), false);
+});
+
+it("answers an unknown method with -32601 and stops", async (t) => {
+  const f = fixture(t);
+  assert.ok((await f.open()).ok);
+  const turn = f.prompt();
+  f.send({ id: "method", method: "sample/unknown" });
+  f.finish();
+  assert.deepEqual(f.sent.find(({ id }) => id === "method")?.error, { code: -32601, message: "Method not found" });
+  assert.deepEqual(await turn, err("acp_protocol"));
+  assert.equal(f.stopped(), true);
+});
+
+it("declines a profile-selected client method without serving it", async (t) => {
+  const f = fixture(t);
+  assert.ok((await f.open()).ok);
+  f.send({ id: "ask", method: "sample/elicit" });
+  assert.deepEqual(f.replies("ask"), [{ action: "decline" }]);
+  assert.equal(f.stopped(), false);
+});
+
+for (const where of ["stdout", "stdin"] as const) {
+  it(`reports process_exited when ${where} closes early`, async (t) => {
+    const f = fixture(t);
+    assert.ok((await f.open()).ok);
+    if (where === "stdin") f.stdin.destroy();
+    const turn = f.prompt();
+    if (where === "stdout") { f.stdout.end(); await new Promise<void>((resolve) => f.stdout.once("end", resolve)); }
+    if (!f.stopped()) f.exit();
+    assert.deepEqual(await turn, err("process_exited"));
+    assert.equal(f.stopped(), true);
+  });
+}
+
+it("stops on stdin close even when there is no pending write", async (t) => {
+  const f = fixture(t);
+  assert.ok((await f.open()).ok);
+  const turn = f.prompt();
+  const closed = new Promise<void>((resolve) => f.stdin.once("close", resolve));
+  f.stdin.destroy();
+  await closed;
+  const stoppedAtClose = f.stopped();
+  f.finish();
+  assert.equal(stoppedAtClose, true);
+  assert.deepEqual(await turn, err("process_exited"));
+});
+
+it("rejects a non-bridge name even after a report for the same call", async (t) => {
+  const f = fixture(t);
+  assert.ok((await f.open()).ok);
+  const turn = f.prompt();
+  f.send(nameCall("call"));
+  f.permission("permission", [allowOnce, rejectOnce], { name: "native" });
+  f.finish();
+  assert.ok((await turn).ok);
+  assert.deepEqual(f.replies("permission"), [selected("no")]);
+});
+
+for (const [label, choices, call, answer] of [
+  ["drops a blocked allow id", [{ ...allowOnce, optionId: "skip" }, allowOnce, rejectOnce], named, selected("yes")],
+  ["drops a blocked reject id", [{ ...rejectOnce, optionId: "skip" }, rejectOnce], { name: "native" }, selected("no")],
+  ["drops blocked ids before duplicate checks", [{ ...allowOnce, optionId: "skip" }, { ...rejectOnce, optionId: "skip" }, allowOnce], named, selected("yes")],
+  ["passes only allow_once to the strict picker", [allowAlways, rejectAlways, allowOnce, rejectOnce], named, selected("yes")],
+  ["never grants allow_always", [allowAlways, rejectOnce], named, selected("no")],
+  ["refuses two allow_once candidates with the strict picker", [allowOnce, { ...allowOnce, optionId: "other" }, rejectOnce], named, selected("no")],
+] as const) {
+  it(label, async (t) => {
+    const f = fixture(t);
+    assert.ok((await f.open()).ok);
+    const turn = f.prompt();
+    f.permission("permission", choices, call);
+    f.finish();
+    assert.deepEqual(f.replies("permission"), [answer]);
+    assert.ok((await turn).ok);
+  });
+}
+
+it("cancels and stops when two permission options have the same id", async (t) => {
+  const f = fixture(t);
+  assert.ok((await f.open()).ok);
+  const turn = f.prompt();
+  f.permission("permission", [allowOnce, { ...rejectOnce, optionId: allowOnce.optionId }], named);
+  f.finish();
+  assert.deepEqual(f.replies("permission"), [{ outcome: { outcome: "cancelled" } }]);
+  assert.deepEqual(await turn, err("permission_unanswerable"));
+  assert.equal(f.stopped(), true);
+});
+
+it("does not accept a picker result outside the permitted candidates", async (t) => {
+  const f = fixture(t, { profile: { ...sample,pickAllow: () => "always" } });
+  assert.ok((await f.open()).ok);
+  const turn = f.prompt();
+  f.permission("permission", [allowOnce, allowAlways, rejectOnce], named);
+  f.finish();
+  assert.deepEqual(f.replies("permission"), [selected("no")]);
+  assert.ok((await turn).ok);
+});
+
+it("rejects an offered tool in a permission request for another session", async (t) => {
+  const f = fixture(t);
+  assert.ok((await f.open()).ok);
+  const turn = f.prompt();
+  f.permission("permission", [allowOnce, rejectOnce], named, "call", "other");
+  assert.deepEqual(f.replies("permission"), [selected("no")]);
+  f.finish();
+  assert.ok((await turn).ok);
+});
+
+it("rejects a late permission before it reports the reason to the conversation", async (t) => {
+  const reasons: { id?: string; reason?: string }[] = [];
+  const f = fixture(t, { hooks: {
+    admitPermission: (_tool, id) => id === "held" ? true : "late_tool_call",
+    onPermissionRejected: (id, reason) => {
+      assert.deepEqual(f.replies("late"), [selected("no")]);
+      reasons.push({ ...(id === undefined ? {} : { id }), ...(reason === undefined ? {} : { reason }) });
+    },
+  } });
+  assert.ok((await f.open()).ok);
+  const turn = f.prompt();
+  f.permission("held", [allowOnce, rejectOnce], named, "held");
+  f.permission("late", [allowOnce, rejectOnce], named, "late");
+  assert.deepEqual(f.replies("held"), [selected("yes")]);
+  assert.deepEqual(reasons, [{ id: "late", reason: "late_tool_call" }]);
+  f.finish();
+  assert.ok((await turn).ok);
+});
