@@ -43,11 +43,24 @@ export const checkDevinConfigSource = (path: string, project: boolean,
   if (userPath === "" || path.includes("\0")) return refuse(fault);
   const given = resolve(path);
   // A parent segment across a link can select a different file than its normalized path.
-  if (given === userPath && !path.split(process.platform === "win32" ? /[\\/]/ : sep).includes("..")) return ok(undefined);
+  const hasParentSegment = path.split(process.platform === "win32" ? /[\\/]/ : sep).includes("..");
+  if (given === userPath && !hasParentSegment) return ok(undefined);
   const isProjectName = (name: string) => comparableConfigPath(basename(name), process.platform) === PROJECT_NAME;
   try {
     if (isProjectName(given)) return refuse(`the file name is ${PROJECT_NAME}`);
-    const real = realpath(path);
+    let real: string | undefined;
+    if (hasParentSegment || lstatSync(path, { throwIfNoEntry: false }) !== undefined) real = realpath(path);
+    else {
+      let folder = dirname(given), suffix = basename(given);
+      for (let depth = 0; depth < MAX_BINARY_PARENT_DEPTH; depth++) {
+        if (lstatSync(folder, { throwIfNoEntry: false }) !== undefined) { real = join(realpath(folder), suffix); break; }
+        const parent = dirname(folder);
+        if (parent === folder) break;
+        suffix = join(basename(folder), suffix);
+        folder = parent;
+      }
+    }
+    if (real === undefined) return refuse(fault);
     if (isProjectName(real)) return refuse(`the file name is ${PROJECT_NAME}`);
     for (const selected of new Set([given, real])) {
       const checked = inRepository(selected);

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
 import { checkDevinConfigSource } from "../../src/devin-config-source.js";
@@ -96,19 +96,33 @@ for (const code of ["version_unsupported", "binary_missing", "launcher_unverifie
   });
 }
 
-it("TP-184 refuses the project name and a repo file before the notice", async t => {
+it("TP-184 creates a new user config outside a repository", async t => {
   const f = await fixture(t);
-  await mkdir(join(f.home, "repo", ".git"), { recursive: true });
-  for (const path of [f.project, join(f.home, "repo", "user.json"), join(f.home, "unknown.json")]) {
-    f.steps.length = f.lines.length = 0;
-    if (!path.endsWith("unknown.json")) await writeFile(path, "{}");
+  const path = join(f.home, "new", "subswitch", "config.json");
+  assert.equal(await f.run({ path }), 0, f.lines.at(-1));
+  assert.deepEqual(JSON.parse(await readFile(path, "utf8")), { providers: { devin: { enabled: true, termsNotice: "2026-12-22" } } });
+});
+
+for (const [source, reason] of [
+  ["project", /project configuration/], ["repo", /file is in a repository/],
+  ["linked folder", /file is in a repository/], ["broken link", /could not check the config source/],
+] as const) {
+  it(`TP-184 refuses ${source} before the notice`, async t => {
+    const f = await fixture(t);
+    const repo = join(f.home, "repo"), link = join(f.home, "link");
+    await mkdir(join(repo, ".git"), { recursive: true });
+    if (source === "linked folder") await symlink(repo, link, "dir");
+    if (source === "broken link") await symlink(join(f.home, "missing.json"), link);
+    const path = { project: f.project, repo: join(repo, "user.json"),
+      "linked folder": join(link, "new", "user.json"), "broken link": link }[source];
     assert.equal(await f.run({ path }), 1);
     const refused = checkDevinConfigSource(path, path === f.project);
     assert.ok(!refused.ok);
     assert.deepEqual(f.lines, [refused.error]);
+    assert.match(refused.error, reason);
     assert.deepEqual(f.steps, ["out"]);
-  }
-});
+  });
+}
 
 it("TP-178 refuses a state folder in a repository before the notice", async t => {
   const f = await fixture(t);

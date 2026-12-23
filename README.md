@@ -1855,7 +1855,7 @@ Set `enabled: false` in the provider's block to turn it off. Older relays reject
 
 The config file is located by the following precedence (highest wins):
 
-1. `SUBSWITCH_CONFIG` env var — absolute or `~`-relative path; **missing file is an error**
+1. `SUBSWITCH_CONFIG` env var — absolute or `~`-relative path; **a missing file is a load error**. `subswitch login devin` can create an accepted user config.
 2. Permitted settings from `subswitch.config.json` in the current directory, merged over the user fallback
 3. `$XDG_CONFIG_HOME/subswitch/config.json` (default `~/.config/subswitch/config.json`), then built-in defaults.
    SubSwitch uses `XDG_CONFIG_HOME` only when it is an absolute path. A relative or empty value is ignored.
