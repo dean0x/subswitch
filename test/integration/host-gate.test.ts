@@ -58,6 +58,45 @@ const setup = async (): Promise<Fixture> => {
   return { anthropic, subswitch, port: new URL(subswitch.url).port };
 };
 
+const upgradeStatus = (port: string, path: string, headers: string[]): Promise<number> =>
+  new Promise((resolve, reject) => {
+    const socket = net.connect({ port: Number(port), host: "127.0.0.1", signal: AbortSignal.timeout(5_000) }, () => {
+      socket.write([
+        `GET ${path} HTTP/1.1`, "Connection: Upgrade", "Upgrade: websocket",
+        "Sec-WebSocket-Version: 13", "Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==", ...headers, "", "",
+      ].join("\r\n"));
+    });
+    const maxStatusLineBytes = 256;
+    let head = "";
+    socket.on("data", (chunk: Buffer) => {
+      head += chunk.toString("latin1", 0, maxStatusLineBytes - head.length);
+      const status = /^HTTP\/1\.1 (\d{3}) [^\r\n]+\r\n/.exec(head)?.[1];
+      if (status !== undefined) {
+        resolve(Number(status));
+        socket.destroy();
+      } else if (head.length === maxStatusLineBytes) {
+        socket.destroy(new Error("Missing status line in the first 256 bytes"));
+      }
+    });
+    socket.once("error", reject);
+    socket.once("close", () => reject(new Error("Upgrade closed without an HTTP status")));
+  });
+
+it("refuses a foreign Host or Origin before upgrade dispatch", async () => {
+  const { anthropic, port } = await setup();
+  for (const path of ["/codex/v1/responses", "/unknown-upgrade"]) {
+    assert.equal(await upgradeStatus(port, path, [`Host: foreign.test:${port}`]), 403, `Host on ${path}`);
+    assert.equal(await upgradeStatus(port, path, [`Host: 127.0.0.1:${port}`, "Origin: http://foreign.test"]), 403, `Origin on ${path}`);
+  }
+  assert.equal(anthropic.requests.length, 0);
+});
+
+it("returns 404 for an unknown upgrade path on loopback", async () => {
+  const { anthropic, port } = await setup();
+  assert.equal(await upgradeStatus(port, "/unknown-upgrade", [`Host: 127.0.0.1:${port}`]), 404);
+  assert.equal(anthropic.requests.length, 0);
+});
+
 const parseErrorBody = (body: Buffer): { type: string; error: { type: string; message: string } } =>
   JSON.parse(body.toString("utf8")) as { type: string; error: { type: string; message: string } };
 
