@@ -26,6 +26,12 @@ import { reserveTestPort } from "../helpers/test-port.js";
 const pinRouting = (name: keyof typeof routingGolden, actual: string) => pin(name, actual, routingGolden[name]);
 const providers = { agy: {}, cursor: { aliases: { sample: "composer-2.5" } } };
 const relevant = (id: string) => id === "agy" || id === "cursor";
+const catalogRow = /^  (\S+) +\d+ models |→ .* (\S+) +gen:|^  (\S+):<model-id>/;
+/** Keep the rows of Cursor and agy. The column widths depend on the rows of all providers. */
+const relevantRows = (text: string): string => text.split("\n").filter((line) => {
+  const id = catalogRow.exec(line)?.slice(1).find((part) => part !== undefined);
+  return id === undefined || relevant(id);
+}).map((line) => line.replace(/ {2,}/g, "  ")).join("\n");
 const load = (active: boolean) => {
   const loaded = loadConfig({ configPath: "/fixture/config.json", homeDir: "/fixture", env: {}, globalConfigPath: false,
     readFile: () => JSON.stringify({ providers: active ? providers : {} }) });
@@ -57,6 +63,7 @@ const checked = async (reply: ReturnType<typeof runCliChild>) => {
 const byId = z.array(z.looseObject({ id: z.string() }));
 const byProvider = z.array(z.looseObject({ provider: z.string() }));
 const legacy = z.looseObject({ providers: byId, models: byProvider });
+const discovery = z.looseObject({ providers: byId, models: z.record(z.string(), z.unknown()) });
 const picker = z.looseObject({ providers: byId, families: byProvider });
 const version = /(?<="subswitchVersion":")\d+\.\d+\.\d+(?:[-+][\w.-]+)?(?=")/;
 const json = (value: string): unknown => JSON.parse(value);
@@ -80,7 +87,7 @@ test("pins the ready banner for Cursor and agy", async (t) => {
   const start = output.indexOf("\nsubswitch ready — ");
   assert.ok(start >= 0, "No ready heading");
   const banner = output.slice(start + 1);
-  pinRouting("banner", mask(banner, `127.0.0.1:${port}`, "127.0.0.1:<port>", "ready port"));
+  pinRouting("banner", relevantRows(mask(banner, `127.0.0.1:${port}`, "127.0.0.1:<port>", "ready port")));
 });
 
 test("pins the exact Cursor and agy routing results", () => {
@@ -99,14 +106,16 @@ test("pins the exact Cursor and agy routing results", () => {
 
 test("pins models text and the Cursor and agy JSON catalog rows", async (t) => {
   const { folders, run } = await cliFixture(t);
-  pinRouting("modelsText", await checked(run(["models"])));
+  pinRouting("modelsText", relevantRows(await checked(run(["models"]))));
   const v1 = await checked(run(["models", "--json"]));
   const base = legacy.parse(json(mask(mask(v1, version, "<version>", "legacy version"),
     JSON.stringify(folders.home).slice(0, -1), '"<tmp>/subswitch-cli-child-<id>', "config home")));
   pinRouting("modelsLegacy", scopedJson({ ...base, providers: base.providers.filter(({ id }) => relevant(id)),
     models: base.models.filter(({ provider }) => relevant(provider)) }));
   const v3 = await checked(run(["models", "--json", "--schema-version", "3", "--client", "claude-code"]));
-  pinRouting("modelsDiscovery", v3);
+  const found = discovery.parse(json(v3));
+  pinRouting("modelsDiscovery", scopedJson({ ...found, providers: found.providers.filter(({ id }) => relevant(id)),
+    models: Object.fromEntries(Object.entries(found.models).filter(([id]) => relevant(id))) }));
   const v4 = await checked(run(["models", "--json", "--schema-version", "4"]));
   const rows = picker.parse(json(mask(v4, version, "<version>", "picker version")));
   pinRouting("modelsPicker", scopedJson({ ...rows, providers: rows.providers.filter(({ id }) => relevant(id)),

@@ -1,14 +1,8 @@
 // Base capture from d65b686. Keep these literals independent of the source.
 export const routingGolden = {
   banner: `subswitch ready — http://127.0.0.1:<port>
-  codex     9 models  → 127.0.0.1
-  together  6 models  → 127.0.0.1
-  kimi      4 models  (auto)
-  gemini    0 models  (removed)
-  cursor    4 models  → Cursor CLI
-  zai       3 models  (not turned on)
-  agy       12 models  → agy CLI
-  ollama    0 models  (not turned on)
+  cursor  4 models  → Cursor CLI
+  agy  12 models  → agy CLI
   run \`subswitch doctor\` to verify setup
 
 `,
@@ -41,55 +35,20 @@ grok: {"kind":"resolved","target":{"id":"grok-4.7","provider":"cursor"}}
 cursor:grok: {"kind":"resolved","target":{"id":"grok-4.7","provider":"cursor"}}`,
 
   modelsText: `subswitch models
-  astra                →  gpt-6.3-astra                         codex     gen:6.3  enabled  (derived)
-  sol                  →  gpt-6.2-sol                           codex     gen:6.2  enabled  (derived)
-  terra                →  gpt-6.1-terra                         codex     gen:6.1  enabled  (derived)
-  luna                 →  gpt-6-luna                            codex     gen:6    enabled  (derived)
-  qwen3.8-flash        →  Qwen/Qwen3.8-Flash                    together  gen:1    enabled  (derived)
-  deepseek-v4-pro      →  deepseek-ai/DeepSeek-V4-Pro-0813      together  gen:1    enabled  (derived)
-  deepseek-v4.1-flash  →  deepseek-ai/DeepSeek-V4.1-Flash-1017  together  gen:1    enabled  (derived)
-  glm-5.3              →  zai-org/GLM-5.3                       together  gen:1    enabled  (derived)
-  glm-5.3-flash        →  zai-org/GLM-5.3-Flash                 together  gen:1    enabled  (derived)
-  kimi                 →  k3.1-pro                              kimi      gen:3.1  enabled  (derived)
-  kimi-highspeed       →  k3.1-pro-highspeed                    kimi      gen:3.1  enabled  (derived)
-  hydrogen             →  gemini-4-hydrogen                     gemini    gen:4    removed  (derived)
-  neon                 →  gemini-4-neon                         gemini    gen:4    removed  (derived)
-  carbon               →  gemini-4-carbon                       gemini    gen:4    removed  (derived)
-  zai:glm              →  zai:glm-5.4                           zai       gen:5.4  enabled  (derived)
-  zai:glm-flash        →  zai:glm-5.3-flash                     zai       gen:5.3  enabled  (derived)
-                       →  gpt-6.2-astra                         codex     gen:6.2  enabled  (direct)
-                       →  gpt-6.1-sol                           codex     gen:6.1  enabled  (direct)
-                       →  gpt-6-astra                           codex     gen:6    enabled  (direct)
-                       →  gpt-6-sol                             codex     gen:6    enabled  (direct)
-                       →  gpt-5.6-luna                          codex     gen:5.6  enabled  (direct)
-                       →  moonshotai/Kimi-K3.1-Pro              together  gen:1    enabled  (direct)
-                       →  kimi-for-coding                       kimi      gen:     enabled  (direct)
-                       →  kimi-for-coding-highspeed             kimi      gen:     enabled  (direct)
-                       →  gemini-4-hydrogen-low                 gemini    gen:     removed  (direct)
-                       →  gemini-4-hydrogen-medium              gemini    gen:     removed  (direct)
-                       →  gemini-4-hydrogen-high                gemini    gen:     removed  (direct)
-                       →  gemini-4-hydrogen-xhigh               gemini    gen:     removed  (direct)
-                       →  gemini-4-neon-high                    gemini    gen:     removed  (direct)
-                       →  gemini-4-neon-xhigh                   gemini    gen:     removed  (direct)
-                       →  gemini-4-carbon-low                   gemini    gen:     removed  (direct)
-                       →  gemini-4-carbon-medium                gemini    gen:     removed  (direct)
-                       →  gemini-4-carbon-high                  gemini    gen:     removed  (direct)
-                       →  zai:glm-5.3                           zai       gen:5.3  enabled  (direct)
-                       →  agy:gemini-4-hydrogen-low             agy       gen:     enabled  (direct)
-                       →  agy:gemini-4-hydrogen-medium          agy       gen:     enabled  (direct)
-                       →  agy:gemini-4-hydrogen-high            agy       gen:     enabled  (direct)
-                       →  agy:gemini-4-hydrogen-xhigh           agy       gen:     enabled  (direct)
-                       →  agy:gemini-4-neon-high                agy       gen:     enabled  (direct)
-                       →  agy:gemini-4-neon-xhigh               agy       gen:     enabled  (direct)
-                       →  agy:gemini-4-carbon-low               agy       gen:     enabled  (direct)
-                       →  agy:gemini-4-carbon-medium            agy       gen:     enabled  (direct)
-                       →  agy:gemini-4-carbon-high              agy       gen:     enabled  (direct)
-                       →  agy:gemini-4-hydrogen                 agy       gen:4    enabled  (direct)
-                       →  agy:gemini-4-neon                     agy       gen:4    enabled  (direct)
-                       →  agy:gemini-4-carbon                   agy       gen:4    enabled  (direct)
-  agy       12 models  → agy CLI
+  →  agy:gemini-4-hydrogen-low  agy  gen:  enabled  (direct)
+  →  agy:gemini-4-hydrogen-medium  agy  gen:  enabled  (direct)
+  →  agy:gemini-4-hydrogen-high  agy  gen:  enabled  (direct)
+  →  agy:gemini-4-hydrogen-xhigh  agy  gen:  enabled  (direct)
+  →  agy:gemini-4-neon-high  agy  gen:  enabled  (direct)
+  →  agy:gemini-4-neon-xhigh  agy  gen:  enabled  (direct)
+  →  agy:gemini-4-carbon-low  agy  gen:  enabled  (direct)
+  →  agy:gemini-4-carbon-medium  agy  gen:  enabled  (direct)
+  →  agy:gemini-4-carbon-high  agy  gen:  enabled  (direct)
+  →  agy:gemini-4-hydrogen  agy  gen:4  enabled  (direct)
+  →  agy:gemini-4-neon  agy  gen:4  enabled  (direct)
+  →  agy:gemini-4-carbon  agy  gen:4  enabled  (direct)
+  agy  12 models  → agy CLI
   cursor:<model-id>  →  base pool only; base pool: cursor:composer-2.5
-  together:<model-id>  →  any Together AI model (pass-through; output cap 16384 tokens)
 `,
 
   modelsLegacy: `{
@@ -122,8 +81,16 @@ cursor:grok: {"kind":"resolved","target":{"id":"grok-4.7","provider":"cursor"}}`
   "cursor": {"qualifier":"cursor:","active":true,"allowPaidModels":false,"basePool":["composer-2.5","composer-2.5-fast","grok-4.7-high","grok-4.7-low","grok-4.7-medium","grok-4.7-xhigh","grok-4.7-low-fast","grok-4.7-medium-fast","grok-4.7-high-fast","grok-4.7-xhigh-fast","cursor-grok-4.6-high","cursor-grok-4.6-low","cursor-grok-4.6-medium","cursor-grok-4.6-xhigh","cursor-grok-4.6-low-fast","cursor-grok-4.6-medium-fast","cursor-grok-4.6-high-fast","cursor-grok-4.6-xhigh-fast","cursor-grok-4.5-high","cursor-grok-4.5-low","cursor-grok-4.5-medium","cursor-grok-4.5-low-fast","cursor-grok-4.5-medium-fast","cursor-grok-4.5-high-fast"]}
 }`,
 
-  modelsDiscovery: `{"kind":"models","schemaVersion":3,"client":"claude-code","providers":[{"id":"codex","products":["chatgpt-codex"],"protocols":["responses"],"compatibility":"existing-translators"},{"id":"claude","products":["claude-code"],"protocols":["messages"],"compatibility":"existing-translators"}],"models":{"codex":["gpt-6.3-astra","gpt-6.2-sol","gpt-6.2-astra","gpt-6.1-terra","gpt-6.1-sol","gpt-6-astra","gpt-6-sol","gpt-6-luna","gpt-5.6-sol","gpt-5.6-terra","gpt-5.6-luna","gpt-5.5"],"claude":["claude-fable-5-2","claude-sonnet-5-5","claude-haiku-5-5","claude-sonnet-5","claude-opus-5","claude-opus-5-5","claude-fable-5","claude-fable-5-1"]},"profiles":[],"routes":[],"lifecycle":{"nativeCertification":"unverified","explicit":"run-action","interactiveBoundary":"one-native-invocation"}}
-`,
+  modelsDiscovery: `{
+  "providers": [],
+  "models": {},
+  "kind": "models",
+  "schemaVersion": 3,
+  "client": "claude-code",
+  "profiles": [],
+  "routes": [],
+  "lifecycle": {"nativeCertification":"unverified","explicit":"run-action","interactiveBoundary":"one-native-invocation"}
+}`,
 
   modelsPicker: `{
   "providers": [
