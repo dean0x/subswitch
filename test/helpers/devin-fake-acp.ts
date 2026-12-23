@@ -24,14 +24,15 @@ export const devinFakeOrders = ["UPH", "UHP", "PUH", "PHU", "HUP", "HPU"] as con
 export const playDevinFakeOrder = (order: typeof devinFakeOrders[number], script: {
   readonly sessionId: string;
   readonly toolCall: ReturnType<typeof devinFakeCall>;
+  readonly permissionCall?: object;
   readonly options: readonly object[];
   readonly send: (frame: object) => void;
   readonly httpCall: () => void;
 }): void => {
-  const { sessionId, toolCall, options, send, httpCall } = script;
+  const { sessionId, toolCall, permissionCall = toolCall, options, send, httpCall } = script;
   const frames = {
     U: { method: "session/update", params: { sessionId, update: { sessionUpdate: "tool_call", ...toolCall } } },
-    P: { method: "session/request_permission", id: "permission", params: { sessionId, toolCall, options } },
+    P: { method: "session/request_permission", id: "permission", params: { sessionId, toolCall: permissionCall, options } },
   };
   for (const step of order) {
     if (step === "H") httpCall();

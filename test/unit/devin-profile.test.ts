@@ -14,7 +14,7 @@ import { createDevinRunner } from "../../src/devin-runner.js";
 import { object, type ObjectValue } from "../../src/plain-object.js";
 import { err, ok } from "../../src/result.js";
 import forms from "../fixtures/devin-client-forms.json" with { type: "json" };
-import { allowOnce, rejectOnce, selected } from "../helpers/acp-client.js";
+import { allowOnce, fakeClock, rejectOnce, selected } from "../helpers/acp-client.js";
 import { devinFakeCall, devinFakeModel, devinFakeOrders, playDevinFakeOrder, prepareDevinFake } from "../helpers/devin-fake-acp.js";
 
 const bridgeName = "ssabcdefghijklmnop";
@@ -49,16 +49,17 @@ const wire = (t: TestContext, script: Script = {}, context?: Parameters<AcpConve
       agentCapabilities: { mcpCapabilities: { http: true } } } });
     else if (method === "session/new") send(...(script.pre ?? []), { id, result: script.session ?? created }, ...(script.post ?? []));
   });
+  const time = fakeClock();
   const client = createAcpClient<DevinProfileError>({ stdin, stdout, stderr: new Promise(() => {}), exited: new Promise(() => {}),
-    killGroup: () => { stops++; } }, devinProfile.client, { bridgeName, tools: () => new Set(["Read"]),
+    killGroup: () => { stops++; } }, devinProfile.client, { bridgeName, clock: time.clock, tools: () => new Set(["Read"]),
     ...(context === undefined ? {} : { admitPermission: context.admitPermission }),
     onUpdate: frame => context?.onUpdate(frame),
     onFailure: (error, detail) => { failures.push({ error, detail }); context?.onFailure(error, detail); },
     onPermissionRejected: (id, reason) => context?.onPermissionRejected(id, reason),
   });
-  return { sent, failures, client, send, stops: () => stops,
+  return { sent, failures, client, send, time, stops: () => stops,
     open: (wanted = model, timeoutMs = 1_000) => client.open({ cwd: "/sample", model: wanted, server, timeoutMs }),
-    prompt: (text: string) => client.prompt([{ type: "text", text }], 1_000),
+    prompt: (text: string) => client.prompt([{ type: "text", text }], 10_000),
     finish: (stopReason = "end_turn") => send({ id: lastId("session/prompt"), result: { stopReason } }),
     permission: (call: object, options: readonly object[] = [allowOnce, rejectOnce]) => send({ method: "session/request_permission",
       id: "permission", params: { sessionId: created.sessionId, toolCall: call, options } }),
@@ -205,8 +206,8 @@ const manager = (t: TestContext, script: Script = {}) => {
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
 const report = (fields: object = tool) => update("tool_call", fields);
 
-for (const order of devinFakeOrders) {
-  it(`TP-94: admits the named call once in order ${order}`, async t => {
+for (const [order, unnamed] of devinFakeOrders.flatMap(order => [[order, false], [order, true]] as const)) {
+  it(`TP-94: admits the ${unnamed ? "ID-only" : "named"} call once in order ${order}`, async t => {
     const f = manager(t);
     assert.ok(f.submit().ok);
     await tick();
@@ -215,6 +216,7 @@ for (const order of devinFakeOrders) {
     assert.ok(context);
     let answers = 0;
     playDevinFakeOrder(order, { sessionId: created.sessionId, toolCall: tool, options: [allowOnce, rejectOnce],
+      permissionCall: unnamed ? { toolCallId: tool.toolCallId } : tool,
       send: client.send, httpCall: () => assert.ok(context.currentTurn()?.hold({ name: "Read", input: {}, session: {}, requestId: 1,
         isOpen: () => answers === 0, answer: () => { answers++; return true; } }).ok) });
     f.closeWindow();
@@ -426,7 +428,7 @@ for (const bad of [
   });
 }
 
-it("TP-133: admits a named known id and refuses an id-only request in this phase", async t => {
+it("TP-133: uses the verified name for an ID-only permission request", async t => {
   const f = manager(t);
   assert.ok(f.submit().ok);
   await tick();
@@ -436,12 +438,28 @@ it("TP-133: admits a named known id and refuses an id-only request in this phase
   assert.ok(context);
   assert.equal(context.admitPermission("Write", "call"), false);
   assert.equal(context.admitPermission("Read", undefined), false);
-  client.permission(tool);
-  assert.deepEqual(client.answer(), selected("yes"));
   client.permission({ toolCallId: "call" });
-  assert.deepEqual(client.answer(), selected("no"));
-  assert.deepEqual(f.failures, ["builtin_tool_blocked"]);
+  assert.deepEqual(client.answer(), selected("yes"));
+  assert.deepEqual(f.failures, []);
 });
+
+for (const unreadable of [false, true]) {
+  it(`TP-133, 137: stops a permission wait on ${unreadable ? "an unreadable report" : "timeout"}`, async t => {
+    const f = manager(t);
+    assert.ok(f.submit().ok);
+    await tick();
+    const client = f.client();
+    client.permission({ toolCallId: "call" });
+    client.time.tick(1_999);
+    assert.equal(client.answer(), undefined);
+    if (unreadable) client.send(report({ ...tool, rawInput: {} }));
+    else client.time.tick(1);
+    assert.deepEqual(client.answer(), unreadable ? { outcome: { outcome: "cancelled" } } : selected("no"));
+    assert.deepEqual(f.failures, ["builtin_tool_blocked"]);
+    assert.deepEqual(f.uses, []);
+    assert.equal(f.stopped(), 1);
+  });
+}
 
 it("TP-139: refuses permission before the first prompt and stops the start", async t => {
   const f = manager(t, { post: [{ id: "permission", method: "session/request_permission",
@@ -504,7 +522,10 @@ for (const [label, form, restart] of [
 for (const method of ["initialize", "session/new"]) {
   it(`TP-113: stops if ${method} does not reply by the start deadline`, async t => {
     const f = wire(t, { hang: method });
-    assert.deepEqual(await f.open(model, 20), err("start_timeout"));
+    const opening = f.open(model, 20);
+    await tick();
+    f.time.tick(20);
+    assert.deepEqual(await opening, err("start_timeout"));
     assert.equal(DEVIN_ERRORS.start_timeout.status, 504);
     assert.equal(f.stops(), 1);
   });

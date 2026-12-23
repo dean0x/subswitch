@@ -22,6 +22,8 @@ const bridgeTool: Policy["bridgeTool"] = (call, bridge) => {
   const tool = input?.tool_name;
   return input?.server_name === bridge && typeof tool === "string" && isToolName(tool) ? tool : undefined;
 };
+const hasToolIdentity = (call: ObjectValue): boolean =>
+  call.name !== undefined || call.rawInput !== undefined || inferenceName(call) !== undefined;
 const admits = (tool: string, id: string | undefined, tools: ReadonlySet<string> | undefined): boolean =>
   toolCallId(id) !== undefined && isToolName(tool) && tools?.has(tool) === true;
 
@@ -85,6 +87,7 @@ const client = {
   selectModel: false,
   bridgeTool,
   admitPermission: (tool, id, tools) => admits(tool, id, tools()),
+  pendingIdentity: call => !hasToolIdentity(call),
   maxTurnBytes: 256 * 1024 * 1024,
   neverSelect: new Set(["switch_bypass"]),
   pickAllow: candidates => candidates.length === 1 ? candidates[0] : undefined,
@@ -123,7 +126,7 @@ const conversation: Policy = {
   conversationIdPrefix: "devin-",
   resolveModel: model => model,
   bridgeTool,
-  hasToolIdentity: update => update.name !== undefined || update.rawInput !== undefined || inferenceName(update) !== undefined,
+  hasToolIdentity,
 };
 
 export const devinProfile = { client, conversation, messageIdPrefix: "msg_devin_", usageStem: "devin-usage", events: DEVIN_EVENTS } as const;

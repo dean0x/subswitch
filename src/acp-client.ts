@@ -12,9 +12,25 @@ const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
 const QUIET_UPDATES: ReadonlySet<string> = new Set(["available_commands_update", "current_mode_update",
   "config_option_update", "session_info_update", "usage_update"]);
 const MAX_PERMISSION_OPTIONS = 32;
+const MAX_WAITING_PERMISSIONS = 32;
+const PERMISSION_IDENTITY_MS = 2_000;
+const MAX_CALL_IDENTITIES = 4_096;
 const MAX_PENDING = 1;
 const MAX_INPUT_QUEUE_BYTES = 32 * 1024 * 1024;
 const STOP_REASONS = ["end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"] as const;
+
+export interface AcpClock {
+  readonly now: () => number;
+  readonly schedule: (callback: () => void, ms: number) => () => void;
+}
+
+const systemClock: AcpClock = {
+  now: () => performance.now(),
+  schedule: (callback, ms) => {
+    const timer = setTimeout(callback, ms);
+    return () => clearTimeout(timer);
+  },
+};
 
 type AcpPromptReply = { readonly stopReason: typeof STOP_REASONS[number]; readonly usage?: ObjectValue };
 type AcpCommand =
@@ -33,6 +49,7 @@ export type AcpFact =
 
 export interface AcpClientDeps<E extends string = never> {
   readonly bridgeName: string;
+  readonly clock?: AcpClock;
   readonly admitPrompt?: () => boolean;
   /** Return only the tools of the current open request. */
   readonly agentBudget?: () => AcpAgentBudget | undefined;
@@ -111,7 +128,15 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
     readonly kind: AcpRequestKind;
     readonly finish: (result: ClientResult<ObjectValue>) => void;
   };
+  type WaitingPermission = {
+    readonly callId: string;
+    readonly options: unknown;
+    readonly clearTimer: () => void;
+  };
+  const clock = deps.clock ?? systemClock;
   const pending = new Map<number, Pending>();
+  const waiting = new Map<RpcId, WaitingPermission>();
+  const identities = profile.pendingIdentity === undefined ? undefined : new Map<string, string | null>();
   const line = Buffer.alloc(ACP_FIXED_LIMITS.maxAcpLineBytes);
   let lineLength = 0;
   let total = 0;
@@ -129,9 +154,15 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
   let listed: readonly string[] = [];
   let failed: E | AcpClientError | undefined;
 
+  const clearPermissions = (): void => {
+    for (const { clearTimer } of waiting.values()) clearTimer();
+    waiting.clear();
+  };
   const fail = (error: E | AcpClientError, stop = true, detail?: string): void => {
     if (failed !== undefined) return;
     failed = error;
+    clearPermissions();
+    identities?.clear();
     for (const call of pending.values()) call.finish(err(error));
     if (stop) child.killGroup();
     deps.onFailure(error, detail ?? profile.failureDetail?.(error, model, listed));
@@ -169,7 +200,17 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
     write(rpcResult(id, { outcome: { outcome: "selected", optionId: option.id } }));
     if (!option.allowed) deps.onPermissionRejected(callId, admission === "late_tool_call" ? admission : undefined);
   };
+  const waitForIdentity = (id: RpcId, callId: string, options: unknown): void => {
+    if (waiting.size >= MAX_WAITING_PERMISSIONS) { refusePermission(id); return; }
+    const clearTimer = clock.schedule(() => {
+      if (!waiting.delete(id)) return;
+      answerPermission(id, options, callId, undefined, sessionId);
+      fail("builtin_tool_blocked");
+    }, PERMISSION_IDENTITY_MS);
+    waiting.set(id, { callId, options, clearTimer });
+  };
   const answerClient = (id: RpcId, method: string, params: unknown): void => {
+    if (waiting.has(id)) { fail("acp_protocol"); return; }
     if (method !== "session/request_permission") {
       const action = profile.clientMethod(method);
       if (action === "decline") write(rpcResult(id, { action: "decline" }));
@@ -180,8 +221,29 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
     const request = object(params);
     const call = object(request?.toolCall);
     const callId = permissionCallId(call);
-    const tool = profile.bridgeTool(call, deps.bridgeName);
+    let tool = profile.bridgeTool(call, deps.bridgeName);
+    if (tool === undefined && call !== undefined && callId && acceptsPermission(request?.sessionId) && profile.pendingIdentity?.(call)) {
+      const known = identities?.get(callId);
+      if (known === undefined) { waitForIdentity(id, callId, request?.options); return; }
+      tool = known ?? undefined;
+    }
     answerPermission(id, request?.options, callId, tool, request?.sessionId);
+  };
+  const observeIdentity = (update: ObjectValue): void => {
+    if (identities === undefined || !acceptsPermission(sessionId) || failed !== undefined
+      || profile.pendingIdentity?.(update) !== false) return;
+    const callId = permissionCallId(update);
+    if (!callId) return;
+    const tool = profile.bridgeTool(update, deps.bridgeName) ?? null;
+    const known = identities.get(callId);
+    if (known === undefined ? identities.size >= MAX_CALL_IDENTITIES : known !== tool) { fail("acp_protocol"); return; }
+    identities.set(callId, tool);
+    for (const [id, request] of waiting) {
+      if (request.callId !== callId) continue;
+      waiting.delete(id);
+      request.clearTimer();
+      answerPermission(id, request.options, callId, tool ?? undefined, sessionId);
+    }
   };
   const receiveUpdate = (params: ObjectValue | undefined): void => {
     const update = object(params?.update);
@@ -195,7 +257,9 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
     if (sessionId === undefined && pending.get(nextId)?.kind === "session/new") earlySessionId ??= id;
     if (id !== (sessionId ?? earlySessionId)) { fail("acp_protocol"); return; }
     if (sessionId !== undefined && !checkSession("update", update)) return;
-    if (prompted) deps.onUpdate(update);
+    if (!prompted) return;
+    deps.onUpdate(update);
+    if (kind === "tool_call" || kind === "tool_call_update") observeIdentity(update);
   };
   /** Set the session in the same read as its reply. The next frame can be an update. */
   const acceptSession = ({ sessionId: id }: ObjectValue): boolean => {
@@ -269,10 +333,11 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
     deps.onFact?.({ kind: "step", step: command.kind });
     if (command.kind === "session/prompt") prompted = true;
     return new Promise((resolve) => {
-      const timer = setTimeout(() => fail(timeoutError), timeoutMs);
+      const clearTimer = clock.schedule(() => fail(timeoutError), timeoutMs);
       pending.set(id, { kind: command.kind, finish: (result) => {
+        if (command.kind === "session/prompt" && result.ok) clearPermissions();
         pending.delete(id);
-        clearTimeout(timer);
+        clearTimer();
         resolve(result);
       } });
       write({ jsonrpc: "2.0", id, method: command.kind, params: commandParams(command, profile.newSessionMeta) });
@@ -288,9 +353,9 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
       if (server.name !== deps.bridgeName || !isBridgeName(server.name)) return err("controls_unavailable");
       started = true;
       model = wanted;
-      const deadline = performance.now() + timeoutMs;
+      const deadline = clock.now() + timeoutMs;
       const startRequest = (command: AcpRequest) => {
-        const remaining = deadline - performance.now();
+        const remaining = deadline - clock.now();
         if (remaining <= 0) { fail("start_timeout"); return Promise.resolve(err("start_timeout" as const)); }
         return request(command, remaining, "start_timeout");
       };
@@ -336,6 +401,11 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
       if (failed !== undefined) return err(failed);
       if (!prompting || cancelSent || sessionId === undefined) return ok(undefined);
       cancelSent = true;
+      const ids = [...waiting.keys()];
+      clearPermissions();
+      for (const id of ids) {
+        if (!write(cancelledPermission(id))) return err(failed ?? "acp_protocol");
+      }
       const command = { kind: "session/cancel", sessionId } as const;
       return write({ jsonrpc: "2.0", method: command.kind, params: commandParams(command, profile.newSessionMeta) })
         ? ok(undefined) : err(failed ?? "acp_protocol");

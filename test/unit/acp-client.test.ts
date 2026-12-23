@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import { err } from "../../src/result.js";
+import { err, ok } from "../../src/result.js";
 import { allowOnce, fixture, nameCall, named, rejectOnce, sample, selected, update } from "../helpers/acp-client.js";
 
 const allowAlways = { kind: "allow_always", optionId: "always" };
 const rejectAlways = { kind: "reject_always", optionId: "never" };
+const cancelled = { outcome: { outcome: "cancelled" } };
 
 it("refuses a second prompt while the first prompt runs", async (t) => {
   const f = fixture(t);
@@ -156,6 +157,150 @@ it("rejects an offered tool in a permission request for another session", async 
   f.finish();
   assert.ok((await turn).ok);
 });
+
+it("waits for a matching call id and then selects allow_once", async (t) => {
+  const f = fixture(t);
+  assert.ok((await f.open()).ok);
+  const turn = f.prompt();
+  f.permission("permission", [allowOnce, rejectOnce]);
+  f.send(nameCall("unrelated"));
+  f.time.tick(1_999);
+  assert.deepEqual(f.replies("permission"), []);
+  f.send(nameCall("call"));
+  f.time.tick(1);
+  assert.deepEqual(f.replies("permission"), [selected("yes")]);
+  assert.equal(f.time.timers.size, 1);
+  f.finish();
+  assert.ok((await turn).ok);
+});
+
+it("uses the verified name of an earlier update only for an unnamed call", async (t) => {
+  const f = fixture(t);
+  assert.ok((await f.open()).ok);
+  const turn = f.prompt();
+  f.send(nameCall("call"));
+  f.permission("permission", [allowOnce, rejectOnce]);
+  assert.deepEqual(f.replies("permission"), [selected("yes")]);
+  f.finish();
+  assert.ok((await turn).ok);
+});
+
+it("rechecks permission kinds, excluded ids and current tool admission after a wait", async (t) => {
+  let admit = true;
+  const f = fixture(t, { hooks: { admitPermission: () => admit } });
+  assert.ok((await f.open()).ok);
+  const turn = f.prompt();
+  f.permission("blocked", [{ ...allowOnce, optionId: "skip" }, rejectOnce], {}, "one");
+  f.permission("always", [allowAlways, rejectOnce], {}, "two");
+  f.permission("removed", [allowOnce, rejectOnce], {}, "three");
+  f.send(nameCall("one"));
+  f.send(nameCall("two"));
+  admit = false;
+  f.send(nameCall("three"));
+  f.finish();
+  assert.ok((await turn).ok);
+  assert.deepEqual([f.replies("blocked"), f.replies("always"), f.replies("removed")], [[selected("no")], [selected("no")], [selected("no")]]);
+});
+
+it("stops on an inconsistent name for a known call id", async (t) => {
+  const f = fixture(t);
+  assert.ok((await f.open()).ok);
+  const turn = f.prompt();
+  f.send(nameCall("call"));
+  f.send(nameCall("call", { ...named, name: "Write" }));
+  f.finish();
+  assert.deepEqual(await turn, err("acp_protocol"));
+  assert.equal(f.stopped(), true);
+});
+
+it("bounds the number of known call identities", async (t) => {
+  const f = fixture(t);
+  assert.ok((await f.open()).ok);
+  const turn = f.prompt();
+  for (let i = 0; i < 4_096; i++) f.send(nameCall(`call-${i}`));
+  assert.equal(f.stopped(), false);
+  f.send(nameCall("overflow"));
+  f.finish();
+  assert.deepEqual(await turn, err("acp_protocol"));
+  assert.equal(f.stopped(), true);
+});
+
+it("never waits on a permission request for another session", async (t) => {
+  const f = fixture(t);
+  assert.ok((await f.open()).ok);
+  const turn = f.prompt();
+  f.permission("permission", [allowOnce, rejectOnce], {}, "call", "other");
+  assert.deepEqual(f.replies("permission"), [selected("no")]);
+  f.finish();
+  assert.ok((await turn).ok);
+});
+
+it("stops when the tool name is absent at 2 seconds", async (t) => {
+  const f = fixture(t);
+  assert.ok((await f.open()).ok);
+  const turn = f.prompt();
+  f.permission("permission", [allowOnce, rejectOnce]);
+  f.time.tick(2_000);
+  f.send(nameCall("call"));
+  f.finish();
+  assert.deepEqual(f.replies("permission"), [selected("no")]);
+  assert.deepEqual(await turn, err("builtin_tool_blocked"));
+  assert.equal(f.stopped(), true);
+});
+
+it("waits for at most 32 permission requests and stops at the next one", async (t) => {
+  const f = fixture(t);
+  assert.ok((await f.open()).ok);
+  const turn = f.prompt();
+  for (let i = 0; i < 32; i++) f.permission(`permission-${i}`, [allowOnce, rejectOnce], {}, `call-${i}`);
+  assert.equal(f.time.timers.size, 33);
+  assert.equal(f.stopped(), false);
+  f.permission("overflow", [allowOnce, rejectOnce]);
+  f.finish();
+  assert.deepEqual(f.replies("overflow"), [cancelled]);
+  assert.deepEqual(await turn, err("permission_unanswerable"));
+  assert.equal(f.stopped(), true);
+  assert.equal(f.time.timers.size, 0);
+});
+
+it("stops on a duplicate id with a permission request still waiting", async (t) => {
+  const f = fixture(t);
+  assert.ok((await f.open()).ok);
+  const turn = f.prompt();
+  f.permission("duplicate", [allowOnce, rejectOnce]);
+  f.permission("duplicate", [allowOnce, rejectOnce], named);
+  f.finish();
+  assert.deepEqual(f.replies("duplicate"), []);
+  assert.deepEqual(await turn, err("acp_protocol"));
+  assert.equal(f.stopped(), true);
+});
+
+for (const end of ["cancel", "process exit", "prompt end"] as const) {
+  it(`clears waiting permission requests and timers on ${end}`, async (t) => {
+    const f = fixture(t);
+    assert.ok((await f.open()).ok);
+    const turn = f.prompt();
+    f.permission("first", [allowOnce, rejectOnce]);
+    f.permission("second", [allowOnce, rejectOnce], {}, "another");
+    assert.equal(f.time.timers.size, 3);
+    if (end === "cancel") {
+      assert.deepEqual(f.acp.cancel(), ok(undefined));
+      f.send(nameCall("call"));
+      f.time.tick(2_000);
+      assert.deepEqual([f.replies("first"), f.replies("second")], [[cancelled], [cancelled]]);
+      assert.equal(f.time.timers.size, 1);
+    }
+    if (end === "process exit") { f.exit(); await Promise.resolve(); }
+    if (end === "prompt end" || end === "cancel") f.finish();
+    await turn;
+    assert.equal(f.time.timers.size, 0);
+    f.send(nameCall("call"));
+    f.time.tick(2_000);
+    const expected = end === "cancel" ? [cancelled] : [];
+    assert.deepEqual(f.replies("first"), expected);
+    assert.deepEqual(f.replies("second"), expected);
+  });
+}
 
 it("rejects a late permission before it reports the reason to the conversation", async (t) => {
   const reasons: { id?: string; reason?: string }[] = [];

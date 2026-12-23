@@ -23,6 +23,8 @@ export interface AcpProfile<E extends string = never> {
   readonly selectModel: boolean;
   readonly bridgeTool: (call: ObjectValue | undefined, bridge: string) => string | undefined;
   readonly admitPermission: (tool: string, toolCallId: string | undefined, tools: () => ReadonlySet<string> | undefined) => boolean;
+  /** Present only if the client may wait. Return true when the call has no name yet. */
+  readonly pendingIdentity?: (call: ObjectValue) => boolean;
   readonly maxTurnBytes: number;
   readonly neverSelect?: ReadonlySet<string>;
   /** Receives only eligible single-use allow IDs, in wire order. */

@@ -1,6 +1,6 @@
 import { PassThrough } from "node:stream";
 import type { TestContext } from "node:test";
-import { createAcpClient, type AcpClientDeps } from "../../src/acp-client.js";
+import { createAcpClient, type AcpClientDeps, type AcpClock } from "../../src/acp-client.js";
 import type { AcpProfile } from "../../src/acp-profile.js";
 import type { CliProcess } from "../../src/cli-process.js";
 import { object } from "../../src/plain-object.js";
@@ -12,6 +12,7 @@ export const sample: AcpProfile<"sample_error"> = {
   selectModel: false,
   bridgeTool: (call, bridge) => call?.server === bridge && typeof call.name === "string" ? call.name : undefined,
   admitPermission: (tool, _id, tools) => tools()?.has(tool) === true,
+  pendingIdentity: (call) => typeof call.name !== "string",
   maxTurnBytes: 8 * 1024 * 1024,
   neverSelect: new Set(["skip"]),
   pickAllow: (candidates) => candidates.length === 1 ? candidates[0] : undefined,
@@ -19,6 +20,25 @@ export const sample: AcpProfile<"sample_error"> = {
   peerError: ({ code }) => code === -32000 ? "sample_error" : "acp_protocol",
   failureDetail: (error) => error === "sample_error" ? "Safe sample detail." : undefined,
   transportEnd: "process_exited",
+};
+
+export const fakeClock = () => {
+  let now = 0;
+  const timers = new Map<() => void, number>();
+  const clock: AcpClock = {
+    now: () => now,
+    schedule: (callback, ms) => {
+      timers.set(callback, now + ms);
+      return () => { timers.delete(callback); };
+    },
+  };
+  return { clock, timers, tick: (ms: number) => {
+    now += ms;
+    for (const [callback, due] of [...timers]) {
+      if (due > now || !timers.delete(callback)) continue;
+      callback();
+    }
+  } };
 };
 
 export const update = (sessionUpdate: string, fields: object = {}, id = sessionId) =>
@@ -44,6 +64,7 @@ export const fixture = (t: TestContext, { profile = sample, beforeNew, afterNew,
   const failures: { error: string; detail: string | undefined }[] = [];
   const updates: unknown[] = [];
   const tools = new Set(["Read"]);
+  const time = fakeClock();
   let stopped = false;
   let resolveExit: (result: Awaited<CliProcess<"sample_error">["exited"]>) => void = () => {};
   const exited: CliProcess<"sample_error">["exited"] = new Promise((resolve) => { resolveExit = resolve; });
@@ -66,7 +87,7 @@ export const fixture = (t: TestContext, { profile = sample, beforeNew, afterNew,
     } else if (frame.method === "session/set_model") send({ id: frame.id, result: {} });
   });
   const acp = createAcpClient(child, profile, {
-    bridgeName: server.name, tools: () => tools, onUpdate: (value) => updates.push(value),
+    bridgeName: server.name, clock: time.clock, tools: () => tools, onUpdate: (value) => updates.push(value),
     onFailure: (error, detail) => failures.push({ error, detail }), onPermissionRejected: () => {}, ...hooks,
   });
   const open = () => acp.open({ cwd: "/sample", server, model: "sample-model", timeoutMs: 1_000 });
@@ -75,6 +96,6 @@ export const fixture = (t: TestContext, { profile = sample, beforeNew, afterNew,
   const permission = (id: string, options: readonly object[], call: object = {}, toolCallId = "call", session = sessionId) =>
     send({ id, method: "session/request_permission", params: { sessionId: session, options, toolCall: { toolCallId, ...call } } });
   const replies = (id: string) => sent.filter((frame) => frame.id === id).map((frame) => frame.result);
-  return { stdin, stdout, sent, failures, updates, exit, stopped: () => stopped,
+  return { acp, stdin, stdout, sent, failures, updates, time, exit, stopped: () => stopped,
     send, open, prompt, finish, permission, replies };
 };
