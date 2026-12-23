@@ -143,7 +143,7 @@ async function fixture(
               },
               routes: {
                 work: {
-                  clients: ["codex"],
+                  clients: ["codex", "claude-code"],
                   primary: { profile: "code", model: "gpt-6-sol", effort: "high" },
                 },
               },
@@ -413,6 +413,11 @@ const post = (
       ),
     },
   );
+const translatedBody = {
+  model: "work",
+  messages: [{ role: "user", content: "synthetic" }],
+  stream: false,
+};
 const completed = {
   type: "response.completed",
   response: { id: "resp_native", status: "completed", output: [] },
@@ -559,18 +564,14 @@ describe("Wave 1 native action lifecycle", () => {
     const rig = await fixture({ routed: true });
     let request: http.ClientRequest | undefined;
     try {
-      const action = await rig.action(),
-        body = JSON.stringify({
-          model: "work",
-          input: "synthetic",
-          stream: false,
-        });
+      const action = await rig.action("claude-code"),
+        body = JSON.stringify(translatedBody);
       const received = new Promise<{
         status: number | undefined;
         body: string;
       }>((resolve, reject) => {
         request = http.request(
-          `${rig.base}${action.ingressPrefix}/codex/v1/responses`,
+          `${rig.base}${action.ingressPrefix}/v1/messages`,
           {
             method: "POST",
             headers: {
@@ -596,13 +597,13 @@ describe("Wave 1 native action lifecycle", () => {
       });
       await until(() => rig.uploads === 1);
       assert.equal((await rig.control(`/${action.id}/complete`)).status, 200);
-      const late = await post(rig, action.ingressPrefix);
+      const late = await post(rig, action.ingressPrefix, "claude-code");
       assert.equal(late.status, 409);
       await late.body?.cancel();
       request!.end(body.slice(10));
       const response = await received;
       assert.equal(response.status, 200);
-      assert.equal(JSON.parse(response.body).status, "completed");
+      assert.equal(JSON.parse(response.body).stop_reason, "end_turn");
       assert.equal(rig.routedCalls, 1);
       assert.equal(rig.httpCalls, 0);
     } finally {
@@ -626,19 +627,22 @@ describe("Wave 1 native action lifecycle", () => {
             };
           } else rig.routing.usage.refresh = async () => { entered(); await gate; return false; };
           try {
-            const action = await rig.action(), body = { model: "work", input: "synthetic", stream: false,
+            const client = transport === "ws" ? "codex" : "claude-code";
+            const action = await rig.action(client);
+            const body = { model: "work", input: "synthetic", stream: false,
               client_metadata: { thread_id: "owned-child" } };
             const ws = transport === "ws" ? await rig.connect(action.ingressPrefix) : undefined;
             const closed = ws ? once(ws.socket, "close") : undefined;
-            const httpResult = ws ? undefined : fetch(`${rig.base}${action.ingressPrefix}/codex/v1/responses`, {
-              method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+            const httpResult = ws ? undefined : fetch(`${rig.base}${action.ingressPrefix}/v1/messages`, {
+              method: "POST", headers: { "content-type": "application/json", "thread-id": "owned-child" },
+              body: JSON.stringify(translatedBody),
             }).then(async response => ({ status: response.status, body: await response.text(), error: undefined }))
               .catch(error => ({ status: undefined, body: undefined, error }));
             ws?.socket.send(JSON.stringify({ type: "response.create", stream_id: "owned", ...body }));
             await started;
             assert.equal((await rig.control(`/${action.id}/${operation}`)).status, 200);
             if (operation === "complete") {
-              const late = await post(rig, action.ingressPrefix); assert.equal(late.status, 409); await late.body?.cancel();
+              const late = await post(rig, action.ingressPrefix, client); assert.equal(late.status, 409); await late.body?.cancel();
               if (ws) {
                 ws.socket.send(JSON.stringify({ type: "response.create", stream_id: "late", ...body }));
                 await until(() => ws.events.some(e => e["type"] === "error" && e["stream_id"] === "late"));
@@ -650,7 +654,7 @@ describe("Wave 1 native action lifecycle", () => {
               assert.equal(ws.events.filter(e => e["type"] === "response.completed").length, operation === "complete" ? 1 : 0);
             } else {
               const result = (await httpResult)!;
-              if (operation === "complete") { assert.equal(result.status, 200); assert.equal(JSON.parse(result.body!).status, "completed"); }
+              if (operation === "complete") { assert.equal(result.status, 200); assert.equal(JSON.parse(result.body!).stop_reason, "end_turn"); }
               else assert.ok(result.error);
             }
             assert.equal(rig.routedCalls, operation === "complete" ? 1 : 0);
@@ -1068,6 +1072,36 @@ describe("Wave 1 native action lifecycle", () => {
       assert.deepEqual(events.filter(e => e["type"] === "response.completed").map(e => e["stream_id"]), ["two"]);
       assert.equal(rig.routedCalls, 2); assert.equal(rig.authCalls, 0); assert.equal(rig.wsCalls, 0);
     } finally { await rig.close(); }
+  });
+
+  it("drains sixteen distinct admitted Messages branches after completion", async () => {
+    const rig = await fixture({ routed: true, routedPaused: true });
+    try {
+      const action = await rig.action("claude-code");
+      const responses = await withinFixtureDeadline(Promise.all(Array.from({ length: 16 }, (_, index) =>
+        fetch(`${rig.base}${action.ingressPrefix}/v1/messages`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "thread-id": `branch-${index}` },
+          body: JSON.stringify({ ...translatedBody, stream: true }),
+        }),
+      )));
+      assert.deepEqual(responses.map(response => response.status), Array(16).fill(200));
+      assert.equal(rig.routedCalls, 16);
+      assert.equal((await rig.control(`/${action.id}/complete`)).status, 200);
+      for (const { id, controller } of rig.routedStreams) {
+        controller.enqueue(Buffer.from(`data: ${JSON.stringify({ ...completed,
+          response: { ...completed.response, id },
+        })}\n\n`));
+        controller.close();
+      }
+      const streams = await withinFixtureDeadline(Promise.all(responses.map(response => response.text())));
+      for (const wire of streams) {
+        assert.doesNotMatch(wire, /^event: error$/m);
+        assert.equal(wire.match(/^event: message_stop$/gm)?.length, 1);
+      }
+    } finally {
+      await rig.close();
+    }
   });
 
   it("counts each explicit routed WS request once across sixteen active branches", async () => {

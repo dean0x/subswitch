@@ -96,7 +96,7 @@ describe("Wave 1 native invocation lifecycle reliability", () => {
     try {
       const pending = runAction(
         rig.config,
-        "codex",
+        "claude-code",
         [process.execPath, "-e", program],
         "synthetic",
         { readControl: rig.readControl, signal: controller.signal },
@@ -135,7 +135,7 @@ describe("Wave 1 native invocation lifecycle reliability", () => {
         assert.equal(
           await runAction(
             rig.config,
-            "codex",
+            "claude-code",
             [process.execPath, "-e", `process.exit(${code})`],
             "synthetic",
             { readControl: rig.readControl },
@@ -161,7 +161,7 @@ describe("Wave 1 native invocation lifecycle reliability", () => {
         assert.equal(
           await runAction(
             rig.config,
-            "codex",
+            "claude-code",
             [process.execPath, "-e", "process.exit(0)"],
             "synthetic",
             { readControl: rig.readControl, signal: controller.signal },
@@ -181,7 +181,7 @@ describe("Wave 1 native invocation lifecycle reliability", () => {
       await assert.rejects(
         runAction(
           rig.config,
-          "codex",
+          "claude-code",
           ["/synthetic/nonexistent-native-command"],
           "synthetic",
           { readControl: rig.readControl },
@@ -202,7 +202,7 @@ describe("Wave 1 native invocation lifecycle reliability", () => {
       assert.equal(
         await runAction(
           rig.config,
-          "codex",
+          "claude-code",
           ["/synthetic/nonexistent-native-command"],
           "synthetic",
           { readControl: rig.readControl, signal: controller.signal },
@@ -228,7 +228,7 @@ describe("Wave 1 native invocation lifecycle reliability", () => {
         assert.equal(
           await runAction(
             rig.config,
-            "codex",
+            "claude-code",
             [process.execPath, "-e", parent],
             "synthetic",
             { readControl: rig.readControl },
