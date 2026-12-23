@@ -31,7 +31,7 @@ const expectDry = async (t: TestContext, scenario: string, expected: number) => 
   return JSON.parse(report);
 };
 
-describe("step 1 simulated CLI", { concurrency: 2 }, () => {
+describe("step 1 simulated CLI", { concurrency: 4 }, () => {
 it("runs step 1 in CI without a terminal and keeps only bounded observations", async t => {
   const report = await expectDry(t, "pass", 0);
   assert.equal(report.liveCheck, "not run");

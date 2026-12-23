@@ -28,7 +28,7 @@ const scenarios = [
   ["no-tool-wait", "not_seen", 7, 3, "confirmed"],
   ...["UPH", "UHP", "PUH", "PHU", "HUP", "HPU"].map(order => [order, "pass", 7, 3, "confirmed"] as const),
 ] as const;
-describe("step 2 simulated CLI", { concurrency: 2 }, () => {
+describe("step 2 simulated CLI", { concurrency: 4 }, () => {
 for (const [scenario, outcome, prompts, starts, form] of scenarios) {
   it(`records the dry-run outcome for ${scenario}`, async t => {
     const { args, io, root, out } = await setup(t);
