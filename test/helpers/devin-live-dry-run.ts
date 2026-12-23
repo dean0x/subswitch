@@ -169,8 +169,8 @@ export async function dryDevinTurn(optsIn: {
   }
   if (scenario === "end-permission" && turn === 2) await delay(2_100);
   const roundtrip = text.includes("ProbeError"), parallel = text.includes("before either returns"), slow = text.includes("ProbeSlow once");
-  if (roundtrip && (scenario === "elicitation" || scenario === "tool-after-surprise")) clientRequest("elicitation/create");
-  if (roundtrip && scenario === "client-method") { clientRequest("session/fake_extension"); return; }
+  if (roundtrip && (scenario === "elicitation" || scenario === "tool-after-surprise" || scenario === "first-cause")) clientRequest("elicitation/create");
+  if (roundtrip && (scenario === "client-method" || scenario === "first-cause")) { clientRequest("session/fake_extension"); return; }
   if (roundtrip && scenario === "call-form") {
     report("tool_call", { toolCallId: "unexpected", _meta: { "cognition.ai/inferenceToolName": "mcp_call_tool" },
       rawInput: { server_name: bridge, tool_name: "not-offered" }, status: "in_progress" });
@@ -226,8 +226,10 @@ export async function dryDevinTurn(optsIn: {
     if (reply === undefined && scenario !== "accept-any-result") throw Error("result_failed");
     if (!split) statusUpdate(shape, name === "ProbeError" ? "failed" : "completed");
   };
-  if (scenario === "roundtrip-batch" && roundtrip || selected[0] === "ProbeLeft" && scenario !== "serial" && !((scenario === "repeat" || scenario === "all-repeat") && turn === 2)) await Promise.all(selected.map(use));
+  const separate = scenario === "serial" || scenario === "parallel-stop" || ((scenario === "repeat" || scenario === "all-repeat") && turn === 2);
+  if (scenario === "roundtrip-batch" && roundtrip || parallel && !separate) await Promise.all(selected.map(use));
   else for (const [index, name] of selected.entries()) await use(name, index);
+  if (parallel && scenario === "parallel-stop") { send("Short reply."); await delay(40); return fail(); }
   usage();
   const phrase = scenario === "phrase" ? /CLAUDE-[\w-]+/u.exec(await readFile(join(root, "relay-home", ".claude", "CLAUDE.md"), "utf8"))?.[0] : undefined;
   if (roundtrip && scenario === "end-permission") void permission({ toolCallId: "open" }, opts);

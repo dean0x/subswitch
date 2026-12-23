@@ -32,6 +32,20 @@ function usageScopeEvidence() {
 }
 
 function rowRecoveryEvidence() {
+  for (const [scenario, row, result, cause] of [
+    ["first-cause", "roundtrip", "fail", "elicitation"],
+    ["parallel-stop", "parallel", "invalid", "relay_stop"],
+  ] as const) it(`keeps the result and continues for ${scenario}`, async t => {
+    const { args, io, out } = await setup(t);
+    assert.equal(await runDevinGate(args, io, scenario), 1);
+    const report = JSON.parse(out.at(-1) ?? "{}");
+    assert.deepEqual(report.notPassed, [{ row, result, cause }]);
+    assert.equal(report.counts.starts, 6);
+    for (const next of ["slow", "sequence", "cancel", "edit", "read", "url", "exec"]) assert.equal(report.checks[next], "pass");
+    assert.equal(report.outcome, result);
+    if (scenario === "parallel-stop") assert.deepEqual(report.parallelBatches, [[1, 1]]);
+  });
+
   it("does not pass a canary if the relay did not stop its attempt", async t => {
     const { args, io, out } = await setup(t);
     assert.equal(await runDevinGate(args, io, "not-stopped"), 1);
