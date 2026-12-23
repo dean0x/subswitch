@@ -828,9 +828,11 @@ export const createAcpConversations = <E extends string, H = never>(
     const run = (): void => {
       slot.launch = Promise.resolve().then(launch).catch(() => { stop(slot, "start_failed"); });
     };
-    const wait = end === undefined ? limits.startTimeoutMs : Math.min(limits.startTimeoutMs, Math.max(0, end - now()));
-    slot.timer = schedule(wait, () => {
-      if (expired()) stop(slot, "turn_timeout");
+    // Keep the cause of the shorter timer. Node can fire it before the fractional deadline.
+    const remaining = end === undefined ? undefined : Math.max(0, end - now());
+    const turnLimit = remaining !== undefined && remaining <= limits.startTimeoutMs;
+    slot.timer = schedule(turnLimit ? remaining : limits.startTimeoutMs, () => {
+      if (turnLimit || expired()) stop(slot, "turn_timeout");
       else stop(slot, slot.eviction === undefined ? "start_timeout" : "eviction_pending");
     });
     listen(slot, reply);

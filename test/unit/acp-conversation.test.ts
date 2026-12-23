@@ -48,12 +48,15 @@ const peer = (context: Parameters<Deps["start"]>[0], beforeStop: (() => Promise<
   };
   const update = (id: string, name: string | undefined, status = "pending", kind = "tool_call") =>
     context.onUpdate({ sessionUpdate: kind, toolCallId: id, name, status });
+  const answers: [number, string | undefined][] = [];
   const call = (name = tool.name) => {
     const turn = context.currentTurn();
     assert.ok(turn);
-    return turn.hold({ name, input: {}, session: sessionId, requestId: ++requestId, isOpen: () => true, answer: () => true });
+    const id = ++requestId;
+    return turn.hold({ name, input: {}, session: sessionId, requestId: id, isOpen: () => true,
+      answer: ({ content }) => { answers.push([id, content[0]?.text]); return true; } });
   };
-  return { session, context, operations, prompts, update, call,
+  return { session, context, operations, prompts, update, call, answers,
     text: (text: string) => context.onUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } }),
     usage: (outputTokens: number) => context.onUpdate({ sessionUpdate: "usage_update", inputTokens: 2, outputTokens }),
     end: (stopReason: "end_turn" | "cancelled" = "end_turn") => pending.resolve(ok({ stopReason })),
@@ -70,7 +73,8 @@ const rig = (policy: Partial<typeof profile> = {}, options: Partial<AcpConversat
   const reports: string[] = [];
   const usage: unknown[] = [];
   const manager = createAcpConversations({ ...limits, ...options }, {
-    now: () => time, schedule: (ms, call) => { timers.set(call, time + ms); return () => { timers.delete(call); }; },
+    // Node discards the fractional part of a timer delay.
+    now: () => time, schedule: (ms, call) => { timers.set(call, time + Math.trunc(ms)); return () => { timers.delete(call); }; },
     randomToolId: () => (++ids).toString(16).padStart(32, "0"),
     start: async (context) => {
       const index = peers.length;
@@ -128,6 +132,67 @@ const held = async (h: ReturnType<typeof rig>, before?: (p: Peer) => void) => {
   assert.ok(call);
   return { ...start, id: call.id, history: [...start.history, assistant([call])] };
 };
+
+it("uses the resolved model at start and as the history key", async () => {
+  const h = rig({ resolveModel: (model, effort) => effort === "high" ? `${model}-high` : model });
+  const { peer: p, history } = await begin(h, { output_config: { effort: "high" } });
+  assert.equal(p.context.model, "sample-high");
+  assert.equal(p.context.conversationId, "sample-1");
+  p.text("first");
+  p.end();
+  await tick();
+  assert.ok(h.submit([...history, assistant("first"), user("again")], {}, "sample-high").submitted.ok);
+  await tick();
+  assert.equal(h.peers.length, 1);
+  assert.equal(p.prompts[1]?.text, "again");
+});
+
+it("matches reversed parallel results by ID and continues a second round on one prompt", async () => {
+  const h = rig();
+  const { history, reply, peer: p } = await begin(h);
+  assert.ok(p.call().ok);
+  assert.ok(p.call().ok);
+  h.advance(10);
+  await tick();
+  const [first, second] = reply.calls;
+  assert.ok(first && second);
+  assert.match(first.id, /^toolu_sample_[0-9a-f]{32}$/u);
+  const next = [...history, assistant(reply.calls), user([result(second.id, "two"), result(first.id, "one")])];
+  const resumed = h.submit(next);
+  assert.ok(resumed.submitted.ok);
+  await tick();
+  assert.deepEqual(p.answers, [[1, "one"], [2, "two"]]);
+  assert.ok(p.call().ok);
+  h.advance(10);
+  await tick();
+  const [third] = resumed.calls;
+  assert.ok(third);
+  const last = h.submit([...next, assistant(resumed.calls), user([result(third.id, "three")])]);
+  assert.ok(last.submitted.ok);
+  await tick();
+  p.end();
+  await tick();
+  assert.deepEqual(p.answers, [[1, "one"], [2, "two"], [3, "three"]]);
+  assert.deepEqual(last.ends, ["end_turn"]);
+  assert.equal(h.peers.length, 1);
+  assert.equal(p.prompts.length, 1);
+});
+
+it("pauses the idle timer for a held call and resets it on a hidden thought", async () => {
+  const h = rig({}, { streamIdleTimeoutMs: 50 });
+  const { peer: p, history, id } = await held(h);
+  h.advance(100);
+  const next = h.submit([...history, user([result(id)])]);
+  assert.ok(next.submitted.ok);
+  await tick();
+  h.advance(49);
+  p.context.onUpdate({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "private" } });
+  h.advance(49);
+  assert.deepEqual(next.text, []);
+  assert.deepEqual(next.errors, []);
+  h.advance(1);
+  assert.deepEqual(next.errors, [["stream_idle", undefined]]);
+});
 
 it("uses one limit for reported and held calls", async () => {
   const h = rig({ maxTurnCalls: 1 });
@@ -328,6 +393,28 @@ it("never uses a result held by a different conversation", async () => {
   assert.ok(h.submit([...history, user([result(id)])]).submitted.ok);
 });
 
+it("reports the first violation after the stop and includes updates from that stop", async () => {
+  const events: unknown[] = [];
+  const h = rig({ trackViolation: (id, bridge, update) => {
+    events.push([id, bridge, update?.name]);
+    return { observe: ({ status }) => { events.push(status); }, report: () => { events.push("report"); } };
+  } }, {}, {}, { beforeStop: () => { events.push("stop"); return undefined; } });
+  const { peer: p, reply } = await begin(h);
+  p.update("blocked", "unknown");
+  p.update("blocked", undefined, "failed", "tool_call_update");
+  await tick();
+  assert.deepEqual(events, [["blocked", "ssabcdefghijklmnop", "unknown"], "pending", "stop", "failed", "report"]);
+  assert.deepEqual(reply.errors, [["builtin_tool_blocked", undefined]]);
+});
+
+it("keeps the late call error for a rejected permission", async () => {
+  const h = rig();
+  const { peer: p, reply } = await begin(h);
+  p.context.onPermissionRejected("late", "late_tool_call");
+  assert.deepEqual(reply.errors, [["late_tool_call", undefined]]);
+  assert.deepEqual(p.operations, ["cancel", "stop"]);
+});
+
 for (const wait of [true, false]) {
   it(`keeps the refusal stop order with wait enabled: ${wait}`, async () => {
     const gate = deferred<void>();
@@ -434,6 +521,22 @@ for (const phase of ["cleanup", "startup"] as const) {
     assert.ok(h.submit([user("fresh request")]).submitted.ok);
   });
 }
+
+it("does not keep a start fault when the shorter turn timer loses a fraction of a millisecond", async () => {
+  const startup = deferred<void>();
+  const h = rig({ restartKeepsLimits: true }, {}, {}, { beforeStart: (i) => i === 1 ? startup.promise : undefined });
+  const { replace } = await search(h);
+  h.advance(880.5);
+  const next = replace();
+  assert.ok(next.submitted.ok);
+  await tick();
+  h.advance(9);
+  assert.deepEqual(next.errors, [["turn_timeout", undefined]]);
+  assert.equal(h.getPeer(1).context.signal.aborted, true);
+  startup.resolve();
+  await tick();
+  assert.ok(h.submit([user("fresh request")]).submitted.ok);
+});
 
 for (const restartKeepsLimits of [true, false]) {
   it(`carries the bridge, agent and text limits only when enabled: ${restartKeepsLimits}`, async () => {
