@@ -65,6 +65,10 @@ A rule can affect both the main session and subagents. It does not affect the Co
 A live check covered one Codex target (`codex:gpt-6.2-sol`) with one main turn and one subagent turn.
 The Kimi and Together targets and longer sessions had no live check.
 
+**Pictures.** The provider of the target route also gets the pictures in the conversation.
+This includes pictures from earlier Claude turns. It also applies to a rule that you made in an earlier Subswitch version.
+To stop this, turn the rule off. See [Pictures on the Codex route](#pictures-on-the-codex-route) and [Together data](#together-data).
+
 > **The Claude Code harness works best with Claude models.** The target can have a
 > smaller context window. The target does not receive Claude's signed `thinking`
 > and `redacted_thinking` blocks. Start a new Claude Code session after each rule change.
@@ -205,6 +209,10 @@ A metered fallback bills each hop it serves.
 Each affected session can start a cold cache on the other provider.
 The target gets the full context apart from signed `thinking` and `redacted_thinking` blocks.
 A paid target can charge for that full input and its output. See [Together spend](#together-spend).
+
+**Pictures.** The provider of each fallback target that the relay tries also gets the pictures in the conversation.
+This includes pictures from earlier Claude turns. It also applies to a rule that you made in an earlier Subswitch version.
+To stop this, turn the rule off. See [Pictures on the Codex route](#pictures-on-the-codex-route) and [Together data](#together-data).
 
 **Reports.** The fallback reply names the target model.
 The serve banner and `subswitch doctor` list the targets in order for enabled file rules.
@@ -2408,10 +2416,13 @@ Configured routing groups still refuse pictures.
   More than 1,500 replaced blocks in one request cause HTTP 400. The limits of the Codex plan are not confirmed.
 - **Cost:** Each turn sends the pictures again. The prompt cache can serve pictures from earlier turns.
   Public API rules give a cost of at most 3,000 tokens per high-detail picture. No public row confirms this for the newest models.
-- **Recovery:** If the same picture fails on each turn, remove it from the request history or switch routes.
-  Go back to a turn before the picture, use `/clear`, or use a Claude model.
+- **Recovery:** A damaged picture or an animated GIF can fail on each turn. The error starts with `codex upstream error (400)`.
+  In the main session, go back to a turn before the picture or use `/clear`.
+  You can also use a Claude model, if it is not at its limit and no rule sends it to Codex.
+  In a subagent, these steps are not available and the run can end. Start a new subagent and tell it not to read that picture.
+  After a fallback, the error does not give the reason. If the conversation has a picture, the picture can be the cause.
 
-The live check for pictures on the Codex route is still pending.
+On 2026-12-23, a live check with `gpt-6.3-astra` and two requests passed for pictures in a user message and in an error tool result.
 
 ## How the Claude reverse leg works
 
