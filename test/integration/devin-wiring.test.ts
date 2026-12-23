@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdir, readdir, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { it } from "node:test";
 import { object } from "../../src/plain-object.js";
 import { loadConfig } from "../../src/config.js";
 import { DEVIN_TERMS_NOTICE_ID } from "../../src/devin-contract.js";
 import { DEVIN_ERRORS } from "../../src/devin-errors.js";
+import { runDoctor } from "../../src/doctor.js";
 import { devinRelay, model, toolRequest } from "../helpers/devin-relay-fixture.js";
 
 const message = async (response: Response, code: keyof typeof DEVIN_ERRORS) => {
@@ -70,12 +71,16 @@ it("TP-155, TP-159, TP-160: reload rejects project opt-in and applies terms and 
   const f = await devinRelay(t);
   assert.equal((await f.post()).status, 200);
   const starts = f.commands.length;
-  await f.writeUser({ enabled: true, termsNotice: DEVIN_TERMS_NOTICE_ID, aliases: { sample: model } });
+  const acknowledged = { enabled: true, termsNotice: DEVIN_TERMS_NOTICE_ID };
+  await f.writeUser(acknowledged);
   f.advance(1000);
   await f.health();
   assert.equal(f.commands.length, starts);
   assert.ok(!f.order.includes("config_restart_required"));
+  await f.writeUser({ ...acknowledged, aliases: { sample: model } });
+  f.advance(1000);
   assert.equal((await f.post({}, { id: "devin:sample" })).status, 200);
+  assert.ok(!f.order.includes("config_restart_required"));
   await writeFile(f.project, '{"providers":{"devin":{"enabled":false}}}');
   assert.equal(loadConfig(f.load).ok, false);
   f.advance(1000);
@@ -101,6 +106,31 @@ for (const [options, code] of [
     assert.equal(f.commands.length, 0);
   });
 }
+
+it("TP-114: a state folder without private access gives a fixed refusal", async t => {
+  const f = await devinRelay(t);
+  await mkdir(f.state);
+  await chmod(f.state, 0o755);
+  await message(await f.post(), "controls_unavailable");
+  assert.equal(f.commands.length, 0);
+});
+
+it("TP-153: doctor accepts a Devin agent pin only when the route is on", async t => {
+  const f = await devinRelay(t);
+  for (const enabled of [true, false]) {
+    await f.writeUser({ enabled });
+    const loaded = loadConfig(f.load);
+    assert.ok(loaded.ok);
+    const lines: string[] = [];
+    await runDoctor(loaded.value.config, f.project, true, {
+      color: false, write: line => lines.push(line), readAuthFile: async () => "{}",
+      httpGet: async () => ({ ok: true, status: 200, body: '{"name":"subswitch"}' }),
+      tlsConnect: async () => ({ kind: "reachable" }), listAgentFiles: async () => [join(f.state, "agent.md")],
+      readTextFile: async () => "---\nmodel: devin:swe\n---\n",
+    });
+    assert.equal(lines.some(line => line.includes('model "devin:swe"') && line.includes("provider is not configured")), !enabled);
+  }
+});
 
 it("TP-15: preserves old workspaces during handover", async t => {
   const f = await devinRelay(t);

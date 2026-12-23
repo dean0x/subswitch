@@ -552,9 +552,9 @@ export const runDoctor = async (
   const { table, rejectedAliases, shadowedAliases, danglingAliases } = buildRoutingTable(MODEL_REGISTRY, aliases, { cursorFamilies: true });
 
   // Alias table — shows effective alias → canonical mapping for the current config.
-  const agyOn = directProviderState(config, "agy").requestable;
+  const acpRoutes = ["agy", "devin"] as const;
   const aliasLines = formatModelsReport({ registry: MODEL_REGISTRY, aliasesByProvider: aliases, isRemoved: isRemovedProvider,
-    isDisabled: id => id === "agy" && !agyOn });
+    isDisabled: id => acpRoutes.some(route => route === id && !directProviderState(config, route).requestable) });
   for (const line of aliasLines) {
     io.write(`    ${line}`);
   }
@@ -848,9 +848,9 @@ export const runDoctor = async (
   const namedSources = new Set(Object.keys(config.modelRedirects).filter(source => !isReservedAnthropicName(source)));
   // Auto mode is not credential evidence. Text doctor leaves its sign-in check to the request path.
   const autoProviders = new Set(PROVIDER_IDS.filter(id => directProviderState(config, id).kind === "auto"));
-  // The agy pin depends on the opt-in, not on sign-in or a local start check.
+  // ACP pins depend on opt-in, not on sign-in or a local start check.
   const pinProviders = new Set(providersWithCredentials);
-  if (agyOn) pinProviders.add("agy");
+  for (const id of acpRoutes) if (directProviderState(config, id).requestable) pinProviders.add(id);
   const agentFindings = checkAgentModels(fileTexts, table, pinProviders,
     cursor.optedIn && cursor.allowPaidModels, MODEL_REGISTRY, keyRequiredProviders, namedSources, autoProviders,
     new Set(projectFiles), new Set(runtimeProviders.filter(({ credential }) => credential.kind === "plan-key").map(({ id }) => id)));
