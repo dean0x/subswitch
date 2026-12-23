@@ -234,6 +234,7 @@ describe("source-text guards: live deps factories", () => {
   it("G2: only server.ts defines a live factory, and only cli.ts and run-action.ts call one", () => {
     const files = globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: SRC_DIR });
     for (const file of [LIVE_FACTORY_HOME, ...LIVE_FACTORY_CALLERS, "claude-auth.ts", "relay-exec.ts", "relay-service.ts",
+      "acp-login.ts",
       "agy-runner.ts", "agy-login.ts", "login.ts"]) {
       assert.ok(files.includes(file), `The source list must include ${file}`);
     }
@@ -676,7 +677,9 @@ describe("source-text guards: agy route", () => {
   const files = globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: SRC_DIR });
 
   it("G2 control: catches child_process in agy source and shared login", () => {
-    for (const file of [AGY_RUNNER_FILE, "agy-login.ts", "login.ts"]) {
+    for (const file of [
+      "acp-login.ts",
+      AGY_RUNNER_FILE, "agy-login.ts", "login.ts"]) {
       for (const sample of ['import { spawn } from "node:child_process";', "const child = await import('child_process');",
         'const child = require("node:child_process");', 'export { spawn } from "node:child_process";',
         'process.getBuiltinModule(`node:child_process`);']) {
@@ -697,7 +700,9 @@ describe("source-text guards: agy route", () => {
   });
 
   it("agy login names no Keychain call or agy settings and sign-in paths", () => {
-    for (const file of ["agy-login.ts", "login-config.ts"]) {
+    for (const file of [
+      "acp-login.ts",
+      "agy-login.ts", "login-config.ts"]) {
       assert.equal(AGY_LOGIN_PRIVATE_TEXT.test(readSrc(file)), false, `Keep agy sign-in access out of ${file}`);
     }
   });
