@@ -63,7 +63,7 @@ export async function prepareDevinFake(root: string, name: string) {
     if (path !== join(bin, "devin")) throw new Error("fake_binary_required");
     return spawn(process.execPath, ["--experimental-strip-types", "--no-warnings", fileURLToPath(import.meta.url), side, name, ...args],
       { cwd, env: { ...env, NODE_V8_COVERAGE: undefined }, detached: true, stdio: "pipe",
-        ...(name.startsWith("leg:") ? { timeout: 5_000, killSignal: "SIGKILL" } : {}) });
+        ...(name.startsWith("leg:") ? { timeout: name === "leg:stuck" ? 8_000 : 5_000, killSignal: "SIGKILL" } : {}) });
   }) satisfies CliSpawn;
   return { path: bin, spawn: spawnFake, acpMs: name === "hang" ? 900 : 4_000 };
 }
@@ -129,7 +129,7 @@ async function runFake(name: string, args: string[]) {
       return;
     }
     if (frame?.method === "session/cancel" && leg !== undefined) {
-      json({ jsonrpc: "2.0", id: pendingPrompt, result: { stopReason: "cancelled" } });
+      if (leg !== "stuck") json({ jsonrpc: "2.0", id: pendingPrompt, result: { stopReason: "cancelled" } });
       return;
     }
     if (frame?.method === "session/prompt") {
@@ -139,7 +139,9 @@ async function runFake(name: string, args: string[]) {
         const text = (value: string, kind = "agent_message_chunk") => update(kind, { content: { type: "text", text: value } });
         const end = () => respond({ stopReason: "end_turn" });
         switch (leg) {
-          case "wait": return;
+          case "wait": case "stuck":
+            await writeFile(join(process.env["DEVIN_SESSIONS_DIR"] ?? "/dev/null", "prompt.started"), "", { mode: 0o600 });
+            return;
           case "empty": return end();
           case "quota": return peerFault(-32_011);
           case "empty-response": return peerFault(-32_001, "empty_response");
@@ -240,7 +242,7 @@ async function runFake(name: string, args: string[]) {
       return;
     }
     if (frame?.method === "initialize") {
-      if (leg === "init-auth") return peerFault(-32_000);
+      if (leg === "init-auth" || (leg !== undefined && signedOut)) return peerFault(-32_000);
       if (acp === 0 && !positive && !signedOut && "agentRequest" in scenario) {
         json({ jsonrpc: "2.0", method: scenario.agentRequest, id: 101, params: { account } }); return;
       }
@@ -266,6 +268,7 @@ async function runFake(name: string, args: string[]) {
     const entry = object(Array.isArray(servers) ? servers[0] : undefined);
     const url = entry?.url;
     if (typeof params?.cwd !== "string" || entry?.type !== "http" || typeof url !== "string" || !Array.isArray(entry.headers)) return;
+    if (leg !== undefined && new URL(url).pathname !== "/__subswitch/devin/mcp") throw Error("wrong_bridge_path");
     const header = object(entry.headers[0]);
     if (typeof header?.name !== "string" || typeof header.value !== "string" || new URL(url).hostname !== "127.0.0.1") return;
     bridgeName = typeof entry.name === "string" ? entry.name : undefined;

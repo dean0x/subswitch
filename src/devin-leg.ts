@@ -10,7 +10,7 @@ import { devinProfile } from "./devin-profile.js";
 import type { DevinProcess, DevinRunner } from "./devin-runner.js";
 import { prepareDevinWorkspaces, withDevinCommandFolders, type DevinWorkspace } from "./devin-workspace.js";
 import type { Logger } from "./logger.js";
-import { err, ok } from "./result.js";
+import { err, ok, type Result } from "./result.js";
 
 export type DevinLegError = keyof typeof DEVIN_ERRORS;
 export interface DevinLegProbe extends Pick<AcpConversationDeps<DevinLegError>, "admitResults" | "admitTools"> {
@@ -26,25 +26,31 @@ export const createDevinBridge = () => createAcpBridge<DevinLegError>({ path: DE
   callRefused: "Subswitch did not accept this tool call.", methodNotFound: "Method not found" });
 
 type Runtime = AcpLegRuntime<DevinWorkspace, DevinLegError, undefined>;
-interface DevinLegOptions {
+export interface DevinLegRuntime {
   readonly runner: Pick<DevinRunner, "start">;
-  readonly bridge: Pick<ReturnType<typeof createDevinBridge>, "bind">;
   readonly port: number;
   readonly stateDir: string;
   readonly workspaceOptions?: AcpWorkspaceOptions;
   readonly processIdentity: { readonly startTime: AcpStartTime; readonly gone: (pid: number) => boolean };
+}
+interface DevinLegSettings {
+  readonly bridge: Pick<ReturnType<typeof createDevinBridge>, "bind">;
   readonly limits: AcpConversationLimits & { readonly holdTimeoutMs: number };
   readonly pingIntervalMs: number;
   readonly logger: Pick<Logger, "log">;
   readonly clock?: AcpClock;
   readonly now?: () => number;
   readonly probe?: DevinLegProbe;
+  readonly onStart?: () => void;
 }
+type DevinLegOptions = DevinLegSettings & (DevinLegRuntime | {
+  readonly prepare: () => Promise<Result<DevinLegRuntime, DevinLegError>>;
+});
 
 export const replyDevinFailure = (res: ServerResponse, error: DevinLegError): void =>
   replyAcpFailure(res, DEVIN_ERRORS[error]);
 
-const startRunner = ({ runner, stateDir, processIdentity }: DevinLegOptions): Runtime["runner"] => ({
+const startRunner = ({ runner, stateDir, processIdentity }: DevinLegRuntime): Runtime["runner"] => ({
   start: async (_cwd, signal, { model, workspace }) => {
     let child: DevinProcess | undefined;
     const started = await withDevinCommandFolders(stateDir, async versionFolders => {
@@ -66,7 +72,7 @@ const startRunner = ({ runner, stateDir, processIdentity }: DevinLegOptions): Ru
 });
 
 export const createDevinLeg = (options: DevinLegOptions) => {
-  const { limits, bridge, stateDir, port, clock } = options;
+  const { limits, bridge, clock } = options;
   const { client, conversation, messageIdPrefix, events, usageStem } = devinProfile;
   return createAcpLeg<DevinWorkspace, DevinLegError, undefined>({
     errors: DEVIN_ERRORS, events, messageIdPrefix, limits, bind: bridge.bind,
@@ -81,14 +87,17 @@ export const createDevinLeg = (options: DevinLegOptions) => {
   }, {
     ...options,
     prepare: async () => {
-      const prepared = await prepareDevinWorkspaces(stateDir, port, options.workspaceOptions);
+      const ready = "prepare" in options ? await options.prepare() : ok(options);
+      if (!ready.ok) return ready;
+      const { stateDir, port, workspaceOptions } = ready.value;
+      const prepared = await prepareDevinWorkspaces(stateDir, port, workspaceOptions);
       if (!prepared.ok) return err(prepared.error.code);
       const { checkControls, ...workspaces } = prepared.value;
       const controls: Runtime["controls"] = {
         checkControls: async workspace => (await checkControls(workspace)).ok ? ok(undefined) : err("controls_unavailable"),
         afterPrompt: async () => ok(undefined), readStopEvidence: async () => undefined, initialStopEvidence: undefined,
       };
-      return ok({ workspaces: { ...workspaces, check: checkControls }, controls, runner: startRunner(options), stateDir, port });
+      return ok({ workspaces: { ...workspaces, check: checkControls }, controls, runner: startRunner(ready.value), stateDir, port });
     },
   });
 };

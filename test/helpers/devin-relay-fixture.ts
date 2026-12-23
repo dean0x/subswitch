@@ -1,0 +1,88 @@
+import assert from "node:assert/strict";
+import type { ChildProcess } from "node:child_process";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { TestContext } from "node:test";
+import { resolveConfigCandidates } from "../../src/config.js";
+import { prepareConfigReload } from "../../src/config-reload.js";
+import { createConsoleLogger } from "../../src/logger.js";
+import { buildDeps, createProxyServer, listenServer } from "../../src/server.js";
+import { prepareDevinFake } from "./devin-fake-acp.js";
+import { buildTestDeps } from "./server-deps.js";
+
+export const model = "swe-1-6-slow";
+export const toolRequest = { tools: [{ name: "Read", input_schema: { type: "object" } }] };
+
+export async function devinRelay(t: TestContext, opts: { enabled?: boolean; signIn?: boolean; scenario?: string;
+  repository?: boolean; unbound?: boolean; noDeps?: boolean; missing?: boolean } = {}) {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "devin-wiring-")));
+  const fake = await prepareDevinFake(dir, `leg:${opts.scenario ?? "plain"}`);
+  const path = join(dir, "programs"), user = join(dir, "user.json"), project = join(dir, "subswitch.config.json");
+  const cache = opts.repository ? join(dir, "repo") : dir;
+  const state = join(cache, "subswitch");
+  if (opts.repository) { await mkdir(cache); await writeFile(join(cache, ".git"), "gitdir: test\n"); }
+  if (!opts.missing) await symlink(fake.path, path);
+  const commands: { file: string; args: readonly string[]; cwd: string; sessions?: string; child: ChildProcess }[] = [];
+  let close: (() => Promise<void>) | undefined;
+  t.after(async () => {
+    try { await close?.(); }
+    finally {
+      for (const { child } of commands) if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+  const writeUser = (devin: object) => writeFile(user, JSON.stringify({ providers: { devin, agy: {},
+    codex: { authFile: join(dir, "absent.json") } }, limits: { maxBufferedBodyBytes: 1024 } }));
+  await writeUser({ enabled: opts.enabled ?? true });
+  await writeFile(project, '{"logLevel":"error"}');
+  const load = { cwd: dir, globalConfigPath: user, env: {} };
+  const prepared = prepareConfigReload({ paths: resolveConfigCandidates(load).paths, load: parse => parse(load) });
+  assert.ok(prepared.ok);
+  const { config } = prepared.value.initial;
+  let now = 0, signedIn = opts.signIn ?? true;
+  const logs: string[] = [], order: string[] = [];
+  const consoleLogger = createConsoleLogger(config.logLevel, line => logs.push(line), false);
+  const logger: typeof consoleLogger = { log: (level, event, fields) => { order.push(event); consoleLogger.log(level, event, fields); } };
+  if (opts.noDeps) {
+    const scratch = { HOME: dir, PATH: path, XDG_CACHE_HOME: cache, XDG_DATA_HOME: join(dir, "data") };
+    const original = Object.entries(scratch).map(([key, value]) => {
+      const previous = process.env[key];
+      process.env[key] = value;
+      return [key, previous] as const;
+    });
+    t.after(() => { for (const [key, value] of original) if (value === undefined) delete process.env[key]; else process.env[key] = value; });
+  }
+  const built = opts.noDeps ? buildDeps(config, logger) : buildTestDeps(config, logger, { providerDeps: { devin: {
+    now: () => now, io: { home: dir, env: { PATH: path, XDG_CACHE_HOME: cache, XDG_DATA_HOME: join(dir, "data") },
+      spawn: (file, args, { cwd, env }) => {
+        order.push("spawn");
+        const child = fake.spawn(file, args, { cwd, env: { ...env, ...(signedIn ? {} : { XDG_DATA_HOME: join(dir, "empty-data") }) } });
+        const sessions = env["DEVIN_SESSIONS_DIR"];
+        commands.push({ file, args, cwd, child, ...(sessions === undefined ? {} : { sessions }) });
+        return child;
+      } },
+  } } });
+  assert.ok(built.ok);
+  const deps = built.value, check = deps.watchConfig(prepared.value, { monotonic: () => now });
+  const server = createProxyServer(opts.unbound ? { ...deps, recordBoundPort: () => {} } : deps, check);
+  close = async () => {
+    await deps.shutdownProviders();
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  };
+  assert.ok((await listenServer(server, 0, "127.0.0.1")).ok);
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const { port } = address;
+  const send = (suffix: string, init?: RequestInit) => fetch(`http://127.0.0.1:${port}${suffix}`,
+    { signal: AbortSignal.timeout(4_000), ...init });
+  return { state, port, commands, logs, order, send, writeUser, load, project,
+    link: () => symlink(fake.path, path), advance: (ms: number) => { now += ms; }, signIn: () => { signedIn = true; },
+    handover: deps.disableCursorSweep, shutdown: deps.shutdownProviders,
+    health: () => send("/__subswitch/health"),
+    post: (extra: object = {}, { count = false, id = `devin:${model}`, signal }: { count?: boolean; id?: string; signal?: AbortSignal } = {}) =>
+      send(`/v1/messages${count ? "/count_tokens" : ""}`, { method: "POST", ...(signal === undefined ? {} : { signal }),
+        body: JSON.stringify({ model: id, stream: false, max_tokens: 64, messages: [{ role: "user", content: "hello" }], ...extra }) }),
+  };
+}

@@ -23,7 +23,6 @@ import {
 import { OLLAMA_ERRORS, type OllamaErrorCode } from "../../src/ollama-errors.js";
 import { withOllamaConnection } from "../../src/ollama-http.js";
 import { createOllamaRuntime, type OllamaRuntime } from "../../src/ollama-runtime.js";
-import { object } from "../../src/plain-object.js";
 import { err, ok } from "../../src/result.js";
 import { decideRoute, type Route } from "../../src/router.js";
 import { TOGETHER_API_KEY_ENV } from "../../src/together-auth.js";
@@ -68,7 +67,8 @@ const PROVIDERS = {
   cursor: { model: "cursor:composer-2.5", kind: "program", block: () => ({}) },
   zai: { model: "zai:glm-5.4", kind: "server", block: url => ({ baseUrl: url }) },
   agy: { model: "agy:gemini-4-neon-high", kind: "program", block: () => ({}) },
-} satisfies Record<Exclude<ProviderId, "ollama" | "devin">, ProviderFake>;
+  devin: { model: "devin:swe", kind: "program", block: () => ({ enabled: true }) },
+} satisfies Record<Exclude<ProviderId, "ollama">, ProviderFake>;
 const PROVIDER_FAKES: readonly (readonly [string, ProviderFake])[] = Object.entries(PROVIDERS);
 
 /** The servers that are not a provider block: the Claude Code origin and the two legs of the Codex client. */
@@ -272,14 +272,18 @@ async function start(t: TestContext, way: Way, state: State) {
     providers: { ...Object.fromEntries(PROVIDER_FAKES.map(([id, fake]) => [id, fake.block(url(id))])),
       ollama: { address, ...(state.off ? { enabled: false } : {}) } },
   }, way.config?.(url("codex")) ?? {});
-  const relay = await startSubswitch(object(config) ?? {}, {
+  const configPath = join(home, `config-${randomUUID()}.json`);
+  writeFileSync(configPath, JSON.stringify(config), { mode: 0o600 });
+  const relay = await startSubswitch({}, {
+    reload: { source: { paths: [configPath], load: parse => parse({ configPath, env: {} }) }, clock: { monotonic: () => 0 } },
     logger: { log: (level, event, fields) => { logs.push(JSON.stringify([level, event, fields])); } },
     checkConfig: resolved => assert.doesNotMatch(JSON.stringify(resolved), /https:\/\//, "Point each server address at a fake"),
     providerDeps: {
       together: { env: { [TOGETHER_API_KEY_ENV]: randomUUID() }, platform: "linux", setTimer: () => () => {},
         exec: async () => assert.fail("Unexpected Keychain call") },
       kimi: kimiDeps, zai: { transport: "fake", fetch, keyEnv: { [ZAI_KEY_SPEC.envName]: zaiKeys.primary } },
-      cursor: { prepare: startProgram("cursor") }, agy: { prepare: startProgram("agy") }, ollama: createRuntime,
+      cursor: { prepare: startProgram("cursor") }, agy: { prepare: startProgram("agy") },
+      devin: { prepare: startProgram("devin") }, ollama: createRuntime,
     },
   });
   t.after(relay.close);
@@ -346,7 +350,7 @@ for (const [name, way] of Object.entries<Way>(WAYS)) {
 const servedBy = (rig: Awaited<ReturnType<typeof start>>) => Object.keys(rig.received()).filter(id => !id.endsWith(" connections"));
 
 test("control: the fake of each other provider counts a request for that provider", async t => {
-  assert.deepEqual(PROVIDER_FAKES.map(([id]) => id).sort(), PROVIDER_IDS.filter(id => id !== "ollama" && id !== "devin").sort());
+  assert.deepEqual(PROVIDER_FAKES.map(([id]) => id).sort(), PROVIDER_IDS.filter(id => id !== "ollama").sort());
   const rig = await start(t, { requests: [] }, STATES.ready);
   const expected: string[] = [];
   const reaches = async (id: string | undefined, body: string, path?: string) => {

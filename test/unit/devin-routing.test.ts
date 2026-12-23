@@ -109,12 +109,13 @@ it("TP-123 the ACP banner names Devin without changing the agy label", () => {
   assert.equal(formatServeProviderBanner(loaded.value.config, "devin"), "  devin     7 models  → Devin CLI");
 });
 
-it("TP-38 TP-40 refuses malformed Devin models locally and keeps the handler fixed at 503", async t => {
+it("TP-38 TP-40 refuses malformed Devin models locally without a CLI start", async t => {
   const relay = await startRelayChild({ config: { providers: { devin: { enabled: true }, ollama: { enabled: false } },
-    anthropic: { baseUrl: "http://127.0.0.1:9" } }, offlineDarwin: true });
+    anthropic: { baseUrl: "http://127.0.0.1:9" } }, offlineDarwin: true,
+    env: folders => ({ NODE_TEST_CONTEXT: "child-v8", PATH: folders.home, XDG_DATA_HOME: join(folders.home, "data") }) });
   t.after(relay.cleanup);
   await relay.waitFor("run `subswitch doctor`");
-  for (const [model, status, message] of [["devin:swe", 503, "The Devin service is not available."],
+  for (const [model, status, message] of [["devin:swe", 503, "Subswitch could not set up the required Devin tool controls."],
     ["devin:bad/id", 400, "The devin: qualifier must name a valid Devin model ID."],
     [`devin:${"x".repeat(200)}`, 400, "The devin: qualifier must name a valid Devin model ID."]] as const) {
     const reply = await fetch(`http://127.0.0.1:${relay.port}/v1/messages`, {
