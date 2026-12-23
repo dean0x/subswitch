@@ -28,7 +28,7 @@ const profile: AcpProfile<AgyErrorCode> = {
   transportEnd: "partial_line",
 };
 
-export const createAgyAcp = (child: AgyProcess, deps: Omit<AcpClientDeps<AgyErrorCode>, "clock" | "tools"> & Pick<Partial<AcpClientDeps>, "tools">) => {
+export const createAgyAcp = (child: AgyProcess, deps: Omit<AcpClientDeps<AgyErrorCode>, "tools"> & Pick<Partial<AcpClientDeps>, "tools">) => {
   const { open, prompt, cancel } = createAcpClient<AgyErrorCode>(child, profile, { ...deps, tools: deps.tools ?? (() => undefined) });
   return { open, prompt, cancel };
 };

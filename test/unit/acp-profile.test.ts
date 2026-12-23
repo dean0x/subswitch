@@ -70,7 +70,7 @@ for (const selectModel of [false, true]) {
   }
 }
 
-it("uses only this permission request without a pending identity policy", async (t) => {
+it("uses only the tool name in the permission request", async (t) => {
   const f = fixture(t, { profile });
   assert.ok((await f.open()).ok);
   const turn = f.prompt();

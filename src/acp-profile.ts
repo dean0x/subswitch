@@ -1,8 +1,6 @@
 import type { McpHttpServer } from "./acp-rpc.js";
 import type { ObjectValue } from "./plain-object.js";
 
-export interface AcpAgentBudget { agentBytes: number }
-
 export type AcpPermissionDecision = boolean | "late_tool_call";
 export type AcpRequestKind = "initialize" | "session/new" | "session/set_model" | "session/prompt";
 export type AcpClientError = "acp_protocol" | "builtin_tool_blocked" | "controls_unavailable" | "conversation_busy"
@@ -18,8 +16,6 @@ export interface AcpProfile<E extends string = never> {
   readonly selectModel: boolean;
   readonly bridgeTool: (call: ObjectValue | undefined, bridge: string) => string | undefined;
   readonly admitPermission: (tool: string, toolCallId: string | undefined, tools: () => ReadonlySet<string> | undefined) => boolean;
-  /** Present only if the client may wait. Return true when the call has no name yet. */
-  readonly pendingIdentity?: (call: ObjectValue) => boolean;
   readonly maxTurnBytes: number;
   readonly neverSelect?: ReadonlySet<string>;
   /** Receives only eligible single-use allow IDs, in wire order. */

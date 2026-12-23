@@ -25,10 +25,9 @@ const profile: AcpConversationPolicy<never, "sample_error"> = {
   toolIdPrefix, conversationIdPrefix: "sample-", resolveModel: (model) => model,
   bridgeTool: (call) => typeof call?.name === "string" ? call.name : undefined,
   admitPermission: ({ tool, tools }) => tools?.has(tool) === true,
-  countsAsReportedCall: () => true,
   finalStatus: ({ status }, open, held) => open < held && (status === "failed" || status === "cancelled"),
-  usageScope: "prompt", lostResults: () => "refuse", finishedCalls: "prompt", maxTurnCalls: 8,
-  reuseAfterCancel: true, repeat: "non_stream", restartKeepsLimits: false,
+  usageScope: "prompt", maxTurnCalls: 8,
+  reuseAfterCancel: true,
   classifyEnd: (end) => ok(end), keepStartFault: () => true,
 };
 
@@ -210,37 +209,12 @@ it("refuses a second HTTP call over the turn call limit", async () => {
   assert.deepEqual(p.call(), err("too_many_tool_calls"));
 });
 
-it("keeps free list calls out of the window and caps them separately", async () => {
-  const h = rig({ freeCalls: { names: new Set(["list"]), max: 2 }, maxTurnCalls: 1 });
-  const { peer: p, reply } = await held(h, (p) => {
-    p.update("read", tool.name);
-    p.update("list-1", "list");
-    p.update("list-2", "list");
-  });
-  assert.equal(reply.calls.length, 1);
-  p.update("list-3", "list");
-  assert.deepEqual(h.reports, ["too_many_tool_calls"]);
-});
-
-it("refuses a list call not offered or defined as free", async () => {
+it("refuses an unoffered list call", async () => {
   const h = rig();
   const { peer: p, reply } = await begin(h);
   p.update("list-1", "list");
   assert.deepEqual(reply.errors, [["builtin_tool_blocked", undefined]]);
 });
-
-for (const count of [true, false]) {
-  it(`waits for another report only when the profile counts it: ${count}`, async () => {
-    const h = rig({ countsAsReportedCall: () => count });
-    const { peer: p, reply } = await begin(h);
-    p.update("first", tool.name);
-    p.update("second", tool.name);
-    assert.ok(p.call().ok);
-    h.advance(10);
-    await tick();
-    assert.equal(reply.calls.length, count ? 0 : 1);
-  });
-}
 
 for (const stop of [true, false]) {
   it(`uses the profile to decide whether a failed report ends a held call: ${stop}`, async () => {
@@ -265,21 +239,19 @@ for (const scope of ["prompt", "record_only"] as const) {
   });
 }
 
-for (const finishedCalls of ["prompt", "conversation"] as const) {
-  it(`sets the lifetime of completed call IDs to ${finishedCalls}`, async () => {
-    const h = rig({ finishedCalls });
-    const { history, peer: p } = await begin(h);
-    p.update("read", tool.name, "completed");
-    p.text("first reply");
-    p.end();
-    await tick();
-    const next = h.submit([...history, assistant("first reply"), user("next")]);
-    assert.ok(next.submitted.ok);
-    await tick();
-    p.update("read", undefined, "completed", "tool_call_update");
-    assert.deepEqual(next.errors, finishedCalls === "prompt" ? [["builtin_tool_blocked", undefined]] : []);
-  });
-}
+it("forgets completed call IDs at the next prompt", async () => {
+  const h = rig();
+  const { history, peer: p } = await begin(h);
+  p.update("read", tool.name, "completed");
+  p.text("first reply");
+  p.end();
+  await tick();
+  const next = h.submit([...history, assistant("first reply"), user("next")]);
+  assert.ok(next.submitted.ok);
+  await tick();
+  p.update("read", undefined, "completed", "tool_call_update");
+  assert.deepEqual(next.errors, [["builtin_tool_blocked", undefined]]);
+});
 
 it("accepts only verified names after the window if the profile allows held tools", async () => {
   const h = rig({ admitPermission: ({ tool, tools, held }) => tools?.has(tool) === true || held.some(({ name }) => name === tool) });
@@ -321,7 +293,7 @@ for (const classify of [true, false]) {
 }
 
 for (const keep of [true, false]) {
-  it(`keeps start failure detail only when the profile keeps the fault: ${keep}`, async () => {
+  it(`returns start details once and keeps the fault only when enabled: ${keep}`, async () => {
     const h = rig({ keepStartFault: () => keep }, {}, { start: async (context) => {
       context.onFailure("sample_error", "fixed detail");
       return err("sample_error");
@@ -330,29 +302,25 @@ for (const keep of [true, false]) {
     await tick();
     assert.deepEqual(first.errors, [["sample_error", "fixed detail"]]);
     const next = h.submit([user("next")]);
-    assert.deepEqual(next.submitted, keep ? { ...err("sample_error"), detail: "fixed detail" } : ok(undefined));
+    assert.deepEqual(next.submitted, keep ? err("sample_error") : ok(undefined));
   });
 }
 
-for (const repeat of ["non_stream", "any"] as const) {
-  it(`keeps the first stream failure according to repeat mode ${repeat}`, async () => {
-    const h = rig({ repeat });
-    const body = [user("same")];
-    const { peer: p } = await begin(h, { stream: true }, "same");
-    p.text("open");
-    p.context.onFailure("sample_error", "fixed detail");
-    await tick();
-    const failure = { ...err("sample_error"), detail: "fixed detail", repeat: true };
-    assert.deepEqual(h.submit(body).submitted, failure);
-    const stream = h.submit(body, { stream: true });
-    assert.deepEqual(stream.submitted, repeat === "any" ? failure : ok(undefined));
-    await tick();
-    assert.equal(h.peers.length, repeat === "any" ? 1 : 2);
-  });
-}
+it("returns the first stream error code for a non-stream request and starts a new stream", async () => {
+  const h = rig();
+  const body = [user("same")];
+  const { peer: p } = await begin(h, { stream: true }, "same");
+  p.text("open");
+  p.context.onFailure("sample_error", "fixed detail");
+  await tick();
+  assert.deepEqual(h.submit(body).submitted, err("sample_error"));
+  assert.deepEqual(h.submit(body, { stream: true }).submitted, ok(undefined));
+  await tick();
+  assert.equal(h.peers.length, 2);
+});
 
 it("bounds the failure store and expires it at sixty seconds", async () => {
-  const h = rig({ repeat: "any" });
+  const h = rig();
   for (const text of ["one", "two", "three"]) {
     const { peer: p } = await begin(h, { stream: true }, text);
     p.text("open");
@@ -368,25 +336,15 @@ it("bounds the failure store and expires it at sixty seconds", async () => {
 });
 
 it("never saves a repeat from an unopened stream", async () => {
-  const h = rig({ repeat: "any" });
+  const h = rig();
   const { peer: p } = await begin(h, { stream: true });
   p.context.onFailure("sample_error");
   await tick();
-  assert.ok(h.submit([user("start")], { stream: true }).submitted.ok);
+  assert.ok(h.submit([user("start")]).submitted.ok);
 });
 
-for (const allow of [true, false]) {
-  it(`applies the lost-result policy before a start: ${allow}`, async () => {
-    const h = rig({ lostResults: ({ lostIds }) => allow && lostIds.length === 1 ? "restart" : "refuse" });
-    const lost = [user([result(`${toolIdPrefix}lost`), { type: "text", text: "new" }])];
-    assert.deepEqual(h.submit(lost).submitted, allow ? ok(undefined) : err("result_not_used"));
-    await tick();
-    assert.equal(h.peers.length, allow ? 1 : 0);
-  });
-}
-
 it("never uses a result held by a different conversation", async () => {
-  const h = rig({ lostResults: () => "restart" });
+  const h = rig();
   const { id, history, peer: p } = await held(h);
   assert.deepEqual(h.submit([user([result(id)])]).submitted, err("result_not_used"));
   assert.deepEqual(p.operations, []);
@@ -428,24 +386,8 @@ for (const wait of [true, false]) {
   });
 }
 
-it("retains at most 4096 completed call IDs", async () => {
-  const h = rig({ finishedCalls: "conversation", maxTurnCalls: 4_097 });
-  const { history, peer: p } = await begin(h);
-  for (let i = 0; i < 4_097; i++) p.update(`call-${i}`, tool.name, "completed");
-  p.text("first reply");
-  p.end();
-  await tick();
-  const next = h.submit([...history, assistant("first reply"), user("next")]);
-  assert.ok(next.submitted.ok);
-  await tick();
-  p.update("call-1", undefined, "completed", "tool_call_update");
-  assert.deepEqual(next.errors, []);
-  p.update("call-0", undefined, "completed", "tool_call_update");
-  assert.deepEqual(next.errors, [["builtin_tool_blocked", undefined]]);
-});
-
 it("uses a repeat record before it checks the now-lost result", async () => {
-  const h = rig({ repeat: "any" });
+  const h = rig();
   const { id, history, peer: p } = await held(h);
   const messages = [...history, user([result(id)])];
   const reply = h.submit(messages, { stream: true });
@@ -454,7 +396,7 @@ it("uses a repeat record before it checks the now-lost result", async () => {
   p.text("open");
   p.context.onFailure("sample_error");
   await tick();
-  assert.deepEqual(h.submit(messages).submitted, { ...err("sample_error"), repeat: true });
+  assert.deepEqual(h.submit(messages).submitted, err("sample_error"));
 });
 
 const search = async (h: ReturnType<typeof rig>, before?: (p: Peer) => void) => {
@@ -470,141 +412,36 @@ const search = async (h: ReturnType<typeof rig>, before?: (p: Peer) => void) => 
   return { ...first, replace: () => h.submit(history, { tools: FOUND_TOOLS }) };
 };
 
-for (const restartKeepsLimits of [true, false]) {
-  it(`starts one replacement with full history and the selected time budget: ${restartKeepsLimits}`, async () => {
-    const cleanup = deferred<void>();
-    const startup = deferred<void>();
-    const h = rig({ restartKeepsLimits }, {}, {}, { beforeStop: (i) => i === 0 ? cleanup.promise : undefined,
-      beforeStart: (i) => i === 1 ? startup.promise : undefined });
-    const { replace } = await search(h);
-    h.advance(390);
-    const next = replace();
-    assert.ok(next.submitted.ok);
-    await tick();
-    assert.equal(h.peers.length, 1);
-    h.advance(100);
-    cleanup.resolve();
-    await tick();
-    assert.equal(h.peers.length, 2);
-    h.advance(100);
-    startup.resolve();
-    await tick();
-    const p = h.getPeer(1);
-    assert.equal(p.prompts.length, 1);
-    assert.equal(p.prompts[0]?.timeout, restartKeepsLimits ? 300 : 900);
-    assert.match(p.prompts[0]?.text ?? "", /"role":"user","type":"text","text":"start"/u);
-    assert.match(p.prompts[0]?.text ?? "", /"type":"tool_use".*"name":"ToolSearch"/u);
-    assert.match(p.prompts[0]?.text ?? "", /"type":"tool_result".*WebFetch/u);
-    h.advance(300);
-    assert.deepEqual(next.errors, restartKeepsLimits ? [["turn_timeout", undefined]] : []);
+it("starts a new text allowance after a replacement", async () => {
+  const h = rig({ maxTurnCalls: 1 }, { maxRunOutputTokens: 3 });
+  const { replace } = await search(h, (p) => {
+    p.text("abcdefgh");
+    p.update("search", "ToolSearch");
   });
-}
-
-for (const phase of ["cleanup", "startup"] as const) {
-  it(`times out during replacement ${phase} without a start fault`, async () => {
-    const gate = deferred<void>();
-    const h = rig({ restartKeepsLimits: true }, {}, {}, phase === "cleanup"
-      ? { beforeStop: (i) => i === 0 ? gate.promise : undefined } : { beforeStart: (i) => i === 1 ? gate.promise : undefined });
-    const { replace } = await search(h);
-    h.advance(890 - 10);
-    const next = replace();
-    assert.ok(next.submitted.ok);
-    await tick();
-    h.advance(10);
-    assert.deepEqual(next.errors, [["turn_timeout", undefined]]);
-    const replacement = h.peers[1];
-    if (phase === "startup") assert.equal(replacement?.context.signal.aborted, true);
-    gate.resolve();
-    await tick();
-    assert.equal(h.peers.length, phase === "cleanup" ? 1 : 2);
-    assert.equal(replacement?.prompts.length ?? 0, 0);
-    assert.ok(h.submit([user("fresh request")]).submitted.ok);
-  });
-}
-
-it("does not keep a start fault when the shorter turn timer loses a fraction of a millisecond", async () => {
-  const startup = deferred<void>();
-  const h = rig({ restartKeepsLimits: true }, {}, {}, { beforeStart: (i) => i === 1 ? startup.promise : undefined });
-  const { replace } = await search(h);
-  h.advance(880.5);
   const next = replace();
   assert.ok(next.submitted.ok);
   await tick();
-  h.advance(9);
-  assert.deepEqual(next.errors, [["turn_timeout", undefined]]);
-  assert.equal(h.getPeer(1).context.signal.aborted, true);
-  startup.resolve();
-  await tick();
-  assert.ok(h.submit([user("fresh request")]).submitted.ok);
+  h.getPeer(1).text("ijklmn");
+  assert.deepEqual(next.text, ["ijklmn"]);
+  assert.deepEqual(next.ends, []);
 });
 
-for (const restartKeepsLimits of [true, false]) {
-  it(`carries the bridge, agent and text limits only when enabled: ${restartKeepsLimits}`, async () => {
-    const h = rig({ restartKeepsLimits, maxTurnCalls: 1, freeCalls: { names: new Set(["list"]), max: 1 } },
-      { maxRunOutputTokens: 3 });
-    const { replace } = await search(h, (p) => {
-      p.text("abcdefgh");
-      p.update("list", "list");
-      p.update("search", "ToolSearch");
-      const agent = p.context.agentBudget?.();
-      if (agent !== undefined) agent.agentBytes += 99;
-      const bridge = p.context.currentTurn()?.callBudget;
-      if (bridge !== undefined) bridge.bridgeCalls++;
-    });
+for (const kind of ["reported", "held"] as const) {
+  it(`starts a new ${kind} call count without retaining protocol IDs`, async () => {
+    const h = rig({ maxTurnCalls: 2 });
+    const { replace } = await search(h, kind === "reported" ? (p) => p.update("same-id", "ToolSearch") : undefined);
     const next = replace();
     assert.ok(next.submitted.ok);
     await tick();
     const p = h.getPeer(1);
-    assert.equal(p.context.agentBudget?.()?.agentBytes, restartKeepsLimits ? 99 : undefined);
-    assert.equal(p.context.currentTurn()?.callBudget?.bridgeCalls, restartKeepsLimits ? 1 : undefined);
-    p.text("ijklmn");
-    assert.deepEqual(next.text, [restartKeepsLimits ? "ijkl" : "ijklmn"]);
-    assert.deepEqual(next.ends, restartKeepsLimits ? ["max_tokens"] : []);
+    if (kind === "held") {
+      assert.ok(p.call().ok);
+      assert.ok(p.call().ok);
+    } else {
+      p.update("same-id", tool.name);
+      assert.deepEqual(next.errors, []);
+      p.update("another-id", tool.name);
+    }
+    assert.deepEqual(next.errors, []);
   });
 }
-
-for (const kind of ["reported", "held", "free"] as const) {
-  for (const restartKeepsLimits of [true, false]) {
-    it(`sets the replacement ${kind} count without retaining protocol IDs: ${restartKeepsLimits}`, async () => {
-      const h = rig({ restartKeepsLimits, maxTurnCalls: 2, freeCalls: { names: new Set(["list"]), max: 2 } });
-      const { replace } = await search(h, (p) => {
-        if (kind === "reported") p.update("same-id", "ToolSearch");
-        if (kind === "free") p.update("same-id", "list");
-      });
-      const next = replace();
-      assert.ok(next.submitted.ok);
-      await tick();
-      const p = h.getPeer(1);
-      if (kind === "held") {
-        assert.ok(p.call().ok);
-        assert.deepEqual(p.call(), restartKeepsLimits ? err("too_many_tool_calls") : ok(undefined));
-      } else {
-        const name = kind === "free" ? "list" : tool.name;
-        p.update("same-id", name);
-        assert.deepEqual(next.errors, []);
-        p.update("another-id", name);
-      }
-      assert.deepEqual(next.errors, restartKeepsLimits ? [["too_many_tool_calls", undefined]] : []);
-    });
-  }
-}
-
-it("starts a new time and call budget when an idle conversation adds a found tool", async () => {
-  const h = rig({ restartKeepsLimits: true, maxTurnCalls: 1 });
-  const pastCall = { type: "tool_use", id: "past-search", name: "ToolSearch", input: {} };
-  const history = [user("search before this message"), assistant([pastCall]), user([searchResult(pastCall.id, "WebFetch")])];
-  const idle = await begin(h, { tools: CLIENT_TOOLS, messages: history });
-  idle.peer.update("same-id", tool.name, "completed");
-  h.advance(800);
-  idle.peer.end();
-  await tick();
-  const next = h.submit([...history, assistant([]), user("new")], { tools: FOUND_TOOLS });
-  assert.ok(next.submitted.ok);
-  await tick();
-  assert.deepEqual(idle.peer.operations, ["stop"]);
-  assert.equal(h.peers.length, 2);
-  const p = h.getPeer(1);
-  assert.equal(p.prompts[0]?.timeout, 900);
-  p.update("same-id", tool.name);
-  assert.deepEqual(next.errors, []);
-});

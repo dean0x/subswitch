@@ -130,7 +130,7 @@ it("stops on stdin close even when there is no pending write", async (t) => {
   assert.deepEqual(await turn, err("process_exited"));
 });
 
-it("selects reject_once for a non-bridge name and never uses a cached name instead", async (t) => {
+it("rejects a non-bridge name even after a report for the same call", async (t) => {
   const f = fixture(t);
   assert.ok((await f.open()).ok);
   const turn = f.prompt();
@@ -171,49 +171,6 @@ for (const [label, choices, call, answer] of [
   });
 }
 
-it("waits for a matching call id and then selects allow_once", async (t) => {
-  const f = fixture(t);
-  assert.ok((await f.open()).ok);
-  const turn = f.prompt();
-  f.permission("permission", [allowOnce, rejectOnce]);
-  f.send(nameCall("unrelated"));
-  f.time.tick(1_999);
-  assert.deepEqual(f.replies("permission"), []);
-  f.send(nameCall("call"));
-  f.time.tick(1);
-  assert.deepEqual(f.replies("permission"), [selected("yes")]);
-  assert.equal(f.time.timers.size, 1);
-  f.finish();
-  assert.ok((await turn).ok);
-});
-
-it("uses the verified name of an earlier update only for an unnamed call", async (t) => {
-  const f = fixture(t);
-  assert.ok((await f.open()).ok);
-  const turn = f.prompt();
-  f.send(nameCall("call"));
-  f.permission("permission", [allowOnce, rejectOnce]);
-  assert.deepEqual(f.replies("permission"), [selected("yes")]);
-  f.finish();
-  assert.ok((await turn).ok);
-});
-
-it("rechecks permission kinds, excluded ids and current tool admission after a wait", async (t) => {
-  const f = fixture(t);
-  assert.ok((await f.open()).ok);
-  const turn = f.prompt();
-  f.permission("blocked", [{ ...allowOnce, optionId: "skip" }, rejectOnce], {}, "one");
-  f.permission("always", [allowAlways, rejectOnce], {}, "two");
-  f.permission("removed", [allowOnce, rejectOnce], {}, "three");
-  f.send(nameCall("one"));
-  f.send(nameCall("two"));
-  f.tools.clear();
-  f.send(nameCall("three"));
-  f.finish();
-  assert.ok((await turn).ok);
-  assert.deepEqual([f.replies("blocked"), f.replies("always"), f.replies("removed")], [[selected("no")], [selected("no")], [selected("no")]]);
-});
-
 it("does not accept a picker result outside the permitted candidates", async (t) => {
   const f = fixture(t, { profile: { ...sample,pickAllow: () => "always" } });
   assert.ok((await f.open()).ok);
@@ -224,103 +181,15 @@ it("does not accept a picker result outside the permitted candidates", async (t)
   assert.ok((await turn).ok);
 });
 
-it("stops on an inconsistent name for a known call id", async (t) => {
+it("rejects an offered tool in a permission request for another session", async (t) => {
   const f = fixture(t);
   assert.ok((await f.open()).ok);
   const turn = f.prompt();
-  f.send(nameCall("call"));
-  f.send(nameCall("call", { ...named, name: "Write" }));
-  f.finish();
-  assert.deepEqual(await turn, err("acp_protocol"));
-  assert.equal(f.stopped(), true);
-});
-
-it("bounds the number of known call identities", async (t) => {
-  const f = fixture(t);
-  assert.ok((await f.open()).ok);
-  const turn = f.prompt();
-  for (let i = 0; i < 4_096; i++) f.send(nameCall(`call-${i}`));
-  assert.equal(f.stopped(), false);
-  f.send(nameCall("overflow"));
-  f.finish();
-  assert.deepEqual(await turn, err("acp_protocol"));
-  assert.equal(f.stopped(), true);
-});
-
-it("never waits on a permission request for another session", async (t) => {
-  const f = fixture(t);
-  assert.ok((await f.open()).ok);
-  const turn = f.prompt();
-  f.permission("permission", [allowOnce, rejectOnce], {}, "call", "other");
+  f.permission("permission", [allowOnce, rejectOnce], named, "call", "other");
   assert.deepEqual(f.replies("permission"), [selected("no")]);
   f.finish();
   assert.ok((await turn).ok);
 });
-
-it("stops when the tool name is absent at 2 seconds", async (t) => {
-  const f = fixture(t);
-  assert.ok((await f.open()).ok);
-  const turn = f.prompt();
-  f.permission("permission", [allowOnce, rejectOnce]);
-  f.time.tick(2_000);
-  f.send(nameCall("call"));
-  f.finish();
-  assert.deepEqual(f.replies("permission"), [selected("no")]);
-  assert.deepEqual(await turn, err("builtin_tool_blocked"));
-  assert.equal(f.stopped(), true);
-});
-
-it("waits for at most 32 permission requests and stops at the next one", async (t) => {
-  const f = fixture(t);
-  assert.ok((await f.open()).ok);
-  const turn = f.prompt();
-  for (let i = 0; i < 32; i++) f.permission(`permission-${i}`, [allowOnce, rejectOnce], {}, `call-${i}`);
-  assert.equal(f.time.timers.size, 33);
-  assert.equal(f.stopped(), false);
-  f.permission("overflow", [allowOnce, rejectOnce]);
-  f.finish();
-  assert.deepEqual(f.replies("overflow"), [cancelled]);
-  assert.deepEqual(await turn, err("permission_unanswerable"));
-  assert.equal(f.stopped(), true);
-  assert.equal(f.time.timers.size, 0);
-});
-
-it("stops on a duplicate id with a permission request still waiting", async (t) => {
-  const f = fixture(t);
-  assert.ok((await f.open()).ok);
-  const turn = f.prompt();
-  f.permission("duplicate", [allowOnce, rejectOnce]);
-  f.permission("duplicate", [allowOnce, rejectOnce], named);
-  f.finish();
-  assert.deepEqual(f.replies("duplicate"), []);
-  assert.deepEqual(await turn, err("acp_protocol"));
-  assert.equal(f.stopped(), true);
-});
-
-for (const end of ["cancel", "process exit", "prompt end"] as const) {
-  it(`clears waiting permission requests and timers on ${end}`, async (t) => {
-    const f = fixture(t);
-    assert.ok((await f.open()).ok);
-    const turn = f.prompt();
-    f.permission("first", [allowOnce, rejectOnce]);
-    f.permission("second", [allowOnce, rejectOnce], {}, "another");
-    assert.equal(f.time.timers.size, 3);
-    if (end === "cancel") {
-      assert.deepEqual(f.acp.cancel(), ok(undefined));
-      assert.equal(f.time.timers.size, 1);
-      assert.deepEqual([f.replies("first"), f.replies("second")], [[cancelled], [cancelled]]);
-    }
-    if (end === "process exit") { f.exit(); await Promise.resolve(); }
-    if (end === "prompt end" || end === "cancel") f.finish();
-    await turn;
-    assert.equal(f.time.timers.size, 0);
-    f.send(nameCall("call"));
-    f.time.tick(2_000);
-    const expected = end === "cancel" ? [cancelled] : [];
-    assert.deepEqual(f.replies("first"), expected);
-    assert.deepEqual(f.replies("second"), expected);
-  });
-}
 
 it("rejects a late permission before it reports the reason to the conversation", async (t) => {
   const reasons: { id?: string; reason?: string }[] = [];
@@ -339,25 +208,4 @@ it("rejects a late permission before it reports the reason to the conversation",
   assert.deepEqual(reasons, [{ id: "late", reason: "late_tool_call" }]);
   f.finish();
   assert.ok((await turn).ok);
-});
-
-it("charges the inherited agent bytes during the replacement start", async (t) => {
-  const budget = { agentBytes: 980 };
-  const f = fixture(t, { profile: { ...sample,maxTurnBytes: 1_000 }, hooks: { agentBudget: () => budget } });
-  assert.deepEqual(await f.open(), err("acp_protocol"));
-  assert.equal(f.stopped(), true);
-});
-
-it("charges the inherited agent bytes on later prompt frames", async (t) => {
-  let budget: { agentBytes: number } | undefined;
-  const f = fixture(t, { profile: { ...sample,maxTurnBytes: 1_000 }, hooks: { agentBudget: () => budget } });
-  assert.ok((await f.open()).ok);
-  budget = { agentBytes: 100 };
-  const turn = f.prompt();
-  f.send(update("usage_update", { pad: "x".repeat(700) }));
-  assert.equal(f.updates.length, 1);
-  assert.ok(budget.agentBytes > 800);
-  f.send(update("usage_update"));
-  assert.equal(f.stopped(), true);
-  assert.deepEqual(await turn, err("acp_protocol"));
 });

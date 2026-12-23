@@ -9,7 +9,7 @@ import { err, ok } from "../../src/result.js";
 
 const workspace = { cwd: "/sample/work", bridgeName: "ssabcdefghijklmnop" };
 const workspaceFault = err({ code: "controls_unavailable", cause: "workspace_unsafe" } as const);
-type Extra = "sample_repeat" | "sample_failure";
+type Extra = "sample_failure";
 type Deps = AcpConversationDeps<Extra | "process_check_timeout", string>;
 type Runtime = AcpLegRuntime<typeof workspace, Extra, string>;
 type Phase = Parameters<AcpSession["checkControls"]>[0];
@@ -26,7 +26,6 @@ const errors: AcpLegProfile<Extra, string>["errors"] = {
   start_failed: row, start_timeout: row, stop_sequences_unsupported: row, stream_idle: row, system_text_changed: row,
   too_many_tool_calls: row, tool_id_collision: row, tool_list_changed: row, tool_result_too_large: row,
   tool_results_mismatch: row, turn_timeout: row, sample_failure: row,
-  sample_repeat: { ...row, status: 409, type: "invalid_request_error", event: "sample.repeated" },
 };
 
 const tick = () => new Promise<void>((resolve) => { setImmediate(resolve); });
@@ -36,13 +35,12 @@ const latch = () => {
   return { release, promise };
 };
 
-const fixture = ({ fault, abortAt, refuse, submit, repeatFailure, prepare, liveGroup = false,
+const fixture = ({ fault, abortAt, refuse, submit, prepare, liveGroup = false,
   afterPromptFault = false, removeFault = false, deferExit = false }: {
   readonly fault?: Fault;
   readonly abortAt?: "check" | "started";
   readonly refuse?: Phase;
   readonly submit?: (reply: AcpConversationReply<Extra>) => AcpSubmitResult<Extra>;
-  readonly repeatFailure?: AcpLegProfile<Extra, string>["repeatFailure"];
   readonly prepare?: (attempt: number) => Promise<AcpSubmitResult<Extra>>;
   readonly liveGroup?: boolean;
   readonly afterPromptFault?: boolean;
@@ -91,7 +89,6 @@ const fixture = ({ fault, abortAt, refuse, submit, repeatFailure, prepare, liveG
   const profile: AcpLegProfile<Extra, string> = {
     errors, events: { controlsUnavailable: "sample.controls" }, messageIdPrefix: "msg_sample_",
     limits: { maxHeldCalls: 8, holdTimeoutMs: 150, startTimeoutMs: 400 },
-    ...(repeatFailure === undefined ? {} : { repeatFailure }),
     bind: (owner) => {
       trace.push("bind");
       void owner.process.exited.then(() => { trace.push("binding exit"); });
@@ -282,21 +279,17 @@ const exchange = (t: TestContext, onHead?: () => void) => {
   return { req, res, end: t.mock.method(res, "end"), write: t.mock.method(res, "write"), head };
 };
 
-for (const choice of ["first row", "repeat row", "direct detail"] as const) {
-  it(`renders the ${choice} for a refused submission`, async (t) => {
-    const f = fixture({ submit: () => ({ ok: false, error: "sample_failure", detail: "Sample detail.",
-      ...(choice === "direct detail" ? {} : { repeat: true }) }),
-    ...(choice !== "repeat row" ? {} : { repeatFailure: (_error, detail) => ({ error: "sample_repeat", ...(detail === undefined ? {} : { detail }) }) }) });
+for (const detail of [undefined, "Sample detail."]) {
+  it(`renders the ${detail === undefined ? "fixed row" : "supplied detail"} for a refused submission`, async (t) => {
+    const f = fixture({ submit: () => ({ ...err("sample_failure"), ...(detail === undefined ? {} : { detail }) }) });
     const { req, res, end, head } = exchange(t, () => { f.trace.push("headers"); });
     await f.leg.handleMessages(req, res, Buffer.alloc(0), {}, "sample");
-    const status = choice === "repeat row" ? 409 : 503;
-    const type = choice === "repeat row" ? "invalid_request_error" : "api_error";
-    const message = choice === "first row" ? "Sample failure." : "Sample detail.";
-    assert.equal(head.mock.calls[0]?.arguments[0], status);
+    assert.equal(head.mock.calls[0]?.arguments[0], 503);
     assert.deepEqual(head.mock.calls[0]?.arguments[1], { "content-type": "application/json", "x-should-retry": "false",
       "x-subswitch-synthesized": "1" });
-    assert.deepEqual(JSON.parse(String(end.mock.calls[0]?.arguments[0])), { type: "error", error: { type, message } });
-    assert.deepEqual(f.trace, [choice === "repeat row" ? "sample.repeated" : "sample.failed", "headers"]);
+    assert.deepEqual(JSON.parse(String(end.mock.calls[0]?.arguments[0])),
+      { type: "error", error: { type: "api_error", message: detail ?? "Sample failure." } });
+    assert.deepEqual(f.trace, ["sample.failed", "headers"]);
   });
 }
 

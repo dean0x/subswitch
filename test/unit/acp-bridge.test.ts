@@ -36,14 +36,14 @@ const listen = async (t: TestContext, configs = [PRIMARY]) => {
   const address = server.address();
   assert.ok(address && typeof address === "object");
   let next = 0;
-  return { bind: (options: { entry?: number; autoAnswer?: boolean; maxHeldCalls?: number; maxTurnCalls?: number; callBudget?: { bridgeCalls: number } } = {}) => {
+  return { bind: (options: { entry?: number; autoAnswer?: boolean; maxHeldCalls?: number; maxTurnCalls?: number } = {}) => {
     const entry = entries[options.entry ?? 0];
     assert.ok(entry);
     const calls: AcpBridgeCall[] = [];
     const lost: AcpBridgeCall[] = [];
     const failures: string[] = [];
     const events = new AbortController();
-    const turn: AcpBridgeTurn = { ...(options.callBudget === undefined ? {} : { callBudget: options.callBudget }), tools: [TOOL], callWindow: () => "open", hold: (call) => {
+    const turn: AcpBridgeTurn = { tools: [TOOL], callWindow: () => "open", hold: (call) => {
       calls.push(call);
       if (options.autoAnswer ?? true) call.answer(TOOL_RESULT);
       events.abort();
@@ -298,19 +298,4 @@ it("sends the answer when the owner completes its check before the hold limit", 
   await answered(await pending, 1);
   t.mock.timers.tick(1);
   assert.equal(target.lost.length, 0);
-});
-
-it("applies the inherited bridge count without inheriting request IDs", async (t) => {
-  const server = await listen(t);
-  const budget = { bridgeCalls: 0 };
-  const first = peer(server.bind({ maxTurnCalls: 2, callBudget: budget }));
-  await first.initialize();
-  await answered(await first.call(1), 1);
-  first.revoke();
-  const replacement = peer(server.bind({ maxTurnCalls: 2, callBudget: budget }));
-  await replacement.initialize();
-  await answered(await replacement.call(1), 1);
-  await declined(await replacement.call(2), 2);
-  assert.deepEqual(replacement.failures, ["too_many_tool_calls"]);
-  assert.equal(budget.bridgeCalls, 2);
 });
