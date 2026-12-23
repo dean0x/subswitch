@@ -1027,8 +1027,10 @@ describe("source-text guards: removed Gemini route", () => {
 const REPO_DIR = join(SRC_DIR, "..");
 const LIVE_CHECKS = ["e2e/gates/kimi-live-check.ts", "e2e/gates/cursor-live-check.ts",
   "e2e/gates/zai-live-check.ts", "e2e/gates/live-check-shared.ts", "e2e/gates/agy-live-check.ts", "e2e/gates/agy-live-dry.ts",
+  "e2e/gates/devin-live-check.ts", "e2e/gates/devin-live-step1.ts",
   "e2e/gates/agy-live-mode.ts"];
 const LIVE_CHECK_FILES = ["e2e/gates/kimi-live-*", "e2e/gates/cursor-live-*", "e2e/gates/zai-live-*", "e2e/gates/agy-live-*",
+  "e2e/gates/devin-live-*",
   "e2e/gates/live-check-shared.ts"];
 const CLIENT_VARIABLE = /\b(?:ANTHROPIC_BASE_URL|CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)\b/;
 /** An object key, a property or index assignment, or a shell prefix that sets one of these variables. */
@@ -1072,6 +1074,14 @@ describe("source-text guards: live checks", () => {
     const exact = CLIENT_CHILD_ENV.exec(readRepo(CURSOR_LIVE_CHILD))?.[0];
     assert.ok(exact);
     assert.match(stripNativeChildEnv("e2e/gates/agy-live-third.ts", exact), CLIENT_VARIABLE_SET);
+  });
+
+  it("G5 control: refuses a client override in each Devin gate file", () => {
+    for (const file of ["e2e/gates/devin-live-check.ts", "e2e/gates/devin-live-step1.ts"]) {
+      assert.ok(LIVE_CHECKS.includes(file));
+      assert.ok(globSync(LIVE_CHECK_FILES, { cwd: REPO_DIR }).includes(file));
+      assert.ok(liveCheckHasOverride(stripNativeChildEnv(file, 'process.env.ANTHROPIC_API_KEY = "sample";')));
+    }
   });
 
   it("G5 positive control: the pattern finds each way to set a variable, and not a read", () => {

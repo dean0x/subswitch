@@ -1,0 +1,107 @@
+import assert from "node:assert/strict";
+import { chmod, lstat, mkdtemp, readFile, readdir, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { it, type TestContext } from "node:test";
+import { createLedger, runDevinGate } from "../../e2e/gates/devin-live-check.js";
+import { sendStep1Request } from "../../e2e/gates/devin-live-step1.js";
+
+const temp = async (t: TestContext) => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), "devin-probe-test-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await chmod(root, 0o700);
+  return root;
+};
+
+const expectDry = async (t: TestContext, scenario: string, expected: number) => {
+  const root = await temp(t);
+  const output: string[] = [];
+  const code = await runDevinGate(["--step", "1", "--evidence-root", root], {
+    env: { CI: "1" }, stdinIsTTY: false, stdoutIsTTY: false, ask: async () => assert.fail("dry run asked"),
+    out: line => output.push(line),
+  }, scenario);
+  assert.equal(code, expected, output[0]?.slice(0, 200));
+  const folders = await readdir(root);
+  assert.equal(folders.length, 1);
+  const path = join(root, folders[0] ?? "", "report.json");
+  assert.equal((await lstat(path)).mode & 0o777, 0o600);
+  const report = await readFile(path, "utf8");
+  assert.doesNotMatch(report, /FAKE-DEVIN|fake-account|fake-org|fake-token|fake-email|\/private\/|\/Users\//);
+  return JSON.parse(report);
+};
+
+it("runs step 1 in CI without a terminal and keeps only bounded observations", async t => {
+  const report = await expectDry(t, "pass", 0);
+  assert.equal(report.liveCheck, "not run");
+  assert.deepEqual(report.counts, { acp: 8, auth: 2, models: 1, version: 1, ps: 25 });
+  const checks = new Map<string, Record<string, unknown>>(report.checks.map((row: { check: string }) => [row.check, row]));
+  assert.match(JSON.stringify(checks.get("auth")), /logged in as <word>/);
+  assert.match(JSON.stringify(checks.get("models")), /opus-4.6/);
+  assert.match(JSON.stringify(checks.get("positive_control")), /"markers":\["hook","mcp"\]/);
+  assert.match(JSON.stringify(checks.get("isolated")), /"files":\[.*sessions\/session.json/);
+  assert.match(JSON.stringify(checks.get("isolated")), /"methods":\[.*initialize.*tools\/list/);
+  assert.match(JSON.stringify(checks.get("isolated")), /"spawnToSessionMs":\d+.*"rssKiB":\d+/);
+  assert.match(JSON.stringify(checks.get("isolated")), /available_commands_update.*session\/new:reply.*usage_update/);
+  assert.match(JSON.stringify(checks.get("signed_out_session")), /-32000.*reason/);
+});
+
+for (const [scenario, fault, later] of [
+  ["marker", "isolation_marker", false], ["prompt", "unexpected_activity", false],
+  ["refused_flag", "initialize_refused", true], ["signed_out", "signed_out", true],
+  ["permission", "permission_refused", true], ["elicitation", "elicitation_declined", true],
+  ["client_method", "client_method_refused", true], ["non_json", "acp_protocol", true], ["hang", "timeout", true],
+] as const) {
+  it(`records ${fault} and ${later ? "runs" : "does not run"} later checks`, async t => {
+    const report = await expectDry(t, scenario, 1);
+    assert.match(JSON.stringify(report.checks), new RegExp(`"fault":"${fault}"`));
+    assert.equal(report.checks.some((row: { check: string }) => row.check === "signed_out_session"), later);
+    if (scenario === "refused_flag") assert.match(JSON.stringify(report.checks), /"check":"isolated".*"variant":"config"/);
+    if (scenario === "signed_out") {
+      const isolated = report.checks.find((row: { check: string }) => row.check === "isolated");
+      assert.equal(isolated?.observed.fault, "signed_out");
+    }
+    if (scenario === "hang") assert.match(JSON.stringify(report.checks), /"signal":"SIGKILL"/);
+  });
+}
+
+it("blocks every request method except initialize and session/new before a write", () => {
+  const sent: object[] = [];
+  const send = (frame: object) => sent.push(frame);
+  for (const method of ["session/prompt", "session/set_model", "authenticate", "session/cancel"]) {
+    assert.throws(() => sendStep1Request(send, 1, method, {}), { message: "forbidden_step1_method" });
+  }
+  assert.deepEqual(sent, []);
+  sendStep1Request(send, 1, "initialize", {});
+  sendStep1Request(send, 2, "session/new", {});
+  assert.deepEqual(sent.map(frame => Reflect.get(frame, "method")), ["initialize", "session/new"]);
+});
+
+for (const [kind, cap] of [["acp", 10], ["auth", 2], ["models", 1], ["version", 1], ["ps", 32]] as const) {
+  it(`does not admit a ${kind} start above its cap`, () => {
+    const ledger = createLedger();
+    for (let i = 0; i < cap; i++) assert.equal(ledger.spend(kind), true);
+    assert.equal(ledger.spend(kind), false);
+    assert.equal(ledger.counts()[kind], cap);
+  });
+}
+
+for (const [step, env, tty, phrase, fault] of [
+  ["2", {}, true, undefined, "step2_unavailable"], ["1", { CI: "" }, true, undefined, "ci"],
+  ["1", { GITHUB_ACTIONS: "false" }, true, undefined, "ci"], ["1", {}, false, undefined, "no_tty"],
+  ["1", {}, true, "yes", "phrase_mismatch"],
+] as const) {
+  it(`refuses live mode with ${fault} before it creates evidence`, async t => {
+    const root = await temp(t);
+    const output: string[] = [];
+    const code = await runDevinGate(["--step", step, "--live", "--evidence-root", root], {
+      env, stdinIsTTY: tty, stdoutIsTTY: tty, out: line => output.push(line), ask: async prompt => {
+        assert.equal(fault, "phrase_mismatch");
+        assert.match(prompt, /10 ACP starts.*no prompt; no model call/);
+        return phrase;
+      },
+    });
+    assert.equal(code, 2);
+    assert.deepEqual(JSON.parse(output[0] ?? "{}"), { success: false, code: fault, liveCheck: "not run" });
+    assert.deepEqual(await readdir(root), []);
+  });
+}
