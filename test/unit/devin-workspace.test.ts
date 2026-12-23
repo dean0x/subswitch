@@ -1,0 +1,217 @@
+import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { it, type TestContext } from "node:test";
+import { devinChildEnv, type DevinCommandFolders } from "../../src/devin-runner.js";
+import { checkDevinState, prepareDevinWorkspaces, withDevinCommandFolders } from "../../src/devin-workspace.js";
+import { err, ok } from "../../src/result.js";
+
+const port = 41677;
+const unsafe = err({ code: "controls_unavailable", cause: "workspace_unsafe" });
+const changed = err({ code: "controls_unavailable", cause: "config_changed" });
+const inRepo = err({ code: "state_in_repository" });
+const stopped = err({ code: "process_exited" });
+const stateFor = async (t: TestContext) => {
+  const state = await realpath(await mkdtemp(join(tmpdir(), "devin-workspace-")));
+  t.after(() => rm(state, { recursive: true, force: true }));
+  return state;
+};
+const prepare = async (state: string, options?: Parameters<typeof prepareDevinWorkspaces>[2]) => {
+  const result = await prepareDevinWorkspaces(state, port, options);
+  assert.ok(result.ok, `Cannot prepare private folders: ${JSON.stringify(result)}`);
+  return result.value;
+};
+const create = async (maker: Awaited<ReturnType<typeof prepare>>) => {
+  const result = await maker.create();
+  assert.ok(result.ok, `Cannot create private folders: ${JSON.stringify(result)}`);
+  return result.value;
+};
+const mode = async (path: string) => (await lstat(path)).mode & 0o7777;
+const configPath = (folders: DevinCommandFolders) => join(folders.configHome, "devin", "config.json");
+const layout = async (parent: string, folders: DevinCommandFolders) => {
+  const root = dirname(folders.cwd);
+  assert.equal(dirname(root), parent);
+  assert.match(root.slice(parent.length + 1), /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/);
+  for (const [path, name, expected] of [
+    [folders.cwd, "cwd", 0o500], [folders.home, "home", 0o700], [folders.configHome, "config", 0o700],
+    [folders.sessions, "sessions", 0o700], [dirname(configPath(folders)), "config/devin", 0o700],
+    [configPath(folders), "config/devin/config.json", 0o400],
+  ] as const) {
+    assert.equal(path, join(root, name));
+    assert.equal(await mode(path), expected);
+  }
+  assert.equal(await mode(root), 0o700);
+  return root;
+};
+
+const pinned = (bridge: string) => ({
+  auto_update: false, subagents_enabled: false, process_model: "in-process", permission_mode: "normal",
+  read_config_from: { agents_standard: false, cursor: false, windsurf: false, claude: false, copilot: false,
+    codex: false, kiro: false, opencode: false, zed: false, cloud: false },
+  disabled_tools: ["read", "edit", "write", "grep", "glob", "exec", "get_output", "kill_shell", "notebook_read",
+    "webfetch", "web_search", "code_search", "browser_preview", "close_browser_preview", "browser_tab",
+    "run_subagent", "read_subagent", "request_scope", "ask_user_question", "exit_plan_mode", "add_workspace_directory",
+    "todo", "sidekick", "update_goal", "scripted_tools", "mcp_read_resource", "skill", "read_page_content", "fetch"],
+  permissions: { deny: ["read", "edit", "write", "grep", "glob", "exec", "Read(**)", "Write(**)", "Exec(*)", "Fetch(*)"],
+    allow: ["mcp_list_servers", "mcp_list_tools"], ask: [`mcp__${bridge}__*`] },
+});
+
+it("pins the private config with only the two list tools allowed", async (t) => {
+  const maker = await prepare(await stateFor(t));
+  const folders = await create(maker);
+  const config: unknown = JSON.parse(await readFile(configPath(folders), "utf8"));
+  assert.deepEqual(config, pinned(folders.bridgeName));
+});
+
+it("gives each conversation its own folder and removes its session store", async (t) => {
+  const state = await stateFor(t);
+  const maker = await prepare(state);
+  const first = await create(maker);
+  const second = await create(maker);
+  const parent = join(state, "devin", String(port));
+  const firstRoot = await layout(parent, first);
+  const secondRoot = await layout(parent, second);
+  assert.notEqual(firstRoot, secondRoot);
+  const env = devinChildEnv({}, state, "/fake/bin/devin", first);
+  assert.equal(env["DEVIN_SESSIONS_DIR"], first.sessions);
+  await writeFile(join(first.sessions, "session"), "sample");
+  assert.deepEqual(await maker.remove(first), ok(undefined));
+  await assert.rejects(lstat(first.sessions), { code: "ENOENT" });
+  assert.equal(await mode(second.sessions), 0o700);
+});
+
+for (const kind of ["directory", "worktree file", "state at the root", "alias into a repository", "alias out of a repository"] as const) {
+  it(`refuses state below a git ${kind}`, async (t) => {
+    const root = await stateFor(t);
+    const repo = join(root, "project");
+    const nested = join(repo, "nested");
+    await mkdir(nested, { recursive: true });
+    const marker = join(repo, ".git");
+    if (kind === "worktree file") await writeFile(marker, "gitdir: elsewhere\n");
+    else await mkdir(marker);
+    let parent = repo;
+    if (kind.startsWith("alias")) {
+      parent = kind === "alias into a repository" ? join(root, "alias") : join(repo, "alias");
+      await symlink(kind === "alias into a repository" ? nested : root, parent);
+    }
+    const state = kind === "state at the root" ? repo : join(parent, "cache", "subswitch");
+    assert.deepEqual(checkDevinState(state), inRepo);
+    await mkdir(state, { recursive: true, mode: 0o700 });
+    assert.deepEqual(await prepareDevinWorkspaces(state, port), inRepo);
+    assert.equal((await readdir(state)).includes("devin"), false);
+  });
+}
+
+it("fails closed for a relative path or when it cannot finish the ancestor check", async (t) => {
+  const state = await stateFor(t);
+  const deep = join(state, ...Array<string>(130).fill("p"));
+  await mkdir(deep, { recursive: true, mode: 0o700 });
+  for (const path of ["relative/cache", deep]) assert.deepEqual(checkDevinState(path), unsafe);
+});
+
+const edited = async (path: string, content: string) => {
+  await chmod(path, 0o600);
+  await writeFile(path, content);
+  await chmod(path, 0o400);
+};
+
+for (const [label, change] of [
+  ["import flag", (text: string) => text.replace('"claude":false,', "")],
+  ["same-size permission value", (text: string) => text.replace('"normal"', '"bypass"')],
+  ["appended control key", (text: string) => text.replace('"auto_update":false', '"auto_update":false,"otel":{}')],
+] as const) it(`refuses a config rewrite: ${label}`, async (t) => {
+  const maker = await prepare(await stateFor(t));
+  const folders = await create(maker);
+  const path = configPath(folders);
+  assert.deepEqual(await maker.checkControls(folders), ok(undefined));
+  const text = await readFile(path, "utf8");
+  assert.notEqual(change(text), text);
+  await edited(path, change(text));
+  assert.deepEqual(await maker.checkControls(folders), changed);
+});
+
+for (const [label, data, expected] of [
+  ["empty document", "{}", ok(undefined)],
+  ["empty server map", '{\n  "mcpServers": { }\n}\n', ok(undefined)],
+  ["server map with an entry", '{"mcpServers":{"extra":{}}}', changed],
+  ["duplicate server maps", '{"mcpServers":{"extra":{}},"mcpServers":{}}', changed],
+  ["invalid JSON", "{", changed],
+  ["oversize file", " ".repeat(4097), changed],
+  ["link", undefined, changed],
+] as const) it(`checks the private MCP config: ${label}`, async (t) => {
+  const maker = await prepare(await stateFor(t));
+  const folders = await create(maker);
+  const path = join(dirname(configPath(folders)), "mcp_config.json");
+  if (data === undefined) await symlink(configPath(folders), path);
+  else await writeFile(path, data, { mode: 0o600 });
+  assert.deepEqual(await maker.checkControls(folders), expected);
+});
+
+for (const name of ["mcp_config.json", "mcp_config.local.json"]) {
+  it(`refuses a server in the private cwd ${name}`, async (t) => {
+    const maker = await prepare(await stateFor(t));
+    const folders = await create(maker);
+    await chmod(folders.cwd, 0o700);
+    const project = join(folders.cwd, ".devin");
+    await mkdir(project, { mode: 0o700 });
+    await writeFile(join(project, name), '{"mcpServers":{"extra":{}}}', { mode: 0o600 });
+    await chmod(folders.cwd, 0o500);
+    try { assert.deepEqual(await maker.checkControls(folders), changed); }
+    finally { await chmod(folders.cwd, 0o700); }
+  });
+}
+
+for (const [command, outcome] of [["version", "success"], ["auth-status", "failure"], ["auth-status", "exception"]] as const) {
+  it(`removes the temporary ${command} folder after ${outcome}`, async (t) => {
+    const state = await stateFor(t);
+    const parent = join(state, "devin", "commands");
+    let called = false;
+    const result = await withDevinCommandFolders(state, async (folders) => {
+      await layout(parent, folders);
+      assert.deepEqual(JSON.parse(await readFile(configPath(folders), "utf8")), pinnedFromText(await readFile(configPath(folders), "utf8")));
+      called = true;
+      if (outcome === "exception") throw new Error("sample failure");
+      return outcome === "success" ? ok("sample") : stopped;
+    });
+    assert.equal(called, true);
+    assert.deepEqual(result, outcome === "success" ? ok("sample") : outcome === "failure" ? stopped : unsafe);
+    assert.deepEqual(await readdir(parent), []);
+  });
+}
+
+const pinnedFromText = (text: string) => {
+  const bridge = /"ask":\["mcp__(ss[a-z2-7]{16})__\*"\]/.exec(text)?.[1];
+  assert.ok(bridge);
+  return pinned(bridge);
+};
+
+it("cleans the port only after the old group is gone and leaves an active command alone", async (t) => {
+  const state = await stateFor(t);
+  const maker = await prepare(state);
+  const previous = await create(maker);
+  const oldGroup = 50127;
+  const start = "Thu Jan  1 00:00:00 2026";
+  assert.deepEqual(await maker.markPending(previous), ok(undefined));
+  assert.deepEqual(await maker.markStarted(previous, oldGroup, start), ok(undefined));
+  const stoppedGroups: number[] = [];
+  const result = await withDevinCommandFolders(state, async (folders) => {
+    const commandRoot = dirname(folders.cwd);
+    for (const status of ["unknown", "sent"] as const) {
+      let gone = false;
+      await prepare(state, { processes: { groupId: async () => 42, startTime: async () => ok(start),
+        signalGroup: (pid, signal) => {
+          assert.equal(existsSync(previous.sessions), true);
+          if (signal !== 0) { stoppedGroups.push(pid); gone = true; }
+          return gone ? "gone" : status;
+        } } });
+      assert.equal(await mode(commandRoot), 0o700);
+      if (status === "unknown") assert.equal(await mode(previous.sessions), 0o700);
+      else await assert.rejects(lstat(previous.sessions), { code: "ENOENT" });
+    }
+    return ok(undefined);
+  });
+  assert.deepEqual(result, ok(undefined));
+  assert.deepEqual(stoppedGroups, [oldGroup]);
+});

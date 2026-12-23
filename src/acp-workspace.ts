@@ -235,9 +235,10 @@ const checkPinnedFile = async <Cause extends string>(
 };
 
 export const prepareAcpWorkspaces = async <Workspace extends object, Cause extends string>(
-  stateDir: string, port: number, profile: AcpWorkspaceProfile<Workspace, Cause>, options: AcpWorkspaceOptions = {},
+  stateDir: string, scope: number | "commands", profile: AcpWorkspaceProfile<Workspace, Cause>, options: AcpWorkspaceOptions = {},
 ): Promise<Result<AcpWorkspaces<Workspace, Cause>, AcpWorkspaceFault<Cause>>> => {
-  if (!isAbsolute(stateDir) || !Number.isInteger(port) || port < 1 || port > 65535) return unsafe;
+  const commandScope = scope === "commands";
+  if (!isAbsolute(stateDir) || !commandScope && (!Number.isInteger(scope) || scope < 1 || scope > 65535)) return unsafe;
   const prepared = profile.prepare();
   if (!prepared.ok) return prepared;
   const controls = prepared.value;
@@ -262,9 +263,9 @@ export const prepareAcpWorkspaces = async <Workspace extends object, Cause exten
     }
     return true;
   };
-  const portPath = join(providerPath, String(port));
+  const scopePath = join(providerPath, String(scope));
   const privateParents = async (): Promise<boolean> => isPrivateFolder(await lstat(state))
-    && folderMode(await lstat(providerPath), 0o700) && folderMode(await lstat(portPath), 0o700);
+    && folderMode(await lstat(providerPath), 0o700) && folderMode(await lstat(scopePath), 0o700);
   const removeRoot = async (root: string, active: () => boolean = () => true): Promise<Result<void, AcpWorkspaceFault>> => {
     try {
       if (!await privateParents()) return unsafe;
@@ -278,17 +279,18 @@ export const prepareAcpWorkspaces = async <Workspace extends object, Cause exten
     } catch (cause) { return hasCode(cause, "ENOENT") ? ok(undefined) : unsafe; }
   };
   try {
-    if (!isPrivateFolder(await lstat(state)) || !await ensureFolder(providerPath) || !await ensureFolder(portPath)) return unsafe;
+    if (!isPrivateFolder(await lstat(state)) || !await ensureFolder(providerPath) || !await ensureFolder(scopePath)) return unsafe;
     const sweep = options.sweep ?? (() => true);
     const budget = Math.min(MAX_SWEEP_MS, options.sweepBudgetMs ?? MAX_SWEEP_MS);
-    if (sweep() && budget > 0) {
+    // A command has no port owner. Its caller removes the folder after the child stops.
+    if (!commandScope && sweep() && budget > 0) {
       const clock = options.clock ?? sweepClock;
       const deadline = clock.now() + budget;
       let finished = false;
       let timer: NodeJS.Timeout | undefined;
       const active = () => !finished && clock.now() < deadline && sweep();
       const scan = async () => {
-        const stale = await sweepTargets(portPath, active);
+        const stale = await sweepTargets(scopePath, active);
         if (stale === undefined) return active() ? unsafe : ok(undefined);
         for (const root of stale) {
           if (!active()) break;
@@ -326,7 +328,7 @@ export const prepareAcpWorkspaces = async <Workspace extends object, Cause exten
       let created = false;
       let ready = false;
       try {
-        root = join(portPath, randomUUID());
+        root = join(scopePath, randomUUID());
         const checked = controls.createWorkspace(root, bridgeName());
         if (!checked.ok) return checked;
         if (!await privateParents()) return unsafe;
