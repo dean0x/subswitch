@@ -398,3 +398,67 @@ export async function prepare(input: CodexRepairInput): Promise<() => readonly C
   }
   return () => files.map(file => repairHome(file, candidates, source, parser));
 }
+
+export type CodexRepairDoctorEntry = None | Manual
+  | { readonly kind: "other_port" | "table"; readonly file: string; readonly line: string }
+  | { readonly kind: "copies"; readonly file: string; readonly copies: readonly string[] };
+
+export interface CodexRepairDoctorState {
+  readonly invalidCodexHome: boolean;
+  readonly homes: readonly CodexRepairDoctorEntry[];
+}
+
+const oldAddress = /"http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})\/codex\/(?:v1|backend-api\/codex)"/;
+
+function doctorLine(document: Document, parser: Parser): { endpoint: Endpoint; table: boolean } | undefined {
+  const root = rootField(document, parser);
+  let table: Endpoint | undefined;
+  let topLevel: Endpoint | undefined;
+  parser.traverseNodes(document.ast, {
+    enterNode(node) {
+      if (node.type !== "TOMLKeyValue" || parser.getStaticTOMLValue(node.key).at(-1) !== fieldName) return;
+      const raw = document.text.slice(...node.value.range);
+      const endpoint = endpoints(Number(oldAddress.exec(raw)?.[1])).find(candidate => candidate.literal === raw);
+      if (node === root) topLevel = endpoint;
+      else table ??= endpoint;
+    },
+    leaveNode() {},
+  });
+  if (topLevel) return { endpoint: topLevel, table: false };
+  if (table) return { endpoint: table, table: true };
+}
+
+async function inspectHome(file: string, input: CodexRepairInput, source: ReturnType<typeof discover>): Promise<CodexRepairDoctorEntry> {
+  const candidates = endpoints(input.port);
+  try {
+    const read = look(file);
+    if (!read?.ok) return manual(file, candidates);
+    if (read.value && oldAddress.test(read.value.toString("latin1"))) {
+      const parser = await import("toml-eslint-parser");
+      const line = doctorLine(parse(read.value, parser), parser);
+      if (line) {
+        if (line.table) return { kind: "table", file, line: line.endpoint.line };
+        if (!candidates.some(candidate => candidate.literal === line.endpoint.literal)) {
+          return { kind: "other_port", file, line: line.endpoint.line };
+        }
+        const earlier = earlierAddress(source.settings?.raw, line.endpoint);
+        return manual(file, [line.endpoint], earlier.kind === "restored" ? line.endpoint.key : undefined);
+      }
+    }
+    if (!source.settings) return manual(file, candidates);
+    const copies: string[] = [];
+    for (let number = 1; number <= copyCount; number++) {
+      const path = copyPath(file, number);
+      if (!safePath(path)) continue;
+      const stat = lstatSync(path, { throwIfNoEntry: false });
+      if (stat && process.getuid?.() !== undefined && isCopy(stat)) copies.push(path);
+    }
+    return copies.length === 0 ? none : { kind: "copies", file, copies };
+  } catch { return manual(file, candidates); }
+}
+
+export async function readDoctorState(input: CodexRepairInput): Promise<CodexRepairDoctorState> {
+  const source = discover(input);
+  const homes = await Promise.all(source.homes.map(home => inspectHome(join(home, "config.toml"), input, source)));
+  return { invalidCodexHome: source.invalidCodexHome, homes };
+}
