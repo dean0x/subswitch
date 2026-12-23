@@ -37,7 +37,7 @@ const fixture = async (t: TestContext, scenario: string, options: {
   if (options.repository) await mkdir(join(dir, ".git"));
   const facts: AcpFact[] = [], errors: string[] = [], usage: AcpUsageSample[] = [], events: string[] = [];
   const commands: { args: readonly string[]; cwd: string; pid: number | undefined }[] = [];
-  let time = 0, cancelReplies = 0;
+  let time = 0, cancelReplies = 0, output = "";
   const group = (pid: number, signal: NodeJS.Signals | 0): boolean => {
     try { return process.kill(-pid, signal); } catch { return false; }
   };
@@ -46,7 +46,7 @@ const fixture = async (t: TestContext, scenario: string, options: {
     spawn: (file, args, opts) => {
       const child = fake.spawn(file, args, opts);
       commands.push({ args, cwd: opts.cwd, pid: child.pid });
-      child.stdout.on("data", (chunk: Buffer) => { if (chunk.includes('"stopReason":"cancelled"')) cancelReplies++; });
+      child.stdout.on("data", (chunk: Buffer) => { output += chunk.toString(); if (chunk.includes('"stopReason":"cancelled"')) cancelReplies++; });
       return child;
     } });
   const bridge = leg.createDevinBridge();
@@ -77,7 +77,7 @@ const fixture = async (t: TestContext, scenario: string, options: {
   };
   const workspaces = () => readdir(join(stateDir, "devin", String(http.port)));
   return { commands, errors, events, usage, writeWorkspace, workspaces, gone, records, advance: (ms: number) => { time += ms; },
-    cancelled: () => cancelReplies,
+    cancelled: () => cancelReplies, output: () => output,
     starts: () => commands.filter(({ args }) => args.includes("acp")).length,
     prompts: () => facts.filter(f => f.kind === "step" && f.step === "session/prompt").length,
     post: (body: object = request(), wanted = model, signal = AbortSignal.timeout(5_000)) => fetch(`http://127.0.0.1:${http.port}/messages`,
@@ -298,6 +298,8 @@ it("TP-188: a found tool starts a new process with the history and the same call
   const round = await firstCall(f, { ...request(), tools: CLIENT_TOOLS });
   const [id] = round.ids;
   assert.ok(id);
+  // The tool reports and the HTTP call use different pipes. All reports must arrive before the next request.
+  await wait(() => ["prior-254", "search"].every(call => f.output().includes(`"toolCallId":"${call}"`)));
   const body = { ...round.next([searchResult(id, "WebFetch")]), tools: FOUND_TOOLS };
   await row(await f.post(body), "too_many_tool_calls");
   assert.equal(f.starts(), 2);
