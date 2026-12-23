@@ -391,7 +391,7 @@ it("pins the limits, prefixes, and reply policy of the Devin route", () => {
   assert.deepEqual([p.keepStartFault("model_unavailable"), p.keepStartFault("relay_shutting_down"), p.keepStartFault("acp_protocol")],
     [false, false, true]);
   assert.equal(p.finalStatus({ status: "failed" }, 0, 1), false);
-  assert.deepEqual(p.classifyEnd({ stopReason: "end_turn" }, { textBytes: 0, calls: 0 }), err("quota"));
+  assert.deepEqual(p.classifyEnd({ stopReason: "end_turn" }, { textBytes: 0, calls: 0 }), err("empty_reply"));
   assert.deepEqual(p.classifyEnd({ stopReason: "refusal" }, { textBytes: 1, calls: 0 }), err("refusal"));
 });
 

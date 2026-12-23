@@ -9,7 +9,7 @@ import { createAcpFailures } from "./acp-failures.js";
 import { ACP_FIXED_LIMITS } from "./acp-limits.js";
 import type { AcpAgentBudget, AcpClientError, AcpPartialCalls, AcpPermissionDecision } from "./acp-profile.js";
 import { toolCallId, type McpToolResult } from "./acp-rpc.js";
-import { ACP_TOKEN_BYTES, usageDelta, estimateUsage, readCounts, type AcpCounts, type AcpUsage, type AcpUsageSample } from "./acp-usage.js";
+import { ACP_TOKEN_BYTES, usageDelta, estimateUsage, readCounts, type AcpCounts, type AcpLimitBasis, type AcpUsage, type AcpUsageSample } from "./acp-usage.js";
 import { object, type ObjectValue } from "./plain-object.js";
 import { err, ok, type Result } from "./result.js";
 import { withReferenceText, type OfferedList } from "./tool-search.js";
@@ -45,6 +45,8 @@ export interface AcpConversationReply<E extends string = never> {
 
 export interface AcpSession<E extends string = never, H = never> {
   readonly bridgeName: string;
+  /** The model that the session named. */
+  readonly resolvedModel?: () => string | undefined;
   readonly checkControls: (phase: "prompt" | "answer" | readonly string[]) => Promise<Outcome<E>>;
   readonly prompt: (text: string, timeoutMs: number) => Promise<Outcome<E, PromptEnd>>;
   readonly cancel: () => Outcome<E>;
@@ -113,7 +115,8 @@ export interface AcpConversationPolicy<H, E extends string = never> {
   /** Return true if the report proves a held call ended. */
   readonly finalStatus: (update: ObjectValue, open: number, held: number) => boolean;
   readonly usageScope: "prompt" | "record_only";
-  readonly usageFailure?: (error: E | AcpConversationError) => "quota" | "error";
+  /** Return the basis if the error means that a usage limit was reached. */
+  readonly limitBasis?: (error: E | AcpConversationError) => AcpLimitBasis | undefined;
   readonly finishedCalls: "prompt" | "conversation";
   readonly reuseAfterCancel: boolean;
   readonly repeat: "non_stream" | "any";
@@ -364,12 +367,14 @@ export const createAcpConversations = <E extends string, H = never>(
     usage.outputTokens > turn.segment.maxBytes / ACP_TOKEN_BYTES
     || (usageFrom(ZERO_COUNTS, turn)?.outputTokens ?? 0) > turn.maxBytes / ACP_TOKEN_BYTES;
   const promptOutputBytes = (turn: Turn) => turn.budget.outputBytes - turn.priorOutputBytes;
-  const record = (slot: Slot, turn: Turn, outcome: AcpUsageSample["outcome"], retryAfterSeconds?: number): void => {
-    if (!turn.started || turn.recorded) return;
+  const record = (slot: Slot, turn: Turn, outcome: AcpUsageSample["outcome"], limitBasis?: AcpLimitBasis, retryAfterSeconds?: number): void => {
+    // A limit can also stop the start. Then the prompt was not sent and the counts are zero.
+    if (turn.recorded || (!turn.started && limitBasis === undefined)) return;
     turn.recorded = true;
     const usage = usageFrom(ZERO_COUNTS, turn) ?? estimateUsage(turn.inputBytes, promptOutputBytes(turn));
-    deps.recordUsage?.({ model: slot.model, ...usage, outcome,
-      ...(outcome === "quota" && retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}) });
+    const resolvedModel = slot.session?.resolvedModel?.();
+    deps.recordUsage?.({ model: slot.model, ...(resolvedModel === undefined ? {} : { resolvedModel }), ...usage, outcome,
+      ...(limitBasis === undefined ? {} : { limitBasis, ...(retryAfterSeconds === undefined ? {} : { retryAfterSeconds }) }) });
   };
   const stop = (slot: Slot, cause?: Failure, cancel = true, replyError = true, detail?: string, retryAfterSeconds?: number): void => {
     if (slot.state.type === "dead" || (slot.state.type === "closing" && slot.state.reason === "stop")) return;
@@ -393,7 +398,9 @@ export const createAcpConversations = <E extends string, H = never>(
     if (turn !== undefined) {
       stopTimers(turn);
       releaseIds(turn);
-      record(slot, turn, error === undefined ? "cancelled" : policy.usageFailure?.(error) ?? "error", retryAfterSeconds);
+      const limitBasis = error === undefined ? undefined : policy.limitBasis?.(error);
+      const failed = limitBasis === undefined ? "error" : "quota";
+      record(slot, turn, error === undefined ? "cancelled" : failed, limitBasis, retryAfterSeconds);
     }
     const reportPrevention = (): void => {
       if (slot.violation === undefined) return;

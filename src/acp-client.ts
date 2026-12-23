@@ -172,9 +172,10 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
     if (retryAfterSeconds === undefined) deps.onFailure(error, text);
     else deps.onFailure(error, text, retryAfterSeconds);
   };
+  let resolvedModel: string | undefined;
   const checkSession = (kind: "reply" | "update", frame: ObjectValue): boolean => {
     const fault = profile.checkSession?.(kind, frame, model);
-    if (fault === undefined) return true;
+    if (fault === undefined) { resolvedModel = profile.sessionModel?.(frame) ?? resolvedModel; return true; }
     fail(fault.error, true, fault.detail);
     return false;
   };
@@ -364,6 +365,7 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
   const malformed = (): ClientResult<never> => { fail("acp_protocol"); return err("acp_protocol"); };
 
   return {
+    resolvedModel: () => resolvedModel,
     open: async ({ cwd, server, model: wanted, timeoutMs }: {
       readonly cwd: string; readonly server: McpHttpServer; readonly model: string; readonly timeoutMs: number;
     }): Promise<ClientResult<void>> => {

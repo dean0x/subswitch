@@ -46,6 +46,7 @@ export const DEVIN_ERRORS = {
   prompt_too_large: row(413, event.promptTooLarge, "The prompt exceeds the Devin prompt size limit."),
   tool_result_too_large: row(413, event.toolResultTooLarge, "A tool result exceeds the Devin tool result size limit."),
   quota: row(429, event.quota, "Devin did not return a reply. Check your Devin usage limit."),
+  empty_reply: row(429, event.quota, "Devin did not return a reply. Check your Devin usage limit."),
   busy: row(429, event.busy, "Subswitch has reached the limit for active Devin prompts."),
   process_cap: row(429, event.processCap, "Subswitch has reached the limit for live Devin processes."),
   conversation_cap: row(429, event.conversationCap, "Subswitch has reached the limit for Devin conversations."),
@@ -81,23 +82,24 @@ export const DEVIN_ERRORS = {
 } as const satisfies Readonly<Record<AcpConversationError, DevinErrorEntry> & Record<string, DevinErrorEntry>>;
 
 type ErrorCode = keyof typeof DEVIN_ERRORS;
+type LimitCode = "quota" | "empty_reply";
 type ReplyFailure =
-  | { readonly code: "quota"; readonly retryAfterSeconds?: number }
+  | { readonly code: LimitCode; readonly retryAfterSeconds?: number }
   | { readonly code: "version_unsupported"; readonly layout?: "curl" | "homebrew" }
   | { readonly code: "model_unavailable"; readonly model?: string; readonly listed?: readonly unknown[];
       readonly listedId?: (row: unknown) => unknown }
-  | { readonly code: Exclude<ErrorCode, "quota" | "version_unsupported" | "model_unavailable" | "request_already_failed"> };
+  | { readonly code: Exclude<ErrorCode, LimitCode | "version_unsupported" | "model_unavailable" | "request_already_failed"> };
 
 const kindCodes = {
-  resource_exhausted: "quota", empty_response: "quota", unavailable: "unavailable", permission_denied: "permission_denied",
+  resource_exhausted: "quota", empty_response: "empty_reply", unavailable: "unavailable", permission_denied: "permission_denied",
   deadline_exceeded: "deadline_exceeded", content_filter: "refusal", server_stopping: "server_stopping",
   session_not_found: "session_not_found",
 } as const satisfies Readonly<Record<string, ErrorCode>>;
 
 type PeerCode = (typeof kindCodes)[keyof typeof kindCodes] | "devin_not_signed_in" | "devin_error";
 type PeerFailure =
-  | { readonly code: "quota"; readonly retryAfterSeconds?: number }
-  | { readonly code: Exclude<PeerCode, "quota"> };
+  | { readonly code: LimitCode; readonly retryAfterSeconds?: number }
+  | { readonly code: Exclude<PeerCode, LimitCode> };
 
 const boundedSeconds = (value: unknown): value is number =>
   typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 86_400;
@@ -108,7 +110,7 @@ export const devinPeerError = (error: { readonly code: number; readonly data?: u
   const kind = ownValue(data, "cognition.ai/errorKind");
   const tagged = typeof kind === "string" ? ownValue(kindCodes, kind) : undefined;
   const code = error.code === -32_011 ? "quota" : tagged ?? "devin_error";
-  if (code !== "quota") return { code };
+  if (code !== "quota" && code !== "empty_reply") return { code };
   const seconds = ownValue(data, "cognition.ai/retryAfterSeconds");
   return boundedSeconds(seconds) ? { code, retryAfterSeconds: seconds } : { code };
 };
@@ -125,7 +127,7 @@ const listedModels = (listed: readonly unknown[], listedId?: (row: unknown) => u
 
 export const devinErrorReply = (failure: ReplyFailure): DevinErrorEntry => {
   const entry = DEVIN_ERRORS[failure.code];
-  if (failure.code === "quota" && boundedSeconds(failure.retryAfterSeconds)) {
+  if ((failure.code === "quota" || failure.code === "empty_reply") && boundedSeconds(failure.retryAfterSeconds)) {
     const seconds = failure.retryAfterSeconds;
     return { ...entry, text: `${entry.text} Devin suggests a wait of ${seconds} ${seconds === 1 ? "second" : "seconds"}.` };
   }

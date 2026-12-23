@@ -56,7 +56,7 @@ export interface AcpLegProfile<E extends string, H> {
   readonly createClient: (child: LegProcess, deps: Omit<AcpClientDeps<LegError<E>>, "tools"> & {
     readonly permissionTools: AcpClientDeps<LegError<E>>["tools"];
   }) =>
-    Pick<ReturnType<typeof createAcpClient<LegError<E>>>, "open" | "prompt" | "cancel">;
+    Pick<ReturnType<typeof createAcpClient<LegError<E>>>, "open" | "prompt" | "cancel"> & { readonly resolvedModel?: Session<E, H>["resolvedModel"] };
   readonly createConversations: (deps: LegDeps<E, H>) => {
     readonly submit: (model: string, body: unknown, reply: AcpConversationReply<LegError<E>>) => AcpSubmitResult<LegError<E>>;
     readonly close: () => Promise<void>;
@@ -269,6 +269,7 @@ const startSession = <W extends Workspace, E extends string, H>(
       return checked.ok ? result : checked;
     };
     return ok({ bridgeName: workspace.bridgeName, checkControls, prompt,
+      ...(acp.resolvedModel === undefined ? {} : { resolvedModel: acp.resolvedModel }),
       revoke: binding.value.revoke, cancel: acp.cancel, stop, hookEvidence: () => hookEvidence });
   } finally { signal.removeEventListener("abort", abort); }
 };

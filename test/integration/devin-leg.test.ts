@@ -135,7 +135,7 @@ it("TP-145: forwards the selected model and preserves the names in a model error
 });
 
 for (const [scenario, code] of [
-  ["builtin", "builtin_tool_blocked"], ["quota", "quota"], ["empty-response", "quota"], ["empty", "quota"],
+  ["builtin", "builtin_tool_blocked"], ["quota", "quota"], ["empty-response", "empty_reply"], ["empty", "empty_reply"],
   ["unknown", "devin_error"], ["missing-session", "session_not_found"], ["exit", "process_exited"], ["crash", "process_exited"], ["stdout-end", "process_exited"],
   ["init-auth", "devin_not_signed_in"], ["new-auth", "devin_not_signed_in"], ["prompt-auth", "devin_not_signed_in"],
   ["counter", "too_many_tool_calls"], ["free-counter", "too_many_tool_calls"], ["old-version", "version_unsupported"],
@@ -152,6 +152,23 @@ for (const [scenario, code] of [
     assert.ok(f.events.every(event => !event.includes("fake-token")));
   });
 }
+
+for (const [scenario, expected] of [
+  ["quota", [["quota", "reported", model]]], ["empty", [["quota", "empty_reply", model]]],
+  ["empty-response", [["quota", "empty_reply", model]]], ["unknown", [["error", undefined, model]]], ["new-auth", []],
+] as const) {
+  it(`records the basis of a limit for ${scenario}`, async t => {
+    const f = await fixture(t, scenario);
+    await f.post();
+    assert.deepEqual(f.usage.map(sample => [sample.outcome, sample.limitBasis, sample.resolvedModel]), expected);
+  });
+}
+
+it("records the requested model and the model that the session names", async t => {
+  const f = await fixture(t, "plain");
+  assert.equal((await f.post(request(), "swe-2")).status, 200);
+  assert.deepEqual(f.usage.map(sample => [sample.model, sample.resolvedModel]), [["swe-2", "swe-2-flash-medium"]]);
+});
 
 it("accepts a process start check that needs 500 ms", async t => {
   const f = await fixture(t, "plain", { startTime: async (_pid, timeoutMs = 200) => timeoutMs >= 500 ? ok(startedAt) : err("timeout") });

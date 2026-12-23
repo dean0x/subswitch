@@ -41,6 +41,8 @@ export interface AcpProfile<E extends string = never> {
   readonly pickAllow: (candidates: readonly string[]) => string | undefined;
   readonly clientMethod: (method: string) => "continue" | "stop" | "decline";
   readonly peerError: (error: AcpPeerError, command: AcpRequestKind) => E | AcpClientError | AcpProfileFault<E>;
+  /** The model that a session reply or update names. */
+  readonly sessionModel?: (frame: Readonly<ObjectValue>) => string | undefined;
   readonly checkSession?: (kind: "reply" | "update", frame: Readonly<ObjectValue>, model: string) => AcpProfileFault<E> | undefined;
   readonly failureDetail?: (error: E | AcpClientError, model: string, listed: readonly string[]) => string | undefined;
   readonly transportEnd: "partial_line" | "process_exited";

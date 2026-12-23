@@ -80,9 +80,12 @@ const modelMatches = (wanted: string, current: string): boolean => {
   const wantedParts = wanted.split(/[._-]/u);
   return current.split(/[._-]/u).some((_, i, parts) => wantedParts.every((part, j) => part === parts[i + j]));
 };
-const checkModel = (value: unknown, model: string): AcpProfileFault<DevinProfileError> | undefined => {
+const modelRow = (value: unknown): ObjectValue | undefined => {
   const options: readonly unknown[] = Array.isArray(value) ? value : [];
-  const row = object(options.find(option => object(option)?.id === "model"));
+  return object(options.find(option => object(option)?.id === "model"));
+};
+const checkModel = (value: unknown, model: string): AcpProfileFault<DevinProfileError> | undefined => {
+  const row = modelRow(value);
   if (!Array.isArray(row?.options)) return { error: "acp_protocol" };
   const offered: readonly unknown[] = row.options;
   const current = row.currentValue;
@@ -129,8 +132,12 @@ const client = {
   transportEnd: "process_exited",
   peerError: error => {
     const failure = devinPeerError(error);
-    return failure.code === "quota" && failure.retryAfterSeconds !== undefined
+    return "retryAfterSeconds" in failure && failure.retryAfterSeconds !== undefined
       ? { error: failure.code, detail: devinErrorReply(failure).text, retryAfterSeconds: failure.retryAfterSeconds } : failure.code;
+  },
+  sessionModel: frame => {
+    const current = modelRow(frame.configOptions)?.currentValue;
+    return isDevinModelId(current) ? current : undefined;
   },
   checkSession: (kind, frame, model) => {
     if (kind === "reply") return checkOptions(frame.configOptions, model) ?? checkMode(object(frame.modes)?.currentModeId);
@@ -143,8 +150,13 @@ const client = {
 const finalStatus: Policy["finalStatus"] = () => false;
 const classifyEnd: AcpConversationPolicy<undefined, DevinProfileError>["classifyEnd"] = (end, { textBytes, calls }) => {
   if (end.stopReason === "refusal") return err("refusal");
-  if (end.stopReason === "end_turn" && textBytes === 0 && calls === 0) return err("quota");
+  if (end.stopReason === "end_turn" && textBytes === 0 && calls === 0) return err("empty_reply");
   return ok(end);
+};
+
+const limitBasis: Policy["limitBasis"] = error => {
+  if (error === "quota") return "reported";
+  return error === "empty_reply" ? error : undefined;
 };
 
 const conversation = {
@@ -153,7 +165,7 @@ const conversation = {
   countsAsReportedCall: (_name, free) => !free,
   finalStatus,
   usageScope: "record_only",
-  usageFailure: error => error === "quota" ? "quota" : "error",
+  limitBasis,
   finishedCalls: "conversation",
   reuseAfterCancel: false,
   repeat: "any",

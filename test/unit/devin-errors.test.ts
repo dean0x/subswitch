@@ -9,7 +9,7 @@ const statusByCode = {
   tool_list_changed: 409, system_text_changed: 409, tool_results_mismatch: 409, result_not_used: 409,
   builtin_tool_blocked: 409, model_unavailable: 409, request_already_failed: 409, refusal: 409,
   prompt_too_large: 413, tool_result_too_large: 413,
-  quota: 429, busy: 429, process_cap: 429, conversation_cap: 429, conversation_busy: 429, eviction_pending: 429,
+  quota: 429, empty_reply: 429, busy: 429, process_cap: 429, conversation_cap: 429, conversation_busy: 429, eviction_pending: 429,
   acp_protocol: 502, devin_error: 502, session_not_found: 502, late_tool_call: 502, too_many_tool_calls: 502,
   tool_id_collision: 502, process_exited: 502, permission_unanswerable: 502,
   process_check_timeout: 503, unavailable: 503, server_stopping: 503, relay_shutting_down: 503, start_failed: 503,
