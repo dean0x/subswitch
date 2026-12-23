@@ -435,7 +435,7 @@ describe("source-text guards: relay lifecycle", () => {
 
 describe("source-text guards: model redirects", () => {
   it("G10: each provider leg declares a PROVIDER-ISOLATION test", () => {
-    const legs = new Set(["agy", ...PROVIDER_IDS.filter(id => providerState(id, { optedIn: true }).requestable)]);
+    const legs = new Set(["agy", "devin", ...PROVIDER_IDS.filter(id => providerState(id, { optedIn: true }).requestable)]);
     for (const id of legs) {
       const file = `integration/${id}-leg.test.ts`;
       assert.ok(/^\s*(?:it|test)\(\s*["'`]PROVIDER-ISOLATION\b/m.test(readFileSync(join(TEST_DIR, file), "utf8")),

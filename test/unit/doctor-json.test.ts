@@ -137,7 +137,7 @@ test("writes one schema 1 object with every provider and no file or account text
     expected("codex", true, "signed_in", expiresAt, true), expected("together", false, "not_checked"),
     expected("kimi", true, "expired"), expected("gemini", false, "removed"), expected("cursor", false, "unknown"), expected("zai", false, "not_checked"),
     expected("agy", false, "not_checked"),
-    expected("ollama", true, "signed_out"),
+    expected("ollama", true, "signed_out"), expected("devin", false, "not_checked"),
   ] });
 });
 
@@ -289,7 +289,7 @@ test("does not start an Ollama check after cancel", async () => {
   const ollama = { ...noOllama, binaryFs: doctorInstall(false, calls) };
   const result = await runDoctorJson(config(), defaults({ ollama }), AbortSignal.abort());
   assert.ok(result.ok);
-  assert.deepEqual(JSON.parse(result.value).providers.at(-1), expected("ollama", true, "unknown"));
+  assert.deepEqual((JSON.parse(result.value).providers as ReturnType<typeof expected>[]).find(({ id }) => id === "ollama"), expected("ollama", true, "unknown"));
   assert.deepEqual(calls, []);
 });
 
@@ -403,7 +403,7 @@ for (const end of ["cancel", "deadline"] as const) {
       } };
     const result = await runDoctorJson(config({ ollama: { address: fake.address } }), defaults({ ollama }), cancel.signal);
     assert.ok(result.ok);
-    assert.deepEqual(JSON.parse(result.value).providers.at(-1), expected("ollama", true, "unknown"));
+    assert.deepEqual((JSON.parse(result.value).providers as ReturnType<typeof expected>[]).find(({ id }) => id === "ollama"), expected("ollama", true, "unknown"));
     assert.ok(closed);
     await closed;
     assert.equal(stalled.active(), 0);
@@ -438,7 +438,7 @@ test("deadlines cancel stalled credential probes in parallel and preserve Cursor
   assert.equal(calls.length, 1);
   assert.deepEqual(providers, [expected("codex", true, "unknown"), expected("together", true, "unknown"),
     expected("kimi", false, "unknown"), expected("gemini", false, "removed"), expected("cursor", false, "signed_in"), expected("zai", false, "not_checked"),
-    expected("agy", false, "not_checked"), expected("ollama", true, "signed_out")]);
+    expected("agy", false, "not_checked"), expected("ollama", true, "signed_out"), expected("devin", false, "not_checked")]);
 });
 
 test("Cursor returns unknown when lstat stalls and Keychain confirms absence", async () => {

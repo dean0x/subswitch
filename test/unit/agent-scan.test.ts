@@ -244,6 +244,7 @@ describe("checkAgentModels", () => {
       byQualified: new Map(),
       byAlias: new Map(),
       cursorAliases: new Map(),
+      devinAliases: new Map(),
       closedQualifiers: new Set(),
     };
     const files = [{ path: "/agent.md", text: "---\nmodel: sol\n---\n" }];

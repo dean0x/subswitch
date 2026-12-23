@@ -27,7 +27,7 @@ const defaults = {
 };
 
 it("appends Z.ai, agy and Ollama after the existing provider order", () => {
-  assert.deepEqual(PROVIDER_IDS, ["codex", "together", "kimi", "gemini", "cursor", "zai", "agy", "ollama"]);
+  assert.deepEqual(PROVIDER_IDS, ["codex", "together", "kimi", "gemini", "cursor", "zai", "agy", "ollama", "devin"]);
 });
 
 it("uses the Cursor defaults and opts in with an empty SUBSWITCH_CONFIG block", () => {

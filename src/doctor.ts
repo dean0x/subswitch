@@ -274,6 +274,7 @@ export const PROVIDER_AUTH_INSPECTORS: {
   cursor: inspectCursor,
   zai: inspectZaiKey,
   agy: inspectAgy,
+  devin: async () => ({ kind: "not-opted-in" }),
   ollama: async (slice, io) => ({ kind: "local", check: await inspectOllama(slice, io.ollama, providerState("ollama", slice).requestable) }),
 };
 

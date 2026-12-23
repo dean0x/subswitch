@@ -292,7 +292,7 @@ it("TP-171: permits a held call and refuses a new call after the window", async 
 });
 
 for (const [cap, code] of [["maxActivePrompts", "busy"], ["maxLiveProcesses", "process_cap"], ["maxConversations", "conversation_cap"]] as const) {
-  it(`TP-68 TP-115 PROVIDER-ISOLATION: ${cap} does not block another leg`, async t => {
+  it(`PROVIDER-ISOLATION TP-68 TP-115: ${cap} does not block another leg`, async t => {
     const a = await fixture(t, "wait", { ping: 20, limits: { [cap]: 1 } });
     const abort = new AbortController();
     const pending = await a.post({ ...request(), stream: true }, model, abort.signal);

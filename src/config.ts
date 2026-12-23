@@ -564,6 +564,14 @@ const AgyProviderSchema = z.strictObject({
   toolCallWindowMs: z.number().int().positive().max(2_000).default(150),
   maxPromptBytes: z.number().int().positive().max(16 * MIB).default(4 * MIB),
   maxRunOutputTokens: z.number().int().positive().max(128_000).default(32_000),
+});
+
+const DevinProviderSchema = AgyProviderSchema.extend({
+  requestTimeoutMs: AgyProviderSchema.shape.requestTimeoutMs.default(1_800_000),
+  streamIdleTimeoutMs: z.number().int().positive().max(1_800_000).default(900_000),
+  maxRunOutputTokens: AgyProviderSchema.shape.maxRunOutputTokens.default(128_000),
+  aliases: AliasRecordSchema.default({}),
+  termsNotice: z.string().min(1).max(200).optional(),
 }).prefault({});
 
 const GeminiProviderSchema = z.strictObject({
@@ -607,8 +615,9 @@ const PROVIDER_SCHEMAS = {
   gemini: GeminiProviderSchema.prefault({}),
   cursor: CursorProviderSchema,
   zai: ZaiProviderSchema.prefault({}),
-  agy: AgyProviderSchema,
+  agy: AgyProviderSchema.prefault({}),
   ollama: OllamaProviderSchema,
+  devin: DevinProviderSchema,
 } satisfies { readonly [K in ProviderId]: z.ZodType };
 
 const ProvidersSchema = z.object(PROVIDER_SCHEMAS).prefault({});
@@ -765,6 +774,7 @@ interface ProviderConfigShape {
   readonly zai: ZaiProviderConfig;
   readonly agy: Readonly<FileConfig["providers"]["agy"]> & { readonly optedIn: boolean };
   readonly ollama: OllamaProviderConfig;
+  readonly devin: Readonly<FileConfig["providers"]["devin"]> & { readonly optedIn: boolean };
 }
 
 export type TogetherProviderConfig = Readonly<Omit<z.infer<typeof TogetherProviderSchema>, "kind">> & {
@@ -935,6 +945,7 @@ export const PROVIDER_ADMISSION = {
   zai: "opt-in",
   agy: "opt-in",
   ollama: "auto",
+  devin: "opt-in",
 } as const satisfies Record<ProviderId, "auto" | "opt-in" | "removed">;
 
 const PROVIDER_STATES = {
@@ -1056,6 +1067,12 @@ const PROVIDER_CONFIG_ACCESSORS: Readonly<Record<ProviderId, (config: Config) =>
     ...(agy.binaryPath === undefined ? {} : { binaryPath: agy.binaryPath }),
   }),
   ollama: ({ providers: { ollama } }) => ({ displayName: "Ollama", active: ollama.enabled !== false, kind: "local" }),
+  devin: ({ providers: { devin } }) => ({
+    displayName: "Devin CLI",
+    active: providerState("devin", devin).requestable,
+    kind: "acp-cli",
+    ...(devin.binaryPath === undefined ? {} : { binaryPath: devin.binaryPath }),
+  }),
 };
 
 /**
@@ -1087,6 +1104,7 @@ const collectProviderAliases = (
   zai: read("zai"),
   agy: {},
   ollama: {},
+  devin: read("devin"),
 });
 
 export const aliasesByProvider = (config: Config): AliasesByProvider =>
@@ -1326,6 +1344,7 @@ const PROVIDER_RESOLVERS: {
   zai: (file, optedIn) => ({ ...file, optedIn, aliases: {} }),
   agy: (file, optedIn) => ({ ...file, optedIn }),
   ollama: (file, optedIn) => ({ ...file, optedIn }),
+  devin: (file, optedIn) => ({ ...file, optedIn }),
 };
 
 /**
@@ -1366,6 +1385,7 @@ export const resolveConfig = (file: FileConfig, configuredProviders: ReadonlySet
     zai: PROVIDER_RESOLVERS.zai(file.providers.zai, configuredProviders.has("zai")),
     agy: PROVIDER_RESOLVERS.agy(file.providers.agy, configuredProviders.has("agy")),
     ollama: PROVIDER_RESOLVERS.ollama(file.providers.ollama, configuredProviders.has("ollama")),
+    devin: PROVIDER_RESOLVERS.devin(file.providers.devin, configuredProviders.has("devin")),
   },
   limits: {
     maxBufferedBodyBytes: file.limits.maxBufferedBodyBytes,
@@ -1500,6 +1520,7 @@ const PROJECT_WHOLE_BLOCK = {
   zai: true,
   agy: true,
   ollama: true,
+  devin: true,
 } as const satisfies { readonly [K in ProviderId]: boolean };
 
 const PROJECT_REFUSED_KEYS: readonly string[] = [

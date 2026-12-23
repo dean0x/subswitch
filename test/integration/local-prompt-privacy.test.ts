@@ -68,7 +68,7 @@ const PROVIDERS = {
   cursor: { model: "cursor:composer-2.5", kind: "program", block: () => ({}) },
   zai: { model: "zai:glm-5.4", kind: "server", block: url => ({ baseUrl: url }) },
   agy: { model: "agy:gemini-4-neon-high", kind: "program", block: () => ({}) },
-} satisfies Record<Exclude<ProviderId, "ollama">, ProviderFake>;
+} satisfies Record<Exclude<ProviderId, "ollama" | "devin">, ProviderFake>;
 const PROVIDER_FAKES: readonly (readonly [string, ProviderFake])[] = Object.entries(PROVIDERS);
 
 /** The servers that are not a provider block: the Claude Code origin and the two legs of the Codex client. */
@@ -346,7 +346,7 @@ for (const [name, way] of Object.entries<Way>(WAYS)) {
 const servedBy = (rig: Awaited<ReturnType<typeof start>>) => Object.keys(rig.received()).filter(id => !id.endsWith(" connections"));
 
 test("control: the fake of each other provider counts a request for that provider", async t => {
-  assert.deepEqual(PROVIDER_FAKES.map(([id]) => id).sort(), PROVIDER_IDS.filter(id => id !== "ollama").sort());
+  assert.deepEqual(PROVIDER_FAKES.map(([id]) => id).sort(), PROVIDER_IDS.filter(id => id !== "ollama" && id !== "devin").sort());
   const rig = await start(t, { requests: [] }, STATES.ready);
   const expected: string[] = [];
   const reaches = async (id: string | undefined, body: string, path?: string) => {
@@ -428,6 +428,9 @@ const CONFIG_KEYS: Readonly<Record<string, ModelKey | string>> = {
   "providers.cursor.aliases.{key}": { refusal: /use valid Cursor model IDs|Use ollama:<name>/,
     config: name => providerAlias("cursor", name, "composer-2.5") },
   "providers.cursor.aliases.{}": aliasTarget(name => providerAlias("cursor", "local", name)),
+  "providers.devin.aliases.{key}": "a qualified alias must pass the Devin ID grammar",
+  "providers.devin.aliases.{}": "a qualified target must pass the Devin ID grammar",
+  "providers.devin.termsNotice": "a notice identifier",
   "codexIngress.claude.aliases.{key}": aliasKey(name => claudeAlias(name, "claude-opus-5-5")),
   "codexIngress.claude.aliases.{}": aliasTarget(name => claudeAlias("local", name)),
   "routes.{}.primary.model": routeModel(model => ({ ...profiles, routes: { [ROUTE]: { ...route, primary: { ...route.primary, model } } } })),

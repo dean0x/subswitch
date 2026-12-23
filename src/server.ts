@@ -103,6 +103,7 @@ import type { HandOff, ProviderHandler } from "./provider-handler.js";
 import { createProviderLifecycle, PROVIDER_SHUTDOWN_MS, waitForProviderCloses } from "./provider-lifecycle.js";
 import type { PreparedConfigReload } from "./config-reload.js";
 import { systemClock, type RoutingClock } from "./routing/clock.js";
+import { replyDevinFailure } from "./devin-leg.js";
 import { notOptedInHandler, removedRouteHandler, replyOllamaRuleOff } from "./provider-opt-in.js";
 import { codexIngressRoute } from "./codex-ingress.js";
 import { rejectCodexUpgrade, type CodexIngressEntry } from "./openai-passthrough.js";
@@ -221,7 +222,7 @@ export interface ProviderDepsById {
 }
 
 /** Injected provider deps, by provider id. buildDeps uses the live deps for a missing entry. */
-export type ProviderDeps = { readonly [K in Exclude<ProviderId, "gemini">]?: ProviderDepsById[K] };
+export type ProviderDeps = { readonly [K in Exclude<ProviderId, "gemini" | "devin">]?: ProviderDepsById[K] };
 
 const zaiTransport = (deps: ProviderDeps | undefined) => deps?.zai?.transport === "fake" ? deps.zai.transport : "live";
 
@@ -395,7 +396,7 @@ export const liveDoctorJsonDeps = (): DoctorJsonDeps => {
   const { openStore } = liveKimiStoreDeps();
   const { probe } = createKeychainReader(loginKeychainDeps());
   return {
-    now: Date.now, platform, home: env.HOME, apiKeys,
+    now: Date.now, platform, home: env.HOME, env, apiKeys,
     ollama: liveOllamaDoctorDeps(),
     readBoundedFile: readDoctorFile,
     readKimi: async (path, signal) => {
@@ -955,6 +956,11 @@ function reuseFallback(current: HotDeps | undefined, rules: readonly PrimaryRedi
 
 const agyNotOptedIn = notOptedInHandler("agy", "agy", `Run \`${AGY_LOGIN_COMMAND}\`.`);
 
+const devinUnavailable: ProviderHandler = {
+  handleMessages: async (_req, res) => { replyDevinFailure(res, "unavailable"); return undefined; },
+  handleCountTokens: (_req, res) => replyDevinFailure(res, "unavailable"),
+};
+
 function replyOllamaError(res: ServerResponse, code: OllamaErrorCode): void {
   const failure = renderOllamaError(code, "before_headers");
   if (failure.form === "http") {
@@ -1057,6 +1063,7 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
     zai: hot.zai ?? zaiOff,
     agy: agyHandler,
     ollama: ollamaHandler,
+    devin: devinUnavailable,
   } satisfies HotDeps["providers"];
   const signedIn = (id: ProviderId): boolean => {
     const input = signInInput(destinations, id);
