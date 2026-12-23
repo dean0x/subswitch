@@ -8,6 +8,7 @@ import { noopLogger } from "../../src/logger.js";
 import type { ProviderAuth } from "../../src/provider-auth.js";
 import { providerEvents } from "../../src/provider-events.js";
 import { ok, err } from "../../src/result.js";
+import { startFakeUpstream } from "../integration/fake-upstreams.js";
 
 const NOW_MS = 1_800_000_000_000;
 
@@ -102,17 +103,17 @@ const replaceRefreshToken = (store: MemoryStore, refreshToken: string, access = 
 
 describe("CodexAuthManager", () => {
   it("The Codex sign-in renewal goes only to the sign-in address", async (t) => {
+    const other = await startFakeUpstream((_req, res) => { res.end(JSON.stringify({ access_token: accessToken(3_600_000) })); });
+    t.after(other.close);
+    const signIn = await startFakeUpstream((_req, res) => { res.writeHead(307, { location: `${other.url}/token` }).end(); });
+    t.after(signIn.close);
     const store = memoryStore(authFile(accessToken(60_000)));
-    const initial = store.content;
-    const fetchImpl = t.mock.fn<typeof fetch>(async () => { throw new TypeError("fetch failed"); });
+    const fetchImpl: typeof fetch = (_url, init) => fetch(`${signIn.url}/token`, init);
+
     const result = await manager(store, { calls: [], fetchImpl }).getCredentials();
 
-    assert.equal(fetchImpl.mock.callCount(), 1);
-    assert.equal(fetchImpl.mock.calls[0]?.arguments[0], "http://oauth.test/token");
-    assert.equal(fetchImpl.mock.calls[0]?.arguments[1]?.redirect, "error");
-    assert.equal(store.content, initial);
-    assert.equal(store.writes.length, 0);
     assert.deepEqual(result, err({ kind: "auth", message: "codex token refresh failed (token endpoint unreachable) — run `codex login`" }));
+    assert.deepEqual([signIn.requests.length, other.requests.length, store.writes.length], [1, 0, 0]);
   });
 
   it("serves a fresh token without touching the token endpoint", async () => {
