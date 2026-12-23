@@ -657,6 +657,7 @@ export const createAcpConversations = <E extends string, H = never>(
       deps.onCleanCancel?.();
       return;
     }
+    if ((turn.pendingReports?.size ?? 0) > 0) { violate(slot, undefined); return; }
     if (turn.entries.size > 0 || state.type === "answering") { stop(slot, "result_not_used"); return; }
     const reply = replyOf(state);
     if (reply === undefined) return;

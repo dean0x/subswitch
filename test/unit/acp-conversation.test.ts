@@ -200,8 +200,13 @@ for (const exit of ["cancel", "end", "failure"] as const) {
     if (exit === "failure") p.context.onFailure("process_exited");
     else if (exit === "cancel") reply.abort.abort();
     else { p.end(); await tick(); }
+    const report = { cancel: [], end: ["builtin_tool_blocked"], failure: ["process_exited"] }[exit];
+    if (exit === "end") {
+      assert.deepEqual(reply.errors, [["builtin_tool_blocked", undefined]]);
+      assert.ok(p.operations.includes("stop"));
+    }
     h.advance(2_000);
-    assert.deepEqual(h.reports, exit === "failure" ? ["process_exited"] : []);
+    assert.deepEqual(h.reports, report);
   });
 }
 
