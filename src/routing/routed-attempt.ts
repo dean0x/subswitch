@@ -303,14 +303,34 @@ export class RoutedAttempts {
       providerId: "codex",
       onReasoningItems,
     });
+    let failure: { readonly error: unknown } | undefined;
+    // An error in the pipeline drops the events that it still holds. End the source with an
+    // error event instead, so that the client gets each accepted event before the failure.
+    const untilFailure = async function* (): AsyncGenerator<SseEvent> {
+      let accepted = false;
+      try {
+        for await (const event of raw) {
+          accepted = true;
+          yield event;
+        }
+      } catch (error) {
+        if (!accepted) throw error;
+        failure = { error };
+        yield { event: "error", data: '{"type":"error"}' };
+      }
+    };
     const parser = createSseParser(4 * 1024 * 1024),
-      source = Readable.from(raw);
+      source = Readable.from(untilFailure());
     const running = pipeline(source, translator, parser).catch((e) =>
       parser.destroy(e as Error),
     );
     try {
-      for await (const event of parser as AsyncIterable<SseEvent>)
-        yield { protocol: "messages", payload: JSON.parse(event.data) as Item };
+      for await (const event of parser as AsyncIterable<SseEvent>) {
+        const payload = JSON.parse(event.data) as Item;
+        if (failure && payload["type"] === "error") break;
+        yield { protocol: "messages", payload };
+      }
+      if (failure) throw failure.error;
     } finally {
       source.destroy();
       translator.destroy();

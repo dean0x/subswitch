@@ -1079,4 +1079,33 @@ describe("quota recovery and action affinity (synthetic)", () => {
     assert.equal(attempts, 1);
     router.close();
   });
+  it("delivers text that arrives together with the failure, then stops", async () => {
+    let attempts = 0;
+    const router = new SharedRouting(full(), noopLogger, undefined, async () => {
+      attempts++;
+      return response([
+        { type: "response.created", response: { id: "x", status: "in_progress", output: [] } },
+        { type: "response.output_item.added", item: text(""), output_index: 0 },
+        { type: "response.output_text.delta", output_index: 0, delta: "first " },
+        { type: "response.output_text.delta", output_index: 0, delta: "second" },
+        { type: "error", error: { status: 429, code: "insufficient_quota" } },
+      ]);
+    });
+    const a = router.actions.create("claude-code", "thread");
+    const seen: Item[] = [];
+    await assert.rejects(
+      (async () => {
+        for await (const event of router.events(
+          { ...messagesBody, stream: true }, "claude-code", "work",
+          new AbortController().signal, router.actions.context(a.id, "claude-code"),
+        )) seen.push(event);
+      })(),
+      /quota/,
+    );
+    assert.deepEqual(seen.map(event => event.type),
+      ["message_start", "content_block_start", "content_block_delta", "content_block_delta"]);
+    assert.deepEqual(seen.slice(2).map(event => (event.delta as Item).text), ["first ", "second"]);
+    assert.equal(attempts, 1);
+    router.close();
+  });
 });
