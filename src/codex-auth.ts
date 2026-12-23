@@ -392,6 +392,7 @@ export class CodexAuthManager implements ProviderAuth<"codex"> {
     try {
       response = await this.fetchImpl(this.oauthTokenUrl, {
         method: "POST",
+        redirect: "error",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           client_id: CODEX_OAUTH_CLIENT_ID,

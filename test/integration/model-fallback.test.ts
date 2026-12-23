@@ -101,6 +101,13 @@ it("serves a rejected origin 429 through the canonical fallback and logs only ro
   ]);
 });
 
+it("sends a picture from an earlier Claude turn to the fallback", async (t) => {
+  const rig = await fixture(t);
+  const picture = { type: "image", source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgoAAAAN" } };
+  await rig.post(requestBody([{ role: "user", content: [picture] }, { role: "assistant", content: "Seen" }, ...firstTurn]));
+  assert.match(rig.codexUpstream.requests[0]?.body.toString() ?? "", /"image_url":"data:image\/png;base64,iVBORw0KGgoAAAAN"/);
+});
+
 for (const { name, triggers, suffix } of [
   { name: "non-default", triggers: ["limit", "server_error"], suffix: " triggers=limit,server_error" },
   { name: "default", triggers: ["limit"], suffix: "" },

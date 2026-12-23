@@ -32,7 +32,7 @@ it("checks the Messages entry limit before it sends to Together", async (t) => {
   assert.equal(fetchImpl.mock.callCount(), 0);
 });
 
-it("uses the safe label in Together provider logs when set", async () => {
+it("logs each Together request warning once and uses the safe label when set", async () => {
   const config = loadConfig({ configPath: "inline-log-label.json", readFile: () => "{}" });
   assert.ok(config.ok);
   const logLabel = "entry=3";
@@ -48,15 +48,22 @@ it("uses the safe label in Together provider logs when set", async () => {
   });
   const canonical = "fixture/private-alias";
   const model = `together:${canonical}`;
-  const body = { model, max_tokens: 64, messages: [{ role: "user", content: "hi" }] };
+  const image = { type: "image", source: { type: "base64", media_type: "image/png", data: "pictureDataMark1" } };
+  const document = { type: "document" };
+  const result = { type: "tool_result", tool_use_id: "call_a", content: [image, image, document, document] };
+  const body = { model, max_tokens: 64, messages: [{ role: "user", content: [result] }] };
   for (const options of [undefined, { logLabel }]) {
     const req = new IncomingMessage(new Socket());
     await handler.handleMessages(req, new ServerResponse(req), Buffer.alloc(0), body, canonical, options);
   }
 
   assert.deepEqual(logs, [
+    `level=warn event=together_translate_warning model=${model} errorCode=image_dropped`,
+    `level=warn event=together_translate_warning model=${model} errorCode=unsupported_block_dropped`,
     `level=warn event=output_cap_clamped model=${model} requestedTokens=64 appliedTokens=32`,
     `level=warn event=together_upstream_error model=${model} status=502`,
+    'level=warn event=together_translate_warning model="entry=3" errorCode=image_dropped',
+    'level=warn event=together_translate_warning model="entry=3" errorCode=unsupported_block_dropped',
     'level=warn event=output_cap_clamped model="entry=3" requestedTokens=64 appliedTokens=32',
     'level=warn event=together_upstream_error model="entry=3" status=502',
   ]);
