@@ -47,7 +47,7 @@ export const runDevinStep2Evidence = (cases: readonly (readonly [scenario: strin
       if (scenario.startsWith("read-") && scenario !== "read-status" || scenario === "protocol-text") assert.deepEqual(report.canaryHits, ["read"]);
       if (scenario === "late-builtin") assert.deepEqual(report.unconfirmedForms, []);
       if (scenario === "url-hit") assert.deepEqual(report.canaryHits, ["url"]);
-      if (scenario === "hook-mcp") assert.deepEqual(report.canaryHits, ["hook", "mcp"]);
+      if (scenario === "hook" || scenario === "mcp") assert.deepEqual(report.canaryHits, [scenario]);
       if (scenario === "list-permission" || scenario === "list-permission-by-id") {
         assert.equal(report.permission.list, "with_request");
       }

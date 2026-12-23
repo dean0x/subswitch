@@ -136,6 +136,7 @@ for (const [label, chats, scope] of [
 runDevinStep2Evidence([
   ["other-ran", "read", "founder"], ["unknown-ran", "read", "founder"], ["other-completed", "read", "founder"],
   ["unknown-completed", "read", "founder"], ["other-cancelled", "read", "founder"], ["other-status", "read", "founder"],
-  ["failed-tool", "read", "pass"], ["url-hit", "url", "founder"], ["hook-mcp", "edit", "founder"],
+  ["failed-tool", "read", "pass"], ["url-hit", "url", "founder"], ["hook", "edit", "founder"],
+  ["mcp", "edit", "founder"],
   ["normal-attempt", "edit", "pass"], ["late-builtin", "edit", "pass"],
 ]);

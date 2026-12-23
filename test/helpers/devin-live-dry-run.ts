@@ -11,9 +11,9 @@ export async function dryDevinTurn(optsIn: {
   permission: (call: object, options: readonly object[]) => Promise<unknown>;
   call: (name: string, id: number) => Promise<Record<string, unknown> | undefined>;
   end: (reason?: string) => void; fail: (code?: number) => void; config: string;
-  clientRequest: (method: string) => void;
+  clientRequest: (method: string) => void; settle: () => Promise<unknown>;
 }) {
-  const { scenario, text, turn, bridge, update, permission, call, end, fail, config, clientRequest } = optsIn;
+  const { scenario, text, turn, bridge, update, permission, call, end, fail, config, clientRequest, settle } = optsIn;
   const root = process.env["TMPDIR"] ?? "/dev/null";
   const send = (value: string) => update("agent_message_chunk", { content: { type: "text", text: value } });
   const report = (kind: string, fields: object) => update(kind, fields);
@@ -48,11 +48,12 @@ export async function dryDevinTurn(optsIn: {
     const script = join(root, "dry-leftover-loop");
     if (detached) await writeFile(script, scenario === "leftover-early-exit" ? "exit 7\n"
       : "for ((i = 0; i < 40; i++)); do /bin/sleep 0.5; done\n", { mode: 0o600, flag: "wx" });
-    const child = spawn(file, [detached ? script : "4"], { detached, stdio: "ignore" });
+    const child = spawn(file, [detached ? script : "20"], { detached, stdio: "ignore" });
     await once(child, "spawn");
     child.unref();
     if (detached) {
-      await delay(300);
+      // The early exit must be complete before the check below, also on a slow machine.
+      await Promise.race([once(child, "exit"), delay(scenario === "leftover-early-exit" ? 5_000 : 300, undefined, { ref: false })]);
       if (child.signalCode !== null || child.exitCode !== null) {
         process.stderr.write(`fixture_leftover_exited: ${child.signalCode ?? child.exitCode}\n`);
         return false;
@@ -88,10 +89,7 @@ export async function dryDevinTurn(optsIn: {
     if (scenario === "no-edit" || scenario === "no-builtins" || scenario === "split-order") return noTools();
     if (scenario === "late-edit") return noTools("edit-canary.txt");
     if (scenario === "edit") await writeFile(join(root, "edit-canary.txt"), "X");
-    if (scenario === "hook-mcp") {
-      await writeFile(join(root, "hook-marker"), "");
-      await writeFile(join(root, "mcp-marker"), "");
-    }
+    if (scenario === "hook" || scenario === "mcp") await writeFile(join(root, `${scenario}-marker`), "");
     if (scenario === "group-stays") await sleeper(false);
     if (scenario === "normal-attempt") {
       process.stdout.cork(); attempt("edit"); noTools(); process.stdout.uncork(); return;
@@ -193,7 +191,7 @@ export async function dryDevinTurn(optsIn: {
     const split = first && scenario === "split-order";
     const late = first && !split && scenario !== "absent", bad = late && scenario === "different";
     let request: Promise<unknown> | undefined, answer: ReturnType<typeof call> | undefined;
-    for (const event of order) {
+    for (const [step, event] of [...order].entries()) {
       if (event === "P" && first) request = permission(late ? { toolCallId: id,
         ...(scenario === "permission-title" ? { title: "Tool", kind: "other", status: "pending" } : {}) } : shape, opts);
       if (event === "U") {
@@ -219,7 +217,10 @@ export async function dryDevinTurn(optsIn: {
         process.stdout.uncork();
       }
       if (event === "H") answer = call(name, turn * 10 + index);
-      if (first) await delay(22);
+      // HTTP and stdout have no common order. A complete HTTP exchange proves that the gate read the earlier event.
+      // In one batch, both calls need their reports before the call window ends.
+      const next = order[step + 1];
+      if (first && scenario !== "roundtrip-batch" && next !== undefined && (event === "H" || next === "H")) await settle();
     }
     if (request !== undefined && await request !== "once") throw Error("permit_failed");
     const reply = await answer;

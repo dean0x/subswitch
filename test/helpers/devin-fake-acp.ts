@@ -175,6 +175,7 @@ async function runFake(name: string, args: string[]) {
             choose = resolve;
             json({ jsonrpc: "2.0", id: `permit-${++permission}`, method: "session/request_permission", params: { sessionId: account, toolCall, options } });
           }), call: async (tool, id) => object(object(await (await post("tools/call", id, { name: tool, arguments: {} }, headers)).json())?.result),
+          settle: async () => (await post("server/discover", 0, {}, headers)).text(),
           clientRequest: method => json({ jsonrpc: "2.0", method, id: "fixture-request", params: { sessionId: account } }),
           end: (stopReason = "end_turn") => respond({ stopReason }), fail: (code = -32_001) => peerFault(code, code === -32_001 ? "deadline_exceeded" : undefined) });
         return;
@@ -363,9 +364,11 @@ async function runFake(name: string, args: string[]) {
       await chmod(file, 0o600);
       await writeFile(file, "{}");
     }
+    process.stdout.cork();
     respond({ sessionId: account, modes: { currentModeId: mode, availableModes: modeIds
       .map(id => ({ id, name: account })) }, configOptions, _meta: privateText });
     update("usage_update");
+    process.stdout.uncork();
   }
 }
 
