@@ -78,6 +78,7 @@ Subswitch accepts these folders in `/opt/homebrew` and `/usr/local`, only for th
 | Node, for the `agy` route | `Cellar` |
 | Subswitch itself, for the `agy` route | `lib` |
 | Ollama, when Subswitch starts it | `bin` for the link, and `Cellar` for the program |
+| Devin CLI | `bin` for the link, and `Caskroom/devin-cli` for the programs |
 
 Another admin user of the same Mac can replace these programs. They run with your account.
 If you do not trust each admin user of the Mac, do not use these programs from Homebrew.
@@ -312,3 +313,33 @@ from sending files that your account can read.
 The CLI can keep chat data under the Cursor home. The `agent mcp enable` approval stays
 under your home, outside the workspace config. SubSwitch cannot remove either.
 See [Cursor data and local access](README.md#cursor-data-and-local-access).
+
+## Devin CLI sign-in
+
+Use the default user config or a user config outside a repository.
+`XDG_CONFIG_HOME` selects the user config folder. `SUBSWITCH_CONFIG` selects a file.
+A project config or a file named `subswitch.config.json` cannot set `providers.devin`.
+No environment variable sets a Devin provider key directly. See [Devin setup and terms](README.md#devin-per-conversation-route).
+
+**Local controls.** The CLI uses a private home and config, a read-only workspace, and its usual data folder for sign-in.
+The relay disables imports from other tools, including Claude Code. The start checks saw no imported hook or MCP server.
+On the ACP command, `--config` selects the private config file and `--sandbox` applies to shell commands.
+The start checks accepted each flag alone and both flags together.
+The CLI adds a numeric `version` key when it rewrites the private config. The relay refuses any other change to the config values.
+The relay checks these values before prompts and tool answers. It also refuses an MCP config with a server.
+
+The private config disables Devin's built-in tools and permits only the two host list tools without a permission request.
+The relay grants one-time permission only for a verified tool from the current request. It refuses client file and terminal requests.
+The relay checks the session mode before the first prompt and on mode updates. It stops if the mode is not the expected mode.
+The watch can see a call after it runs. A stop does not prove that the tool did not run.
+A new Devin CLI version can change a control before Subswitch tests it.
+Another admin user of the same Mac can replace the Devin CLI from Homebrew.
+
+**Local files.** Devin puts its session store at `sessions/cli/` in the private folder.
+It downloads a search tool and model, feature, team, and user data into the private home for each new conversation folder.
+See [start time and download size](README.md#devin-models-and-message-limits).
+On a normal end, the relay removes the private folder after the process group stops.
+Files outside the private folder can stay on disk. The real Devin data folder was not checked for new files.
+After a crash, the folder with the conversation text can stay until the first Devin message on the same port.
+The relay removes a stale folder only after it confirms the process group is gone.
+A folder with no started process can stay until you remove it.

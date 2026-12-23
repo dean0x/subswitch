@@ -1,7 +1,16 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { it } from "node:test";
-import { FileConfigSchema } from "../../src/config.js";
+import { DEFAULT_ACP_HOLD_MS, FileConfigSchema, providerState } from "../../src/config.js";
+import { DEVIN_MIN_VERSION } from "../../src/devin-contract.js";
+import { DEVIN_ERRORS } from "../../src/devin-errors.js";
+import { runDevinLogin } from "../../src/devin-login.js";
+import { DEVIN_FAMILIES, DEVIN_MODEL_QUALIFIER } from "../../src/devin-models.js";
+import { makeRealFsDeps } from "../../src/init.js";
+import { ACCEPT_TERMS } from "../../src/login-config.js";
+import { PROVIDER_IDS } from "../../src/models.js";
+import { cliChildFolders } from "../helpers/cli-child.js";
 
 const readme = readFileSync(new URL("../../README.md", import.meta.url), "utf8");
 const section = (heading: string): string => {
@@ -165,6 +174,74 @@ it("keeps the agy control matrix and release notice explicit about the live chec
   const added = changelogCategory(unreleased, "Added");
   assert.match(added, /`agy:` per-turn routes for Claude Code/);
   assert.match(added, /The `agy` live check ran three times and has not passed as a whole yet\./);
+});
+
+const devinHeading = "## Devin (per-conversation route)";
+const devinTerms = "### Devin terms and data";
+const devinLimits = "### Devin models and message limits";
+const devinControls = "### Devin tool controls and live status";
+const devinConfig = "### Devin config keys and limits";
+const policy = readFileSync(new URL("../../SECURITY.md", import.meta.url), "utf8")
+  .split("\n## Devin CLI sign-in\n")[1]?.split("\n## ", 1)[0]?.replace(/\s+/g, " ") ?? "";
+const homebrewEffect = "Another admin user of the same Mac can replace the Devin CLI from Homebrew.";
+
+it("TP-82 states how to turn Devin on and off and which CLI to install", () => {
+  assert.equal(providerState("devin", { optedIn: false }).requestable, false);
+  assertClaims(devinHeading, ["The route is off by default.", `subswitch login devin [${ACCEPT_TERMS}]`,
+    "`devin auth login`", "does not check the Devin sign-in", `Devin CLI ${DEVIN_MIN_VERSION.join(".")} or later`,
+    "`providers.devin.enabled` to `true`", "`subswitch doctor` and the relay log show a terms reminder", homebrewEffect]);
+  assertClaims(devinControls, ["remove `providers.devin` or set its `enabled` field to `false`"]);
+  const order = section("### `subswitch doctor --json`").match(/The rows are in this order: (.+?`\))\./)?.[1] ?? "";
+  assert.deepEqual([...order.matchAll(/`([^`]+)`/g)].map(([, id]) => id), [...PROVIDER_IDS]);
+});
+
+it("TP-148 and TP-180 keep the README in sync with the login notice", async t => {
+  const { home, configFile } = await cliChildFolders();
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const lines: string[] = [];
+  const unexpected = () => assert.fail("The notice must not need a terminal or start Devin");
+  const result = await runDevinLogin(new Set(), {
+    platform: process.platform, cwd: home, env: { SUBSWITCH_CONFIG: configFile }, isTTY: false,
+    fs: makeRealFsDeps({ privateTarget: true }), validateConfig: () => true, serviceConfigPath: () => undefined,
+    prompts: unexpected, store: unexpected, readBack: unexpected, checkAgyVersion: unexpected,
+    write: line => lines.push(line), devin: { stateDir: home, runner: unexpected },
+  });
+  assert.equal(result, 1);
+  const notice = lines[0]?.split("\n") ?? [];
+  assert.ok(notice.length >= 13, "Login must print the complete terms notice before it asks for consent");
+  for (const line of notice) {
+    if (line.startsWith("A new Devin CLI version")) assert.ok(policy.includes(line), `SECURITY: missing ${line}`);
+    else if (line.startsWith("All tool results") || line.startsWith("One message") || line.startsWith("These two times")) {
+      assertClaims(devinLimits, [line]);
+    } else assertClaims(devinTerms, [line]);
+  }
+  assertClaims(devinTerms, ["2026-11-16", "2026-06-30", '7.2', '"at any time without notice"']);
+});
+
+it("TP-82 and TP-180 state Devin model checks, late results, and configurable limits", () => {
+  const defaults = FileConfigSchema.shape.providers.unwrap().shape.devin.parse({});
+  assert.equal(defaults.holdTimeoutMs, DEFAULT_ACP_HOLD_MS);
+  assertClaims(devinLimits, [
+    ...DEVIN_FAMILIES.map(({ id }) => `\`${DEVIN_MODEL_QUALIFIER}${id}\``),
+    "`subswitch models` does not know which models the account offers.",
+    "The refusal fallback model is not known.",
+    `${defaults.streamIdleTimeoutMs / 60_000} minutes without a Devin update`, DEVIN_ERRORS.result_not_used.text,
+  ]);
+  for (const [key, value] of Object.entries(defaults)) {
+    if (typeof value === "number") assertClaims(devinConfig, [`| \`providers.devin.${key}\` | \`${value}\` |`]);
+  }
+  assertClaims(devinControls, ["The live check has not run", `The start checks passed on CLI ${DEVIN_FAMILIES[0].cliVersion}`,
+    "No real prompt ran, and no model call ran.", "A tool round trip with the real Devin CLI is not proved."]);
+});
+
+it("TP-99, TP-100 and TP-152 state the accepted flags and residual local effects", () => {
+  for (const claim of [
+    "`--config` selects the private config file", "`--sandbox` applies to shell commands", homebrewEffect,
+    "The watch can see a call after it runs.", "Files outside the private folder can stay on disk.",
+    "After a crash, the folder with the conversation text can stay until the first Devin message on the same port.",
+    "A folder with no started process can stay until you remove it.",
+    "`sessions/cli/` in the private folder", "The real Devin data folder was not checked for new files.",
+  ]) assert.ok(policy.includes(claim), `SECURITY: missing ${claim}`);
 });
 
 it("states the next-request sign-in rule", () => {

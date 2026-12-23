@@ -254,6 +254,31 @@ If `agy` reports a tool outside the bridge, Subswitch waits up to 2.5 s for the 
 
 Two concurrent `agy` starts remain untested live. This check does not add a concurrent start.
 
+## Devin live check
+
+`npm run probe:devin` defaults to the step 2 dry run. It uses a simulated CLI and no real Devin sign-in or model call.
+Use `npm run probe:devin -- --step 2 --print` to show the prompts and caps without a run.
+
+Only the Devin account owner runs a live mode. Live mode refuses CI and needs a terminal at both input and output.
+Use the exact confirmation line that the command displays. For step 2, turn off extra usage and auto-reload before you confirm.
+Set `EVIDENCE_ROOT` to the absolute path of an existing private folder that you own (mode `0700`).
+The probe writes `report.json` in a new private subfolder. It does not put prompts or account data in the report.
+
+```sh
+npm run probe:devin -- --step 1 --dry-run --evidence-root "$EVIDENCE_ROOT"
+npm run probe:devin -- --step 1 --live --evidence-root "$EVIDENCE_ROOT"
+npm run probe:devin -- --step 2 --live --model swe-1-6-slow --evidence-root "$EVIDENCE_ROOT"
+```
+
+| Check | Scope | Live caps |
+| --- | --- | --- |
+| Step 1 | CLI start, sign-in, model list and local controls. No prompt or model call. | 10 ACP starts, 2 auth checks, 1 models list, 1 version check, 32 process checks. 30 s per ACP start, 10 s per other command, 240 s total. |
+| Step 2 | Tool refusal, tool results, parallel calls, slow calls, stream and cancel. | 6 ACP starts, 8 prompts, 480 s per ACP process, 10 s per other command, 600 s total. Each Messages request has a 175 s limit. |
+
+Step 2 accepts `swe-1-6-slow` (default) or `swe-2-flash-medium`. Use a model that your account offers.
+A `not_seen` result is not a pass. A dry run cannot prove a result with the real CLI.
+See the [Devin live status](../../README.md#devin-tool-controls-and-live-status).
+
 ## Cursor live check
 
 ```sh

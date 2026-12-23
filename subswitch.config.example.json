@@ -74,6 +74,22 @@
       "maxConversations": 32,
       "conversationIdleMs": 14400000,
       "maxConcurrentRuns": 4
+    },
+    "devin": {
+      "enabled": false,
+      "aliases": {},
+      "startTimeoutMs": 30000,
+      "requestTimeoutMs": 1800000,
+      "streamIdleTimeoutMs": 900000,
+      "holdTimeoutMs": 150000,
+      "conversationIdleMs": 900000,
+      "maxLiveProcesses": 4,
+      "maxActivePrompts": 4,
+      "maxConversations": 32,
+      "maxHeldCalls": 16,
+      "toolCallWindowMs": 150,
+      "maxPromptBytes": 4194304,
+      "maxRunOutputTokens": 128000
     }
   },
   "modelRedirects": {
