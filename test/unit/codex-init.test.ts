@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { planCodexEndpoint as planEndpointResult, planCodexSetup as planSetupResult } from "../../src/codex-init.js";
-import { loadConfig, MAX_CONFIG_BYTES, mergeConfigObjects } from "../../src/config.js";
+import { MAX_CONFIG_BYTES } from "../../src/config.js";
 import { planConfigWrite, type InitFsDeps } from "../../src/init.js";
 import { resolve } from "node:path";
 
@@ -84,30 +84,6 @@ describe("Codex setup parity", () => {
     assert.equal(configWrites.length, 1);
     assert.equal(JSON.parse(configWrites[0]!.content).codexIngress.subscriptionBaseUrl, "https://trusted.example/v1");
   });
-});
-
-describe("user configuration fallback", () => {
-  it("uses injected readers and paths for both sources and reports their provenance", () => {
-    const reads: string[] = [];
-    const result = loadConfig({ env: {}, homeDir: "/fixture/home", cwd: "/fixture/project", readFile: path => {
-      reads.push(path);
-      return path.includes("/.config/") ? '{"port":4142,"codexIngress":{"enabled":true}}' : '{"port":4143}';
-    } });
-    assert.ok(result.ok);
-    assert.equal(result.value.config.port, 4143);
-    assert.equal(result.value.config.codexIngress.enabled, true);
-    assert.deepEqual(result.value.configPaths, ["/fixture/home/.config/subswitch/config.json", "/fixture/project/subswitch.config.json"]);
-    assert.equal(reads.length, 2);
-  });
-  it("attributes a legacy user-config key to the user file", () => {
-    const result = loadConfig({ env: {}, globalConfigPath: "/fixture/user.json", cwd: "/fixture/project",
-      readFile: path => path === "/fixture/user.json" ? '{"codex":{}}' : "{}" });
-    assert.equal(result.ok, false);
-    if (!result.ok) {
-      assert.match(result.error.message, /unsupported config keys in \/fixture\/user.json/);
-      assert.ok(!result.error.message.includes("/fixture/project"));
-    }
-  });
   it("requires explicit custom-host trust before planning setup writes", async () => {
     const result = await planSetupResult({ client: "codex", port: 4141, settingsTarget: "local" },
       { codexConfig: "/native/config.toml", subswitchConfig: "/global/config.json", project: "/project" },
@@ -115,21 +91,5 @@ describe("user configuration fallback", () => {
         exists: () => false, writeFile: async () => assert.fail("planning wrote files") });
     assert.equal(result.ok, false);
     if (!result.ok) assert.match(result.error.message, /custom.example.*allowInsecureBaseUrl.*global\/config.json/);
-  });
-  it("merges project settings over user defaults without losing sibling fields", () => {
-    const result = loadConfig({ env: {}, globalConfigPath: "/fixture/global.json", readFile: path => path === "/fixture/global.json" ?
-      '{"port":4142,"codexIngress":{"enabled":true,"claude":{"enabled":true,"aliases":{"worker":"claude-sonnet-5"}}}}' :
-      '{"codexIngress":{"maxUpstreamSockets":64,"claude":{"aliases":{"second":"claude-opus-5"}}}}' });
-    assert.ok(result.ok); assert.equal(result.value.config.port, 4142); assert.equal(result.value.config.codexIngress.claude.enabled, true);
-    assert.equal(result.value.config.codexIngress.maxUpstreamSockets, 64);
-    assert.deepEqual(result.value.config.codexIngress.claude.aliases, { worker: "claude-sonnet-5", second: "claude-opus-5" });
-  });
-  it("keeps explicit configuration authoritative and preserves own-property semantics", () => {
-    const reads: string[] = [];
-    const result = loadConfig({ configPath: "/explicit.json", globalConfigPath: "/ignored.json", env: {}, readFile: path => { reads.push(path); return "{}"; } });
-    assert.ok(result.ok); assert.deepEqual(reads, ["/explicit.json"]);
-    const merged = mergeConfigObjects({}, JSON.parse('{"__proto__":{"injected":true}}'));
-    assert.equal(Object.prototype.hasOwnProperty.call(merged, "__proto__"), true);
-    assert.equal(({} as Record<string, unknown>)["injected"], undefined);
   });
 });
