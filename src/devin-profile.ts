@@ -88,7 +88,7 @@ const isNewText = (text: string): boolean => {
   const value = text.trim();
   if (value.length === 0) return false;
   return !value.startsWith(reminderStart) || !value.endsWith(reminderEnd)
-    || value.indexOf(reminderEnd) !== value.length - reminderEnd.length || value.indexOf(reminderStart, reminderStart.length) !== -1;
+    || value.indexOf(reminderEnd) < value.length - reminderEnd.length || value.indexOf(reminderStart, reminderStart.length) !== -1;
 };
 const lostResults: Policy["lostResults"] = ({ suffix, matchedHeld, hasForeign }) =>
   !matchedHeld && !hasForeign && suffix.some(message => message.role === "user" && blocksOf(message).some(block =>

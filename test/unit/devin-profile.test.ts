@@ -552,6 +552,8 @@ for (const [label, form, restart] of [
   ["only a complete reminder", [...forms.after409.lateOnly, { role: "user", content: "<system-reminder>\nnotice\n</system-reminder>\n" }], false],
   ["a partial reminder", [...forms.after409.lateOnly, { role: "user", content: "<system-reminder>" }], true],
   ["text after a reminder", [...forms.after409.lateOnly, { role: "user", content: "<system-reminder>notice</system-reminder>next" }], true],
+  ["two reminder end markers", [...forms.after409.lateOnly, { role: "user",
+    content: "<system-reminder>notice</system-reminder>next</system-reminder>" }], true],
   ["text between two reminders", [...forms.after409.lateOnly, { role: "user",
     content: "<system-reminder>one</system-reminder>next<system-reminder>two</system-reminder>" }], true],
 ] as const) {
