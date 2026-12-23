@@ -117,7 +117,7 @@ interface FamilyProviders {
 /** Result of buildRoutingTable — table plus diagnostic lists. */
 export interface RoutingTableBuild {
   readonly table: RoutingTable;
-  /** Aliases with a reserved key or target, a foreign closed prefix, or an unlisted Together target. */
+  /** Aliases with a reserved key or target, a `devin:` or foreign closed prefix, or an unlisted Together target. */
   readonly rejectedAliases: readonly { readonly alias: string; readonly target: string }[];
   readonly shadowedAliases: readonly AliasShadow[];
   /**
@@ -563,7 +563,7 @@ const collectAliasDeclarations = (
       // A target also creates a routable name and can cover a direct row in the text report.
       const reserved = [alias, target].some(name => {
         const qualifier = closedQualifierIn(closedQualifiers, name);
-        return isReservedAnthropicName(name) || (qualifier !== undefined && qualifier !== provider);
+        return isReservedAnthropicName(name) || name.startsWith(DEVIN_MODEL_QUALIFIER) || (qualifier !== undefined && qualifier !== provider);
       });
       if (!reserved) {
         if (bound.has(alias)) continue; // first provider wins on duplicate keys

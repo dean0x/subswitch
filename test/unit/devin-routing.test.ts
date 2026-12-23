@@ -7,7 +7,7 @@ import { checkDevinConfigSource } from "../../src/devin-config-source.js";
 import { DEVIN_ERRORS } from "../../src/devin-errors.js";
 import { formatServeProviderBanner } from "../../src/cli-report.js";
 import { aliasesByProvider, loadConfig } from "../../src/config.js";
-import { buildRoutingTable, invalidQualifiedModelError, MODEL_REGISTRY, resolveModel } from "../../src/models.js";
+import { buildAliasRows, buildRoutingTable, invalidQualifiedModelError, MODEL_REGISTRY, resolveModel } from "../../src/models.js";
 
 import { cliChildFolders, readExecLog, runCliChild } from "../helpers/cli-child.js";
 import { startRelayChild } from "../helpers/relay-child.js";
@@ -35,6 +35,19 @@ it("TP-39 TP-121 keeps bare names reserved and resolves qualified aliases in one
   for (const name of ["opus", "sonnet", "haiku", "fast"]) assert.deepEqual(resolveModel(table, name), { kind: "unresolved" });
   assert.deepEqual(resolveModel(table, "devin:fast"), { kind: "resolved", target: { id: "other", provider: "devin" } });
 });
+
+for (const [alias, target] of [["devin:fast", "gpt-5.6-sol"], ["fast", "devin:swe-2"]] as const) {
+  it(`warns about the Codex alias ${alias} → ${target}`, () => {
+    const loaded = loadConfig({ env: {}, globalConfigPath: false, readFile: () => "{}" });
+    assert.ok(loaded.ok);
+    const aliases = { ...aliasesByProvider(loaded.value.config), codex: { [alias]: target } };
+    const { table, rejectedAliases } = buildRoutingTable(MODEL_REGISTRY, aliases);
+    assert.deepEqual(rejectedAliases, [{ alias, target }]);
+    assert.ok(buildAliasRows(MODEL_REGISTRY, aliases).every(row => row.alias !== alias && row.canonical !== target));
+    assert.deepEqual(resolveModel(table, "devin:fast"), { kind: "resolved", target: { id: "fast", provider: "devin" } });
+    assert.deepEqual(resolveModel(table, "fast"), { kind: "unresolved" });
+  });
+}
 
 for (const [alias, target] of [["opus", "swe"], ["fast", "haiku"], ["bad/id", "swe"], ["fast", "codex:swe"]] as const) {
   it(`TP-39 TP-122 reports invalid alias ${alias} → ${target}`, () => {
