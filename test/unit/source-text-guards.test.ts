@@ -943,8 +943,10 @@ it("the package smoke script isolates both serve calls and checks normal exit", 
     .filter((line) => line.endsWith("node_modules/.bin/subswitch serve &"));
   assert.equal(serves.length, 2);
   for (const line of serves) {
-    assert.match(line, /(?:^| )HOME="\$\{TMPDIR_INSTALL\}(?:\/[^" ]+)?" /);
+    assert.match(line, /(?:^| )CODEX_HOME="\$\{TMPDIR_INSTALL\}\/[^" ]+" /);
+    assert.match(line, /(?:^| )HOME="\$\{TMPDIR_INSTALL\}\/[^" ]+" /);
     assert.match(line, /(?:^| )XDG_CACHE_HOME="\$\{TMPDIR_INSTALL\}\/[^" ]+" /);
+    assert.match(line, /(?:^| )SUBSWITCH_CONFIG="\$\{TMPDIR_INSTALL\}\/[^" ]+" /);
   }
   assert.match(script, /^set -euo pipefail$/m);
   assert.match(script, /^kill "\$\{SERVE_PID\}"\nwait "\$\{SERVE_PID\}"$/m);

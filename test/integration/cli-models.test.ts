@@ -170,12 +170,19 @@ describe("CLI models --schema-version 4 (picker catalog)", { concurrency: 3 }, (
     }
   });
 
-  for (const args of [[], ["--json", "--client", "codex"], ["--json", "--client", "all"]]) {
-    it(`TP-53 rejects schema 4 with ${args.join(" ") || "no JSON flag"}`, async () => {
-      const result = await runCli(["models", "--schema-version", "4", ...args]);
+  it("rejects schema 4 without the JSON flag", async () => {
+    const result = await runCli(["models", "--schema-version", "4"]);
+    assert.equal(result.exitCode, 1);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, /schema-version 4 requires models --json --schema-version 4 with client claude-code/);
+  });
+
+  for (const client of ["codex", "all"]) {
+    it(`rejects the removed ${client} client for schema 4`, async () => {
+      const result = await runCli(["models", "--schema-version", "4", "--json", "--client", client]);
       assert.equal(result.exitCode, 1);
       assert.equal(result.stdout, "");
-      assert.match(result.stderr, /schema-version 4 requires models --json --schema-version 4 with client claude-code/);
+      assert.equal(result.stderr, "subswitch: Subswitch no longer gives Claude models to the Codex CLI. Use --client claude-code, or omit --client.\n");
     });
   }
 });
@@ -221,21 +228,6 @@ describe("CLI models --json", { concurrency: 3 }, () => {
     }
     assert.deepEqual(Object.keys(rows.find(row => row["id"] === "gpt-6.3-astra") ?? {}).sort(),
       [...required, ...optional].sort());
-  });
-
-  it("TP-50 keeps schema 2 and puts the same Claude Code contract in the all-client wrapper", async () => {
-    const direct = await runCli(["models", "--json"]);
-    const all = await runCli(["models", "--json", "--client", "all"]);
-    const codex = await runCli(["models", "--json", "--client", "codex"]);
-    assert.equal(all.exitCode, 0);
-    const codexJson = z.record(z.string(), z.unknown()).parse(JSON.parse(codex.stdout));
-    assert.equal(codexJson["schemaVersion"], 2);
-    assert.deepEqual(Object.keys(codexJson).sort(), ["client", "enabled", "fallbackProvider", "kind", "models", "schemaVersion", "subswitchVersion"]);
-    const rows = z.array(z.record(z.string(), z.unknown())).nonempty().parse(codexJson["models"]);
-    for (const row of rows) assert.deepEqual(Object.keys(row).sort(), ["aliases", "id", "provider", "registered"]);
-    assert.deepEqual(JSON.parse(all.stdout), {
-      kind: "models", schemaVersion: 2, client: "all", clients: { "claude-code": JSON.parse(direct.stdout), codex: codexJson },
-    });
   });
 
   // A18: models array is present and non-empty

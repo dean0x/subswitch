@@ -447,7 +447,6 @@ const LABEL_WIDTH = 22;
 
 /** Format one doctor output row with a consistent label column width. */
 const row = (label: string, value: string): string => `  ${label} `.padEnd(LABEL_WIDTH) + value;
-export { row as doctorRow };
 
 const ollamaReasons = {
   model_pending: "pending", no_tools: "no tool support", context_too_short: "context too short",

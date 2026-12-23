@@ -1,14 +1,10 @@
 import { spawn } from "node:child_process";
-import { basename } from "node:path";
 import { randomUUID } from "node:crypto";
 import { buildDeps, createProxyServer, listenServer } from "./server.js";
 import type { Config } from "./config.js";
 import { KEY_PROVIDER_IDS, PROVIDER_KEY_SPECS } from "./api-key-specs.js";
 import { readActionControl } from "./routing/action-control.js";
-import {
-  RoutingError,
-  type OriginatingClient,
-} from "./routing/routing-types.js";
+import { RoutingError } from "./routing/routing-types.js";
 
 const providerKeyEnvNames = new Set(KEY_PROVIDER_IDS.map(id => PROVIDER_KEY_SPECS[id].envName.toUpperCase()));
 
@@ -26,7 +22,7 @@ export function childEnvWithoutTogetherKey(
 /** One process group is one explicit action; interactive prompts share that action. */
 export async function runAction(
   config: Config,
-  client: OriginatingClient,
+  client: "claude-code",
   native: string[],
   conversationId: string = randomUUID(),
   options: {
@@ -121,16 +117,9 @@ export async function runAction(
     }
     const base = `http://127.0.0.1:${port}${action.ingressPrefix}`;
     const env = childEnvWithoutTogetherKey(process.env);
-    const args = native.slice(1);
-    if (client === "claude-code") env["ANTHROPIC_BASE_URL"] = base;
-    else {
-      const codexBase = `${base}/codex/backend-api/codex`;
-      env["OPENAI_BASE_URL"] = codexBase;
-      if (/^codex(?:\.exe)?$/.test(basename(native[0])))
-        args.unshift("-c", `openai_base_url=${JSON.stringify(codexBase)}`);
-    }
+    env["ANTHROPIC_BASE_URL"] = base;
     const group = process.platform !== "win32";
-    const child = spawn(native[0], args, {
+    const child = spawn(native[0], native.slice(1), {
       env,
       stdio: "inherit",
       detached: group,
