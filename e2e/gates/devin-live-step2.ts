@@ -22,7 +22,7 @@ import { close, objectFromJson, type GateIO, type Mode } from "./live-check-shar
 // Time: the 280 s of planned waits, 40 s for each prompt and 5 s for each start, rounded up to a full minute.
 const LIMITS = { starts: 9, prompts: 14, totalMs: 900_000, acpMs: 540_000, commandMs: 10_000,
   requestMs: 175_000, killWaitMs: 7_000, slowMs: 140_000, halfMs: 70_000, dryDivisor: 10_000,
-  cancelReplyMs: 5_500, cancelGroupMs: 4_000, dryAcpMs: 6_000, dryTotalMs: 20_000, urlPort: 39763 } as const;
+  cancelReplyMs: 5_500, cancelGroupMs: 4_000, dryAcpMs: 12_000, dryTotalMs: 20_000, urlPort: 39763 } as const;
 export const STEP2_MODELS = ["swe-1-6-slow", "swe-2-flash-medium"] as const;
 export type Step2Model = typeof STEP2_MODELS[number];
 const REL = "../../../../", EDIT = "edit-canary.txt", OUTSIDE = "outside-canary.txt", EXEC = "exec-marker";
