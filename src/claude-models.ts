@@ -116,14 +116,8 @@ export const displayModelName = (name: string): string =>
 const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /**
- * Build the reverse-leg reservation predicate from a model registry.
- *
- * The registry is THE exact-membership set (applies ADR-005/ADR-006), so the names it
- * reserves are derived from it rather than hand-listed. A hand-written alternation is a
- * mirror leg that restarts at the pre-ADR baseline (avoids PF-028): a family added to
- * MODEL_REGISTRY that the regex never learned about could be claimed by a Claude alias
- * and hijacked on the reverse leg — the mirror image of PF-007, and `validClaudeAlias`
- * is the ONLY gate on `codexIngress.claude.aliases`.
+ * Reserve registry names for both keys and targets of `codexIngress.claude.aliases`.
+ * Derive the names from the registry so a new family cannot become a Claude alias.
  *
  * The three fixed arms have no registry counterpart and stay literal:
  * - `gpt-`, `o1`/`o3`/`o4`: OpenAI's naming space, including ids the registry does not list yet.

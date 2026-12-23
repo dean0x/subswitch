@@ -336,7 +336,6 @@ npm run probe:compat -- --provider openai --model gpt-6-astra
 npm run probe:compat -- --provider openai --model gpt-6-astra --contract native-history
 npm run probe:compat -- --provider openai --model gpt-6-astra --contract native-arguments
 npm run probe:compat -- --provider openai --model gpt-6-astra --contract schema-fields
-npm run probe:compat -- --provider openai --model gpt-6-astra --contract namespace-control
 npm run probe:compat -- --provider claude --model claude-sonnet-5
 ```
 
@@ -349,8 +348,7 @@ checks include the native positive control. Direct probes execute no agents or t
 all messages and histories are fabricated.
 
 `schema-fields` compares each annotation independently, false and omitted, after
-one positive control (at most seven requests). `namespace-control` tests an ordinary
-SubSwitch namespace, readable generated arguments, and replay (at most four requests).
+one positive control (at most seven requests).
 These diagnostics do not enable production rewrites. Auth, network, and availability
 failures stop each sequence without fallback.
 

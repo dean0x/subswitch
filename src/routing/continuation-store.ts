@@ -1,9 +1,5 @@
 import { createHash } from "node:crypto";
-import {
-  type AccessProfile,
-  type RouteTarget,
-  type WireProtocol,
-} from "./routing-types.js";
+import type { AccessProfile, RouteTarget, WireProtocol } from "./routing-types.js";
 
 export const ownerKey = (
   p: AccessProfile,

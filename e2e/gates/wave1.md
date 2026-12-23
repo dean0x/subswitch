@@ -1,8 +1,8 @@
 # Wave 1 implementation and gates
 
-Explicit configuration is opt-in with `configVersion: 2`. Existing configuration is
-accepted without rewriting files. Claude Code uses the explicit route dispatcher,
-profile authentication, quota store and continuation ownership. Legacy routes retain
+Explicit configuration is opt-in with `configVersion: 2`. The relay accepts an old
+Subswitch config without a rewrite. Claude Code uses the explicit route dispatcher,
+profile authentication, quota store and replay cache. Legacy routes retain
 their existing provider handlers and passthrough behavior.
 
 Claude Code is the originating client. OpenAI/Codex remains an active destination.
@@ -22,17 +22,15 @@ HTTPS, loopback and host opt-in checks still apply. Unknown config keys fail the
 
 ## Code structure and reliability review
 
-The opt-in routing feature is grouped under `src/routing/`. Existing ingress modules
-hand requests to `shared-routing.ts`, which owns selection and action affinity. The
-HTTP adapter owns downstream writes and backpressure; `response-delivery.ts` owns
-local response IDs and bounded non-streaming staging. Provider attempts own auth and
-fetch lifetime, while `request-adapter.ts` owns product parameters and protocol codecs,
-and `provider-stream.ts` validates incremental upstream events before releasing tools.
-Authentication, quota, action, continuation and replay stores each own their state.
+`src/routing/shared-routing.ts` selects the target and keeps action affinity.
+The HTTP adapter controls downstream writes and backpressure. `response-delivery.ts`
+limits the non-streamed reply and holds tool completion until the relay commits replay state.
+Provider attempts own auth and fetch lifetime. `request-adapter.ts` sets product parameters
+and converts the request. `provider-stream.ts` validates upstream events.
 The CLI invocation wrapper remains in `src/run-action.ts`.
 
-The code review added atomic replay publication, synchronous continuation/replay
-budget preflight, owned half-open reservations, cancellation-listener cleanup, a bound
+The code review added atomic replay publication, synchronous replay budget checks,
+owned half-open reservations, cancellation-listener cleanup, a bound
 on pending executable tool events, terminal/tool identity validation, structural
 content validation and setup-failure cleanup for the invocation wrapper. Quota byte
 accounting now updates one scope rather than serializing the entire store. Regression
@@ -52,24 +50,13 @@ inherited record properties while permitting explicitly configured labels. Nativ
 credential stores now resolve the physical file before atomic writes, preserving
 symlinks and private file permissions.
 
-Continuation handles now retain their logical route and enforce client protocol,
-conversation and branch ownership. Warmup expands local history without inference.
-Known incompatible fallback targets are checked before authentication. Completed
-tools become executable only after continuation/replay publication succeeds. Tool
-terminal matching uses indexes instead of scanning all tools for each event. Metadata
-reconciliation also uses a failure revision so an older request cannot clear a newer
-quota failure observed in the same millisecond.
+The relay checks target capabilities before authentication. Tool completion requires
+a terminal event and a successful replay commit. The relay uses indexes to match
+tool events. A failure revision prevents an older request from clearing a newer
+quota failure in the same millisecond.
 
-Refusal text streams incrementally and survives continuation. A late Claude refusal
-maps to a **relay-synthesized** Responses incomplete terminal with `content_filter`;
-this is a translation choice, not an asserted vendor semantic equivalence. Previously
-delivered text is retained; output limits and valid completed tools retain their
-terminal precedence. Incomplete tools remain withheld.
-
-The maintainability follow-up moved request-history reconstruction and serialized
-selection into focused routing modules. HTTP, SSE and native WebSocket diagnostics
-share a byte-bounded capture buffer, so excessive chunk fragmentation no longer drops
-otherwise bounded errors. Replay batch publication checks only affected entries
+HTTP and SSE diagnostics share a buffer with a byte limit. Small chunks do not
+cause the relay to lose an error that fits the buffer. Replay batch publication checks only affected entries
 instead of copying the entire cache, while preserving atomic budgets and eviction
 order. Recovery reservations are released even when a consumer stops before the
 provider terminal. Regression coverage also preserves pinned fallback credentials,
@@ -101,21 +88,19 @@ admission, finishing after admitted requests settle; cancellation aborts them. T
 capability is private and never forwarded or logged. `serve` publishes it in an owner-only
 file under `~/.cache/subswitch/actions/<port>/control.json`. The wrapper attaches to that
 relay, preserving history across invocations; without a running relay it creates an isolated
-relay for the invocation. Restart invalidates opaque history and response handles.
+relay for the invocation. A restart clears the replay cache.
 Complete portable history can start a new action. Durable resume is outside Wave 1.
 
 When an action completes, it rejects new requests and waits for admitted requests.
 Cancellation closes active requests and stops their wait for credentials.
 
-Unknown, foreign, lost, oversized or incompatible continuation state fails explicitly.
-Thinking/signatures are target and branch owned; cross-profile opaque replay remains
-disabled. The process shares a 64 MiB / 4,096-entry allowance across two bounded
-continuation/replay partitions. Each partition reclaims completed LRU entries at
-publication. Missing replay state fails with 409. Active requests retain independent history and replay copies.
-Known continuation and replay sizes are checked before inference. A response that alone
-exceeds its partition still fails explicitly. Active actions and affinities have separate
-admission bounds and are never evicted into new identities. Supported routed content is
-text and native tools; unsupported multimodal and compaction content is rejected before inference.
+A target and branch own each replay signature. The relay refuses opaque replay across profiles.
+The shared replay cache holds up to 2,048 entries and 32 MiB. Each active attempt has
+its own copy of the state it needs, with the same limits. The shared cache can evict
+the least recently used entries at publication. If a batch alone exceeds the limits,
+publication fails. Active actions and affinities have separate limits.
+Explicit routes support text and native tools. The relay refuses unsupported multimodal
+and compaction content before inference.
 
 ## Selection and recovery
 
@@ -148,7 +133,7 @@ with `subswitch limits --json` (or `--port <n>`). Records live under
 `SUBSWITCH_LIMIT_RECORDING=0` disables recording. Programmatic servers opt in with
 `withLimitRecorder`. Recordings never supply routing or quota state.
 
-Upstream HTTP, SSE and native WebSocket errors retain sanitized JSON structure
+Upstream HTTP and SSE errors retain sanitized JSON structure
 and known public error codes. The recorder retains only allowed retry/reset headers
 with valid values. The configured product, model, ingress/protocol, credential kind,
 attempt order and hashed profile/route/scope identify the observation when available.
@@ -162,11 +147,10 @@ symlinks/hardlinks and foreign ownership are rejected. Compressed HTTP error dec
 is bounded and coordinated with shutdown. Capture/IO failure does not replace an
 upstream response or enable fallback. Normal output is not recorded.
 
-Native HTTP/WS bytes and immediate SSE delivery have synthetic regression coverage.
-Oversized/truncated/undecodable bodies are marked. Raw compressed WebSocket and native
-compressed SSE payloads are outside body inspection and produce a partial-observation
-warning. A rejected upgrade whose body is cancelled may retain only headers and a
-truncation marker. Existing translated error-inspection limits remain in place.
+Synthetic tests cover native HTTP bytes and immediate SSE delivery. The recorder marks
+oversized, truncated or unreadable bodies. For compressed native SSE payloads, the
+recorder reports a partial observation and does not inspect the body.
+Existing translated error-inspection limits remain in place.
 
 SSE quota classification now carries validated `Retry-After` into the quota store,
 matching HTTP failures. An injected-clock test proves that a one-hour provider
@@ -184,34 +168,29 @@ durable relay restart/resume remain outside Wave 1.
 `wave1-evidence.json` records past product, protocol, credential kind, date, version
 and evidence class. It is historical evidence, not current route qualification.
 The dated JSON evidence files retain their original facts. Unit fixtures are **synthetic**.
-The repaired Codex simulated control passes HTTP and WebSocket tool execution,
-child delivery, same-child follow-up and parent delivery on 0.162.1. The current live
-Claude subscription control and Claude → OpenAI subscription tool control also pass
-on Claude Code 2.1.296. The explicit OpenAI subscription profile also passes a real native
-child read and continuation. An upload-observer regression found during these probes was
-fixed and covered by the production ingress test.
+The live Claude subscription control and Claude → OpenAI subscription tool control passed
+on Claude Code 2.1.296. The explicit OpenAI subscription profile also passed a real native
+child read and continuation.
 
-Current simulated Codex controls also pass with an unrelated explicit route and with
-an action-scoped invocation over both transports. Their reports identify fabricated
-upstream responses and credentials. Lazy routed/scoped WebSocket admission has a
-known fallback latency cost: with an injected upstream HTTP 426, Codex 0.162.1 retries
-the accepted downstream socket before switching to HTTP. The native gate observed
-14 rejected upgrades and four client retry events versus two rejected upgrades and
-no retry events in the unscoped, non-explicit control. All rejected upgrades precede
-inference; tool execution and parent delivery still pass. Bare native passthrough
-retains its original connection-phase fallback.
+### Historical Codex client results
 
-The recorded Codex
-production WebSocket control passes with real OpenAI/Claude subscriptions, including
-a second native read on the same child. The latest forced HTTP control passes the
-first child read but rejects its follow-up with `mid_history_instructions_unimplemented`.
-Two bounded, sanitized diagnostic runs reproduced an unrecognized new developer
-instruction after the first child answer. It does not match initial instructions or
-the pinned source's factual clock markers. Arbitrary instructions remain rejected;
-none were hoisted, dropped or downgraded to make the gate pass. Older successful
-runs do not replace the failed review evidence. The HTTP gate injects WebSocket 426;
-upstream inference is real. Basic protocol probes
-do not certify tools, replay, native orchestration, quota exhaustion or model equivalence.
+The simulated Codex 0.162.1 control passed HTTP and WebSocket tool execution,
+child delivery, same-child follow-up and parent delivery. It used fabricated
+upstream responses and credentials. It also passed with an unrelated explicit route
+and with an action-scoped invocation over both transports. With an injected HTTP 426,
+the scoped run had 14 rejected upgrades and four client retries before inference.
+The unscoped control without an explicit route had two rejected upgrades and no retries.
+
+The WebSocket control with real OpenAI and Claude subscriptions passed a second native read on the same child.
+The final HTTP control used a synthetic WebSocket 426 and real upstream inference.
+The first child read passed. The follow-up failed with `mid_history_instructions_unimplemented`.
+Two bounded diagnostic runs reproduced an unrecognized developer instruction after the first child answer.
+It did not match the initial instructions or the pinned source's factual clock markers.
+Earlier successful runs do not replace this failure.
+
+### Current scope
+
+Basic protocol probes do not certify tools, replay, native orchestration, quota exhaustion or model equivalence.
 
 Provider-key profiles and paid fallback are outside the supported scope.
 Live evidence is required for the specific supported Claude Code route claims.

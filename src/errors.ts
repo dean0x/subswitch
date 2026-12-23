@@ -165,8 +165,8 @@ export const toAnthropicErrorBody = (type: AnthropicErrorType, message: string):
 export const toAnthropicErrorSse = (type: AnthropicErrorType, message: string): string =>
   `event: error\ndata: ${toAnthropicErrorBody(type, message)}\n\n`;
 
-/** OpenAI ingress shares the render-time redaction boundary with Anthropic ingress. */
-const openaiError = (message: string, code = "subswitch_upstream_error") => ({
+/** Local replies to the old Codex address use the same redaction as Messages replies. */
+const openaiError = (message: string, code: string) => ({
   type: "api_error", param: null, code: redactCredentials(code), message: redactCredentials(message),
 });
 

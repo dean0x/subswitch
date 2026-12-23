@@ -1,7 +1,7 @@
 import { translateRequest } from "../codex-request.js";
 import { AnthropicRequestSchema } from "../anthropic-wire-types.js";
 import { STABLE_DISPLAYS, withoutBetaFields } from "../beta-fields.js";
-import { ClaudeCache } from "../claude-cache.js";
+import type { ClaudeCache } from "../claude-cache.js";
 import { ReasoningCache } from "../reasoning-cache.js";
 import { object } from "../plain-object.js";
 import { readToolSearch, withReferenceText, type ToolResultContent } from "../tool-search.js";
