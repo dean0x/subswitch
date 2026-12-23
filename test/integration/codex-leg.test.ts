@@ -250,6 +250,28 @@ describe("codex leg", () => {
     assert.equal(next["call_id"], "call_abc");
     const output = sent.input.find((item) => item["type"] === "function_call_output");
     assert.equal(output?.["call_id"], "call_abc");
+    assert.deepEqual(output?.["output"], [
+      { type: "input_text", text: "a.txt\nb.txt" },
+      { type: "input_image", detail: "high",
+        image_url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVQI12NgYGAAAAAEAAEnNCcKAAAAAElFTkSuQmCC" },
+      { type: "input_text", text: "End of result." },
+    ]);
+    assert.ok(sent.input.filter((item) => item["type"] === "message").every((item) => !JSON.stringify(item).includes("input_image")));
+  });
+
+  it("returns a local 400 before it sends a request with too many refused blocks", async () => {
+    const rig = await setupRig(sseHandler(loadSse("text-only.sse")));
+    const blocks = Array.from({ length: 750 }, () => ({ type: "image" }));
+    const response = await postMessages(rig.subswitch, JSON.stringify({ model: "gpt-5.5", messages: [
+      { role: "user", content: blocks },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "call_abc", content: blocks }, { type: "document" }] },
+    ] }));
+    const text = await response.text();
+    assert.equal(response.status, 400);
+    assert.match(text, /more than 1500 pictures or documents can not be sent/);
+    assert.equal(rig.codex.requests.length, 0);
+    assert.equal(rig.anthropic.requests.length, 0);
+    assert.equal(rig.oauth.requests.length, 0);
   });
 
   it("refreshes and retries exactly once on a pre-stream 401", async () => {

@@ -13,7 +13,144 @@ const loadFixture = (name: string): AnthropicRequest => {
   return AnthropicRequestSchema.parse(JSON.parse(raw));
 };
 
+const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVQI12NgYGAAAAAEAAEnNCcKAAAAAElFTkSuQmCC";
+const picture = (mediaType = "image/png", data = PNG) => ({ type: "image", source: { type: "base64", media_type: mediaType, data } });
+const imagePart = (mediaType = "image/png", data = PNG) => ({ type: "input_image", image_url: `data:${mediaType};base64,${data}`, detail: "high" });
+const text = (value: string) => ({ type: "text", text: value });
+const inputText = (value: string) => ({ type: "input_text", text: value });
+const user = (content: AnthropicRequest["messages"][number]["content"]) => ({ role: "user", content });
+const userItem = (...content: unknown[]) => ({ type: "message", role: "user", content });
+const toolResult = (content: unknown, is_error = false) => ({ type: "tool_result", tool_use_id: "call_abc", content, is_error });
+const toolOutput = (output: unknown) => ({ type: "function_call_output", call_id: "call_abc", output });
+const translate = (...messages: AnthropicRequest["messages"]) => translateRequest({ model: "gpt-5.5", messages }, new ReasoningCache(4, LARGE_BYTES));
+const translated = (...messages: AnthropicRequest["messages"]) => {
+  const result = translate(...messages);
+  assert.ok(result.ok);
+  return { input: result.value.body["input"] as Record<string, unknown>[], warnings: result.value.warnings };
+};
+const badSource = "picture not sent: only pictures inside the message are supported";
+const badType = "picture not sent: type not supported";
+const badData = "picture not sent: data not valid";
+const tooLarge = "picture not sent: too large";
+const unsupported = "content not sent: type not supported";
+const refusal = (block: Record<string, unknown>, message: string) => {
+  assert.deepEqual(translated(user([block]), user([toolResult([block], true)])), {
+    input: [userItem(inputText(message)), toolOutput(`[Tool error] ${message}`)],
+    warnings: ["image_dropped", "image_dropped"],
+  });
+};
+
 describe("translateRequest", () => {
+  it("keeps the order of text and pictures and sends a turn with only a picture", () => {
+    const next = picture("image/gif", "R0lGODlhAAABAAEA");
+    assert.deepEqual(translated(user([text("Compare"), picture(), text("with"), next]), user([next])), {
+      input: [userItem(inputText("Compare"), imagePart(), inputText("with"), imagePart("image/gif", next.source.data)),
+        userItem(imagePart("image/gif", next.source.data))], warnings: [],
+    });
+  });
+
+  it("puts one error marker before a tool picture with or without text", () => {
+    const content = [toolResult([picture()], true), toolResult([picture(), text("render failed")], true)];
+    const prefix = [inputText("[Tool error]"), imagePart()];
+    assert.deepEqual(translated(user(content)), {
+      input: [toolOutput(prefix), toolOutput([...prefix, inputText("render failed")])], warnings: [],
+    });
+  });
+
+  it("keeps text-only tool results as strings with their original bytes", () => {
+    const content = [toolResult([text(" a "), text(""), text("b\r\n")]), toolResult(" keep\n", true)];
+    assert.deepEqual(translated(user(content)), {
+      input: [toolOutput(" a \n\nb\r\n"), toolOutput("[Tool error]  keep\n")], warnings: [],
+    });
+  });
+
+  it("keeps the text from a PDF tool result and replaces only the document", () => {
+    const document = { type: "document", source: { type: "base64", media_type: "application/pdf", data: "JVBERi0=" } };
+    assert.deepEqual(translated(user([document, toolResult([text("PDF read"), document])])), {
+      input: [userItem(inputText(unsupported)), toolOutput(`PDF read\n${unsupported}`)],
+      warnings: ["unsupported_block_dropped", "unsupported_block_dropped"],
+    });
+  });
+
+  for (const [label, source] of [
+    ["a URL", { type: "url", url: "https://example.invalid/private-picture" }],
+    ["a file ID", { type: "file", file_id: "private-file" }],
+    ["an unknown source", { type: "other", data: PNG }],
+    ["no source", undefined],
+  ] as const) {
+    it(`replaces a picture with ${label} instead of sending it`, () => {
+      refusal({ type: "image", ...(source === undefined ? {} : { source }) }, badSource);
+    });
+  }
+
+  it("replaces a picture of an unsupported type without echoing the type", () => {
+    refusal(picture("image/private-type", "!"), badType);
+  });
+
+  it("checks the full data URL length before it checks the pattern", () => {
+    const accepted = "iVBORw0KGgoAAAAN".padEnd(20_971_496, "A");
+    const rejected = picture("image/png", `${accepted}AAAA`);
+    const badPattern = picture("image/png", `${accepted}AA!A`);
+    const { input, warnings } = translated(user([picture("image/png", accepted), rejected]), user([toolResult([badPattern])]));
+    const parts = input[0]?.["content"] as Record<string, unknown>[] | undefined;
+    const url = parts?.[0]?.["image_url"];
+    assert.ok(url === `data:image/png;base64,${accepted}`, "send the full URL at the limit");
+    assert.ok(parts?.[1]?.["type"] === "input_text" && parts[1]["text"] === tooLarge, "refuse the URL over the limit");
+    assert.ok(input[1]?.["output"] === tooLarge, "refuse the size before the pattern");
+    assert.deepEqual(warnings, ["image_dropped", "image_dropped"]);
+  });
+
+  for (const [mediaType, data] of [
+    ["image/png", PNG],
+    ["image/jpeg", "/9j/4AAAAAAAAAAA"],
+    ["image/gif", "R0lGODdhAAABAAEA"],
+    ["image/webp", "UklGRgAAAABXRUJQ"],
+  ]) {
+    it(`sends only data with the declared ${mediaType} start`, () => {
+      const valid = picture(mediaType, data);
+      assert.deepEqual(translated(user([valid, toolResult([valid])])), {
+        input: [userItem(imagePart(mediaType, data)), toolOutput([imagePart(mediaType, data)])], warnings: [],
+      });
+      refusal(picture(mediaType, mediaType === "image/png" ? "R0lGODlhAAABAAEA" : PNG), badData);
+    });
+  }
+
+  for (const [label, data] of [["character", `${PNG.slice(0, -1)}!`], ["length", PNG.slice(0, -1)]]) {
+    it(`replaces a picture with an invalid base64 ${label}`, () => {
+      refusal(picture("image/png", data), badData);
+    });
+  }
+
+  it("gives each of 1500 blocks a fixed text and refuses the next block in the request", () => {
+    const blocks = Array.from({ length: 750 }, () => ({ type: "image" }));
+    const turns = [user(blocks), user([toolResult(blocks)])];
+    const { input, warnings } = translated(...turns);
+    assert.deepEqual(input[0], userItem(...blocks.map(() => inputText(badSource))));
+    assert.ok(input[1]?.["output"] === Array.from({ length: 750 }, () => badSource).join("\n"), "replace all tool pictures");
+    assert.equal(warnings.length, 1_500);
+    assert.ok(warnings.every((warning) => warning === "image_dropped"));
+    assert.deepEqual(translate(...turns, user([{ type: "document" }])), { ok: false, error: {
+      kind: "translate", message: "more than 1500 pictures or documents can not be sent; start a new session",
+    } });
+  });
+
+  it("keeps the prior system and assistant picture behavior", () => {
+    assert.deepEqual(translated({ role: "system", content: [text("Guide"), picture()] },
+      { role: "assistant", content: [text("Reply"), picture()] }), {
+      input: [{ type: "message", role: "developer", content: [inputText("Guide")] },
+        { type: "message", role: "assistant", content: [{ type: "output_text", text: "Reply" }] }],
+      warnings: ["unsupported_block_dropped"],
+    });
+  });
+
+  it("keeps the exact prior items when a new picture turn follows a tool result", () => {
+    const history = [user([picture(), toolResult([picture(), { type: "document" }]), { type: "image" }, picture()])];
+    const before = translated(...history).input;
+    assert.deepEqual(before, [userItem(imagePart()), toolOutput([imagePart(), inputText(unsupported)]),
+      userItem(inputText(badSource), imagePart())]);
+    const after = translated(...history, user([picture()])).input;
+    assert.deepEqual(after, [...before, userItem(imagePart())]);
+  });
   it("translates a simple text request with fixed codex fields", () => {
     const result = translateRequest(loadFixture("simple-text.json"), new ReasoningCache(4, LARGE_BYTES));
     assert.ok(result.ok);
@@ -54,8 +191,9 @@ describe("translateRequest", () => {
     const output = input.find((item) => item["type"] === "function_call_output");
     assert.ok(output !== undefined);
     assert.equal(output["call_id"], "call_abc");
-    assert.equal(output["output"], "a.txt\nb.txt");
-    assert.ok(result.value.warnings.includes("image_dropped"));
+    assert.deepEqual(output["output"], [inputText("a.txt\nb.txt"), imagePart(), inputText("End of result.")]);
+    assert.deepEqual(result.value.warnings, []);
+    assert.ok(input.filter((item) => item["type"] === "message").every((item) => !JSON.stringify(item).includes("input_image")));
   });
 
   it("joins system blocks and translates tools with cache_control stripped", () => {
