@@ -309,8 +309,55 @@ test("does not print a home with control characters or a system read error", asy
   for (const separator of ["\u2028", "\u2029"]) {
     f.env["CODEX_HOME"] = join(f.home, `bad${separator}PATH_MARKER`);
     const state = await readDoctorState(f.input);
-    assert.equal(state.homes[0]?.kind, "manual");
+    assert.equal(state.homes[0]?.kind, "none");
     assert.ok(!JSON.stringify(state).includes("PATH_MARKER"));
+  }
+});
+
+for (const [operation, inspect] of [
+  ["repair", async (f: ReturnType<typeof fixture>) => f.run()],
+  ["doctor", async (f: ReturnType<typeof fixture>) => {
+    const { readDoctorState } = await import("../../src/codex-config-repair.js");
+    return (await readDoctorState(f.input)).homes;
+  }],
+] as const) {
+  for (const [name, contents] of [["no file", undefined], ["no old line", repaired], ["our exact line", original]] as const) {
+    test(`${operation} checks a path it cannot print with ${name}`, async t => {
+      const f = fixture(t, repaired);
+      const folder = join(f.home, "bad\u200dPATH_MARKER");
+      const file = join(folder, "config.toml");
+      f.env["CODEX_HOME"] = folder;
+      fs.mkdirSync(folder);
+      if (contents !== undefined) fs.writeFileSync(file, contents);
+
+      const [result, defaultHome] = await inspect(f);
+      assert.deepEqual(defaultHome, { kind: "none" });
+      if (contents === original) {
+        assert.equal(result?.kind, "manual");
+        assert.ok(!Object.hasOwn(result, "file"));
+        assert.ok(!result.message.includes("PATH_MARKER"));
+        assert.deepEqual(result.lines, [line()]);
+      } else {
+        assert.deepEqual(result, { kind: "none" });
+      }
+      assert.deepEqual(fs.readdirSync(folder), contents === undefined ? [] : ["config.toml"]);
+      if (contents !== undefined) assert.equal(fs.readFileSync(file, "utf8"), contents);
+    });
+  }
+}
+
+test("doctor omits table, other port and copy results at a path it cannot print", async t => {
+  const { readDoctorState } = await import("../../src/codex-config-repair.js");
+  const f = fixture(t, repaired);
+  const folder = join(f.home, "bad\u200dPATH_MARKER");
+  const file = join(folder, "config.toml");
+  f.env["CODEX_HOME"] = folder;
+  fs.mkdirSync(folder);
+  fs.writeFileSync(`${file}.subswitch-backup-1`, original, { mode: 0o600 });
+  for (const contents of [`[profiles.native]\n${line()}`, line(api.replace(":4321", ":4322")), repaired]) {
+    fs.writeFileSync(file, contents);
+    assert.deepEqual((await readDoctorState(f.input)).homes, [{ kind: "none" }, { kind: "none" }]);
+    assert.equal(fs.readFileSync(file, "utf8"), contents);
   }
 });
 
@@ -325,14 +372,36 @@ function atStageSync(t: TestContext, file: string, action: (path: string) => voi
   return () => { actionSpy.mock.restore(); syncBuiltinESMExports(); };
 }
 
+function setSupplementaryGroup(file: string, uid: number, defaultGid: number): number | undefined {
+  for (const gid of process.getgroups?.() ?? []) {
+    if (gid === defaultGid) continue;
+    try { fs.chownSync(file, uid, gid); }
+    catch { continue; }
+    return gid;
+  }
+}
+
 test("makes an exact private copy and preserves mode, owner and group", async t => {
   for (const mode of [0o644, 0o640]) {
     const f = fixture(t);
     fs.chmodSync(f.file, mode);
-    const { uid, gid } = fs.statSync(f.file);
+    const { uid, gid: defaultGid } = fs.statSync(f.file);
+    const group = setSupplementaryGroup(f.file, uid, defaultGid);
+    const gid = group ?? defaultGid;
+    assert.equal(fs.statSync(f.file).gid, gid);
+    const chown = group === undefined ? t.mock.method(fs, "fchownSync") : undefined;
+    if (chown) syncBuiltinESMExports();
     const mask = process.umask(0o777);
-    try { assert.equal((await f.run())[0]?.kind, "changed"); }
-    finally { process.umask(mask); }
+    try {
+      assert.equal((await f.run())[0]?.kind, "changed");
+      if (chown) assert.deepEqual(chown.mock.calls.map(call => call.arguments[2]), [gid]);
+    } finally {
+      process.umask(mask);
+      if (chown) {
+        chown.mock.restore();
+        syncBuiltinESMExports();
+      }
+    }
     assert.equal(fs.statSync(f.backup()).mode & 0o7777, 0o600);
     assert.equal(fs.readFileSync(f.backup(), "utf8"), original);
     const stat = fs.statSync(f.file);

@@ -133,7 +133,7 @@ function manual(file: string, candidates: readonly Endpoint[], key?: EarlierAddr
 }
 
 function look(file: string) {
-  return safePath(file) ? readBoundedRegularFile(file, MAX_CONFIG_BYTES) : undefined;
+  return isAbsolute(file) ? readBoundedRegularFile(file, MAX_CONFIG_BYTES) : undefined;
 }
 
 function hasHit(bytes: Buffer | undefined, candidates: readonly Endpoint[]): boolean {
@@ -447,18 +447,20 @@ async function inspectHome(file: string, input: CodexRepairInput, source: Return
   try {
     const read = look(file);
     if (!read?.ok) return manual(file, candidates);
+    const printFile = safePath(file);
     if (read.value && oldAddress.test(read.value.toString("latin1"))) {
       const parser = await import("toml-eslint-parser");
       const line = doctorLine(parse(read.value, parser), parser);
       if (line) {
-        if (line.table) return { kind: "table", file, line: line.endpoint.line };
+        if (line.table) return printFile ? { kind: "table", file, line: line.endpoint.line } : none;
         if (!candidates.some(candidate => candidate.literal === line.endpoint.literal)) {
-          return { kind: "other_port", file, line: line.endpoint.line };
+          return printFile ? { kind: "other_port", file, line: line.endpoint.line } : none;
         }
         const earlier = earlierAddress(source.settings?.raw, line.endpoint);
         return manual(file, [line.endpoint], earlier.kind === "restored" ? line.endpoint.key : undefined);
       }
     }
+    if (!printFile) return none;
     const copies: string[] = [];
     for (let number = 1; number <= copyCount; number++) {
       const path = copyPath(file, number);
