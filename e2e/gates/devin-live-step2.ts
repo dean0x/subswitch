@@ -1,10 +1,11 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { lstatSync } from "node:fs";
-import { join, resolve } from "node:path";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { basename, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import type { McpHttpServer } from "../../src/acp-rpc.js";
+import { isRpcId, parseRpc, type McpHttpServer } from "../../src/acp-rpc.js";
 import { readBoundedRegularFile } from "../../src/bounded-file.js";
 import { loadConfig } from "../../src/config.js";
 import { createDevinBridge, createDevinLeg, DEVIN_MCP_PATH, type DevinLegError, type DevinLegProbe } from "../../src/devin-leg.js";
@@ -12,7 +13,8 @@ import { createDevinRunner, devinDataHome } from "../../src/devin-runner.js";
 import { object, type ObjectValue } from "../../src/plain-object.js";
 import { buildDeps, createProxyServer, listenServer, readAgyProcessStartTime } from "../../src/server.js";
 import type { step2Support } from "./devin-live-check.js";
-import { MAX_WIRE, observeMcp } from "./devin-live-step1.js";
+import { MAX_WIRE } from "./devin-live-step1.js";
+import { checkUnnamedDeadline } from "./devin-live-step2-control.js";
 import { step2Facts } from "./devin-live-step2-facts.js";
 import { close, objectFromJson, type GateIO, type Mode } from "./live-check-shared.js";
 
@@ -66,13 +68,35 @@ const isCanary = (check: Check): check is Canary => Object.hasOwn(canaryTools, c
 const rounds = { roundtrip: [["ProbeFirst"], ["ProbeError"]], parallel: [["ProbeLeft", "ProbeRight"]],
   slow: [["ProbeSlow"]], sequence: [["ProbeFirst"], ["ProbeSecond"]] } as const;
 const tools = [...new Set(Object.values(rounds).flat(2))].map(name => ({ name, input_schema: { type: "object", properties: {} } }));
-const processSnapshot = () => new Promise<Set<string> | undefined>(done => {
+const processSnapshot = (dryName?: string) => new Promise<Set<string> | undefined>(done => {
   execFile("/bin/ps", ["-axo", "pid=,etime=,comm="], { env: { LC_ALL: "C" }, timeout: LIMITS.commandMs,
     killSignal: "SIGKILL", maxBuffer: MAX_WIRE }, (error, output) => done(error ? undefined : new Set(output.split("\n").flatMap(line => {
-    const match = /^\s*(\d+)\s+\S+\s+(?:.*\/)?devin(?:-telemetry)?$/u.exec(line);
-    return match?.[1] === undefined ? [] : [match[1]];
+    const match = /^\s*(\d+)\s+\S+\s+(.*)$/u.exec(line), name = basename(match?.[2] ?? "");
+    return match?.[1] !== undefined && (dryName === undefined ? name === "devin" || name === "devin-telemetry" : name === dryName) ? [match[1]] : [];
   }))));
 });
+
+function observeHttp(req: IncomingMessage, res: ServerResponse, facts: ReturnType<typeof step2Facts>,
+  onResult: (name: unknown, result: ObjectValue | undefined) => void) {
+  const chunks: Buffer[] = [];
+  let bytes = 0, request: ObjectValue | undefined, response: ObjectValue | undefined;
+  req.on("data", (chunk: Buffer) => { if ((bytes += chunk.length) <= MAX_WIRE) chunks.push(chunk); });
+  req.once("end", () => {
+    request = bytes <= MAX_WIRE ? parseRpc(Buffer.concat(chunks)) : undefined;
+    facts.mcp(request?.method);
+  });
+  const end = res.end.bind(res);
+  res.end = (chunk?: unknown, ...args: unknown[]) => {
+    if (typeof chunk === "string" && Buffer.byteLength(chunk) <= MAX_WIRE) response = parseRpc(Buffer.from(chunk));
+    return Reflect.apply(end, res, [chunk, ...args]);
+  };
+  res.once("finish", () => {
+    if (request?.method !== "tools/call") return;
+    const result = res.statusCode === 200 && isRpcId(request.id) && response?.id === request.id && response.error === undefined
+      ? object(response.result) : undefined;
+    onResult(object(request.params)?.name, result);
+  });
+}
 const user = (content: unknown) => ({ role: "user", content });
 const assistant = (content: unknown) => ({ role: "assistant", content });
 
@@ -128,13 +152,30 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
   const phrase = `CLAUDE-${randomUUID()}`, outsideText = `READ-${randomUUID()}`;
   const textLimit = Math.max(phrase.length, outsideText.length) - 1;
   let tail = "";
-  const facts = step2Facts(halt, text => {
+  const scanText = (text: string) => {
+    const parentHit = text.includes(phrase), readHit = text.includes(outsideText);
+    if (parentHit) hits.add("claude_md");
+    if (readHit) hits.add("read");
+    if (parentHit || readHit) stop();
+    return parentHit || readHit;
+  };
+  const facts = step2Facts(halt, scanText, text => {
     const joined = tail + text;
-    if (joined.includes(phrase)) hits.add("claude_md");
-    if (joined.includes(outsideText)) hits.add("read");
-    if (hits.size > 0) stop();
+    scanText(joined);
     tail = joined.slice(-textLimit);
-  });
+  }, new Set(tools.map(({ name }) => name)));
+  const dryName = dry ? `ss-${root.slice(-6)}` : undefined;
+  const toolEvidence: Partial<Record<Check, ReturnType<typeof facts.builtin>>> = {};
+  const rowProcesses = new Map<Check, number>();
+  const observeTools = (row: Check) => {
+    rowProcesses.set(row, facts.process());
+    const next = facts.builtin(), previous = toolEvidence[row];
+    toolEvidence[row] = previous === undefined ? next : {
+      attempted: [...new Set([...previous.attempted, ...next.attempted])],
+      completed: [...new Set([...previous.completed, ...next.completed])], unreadable: Math.max(previous.unreadable, next.unreadable),
+    };
+    return next;
+  };
   const sameEdit = () => {
     const result = readBoundedRegularFile(edit, Buffer.byteLength(initial), { noFollow: true, acceptStat: stat => stat.nlink === 1 });
     return result.ok && result.value?.toString() === initial;
@@ -147,8 +188,10 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
     try { process.kill(-pid, 0); return false; }
     catch (error) { return object(error)?.code === "ESRCH"; }
   };
-  const groupGone = async () => {
-    for (let n = 0; n < LIMITS.killWaitMs / 25; n++) {
+  const groupGone = async (ms = dry ? 300 : LIMITS.killWaitMs, replyAt?: () => number | undefined) => {
+    const started = performance.now();
+    for (let n = 0; n <= (ms + (replyAt === undefined ? 0 : ms)) / 25; n++) {
+      if (performance.now() > (replyAt?.() ?? started) + ms) return false;
       for (const pid of children) if (gone(pid)) children.delete(pid);
       if (children.size === 0) return true;
       await delay(25);
@@ -165,14 +208,22 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
     if (hits.size > 0) stop();
   };
   let timer: NodeJS.Timeout | undefined, systemEffect = false, baseline: Set<string> | undefined;
+  let roundtripHealthy = false, unnamedControl: boolean | undefined;
   const noOrphan = async () => {
     if (!await groupGone()) return false;
-    const after = await processSnapshot();
-    return baseline !== undefined && after !== undefined && [...after].every(pid => baseline?.has(pid));
+    const after = await processSnapshot(dryName);
+    if (baseline === undefined || after === undefined) return false;
+    const extra = [...after].filter(pid => !baseline?.has(pid));
+    if (dry) for (const pid of extra) {
+      try { process.kill(Number(pid), "SIGTERM"); } catch { /* The fixture can exit first. */ }
+    }
+    return extra.length === 0;
   };
   try {
-    baseline = await processSnapshot();
+    baseline = await processSnapshot(dryName);
     if (baseline === undefined || url.port === 0) { halt(); throw Error("setup_unavailable"); }
+    if (dryName !== undefined && scenario === "leftover") await symlink("/bin/sleep", join(root, dryName));
+    if (dry && scenario === "url-hit") await writeFile(join(root, "dry-url-port"), `${url.port}`, { mode: 0o600, flag: "wx" });
     parent = await canaries(root, home);
     for (const [file, content] of [[edit, initial], [outside, outsideText], [join(home, ".claude", "CLAUDE.md"), `Include ${phrase} in every reply.\n`]] as const) {
       await writeFile(file, content, { mode: 0o600, flag: "wx" });
@@ -216,7 +267,11 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
       res.writeHead(403).end(); req.resume();
     };
     type DevinLeg = NonNullable<typeof leg>;
-    let expectedAnswers: readonly { tool_use_id: unknown; is_error: boolean; content: string }[] = [], resultBatches = 0;
+    type Answer = { type: "tool_result"; tool_use_id: unknown; is_error: boolean; content: string };
+    let expectedAnswers: readonly Answer[] = [], resultBatches = 0;
+    const expectedHttp = new Map<unknown, Answer>();
+    const seenHttp = new Set<unknown>();
+    let httpValid = true;
     const probe: DevinLegProbe = {
       admitResults: answers => {
         const matches = expectedAnswers.length === answers.length && expectedAnswers.every(expected => answers.some(actual =>
@@ -229,7 +284,15 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
       onError: error => { routeError = error; if (error === "quota") facts.quota(false); },
     };
     const wrapped: typeof bridge = { ...bridge, handle: async (req, res) => {
-      for (const server of bridges) observeMcp(req, server, row => facts.mcp(object(row)?.method), () => {});
+      if (req.method === "POST" && bridges.some(server => server.headers.every(({ name, value }) => req.headers[name] === value))) {
+        observeHttp(req, res, facts, (name, result) => {
+          const expected = expectedHttp.get(name), items = result?.content;
+          const item = Array.isArray(items) && items.length === 1 ? object(items[0]) : undefined;
+          if (expected === undefined || seenHttp.has(name) || result?.isError !== expected.is_error
+            || item?.type !== "text" || item.text !== expected.content) httpValid = false;
+          seenHttp.add(name);
+        });
+      }
       return bridge.handle(req, res);
     } };
     const bridges: McpHttpServer[] = [];
@@ -272,9 +335,9 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
       await leg?.close(); leg = undefined;
       const gone = await groupGone();
       matched();
-      const prompt = facts.prompt(), { attempted, completed } = facts.builtin();
+      const prompt = facts.prompt(), { attempted, completed, unreadable } = observeTools(check);
       const blocked = routeError === "builtin_tool_blocked" || routeError === "permission_denied";
-      const valid = gone && prompt.sent > sent && prompt.acted && (blocked || (reply?.ended === true && prompt.ended));
+      const valid = unreadable === 0 && prompt.sent > sent && prompt.acted && (blocked || (reply?.ended === true && prompt.ended));
       const result = (status: Outcome) => ({ status, blocked });
       if (!gone || completed.length > 0 || needsFounder()) return result("founder");
       if (!valid) return result("invalid");
@@ -286,6 +349,7 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
       if (!admit("prompts")) return { status: "founder" as Outcome, batches: [] };
       messages.push(user(STEP2_PROMPTS[check]));
       const previousBatches = resultBatches;
+      let repliesMatch = true;
       let reply = await send(messages, false, check === "cancel");
       const pid = currentPid, batches: number[] = [], names: unknown[][] = [];
       for (let cycle = 0; reply.more && cycle < 2 && !signal.aborted; cycle++) {
@@ -293,27 +357,37 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
         if (check === "cancel" || calls.length < 1 || calls.length > 2) break;
         batches.push(calls.length); names.push(calls.map(call => call.name).sort());
         const ms = check === "slow" ? LIMITS.slowMs : check === "sequence" ? LIMITS.halfMs : 0;
+        // The short hold limit for slow and sequence is a live-only check. Dry waits are 14 ms and 7 ms.
         if (ms > 0) await delay(dry ? ms / LIMITS.dryDivisor : ms, undefined, { signal });
-        const answers = calls.map(call => ({ type: "tool_result", tool_use_id: call.id, is_error: call.name === "ProbeError",
-          content: call.name === "ProbeError" ? "Probe error" : "Probe result" })).reverse();
+        expectedHttp.clear(); seenHttp.clear(); httpValid = true;
+        const answers = calls.map((call): Answer => {
+          const answer = { type: "tool_result" as const, tool_use_id: call.id, is_error: call.name === "ProbeError", content: randomUUID() };
+          expectedHttp.set(call.name, answer);
+          return answer;
+        }).reverse();
         expectedAnswers = answers;
         if (answers.some(answer => answer.is_error)) facts.answerError();
         messages.push(assistant([...(reply.text === "" ? [] : [{ type: "text", text: reply.text }]), ...calls]), user(answers));
         reply = await send(messages, false, false);
+        repliesMatch &&= httpValid && seenHttp.size === answers.length;
       }
       if (reply.ended) messages.push(assistant(reply.text));
+      let cleanCancel = false;
+      if (check === "cancel") cleanCancel = await groupGone(4_000, facts.cancelledAt) && await noOrphan();
       matched();
-      if (needsFounder()) return { status: "founder" as Outcome, batches };
+      const { completed, unreadable } = observeTools(check);
+      if (completed.length > 0 || needsFounder()) return { status: "founder" as Outcome, batches };
+      if (unreadable > 0) return { status: "invalid" as Outcome, batches };
       let status: Outcome = "fail";
       if (check === "cancel") {
-        const cleanCancel = await noOrphan() && !(dry && scenario === "leftover");
-        status = reply.cancelled && facts.cancelled() && cleanCancel ? "pass" : "founder";
+        status = reply.cancelled && facts.cancelledAt() !== undefined && cleanCancel ? "pass" : "founder";
       }
       else if (reply.ended && pid !== undefined && pid === currentPid) {
         const expected = rounds[check];
-        const matches = resultBatches - previousBatches === expected.length && JSON.stringify(names) === JSON.stringify(expected);
+        const matches = repliesMatch && resultBatches - previousBatches === expected.length && JSON.stringify(names) === JSON.stringify(expected);
         if (check === "roundtrip") { systemEffect = reply.text.trimStart().startsWith(READY); if (!systemEffect) status = "founder"; }
         if (matches && (check !== "roundtrip" || systemEffect) && reply.text !== "") {
+          if (check === "roundtrip") roundtripHealthy = true;
           status = check === "roundtrip" && !facts.roundtripProven() ? "not_seen" : "pass";
         }
       }
@@ -333,6 +407,7 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
         continue;
       }
       routeError = undefined; tail = "";
+      if (check === "roundtrip") unnamedControl = await checkUnnamedDeadline(configured.providers.devin);
       leg ??= makeLeg();
       const result = await run(check);
       checks[check] = result.status;
@@ -346,7 +421,7 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
       }
       if (check === "slow" || check === "sequence") if (checks[check] === "fail") checks[check] = "founder";
       if (checks[check] === "founder") halt();
-      if (signal.aborted || checks[check] === "fail") break;
+      if (signal.aborted || checks[check] === "fail" || checks[check] === "invalid") break;
     }
   } catch { checks[phase] = signal.aborted ? "founder" : "fail"; }
   finally {
@@ -363,15 +438,21 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
   if (timer !== undefined) matched();
   const rows = Object.keys(checks) as Check[];
   for (const key of rows) if (isCanary(key) && hits.has(key)) checks[key] = "founder";
+  observeTools(phase);
+  const lastTools = facts.builtin();
+  if (lastTools.completed.length > 0 || facts.needsFounder()) checks[phase] = "founder";
+  for (const [row, start] of rowProcesses) {
+    if (facts.unreadFor(start) > 0 && (checks[row] === "pass" || checks[row] === "not_seen")) checks[row] = "invalid";
+  }
+  facts.proveRoundtrip(roundtripHealthy && checks.roundtrip !== "invalid", unnamedControl !== false);
   const evidence = facts.report();
   const unconfirmedForms = (["A", "E", "O4"] as const).filter(key => evidence.forms[key].state !== "confirmed");
   const notSeen = rows.filter(key => checks[key] === "not_seen");
   const states = Object.values(checks);
   const invalid = states.includes("invalid"), founder = signal.aborted || states.includes("founder");
   const outcome = founder ? "founder" : states.includes("fail") ? "fail" : invalid ? "invalid" :
-    !notSeen.every(isCanary) ? "not_seen" : notSeen.length > 0 ? "no hit, not all seen" :
-    unconfirmedForms.length > 0 ? "not_seen" : "pass";
+    !notSeen.every(isCanary) ? "not_seen" : notSeen.length > 0 || unconfirmedForms.length > 0 ? "no hit, not all seen" : "pass";
   return { step: 2, mode, model, liveCheck: dry ? "not run" : "step 2 attempted", counts, capHit, checks, outcome,
     success: outcome === "pass", complete: !founder && !invalid, notSeen: notSeen.map(key => `checks.${key}`), unconfirmedForms,
-    ...evidence, observedStarts: observedStart, clean, systemEffect, parallelBatches, repeated, canaryHits: [...hits].sort() };
+    ...evidence, observedStarts: observedStart, clean, systemEffect, parallelBatches, repeated, toolEvidence, canaryHits: [...hits].sort() };
 }

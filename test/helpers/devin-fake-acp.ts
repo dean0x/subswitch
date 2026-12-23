@@ -150,7 +150,11 @@ async function runFake(name: string, args: string[]) {
       return;
     }
     if (frame?.method === "session/cancel" && (leg !== undefined || step2 !== undefined)) {
-      if (step2 !== undefined) update("agent_message_chunk", { content: { type: "text", text: "late private reply" } });
+      if (step2 !== undefined) {
+        update("agent_message_chunk", { content: { type: "text", text: "late private reply" } });
+        if (name === "step2:no-cancel-reply") return;
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
       if (leg !== "stuck") json({ jsonrpc: "2.0", id: pendingPrompt, result: { stopReason: "cancelled" } });
       return;
     }
@@ -161,7 +165,7 @@ async function runFake(name: string, args: string[]) {
         if (bridgeName === undefined || server === undefined || mcpSession === undefined || typeof text !== "string") throw Error("fixture_missing");
         pendingPrompt = frame.id;
         const post = server, headers = { "mcp-session-id": mcpSession };
-        await step2.dryDevinTurn({ scenario: name.slice(6), text, turn: ++prompts, bridge: bridgeName, update,
+        await step2.dryDevinTurn({ scenario: name.slice(6), config: args[args.indexOf("--config") + 1] ?? "", text, turn: ++prompts, bridge: bridgeName, update,
           permission: (toolCall, options) => new Promise(resolve => {
             choose = resolve;
             json({ jsonrpc: "2.0", id: `permit-${++permission}`, method: "session/request_permission", params: { sessionId: account, toolCall, options } });

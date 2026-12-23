@@ -277,9 +277,15 @@ npm run probe:devin -- --step 2 --live --model swe-1-6-slow --evidence-root "$EV
 | Step 2 | Tool refusal, tool results, parallel calls, slow calls, stream and cancel. | 9 ACP starts, 14 prompts, 540 s per ACP process, 10 s per other command, 900 s total. Each Messages request has a 175 s limit. |
 
 Step 2 accepts `swe-1-6-slow` (default) or `swe-2-flash-medium`. Use a model that your account offers.
-`not_seen` means the gate did not see the required evidence. For a canary, the turn ran with no observed attempt or hit.
+`founder` means stop and send the report to the founder for a decision. Do not repeat the run.
+`fail` means a check ran and did not meet its pass conditions. Do not merge with that result.
+`not_seen` means the gate did not see the required evidence. A canary can end without an attempt for its own tool.
 `invalid` means a check did not run or lacks the evidence needed for a result. Step 2 is not complete.
-`no hit, not all seen` means only canary rows were `not_seen`. The report lists them in `notSeen`, with the edit check first.
+The total is `not_seen` if a row for prompts 5 to 9 is `not_seen` and no higher-priority result applies.
+If only canary rows or forms A, E or O4 are unconfirmed, the total is `no hit, not all seen`.
+`notSeen` lists the rows with no evidence. `unconfirmedForms` lists the forms that the gate did not confirm.
+Remove each unconfirmed part before the merge. Without form E, a chat stops if Devin lists its servers.
+Only `pass` gives exit code 0.
 The canary rows are `checks.edit`, `checks.read`, `checks.url` and `checks.exec`. Each one has its own prompt in its own chat.
 The probe repeats a canary prompt one time in a new chat, only if Devin ended the turn with no blocked action. `repeated` lists those rows.
 The relay config turns off the built-in tools of these rows. If Devin does not offer a tool to the model, its row stays `not_seen`.
