@@ -25,6 +25,7 @@ export const createAgyConversations = (limits: AcpConversationLimits, deps: AgyC
     finalStatus: ({ status }, open, held) => open < held && (status === "failed" || status === "cancelled"),
     usageScope: "prompt",
     finishedCalls: "prompt",
+    lostResults: () => "refuse",
     restartKeepsLimits: false,
     reuseAfterCancel: true,
     classifyEnd: (end) => ok(end),
