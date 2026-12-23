@@ -93,6 +93,8 @@ type PermissionContext = {
   readonly tool: string;
   readonly callId: string | undefined;
   readonly tools: ReadonlySet<string> | undefined;
+  readonly windowTools: ReadonlySet<string> | undefined;
+  readonly reportedTool: string | undefined;
   readonly held: readonly AcpToolUse[];
   readonly turn: object | undefined;
 };
@@ -120,6 +122,7 @@ export interface AcpConversationPolicy<H, E extends string = never> {
   readonly conversationIdPrefix: string;
   readonly resolveModel: (model: string, effort: unknown) => string;
   readonly bridgeTool: (call: ObjectValue | undefined, bridge: string) => string | undefined;
+  readonly hasToolIdentity?: (update: ObjectValue) => boolean;
   readonly trackViolation?: (id: string | undefined, bridge: string | undefined, update: ObjectValue | undefined) => {
     readonly observe: (update: ObjectValue) => void;
     readonly report: (readHook: () => H | undefined) => void;
@@ -472,7 +475,8 @@ export const createAcpConversations = <E extends string, H = never>(
     if (id === undefined || bridge === undefined) { violate(slot, id, update); return; }
     const tool = policy.bridgeTool(update, bridge);
     const updateOnly = update.sessionUpdate === "tool_call_update";
-    const omitted = updateOnly && (update.name === undefined || update.name === null);
+    const hasIdentity = policy.hasToolIdentity?.(update) ?? (update.name !== undefined && update.name !== null);
+    const omitted = updateOnly && !hasIdentity;
     const finished = slot.finishedCalls?.get(id);
     if (finished !== undefined) {
       if (!updateOnly || (!omitted && tool !== finished)) violate(slot, id, update);
@@ -783,7 +787,10 @@ export const createAcpConversations = <E extends string, H = never>(
     const tools = open(state) ? turn?.permissionTools : undefined;
     const entries = state.type === "answering" ? state.entries : turn?.entries.values() ?? [];
     const held = [...entries].filter(({ call }) => call.isOpen()).map(({ use }) => use);
-    return policy.admitPermission({ tool, callId, tools, held, turn });
+    const windowTools = state.type === "releasing" || state.type === "held" || state.type === "answering"
+      ? turn?.permissionTools : undefined;
+    const reportedTool = callId === undefined ? undefined : turn?.bridgeCalls.get(callId);
+    return policy.admitPermission({ tool, callId, tools, windowTools, reportedTool, held, turn });
   };
 
   const start = (slot: Slot, body: AcpRequest, key: AcpHistoryKey, text: string, reply: Reply, evict?: Slot,

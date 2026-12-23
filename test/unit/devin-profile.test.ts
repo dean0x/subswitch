@@ -1,0 +1,455 @@
+import assert from "node:assert/strict";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import { it, type TestContext } from "node:test";
+import { hostFs, loopback } from "../../e2e/gates/devin-live-check.js";
+import { createAcpBridge } from "../../src/acp-bridge.js";
+import { createAcpClient } from "../../src/acp-client.js";
+import { createAcpConversations, type AcpConversationDeps } from "../../src/acp-conversation.js";
+import { DEVIN_ERRORS } from "../../src/devin-errors.js";
+import { devinProfile, type DevinProfileError } from "../../src/devin-profile.js";
+import { createDevinRunner } from "../../src/devin-runner.js";
+import { object, type ObjectValue } from "../../src/plain-object.js";
+import { err, ok } from "../../src/result.js";
+import forms from "../fixtures/devin-client-forms.json" with { type: "json" };
+import { allowOnce, rejectOnce, selected } from "../helpers/acp-client.js";
+import { devinFakeCall, devinFakeModel, devinFakeOrders, prepareDevinFake } from "../helpers/devin-fake-acp.js";
+
+const bridgeName = "ssabcdefghijklmnop";
+const server = { type: "http", name: bridgeName, url: "http://127.0.0.1:4020/bridge",
+  headers: [{ name: "x-subswitch-capability", value: "fixture-capability" }] } as const;
+const tool = devinFakeCall(bridgeName);
+const model = "swe-2";
+const configOptions = [devinFakeModel("swe-2-flash-medium")];
+const modes = { currentModeId: "accept-edits" };
+const created = { sessionId: "fake-session", configOptions, modes };
+const quiet = ["available_commands_update", "session_info_update", "usage_update"];
+const update = (sessionUpdate: string, data: object = {}) => ({ method: "session/update", params: {
+  sessionId: created.sessionId, update: { sessionUpdate, ...data } } });
+
+type Script = { session?: object; pre?: readonly object[]; post?: readonly object[]; protocol?: number; fault?: string; hang?: string };
+const wire = (t: TestContext, script: Script = {}, context?: Parameters<AcpConversationDeps<DevinProfileError>["start"]>[0]) => {
+  const stdin = new PassThrough(), stdout = new PassThrough();
+  t.after(() => { stdin.destroy(); stdout.destroy(); });
+  const sent: ObjectValue[] = [], failures: { error: string; detail: string | undefined }[] = [];
+  let stops = 0;
+  const encode = (frame: object) => JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n";
+  const send = (...frames: readonly object[]) => stdout.write(frames.map(encode).join(""));
+  const lastId = (method: string) => sent.findLast(frame => frame.method === method)?.id;
+  stdin.on("data", (line: Buffer) => {
+    const frame = object(JSON.parse(line.toString()));
+    if (frame === undefined) return;
+    sent.push(frame);
+    const { id, method } = frame;
+    if (method === undefined || method === script.hang) return;
+    if (method === script.fault) send({ id, error: { code: -32000, message: "private-peer-text" } });
+    else if (method === "initialize") send({ id, result: { protocolVersion: script.protocol ?? 1,
+      agentCapabilities: { mcpCapabilities: { http: true } } } });
+    else if (method === "session/new") send(...(script.pre ?? []), { id, result: script.session ?? created }, ...(script.post ?? []));
+  });
+  const client = createAcpClient<DevinProfileError>({ stdin, stdout, stderr: new Promise(() => {}), exited: new Promise(() => {}),
+    killGroup: () => { stops++; } }, devinProfile.client, { bridgeName, tools: () => new Set(["Read"]),
+    ...(context === undefined ? {} : { admitPermission: context.admitPermission }),
+    onUpdate: frame => context?.onUpdate(frame),
+    onFailure: (error, detail) => { failures.push({ error, detail }); context?.onFailure(error, detail); },
+    onPermissionRejected: (id, reason) => context?.onPermissionRejected(id, reason),
+  });
+  return { sent, failures, client, send, stops: () => stops,
+    open: (wanted = model, timeoutMs = 1_000) => client.open({ cwd: "/sample", model: wanted, server, timeoutMs }),
+    prompt: (text: string) => client.prompt([{ type: "text", text }], 1_000),
+    finish: (stopReason = "end_turn") => send({ id: lastId("session/prompt"), result: { stopReason } }),
+    permission: (call: object, options: readonly object[] = [allowOnce, rejectOnce]) => send({ method: "session/request_permission",
+      id: "permission", params: { sessionId: created.sessionId, toolCall: call, options } }),
+    answer: () => sent.findLast(({ id }) => id === "permission")?.result,
+  };
+};
+
+for (const [label, wanted, session, error] of [
+  ["an exact model", "swe-2-flash-medium", created, undefined],
+  ["consecutive parts with mixed separators", "2_flash.medium", created, undefined],
+  ["a different family", "opus", created, "model_unavailable"],
+  ["nonconsecutive parts", "swe-flash", created, "model_unavailable"],
+  ["a partial part", "swe-20", created, "model_unavailable"],
+  ["no model option", model, { ...created, configOptions: [] }, "acp_protocol"],
+  ["signed out with no models", model, { ...created, configOptions: [devinFakeModel("", [])] }, "devin_not_signed_in"],
+  ["an empty model with offers", model, { ...created, configOptions: [devinFakeModel("")] }, "acp_protocol"],
+  ["a different mode", model, { ...created, modes: { currentModeId: "ask" } }, "controls_unavailable"],
+  ["no mode", model, { ...created, modes: {} }, "controls_unavailable"],
+] as const) {
+  it(`TP-145: checks ${label} before a prompt`, async t => {
+    const f = wire(t, { session });
+    assert.deepEqual(await f.open(wanted), error === undefined ? ok(undefined) : err(error));
+    if (error !== undefined) {
+      assert.deepEqual(await f.prompt("no prompt"), err(error));
+      assert.equal(f.stops(), 1);
+      assert.equal(f.sent.some(frame => frame.method === "session/prompt"), false);
+    }
+    if (error === "model_unavailable") {
+      assert.equal(DEVIN_ERRORS[error].status, 409);
+      assert.equal(f.failures[0]?.detail, `Devin did not list ${wanted}. Listed models: swe-2-flash-medium, swe-1-6-slow.`
+        + " The `subswitch models` command does not show account offers.");
+    }
+  });
+}
+
+it("TP-135: uses the reply, not the earlier updates, and accepts later valid data", async t => {
+  const notices = [update("config_option_update", { configOptions }), update("current_mode_update", modes), ...quiet.map(kind => update(kind))];
+  const f = wire(t, { pre: [...notices, update("current_mode_update"), update("config_option_update")], post: notices });
+  assert.ok((await f.open()).ok);
+  const prompt = f.prompt("only stdin");
+  f.finish();
+  assert.ok((await prompt).ok);
+  f.send(...notices);
+  assert.equal(f.stops(), 0);
+});
+
+for (const [notice, error] of [
+  [update("current_mode_update", { currentModeId: "ask" }), "controls_unavailable"],
+  [update("current_mode_update"), "controls_unavailable"],
+  [update("config_option_update", { configOptions: [devinFakeModel("swe-1-6-slow")] }), "model_unavailable"],
+  [update("config_option_update", { configOptions: [] }), "acp_protocol"],
+] as const) {
+  it(`stops on ${error} in ${notice.params.update.sessionUpdate} after the reply`, async t => {
+    const f = wire(t);
+    assert.ok((await f.open()).ok);
+    const prompt = f.prompt("sample");
+    f.send(notice);
+    assert.deepEqual(await prompt, err(error));
+    assert.equal(f.stops(), 1);
+  });
+}
+
+it("TP-25, 26, 29, 44: sends only the approved requests and keeps the prompt on stdin", async t => {
+  const f = wire(t);
+  assert.ok((await f.open()).ok);
+  const prompt = f.prompt("prompt text");
+  assert.ok(f.client.cancel().ok);
+  f.finish("cancelled");
+  assert.ok((await prompt).ok);
+  assert.deepEqual(f.sent.map(frame => frame.method), ["initialize", "session/new", "session/prompt", "session/cancel"]);
+  assert.deepEqual(object(f.sent[0]?.params)?.clientCapabilities, {});
+  assert.deepEqual(f.sent[1]?.params, { cwd: "/sample", mcpServers: [server] });
+  assert.deepEqual(object(f.sent[2]?.params)?.prompt, [{ type: "text", text: "prompt text" }]);
+});
+
+for (const method of ["fs/read_text_file", "fs/write_text_file", "terminal/create", "session/unknown", "elicitation/create"]) {
+  it(`TP-27, 28: refuses ${method}`, async t => {
+    const f = wire(t);
+    assert.ok((await f.open()).ok);
+    const running = f.prompt("sample");
+    f.send({ id: "method", method });
+    const answer = f.sent.find(frame => frame.id === "method");
+    if (method === "elicitation/create") {
+      assert.deepEqual(answer?.result, { action: "decline" });
+      f.finish();
+      assert.ok((await running).ok);
+    } else {
+      assert.equal(object(answer?.error)?.code, -32601);
+      assert.deepEqual(await running, err("acp_protocol"));
+      assert.equal(f.stops(), 1);
+    }
+  });
+}
+
+for (const method of ["initialize", "session/new", "session/prompt"]) {
+  it(`TP-61: refuses sign-in faults at ${method} without an authenticate request`, async t => {
+    const f = wire(t, { fault: method });
+    const start = await f.open();
+    assert.deepEqual(method === "session/prompt" && start.ok ? await f.prompt("sample") : start, err("devin_not_signed_in"));
+    assert.equal(DEVIN_ERRORS.devin_not_signed_in.status, 401);
+    assert.match(DEVIN_ERRORS.devin_not_signed_in.text, /devin auth login/);
+    assert.equal(f.sent.some(frame => frame.method === "authenticate"), false);
+  });
+}
+
+it("TP-65: refuses a different protocol version", async t => {
+  const f = wire(t, { protocol: 2 });
+  assert.deepEqual(await f.open(), err("acp_protocol"));
+  assert.equal(DEVIN_ERRORS.acp_protocol.status, 502);
+});
+
+const request = { model: "devin:swe-2", max_tokens: 10, messages: [{ role: "user", content: "Hello" }],
+  tools: [{ name: "Read", input_schema: { type: "object" } }] };
+const limits = { maxConversations: 4, maxLiveProcesses: 4, maxActivePrompts: 4, maxHeldCalls: 4,
+  conversationIdleMs: 10_000, toolCallWindowMs: 5, startTimeoutMs: 1_000, requestTimeoutMs: 1_000, streamIdleTimeoutMs: 1_000,
+  maxPromptBytes: 20_000, maxRunOutputTokens: 100 };
+const manager = (t: TestContext, script: Script = {}) => {
+  const started: ReturnType<typeof wire>[] = [];
+  const contexts: Parameters<AcpConversationDeps<DevinProfileError>["start"]>[0][] = [];
+  const failures: string[] = [], ends: string[] = [], prompts: string[] = [], uses: { id: string; name: string }[][] = [];
+  let stopped = 0, window: (() => void) | undefined;
+  const c = createAcpConversations(limits, {
+    schedule: (ms, call) => {
+      if (ms === limits.toolCallWindowMs) window = call;
+      return () => { if (window === call) window = undefined; };
+    }, report: () => {},
+    start: async context => {
+      contexts.push(context);
+      const f = wire(t, script, context);
+      started.push(f);
+      assert.ok((await f.open(context.model)).ok);
+      return ok({ bridgeName, checkControls: async () => ok(undefined), cancel: f.client.cancel,
+        revoke: () => {}, stop: async () => { stopped++; },
+        prompt: text => { prompts.push(text); return f.prompt(text); } });
+    },
+  }, devinProfile.conversation);
+  t.after(c.close);
+  const submit = (body: unknown = request) => c.submit(model, body, { signal: new AbortController().signal,
+    text: () => {}, tools: calls => { uses.push([...calls]); }, end: result => { ends.push(result.stopReason); },
+    fail: error => { failures.push(error); } });
+  return { submit, contexts, failures, ends, prompts, uses, stopped: () => stopped, closeWindow: () => window?.(),
+    client: () => { const f = started.at(-1); assert.ok(f); return f; }, close: c.close };
+};
+const tick = () => new Promise<void>(resolve => setImmediate(resolve));
+const report = (fields: object = tool) => update("tool_call", fields);
+
+for (const order of devinFakeOrders) {
+  it(`TP-94: admits the named call once in order ${order}`, async t => {
+    const f = manager(t);
+    assert.ok(f.submit().ok);
+    await tick();
+    const client = f.client();
+    const context = f.contexts[0];
+    assert.ok(context);
+    let answers = 0;
+    const steps = {
+      U: () => client.send(report()), P: () => client.permission(tool),
+      H: () => assert.ok(context.currentTurn()?.hold({ name: "Read", input: {}, session: {}, requestId: 1,
+        isOpen: () => answers === 0, answer: () => { answers++; return true; } }).ok),
+    };
+    for (const step of order) steps[step as keyof typeof steps]();
+    f.closeWindow();
+    await tick();
+    assert.deepEqual(client.answer(), selected("yes"));
+    assert.equal(f.uses.length, 1);
+    const use = f.uses[0]?.[0];
+    assert.equal(use?.name, "Read");
+    assert.match(use.id, /^toolu_devin_[a-f0-9]{32}$/);
+    assert.ok(f.submit({ ...request, messages: [...request.messages, { role: "assistant", content: [use] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: use.id, content: "done" }] }] }).ok);
+    await tick();
+    assert.equal(answers, 1);
+    client.finish();
+    await tick();
+    assert.deepEqual(f.ends, ["end_turn"]);
+  });
+}
+
+it("admits the only held match after the window and rejects a new call", async t => {
+  const f = manager(t);
+  assert.ok(f.submit().ok);
+  await tick();
+  const context = f.contexts[0];
+  assert.ok(context);
+  const client = f.client();
+  client.send(report());
+  assert.ok(context.currentTurn()?.hold({ name: "Read", input: {}, session: {}, requestId: 1,
+    isOpen: () => true, answer: () => true }).ok);
+  f.closeWindow();
+  await tick();
+  client.permission(tool);
+  assert.deepEqual(client.answer(), selected("yes"));
+  client.permission({ ...tool, toolCallId: "new" });
+  assert.deepEqual(client.answer(), selected("no"));
+  await tick();
+  assert.equal(f.stopped(), 1);
+});
+
+it("TP-138: keeps the known call ID across prompt boundaries", async t => {
+  const f = manager(t);
+  assert.ok(f.submit().ok);
+  await tick();
+  const client = f.client();
+  const chunk = update("agent_message_chunk", { content: { type: "text", text: "Reply" } });
+  const late = update("tool_call_update", { toolCallId: "call", status: "failed" });
+  client.send(report(), chunk);
+  client.finish();
+  await tick();
+  client.send(late);
+  assert.ok(f.submit({ ...request, messages: [...request.messages, { role: "assistant", content: "Reply" },
+    { role: "user", content: "Next" }] }).ok);
+  await tick();
+  client.send(late, chunk);
+  client.finish();
+  await tick();
+  assert.equal(f.contexts.length, 1);
+  assert.deepEqual(f.ends, ["end_turn", "end_turn"]);
+  assert.deepEqual(f.failures, []);
+  client.send(update("tool_call_update", { ...tool, rawInput: {}, status: "failed" }));
+  assert.equal(client.stops(), 0);
+  await tick();
+  assert.equal(f.stopped(), 1);
+});
+
+for (const scenario of ["reconnect", "prompt_connect"]) {
+  it(`TP-176: uses one simulated MCP session with ${scenario}`, async t => {
+    const root = await mkdtemp(join(await realpath(tmpdir()), "devin-profile-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const fake = await prepareDevinFake(root, scenario);
+    const env = { PATH: fake.path, TMPDIR: root };
+    const launches: (readonly string[])[] = [];
+    const children = new Map<number, ReturnType<typeof fake.spawn>>();
+    const runner = createDevinRunner(join(fake.path, "devin"), { home: root, env, fs: hostFs(root, env),
+      spawn: (path, args, options) => {
+        launches.push(args);
+        const child = fake.spawn(path, args, options);
+        if (child.pid !== undefined) children.set(child.pid, child);
+        return child;
+      }, signalGroup: (pid, signal) => {
+        const child = children.get(pid);
+        return child !== undefined && child.exitCode === null && child.signalCode === null && child.kill(signal);
+      } });
+    const folders = { cwd: root, home: root, configHome: root, sessions: root };
+    const started = await runner.start({ kind: "acp", modelId: model, folders, versionFolders: folders });
+    assert.ok(started.ok, JSON.stringify(started));
+    const child = started.value;
+    t.after(async () => { child.killGroup(); await child.exited; });
+    const bridge = createAcpBridge({ path: "/bridge", capabilityHeader: "x-subswitch-capability",
+      requestRefused: "Request refused", callRefused: "Call refused", methodNotFound: "Method not found" });
+    const statuses: number[] = [];
+    const http = await loopback();
+    t.after(async () => { bridge.close(); await http.close(); });
+    http.use((req, res) => {
+      res.once("finish", () => { statuses.push(res.statusCode); });
+      void bridge.handle(req, res).catch(() => res.destroy());
+    });
+    const bound = bridge.bind({ port: http.port, bridgeName, conversationId: "devin-1", process: child,
+      maxTurnCalls: 256, maxHeldCalls: 1, holdTimeoutMs: 1_000, currentTurn: () => undefined });
+    assert.ok(bound.ok);
+    const text: unknown[] = [];
+    const client = createAcpClient<DevinProfileError | "start_failed" | "acp_protocol" | "process_exited">(child, devinProfile.client, {
+      bridgeName, tools: () => undefined, onFailure: () => {}, onPermissionRejected: () => {},
+      onUpdate: update => { if (update.sessionUpdate === "agent_message_chunk") text.push(update.content); },
+    });
+    assert.ok((await client.open({ cwd: root, server: bound.value.server, model, timeoutMs: 2_000 })).ok);
+    if (scenario === "prompt_connect") assert.deepEqual(statuses, []);
+    assert.ok((await client.prompt([{ type: "text", text: "Prompt on stdin" }], 2_000)).ok);
+    assert.deepEqual(launches, [["--version"], ["--config", join(root, "devin/config.json"), "--sandbox",
+      "acp", "--process-model", "in-process", "--model", model]]);
+    assert.deepEqual(statuses, scenario === "reconnect" ? [400, 200, 202, 404, 200] : [400, 200, 202]);
+    assert.deepEqual(text, [{ type: "text", text: "Sample reply" }]);
+  });
+}
+
+it("pins the limits, prefixes, and reply policy of the Devin route", () => {
+  const { conversation: p, client } = devinProfile;
+  assert.equal(client.maxTurnBytes, 256 * 1024 * 1024);
+  assert.equal(client.transportEnd, "process_exited");
+  assert.deepEqual([p.maxTurnCalls, p.finishedCalls, p.usageScope, p.reuseAfterCancel, p.repeat, p.restartKeepsLimits],
+    [256, "conversation", "record_only", false, "any", true]);
+  assert.deepEqual([p.conversationIdPrefix, devinProfile.messageIdPrefix, devinProfile.usageStem], ["devin-", "msg_devin_", "devin-usage"]);
+  assert.deepEqual([p.keepStartFault("model_unavailable"), p.keepStartFault("relay_shutting_down"), p.keepStartFault("acp_protocol")],
+    [false, false, true]);
+  assert.equal(p.finalStatus({ status: "failed" }, 0, 1), false);
+  assert.deepEqual(p.classifyEnd({ stopReason: "end_turn" }, { textBytes: 0, calls: 0 }), err("quota"));
+  assert.deepEqual(p.classifyEnd({ stopReason: "refusal" }, { textBytes: 1, calls: 0 }), err("refusal"));
+});
+
+for (const bad of [
+  { toolCallId: "call", name: "Read" }, devinFakeCall("ssbcdefghijklmnop"),
+  { ...tool, rawInput: { server_name: bridgeName, tool_name: "bad name" } },
+  { ...tool, _meta: { "cognition.ai/inferenceToolName": "mcp_list_tools" } },
+  { ...tool, _meta: undefined }, { ...tool, rawInput: undefined },
+]) {
+  it(`TP-8, 9: refuses ${JSON.stringify(bad)} as a report or permission`, async t => {
+    for (const permission of [true, false]) {
+      const f = manager(t);
+      assert.ok(f.submit().ok);
+      await tick();
+      const client = f.client();
+      if (permission) {
+        client.permission(bad, [allowOnce, { kind: "reject_always", optionId: "always" }, rejectOnce]);
+        assert.deepEqual(client.answer(), selected("no"));
+      } else client.send(report(bad));
+      assert.deepEqual(f.failures, ["builtin_tool_blocked"]);
+      await f.close();
+      assert.deepEqual(f.uses, []);
+    }
+  });
+}
+
+it("TP-133: admits a named known id and refuses an id-only request in this phase", async t => {
+  const f = manager(t);
+  assert.ok(f.submit().ok);
+  await tick();
+  const client = f.client();
+  client.send(report());
+  const context = f.contexts[0];
+  assert.ok(context);
+  assert.equal(context.admitPermission("Write", "call"), false);
+  assert.equal(context.admitPermission("Read", undefined), false);
+  client.permission(tool);
+  assert.deepEqual(client.answer(), selected("yes"));
+  client.permission({ toolCallId: "call" });
+  assert.deepEqual(client.answer(), selected("no"));
+  assert.deepEqual(f.failures, ["builtin_tool_blocked"]);
+});
+
+it("TP-139: refuses permission before the first prompt and stops the start", async t => {
+  const f = manager(t, { post: [{ id: "permission", method: "session/request_permission",
+    params: { sessionId: created.sessionId, toolCall: tool, options: [allowOnce, rejectOnce] } }] });
+  assert.ok(f.submit().ok);
+  await tick();
+  assert.deepEqual(f.client().answer(), selected("no"));
+  assert.deepEqual(f.failures, ["builtin_tool_blocked"]);
+  assert.deepEqual(f.prompts, []);
+});
+
+for (const kind of ["allow_once", "allow_always", "reject_once", "reject_always", "unknown"]) {
+  it(`TP-134: excludes switch_bypass with ${kind}`, async t => {
+    const f = wire(t);
+    assert.ok((await f.open()).ok);
+    const running = f.prompt("sample");
+    f.permission(kind === "reject_once" ? {} : tool, [{ kind, optionId: "switch_bypass" }, allowOnce, rejectOnce]);
+    assert.deepEqual(f.answer(), selected(kind === "reject_once" ? "no" : "yes"));
+    f.finish();
+    assert.ok((await running).ok);
+  });
+}
+
+it("refuses ambiguous allow options", async t => {
+  const f = wire(t);
+  assert.ok((await f.open()).ok);
+  const running = f.prompt("sample");
+  f.permission(tool, [allowOnce, { ...allowOnce, optionId: "other" }, rejectOnce]);
+  assert.deepEqual(f.answer(), selected("no"));
+  f.finish();
+  assert.ok((await running).ok);
+});
+
+for (const [label, form, restart] of [
+  ["late result only", forms.after409.lateOnly, false],
+  ["new user text after a late result", forms.after409.followUp, true],
+  ["new user text after an interrupt", forms.afterInterrupt, true],
+  ["only the client interrupt marker", [...forms.afterInterrupt.slice(0, 2),
+    { role: "user", content: forms.afterInterrupt[2]?.content?.slice(0, 2) }], false],
+  ["only a complete reminder", [...forms.after409.lateOnly, { role: "user", content: "<system-reminder>\nnotice\n</system-reminder>\n" }], false],
+  ["a partial reminder", [...forms.after409.lateOnly, { role: "user", content: "<system-reminder>" }], true],
+  ["text after a reminder", [...forms.after409.lateOnly, { role: "user", content: "<system-reminder>notice</system-reminder>next" }], true],
+  ["text between two reminders", [...forms.after409.lateOnly, { role: "user",
+    content: "<system-reminder>one</system-reminder>next<system-reminder>two</system-reminder>" }], true],
+] as const) {
+  it(`classifies the recorded late request form with ${label}`, async t => {
+    const prefix = devinProfile.conversation.toolIdPrefix;
+    const id = `${prefix}${"1".repeat(32)}`;
+    const messages = form.map(message => ({ ...message, content: Array.isArray(message.content)
+      ? message.content.map(block => block.type === "tool_use" ? { type: "tool_use", id, name: "Read", input: {} }
+        : block.type === "tool_result" ? { ...block, tool_use_id: id } : block) : message.content }));
+    const f = manager(t);
+    assert.deepEqual(f.submit({ ...request, messages }), restart ? ok(undefined) : err("result_not_used"));
+    await tick();
+    assert.equal(f.contexts.length, restart ? 1 : 0);
+    if (restart) assert.match(f.prompts[0] ?? "", /Hello|<masked>/);
+  });
+}
+
+for (const method of ["initialize", "session/new"]) {
+  it(`TP-113: stops if ${method} does not reply by the start deadline`, async t => {
+    const f = wire(t, { hang: method });
+    assert.deepEqual(await f.open(model, 20), err("start_timeout"));
+    assert.equal(DEVIN_ERRORS.start_timeout.status, 504);
+    assert.equal(f.stops(), 1);
+  });
+}

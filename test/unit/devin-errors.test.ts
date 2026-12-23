@@ -109,12 +109,13 @@ it("TP-66: maps only the known ACP error kinds and gives numeric sign-in and quo
   assert.deepEqual(errors.devinErrorReply(errors.devinPeerError({ code: -32011, data })), errors.DEVIN_ERRORS.quota);
 });
 
-it("names at most 20 valid listed IDs of the requested family", () => {
-  assert.equal(typeof errors.devinErrorReply, "function");
+it("names the wanted model and at most 20 valid offered IDs", () => {
   const listed = Array.from({ length: 21 }, (_, i) => `claude-opus-${i + 1}`);
-  const reply = errors.devinErrorReply({ code: "model_unavailable", model: "Opus", listed: ["opus BAD", "sonnet", null, ...listed] });
+  const reply = errors.devinErrorReply({ code: "model_unavailable", model: "Opus", listed: ["opus BAD", "sonnet", null, "sonnet", ...listed] });
   assert.equal(reply.status, 409);
-  assert.equal(reply.text, `Devin did not list this model. Listed models of this family: ${listed.slice(0, 20).join(", ")}.`);
+  assert.equal(reply.text, `Devin did not list Opus. Listed models: sonnet, ${listed.slice(0, 19).join(", ")}.`
+    + " The `subswitch models` command does not show account offers.");
+  assert.doesNotMatch(errors.devinErrorReply({ code: "model_unavailable", model: "unsafe value" }).text, /unsafe value/);
 });
 
 it("uses the first rendered table error as the text of the 409 repeat reply", () => {

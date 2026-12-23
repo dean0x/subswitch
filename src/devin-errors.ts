@@ -1,7 +1,7 @@
 import type { AcpConversationError } from "./acp-conversation.js";
 import { ACP_FIXED_LIMITS } from "./acp-limits.js";
 import { DEVIN_MIN_VERSION } from "./devin-contract.js";
-import { DEVIN_FAMILIES, isDevinModelId } from "./devin-models.js";
+import { isDevinModelId } from "./devin-models.js";
 import { upstreamStatusToAnthropicError, type AnthropicError } from "./errors.js";
 import { object, ownValue } from "./plain-object.js";
 import { DEVIN_EVENTS as event } from "./provider-events.js";
@@ -113,19 +113,14 @@ export const devinPeerError = (error: { readonly code: number; readonly data?: u
   return boundedSeconds(seconds) ? { code, retryAfterSeconds: seconds } : { code };
 };
 
-const familyParts = (id: string): string[] => id.toLowerCase().split(/[._-]+/);
-const listedFamilyModels = (model: unknown, listed: readonly unknown[]): readonly string[] => {
-  if (!isDevinModelId(model)) return [];
-  const parts = familyParts(model);
-  const family = DEVIN_FAMILIES.find(({ id }) => parts.includes(id));
-  if (family === undefined) return [];
-  const names: string[] = [];
+const listedModels = (listed: readonly unknown[]): readonly string[] => {
+  const names = new Set<string>();
   const limit = Math.min(listed.length, ACP_FIXED_LIMITS.maxAcpLineBytes);
-  for (let i = 0; i < limit && names.length < 20; i++) {
+  for (let i = 0; i < limit && names.size < 20; i++) {
     const id = listed[i];
-    if (isDevinModelId(id) && familyParts(id).includes(family.id)) names.push(id);
+    if (isDevinModelId(id)) names.add(id);
   }
-  return names;
+  return [...names];
 };
 
 const firstReply = (failure: FirstFailure): DevinErrorEntry => {
@@ -137,9 +132,10 @@ const firstReply = (failure: FirstFailure): DevinErrorEntry => {
   if (failure.code === "version_unsupported" && failure.layout === "homebrew") {
     return { ...entry, text: versionText(failure.layout) };
   }
-  if (failure.code === "model_unavailable" && failure.listed !== undefined) {
-    const names = listedFamilyModels(failure.model, failure.listed);
-    if (names.length !== 0) return { ...entry, text: `${entry.text} Listed models of this family: ${names.join(", ")}.` };
+  if (failure.code === "model_unavailable" && isDevinModelId(failure.model)) {
+    const names = listedModels(failure.listed ?? []);
+    const offered = names.length === 0 ? "" : ` Listed models: ${names.join(", ")}.`;
+    return { ...entry, text: `Devin did not list ${failure.model}.${offered} The \`subswitch models\` command does not show account offers.` };
   }
   return entry;
 };

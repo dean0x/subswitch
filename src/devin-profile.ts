@@ -1,0 +1,128 @@
+import type { AcpConversationPolicy } from "./acp-conversation.js";
+import { blocksOf } from "./acp-history.js";
+import { ACP_FIXED_LIMITS } from "./acp-limits.js";
+import type { AcpProfile, AcpProfileFault } from "./acp-profile.js";
+import { isToolName, toolCallId } from "./acp-rpc.js";
+import { DEVIN_START_MODE } from "./devin-contract.js";
+import { devinErrorReply, devinPeerError } from "./devin-errors.js";
+import { isDevinModelId } from "./devin-models.js";
+import { object, ownValue, type ObjectValue } from "./plain-object.js";
+import { DEVIN_EVENTS } from "./provider-events.js";
+import { err, ok } from "./result.js";
+
+export type DevinProfileError = ReturnType<typeof devinPeerError>["code"] | "refusal";
+type Policy = AcpConversationPolicy<never, DevinProfileError>;
+const maxTurnCalls = 256;
+const wrapperName = "mcp_call_tool";
+const inferenceName = (call: ObjectValue | undefined): unknown =>
+  ownValue(object(call?._meta), "cognition.ai/inferenceToolName");
+const bridgeTool: Policy["bridgeTool"] = (call, bridge) => {
+  if (inferenceName(call) !== wrapperName || (call?.name !== undefined && call.name !== wrapperName)) return undefined;
+  const input = object(call?.rawInput);
+  const tool = input?.tool_name;
+  return input?.server_name === bridge && typeof tool === "string" && isToolName(tool) ? tool : undefined;
+};
+const admits = (tool: string, id: string | undefined, tools: ReadonlySet<string> | undefined): boolean =>
+  toolCallId(id) !== undefined && isToolName(tool) && tools?.has(tool) === true;
+
+// ACP and HTTP have different IDs. Match by name only when one held call remains.
+const permissions = new WeakMap<object, Map<string, string>>();
+const admitPermission: Policy["admitPermission"] = ({ tool, callId, tools, windowTools, reportedTool, held, turn }) => {
+  if (turn === undefined || callId === undefined || !admits(tool, callId, tools ?? windowTools)
+    || (reportedTool !== undefined && reportedTool !== tool)) return false;
+  const granted = permissions.get(turn) ?? new Map<string, string>();
+  if (granted.has(callId) || granted.size >= maxTurnCalls) return false;
+  if (windowTools !== undefined) {
+    const remaining = held.filter(call => call.name === tool).length - [...granted.values()].filter(name => name === tool).length;
+    if (remaining <= 0) return "late_tool_call";
+    if (remaining !== 1) return false;
+  }
+  granted.set(callId, tool);
+  permissions.set(turn, granted);
+  return true;
+};
+
+const modelMatches = (wanted: string, current: string): boolean => {
+  if (current === wanted) return true;
+  const wantedParts = wanted.split(/[._-]/u);
+  return current.split(/[._-]/u).some((_, i, parts) => wantedParts.every((part, j) => part === parts[i + j]));
+};
+const checkModel = (value: unknown, model: string): AcpProfileFault<DevinProfileError> | undefined => {
+  const options: readonly unknown[] = Array.isArray(value) ? value : [];
+  const row = object(options.find(option => object(option)?.id === "model"));
+  if (!Array.isArray(row?.options)) return { error: "acp_protocol" };
+  const offered: readonly unknown[] = row.options;
+  const current = row.currentValue;
+  if (current === "" && offered.length === 0) return { error: "devin_not_signed_in" };
+  if (!isDevinModelId(current) || !isDevinModelId(model)) return { error: "acp_protocol" };
+  if (modelMatches(model, current)) return undefined;
+  const listed = new Set<string>();
+  for (let i = 0; i < offered.length && i < ACP_FIXED_LIMITS.maxAcpLineBytes && listed.size < 20; i++) {
+    const id = object(offered[i])?.value;
+    if (isDevinModelId(id)) listed.add(id);
+  }
+  return { error: "model_unavailable", detail: devinErrorReply({ code: "model_unavailable", model, listed: [...listed] }).text };
+};
+const isStartMode = (current: unknown): boolean => current === DEVIN_START_MODE;
+const checkMode = (current: unknown): AcpProfileFault<DevinProfileError> | undefined =>
+  isStartMode(current) ? undefined : { error: "controls_unavailable" };
+
+const reminderStart = "<system-reminder>";
+const reminderEnd = "</system-reminder>";
+const isNewText = (text: string): boolean => {
+  if (text === "[Request interrupted by user for tool use]") return false;
+  const value = text.trim();
+  if (value.length === 0) return false;
+  return !value.startsWith(reminderStart) || !value.endsWith(reminderEnd)
+    || value.indexOf(reminderEnd) !== value.length - reminderEnd.length || value.indexOf(reminderStart, reminderStart.length) !== -1;
+};
+const lostResults: Policy["lostResults"] = ({ suffix, matchedHeld, hasForeign }) =>
+  !matchedHeld && !hasForeign && suffix.some(message => message.role === "user" && blocksOf(message).some(block =>
+    block.type === "text" && typeof block.text === "string" && isNewText(block.text))) ? "restart" : "refuse";
+
+const client = {
+  selectModel: false,
+  bridgeTool,
+  admitPermission: (tool, id, tools) => admits(tool, id, tools()),
+  maxTurnBytes: 256 * 1024 * 1024,
+  neverSelect: new Set(["switch_bypass"]),
+  pickAllow: candidates => candidates.length === 1 ? candidates[0] : undefined,
+  clientMethod: method => method === "elicitation/create" ? "decline" : "stop",
+  transportEnd: "process_exited",
+  peerError: error => {
+    const failure = devinPeerError(error);
+    return failure.code === "quota" && failure.retryAfterSeconds !== undefined
+      ? { error: failure.code, detail: devinErrorReply(failure).text } : failure.code;
+  },
+  checkSession: (kind, frame, model) => {
+    if (kind === "reply") return checkModel(frame.configOptions, model) ?? checkMode(object(frame.modes)?.currentModeId);
+    if (frame.sessionUpdate === "config_option_update") return checkModel(frame.configOptions, model);
+    if (frame.sessionUpdate === "current_mode_update") return checkMode(frame.currentModeId);
+    return undefined;
+  },
+} satisfies AcpProfile<DevinProfileError>;
+
+const conversation: Policy = {
+  maxTurnCalls,
+  finalStatus: () => false,
+  usageScope: "record_only",
+  finishedCalls: "conversation",
+  reuseAfterCancel: false,
+  repeat: "any",
+  restartKeepsLimits: true,
+  keepStartFault: error => error !== "model_unavailable" && error !== "relay_shutting_down",
+  classifyEnd: (end, { textBytes, calls }) => {
+    if (end.stopReason === "refusal") return err("refusal");
+    if (end.stopReason === "end_turn" && textBytes === 0 && calls === 0) return err("quota");
+    return ok(end);
+  },
+  lostResults,
+  admitPermission,
+  toolIdPrefix: "toolu_devin_",
+  conversationIdPrefix: "devin-",
+  resolveModel: model => model,
+  bridgeTool,
+  hasToolIdentity: update => update.name !== undefined || update.rawInput !== undefined || inferenceName(update) !== undefined,
+};
+
+export const devinProfile = { client, conversation, messageIdPrefix: "msg_devin_", usageStem: "devin-usage", events: DEVIN_EVENTS } as const;
