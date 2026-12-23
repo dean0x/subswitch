@@ -9,10 +9,10 @@ import { createAcpBridge } from "../../src/acp-bridge.js";
 import { isTrustedBinaryFile } from "../../src/binary-trust.js";
 import { createCliGroupOwner, trackCliProcess, type CliSpawn } from "../../src/cli-process.js";
 import { isSameBinaryFile, type CliBinaryStat } from "../../src/cli-binary.js";
-import { DEVIN_CONFIG_PATH, DEVIN_TELEMETRY_PATH, DEVIN_VERSION_MAX_BYTES } from "../../src/devin-contract.js";
+import { DEVIN_CONFIG_PATH, DEVIN_TELEMETRY_PATH, DEVIN_VERSION_LINE, DEVIN_VERSION_MAX_BYTES } from "../../src/devin-contract.js";
 import { createDevinRunner, devinChildEnv, devinDataHome, type DevinRunnerIo } from "../../src/devin-runner.js";
 import { prepareDevinWorkspaces, type DevinWorkspace } from "../../src/devin-workspace.js";
-import { createWire, inspectSession, maskText, MAX_WIRE, modelFacts, observeMcp, safeId } from "./devin-live-step1.js";
+import { createWire, inspectSession, maskText, MAX_WIRE, modelFacts, observeMcp, safeId, shapeText } from "./devin-live-step1.js";
 import { askLine, close, confirmLive, parseArguments, privateFolder, type GateIO, type Mode } from "./live-check-shared.js";
 
 const CAPS = { acp: 10, auth: 2, models: 1, version: 1, ps: 32 } as const;
@@ -321,12 +321,12 @@ async function runStep1(root: string, mode: Mode, caller: GateIO["env"], realHom
     const trust = runner.checkLayout();
     const version = await runner.checkVersion(versionFolders, signal);
     const versionProcesses = await after();
-    const parsedVersion = /^(?:devin )?((?:0|[1-9]\d{0,8})(?:\.(?:0|[1-9]\d{0,8})){2})(?:\r?\n)?$/u.exec(versionText());
+    const parsedVersion = DEVIN_VERSION_LINE.exec(versionText());
     const grammar = parsedVersion?.[0] === versionText() && parsedVersion !== null;
     record("version", [23, "TP-125", 18], version.ok && orphanFree(versionProcesses), {
       trust: trust.ok ? "accepted" : trust.error.code, layout: trust.ok ? trust.value.layout : null,
       grammar, version: grammar ? parsedVersion?.[1] : null, ...versionExit, ...versionProcesses,
-      ...(version.ok ? {} : { fault: version.error.code, masked: maskText(versionText()) }),
+      ...(version.ok ? {} : { fault: version.error.code, masked: maskText(versionText()), shape: shapeText(versionText()) }),
     });
     if (!version.ok) return report();
     const binary = version.value.binaryPath;

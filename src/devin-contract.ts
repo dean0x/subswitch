@@ -3,3 +3,6 @@ export const DEVIN_VERSION_MAX_BYTES = 4_096;
 export const DEVIN_VERSION_TIMEOUT_MS = 5_000;
 export const DEVIN_CONFIG_PATH = "devin/config.json";
 export const DEVIN_TELEMETRY_PATH = "../libexec/devin-telemetry";
+// The CLI prints one release number and its commit id. Extra output and pre-release builds are unverified.
+export const DEVIN_VERSION_LINE =
+  /^(?:devin )?((0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8}))(?: \([0-9a-f]{7,40}\))?(?:\r?\n)?$/;

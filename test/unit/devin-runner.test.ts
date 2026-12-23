@@ -69,7 +69,7 @@ const fixture = (options: {
       }
       setImmediate(() => {
         if (isVersion) options.onVersion?.();
-        stdout.end(isVersion ? options.version ?? "devin 3000.17.27\n" : "");
+        stdout.end(isVersion ? options.version ?? "devin 3000.17.27 (0a1b2c3d4e5f)\n" : "");
         stderr.end();
         child.emit("close", 0, null);
       });
@@ -146,8 +146,9 @@ for (const [name, options] of [
   });
 }
 
-for (const version of ["3000.17.27", "3000.17.28", "3000.18.0", "3001.0.0"]) {
-  it(`starts ACP with release ${version}`, async () => {
+for (const version of ["3000.17.27", "3000.17.28", "3000.18.0", "3001.0.0",
+  "devin 3000.17.27\n", "devin 3000.18.2 (0a1b2c3d4e5f)\n"]) {
+  it(`starts ACP with release ${version.trim()}`, async () => {
     const { runner, calls } = fixture({ version });
     assert.equal((await runner.start(acp)).ok, true);
     assert.deepEqual(calls.map(([, argv]) => argv), [versionArgv, acpArgv]);
@@ -157,6 +158,9 @@ for (const version of ["3000.17.27", "3000.17.28", "3000.18.0", "3001.0.0"]) {
 for (const [name, version] of [
   ["below the floor", "3000.17.26"], ["not a release number", "unknown version"],
   ["a pre-release", "3000.17.27-beta"], ["with extra output", "3000.17.27\nextra"],
+  ["below the floor with a commit id", "devin 3000.17.9 (0a1b2c3d4e5f)\n"],
+  ["followed by other text in brackets", "devin 3000.17.27 (nightly build)\n"],
+  ["followed by a commit id and more output", "devin 3000.17.27 (0a1b2c3d4e5f) dirty\n"],
 ] as const) {
   it(`does not start ACP when the version is ${name}`, async () => {
     const { runner, calls } = fixture({ version, env: { DEVIN_MIN_VERSION: "0.0.0" } });

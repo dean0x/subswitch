@@ -8,7 +8,7 @@ import {
   readCliCommandOutput, trackCliProcess, type CliProcess, type CliSpawn, type SignalGroup, type createCliGroupOwner,
 } from "./cli-process.js";
 import { cliChildEnv } from "./cursor-runner.js";
-import { DEVIN_CONFIG_PATH, DEVIN_MIN_VERSION, DEVIN_TELEMETRY_PATH, DEVIN_VERSION_MAX_BYTES,
+import { DEVIN_CONFIG_PATH, DEVIN_MIN_VERSION, DEVIN_TELEMETRY_PATH, DEVIN_VERSION_LINE, DEVIN_VERSION_MAX_BYTES,
   DEVIN_VERSION_TIMEOUT_MS } from "./devin-contract.js";
 import { isDevinModelId } from "./devin-models.js";
 import { err, ok, type Result } from "./result.js";
@@ -119,9 +119,6 @@ const commandArgs = (form: DevinArgv): Result<readonly string[], DevinStartFault
   }
 };
 
-// Accept one release number. Extra output and pre-release builds are unverified.
-const VERSION = /^(?:devin )?((0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8}))(?:\r?\n)?$/;
-
 export const createDevinRunner = (binaryPath: string | undefined, io: DevinRunnerIo): DevinRunner => {
   const check = () => checkInstall(binaryPath, io);
   const spawnChecked = ({ install }: CheckedInstall, args: readonly string[], folders: DevinCommandFolders,
@@ -156,7 +153,7 @@ export const createDevinRunner = (binaryPath: string | undefined, io: DevinRunne
       failed: "version_unsupported", aborted: "relay_shutting_down", timeout: "version_unsupported", waitForStop: true,
     });
     if (!output.ok) return output.error === "relay_shutting_down" ? stopping : unsupported;
-    const version = supportedCliVersion(output.value, VERSION, DEVIN_MIN_VERSION);
+    const version = supportedCliVersion(output.value, DEVIN_VERSION_LINE, DEVIN_MIN_VERSION);
     return version.ok ? ok({ checked: checked.value, version: version.value }) : unsupported;
   };
 

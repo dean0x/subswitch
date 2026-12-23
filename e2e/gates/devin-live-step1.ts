@@ -21,6 +21,9 @@ export const maskText = (text: string) => {
   return { lineCount: text === "" ? 0 : lines.length, lines: text === "" ? [] : lines.slice(0, 64).map(line =>
     line.trim().split(/\s+/u, 64).filter(Boolean).map(word => WORDS.has(word.toLowerCase()) ? word.toLowerCase() : "<word>").join(" ")) };
 };
+// The shape shows the length and the character class of each part, and no text of the CLI.
+export const shapeText = (text: string): string => text.slice(0, 200)
+  .replace(/[a-z]/gu, "a").replace(/[A-Z]/gu, "A").replace(/\d/gu, "9").replace(/[^aA9\s().+_-]/gu, "?");
 const json = (text: string): unknown => { try { return JSON.parse(text); } catch { return undefined; } };
 const type = (value: unknown) => value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
 const fields = (value: unknown) => Object.entries(object(value) ?? {}).slice(0, 64)

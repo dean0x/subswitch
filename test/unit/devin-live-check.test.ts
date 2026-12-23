@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
 import { createLedger, hostFs, runDevinGate } from "../../e2e/gates/devin-live-check.js";
-import { sendStep1Request } from "../../e2e/gates/devin-live-step1.js";
+import { sendStep1Request, shapeText } from "../../e2e/gates/devin-live-step1.js";
 
 type DevinFs = ReturnType<typeof hostFs>;
 const temp = async (t: TestContext) => {
@@ -64,6 +64,12 @@ for (const [scenario, fault, later] of [
     if (scenario === "hang") assert.match(JSON.stringify(report.checks), /"signal":"SIGKILL"/);
   });
 }
+
+it("shows an unknown version line only as character classes", () => {
+  assert.equal(shapeText("devin 3000.17.27 (Ab12-x)\n"), "aaaaa 9999.99.99 (Aa99-a)\n");
+  assert.equal(shapeText("user@host/\u00e9"), "aaaa?aaaa??");
+  assert.equal(shapeText("x".repeat(500)).length, 200);
+});
 
 it("blocks every request method except initialize and session/new before a write", () => {
   const sent: object[] = [];

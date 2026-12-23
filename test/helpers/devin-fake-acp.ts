@@ -41,7 +41,7 @@ async function runFake(name: string, args: string[]) {
   const diag = () => process.stderr.write(`${side}: ${account} ${privateText}\n`);
   const json = (value: unknown) => process.stdout.write(`${JSON.stringify(value)}\n`);
   const signedOut = basename(process.env["XDG_DATA_HOME"] ?? "") === "empty-data" || has("signOut");
-  if (args[0] === "--version") { diag(); process.stdout.write("devin 3000.17.27\n"); return; }
+  if (args[0] === "--version") { diag(); process.stdout.write("devin 3000.17.27 (0a1b2c3d4e5f)\n"); return; }
   if (args[0] === "auth") {
     diag();
     process.stdout.write(`${signedOut ? "not logged in" : "logged in as"} ${account} ${privateText}\n`);
