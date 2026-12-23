@@ -6,7 +6,7 @@ import { runDevinGate } from "../../e2e/gates/devin-live-check.js";
 import { runDevinStep2Scenarios, setup } from "../helpers/devin-step2-scenarios.js";
 
 runDevinStep2Scenarios([
-  "pass", "serial", "repeat", "start-cap", "prompt-cap", "leftover", "phrase", "short-hold", "env",
+  "pass", "serial", "repeat", "start-cap", "prompt-cap", "leftover", "leftover-early-exit", "phrase", "short-hold", "env", "slow-cancel",
 ], { concurrency: 4 });
 
 it("does not combine signals from separate tool calls and reads nested usage", async t => {
@@ -49,6 +49,7 @@ it("prints the closed model, limits and exact prompt list without a start", asyn
   assert.equal(await runDevinGate([...args, "--print", "--model", "swe-2-flash-medium"], io), 0);
   assert.match(out.join("\n"), /swe-2-flash-medium; 9 ACP starts; 14 prompts; 540 s per ACP;.*900 s total/u);
   assert.match(out.join("\n"), /extra usage and auto-reload/u);
+  assert.ok(out.includes("Prompts 5 to 9 run first."));
   assert.equal(out.filter(line => /^\d\. /u.test(line)).length, 9);
   assert.equal(out.filter(line => /^Repeat of [1-4],/u.test(line)).length, 4);
   assert.deepEqual(await readdir(root), []);

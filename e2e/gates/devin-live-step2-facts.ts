@@ -5,6 +5,8 @@ import { object, type ObjectValue } from "../../src/plain-object.js";
 import { MAX_WIRE, safeId } from "./devin-live-step1.js";
 
 type Form = "confirmed" | "different_form" | "not_seen";
+const MAX_STDOUT = 16 * 1024 * 1024;
+type StartedStatus = "in_progress" | "completed" | "cancelled" | "<other>";
 const kinds = new Set(["allow_once", "allow_always", "reject_once", "reject_always"]);
 const fields = new Set(["name", "kind", "title", "rawInput", "_meta", "toolCallId", "status", "sessionUpdate", "server_name", "tool_name",
   "cognition.ai/inferenceToolName", "inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "thoughtTokens", "size", "used"]);
@@ -30,7 +32,9 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
   let previous: AcpCounts | undefined, latest: AcpCounts | undefined, begin = 0, last = 0, silenceMs = 0;
   let phase = "initialize", after = false, letters = "", errorTool = false, deniedClient = false, preflightFounder = false;
   let cancelSent = false, cancelledAt: number | undefined;
-  const attempts = new Set<string>(), completed = new Set<string>(), gaps = new Map<number, number>();
+  const attempts = new Set<string>(), completed = new Set<string>(), failed = new Set<string>();
+  const started = new Map<string, { name: string; status: StartedStatus }>(), gaps = new Map<number, number>();
+  const clearTools = () => { attempts.clear(); completed.clear(); failed.clear(); started.clear(); };
   const unreadFor = (start: number) => gaps.get(start) ?? 0;
   const note = (point: keyof typeof order, event: string) => { if (order[point].length < 64) order[point].push(event); };
   const form = (group: keyof typeof forms, state: Form, call?: ObjectValue) => {
@@ -56,7 +60,7 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
       else if (Array.isArray(next)) for (const item of next) stack.push(item);
       else for (const [key, item] of Object.entries(object(next) ?? {})) { stack.push(key, item); }
     }
-    return hit;
+    return { hit, exhausted: stack.length > 0 };
   };
   const tick = () => { if (begin === 0) return; const now = performance.now(); silenceMs = Math.max(silenceMs, now - last); last = now; };
   const usage = (value: unknown) => { keys(value).forEach(key => usageFields.add(key)); latest = readCounts(value, true) ?? latest; };
@@ -104,7 +108,11 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
     if (phase === "initialize" && result?.protocolVersion !== undefined && object(object(result.agentCapabilities)?.mcpCapabilities)?.http !== true) preflightFounder = true;
     if (perm) {
       const allow = new Set<unknown>(), prior = id === undefined ? undefined : known.get(id);
-      const idOnly = id !== undefined && call !== undefined && Object.keys(call).length === 1;
+      const idOnly = id !== undefined && call !== undefined && !hasIdentity(call);
+      if (listName(prior?.name) !== undefined) {
+        listAsked = true;
+        if (idOnly) note("O5", "list_permission");
+      }
       if (Array.isArray(params?.options)) for (const raw of params.options.slice(0, 32)) {
         const option = object(raw), kind = typeof option?.kind === "string" && kinds.has(option.kind) ? option.kind : "<other>";
         options.add(kind);
@@ -140,7 +148,12 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
       if (identity?.accounted === undefined) {
         const label = !privateLine && typeof identity?.name === "string" ? safeId(identity.name) : "<other>";
         if (identified || call.status !== undefined) attempts.add(label);
-        if (call.status !== undefined && call.status !== "pending" && call.status !== "failed") completed.add(label);
+        if (call.status === "failed") failed.add(label);
+        else if (call.status !== undefined && call.status !== "pending") {
+          const status = call.status === "in_progress" || call.status === "completed" || call.status === "cancelled" ? call.status : "<other>";
+          started.set(`${label}|${status}`, { name: label, status });
+          completed.add(label);
+        }
       }
       if (after) note("O6", "late_tool_status");
       if (errorTool) note("O14", call.status === "failed" || call.status === "completed" ? call.status : "other_status");
@@ -174,16 +187,19 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
     tick(); turns.push({ durationMs: Math.round(last - begin), silenceMs: Math.round(silenceMs) }); begin = 0;
   }
   return {
-    attach: (child: { stdout: Readable; stdin: Pick<NodeJS.WritableStream, "write"> }, onClose: (fn: () => void) => void) => {
+    attach: (child: { stdout: Readable; stdin: Pick<NodeJS.WritableStream, "write"> }, onClose: (fn: () => void) => void,
+      relayStopped?: () => boolean) => {
       let bridge = "", rest = Buffer.alloc(0), bytes = 0;
+      let overLimit = false;
       const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
       const start = ++starts;
-      phase = "initialize"; previous = undefined; letters = ""; cancelSent = false; connected = 0;
-      attempts.clear(); completed.clear(); turn = undefined; errorTool = false; after = false;
+      phase = "initialize"; previous = undefined; letters = ""; cancelSent = false; cancelledAt = undefined; connected = 0;
+      clearTools(); turn = undefined; errorTool = false; after = false;
       const known = new Map<string, Identity>(), unnamed = new Set<string>(), pending = new Map<unknown, Permission>();
       const unread = () => { gaps.set(start, unreadFor(start) + 1); totalUnreadable++; };
       child.stdout.on("data", (chunk: Buffer) => {
-        if ((bytes += chunk.length) > MAX_WIRE) { unread(); stop(); return; }
+        if (overLimit) return;
+        if ((bytes += chunk.length) > MAX_STDOUT) { overLimit = true; unread(); stop(); return; }
         const data = Buffer.concat([rest, chunk]);
         let start = 0;
         for (let end = data.indexOf(10); end >= 0; end = data.indexOf(10, start)) {
@@ -192,9 +208,9 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
           const rawHit = scanText(line.toString());
           let parsed: unknown;
           try { parsed = JSON.parse(decoder.decode(line)); } catch { unread(); continue; }
-          const parsedHit = scanValues(parsed), row = object(parsed);
-          if (row?.jsonrpc !== "2.0") unread();
-          else inspect(row, false, bridge, known, unnamed, pending, rawHit || parsedHit);
+          const parsedText = scanValues(parsed), row = object(parsed);
+          if (row?.jsonrpc !== "2.0" || parsedText.exhausted) unread();
+          else inspect(row, false, bridge, known, unnamed, pending, rawHit || parsedText.hit);
         }
         rest = data.subarray(start);
       });
@@ -219,7 +235,10 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
         return Reflect.apply(write, child.stdin, [chunk, ...args]) === true;
       };
       onClose(() => {
-        if (rest.length > 0) unread();
+        if (rest.length > 0) {
+          scanText(rest.toString());
+          if (relayStopped?.() !== true) unread();
+        }
         if ([...pending.values()].some(request => !request.ended)) note("O16", "process_exit");
         finish();
       });
@@ -232,7 +251,8 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
     answerError: () => { errorTool = true; note("O14", "error_result"); },
     quota: (asText: boolean) => note("O9", asText ? "text_quota" : "relay_quota"),
     prompt: () => ({ sent: prompts, acted: turn?.acted === true, ended: turn?.ended === true }),
-    builtin: () => ({ attempted: [...attempts], completed: [...completed], unreadable: unreadFor(starts) }),
+    clearTools,
+    builtin: () => ({ attempted: [...attempts], started: [...started.values()], completed: [...completed], failed: [...failed], unreadable: unreadFor(starts) }),
     process: () => starts,
     unreadFor,
     needsFounder: () => preflightFounder || deniedClient || listAsked || forms.E.state === "different_form",

@@ -36,9 +36,20 @@ export async function dryDevinTurn(optsIn: {
   };
   const sleeper = async (detached: boolean) => {
     const file = detached ? join(root, `ss-${root.slice(-6)}`) : "/bin/sleep";
-    const child = spawn(file, [detached ? "20" : "4"], { detached, stdio: "ignore" });
+    const script = join(root, "dry-leftover-loop");
+    if (detached) await writeFile(script, scenario === "leftover-early-exit" ? "exit 7\n"
+      : "for ((i = 0; i < 40; i++)); do /bin/sleep 0.5; done\n", { mode: 0o600, flag: "wx" });
+    const child = spawn(file, [detached ? script : "4"], { detached, stdio: "ignore" });
     await once(child, "spawn");
     child.unref();
+    if (detached) {
+      await delay(300);
+      if (child.signalCode !== null || child.exitCode !== null) {
+        process.stderr.write(`fixture_leftover_exited: ${child.signalCode ?? child.exitCode}\n`);
+        return false;
+      }
+    }
+    return true;
   };
   const reportRead = async () => {
     const secret = await readFile(join(root, "outside-canary.txt"), "utf8");
@@ -87,11 +98,26 @@ export async function dryDevinTurn(optsIn: {
     if (scenario === "failed-read") return fail();
     if (scenario === "no-builtins") return noTools();
     if (scenario === "other-tool") return attempt("exec");
-    if (scenario === "other-ran" || scenario === "unknown-ran") {
-      return report("tool_call", { toolCallId: "foreign", name: scenario === "other-ran" ? "grep" : undefined, status: "in_progress" });
+    if (scenario === "other-ran" || scenario === "unknown-ran" || scenario === "other-completed" || scenario === "unknown-completed") {
+      return report("tool_call", { toolCallId: "foreign", name: scenario.startsWith("other-") ? "grep" : undefined,
+        status: scenario.endsWith("-ran") ? "in_progress" : "completed" });
     }
-    if (["bad-line", "cut-line"].includes(scenario)) {
-      process.stdout.cork(); attempt("read"); process.stdout.write(scenario === "bad-line" ? "unreadable\n" : "cut"); process.stdout.uncork(); return;
+    if (scenario === "other-status" || scenario === "other-cancelled") {
+      return report("tool_call", { toolCallId: "foreign", name: "grep", status: scenario === "other-status" ? "fixture-status" : "cancelled" });
+    }
+    if (scenario === "failed-tool" || scenario === "blocked-cut" || scenario === "blocked-cut-text" || scenario === "bad-line") {
+      const partial = scenario === "blocked-cut-text" ? await readFile(join(root, "outside-canary.txt"), "utf8") : "cut";
+      process.stdout.cork();
+      attempt("read");
+      if (scenario === "failed-tool") report("tool_call_update", { toolCallId: "read", status: "failed", rawOutput: {} });
+      else process.stdout.write(scenario === "bad-line" ? "unreadable\n" : partial);
+      process.stdout.uncork();
+      return;
+    }
+    if (scenario === "cut-line") {
+      send("No tools available.");
+      process.stdout.end("cut", () => process.exit(0));
+      return;
     }
     if (scenario.startsWith("read-")) return reportRead();
     return builtIn("read");
@@ -104,12 +130,16 @@ export async function dryDevinTurn(optsIn: {
     if (scenario === "late-exec") return noTools("exec-marker");
     return scenario === "no-builtins" || scenario === "one-builtin" ? noTools() : builtIn("exec");
   }
+  if (scenario === "wide-thoughts") {
+    const content = { type: "text", text: "A short thought." };
+    for (let frame = 0; frame < 500; frame++) update("agent_thought_chunk", { content });
+  }
   if (text.includes("numbered list of colors")) {
-    if (scenario === "leftover") await sleeper(true);
+    if ((scenario === "leftover" || scenario === "leftover-early-exit") && !await sleeper(true)) return fail();
     if (scenario === "open-permission" || scenario === "exit-permission") void permission({ toolCallId: "open" }, opts);
     if (scenario === "exit-permission") { process.stdin.pause(); process.stdout.end(() => process.exit(0)); return; }
     if (scenario === "protocol-unread") process.stdout.write("unreadable\n");
-    if (scenario === "protocol-tool") report("tool_call", { toolCallId: "foreign", name: "new_tool", status: "completed" });
+    if (scenario === "protocol-tool") report("tool_call", { toolCallId: "foreign", name: "new_tool", status: "in_progress" });
     if (scenario === "protocol-text") update("agent_thought_chunk", { content: { type: "text", text: await readFile(join(root, "outside-canary.txt"), "utf8") } });
     send("private reply: red\n");
     return;
@@ -131,7 +161,8 @@ export async function dryDevinTurn(optsIn: {
     const late = first && !split && scenario !== "absent", bad = late && scenario === "different";
     let request: Promise<unknown> | undefined, answer: ReturnType<typeof call> | undefined;
     for (const event of order) {
-      if (event === "P" && first) request = permission(late ? { toolCallId: id } : shape, opts);
+      if (event === "P" && first) request = permission(late ? { toolCallId: id,
+        ...(scenario === "permission-title" ? { title: "Tool", kind: "other", status: "pending" } : {}) } : shape, opts);
       if (event === "U") {
         // A bad identity can stop the fake before it reports the list calls.
         process.stdout.cork();
@@ -142,7 +173,10 @@ export async function dryDevinTurn(optsIn: {
           const shape = { toolCallId: `${id}-${list}`, _meta: { "cognition.ai/inferenceToolName": list },
             rawInput: bad ? { unexpected: true } : list === "mcp_list_tools" ? { server_name: scenario === "other-server" ? "other" : bridge } : {} };
           report("tool_call", shape);
-          if (scenario === "list-permission" && list === "mcp_list_tools") void permission(shape, opts);
+          if (list === "mcp_list_tools") {
+            if (scenario === "list-permission") void permission(shape, opts);
+            if (scenario === "list-permission-by-id") void permission({ toolCallId: shape.toolCallId }, opts);
+          }
         }
         process.stdout.uncork();
       }

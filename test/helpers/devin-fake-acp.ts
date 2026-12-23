@@ -153,9 +153,14 @@ async function runFake(name: string, args: string[]) {
       if (step2 !== undefined) {
         update("agent_message_chunk", { content: { type: "text", text: "late private reply" } });
         if (name === "step2:no-cancel-reply") return;
-        await new Promise(resolve => setTimeout(resolve, 50));
+        await new Promise(resolve => setTimeout(resolve, name === "step2:slow-cancel" ? 4_300 : 50));
       }
-      if (leg !== "stuck") json({ jsonrpc: "2.0", id: pendingPrompt, result: { stopReason: "cancelled" } });
+      if (leg !== "stuck") {
+        process.stdout.cork();
+        json({ jsonrpc: "2.0", id: pendingPrompt, result: { stopReason: "cancelled" } });
+        if (name === "step2:cancel-cut") process.stdout.write("cut");
+        process.stdout.uncork();
+      }
       return;
     }
     if (frame?.method === "session/prompt") {

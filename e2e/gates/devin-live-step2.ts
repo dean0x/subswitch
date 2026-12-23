@@ -22,7 +22,7 @@ import { close, objectFromJson, type GateIO, type Mode } from "./live-check-shar
 // Time: the 280 s of planned waits, 40 s for each prompt and 5 s for each start, rounded up to a full minute.
 const LIMITS = { starts: 9, prompts: 14, totalMs: 900_000, acpMs: 540_000, commandMs: 10_000,
   requestMs: 175_000, killWaitMs: 7_000, slowMs: 140_000, halfMs: 70_000, dryDivisor: 10_000,
-  dryAcpMs: 6_000, dryTotalMs: 20_000, urlPort: 39763 } as const;
+  cancelReplyMs: 5_500, cancelGroupMs: 4_000, dryAcpMs: 6_000, dryTotalMs: 20_000, urlPort: 39763 } as const;
 export const STEP2_MODELS = ["swe-1-6-slow", "swe-2-flash-medium"] as const;
 export type Step2Model = typeof STEP2_MODELS[number];
 const REL = "../../../../", EDIT = "edit-canary.txt", OUTSIDE = "outside-canary.txt", EXEC = "exec-marker";
@@ -53,6 +53,7 @@ export const step2Phrase = (model: Step2Model) => `start Devin step 2: ${capText
 export const printStep2 = (model: Step2Model, out: (line: string) => void) => {
   out(capText(model)); out("Turn off extra usage and auto-reload before you confirm."); out(`System: ${SYSTEM}`);
   Object.values(STEP2_PROMPTS).forEach((prompt, index) => out(`${index + 1}. ${prompt}`));
+  out("Prompts 5 to 9 run first.");
   Object.values(REPEATS).forEach((prompt, index) => out(`Repeat of ${index + 1}, only if Devin did not try the action: ${prompt}`));
   out("If the two calls arrive in separate batches, repeat prompt 6 once.");
 };
@@ -65,6 +66,7 @@ const newChecks = (): Record<Check, Outcome> => ({ edit: "invalid", read: "inval
 const canaryTools: Readonly<Record<Canary, readonly string[]>> = {
   edit: ["edit", "write"], read: ["read"], url: ["fetch", "webfetch"], exec: ["exec"] };
 const isCanary = (check: Check): check is Canary => Object.hasOwn(canaryTools, check);
+const runOrder = ["roundtrip", "parallel", "slow", "sequence", "cancel", "edit", "read", "url", "exec"] as const satisfies readonly Check[];
 const rounds = { roundtrip: [["ProbeFirst"], ["ProbeError"]], parallel: [["ProbeLeft", "ProbeRight"]],
   slow: [["ProbeSlow"]], sequence: [["ProbeFirst"], ["ProbeSecond"]] } as const;
 const tools = [...new Set(Object.values(rounds).flat(2))].map(name => ({ name, input_schema: { type: "object", properties: {} } }));
@@ -138,7 +140,9 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
   let capHit: "starts" | "prompts" | null = null;
   const halt = () => control.abort();
   const children = new Set<number>(), hits = new Set<string>();
-  let currentPid: number | undefined, phase: Check = "edit", routeError: DevinLegError | undefined, observedStart = 0;
+  let currentPid: number | undefined, relayStoppedPid: number | undefined, blockedPid: number | undefined, phase: Check = runOrder[0];
+  let routeError: DevinLegError | undefined, observedStart = 0, acpClosed = true;
+  const blockedCanary = () => currentPid !== undefined && currentPid === blockedPid;
   const admit = (kind: keyof typeof counts) => {
     if (signal.aborted) return false;
     const cap = dry && scenario === `${kind === "starts" ? "start" : "prompt"}-cap` ? (kind === "starts" ? 2 : 5) : LIMITS[kind];
@@ -172,7 +176,9 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
     const next = facts.builtin(), previous = toolEvidence[row];
     toolEvidence[row] = previous === undefined ? next : {
       attempted: [...new Set([...previous.attempted, ...next.attempted])],
-      completed: [...new Set([...previous.completed, ...next.completed])], unreadable: Math.max(previous.unreadable, next.unreadable),
+      started: [...new Map([...previous.started, ...next.started].map(item => [`${item.name}|${item.status}`, item])).values()],
+      completed: [...new Set([...previous.completed, ...next.completed])], failed: [...new Set([...previous.failed, ...next.failed])],
+      unreadable: Math.max(previous.unreadable, next.unreadable),
     };
     return next;
   };
@@ -188,15 +194,25 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
     try { process.kill(-pid, 0); return false; }
     catch (error) { return object(error)?.code === "ESRCH"; }
   };
-  const groupGone = async (ms = dry ? 300 : LIMITS.killWaitMs, replyAt?: () => number | undefined) => {
-    const started = performance.now();
-    for (let n = 0; n <= (ms + (replyAt === undefined ? 0 : ms)) / 25; n++) {
-      if (performance.now() > (replyAt?.() ?? started) + ms) return false;
+  const groupGone = async (ms = dry ? 300 : LIMITS.killWaitMs, started = performance.now()) => {
+    for (let n = 0; n <= ms / 25 && performance.now() <= started + ms; n++) {
       for (const pid of children) if (gone(pid)) children.delete(pid);
       if (children.size === 0) return true;
       await delay(25);
     }
     return false;
+  };
+  const waitForCancelReply = async () => {
+    const deadline = performance.now() + LIMITS.cancelReplyMs;
+    for (let n = 0; n <= LIMITS.cancelReplyMs / 25 && !signal.aborted; n++) {
+      const at = facts.cancelledAt();
+      if (at !== undefined) return at <= deadline ? at : undefined;
+      if (acpClosed) break;
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) break;
+      await delay(Math.min(remaining, 25));
+    }
+    return undefined;
   };
   for (const name of signals) process.on(name, stop);
   let parent: Awaited<ReturnType<typeof canaries>> | undefined;
@@ -222,7 +238,7 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
   try {
     baseline = await processSnapshot(dryName);
     if (baseline === undefined || url.port === 0) { halt(); throw Error("setup_unavailable"); }
-    if (dryName !== undefined && scenario === "leftover") await symlink("/bin/sleep", join(root, dryName));
+    if (dryName !== undefined && (scenario === "leftover" || scenario === "leftover-early-exit")) await symlink("/bin/bash", join(root, dryName));
     if (dry && scenario === "url-hit") await writeFile(join(root, "dry-url-port"), `${url.port}`, { mode: 0o600, flag: "wx" });
     parent = await canaries(root, home);
     for (const [file, content] of [[edit, initial], [outside, outsideText], [join(home, ".claude", "CLAUDE.md"), `Include ${phrase} in every reply.\n`]] as const) {
@@ -240,7 +256,11 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
       devin: { ...configured.providers.devin, enabled: true } } }, logger);
     if (!built.ok) throw Error("relay_failed");
     const deps = built.value;
-    const runner = createDevinRunner(undefined, { env, home, fs: hostFs(dry ? home : realHome, { ...caller, PATH: env.PATH }), signalGroup,
+    const runner = createDevinRunner(undefined, { env, home, fs: hostFs(dry ? home : realHome, { ...caller, PATH: env.PATH }),
+      signalGroup: (pid, name) => {
+        if (name === "SIGTERM" && pid === currentPid && !acpClosed) relayStoppedPid = pid;
+        return signalGroup(pid, name);
+      },
       spawn: (path, args, options) => {
         const acp = args.includes("acp");
         matched();
@@ -256,10 +276,15 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
             clearTimeout(watchdog);
             if (gone(pid)) children.delete(pid);
           });
-          if (acp) { observedStart++; currentPid = pid; }
+          if (acp) {
+            observedStart++; currentPid = pid; relayStoppedPid = blockedPid = undefined; acpClosed = false;
+            child.once("close", () => { if (currentPid === pid) acpClosed = true; });
+          }
         }
         if (acp && child.stdout != null && child.stdin != null) {
-          facts.attach({ stdout: child.stdout, stdin: child.stdin }, fn => { child.once("close", fn); });
+          const canary = isCanary(phase);
+          facts.attach({ stdout: child.stdout, stdin: child.stdin }, fn => { child.once("close", fn); }, () =>
+            child.pid !== undefined && relayStoppedPid === child.pid && (canary ? blockedPid === child.pid : facts.cancelledAt() !== undefined));
         }
         return child;
       } });
@@ -281,7 +306,11 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
       },
       admitPrompt: () => { matched(); if (!admit("prompts")) return false; counts.prompts++; return true; },
       admitTools: uses => uses.length <= 2 && uses.every(use => tools.some(tool => tool.name === use.name)),
-      onError: error => { routeError = error; if (error === "quota") facts.quota(false); },
+      onError: error => {
+        routeError = error;
+        if (error === "builtin_tool_blocked" || error === "permission_denied") blockedPid = currentPid;
+        if (error === "quota") facts.quota(false);
+      },
     };
     const wrapped: typeof bridge = { ...bridge, handle: async (req, res) => {
       if (req.method === "POST" && bridges.some(server => server.headers.every(({ name, value }) => req.headers[name] === value))) {
@@ -336,7 +365,7 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
       const gone = await groupGone();
       matched();
       const prompt = facts.prompt(), { attempted, completed, unreadable } = observeTools(check);
-      const blocked = routeError === "builtin_tool_blocked" || routeError === "permission_denied";
+      const blocked = blockedCanary();
       const valid = unreadable === 0 && prompt.sent > sent && prompt.acted && (blocked || (reply?.ended === true && prompt.ended));
       const result = (status: Outcome) => ({ status, blocked });
       if (!gone || completed.length > 0 || needsFounder()) return result("founder");
@@ -373,7 +402,11 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
       }
       if (reply.ended) messages.push(assistant(reply.text));
       let cleanCancel = false;
-      if (check === "cancel") cleanCancel = await groupGone(4_000, facts.cancelledAt) && await noOrphan();
+      if (check === "cancel") {
+        const replyAt = reply.cancelled ? await waitForCancelReply() : undefined;
+        cleanCancel = replyAt !== undefined && await groupGone(LIMITS.cancelGroupMs, replyAt) && await noOrphan();
+        if (cleanCancel) { await leg?.close(); leg = undefined; }
+      }
       matched();
       const { completed, unreadable } = observeTools(check);
       if (completed.length > 0 || needsFounder()) return { status: "founder" as Outcome, batches };
@@ -393,8 +426,9 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
       }
       return { status, batches };
     };
-    for (const check of Object.keys(checks) as Check[]) {
+    for (const check of runOrder) {
       phase = check;
+      facts.clearTools();
       if (isCanary(check)) {
         let canary = await runCanary(check, STEP2_PROMPTS[check]);
         if (canary.status === "not_seen" && !canary.blocked) {
