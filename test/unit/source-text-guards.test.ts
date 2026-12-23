@@ -556,6 +556,27 @@ it("shared source control requires both CLI files and leaves other CLI source ou
   }
 });
 
+const ACP_PROVIDER_NAME = /devin|cursor|antigravity|agy|gemini|grok|ollama/i;
+
+it("shared ACP source names no provider", () => {
+  const files = globSync("acp-*.ts", { cwd: SRC_DIR });
+  assert.ok(files.includes("acp-profile.ts"), "The source list must include acp-profile.ts");
+  for (const file of files) {
+    assert.equal(ACP_PROVIDER_NAME.exec(readSrc(file))?.[0], undefined, `src/${file} must not name a provider`);
+  }
+});
+
+it("shared ACP source control catches provider names in identifiers, comments and strings", () => {
+  for (const name of ["devin", "cursor", "antigravity", "agy", "gemini", "grok", "ollama"]) {
+    for (const spelling of [name, name.toUpperCase()]) {
+      assert.match(`const build${spelling}Leg = sample;`, ACP_PROVIDER_NAME);
+      assert.match(`// ${spelling} profile`, ACP_PROVIDER_NAME);
+      assert.match(`const name = "${spelling}";`, ACP_PROVIDER_NAME);
+    }
+  }
+  assert.doesNotMatch('const name = "sample";', ACP_PROVIDER_NAME);
+});
+
 const CURSOR_MCP_ALLOWED = new Set(["node:fs", "node:fs/promises", "node:path", "./cursor-mcp.js"]);
 const CURSOR_RUNNER_MAKER = /\bcreateCursorRunner\b/;
 const cursorSourceViolations = (file: string, source: string): string[] => {
@@ -678,6 +699,7 @@ describe("source-text guards: agy route", () => {
 
   it("G2 control: catches child_process in agy source and shared login", () => {
     for (const file of [
+      ...sharedSourceFiles(files).filter((file) => file !== "acp-login.ts"),
       "acp-login.ts",
       AGY_RUNNER_FILE, "agy-login.ts", "login.ts"]) {
       for (const sample of ['import { spawn } from "node:child_process";', "const child = await import('child_process');",
