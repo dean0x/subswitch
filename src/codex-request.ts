@@ -39,8 +39,8 @@ const asString = (value: unknown): string | undefined => (typeof value === "stri
 const inputText = (text: string): InputText => ({ type: "input_text", text });
 const outputText = (text: string): OutputText => ({ type: "output_text", text });
 
-const MAX_IMAGE_URL_CHARS = 20_971_520;
-const HIGH_DETAIL_IMAGE_TOKENS = 3_000;
+export const MAX_IMAGE_URL_CHARS = 20_971_520;
+export const HIGH_DETAIL_IMAGE_TOKENS = 3_000;
 
 const IMAGE_STARTS: Readonly<Record<PictureType, RegExp>> = {
   "image/png": /^\x89PNG\r\n\x1a\n/,

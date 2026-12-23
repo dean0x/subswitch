@@ -146,7 +146,7 @@ const NOT_SENT_TEXT = {
   toolImage: "picture not sent: not supported in a tool result",
   unsupported: "content not sent: type not supported",
 } as const;
-const MAX_NOT_SENT_TEXTS = 1_500;
+export const MAX_NOT_SENT_TEXTS = 1_500;
 
 export type NotSentWriter = (reason: keyof typeof NOT_SENT_TEXT) => Result<string, ProxyError>;
 
