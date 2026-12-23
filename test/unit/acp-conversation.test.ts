@@ -279,6 +279,18 @@ it("keeps free list calls out of the window and caps them separately", async () 
   assert.deepEqual(h.reports, ["too_many_tool_calls"]);
 });
 
+it("charges a late list identity only to the free call limit", async () => {
+  const h = rig({ waitForToolIdentity: true, maxTurnCalls: 1,
+    freeCalls: { identify: ({ name }) => name === "list" ? name : undefined, max: 1 } });
+  const { peer: p, reply } = await begin(h);
+  p.update("first", undefined);
+  p.update("first", "list", "completed", "tool_call_update");
+  p.update("second", tool.name);
+  assert.deepEqual(reply.errors, []);
+  p.update("third", "list");
+  assert.deepEqual(reply.errors, [["too_many_tool_calls", undefined]]);
+});
+
 it("refuses a list call not offered or defined as free", async () => {
   const h = rig();
   const { peer: p, reply } = await begin(h);
@@ -333,6 +345,8 @@ for (const finishedCalls of ["prompt", "conversation"] as const) {
     const next = h.submit([...history, assistant("first reply"), user("next")]);
     assert.ok(next.submitted.ok);
     await tick();
+    assert.equal(p.context.admitPermission(tool.name, "fresh"), true);
+    assert.equal(p.context.admitPermission(tool.name, "read"), finishedCalls === "prompt");
     p.update("read", undefined, "completed", "tool_call_update");
     assert.deepEqual(next.errors, finishedCalls === "prompt" ? [["builtin_tool_blocked", undefined]] : []);
   });
@@ -496,6 +510,19 @@ const search = async (h: ReturnType<typeof rig>, before?: (p: Peer) => void) => 
     user([searchResult(call.id, "WebFetch")])];
   return { ...first, replace: () => h.submit(history, { tools: FOUND_TOOLS }) };
 };
+
+it("keeps earlier output out of the replacement prompt outcome and usage estimate", async () => {
+  const h = rig({ restartKeepsLimits: true, classifyEnd: (end, { textBytes, calls }) =>
+    textBytes === 0 && calls === 0 ? err("sample_error") : ok(end) });
+  const { replace } = await search(h, p => p.text("abcdefgh"));
+  const next = replace();
+  assert.ok(next.submitted.ok);
+  await tick();
+  h.getPeer(1).end();
+  await tick();
+  assert.partialDeepStrictEqual(h.usage, [{ outputTokens: 2 }, { outputTokens: 0, outcome: "error" }]);
+  assert.deepEqual(next.errors, [["sample_error", undefined]]);
+});
 
 it("starts a new text allowance after a replacement", async () => {
   const h = rig({ maxTurnCalls: 1 }, { maxRunOutputTokens: 3 });

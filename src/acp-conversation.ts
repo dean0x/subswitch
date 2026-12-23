@@ -246,6 +246,7 @@ export const createAcpConversations = <E extends string, H = never>(
     readonly openCalls: Set<string>;
     readonly keys: Set<AcpHistoryKey>;
     readonly budget: MessageBudget;
+    readonly priorOutputBytes: number;
     permissionRound: number;
     segment: Segment;
     buffer: string[];
@@ -359,10 +360,11 @@ export const createAcpConversations = <E extends string, H = never>(
   const overUsageCap = (turn: Turn, usage: AcpUsage): boolean =>
     usage.outputTokens > turn.segment.maxBytes / ACP_TOKEN_BYTES
     || (usageFrom(ZERO_COUNTS, turn)?.outputTokens ?? 0) > turn.maxBytes / ACP_TOKEN_BYTES;
+  const promptOutputBytes = (turn: Turn) => turn.budget.outputBytes - turn.priorOutputBytes;
   const record = (slot: Slot, turn: Turn, outcome: AcpUsageSample["outcome"], retryAfterSeconds?: number): void => {
     if (!turn.started || turn.recorded) return;
     turn.recorded = true;
-    const usage = usageFrom(ZERO_COUNTS, turn) ?? estimateUsage(turn.inputBytes, turn.budget.outputBytes);
+    const usage = usageFrom(ZERO_COUNTS, turn) ?? estimateUsage(turn.inputBytes, promptOutputBytes(turn));
     deps.recordUsage?.({ model: slot.model, ...usage, outcome,
       ...(outcome === "quota" && retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}) });
   };
@@ -524,6 +526,7 @@ export const createAcpConversations = <E extends string, H = never>(
       if (pending !== undefined && slot.state.type === "collecting" && turn.pendingReports?.size === 0) openWindow(slot);
       if (free) {
         if (turn.budget.freeCalls >= (policy.freeCalls?.max ?? 0)) { stop(slot, "too_many_tool_calls"); return; }
+        if (pending !== undefined) turn.budget.reportedCalls--;
         turn.budget.freeCalls++;
       } else if (pending === undefined) {
         if (turn.budget.reportedCalls >= policy.maxTurnCalls) { stop(slot, "too_many_tool_calls"); return; }
@@ -657,7 +660,7 @@ export const createAcpConversations = <E extends string, H = never>(
     if (turn.entries.size > 0 || state.type === "answering") { stop(slot, "result_not_used"); return; }
     const reply = replyOf(state);
     if (reply === undefined) return;
-    const classified = policy.classifyEnd(result.value, { textBytes: turn.budget.outputBytes, calls: turn.budget.heldCalls });
+    const classified = policy.classifyEnd(result.value, { textBytes: promptOutputBytes(turn), calls: turn.requests.size });
     if (!classified.ok) { stop(slot, classified.error); return; }
     const usage = segmentUsage(turn);
     // Final counters can not cut a complete reply.
@@ -686,7 +689,7 @@ export const createAcpConversations = <E extends string, H = never>(
       lost: (call) => { dispatch(slot, { type: "lost", turn, call }); },
       fail: (error) => { dispatch(slot, { type: "failure", error }); },
     }, permissionTools: new Set(body.tools.map(({ name }) => name)), entries: new Map(), requests: new Set(), reportedCalls: new Map(), openCalls: new Set(),
-    keys: new Set([key]), budget, permissionRound: 0,
+    keys: new Set([key]), budget, priorOutputBytes: budget.outputBytes, permissionRound: 0,
     segment: { key, count: body.messages.length, parts: [], bytes: 0, inputBytes: 0, baseline: ZERO_COUNTS,
       maxBytes: Math.min(body.maxOutputTokens * ACP_TOKEN_BYTES, maxBytes) },
     buffer: [], bufferedBytes: 0, inputBytes: 0, maxBytes, started: false, recorded: false };
@@ -832,7 +835,7 @@ export const createAcpConversations = <E extends string, H = never>(
     const windowTools = state.type === "releasing" || state.type === "held" || state.type === "answering"
       ? turn?.permissionTools : undefined;
     const reported = callId === undefined ? undefined : turn?.reportedCalls.get(callId);
-    if (reported?.free || (callId !== undefined && slot.finishedCalls?.get(callId)?.free === true)) return false;
+    if (reported?.free || (callId !== undefined && slot.finishedCalls?.has(callId))) return false;
     const reportedTool = reported?.name;
     return policy.admitPermission({ tool, callId, tools, windowTools, reportedTool, held, turn, round: turn?.permissionRound ?? 0 });
   };
