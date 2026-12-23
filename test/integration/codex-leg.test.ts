@@ -441,12 +441,45 @@ describe("codex leg", () => {
     );
   });
 
-  it("answers count_tokens locally with the chars/4 estimate", async () => {
+  it("keeps the local byte estimate without pictures or documents", async () => {
     const rig = await setupRig(sseHandler(loadSse("text-only.sse")));
-    const body = JSON.stringify({ model: "gpt-5.5", messages: [{ role: "user", content: "estimate me" }] });
-    const response = await postMessages(rig.subswitch, body, "/v1/messages/count_tokens");
+    for (const messages of [[{ role: "user", content: "日本語" }], null]) {
+      const body = JSON.stringify({ model: "gpt-5.5", messages });
+      const response = await postMessages(rig.subswitch, body, "/v1/messages/count_tokens");
+      assert.equal(response.status, 200);
+      assert.deepEqual(await response.json(), { input_tokens: Math.ceil(Buffer.byteLength(body) / 4) });
+    }
+    assert.equal(rig.codex.requests.length, 0);
+  });
+
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVQI12NgYGAAAAAEAAEnNCcKAAAAAElFTkSuQmCC";
+  const image = (data: string) => ({ type: "image", source: { type: "base64", media_type: "image/png", data } });
+  const pdf = (data: unknown) => ({ type: "document", source: { type: "base64", media_type: "application/pdf", data } });
+  const toolResult = (content: unknown[]) => ({ type: "tool_result", tool_use_id: "call_a", content });
+
+  it("charges for pictures but not for base64 in user messages or tool results", async () => {
+    const rig = await setupRig(sseHandler(loadSse("text-only.sse")));
+    const body = (pngData: string, pdfData: string) => JSON.stringify({ model: "gpt-5.5", messages: [
+      { role: "user", content: [image(pngData), pdf(pdfData), toolResult([pdf(pdfData), image(pngData)])] },
+    ] });
+    const response = await postMessages(rig.subswitch, body(png, "JVBERi0xLjQK"), "/v1/messages/count_tokens");
     assert.equal(response.status, 200);
-    assert.deepEqual(await response.json(), { input_tokens: Math.ceil(body.length / 4) });
+    assert.deepEqual(await response.json(), { input_tokens: Math.ceil(Buffer.byteLength(body("", "")) / 4) + 6_000 });
+    assert.equal(rig.codex.requests.length, 0);
+  });
+
+  it("counts pictures next to malformed entries and keeps JSON escape overhead", async () => {
+    const rig = await setupRig(sseHandler(loadSse("text-only.sse")));
+    const body = (data: string) => JSON.stringify({ model: "gpt-5.5", messages: [
+      null, { role: "user", content: "plain text" }, { role: "user", content: [
+        null, { type: "image" }, pdf(42), toolResult([null, image(data)]),
+      ] },
+    ] });
+    const wire = body(png).replace(png, String.raw`\u0069` + png.slice(1));
+    const response = await postMessages(rig.subswitch, wire, "/v1/messages/count_tokens");
+    assert.equal(response.status, 200);
+    // The six bytes of the escape replace one unescaped byte.
+    assert.deepEqual(await response.json(), { input_tokens: Math.ceil((Buffer.byteLength(body("")) + 5) / 4) + 6_000 });
     assert.equal(rig.codex.requests.length, 0);
   });
 

@@ -41,6 +41,7 @@ const outputText = (text: string): OutputText => ({ type: "output_text", text })
 
 const MAX_IMAGE_URL_CHARS = 20_971_520;
 const DATA_URL_OVERHEAD = "data:;base64,".length;
+const HIGH_DETAIL_IMAGE_TOKENS = 3_000;
 
 const hasImageStart = (mediaType: string, data: string): boolean => {
   // Sixteen base64 characters hold at most twelve bytes. Do not decode the rest.
@@ -335,5 +336,37 @@ export const translateRequest = (
   });
 };
 
-/** chars/4 heuristic for the count_tokens stub — close enough for context bookkeeping. */
+/** Estimate one token per four bytes in a Buffer or four code units in a string. */
 export const estimateTokens = (rawBody: Buffer | string): number => Math.ceil(rawBody.length / 4);
+
+export const estimateCodexTokens = (rawBody: Buffer, parsedBody: unknown): number => {
+  const messages = object(parsedBody)?.["messages"];
+  if (!Array.isArray(messages)) return estimateTokens(rawBody);
+
+  let base64Chars = 0;
+  let pictureTokens = 0;
+  const countBlock = (block: Block | undefined): void => {
+    const type = block?.["type"];
+    if (type !== "image" && type !== "document") return;
+    if (type === "image") pictureTokens += HIGH_DETAIL_IMAGE_TOKENS;
+    const source = object(block?.["source"]);
+    if (source?.["type"] === "base64" && typeof source["data"] === "string") {
+      base64Chars += source["data"].length;
+    }
+  };
+
+  // The relay caps the body size. Visit only message blocks and their tool results.
+  for (const message of messages) {
+    const content = object(message)?.["content"];
+    if (!Array.isArray(content)) continue;
+    for (const entry of content) {
+      const block = object(entry);
+      if (block?.["type"] === "tool_result" && Array.isArray(block["content"])) {
+        for (const result of block["content"]) countBlock(object(result));
+      } else {
+        countBlock(block);
+      }
+    }
+  }
+  return Math.ceil(Math.max(0, rawBody.length - base64Chars) / 4) + pictureTokens;
+};
