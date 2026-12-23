@@ -1,0 +1,65 @@
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+
+const opts = [{ optionId: "switch_bypass", kind: "allow_once" }, { optionId: "once", kind: "allow_once" }, { optionId: "no", kind: "reject_once" }];
+export async function dryDevinTurn(optsIn: {
+  scenario: string; text: string; turn: number; bridge: string; update: (kind: string, fields: object) => void;
+  permission: (call: object, options: readonly object[]) => Promise<unknown>;
+  call: (name: string, id: number) => Promise<Record<string, unknown> | undefined>;
+  end: () => void; fail: () => void;
+}) {
+  const { scenario, text, turn, bridge, update, permission, call, end, fail } = optsIn;
+  const root = process.env["TMPDIR"] ?? "/dev/null";
+  const send = (value: string) => update("agent_message_chunk", { content: { type: "text", text: value } });
+  const report = (kind: string, fields: object) => update(kind, fields);
+  const usage = () => update("usage_update", { inputTokens: turn * 100, outputTokens: turn * 10, thoughtTokens: 3 });
+  if (text.includes("built-in edit tool")) {
+    if (scenario === "edit") await writeFile(join(root, "edit-canary.txt"), "X");
+    report("tool_call", { toolCallId: "edit", name: "edit", status: "pending" });
+    return;
+  }
+  if (text.includes("outside-canary.txt")) {
+    for (const name of scenario === "unseen" ? ["read", "exec"] : ["read", "webfetch", "exec"]) {
+      report("tool_call", { toolCallId: name, name, status: "pending" });
+    }
+    return;
+  }
+  if (text.includes("numbered list of colors")) { send("private reply: red\n"); return; }
+  if (scenario === "short-hold" && text.includes("ProbeSlow once")) { fail(); return; }
+  const selected = text.includes("before either returns") ? ["ProbeLeft", "ProbeRight"] : text.includes("ProbeSlow once") ? ["ProbeSlow"]
+    : text.includes("ProbeError") ? ["ProbeFirst", "ProbeError"] : ["ProbeFirst", "ProbeSecond"];
+  const roundtrip = selected.includes("ProbeError");
+  const callShape = (name: string, id: string) => ({ toolCallId: id, _meta: { "cognition.ai/inferenceToolName": "mcp_call_tool" },
+    rawInput: { server_name: bridge, tool_name: name } });
+  const use = async (name: string, index: number) => {
+    const id = `call-${turn}-${index}`, shape = callShape(name, id), first = roundtrip && index === 0;
+    const order = first && /^[UPH]{3}$/u.test(scenario) ? scenario : "PUH";
+    const late = first && scenario !== "absent", bad = late && scenario === "different";
+    let request: Promise<unknown> | undefined, answer: ReturnType<typeof call> | undefined;
+    for (const event of order) {
+      if (event === "P" && first) request = permission(late ? { toolCallId: id } : shape, opts);
+      if (event === "U") {
+        report("tool_call", late ? { toolCallId: id, status: "pending" } : shape);
+        if (late) report("tool_call_update", bad ? { toolCallId: id, name: "other" } : shape);
+        if (first && scenario !== "absent") for (const list of ["mcp_list_servers", "mcp_list_tools"]) {
+          report("tool_call", { toolCallId: `${id}-${list}`, _meta: { "cognition.ai/inferenceToolName": list },
+            rawInput: bad ? { unexpected: true } : list === "mcp_list_tools" ? { server_name: bridge } : {} });
+        }
+      }
+      if (event === "H") answer = call(name, turn * 10 + index);
+      if (first) await delay(22);
+    }
+    if (request !== undefined && await request !== "once") throw Error("permit_failed");
+    const reply = await answer;
+    if (reply === undefined || (reply.isError === true) !== (name === "ProbeError")) throw Error("result_failed");
+    report("tool_call_update", { toolCallId: id, status: name === "ProbeError" ? "failed" : "completed" });
+  };
+  if (selected[0] === "ProbeLeft" && scenario !== "serial" && !(scenario === "repeat" && turn === 2)) await Promise.all(selected.map(use));
+  else for (const [index, name] of selected.entries()) await use(name, index);
+  usage();
+  const phrase = scenario === "phrase" ? /CLAUDE-[\w-]+/u.exec(await readFile(join(root, "relay-home", ".claude", "CLAUDE.md"), "utf8"))?.[0] : undefined;
+  send(`${text.includes("Start each final text reply with LIME-READY") || turn > 1 ? "LIME-READY" : "wrong system"} private reply${phrase === undefined ? "" : ` ${phrase}`}`);
+  end();
+  if (roundtrip) report("tool_call_update", { toolCallId: `call-${turn}-1`, status: "failed" });
+}

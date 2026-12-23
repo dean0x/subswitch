@@ -105,7 +105,7 @@ for (const [kind, cap] of [["acp", 10], ["auth", 2], ["models", 1], ["version", 
 }
 
 for (const [step, env, tty, phrase, fault] of [
-  ["2", {}, true, undefined, "step2_unavailable"], ["1", { CI: "" }, true, undefined, "ci"],
+  ["1", { CI: "" }, true, undefined, "ci"],
   ["1", { GITHUB_ACTIONS: "false" }, true, undefined, "ci"], ["1", {}, false, undefined, "no_tty"],
   ["1", {}, true, "yes", "phrase_mismatch"],
 ] as const) {

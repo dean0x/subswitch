@@ -161,13 +161,13 @@ const inventory = async (root: string) => {
   } catch { return { files, complete: false }; }
 };
 
-export const loopback = async () => {
+export const loopback = async (listenPort = 0) => {
   let handle = (_req: IncomingMessage, res: ServerResponse) => { res.writeHead(404).end(); };
   const server = createServer({ maxHeaderSize: 8 * 1024, requestTimeout: 5_000, headersTimeout: 5_000 }, (req, res) => handle(req, res));
   server.maxConnections = 8;
   const port = await new Promise<number>(resolve => {
     server.once("error", () => resolve(0));
-    server.listen(0, "127.0.0.1", () => {
+    server.listen(listenPort, "127.0.0.1", () => {
       const address = server.address();
       resolve(typeof address === "object" && address !== null ? address.port : 0);
     });
@@ -465,35 +465,52 @@ const checkedEvidence = async (path: string, forbidden: (path: string) => boolea
   catch { return false; }
 };
 
+export const step2Support = { canaries, hostFs, loopback, signalGroup, spawnCli };
 interface MainIO extends GateIO { readonly out: (line: string) => void }
 
-export async function runDevinGate(args: readonly string[], io: MainIO, scenario = "pass"): Promise<number> {
+export async function runDevinGate(args: readonly string[], io: MainIO, scenario?: string): Promise<number> {
   const refuse = (code: string) => { io.out(JSON.stringify({ success: false, code, liveCheck: "not run" })); return 2; };
-  const at = args.indexOf("--step"), step = args[at + 1];
-  if (at < 0 || (step !== "1" && step !== "2")) return refuse("invalid_input");
-  const rest = args.filter((_, index) => index !== at && index !== at + 1);
-  const parsed = parseArguments(rest.length === 2 ? ["--dry-run", ...rest] : rest);
-  if (parsed === undefined) return refuse("invalid_input");
-  if (step === "2") return refuse("step2_unavailable");
+  const at = args.indexOf("--step"), step = at === -1 ? "2" : args[at + 1];
+  if ((step !== "1" && step !== "2") || (at === -1 && args.includes("--live"))) return refuse("invalid_input");
+  let rest = at === -1 ? [...args] : args.filter((_, index) => index !== at && index !== at + 1);
+  const second = step === "2" ? await import("./devin-live-step2.js") : undefined;
+  const modelAt = rest.indexOf("--model"), print = rest.includes("--print");
+  const model = second?.STEP2_MODELS.find(id => id === (modelAt < 0 ? second.STEP2_MODELS[0] : rest[modelAt + 1]));
+  if ((second !== undefined && model === undefined) || (second === undefined && (print || modelAt >= 0))) return refuse("invalid_input");
+  if (modelAt >= 0) rest.splice(modelAt, 2);
+  if (print) rest.splice(rest.indexOf("--print"), 1);
+  const automatic = second !== undefined && (rest.length === 0 || (rest.length === 1 && rest[0] === "--dry-run"));
+  const parsed = automatic ? { mode: "dry-run" as const, evidenceRoot: undefined } : parseArguments(rest.length === 2 ? ["--dry-run", ...rest] : rest);
+  if (parsed === undefined || (parsed.mode === "live" && print)) return refuse("invalid_input");
+  if (second !== undefined && model !== undefined) second.printStep2(model, io.out);
+  if (print) return 0;
   if (parsed.mode === "live") {
-    const consent = await confirmLive(io, livePhrase());
+    if (second !== undefined && Object.keys(io.env).some(name => /^(?:ANTHROPIC_(?:BASE_URL|API_KEY|AUTH_TOKEN)|CLAUDE_(?:CODE_OAUTH_TOKEN|CONFIG_DIR))$/u.test(name))) {
+      return refuse("client_override");
+    }
+    const consent = await confirmLive(io, second !== undefined && model !== undefined ? second.step2Phrase(model) : livePhrase());
     if (!consent.ok) return refuse(consent.error);
   }
   const home = homedir(), temporary = tmpdir();
   const forbidden = (path: string) => protectedPath(path, home, io.env);
-  if (!await checkedEvidence(parsed.evidenceRoot, forbidden)) return refuse("evidence_root_invalid");
   try {
     if (!isAbsolute(temporary) || forbidden(normalize(temporary))) return refuse("scratch_root_invalid");
-    const root = await mkdtemp(join(resolveChecked(temporary, forbidden), "devin-probe-"));
-    let result: Awaited<ReturnType<typeof runStep1>>;
-    try { result = await runStep1(root, parsed.mode, io.env, home, scenario); }
-    finally { await rm(root, { recursive: true, force: true }); }
-    const dir = await mkdtemp(join(parsed.evidenceRoot, `devin-step1-${parsed.mode}-`));
-    const name = relative(parsed.evidenceRoot, dir);
-    if (!/^devin-step1-(?:live|dry-run)-[A-Za-z0-9]{6}$/u.test(name) || !await checkedEvidence(dir, forbidden)) {
+    const scratch = resolveChecked(temporary, forbidden);
+    const evidenceRoot = parsed.evidenceRoot ?? scratch;
+    if (parsed.evidenceRoot !== undefined && !await checkedEvidence(evidenceRoot, forbidden)) return refuse("evidence_root_invalid");
+    const root = await mkdtemp(join(scratch, "devin-probe-"));
+    let result;
+    try {
+      const mode = scenario === undefined ? parsed.mode : "dry-run";
+      result = second !== undefined && model !== undefined ? await second.runStep2(root, mode, io.env, home, model, scenario ?? "pass", step2Support)
+        : await runStep1(root, mode, io.env, home, scenario ?? "pass");
+    } finally { await rm(root, { recursive: true, force: true }); }
+    const dir = await mkdtemp(join(evidenceRoot, `devin-step${step}-${parsed.mode}-`));
+    const name = relative(evidenceRoot, dir);
+    if (!/^devin-step[12]-(?:live|dry-run)-[A-Za-z0-9]{6}$/u.test(name) || !await checkedEvidence(dir, forbidden)) {
       return refuse("evidence_root_invalid");
     }
-    await writeFile(join(parsed.evidenceRoot, name, "report.json"), `${JSON.stringify(result, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+    await writeFile(join(evidenceRoot, name, "report.json"), `${JSON.stringify(result, null, 2)}\n`, { mode: 0o600, flag: "wx" });
     io.out(JSON.stringify(result));
     return result.success ? 0 : 1;
   } catch { return refuse("check_report_failed"); }

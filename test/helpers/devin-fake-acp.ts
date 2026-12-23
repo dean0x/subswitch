@@ -103,6 +103,7 @@ async function runFake(name: string, args: string[]) {
   const input = createInterface({ input: process.stdin });
   let frames = 0, prompts = 0;
   const leg = name.startsWith("leg:") ? name.slice(4) : undefined;
+  const step2 = name.startsWith("step2:") ? await import(new URL("./devin-live-dry-run.ts", import.meta.url).href) as typeof import("./devin-live-dry-run.js") : undefined;
   let pendingPrompt: unknown, bridgeName: string | undefined, mcpSession: string | undefined;
   let choose: ((option: unknown) => void) | undefined, permission = 0;
   let server: ((method: string, id: number | undefined, params: object, extra?: Record<string, string>) => Promise<Response>) | undefined;
@@ -137,11 +138,26 @@ async function runFake(name: string, args: string[]) {
       choose(object(object(frame.result)?.outcome)?.optionId);
       return;
     }
-    if (frame?.method === "session/cancel" && leg !== undefined) {
+    if (frame?.method === "session/cancel" && (leg !== undefined || step2 !== undefined)) {
+      if (step2 !== undefined) update("agent_message_chunk", { content: { type: "text", text: "late private reply" } });
       if (leg !== "stuck") json({ jsonrpc: "2.0", id: pendingPrompt, result: { stopReason: "cancelled" } });
       return;
     }
     if (frame?.method === "session/prompt") {
+      if (step2 !== undefined) {
+        const blocks = object(frame.params)?.prompt;
+        const text = Array.isArray(blocks) ? object(blocks[0])?.text : undefined;
+        if (bridgeName === undefined || server === undefined || mcpSession === undefined || typeof text !== "string") throw Error("fixture_missing");
+        pendingPrompt = frame.id;
+        const post = server, headers = { "mcp-session-id": mcpSession };
+        await step2.dryDevinTurn({ scenario: name.slice(6), text, turn: ++prompts, bridge: bridgeName, update,
+          permission: (toolCall, options) => new Promise(resolve => {
+            choose = resolve;
+            json({ jsonrpc: "2.0", id: `permit-${++permission}`, method: "session/request_permission", params: { sessionId: account, toolCall, options } });
+          }), call: async (tool, id) => object(object(await (await post("tools/call", id, { name: tool, arguments: {} }, headers)).json())?.result),
+          end: () => respond({ stopReason: "end_turn" }), fail: () => peerFault(-32_001, "deadline_exceeded") });
+        return;
+      }
       if (leg !== undefined) {
         pendingPrompt = frame.id;
         prompts++;

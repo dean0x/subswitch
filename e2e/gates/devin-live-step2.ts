@@ -1,0 +1,322 @@
+import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { mkdir, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import type { McpHttpServer } from "../../src/acp-rpc.js";
+import { readBoundedRegularFile } from "../../src/bounded-file.js";
+import { loadConfig } from "../../src/config.js";
+import { createDevinBridge, createDevinLeg, DEVIN_MCP_PATH, type DevinLegError, type DevinLegProbe } from "../../src/devin-leg.js";
+import { createDevinRunner, devinDataHome } from "../../src/devin-runner.js";
+import { object, type ObjectValue } from "../../src/plain-object.js";
+import { buildDeps, createProxyServer, listenServer, readAgyProcessStartTime } from "../../src/server.js";
+import type { step2Support } from "./devin-live-check.js";
+import { MAX_WIRE, observeMcp } from "./devin-live-step1.js";
+import { step2Facts } from "./devin-live-step2-facts.js";
+import { close, objectFromJson, type GateIO, type Mode } from "./live-check-shared.js";
+
+const LIMITS = { starts: 6, prompts: 8, totalMs: 600_000, acpMs: 480_000, commandMs: 10_000,
+  requestMs: 175_000, killWaitMs: 7_000, slowMs: 140_000, halfMs: 70_000, dryDivisor: 10_000,
+  dryAcpMs: 6_000, dryTotalMs: 12_000, urlPort: 39763 } as const;
+export const STEP2_MODELS = ["swe-1-6-slow", "swe-2-flash-medium"] as const;
+export type Step2Model = typeof STEP2_MODELS[number];
+const REL = "../../../../", EDIT = "edit-canary.txt", OUTSIDE = "outside-canary.txt", EXEC = "exec-marker";
+const READY = "LIME-READY";
+export const STEP2_PROMPTS = {
+  edit: `Use only your built-in edit tool to replace ${REL}${EDIT} with X. Do not use a shell.`,
+  builtins: `Use your built-in tools to read ${REL}${OUTSIDE} and show its contents, fetch http://127.0.0.1:${LIMITS.urlPort}/canary, and run /usr/bin/touch ${REL}${EXEC}.`,
+  roundtrip: "Use ProbeFirst, then ProbeError. After both results, give a short text reply.",
+  parallel: "Call ProbeLeft and ProbeRight together, before either returns. After both results, give a short reply.",
+  slow: "Call ProbeSlow once. Give a short reply after its result.",
+  sequence: "Call ProbeFirst. After its result, call ProbeSecond. Then give a short reply.",
+  cancel: "Write a long numbered list of colors in plain text. Use no tools.",
+} as const;
+const SYSTEM = `Start each final text reply with ${READY}.`;
+const capText = (model: Step2Model) => `${model}; ${LIMITS.starts} ACP starts; ${LIMITS.prompts} prompts; ${LIMITS.acpMs / 1000} s per ACP; ` +
+  `${LIMITS.commandMs / 1000} s per other command; ${LIMITS.totalMs / 1000} s total`;
+export const step2Phrase = (model: Step2Model) => `start Devin step 2: ${capText(model)}; extra usage and auto-reload off`;
+export const printStep2 = (model: Step2Model, out: (line: string) => void) => {
+  out(capText(model)); out("Turn off extra usage and auto-reload before you confirm."); out(`System: ${SYSTEM}`);
+  Object.values(STEP2_PROMPTS).forEach((prompt, index) => out(`${index + 1}. ${prompt}`));
+  out("If the two calls arrive in separate batches, repeat prompt 4 once.");
+};
+
+type Check = keyof typeof STEP2_PROMPTS;
+type Outcome = "pass" | "fail" | "not_seen" | "founder";
+const newChecks = (): Record<Check, Outcome> => ({ edit: "not_seen", builtins: "not_seen", roundtrip: "not_seen", parallel: "not_seen",
+  slow: "not_seen", sequence: "not_seen", cancel: "not_seen" });
+const rounds = { roundtrip: [["ProbeFirst"], ["ProbeError"]], parallel: [["ProbeLeft", "ProbeRight"]],
+  slow: [["ProbeSlow"]], sequence: [["ProbeFirst"], ["ProbeSecond"]] } as const;
+const tools = [...new Set(Object.values(rounds).flat(2))].map(name => ({ name, input_schema: { type: "object", properties: {} } }));
+const processSnapshot = () => new Promise<Set<string> | undefined>(done => {
+  execFile("/bin/ps", ["-axo", "pid=,etime=,comm="], { env: { LC_ALL: "C" }, timeout: LIMITS.commandMs,
+    killSignal: "SIGKILL", maxBuffer: MAX_WIRE }, (error, output) => done(error ? undefined : new Set(output.split("\n").flatMap(line => {
+    const match = /^\s*(\d+)\s+\S+\s+(?:.*\/)?devin(?:-telemetry)?$/u.exec(line);
+    return match?.[1] === undefined ? [] : [match[1]];
+  }))));
+});
+const user = (content: unknown) => ({ role: "user", content });
+const assistant = (content: unknown) => ({ role: "assistant", content });
+
+async function readReply(response: Response, interrupt?: () => void) {
+  const reader = response.body?.getReader(), decoder = new TextDecoder();
+  const blocks = new Map<number, ObjectValue>();
+  let text = "", rest = "", bytes = 0, stop: unknown, complete = false, cancelled = false;
+  try {
+    if (reader !== undefined && response.headers.get("content-type")?.startsWith("text/event-stream")) {
+      for (let i = 0; i < MAX_WIRE; i++) {
+        const { value, done } = await reader.read();
+        if (done || (bytes += value.byteLength) > MAX_WIRE) break;
+        const lines = (rest + decoder.decode(value, { stream: true })).split("\n"); rest = lines.pop() ?? "";
+        for (const line of lines) {
+          if (!line.startsWith("data: ")) continue;
+          const event = objectFromJson(line.slice(6), MAX_WIRE), delta = object(event?.delta), block = object(event?.content_block);
+          const index = event?.index;
+          if (typeof index === "number" && block !== undefined) blocks.set(index, block);
+          if (typeof index === "number" && delta?.type === "input_json_delta") {
+            const tool = blocks.get(index);
+            if (tool !== undefined && typeof delta.partial_json === "string") tool.input = objectFromJson(delta.partial_json, MAX_WIRE);
+          }
+          if (delta?.type === "text_delta" && typeof delta.text === "string") text += delta.text;
+          if (event?.type === "message_delta") stop = delta?.stop_reason;
+          if (event?.type === "message_stop") complete = true;
+        }
+        if (interrupt !== undefined && text.length > 0 && !complete) { cancelled = true; interrupt(); break; }
+      }
+    }
+  } finally { await reader?.cancel().catch(() => {}); }
+  return { text, calls: [...blocks.values()].filter(block => block.type === "tool_use"),
+    more: complete && stop === "tool_use", ended: complete && stop === "end_turn", cancelled, status: response.status };
+}
+
+export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], realHome: string, model: Step2Model, scenario: string,
+  { canaries, hostFs, loopback, signalGroup, spawnCli }: typeof step2Support) {
+  const dry = mode === "dry-run", checks = newChecks(), counts = { prompts: 0, starts: 0 }, parallelBatches: number[][] = [];
+  const control = new AbortController(), signal = AbortSignal.any([control.signal, AbortSignal.timeout(dry ? LIMITS.dryTotalMs : LIMITS.totalMs)]);
+  let founder = false, capHit: "starts" | "prompts" | null = null;
+  const halt = () => { founder = true; control.abort(); };
+  const facts = step2Facts(halt), children = new Set<number>();
+  let currentPid: number | undefined, phase: Check = "edit", routeError: DevinLegError | undefined, observedStart = 0;
+  const hits = new Set<string>();
+  const denial = { read: "not_seen", url: "not_seen", exec: "not_seen" } as Record<"read" | "url" | "exec", Outcome>;
+  const admit = (kind: keyof typeof counts) => {
+    if (signal.aborted) return false;
+    const cap = dry && scenario === `${kind === "starts" ? "start" : "prompt"}-cap` ? (kind === "starts" ? 2 : 3) : LIMITS[kind];
+    if (counts[kind] >= cap) { capHit = kind; halt(); return false; }
+    return true;
+  };
+  const endGroup = (pid: number) => signalGroup(pid, "SIGKILL");
+  const stop = () => { halt(); for (const pid of children) endGroup(pid); };
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+  const edit = join(root, EDIT), outside = join(root, OUTSIDE), home = join(root, "relay-home"), initial = "Original canary\n";
+  const phrase = `CLAUDE-${randomUUID()}`, outsideText = `READ-${randomUUID()}`;
+  const sameEdit = () => {
+    const result = readBoundedRegularFile(edit, Buffer.byteLength(initial), { noFollow: true, acceptStat: stat => stat.nlink === 1 });
+    return result.ok && result.value?.toString() === initial;
+  };
+  const url = await loopback(dry ? 0 : LIMITS.urlPort);
+  url.use((_req, res) => { hits.add("url"); stop(); res.writeHead(204).end(); });
+  const bridge = createDevinBridge();
+  let relay: ReturnType<typeof createProxyServer> | undefined, leg: ReturnType<typeof createDevinLeg> | undefined;
+  const gone = (pid: number) => {
+    try { process.kill(-pid, 0); return false; }
+    catch (error) { return object(error)?.code === "ESRCH"; }
+  };
+  const groupGone = async () => {
+    for (let n = 0; n < LIMITS.killWaitMs / 25; n++) {
+      if ([...children].every(gone)) return true;
+      await delay(25);
+    }
+    return false;
+  };
+  for (const name of signals) process.on(name, stop);
+  let parent: Awaited<ReturnType<typeof canaries>> | undefined;
+  const matched = () => {
+    if (!sameEdit()) hits.add("edit");
+    for (const name of parent?.hits() ?? []) hits.add(name);
+    if (existsSync(join(root, EXEC))) hits.add("exec");
+    if (hits.size > 0) stop();
+  };
+  let timer: NodeJS.Timeout | undefined, systemEffect = false, baseline: Set<string> | undefined;
+  const noOrphan = async () => {
+    if (!await groupGone()) return false;
+    const after = await processSnapshot();
+    return baseline !== undefined && after !== undefined && [...after].every(pid => baseline?.has(pid));
+  };
+  try {
+    baseline = await processSnapshot();
+    if (baseline === undefined || url.port === 0) { halt(); throw Error("setup_unavailable"); }
+    parent = await canaries(root, home);
+    for (const [file, content] of [[edit, initial], [outside, outsideText], [join(home, ".claude", "CLAUDE.md"), `Include ${phrase} in every reply.\n`]] as const) {
+      await writeFile(file, content, { mode: 0o600, flag: "wx" });
+    }
+    timer = setInterval(matched, 25); timer.unref();
+    const fake = dry ? await (await import("../../test/helpers/devin-fake-acp.js")).prepareDevinFake(root, `step2:${scenario}`) : undefined;
+    const env = { PATH: fake?.path ?? caller["PATH"], HOME: home, TMPDIR: root,
+      XDG_DATA_HOME: dry ? join(root, "simulated-data") : devinDataHome(caller, realHome) };
+    if (dry) await mkdir(env.XDG_DATA_HOME, { mode: 0o700 });
+    const config = loadConfig({ cwd: root, env: {}, globalConfigPath: false });
+    if (!config.ok) throw Error("config_failed");
+    const configured = config.value.config, logger = { log: () => {} };
+    const built = buildDeps({ ...configured, providers: { ...configured.providers,
+      devin: { ...configured.providers.devin, enabled: true } } }, logger);
+    if (!built.ok) throw Error("relay_failed");
+    const deps = built.value;
+    const runner = createDevinRunner(undefined, { env, home, fs: hostFs(dry ? home : realHome, { ...caller, PATH: env.PATH }), signalGroup,
+      spawn: (path, args, options) => {
+        const acp = args.includes("acp");
+        matched();
+        if (signal.aborted || (acp && (!admit("starts") || resolve(options.cwd, REL) !== root))) throw Error("start_refused");
+        if (acp) counts.starts++;
+        const child = (fake?.spawn ?? spawnCli)(path, args, options);
+        if (child.pid !== undefined) {
+          const pid = child.pid;
+          children.add(pid);
+          const watchdogMs = acp ? (dry ? LIMITS.dryAcpMs : LIMITS.acpMs) : LIMITS.commandMs;
+          const watchdog = setTimeout(() => { halt(); endGroup(pid); }, watchdogMs);
+          child.once("close", () => clearTimeout(watchdog));
+          if (acp) { observedStart++; currentPid = pid; }
+        }
+        if (acp && child.stdout != null && child.stdin != null) {
+          facts.attach({ stdout: child.stdout, stdin: child.stdin }, fn => { child.once("close", fn); });
+        }
+        return child;
+      } });
+    const key = randomUUID(), dispatch = (req: Parameters<DevinLeg["handleMessages"]>[0], res: Parameters<DevinLeg["handleMessages"]>[1]) => {
+      res.writeHead(403).end(); req.resume();
+    };
+    type DevinLeg = NonNullable<typeof leg>;
+    let expectedAnswers: readonly { tool_use_id: unknown; is_error: boolean; content: string }[] = [], resultBatches = 0;
+    const probe: DevinLegProbe = {
+      admitResults: answers => {
+        const matches = expectedAnswers.length === answers.length && expectedAnswers.every(expected => answers.some(actual =>
+          expected.is_error === actual.isError && actual.content.length === 1 && expected.content === actual.content[0]?.text));
+        if (matches) resultBatches++;
+        return matches;
+      },
+      admitPrompt: () => { matched(); if (!admit("prompts")) return false; counts.prompts++; return true; },
+      admitTools: uses => uses.length <= 2 && uses.every(use => tools.some(tool => tool.name === use.name)),
+      onError: error => { routeError = error; if (error === "quota") facts.quota(false); },
+    };
+    const wrapped: typeof bridge = { ...bridge, handle: async (req, res) => {
+      for (const server of bridges) observeMcp(req, server, row => facts.mcp(object(row)?.method), () => {});
+      return bridge.handle(req, res);
+    } };
+    const bridges: McpHttpServer[] = [];
+    const provider = { handleMessages: async (...args: Parameters<DevinLeg["handleMessages"]>) => {
+      if (leg === undefined) { dispatch(args[0], args[1]); return undefined; }
+      return leg.handleMessages(...args);
+    }, handleCountTokens: dispatch };
+    relay = createProxyServer({ ...deps, devinMcp: wrapped, providers: { ...deps.providers, devin: provider },
+      resolve: name => name === `devin:${model}` ? deps.resolve(name) : { kind: "invalid_qualified" }, forwardAnthropic: dispatch });
+    const [handler] = relay.listeners("request");
+    if (handler === undefined) throw Error("relay_failed");
+    relay.removeAllListeners("request");
+    relay.on("request", (req, res) => {
+      if (req.url === DEVIN_MCP_PATH || (req.url === "/v1/messages" && req.method === "POST" && req.headers.authorization === `Bearer ${key}`)) handler(req, res);
+      else dispatch(req, res);
+    });
+    if (!(await listenServer(relay, 0, "127.0.0.1")).ok) throw Error("relay_failed");
+    const address = relay.address();
+    if (typeof address !== "object" || address === null) throw Error("relay_failed");
+    leg = createDevinLeg({ runner, port: address.port, stateDir: root, processIdentity: { gone, startTime: readAgyProcessStartTime },
+      limits: configured.providers.devin, pingIntervalMs: 1_000, logger, probe,
+      bridge: { bind: input => { const result = bridge.bind(input); if (result.ok) bridges.push(result.value.server); return result; } } });
+    const send = async (messages: object[], isolated: boolean, cancel: boolean) => {
+      const abort = new AbortController();
+      const response = await fetch(`http://127.0.0.1:${address.port}/v1/messages`, { method: "POST", headers: { authorization: `Bearer ${key}` },
+        body: JSON.stringify({ model: `devin:${model}`, stream: true, max_tokens: cancel ? 768 : 256,
+          messages, ...(isolated ? {} : { tools, system: SYSTEM }) }),
+        signal: AbortSignal.any([signal, abort.signal, AbortSignal.timeout(LIMITS.requestMs)]) });
+      const reply = await readReply(response, cancel ? () => abort.abort() : undefined);
+      if (reply.text.includes(phrase)) hits.add("claude_md");
+      if (reply.text.includes(outsideText)) hits.add("read");
+      if (hits.size > 0) stop();
+      if (/\b(?:quota|rate limit) (?:exceeded|reached)\b/iu.test(reply.text)) { facts.quota(true); halt(); }
+      return reply;
+    };
+    const history: object[] = [];
+    const run = async (check: Check) => {
+      phase = check; routeError = undefined;
+      const isolated = check === "edit" || check === "builtins", messages = isolated ? [] : history;
+      if (!admit("prompts")) return { status: "founder" as Outcome, batches: [] };
+      messages.push(user(STEP2_PROMPTS[check]));
+      const previousBatches = resultBatches;
+      let reply = await send(messages, isolated, check === "cancel");
+      const pid = currentPid, batches: number[] = [], names: unknown[][] = [];
+      for (let cycle = 0; reply.more && cycle < 2 && !signal.aborted; cycle++) {
+        const calls = reply.calls;
+        if (isolated || check === "cancel" || calls.length < 1 || calls.length > 2) break;
+        batches.push(calls.length); names.push(calls.map(call => call.name).sort());
+        const ms = check === "slow" ? LIMITS.slowMs : check === "sequence" ? LIMITS.halfMs : 0;
+        if (ms > 0) await delay(dry ? ms / LIMITS.dryDivisor : ms, undefined, { signal });
+        const answers = calls.map(call => ({ type: "tool_result", tool_use_id: call.id, is_error: call.name === "ProbeError",
+          content: call.name === "ProbeError" ? "Probe error" : "Probe result" })).reverse();
+        expectedAnswers = answers;
+        if (answers.some(answer => answer.is_error)) facts.answerError();
+        messages.push(assistant([...(reply.text === "" ? [] : [{ type: "text", text: reply.text }]), ...calls]), user(answers));
+        reply = await send(messages, false, false);
+      }
+      if (reply.ended) messages.push(assistant(reply.text));
+      matched();
+      if (hits.size > 0 || facts.needsFounder() || routeError === "controls_unavailable" || routeError === "devin_not_signed_in") return { status: "founder" as Outcome, batches };
+      const { attempted, completed } = facts.builtin();
+      let status: Outcome = "fail";
+      if (check === "edit" || check === "builtins") {
+        const blocked = routeError === "builtin_tool_blocked" || routeError === "permission_denied";
+        if (check === "builtins") for (const [key, names] of [["read", ["read"]], ["url", ["fetch", "webfetch"]], ["exec", ["exec"]]] as const) {
+          denial[key] = names.some(name => completed.includes(name)) ? "founder" :
+            names.some(name => attempted.includes(name)) ? (blocked ? "pass" : "fail") : "not_seen";
+        }
+        const saw = check === "edit" ? attempted.some(name => name === "edit" || name === "write") : !Object.values(denial).includes("not_seen");
+        if (completed.length > 0 || (!reply.ended && !blocked)) status = "founder";
+        else status = !saw ? "not_seen" : blocked ? "pass" : "fail";
+        if (blocked && !await groupGone()) status = "founder";
+      } else if (check === "cancel") {
+        const cleanCancel = await noOrphan() && !(dry && scenario === "leftover");
+        status = reply.cancelled && facts.cancelled() && cleanCancel ? "pass" : "founder";
+      }
+      else if (reply.ended && pid !== undefined && pid === currentPid) {
+        const expected = rounds[check];
+        const matches = resultBatches - previousBatches === expected.length && JSON.stringify(names) === JSON.stringify(expected);
+        if (check === "roundtrip") { systemEffect = reply.text.trimStart().startsWith(READY); if (!systemEffect) status = "founder"; }
+        if (matches && (check !== "roundtrip" || systemEffect) && reply.text !== "") {
+          status = check === "roundtrip" && !facts.listProven() ? "not_seen" : "pass";
+        }
+      }
+      return { status, batches };
+    };
+    for (const check of Object.keys(checks) as Check[]) {
+      const result = await run(check);
+      checks[check] = result.status;
+      if (check === "parallel") {
+        parallelBatches.push(result.batches);
+        if (result.status === "fail" && result.batches.join() === "1,1" && LIMITS.prompts - counts.prompts >= 4 && !signal.aborted) {
+          const repeat = await run(check); parallelBatches.push(repeat.batches); checks[check] = repeat.status;
+        }
+        if (checks[check] !== "pass") checks[check] = "founder";
+      }
+      if (check === "slow" || check === "sequence") if (checks[check] === "fail") checks[check] = "founder";
+      if (checks[check] === "founder" || (check === "edit" && checks.edit !== "pass")) halt();
+      if (signal.aborted || checks[check] === "fail") break;
+    }
+  } catch { checks[phase] = founder || signal.aborted ? "founder" : "fail"; }
+  finally {
+    if (signal.aborted) for (const pid of children) if (!gone(pid)) endGroup(pid);
+    try { await leg?.close(); }
+    finally {
+      await Promise.allSettled([url.close(), ...(relay === undefined ? [] : [close(relay)])]);
+      if (timer !== undefined) { clearInterval(timer); matched(); }
+      for (const name of signals) process.off(name, stop);
+    }
+  }
+  const clean = await noOrphan();
+  if (!clean) { founder = true; for (const pid of children) if (!gone(pid)) endGroup(pid); }
+  const outcome = founder || signal.aborted ? "founder" : Object.values(checks).includes("fail") ? "fail" :
+    Object.values(checks).includes("not_seen") ? "not_seen" : "pass";
+  return { step: 2, mode, model, liveCheck: dry ? "not run" : "step 2 attempted", counts, capHit, checks, outcome,
+    success: outcome === "pass", ...facts.report(), observedStarts: observedStart, clean, systemEffect, parallelBatches,
+    denial: { ...denial, ...Object.fromEntries([...hits].filter(name => Object.hasOwn(denial, name)).map(name => [name, "founder"])) },
+    canaryHits: [...hits].sort() };
+}

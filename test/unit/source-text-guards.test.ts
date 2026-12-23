@@ -1059,6 +1059,7 @@ const DEVIN_FORMS_CHILD = "e2e/gates/devin-client-forms.ts";
 const LIVE_CHECKS = ["e2e/gates/kimi-live-check.ts", "e2e/gates/cursor-live-check.ts",
   "e2e/gates/zai-live-check.ts", "e2e/gates/live-check-shared.ts", "e2e/gates/agy-live-check.ts", "e2e/gates/agy-live-dry.ts",
   "e2e/gates/devin-live-check.ts", "e2e/gates/devin-live-step1.ts", DEVIN_FORMS_CHILD,
+  "e2e/gates/devin-live-step2.ts", "e2e/gates/devin-live-step2-facts.ts",
   "e2e/gates/agy-live-mode.ts"];
 const LIVE_CHECK_FILES = ["e2e/gates/kimi-live-*", "e2e/gates/cursor-live-*", "e2e/gates/zai-live-*", "e2e/gates/agy-live-*",
   "e2e/gates/devin-live-*", DEVIN_FORMS_CHILD,
@@ -1124,6 +1125,14 @@ describe("source-text guards: live checks", () => {
       assert.ok(LIVE_CHECKS.includes(file));
       assert.ok(globSync(LIVE_CHECK_FILES, { cwd: REPO_DIR }).includes(file));
       assert.ok(liveCheckHasOverride(stripNativeChildEnv(file, 'process.env.ANTHROPIC_API_KEY = "sample";')));
+    }
+  });
+
+  it("G5 control: refuses a client override in the Devin step 2 gate", () => {
+    for (const file of ["e2e/gates/devin-live-step2.ts", "e2e/gates/devin-live-step2-facts.ts"]) {
+      assert.ok(LIVE_CHECKS.includes(file));
+      assert.ok(globSync(LIVE_CHECK_FILES, { cwd: REPO_DIR }).includes(file));
+      assert.match(stripNativeChildEnv(file, 'process.env.ANTHROPIC_API_KEY = "sample";'), CLIENT_VARIABLE_SET);
     }
   });
 
