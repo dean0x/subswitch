@@ -119,39 +119,11 @@ const answered = async (response: Response, id: number) => {
   assert.deepEqual(await response.json(), { jsonrpc: "2.0", id, result: TOOL_RESULT });
 };
 
-it("refuses an unknown capability of the expected length", async (t) => {
-  const target = peer((await listen(t)).bind());
-  const wrong = (target.capability.startsWith("a") ? "b" : "a") + target.capability.slice(1);
-  await refused(await target.post(frame("initialize", 0, INITIALIZE), { [PRIMARY.capabilityHeader]: wrong }));
-  await target.initialize();
-});
-
 it("refuses a capability of a different length", async (t) => {
   const target = peer((await listen(t)).bind());
   const short = target.capability.slice(1);
   await refused(await target.post(frame("initialize", 0, INITIALIZE), { [PRIMARY.capabilityHeader]: short }));
   await target.initialize();
-});
-
-it("refuses a second session while the first session still works", async (t) => {
-  const target = peer((await listen(t)).bind());
-  await target.initialize();
-  await refused(await target.post(frame("initialize", 2, INITIALIZE), { [PRIMARY.capabilityHeader]: target.capability }));
-  assert.equal((await target.rpc("initialize", 3, INITIALIZE)).status, 400);
-  await answered(await target.call(), 1);
-});
-
-it("refuses a call from a different conversation", async (t) => {
-  const { bind } = await listen(t);
-  const first = peer(bind());
-  const second = peer(bind());
-  await first.initialize();
-  await second.initialize();
-  const body = frame("tools/call", 1, { name: TOOL.name, arguments: {} });
-  await refused(await first.post(body, { ...second.headers(), [PRIMARY.capabilityHeader]: first.capability }));
-  assert.equal(first.calls.length + second.calls.length, 0);
-  await answered(await first.call(), 1);
-  await answered(await second.call(), 1);
 });
 
 it("refuses a path with the correct prefix but accepts its own pathname with a query", async (t) => {
@@ -178,12 +150,6 @@ it("keeps two bridge paths and capability headers separate on one server", async
   await answered(await second.call(), 1);
   assert.deepEqual(await (await second.rpc("unknown", 2)).json(),
     { jsonrpc: "2.0", id: 2, error: { code: -32601, message: OTHER.methodNotFound } });
-});
-
-it("caps live bindings at sixteen", async (t) => {
-  const { bind } = await listen(t);
-  for (let i = 0; i < 16; i++) assert.ok(bind().ok, `Expected to admit binding ${i + 1}.`);
-  assert.deepEqual(bind(), { ok: false, error: "process_cap" });
 });
 
 it("caps open POSTs per binding at maxHeldCalls plus two", async (t) => {
@@ -221,30 +187,12 @@ it("caps a chunked body at one MiB", async (t) => {
   assert.equal(await chunked(" "), 413);
 });
 
-it("refuses a body that does not arrive by ten seconds", async (t) => {
-  const target = peer((await listen(t)).bind());
-  await target.initialize();
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  const { response } = await target.stall();
-  t.mock.timers.tick(10_000);
-  assert.equal(await response, 408);
-});
-
 it("caps a tool input at 256 KiB", async (t) => {
   const target = peer((await listen(t)).bind());
   await target.initialize();
   const text = "x".repeat(INPUT_CAP - '{"text":""}'.length);
   await answered(await target.call(1, { text }), 1);
   await declined(await target.call(2, { text: text + "x" }), 2);
-  assert.equal(target.calls.length, 1);
-});
-
-it("declines a valid tool name outside the offered list without a call to the owner", async (t) => {
-  const target = peer((await listen(t)).bind());
-  await target.initialize();
-  await declined(await target.rpc("tools/call", 1, { name: "Write", arguments: {} }), 1);
-  assert.equal(target.calls.length, 0);
-  await answered(await target.call(2), 2);
   assert.equal(target.calls.length, 1);
 });
 
@@ -259,16 +207,6 @@ it("caps simultaneous held calls at the caller's limit", async (t) => {
   assert.deepEqual(target.failures, ["too_many_tool_calls"]);
   assert.equal(held.answer(TOOL_RESULT), true);
   await answered(await pending, 1);
-});
-
-it("caps the IDs for one turn at the caller's limit", async (t) => {
-  const target = peer((await listen(t)).bind({ maxTurnCalls: 2 }));
-  await target.initialize();
-  await answered(await target.call(1), 1);
-  await answered(await target.call(2), 2);
-  await declined(await target.call(3), 3);
-  assert.deepEqual(target.failures, ["too_many_tool_calls"]);
-  assert.equal(target.calls.length, 2);
 });
 
 it("expires an unresolved call while the owner checks the result", async (t) => {

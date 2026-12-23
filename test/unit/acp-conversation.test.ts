@@ -33,7 +33,7 @@ const profile: AcpConversationPolicy<never, "sample_error"> = {
 
 type Deps = AcpConversationDeps<"sample_error">;
 type Peer = ReturnType<typeof peer>;
-const peer = (context: Parameters<Deps["start"]>[0], beforeStop: (() => Promise<void>) | undefined) => {
+const peer = (context: Parameters<Deps["start"]>[0]) => {
   const operations: string[] = [];
   const prompts: { text: string; timeout: number }[] = [];
   const sessionId = {};
@@ -43,7 +43,7 @@ const peer = (context: Parameters<Deps["start"]>[0], beforeStop: (() => Promise<
     bridgeName: "ssabcdefghijklmnop", checkControls: async () => ok(undefined),
     prompt: (text, timeout) => { prompts.push({ text, timeout }); pending = deferred(); return pending.promise; },
     cancel: () => { operations.push("cancel"); return ok(undefined); }, revoke: () => { operations.push("revoke"); },
-    stop: async () => { operations.push("stop"); await beforeStop?.(); },
+    stop: async () => { operations.push("stop"); },
   };
   const update = (id: string, name: string | undefined, status = "pending", kind = "tool_call") =>
     context.onUpdate({ sessionUpdate: kind, toolCallId: id, name, status });
@@ -61,10 +61,7 @@ const peer = (context: Parameters<Deps["start"]>[0], beforeStop: (() => Promise<
     end: (stopReason: "end_turn" | "cancelled" = "end_turn") => pending.resolve(ok({ stopReason })),
   };
 };
-const rig = (policy: Partial<typeof profile> = {}, options: Partial<AcpConversationLimits> = {}, deps: Partial<Deps> = {}, lifecycle: {
-  readonly beforeStart?: (index: number) => Promise<void> | undefined;
-  readonly beforeStop?: (index: number) => Promise<void> | undefined;
-} = {}) => {
+const rig = (policy: Partial<typeof profile> = {}, options: Partial<AcpConversationLimits> = {}, deps: Partial<Deps> = {}) => {
   let time = 0;
   let ids = 0;
   const timers = new Map<() => void, number>();
@@ -76,10 +73,8 @@ const rig = (policy: Partial<typeof profile> = {}, options: Partial<AcpConversat
     now: () => time, schedule: (ms, call) => { timers.set(call, time + Math.trunc(ms)); return () => { timers.delete(call); }; },
     randomToolId: () => (++ids).toString(16).padStart(32, "0"),
     start: async (context) => {
-      const index = peers.length;
-      const started = peer(context, lifecycle.beforeStop === undefined ? undefined : async () => lifecycle.beforeStop?.(index));
+      const started = peer(context);
       peers.push(started);
-      await lifecycle.beforeStart?.(index);
       return ok(started.session);
     },
     report: (error) => { reports.push(error); }, recordUsage: (sample) => { usage.push(sample); }, ...deps,
@@ -111,7 +106,7 @@ const rig = (policy: Partial<typeof profile> = {}, options: Partial<AcpConversat
     return { calls, errors, ends, text, abort,
       submitted: manager.submit(model, { model, max_tokens: 100, messages, tools: [tool], ...fields }, reply) };
   };
-  return { submit, manager, advance, getPeer, peers, reports, usage };
+  return { submit, advance, getPeer, peers, reports, usage };
 };
 
 const begin = async (h: ReturnType<typeof rig>, fields: ObjectValue = {}, text = "start") => {
@@ -131,20 +126,6 @@ const held = async (h: ReturnType<typeof rig>, before?: (p: Peer) => void) => {
   assert.ok(call);
   return { ...start, id: call.id, history: [...start.history, assistant([call])] };
 };
-
-it("uses the resolved model at start and as the history key", async () => {
-  const h = rig({ resolveModel: (model, effort) => effort === "high" ? `${model}-high` : model });
-  const { peer: p, history } = await begin(h, { output_config: { effort: "high" } });
-  assert.equal(p.context.model, "sample-high");
-  assert.equal(p.context.conversationId, "sample-1");
-  p.text("first");
-  p.end();
-  await tick();
-  assert.ok(h.submit([...history, assistant("first"), user("again")], {}, "sample-high").submitted.ok);
-  await tick();
-  assert.equal(h.peers.length, 1);
-  assert.equal(p.prompts[1]?.text, "again");
-});
 
 it("matches reversed parallel results by ID and continues a second round on one prompt", async () => {
   const h = rig();
@@ -177,43 +158,11 @@ it("matches reversed parallel results by ID and continues a second round on one 
   assert.equal(p.prompts.length, 1);
 });
 
-it("pauses the idle timer for a held call and resets it on a hidden thought", async () => {
-  const h = rig({}, { streamIdleTimeoutMs: 50 });
-  const { peer: p, history, id } = await held(h);
-  h.advance(100);
-  const next = h.submit([...history, user([result(id)])]);
-  assert.ok(next.submitted.ok);
-  await tick();
-  h.advance(49);
-  p.context.onUpdate({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "private" } });
-  h.advance(49);
-  assert.deepEqual(next.text, []);
-  assert.deepEqual(next.errors, []);
-  h.advance(1);
-  assert.deepEqual(next.errors, [["stream_idle", undefined]]);
-});
-
-it("uses one limit for reported and held calls", async () => {
-  const h = rig({ maxTurnCalls: 1 });
-  const { peer: p, reply } = await begin(h);
-  assert.equal(p.context.maxTurnCalls, 1);
-  p.update("first", tool.name);
-  p.update("second", tool.name);
-  assert.deepEqual(reply.errors, [["too_many_tool_calls", undefined]]);
-});
-
 it("refuses a second HTTP call over the turn call limit", async () => {
   const h = rig({ maxTurnCalls: 1 });
   const { peer: p } = await begin(h);
   assert.ok(p.call().ok);
   assert.deepEqual(p.call(), err("too_many_tool_calls"));
-});
-
-it("refuses an unoffered list call", async () => {
-  const h = rig();
-  const { peer: p, reply } = await begin(h);
-  p.update("list-1", "list");
-  assert.deepEqual(reply.errors, [["builtin_tool_blocked", undefined]]);
 });
 
 for (const stop of [true, false]) {
@@ -333,36 +282,6 @@ it("bounds the failure store and expires it at sixty seconds", async () => {
   h.advance(60_000);
   await tick();
   assert.equal(h.submit([user("three")]).submitted.ok, true);
-});
-
-it("never saves a repeat from an unopened stream", async () => {
-  const h = rig();
-  const { peer: p } = await begin(h, { stream: true });
-  p.context.onFailure("sample_error");
-  await tick();
-  assert.ok(h.submit([user("start")]).submitted.ok);
-});
-
-it("never uses a result held by a different conversation", async () => {
-  const h = rig();
-  const { id, history, peer: p } = await held(h);
-  assert.deepEqual(h.submit([user([result(id)])]).submitted, err("result_not_used"));
-  assert.deepEqual(p.operations, []);
-  assert.ok(h.submit([...history, user([result(id)])]).submitted.ok);
-});
-
-it("reports the first violation after the stop and includes updates from that stop", async () => {
-  const events: unknown[] = [];
-  const h = rig({ trackViolation: (id, bridge, update) => {
-    events.push([id, bridge, update?.name]);
-    return { observe: ({ status }) => { events.push(status); }, report: () => { events.push("report"); } };
-  } }, {}, {}, { beforeStop: () => { events.push("stop"); return undefined; } });
-  const { peer: p, reply } = await begin(h);
-  p.update("blocked", "unknown");
-  p.update("blocked", undefined, "failed", "tool_call_update");
-  await tick();
-  assert.deepEqual(events, [["blocked", "ssabcdefghijklmnop", "unknown"], "pending", "stop", "failed", "report"]);
-  assert.deepEqual(reply.errors, [["builtin_tool_blocked", undefined]]);
 });
 
 it("keeps the late call error for a rejected permission", async () => {

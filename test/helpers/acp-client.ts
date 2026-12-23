@@ -7,7 +7,7 @@ import { object } from "../../src/plain-object.js";
 import { ok } from "../../src/result.js";
 
 const sessionId = "sample-session";
-export const server = { type: "http", name: "ssabcdefghijklmnop", url: "http://127.0.0.1:4020/bridge", headers: [] } as const;
+const server = { type: "http", name: "ssabcdefghijklmnop", url: "http://127.0.0.1:4020/bridge", headers: [] } as const;
 export const sample: AcpProfile<"sample_error"> = {
   selectModel: false,
   bridgeTool: (call, bridge) => call?.server === bridge && typeof call.name === "string" ? call.name : undefined,
@@ -23,16 +23,15 @@ export const sample: AcpProfile<"sample_error"> = {
 
 export const update = (sessionUpdate: string, fields: object = {}, id = sessionId) =>
   ({ method: "session/update", params: { sessionId: id, update: { sessionUpdate, ...fields } } });
-export const wire = (frame: object) => JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n";
+const wire = (frame: object) => JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n";
 export const named = { name: "Read", server: server.name };
 export const nameCall = (toolCallId: string, fields: object = named) => update("tool_call_update", { toolCallId, ...fields });
 export const allowOnce = { kind: "allow_once", optionId: "yes" };
 export const rejectOnce = { kind: "reject_once", optionId: "no" };
 export const selected = (optionId: string) => ({ outcome: { outcome: "selected", optionId } });
 
-export const fixture = (t: TestContext, { profile = sample, beforeNew, afterNew, peerErrorAt, hooks, models }: {
+export const fixture = (t: TestContext, { profile = sample, afterNew, peerErrorAt, hooks, models }: {
   profile?: AcpProfile<"sample_error">;
-  beforeNew?: readonly object[];
   afterNew?: readonly object[];
   peerErrorAt?: string;
   hooks?: Partial<Pick<AcpClientDeps<"sample_error">, "admitPermission" | "onPermissionRejected" | "onFact">>;
@@ -62,7 +61,7 @@ export const fixture = (t: TestContext, { profile = sample, beforeNew, afterNew,
       send({ id: frame.id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } } });
     } else if (frame.method === "session/new") {
       const result = { sessionId, models: models && { availableModels: models.map((modelId) => ({ modelId })) } };
-      stdout.write([...(beforeNew ?? []), { id: frame.id, result }, ...(afterNew ?? [])].map(wire).join(""));
+      stdout.write([{ id: frame.id, result }, ...(afterNew ?? [])].map(wire).join(""));
     } else if (frame.method === "session/set_model") send({ id: frame.id, result: {} });
   });
   const acp = createAcpClient(child, profile, {

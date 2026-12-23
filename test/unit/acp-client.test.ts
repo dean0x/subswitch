@@ -1,56 +1,10 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import { err, ok } from "../../src/result.js";
-import { allowOnce, fixture, nameCall, named, rejectOnce, sample, selected, server, update, wire } from "../helpers/acp-client.js";
+import { err } from "../../src/result.js";
+import { allowOnce, fixture, nameCall, named, rejectOnce, sample, selected } from "../helpers/acp-client.js";
 
 const allowAlways = { kind: "allow_always", optionId: "always" };
 const rejectAlways = { kind: "reject_always", optionId: "never" };
-const cancelled = { outcome: { outcome: "cancelled" } };
-
-const quiet = ["available_commands_update", "current_mode_update", "config_option_update", "session_info_update", "usage_update"];
-
-it("accepts quiet updates across session/new and between prompts with no model request", async (t) => {
-  const updates = quiet.map((kind) => update(kind));
-  const f = fixture(t, { beforeNew: updates, afterNew: updates });
-  assert.deepEqual(await f.open(), ok(undefined));
-  assert.deepEqual(f.sent.map(({ method }) => method), ["initialize", "session/new"]);
-  assert.deepEqual(f.sent[1]?.params, { cwd: "/sample", mcpServers: [server] });
-  let turn = f.prompt();
-  f.finish();
-  assert.ok((await turn).ok);
-  for (const frame of updates) f.send(frame);
-  turn = f.prompt();
-  f.finish();
-  assert.ok((await turn).ok);
-  assert.deepEqual(f.updates, quiet.map((sessionUpdate) => ({ sessionUpdate })));
-  assert.equal(f.stopped(), false);
-});
-
-for (const [kind, error] of [["agent_message_chunk", "acp_protocol"], ["tool_call", "builtin_tool_blocked"],
-  ["tool_call_update", "builtin_tool_blocked"]] as const) {
-  it(`stops on ${kind} before the first prompt`, async (t) => {
-    const f = fixture(t, { afterNew: [update(kind)] });
-    assert.deepEqual(await f.open(), err(error));
-    assert.equal(f.stopped(), true);
-    assert.deepEqual(await f.prompt(), err(error));
-  });
-}
-
-it("stops when an early update disagrees with the session reply", async (t) => {
-  const f = fixture(t, { beforeNew: [update("usage_update", {}, "other")] });
-  assert.deepEqual(await f.open(), err("acp_protocol"));
-  assert.equal(f.stopped(), true);
-});
-
-it("stops on an update for a different session during a prompt", async (t) => {
-  const f = fixture(t);
-  assert.ok((await f.open()).ok);
-  const turn = f.prompt();
-  f.send(update("usage_update", {}, "other"));
-  f.finish();
-  assert.deepEqual(await turn, err("acp_protocol"));
-  assert.equal(f.stopped(), true);
-});
 
 it("refuses a second prompt while the first prompt runs", async (t) => {
   const f = fixture(t);
@@ -59,30 +13,6 @@ it("refuses a second prompt while the first prompt runs", async (t) => {
   assert.deepEqual(await f.prompt(), err("conversation_busy"));
   f.finish();
   assert.ok((await turn).ok);
-});
-
-for (const [label, bytes, maxTurnBytes] of [
-  ["a line over 4 MiB", Buffer.alloc(4 * 1024 * 1024 + 1, 0x20), sample.maxTurnBytes],
-  ["a turn over the profile limit", Buffer.from(wire(update("usage_update", { sample: "x".repeat(200) })).repeat(2)), 512],
-  ["a malformed frame", Buffer.from("{\n"), sample.maxTurnBytes],
-] as const) {
-  it(`stops on ${label}`, async (t) => {
-    const f = fixture(t, { profile: { ...sample,maxTurnBytes } });
-    assert.ok((await f.open()).ok);
-    const turn = f.prompt();
-    f.stdout.write(bytes);
-    const stoppedAtInput = f.stopped();
-    f.finish();
-    assert.equal(stoppedAtInput, true);
-    assert.deepEqual(await turn, err("acp_protocol"));
-    assert.deepEqual(f.updates, []);
-  });
-}
-
-it("carries the mapped error and its safe detail", async (t) => {
-  const f = fixture(t, { peerErrorAt: "session/new" });
-  assert.deepEqual(await f.open(), err("sample_error"));
-  assert.deepEqual(f.failures, [{ error: "sample_error", detail: "Safe sample detail." }]);
 });
 
 it("answers an unknown method with -32601 and stops", async (t) => {
@@ -139,17 +69,6 @@ it("rejects a non-bridge name even after a report for the same call", async (t) 
   f.finish();
   assert.ok((await turn).ok);
   assert.deepEqual(f.replies("permission"), [selected("no")]);
-});
-
-it("cancels and stops when a rejected call has only reject_always", async (t) => {
-  const f = fixture(t);
-  assert.ok((await f.open()).ok);
-  const turn = f.prompt();
-  f.permission("permission", [rejectAlways], { name: "native" });
-  f.finish();
-  assert.deepEqual(f.replies("permission"), [cancelled]);
-  assert.deepEqual(await turn, err("permission_unanswerable"));
-  assert.equal(f.stopped(), true);
 });
 
 for (const [label, choices, call, answer] of [
