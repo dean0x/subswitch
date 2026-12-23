@@ -280,6 +280,7 @@ Step 2 accepts `swe-1-6-slow` (default) or `swe-2-flash-medium`. Use a model tha
 `invalid` means a check did not run or lacks the evidence needed for a result. Step 2 is not complete.
 `no hit, not all seen` means only canary rows were `not_seen`. The report lists them in `notSeen`, with the edit check first.
 The `checks.builtins` field summarizes the three `denial` rows. It is not a separate canary.
+The last canary read comes after the process group of the CLI is gone. A tool that Devin starts in a different group, with a different program name, is not seen.
 None of these results is a pass. A dry run cannot prove a result with the real CLI.
 See the [Devin live status](../../README.md#devin-tool-controls-and-live-status).
 
