@@ -119,19 +119,21 @@ export const TOOL_ERROR_MARKER = "[Tool error]";
 export const toolResultText = (text: string, isError: unknown): string =>
   isError === true ? `${TOOL_ERROR_MARKER} ${text}` : text;
 
-const IMAGE_MEDIA_TYPES: ReadonlySet<string> = new Set(["image/jpeg", "image/png", "image/gif", "image/webp"]);
+const PICTURE_TYPES = ["image/jpeg", "image/png", "image/gif", "image/webp"] as const;
+export type PictureType = (typeof PICTURE_TYPES)[number];
 const BASE64_DATA = /^[A-Za-z0-9+/]+={0,2}$/;
 
-type PictureData = { readonly mediaType: string; readonly data: string };
+type PictureData = { readonly mediaType: PictureType; readonly data: string };
 type PictureRefusal = "source" | "type" | "size" | "data";
 
 /** Read an inline picture without a data URL or a format-specific start check. */
-export const readBase64Picture = (source: unknown, maxLength?: number): Result<PictureData, PictureRefusal> => {
+export const readBase64Picture = (source: unknown, maxUrlLength?: number): Result<PictureData, PictureRefusal> => {
   if (!isPlainObject(source) || source["type"] !== "base64") return err("source");
-  const { media_type: mediaType, data } = source;
-  if (typeof mediaType !== "string" || !IMAGE_MEDIA_TYPES.has(mediaType)) return err("type");
+  const mediaType = PICTURE_TYPES.find((type) => type === source["media_type"]);
+  if (mediaType === undefined) return err("type");
+  const { data } = source;
   if (typeof data !== "string") return err("data");
-  if (maxLength !== undefined && data.length > maxLength) return err("size");
+  if (maxUrlLength !== undefined && `data:${mediaType};base64,`.length + data.length > maxUrlLength) return err("size");
   if (!BASE64_DATA.test(data)) return err("data");
   return ok({ mediaType, data });
 };
@@ -145,10 +147,6 @@ const NOT_SENT_TEXT = {
   unsupported: "content not sent: type not supported",
 } as const;
 const MAX_NOT_SENT_TEXTS = 1_500;
-const NOT_SENT_LIMIT_ERROR = {
-  kind: "translate",
-  message: "more than 1500 pictures or documents can not be sent; start a new session",
-} as const;
 
 export type NotSentWriter = (reason: keyof typeof NOT_SENT_TEXT) => Result<string, ProxyError>;
 
@@ -156,7 +154,9 @@ export type NotSentWriter = (reason: keyof typeof NOT_SENT_TEXT) => Result<strin
 export const createNotSentWriter = (warn: (code: "image_dropped" | "unsupported_block_dropped") => void): NotSentWriter => {
   let count = 0;
   return (reason) => {
-    if (count >= MAX_NOT_SENT_TEXTS) return err(NOT_SENT_LIMIT_ERROR);
+    if (count >= MAX_NOT_SENT_TEXTS) {
+      return err({ kind: "translate", message: `more than ${MAX_NOT_SENT_TEXTS} pictures or documents can not be sent; start a new session` });
+    }
     count++;
     warn(reason === "unsupported" ? "unsupported_block_dropped" : "image_dropped");
     return ok(NOT_SENT_TEXT[reason]);

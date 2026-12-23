@@ -7,13 +7,16 @@ import {
 describe("readBase64Picture", () => {
   const source = { type: "base64", media_type: "image/png", data: "Zg==" };
 
-  it("returns unchanged data at the supplied length limit", () => {
-    assert.deepEqual(readBase64Picture(source, 4), { ok: true, value: { mediaType: "image/png", data: "Zg==" } });
+  it("counts the full data URL toward the length limit", () => {
+    const accepted = { ok: true, value: { mediaType: "image/png", data: "Zg==" } };
+    assert.deepEqual(readBase64Picture(source, 27), accepted);
+    assert.deepEqual(readBase64Picture(source, 26), accepted);
+    assert.deepEqual(readBase64Picture(source, 25), { ok: false, error: "size" });
   });
 
   it("gives the type reason before it checks size or data", () => {
     const input = { ...source, media_type: "bad", data: "bad!" };
-    assert.deepEqual(readBase64Picture(input, 3), { ok: false, error: "type" });
+    assert.deepEqual(readBase64Picture(input, 25), { ok: false, error: "type" });
   });
 });
 
