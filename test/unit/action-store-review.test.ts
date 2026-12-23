@@ -6,8 +6,8 @@ import { ScopedSocket } from "../../src/routing/scoped-lifecycle.js";
 
 it("keeps affinity capacity exact when a finished request's release is reused", () => {
   const store = new ActionStore(),
-    old = store.create("codex", "old"),
-    context = store.context(old.id, "codex");
+    old = store.create("claude-code", "old"),
+    context = store.context(old.id, "claude-code");
   store.affinity(context, "work");
   const release = store.admit(context, new AbortController());
   store.complete(old.id);
@@ -15,8 +15,8 @@ it("keeps affinity capacity exact when a finished request's release is reused", 
   release();
   let first = context;
   for (let i = 0; i < 4096; i++) {
-    const action = store.create("codex", `new-${i}`),
-      current = store.context(action.id, "codex");
+    const action = store.create("claude-code", `new-${i}`),
+      current = store.context(action.id, "claude-code");
     store.affinity(current, "work");
     if (i === 0) first = current;
   }
@@ -28,60 +28,60 @@ it("keeps affinity capacity exact when a finished request's release is reused", 
 });
 
 it("keeps only an unreleased request admitted before completion eligible to drain", () => {
-  const store = new ActionStore(), action = store.create("codex", "invocation"),
-    context = store.context(action.id, "codex"), controller = new AbortController(),
+  const store = new ActionStore(), action = store.create("claude-code", "invocation"),
+    context = store.context(action.id, "claude-code"), controller = new AbortController(),
     release = store.admit(context, controller), keep = store.admit(context, new AbortController());
   try {
     store.complete(action.id);
-    assert.throws(() => store.context(action.id, "codex"), /action_admission_closed/);
+    assert.throws(() => store.context(action.id, "claude-code"), /action_admission_closed/);
     assert.throws(() => store.admit(context, new AbortController()), /action_admission_closed/);
-    assert.throws(() => store.validateContext(context, "codex"), /action_admission_closed/);
-    assert.doesNotThrow(() => store.validateContext(context, "codex", controller.signal));
+    assert.throws(() => store.validateContext(context, "claude-code"), /action_admission_closed/);
+    assert.doesNotThrow(() => store.validateContext(context, "claude-code", controller.signal));
     release();
-    assert.throws(() => store.validateContext(context, "codex", controller.signal), /action_state_lost/);
+    assert.throws(() => store.validateContext(context, "claude-code", controller.signal), /action_state_lost/);
   } finally { release(); keep(); store.close(); }
 });
 
 for (const phase of ["active", "closing"] as const)
   it(`rejects forged or foreign request identity while ${phase}`, () => {
     const store = new ActionStore(), foreign = new ActionStore(),
-      action = store.create("codex", "invocation"), context = store.context(action.id, "codex"),
-      other = store.context(store.create("codex", "other").id, "codex"),
+      action = store.create("claude-code", "invocation"), context = store.context(action.id, "claude-code"),
+      other = store.context(store.create("claude-code", "other").id, "claude-code"),
       controller = new AbortController(), release = store.admit(context, controller);
     try {
       if (phase === "closing") store.complete(action.id);
       for (const changed of [
-        { ...context, client: "claude-code" as const }, { ...context, namespace: "foreign" },
+        { ...context, client: "codex" as const }, { ...context, namespace: "foreign" },
         { ...context, conversationId: "foreign" }, { ...context, parentActionId: "foreign" },
         { ...context, agentId: "invalid" }, other,
-      ]) assert.throws(() => store.validateContext(changed, "codex", controller.signal), /action_state_lost/);
-      assert.throws(() => store.validateContext(context, "claude-code", controller.signal), /action_state_lost/);
-      assert.throws(() => store.validateContext(context, "codex", new AbortController().signal), /action_state_lost/);
-      assert.throws(() => foreign.validateContext(context, "codex", controller.signal), /action_state_lost/);
-      assert.doesNotThrow(() => store.validateContext(context, "codex", controller.signal));
+      ]) assert.throws(() => store.validateContext(changed, "claude-code", controller.signal), /action_state_lost/);
+      assert.throws(() => store.validateContext(context, "codex", controller.signal), /action_state_lost/);
+      assert.throws(() => store.validateContext(context, "claude-code", new AbortController().signal), /action_state_lost/);
+      assert.throws(() => foreign.validateContext(context, "claude-code", controller.signal), /action_state_lost/);
+      assert.doesNotThrow(() => store.validateContext(context, "claude-code", controller.signal));
     } finally { release(); store.close(); foreign.close(); }
   });
 
 it("binds a body-derived child once after upload and prevents the receipt switching agents", () => {
-  const store = new ActionStore(), context = store.context(store.create("codex", "invocation").id, "codex"),
+  const store = new ActionStore(), context = store.context(store.create("claude-code", "invocation").id, "claude-code"),
     controller = new AbortController(), release = store.admit(context, controller),
     child = { ...context, agentId: "a".repeat(64) };
   try {
     store.complete(context.actionId);
-    assert.doesNotThrow(() => store.validateContext(child, "codex", controller.signal));
-    assert.doesNotThrow(() => store.validateContext({ ...child }, "codex", controller.signal));
-    assert.throws(() => store.validateContext(context, "codex", controller.signal), /action_state_lost/);
-    assert.throws(() => store.validateContext({ ...child, agentId: "b".repeat(64) }, "codex", controller.signal), /action_state_lost/);
+    assert.doesNotThrow(() => store.validateContext(child, "claude-code", controller.signal));
+    assert.doesNotThrow(() => store.validateContext({ ...child }, "claude-code", controller.signal));
+    assert.throws(() => store.validateContext(context, "claude-code", controller.signal), /action_state_lost/);
+    assert.throws(() => store.validateContext({ ...child, agentId: "b".repeat(64) }, "claude-code", controller.signal), /action_state_lost/);
   } finally { release(); store.close(); }
 });
 
 for (const operation of ["abort", "cancel"] as const)
   it(`does not accept an admitted receipt after ${operation}`, () => {
-    const store = new ActionStore(), context = store.context(store.create("codex", "invocation").id, "codex"),
+    const store = new ActionStore(), context = store.context(store.create("claude-code", "invocation").id, "claude-code"),
       controller = new AbortController(), release = store.admit(context, controller);
     try {
       if (operation === "abort") controller.abort(); else store.cancel(context.actionId);
-      assert.throws(() => store.validateContext(context, "codex", controller.signal), /action_state_lost/);
+      assert.throws(() => store.validateContext(context, "claude-code", controller.signal), /action_state_lost/);
     } finally { release(); store.close(); }
   });
 
