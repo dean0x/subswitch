@@ -1,6 +1,34 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { hasOllamaModelLiteral, sniffLeadingModel, sniffLeadingModelHead, MODEL_SNIFF_BYTES } from "../../src/anthropic-parse.js";
+import {
+  createNotSentWriter, hasOllamaModelLiteral, readBase64Picture, sniffLeadingModel, sniffLeadingModelHead, MODEL_SNIFF_BYTES,
+} from "../../src/anthropic-parse.js";
+
+describe("readBase64Picture", () => {
+  const source = { type: "base64", media_type: "image/png", data: "Zg==" };
+
+  it("counts the full data URL toward the length limit", () => {
+    const accepted = { ok: true, value: { mediaType: "image/png", data: "Zg==" } };
+    assert.deepEqual(readBase64Picture(source, 27), accepted);
+    assert.deepEqual(readBase64Picture(source, 26), accepted);
+    assert.deepEqual(readBase64Picture(source, 25), { ok: false, error: "size" });
+  });
+
+  it("gives the type reason before it checks size or data", () => {
+    const input = { ...source, media_type: "bad", data: "bad!" };
+    assert.deepEqual(readBase64Picture(input, 25), { ok: false, error: "type" });
+  });
+});
+
+describe("createNotSentWriter", () => {
+  it("adds no warning after the replacement limit", () => {
+    const warnings: string[] = [];
+    const write = createNotSentWriter((warning) => warnings.push(warning));
+    for (let i = 0; i < 1500; i++) assert.ok(write("source").ok, `replacement ${i + 1}`);
+    assert.equal(write("unsupported").ok, false);
+    assert.equal(warnings.length, 1500);
+  });
+});
 
 describe("sniffLeadingModelHead", () => {
   it("returns at most 16 units from a first-key value that does not close in the byte window", () => {

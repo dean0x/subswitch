@@ -90,9 +90,10 @@ for (const [route, read] of Object.entries(bodies)) {
       { tools: ["Read", "ToolSearch", "WebFetch"], warnings: [], results: [text, "page"] });
   });
 
-  it(`drops a reference without a name on the ${route} route`, () => {
+  it(`warns of a reference without a name on the ${route} route`, () => {
     const messages = [...searched().slice(0, 2), user([{ type: "tool_result", tool_use_id: "call_s", content: [{ type: "tool_reference" }] }])];
+    const output = route === "Codex" ? "content not sent: type not supported" : "";
     assert.deepEqual(read({ model: "fixture", tools: CLIENT_TOOLS, messages }),
-      { tools: ["Read", "ToolSearch"], warnings: ["unsupported_block_dropped"], results: [""] });
+      { tools: ["Read", "ToolSearch"], warnings: ["unsupported_block_dropped"], results: [output] });
   });
 }

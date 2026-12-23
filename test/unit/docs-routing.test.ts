@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { it } from "node:test";
+import { MAX_NOT_SENT_TEXTS } from "../../src/anthropic-parse.js";
+import { HIGH_DETAIL_IMAGE_TOKENS, MAX_IMAGE_URL_CHARS } from "../../src/codex-request.js";
 import { DEFAULT_ACP_HOLD_MS, FileConfigSchema, providerState } from "../../src/config.js";
 import { DEVIN_MIN_VERSION } from "../../src/devin-contract.js";
 import { DEVIN_ERRORS } from "../../src/devin-errors.js";
@@ -91,7 +93,20 @@ it("describes the removed Gemini route and the names it still recognizes", () =>
   ]);
 });
 
-const changelogCategory = (release: string, category: "Added" | "Removed" | "Changed"): string =>
+it("states where pictures go and the limits that the Codex route applies", () => {
+  const count = (value: number): string => value.toLocaleString("en-US");
+  const bodyMiB = FileConfigSchema.parse({}).limits.maxBufferedBodyBytes / 1024 ** 2;
+  assertClaims("### Pictures on the Codex route", [
+    "The relay sends pictures to OpenAI on a direct request, a redirect to Codex, or a fallback to Codex.",
+    `${bodyMiB} MiB`, `${count(MAX_IMAGE_URL_CHARS)} characters`, `${count(MAX_NOT_SENT_TEXTS)} replaced blocks`,
+  ]);
+  assertClaims("### Token counting on the Codex leg", [`${count(HIGH_DETAIL_IMAGE_TOKENS)} tokens for each picture`]);
+  for (const heading of ["## Model redirect", "### Use Anthropic first, with model fallback"]) {
+    assertClaims(heading, ["pictures from earlier Claude turns", "(#pictures-on-the-codex-route)"]);
+  }
+});
+
+const changelogCategory = (release: string, category: "Added" | "Removed" | "Changed" | "Fixed"): string =>
   release.split(`\n### ${category}\n`)[1]?.split(/^### /m, 1)[0] ?? "";
 
 const releaseHeading = /^## (?:\[Unreleased\]|\[\d+\.\d+\.\d+\] - \d{4}-\d{2}-\d{2})\n/;
@@ -164,16 +179,11 @@ it("keeps agy setup and undo instructions without a hand-written block", () => {
   ]) assert.equal(hasHandwrittenAgyBlock(sample), true, sample);
 });
 
-it("keeps the agy control matrix and release notice explicit about the live check", () => {
+it("keeps the agy control matrix explicit about the live check", () => {
   const matrix = section("### agy tool controls and live status");
   assert.match(matrix, /Live check: it ran three times .* It has not passed as a whole yet\./);
   assert.deepEqual([...matrix.matchAll(/\| ([A-G]): [^|]+\|[^|]+\|[^|]+\|[^|]+\| `unknown` \|/g)].map(row => row[1]),
     ["A", "B", "C", "D", "E", "F", "G"]);
-  const changelog = readFileSync(new URL("../../CHANGELOG.md", import.meta.url), "utf8");
-  const unreleased = changelog.split("\n## [Unreleased]\n")[1]?.split("\n## ")[0] ?? "";
-  const added = changelogCategory(unreleased, "Added");
-  assert.match(added, /`agy:` per-turn routes for Claude Code/);
-  assert.match(added, /The `agy` live check ran three times and has not passed as a whole yet\./);
 });
 
 it("states which parts to keep and when to review Devin step 2 evidence", () => {

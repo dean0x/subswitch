@@ -67,6 +67,11 @@ A rule can affect both the main session and subagents. It does not affect the Co
 A live check covered one Codex target (`codex:gpt-6.2-sol`) with one main turn and one subagent turn.
 The Kimi and Together targets and longer sessions had no live check.
 
+**Pictures.** The provider of the target route also gets the pictures in the conversation.
+This includes pictures from earlier Claude turns. It also applies to a rule that you made in an earlier Subswitch version.
+Together and Ollama get a short text in place of each picture in a tool result.
+To keep pictures from these providers, turn the rule off. See [Pictures on the Codex route](#pictures-on-the-codex-route) and [Together data](#together-data).
+
 > **The Claude Code harness works best with Claude models.** The target can have a
 > smaller context window. The target does not receive Claude's signed `thinking`
 > and `redacted_thinking` blocks. Start a new Claude Code session after each rule change.
@@ -207,6 +212,11 @@ A metered fallback bills each hop it serves.
 Each affected session can start a cold cache on the other provider.
 The target gets the full context apart from signed `thinking` and `redacted_thinking` blocks.
 A paid target can charge for that full input and its output. See [Together spend](#together-spend).
+
+**Pictures.** The provider of each fallback target that the relay tries also gets the pictures in the conversation.
+This includes pictures from earlier Claude turns. It also applies to a rule that you made in an earlier Subswitch version.
+Together and Ollama get a short text in place of each picture in a tool result.
+To keep pictures from these providers, turn the rule off. See [Pictures on the Codex route](#pictures-on-the-codex-route) and [Together data](#together-data).
 
 **Reports.** The fallback reply names the target model.
 The serve banner and `subswitch doctor` list the targets in order for enabled file rules.
@@ -790,7 +800,7 @@ model: together:<model-id>   # replace with a Together model ID available to you
   output cap, 16,384 tokens, as the max output of each row. This value is UNCONFIRMED
   too. SubSwitch sends the smallest of the request `max_tokens`,
   `providers.together.outputCap` and this value.
-- A request with an image to a row with images `no` gets a local 400
+- If a model does not support pictures, the relay rejects a user picture with HTTP 400
   (`Together model does not support images`). Nothing goes upstream.
 
 ### Together key
@@ -864,7 +874,10 @@ Together has no budgets and no per-key spend caps, and SubSwitch has no spend co
 
 Each Together request sends the conversation to Together: the system prompt, the
 messages, the tool definitions, the tool results (which can hold the contents of files
-that tools read) and images. Together's terms and data policies apply to this data.
+that tools read) and supported user pictures. Together's terms and data policies apply to this data.
+The relay replaces each picture in a tool result with a short text.
+If the model supports pictures, the relay also replaces each user picture that has an invalid source.
+If one request needs more than 1,500 replacements, the relay returns HTTP 400. Start a new session.
 Together thinking is not shown to the client. SubSwitch keeps the reasoning of a turn in
 process memory and sends it back to Together on the next request of the same
 conversation:
@@ -2312,10 +2325,9 @@ The relay returns HTTP 400 if the request exceeds this limit.
 
 ### Token counting on the Codex leg
 
-`/v1/messages/count_tokens` requests that route to the Codex leg return an **estimate**
-rather than forwarding to Anthropic. This is deliberate: forwarding to Anthropic would
-count tokens against a different model's vocabulary and return a misleading count.
-The estimate is the least-wrong option available.
+The Codex leg answers `/v1/messages/count_tokens` locally. It estimates one token per four request bytes, with the result rounded up.
+It excludes base64 data in picture and document blocks in messages and tool results.
+It adds 3,000 tokens for each picture, even if the relay cannot send it. Other routes do not use this rule.
 
 ### `subswitch models --json`
 
@@ -2533,6 +2545,26 @@ Codex sign-in errors include these messages:
 - “The Codex sign-in has ended. Run `codex login` in your own Terminal.”
 - “Subswitch cannot write the Codex sign-in.”
 
+### Pictures on the Codex route
+
+The relay sends pictures to OpenAI on a direct request, a redirect to Codex, or a fallback to Codex.
+This includes pictures from earlier Claude turns. The relay sends inline PNG, JPEG, GIF and WebP pictures in user messages and tool results.
+If it cannot send a picture or document in those positions, it gives the model a short reason instead.
+Configured routing groups still refuse pictures.
+
+- **Limits:** The default request body limit is 32 MiB. Each picture data URL can have at most 20,971,520 characters.
+  The public API limit is 1,500 pictures per request. The relay does not count pictures against that limit.
+  More than 1,500 replaced blocks in one request cause HTTP 400. The limits of the Codex plan are not confirmed.
+- **Cost:** Each turn sends the pictures again. The prompt cache can serve pictures from earlier turns.
+  Public API rules give a cost of at most 3,000 tokens per high-detail picture. No public row confirms this for the newest models.
+- **Recovery:** A damaged picture or an animated GIF can fail on each turn. The error starts with `codex upstream error (400)`.
+  In the main session, go back to a turn before the picture or use `/clear`.
+  A Claude model can also work, if it is not at its limit and no rule sends it to Codex.
+  In a subagent, these steps are not available and the run can end. Start a new subagent and tell it not to read that picture.
+  After a fallback, the error does not give the reason. If the conversation has a picture, the picture can be the cause.
+
+On 2026-12-23, a live check with `gpt-6.3-astra` and two requests passed for pictures in a user message and in an error tool result.
+
 ## How the Claude reverse leg works
 
 - **Auth:** reads native Claude subscription storage and refreshes a rejected token once.
@@ -2740,15 +2772,12 @@ End-to-end verification against the real CLI and real upstreams:
 
 ## Known limitations
 
-- `count_tokens` for Codex models is a chars/4 estimate — good enough for
-  Claude Code's context bookkeeping, but not exact.
+- [Token counts on the Codex leg](#token-counting-on-the-codex-leg) are estimates, not exact counts.
 - `max_tokens` is not forwarded: the Codex backend rejects `max_output_tokens`
   with a 400 (verified live). Server-side truncation still maps to
   `stop_reason: "max_tokens"`.
 - The Codex backend API is undocumented and can change without notice; unknown
   SSE event types are logged at debug level and ignored.
-- Images in tool results are dropped on the Codex leg (logged as
-  `image_dropped`).
 - One subswitch instance holds the reasoning cache in memory; restarting it
   mid-conversation degrades the next Codex turn to a cache miss.
 - The Together AI route is not live-verified. Some Together wire details, such as

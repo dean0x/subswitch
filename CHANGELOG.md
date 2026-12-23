@@ -74,6 +74,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The Ollama route accepts the `summarized` display value for thinking.
 - A turn with parallel tools on the Cursor route continues when the tool results come in a different order than the calls.
   Before, the relay stopped the turn with HTTP 400. Cursor gets the results in the order of its calls.
+- The Codex route sends inline pictures from user messages and tool results to OpenAI.
+  This includes pictures from earlier Claude turns, also after a redirect to Codex or a fallback to Codex.
+  A redirect or fallback rule from before the update also sends them.
+  It gives a short reason for each picture or document it cannot send. Its token estimate excludes base64 data and adds a fixed cost per picture.
+  The default request body limit is 32 MiB. Each picture data URL can have at most 20,971,520 characters.
+  The public API limit is 1,500 pictures per request. The relay does not count pictures against that limit.
+  The limits of the Codex plan are not confirmed. More than 1,500 replaced blocks in one request cause HTTP 400.
+  A damaged picture or an animated GIF can fail on each turn. Go back to a turn before the picture or use `/clear`.
+  See [Pictures on the Codex route](README.md#pictures-on-the-codex-route) for the recovery in a subagent or after a fallback.
+- The Together route uses a short text for a picture in a tool result or a user picture with an invalid source.
+  More than 1,500 replaced pictures in one request cause HTTP 400.
+  If the model does not support pictures, a user picture still causes HTTP 400.
+- The Codex route no longer follows a redirect answer.
+- The Codex sign-in renewal goes only to the sign-in address.
 
 ## [0.15.1] - 2026-12-14
 

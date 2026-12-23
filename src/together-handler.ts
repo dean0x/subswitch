@@ -71,7 +71,7 @@ export const createTogetherHandler = (deps: TogetherHandlerDeps): ProviderHandle
         respondProxyError(res, translated.error);
         return;
       }
-      for (const warning of translated.value.warnings) logger.log("warn", events.translateWarning, { model, errorCode: warning });
+      for (const warning of new Set(translated.value.warnings)) logger.log("warn", events.translateWarning, { model, errorCode: warning });
       if (translated.value.clamp) logger.log("warn", "output_cap_clamped", { model, requestedTokens: translated.value.clamp.requested, appliedTokens: translated.value.clamp.applied });
 
       let diagnostics: ReturnType<typeof createTogetherSseTranslator>["diagnostics"] | undefined;

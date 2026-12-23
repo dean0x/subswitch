@@ -9,7 +9,7 @@ import type { ProviderId } from "./models.js";
 import type { ProviderAuth, ProviderCredential } from "./provider-auth.js";
 import type { LegOutcome, ProviderHandler, ProviderMessageOptions } from "./provider-handler.js";
 import type { ReasoningCache } from "./reasoning-cache.js";
-import { estimateTokens, translateRequest } from "./codex-request.js";
+import { estimateCodexTokens, translateRequest } from "./codex-request.js";
 import { deriveConversationKey } from "./conversation-key.js";
 import { aggregateFrames, createAnthropicSseTranslator, createSseParser } from "./codex-response.js";
 import { AnthropicRequestSchema } from "./anthropic-wire-types.js";
@@ -34,8 +34,7 @@ const CODEX_LIMIT_KEY: LimitContext = { provider: "codex", product: "chatgpt-cod
  * what the code does.
  *
  * Codex-specific notes on the `handleMessages` contract (see also `ProviderHandler`):
- * - `rawBody` is provided for interface completeness; Codex currently uses it only via
- *   `estimateTokens` in `handleCountTokens`, not in `handleMessages`.
+ * - `handleCountTokens` uses `rawBody` for the byte count. `handleMessages` does not use it.
  * - `canonicalModel` is the resolved canonical id (never an alias) so that
  *   `deriveConversationKey` and `translateRequest` both see the same stable id.
  *   Callers resolve once before routing (applies ADR-005).
@@ -194,7 +193,7 @@ export const createCodexHandler = <P extends ProviderId>(deps: CodexHandlerDeps<
       respondProxyError(res, translated.error);
       return;
     }
-    for (const warning of translated.value.warnings) {
+    for (const warning of new Set(translated.value.warnings)) {
       logger.log("warn", events.translateWarning, { model, errorCode: warning });
     }
     if (translated.value.effort !== undefined) {
@@ -215,7 +214,7 @@ export const createCodexHandler = <P extends ProviderId>(deps: CodexHandlerDeps<
       events,
       auth,
       fetchImpl,
-      redirect: "follow",
+      redirect: "error",
       buildHeaders: (credential) => buildHeaders(credential, sessionId, transportConstants),
       limitKey: CODEX_LIMIT_KEY,
       onUpstreamFailure: observe,
@@ -244,8 +243,8 @@ export const createCodexHandler = <P extends ProviderId>(deps: CodexHandlerDeps<
     });
   };
 
-  const handleCountTokens = (_req: IncomingMessage, res: ServerResponse, rawBody: Buffer): void => {
-    respondJson(res, 200, JSON.stringify({ input_tokens: estimateTokens(rawBody) }));
+  const handleCountTokens = (_req: IncomingMessage, res: ServerResponse, rawBody: Buffer, parsedBody?: unknown): void => {
+    respondJson(res, 200, JSON.stringify({ input_tokens: estimateCodexTokens(rawBody, parsedBody) }));
   };
 
   return { handleMessages, handleCountTokens };

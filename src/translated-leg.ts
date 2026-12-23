@@ -79,7 +79,7 @@ export interface TranslatedLegOptions<C> {
   readonly onUpstreamFailure?: UpstreamFailureObserver | undefined;
   readonly handOff?: HandOff | undefined;
   readonly proxyErrorHeaders?: (kind: ProxyError["kind"]) => Record<string, string> | undefined;
-  readonly redirect: "follow" | "error";
+  readonly redirect: "error";
   readonly abortOnResponseTimeout?: true;
   readonly upstreamErrorLog?: "type" | "none";
   readonly renderJsonResponse?: (detail: string, body: ErrorBodyState) => RenderedError;
@@ -213,8 +213,7 @@ const requestAttempt = async <C>(res: ServerResponse, options: TranslatedLegOpti
       method: "POST",
       headers: options.buildHeaders(credential),
       body: JSON.stringify(body),
-      // Keep the fetch init unchanged for the follow policy.
-      ...(options.redirect === "follow" ? {} : { redirect: options.redirect }),
+      redirect: options.redirect,
       signal,
     });
   } catch {

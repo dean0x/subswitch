@@ -618,6 +618,40 @@ it("uses the safe label in Codex provider logs when set", async () => {
   ]);
 });
 
+it("logs each request warning once and does not log picture data", async () => {
+  const config = loadConfig({ configPath: "inline-warning-log.json", readFile: () => "{}" });
+  assert.ok(config.ok);
+  const logs: string[] = [];
+  const handler = createCodexHandler({
+    ...codexDepsFrom(config.value.config), auth: makeStandardAuth(), cache: new ReasoningCache(4, 1024),
+    logger: { log: (level, event, fields) => logs.push(renderLogLine(level, event, fields)) },
+    fetchImpl: async () => new Response(null, { status: 502 }),
+  });
+  const image = { type: "image", source: { type: "base64", media_type: "image/png", data: "pictureDataMark!" } };
+  const sent = { type: "image", source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgoAAAANpictureDataMark1" } };
+  const document = { type: "document" };
+  const model = "gpt-5.5";
+  const send = async (messages: unknown[]) => {
+    const body = { model, max_tokens: 32, messages };
+    logs.length = 0;
+    await handler.handleMessages({} as IncomingMessage, new StubResponse() as unknown as ServerResponse,
+      Buffer.from(JSON.stringify(body)), body, model);
+    assert.doesNotMatch(logs.join("\n"), /pictureDataMark/);
+    return logs.filter(line => line.includes("event=codex_translate_warning "));
+  };
+  const user = { role: "user", content: [sent, image, image, image, document, document] };
+  const expected = [
+    "level=warn event=codex_translate_warning model=gpt-5.5 errorCode=image_dropped",
+    "level=warn event=codex_translate_warning model=gpt-5.5 errorCode=unsupported_block_dropped",
+  ];
+  assert.deepEqual(await send([user]), expected);
+  const calls = ["call_a", "call_b"].map(id => ({ type: "tool_use", id, name: "Read", input: {} }));
+  assert.deepEqual(await send([user, { role: "assistant", content: calls }]), [
+    ...expected,
+    "level=warn event=codex_translate_warning model=gpt-5.5 errorCode=reasoning_cache_miss",
+  ]);
+});
+
 /** Run the handler far enough to call fetchImpl, then return the captured headers. */
 const captureOutgoingHeaders = async (
   auth: ProviderAuth<"codex">,
