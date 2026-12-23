@@ -20,9 +20,9 @@ const profile: AcpProfile<AgyErrorCode> = {
   maxTurnBytes: AGY_FIXED_LIMITS.maxAcpTurnBytes,
   pickAllow: ([first]) => first,
   clientMethod: () => "continue",
-  peerError: (code, command) => {
-    if (command === "session/set_model") return code === RPC_INVALID_PARAMS ? "model_unavailable" : "agy_error";
-    return code === ACP_AUTH_REQUIRED ? "agy_not_signed_in" : "agy_error";
+  peerError: (error, command) => {
+    if (command === "session/set_model") return error.code === RPC_INVALID_PARAMS ? "model_unavailable" : "agy_error";
+    return error.code === ACP_AUTH_REQUIRED ? "agy_not_signed_in" : "agy_error";
   },
   failureDetail: (error, model, listed) => error === "model_unavailable" ? agyModelUnavailable(model, listed) : undefined,
   transportEnd: "partial_line",

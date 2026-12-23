@@ -17,7 +17,7 @@ export const sample: AcpProfile<"sample_error"> = {
   neverSelect: new Set(["skip"]),
   pickAllow: (candidates) => candidates.length === 1 ? candidates[0] : undefined,
   clientMethod: (method) => method === "sample/elicit" ? "decline" : "stop",
-  peerError: () => "sample_error",
+  peerError: ({ code }) => code === -32000 ? "sample_error" : "acp_protocol",
   failureDetail: (error) => error === "sample_error" ? "Safe sample detail." : undefined,
   transportEnd: "process_exited",
 };
@@ -55,7 +55,7 @@ export const fixture = (t: TestContext, { profile = sample, beforeNew, afterNew,
   beforeNew?: readonly object[];
   afterNew?: readonly object[];
   peerErrorAt?: string;
-  hooks?: Partial<Pick<AcpClientDeps<"sample_error">, "admitPermission" | "onPermissionRejected" | "agentBudget">>;
+  hooks?: Partial<Pick<AcpClientDeps<"sample_error">, "admitPermission" | "onPermissionRejected" | "agentBudget" | "onFact">>;
   models?: readonly string[];
 } = {}) => {
   const stdin = new PassThrough();
@@ -78,7 +78,7 @@ export const fixture = (t: TestContext, { profile = sample, beforeNew, afterNew,
     if (frame === undefined) return;
     sent.push(frame);
     if (frame.method === peerErrorAt && peerErrorAt !== undefined) {
-      send({ id: frame.id, error: { code: -32000, message: "Private sample detail." } });
+      send({ id: frame.id, error: { code: -32000, message: "Private sample detail.", data: { reason: "private-sample-reason" } } });
     } else if (frame.method === "initialize") {
       send({ id: frame.id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } } });
     } else if (frame.method === "session/new") {

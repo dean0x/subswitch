@@ -1,5 +1,5 @@
 import { ACP_FIXED_LIMITS } from "./acp-limits.js";
-import type { AcpAgentBudget, AcpClientError, AcpPermissionDecision, AcpProfile, AcpRequestKind } from "./acp-profile.js";
+import type { AcpAgentBudget, AcpClientError, AcpPeerError, AcpPermissionDecision, AcpProfile, AcpRequestKind } from "./acp-profile.js";
 import { isBridgeName, isRpcId, parseRpc, rpcError, rpcResult, type McpHttpServer, type RpcId } from "./acp-rpc.js";
 import type { CliProcess } from "./cli-process.js";
 import { object, type ObjectValue } from "./plain-object.js";
@@ -61,6 +61,9 @@ export interface AcpClientDeps<E extends string = never> {
   readonly onPermissionRejected: (toolCallId: string | undefined, reason?: "late_tool_call") => void;
   readonly onFact?: (fact: AcpFact) => void;
 }
+
+const isPeerError = (error: ObjectValue | undefined): error is AcpPeerError =>
+  typeof error?.code === "number" && Number.isSafeInteger(error.code);
 
 const listedModels = (reply: ObjectValue): readonly string[] => {
   const rows = object(reply.models)?.availableModels;
@@ -269,9 +272,9 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
     const error = object(frame.error);
     const result = object(frame.result);
     if (!call || Object.hasOwn(frame, "error") === Object.hasOwn(frame, "result")) { fail("acp_protocol"); return; }
-    if (error && typeof error.code === "number" && Number.isSafeInteger(error.code)) {
+    if (isPeerError(error)) {
       // Keep the peer error as the first cause when that error stops the child.
-      fail(profile.peerError(error.code, call.kind));
+      fail(profile.peerError(error, call.kind));
     } else if (result && (call.kind !== "session/new" || acceptSession(result))) call.finish(ok(result));
     else fail("acp_protocol");
   };
@@ -355,14 +358,14 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
       if (sessionId === undefined) return malformed();
       listed = listedModels(created.value);
       deps.onFact?.({ kind: "models", listed });
+      // An empty list proves nothing.
+      const unlisted = listed.length > 0 && !listed.includes(model);
+      // Without a model request, return any fault from the same read as session/new.
+      if (!profile.selectModel && failed !== undefined) return err(failed);
+      if (unlisted) { fail("model_unavailable"); return err("model_unavailable"); }
       if (profile.selectModel) {
-        // An empty list proves nothing. Use the model selection reply.
-        if (listed.length > 0 && !listed.includes(model)) { fail("model_unavailable"); return err("model_unavailable"); }
         const selected = await startRequest({ kind: "session/set_model", sessionId, modelId: model });
         if (!selected.ok) return selected;
-      } else if (failed !== undefined) {
-        // The same read can contain a fault after session/new. No model request will check it.
-        return err(failed);
       }
       ready = true;
       return ok(undefined);
