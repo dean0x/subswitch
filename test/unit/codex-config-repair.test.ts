@@ -145,14 +145,26 @@ test("takes a user opt-in but ignores defaults, own addresses and wrong types", 
   }
 });
 
-test("keeps the original when the settings source is not valid JSON", async t => {
-  const f = fixture(t);
-  fs.writeFileSync(f.settings, '{ "MARKER_FILE_TEXT":');
-  const [result] = await f.run();
-  assert.equal(result?.kind, "manual");
-  assert.equal(f.text(), original);
-  assert.deepEqual(fs.readdirSync(f.folder), ["config.toml"]);
-  assert.ok(!JSON.stringify(result).includes("MARKER_FILE_TEXT"));
+test("broken settings give manual advice only for the exact old line", async t => {
+  const { readDoctorState } = await import("../../src/codex-config-repair.js");
+  for (const [before, withCopy] of [[undefined, false], [repaired, false], [`# ${line()}\n`, false],
+    [original, false], [repaired, true]] as const) {
+    const f = fixture(t, before);
+    if (before === undefined) fs.unlinkSync(f.file);
+    if (withCopy) fs.writeFileSync(f.backup(), original, { mode: 0o600 });
+    fs.writeFileSync(f.settings, '{ "MARKER_FILE_TEXT":');
+    const names = fs.readdirSync(f.folder);
+    const [result] = await f.run();
+    const [doctor] = (await readDoctorState(f.input)).homes;
+    const kind = before === original ? "manual" : "none";
+    assert.equal(result?.kind, kind);
+    assert.equal(doctor?.kind, withCopy ? "copies" : kind);
+    if (doctor?.kind === "copies") assert.deepEqual(doctor.copies, [f.backup()]);
+    if (before === undefined) assert.ok(!fs.existsSync(f.file));
+    else assert.equal(f.text(), before);
+    assert.deepEqual(fs.readdirSync(f.folder), names);
+    assert.ok(!JSON.stringify([result, doctor]).includes("MARKER_FILE_TEXT"));
+  }
 });
 
 test("prepare reads only, and run refuses a change to its settings source", async t => {

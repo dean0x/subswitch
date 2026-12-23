@@ -358,11 +358,11 @@ function repairHome(file: string, candidates: readonly Endpoint[], source: Retur
   try {
     const read = look(file);
     if (!read?.ok) return refuse();
-    if (!read.value || !hasHit(read.value, candidates)) return source.settings ? none : refuse();
+    if (!read.value || !hasHit(read.value, candidates)) return none;
     if (!parser) return refuse();
     selected = match(parse(read.value, parser), candidates, parser);
-    if (!source.settings) return refuse();
     if (!selected) return none;
+    if (!source.settings) return refuse();
     earlier = earlierAddress(source.settings.raw, selected.endpoint);
     const uid = process.getuid?.();
     if (uid === undefined || !checkSetupParents(file, false)) return refuse();
@@ -445,7 +445,6 @@ async function inspectHome(file: string, input: CodexRepairInput, source: Return
         return manual(file, [line.endpoint], earlier.kind === "restored" ? line.endpoint.key : undefined);
       }
     }
-    if (!source.settings) return manual(file, candidates);
     const copies: string[] = [];
     for (let number = 1; number <= copyCount; number++) {
       const path = copyPath(file, number);
