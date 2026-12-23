@@ -360,6 +360,9 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
         if (listed.length > 0 && !listed.includes(model)) { fail("model_unavailable"); return err("model_unavailable"); }
         const selected = await startRequest({ kind: "session/set_model", sessionId, modelId: model });
         if (!selected.ok) return selected;
+      } else if (failed !== undefined) {
+        // The same read can contain a fault after session/new. No model request will check it.
+        return err(failed);
       }
       ready = true;
       return ok(undefined);

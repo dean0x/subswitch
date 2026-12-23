@@ -1,106 +1,11 @@
 import assert from "node:assert/strict";
-import { PassThrough } from "node:stream";
-import { it, type TestContext } from "node:test";
-import { createAcpClient, type AcpClientDeps, type AcpClock } from "../../src/acp-client.js";
-import type { AcpProfile } from "../../src/acp-profile.js";
-import type { CliProcess } from "../../src/cli-process.js";
-import { object } from "../../src/plain-object.js";
+import { it } from "node:test";
 import { err, ok } from "../../src/result.js";
+import { allowOnce, fixture, nameCall, named, rejectOnce, sample, selected, server, update, wire } from "../helpers/acp-client.js";
 
-const sessionId = "sample-session";
-const server = { type: "http", name: "ssabcdefghijklmnop", url: "http://127.0.0.1:4020/bridge", headers: [] } as const;
-const sample: AcpProfile<"sample_error"> = {
-  selectModel: false,
-  bridgeTool: (call, bridge) => call?.server === bridge && typeof call.name === "string" ? call.name : undefined,
-  admitPermission: (tool, _id, tools) => tools()?.has(tool) === true,
-  pendingIdentity: (call) => typeof call.name !== "string",
-  maxTurnBytes: 8 * 1024 * 1024,
-  neverSelect: new Set(["skip"]),
-  pickAllow: (candidates) => candidates.length === 1 ? candidates[0] : undefined,
-  clientMethod: (method) => method === "sample/elicit" ? "decline" : "stop",
-  peerError: () => "sample_error",
-  failureDetail: (error) => error === "sample_error" ? "Safe sample detail." : undefined,
-  transportEnd: "process_exited",
-};
-
-const fakeClock = () => {
-  let now = 0;
-  const timers = new Map<() => void, number>();
-  const clock: AcpClock = {
-    now: () => now,
-    schedule: (callback, ms) => {
-      timers.set(callback, now + ms);
-      return () => { timers.delete(callback); };
-    },
-  };
-  return { clock, timers, tick: (ms: number) => {
-    now += ms;
-    for (const [callback, due] of [...timers]) {
-      if (due > now || !timers.delete(callback)) continue;
-      callback();
-    }
-  } };
-};
-
-const update = (sessionUpdate: string, fields: object = {}, id = sessionId) =>
-  ({ method: "session/update", params: { sessionId: id, update: { sessionUpdate, ...fields } } });
-const wire = (frame: object) => JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n";
-const named = { name: "Read", server: server.name };
-const nameCall = (toolCallId: string, fields: object = named) => update("tool_call_update", { toolCallId, ...fields });
-const allowOnce = { kind: "allow_once", optionId: "yes" };
-const rejectOnce = { kind: "reject_once", optionId: "no" };
 const allowAlways = { kind: "allow_always", optionId: "always" };
 const rejectAlways = { kind: "reject_always", optionId: "never" };
-const selected = (optionId: string) => ({ outcome: { outcome: "selected", optionId } });
 const cancelled = { outcome: { outcome: "cancelled" } };
-
-const fixture = (t: TestContext, { profile, beforeNew, afterNew, peerErrorAt, hooks }: {
-  profile?: Partial<AcpProfile<"sample_error">>;
-  beforeNew?: readonly object[];
-  afterNew?: readonly object[];
-  peerErrorAt?: string;
-  hooks?: Partial<Pick<AcpClientDeps<"sample_error">, "admitPermission" | "onPermissionRejected" | "agentBudget">>;
-} = {}) => {
-  const stdin = new PassThrough();
-  const stdout = new PassThrough();
-  const sent: Record<string, unknown>[] = [];
-  const failures: { error: string; detail: string | undefined }[] = [];
-  const updates: unknown[] = [];
-  const tools = new Set(["Read"]);
-  const time = fakeClock();
-  let stopped = false;
-  let resolveExit: (result: Awaited<CliProcess<"sample_error">["exited"]>) => void = () => {};
-  const exited: CliProcess<"sample_error">["exited"] = new Promise((resolve) => { resolveExit = resolve; });
-  const exit = () => resolveExit(ok({ code: 0, signal: null }));
-  const child: CliProcess<"sample_error"> = { stdin, stdout, stderr: Promise.resolve(ok(Buffer.alloc(0))), exited,
-    killGroup: () => { stopped = true; } };
-  t.after(() => { stdin.destroy(); stdout.destroy(); });
-  const send = (frame: object) => stdout.write(wire(frame));
-  stdin.on("data", (chunk: Buffer) => {
-    const frame = object(JSON.parse(chunk.toString()));
-    if (frame === undefined) return;
-    sent.push(frame);
-    if (frame.method === peerErrorAt && peerErrorAt !== undefined) {
-      send({ id: frame.id, error: { code: -32000, message: "Private sample detail." } });
-    } else if (frame.method === "initialize") {
-      send({ id: frame.id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } } });
-    } else if (frame.method === "session/new") {
-      stdout.write([...(beforeNew ?? []), { id: frame.id, result: { sessionId } }, ...(afterNew ?? [])].map(wire).join(""));
-    }
-  });
-  const acp = createAcpClient(child, { ...sample, ...profile }, {
-    bridgeName: server.name, clock: time.clock, tools: () => tools, onUpdate: (value) => updates.push(value),
-    onFailure: (error, detail) => failures.push({ error, detail }), onPermissionRejected: () => {}, ...hooks,
-  });
-  const open = () => acp.open({ cwd: "/sample", server, model: "sample-model", timeoutMs: 1_000 });
-  const prompt = () => acp.prompt([], 10_000);
-  const finish = () => send({ id: sent.findLast(({ method }) => method === "session/prompt")?.id, result: { stopReason: "end_turn" } });
-  const permission = (id: string, options: readonly object[], call: object = {}, toolCallId = "call", session = sessionId) =>
-    send({ id, method: "session/request_permission", params: { sessionId: session, options, toolCall: { toolCallId, ...call } } });
-  const replies = (id: string) => sent.filter((frame) => frame.id === id).map((frame) => frame.result);
-  return { acp, stdin, stdout, sent, failures, updates, tools, time, exit, stopped: () => stopped,
-    send, open, prompt, finish, permission, replies };
-};
 
 const quiet = ["available_commands_update", "current_mode_update", "config_option_update", "session_info_update", "usage_update"];
 
@@ -125,7 +30,7 @@ for (const [kind, error] of [["agent_message_chunk", "acp_protocol"], ["tool_cal
   ["tool_call_update", "builtin_tool_blocked"]] as const) {
   it(`stops on ${kind} before the first prompt`, async (t) => {
     const f = fixture(t, { afterNew: [update(kind)] });
-    await f.open();
+    assert.deepEqual(await f.open(), err(error));
     assert.equal(f.stopped(), true);
     assert.deepEqual(await f.prompt(), err(error));
   });
@@ -162,7 +67,7 @@ for (const [label, bytes, maxTurnBytes] of [
   ["a malformed frame", Buffer.from("{\n"), sample.maxTurnBytes],
 ] as const) {
   it(`stops on ${label}`, async (t) => {
-    const f = fixture(t, { profile: { maxTurnBytes } });
+    const f = fixture(t, { profile: { ...sample,maxTurnBytes } });
     assert.ok((await f.open()).ok);
     const turn = f.prompt();
     f.stdout.write(bytes);
@@ -310,7 +215,7 @@ it("rechecks permission kinds, excluded ids and current tool admission after a w
 });
 
 it("does not accept a picker result outside the permitted candidates", async (t) => {
-  const f = fixture(t, { profile: { pickAllow: () => "always" } });
+  const f = fixture(t, { profile: { ...sample,pickAllow: () => "always" } });
   assert.ok((await f.open()).ok);
   const turn = f.prompt();
   f.permission("permission", [allowOnce, allowAlways, rejectOnce], named);
@@ -438,14 +343,14 @@ it("rejects a late permission before it reports the reason to the conversation",
 
 it("charges the inherited agent bytes during the replacement start", async (t) => {
   const budget = { agentBytes: 980 };
-  const f = fixture(t, { profile: { maxTurnBytes: 1_000 }, hooks: { agentBudget: () => budget } });
+  const f = fixture(t, { profile: { ...sample,maxTurnBytes: 1_000 }, hooks: { agentBudget: () => budget } });
   assert.deepEqual(await f.open(), err("acp_protocol"));
   assert.equal(f.stopped(), true);
 });
 
 it("charges the inherited agent bytes on later prompt frames", async (t) => {
   let budget: { agentBytes: number } | undefined;
-  const f = fixture(t, { profile: { maxTurnBytes: 1_000 }, hooks: { agentBudget: () => budget } });
+  const f = fixture(t, { profile: { ...sample,maxTurnBytes: 1_000 }, hooks: { agentBudget: () => budget } });
   assert.ok((await f.open()).ok);
   budget = { agentBytes: 100 };
   const turn = f.prompt();
