@@ -1023,14 +1023,15 @@ describe("source-text guards: removed Gemini route", () => {
   });
 });
 
-// G5: only the Cursor and agy native children receive a loopback URL and in-memory admission value.
+// G5: only named native children receive a loopback URL and in-memory admission value.
 const REPO_DIR = join(SRC_DIR, "..");
+const DEVIN_FORMS_CHILD = "e2e/gates/devin-client-forms.ts";
 const LIVE_CHECKS = ["e2e/gates/kimi-live-check.ts", "e2e/gates/cursor-live-check.ts",
   "e2e/gates/zai-live-check.ts", "e2e/gates/live-check-shared.ts", "e2e/gates/agy-live-check.ts", "e2e/gates/agy-live-dry.ts",
-  "e2e/gates/devin-live-check.ts", "e2e/gates/devin-live-step1.ts",
+  "e2e/gates/devin-live-check.ts", "e2e/gates/devin-live-step1.ts", DEVIN_FORMS_CHILD,
   "e2e/gates/agy-live-mode.ts"];
 const LIVE_CHECK_FILES = ["e2e/gates/kimi-live-*", "e2e/gates/cursor-live-*", "e2e/gates/zai-live-*", "e2e/gates/agy-live-*",
-  "e2e/gates/devin-live-*",
+  "e2e/gates/devin-live-*", DEVIN_FORMS_CHILD,
   "e2e/gates/live-check-shared.ts"];
 const CLIENT_VARIABLE = /\b(?:ANTHROPIC_BASE_URL|CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)\b/;
 /** An object key, a property or index assignment, or a shell prefix that sets one of these variables. */
@@ -1053,11 +1054,23 @@ it("the package smoke script isolates both serve calls and checks normal exit", 
 const CURSOR_LIVE_CHILD = "e2e/gates/cursor-live-check.ts";
 const AGY_LIVE_CHILD = "e2e/gates/agy-live-check.ts";
 const CLIENT_CHILD_ENV = /env: \{ PATH: process\.env\["PATH"\], HOME: clientHome, CLAUDE_CONFIG_DIR: clientConfig,\s+\.\.\.claudeClientEnv\(MAX_OUTPUT_TOKENS\), ANTHROPIC_BASE_URL: `http:\/\/127\.0\.0\.1:\$\{address\.port\}`,\s+ANTHROPIC_AUTH_TOKEN: session\.key \}/;
-const stripNativeChildEnv = (file: string, text: string): string =>
-  file === CURSOR_LIVE_CHILD || file === AGY_LIVE_CHILD ? text.replace(CLIENT_CHILD_ENV, "") : text;
+const FORMS_CHILD_ENV = /env: \{ PATH: process\.env\["PATH"\], HOME: clientHome, CLAUDE_CONFIG_DIR: clientConfig, TMPDIR: root,\s+\.\.\.claudeClientEnv\(MAX_OUTPUT_TOKENS\), ANTHROPIC_BASE_URL: `http:\/\/127\.0\.0\.1:\$\{address\.port\}`,\s+ANTHROPIC_API_KEY: clientKey \}/u;
+const stripNativeChildEnv = (file: string, text: string): string => {
+  if (file === DEVIN_FORMS_CHILD) return text.replace(FORMS_CHILD_ENV, "");
+  return file === CURSOR_LIVE_CHILD || file === AGY_LIVE_CHILD ? text.replace(CLIENT_CHILD_ENV, "") : text;
+};
 
 describe("source-text guards: live checks", () => {
-  it("G5: only the Cursor and agy native children get a loopback URL and admission value", () => {
+  it("G5: the client forms probe uses a private child with a loopback URL", () => {
+    const text = readRepo(DEVIN_FORMS_CHILD);
+    assert.match(text, /server\.listen\(0, "127\.0\.0\.1"/u);
+    assert.match(text, /\(deny network\*\)/u);
+    assert.match(text, /\(allow network-outbound \(remote ip "localhost:\$\{address\.port\}"\)\)/u);
+    assert.match(text, /nativeProcess\("\/usr\/bin\/sandbox-exec", \["-p", policy, "claude", \.\.\.args\]/u);
+    assert.match(text, FORMS_CHILD_ENV);
+  });
+
+  it("G5: only the permitted native children get a loopback URL and admission value", () => {
     const files = globSync(LIVE_CHECK_FILES, { cwd: REPO_DIR });
     for (const file of [...LIVE_CHECKS, "e2e/gates/kimi-live-fake-client.mjs",
       "e2e/gates/cursor-live-fake-client.ts"]) {
