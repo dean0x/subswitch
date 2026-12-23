@@ -343,7 +343,7 @@ Another admin user of the same Mac can replace the Devin CLI from Homebrew.
 
 **Local files.** Devin puts its session store at `sessions/cli/` in the private folder.
 The private chat folder is `<stateDir>/devin/<port>/<uuid>`.
-The relay writes token records to `<stateDir>/devin-usage/<port>/devin-usage.jsonl`.
+The relay writes token records to `<stateDir>/devin-usage/<port>/devin-usage.jsonl`. See the [record fields](README.md#devin-usage-records).
 See the [state folder location](README.md#cursor-data-and-local-access).
 The CLI downloads a search tool and model, feature, team, and user data into the private home for each new conversation folder.
 See [start time and download size](README.md#devin-models-and-message-limits).

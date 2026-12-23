@@ -238,8 +238,8 @@ it("TP-82 and TP-180 state Devin model checks, late results, and configurable li
   for (const [key, value] of Object.entries(defaults)) {
     if (typeof value === "number") assertClaims(devinConfig, [`| \`providers.devin.${key}\` | \`${value}\` |`]);
   }
-  assertClaims(devinControls, ["The live check has not run", `The start checks passed on CLI ${DEVIN_FAMILIES[0].cliVersion}`,
-    "No real prompt ran, and no model call ran.", "A tool round trip with the real Devin CLI is not proved."]);
+  assertClaims(devinControls, ["The live check is not complete", `The start checks passed on CLI ${DEVIN_FAMILIES[0].cliVersion}`,
+    "One live run sent one real prompt, on 2026-12-23.", "No live run has confirmed the change.", "A tool round trip with the real Devin CLI is not proved."]);
 });
 
 it("TP-99, TP-100 and TP-152 state the accepted flags and residual local effects", () => {

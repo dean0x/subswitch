@@ -1467,6 +1467,7 @@ These two times are defaults. The hold timer applies to each pending call. The r
 The two host list tools do not count toward the message's tool call limit.
 By default, 15 minutes without a Devin update ends an active turn. This timer pauses while Claude Code runs tools.
 The route refuses images, documents, stop sequences and forced tool choices.
+A picture or document gives HTTP 400, also in a tool result or an earlier message of the same chat. Nothing goes to Devin.
 
 If the reply is still open, Claude Code gets an error when the message time, call count, or silence reaches its limit.
 Tool changes that already occurred stay.
@@ -1483,11 +1484,34 @@ The relay stops the turn at the first Devin tool call outside the allowed set th
 A chat stops if its session mode changes. See the [controls and their limits](SECURITY.md#devin-cli-sign-in).
 A tool round trip with the real Devin CLI is not proved. Tests with a simulated CLI do not prove that the real CLI refuses a tool.
 
-**The live check has not run** for prompts. The start checks passed on CLI 3000.18.2. No real prompt ran, and no model call ran.
+**The live check is not complete.** The start checks passed on CLI 3000.18.2. One live run sent one real prompt, on 2026-12-23.
+It stopped there, because Devin reported a list tool in a short form that Subswitch did not accept. Subswitch now accepts this form. No live run has confirmed the change.
 See the [Devin live check](e2e/gates/README.md#devin-live-check).
 
 To turn the route off, remove `providers.devin` or set its `enabled` field to `false`.
 See [Devin config keys and limits](#devin-config-keys-and-limits).
+
+### Devin usage records
+
+Each recorded prompt adds a line to `<stateDir>/devin-usage/<port>/devin-usage.jsonl`. See the [state folder location](#cursor-data-and-local-access).
+A limit before the first prompt also adds a line, with zero counts.
+
+| Field | Content |
+| --- | --- |
+| `v`, `ts`, `day` | Record version `1`, the UTC time and the UTC day |
+| `runId` | A UUID for readers to identify repeats |
+| `model` | The model ID that Subswitch requested |
+| `resolvedModel` | Optional. The model that the Devin session named |
+| `inputTokens`, `outputTokens` | Token counts. See `source` |
+| `cacheReadTokens`, `cacheWriteTokens`, `thoughtTokens`, `totalTokens` | Optional. Present only if Devin sent a valid count |
+| `source` | `acp`: Devin sent the counts. `estimate`: Subswitch divided the bytes of the text by four and rounded up |
+| `outcome` | `end_turn`, `max_tokens`, `refusal`, `cancelled`, `error` or `quota` |
+| `limitBasis` | Only with `quota`. `reported`: Devin reported a limit. `empty_reply`: the prompt ended with no text and no tool call. This does not prove a limit |
+| `retryAfterSeconds` | Optional, only with `quota`. The wait time that Devin sent |
+
+It is not known if the `acp` counts are for one prompt or for the full Devin session. Do not add them until a live run shows this.
+Rotation keeps eight files of up to 2 MiB each, or 16 MiB per port. Read the files before rotation removes them.
+A prompt can lose its record if the relay cannot put the record in the queue before the shutdown deadline.
 
 ## Cursor (CLI)
 
