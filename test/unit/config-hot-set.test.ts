@@ -39,7 +39,7 @@ it("keeps restart-only settings and writes one fixed line for their changes", ()
   const { deps, reload, lines } = fixture({ port: 22001 });
   const result = reload({
     port: 22002, logLevel: "error", limits: { pingIntervalMs: 1234 },
-    anthropic: { connectTimeoutMs: 1234 }, codexIngress: { enabled: true },
+    anthropic: { connectTimeoutMs: 1234 },
     configVersion: 2, accessProfiles: { fixture: profile }, routes: { explicit: routePolicy },
     providers: { codex: { requestTimeoutMs: 1234, aliases: { "fixture-alias": "gpt-6.2-sol" } } },
   });

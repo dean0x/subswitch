@@ -693,7 +693,6 @@ describe("reviewed refusal text and terminals", () => {
       readFile: () =>
         JSON.stringify({
           configVersion: 2,
-          codexIngress: { enabled: true },
           accessProfiles: { api },
           routes: {
             work: {

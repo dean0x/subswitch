@@ -1,15 +1,11 @@
 # Wave 1 implementation and gates
 
 Explicit configuration is opt-in with `configVersion: 2`. Existing configuration is
-accepted without rewriting files. Both ingresses share the explicit route dispatcher,
+accepted without rewriting files. Claude Code uses the explicit route dispatcher,
 profile authentication, quota store and continuation ownership. Legacy routes retain
 their existing provider handlers and passthrough behavior.
 
-Claude Code is the primary originating client for new provider delivery. The root
-[AGENTS.md](../../AGENTS.md) and [CLAUDE.md](../../CLAUDE.md) define Codex-client
-maintenance mode; OpenAI/Codex remains an active destination for Claude Code.
-The retained Codex HTTP history failure below is a known maintenance limitation,
-not a new-provider parity requirement for Claude Code.
+Claude Code is the originating client. OpenAI/Codex remains an active destination.
 
 Use `subswitch.wave1.example.json` as a starting point.
 Put `accessProfiles` and `routes` in the user configuration, or select a file with `SUBSWITCH_CONFIG`.
@@ -97,10 +93,7 @@ subswitch run-action --client claude-code --conversation my-thread -- claude --m
 The immutable prefix includes the native tool loop and children. Separate prompts in
 an interactive invocation share one action. Failover requests without an explicit
 action receive `action_identity_required`. Native lifecycle certification remains
-unresolved; a provider terminal event completes a response, never the action. Installed
-Codex 0.162.1 needs an explicit `model_catalog_json` for foreign child model overrides.
-The repaired simulated harness now passes with a Claude child name when that catalog is
-configured. Automatic per-turn lifecycle certification remains pending.
+unresolved; a provider terminal event completes a response, never the action.
 
 Control calls require a process-local capability. `POST /__subswitch/actions` accepts
 `client` and `conversationId`, and returns `id` and `ingressPrefix`. Completion closes
@@ -111,19 +104,14 @@ relay, preserving history across invocations; without a running relay it creates
 relay for the invocation. Restart invalidates opaque history and response handles.
 Complete portable history can start a new action. Durable resume is outside Wave 1.
 
-Scoped lifecycle admission also covers unmatched native HTTP and WebSocket requests.
-Completion rejects new admission, drains admitted requests, then closes idle sockets;
-cancellation closes active IO and stops request-bound credential waiting. Warmup and
-idle sockets do not keep an invocation active. This is separate from routing affinity
-and does not add response deadlines to bare native passthrough.
+When an action completes, it rejects new requests and waits for admitted requests.
+Cancellation closes active requests and stops their wait for credentials.
 
-Routed Responses IDs are local and expanded before upstream inference. Unknown,
-foreign, lost, oversized or incompatible continuation state fails explicitly.
+Unknown, foreign, lost, oversized or incompatible continuation state fails explicitly.
 Thinking/signatures are target and branch owned; cross-profile opaque replay remains
 disabled. The process shares a 64 MiB / 4,096-entry allowance across two bounded
 continuation/replay partitions. Each partition reclaims completed LRU entries at
-publication. Evicted response IDs return `409 continuation_state_lost`; missing replay
-state also fails with 409. Active requests retain independent history and replay copies.
+publication. Missing replay state fails with 409. Active requests retain independent history and replay copies.
 Known continuation and replay sizes are checked before inference. A response that alone
 exceeds its partition still fails explicitly. Active actions and affinities have separate
 admission bounds and are never evicted into new identities. Supported routed content is
@@ -149,8 +137,7 @@ supports single-flight queries with 60-second minimum spacing, 8-second timeout 
 four concurrent queries. Local CLI-server usage is a separate interface. No background
 inference, credit purchase, extra-usage enablement or spending-setting mutation occurs.
 
-Discovery is `subswitch models --schema-version 3 --client all --json`. Schemas 1/2
-are unchanged. Listing does not read credentials, refresh auth or query usage. Account
+Discovery is `subswitch models --schema-version 3 --client claude-code --json`. Listing does not read credentials, refresh auth or query usage. Account
 availability is reported as unknown.
 
 ## Natural limit-response recording — 2026-10-12
@@ -218,14 +205,11 @@ The recorded Codex
 production WebSocket control passes with real OpenAI/Claude subscriptions, including
 a second native read on the same child. The latest forced HTTP control passes the
 first child read but rejects its follow-up with `mid_history_instructions_unimplemented`.
-The initial failure is retained in `native-codex-http-review-failure-2026-10-11.json`;
-two bounded, sanitized diagnostic runs reproduce an unrecognized new developer
+Two bounded, sanitized diagnostic runs reproduced an unrecognized new developer
 instruction after the first child answer. It does not match initial instructions or
 the pinned source's factual clock markers. Arbitrary instructions remain rejected;
-none were hoisted, dropped or downgraded to make the gate pass. This failed native
-control remains a documented Codex-client limitation. Under the root maintenance
-policy it does not block a Claude Code-only feature. Older successful runs do not
-replace the failed review evidence. The HTTP gate injects WebSocket 426;
+none were hoisted, dropped or downgraded to make the gate pass. Older successful
+runs do not replace the failed review evidence. The HTTP gate injects WebSocket 426;
 upstream inference is real. Basic protocol probes
 do not certify tools, replay, native orchestration, quota exhaustion or model equivalence.
 

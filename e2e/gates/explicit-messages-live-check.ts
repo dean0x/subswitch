@@ -282,7 +282,7 @@ async function client(file: ProbeFile, home: string, port: number, localAuth: st
 
 const loadProbeConfig = (port: number, scratch: string) => loadConfig({
   env: {}, globalConfigPath: false, configPath: join(scratch, "relay.json"),
-  readFile: () => JSON.stringify({ port, configVersion: 2, codexIngress: { enabled: false },
+  readFile: () => JSON.stringify({ port, configVersion: 2,
     anthropic: { baseUrl: `http://${HOST}:1` }, limits: { maxBufferedBodyBytes: MAX_BODY },
     providers: { codex: { authFile: join(scratch, "absent-codex.json") } },
     accessProfiles: { [PROFILE]: { provider: "claude", product: "claude-code", billing: "subscription", account: "probe",

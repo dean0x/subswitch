@@ -30,15 +30,13 @@ describe("CLI doctor --json refusals", () => {
     { label: "a redirect to a provider that is off", reason: "schema", config: { modelRedirects: { sonnet: { target: "kimi:kimi-for-coding" } } } },
     { label: "a credential host mismatch", reason: "host", config: { providers: { codex: { baseUrl: "https://fixture-host.invalid" } } } },
     { label: "a Kimi loopback URL", reason: "host", config: { providers: { kimi: { baseUrl: "http://127.0.0.1:9" } } } },
-    { label: "Codex to Claude without zstd", reason: "schema", config: {}, mode: "no-zstd" },
   ]) {
     it(`refuses ${entry.label} with a fixed config reason`, async (t) => {
       const folders = await testFolders(t);
       if (entry.config === undefined) await writeFile(folders.configFile, "{");
       else await writeFile(folders.configFile, JSON.stringify({
-        ...await offlineDoctorConfig({ codexIngress: { enabled: true, claude: { enabled: true } } }), providers: {}, ...entry.config }));
-      assert.deepEqual(await runCliChild(folders, args, { ...opts, env: { ...opts.env,
-        SUBSWITCH_TEST_DOCTOR_JSON: entry.mode ?? "darwin" } }),
+        ...await offlineDoctorConfig(), providers: {}, ...entry.config }));
+      assert.deepEqual(await runCliChild(folders, args, opts),
         { code: 2, stdout: "", stderr: `subswitch: config ${entry.reason}\n` });
       assert.deepEqual(await readExecLog(folders), ["preload"]);
     });

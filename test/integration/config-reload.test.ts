@@ -241,8 +241,7 @@ test("refuses taken project alias names and applies a new name when the user fil
 
 test("warns about a Together host override only when the reload accepts it", async t => {
   const files = await configFiles(t);
-  const base = { providers: { codex: { authFile: join(files.root, "codex.json") } },
-    codexIngress: { claude: { authFile: join(files.root, "claude.json") } } };
+  const base = { providers: { codex: { authFile: join(files.root, "codex.json") } } };
   await files.write(base);
   const prepared = prepareConfigReload(files.source);
   assert.ok(prepared.ok);
@@ -299,8 +298,7 @@ test("adds and removes the Together fallback row with its block at reload", asyn
   const files = await configFiles(t, true);
   const model = "together:fixture/reload";
   const base = { authFallbacks: { [model]: { claudeModel: "opus" }, "reload-alias": { claudeModel: "sonnet" } },
-    providers: { codex: { authFile: join(files.root, "codex.json") } },
-    codexIngress: { claude: { authFile: join(files.root, "claude.json") } } };
+    providers: { codex: { authFile: join(files.root, "codex.json") } } };
   await files.write(base);
   const prepared = prepareConfigReload(files.source);
   assert.ok(prepared.ok);
@@ -623,7 +621,7 @@ test("the next request uses the hot body limit without a restart", async t => {
   const files = await configFiles(t);
   const upstream = await startFakeUpstream(sseHandler(textTurn("stop")));
   t.after(upstream.close);
-  const base = { codexIngress: { enabled: true }, providers: { together: { baseUrl: `${upstream.url}/v1` } } };
+  const base = { providers: { together: { baseUrl: `${upstream.url}/v1` } } };
   await files.write(base);
   const relay = await watched(t, files.source, { providerDeps: { together: togetherFixture } });
   const send = () => post(relay.url, "together:fixture/window", "/v1/messages", { messages: [{ role: "user", content: "x".repeat(1024) }] });

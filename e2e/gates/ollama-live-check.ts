@@ -316,7 +316,7 @@ async function exercise(args: Args, scratch: string, report: Report, ledger: Led
   const config = loadConfig({ env: {}, homeDir: home, cwd: scratch, globalConfigPath: false, configPath: join(scratch, "relay.json"),
     readFile: () => JSON.stringify({ port: relayPort, providers: { ollama: { enabled: true, address, requestTimeoutMs: OVERFLOW.ms },
       zai: { enabled: false }, cursor: { enabled: false }, kimi: { enabled: false } },
-      codexIngress: { enabled: false }, modelRedirects: { [SMALL]: { target: QUALIFIED, enabled: true } } }) });
+      modelRedirects: { [SMALL]: { target: QUALIFIED, enabled: true } } }) });
   if (!config.ok) { ledger.fail("setup_failed"); return; }
   const auth = randomUUID();
   const built = buildDeps(config.value.config, { log() {} }, { liveKeyEnv: {}, fetchImpl: async () => new Response(null, { status: 502 }),

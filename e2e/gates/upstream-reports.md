@@ -1,9 +1,7 @@
 # Upstream compatibility reports — drafts, not submitted
 
-Update: the [live prototype](live-reverse.md) passes the mixed-provider v2 flow and
-follow-up with the native Claude preamble. The remaining Anthropic inquiry concerns
-a supported production request/identity contract; basic technical tool continuation
-is now demonstrated. No report has been submitted.
+The live prototype passed the mixed-provider v2 flow and follow-up with the native Claude preamble.
+The supported request and identity contract remains an open question. No report has been submitted.
 
 These reports describe the two unresolved Gate 1 contracts. They contain fabricated
 test data and public schema information only. No credentials, account identifiers,
@@ -72,14 +70,6 @@ describes text-bearing agent messages and server-hosted multi-agent configuratio
 That does not establish a local Codex plaintext opt-in. Server-hosted orchestration
 would change the required architecture, so it is not a substitute for this contract.
 
-### Resume criteria
-
-Document and reproduce a supported backend-accepted contract, then verify readable
-generated arguments and a child reply with real native v2 Codex. Preserve v1 support
-where selected natively. No ciphertext relabeling, decryption, or forced downgrade.
-Plaintext schema changes cannot be enabled on the strength of HTTP 200 for the
-unchanged control alone.
-
 ## Anthropic: direct subscription compatibility and identity-sensitive HTTP 429
 
 ### Problem and reproduction
@@ -129,22 +119,8 @@ user-operated local protocol bridge? If so, what request/authentication contract
 supported, including system identity requirements, and how should this specific 429 be diagnosed? If not, subscription mode
 cannot be advertised as supported under the current requirement.
 
-### Resume criteria
-
-Establish a supported subscription integration, then pass both the forced tool call
-and its tool-result continuation without native-client impersonation. Otherwise
-the user must explicitly revise the subscription requirement before an API-only
-release could be pursued. API mode has not been live-certified, would incur separate
-billing, and would still require integrating and validating the experimental
-OpenAI namespace adapter with the reverse provider.
 An explicitly selected OpenAI API control returned HTTP 401; no Claude API key was
 available. Neither API combination is certified.
 
-## Work disposition
-
-Keep the independently tested Codex raw passthrough disabled by default. Do not
-activate reverse setup, dispatch Claude requests, or rewrite collaboration schemas
-until their prerequisites pass. The ordinary namespace adapter can be investigated
-independently; an OpenAI inquiry is specific to retaining its reserved schema.
-Claude's supported authentication contract still needs resolution. These drafts
+These drafts
 have not been sent. The full release matrix remains unverified.

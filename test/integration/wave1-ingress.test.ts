@@ -121,11 +121,6 @@ function config() {
     readFile: () =>
       JSON.stringify({
         configVersion: 2,
-        codexIngress: {
-          enabled: true,
-          subscriptionBaseUrl: "http://127.0.0.1:1",
-          apiBaseUrl: "http://127.0.0.1:1",
-        },
         accessProfiles: {
           code: {
             provider: "codex",

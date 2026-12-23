@@ -792,7 +792,6 @@ const checkConfig = (site: Site) => loadConfig({
   readFile: () => JSON.stringify({
     logLevel: "warn",
     providers: { codex: { authFile: join(site.scratch, "absent-codex-auth.json") }, kimi: { region: "global", authFile: site.kimiAuthFile } },
-    codexIngress: { enabled: false },
     limits: { maxBufferedBodyBytes: MAX_BODY_BYTES },
   }),
 });

@@ -45,9 +45,6 @@ const home = mkdtempSync(join(tmpdir(), "subswitch-privacy-"));
 after(() => rmSync(home, { recursive: true, force: true }));
 const codexAuth = join(home, "codex.json");
 writeFileSync(codexAuth, makeAuthFileContent(makeAccessToken(Date.now() + 3_600_000)), { mode: 0o600 });
-const claudeAuth = join(home, "claude.json");
-writeFileSync(claudeAuth, JSON.stringify({ claudeAiOauth: { accessToken: randomUUID(), refreshToken: randomUUID(),
-  expiresAt: Date.now() + 3_600_000, scopes: ["user:inference"] } }), { mode: 0o600 });
 
 // ---------------------------------------------------------------------------
 // The other providers
@@ -70,9 +67,6 @@ const PROVIDERS = {
   agy: { model: "agy:gemini-4-neon-high", kind: "program", block: () => ({}) },
 } satisfies Record<Exclude<ProviderId, "ollama">, ProviderFake>;
 const PROVIDER_FAKES: readonly (readonly [string, ProviderFake])[] = Object.entries(PROVIDERS);
-
-/** The servers that are not a provider block: the Claude Code origin and the two legs of the Codex client. */
-const ORIGINS = ["anthropic", "openai", "claude"] as const;
 
 const kimiDeps: KimiStoreDeps = {
   openStore: () => ({ coordinationKey: "privacy-fixture", readMarker: async () => undefined,
@@ -219,7 +213,7 @@ async function start(t: TestContext, way: Way, state: State) {
     res.writeHead(429, { "anthropic-ratelimit-unified-status": "rejected" }).end("fixture limit");
   };
   const servers = new Map<string, FakeUpstream>();
-  for (const id of [...ORIGINS, ...PROVIDER_FAKES.filter(([, fake]) => fake.kind !== "program").map(([id]) => id)]) {
+  for (const id of ["anthropic", ...PROVIDER_FAKES.filter(([, fake]) => fake.kind !== "program").map(([id]) => id)]) {
     const server = await startFakeUpstream(id === "anthropic" && way.anthropicFirst ? limit : (_req, res) => res.writeHead(400).end("{}"));
     t.after(server.close);
     servers.set(id, server);
@@ -267,8 +261,6 @@ async function start(t: TestContext, way: Way, state: State) {
 
   const config = mergeConfigObjects({
     anthropic: { baseUrl: url("anthropic") }, limits: { maxBufferedBodyBytes: WINDOW },
-    codexIngress: { enabled: true, apiBaseUrl: url("openai"), subscriptionBaseUrl: url("openai"),
-      claude: { enabled: true, baseUrl: url("claude"), oauthTokenUrl: url("claude"), authFile: claudeAuth } },
     providers: { ...Object.fromEntries(PROVIDER_FAKES.map(([id, fake]) => [id, fake.block(url(id))])),
       ollama: { address, ...(state.off ? { enabled: false } : {}) } },
   }, way.config?.(url("codex")) ?? {});

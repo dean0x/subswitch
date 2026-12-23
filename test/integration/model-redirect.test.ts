@@ -62,7 +62,6 @@ const fixture = async (t: TestContext, options: {
       together: { baseUrl: `${together.url}/v1` },
       ...(options.ollamaOff ? { ollama: { enabled: false } } : {}),
     },
-    codexIngress: { enabled: true, apiBaseUrl: `${codex.url}/v1`, subscriptionBaseUrl: `${codex.url}/backend-api/codex` },
     limits: { maxBufferedBodyBytes: options.window },
   }, {
     logger: options.logger ?? createConsoleLogger("info", line => logs.push(line)),
@@ -100,7 +99,6 @@ it("shows the redirect rule in the serve banner", async (t) => {
     config: {
       anthropic: { baseUrl: "http://127.0.0.1:9" },
       providers: { codex: { baseUrl: "http://127.0.0.1:9/backend-api/codex" } },
-      codexIngress: { enabled: false },
       modelRedirects: redirects,
     },
     env: { NO_COLOR: "1", SUBSWITCH_LIMIT_RECORDING: "0" },

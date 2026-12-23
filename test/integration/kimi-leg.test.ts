@@ -164,7 +164,7 @@ interface RigOptions {
   readonly signInFile?: "missing" | "expired" | "revoked" | "legacy-denied";
   readonly region?: "mainland-cn";
   readonly token?: UpstreamHandler;
-  /** Turn on the Codex client ingress, with or without its Claude translation. */
+  /** Set the legacy Claude translation flag for an old-path refusal test. */
   readonly codexIngress?: { readonly claude: boolean };
   /** Add an explicit route "work" to a first-party Claude profile. The route requests go to this list. */
   readonly explicitRoute?: Item[];
@@ -299,7 +299,6 @@ describe("Kimi leg: explicit off stops the route", () => {
       readFile: () => JSON.stringify({
         modelRedirects: { [source]: { target: "kimi:k3" } },
         providers: { codex: { authFile: join(authDir, "codex.json") } },
-        codexIngress: { claude: { authFile: join(authDir, "claude.json") } },
       }),
     });
     assert.ok(loaded.ok);

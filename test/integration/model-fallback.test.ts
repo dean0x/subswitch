@@ -64,7 +64,6 @@ const fixture = async (t: TestContext, options: {
       codex: { baseUrl: codexUpstream.url, oauthTokenUrl: `${codexUpstream.url}/token`, authFile },
       together: { baseUrl: `${togetherUpstream.url}/v1` },
     },
-    codexIngress: { enabled: true, apiBaseUrl: `${codexUpstream.url}/v1`, subscriptionBaseUrl: `${codexUpstream.url}/backend-api/codex` },
     limits: { maxBufferedBodyBytes: options.window },
   }, {
     logger: {
@@ -353,7 +352,6 @@ it("never calls the Anthropic forwarder for a target-kind rule", async (t) => {
   const loaded = loadConfig({ configPath: "fixture.json", env: {}, globalConfigPath: false, readFile: () => JSON.stringify({
     modelRedirects: { [source]: { target: codex } },
     providers: { codex: { authFile: join(authDir, "missing-codex.json") } },
-    codexIngress: { claude: { authFile: join(authDir, "missing-claude.json") } },
     limits: { maxBufferedBodyBytes: 512 },
   }) });
   assert.ok(loaded.ok);

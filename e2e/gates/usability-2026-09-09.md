@@ -28,9 +28,9 @@ Synthetic faults were used only for negative scenarios and the initial refresh-t
 | Controlled upstream 429 then recover | Pass | Native client surfaces 429 after its retry budget; fresh conversation succeeds once the injected fault is removed. |
 | Restart proxy during a translated conversation | Expected limitation verified | Old state returns 409 with explicit new-conversation guidance; a fresh native conversation works. |
 | Genuine Claude subscription refresh | Pass | One injected 401 → exactly one refresh → successful native tool/result continuation; rotated access/refresh tokens persisted, expiry valid, other credential fields preserved. |
-| Interactive `init --client all` | Pass | Actual port prompt and writes; native comments/instructions, Claude permissions, and unrelated environment settings preserved. |
+| Interactive setup for both clients | Pass | Actual port prompt and writes; native comments/instructions, Claude permissions, and unrelated environment settings preserved. |
 | Setup dry-run and repeat | Pass | Dry-run wrote no config; repeated setup with the same options was idempotent. |
-| Fresh-shell serve/doctor | Pass | Proxy health available and `doctor --client all` exits 0. |
+| Fresh-shell serve/doctor | Pass | Proxy health available and the two-client doctor check exited 0. |
 | User/project config precedence | Pass | Project alias overrides user default; another project sees the user default. |
 | Custom upstream trust | Pass | Setup names the unapproved host and trust option, exits 1, and writes nothing. |
 | `both` compatibility alias | Pass | Accepted by setup/model commands; model JSON matches canonical `all` output. |
@@ -50,13 +50,9 @@ Synthetic faults were used only for negative scenarios and the initial refresh-t
 5. `all` is the public client selector, backed by the supported-client registry;
    `both` remains a compatibility alias. Adding a client still requires its integration.
 
-## Reproduce the existing live runners
+## Verification notes
 
 ```sh
-npm run probe:native-production -- sonnet
-npm run probe:native-production -- sonnet --http
-npm run probe:native-production -- opus --no-followup
-npm run probe:native-production -- fable --no-followup
 npm run probe:native-claude -- --openai
 ```
 

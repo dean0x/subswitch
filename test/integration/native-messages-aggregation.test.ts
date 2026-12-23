@@ -23,9 +23,6 @@ async function fixture(
     configVersion: 2,
     anthropic: { baseUrl: `${origin}/unexpected` },
     providers: { codex: { baseUrl: `${origin}/unexpected-codex`, oauthTokenUrl: `${origin}/unexpected-refresh`, authFile: join(root, "absent-codex.json") } },
-    codexIngress: { subscriptionBaseUrl: `${origin}/unexpected-subscription`, apiBaseUrl: `${origin}/unexpected-api`,
-      claude: { baseUrl: `${origin}/unexpected-claude`, oauthTokenUrl: `${origin}/unexpected-claude-refresh`,
-        authFile: join(root, "absent-claude.json"), configDir: join(root, "absent-claude") } },
     accessProfiles: Object.fromEntries(["native", "other", "origin"].map(account => [account, {
       provider: "claude", product: "claude-code", billing: "subscription", account,
       baseUrl: destination === "anthropic" || account === "origin" ? "https://api.anthropic.com" : `${origin}/${account}`,
