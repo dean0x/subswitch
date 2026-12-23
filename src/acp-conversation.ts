@@ -7,7 +7,7 @@ import {
 } from "./acp-history.js";
 import { createAcpFailures } from "./acp-failures.js";
 import { ACP_FIXED_LIMITS } from "./acp-limits.js";
-import type { AcpAgentBudget, AcpClientError, AcpPermissionDecision } from "./acp-profile.js";
+import type { AcpAgentBudget, AcpClientError, AcpPartialCalls, AcpPermissionDecision } from "./acp-profile.js";
 import { toolCallId, type McpToolResult } from "./acp-rpc.js";
 import { ACP_TOKEN_BYTES, usageDelta, estimateUsage, readCounts, type AcpCounts, type AcpUsage, type AcpUsageSample } from "./acp-usage.js";
 import { object, type ObjectValue } from "./plain-object.js";
@@ -128,6 +128,7 @@ export interface AcpConversationPolicy<H, E extends string = never> {
   readonly bridgeTool: (call: ObjectValue | undefined, bridge: string) => string | undefined;
   readonly hasToolIdentity?: (update: ObjectValue) => boolean;
   readonly waitForToolIdentity?: boolean;
+  readonly partialCalls?: AcpPartialCalls;
   readonly trackViolation?: (id: string | undefined, bridge: string | undefined, update: ObjectValue | undefined) => {
     readonly observe: (update: ObjectValue) => void;
     readonly report: (readHook: () => H | undefined) => void;
@@ -148,7 +149,7 @@ export interface AcpConversationLimits {
   readonly maxRunOutputTokens: number;
 }
 
-type ReportedCall = { readonly name: string; readonly free: boolean };
+type ReportedCall = { readonly name: string; readonly free: boolean; readonly parts: ObjectValue };
 
 interface Entry {
   readonly call: AcpBridgeCall;
@@ -241,9 +242,9 @@ export const createAcpConversations = <E extends string, H = never>(
     readonly entries: Map<string, Entry>;
     readonly requests: Set<AcpBridgeCall["requestId"]>;
     readonly reportedCalls: Map<string, ReportedCall>;
-    pendingReports?: Map<string, Disarm>;
-    /** Reported calls that had no name when the client cancelled. */
-    unnamedAtCancel?: ReadonlySet<string>;
+    pendingReports?: Map<string, { readonly disarm: Disarm; parts: ObjectValue }>;
+    /** Reported calls that had no accepted identity when the client cancelled. */
+    pendingAtCancel?: ReadonlySet<string>;
     /** Reported bridge calls that have no final status yet. */
     readonly openCalls: Set<string>;
     readonly keys: Set<AcpHistoryKey>;
@@ -336,7 +337,7 @@ export const createAcpConversations = <E extends string, H = never>(
   const stopSilence = (turn: Turn): void => { turn.silence?.(); delete turn.silence; };
   const stopTimers = (turn: Turn): void => {
     turn.deadline?.(); delete turn.deadline; stopSilence(turn);
-    for (const disarm of turn.pendingReports?.values() ?? []) disarm();
+    for (const { disarm } of turn.pendingReports?.values() ?? []) disarm();
     delete turn.pendingReports;
   };
   const releaseIds = (turn: Turn): void => {
@@ -491,42 +492,44 @@ export const createAcpConversations = <E extends string, H = never>(
     const id = toolCallId(update.toolCallId);
     const bridge = slot.session?.bridgeName;
     if (id === undefined || bridge === undefined) { violate(slot, id, update); return; }
-    const freeTool = policy.freeCalls?.identify(update, bridge);
-    const free = freeTool !== undefined;
-    const tool = freeTool ?? policy.bridgeTool(update, bridge);
     const updateOnly = update.sessionUpdate === "tool_call_update";
-    const hasIdentity = policy.hasToolIdentity?.(update) ??
-      (update.name !== undefined && (policy.waitForToolIdentity === true || update.name !== null));
+    const finished = slot.finishedCalls?.get(id);
+    const known = turn?.reportedCalls.get(id);
+    const pending = turn?.pendingReports?.get(id);
+    const parts = policy.partialCalls?.merge(update, updateOnly ? (finished ?? known ?? pending)?.parts : undefined) ?? update;
+    const freeTool = policy.freeCalls?.identify(parts, bridge);
+    const free = freeTool !== undefined;
+    const tool = freeTool ?? policy.bridgeTool(parts, bridge);
+    const hasIdentity = policy.hasToolIdentity?.(parts) ??
+      (parts.name !== undefined && (policy.waitForToolIdentity === true || parts.name !== null));
     const omitted = updateOnly && !hasIdentity;
     const matches = (call: ReportedCall): boolean => tool === call.name && free === call.free;
-    const finished = slot.finishedCalls?.get(id);
     if (finished !== undefined) {
       if (!updateOnly || (!omitted && !matches(finished))) violate(slot, id, update);
       return;
     }
     if (turn === undefined) { violate(slot, id, update); return; }
-    const known = turn.reportedCalls.get(id);
     if (known !== undefined) {
       if (!omitted && !matches(known)) { violate(slot, id, update); return; }
     } else {
       // After a cancel, accept only these status updates without content or output.
-      if (omitted && turn.unnamedAtCancel?.has(id) && update.content === undefined && update.rawOutput === undefined
+      if (omitted && turn.pendingAtCancel?.has(id) && update.content === undefined && update.rawOutput === undefined
         && (update.status === undefined || update.status === "pending" || update.status === "failed" || update.status === "cancelled")) return;
-      const pending = turn.pendingReports?.get(id);
-      if (tool === undefined && policy.waitForToolIdentity === true && !hasIdentity
+      if (tool === undefined && policy.waitForToolIdentity === true && (!hasIdentity || policy.partialCalls?.awaitsInput(parts) === true)
         && turn.started && active(slot.state) && slot.state.type !== "closing"
         && (update.status === undefined || update.status === "pending")) {
-        if (updateOnly && pending !== undefined) return;
+        if (updateOnly && pending !== undefined) { pending.parts = parts; return; }
         if (!updateOnly && pending === undefined) {
           if (turn.budget.reportedCalls >= policy.maxTurnCalls) { stop(slot, "too_many_tool_calls"); return; }
           turn.budget.reportedCalls++;
-          (turn.pendingReports ??= new Map()).set(id, schedule(REPORTED_CALL_WAIT_MS, () => violate(slot, id)));
+          (turn.pendingReports ??= new Map()).set(id, { parts,
+            disarm: schedule(REPORTED_CALL_WAIT_MS, () => violate(slot, id)) });
           return;
         }
       }
       if (!active(slot.state) || tool === undefined || (pending !== undefined && !updateOnly)) { violate(slot, id, update); return; }
       if (!free && !turn.permissionTools.has(tool)) { violate(slot, id, update); return; }
-      pending?.();
+      pending?.disarm();
       turn.pendingReports?.delete(id);
       if (pending !== undefined && slot.state.type === "collecting" && turn.pendingReports?.size === 0) openWindow(slot);
       if (free) {
@@ -537,7 +540,7 @@ export const createAcpConversations = <E extends string, H = never>(
         if (turn.budget.reportedCalls >= policy.maxTurnCalls) { stop(slot, "too_many_tool_calls"); return; }
         turn.budget.reportedCalls++;
       }
-      turn.reportedCalls.set(id, { name: tool, free });
+      turn.reportedCalls.set(id, { name: tool, free, parts: policy.partialCalls === undefined ? {} : parts });
       if (policy.countsAsReportedCall(tool, free)) turn.openCalls.add(id);
     }
     if (update.status === "completed" || update.status === "failed" || update.status === "cancelled") turn.openCalls.delete(id);
@@ -803,7 +806,7 @@ export const createAcpConversations = <E extends string, H = never>(
         else if (open(slot.state) && turn !== undefined) {
           if (turn.entries.size > 0) { stop(slot); break; }
           clearReply(slot);
-          turn.unnamedAtCancel = new Set(turn.pendingReports?.keys());
+          turn.pendingAtCancel = new Set(turn.pendingReports?.keys());
           stopTimers(turn);
           phase(slot, { type: "closing", reason: "cancel" });
           if (slot.session?.cancel().ok !== true) { stop(slot); break; }

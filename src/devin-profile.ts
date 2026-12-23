@@ -1,7 +1,7 @@
 import type { AcpConversationPolicy } from "./acp-conversation.js";
 import { blocksOf } from "./acp-history.js";
 import { DEVIN_MAX_MESSAGE_CALLS } from "./devin-contract.js";
-import type { AcpProfile, AcpProfileFault } from "./acp-profile.js";
+import type { AcpPartialCalls, AcpProfile, AcpProfileFault } from "./acp-profile.js";
 import { isToolName, toolCallId } from "./acp-rpc.js";
 import { DEVIN_START_MODE } from "./devin-contract.js";
 import { devinErrorReply, devinPeerError, type DEVIN_ERRORS } from "./devin-errors.js";
@@ -12,9 +12,10 @@ import { err, ok } from "./result.js";
 
 export type DevinProfileError = ReturnType<typeof devinPeerError>["code"] | "refusal";
 type Policy = AcpConversationPolicy<undefined, keyof typeof DEVIN_ERRORS>;
-const wrapperName = "mcp_call_tool";
-const inferenceName = (call: ObjectValue | undefined): unknown =>
-  ownValue(object(call?._meta), "cognition.ai/inferenceToolName");
+const wrapperName = "mcp_call_tool", listServers = "mcp_list_servers", listTools = "mcp_list_tools";
+const acceptedNames: ReadonlySet<unknown> = new Set([wrapperName, listServers, listTools]);
+const nameKey = "cognition.ai/inferenceToolName";
+const inferenceName = (call: ObjectValue | undefined): unknown => ownValue(object(call?._meta), nameKey);
 const bridgeTool: Policy["bridgeTool"] = (call, bridge) => {
   if (inferenceName(call) !== wrapperName || (call?.name !== undefined && call.name !== wrapperName)) return undefined;
   const input = object(call?.rawInput);
@@ -23,6 +24,24 @@ const bridgeTool: Policy["bridgeTool"] = (call, bridge) => {
 };
 const hasToolIdentity = (call: ObjectValue): boolean =>
   call.name !== undefined || call.rawInput !== undefined || inferenceName(call) !== undefined;
+// The later checks see one full call. So each part that an update gives must still pass them.
+const partialCalls: AcpPartialCalls = {
+  merge: (update, prior) => {
+    const inference = inferenceName(update) ?? inferenceName(prior);
+    // A name that differs from an earlier one stays in the result, so the later checks refuse the call.
+    const names = [update.name, prior?.name, inferenceName(prior)].filter(name => name != null);
+    const name = names.find(name => name !== inference) ?? names[0];
+    const input = update.rawInput ?? prior?.rawInput, fields = object(input);
+    return { ...(name === undefined ? {} : { name }), ...(inference == null ? {} : { _meta: { [nameKey]: inference } }),
+      // Do not keep the arguments of a client tool.
+      ...(input == null ? {} : { rawInput: inference === wrapperName && fields !== undefined
+        ? { server_name: fields.server_name, tool_name: fields.tool_name } : input }) };
+  },
+  awaitsInput: call => {
+    const name = inferenceName(call);
+    return acceptedNames.has(name) && (call.name === undefined || call.name === name) && call.rawInput === undefined;
+  },
+};
 const admits = (tool: string, id: string | undefined, tools: ReadonlySet<string> | undefined): boolean =>
   toolCallId(id) !== undefined && isToolName(tool) && tools?.has(tool) === true;
 
@@ -46,13 +65,14 @@ const admitPermission: Policy["admitPermission"] = ({ tool, callId, tools, windo
 
 const freeCall = (call: ObjectValue, bridge: string): string | undefined => {
   const name = inferenceName(call);
-  if (name !== "mcp_list_servers" && name !== "mcp_list_tools") return undefined;
+  if (name !== listServers && name !== listTools) return undefined;
   if (call.name !== undefined && call.name !== name) return undefined;
   const input = object(call.rawInput);
   if (input === undefined) return undefined;
   const fields = Object.keys(input).length;
-  if (name === "mcp_list_servers") return fields === 0 ? name : undefined;
-  return fields === 1 && ownValue(input, "server_name") === bridge ? name : undefined;
+  // With no server name, the list has only the bridge, because Devin has no other server.
+  if (fields === 0) return name;
+  return name === listTools && fields === 1 && ownValue(input, "server_name") === bridge ? name : undefined;
 };
 
 const modelMatches = (wanted: string, current: string): boolean => {
@@ -101,6 +121,7 @@ const client = {
   bridgeTool,
   admitPermission: (tool, id, tools) => admits(tool, id, tools()),
   pendingIdentity: call => !hasToolIdentity(call),
+  partialCalls,
   maxTurnBytes: 256 * 1024 * 1024,
   neverSelect: new Set(["switch_bypass"]),
   pickAllow: candidates => candidates.length === 1 ? candidates[0] : undefined,
@@ -147,6 +168,7 @@ const conversation = {
   bridgeTool,
   hasToolIdentity,
   waitForToolIdentity: true,
+  partialCalls,
 } satisfies Policy;
 
 export const devinProfile = { client, conversation, messageIdPrefix: "msg_devin_", usageStem: "devin-usage", events: DEVIN_EVENTS } as const;

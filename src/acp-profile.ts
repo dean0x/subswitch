@@ -19,6 +19,14 @@ export interface AcpProfileFault<E extends string> {
   readonly retryAfterSeconds?: number;
 }
 
+/** ACP lets an update omit each part that did not change. Null means the same as an absent part. */
+export interface AcpPartialCalls {
+  /** Return only the identity parts: those of the update, then those of the earlier reports of the same call. */
+  readonly merge: (update: ObjectValue, prior: ObjectValue | undefined) => ObjectValue;
+  /** Return true when the call has an accepted name but no input yet. */
+  readonly awaitsInput: (call: ObjectValue) => boolean;
+}
+
 export interface AcpProfile<E extends string = never> {
   readonly newSessionMeta?: (server: McpHttpServer) => ObjectValue;
   readonly selectModel: boolean;
@@ -26,6 +34,7 @@ export interface AcpProfile<E extends string = never> {
   readonly admitPermission: (tool: string, toolCallId: string | undefined, tools: () => ReadonlySet<string> | undefined) => boolean;
   /** Present only if the client may wait. Return true when the call has no name yet. */
   readonly pendingIdentity?: (call: ObjectValue) => boolean;
+  readonly partialCalls?: AcpPartialCalls;
   readonly maxTurnBytes: number;
   readonly neverSelect?: ReadonlySet<string>;
   /** Receives only eligible single-use allow IDs, in wire order. */

@@ -169,10 +169,12 @@ const manager = (t: TestContext, script: Script = {}) => {
   const contexts: Parameters<AcpConversationDeps<DevinProfileError>["start"]>[0][] = [];
   const failures: string[] = [], ends: string[] = [], prompts: string[] = [], uses: { id: string; name: string }[][] = [];
   let stopped = 0, window: (() => void) | undefined;
+  const reportWaits = new Set<() => void>();
   const c = createAcpConversations(limits, {
     schedule: (ms, call) => {
       if (ms === limits.toolCallWindowMs) window = call;
-      return () => { if (window === call) window = undefined; };
+      if (ms === 2_000) reportWaits.add(call);
+      return () => { if (window === call) window = undefined; reportWaits.delete(call); };
     }, report: () => {},
     start: async context => {
       contexts.push(context);
@@ -189,6 +191,7 @@ const manager = (t: TestContext, script: Script = {}) => {
     text: () => {}, tools: calls => { uses.push([...calls]); }, end: result => { ends.push(result.stopReason); },
     fail: error => { failures.push(error); } });
   return { submit, contexts, failures, ends, prompts, uses, stopped: () => stopped, closeWindow: () => window?.(),
+    expireReports: () => { for (const call of [...reportWaits]) call(); },
     client: () => { const f = started.at(-1); assert.ok(f); return f; }, close: c.close };
 };
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -283,18 +286,22 @@ for (const permissionFirst of [false, true]) {
   });
 }
 
-/** A conversation that waits for its next prompt, after one reported call. */
-const answered = async (t: TestContext) => {
+const opened = async (t: TestContext) => {
   const f = manager(t);
   assert.ok(f.submit().ok);
   await tick();
-  const client = f.client();
-  client.send(report(), update("agent_message_chunk", { content: { type: "text", text: "Reply" } }));
+  return { f, client: f.client(), next: () => f.submit({ ...request, messages: [...request.messages,
+    { role: "assistant", content: "Reply" }, { role: "user", content: "Next" }] }) };
+};
+
+/** A conversation that waits for its next prompt, after one reported call. */
+const answered = async (t: TestContext, call: object = tool) => {
+  const { f, client, next } = await opened(t);
+  client.send(report(call), update("agent_message_chunk", { content: { type: "text", text: "Reply" } }));
   client.finish();
   await tick();
   assert.deepEqual([f.ends, f.stopped()], [["end_turn"], 0]);
-  return { f, client, next: () => f.submit({ ...request, messages: [...request.messages, { role: "assistant", content: "Reply" },
-    { role: "user", content: "Next" }] }) };
+  return { f, client, next };
 };
 
 it("TP-138: keeps the known call ID across prompt boundaries", async t => {
@@ -429,7 +436,7 @@ for (const bad of [
   { toolCallId: "call", name: "Read" }, devinFakeCall("ssbcdefghijklmnop"),
   { ...tool, rawInput: { server_name: bridgeName, tool_name: "bad name" } },
   { ...tool, _meta: { "cognition.ai/inferenceToolName": "mcp_list_tools" } },
-  { ...tool, _meta: undefined }, { ...tool, rawInput: undefined },
+  { ...tool, _meta: undefined },
 ]) {
   it(`TP-8, 9: refuses ${JSON.stringify(bad)} as a report or permission`, async t => {
     for (const permission of [true, false]) {
@@ -445,6 +452,172 @@ for (const bad of [
       await f.close();
       assert.deepEqual(f.uses, []);
     }
+  });
+}
+
+const nameKey = "cognition.ai/inferenceToolName";
+const named = (name: string, fields: object = {}) => ({ toolCallId: "call", _meta: { [nameKey]: name }, ...fields });
+const otherServer = "ssbcdefghijklmnop";
+const acceptedCalls = [
+  ["mcp_call_tool", { server_name: bridgeName, tool_name: "Read" }, { server_name: bridgeName, tool_name: "Write" }],
+  ["mcp_list_servers", {}, { server_name: bridgeName }],
+  ["mcp_list_tools", { server_name: bridgeName }, { server_name: bridgeName, extra: true }],
+] as const;
+
+for (const [name, rawInput, differentInput] of acceptedCalls) {
+  const other = name === "mcp_list_tools" ? "mcp_list_servers" : "mcp_list_tools";
+  for (const [label, later, stops] of [
+    ["only the name", named(name), false],
+    ["the name and a null input", named(name, { rawInput: null }), false],
+    ["the same input and no name", { toolCallId: "call", rawInput }, false],
+    ["null parts", { toolCallId: "call", name: null, _meta: null, rawInput: null }, false],
+    ["the name in the name field", { toolCallId: "call", name }, false],
+    ["the full form", named(name, { rawInput }), false],
+    ["a different input", { toolCallId: "call", rawInput: differentInput }, true],
+    ["the name and a different input", named(name, { rawInput: differentInput }), true],
+    ["another server", { toolCallId: "call", rawInput: { ...rawInput, server_name: otherServer } }, true],
+    ["an input that is not an object", { toolCallId: "call", rawInput: "text" }, true],
+    ["another accepted name", named(other), true],
+    ["a built-in name", named("exec"), true],
+    ["a built-in name in the name field", { toolCallId: "call", name: "exec" }, true],
+  ] as const) {
+    for (const finished of [false, true]) {
+      it(`${stops ? "stops on" : "accepts"} an update of ${finished ? "a finished" : "an open"} ${name} call with ${label}`, async t => {
+        const { f, client, next } = finished ? await answered(t, named(name, { rawInput })) : await opened(t);
+        if (finished) { assert.ok(next().ok); await tick(); } else client.send(report(named(name, { rawInput })));
+        client.send(update("tool_call_update", { ...later, status: "in_progress" }));
+        assert.deepEqual(f.failures, stops ? ["builtin_tool_blocked"] : []);
+        assert.equal(f.stopped(), stops ? 1 : 0);
+        // An accepted update does not replace the accepted parts.
+        if (!stops) client.send(update("tool_call_update", named(name, { status: "completed" })), update("tool_call_update", named(other)));
+        assert.deepEqual(f.failures, ["builtin_tool_blocked"]);
+        assert.deepEqual(f.uses, []);
+      });
+    }
+  }
+}
+
+it("accepts a tool list request with no server name", async t => {
+  const { f, client } = await opened(t);
+  client.send(report(listCall("mcp_list_tools", {})), update("tool_call_update", listCall("mcp_list_tools", { server_name: bridgeName })));
+  assert.deepEqual(f.failures, []);
+  client.send(update("tool_call_update", listCall("mcp_list_tools", { server_name: otherServer })));
+  assert.deepEqual(f.failures, ["builtin_tool_blocked"]);
+});
+
+for (const absent of [{}, { rawInput: null }]) {
+  it(`gives the client no call before its input arrives (${JSON.stringify(absent)})`, async t => {
+    const { f, client } = await opened(t);
+    client.send(report(named("mcp_call_tool", absent)));
+    const isHeld = holdRead(f, {}, 1);
+    f.closeWindow();
+    await tick();
+    client.send(update("tool_call_update", { toolCallId: "call", status: "pending" }));
+    f.closeWindow();
+    await tick();
+    assert.deepEqual([f.uses, f.failures, isHeld()], [[], [], true]);
+    client.send(update("tool_call_update", { toolCallId: "call", rawInput: tool.rawInput }));
+    f.closeWindow();
+    await tick();
+    assert.deepEqual(f.uses.map(uses => uses.map(use => use.name)), [["Read"]]);
+    f.expireReports();
+    assert.deepEqual(f.failures, []);
+  });
+}
+
+for (const [label, later] of [
+  ["an input for another server", { rawInput: { server_name: otherServer, tool_name: "Read" } }],
+  ["an input for a tool that is not offered", { rawInput: { server_name: bridgeName, tool_name: "Write" } }],
+  ["a built-in name", named("exec")],
+  ["a built-in name and the right input", named("exec", { rawInput: tool.rawInput })],
+  ["a list name", named("mcp_list_tools")],
+  ["a list name in both places", named("mcp_list_tools", { name: "mcp_list_tools" })],
+  ["a list name and a list input", named("mcp_list_tools", { rawInput: {} })],
+  ["a list name in both places and a list input", named("mcp_list_tools", { name: "mcp_list_tools", rawInput: {} })],
+  ["a started status and no input", { status: "in_progress" }],
+  ["a completed status and no input", { status: "completed" }],
+  ["no input in 2 seconds", undefined],
+] as const) {
+  it(`stops a call that waits for its input on ${label}`, async t => {
+    const { f, client } = await opened(t);
+    client.send(report(named("mcp_call_tool")));
+    holdRead(f, {}, 1);
+    f.closeWindow();
+    if (later === undefined) f.expireReports();
+    else client.send(update("tool_call_update", { toolCallId: "call", ...later }));
+    f.closeWindow();
+    await tick();
+    assert.deepEqual(f.failures, ["builtin_tool_blocked"]);
+    assert.deepEqual(f.uses, []);
+    assert.equal(f.stopped(), 1);
+  });
+}
+
+it("stops a prompt that ends while a call waits for its input", async t => {
+  const { f, client } = await opened(t);
+  client.send(report(named("mcp_call_tool")), update("agent_message_chunk", { content: { type: "text", text: "Reply" } }));
+  client.finish();
+  await tick();
+  assert.deepEqual([f.failures, f.ends, f.uses], [["builtin_tool_blocked"], [], []]);
+});
+
+it("gives the client no call if a report with no input arrives during the last check", async t => {
+  const { f, client } = await opened(t);
+  client.send(report());
+  holdRead(f, {}, 1);
+  f.closeWindow();
+  client.send(report({ ...named("mcp_call_tool"), toolCallId: "second" }));
+  await tick();
+  assert.deepEqual([f.uses, f.failures], [[], []]);
+  f.expireReports();
+  await tick();
+  assert.deepEqual([f.uses, f.failures], [[], ["builtin_tool_blocked"]]);
+});
+
+for (const call of [named("exec"), named("mcp_call_tool", { name: "exec" }), named("mcp_call_tool", { status: "in_progress" })]) {
+  it(`does not wait for the input of ${JSON.stringify(call)}`, async t => {
+    const { f, client } = await opened(t);
+    client.send(report(call));
+    assert.deepEqual(f.failures, ["builtin_tool_blocked"]);
+    assert.equal(f.stopped(), 1);
+  });
+}
+
+for (const [label, first, call, accepted] of [
+  ["only the name", tool, named("mcp_call_tool"), true],
+  ["the name and a null input", tool, named("mcp_call_tool", { rawInput: null }), true],
+  ["a list name", tool, named("mcp_list_tools"), false],
+  ["a built-in name", tool, named("exec"), false],
+  ["another tool", tool, { toolCallId: "call", rawInput: { server_name: bridgeName, tool_name: "Write" } }, false],
+  ["the name of a reported list call", named("mcp_list_tools", { rawInput: {} }), named("mcp_list_tools"), false],
+  ["a client tool name for a reported list call", named("mcp_list_tools", { rawInput: {} }), named("mcp_call_tool"), false],
+] as const) {
+  it(`${accepted ? "gives" : "refuses"} a permission for a reported call with ${label}`, async t => {
+    const { f, client } = await opened(t);
+    client.send(report(first));
+    client.permission(call);
+    assert.deepEqual(client.answer(), selected(accepted ? "yes" : "no"));
+    assert.deepEqual(f.failures, accepted ? [] : ["builtin_tool_blocked"]);
+  });
+}
+
+for (const [label, request, reports, accepted] of [
+  ["the full report", named("mcp_call_tool"), [report()], true],
+  ["a report of only the name, then the input", named("mcp_call_tool"),
+    [report(named("mcp_call_tool")), update("tool_call_update", { toolCallId: "call", rawInput: tool.rawInput })], true],
+  ["a report of another name than the request", named("mcp_list_tools"), [report()], false],
+  ["a report of a list call", named("mcp_call_tool"), [report(named("mcp_list_tools", { rawInput: {} }))], false],
+  ["no report in 2 seconds", named("mcp_call_tool"), [], false],
+] as const) {
+  it(`${accepted ? "gives" : "refuses"} a permission that has only a name after ${label}`, async t => {
+    const { f, client } = await opened(t);
+    client.permission(request);
+    client.time.tick(1_999);
+    for (const frame of reports) { assert.equal(client.answer(), undefined); client.send(frame); }
+    if (reports.length === 0) { assert.equal(client.answer(), undefined); client.time.tick(1); }
+    assert.deepEqual(client.answer(), selected(accepted ? "yes" : "no"));
+    assert.deepEqual(f.failures, accepted ? [] : ["builtin_tool_blocked"]);
+    assert.deepEqual(f.uses, []);
   });
 }
 

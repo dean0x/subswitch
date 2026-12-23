@@ -130,13 +130,17 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
   };
   type WaitingPermission = {
     readonly callId: string;
+    readonly parts: ObjectValue;
     readonly options: unknown;
     readonly clearTimer: () => void;
   };
   const clock = deps.clock ?? systemClock;
   const pending = new Map<number, Pending>();
   const waiting = new Map<RpcId, WaitingPermission>();
-  const identities = profile.pendingIdentity === undefined ? undefined : new Map<string, string | null>();
+  const identities = profile.pendingIdentity === undefined ? undefined
+    : new Map<string, { readonly tool: string | null | undefined; readonly parts: ObjectValue }>();
+  const merge = (call: ObjectValue, prior: ObjectValue | undefined): ObjectValue => profile.partialCalls?.merge(call, prior) ?? call;
+  const isPending = (call: ObjectValue): boolean => profile.pendingIdentity?.(call) === true || profile.partialCalls?.awaitsInput(call) === true;
   const line = Buffer.alloc(ACP_FIXED_LIMITS.maxAcpLineBytes);
   let lineLength = 0;
   let total = 0;
@@ -202,14 +206,14 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
     write(rpcResult(id, { outcome: { outcome: "selected", optionId: option.id } }));
     if (!option.allowed) deps.onPermissionRejected(callId, admission === "late_tool_call" ? admission : undefined);
   };
-  const waitForIdentity = (id: RpcId, callId: string, options: unknown): void => {
+  const waitForIdentity = (id: RpcId, callId: string, options: unknown, parts: ObjectValue): void => {
     if (waiting.size >= MAX_WAITING_PERMISSIONS) { refusePermission(id); return; }
     const clearTimer = clock.schedule(() => {
       if (!waiting.delete(id)) return;
       answerPermission(id, options, callId, undefined, sessionId);
       fail("builtin_tool_blocked");
     }, PERMISSION_IDENTITY_MS);
-    waiting.set(id, { callId, options, clearTimer });
+    waiting.set(id, { callId, parts, options, clearTimer });
   };
   const answerClient = (id: RpcId, method: string, params: unknown): void => {
     if (waiting.has(id)) { fail("acp_protocol"); return; }
@@ -223,28 +227,33 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
     const request = object(params);
     const call = object(request?.toolCall);
     const callId = permissionCallId(call);
-    let tool = profile.bridgeTool(call, deps.bridgeName);
-    if (tool === undefined && call !== undefined && callId && acceptsPermission(request?.sessionId) && profile.pendingIdentity?.(call)) {
-      const known = identities?.get(callId);
-      if (known === undefined) { waitForIdentity(id, callId, request?.options); return; }
-      tool = known ?? undefined;
+    const known = callId ? identities?.get(callId) : undefined;
+    const parts = call === undefined ? undefined : merge(call, known?.parts);
+    let tool = profile.bridgeTool(parts, deps.bridgeName);
+    if (tool === undefined && parts !== undefined && callId && acceptsPermission(request?.sessionId) && isPending(parts)) {
+      if (known?.tool === undefined) { waitForIdentity(id, callId, request?.options, parts); return; }
+      tool = known.tool ?? undefined;
     }
     answerPermission(id, request?.options, callId, tool, request?.sessionId);
   };
   const observeIdentity = (update: ObjectValue): void => {
-    if (identities === undefined || !acceptsPermission(sessionId) || failed !== undefined
-      || profile.pendingIdentity?.(update) !== false) return;
+    if (identities === undefined || !acceptsPermission(sessionId) || failed !== undefined) return;
     const callId = permissionCallId(update);
     if (!callId) return;
-    const tool = profile.bridgeTool(update, deps.bridgeName) ?? null;
     const known = identities.get(callId);
-    if (known === undefined ? identities.size >= MAX_CALL_IDENTITIES : known !== tool) { fail("acp_protocol"); return; }
-    identities.set(callId, tool);
+    const parts = merge(update, known?.parts), pending = isPending(parts);
+    if (pending && profile.partialCalls?.awaitsInput(parts) !== true) return;
+    const tool = pending ? undefined : profile.bridgeTool(parts, deps.bridgeName) ?? null;
+    if (known === undefined ? identities.size >= MAX_CALL_IDENTITIES : known.tool !== undefined && known.tool !== tool) { fail("acp_protocol"); return; }
+    identities.set(callId, { tool, parts: profile.partialCalls === undefined ? {} : parts });
+    if (pending) return;
     for (const [id, request] of waiting) {
       if (request.callId !== callId) continue;
       waiting.delete(id);
       request.clearTimer();
-      answerPermission(id, request.options, callId, tool ?? undefined, sessionId);
+      // The request can hold a part that the report did not have yet.
+      const agrees = profile.partialCalls === undefined || profile.bridgeTool(merge(request.parts, parts), deps.bridgeName) === tool;
+      answerPermission(id, request.options, callId, agrees ? tool ?? undefined : undefined, sessionId);
     }
   };
   const receiveUpdate = (params: ObjectValue | undefined): void => {
