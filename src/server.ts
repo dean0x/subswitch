@@ -1835,7 +1835,7 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
           const handler = decision.provider === "together" && rule?.kind === "on"
             ? snapshot.togetherRedirect : snapshot.providers[decision.provider];
           if (decision.endpoint === "count_tokens") {
-            handler.handleCountTokens(req, res, ingest.value.body);
+            handler.handleCountTokens(req, res, ingest.value.body, parsedBody);
             return;
           }
           const row = requestedModel === undefined ? undefined : snapshot.authFallbacks.get(requestedModel);

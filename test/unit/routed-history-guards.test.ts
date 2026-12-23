@@ -206,6 +206,29 @@ it("gives a routed Responses target the found tools and the result of a tool sea
   assert.ok(!JSON.stringify(outbound).includes(PLACEHOLDER.name));
 });
 
+const inlinePicture = { type: "image", source: { type: "base64", media_type: "image/png",
+  data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVQI12NgYGAAAAAEAAEnNCcKAAAAAElFTkSuQmCC" } };
+
+it("rejects a user picture in routed history", () => {
+  const body = { messages: [{ role: "user", content: [inlinePicture] }] };
+  assert.throws(() => decodePortableHistory(body, "messages"), unsupportedContent);
+});
+
+it("rejects a tool picture in routed history", () => {
+  const body = { messages: [userTurn("read"), { role: "assistant", content: [searchCall("call_read", "Read")] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "call_read", content: [inlinePicture] }] }] };
+  assert.throws(() => decodePortableHistory(body, "messages"), unsupportedContent);
+});
+
+it("rejects a replaced block when the transcript does not contain it", () => {
+  const body = { model: "work", messages: [userTurn("read")] };
+  const request = nativeRequest(body, "messages");
+  const refused = { ...body, messages: [{ role: "user", content: [{ type: "image" }] }] };
+  const target = { ...request, body: refused, protocol: "responses" as const,
+    profile: destinations.responses.profile, target: { profile: "fixture", model: destinations.responses.model, effort: "high" } };
+  assert.throws(() => adaptRequest(target), { code: "continuity_unavailable", status: 409 });
+});
+
 it("rejects a tool reference without a name in routed history", () => {
   const body = { messages: [userTurn("find"), { role: "assistant", content: [searchCall("toolu_search", "ToolSearch")] },
     { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_search", content: [{ type: "tool_reference" }] }] }] };

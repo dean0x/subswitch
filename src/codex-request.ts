@@ -2,8 +2,11 @@ import { type Result, ok, err } from "./result.js";
 import type { ProxyError } from "./errors.js";
 import type { ReasoningCache } from "./reasoning-cache.js";
 import type { AnthropicRequest, AnthropicMessage, AnthropicTool } from "./anthropic-wire-types.js";
-import { buildInstructions, textOfBlocks, toolResultText } from "./anthropic-parse.js";
+import {
+  buildInstructions, createNotSentWriter, readBase64Picture, textOfBlocks, TOOL_ERROR_MARKER, toolResultText, type NotSentWriter, type PictureType,
+} from "./anthropic-parse.js";
 import { MODEL_REGISTRY, reasoningEffortsForModel } from "./models.js";
+import { object } from "./plain-object.js";
 import { readToolSearch, toolReferenceName, toolReferenceText } from "./tool-search.js";
 
 /**
@@ -28,26 +31,63 @@ export interface TranslateOutcome {
 }
 
 type Block = Record<string, unknown>;
+type InputText = { readonly type: "input_text"; readonly text: string };
+type InputPart = InputText | { readonly type: "input_image"; readonly image_url: string; readonly detail: "high" };
+type OutputText = { readonly type: "output_text"; readonly text: string };
 
 const asString = (value: unknown): string | undefined => (typeof value === "string" ? value : undefined);
+const inputText = (text: string): InputText => ({ type: "input_text", text });
+const outputText = (text: string): OutputText => ({ type: "output_text", text });
 
-const flattenToolResultContent = (content: unknown, { listed, warnings }: InputBuilder): string => {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  const parts: string[] = [];
+export const MAX_IMAGE_URL_CHARS = 20_971_520;
+export const HIGH_DETAIL_IMAGE_TOKENS = 3_000;
+
+const IMAGE_STARTS: Readonly<Record<PictureType, RegExp>> = {
+  "image/png": /^\x89PNG\r\n\x1a\n/,
+  "image/jpeg": /^\xff\xd8\xff/,
+  "image/gif": /^GIF8[79]a/,
+  "image/webp": /^RIFF.{4}WEBP/s,
+};
+
+const notSentPart = (writeNotSent: NotSentWriter, reason: Parameters<NotSentWriter>[0]): Result<InputText, ProxyError> => {
+  const text = writeNotSent(reason);
+  return text.ok ? ok(inputText(text.value)) : text;
+};
+
+const toInputPart = (block: Block | undefined, writeNotSent: NotSentWriter): Result<InputPart, ProxyError> => {
+  if (block?.["type"] === "text") return ok(inputText(asString(block["text"]) ?? ""));
+  if (block?.["type"] !== "image") return notSentPart(writeNotSent, "unsupported");
+
+  const picture = readBase64Picture(block["source"], MAX_IMAGE_URL_CHARS);
+  if (!picture.ok) return notSentPart(writeNotSent, picture.error);
+  const { mediaType, data } = picture.value;
+  // Sixteen base64 characters hold at most twelve bytes. Do not decode the rest.
+  const head = Buffer.from(data.slice(0, 16), "base64").toString("latin1");
+  if (data.length % 4 !== 0 || !IMAGE_STARTS[mediaType].test(head)) return notSentPart(writeNotSent, "data");
+  return ok({ type: "input_image", image_url: `data:${mediaType};base64,${data}`, detail: "high" });
+};
+
+const translateToolResult = (block: Block, builder: InputBuilder): Result<string | InputPart[], ProxyError> => {
+  const { content, is_error: isError } = block;
+  if (!Array.isArray(content)) return ok(toolResultText(asString(content) ?? "", isError));
+
+  const parts: InputPart[] = [];
   for (const entry of content) {
-    if (typeof entry !== "object" || entry === null) continue;
-    const block = entry as Block;
-    const found = toolReferenceName(block);
-    if (block["type"] === "text") {
-      parts.push(asString(block["text"]) ?? "");
-    } else if (found !== undefined) {
-      parts.push(toolReferenceText(found, listed));
+    if (entry === null || typeof entry !== "object") continue;
+    const found = toolReferenceName(entry);
+    if (found !== undefined) {
+      parts.push(inputText(toolReferenceText(found, builder.listed)));
     } else {
-      warnings.push(block["type"] === "image" ? "image_dropped" : "unsupported_block_dropped");
+      const part = toInputPart(object(entry), builder.writeNotSent);
+      if (!part.ok) return part;
+      parts.push(part.value);
     }
   }
-  return parts.join("\n");
+  if (parts.every((part) => part.type === "input_text")) {
+    return ok(toolResultText(parts.map((part) => part.text).join("\n"), isError));
+  }
+  if (isError === true) parts.unshift(inputText(TOOL_ERROR_MARKER));
+  return ok(parts);
 };
 
 interface InputBuilder {
@@ -56,48 +96,34 @@ interface InputBuilder {
   readonly injectedReasoningIds: Set<string>;
   /** The names in the tool list of the client. */
   readonly listed: ReadonlySet<string>;
+  readonly writeNotSent: NotSentWriter;
 }
 
-const pushMessageItem = (builder: InputBuilder, role: "user" | "assistant", texts: string[]): void => {
-  if (texts.length === 0) return;
-  const contentType = role === "user" ? "input_text" : "output_text";
-  builder.items.push({
-    type: "message",
-    role,
-    content: texts.map((text) => ({ type: contentType, text })),
-  });
-  texts.length = 0;
+const pushMessageItem = (builder: InputBuilder, role: "user" | "assistant", content: readonly (InputPart | OutputText)[]): void => {
+  if (content.length > 0) builder.items.push({ type: "message", role, content });
 };
 
-const translateUserMessage = (builder: InputBuilder, message: AnthropicMessage): void => {
+const translateUserMessage = (builder: InputBuilder, message: AnthropicMessage): Result<void, ProxyError> => {
   if (typeof message.content === "string") {
-    pushMessageItem(builder, "user", [message.content]);
-    return;
+    pushMessageItem(builder, "user", [inputText(message.content)]);
+    return ok(undefined);
   }
-  const pendingTexts: string[] = [];
+  let pending: InputPart[] = [];
   for (const block of message.content) {
-    switch (block["type"]) {
-      case "text":
-        pendingTexts.push(asString(block["text"]) ?? "");
-        break;
-      case "tool_result": {
-        pushMessageItem(builder, "user", pendingTexts);
-        builder.items.push({
-          type: "function_call_output",
-          call_id: asString(block["tool_use_id"]) ?? "",
-          output: toolResultText(flattenToolResultContent(block["content"], builder), block["is_error"]),
-        });
-        break;
-      }
-      case "image":
-        builder.warnings.push("image_dropped");
-        break;
-      default:
-        builder.warnings.push("unsupported_block_dropped");
-        break;
+    if (block["type"] === "tool_result") {
+      pushMessageItem(builder, "user", pending);
+      pending = [];
+      const output = translateToolResult(block, builder);
+      if (!output.ok) return output;
+      builder.items.push({ type: "function_call_output", call_id: asString(block["tool_use_id"]) ?? "", output: output.value });
+    } else {
+      const part = toInputPart(block, builder.writeNotSent);
+      if (!part.ok) return part;
+      pending.push(part.value);
     }
   }
-  pushMessageItem(builder, "user", pendingTexts);
+  pushMessageItem(builder, "user", pending);
+  return ok(undefined);
 };
 
 const injectReasoningItems = (builder: InputBuilder, cache: ReasoningCache, callId: string): void => {
@@ -136,17 +162,18 @@ const translateSystemMessage = (builder: InputBuilder, message: AnthropicMessage
 
 const translateAssistantMessage = (builder: InputBuilder, cache: ReasoningCache, message: AnthropicMessage): void => {
   if (typeof message.content === "string") {
-    pushMessageItem(builder, "assistant", [message.content]);
+    pushMessageItem(builder, "assistant", [outputText(message.content)]);
     return;
   }
-  const pendingTexts: string[] = [];
+  let pending: OutputText[] = [];
   for (const block of message.content) {
     switch (block["type"]) {
       case "text":
-        pendingTexts.push(asString(block["text"]) ?? "");
+        pending.push(outputText(asString(block["text"]) ?? ""));
         break;
       case "tool_use": {
-        pushMessageItem(builder, "assistant", pendingTexts);
+        pushMessageItem(builder, "assistant", pending);
+        pending = [];
         const callId = asString(block["id"]) ?? "";
         injectReasoningItems(builder, cache, callId);
         builder.items.push({
@@ -167,7 +194,7 @@ const translateAssistantMessage = (builder: InputBuilder, cache: ReasoningCache,
         break;
     }
   }
-  pushMessageItem(builder, "assistant", pendingTexts);
+  pushMessageItem(builder, "assistant", pending);
 };
 
 const translateTools = (
@@ -253,11 +280,14 @@ export const translateRequest = (
   conversationKey?: string,
 ): Result<TranslateOutcome, ProxyError> => {
   const { offered, listed } = readToolSearch(request.tools ?? [], request.messages);
-  const builder: InputBuilder = { items: [], warnings: [], injectedReasoningIds: new Set(), listed };
+  const warnings: TranslateWarning[] = [];
+  const writeNotSent = createNotSentWriter((warning) => warnings.push(warning));
+  const builder: InputBuilder = { items: [], warnings, injectedReasoningIds: new Set(), listed, writeNotSent };
 
   for (const message of request.messages) {
     if (message.role === "user") {
-      translateUserMessage(builder, message);
+      const translated = translateUserMessage(builder, message);
+      if (!translated.ok) return translated;
     } else if (message.role === "assistant") {
       translateAssistantMessage(builder, cache, message);
     } else if (message.role === "system") {
@@ -297,5 +327,31 @@ export const translateRequest = (
   });
 };
 
-/** chars/4 heuristic for the count_tokens stub — close enough for context bookkeeping. */
+/** Estimate one token per four bytes in a Buffer or four code units in a string. */
 export const estimateTokens = (rawBody: Buffer | string): number => Math.ceil(rawBody.length / 4);
+
+const listOf = (value: unknown): readonly unknown[] => (Array.isArray(value) ? value : []);
+
+/** Count each picture at high detail, even if the relay cannot send it. Exclude base64 data in pictures and documents. */
+export const estimateCodexTokens = (rawBody: Buffer, parsedBody: unknown): number => {
+  let base64Chars = 0;
+  let pictureTokens = 0;
+  const countBlock = (block: Block | undefined): void => {
+    if (block?.["type"] !== "image" && block?.["type"] !== "document") return;
+    if (block["type"] === "image") pictureTokens += HIGH_DETAIL_IMAGE_TOKENS;
+    const source = object(block["source"]);
+    if (source?.["type"] === "base64" && typeof source["data"] === "string") {
+      base64Chars += source["data"].length;
+    }
+  };
+
+  // The relay caps the body size. Visit only message blocks and their tool results.
+  for (const message of listOf(object(parsedBody)?.["messages"])) {
+    for (const entry of listOf(object(message)?.["content"])) {
+      const block = object(entry);
+      countBlock(block);
+      if (block?.["type"] === "tool_result") listOf(block["content"]).forEach((result) => countBlock(object(result)));
+    }
+  }
+  return Math.ceil(Math.max(0, rawBody.length - base64Chars) / 4) + pictureTokens;
+};

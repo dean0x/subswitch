@@ -5,7 +5,10 @@
 
 import { StringDecoder } from "node:string_decoder";
 import { ModelPeekSchema, type AnthropicRequest } from "./anthropic-wire-types.js";
+import type { ProxyError } from "./errors.js";
 import { ollamaModelNameKind } from "./ollama-models.js";
+import { isPlainObject } from "./plain-object.js";
+import { err, ok, type Result } from "./result.js";
 
 // ---------------------------------------------------------------------------
 // Over-window model sniff
@@ -106,13 +109,59 @@ export const systemReminder = (content: string | readonly Block[]): string | und
   return text === "" ? undefined : `<system-reminder>\n${text}\n</system-reminder>`;
 };
 
+export const TOOL_ERROR_MARKER = "[Tool error]";
+
 /**
  * Text of a translated `tool_result` for a destination that has no tool-error
  * field (OpenAI Responses `function_call_output`, chat-completions `tool`
  * messages). The marker keeps a failed tool result from reading as a success.
  */
 export const toolResultText = (text: string, isError: unknown): string =>
-  isError === true ? `[Tool error] ${text}` : text;
+  isError === true ? `${TOOL_ERROR_MARKER} ${text}` : text;
+
+const PICTURE_TYPES = ["image/jpeg", "image/png", "image/gif", "image/webp"] as const;
+export type PictureType = (typeof PICTURE_TYPES)[number];
+const BASE64_DATA = /^[A-Za-z0-9+/]+={0,2}$/;
+
+type PictureData = { readonly mediaType: PictureType; readonly data: string };
+type PictureRefusal = "source" | "type" | "size" | "data";
+
+/** Read an inline picture without a data URL or a format-specific start check. */
+export const readBase64Picture = (source: unknown, maxUrlLength?: number): Result<PictureData, PictureRefusal> => {
+  if (!isPlainObject(source) || source["type"] !== "base64") return err("source");
+  const mediaType = PICTURE_TYPES.find((type) => type === source["media_type"]);
+  if (mediaType === undefined) return err("type");
+  const { data } = source;
+  if (typeof data !== "string") return err("data");
+  if (maxUrlLength !== undefined && `data:${mediaType};base64,`.length + data.length > maxUrlLength) return err("size");
+  if (!BASE64_DATA.test(data)) return err("data");
+  return ok({ mediaType, data });
+};
+
+const NOT_SENT_TEXT = {
+  source: "picture not sent: only pictures inside the message are supported",
+  type: "picture not sent: type not supported",
+  size: "picture not sent: too large",
+  data: "picture not sent: data not valid",
+  toolImage: "picture not sent: not supported in a tool result",
+  unsupported: "content not sent: type not supported",
+} as const;
+export const MAX_NOT_SENT_TEXTS = 1_500;
+
+export type NotSentWriter = (reason: keyof typeof NOT_SENT_TEXT) => Result<string, ProxyError>;
+
+/** Use one writer per request. Stop translation on the first error. */
+export const createNotSentWriter = (warn: (code: "image_dropped" | "unsupported_block_dropped") => void): NotSentWriter => {
+  let count = 0;
+  return (reason) => {
+    if (count >= MAX_NOT_SENT_TEXTS) {
+      return err({ kind: "translate", message: `more than ${MAX_NOT_SENT_TEXTS} pictures or documents can not be sent; start a new session` });
+    }
+    count++;
+    warn(reason === "unsupported" ? "unsupported_block_dropped" : "image_dropped");
+    return ok(NOT_SENT_TEXT[reason]);
+  };
+};
 
 /**
  * Extract the plain-text instruction string from an Anthropic `system` field.

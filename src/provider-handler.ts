@@ -45,6 +45,6 @@ export interface ProviderHandler {
     canonicalModel: string,
     options?: ProviderMessageOptions,
   ): Promise<LegOutcome | undefined>;
-  handleCountTokens(req: IncomingMessage, res: ServerResponse, rawBody: Buffer): void;
+  handleCountTokens(req: IncomingMessage, res: ServerResponse, rawBody: Buffer, parsedBody?: unknown): void;
   close?(): Promise<void>;
 }

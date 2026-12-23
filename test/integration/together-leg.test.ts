@@ -391,9 +391,10 @@ it("reaches the Keychain seam for a messages call with no env key on macOS", asy
 
 it("computes count_tokens locally without a credential or upstream call", async (t) => {
   const { post, together, fallback, exec } = await keychainOnly(t);
-  const response = await post(REQUEST, "/count_tokens");
+  const counted = { ...REQUEST, messages: [{ role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: "Zg==" } }] }] };
+  const response = await post(counted, "/count_tokens");
   assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), { input_tokens: Math.ceil(Buffer.byteLength(JSON.stringify(REQUEST)) / 4) });
+  assert.deepEqual(await response.json(), { input_tokens: Math.ceil(Buffer.byteLength(JSON.stringify(counted)) / 4) });
   assert.equal(together.requests.length + fallback.requests.length + exec.mock.callCount(), 0);
 });
 

@@ -190,6 +190,23 @@ describe("codex leg", () => {
     });
   }
 
+  it("The Codex route no longer follows a redirect answer.", async (t) => {
+    const other = await startFakeUpstream(sseHandler(loadSse("text-only.sse")));
+    t.after(other.close);
+    const rig = await setupRig((_req, res) => {
+      res.writeHead(307, { location: `${other.url}/responses` });
+      res.end();
+    });
+
+    const response = await postMessages(rig.subswitch, loadRequest("simple-text.json"));
+    const text = await response.text();
+    assert.equal(response.status, 502);
+    assert.match(text, /codex upstream unreachable/);
+    assert.equal(rig.codex.requests.length, 1);
+    assert.equal(other.requests.length, 0);
+    assert.equal(rig.oauth.requests.length, 0);
+  });
+
   it("forwards output_config.effort to the codex upstream as reasoning.effort", async () => {
     const rig = await setupRig(sseHandler(loadSse("text-only.sse")));
 
@@ -233,6 +250,27 @@ describe("codex leg", () => {
     assert.equal(next["call_id"], "call_abc");
     const output = sent.input.find((item) => item["type"] === "function_call_output");
     assert.equal(output?.["call_id"], "call_abc");
+    assert.deepEqual(output?.["output"], [
+      { type: "input_text", text: "a.txt\nb.txt" },
+      { type: "input_image", detail: "high",
+        image_url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVQI12NgYGAAAAAEAAEnNCcKAAAAAElFTkSuQmCC" },
+      { type: "input_text", text: "End of result." },
+    ]);
+  });
+
+  it("returns a local 400 before it sends a request with too many refused blocks", async () => {
+    const rig = await setupRig(sseHandler(loadSse("text-only.sse")));
+    const blocks = Array.from({ length: 750 }, () => ({ type: "image" }));
+    const response = await postMessages(rig.subswitch, JSON.stringify({ model: "gpt-5.5", messages: [
+      { role: "user", content: blocks },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "call_abc", content: blocks }, { type: "document" }] },
+    ] }));
+    const text = await response.text();
+    assert.equal(response.status, 400);
+    assert.match(text, /more than 1500 pictures or documents can not be sent/);
+    assert.equal(rig.codex.requests.length, 0);
+    assert.equal(rig.anthropic.requests.length, 0);
+    assert.equal(rig.oauth.requests.length, 0);
   });
 
   it("refreshes and retries exactly once on a pre-stream 401", async () => {
@@ -402,12 +440,45 @@ describe("codex leg", () => {
     );
   });
 
-  it("answers count_tokens locally with the chars/4 estimate", async () => {
+  it("keeps the local byte estimate without pictures or documents", async () => {
     const rig = await setupRig(sseHandler(loadSse("text-only.sse")));
-    const body = JSON.stringify({ model: "gpt-5.5", messages: [{ role: "user", content: "estimate me" }] });
-    const response = await postMessages(rig.subswitch, body, "/v1/messages/count_tokens");
+    for (const messages of [[{ role: "user", content: "日本語" }], null]) {
+      const body = JSON.stringify({ model: "gpt-5.5", messages });
+      const response = await postMessages(rig.subswitch, body, "/v1/messages/count_tokens");
+      assert.equal(response.status, 200);
+      assert.deepEqual(await response.json(), { input_tokens: Math.ceil(Buffer.byteLength(body) / 4) });
+    }
+    assert.equal(rig.codex.requests.length, 0);
+  });
+
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVQI12NgYGAAAAAEAAEnNCcKAAAAAElFTkSuQmCC";
+  const image = (data: string) => ({ type: "image", source: { type: "base64", media_type: "image/png", data } });
+  const pdf = (data: unknown) => ({ type: "document", source: { type: "base64", media_type: "application/pdf", data } });
+  const toolResult = (content: unknown[]) => ({ type: "tool_result", tool_use_id: "call_a", content });
+
+  it("charges for pictures but not for base64 in user messages or tool results", async () => {
+    const rig = await setupRig(sseHandler(loadSse("text-only.sse")));
+    const body = (pngData: string, pdfData: string) => JSON.stringify({ model: "gpt-5.5", messages: [
+      { role: "user", content: [image(pngData), pdf(pdfData), toolResult([pdf(pdfData), image(pngData)])] },
+    ] });
+    const response = await postMessages(rig.subswitch, body(png, "JVBERi0xLjQK"), "/v1/messages/count_tokens");
     assert.equal(response.status, 200);
-    assert.deepEqual(await response.json(), { input_tokens: Math.ceil(body.length / 4) });
+    assert.deepEqual(await response.json(), { input_tokens: Math.ceil(Buffer.byteLength(body("", "")) / 4) + 6_000 });
+    assert.equal(rig.codex.requests.length, 0);
+  });
+
+  it("counts pictures next to malformed entries and keeps JSON escape overhead", async () => {
+    const rig = await setupRig(sseHandler(loadSse("text-only.sse")));
+    const body = (data: string) => JSON.stringify({ model: "gpt-5.5", messages: [
+      null, { role: "user", content: "plain text" }, { role: "user", content: [
+        null, { type: "image" }, pdf(42), { type: "document", source: { type: "text", data: "plain text" } }, toolResult([null, image(data)]),
+      ] },
+    ] });
+    const wire = body(png).replace(png, String.raw`\u0069` + png.slice(1));
+    const response = await postMessages(rig.subswitch, wire, "/v1/messages/count_tokens");
+    assert.equal(response.status, 200);
+    // The six bytes of the escape replace one unescaped byte.
+    assert.deepEqual(await response.json(), { input_tokens: Math.ceil((Buffer.byteLength(body("")) + 5) / 4) + 6_000 });
     assert.equal(rig.codex.requests.length, 0);
   });
 

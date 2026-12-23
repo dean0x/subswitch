@@ -23,7 +23,8 @@
           "tool_use_id": "call_abc",
           "content": [
             { "type": "text", "text": "a.txt\nb.txt" },
-            { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "iVBORw0=" } }
+            { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVQI12NgYGAAAAAEAAEnNCcKAAAAAElFTkSuQmCC" } },
+            { "type": "text", "text": "End of result." }
           ]
         }
       ]
