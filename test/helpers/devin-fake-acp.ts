@@ -21,6 +21,24 @@ export const devinFakeCall = (bridge: string, tool = "Read", toolCallId = "call"
 
 export const devinFakeOrders = ["UPH", "UHP", "PUH", "PHU", "HUP", "HPU"] as const;
 
+export const playDevinFakeOrder = (order: typeof devinFakeOrders[number], script: {
+  readonly sessionId: string;
+  readonly toolCall: ReturnType<typeof devinFakeCall>;
+  readonly options: readonly object[];
+  readonly send: (frame: object) => void;
+  readonly httpCall: () => void;
+}): void => {
+  const { sessionId, toolCall, options, send, httpCall } = script;
+  const frames = {
+    U: { method: "session/update", params: { sessionId, update: { sessionUpdate: "tool_call", ...toolCall } } },
+    P: { method: "session/request_permission", id: "permission", params: { sessionId, toolCall, options } },
+  };
+  for (const step of order) {
+    if (step === "H") httpCall();
+    else if (step === "U" || step === "P") send(frames[step]);
+  }
+};
+
 export const devinFakeModel = (currentValue: unknown, values: readonly unknown[] = offered) =>
   ({ id: "model", currentValue, options: values.map(value => ({ value })) });
 const scenarios = {
@@ -28,9 +46,9 @@ const scenarios = {
   signed_out: { signOut: true }, permission: { agentRequest: "session/request_permission" },
   elicitation: { agentRequest: "elicitation/create" }, client_method: { agentRequest: "session/fake_extension" },
   non_json: { nonJson: true }, hang: { hang: true }, prompt_connect: { connectOnPrompt: true },
-  reconnect: { reconnect: true }, rpc_sign_out: { rpcSignOut: true },
+  reconnect: { reconnect: true },
 } satisfies Record<string, { marker?: boolean; update?: string; rejectBoth?: boolean; signOut?: boolean;
-  agentRequest?: string; nonJson?: boolean; hang?: boolean; connectOnPrompt?: boolean; reconnect?: boolean; rpcSignOut?: boolean }>;
+  agentRequest?: string; nonJson?: boolean; hang?: boolean; connectOnPrompt?: boolean; reconnect?: boolean }>;
 const select = (name: string): (typeof scenarios)[keyof typeof scenarios] =>
   Object.hasOwn(scenarios, name) ? scenarios[name as keyof typeof scenarios] : scenarios.pass;
 
@@ -120,7 +138,7 @@ async function runFake(name: string, args: string[]) {
       return;
     }
     if (frame?.method !== "session/new") return;
-    if (has("rpcSignOut") || has("signOut")) {
+    if (has("signOut")) {
       json({ jsonrpc: "2.0", id: frame.id, error: { code: -32000, message: privateText } }); return;
     }
     const params = object(frame.params), servers = params?.mcpServers;

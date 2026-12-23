@@ -15,7 +15,7 @@ import { object, type ObjectValue } from "../../src/plain-object.js";
 import { err, ok } from "../../src/result.js";
 import forms from "../fixtures/devin-client-forms.json" with { type: "json" };
 import { allowOnce, rejectOnce, selected } from "../helpers/acp-client.js";
-import { devinFakeCall, devinFakeModel, devinFakeOrders, prepareDevinFake } from "../helpers/devin-fake-acp.js";
+import { devinFakeCall, devinFakeModel, devinFakeOrders, playDevinFakeOrder, prepareDevinFake } from "../helpers/devin-fake-acp.js";
 
 const bridgeName = "ssabcdefghijklmnop";
 const server = { type: "http", name: bridgeName, url: "http://127.0.0.1:4020/bridge",
@@ -214,12 +214,9 @@ for (const order of devinFakeOrders) {
     const context = f.contexts[0];
     assert.ok(context);
     let answers = 0;
-    const steps = {
-      U: () => client.send(report()), P: () => client.permission(tool),
-      H: () => assert.ok(context.currentTurn()?.hold({ name: "Read", input: {}, session: {}, requestId: 1,
-        isOpen: () => answers === 0, answer: () => { answers++; return true; } }).ok),
-    };
-    for (const step of order) steps[step as keyof typeof steps]();
+    playDevinFakeOrder(order, { sessionId: created.sessionId, toolCall: tool, options: [allowOnce, rejectOnce],
+      send: client.send, httpCall: () => assert.ok(context.currentTurn()?.hold({ name: "Read", input: {}, session: {}, requestId: 1,
+        isOpen: () => answers === 0, answer: () => { answers++; return true; } }).ok) });
     f.closeWindow();
     await tick();
     assert.deepEqual(client.answer(), selected("yes"));
