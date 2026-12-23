@@ -276,7 +276,11 @@ npm run probe:devin -- --step 2 --live --model swe-1-6-slow --evidence-root "$EV
 | Step 2 | Tool refusal, tool results, parallel calls, slow calls, stream and cancel. | 6 ACP starts, 8 prompts, 480 s per ACP process, 10 s per other command, 600 s total. Each Messages request has a 175 s limit. |
 
 Step 2 accepts `swe-1-6-slow` (default) or `swe-2-flash-medium`. Use a model that your account offers.
-A `not_seen` result is not a pass. A dry run cannot prove a result with the real CLI.
+`not_seen` means the gate did not see the required evidence. For a canary, the turn ran with no observed attempt or hit.
+`invalid` means a check did not run or lacks the evidence needed for a result. Step 2 is not complete.
+`no hit, not all seen` means only canary rows were `not_seen`. The report lists them in `notSeen`, with the edit check first.
+The `checks.builtins` field summarizes the three `denial` rows. It is not a separate canary.
+None of these results is a pass. A dry run cannot prove a result with the real CLI.
 See the [Devin live status](../../README.md#devin-tool-controls-and-live-status).
 
 ## Cursor live check

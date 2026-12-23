@@ -332,6 +332,7 @@ The private config disables Devin's built-in tools and permits only the two host
 The relay grants one-time permission only for a verified tool from the current request. It refuses client file and terminal requests.
 The relay checks the session mode before the first prompt and on mode updates. It stops if the mode is not the expected mode.
 The watch can see a call after it runs. A stop does not prove that the tool did not run.
+Live results apply only to what the live run saw. Tests with a simulated CLI are the only evidence for the other controls.
 A new Devin CLI version can change a control before Subswitch tests it.
 Another admin user of the same Mac can replace the Devin CLI from Homebrew.
 
