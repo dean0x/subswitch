@@ -9,7 +9,7 @@ import { createColors } from "picocolors";
 import { type Config, type LoadConfigResult, aliasesByProvider, directRequestable, enumerateDestinations, isRemovedProvider, loadConfig, providerState, resolveConfigCandidates, DEFAULT_PORT } from "./config.js";
 import { prepareConfigReload, type ConfigReloadSource, type PreparedConfigReload } from "./config-reload.js";
 import { cursorPolicy, formatServeProviderBanner, formatRedirectBanner, modelProviderRows, modelRedirectRows, serveTermsNotice } from "./cli-report.js";
-import { checkAgyLoginVersion, liveAgyDoctorDeps, liveApiKeyReaderDeps, liveCursorCommandDeps, liveDoctorJsonDeps, liveKimiStoreDeps, liveLoginKeychainDeps, liveOllamaDoctorDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
+import { checkAgyLoginVersion, liveAgyDoctorDeps, liveDevinRunner, liveApiKeyReaderDeps, liveCursorCommandDeps, liveDoctorJsonDeps, liveKimiStoreDeps, liveLoginKeychainDeps, liveOllamaDoctorDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
 import { loginUsage, parseLogin, runLogin } from "./login.js";
 import { CURSOR_ERRORS } from "./cursor-errors.js";
 import { CURSOR_MODEL_QUALIFIER, cursorBilling, cursorBillingState } from "./cursor-models.js";
@@ -647,6 +647,10 @@ const doctorJson = async (loaded: ReturnType<typeof loadConfig>): Promise<void> 
 const prepareCursorCommand = ({ providers: { cursor }, port }: Config) =>
   cursor.optedIn ? liveCursorCommandDeps({ binaryPath: cursor.binaryPath, port }) : undefined;
 
+const devinCommandDeps = (home: string, env: Readonly<NodeJS.ProcessEnv>) => ({
+  stateDir: subswitchStatePath(env, home), runner: (binaryPath: string | undefined) => liveDevinRunner(binaryPath, { home, env }),
+});
+
 const doctor = async (result: LoadConfigResult, client: Client): Promise<void> => {
   const color = resolveColorEnabled(
     process.env as Record<string, string | undefined>,
@@ -929,6 +933,7 @@ const main = async (): Promise<void> => {
         validateConfig: config => vetConfig(config, noopLogger).ok,
         serviceConfigPath: () => process.platform === "darwin" && uid !== undefined ? installedServiceConfigPath(home, uid) : undefined,
         checkAgyVersion: binaryPath => checkAgyLoginVersion(binaryPath, home, process.env),
+        devin: devinCommandDeps(home, process.env),
       });
       return;
     }

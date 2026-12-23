@@ -2,6 +2,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
 import { type Result, ok, err } from "./result.js";
+import { DEVIN_DEFAULT_MESSAGE_MS } from "./devin-contract.js";
 import { checkDevinConfigSource, DEVIN_CONFIG_KEY, devinConfigSourceRefusal } from "./devin-config-source.js";
 import { isEnoent, readBoundedRegularFile, type BoundedFileReadError } from "./bounded-file.js";
 import type { ProxyError } from "./errors.js";
@@ -550,13 +551,15 @@ const CursorProviderSchema = z.strictObject({
   maxConcurrentRuns: z.number().int().positive().default(4),
 }).prefault({});
 
+export const DEFAULT_ACP_HOLD_MS = 150_000;
+
 const AgyProviderSchema = z.strictObject({
   enabled: z.boolean().optional(),
   binaryPath: AbsoluteBinaryPathSchema,
   startTimeoutMs: z.number().int().positive().max(120_000).default(30_000),
   requestTimeoutMs: z.number().int().positive().max(3_600_000).default(600_000),
   streamIdleTimeoutMs: z.number().int().positive().max(900_000).default(300_000),
-  holdTimeoutMs: z.number().int().positive().max(170_000).default(150_000),
+  holdTimeoutMs: z.number().int().positive().max(170_000).default(DEFAULT_ACP_HOLD_MS),
   conversationIdleMs: z.number().int().positive().max(3_600_000).default(900_000),
   maxLiveProcesses: z.number().int().positive().max(16).default(4),
   maxActivePrompts: z.number().int().positive().max(16).default(4),
@@ -568,7 +571,7 @@ const AgyProviderSchema = z.strictObject({
 });
 
 const DevinProviderSchema = AgyProviderSchema.extend({
-  requestTimeoutMs: AgyProviderSchema.shape.requestTimeoutMs.default(1_800_000),
+  requestTimeoutMs: AgyProviderSchema.shape.requestTimeoutMs.default(DEVIN_DEFAULT_MESSAGE_MS),
   streamIdleTimeoutMs: z.number().int().positive().max(1_800_000).default(900_000),
   maxRunOutputTokens: AgyProviderSchema.shape.maxRunOutputTokens.default(128_000),
   aliases: AliasRecordSchema.default({}),

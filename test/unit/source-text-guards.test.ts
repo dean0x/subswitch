@@ -690,6 +690,12 @@ describe("source-text guards: Devin route", () => {
     }
   });
 
+  it("Devin login names no Devin settings or sign-in paths", () => {
+    const privatePath = /credentials\.toml|["'`/]\.devin(?=["'`/])|devin\//i;
+    assert.equal(privatePath.test(readSrc("devin-login.ts")), false);
+    for (const sample of ['"credentials.toml"', '".devin"', '"devin/config.json"']) assert.match(sample, privatePath);
+  });
+
   it("keeps marked Devin fixtures in Devin-named test files", () => {
     const marker = ["FAKE", "DEVIN"].join("-");
     assert.equal(misplacedDevinFixture("test/devin/shared.ts", marker), true);
@@ -845,6 +851,7 @@ describe("source-text guards: agy route", () => {
   it("agy login names no Keychain call or agy settings and sign-in paths", () => {
     for (const file of [
       "acp-login.ts",
+      "devin-login.ts",
       "agy-login.ts", "login-config.ts"]) {
       assert.equal(AGY_LOGIN_PRIVATE_TEXT.test(readSrc(file)), false, `Keep agy sign-in access out of ${file}`);
     }

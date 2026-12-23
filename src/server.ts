@@ -721,6 +721,12 @@ type AcpPrepareTest<Prepared, Fault> = {
 
 type DevinPrepared = Omit<DevinLegRuntime, "port">;
 type DevinServerIo = Pick<DevinRunnerIo, "env" | "home" | "spawn">;
+export const liveDevinRunner = (binaryPath: string | undefined, io: Omit<DevinServerIo, "spawn"> & { readonly spawn?: CliSpawn },
+  groups?: ReturnType<typeof createCliGroupOwner>) => createDevinRunner(binaryPath, {
+  ...io, spawn: io.spawn ?? spawnCli, fs: liveAcpBinaryFs(),
+  signalGroup: (pid, signal) => signalAcpGroup(pid, signal) === "sent", ...(groups === undefined ? {} : { groups }),
+});
+
 type DevinProviderDeps = Partial<AcpPrepareTest<DevinPrepared, DevinLegError>> & {
   readonly io?: DevinServerIo;
   readonly now?: () => number;
@@ -735,8 +741,7 @@ const prepareLiveDevin = async (provider: Config["providers"]["devin"], sweep: (
   if (!state.ok) return err("controls_unavailable");
   return ok({ stateDir: state.value, processIdentity: acpProcessIdentity,
     workspaceOptions: { sweep, sweepBudgetMs: Math.floor(provider.startTimeoutMs / 3), processes: acpSweepProcesses },
-    runner: createDevinRunner(provider.binaryPath, { env, home, spawn, fs: liveAcpBinaryFs(), groups,
-      signalGroup: (pid, signal) => signalAcpGroup(pid, signal) === "sent" }),
+    runner: liveDevinRunner(provider.binaryPath, { env, home, spawn }, groups),
   });
 };
 

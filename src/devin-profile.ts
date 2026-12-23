@@ -1,6 +1,7 @@
 import type { AcpConversationPolicy } from "./acp-conversation.js";
 import { blocksOf } from "./acp-history.js";
 import { ACP_FIXED_LIMITS } from "./acp-limits.js";
+import { DEVIN_MAX_MESSAGE_CALLS } from "./devin-contract.js";
 import type { AcpProfile, AcpProfileFault } from "./acp-profile.js";
 import { isToolName, toolCallId } from "./acp-rpc.js";
 import { DEVIN_START_MODE } from "./devin-contract.js";
@@ -12,7 +13,6 @@ import { err, ok } from "./result.js";
 
 export type DevinProfileError = ReturnType<typeof devinPeerError>["code"] | "refusal";
 type Policy = AcpConversationPolicy<undefined, keyof typeof DEVIN_ERRORS>;
-const maxTurnCalls = 256;
 const wrapperName = "mcp_call_tool";
 const inferenceName = (call: ObjectValue | undefined): unknown =>
   ownValue(object(call?._meta), "cognition.ai/inferenceToolName");
@@ -34,7 +34,7 @@ const admitPermission: Policy["admitPermission"] = ({ tool, callId, tools, windo
   if (turn === undefined || callId === undefined || !admits(tool, callId, tools ?? windowTools)
     || (reportedTool !== undefined && reportedTool !== tool)) return false;
   const granted = permissions.get(turn) ?? new Map<string, PermissionGrant>();
-  if (granted.has(callId) || granted.size >= maxTurnCalls) return false;
+  if (granted.has(callId) || granted.size >= DEVIN_MAX_MESSAGE_CALLS) return false;
   if (windowTools !== undefined) {
     let remaining = held.filter(call => call.name === tool).length;
     for (const grant of granted.values()) if (grant.tool === tool && grant.round === round) remaining--;
@@ -125,7 +125,7 @@ const classifyEnd: AcpConversationPolicy<undefined, DevinProfileError>["classify
 };
 
 const conversation = {
-  maxTurnCalls,
+  maxTurnCalls: DEVIN_MAX_MESSAGE_CALLS,
   freeCalls: { identify: freeCall, max: 1_024 },
   countsAsReportedCall: (_name, free) => !free,
   finalStatus,

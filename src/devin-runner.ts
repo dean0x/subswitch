@@ -58,6 +58,11 @@ export interface DevinRunner {
     Promise<Result<DevinProcess, DevinStartFault>>;
 }
 
+export interface DevinCommandDeps {
+  readonly stateDir: string;
+  readonly runner: (binaryPath: string | undefined) => DevinRunner;
+}
+
 const trustOptions = { allowHomebrewCaskroom: "devin-cli" };
 const nativeHeader = { headerBytes: 4, magicNumbers: [
   0xfeedface, 0xcefaedfe, 0xfeedfacf, 0xcffaedfe, 0xcafebabe, 0xbebafeca, 0xcafebabf, 0xbfbafeca, 0x7f454c46,

@@ -7,6 +7,7 @@ import {
 import { readBoundedRegularFile } from "./bounded-file.js";
 import { DEVIN_CONFIG_PATH } from "./devin-contract.js";
 import type { DevinCommandFolders } from "./devin-runner.js";
+import { ensureStateDir } from "./routing/state-dir.js";
 import { object } from "./plain-object.js";
 import { err, ok, type Result } from "./result.js";
 import { isPrivateFolder } from "./routing/state-dir.js";
@@ -146,6 +147,9 @@ Promise<Result<DevinWorkspaces, DevinWorkspaceFault>> => {
 export const withDevinCommandFolders = async <T, E>(
   stateDir: string, run: (folders: DevinCommandFolders) => Promise<Result<T, E>>,
 ): Promise<Result<T, DevinWorkspaceFault | E>> => {
+  const checked = checkDevinState(stateDir);
+  if (!checked.ok) return checked;
+  if (!(await ensureStateDir(stateDir)).ok) return unsafe;
   const prepared = await prepare(stateDir, "commands");
   if (!prepared.ok) return prepared;
   const { create, remove } = prepared.value;

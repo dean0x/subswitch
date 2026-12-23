@@ -1,3 +1,5 @@
+import { runDevinLogin } from "./devin-login.js";
+import type { DevinCommandDeps } from "./devin-runner.js";
 import { runAgyLogin } from "./agy-login.js";
 import type { AgyRunner } from "./agy-runner.js";
 import { apiKeyEnvPresence, isApiKeyFormat, type ApiKeySpec } from "./api-key-reader.js";
@@ -17,6 +19,7 @@ export interface LoginDeps extends LoginConfigDeps {
   readonly store: (key: string, spec: ApiKeySpec) => Promise<Result<void, KeychainWriteError>>;
   readonly readBack: (spec: ApiKeySpec) => Promise<string | undefined>;
   readonly checkAgyVersion: (binaryPath: string | undefined) => ReturnType<AgyRunner["checkVersion"]>;
+  readonly devin?: DevinCommandDeps;
   readonly write: (line: string) => void;
 }
 
@@ -100,6 +103,7 @@ const runZaiLogin = async (flags: ReadonlySet<string>, deps: LoginDeps): Promise
 const LOGIN_PROVIDERS = [
   { name: "zai", flags: [ACCEPT_TERMS], run: runZaiLogin },
   { name: "agy", flags: [ACCEPT_TERMS], run: runAgyLogin },
+  { name: "devin", flags: [ACCEPT_TERMS], run: runDevinLogin },
 ] as const satisfies readonly LoginProvider[];
 
 export const loginUsage = (table: readonly LoginProvider[] = LOGIN_PROVIDERS): readonly string[] =>
