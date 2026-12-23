@@ -218,7 +218,6 @@ describe("reviewed target capability preflight", () => {
         readFile: () =>
           JSON.stringify({
             configVersion: 2,
-            codexIngress: { enabled: true },
             accessProfiles: {
               primarySubscription, api,
               claude: primary === "claude" ? profile : {
@@ -228,7 +227,7 @@ describe("reviewed target capability preflight", () => {
             },
             routes: {
               work: {
-                clients: ["codex"],
+                clients: ["claude-code"],
                 primary:
                   primary === "claude"
                     ? {
@@ -285,14 +284,14 @@ describe("reviewed target capability preflight", () => {
     };
     const body = {
       model: "work",
-      input: "read",
+      max_tokens: 128,
+      messages: [{ role: "user", content: "read" }],
       stream: true,
-      tool_choice: "required",
+      tool_choice: { type: "any" },
       tools: [
         {
-          type: "function",
           name: "read",
-          parameters: { type: "object", properties: {} },
+          input_schema: { type: "object", properties: {} },
         },
       ],
     };
@@ -305,7 +304,7 @@ describe("reviewed target capability preflight", () => {
       await assert.rejects(async () => {
         for await (const _ of primary.events(
           body,
-          "codex",
+          "claude-code",
           "work",
           new AbortController().signal,
         )) {
@@ -316,15 +315,11 @@ describe("reviewed target capability preflight", () => {
         for await (const _ of primary.events(
           {
             ...body,
-            input: [
-              {
-                type: "function_call_output",
-                call_id: "orphan",
-                output: "invalid history",
-              },
-            ],
+            messages: [{ role: "user", content: [
+              { type: "tool_result", tool_use_id: "orphan", content: "invalid history" },
+            ] }],
           },
-          "codex",
+          "claude-code",
           "work",
           new AbortController().signal,
         )) {
@@ -342,18 +337,18 @@ describe("reviewed target capability preflight", () => {
       noopLogger,
       systemClock,
       fetcher);
-    const action = fallback.actions.create("codex", "synthetic-thread");
+    const action = fallback.actions.create("claude-code", "synthetic-thread");
     try {
       const events: Item[] = [];
       for await (const event of fallback.events(
         body,
-        "codex",
+        "claude-code",
         "work",
         new AbortController().signal,
-        fallback.actions.context(action.id, "codex"),
+        fallback.actions.context(action.id, "claude-code"),
       ))
         events.push(event);
-      assert.equal(events.at(-1)?.["type"], "response.completed");
+      assert.equal(events.at(-1)?.["type"], "message_stop");
       assert.equal(calls.length, 2);
       assert.deepEqual(calls, ["synthetic-code", "synthetic-api"]);
     } finally {
@@ -700,11 +695,10 @@ describe("reviewed source transport classification", () => {
         readFile: () =>
           JSON.stringify({
             configVersion: 2,
-            codexIngress: { enabled: true },
             accessProfiles: { primarySubscription, api },
             routes: {
               work: {
-                clients: ["codex"],
+                clients: ["claude-code"],
                 primary: { profile: "primarySubscription", model: "gpt-6-sol", effort: "high" },
                 fallbacks: [
                   { profile: "api", model: "gpt-6-sol", effort: "high" },
@@ -745,15 +739,15 @@ describe("reviewed source transport classification", () => {
         noopLogger,
         systemClock,
         fetcher);
-      const action = routing.actions.create("codex", "synthetic-thread");
+      const action = routing.actions.create("claude-code", "synthetic-thread");
       const events: Item[] = [];
       const run = async () => {
         for await (const event of routing.events(
-          { model: "work", input: "hello", stream: true },
-          "codex",
+          { model: "work", max_tokens: 128, messages: [{ role: "user", content: "hello" }], stream: true },
+          "claude-code",
           "work",
           new AbortController().signal,
-          routing.actions.context(action.id, "codex"),
+          routing.actions.context(action.id, "claude-code"),
         ))
           events.push(event);
       };
@@ -761,7 +755,7 @@ describe("reviewed source transport classification", () => {
         if (allowTransport && !commitFirst) {
           await run();
           assert.equal(calls.length, 2);
-          assert.equal(events.at(-1)?.["type"], "response.completed");
+          assert.equal(events.at(-1)?.["type"], "message_stop");
         } else {
           await assert.rejects(
             run(),

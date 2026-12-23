@@ -1032,6 +1032,15 @@ describe("quota recovery and action affinity (synthetic)", () => {
     assert.deepEqual(delta, { type: "text_delta", text: "fallback-A-completed" });
     router.close();
   });
+  it("requires action identity before a route with fallback can start", async t => {
+    const fetchImpl = t.mock.fn<typeof fetch>(() => assert.fail("unexpected dispatch"));
+    const router = new SharedRouting(full(), noopLogger, undefined, fetchImpl);
+    t.after(() => router.close());
+    await assert.rejects(collect(router.events(messagesBody, "claude-code", "work", new AbortController().signal)),
+      { code: "action_identity_required", status: 409 });
+    assert.equal(fetchImpl.mock.callCount(), 0);
+  });
+
   it("requires action identity, while warmup consumes no credential or quota", async () => {
     let calls = 0;
     const router = new SharedRouting(

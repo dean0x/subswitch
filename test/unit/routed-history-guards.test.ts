@@ -161,20 +161,31 @@ for (const effort of ["low", "medium", "high", "xhigh", "max"]) {
   });
 
   // src/routing/request-adapter.ts:190 sets the route effort in Responses reasoning.
-  it(`sends Codex route effort ${effort} and preserves caller instructions, tools, and history`, () => {
+  it(`sends Codex route effort ${effort} and translates Messages instructions, tools, and history`, () => {
     const body = {
       model: "work",
-      instructions: "Caller instruction",
-      input: [userTurn("Caller history"), toolCall(), toolResult()],
-      tools: [functionTool("read")],
-      reasoning: { effort: "none" },
+      max_tokens: 256,
+      system: "Caller instruction",
+      messages: [userTurn("Caller history"), { role: "assistant", content: [
+        { type: "tool_use", id: "call", name: "read", input: {} },
+      ] }, { role: "user", content: [{ type: "tool_result", tool_use_id: "call", content: "done" }] }],
+      tools: [{ name: "read", input_schema: { type: "object", properties: {} } }],
     };
     const before = structuredClone(body);
-    const { outbound } = adaptRequest(nativeRequest(body, "responses", effort));
+    const request = nativeRequest(body, "messages", effort);
+    request.stage.put("snapshot", "reasoning:owner:conversation:call", { request: {}, input: [] });
+    const { outbound } = adaptRequest({ ...request, protocol: "responses",
+      profile: destinations.responses.profile, target: { ...request.target, model: destinations.responses.model } });
     assert.deepEqual(outbound["reasoning"], { effort });
-    assert.deepEqual(outbound["instructions"], before.instructions);
-    assert.deepEqual(outbound["tools"], before.tools);
-    assert.deepEqual(outbound["input"], before.input);
+    assert.deepEqual(outbound["instructions"], before.system);
+    assert.deepEqual(outbound["tools"], [{
+      type: "function", name: "read", description: "", parameters: before.tools[0]?.input_schema, strict: false,
+    }]);
+    assert.deepEqual(outbound["input"], [
+      { type: "message", role: "user", content: [{ type: "input_text", text: "Caller history" }] },
+      { type: "function_call", call_id: "call", name: "read", arguments: "{}" },
+      { type: "function_call_output", call_id: "call", output: "done" },
+    ]);
     assert.deepEqual(body, before);
   });
 }

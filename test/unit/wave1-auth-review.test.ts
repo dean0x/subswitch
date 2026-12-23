@@ -620,7 +620,7 @@ describe("own configuration declaration lookup", () => {
     credential: nativeCredential("codex", "synthetic-key"),
   };
   const policy = (id: string, model = "gpt-6-sol"): RoutePolicy => ({
-    clients: ["codex"],
+    clients: ["claude-code"],
     primary: { profile: id, model, effort: "high" },
     fallbacks: [],
     transientTriggers: [],
