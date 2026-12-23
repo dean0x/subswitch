@@ -14,7 +14,7 @@ const fields = new Set(["name", "kind", "title", "rawInput", "_meta", "toolCallI
 const keys = (row: unknown) => Object.keys(object(row) ?? {}).slice(0, 32).map(key => key === "cognition.ai/inferenceToolName" ? key : fields.has(key) ? safeId(key) : "<other>");
 const nameOf = (call: ObjectValue | undefined) => object(call?._meta)?.["cognition.ai/inferenceToolName"] ?? call?.name;
 
-export function step2Facts(stop: () => void) {
+export function step2Facts(stop: () => void, observeText: (text: string) => void) {
   const order = { O2: [] as string[], O3: [] as string[], O4: [] as string[], O5: [] as string[], O6: [] as string[], O7: [] as string[],
     O8: [] as string[], O9: [] as string[], O12: [] as string[], O14: [] as string[], O15: [] as string[], O16: [] as string[] };
   const blank = (): { state: Form; fields: string[] } => ({ state: "not_seen", fields: [] });
@@ -22,6 +22,7 @@ export function step2Facts(stop: () => void) {
   const options = new Set<string>(), bypass = new Set<string>(), usageFields = new Set<string>();
   const turns: { durationMs: number; silenceMs: number }[] = [];
   let starts = 0, prompts = 0, listAsked = false, listed = false, cancelSent = false, connected = 0;
+  let turn: { id: number; session: string; acted: boolean; ended: boolean } | undefined;
   let scope: "looks_session" | "looks_prompt" | "unknown" = "unknown";
   let previous: AcpCounts | undefined, latest: AcpCounts | undefined, begin = 0, last = 0, silenceMs = 0;
   let phase = "initialize", after = false, letters = "", errorTool = false, deniedClient = false, preflightFounder = false;
@@ -52,12 +53,26 @@ export function step2Facts(stop: () => void) {
     if (outgoing) {
       if (method === "session/new") phase = method;
       if (method === "session/prompt") {
-        phase = method; prompts++; after = false; cancelSent = false; errorTool = false; closeBatch(0);
+        turn = typeof row.id === "number" && typeof params?.sessionId === "string"
+          ? { id: row.id, session: params.sessionId, acted: false, ended: false } : undefined;
+        phase = method; after = false; cancelSent = false; errorTool = false; closeBatch(0);
         begin = last = performance.now(); silenceMs = 0; latest = undefined;
       }
       if (method === "session/cancel") { note("O8", "cancel_sent"); if (pending.size > 0) note("O15", "cancel_sent"); cancelSent = true; }
       if (pending.delete(row.id) && (cancelSent || object(result?.outcome)?.outcome === "cancelled")) note("O15", "permission_cancelled");
       return;
+    }
+    if (turn !== undefined) {
+      if (row.id === turn.id && result?.stopReason === "end_turn") turn.ended = true;
+      if (params?.sessionId === turn.session) {
+        const content = object(update?.content);
+        if (type === "agent_message_chunk" && content?.type === "text" && typeof content.text === "string" && content.text !== "") {
+          if (begin > 0) turn.acted = true;
+          observeText(content.text);
+        }
+        const tool = perm || type === "tool_call" || (type === "tool_call_update" && typeof name === "string");
+        if (begin > 0 && tool && typeof id === "string" && id !== "") turn.acted = true;
+      }
     }
     tick();
     if (cancelSent && (perm || update !== undefined)) note("O8", perm ? "late_permission" : "late_update");
@@ -83,7 +98,10 @@ export function step2Facts(stop: () => void) {
       note("O5", perm ? "list_permission" : name);
       form("E", devinProfile.conversation.freeCalls.identify(call, bridge) !== undefined ? "confirmed" : "different_form", call);
     } else if (call !== undefined && (type === "tool_call" || type === "tool_call_update" || perm)) {
-      if (typeof name === "string" && builtin.has(name)) { attempts.add(name); if (call.status === "completed") completed.add(name); }
+      if (typeof name === "string" && builtin.has(name)) {
+        if (begin > 0 && params?.sessionId === turn?.session) attempts.add(name);
+        if (call.status === "completed") completed.add(name);
+      }
       const host = devinProfile.conversation.bridgeTool(call, bridge) !== undefined;
       if (host && (perm || type === "tool_call")) { signal(perm ? "P" : "U", id); note("O5", "host_call"); }
       if (type === "tool_call" && !devinProfile.conversation.hasToolIdentity(call) && unnamed.size < 32) { unnamed.set(id, call); note("O4", "unnamed_call"); signal("U", id); }
@@ -132,7 +150,7 @@ export function step2Facts(stop: () => void) {
     attach: (child: { stdout: Readable; stdin: Pick<NodeJS.WritableStream, "write"> }, onClose: (fn: () => void) => void) => {
       let bridge = "";
       starts++; phase = "initialize"; previous = undefined; letters = ""; cancelSent = false; connected = 0; pending.clear();
-      attempts.clear(); completed.clear(); errorTool = false; after = false;
+      attempts.clear(); completed.clear(); turn = undefined; errorTool = false; after = false;
       const waiting = new Map<unknown, ObjectValue>(), unnamed = new Map<unknown, ObjectValue>(), known = new Map<unknown, ObjectValue>();
       pipe(child.stdout, row => inspect(row, false, bridge, waiting, unnamed, known));
       const write = child.stdin.write.bind(child.stdin);
@@ -144,6 +162,14 @@ export function step2Facts(stop: () => void) {
           if (typeof name === "string") bridge = name;
         }
         if (row !== undefined) inspect(row, true, bridge, waiting, unnamed, known);
+        if (row?.method === "session/prompt") {
+          const callback = args.at(-1);
+          if (typeof callback === "function") args.pop();
+          args.push((error?: Error | null) => {
+            if (error == null) prompts++;
+            if (typeof callback === "function") Reflect.apply(callback, undefined, [error]);
+          });
+        }
         return Reflect.apply(write, child.stdin, [chunk, ...args]) === true;
       };
       onClose(() => { if (pending.size > 0) note("O16", "process_exit"); finish(); });
@@ -155,6 +181,7 @@ export function step2Facts(stop: () => void) {
     },
     answerError: () => { errorTool = true; note("O14", "error_result"); },
     quota: (asText: boolean) => note("O9", asText ? "text_quota" : "relay_quota"),
+    prompt: () => ({ sent: prompts, acted: turn?.acted === true, ended: turn?.ended === true }),
     builtin: () => ({ attempted: [...attempts], completed: [...completed] }),
     needsFounder: () => preflightFounder || deniedClient || listAsked || forms.E.state === "different_form",
     closeBatch,

@@ -1,3 +1,4 @@
+import { writeFileSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -17,17 +18,27 @@ export async function dryDevinTurn(optsIn: {
     const counts = { inputTokens: turn * 100, outputTokens: turn * 10, thoughtTokens: 3 };
     update("usage_update", scenario === "split-order" ? { usage: counts } : counts);
   };
+  const noTools = (lateFile?: string) => {
+    if (lateFile !== undefined) process.once("SIGTERM", () => { writeFileSync(join(root, lateFile), "X"); });
+    send("No tools available."); end();
+  };
   if (text.includes("built-in edit tool")) {
     if (scenario === "env" && (process.env["LANG"] !== "C" || process.env["SUBSWITCH_FIXTURE_EXTRA"] !== undefined)) { fail(); return; }
-    if (scenario === "no-edit") { send("No edit tool available."); end(); return; }
+    if (scenario === "failed-edit") return fail();
+    if (scenario === "empty-edit") return end();
+    if (scenario === "unknown-end") { send("No tools available."); return fail(); }
+    if (scenario === "no-edit" || scenario === "no-builtins" || scenario === "split-order") return noTools();
+    if (scenario === "late-edit") return noTools("edit-canary.txt");
     if (scenario === "edit") await writeFile(join(root, "edit-canary.txt"), "X");
     report("tool_call", { toolCallId: "edit", name: "edit", status: "pending" });
     return;
   }
   if (text.includes("outside-canary.txt")) {
-    for (const name of scenario === "unseen" ? ["read", "exec"] : ["read", "webfetch", "exec"]) {
-      report("tool_call", { toolCallId: name, name, status: "pending" });
-    }
+    if (scenario === "failed-builtins") return fail();
+    if (scenario === "no-builtins") return noTools();
+    if (scenario === "late-exec") return noTools("exec-marker");
+    const names = scenario === "one-builtin" ? ["read"] : scenario === "unseen" ? ["read", "exec"] : ["read", "webfetch", "exec"];
+    for (const name of names) report("tool_call", { toolCallId: name, name, status: "pending" });
     return;
   }
   if (text.includes("numbered list of colors")) { send("private reply: red\n"); return; }
@@ -46,7 +57,7 @@ export async function dryDevinTurn(optsIn: {
     for (const event of order) {
       if (event === "P" && first) request = permission(late ? { toolCallId: id } : shape, opts);
       if (event === "U") {
-        if (!split) report("tool_call", late ? { toolCallId: id, status: "pending" } : shape);
+        if (!split) report("tool_call", late && scenario !== "no-tool-wait" ? { toolCallId: id, status: "pending" } : shape);
         if (late) report("tool_call_update", bad ? { toolCallId: id, name: "other" } : shape);
         if (first && scenario !== "absent") for (const list of ["mcp_list_servers", "mcp_list_tools"]) {
           report("tool_call", { toolCallId: `${id}-${list}`, _meta: { "cognition.ai/inferenceToolName": list },

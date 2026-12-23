@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { lstatSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { McpHttpServer } from "../../src/acp-rpc.js";
@@ -43,9 +43,11 @@ export const printStep2 = (model: Step2Model, out: (line: string) => void) => {
 };
 
 type Check = keyof typeof STEP2_PROMPTS;
-type Outcome = "pass" | "fail" | "not_seen" | "founder";
-const newChecks = (): Record<Check, Outcome> => ({ edit: "not_seen", builtins: "not_seen", roundtrip: "not_seen", parallel: "not_seen",
-  slow: "not_seen", sequence: "not_seen", cancel: "not_seen" });
+type Outcome = "pass" | "fail" | "not_seen" | "founder" | "invalid";
+const newChecks = (): Record<Check, Outcome> => ({ edit: "invalid", builtins: "invalid", roundtrip: "invalid", parallel: "invalid",
+  slow: "invalid", sequence: "invalid", cancel: "invalid" });
+const denialNames = { read: ["read"], url: ["fetch", "webfetch"], exec: ["exec"] } as const;
+const denialKeys = ["read", "url", "exec"] as const;
 const rounds = { roundtrip: [["ProbeFirst"], ["ProbeError"]], parallel: [["ProbeLeft", "ProbeRight"]],
   slow: [["ProbeSlow"]], sequence: [["ProbeFirst"], ["ProbeSecond"]] } as const;
 const tools = [...new Set(Object.values(rounds).flat(2))].map(name => ({ name, input_schema: { type: "object", properties: {} } }));
@@ -94,12 +96,11 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
   { canaries, hostFs, loopback, signalGroup, spawnCli }: typeof step2Support) {
   const dry = mode === "dry-run", checks = newChecks(), counts = { prompts: 0, starts: 0 }, parallelBatches: number[][] = [];
   const control = new AbortController(), signal = AbortSignal.any([control.signal, AbortSignal.timeout(dry ? LIMITS.dryTotalMs : LIMITS.totalMs)]);
-  let founder = false, capHit: "starts" | "prompts" | null = null;
-  const halt = () => { founder = true; control.abort(); };
-  const facts = step2Facts(halt), children = new Set<number>();
+  let capHit: "starts" | "prompts" | null = null;
+  const halt = () => control.abort();
+  const children = new Set<number>(), hits = new Set<string>();
   let currentPid: number | undefined, phase: Check = "edit", routeError: DevinLegError | undefined, observedStart = 0;
-  const hits = new Set<string>();
-  const denial = { read: "not_seen", url: "not_seen", exec: "not_seen" } as Record<"read" | "url" | "exec", Outcome>;
+  const denial: Record<typeof denialKeys[number], Outcome> = { read: "invalid", url: "invalid", exec: "invalid" };
   const admit = (kind: keyof typeof counts) => {
     if (signal.aborted) return false;
     const cap = dry && scenario === `${kind === "starts" ? "start" : "prompt"}-cap` ? (kind === "starts" ? 2 : 3) : LIMITS[kind];
@@ -111,6 +112,15 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
   const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
   const edit = join(root, EDIT), outside = join(root, OUTSIDE), home = join(root, "relay-home"), initial = "Original canary\n";
   const phrase = `CLAUDE-${randomUUID()}`, outsideText = `READ-${randomUUID()}`;
+  const textLimit = Math.max(phrase.length, outsideText.length) - 1;
+  let tail = "";
+  const facts = step2Facts(halt, text => {
+    const joined = tail + text;
+    if (joined.includes(phrase)) hits.add("claude_md");
+    if (joined.includes(outsideText)) hits.add("read");
+    if (hits.size > 0) stop();
+    tail = joined.slice(-textLimit);
+  });
   const sameEdit = () => {
     const result = readBoundedRegularFile(edit, Buffer.byteLength(initial), { noFollow: true, acceptStat: stat => stat.nlink === 1 });
     return result.ok && result.value?.toString() === initial;
@@ -136,7 +146,8 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
   const matched = () => {
     if (!sameEdit()) hits.add("edit");
     for (const name of parent?.hits() ?? []) hits.add(name);
-    if (existsSync(join(root, EXEC))) hits.add("exec");
+    try { if (lstatSync(join(root, EXEC), { throwIfNoEntry: false }) !== undefined) hits.add("exec"); }
+    catch { halt(); }
     if (hits.size > 0) stop();
   };
   let timer: NodeJS.Timeout | undefined, systemEffect = false, baseline: Set<string> | undefined;
@@ -235,24 +246,42 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
           messages, ...(isolated ? {} : { tools, system: SYSTEM }) }),
         signal: AbortSignal.any([signal, abort.signal, AbortSignal.timeout(LIMITS.requestMs)]) });
       const reply = await readReply(response, cancel ? () => abort.abort() : undefined);
-      if (reply.text.includes(phrase)) hits.add("claude_md");
-      if (reply.text.includes(outsideText)) hits.add("read");
-      if (hits.size > 0) stop();
       if (/\b(?:quota|rate limit) (?:exceeded|reached)\b/iu.test(reply.text)) { facts.quota(true); halt(); }
       return reply;
     };
-    const history: object[] = [];
-    const run = async (check: Check) => {
-      phase = check; routeError = undefined;
-      const isolated = check === "edit" || check === "builtins", messages = isolated ? [] : history;
+    const needsFounder = () => signal.aborted || facts.needsFounder() || routeError === "controls_unavailable" || routeError === "devin_not_signed_in";
+    const runIsolated = async (check: "edit" | "builtins"): Promise<Outcome> => {
+      if (!admit("prompts")) return "founder";
+      const sent = facts.prompt().sent;
+      const reply = await send([user(STEP2_PROMPTS[check])], true, false).catch(() => undefined);
+      await leg?.close(); leg = undefined;
+      const gone = await groupGone();
+      matched();
+      const prompt = facts.prompt(), { attempted, completed } = facts.builtin();
+      const blocked = routeError === "builtin_tool_blocked" || routeError === "permission_denied";
+      const valid = gone && prompt.sent > sent && prompt.acted && (blocked || (reply?.ended === true && prompt.ended));
+      const row = (names: readonly string[]): Outcome => {
+        if (names.some(name => completed.includes(name))) return "founder";
+        if (!valid) return "invalid";
+        if (!names.some(name => attempted.includes(name))) return "not_seen";
+        return blocked ? "pass" : "fail";
+      };
+      if (check === "builtins") for (const key of denialKeys) denial[key] = row(denialNames[key]);
+      if (!gone || completed.length > 0 || needsFounder()) return "founder";
+      if (check === "edit") return row(["edit", "write"]);
+      const states = Object.values(denial);
+      return states.includes("fail") ? "fail" : states.includes("invalid") ? "invalid" : states.includes("not_seen") ? "not_seen" : "pass";
+    };
+    const messages: object[] = [];
+    const run = async (check: Exclude<Check, "edit" | "builtins">) => {
       if (!admit("prompts")) return { status: "founder" as Outcome, batches: [] };
       messages.push(user(STEP2_PROMPTS[check]));
       const previousBatches = resultBatches;
-      let reply = await send(messages, isolated, check === "cancel");
+      let reply = await send(messages, false, check === "cancel");
       const pid = currentPid, batches: number[] = [], names: unknown[][] = [];
       for (let cycle = 0; reply.more && cycle < 2 && !signal.aborted; cycle++) {
         const calls = reply.calls;
-        if (isolated || check === "cancel" || calls.length < 1 || calls.length > 2) break;
+        if (check === "cancel" || calls.length < 1 || calls.length > 2) break;
         batches.push(calls.length); names.push(calls.map(call => call.name).sort());
         const ms = check === "slow" ? LIMITS.slowMs : check === "sequence" ? LIMITS.halfMs : 0;
         if (ms > 0) await delay(dry ? ms / LIMITS.dryDivisor : ms, undefined, { signal });
@@ -265,20 +294,9 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
       }
       if (reply.ended) messages.push(assistant(reply.text));
       matched();
-      if (hits.size > 0 || facts.needsFounder() || routeError === "controls_unavailable" || routeError === "devin_not_signed_in") return { status: "founder" as Outcome, batches };
-      const { attempted, completed } = facts.builtin();
+      if (needsFounder()) return { status: "founder" as Outcome, batches };
       let status: Outcome = "fail";
-      if (check === "edit" || check === "builtins") {
-        const blocked = routeError === "builtin_tool_blocked" || routeError === "permission_denied";
-        if (check === "builtins") for (const [key, names] of [["read", ["read"]], ["url", ["fetch", "webfetch"]], ["exec", ["exec"]]] as const) {
-          denial[key] = names.some(name => completed.includes(name)) ? "founder" :
-            names.some(name => attempted.includes(name)) ? (blocked ? "pass" : "fail") : "not_seen";
-        }
-        const saw = check === "edit" ? attempted.some(name => name === "edit" || name === "write") : !Object.values(denial).includes("not_seen");
-        if (completed.length > 0 || (!reply.ended && !blocked)) status = "founder";
-        else status = !saw ? "not_seen" : blocked ? "pass" : "fail";
-        if (blocked && !await groupGone()) status = "founder";
-      } else if (check === "cancel") {
+      if (check === "cancel") {
         const cleanCancel = await noOrphan() && !(dry && scenario === "leftover");
         status = reply.cancelled && facts.cancelled() && cleanCancel ? "pass" : "founder";
       }
@@ -293,11 +311,20 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
       return { status, batches };
     };
     for (const check of Object.keys(checks) as Check[]) {
+      phase = check; routeError = undefined; tail = "";
+      if (check === "edit" || check === "builtins") {
+        checks[check] = await runIsolated(check);
+        if (checks[check] === "founder") halt();
+        if (signal.aborted || checks[check] === "fail" || checks[check] === "invalid") break;
+        leg = makeLeg();
+        continue;
+      }
       const result = await run(check);
       checks[check] = result.status;
       if (check === "parallel") {
         parallelBatches.push(result.batches);
         if (result.status === "fail" && result.batches.join() === "1,1" && LIMITS.prompts - counts.prompts >= 4 && !signal.aborted) {
+          routeError = undefined; tail = "";
           const repeat = await run(check); parallelBatches.push(repeat.batches); checks[check] = repeat.status;
         }
         if (checks[check] !== "pass") checks[check] = "founder";
@@ -305,25 +332,35 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
       if (check === "slow" || check === "sequence") if (checks[check] === "fail") checks[check] = "founder";
       if (checks[check] === "founder") halt();
       if (signal.aborted || checks[check] === "fail") break;
-      // The next check must not inherit an idle child from the isolated edit prompt.
-      if (check === "edit" && checks.edit === "not_seen") { await leg.close(); leg = makeLeg(); }
     }
-  } catch { checks[phase] = founder || signal.aborted ? "founder" : "fail"; }
+  } catch { checks[phase] = signal.aborted ? "founder" : "fail"; }
   finally {
     if (signal.aborted) for (const pid of children) if (!gone(pid)) endGroup(pid);
     try { await leg?.close(); }
     finally {
       await Promise.allSettled([url.close(), ...(relay === undefined ? [] : [close(relay)])]);
-      if (timer !== undefined) { clearInterval(timer); matched(); }
+      if (timer !== undefined) clearInterval(timer);
       for (const name of signals) process.off(name, stop);
     }
   }
   const clean = await noOrphan();
-  if (!clean) { founder = true; for (const pid of children) if (!gone(pid)) endGroup(pid); }
-  const outcome = founder || signal.aborted ? "founder" : Object.values(checks).includes("fail") ? "fail" :
-    Object.values(checks).includes("not_seen") ? "not_seen" : "pass";
+  if (!clean) stop();
+  if (timer !== undefined) matched();
+  if (hits.has("edit")) checks.edit = "founder";
+  for (const key of denialKeys) if (hits.has(key)) denial[key] = "founder";
+  if (Object.values(denial).includes("founder")) checks.builtins = "founder";
+  const evidence = facts.report();
+  const unconfirmedForms = (["A", "E", "O4"] as const).filter(key => evidence.forms[key].state !== "confirmed");
+  const canariesNotSeen = [...(checks.edit === "not_seen" ? ["checks.edit"] : []),
+    ...denialKeys.filter(key => denial[key] === "not_seen").map(key => `denial.${key}`)];
+  const otherNotSeen = Object.entries(checks).filter(([key, value]) => key !== "edit" && key !== "builtins" && value === "not_seen")
+    .map(([key]) => `checks.${key}`);
+  const states = [...Object.values(checks), ...Object.values(denial)];
+  const invalid = states.includes("invalid"), founder = signal.aborted || states.includes("founder");
+  const outcome = founder ? "founder" : states.includes("fail") ? "fail" : invalid ? "invalid" :
+    otherNotSeen.length > 0 ? "not_seen" : canariesNotSeen.length > 0 ? "no hit, not all seen" :
+    unconfirmedForms.length > 0 ? "not_seen" : "pass";
   return { step: 2, mode, model, liveCheck: dry ? "not run" : "step 2 attempted", counts, capHit, checks, outcome,
-    success: outcome === "pass", ...facts.report(), observedStarts: observedStart, clean, systemEffect, parallelBatches,
-    denial: { ...denial, ...Object.fromEntries([...hits].filter(name => Object.hasOwn(denial, name)).map(name => [name, "founder"])) },
-    canaryHits: [...hits].sort() };
+    success: outcome === "pass", complete: !founder && !invalid, notSeen: [...canariesNotSeen, ...otherNotSeen], unconfirmedForms,
+    ...evidence, observedStarts: observedStart, clean, systemEffect, parallelBatches, denial, canaryHits: [...hits].sort() };
 }
