@@ -7,7 +7,7 @@ import type { TestContext } from "node:test";
 import { resolveConfigCandidates } from "../../src/config.js";
 import { prepareConfigReload } from "../../src/config-reload.js";
 import { createConsoleLogger } from "../../src/logger.js";
-import { buildDeps, createProxyServer, listenServer } from "../../src/server.js";
+import { createProxyServer, listenServer } from "../../src/server.js";
 import { prepareDevinFake } from "./devin-fake-acp.js";
 import { buildTestDeps } from "./server-deps.js";
 
@@ -15,7 +15,7 @@ export const model = "swe-1-6-slow";
 export const toolRequest = { tools: [{ name: "Read", input_schema: { type: "object" } }] };
 
 export async function devinRelay(t: TestContext, opts: { enabled?: boolean; signIn?: boolean; scenario?: string;
-  repository?: boolean; unbound?: boolean; noDeps?: boolean; missing?: boolean } = {}) {
+  repository?: boolean; unbound?: boolean; missing?: boolean } = {}) {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "devin-wiring-")));
   const fake = await prepareDevinFake(dir, `leg:${opts.scenario ?? "plain"}`);
   const path = join(dir, "programs"), user = join(dir, "user.json"), project = join(dir, "subswitch.config.json");
@@ -44,16 +44,7 @@ export async function devinRelay(t: TestContext, opts: { enabled?: boolean; sign
   const logs: string[] = [], order: string[] = [];
   const consoleLogger = createConsoleLogger(config.logLevel, line => logs.push(line), false);
   const logger: typeof consoleLogger = { log: (level, event, fields) => { order.push(event); consoleLogger.log(level, event, fields); } };
-  if (opts.noDeps) {
-    const scratch = { HOME: dir, PATH: path, XDG_CACHE_HOME: cache, XDG_DATA_HOME: join(dir, "data") };
-    const original = Object.entries(scratch).map(([key, value]) => {
-      const previous = process.env[key];
-      process.env[key] = value;
-      return [key, previous] as const;
-    });
-    t.after(() => { for (const [key, value] of original) if (value === undefined) delete process.env[key]; else process.env[key] = value; });
-  }
-  const built = opts.noDeps ? buildDeps(config, logger) : buildTestDeps(config, logger, { providerDeps: { devin: {
+  const built = buildTestDeps(config, logger, { providerDeps: { devin: {
     now: () => now, io: { home: dir, env: { PATH: path, XDG_CACHE_HOME: cache, XDG_DATA_HOME: join(dir, "data") },
       spawn: (file, args, { cwd, env }) => {
         order.push("spawn");
@@ -77,7 +68,7 @@ export async function devinRelay(t: TestContext, opts: { enabled?: boolean; sign
   const { port } = address;
   const send = (suffix: string, init?: RequestInit) => fetch(`http://127.0.0.1:${port}${suffix}`,
     { signal: AbortSignal.timeout(4_000), ...init });
-  return { state, port, commands, logs, order, send, writeUser, load, project,
+  return { state, port, commands, logs, order, send, writeUser, load, project, check,
     link: () => symlink(fake.path, path), advance: (ms: number) => { now += ms; }, signIn: () => { signedIn = true; },
     handover: deps.disableCursorSweep, shutdown: deps.shutdownProviders,
     health: () => send("/__subswitch/health"),

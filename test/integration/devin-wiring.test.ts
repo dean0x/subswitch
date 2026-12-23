@@ -95,9 +95,18 @@ it("TP-155, TP-159, TP-160: reload rejects project opt-in and applies terms and 
   assert.equal(f.order.filter(event => event === "devin_terms_notice_missing").length, 2);
 });
 
+it("keeps a newly added Devin binary path out of the effective config until restart", async t => {
+  const f = await devinRelay(t);
+  assert.equal((await f.post()).status, 200);
+  await f.writeUser({ enabled: true, binaryPath: join(f.state, "missing") });
+  f.advance(1000);
+  const { devin } = f.check().config.providers;
+  assert.ok(f.order.includes("config_restart_required"));
+  assert.equal(devin.binaryPath, undefined);
+});
+
 for (const [options, code] of [
   [{ repository: true }, "state_in_repository"], [{ unbound: true }, "controls_unavailable"],
-  [{ noDeps: true }, "controls_unavailable"],
 ] as const) {
   it(`TP-114: refuses an unsafe state or absent test dependency: ${Object.keys(options)[0]}`, async t => {
     const f = await devinRelay(t, options);

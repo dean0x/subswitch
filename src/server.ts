@@ -125,7 +125,6 @@ import { object as routingObject } from "./plain-object.js";
 interface ServerStaticDeps {
   readonly agyMcp?: AgyMcp;
   readonly devinMcp?: ReturnType<typeof createDevinBridge>;
-  readonly isStopping?: () => boolean;
   readonly sharedRouting?: SharedRouting;
   readonly logger: Logger;
   readonly keyEnvs: KeyProviderTable<Readonly<NodeJS.ProcessEnv>>;
@@ -729,8 +728,6 @@ type DevinProviderDeps = Partial<AcpPrepareTest<DevinPrepared, DevinLegError>> &
 
 const prepareLiveDevin = async (provider: Config["providers"]["devin"], sweep: () => boolean,
   groups: ReturnType<typeof createCliGroupOwner>, io?: DevinServerIo): Promise<Result<DevinPrepared, DevinLegError>> => {
-  // A Node test must inject a runner or a spawn function before any local access.
-  if (io === undefined && process.env["NODE_TEST_CONTEXT"] !== undefined) return err("controls_unavailable");
   const { env, home, spawn } = io ?? { env: process.env, home: homedir(), spawn: spawnCli };
   const checked = checkDevinState(subswitchStatePath(env, home));
   if (!checked.ok) return err(checked.error.code);
@@ -1184,6 +1181,7 @@ type StartedSettings = { readonly cursor: CursorRestartSettings | undefined; rea
 function effectiveConfig(start: Config, candidate: Config, started: StartedSettings): Config {
   const { codex, ollamaAddress, pingIntervalMs, ...kept } = restartSettings(start);
   const { optedIn, enabled, aliases, allowPaidModels, maxRunOutputTokens } = candidate.providers.cursor;
+  const devin = candidate.providers.devin;
   const { configVersion: _version, accessProfiles: _profiles, routes: _routes, ...hot } = candidate;
   return {
     ...hot,
@@ -1201,7 +1199,10 @@ function effectiveConfig(start: Config, candidate: Config, started: StartedSetti
           ...(candidate.providers.agy.enabled === undefined ? {} : { enabled: candidate.providers.agy.enabled }) }
         : candidate.providers.agy,
       devin: directRequestable(candidate, "devin") && started.devin !== undefined
-        ? { ...candidate.providers.devin, ...started.devin } : candidate.providers.devin,
+        ? { ...started.devin, optedIn: devin.optedIn, aliases: devin.aliases,
+          ...(devin.enabled === undefined ? {} : { enabled: devin.enabled }),
+          ...(devin.termsNotice === undefined ? {} : { termsNotice: devin.termsNotice }) }
+        : devin,
       ollama: { ...candidate.providers.ollama, address: ollamaAddress },
     },
   };
@@ -1306,7 +1307,6 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     logger,
     agyMcp,
     devinMcp,
-    isStopping: () => stopping,
     sharedRouting,
     forwardOpenai: config.codexIngress.enabled ? new CodexGateway({ config, logger, parentAuth: codexAuth, resolveClaude, sharedRouting,
       claudeAuth: new ClaudeAuthManager({ store: createClaudeCredentialStore(config.codexIngress.claude),
@@ -1885,11 +1885,6 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
         case "provider": {
           // Fold canonical id into route log field: "codex:messages:gpt-5.6-sol"
           route = `${decision.provider}:${decision.endpoint}:${decision.model}`;
-          if (decision.provider === "devin" && deps.isStopping?.() === true) {
-            replyDevinFailure(res, "relay_shutting_down");
-            if (!req.readableEnded) drainRejectedUpload(req);
-            return;
-          }
           if (ingest.value.kind === "over_window") {
             if (decision.provider === "gemini") {
               removedRouteHandler.reply(res);

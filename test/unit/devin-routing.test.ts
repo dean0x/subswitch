@@ -4,6 +4,7 @@ import { basename, join } from "node:path";
 import { it, type TestContext } from "node:test";
 import { ModelPeekSchema } from "../../src/anthropic-wire-types.js";
 import { checkDevinConfigSource } from "../../src/devin-config-source.js";
+import { DEVIN_ERRORS } from "../../src/devin-errors.js";
 import { formatServeProviderBanner } from "../../src/cli-report.js";
 import { aliasesByProvider, loadConfig } from "../../src/config.js";
 import { buildRoutingTable, invalidQualifiedModelError, MODEL_REGISTRY, resolveModel } from "../../src/models.js";
@@ -110,12 +111,13 @@ it("TP-123 the ACP banner names Devin without changing the agy label", () => {
 });
 
 it("TP-38 TP-40 refuses malformed Devin models locally without a CLI start", async t => {
-  const relay = await startRelayChild({ config: { providers: { devin: { enabled: true }, ollama: { enabled: false } },
-    anthropic: { baseUrl: "http://127.0.0.1:9" } }, offlineDarwin: true,
-    env: folders => ({ NODE_TEST_CONTEXT: "child-v8", PATH: folders.home, XDG_DATA_HOME: join(folders.home, "data") }) });
+  const relay = await startRelayChild({ config: folders => ({ providers: {
+    devin: { enabled: true, binaryPath: join(folders.home, "missing-devin") }, ollama: { enabled: false },
+  }, anthropic: { baseUrl: "http://127.0.0.1:9" } }), offlineDarwin: true,
+    env: folders => ({ PATH: folders.home, XDG_DATA_HOME: join(folders.home, "data") }) });
   t.after(relay.cleanup);
   await relay.waitFor("run `subswitch doctor`");
-  for (const [model, status, message] of [["devin:swe", 503, "Subswitch could not set up the required Devin tool controls."],
+  for (const [model, status, message] of [["devin:swe", 503, DEVIN_ERRORS.binary_missing.text],
     ["devin:bad/id", 400, "The devin: qualifier must name a valid Devin model ID."],
     [`devin:${"x".repeat(200)}`, 400, "The devin: qualifier must name a valid Devin model ID."]] as const) {
     const reply = await fetch(`http://127.0.0.1:${relay.port}/v1/messages`, {
