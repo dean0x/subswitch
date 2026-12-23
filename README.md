@@ -1505,11 +1505,13 @@ A limit before the first prompt also adds a line, with zero counts.
 | `inputTokens`, `outputTokens` | Token counts. See `source` |
 | `cacheReadTokens`, `cacheWriteTokens`, `thoughtTokens`, `totalTokens` | Optional. Present only if Devin sent a valid count |
 | `source` | `acp`: Devin sent the counts. `estimate`: Subswitch divided the bytes of the text by four and rounded up |
+| `countScope` | Optional, only with `source` `acp`. `prompt`: the counts are for this prompt only. Subswitch does not write this field yet |
 | `outcome` | `end_turn`, `max_tokens`, `refusal`, `cancelled`, `error` or `quota` |
 | `limitBasis` | Only with `quota`. `reported`: Devin reported a limit. `empty_reply`: the prompt ended with no text and no tool call. This does not prove a limit |
 | `retryAfterSeconds` | Optional, only with `quota`. The wait time that Devin sent |
 
-It is not known if the `acp` counts are for one prompt or for the full Devin session. Do not add them until a live run shows this.
+It is not known if the `acp` counts are for one prompt or for the full Devin session.
+If an `acp` record has no `countScope` field, do not add its counts to the counts of other records.
 Rotation keeps eight files of up to 2 MiB each, or 16 MiB per port. Read the files before rotation removes them.
 A prompt can lose its record if the relay cannot put the record in the queue before the shutdown deadline.
 

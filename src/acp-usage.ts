@@ -16,6 +16,8 @@ export type AcpCounts = Readonly<z.infer<typeof counters> & Partial<Record<typeo
 export type AcpUsage = Readonly<AcpCounts & { source: "acp" | "estimate" }>;
 export type AcpUsageSample = Readonly<AcpUsage & {
   model: string;
+  /** Only with the source "acp", and only if the counts are proved to be for this prompt. Without it, a reader must not add the counts. */
+  countScope?: "prompt";
   /** The model that the session named. */
   resolvedModel?: string;
   outcome: "end_turn" | "max_tokens" | "refusal" | "cancelled" | "error" | "quota";
