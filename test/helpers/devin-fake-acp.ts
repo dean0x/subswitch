@@ -63,7 +63,7 @@ export async function prepareDevinFake(root: string, name: string) {
     if (path !== join(bin, "devin")) throw new Error("fake_binary_required");
     return spawn(process.execPath, ["--experimental-strip-types", "--no-warnings", fileURLToPath(import.meta.url), side, name, ...args],
       { cwd, env: { ...env, NODE_V8_COVERAGE: undefined }, detached: true, stdio: "pipe",
-        ...(name.startsWith("leg:") ? { timeout: name === "leg:stuck" ? 8_000 : 5_000, killSignal: "SIGKILL" } : {}) });
+        ...(name.startsWith("leg:") ? { timeout: ["leg:stuck", "leg:status-hang"].includes(name) ? 8_000 : 5_000, killSignal: "SIGKILL" } : {}) });
   }) satisfies CliSpawn;
   return { path: bin, spawn: spawnFake, acpMs: name === "hang" ? 900 : 4_000 };
 }
@@ -75,11 +75,20 @@ async function runFake(name: string, args: string[]) {
   const json = (value: unknown) => process.stdout.write(`${JSON.stringify(value)}\n`);
   const signedOut = basename(process.env["XDG_DATA_HOME"] ?? "") === "empty-data" || has("signOut");
   if (args[0] === "--version") {
+    if (name === "leg:bad-version" || name === "leg:wide-version") {
+      process.stdout.write(name === "leg:bad-version" ? "unexpected version\n" : "x".repeat(4_097));
+      return;
+    }
     diag(); process.stdout.write(name === "leg:old-version" ? "devin 3000.17.26 (0a1b2c3d4e5f)\n" : "devin 3000.17.27 (0a1b2c3d4e5f)\n"); return;
   }
   if (args[0] === "auth") {
     diag();
-    process.stdout.write(signedOut ? "Not logged in.\n" : `Logged in as ${account} ${privateText}\n`);
+    if (name === "leg:status-nonzero") process.exitCode = 7;
+    const first = name === "leg:status-out" || signedOut ? "Not logged in." : name === "leg:status-unknown" ? "New status" : `Logged in as ${account}`;
+    process.stdout.write(`${first}\nLogged in as private-status@example.invalid\n`);
+    if (name === "leg:status-wide") process.stdout.write("x".repeat(4_096));
+    if (name === "leg:status-combined") { process.stdout.write("x".repeat(2_000)); process.stderr.write("y".repeat(2_100)); }
+    if (name === "leg:status-hang") await new Promise(resolve => setTimeout(resolve, 7_000));
     return;
   }
   if (args[0] === "models") {

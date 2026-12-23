@@ -4,6 +4,10 @@ import { homedir } from "node:os";
 import { join, resolve as pathResolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { createColors } from "picocolors";
+import { DEVIN_TERMS_NOTICE_ID } from "./devin-contract.js";
+import { devinErrorReply } from "./devin-errors.js";
+import type { DevinCommandDeps } from "./devin-runner.js";
+import { DEVIN_SYSTEM_FILE, inspectDevin } from "./devin-sign-in.js";
 import { AGY_CONTROL_MATRIX } from "./agy-controls.js";
 import { AGY_ERRORS } from "./agy-errors.js";
 import type { AgyRunner, AgyStartError } from "./agy-runner.js";
@@ -81,6 +85,8 @@ export type DoctorAuthInspection =
   | { readonly kind: "not-opted-in" }
   | { readonly kind: "acp-cli"; readonly check: AgyInspection }
   | { readonly kind: "agy-off" }
+  | { readonly kind: "devin-off" }
+  | { readonly kind: "devin"; readonly check: Awaited<ReturnType<typeof inspectDevin>>; readonly terms: boolean }
   | { readonly kind: "removed" }
   | { readonly kind: "local"; readonly check: Awaited<ReturnType<typeof inspectOllama>> }
   | {
@@ -274,7 +280,9 @@ export const PROVIDER_AUTH_INSPECTORS: {
   cursor: inspectCursor,
   zai: inspectZaiKey,
   agy: inspectAgy,
-  devin: async () => ({ kind: "not-opted-in" }),
+  devin: async (slice, io) => providerState("devin", slice).requestable
+    ? { kind: "devin", check: await inspectDevin(slice, io.devin), terms: slice.termsNotice === DEVIN_TERMS_NOTICE_ID }
+    : { kind: "devin-off" },
   ollama: async (slice, io) => ({ kind: "local", check: await inspectOllama(slice, io.ollama, providerState("ollama", slice).requestable) }),
 };
 
@@ -432,6 +440,7 @@ export interface DoctorIO {
   /** One registered runner for the three neutral-folder commands. */
   readonly cursorRunner?: Result<{ readonly binaryPath: string; readonly runner: CursorRunner }, CursorStartupFault> | undefined;
   readonly agy?: AgyDoctorDeps;
+  readonly devin?: DevinCommandDeps;
   readonly ollama?: OllamaDoctorDeps;
   readonly providerConfigFor?: typeof providerConfigFor;
   readonly httpGet: (url: string) => Promise<HttpGetResult>;
@@ -692,6 +701,28 @@ export const runDoctor = async (
           ],
           failed: !selfCheck.ok, credentialUsable: false,
         };
+      }
+      case "devin-off": return {
+        lines: [row("devin auth:", pc.dim("not turned on") + " (needs `enabled: true`; run `subswitch login devin`)")],
+        failed: false, credentialUsable: false,
+      };
+      case "devin": {
+        const { check: { binaryPath, version, signIn, managed }, terms } = inspection;
+        const lines: string[] = [];
+        if (!version.ok && version.error.code === "state_in_repository") {
+          lines.push(row("devin state:", failStr(`FAIL (${devinErrorReply(version.error).text})`)));
+        } else {
+          lines.push(row("devin.binary:", binaryPath === undefined ? "unavailable" : quotedLabel(binaryPath)),
+            row("devin version:", version.ok ? passStr(version.value.version) : failStr(`FAIL (${devinErrorReply(version.error).text})`)));
+          if (version.ok) lines.push(row("devin sign-in:", {
+            "signed in": passStr("signed in"),
+            "signed out": failStr(`FAIL (signed out. ${devinErrorReply({ code: "devin_not_signed_in" }).text})`),
+            unknown: pc.yellow("WARN (unknown)"),
+          }[signIn]));
+        }
+        if (managed) lines.push(row("devin system:", `Note: ${DEVIN_SYSTEM_FILE} can set the host, the account and the proxy.`));
+        if (!terms) lines.push(row("devin terms:", pc.yellow("WARN You turned this route on without the login step. Cognition can suspend your Devin account without notice. Run `subswitch login devin` to read the terms.")));
+        return { lines, failed: !version.ok || signIn === "signed out", credentialUsable: signIn === "signed in" };
       }
       case "not-opted-in": return {
         lines: [row(`${id} auth:`, pc.dim("not turned on") +

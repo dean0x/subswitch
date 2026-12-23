@@ -673,6 +673,7 @@ const doctor = async (result: LoadConfigResult, client: Client): Promise<void> =
       ollama: liveOllamaDoctorDeps(),
       cursorRunner: await prepareCursorCommand(result.config),
       agy: liveAgyDoctorDeps(result.config),
+      devin: devinCommandDeps(homedir(), process.env),
       httpGet: makeLiveHttpGet(),
       tlsConnect: makeLiveTlsConnect(),
       color,

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import childProcess from "node:child_process";
 import fs from "node:fs";
 import fsPromises from "node:fs/promises";
@@ -44,7 +45,8 @@ const setTimer: KeychainReaderDeps["setTimer"] = (expire, ms) => {
 };
 
 const config = (providers: object = {}) => {
-  const result = loadConfig({ globalConfigPath: false, configPath: join(home, "subswitch.json"), readFile: () => JSON.stringify({ providers }) });
+  const result = loadConfig({ globalConfigPath: false, configPath: join(home, "subswitch.json"), readFile: () => JSON.stringify({ providers }),
+    checkDevinSource: () => ok(undefined) });
   assert.ok(result.ok);
   return result.value;
 };
@@ -255,7 +257,7 @@ test("Cursor on and off use one lstat and one exact attribute-only lookup", asyn
   }
 });
 
-test("Cursor combines presence, absence and faults without following a file link", async () => {
+test("Cursor combines presence, absence and faults without following a file link", async t => {
   const file = { isFile: () => true };
   const link = { isFile: () => false, isSymbolicLink: () => true };
   const folder = { isFile: () => false, isDirectory: () => true };
@@ -265,6 +267,19 @@ test("Cursor combines presence, absence and faults without following a file link
     const { probe } = fakeKeychain(async () => { if (code !== 0) throw { code }; return present; });
     const deps = defaults({ probeKeychain: probe, lstat: async () => { if (typeof entry === "string") throw fileError(entry); return entry; } });
     assert.deepEqual(await row("cursor", deps), expected("cursor", false, state));
+  }
+  for (const [entry, state] of [["ENOENT", "signed_out"], ["EACCES", "unknown"], [link, "unknown"], [file, "signed_in"]] as const) {
+    await t.test(`TP-36 maps Devin presence for ${state} without an API key read`, async () => {
+      const paths: string[] = [];
+      const deps = defaults({ env: { WINDSURF_API_KEY: randomUUID() }, lstat: async (path) => {
+        if (path === cursorPath) throw fileError("ENOENT");
+        paths.push(path);
+        if (typeof entry === "string") throw fileError(entry);
+        return entry;
+      } });
+      assert.deepEqual(await row("devin", deps, config({ devin: { enabled: true } })), expected("devin", true, state));
+      assert.deepEqual(paths, [join(home, ".local", "share", "devin", "credentials.toml")]);
+    });
   }
   for (const invalid of [undefined, "relative"]) {
     const paths: string[] = [];
