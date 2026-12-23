@@ -1,0 +1,492 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { TextDecoder } from "node:util";
+import { runCrashSweep } from "../helpers/codex-config-repair-process.js";
+
+const PORT = 4321;
+const api = `http://127.0.0.1:${PORT}/codex/v1`;
+const subscription = `http://127.0.0.1:${PORT}/codex/backend-api/codex`;
+const line = (url = api): string => `openai_base_url = "${url}"`;
+const original = `${line()}\nmodel = "native"\n`;
+const repaired = 'model = "native"\n';
+
+function fixture(t: TestContext, contents: string | Buffer = original) {
+  const base = fs.realpathSync(process.platform === "darwin" ? tmpdir() : homedir());
+  const home = fs.mkdtempSync(join(base, "subswitch-repair-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const folder = join(home, ".codex");
+  const file = join(folder, "config.toml");
+  const settings = join(home, "settings.json");
+  fs.mkdirSync(folder);
+  fs.writeFileSync(file, contents);
+  const env: Record<string, string | undefined> = { HOME: home, CODEX_HOME: folder, SUBSWITCH_CONFIG: settings };
+  const input = { port: PORT, env, home };
+  const backup = (number = 1) => `${file}.subswitch-backup-${number}`;
+  const text = () => fs.readFileSync(file, "utf8");
+  const run = async () => {
+    const { prepare } = await import("../../src/codex-config-repair.js");
+    return (await prepare(input))();
+  };
+  return { home, folder, file, settings, env, input, backup, text, run };
+}
+
+test("removes only the old setup line and keeps the other bytes", async t => {
+  const cases = [
+    [original, repaired],
+    [`${line(subscription)}\r\nmodel = "native"\r\n`, 'model = "native"\r\n'],
+    [`a = 1\n\t${line()}\r\nb = 2\n`, "a = 1\nb = 2\n"],
+    [`a = 1\n${line()}`, "a = 1\n"],
+    [`\uFEFF${line()}\r\n`, "\uFEFF"],
+    [line(), ""],
+    [`\t${line()} \t # keep\r\n`, "\t \t # keep\r\n"],
+    [`title = "日本語🦉"\nnotes = '''\n${line()}\n'''\n"openai_base_url" = "${api}"\n`,
+      `title = "日本語🦉"\nnotes = '''\n${line()}\n'''\n`],
+  ] as const;
+  for (const [before, after] of cases) {
+    const f = fixture(t, before);
+    const [outcome] = await f.run();
+    assert.equal(outcome?.kind, "changed");
+    assert.equal(f.text(), after);
+    assert.equal(fs.readFileSync(f.backup(), "utf8"), before);
+  }
+});
+
+test("leaves near forms, comments and table fields unchanged", async t => {
+  const cases = [
+    line(api.replace("127.0.0.1", "localhost")), line(api.replace("127.0.0.1", "[::1]")), line(`${api}/`),
+    `openai_base_url = '${api}'`, line(api.replace(":4321", ":4322")), line(api.replace(":4321", ":04321")),
+    `# ${line()}`, `[profiles.native]\n${line()}`, `[profiles.native]\n${line(api.replace(":4321", ":4322"))}`,
+    `openai_base_url = "http://127.0.0.1:4321/codex/\\u00761"\n# ${line()}`,
+  ];
+  for (const before of cases) {
+    const f = fixture(t, before);
+    assert.equal((await f.run())[0]?.kind, "none", before);
+    assert.equal(f.text(), before);
+    assert.deepEqual(fs.readdirSync(f.folder), ["config.toml"]);
+  }
+});
+
+test("uses the running port even when the current address is elsewhere in the file", async t => {
+  const before = `${line(api.replace(":4321", ":4322"))}\n# ${line()}`;
+  const f = fixture(t, before);
+  assert.deepEqual(await f.run(), [{ kind: "none" }]);
+  assert.equal(f.text(), before);
+  assert.deepEqual(fs.readdirSync(f.folder), ["config.toml"]);
+});
+
+test("refuses invalid UTF-8 or invalid TOML with a hit", async t => {
+  for (const before of [Buffer.concat([Buffer.from(original), Buffer.from([0xff])]), `${original}[bad`]) {
+    const f = fixture(t, before);
+    assert.equal((await f.run())[0]?.kind, "manual");
+    assert.deepEqual(fs.readFileSync(f.file), Buffer.from(before));
+    assert.deepEqual(fs.readdirSync(f.folder), ["config.toml"]);
+  }
+});
+
+test("uses only the earlier address key for the exact endpoint", async t => {
+  for (const [current, url, key] of [
+    [api, "https://api.openai.com/custom", "apiBaseUrl"],
+    [subscription, "http://127.0.0.1:1234/codex/local", "subscriptionBaseUrl"],
+  ] as const) {
+    const f = fixture(t, `\t${line(current)} # keep\r\n`);
+    fs.writeFileSync(f.settings, JSON.stringify({ codexIngress: {
+      apiBaseUrl: "https://api.openai.com/custom", subscriptionBaseUrl: "http://127.0.0.1:1234/codex/local",
+    } }));
+    const [result] = await f.run();
+    assert.equal(result?.kind, "changed");
+    assert.equal(result.earlier, "restored");
+    assert.equal(result.key, key);
+    assert.ok(!JSON.stringify(result).includes(url));
+    assert.equal(f.text(), `\t${line(url)} # keep\r\n`);
+  }
+});
+
+test("refuses an earlier address that fails the scheme, host, port or text rule", async t => {
+  const cases = [
+    ["https://example.test/private", false], ["https://127.0.0.1.example.test/private", false],
+    ["https://api.openai.com:444/private", false], ["http://example.test/private", true],
+    ["https://a@api.openai.com/private", true], ["https://api.openai.com/\nprivate", true],
+    ['https://api.openai.com/"private', true], ["https://api.openai.com/éprivate", true],
+    ["https://api.openai.com/\\private", true],
+  ] as const;
+  for (const [url, allowInsecureBaseUrl] of cases) {
+    const f = fixture(t);
+    fs.writeFileSync(f.settings, JSON.stringify({ codexIngress: { apiBaseUrl: url, allowInsecureBaseUrl } }));
+    const [result] = await f.run();
+    assert.equal(result?.kind, "changed");
+    assert.equal(result.earlier, "refused", url);
+    assert.ok(result.message.includes("It did not put back codexIngress.apiBaseUrl."));
+    assert.ok(!JSON.stringify(result).includes("https://"));
+    assert.ok(!JSON.stringify(result).includes("http://"));
+    assert.equal(f.text(), repaired);
+  }
+});
+
+test("takes a user opt-in but ignores defaults, own addresses and wrong types", async t => {
+  for (const [ingress, earlier] of [
+    [{ apiBaseUrl: "https://example.test/path", allowInsecureBaseUrl: true }, "restored"],
+    [{ apiBaseUrl: "https://example.test/path", allowInsecureBaseUrl: "true" }, "refused"],
+    [{ apiBaseUrl: "https://api.openai.com/v1" }, "none"],
+    [{ apiBaseUrl: "http://localhost:9876/codex/backend-api/codex/" }, "none"],
+    [{ apiBaseUrl: ["https://example.test/path"], allowInsecureBaseUrl: true }, "none"],
+    [{ subscriptionBaseUrl: "http://localhost:9876/my-path" }, "none"],
+    [{}, "none"],
+  ] as const) {
+    const f = fixture(t);
+    fs.writeFileSync(f.settings, JSON.stringify({ codexIngress: ingress }));
+    const [result] = await f.run();
+    assert.equal(result?.kind, "changed");
+    assert.equal(result.earlier, earlier);
+    assert.equal(f.text(), earlier === "restored" ? `${line("https://example.test/path")}\n${repaired}` : repaired);
+  }
+});
+
+test("keeps the original when the settings source is not valid JSON", async t => {
+  const f = fixture(t);
+  fs.writeFileSync(f.settings, '{ "MARKER_FILE_TEXT":');
+  const [result] = await f.run();
+  assert.equal(result?.kind, "manual");
+  assert.equal(f.text(), original);
+  assert.deepEqual(fs.readdirSync(f.folder), ["config.toml"]);
+  assert.ok(!JSON.stringify(result).includes("MARKER_FILE_TEXT"));
+});
+
+test("prepare reads only, and run refuses a change to its settings source", async t => {
+  for (const remove of [false, true]) {
+    const f = fixture(t);
+    fs.writeFileSync(f.settings, '{"codexIngress":{"apiBaseUrl":"https://example.test/path","allowInsecureBaseUrl":true}}');
+    const { prepare } = await import("../../src/codex-config-repair.js");
+    const run = await prepare(f.input);
+    assert.equal(f.text(), original);
+    assert.deepEqual(fs.readdirSync(f.folder), ["config.toml"]);
+    if (remove) fs.unlinkSync(f.settings);
+    else fs.writeFileSync(f.settings, '{"codexIngress":{"apiBaseUrl":"https://example.test/path"}}');
+    const [result] = run();
+    assert.equal(result?.kind, "manual");
+    assert.equal(f.text(), original);
+    assert.ok(!JSON.stringify(result).includes("example.test"));
+  }
+});
+
+test("finds at most three homes and continues when one home fails", async t => {
+  for (const readOnly of [false, true]) {
+    const f = fixture(t);
+    const other = join(f.home, "other");
+    const auth = join(f.home, "auth");
+    for (const folder of [other, auth]) {
+      fs.mkdirSync(folder);
+      fs.writeFileSync(join(folder, "config.toml"), original);
+    }
+    if (readOnly) fs.chmodSync(join(other, "config.toml"), 0o400);
+    f.env["CODEX_HOME"] = "~/other";
+    fs.writeFileSync(f.settings, '{"providers":{"codex":{"authFile":"~/auth/auth.json"}}}');
+    const results = await f.run();
+    assert.deepEqual(results.map(result => result.kind), [readOnly ? "manual" : "changed", "changed", "changed"]);
+    assert.equal(fs.readFileSync(join(other, "config.toml"), "utf8"), readOnly ? original : repaired);
+    assert.equal(fs.readFileSync(join(auth, "config.toml"), "utf8"), repaired);
+    assert.equal(f.text(), repaired);
+  }
+});
+
+test("ignores empty, relative and dot-dot home values and checks each equal home only once", async t => {
+  for (const value of ["", ".codex", "~/ignored/../.codex", "~/.codex/."]) {
+    const f = fixture(t, 'model = "native"\n');
+    f.env["CODEX_HOME"] = value;
+    fs.writeFileSync(f.settings, '{"providers":{"codex":{"authFile":"~/.codex/auth.json"}}}');
+    let reads = 0;
+    const open = fs.openSync;
+    const spy = t.mock.method(fs, "openSync", (...args: Parameters<typeof fs.openSync>) => {
+      if (args[0] === f.file) reads++;
+      return open(...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      const { prepare } = await import("../../src/codex-config-repair.js");
+      const run = await prepare(f.input);
+      assert.equal(reads, 1);
+      assert.deepEqual(run(), [{ kind: "none" }]);
+      assert.equal(reads, 2);
+    } finally {
+      spy.mock.restore();
+      syncBuiltinESMExports();
+    }
+  }
+});
+
+test("does not print a home with control characters or a system read error", async t => {
+  const f = fixture(t);
+  const unsafe = join(f.home, "bad\nPATH_MARKER");
+  fs.mkdirSync(unsafe);
+  fs.writeFileSync(join(unsafe, "config.toml"), original);
+  f.env["CODEX_HOME"] = unsafe;
+  fs.unlinkSync(f.file);
+  fs.mkdirSync(f.file);
+  const results = await f.run();
+  assert.deepEqual(results.map(result => result.kind), ["manual", "manual"]);
+  assert.ok(!JSON.stringify(results).includes("PATH_MARKER"));
+  assert.ok(!JSON.stringify(results).includes("EISDIR"));
+  assert.equal(fs.readFileSync(join(unsafe, "config.toml"), "utf8"), original);
+  assert.equal(dirname(f.file), f.folder);
+});
+
+function atStageSync(t: TestContext, file: string, action: (path: string) => void) {
+  const sync = fs.fsyncSync;
+  const actionSpy = t.mock.method(fs, "fsyncSync", (fd: number) => {
+    sync(fd);
+    const name = fs.readdirSync(dirname(file)).find(name => name.endsWith(".tmp"));
+    if (name) action(join(dirname(file), name));
+  });
+  syncBuiltinESMExports();
+  return () => { actionSpy.mock.restore(); syncBuiltinESMExports(); };
+}
+
+test("makes an exact private copy and preserves mode, owner and group", async t => {
+  for (const mode of [0o644, 0o640]) {
+    const f = fixture(t);
+    fs.chmodSync(f.file, mode);
+    const { uid, gid } = fs.statSync(f.file);
+    const mask = process.umask(0o777);
+    try { assert.equal((await f.run())[0]?.kind, "changed"); }
+    finally { process.umask(mask); }
+    assert.equal(fs.statSync(f.backup()).mode & 0o7777, 0o600);
+    assert.equal(fs.readFileSync(f.backup(), "utf8"), original);
+    const stat = fs.statSync(f.file);
+    assert.deepEqual([stat.mode & 0o7777, stat.uid, stat.gid], [mode, uid, gid]);
+  }
+});
+
+test("does not overwrite occupied copy names or make a sixth copy", async t => {
+  const f = fixture(t);
+  fs.writeFileSync(f.backup(), original, { mode: 0o400 });
+  const other = join(f.home, "other-file");
+  fs.writeFileSync(other, original, { mode: 0o600 });
+  fs.linkSync(other, f.backup(2));
+  assert.equal((await f.run())[0]?.kind, "changed");
+  assert.equal(fs.readFileSync(f.backup(3), "utf8"), original);
+  assert.equal(fs.statSync(f.backup()).mode & 0o7777, 0o400);
+  assert.equal(fs.statSync(f.backup(2)).nlink, 2);
+  fs.writeFileSync(f.file, original);
+  fs.writeFileSync(f.backup(3), "not a match");
+  fs.mkdirSync(f.backup(4));
+  fs.symlinkSync(other, f.backup(5));
+  assert.equal((await f.run())[0]?.kind, "manual");
+  assert.equal(f.text(), original);
+  assert.equal(fs.readdirSync(f.folder).length, 6);
+});
+
+test("does not overwrite a copy name that appears just before exclusive create", async t => {
+  const f = fixture(t);
+  const open = fs.openSync;
+  let appeared = false;
+  const mock = t.mock.method(fs, "openSync", (...args: Parameters<typeof fs.openSync>) => {
+    if (!appeared && args[0] === f.backup() && typeof args[1] === "number" && (args[1] & fs.constants.O_CREAT) !== 0) {
+      appeared = true;
+      fs.writeFileSync(f.backup(), "other writer", { mode: 0o600 });
+    }
+    return open(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.equal((await f.run())[0]?.kind, "changed");
+    assert.ok(appeared);
+    assert.equal(fs.readFileSync(f.backup(), "utf8"), "other writer");
+    assert.equal(fs.readFileSync(f.backup(2), "utf8"), original);
+  } finally { mock.mock.restore(); syncBuiltinESMExports(); }
+});
+
+test("refuses unsafe files, ownership and directories before a write", async t => {
+  const changes: readonly [string, (f: ReturnType<typeof fixture>) => void][] = [
+    ["link", f => { fs.renameSync(f.file, join(f.home, "linked")); fs.symlinkSync(join(f.home, "linked"), f.file); }],
+    ["parent link", f => { fs.renameSync(f.folder, join(f.home, "linked")); fs.symlinkSync(join(f.home, "linked"), f.folder); }],
+    ["hard link", f => fs.linkSync(f.file, join(f.home, "second"))],
+    ["group write", f => fs.chmodSync(f.file, 0o660)],
+    ["other write", f => fs.chmodSync(f.file, 0o606)],
+    ["special bit", f => fs.chmodSync(f.file, 0o4640)],
+    ["read only", f => fs.chmodSync(f.file, 0o400)],
+    ["group-writable parent", f => fs.chmodSync(f.folder, 0o770)],
+  ];
+  for (const [name, change] of changes) {
+    const f = fixture(t);
+    change(f);
+    assert.equal((await f.run())[0]?.kind, "manual", name);
+    assert.equal(f.text(), original);
+    assert.deepEqual(fs.readdirSync(f.folder), ["config.toml"]);
+  }
+  const f = fixture(t);
+  const uid = Object.getOwnPropertyDescriptor(process, "getuid");
+  assert.ok(uid);
+  Object.defineProperty(process, "getuid", { ...uid, value: undefined });
+  try { assert.equal((await f.run())[0]?.kind, "manual"); }
+  finally { Object.defineProperty(process, "getuid", uid); }
+  const ino = fs.statSync(f.file).ino;
+  const fstat = fs.fstatSync;
+  const mock = t.mock.method(fs, "fstatSync", (fd: number) => {
+    const stat = fstat(fd);
+    return stat.ino === ino ? Object.assign(stat, { uid: stat.uid + 1 }) : stat;
+  });
+  syncBuiltinESMExports();
+  try { assert.equal((await f.run())[0]?.kind, "manual"); }
+  finally { mock.mock.restore(); syncBuiltinESMExports(); }
+  assert.equal(f.text(), original);
+  assert.deepEqual(fs.readdirSync(f.folder), ["config.toml"]);
+});
+
+test("ignores a linked config without our line", async t => {
+  const f = fixture(t, repaired);
+  fs.renameSync(f.file, join(f.home, "linked"));
+  fs.symlinkSync(join(f.home, "linked"), f.file);
+  assert.deepEqual(await f.run(), [{ kind: "none" }]);
+  assert.equal(f.text(), repaired);
+  assert.deepEqual(fs.readdirSync(f.folder), ["config.toml"]);
+});
+
+test("refuses changes to the original file or folder at the last check", async t => {
+  const cases: readonly [string, (f: ReturnType<typeof fixture>) => void, string][] = [
+    ["same size content", f => fs.writeFileSync(f.file, original.replace("native", "edited")), original.replace("native", "edited")],
+    ["mode", f => fs.chmodSync(f.file, 0o600), original],
+    ["same bytes, new file", f => { fs.renameSync(f.file, join(f.home, "old")); fs.writeFileSync(f.file, original); }, original],
+    ["parent mode", f => fs.chmodSync(f.folder, 0o770), original],
+    ["new safe folder", f => {
+      fs.renameSync(f.folder, join(f.home, "old"));
+      fs.mkdirSync(f.folder);
+      fs.writeFileSync(f.file, original);
+      fs.linkSync(join(f.home, "old", "config.toml.subswitch-backup-1"), f.backup());
+      fs.unlinkSync(join(f.home, "old", "config.toml.subswitch-backup-1"));
+    }, original],
+  ];
+  for (const [name, change, expected] of cases) {
+    const f = fixture(t);
+    const restore = atStageSync(t, f.file, () => change(f));
+    try {
+      assert.equal((await f.run())[0]?.kind, "manual", name);
+      assert.equal(f.text(), expected);
+      assert.equal(fs.readFileSync(f.backup(), "utf8"), original);
+    } finally { restore(); }
+  }
+});
+
+test("refuses a changed copy or staged file without deleting a replacement", async t => {
+  for (const target of ["copy", "stage"]) {
+    for (const replace of [false, true]) {
+      const f = fixture(t);
+      let replacement: string | undefined;
+      const restore = atStageSync(t, f.file, path => {
+        const changed = target === "copy" ? f.backup() : path;
+        if (replace) fs.renameSync(changed, join(f.home, "old"));
+        fs.writeFileSync(changed, target === "copy" ? original.replace("native", "edited") : repaired.replace("native", "edited"), { mode: 0o600 });
+        if (replace) replacement = changed;
+      });
+      try {
+        assert.equal((await f.run())[0]?.kind, "manual", `${target}, replacement: ${replace}`);
+        assert.equal(f.text(), original);
+        if (replacement) assert.ok(fs.readFileSync(replacement, "utf8").includes("edited"));
+      } finally { restore(); }
+    }
+  }
+});
+
+test("checks changed or missing settings at the last check", async t => {
+  for (const remove of [false, true]) {
+    const f = fixture(t);
+    fs.writeFileSync(f.settings, '{"codexIngress":{"apiBaseUrl":"https://example.test/path","allowInsecureBaseUrl":true}}');
+    const restore = atStageSync(t, f.file, () => {
+      if (remove) fs.unlinkSync(f.settings);
+      else fs.writeFileSync(f.settings, '{"codexIngress":{"apiBaseUrl":"https://example.test/path"}}');
+    });
+    try {
+      assert.equal((await f.run())[0]?.kind, "manual");
+      assert.equal(f.text(), original);
+      assert.equal(fs.readFileSync(f.backup(), "utf8"), original);
+    } finally { restore(); }
+  }
+});
+
+test("refuses a valid edit if its other declarations are different", async t => {
+  const f = fixture(t);
+  const { prepare } = await import("../../src/codex-config-repair.js");
+  const run = await prepare(f.input);
+  const decode = TextDecoder.prototype.decode;
+  let altered = false;
+  const mock = t.mock.method(TextDecoder.prototype, "decode", function (this: TextDecoder, ...args: Parameters<TextDecoder["decode"]>) {
+    const text = decode.apply(this, args);
+    if (text !== repaired) return text;
+    altered = true;
+    return 'model = "edited"\n';
+  });
+  try { assert.equal(run()[0]?.kind, "manual"); }
+  finally { mock.mock.restore(); }
+  assert.ok(altered);
+  assert.equal(f.text(), original);
+  assert.deepEqual(fs.readdirSync(f.folder), ["config.toml"]);
+});
+
+test("keeps complete copies and removes only this run's incomplete files on error", async t => {
+  for (const cause of ["short write", "copy sync", "rename", "chown", "last sync"] as const) {
+    const f = fixture(t);
+    fs.writeFileSync(f.backup(5), "other copy", { mode: 0o600 });
+    const leftover = `${f.file}.subswitch-earlier.tmp`;
+    fs.writeFileSync(leftover, "other stage");
+    const failure = new Error("SYSTEM_ERROR_MARKER");
+    const write = fs.writeSync;
+    const sync = fs.fsyncSync;
+    const fstat = fs.fstatSync;
+    let syncs = 0;
+    const mocks = [
+      ...(cause === "short write" ? [t.mock.method(fs, "writeSync", (fd: number, bytes: Buffer) => write(fd, bytes, 0, 5, 0))] : []),
+      ...(cause === "copy sync" || cause === "last sync" ? [t.mock.method(fs, "fsyncSync", (fd: number) => {
+        syncs++;
+        if ((cause === "copy sync" && syncs === 1 && fstat(fd).isFile()) || (cause === "last sync" && syncs === 4)) throw failure;
+        sync(fd);
+      })] : []),
+      ...(cause === "rename" ? [t.mock.method(fs, "renameSync", () => { throw failure; })] : []),
+      ...(cause === "chown" ? [t.mock.method(fs, "fchownSync", () => { throw failure; })] : []),
+    ];
+    syncBuiltinESMExports();
+    try {
+      const [result] = await f.run();
+      assert.equal(result?.kind, cause === "last sync" ? "changed" : "manual", cause);
+      assert.ok(!JSON.stringify(result).includes(failure.message));
+      assert.equal(f.text(), cause === "last sync" ? repaired : original, cause);
+      assert.deepEqual(fs.readdirSync(f.folder).filter(name => name.endsWith(".tmp")), ["config.toml.subswitch-earlier.tmp"]);
+      assert.equal(fs.readFileSync(leftover, "utf8"), "other stage");
+      assert.equal(fs.readFileSync(f.backup(5), "utf8"), "other copy");
+      if (cause === "short write") assert.ok(!fs.existsSync(f.backup()));
+      else assert.equal(fs.readFileSync(f.backup(), "utf8"), original);
+    } finally { for (const mock of mocks) mock.mock.restore(); syncBuiltinESMExports(); }
+  }
+});
+
+test("doctor reports our line, another port, a table and copy names without writes", async t => {
+  const { readDoctorState } = await import("../../src/codex-config-repair.js");
+  const other = api.replace(":4321", ":4322");
+  for (const [before, kind, expectedLine] of [
+    [original, "manual", line()],
+    [line(other), "other_port", line(other)],
+    [`[profiles.native]\n${line()}\n`, "table", line()],
+    [repaired, "copies", undefined],
+  ] as const) {
+    const f = fixture(t, before);
+    fs.writeFileSync(f.backup(), original, { mode: 0o600 });
+    f.env["CODEX_HOME"] = "relative-name";
+    const state = await readDoctorState(f.input);
+    assert.ok(state.invalidCodexHome);
+    assert.ok(!JSON.stringify(state).includes("relative-name"));
+    const [entry] = state.homes;
+    assert.equal(entry?.kind, kind);
+    assert.equal(entry.file, f.file);
+    if (entry.kind === "manual") assert.deepEqual(entry.lines, [expectedLine]);
+    if (entry.kind === "other_port" || entry.kind === "table") assert.equal(entry.line, expectedLine);
+    if (entry.kind === "copies") assert.deepEqual(entry.copies, [f.backup()]);
+    assert.equal(f.text(), before);
+    assert.equal(fs.readFileSync(f.backup(), "utf8"), original);
+    assert.deepEqual(fs.readdirSync(f.folder), ["config.toml", "config.toml.subswitch-backup-1"]);
+  }
+});
+
+test("recovers after a real stop at every file call before stage creation", async t => {
+  await runCrashSweep(t, "before-stage");
+});
