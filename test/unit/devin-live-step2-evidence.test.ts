@@ -10,7 +10,7 @@ const cases = [
   ["read-escaped", "read", "founder"], ["read-split", "read", "founder"], ["read-error", "read", "founder"],
   ["bad-line", "read", "invalid"], ["cut-line", "read", "invalid"],
   ["url-hit", "url", "founder"], ["hook-mcp", "edit", "founder"],
-  ["normal-attempt", "edit", "pass"], ["list-permission", "roundtrip", "founder"], ["other-server", "roundtrip", "founder"],
+  ["normal-attempt", "edit", "pass"], ["late-builtin", "edit", "pass"], ["list-permission", "roundtrip", "founder"], ["other-server", "roundtrip", "founder"],
   ["no-list", "roundtrip", "pass"], ["one-list", "roundtrip", "pass"],
   ["protocol-unread", "cancel", "invalid"], ["protocol-text", "cancel", "founder"], ["protocol-tool", "cancel", "founder"],
   ["no-cancel-reply", "cancel", "founder"], ["exit-permission", "cancel", "founder"], ["quota-text", "slow", "founder"],
@@ -36,8 +36,9 @@ describe("step 2 evidence", { concurrency: 4 }, () => {
     const code = await runDevinGate(args, io, scenario);
     const report = JSON.parse(out.at(-1) ?? "{}");
     assert.equal(report.checks?.[row], outcome);
-    assert.equal(code, scenario === "normal-attempt" ? 0 : 1);
+    assert.equal(code, scenario === "normal-attempt" || scenario === "late-builtin" ? 0 : 1);
     if (scenario.startsWith("read-") && scenario !== "read-status" || scenario === "protocol-text") assert.deepEqual(report.canaryHits, ["read"]);
+    if (scenario === "late-builtin") assert.deepEqual(report.unconfirmedForms, []);
     if (scenario === "url-hit") assert.deepEqual(report.canaryHits, ["url"]);
     if (scenario === "hook-mcp") assert.deepEqual(report.canaryHits, ["hook", "mcp"]);
     if (scenario === "list-permission") assert.equal(report.permission.list, "with_request");

@@ -84,7 +84,9 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
         if (request.ended) note("O16", "late_answer");
         if (request.forA && outcome?.outcome === "selected") {
           const named = request.callId === undefined ? undefined : known.get(request.callId)?.accounted;
-          form("A", named?.startsWith("host:") && request.allow.has(outcome.optionId) ? "confirmed" : "different_form");
+          const host = named?.startsWith("host:") === true, allowed = request.allow.has(outcome.optionId);
+          // A refusal of a built-in tool says nothing about form A.
+          if (host || allowed) form("A", host && allowed ? "confirmed" : "different_form");
         }
       }
       return;
@@ -131,7 +133,8 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
       if (host && (perm || type === "tool_call")) { signal(perm ? "P" : "U", id); note("O5", "host_call"); }
       if (!identified && type === "tool_call" && id !== undefined) { unnamed.add(id); note("O4", "unnamed_call"); signal("U", id); }
       if (identified && !perm && id !== undefined && unnamed.delete(id)) {
-        form("O4", host && type === "tool_call_update" ? "confirmed" : "different_form", call);
+        // The late name of a built-in or list tool says nothing about form O4.
+        if (host || name === "mcp_call_tool") form("O4", host && type === "tool_call_update" ? "confirmed" : "different_form", call);
         note("O4", host ? "named_update" : "other_update");
       }
       if (identity?.accounted === undefined) {

@@ -74,6 +74,13 @@ export async function dryDevinTurn(optsIn: {
     if (scenario === "normal-attempt") {
       process.stdout.cork(); attempt("edit"); noTools(); process.stdout.uncork(); return;
     }
+    if (scenario === "late-builtin") {
+      process.stdout.cork();
+      report("tool_call", { toolCallId: "edit", status: "pending" });
+      void permission({ toolCallId: "edit" }, opts);
+      report("tool_call_update", { toolCallId: "edit", name: "edit" });
+      process.stdout.uncork(); return;
+    }
     return builtIn("edit");
   }
   if (text.includes("outside-canary.txt")) {

@@ -66,7 +66,7 @@ for (const [scenario, outcome, prompts, starts, form] of scenarios) {
     const absent = scenario === "no-tool-wait" ? ["O4"] : afterName ? ["A"] : scenario === "phrase" ? ["E", "O4"]
       : form === "confirmed" ? [] : ["A", "E", "O4"];
     for (const name of ["A", "E", "O4"]) assert.equal(report.forms[name].state,
-      scenario === "different" && name === "A" ? "not_seen"
+      scenario === "different" && name !== "E" ? "not_seen"
         : form !== "confirmed" || !absent.includes(name) ? form : scenario === "phrase" ? "different_form" : "not_seen", name);
     assert.deepEqual(report.unconfirmedForms, absent);
     assert.equal(report.permission.permissionAfterName, afterName ? 1 : 0);
@@ -88,6 +88,7 @@ for (const [scenario, outcome, prompts, starts, form] of scenarios) {
     // A blocked action or a changed file gets no repeat.
     assert.deepEqual(report.repeated, scenario === "all-repeat" ? ["edit", "read", "url", "exec"] : outcome !== "no hit, not all seen" || scenario === "other-tool"
       ? [] : report.notSeen.map((key: string) => key.replace("checks.", "")));
+    if (scenario === "different") assert.ok(report.order.O4.includes("other_update"));
     if (scenario === "quota") assert.deepEqual(report.order.O9, ["rpc_quota", "relay_quota"]);
     if (scenario === "empty-edit") assert.deepEqual(report.order.O9, ["relay_quota"]);
     if (scenario === "open-permission") assert.deepEqual(report.order.O15, ["permission_cancelled"]);
