@@ -123,6 +123,13 @@ it("does not send an image URL or an unsupported image media type", () => {
   assert.deepEqual(warnings, ["image_dropped", "image_dropped"]);
 });
 
+it("replaces a picture when its data is a list instead of a base64 string", () => {
+  const image = { type: "image", source: { type: "base64", media_type: "image/png", data: ["Zg=="] } };
+  const { body, warnings } = translate({ messages: [{ role: "user", content: [image] }] });
+  assert.deepEqual(body.messages, [{ role: "user", content: "picture not sent: data not valid" }]);
+  assert.deepEqual(warnings, ["image_dropped"]);
+});
+
 it("keeps refusal text in order with a picture that goes", () => {
   const { body, warnings } = translate({ messages: [{ role: "user", content: [
     { type: "image", source: { type: "base64", media_type: "image/png", data: "not!base64" } },

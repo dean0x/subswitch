@@ -339,6 +339,7 @@ export const translateRequest = (
 /** Estimate one token per four bytes in a Buffer or four code units in a string. */
 export const estimateTokens = (rawBody: Buffer | string): number => Math.ceil(rawBody.length / 4);
 
+/** Count each picture at high detail, even if the relay cannot send it. Exclude base64 data in pictures and documents. */
 export const estimateCodexTokens = (rawBody: Buffer, parsedBody: unknown): number => {
   const messages = object(parsedBody)?.["messages"];
   if (!Array.isArray(messages)) return estimateTokens(rawBody);

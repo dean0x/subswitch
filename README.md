@@ -785,7 +785,7 @@ model: together:<model-id>   # replace with a Together model ID available to you
   output cap, 16,384 tokens, as the max output of each row. This value is UNCONFIRMED
   too. SubSwitch sends the smallest of the request `max_tokens`,
   `providers.together.outputCap` and this value.
-- A request with an image to a row with images `no` gets a local 400
+- If a model does not support pictures, the relay rejects a user picture with HTTP 400
   (`Together model does not support images`). Nothing goes upstream.
 
 ### Together key
@@ -860,7 +860,9 @@ Together has no budgets and no per-key spend caps, and SubSwitch has no spend co
 Each Together request sends the conversation to Together: the system prompt, the
 messages, the tool definitions, the tool results (which can hold the contents of files
 that tools read) and supported user pictures. Together's terms and data policies apply to this data.
-Together gets a short text instead of a picture in a tool result or a user picture with an invalid source.
+The relay replaces each picture in a tool result with a short text.
+If the model supports pictures, the relay also replaces each user picture that has an invalid source.
+If one request needs more than 1,500 replacements, the relay returns HTTP 400. Start a new session.
 Together thinking is not shown to the client. SubSwitch keeps the reasoning of a turn in
 process memory and sends it back to Together on the next request of the same
 conversation:
