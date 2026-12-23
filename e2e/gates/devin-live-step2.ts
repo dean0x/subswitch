@@ -154,7 +154,7 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
     }
     timer = setInterval(matched, 25); timer.unref();
     const fake = dry ? await (await import("../../test/helpers/devin-fake-acp.js")).prepareDevinFake(root, `step2:${scenario}`) : undefined;
-    const env = { PATH: fake?.path ?? caller["PATH"], HOME: home, TMPDIR: root,
+    const env = { ...caller, PATH: fake?.path ?? caller["PATH"], HOME: home, TMPDIR: root,
       XDG_DATA_HOME: dry ? join(root, "simulated-data") : devinDataHome(caller, realHome) };
     if (dry) await mkdir(env.XDG_DATA_HOME, { mode: 0o700 });
     const config = loadConfig({ cwd: root, env: {}, globalConfigPath: false });

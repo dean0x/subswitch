@@ -20,14 +20,15 @@ const scenarios = [
   ["different", "founder", 3, 3, "different_form"], ["absent", "not_seen", 7, 3, "not_seen"],
   ["leftover", "founder", 7, 3, "confirmed"], ["phrase", "founder", 3, 3, "confirmed"],
   ["unseen", "not_seen", 7, 3, "confirmed"], ["short-hold", "founder", 5, 3, "confirmed"],
-  ["no-edit", "not_seen", 7, 3, "confirmed"],
+  ["no-edit", "not_seen", 7, 3, "confirmed"], ["env", "pass", 7, 3, "confirmed"],
   ...["UPH", "UHP", "PUH", "PHU", "HUP", "HPU"].map(order => [order, "pass", 7, 3, "confirmed"] as const),
 ] as const;
 describe("step 2 simulated CLI", { concurrency: 2 }, () => {
 for (const [scenario, outcome, prompts, starts, form] of scenarios) {
   it(`records the dry-run outcome for ${scenario}`, async t => {
     const { args, io, root, out } = await setup(t);
-    const code = await runDevinGate(args, io, scenario);
+    const env = scenario === "env" ? { LANG: "C", SUBSWITCH_FIXTURE_EXTRA: "fixture" } : io.env;
+    const code = await runDevinGate(args, { ...io, env }, scenario);
     assert.equal(code, outcome === "pass" ? 0 : 1, out.at(-1)?.slice(0, 500));
     const files = await readdir(root);
     assert.equal(files.length, 1);

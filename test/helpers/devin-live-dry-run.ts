@@ -18,6 +18,7 @@ export async function dryDevinTurn(optsIn: {
     update("usage_update", scenario === "split-order" ? { usage: counts } : counts);
   };
   if (text.includes("built-in edit tool")) {
+    if (scenario === "env" && (process.env["LANG"] !== "C" || process.env["SUBSWITCH_FIXTURE_EXTRA"] !== undefined)) { fail(); return; }
     if (scenario === "no-edit") { send("No edit tool available."); end(); return; }
     if (scenario === "edit") await writeFile(join(root, "edit-canary.txt"), "X");
     report("tool_call", { toolCallId: "edit", name: "edit", status: "pending" });
