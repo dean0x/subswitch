@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { err } from "../../src/result.js";
-import { allowOnce, fixture, nameCall, named, rejectOnce, sample, selected } from "../helpers/acp-client.js";
+import { allowOnce, fixture, nameCall, named, rejectOnce, sample, selected, update } from "../helpers/acp-client.js";
 
 const allowAlways = { kind: "allow_always", optionId: "always" };
 const rejectAlways = { kind: "reject_always", optionId: "never" };
@@ -13,6 +13,19 @@ it("refuses a second prompt while the first prompt runs", async (t) => {
   assert.deepEqual(await f.prompt(), err("conversation_busy"));
   f.finish();
   assert.ok((await turn).ok);
+});
+
+it("accepts a quiet update between two prompts", async (t) => {
+  const f = fixture(t);
+  assert.ok((await f.open()).ok);
+  for (let round = 0; round < 2; round++) {
+    const turn = f.prompt();
+    f.finish();
+    assert.ok((await turn).ok);
+    f.send(update("available_commands_update"));
+  }
+  assert.deepEqual(f.updates, Array.from({ length: 2 }, () => ({ sessionUpdate: "available_commands_update" })));
+  assert.equal(f.stopped(), false);
 });
 
 it("answers an unknown method with -32601 and stops", async (t) => {

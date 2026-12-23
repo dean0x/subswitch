@@ -127,6 +127,17 @@ const held = async (h: ReturnType<typeof rig>, before?: (p: Peer) => void) => {
   return { ...start, id: call.id, history: [...start.history, assistant([call])] };
 };
 
+it("restarts the idle timer on a hidden thought", async () => {
+  const h = rig({}, { streamIdleTimeoutMs: 50 });
+  const { peer: p, reply } = await begin(h);
+  h.advance(49);
+  p.context.onUpdate({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "private" } });
+  h.advance(49);
+  assert.deepEqual([reply.text, reply.errors], [[], []]);
+  h.advance(1);
+  assert.deepEqual(reply.errors, [["stream_idle", undefined]]);
+});
+
 it("matches reversed parallel results by ID and continues a second round on one prompt", async () => {
   const h = rig();
   const { history, reply, peer: p } = await begin(h);
