@@ -13,7 +13,7 @@ it("does not combine signals from separate tool calls and reads nested usage", a
   const { args, io, out } = await setup(t);
   const code = await runDevinGate(args, io, "split-order");
   const report = JSON.parse(out.at(-1) ?? "{}");
-  assert.deepEqual([code, report.checks.roundtrip, report.order.O3, report.usage.scope], [1, "not_seen", [], "looks_session"]);
+  assert.deepEqual([code, report.checks.roundtrip, report.order.O3, report.usage.scope], [1, "not_seen", [], "unknown_probably_session"]);
   assert.equal(report.outcome, "not_seen");
   assert.deepEqual(report.notSeen, ["checks.edit", "checks.roundtrip"]);
   assert.deepEqual(report.unconfirmedForms, ["A", "O4"]);
@@ -50,6 +50,8 @@ it("prints the closed model, limits and exact prompt list without a start", asyn
   assert.match(out.join("\n"), /swe-2-flash-medium; 9 ACP starts; 14 prompts; 540 s per ACP;.*900 s total/u);
   assert.match(out.join("\n"), /extra usage and auto-reload/u);
   assert.ok(out.includes("Prompts 5 to 9 run first."));
+  assert.ok(out.includes("6. Call ProbeLeft and ProbeRight together, before either returns. After both results, name 20 animals."));
+  assert.ok(out.includes("7. Call ProbeSlow once. After its result, reply with one word."));
   assert.equal(out.filter(line => /^\d\. /u.test(line)).length, 9);
   assert.equal(out.filter(line => /^Repeat of [1-4],/u.test(line)).length, 4);
   assert.deepEqual(await readdir(root), []);

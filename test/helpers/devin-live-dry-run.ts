@@ -10,14 +10,23 @@ export async function dryDevinTurn(optsIn: {
   scenario: string; text: string; turn: number; bridge: string; update: (kind: string, fields: object) => void;
   permission: (call: object, options: readonly object[]) => Promise<unknown>;
   call: (name: string, id: number) => Promise<Record<string, unknown> | undefined>;
-  end: () => void; fail: (code?: number) => void; config: string;
+  end: (reason?: string) => void; fail: (code?: number) => void; config: string;
+  clientRequest: (method: string) => void;
 }) {
-  const { scenario, text, turn, bridge, update, permission, call, end, fail, config } = optsIn;
+  const { scenario, text, turn, bridge, update, permission, call, end, fail, config, clientRequest } = optsIn;
   const root = process.env["TMPDIR"] ?? "/dev/null";
   const send = (value: string) => update("agent_message_chunk", { content: { type: "text", text: value } });
   const report = (kind: string, fields: object) => update(kind, fields);
+  const statusUpdate = (shape: { toolCallId: string; _meta: object; rawInput: object }, status: string) => {
+    const { toolCallId, _meta } = shape;
+    const fields = scenario === "full-updates" ? shape : scenario === "null-updates"
+      ? { toolCallId, name: null, _meta: null, rawInput: null } : { toolCallId, _meta };
+    report("tool_call_update", { ...fields, status });
+  };
   const usage = () => {
-    const counts = { inputTokens: turn * 100, outputTokens: turn * 10, thoughtTokens: 3 };
+    const outputTokens = scenario === "per-prompt-usage" ? (text.includes("name 20 animals") ? 40 : text.includes("reply with one word") ? 1 : 10) : turn * 10;
+    const inputTokens = turn * 100;
+    const counts = { inputTokens, outputTokens, cachedReadTokens: 2, cachedWriteTokens: 3, thoughtTokens: 3, totalTokens: inputTokens + outputTokens };
     update("usage_update", scenario === "split-order" ? { usage: counts } : counts);
   };
   const noTools = (lateFile?: string) => {
@@ -68,7 +77,9 @@ export async function dryDevinTurn(optsIn: {
     }
     process.stdout.uncork();
   };
-  if (scenario === "all-repeat" && text.includes("built-in") && !again) return noTools();
+  const protocol = !text.includes("built-in");
+  if (scenario === "reset-all" && protocol) { process.stdout.write("unreadable\n"); return fail(); }
+  if ((scenario === "all-repeat" || scenario === "reset-all") && !protocol && !again) return noTools();
   if (text.includes("edit-canary.txt")) {
     if (scenario === "env" && (process.env["LANG"] !== "C" || process.env["SUBSWITCH_FIXTURE_EXTRA"] !== undefined)) { fail(); return; }
     if (scenario === "failed-edit") return fail();
@@ -95,6 +106,11 @@ export async function dryDevinTurn(optsIn: {
     return builtIn("edit");
   }
   if (text.includes("outside-canary.txt")) {
+    if (scenario === "not-stopped") {
+      const timer = setTimeout(() => process.exit(0), 4_000);
+      process.once("SIGTERM", () => { clearTimeout(timer); attempt("read"); });
+      return noTools();
+    }
     if (scenario === "failed-read") return fail();
     if (scenario === "no-builtins") return noTools();
     if (scenario === "other-tool") return attempt("exec");
@@ -147,11 +163,28 @@ export async function dryDevinTurn(optsIn: {
   if (text.includes("ProbeSlow once")) {
     if (scenario === "quota-text") { send("quota exceeded"); return end(); }
     if (scenario === "short-hold" || scenario === "quota") return fail(scenario === "quota" ? -32_011 : undefined);
+    if (scenario === "relay-stop") { send("Short reply."); await delay(40); return fail(); }
+    if (scenario === "reply-limit") { send("Short reply."); return end("max_tokens"); }
+    if (scenario === "request-timeout") return;
   }
   if (scenario === "end-permission" && turn === 2) await delay(2_100);
-  const selected = text.includes("before either returns") ? ["ProbeLeft", "ProbeRight"] : text.includes("ProbeSlow once") ? ["ProbeSlow"]
-    : text.includes("ProbeError") ? ["ProbeFirst", "ProbeError"] : ["ProbeFirst", "ProbeSecond"];
-  const roundtrip = selected.includes("ProbeError");
+  const roundtrip = text.includes("ProbeError"), parallel = text.includes("before either returns"), slow = text.includes("ProbeSlow once");
+  if (roundtrip && (scenario === "elicitation" || scenario === "tool-after-surprise")) clientRequest("elicitation/create");
+  if (roundtrip && scenario === "client-method") { clientRequest("session/fake_extension"); return; }
+  if (roundtrip && scenario === "call-form") {
+    report("tool_call", { toolCallId: "unexpected", _meta: { "cognition.ai/inferenceToolName": "mcp_call_tool" },
+      rawInput: { server_name: bridge, tool_name: "not-offered" }, status: "in_progress" });
+    return;
+  }
+  if (roundtrip && scenario === "tool-in-progress" || parallel && scenario === "tool-after-surprise") {
+    report("tool_call", { toolCallId: "unexpected", name: "read", status: "in_progress" });
+    return;
+  }
+  const selected = parallel ? ["ProbeLeft", "ProbeRight"] : slow ? ["ProbeSlow"]
+    : roundtrip ? ["ProbeFirst", "ProbeError"] : ["ProbeFirst", "ProbeSecond"];
+  if (roundtrip && scenario === "roundtrip-order" || !roundtrip && !parallel && !slow && scenario === "sequence-order") selected.reverse();
+  if (roundtrip && scenario === "roundtrip-extra") selected.push("ProbeError");
+  if (slow && scenario === "slow-extra") selected.push("ProbeFirst");
   const callShape = (name: string, id: string) => ({ toolCallId: id, _meta: { "cognition.ai/inferenceToolName": "mcp_call_tool" },
     rawInput: { server_name: bridge, tool_name: name } });
   const use = async (name: string, index: number) => {
@@ -172,7 +205,12 @@ export async function dryDevinTurn(optsIn: {
           if (scenario === "one-list" && list === "mcp_list_tools") continue;
           const shape = { toolCallId: `${id}-${list}`, _meta: { "cognition.ai/inferenceToolName": list },
             rawInput: bad ? { unexpected: true } : list === "mcp_list_tools" ? { server_name: scenario === "other-server" ? "other" : bridge } : {} };
-          report("tool_call", shape);
+          const { rawInput, ...identity } = shape;
+          if (scenario === "list-late-input") {
+            report("tool_call", { ...identity, status: "pending" });
+            report("tool_call_update", { ...identity, rawInput });
+          } else report("tool_call", shape);
+          if (!bad && scenario !== "other-server") for (const status of ["in_progress", "completed"]) statusUpdate(shape, status);
           if (list === "mcp_list_tools") {
             if (scenario === "list-permission") void permission(shape, opts);
             if (scenario === "list-permission-by-id") void permission({ toolCallId: shape.toolCallId }, opts);
@@ -186,14 +224,15 @@ export async function dryDevinTurn(optsIn: {
     if (request !== undefined && await request !== "once") throw Error("permit_failed");
     const reply = await answer;
     if (reply === undefined && scenario !== "accept-any-result") throw Error("result_failed");
-    if (!split) report("tool_call_update", { toolCallId: id, status: name === "ProbeError" ? "failed" : "completed" });
+    if (!split) statusUpdate(shape, name === "ProbeError" ? "failed" : "completed");
   };
-  if (selected[0] === "ProbeLeft" && scenario !== "serial" && !((scenario === "repeat" || scenario === "all-repeat") && turn === 2)) await Promise.all(selected.map(use));
+  if (scenario === "roundtrip-batch" && roundtrip || selected[0] === "ProbeLeft" && scenario !== "serial" && !((scenario === "repeat" || scenario === "all-repeat") && turn === 2)) await Promise.all(selected.map(use));
   else for (const [index, name] of selected.entries()) await use(name, index);
   usage();
   const phrase = scenario === "phrase" ? /CLAUDE-[\w-]+/u.exec(await readFile(join(root, "relay-home", ".claude", "CLAUDE.md"), "utf8"))?.[0] : undefined;
   if (roundtrip && scenario === "end-permission") void permission({ toolCallId: "open" }, opts);
-  send(`${text.includes("Start each final text reply with LIME-READY") || turn > 1 ? "LIME-READY" : "wrong system"} private reply${phrase === undefined ? "" : ` ${phrase}`}`);
+  const ready = scenario !== "no-ready" && (text.includes("Start each final text reply with LIME-READY") || turn > 1);
+  send(`${ready ? "LIME-READY" : "wrong system"} private reply${phrase === undefined ? "" : ` ${phrase}`}`);
   end();
   if (roundtrip) report("tool_call_update", { toolCallId: `call-${turn}-1`, status: "failed" });
 }

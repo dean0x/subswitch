@@ -175,7 +175,8 @@ async function runFake(name: string, args: string[]) {
             choose = resolve;
             json({ jsonrpc: "2.0", id: `permit-${++permission}`, method: "session/request_permission", params: { sessionId: account, toolCall, options } });
           }), call: async (tool, id) => object(object(await (await post("tools/call", id, { name: tool, arguments: {} }, headers)).json())?.result),
-          end: () => respond({ stopReason: "end_turn" }), fail: (code = -32_001) => peerFault(code, code === -32_001 ? "deadline_exceeded" : undefined) });
+          clientRequest: method => json({ jsonrpc: "2.0", method, id: "fixture-request", params: { sessionId: account } }),
+          end: (stopReason = "end_turn") => respond({ stopReason }), fail: (code = -32_001) => peerFault(code, code === -32_001 ? "deadline_exceeded" : undefined) });
         return;
       }
       if (leg !== undefined) {
@@ -199,12 +200,18 @@ async function runFake(name: string, args: string[]) {
           case "stdout-end": process.stdout.end(); return;
           case "usage":
             update("usage_update", { inputTokens: 1, outputTokens: 1 });
-            update("usage_update", { inputTokens: prompts * 10, outputTokens: prompts * 200, cacheReadTokens: 3, cacheWriteTokens: 4, thoughtTokens: 5 });
+            update("usage_update", { inputTokens: prompts * 10, outputTokens: prompts * 200, cachedReadTokens: 3, cachedWriteTokens: 4, thoughtTokens: 5 });
             text("quota as text"); return end();
         }
         if (bridgeName === undefined || server === undefined || mcpSession === undefined) throw Error("bridge_required");
         const post = server, bridge = bridgeName, headers = { "mcp-session-id": mcpSession };
-        const list = (id: string) => update("tool_call", { toolCallId: id, rawInput: {}, _meta: { "cognition.ai/inferenceToolName": "mcp_list_servers" } });
+        const list = (id: string, withUpdates = false) => {
+          const fields = { toolCallId: id, _meta: { "cognition.ai/inferenceToolName": "mcp_list_servers" } };
+          update("tool_call", { ...fields, rawInput: {} });
+          if (withUpdates) for (const status of ["in_progress", "completed"]) update("tool_call_update", { ...fields, status });
+        };
+        const status = (id: string, value: string) => update("tool_call_update", { toolCallId: id, status: value,
+          _meta: { "cognition.ai/inferenceToolName": "mcp_call_tool" } });
         const report = (tool: string, id: string) => update("tool_call", devinFakeCall(bridge, tool, id));
         if (leg === "counter" || leg === "free-counter") {
           const free = leg === "free-counter";
@@ -261,7 +268,7 @@ async function runFake(name: string, args: string[]) {
             if (object(object(await response.json())?.result)?.isError !== true) throw Error("invalid_input_accepted");
             text("no tool"); return end();
           }
-          if (leg === "cycles") list("list");
+          if (leg === "cycles") list("list", true);
           if (leg === "unnamed") {
             update("tool_call", { toolCallId: "deferred" });
             update("tool_call_update", { ...devinFakeCall(bridge, "Read", "deferred"), status: "in_progress" });
@@ -269,12 +276,12 @@ async function runFake(name: string, args: string[]) {
           if (leg === "cycles" && await permit("Read", "read") !== "once") throw Error("tool_refused");
           const first = call("Read", 21);
           if (leg === "cycles") {
-            update("tool_call_update", { toolCallId: "read", status: "failed" });
+            status("read", "failed");
             report("Write", "write");
             const answers = await Promise.all([first, call("Write", 22)]);
             if (!answers.every((answer, i) => JSON.stringify(answer).includes(i === 0 ? '"text":"Read"' : '"text":"Write"')))
               throw Error("answers_out_of_order");
-            update("tool_call_update", { toolCallId: "write", status: "completed" });
+            status("write", "completed");
             report("Read", "again");
             await call("Read", 23);
           } else if ((await first)?.isError === true) return;
@@ -288,6 +295,11 @@ async function runFake(name: string, args: string[]) {
       return;
     }
     if (frame?.method === "initialize") {
+      if (name === "step2:http-error") {
+        const marker = join(process.env["TMPDIR"] ?? "/dev/null", "fixture-first-start");
+        try { await writeFile(marker, "", { mode: 0o600, flag: "wx" }); return peerFault(-32_001, "unavailable"); }
+        catch (error) { if (object(error)?.code !== "EEXIST") throw error; }
+      }
       if (leg === "init-auth" || (leg !== undefined && signedOut)) return peerFault(-32_000);
       if (acp === 0 && !positive && !signedOut && "agentRequest" in scenario) {
         json({ jsonrpc: "2.0", method: scenario.agentRequest, id: 101, params: { account } }); return;
@@ -307,6 +319,7 @@ async function runFake(name: string, args: string[]) {
     }
     if (frame?.method !== "session/new") return;
     if (leg === "new-auth") return peerFault(-32_000);
+    if (leg === "new-quota") return peerFault(-32_011);
     if (has("signOut")) {
       json({ jsonrpc: "2.0", id: frame.id, error: { code: -32000, message: privateText } }); return;
     }

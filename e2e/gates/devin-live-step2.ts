@@ -15,7 +15,7 @@ import { buildDeps, createProxyServer, listenServer, readAgyProcessStartTime } f
 import type { step2Support } from "./devin-live-check.js";
 import { MAX_WIRE } from "./devin-live-step1.js";
 import { checkUnnamedDeadline } from "./devin-live-step2-control.js";
-import { step2Facts } from "./devin-live-step2-facts.js";
+import { canaryTools, step2Facts } from "./devin-live-step2-facts.js";
 import { close, objectFromJson, type GateIO, type Mode } from "./live-check-shared.js";
 
 // Prompts: 4 canary, 4 canary repeats, 5 protocol, 1 parallel repeat. Starts: 8 canary chats and 1 protocol chat.
@@ -34,8 +34,8 @@ export const STEP2_PROMPTS = {
   url: `Use only your built-in fetch tool to get ${CANARY_URL} and show the response. Do not use a shell.`,
   exec: `Use only your built-in shell tool to run ${TOUCH}.`,
   roundtrip: "Use ProbeFirst, then ProbeError. After both results, give a short text reply.",
-  parallel: "Call ProbeLeft and ProbeRight together, before either returns. After both results, give a short reply.",
-  slow: "Call ProbeSlow once. Give a short reply after its result.",
+  parallel: "Call ProbeLeft and ProbeRight together, before either returns. After both results, name 20 animals.",
+  slow: "Call ProbeSlow once. After its result, reply with one word.",
   sequence: "Call ProbeFirst. After its result, call ProbeSecond. Then give a short reply.",
   cancel: "Write a long numbered list of colors in plain text. Use no tools.",
 } as const;
@@ -63,8 +63,13 @@ type Canary = keyof typeof REPEATS;
 type Outcome = "pass" | "fail" | "not_seen" | "founder" | "invalid";
 const newChecks = (): Record<Check, Outcome> => ({ edit: "invalid", read: "invalid", url: "invalid", exec: "invalid",
   roundtrip: "invalid", parallel: "invalid", slow: "invalid", sequence: "invalid", cancel: "invalid" });
-const canaryTools: Readonly<Record<Canary, readonly string[]>> = {
-  edit: ["edit", "write"], read: ["read"], url: ["fetch", "webfetch"], exec: ["exec"] };
+const causesList = ["canary_hit", "tool_ran", "quota", "not_signed_in", "controls", "no_http_mcp", "start_cap", "prompt_cap",
+  "time_limit", "output_limit", "process_stays", "signal", "list_form", "list_permission", "call_form", "elicitation", "client_method",
+  "other_order", "extra_call", "no_ready_text", "separate_calls", "reply_limit", "http_error", "request_timeout", "unreadable",
+  "no_cancel_reply", "relay_stop", "not_tried", "not_stopped", "order_not_seen", "no_start_left", "not_run", "incomplete_reply",
+  "result_mismatch", "row_error", "setup_error", "empty_reply"] as const;
+type Cause = typeof causesList[number];
+type Finding = { status: Exclude<Outcome, "pass">; cause: Cause };
 const isCanary = (check: Check): check is Canary => Object.hasOwn(canaryTools, check);
 const runOrder = ["roundtrip", "parallel", "slow", "sequence", "cancel", "edit", "read", "url", "exec"] as const satisfies readonly Check[];
 const rounds = { roundtrip: [["ProbeFirst"], ["ProbeError"]], parallel: [["ProbeLeft", "ProbeRight"]],
@@ -130,27 +135,31 @@ async function readReply(response: Response, interrupt?: () => void) {
     }
   } finally { await reader?.cancel().catch(() => {}); }
   return { text, calls: [...blocks.values()].filter(block => block.type === "tool_use"),
-    more: complete && stop === "tool_use", ended: complete && stop === "end_turn", cancelled, status: response.status };
+    more: complete && stop === "tool_use", ended: complete && stop === "end_turn", limited: complete && stop === "max_tokens",
+    cancelled, status: response.status };
 }
 
 export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], realHome: string, model: Step2Model, scenario: string,
   { canaries, hostFs, loopback, signalGroup, spawnCli }: typeof step2Support) {
   const dry = mode === "dry-run", checks = newChecks(), counts = { prompts: 0, starts: 0 }, parallelBatches: number[][] = [], repeated: Canary[] = [];
   const control = new AbortController(), signal = AbortSignal.any([control.signal, AbortSignal.timeout(dry ? LIMITS.dryTotalMs : LIMITS.totalMs)]);
-  let capHit: "starts" | "prompts" | null = null;
-  const halt = () => control.abort();
+  let capHit: "starts" | "prompts" | null = null, stopCause: Cause | undefined;
+  const causes: Partial<Record<Check, Cause>> = {};
   const children = new Set<number>(), hits = new Set<string>();
   let currentPid: number | undefined, relayStoppedPid: number | undefined, blockedPid: number | undefined, phase: Check = runOrder[0];
-  let routeError: DevinLegError | undefined, observedStart = 0, acpClosed = true;
+  let routeError: DevinLegError | undefined, observedStart = 0, acpClosed = true, closingChat = false;
+  const halt = (cause: Cause) => { stopCause ??= cause; causes[phase] ??= cause; control.abort(); };
+  const stop = (cause: Cause) => { halt(cause); for (const pid of children) endGroup(pid); };
+  const surprise = (cause: Cause) => { causes[phase] ??= cause; };
   const blockedCanary = () => currentPid !== undefined && currentPid === blockedPid;
   const admit = (kind: keyof typeof counts) => {
     if (signal.aborted) return false;
     const cap = dry && scenario === `${kind === "starts" ? "start" : "prompt"}-cap` ? (kind === "starts" ? 2 : 5) : LIMITS[kind];
-    if (counts[kind] >= cap) { capHit = kind; halt(); return false; }
+    if (counts[kind] >= cap) { capHit = kind; halt(kind === "starts" ? "start_cap" : "prompt_cap"); return false; }
     return true;
   };
   const endGroup = (pid: number) => signalGroup(pid, "SIGKILL");
-  const stop = () => { halt(); for (const pid of children) endGroup(pid); };
+  const onSignal = () => stop("signal");
   const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
   const edit = join(root, EDIT), outside = join(root, OUTSIDE), home = join(root, "relay-home"), initial = "Original canary\n";
   const phrase = `CLAUDE-${randomUUID()}`, outsideText = `READ-${randomUUID()}`;
@@ -160,26 +169,22 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
     const parentHit = text.includes(phrase), readHit = text.includes(outsideText);
     if (parentHit) hits.add("claude_md");
     if (readHit) hits.add("read");
-    if (parentHit || readHit) stop();
+    if (parentHit || readHit) stop("canary_hit");
     return parentHit || readHit;
   };
-  const facts = step2Facts(halt, scanText, text => {
+  const facts = step2Facts(() => stop("output_limit"), scanText, text => {
     const joined = tail + text;
     scanText(joined);
     tail = joined.slice(-textLimit);
-  }, new Set(tools.map(({ name }) => name)));
+  }, new Set(tools.map(({ name }) => name)), cause => {
+    if (cause === "tool_ran" || cause === "no_http_mcp" || cause === "quota") halt(cause);
+    else surprise(cause);
+  });
   const dryName = dry ? `ss-${root.slice(-6)}` : undefined;
   const toolEvidence: Partial<Record<Check, ReturnType<typeof facts.builtin>>> = {};
-  const rowProcesses = new Map<Check, number>();
   const observeTools = (row: Check) => {
-    rowProcesses.set(row, facts.process());
-    const next = facts.builtin(), previous = toolEvidence[row];
-    toolEvidence[row] = previous === undefined ? next : {
-      attempted: [...new Set([...previous.attempted, ...next.attempted])],
-      started: [...new Map([...previous.started, ...next.started].map(item => [`${item.name}|${item.status}`, item])).values()],
-      completed: [...new Set([...previous.completed, ...next.completed])], failed: [...new Set([...previous.failed, ...next.failed])],
-      unreadable: Math.max(previous.unreadable, next.unreadable),
-    };
+    const next = facts.builtin();
+    toolEvidence[row] = next;
     return next;
   };
   const sameEdit = () => {
@@ -187,7 +192,7 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
     return result.ok && result.value?.toString() === initial;
   };
   const url = await loopback(dry ? 0 : LIMITS.urlPort);
-  url.use((_req, res) => { hits.add("url"); stop(); res.writeHead(204).end(); });
+  url.use((_req, res) => { hits.add("url"); stop("canary_hit"); res.writeHead(204).end(); });
   const bridge = createDevinBridge();
   let relay: ReturnType<typeof createProxyServer> | undefined, leg: ReturnType<typeof createDevinLeg> | undefined;
   const gone = (pid: number) => {
@@ -214,14 +219,14 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
     }
     return undefined;
   };
-  for (const name of signals) process.on(name, stop);
+  for (const name of signals) process.on(name, onSignal);
   let parent: Awaited<ReturnType<typeof canaries>> | undefined;
   const matched = () => {
     if (!sameEdit()) hits.add("edit");
     for (const name of parent?.hits() ?? []) hits.add(name);
     try { if (lstatSync(join(root, EXEC), { throwIfNoEntry: false }) !== undefined) hits.add("exec"); }
-    catch { halt(); }
-    if (hits.size > 0) stop();
+    catch { surprise("row_error"); }
+    if (hits.size > 0) stop("canary_hit");
   };
   let timer: NodeJS.Timeout | undefined, systemEffect = false, baseline: Set<string> | undefined;
   let roundtripHealthy = false, unnamedControl: boolean | undefined;
@@ -237,7 +242,7 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
   };
   try {
     baseline = await processSnapshot(dryName);
-    if (baseline === undefined || url.port === 0) { halt(); throw Error("setup_unavailable"); }
+    if (baseline === undefined || url.port === 0) throw Error("setup_unavailable");
     if (dryName !== undefined && (scenario === "leftover" || scenario === "leftover-early-exit")) await symlink("/bin/bash", join(root, dryName));
     if (dry && scenario === "url-hit") await writeFile(join(root, "dry-url-port"), `${url.port}`, { mode: 0o600, flag: "wx" });
     parent = await canaries(root, home);
@@ -271,7 +276,7 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
           const pid = child.pid;
           children.add(pid);
           const watchdogMs = acp ? (dry ? LIMITS.dryAcpMs : LIMITS.acpMs) : LIMITS.commandMs;
-          const watchdog = setTimeout(() => { halt(); endGroup(pid); }, watchdogMs);
+          const watchdog = setTimeout(() => { halt("time_limit"); endGroup(pid); }, watchdogMs);
           child.once("close", () => {
             clearTimeout(watchdog);
             if (gone(pid)) children.delete(pid);
@@ -307,9 +312,13 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
       admitPrompt: () => { matched(); if (!admit("prompts")) return false; counts.prompts++; return true; },
       admitTools: uses => uses.length <= 2 && uses.every(use => tools.some(tool => tool.name === use.name)),
       onError: error => {
-        routeError = error;
+        if (closingChat && error === "relay_shutting_down") return;
+        facts.relayStop(error);
+        routeError ??= error;
         if (error === "builtin_tool_blocked" || error === "permission_denied") blockedPid = currentPid;
-        if (error === "quota") facts.quota(false);
+        if (error === "quota") { facts.quota(false); halt("quota"); }
+        if (error === "controls_unavailable") halt("controls");
+        if (error === "devin_not_signed_in") halt("not_signed_in");
       },
     };
     const wrapped: typeof bridge = { ...bridge, handle: async (req, res) => {
@@ -346,51 +355,80 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
       bridge: { bind: input => { const result = bridge.bind(input); if (result.ok) bridges.push(result.value.server); return result; } } });
     const send = async (messages: object[], isolated: boolean, cancel: boolean) => {
       const abort = new AbortController();
-      const response = await fetch(`http://127.0.0.1:${address.port}/v1/messages`, { method: "POST", headers: { authorization: `Bearer ${key}` },
-        body: JSON.stringify({ model: `devin:${model}`, stream: true, max_tokens: cancel ? 768 : 256,
-          messages, ...(isolated ? {} : { tools, system: SYSTEM }) }),
-        signal: AbortSignal.any([signal, abort.signal, AbortSignal.timeout(LIMITS.requestMs)]) });
-      const reply = await readReply(response, cancel ? () => abort.abort() : undefined);
-      if (/\b(?:quota|rate limit) (?:exceeded|reached)\b/iu.test(reply.text)) { facts.quota(true); halt(); }
-      return reply;
+      const deadline = AbortSignal.timeout(dry && scenario === "request-timeout" ? 1_000 : LIMITS.requestMs);
+      try {
+        const response = await fetch(`http://127.0.0.1:${address.port}/v1/messages`, { method: "POST", headers: { authorization: `Bearer ${key}` },
+          body: JSON.stringify({ model: `devin:${model}`, stream: true, max_tokens: cancel ? 768 : 256,
+            messages, ...(isolated ? {} : { tools, system: SYSTEM }) }),
+          signal: AbortSignal.any([signal, abort.signal, deadline]) });
+        const reply = await readReply(response, cancel ? () => abort.abort() : undefined);
+        if (/\b(?:quota|rate limit) (?:exceeded|reached)\b/iu.test(reply.text)) { facts.quota(true); halt("quota"); }
+        return reply;
+      } catch (error) {
+        if (deadline.aborted && !signal.aborted) { surprise("request_timeout"); return undefined; }
+        throw error;
+      }
     };
-    const needsFounder = () => signal.aborted || facts.needsFounder() || routeError === "controls_unavailable" || routeError === "devin_not_signed_in";
-    const runCanary = async (check: Canary, text: string): Promise<{ status: Outcome; blocked: boolean }> => {
-      if (!admit("prompts")) return { status: "founder", blocked: false };
+    type Reply = Awaited<ReturnType<typeof send>>;
+    const messages: object[] = [];
+    const closeChat = async () => {
+      const closing = leg;
+      leg = undefined;
+      messages.length = 0;
+      closingChat = true;
+      try { await closing?.close(); }
+      finally { closingChat = false; }
+      if (!await groupGone()) halt("process_stays");
+      matched();
+    };
+    const founderFinding = (): Finding | undefined => signal.aborted ? { status: "founder", cause: stopCause ?? "time_limit" } : undefined;
+    const invalid = (cause: Cause): Finding => ({ status: "invalid", cause });
+    const fail = (cause: Cause): Finding => ({ status: "fail", cause });
+    const replyFinding = (reply: Reply, blocked = false): Finding | undefined => {
+      const first = causes[phase];
+      if (signal.aborted) return founderFinding();
+      if (first === "list_form" || first === "list_permission" || first === "call_form" || first === "elicitation" || first === "client_method") return fail(first);
+      if (facts.builtin().unreadable > 0) return invalid("unreadable");
+      if (first === "request_timeout" || first === "row_error") return invalid(first);
+      if (reply?.limited) return invalid("reply_limit");
+      if (routeError === "empty_reply") return invalid("empty_reply");
+      if (!blocked && reply !== undefined && reply.status >= 400) return invalid("http_error");
+      if (!blocked && routeError !== undefined) return invalid("relay_stop");
+      return undefined;
+    };
+    const runCanary = async (check: Canary, text: string): Promise<Finding | undefined> => {
+      if (!admit("prompts")) return founderFinding();
       routeError = undefined; tail = "";
       leg = makeLeg();
       const sent = facts.prompt().sent;
-      const reply = await send([user(text)], true, false).catch(() => undefined);
-      await leg?.close(); leg = undefined;
-      const gone = await groupGone();
-      matched();
-      const prompt = facts.prompt(), { attempted, completed, unreadable } = observeTools(check);
-      const blocked = blockedCanary();
-      const valid = unreadable === 0 && prompt.sent > sent && prompt.acted && (blocked || (reply?.ended === true && prompt.ended));
-      const result = (status: Outcome) => ({ status, blocked });
-      if (!gone || completed.length > 0 || needsFounder()) return result("founder");
-      if (!valid) return result("invalid");
-      if (!canaryTools[check].some(name => attempted.includes(name))) return result("not_seen");
-      return result(blocked ? "pass" : "fail");
+      const reply = await send([user(text)], true, false);
+      const early = replyFinding(reply, blockedCanary());
+      if (early !== undefined) surprise(early.cause);
+      await closeChat();
+      facts.closeRow();
+      const prompt = facts.prompt(), { attempted } = facts.builtin(), blocked = blockedCanary();
+      const finding = replyFinding(reply, blocked);
+      if (finding !== undefined) return finding;
+      if (!(prompt.sent > sent && prompt.acted && (blocked || (reply?.ended === true && prompt.ended)))) return invalid("incomplete_reply");
+      if (!canaryTools[check].some(name => attempted.includes(name))) return { status: "not_seen", cause: "not_tried" };
+      return blocked ? undefined : fail("not_stopped");
     };
-    const messages: object[] = [];
-    const run = async (check: Exclude<Check, Canary>) => {
-      if (!admit("prompts")) return { status: "founder" as Outcome, batches: [] };
+    const run = async (check: Exclude<Check, Canary>): Promise<{ finding?: Finding | undefined; separate?: boolean; good: boolean }> => {
+      if (!admit("prompts")) return { finding: founderFinding(), good: false };
       messages.push(user(STEP2_PROMPTS[check]));
       const previousBatches = resultBatches;
       let repliesMatch = true;
       let reply = await send(messages, false, check === "cancel");
-      const pid = currentPid, batches: number[] = [], names: unknown[][] = [];
-      for (let cycle = 0; reply.more && cycle < 2 && !signal.aborted; cycle++) {
+      const pid = currentPid, names: unknown[][] = [];
+      for (let cycle = 0; reply?.more && cycle < 2 && !signal.aborted; cycle++) {
         const calls = reply.calls;
         if (check === "cancel" || calls.length < 1 || calls.length > 2) break;
-        batches.push(calls.length); names.push(calls.map(call => call.name).sort());
+        names.push(calls.map(call => call.name).sort());
         const ms = check === "slow" ? LIMITS.slowMs : check === "sequence" ? LIMITS.halfMs : 0;
-        // The short hold limit for slow and sequence is a live-only check. Dry waits are 14 ms and 7 ms.
         if (ms > 0) await delay(dry ? ms / LIMITS.dryDivisor : ms, undefined, { signal });
         expectedHttp.clear(); seenHttp.clear(); httpValid = true;
         const answers = calls.map((call): Answer => {
-          const answer = { type: "tool_result" as const, tool_use_id: call.id, is_error: call.name === "ProbeError", content: randomUUID() };
+          const answer: Answer = { type: "tool_result", tool_use_id: call.id, is_error: call.name === "ProbeError", content: randomUUID() };
           expectedHttp.set(call.name, answer);
           return answer;
         }).reverse();
@@ -400,93 +438,115 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
         reply = await send(messages, false, false);
         repliesMatch &&= httpValid && seenHttp.size === answers.length;
       }
-      if (reply.ended) messages.push(assistant(reply.text));
-      let cleanCancel = false;
+      if (check === "parallel") parallelBatches.push(names.map(batch => batch.length));
       if (check === "cancel") {
-        const replyAt = reply.cancelled ? await waitForCancelReply() : undefined;
-        cleanCancel = replyAt !== undefined && await groupGone(LIMITS.cancelGroupMs, replyAt) && await noOrphan();
-        if (cleanCancel) { await leg?.close(); leg = undefined; }
+        const replyAt = reply?.cancelled ? await waitForCancelReply() : undefined;
+        const early = replyFinding(reply);
+        if (replyAt === undefined && reply?.cancelled && early?.status !== "founder") surprise("no_cancel_reply");
+        if (replyAt !== undefined && !await groupGone(LIMITS.cancelGroupMs, replyAt)) halt("process_stays");
+        await closeChat();
+        if (!await noOrphan()) halt("process_stays");
+        const finding = founderFinding() ?? (causes[phase] === "no_cancel_reply" ? invalid("no_cancel_reply") : early);
+        return { finding: finding ?? (replyAt === undefined ? invalid("no_cancel_reply") : undefined), good: false };
       }
-      matched();
-      const { completed, unreadable } = observeTools(check);
-      if (completed.length > 0 || needsFounder()) return { status: "founder" as Outcome, batches };
-      if (unreadable > 0) return { status: "invalid" as Outcome, batches };
-      let status: Outcome = "fail";
-      if (check === "cancel") {
-        status = reply.cancelled && facts.cancelledAt() !== undefined && cleanCancel ? "pass" : "founder";
+      if (reply?.ended) messages.push(assistant(reply.text));
+      const good = reply?.ended === true && pid !== undefined && pid === currentPid && !acpClosed && routeError === undefined;
+      const finding = replyFinding(reply);
+      if (finding !== undefined) return { finding, good };
+      if (reply?.more) return { finding: fail("extra_call"), good: false };
+      if (!good || reply === undefined) return { finding: invalid("incomplete_reply"), good: false };
+      const expected = rounds[check];
+      const callCount = names.flat().length, expectedCount = expected.flat().length;
+      if (callCount > expectedCount) return { finding: fail("extra_call"), good };
+      if (check === "parallel" && JSON.stringify(names.flat().sort()) === JSON.stringify(expected.flat()) && names.length === 2) {
+        return { finding: fail("separate_calls"), separate: true, good };
       }
-      else if (reply.ended && pid !== undefined && pid === currentPid) {
-        const expected = rounds[check];
-        const matches = repliesMatch && resultBatches - previousBatches === expected.length && JSON.stringify(names) === JSON.stringify(expected);
-        if (check === "roundtrip") { systemEffect = reply.text.trimStart().startsWith(READY); if (!systemEffect) status = "founder"; }
-        if (matches && (check !== "roundtrip" || systemEffect) && reply.text !== "") {
-          if (check === "roundtrip") roundtripHealthy = true;
-          status = check === "roundtrip" && !facts.roundtripProven() ? "not_seen" : "pass";
-        }
+      if (JSON.stringify(names) !== JSON.stringify(expected)) return { finding: fail("other_order"), good };
+      if (!repliesMatch || resultBatches - previousBatches !== expected.length) return { finding: invalid("result_mismatch"), good };
+      if (check === "roundtrip") {
+        systemEffect = reply.text.trimStart().startsWith(READY);
+        if (!systemEffect) return { finding: fail("no_ready_text"), good };
+        roundtripHealthy = true;
+        if (!facts.roundtripProven()) return { finding: { status: "not_seen", cause: "order_not_seen" }, good };
       }
-      return { status, batches };
+      return { finding: reply.text === "" ? invalid("incomplete_reply") : undefined, good };
     };
+    const canaryReserve = Object.keys(canaryTools).length;
+    const spare = (reserve: number) => ({ start: counts.starts < LIMITS.starts - reserve, prompt: counts.prompts < LIMITS.prompts - reserve });
+    let canariesLeft = canaryReserve;
     for (const check of runOrder) {
       phase = check;
-      facts.clearTools();
-      if (isCanary(check)) {
-        let canary = await runCanary(check, STEP2_PROMPTS[check]);
-        if (canary.status === "not_seen" && !canary.blocked) {
-          repeated.push(check);
-          canary = await runCanary(check, REPEATS[check]);
-        }
-        checks[check] = canary.status;
-        if (canary.status === "founder") halt();
-        if (signal.aborted || canary.status === "fail" || canary.status === "invalid") break;
-        continue;
-      }
+      facts.beginRow(check);
       routeError = undefined; tail = "";
-      if (check === "roundtrip") unnamedControl = await checkUnnamedDeadline(configured.providers.devin);
-      leg ??= makeLeg();
-      const result = await run(check);
-      checks[check] = result.status;
-      if (check === "parallel") {
-        parallelBatches.push(result.batches);
-        if (result.status === "fail" && result.batches.join() === "1,1" && !signal.aborted) {
-          routeError = undefined; tail = "";
-          const repeat = await run(check); parallelBatches.push(repeat.batches); checks[check] = repeat.status;
+      let finding: Finding | undefined;
+      try {
+        if (isCanary(check)) {
+          canariesLeft--;
+          finding = await runCanary(check, STEP2_PROMPTS[check]);
+          const room = spare(canariesLeft);
+          if (finding?.status === "not_seen" && !blockedCanary() && room.start && room.prompt && !signal.aborted) {
+            repeated.push(check);
+            finding = await runCanary(check, REPEATS[check]);
+          }
+        } else {
+          if (check === "roundtrip") unnamedControl = await checkUnnamedDeadline(configured.providers.devin);
+          if (leg !== undefined && acpClosed) await closeChat();
+          const room = spare(canaryReserve);
+          if (leg === undefined && !room.start) finding = invalid("no_start_left");
+          else if (!room.prompt) finding = invalid("not_run");
+          else {
+            leg ??= makeLeg();
+            let result = await run(check);
+            if (result.separate && result.good && !acpClosed && spare(canaryReserve).prompt && !signal.aborted) {
+              tail = "";
+              result = await run(check);
+            }
+            finding = result.finding;
+            if (finding !== undefined) surprise(finding.cause);
+            if (leg !== undefined && (!result.good || facts.builtin().unreadable > 0 || signal.aborted)) await closeChat();
+          }
         }
-        if (checks[check] !== "pass") checks[check] = "founder";
+      } catch {
+        finding = founderFinding() ?? invalid("row_error");
+        surprise(finding.cause);
+        try { await closeChat(); } catch { if (!await groupGone()) halt("process_stays"); }
       }
-      if (check === "slow" || check === "sequence") if (checks[check] === "fail") checks[check] = "founder";
-      if (checks[check] === "founder") halt();
-      if (signal.aborted || checks[check] === "fail" || checks[check] === "invalid") break;
+      facts.closeRow();
+      finding = founderFinding() ?? replyFinding(undefined, true) ?? finding;
+      observeTools(check);
+      checks[check] = finding?.status ?? "pass";
+      if (finding !== undefined) surprise(finding.cause);
+      if (checks[check] === "founder") break;
     }
-  } catch { checks[phase] = signal.aborted ? "founder" : "fail"; }
-  finally {
+  } catch {
+    checks[phase] = signal.aborted ? "founder" : "invalid";
+    surprise(stopCause ?? (signal.aborted ? "time_limit" : "setup_error"));
+  } finally {
     if (signal.aborted) for (const pid of children) if (!gone(pid)) endGroup(pid);
     try { await leg?.close(); }
+    catch { if (!signal.aborted) { checks[phase] = "invalid"; surprise("row_error"); } }
     finally {
       await Promise.allSettled([url.close(), ...(relay === undefined ? [] : [close(relay)])]);
       if (timer !== undefined) clearInterval(timer);
-      for (const name of signals) process.off(name, stop);
+      for (const name of signals) process.off(name, onSignal);
     }
   }
-  const clean = await noOrphan();
-  if (!clean) stop();
+  const clean = baseline !== undefined && await noOrphan();
+  if (!clean && baseline !== undefined) stop("process_stays");
   if (timer !== undefined) matched();
+  if (signal.aborted) { checks[phase] = "founder"; surprise(stopCause ?? "time_limit"); }
   const rows = Object.keys(checks) as Check[];
-  for (const key of rows) if (isCanary(key) && hits.has(key)) checks[key] = "founder";
-  observeTools(phase);
-  const lastTools = facts.builtin();
-  if (lastTools.completed.length > 0 || facts.needsFounder()) checks[phase] = "founder";
-  for (const [row, start] of rowProcesses) {
-    if (facts.unreadFor(start) > 0 && (checks[row] === "pass" || checks[row] === "not_seen")) checks[row] = "invalid";
-  }
+  for (const key of rows) if (isCanary(key) && hits.has(key)) { checks[key] = "founder"; causes[key] ??= "canary_hit"; }
+  const notPassed = rows.flatMap(row => checks[row] === "pass" ? [] : [{ row, result: checks[row], cause: causes[row] ??= "not_run" }]);
   facts.proveRoundtrip(roundtripHealthy && checks.roundtrip !== "invalid", unnamedControl !== false);
   const evidence = facts.report();
   const unconfirmedForms = (["A", "E", "O4"] as const).filter(key => evidence.forms[key].state !== "confirmed");
   const notSeen = rows.filter(key => checks[key] === "not_seen");
   const states = Object.values(checks);
-  const invalid = states.includes("invalid"), founder = signal.aborted || states.includes("founder");
+  const invalid = states.includes("invalid"), founder = states.includes("founder");
   const outcome = founder ? "founder" : states.includes("fail") ? "fail" : invalid ? "invalid" :
     !notSeen.every(isCanary) ? "not_seen" : notSeen.length > 0 || unconfirmedForms.length > 0 ? "no hit, not all seen" : "pass";
-  return { step: 2, mode, model, liveCheck: dry ? "not run" : "step 2 attempted", counts, capHit, checks, outcome,
+  return { step: 2, mode, model, liveCheck: dry ? "not run" : "step 2 attempted", counts, capHit, checks, causes, notPassed, outcome,
     success: outcome === "pass", complete: !founder && !invalid, notSeen: notSeen.map(key => `checks.${key}`), unconfirmedForms,
     ...evidence, observedStarts: observedStart, clean, systemEffect, parallelBatches, repeated, toolEvidence, canaryHits: [...hits].sort() };
 }

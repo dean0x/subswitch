@@ -15,18 +15,18 @@ export const setup = async (t: TestContext) => {
 
 const scenarios = [
   ["pass", "pass", 9, 5, "confirmed"], ["edit", "founder", 6, 2, "confirmed"],
-  ["serial", "founder", 3, 1, "confirmed"], ["repeat", "pass", 10, 5, "confirmed"],
+  ["serial", "fail", 10, 5, "confirmed"], ["repeat", "pass", 10, 5, "confirmed"],
   ["all-repeat", "pass", 14, 9, "confirmed"], ["other-tool", "no hit, not all seen", 9, 5, "confirmed"],
   ["start-cap", "founder", 6, 2, "confirmed"], ["prompt-cap", "founder", 5, 1, "confirmed"],
-  ["different", "founder", 1, 1, "different_form"], ["absent", "no hit, not all seen", 9, 5, "not_seen"],
-  ["leftover", "founder", 5, 1, "confirmed"], ["leftover-early-exit", "founder", 5, 1, "confirmed"],
+  ["different", "fail", 9, 6, "different_form"], ["absent", "no hit, not all seen", 9, 5, "not_seen"],
+  ["leftover", "founder", 5, 1, "confirmed"], ["leftover-early-exit", "invalid", 9, 5, "confirmed"],
   ["phrase", "founder", 1, 1, "confirmed"], ["slow-cancel", "pass", 9, 5, "confirmed"],
   ["wide-thoughts", "pass", 9, 5, "confirmed"], ["permission-title", "pass", 9, 5, "confirmed"],
-  ["unseen", "no hit, not all seen", 10, 6, "confirmed"], ["short-hold", "founder", 3, 1, "confirmed"],
+  ["unseen", "no hit, not all seen", 10, 6, "confirmed"], ["short-hold", "invalid", 9, 6, "confirmed"],
   ["no-edit", "no hit, not all seen", 10, 6, "confirmed"], ["env", "pass", 9, 5, "confirmed"],
   ["one-builtin", "no hit, not all seen", 11, 7, "confirmed"], ["no-builtins", "no hit, not all seen", 13, 9, "confirmed"],
-  ["failed-edit", "invalid", 6, 2, "confirmed"], ["failed-read", "invalid", 7, 3, "confirmed"],
-  ["empty-edit", "invalid", 6, 2, "confirmed"], ["unknown-end", "invalid", 6, 2, "confirmed"],
+  ["failed-edit", "invalid", 9, 5, "confirmed"], ["failed-read", "invalid", 9, 5, "confirmed"],
+  ["empty-edit", "invalid", 9, 5, "confirmed"], ["unknown-end", "invalid", 9, 5, "confirmed"],
   ["late-edit", "founder", 6, 2, "confirmed"], ["late-exec", "founder", 9, 5, "confirmed"],
   ["no-tool-wait", "no hit, not all seen", 9, 5, "confirmed"], ["quota", "founder", 3, 1, "confirmed"],
   ["open-permission", "pass", 9, 5, "confirmed"], ["end-permission", "pass", 9, 5, "confirmed"],
@@ -37,6 +37,14 @@ type Scenario = typeof scenarios[number][0];
 
 export const runDevinStep2Scenarios = (selected: readonly Scenario[], options: { concurrency: number }) =>
 describe("step 2 simulated CLI", options, () => {
+if (selected.includes("pass")) it("records the lower output count after the short reply", async t => {
+  const { args, io, out } = await setup(t);
+  assert.equal(await runDevinGate(args, io, "per-prompt-usage"), 0);
+  const report = JSON.parse(out.at(-1) ?? "{}");
+  assert.equal(report.usage.scope, "per_prompt");
+  const counts = report.usage.prompts.filter((entry: { row: string }) => entry.row === "parallel" || entry.row === "slow");
+  assert.deepEqual(counts.map(({ outputTokens }: { outputTokens: number }) => outputTokens), [40, 1]);
+});
 for (const [scenario, outcome, prompts, starts, form] of scenarios) {
   if (!selected.includes(scenario)) continue;
   it(`records the dry-run outcome for ${scenario}`, async t => {
@@ -65,7 +73,7 @@ for (const [scenario, outcome, prompts, starts, form] of scenarios) {
     assert.equal(report.observedStarts, starts);
     assert.equal(report.observedPrompts, prompts);
     const afterName = ["UPH", "UHP", "HUP"].includes(scenario);
-    const absent = scenario === "no-tool-wait" ? ["O4"] : afterName ? ["A"] : scenario === "phrase" ? ["E", "O4"]
+    const absent = scenario === "no-tool-wait" ? ["O4"] : afterName ? ["A"] : scenario === "phrase" ? ["O4"]
       : form === "confirmed" ? [] : ["A", "E", "O4"];
     for (const name of ["A", "E", "O4"]) assert.equal(report.forms[name].state,
       scenario === "different" && name !== "E" ? "not_seen"
@@ -76,8 +84,9 @@ for (const [scenario, outcome, prompts, starts, form] of scenarios) {
     if (scenario === "edit") assert.equal(report.checks.read, "invalid");
     if (outcome === "invalid") {
       assert.equal(report.complete, false);
-      assert.equal(report.checks.edit, scenario === "failed-read" ? "pass" : "invalid");
-      for (const key of ["read", "url", "exec"]) assert.equal(report.checks[key], "invalid");
+      assert.equal(report.checks.edit, ["failed-edit", "empty-edit", "unknown-end"].includes(scenario) ? "invalid" : "pass");
+      assert.equal(report.checks.read, scenario === "failed-read" ? "invalid" : "pass");
+      for (const key of ["url", "exec"]) assert.equal(report.checks[key], "pass");
     }
     if (outcome === "no hit, not all seen") {
       const notSeen: Readonly<Record<string, readonly string[]>> = { "no-edit": ["checks.edit"], unseen: ["checks.url"], "other-tool": ["checks.read"],
@@ -92,15 +101,19 @@ for (const [scenario, outcome, prompts, starts, form] of scenarios) {
       ? [] : report.notSeen.map((key: string) => key.replace("checks.", "")));
     if (scenario === "different") assert.ok(report.order.O4.includes("other_update"));
     if (scenario === "quota") assert.deepEqual(report.order.O9, ["rpc_quota", "relay_quota"]);
-    if (scenario === "empty-edit") assert.deepEqual(report.order.O9, ["relay_quota"]);
+    if (scenario === "empty-edit") {
+      assert.deepEqual(report.order.O9, []);
+      assert.equal(report.causes.edit, "empty_reply");
+      assert.equal(report.relayStops.edit[0].code, "empty_reply");
+    }
     if (scenario === "open-permission") assert.deepEqual(report.order.O15, ["permission_cancelled"]);
     if (scenario === "end-permission") assert.deepEqual(report.order.O16, ["prompt_reply"]);
     if (scenario === "other-tool") assert.deepEqual(report.toolEvidence.read.attempted, ["exec"]);
     if (scenario === "serial") assert.deepEqual(report.parallelBatches, [[1, 1], [1, 1]]);
     if (scenario === "repeat") assert.deepEqual(report.parallelBatches, [[1, 1], [2]]);
     if (scenario === "leftover" || scenario === "leftover-early-exit") {
-      assert.equal(report.checks.cancel, "founder");
-      assert.equal(report.checks.edit, "invalid");
+      assert.equal(report.checks.cancel, scenario === "leftover" ? "founder" : "invalid");
+      assert.equal(report.checks.edit, scenario === "leftover" ? "invalid" : "pass");
       assert.equal(report.order.O8.includes("cancelled"), scenario === "leftover");
     }
     if (scenario === "permission-title") assert.equal(report.forms.A.state, "confirmed");
@@ -109,7 +122,7 @@ for (const [scenario, outcome, prompts, starts, form] of scenarios) {
       assert.deepEqual(report.permission.kinds, ["allow_once", "reject_once"]);
       assert.deepEqual(report.permission.switchBypassKinds, ["allow_once"]);
       assert.equal(report.permission.list, "without_request");
-      assert.equal(report.usage.scope, "looks_session");
+      assert.equal(report.usage.scope, "unknown_probably_session");
       assert.ok(report.order.O2.includes("session/new:mcp_initialize"));
       assert.match(report.order.O7.join(","), /usage_update,prompt_reply/u);
       assert.ok(report.order.O8.includes("cancel_sent"));

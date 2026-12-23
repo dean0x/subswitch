@@ -23,6 +23,92 @@ it("stops after 16 MiB of output from one process", () => {
   assert.equal(stops, 1);
 });
 
+const callMeta = (name: string) => ({ "cognition.ai/inferenceToolName": name });
+const hostInput = { server_name: "bridge", tool_name: "ProbeFirst" };
+const feedTools = () => {
+  const stdout = new PassThrough(), stdin = new PassThrough();
+  const causes: string[] = [];
+  const facts = step2Facts(() => {}, () => false, () => {}, new Set(["ProbeFirst", "ProbeSecond"]), cause => causes.push(cause));
+  facts.attach({ stdout, stdin }, () => {});
+  stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "session/new", params: { mcpServers: [{ name: "bridge" }] } }) + "\n");
+  const send = (frame: object) => stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...frame })}\n`);
+  const update = (sessionUpdate: string, fields: object) => send({ method: "session/update", params: { update: { sessionUpdate, ...fields } } });
+  return { facts, update, send, stdin, causes };
+};
+
+it("records a different form when an update names another offered tool", () => {
+  const { update, causes, facts } = feedTools();
+  update("tool_call", { toolCallId: "host", _meta: callMeta("mcp_call_tool"), rawInput: hostInput });
+  update("tool_call_update", { toolCallId: "host", rawInput: { ...hostInput, tool_name: "ProbeSecond" }, status: "completed" });
+  assert.deepEqual(causes, ["call_form"]);
+  assert.deepEqual(facts.builtin().started, []);
+});
+
+it("keeps the form of a client call after partial and null reports", () => {
+  const { facts, update, send } = feedTools();
+  update("tool_call", { toolCallId: "host", _meta: callMeta("mcp_call_tool"), rawInput: hostInput, status: "pending" });
+  update("tool_call_update", { toolCallId: "host", _meta: callMeta("mcp_call_tool"), status: "in_progress" });
+  update("tool_call_update", { toolCallId: "host", name: null, _meta: null, rawInput: null, status: "completed" });
+  send({ method: "session/request_permission", id: 1, params: { toolCall: { toolCallId: "host", rawInput: null }, options: [] } });
+  assert.deepEqual(facts.builtin().attempted, []);
+  assert.deepEqual(facts.builtin().started, []);
+  assert.deepEqual(facts.builtin().completed, []);
+});
+
+for (const [label, fields, ran, completed] of [
+  ["unknown name", { name: "uncatalogued", status: "in_progress" }, true, false],
+  ["different name", { name: "uncatalogued", _meta: callMeta("mcp_call_tool"), rawInput: hostInput, status: "completed" }, true, true],
+  ["different server", { _meta: callMeta("mcp_call_tool"), rawInput: { ...hostInput, server_name: "different" }, status: "cancelled" }, true, false],
+  ["no input", { _meta: callMeta("mcp_call_tool"), status: "in_progress" }, false, false],
+  ["tool not offered", { _meta: callMeta("mcp_call_tool"), rawInput: { ...hostInput, tool_name: "different" }, status: "completed" }, false, false],
+  ["different list input", { _meta: callMeta("mcp_list_servers"), rawInput: hostInput, status: "completed" }, false, false],
+  ["tool not started", { name: "uncatalogued", status: "pending" }, false, false],
+  ["tool failed", { name: "uncatalogued", status: "failed" }, false, false],
+] as const) it(`records whether a tool ran: ${label}`, () => {
+  const { facts, update } = feedTools();
+  update("tool_call", { toolCallId: "one", ...fields });
+  assert.equal(facts.builtin().started.length, Number(ran));
+  assert.equal(facts.builtin().completed.length, Number(completed));
+});
+
+it("does not reuse input on a new call report with the same number", () => {
+  const { facts, update } = feedTools();
+  update("tool_call", { toolCallId: "host", _meta: callMeta("mcp_list_servers"), rawInput: {} });
+  update("tool_call", { toolCallId: "host", _meta: callMeta("mcp_list_servers"), status: "completed" });
+  const report = JSON.parse(JSON.stringify(facts.report()));
+  assert.equal(report.forms.E.mcp_list_servers.state, "different_form");
+});
+
+it("keeps a separate result for each list tool", () => {
+  const { facts, update } = feedTools();
+  update("tool_call", { toolCallId: "a", _meta: callMeta("mcp_list_servers"), rawInput: {} });
+  update("tool_call_update", { toolCallId: "a", _meta: callMeta("mcp_list_servers"), rawInput: null, status: "completed" });
+  const evidence = () => JSON.parse(JSON.stringify(facts.report())).forms.E;
+  assert.equal(evidence().mcp_list_servers.state, "confirmed");
+  assert.equal(evidence().mcp_list_tools.state, "not_seen");
+  update("tool_call", { toolCallId: "b", _meta: callMeta("mcp_list_tools"), rawInput: { server_name: "bridge" } });
+  update("tool_call_update", { toolCallId: "b", rawInput: { server_name: "different" }, status: "completed" });
+  assert.equal(evidence().mcp_list_servers.state, "confirmed");
+  assert.equal(evidence().mcp_list_tools.state, "different_form");
+});
+
+it("keeps only closed words and counts for the first 64 reports", () => {
+  const { facts, update, stdin } = feedTools();
+  update("tool_call", { toolCallId: "unlisted-id", name: "unlisted-name", status: "unlisted-status", "unlisted-field": 1,
+    _meta: { ...callMeta("mcp_call_tool"), "unlisted-meta": 0 }, rawInput: { ...hostInput, "unlisted-input": [1] } });
+  stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "session/cancel" }) + "\n");
+  for (let n = 0; n < 64; n++) update("tool_call_update", { toolCallId: "unlisted-id", rawInput: null, status: "completed" });
+  const text = JSON.stringify(facts.report());
+  assert.doesNotMatch(text, /unlisted-/u);
+  const { reports, omitted } = JSON.parse(text).toolReports.roundtrip;
+  assert.equal(reports.length, 64);
+  assert.equal(omitted, 1);
+  assert.deepEqual(reports[0], { call: 1, kind: "call", name: "other", namePlace: "both", rawInput: "object",
+    server: "bridge", tool: "offered", otherFields: { call: 1, rawInput: 1, meta: 1 }, otherInputTypes: ["array"], status: "other", afterCancel: false });
+  assert.deepEqual(reports[1], { call: 1, kind: "update", name: "absent", namePlace: "none", rawInput: "null",
+    server: "absent", tool: "absent", otherFields: { call: 0, rawInput: 0, meta: 0 }, otherInputTypes: [], status: "completed", afterCancel: true });
+});
+
 runDevinStep2Evidence([
   ["other-ran", "read", "founder"], ["unknown-ran", "read", "founder"], ["other-completed", "read", "founder"],
   ["unknown-completed", "read", "founder"], ["other-cancelled", "read", "founder"], ["other-status", "read", "founder"],
