@@ -19,6 +19,8 @@ export interface BinaryTrustOptions {
 export interface ExecutableTrustOptions {
   /** Accept the standard macOS Homebrew Cellar folder as a parent. Users in the admin group can write to it. */
   readonly allowHomebrewCellar?: boolean;
+  /** Accept the standard macOS Homebrew Caskroom parent for this package only. */
+  readonly allowHomebrewCaskroom?: string;
 }
 
 export interface FileTrustOptions {
@@ -34,9 +36,12 @@ export interface BinaryTrustFs {
   readonly platform?: NodeJS.Platform;
 }
 
-export interface AppBundleTrustFs extends BinaryTrustFs {
+export interface LinkedBinaryTrustFs extends BinaryTrustFs {
   readonly lstat: (path: string) => BinaryStat & Pick<Stats, "isSymbolicLink">;
   readonly readlink: (path: string) => string;
+}
+
+export interface AppBundleTrustFs extends LinkedBinaryTrustFs {
   // Read CFBundleExecutable from the checked file. Return undefined if it is not a string.
   readonly readBundleExecutable: (infoPlist: string) => string | undefined;
 }
@@ -58,20 +63,32 @@ const isMissingPath = (cause: unknown): boolean =>
 interface ParentPolicy extends BinaryTrustOptions {
   readonly allowSticky?: boolean;
   readonly homebrewFolders?: readonly string[];
+  readonly strictBelow?: string;
 }
 const CLI_POLICY: ParentPolicy = { allowSticky: true };
-const homebrewPolicy = (folder: "Cellar" | "lib"): ParentPolicy =>
+const homebrewPolicy = (folder: "Cellar" | "lib" | "Caskroom") =>
   ({ ...CLI_POLICY, homebrewFolders: HOMEBREW_PREFIXES.map((prefix) => `${prefix}/${folder}`) });
 const CELLAR_POLICY = homebrewPolicy("Cellar");
 const LIB_POLICY = homebrewPolicy("lib");
+const CASKROOM_POLICY = homebrewPolicy("Caskroom");
+
+const under = (path: string, root: string): boolean => path.startsWith(`${root}${sep}`);
+export const homebrewCaskroomFor = (path: string): string | undefined =>
+  CASKROOM_POLICY.homebrewFolders.find((root) => under(path, root));
+const standardAdminMode = (stat: BinaryStat, fs: BinaryTrustFs): boolean =>
+  fs.platform === "darwin" && stat.gid === MAC_ADMIN_GID && (stat.mode & 0o7777) === 0o775;
 
 const allowsSharedParent = (parent: string, stat: BinaryStat, fs: BinaryTrustFs, policy: ParentPolicy): boolean => {
+  if (policy.strictBelow !== undefined && under(parent, policy.strictBelow)) return false;
   if (policy.allowSticky === true && (stat.mode & 0o1000) !== 0) return true;
-  if (fs.platform !== "darwin" || stat.gid !== MAC_ADMIN_GID || (stat.mode & 0o7777) !== 0o775) return false;
+  if (!standardAdminMode(stat, fs)) return false;
   // A link target can keep dot segments. The caller refuses a parent that is a link, so this gives the actual path.
   if (policy.homebrewFolders?.includes(normalize(parent)) === true) return true;
   return policy.allowMacApplications === true && parent === "/Applications" && stat.uid === 0;
 };
+
+const trustedParent = (path: string, stat: BinaryStat, fs: BinaryTrustFs, uid: number, policy: ParentPolicy): boolean =>
+  stat.isDirectory() && ownedByUserOrRoot(stat, uid) && (!sharedWrite(stat) || allowsSharedParent(path, stat, fs, policy));
 
 const checkBinaryParents = (
   directory: string, fs: BinaryTrustFs, uid: number, policy: ParentPolicy,
@@ -79,8 +96,7 @@ const checkBinaryParents = (
   let parent = directory;
   for (let depth = 0; depth < MAX_BINARY_PARENT_DEPTH; depth++) {
     const stat = fs.lstat(parent);
-    if (!stat.isDirectory() || !ownedByUserOrRoot(stat, uid)) return false;
-    if (sharedWrite(stat) && !allowsSharedParent(parent, stat, fs, policy)) return false;
+    if (!trustedParent(parent, stat, fs, uid, policy)) return false;
     const next = dirname(parent);
     if (next === parent) return true;
     parent = next;
@@ -88,8 +104,12 @@ const checkBinaryParents = (
   return false;
 };
 
+const checkedCaskroom = (root: string, stat: BinaryStat, fs: BinaryTrustFs, uid: number, real: string, pkg: string): boolean =>
+  isExecutableName(pkg) && under(real, join(root, pkg)) && stat.isDirectory() && ownedByUserOrRoot(stat, uid)
+  && standardAdminMode(stat, fs);
+
 const checkFile = (
-  candidate: string, fs: BinaryTrustFs, policy: ParentPolicy, executable: boolean,
+  candidate: string, fs: BinaryTrustFs, policy: ParentPolicy, executable: boolean, caskPackage?: string,
 ): Result<string, BinaryTrustError> => {
   const uid = fs.uid;
   if (!isAbsolute(candidate) || uid === undefined) return err("untrusted_path");
@@ -104,7 +124,11 @@ const checkFile = (
     if (!isAbsolute(real) || directory.includes(delimiter) || !isTrustedBinaryFile(fs.lstat(real), uid)) {
       return err("untrusted_path");
     }
-    if (!checkBinaryParents(directory, fs, uid, policy)) return err("untrusted_path");
+    const caskroom = caskPackage === undefined ? undefined : homebrewCaskroomFor(real);
+    if (caskroom !== undefined && caskPackage !== undefined
+      && !checkedCaskroom(caskroom, fs.lstat(caskroom), fs, uid, real, caskPackage)) return err("untrusted_path");
+    const parents = caskroom === undefined ? policy : { ...CASKROOM_POLICY, strictBelow: caskroom };
+    if (!checkBinaryParents(directory, fs, uid, parents)) return err("untrusted_path");
     if (executable) fs.checkExecutable(real);
     return ok(real);
   } catch {
@@ -122,7 +146,55 @@ const checkExecutable = (
 export const resolveTrustedExecutable = (
   candidate: string, fs: BinaryTrustFs, options: ExecutableTrustOptions = {},
 ): Result<string, BinaryTrustError> =>
-  checkFile(candidate, fs, options.allowHomebrewCellar === true ? CELLAR_POLICY : CLI_POLICY, true);
+  checkFile(candidate, fs, options.allowHomebrewCellar === true ? CELLAR_POLICY : CLI_POLICY, true, options.allowHomebrewCaskroom);
+
+/** Check each parent and link of the selected path before use of the canonical executable. */
+export const checkExecutableLinks = (
+  candidate: string, real: string, fs: LinkedBinaryTrustFs, options: ExecutableTrustOptions = {},
+): boolean => {
+  const uid = fs.uid;
+  if (uid === undefined || !isAbsolute(candidate) || !isAbsolute(real)) return false;
+  const pkg = options.allowHomebrewCaskroom;
+  const caskroom = pkg === undefined ? undefined : homebrewCaskroomFor(real);
+  const bin = caskroom === undefined ? undefined : join(dirname(caskroom), "bin");
+  const policy: ParentPolicy = caskroom === undefined ? CLI_POLICY : { ...CASKROOM_POLICY, strictBelow: caskroom };
+  // Only the initial executable link may use the shared bin parent of its own prefix.
+  const binPolicy: ParentPolicy = bin === undefined ? policy : { homebrewFolders: [bin] };
+  const segments = (path: string): string[] => path.split(/\/+/, MAX_BINARY_PARENT_DEPTH + 1).reverse();
+  const pending = segments(candidate);
+  if (pending.length > MAX_BINARY_PARENT_DEPTH) return false;
+  let parent: string = sep;
+  let links = 0;
+  try {
+    if (!trustedParent(sep, fs.lstat(sep), fs, uid, policy)) return false;
+    for (let i = 0; i < MAX_BINARY_PARENT_DEPTH && pending.length > 0; i++) {
+      const part = pending.pop();
+      if (!part || part === ".") continue;
+      if (part === "..") { parent = dirname(parent); continue; }
+      const path = join(parent, part);
+      const stat = fs.lstat(path);
+      if (pkg !== undefined && CASKROOM_POLICY.homebrewFolders.includes(path)
+        && (stat.isSymbolicLink() || !checkedCaskroom(path, stat, fs, uid, real, pkg))) return false;
+      if (stat.isSymbolicLink()) {
+        if (!ownedByUserOrRoot(stat, uid) || ++links > MAX_SYMLINKS) return false;
+        const target = fs.readlink(path);
+        const next = segments(target);
+        if (target.length === 0 || pending.length + next.length > MAX_BINARY_PARENT_DEPTH) return false;
+        if (isAbsolute(target)) parent = sep;
+        for (const segment of next) pending.push(segment);
+      } else if (pending.length === 0) {
+        return path === real && isTrustedBinaryFile(stat, uid);
+      } else {
+        const allowBin = path === bin && candidate === `${bin}${sep}${pending[0]}` && pending.length === 1;
+        if (!trustedParent(path, stat, fs, uid, allowBin ? binPolicy : policy)) return false;
+        parent = path;
+      }
+    }
+  } catch {
+    return false;
+  }
+  return false;
+};
 
 /** Check a file that another program reads. It does not have to be executable. */
 export const resolveTrustedFile = (
