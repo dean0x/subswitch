@@ -109,6 +109,30 @@ it("keeps only closed words and counts for the first 64 reports", () => {
     server: "absent", tool: "absent", otherFields: { call: 0, rawInput: 0, meta: 0 }, otherInputTypes: [], status: "completed", afterCancel: true });
 });
 
+for (const [label, chats, scope] of [
+  ["a lower output count", [[10, 20, 5]], "per_prompt"],
+  ["three higher output counts", [[10, 20, 30]], "unknown_probably_session"],
+  ["only two higher output counts", [[10, 20]], "unknown"],
+  ["a lower output count in a new chat", [[20], [10]], "unknown"],
+] as const) it(`sets the usage scope for ${label}`, () => {
+  const facts = step2Facts(() => {}, () => false, () => {}, new Set());
+  for (const [chat, prompts] of chats.entries()) {
+    const stdin = new PassThrough(), stdout = new PassThrough();
+    facts.attach({ stdout, stdin }, () => {});
+    for (const [index, outputTokens] of prompts.entries()) {
+      const id = index + 1, inputTokens = 40;
+      stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method: "session/prompt", params: { sessionId: "fixture" } }) + "\n");
+      stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result: { stopReason: "end_turn", usage: { inputTokens, outputTokens,
+        cachedReadTokens: 2, cachedWriteTokens: 3, thoughtTokens: 4, totalTokens: inputTokens + outputTokens, extra: "discard" } } }) + "\n");
+    }
+    assert.equal(facts.report().observedStarts, chat + 1);
+  }
+  const report = JSON.parse(JSON.stringify(facts.report()));
+  assert.equal(report.usage.scope, scope);
+  assert.deepEqual(report.usage.prompts, chats.flatMap((prompts, index) => prompts.map(outputTokens => ({ chat: index + 1,
+    row: "roundtrip", inputTokens: 40, outputTokens, cacheReadTokens: 2, cacheWriteTokens: 3, thoughtTokens: 4, totalTokens: 40 + outputTokens }))));
+});
+
 runDevinStep2Evidence([
   ["other-ran", "read", "founder"], ["unknown-ran", "read", "founder"], ["other-completed", "read", "founder"],
   ["unknown-completed", "read", "founder"], ["other-cancelled", "read", "founder"], ["other-status", "read", "founder"],
