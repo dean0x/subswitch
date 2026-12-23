@@ -68,7 +68,7 @@ The Kimi and Together targets and longer sessions had no live check.
 **Pictures.** The provider of the target route also gets the pictures in the conversation.
 This includes pictures from earlier Claude turns. It also applies to a rule that you made in an earlier Subswitch version.
 Together and Ollama get a short text in place of each picture in a tool result.
-To stop this, turn the rule off. See [Pictures on the Codex route](#pictures-on-the-codex-route) and [Together data](#together-data).
+To keep pictures from these providers, turn the rule off. See [Pictures on the Codex route](#pictures-on-the-codex-route) and [Together data](#together-data).
 
 > **The Claude Code harness works best with Claude models.** The target can have a
 > smaller context window. The target does not receive Claude's signed `thinking`
@@ -214,7 +214,7 @@ A paid target can charge for that full input and its output. See [Together spend
 **Pictures.** The provider of each fallback target that the relay tries also gets the pictures in the conversation.
 This includes pictures from earlier Claude turns. It also applies to a rule that you made in an earlier Subswitch version.
 Together and Ollama get a short text in place of each picture in a tool result.
-To stop this, turn the rule off. See [Pictures on the Codex route](#pictures-on-the-codex-route) and [Together data](#together-data).
+To keep pictures from these providers, turn the rule off. See [Pictures on the Codex route](#pictures-on-the-codex-route) and [Together data](#together-data).
 
 **Reports.** The fallback reply names the target model.
 The serve banner and `subswitch doctor` list the targets in order for enabled file rules.
