@@ -37,7 +37,9 @@ it("states Z.ai plan terms before setup and names the key, workspace, and data r
 });
 
 it("directs Z.ai and Ollama catalog users to schema 4, not the legacy model reports", () => {
-  assert.match(readme, /For Z\.ai and Ollama, use `subswitch models --json --schema-version 4`\. Schemas 1 and 2 omit these providers\./);
+  assertClaims("### `subswitch models --json`", [
+    "For Z.ai and Ollama, use `subswitch models --json --schema-version 4`. Schema 1 omits these providers.",
+  ]);
   assert.doesNotMatch(readme, /Schema 1 `providers\[\]\.id`[^\n]*`(?:zai|ollama)`/);
 });
 
@@ -242,7 +244,7 @@ it("states when the relay can switch to Claude and which sources qualify", () =>
     "An HTTP 401 from a setup call or a token service does not qualify.",
     "An HTTP 403 from the model call does not cause a switch.",
     "The relay never switches after it starts the client reply.",
-    "The switch does not apply to `count_tokens`, a primary-rule hop, or the Codex client ingress.",
+    "The switch does not apply to `count_tokens` or a primary-rule hop.",
   ]);
 });
 

@@ -3,7 +3,7 @@ feature: cli-ux
 name: CLI / init command / terminal UX
 description: "Use for the CLI, init, doctor, serve banner, redirect and fallback rows, probe:kimi, probe:redirect, probe:fallback, config load or terminal UX. Keywords: cli, doctor, banner, config, fallback."
 category: architecture
-directories: [src/cli.ts, src/init.ts, src/doctor.ts, src/codex-doctor.ts, src/logger.ts, src/provider-events.ts, src/tty.ts, src/models.ts, src/agent-scan.ts, src/config.ts, src/server.ts, src/plain-object.ts, src/inbound-policy.ts, src/provider-transport.ts, e2e/gates/kimi-live-check.ts, src/model-redirect.ts, src/cli-report.ts, e2e/gates/redirect-live-check.ts, e2e/gates/live-check-shared.ts, e2e/gates/fallback-live-check.ts, e2e/gates/fallback-limit-injector.ts, e2e/gates/fallback-limit-capture.ts, e2e/gates/codex-model-check.ts, e2e/gates/codex-model-ledger.ts, test/helpers, test/unit, test/integration]
+directories: [src/cli.ts, src/init.ts, src/doctor.ts, src/codex-config-repair.ts, src/codex-client-removed.ts, src/logger.ts, src/provider-events.ts, src/tty.ts, src/models.ts, src/agent-scan.ts, src/config.ts, src/server.ts, src/plain-object.ts, src/inbound-policy.ts, src/provider-transport.ts, e2e/gates/kimi-live-check.ts, src/model-redirect.ts, src/cli-report.ts, e2e/gates/redirect-live-check.ts, e2e/gates/live-check-shared.ts, e2e/gates/fallback-live-check.ts, e2e/gates/fallback-limit-injector.ts, e2e/gates/fallback-limit-capture.ts, e2e/gates/codex-model-check.ts, e2e/gates/codex-model-ledger.ts, test/helpers, test/unit, test/integration]
 created: 2026-07-23
 updated: 2026-12-21
 ---
@@ -32,7 +32,7 @@ updated: 2026-12-21
 - **KB-INV-17** `npm run probe:fallback` shares the gate helpers in `e2e/gates/live-check-shared.ts` with `probe:redirect`, among them `userTextWithinLimit`, `turnsOf` and `ownText`; the client text limit has one owner there. Live mode refuses CI, needs a TTY and the typed `CAP_PHRASE`, and sends at most `UPSTREAM_CAP` requests in all and `LEG_CAP` to each upstream, with no retry and no token refresh. The body and turn caps are `MAX_BODY` and `TURNS`.
 - **KB-INV-18** The probe injects one synthetic 429 (`limitInjector`); that first reply stays on loopback. Only the exact probe transcript (`probeKey`) may leave the front end. `--capture <limit_dir> <output>` makes no network request, needs private folders, selects the first retained Anthropic passthrough 429, saves only `anthropic-ratelimit-unified-*` headers, and does not overwrite a file (`flag: "wx"`).
 - **KB-AP-3** Do not run `probe:fallback --live` in an agent session and do not treat a dry pass as proof. Live mode reads the Claude sign-in through `probeHeaders` in `e2e/gates/credentials.ts` (Keychain on macOS) and the Codex `auth.json`. The owner's live run of 2026-12-02 passed all three cases (`limit`, `named`, `triggers`), with the live return to Anthropic; in `triggers`, Anthropic accepted a tool result for a Codex `tool_use` (200). The real limit signature stays unconfirmed. Do not use the synthetic 429 to confirm the real limit signature.
-- **KB-INV-19** Claude Code `models --json` defaults to schema 1. With `--client all`, only the Claude Code child has `modelRedirects` and `cursor`. Schema 4 is Claude Code only. Its catalog uses compiled data, config and the Ollama snapshot. JSON model reports read no sign-in data, make no network calls and start no provider.
+- **KB-INV-19** `models --json` defaults to schema 1, with `modelRedirects` and `cursor`. Schema 3 reports explicit routes. Schema 4 uses compiled data, config and the Ollama snapshot. No JSON model report reads sign-in data, makes a network call or starts a provider.
 - **KB-INV-20** The Codex model check (`e2e/gates/codex-model-check.ts`) has one version rule, `VERSION_PATTERN` in `e2e/gates/codex-model-ledger.ts`. Error classification, stage admission and the report schema all use it. A floor outside the rule classifies as `other_4xx`, so the stage-1 report keeps every row. Do not add a second version regex.
 - **KB-INV-21** The byte limit, deadline and immediate-close behavior of `boundClaudeReply` are tested in `test/unit/live-check-shared.test.ts`, with no provider name. A test of shared gate behavior does not go into a provider-named test file or fixture.
 - **KB-AP-4** Do not run the relay-service tests with `TMPDIR` under the world-writable `/private/tmp`. The config-path parent check refuses it and the tests fail. Use the default macOS `TMPDIR`.
@@ -154,13 +154,13 @@ Key exports: `PROVIDER_IDS`, `ProviderId`, `AliasesByProvider`, `MODEL_REGISTRY`
 - `stop`: `port`, `by`
 - `service install`: `port`, `config`
 - `service uninstall`: no command flags
-- `doctor`: `client` (defaults to `all`; reverse checks run when configured)
-- `models`: `json`, `client` (defaults to `claude-code`), `schema-version` (`3` requires `--json` and an explicit `--client`; `4` requires `--json` and the default or explicit Claude Code client)
+- `doctor`: `client`, `json` (do not combine the two)
+- `models`: `json`, `client`, `schema-version` (`3` requires `--json` and `--client claude-code`; `4` requires `--json`)
 - `init`: `yes`, `dry-run`, `port`, `settings-target`, `client` (defaults to `claude-code`)
 
 Per-command flag validation walks `parseArgs` **tokens**, not `values`. The main switch is exhaustive (`default` assigns to `never` and calls `fail()`).
 
-**`serve` now takes `LoadConfigResult`** (not a resolved `Config`) — matching the shape already used by `doctor` and `modelsJson`. Legacy or removed config keys cause `loadConfig` to return `err` before `serve` is dispatched; there is no soft-deprecation path that lets startup proceed.
+**`serve` now takes `LoadConfigResult`** (not a resolved `Config`) — matching the shape already used by `doctor` and `modelsJson`. The loader refuses discontinued keys unless it has a compatibility rule for them.
 
 `out()` / `errOut()` write directly to stdout / stderr — NOT routed through the structured logger. Use the structured logger for runtime request telemetry so output respects `--quiet`, `--verbose`, and the field allow-list.
 
@@ -312,10 +312,6 @@ An older CLI can detect a newer relay but cannot verify live redirect rules with
 **`unknown_provider` is now severity `"info"`, not `"fail"` (ADR-010).** An unknown qualifier does not make the request fail — subswitch forwards it to Anthropic unchanged. By contrast `ambiguous` stays `"fail"` because that conflict is subswitch-derived and WILL produce a routing error.
 
 **`fable` and `best` (and their `[…]`-suffixed variants) are silently skipped, not flagged.** `checkAgentModels` treats them the same as `sonnet`/`opus`/`haiku`/`claude-*` — they resolve on the Claude Code side, so an agent frontmatter pin to `model: best` produces zero findings, not an `unresolvable` one.
-
-### src/codex-doctor.ts — `doctor --client codex` (reverse-leg checks)
-
-`runCodexDoctor(config, write, options)` is the `--client codex` half of the doctor dispatch (native routing/auth/config checks; no refresh). Its agent-model scan reuses `isClaudeModelName` from `src/claude-models.ts` — the **same case-insensitive `claude-`/`claude:` namespace predicate** the reverse-leg gateway uses to refuse a name — so doctor flags exactly the agent models the gateway would reject (`Claude-Opus-5` fails identically to `claude-opus-5`), never more, never less. Full reverse-leg model-resolution contract (`CLAUDE_MODELS`, `claudeModel`, `displayModelName`, `unregistered_claude_model`) lives in the codex-leg KB — this file only owns the CLI-surfaced doctor row.
 
 ### src/logger.ts — Structured key=value logger
 
@@ -491,7 +487,7 @@ Codex and Together always show their hosts.
 - `src/init.ts` — Pure planning + `InitFsDeps` / `InitPrompts` seams; wizard prompts only port + settings-target
 - `src/agent-scan.ts` — `parseFrontmatterModel`; `checkAgentModels`; `unknown_provider` severity `"info"` (ADR-010)
 - `src/models.ts` — Pure registry; no repo imports; `MODEL_REGISTRY` (`retired`/`preview` flags, never delete an entry); `PROVIDER_IDS`, `DEFAULT_REASONING_EFFORTS`, `reasoningEffortsForModel`, `buildRoutingTable`, `resolveModel`, `isReservedAnthropicName` (two-arm `ANTHROPIC_NAME_RE`: prefix arm for `sonnet`/`opus`/`haiku`/`claude-`/`inherit`, exact-word arm for `fable`/`best`), `routableModelCount` (excludes retired)
-- `src/codex-doctor.ts` — `runCodexDoctor`; reuses `isClaudeModelName` (case-insensitive) from `src/claude-models.ts` so its agent-model scan matches the reverse-leg gateway's own refusal predicate exactly
+- `src/codex-config-repair.ts` — Checks the old Codex config at relay startup and reports the file or copy in text `doctor`.
 - `src/plain-object.ts` — Shared `isPlainObject` guard for `doctor.ts` and `init.ts`; `config.ts` keeps its own private copy (prototype-pollution boundary)
 
 ## Related
@@ -517,23 +513,22 @@ Codex and Together always show their hosts.
 - `.devflow/features/codex-leg/KNOWLEDGE.md` — Full model resolution contract, `buildHeaders`, the `ProviderEvents<P>` table, the runner's credential fault log, the `run-action` child env filter for the Together key, the Kimi sign-in store, `kimiRenewalDue` and renewal, and the Codex handler/translator/auth side.
 - `src/version.ts` — Source of `SUBSWITCH_VERSION` used by `--version`, doctor, `/__subswitch/health`, and `models --json`.
 
-## Bidirectional ingress and configuration (2026-09-08)
+## Removed Codex client
 
-`Config.codexIngress` enables native Codex HTTP/WebSocket ingress; its `claude` slice
-controls Claude translation. `init --client codex|all` plans native TOML and SubSwitch
-writes through `codex-init.ts` Result-returning helpers; custom upstream trust is explicit.
-`doctor --client codex` checks native setup/auth/connectivity without refresh. Default
-`doctor` selects `all` but skips disabled reverse checks. The default `models --json`
-output is the Claude Code schema 1 contract (KB-INV-19). `--client codex` and `--client all`
-use schema 2 with a `client` field. Explicit route discovery uses only schema 3.
+The `client` flag accepts only `claude-code`. Model report schema 2 is not available.
+Text `doctor` reports the old Codex config line or a private copy if present. It does not change the file.
+The repair row does not change exit status or JSON output.
+The serve banner explains which legacy block still matters and which routes are not used.
+See [Removed Codex client](../codex-leg/KNOWLEDGE.md#removed-codex-client) for repair rules.
+
+## Configuration sources
 
 Configuration precedence is explicit `SUBSWITCH_CONFIG` (no merge), otherwise permitted project
 settings over `$XDG_CONFIG_HOME/subswitch/config.json` over defaults. `userConfigPath` uses
 `XDG_CONFIG_HOME` only when it is absolute; a relative or empty value falls back to `~/.config`.
 `accessProfiles` and `routes`, including profile endpoint opt-ins, require a user or explicit file.
-So do every sign-in address, every credential file or folder key (`providers.<id>.authFile`,
-`codexIngress.claude.authFile`, `codexIngress.claude.configDir`) and every `allowInsecureBaseUrl`
-opt-in (`PROJECT_REFUSED_KEYS` in `src/config.ts`, matched with `hasOwnPath`). Project declarations fail the load, even for empty
+So do all sign-in addresses, credential file and folder keys, and `allowInsecureBaseUrl` opt-ins
+(`PROJECT_REFUSED_KEYS` in `src/config.ts`, matched with `hasOwnPath`). Project declarations fail the load, even for empty
 values, and the error names each refused dotted key.
 Explicit profiles use only Claude or Codex subscription sign-ins with `native-oauth`.
 Unknown fields and unsupported product or credential values fail the load; the error names the value.
@@ -541,8 +536,3 @@ The removed branch-only settings never formed part of main; strict schemas rejec
 `run-action` ignores the project port and uses the user or explicit port, then the built-in default.
 `LoadConfigResult.configPaths` lists every loaded source; legacy/unknown-provider errors
 name the source containing the offending key. `configuredProviders` reflects all sources.
-
-`src/clients.ts` owns the supported-client IDs and the `all` selector. Legacy `both`
-normalizes to `all`; model JSON uses the canonical `client: "all"` discriminator.
-
-`src/claude-models.ts`'s `isOpenaiModelName` (the gate behind `codexIngress.claude.aliases`) is built by `buildOpenaiModelNamePredicate(MODEL_REGISTRY)` rather than a hand-written alternation, so a family added to the registry is automatically reserved on the claude-ingress alias leg with no code change. Full detail in the codex-leg KB.
