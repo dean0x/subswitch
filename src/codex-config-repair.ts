@@ -1,7 +1,14 @@
+import { randomUUID } from "node:crypto";
+import {
+  closeSync, constants, fchmodSync, fchownSync, fstatSync, fsyncSync, lstatSync, openSync,
+  readSync, renameSync, unlinkSync, writeSync, type Stats,
+} from "node:fs";
 import { isAbsolute, basename, dirname, join, normalize, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { AST } from "toml-eslint-parser";
-import { readBoundedRegularFile } from "./bounded-file.js";
+import { isEnoent, readBoundedRegularFile } from "./bounded-file.js";
+import { checkSetupParents } from "./init.js";
+import { isOwnerControlledFile, isPrivateFile } from "./private-file.js";
 import { isLoopbackHost, MAX_CONFIG_BYTES, parseCredentialUrl, resolveConfigCandidates } from "./config.js";
 import { isPlainObject } from "./plain-object.js";
 
@@ -12,12 +19,15 @@ export interface CodexRepairInput {
 }
 
 export type EarlierAddressKey = "apiBaseUrl" | "subscriptionBaseUrl";
+type None = { readonly kind: "none" };
+type Manual = { readonly kind: "manual"; readonly file?: string; readonly lines: readonly string[];
+  readonly key?: EarlierAddressKey; readonly message: string };
+
 export type CodexRepairResult =
-  | { readonly kind: "none" }
+  | None
   | { readonly kind: "changed"; readonly file: string; readonly copy: string; readonly copyNumber: number;
       readonly earlier: "none" | "restored" | "refused"; readonly key: EarlierAddressKey; readonly message: string }
-  | { readonly kind: "manual"; readonly file?: string; readonly lines: readonly string[];
-      readonly key?: EarlierAddressKey; readonly message: string };
+  | Manual;
 
 const fieldName = "openai_base_url";
 const options = [
@@ -70,8 +80,11 @@ function discover(input: CodexRepairInput) {
   const { home, env } = input;
   const explicit = env["SUBSWITCH_CONFIG"];
   const selection = explicit?.startsWith("~/") ? { ...env, SUBSWITCH_CONFIG: expand(explicit, home) } : env;
-  const { paths: [path] } = resolveConfigCandidates({ userOnly: true, env: selection, homeDir: home });
-  const settingsFile = resolve(path);
+  let settingsFile = "";
+  try {
+    const { paths: [path] } = resolveConfigCandidates({ userOnly: true, env: selection, homeDir: home });
+    settingsFile = resolve(path);
+  } catch { /* The user settings source is not available. */ }
   const settings = readSettings(settingsFile);
   const auth = own(own(own(settings?.raw, "providers"), "codex"), "authFile");
   const envHome = expand(env["CODEX_HOME"] ?? "", home);
@@ -99,7 +112,7 @@ function earlierAddress(settings: unknown, endpoint: Endpoint): Earlier {
     ? { kind: "restored", address: raw } : { kind: "refused" };
 }
 
-function manual(file: string, candidates: readonly Endpoint[], key?: EarlierAddressKey): CodexRepairResult {
+function manual(file: string, candidates: readonly Endpoint[], key?: EarlierAddressKey): Manual {
   const printFile = safePath(file);
   const lines = candidates.map(candidate => candidate.line);
   const where = printFile ? file : "the Codex configuration file";
@@ -177,6 +190,166 @@ function edit({ document, field }: Match, earlier: Earlier, parser: Parser): Buf
   return bytes;
 }
 
+const readFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+const createFlags = constants.O_CREAT | constants.O_EXCL | constants.O_RDWR | constants.O_NOFOLLOW;
+const privateMode = 0o600;
+const copyCount = 5;
+const copyPath = (file: string, number: number) => `${file}.subswitch-backup-${number}`;
+const mode = (stat: Stats) => stat.mode & 0o7777;
+const knownIdentity = (stat: Stats) => Number.isSafeInteger(stat.dev) && Number.isSafeInteger(stat.ino);
+const sameInode = (a: Stats, b: Stats) => knownIdentity(a) && a.dev === b.dev && a.ino === b.ino;
+const sameFile = (a: Stats, b: Stats) => sameInode(a, b) && a.size === b.size &&
+  a.uid === b.uid && a.gid === b.gid && a.mode === b.mode && a.nlink === b.nlink;
+const unchangedRead = (a: Stats, b: Stats) => sameFile(a, b) && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
+const isCopy = (stat: Stats) => isPrivateFile(stat) && mode(stat) === privateMode;
+const close = (fd: number) => { try { closeSync(fd); } catch { /* The file has already been checked. */ } };
+
+interface Sample { readonly bytes: Buffer; readonly stat: Stats }
+
+function checkedSample(file: string, accept: (stat: Stats) => boolean): Sample | undefined {
+  let stat: Stats | undefined;
+  const read = readBoundedRegularFile(file, MAX_CONFIG_BYTES, {
+    noFollow: true,
+    acceptStat: current => {
+      stat = current;
+      return accept(current) && knownIdentity(current);
+    },
+  });
+  if (!read.ok || !read.value || !stat) return;
+  const current = lstatSync(file, { throwIfNoEntry: false });
+  if (current && unchangedRead(stat, current)) return { bytes: read.value, stat };
+}
+
+function strictSample(file: string, uid: number): Sample | undefined {
+  return checkedSample(file, stat => isOwnerControlledFile(stat, uid) && (mode(stat) & 0o7200) === 0o200);
+}
+
+function readBack(fd: number, bytes: Buffer): boolean {
+  const read = Buffer.alloc(bytes.length + 1);
+  return readSync(fd, read, 0, read.length, 0) === bytes.length && bytes.equals(read.subarray(0, bytes.length));
+}
+
+function writeBytes(fd: number, bytes: Buffer): boolean {
+  return writeSync(fd, bytes, 0, bytes.length, 0) === bytes.length;
+}
+
+function sameFolder(folder: string, directory: Stats): boolean {
+  const current = lstatSync(folder, { throwIfNoEntry: false });
+  return current?.isDirectory() === true && sameInode(directory, current);
+}
+
+function discard(file: string, fd: number, directory: Stats, keepCopyOf?: Buffer): void {
+  try {
+    if (!checkSetupParents(file, false) || !sameFolder(dirname(file), directory)) return;
+    // Leave a complete copy even after a sync error.
+    if (keepCopyOf !== undefined && readBack(fd, keepCopyOf)) return;
+    const opened = fstatSync(fd);
+    const current = lstatSync(file, { throwIfNoEntry: false });
+    if (current && sameInode(opened, current)) unlinkSync(file);
+  } catch { /* Leave the file if its identity or contents are not known. */ }
+}
+
+interface Copy { readonly path: string; readonly number: number; readonly stat: Stats }
+
+function copyOriginal(file: string, sample: Sample, dirFd: number, directory: Stats): Copy | undefined {
+  for (let number = 1; number <= copyCount; number++) {
+    const path = copyPath(file, number);
+    const current = checkedSample(path, isCopy);
+    if (!current?.bytes.equals(sample.bytes)) continue;
+    let fd: number;
+    try { fd = openSync(path, readFlags); } catch (cause) {
+      if (isEnoent(cause)) continue;
+      return;
+    }
+    try {
+      if (!unchangedRead(current.stat, fstatSync(fd))) return;
+      fsyncSync(fd);
+      fsyncSync(dirFd);
+      return { path, number, stat: current.stat };
+    } finally { closeSync(fd); }
+  }
+  for (let number = 1; number <= copyCount; number++) {
+    const path = copyPath(file, number);
+    let fd: number;
+    try { fd = openSync(path, createFlags, privateMode); } catch (cause) {
+      if (cause instanceof Error && "code" in cause && cause.code === "EEXIST") continue;
+      return;
+    }
+    let complete = false;
+    try {
+      fchmodSync(fd, privateMode);
+      if (!writeBytes(fd, sample.bytes) || !readBack(fd, sample.bytes)) return;
+      complete = true;
+      const stat = fstatSync(fd);
+      if (!isCopy(stat) || !knownIdentity(stat)) return;
+      fsyncSync(fd);
+      fsyncSync(dirFd);
+      return { path, number, stat };
+    } finally {
+      if (!complete) discard(path, fd, directory, sample.bytes);
+      closeSync(fd);
+    }
+  }
+}
+
+function sameSettings(source: ReturnType<typeof discover>): boolean {
+  if (!source.settings) return false;
+  const read = readBoundedRegularFile(source.settingsFile, MAX_CONFIG_BYTES);
+  const expected = source.settings.bytes;
+  return read.ok && (expected === undefined ? read.value === undefined : read.value?.equals(expected) === true);
+}
+
+function mayReplace(file: string, source: ReturnType<typeof discover>, sample: Sample, copy: Copy,
+  directory: Stats, temp: string, fd: number, staged: Stats, bytes: Buffer): boolean {
+  if (!sameSettings(source)) return false;
+  const currentCopy = checkedSample(copy.path, isCopy);
+  if (!currentCopy || !sameInode(currentCopy.stat, copy.stat) || !currentCopy.bytes.equals(sample.bytes)) return false;
+  if (!checkSetupParents(file, false) || !sameFolder(dirname(file), directory)) return false;
+  if (!readBack(fd, bytes)) return false;
+  const currentTemp = lstatSync(temp, { throwIfNoEntry: false });
+  if (!currentTemp || !unchangedRead(staged, currentTemp)) return false;
+  const current = strictSample(file, sample.stat.uid);
+  return current !== undefined && sameFile(sample.stat, current.stat) && sample.bytes.equals(current.bytes);
+}
+
+function replaceConfig(file: string, source: ReturnType<typeof discover>, sample: Sample, directory: Stats, bytes: Buffer): Copy | undefined {
+  const folder = dirname(file);
+  const dirFd = openSync(folder, readFlags | constants.O_DIRECTORY);
+  try {
+    if (!sameInode(directory, fstatSync(dirFd))) return;
+    const copy = copyOriginal(file, sample, dirFd, directory);
+    if (!copy) return;
+    const temp = `${file}.subswitch-${randomUUID()}.tmp`;
+    const fd = openSync(temp, createFlags, privateMode);
+    let renamed = false;
+    try {
+      if (!writeBytes(fd, bytes)) return;
+      fchownSync(fd, -1, sample.stat.gid);
+      fchmodSync(fd, mode(sample.stat));
+      if (!readBack(fd, bytes)) return;
+      const staged = fstatSync(fd);
+      if (!staged.isFile() || staged.nlink !== 1 || staged.size !== bytes.length ||
+          staged.uid !== sample.stat.uid || staged.gid !== sample.stat.gid || mode(staged) !== mode(sample.stat)) return;
+      fsyncSync(fd);
+      if (!mayReplace(file, source, sample, copy, directory, temp, fd, staged, bytes)) return;
+      renameSync(temp, file);
+      renamed = true;
+      try { fsyncSync(dirFd); } catch { /* The new file is in place. */ }
+      return copy;
+    } finally {
+      if (!renamed) discard(temp, fd, directory);
+      close(fd);
+    }
+  } finally { close(dirFd); }
+}
+
+function changed(file: string, copy: Copy, endpoint: Endpoint, earlier: Earlier): CodexRepairResult {
+  const action = earlier.kind === "restored" ? `It put your earlier address back in ${file}.` : `It removed its line from ${file}.`;
+  const refusal = earlier.kind === "refused" ? ` It did not put back codexIngress.${endpoint.key}. Add that address again if you need it.` : "";
+  return { kind: "changed", file, copy: copy.path, copyNumber: copy.number, earlier: earlier.kind, key: endpoint.key,
+    message: `${preface} ${action} Copy of the old file: ${copy.path}.${refusal} ${restart}` };
+}
+
 function repairHome(file: string, candidates: readonly Endpoint[], source: ReturnType<typeof discover>, parser: Parser | undefined): CodexRepairResult {
   let selected: Match | undefined;
   let earlier: Earlier = none;
@@ -184,14 +357,28 @@ function repairHome(file: string, candidates: readonly Endpoint[], source: Retur
     earlier.kind === "restored" ? selected?.endpoint.key : undefined);
   try {
     const read = look(file);
-    if (!read?.ok || !source.settings) return refuse();
-    if (!read.value || !hasHit(read.value, candidates)) return none;
+    if (!read?.ok) return refuse();
+    if (!read.value || !hasHit(read.value, candidates)) return source.settings ? none : refuse();
     if (!parser) return refuse();
     selected = match(parse(read.value, parser), candidates, parser);
+    if (!source.settings) return refuse();
     if (!selected) return none;
     earlier = earlierAddress(source.settings.raw, selected.endpoint);
-    edit(selected, earlier, parser);
-    return refuse();
+    const uid = process.getuid?.();
+    if (uid === undefined || !checkSetupParents(file, false)) return refuse();
+    const directory = lstatSync(dirname(file), { throwIfNoEntry: false });
+    if (!directory?.isDirectory() || !knownIdentity(directory)) return refuse();
+    const sample = strictSample(file, uid);
+    if (!sample) return refuse();
+    if (!hasHit(sample.bytes, candidates)) return none;
+    const current = match(parse(sample.bytes, parser), candidates, parser);
+    if (!current) return none;
+    selected = current;
+    earlier = earlierAddress(source.settings.raw, current.endpoint);
+    const bytes = edit(current, earlier, parser);
+    if (!bytes || !safePath(copyPath(file, 1))) return refuse();
+    const copy = replaceConfig(file, source, sample, directory, bytes);
+    return copy ? changed(file, copy, current.endpoint, earlier) : refuse();
   } catch { return refuse(); }
 }
 
@@ -200,12 +387,13 @@ export async function prepare(input: CodexRepairInput): Promise<() => readonly C
   const source = discover(input);
   const files = source.homes.map(home => join(home, "config.toml"));
   let parser: Parser | undefined;
-  if (files.some(file => {
+  const hits = files.map(file => {
     try {
       const read = look(file);
       return read?.ok === true && hasHit(read.value, candidates);
     } catch { return false; }
-  })) {
+  });
+  if (hits.some(Boolean)) {
     try { parser = await import("toml-eslint-parser"); } catch { /* A hit without a parser needs the manual step. */ }
   }
   return () => files.map(file => repairHome(file, candidates, source, parser));
