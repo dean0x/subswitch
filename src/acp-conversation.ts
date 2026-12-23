@@ -97,6 +97,7 @@ type PermissionContext = {
   readonly reportedTool: string | undefined;
   readonly held: readonly AcpToolUse[];
   readonly turn: object | undefined;
+  readonly round: number;
 };
 type LostResultsContext = {
   readonly suffix: Parameters<typeof readAcpHistory>[0];
@@ -238,6 +239,7 @@ export const createAcpConversations = <E extends string, H = never>(
     readonly openCalls: Set<string>;
     readonly keys: Set<AcpHistoryKey>;
     readonly budget: MessageBudget;
+    permissionRound: number;
     segment: Segment;
     buffer: string[];
     bufferedBytes: number;
@@ -645,7 +647,7 @@ export const createAcpConversations = <E extends string, H = never>(
       lost: (call) => { dispatch(slot, { type: "lost", turn, call }); },
       fail: (error) => { dispatch(slot, { type: "failure", error }); },
     }, permissionTools: new Set(body.tools.map(({ name }) => name)), entries: new Map(), requests: new Set(), bridgeCalls: new Map(), openCalls: new Set(),
-    keys: new Set([key]), budget,
+    keys: new Set([key]), budget, permissionRound: 0,
     segment: { key, count: body.messages.length, parts: [], bytes: 0, inputBytes: 0, baseline: ZERO_COUNTS,
       maxBytes: Math.min(body.maxOutputTokens * ACP_TOKEN_BYTES, maxBytes) },
     buffer: [], bufferedBytes: 0, inputBytes: 0, maxBytes, started: false, recorded: false };
@@ -728,6 +730,7 @@ export const createAcpConversations = <E extends string, H = never>(
     listen(slot, reply);
     reply.begin?.(segmentUsage(turn));
     attest(slot, turn, "answer", () => {
+      turn.permissionRound++;
       phase(slot, { type: "streaming", reply });
       silence(slot, turn);
       for (const [index, entry] of entries.entries()) {
@@ -790,7 +793,7 @@ export const createAcpConversations = <E extends string, H = never>(
     const windowTools = state.type === "releasing" || state.type === "held" || state.type === "answering"
       ? turn?.permissionTools : undefined;
     const reportedTool = callId === undefined ? undefined : turn?.bridgeCalls.get(callId);
-    return policy.admitPermission({ tool, callId, tools, windowTools, reportedTool, held, turn });
+    return policy.admitPermission({ tool, callId, tools, windowTools, reportedTool, held, turn, round: turn?.permissionRound ?? 0 });
   };
 
   const start = (slot: Slot, body: AcpRequest, key: AcpHistoryKey, text: string, reply: Reply, evict?: Slot,

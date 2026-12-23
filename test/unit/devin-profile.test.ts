@@ -254,6 +254,65 @@ it("admits the only held match after the window and rejects a new call", async t
   assert.equal(f.stopped(), 1);
 });
 
+const holdRead = (f: ReturnType<typeof manager>, session: object, requestId: number) => {
+  let open = true;
+  assert.ok(f.contexts[0]?.currentTurn()?.hold({ name: "Read", input: {}, session, requestId,
+    isOpen: () => open, answer: () => { open = false; return true; } }).ok);
+  return () => open;
+};
+
+it("admits an HTTP-first call of the same name in the next tool round", async t => {
+  const f = manager(t);
+  assert.ok(f.submit().ok);
+  await tick();
+  const client = f.client();
+  const session = {};
+  client.permission(tool);
+  assert.deepEqual(client.answer(), selected("yes"));
+  const firstOpen = holdRead(f, session, 1);
+  f.closeWindow();
+  await tick();
+  const use = f.uses[0]?.[0];
+  assert.ok(use);
+  assert.ok(f.submit({ ...request, messages: [...request.messages, { role: "assistant", content: [use] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: use.id, content: "done" }] }] }).ok);
+  await tick();
+  assert.equal(firstOpen(), false);
+  holdRead(f, session, 2);
+  f.closeWindow();
+  await tick();
+  client.permission({ ...tool, toolCallId: "next-round" });
+  assert.deepEqual(client.answer(), selected("yes"));
+  assert.equal(f.contexts[0]?.admitPermission("Read", "call"), false);
+});
+
+for (const permissionFirst of [false, true]) {
+  it(`gives each same-name held call one permission (permission first: ${permissionFirst})`, async t => {
+    const f = manager(t);
+    assert.ok(f.submit().ok);
+    await tick();
+    const client = f.client();
+    const session = {};
+    const permit = (id: string) => client.permission({ ...tool, toolCallId: id });
+    if (permissionFirst) { permit("one"); assert.deepEqual(client.answer(), selected("yes")); }
+    holdRead(f, session, 1);
+    holdRead(f, session, 2);
+    f.closeWindow();
+    await tick();
+    assert.equal(f.uses[0]?.length, 2);
+    if (!permissionFirst) { permit("one"); assert.deepEqual(client.answer(), selected("yes")); }
+    assert.equal(f.contexts[0]?.admitPermission("Read", "one"), false);
+    assert.equal(f.contexts[0]?.admitPermission("Write", "wrong"), false);
+    permit("two");
+    assert.deepEqual(client.answer(), selected("yes"));
+    assert.equal(f.contexts[0]?.admitPermission("Read", "three"), "late_tool_call");
+    permit("three");
+    assert.deepEqual(client.answer(), selected("no"));
+    await tick();
+    assert.equal(f.stopped(), 1);
+  });
+}
+
 it("TP-138: keeps the known call ID across prompt boundaries", async t => {
   const f = manager(t);
   assert.ok(f.submit().ok);

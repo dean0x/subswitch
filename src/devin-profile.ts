@@ -25,19 +25,20 @@ const bridgeTool: Policy["bridgeTool"] = (call, bridge) => {
 const admits = (tool: string, id: string | undefined, tools: ReadonlySet<string> | undefined): boolean =>
   toolCallId(id) !== undefined && isToolName(tool) && tools?.has(tool) === true;
 
-// ACP and HTTP have different IDs. Match by name only when one held call remains.
-const permissions = new WeakMap<object, Map<string, string>>();
-const admitPermission: Policy["admitPermission"] = ({ tool, callId, tools, windowTools, reportedTool, held, turn }) => {
+// ACP and HTTP have different IDs. Match names only within the same tool round.
+type PermissionGrant = { readonly tool: string; readonly round: number };
+const permissions = new WeakMap<object, Map<string, PermissionGrant>>();
+const admitPermission: Policy["admitPermission"] = ({ tool, callId, tools, windowTools, reportedTool, held, turn, round }) => {
   if (turn === undefined || callId === undefined || !admits(tool, callId, tools ?? windowTools)
     || (reportedTool !== undefined && reportedTool !== tool)) return false;
-  const granted = permissions.get(turn) ?? new Map<string, string>();
+  const granted = permissions.get(turn) ?? new Map<string, PermissionGrant>();
   if (granted.has(callId) || granted.size >= maxTurnCalls) return false;
   if (windowTools !== undefined) {
-    const remaining = held.filter(call => call.name === tool).length - [...granted.values()].filter(name => name === tool).length;
+    let remaining = held.filter(call => call.name === tool).length;
+    for (const grant of granted.values()) if (grant.tool === tool && grant.round === round) remaining--;
     if (remaining <= 0) return "late_tool_call";
-    if (remaining !== 1) return false;
   }
-  granted.set(callId, tool);
+  granted.set(callId, { tool, round });
   permissions.set(turn, granted);
   return true;
 };
