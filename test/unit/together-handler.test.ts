@@ -48,7 +48,7 @@ it("logs each Together request warning once and uses the safe label when set", a
   });
   const canonical = "fixture/private-alias";
   const model = `together:${canonical}`;
-  const image = { type: "image" };
+  const image = { type: "image", source: { type: "base64", media_type: "image/png", data: "pictureDataMark1" } };
   const document = { type: "document" };
   const result = { type: "tool_result", tool_use_id: "call_a", content: [image, image, document, document] };
   const body = { model, max_tokens: 64, messages: [{ role: "user", content: [result] }] };

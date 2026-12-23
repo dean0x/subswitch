@@ -160,18 +160,32 @@ it("gives each of 1500 refused pictures its text across two messages", () => {
 });
 
 it("refuses the request after 1500 replacements across two messages", () => {
-  const result = translateTogetherRequest({ ...request, messages: pictureTurns(751) }, { model });
-  assert.equal(result.ok, false);
-  assert.deepEqual(result, { ok: false, error: {
-    kind: "translate", message: "more than 1500 pictures or documents can not be sent; start a new session",
-  } });
+  for (const messages of [pictureTurns(751), pictureTurns(750).concat(pictureTurns(0))]) {
+    const result = translateTogetherRequest({ ...request, messages }, { model });
+    assert.deepEqual(result.ok ? undefined : result.error, {
+      kind: "translate", message: "more than 1500 pictures or documents can not be sent; start a new session",
+    });
+  }
+});
+
+it("sends a user picture without the size and length rules of the Codex route", () => {
+  const data = "A".repeat(20_971_521);
+  const { body } = translate({ messages: [{ role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data } }] }] });
+  const content = body.messages[0]?.content;
+  const part = Array.isArray(content) ? content[0] : undefined;
+  assert.ok(part?.type === "image_url" && part.image_url.url === `data:image/png;base64,${data}`, "send the data unchanged");
 });
 
 it("returns a local translation error when model capabilities exclude images", () => {
-  const result = translateTogetherRequest({ ...request, messages: [{ role: "user", content: [
-    { type: "image", source: { type: "base64", media_type: "image/png", data: "Zg==" } },
-  ] }] }, { model, capabilities: { ...TOGETHER_DEFAULT_CAPABILITIES, images: false } });
-  assert.deepEqual(result, { ok: false, error: { kind: "translate", message: "Together model does not support images" } });
+  for (const source of [
+    { type: "base64", media_type: "image/png", data: "Zg==" },
+    { type: "url", url: "https://fixture.invalid/file.png" },
+  ]) {
+    const result = translateTogetherRequest({ ...request, messages: [{ role: "user", content: [
+      { type: "image", source },
+    ] }] }, { model, capabilities: { ...TOGETHER_DEFAULT_CAPABILITIES, images: false } });
+    assert.deepEqual(result, { ok: false, error: { kind: "translate", message: "Together model does not support images" } });
+  }
 });
 
 it("rejects incomplete tool calls, unlinked tool results, and unknown roles", () => {

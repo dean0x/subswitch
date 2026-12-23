@@ -58,15 +58,15 @@ describe("translateRequest", () => {
   });
 
   it("keeps text-only tool results as strings with their original bytes", () => {
-    const content = [toolResult([text(" a "), text(""), text("b\r\n")]), toolResult(" keep\n", true)];
+    const content = [toolResult([text(" a "), text(""), text("b\r\n")]), toolResult(" keep\n", true), toolResult([]), toolResult(undefined)];
     assert.deepEqual(translated(user(content)), {
-      input: [toolOutput(" a \n\nb\r\n"), toolOutput("[Tool error]  keep\n")], warnings: [],
+      input: [toolOutput(" a \n\nb\r\n"), toolOutput("[Tool error]  keep\n"), toolOutput(""), toolOutput("")], warnings: [],
     });
   });
 
   it("keeps the text from a PDF tool result and replaces only the document", () => {
     const document = { type: "document", source: { type: "base64", media_type: "application/pdf", data: "JVBERi0=" } };
-    assert.deepEqual(translated(user([document, toolResult([text("PDF read"), document])])), {
+    assert.deepEqual(translated(user([document, toolResult([null, text("PDF read"), document])])), {
       input: [userItem(inputText(unsupported)), toolOutput(`PDF read\n${unsupported}`)],
       warnings: ["unsupported_block_dropped", "unsupported_block_dropped"],
     });
@@ -100,22 +100,22 @@ describe("translateRequest", () => {
     assert.deepEqual(warnings, ["image_dropped", "image_dropped"]);
   });
 
-  for (const [mediaType, data] of [
-    ["image/png", PNG],
-    ["image/jpeg", "/9j/4AAAAAAAAAAA"],
-    ["image/gif", "R0lGODdhAAABAAEA"],
-    ["image/webp", "UklGRgAAAABXRUJQ"],
+  for (const [mediaType, data, wrong] of [
+    ["image/png", PNG, "iVBORwAAAAAAAAAA"],
+    ["image/jpeg", "/9j/4AAAAAAAAAAA", "/9gAAAAAAAAAAAAA"],
+    ["image/gif", "R0lGODdhAAABAAEA", "R0lGODhhAAABAAEA"],
+    ["image/webp", "UklGRgAAAABXRUJQ", "UklGRgAAAABXQVZF"],
   ]) {
     it(`sends only data with the declared ${mediaType} start`, () => {
       const valid = picture(mediaType, data);
       assert.deepEqual(translated(user([valid, toolResult([valid])])), {
         input: [userItem(imagePart(mediaType, data)), toolOutput([imagePart(mediaType, data)])], warnings: [],
       });
-      refusal(picture(mediaType, mediaType === "image/png" ? "R0lGODlhAAABAAEA" : PNG), badData);
+      refusal(picture(mediaType, wrong), badData);
     });
   }
 
-  for (const [label, data] of [["character", `${PNG.slice(0, -1)}!`], ["length", PNG.slice(0, -1)]]) {
+  for (const [label, data] of [["character", `${PNG.slice(0, -1)}-`], ["length", PNG.slice(0, -1)]]) {
     it(`replaces a picture with an invalid base64 ${label}`, () => {
       refusal(picture("image/png", data), badData);
     });
@@ -129,17 +129,19 @@ describe("translateRequest", () => {
     assert.ok(input[1]?.["output"] === Array.from({ length: 750 }, () => badSource).join("\n"), "replace all tool pictures");
     assert.equal(warnings.length, 1_500);
     assert.ok(warnings.every((warning) => warning === "image_dropped"));
-    assert.deepEqual(translate(...turns, user([{ type: "document" }])), { ok: false, error: {
+    const result = translate(...turns, user([toolResult([{ type: "document" }])]));
+    assert.deepEqual(result.ok ? undefined : result.error, {
       kind: "translate", message: "more than 1500 pictures or documents can not be sent; start a new session",
-    } });
+    });
   });
 
-  it("keeps the prior system and assistant picture behavior", () => {
+  it("keeps assistant text before the tool call and does not send pictures from other roles", () => {
     assert.deepEqual(translated({ role: "system", content: [text("Guide"), picture()] },
-      { role: "assistant", content: [text("Reply"), picture()] }), {
+      { role: "assistant", content: [text("Reply"), picture(), { type: "tool_use", id: "call_abc", name: "Read", input: {} }] }), {
       input: [{ type: "message", role: "developer", content: [inputText("Guide")] },
-        { type: "message", role: "assistant", content: [{ type: "output_text", text: "Reply" }] }],
-      warnings: ["unsupported_block_dropped"],
+        { type: "message", role: "assistant", content: [{ type: "output_text", text: "Reply" }] },
+        { type: "function_call", call_id: "call_abc", name: "Read", arguments: "{}" }],
+      warnings: ["unsupported_block_dropped", "reasoning_cache_miss"],
     });
   });
 

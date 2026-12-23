@@ -627,8 +627,8 @@ it("logs each request warning once and does not log picture data", async () => {
     logger: { log: (level, event, fields) => logs.push(renderLogLine(level, event, fields)) },
     fetchImpl: async () => new Response(null, { status: 502 }),
   });
-  const marker = "picture-data-marker!";
-  const image = { type: "image", source: { type: "base64", media_type: "image/png", data: marker } };
+  const image = { type: "image", source: { type: "base64", media_type: "image/png", data: "pictureDataMark!" } };
+  const sent = { type: "image", source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgoAAAANpictureDataMark1" } };
   const document = { type: "document" };
   const model = "gpt-5.5";
   const send = async (messages: unknown[]) => {
@@ -636,10 +636,10 @@ it("logs each request warning once and does not log picture data", async () => {
     logs.length = 0;
     await handler.handleMessages({} as IncomingMessage, new StubResponse() as unknown as ServerResponse,
       Buffer.from(JSON.stringify(body)), body, model);
-    assert.doesNotMatch(logs.join("\n"), /picture-data-marker!/);
+    assert.doesNotMatch(logs.join("\n"), /pictureDataMark/);
     return logs.filter(line => line.includes("event=codex_translate_warning "));
   };
-  const user = { role: "user", content: [image, image, image, document, document] };
+  const user = { role: "user", content: [sent, image, image, image, document, document] };
   const expected = [
     "level=warn event=codex_translate_warning model=gpt-5.5 errorCode=image_dropped",
     "level=warn event=codex_translate_warning model=gpt-5.5 errorCode=unsupported_block_dropped",

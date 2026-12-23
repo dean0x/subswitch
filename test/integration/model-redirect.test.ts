@@ -217,6 +217,15 @@ it("ignores a Codex alias that spells the configured target", async (t) => {
   assert.equal(together.requests.length + anthropic.requests.length, 0);
 });
 
+const picture = { type: "image", source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgoAAAAN" } };
+
+it("sends a picture from an earlier Claude turn to the redirect target", async (t) => {
+  const { post, codex } = await fixture(t);
+  const messages = [{ role: "user", content: [picture] }, { role: "assistant", content: "Seen" }, ...message.messages];
+  await (await post(JSON.stringify({ ...message, messages }))).text();
+  assert.match(codex.requests[0]?.body.toString() ?? "", /"image_url":"data:image\/png;base64,iVBORw0KGgoAAAAN"/);
+});
+
 it("answers redirected count_tokens on the target leg without an upstream call", async (t) => {
   const { post, codex, anthropic, logs } = await fixture(t);
   const response = await post(body, "/v1/messages/count_tokens");

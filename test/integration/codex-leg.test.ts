@@ -472,7 +472,7 @@ describe("codex leg", () => {
     const rig = await setupRig(sseHandler(loadSse("text-only.sse")));
     const body = (data: string) => JSON.stringify({ model: "gpt-5.5", messages: [
       null, { role: "user", content: "plain text" }, { role: "user", content: [
-        null, { type: "image" }, pdf(42), toolResult([null, image(data)]),
+        null, { type: "image" }, pdf(42), { type: "document", source: { type: "text", data: "plain text" } }, toolResult([null, image(data)]),
       ] },
     ] });
     const wire = body(png).replace(png, String.raw`\u0069` + png.slice(1));
