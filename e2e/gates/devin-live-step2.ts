@@ -125,7 +125,8 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
   };
   const groupGone = async () => {
     for (let n = 0; n < LIMITS.killWaitMs / 25; n++) {
-      if ([...children].every(gone)) return true;
+      for (const pid of children) if (gone(pid)) children.delete(pid);
+      if (children.size === 0) return true;
       await delay(25);
     }
     return false;
@@ -175,7 +176,10 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
           children.add(pid);
           const watchdogMs = acp ? (dry ? LIMITS.dryAcpMs : LIMITS.acpMs) : LIMITS.commandMs;
           const watchdog = setTimeout(() => { halt(); endGroup(pid); }, watchdogMs);
-          child.once("close", () => clearTimeout(watchdog));
+          child.once("close", () => {
+            clearTimeout(watchdog);
+            if (gone(pid)) children.delete(pid);
+          });
           if (acp) { observedStart++; currentPid = pid; }
         }
         if (acp && child.stdout != null && child.stdin != null) {
@@ -192,7 +196,7 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
       admitResults: answers => {
         const matches = expectedAnswers.length === answers.length && expectedAnswers.every(expected => answers.some(actual =>
           expected.is_error === actual.isError && actual.content.length === 1 && expected.content === actual.content[0]?.text));
-        if (matches) resultBatches++;
+        if (matches) { resultBatches++; facts.closeBatch(answers.length); }
         return matches;
       },
       admitPrompt: () => { matched(); if (!admit("prompts")) return false; counts.prompts++; return true; },
@@ -282,7 +286,7 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
         const matches = resultBatches - previousBatches === expected.length && JSON.stringify(names) === JSON.stringify(expected);
         if (check === "roundtrip") { systemEffect = reply.text.trimStart().startsWith(READY); if (!systemEffect) status = "founder"; }
         if (matches && (check !== "roundtrip" || systemEffect) && reply.text !== "") {
-          status = check === "roundtrip" && !facts.listProven() ? "not_seen" : "pass";
+          status = check === "roundtrip" && !facts.roundtripProven() ? "not_seen" : "pass";
         }
       }
       return { status, batches };

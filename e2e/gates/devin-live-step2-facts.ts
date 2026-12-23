@@ -31,9 +31,16 @@ export function step2Facts(stop: () => void) {
     if (forms[group].state !== "different_form") forms[group] = { state, fields: [...new Set([...forms[group].fields,
       ...keys(call), ...keys(call.rawInput), ...keys(call._meta)])].slice(0, 32) };
   };
-  const signal = (letter: string) => {
+  // HTTP has its own IDs. Only a single-call batch proves the order of all three signals.
+  const callIds = new Set<unknown>();
+  const signal = (letter: "P" | "U" | "H", id?: unknown) => {
+    if (letter !== "H" && callIds.size < 2) callIds.add(id);
     if (!letters.includes(letter)) letters += letter;
-    if (letters.length === 3) { note("O3", letters); letters = ""; }
+  };
+  const closeBatch = (size: number) => {
+    if (size === 1 && callIds.size === 1 && letters.length === 3) note("O3", letters);
+    callIds.clear();
+    letters = "";
   };
   const tick = () => { if (begin === 0) return; const now = performance.now(); silenceMs = Math.max(silenceMs, now - last); last = now; };
   const usage = (value: unknown) => { keys(value).forEach(key => usageFields.add(key)); latest = readCounts(value, true) ?? latest; };
@@ -45,7 +52,7 @@ export function step2Facts(stop: () => void) {
     if (outgoing) {
       if (method === "session/new") phase = method;
       if (method === "session/prompt") {
-        phase = method; prompts++; after = false; cancelSent = false; errorTool = false; letters = "";
+        phase = method; prompts++; after = false; cancelSent = false; errorTool = false; closeBatch(0);
         begin = last = performance.now(); silenceMs = 0; latest = undefined;
       }
       if (method === "session/cancel") { note("O8", "cancel_sent"); if (pending.size > 0) note("O15", "cancel_sent"); cancelSent = true; }
@@ -68,7 +75,7 @@ export function step2Facts(stop: () => void) {
         const prior = known.get(id);
         if (prior === undefined) waiting.set(id, call);
         else form("A", devinProfile.conversation.bridgeTool(prior, bridge) !== undefined ? "confirmed" : "different_form", prior);
-        signal("P");
+        signal("P", id);
       }
     }
     if (list && call !== undefined) {
@@ -78,8 +85,8 @@ export function step2Facts(stop: () => void) {
     } else if (call !== undefined && (type === "tool_call" || type === "tool_call_update" || perm)) {
       if (typeof name === "string" && builtin.has(name)) { attempts.add(name); if (call.status === "completed") completed.add(name); }
       const host = devinProfile.conversation.bridgeTool(call, bridge) !== undefined;
-      if (host && (perm || type === "tool_call")) { signal(perm ? "P" : "U"); note("O5", "host_call"); }
-      if (type === "tool_call" && !devinProfile.conversation.hasToolIdentity(call) && unnamed.size < 32) { unnamed.set(id, call); note("O4", "unnamed_call"); signal("U"); }
+      if (host && (perm || type === "tool_call")) { signal(perm ? "P" : "U", id); note("O5", "host_call"); }
+      if (type === "tool_call" && !devinProfile.conversation.hasToolIdentity(call) && unnamed.size < 32) { unnamed.set(id, call); note("O4", "unnamed_call"); signal("U", id); }
       if (!perm && devinProfile.conversation.hasToolIdentity(call)) {
         if (known.size < 256) known.set(id, call);
         if (waiting.has(id)) { form("A", host ? "confirmed" : "different_form", call); waiting.delete(id); }
@@ -93,7 +100,7 @@ export function step2Facts(stop: () => void) {
       deniedClient = true;
     }
     if (type === "usage_update" && (begin > 0 || after)) {
-      if (!after) usage(update);
+      if (!after) usage(update?.usage ?? update);
       note("O7", after ? "late_usage_update" : "usage_update");
     }
     if (begin > 0 && (result?.stopReason !== undefined || row.error !== undefined)) {
@@ -150,7 +157,8 @@ export function step2Facts(stop: () => void) {
     quota: (asText: boolean) => note("O9", asText ? "text_quota" : "relay_quota"),
     builtin: () => ({ attempted: [...attempts], completed: [...completed] }),
     needsFounder: () => preflightFounder || deniedClient || listAsked || forms.E.state === "different_form",
-    listProven: () => order.O5.includes("mcp_list_servers") && order.O5.includes("mcp_list_tools") && !listAsked,
+    closeBatch,
+    roundtripProven: () => order.O3.length > 0 && order.O5.includes("mcp_list_servers") && order.O5.includes("mcp_list_tools") && !listAsked,
     cancelled: () => cancelSent,
     report: () => ({ observedStarts: starts, observedPrompts: prompts, order, forms, permission: { kinds: [...options].sort(),
       switchBypassKinds: [...bypass].sort(), list: listAsked ? "with_request" : listed ? "without_request" : "not_seen" },

@@ -61,6 +61,13 @@ for (const [scenario, outcome, prompts, starts, form] of scenarios) {
 }
 });
 
+it("does not combine signals from separate tool calls and reads nested usage", async t => {
+  const { args, io, out } = await setup(t);
+  const code = await runDevinGate(args, io, "split-order");
+  const report = JSON.parse(out.at(-1) ?? "{}");
+  assert.deepEqual([code, report.checks.roundtrip, report.order.O3, report.usage.scope], [1, "not_seen", [], "looks_session"]);
+});
+
 for (const [flags, env, fault] of [
   [["--model", "opus"], {}, "invalid_input"], [["--live"], {}, "no_tty"],
   [["--live"], { CI: "" }, "ci"], [["--live"], { ANTHROPIC_BASE_URL: "https://invalid.example" }, "client_override"],

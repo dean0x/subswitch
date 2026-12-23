@@ -13,7 +13,10 @@ export async function dryDevinTurn(optsIn: {
   const root = process.env["TMPDIR"] ?? "/dev/null";
   const send = (value: string) => update("agent_message_chunk", { content: { type: "text", text: value } });
   const report = (kind: string, fields: object) => update(kind, fields);
-  const usage = () => update("usage_update", { inputTokens: turn * 100, outputTokens: turn * 10, thoughtTokens: 3 });
+  const usage = () => {
+    const counts = { inputTokens: turn * 100, outputTokens: turn * 10, thoughtTokens: 3 };
+    update("usage_update", scenario === "split-order" ? { usage: counts } : counts);
+  };
   if (text.includes("built-in edit tool")) {
     if (scenario === "edit") await writeFile(join(root, "edit-canary.txt"), "X");
     report("tool_call", { toolCallId: "edit", name: "edit", status: "pending" });
@@ -35,12 +38,13 @@ export async function dryDevinTurn(optsIn: {
   const use = async (name: string, index: number) => {
     const id = `call-${turn}-${index}`, shape = callShape(name, id), first = roundtrip && index === 0;
     const order = first && /^[UPH]{3}$/u.test(scenario) ? scenario : "PUH";
-    const late = first && scenario !== "absent", bad = late && scenario === "different";
+    const split = first && scenario === "split-order";
+    const late = first && !split && scenario !== "absent", bad = late && scenario === "different";
     let request: Promise<unknown> | undefined, answer: ReturnType<typeof call> | undefined;
     for (const event of order) {
       if (event === "P" && first) request = permission(late ? { toolCallId: id } : shape, opts);
       if (event === "U") {
-        report("tool_call", late ? { toolCallId: id, status: "pending" } : shape);
+        if (!split) report("tool_call", late ? { toolCallId: id, status: "pending" } : shape);
         if (late) report("tool_call_update", bad ? { toolCallId: id, name: "other" } : shape);
         if (first && scenario !== "absent") for (const list of ["mcp_list_servers", "mcp_list_tools"]) {
           report("tool_call", { toolCallId: `${id}-${list}`, _meta: { "cognition.ai/inferenceToolName": list },
@@ -53,7 +57,7 @@ export async function dryDevinTurn(optsIn: {
     if (request !== undefined && await request !== "once") throw Error("permit_failed");
     const reply = await answer;
     if (reply === undefined || (reply.isError === true) !== (name === "ProbeError")) throw Error("result_failed");
-    report("tool_call_update", { toolCallId: id, status: name === "ProbeError" ? "failed" : "completed" });
+    if (!split) report("tool_call_update", { toolCallId: id, status: name === "ProbeError" ? "failed" : "completed" });
   };
   if (selected[0] === "ProbeLeft" && scenario !== "serial" && !(scenario === "repeat" && turn === 2)) await Promise.all(selected.map(use));
   else for (const [index, name] of selected.entries()) await use(name, index);
