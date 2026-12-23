@@ -215,7 +215,7 @@ export const createCodexHandler = <P extends ProviderId>(deps: CodexHandlerDeps<
       events,
       auth,
       fetchImpl,
-      redirect: "follow",
+      redirect: "error",
       buildHeaders: (credential) => buildHeaders(credential, sessionId, transportConstants),
       limitKey: CODEX_LIMIT_KEY,
       onUpstreamFailure: observe,

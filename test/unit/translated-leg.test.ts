@@ -44,7 +44,7 @@ const options = (overrides: Partial<TranslatedLegOptions<string>> = {}): Transla
   },
   buildHeaders: (credential) => ({ "x-fixture-auth": credential }),
   fetchImpl: async () => new Response("frame"),
-  redirect: "follow",
+  redirect: "error",
   createTranslator: () => ({ parser: new PassThrough(), translator: new PassThrough() }),
   aggregateFrames: (frames) => ok({ kind: "message", message: { text: frames.join("") } }),
   renderUpstreamError: (status) => ({ status, type: "api_error", message: "upstream rejected request" }),
@@ -821,7 +821,7 @@ it("rejects an over-limit aggregate instead of sending partial content", async (
 
 it("reports one upstream 401 and retries only with a renewable credential", async () => {
   for (const refreshable of [false, true]) {
-    const attempts: RequestInit["headers"][] = [];
+    const attempts: (RequestInit | undefined)[] = [];
     const logs: unknown[] = [];
     const res = response();
     const { auth } = options();
@@ -829,8 +829,7 @@ it("reports one upstream 401 and retries only with a renewable credential", asyn
       auth: { ...auth, refreshable, forceRefresh: async () => ok("renewed") },
       logger: { log: (level, event, fields) => logs.push({ level, event, fields }) },
       fetchImpl: async (_url, init) => {
-        assert.ok(init && !Object.hasOwn(init, "redirect"));
-        attempts.push(init.headers);
+        attempts.push(init);
         return new Response("denied", { status: 401 });
       },
     }));
@@ -840,7 +839,8 @@ it("reports one upstream 401 and retries only with a renewable credential", asyn
       ...(refreshable ? [{ level: "warn", event: "fixture_upstream_401_refreshing", fields: { model: "fixture-model" } }] : []),
       { level: "warn", event: "fixture_upstream_error", fields: { model: "fixture-model", status: 401 } },
     ]);
-    assert.deepEqual(attempts, refreshable
+    assert.deepEqual(attempts.map((init) => init?.redirect), refreshable ? ["error", "error"] : ["error"]);
+    assert.deepEqual(attempts.map((init) => init?.headers), refreshable
       ? [{ "x-fixture-auth": "initial" }, { "x-fixture-auth": "renewed" }]
       : [{ "x-fixture-auth": "initial" }]);
   }

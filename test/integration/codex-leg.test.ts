@@ -190,6 +190,23 @@ describe("codex leg", () => {
     });
   }
 
+  it("The Codex route no longer follows a redirect answer.", async (t) => {
+    const other = await startFakeUpstream(sseHandler(loadSse("text-only.sse")));
+    t.after(other.close);
+    const rig = await setupRig((_req, res) => {
+      res.writeHead(307, { location: `${other.url}/responses` });
+      res.end();
+    });
+
+    const response = await postMessages(rig.subswitch, loadRequest("simple-text.json"));
+    const text = await response.text();
+    assert.equal(response.status, 502);
+    assert.match(text, /codex upstream unreachable/);
+    assert.equal(rig.codex.requests.length, 1);
+    assert.equal(other.requests.length, 0);
+    assert.equal(rig.oauth.requests.length, 0);
+  });
+
   it("forwards output_config.effort to the codex upstream as reasoning.effort", async () => {
     const rig = await setupRig(sseHandler(loadSse("text-only.sse")));
 
