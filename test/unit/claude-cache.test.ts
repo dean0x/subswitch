@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { ClaudeCache } from "../../src/claude-cache.js";
 
+const emptySnapshot = { request: {}, input: [] };
+
 const entryBytes = (kind: string, id: string, value: unknown) =>
   Buffer.byteLength(`${kind}:${id}`) + Buffer.byteLength(JSON.stringify(value));
 
@@ -12,16 +14,16 @@ describe("atomic replay-cache batches", () => {
     const final = { request: { text: "small" }, input: [] };
     cache.putBatch([
       { kind: "snapshot", id: "existing", value: { request: { text: "large".repeat(100) }, input: [] } },
-      { kind: "adapted", id: "new", value: true },
+      { kind: "snapshot", id: "new", value: emptySnapshot },
       { kind: "snapshot", id: "existing", value: final },
-      { kind: "adapted", id: "new", value: true },
+      { kind: "snapshot", id: "new", value: emptySnapshot },
     ]);
     assert.equal(cache.size, 2);
     assert.deepEqual(cache.get("snapshot", "existing"), final);
-    assert.equal(cache.get("adapted", "new"), true);
+    assert.equal(cache.get("snapshot", "new"), emptySnapshot);
     assert.equal(cache.byteSize,
       Buffer.byteLength(JSON.stringify(final)) + Buffer.byteLength("snapshot:existing") +
-      Buffer.byteLength("true") + Buffer.byteLength("adapted:new"));
+      Buffer.byteLength(JSON.stringify(emptySnapshot)) + Buffer.byteLength("snapshot:new"));
   });
 
   it("keeps prior values and byte accounting intact when a later write exceeds the budget", () => {
@@ -41,13 +43,13 @@ describe("atomic replay-cache batches", () => {
 
   it("preserves existing eviction order when publishing a batch", () => {
     const cache = new ClaudeCache({ maxEntries: 2, maxBytes: 4096 });
-    cache.put("adapted", "oldest", true);
-    cache.put("adapted", "recent", true);
-    cache.putBatch([{ kind: "adapted", id: "oldest", value: true }]);
-    cache.put("adapted", "new", true);
-    assert.equal(cache.get("adapted", "oldest"), undefined);
-    assert.equal(cache.get("adapted", "recent"), true);
-    assert.equal(cache.get("adapted", "new"), true);
+    cache.put("snapshot", "oldest", emptySnapshot);
+    cache.put("snapshot", "recent", emptySnapshot);
+    cache.putBatch([{ kind: "snapshot", id: "oldest", value: emptySnapshot }]);
+    cache.put("snapshot", "new", emptySnapshot);
+    assert.equal(cache.get("snapshot", "oldest"), undefined);
+    assert.equal(cache.get("snapshot", "recent"), emptySnapshot);
+    assert.equal(cache.get("snapshot", "new"), emptySnapshot);
   });
 
   it("preserves snapshot, replay and adapted upserts and their namespaced keys", () => {

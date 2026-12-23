@@ -18,6 +18,8 @@ import {
   type ClassifiedFailure,
 } from "../../src/routing/routing-types.js";
 
+const emptySnapshot = { request: {}, input: [] };
+
 const profile: AccessProfile = {
   provider: "codex",
   product: "chatgpt-codex",
@@ -82,19 +84,19 @@ describe("routing reliability and isolation", () => {
   }
   it("publishes no partial replay state when a staged batch exceeds the shared budget", () => {
     const cache = new ClaudeCache({ maxEntries: 2, maxBytes: 4096 }, true);
-    cache.put("adapted", "existing", true);
+    cache.put("snapshot", "existing", emptySnapshot);
     const bytes = cache.byteSize;
     assert.throws(
       () =>
         cache.putBatch([
-          { kind: "adapted", id: "first", value: true },
-          { kind: "adapted", id: "second", value: true },
+          { kind: "snapshot", id: "first", value: emptySnapshot },
+          { kind: "snapshot", id: "second", value: emptySnapshot },
         ]),
       /continuation_store_full/,
     );
-    assert.equal(cache.get("adapted", "first"), undefined);
-    assert.equal(cache.get("adapted", "second"), undefined);
-    assert.equal(cache.get("adapted", "existing"), true);
+    assert.equal(cache.get("snapshot", "first"), undefined);
+    assert.equal(cache.get("snapshot", "second"), undefined);
+    assert.equal(cache.get("snapshot", "existing"), emptySnapshot);
     assert.equal(cache.byteSize, bytes);
   });
 

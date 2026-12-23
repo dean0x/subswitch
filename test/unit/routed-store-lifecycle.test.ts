@@ -10,6 +10,8 @@ import { StagedCache } from "../../src/routing/replay-cache.js";
 import { SharedRouting } from "../../src/routing/shared-routing.js";
 import { RoutingError, type Item } from "../../src/routing/routing-types.js";
 
+const emptySnapshot = { request: {}, input: [] };
+
 const state: Continuation = {
   conversation: "conversation", route: "work", request: { input: "question" },
   output: [], owner: "owner", protocol: "responses", scope: "single-target",
@@ -111,6 +113,67 @@ describe("routed replay lifetime", () => {
     } finally { routing.close(); }
   });
 
+  it("replays encrypted reasoning with a tool result at capacity and withholds the next tool if publication fails", async () => {
+    const toolName = "read";
+    const tool = (turn: number) => ({
+      type: "function_call", id: `fc_${turn}`, call_id: `call_${turn}`, name: toolName,
+      arguments: "{}", status: "completed",
+    });
+    const reasoning = (turn: number) => ({
+      type: "reasoning", id: `rs_${turn}`, summary: [], encrypted_content: `fabricated-${turn}`,
+    });
+    const requests: Item[] = [];
+    const routing = router(async (_url, init) => {
+      requests.push(JSON.parse(String(init?.body)) as Item);
+      const turn = requests.length;
+      const id = `response-${turn}`;
+      const events = [
+        { type: "response.created", response: { id, status: "in_progress", output: [] } },
+        { type: "response.output_item.added", output_index: 1, item: tool(turn) },
+        { type: "response.function_call_arguments.delta", output_index: 1, item_id: `fc_${turn}`, delta: "{}" },
+        { type: "response.output_item.done", output_index: 1, item: tool(turn) },
+        { type: "response.completed", response: { id, status: "completed", output: [reasoning(turn), tool(turn)] } },
+      ];
+      return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""),
+        { headers: { "content-type": "text/event-stream" } });
+    });
+    const cache = new ClaudeCache({ maxEntries: 4, maxBytes: 4096 }, true);
+    cache.put("snapshot", "prior-a", emptySnapshot);
+    cache.put("snapshot", "prior-b", emptySnapshot);
+    Object.defineProperty(routing.attempts, "replay", { value: cache });
+    const body = { model: "work", max_tokens: 128, stream: true,
+      tools: [{ name: toolName, input_schema: { type: "object" } }],
+      messages: [{ role: "user", content: "read the file" }] };
+    const toolUse = { type: "tool_use", id: "call_1", name: toolName, input: {} };
+    try {
+      const run = (input: Item) => routing.events(input, "claude-code", "work", new AbortController().signal);
+      const first = await collect(run(body));
+      assert.deepEqual(first.find(event => event.type === "content_block_start")?.content_block, toolUse);
+      assert.deepEqual(first.slice(-3).map(event => event.type), ["content_block_stop", "message_delta", "message_stop"]);
+      assert.equal(cache.size, 4);
+      const bytes = cache.byteSize;
+      const followup = { ...body, messages: [...body.messages,
+        { role: "assistant", content: [toolUse] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "call_1", content: "file contents" }] },
+      ] };
+      const seen: unknown[] = [];
+      await assert.rejects(async () => {
+        for await (const event of run(followup)) seen.push(event.type);
+      }, { code: "continuation_store_full", status: 503 });
+      assert.deepEqual(seen, ["message_start", "content_block_start", "content_block_delta"]);
+      assert.equal(requests.length, 2);
+      assert.deepEqual(requests[1]?.input, [
+        { type: "message", role: "user", content: [{ type: "input_text", text: "read the file" }] },
+        reasoning(1), { type: "function_call", call_id: "call_1", name: toolName, arguments: "{}" },
+        { type: "function_call_output", call_id: "call_1", output: "file contents" },
+      ]);
+      assert.equal(cache.size, 4);
+      assert.equal(cache.byteSize, bytes);
+      assert.equal(cache.get("snapshot", "prior-a"), emptySnapshot);
+      assert.equal(cache.get("snapshot", "prior-b"), emptySnapshot);
+    } finally { routing.close(); }
+  });
+
   it("reimports evicted Claude Code history in the same scope and rejects another scope before inference", async () => {
     let calls = 0;
     const requests: Item[] = [];
@@ -156,54 +219,54 @@ describe("routed replay lifetime", () => {
 
   it("publishes a bounded batch after reclaiming completed LRU entries", () => {
     const shared = new ClaudeCache({ maxEntries: 2, maxBytes: 4096 });
-    shared.put("adapted", "oldest", true);
-    shared.put("adapted", "recent", true);
-    shared.get("adapted", "oldest");
+    shared.put("snapshot", "oldest", emptySnapshot);
+    shared.put("snapshot", "recent", emptySnapshot);
+    shared.get("snapshot", "oldest");
     const stage = new StagedCache(shared);
-    stage.put("adapted", "new", true);
+    stage.put("snapshot", "new", emptySnapshot);
     stage.commit();
     assert.equal(shared.size, 2);
-    assert.equal(shared.get("adapted", "recent"), undefined);
-    assert.equal(shared.get("adapted", "oldest"), true);
-    assert.equal(shared.get("adapted", "new"), true);
+    assert.equal(shared.get("snapshot", "recent"), undefined);
+    assert.equal(shared.get("snapshot", "oldest"), emptySnapshot);
+    assert.equal(shared.get("snapshot", "new"), emptySnapshot);
   });
 
   it("reclaims shared byte capacity without exceeding the replay budget", () => {
-    const shared = new ClaudeCache({ maxEntries: 10, maxBytes: 80 });
+    const shared = new ClaudeCache({ maxEntries: 10, maxBytes: 102 });
     const prior = "a".repeat(40), next = "b".repeat(40);
-    shared.put("adapted", prior, true);
+    shared.put("snapshot", prior, emptySnapshot);
     const stage = new StagedCache(shared);
-    stage.put("adapted", next, true);
+    stage.put("snapshot", next, emptySnapshot);
     stage.commit();
-    assert.equal(shared.get("adapted", prior), undefined);
-    assert.equal(shared.get("adapted", next), true);
+    assert.equal(shared.get("snapshot", prior), undefined);
+    assert.equal(shared.get("snapshot", next), emptySnapshot);
     assert.equal(shared.size, 1);
-    assert.equal(shared.byteSize, Buffer.byteLength(`adapted:${next}`) + Buffer.byteLength("true"));
-    assert(shared.byteSize <= 80);
+    assert.equal(shared.byteSize, Buffer.byteLength(`snapshot:${next}`) + Buffer.byteLength(JSON.stringify(emptySnapshot)));
+    assert(shared.byteSize <= 102);
   });
 
   it("retains all shared history when a batch alone exceeds the replay partition", () => {
-    const shared = new ClaudeCache({ maxEntries: 2, maxBytes: 80 });
-    shared.put("adapted", "prior", true);
+    const shared = new ClaudeCache({ maxEntries: 2, maxBytes: 102 });
+    shared.put("snapshot", "prior", emptySnapshot);
     const bytes = shared.byteSize;
     const stage = new StagedCache(shared);
-    stage.put("snapshot", "large", { request: { text: "x".repeat(80) }, input: [] });
+    stage.put("snapshot", "large", { request: { text: "x".repeat(102) }, input: [] });
     assert.throws(() => stage.commit(),
       (error: unknown) => error instanceof RoutingError && error.code === "continuation_store_full" && error.status === 503);
     assert.equal(shared.size, 1);
     assert.equal(shared.byteSize, bytes);
-    assert.equal(shared.get("adapted", "prior"), true);
+    assert.equal(shared.get("snapshot", "prior"), emptySnapshot);
     assert.equal(shared.get("snapshot", "large"), undefined);
   });
 
   it("keeps active replay reads local when another completed response evicts their shared entry", () => {
     const shared = new ClaudeCache({ maxEntries: 1, maxBytes: 4096 });
-    shared.put("replay", "prior", { content: [], output: [] });
+    shared.put("snapshot", "prior", emptySnapshot);
     const active = new StagedCache(shared);
-    assert.deepEqual(active.get("replay", "prior"), { content: [], output: [] });
-    shared.put("adapted", "next", true);
-    assert.equal(shared.get("replay", "prior"), undefined);
-    assert.deepEqual(active.get("replay", "prior"), { content: [], output: [] });
+    assert.deepEqual(active.get("snapshot", "prior"), emptySnapshot);
+    shared.put("snapshot", "next", emptySnapshot);
+    assert.equal(shared.get("snapshot", "prior"), undefined);
+    assert.deepEqual(active.get("snapshot", "prior"), emptySnapshot);
   });
 
   it("maps a real strict-cache commit failure to 503 and keeps all shared state unchanged", () => {
@@ -213,23 +276,23 @@ describe("routed replay lifetime", () => {
     const bytes = shared.byteSize;
     const stage = new StagedCache(shared);
     stage.put("snapshot", "prior", { request: {}, input: [] });
-    stage.put("adapted", "next", true);
+    stage.put("snapshot", "next", emptySnapshot);
     assert.throws(() => stage.commit(),
       (error: unknown) => error instanceof RoutingError && error.code === "continuation_store_full" && error.status === 503);
     assert.equal(shared.size, 1);
     assert.equal(shared.byteSize, bytes);
     assert.deepEqual(shared.get("snapshot", "prior"), original);
-    assert.equal(shared.get("adapted", "next"), undefined);
+    assert.equal(shared.get("snapshot", "next"), undefined);
   });
 
   it("keeps an uncommitted attempt out of shared replay state", () => {
     const shared = new ClaudeCache({ maxEntries: 2, maxBytes: 4096 }, true);
     const stage = new StagedCache(shared);
-    stage.put("replay", "abandoned", { content: [], output: [] });
-    assert.deepEqual(stage.get("replay", "abandoned"), { content: [], output: [] });
+    stage.put("snapshot", "abandoned", emptySnapshot);
+    assert.deepEqual(stage.get("snapshot", "abandoned"), emptySnapshot);
     assert.equal(shared.size, 0);
     assert.equal(shared.byteSize, 0);
-    assert.equal(shared.get("replay", "abandoned"), undefined);
+    assert.equal(shared.get("snapshot", "abandoned"), undefined);
   });
 
   it("maps local write exhaustion to 503 and releases the active reservation", () => {
@@ -237,8 +300,8 @@ describe("routed replay lifetime", () => {
     stage.reserveSnapshot("claim", { request: { owner: "original" }, input: [] });
     stage.preflight();
     assert.equal(shared.size, 1);
-    for (let index = 1; index < 2048; index++) stage.put("adapted", `local-${index}`, true);
-    assert.throws(() => stage.put("adapted", "overflow", true),
+    for (let index = 1; index < 2048; index++) stage.put("snapshot", `local-${index}`, emptySnapshot);
+    assert.throws(() => stage.put("snapshot", "overflow", emptySnapshot),
       (error: unknown) => error instanceof RoutingError && error.code === "continuation_store_full" && error.status === 503);
     stage.dispose();
     assert.equal(shared.size, 0);
@@ -247,21 +310,21 @@ describe("routed replay lifetime", () => {
 
   it("maps active-history read exhaustion to the same 503 without a shared write", () => {
     const shared = new ClaudeCache(), stage = new StagedCache(shared);
-    shared.put("adapted", "prior", true);
+    shared.put("snapshot", "prior", emptySnapshot);
     const bytes = shared.byteSize;
-    for (let index = 0; index < 2048; index++) stage.put("adapted", `local-${index}`, true);
-    assert.throws(() => stage.get("adapted", "prior"),
+    for (let index = 0; index < 2048; index++) stage.put("snapshot", `local-${index}`, emptySnapshot);
+    assert.throws(() => stage.get("snapshot", "prior"),
       (error: unknown) => error instanceof RoutingError && error.code === "continuation_store_full" && error.status === 503);
     stage.dispose();
     assert.equal(shared.size, 1);
     assert.equal(shared.byteSize, bytes);
-    assert.equal(shared.get("adapted", "prior"), true);
+    assert.equal(shared.get("snapshot", "prior"), emptySnapshot);
   });
 
   for (const operation of ["put", "reserveSnapshot", "retainSnapshot", "commit"] as const) {
     it(`refuses ${operation} after disposal without changing shared state`, () => {
       const shared = new ClaudeCache(), stage = new StagedCache(shared);
-      shared.put("adapted", "prior", true);
+      shared.put("snapshot", "prior", emptySnapshot);
       const bytes = shared.byteSize;
       stage.reserveSnapshot("claim", { request: { owner: "original" }, input: [] });
       stage.preflight();
@@ -275,7 +338,7 @@ describe("routed replay lifetime", () => {
         error.code === "invalid_codec_publication" && error.status === 500);
       assert.equal(shared.size, 1);
       assert.equal(shared.byteSize, bytes);
-      assert.equal(shared.get("adapted", "prior"), true);
+      assert.equal(shared.get("snapshot", "prior"), emptySnapshot);
       assert.equal(shared.get("snapshot", "claim"), undefined);
       assert.equal(shared.get("snapshot", "after-disposal"), undefined);
     });
@@ -283,13 +346,13 @@ describe("routed replay lifetime", () => {
 
   it("checks a strict shared budget before inference without publishing or evicting", () => {
     const shared = new ClaudeCache({ maxEntries: 1, maxBytes: 4096 }, true);
-    shared.put("adapted", "prior", true);
+    shared.put("snapshot", "prior", emptySnapshot);
     const stage = new StagedCache(shared);
-    stage.put("adapted", "next", true);
+    stage.put("snapshot", "next", emptySnapshot);
     assert.throws(() => stage.preflight(),
       (error: unknown) => error instanceof RoutingError && error.code === "continuation_store_full" && error.status === 503);
     assert.equal(shared.size, 1);
-    assert.equal(shared.get("adapted", "prior"), true);
-    assert.equal(shared.get("adapted", "next"), undefined);
+    assert.equal(shared.get("snapshot", "prior"), emptySnapshot);
+    assert.equal(shared.get("snapshot", "next"), undefined);
   });
 });

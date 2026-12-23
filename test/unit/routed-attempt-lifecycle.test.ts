@@ -10,12 +10,14 @@ import { foreignThinking, rememberThinking } from "../../src/routing/signed-thin
 import { RoutingError, type AccessProfile } from "../../src/routing/routing-types.js";
 import { nativeCredential } from "../fixtures/native-profile.js";
 
+const emptySnapshot = { request: {}, input: [] };
+
 const thought = { type: "thinking", thinking: "x".repeat(1024), signature: "caller-owned-import" };
 
 async function preparedImport() {
   const profile: AccessProfile = { provider: "claude", product: "claude-code", billing: "subscription",
     account: "synthetic", credential: nativeCredential("claude", "stage-lifetime") };
-  const shared = new ClaudeCache({ maxEntries: 2, maxBytes: 2048 }, true);
+  const shared = new ClaudeCache({ maxEntries: 2, maxBytes: 2070 }, true);
   const attempts = new RoutedAttempts(new ProfileAuth({ native: profile }, noopLogger), noopLogger,
     async () => new Response([
       { type: "message_start", message: { id: "synthetic", type: "message", role: "assistant", content: [] } },
@@ -49,11 +51,11 @@ it("releases a real import claim after a real commit fails without cancel", asyn
   for await (const _event of ready.events) { /* finish the synthetic native response */ }
   // The pending claim fits. The full imported block plus this concurrent entry does not.
   const competing = "x".repeat(1024);
-  shared.put("adapted", competing, true);
+  shared.put("snapshot", competing, emptySnapshot);
   assert.throws(() => ready.commit(), (error: unknown) => error instanceof RoutingError &&
     error.code === "continuation_store_full" && error.status === 503);
-  assert.equal(shared.get("adapted", competing), true);
-  shared.delete("adapted", competing);
+  assert.equal(shared.get("snapshot", competing), emptySnapshot);
+  shared.delete("snapshot", competing);
   assertClaimReleased(shared);
 });
 
