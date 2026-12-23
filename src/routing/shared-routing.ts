@@ -21,7 +21,6 @@ import {
   type RoutedPrepared,
 } from "./routed-attempt.js";
 import { routeChain } from "./routing-config.js";
-import { destinationProtocol } from "./destination-catalog.js";
 import { validateTargetCapabilities } from "./target-capabilities.js";
 import { object, ownValue } from "../plain-object.js";
 import {
@@ -32,7 +31,6 @@ import {
   type ClassifiedFailure,
   type Item,
   type OriginatingClient,
-  type WireProtocol,
 } from "./routing-types.js";
 import type { Config } from "../config.js";
 import type { Logger } from "../logger.js";
@@ -113,7 +111,7 @@ export class SharedRouting {
   ): AsyncGenerator<Item> {
     const policy = ownValue(this.config.routes, routeName);
     if (!policy) throw new RoutingError("unknown_route");
-    const protocol: WireProtocol = "messages";
+    const protocol = "messages";
     if (body["generate"] === false) return;
     context = context ? Object.freeze({ ...context }) : undefined;
     const chain = routeChain(policy);
@@ -157,7 +155,7 @@ export class SharedRouting {
         : undefined;
       if (Buffer.byteLength(JSON.stringify(full)) > 32 * 1024 * 1024)
         throw new RoutingError("reconstructed_request_too_large", 413);
-      const transcript = decodePortableHistory(full, protocol);
+      const transcript = decodePortableHistory(full);
       const refreshes = new Set<string>();
       let failure: ClassifiedFailure | undefined,
         committed = false;
@@ -171,7 +169,6 @@ export class SharedRouting {
         const target = chain[index]!,
           profile = ownValue(this.config.accessProfiles, target.profile);
         if (!profile) throw new RoutingError("unknown_profile");
-        const destination = destinationProtocol(profile, protocol);
         const validateAction = () => this.attempts.validateAction(context, client, requestSignal);
         if (context) validateAction();
         const pinned =
@@ -197,8 +194,6 @@ export class SharedRouting {
             profile,
             target,
             full,
-            protocol,
-            destination,
             transcript.tools.length > 0,
           );
         } catch (error) {

@@ -11,7 +11,7 @@ import type { ClientEvent } from "../../src/routing/routing-types.js";
 
 function delivery(events: AsyncIterable<ClientEvent>, signal: AbortSignal, checkDeadline = () => {}) {
   return deliverResponse({
-    events, owner: "synthetic", protocol: "messages", commit() {}, async cancel() {},
+    events, owner: "synthetic", commit() {}, async cancel() {},
   }, {
     streaming: true,
     signal, checkDeadline, onCommit() {}, onTerminal() {},

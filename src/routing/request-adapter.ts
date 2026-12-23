@@ -1,10 +1,7 @@
-import { reverseRequest } from "../claude-adapter.js";
 import { translateRequest } from "../codex-request.js";
 import { AnthropicRequestSchema } from "../anthropic-wire-types.js";
 import { STABLE_DISPLAYS, withoutBetaFields } from "../beta-fields.js";
-import { CLAUDE_SUBSCRIPTION_PREAMBLE } from "../claude-contract.js";
 import { ClaudeCache } from "../claude-cache.js";
-import { ReverseState } from "../claude-state.js";
 import { ReasoningCache } from "../reasoning-cache.js";
 import { object } from "../plain-object.js";
 import { readToolSearch, withReferenceText, type ToolResultContent } from "../tool-search.js";
@@ -27,11 +24,9 @@ interface RequestAdaptation {
   profile: AccessProfile;
   target: RouteTarget;
   body: Item;
-  ingress: WireProtocol;
   protocol: WireProtocol;
   transcript: PortableTranscript;
   stage: ClaudeCache;
-  state: ReverseState;
   owner: string;
   conversation: string;
   sessionId: string;
@@ -43,16 +38,13 @@ interface RequestAdaptation {
 /** Product parameters and ingress codecs; no auth, network, output, or route selection. */
 export function adaptRequest(request: RequestAdaptation): {
   outbound: Item;
-  reverse?: ReturnType<typeof reverseRequest> | undefined;
 } {
   const {
     profile: p,
     target: t,
-    ingress,
     protocol,
     transcript,
     stage,
-    state,
     owner,
     conversation,
     sessionId,
@@ -62,8 +54,6 @@ export function adaptRequest(request: RequestAdaptation): {
     p,
     t,
     request.body,
-    ingress,
-    protocol,
     transcript.tools.length > 0,
   );
   let body: Item = {
@@ -72,8 +62,8 @@ export function adaptRequest(request: RequestAdaptation): {
   };
   const switched = priorOwner !== undefined && priorOwner !== owner;
   const nativeImport = request.allowNativeThinkingReplay === true &&
-    validatesNativeThinking(p) && ingress === "messages" && protocol === "messages" && !switched;
-  if (ingress === "messages" && Array.isArray(body["messages"])) {
+    validatesNativeThinking(p) && protocol === "messages" && !switched;
+  if (Array.isArray(body["messages"])) {
     for (const message of body["messages"]) {
       const m = object(message);
       if (!Array.isArray(m?.["content"])) continue;
@@ -104,42 +94,13 @@ export function adaptRequest(request: RequestAdaptation): {
   }
   // Target-owned opaque history is separate from portable text/tools. Cross-target reasoning
   // portability is disabled pending exact provider evidence.
-  if (switched && (transcript.hasOpaqueReasoning || transcript.hasThinking))
+  if (switched && transcript.hasThinking)
     throw new RoutingError("continuity_unavailable", 409);
   // Check thinking and continuity before system instruction placement.
-  if (protocol === "messages" && ingress === "messages")
+  if (protocol === "messages")
     body = withoutBetaFields(normalizeToolSearch(normalizeMessagesInstructions(body)), STABLE_DISPLAYS);
-  if (
-    protocol === "responses" &&
-    ingress === "responses" &&
-    transcript.hasOpaqueReasoning
-  ) {
-    const input = Array.isArray(body["input"]) ? body["input"] : [];
-    for (const item of input) {
-      const entry = object(item);
-      if (
-        entry?.["type"] === "reasoning" &&
-        entry["encrypted_content"] &&
-        !stage.get(
-          "snapshot",
-          `opaque:${owner}:${conversation}:${String(entry["encrypted_content"])}`,
-        )
-      )
-        throw new RoutingError("foreign_opaque_state", 409);
-    }
-  }
   let outbound: Item = body;
-  let reverse: ReturnType<typeof reverseRequest> | undefined;
-  if (protocol === "messages" && ingress === "responses") {
-    reverse = reverseRequest(
-      { ...body, reasoning: { effort: t.effort } },
-      p.product === "claude-code"
-        ? [{ type: "text", text: CLAUDE_SUBSCRIPTION_PREAMBLE }]
-        : [],
-      state,
-    );
-    outbound = reverse.body;
-  } else if (protocol === "responses" && ingress === "messages") {
+  if (protocol === "responses") {
     const parsed = AnthropicRequestSchema.safeParse(body);
     if (!parsed.success) throw new RoutingError("invalid_routed_messages");
     // Unknown/multimodal content is refused before a legacy translator could drop it.
@@ -165,9 +126,8 @@ export function adaptRequest(request: RequestAdaptation): {
     outbound = translated.value.body;
   }
   outbound = { ...outbound, model: t.model, stream: true };
-  const originProvider = ingress === "messages" ? "claude" : "codex";
   // Client metadata stays with its origin vendor, even if the wire protocol matches.
-  if (p.provider !== originProvider) delete outbound["metadata"];
+  if (p.provider !== "claude") delete outbound["metadata"];
   if (protocol === "responses") {
     delete outbound["previous_response_id"];
     delete outbound["conversation"];
@@ -183,7 +143,7 @@ export function adaptRequest(request: RequestAdaptation): {
       effort: t.effort,
     };
   }
-  return { outbound, reverse };
+  return { outbound };
 }
 
 /** A routed target gets the found tools as plain tools, and the result of a tool search as text. */

@@ -31,7 +31,7 @@ switch (scenario) {
       controller.signal.throwIfAborted();
     })();
     const response = deliverResponse({
-      events, owner: "synthetic", protocol: "messages", commit() {}, async cancel() {},
+      events, owner: "synthetic", commit() {}, async cancel() {},
     }, {
       streaming: true,
       signal: controller.signal, checkDeadline() {}, onCommit() {}, onTerminal() {},

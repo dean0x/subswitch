@@ -2,9 +2,7 @@ import { nativeCredential } from "../fixtures/native-profile.js";
 /** Synthetic review fixtures: no inference or credentials. */
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { reverseRequest } from "../../src/claude-adapter.js";
 import { ClaudeCache } from "../../src/claude-cache.js";
-import { ReverseState } from "../../src/claude-state.js";
 import { adaptRequest } from "../../src/routing/request-adapter.js";
 import { decodePortableHistory } from "../../src/routing/portable-history.js";
 import { SharedRouting } from "../../src/routing/shared-routing.js";
@@ -14,7 +12,6 @@ import { validatedProviderEvents } from "../../src/routing/provider-stream.js";
 import { systemClock } from "../../src/routing/clock.js";
 import { AttemptFailure } from "../../src/routing/attempt-failure.js";
 import { RoutingError } from "../../src/routing/routing-types.js";
-import { translateClaudeStream } from "../../src/claude-stream.js";
 import type { AccessProfile, Item } from "../../src/routing/routing-types.js";
 
 const profile: AccessProfile = {
@@ -25,81 +22,8 @@ const profile: AccessProfile = {
   credential: nativeCredential("claude", "synthetic-key"),
 };
 
-const history = (custom: boolean, isError: boolean): Item => ({
-  model: "claude-sonnet-5",
-  tools: [
-    {
-      type: custom ? "custom" : "function",
-      name: "read",
-      ...(custom
-        ? { format: { type: "text" } }
-        : { parameters: { type: "object", properties: {} } }),
-    },
-  ],
-  input: [
-    {
-      type: custom ? "custom_tool_call" : "function_call",
-      call_id: "read-once",
-      name: "read",
-      ...(custom ? { input: "read file" } : { arguments: "{}" }),
-    },
-    {
-      type: custom ? "custom_tool_call_output" : "function_call_output",
-      call_id: "read-once",
-      output: isError ? "file not found" : "file contents",
-      is_error: isError,
-    },
-  ],
-});
-
-const toolResult = (body: Item): Item => {
-  const messages = body["messages"] as Item[];
-  return (messages.at(-1)!["content"] as Item[])[0]!;
-};
-
-describe("reviewed shared tool-result codec", () => {
-  for (const custom of [false, true]) {
-    it(`preserves explicit tool error flags in ${custom ? "custom" : "function"} results for legacy and routed Messages adapters`, () => {
-      for (const isError of [false, true]) {
-        const body = history(custom, isError);
-        const legacy = reverseRequest(body).body;
-        const stage = new ClaudeCache();
-        const routed = adaptRequest({
-          profile,
-          target: {
-            profile: "claude-api",
-            model: "claude-sonnet-5",
-            effort: "high",
-          },
-          body,
-          ingress: "responses",
-          protocol: "messages",
-          transcript: decodePortableHistory(body, "responses"),
-          stage,
-          state: new ReverseState(undefined, undefined, stage),
-          owner: "synthetic-owner",
-          conversation: "synthetic-conversation",
-          sessionId: "synthetic-session",
-        }).outbound;
-        for (const adapted of [legacy, routed]) {
-          const result = toolResult(adapted);
-          assert.equal(result["is_error"], isError);
-          assert.equal(result["tool_use_id"], "read-once");
-          assert.deepEqual(result["content"], [
-            {
-              type: "text",
-              text: isError ? "file not found" : "file contents",
-            },
-          ]);
-        }
-      }
-    });
-  }
-});
-
 const adapt = (
   body: Item,
-  ingress: "responses" | "messages",
   targetProfile = profile,
   model = "claude-sonnet-5-5",
 ) => {
@@ -108,11 +32,9 @@ const adapt = (
     profile: targetProfile,
     target: { profile: "synthetic-profile", model, effort: "high" },
     body,
-    ingress,
     protocol: targetProfile.provider === "claude" ? "messages" : "responses",
-    transcript: decodePortableHistory(body, ingress),
+    transcript: decodePortableHistory(body),
     stage,
-    state: new ReverseState(undefined, undefined, stage),
     owner: "synthetic-owner",
     conversation: "synthetic-conversation",
     sessionId: "synthetic-session",
@@ -151,7 +73,7 @@ describe("reviewed target capability preflight", () => {
         ...override,
       };
       assert.throws(
-        () => adapt(body, "messages", profile, "claude-fable-5-2"),
+        () => adapt(body, profile, "claude-fable-5-2"),
         (error: unknown) => error instanceof RoutingError &&
           error.code === "target_capability_unavailable" && error.status === 422,
       );
@@ -167,46 +89,31 @@ describe("reviewed target capability preflight", () => {
         { name: "read", input_schema: { type: "object", properties: {} } },
       ],
     };
-    assert.equal(adapt(body, "messages")["max_tokens"], 128000);
+    assert.equal(adapt(body)["max_tokens"], 128000);
     for (const override of [
       { max_tokens: 128001 },
       { tool_choice: { type: "any" } },
       { thinking: { type: "disabled" } },
     ])
       assert.throws(
-        () => adapt({ ...body, ...override }, "messages"),
+        () => adapt({ ...body, ...override }),
         /target_capability_unavailable/,
       );
     assert.throws(
-      () => adapt({ ...body, max_tokens: "bad" }, "messages"),
+      () => adapt({ ...body, max_tokens: "bad" }),
       /invalid_output_limit/,
     );
   });
 
-  it("omits Messages output limits and refuses unsupported subscription Responses limits", () => {
+  it("omits Messages output limits on the Codex destination", () => {
     const body = {
       model: "work",
       messages: [{ role: "user", content: "read" }],
       max_tokens: 8192,
     };
     assert.equal(
-      adapt(body, "messages", api, "gpt-6-sol")["max_output_tokens"],
+      adapt(body, api, "gpt-6-sol")["max_output_tokens"],
       undefined,
-    );
-    assert.throws(
-      () =>
-        adapt(
-          { model: "work", input: "read", max_output_tokens: 8192 },
-          "responses",
-          {
-            ...api,
-            product: "chatgpt-codex",
-            billing: "subscription",
-            credential: { kind: "native-oauth", authFile: "/synthetic" },
-          },
-          "gpt-6-sol",
-        ),
-      /target_capability_unavailable/,
     );
   });
 
@@ -530,11 +437,9 @@ describe("reviewed reasoning replay ownership", () => {
         profile,
         target: { profile: "claude", model: "claude-sonnet-5", effort: "high" },
         body,
-        ingress: "messages",
         protocol: "messages",
-        transcript: decodePortableHistory(body, "messages"),
+        transcript: decodePortableHistory(body),
         stage,
-        state: new ReverseState(undefined, undefined, stage),
         owner: "synthetic-owner",
         conversation: "synthetic-conversation",
         sessionId: "synthetic-session",
@@ -1021,123 +926,4 @@ describe("reviewed refusal text and terminals", () => {
     }
   });
 
-  it("translates late Claude refusal into an explicit incomplete terminal with retained streamed text and no executable tools", async () => {
-    const request = reverseRequest({
-      model: "claude-sonnet-5",
-      input: "request",
-      tools: [
-        {
-          type: "function",
-          name: "read",
-          parameters: { type: "object", properties: {} },
-        },
-      ],
-    });
-    const wire = [...request.tools.keys()][0]!;
-    const events = [
-      {
-        type: "message_start",
-        message: {
-          id: "synthetic",
-          type: "message",
-          role: "assistant",
-          content: [],
-        },
-      },
-      {
-        type: "content_block_start",
-        index: 0,
-        content_block: { type: "text", text: "" },
-      },
-      {
-        type: "content_block_delta",
-        index: 0,
-        delta: { type: "text_delta", text: "I cannot help with that." },
-      },
-      { type: "content_block_stop", index: 0 },
-      {
-        type: "content_block_start",
-        index: 1,
-        content_block: {
-          type: "tool_use",
-          id: "call_unfinished",
-          name: wire,
-          input: {},
-        },
-      },
-      { type: "content_block_stop", index: 1 },
-      { type: "message_delta", delta: { stop_reason: "refusal" } },
-      { type: "message_stop" },
-    ];
-    let close!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      close = resolve;
-    });
-    const source = async function* () {
-      for (const event of events.slice(0, 3))
-        yield { data: JSON.stringify(event), event: event.type };
-      await gate;
-      for (const event of events.slice(3))
-        yield { data: JSON.stringify(event), event: event.type };
-    };
-    const state = new ReverseState();
-    const iterator = translateClaudeStream(source(), {
-      id: "response_synthetic",
-      model: "claude-sonnet-5",
-      request,
-      state,
-      maxBytes: 64 * 1024 * 1024,
-    });
-    const delivered: Item[] = [];
-    while (
-      !delivered.some((event) => event["type"] === "response.output_text.delta")
-    )
-      delivered.push((await iterator.next()).value!);
-    assert.equal(delivered.at(-1)!["delta"], "I cannot help with that.");
-    assert.ok(
-      !delivered.some((event) => event["type"] === "response.incomplete"),
-    );
-    close();
-    for await (const event of iterator) delivered.push(event);
-    const terminal = delivered.at(-1)!;
-    assert.equal(terminal["type"], "response.incomplete");
-    const response = terminal["response"] as Item;
-    assert.deepEqual(response["incomplete_details"], {
-      reason: "content_filter",
-    });
-    assert.ok(
-      !delivered.some(
-        (event) => event["type"] === "response.function_call_arguments.done",
-      ),
-    );
-    const output = response["output"] as Item[];
-    assert.equal(
-      output.filter((item) => item["type"] === "function_call").length,
-      0,
-    );
-    assert.deepEqual(
-      output.find((item) => item["type"] === "message")!["content"],
-      [
-        {
-          type: "output_text",
-          text: "I cannot help with that.",
-          annotations: [],
-        },
-      ],
-    );
-    assert.doesNotThrow(() =>
-      reverseRequest(
-        {
-          model: "claude-sonnet-5",
-          input: [
-            { role: "user", content: "request" },
-            ...output,
-            { role: "user", content: "next" },
-          ],
-        },
-        [],
-        state,
-      ),
-    );
-  });
 });

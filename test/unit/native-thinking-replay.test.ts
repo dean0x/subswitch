@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { ClaudeCache } from "../../src/claude-cache.js";
-import { ReverseState } from "../../src/claude-state.js";
 import { adaptRequest } from "../../src/routing/request-adapter.js";
 import { validatesNativeThinking } from "../../src/routing/destination-catalog.js";
 import { decodePortableHistory } from "../../src/routing/portable-history.js";
@@ -27,9 +26,9 @@ function adapt(options: {
   return adaptRequest({
     body, profile: options.profile ?? profile,
     target: { profile: "fabricated", model: "claude-sonnet-5", effort: "high" },
-    ingress: "messages", protocol: options.destination ?? "messages",
-    transcript: decodePortableHistory(body, "messages"),
-    stage: options.stage ?? new StagedCache(new ClaudeCache()), state: new ReverseState(),
+    protocol: options.destination ?? "messages",
+    transcript: decodePortableHistory(body),
+    stage: options.stage ?? new StagedCache(new ClaudeCache()),
     owner: "original-owner", conversation: options.conversation ?? "original-conversation",
     sessionId: "fabricated", allowNativeThinkingReplay: options.allow ?? true,
     ...(options.priorOwner ? { priorOwner: options.priorOwner } : {}),

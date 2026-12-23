@@ -1,14 +1,11 @@
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import {
   createSseParser,
   createAnthropicSseTranslator,
   type SseEvent,
 } from "../codex-response.js";
-import { translateClaudeStream } from "../claude-stream.js";
 import { ClaudeCache } from "../claude-cache.js";
-import { ReverseState } from "../claude-state.js";
 import { object } from "../plain-object.js";
 import { readBoundedBody } from "../provider-transport.js";
 import { destinationProtocol, destinationUrl, validatesNativeThinking } from "./destination-catalog.js";
@@ -23,7 +20,6 @@ import {
   RoutingError,
   type AccessProfile,
   type Item,
-  type WireProtocol,
   type ClientEvent,
   type RouteTarget,
   type ActionContext,
@@ -48,11 +44,10 @@ export interface AttemptRequest {
   profile: AccessProfile;
   target: RouteTarget;
   body: Item;
-  protocol: WireProtocol;
+  protocol: "messages";
   transcript?: PortableTranscript;
   credential?: BoundCredential;
   conversation: string;
-  priorOwner?: string;
   expectedOwner?: string;
   signal: AbortSignal;
   refreshes: Set<string>;
@@ -68,14 +63,12 @@ export interface AttemptRequest {
 export interface RoutedPrepared {
   events: AsyncIterable<ClientEvent>;
   owner: string;
-  protocol: WireProtocol;
   commit(): void;
   cancel(): Promise<void>;
 }
 
 /** Provider attempts never receive ServerResponse. All writes and affinity live in the dispatcher. */
 export class RoutedAttempts {
-  private readonly key = randomBytes(32);
   private readonly replay = new ClaudeCache(
     { maxEntries: 2048, maxBytes: 32 * 1024 * 1024 },
   );
@@ -96,9 +89,8 @@ export class RoutedAttempts {
     const { profile: p, target: t, protocol: ingress, signal, conversation } = request;
     const action = request.action ? Object.freeze({ ...request.action }) : undefined;
     const admissionSignal = request.admissionSignal;
-    const client = ingress === "messages" ? "claude-code" : "codex";
     const protocol = destinationProtocol(p, ingress);
-    const validateAction = () => this.validateAction(action, client, admissionSignal);
+    const validateAction = () => this.validateAction(action, "claude-code", admissionSignal);
     if (action) validateAction();
     let credential = request.credential ?? (await this.auth.get(t.profile, signal));
     if (action) validateAction();
@@ -111,12 +103,8 @@ export class RoutedAttempts {
     if (request.expectedOwner && request.expectedOwner !== owner)
       throw new RoutingError("credential_owner_changed", 409);
     const transcript =
-      request.transcript ?? decodePortableHistory(request.body, ingress);
+      request.transcript ?? decodePortableHistory(request.body);
     const stage = new StagedCache(this.replay);
-    const replayKey = createHmac("sha256", this.key)
-      .update(owner + conversation)
-      .digest();
-    const state = new ReverseState(replayKey, undefined, stage);
     const controller = new AbortController();
     const combined = AbortSignal.any([signal, controller.signal, ...(admissionSignal ? [admissionSignal] : [])]);
     const dispose = () => {
@@ -126,13 +114,11 @@ export class RoutedAttempts {
     combined.addEventListener("abort", dispose, { once: true });
     try {
       combined.throwIfAborted();
-      const { outbound, reverse } = adaptRequest({
+      const { outbound } = adaptRequest({
         ...request,
-        ingress,
         protocol,
         transcript,
         stage,
-        state,
         owner,
         sessionId,
       });
@@ -261,19 +247,7 @@ export class RoutedAttempts {
       );
       let converted: AsyncIterable<ClientEvent>;
       if (protocol === ingress) converted = identifyProviderEvents(raw, protocol);
-      else if (ingress === "responses") {
-        if (!reverse) throw new RoutingError("adapter_missing", 500);
-        converted = identifyProviderEvents(
-          translateClaudeStream(raw, {
-            id: `resp_subswitch_${randomUUID()}`,
-            model: t.model,
-            request: reverse,
-            state,
-            maxBytes: 64 * 1024 * 1024,
-          }),
-          "responses",
-        );
-      } else {
+      else {
         converted = this.forward(raw, t.model, (id, items) =>
           stage.put("snapshot", `reasoning:${owner}:${conversation}:${id}`, {
             request: {},
@@ -285,7 +259,6 @@ export class RoutedAttempts {
       return {
         events: { [Symbol.asyncIterator]: () => iterator },
         owner,
-        protocol: ingress,
       commit: () => {
         try {
           combined.throwIfAborted();
