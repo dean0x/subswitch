@@ -74,7 +74,7 @@ export interface AcpConversationDeps<E extends string = never, H = never> {
   readonly schedule?: (ms: number, call: () => void) => Disarm;
   /** Return 16 bytes in lowercase hex. */
   readonly randomToolId?: () => string;
-  readonly start: (context: StartContext<E>) => Promise<Outcome<E, AcpSession<E, H>>>;
+  readonly start: (context: StartContext<E>) => Promise<AcpSubmitResult<E, AcpSession<E, H>>>;
   readonly onStart?: () => void;
   readonly admitResults?: (answers: readonly McpToolResult[]) => boolean;
   readonly admitTools?: (calls: readonly AcpToolUse[]) => boolean;
@@ -84,6 +84,10 @@ export interface AcpConversationDeps<E extends string = never, H = never> {
   readonly report: (error: E | AcpConversationError) => void;
   readonly recordUsage?: (sample: AcpUsageSample) => void;
 }
+
+type FailureDetail<E extends string> = { readonly error: E | AcpConversationError; readonly detail?: string };
+export type AcpSubmitResult<E extends string = never, T = void> = ReturnType<typeof ok<T>>
+  | (FailureDetail<E> & { readonly ok: false; readonly repeat?: true });
 
 type PermissionContext = {
   readonly tool: string;
@@ -106,6 +110,7 @@ export interface AcpConversationPolicy<H, E extends string = never> {
   readonly usageScope: "prompt" | "record_only";
   readonly finishedCalls: "prompt" | "conversation";
   readonly reuseAfterCancel: boolean;
+  readonly repeat: "non_stream" | "any";
   readonly restartKeepsLimits: boolean;
   readonly keepStartFault: (error: E | AcpConversationError) => boolean;
   readonly classifyEnd: (end: PromptEnd, output: { readonly textBytes: number; readonly calls: number }) => Outcome<E, PromptEnd>;
@@ -296,8 +301,8 @@ export const createAcpConversations = <E extends string, H = never>(
   const slots = new Set<Slot>();
   const liveIds = new Map<string, Slot>();
   const recentIds = new Set<string>();
-  const lateFailures = createAcpFailures<Failure>(limits.maxConversations, now);
-  let startRetry: { readonly error: Failure; readonly at: number } | undefined;
+  const lateFailures = createAcpFailures<Failure>(limits.maxConversations, now, policy.repeat);
+  let startRetry: (FailureDetail<E> & { readonly at: number }) | undefined;
   let closed = false;
   let next = 0;
 
@@ -386,13 +391,14 @@ export const createAcpConversations = <E extends string, H = never>(
       else void slot.retained.then(release, () => { deps.report("process_exited"); });
     }, () => { reportPrevention(); deps.report("process_exited"); });
     if (error !== undefined) {
+      const failure = { error, ...(detail === undefined ? {} : { detail }) };
       if (prior.type === "starting" && (error !== "turn_timeout" || inheritedEnd === undefined) && policy.keepStartFault(error)) {
-        startRetry = { at: now() + ACP_FIXED_LIMITS.startRetryDelayMs, error };
+        startRetry = { at: now() + ACP_FIXED_LIMITS.startRetryDelayMs, ...failure };
       }
       deps.report(error);
       const reply = replyError ? replyOf(prior) : undefined;
       if (turn !== undefined && reply?.streamOpen?.() === true) {
-        lateFailures.record(turn.segment.key, { toolDigest: slot.tools.digest, systemDigest: slot.systemDigest }, error);
+        lateFailures.record(turn.segment.key, { toolDigest: slot.tools.digest, systemDigest: slot.systemDigest }, failure);
       }
       reply?.fail(error, detail);
     }
@@ -803,7 +809,7 @@ export const createAcpConversations = <E extends string, H = never>(
         onFailure: (error, detail) => { dispatch(slot, { type: "failure", error, detail }); },
         onPermissionRejected: (id, reason) => { dispatch(slot, { type: "permission_rejected", id, reason }); } };
       const result = await deps.start(context);
-      if (!result.ok) { dispatch(slot, { type: "failure", error: result.error }); return; }
+      if (!result.ok) { dispatch(slot, { type: "failure", error: result.error, detail: result.detail }); return; }
       if (slot.state.type !== "starting") { await result.value.stop(); return; }
       slot.session = result.value;
       if (expired()) { stop(slot, "turn_timeout"); return; }
@@ -831,7 +837,7 @@ export const createAcpConversations = <E extends string, H = never>(
     deps.onStart?.();
   };
 
-  const submit = (canonicalModel: string, input: unknown, reply: Reply): Outcome<E> => {
+  const submit = (canonicalModel: string, input: unknown, reply: Reply): AcpSubmitResult<E> => {
     if (closed) return err("relay_shutting_down");
     if (reply.signal.aborted) return err("conversation_busy");
     const envelope = readAcpEnvelope(input);
@@ -843,7 +849,7 @@ export const createAcpConversations = <E extends string, H = never>(
     const prior = readAcpHistory(prefix);
     const priorKey = prior.ok ? hashAcpHistory(model, prior.value) : prior;
     const late = lateFailures.find(envelope.value, priorKey, suffix);
-    if (late !== undefined) return err(late);
+    if (late !== undefined) return { ok: false, ...late, repeat: true };
     if (priorKey.ok && [...slots].some(({ state, turn }) => (state.type === "answering" && state.key === priorKey.value)
       || (state.type === "starting" && turn?.keys.has(priorKey.value)))) {
       return err("conversation_busy");
@@ -918,7 +924,10 @@ export const createAcpConversations = <E extends string, H = never>(
       replaced = matched;
     }
     if (!history.some(({ role }) => role === "user")) return err("invalid_request");
-    if (startRetry !== undefined && now() < startRetry.at) return err(startRetry.error);
+    if (startRetry !== undefined && now() < startRetry.at) {
+      const { error, detail } = startRetry;
+      return { ok: false, error, ...(detail === undefined ? {} : { detail }) };
+    }
     // The replaced session ends before the new one starts. It gives its place under each cap to the new one.
     const current = [...slots].filter((slot) => slot !== replaced);
     // A replacement and its closing process share one process slot and one conversation slot until cleanup ends.

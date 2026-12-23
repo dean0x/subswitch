@@ -84,7 +84,7 @@ async function equalFailureKey(first: Request, repeat: Request): Promise<boolean
     report: () => undefined, start: async () => ok({ bridgeName: "forms", checkControls: async () => ok(undefined),
       prompt: async () => err(code), cancel: () => ok(undefined), revoke: () => undefined, stop: async () => undefined }),
   }, { maxTurnCalls: 1, finalStatus: () => false, usageScope: "record_only", reuseAfterCancel: false, keepStartFault: () => false,
-    restartKeepsLimits: false, finishedCalls: "prompt", lostResults: () => "refuse",
+    restartKeepsLimits: false, finishedCalls: "prompt", lostResults: () => "refuse", repeat: "non_stream",
     classifyEnd: ok, admitPermission: () => false, toolIdPrefix: "toolu_devin_", conversationIdPrefix: "forms-",
     resolveModel: model => model, bridgeTool: () => undefined });
   const signal = AbortSignal.timeout(2_000);
