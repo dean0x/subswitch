@@ -96,17 +96,16 @@ it("keeps every enabled provider instance on a hint-only change", () => {
   assert.deepEqual(lines, []);
 });
 
-for (const enabled of [false, true]) {
-  it(`publishes the new body cap with Codex ingress enabled=${enabled}`, () => {
-    const codexIngress = { enabled };
-    const { deps, reload, lines } = fixture({ codexIngress });
-    const result = reload({ codexIngress, limits: { maxBufferedBodyBytes: 64 } });
-    assert.equal(result.ok, true);
-    assert.equal(result.value.config.limits.maxBufferedBodyBytes, 64);
-    assert.equal(result.value.providers.codex, deps.providers.codex);
-    assert.deepEqual(lines, enabled ? [restart] : []);
-  });
-}
+it("publishes a new body cap and Claude aliases when retired values change without a restart", () => {
+  const { deps, reload, lines } = fixture({ codexIngress: { enabled: true, claude: { aliases: { worker: "claude-sonnet-5" } } } });
+  const result = reload({ codexIngress: { enabled: [], subscriptionBaseUrl: 42, claude: { aliases: { worker: "claude-opus-5" } } },
+    limits: { maxBufferedBodyBytes: 64 } });
+  assert.equal(result.ok, true);
+  assert.equal(result.value.config.limits.maxBufferedBodyBytes, 64);
+  assert.deepEqual(result.value.config.claudeAliases, { worker: "claude-opus-5" });
+  assert.equal(result.value.providers.codex, deps.providers.codex);
+  assert.deepEqual(lines, []);
+});
 
 it("vets a raw restart-only host before it checks a redirect collision", (t) => {
   const { deps, lines } = fixture();

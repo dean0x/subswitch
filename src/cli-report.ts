@@ -1,4 +1,4 @@
-import { directRequestable, directProviderState, isRemovedProvider, providerConfigFor, providerState, withCredential, type Config, type CredentialKindTable, type ProviderRuntimeConfig, type RoutingDestination } from "./config.js";
+import { directRequestable, directProviderState, isRemovedProvider, providerConfigFor, providerState, withCredential, type Config, type LoadConfigResult, type CredentialKindTable, type ProviderRuntimeConfig, type RoutingDestination } from "./config.js";
 import { CURSOR_FAMILIES, CURSOR_MODEL_QUALIFIER, CURSOR_POOL_MODEL_IDS, cursorBillingState } from "./cursor-models.js";
 import {
   createRedirectRuleResolver, nonDefaultTriggers, redirectTargets,
@@ -6,6 +6,8 @@ import {
 } from "./model-redirect.js";
 import { agyRouteReport, MODEL_REGISTRY, routableModelCount, type ProviderId } from "./models.js";
 
+import { CONTROL_CHARS } from "./logger.js";
+import { redactCredentials } from "./errors.js";
 import { ZAI_TERMS_NOTICE } from "./zai-constants.js";
 
 const BANNER_HOST: CredentialKindTable<string> = {
@@ -64,6 +66,26 @@ export const formatServeProviderBanner = (config: Config, id: ProviderId, ollama
 
 export const serveTermsNotice = (config: Config): string | undefined =>
   directRequestable(config, "zai") ? `  zai terms: ${ZAI_TERMS_NOTICE}` : undefined;
+
+export const displayConfigPath = (path: string): string =>
+  redactCredentials(path.replace(CONTROL_CHARS, "").replace(/[\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/gu, ""));
+
+export function codexConfigNotices(result: LoadConfigResult): string[] {
+  return (result.ignoredCodexIngress ?? []).map(({ path, earlierAddressKey, usesClaudeAlias }) => {
+    if (usesClaudeAlias)
+      return "codexIngress.claude.aliases still applies to routes with a Claude target. Write the claude-* model ID in the route. A later version stops reading this key.";
+    const from = displayConfigPath(path);
+    if (earlierAddressKey !== undefined)
+      return `codexIngress is not used any more. It still has an earlier Codex address in codexIngress.${earlierAddressKey}. Remove it from ${from} only when you do not need that address.`;
+    return `codexIngress is not used any more. You can remove it from ${from}.`;
+  });
+}
+
+export function retiredRouteNotices(result: LoadConfigResult): string[] {
+  const notices = (result.codexOnlyRoutes ?? []).map(name => `Route ${name} is not used: it lists only the codex client.`);
+  if (result.hasMixedRouteClients) notices.push("Routes that list both clients apply only to claude-code.");
+  return notices;
+}
 
 type RedirectEntry = ReturnType<typeof redirectSummary>[number] | RedirectTable["rules"][number];
 

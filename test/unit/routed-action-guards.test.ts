@@ -102,7 +102,7 @@ function admit(t: TestContext, actions: ActionStore, action: ActionContext): Abo
 
 const identityChanges = [
   ["unknown", { actionId: "00000000-0000-0000-0000-000000000000" }],
-  ["client", { client: "codex" }],
+  ["client", { client: "codex" as unknown as ActionContext["client"] }],
   ["namespace", { namespace: "other-namespace" }],
   ["conversation", { conversationId: "other-conversation" }],
   ["agent", { agentId: "other-agent" }],

@@ -7,7 +7,7 @@ import { parseArgs } from "node:util";
 import { createColors } from "picocolors";
 import { type Config, type LoadConfigResult, aliasesByProvider, directRequestable, enumerateDestinations, isRemovedProvider, loadConfig, providerState, resolveConfigCandidates, DEFAULT_PORT } from "./config.js";
 import { prepareConfigReload, type ConfigReloadSource, type PreparedConfigReload } from "./config-reload.js";
-import { cursorPolicy, formatServeProviderBanner, formatRedirectBanner, modelProviderRows, modelRedirectRows, serveTermsNotice } from "./cli-report.js";
+import { codexConfigNotices, displayConfigPath, retiredRouteNotices, cursorPolicy, formatServeProviderBanner, formatRedirectBanner, modelProviderRows, modelRedirectRows, serveTermsNotice } from "./cli-report.js";
 import { checkAgyLoginVersion, liveAgyDoctorDeps, liveApiKeyReaderDeps, liveCursorCommandDeps, liveDoctorJsonDeps, liveKimiStoreDeps, liveLoginKeychainDeps, liveOllamaDoctorDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
 import { loginUsage, parseLogin, runLogin } from "./login.js";
 import { CURSOR_ERRORS } from "./cursor-errors.js";
@@ -627,6 +627,7 @@ const serve = async (
   const terms = serveTermsNotice(effectiveConfig);
   if (terms !== undefined) errOut(terms);
   for (const entry of deps.modelRedirects.rules) errOut(formatRedirectBanner(entry));
+  for (const notice of [...codexConfigNotices(reload.initial), ...retiredRouteNotices(reload.initial)]) errOut(`  ${notice}`);
   errOut(`  run \`subswitch doctor\` to verify setup\n`);
 
   if (recorder) errOut("  limit observations: " + recorder.directory + " (view with subswitch limits --json)\n");
@@ -670,7 +671,7 @@ const doctor = async (result: LoadConfigResult): Promise<void> => {
   const keyReaders = liveApiKeyReaderDeps();
   process.exitCode = await runDoctor(
     result.config,
-    result.configPaths.length ? result.configPaths.join(" + ") : result.configPath,
+    result.configPaths.length ? result.configPaths.map(displayConfigPath).join(" + ") : displayConfigPath(result.configPath),
     result.fileFound,
     {
       write: out,
@@ -690,6 +691,7 @@ const doctor = async (result: LoadConfigResult): Promise<void> => {
     // A provider with a block or an active redirect target can cause a nonzero exit code.
     result.configuredProviders,
   );
+  for (const notice of codexConfigNotices(result)) out(`  ${notice}`);
   const state = await readDoctorState(codexRepairInput(result.config.port)).catch(() => undefined);
   if (state === undefined) return;
   const write = (text: string) => out(redactCredentials(`  Codex configuration: ${text}`));

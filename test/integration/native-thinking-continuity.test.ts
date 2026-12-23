@@ -54,13 +54,6 @@ function config(root: string, origin = injectedOrigin) {
         kind: "codex", baseUrl: `${origin}/unexpected/codex`,
         oauthTokenUrl: `${origin}/unexpected/codex-refresh`, authFile: join(root, "absent-codex.json"),
       } },
-      codexIngress: {
-        subscriptionBaseUrl: `${origin}/unexpected/subscription`, apiBaseUrl: `${origin}/unexpected/api`,
-        claude: {
-          baseUrl: `${origin}/unexpected/claude`, oauthTokenUrl: `${origin}/unexpected/claude-refresh`,
-          authFile: join(root, "absent-claude.json"), configDir: join(root, "absent-claude-config"),
-        },
-      },
       accessProfiles: {
         native: {
           provider: "claude", product: "claude-code", billing: "subscription", account: "original",
@@ -141,18 +134,13 @@ describe("native Claude full-history continuity (offline)", () => {
     const root = mkdtempSync(join(tmpdir(), "subswitch-continuity-isolation-"));
     try {
       const fixture = config(root);
-      const claude = fixture.codexIngress.claude;
       for (const endpoint of [
         fixture.anthropic.baseUrl, fixture.providers.codex.baseUrl, fixture.providers.codex.oauthTokenUrl,
-        fixture.codexIngress.subscriptionBaseUrl, fixture.codexIngress.apiBaseUrl,
-        claude.baseUrl, claude.oauthTokenUrl,
       ]) assert.equal(new URL(endpoint).origin, injectedOrigin);
       for (const profile of Object.values(fixture.accessProfiles!))
         assert.equal(profile.baseUrl, "https://api.anthropic.com");
-      for (const path of [fixture.providers.codex.authFile, claude.authFile!, claude.configDir!]) {
-        assert.equal(path.startsWith(`${root}/`), true);
-        assert.equal(existsSync(path), false);
-      }
+      assert.equal(fixture.providers.codex.authFile.startsWith(`${root}/`), true);
+      assert.equal(existsSync(fixture.providers.codex.authFile), false);
       for (const profile of Object.values(fixture.accessProfiles!)) {
         assert.equal(profile.credential.kind, "native-oauth");
         assert.equal(profile.credential.authFile.startsWith(join(tmpdir(), "subswitch-synthetic-native-")), true);

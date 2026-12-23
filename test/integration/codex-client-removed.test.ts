@@ -9,6 +9,10 @@ import { createProxyServer, listenServer } from "../../src/server.js";
 import { cliChildFolders, readExecLog, runCliChild } from "../helpers/cli-child.js";
 import { buildTestDeps } from "../helpers/server-deps.js";
 import { startFakeUpstream } from "./fake-upstreams.js";
+import { startRelayChild } from "../helpers/relay-child.js";
+import oldConfig from "../fixtures/config-0.15.1.json" with { type: "json" };
+import { messageFrames, nativeEvents } from "../fixtures/native-messages.js";
+import { nativeCredential } from "../fixtures/native-profile.js";
 
 const removal = "subswitch: Subswitch no longer gives Claude models to the Codex CLI. Use --client claude-code, or omit --client.\n";
 
@@ -65,6 +69,80 @@ it("runs only the Claude Code checks when doctor has no client flag", async t =>
   assert.doesNotMatch(result.stdout, /Codex → Claude|Codex setup:/);
   assert.equal(result.stderr, "");
   assert.deepEqual(result, await runCliChild(folders, ["doctor", "--client", "claude-code"], options));
+});
+
+const retiredLines = (text: string) => text.split("\n").map(line => line.trim()).filter(line => line.startsWith("codexIngress"));
+const bannerFooter = "run `subswitch doctor` to verify setup";
+const isolated = { NO_COLOR: "1", SUBSWITCH_LIMIT_RECORDING: "0" };
+
+it("starts with a full 0.15.1 config and prints one notice in the banner and text doctor", async t => {
+  const relay = await startRelayChild({ config: oldConfig, env: isolated });
+  t.after(relay.cleanup);
+  await relay.waitFor(bannerFooter);
+  const expected = `codexIngress is not used any more. You can remove it from ${relay.folders.configFile}.`;
+  assert.deepEqual(retiredLines(relay.stderr), [expected]);
+  const doctor = await runCliChild(relay.folders, ["doctor"], { offlineDarwin: true });
+  assert.deepEqual(retiredLines(doctor.stdout), [expected]);
+});
+
+it("accepts invalid dead keys and reports only the earlier address key on each start", async t => {
+  const address = "https://example.invalid/private-old-address";
+  const config = { codexIngress: { apiBaseUrl: address, enabled: null, subscriptionBaseUrl: [], extra: true,
+    claude: { baseUrl: false, reasoningCache: 42 } } };
+  const start = async () => {
+    const relay = await startRelayChild({ config, env: isolated });
+    t.after(relay.cleanup);
+    await relay.waitFor(bannerFooter);
+    const expected = `codexIngress is not used any more. It still has an earlier Codex address in codexIngress.apiBaseUrl. Remove it from ${relay.folders.configFile} only when you do not need that address.`;
+    assert.deepEqual(retiredLines(relay.stderr), [expected]);
+    assert.ok(!relay.stderr.includes(address));
+    return relay.port;
+  };
+  assert.notEqual(await start(), await start());
+});
+
+it("does not use a Codex-only account and keeps the Claude Code side of a mixed route", async t => {
+  const direct = await startFakeUpstream((_req, res) => res.end("direct"));
+  t.after(direct.close);
+  const profileTraffic = await startFakeUpstream((_req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end(messageFrames(nativeEvents([{ type: "text", text: "explicit" }])).join(""));
+  });
+  t.after(profileTraffic.close);
+  const accessProfiles = Object.fromEntries(["retired", "current"].map(account => [account, {
+    provider: "claude", product: "claude-code", billing: "subscription", account,
+    baseUrl: profileTraffic.url, credential: nativeCredential("claude", `fixture-${account}`),
+  }]));
+  const config = {
+    configVersion: 2, anthropic: { baseUrl: direct.url }, accessProfiles,
+    codexIngress: { claude: { aliases: { "fixture-model": "claude-sonnet-5" } } },
+    routes: {
+      retired: { clients: ["codex"], primary: { profile: "retired", model: "claude-sonnet-5", effort: "high" } },
+      current: { clients: ["codex", "claude-code"], primary: { profile: "current", model: "fixture-model", effort: "high" } },
+    },
+  };
+  const relay = await startRelayChild({ config, env: isolated });
+  t.after(relay.cleanup);
+  await relay.waitFor(bannerFooter);
+  assert.ok(relay.stderr.includes("Route retired is not used: it lists only the codex client."));
+  assert.equal(relay.stderr.split("Routes that list both clients apply only to claude-code.").length, 2);
+  assert.deepEqual(retiredLines(relay.stderr), [
+    "codexIngress.claude.aliases still applies to routes with a Claude target. Write the claude-* model ID in the route. A later version stops reading this key.",
+  ]);
+  const send = (model: string) => fetch(`http://127.0.0.1:${relay.port}/v1/messages`, {
+    method: "POST", headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(5_000),
+    body: JSON.stringify({ model, max_tokens: 16, messages: [{ role: "user", content: "fixture" }] }),
+  });
+  assert.equal(await (await send("retired")).text(), "direct");
+  assert.equal(profileTraffic.requests.length, 0);
+  const active = await send("current");
+  assert.equal(active.status, 200);
+  assert.match(await active.text(), /explicit/);
+  assert.equal(profileTraffic.requests.length, 1);
+  const models = await runCliChild(relay.folders, ["models", "--schema-version", "3", "--client", "claude-code", "--json"]);
+  assert.equal(models.code, 0);
+  assert.deepEqual(JSON.parse(models.stdout).routes.map((route: { id: string; clients: string[] }) => [route.id, route.clients]),
+    [["current", ["claude-code"]]]);
 });
 
 const removalBody = JSON.stringify({ error: { type: "api_error", param: null, code: "subswitch_codex_client_removed",

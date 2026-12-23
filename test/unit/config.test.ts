@@ -37,6 +37,55 @@ const inlineConfig = (input: unknown) => loadConfig({
   configPath: "fixture", env: {}, readFile: () => JSON.stringify(input),
 });
 
+describe("retired Codex client configuration", () => {
+  it("loads malformed user and explicit blocks without applying their dead values", () => {
+    const file = "/fixture/config.json";
+    for (const codexIngress of [null, 42, "retired", [], {
+      enabled: "ignored", apiBaseUrl: { invalid: true }, unknown: true, claude: { authFile: [], extra: {} },
+    }]) {
+      for (const options of [{ globalConfigPath: file, userOnly: true }, { env: { SUBSWITCH_CONFIG: file } }]) {
+        const result = loadConfig({ cwd: "/fixture", env: {}, ...options, readFile: () => JSON.stringify({ codexIngress }) });
+        assert.ok(result.ok, result.ok ? undefined : result.error.message);
+        assert.equal(Object.hasOwn(result.value.config, "codexIngress"), false);
+      }
+    }
+  });
+
+  it("rejects a malformed alias map even when other legacy keys are ignored", () => {
+    for (const aliases of [null, 42, [], { worker: false }]) {
+      const result = inlineConfig({ codexIngress: { ignored: true, claude: { aliases } } });
+      assert.ok(!result.ok);
+      assert.match(result.error.message, /codexIngress\.claude\.aliases/);
+    }
+  });
+
+  const legacy = { claude: { aliases: { worker: "claude-sonnet-5" } } };
+  const route = { clients: ["claude-code"], primary: { profile: "team", model: "worker", effort: "high" } };
+  const profile = { provider: "claude", product: "claude-code", billing: "subscription", account: "fixture",
+    credential: { kind: "native-oauth", authFile: "/fixture/absent.json" } };
+  const config = { configVersion: 2, accessProfiles: { team: profile }, codexIngress: legacy };
+
+  it("uses the canonical model ID for a Claude target alias", () => {
+    const result = inlineConfig({ ...config, routes: { work: route } });
+    assert.ok(result.ok, result.ok ? undefined : result.error.message);
+    assert.equal(result.value.config.routes?.work?.primary.model, "claude-sonnet-5");
+  });
+
+  it("refuses a legacy alias that matches a Codex-only route name", () => {
+    const result = inlineConfig({ ...config, routes: { worker: { ...route, clients: ["codex"] } } });
+    assert.ok(!result.ok);
+    assert.match(result.error.message, /worker: conflicting legacy\/explicit declaration/);
+  });
+
+  it("refuses a legacy alias that matches a redirect source", () => {
+    const result = inlineConfig({ codexIngress: legacy, modelRedirects: {
+      worker: { primary: "anthropic", claudeModel: "claude-sonnet-5", fallbacks: [{ target: "codex:sol" }] },
+    } });
+    assert.ok(!result.ok);
+    assert.match(result.error.message, /modelRedirects\.worker: source is also a Claude ingress alias/);
+  });
+});
+
 for (const provider of ["codex", "together", "kimi", "gemini", "cursor", "zai"] as const) {
   it(`refuses an Ollama target in a ${provider} alias`, () => {
     const loaded = inlineConfig({ providers: { [provider]: { aliases: { worker: "ollama:fixture" } } } });
@@ -1498,7 +1547,7 @@ describe("loadConfig", () => {
   it("accepts a codexIngress.claude.aliases entry that claims no OpenAI name and targets a claude- id", () => {
     const result = loadConfig({ configPath: "x", readFile: () => claudeIngressAliases({ fast: "claude-sonnet-5" }) });
     assert.ok(result.ok);
-    assert.deepEqual(result.value.config.codexIngress.claude.aliases, { fast: "claude-sonnet-5" });
+    assert.deepEqual(result.value.config.claudeAliases, { fast: "claude-sonnet-5" });
   });
 
   it("rejects a codexIngress.claude.aliases KEY that claims an OpenAI model name", () => {
@@ -2655,14 +2704,16 @@ describe("a project config can not change sign-in addresses or credential files"
       },
     });
     assert.ok(result.ok, result.ok ? "" : result.error.message);
-    for (const [path, value] of everyEntry)
+    for (const [path, value] of everyEntry.filter(([key]) => !key.startsWith("codexIngress.")))
       assert.equal(valueAt(result.value.config, path), value("user.example"), `${path} must come from the user config`);
     assert.equal(result.value.config.port, 4567);
     assert.equal(result.value.config.logLevel, "debug");
     assert.equal(result.value.config.anthropic.connectTimeoutMs, 5000);
     assert.deepEqual(result.value.config.providers.codex.aliases, { fast: "gpt-6-sol" });
-    assert.equal(result.value.config.codexIngress.enabled, true);
-    assert.equal(result.value.config.codexIngress.claude.enabled, true);
+    assert.deepEqual(result.value.ignoredCodexIngress, [
+      { path: userPath, earlierAddressKey: "subscriptionBaseUrl", usesClaudeAlias: false },
+      { path: projectPath, usesClaudeAlias: false },
+    ]);
     assert.deepEqual(result.value.configPaths, [userPath, projectPath]);
   });
 
@@ -2673,8 +2724,10 @@ describe("a project config can not change sign-in addresses or credential files"
         [explicitPath]: fileWith(everyEntry, "selected.example"),
       }, selection);
       assert.ok(result.ok, result.ok ? "" : result.error.message);
-      for (const [path, value] of everyEntry)
+      for (const [path, value] of everyEntry.filter(([key]) => !key.startsWith("codexIngress.")))
         assert.equal(valueAt(result.value.config, path), value("selected.example"), `${path} must come from the selected file`);
+      assert.deepEqual(result.value.ignoredCodexIngress,
+        [{ path: explicitPath, earlierAddressKey: "subscriptionBaseUrl", usesClaudeAlias: false }]);
       assert.deepEqual(result.value.configPaths, [explicitPath]);
     });
   }

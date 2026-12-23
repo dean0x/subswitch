@@ -439,8 +439,6 @@ const CONFIG_KEYS: Readonly<Record<string, ModelKey | string>> = {
   "modelRedirects": "an object, not a string; this walk also reads its schema",
   "accessProfiles.{}.baseUrl": "a server address",
   "accessProfiles.{}.credential.authFile": "a file path",
-  "codexIngress.claude.authFile": "a file path",
-  "codexIngress.claude.configDir": "a folder path",
   "hints.notEnabled": "text for the user",
   "providers.codex.authFile": "a file path",
   "providers.codex.userAgent": "a header value",

@@ -10,8 +10,6 @@ const CODECS = new Map([
   ...(typeof zlib.zstdDecompress === "function" ? [["zstd", promisify(zlib.zstdDecompress)] as const] : []),
 ]);
 
-export const hasNativeDecoders = (): boolean => CODECS.has("zstd");
-
 export const decodeBody = async (
   raw: Buffer, encoding: string | string[] | undefined, limit: number,
 ): Promise<Buffer> => {

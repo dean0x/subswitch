@@ -48,7 +48,7 @@ const messagesBody = {
   model: "work", max_tokens: 128, messages: [{ role: "user", content: "synthetic" }],
 };
 const policy: RoutePolicy = {
-  clients: ["codex", "claude-code"],
+  clients: ["claude-code"],
   primary: { profile: "code", model: "gpt-6-sol", effort: "high" },
   fallbacks: [{ profile: "api", model: "gpt-6-sol", effort: "high" }],
   affinity: "native-or-explicit",

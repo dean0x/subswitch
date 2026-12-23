@@ -49,11 +49,11 @@ for (const phase of ["active", "closing"] as const)
     try {
       if (phase === "closing") store.complete(action.id);
       for (const changed of [
-        { ...context, client: "codex" as const }, { ...context, namespace: "foreign" },
+        { ...context, client: "codex" as unknown as typeof context.client }, { ...context, namespace: "foreign" },
         { ...context, conversationId: "foreign" }, { ...context, parentActionId: "foreign" },
         { ...context, agentId: "invalid" }, other,
       ]) assert.throws(() => store.validateContext(changed, "claude-code", controller.signal), /action_state_lost/);
-      assert.throws(() => store.validateContext(context, "codex", controller.signal), /action_state_lost/);
+      assert.throws(() => store.validateContext(context, "codex" as unknown as typeof context.client, controller.signal), /action_state_lost/);
       assert.throws(() => store.validateContext(context, "claude-code", new AbortController().signal), /action_state_lost/);
       assert.throws(() => foreign.validateContext(context, "claude-code", controller.signal), /action_state_lost/);
       assert.doesNotThrow(() => store.validateContext(context, "claude-code", controller.signal));

@@ -116,20 +116,7 @@ const testAuthDir = (path: string, provider: string): string => {
   return dir;
 };
 
-const claudeFilePath = (config: Config): string => {
-  const path = config.codexIngress.claude.authFile;
-  assert.ok(path, "Claude auth must use an explicit file");
-  return path;
-};
-
-const checkedAuthDir = (config: Config): string => {
-  const codexFile = config.providers.codex.authFile;
-  const dir = testAuthDir(codexFile, "Codex");
-  const claudeFile = claudeFilePath(config);
-  assert.equal(testAuthDir(claudeFile, "Claude"), dir);
-  assert.notEqual(claudeFile, codexFile);
-  return dir;
-};
+const checkedAuthDir = (config: Config): string => testAuthDir(config.providers.codex.authFile, "Codex");
 
 const post = (url: string, path: string, body: unknown) => fetch(`${url}${path}`, {
   method: "POST",
@@ -188,25 +175,16 @@ describe("startSubswitch auth files", () => {
 
   it("uses unique folders and preserves each explicit auth file path", async (t) => {
     let firstDir = "";
-    const first = await startSubswitch({
-      providers: { codex: { authFile: undefined } },
-      codexIngress: { claude: { authFile: undefined } },
-    }, { checkConfig: (config) => { firstDir = checkedAuthDir(config); } });
+    const first = await startSubswitch({ providers: { codex: { authFile: undefined } } },
+      { checkConfig: (config) => { firstDir = checkedAuthDir(config); } });
     t.after(first.close);
     const codexFile = join(firstDir, "explicit-codex.json");
-    const claudeFile = join(firstDir, "explicit-claude.json");
     const second = await startSubswitch({ providers: { codex: { authFile: codexFile } } }, {
-      checkConfig(config) {
-        assert.equal(config.providers.codex.authFile, codexFile);
-        assert.notEqual(testAuthDir(claudeFilePath(config), "Claude"), firstDir);
-      },
+      checkConfig(config) { assert.equal(config.providers.codex.authFile, codexFile); },
     });
     t.after(second.close);
-    const third = await startSubswitch({ codexIngress: { claude: { authFile: claudeFile } } }, {
-      checkConfig(config) {
-        assert.notEqual(testAuthDir(config.providers.codex.authFile, "Codex"), firstDir);
-        assert.equal(claudeFilePath(config), claudeFile);
-      },
+    const third = await startSubswitch({}, {
+      checkConfig(config) { assert.notEqual(checkedAuthDir(config), firstDir); },
     });
     await third.close();
     assert.ok((await stat(firstDir)).isDirectory());

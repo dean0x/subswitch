@@ -110,7 +110,7 @@ export class SharedRouting {
     admissionSignal?: AbortSignal,
   ): AsyncGenerator<Item> {
     const policy = ownValue(this.config.routes, routeName);
-    if (!policy) throw new RoutingError("unknown_route");
+    if (!policy?.clients.includes(client)) throw new RoutingError("unknown_route");
     const protocol = "messages";
     if (body["generate"] === false) return;
     context = context ? Object.freeze({ ...context }) : undefined;

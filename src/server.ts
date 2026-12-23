@@ -1142,7 +1142,7 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
   };
   const redirects = vetConfig(config, logger, vetOptions(config));
   if (!redirects.ok) return err(redirects.error);
-  const resolveClaude = claudeResolver(config.codexIngress.claude.aliases);
+  const resolveClaude = claudeResolver(config.claudeAliases);
   if (resolveClaude.rejectedAliases.length) return err(`Invalid Claude aliases: ${resolveClaude.rejectedAliases.join(", ")}`);
 
   const live = liveApiKeyReaderDeps(routingOptions.liveKeyEnv);

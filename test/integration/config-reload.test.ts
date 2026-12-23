@@ -52,7 +52,8 @@ async function expectError(response: Response, status: number, message: string) 
 }
 
 test("serve reloads its explicit file after the gate and keeps the health identity", async t => {
-  const initial = { hints: { notEnabled: "First fixture hint." }, providers: { cursor: { enabled: false } } };
+  const initial = { hints: { notEnabled: "First fixture hint." }, providers: { cursor: { enabled: false } },
+    codexIngress: { enabled: "invalid", unknown: true } };
   const relay = await startRelayChild({ config: initial });
   t.after(relay.cleanup);
   await relay.waitFor("subswitch ready");
@@ -61,7 +62,7 @@ test("serve reloads its explicit file after the gate and keeps the health identi
   assert.equal(before.pid, relay.child.pid);
   await expectError(await post(url, cursorModel), 400, `Cursor is not turned on. ${initial.hints.notEnabled}`);
 
-  const next = { ...initial, hints: { notEnabled: "Next fixture hint." } };
+  const next = { ...initial, codexIngress: null, hints: { notEnabled: "Next fixture hint." } };
   await writeFile(relay.folders.configFile, JSON.stringify({ ...next, port: relay.port }));
   await delay(1050, undefined, { signal: t.signal });
   await expectError(await post(url, cursorModel), 400, `Cursor is not turned on. ${next.hints.notEnabled}`);
