@@ -90,6 +90,17 @@ for (const [label, choices, call, answer] of [
   });
 }
 
+it("cancels and stops when two permission options have the same id", async (t) => {
+  const f = fixture(t);
+  assert.ok((await f.open()).ok);
+  const turn = f.prompt();
+  f.permission("permission", [allowOnce, { ...rejectOnce, optionId: allowOnce.optionId }], named);
+  f.finish();
+  assert.deepEqual(f.replies("permission"), [{ outcome: { outcome: "cancelled" } }]);
+  assert.deepEqual(await turn, err("permission_unanswerable"));
+  assert.equal(f.stopped(), true);
+});
+
 it("does not accept a picker result outside the permitted candidates", async (t) => {
   const f = fixture(t, { profile: { ...sample,pickAllow: () => "always" } });
   assert.ok((await f.open()).ok);

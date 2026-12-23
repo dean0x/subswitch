@@ -60,6 +60,9 @@ export const agyBridgeTool = (call: ObjectValue | undefined, bridge: string): st
   return tool !== undefined && isToolName(tool) ? tool : undefined;
 };
 
+/** The one rule for the permission reply: only a tool of the open request. */
+export const agyAdmitsTool = (tool: string, tools: ReadonlySet<string> | undefined): boolean => tools?.has(tool) === true;
+
 // The text that agy puts before the reason of a hook that denies a call (recorded on agy 1.5.21 and OBSERVED on 1.6.2).
 const HOOK_DENIAL = "tool call denied by pre-tool hook: ";
 // The hook has the same texts. It loads no other module.

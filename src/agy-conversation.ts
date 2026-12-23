@@ -1,6 +1,6 @@
 import { createAcpConversations, type AcpConversationDeps, type AcpConversationLimits,
   type AcpConversationReply, type AcpSession } from "./acp-conversation.js";
-import { agyBridgeTool, agyToolName, trackAgyViolation, type AgyHookEvidence, type AgyPrevention } from "./agy-controls.js";
+import { agyAdmitsTool, agyBridgeTool, agyToolName, trackAgyViolation, type AgyHookEvidence, type AgyPrevention } from "./agy-controls.js";
 import type { AgyErrorCode } from "./agy-errors.js";
 import { AGY_TOOL_ID_PREFIX } from "./agy-history.js";
 import { agyMaxTurnCalls } from "./agy-limits.js";
@@ -19,7 +19,7 @@ export const createAgyConversations = (limits: AcpConversationLimits, deps: AgyC
     conversationIdPrefix: "agy-",
     resolveModel: (model, effort) => resolveGeminiEffort(model, effort).id,
     bridgeTool: agyBridgeTool,
-    admitPermission: ({ tool, tools }) => tools?.has(tool) === true,
+    admitPermission: ({ tool, tools }) => agyAdmitsTool(tool, tools),
     maxTurnCalls: agyMaxTurnCalls(limits.maxHeldCalls),
     // A reported failure can describe a tool result with an error or arguments that the agent refuses.
     finalStatus: ({ status }, open, held) => open < held && (status === "failed" || status === "cancelled"),
