@@ -8,12 +8,14 @@ import type { AcpFact } from "../../src/acp-client.js";
 import type { AcpUsageSample } from "../../src/acp-usage.js";
 import { DEVIN_ERRORS } from "../../src/devin-errors.js";
 import { object } from "../../src/plain-object.js";
+import { err, ok } from "../../src/result.js";
 import * as leg from "../../src/devin-leg.js";
 import { createDevinRunner } from "../../src/devin-runner.js";
 import { CLIENT_TOOLS, FOUND_TOOLS, searchResult } from "../fixtures/tool-search.js";
 import { prepareDevinFake } from "../helpers/devin-fake-acp.js";
 
 const model = "swe-1-6-slow";
+const startedAt = "Wed Dec 23 12:34:56 2026";
 const user = (content: string | readonly object[]) => ({ role: "user", content });
 const request = (text = "hello") => ({ messages: [user(text)], max_tokens: 100, tools: ["Read", "Write"].map(name => ({
   name, input_schema: { type: "object" },
@@ -25,6 +27,7 @@ const limits = { maxHeldCalls: 4, maxConversations: 4, maxLiveProcesses: 4, maxA
 
 const fixture = async (t: TestContext, scenario: string, options: {
   limits?: Partial<typeof limits>; repository?: boolean; ping?: number; probe?: Partial<leg.DevinLegProbe>;
+  startTime?: leg.DevinLegRuntime["processIdentity"]["startTime"];
 } = {}) => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "subswitch-devin-leg-")));
   const http = await loopback();
@@ -33,22 +36,23 @@ const fixture = async (t: TestContext, scenario: string, options: {
   await mkdir(stateDir, { mode: 0o700 });
   if (options.repository) await mkdir(join(dir, ".git"));
   const facts: AcpFact[] = [], errors: string[] = [], usage: AcpUsageSample[] = [], events: string[] = [];
-  const commands: { args: readonly string[]; cwd: string }[] = [];
+  const commands: { args: readonly string[]; cwd: string; pid: number | undefined }[] = [];
   let time = 0, cancelReplies = 0;
   const group = (pid: number, signal: NodeJS.Signals | 0): boolean => {
     try { return process.kill(-pid, signal); } catch { return false; }
   };
+  const gone = (pid: number) => !group(pid, 0);
   const runner = createDevinRunner(undefined, { env, home: dir, fs: hostFs(dir, env), signalGroup: group,
     spawn: (file, args, opts) => {
-      commands.push({ args, cwd: opts.cwd });
       const child = fake.spawn(file, args, opts);
+      commands.push({ args, cwd: opts.cwd, pid: child.pid });
       child.stdout.on("data", (chunk: Buffer) => { if (chunk.includes('"stopReason":"cancelled"')) cancelReplies++; });
       return child;
     } });
   const bridge = leg.createDevinBridge();
   const route = leg.createDevinLeg({ runner, bridge, stateDir, port: http.port, limits: { ...limits, ...options.limits },
     pingIntervalMs: options.ping ?? 500, now: () => time, logger: { log: (_level, event) => { events.push(event); } },
-    processIdentity: { startTime: async () => ({ ok: true, value: "Wed Dec 23 12:34:56 2026" }), gone: pid => !group(pid, 0) },
+    processIdentity: { startTime: options.startTime ?? (async () => ok(startedAt)), gone },
     probe: { onError: error => errors.push(error), onFact: fact => facts.push(fact), onUsage: sample => usage.push(sample), ...options.probe },
   });
   t.after(async () => { await route.close(); bridge.close(); await http.close(); await rm(dir, { recursive: true }); });
@@ -71,7 +75,8 @@ const fixture = async (t: TestContext, scenario: string, options: {
     assert.ok(file);
     return (await readFile(join(folder, file), "utf8")).trim().split("\n").map(line => object(JSON.parse(line)));
   };
-  return { commands, errors, events, usage, writeWorkspace, records, advance: (ms: number) => { time += ms; },
+  const workspaces = () => readdir(join(stateDir, "devin", String(http.port)));
+  return { commands, errors, events, usage, writeWorkspace, workspaces, gone, records, advance: (ms: number) => { time += ms; },
     cancelled: () => cancelReplies,
     starts: () => commands.filter(({ args }) => args.includes("acp")).length,
     prompts: () => facts.filter(f => f.kind === "step" && f.step === "session/prompt").length,
@@ -142,6 +147,22 @@ for (const [scenario, code] of [
     assert.ok(f.events.every(event => !event.includes("fake-token")));
   });
 }
+
+it("accepts a process start check that needs 500 ms", async t => {
+  const f = await fixture(t, "plain", { startTime: async (_pid, timeoutMs = 200) => timeoutMs >= 500 ? ok(startedAt) : err("timeout") });
+  assert.equal((await f.post()).status, 200);
+  assert.deepEqual(f.errors, []);
+});
+
+it("leaves no process and no folder after the process start check fails", async t => {
+  const f = await fixture(t, "plain", { startTime: async () => { throw new Error("no process check"); } });
+  await row(await f.post(), "controls_unavailable");
+  const pid = f.commands.at(-1)?.pid;
+  assert.ok(pid !== undefined && f.starts() === 1);
+  assert.ok(f.gone(pid));
+  assert.deepEqual(await f.workspaces(), []);
+  assert.equal(f.prompts(), 0);
+});
 
 it("TP-178: reports a state folder in a repository before a command starts", async t => {
   const f = await fixture(t, "plain", { repository: true });

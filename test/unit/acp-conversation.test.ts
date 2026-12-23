@@ -4,7 +4,7 @@ import type { AcpBridgeCall } from "../../src/acp-bridge.js";
 import { createAcpConversations, type AcpConversationDeps, type AcpConversationLimits,
   type AcpConversationPolicy, type AcpConversationReply, type AcpSession } from "../../src/acp-conversation.js";
 import type { AcpToolUse } from "../../src/acp-history.js";
-import type { ObjectValue } from "../../src/plain-object.js";
+import { object, type ObjectValue } from "../../src/plain-object.js";
 import { err, ok } from "../../src/result.js";
 import { CLIENT_TOOLS, FOUND_TOOLS, searchResult } from "../fixtures/tool-search.js";
 
@@ -207,6 +207,26 @@ for (const exit of ["cancel", "end", "failure"] as const) {
     }
     h.advance(2_000);
     assert.deepEqual(h.reports, report);
+  });
+}
+
+for (const [label, name, status, blocked] of [
+  ["no name", undefined, undefined, false], ["no name and a failure", undefined, "failed", false],
+  ["no name but a start", undefined, "in_progress", true], ["no name but a completion", undefined, "completed", true],
+  ["a tool that is not offered", "Other", undefined, true],
+] as const) {
+  it(`a cancel before the name arrives records ${blocked ? "a blocked tool" : "a cancel"} after an update with ${label}`, async () => {
+    const h = rig({ waitForToolIdentity: true, reuseAfterCancel: false });
+    const { peer: p, reply } = await begin(h);
+    p.update("one", undefined);
+    reply.abort.abort();
+    p.context.onUpdate({ sessionUpdate: "tool_call_update", toolCallId: "one", ...(name === undefined ? {} : { name }),
+      ...(status === undefined ? {} : { status }) });
+    p.end("cancelled");
+    await tick();
+    assert.deepEqual(h.reports, blocked ? ["builtin_tool_blocked"] : []);
+    assert.deepEqual(h.usage.map(sample => object(sample)?.outcome), [blocked ? "error" : "cancelled"]);
+    assert.ok(p.operations.includes("stop"));
   });
 }
 

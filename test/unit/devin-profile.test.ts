@@ -15,14 +15,15 @@ import { object, type ObjectValue } from "../../src/plain-object.js";
 import { err, ok } from "../../src/result.js";
 import forms from "../fixtures/devin-client-forms.json" with { type: "json" };
 import { allowOnce, fakeClock, rejectOnce, selected } from "../helpers/acp-client.js";
-import { devinFakeCall, devinFakeModel, devinFakeOrders, playDevinFakeOrder, prepareDevinFake } from "../helpers/devin-fake-acp.js";
+import { devinFakeCall, devinFakeMode, devinFakeModel, devinFakeOrders, playDevinFakeOrder, prepareDevinFake } from "../helpers/devin-fake-acp.js";
 
 const bridgeName = "ssabcdefghijklmnop";
 const server = { type: "http", name: bridgeName, url: "http://127.0.0.1:4020/bridge",
   headers: [{ name: "x-subswitch-capability", value: "fixture-capability" }] } as const;
 const tool = devinFakeCall(bridgeName);
 const model = "swe-2";
-const configOptions = [devinFakeModel("swe-2-flash-medium")];
+const modelOption = devinFakeModel("swe-2-flash-medium");
+const configOptions = [devinFakeMode("accept-edits"), modelOption];
 const modes = { currentModeId: "accept-edits" };
 const created = { sessionId: "fake-session", configOptions, modes };
 const quiet = ["available_commands_update", "session_info_update", "usage_update"];
@@ -78,6 +79,10 @@ for (const [label, wanted, session, error] of [
   ["an empty model with offers", model, { ...created, configOptions: [devinFakeModel("")] }, "acp_protocol"],
   ["a different mode", model, { ...created, modes: { currentModeId: "ask" } }, "controls_unavailable"],
   ["no mode", model, { ...created, modes: {} }, "controls_unavailable"],
+  ["no mode option", model, { ...created, configOptions: [modelOption] }, undefined],
+  ["a different mode option", model, { ...created, configOptions: [devinFakeMode("bypass"), modelOption] }, "controls_unavailable"],
+  ["a mode option with no value", model, { ...created, configOptions: [modelOption, devinFakeMode(undefined)] }, "controls_unavailable"],
+  ["a second mode option", model, { ...created, configOptions: [...configOptions, devinFakeMode("ask")] }, "controls_unavailable"],
 ] as const) {
   it(`TP-145: checks ${label} before a prompt`, async t => {
     const f = wire(t, { session });
@@ -109,6 +114,7 @@ it("TP-135: uses the reply, not the earlier updates, and accepts later valid dat
 for (const [notice, error] of [
   [update("current_mode_update", { currentModeId: "ask" }), "controls_unavailable"],
   [update("current_mode_update"), "controls_unavailable"],
+  [update("config_option_update", { configOptions: [devinFakeMode("bypass"), modelOption] }), "controls_unavailable"],
   [update("config_option_update", { configOptions: [devinFakeModel("swe-1-6-slow")] }), "model_unavailable"],
   [update("config_option_update", { configOptions: [] }), "acp_protocol"],
 ] as const) {

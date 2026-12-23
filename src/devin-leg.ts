@@ -3,6 +3,7 @@ import { createAcpBridge } from "./acp-bridge.js";
 import { createAcpClient, type AcpClock, type AcpFact } from "./acp-client.js";
 import { createAcpConversations, type AcpConversationDeps, type AcpConversationLimits } from "./acp-conversation.js";
 import { createAcpLeg, replyAcpFailure, type AcpLegRuntime } from "./acp-leg.js";
+import { ACP_FIXED_LIMITS } from "./acp-limits.js";
 import { AcpUsageRecorder } from "./acp-usage.js";
 import type { AcpStartTime, AcpWorkspaceOptions } from "./acp-workspace.js";
 import { DEVIN_ERRORS, devinErrorReply } from "./devin-errors.js";
@@ -67,7 +68,9 @@ const startRunner = ({ runner, stateDir, processIdentity }: DevinLegRuntime): Ru
         ? { ok: false, error: fault.code, detail: devinErrorReply(fault).text } : err(fault.code);
     }
     const pid = started.value.pid;
-    return ok({ ...started.value, identity: { pid, startTime: processIdentity.startTime(pid), gone: () => processIdentity.gone(pid) } });
+    return ok({ ...started.value, identity: { pid,
+      startTime: processIdentity.startTime(pid, ACP_FIXED_LIMITS.processStartCheckMs).catch(() => err("query_failed" as const)),
+      gone: () => processIdentity.gone(pid) } });
   },
 });
 

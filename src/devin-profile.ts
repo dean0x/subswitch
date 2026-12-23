@@ -81,6 +81,13 @@ const isStartMode = (current: unknown): boolean => current === DEVIN_START_MODE;
 const checkMode = (current: unknown): AcpProfileFault<DevinProfileError> | undefined =>
   isStartMode(current) ? undefined : { error: "controls_unavailable" };
 
+// Devin also gives its mode as a row of the config options.
+const checkOptions = (value: unknown, model: string): AcpProfileFault<DevinProfileError> | undefined => {
+  const options: readonly unknown[] = Array.isArray(value) ? value : [];
+  const mode = options.map(object).find(option => option?.id === "mode" && !isStartMode(option.currentValue));
+  return checkModel(value, model) ?? (mode === undefined ? undefined : checkMode(mode.currentValue));
+};
+
 const reminderStart = "<system-reminder>";
 const reminderEnd = "</system-reminder>";
 const isNewText = (text: string): boolean => {
@@ -110,8 +117,8 @@ const client = {
       ? { error: failure.code, detail: devinErrorReply(failure).text, retryAfterSeconds: failure.retryAfterSeconds } : failure.code;
   },
   checkSession: (kind, frame, model) => {
-    if (kind === "reply") return checkModel(frame.configOptions, model) ?? checkMode(object(frame.modes)?.currentModeId);
-    if (frame.sessionUpdate === "config_option_update") return checkModel(frame.configOptions, model);
+    if (kind === "reply") return checkOptions(frame.configOptions, model) ?? checkMode(object(frame.modes)?.currentModeId);
+    if (frame.sessionUpdate === "config_option_update") return checkOptions(frame.configOptions, model);
     if (frame.sessionUpdate === "current_mode_update") return checkMode(frame.currentModeId);
     return undefined;
   },

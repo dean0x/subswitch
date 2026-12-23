@@ -242,6 +242,8 @@ export const createAcpConversations = <E extends string, H = never>(
     readonly requests: Set<AcpBridgeCall["requestId"]>;
     readonly reportedCalls: Map<string, ReportedCall>;
     pendingReports?: Map<string, Disarm>;
+    /** Reported calls that had no name when the client cancelled. */
+    unnamedAtCancel?: ReadonlySet<string>;
     /** Reported bridge calls that have no final status yet. */
     readonly openCalls: Set<string>;
     readonly keys: Set<AcpHistoryKey>;
@@ -507,6 +509,8 @@ export const createAcpConversations = <E extends string, H = never>(
     if (known !== undefined) {
       if (!omitted && !matches(known)) { violate(slot, id, update); return; }
     } else {
+      // A start or a completion shows that the call ran, so those still stop the conversation as a blocked tool.
+      if (omitted && turn.unnamedAtCancel?.has(id) && update.status !== "in_progress" && update.status !== "completed") return;
       const pending = turn.pendingReports?.get(id);
       if (tool === undefined && policy.waitForToolIdentity === true && !hasIdentity
         && turn.started && active(slot.state) && slot.state.type !== "closing"
@@ -798,6 +802,7 @@ export const createAcpConversations = <E extends string, H = never>(
         else if (open(slot.state) && turn !== undefined) {
           if (turn.entries.size > 0) { stop(slot); break; }
           clearReply(slot);
+          turn.unnamedAtCancel = new Set(turn.pendingReports?.keys());
           stopTimers(turn);
           phase(slot, { type: "closing", reason: "cancel" });
           if (slot.session?.cancel().ok !== true) { stop(slot); break; }

@@ -13,6 +13,7 @@ const privateText = "fake-email@example.invalid fake-org fake-token /Users/fake-
 const side = "FAKE-DEVIN";
 const offered = ["swe-2-flash-medium", "swe-1-6-slow"] as const;
 const mode = "accept-edits";
+const modeIds = [mode, "smart", "ask", "plan", "bypass"];
 const shellFiles = [".zshrc", ".zprofile", ".zshenv", ".bash_profile", ".bashrc", ".profile"];
 
 export const devinFakeCall = (bridge: string, tool = "Read", toolCallId = "call") => ({
@@ -43,6 +44,7 @@ export const playDevinFakeOrder = (order: typeof devinFakeOrders[number], script
 
 export const devinFakeModel = (currentValue: unknown, values: readonly unknown[] = offered) =>
   ({ id: "model", currentValue, options: values.map(value => ({ value })) });
+export const devinFakeMode = (currentValue: unknown) => ({ id: "mode", currentValue, options: modeIds.map(value => ({ value })) });
 const scenarios = {
   pass: {}, marker: { marker: true }, prompt: { update: "agent_message_chunk" }, refused_flag: { rejectBoth: true },
   signed_out: { signOut: true }, permission: { agentRequest: "session/request_permission" },
@@ -309,7 +311,7 @@ async function runFake(name: string, args: string[]) {
     const headers = { [header.name]: header.value, "content-type": "application/json" };
     const current = args[acp + 4];
     const picked = offered.find(id => id === current) ?? offered[0];
-    const configOptions = [signedOut ? devinFakeModel("", []) : devinFakeModel(picked)];
+    const configOptions = [devinFakeMode(mode), signedOut ? devinFakeModel("", []) : devinFakeModel(picked)];
     update("config_option_update", { configOptions });
     update("current_mode_update", { currentModeId: mode });
     update("session_info_update");
@@ -338,7 +340,7 @@ async function runFake(name: string, args: string[]) {
       await chmod(file, 0o600);
       await writeFile(file, "{}");
     }
-    respond({ sessionId: account, modes: { currentModeId: mode, availableModes: [mode, "smart", "ask", "plan", "bypass"]
+    respond({ sessionId: account, modes: { currentModeId: mode, availableModes: modeIds
       .map(id => ({ id, name: account })) }, configOptions, _meta: privateText });
     update("usage_update");
   }
