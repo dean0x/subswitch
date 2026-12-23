@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { it, type TestContext } from "node:test";
+import { describe, it, type TestContext } from "node:test";
 import { createLedger, hostFs, runDevinGate } from "../../e2e/gates/devin-live-check.js";
 import { configChanges, sendStep1Request, shapeText } from "../../e2e/gates/devin-live-step1.js";
 
@@ -31,6 +31,7 @@ const expectDry = async (t: TestContext, scenario: string, expected: number) => 
   return JSON.parse(report);
 };
 
+describe("step 1 simulated CLI", { concurrency: 2 }, () => {
 it("runs step 1 in CI without a terminal and keeps only bounded observations", async t => {
   const report = await expectDry(t, "pass", 0);
   assert.equal(report.liveCheck, "not run");
@@ -70,6 +71,7 @@ for (const [scenario, fault, later] of [
     if (scenario === "hang") assert.match(JSON.stringify(report.checks), /"signal":"SIGKILL"/);
   });
 }
+});
 
 it("shows an unknown version line only as character classes", () => {
   assert.equal(shapeText("devin 3000.17.27 (Ab12-x)\n"), "aaaaa 9999.99.99 (Aa99-a)\n");

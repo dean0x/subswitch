@@ -100,7 +100,6 @@ async function runFake(name: string, args: string[]) {
   if (acp < 0 || args[acp + 1] !== "--process-model" || args[acp + 2] !== "in-process"
     || args[acp + 3] !== undefined && args[acp + 3] !== "--model") { process.exitCode = 2; return; }
   if (has("rejectBoth") && args.includes("--sandbox") && args.includes("--config")) { diag(); process.exitCode = 2; return; }
-  const input = createInterface({ input: process.stdin });
   let frames = 0, prompts = 0;
   const leg = name.startsWith("leg:") ? name.slice(4) : undefined;
   const step2 = name.startsWith("step2:") ? await import(new URL("./devin-live-dry-run.ts", import.meta.url).href) as typeof import("./devin-live-dry-run.js") : undefined;
@@ -124,6 +123,7 @@ async function runFake(name: string, args: string[]) {
       if (second.ok || !listed.ok || !Array.isArray(object(result)?.tools)) throw Error("unexpected_mcp_session");
     }
   };
+  const input = createInterface({ input: process.stdin });
   input.on("line", line => {
     if (++frames > 32) { input.close(); process.stdin.destroy(); return; }
     void reply(object(JSON.parse(line))).catch(() => { diag(); input.close(); process.stdin.destroy(); process.exitCode = 2; });
