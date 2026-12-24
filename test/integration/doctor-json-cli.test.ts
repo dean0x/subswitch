@@ -44,7 +44,7 @@ const cursorService = "cursor-access-token";
 const cursorAccount = "cursor-user";
 
 for (const enabled of [false, true]) {
-  it(`reports local presence without Cursor lookup and with only the Ollama probe (Cursor enabled: ${enabled})`, async (t) => {
+  it(`reports local presence without Cursor lookup and with only the Ollama probe if configured (blocks: ${enabled})`, async (t) => {
     const { folders, configure, opts } = await fixture(t);
     const marker = join(folders.home, ".cursor");
     const pathDir = join(marker, "fixture-path-marker");
@@ -62,14 +62,14 @@ for (const enabled of [false, true]) {
     await writeFile(binaryPath, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
     await symlink(binaryPath, join(pathDir, "agent"));
     await configure({ providers: {
-      codex: { authFile: codex }, kimi: { authFile: kimi }, ...(enabled ? { cursor: { binaryPath }, agy: {} } : {}),
+      codex: { authFile: codex }, kimi: { authFile: kimi }, ...(enabled ? { cursor: { binaryPath }, agy: {}, ollama: {} } : {}),
     } });
     const result = await runCliChild(folders, args, { ...opts, recordFsUnder: marker, env: { ...opts.env, PATH: pathDir } });
     assert.deepEqual(report(result).providers, [
       row("codex", true, "signed_in", null, true), row("together", false, "not_checked"),
       row("kimi", true, "signed_in", new Date(expires_at * 1000).toISOString(), true), row("gemini", false, "removed"), row("cursor", enabled, "signed_in"),
       row("zai", false, "not_checked"),
-      row("agy", enabled, "not_checked"), row("ollama", true, "signed_out"),
+      row("agy", enabled, "not_checked"), row("ollama", enabled, enabled ? "signed_out" : "not_checked"),
     ]);
     const calls = await readExecLog(folders);
     const login = join(folders.home, "Library", "Keychains", "login.keychain-db");
@@ -77,7 +77,7 @@ for (const enabled of [false, true]) {
     assert.deepEqual(calls.filter(line => line.startsWith("keychain ")).sort(),
       [probe(cursorService, cursorAccount)]);
     assert.deepEqual(calls.filter(line => /^(?:exec|spawn|fork)\w* |^(?:network |tls\.)/.test(line)).sort(),
-      ["execFile /usr/bin/security", "network Ollama refused"]);
+      ["execFile /usr/bin/security", ...(enabled ? ["network Ollama refused"] : [])]);
     assert.deepEqual(calls.filter(line => line.endsWith(` ${cursor}`)), [`fs/promises.lstat ${cursor}`]);
     assert.ok(calls.includes(`fs/promises.open ${kimi}`), "Record the Kimi read");
     assert.ok(!calls.some(line => line.includes(binaryPath) || line.endsWith(` ${join(pathDir, "agent")}`) || line.includes(".mkdir")));
@@ -107,10 +107,10 @@ it("reads the default Kimi record with no provider blocks and makes no Keychain 
   assert.deepEqual(report(result).providers, [row("codex", true, "signed_out"), row("together", false, "not_checked"),
     row("kimi", false, "signed_in", new Date(expires_at * 1000).toISOString(), true),
     row("gemini", false, "removed"), row("cursor", false, "unknown"), row("zai", false, "not_checked"),
-    row("agy", false, "not_checked"), row("ollama", true, "signed_out")]);
+    row("agy", false, "not_checked"), row("ollama", false, "not_checked")]);
   const calls = await readExecLog(folders);
   assert.ok(calls.includes(`fs/promises.open ${path}`), "Record the Kimi read");
-  assert.deepEqual(calls.filter(line => /^(network|execFile) /.test(line)), ["network Ollama refused"]);
+  assert.deepEqual(calls.filter(line => /^(network|execFile) /.test(line)), []);
   assert.ok(!calls.some(line => line.includes(".mkdir") || line.includes("/oauth/")));
   for (const text of [home, fakeAccess, fakeRefresh]) assert.ok(!(result.stdout + result.stderr).includes(text));
   await writeFile(path, JSON.stringify({ ...credential, access_token: "", refresh_token: "" }));

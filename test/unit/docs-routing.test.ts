@@ -58,9 +58,9 @@ it("documents login and both undo steps without a manual Z.ai setup", () => {
 it("states when Ollama runs and what the local route can check", () => {
   const keys = Object.keys(FileConfigSchema.shape.providers.unwrap().shape.ollama.unwrap().shape);
   assertClaims("## Ollama (local models)", [
-    "The route is on by default. No config block is necessary.",
-    "If no saved model list exists, the relay can start your installed Ollama to read its models.",
-    "Set `providers.ollama.enabled: false` to turn it off.",
+    "The route is off by default. A `providers.ollama` block in the user config turns it on.",
+    "If the route is on and no saved model list exists, the relay can start your installed Ollama to read its models.",
+    "Remove the `providers.ollama` block, or set `providers.ollama.enabled: false` in it:",
     "Subswitch never stops an Ollama server.",
     "Stop the old relay and start it again before you first use an `ollama:` name.",
     "The relay does not check a name on any other path, for example `/v1/complete`, or a name inside a batch body.",

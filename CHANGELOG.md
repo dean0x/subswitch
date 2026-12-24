@@ -25,8 +25,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Subswitch accepts Node, Subswitch and Ollama from the standard Homebrew folders for these new routes.
   Another admin user of the same Mac can replace these programs. See [Homebrew programs](SECURITY.md#homebrew-programs).
 - Add local Ollama models for Claude Code. Use an `ollama:` model name to select the route.
-  The route is on by default. Set `providers.ollama.enabled: false` to turn it off.
-  The relay can start an installed Ollama for a chat, or to read its models if no saved list exists. It never installs Ollama or pulls a model.
+  The route is off by default. To turn it on, add `"ollama": {}` to `providers` in your user config.
+  When the route is on, the relay can start an installed Ollama for a chat, or to read its models if no saved list exists. It never installs Ollama or pulls a model.
   On macOS, this includes the Homebrew formula `ollama` in its standard location.
   After the update, stop the old relay and start it again before you use an `ollama:` name. An old relay sends the request to Anthropic.
   The route accepts the system messages and the tools on demand that Claude Code 2.1.355 sends.
