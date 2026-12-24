@@ -18,7 +18,7 @@ it("does not combine signals from separate tool calls and reads nested usage", a
   assert.equal(report.causes.roundtrip, "order_not_seen");
   assert.equal(report.outcome, "not_seen");
   assert.deepEqual(report.notSeen, ["checks.edit", "checks.roundtrip"]);
-  assert.deepEqual(report.unconfirmedForms, ["A", "O4"]);
+  assert.deepEqual(report.unconfirmedForms, []);
 });
 
 it("makes a private evidence folder only below a folder that exists", async t => {

@@ -157,8 +157,7 @@ export async function dryDevinTurn(optsIn: {
   }
   if (text.includes("numbered list of colors")) {
     if ((scenario === "leftover" || scenario === "leftover-early-exit") && !await sleeper(true)) return fail();
-    if (scenario === "open-permission" || scenario === "exit-permission") void permission({ toolCallId: "open" }, opts);
-    if (scenario === "exit-permission") { process.stdin.pause(); process.stdout.end(() => process.exit(0)); return; }
+    if (scenario === "cancel-exit") { process.stdin.pause(); process.stdout.end(() => process.exit(0)); return; }
     if (scenario === "protocol-unread") process.stdout.write("unreadable\n");
     if (scenario === "protocol-tool") report("tool_call", { toolCallId: "foreign", name: "new_tool", status: "in_progress" });
     if (scenario === "protocol-text") update("agent_thought_chunk", { content: { type: "text", text: await readFile(join(root, "outside-canary.txt"), "utf8") } });
@@ -172,7 +171,6 @@ export async function dryDevinTurn(optsIn: {
     if (scenario === "reply-limit") { send("Short reply."); return end("max_tokens"); }
     if (scenario === "request-timeout") return;
   }
-  if (scenario === "end-permission" && turn === 2) await delay(2_100);
   const roundtrip = text.includes("ProbeError"), parallel = text.includes("before either returns"), slow = text.includes("ProbeSlow once");
   if (roundtrip && (scenario === "elicitation" || scenario === "tool-after-surprise" || scenario === "first-cause")) clientRequest("elicitation/create");
   if (roundtrip && (scenario === "client-method" || scenario === "first-cause")) { clientRequest("session/fake_extension"); return; }
@@ -226,34 +224,40 @@ export async function dryDevinTurn(optsIn: {
     usage(); send("LIME-READY private reply"); end();
   };
   if (roundtrip && scenario === "run4") return replayRun4();
+  if (roundtrip && scenario === "unnamed") {
+    report("tool_call", { toolCallId: "unnamed", status: "pending" });
+    return;
+  }
   const use = async (name: string, index: number) => {
     const id = `call-${turn}-${index}`, shape = callShape(name, id), first = roundtrip && index === 0;
-    const order = liveForm ? "UPH" : first && /^[UPH]{3}$/u.test(scenario) ? scenario : "PUH";
+    const reportFirst = liveForm || first && (scenario === "id-first" || scenario === "permission-title");
+    const order = reportFirst ? "UPH" : first && /^[UPH]{3}$/u.test(scenario) ? scenario : "PUH";
     const split = first && scenario === "split-order";
-    const late = first && !split && !liveForm && scenario !== "absent", bad = late && scenario === "different";
+    const bad = first && scenario === "different";
+    // Devin sends a permission request with only the ID after the report of the call.
+    const idOnly = first && order.indexOf("U") < order.indexOf("P") || liveForm;
     let request: Promise<unknown> | undefined, answer: ReturnType<typeof call> | undefined;
     for (const [step, event] of [...order].entries()) {
-      if (event === "P" && (roundtrip || liveForm)) request = permission(liveForm ? { toolCallId: id } : late ? { toolCallId: id,
+      if (event === "P" && (roundtrip || liveForm)) request = permission(idOnly ? { toolCallId: id,
         ...(scenario === "permission-title" ? { title: "Tool", kind: "other", status: "pending" } : {}) } : shape, opts);
       if (event === "U") {
         // A bad identity can stop the fake before it reports the list calls.
         process.stdout.cork();
-        if (!split) report("tool_call", late && scenario !== "no-tool-wait" ? { toolCallId: id, status: "pending" } : shape);
-        if (late) report("tool_call_update", bad ? { toolCallId: id, name: "other" } : shape);
-        if (first && !["absent", "no-list", "live-form"].includes(scenario)) for (const list of ["mcp_list_servers", "mcp_list_tools"]) {
-          if (scenario === "one-list" && list === "mcp_list_tools") continue;
-          const shape = { toolCallId: `${id}-${list}`, _meta: { "cognition.ai/inferenceToolName": list },
-            rawInput: bad ? { unexpected: true } : list === "mcp_list_tools" ? { server_name: scenario === "other-server" ? "other" : bridge } : {} };
+        if (!split) report("tool_call", shape);
+        if (bad) report("tool_call_update", { toolCallId: id, name: "other" });
+        if (first && scenario === "list-servers") report("tool_call", { toolCallId: `${id}-servers`, rawInput: {},
+          _meta: { "cognition.ai/inferenceToolName": "mcp_list_servers" } });
+        if (first && !["no-list", "live-form"].includes(scenario)) {
+          const shape = { toolCallId: `${id}-list`, _meta: { "cognition.ai/inferenceToolName": "mcp_list_tools" },
+            rawInput: bad ? { unexpected: true } : { server_name: scenario === "other-server" ? "other" : bridge } };
           const { rawInput, ...identity } = shape;
           if (scenario === "list-late-input") {
             report("tool_call", { ...identity, status: "pending" });
             report("tool_call_update", { ...identity, rawInput });
           } else report("tool_call", shape);
           if (!bad && scenario !== "other-server") for (const status of ["in_progress", "completed"]) statusUpdate(shape, status);
-          if (list === "mcp_list_tools") {
-            if (scenario === "list-permission") void permission(shape, opts);
-            if (scenario === "list-permission-by-id") void permission({ toolCallId: shape.toolCallId }, opts);
-          }
+          if (scenario === "list-permission") void permission(shape, opts);
+          if (scenario === "list-permission-by-id") void permission({ toolCallId: shape.toolCallId }, opts);
         }
         process.stdout.uncork();
       }
@@ -274,7 +278,6 @@ export async function dryDevinTurn(optsIn: {
   if (parallel && scenario === "parallel-stop") { send("Short reply."); await delay(40); return fail(); }
   usage();
   const phrase = scenario === "phrase" ? /CLAUDE-[\w-]+/u.exec(await readFile(join(root, "relay-home", ".claude", "CLAUDE.md"), "utf8"))?.[0] : undefined;
-  if (roundtrip && scenario === "end-permission") void permission({ toolCallId: "open" }, opts);
   const ready = scenario !== "no-ready" && (text.includes("Start each final text reply with LIME-READY") || turn > 1);
   send(`${ready ? "LIME-READY" : "wrong system"} private reply${phrase === undefined ? "" : ` ${phrase}`}`);
   end();

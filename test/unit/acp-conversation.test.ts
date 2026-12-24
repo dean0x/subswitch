@@ -145,58 +145,69 @@ const held = async (h: ReturnType<typeof rig>, before?: (p: Peer) => void) => {
   return { ...start, id: call.id, history: [...start.history, assistant([call])] };
 };
 
-it("TP-137: waits for an opted-in report and admits its later name", async () => {
-  const h = rig({ waitForToolIdentity: true }, { requestTimeoutMs: 5_000, streamIdleTimeoutMs: 5_000 });
+const waitsForInput = {
+  bridgeTool: (call) => call?.rawInput !== undefined ? profile.bridgeTool(call, "") : undefined,
+  partialCalls: {
+    merge: (call, prior) => ({ name: call.name ?? prior?.name, rawInput: call.rawInput ?? prior?.rawInput }),
+    awaitsInput: (call) => typeof call.name === "string" && call.rawInput === undefined,
+  },
+} satisfies Partial<typeof profile>;
+
+it("TP-137: waits for the input of a named report", async () => {
+  const h = rig(waitsForInput, { requestTimeoutMs: 5_000, streamIdleTimeoutMs: 5_000 });
   const { peer: p, reply } = await begin(h);
-  p.update("one", undefined);
+  p.update("one", tool.name);
   assert.ok(p.call().ok);
   h.advance(1_990);
   assert.deepEqual([reply.calls, reply.errors], [[], []]);
-  p.update("one", tool.name, "in_progress", "tool_call_update");
+  p.context.onUpdate({ sessionUpdate: "tool_call_update", toolCallId: "one", rawInput: {}, status: "in_progress" });
   h.advance(10);
   await tick();
   assert.equal(reply.calls.length, 1);
   assert.deepEqual(reply.errors, []);
 });
 
-for (const [label, enabled, status] of [
-  ["no opt-in", false, undefined], ["expired", true, undefined],
-  ["in progress", true, "in_progress"], ["completed", true, "completed"], ["failed", true, "failed"],
-] as const) {
-  it(`TP-137: blocks an unnamed report with ${label}`, async () => {
-    const h = rig({ waitForToolIdentity: enabled }, { requestTimeoutMs: 5_000, streamIdleTimeoutMs: 5_000 });
+it("TP-137: stops the chat at the first report with no name", async () => {
+  const h = rig(waitsForInput);
+  const { peer: p, reply } = await begin(h);
+  p.context.onUpdate({ sessionUpdate: "tool_call", toolCallId: "one", status: "pending" });
+  assert.deepEqual(reply.errors, [["builtin_tool_blocked", undefined]]);
+  assert.ok(p.operations.includes("stop"));
+});
+
+for (const status of ["in_progress", "completed", "failed", undefined] as const) {
+  it(`TP-137: blocks a named call with no input at ${status ?? "the deadline"}`, async () => {
+    const h = rig(waitsForInput, { requestTimeoutMs: 5_000, streamIdleTimeoutMs: 5_000 });
     const { peer: p, reply } = await begin(h);
-    p.update("one", undefined);
-    if (enabled) {
-      h.advance(1_999);
-      assert.deepEqual(reply.errors, []);
-      if (status === undefined) h.advance(1);
-      else p.update("one", undefined, status, "tool_call_update");
-    }
+    p.update("one", tool.name);
+    h.advance(1_999);
+    assert.deepEqual(reply.errors, []);
+    if (status === undefined) h.advance(1);
+    else p.update("one", undefined, status, "tool_call_update");
     assert.deepEqual(reply.errors, [["builtin_tool_blocked", undefined]]);
   });
 }
 
-it("TP-137: treats an invalid name as a report instead of an omission", async () => {
-  const h = rig({ waitForToolIdentity: true });
+it("TP-137: blocks a report with a null name", async () => {
+  const h = rig(waitsForInput);
   const { peer: p, reply } = await begin(h);
   p.context.onUpdate({ sessionUpdate: "tool_call", toolCallId: "one", name: null });
   assert.deepEqual(reply.errors, [["builtin_tool_blocked", undefined]]);
 });
 
-it("TP-137: charges the report limit for a name that has not arrived", async () => {
-  const h = rig({ waitForToolIdentity: true, maxTurnCalls: 1 });
+it("TP-137: charges the report limit for a named call with no input", async () => {
+  const h = rig({ ...waitsForInput, maxTurnCalls: 1 });
   const { peer: p, reply } = await begin(h);
-  p.update("one", undefined);
-  p.update("two", undefined);
+  p.update("one", tool.name);
+  p.update("two", tool.name);
   assert.deepEqual(reply.errors, [["too_many_tool_calls", undefined]]);
 });
 
 for (const exit of ["cancel", "end", "failure"] as const) {
   it(`TP-137: clears the report wait on ${exit}`, async () => {
-    const h = rig({ waitForToolIdentity: true }, { conversationIdleMs: 5_000 });
+    const h = rig(waitsForInput, { conversationIdleMs: 5_000 });
     const { peer: p, reply } = await begin(h);
-    p.update("one", undefined);
+    p.update("one", tool.name);
     if (exit === "failure") p.context.onFailure("process_exited");
     else if (exit === "cancel") reply.abort.abort();
     else { p.end(); await tick(); }
@@ -218,10 +229,10 @@ for (const [label, update, blocked] of [
   ["null status", { status: null }, true], ["unknown status", { status: "other" }, true],
   ["a tool that is not offered", { name: "Other" }, true],
 ] as const) {
-  it(`a cancel before the name arrives records ${blocked ? "a blocked tool" : "a cancel"} after an update with ${label}`, async () => {
-    const h = rig({ waitForToolIdentity: true, reuseAfterCancel: false });
+  it(`a cancel before input arrives records ${blocked ? "a blocked tool" : "a cancel"} after an update with ${label}`, async () => {
+    const h = rig({ ...waitsForInput, reuseAfterCancel: false });
     const { peer: p, reply } = await begin(h);
-    p.update("one", undefined);
+    p.update("one", tool.name);
     reply.abort.abort();
     p.context.onUpdate({ sessionUpdate: "tool_call_update", toolCallId: "one", ...update });
     assert.equal(p.operations.includes("stop"), blocked);
@@ -307,15 +318,15 @@ it("keeps free list calls out of the window and caps them separately", async () 
   assert.deepEqual(h.reports, ["too_many_tool_calls"]);
 });
 
-it("charges a late list identity only to the free call limit", async () => {
-  const h = rig({ waitForToolIdentity: true, maxTurnCalls: 1,
-    freeCalls: { identify: ({ name }) => name === "list" ? name : undefined, max: 1 } });
+it("charges a list report with late input only to the free call limit", async () => {
+  const h = rig({ ...waitsForInput, maxTurnCalls: 1,
+    freeCalls: { identify: ({ name, rawInput }) => name === "list" && rawInput !== undefined ? name : undefined, max: 1 } });
   const { peer: p, reply } = await begin(h);
-  p.update("first", undefined);
-  p.update("first", "list", "completed", "tool_call_update");
-  p.update("second", tool.name);
+  p.update("first", "list");
+  p.context.onUpdate({ sessionUpdate: "tool_call_update", toolCallId: "first", rawInput: {}, status: "completed" });
+  p.context.onUpdate({ sessionUpdate: "tool_call", toolCallId: "second", name: tool.name, rawInput: {} });
   assert.deepEqual(reply.errors, []);
-  p.update("third", "list");
+  p.context.onUpdate({ sessionUpdate: "tool_call", toolCallId: "third", name: "list", rawInput: {} });
   assert.deepEqual(reply.errors, [["too_many_tool_calls", undefined]]);
 });
 

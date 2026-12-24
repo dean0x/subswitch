@@ -201,7 +201,8 @@ const directCall = { toolCallId: "call", _meta: { "cognition.ai/inferenceToolNam
   rawInput: { server_name: "argument", path: "secret-value" } };
 for (const [order, unnamed, form, call] of devinFakeOrders.flatMap(order => [["wrapped", tool], ["direct", directCall]].flatMap(([form, call]) =>
   [[order, false, form, call], [order, true, form, call]] as [typeof order, boolean, string, typeof tool][]))) {
-  it(`TP-94: admits the ${unnamed ? "ID-only" : "named"} ${form} call once in order ${order}`, async t => {
+  const admitted = !unnamed || order.indexOf("U") < order.indexOf("P");
+  it(`TP-94: ${admitted ? "admits" : "refuses"} the ${unnamed ? "ID-only" : "named"} ${form} call in order ${order}`, async t => {
     const f = manager(t);
     assert.ok(f.submit().ok);
     await tick();
@@ -211,8 +212,19 @@ for (const [order, unnamed, form, call] of devinFakeOrders.flatMap(order => [["w
     let answers = 0;
     playDevinFakeOrder(order, { sessionId: created.sessionId, toolCall: call, options: [allowOnce, rejectOnce],
       permissionCall: unnamed ? { toolCallId: call.toolCallId } : call,
-      send: client.send, httpCall: () => assert.ok(context.currentTurn()?.hold({ name: "Read", input: {}, session: {}, requestId: 1,
-        isOpen: () => answers === 0, answer: () => { answers++; return true; } }).ok) });
+      send: client.send, httpCall: () => {
+        if (f.stopped() !== 0) return;
+        assert.ok(context.currentTurn()?.hold({ name: "Read", input: {}, session: {}, requestId: 1,
+          isOpen: () => answers === 0, answer: () => { answers++; return true; } }).ok);
+      } });
+    if (!admitted) {
+      assert.deepEqual(client.answer(), selected("no"));
+      assert.deepEqual(f.failures, ["builtin_tool_blocked"]);
+      assert.equal(f.stopped(), 1);
+      assert.equal(f.uses.length, 0);
+      assert.equal(answers, 0);
+      return;
+    }
     f.closeWindow();
     await tick();
     assert.deepEqual(client.answer(), selected("yes"));
@@ -402,17 +414,16 @@ it("pins the limits, prefixes, and reply policy of the Devin route", () => {
   assert.deepEqual(p.classifyEnd({ stopReason: "refusal" }, { textBytes: 1, calls: 0 }), err("refusal"));
 });
 
-const listCall = (name: string, rawInput: object, toolCallId = "list") => ({
-  toolCallId, rawInput, _meta: { "cognition.ai/inferenceToolName": name },
+const listCall = (name: string, rawInput: object) => ({
+  toolCallId: "list", rawInput, _meta: { "cognition.ai/inferenceToolName": name },
 });
 
-it("TP-8: keeps both bridge list calls out of the tool window", async t => {
+it("TP-8: keeps the tool list out of the tool window", async t => {
   const f = manager(t);
   assert.ok(f.submit().ok);
   await tick();
   const client = f.client();
-  client.send(report(listCall("mcp_list_servers", {}, "servers")),
-    report(listCall("mcp_list_tools", { server_name: bridgeName })), report());
+  client.send(report(listCall("mcp_list_tools", { server_name: bridgeName })), report());
   holdRead(f, {}, 1);
   f.closeWindow();
   await tick();
@@ -426,7 +437,6 @@ it("TP-8: keeps both bridge list calls out of the tool window", async t => {
 for (const [name, rawInput] of [
   ["mcp_list_tools", { server_name: "ssbcdefghijklmnop" }],
   ["mcp_list_tools", { server_name: bridgeName, server: bridgeName }],
-  ["mcp_list_servers", { server_name: bridgeName }],
 ] as const) {
   it(`TP-8: stops on ${name} with input ${JSON.stringify(rawInput)}`, async t => {
     const f = manager(t);
@@ -444,6 +454,7 @@ for (const bad of [
   { ...tool, rawInput: { server_name: bridgeName, tool_name: "bad name" } },
   { ...tool, _meta: { "cognition.ai/inferenceToolName": "mcp_list_tools" } },
   { ...tool, _meta: undefined },
+  listCall("mcp_list_servers", {}),
 ]) {
   it(`TP-8, 9: refuses ${JSON.stringify(bad)} as a report or permission`, async t => {
     for (const permission of [true, false]) {
@@ -578,12 +589,11 @@ it("keeps no argument of a direct call", () => {
 });
 const acceptedCalls = [
   ["mcp_call_tool", { server_name: bridgeName, tool_name: "Read" }, { server_name: bridgeName, tool_name: "Write" }],
-  ["mcp_list_servers", {}, { server_name: bridgeName }],
   ["mcp_list_tools", { server_name: bridgeName }, { server_name: bridgeName, extra: true }],
 ] as const;
 
 for (const [name, rawInput, differentInput] of acceptedCalls) {
-  const other = name === "mcp_list_tools" ? "mcp_list_servers" : "mcp_list_tools";
+  const other = name === "mcp_list_tools" ? "mcp_call_tool" : "mcp_list_tools";
   for (const [label, later, stops] of [
     ["only the name", named(name), false],
     ["the name and a null input", named(name, { rawInput: null }), false],
@@ -729,28 +739,18 @@ for (const [label, call] of [["a client tool", named("mcp_call_tool")], ["a list
   });
 }
 
-for (const [label, later, accepted] of [
-  ["the right input", { rawInput: tool.rawInput }, true],
-  ["an input for another server", { rawInput: { server_name: otherServer, tool_name: "Read" } }, false],
-  ["a list name", named("mcp_list_tools", { rawInput: {} }), false],
-  ["no input in 2 seconds", undefined, false],
-] as const) {
-  for (const [form, call] of [["the name", named("mcp_call_tool")], ["the ID", { toolCallId: "call" }]] as const) {
-    it(`${accepted ? "gives" : "refuses"} a permission with only ${form} if the reported call then gets ${label}`, async t => {
-      const { f, client } = await opened(t);
-      client.send(report(named("mcp_call_tool")));
-      client.permission(call);
-      client.time.tick(1_999);
-      assert.equal(client.answer(), undefined);
-      if (later === undefined) client.time.tick(1);
-      else client.send(update("tool_call_update", { toolCallId: "call", ...later }));
-      await tick();
-      assert.notDeepEqual(client.answer(), undefined);
-      assert.equal(JSON.stringify(client.answer()) === JSON.stringify(selected("yes")), accepted);
-      assert.deepEqual(f.failures, accepted ? [] : ["builtin_tool_blocked"]);
-      assert.deepEqual(f.uses, []);
-    });
-  }
+for (const [form, call] of [["the name", named("mcp_call_tool")], ["the ID", { toolCallId: "call" }]] as const) {
+  it(`refuses a permission with only ${form} at once if the report has no input`, async t => {
+    const { f, client } = await opened(t);
+    client.send(report(named("mcp_call_tool")));
+    assert.deepEqual(f.failures, []);
+    const timers = [...client.time.timers.keys()];
+    client.permission(call);
+    assert.deepEqual(client.answer(), selected("no"));
+    assert.deepEqual([...client.time.timers.keys()], timers);
+    assert.deepEqual(f.failures, ["builtin_tool_blocked"]);
+    assert.equal(f.stopped(), 1);
+  });
 }
 
 it("does not use a permission of an earlier prompt for a call with no report", async t => {
@@ -762,16 +762,13 @@ it("does not use a permission of an earlier prompt for a call with no report", a
   await tick();
   assert.ok(next().ok);
   await tick();
-  const sent = client.sent.length;
   client.permission({ toolCallId: "call" });
-  assert.equal(client.sent.length, sent);
-  client.time.tick(2_000);
   assert.deepEqual(client.answer(), selected("no"));
   assert.deepEqual(f.failures, ["builtin_tool_blocked"]);
 });
 
 for (const [label, before] of [
-  ["no earlier report", []], ["an earlier report of only the ID", [report({ toolCallId: "call" })]],
+  ["no earlier report", []],
   ["an earlier report of only the name", [report(named("mcp_call_tool"))]],
 ] as const) {
   for (const [name, stops] of [["Read", false], ["Write", true]] as const) {
@@ -826,7 +823,7 @@ it("gives at most 256 permissions in one message", async t => {
 });
 
 for (const [label, call] of [
-  ["the bridge call name", tool], ["a list name", listCall("mcp_list_servers", {})],
+  ["the bridge call name", tool], ["a list name", listCall("mcp_list_tools", {})],
 ] as const) {
   it(`stops on a built-in name beside ${label}`, async t => {
     const f = manager(t);
@@ -858,23 +855,14 @@ it("stops on a new call with the ID of a finished call", async t => {
   assert.equal(f.stopped(), 1);
 });
 
-for (const unreadable of [false, true]) {
-  it(`TP-133, 137: stops a permission wait on ${unreadable ? "an unreadable report" : "timeout"}`, async t => {
-    const f = manager(t);
-    assert.ok(f.submit().ok);
-    await tick();
-    const client = f.client();
-    client.permission({ toolCallId: "call" });
-    client.time.tick(1_999);
-    assert.equal(client.answer(), undefined);
-    if (unreadable) client.send(report({ ...tool, rawInput: {} }));
-    else client.time.tick(1);
-    assert.deepEqual(client.answer(), unreadable ? { outcome: { outcome: "cancelled" } } : selected("no"));
-    assert.deepEqual(f.failures, ["builtin_tool_blocked"]);
-    assert.deepEqual(f.uses, []);
-    assert.equal(f.stopped(), 1);
-  });
-}
+it("TP-133: refuses an ID-only request and stops the chat at once", async t => {
+  const { f, client } = await opened(t);
+  client.permission({ toolCallId: "call" });
+  assert.deepEqual(client.answer(), selected("no"));
+  assert.deepEqual(f.failures, ["builtin_tool_blocked"]);
+  assert.deepEqual(f.uses, []);
+  assert.equal(f.stopped(), 1);
+});
 
 it("TP-139: refuses permission before the first prompt and stops the start", async t => {
   const f = manager(t, { post: [{ id: "permission", method: "session/request_permission",

@@ -38,8 +38,7 @@ describe("step 2 starts, stops and accepted reports", { concurrency: 4 }, () => 
       const { args, io, out } = await setup(t);
       assert.equal(await runDevinGate(args, io, scenario), 0);
       const report = JSON.parse(out.at(-1) ?? "{}");
-      assert.equal(report.forms.E.mcp_list_servers.state, "confirmed");
-      assert.equal(report.forms.E.mcp_list_tools.state, "confirmed");
+      assert.equal(report.forms.mcp_list_tools.state, "confirmed");
       assert.deepEqual(report.notPassed, []);
       assert.deepEqual(report.counts, { starts: 5, prompts: 9 });
     });

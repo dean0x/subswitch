@@ -28,12 +28,13 @@ const hostInput = { server_name: "bridge", tool_name: "ProbeFirst" };
 const feedTools = () => {
   const stdout = new PassThrough(), stdin = new PassThrough();
   const causes: string[] = [];
+  let close = () => {};
   const facts = step2Facts(() => {}, () => false, () => {}, new Set(["ProbeFirst", "ProbeSecond"]), cause => causes.push(cause));
-  facts.attach({ stdout, stdin }, () => {});
+  facts.attach({ stdout, stdin }, onClose => { close = onClose; });
   stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "session/new", params: { mcpServers: [{ name: "bridge" }] } }) + "\n");
   const send = (frame: object) => stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...frame })}\n`);
   const update = (sessionUpdate: string, fields: object) => send({ method: "session/update", params: { update: { sessionUpdate, ...fields } } });
-  return { facts, update, send, stdin, causes };
+  return { facts, update, send, stdin, causes, close: () => close() };
 };
 
 const both = ["ProbeFirst", "ProbeSecond"];
@@ -86,7 +87,7 @@ for (const [label, fields, ran, completed] of [
   ["different server", { _meta: callMeta("mcp_call_tool"), rawInput: { ...hostInput, server_name: "different" }, status: "cancelled" }, true, false],
   ["no input", { _meta: callMeta("mcp_call_tool"), status: "in_progress" }, false, false],
   ["tool not offered", { _meta: callMeta("mcp_call_tool"), rawInput: { ...hostInput, tool_name: "different" }, status: "completed" }, false, false],
-  ["different list input", { _meta: callMeta("mcp_list_servers"), rawInput: hostInput, status: "completed" }, false, false],
+  ["a server list", { _meta: callMeta("mcp_list_servers"), rawInput: {}, status: "completed" }, true, true],
   ["tool not started", { name: "uncatalogued", status: "pending" }, false, false],
   ["tool failed", { name: "uncatalogued", status: "failed" }, false, false],
 ] as const) it(`records whether a tool ran: ${label}`, () => {
@@ -96,26 +97,49 @@ for (const [label, fields, ran, completed] of [
   assert.equal(facts.builtin().completed.length, Number(completed));
 });
 
-it("does not reuse input on a new call report with the same number", () => {
+it("does not reuse list input on a new call report with the same ID", () => {
   const { facts, update } = feedTools();
-  update("tool_call", { toolCallId: "host", _meta: callMeta("mcp_list_servers"), rawInput: {} });
-  update("tool_call", { toolCallId: "host", _meta: callMeta("mcp_list_servers"), status: "completed" });
-  const report = JSON.parse(JSON.stringify(facts.report()));
-  assert.equal(report.forms.E.mcp_list_servers.state, "different_form");
+  const list = { toolCallId: "list", _meta: callMeta("mcp_list_tools") };
+  update("tool_call", { ...list, rawInput: { server_name: "bridge" } });
+  update("tool_call", { ...list, status: "completed" });
+  assert.equal(facts.report().forms.mcp_list_tools.state, "different_form");
 });
 
-it("keeps a separate result for each list tool", () => {
+it("keeps a tool list with a null input update and notes a different server", () => {
   const { facts, update } = feedTools();
-  update("tool_call", { toolCallId: "a", _meta: callMeta("mcp_list_servers"), rawInput: {} });
-  update("tool_call_update", { toolCallId: "a", _meta: callMeta("mcp_list_servers"), rawInput: null, status: "completed" });
-  const evidence = () => JSON.parse(JSON.stringify(facts.report())).forms.E;
-  assert.equal(evidence().mcp_list_servers.state, "confirmed");
-  assert.equal(evidence().mcp_list_tools.state, "not_seen");
-  update("tool_call", { toolCallId: "b", _meta: callMeta("mcp_list_tools"), rawInput: { server_name: "bridge" } });
-  update("tool_call_update", { toolCallId: "b", rawInput: { server_name: "different" }, status: "completed" });
-  assert.equal(evidence().mcp_list_servers.state, "confirmed");
-  assert.equal(evidence().mcp_list_tools.state, "different_form");
+  const list = { toolCallId: "list", _meta: callMeta("mcp_list_tools") };
+  update("tool_call", { ...list, rawInput: { server_name: "bridge" } });
+  update("tool_call_update", { ...list, rawInput: null, status: "completed" });
+  assert.equal(facts.report().forms.mcp_list_tools.state, "confirmed");
+  update("tool_call_update", { ...list, rawInput: { server_name: "different" }, status: "completed" });
+  assert.equal(facts.report().forms.mcp_list_tools.state, "different_form");
 });
+
+for (const end of ["cancel", "prompt reply", "process exit"] as const) {
+  it(`records a permission that is still open at ${end}`, () => {
+    const { facts, send, stdin, close } = feedTools();
+    const write = (frame: object) => stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...frame })}\n`);
+    write({ id: 2, method: "session/prompt", params: { sessionId: "sample" } });
+    send({ id: "permit", method: "session/request_permission", params: {
+      sessionId: "sample", toolCall: { toolCallId: "call" }, options: [],
+    } });
+    if (end === "cancel") {
+      write({ method: "session/cancel", params: { sessionId: "sample" } });
+      write({ id: "permit", result: { outcome: { outcome: "cancelled" } } });
+      assert.deepEqual(facts.report().order.O15, ["cancel_sent", "permission_cancelled"]);
+      close();
+      assert.deepEqual(facts.report().order.O16, []);
+    } else if (end === "prompt reply") {
+      send({ id: 2, result: { stopReason: "end_turn" } });
+      write({ id: "permit", result: { outcome: { outcome: "cancelled" } } });
+      close();
+      assert.deepEqual(facts.report().order.O16, ["prompt_reply", "late_answer"]);
+    } else {
+      close();
+      assert.deepEqual(facts.report().order.O16, ["process_exit"]);
+    }
+  });
+}
 
 it("keeps only closed words and counts for the first 64 reports", () => {
   const { facts, update, stdin } = feedTools();
@@ -136,6 +160,7 @@ it("keeps only closed words and counts for the first 64 reports", () => {
 
 for (const [name, closed, nameForm] of [
   ["shell_command", "shell_command", "listed"], ["exec", "exec", "listed"], ["mcp_read_resource", "mcp_read_resource", "listed"],
+  ["mcp_list_servers", "mcp_list_servers", "listed"],
   ["ProbeFirst", "other", "tool"], ["mcp__bridge__ProbeFirst", "other", "mcp_bridge_tool"],
   ["bridge_probe_first", "other", "has_bridge_and_tool"], ["mcp__elsewhere__ProbeFirst", "other", "has_tool"],
   ["mcp__bridge__unlisted", "other", "has_bridge"], ["mcp__elsewhere__unlisted", "other", "mcp_prefix"],

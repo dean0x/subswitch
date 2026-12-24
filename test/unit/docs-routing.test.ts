@@ -188,11 +188,13 @@ it("keeps the agy control matrix explicit about the live check", () => {
     ["A", "B", "C", "D", "E", "F", "G"]);
 });
 
-it("states which parts to keep and when to review Devin step 2 evidence", () => {
+it("states which forms to check and when to review Devin step 2 evidence", () => {
   const guide = readFileSync(new URL("../../e2e/gates/README.md", import.meta.url), "utf8");
   const step2 = guide.split("\n## Devin live check\n")[1]?.split("\n## ", 1)[0] ?? "";
   assert.match(step2, /Prompts 5 to 9 run first\./u);
-  assert.match(step2, /If `permissionAfterName` is more than 0, keep the relay ID lookup and remove only the wait\./u);
+  assert.match(step2, /the forms `mcp_list_tools` and `direct_name` are unconfirmed/u);
+  assert.match(step2, /`permissionAfterName` counts requests that give only a call ID that the gate already knows\./u);
+  assert.match(step2, /`order\.O4` records `unnamed_call` if the first report has no tool name or input\./u);
   assert.match(step2, /If `toolEvidence\.started` or `toolEvidence\.failed` is not empty, a person must read the report and decide before the merge\./u);
 });
 
@@ -245,6 +247,7 @@ it("TP-82 and TP-180 state Devin model checks, late results, and configurable li
     ...DEVIN_FAMILIES.map(({ id }) => `\`${DEVIN_MODEL_QUALIFIER}${id}\``),
     "`subswitch models` does not know which models the account offers.",
     "The refusal fallback model is not known.",
+    "The tool list (`mcp_list_tools`) does not count toward the message's tool call limit.",
     `${defaults.streamIdleTimeoutMs / 60_000} minutes without a Devin update`, DEVIN_ERRORS.result_not_used.text,
   ]);
   for (const [key, value] of Object.entries(defaults)) {
@@ -256,7 +259,8 @@ it("TP-82 and TP-180 state Devin model checks, late results, and configurable li
     "Devin did not try `read`, so that check has no result. The full check (step 2) has not passed."]);
   const blockLimit = "No live run has confirmed the block of `read`, `edit`, `exec` or any other specific built-in tool.";
   assertClaims(devinControls, [blockLimit]);
-  for (const claim of [blockLimit, "No live run tested a block hook that can not run."]) {
+  for (const claim of [blockLimit, "No live run tested a block hook that can not run.",
+    "The config permits only `mcp_list_tools` without a permission request."]) {
     assert.ok(policy.includes(claim), `SECURITY: missing ${claim}`);
   }
 });

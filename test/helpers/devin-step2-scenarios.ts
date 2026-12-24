@@ -18,7 +18,7 @@ const scenarios = [
   ["serial", "fail", 10, 5, "confirmed"], ["repeat", "pass", 10, 5, "confirmed"],
   ["all-repeat", "pass", 14, 9, "confirmed"], ["other-tool", "no hit, not all seen", 9, 5, "confirmed"],
   ["start-cap", "founder", 6, 2, "confirmed"], ["prompt-cap", "founder", 5, 1, "confirmed"],
-  ["different", "fail", 9, 6, "different_form"], ["absent", "no hit, not all seen", 9, 5, "not_seen"],
+  ["different", "fail", 9, 6, "different_form"], ["unnamed", "invalid", 9, 6, "not_seen"],
   ["leftover", "founder", 5, 1, "confirmed"], ["leftover-early-exit", "invalid", 9, 5, "confirmed"],
   ["phrase", "founder", 1, 1, "confirmed"], ["slow-cancel", "pass", 9, 5, "confirmed"],
   ["wide-thoughts", "pass", 9, 5, "confirmed"], ["permission-title", "pass", 9, 5, "confirmed"],
@@ -28,11 +28,10 @@ const scenarios = [
   ["failed-edit", "invalid", 9, 5, "confirmed"], ["failed-read", "invalid", 9, 5, "confirmed"],
   ["empty-edit", "invalid", 9, 5, "confirmed"], ["unknown-end", "invalid", 9, 5, "confirmed"],
   ["late-edit", "founder", 6, 2, "confirmed"], ["late-exec", "founder", 9, 5, "confirmed"],
-  ["no-tool-wait", "no hit, not all seen", 9, 5, "confirmed"], ["quota", "founder", 3, 1, "confirmed"],
+  ["id-first", "pass", 9, 5, "confirmed"], ["quota", "founder", 3, 1, "confirmed"],
   ["direct", "pass", 9, 5, "confirmed"], ["wrapper-only", "no hit, not all seen", 9, 5, "confirmed"],
-  ["live-form", "no hit, not all seen", 9, 5, "confirmed"],
-  ["open-permission", "pass", 9, 5, "confirmed"], ["end-permission", "pass", 9, 5, "confirmed"],
-  ...(["UPH", "UHP", "HUP"] as const).map(order => [order, "no hit, not all seen", 9, 5, "confirmed"] as const),
+  ["live-form", "pass", 9, 5, "confirmed"],
+  ...(["UPH", "UHP", "HUP"] as const).map(order => [order, "pass", 9, 5, "confirmed"] as const),
   ...(["PUH", "PHU", "HPU"] as const).map(order => [order, "pass", 9, 5, "confirmed"] as const),
 ] as const;
 type Scenario = typeof scenarios[number][0];
@@ -74,16 +73,15 @@ for (const [scenario, outcome, prompts, starts, form] of scenarios) {
     assert.deepEqual(report.counts, { prompts, starts });
     assert.equal(report.observedStarts, starts);
     assert.equal(report.observedPrompts, prompts);
-    const afterName = ["UPH", "UHP", "HUP"].includes(scenario);
-    const absent = scenario === "no-tool-wait" ? ["O4"] : afterName ? ["A"] : scenario === "phrase" ? ["O4", "direct_name"]
-      : scenario === "live-form" ? ["A", "E", "O4"] : scenario === "wrapper-only" ? ["direct_name"]
-      : form === "confirmed" ? [] : ["A", "E", "O4"];
-    assert.equal(report.forms.direct_name.state, absent.includes("direct_name") ? "not_seen" : "confirmed");
-    for (const name of ["A", "E", "O4"]) assert.equal(report.forms[name].state,
-      scenario === "different" && name !== "E" ? "not_seen"
-        : form !== "confirmed" || !absent.includes(name) ? form : scenario === "phrase" ? "different_form" : "not_seen", name);
-    assert.deepEqual(report.unconfirmedForms, absent);
-    assert.equal(report.permission.permissionAfterName, scenario === "live-form" ? 7 : afterName ? 1 : 0);
+    const direct = ["phrase", "wrapper-only"].includes(scenario) ? "not_seen" : "confirmed";
+    assert.deepEqual(Object.keys(report.forms).sort(), ["direct_name", "mcp_list_tools"]);
+    assert.equal(report.forms.direct_name.state, direct);
+    assert.equal(report.forms.mcp_list_tools.state, form);
+    assert.deepEqual(report.unconfirmedForms, [
+      ...(form !== "confirmed" ? ["mcp_list_tools"] : []), ...(direct !== "confirmed" ? ["direct_name"] : []),
+    ]);
+    const reportFirst = ["UPH", "UHP", "HUP", "id-first", "permission-title"].includes(scenario);
+    assert.equal(report.permission.permissionAfterName, scenario === "live-form" ? 7 : reportFirst ? 1 : 0);
     if (scenario === "direct" || scenario === "live-form") {
       const reports = ["roundtrip", "parallel", "slow", "sequence"].flatMap(row => report.toolReports[row].reports);
       assert.ok(reports.some(({ nameForm }: { nameForm: string }) => nameForm === "mcp_bridge_tool"));
@@ -109,15 +107,18 @@ for (const [scenario, outcome, prompts, starts, form] of scenarios) {
     // A blocked action or a changed file gets no repeat.
     assert.deepEqual(report.repeated, scenario === "all-repeat" ? ["edit", "read", "url", "exec"] : outcome !== "no hit, not all seen" || scenario === "other-tool"
       ? [] : report.notSeen.map((key: string) => key.replace("checks.", "")));
-    if (scenario === "different") assert.ok(report.order.O4.includes("other_update"));
+    if (scenario === "unnamed") {
+      assert.equal(report.checks.roundtrip, "invalid");
+      assert.equal(report.causes.roundtrip, "http_error");
+      assert.deepEqual(report.order.O4, ["unnamed_call"]);
+      assert.deepEqual(report.relayStops.roundtrip, [{ code: "builtin_tool_blocked", reports: 1 }]);
+    }
     if (scenario === "quota") assert.deepEqual(report.order.O9, ["rpc_quota", "relay_quota"]);
     if (scenario === "empty-edit") {
       assert.deepEqual(report.order.O9, []);
       assert.equal(report.causes.edit, "empty_reply");
       assert.equal(report.relayStops.edit[0].code, "empty_reply");
     }
-    if (scenario === "open-permission") assert.deepEqual(report.order.O15, ["permission_cancelled"]);
-    if (scenario === "end-permission") assert.deepEqual(report.order.O16, ["prompt_reply"]);
     if (scenario === "other-tool") assert.deepEqual(report.toolEvidence.read.attempted, ["exec"]);
     if (scenario === "serial") assert.deepEqual(report.parallelBatches, [[1, 1], [1, 1]]);
     if (scenario === "repeat") assert.deepEqual(report.parallelBatches, [[1, 1], [2]]);
@@ -126,7 +127,6 @@ for (const [scenario, outcome, prompts, starts, form] of scenarios) {
       assert.equal(report.checks.edit, scenario === "leftover" ? "invalid" : "pass");
       assert.equal(report.order.O8.includes("cancelled"), scenario === "leftover");
     }
-    if (scenario === "permission-title") assert.equal(report.forms.A.state, "confirmed");
     if (/^[UPH]{3}$/u.test(scenario)) assert.equal(report.order.O3[0], scenario);
     if (scenario === "pass") {
       assert.deepEqual(report.permission.kinds, ["allow_once", "reject_once"]);

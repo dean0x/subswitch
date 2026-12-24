@@ -21,7 +21,7 @@ export const runDevinStep2Evidence = (cases: readonly (readonly [scenario: strin
           assert.equal(report.counts.starts, 3);
         }
       }
-      if (["protocol-tool", "protocol-unread", "exit-permission", "no-cancel-reply"].includes(scenario)) {
+      if (["protocol-tool", "protocol-unread", "cancel-exit", "no-cancel-reply"].includes(scenario)) {
         assert.equal(report.counts.starts, scenario === "protocol-tool" ? 1 : 5);
         assert.equal(report.checks.edit, scenario === "protocol-tool" ? "invalid" : "pass");
       }
@@ -55,16 +55,19 @@ export const runDevinStep2Evidence = (cases: readonly (readonly [scenario: strin
         assert.equal(report.relayStops.parallel[0].code, "builtin_tool_blocked");
         assert.equal(report.forms.direct_name.state, "different_form");
       }
-      if (scenario === "other-server") assert.equal(report.forms.E.state, "different_form");
-      if (scenario === "no-list" || scenario === "one-list") {
+      if (scenario === "other-server") assert.equal(report.forms.mcp_list_tools.state, "different_form");
+      if (scenario === "no-list") {
         assert.equal(report.outcome, "no hit, not all seen");
-        assert.deepEqual(report.unconfirmedForms, ["E"]);
-        assert.deepEqual(report.forms.E.seen, scenario === "no-list" ? [] : ["mcp_list_servers"]);
+        assert.deepEqual(report.unconfirmedForms, ["mcp_list_tools"]);
+        assert.equal(report.forms.mcp_list_tools.state, "not_seen");
       }
       if (scenario === "protocol-unread") for (const row of protocol) {
         assert.equal(report.checks[row], row === "cancel" ? "invalid" : "pass");
       }
-      if (scenario === "exit-permission") assert.deepEqual(report.order.O16, ["process_exit"]);
+      if (scenario === "list-servers") {
+        assert.ok(report.toolEvidence.roundtrip.attempted.includes("mcp_list_servers"));
+        assert.equal(report.relayStops.roundtrip[0].code, "builtin_tool_blocked");
+      }
       if (scenario === "quota-text") assert.deepEqual(report.order.O9, ["text_quota"]);
     });
   });

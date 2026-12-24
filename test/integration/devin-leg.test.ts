@@ -296,10 +296,9 @@ for (const [phase, file] of [["prompt", "config.json"], ["answer", "mcp_config.j
   });
 }
 
-it("TP-31 TP-137: a later valid identity reaches the bridge; an unlisted tool does not", async t => {
+it("TP-31 TP-137: stops on a report with no name or an unlisted tool", async t => {
   const f = await fixture(t, "unnamed");
-  const round = await firstCall(f);
-  assert.equal(round.ids.length, 1);
+  await row(await f.post(), "builtin_tool_blocked");
   const other = await fixture(t, "unlisted");
   await row(await other.post(), "builtin_tool_blocked");
   const invalid = await fixture(t, "http-invalid");

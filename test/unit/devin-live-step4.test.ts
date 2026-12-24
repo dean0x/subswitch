@@ -45,6 +45,8 @@ describe("step 4 simulated CLI", { concurrency: 2 }, () => {
         ["1 call", "1 update", "1 update", "1 update", "2 call", "3 call", "2 permission", "3 permission",
           "2 update", "2 update", "2 update", "3 update", "3 update", "3 update"]);
       assert.deepEqual(report.order.O3, ["UPH", "UPH"]);
+      assert.equal(report.permission.permissionAfterName, 2);
+      assert.equal(report.forms.mcp_list_tools.state, "confirmed");
     }
     assert.equal(report.step, 4);
     assert.match((await readdir(root))[0] ?? "", /^devin-step4-dry-run-/u);

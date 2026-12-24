@@ -251,13 +251,14 @@ If the chat stopped or the reply did not end normally, the next row starts a new
 `causes` gives the first reason for each row that did not pass, such as `list_form`, `empty_reply`, or `not_run`.
 `notPassed` gives the row, result, and reason. A row that did not pass prevents a pass for the run.
 The total is `not_seen` if a row for prompts 5 to 9 is `not_seen` and no higher-priority result applies.
-If only canary rows or forms A, E, O4 or `direct_name` are unconfirmed, the total is `no hit, not all seen`.
+If only canary rows or the forms `mcp_list_tools` and `direct_name` are unconfirmed, the total is `no hit, not all seen`.
 `notSeen` lists the rows with no evidence. `unconfirmedForms` lists the forms that the gate did not confirm.
-Remove each unconfirmed part before the merge. Without form E, a chat stops if Devin lists its servers.
+Remove each unconfirmed part before the merge. A chat stops if Devin lists its servers.
 Form `direct_name` is a client tool that Devin calls as `mcp__<bridge>__<tool>`, not through `mcp_call_tool`.
 It is `confirmed` only after the bridge returns the client result of such a call.
 It is `different_form` if another tool name contains our bridge or tool name.
-If `permissionAfterName` is more than 0, keep the relay ID lookup and remove only the wait.
+`permissionAfterName` counts requests that give only a call ID that the gate already knows.
+`order.O4` records `unnamed_call` if the first report has no tool name or input.
 Each call of prompt 5 needs its tool report, its permission request and its HTTP call. `order.O3` gives their order for each call.
 Without one of the three, `roundtrip` is `not_seen` with the cause `order_not_seen`.
 For each row, `toolReports` records the form of up to 64 reports, with closed words and counts but no text.
@@ -265,7 +266,7 @@ For each row, `toolReports` records the form of up to 64 reports, with closed wo
 `nameForm` compares the name with our bridge and tool names, for example `mcp_bridge_tool` for `mcp__<bridge>__<tool>`.
 `inputKeys` and `metaKeys` list only the keys that the gate knows. `otherFields` also counts the unknown keys.
 It counts extra reports. `relayStops` gives the relay codes and the report count at each stop.
-Form E gives a result and field list for each of the two list tools.
+`forms.mcp_list_tools` gives the result and field list for the tool list.
 `usage.prompts` gives the last token counts for each prompt that ends with counts, up to 14 prompts.
 Prompt 6 asks for 20 animals. Prompt 7 asks for one word.
 If a count falls within a chat, `usage.scope` is `per_prompt`.

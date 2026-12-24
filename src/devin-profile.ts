@@ -12,8 +12,8 @@ import { err, ok } from "./result.js";
 
 export type DevinProfileError = ReturnType<typeof devinPeerError>["code"] | "refusal";
 type Policy = AcpConversationPolicy<undefined, keyof typeof DEVIN_ERRORS>;
-const wrapperName = "mcp_call_tool", listServers = "mcp_list_servers", listTools = "mcp_list_tools";
-const acceptedNames: ReadonlySet<unknown> = new Set([wrapperName, listServers, listTools]);
+const wrapperName = "mcp_call_tool", listTools = "mcp_list_tools";
+const acceptedNames: ReadonlySet<unknown> = new Set([wrapperName, listTools]);
 const nameKey = "cognition.ai/inferenceToolName";
 const inferenceName = (call: ObjectValue | undefined): unknown => ownValue(object(call?._meta), nameKey);
 // Devin can also name a client tool directly, as mcp__<bridge>__<tool>. The later checks accept only an offered tool.
@@ -78,14 +78,12 @@ const admitPermission: Policy["admitPermission"] = ({ tool, callId, tools, windo
 
 const freeCall = (call: ObjectValue, bridge: string): string | undefined => {
   const name = inferenceName(call);
-  if (name !== listServers && name !== listTools) return undefined;
-  if (call.name !== undefined && call.name !== name) return undefined;
+  if (name !== listTools || call.name !== undefined && call.name !== name) return undefined;
   const input = object(call.rawInput);
   if (input === undefined) return undefined;
   const fields = Object.keys(input).length;
   // With no server name, the list has only the bridge, because Devin has no other server.
-  if (fields === 0) return name;
-  return name === listTools && fields === 1 && ownValue(input, "server_name") === bridge ? name : undefined;
+  return fields === 0 || fields === 1 && ownValue(input, "server_name") === bridge ? name : undefined;
 };
 
 const modelMatches = (wanted: string, current: string): boolean => {
@@ -136,7 +134,6 @@ const client = {
   selectModel: false,
   bridgeTool,
   admitPermission: (tool, id, tools) => admits(tool, id, tools()),
-  pendingIdentity: call => !hasToolIdentity(call),
   partialCalls,
   maxTurnBytes: 256 * 1024 * 1024,
   neverSelect: new Set(["switch_bypass"]),
@@ -192,7 +189,6 @@ const conversation = {
   resolveModel: model => model,
   bridgeTool,
   hasToolIdentity,
-  waitForToolIdentity: true,
   partialCalls,
 } satisfies Policy;
 

@@ -12,7 +12,10 @@ export const sample: AcpProfile<"sample_error"> = {
   selectModel: false,
   bridgeTool: (call, bridge) => call?.server === bridge && typeof call.name === "string" ? call.name : undefined,
   admitPermission: (tool, _id, tools) => tools()?.has(tool) === true,
-  pendingIdentity: (call) => typeof call.name !== "string",
+  partialCalls: {
+    merge: (call, prior) => ({ name: call.name ?? prior?.name, server: call.server ?? prior?.server }),
+    awaitsInput: () => false,
+  },
   maxTurnBytes: 8 * 1024 * 1024,
   neverSelect: new Set(["skip"]),
   pickAllow: (candidates) => candidates.length === 1 ? candidates[0] : undefined,

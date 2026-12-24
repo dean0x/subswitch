@@ -303,7 +303,7 @@ No live run has confirmed the block of `read`, `edit`, `exec` or any other speci
 The relay sends no prompt until Devin shows that it ran the start hook of this config.
 This proof does not show that Devin blocks each built-in tool.
 The config sets `fail_closed` for the block hook. CLI 3000.18.2 kept this key in one live run. No live run tested a block hook that can not run.
-The config permits only the two host list tools without a permission request.
+The config permits only `mcp_list_tools` without a permission request.
 The relay grants one-time permission only for a verified tool from the current request. It refuses client file and terminal requests.
 
 The private config sets `permission_mode` to `normal`. CLI 3000.18.2 reported `accept-edits` in the start checks.

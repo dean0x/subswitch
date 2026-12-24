@@ -1458,7 +1458,7 @@ The refusal fallback model is not known.
 All tool results of one reply must come back in about 150 s in total. This time includes each permission prompt. Subagents and long builds often take longer.
 One message can run for at most 30 minutes and at most 256 tool calls. Then the Devin conversation ends.
 These two times are defaults. The hold timer applies to each pending call. The relay does not sum waits across successive tool results.
-The two host list tools do not count toward the message's tool call limit.
+The tool list (`mcp_list_tools`) does not count toward the message's tool call limit.
 By default, 15 minutes without a Devin update ends an active turn. This timer pauses while Claude Code runs tools.
 The route refuses images, documents, stop sequences and forced tool choices.
 A picture or document gives HTTP 400, also in a tool result or an earlier message of the same chat. Nothing goes to Devin.

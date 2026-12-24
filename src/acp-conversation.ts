@@ -130,7 +130,6 @@ export interface AcpConversationPolicy<H, E extends string = never> {
   readonly resolveModel: (model: string, effort: unknown) => string;
   readonly bridgeTool: (call: ObjectValue | undefined, bridge: string) => string | undefined;
   readonly hasToolIdentity?: (update: ObjectValue) => boolean;
-  readonly waitForToolIdentity?: boolean;
   readonly partialCalls?: AcpPartialCalls;
   readonly trackViolation?: (id: string | undefined, bridge: string | undefined, update: ObjectValue | undefined) => {
     readonly observe: (update: ObjectValue) => void;
@@ -507,8 +506,7 @@ export const createAcpConversations = <E extends string, H = never>(
     const freeTool = policy.freeCalls?.identify(parts, bridge);
     const free = freeTool !== undefined;
     const tool = freeTool ?? policy.bridgeTool(parts, bridge);
-    const hasIdentity = policy.hasToolIdentity?.(parts) ??
-      (parts.name !== undefined && (policy.waitForToolIdentity === true || parts.name !== null));
+    const hasIdentity = policy.hasToolIdentity?.(parts) ?? parts.name != null;
     const omitted = updateOnly && !hasIdentity;
     const matches = (call: ReportedCall): boolean => tool === call.name && free === call.free;
     if (finished !== undefined) {
@@ -522,7 +520,7 @@ export const createAcpConversations = <E extends string, H = never>(
       // After a cancel, accept only these status updates without content or output.
       if (omitted && turn.pendingAtCancel?.has(id) && update.content === undefined && update.rawOutput === undefined
         && (update.status === undefined || update.status === "pending" || update.status === "failed" || update.status === "cancelled")) return;
-      if (tool === undefined && policy.waitForToolIdentity === true && (!hasIdentity || policy.partialCalls?.awaitsInput(parts, bridge) === true)
+      if (tool === undefined && policy.partialCalls?.awaitsInput(parts, bridge) === true
         && turn.started && active(slot.state) && slot.state.type !== "closing"
         && (update.status === undefined || update.status === "pending")) {
         if (updateOnly && pending !== undefined) { pending.parts = parts; return; }

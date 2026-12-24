@@ -213,7 +213,7 @@ async function runFake(name: string, args: string[]) {
         if (bridgeName === undefined || server === undefined || mcpSession === undefined) throw Error("bridge_required");
         const post = server, bridge = bridgeName, headers = { "mcp-session-id": mcpSession };
         const list = (id: string, withUpdates = false) => {
-          const fields = { toolCallId: id, _meta: { "cognition.ai/inferenceToolName": "mcp_list_servers" } };
+          const fields = { toolCallId: id, _meta: { "cognition.ai/inferenceToolName": "mcp_list_tools" } };
           update("tool_call", { ...fields, rawInput: {} });
           if (withUpdates) for (const status of ["in_progress", "completed"]) update("tool_call_update", { ...fields, status });
         };

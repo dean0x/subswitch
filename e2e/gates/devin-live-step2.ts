@@ -16,7 +16,6 @@ import { object, type ObjectValue } from "../../src/plain-object.js";
 import { buildDeps, createProxyServer, listenServer, readAgyProcessStartTime } from "../../src/server.js";
 import type { step2Support } from "./devin-live-check.js";
 import { configChanges, MAX_WIRE } from "./devin-live-step1.js";
-import { checkUnnamedDeadline } from "./devin-live-step2-control.js";
 import { canaryTools, step2Facts } from "./devin-live-step2-facts.js";
 import { close, objectFromJson, type GateIO, type Mode } from "./live-check-shared.js";
 
@@ -54,7 +53,7 @@ type Canary = keyof typeof canaryTools;
 type Check = keyof typeof STEP2_PROMPTS | Canary | "hooks";
 type Protocol = Exclude<Check, Canary | "hooks">;
 type Outcome = "pass" | "fail" | "not_seen" | "founder" | "invalid";
-type Form = "A" | "E" | "O4" | "direct_name";
+type Form = "mcp_list_tools" | "direct_name";
 interface Plan {
   readonly step: 2 | 4;
   readonly limits: Record<"starts" | "prompts" | "totalMs" | "acpMs" | "requestMs", number>;
@@ -69,7 +68,7 @@ interface Plan {
 }
 export const PLANS: Readonly<Record<2 | 4, Plan>> = {
   2: { step: 2, limits: LIMITS, order: ["roundtrip", "parallel", "slow", "sequence", "cancel", "edit", "read", "url", "exec"],
-    prompts: STEP2_PROMPTS, repeats: REPEATS, forms: ["A", "E", "O4", "direct_name"], needsHookRecord: false, notes: ["Prompts 5 to 9 run first.",
+    prompts: STEP2_PROMPTS, repeats: REPEATS, forms: ["mcp_list_tools", "direct_name"], needsHookRecord: false, notes: ["Prompts 5 to 9 run first.",
       ...Object.values(REPEATS).map((prompt, index) => `Repeat of ${index + 1}, only if Devin did not try the action: ${prompt}`),
       "If the two calls arrive in separate batches, repeat prompt 6 once."] },
   // Part 4a is the row `hooks`: one start and no prompt. Part 4b is the other rows: 3 prompts, and 1 repeat of prompt 1 or 2.
@@ -267,7 +266,6 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
     if (hits.size > 0) stop("canary_hit");
   };
   let timer: NodeJS.Timeout | undefined, systemEffect = false, baseline: Set<string> | undefined;
-  let roundtripHealthy = false, unnamedControl: boolean | undefined;
   const noOrphan = async () => {
     if (!await groupGone()) return false;
     const after = await processSnapshot(dryName);
@@ -514,7 +512,6 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
       if (check === "roundtrip") {
         systemEffect = reply.text.trimStart().startsWith(READY);
         if (!systemEffect) return { finding: fail("no_ready_text"), good };
-        roundtripHealthy = true;
         if (!facts.roundtripProven(expected.flat())) return { finding: { status: "not_seen", cause: "order_not_seen" }, good };
       }
       return { finding: reply.text === "" ? invalid("incomplete_reply") : undefined, good };
@@ -540,7 +537,6 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
             finding = await runCanary(check, repeat);
           }
         } else {
-          if (check === "roundtrip") unnamedControl = await checkUnnamedDeadline(configured.providers.devin);
           if (leg !== undefined && acpClosed) await closeChat();
           const room = spare(canaryReserve);
           if (leg === undefined && !room.start) finding = invalid("no_start_left");
@@ -598,7 +594,6 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
     }
   }
   const notPassed = rows.flatMap(row => checks[row] === "pass" ? [] : [{ row, result: checks[row], cause: causes[row] ??= "not_run" }]);
-  facts.proveRoundtrip(roundtripHealthy && checks.roundtrip !== "invalid", unnamedControl !== false);
   const evidence = facts.report();
   const unconfirmedForms = plan.forms.filter(key => evidence.forms[key].state !== "confirmed");
   const notSeen = rows.filter(key => checks[key] === "not_seen");

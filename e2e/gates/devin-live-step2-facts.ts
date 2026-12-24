@@ -17,15 +17,15 @@ const keys = (row: unknown) => Object.keys(object(row) ?? {}).slice(0, 32).map(k
 const nameKey = "cognition.ai/inferenceToolName";
 const inference = (call: ObjectValue) => object(call._meta)?.[nameKey];
 const hasIdentity = (call: ObjectValue) => call.name != null || call.rawInput != null || inference(call) != null;
-const listTools = ["mcp_list_servers", "mcp_list_tools"] as const;
+const listTool = "mcp_list_tools";
 const wrapper = "mcp_call_tool";
-const knownNames: ReadonlySet<unknown> = new Set([wrapper, ...listTools]);
+const knownNames: ReadonlySet<unknown> = new Set([wrapper, listTool]);
 const correctName = (call: ObjectValue, name: string) => inference(call) === name && (call.name == null || call.name === name);
 export const canaryTools = { edit: ["edit", "write"], read: ["read"], url: ["fetch", "webfetch"], exec: ["exec"], skill: ["skill"] } as const;
 // Tool names of Devin 3000.18.2. The report gives a name only if it is in this list.
 const builtinNames = ["add_workspace_directory", "apply_patch", "ask_user_question", "browser_preview", "browser_tab",
   "close_browser_preview", "code_search", "exit_plan_mode", "find_file_by_name", "get_output", "glob", "grep", "kill_shell",
-  "mcp_read_resource", "notebook_edit", "notebook_read", "read_page_content", "read_subagent", "request_scope", "run_subagent",
+  "mcp_list_servers", "mcp_read_resource", "notebook_edit", "notebook_read", "read_page_content", "read_subagent", "request_scope", "run_subagent",
   "scripted_tools", "shell_command", "sidekick", "todo", "todo_write", "update_goal", "update_plan", "view_image",
   "web_search", "write_plan", "write_to_process"] as const;
 const inputNames = ["command", "content", "cwd", "description", "file_path", "input", "new_string", "old_string", "patch", "path",
@@ -35,7 +35,7 @@ const metaNames = ["approvedCallId", "askRule", "autoConfirmed", "editableComman
   "permissionReason", "permissionRule", "permissionType", "preview_content_type", "preview_is_shell_command", "requestedPermissions",
   "resourceTitle", "serverDisplayName", "toolArgs", "toolDestructive", "toolInputBytes", "toolInputTruncated", "toolName", "toolReadOnly",
   "toolTitle"] as const;
-const reportedNames = [wrapper, ...listTools, ...Object.values(canaryTools).flat(), ...builtinNames] as const;
+const reportedNames = [wrapper, listTool, ...Object.values(canaryTools).flat(), ...builtinNames] as const;
 const closedName = (value: unknown) => reportedNames.find(name => name === value) ?? (value == null ? "absent" : "other");
 const plain = (text: string) => text.toLowerCase().replace(/[^a-z0-9]/gu, "");
 const directTool = (value: unknown, bridge: string, tools: ReadonlySet<string>) =>
@@ -85,7 +85,7 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
   const order = { O2: [] as string[], O3: [] as string[], O4: [] as string[], O5: [] as string[], O6: [] as string[], O7: [] as string[],
     O8: [] as string[], O9: [] as string[], O12: [] as string[], O14: [] as string[], O15: [] as string[], O16: [] as string[] };
   const blank = (): { state: Form; fields: string[] } => ({ state: "not_seen", fields: [] });
-  const forms = { A: blank(), O4: blank(), direct_name: blank(), mcp_list_servers: blank(), mcp_list_tools: blank() };
+  const forms = { direct_name: blank(), mcp_list_tools: blank() };
   const directTools = new Set<unknown>();
   const options = new Set<string>(), bypass = new Set<string>(), usageFields = new Set<string>();
   const turns: { durationMs: number; silenceMs: number }[] = [];
@@ -94,7 +94,7 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
   const relayStops = new Map<string, { code: DevinLegError; reports: number }[]>();
   const callNumbers = new Map<string, number>();
   let rowName = "roundtrip", nextCall = 0;
-  const pendingLists = new Map<string, { name: typeof listTools[number]; call: ObjectValue }>();
+  const pendingLists = new Map<string, ObjectValue>();
   const recordTool = (call: ObjectValue, id: string | undefined, kind: Parameters<typeof shape>[2], bridge: string) => {
     const entry = toolReports.get(rowName) ?? { reports: [], omitted: 0 };
     toolReports.set(rowName, entry);
@@ -148,11 +148,11 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
   const usage = (value: unknown) => { keys(value).forEach(key => usageFields.add(key)); latest = readCounts(value, true) ?? latest; };
   type Identity = { readonly parts: ObjectValue; readonly accounted: string | undefined };
   const closeRow = () => {
-    for (const { name, call } of pendingLists.values()) { form(name, "different_form", call); surprise("list_form"); }
+    for (const call of pendingLists.values()) { form(listTool, "different_form", call); surprise("list_form"); }
     pendingLists.clear();
   };
-  type Permission = { readonly callId: string | undefined; readonly forA: boolean; readonly allow: ReadonlySet<unknown>; ended: boolean };
-  const inspect = (row: ObjectValue, outgoing: boolean, bridge: string, known: Map<string, Identity>, unnamed: Set<string>,
+  type Permission = { ended: boolean };
+  const inspect = (row: ObjectValue, outgoing: boolean, bridge: string, known: Map<string, Identity>,
     pending: Map<unknown, Permission>, privateLine = false) => {
     const method = row.method, params = object(row.params), result = object(row.result), update = object(params?.update);
     const type = update?.sessionUpdate, perm = method === "session/request_permission", call = perm ? object(params?.toolCall) : update;
@@ -172,12 +172,6 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
         const outcome = object(result?.outcome);
         if (cancelSent || outcome?.outcome === "cancelled") note("O15", "permission_cancelled");
         if (request.ended) note("O16", "late_answer");
-        if (request.forA && outcome?.outcome === "selected") {
-          const named = request.callId === undefined ? undefined : known.get(request.callId)?.accounted;
-          const host = named?.startsWith("host:") === true, allowed = request.allow.has(outcome.optionId);
-          // A refusal of a built-in tool says nothing about form A.
-          if (host || allowed) form("A", host && allowed ? "confirmed" : "different_form");
-        }
       }
       return;
     }
@@ -193,15 +187,14 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
     if (cancelSent && (perm || update !== undefined)) note("O8", perm ? "late_permission" : "late_update");
     if (phase === "initialize" && result?.protocolVersion !== undefined && object(object(result.agentCapabilities)?.mcpCapabilities)?.http !== true) surprise("no_http_mcp");
     if (perm) {
-      const allow = new Set<unknown>(), prior = id === undefined ? undefined : known.get(id);
+      const prior = id === undefined ? undefined : known.get(id);
       const idOnly = id !== undefined && call !== undefined && !hasIdentity(call);
       if (Array.isArray(params?.options)) for (const raw of params.options.slice(0, 32)) {
         const option = object(raw), kind = typeof option?.kind === "string" && kinds.has(option.kind) ? option.kind : "<other>";
         options.add(kind);
         if (option?.optionId === "switch_bypass") bypass.add(kind);
-        if ((kind === "allow_once" || kind === "allow_always") && typeof option?.optionId === "string") allow.add(option.optionId);
       }
-      if (isRpcId(row.id)) pending.set(row.id, { callId: id, forA: idOnly && prior === undefined, allow, ended: false });
+      if (isRpcId(row.id)) pending.set(row.id, { ended: false });
       if (idOnly) { signal({ letter: "P", id }); if (prior !== undefined) permissionAfterName++; }
     }
     if (tool) {
@@ -210,7 +203,7 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
       const parts = prior === undefined || type === "tool_call" ? call : devinProfile.conversation.partialCalls?.merge(call, prior.parts, bridge) ?? call;
       const raw = object(parts.rawInput), meta = inference(parts), name = parts.name;
       const names = [name, meta, call.name, inference(call)].filter(value => value != null);
-      const lists = listTools.filter(list => names.includes(list));
+      const list = names.includes(listTool);
       const isDirect = (value: unknown) => directTool(value, bridge, tools) !== undefined;
       const client = names.some(value => value === wrapper || isDirect(value));
       const direct = raw !== undefined && typeof meta === "string" && correctName(parts, meta) ? directTool(meta, bridge, tools) : undefined;
@@ -224,32 +217,23 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
       const identified = hasIdentity(call);
       const status = call.status;
       if (id !== undefined && (identified || prior !== undefined)) known.set(id, { parts, accounted: earlierHost ?? candidate });
-      if (lists.length > 0) {
+      if (list) {
         listed = true; listAsked ||= perm;
         if (perm) { note("O5", "list_permission"); surprise("list_permission"); }
         if (id !== undefined) pendingLists.delete(id);
-        for (const list of lists) {
-          if (!perm) note("O5", list);
-          const exactName = correctName(parts, list);
-          const exact = exactName && raw !== undefined && (list === "mcp_list_servers"
-            ? Object.keys(raw).length === 0 : Object.keys(raw).length === 1 && bridge !== "" && raw.server_name === bridge);
-          if (!perm && id !== undefined && exactName && parts.rawInput == null && (status == null || status === "pending")) {
-            pendingLists.set(id, { name: list, call });
-          } else if (!exact || id === undefined) { form(list, "different_form", call); surprise("list_form"); }
-          else if (!perm) form(list, "confirmed", call);
-        }
+        if (!perm) note("O5", listTool);
+        const exactName = correctName(parts, listTool);
+        const exact = exactName && raw !== undefined && Object.keys(raw).length === 1 && bridge !== "" && raw.server_name === bridge;
+        if (!perm && id !== undefined && exactName && parts.rawInput == null && (status == null || status === "pending")) pendingLists.set(id, call);
+        else if (!exact || id === undefined) { form(listTool, "different_form", call); surprise("list_form"); }
+        else if (!perm) form(listTool, "confirmed", call);
       }
       if (host && id !== undefined && offered !== undefined) callTools.set(id, offered);
       if (host && (perm || type === "tool_call")) {
         if (id !== undefined) signal({ letter: perm ? "P" : "U", id });
         note("O5", "host_call");
       }
-      if (!identified && type === "tool_call" && id !== undefined) { unnamed.add(id); note("O4", "unnamed_call"); signal({ letter: "U", id }); }
-      if (identified && !perm && id !== undefined && unnamed.delete(id)) {
-        // The late name of a built-in or list tool says nothing about form O4.
-        if (client) form("O4", host && type === "tool_call_update" ? "confirmed" : "different_form", call);
-        note("O4", host ? "named_update" : "other_update");
-      }
+      if (!identified && type === "tool_call" && id !== undefined) { note("O4", "unnamed_call"); signal({ letter: "U", id }); }
       const otherServer = names.includes(wrapper) && typeof raw?.server_name === "string" && raw.server_name !== bridge;
       const builtins = new Set<unknown>(names.filter(value => !knownNames.has(value) && !isDirect(value)));
       if (names.length === 0 && (identified || status != null)) builtins.add(undefined);
@@ -265,7 +249,7 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
           surprise("tool_ran");
         }
       }
-      if (client && !host && lists.length === 0 && !otherServer) surprise("call_form");
+      if (client && !host && !list && !otherServer) surprise("call_form");
       if (after) note("O6", "late_tool_status");
       if (errorTool) note("O14", call.status === "failed" || call.status === "completed" ? call.status : "other_status");
     } else if (row.id !== undefined && typeof method === "string" && !perm) {
@@ -309,7 +293,7 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
       starts++;
       phase = "initialize"; previous = undefined; countedInChat = 0; nextPrompt(); cancelSent = false; cancelledAt = undefined; connected = 0;
       clearTools(); callNumbers.clear(); turn = undefined; errorTool = false; after = false;
-      const known = new Map<string, Identity>(), unnamed = new Set<string>(), pending = new Map<unknown, Permission>();
+      const known = new Map<string, Identity>(), pending = new Map<unknown, Permission>();
       const unread = () => { totalUnreadable++; rowUnreadable++; surprise("unreadable"); };
       child.stdout.on("data", (chunk: Buffer) => {
         if (overLimit) return;
@@ -324,7 +308,7 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
           try { parsed = JSON.parse(decoder.decode(line)); } catch { unread(); continue; }
           const parsedText = scanValues(parsed), row = object(parsed);
           if (row?.jsonrpc !== "2.0" || parsedText.exhausted) unread();
-          else inspect(row, false, bridge, known, unnamed, pending, rawHit || parsedText.hit);
+          else inspect(row, false, bridge, known, pending, rawHit || parsedText.hit);
         }
         rest = data.subarray(start);
       });
@@ -337,7 +321,7 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
           const name = Array.isArray(servers) ? object(servers[0])?.name : undefined;
           if (typeof name === "string") bridge = name;
         }
-        if (row !== undefined) inspect(row, true, bridge, known, unnamed, pending);
+        if (row !== undefined) inspect(row, true, bridge, known, pending);
         if (row?.method === "session/prompt") {
           const callback = args.at(-1);
           if (typeof callback === "function") args.pop();
@@ -377,17 +361,10 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
       relayStops.set(rowName, stops);
     },
     roundtripProven: (names: readonly string[]) => { recordOrders(); return names.every(name => provenTools.has(name)) && !listAsked; },
-    proveRoundtrip: (healthy: boolean, control: boolean) => {
-      if (!control || !healthy && forms.O4.state === "confirmed") form("O4", "different_form");
-    },
     cancelledAt: () => cancelledAt,
     report: () => {
       recordOrders();
-      const { A, O4, direct_name, ...lists } = forms;
-      const seen = listTools.filter(name => lists[name].state === "confirmed");
-      const state: Form = listTools.some(name => lists[name].state === "different_form") ? "different_form"
-        : seen.length === listTools.length ? "confirmed" : "not_seen";
-      return { observedStarts: starts, observedPrompts: prompts, order, forms: { A, O4, direct_name, E: { state, seen, ...lists } },
+      return { observedStarts: starts, observedPrompts: prompts, order, forms,
         toolReports: Object.fromEntries(toolReports), relayStops: Object.fromEntries(relayStops),
         unreadable: totalUnreadable, permission: { kinds: [...options].sort(), permissionAfterName,
           switchBypassKinds: [...bypass].sort(), list: listAsked ? "with_request" : listed ? "without_request" : "not_seen" },
