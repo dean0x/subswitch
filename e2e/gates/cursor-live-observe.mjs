@@ -11,7 +11,9 @@ const NO_PROGRAM = "/subswitch-no-program/none";
 const MAX_HOSTS = 20;
 const SAMPLE_MS = 500;
 const file = process.env.SUBSWITCH_LIVE_RECORD;
+const simulated = process.env.SUBSWITCH_LIVE_SIMULATED === "1";
 delete process.env.SUBSWITCH_LIVE_RECORD;
+delete process.env.SUBSWITCH_LIVE_SIMULATED;
 
 const require = createRequire(import.meta.url);
 const net = require("node:net");
@@ -20,8 +22,8 @@ const dnsPromises = require("node:dns/promises");
 const dgram = require("node:dgram");
 const childProcess = require("node:child_process");
 
-const connections = {};
-const refusedHosts = {};
+const connections = Object.create(null);
+const refusedHosts = Object.create(null);
 let programStarts = 0;
 let programsRefusedByHost = 0;
 let heapPeakBytes = 0;
@@ -33,8 +35,8 @@ const note = (list, host) => {
   const name = String(host).slice(0, 80);
   if (Object.hasOwn(list, name) || Object.keys(list).length < MAX_HOSTS) list[name] = (list[name] ?? 0) + 1;
 };
-const refuse = (host) => {
-  note(refusedHosts, host);
+const refuse = () => {
+  note(refusedHosts, "other");
   return Object.assign(new Error("The live check refused this host"), { code: "ENETUNREACH" });
 };
 
@@ -48,22 +50,22 @@ const targetHost = (args) => {
 const connect = net.Socket.prototype.connect;
 net.Socket.prototype.connect = function (...args) {
   const host = targetHost(args);
-  if (host === PERMITTED) {
+  if (!simulated && host === PERMITTED) {
     note(connections, host);
     return Reflect.apply(connect, this, args);
   }
-  const error = refuse(host);
+  const error = refuse();
   this.connecting = true;
   process.nextTick(() => this.destroy(error));
   return this;
 };
-for (const name of ["connect", "send"]) dgram.Socket.prototype[name] = () => { throw refuse("datagram"); };
+for (const name of ["connect", "send"]) dgram.Socket.prototype[name] = () => { throw refuse(); };
 for (const module of [dns, dnsPromises, dns.Resolver.prototype, dnsPromises.Resolver.prototype]) {
   for (const name of Object.getOwnPropertyNames(module)) {
     if (!/^(lookup|resolve|reverse)/.test(name) || typeof module[name] !== "function") continue;
     const original = module[name];
     module[name] = function (host, ...args) {
-      if (host !== PERMITTED) throw refuse(host);
+      if (simulated || host !== PERMITTED) throw refuse();
       return Reflect.apply(original, this, [host, ...args]);
     };
   }
@@ -94,17 +96,17 @@ for (const name of ["execSync", "execFileSync"]) {
 }
 syncBuiltinESMExports();
 
-const sample = () => {
+const sample = (final = false) => {
   const { heapUsed, rss } = process.memoryUsage();
   heapPeakBytes = Math.max(heapPeakBytes, heapUsed);
   rssPeakBytes = Math.max(rssPeakBytes, rss);
   if (file === undefined) return;
   const milliseconds = (nanoseconds) => Math.round(nanoseconds / 1e6);
   try {
-    writeFileSync(file, JSON.stringify({ connections, refusedHosts, programStarts, programsRefusedByHost, heapPeakBytes, rssPeakBytes,
+    writeFileSync(file, JSON.stringify({ final, connections, refusedHosts, programStarts, programsRefusedByHost, heapPeakBytes, rssPeakBytes,
       loopDelayMaxMs: milliseconds(delay.max), loopDelayP99Ms: milliseconds(delay.percentile(99)) }), { mode: 0o600 });
   } catch { /* The check fails if it finds no record. */ }
 };
 sample();
 setInterval(sample, SAMPLE_MS).unref();
-process.once("exit", sample);
+process.once("exit", () => sample(true));

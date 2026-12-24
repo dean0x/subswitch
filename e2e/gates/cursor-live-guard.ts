@@ -195,7 +195,7 @@ export const guardHost = ({ inner, scenario, budget, words, onFirstSend, onStop 
     async create(options) {
       if (stopped !== undefined) return refused;
       const { model, tools } = options;
-      if (model.id !== MODEL_ID || !model.params.some(({ id, value }) => id === "effort" && value === "low")) return stop("model_changed");
+      if (model.id !== MODEL_ID || !model.params.some(({ id, value }) => id === "reasoning_effort" && value === "low")) return stop("model_changed");
       const text = JSON.stringify(tools);
       if (Buffer.byteLength(text) > LIVE_BYTES.tools || tools.some(({ name }) => !scenario.tools.has(name))) return stop("tool_list");
       const fault = checkText(text, words);
