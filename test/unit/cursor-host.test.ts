@@ -209,10 +209,11 @@ it("stops a host that answers heartbeats but stalls an operation, and settles ea
   const run = await fake.run(chat);
   const next = track(run.next(), (event) => event.kind === "run_fault" ? event.code : event.kind);
   fake.muted.add("send").add("answer").add("create");
-  const waiters = [
-    track(fake.host.send(other, "x", 1), codeOf), track(fake.host.answer(chat, 1, RESULT), codeOf), track(fake.host.create(CHAT), codeOf),
-  ];
-  await fake.advance(9_999);
+  const waiters = [track(fake.host.send(other, "x", 1), codeOf)];
+  // The limit of the send comes first.
+  await fake.advance(9_000);
+  waiters.push(track(fake.host.answer(chat, 1, RESULT), codeOf), track(fake.host.create(CHAT), codeOf));
+  await fake.advance(999);
   assert.deepEqual([fake.child().kills(), waiters.flat(), next], [0, [], []]);
   await fake.advance(1);
   fake.child(0).close();
@@ -299,13 +300,19 @@ it("starts no process if the SDK is absent or a folder is not safe, and also wai
 });
 
 it("gives a closed fault for each start that fails, and removes the store", async () => {
-  const noPipes = () => Object.assign(new EventEmitter(), { stdio: [], kill: () => false });
-  const late = noPipes();
+  // Node gives no list of pipes if it has no free descriptor. It reports the error later.
+  const failed = (stdio: readonly unknown[] | undefined) => ({ spawn: () => {
+    const child = Object.assign(new EventEmitter(), { stdio, kill: () => false });
+    setImmediate(() => child.emit("error", new Error("private text")));
+    return child;
+  } });
   const starts = {
     throws: { spawn: () => { throw new Error("private text"); } },
-    noPipes: { spawn: () => { setImmediate(() => late.emit("error", new Error("private text"))); return late; } },
+    noPipes: failed([null, null, null, null]),
+    noList: failed(undefined),
     silent: { mute: ["hello"] as const },
     ends: { mute: ["hello"] as const },
+    hangsUp: { mute: ["hello"] as const },
     wrongAnswer: { mute: ["hello"] as const },
   };
   for (const [name, options] of Object.entries(starts)) {
@@ -318,6 +325,7 @@ it("gives a closed fault for each start that fails, and removes the store", asyn
       await fake.advance(1);
     }
     if (name === "ends") fake.child().close();
+    if (name === "hangsUp") fake.child().hangUp();
     if (name === "wrongAnswer") fake.child().reply(fake.child().last("hello"), { kind: "ack" });
     await settle();
     assert.deepEqual([created, codeOf(await fake.host.create(CHAT))], [["host_start_failed"], "host_start_failed"], name);
@@ -429,13 +437,16 @@ it("stops the host in order, gives the last counts and refuses each later reques
   assert.deepEqual([fake.child().kinds().filter((kind) => kind === "shutdown").length, stopped, fake.child().kills()], [1, [], 0]);
   assert.deepEqual([codeOf(await fake.host.create(CHAT)), codeOf(await fake.host.send(chat, "x", 1)), codeOf(await fake.host.answer(chat, 1, RESULT))],
     ["relay_shutting_down", "chat_busy", "relay_shutting_down"]);
+  const cancelled = track(fake.host.cancel(chat), () => "stopped");
+  await settle();
+  assert.deepEqual([cancelled, fake.child().kinds().includes("cancel")], [[], false]);
   fake.child().emit(chat, CANCELLED);
   fake.child().reply(fake.child().last("shutdown"), { kind: "ack" });
   assert.deepEqual(await read(run), { seen: [], bytes: 0, end: "cancelled", counts: COUNTS });
   fake.child().close();
   await settle();
   assert.deepEqual([stopped, fake.pending(), fake.released, fake.children.length], [["stopped"], 0, ["/fixture/store/1"], 1]);
-  assert.equal(codeOf(await fake.host.create(CHAT)), "relay_shutting_down");
+  assert.deepEqual([codeOf(await fake.host.create(CHAT)), fake.places(), cancelled], ["relay_shutting_down", 1, ["stopped"]]);
 });
 
 it("kills a host that does not stop in time, before the 3 s of the relay pass", async () => {

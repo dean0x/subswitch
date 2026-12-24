@@ -116,6 +116,8 @@ const createChild = (folders: CursorHostFolders, muted: ReadonlySet<Kind>) => {
   return {
     folders, commands, write, last, reply, emit, close,
     raw: (bytes: string) => { far.write(bytes); },
+    /** End the channel, but not the process. */
+    hangUp: () => { far.end(); },
     fail: () => events.emit("error"),
     kinds: () => commands.map(({ kind }) => kind).filter((kind) => kind !== "heartbeat"),
     kills: () => kills,

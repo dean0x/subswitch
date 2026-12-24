@@ -23,9 +23,9 @@ export interface CursorHostClock {
   readonly after: (ms: number, run: () => void) => () => void;
 }
 
-/** The parts of the child process that the client uses. A failed start can give a child with no pipes. */
+/** The parts of the child process that the client uses. A failed start can give a child with no pipes and no list of them. */
 export interface CursorHostProcess {
-  readonly stdio: readonly unknown[];
+  readonly stdio: readonly unknown[] | undefined;
   on(event: "error", run: () => void): unknown;
   once(event: "close", run: () => void): unknown;
   kill(signal: "SIGKILL"): boolean;
@@ -113,7 +113,7 @@ export const createCursorConnection = (deps: ConnectionDeps) => {
   // A failed start can have no pipes, so listen for its error first.
   child.on("error", () => { end(); deps.onExit(); exited(); });
   child.once("close", () => { end(); deps.onExit(); exited(); });
-  const pipe = child.stdio[CHANNEL_FD];
+  const pipe = child.stdio?.[CHANNEL_FD];
   const channel = pipe instanceof Duplex ? pipe : undefined;
 
   const accept = (message: CursorHostToParent): void => {
@@ -279,9 +279,8 @@ export const createCursorConnection = (deps: ConnectionDeps) => {
       showUrl(message.url);
       return "wait";
     }),
-    /** The host cancels its runs and settles their waiters. A host that does not stop in time is killed. */
+    /** Call this one time. The host cancels its runs and settles their waiters. A host that does not stop in time is killed. */
     stop(): Promise<void> {
-      if (closing) return exit;
       closing = true;
       alive.clear();
       beat.clear();

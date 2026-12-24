@@ -77,10 +77,7 @@ export const createCursorHost = (deps: CursorHostDeps): CursorHost => {
     }
     const opened = createCursorConnection({
       child, clock, generation: ++generation, currentGeneration: () => generation, onExit: release,
-      onEnd: () => {
-        generation++;
-        connection = undefined;
-      },
+      onEnd: () => { connection = undefined; },
     });
     connection = opened;
     // A login works with no key. The other callers check the sign-in before the start.
@@ -94,7 +91,6 @@ export const createCursorHost = (deps: CursorHostDeps): CursorHost => {
     if (starting !== undefined) return starting;
     if (connection !== undefined) return ok(connection);
     if (refused !== undefined && clock.now() < refused.until) return err(refused.fault);
-    refused = undefined;
     starting = launch().then((started) => {
       starting = undefined;
       if (!started.ok) refused = { fault: started.error, until: clock.now() + CURSOR_START_RETRY_DELAY_MS };
