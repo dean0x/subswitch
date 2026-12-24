@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { stripTypeScriptTypes } from "node:module";
 import { basename, join } from "node:path";
@@ -359,6 +359,12 @@ async function runFake(name: string, args: string[]) {
     if (sessions !== undefined) await writeFile(join(sessions, "session.json"), privateText, { mode: 0o600 });
     if (process.env["SHELL"] !== undefined) throw Error("unexpected_shell");
     if (await readFile(join(home, shellFiles[0] ?? ""), "utf8").catch(() => "") !== "") await writeFile(join(root, ".zshrc-marker"), "");
+    const pinned = args[args.indexOf("--config") + 1];
+    if (args.includes("--config") && pinned !== undefined && leg !== "no-hook" && name !== "step2:no-hook") {
+      const command = JSON.parse(await readFile(pinned, "utf8")).hooks.SessionStart[0].hooks[0].command;
+      const old = leg === "old-hook" ? command.replace(/[0-9a-f]{32}/u, "0".repeat(32)) : command;
+      if (spawnSync(old, { shell: "/bin/sh", timeout: 2_000, killSignal: "SIGKILL" }).status !== 0) throw Error("start_hook_failed");
+    }
     if (leg === "changed-config") {
       const file = join(process.cwd(), "..", "config", "devin", "config.json");
       if (args[0] !== "--config" || args[1] !== file) throw Error("unexpected_config_path");

@@ -27,7 +27,7 @@ const limits = { maxHeldCalls: 4, maxConversations: 4, maxLiveProcesses: 4, maxA
 
 const fixture = async (t: TestContext, scenario: string, options: {
   limits?: Partial<typeof limits>; repository?: boolean; ping?: number; probe?: Partial<leg.DevinLegProbe>;
-  startTime?: leg.DevinLegRuntime["processIdentity"]["startTime"];
+  startTime?: leg.DevinLegRuntime["processIdentity"]["startTime"]; workspaceOptions?: leg.DevinLegRuntime["workspaceOptions"];
 } = {}) => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "subswitch-devin-leg-")));
   const http = await loopback();
@@ -50,7 +50,8 @@ const fixture = async (t: TestContext, scenario: string, options: {
       return child;
     } });
   const bridge = leg.createDevinBridge();
-  const route = leg.createDevinLeg({ runner, bridge, stateDir, port: http.port, limits: { ...limits, ...options.limits },
+  const route = leg.createDevinLeg({ runner, bridge, stateDir, port: http.port,
+    ...(options.workspaceOptions === undefined ? {} : { workspaceOptions: options.workspaceOptions }), limits: { ...limits, ...options.limits },
     pingIntervalMs: options.ping ?? 500, now: () => time, logger: { log: (_level, event) => { events.push(event); } },
     processIdentity: { startTime: options.startTime ?? (async () => ok(startedAt)), gone },
     probe: { onError: error => errors.push(error), onFact: fact => facts.push(fact), onUsage: sample => usage.push(sample), ...options.probe },
@@ -266,6 +267,17 @@ for (const [field, code] of [["tools", "tool_list_changed"], ["system", "system_
     await row(await f.post(field === "result" ? next : { ...next, [field]: field === "system" ? "changed" : [] }), code);
     await wait(() => f.gone(pid));
     assert.equal(f.starts(), 1);
+  });
+}
+
+for (const scenario of ["no-hook", "old-hook"]) {
+  it(`sends no prompt when Devin does not confirm the hooks of this start: ${scenario}`, async t => {
+    let time = 0;
+    const f = await fixture(t, scenario, { workspaceOptions: { clock: { now: () => time, wait: async ms => { time += ms; } } } });
+    await row(await f.post(), "hooks_unconfirmed");
+    const pid = lastProcess(f);
+    await wait(() => f.gone(pid));
+    assert.deepEqual([f.starts(), f.prompts(), f.errors], [1, 0, ["hooks_unconfirmed"]]);
   });
 }
 

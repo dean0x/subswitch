@@ -14,7 +14,7 @@ const statusByCode = {
   tool_id_collision: 502, process_exited: 502, permission_unanswerable: 502,
   process_check_timeout: 503, unavailable: 503, server_stopping: 503, relay_shutting_down: 503, start_failed: 503,
   controls_unavailable: 503, state_in_repository: 503, binary_missing: 503, launcher_unverified: 503,
-  version_unsupported: 503,
+  version_unsupported: 503, hooks_unconfirmed: 503,
   start_timeout: 504, turn_timeout: 504, stream_idle: 504, deadline_exceeded: 504,
 } as const;
 

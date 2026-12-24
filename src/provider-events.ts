@@ -219,6 +219,7 @@ export const DEVIN_EVENTS = {
   documentUnsupported: "devin_document_unsupported",
   evictionPending: "devin_eviction_pending",
   forcedToolChoice: "devin_forced_tool_choice",
+  hooksUnconfirmed: "devin_hooks_unconfirmed",
   imageUnsupported: "devin_image_unsupported",
   invalidRequest: "devin_invalid_request",
   lateToolCall: "devin_late_tool_call",

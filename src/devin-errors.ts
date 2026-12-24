@@ -68,6 +68,8 @@ export const DEVIN_ERRORS = {
   start_failed: row(503, event.startFailed,
     `Subswitch could not start Devin. Subswitch can try again after ${WAIT["retry-after"]} seconds.`),
   controls_unavailable: row(503, event.controlsUnavailable, "Subswitch could not set up the required Devin tool controls."),
+  hooks_unconfirmed: row(503, event.hooksUnconfirmed,
+    "Devin did not confirm the tool controls of Subswitch in time. Subswitch did not send your message to Devin."),
   state_in_repository: row(503, event.stateInRepository,
     "The Subswitch state folder is in a git repository. Set XDG_CACHE_HOME to a folder outside it."),
   binary_missing: row(503, event.binaryMissing, "Subswitch could not find Devin. Install the Devin CLI with curl or Homebrew."),

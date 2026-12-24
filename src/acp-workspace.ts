@@ -30,7 +30,7 @@ interface SweepClock {
   readonly wait: (ms: number) => Promise<void>;
 }
 
-const sweepClock: SweepClock = { now: () => performance.now(), wait: delay };
+export const workspaceClock: SweepClock = { now: () => performance.now(), wait: delay };
 
 export interface AcpWorkspaceOptions {
   readonly sweep?: () => boolean;
@@ -181,7 +181,7 @@ const staleOwnerGone = async (path: string, options: AcpWorkspaceOptions, active
     return result.ok && result.value === time && active();
   };
   if (!await matches()) return false;
-  const clock = options.clock ?? sweepClock;
+  const clock = options.clock ?? workspaceClock;
   const term = processes.signalGroup(pid, "SIGTERM");
   if (term !== "sent") return term === "gone";
   const waitForGroup = async (ms: number): Promise<"sent" | "gone" | "unknown"> => {
@@ -291,7 +291,7 @@ export const prepareAcpWorkspaces = async <Workspace extends object, Cause exten
     const budget = Math.min(MAX_SWEEP_MS, options.sweepBudgetMs ?? MAX_SWEEP_MS);
     // A command has no port owner. Its caller removes the folder after the child stops.
     if (!commandScope && sweep() && budget > 0) {
-      const clock = options.clock ?? sweepClock;
+      const clock = options.clock ?? workspaceClock;
       const deadline = clock.now() + budget;
       let finished = false;
       let timer: NodeJS.Timeout | undefined;

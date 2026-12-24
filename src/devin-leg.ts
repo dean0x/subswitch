@@ -95,9 +95,14 @@ export const createDevinLeg = (options: DevinLegOptions) => {
       const { stateDir, port, workspaceOptions } = ready.value;
       const prepared = await prepareDevinWorkspaces(stateDir, port, workspaceOptions);
       if (!prepared.ok) return err(prepared.error.code);
-      const { checkControls, ...workspaces } = prepared.value;
+      const { checkControls, confirmHooks, ...workspaces } = prepared.value;
       const controls: Runtime["controls"] = {
-        checkControls: async workspace => (await checkControls(workspace)).ok ? ok(undefined) : err("controls_unavailable"),
+        checkControls: async (workspace, phase) => {
+          // Check the config after the wait, so a rewrite before the first prompt can not remove a hook.
+          const confirmed = phase === "prompt" ? await confirmHooks(workspace) : ok(undefined);
+          if (!confirmed.ok) return err(confirmed.error.code);
+          return (await checkControls(workspace)).ok ? ok(undefined) : err("controls_unavailable");
+        },
         afterPrompt: async () => ok(undefined), readStopEvidence: async () => undefined, initialStopEvidence: undefined,
       };
       return ok({ workspaces: { ...workspaces, check: checkControls }, controls, runner: startRunner(ready.value), stateDir, port });

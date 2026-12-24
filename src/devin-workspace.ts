@@ -1,8 +1,9 @@
-import { lstatSync, realpathSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { lstatSync, realpathSync, type Stats } from "node:fs";
 import { dirname, isAbsolute, join, normalize } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
-  prepareAcpWorkspaces, type AcpWorkspaceFault, type AcpWorkspaceOptions, type AcpWorkspaceProfile, type AcpWorkspaces,
+  prepareAcpWorkspaces, workspaceClock, type AcpWorkspaceFault, type AcpWorkspaceOptions, type AcpWorkspaceProfile, type AcpWorkspaces,
 } from "./acp-workspace.js";
 import { readBoundedRegularFile } from "./bounded-file.js";
 import { DEVIN_CONFIG_PATH } from "./devin-contract.js";
@@ -14,17 +15,27 @@ import { ensureStateDir, isPrivateFolder } from "./routing/state-dir.js";
 const MAX_STATE_DEPTH = 128;
 const MAX_MCP_CONFIG_BYTES = 4096;
 const MCP_CONFIG = "mcp_config.json";
+const HOOK_PROOF_MS = 5_000;
+const HOOK_POLL_MS = 25;
+const MAX_HOOK_PROOF_BYTES = 64;
 const EMPTY_MCP_CONFIG = /^[ \t\r\n]*\{[ \t\r\n]*(?:"mcpServers"[ \t\r\n]*:[ \t\r\n]*\{[ \t\r\n]*\}[ \t\r\n]*)?\}[ \t\r\n]*$/u;
 const unsafe = err({ code: "controls_unavailable", cause: "workspace_unsafe" } as const);
 const changed = err({ code: "controls_unavailable", cause: "config_changed" } as const);
+const unconfirmed = err({ code: "hooks_unconfirmed" } as const);
 const inRepository = err({ code: "state_in_repository" } as const);
 const pass = ok(undefined);
 type Cause = "config_changed" | "state_in_repository";
 type StateFault = typeof unsafe.error | typeof inRepository.error;
 export type DevinWorkspaceFault = AcpWorkspaceFault<Cause> | typeof inRepository.error;
-export interface DevinWorkspace extends DevinCommandFolders { readonly bridgeName: string }
+export interface DevinWorkspace extends DevinCommandFolders {
+  readonly bridgeName: string;
+  /** The start hook writes this value. It is new for each start. */
+  readonly hookProof: string;
+}
 export type DevinWorkspaces = Omit<AcpWorkspaces<DevinWorkspace, Cause>, "check" | "checkedRoot"> & {
   readonly checkControls: AcpWorkspaces<DevinWorkspace, Cause>["check"];
+  /** Wait until Devin ran the start hook of this workspace. Send no prompt before that. */
+  readonly confirmHooks: (workspace: DevinWorkspace) => Promise<Result<void, typeof unconfirmed.error>>;
 };
 
 // Check both the given path and the real ancestors of its nearest existing folder.
@@ -55,7 +66,33 @@ export const checkDevinState = (stateDir: string): Result<void, StateFault> => {
   } catch { return unsafe; }
 };
 
-const pinnedConfig = (bridge: string) => ({
+export const devinHookFiles = (cwd: string) => ({ ready: join(dirname(cwd), "hook-ready"), blocked: join(dirname(cwd), "hook-blocked") });
+const quoted = (path: string): string => `'${path.replaceAll("'", "'\\''")}'`;
+
+// The hook pattern has no lookahead. So list each point at which a name can differ from our MCP names.
+// No name here is the start of another one, and each name has only letters, digits and "_".
+const otherToolNames = (bridge: string): string => {
+  const names = ["mcp_call_tool", "mcp_list_tools", "mcp_list_servers"], tools = `mcp__${bridge}__`;
+  const next = new Map<string, Set<string>>();
+  for (const name of [...names, tools]) for (let i = 0; i < name.length; i++) {
+    const start = name.slice(0, i);
+    next.set(start, (next.get(start) ?? new Set()).add(name.charAt(i)));
+  }
+  const different = [...next].map(([start, letters]) => `${start}($|[^${[...letters].join("")}])`);
+  return `^(${[...different, ...names.map(name => `${name}[\\s\\S]`)].join("|")})`;
+};
+
+// Use only commands that each shell has. A failed record must not change exit code 2, which blocks the tool.
+const pinnedHooks = ({ bridgeName, cwd, hookProof }: DevinWorkspace) => {
+  const { ready, blocked } = devinHookFiles(cwd);
+  return {
+    SessionStart: [{ hooks: [{ type: "command", command: `umask 077; echo ${hookProof} > ${quoted(ready)}` }] }],
+    PreToolUse: [{ matcher: otherToolNames(bridgeName),
+      hooks: [{ type: "command", command: `echo 1 > ${quoted(blocked)}; exit 2`, timeout: 60 }] }],
+  };
+};
+
+const pinnedConfig = (workspace: DevinWorkspace) => ({
   auto_update: false, subagents_enabled: false, process_model: "in-process", permission_mode: "normal",
   read_config_from: { agents_standard: false, cursor: false, windsurf: false, claude: false, copilot: false,
     codex: false, kiro: false, opencode: false, zed: false, cloud: false },
@@ -66,9 +103,11 @@ const pinnedConfig = (bridge: string) => ({
     "apply_patch", "find_file_by_name", "notebook_edit", "shell_command", "todo_write", "update_plan", "view_image", "write_plan",
     "write_to_process", "computer"],
   permissions: { deny: ["read", "edit", "write", "grep", "glob", "exec", "Read(**)", "Write(**)", "Exec(*)", "Fetch(*)"],
-    allow: ["mcp_list_servers", "mcp_list_tools"], ask: [`mcp__${bridge}__*`] },
+    allow: ["mcp_list_servers", "mcp_list_tools"], ask: [`mcp__${workspace.bridgeName}__*`] },
+  hooks: pinnedHooks(workspace),
 });
 
+const compactLength = (text: string): number => text.replace(/[ \t\r\n]/gu, "").length;
 // The CLI rewrites its config at session start and adds one format version. Refuse each other change.
 const acceptConfigRewrite = (pinned: object) => (data: Buffer): boolean => {
   try {
@@ -76,15 +115,16 @@ const acceptConfigRewrite = (pinned: object) => (data: Buffer): boolean => {
     const parsed = object(JSON.parse(text));
     if (parsed === undefined) return false;
     const { version, ...controls } = parsed;
-    // The pinned values have no white space, so a different length shows a repeated key.
+    // With no white space on each side, a different length shows a repeated key.
     return typeof version === "number" && Number.isSafeInteger(version) && version >= 0
-      && JSON.stringify(parsed).length === text.replace(/[ \t\r\n]/gu, "").length && isDeepStrictEqual(controls, pinned);
+      && compactLength(JSON.stringify(parsed)) === compactLength(text) && isDeepStrictEqual(controls, pinned);
   } catch { return false; }
 };
 
+const ownFile = { noFollow: true,
+  acceptStat: (stat: Stats) => stat.uid === process.getuid?.() && (stat.mode & 0o022) === 0 && stat.nlink === 1 };
 const emptyMcpConfig = (path: string): boolean => {
-  const data = readBoundedRegularFile(path, MAX_MCP_CONFIG_BYTES, { noFollow: true,
-    acceptStat: (stat) => stat.uid === process.getuid?.() && (stat.mode & 0o022) === 0 && stat.nlink === 1 });
+  const data = readBoundedRegularFile(path, MAX_MCP_CONFIG_BYTES, ownFile);
   return data.ok && (data.value === undefined || EMPTY_MCP_CONFIG.test(data.value.toString("utf8")));
 };
 
@@ -98,6 +138,17 @@ const checkMcpConfigs = (workspace: DevinWorkspace): Result<void, typeof changed
     return isPrivateFolder(stat) && emptyMcpConfig(join(project, MCP_CONFIG))
       && emptyMcpConfig(join(project, "mcp_config.local.json")) ? pass : changed;
   } catch { return changed; }
+};
+
+const confirmHooks = async ({ cwd, hookProof }: DevinWorkspace, clock: NonNullable<AcpWorkspaceOptions["clock"]>):
+Promise<Result<void, typeof unconfirmed.error>> => {
+  const { ready } = devinHookFiles(cwd), deadline = clock.now() + HOOK_PROOF_MS;
+  for (let i = 0; i <= HOOK_PROOF_MS / HOOK_POLL_MS && clock.now() < deadline; i++) {
+    const data = readBoundedRegularFile(ready, MAX_HOOK_PROOF_BYTES, ownFile);
+    if (data.ok && data.value?.toString("utf8") === `${hookProof}\n`) return pass;
+    await clock.wait(HOOK_POLL_MS);
+  }
+  return unconfirmed;
 };
 
 const profile: AcpWorkspaceProfile<DevinWorkspace, Cause> = {
@@ -114,10 +165,10 @@ const profile: AcpWorkspaceProfile<DevinWorkspace, Cause> = {
       return checked.error.code === "state_in_repository"
         ? err({ code: "controls_unavailable", cause: "state_in_repository" }) : unsafe;
     },
-    createWorkspace: (root, bridgeName) => ok({ bridgeName, cwd: join(root, "cwd"), home: join(root, "home"),
+    createWorkspace: (root, bridgeName) => ok({ bridgeName, hookProof: randomBytes(16).toString("hex"), cwd: join(root, "cwd"), home: join(root, "home"),
       configHome: join(root, "config"), sessions: join(root, "sessions") }),
     pinnedFiles: (_root, workspace) => {
-      const config = pinnedConfig(workspace.bridgeName);
+      const config = pinnedConfig(workspace);
       return ok([{ path: join(workspace.configHome, DEVIN_CONFIG_PATH), content: Buffer.from(JSON.stringify(config)),
         acceptRewrite: acceptConfigRewrite(config) }]);
     },
@@ -141,7 +192,7 @@ Promise<Result<DevinWorkspaces, DevinWorkspaceFault>> => {
   return ok({ create, markPending, markStarted, remove, checkControls: async (workspace) => {
     const checked = await check(workspace);
     return checked.ok ? checkMcpConfigs(workspace) : checked;
-  } });
+  }, confirmHooks: (workspace) => confirmHooks(workspace, options?.clock ?? workspaceClock) });
 };
 
 /** The callback must wait for the command to stop before it returns. */
